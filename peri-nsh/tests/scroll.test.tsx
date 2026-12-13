@@ -143,7 +143,11 @@ test("上万条消息直接打开末尾，滚到开头后回收尾部行", async
   expect(sent(a, "search")).toHaveLength(0);
   expect(sent(a, "export")).toHaveLength(0);
   await firstRow(a);
-  expect(payload(a, "load").cursor).toBe("11904");
+  // The headless drag continues across appends. A fast first response can
+  // reach a second edge before the gesture ends, so verify the whole chain.
+  const cursors = sent(a, "load").slice(1).map(r => JSON.parse(r.body ?? "{}").cursor);
+  expect(cursors[0]).toBe("11904");
+  for (let i = 1; i < cursors.length; i++) expect(cursors[i]).toBe(String(11904 - i * 64));
   expect(a.shows("text:工作日志 第 1 条")).toBe(false);
   const visible = firstVisible(a);
   expect(visible.startsWith("工作日志 第 119")).toBe(true);

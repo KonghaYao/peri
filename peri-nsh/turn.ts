@@ -1,6 +1,8 @@
+import { createHash } from "crypto";
 import { batch, computed, lifecycle, signal } from "nsh";
 import { post, api, ensureSession } from "./api";
 import { loadHistory, refreshSessions } from "./history";
+import { fitsInput } from "./bridge/input-size.mjs";
 import { uid, type Source, type Draft, type Message, type ToolEntry, type ToolTodo, type Usage } from "./domain";
 import {
   activeThread,
@@ -65,25 +67,46 @@ type ToolFrame = ToolEntry & { type: "tool"; phase: "start" | "end" };
 type Event =
   | Action
   | ToolFrame
-  | { type: "session"; sessionId: string }
+  | { type: "session"; sessionId: string; existing?: boolean }
   | { type: "delta"; text: string }
   | { type: "thought"; text: string; replace?: boolean }
   | { type: "plan"; entries: ToolTodo[] }
   | ({ type: "usage" } & Usage)
   | { type: "status"; text: string; requestId?: string }
-  | { type: "error"; error: string }
+  | { type: "error"; error: string; code?: string }
   | { type: "done"; sessionId: string; text: string; stopReason: string };
 type Turn = {
   id: string;
   turnId: string;
   controller: AbortController;
   ready: boolean;
+  existing?: boolean;
+  retryAsNew?: boolean;
   stopping: boolean;
+  stopError?: string;
   timeout?: number;
 };
 export const preparingKey = signal("");
 export const preparing = computed(() => preparingKey() === draftKey());
 let preparation: AbortController | undefined;
+const creations = new WeakMap<Draft, string>();
+function creationFor(d: Draft) {
+  const key = creations.get(d) ?? String(Date.now()).padStart(13, "0") + "-" + uid();
+  creations.set(d, key);
+  return key;
+}
+// Only cancel our wait. Another view can still need the same history or save.
+async function prerequisite(task: Promise<boolean>, signal: AbortSignal) {
+  if (signal.aborted) return false;
+  let release!: () => void;
+  const cancelled = new Promise<boolean>((resolve) => { release = () => resolve(false); });
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    return await Promise.race([task, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", release);
+  }
+}
 export function cancelPreparation() {
   preparation?.abort();
   tell("已取消发送，草稿已保留");
@@ -150,7 +173,7 @@ export function recover(snapshot: Draft, overwrite = false) {
     return;
   }
   const sources = snapshot.sources.filter((id) => data().sources.some((s) => s.id === id && s.project === sourceGroup()));
-  edit({ ...snapshot, sources });
+  edit({ ...snapshot, sources, unconfirmed: snapshot.unconfirmed });
   close();
   void flush();
   tell(sources.length === snapshot.sources.length ? "已恢复输入" : "部分资料已删除或更改，已恢复其余内容");
@@ -188,8 +211,11 @@ export function stop() {
 }
 // The gateway installs controls immediately before acknowledging the turn.
 function requestCancel(turn: Turn) {
-  void api("cancel", { turnId: turn.turnId }).catch(() => {
-    if (active === turn) turn.controller.abort();
+  void api("cancel", { turnId: turn.turnId }).catch((error) => {
+    if (active !== turn) return;
+    turn.stopError = "未确认停止 · " + (error instanceof Error ? error.message : String(error));
+    status.set(turn.stopError);
+    tell(turn.stopError);
   });
 }
 async function submit(action: Action, method: "permission" | "answer", fields: object) {
@@ -253,11 +279,15 @@ async function readTurn(turn: Turn, text?: string) {
         buffer = buffer.slice(pos + 1);
         if (!line) continue;
         const event: Event = JSON.parse(line);
-        if (event.type === "error") throw Error(event.error);
+        if (event.type === "error") {
+          turn.retryAsNew = event.code === "INPUT_REJECTED" || event.code === "TURN_FAILED";
+          throw Error(event.error);
+        }
         if (event.type === "session") {
           if (event.sessionId !== sessionId) throw Error("返回的会话标识不匹配");
           if (turn.ready) throw Error("服务重复确认本轮会话");
           turn.ready = true;
+          turn.existing = event.existing === true;
           if (turn.stopping) requestCancel(turn);
           continue;
         }
@@ -304,12 +334,16 @@ async function readTurn(turn: Turn, text?: string) {
   }
 }
 
+// Include instructions and attachments without copying the envelope into storage.
+function inputDigest(id: string, text: string) {
+  return createHash("sha256").update(JSON.stringify([id, text])).digest("hex");
+}
 function restoreDraft(id: string, d: Draft) {
   const key = dotSession() === id ? "dot" : "t:" + id;
   if (data().drafts[key]) return;
   const owner = key === "dot" ? "" : data().sessions[id]?.project;
   const sources = d.sources.filter((file) => data().sources.some((s) => s.id === file && s.project === owner));
-  change({ drafts: { ...data().drafts, [key]: { text: d.text, sources } } });
+  change({ drafts: { ...data().drafts, [key]: { ...d, sources } } });
 }
 function resetLive() {
   streaming.set("");
@@ -334,6 +368,7 @@ async function run(id: string, turnId: string, input?: { text: string; retry: Dr
   try {
     const done = await readTurn(turn, input?.text);
     cancelled = done.stopReason === "cancelled";
+    if (!cancelled && turn.stopError && current() === id) tell(turn.stopError + "，已收到回合结果");
     text = cancelled ? [done.text, "已停止"].filter(Boolean).join("\n\n") : done.text;
     if (!cancelled && done.stopReason !== "end_turn" && current() === id) tell("停止原因 · " + done.stopReason);
     if (done.stopReason === "end_turn" && !turn.stopping && willAutoSend()) next = queued();
@@ -352,14 +387,19 @@ async function run(id: string, turnId: string, input?: { text: string; retry: Dr
         return { ...tool, status: "cancelled" as const };
       return tool;
     });
+    let retry = input?.retry;
+    if (error && input && !turn.retryAsNew) {
+      retry = { ...input.retry, unconfirmed: { turnId, digest: inputDigest(id, input.text) } };
+    }
     const message: Message = {
+      turnId: input ? "turn_input_" + turnId : turnId,
       role: "assistant",
       text,
       ...(tools.length ? { tools } : {}),
       ...(liveThought() ? { thought: liveThought() } : {}),
       ...(livePlan().length ? { plan: livePlan() } : {}),
       ...(liveUsage() ? { usage: liveUsage() } : {}),
-      ...(error ? { failed: true, retry: input?.retry } : {}),
+      ...(error ? { failed: true, retry } : {}),
     };
     active = undefined;
     batch(() => {
@@ -369,7 +409,7 @@ async function run(id: string, turnId: string, input?: { text: string; retry: Dr
         error: error ? "请重试读取历史，确认最新回合状态" : "",
         updated: Date.now(),
       }));
-      if (error && input) restoreDraft(id, input.retry);
+      if (error && retry) restoreDraft(id, retry);
       automatic.set(null);
       activeThread.set("");
       liveStartedAt.set(0);
@@ -378,6 +418,8 @@ async function run(id: string, turnId: string, input?: { text: string; retry: Dr
     });
     void flush();
   }
+  // The recovered reply may already be on the tail page loaded before retry.
+  if (turn.existing && !error) await loadHistory(id, true);
   if (next) await dispatch(next);
 }
 export async function resume(id: string, turnId: string) {
@@ -401,8 +443,8 @@ async function dispatch(next?: Draft) {
     return tell("已移除失效附件，请确认后重新发送");
   }
   const text = envelope(d.text, files, dot ? undefined : group?.instructions.trim());
-  if (new TextEncoder().encode(text).length > 1024 * 1024) return tell("消息和附件合计超过 1 MiB，请精简后发送");
-  const title = Array.from(d.text.trim().replace(/\s+/g, " ")).slice(0, 48).join("");
+  if (!fitsInput(text)) return tell("消息和附件编码后超过 1 MiB，请精简后发送");
+  const title = Array.from(d.text.replace(/\s+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").trim()).slice(0, 48).join("");
   const page = visit(), generation = epoch();
   const request = new AbortController();
   const valid = () =>
@@ -422,8 +464,8 @@ async function dispatch(next?: Draft) {
   }, 30000);
   let prepared;
   try {
-    if (next && !(await flush())) return;
-    if (prev && !(await loadHistory(prev.id))) {
+    if (next && !(await prerequisite(flush(), request.signal))) return;
+    if (prev && !(await prerequisite(loadHistory(prev.id), request.signal))) {
       if (valid()) tell("历史读取失败，请先重试");
       return;
     }
@@ -432,6 +474,7 @@ async function dispatch(next?: Draft) {
     prepared = await ensureSession(
       prev ? { sessionId: prev.id } : { title: title || undefined, model: d.model || undefined },
       request.signal,
+      prev ? undefined : creationFor(d),
     );
     if (!valid()) return;
     if (!unchanged()) return tell("草稿已更改，请确认后重新发送");
@@ -447,7 +490,10 @@ async function dispatch(next?: Draft) {
     busy.set(false);
   }
   const id = prepared.sessionId;
-  const message: Message = { role: "user", text: d.text.trim(), files: files.map((f) => f.title) };
+  const turnId = d.unconfirmed && d.unconfirmed.digest === inputDigest(id, text) ? d.unconfirmed.turnId : uid();
+  const message: Message = {
+    turnId: "turn_input_" + turnId, role: "user", text: d.text.trim(), files: files.map((f) => f.title),
+  };
   const drafts = { ...data().drafts };
   if (!next) delete drafts[key];
   const sessions = dot
@@ -467,5 +513,5 @@ async function dispatch(next?: Draft) {
     if (!dot) navigate(group!.id, id);
   });
   void flush();
-  await run(id, uid(), { text, retry: { text: d.text, sources: d.sources } });
+  await run(id, turnId, { text, retry: { text: d.text, sources: d.sources } });
 }

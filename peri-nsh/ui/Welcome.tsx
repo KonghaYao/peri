@@ -1,11 +1,13 @@
-import { Text, View } from "nsh";
+import { Text, View, signal } from "nsh";
 import { autoConnect, connecting, connectError, web } from "../api";
 import { phone, show, unreadable, storageError } from "../store";
-import { accent, Brand, danger, gray, ink, paper, row } from "./controls";
-import { Primary, Action } from "./form";
+import { Brand, danger, gray, ink, paper, row } from "./controls";
+import { Primary, Action, Field } from "./form";
 
 export function Welcome() {
   const error = () => storageError() || connectError();
+  const code = signal("");
+  const submit = () => web ? void autoConnect(code()) : show("connect");
   return (
     <View style={{ flex: 1, backgroundColor: paper, justifyContent: "center", alignItems: "center", padding: 24 }}>
       <View style={{ maxWidth: 420, width: "100%", gap: 14 }}>
@@ -17,23 +19,20 @@ export function Welcome() {
           {error() ? "暂时无法打开工作区" : connecting() ? "正在连接本机服务…" : "连接你的工作区"}
         </Text>
         <Text style={{ marginHorizontal: 8, fontSize: 16, lineHeight: 26, color: gray }}>
-          {web ? "此窗口通过本机服务连接 Swarm Mini。请保持启动 Peri 的进程运行。" :
+          {web ? "从启动 Peri 的终端复制本次配对码。刷新此标签页可继续使用，重启服务后需要重新配对。" :
             "输入本机启动器显示的配对码，在这台设备上继续你的对话。"}
         </Text>
         <If when={error()}>
           <Text style={{ marginHorizontal: 8, fontSize: 14, lineHeight: 22, color: danger, userSelect: "text" }}>{error()}</Text>
         </If>
-        <If when={!web || !!error() || unreadable() !== null} else={
-          <View style={{ ...row, gap: 9, margin: 8 }}>
-            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: accent }} />
-            <Text style={{ fontSize: 14, color: gray }}>正在检查连接和会话记录</Text>
-          </View>
-        }>
-          <Primary label={web ? "重试连接" : "连接 Peri"} disabled={connecting()}
-            on={() => web ? void autoConnect() : show("connect")} />
-          <If when={storageError() || unreadable() !== null}>
-            <Action label="检查本地数据" icon="files" on={() => show("storage")} />
-          </If>
+        <If when={web && (!connecting() || !!code())}>
+          <Field label="本次配对码" masked autoFocus placeholder="从启动服务的终端复制"
+            value={code()} set={code.set} submit={submit} />
+        </If>
+        <Primary label={web && error() ? "重试连接" : "连接 Peri"} disabled={connecting() || (web && !code().trim())}
+          on={submit} />
+        <If when={storageError() || unreadable() !== null}>
+          <Action label="检查本地数据" icon="files" on={() => show("storage")} />
         </If>
       </View>
     </View>

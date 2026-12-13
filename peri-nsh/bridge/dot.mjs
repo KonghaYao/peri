@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { HttpError } from './http-input.mjs'
@@ -8,8 +8,8 @@ import { HttpError } from './http-input.mjs'
 // text, tool output and titles stay in Peri, never in this file.
 const VERSION = 1
 const MAX_ID = 512
-const LOCK_WAIT = 3000
-const LOCK_STALE = 10_000
+const WRITE_WAIT = 3000
+const CREATE_WAIT = 27_000
 
 export function defaultConfigFile(env = process.env, home = homedir()) {
   const base =
@@ -77,82 +77,165 @@ async function writeAtomic(file, data) {
   }
 }
 
-// Two cwd entries must survive concurrent writes. The lock covers only the
-// read-merge-write window; rename keeps readers from seeing a partial file.
-async function update(file, mutate) {
-  await mkdir(dirname(file), { recursive: true, mode: 0o700 })
-  const lock = file + '.lock'
-  const deadline = Date.now() + LOCK_WAIT
-  let handle
-  for (;;) {
-    try {
-      handle = await open(lock, 'wx', 0o600)
-      await handle.close()
-      break
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw configError(file, error.message)
+// Publish a nonempty directory by rename. A delayed reaper can only unlink
+// the exact dead owner's marker. An empty-directory removal cannot evict a
+// replacement owner, even when two processes recover the same crashed writer.
+async function release(lock, owner) {
+  if (owner) await rm(join(lock, owner), { force: true })
+  try {
+    await rmdir(lock)
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error
+  }
+}
+
+async function occupied(lock) {
+  let names
+  try {
+    names = await readdir(lock)
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+  const [owner] = names
+  if (!owner) {
+    await release(lock)
+    return false
+  }
+  const match = /^(\d+)-[0-9a-f]{32}$/.exec(owner)
+  if (names.length !== 1 || !match) throw new Error('dot 写入锁格式无效')
+  try {
+    process.kill(Number(match[1]), 0)
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error
+    await release(lock, owner)
+    return false
+  }
+  return true
+}
+
+async function withLock(file, lock, wait, task) {
+  const owner = process.pid + '-' + randomBytes(16).toString('hex')
+  const staging = lock + '.' + owner
+  const deadline = performance.now() + wait
+  let staged = false
+  try {
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+    await mkdir(staging, { mode: 0o700 })
+    staged = true
+    await writeFile(join(staging, owner), '', { flag: 'wx', mode: 0o600 })
+    for (;;) {
       try {
-        const info = await stat(lock)
-        if (Date.now() - info.mtimeMs > LOCK_STALE) {
-          await rm(lock, { force: true })
-          continue
+        await rename(staging, lock)
+        break
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code)) throw error
+        if (performance.now() >= deadline) throw new Error('等待 dot 写入锁超时')
+        if (await occupied(lock) || error.code === 'EPERM') {
+          await new Promise((resolve) => setTimeout(resolve, 25))
         }
-      } catch (statError) {
-        if (statError.code !== 'ENOENT') throw configError(file, statError.message)
       }
-      if (Date.now() >= deadline) throw configError(file, '等待写入锁超时')
-      await new Promise((resolve) => setTimeout(resolve, 15))
     }
+  } catch (error) {
+    if (staged) await release(staging, owner).catch(() => {})
+    throw configError(file, error.message)
   }
   try {
-    const data = await readConfig(file)
-    mutate(data)
-    await writeAtomic(file, data)
-  } catch (error) {
-    if (error instanceof HttpError) throw error
-    throw configError(file, error.message)
+    return await task()
   } finally {
-    await rm(lock, { force: true }).catch(() => {})
+    await release(lock, owner)
   }
 }
 
 export async function saveDotSession(file, cwd, sessionId) {
-  await update(file, (data) => {
+  // Different workspaces can prepare concurrently. Serialize only the final
+  // read-merge-write across the whole file.
+  await withLock(file, file + '.write', WRITE_WAIT, async () => {
+    const data = await readConfig(file)
     data.workspaces[cwd] = { ...data.workspaces[cwd], dotSessionId: sessionId }
+    await writeAtomic(file, data)
   })
 }
 
-// Resolve one dot session per cwd. Concurrent opens share the same task so a
-// second window cannot create a second Peri session.
-export function createDot({ cwd, transport, file }) {
-  let task
-  async function resolve() {
-    const config = await readConfig(file)
-    const saved = config.workspaces[cwd]?.dotSessionId
-    if (saved) {
-      try {
-        const prepared = await transport.prepare(saved)
-        return { sessionId: prepared.sessionId, recovered: false }
-      } catch (error) {
-        if (error?.code !== 'PERI_SCOPE') throw error
-        // The old Peri session is left untouched; only the local pointer moves.
-      }
-    }
-    const created = await transport.prepare()
-    try {
-      await saveDotSession(file, cwd, created.sessionId)
-    } catch (error) {
-      throw new HttpError(
-        500,
-        'dot 会话已创建，但配置未保存：' + file + '（' + error.message + '）',
-      )
-    }
-    return { sessionId: created.sessionId, recovered: Boolean(saved) }
+// Save the creation identity before contacting Mini. A second bridge can
+// finish publishing the same session after a crash or a failed pointer write.
+async function pendingCreation(file) {
+  try {
+    const data = JSON.parse(await readFile(file, 'utf8'))
+    if (typeof data?.previous !== 'string' || typeof data.creationId !== 'string' ||
+        !/^\d{13}-[0-9a-f-]{36}$/.test(data.creationId)) throw new Error('dot 创建记录无效')
+    return data
+  } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw configError(file, error.message)
   }
+}
+
+export function createDot({ cwd, transport, file }) {
+  const lock = file + '.create-' + createHash('sha256').update(cwd).digest('hex')
+  const pending = lock + '.json'
+  let task, created
+  async function saved() {
+    return (await readConfig(file)).workspaces[cwd]?.dotSessionId ?? ''
+  }
+
+  async function reuse(id) {
+    if (!id) return
+    try {
+      const prepared = await transport.prepare(id)
+      return { sessionId: prepared.sessionId, recovered: false }
+    } catch (error) {
+      if (error?.code !== 'PERI_SCOPE') throw error
+    }
+  }
+
+  async function resolve() {
+    const previous = await saved()
+    const existing = await reuse(previous)
+    if (existing) return existing
+    return withLock(file, lock, CREATE_WAIT, async () => {
+      const current = await saved()
+      if (current !== previous) {
+        const winner = await reuse(current)
+        if (winner) return winner
+      }
+      let record = await pendingCreation(pending)
+      if (record?.previous !== current) {
+        record = { previous: current, creationId: Date.now() + '-' + randomUUID() }
+        await writeAtomic(pending, record)
+      }
+      const { creationId } = record
+      if (created?.creationId !== creationId) {
+        const result = await transport.prepare(undefined, undefined, undefined, { creationId })
+        created = { creationId, sessionId: result.sessionId }
+      }
+      const { sessionId } = created
+      try {
+        await saveDotSession(file, cwd, sessionId)
+      } catch (error) {
+        throw new HttpError(
+          500,
+          'dot 会话已创建，但配置未保存：' + file + '（' + error.message + '）',
+        )
+      }
+      created = undefined
+      await rm(pending, { force: true })
+      return { sessionId, recovered: Boolean(current) }
+    })
+  }
+
   return {
-    async saved() {
-      const config = await readConfig(file)
-      return config.workspaces[cwd]?.dotSessionId ?? ''
+    async mapping() {
+      // A list can already contain a newly created dot while its pointer is
+      // still being committed by a different bridge.
+      try {
+        const record = await pendingCreation(pending)
+        const dotSessionId = await saved()
+        if (record?.previous !== dotSessionId) return { dotSessionId }
+      } catch {
+        // Keep the workbench usable. Opening dot reports the underlying error.
+      }
+      return { dotUnavailable: true, dotSessionId: '' }
     },
     get() {
       task ??= resolve().finally(() => {

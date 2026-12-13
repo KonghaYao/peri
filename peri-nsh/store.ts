@@ -1,5 +1,7 @@
 import { batch, cleanup, computed, effect, lifecycle, signal, Storage, untracked, windowSize } from "nsh";
 import { locationKey, readWorkspace, snapshot, workspaceKey } from "./saved";
+import process from "process";
+import { openRecord, type WorkspaceRecord } from "./workspaceStorage";
 import {
   emptyDraft,
   workspace,
@@ -46,7 +48,9 @@ export const panel = signal<Sheet>("");
 export const tab = signal<"chats" | "sources">("chats");
 export const current = signal("");
 // The dot session id comes from the bridge config, never from local storage.
+export type DotMapping = { dotSessionId?: string; dotUnavailable?: boolean };
 export const dotSession = signal("");
+export const dotUnavailable = signal(false);
 export const dotLoading = signal(false);
 export const dotActive = computed(() => !!dotSession() && current() === dotSession());
 export const sourceId = signal("");
@@ -320,37 +324,54 @@ export function unlinkSession(id: string) {
 }
 // The bridge lists only sessions scoped to this workspace. Keep explicit local
 // moves, archives and tombstones when discovering sessions from another device.
-export function discover(items: SessionInfo[]) {
-  if (!allProjects().some((p) => p.id === "default")) return;
-  const sessions = { ...data().sessions };
-  let added = false;
-  for (const { sessionId } of items) {
-    if (!sessionId || sessionId === dotSession() || sessions[sessionId]) continue;
-    sessions[sessionId] = { project: "default" };
-    added = true;
+export function discover(items: SessionInfo[], mapping: DotMapping) {
+  if (mapping.dotUnavailable) {
+    dotUnavailable.set(true);
+    tell("dot 配置暂不可用，已暂停自动导入会话，请稍后刷新");
+    return;
   }
-  if (added) change({ sessions });
+  if (typeof mapping.dotSessionId === "string") {
+    dotSession.set(mapping.dotSessionId);
+    dotUnavailable.set(false);
+  }
+  if (dotUnavailable()) return;
+  const dot = dotSession();
+  const includeDefault = allProjects().some((p) => p.id === "default");
+  if (!includeDefault && !(dot && data().sessions[dot])) return;
+  const sessions = { ...data().sessions };
+  let changed = false;
+  // Clear a project link left by an import before the mapping was readable.
+  if (dot && sessions[dot]) {
+    delete sessions[dot];
+    changed = true;
+  }
+  if (includeDefault) {
+    for (const { sessionId } of items) {
+      if (!sessionId || sessionId === dot || sessions[sessionId]) continue;
+      sessions[sessionId] = { project: "default" };
+      changed = true;
+    }
+  }
+  if (changed) change({ sessions });
 }
 let flushTimer: number | undefined;
 let dirty = false;
 let storeKey = "";
-let previous: string | null = null;
+let record: WorkspaceRecord;
 let writing = Promise.resolve(true);
 let changedElsewhere = false;
 export function flush(): Promise<boolean> {
   clearTimeout(flushTimer);
   if (!dirty || !ready()) return writing;
   dirty = false;
-  const key = storeKey,
+  const target = record,
     body = snapshot(data());
   writing = writing.then(async () => {
     try {
-      if (changedElsewhere || (await Storage.getItem(key)) !== previous) {
+      if (changedElsewhere || !(await target.save(body))) {
         changedElsewhere = true;
         throw Error("其他窗口已修改数据。请先备份当前内容，再重新打开。");
       }
-      await Storage.setItem(key, body);
-      previous = body;
       storageError.set("");
       return true;
     } catch (e) {
@@ -364,7 +385,7 @@ export function flush(): Promise<boolean> {
 export function observe() {
   cleanup(
     Storage.on("change", (e) => {
-      if (e.key !== storeKey || previous === e.value || !ready()) return;
+      if (!ready() || (e.key !== null && e.key !== storeKey) || record.raw === e.value) return;
       changedElsewhere = true;
       storageError.set("另一个窗口已修改此工作区。请备份当前内容并重新打开。");
     }),
@@ -400,11 +421,13 @@ export async function remember() {
 }
 export async function switchWorkspace(path = "", expected = visit()) {
   if (activeThread()) throw Error("请先结束当前任务");
-  if (!(await flush())) throw Error("当前工作区未保存，无法切换");
+  const pending = flush();
+  if (!(await pending)) throw Error("当前工作区未保存，无法切换");
   const key = workspaceKey(path);
-  const raw = await Storage.getItem(key);
+  const target = await openRecord(key, Storage, process.dataDir);
+  const raw = target.raw;
   if (expected !== visit() || activeThread()) return false;
-  if (dirty) throw Error("当前工作区已更改，请保存后重试");
+  if (dirty || writing !== pending) throw Error("当前工作区已更改，请保存后重试");
   let saved: Workspace;
   try {
     saved = readWorkspace(raw);
@@ -414,7 +437,7 @@ export async function switchWorkspace(path = "", expected = visit()) {
   }
   batch(() => {
     storeKey = key;
-    previous = raw;
+    record = target;
     changedElsewhere = false;
     storageError.set("");
     unreadable.set(null);
@@ -424,6 +447,7 @@ export async function switchWorkspace(path = "", expected = visit()) {
     remote.set([]);
     cursor.set("");
     dotSession.set("");
+    dotUnavailable.set(false);
     epoch.update((n) => n + 1);
     navigate(saved.project || saved.projects[0]?.id || "");
     ready.set(true);

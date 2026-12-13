@@ -1,8 +1,9 @@
 import { timingSafeEqual } from 'node:crypto'
+import { fitsInput } from './input-size.mjs'
 
 export class HttpError extends Error {
-  constructor(status, message, code) {
-    super(message)
+  constructor(status, message, code, options) {
+    super(message, options)
     this.status = status
     this.code = code
   }
@@ -17,16 +18,15 @@ export function messageOf(error) {
 // Only expose error codes with a defined client recovery path.
 export function errorBody(error) {
   const result = { error: messageOf(error) }
-  if (['PERI_SCOPE', 'PERI_SESSION'].includes(error?.code)) result.code = error.code
+  if (['PERI_SCOPE', 'PERI_SESSION', 'INPUT_REJECTED', 'TURN_FAILED'].includes(error?.code)) result.code = error.code
   return result
 }
 
-// The web app is served by this origin. The plain native HTTP client has
-// no browser Origin and must prove possession of the startup pairing code.
-export function authorize(req, origin, pairingCode, instanceId) {
+// Origin protects against other pages, never against other local users.
+export function authorize(req, origin, pairingCode, instanceId, webSession) {
   const h = req.headers
   if (req.method !== 'POST') throw new HttpError(405, '此接口仅支持 POST')
-  for (const name of ['origin', 'content-type', 'x-peri-client', 'x-peri-instance', 'authorization']) {
+  for (const name of ['origin', 'content-type', 'x-peri-client', 'x-peri-instance', 'authorization', 'idempotency-key']) {
     if (req.headersDistinct[name]?.length > 1) throw new HttpError(400, '重复的请求头')
   }
   const client = h['x-peri-client']
@@ -38,12 +38,15 @@ export function authorize(req, origin, pairingCode, instanceId) {
     ) {
       throw new HttpError(403, '请从本地 Peri 工作台发起请求')
     }
-  } else {
-    const provided = Buffer.from(h.authorization || '')
-    const expected = Buffer.from('Bearer ' + pairingCode)
-    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
-      throw new HttpError(401, '请核对本次启动时终端显示的桌面配对码')
-    }
+  }
+  const provided = Buffer.from(h.authorization || '')
+  function matches(secret) {
+    if (!secret) return false
+    const expected = Buffer.from('Bearer ' + secret)
+    return provided.length === expected.length && timingSafeEqual(provided, expected)
+  }
+  if (!matches(pairingCode) && !(h.origin === origin && matches(webSession))) {
+    throw new HttpError(401, '请核对本次启动时终端显示的配对码')
   }
   // A workspace can change at the same loopback address after a restart.
   // Reject stale clients before reading the prompt or reserving a turn.
@@ -163,7 +166,7 @@ export function validate(method, body) {
       break
     case 'send':
       if (typeof body.text !== 'string' || !body.text.trim()) throw new HttpError(400, '请输入消息')
-      if (Buffer.byteLength(body.text) > 1024 * 1024) throw new HttpError(413, '消息超过 1 MiB')
+      if (!fitsInput(body.text)) throw new HttpError(413, '消息编码后超过 1 MiB，请精简内容')
       break
     case 'permission':
       if (!['approve', 'deny'].includes(body.optionId)) throw new HttpError(400, '请检查审批选项')

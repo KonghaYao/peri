@@ -21,7 +21,7 @@ import {
   threads,
 } from "../store";
 import { openHistorySession, openThread, refreshSessions } from "../history";
-import { discardProject, forgetThread, saveProject, updateThread, searchBodies, shared, copy } from "../actions";
+import { discardProject, forgetThread, saveProject, updateThread, searchBodies, shared, copy, type SearchFailure } from "../actions";
 import { guarded } from "../api";
 import { Btn, Empty, ink, rail, row } from "./controls";
 import { Action, Explain, Field, Primary, Rule, Section } from "./form";
@@ -32,7 +32,14 @@ export function Search() {
   const match = (s: string) => s.toLowerCase().includes(needle());
   const bodies = signal(new Set<string>());
   const pending = signal(false);
-  const failed = signal<string[]>([]);
+  const failed = signal<SearchFailure[]>([]);
+  function failureDetail() {
+    const first = failed()[0];
+    if (!first) return "";
+    const title = threads().find(t => t.id === first.sessionId)?.title || first.sessionId;
+    const reason = first.error instanceof Error ? first.error.message : String(first.error);
+    return failed().length + " 个聊天未能搜索 · " + title + " · " + reason;
+  }
   const more = signal(false);
   const batchSize = 12;
   let queued: string[] = [];
@@ -46,7 +53,7 @@ export function Search() {
   cleanup(cancel);
   async function scan(retry = false) {
     const generation = epoch();
-    const ids = retry ? failed().slice(0, batchSize) : queued.splice(0, batchSize);
+    const ids = retry ? failed().slice(0, batchSize).map(f => f.sessionId) : queued.splice(0, batchSize);
     controller = new AbortController();
     const { signal } = controller;
     pending.set(true);
@@ -121,7 +128,7 @@ export function Search() {
         <Explain>关键词过长。搜索聊天正文时请缩短到 4096 个字符以内。</Explain>
       </If>
       <If when={!pending() && failed().length}>
-        <Action label="重试搜索" detail="部分聊天正文未能搜索" icon="search" on={() => void scan(true)} />
+        <Action label="重试搜索" detail={failureDetail()} icon="search" on={() => void scan(true)} />
       </If>
       <If when={!pending() && more()}>
         <Action label="继续搜索聊天正文" icon="chevron-down" on={() => void scan()} />
@@ -377,7 +384,7 @@ function historyDetail(item: { sessionId: string; title: string; updated: number
         ":" +
         pad(d.getMinutes())
       : "";
-  const id = !item.title?.trim() || item.title === "新聊天" ? item.sessionId : "";
+  const id = !item.title?.trim() || item.title === "新聊天" || item.title === "新会话" ? item.sessionId : "";
   return [local, id].filter(Boolean).join(" · ");
 }
 export function History() {

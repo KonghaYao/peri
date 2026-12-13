@@ -1,34 +1,58 @@
 import { protocolError } from './agents.mjs'
-import { liveTool, textOf } from './projection.mjs'
+import { liveTool, textOf, userInput } from './projection.mjs'
 
-// Axum emits one JSON document per SSE event. Frame boundaries need not
-// coincide with fetch chunks or UTF-8 character boundaries.
+const frameLimit = 4 * 1024 * 1024
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+function parseData(event, lines) {
+  let data
+  try {
+    data = JSON.parse(lines.join('\n'))
+  } catch (error) {
+    throw protocolError(error)
+  }
+  if (!record(data)) throw protocolError()
+  if (event === 'item' && (typeof data.kind !== 'string' || typeof data.itemId !== 'string' ||
+      !record(data.payload) || typeof data.source?.agentId !== 'string')) throw protocolError()
+  if (data.type === 'agent.session.turn.item.done' && data.item?.role === 'assistant' &&
+      (!Array.isArray(data.item.content) || !data.item.content.every(record))) throw protocolError()
+  if (['agent.session.turn.completed', 'agent.session.turn.failed'].includes(data.type) &&
+      !record(data.turn)) throw protocolError()
+  return data
+}
+
+// LF never occurs inside another UTF-8 code point. Scan only new bytes and
+// bound every unfinished line and complete frame before decoding or parsing.
 export async function* events(body) {
   const decoder = new TextDecoder('utf-8', { fatal: true })
-  let buffer = ''
+  let event, id
+  let pending = '', frameBytes = 0
+  const lines = []
   for await (const bytes of body) {
-    buffer += decoder.decode(bytes, { stream: true })
-    let boundary
-    while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
-      const frame = buffer.slice(0, boundary.index)
-      buffer = buffer.slice(boundary.index + boundary[0].length)
-      let event, id
-      const lines = []
-      for (const line of frame.split(/\r?\n/)) {
-        if (line.startsWith('event:')) event = line.slice(6).trim()
-        if (line.startsWith('id:')) id = line.slice(3).trim()
-        if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
-      }
-      if (!lines.length) continue
-      let data
+    let offset = 0
+    while (offset < bytes.length) {
+      const lf = bytes.indexOf(10, offset)
+      const end = lf < 0 ? bytes.length : lf + 1
+      frameBytes += end - offset
+      if (frameBytes > frameLimit) throw protocolError()
       try {
-        data = JSON.parse(lines.join('\n'))
-      } catch {
-        throw protocolError()
+        pending += decoder.decode(bytes.subarray(offset, end), { stream: true })
+      } catch (error) {
+        throw protocolError(error)
       }
-      yield { event, id, data }
+      if (lf < 0) break
+      offset = end
+      const line = pending.slice(0, pending.endsWith('\r\n') ? -2 : -1)
+      pending = ''
+      if (!line) {
+        if (lines.length) yield { event, id, data: parseData(event, lines) }
+        lines.length = 0
+        frameBytes = 0
+        event = id = undefined
+      } else if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('id:')) id = line.slice(3).trim()
+      else if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
     }
-    if (buffer.length > 4 * 1024 * 1024) throw protocolError()
   }
 }
 
@@ -61,7 +85,7 @@ export function observeTurn({ sessionId, turnId, onEvent, after }) {
   // turn's root user boundary on its own session-specific stream.
   function item(row, id) {
     if (row.source?.agentId !== 'root' || row.payload?.recovered) return
-    if (row.kind === 'message' && row.payload?.role === 'user') {
+    if (userInput(row)) {
       belongs = row.itemId === turnId.replace(/^turn_/, 'itim_')
     }
     if (!belongs) return

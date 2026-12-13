@@ -16,11 +16,13 @@ import {
   network,
   openDesktop,
   openWeb,
+  pairWeb,
   payload,
   sent,
   started,
   storageOf,
   testCode,
+  webHeaders,
   workspaceKey,
   type Fixtures,
 } from "./helpers";
@@ -182,15 +184,45 @@ function storageWith(...ids: string[]) {
   return storageOf(w);
 }
 
-test("同源 web 自动连接并进入真实工作区", async () => {
-  const a = await openWeb();
+test("同源 web 配对前不发请求，配对后仅用本次网页凭据", async () => {
+  const session = webHeaders["X-Peri-Web-Session"];
+  const a = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "web",
+    clock: {},
+    storage: storageOf(),
+    network: network({
+      ["POST " + endpoint + "info"]: { body: info, headers: { "X-Peri-Web-Session": session } },
+    }),
+  });
+  await a.waitFor("本次配对码");
+  expect(a.requests()).toHaveLength(0);
+  await pairWeb(a);
+  await a.waitFor("消息");
+  expect(Object.values(sent(a, "info")[0].headers)).toContain("Bearer " + testCode);
+  expect(Object.values(sent(a, "list")[0].headers)).toContain("Bearer " + session);
+  expect(JSON.stringify(a.storage())).not.toContain(session);
+  expect(JSON.stringify(a.storage())).not.toContain(testCode);
   expect(a.shows("SuperAgent")).toBe(true);
   expect(a.shows("服务未就绪")).toBe(false);
   expect(sent(a, "info")).toHaveLength(1);
   expect(sent(a, "list")).toHaveLength(1);
 });
 
-test("同源 web 自动连接失败后可在欢迎卡片重试", async () => {
+test("网页没有收到启动凭据时不把配对码用于历史请求", async () => {
+  const a = await open("../App.tsx", {
+    platform: "web",
+    clock: {},
+    network: network({ ["POST " + endpoint + "info"]: { body: info } }),
+  });
+  await pairWeb(a);
+  await a.waitFor("重试连接");
+  expect(a.shows("未收到有效的网页凭据，请检查本机服务版本")).toBe(true);
+  expect(sent(a, "list")).toHaveLength(0);
+});
+
+test("同源 web 配对失败后可在欢迎卡片重试", async () => {
   let tries = 0;
   const a = await open("../App.tsx", {
     width: 1365,
@@ -201,11 +233,12 @@ test("同源 web 自动连接失败后可在欢迎卡片重试", async () => {
     network: {
       ["POST " + endpoint + "info"]: () => {
         tries++;
-        return tries === 1 ? { status: 503, body: { error: "服务未就绪" } } : { body: info };
+        return tries === 1 ? { status: 503, body: { error: "服务未就绪" } } : { body: info, headers: webHeaders };
       },
       ["POST " + endpoint + "list"]: { body: { sessions: [] } },
     },
   });
+  await pairWeb(a);
   await a.waitFor("重试连接");
   expect(a.shows("SuperAgent")).toBe(false);
   expect(a.shows("服务未就绪")).toBe(true);
@@ -244,17 +277,19 @@ test("欢迎卡片不写入演示存储或伪造连接", async () => {
       ["POST " + endpoint + "info"]: { status: 502, body: { error: "Peri 未运行" } },
     },
   });
+  await pairWeb(a);
   await a.waitFor("重试连接");
   expect(a.shows("SuperAgent")).toBe(false);
   expect(a.shows("Peri 未运行")).toBe(true);
   expect(a.storage()[workspaceKey]).toBe(undefined);
 });
 
-test("web 可查看工作区状态，不能手动改端口或配对码", async () => {
+test("web 可查看工作区状态，不能手动改端口，不显示已用配对码", async () => {
   const a = await openWeb();
   await a.press("连接设置");
   expect(a.shows("本机端口")).toBe(false);
   expect(a.shows("桌面配对码")).toBe(false);
+  expect(a.value("本次配对码")).toBe("");
   expect(a.texts().join(" ")).toContain(info.cwd);
 });
 
@@ -268,13 +303,14 @@ test("欢迎卡片在手机宽度内完整显示", async () => {
       ["POST " + endpoint + "info"]: { status: 502, body: { error: "Peri 未运行" } },
     },
   });
+  await pairWeb(a);
   await a.waitFor("重试连接");
   expect(a.layout("text:暂时无法打开工作区")?.clipped).toBe(false);
   expect(a.layout("text:重试连接")?.clipped).toBe(false);
   expect(a.layout("text:Peri 未运行")?.clipped).toBe(false);
 });
 
-test("同源 web 自动连接保留工作区草稿，不保存配对码", async () => {
+test("同源 web 配对后保留工作区草稿，不保存配对码", async () => {
   const a = await openWeb();
   await a.type("消息", "本机草稿");
   await a.waitUntil(() => JSON.stringify(a.storage()).includes("本机草稿"));
@@ -506,7 +542,7 @@ test("Web 启动已配置桌面程序时不传可执行路径", async () => {
   const a = await launch({
     platform: "web",
     network: {
-      ["POST " + endpoint + "info"]: { body: info },
+      ["POST " + endpoint + "info"]: { body: info, headers: webHeaders },
       ["POST " + endpoint + "list"]: { body: { sessions: [] } },
       ["POST " + endpoint + "desktop"]: { body: { opened: true } },
     },
@@ -616,6 +652,7 @@ test("损坏的存储不会触发以示例覆盖", async () => {
     storage: { [workspaceKey]: "{" },
     network: network(),
   });
+  await pairWeb(a);
   await a.waitFor("检查本地数据");
   await a.press("检查本地数据");
   await a.waitFor("导出未读取的记录");
@@ -769,6 +806,7 @@ test("存储异常时不能用快捷键打开示例", async () => {
     storage: { [workspaceKey]: "{" },
     network: network(),
   });
+  await pairWeb(a);
   await a.waitFor("重试连接");
   await a.keyboard.press("mod+k");
   expect(a.shows("搜索内容")).toBe(false);
@@ -821,6 +859,7 @@ test("真实工作区解析失败时保留原数据备份入口", async () => {
     storage: { [workspaceKey]: "{" },
     network: network(),
   });
+  await pairWeb(a);
   await a.waitFor("检查本地数据");
   await a.press("检查本地数据");
   await a.waitFor("导出未读取的记录");

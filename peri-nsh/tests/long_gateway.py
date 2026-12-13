@@ -1,17 +1,17 @@
 """Loopback Managed Agents fixture, upstream of the production Node bridge."""
 from contextlib import contextmanager
+from pairing import paired_client
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
-import subprocess
 import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 TITLE = "发布前的体验检查"
 QUESTION = "历史记录已核对，请整理最后两项。"
@@ -96,7 +96,8 @@ class Gateway(ThreadingHTTPServer):
         self.pages = {"items": 0, "turns": 0}
         self.reads = []
         self.served = set()
-        self.submitted = threading.Event()
+        self.changed = threading.Condition()
+        self.submissions = {}
         self.prompts = []
         self.index()
 
@@ -104,6 +105,30 @@ class Gateway(ThreadingHTTPServer):
         self.session["lastItemSeq"] = len(self.items)
         self.positions = {kind: {r["id"]: i for i, r in enumerate(rows, 1)}
                           for kind, rows in (("items", self.items), ("turns", self.turns))}
+
+    def submit(self, token, text):
+        """POST owns the history mutation, even if its HTTP response is lost."""
+        with self.changed:
+            if token in self.submissions:
+                return "existing" if self.submissions[token][0] == text else "conflict"
+            current = turn(self.sid, token, len(self.turns) + 1)
+            key = current["id"]
+            if key in self.positions["turns"]:
+                return "conflict"
+            reply = message(key, "assistant", REPLY)
+            self.prompts.append(text)
+            self.turns.append(current)
+            self.items.extend([message(key, "user", text), reply])
+            self.index()
+            self.submissions[token] = (text, len(self.items), current, reply)
+            self.changed.notify_all()
+            return "inserted"
+
+    def next_reply(self, after):
+        with self.changed:
+            return self.changed.wait_for(
+                lambda: next(((current, reply) for _, seq, current, reply in self.submissions.values()
+                              if seq > after), None), timeout=8)
 
     def history(self, kind, args):
         """Apply an exclusive item or turn cursor in either order, as in Mini."""
@@ -178,7 +203,12 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == path:
             return self.reply(server.session)
         if url.path == path + "/events":
-            return self.stream()
+            # A new reader subscribes at the tail before POST. Reconnects
+            # with an explicit cursor replay only submissions after that row.
+            with server.changed:
+                tail = str(server.session["lastItemSeq"])
+            after = parse_qs(url.query, keep_blank_values=True).get("afterSeq", [tail])[0]
+            return self.stream(int(after)) if after.isdecimal() else self.reply({}, 400)
         if url.path.startswith(path + "/turns/"):
             index = server.positions["turns"].get(url.path.split("/")[-1])
             if not index:
@@ -188,7 +218,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path not in (path + "/items", path + "/turns"):
             return self.reply({}, 404)
         try:
-            page = server.history(url.path.split("/")[-1], parse_qs(url.query, keep_blank_values=True))
+            with server.changed:
+                page = server.history(url.path.split("/")[-1], parse_qs(url.query, keep_blank_values=True))
         except (ValueError, KeyError):
             return self.reply(dict(error={"code": "invalid_query"}), 400)
         self.reply(page)
@@ -200,16 +231,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer " + server.key:
             return self.reply({}, 401)
         event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["events"][0]
-        server.prompts.append(event["input"][0]["content"][0]["text"])
         token = self.headers["Idempotency-Key"]
         try:
-            server.token = str(UUID(token))
+            UUID(token)
         except ValueError:
-            server.token = str(UUID(int=987654))
-        self.reply(dict(accepted=True, mode="turn", disposition="inserted", inputId=server.token), 202)
-        server.submitted.set()
+            token = str(uuid5(NAMESPACE_URL, server.sid + "/" + token))
+        disposition = server.submit(token, event["input"][0]["content"][0]["text"])
+        if disposition == "conflict":
+            return self.reply({"error": {"code": "input_conflict"}}, 409)
+        self.reply(dict(accepted=True, mode="turn", disposition=disposition, inputId=token), 202)
 
-    def stream(self):
+    def stream(self, after):
         server = self.server
         self.send_response(200)
         self.send_header("x-peri-swarm-contract", "1")
@@ -218,22 +250,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b": ready\n\n")
         self.close_connection = True
-        if not server.submitted.wait(8):
+        result = server.next_reply(after)
+        if not result:
             return
-        key = "turn_input_" + server.token
+        current, reply = result
+        key = current["id"]
 
         def frame(kind, **body):
             event = dict(type="agent.session.turn." + kind, session_id=server.sid, turn_id=key, **body)
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
 
-        reply = message(key, "assistant", REPLY)
-        for c in REPLY:
+        for c in reply["content"][0]["text"]:
             frame("output_text.delta", item_id=reply["id"], delta=c)
             time.sleep(.024)
-        server.turns.append(turn(server.sid, server.token, len(server.turns) + 1))
-        server.items.extend([message(key, "user", server.prompts[-1]), reply])
-        server.index()
-        frame("completed", turn=server.turns[-1])
+        frame("completed", turn=current)
 
 
 @contextmanager
@@ -244,18 +274,9 @@ def workbench(root, count):
         env = {key: os.environ[key] for key in ("PATH", "LANG", "TMPDIR", "SYSTEMROOT") if key in os.environ}
         env.update(HOME=path, PERI_SWARM_API_KEY=server.key, PERI_NSH_MINI_URL=f"http://127.0.0.1:{server.server_port}")
         log = Path(path) / "bridge.log"
-        with log.open("w") as sink, subprocess.Popen(
-                ["node", "bridge/server.mjs", "--cwd", path, "--port", "0"],
-                cwd=root, env=env, stdout=sink, stderr=sink) as node:
-            try:
-                deadline = time.monotonic() + 15
-                while "http://127.0.0.1:" not in log.read_text():
-                    if node.poll() is not None or time.monotonic() > deadline:
-                        raise RuntimeError("Node bridge failed to start: " + log.read_text()[-320:])
-                    time.sleep(.05)
-                origin = log.read_text().split("http://127.0.0.1:")[1].split("/")[0]
-                yield f"http://127.0.0.1:{int(origin)}/", server
-            finally:
-                node.terminate()
-                server.shutdown()
-                thread.join()
+        try:
+            with paired_client(root, env, ["--cwd", path, "--port", "0"], log) as open_ui:
+                yield open_ui, server
+        finally:
+            server.shutdown()
+            thread.join()

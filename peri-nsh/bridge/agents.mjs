@@ -3,9 +3,11 @@ import { HttpError } from './http-input.mjs'
 
 const sessions = '/v1/agents/sessions'
 const scopeError = () => new HttpError(409, '当前工作区没有这个 Mini 会话', 'PERI_SCOPE')
-export const protocolError = () => new HttpError(502, 'Mini 返回的会话数据不完整，请重新读取历史')
+export const protocolError = (cause) =>
+  new HttpError(502, 'Mini 返回的会话数据不完整，请重新读取历史', undefined, { cause })
 const errors = new Map([
   ['unknown_agent', '找不到这个 Mini 会话'],
+  ['session_conflict', '会话状态已变化，请重新打开会话'],
   ['turn_in_progress', '该会话有正在执行的回合，请重新打开会话继续观察'],
   ['model_not_supported', 'Mini 不支持该模型，请留空使用部署默认模型'],
   ['input_conflict', '消息标识已用于其他输入，请重新读取历史'],
@@ -66,7 +68,7 @@ export function createAgentClient({ cwd, baseUrl, apiKey, fetch: request = globa
         signal: combined,
         body: body && JSON.stringify(body),
       })
-      if (response.status !== expected) {
+      if (Array.isArray(expected) ? !expected.includes(response.status) : response.status !== expected) {
         const error = await response.json().catch(() => null)
         throw failure(response.status, error?.error?.code)
       }
@@ -76,11 +78,19 @@ export function createAgentClient({ cwd, baseUrl, apiKey, fetch: request = globa
         await response.body?.cancel()
         throw protocolError()
       }
-      return stream ? response.body : await response.json()
+      if (stream) {
+        if (!response.body) throw protocolError()
+        return response.body
+      }
+      return await response.json().catch((error) => {
+        if (error instanceof SyntaxError) throw protocolError(error)
+        throw error
+      })
     } catch (error) {
       if (error instanceof HttpError) throw error
       signal?.throwIfAborted()
-      throw new HttpError(502, timer.signal.aborted ? 'Mini 响应超时，请检查历史' : '无法连接本机 Mini，请检查服务状态')
+      const message = timer.signal.aborted ? 'Mini 响应超时，请检查历史' : '无法连接本机 Mini，请检查服务状态'
+      throw new HttpError(502, message, undefined, { cause: error })
     } finally {
       clearTimeout(deadline)
     }
@@ -109,15 +119,18 @@ export function createAgentClient({ cwd, baseUrl, apiKey, fetch: request = globa
     return scoped(await call(path(id), { signal }), id)
   }
 
-  async function prepare(sessionId, title, model) {
+  async function prepare(sessionId, title, model, { signal, creationId } = {}) {
     let row
     if (sessionId) {
-      if (model || title) throw new HttpError(400, '已有会话不能更换创建参数')
-      row = await get(sessionId)
+      if (model || title || creationId !== undefined) throw new HttpError(400, '已有会话不能更换创建参数')
+      row = await get(sessionId, signal)
     } else {
       // Mini orders list pages by logical ID. A time-ordered prefix keeps
       // recently created sessions discoverable on the first page.
-      const logicalId = prefix + Date.now() + '-' + randomUUID()
+      if (creationId !== undefined && !/^\d{13}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(creationId)) {
+        throw new HttpError(400, '请检查会话创建标识')
+      }
+      const logicalId = prefix + (creationId ?? (Date.now() + '-' + randomUUID()))
       const name = Array.from(title?.trim().replace(/\s+/g, ' ') ?? '').slice(0, 48).join('')
       const body = {
         logicalId,
@@ -125,7 +138,11 @@ export function createAgentClient({ cwd, baseUrl, apiKey, fetch: request = globa
         metadata: { nsh_workspace: workspace, ...(name && { nsh_title: name }) },
         ...(model && { agent: { model } }),
       }
-      row = scoped(await call(sessions, { body, expected: 201 }), logicalId)
+      // Mini attaches with HTTP 200 when a prior create committed but its reply was lost.
+      row = scoped(await call(sessions, { body, signal, expected: creationId ? [201, 200] : 201 }), logicalId)
+      if ((row.metadata.nsh_title ?? '') !== name || (model && row.agent?.model !== model)) {
+        throw new HttpError(409, '会话创建参数不匹配，请重新打开会话')
+      }
     }
     return { sessionId: row.id, ...(row.agent?.model && { model: row.agent.model }) }
   }

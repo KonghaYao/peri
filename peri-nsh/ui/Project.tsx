@@ -35,7 +35,8 @@ function Recent() {
             const id = () => i() === 0 ? "chats" : "sources";
             const selected = () => tab() === id();
             return (
-              <View role="button" accessibilityLabel={label()} onPress={() => tab.set(id())}
+              <View role="button" accessibilityLabel={label()} accessibilityState={{ selected: selected() }}
+                onPress={() => tab.set(id())}
                 class={hover} style={{ ...row, height: 46, gap: 7, borderBottomWidth: 2,
                   borderColor: selected() ? accent : "#00000000" }}>
                 <Text style={{ color: selected() ? accent : gray, fontSize: 14, fontWeight: selected() ? 600 : 450 }}>

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::{ErrorCode, ErrorKind, SwarmError};
+
 /// One ACP-shaped content block accepted by `POST /events`.
 ///
 /// S3 only supports `text`; any other tag is rejected as `invalid_input` by the
@@ -25,20 +27,38 @@ impl ContentBlock {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputKind {
     User,
     Control,
+    /// The target travels through both dispatchers and is part of the receipt fingerprint.
+    CancelTurn {
+        turn_id: String,
+    },
 }
 
 impl InputKind {
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Control => "control",
+            Self::CancelTurn { .. } => "cancel_turn",
         }
+    }
+
+    pub(crate) fn check_cancel_target(&self, current: Option<&str>) -> Result<(), SwarmError> {
+        if let Self::CancelTurn { turn_id } = self {
+            if current != Some(turn_id.as_str()) {
+                return Err(SwarmError::new(
+                    ErrorKind::Conflict,
+                    ErrorCode::SessionConflict,
+                    "the requested turn is no longer active",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -108,8 +128,11 @@ pub(crate) const OFFICIAL_CANCEL_EVENT: &str = "agent.session.input.cancel";
 impl InputSubmission {
     /// 原生控制输入和官方 cancel 共用同一取消判定。
     pub(crate) fn is_cancel(&self) -> bool {
-        self.kind == InputKind::Control
-            && self.effective_text().trim().eq_ignore_ascii_case("cancel")
+        match self.kind {
+            InputKind::User => false,
+            InputKind::Control => self.effective_text().trim().eq_ignore_ascii_case("cancel"),
+            InputKind::CancelTurn { .. } => true,
+        }
     }
 
     /// `inputId` is the idempotency key; the fingerprint is the SHA-256 of a

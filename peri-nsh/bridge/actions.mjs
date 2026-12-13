@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { HttpError } from './http-input.mjs'
-import { isActive } from './projection.mjs'
 import { protocolError } from './agents.mjs'
 
 const stale = () => new HttpError(409, '请求已结束或正在处理，请刷新会话')
@@ -94,11 +93,10 @@ export function createActions({ client, sessionId, turnId, onEvent, signal, onCa
     delivering = true
     try {
       if (method === 'cancel') {
-        // The public cancel event has no target field. Never send one on
-        // behalf of a stale browser whose turn has already ended.
-        const turn = await client.turn(sessionId, turnId, signal)
-        if (!isActive(turn)) throw stale()
-        const receipt = await client.post(sessionId, { type: 'agent.session.input.cancel' }, cancelKey, signal)
+        // Mini compares the public turn ID under admission, including queued turns.
+        if (!text(turnId)) throw protocolError()
+        const event = { type: 'agent.session.input.cancel', turn_id: turnId }
+        const receipt = await client.post(sessionId, event, cancelKey, signal)
         if (!receipt?.accepted || receipt.inputId !== cancelKey) throw protocolError()
         onEvent({ type: 'status', text: '已请求停止，正在等待回合结束…' })
         onCancel()

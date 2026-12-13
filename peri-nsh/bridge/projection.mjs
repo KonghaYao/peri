@@ -97,25 +97,25 @@ export function projectTurn(items, turn) {
   const messages = []
   for (const item of items) {
     if (item.type === 'message' && item.role === 'user') {
-      messages.push({ role: 'user', text: textOf(item.content) })
+      messages.push({ turnId: turn.id, role: 'user', text: textOf(item.content) })
     }
   }
   // Resume will replay all output for a live turn, including pending forms.
   if (!isActive(turn)) {
     const reply = assistant(items, turn)
-    if (reply.text || reply.tools || reply.thought) messages.push(reply)
+    if (reply.text || reply.tools || reply.thought) messages.push({ turnId: turn.id, ...reply })
   }
   return messages
 }
 
-export async function toolsFor(client, sessionId) {
-  const session = await client.get(sessionId)
+export async function toolsFor(client, sessionId, signal) {
+  const session = await client.get(sessionId, signal)
   const tools = []
   for (const tool of session.agent?.tools ?? []) {
     if (tool.type === 'mcp' && tool.server_label) tools.push({ name: tool.server_label, kind: 'mcp' })
   }
   const names = new Set()
-  for await (const page of client.pages(sessionId, 'items')) {
+  for await (const page of client.pages(sessionId, 'items', signal)) {
     for (const item of page.data) {
       if (item.type === 'function_call' && item.name) names.add(item.name)
     }
@@ -124,14 +124,22 @@ export async function toolsFor(client, sessionId) {
   return { tools }
 }
 
+// Mini preserves the input id, kind and source when it replaces an oversized
+// payload with a truncation marker. Such a row no longer carries a role.
+export function userInput(row) {
+  if (row.kind !== 'message' || row.source?.agentId !== 'root' || row.payload?.recovered === true) return false
+  if (row.payload?.role != null) return row.payload.role === 'user'
+  return row.truncated === true && row.payload?._truncated === true &&
+    typeof row.itemId === 'string' && /^itim_input_.+/.test(row.itemId)
+}
+
 // Locate the user's durable item rather than guessing from lastItemSeq, which
 // already includes the submission and can also include later output.
 export async function turnCursor(client, sessionId, turnId, signal) {
   const expected = turnId.replace(/^turn_/, 'itim_')
   for await (const page of client.pages(sessionId, 'items', signal, undefined, 'desc')) {
     if (!Array.isArray(page.items)) throw protocolError()
-    const row = page.items.find((item) => item.itemId === expected &&
-      item.source?.agentId === 'root' && item.payload?.role === 'user')
+    const row = page.items.find((item) => item.itemId === expected && userInput(item))
     if (row && Number.isSafeInteger(row.seq) && row.seq > 0) return row.seq - 1
   }
   throw protocolError()

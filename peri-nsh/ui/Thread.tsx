@@ -110,7 +110,7 @@ function Conversation() {
         </View>
       </If>
       <List testID="conversation" each={messages()} ref={view.attach}
-        style={{ flex: 1 }} contentStyle={{ paddingTop: 20, paddingBottom: 14, gap: 20 }}
+        style={{ flex: 1 }} contentStyle={{ paddingTop: 20 + view.topSpace(), paddingBottom: 14, gap: 20 }}
         estimatedItemSize={124} initialScrollAtEnd
         maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 72 }}
         onScroll={(e) => view.scroll(e.offset.y, e.size.height, e.contentSize.height)}
@@ -134,7 +134,7 @@ function Conversation() {
           </View>
         )}>
         {(item, index) => (
-          <View style={{ ...maxWidth, backgroundColor: marked() === item() ? "#FFF4CC" : paper, borderRadius: 10 }}>
+          <View ref={view.cell(item)} style={{ ...maxWidth, backgroundColor: marked() === item() ? "#FFF4CC" : paper, borderRadius: 10 }}>
             <ChatMessage message={() => messages().length ? item() : blank}
               retry={view.live() && index() === messages().length - 1 ? () => retry(index()) : undefined} />
           </View>

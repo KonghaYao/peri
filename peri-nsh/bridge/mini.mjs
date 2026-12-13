@@ -57,13 +57,34 @@ async function identity(root) {
 }
 
 async function savedKey(root) {
-  // mini.py writes shlex.quote values. Read just this single field without
-  // sourcing the file or interpreting shell expressions.
-  const entries = (await privateFile(root, 'env')).split('\n').filter((s) => s.startsWith('PERI_SWARM_API_KEY='))
-  if (entries.length !== 1) throw new Error('无法读取 Mini 服务密钥')
-  let value = entries[0].slice('PERI_SWARM_API_KEY='.length)
-  if (value.startsWith("'") && value.endsWith("'")) value = value.slice(1, -1).replaceAll("'\"'\"'", "'")
+  const entries = (await privateFile(root, 'env')).split(/\r?\n/).filter((s) => s.startsWith('PERI_SWARM_API_KEY='))
+  const invalid = new Error('无法读取 Mini 服务密钥')
+  if (entries.length !== 1) throw invalid
+  // Match mini.py's single shlex word without evaluating shell expressions.
+  const raw = entries[0].slice('PERI_SWARM_API_KEY='.length).replace(/^[ \t]+|[ \t]+$/g, '')
+  let value = '', quote = ''
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]
+    if (!quote && (c === "'" || c === '"')) quote = c
+    else if (quote === c) quote = ''
+    else if (c === '\\' && quote !== "'") {
+      if (++i >= raw.length) throw invalid
+      if (quote === '"' && !['"', '\\'].includes(raw[i])) value += '\\'
+      value += raw[i]
+    } else value += c
+  }
+  if (quote) throw invalid
   return key(value)
+}
+
+// Preserve the original diagnosis even if the supervisor also fails to drain.
+export async function failStartup(error, close) {
+  try {
+    await close()
+  } catch (cleanup) {
+    throw new AggregateError([error, cleanup], error.message + '。清理失败，' + cleanup.message, { cause: error })
+  }
+  throw error
 }
 
 // Global fetch can honor HTTP_PROXY even for loopback. Use a direct HTTP
@@ -154,19 +175,22 @@ async function managed(env, offline, signal) {
   let ended
   exit.then((code) => { ended = code })
   async function stop() {
-    if (ended !== undefined || !child.pid) return
+    if (!child.pid) return
     // The handle is always our foreground process. Never signal a PID read
     // from disk, or issue a global down that could stop a replacement.
-    child.kill('SIGTERM')
+    if (ended === undefined) child.kill('SIGTERM')
     const timer = new AbortController()
     try {
-      await Promise.race([
+      const result = await Promise.race([
         exit,
         wait(135_000, null, { signal: timer.signal }).then(() => {
           child.unref()
           throw new Error('Mini 仍在排空，请检查 mise run mini status 和 mise run mini logs')
         }),
       ])
+      if (result !== 0) {
+        throw new Error('Mini 主管进程异常退出（' + (child.signalCode ?? result) + '），请检查 mise run mini status 和 mise run mini logs')
+      }
     } finally {
       timer.abort()
     }
@@ -196,8 +220,7 @@ async function managed(env, offline, signal) {
       await wait(200, null, { signal: deadline })
     }
   } catch (error) {
-    await stop()
-    throw error
+    return failStartup(error, stop)
   }
 }
 
@@ -222,7 +245,6 @@ export async function connectMini({
       },
     }
   } catch (error) {
-    await instance.close()
-    throw error
+    return failStartup(error, instance.close)
   }
 }

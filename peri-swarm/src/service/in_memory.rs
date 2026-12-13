@@ -425,22 +425,21 @@ impl SwarmService for InMemorySwarmService {
 
         let row = self.require_session(logical_id).await?;
         let cancel_request = if submission.is_cancel() {
-            self.with_inner(|inner| {
-                inner
-                    .turns
-                    .get(logical_id.as_str())
-                    .map(|active| active.request_id.clone())
-            })
+            let active = self.with_inner(|inner| inner.turns.get(logical_id.as_str()).cloned());
+            // 与 actor 的取消门禁一致：没有 live turn 但持久 turn 仍未完成时，
+            // `session/cancel` 没有可达目标，不能只写一张“已受理”的收据。
+            if active.is_none()
+                && super::persisted_turn_resume_required(self.store.as_ref(), &row).await?
+            {
+                return Err(SwarmError::upstream_unavailable("session_resume_required"));
+            }
+            submission
+                .kind
+                .check_cancel_target(active.as_ref().map(|turn| turn.turn_id.as_str()))?;
+            active.map(|turn| turn.request_id)
         } else {
             None
         };
-        if submission.is_cancel() && cancel_request.is_none() {
-            // 与 actor 的取消门禁一致：没有 live turn 但持久 turn 仍未完成时，
-            // `session/cancel` 没有可达目标，不能只写一张“已受理”的收据。
-            if super::persisted_turn_resume_required(self.store.as_ref(), &row).await? {
-                return Err(SwarmError::upstream_unavailable("session_resume_required"));
-            }
-        }
         if submission.mode == InputMode::Turn
             && submission.kind == InputKind::User
             && row.state == SessionState::Running
@@ -489,7 +488,7 @@ impl SwarmService for InMemorySwarmService {
         if let Some(request_id) = cancel_request {
             self.cancel_turn(logical_id, &request_id).await?;
         }
-        if submission.kind == InputKind::Control || row.state == SessionState::Running {
+        if submission.kind != InputKind::User || row.state == SessionState::Running {
             let last_item_seq = self.last_seq(logical_id).await?;
             return Ok(InputOutcome::new(
                 input_id,

@@ -20,7 +20,8 @@ fi
 cd "$(dirname "$0")/.."
 test -f nsh.json && test -f App.tsx || { echo '找不到 Peri 源码。' >&2; exit 1; }
 
-if command -v nsh >/dev/null 2>&1 && [[ $(nsh --version) == 'nsh 0.9.0 '* ]]; then
+stable='^nsh 0\.9\.0([[:space:]]|$)'
+if command -v nsh >/dev/null 2>&1 && installed=$(nsh --version) && [[ $installed =~ $stable ]]; then
   cli=$(command -v nsh)
 else
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/peri-nsh.XXXXXXXX")

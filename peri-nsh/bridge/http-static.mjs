@@ -73,8 +73,9 @@ export async function staticFile(req, res, dist) {
     if (!rel || isAbsolute(rel) || rel.split(sep).some((part) => part.startsWith('.'))) throw missing
     info = await stat(file)
     if (!info.isFile()) throw missing
-  } catch {
-    throw missing
+  } catch (error) {
+    if (error === missing || ['ENOENT', 'ENOTDIR'].includes(error.code)) throw missing
+    throw new HttpError(500, '无法读取网页构建产物，请检查文件权限和存储状态', undefined, { cause: error })
   }
 
   res.writeHead(200, {

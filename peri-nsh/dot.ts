@@ -23,6 +23,7 @@ export async function openDot() {
   const generation = epoch(), page = visit();
   const valid = () => epoch() === generation && page === visit();
   if (dotLoading()) return;
+  busy.set(true);
   dotLoading.set(true);
   try {
     const result = await api<{ sessionId: string; recovered?: boolean }>("dot", {});
@@ -39,5 +40,6 @@ export async function openDot() {
     if (valid()) fail(e);
   } finally {
     dotLoading.set(false);
+    busy.set(false);
   }
 }

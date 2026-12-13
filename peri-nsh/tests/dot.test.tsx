@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { choices, endpoint, frame, info, network, openWeb, payload, sent, workspaceKey } from "./helpers";
+import { choices, endpoint, frame, info, network, openWeb, payload, sent, webHeaders, workspaceKey } from "./helpers";
 
 const dotId = "dot-1";
 const templates = [
@@ -141,7 +141,7 @@ test("刷新页面后 dot 仍使用同一会话", async () => {
   const second = await openWeb({
     storage: first.storage(),
     network: network({
-      ["POST " + endpoint + "info"]: { body: { ...info, dotSessionId: dotId } },
+      ["POST " + endpoint + "info"]: { headers: webHeaders, body: { ...info, dotSessionId: dotId } },
       ["POST " + endpoint + "dot"]: { body: { sessionId: dotId, recovered: false } },
       ["POST " + endpoint + "load"]: { body: { sessionId: dotId, status: "idle", messages: [{ role: "user", text: "刷新后的历史" }] } },
     }),

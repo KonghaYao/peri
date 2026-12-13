@@ -131,14 +131,14 @@ def exercise(page, jumps, report):
 
 def main(args):
     args.out.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as pw, workbench(args.root, COUNT) as (url, _):
+    with sync_playwright() as pw, workbench(args.root, COUNT) as (open_ui, _):
         browser = pw.chromium.launch(executable_path=args.chromium, headless=True,
             args=["--disable-dev-shm-usage", "--lang=zh-CN", "--enable-unsafe-swiftshader"])
         page = browser.new_page(viewport={"width": 1440, "height": 960}, locale="zh-CN")
         report = dict(chromium=browser.version, messages=COUNT, warmupJumps=WARMUP, jumps=args.jumps,
                       reopens=REOPENS, responses=0, samples={}, growth={}, errors=[], result="FAIL")
         try:
-            page.goto(url)
+            open_ui(page)
             exercise(page, args.jumps, report)
             report["result"] = "PASS"
         finally:

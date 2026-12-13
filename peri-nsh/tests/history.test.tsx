@@ -8,6 +8,7 @@ import {
   lastKey,
   network,
   openWeb,
+  pairWeb,
   payload,
   sent,
   started,
@@ -126,6 +127,7 @@ test("版本未知的本地记录保留原始内容并走导出路径", async ()
     storage: { [workspaceKey]: raw },
     network: network(),
   });
+  await pairWeb(a);
   await a.waitFor("检查本地数据");
   await a.press("检查本地数据");
   await a.waitFor("导出未读取的记录");

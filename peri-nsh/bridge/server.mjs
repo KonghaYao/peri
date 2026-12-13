@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { HttpError, authorize, readBody, messageOf, errorBody, validate } from './http-input.mjs'
 import { staticFile } from './http-static.mjs'
-import { connectMini } from './mini.mjs'
+import { connectMini, failStartup } from './mini.mjs'
 import { createTurns } from './http-turn.mjs'
 import { createDot, defaultConfigFile } from './dot.mjs'
 
@@ -19,6 +19,18 @@ function json(res, data, status = 200) {
   const body = JSON.stringify(data)
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
   res.end(body)
+}
+
+async function whileOpen(res, task) {
+  const controller = new AbortController()
+  const stop = () => controller.abort()
+  res.once('close', stop)
+  try {
+    const result = await task(controller.signal)
+    if (!res.destroyed) json(res, result)
+  } finally {
+    res.off('close', stop)
+  }
 }
 
 // A native UI never needs the service key, model credentials or database URLs.
@@ -41,9 +53,9 @@ function launcher(desktop, env, onExit) {
       const child = spawn(app.file, app.args, {
         cwd: app.cwd, detached: true, stdio: 'ignore', shell: false, env: clientEnv,
       })
-      child.once('exit', (code) => {
+      child.once('exit', (code, signal) => {
         running = false
-        onExit?.(code)
+        onExit?.(code, signal)
       })
       await once(child, 'spawn')
       child.unref()
@@ -55,7 +67,7 @@ function launcher(desktop, env, onExit) {
   }
 }
 
-function createApi({ cwd, desktop, transport, turns, dots, instanceId, launch, miniMode }) {
+function createApi({ cwd, desktop, transport, turns, dots, instanceId, webSession, launch, miniMode }) {
   let busy = false
   let reading = false
   let dotTask
@@ -73,35 +85,20 @@ function createApi({ cwd, desktop, transport, turns, dots, instanceId, launch, m
     if (res.destroyed) return
     validate(method, body)
     switch (method) {
-      case 'info': {
-        // The saved dot id lets the client keep that session out of project
-        // ownership. A broken config must not block the rest of the workbench;
-        // opening dot reports it in full.
-        let dotSessionId = ''
-        try {
-          dotSessionId = await dots.saved()
-        } catch {}
-        return json(res, { cwd, version: '1', backend: 'mini', miniMode, desktop: Boolean(desktop), instanceId, dotSessionId })
-      }
+      case 'info':
+        // Only an authenticated tab can resume after reload, without storing the pairing code.
+        if (req.headers.origin) res.setHeader('X-Peri-Web-Session', webSession)
+        return json(res, { cwd, version: '1', backend: 'mini', miniMode, desktop: Boolean(desktop), instanceId, ...await dots.mapping() })
       case 'list':
-        return json(res, await transport.list(body))
+        // Resolve the mapping after fetching the page, including on refresh.
+        return json(res, { ...await transport.list(body), ...await dots.mapping() })
       case 'tools':
-        return json(res, await transport.tools(body.sessionId))
+        return whileOpen(res, (signal) => transport.tools(body.sessionId, signal))
       case 'load':
       case 'search':
       case 'contains':
-      case 'export': {
-        const controller = new AbortController()
-        const stop = () => controller.abort()
-        res.once('close', stop)
-        try {
-          const result = await transport[method](body.sessionId, body, controller.signal)
-          if (!res.destroyed) json(res, result)
-          return
-        } finally {
-          res.off('close', stop)
-        }
-      }
+      case 'export':
+        return whileOpen(res, (signal) => transport[method](body.sessionId, body, signal))
       case 'desktop':
         return json(res, await launch())
       case 'cancel':
@@ -131,7 +128,9 @@ function createApi({ cwd, desktop, transport, turns, dots, instanceId, launch, m
         case 'resume':
           return await turns[method](body, res)
         case 'prepare':
-          return json(res, await transport.prepare(body.sessionId, body.title, body.model))
+          return await whileOpen(res, (signal) => transport.prepare(body.sessionId, body.title, body.model, {
+            signal, creationId: req.headers['idempotency-key'],
+          }))
       }
     } finally {
       busy = false
@@ -155,6 +154,7 @@ export async function startBridge({
   if (!(await stat(cwd)).isDirectory()) throw new Error('--cwd 应指向工作目录')
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('无效的端口号')
   const pairingCode = randomBytes(18).toString('base64url')
+  const webSession = randomBytes(32).toString('base64url')
   const instanceId = randomUUID()
   const launch = launcher(desktop, env, onDesktopExit)
   let host, origin, shutdown, mini, turns, api
@@ -179,7 +179,7 @@ export async function startBridge({
         }
         if (!api || shutdown) throw new HttpError(503, '服务尚未就绪或正在关闭')
         if (req.url.startsWith('/api/')) {
-          authorize(req, origin, pairingCode, instanceId)
+          authorize(req, origin, pairingCode, instanceId, webSession)
           await api(req, res)
         } else {
           await staticFile(req, res, dist)
@@ -221,7 +221,7 @@ export async function startBridge({
     signal?.throwIfAborted()
     turns = createTurns(transport)
     const dots = createDot({ cwd, transport, file: dotFile ?? defaultConfigFile(env) })
-    api = createApi({ cwd, desktop, transport, turns, dots, instanceId, launch, miniMode: mini?.mode ?? 'external' })
+    api = createApi({ cwd, desktop, transport, turns, dots, instanceId, webSession, launch, miniMode: mini?.mode ?? 'external' })
     mini?.exited?.then(() => {
       if (shutdown) return
       console.error('托管的 Mini 已退出，请检查 mise run mini logs 后重新启动工作台')
@@ -230,12 +230,16 @@ export async function startBridge({
     })
     return { origin, pairingCode, launch, close }
   } catch (error) {
-    await close()
-    throw error
+    return failStartup(error, close)
   }
 }
 
-export async function runCli(args = process.argv.slice(2), desktop) {
+function announce({ origin, pairingCode }) {
+  console.log('Peri · ' + origin + '/')
+  if (process.stderr.isTTY) console.error('本次配对码  ' + pairingCode)
+}
+
+export async function runCli(args = process.argv.slice(2), desktop, ready = announce) {
   const { values } = parseArgs({
     args,
     options: {
@@ -273,22 +277,23 @@ export async function runCli(args = process.argv.slice(2), desktop) {
     const auto = Boolean(desktop || values.launch)
     bridge = await startBridge({
       ...values, port, desktop: desktop ?? values.desktop, signal: controller.signal,
-      onDesktopExit: auto ? (code) => {
-        if (code) {
-          console.error('桌面应用未正常退出，请检查 NSH 桌面运行环境')
+      onDesktopExit: auto ? (code, signal) => {
+        if (code !== 0) {
+          console.error('桌面应用未正常退出（' + (signal ?? code) + '），请检查 NSH 桌面运行环境')
           process.exitCode = 1
         }
         close()
       } : undefined,
     })
     if (controller.signal.aborted) return await bridge.close()
-    console.log('Peri · ' + bridge.origin + '/')
-    if (process.stderr.isTTY) console.error('桌面配对码  ' + bridge.pairingCode)
+    ready({ origin: bridge.origin, pairingCode: bridge.pairingCode })
     if (auto) await bridge.launch()
   } catch (error) {
     for (const event of signals) process.off(event, close)
+    if (!controller.signal.aborted || error instanceof AggregateError) {
+      return failStartup(error, () => bridge?.close())
+    }
     await bridge?.close()
-    if (!controller.signal.aborted) throw error
   }
 }
 

@@ -1,5 +1,5 @@
-import { Text, View, signal } from "nsh";
-import { api } from "../api";
+import { Text, View, cleanup, signal } from "nsh";
+import { post } from "../api";
 import { thread } from "../store";
 import { Action, Explain, Section } from "./form";
 import { gray, ink } from "./controls";
@@ -7,6 +7,8 @@ import { gray, ink } from "./controls";
 type Tool = { name: string; kind: "called" | "mcp"; description?: string };
 export function Tools() {
   const id = thread()?.sessionId;
+  const controller = new AbortController();
+  cleanup(() => controller.abort());
   const tools = signal<Tool[]>([]);
   const error = signal("");
   const loading = signal(false);
@@ -15,11 +17,14 @@ export function Tools() {
     error.set("");
     loading.set(true);
     try {
-      tools.set((await api<{ tools: Tool[] }>("tools", { sessionId: id })).tools);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      const response = await post("tools", { sessionId: id }, signal);
+      const result = await response.json() as { tools: Tool[] };
+      if (!controller.signal.aborted) tools.set(result.tools);
     } catch (e) {
-      error.set(String(e));
+      if (!controller.signal.aborted) error.set(String(e));
     } finally {
-      loading.set(false);
+      if (!controller.signal.aborted) loading.set(false);
     }
   }
   if (id) void refresh();

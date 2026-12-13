@@ -7,6 +7,8 @@ const pageSize = 64
 const cacheBudget = 16 * 1024 * 1024
 const cacheSessions = 4
 const cacheTTL = 60_000
+const sessionPending = (session) => session.status === 'in_progress' || session.status === 'requires_action'
+const activeTurn = (page) => page.groups.find((group) => group.active)?.turn
 
 // Cursors are valid only for this bridge and session. Both upstream cursors are
 // exclusive: use the opener for an older page and the last item for a newer one.
@@ -309,10 +311,12 @@ export function createHistory(client) {
   const cache = searchCache()
   const cursor = cursors()
 
-  function view(session, { groups, older, newer, ...extra }) {
+  function view(session, page, turnId = activeTurn(page)) {
+    const { groups, older, newer, ...extra } = page
     const sessionId = session.id
-    const turnId = groups.find((group) => group.active)?.turn
-    const status = turnId && session.status !== 'requires_action' ? 'in_progress' : session.status
+    // An older or filtered page may not contain the live turn at all.
+    let status = sessionPending(session) ? 'idle' : session.status
+    if (turnId) status = session.status === 'requires_action' ? 'requires_action' : 'in_progress'
     return {
       sessionId, status, messages: groups.flatMap((group) => group.messages), ...extra,
       ...(turnId && { turnId }),
@@ -353,8 +357,21 @@ export function createHistory(client) {
   return {
     async load(id, options = {}, signal) {
       const start = cursor.decode(id, options.cursor)
-      const session = await client.get(id, signal)
-      return view(session, await windowOf(client, id, signal, start))
+      let session = await client.get(id, signal)
+      let page = await windowOf(client, id, signal, start)
+      if (sessionPending(session) && !page.newer && !activeTurn(page)) {
+        // Items precede turn metadata. If the turn just ended, the original
+        // tail may lack its final output. Refresh both snapshots once.
+        session = await client.get(id, signal)
+        page = await windowOf(client, id, signal, start)
+        if (!start.item && sessionPending(session) && !activeTurn(page)) {
+          // A truncated opener is only present in the raw log. Resume using
+          // the actual live turn, never the last displayed (terminal) one.
+          const latest = await client.pages(id, 'turns', signal, undefined, 'desc', pageSize).next()
+          return view(session, page, latest.value?.data.find(isActive)?.id)
+        }
+      }
+      return view(session, page)
     },
     async search(id, { query, index }, signal) {
       const session = await client.get(id, signal)

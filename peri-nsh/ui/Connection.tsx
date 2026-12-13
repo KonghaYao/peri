@@ -41,7 +41,7 @@ export function Restore() {
 }
 export function Connect() {
   const address = signal(port()),
-    secret = signal(pairing());
+    secret = signal(web ? "" : pairing());
   unreadable.set(null);
   pending.set("");
   return (
@@ -51,14 +51,14 @@ export function Connect() {
       </Explain>
       <If when={!web}>
         <Field label="本机端口" value={address()} set={address.set} />
-        <Field
-          label="桌面配对码"
-          masked
-          placeholder="从启动服务的终端复制"
-          value={secret()}
-          set={secret.set}
-        />
       </If>
+      <Field
+        label={web ? "本次配对码" : "桌面配对码"}
+        masked
+        placeholder={web ? "仅在服务重启后需要填写" : "从启动服务的终端复制"}
+        value={secret()}
+        set={secret.set}
+      />
       <Explain>
         {miniMode() === "managed" ? "由客户端启动 Mini，退出启动器时一起关闭。" :
           miniMode() === "external" ? "已连接外部 Mini。退出客户端不会关闭该服务。" :
@@ -66,7 +66,7 @@ export function Connect() {
       </Explain>
       <Primary
         label={busy() ? "正在连接…" : ready() ? "重新连接" : "连接本机 Peri"}
-        on={() => void connect(address(), secret())}
+        on={() => void connect(address(), web && !secret().trim() ? pairing() : secret())}
         disabled={busy() || !!activeThread()}
       />
       <Action label="Peri 会话" icon="clock-3" on={() => show("history")} />

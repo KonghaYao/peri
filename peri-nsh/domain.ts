@@ -27,6 +27,7 @@ export type ToolEntry = {
 };
 export type Usage = { used: number; size: number };
 export type Message = {
+  turnId?: string;
   role: "assistant" | "user";
   text: string;
   files?: string[];
@@ -61,7 +62,12 @@ export type Source = {
   mime?: string;
 };
 export type Project = { id: string; title: string; instructions: string };
-export type Draft = { text: string; sources: string[]; model?: string };
+export type Draft = {
+  text: string;
+  sources: string[];
+  model?: string;
+  unconfirmed?: { turnId: string; digest: string };
+};
 export type SessionLink = { project: string; archived?: boolean; position?: number };
 export type SessionInfo = { sessionId: string; title: string; updatedAt?: string };
 export type ThreadState = {

@@ -18,7 +18,19 @@ const defined = (s: unknown) => text(s) && !!s.trim();
 const optionalText = (s: unknown) => s === undefined || text(s);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 function validDraft(d: Draft) {
-  return text(d?.text) && strings(d.sources) && optionalText(d.model);
+  const retry = d?.unconfirmed;
+  return text(d?.text) && strings(d.sources) && optionalText(d.model)
+    && (retry === undefined || (object(retry) && text(retry.turnId) && /^[a-zA-Z0-9_-]{1,128}$/.test(retry.turnId)
+      && text(retry.digest) && /^[a-f0-9]{64}$/.test(retry.digest)));
+}
+function cleanDraft(d: Draft) {
+  const retry = d.unconfirmed;
+  return {
+    text: d.text,
+    sources: [...d.sources],
+    ...(text(d.model) ? { model: d.model } : {}),
+    ...(retry && { unconfirmed: { turnId: retry.turnId, digest: retry.digest } }),
+  };
 }
 function validProject(p: Project) {
   return defined(p?.id) && defined(p.title) && text(p.instructions);
@@ -51,19 +63,10 @@ function cleanWorkspace(w: Workspace): Workspace {
       body: s.body,
       ...(text(s.mime) ? { mime: s.mime } : {}),
     })),
-    drafts: Object.fromEntries(
-      Object.entries(w.drafts).map(([key, d]) => [
-        key,
-        {
-          text: d.text,
-          sources: [...d.sources],
-          ...(text(d.model) ? { model: d.model } : {}),
-        },
-      ]),
-    ),
+    drafts: Object.fromEntries(Object.entries(w.drafts).map(([key, d]) => [key, cleanDraft(d)])),
     ...(w.queued && Object.keys(w.queued).length ? {
       queued: Object.fromEntries(
-        Object.entries(w.queued).map(([key, d]) => [key, { text: d.text, sources: [...d.sources] }]),
+        Object.entries(w.queued).map(([key, d]) => [key, cleanDraft(d)]),
       ),
     } : {}),
     project: w.project,

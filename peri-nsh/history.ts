@@ -1,5 +1,5 @@
 import { batch, signal } from "nsh";
-import { api, post } from "./api";
+import { api, post, type HistoryPage } from "./api";
 import {
   activeThread,
   close,
@@ -13,12 +13,10 @@ import {
   remote,
   tell,
   threads,
-  visit,
 } from "./store";
 import { resume } from "./turn";
-import type { Message, SessionInfo } from "./domain";
+import type { Message } from "./domain";
 
-type HistoryPage = { sessions: SessionInfo[]; nextCursor?: string };
 export type History = {
   older?: string;
   newer?: string;
@@ -105,10 +103,10 @@ export function openThread(id: string, query = "") {
     current.set(id);
     close();
   } else navigate(target.project, id);
-  const page = visit();
-  void loadHistory(id, true).then(() => {
-    if (query && current() === id && visit() === page) searchIntent.set({ id, query });
-  });
+  // Consume the intent on navigation. A slow load must never overwrite a
+  // newer query typed inside this same conversation.
+  searchIntent.set(query ? { id, query } : undefined);
+  void loadHistory(id, true);
 }
 
 export const openHistorySession = openThread;
@@ -126,7 +124,7 @@ export async function refreshSessions(more = false) {
     seen.add(t.sessionId);
   }
   batch(() => {
-    discover(items);
+    discover(items, result);
     remote.set(items);
     cursor.set(result.nextCursor || "");
   });

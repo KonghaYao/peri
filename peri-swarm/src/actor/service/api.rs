@@ -508,7 +508,7 @@ impl AcpSwarmService {
 
         // A lost approval or cancellation belongs to the dead host. Neither
         // is authority to start a replacement or schedule its durable queue.
-        if submission.kind == InputKind::Control {
+        if submission.kind != InputKind::User {
             // #732: a cancel must reconcile an ownerless open turn instead of
             // acknowledging a no-op. With a live turn the slot check below
             // still binds the cancel to that turn.
@@ -638,18 +638,24 @@ impl AcpSwarmService {
                         .await?;
                     return Ok(outcome);
                 }
+                // Admission ties the public turn ID to this slot (or queued
+                // reservation). Never retarget a stale UI action to its successor.
+                let turn_id = runtime.log.accepted_turn_id();
+                submission.kind.check_cancel_target(turn_id.as_deref())?;
                 if let Some(target) = cancel_target.as_deref() {
                     drop(admission.take());
                     self.cancel_turn(logical_id, Some(target))
                         .await
                         .map_err(cancel_delivery_failure)?;
-                } else if let Some(turn_id) = runtime.log.accepted_turn_id() {
+                } else if let Some(turn_id) = turn_id {
                     runtime
                         .log
                         .cancel_unstarted_turn(&turn_id)
                         .await
                         .map_err(cancel_delivery_failure)?;
                 }
+            } else {
+                submission.kind.check_cancel_target(None)?;
             }
         }
         if submission.kind != InputKind::User {

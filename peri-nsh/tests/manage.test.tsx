@@ -186,18 +186,31 @@ test("选择九个文件不会静默截断，八个文本文件可一次添加",
   expect((await saved(a)).drafts["p:super"].sources).toHaveLength(8);
 });
 
+test("项目标签向辅助技术报告当前选择", async () => {
+  const a = await launch();
+  expect(a.accessibility("label:最近聊天")?.selected).toBe(true);
+  expect(a.accessibility("label:项目来源")?.selected).toBe(false);
+  await a.press("项目来源");
+  expect(a.accessibility("label:最近聊天")?.selected).toBe(false);
+  expect(a.accessibility("label:项目来源")?.selected).toBe(true);
+});
+
 test("真实会话列表为无标题会话显示本地日期和会话标识", async () => {
   const w = fixture();
   w.sessions["a-01"] = { project: "super" };
   w.sessions["a-02"] = { project: "super" };
+  w.sessions["a-03"] = { project: "super" };
+  w.sessions["a-04"] = { project: "super" };
   const a = await launch({
     storage: storageOf(w),
     network: network({
       ["POST " + endpoint + "list"]: {
         body: {
           sessions: [
-            { sessionId: "a-01", title: "新聊天", updatedAt: "2026-05-23T15:35:00" },
+            { sessionId: "a-01", title: "新会话", updatedAt: "2026-05-23T15:35:00" },
             { sessionId: "a-02", title: "", updatedAt: "无法解析" },
+            { sessionId: "a-03", title: "新聊天", updatedAt: "2026-05-23T15:35:00" },
+            { sessionId: "a-04", title: "有标题会话", updatedAt: "2026-05-23T15:35:00" },
           ],
         },
       },
@@ -208,6 +221,9 @@ test("真实会话列表为无标题会话显示本地日期和会话标识", as
   const labels = a.texts().join(" ");
   expect(labels).toContain("2026年5月23日 15:35 · a-01");
   expect(labels).toContain("a-02");
+  expect(labels).toContain("2026年5月23日 15:35 · a-03");
+  expect(labels).toContain("有标题会话");
+  expect(labels).not.toContain("a-04");
   expect(labels).not.toContain("NaN");
 });
 

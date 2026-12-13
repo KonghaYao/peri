@@ -45,6 +45,7 @@ async function setup(t, { cwd, dotFile, transport }) {
   const headers = {
     'Content-Type': 'application/json',
     Origin: bridge.origin,
+    Authorization: 'Bearer ' + bridge.pairingCode,
     'X-Peri-Client': 'nsh-1',
   }
   const post = async (method, body = {}, expected = 200) => {
@@ -67,6 +68,7 @@ test('dot · first open persists one session and every reopen reuses it', async 
   const first = host()
   const a = await setup(t, { cwd, dotFile: file, transport: first.transport })
   assert.equal(a.info.dotSessionId, '')
+  assert.notEqual(a.info.dotUnavailable, true)
   const created = await a.post('dot')
   assert.deepEqual(created, { sessionId: 'dot-1', recovered: false })
   assert.deepEqual(first.state.calls, [undefined])
@@ -153,6 +155,7 @@ test('dot · a broken config is reported and left byte-for-byte in place', async
   await writeFile(file, broken)
   const state = { calls: [] }
   const transport = {
+    async list() { return { sessions: [] } },
     async close() {},
     async prepare(id) {
       state.calls.push(id)
@@ -160,8 +163,9 @@ test('dot · a broken config is reported and left byte-for-byte in place', async
     },
   }
   const { post, info } = await setup(t, { cwd, dotFile: file, transport })
-  // Info still works; only opening dot reports the damaged record.
   assert.equal(info.dotSessionId, '')
+  assert.equal(info.dotUnavailable, true)
+  assert.deepEqual(await post('list'), { sessions: [], dotSessionId: '', dotUnavailable: true })
   const error = await post('dot', {}, 500)
   assert.match(error.error, /dot 配置文件不可用/)
   assert.match(error.error, /未做任何修改/)

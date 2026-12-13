@@ -230,6 +230,8 @@ async function panelRequest<T>(
   }
 }
 
+export type SearchFailure = { sessionId: string; error: unknown };
+
 // Keep backend work bounded even if the workspace has hundreds of visited sessions.
 export async function searchBodies(
   ids: string[],
@@ -238,7 +240,7 @@ export async function searchBodies(
   found: (id: string) => void,
 ) {
   let next = 0;
-  const failed: string[] = [];
+  const failed: SearchFailure[] = [];
   async function worker() {
     while (!signal.aborted && next < ids.length) {
       const sessionId = ids[next++];
@@ -249,8 +251,8 @@ export async function searchBodies(
         if (result.sessionId !== sessionId || typeof result.matched !== "boolean")
           throw Error("搜索结果与所选会话不匹配");
         if (!signal.aborted && result.matched) found(sessionId);
-      } catch {
-        if (!signal.aborted) failed.push(sessionId);
+      } catch (error) {
+        if (!signal.aborted) failed.push({ sessionId, error });
       }
     }
   }
@@ -273,6 +275,16 @@ export async function shared(signal: AbortSignal) {
       !result.messages.every((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.text === "string")
     )
       throw Error("导出内容与所选会话不匹配");
+    // A failed delivery may exist only on this client. A lost receipt, on
+    // the other hand, can already have a durable opener with the same id.
+    const failure = t.messages.at(-1);
+    if (failure?.failed && state?.error) {
+      const input = t.messages.at(-2);
+      const saved = result.messages.filter(m => failure.turnId && m.turnId === failure.turnId);
+      if (failure.retry && input?.role === "user" && !saved.some(m => m.role === "user"))
+        result.messages.push(input);
+      if (!saved.some(m => m.role === "assistant" && m.failed)) result.messages.push(failure);
+    }
     // The full transcript belongs only to this share preview, never the history cache.
     return markdown({ ...t, messages: result.messages });
   }

@@ -62,8 +62,9 @@ async function setup(t) {
         return page([state.session], { has_more: true })
       }
       if (path === pathBase + '/events') {
-        if (!body) return state.stream(endpoint.searchParams)
+        if (!body) return state.stream(endpoint.searchParams, options.signal)
         state.events.push({ key: options.headers['Idempotency-Key'], body })
+        if (body.events[0].type === 'agent.session.input.cancel') return state.cancel(state.events.at(-1))
         return json({ inputId: state.token, accepted: true, mode: 'turn', disposition: 'inserted', lastItemSeq: 1 }, 202)
       }
       if (path === pathBase + '/items') return state.items(endpoint.searchParams, options.signal)
@@ -159,7 +160,7 @@ test('history follows item cursors and links tool output, plan, reasoning and co
   state.session.status = 'requires_action'
   const pending = await api.load(sessionId)
   assert.equal(pending.turnId, turn_id)
-  assert.deepEqual(pending.messages, [{ role: 'user', text: 'go' }])
+  assert.deepEqual(pending.messages, [{ turnId: turn_id, role: 'user', text: 'go' }])
 })
 
 function item(kind, itemId, payload, seq, origin = source) {
@@ -254,11 +255,9 @@ test('active turn controls enforce request kind, one answer, full form shape and
   const answers = []
   const frames = []
   const sessionId = 'owned'
-  let status = 'waiting'
   const actions = createActions({
     sessionId, turnId, signal: new AbortController().signal, onEvent: (frame) => frames.push(frame),
     onCancel() {}, client: {
-      turn: async () => ({ status }),
       async post(id, event, key) {
         answers.push({ id, event })
         return { requestId: event.request_id, accepted: true, inputId: key }
@@ -304,10 +303,64 @@ test('active turn controls enforce request kind, one answer, full form shape and
   await actions.control('permission', { requestId: approval.request_id, optionId: 'deny' })
   assert.deepEqual(answers[1].event.response, { type: 'mcp_tool_call', decision: 'deny' })
   await actions.control('cancel', {})
-  assert.deepEqual(answers[2].event, { type: 'agent.session.input.cancel' })
-  status = 'completed'
-  await assert.rejects(actions.control('cancel', {}), { status: 409 })
+  assert.deepEqual(answers[2].event, { type: 'agent.session.input.cancel', turn_id: turnId })
   assert.equal(answers.length, 3)
+})
+
+test('a rejected Stop stays targeted and never falls back to session cancellation', async () => {
+  const calls = []
+  const turnId = 'turn_input_' + randomUUID()
+  const actions = createActions({
+    sessionId: 'owned', turnId, signal: new AbortController().signal,
+    onEvent: () => assert.fail('Stop was not accepted'),
+    onCancel: () => assert.fail('Stop was not accepted'),
+    client: {
+      async post(id, event, key) {
+        calls.push({ id, event, key })
+        throw Object.assign(new Error('stale turn'), { status: 409 })
+      },
+    },
+  })
+  await assert.rejects(actions.control('cancel', {}), { status: 409 })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].event, { type: 'agent.session.input.cancel', turn_id: turnId })
+})
+
+test('Stop replays its target and key after a lost receipt and probes despite unrelated SSE traffic', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { api, state, send, sessionId } = await setup(t)
+  const ready = Promise.withResolvers()
+  let source, streamSignal
+  state.stream = (_, signal) => {
+    streamSignal = signal
+    const body = new ReadableStream({
+      start(controller) {
+        source = controller
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true })
+      },
+    })
+    return new Response(body, { headers: { ...contract, 'content-type': 'text/event-stream' } })
+  }
+  state.items = () => page([], { logicalId: sessionId })
+  state.cancel = ({ key }) => {
+    state.turn.status = 'cancelled'
+    if (state.events.length === 2) throw new TypeError('lost response')
+    return json({ inputId: key, accepted: true, mode: 'turn', disposition: 'existing' }, 202)
+  }
+  const pending = api.send({ ...send, text: 'stop me', onControl: ready.resolve })
+  const control = await ready.promise
+  await assert.rejects(control('cancel', {}), { status: 502 })
+  await control('cancel', {})
+  assert.deepEqual(state.events[1].body.events, [{ type: 'agent.session.input.cancel', turn_id: state.turnId }])
+  assert.deepEqual(state.events[1], state.events[2])
+  assert.notEqual(state.events[1].key, state.token)
+  t.mock.timers.tick(300)
+  source.enqueue(new TextEncoder().encode('event: other\ndata: {}\n\n'))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(streamSignal.aborted, false)
+  t.mock.timers.tick(100)
+  assert.equal(streamSignal.aborted, true)
+  assert.equal((await pending).stopReason, 'cancelled')
 })
 
 test('a mismatched item page cannot cross the verified session boundary', async (t) => {
@@ -341,6 +394,7 @@ test('a terminal SSE frame racing the control receipt does not abort an accepted
   const cancelled = turns.control('cancel', { turnId: 'run' })
   await sending
   assert.equal(res.result.stopReason, 'cancelled')
+  res.emit('close')
   acknowledged.resolve()
   assert.deepEqual(await cancelled, { ok: true })
   await assert.rejects(turns.control('cancel', { turnId: 'run' }), { status: 409 })
@@ -534,7 +588,7 @@ test('history handles empty sessions and does not cache a waiting turn as termin
   const pending = await api.search(sessionId, { query: 'q0', index: 0 })
   assert.equal(pending.turnId, turns[0].id)
   assert.equal(pending.status, 'requires_action')
-  assert.deepEqual(pending.messages, [{ text: 'q0', role: 'user' }])
+  assert.deepEqual(pending.messages, [{ turnId: turns[0].id, text: 'q0', role: 'user' }])
   state.session.status = 'idle'
   turns[0].status = 'failed'
   const failed = await api.search(sessionId, { query: '失败', index: 0 })

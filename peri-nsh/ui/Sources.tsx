@@ -28,7 +28,7 @@ import { Btn, Empty, gray, ink, row } from "./controls";
 const kind = signal<Source["kind"]>("note");
 const attachNew = signal(true);
 const limits =
-  "单个文件最多 1 MiB，每次最多 8 个、合计 2 MiB。工作区资料总上限为 3 MiB。发送时消息和附件合计最多 1 MiB。";
+  "单个文件最多 1 MiB，每次最多 8 个、合计 2 MiB。工作区资料总上限为 3 MiB。发送时消息和附件编码后合计最多 1 MiB。";
 const location = (id: string) => data().projects.find((p) => p.id === id)?.title || "未分组";
 function startNote(link: boolean, attach: boolean) {
   kind.set(link ? "link" : "note");

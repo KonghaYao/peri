@@ -2,6 +2,49 @@ use super::replay_support::*;
 use super::*;
 
 #[tokio::test]
+async fn truncated_opener_replays_the_reply_and_terminal_without_inventing_input_text() {
+    let service = InMemorySwarmService::in_memory(ServiceConfig::default());
+    seed_session(&service, "agent-01").await;
+    let id = LogicalId::parse("agent-01").expect("id");
+    let opener = append_message(
+        &service,
+        "agent-01",
+        "itim_input_x",
+        json!({
+            "role":"user",
+            "inputId":"x",
+            "text":"x".repeat(crate::domain::item::MAX_PAYLOAD_BYTES),
+        }),
+    )
+    .await;
+    append_message(
+        &service,
+        "agent-01",
+        "itim_answer",
+        json!({"role":"assistant","text":"final","complete":true}),
+    )
+    .await;
+    set_state(&service, "agent-01", SessionState::Idle).await;
+
+    for cursor in [EventCursor::START, EventCursor::after(opener)] {
+        let replay = service.replay_after(&id, cursor).await.expect("replay");
+        let added: Vec<_> = replay
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Official(OfficialEvent::TurnItemAdded { item, .. }) => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].turn_id, "turn_input_x");
+        assert_eq!(added[0].role, "assistant");
+        assert!(official_ids(&replay)
+            .iter()
+            .any(|(_, id)| id == "evt_turn_input_x_completed"));
+    }
+}
+
+#[tokio::test]
 async fn replay_keeps_every_assistant_message_of_one_turn() {
     let service = InMemorySwarmService::in_memory(ServiceConfig::default());
     seed_session(&service, "agent-01").await;

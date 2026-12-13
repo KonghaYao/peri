@@ -7,11 +7,10 @@ from pathlib import Path
 import re
 import secrets
 import socket
-import subprocess
 import tempfile
-import time
 
 from playwright.sync_api import expect, sync_playwright
+from pairing import paired_client
 from model import ASK, EXPAND, FOLLOW_UP, REVIEW, SUMMARY, WRITE, provider
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,30 +43,15 @@ def fixture(root, model):
 
 @contextmanager
 def client(env, project, port):
-    origin = f"http://127.0.0.1:{port}/"
     root = Path(env["PERI_MINI_DATA"])
-    with (project.parent / "bridge.log").open("w+") as log:
-        process = subprocess.Popen(["node", "bridge/server.mjs", "--offline", "--cwd", str(project),
-                                    "--port", str(port)], cwd=ROOT, env=env, stdout=log, stderr=log)
-        try:
-            deadline = time.monotonic() + 90
-            while origin not in Path(log.name).read_text():
-                if process.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("Startup failed. Check Mini preflight, offline PGBoxDB and ports 8080/8081. "
-                                       + Path(log.name).read_text()[-380:])
-                time.sleep(.1)
-            assert (root / "supervisor.json").is_file()
-            ok("Client started a new managed Mini")
-            yield origin
-        finally:
-            if process.poll() is None:
-                process.terminate()
-            code = process.wait(105)
-            if (root / "supervisor.json").exists():
-                raise RuntimeError("Managed Mini did not stop")
-            if code:
-                raise RuntimeError(f"Client exited with status {code}")
-            ok("Client exited, owned Mini supervisor stopped")
+    args = ["--offline", "--cwd", str(project), "--port", str(port)]
+    with paired_client(ROOT, env, args, project.parent / "bridge.log", timeout=90) as open_ui:
+        assert (root / "supervisor.json").is_file()
+        ok("Client started a new managed Mini")
+        yield open_ui
+    if (root / "supervisor.json").exists():
+        raise RuntimeError("Managed Mini did not stop")
+    ok("Client exited, owned Mini supervisor stopped")
 
 
 def check(browser, screens, backend, model):
@@ -92,7 +76,7 @@ def check(browser, screens, backend, model):
 
     def shot(name):
         page.wait_for_timeout(350)
-        page.screenshot(path=screens / (name + ".png"), animations="disabled")
+        page.screenshot(path=screens / (name + ".png"), animations="disabled", mask=[page.locator('input[type="password"]')])
 
     def send(text):
         field("消息").fill(text)
@@ -104,8 +88,8 @@ def check(browser, screens, backend, model):
         expect(button("发送")).to_be_visible()
 
     try:
-        with client(*backend) as url:
-            page.goto(url)
+        with client(*backend) as open_ui:
+            open_ui(page)
             expect(field("消息")).to_be_visible()
             expect(page.get_by_text("本机托管")).to_be_visible()
             shot("01-home")
@@ -115,7 +99,7 @@ def check(browser, screens, backend, model):
             expect(button("打开侧栏")).to_be_visible()
             page.set_viewport_size({"width": 1440, "height": 960})
             expect(button("收起侧栏")).to_be_visible()
-            ok("Fresh workspace opened through same-origin pairing")
+            ok("Fresh workspace opened with the launch code")
             field("消息").fill("/help")
             button("/help").click()
             expect(page.get_by_role("dialog", name="快捷键与帮助")).to_be_visible()
@@ -180,13 +164,15 @@ def check(browser, screens, backend, model):
             shot("05-find")
             button("关闭查找").click()
             ok("Sent a follow-up and searched the current conversation")
-        with client(*backend) as url:
-            page.goto(url)
+        with client(*backend) as open_ui:
+            stale = len(routes)
+            open_ui(page)
+            assert routes[stale:stale + 3] == [("info", 401), ("info", 200), ("list", 200)]
             expect(button(WRITE)).to_be_visible()
             button(WRITE).click()
             done("发布摘要")
             assert ("load", 200) in routes
-            ok("Session and transcript survived a complete client and Mini restart")
+            ok("Restart rejected the old credential and restored history after pairing")
             page.set_viewport_size({"width": 390, "height": 844})
             expect(button("打开侧栏")).to_be_visible()
             shot("06-mobile")
@@ -231,12 +217,13 @@ def check(browser, screens, backend, model):
             shot("10-queue")
             ok("Successful end delivered the queued message once and preserved new input")
             assert not errors, errors
-            assert all(status == 200 for _, status in routes), routes
-            ok("No page exceptions or failed API responses")
+            assert all(status == 200 for i, (_, status) in enumerate(routes) if i != stale), routes
+            ok("No page exceptions or unexpected API failures")
     except Exception:
         shot("failure")
         print("Recent API responses", routes[-15:], "model tools", model.calls, "page errors", errors, flush=True)
-        print(page.locator("body").aria_snapshot()[-1800:], flush=True)
+        if not page.locator('input[type="password"]').count():
+            print(page.locator("body").aria_snapshot()[-1800:], flush=True)
         raise
     finally:
         ctx.close()

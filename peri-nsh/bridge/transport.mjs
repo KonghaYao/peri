@@ -15,7 +15,7 @@ function input(text) {
 function finish(sessionId, turn, text, onEvent) {
   const usage = usageOf(turn.usage)
   if (usage) onEvent({ type: 'usage', ...usage })
-  if (turn.status === 'failed') throw new HttpError(502, 'Mini 回合执行失败，请检查模型和服务状态')
+  if (turn.status === 'failed') throw new HttpError(502, 'Mini 回合执行失败，请检查模型和服务状态', 'TURN_FAILED')
   if (!['completed', 'cancelled'].includes(turn.status)) throw protocolError()
   return { sessionId, text, stopReason: turn.status === 'cancelled' ? 'cancelled' : 'end_turn' }
 }
@@ -40,7 +40,7 @@ async function run(client, resume, { sessionId, turnId: token, text, onEvent, on
   const session = await client.get(sessionId, signal)
   let after = session.lastItemSeq
   let turnId = token
-  let stream, timer
+  let stream, timer, cancelProbe
   // An aborted HTTP reader stops consuming SSE, but does not send a cancel
   // event. The operator may reconnect to this very same accepted turn.
   function open(cursor) {
@@ -52,7 +52,7 @@ async function run(client, resume, { sessionId, turnId: token, text, onEvent, on
     timer = setTimeout(() => stream.abort(), ms)
   }
   try {
-    let body
+    let body, existing = false
     if (resume) {
       const turn = await client.turn(sessionId, turnId, signal)
       after = await turnCursor(client, sessionId, turnId, signal)
@@ -63,11 +63,18 @@ async function run(client, resume, { sessionId, turnId: token, text, onEvent, on
     } else {
       // Tail before POST so even an immediately responding model is visible.
       body = await open()
-      const ack = await client.post(sessionId, input(text), token, signal)
+      const ack = await client.post(sessionId, input(text), token, signal).catch((error) => {
+        // A lookup failure or a missing receipt is never proof of rejection.
+        if (error instanceof HttpError && [400, 409, 413, 422].includes(error.status)) {
+          throw new HttpError(error.status, error.message, 'INPUT_REJECTED', { cause: error })
+        }
+        throw error
+      })
       if (!ack?.accepted || ack.mode !== 'turn' || !/^[0-9a-f-]{36}$/i.test(ack.inputId) ||
           (/^[0-9a-f-]{36}$/i.test(token) && ack.inputId !== token)) throw protocolError()
       turnId = 'turn_input_' + ack.inputId
       if (ack.disposition === 'existing') {
+        existing = true
         stream.abort()
         body = undefined
         after = await turnCursor(client, sessionId, turnId, signal)
@@ -77,11 +84,16 @@ async function run(client, resume, { sessionId, turnId: token, text, onEvent, on
     const observer = observeTurn({ sessionId, turnId, onEvent, after })
     const actions = createActions({
       client, sessionId, turnId, signal, onEvent,
-      // A queued cancellation can finish without a live terminal frame.
-      onCancel: () => { if (!stream.signal.aborted) refreshIn(400) },
+      // Queued cancellation can finish without a terminal frame. Unrelated
+      // stream traffic must not delay this probe by resetting the idle timer.
+      onCancel() {
+        if (stream && !stream.signal.aborted && !cancelProbe) {
+          cancelProbe = setTimeout(() => stream.abort(), 400)
+        }
+      },
     })
     onControl(actions.control)
-    onEvent({ type: 'session', sessionId })
+    onEvent({ type: 'session', sessionId, ...(existing && { existing }) })
 
     for (let attempt = 0; attempt < 3; attempt++) {
       if (!body) {
@@ -112,6 +124,8 @@ async function run(client, resume, { sessionId, turnId: token, text, onEvent, on
         if (error instanceof HttpError || (!stream.signal.aborted && !(error instanceof TypeError))) throw error
       } finally {
         clearTimeout(timer)
+        clearTimeout(cancelProbe)
+        cancelProbe = undefined
         stream.abort()
         body = undefined
       }
@@ -122,6 +136,7 @@ async function run(client, resume, { sessionId, turnId: token, text, onEvent, on
     throw new HttpError(502, '事件流已断开，回合可能仍在执行，请重新打开会话')
   } finally {
     clearTimeout(timer)
+    clearTimeout(cancelProbe)
     stream?.abort()
   }
 }
@@ -136,7 +151,7 @@ export function createTransport(config) {
     search: history.search,
     contains: history.contains,
     export: history.export,
-    tools: (id) => toolsFor(client, id),
+    tools: (id, signal) => toolsFor(client, id, signal),
     send: (prompt) => run(client, false, prompt),
     resume: (prompt) => run(client, true, prompt),
     close() {

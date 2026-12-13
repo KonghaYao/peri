@@ -31,7 +31,7 @@ async function developmentHost() {
       throw error
     }
     const version = execFileSync(file, ['--version'], { cwd: root, env: desktopEnvironment(), stdio: 'pipe', encoding: 'utf8', timeout: 5000 })
-    if (!/^nsh 0\.9\.0\b/.test(version)) throw new Error('从源码运行桌面应用需要 NSH 0.9.0')
+    if (!/^nsh 0\.9\.0(?:\s|$)/.test(version)) throw new Error('从源码运行桌面应用需要 NSH 0.9.0')
     return { file, args: ['run'], cwd: root }
   }
   throw new Error('请安装 NSH 0.9.0 或使用完整桌面包')
@@ -43,13 +43,6 @@ async function main() {
     console.log('node scripts/desktop.mjs [--cwd DIR] [--offline] [--port 49168]')
     return
   }
-  const key = process.platform + '-' + process.arch
-  const target = {
-    'linux-x64': 'linux-x64/Peri',
-    'win32-x64': 'windows-x64/Peri.exe',
-    'darwin-arm64': 'macos-arm64/Peri.app/Contents/MacOS/Peri',
-  }[key]
-  if (!target) throw new Error('没有此系统的桌面预构建，请使用网页或从源码打包。')
   const directory = join(root, 'desktop')
   try {
     await access(directory)
@@ -57,6 +50,13 @@ async function main() {
     if (error.code !== 'ENOENT') throw error
     return runCli(args, await developmentHost())
   }
+  const key = process.platform + '-' + process.arch
+  const target = {
+    'linux-x64': 'linux-x64/Peri',
+    'win32-x64': 'windows-x64/Peri.exe',
+    'darwin-arm64': 'macos-arm64/Peri.app/Contents/MacOS/Peri',
+  }[key]
+  if (!target) throw new Error('没有此系统的桌面预构建，请使用网页或从源码打包。')
   const file = await executable(join(directory, target))
   const rel = relative(directory, file)
   if (isAbsolute(rel) || rel.split(sep).includes('..')) throw new Error('桌面程序必须位于桌面包内')

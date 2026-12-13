@@ -10,8 +10,12 @@
       ]
     },
     "fs": {
+      "read": [
+        "${dataDir}/workspaces"
+      ],
       "write": [
-        "${dataDir}/exports"
+        "${dataDir}/exports",
+        "${dataDir}/workspaces"
       ]
     },
     "clipboard": true,

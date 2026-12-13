@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto'
 import { HttpError, errorBody } from './http-input.mjs'
 
 // One HTTP reader owns the controls for a turn. Disconnecting a reader must
 // leave a durable Mini turn resumable. Only an explicit cancel reaches Mini.
 export function createTurns(transport) {
-  const sent = new Set()
+  const inputs = new Map()
   let current
 
   async function control(method, body) {
@@ -22,9 +23,14 @@ export function createTurns(transport) {
   async function stream(method, body, res) {
     if (current) throw new HttpError(409, '已有回合正在读取')
     if (method === 'send') {
-      if (sent.has(body.turnId)) throw new HttpError(409, '本轮消息已提交，请刷新会话')
-      sent.add(body.turnId)
-      if (sent.size > 4096) sent.delete(sent.values().next().value)
+      // A disconnected reader cannot know whether Mini committed the input.
+      // Let Mini replay its durable receipt, even if the first reader saw done.
+      const digest = createHash('sha256').update(JSON.stringify([body.sessionId, body.text])).digest('hex')
+      if (inputs.has(body.turnId) && inputs.get(body.turnId) !== digest) {
+        throw new HttpError(409, '消息标识已用于其他会话或内容')
+      }
+      inputs.set(body.turnId, digest)
+      if (inputs.size > 4096) inputs.delete(inputs.keys().next().value)
     }
     const controller = new AbortController()
     const reader = { turnId: body.turnId, controller, ready: Promise.withResolvers() }

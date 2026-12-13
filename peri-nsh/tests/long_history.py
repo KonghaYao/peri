@@ -123,7 +123,7 @@ def history_response(request, count):
     return stats
 
 
-def exercise(page, gateway, args, report):
+def exercise(page, gateway, args, report, open_ui):
     count = args.messages
     probe = page.context.new_cdp_session(page)
     failures = report["errors"] = []
@@ -210,6 +210,7 @@ def exercise(page, gateway, args, report):
         rows = phase["visible"]
         assert rows and rows == list(range(rows[0], rows[-1] + 1)), f"Missing or duplicate rows in {name}"
 
+    open_ui(page)
     expect(button(TITLE)).to_be_visible()
     assert not gateway.reads, "Opening the session list fetched message history"
     page.evaluate(WATCH)
@@ -364,7 +365,7 @@ def exercise(page, gateway, args, report):
 
 def main(args):
     args.out.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as pw, workbench(args.root, args.messages) as (url, gateway):
+    with sync_playwright() as pw, workbench(args.root, args.messages) as (open_ui, gateway):
         browser = pw.chromium.launch(executable_path=args.chromium, headless=True,
             args=["--disable-dev-shm-usage", "--lang=zh-CN", "--enable-unsafe-swiftshader"])
         page = browser.new_page(viewport={"width": 1440, "height": 960}, locale="zh-CN")
@@ -373,8 +374,7 @@ def main(args):
                       pages=gateway.pages, result="FAIL")
         start = time.monotonic()
         try:
-            page.goto(url)
-            exercise(page, gateway, args, report)
+            exercise(page, gateway, args, report, open_ui)
             report["result"] = "PASS"
         except Exception as error:
             report["failure"] = str(error)[:350]

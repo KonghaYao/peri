@@ -4,6 +4,7 @@ import { emptyDraft, type Source, type Message, type SessionInfo, type Workspace
 export const cwd = "/tmp/peri-nsh-test";
 export const endpoint = "http://127.0.0.1:49168/api/";
 export const testCode = "temporary-test-token";
+export const webHeaders = { "X-Peri-Web-Session": "s".repeat(43) };
 export const workspaceKey = "peri.nsh.mini:" + cwd;
 export const lastKey = "peri.nsh.mini.port";
 export const info = { version: "1", cwd, desktop: true, backend: "mini", miniMode: "managed", instanceId: "test-instance-a" };
@@ -75,7 +76,7 @@ export function storageOf(w: Workspace = fixture()): Record<string, string> {
 export function network(extra: Fixtures = {}): Fixtures {
   const key = "POST " + endpoint;
   return {
-    [key + "info"]: { body: info },
+    [key + "info"]: { body: info, headers: webHeaders },
     [key + "list"]: { body: { sessions: sampleSessions } },
     [key + "load"]: (r: StubRequest) => {
       let id = "";
@@ -102,6 +103,11 @@ export function network(extra: Fixtures = {}): Fixtures {
   };
 }
 
+export async function pairWeb(a: App) {
+  await a.type("本次配对码", testCode);
+  await a.press("连接 Peri");
+}
+
 export async function openWeb(options: OpenOptions = {}) {
   const a = await open("../App.tsx", {
     width: 1365,
@@ -112,6 +118,7 @@ export async function openWeb(options: OpenOptions = {}) {
     network: network(),
     ...options,
   });
+  await pairWeb(a);
   await a.waitFor("消息", { timeout: 1500 });
   return a;
 }

@@ -1,9 +1,10 @@
-import { batch, cleanup, computed, effect, signal, untracked, type ListRef } from "nsh";
+import { batch, cleanup, computed, effect, signal, untracked, type ListRef, type ViewRef } from "nsh";
 import { leaveHistory, readPage, searchIntent, type History } from "../history";
 import { activeThread, current, epoch, histories } from "../store";
 import type { Message } from "../domain";
 
 type Match = History & { index: number; total: number; focus: number; excerpt?: string };
+type Page = (History & { tailFrom?: number }) | null;
 type Side = "older" | "newer";
 const limit = 3;
 
@@ -13,14 +14,29 @@ export function historyWindow() {
   let id = current(), generation = epoch();
   const empty: Message[] = [];
   const tail = computed(() => histories()[current()]?.messages ?? empty);
-  const pages = signal<(History | null)[]>([null]);
+  const pages = signal<Page[]>([null]);
+  function rows(page: Page): Message[] {
+    if (!page) return tail();
+    if (page.tailFrom === undefined) return page.messages;
+    return page.messages.concat(tail().slice(page.tailFrom));
+  }
+  function joinTail(page: History): Page {
+    // Forward and backward boundaries need not coincide. Replace only the
+    // final shared turn and follow local appends from that exact boundary.
+    const last = page.messages.at(-1)?.turnId;
+    const start = last ? tail().findIndex(m => m.turnId === last) : -1;
+    if (start < 0) return { ...page, tailFrom: tail().length };
+    const overlap = page.messages.findIndex(m => m.turnId === last);
+    return { ...page, messages: page.messages.slice(0, overlap), tailFrom: start };
+  }
   const messages = computed(() => {
     const range = pages();
-    return range.length === 1 ? range[0]?.messages ?? tail() : range.flatMap(p => p?.messages ?? tail());
+    return range.length === 1 ? rows(range[0]) : range.flatMap(rows);
   });
-  const live = () => pages().at(-1) === null;
+  const live = () => pages().at(-1) === null || pages().at(-1)?.tailFrom !== undefined;
   const older = () => pages()[0] === null ? histories()[current()]?.older : pages()[0]?.older;
   const newer = () => pages().at(-1)?.newer;
+  const topSpace = signal(0);
   const following = signal(true);
   const searching = signal(false);
   const query = signal("");
@@ -60,7 +76,22 @@ export function historyWindow() {
     leaveHistory(id, generation);
   });
 
-  async function run(kind: Side | "search", params: object, again: () => void) {
+  // Cells are recycled. Read their current item only when a manual load
+  // must find a different anchor, without retaining any old message.
+  const cells = new Map<() => Message, ViewRef>();
+  function cell(item: () => Message) {
+    cleanup(() => { cells.delete(item); });
+    return (ref: ViewRef) => { cells.set(item, ref); };
+  }
+  async function offsetOf(row: Message) {
+    for (const [item, ref] of cells) {
+      if (item() !== row) continue;
+      const [bounds, viewport] = await Promise.all([ref.measure(), list?.measure()]);
+      if (bounds && viewport && item() === row) return bounds.pagePosition.y - viewport.pagePosition.y;
+    }
+  }
+
+  async function run(kind: Side | "search", params: object, again: () => void, automatic = false) {
     const controller = new AbortController();
     request = controller;
     pending.set(kind);
@@ -81,6 +112,7 @@ export function historyWindow() {
           marked.set(count ? result.messages[focus] : undefined);
           if (count) {
             following.set(false);
+            topSpace.set(0);
             pages.set([result]);
           }
         });
@@ -97,13 +129,32 @@ export function historyWindow() {
         // exact row and sub-row offset across prepends and opposite eviction.
         const anchor = before || range.length === limit ? await list?.measureScrollPosition() : null;
         if (!valid()) return;
-        const row = anchor && messages()[anchor.index];
-        pages.set(before ? [page, ...range].slice(0, limit) : [...range, page].slice(-limit));
-        if (row && anchor) {
+        let row = anchor && messages()[anchor.index];
+        let viewOffset = anchor ? -anchor.offset : undefined;
+        const evicting = row && range.length === limit && rows(range[before ? limit - 1 : 0]).includes(row);
+        if (evicting) {
+          if (automatic) return;
+          const survivor = before ? rows(range[limit - 2]).at(-1) : rows(range[1])[0];
+          row = survivor;
+          viewOffset = survivor && await offsetOf(survivor);
+          if (!valid()) return;
+        }
+        const added = before || page.newer ? page : joinTail(page);
+        batch(() => {
+          topSpace.set(0);
+          pages.set(before ? [added, ...range].slice(0, limit) : [...range, added].slice(-limit));
+        });
+        if (row && viewOffset !== undefined) {
           await list?.measureScrollPosition();
           if (!valid()) return;
           const index = messages().indexOf(row);
-          if (index >= 0) list?.scrollToIndex({ index, viewOffset: -anchor.offset, animated: false });
+          if (index >= 0) list?.scrollToIndex({ index, viewOffset, animated: false });
+          // A very short window cannot scroll above zero. Keep just enough
+          // room before the first surviving row for its previous position.
+          if (evicting && index === 0 && viewOffset > 0) {
+            const top = await offsetOf(row);
+            if (valid() && top !== undefined && top < viewOffset) topSpace.set(viewOffset - top);
+          }
         }
       }
     } catch (e) {
@@ -119,10 +170,10 @@ export function historyWindow() {
     }
   }
 
-  function more(side: Side) {
+  function more(side: Side, automatic = false) {
     const cursor = side === "older" ? older() : newer();
     if (!cursor || positioning || pending() || histories()[id]?.loading) return;
-    void run(side, { cursor }, () => more(side));
+    void run(side, { cursor }, () => more(side), automatic);
   }
   let previousY = 0;
   function scroll(y: number, height: number, extent: number) {
@@ -133,8 +184,8 @@ export function historyWindow() {
     // After opposite-edge eviction the list length can stay unchanged.
     // NSH's once-per-length edge callbacks then miss the next page.
     if (!id || error() || extent <= height + 72 || positioning || pending()) return;
-    if (delta < 0 && y < height * 1.4) more("older");
-    if (delta > 0 && remaining < height * 1.4) more("newer");
+    if (delta < 0 && y < height * 1.4) more("older", true);
+    if (delta > 0 && remaining < height * 1.4) more("newer", true);
   }
   function locate(index: number, debounce = false) {
     const term = query().trim();
@@ -161,6 +212,7 @@ export function historyWindow() {
   }
   function bottom() {
     cancel();
+    topSpace.set(0);
     pages.set([null]);
     following.set(true);
     if (id) position(() => list?.scrollToEnd({ animated: false }));
@@ -182,7 +234,7 @@ export function historyWindow() {
         searching.set(false);
       }
       // The first page may arrive while the user is typing a search.
-      if (!starting && searching() && query().trim()) return;
+      if (searching() && query().trim() && (!starting || !histories()[id]?.loaded)) return;
       change("");
       bottom();
     });
@@ -196,8 +248,8 @@ export function historyWindow() {
     });
   });
   return {
-    messages, live, older, newer, following, searching, query, total, hit, marked,
-    pending, error, excerpt, change, more, scroll, bottom, retry: () => retry(),
+    messages, live, older, newer, topSpace, following, searching, query, total, hit, marked,
+    pending, error, excerpt, change, more, scroll, bottom, cell, retry: () => retry(),
     move: (step: number) => locate(target + step),
     attach: (ref: ListRef) => { list = ref; },
   };

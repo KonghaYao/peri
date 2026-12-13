@@ -24,7 +24,7 @@ async function setup(t, transport = {}, args = {}) {
   })
   t.after(() => bridge.close())
   const { origin, pairingCode } = bridge
-  const headers = { ...content, Origin: origin, 'X-Peri-Client': 'nsh-1' }
+  const headers = { ...content, Origin: origin, 'X-Peri-Client': 'nsh-1', Authorization: 'Bearer ' + pairingCode }
   const post = (method, body = {}, extra = {}) =>
     fetch(origin + '/api/' + method, {
       method: 'POST',
@@ -91,6 +91,29 @@ test('the browser needs a matching Host, Origin and client header', async (t) =>
   await status(post('info', {}, { headers: { ...headers, 'Content-Encoding': 'gzip' } }), 415)
 })
 
+test('same-origin web requests require this launch’s secret, including discovery', async (t) => {
+  const one = await setup(t)
+  const two = await setup(t)
+  const { Authorization, ...bare } = one.headers
+  for (const method of ['info', 'list', 'send', 'permission', 'answer', 'desktop']) {
+    const denied = await one.post(method, {}, { headers: bare })
+    assert.equal(denied.headers.get('X-Peri-Web-Session'), null)
+    await status(denied, 401)
+  }
+  const paired = await one.post('info')
+  const session = paired.headers.get('X-Peri-Web-Session')
+  assert.ok(session && session !== one.pairingCode)
+  assert.ok(!JSON.stringify(await status(paired, 200)).includes(session))
+  const resumed = { ...bare, Authorization: 'Bearer ' + session }
+  await status(one.post('info', {}, { headers: resumed }), 200)
+  await status(two.post('info', {}, { headers: { ...two.headers, Authorization } }), 401)
+  await status(two.post('info', {}, { headers: { ...two.headers, Authorization: resumed.Authorization } }), 401)
+  await status(one.post('info', {}, { headers: { ...content, Authorization: resumed.Authorization } }), 401)
+  const native = await one.post('info', {}, { headers: { ...content, Authorization } })
+  assert.equal(native.headers.get('X-Peri-Web-Session'), null)
+  await status(native, 200)
+})
+
 test('desktop pairing is per launch and never authorizes a cross-origin page', async (t) => {
   const one = await setup(t)
   const two = await setup(t)
@@ -112,6 +135,12 @@ test('web distribution serves the packaged runtime, never adjacent or hidden fil
   await writeFile(join(temp, 'outside.js'), 'external')
   if (process.platform !== 'win32') await symlink(join(temp, 'outside.js'), join(dist, 'link.js'))
   const { origin } = await setup(t, {}, { dist })
+  if (process.platform !== 'win32') {
+    await symlink('loop.js', join(dist, 'loop.js'))
+    const broken = await fetch(origin + '/loop.js')
+    assert.equal(broken.status, 500)
+    assert.ok(!(await broken.text()).includes(temp))
+  }
   const root = await fetch(origin + '/?demo=1')
   assert.match(root.headers.get('Content-Security-Policy'), /wasm-unsafe-eval/)
   assert.equal(root.headers.get('X-Content-Type-Options'), 'nosniff')
@@ -221,7 +250,7 @@ test('typed methods forward only the arguments each action needs', async (t) => 
       return [{ id }]
     },
   })
-  assert.deepEqual(await status(post('list', { cursor: 'b' }), 200), { sessions: [], nextCursor: 'b' })
+  assert.deepEqual(await status(post('list', { cursor: 'b' }), 200), { sessions: [], nextCursor: 'b', dotSessionId: '' })
   assert.deepEqual(await status(post('prepare'), 200), { sessionId: 'new' })
   assert.deepEqual(await status(post('load', { sessionId: 'c' }), 200), { sessionId: 'c', messages: [] })
   assert.deepEqual(await status(post('tools', { sessionId: 'one' }), 200), [{ id: 'one' }])
@@ -272,7 +301,8 @@ test('a new session accepts only title and model from the caller', async (t) => 
   })
   await status(post('prepare', { title: 'Title', model: 'test-model' }), 200)
   await status(post('prepare', { sessionId: 'known' }), 200)
-  assert.deepEqual(calls, [[undefined, 'Title', 'test-model'], ['known', undefined, undefined]])
+  assert.deepEqual(calls.map((args) => args.slice(0, 3)), [[undefined, 'Title', 'test-model'], ['known', undefined, undefined]])
+  assert.ok(calls.every((args) => args[3].signal instanceof AbortSignal))
 })
 
 const sessionReads = {
@@ -339,7 +369,7 @@ test('streaming allows cross-session reads while permission and answer controls 
   assert.equal((await stream.next()).value.type, 'done')
   assert.ok((await stream.next()).done)
   await status(post('answer', answer), 409)
-  await status(post('send', body), 409)
+  await status(post('send', { ...body, text: 'other input' }), 409)
 })
 
 test('resume follows an existing turn and cancellation waits for the gateway response', async (t) => {
@@ -506,12 +536,16 @@ test('a restart on the same port cannot redirect a stale tab to a new workspace'
     },
     { cwd, port: Number(new URL(first.origin).port) },
   )
+  const expired = { ...client, 'X-Peri-Instance': prior.instanceId }
+  await status(next.post('info', {}, { headers: expired }), 401)
+  client.Authorization = 'Bearer ' + next.pairingCode
   const stale = { ...client, 'X-Peri-Instance': prior.instanceId }
   const current = await status(next.post('info', {}, { headers: stale }), 200)
   assert.notEqual(current.instanceId, prior.instanceId)
   assert.notEqual(current.cwd, prior.cwd)
   for (const path of ['list', 'load', 'search', 'contains', 'export',
     'send', 'prepare', 'tools', 'resume', 'cancel', 'permission', 'answer', 'desktop']) {
+    await status(next.post(path, {}, { headers: expired }), 401)
     for (const headers of [stale, client]) {
       const error = await status(next.post(path, {}, { headers }), 409)
       assert.match(error.error, /重新连接/)
@@ -698,7 +732,7 @@ async function supervisorFixture(t) {
     "const state = file('supervisor.json')",
     "fs.writeFileSync(file('args'), JSON.stringify(process.argv.slice(2)))",
     "if (fs.existsSync(state)) process.exit(0)",
-    "process.on('SIGTERM', () => { fs.writeFileSync(file('stopped'), String(process.pid)); process.exit(0) })",
+    "process.on('SIGTERM', () => { fs.writeFileSync(file('stopped'), String(process.pid)); if (process.env.CRASH) process.kill(process.pid, 'SIGKILL'); else process.exit(Number(process.env.EXIT || 0)) })",
     "const data = {run:'fixture-run',pid:process.pid,phase:process.env.STALL ? 'starting':'ready'}",
     "fs.writeFileSync(state, JSON.stringify(data), {mode:0o600})",
     "setInterval(() => {}, 1000)",
@@ -733,6 +767,31 @@ test('managed Mini starts the repository supervisor, reuses a ready instance and
   } finally {
     await owner.close()
   }
+})
+
+test('owned Mini reports abnormal drain and preserves the startup failure', {
+  skip: process.platform === 'win32', timeout: 10000,
+}, async (t) => {
+  const send = async () => Response.json({ status: 'ok' }, { headers: { 'x-peri-swarm-contract': '1' } })
+  for (const fault of [{ EXIT: '7' }, { CRASH: '1' }]) {
+    const { env } = await supervisorFixture(t)
+    const owner = await connectMini({ env: { ...env, ...fault }, send })
+    await assert.rejects(owner.close(), fault.EXIT ? /异常退出（7）/ : /异常退出（SIGKILL）/)
+  }
+  const { env } = await supervisorFixture(t)
+  await assert.rejects(connectMini({ env: { ...env, EXIT: '6' }, send: async () => Response.json({}) }),
+    (error) => error instanceof AggregateError && /healthz/.test(error.cause.message) &&
+      /异常退出（6）/.test(error.errors[1].message))
+})
+
+test('managed credentials use the same one-word quoting as Mini', { skip: process.platform === 'win32' }, async (t) => {
+  const { root, env } = await supervisorFixture(t)
+  await writeFile(join(root, 'env'), 'PERI_SWARM_API_KEY=  "local-key-not-"for-\\the-client  \n')
+  const owner = await connectMini({ env, send: async (_, options) => {
+    if (options.headers) assert.equal(options.headers.Authorization, 'Bearer ' + miniKey)
+    return Response.json({ status: 'ok' }, { headers: { 'x-peri-swarm-contract': '1' } })
+  } })
+  await owner.close()
 })
 
 test('failed readiness and startup cancellation release only the owned foreground process', {
@@ -789,7 +848,7 @@ test('a real bridge uses only the configured gateway and canonical workspace on 
   const call = async (name, body, headers) => fetch(bridge.origin + '/api/' + name, {
     method: 'POST', headers: { ...content, ...headers }, body: JSON.stringify(body),
   })
-  const web = { Origin: bridge.origin, 'X-Peri-Client': 'nsh-1' }
+  const web = { Origin: bridge.origin, 'X-Peri-Client': 'nsh-1', Authorization: 'Bearer ' + bridge.pairingCode }
   const native = { Authorization: 'Bearer ' + bridge.pairingCode }
   const info = await status(call('info', {}, web), 200)
   assert.equal(info.miniMode, 'external')
@@ -797,7 +856,7 @@ test('a real bridge uses only the configured gateway and canonical workspace on 
   assert.ok(!JSON.stringify(info).includes(env.PERI_NSH_MINI_URL))
   for (const headers of [web, native]) {
     headers['X-Peri-Instance'] = info.instanceId
-    assert.deepEqual(await status(call('list', {}, headers), 200), { sessions: [] })
+    assert.deepEqual(await status(call('list', {}, headers), 200), { sessions: [], dotSessionId: '' })
     await status(call('load', { sessionId: 'outside' }, headers), 409)
   }
   assert.equal(requests.length, 4)
@@ -832,7 +891,7 @@ test('the direct Mini connection preserves SSE streaming and aborts the upstream
 })
 
 test('source and packaged desktop entries close the bridge with their trusted runner', {
-  skip: process.platform === 'win32', timeout: 8000,
+  skip: process.platform === 'win32', timeout: 30_000,
 }, async (t) => {
   const env = await miniServer(t, (req, res) => {
     res.setHeader('x-peri-swarm-contract', '1')
@@ -850,28 +909,43 @@ test('source and packaged desktop entries close the bridge with their trusted ru
   const marker = join(root, 'launched')
   const script = '#!' + process.execPath + '\n' + [
     "if (process.env.PERI_SWARM_API_KEY || process.env.PERI_NSH_MINI_URL) process.exit(5)",
-    "if (process.argv[2] === '--version') console.log('nsh 0.9.0 (test)')",
+    "if (process.argv[2] === '--version') console.log(process.env.NSH_TEST_VERSION || 'nsh 0.9.0 (test)')",
     "else require('node:fs').writeFileSync(process.env.MARKER, JSON.stringify([process.cwd(), process.argv.slice(2)]))",
+    "if (process.argv[2] === 'run' && process.env.NSH_TEST_STOP) process.kill(process.pid, 'SIGTERM')",
   ].join('\n')
-  async function launch(args) {
-    const cli = spawn(process.execPath, [launcher, '--port', '0'], {
-      cwd: root, env: { ...env, HOME: root, PATH: root, MARKER: marker }, stdio: ['ignore', 'pipe', 'pipe'],
+  const arm = join(root, 'arm.mjs')
+  await writeFile(arm, "Object.defineProperty(process, 'arch', { value: 'arm64' })")
+  async function launch(args, { arm64 = false, version, stop, error } = {}) {
+    await rm(marker, { force: true })
+    const flags = arm64 ? ['--import', arm] : []
+    const cli = spawn(process.execPath, [...flags, launcher, '--port', '0'], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...env, HOME: root, PATH: root, MARKER: marker, NSH_TEST_VERSION: version, NSH_TEST_STOP: stop },
     })
     t.after(() => { if (cli.exitCode === null) cli.kill() })
     let output = ''
     for (const stream of [cli.stdout, cli.stderr]) stream.on('data', (chunk) => { output += chunk })
     const [code] = await once(cli, 'close')
-    assert.equal(code, 0, output)
-    assert.deepEqual(JSON.parse(await readFile(marker, 'utf8')), [await realpath(client), args])
+    assert.equal(code, error ? 1 : 0, output)
     assert.ok(!output.includes(miniKey))
+    if (error) assert.match(output, error)
+    if (!args) {
+      await assert.rejects(readFile(marker), { code: 'ENOENT' })
+      return
+    }
+    assert.deepEqual(JSON.parse(await readFile(marker, 'utf8')), [await realpath(client), args])
     const origin = output.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]
     assert.ok(origin)
     await assert.rejects(fetch(origin))
   }
   await writeFile(join(root, 'nsh'), script, { mode: 0o700 })
   await launch(['run'])
+  await launch(null, { version: 'nsh 0.9.0-rc.1', error: /需要 NSH 0\.9\.0/ })
+  await launch(['run'], { version: 'nsh 0.9.0', stop: '1', error: /桌面应用未正常退出.*SIGTERM/ })
   if (process.platform === 'linux' && process.arch === 'x64') {
+    await launch(['run'], { arm64: true })
     await mkdir(join(client, 'desktop/linux-x64'), { recursive: true })
+    await launch(null, { arm64: true, error: /没有此系统的桌面预构建/ })
     await writeFile(join(client, 'desktop/linux-x64/Peri'), script, { mode: 0o700 })
     await launch([])
   }
