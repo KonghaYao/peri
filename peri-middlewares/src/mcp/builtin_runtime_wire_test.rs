@@ -18,7 +18,7 @@ use super::TappedLink;
 use super::UserInteractionBroker;
 use super::Value;
 use super::LARGE_INPUT_BYTES;
-use crate::mcp::builtin::runtime::BUILTIN_DUPLEX_BUF;
+use crate::mcp::builtin::runtime::{BUILTIN_CONVERGE_TIMEOUT, BUILTIN_DUPLEX_BUF};
 
 // B. 线路观测（per-instance wire，A13 ④）：现代握手 / 审批两态 / 大 payload / 不串
 // ══════════════════════════════════════════════════════════════════════════════════
@@ -381,8 +381,8 @@ async fn per_instance_wire_does_not_cross_between_instances() {
 ///    等于**重连前快照、server 侧计数不变，且 bridge 仍能完成一次完整 `tools/call`
 ///    （把无关实例一并关掉的实现会让这一步红）；
 ///    ③ 重连新建的 web 链路走**生产** handler（对端名不再是夹具替身）且登记进 pool task 表；
-/// 6. 收尾：pool 关闭时两条 server task 均靠 EOF 自然收敛 `Quit`（web 那条由重连触发、
-///    artifact 那条由 `pool.shutdown()` 关闭其 client 半边触发），
+/// 6. 收尾：`pool.shutdown()` 关闭新 web 和 artifact 的 client 半边，
+///    两条 server task 均靠 EOF 自然收敛 `Quit`，
 ///    `builtin_task_count() == 0`，不留 orphan。
 ///
 /// 证据边界（诚实标注）：
@@ -699,26 +699,22 @@ async fn same_pool_instances_never_cross_wires_and_reconnect_touches_one_link() 
         "重连后 artifact 的 log 仍只允许追加"
     );
 
-    // ── 收尾：两条夹具链路各自 `Quit` 收敛 + pool 归属 task 排空 ────────────────
-    // `TappedLink::shutdown` 内部断言 `BuiltinServerExit::Quit`（不得 `AbortedAfterTimeout`）
-    // 与 `task.is_finished()`。
-    // web 夹具链路的 server task 已在上文断言收敛（触发者 = reconnect）；artifact 夹具
-    // 链路的 client 半边仍在 pool 表里，由 `pool.shutdown()` 关闭，其 server task 随之收敛。
+    // begin_shutdown 需要在表内看到新 web，才能将其 client 关闭延后到订阅结束。
     pool.begin_shutdown();
-    // 重连新建的 web 链路**登记在 pool 上**（`reconnect.rs` 的 `register_builtin_task`），
-    // 与两条夹具链路归属不同：它必须由 pool 侧收敛，且同样落在 `Quit`。（它的 client
-    // 半边也在 `services` 里，由下面的 `pool.shutdown()` 关闭；此处先按 key 取出监督者
-    // 并断言其收敛事实。）
-    let outcome = pool
-        .close_builtin_task("web")
-        .await
+    // 关闭报告不区分 Quit 与超时 abort。单独保留监督者以观测结果，
+    // 仍按生产顺序由 shutdown 停订阅、关 client，再等待 server 收到 EOF。
+    let web_supervisor = pool
+        .builtin_server_tasks
+        .lock()
+        .remove("web")
         .expect("重连注册的 builtin 监督者必须还在 pool task 表里");
+    let report = pool.shutdown().await;
+    assert!(report.is_complete(), "pool 关闭必须收敛: {report:?}");
+    let outcome = web_supervisor.close(BUILTIN_CONVERGE_TIMEOUT).await;
     assert!(
         matches!(outcome.server, BuiltinServerExit::Quit(_)),
         "pool 关闭时重连链路也必须靠 EOF 自然收敛，实际: {outcome:?}"
     );
-    let report = pool.shutdown().await;
-    assert!(report.is_complete(), "pool 关闭必须收敛: {report:?}");
     let artifact_exit = artifact_link.converge_task().await;
     assert!(
         matches!(artifact_exit, BuiltinServerExit::Quit(_)),
