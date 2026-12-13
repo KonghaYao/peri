@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
 import { once } from 'node:events'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -792,7 +792,10 @@ test('source and packaged desktop entries close the bridge with their trusted ru
   })
   const root = await mkdtemp(join(tmpdir(), 'nsh-launch-'))
   t.after(() => rm(root, { recursive: true, force: true }))
+  // Exercise a symlinked temp path even on systems where /var is a real directory.
   const client = join(root, 'client')
+  await mkdir(join(root, 'source'))
+  await symlink('source', client, 'dir')
   const launcher = join(client, 'scripts/desktop.mjs')
   await cp(new URL('../bridge', import.meta.url), join(client, 'bridge'), { recursive: true })
   await cp(new URL('../scripts/desktop.mjs', import.meta.url), launcher)
@@ -811,7 +814,7 @@ test('source and packaged desktop entries close the bridge with their trusted ru
     for (const stream of [cli.stdout, cli.stderr]) stream.on('data', (chunk) => { output += chunk })
     const [code] = await once(cli, 'close')
     assert.equal(code, 0, output)
-    assert.deepEqual(JSON.parse(await readFile(marker, 'utf8')), [client, args])
+    assert.deepEqual(JSON.parse(await readFile(marker, 'utf8')), [await realpath(client), args])
     assert.ok(!output.includes(miniKey))
     const origin = output.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]
     assert.ok(origin)
