@@ -71,6 +71,8 @@ stdio 同时管理多个会话。进程内宿主按客户端的会话切换约�
 
 进程内客户端和已协商扩展的 SDK 从通知外层 `params._meta` 读取执行身份。开始时包含 `peri.requestId`、`peri.generation` 和 `peri.runKind`（`queued` 为队列执行，`execution` 为宿主执行）。从交互恢复的普通 `running` 不接管新的执行。仅同一根会话且 `peri.requestId` 匹配的 `idle` 结算这一轮。初次附着时的空闲快照和回放不结算执行。结束通知在执行结果、持久化与队列收尾后发布，随后才释放同一会话的执行锁。
 
+协商 `peri.extensions` 并成功附着会话后，stdio 客户端可用 `session/bg-tasks` 查询任务，以 `session/cancel-bg-task` 请求取消所属会话树的后台任务。请求携带 `sessionId` 和 `taskId`，任务归属由会话宿主检查。该操作不取消前台回合。
+
 整轮停止只发送一次 `session/cancel`。要定向停止队列中的某次执行，须在 `params._meta` 同时给出 `peri.requestId` 和 `peri.generation`。不完整、类型错误、未协商或过期的目标不产生副作用。单独撤回尚未写入历史的 stdio prompt 使用 `$/cancel_request` 及原 JSON-RPC 请求 id。
 
 客户端插件、MCP、后台任务和 workflow 操作各有作用域。特别是 `mcp/message` 转发 MCP 流量，`peri/mcp/control` 管理服务生命周期，Apps facade 路由应用交互。不可仅通过一种能力的协商推断另一项可用。[MCP 运行控制](42-acp-mcp-control.md) · [MCP 多路复用](25-mcp-app-relay.md) · [会话异步任务](16-session-async-tasks.md)

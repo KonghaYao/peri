@@ -265,11 +265,24 @@ def load_targets(metadata: dict) -> list[Target]:
 def extract_expressions(workflow_text: str) -> list[str]:
     """提取 ci.yml 中的 `-E '...'`，并拒绝清单无法可靠读取的写法。"""
 
-    # 注释行里的示例不应被当成真实过滤器；行内注释仍按 YAML 内容处理。
-    text = "\n".join(
-        "" if line.lstrip().startswith("#") else line
-        for line in workflow_text.splitlines()
-    )
+    # 只检查 nextest 命令。折叠的 YAML run 标量会把续行变成参数，
+    # 其他命令（例如 PostgreSQL 版本检查中的 grep -Ex）也能使用 -E。
+    commands = []
+    indent = None
+    for line in workflow_text.splitlines():
+        code = line.lstrip()
+        if not code or code.startswith("#"):
+            continue
+        depth = len(line) - len(code)
+        if indent is not None and depth <= indent:
+            indent = None
+        if re.match(r"(?:-\s+)?run:\s*>[-+]?\s*$", code):
+            indent = depth
+        elif indent is not None:
+            commands[-1] += " " + code
+            continue
+        commands.append(code)
+    text = "\n".join(cmd for cmd in commands if re.search(r"\bnextest\s+run\b", cmd))
     expressions: list[str] = []
     for match in re.finditer(r"(?<![\w-])(-E|--filterset)", text):
         if match.group(1) == "--filterset":
