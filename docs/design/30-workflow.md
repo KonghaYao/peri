@@ -10,6 +10,7 @@ Workflow 让一段 JavaScript 描述任务之间的依赖、并发与结果汇�
 2. 脚本是 async 函数体。引擎注入 `agent`、`tool`、`parallel`、`pipeline`、`phase` 等原语。用 `parallel([() => agent(…), …])` 调度可并行工作，`phase(name)` 只标记阶段。脚本返回值由顶层 `return` 提交。JS 引擎与 Rust 经 stdio 消息交换任务和结果。
 3. Workflow Agent 复用 ReAct 执行器与会话冻结数据，用专门的 middleware 链和受过滤的工具视图。脚本给出的 `allowedTools` 只能收缩。它的链没有主 Agent 的 ToolSearch/deferred 面；脚本级 `tool(name, args)` 另经宿主规范调用面。用户在主会话发起的异步 SubAgent 与 Workflow 发布的任务各循自己的归属路径。
 4. 完成结果先结算到运行内核，宿主随后按稳定身份投递到发起会话并确认。TUI 的 `/workflows` 面板按选中的稳定 run ID 结束整次运行。单 Agent 取消另由 `WorkflowKill` 或 ACP 的 `workflow/kill_agent` 提供，显式恢复用 `workflow/resume`。面板只投影状态。[面板操作](../../peri-tui/src/kit/panels/workflow/workflow_panel.rs)
+5. 后台 run 与后台 Agent 一样计入程序忙闲：主 turn 结束后，终端 OSC 7501 / TUI 程序状态保持 working，直到最后一个后台 Agent 或 Workflow 结束；in-app spinner 仍按既有规则随 turn 挂起停止，不因后台进度事件拉回 loading。[忙闲判定](../../peri-tui/src/kit/acp_events/system/bg_task.rs)
 
 ## 启动参数和恢复输入
 

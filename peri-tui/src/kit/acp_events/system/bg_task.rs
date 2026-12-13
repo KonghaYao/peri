@@ -192,26 +192,41 @@ fn has_live_detail(task_id: &str) -> bool {
     BG_LIVE_DETAIL.state().read().contains_key(task_id)
 }
 
-/// wire 上 `BgTaskKind::Agent` 的 serde snake_case 值。
+/// wire 上 `BgTaskKind::Agent` / `BgTaskKind::Workflow` 的 serde snake_case 值。
 const AGENT_KIND: &str = "agent";
+const WORKFLOW_KIND: &str = "workflow";
 
 #[must_use]
 fn is_agent_task(task: &BgTaskEntry) -> bool {
     task.kind == AGENT_KIND
 }
 
-/// 是否仍有 async agent 在跑。只计 `BgTaskKind::Agent`，且必须同时具备 live
-/// 证据（`BG_LIVE_DETAIL` 为 Running）：历史快照会把非终态任务 seed 为
-/// Unobserved，不能据此让程序状态停在 working。shell 是用户显式放到后台的命令，
-/// workflow/mcp 的生命周期由各自调度承担，都不代表主程序还在推进任务。
+/// 计入程序忙闲的后台任务 kind。
+///
+/// [Why] Workflow 与后台 Agent 一样在用户看不到的地方持续推进任务；主 turn
+/// 结束后若丢掉忙闲指示，终端只能看到一个已经空闲的程序。
 #[must_use]
-pub(crate) fn has_active_async_agent() -> bool {
+fn is_background_work_kind(kind: &str) -> bool {
+    kind == AGENT_KIND || kind == WORKFLOW_KIND
+}
+
+#[must_use]
+fn is_background_work_task(task: &BgTaskEntry) -> bool {
+    is_background_work_kind(&task.kind)
+}
+
+/// 是否仍有后台 Agent 或 Workflow 在跑。两者都计入程序忙闲，且必须同时具备
+/// live 证据（`BG_LIVE_DETAIL` 为 Running）：历史快照会把非终态任务 seed 为
+/// Unobserved，不能据此让程序状态停在 working。shell 是用户显式放到后台的
+/// 命令，mcp 的生命周期由外部服务承担，都不代表主程序还在推进任务。
+#[must_use]
+pub(crate) fn has_active_agent_or_workflow() -> bool {
     let tasks = BG_TASKS.state();
     let tasks = tasks.read();
     let live = BG_LIVE_DETAIL.state();
     let live = live.read();
     tasks.iter().any(|task| {
-        is_agent_task(task)
+        is_background_work_task(task)
             && BgTaskStatus::classify(task.status.as_deref()).is_active()
             && live
                 .get(&task.task_id)
@@ -219,19 +234,19 @@ pub(crate) fn has_active_async_agent() -> bool {
     })
 }
 
-fn task_is_agent(task_id: &str) -> bool {
+fn task_is_background_work(task_id: &str) -> bool {
     BG_TASKS
         .state()
         .read()
         .iter()
-        .any(|task| task.task_id == task_id && is_agent_task(task))
+        .any(|task| task.task_id == task_id && is_background_work_task(task))
 }
 
-/// 最后一个 async agent 结束后退出合成的 working。完成/取消事件可能已经由
-/// bg 回调启动新 turn（phase=PromptRunning），此时交给该 turn 结算；blocked、
-/// error、done、idle 也不在这里覆盖。
-fn settle_async_agent_status(state: &BridgeState, success: bool) {
-    if state.phase == SessionPhase::PromptRunning || has_active_async_agent() {
+/// 最后一个后台 Agent / Workflow 结束后退出合成的 working。完成/取消事件可能
+/// 已经由 bg 回调启动新 turn（phase=PromptRunning），此时交给该 turn 结算；
+/// blocked、error、done、idle 也不在这里覆盖。
+fn settle_background_work_status(state: &BridgeState, success: bool) {
+    if state.phase == SessionPhase::PromptRunning || has_active_agent_or_workflow() {
         return;
     }
     if *PROGRAM_STATUS.state().read() != ProgramStatus::Working {
@@ -266,10 +281,10 @@ pub(crate) fn handle_bg_task_snapshot(
         return;
     }
     crate::kit::acp_events::render::push_acp_state(state);
-    // 权威 live 快照移除最后一个活跃 agent 时，完成回调可能已随 revision
+    // 权威 live 快照移除最后一个活跃后台任务时，完成回调可能已随 revision
     // gap 被丢弃；这里按成功快照结算，Historical 不赋予活动。
     if source == BgTaskSnapshotSource::Live {
-        settle_async_agent_status(state, true);
+        settle_background_work_status(state, true);
     }
 }
 
@@ -409,7 +424,7 @@ pub(crate) fn handle_bg_task_completed(
     if !accept_bg_task_delta(revision) {
         return;
     }
-    let was_agent = task_is_agent(task_id);
+    let was_background_work = task_is_background_work(task_id);
     BG_TASKS.state().write().retain(|t| t.task_id != *task_id);
     crate::kit::bg_task_live::mark_task_completed(task_id, success, duration_ms, output_preview);
     // 标记后台显示条目为完成（保留 3s 后自动清除）
@@ -449,8 +464,8 @@ pub(crate) fn handle_bg_task_completed(
             message: msg,
             until: peri_time::monotonic_now() + Duration::from_millis(1500),
         });
-    if kind.is_some_and(|kind| kind == AGENT_KIND) || was_agent {
-        settle_async_agent_status(state, success);
+    if kind.is_some_and(is_background_work_kind) || was_background_work {
+        settle_background_work_status(state, success);
     }
 }
 
@@ -463,7 +478,7 @@ pub(crate) fn handle_bg_task_cancelled(
     if !accept_bg_task_delta(revision) {
         return;
     }
-    let was_agent = task_is_agent(task_id);
+    let was_background_work = task_is_background_work(task_id);
     BG_TASKS.state().write().retain(|t| t.task_id != *task_id);
     crate::kit::bg_task_live::mark_task_cancelled(task_id, reason);
     // 标记后台显示条目为失败（3s 倒计时）
@@ -479,8 +494,8 @@ pub(crate) fn handle_bg_task_cancelled(
         entry.completed_at = Some(now);
     }
     crate::kit::bg_task_identity::prune_metadata();
-    if was_agent {
-        settle_async_agent_status(state, false);
+    if was_background_work {
+        settle_background_work_status(state, false);
     }
 }
 

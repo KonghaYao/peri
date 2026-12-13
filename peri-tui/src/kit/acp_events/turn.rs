@@ -9,11 +9,11 @@ use crate::kit::acp_types::CurrentTurn;
 use crate::kit::program_status::{self, ProgramStatus};
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiReasoningBlock, TuiRenderUnit};
 
-/// turn 结束类转换的统一出口：仍有 async agent 在跑就保持 working，避免
-/// herdr 把主 turn 结束误判为空闲。blocked/error 是用户可操作或失败终态，
+/// turn 结束类转换的统一出口：仍有后台 Agent 或 Workflow 在跑就保持 working，
+/// 避免 herdr 把主 turn 结束误判为空闲。blocked/error 是用户可操作或失败终态，
 /// 不能被工作态覆盖。
 fn publish_turn_end(fallback: ProgramStatus) {
-    if !super::system::has_active_async_agent() {
+    if !super::system::has_active_agent_or_workflow() {
         program_status::publish(fallback);
         return;
     }

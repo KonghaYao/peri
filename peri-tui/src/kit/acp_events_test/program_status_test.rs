@@ -233,6 +233,35 @@ fn turn_done_keeps_working_while_async_agent_runs() {
 
 #[test]
 #[serial]
+fn turn_done_keeps_working_while_workflow_runs() {
+    let mut state = reset();
+    set_bg_tasks(vec![bg_entry("wf-1", "workflow", Some("running"))]);
+
+    prompt(&mut state, "r1");
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+
+    assert_eq!(current(), ProgramStatus::Working);
+}
+
+#[test]
+#[serial]
+fn turn_suspended_stops_spinner_but_keeps_working_while_workflow_runs() {
+    let mut state = reset();
+    set_bg_tasks(vec![bg_entry("wf-1", "workflow", Some("running"))]);
+
+    prompt(&mut state, "r1");
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnSuspended);
+
+    assert_eq!(
+        state.phase,
+        super::SessionPhase::Idle,
+        "in-app spinner 规则不变"
+    );
+    assert_eq!(current(), ProgramStatus::Working);
+}
+
+#[test]
+#[serial]
 fn turn_done_with_running_shell_reports_done() {
     let mut state = reset();
     set_bg_tasks(vec![bg_entry("shell-1", "shell", Some("running"))]);
@@ -282,6 +311,34 @@ fn last_async_agent_completion_exits_working_to_done() {
 
     super::dispatch_and_notify(&mut state, &bg_completed("agent-2", "agent", true));
     assert_eq!(current(), ProgramStatus::Done);
+}
+
+#[test]
+#[serial]
+fn last_workflow_completion_exits_working_to_done() {
+    let mut state = reset();
+    set_bg_tasks(vec![bg_entry("wf-1", "workflow", Some("running"))]);
+
+    prompt(&mut state, "r1");
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    assert_eq!(current(), ProgramStatus::Working);
+
+    super::dispatch_and_notify(&mut state, &bg_completed("wf-1", "workflow", true));
+    assert_eq!(current(), ProgramStatus::Done);
+}
+
+#[test]
+#[serial]
+fn last_workflow_cancellation_exits_working_to_idle() {
+    let mut state = reset();
+    set_bg_tasks(vec![bg_entry("wf-1", "workflow", Some("running"))]);
+
+    prompt(&mut state, "r1");
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    assert_eq!(current(), ProgramStatus::Working);
+
+    super::dispatch_and_notify(&mut state, &bg_cancelled("wf-1"));
+    assert_eq!(current(), ProgramStatus::Idle);
 }
 
 #[test]
