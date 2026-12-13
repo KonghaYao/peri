@@ -1,6 +1,6 @@
 # Mini 单机统一运行模式实施方案
 
-> 引用基线：origin/main `b644c5155`（#765 合入前）。main 已前进到 `96ac607e9`，合并本提案前需 rebase 并刷新行号。
+> 引用基线：origin/main `96ac607e9`（PR #765 合入后）。本提案已 rebase 到该 commit，并按其代码刷新引用行号与现状判断。
 
 > 状态：提案，待裁决。日期：2026-12-13。
 > 范围：`peri-swarm` 的 Mini 部署形态、`deploy/peri-swarm-mini/`、mise 编排、能力 profile、PostgreSQL 与 Sandbox 依赖、验收口径。
@@ -14,7 +14,7 @@
 
 1. 本方案建议 Mini 定位为 Swarm 的单机部署形态，而不是裁剪版开发环境。统一的是同一 Peri Agent、同一能力注册表、同一会话与工具语义；不同的是调度器、环境绑定和部署编排。该定位本身是待裁决项 1，正文不把它当作已裁决事实。
 2. 本方案建议能力差异只放在一个 `DeploymentCapabilityProfile` 装配点：Mini 的部署能力门全开，Cluster 保持严格闭包。不改 `HostCapabilities::default()`，不新增环境变量，不做会话级能力开关。
-3. builtin workspace 使用会话 `cwd`（`peri-middlewares/src/mcp/builtin/dispatch.rs:342`）；kanban 看板根是**会话级** `workspace.root`（`peri-acp/src/host/assemble/host_capabilities.rs:213-214` 的注释），由 `prepared.workspace_root = Some(workspace.root)`（`peri-acp/src/host/requests/session_lifecycle/session_lifecycle_dispatch.rs:303`）经 `peri-acp/src/host/workspace/session_environment.rs:416` 注入 `BuiltinInstanceContext`（`peri-acp/src/host/assemble/host_capabilities.rs:575-576`）。`workspace.root` 来自 discovery：Git 顶层，否则 `cwd`（`peri-resources/src/sessions/discovery.rs:429-437`、`:450-456`）；顶层 `peri-swarm/src/actor/runtime/host_open.rs:156` 与 `peri-tui/src/launch.rs:195` 的 `None` 只表示无会话默认。默认 `type=none` 会话的 `cwd` 是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`（`peri-swarm/src/http/handlers.rs:170-175`），因此 builtin workspace 默认按会话隔离，不需要新绑定。Hosted 会话由 Sandbox `workspace` MCP 提供；存在远端 workspace 时 builtin overlay 会剔除 builtin workspace（`peri-middlewares/src/mcp/builtin/builtin_registry.rs:539-556`）。
+3. builtin workspace 使用会话 `cwd`（`peri-middlewares/src/mcp/builtin/dispatch.rs:342`）；kanban 看板根是**会话级** `workspace.root`（`peri-acp/src/host/assemble/host_capabilities.rs:213-214` 的注释），由 `prepared.workspace_root = Some(workspace.root)`（`peri-acp/src/host/requests/session_lifecycle/session_lifecycle_dispatch.rs:303`）经 `peri-acp/src/host/workspace/session_environment.rs:416` 注入 `BuiltinInstanceContext`（`peri-acp/src/host/assemble/host_capabilities.rs:575-576`）。`workspace.root` 来自 discovery：Git 顶层，否则 `cwd`（`peri-resources/src/sessions/discovery.rs:429-437`、`:450-456`）；顶层 `peri-swarm/src/actor/runtime/host_open.rs:165` 与 `peri-tui/src/launch.rs:195` 的 `None` 只表示无会话默认。默认 `type=none` 会话的 `cwd` 是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`（`peri-swarm/src/http/request/session.rs:155-166`），因此 builtin workspace 默认按会话隔离，不需要新绑定。Hosted 会话由 Sandbox `workspace` MCP 提供；存在远端 workspace 时 builtin overlay 会剔除 builtin workspace（`peri-middlewares/src/mcp/builtin/builtin_registry.rs:539-556`）。
 4. 部署编排补一个 mise 前台 supervisor：pgx → 建两库 → sandbox → gateway → 健康检查。在线首启与离线预置分别声明，不把未验证路径写成已支持。
 5. 文档先修 P0/P1，再进入实现。本轮只新增/移动本文；P0/P1/P2 的改法见 §8，不在本 PR 执行。
 
@@ -29,7 +29,7 @@ Mini 自己负责：
 1. 单进程、单机、进程内并发；不安装或启动 Rivet（`docs/design/65-swarm-session-scheduling.md:17`）。
 2. 本机 ACP Host 与本地空闲退役；Mini 的退出和启动扫描见 `deploy/peri-swarm-mini/README.md:76-92`。
 3. pgx 提供的本机 PostgreSQL 双库；默认本机 `peri-sandbox`。
-4. 单实例进程锁，拒绝两个 Mini 共用同一状态库（`peri-swarm/src/store/postgres/process_lock.rs:25-30`）。
+4. 单实例进程锁，拒绝两个 Mini 共用同一状态库（`peri-swarm/src/store/postgres/process_lock.rs:76-83`）。
 
 仍然由 Cluster/Rivet 负责：
 
@@ -62,9 +62,9 @@ Mini 不实现上述能力，也不应把它们写成 Mini 的验收项。
 
 | 事实 | 证据 |
 | --- | --- |
-| Mini 与 Cluster 共用同一个 in-process ACP Host 装配，能力位目前固定全闭 | `peri-swarm/src/actor/runtime/host_open.rs:172-178`；模块说明见 `peri-swarm/src/actor/runtime.rs:9-12` |
-| `bare` 固定 `false`，`workspace_root` 为 `None`（顶层无会话默认；会话级 root 由 `session/new` 注入），`drive_cron_tick` 为 `false` | `peri-swarm/src/actor/runtime/host_open.rs:154-167`；`peri-acp/src/host/requests/session_lifecycle/session_lifecycle_dispatch.rs:303`；`peri-acp/src/host/workspace/session_environment.rs:416` |
-| 会话权限模式已是 `Bypass`；只有声明过的 MCP 绑定进入审批通道 | `peri-swarm/src/actor/runtime/host_open.rs:137-141` |
+| Mini 与 Cluster 共用同一个 in-process ACP Host 装配，能力位目前固定全闭 | `peri-swarm/src/actor/runtime/host_open.rs:181-187`；模块说明见 `peri-swarm/src/actor/runtime.rs:9-12` |
+| `bare` 固定 `false`，`workspace_root` 为 `None`（顶层无会话默认；会话级 root 由 `session/new` 注入），`drive_cron_tick` 为 `false` | `peri-swarm/src/actor/runtime/host_open.rs:164-169`；`peri-acp/src/host/requests/session_lifecycle/session_lifecycle_dispatch.rs:303`；`peri-acp/src/host/workspace/session_environment.rs:416` |
+| 会话权限模式已是 `Bypass`；只有声明过的 MCP 绑定进入审批通道 | `peri-swarm/src/actor/runtime/host_open.rs:146-150` |
 | `HostCapabilities` 默认全开，TUI 使用默认值 | `peri-acp/src/host/assemble/host_capabilities.rs:49-67`；`peri-acp/src/host/assemble/host_capabilities.rs:366-368` |
 | `frozen_closures` 把部署关闭位转成 v5 能力名；stdio/settings hooks/插件有独立关闭键 | `peri-acp/src/host/assemble/host_capabilities.rs:74-91` |
 | 部署能力在会话准备期与冻结策略取交集 | `peri-acp/src/host/prepared_session_inputs.rs:212-219`；`peri-acp/src/host/workspace/session_environment.rs:323-325` |
@@ -76,15 +76,15 @@ Mini 不实现上述能力，也不应把它们写成 Mini 的验收项。
 
 | 事实 | 证据 |
 | --- | --- |
-| Mini 需要两个不同 PostgreSQL 库；同实例允许，同库拒绝 | `peri-swarm/src/bootstrap.rs:397-408`；`peri-swarm/src/config.rs:443-470` |
-| 测试确认「同实例不同库」是支持路径 | `peri-swarm/src/bootstrap_test.rs:48-49`、`:579-588` |
+| Mini 需要两个不同 PostgreSQL 库；同实例允许，同库拒绝 | `peri-swarm/src/bootstrap.rs:415-427`；`peri-swarm/src/config.rs:455-490` |
+| 测试确认「同实例不同库」是支持路径 | `peri-swarm/src/bootstrap_test.rs:48-50`、`:581-591` |
 | 状态库 schema 当前为 v4 | `peri-swarm/src/store/postgres/schema.rs:25`、`:359`、`:414-417` |
 | pgx 固定为 0.3.0，二进制不含 PostgreSQL | `deploy/peri-swarm-mini/mise.lock:5-8`；`deploy/peri-swarm-mini/README.md:22-29` |
 | 首次启动由 pgx 下载 PostgreSQL 18；两库由 entrypoint 的 psql 循环创建 | `deploy/peri-swarm-mini/entrypoint.sh:117-188` |
 | 当前没有 Mini 一键 mise task | 根 `mise.toml` 的任务清单；`deploy/peri-swarm-mini/mise.toml:1-3` 只有 tool |
 | Compose 需要预先准备 `.env` 和 `config/settings.json` secret | `deploy/peri-swarm-mini/docker-compose.yml:21-42`；`deploy/peri-swarm-mini/entrypoint.sh:23-37` |
 | 网关镜像只构建 amd64，且没有网关启动 smoke | `.github/workflows/release-mini-image.yml:10-12`、`:83-100`、`:166-173` |
-| API key 代码只拒绝空串，文档声称至少 16 字节 | `peri-swarm/src/config.rs:87-94`；`deploy/peri-swarm-mini/.env.example:6` |
+| API key 代码只拒绝空串，文档声称至少 16 字节 | `peri-swarm/src/config.rs:86-97`；`deploy/peri-swarm-mini/.env.example:6` |
 | Sandbox token 要求非空且无空白 | `peri-sandbox-service/src/auth.rs:20-28` |
 | pgx 0.3.0 的 npm 元数据声明 `glibcMinimum = 2.35`；PG 18.7 完整栈实测曾报 `GLIBC_2.36 not found`（`.peri/plans/verification-report-task-01a26b29-pgx.md:255-261`） | 外部事实与核验记录；目标发行版仍需实际 `pgx start` 验证 |
 
@@ -92,11 +92,11 @@ Mini 不实现上述能力，也不应把它们写成 Mini 的验收项。
 
 | 事实 | 证据 |
 | --- | --- |
-| `type=none` 从不联系 Sandbox；`openai_hosted` 要求 Sandbox 服务 | `peri-swarm/src/actor/service/host.rs:389-403`、`:425-436` |
-| 当前 `type=none` 没有 builtin workspace，来源是部署位 `builtin_mcp=false`，不是权威设计条文 | `peri-swarm/src/actor/runtime/host_open.rs:173`；`docs/reference/swarm-agent-integration.md:829-831` |
+| `type=none` 从不联系 Sandbox；`openai_hosted` 要求 Sandbox 服务 | `peri-swarm/src/actor/service/host.rs:397-411`、`:433-444` |
+| 当前 `type=none` 没有 builtin workspace，来源是部署位 `builtin_mcp=false`，不是权威设计条文 | `peri-swarm/src/actor/runtime/host_open.rs:182`；`docs/reference/swarm-agent-integration.md:829-831` |
 | Hosted 的内部 server 名固定为 `workspace`；ready 条件要求 MCP URL 与配置地址吻合 | `docs/design/63-swarm-environments.md:24` |
 | Sandbox 登记的工作区固定在 `<sandboxesRoot>/<sandboxId>/workspace`，v1 没有外部路径字段 | `peri-sandbox-service/src/v1/registry.rs:146-183` |
-| Vault 只在 Linux cgroup v2 裸机范围验证；生产开关未开放 | `docs/design/68-sandbox-vault-runtime.md:14-20`；`peri-swarm/README.md:335` |
+| Vault 只在 Linux cgroup v2 裸机范围验证；生产开关未开放 | `docs/design/68-sandbox-vault-runtime.md:3`、`:14-20`；`peri-swarm/README.md:337`、`:341` |
 | 当前 Mini Compose 没有 Vault 配置 | `deploy/peri-swarm-mini/docker-compose.yml:16-101` |
 
 ## 3. 能力 profile
@@ -115,7 +115,7 @@ Mini 不实现上述能力，也不应把它们写成 Mini 的验收项。
 - `HostCapabilities` 是部署能力位；`frozen_closures` 把它转成 v5 能力名（`peri-acp/src/host/assemble/host_capabilities.rs:74-91`）。
 - `limit_session_sources` 只允许会话策略继续收窄，不能重新打开部署关闭位（同文件 `:95-106`）。
 - 部署关闭集在 `build_frozen_data_with_deployment_closure` 并入 `disabled_middlewares`（`peri-acp/src/session/frozen.rs:125-129`）；`HostAssemblyInput.builtin_closed` 是随后从冻结策略派生（`peri-acp/src/host/workspace/session_environment.rs:373-374`）的**会话级投影**，不是第二份部署输入。
-- `skills_face_closed` 是会话装配从 `AssemblyPlan.contains(ChainSlot::Skills)` 派生的投影（`peri-acp/src/host/workspace/session_environment.rs:384`、`:429`），不属于五个部署能力位；`peri-swarm/src/actor/runtime/host_open.rs:166` 的 `false` 只是顶层无会话默认值。
+- `skills_face_closed` 是会话装配从 `AssemblyPlan.contains(ChainSlot::Skills)` 派生的投影（`peri-acp/src/host/workspace/session_environment.rs:384`、`:429`），不属于五个部署能力位；`peri-swarm/src/actor/runtime/host_open.rs:175` 的 `false` 只是顶层无会话默认值。
 - `MetaHarness` 在会话创建时冻结策略；关闭一项能力只影响该会话（`docs/design/03-meta-harness.md:5`、`:34-38`）。
 - `CapabilityExecutionBinding` 已区分 `InProcess` 与 `SandboxHttpProxy`（`peri-acp-types/src/builtin_mcp/v5.rs:59-75`）。
 
@@ -132,10 +132,10 @@ enum DeploymentCapabilityProfile {
 
 它只在 `peri-swarm` 的两个模式装配函数中显式选择：
 
-- Mini：`peri-swarm/src/bootstrap/modes.rs:174-190`。
-- Cluster：`peri-swarm/src/bootstrap/modes.rs:264-280`。
+- Mini：`peri-swarm/src/bootstrap/modes.rs:165-235`。
+- Cluster：`peri-swarm/src/bootstrap/modes.rs:258-336`。
 
-选择结果放进 `ActorServiceConfig`（`peri-swarm/src/actor/service.rs:153-179`），经 `ChildConfig`（`peri-swarm/src/actor/runtime.rs:92-125`；构造函数 `peri-swarm/src/actor/service.rs:764-786`）传到 `host_open`。`host_open` 只在 `peri-swarm/src/actor/runtime/host_open.rs:143-179` 消费一次。
+选择结果放进 `ActorServiceConfig`（`peri-swarm/src/actor/service/configuration.rs:7-33`），经 `ChildConfig`（`peri-swarm/src/actor/runtime.rs:92-125`；构造函数 `peri-swarm/src/actor/service.rs:666-689`）传到 `host_open`。`host_open` 只在 `peri-swarm/src/actor/runtime/host_open.rs:152-187` 消费一次。
 
 ```mermaid
 flowchart LR
@@ -151,8 +151,8 @@ flowchart LR
 
 1. 不新增环境变量。模式由 `ServeMode` 决定；`--mini` 在任何构建中都选 Mini，没有 `rivet` feature 时裸写 `peri-swarm` 也是 Mini（`peri-swarm/src/bootstrap/cli.rs:66-75`）。
 2. **默认值权威**：`HostCapabilities::default()` 的全开只服务 TUI/独立宿主；`ActorServiceConfig` 不应用一个静默默认决定部署能力。建议移除 `ActorServiceConfig` 的 `Default`，把 `capability_profile` 设为必填，并在测试里用命名明确的 helper（例如 `cluster_closed_config()`）。若保留 `Default`，它只能返回 `ClusterClosed` 且不得被 Mini 生产路径使用。
-   - 受影响的显式构造点：`peri-swarm/src/bootstrap.rs:557-569`；测试 `peri-swarm/src/actor/service/factory_test.rs:11-15`、`peri-swarm/src/actor/service_test_steer.rs:691-697`、`peri-swarm/src/service/environments_cleanup_test.rs:183-185`、`:234-236`。
-   - `peri-swarm/src` 内 27 处 `ActorServiceConfig::default()`；全仓 45 处（tests 另 18）。实现时必须逐个改成显式 profile，不能靠默认值推断 Mini。
+   - 受影响的显式构造点：`peri-swarm/src/bootstrap.rs:573-589`；测试 `peri-swarm/src/actor/service/factory_test.rs:11-15`、`peri-swarm/src/actor/service_test_steer.rs:691-697`、`peri-swarm/src/service/environments_cleanup_test.rs:183-185`、`:234-236`。
+   - `peri-swarm/src` 内 31 处 `ActorServiceConfig::default()`；全仓 49 处（tests 另 18）。实现时必须逐个改成显式 profile，不能靠默认值推断 Mini。
    - 给 `HostCapabilities` 加字段后，8 处 `HostCapabilities {` 字面量需同步补字段。
 3. **`closed_builtin` 的单一合并点**：建议给 `HostCapabilities` 增加 `closed_builtin: &'static [&'static str]` 字段，并且只在 `HostCapabilities::frozen_closures` 合并，顺序固定、单调收窄：
    - `builtin_mcp == false` ⇒ 加入全部 v5 能力名；
@@ -197,27 +197,27 @@ flowchart LR
 | workflow | `InProcess`（`peri-acp-types/src/builtin_mcp/v5.rs:497`） | 开 | 随包 sidecar 或本地缓存 | TUI 同一前置 | 有 sidecar 时等价；Mini 发布物必须带 sidecar 或显式报缺失 |
 | kanban | `InProcess`（`peri-acp-types/src/builtin_mcp/v5.rs:521`），依赖 workspace（`:512`） | 建议默认关闭；待裁决 13 | beta 开启 + 会话级 `workspace.root` | TUI 本地可用 | `coordinator-v1` 关闭时默认不可用（`peri-acp/src/session/frozen.rs:283-286`）；看板根是会话级 `workspace.root`（Git 顶层或 cwd），同一 Git 仓库的多个会话会共享一块板，待裁决 13 |
 | skills（技能面） | 随 workspace 资源 / `ChainSlot::Skills` | 开（Mini） | 技能源；由 builtin workspace 的 MCP registry 投影 | TUI 同一链 | 技能目录只由 workspace 实例的 MCP registry 投影（`peri-middlewares/src/assembly/mcp.rs:12-15`、`peri-middlewares/src/assembly/prompt.rs:29-32`）；关闭 `type=none` 的 builtin workspace 会同时清空技能目录，不能作为「只关 workspace」的独立开关。`skills_face_closed` 是会话派生位（`peri-acp/src/host/workspace/session_environment.rs:384`、`:429`），不在五能力位；Cluster 严格闭包是否覆盖它待裁决 17 |
-| AskUserQuestion | 不在 v5 能力表；`ChainSlot::AskUser` 在 production blueprint | 链位存在；Swarm 未支持/未验证 | 无 | TUI 有 `elicitation/create` 通道 | Swarm 只处理 `session/request_permission`（`peri-swarm/src/actor/runtime.rs:939`），其它请求返回 `-32601`（`:979-985`）；`peri-swarm/src` 无 `elicitation/create` 处理。工具会以 `MethodUnsupported` 显式失败，不是用户拒绝。列为验收缺口与后续任务，不计入 19 项待裁决 |
+| AskUserQuestion | 不在 v5 能力表；`ChainSlot::AskUser` 在 production blueprint | 链位存在；Swarm 未支持/未验证 | 无 | TUI 有 `elicitation/create` 通道 | Swarm 只处理 `session/request_permission`（`peri-swarm/src/actor/runtime.rs:896`），其它请求返回 `-32601`（`:936-939`）；`peri-swarm/src` 无 `elicitation/create` 处理。工具会以 `MethodUnsupported` 显式失败，不是用户拒绝。列为验收缺口与后续任务，不计入 19 项待裁决 |
 | 插件 | `HostCapabilities.plugins` | 开 | 本地插件目录 | 同一装配 | 等价；高风险，见 §3.5 |
 | settings hooks | `HostCapabilities.settings_hooks` | 开 | `settings.json` hooks | 同一装配 | 等价；高风险，见 §3.5 |
 | stdio MCP | `HostCapabilities.stdio_mcp` | 开 | 本地 `.mcp.json` | 同一装配 | 等价；高风险，见 §3.5 |
 | 内部 SubAgent | 不在 v5 能力表 | 始终在 production blueprint | 无 | 同一链 | 网关不提供 OpenAI `multi_agent` 外部编排；内部 SubAgent 可用 |
 
-`Bypass` 已经是 Mini/Cluster 的共同现状（`peri-swarm/src/actor/runtime/host_open.rs:137-141`），不属于新增 profile 的差异。声明 `require_approval` 的 MCP server 仍进入审批通道。
+`Bypass` 已经是 Mini/Cluster 的共同现状（`peri-swarm/src/actor/runtime/host_open.rs:146-150`），不属于新增 profile 的差异。声明 `require_approval` 的 MCP server 仍进入审批通道。
 
 ### 3.4 Workspace 绑定与 kanban
 
 当前实现有两条 workspace 路径：
 
-1. Hosted 会话：`ChildConfig.workspace` 生成 `session/new.mcpServers` 的 `workspace` 入口，指向 Sandbox MCP（`peri-swarm/src/actor/runtime.rs:309-333`、`:379-386`）。
-2. builtin workspace：`WorkspaceMcpServer::standalone(ctx.cwd.clone())`（`peri-middlewares/src/mcp/builtin/dispatch.rs:342`）。它使用会话 `cwd`，不是 `HostAssemblyInput.workspace_root`；后者是**会话级** kanban 看板根（`peri-acp/src/host/assemble/host_capabilities.rs:213-214`）。在 Swarm 路径上，`prepared.workspace_root = Some(workspace.root)`（`peri-acp/src/host/requests/session_lifecycle/session_lifecycle_dispatch.rs:303`）经 `session_environment.rs:416` 传给 `BuiltinInstanceContext`（`peri-acp/src/host/assemble/host_capabilities.rs:575-576`）。`workspace.root` 不是部署配置：discovery 取 Git 顶层，非 Git 目录回退到 `cwd`（`peri-resources/src/sessions/discovery.rs:429-437`、`:450-456`）；顶层 `host_open.rs:156` 与 `launch.rs:195` 的 `None` 只表示无会话默认，不是 Mini 部署值。
+1. Hosted 会话：`ChildConfig.workspace` 生成 `session/new.mcpServers` 的 `workspace` 入口，指向 Sandbox MCP（`peri-swarm/src/actor/runtime.rs:300-312`、`:335-342`）。
+2. builtin workspace：`WorkspaceMcpServer::standalone(ctx.cwd.clone())`（`peri-middlewares/src/mcp/builtin/dispatch.rs:342`）。它使用会话 `cwd`，不是 `HostAssemblyInput.workspace_root`；后者是**会话级** kanban 看板根（`peri-acp/src/host/assemble/host_capabilities.rs:213-214`）。在 Swarm 路径上，`prepared.workspace_root = Some(workspace.root)`（`peri-acp/src/host/requests/session_lifecycle/session_lifecycle_dispatch.rs:303`）经 `session_environment.rs:416` 传给 `BuiltinInstanceContext`（`peri-acp/src/host/assemble/host_capabilities.rs:575-576`）。`workspace.root` 不是部署配置：discovery 取 Git 顶层，非 Git 目录回退到 `cwd`（`peri-resources/src/sessions/discovery.rs:429-437`、`:450-456`）；顶层 `host_open.rs:165` 与 `launch.rs:195` 的 `None` 只表示无会话默认，不是 Mini 部署值。
 
 `type=none` 的实际情况：
 
 1. 没有远端 workspace 时，单出口会包含 builtin workspace。
-2. 默认创建会话的 `cwd` 是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`（`peri-swarm/src/http/handlers.rs:170-175`；`peri-swarm/src/domain/workspace.rs:24-34`）。
+2. 默认创建会话的 `cwd` 是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`（`peri-swarm/src/http/request/session.rs:155-166`；`peri-swarm/src/domain/workspace.rs:24-34`）。
 3. 远程虚拟环境的 `cwd` 是 `root/relative_cwd`（`peri-resources/src/sessions/remote/remote_execution.rs:252-276`）。
-4. 因此 builtin workspace 默认按会话隔离；只有调用方显式传同一个 `cwd` 才会共享，这与 TUI 的显式共享语义一致。当前 `type=none` 没有 builtin workspace，来源是部署位 `builtin_mcp=false`（`peri-swarm/src/actor/runtime/host_open.rs:173`），不是 Swarm 契约。
+4. 因此 builtin workspace 默认按会话隔离；只有调用方显式传同一个 `cwd` 才会共享，这与 TUI 的显式共享语义一致。当前 `type=none` 没有 builtin workspace，来源是部署位 `builtin_mcp=false`（`peri-swarm/src/actor/runtime/host_open.rs:182`），不是 Swarm 契约。
 
 结论：
 
@@ -230,7 +230,7 @@ flowchart LR
 
 监听要区分两层：
 
-1. 二进制默认是 `127.0.0.1:8080`（`peri-swarm/src/bootstrap.rs:122`、`:390`）；非回环绑定必须显式开启 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK`，Bearer 是唯一鉴权（`peri-swarm/README.md:47-48`；`peri-swarm/src/config.rs:16-20`）。
+1. 二进制默认是 `127.0.0.1:8080`（`peri-swarm/src/bootstrap.rs:117`、`:409-410`）；非回环绑定必须显式开启 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK`，Bearer 是唯一鉴权（`peri-swarm/README.md:47-48`；`peri-swarm/src/config.rs:20-23`）。
 2. 仓库自带 Mini Compose 在容器内设 `PERI_SWARM_BIND=0.0.0.0:8080` 且 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK=1`，但宿主发布端口默认绑 `127.0.0.1`（`deploy/peri-swarm-mini/docker-compose.yml:25-33`）。这是受控例外，不是“默认监听回环”。
 
 开启 builtin workspace、插件、settings hooks、stdio MCP 后，持有 API key 的调用者可以读写每会话宿主 `cwd` 下的文件，并可能让网关进程执行本机命令或加载本机配置。Mini 的定位因此必须是「单操作者、单租户、可信调用方」；若需要面向不可信多租户，应使用 Cluster，而不是给 Mini 增加更多开关。
@@ -302,7 +302,7 @@ sequenceDiagram
 4. 写 PID 文件并记录启动命令；`down` 只停止自己启动且命令行匹配的进程。
 5. `up` 发现三个组件都健康时打印现状并退出 0，不重复启动。
 6. `down` 先给网关 SIGINT（走 drain 和两个库关闭路径），再有界等待 Sandbox 和 pgx；超时保留现状并报告，不删数据。
-7. 同一状态库的第二个 Mini 会被进程锁拒绝（`peri-swarm/src/store/postgres/process_lock.rs:25-30`、`:108-154`）；脚本原样展示错误，不绕过。
+7. 同一状态库的第二个 Mini 会被进程锁拒绝（`peri-swarm/src/store/postgres/process_lock.rs:76-83`、`:179-233`）；脚本原样展示错误，不绕过。
 
 ### 4.5 失败提示
 
@@ -312,7 +312,7 @@ sequenceDiagram
 | `pgx status` 不是 running | 数据目录版本不匹配或 pgx 启动失败 | 看 `$PERI_MINI_DATA/pgx.log`；旧 PG 17.12 数据卷不能复用（`deploy/peri-swarm-mini/README.md:29`） |
 | `psql not found` | pgx 尚未完成 PostgreSQL 解压 | 检查 `~/.theseus/postgresql`；重跑首次启动 |
 | 设置缺失 | `~/.peri/settings.json` 不存在 | 按 `deploy/peri-swarm-mini/config/settings.example.json` 填写；不要提交密钥 |
-| 同一个库 | 两个 DSN 指向同一个 database | provision 第二个库；网关会报 `must not resolve to the same database`（`peri-swarm/src/config.rs:460-469`） |
+| 同一个库 | 两个 DSN 指向同一个 database | provision 第二个库；网关会报 `must not resolve to the same database`（`peri-swarm/src/config.rs:479-489`） |
 | Sandbox `healthz` 失败 | bwrap/socat/rg 缺失、平台不支持或端口占用 | 看 sandbox 日志；运行 `peri-sandbox doctor`；macOS 走 `sandbox-exec` |
 | 网关 `healthz` 失败 | 配置/DB/provider 错误 | 先跑 `check-config --mini`；再看网关日志 |
 | hosted 创建 503 | Sandbox 未就绪或地址不匹配 | 检查 `PERI_SWARM_SANDBOX_BASE_URL` 与 `PERI_SANDBOX_PUBLIC_BASE_URL` 一致 |
@@ -353,10 +353,10 @@ Mini 不内置 PostgreSQL。pgx 二进制由 mise 安装（`deploy/peri-swarm-mi
 
 ### 5.2 两库校验
 
-1. 网关启动时校验状态库与会话库不是同一个 database（`peri-swarm/src/config.rs:443-470`）。
-2. `check-config` 也有同一检查项（`peri-swarm/src/config_check/mod.rs:259-260`）。
+1. 网关启动时校验状态库与会话库不是同一个 database（`peri-swarm/src/config.rs:455-490`）。
+2. `check-config` 也有同一检查项（`peri-swarm/src/config_check/mod.rs:254-260`）。
 3. 一键任务只负责创建两个固定库，不复制校验规则；以网关和 `check-config` 为唯一权威。
-4. 状态库为空或已有 v1/v2/v3 时，启动会迁移到 v4；文档当前仍写 v3，这是 P0-01。
+4. 状态库为空或已有 v1/v2/v3 时，启动会迁移到 v4；`docs/standards/environment-variables.md:141` 仍把当前版本写成 v3，这是 P0-01 的剩余部分（README 已由 #765 更新为 v4）。
 
 ### 5.3 内嵌 pgx 待裁决
 
@@ -375,7 +375,7 @@ Mini 不内置 PostgreSQL。pgx 二进制由 mise 安装（`deploy/peri-swarm-mi
 | --- | --- | --- |
 | Mini pgx | 18 | `deploy/peri-swarm-mini/mise.lock:5-8`；`deploy/peri-swarm-mini/README.md:29` |
 | Cluster Compose 示例 | 16 | `deploy/docker-compose.yml:19` |
-| CI 当前契约 | 17 | `.github/workflows/ci.yml:244` |
+| CI 当前契约 | 17 | `.github/workflows/ci.yml:248` |
 | Mini 原生 e2e | 17.12 | `docs/verification/peri-sandbox-native-v1.md:39` |
 | pgx 0.3.0 + PG18 + entrypoint + Compose | 无运行时证据 | 审计 P1-06；发布工作流只有 sandbox smoke |
 | 宿主 glibc/OpenSSL | 元数据 2.35；完整栈有 2.36 报错记录 | 目标发行版待实测；见待裁决 18 |
@@ -401,14 +401,14 @@ Mini 不内置 PostgreSQL。pgx 二进制由 mise 安装（`deploy/peri-swarm-mi
 
 ### 6.3 `type=none` 语义
 
-`type=none` 不联系 Sandbox（`peri-swarm/src/actor/service/host.rs:389-403`），没有外部 `workspace` MCP，`mcpServers` 键整体省略；会话 cwd 是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`（`peri-swarm/src/domain/workspace.rs:12-45`）。生产链中的 SubAgent、AskUser 等内部 middleware 工具仍在（`peri-agent/src/session/factory.rs:26-27`），不能写成「工具集为空」；准确说法是「调用方声明的 MCP 工具集为空；内部 middleware 工具仍在；builtin 是否开启取决于部署」（审计 P1-03）。
+`type=none` 不联系 Sandbox（`peri-swarm/src/actor/service/host.rs:397-411`），没有外部 `workspace` MCP，`mcpServers` 键整体省略；会话 cwd 是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`（`peri-swarm/src/domain/workspace.rs:12-45`）。生产链中的 SubAgent、AskUser 等内部 middleware 工具仍在（`peri-agent/src/session/factory.rs:26-27`），不能写成「工具集为空」；准确说法是「调用方声明的 MCP 工具集为空；内部 middleware 工具仍在；builtin 是否开启取决于部署」（审计 P1-03）。
 
-如果 `builtin_mcp=true`，`type=none` 会得到 builtin workspace，根是每个会话自己的 `cwd`（`peri-middlewares/src/mcp/builtin/dispatch.rs:342`），不是部署配置项。当前 `type=none` 没有宿主文件工具，来源是部署位 `builtin_mcp=false`（`peri-swarm/src/actor/runtime/host_open.rs:173`），不是 Swarm 契约。是否打开它是产品/安全裁决（待裁决 11）；如果打开，HTTP 调用者可以读写该会话目录，必须与单机可信部署的前提一起评估。kanban 使用会话级 `workspace.root`（discovery 的 Git 顶层或 cwd），与 builtin workspace 分开裁决（待裁决 13）。
+如果 `builtin_mcp=true`，`type=none` 会得到 builtin workspace，根是每个会话自己的 `cwd`（`peri-middlewares/src/mcp/builtin/dispatch.rs:342`），不是部署配置项。当前 `type=none` 没有宿主文件工具，来源是部署位 `builtin_mcp=false`（`peri-swarm/src/actor/runtime/host_open.rs:182`），不是 Swarm 契约。是否打开它是产品/安全裁决（待裁决 11）；如果打开，HTTP 调用者可以读写该会话目录，必须与单机可信部署的前提一起评估。kanban 使用会话级 `workspace.root`（discovery 的 Git 顶层或 cwd），与 builtin workspace 分开裁决（待裁决 13）。
 
 ### 6.4 Vault
 
-1. Vault 只在 Linux cgroup v2 的宿主机上验证，且需要独立 Vault root、私有 Unix socket、TLS 和主密钥（`docs/design/68-sandbox-vault-runtime.md:14-20`）。
-2. 生产开关未开放；`peri-swarm/README.md:335` 已明确「勿在生产启用 `PERI_SWARM_VAULTS_ENABLED`」。
+1. Vault 只在 Linux cgroup v2 的宿主机上验证，且需要独立 Vault root、私有 Unix socket、TLS 和主密钥（`docs/design/68-sandbox-vault-runtime.md:3-19`）。
+2. 生产开关未开放；`peri-swarm/README.md:337`、`:341` 已明确「勿在生产启用 `PERI_SWARM_VAULTS_ENABLED`」。
 3. Mini Compose 当前没有 Vault 配置；Mini README 的「Vault 使用同一份 Rust Sandbox」不能推出 Compose 生产可用（审计 P2-06）。
 4. Vault 会话要求专用 `openai_hosted` 环境且不带应用工具（`peri-swarm/src/vaults/session.rs:102`）。
 
@@ -466,7 +466,7 @@ Mini 不内置 PostgreSQL。pgx 二进制由 mise 安装（`deploy/peri-swarm-mi
 
 1. `/healthz` 是唯一不经 Bearer 的路由（`peri-swarm/src/http/mod.rs:217`），只用于存活探测。
 2. `check-config --json` 作为部署基线；`--compare` 只看 check id/status 与 capabilities，能力消失才算 regression。
-3. `PERI_SWARM_STATS_INTERVAL_SECS` 控制周期快照；`0` 关闭周期日志，最终关闭快照仍输出（`peri-swarm/src/config.rs:42-56`）。
+3. `PERI_SWARM_STATS_INTERVAL_SECS` 控制周期快照；`0` 关闭周期日志，最终关闭快照仍输出（`peri-swarm/src/config.rs:43-59`）。
 4. 事件字段沿用 `session_id / session_epoch / turn_id / attempt_id`；Mini 和 Cluster 不合成第二套主键。
 5. Mini 日志至少包含组件、端口、模式、失败原因；不包含秘密值。
 6. `check-config` 当前报告 10 项部署能力（`peri-swarm/src/config_check/report.rs:160-190`），不包含 v5 builtin/plugins/stdio/settings hooks。profile 选择至少要在启动日志或状态输出中可见；若要把 profile 纳入 report，属于契约扩展，单独决定。
@@ -479,19 +479,19 @@ Mini 不内置 PostgreSQL。pgx 二进制由 mise 安装（`deploy/peri-swarm-mi
 
 | 编号 | 一句话 | 主要证据 | 建议动作 |
 | --- | --- | --- | --- |
-| P0-01 | 状态库当前是 v4，文档仍写 v3 | `peri-swarm/README.md:50`、`:185-193`、`:266-277`、`:361`；`docs/standards/environment-variables.md:141`；`peri-swarm/src/store/postgres/schema.rs:25`、`:295-322` | 只改「当前版本/迁移段落」的 v3 为 v4，保留 v1/v2/v3 源版本说明；补 v4 列/约束/索引；`peri-swarm/src/store/postgres/vault_rekey.rs:26` 错误文案单独修 |
+| P0-01 | 状态库当前是 v4，环境变量文档仍写 v3，`vault-rekey` 文案仍写 v2（`peri-swarm/README.md` 已由 #765 更新为 v4） | `docs/standards/environment-variables.md:141`；`peri-swarm/src/store/postgres/vault_rekey.rs:26`；`peri-swarm/src/store/postgres/schema.rs:25`、`:295-322` | 只改 `environment-variables.md` 的当前版本 v3 为 v4；`vault_rekey.rs:26` 错误文案单独改 v4；README 已修，无需再改 |
 | P1-01 | `pg_search` 不属于 pgx 0.3.0，应用也不消费 | `deploy/peri-swarm-mini/README.md:29`、`:122`；`deploy/peri-swarm-mini/Dockerfile:6`；`deploy/peri-swarm-mini/docker-compose.yml:6`、`:36`；`deploy/peri-swarm-mini/entrypoint.sh:6`；`peri-sandbox-service/README.md:326` | 删除全部 `pg_search` 表述，只留 pgx 0.3.0 + PG18 |
-| P1-02 | `PERI_PATH` 是 Bun 时代残留 | `peri-swarm/README.md:25`、`:36`、`:112`、`:243`；`peri-sandbox-service/src/lifecycle/worker.rs:242-247`、`:674-684` | 只删 `peri-swarm/README.md` 的当前步骤；历史验收文档保留；注明 `mcp-start peri` 的 `peri` 是实例名 |
+| P1-02 | `PERI_PATH` 是 Bun 时代残留 | `peri-swarm/README.md:25`、`:36`、`:112`、`:249`；`peri-sandbox-service/src/lifecycle/worker.rs:242-247`、`:674-684` | 只删 `peri-swarm/README.md` 的当前步骤；历史验收文档保留；注明 `mcp-start peri` 的 `peri` 是实例名 |
 | P1-03 | `type=none` 的「工具集为空」过宽 | `docs/reference/swarm-agent-integration.md:829-831`；`deploy/README.md:603` | 改为「调用方声明的 MCP 工具集为空；内部 middleware 工具仍在；builtin 是否开启取决于部署」 |
-| P1-04 | SubAgent 表述应限定为网关外部调度 | `peri-swarm/README.md:484`、`:495`；`peri-swarm/tests/it/subagents_test.rs:367` | 改为「内部 SubAgent 可用；不提供 OpenAI `multi_agent` 外部编排」 |
+| P1-04 | SubAgent 表述应限定为网关外部调度 | `peri-swarm/README.md:507`、`:631-637`；`peri-swarm/tests/it/subagents_test.rs:541-575` | 改为「内部 SubAgent 可用；不提供 OpenAI `multi_agent` 外部编排」 |
 | P1-05 | Mini Compose README 容器段落不完整 | `deploy/peri-swarm-mini/README.md:120-130`；`deploy/peri-swarm-mini/docker-compose.yml:21-42` | 补 `.env`、settings、`docker compose up` 最小流程 |
-| P1-06 | pgx/Compose 缺运行时证据，PG 版本是矩阵 | `docs/verification/peri-sandbox-native-v1.md:39`、`:53`；`.github/workflows/ci.yml:244`；`deploy/docker-compose.yml:19`；`.github/workflows/release-mini-image.yml:166-173` | 补 smoke；README 写版本矩阵并标注未验收 |
-| P2-01 | 索引 8 vs 9 | `peri-swarm/README.md:185`；`peri-swarm/src/store/postgres/schema_test.rs:174-190` | 改为 9 个显式索引 |
-| P2-02 | 「单机 Compose」命名歧义 | `deploy/README.md:1`、`:3`；`docs/design/65-swarm-session-scheduling.md:197` | 标题改「Cluster 单机演练 Compose」；等价条件限定为启动/遥测 |
+| P1-06 | pgx/Compose 缺运行时证据，PG 版本是矩阵 | `docs/verification/peri-sandbox-native-v1.md:39`、`:53`；`.github/workflows/ci.yml:248`；`deploy/docker-compose.yml:19`；`.github/workflows/release-mini-image.yml:166-173` | 补 smoke；README 写版本矩阵并标注未验收 |
+| P2-01 | 索引 8 vs 9（README 的 8 个索引表述已由 #765 移除；`deploy/README.md` 已写 9） | `peri-swarm/src/store/postgres/schema_test.rs:174-190`；`deploy/README.md:486-488` | 冲突已消除；保留 v4 的 9 个显式索引说明即可 |
+| P2-02 | 「单机 Compose」命名歧义 | `deploy/README.md:1`、`:3`；`docs/design/65-swarm-session-scheduling.md:187` | 标题改「Cluster 单机演练 Compose」；等价条件限定为启动/遥测 |
 | P2-03 | `agent-v*` 资产与 OCI 镜像混写 | `CLAUDE.md:10`；`.github/workflows/release-mini-image.yml:11-18` | 区分 Release 二进制资产与同 tag OCI 镜像 |
-| P2-05 | API key 长度文档与代码不一致 | `deploy/peri-swarm-mini/.env.example:6`；`peri-swarm/src/config.rs:88-92` | 代码强制 16 字节，或把文档改成建议 |
+| P2-05 | API key 长度文档与代码不一致 | `deploy/peri-swarm-mini/.env.example:6`；`peri-swarm/src/config.rs:90-97` | 代码强制 16 字节，或把文档改成建议 |
 | P2-06 | Vault 生产警告缺失 | `deploy/peri-swarm-mini/README.md:118`；`docs/design/68-sandbox-vault-runtime.md:1-3` | 加「仅 Linux cgroup v2 裸机验证；Mini Compose 无 Vault」 |
-| P2-07 | 「裸机」与 `--bare` 术语混淆 | `deploy/peri-swarm-mini/README.md:5`、`:66`；`peri-swarm/src/actor/runtime/host_open.rs:155`；`peri-tui/src/startup.rs:44-45` | 改「本机启动（bare metal）」，注明不是 `--bare` |
+| P2-07 | 「裸机」与 `--bare` 术语混淆 | `deploy/peri-swarm-mini/README.md:5`、`:66`；`peri-swarm/src/actor/runtime/host_open.rs:164`；`peri-tui/src/startup.rs:44-45` | 改「本机启动（bare metal）」，注明不是 `--bare` |
 | P2-08 | 历史验收文档缺横幅 | `docs/verification/peri-swarm-postgres-state-2026-11-24.md:1`；`docs/verification/peri-swarm-local-2026-11-20.md:1` | 若裁决 8 选 A：顶部加「历史基线，不代表当前」；不改正文 |
 | P2-09 | pgx「下载自身」措辞 | `deploy/peri-swarm-mini/README.md:26`、`:29`；`deploy/peri-swarm-mini/Dockerfile:78` | 改为「pgx 由 mise 安装；首次启动下载 PostgreSQL」 |
 | P2-11 | 状态库「首次必须为空」与迁移支持 | `deploy/README.md:849`；`peri-swarm/src/store/postgres/schema.rs:295-322` | 改为「全新部署必须为空；已有 v1/v2/v3 会迁移到 v4」 |
@@ -526,10 +526,10 @@ Mini 不内置 PostgreSQL。pgx 二进制由 mise 安装（`deploy/peri-swarm-mi
 | 10 | 安全放宽是否包含 host shell 与插件命令 | A. 全开能力门（builtin workspace 使用 per-session cwd；plugins/settings hooks/stdio + Bypass）；B. 开 builtin/plugins，关 stdio/hooks；C. 加显式 trusted 开关 | A（仅单操作者、回环）；否则 B/C | A 下 API key 泄露可读写会话目录并可能执行本机命令；C 会新增状态组合 |
 | 11 | `type=none` 是否启用 builtin workspace（使用现有 per-session `cwd`） | A. 开（符合全能力目标，风险同 10）；B. 关（保留当前部署选择）；C. 只让 hosted 走单出口 `SandboxHttpProxy`，`type=none` 不开 | A（若 1 选 B 且单操作者/回环）；否则 B | A 让 HTTP 调用者获得宿主会话目录的文件/终端工具；B 保持当前行为；C 工作量大且不解决 `type=none`。注意：技能目录由 workspace MCP registry 投影，关闭 `type=none` 的 builtin workspace 会同时清空 skills 目录，不能作为「只关 workspace」的独立开关 |
 | 12 | Cron 与 Mini 空闲退役如何共存 | A. 全能力 profile 下默认 `PERI_SWARM_SESSION_IDLE_SECS=0`；B. cron job 成为退役 blocker；C. 文档声明只在 host 存活期间可用 | B（cron 必须可靠时）；A（cron 不是必需时） | B 需要新的退役查询；A 增加常驻内存；C 最省事但 cron 不可靠 |
-| 13 | kanban 的看板根如何处理 | A. 默认关闭（`coordinator-v1` 关闭；推荐）；B. 看板根改用每会话 `cwd`；C. 保留会话级 `workspace.root`（Git 顶层或 cwd） | A；B 若确认需要看板且要求严格按目录隔离 | 看板根不是部署级：`prepared.workspace_root = Some(workspace.root)` 经 `session_environment.rs:416` 注入；顶层 `host_open.rs:156`/`launch.rs:195` 的 `None` 只表示无会话默认。C 会让同一 Git 仓库的多个会话看到同一块板 |
+| 13 | kanban 的看板根如何处理 | A. 默认关闭（`coordinator-v1` 关闭；推荐）；B. 看板根改用每会话 `cwd`；C. 保留会话级 `workspace.root`（Git 顶层或 cwd） | A；B 若确认需要看板且要求严格按目录隔离 | 看板根不是部署级：`prepared.workspace_root = Some(workspace.root)` 经 `session_environment.rs:416` 注入；顶层 `host_open.rs:165`/`launch.rs:195` 的 `None` 只表示无会话默认。C 会让同一 Git 仓库的多个会话看到同一块板 |
 | 14 | 提案文件如何通过 `check:docs` | A. 放 `docs/proposals/`（本修订已实施，PASS）；B. 放 `docs/design/NN-slug.md` 并改 README 索引；C. 修改检查脚本给 `docs/design/proposals/` 例外 | A | B 会对现有索引产生一行改动；C 扩大检查脚本范围，长期维护成本高 |
 | 15 | `closed_builtin` 放在哪里、谁有权威 | A. `HostCapabilities.closed_builtin`，只在 `frozen_closures` 合并；B. 只用 `HostAssemblyInput.builtin_closed`；C. 放在 `DeploymentCapabilityProfile` 内生成 | A | 必须定义与 `builtin_mcp`/`cron` 的并集优先级、与会话冻结集的先后、未知名称显式失败；B 会让部署集和会话集混成一层；C 需要另一份输入通道 |
-| 16 | `ActorServiceConfig::default()` 与 `HostCapabilities::default()` 的权威默认值 | A. 移除 `ActorServiceConfig` 的静默默认，profile 必填；B. 保留 `Default = ClusterClosed`，Mini 显式覆盖；C. 让 `HostCapabilities::default()` 改为全闭 | A；B 作为最小改动备选；C 不推荐 | A 要改 src 内 27 处 default + 10 处字面量；全仓 45 + 36（tests 18 + 26）；B 仍可能让遗漏构造点得到全闭；C 会改变 TUI/独立宿主 |
+| 16 | `ActorServiceConfig::default()` 与 `HostCapabilities::default()` 的权威默认值 | A. 移除 `ActorServiceConfig` 的静默默认，profile 必填；B. 保留 `Default = ClusterClosed`，Mini 显式覆盖；C. 让 `HostCapabilities::default()` 改为全闭 | A；B 作为最小改动备选；C 不推荐 | A 要改 src 内 31 处 default + 12 处字面量；全仓 49 + 38（tests 18 + 26）；B 仍可能让遗漏构造点得到全闭；C 会改变 TUI/独立宿主 |
 | 17 | `skills_face_closed` 是否纳入部署 profile | A. 保持会话派生，不纳入；B. 新增部署位；C. 把 `"SkillsMiddleware"` 放进部署关闭集 | A；若 Cluster 必须连技能面一起关闭，选 B | A 保持现状但 Cluster 严格闭包不覆盖技能面；B 需要新位与测试；C 复用关闭集但会把部署集和会话策略混在一起 |
 | 18 | Mini 宿主 glibc/OpenSSL 支持矩阵 | A. 按目标发行版实际 `pgx start` 建矩阵；B. 只按 pgx 元数据声明 glibc 2.35；C. 统一要求 glibc 2.36 | A | 元数据 2.35 与 PG18.7 完整栈 2.36 报错记录冲突；B 可能放过实际失败；C 可能错误排除 Ubuntu 22.04 |
 | 19 | Compose 非回环监听与 token 命名如何写 | A. 明确“容器内 0.0.0.0 + 宿主发布回环”，并写 `.env` 的 `PERI_SANDBOX_TOKEN` 到容器 `PERI_SWARM_BUN_TOKEN` 的映射；B. 改成容器内也只监听回环；C. 保持现状不写 | A | B 需改 Compose 并重验网络；C 会让部署者写错变量、误判监听面 |
@@ -538,13 +538,13 @@ Mini 不内置 PostgreSQL。pgx 二进制由 mise 安装（`deploy/peri-swarm-mi
 
 ### 10.1 已有静态证据
 
-1. Mini/Cluster 共用宿主装配，Cluster 当前固定全闭（`peri-swarm/src/actor/runtime/host_open.rs:172-178`）。
-2. Mini/Cluster 权限模式已是 Bypass；MCP 声明绑定才进审批（`peri-swarm/src/actor/runtime/host_open.rs:137-141`）。
+1. Mini/Cluster 共用宿主装配，Cluster 当前固定全闭（`peri-swarm/src/actor/runtime/host_open.rs:181-187`）。
+2. Mini/Cluster 权限模式已是 Bypass；MCP 声明绑定才进审批（`peri-swarm/src/actor/runtime/host_open.rs:146-150`）。
 3. `HostCapabilities::default()` 全开，TUI 使用默认值（`peri-acp/src/host/assemble/host_capabilities.rs:57-67`、`:366-368`）；`ActorServiceConfig::default()` 的语义与它相反，当前没有 profile 字段，必须显式处理。
 4. Workspace 远端绑定会被 builtin overlay 排除；builtin workspace 使用会话 `cwd`；kanban 看板根是会话级 `workspace.root`（Git 顶层或 cwd），不是部署级配置（`peri-middlewares/src/mcp/builtin/builtin_registry.rs:539-556`；`peri-middlewares/src/mcp/builtin/dispatch.rs:334`、`:342`；`peri-acp/src/host/assemble/host_capabilities.rs:213-214`；`peri-acp/src/host/requests/session_lifecycle/session_lifecycle_dispatch.rs:303`；`peri-acp/src/host/workspace/session_environment.rs:416`；`peri-resources/src/sessions/discovery.rs:429-437`、`:450-456`）。
 5. v5 单出口上游代理尚未接入默认装配（`peri-middlewares/src/mcp/upstream_proxy.rs:1-15`）。
-6. 两库必须不同 database（`peri-swarm/src/config.rs:443-470`）。
-7. `type=none` 不接触 Sandbox（`peri-swarm/src/actor/service/host.rs:389-403`）；其 cwd 默认是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`。
+6. 两库必须不同 database（`peri-swarm/src/config.rs:455-490`）。
+7. `type=none` 不接触 Sandbox（`peri-swarm/src/actor/service/host.rs:397-411`）；其 cwd 默认是 `<PERI_SWARM_WORKSPACE_ROOT>/<logicalId>`。
 8. Compose 在容器内监听 `0.0.0.0:8080`，宿主发布默认 `127.0.0.1`；`.env` 的 token 名是 `PERI_SANDBOX_TOKEN`（`deploy/peri-swarm-mini/docker-compose.yml:25-33`、`:30`、`:75`）。
 
 ### 10.2 仍需运行时验收
