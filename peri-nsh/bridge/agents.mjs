@@ -1,0 +1,167 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { HttpError } from './http-input.mjs'
+
+const sessions = '/v1/agents/sessions'
+const scopeError = () => new HttpError(409, '当前工作区没有这个 Mini 会话', 'PERI_SCOPE')
+export const protocolError = () => new HttpError(502, 'Mini 返回的会话数据不完整，请重新读取历史')
+const errors = new Map([
+  ['unknown_agent', '找不到这个 Mini 会话'],
+  ['turn_in_progress', '该会话有正在执行的回合，请重新打开会话继续观察'],
+  ['model_not_supported', 'Mini 不支持该模型，请留空使用部署默认模型'],
+  ['input_conflict', '消息标识已用于其他输入，请重新读取历史'],
+  ['required_action_settled', '此请求已处理或过期'],
+  ['unknown_required_action', '会话已没有此待答请求'],
+  ['required_action_settlement_failed', '答复状态尚未确认，请用相同内容重试'],
+  ['unsupported_contract', 'Mini API 版本或功能不匹配'],
+  ['queue_unavailable', 'Mini 未能启动回合，请核对历史后重新发送'],
+  ['invalid_input', 'Mini 拒绝了请求，请检查输入内容'],
+])
+
+function failure(status, code) {
+  if (status === 404 && code === 'unknown_agent') return scopeError()
+  if (status === 401) return new HttpError(502, 'Mini 鉴权失败，请检查服务端密钥')
+  // Gateway/provider messages can contain connection details or user input.
+  const message = errors.get(code) ?? 'Mini 请求失败（HTTP ' + status + '）'
+  return new HttpError([400, 409, 413, 422].includes(status) ? status : 502, message)
+}
+
+export function createAgentClient({ cwd, baseUrl, apiKey, fetch: request = globalThis.fetch }) {
+  if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/?$/.test(baseUrl)) throw new Error('仅支持本机 Mini 地址')
+  const origin = new URL(baseUrl)
+  if (typeof apiKey !== 'string' || !/^[!-~]{16,}$/.test(apiKey)) throw new Error('请提供有效的 Mini 密钥')
+  const workspace = createHash('sha256').update(cwd).digest('hex')
+  const prefix = 'nsh-' + workspace + '-'
+  const closed = new AbortController()
+
+  function path(id) {
+    if (typeof id !== 'string' || !id.startsWith(prefix) ||
+        !/^\d{13}-[0-9a-f-]{36}$/.test(id.slice(prefix.length))) throw scopeError()
+    return sessions + '/' + id
+  }
+
+  function scoped(value, id) {
+    path(id)
+    if (value?.id !== id || value.logicalId !== id || value.environment?.type !== 'none' ||
+        value.metadata?.nsh_workspace !== workspace) throw scopeError()
+    return value
+  }
+
+  async function call(route, { signal, body, key, stream = false, expected = 200 } = {}) {
+    const timer = new AbortController()
+    const deadline = setTimeout(() => timer.abort(), 25_000)
+    const combined = AbortSignal.any([closed.signal, timer.signal, ...(signal ? [signal] : [])])
+    try {
+      const response = await request(origin.origin + route, {
+        method: body ? 'POST' : 'GET',
+        headers: {
+          Authorization: 'Bearer ' + apiKey,
+          'OpenAI-Beta': 'agents=v1',
+          'x-peri-swarm-expect': '1',
+          Accept: stream ? 'text/event-stream' : 'application/json',
+          ...(body && { 'Content-Type': 'application/json' }),
+          ...(key && { 'Idempotency-Key': key }),
+        },
+        redirect: 'error',
+        signal: combined,
+        body: body && JSON.stringify(body),
+      })
+      if (response.status !== expected) {
+        const error = await response.json().catch(() => null)
+        throw failure(response.status, error?.error?.code)
+      }
+      const type = response.headers.get('content-type')?.split(';')[0].trim()
+      if (response.headers.get('x-peri-swarm-contract') !== '1' ||
+          type !== (stream ? 'text/event-stream' : 'application/json')) {
+        await response.body?.cancel()
+        throw protocolError()
+      }
+      return stream ? response.body : await response.json()
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      signal?.throwIfAborted()
+      throw new HttpError(502, timer.signal.aborted ? 'Mini 响应超时，请检查历史' : '无法连接本机 Mini，请检查服务状态')
+    } finally {
+      clearTimeout(deadline)
+    }
+  }
+
+  async function list({ cursor } = {}) {
+    if (cursor) path(cursor)
+    const query = new URLSearchParams({ 'metadata[nsh_workspace]': workspace, order: 'desc', limit: '50' })
+    if (cursor) query.set('after', cursor)
+    const page = await call(sessions + '?' + query)
+    if (!Array.isArray(page?.data)) throw protocolError()
+    const rows = page.data.map((value) => {
+      const row = scoped(value, value.id)
+      return {
+        sessionId: row.id,
+        title: row.metadata.nsh_title || '新会话',
+        updatedAt: new Date(row.last_active_at * 1000).toISOString(),
+      }
+    })
+    const nextCursor = rows.at(-1)?.sessionId
+    if (page.has_more && (!nextCursor || nextCursor === cursor)) throw protocolError()
+    return { sessions: rows, ...(page.has_more && { nextCursor }) }
+  }
+
+  async function get(id, signal) {
+    return scoped(await call(path(id), { signal }), id)
+  }
+
+  async function prepare(sessionId, title, model) {
+    let row
+    if (sessionId) {
+      if (model || title) throw new HttpError(400, '已有会话不能更换创建参数')
+      row = await get(sessionId)
+    } else {
+      // Mini orders list pages by logical ID. A time-ordered prefix keeps
+      // recently created sessions discoverable on the first page.
+      const logicalId = prefix + Date.now() + '-' + randomUUID()
+      const name = Array.from(title?.trim().replace(/\s+/g, ' ') ?? '').slice(0, 48).join('')
+      const body = {
+        logicalId,
+        environment: { type: 'none' },
+        metadata: { nsh_workspace: workspace, ...(name && { nsh_title: name }) },
+        ...(model && { agent: { model } }),
+      }
+      row = scoped(await call(sessions, { body, expected: 201 }), logicalId)
+    }
+    return { sessionId: row.id, ...(row.agent?.model && { model: row.agent.model }) }
+  }
+
+  async function* pages(id, resource, signal, after) {
+    const query = new URLSearchParams({ order: 'asc', limit: '100' })
+    const seen = new Set()
+    for (;;) {
+      if (after != null) query.set('after', String(after))
+      const page = await call(path(id) + '/' + resource + '?' + query, { signal })
+      if (!Array.isArray(page?.data) || typeof page.has_more !== 'boolean') throw protocolError()
+      if (resource === 'items' && page.logicalId !== id) throw protocolError()
+      if (resource === 'turns' && page.data.some((turn) => turn.session_id !== id)) throw protocolError()
+      yield page
+      if (!page.has_more) return
+      after = page.nextCursor
+      if (after == null || seen.has(after)) throw protocolError()
+      seen.add(after)
+    }
+  }
+
+  async function turn(id, turnId, signal) {
+    if (!/^turn_input_[a-fA-F0-9-]{36}$/.test(turnId)) throw protocolError()
+    const row = await call(path(id) + '/turns/' + turnId, { signal })
+    if (row?.id !== turnId || row.session_id !== id) throw protocolError()
+    return row
+  }
+
+  return {
+    list, get, prepare, pages, turn,
+    post(id, event, key, signal) {
+      return call(path(id) + '/events', { body: { events: [event] }, expected: 202, signal, key })
+    },
+    stream(id, signal, after) {
+      const cursor = after == null ? '' : '?afterSeq=' + after
+      return call(path(id) + '/events' + cursor, { stream: true, signal })
+    },
+    close() { closed.abort() },
+  }
+}

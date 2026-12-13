@@ -163,6 +163,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
 | `PERI_SWARM_API_KEY` | 网关 Bearer 密钥，直接启动时必填，至少 16 个可见 ASCII 字节，不允许空白。旧密钥过短时须先轮换并更新调用方。[Mini 本机启动器](../reference/swarm-mini.md)首次启动可生成并保存独立的网关与 Sandbox 凭据。 | `peri-swarm/src/config.rs`、`scripts/mini.py` |
+| `PERI_NSH_MINI_URL` | NSH 启动器缺省管理本机 Mini，沿用 `PERI_MINI_DATA`。指定 `http://127.0.0.1:端口` 后只接入已有服务，需同时提供 `PERI_SWARM_API_KEY`，不与 `--offline` 同用。 | `peri-nsh/bridge/mini.mjs` |
 | `PERI_MINI_DATA` | 本机启动器的专用数据目录，默认 `~/.local/state/peri-mini`。自定义值须为绝对路径，不能使用符号链接。 | `scripts/mini.py` |
 | `PERI_SWARM_SESSION_IDLE_SECS` | Mini 的会话空闲回收周期，单位为秒，默认 300，设为 `0` 可关闭。到期时仍有活动 cron、在途任务或订阅的宿主保留到后续复核。Cluster 使用 Rivet 休眠机制。 | `peri-swarm/src/config.rs`、`peri-swarm/src/actor/service/retirement.rs` |
 | `PERI_SWARM_STATS_INTERVAL_SECS` | 周期运行状态快照的秒数，默认 `60`；非负整数，`0` 关闭周期日志，非法值拒绝启动。关闭周期日志时仍在进程 `host_stop` 之后输出一次 `shutdown` 快照；快照只含计数、枚举与进程事实，不含会话 ID、工具名、URL 或凭据。完整网关变量表见 [peri-swarm 运维说明](../../peri-swarm/README.md#环境变量网关)。 | `peri-swarm/src/config.rs`、`peri-swarm/src/bootstrap/maintenance.rs`、`peri-swarm/src/observability/snapshot.rs` |

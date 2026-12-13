@@ -1,0 +1,207 @@
+import { Scroll, Text, View, signal, effect } from "nsh";
+import { TextView } from "nsh/base";
+import type { Message, Usage } from "../domain";
+import { browse, copy } from "../actions";
+import { ask, recover } from "../turn";
+import {
+  fail, livePlan, liveStartedAt, liveThought, liveTools, liveUsage, panel, phone, status, streaming,
+} from "../store";
+import { Brand, Btn, Icon, accent, danger, gray, hover, ink, line, muted, rail, row, tint, warning } from "./controls";
+import { PlanRows, ToolCard } from "./ToolCard";
+import { focusDraft } from "./Composer";
+
+const mono = "Menlo, ui-monospace, monospace";
+const rich = (text: string) => /[\x60*_[\]#>|$~]|^(?:- |\d+[.)] )|https?:\/\//m.test(text);
+const body = { fontSize: 15.5, lineHeight: 26, color: ink };
+
+function MessageBody(p: { text: string; live?: boolean }) {
+  return (
+    <If when={rich(p.text)} else={
+      <Text style={{ ...body, userSelect: "text" }}>
+        {p.text}
+        <If when={p.live}><Text style={{ color: accent }}>▍</Text></If>
+      </Text>
+    }>
+      <TextView
+        markdown={p.text}
+        selectable
+        links="report"
+        onLinkPress={(e) => void browse(e.url).catch(fail)}
+        codeBlockActions={[{ id: "copy", label: "复制代码" }]}
+        contextMenu={[
+          { id: "copy", label: "复制" },
+          { id: "openLink", label: "打开链接" },
+          { id: "copyLink", label: "复制链接" },
+        ]}
+        streamingCaret={p.live ? <Text style={{ color: accent }}>▍</Text> : undefined}
+        styles={{
+          root: { ...body, gap: 11 },
+          paragraph: body,
+          heading: { fontWeight: 600, color: ink, marginTop: 5 },
+          heading1: { fontSize: 22, lineHeight: 32 },
+          heading2: { fontSize: 19, lineHeight: 29 },
+          heading3: { fontSize: 17, lineHeight: 26 },
+          link: { color: accent },
+          blockquote: { borderLeftColor: "#A6C9BA", paddingLeft: 14, color: gray },
+          listMarker: { color: accent },
+          tableHeaderCell: { backgroundColor: rail, color: ink, fontWeight: 550 },
+          codeBlock: { borderRadius: 11, borderColor: line, borderWidth: 1, backgroundColor: "#F6F8F5" },
+          codeBlockHeader: { color: muted, fontSize: 12 },
+          codeBlockCode: { fontSize: 13, lineHeight: 21, fontFamily: mono },
+          code: { fontSize: 13.5, backgroundColor: rail, fontFamily: mono },
+        }}
+        renderImage={(img) => <Text style={{ fontSize: 13, color: muted }}>{img.alt || "远程图片已隐藏"}</Text>}
+      />
+    </If>
+  );
+}
+
+function Elapsed() {
+  const now = signal(Date.now());
+  effect(() => {
+    const id = setInterval(() => now.set(Date.now()), 1000);
+    return () => clearInterval(id);
+  });
+  const seconds = () => Math.max(0, Math.floor((now() - liveStartedAt()) / 1000));
+  const text = () => seconds() < 60
+    ? seconds() + " 秒"
+    : Math.floor(seconds() / 60) + " 分 " + seconds() % 60 + " 秒";
+  return <Text style={{ color: muted, fontSize: 12 }}>{text()}</Text>;
+}
+
+function Thought(p: { text: string; live: boolean }) {
+  const open = signal(false);
+  return (
+    <View style={{ gap: 5, borderLeftWidth: 2, borderLeftColor: line, paddingLeft: 12 }}>
+      <View class={hover} role="button" accessibilityLabel={open() ? "收起思考" : "查看思考"}
+        style={{ ...row, gap: 6, alignSelf: "flex-start", paddingVertical: 4, borderRadius: 4 }}
+        onPress={() => open.update((v) => !v)}>
+        <Text style={{ fontSize: 13, color: gray }}>{p.live ? "正在思考" : "思考过程"}</Text>
+        <Icon name={open() ? "chevron-down" : "chevron-right"} color={muted} size={14} />
+      </View>
+      <If when={open()} else={
+        <If when={p.live}>
+          <Text style={{ color: muted, fontSize: 13.5, lineHeight: 21, numberOfLines: 3 }}>
+            {p.text.length > 120 ? "…" + p.text.slice(-120) : p.text}
+          </Text>
+        </If>
+      }>
+        <Scroll style={{ maxHeight: 280 }}>
+          <Text style={{ color: gray, fontSize: 14, lineHeight: 22, userSelect: "text" }}>{p.text}</Text>
+        </Scroll>
+      </If>
+    </View>
+  );
+}
+
+function UsageNote(p: { value: Usage }) {
+  const ratio = () => Math.round(p.value.used * 100 / p.value.size);
+  const compact = (n: number) => n >= 1000 ? Math.round(n / 100) / 10 + "k" : "" + n;
+  return (
+    <Text style={{ fontSize: 12, color: ratio() >= 90 ? warning : muted, userSelect: "text" }}>
+      {"上下文 " + compact(p.value.used) + " / " + compact(p.value.size) + " · " + ratio() + "%"}
+    </Text>
+  );
+}
+
+function Reply(p: { message: () => Message; live?: boolean; retry?: () => void }) {
+  const m = () => p.message();
+  const plan = () => m().plan ?? [];
+  const completed = () => plan().filter((item) => item.status === "completed").length;
+  const state = () => ask() ? "等待你的确认" : status() || (m().text ? "正在回复" : "处理中");
+  return (
+    <View style={{ gap: 10 }}>
+      <View style={{ ...row, gap: 8 }}>
+        <Brand size={21} />
+        <Text style={{ color: ink, fontWeight: 600, fontSize: 14.5 }}>Peri</Text>
+        <If when={p.live}>
+          <Text style={{ fontSize: 13, color: accent, flexShrink: 1, numberOfLines: 2 }}>{state()}</Text>
+          <If when={liveStartedAt()}><Elapsed /></If>
+        </If>
+      </View>
+      <If when={m().thought}>
+        <Thought text={m().thought ?? ""} live={!!p.live && !m().text && !ask()} />
+      </If>
+      <If when={plan().length}>
+        <View style={{ gap: 9, borderRadius: 10, borderWidth: 1, borderColor: line, padding: 12 }}>
+          <View style={{ ...row, gap: 8 }}>
+            <Icon name="list-checks" color={accent} size={16} />
+            <Text style={{ fontSize: 13.5, color: ink, fontWeight: 550, flex: 1 }}>任务计划</Text>
+            <Text style={{ fontSize: 12, color: muted }}>{completed() + " / " + plan().length}</Text>
+          </View>
+          <PlanRows items={plan()} />
+        </View>
+      </If>
+      <If when={m().tools?.length}>
+        <View style={{ gap: 6 }}>
+          <Each of={m().tools ?? []} key={(t) => t.id}>{(t) => <ToolCard tool={t} planVisible={!!plan().length} />}</Each>
+        </View>
+      </If>
+      <If when={m().text}>
+        <If when={m().failed} else={<MessageBody text={m().text} live={p.live} />}>
+          <Text style={{ ...body, color: danger, userSelect: "text" }}>{m().text}</Text>
+        </If>
+      </If>
+      <If when={!p.live || m().usage}>
+        <View style={{ ...row, gap: 6 }}>
+          <If when={!p.live && m().text}>
+            <Btn name="复制回复" icon="copy" size={15.5} height={29} width={29}
+              color={muted} click={() => void copy(m().text).catch(fail)} />
+          </If>
+          <If when={m().failed && p.retry}>
+            <Btn name="恢复输入" label="恢复输入" icon="rotate-ccw" color={gray}
+              size={15} height={29} font={13} click={() => p.retry?.()} />
+          </If>
+          <If when={(m().usage?.size ?? 0) > 0}><UsageNote value={m().usage!} /></If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+export function LiveReply() {
+  return (
+    <Reply live message={() => ({
+      role: "assistant", text: streaming(), thought: liveThought(),
+      tools: liveTools(), plan: livePlan(), usage: liveUsage(),
+    })} />
+  );
+}
+
+export function ChatMessage(p: { message: () => Message; retry?: () => void }) {
+  const m = p.message;
+  function reuse() {
+    recover({ text: m().text, sources: [] });
+    if (!panel()) focusDraft();
+  }
+  return (
+    <If when={m().role === "user"} else={<Reply message={m} retry={p.retry} />}>
+      <View style={{ alignItems: "flex-end", gap: 4 }}>
+        <View style={{
+          backgroundColor: tint, paddingVertical: 11, paddingHorizontal: 16,
+          borderRadius: 18, borderBottomRightRadius: 6, maxWidth: phone() ? "93%" : "85%", gap: 5,
+        }}>
+          <Each of={m().files ?? []}>
+            {(file) => (
+              <View style={{ ...row, gap: 6 }}>
+                <Icon name="paperclip" size={14} color={accent} />
+                <Text style={{ fontSize: 13, color: accent, flexShrink: 1, userSelect: "text" }}>{file()}</Text>
+              </View>
+            )}
+          </Each>
+          <If when={m().text}>
+            <Text style={{ ...body, userSelect: "text" }}>{m().text}</Text>
+          </If>
+        </View>
+        <If when={m().text}>
+          <View style={row}>
+            <Btn name="复制消息" icon="copy" size={15} width={28} height={28}
+              color={muted} click={() => void copy(m().text).catch(fail)} />
+            <Btn name="重新编辑文字" icon="pencil" size={15} width={28} height={28}
+              color={muted} click={reuse} />
+          </View>
+        </If>
+      </View>
+    </If>
+  );
+}

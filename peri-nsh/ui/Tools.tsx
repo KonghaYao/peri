@@ -1,0 +1,48 @@
+import { Text, View, signal } from "nsh";
+import { api } from "../api";
+import { thread } from "../store";
+import { Action, Explain, Section } from "./form";
+import { gray, ink } from "./controls";
+
+type Tool = { name: string; kind: "called" | "mcp"; description?: string };
+export function Tools() {
+  const id = thread()?.sessionId;
+  const tools = signal<Tool[]>([]);
+  const error = signal("");
+  const loading = signal(false);
+  async function refresh() {
+    if (loading()) return;
+    error.set("");
+    loading.set(true);
+    try {
+      tools.set((await api<{ tools: Tool[] }>("tools", { sessionId: id })).tools);
+    } catch (e) {
+      error.set(String(e));
+    } finally {
+      loading.set(false);
+    }
+  }
+  if (id) void refresh();
+  return (
+    <View>
+      <Explain>这里列出当前会话已调用的工具和服务声明的 MCP 工具。每次需要授权时都会单独询问。</Explain>
+      <If when={error()}>
+        <Action label="重试" detail={error()} icon="refresh-cw" on={() => void refresh()} />
+      </If>
+      <If when={!error() && !tools().length}>
+        <Explain>{!id ? "打开已有会话后，可以在这里查看工具。" : loading() ? "正在读取工具…" : "还没有可显示的工具。"}</Explain>
+      </If>
+      <Each of={tools()}>
+        {(tool) => (
+          <View>
+            <Section title={tool().kind === "called" ? "已调用" : "MCP"} />
+            <Text style={{ marginHorizontal: 12, color: ink, fontSize: 15, userSelect: "text" }}>{tool().name}</Text>
+            <If when={tool().description}>
+              <Text style={{ margin: 12, color: gray, fontSize: 13, lineHeight: 20 }}>{tool().description}</Text>
+            </If>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
