@@ -32,7 +32,7 @@ Goal 提醒会唤醒同一个任务。普通接续按用户最新要求、压缩
 ## 出口和历史
 
 - **模型。** 通过 Human-role 的受控文本块注入。可信运行期提醒与冻结 system prompt 各自保留所在层。兼容文本 codec 对属性和正文转义，限制解析输入与单消息提醒数。
-- **ACP / TUI。** live 与 replay 使用相同出口规则，协商结果决定结构化 `system-reminder` 或有界文本 fallback；stdio 有专用 `peri/systemReminder` 通知，标准 `session/update` 不另发一份。未声明受众的内容也不能通过 fallback 泄出。
+- **ACP / TUI。** live 与 replay 使用相同出口规则，协商结果决定结构化 `system-reminder` 或有界文本 `system-reminder-fallback`，两者统一经 `peri/unstable_event` 下发，标准 `session/update` 不另发一份。未声明受众的内容也不能通过 fallback 泄出。
 - **子 Agent 转发。** 父会话展示可携带 `source_agent_id`，展开时标注处理该提醒的子任务。其持久记录留在子会话；父会话的 live 转发仅是显示归属。
 - **诊断。** 专用诊断 DTO 只含 category、source、kind、severity。程序匹配精确标识，模型和 UI 可独立使用正文或摘要。
 

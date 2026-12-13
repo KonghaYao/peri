@@ -66,7 +66,7 @@ stdio 同时管理多个会话。进程内宿主按客户端的会话切换约�
 | --- | --- |
 | `session/update` 的 `state_update` | 前台工作开始时为 `running`，等待交互为 `requires_action`，结束为 `idle`。终态包含 `stopReason`，执行失败时另有脱敏的 `error`。 |
 | `peri/agent_activity` / `peri/prediction_ready` | 按各自能力投递活动摘要或输入建议；不参与执行结算。 |
-| `peri/systemReminder` | 协商结构化 reminder 的 stdio 客户端接收此通知；其他客户端沿自己的投影处理。 |
+| `peri/unstable_event` 的 `system-reminder` / `system-reminder-fallback` | 协商 `peri.systemReminder` 的客户端收结构化 reminder，其余客户端收有界文本 fallback；两者都经该扩展事件下发，标准 `session/update` 不另发。 |
 | `peri/unstable_event` | 遗留扩展载荷继续按原契约读取，新增 Agent 事件优先使用类型化的标准或 Peri 事件面。 |
 
 进程内客户端和已协商扩展的 SDK 从通知外层 `params._meta` 读取执行身份。开始时包含 `peri.requestId`、`peri.generation` 和 `peri.runKind`（`queued` 为队列执行，`execution` 为宿主执行）。从交互恢复的普通 `running` 不接管新的执行。仅同一根会话且 `peri.requestId` 匹配的 `idle` 结算这一轮。初次附着时的空闲快照和回放不结算执行。结束通知在执行结果、持久化与队列收尾后发布，随后才释放同一会话的执行锁。
