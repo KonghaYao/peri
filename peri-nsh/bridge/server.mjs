@@ -88,7 +88,20 @@ function createApi({ cwd, desktop, transport, turns, dots, instanceId, launch, m
       case 'tools':
         return json(res, await transport.tools(body.sessionId))
       case 'load':
-        return json(res, await transport.load(body.sessionId))
+      case 'search':
+      case 'contains':
+      case 'export': {
+        const controller = new AbortController()
+        const stop = () => controller.abort()
+        res.once('close', stop)
+        try {
+          const result = await transport[method](body.sessionId, body, controller.signal)
+          if (!res.destroyed) json(res, result)
+          return
+        } finally {
+          res.off('close', stop)
+        }
+      }
       case 'desktop':
         return json(res, await launch())
       case 'cancel':

@@ -1,4 +1,4 @@
-import { Scroll, Text, View, signal } from "nsh";
+import { Scroll, Text, View, signal, effect } from "nsh";
 import type { ToolEntry, ToolTodo } from "../domain";
 import { copy } from "../actions";
 import { fail } from "../store";
@@ -203,9 +203,19 @@ function Replacement(p: { before: string; after: string }) {
   );
 }
 
-export function ToolCard(p: { tool: () => ToolEntry; planVisible?: boolean }) {
+const vacant: ToolEntry = { id: "", name: "", status: "completed" };
+
+export function ToolCard(p: { tool: () => ToolEntry | undefined; live?: boolean; planVisible?: boolean }) {
   const open = signal(false);
-  const tool = () => p.tool();
+  const tool = () => p.tool() ?? vacant;
+  // Live patches replace the object but retain its call ID. Historical
+  // owners may even reuse an ID across different turns.
+  let owner: string | ToolEntry | undefined;
+  effect(() => {
+    const next = p.live ? p.tool()?.id : p.tool();
+    if (owner !== next) open.set(false);
+    owner = next;
+  });
   const failed = () => !!tool().isError || tool().status === "failed";
   const state = () => statusText(failed() ? "failed" : tool().status);
   const input = () => {

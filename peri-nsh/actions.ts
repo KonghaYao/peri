@@ -1,6 +1,7 @@
 import { checkSources } from "./saved";
+import { post } from "./api";
 import { Clipboard, Picker, openUrl } from "nsh";
-import { type Thread, markdown, uid, type Source } from "./domain";
+import { type Message, type Thread, markdown, uid, type Source } from "./domain";
 import {
   draftKey,
   epoch,
@@ -16,6 +17,7 @@ import {
   tell,
   fail,
   thread,
+  histories,
   project,
   chats,
   sources,
@@ -212,9 +214,68 @@ export async function copy(text: string) {
   if (state === "failed") throw Error("请允许访问剪贴板");
   tell(state === "requested" ? "已请求写入剪贴板" : "已复制到剪贴板");
 }
-export function shared() {
+// Release the deadline on completion, including dismissals and changed queries.
+async function panelRequest<T>(
+  method: "contains" | "export",
+  body: { sessionId: string; query?: string },
+  signal: AbortSignal,
+) {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), method === "export" ? 60000 : 30000);
+  try {
+    const response = await post(method, body, AbortSignal.any([signal, deadline.signal]));
+    return (await response.json()) as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Keep backend work bounded even if the workspace has hundreds of visited sessions.
+export async function searchBodies(
+  ids: string[],
+  query: string,
+  signal: AbortSignal,
+  found: (id: string) => void,
+) {
+  let next = 0;
+  const failed: string[] = [];
+  async function worker() {
+    while (!signal.aborted && next < ids.length) {
+      const sessionId = ids[next++];
+      try {
+        const result = await panelRequest<{ sessionId: string; matched: boolean }>(
+          "contains", { sessionId, query }, signal,
+        );
+        if (result.sessionId !== sessionId || typeof result.matched !== "boolean")
+          throw Error("搜索结果与所选会话不匹配");
+        if (!signal.aborted && result.matched) found(sessionId);
+      } catch {
+        if (!signal.aborted) failed.push(sessionId);
+      }
+    }
+  }
+  await Promise.all([worker(), worker()]);
+  return failed;
+}
+
+export async function shared(signal: AbortSignal) {
   const t = thread();
-  if (t) return markdown(t);
+  if (t) {
+    const state = histories()[t.id];
+    // A complete local transcript includes attachment names and unsynced failures.
+    const complete = state && !state.older && !state.loading;
+    if (complete && ((state.loaded && !state.error) || t.messages.at(-1)?.failed)) return markdown(t);
+    const result = await panelRequest<{ sessionId: string; messages: Message[] }>(
+      "export", { sessionId: t.id }, signal,
+    );
+    if (
+      result.sessionId !== t.id || !Array.isArray(result.messages) ||
+      !result.messages.every((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.text === "string")
+    )
+      throw Error("导出内容与所选会话不匹配");
+    // The full transcript belongs only to this share preview, never the history cache.
+    return markdown({ ...t, messages: result.messages });
+  }
   return [
     "# " + (project()?.title || "Peri"),
     ...chats().map((t) => "• " + t.title),

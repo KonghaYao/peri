@@ -66,8 +66,8 @@ async function setup(t) {
         state.events.push({ key: options.headers['Idempotency-Key'], body })
         return json({ inputId: state.token, accepted: true, mode: 'turn', disposition: 'inserted', lastItemSeq: 1 }, 202)
       }
-      if (path === pathBase + '/items') return state.items(endpoint.searchParams)
-      if (path === pathBase + '/turns') return page([state.turn])
+      if (path === pathBase + '/items') return state.items(endpoint.searchParams, options.signal)
+      if (path === pathBase + '/turns') return state.turns?.(endpoint.searchParams) ?? page([state.turn])
       if (path === pathBase + '/turns/' + state.turnId) return json(state.turn)
       throw new Error('unexpected managed route')
     },
@@ -129,18 +129,19 @@ test('history follows item cursors and links tool output, plan, reasoning and co
   const turn_id = state.turnId
   const todos = [{ content: 'check release', status: 'pending' }]
   const calls = []
+  const rows = [
+    user(turn_id, 'go'),
+    { turn_id, type: 'reasoning', summary: [{ text: 'check' }] },
+    { turn_id, type: 'function_call', call_id: 'a', name: 'TodoWrite', arguments: { todos } },
+    { turn_id, type: 'function_call_output', call_id: 'a', output: 'ok', status: 'completed' },
+    { turn_id, type: 'message', role: 'assistant', content: [{ text: 'done' }] },
+  ]
   state.items = (query) => {
     calls.push(query.get('after'))
+    const ordered = query.get('order') === 'desc' ? rows.toReversed() : rows
     return query.has('after')
-      ? page([
-        { turn_id, type: 'function_call_output', call_id: 'a', output: 'ok', status: 'completed' },
-        { turn_id, type: 'message', role: 'assistant', content: [{ text: 'done' }] },
-      ], { logicalId: sessionId })
-      : page([
-        user(turn_id, 'go'),
-        { turn_id, type: 'reasoning', summary: [{ text: 'check' }] },
-        { turn_id, type: 'function_call', call_id: 'a', name: 'TodoWrite', arguments: { todos } },
-      ], { logicalId: sessionId, nextCursor: 3, has_more: true })
+      ? page(ordered.slice(3), { logicalId: sessionId })
+      : page(ordered.slice(0, 3), { logicalId: sessionId, nextCursor: 3, has_more: true })
   }
   state.session.agent.tools = [{ type: 'mcp', server_label: 'docs', transport: { server_url: apiKey } }]
   const { messages } = await api.load(sessionId)
@@ -359,7 +360,7 @@ test('history stays on the same cursor if multi-frame items exceed the raw page 
     return page([{ turn_id: state.turnId, role: 'assistant', type: 'message', content: [{ text: 'after' }] }],
       { logicalId: sessionId })
   }
-  const { messages } = await api.load(sessionId)
+  const { messages } = await api.export(sessionId)
   assert.deepEqual(messages.map(m => m.text), ['before', 'after'])
   assert.deepEqual(requests, [['asc', '500', null], ['asc', '500', '500'], ['asc', '100', '500']])
 })
@@ -392,4 +393,266 @@ test('resume locates the durable user input from the newest page then reads the 
   const response = await api.resume({ ...send, turnId: state.turnId })
   assert.equal(response.text, 'ok')
   assert.deepEqual(calls, [['desc', null], ['asc', '11998']])
+})
+
+// A sequence-ordered item log and a separate turn cursor, like Mini. Tool rows,
+// steers and assistant messages all share their opener's turn id.
+function timeline(state) {
+  const items = []
+  const turns = []
+  const reads = []
+  function read(resource, rows, query) {
+    const limit = Number(query.get('limit'))
+    const order = query.get('order')
+    const after = query.get('after')
+    reads.push([resource, order, limit, after])
+    const ordered = order === 'desc' ? rows.toReversed() : rows
+    const offset = after ? ordered.findIndex((row) => row.id === after || String(row.seq) === after) + 1 : 0
+    if (after && !offset) throw new Error('missing cursor')
+    const data = ordered.slice(offset, offset + limit)
+    return page(data, {
+      logicalId: state.session.id, has_more: offset + limit < rows.length,
+      nextCursor: resource === 'items' ? data.at(-1)?.seq : data.at(-1)?.id,
+    })
+  }
+  state.items = (query) => read('items', items, query)
+  state.turns = (query) => read('turns', turns, query)
+  function add(tools = 0, steer = false) {
+    const n = turns.length
+    const turn_id = 'turn_input_' + randomUUID()
+    turns.push({ ...state.turn, id: turn_id })
+    function push(row) {
+      items.push({ id: 'itim_' + randomUUID(), turn_id, seq: items.length + 1, ...row })
+    }
+    push(user(turn_id, 'q' + n))
+    if (steer) push({ type: 'message', role: 'user', content: [{ text: 'steer' + n }] })
+    for (let j = 0; j < tools; j++) {
+      const call_id = 'read' + j
+      push({ type: 'function_call', name: 'Read', call_id, arguments: { file_path: 'doc-' + n } })
+      push({ type: 'function_call_output', call_id, output: '回读 ' + n + '/' + j, status: 'completed' })
+    }
+    push({ type: 'message', role: 'assistant', content: [{ text: 'a' + n }] })
+    state.session.lastItemSeq = items.length
+  }
+  return { reads, items, turns, add }
+}
+
+test('first paint reads the tail only, both page directions preserve whole turns without gaps or duplicates', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const { add, reads } = timeline(state)
+  for (let i = 0; i < 150; i++) add(i % 3, i % 5 === 0)
+  let result = await api.load(sessionId)
+  assert.deepEqual(reads, [['items', 'desc', 65, null], ['turns', 'desc', 64, null]])
+  assert.equal(result.messages.at(-1).text, 'a149')
+  assert.equal(result.newer, undefined)
+  assert.ok(result.older)
+  assert.equal(result.model, 'provider-model')
+  await assert.rejects(api.load(sessionId, { cursor: result.older + 'x' }), { status: 400 })
+  await assert.rejects(api.load(sessionId + 'x', { cursor: result.older }), { status: 400 })
+  const backwards = [...result.messages]
+  while (result.older) {
+    result = await api.load(sessionId, { cursor: result.older })
+    assert.ok(result.messages.length <= 64)
+    assert.equal(result.messages[0].role, 'user')
+    assert.equal(result.messages.at(-1).role, 'assistant')
+    backwards.unshift(...result.messages)
+  }
+  const forwards = [...result.messages]
+  while (result.newer) {
+    result = await api.load(sessionId, { cursor: result.newer })
+    forwards.push(...result.messages)
+  }
+  assert.equal(reads.filter(([resource]) => resource === 'turns').length, reads.length / 2)
+  const exported = await api.export(sessionId)
+  assert.equal(exported.messages.length, 330)
+  assert.deepEqual(backwards, exported.messages)
+  assert.deepEqual(forwards, exported.messages)
+})
+
+test('a single turn wider than one page retains all calls, including a split call/output pair', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const { add, reads } = timeline(state)
+  add()
+  add(85, true)
+  const latest = await api.load(sessionId)
+  assert.equal(reads.filter(([resource]) => resource === 'items').length, 3)
+  assert.deepEqual(latest.messages.map((row) => row.text), ['q1', 'steer1', 'a1'])
+  const tools = latest.messages.at(-1).tools
+  assert.equal(tools.length, 85)
+  assert.ok(tools.every((tool, i) => tool.name === 'Read' && tool.output === '回读 1/' + i))
+  const previous = await api.load(sessionId, { cursor: latest.older })
+  assert.deepEqual(previous.messages.map((row) => row.text), ['q0', 'a0'])
+  assert.deepEqual((await api.load(sessionId, { cursor: previous.newer })).messages, latest.messages)
+})
+
+test('message search returns one bounded window, reuses projected text and rechecks workspace and revision', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const { reads, add } = timeline(state)
+  for (let i = 0; i < 320; i++) add(2)
+  const find = (query, index = 0) => api.search(sessionId, { query, index })
+  const middle = await find(' READ ', 190)
+  assert.equal(middle.total, 320)
+  assert.equal(middle.index, 190)
+  assert.equal(middle.messages.length, 64)
+  assert.equal(middle.messages[middle.focus].text, 'a190')
+  assert.ok(middle.older && middle.newer)
+  assert.equal(reads.filter(([resource]) => resource === 'items').length, 4)
+  const cold = reads.length
+  const first = await find('回读 0/1')
+  assert.equal(first.total, 1)
+  assert.equal(first.messages[first.focus].text, 'a0')
+  assert.equal(first.older, undefined)
+  const last = await find('read', 639)
+  assert.equal(last.index, 319)
+  assert.equal(last.messages[last.focus].text, 'a319')
+  assert.equal(last.newer, undefined)
+  assert.deepEqual(await api.contains(sessionId, { query: 'doc-318' }), { sessionId, matched: true })
+  assert.deepEqual(await api.contains(sessionId, { query: 'none' }), { sessionId, matched: false })
+  const missing = await find('missing')
+  assert.deepEqual([missing.messages, missing.focus, missing.total, missing.index], [[], -1, 0, 0])
+  assert.equal(reads.length, cold)
+  const previous = await api.load(sessionId, { cursor: middle.older })
+  const next = await api.load(sessionId, { cursor: middle.newer })
+  assert.equal(previous.messages.at(-1).text, 'a' + (Number(middle.messages[0].text.slice(1)) - 1))
+  assert.equal(next.messages[0].text, 'q' + (Number(middle.messages.at(-1).text.slice(1)) + 1))
+  add(1)
+  assert.equal((await find('read')).total, 321)
+  state.session.metadata.nsh_workspace = 'moved'
+  await assert.rejects(find('read'), { code: 'PERI_SCOPE' })
+  await assert.rejects(api.contains(sessionId, { query: 'a' }), { code: 'PERI_SCOPE' })
+  await assert.rejects(api.export(sessionId), { code: 'PERI_SCOPE' })
+})
+
+test('history handles empty sessions and does not cache a waiting turn as terminal', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const { turns, add, reads } = timeline(state)
+  assert.deepEqual((await api.load(sessionId)).messages, [])
+  assert.deepEqual(reads, [['items', 'desc', 65, null]])
+  add()
+  turns[0].status = 'waiting'
+  state.session.status = 'requires_action'
+  const pending = await api.search(sessionId, { query: 'q0', index: 0 })
+  assert.equal(pending.turnId, turns[0].id)
+  assert.equal(pending.status, 'requires_action')
+  assert.deepEqual(pending.messages, [{ text: 'q0', role: 'user' }])
+  state.session.status = 'idle'
+  turns[0].status = 'failed'
+  const failed = await api.search(sessionId, { query: '失败', index: 0 })
+  assert.equal(failed.total, 1)
+  assert.equal(failed.messages[failed.focus].failed, true)
+})
+
+test('non-progressing upstream pages fail closed, and aborted search never populates the cache', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  let calls = 0
+  state.items = () => {
+    calls++
+    return page([user(state.turnId, 'go')], { logicalId: sessionId, has_more: true, nextCursor: 1 })
+  }
+  await assert.rejects(api.load(sessionId), { status: 502 })
+  assert.equal(calls, 2)
+  const control = new AbortController()
+  state.items = (query, signal) => {
+    control.abort()
+    assert.ok(signal.aborted)
+    return page([user(state.turnId, 'stale')], { logicalId: sessionId })
+  }
+  const query = { query: 'new', index: 0 }
+  await assert.rejects(api.search(sessionId, query, control.signal), { name: 'AbortError' })
+  state.items = () => page([user(state.turnId, 'new')], { logicalId: sessionId })
+  assert.equal((await api.search(sessionId, query)).total, 1)
+})
+
+test('a timestamp tie only fetches the specific missing turn, preserving its terminal status', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const { add, turns, items } = timeline(state)
+  add()
+  add()
+  turns[1].id = state.turnId
+  state.turn.status = 'cancelled'
+  for (const item of items.slice(2)) item.turn_id = state.turnId
+  state.turns = () => page([turns[0]], { has_more: true, nextCursor: turns[0].id })
+  const result = await api.load(sessionId)
+  assert.deepEqual(result.messages.map((row) => row.text), ['q0', 'a0', 'q1', 'a1\n\n已停止'])
+  assert.equal(state.calls.filter((path) => path.endsWith('/turns')).length, 1)
+  assert.equal(state.calls.filter((path) => path.endsWith('/turns/' + state.turnId)).length, 1)
+})
+
+test('a fifth indexed session evicts the least recently used session', async (t) => {
+  const { api, state } = await setup(t)
+  const snapshots = []
+  for (let i = 0; i < 5; i++) {
+    const { sessionId } = await api.prepare(undefined, 'session' + i)
+    state.turn.session_id = sessionId
+    const { add, reads } = timeline(state)
+    add()
+    snapshots.push({ session: state.session, items: state.items, turns: state.turns, reads })
+  }
+  async function search(i) {
+    Object.assign(state, snapshots[i])
+    assert.equal((await api.contains(state.session.id, { query: 'q0' })).matched, true)
+    return state.reads.length
+  }
+  for (const n of [0, 1, 2, 3, 0, 4, 0]) assert.equal(await search(n), 2)
+  assert.equal(await search(1), 4)
+})
+
+test('search beyond the cache budget streams through later hits and retains no partial index', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const { add, reads, items } = timeline(state)
+  for (let n = 0; n < 520; n++) add()
+  const text = 'x'.repeat(256 * 1024)
+  for (let n = 0; n < 17; n++) items[n * 2].content[0].text = text
+  const first = await api.search(sessionId, { query: 'a', index: 265 })
+  assert.equal(first.total, 520)
+  assert.equal(first.messages[first.focus].text, 'a265')
+  assert.equal(first.messages.length, 64)
+  assert.ok(first.older && first.newer)
+  const count = reads.length
+  const last = await api.search(sessionId, { query: 'a', index: 519 })
+  assert.ok(reads.length > count)
+  assert.equal(last.total, 520)
+  assert.equal(last.messages[last.focus].text, 'a519')
+  assert.equal(last.newer, undefined)
+})
+
+test('search finds full official tool I/O but only returns an excerpt beyond the preview', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const { add, items } = timeline(state)
+  add(2)
+  const cutoff = 16 * 1024
+  const padding = 'x'.repeat(cutoff)
+  items[1].arguments = { command: 'İ'.repeat(cutoff) + '🚀'.repeat(41) + 'ArgNeedle' + padding + 'input-private-tail' }
+  items[2].output = padding.slice(0, -2) + '输出边界' + padding + 'ResultNeedle' + padding + 'output-private-tail'
+  items[4].error = { message: padding + 'ErrorNeedle' }
+  items[4].output = 'unused-output'
+  const read = state.items
+  state.items = async (query) => {
+    const data = await read(query).json()
+    return json({ ...data, items: [{ payload: { text: 'raw-private-field' } }] })
+  }
+
+  const find = (query) => api.search(sessionId, { query, index: 0 })
+  for (const word of ['ArgNeedle', '输出边界', 'ResultNeedle', 'ErrorNeedle']) {
+    const result = await find(word.toLowerCase())
+    assert.equal(result.total, 1)
+    assert.equal(result.focus, 1)
+    assert.ok(result.excerpt.includes(word))
+    assert.ok(result.excerpt.length <= 180)
+    assert.ok(result.excerpt.isWellFormed())
+    assert.equal((await api.contains(sessionId, { query: word })).matched, true)
+    assert.ok(!JSON.stringify(result.messages).includes(word))
+    assert.ok(!JSON.stringify(result).includes('private-tail'))
+  }
+  assert.equal((await find('Read')).excerpt, undefined)
+  assert.equal((await find('unused-output')).total, 0)
+  assert.equal((await api.contains(sessionId, { query: 'raw-private-field' })).matched, false)
+  for (const view of [await api.load(sessionId), await api.export(sessionId)]) {
+    const { tools } = view.messages[1]
+    assert.equal(tools[0].inputTruncated, true)
+    assert.equal(tools[0].outputTruncated, true)
+    assert.equal(tools[0].rawInput.preview.length, cutoff)
+    assert.equal(tools[0].output.length, cutoff)
+    assert.doesNotMatch(JSON.stringify(view), /Needle|private-tail|raw-private-field|details|terms/)
+  }
 })

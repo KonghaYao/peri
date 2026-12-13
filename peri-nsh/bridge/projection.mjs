@@ -93,39 +93,19 @@ export function assistant(items, turn) {
 
 // The official data projection already folds raw chunks and excludes child
 // sessions, replay rows and approval payloads. Never render both representations.
-export async function loadHistory(client, sessionId, signal) {
-  const session = await client.get(sessionId, signal)
-  const groups = new Map()
-  for await (const page of client.pages(sessionId, 'items', signal)) {
-    for (const item of page.data) {
-      if (!groups.has(item.turn_id)) groups.set(item.turn_id, [])
-      groups.get(item.turn_id).push(item)
-    }
-  }
-  const turns = new Map()
-  for await (const page of client.pages(sessionId, 'turns', signal)) {
-    for (const turn of page.data) turns.set(turn.id, turn)
-  }
+export function projectTurn(items, turn) {
   const messages = []
-  let turnId
-  for (const [id, items] of groups) {
-    const turn = turns.get(id)
-    for (const item of items) {
-      if (item.type === 'message' && item.role === 'user') {
-        messages.push({ role: 'user', text: textOf(item.content) })
-      }
+  for (const item of items) {
+    if (item.type === 'message' && item.role === 'user') {
+      messages.push({ role: 'user', text: textOf(item.content) })
     }
-    if (isActive(turn)) {
-      // resume will replay all output for just this turn, including pending forms.
-      turnId = id
-      continue
-    }
+  }
+  // Resume will replay all output for a live turn, including pending forms.
+  if (!isActive(turn)) {
     const reply = assistant(items, turn)
     if (reply.text || reply.tools || reply.thought) messages.push(reply)
   }
-  const status = turnId && session.status !== 'requires_action' ? 'in_progress' : session.status
-  return { sessionId, messages, status, ...(turnId && { turnId }),
-    ...(session.agent?.model && { model: session.agent.model }) }
+  return messages
 }
 
 export async function toolsFor(client, sessionId) {

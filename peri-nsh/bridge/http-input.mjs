@@ -97,7 +97,10 @@ const schemas = new Map([
   ['desktop', []],
   ['tools', ['sessionId']],
   ['list', ['cursor']],
-  ['load', ['sessionId']],
+  ['load', ['sessionId', 'cursor']],
+  ['search', ['sessionId', 'query', 'index']],
+  ['contains', ['sessionId', 'query']],
+  ['export', ['sessionId']],
   ['prepare', ['sessionId', 'title', 'model']],
   ['dot', []],
   ['send', ['turnId', 'sessionId', 'text']],
@@ -135,6 +138,18 @@ export function validate(method, body) {
   switch (method) {
     case 'list':
       if ('cursor' in body) id(body.cursor, 'cursor', 8192)
+      break
+    case 'load':
+      if ('cursor' in body) id(body.cursor, 'cursor', 2048)
+      break
+    case 'search':
+    case 'contains':
+      if (typeof body.query !== 'string' || !body.query.trim() || body.query.length > 4096) {
+        throw new HttpError(400, '请输入 1 到 4096 个字符的搜索内容')
+      }
+      if (method === 'search' && (!Number.isSafeInteger(body.index) || body.index < 0)) {
+        throw new HttpError(400, '请检查搜索位置')
+      }
       break
     case 'prepare':
       if ('sessionId' in body && ('title' in body || 'model' in body)) {

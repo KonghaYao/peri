@@ -23,29 +23,64 @@ def label(n):
     return f"记录 {n:05d}"
 
 
+def turn(session, token, number):
+    timestamp = 1797000000 + number
+    return dict(id=f"turn_input_{token}", object="agent.session.turn", agent_id="root",
+                session_id=session, status="completed", created_at=timestamp, started_at=timestamp,
+                completed_at=timestamp, subagent_id=None, error=None, usage=None)
+
+
+def message(key, role, text):
+    user = role == "user"
+    token = key.removeprefix("turn_input_")
+    return dict(type="message", turn_id=key, id=("itim_input_" if user else "itim_") + token,
+                role=role, status="completed", phase=None if user else "final_answer",
+                content=[dict(type="input_text" if user else "output_text", text=text)])
+
+
 def transcript(session, count):
     """One turn per pair. Extra tool calls do not count towards the message total."""
     items, turns = [], []
     for i in range(1, count // 2 + 1):
-        key = "turn_input_" + str(UUID(int=i))
-        turns.append(dict(id=key, session_id=session, status="completed"))
+        turns.append(turn(session, UUID(int=i, version=4), i))
+        key = turns[-1]["id"]
         query = f"{label(i * 2 - 1)} · 请核对第 {i} 批反馈，标出需要复查的地方。"
-        items.append(dict(type="message", turn_id=key, id=f"u{i}", role="user",
-                          content=[dict(type="input_text", text=query)]))
+        items.append(message(key, "user", query))
         text = f"{label(i * 2)} · 这一批已核对，建议再次检查窄屏下的文字和按钮间距。"
         if i % 10 == 0:
             items.extend([
-                dict(type="function_call", turn_id=key, name="Read", call_id=f"read{i}",
+                dict(type="function_call", id=f"itim_{UUID(int=count + 2*i, version=4)}",
+                     turn_id=key, name="Read", call_id=f"read{i}",
                      arguments={"file_path": "feedback.md"}, status="completed"),
-                dict(type="function_call_output", turn_id=key, call_id=f"read{i}",
+                dict(type="function_call_output", id=f"itim_{UUID(int=count + 2*i + 1, version=4)}",
+                     turn_id=key, call_id=f"read{i}", error=None,
                      output=f"反馈单 {i} · 工具回读", status="completed"),
             ])
             text += "\n\n**复查清单**\n\n- 打开历史会话\n- 检查草稿是否保留\n\n```sh\ncat feedback.md\n```"
         elif i % 3 == 0:
             text += "\n\n1. 保存当前草稿\n2. 刷新后查看 `feedback.md`"
-        items.append(dict(type="message", turn_id=key, id=f"a{i}", role="assistant",
-                          content=[dict(type="output_text", text=text)]))
+        items.append(message(key, "assistant", text))
     return items, turns
+
+
+def raw_item(item, seq):
+    """The fixture stores a single complete raw row per official item."""
+    if item["type"] == "message":
+        kind = "message"
+        payload = dict(role=item["role"], text=item["content"][0]["text"])
+        if item["role"] == "user":
+            payload.update(inputId=item["id"].removeprefix("itim_input_"))
+        else:
+            payload.update(messageId=item["id"], complete=True)
+    elif item["type"] == "function_call":
+        kind = "tool_call"
+        payload = dict(toolCallId=item["call_id"], title=item["name"], input=item["arguments"],
+                       status="in_progress")
+    else:
+        kind = "tool_result"
+        payload = dict(toolCallId=item["call_id"], output=item["output"], status="completed")
+    return dict(id=item["id"], itemId=item["id"], kind=kind, source=dict(agentId="root", taskId=None),
+                seq=seq, payload=payload, createdAt="2026-12-12T00:00:00Z", truncated=False)
 
 
 class Gateway(ThreadingHTTPServer):
@@ -59,9 +94,59 @@ class Gateway(ThreadingHTTPServer):
                             metadata={"nsh_workspace": workspace, "nsh_title": TITLE},
                             status="idle", last_active_at=1797134720, lastItemSeq=len(self.items))
         self.pages = {"items": 0, "turns": 0}
-        self.served = []
+        self.reads = []
+        self.served = set()
         self.submitted = threading.Event()
         self.prompts = []
+        self.index()
+
+    def index(self):
+        self.session["lastItemSeq"] = len(self.items)
+        self.positions = {kind: {r["id"]: i for i, r in enumerate(rows, 1)}
+                          for kind, rows in (("items", self.items), ("turns", self.turns))}
+
+    def history(self, kind, args):
+        """Apply an exclusive item or turn cursor in either order, as in Mini."""
+        items = kind == "items"
+        rows = self.items if items else self.turns
+        order = args.get("order", ["desc"])[0]
+        limit = int(args.get("limit", ["200" if items else "20"])[0])
+        if "cursor" in args or order not in ("asc", "desc") or not 1 <= limit <= 500:
+            raise ValueError("Invalid window")
+        after = args.get("after", [None])[0]
+        if items and "afterSeq" in args:
+            if after is not None and after != args["afterSeq"][0]:
+                raise ValueError("Conflicting cursors")
+            after = args["afterSeq"][0]
+        if after is None:
+            cursor = 0 if order == "asc" else len(rows) + 1
+        elif items and after.isdecimal():
+            cursor = int(after)
+        else:
+            cursor = self.positions[kind][after]
+        if order == "asc":
+            indices = range(cursor + 1, len(rows) + 1)
+        else:
+            indices = range(min(cursor - 1, len(rows)), 0, -1)
+        more = len(indices) > limit
+        selected = indices[:limit]
+        data = [rows[i - 1] for i in selected]
+        result = dict(object="list", data=data, has_more=more, hasMore=more)
+        if more:
+            result["nextCursor"] = selected[-1] if items else data[-1]["id"]
+        if items:
+            # Each call is followed by its output. A page cut between them
+            # projects an incomplete call until the two pages are joined.
+            edge = -1 if order == "asc" else 0
+            if data and data[edge]["type"] == "function_call":
+                data[edge] = dict(data[edge], status="incomplete")
+            self.served.update(row["id"] for row in data if row["type"] == "message")
+            result.update(order=order, logicalId=self.sid, lastItemSeq=len(rows),
+                          items=[raw_item(rows[i - 1], i) for i in selected])
+        self.pages[kind] += 1
+        self.reads.append(dict(kind=kind, order=order, count=len(data), limit=limit,
+                               start=selected[0] if selected else None, end=selected[-1] if selected else None))
+        return result
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -94,24 +179,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(server.session)
         if url.path == path + "/events":
             return self.stream()
+        if url.path.startswith(path + "/turns/"):
+            index = server.positions["turns"].get(url.path.split("/")[-1])
+            if not index:
+                return self.reply({}, 404)
+            server.reads.append(dict(kind="turn", count=1))
+            return self.reply(server.turns[index - 1])
         if url.path not in (path + "/items", path + "/turns"):
             return self.reply({}, 404)
-        kind = url.path.split("/")[-1]
-        args = parse_qs(url.query)
-        rows = server.items if kind == "items" else server.turns
-        after = args.get("after", [""])[0]
-        offset = int(after or 0) if kind == "items" else int(UUID(after[11:])) if after else 0
-        limit = int(args["limit"][0])
-        if args["order"] != ["asc"] or not (0 < limit <= 500):
-            return self.reply({}, 400)
-        data = rows[offset:offset + limit]
-        end = offset + len(data)
-        server.pages[kind] += 1
-        if kind == "items":
-            server.served.extend(row["id"] for row in data if row["type"] == "message")
-        cursor = end if kind == "items" else data[-1]["id"] if data else None
-        return self.reply(dict(data=data, has_more=end < len(rows), logicalId=server.sid,
-                               nextCursor=cursor if end < len(rows) else None))
+        try:
+            page = server.history(url.path.split("/")[-1], parse_qs(url.query, keep_blank_values=True))
+        except (ValueError, KeyError):
+            return self.reply(dict(error={"code": "invalid_query"}), 400)
+        self.reply(page)
 
     def do_POST(self):
         server = self.server
@@ -146,10 +226,14 @@ class Handler(BaseHTTPRequestHandler):
             event = dict(type="agent.session.turn." + kind, session_id=server.sid, turn_id=key, **body)
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
 
+        reply = message(key, "assistant", REPLY)
         for c in REPLY:
-            frame("output_text.delta", item_id="answer", delta=c)
+            frame("output_text.delta", item_id=reply["id"], delta=c)
             time.sleep(.024)
-        frame("completed", turn=dict(session_id=server.sid, id=key, status="completed"))
+        server.turns.append(turn(server.sid, server.token, len(server.turns) + 1))
+        server.items.extend([message(key, "user", server.prompts[-1]), reply])
+        server.index()
+        frame("completed", turn=server.turns[-1])
 
 
 @contextmanager

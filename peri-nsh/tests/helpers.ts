@@ -86,6 +86,9 @@ export function network(extra: Fixtures = {}): Fixtures {
       }
       return { body: { sessionId: id, status: "idle", messages: historyFor(id) } };
     },
+    [key + "contains"]: (r) => ({
+      body: { sessionId: JSON.parse(r.body ?? "{}").sessionId, matched: false },
+    }),
     [key + "prepare"]: (r) => {
       const body = JSON.parse(r.body ?? "{}");
       return { body: { model: body.model || "alpha", sessionId: body.sessionId || "session-a" } };

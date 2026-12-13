@@ -1,4 +1,4 @@
-import { Scroll, Text, View, signal, effect } from "nsh";
+import { Scroll, Text, View, signal, effect, computed } from "nsh";
 import { TextView } from "nsh/base";
 import type { Message, Usage } from "../domain";
 import { browse, copy } from "../actions";
@@ -14,16 +14,17 @@ const mono = "Menlo, ui-monospace, monospace";
 const rich = (text: string) => /[\x60*_[\]#>|$~]|^(?:- |\d+[.)] )|https?:\/\//m.test(text);
 const body = { fontSize: 16, lineHeight: 27, color: ink };
 
-function MessageBody(p: { text: string; live?: boolean }) {
+function MessageBody(p: { text: string; live?: boolean; literal?: boolean }) {
+  const markdown = computed(() => !p.literal && rich(p.text));
   return (
-    <If when={rich(p.text)} else={
-      <Text style={{ ...body, userSelect: "text" }}>
-        {p.text}
+    <View>
+      <Text style={{ ...body, userSelect: "text", display: markdown() ? "none" : "flex" }}>
+        {markdown() ? "" : p.text}
         <If when={p.live}><Text style={{ color: accent }}>▍</Text></If>
       </Text>
-    }>
       <TextView
-        markdown={p.text}
+        style={{ display: markdown() ? "flex" : "none" }}
+        markdown={markdown() ? p.text : ""}
         selectable
         links="report"
         onLinkPress={(e) => void browse(e.url).catch(fail)}
@@ -52,7 +53,7 @@ function MessageBody(p: { text: string; live?: boolean }) {
         }}
         renderImage={(img) => <Text style={{ fontSize: 13, color: muted }}>{img.alt || "远程图片已隐藏"}</Text>}
       />
-    </If>
+    </View>
   );
 }
 
@@ -108,13 +109,24 @@ function UsageNote(p: { value: Usage }) {
   );
 }
 
-function Reply(p: { message: () => Message; live?: boolean; retry?: () => void }) {
+// A virtual cell changes owners and roles many times. Keep its body and
+// common actions mounted instead of disposing a subtree on every jump.
+export function ChatMessage(p: { message: () => Message; live?: boolean; retry?: () => void }) {
   const m = () => p.message();
+  const user = () => m().role === "user";
+  function reuse() {
+    recover({ text: m().text, sources: [] });
+    if (!panel()) focusDraft();
+  }
+  // Lazily allocate one reusable tool slot per cell. Do not pin tools
+  // from earlier messages or allocate an entire empty tool list.
+  const hasSlot = signal(false);
+  effect(() => { if (m().tools?.length) hasSlot.set(true); });
   const plan = () => m().plan ?? [];
   const completed = () => plan().filter((item) => item.status === "completed").length;
   const state = () => ask() ? "等待你的确认" : status() || (m().text ? "正在回复" : "处理中");
   return (
-    <View style={{ gap: 10 }}>
+    <View style={{ gap: user() ? 4 : 10, alignItems: user() ? "flex-end" : "stretch" }}>
       <If when={p.live}>
         <View style={{ ...row, gap: 8 }}>
           <Text style={{ fontSize: 14, color: gray, flexShrink: 1, numberOfLines: 2 }}>{state()}</Text>
@@ -134,22 +146,39 @@ function Reply(p: { message: () => Message; live?: boolean; retry?: () => void }
           <PlanRows items={plan()} />
         </View>
       </If>
-      <If when={m().tools?.length}>
-        <View style={{ gap: 6 }}>
-          <Each of={m().tools ?? []} key={(t) => p.live ? t.id : t}>{(t) => <ToolCard tool={t} planVisible={!!plan().length} />}</Each>
+      <If when={hasSlot()}>
+        <View style={{ gap: 6, flexDirection: "column", display: m().tools?.length ? "flex" : "none" }}>
+          <ToolCard tool={() => m().tools?.[0]} live={p.live} planVisible={!!plan().length} />
+          <Each of={m().tools?.slice(1) ?? []} key={(t) => p.live ? t.id : t}>
+            {(t) => <ToolCard tool={t} live={p.live} planVisible={!!plan().length} />}
+          </Each>
         </View>
       </If>
-      <If when={m().text}>
-        <If when={m().failed} else={<MessageBody text={m().text} live={p.live} />}>
+      <View style={{
+        display: user() || m().text ? "flex" : "none", flexDirection: "column",
+        backgroundColor: user() ? "#F3F3F3" : "transparent",
+        paddingVertical: user() ? 10 : 0, paddingHorizontal: user() ? 17 : 0,
+        borderRadius: user() ? 22 : 0, maxWidth: user() ? phone() ? "93%" : "78%" : "100%",
+        gap: user() ? 5 : 0,
+      }}>
+        <Each of={m().files ?? []}>
+          {(file) => (
+            <View style={{ ...row, gap: 6 }}>
+              <Icon name="paperclip" size={14} color={accent} />
+              <Text style={{ fontSize: 13, color: accent, flexShrink: 1, userSelect: "text" }}>{file()}</Text>
+            </View>
+          )}
+        </Each>
+        <If when={m().failed} else={<MessageBody text={m().text} live={p.live} literal={user()} />}>
           <Text style={{ ...body, color: danger, userSelect: "text" }}>{m().text}</Text>
         </If>
-      </If>
-      <If when={!p.live || m().usage}>
-        <View style={{ ...row, gap: 6 }}>
-          <If when={!p.live && m().text}>
-            <Btn name="复制回复" icon="copy" size={15.5} height={29} width={29}
-              color={muted} click={() => void copy(m().text).catch(fail)} />
-          </If>
+      </View>
+      <If when={(!p.live && (!user() || m().text)) || m().usage}>
+        <View style={{ ...row, gap: user() ? 0 : 6 }}>
+          <Btn name={user() ? "复制消息" : "复制回复"} icon="copy" size={15.5} height={29} width={29}
+            style={{ display: !p.live && m().text ? "flex" : "none" }} color={muted} click={() => void copy(m().text).catch(fail)} />
+          <Btn name="重新编辑文字" icon="pencil" size={15} width={28} height={28}
+            style={{ display: user() ? "flex" : "none" }} color={muted} click={reuse} />
           <If when={m().failed && p.retry}>
             <Btn name="恢复输入" label="恢复输入" icon="rotate-ccw" color={gray}
               size={15} height={29} font={13} click={() => p.retry?.()} />
@@ -163,47 +192,9 @@ function Reply(p: { message: () => Message; live?: boolean; retry?: () => void }
 
 export function LiveReply() {
   return (
-    <Reply live message={() => ({
+    <ChatMessage live message={() => ({
       role: "assistant", text: streaming(), thought: liveThought(),
       tools: liveTools(), plan: livePlan(), usage: liveUsage(),
     })} />
-  );
-}
-
-export function ChatMessage(p: { message: () => Message; retry?: () => void }) {
-  const m = p.message;
-  function reuse() {
-    recover({ text: m().text, sources: [] });
-    if (!panel()) focusDraft();
-  }
-  return (
-    <If when={m().role === "user"} else={<Reply message={m} retry={p.retry} />}>
-      <View style={{ alignItems: "flex-end", gap: 4 }}>
-        <View style={{
-          backgroundColor: "#F3F3F3", paddingVertical: 10, paddingHorizontal: 17,
-          borderRadius: 22, maxWidth: phone() ? "93%" : "78%", gap: 5,
-        }}>
-          <Each of={m().files ?? []}>
-            {(file) => (
-              <View style={{ ...row, gap: 6 }}>
-                <Icon name="paperclip" size={14} color={accent} />
-                <Text style={{ fontSize: 13, color: accent, flexShrink: 1, userSelect: "text" }}>{file()}</Text>
-              </View>
-            )}
-          </Each>
-          <If when={m().text}>
-            <Text style={{ ...body, userSelect: "text" }}>{m().text}</Text>
-          </If>
-        </View>
-        <If when={m().text}>
-          <View style={row}>
-            <Btn name="复制消息" icon="copy" size={15} width={28} height={28}
-              color={muted} click={() => void copy(m().text).catch(fail)} />
-            <Btn name="重新编辑文字" icon="pencil" size={15} width={28} height={28}
-              color={muted} click={reuse} />
-          </View>
-        </If>
-      </View>
-    </If>
   );
 }

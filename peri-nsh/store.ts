@@ -267,7 +267,17 @@ export function toggleSide() {
 export function mergeHistory(id: string, delta: Partial<ThreadState>) {
   histories.update((all) => {
     const old = all[id] ?? { messages: [] };
-    return { ...all, [id]: { ...old, ...delta } };
+    const next = { ...all, [id]: { ...old, ...delta } };
+    // Sidebar metadata outlives the message buffers. Only the reader and an
+    // active background turn can still use their latest page.
+    if (delta.messages) {
+      for (const [other, state] of Object.entries(next)) {
+        if (other !== id && other !== current() && other !== activeThread() && state.messages.length) {
+          next[other] = { ...state, messages: [], older: undefined, loaded: false };
+        }
+      }
+    }
+    return next;
   });
 }
 export function updateHistory(id: string, fn: (old: ThreadState) => Partial<ThreadState>) {

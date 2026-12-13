@@ -2,7 +2,8 @@ import { createActions } from './actions.mjs'
 import { createAgentClient, protocolError } from './agents.mjs'
 import { events, observeTurn } from './events.mjs'
 import { HttpError } from './http-input.mjs'
-import { assistant, isActive, loadHistory, toolsFor, turnCursor, usageOf } from './projection.mjs'
+import { createHistory } from './history.mjs'
+import { assistant, isActive, toolsFor, turnCursor, usageOf } from './projection.mjs'
 
 function input(text) {
   return {
@@ -127,13 +128,20 @@ async function run(client, resume, { sessionId, turnId: token, text, onEvent, on
 
 export function createTransport(config) {
   const client = createAgentClient(config)
+  const history = createHistory(client)
   return {
     prepare: client.prepare,
     list: client.list,
-    load: (id) => loadHistory(client, id),
+    load: history.load,
+    search: history.search,
+    contains: history.contains,
+    export: history.export,
     tools: (id) => toolsFor(client, id),
     send: (prompt) => run(client, false, prompt),
     resume: (prompt) => run(client, true, prompt),
-    close: client.close,
+    close() {
+      client.close()
+      history.clear()
+    },
   }
 }

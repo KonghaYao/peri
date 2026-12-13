@@ -1,5 +1,5 @@
 import { expect, test, type App, type OpenOptions, type StubRequest } from "nsh/test";
-import { endpoint, network, openWeb, storageOf, type Fixtures } from "./helpers";
+import { endpoint, network, openWeb, payload, sent, storageOf, type Fixtures } from "./helpers";
 import type { Message, Workspace } from "../domain";
 
 const project = { id: "work", title: "工作台", instructions: "" };
@@ -46,15 +46,37 @@ function listFor(items: Fixture[]) {
     })),
   };
 }
-function loadFor(items: Fixture[]) {
-  return (r: StubRequest) => {
-    let id = "";
-    try {
-      id = JSON.parse(r.body ?? "{}").sessionId ?? "";
-    } catch {
-      id = "";
-    }
-    return { body: { sessionId: id, status: "idle", messages: items.find((item) => item.id === id)?.messages ?? [] } };
+function historyRoutes(items: Fixture[]): Fixtures {
+  const key = "POST " + endpoint;
+  const read = (r: StubRequest) => {
+    const { sessionId, cursor, query, index } = JSON.parse(r.body ?? "{}");
+    const messages = items.find((item) => item.id === sessionId)!.messages;
+    const size = 64;
+    const page = (start: number) => ({
+      sessionId, status: "idle",
+      messages: messages.slice(start, start + size),
+      older: start ? String(Math.max(0, start - size)) : undefined,
+      newer: start + size < messages.length ? String(start + size) : undefined,
+    });
+    const last = Math.floor((messages.length - 1) / size) * size;
+    return { messages, page, sessionId, query, index, offset: cursor ? Number(cursor) : last };
+  };
+  return {
+    [key + "load"]: r => {
+      const { page, offset } = read(r);
+      return { body: page(offset) };
+    },
+    [key + "search"]: r => {
+      const { page, messages, query, index } = read(r);
+      const matches = messages.filter(m => m.text.includes(query));
+      const row = messages.indexOf(matches[index]);
+      const start = row - row % 64;
+      return { body: { ...page(start), total: matches.length, index, focus: row - start } };
+    },
+    [key + "export"]: r => {
+      const { sessionId, messages } = read(r);
+      return { body: { sessionId, messages } };
+    },
   };
 }
 async function launch(
@@ -69,7 +91,7 @@ async function launch(
     storage: storageOf(workspaceFor(items)),
     network: network({
       ["POST " + endpoint + "list"]: { body: listFor(items) },
-      ["POST " + endpoint + "load"]: loadFor(items),
+      ...historyRoutes(items),
       ["POST " + endpoint + "prepare"]: (r) => {
         let id = "";
         try {
@@ -101,6 +123,11 @@ function y(a: App, selector: string) {
   return layout.y;
 }
 
+function firstVisible(a: App) {
+  const found = a.texts().find(t => t.includes(" 条") && a.layout("text:" + t)?.clipped === false);
+  if (!found) throw Error("没有可见的消息");
+  return found;
+}
 const list = "id:conversation";
 async function firstRow(a: App) {
   await a.scroll(list, -2_000_000);
@@ -112,8 +139,14 @@ test("上万条消息直接打开末尾，滚到开头后回收尾部行", async
   expect(a.layout("text:工作日志 第 12000 条")?.clipped).toBe(false);
   expect(a.shows("text:工作日志 第 1 条")).toBe(false);
   expect(a.shows("text:工作日志 第 6000 条")).toBe(false);
+  expect(sent(a, "load")).toHaveLength(1);
+  expect(sent(a, "search")).toHaveLength(0);
+  expect(sent(a, "export")).toHaveLength(0);
   await firstRow(a);
-  expect(a.layout("text:工作日志 第 1 条")?.clipped).toBe(false);
+  expect(payload(a, "load").cursor).toBe("11904");
+  expect(a.shows("text:工作日志 第 1 条")).toBe(false);
+  const visible = firstVisible(a);
+  expect(visible.startsWith("工作日志 第 119")).toBe(true);
   expect(a.shows("text:工作日志 第 12000 条")).toBe(false);
   expect(a.texts().length).toBeLessThan(120);
   await a.press("回到底部");
@@ -170,12 +203,13 @@ test("流式回复追加和收尾保留主动上翻后的视口", async () => {
   await a.press("发送");
   await a.waitFor("停止生成");
   await firstRow(a);
-  const top = y(a, "工作日志 第 2 条");
+  const anchor = firstVisible(a);
+  const top = y(a, anchor);
   expect(top).toBeGreaterThan(0);
   expect(a.shows("回到底部")).toBe(true);
   await a.wait(3000);
   expect(a.shows("停止生成")).toBe(false);
-  expect(y(a, "工作日志 第 2 条")).toBe(top);
+  expect(y(a, anchor)).toBe(top);
   await a.press("回到底部");
   await a.wait(100);
   expect(a.shows("回到底部")).toBe(false);
@@ -208,14 +242,15 @@ test("长回复流式增长时跟到底部，手动回看时保持位置", async
   expect(a.texts().join("").includes("多行文字")).toBe(true);
   expect(a.shows("回到底部")).toBe(false);
   await firstRow(a);
-  const top = y(a, "工作日志 第 2 条");
+  const anchor = firstVisible(a);
+  const top = y(a, anchor);
   expect(top).toBeGreaterThan(0);
   expect(a.shows("回到底部")).toBe(true);
   await a.wait(650);
-  expect(y(a, "工作日志 第 2 条")).toBe(top);
+  expect(y(a, anchor)).toBe(top);
   await a.wait(650);
   expect(a.shows("停止生成")).toBe(false);
-  expect(y(a, "工作日志 第 2 条")).toBe(top);
+  expect(y(a, anchor)).toBe(top);
   await a.press("回到底部");
   await a.wait(100);
   expect(a.shows("回到底部")).toBe(false);
@@ -247,7 +282,7 @@ test("窄屏加载混排历史时保留锚点，输入框增高后仍能看到�
     storage: storageOf(workspaceFor([history])),
     network: network({
       ["POST " + endpoint + "list"]: { body: listFor([history]) },
-      ["POST " + endpoint + "load"]: loadFor([history]),
+      ...historyRoutes([history]),
     }),
   });
   await a.press("打开侧栏");
@@ -271,8 +306,10 @@ test("窄屏加载混排历史时保留锚点，输入框增高后仍能看到�
 
 test("长会话导出按页预览，复制保留页外的开头和结尾", async () => {
   const a = await launch([conversation("工作日志", 12000)]);
+  expect(sent(a, "export")).toHaveLength(0);
   await a.press("分享聊天");
   await a.waitFor("下一页预览");
+  expect(sent(a, "export")).toHaveLength(1);
   const before = a.texts().join("");
   expect(before.includes("工作日志 第 1 条")).toBe(true);
   expect(before.length).toBeLessThan(8000);
@@ -303,4 +340,116 @@ test("列表回收时旧消息的思考展开状态不会泄露到其他行", as
     expect(text).toBe(summary);
     expect(a.layout("text:" + text)?.clipped).toBe(true);
   }
+});
+
+test("慢查找不能覆盖新关键词，关闭后不再接受结果", async () => {
+  const a = await launch(sample, {}, {
+    ["POST " + endpoint + "search"]: r => {
+      const { sessionId, query } = JSON.parse(r.body ?? "{}");
+      const delay = query === "快" ? 0 : 1000;
+      const messages = [{ role: "assistant", text: query + "的命中行" }];
+      return { delay, body: { sessionId, messages, total: 1, index: 0, focus: 0, excerpt: "预览外" + query } };
+    },
+  });
+  await a.keyboard.press("mod+f");
+  await a.type("查找聊天内容", "慢");
+  await a.wait(180);
+  expect(sent(a, "search")).toHaveLength(1);
+  await a.clear("查找聊天内容");
+  await a.type("查找聊天内容", "快");
+  await a.waitFor("快的命中行");
+  await a.wait(1200);
+  expect(a.shows("慢的命中行")).toBe(false);
+  expect(a.texts().join("")).toContain("预览外快");
+  await a.clear("查找聊天内容");
+  await a.type("查找聊天内容", "迟");
+  await a.wait(180);
+  await a.press("关闭查找");
+  await a.wait(1200);
+  expect(a.shows("迟的命中行")).toBe(false);
+  expect(a.shows("快的命中行")).toBe(true);
+  await a.press("回到底部");
+  await a.wait(200);
+  expect(a.layout("text:工作日志 第 96 条")?.clipped).toBe(false);
+});
+
+test("搜索失败可原地重试，无命中不丢掉阅读位置", async () => {
+  let first = true;
+  const a = await launch(sample, {}, {
+    ["POST " + endpoint + "search"]: () => {
+      if (first) {
+        first = false;
+        return { status: 503, body: { error: "搜索暂不可用" } };
+      }
+      return { body: { sessionId: "工作日志", total: 0, index: 0, focus: -1, messages: [] } };
+    },
+  });
+  await a.keyboard.press("mod+f");
+  await a.type("查找聊天内容", "工作日志");
+  await a.waitFor("搜索暂不可用");
+  await a.press("重试本次读取");
+  await a.waitFor("无结果");
+  expect(sent(a, "search")).toHaveLength(2);
+  expect(sent(a, "load")).toHaveLength(1);
+  expect(a.layout("text:工作日志 第 96 条")?.clipped).toBe(false);
+});
+
+test("切换会话取消翻页，过期响应不影响下次打开", async () => {
+  const a = await launch(sample, {}, {
+    ["POST " + endpoint + "load"]: r => {
+      const { sessionId, cursor } = JSON.parse(r.body ?? "{}");
+      const messages = sample.find(item => item.id === sessionId)!.messages.slice(-32);
+      const result = { sessionId, messages, older: "cursor" };
+      return cursor ? { delay: 1500, body: { sessionId, messages: [{ role: "user", text: "过期历史" }] } }
+        : { body: result };
+    },
+  });
+  await firstRow(a);
+  expect(sent(a, "load")).toHaveLength(2);
+  await a.press("label:评审纪要 >> nth=0");
+  await a.waitFor("评审纪要 第 60 条");
+  await a.press("label:工作日志 >> nth=0");
+  await a.wait(1800);
+  expect(a.shows("过期历史")).toBe(false);
+  expect(sent(a, "load")).toHaveLength(4);
+  expect(a.layout("text:工作日志 第 96 条")?.clipped).toBe(false);
+});
+
+test("复用工具卡时按消息重置展开状态，即使两个回合具有相同调用标识", async () => {
+  const history = conversation("工作日志", 128);
+  for (const n of [0, 126]) {
+    history.messages[n].tools = [{ id: "read", name: "Read", status: "completed", output: "回读结果 " + n }];
+  }
+  const a = await launch([history]);
+  await a.press("工具 Read · 完成");
+  await a.waitFor("回读结果 126");
+  await a.keyboard.press("mod+f");
+  await a.type("查找聊天内容", "第 1 条");
+  await a.wait(250);
+  expect(a.layout("text:工作日志 第 1 条")?.clipped).toBe(false);
+  expect(a.shows("回读结果 0")).toBe(false);
+  await a.press("工具 Read · 完成");
+  await a.waitFor("回读结果 0");
+});
+
+test("旧页请求失败保留当前页，重试沿用同一游标", async () => {
+  let calls = 0;
+  const a = await launch(sample, {}, {
+    ["POST " + endpoint + "load"]: r => {
+      const { sessionId, cursor } = JSON.parse(r.body ?? "{}");
+      const messages = sample[0].messages;
+      if (!cursor) return { body: { sessionId, older: "previous", messages: messages.slice(64) } };
+      if (!calls++) return { status: 503, body: { error: "暂时无法读取上一页" } };
+      return { body: { sessionId, messages: messages.slice(0, 64) } };
+    },
+  });
+  await firstRow(a);
+  await a.waitFor("暂时无法读取上一页");
+  expect(a.shows("工作日志 第 65 条")).toBe(true);
+  await a.press("重试本次读取");
+  await a.wait(250);
+  expect(sent(a, "load")).toHaveLength(3);
+  expect(payload(a, "load").cursor).toBe("previous");
+  await firstRow(a);
+  expect(a.layout("text:工作日志 第 1 条")?.clipped).toBe(false);
 });

@@ -65,7 +65,10 @@ unset PERI_SWARM_API_KEY PERI_NSH_MINI_URL
 | `/api/info` | 返回 `cwd`、`version`、`instanceId`、`desktop`、`dotSessionId`、`backend: "mini"` 和 `miniMode`。后者为 `managed`（含复用）或 `external`。 |
 | `/api/list` | 可传 `cursor`，列出当前工作目录分区内的会话。 |
 | `/api/prepare` | 新建可传 `title` 和 `model`，后者为至多 256 字节的提供方模型 ID。省略即用默认模型。恢复会话只传 `sessionId`。 |
-| `/api/load` | 传 `sessionId` 读取完整历史及活动回合。服务逐页请求 Mini，每页最多 500 项。多帧条目触发 `items_scan_limit` 时，在同一游标缩至 100 重试一次，后续沿用较小页。 |
+| `/api/load` | 只传 `sessionId` 读取最新一页及活动回合。用返回的 `older` 或 `newer` 作为下一次的 `cursor`，读取相邻完整回合。消息始终按时间正序返回，没有该方向的游标即到边界。 |
+| `/api/search` | 传 `sessionId`、`query` 和从零开始的 `index`。按消息统计，不区分大小写。返回目标页、命中总数 `total`、实际序号 `index`、页内行号 `focus`。无结果时消息为空且 `focus = -1`。若仅工具预览外有匹配，会附上最多 180 个字符的 `excerpt`。 |
+| `/api/contains` | 传 `sessionId` 和 `query`，返回 `sessionId` 和布尔值 `matched`，用于跨会话查找。 |
+| `/api/export` | 传 `sessionId`，按需返回完整的消息投影，保留工具预览的长度上限。 |
 | `/api/dot` | 获取当前分区的 dot 会话。首次打开时创建，已有会话失效时重新创建并标记 `recovered`。 |
 | `/api/tools` | 传 `sessionId` 读取该会话的工具信息。 |
 | `/api/send` | 传 `turnId`、`sessionId` 和非空 `text`，返回 NDJSON。消息上限为 UTF-8 1 MiB。 |
@@ -74,6 +77,10 @@ unset PERI_SWARM_API_KEY PERI_NSH_MINI_URL
 | `/api/permission` | 传 `turnId`、`requestId` 和 `optionId`（`approve` 或 `deny`）。 |
 | `/api/answer` | 传 `turnId`、`requestId` 和 `action`。选择 `accept` 时带上按问题 ID 组织的 `content`，值为字符串或字符串数组。选择 `decline`、`cancel` 时省略 `content`。 |
 | `/api/desktop` | 打开启动时指定的程序，不接受命令、路径或额外参数。 |
+
+每次读取均核对工作台归属。历史游标绑定当前服务实例、会话和方向，重启后请重新打开会话。常规页以 64 个上游条目为目标，多读一个条目判断边界。跨页的单个超长回合会读完再返回。多帧条目触发 `items_scan_limit` 时，在同一位置缩小上游页重试一次。
+
+搜索词去除首尾空白后须非空，原文长度不超过 4096。首次搜索在 Node 服务内读取官方条目和回合，索引消息正文、思考摘要、计划和工具内容。仅缓存可核对版本的空闲会话，每次命中前重查会话状态及版本。每个服务最多保留四份索引，总估算预算 16 MiB，60 秒过期。超额查询改为分批扫描，保留命中附近的回合，不缓存残缺索引。连接中断时取消上游请求。
 
 `turnId` 使用 1 至 128 个 ASCII 字母、数字、下划线或连字符。单个工作台同时只读取一个前台回合，期间仍可查看会话列表、其他会话的历史和工具，也可提交审批、回答或取消。流按换行分帧，处理 `done` 或 `error` 后结束。网络中断只会停止本地读取，重新载入会话后可通过 `resume` 追赶。
 

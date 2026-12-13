@@ -1,6 +1,6 @@
 import { Scroll, Text, View, signal, windowSize } from "nsh";
 import { dateLabel } from "../domain";
-import { adding, chats, phone, project, show, sourceId, sources, tab, draft, edit } from "../store";
+import { adding, chats, current, phone, project, show, sourceId, sources, tab, draft, edit } from "../store";
 import { openThread } from "../history";
 import { accent, Brand, Btn, Empty, Icon, gray, hover, ink, line, maxWidth, muted, row, tint, type Glyph } from "./controls";
 import { Composer } from "./Composer";
@@ -100,10 +100,13 @@ function Recent() {
   );
 }
 function ProjectBody() {
+  // The same editor fills the project page and anchors the bottom of a chat.
+  // Keep its input, commands and keyboard bindings mounted exactly once.
   const populated = () => !!(chats().length || sources().length);
   return (
-    <View style={{ flex: 1 }}>
-      <View style={{ ...row, gap: 9, paddingHorizontal: phone() ? 15 : 26, height: 62 }}>
+    <View style={{ flexGrow: current() ? 0 : 1, flexShrink: current() ? 0 : 1 }}>
+      <View accessibilityElementsHidden={!!current()}
+        style={{ ...row, display: current() ? "none" : "flex", gap: 9, paddingHorizontal: phone() ? 15 : 26, height: 62 }}>
         <Icon name="folder" color={ink} size={21} />
         <Text style={{ fontSize: 16, fontWeight: 600, color: ink, numberOfLines: 1, flex: 1 }}>
           {project()?.title}
@@ -111,24 +114,31 @@ function ProjectBody() {
         <Btn name="管理项目来源" icon="files" label={phone() ? undefined : "来源"} color={gray} size={17} click={() => show("manage")} />
         <Btn name="项目选项" icon="ellipsis" color={gray} size={20} click={() => show("options")} />
       </View>
-      <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: phone() ? 14 : 34, paddingBottom: 42 }}>
+      <Scroll style={{ flexGrow: current() ? 0 : 1, flexShrink: current() ? 0 : 1 }}
+        contentStyle={{ paddingHorizontal: current() ? (phone() ? 12 : 22) : (phone() ? 14 : 34),
+          paddingBottom: current() ? (phone() ? 14 : 24) : 42 }}>
         <View style={{ ...maxWidth,
-          paddingTop: Math.max(12, (windowSize().height - (populated() ? 560 : 434)) * (phone() ? 0.18 : 0.38)) }}>
-          <View style={{ alignItems: "center", gap: 16, marginBottom: phone() ? 22 : 30 }}>
+          paddingTop: current() ? 8 : Math.max(12, (windowSize().height - (populated() ? 560 : 434)) * (phone() ? 0.18 : 0.38)) }}>
+          <View accessibilityElementsHidden={!!current()}
+            style={{ display: current() ? "none" : "flex", flexDirection: "column",
+              alignItems: "center", gap: 16, marginBottom: phone() ? 22 : 30 }}>
             <Text style={{ color: ink, fontSize: phone() ? 24 : 30, fontWeight: 550, textAlign: "center" }}>
               今天想一起完成什么？
             </Text>
           </View>
-          <Composer home />
-          <StartPrompts />
-          <If when={populated() || tab() === "sources"} else={
-            <View style={{ ...row, marginTop: 38, gap: 8, justifyContent: "center" }}>
-              <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: accent }} />
-              <Text style={{ color: muted, fontSize: 13 }}>会话使用独立工作目录，只发送你选中的资料。</Text>
-            </View>
-          }>
-            <Recent />
-          </If>
+          <Composer home={!current()} />
+          <View accessibilityElementsHidden={!!current()}
+            style={{ display: current() ? "none" : "flex", flexDirection: "column" }}>
+            <StartPrompts />
+            <If when={populated() || tab() === "sources"} else={
+              <View style={{ ...row, marginTop: 38, gap: 8, justifyContent: "center" }}>
+                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: accent }} />
+                <Text style={{ color: muted, fontSize: 13 }}>会话使用独立工作目录，只发送你选中的资料。</Text>
+              </View>
+            }>
+              <Recent />
+            </If>
+          </View>
         </View>
       </Scroll>
     </View>
@@ -137,7 +147,7 @@ function ProjectBody() {
 
 export function Project() {
   return (
-    <If when={project()} else={
+    <If when={project() || current()} else={
       <View style={{ flex: 1, justifyContent: "center", alignItems: "center", gap: 16 }}>
         <Brand size={48} />
         <Text style={{ color: ink, fontSize: 25, fontWeight: 600 }}>创建你的第一个项目</Text>

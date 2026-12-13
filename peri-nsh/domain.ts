@@ -65,6 +65,7 @@ export type Draft = { text: string; sources: string[]; model?: string };
 export type SessionLink = { project: string; archived?: boolean; position?: number };
 export type SessionInfo = { sessionId: string; title: string; updatedAt?: string };
 export type ThreadState = {
+  older?: string;
   title?: string;
   messages: Message[];
   model?: string;

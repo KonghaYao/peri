@@ -157,9 +157,12 @@ def check(browser, screens, backend, model):
             button("加入队列").click()
             expect(button("取回待发")).to_be_visible()
             shot("04-stream")
-            button("停止生成").click()
+            # The stream can finish before the separate cancel POST resolves.
+            # Wait for both, regardless of which the browser receives first.
+            with page.expect_response(lambda r: r.url.endswith("/api/cancel")) as cancel:
+                button("停止生成").click()
+            assert cancel.value.status == 200
             expect(button("发送")).to_be_visible()
-            assert ("cancel", 200) in routes
             expect(page.get_by_text("已停止", exact=False).last).to_be_visible()
             expect(button("取回待发")).to_be_visible()
             assert routes.count(("send", 200)) == 3
@@ -169,8 +172,11 @@ def check(browser, screens, backend, model):
             button("发送").click()
             done("发布摘要")
             button("查找当前聊天").click()
-            field("查找聊天内容").fill("核对完成")
+            with page.expect_response(lambda r: r.url.endswith("/api/search")) as search:
+                field("查找聊天内容").fill("核对完成")
+            assert search.value.status == 200 and search.value.json()["total"] == 1
             expect(page.get_by_text("1 / 1", exact=True)).to_be_visible()
+            assert not any(route == "export" for route, _ in routes)
             shot("05-find")
             button("关闭查找").click()
             ok("Sent a follow-up and searched the current conversation")

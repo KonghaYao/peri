@@ -155,6 +155,20 @@ test('bounded, typed JSON is checked before dispatch', async (t) => {
   await status(post('list', {}, { body: chunks, duplex: 'half' }), 413)
   await status(post('prepare', { sessionId: 42 }), 400)
   await status(post('load'), 400)
+  const lookup = { sessionId: 's', query: 'abc', index: 0 }
+  for (const cursor of [null, 123, '', 'x'.repeat(2049)]) {
+    await status(post('load', { sessionId: 's', cursor }), 400)
+  }
+  for (const query of [null, 123, '  ', 'x'.repeat(4097)]) {
+    await status(post('search', { ...lookup, query }), 400)
+    await status(post('contains', { sessionId: 's', query }), 400)
+  }
+  for (const index of [undefined, '1', -1, 0.1, Number.MAX_SAFE_INTEGER + 1]) {
+    await status(post('search', { ...lookup, index }), 400)
+  }
+  await status(post('load', { sessionId: 's', all: true }), 400)
+  await status(post('export', lookup), 400)
+  await status(post('export'), 400)
   await status(post('cancel', []), 400)
   const prompt = { turnId: 'request1', sessionId: 's', text: 'Hello' }
   await status(post('send', { ...prompt, text: '中'.repeat(350_000) }), 413)
@@ -213,6 +227,39 @@ test('typed methods forward only the arguments each action needs', async (t) => 
   assert.deepEqual(await status(post('tools', { sessionId: 'one' }), 200), [{ id: 'one' }])
   await status(post('tools'), 400)
   await status(post('tools', { sessionId: '' }), 400)
+})
+
+test('history routes forward typed page requests and cancel work on disconnect', { timeout: 5000 }, async (t) => {
+  const started = Promise.withResolvers()
+  const stopped = Promise.withResolvers()
+  const { post } = await setup(t, {
+    async load(sessionId, { cursor }) {
+      return { sessionId, older: cursor }
+    },
+    async search(sessionId, { query, index }, signal) {
+      started.resolve({ sessionId, query, index })
+      await once(signal, 'abort')
+      stopped.resolve()
+      signal.throwIfAborted()
+    },
+    async contains(sessionId, { query }) {
+      return { sessionId, matched: query === 'ok' }
+    },
+    async export(sessionId) {
+      return { sessionId, messages: [] }
+    },
+  })
+  const sessionId = 'c'
+  assert.deepEqual(await status(post('load', { sessionId, cursor: 'more' }), 200), { sessionId, older: 'more' })
+  assert.deepEqual(await status(post('contains', { sessionId, query: 'ok' }), 200), { sessionId, matched: true })
+  assert.deepEqual(await status(post('export', { sessionId }), 200), { sessionId, messages: [] })
+  const control = new AbortController()
+  const lookup = { sessionId, query: '回读', index: 4 }
+  const pending = post('search', lookup, { signal: control.signal })
+  assert.deepEqual(await started.promise, lookup)
+  control.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  await stopped.promise
 })
 
 test('a new session accepts only title and model from the caller', async (t) => {
@@ -463,7 +510,8 @@ test('a restart on the same port cannot redirect a stale tab to a new workspace'
   const current = await status(next.post('info', {}, { headers: stale }), 200)
   assert.notEqual(current.instanceId, prior.instanceId)
   assert.notEqual(current.cwd, prior.cwd)
-  for (const path of ['list', 'load', 'send', 'prepare', 'tools', 'resume', 'cancel', 'permission', 'answer', 'desktop']) {
+  for (const path of ['list', 'load', 'search', 'contains', 'export',
+    'send', 'prepare', 'tools', 'resume', 'cancel', 'permission', 'answer', 'desktop']) {
     for (const headers of [stale, client]) {
       const error = await status(next.post(path, {}, { headers }), 409)
       assert.match(error.error, /重新连接/)

@@ -81,9 +81,8 @@ function App() {
                 <Btn name="停止生成" icon="square" size={15} click={stop} />
               </View>
             </If>
-            <If when={current()} else={<Project />}>
-              <ThreadView />
-            </If>
+            <ThreadView />
+            <Project />
           </View>
         </View>
         <If when={compact() && drawer()}>

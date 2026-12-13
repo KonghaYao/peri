@@ -130,29 +130,32 @@ export function createAgentClient({ cwd, baseUrl, apiKey, fetch: request = globa
     return { sessionId: row.id, ...(row.agent?.model && { model: row.agent.model }) }
   }
 
-  async function* pages(id, resource, signal, after, order = 'asc') {
+  async function* pages(id, resource, signal, after, order = 'asc', limit = 500) {
     // Mini caps both resources at 500. Older multi-frame items also have a
     // separate raw-row budget. Reduce the page once at the same cursor.
-    const query = new URLSearchParams({ order, limit: '500' })
-    const seen = new Set()
+    const query = new URLSearchParams({ order, limit: String(limit) })
+    const seen = new Set(after == null ? [] : [String(after)])
     for (;;) {
+      signal?.throwIfAborted()
       if (after != null) query.set('after', String(after))
       let page
       try {
         page = await call(path(id) + '/' + resource + '?' + query, { signal })
       } catch (error) {
-        if (resource !== 'items' || error.code !== 'ITEMS_SCAN_LIMIT' || query.get('limit') !== '500') throw error
-        query.set('limit', '100')
+        if (resource !== 'items' || error.code !== 'ITEMS_SCAN_LIMIT' || query.get('limit') !== String(limit)) throw error
+        query.set('limit', String(Math.min(100, Math.ceil(limit / 2))))
         continue
       }
       if (!Array.isArray(page?.data) || typeof page.has_more !== 'boolean') throw protocolError()
       if (resource === 'items' && page.logicalId !== id) throw protocolError()
       if (resource === 'turns' && page.data.some((turn) => turn.session_id !== id)) throw protocolError()
+      if (page.has_more) {
+        after = page.nextCursor
+        if (after == null || seen.has(String(after))) throw protocolError()
+        seen.add(String(after))
+      }
       yield page
       if (!page.has_more) return
-      after = page.nextCursor
-      if (after == null || seen.has(after)) throw protocolError()
-      seen.add(after)
     }
   }
 

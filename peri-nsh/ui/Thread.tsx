@@ -1,9 +1,10 @@
 import {
-  List, Scroll, Text, View, signal, computed, effect, cleanup, keymap,
-  type ListRef, type InputRef, type ReadonlyListSource,
+  List, Scroll, Text, View, cleanup, keymap,
+  type InputRef,
 } from "nsh";
 import { Input } from "nsh/base";
 import type { Message } from "../domain";
+import { historyWindow } from "./historyWindow";
 import {
   activeThread, current, dotActive, draft, drawer, edit, navigate, panel,
   phone, project, thread, show,
@@ -12,76 +13,27 @@ import { ask, recover } from "../turn";
 import { loadHistory } from "../history";
 import { dotTemplates } from "../dot";
 import { Btn, Chip, Icon, accent, danger, gray, ink, line, maxWidth, muted, paper, row } from "./controls";
-import { Composer, focusDraft } from "./Composer";
+import { focusDraft } from "./Composer";
 import { ChatMessage, LiveReply } from "./ChatMessage";
 
 let closeSearch: (() => boolean) | undefined;
 export const dismissThreadSearch = () => closeSearch?.() ?? false;
 
-function matches(m: Message, query: string) {
-  const contains = (text?: string) => !!text?.toLowerCase().includes(query);
-  return contains(m.text) || m.files?.some(contains) ||
-    m.plan?.some((step) => contains(step.content)) ||
-    m.tools?.some((tool) => contains(tool.name) || contains(tool.title) || contains(tool.output) ||
-      tool.todos?.some((step) => contains(step.content)) || tool.changes?.some((file) => contains(file.path)));
-}
-
-// A history refresh replaces the snapshot. During a turn, only append
-// operations are allowed, so measuring an addition never needs a linear diff.
-function transcript(rows: Message[]): ReadonlyListSource<Message> {
-  return {
-    length: rows.length,
-    at: (i) => rows[i],
-    spliceFrom(previous) {
-      const n = previous.length;
-      if (n && n < rows.length && previous.at(0) === rows[0] && previous.at(n - 1) === rows[n - 1]) {
-        return [n, 0, rows.length - n];
-      }
-    },
-  };
-}
+const blank: Message = { role: "assistant", text: "" };
 
 function Conversation() {
-  // Draft edits rebuild the thread metadata but leave the transcript intact.
-  const empty: Message[] = [];
-  const messages = computed(() => thread()?.messages ?? empty);
-  const source = computed(() => transcript(messages()));
-  const following = signal(true);
+  const view = historyWindow();
+  const { messages, following, searching, query, total, hit, marked, move, pending } = view;
   const isActive = () => !!current() && activeThread() === current();
-  let list: ListRef | undefined;
-  let head = messages()[0], wasActive = false;
-
-  function bottom() {
-    list?.scrollToEnd({ animated: false });
-  }
-
-  const searching = signal(false);
-  const query = signal("");
-  const hit = signal(0);
-  const hits = computed(() => {
-    const term = query().trim().toLowerCase();
-    if (!term) return [];
-    const results: number[] = [];
-    messages().forEach((message, i) => { if (matches(message, term)) results.push(i); });
-    return results;
-  });
   let findField: InputRef | undefined;
-  function locate(n: number) {
-    const total = hits().length;
-    if (!total) return;
-    hit.set((n + total) % total);
-    const index = hits()[hit()];
-    following.set(false);
-    list?.scrollToIndex({ index, viewOffset: 12, animated: false });
-  }
   function find() {
-    if (panel() || drawer() || ask()) return;
+    if (!current() || panel() || drawer() || ask()) return;
     searching.set(true);
     findField?.focus();
   }
   function dismiss() {
     if (!searching()) return false;
-    query.set("");
+    view.change("");
     searching.set(false);
     focusDraft();
     return true;
@@ -89,18 +41,6 @@ function Conversation() {
   closeSearch = dismiss;
   cleanup(() => { if (closeSearch === dismiss) closeSearch = undefined; });
   keymap.bind("mod+f", find, { when: "always" });
-  effect(() => {
-    // History replacement and sending a new prompt resume following. The
-    // completion of an existing turn leaves a reader who scrolled up alone.
-    const next = messages()[0], active = isActive();
-    const starting = active && !wasActive;
-    wasActive = active;
-    if (next === head && !starting) return;
-    if (next !== head) query.set("");
-    head = next;
-    following.set(true);
-    if (starting) bottom();
-  });
   function retry(index: number) {
     const previous = messages()[index - 1];
     recover(messages()[index].retry ?? {
@@ -134,14 +74,21 @@ function Conversation() {
           <Icon name="search" color={muted} size={16} />
           <Input accessibilityLabel="查找聊天内容" placeholder="查找消息和工具输出" value={query()}
             ref={(ref) => { findField = ref; }} autoFocus style={{ flex: 1, fontSize: 14, color: ink, padding: 4 }}
-            onChange={(e) => { query.set(e.value); locate(0); }}
-            onSubmit={() => locate(hit() + 1)} submitBehavior="submit" />
+            onChange={(e) => view.change(e.value)}
+            onSubmit={() => move(1)} submitBehavior="submit" />
           <Text style={{ color: muted, fontSize: 12 }}>
-            {query().trim() ? hits().length ? (hit() + 1) + " / " + hits().length : "无结果" : ""}
+            {pending() === "search" ? "查找中…" : query().trim() && !view.error() ? total() ? (hit() + 1) + " / " + total() : "无结果" : ""}
           </Text>
-          <Btn name="上一个结果" icon="chevron-up" size={16} width={28} disabled={!hits().length} click={() => locate(hit() - 1)} />
-          <Btn name="下一个结果" icon="chevron-down" size={16} width={28} disabled={!hits().length} click={() => locate(hit() + 1)} />
+          <Btn name="上一个结果" icon="chevron-up" size={16} width={28} disabled={!total()} click={() => move(-1)} />
+          <Btn name="下一个结果" icon="chevron-down" size={16} width={28} disabled={!total()} click={() => move(1)} />
           <Btn name="关闭查找" icon="x" size={16} click={dismiss} />
+        </View>
+      </If>
+      <If when={searching() && view.excerpt()}>
+        <View style={{ ...maxWidth, paddingTop: 8 }}>
+          <Text style={{ width: "88%", color: gray, fontSize: 14, lineHeight: 21, userSelect: "text" }}>
+            {"工具预览外的匹配 · " + view.excerpt()}
+          </Text>
         </View>
       </If>
       <If when={thread()?.loading}>
@@ -156,31 +103,45 @@ function Conversation() {
           }} />
         </View>
       </If>
-      {/* Reopening cached history must start at the measured end of the new snapshot. */}
-      <Each of={[messages()[0]]} key={(head) => head}>
-        {() => (
-          <List testID="conversation" each={source()} ref={(ref) => { list = ref; }}
-            style={{ flex: 1 }} contentStyle={{ paddingTop: 20, paddingBottom: 14, gap: 20 }}
-            estimatedItemSize={124} initialScrollAtEnd
-            maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 72 }}
-            onScroll={(e) => following.set(e.contentSize.height - e.offset.y - e.size.height < 72)}
-            footer={() => (
-              <If when={isActive()}><View style={maxWidth}><LiveReply /></View></If>
-            )}>
-            {(item, index) => (
-              <View style={{ ...maxWidth, backgroundColor: hits()[hit()] === index() ? "#FFF4CC" : paper, borderRadius: 10 }}>
-                <ChatMessage message={item}
-                  retry={index() === messages().length - 1 ? () => retry(index()) : undefined} />
-              </View>
-            )}
-          </List>
+      <If when={view.error()}>
+        <View style={{ ...row, ...maxWidth, gap: 10 }}>
+          <Text style={{ color: danger, fontSize: 14, flex: 1 }}>{view.error()}</Text>
+          <Btn name="重试本次读取" label="重试" icon="refresh-cw" click={view.retry} />
+        </View>
+      </If>
+      <List testID="conversation" each={messages()} ref={view.attach}
+        style={{ flex: 1 }} contentStyle={{ paddingTop: 20, paddingBottom: 14, gap: 20 }}
+        estimatedItemSize={124} initialScrollAtEnd
+        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 72 }}
+        onScroll={(e) => view.scroll(e.offset.y, e.size.height, e.contentSize.height)}
+        header={() => (
+          <If when={view.older()}>
+            <View style={{ alignItems: "center" }}>
+              <Btn name="加载较早消息" label={pending() === "older" ? "读取中…" : "加载较早消息"}
+                icon="chevron-up" disabled={!!pending()} click={() => view.more("older")} />
+            </View>
+          </If>
         )}
-      </Each>
-      <If when={!following()}>
-        <Btn icon="arrow-down" name="回到底部" size={17} color={accent} click={() => {
-          following.set(true);
-          bottom();
-        }} style={{
+        footer={() => (
+          <View>
+            <If when={view.newer()}>
+              <View style={{ alignItems: "center" }}>
+                <Btn name="加载较新消息" label={pending() === "newer" ? "读取中…" : "加载较新消息"}
+                  icon="chevron-down" disabled={!!pending()} click={() => view.more("newer")} />
+              </View>
+            </If>
+            <If when={view.live() && isActive()}><View style={maxWidth}><LiveReply /></View></If>
+          </View>
+        )}>
+        {(item, index) => (
+          <View style={{ ...maxWidth, backgroundColor: marked() === item() ? "#FFF4CC" : paper, borderRadius: 10 }}>
+            <ChatMessage message={() => messages().length ? item() : blank}
+              retry={view.live() && index() === messages().length - 1 ? () => retry(index()) : undefined} />
+          </View>
+        )}
+      </List>
+      <If when={current() && (!following() || !view.live())}>
+        <Btn icon="arrow-down" name="回到底部" size={17} color={accent} click={view.bottom} style={{
           position: "absolute", bottom: 8, alignSelf: "center", borderRadius: 18,
           borderWidth: 1, borderColor: line, backgroundColor: paper, boxShadow: "0px 3px 8px #00000010",
         }} />
@@ -191,10 +152,12 @@ function Conversation() {
 
 export function ThreadView() {
   return (
-    <View style={{ flex: 1, paddingHorizontal: phone() ? 12 : 22, paddingBottom: phone() ? 14 : 24 }}>
-      <Each of={[current()]} key={(id) => id}>{() => <Conversation />}</Each>
-      <View style={{ ...maxWidth, paddingTop: 8 }}>
-        <If when={dotActive()}>
+    <View accessibilityElementsHidden={!current()}
+      style={{ display: current() ? "flex" : "none", flexDirection: "column", flex: 1, paddingHorizontal: phone() ? 12 : 22 }}>
+      {/* One recycler per workspace. Hidden cells receive empty text on exit. */}
+      <Conversation />
+      <If when={dotActive()}>
+        <View style={{ ...maxWidth, paddingTop: 8 }}>
           <View style={{ ...row, gap: 6, paddingBottom: 8 }}>
             <Text style={{ fontSize: 12, color: muted }}>dot 模板</Text>
             <Scroll horizontal scrollbar={false} style={{ flex: 1 }} contentStyle={{ ...row, gap: 6 }}>
@@ -208,9 +171,8 @@ export function ThreadView() {
               </Each>
             </Scroll>
           </View>
-        </If>
-        <Composer />
-      </View>
+        </View>
+      </If>
     </View>
   );
 }

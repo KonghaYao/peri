@@ -84,7 +84,13 @@ test("当前聊天查找可定位尚未挂载的早期历史", async () => {
   }));
   const a = await openWeb({
     network: network({
-      ["POST " + endpoint + "load"]: { body: { sessionId: "example-5", status: "idle", messages } },
+      ["POST " + endpoint + "load"]: { body: {
+        sessionId: "example-5", status: "idle", messages: messages.slice(-40), older: "before-61",
+      } },
+      ["POST " + endpoint + "search"]: { body: {
+        sessionId: "example-5", status: "idle", messages: messages.slice(0, 40), newer: "after-40",
+        index: 0, total: 1, focus: 24,
+      } },
     }),
   });
   await a.press("打开 架构审查报告");
@@ -92,7 +98,8 @@ test("当前聊天查找可定位尚未挂载的早期历史", async () => {
   expect(a.shows("text:构建任务 25")).toBe(false);
   await a.keyboard.press("mod+f");
   await a.type("查找聊天内容", "任务 25");
-  await a.wait(100);
+  await a.wait(250);
+  expect(payload(a, "search")).toEqual({ sessionId: "example-5", query: "任务 25", index: 0 });
   expect(a.layout("text:构建任务 25")?.clipped).toBe(false);
   await a.keyboard.press("escape");
   expect(a.shows("查找聊天内容")).toBe(false);

@@ -41,7 +41,7 @@ test("未归属和失效归属的 Peri 会话不出现在列表与选择器", as
 
   await a.press("搜索聊天");
   await a.type("搜索内容", "孤立");
-  expect(a.shows("没有找到匹配项")).toBe(true);
+  await a.waitFor("没有找到匹配项");
   expect(a.shows("孤立会话")).toBe(false);
   await a.keyboard.press("escape");
 
