@@ -420,7 +420,7 @@ fn plans_do_not_touch_execution_state() {
         .read()
         .clone();
     assert!(
-        crate::kit::acp_events::has_active_async_agent(),
+        crate::kit::acp_events::has_active_agent_or_workflow(),
         "夹具必须先有一条活动执行，断言才有证明力"
     );
 
@@ -444,7 +444,7 @@ fn plans_do_not_touch_execution_state() {
     );
 
     assert!(
-        crate::kit::acp_events::has_active_async_agent(),
+        crate::kit::acp_events::has_active_agent_or_workflow(),
         "计划不得改变忙闲判断"
     );
     assert_eq!(
