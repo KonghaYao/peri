@@ -107,9 +107,15 @@ paths:
       tags:
         - Chat
       summary: Chat Completion List
-      description: |
+      description: |-
         List stored Chat Completions. Only Chat Completions that have been stored
         with the `store` parameter set to `true` will be returned.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::http::build_router (openai_compat registers /v1/chat/completions for POST only; mod.rs:400-401)
+          - peri-swarm::http::error::method_not_allowed (method_not_allowed_fallback for the matched path; mod.rs:403; error.rs:84)
+            - (missing) GET /v1/chat/completions handler
+              - GET /chat/completions
       parameters:
         - name: model
           in: query
@@ -241,7 +247,7 @@ paths:
       tags:
         - Chat
       summary: Chat Completion Create
-      description: |
+      description: |-
         **Starting a new project?** We recommend trying [Responses](https://developers.openai.com/api/reference/resources/responses)
         to take advantage of the latest OpenAI platform features. Compare
         [Chat Completions with Responses](https://developers.openai.com/api/docs/guides/migrate-to-responses?api-mode=responses).
@@ -260,6 +266,17 @@ paths:
 
         Returns a chat completion object, or a streamed sequence of chat completion
         chunk objects if the request is streamed.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PERI_SWARM_SETTINGS_PATH file or PERI_SWARM_SETTINGS_JSON settings document (config.rs:17,50)
+          - peri-config::app::Profiles (typed config.profiles slots; app.rs:120-138)
+            - peri-swarm::config::profile_slots::parse_settings_profiles (profile_slots.rs:35)
+              - peri-swarm::http::openai::OpenAiPassthrough::from_settings_document (openai.rs:133)
+                - peri-swarm::http::openai::OpenAiPassthrough::rewrite_request (model alias to gateway route; openai.rs:308)
+                  - reqwest POST gateway_url (provider baseUrl + /chat/completions; openai.rs:376-381)
+                    - peri-swarm::http::openai::forward_response (2xx stream, non-2xx normalized; openai.rs:395)
+                      - peri-swarm::http::openai::chat_completions (openai.rs:358)
+                        - POST /chat/completions
       requestBody:
         required: true
         content:
@@ -1159,9 +1176,15 @@ paths:
       tags:
         - Chat
       summary: Chat Completion Get
-      description: |
+      description: |-
         Get a stored chat completion. Only Chat Completions that have been created
         with the `store` parameter set to `true` will be returned.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::http::build_router (no route for /v1/chat/completions/{completion_id}; mod.rs:400-412)
+          - peri-swarm::http::error::unknown_route (unmatched-path fallback; mod.rs:412; error.rs:76)
+            - (missing) GET /v1/chat/completions/{completion_id} handler
+              - GET /chat/completions/{completion_id}
       parameters:
         - in: path
           name: completion_id
@@ -1254,10 +1277,16 @@ paths:
       tags:
         - Chat
       summary: Chat Completion Update
-      description: |
+      description: |-
         Modify a stored chat completion. Only Chat Completions that have been
         created with the `store` parameter set to `true` can be modified. Currently,
         the only supported modification is to update the `metadata` field.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::http::build_router (no route for /v1/chat/completions/{completion_id}; mod.rs:400-412)
+          - peri-swarm::http::error::unknown_route (unmatched-path fallback; mod.rs:412; error.rs:76)
+            - (missing) POST /v1/chat/completions/{completion_id} handler
+              - POST /chat/completions/{completion_id}
       parameters:
         - in: path
           name: completion_id
@@ -1370,9 +1399,15 @@ paths:
       tags:
         - Chat
       summary: Chat Completion Delete
-      description: |
+      description: |-
         Delete a stored chat completion. Only Chat Completions that have been
         created with the `store` parameter set to `true` can be deleted.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::http::build_router (no route for /v1/chat/completions/{completion_id}; mod.rs:400-412)
+          - peri-swarm::http::error::unknown_route (unmatched-path fallback; mod.rs:412; error.rs:76)
+            - (missing) DELETE /v1/chat/completions/{completion_id} handler
+              - DELETE /chat/completions/{completion_id}
       parameters:
         - in: path
           name: completion_id
@@ -1434,10 +1469,16 @@ paths:
       tags:
         - Chat
       summary: Chat Completion Message List
-      description: |
+      description: |-
         Get the messages in a stored chat completion. Only Chat Completions that
         have been created with the `store` parameter set to `true` will be
         returned.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::http::build_router (no route for /v1/chat/completions/{completion_id}/messages; mod.rs:400-412)
+          - peri-swarm::http::error::unknown_route (unmatched-path fallback; mod.rs:412; error.rs:76)
+            - (missing) GET /v1/chat/completions/{completion_id}/messages handler
+              - GET /chat/completions/{completion_id}/messages
       parameters:
         - in: path
           name: completion_id
@@ -1539,7 +1580,17 @@ paths:
       tags:
         - Models
       summary: Model List
-      description: Lists the currently available models, and provides basic information about each one such as the owner and availability.
+      description: |-
+        Lists the currently available models, and provides basic information about each one such as the owner and availability.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PERI_SWARM_SETTINGS_PATH file or PERI_SWARM_SETTINGS_JSON settings document (config.rs:17,50)
+          - peri-config::app::Profiles (typed config.profiles slots; app.rs:120-138)
+            - peri-swarm::config::profile_slots::parse_settings_profiles (profile_slots.rs:35)
+              - peri-swarm::http::openai::OpenAiPassthrough::from_settings_document (openai.rs:133)
+                - peri-swarm::http::openai::OpenAiPassthrough::aliases (configured alias list; openai.rs:297)
+                  - peri-swarm::http::openai::list_models (openai.rs:338)
+                    - GET /models
       responses:
         "200":
           description: OK
@@ -1629,7 +1680,14 @@ paths:
       tags:
         - Models
       summary: Model Get
-      description: Retrieves a model instance, providing basic information about the model such as the owner and permissioning.
+      description: |-
+        Retrieves a model instance, providing basic information about the model such as the owner and permissioning.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::http::build_router (only GET /v1/models is registered; mod.rs:402)
+          - peri-swarm::http::error::unknown_route (unmatched-path fallback; mod.rs:412; error.rs:76)
+            - (missing) GET /v1/models/{model} handler
+              - GET /models/{model}
       parameters:
         - in: path
           name: model
@@ -1725,7 +1783,14 @@ paths:
       tags:
         - Models
       summary: Model Delete
-      description: Delete a fine-tuned model. You must have the Owner role in your organization to delete a model.
+      description: |-
+        Delete a fine-tuned model. You must have the Owner role in your organization to delete a model.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::http::build_router (only GET /v1/models is registered; mod.rs:402)
+          - peri-swarm::http::error::unknown_route (unmatched-path fallback; mod.rs:412; error.rs:76)
+            - (missing) DELETE /v1/models/{model} handler
+              - DELETE /models/{model}
       parameters:
         - in: path
           name: model
@@ -1804,7 +1869,20 @@ paths:
         notes: target.environment 仅 none/openai_hosted，self_hosted 与非空覆盖字段 422（automation_request.rs:303-342）；target.input 仅 user+input_text（automation_request.rs:371-447）；201 AutomationResource。
       operationId: createAgentAutomation
       summary: Automation Create
-      description: Saves an active automation without invoking it immediately.
+      description: |-
+        Saves an active automation without invoking it immediately.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automations
+          - peri-swarm::store::AutomationStore::create_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::scheduler::cron::initial_next_run_at
+              - peri-swarm::service::automation_agent::resolve_definition/ensure_applicable
+                - peri-swarm::domain::automation::AutomationRow::object
+                  - peri-swarm::service::automations::create_automation
+                    - peri-swarm::http::automation_request::automation_create/automation_environment
+                      - peri-swarm::http::automations::create_automation
+                        - peri-swarm::http::build_router (POST /v1/agents/automations)
+                          - POST /agents/automations
       tags:
         - Agents
       requestBody:
@@ -1876,7 +1954,20 @@ paths:
         notes: ResourcePage 缺 first_id/last_id 且多出 hasMore/nextCursor（domain/page.rs:84-101）；session_id 过滤已实现（automation_request.rs:139-174）。
       operationId: listAgentAutomations
       summary: Automation List
-      description: Lists project-owned automations, optionally filtered by target session.
+      description: |-
+        Lists project-owned automations, optionally filtered by target session.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automations
+          - peri-swarm::store::AutomationStore::list_automations (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::domain::automation::AutomationRow::object
+              - peri-swarm::domain::page::ResourcePage::from_rows/Serialize
+                - peri-swarm::service::automations::list_automations
+                  - peri-swarm::http::automation_request::automations_window
+                    - peri-swarm::http::Registry::automations
+                      - peri-swarm::http::automations::list_automations
+                        - peri-swarm::http::build_router (GET /v1/agents/automations)
+                          - GET /agents/automations
       tags:
         - Agents
       parameters:
@@ -2019,7 +2110,18 @@ paths:
         notes: 返回 OfficialAutomation 的 periodic/once 投影，字段与 AutomationResource 必填项一致。
       operationId: getAgentAutomation
       summary: Automation Get
-      description: Retrieves a project-owned automation.
+      description: |-
+        Retrieves a project-owned automation.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automations
+          - peri-swarm::store::AutomationStore::get_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::domain::automation::AutomationRow::object
+              - peri-swarm::service::automations::get_automation/get_row
+                - peri-swarm::http::Registry::automations
+                  - peri-swarm::http::automations::get_automation
+                    - peri-swarm::http::build_router (GET /v1/agents/automations/{automation_id})
+                      - GET /agents/automations/{automation_id}
       tags:
         - Agents
       parameters:
@@ -2093,7 +2195,20 @@ paths:
         notes: 可更新 name/metadata/target/expression/timezone/run_at；target.environment 仍只接受 none/openai_hosted，self_hosted 422（automation_request.rs:303-342）。
       operationId: updateAgentAutomation
       summary: Automation Update
-      description: Updates supplied fields; target and metadata replace the whole field.
+      description: |-
+        Updates supplied fields; target and metadata replace the whole field.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automations
+          - peri-swarm::store::AutomationStore::update_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::scheduler::cron::next_occurrence
+              - peri-swarm::service::automation_agent::resolve_definition/ensure_applicable
+                - peri-swarm::domain::automation::AutomationRow::object
+                  - peri-swarm::service::automations::update_automation
+                    - peri-swarm::http::automation_request::automation_update/automation_environment
+                      - peri-swarm::http::automations::update_automation
+                        - peri-swarm::http::build_router (POST /v1/agents/automations/{automation_id})
+                          - POST /agents/automations/{automation_id}
       tags:
         - Agents
       parameters:
@@ -2173,7 +2288,18 @@ paths:
         notes: 200 DeletedAutomationResource（object=agent.automation.deleted）。
       operationId: deleteAgentAutomation
       summary: Automation Delete
-      description: Deletes the automation and prevents future invocations without deleting its target session.
+      description: |-
+        Deletes the automation and prevents future invocations without deleting its target session.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automations (cascade swarm_automation_invocations)
+          - peri-swarm::store::AutomationStore::delete_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::domain::automation::AutomationDeleted::new
+              - peri-swarm::service::automations::delete_automation
+                - peri-swarm::http::Registry::automations
+                  - peri-swarm::http::automations::delete_automation
+                    - peri-swarm::http::build_router (DELETE /v1/agents/automations/{automation_id})
+                      - DELETE /agents/automations/{automation_id}
       tags:
         - Agents
       parameters:
@@ -2248,7 +2374,18 @@ paths:
         notes: 200 AutomationResource，status=paused。
       operationId: pauseAgentAutomation
       summary: Automation Pause
-      description: Pauses future scheduled delivery without stopping an active session.
+      description: |-
+        Pauses future scheduled delivery without stopping an active session.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automations (PAUSE_AUTOMATION_SQL)
+          - peri-swarm::store::AutomationStore::pause_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::domain::automation::AutomationRow::object
+              - peri-swarm::service::automations::pause_automation
+                - peri-swarm::http::Registry::automations
+                  - peri-swarm::http::automations::pause_automation
+                    - peri-swarm::http::build_router (POST /v1/agents/automations/{automation_id}/pause)
+                      - POST /agents/automations/{automation_id}/pause
       tags:
         - Agents
       parameters:
@@ -2323,7 +2460,20 @@ paths:
         notes: 200 AutomationResource；completed 的 automation 返回 409 automation_state_conflict（service/automations.rs:295-296）。
       operationId: resumeAgentAutomation
       summary: Automation Resume
-      description: Resumes scheduled delivery; one-time automations without a pending invocation require a future run_at.
+      description: |-
+        Resumes scheduled delivery; one-time automations without a pending invocation require a future run_at.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automations (RESUME_AUTOMATION_SQL)
+          - peri-swarm::store::AutomationStore::resume_if_unchanged (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::store::AutomationStore::get_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+              - peri-swarm::scheduler::cron::next_occurrence/resumed_next_run_at
+                - peri-swarm::domain::automation::AutomationRow::object
+                  - peri-swarm::service::automations::resume_automation
+                    - peri-swarm::http::Registry::automations
+                      - peri-swarm::http::automations::resume_automation
+                        - peri-swarm::http::build_router (POST /v1/agents/automations/{automation_id}/resume)
+                          - POST /agents/automations/{automation_id}/resume
       tags:
         - Agents
       parameters:
@@ -2398,7 +2548,19 @@ paths:
         notes: 200 AutomationInvocationResource；source=manual（automations.rs:123-135）。
       operationId: createAgentAutomationInvocation
       summary: Automation Invoke
-      description: Queues a manual delivery without changing the saved schedule.
+      description: |-
+        Queues a manual delivery without changing the saved schedule.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automation_invocations
+          - peri-swarm::store::AutomationStore::create_invocation (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::store::AutomationStore::get_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+              - peri-swarm::domain::automation::InvocationRow::object
+                - peri-swarm::service::automations::create_manual_invocation
+                  - peri-swarm::http::Registry::automations
+                    - peri-swarm::http::automations::trigger_invocation
+                      - peri-swarm::http::build_router (POST /v1/agents/automations/{automation_id}/invocations)
+                        - POST /agents/automations/{automation_id}/invocations
       tags:
         - Agents
       parameters:
@@ -2472,7 +2634,20 @@ paths:
         notes: ResourcePage 缺 first_id/last_id 且多出 hasMore/nextCursor（domain/page.rs:84-101）。
       operationId: listAgentAutomationInvocations
       summary: Automation Invocation List
-      description: Lists delivery records for a project-owned automation.
+      description: |-
+        Lists delivery records for a project-owned automation.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automation_invocations
+          - peri-swarm::store::AutomationStore::list_invocations (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::store::AutomationStore::get_automation (impl peri-swarm::store::postgres::SwarmStateStore)
+              - peri-swarm::domain::automation::InvocationRow::object
+                - peri-swarm::domain::page::ResourcePage::from_rows/Serialize
+                  - peri-swarm::service::automations::list_invocations
+                    - peri-swarm::http::automation_request::invocations_window
+                      - peri-swarm::http::automations::list_invocations
+                        - peri-swarm::http::build_router (GET /v1/agents/automations/{automation_id}/invocations)
+                          - GET /agents/automations/{automation_id}/invocations
       tags:
         - Agents
       parameters:
@@ -2614,7 +2789,18 @@ paths:
         notes: 200 AutomationInvocationResource；source 快照包含完整 automation 对象。
       operationId: getAgentAutomationInvocation
       summary: Automation Invocation Get
-      description: Retrieves a delivery record for a project-owned automation.
+      description: |-
+        Retrieves a delivery record for a project-owned automation.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm state store table swarm_automation_invocations
+          - peri-swarm::store::AutomationStore::get_invocation (impl peri-swarm::store::postgres::SwarmStateStore)
+            - peri-swarm::domain::automation::InvocationRow::object
+              - peri-swarm::service::automations::get_invocation
+                - peri-swarm::http::Registry::automations
+                  - peri-swarm::http::automations::get_invocation
+                    - peri-swarm::http::build_router (GET /v1/agents/automations/{automation_id}/invocations/{invocation_id})
+                      - GET /agents/automations/{automation_id}/invocations/{invocation_id}
       tags:
         - Agents
       parameters:
@@ -2696,7 +2882,18 @@ paths:
         notes: 分页字段与 AgentEnvironmentListResource 一致；type 过滤仅接受 openai_hosted，self_hosted 422（request/environments.rs:169-218）；失败项额外输出 error，官方 schema additionalProperties=false（domain/environment.rs:112-113）。
       operationId: listAgentEnvironments
       summary: Environment List
-      description: Lists OpenAI-hosted environments owned by the authenticated principal. Requires access to the prewarming beta.
+      description: |-
+        Lists OpenAI-hosted environments owned by the authenticated principal. Requires access to the prewarming beta.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_bindings via peri-swarm::store::SwarmStore::swarm_list_bindings
+          - peri-sandbox HTTP GET /v1/sandboxes/{id} via peri-swarm::sandbox::SandboxClient::observe
+            - peri-swarm::domain::environment::EnvironmentPage
+              - peri-swarm::service::environments::list
+                - peri-swarm::service::ProductionSwarmService::list_environments
+                  - peri-swarm::http::request::environments::resolve_environments_window
+                    - peri-swarm::http::handlers::list_environments
+                      - GET /agents/environments
       tags:
         - Agents
       parameters:
@@ -2795,7 +2992,18 @@ paths:
         notes: 仅 environment.type=openai_hosted；self_hosted、template、files/network/env 等非空字段 422（request/environments.rs:50-147）；201 响应在失败态额外输出 error（domain/environment.rs:112）。
       operationId: createAgentEnvironment
       summary: Environment Create
-      description: Creates an OpenAI-hosted environment before creating a session. Requires access to the prewarming beta.
+      description: |-
+        Creates an OpenAI-hosted environment before creating a session. Requires access to the prewarming beta.
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-sandbox HTTP PUT /v1/sandboxes/{id} via peri-swarm::sandbox::SandboxClient::reserve
+          - PostgreSQL swarm_bindings via peri-swarm::store::SwarmStore::swarm_put_binding
+            - peri-swarm::domain::environment::OfficialEnvironment
+              - peri-swarm::service::environments::create
+                - peri-swarm::service::ProductionSwarmService::create_environment
+                  - peri-swarm::http::request::environments::resolve_create_environment
+                    - peri-swarm::http::handlers::create_environment
+                      - POST /agents/environments
       tags:
         - Agents
       parameters:
@@ -2877,7 +3085,17 @@ paths:
         notes: 成功态字段匹配 PublicEnvironmentResource；失败态额外输出 error，官方 schema 不允许（domain/environment.rs:112-113）。
       operationId: retrieveAgentEnvironment
       summary: Environment Get
-      description: Retrieves an execution environment's connection status and safe installed metadata. See [environment lifecycle](https://developers.openai.com/api/docs/guides/agents-api/environments/lifecycle).
+      description: |-
+        Retrieves an execution environment's connection status and safe installed metadata. See [environment lifecycle](https://developers.openai.com/api/docs/guides/agents-api/environments/lifecycle).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_bindings via peri-swarm::store::SwarmStore::swarm_get_binding
+          - peri-sandbox HTTP GET /v1/sandboxes/{id} via peri-swarm::sandbox::SandboxClient::observe
+            - peri-swarm::domain::environment::OfficialEnvironment
+              - peri-swarm::service::environments::get
+                - peri-swarm::service::ProductionSwarmService::get_environment
+                  - peri-swarm::http::handlers::get_environment
+                    - GET /agents/environments/{environment_id}
       tags:
         - Agents
       parameters:
@@ -2953,7 +3171,18 @@ paths:
         notes: EnvironmentFilePage 只输出 data/has_more/next，缺官方必填 object="page"（domain/environment.rs:201-207）；分页与 path/page 参数已支持。
       operationId: listAgentEnvironmentFiles
       summary: Environment File List
-      description: Lists live files on a connected execution environment with optional directory filtering and opaque cursor pagination. See [environment files](https://developers.openai.com/api/docs/guides/agents-api/environments/files).
+      description: |-
+        Lists live files on a connected execution environment with optional directory filtering and opaque cursor pagination. See [environment files](https://developers.openai.com/api/docs/guides/agents-api/environments/files).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_bindings via peri-swarm::store::SwarmStore::swarm_get_binding
+          - peri-sandbox HTTP GET /v1/sandboxes/{id}/files via peri-swarm::sandbox::SandboxClient::list_files
+            - peri-swarm::domain::environment::EnvironmentFilePage
+              - peri-swarm::service::environments::list_files
+                - peri-swarm::service::ProductionSwarmService::list_environment_files
+                  - peri-swarm::http::request::environments::resolve_environment_files_window
+                    - peri-swarm::http::handlers::list_environment_files
+                      - GET /agents/environments/{environment_id}/files
       tags:
         - Agents
       parameters:
@@ -3063,7 +3292,18 @@ paths:
         notes: 仅支持 inline base64；file_id 变体返回 422（request/environments.rs:322-370）；201 EnvironmentFileResource 形状匹配。
       operationId: createAgentEnvironmentFile
       summary: Environment File Create
-      description: Writes inline bytes or a Files API file, replacing an existing regular file at the same path. Uploading wakes a suspended session-owned sandbox that supports restore. Early in that restore, uploads can return success once their files are durably saved. Later uploads wait for the sandbox to connect. Upload between turns and wait for all uploads to succeed before sending input. The next turn waits for all accepted files to be installed. If installation fails after a successful upload, the session fails and its error identifies the file. See [environment files](https://developers.openai.com/api/docs/guides/agents-api/environments/files).
+      description: |-
+        Writes inline bytes or a Files API file, replacing an existing regular file at the same path. Uploading wakes a suspended session-owned sandbox that supports restore. Early in that restore, uploads can return success once their files are durably saved. Later uploads wait for the sandbox to connect. Upload between turns and wait for all uploads to succeed before sending input. The next turn waits for all accepted files to be installed. If installation fails after a successful upload, the session fails and its error identifies the file. See [environment files](https://developers.openai.com/api/docs/guides/agents-api/environments/files).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_bindings via peri-swarm::store::SwarmStore::swarm_get_binding
+          - peri-sandbox HTTP PUT /v1/sandboxes/{id}/file via peri-swarm::sandbox::SandboxClient::write_file
+            - peri-swarm::domain::environment::OfficialEnvironmentFile
+              - peri-swarm::service::environments::create_file
+                - peri-swarm::service::ProductionSwarmService::create_environment_file
+                  - peri-swarm::http::request::environments::resolve_environment_file_create
+                    - peri-swarm::http::handlers::create_environment_file
+                      - POST /agents/environments/{environment_id}/files
       tags:
         - Agents
       parameters:
@@ -3144,7 +3384,18 @@ paths:
         notes: POST /v1/agents/history_stores 会命中泛化 /v1/agents/{agent_id}，被当作 agent_id 返回 404 unknown_agent（mod.rs:297）；没有 history store 实现。
       operationId: createHistoryStore
       summary: History Store Create
-      description: Create a history store.
+      description: |-
+        Create a history store.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (SwarmStateStore PgPool)
+          - peri-swarm::store::postgres::SwarmStateStore::update_agent
+            - peri-swarm::service::agents::update_agent
+              - peri-swarm::http::Registry::agents
+                - peri-swarm::http::agents::update_agent (generic /v1/agents/{agent_id} collision)
+                  - peri-swarm::http::build_router route /v1/agents/{agent_id} (mod.rs:297-300)
+                    - (missing) HistoryStore create handler, domain, and store port; generic saved-agent update returns 404 unknown_agent
+                      - POST /agents/history_stores
       tags:
         - Agents
       requestBody:
@@ -3210,7 +3461,18 @@ paths:
         notes: GET /v1/agents/history_stores 会命中泛化 /v1/agents/{agent_id}，被当作 agent_id 返回 404 unknown_agent（mod.rs:297）；没有 history store 实现。
       operationId: listHistoryStores
       summary: History Store List
-      description: List history stores.
+      description: |-
+        List history stores.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (SwarmStateStore PgPool)
+          - peri-swarm::store::postgres::SwarmStateStore::get_agent
+            - peri-swarm::service::agents::get_agent
+              - peri-swarm::http::Registry::agents
+                - peri-swarm::http::agents::get_agent (generic /v1/agents/{agent_id} collision)
+                  - peri-swarm::http::build_router route /v1/agents/{agent_id} (mod.rs:297-300)
+                    - (missing) HistoryStore list handler, domain, and store port; generic saved-agent lookup returns 404 unknown_agent
+                      - GET /agents/history_stores
       tags:
         - Agents
       parameters:
@@ -3294,7 +3556,14 @@ paths:
         notes: Mini 未注册 history store 子资源路由；无对应 handler。
       operationId: retrieveHistoryStore
       summary: History Store Get
-      description: Retrieve a history store.
+      description: |-
+        Retrieve a history store.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) HistoryStore retrieve handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - GET /agents/history_stores/{store_id}
       tags:
         - Agents
       parameters:
@@ -3362,7 +3631,14 @@ paths:
         notes: Mini 未注册 history store 子资源路由；无对应 handler。
       operationId: updateHistoryStore
       summary: History Store Update
-      description: Update a history store name or metadata.
+      description: |-
+        Update a history store name or metadata.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) HistoryStore update handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - POST /agents/history_stores/{store_id}
       tags:
         - Agents
       parameters:
@@ -3436,7 +3712,14 @@ paths:
         notes: Mini 未注册 history store 子资源路由；无对应 handler。
       operationId: deleteHistoryStore
       summary: History Store Delete
-      description: Delete a history store without deleting its source sessions.
+      description: |-
+        Delete a history store without deleting its source sessions.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) HistoryStore delete handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - DELETE /agents/history_stores/{store_id}
       tags:
         - Agents
       parameters:
@@ -3505,7 +3788,14 @@ paths:
         notes: Mini 未注册 history store 子资源路由；无对应 handler。
       operationId: listHistoryStoreSessions
       summary: History Store Session List
-      description: List sessions enrolled in a history store.
+      description: |-
+        List sessions enrolled in a history store.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) HistoryStore session-list handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - GET /agents/history_stores/{store_id}/sessions
       tags:
         - Agents
       parameters:
@@ -3596,7 +3886,19 @@ paths:
         notes: POST /v1/agents/memory_stores 会命中泛化 /v1/agents/{agent_id}，被当作 agent_id 返回 404 unknown_agent（mod.rs:297）；没有 memory store 实现。
       operationId: createMemoryStore
       summary: Memory Store Create
-      description: Create a memory store.
+      description: |-
+        Create a memory store.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (SwarmStateStore PgPool; LOCK_AGENT_SQL finds no row)
+          - peri-swarm::store::postgres::SwarmStateStore::update_agent
+            - peri-swarm::store::AgentStore::update_agent
+              - peri-swarm::service::agents::update_agent
+                - peri-swarm::http::Registry::agents
+                  - peri-swarm::http::agents::update_agent (generic /v1/agents/{agent_id} collision)
+                    - peri-swarm::http::build_router route /v1/agents/{agent_id} (mod.rs:296-301)
+                      - (missing) MemoryStore create handler, domain, and store port; generic saved-agent update returns 404 unknown_agent
+                        - POST /agents/memory_stores
       tags:
         - Agents
       requestBody:
@@ -3662,7 +3964,19 @@ paths:
         notes: GET /v1/agents/memory_stores 会命中泛化 /v1/agents/{agent_id}，被当作 agent_id 返回 404 unknown_agent（mod.rs:297）；没有 memory store 实现。
       operationId: listMemoryStores
       summary: Memory Store List
-      description: List memory stores.
+      description: |-
+        List memory stores.
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (SwarmStateStore PgPool; SELECT_AGENT_SQL finds no row)
+          - peri-swarm::store::postgres::SwarmStateStore::get_agent
+            - peri-swarm::store::AgentStore::get_agent
+              - peri-swarm::service::agents::get_agent
+                - peri-swarm::http::Registry::agents
+                  - peri-swarm::http::agents::get_agent (generic /v1/agents/{agent_id} collision)
+                    - peri-swarm::http::build_router route /v1/agents/{agent_id} (mod.rs:296-301)
+                      - (missing) MemoryStore list handler, domain, and store port; generic saved-agent lookup returns 404 unknown_agent
+                        - GET /agents/memory_stores
       tags:
         - Agents
       parameters:
@@ -3746,7 +4060,14 @@ paths:
         notes: Mini 未注册 memory store 子资源路由；无对应 handler。
       operationId: retrieveMemoryStore
       summary: Memory Store Get
-      description: Retrieve a memory store.
+      description: |-
+        Retrieve a memory store.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) MemoryStore retrieve handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - GET /agents/memory_stores/{store_id}
       tags:
         - Agents
       parameters:
@@ -3814,7 +4135,14 @@ paths:
         notes: Mini 未注册 memory store 子资源路由；无对应 handler。
       operationId: updateMemoryStore
       summary: Memory Store Update
-      description: Update a memory store.
+      description: |-
+        Update a memory store.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) MemoryStore update handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - POST /agents/memory_stores/{store_id}
       tags:
         - Agents
       parameters:
@@ -3889,7 +4217,14 @@ paths:
         notes: Mini 未注册 memory store 子资源路由；无对应 handler。
       operationId: createMemoryNote
       summary: Memory Note Create
-      description: Create a memory note.
+      description: |-
+        Create a memory note.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) MemoryNote create handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - POST /agents/memory_stores/{store_id}/notes
       tags:
         - Agents
       parameters:
@@ -3963,7 +4298,14 @@ paths:
         notes: Mini 未注册 memory store 子资源路由；无对应 handler。
       operationId: listMemoryNotes
       summary: Memory Note List
-      description: List memory notes.
+      description: |-
+        List memory notes.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) MemoryNote list handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - GET /agents/memory_stores/{store_id}/notes
       tags:
         - Agents
       parameters:
@@ -4053,7 +4395,14 @@ paths:
         notes: Mini 未注册 memory store 子资源路由；无对应 handler。
       operationId: retrieveMemoryNote
       summary: Memory Note Get
-      description: Retrieve a memory note.
+      description: |-
+        Retrieve a memory note.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) MemoryNote retrieve handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - GET /agents/memory_stores/{store_id}/notes/{note_id}
       tags:
         - Agents
       parameters:
@@ -4128,7 +4477,14 @@ paths:
         notes: Mini 未注册 memory store 子资源路由；无对应 handler。
       operationId: updateMemoryNote
       summary: Memory Note Update
-      description: Update a memory note.
+      description: |-
+        Update a memory note.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) MemoryNote update handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - POST /agents/memory_stores/{store_id}/notes/{note_id}
       tags:
         - Agents
       parameters:
@@ -4209,7 +4565,14 @@ paths:
         notes: Mini 未注册 memory store 子资源路由；无对应 handler。
       operationId: deleteMemoryNote
       summary: Memory Note Delete
-      description: Delete a memory note.
+      description: |-
+        Delete a memory note.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) MemoryNote delete handler, domain, and store port
+          - peri-swarm::http::error::unknown_route
+            - peri-swarm::http::build_router fallback (mod.rs:412)
+              - DELETE /agents/memory_stores/{store_id}/notes/{note_id}
       tags:
         - Agents
       parameters:
@@ -4292,7 +4655,20 @@ paths:
         notes: SubagentPage 缺 first_id/last_id 且多出 hasMore/nextCursor（domain/subagent.rs:93-104）；limit 上限 500 高于官方 100（domain/subagent.rs:29）。
       operationId: listAgentSessionSubagents
       summary: Session Subagent List
-      description: Lists subagents in a session, including nested and closed subagents. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+      description: |-
+        Lists subagents in a session, including nested and closed subagents. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-resources::sessions::SessionResourcesImpl::list_session_tree (PostgreSQL session store)
+          - peri-acp-types::session_resources::SessionResources::list_session_tree
+            - peri-swarm::actor::runtime::records_from
+              - peri-swarm::actor::service::AcpSwarmService::subagent_records
+                - peri-swarm::service::subagents::subagent_page
+                  - peri-swarm::actor::service::AcpSwarmService::list_subagents
+                    - peri-swarm::dispatch::local::LocalSessionDirectory::list_subagents
+                      - peri-swarm::service::ProductionSwarmService::list_subagents
+                        - peri-swarm::http::handlers::list_subagents
+                          - GET /agents/sessions/{session_id}/subagents
       tags:
         - Agents
       parameters:
@@ -4429,7 +4805,20 @@ paths:
         notes: 200 SubagentResource；OfficialSubagent 输出全部必填字段，instructions 按未持久化记为 null。
       operationId: retrieveAgentSessionSubagent
       summary: Session Subagent Get
-      description: Retrieves a subagent belonging to this session. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+      description: |-
+        Retrieves a subagent belonging to this session. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-resources::sessions::SessionResourcesImpl::list_session_tree (PostgreSQL session store)
+          - peri-acp-types::session_resources::SessionResources::list_session_tree
+            - peri-swarm::actor::runtime::records_from
+              - peri-swarm::actor::service::AcpSwarmService::subagent_records
+                - peri-swarm::service::subagents::subagent_by_id
+                  - peri-swarm::actor::service::AcpSwarmService::get_subagent
+                    - peri-swarm::dispatch::local::LocalSessionDirectory::get_subagent
+                      - peri-swarm::service::ProductionSwarmService::get_subagent
+                        - peri-swarm::http::handlers::get_subagent
+                          - GET /agents/sessions/{session_id}/subagents/{subagent_id}
       tags:
         - Agents
       parameters:
@@ -4513,7 +4902,18 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.subagents.items）。
       operationId: listAgentSessionSubagentItems
       summary: Session Subagent Item List
-      description: Lists this subagent's own items across all of its turns. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+      description: |-
+        Lists this subagent's own items across all of its turns. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) sessions.subagents.items read implementation
+          - peri-swarm::domain::ErrorCode::UnsupportedContract
+            - peri-swarm::http::handlers::official_resource
+              - peri-swarm::domain::SwarmError::unsupported_resource
+                - peri-swarm::http::handlers::unsupported_resource
+                  - peri-swarm::http::auth::guard
+                    - peri-swarm::http::build_router
+                      - GET /agents/sessions/{session_id}/subagents/{subagent_id}/items
       tags:
         - Agents
       parameters:
@@ -4622,7 +5022,18 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.subagents.turns）。
       operationId: listAgentSessionSubagentTurns
       summary: Session Subagent Turn List
-      description: Lists all turns of this subagent, including turns after a resume. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+      description: |-
+        Lists all turns of this subagent, including turns after a resume. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) sessions.subagents.turns read implementation
+          - peri-swarm::domain::ErrorCode::UnsupportedContract
+            - peri-swarm::http::handlers::official_resource
+              - peri-swarm::domain::SwarmError::unsupported_resource
+                - peri-swarm::http::handlers::unsupported_resource
+                  - peri-swarm::http::auth::guard
+                    - peri-swarm::http::build_router
+                      - GET /agents/sessions/{session_id}/subagents/{subagent_id}/turns
       tags:
         - Agents
       parameters:
@@ -4732,7 +5143,18 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.subagents.turns）。
       operationId: retrieveAgentSessionSubagentTurn
       summary: Session Subagent Turn Get
-      description: Retrieves a turn belonging to this subagent. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+      description: |-
+        Retrieves a turn belonging to this subagent. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) sessions.subagents.turns read implementation
+          - peri-swarm::domain::ErrorCode::UnsupportedContract
+            - peri-swarm::http::handlers::official_resource
+              - peri-swarm::domain::SwarmError::unsupported_resource
+                - peri-swarm::http::handlers::unsupported_resource
+                  - peri-swarm::http::auth::guard
+                    - peri-swarm::http::build_router
+                      - GET /agents/sessions/{session_id}/subagents/{subagent_id}/turns/{turn_id}
       tags:
         - Agents
       parameters:
@@ -4824,7 +5246,18 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.subagents.turns.items）。
       operationId: listAgentSessionSubagentTurnItems
       summary: Session Subagent Turn Item List
-      description: Lists items belonging to one turn of this subagent. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+      description: |-
+        Lists items belonging to one turn of this subagent. See [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) sessions.subagents.turns.items read implementation
+          - peri-swarm::domain::ErrorCode::UnsupportedContract
+            - peri-swarm::http::handlers::official_resource
+              - peri-swarm::domain::SwarmError::unsupported_resource
+                - peri-swarm::http::handlers::unsupported_resource
+                  - peri-swarm::http::auth::guard
+                    - peri-swarm::http::build_router
+                      - GET /agents/sessions/{session_id}/subagents/{subagent_id}/turns/{turn_id}/items
       tags:
         - Agents
       parameters:
@@ -4941,7 +5374,20 @@ paths:
         notes: ResourcePage 只输出 object/data/has_more/hasMore/nextCursor，缺官方必填 first_id/last_id 且多出 hasMore/nextCursor（domain/page.rs:84-101）；limit 上限 20 低于官方 100（domain/page.rs:23）。
       operationId: listAgents
       summary: Agent List
-      description: Lists reusable agents in the current project. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+      description: |-
+        Lists reusable agents in the current project. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (LIST_AGENTS_SQL via sqlx pool)
+          - peri-swarm::store::postgres::SwarmStateStore::list_agents
+            - peri-swarm::store::AgentStore::list_agents
+              - peri-swarm::service::agents::list_agents
+                - peri-swarm::domain::page::ResourcePage::from_rows
+                  - (missing) peri-swarm::domain::page::ResourcePage first_id/last_id fields
+                    - peri-swarm::http::agent_request::resource_window
+                      - peri-swarm::http::agents::list_agents
+                        - peri-swarm::http::build_router (registry_routes)
+                          - GET /agents
       tags:
         - Agents
       parameters:
@@ -5034,7 +5480,19 @@ paths:
         notes: CreateAgentParams 全部字段（含 null 语义）由 agent_request 接收并持久化；201 返回 AgentResource 形状（agents.rs:22-32）。
       operationId: createAgent
       summary: Agent Create
-      description: Creates a reusable agent without storing credentials. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+      description: |-
+        Creates a reusable agent without storing credentials. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (INSERT_AGENT_SQL via sqlx pool)
+          - peri-swarm::store::postgres::SwarmStateStore::create_agent
+            - peri-swarm::store::AgentStore::create_agent
+              - peri-swarm::service::agents::create_agent
+                - peri-swarm::domain::AgentRow::object
+                  - peri-swarm::http::agent_request::agent_create
+                    - peri-swarm::http::agents::create_agent
+                      - peri-swarm::http::build_router (registry_routes)
+                        - POST /agents
       tags:
         - Agents
       requestBody:
@@ -5106,7 +5564,18 @@ paths:
         notes: 按 id 读取并返回 AgentResource；响应没有官方 schema 之外的字段。
       operationId: retrieveAgent
       summary: Agent Get
-      description: Retrieves a reusable agent by ID. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+      description: |-
+        Retrieves a reusable agent by ID. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (SELECT_AGENT_SQL via sqlx pool)
+          - peri-swarm::store::postgres::SwarmStateStore::get_agent
+            - peri-swarm::store::AgentStore::get_agent
+              - peri-swarm::service::agents::get_agent
+                - peri-swarm::domain::AgentRow::object
+                  - peri-swarm::http::agents::get_agent
+                    - peri-swarm::http::build_router (registry_routes)
+                      - GET /agents/{agent_id}
       tags:
         - Agents
       parameters:
@@ -5181,7 +5650,19 @@ paths:
         notes: 官方 POST 更新动词；UpdateAgentParams 全字段支持，200 AgentResource。
       operationId: updateAgent
       summary: Agent Update
-      description: Updates a reusable agent. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+      description: |-
+        Updates a reusable agent. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents table (LOCK_AGENT_SQL and UPDATE_AGENT_SQL in one transaction)
+          - peri-swarm::domain::AgentPatch::apply_to
+            - peri-swarm::store::postgres::SwarmStateStore::update_agent
+              - peri-swarm::store::AgentStore::update_agent
+                - peri-swarm::service::agents::update_agent
+                  - peri-swarm::http::agent_request::agent_update
+                    - peri-swarm::http::agents::update_agent
+                      - peri-swarm::http::build_router (registry_routes)
+                        - POST /agents/{agent_id}
       tags:
         - Agents
       parameters:
@@ -5406,7 +5887,18 @@ paths:
         notes: 200 DeletedAgentResource（object=agent.deleted）。
       operationId: deleteAgent
       summary: Agent Delete
-      description: Deletes a reusable agent. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+      description: |-
+        Deletes a reusable agent. See [agent configuration](https://developers.openai.com/api/docs/guides/agents-api/configuration).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_agents and swarm_automations (DELETE_AGENT_SQL and AGENT_REFERENCES_SQL)
+          - peri-swarm::store::postgres::SwarmStateStore::delete_agent
+            - peri-swarm::store::AgentStore::delete_agent
+              - peri-swarm::service::agents::delete_agent
+                - peri-swarm::domain::AgentDeleted::new
+                  - peri-swarm::http::agents::delete_agent
+                    - peri-swarm::http::build_router (registry_routes)
+                      - DELETE /agents/{agent_id}
       tags:
         - Agents
       parameters:
@@ -5482,7 +5974,17 @@ paths:
         notes: ResourcePage 缺 first_id/last_id 且多出 hasMore/nextCursor（domain/page.rs:84-101）。
       operationId: listAgentEnvironmentTemplates
       summary: Environment Template List
-      description: Lists reusable environment templates without returning confidential values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+      description: |-
+        Lists reusable environment templates without returning confidential values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_environment_templates via peri-swarm::store::TemplateStore::list_templates
+          - peri-swarm::http::Registry::templates via peri-swarm::store::SwarmStore::swarm_templates
+            - peri-swarm::domain::page::ResourcePage::from_rows
+              - peri-swarm::service::templates::list_templates
+                - peri-swarm::http::template_request::templates_window
+                  - peri-swarm::http::templates::list_templates
+                    - GET /agents/environments/templates
       tags:
         - Agents
       parameters:
@@ -5569,7 +6071,18 @@ paths:
         notes: env/setup_commands/files/plugins 非空即 422（template_request.rs:362-367）；desktop 为 None 时省略，官方 EnvironmentTemplateResource 将其列为必填（domain/environment_template.rs:219-220）。
       operationId: createAgentEnvironmentTemplate
       summary: Environment Template Create
-      description: Creates reusable environment configuration without returning confidential setup commands or environment values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+      description: |-
+        Creates reusable environment configuration without returning confidential setup commands or environment values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_environment_templates via peri-swarm::store::TemplateStore::create_template
+          - peri-swarm::http::Registry::templates via peri-swarm::store::SwarmStore::swarm_templates
+            - peri-swarm::domain::environment_template::TemplateRow::object
+              - peri-swarm::service::templates::create_template
+                - peri-swarm::http::template_request::read_object
+                  - peri-swarm::http::template_request::template_create
+                    - peri-swarm::http::templates::create_template
+                      - POST /agents/environments/templates
       tags:
         - Agents
       requestBody:
@@ -5635,7 +6148,16 @@ paths:
         notes: desktop 为 None 时省略，官方 EnvironmentTemplateResource 将其列为必填（domain/environment_template.rs:219-220）。
       operationId: retrieveAgentEnvironmentTemplate
       summary: Environment Template Get
-      description: Retrieves reusable environment configuration without returning confidential values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+      description: |-
+        Retrieves reusable environment configuration without returning confidential values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_environment_templates via peri-swarm::store::TemplateStore::get_template
+          - peri-swarm::http::Registry::templates via peri-swarm::store::SwarmStore::swarm_templates
+            - peri-swarm::domain::environment_template::TemplateRow::object
+              - peri-swarm::service::templates::get_template
+                - peri-swarm::http::templates::get_template
+                  - GET /agents/environments/templates/{environment_template_id}
       tags:
         - Agents
       parameters:
@@ -5704,7 +6226,18 @@ paths:
         notes: env/setup_commands/files/plugins 非空 422（template_request.rs:421-426）；desktop 为 None 时省略官方必填字段（domain/environment_template.rs:219-220）。
       operationId: updateAgentEnvironmentTemplate
       summary: Environment Template Update
-      description: Updates reusable environment configuration without returning confidential values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+      description: |-
+        Updates reusable environment configuration without returning confidential values. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_environment_templates via peri-swarm::store::TemplateStore::update_template
+          - peri-swarm::http::Registry::templates via peri-swarm::store::SwarmStore::swarm_templates
+            - peri-swarm::domain::environment_template::TemplateRow::object
+              - peri-swarm::service::templates::update_template
+                - peri-swarm::http::template_request::read_object
+                  - peri-swarm::http::template_request::template_update
+                    - peri-swarm::http::templates::update_template
+                      - POST /agents/environments/templates/{environment_template_id}
       tags:
         - Agents
       parameters:
@@ -5784,7 +6317,16 @@ paths:
         notes: 200 DeletedEnvironmentTemplateResource（object=agent.environment.template.deleted）。
       operationId: deleteAgentEnvironmentTemplate
       summary: Environment Template Delete
-      description: Deletes reusable environment configuration and all confidential template inputs. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+      description: |-
+        Deletes reusable environment configuration and all confidential template inputs. See [reusing a hosted setup](https://developers.openai.com/api/docs/guides/agents-api/tools#reuse-a-hosted-plugin-setup).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL swarm_environment_templates via peri-swarm::store::TemplateStore::delete_template
+          - peri-swarm::http::Registry::templates via peri-swarm::store::SwarmStore::swarm_templates
+            - peri-swarm::domain::environment_template::EnvironmentTemplateDeleted::new
+              - peri-swarm::service::templates::delete_template
+                - peri-swarm::http::templates::delete_template
+                  - DELETE /agents/environments/templates/{environment_template_id}
       tags:
         - Agents
       parameters:
@@ -5860,7 +6402,18 @@ paths:
         notes: SessionPage 缺 first_id/last_id 且多出 hasMore/nextCursor（domain/session.rs:108-119）；limit 上限 500 高于官方 100（domain/session.rs:79）；data 项为 SessionView，含 logicalId/rootSessionId/cwd 等官方 schema 外字段（domain/session.rs:364-417）。
       operationId: listAgentSessions
       summary: Session List
-      description: Lists managed agent sessions using ID-based pagination and the requested sort order. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+      description: |-
+        Lists managed agent sessions using ID-based pagination and the requested sort order. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore::list_sessions (PostgreSQL swarm_sessions)
+          - peri-swarm::store::SwarmStore::swarm_list_sessions
+            - peri-swarm::service::list_sessions_from_store
+              - peri-swarm::service::ProductionSwarmService::list_sessions
+                - peri-swarm::domain::SessionPage
+                  - peri-swarm::http::request::resolve_sessions_window
+                    - peri-swarm::http::handlers::list_sessions
+                      - GET /agents/sessions
       tags:
         - Agents
       parameters:
@@ -5979,7 +6532,19 @@ paths:
         notes: access_programs 任意值与 spend_control.limit>0 均 422，review!=none 返回 400（request/session.rs:71-115）；environment 仅 none/openai_hosted，非空官方字段 422（request/environments.rs:65-111）；input 仅文本（request.rs:533-563）；stream=true 返回 200 SSE，官方为 201（sse.rs:35-74）；响应多出 created 与 SessionView 扩展字段（domain/session.rs:420-426）。
       operationId: createAgentSession
       summary: Session Create
-      description: Creates a managed agent session, optionally submits initial input, and returns the session or streams its events when stream is true. See [running sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions).
+      description: |-
+        Creates a managed agent session, optionally submits initial input, and returns the session or streams its events when stream is true. See [running sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore::upsert_session or create_hosted_session (PostgreSQL swarm_sessions / swarm_bindings)
+          - peri-swarm::store::SwarmStore::swarm_upsert_session or swarm_create_hosted_session
+            - peri-swarm::actor::service::AcpSwarmService::create_session_command
+              - peri-swarm::dispatch::local::LocalSessionDirectory::create_session
+                - peri-swarm::service::ProductionSwarmService::create_session
+                  - peri-swarm::domain::CreateSessionResponse
+                    - peri-swarm::http::request::resolve_create
+                      - peri-swarm::http::handlers::create_session
+                        - POST /agents/sessions
       tags:
         - Agents
       requestBody:
@@ -6057,7 +6622,20 @@ paths:
         notes: 官方必填字段齐全，但返回 SessionView，额外输出 logicalId/rootSessionId/cwd/state/turn/lastItemSeq/sandbox，官方 SessionResource additionalProperties=false（domain/session.rs:364-417）。
       operationId: retrieveAgentSession
       summary: Session Get
-      description: Retrieves the current state of a managed agent session. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+      description: |-
+        Retrieves the current state of a managed agent session. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore::get_session (PostgreSQL swarm_sessions)
+          - peri-swarm::store::SwarmStore::swarm_get_session
+            - peri-swarm::actor::service::AcpSwarmService::get_session -> view_by_id
+              - peri-swarm::dispatch::local::LocalSessionDirectory::get_session
+                - peri-swarm::sandbox::SandboxClient::observe_detail (sandbox HTTP)
+                  - peri-swarm::service::environments::with_live_sandbox
+                    - peri-swarm::service::ProductionSwarmService::retrieve_session -> get_session
+                      - peri-swarm::domain::SessionView
+                        - peri-swarm::http::handlers::get_session
+                          - GET /agents/sessions/{session_id}
       tags:
         - Agents
       parameters:
@@ -6132,7 +6710,20 @@ paths:
         notes: expires_after 未在 UpdateSessionBody 中，按未知字段 400（request.rs:162-181）；access_programs/agent.instructions/reasoning/service_tier 与 spend_control.limit 返回 422，review!=none 返回 400（request.rs:641-713）；响应为 SessionView 且带官方 schema 外字段（domain/session.rs:364-417）。
       operationId: updateAgentSession
       summary: Session Update
-      description: Updates session tools, vaults, metadata, model, reasoning effort, service tier, or the default prompt cache lifetime. Model settings apply to subsequent turns. Omitted fields are unchanged. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+      description: |-
+        Updates session tools, vaults, metadata, model, reasoning effort, service tier, or the default prompt cache lifetime. Model settings apply to subsequent turns. Omitted fields are unchanged. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore::patch_session (PostgreSQL swarm_sessions)
+          - peri-swarm::store::SwarmStore::swarm_patch_session
+            - peri-swarm::actor::service::AcpSwarmService::update_session -> patch_session_with_vaults
+              - peri-swarm::dispatch::local::LocalSessionDirectory::update_session
+                - peri-swarm::service::ProductionSwarmService::update_session
+                  - peri-swarm::domain::SessionView
+                    - peri-swarm::http::request::parse_update_body
+                      - peri-swarm::http::request::resolve_update
+                        - peri-swarm::http::handlers::update_session
+                          - POST /agents/sessions/{session_id}
       tags:
         - Agents
       parameters:
@@ -6212,7 +6803,18 @@ paths:
         notes: 200 DeletedSessionResource（object=agent.session.deleted）。
       operationId: deleteAgentSession
       summary: Session Delete
-      description: Removes a managed agent session from the public API and returns a deletion confirmation. If backend execution has ended, deletion can cancel a still-open public turn and abandon unpublished outputs. Deletion may stop an active turn. If an active turn prevents deletion, cancel it or wait for it to finish, then retry. Physical cleanup may continue asynchronously. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+      description: |-
+        Removes a managed agent session from the public API and returns a deletion confirmation. If backend execution has ended, deletion can cancel a still-open public turn and abandon unpublished outputs. Deletion may stop an active turn. If an active turn prevents deletion, cancel it or wait for it to finish, then retry. Physical cleanup may continue asynchronously. See [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore::delete_session (PostgreSQL transaction)
+          - peri-swarm::store::SwarmStore::swarm_delete_session
+            - peri-swarm::actor::service::AcpSwarmService::delete_session -> close_generation
+              - peri-swarm::dispatch::local::LocalSessionDirectory::delete_session -> delete_generation
+                - peri-swarm::service::ProductionSwarmService::delete_session
+                  - peri-swarm::domain::SessionDeleted
+                    - peri-swarm::http::handlers::delete_session
+                      - DELETE /agents/sessions/{session_id}
       tags:
         - Agents
       parameters:
@@ -6288,7 +6890,16 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.artifacts）；无 artifact 列表实现。
       operationId: listAgentSessionArtifacts
       summary: Session Artifact List
-      description: Lists immutable artifacts published by completed hosted session turns. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+      description: |-
+        Lists immutable artifacts published by completed hosted session turns. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) session artifact domain/store layer (no SwarmStore artifact method; handler returns unsupported_resource)
+          - peri-swarm::http::handlers::official_resource
+            - peri-swarm::domain::SwarmError::unsupported_resource
+              - peri-swarm::http::handlers::unsupported_resource
+                - peri-swarm::http::build_router
+                  - GET /agents/sessions/{session_id}/artifacts
       tags:
         - Agents
       parameters:
@@ -6400,7 +7011,16 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.artifacts）。
       operationId: retrieveAgentSessionArtifact
       summary: Session Artifact Get
-      description: Retrieves immutable metadata for one durable session artifact. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+      description: |-
+        Retrieves immutable metadata for one durable session artifact. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) session artifact domain/store layer (no SwarmStore artifact method; handler returns unsupported_resource)
+          - peri-swarm::http::handlers::official_resource
+            - peri-swarm::domain::SwarmError::unsupported_resource
+              - peri-swarm::http::handlers::unsupported_resource
+                - peri-swarm::http::build_router
+                  - GET /agents/sessions/{session_id}/artifacts/{artifact_id}
       tags:
         - Agents
       parameters:
@@ -6483,7 +7103,16 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.artifacts）。
       operationId: deleteAgentSessionArtifact
       summary: Session Artifact Delete
-      description: Deletes an immutable session artifact without deleting its live environment file or original Files API object. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+      description: |-
+        Deletes an immutable session artifact without deleting its live environment file or original Files API object. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) session artifact domain/store layer (no SwarmStore artifact method; handler returns unsupported_resource)
+          - peri-swarm::http::handlers::official_resource
+            - peri-swarm::domain::SwarmError::unsupported_resource
+              - peri-swarm::http::handlers::unsupported_resource
+                - peri-swarm::http::build_router
+                  - DELETE /agents/sessions/{session_id}/artifacts/{artifact_id}
       tags:
         - Agents
       parameters:
@@ -6567,7 +7196,16 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.artifacts.content）。
       operationId: retrieveAgentSessionArtifactContent
       summary: Session Artifact Content
-      description: Downloads immutable session artifact bytes after the execution environment expires. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+      description: |-
+        Downloads immutable session artifact bytes after the execution environment expires. See [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) session artifact domain/store layer (no SwarmStore artifact method; handler returns unsupported_resource)
+          - peri-swarm::http::handlers::official_resource
+            - peri-swarm::domain::SwarmError::unsupported_resource
+              - peri-swarm::http::handlers::unsupported_resource
+                - peri-swarm::http::build_router
+                  - GET /agents/sessions/{session_id}/artifacts/{artifact_id}/content
       tags:
         - Agents
       parameters:
@@ -6652,7 +7290,20 @@ paths:
         notes: SSE 形状匹配，但 OfficialEvent 只实现 16/35 种事件（domain/official.rs:447-575）：缺 environment.* 8 种、turn.cancelled、session.expired、budget_reached、subagent.* 3 种、reasoning_summary.* 4 种与 command_execution_output.delta。
       operationId: listAgentSessionEvents
       summary: Session Event List
-      description: Streams live events for an agent session. See [session events](https://developers.openai.com/api/docs/guides/agents-api/sessions/events).
+      description: |-
+        Streams live events for an agent session. See [session events](https://developers.openai.com/api/docs/guides/agents-api/sessions/events).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore (PostgreSQL; swarm_items_after)
+          - peri-swarm::domain::official::OfficialEvent
+            - peri-swarm::service::replay_backlog
+              - peri-swarm::actor::service::subscription::subscribe_backlog
+                - peri-swarm::actor::service::subscription::open_subscription
+                  - peri-swarm::actor::service::AcpSwarmService::subscribe
+                    - peri-swarm::service::ProductionSwarmService::subscribe
+                      - peri-swarm::http::sse::event_response
+                        - peri-swarm::http::handlers::stream_events
+                          - GET /agents/sessions/{session_id}/events
       tags:
         - Agents
       parameters:
@@ -6737,7 +7388,20 @@ paths:
         notes: 官方 events 数组最多 16384 条，Mini 只接受恰好 1 条（request/events.rs:135-141）；仅 message/cancel/mcp_approval/elicitation，computer_use/tool_result 返回 400（request/events.rs:363-370）；202 响应附带 JSON receipt，官方 202 无 content。
       operationId: createAgentSessionEvents
       summary: Session Event Send
-      description: Submits message, cancellation, tool-result, or computer-use approval-response events to a managed agent session. Cancellation can recover a still-open turn whose backend execution has ended by marking it cancelled and abandoning unpublished outputs. Saved results, published files, and existing terminal outcomes are preserved. HTTP 202 confirms acceptance, not durable completion. See [session events](https://developers.openai.com/api/docs/guides/agents-api/sessions/events).
+      description: |-
+        Submits message, cancellation, tool-result, or computer-use approval-response events to a managed agent session. Cancellation can recover a still-open turn whose backend execution has ended by marking it cancelled and abandoning unpublished outputs. Saved results, published files, and existing terminal outcomes are preserved. HTTP 202 confirms acceptance, not durable completion. See [session events](https://developers.openai.com/api/docs/guides/agents-api/sessions/events).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore (PostgreSQL; swarm_put_input, swarm_reserve_turn, swarm_claim_turn)
+          - peri-agent::agent::stages::run_react_loop
+            - peri-agent::session::exec::executor::run_session_loop
+              - peri-acp::host::prompt_handle::PromptHandle::run
+                - peri-swarm::actor::runtime::AcpChild::prompt
+                  - peri-swarm::actor::service::turn_job::TurnJob::execute
+                    - peri-swarm::actor::service::commit::CommitJob::run
+                      - peri-swarm::http::request::resolve_event
+                        - peri-swarm::http::handlers::submit_event
+                          - POST /agents/sessions/{session_id}/events
       tags:
         - Agents
       parameters:
@@ -6822,7 +7486,18 @@ paths:
         notes: ItemPage 缺 first_id/last_id，额外输出 logicalId/items/nextCursor/lastItemSeq/order/hasMore（domain/item.rs:212-238）；默认 limit 200（官方 20）、上限 500（官方 100）（domain/item.rs:184-185）。
       operationId: listAgentSessionItems
       summary: Session Item List
-      description: Lists items produced by the session's root agent, including its interactions with subagents. Each subagent has its own item history. See [inspecting agent output](https://developers.openai.com/api/docs/guides/agents-api/observability).
+      description: |-
+        Lists items produced by the session's root agent, including its interactions with subagents. Each subagent has its own item history. See [inspecting agent output](https://developers.openai.com/api/docs/guides/agents-api/observability).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore (PostgreSQL; swarm_item_page)
+          - peri-swarm::service::official_items::item_page
+            - peri-swarm::domain::item::ItemPage
+              - peri-swarm::actor::service::AcpSwarmService::list_items
+                - peri-swarm::service::ProductionSwarmService::list_items
+                  - peri-swarm::http::request::resolve_items_window
+                    - peri-swarm::http::handlers::list_items
+                      - GET /agents/sessions/{session_id}/items
       tags:
         - Agents
       parameters:
@@ -6923,7 +7598,16 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.traces）；无 trace 列表实现。
       operationId: listAgentSessionTraces
       summary: Session Trace List
-      description: Lists published root-turn traces as OTLP JSON, ordered by turn creation time and ID. Unpublished traces are skipped. Each page returns data available when read; it does not wait for late traces. Pages may contain fewer traces than requested to fit the 16 MiB response limit. When `has_more` is true, pass `last_id` as `after` to continue. If the first trace exceeds 16 MiB before conversion or cannot fit on a page by itself, the API returns a `trace_too_large` error.
+      description: |-
+        Lists published root-turn traces as OTLP JSON, ordered by turn creation time and ID. Unpublished traces are skipped. Each page returns data available when read; it does not wait for late traces. Pages may contain fewer traces than requested to fit the 16 MiB response limit. When `has_more` is true, pass `last_id` as `after` to continue. If the first trace exceeds 16 MiB before conversion or cannot fit on a page by itself, the API returns a `trace_too_large` error.
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) session trace domain/store layer (no SwarmStore trace method; handler returns unsupported_resource)
+          - peri-swarm::http::handlers::official_resource
+            - peri-swarm::domain::SwarmError::unsupported_resource
+              - peri-swarm::http::handlers::unsupported_resource
+                - peri-swarm::http::build_router
+                  - GET /agents/sessions/{session_id}/traces
       tags:
         - Agents
       parameters:
@@ -7025,7 +7709,19 @@ paths:
         notes: TurnPage 缺 first_id/last_id 且多出 hasMore/nextCursor（domain/official.rs:329-340）；limit 上限 500 高于官方 100（domain/official.rs:302）。
       operationId: listAgentSessionTurns
       summary: Session Turn List
-      description: Lists turns by creation time and turn ID. The after cursor is exclusive in the selected order. See [session turns](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage#inspect-session-turns).
+      description: |-
+        Lists turns by creation time and turn ID. The after cursor is exclusive in the selected order. See [session turns](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage#inspect-session-turns).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore::turn_page (PostgreSQL swarm_turns table)
+          - peri-swarm::store::SwarmStore::swarm_turn_page
+            - peri-swarm::store::SwarmTurnRow::to_official
+              - peri-swarm::service::list_turns_from_store
+                - peri-swarm::actor::service::AcpSwarmService::list_turns
+                  - peri-swarm::dispatch::local::LocalSessionDirectory::list_turns
+                    - peri-swarm::service::ProductionSwarmService::list_turns
+                      - peri-swarm::http::handlers::list_turns
+                        - GET /agents/sessions/{session_id}/turns
       tags:
         - Agents
       parameters:
@@ -7127,7 +7823,19 @@ paths:
         notes: 200 TurnResource；OfficialTurn 输出全部必填字段。
       operationId: retrieveAgentSessionTurn
       summary: Session Turn Get
-      description: Retrieves a turn's current status, timestamps, usage, and error. Returns 404 if the turn does not belong to the session. See [session turns](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage#inspect-session-turns).
+      description: |-
+        Retrieves a turn's current status, timestamps, usage, and error. Returns 404 if the turn does not belong to the session. See [session turns](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage#inspect-session-turns).
+
+        Peri dependency chain (low-level -> endpoint):
+        - peri-swarm::store::postgres::SwarmStateStore::get_turn (PostgreSQL swarm_turns table)
+          - peri-swarm::store::SwarmStore::swarm_get_turn
+            - peri-swarm::store::SwarmTurnRow::to_official
+              - peri-swarm::service::get_turn_from_store
+                - peri-swarm::actor::service::AcpSwarmService::get_turn
+                  - peri-swarm::dispatch::local::LocalSessionDirectory::get_turn
+                    - peri-swarm::service::ProductionSwarmService::get_turn
+                      - peri-swarm::http::handlers::get_turn
+                        - GET /agents/sessions/{session_id}/turns/{turn_id}
       tags:
         - Agents
       parameters:
@@ -7211,7 +7919,18 @@ paths:
         notes: 仅注册 unsupported_resource 占位，固定 404 unsupported_contract（handlers.rs:264-292，resource=sessions.turns.items）；无 items 读取实现。
       operationId: listAgentSessionTurnItems
       summary: Session Turn Item List
-      description: Lists items belonging to one root-agent turn, including its interactions with subagents. See [inspecting agent output](https://developers.openai.com/api/docs/guides/agents-api/observability).
+      description: |-
+        Lists items belonging to one root-agent turn, including its interactions with subagents. See [inspecting agent output](https://developers.openai.com/api/docs/guides/agents-api/observability).
+
+        Peri dependency chain (low-level -> endpoint):
+        - (missing) sessions.turns.items read implementation
+          - peri-swarm::domain::ErrorCode::UnsupportedContract
+            - peri-swarm::http::handlers::official_resource
+              - peri-swarm::domain::SwarmError::unsupported_resource
+                - peri-swarm::http::handlers::unsupported_resource
+                  - peri-swarm::http::auth::guard
+                    - peri-swarm::http::build_router
+                      - GET /agents/sessions/{session_id}/turns/{turn_id}/items
       tags:
         - Agents
       parameters:
@@ -7320,7 +8039,19 @@ paths:
         notes: ListPage 输出 object/data/first_id/last_id/has_more；支持 limit/order/after/metadata/status，上限 100（vaults.rs:41-63; vault_request.rs:296-369）。
       operationId: listVaults
       summary: Vault List
-      description: Lists vaults using ID-based pagination. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Lists vaults using ID-based pagination. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vaults
+          - peri-swarm::store::postgres::SwarmStateStore::list_vaults (VaultStore impl; LIST_VAULTS_SQL)
+            - peri-swarm::store::VaultStore::list_vaults port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::list_vaults (window and id checks)
+                  - peri-swarm::http::vault_request::vault_window (query parsing)
+                    - peri-swarm::http::vaults::page (ListPage envelope)
+                      - peri-swarm::http::vaults::list_vaults handler
+                        - GET /vaults
       tags:
         - Vaults
       parameters:
@@ -7437,7 +8168,19 @@ paths:
         notes: CreateVaultParams 的 name/metadata 全支持；201 VaultResource（vaults.rs:71-84）。
       operationId: createVault
       summary: Vault Create
-      description: Creates a vault for the current project. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Creates a vault for the current project. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vaults
+          - peri-swarm::store::postgres::SwarmStateStore::create_vault (quota count and INSERT RETURNING)
+            - peri-swarm::store::VaultStore::create_vault port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::create_vault (key gate and field validation)
+                  - peri-swarm::vaults::validation (issue_id, name, metadata_fields)
+                    - peri-swarm::http::vault_request::vault_create (optional name and metadata)
+                      - peri-swarm::http::vaults::create_vault handler
+                        - POST /vaults
       tags:
         - Vaults
       requestBody:
@@ -7509,7 +8252,18 @@ paths:
         notes: 200 VaultResource（vaults.rs:100-109）。
       operationId: retrieveVault
       summary: Vault Get
-      description: Retrieves a vault by its ID. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Retrieves a vault by its ID. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vaults
+          - peri-swarm::store::postgres::SwarmStateStore::get_vault (VaultStore impl; SELECT_VAULT_SQL)
+            - peri-swarm::store::VaultStore::get_vault port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::get_vault (key gate and id validation)
+                  - peri-swarm::vaults::validation (vault_id)
+                    - peri-swarm::http::vaults::get_vault handler
+                      - GET /vaults/{vault_id}
       tags:
         - Vaults
       parameters:
@@ -7584,7 +8338,18 @@ paths:
         notes: 200 VaultResource；name/metadata 的省略与显式 null 语义匹配（vaults.rs:112-126）。
       operationId: updateVault
       summary: Vault Update
-      description: Updates the name or metadata of an active vault. Omitted fields remain unchanged. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Updates the name or metadata of an active vault. Omitted fields remain unchanged. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vaults
+          - peri-swarm::store::postgres::SwarmStateStore::update_vault (UPDATE RETURNING; empty patch no-op)
+            - peri-swarm::store::VaultStore::update_vault port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::update_vault (name and metadata patch validation)
+                  - peri-swarm::http::vault_request::vault_update (omitted fields retained, null clears)
+                    - peri-swarm::http::vaults::update_vault handler
+                      - POST /vaults/{vault_id}
       tags:
         - Vaults
       parameters:
@@ -7665,7 +8430,18 @@ paths:
         notes: 200 DeletedVaultResource（object=vault.deleted）。
       operationId: deleteVault
       summary: Vault Delete
-      description: Deletes a vault and all its credentials. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Deletes a vault and all its credentials. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: swarm_vaults table with swarm_vault_credentials ON DELETE CASCADE
+          - peri-swarm::store::postgres::SwarmStateStore::delete_vault (DELETE with rows_affected check)
+            - peri-swarm::store::VaultStore::delete_vault port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::delete_vault (key gate and id validation)
+                  - peri-swarm::vaults::validation (vault_id)
+                    - peri-swarm::http::vaults::delete_vault handler
+                      - DELETE /vaults/{vault_id}
       tags:
         - Vaults
       parameters:
@@ -7741,7 +8517,19 @@ paths:
         notes: ListPage 形状与 VaultCredentialListResource 一致；支持 metadata/status 过滤（vaults.rs:163-177; vault_request.rs:296-369）。
       operationId: listVaultCredentials
       summary: Vault Credential List
-      description: Lists a vault's credentials using ID-based pagination without returning secret values. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Lists a vault's credentials using ID-based pagination without returning secret values. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vault_credentials
+          - peri-swarm::store::postgres::SwarmStateStore::list_credentials (lock_vault and LIST_CREDENTIALS_SQL)
+            - peri-swarm::store::VaultStore::list_credentials port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::list_credentials (window and id checks)
+                  - peri-swarm::http::vault_request::credential_window (query parsing)
+                    - peri-swarm::http::vaults::page (ListPage envelope)
+                      - peri-swarm::http::vaults::list_credentials handler
+                        - GET /vaults/{vault_id}/credentials
       tags:
         - Vaults
       parameters:
@@ -7866,7 +8654,20 @@ paths:
         notes: 仅 auth.type=environment_variable；static_bearer/mcp_oauth 返回 422（vault_request.rs:236-245）；201 VaultCredentialResource。
       operationId: createVaultCredential
       summary: Vault Credential Create
-      description: Creates a vault credential. Secret values are write-only and are never returned. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Creates a vault credential. Secret values are write-only and are never returned. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vault_credentials (auth_type CHECK environment_variable)
+          - peri-swarm::store::postgres::SwarmStateStore::create_credential (require_write_key, quota, INSERT sealed columns)
+            - peri-swarm::store::VaultStore::create_credential port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::create_credential (validation, revision 1 descriptor)
+                  - peri-swarm::vaults::crypto::VaultKey::seal_credential (ring AES_256_GCM, key from VaultConfig)
+                    - peri-swarm::http::vault_request::credential_create (auth.type dispatch)
+                      - (missing) static_bearer and mcp_oauth credential auth variants; CredentialAuth only models EnvironmentVariable and expect_implemented_type returns 422
+                        - peri-swarm::http::vaults::create_credential handler
+                          - POST /vaults/{vault_id}/credentials
       tags:
         - Vaults
       parameters:
@@ -7947,7 +8748,18 @@ paths:
         notes: 200 VaultCredentialResource（vaults.rs:180-189）。
       operationId: retrieveVaultCredential
       summary: Vault Credential Get
-      description: Retrieves vault credential metadata without returning secret values. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Retrieves vault credential metadata without returning secret values. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vault_credentials
+          - peri-swarm::store::postgres::SwarmStateStore::get_credential (credential_row and SELECT_CREDENTIAL_SQL)
+            - peri-swarm::store::VaultStore::get_credential port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::get_credential (key gate and id validation)
+                  - peri-swarm::vaults::validation (vault_id, credential_id)
+                    - peri-swarm::http::vaults::get_credential handler
+                      - GET /vaults/{vault_id}/credentials/{credential_id}
       tags:
         - Vaults
       parameters:
@@ -8030,7 +8842,20 @@ paths:
         notes: 仅 environment_variable 可轮换；static_bearer/mcp_oauth 返回 422（vault_request.rs:217-245）；secret_name/networking 不可修改。
       operationId: rotateVaultCredential
       summary: Vault Credential Update
-      description: Updates credential metadata or rotates its write-only secret. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Updates credential metadata or rotates its write-only secret. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vault_credentials
+          - peri-swarm::store::postgres::SwarmStateStore::update_credential (rotate_credential with secret_revision CAS)
+            - peri-swarm::store::VaultStore::update_credential port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::update_credential (descriptor revision increment before sealing)
+                  - peri-swarm::vaults::crypto::VaultKey::seal_credential (ring AES_256_GCM, key from VaultConfig)
+                    - peri-swarm::http::vault_request::credential_update and rotate_auth (metadata or rotation)
+                      - (missing) static_bearer and mcp_oauth rotation variants; rotate_auth accepts only environment_variable and returns 422 for both
+                        - peri-swarm::http::vaults::update_credential handler
+                          - POST /vaults/{vault_id}/credentials/{credential_id}
       tags:
         - Vaults
       parameters:
@@ -8122,7 +8947,18 @@ paths:
         notes: 200 DeletedVaultCredentialResource（object=vault.credential.deleted）。
       operationId: deleteVaultCredential
       summary: Vault Credential Delete
-      description: Deletes a vault credential. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+      description: |-
+        Deletes a vault credential. See [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+
+        Peri dependency chain (low-level -> endpoint):
+        - PostgreSQL Swarm state store: peri-swarm::store::postgres::vault_schema.sql table swarm_vault_credentials
+          - peri-swarm::store::postgres::SwarmStateStore::delete_credential (lock_vault and DELETE)
+            - peri-swarm::store::VaultStore::delete_credential port
+              - peri-swarm::store::SwarmStore::swarm_vaults (returns dyn VaultStore)
+                - peri-swarm::vaults::VaultService::delete_credential (key gate and id validation)
+                  - peri-swarm::vaults::validation (vault_id, credential_id)
+                    - peri-swarm::http::vaults::delete_credential handler
+                      - DELETE /vaults/{vault_id}/credentials/{credential_id}
       tags:
         - Vaults
       parameters:
