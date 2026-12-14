@@ -1,6 +1,6 @@
 # peri-resources 代码索引
 
-更新：2026-11-19
+更新：2026-12-14
 
 > 本地 SQLite 版本见 `sessions/canonical.rs`，远程 PostgreSQL 契约见 `sessions/remote/schema.rs`。
 

@@ -74,8 +74,11 @@ struct Attempts {
     following: Option<String>,
     /// Deterministic title derived once from the first delivered user message.
     fallback: Option<String>,
-    /// Set only after this slot committed the fallback itself; gates the LLM upgrade.
+    /// Set immediately when this slot's fallback commits; gates LLM upgrades and
+    /// retry delivery of the fallback notification.
     fallback_written: Option<String>,
+    /// Set after the fallback notification completed delivery; avoids duplicate retries.
+    fallback_notified: bool,
     fallback_running: bool,
     title_committed: bool,
 }
@@ -162,6 +165,7 @@ pub(crate) struct TitleSlot {
 
 #[cfg(test)]
 pub(super) struct TitleTestHooks {
+    /// Pauses after the fallback commit is recorded and before its update is sent.
     pub(super) fallback_committed: tokio::sync::Notify,
     pub(super) release_fallback: tokio::sync::Notify,
     pub(super) generate_started: tokio::sync::Notify,
@@ -381,6 +385,8 @@ impl SessionTitle {
         }
     }
 
+    /// Commits the deterministic fallback, or republishes a fallback this slot already
+    /// committed if a cancellation interrupted its earlier notification.
     async fn write_fallback(&self, reason: FailureClass, attempt: u8) {
         let Some(fallback) = self.slot.attempts.lock().fallback.clone() else {
             return;
@@ -398,7 +404,30 @@ impl SessionTitle {
                 return;
             }
         };
-        if meta.hidden || meta.title.is_some() {
+        if meta.hidden {
+            return;
+        }
+        if let Some(title) = meta.title.as_deref() {
+            let already_handled = {
+                let attempts = self.slot.attempts.lock();
+                attempts.fallback_written.as_deref() != Some(title) || attempts.fallback_notified
+            };
+            if already_handled {
+                return;
+            }
+            notify::send_session_info_update_with_title(
+                self.transport.as_ref(),
+                &self.session_id,
+                Some(title),
+            )
+            .await;
+            self.slot.attempts.lock().fallback_notified = true;
+            tracing::info!(
+                session_id = %self.session_id,
+                attempt,
+                failure = reason.as_str(),
+                "session title fallback saved"
+            );
             return;
         }
         match self
@@ -407,18 +436,19 @@ impl SessionTitle {
             .await
         {
             Ok(true) => {
+                self.slot.attempts.lock().fallback_written = Some(fallback.clone());
                 #[cfg(test)]
                 if let Some(hooks) = self.slot.test_hooks() {
                     hooks.fallback_committed.notify_one();
                     hooks.release_fallback.notified().await;
                 }
-                self.slot.attempts.lock().fallback_written = Some(fallback.clone());
                 notify::send_session_info_update_with_title(
                     self.transport.as_ref(),
                     &self.session_id,
                     Some(&fallback),
                 )
                 .await;
+                self.slot.attempts.lock().fallback_notified = true;
                 tracing::info!(
                     session_id = %self.session_id,
                     attempt,

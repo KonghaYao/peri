@@ -1,5 +1,7 @@
 # peri-acp-types 代码索引
 
+更新：2026-12-14
+
 模型认证账号引用的纯校验入口为 `model.rs::valid_account_reference`：原样接受 1–128 个 ASCII 字母、数字、下划线或连字符；`peri-config`、TUI Login 与 credentials Store 共用，Store 保留最终校验。
 
 > 速查表：把「我想做什么」映射到文件。细节以代码为准。历史迁移批次与旧机制取代过程由 Git 历史保留，本文件只描述现行实现。
