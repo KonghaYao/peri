@@ -507,6 +507,8 @@ sequenceDiagram
 
 后续补充（footer 看板点击展开）：看板 footer 默认渲染 task 行，验收子项默认折叠。只用鼠标点击，不绑定键盘快捷键：点击 task 行按 task id 展开/收起其验收子项（`KANBAN_FOOTER_EXPANDED_TASKS`）。只给非终态且存在子项的 task 行生成热区；终态 task 保持收起且不可点击。状态是会话内 `HashSet<String>`，会话边界清空，不持久化。热区与绘制同源：由 footer 逻辑行的 `wrap_map` 视觉范围换算屏幕行（`area.y + core_total_visual_rows + visual_start - scroll_y`），折行后的每个视觉行都属于同一目标；footer 滚出视口后不保留热区，弹窗/面板遮挡时点击让路。有意折叠的子项不渲染；展开后的子项全部自然展开，不设行数上限，超出视口部分随消息区滚动显示。统计行在存在可点击行时追加 `· click rows to toggle`（zh-CN：`点击行展开/收起`），不新增行。取舍：默认折叠子项因为 footer 是摘要而非看板全量视图；不做键盘快捷键，避免再增加一个全局键位所有者与按键提示；不做每个 task 的独立悬浮按钮，行本身就是稳定命中目标，且不新增图标或主题 token。
 
+后续补充（footer 看板与消息区跟随视口）：看板块不进入吸底跟随锚点。follow 锚点 = core 对话内容 + Kanban 块之前的 footer 前缀（含 loading/spinner/状态摘要）；总内容行数仍包含完整 footer 与滚动 padding，用作滚动条长度与浏览态最大滚动范围。follow 态下 scroll_y 收敛到锚点对应的最大滚动偏移（`usize::MAX` 哨兵解析为锚点底），视口显示最新输出与实时状态而非被任务行占满；非 follow 浏览态可滚到 total 最底查看全部 task/item。用户滚动进入锚点下方（有限偏移严格越过锚点）视为浏览并关闭 follow_bottom，滚回锚点附近按现有粘性语义恢复；Kanban 数据刷新与任务展开/收起不改变锚点，不触发 scroll_to_bottom 或移动跟随视口。无看板 footer 时 follow 锚点等于原总高度（含 padding）。历史分页边界判定、新输出指示器与滚动事件使用 follow 锚点，滚动条长度与浏览最底仍用 total。回归见 `peri-tui/src/kit/message_area/follow_anchor_test.rs`。
+
 后续补充（看板文本长度软限制）：task 标题不超过 40 个字符，验收项文本不超过 60 个字符，均要求单行短句。`create_task` / `add_item` / `update_task` / `update_item` 在写入前按 Unicode 字符计数校验；超限返回 `[kanban:invalid_argument]`，消息包含上限、当前长度与精简提示，不做静默截断或自动改写。上限定义在 `mcp-packages/kanban/src/types.rs`，工具 schema 与 coordinator 注入提示词同步声明。
 
 功能登记与验收：

@@ -86,6 +86,10 @@ mod artifact_hits_tests;
 mod viewport_policy_tests;
 
 #[cfg(test)]
+#[path = "follow_anchor_test.rs"]
+mod follow_anchor_tests;
+
+#[cfg(test)]
 #[path = "mermaid_hscroll_test.rs"]
 mod mermaid_hscroll_tests;
 

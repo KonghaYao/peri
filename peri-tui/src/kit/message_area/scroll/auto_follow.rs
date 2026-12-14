@@ -21,14 +21,49 @@ pub(super) fn should_follow_after_user_scroll(max_scroll: usize, offset_y: usize
     offset_y >= max_scroll.saturating_sub(SCROLL_PADDING)
 }
 
+/// 带下方完整内容范围的跟随判定：有限偏移严格越过 follow 锚点（进入看板区域）
+/// 视为浏览；`usize::MAX` 哨兵（End / 强制滚底）按跟随锚点底判定为跟随。
+#[must_use]
+pub(crate) fn should_follow_in_scroll_range(
+    follow_max_scroll: usize,
+    total_max_scroll: usize,
+    offset_y: usize,
+) -> bool {
+    if total_max_scroll > follow_max_scroll
+        && offset_y != usize::MAX
+        && offset_y > follow_max_scroll
+    {
+        return false;
+    }
+    should_follow_after_user_scroll(follow_max_scroll, offset_y)
+}
+
+/// 带原跟随状态的下一次 follow 判定：`usize::MAX` 哨兵（End）在存在 Kanban 下方
+/// 内容时保持原模式——跟随态解析到锚点底，浏览态解析到完整内容底；其余走区间判定。
+#[must_use]
+pub(crate) fn next_follow_after_user_scroll(
+    was_following: bool,
+    follow_max_scroll: usize,
+    total_max_scroll: usize,
+    offset_y: usize,
+) -> bool {
+    if offset_y == usize::MAX && total_max_scroll > follow_max_scroll {
+        return was_following;
+    }
+    should_follow_in_scroll_range(follow_max_scroll, total_max_scroll, offset_y)
+}
+
 /// 用户滚动入口（键盘 / 滚轮 / 滚动条）滚动落定后同步 follow_bottom。
 /// write_no_update：事件 dispatch 后 loop 强制 render，无需 wake。
 pub(super) fn update_follow_on_scroll(
     follow_bottom: &State<bool>,
-    max_scroll: usize,
+    follow_max_scroll: usize,
+    total_max_scroll: usize,
     offset_y: usize,
 ) {
-    *follow_bottom.write_no_update() = should_follow_after_user_scroll(max_scroll, offset_y);
+    let was_following = *follow_bottom.read();
+    *follow_bottom.write_no_update() =
+        next_follow_after_user_scroll(was_following, follow_max_scroll, total_max_scroll, offset_y);
     if crate::kit::history_page_consumer::window_path_enabled() {
         crate::kit::history_window::update_window_viewport_follow(*follow_bottom.read());
     }
@@ -78,6 +113,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     tracing::trace!(
         target: "msg_scroll_diag",
         items_len = ctx.items_len,
+        follow_rows = ctx.follow_visual_rows,
         total_rows = ctx.total_visual_rows,
         vis_h = ctx.vis_height,
         is_loading = ctx.is_loading,
@@ -88,12 +124,16 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
         "auto_follow: entry",
     );
 
-    // [Fix] resize 后 total_visual_rows 变化时，主动钳制 scroll_state.offset 到有效范围。
-    let prev_total = *ctx.prev_total_visual_rows.read();
-    *ctx.prev_total_visual_rows.write_no_update() = ctx.total_visual_rows;
-    if prev_total != ctx.total_visual_rows && ctx.total_visual_rows > 0 && ctx.vis_height > 0 {
-        let max_scroll =
-            viewport_policy::max_scroll(ctx.total_visual_rows, ctx.vis_height as usize);
+    // [Fix] 内容高度变化后，主动把 scroll_state.offset 钳制到当前模式的有效范围。
+    let prev_follow = *ctx.prev_follow_visual_rows.read();
+    *ctx.prev_follow_visual_rows.write_no_update() = ctx.follow_visual_rows;
+    if prev_follow != ctx.follow_visual_rows && ctx.follow_visual_rows > 0 && ctx.vis_height > 0 {
+        let max_scroll = viewport_policy::scroll_limit(
+            *ctx.follow_bottom.read(),
+            ctx.follow_visual_rows,
+            ctx.total_visual_rows,
+            ctx.vis_height as usize,
+        );
         let current_y = ctx.scroll_state.read().offset();
         if current_y > max_scroll {
             ctx.scroll_state.write().set_offset(max_scroll);
@@ -101,7 +141,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     }
 
     // [Fix] resize 高度变化（vis_height 变）后跟随底部。
-    // [Why] use_effect 依赖（items_len, vm_generation, is_loading, total_visual_rows）不含
+    // [Why] use_effect 依赖（items_len, vm_generation, is_loading, follow_visual_rows）不含
     // vis_height，终端高度变化时 effect 不触发；而渲染侧 clamp 只在 offset > max_scroll
     // 时钳制上限——resize 缩小视口后 max_scroll 变大，offset 停在旧底部不再到底，底部的
     // footer（2 空行 + spinner）被挤出视口。
@@ -111,7 +151,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     *ctx.prev_vis_height.write_no_update() = ctx.vis_height;
     if prev_vis != ctx.vis_height
         && *ctx.follow_bottom.read()
-        && ctx.total_visual_rows > 0
+        && ctx.follow_visual_rows > 0
         && ctx.vis_height > 0
     {
         tracing::trace!(
@@ -121,7 +161,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
             "auto_follow: resize (vis_height changed) → follow bottom",
         );
         ctx.scroll_state.write().scroll_to_bottom();
-        *ctx.last_scrolled_at.write_no_update() = ctx.total_visual_rows;
+        *ctx.last_scrolled_at.write_no_update() = ctx.follow_visual_rows;
     }
 
     // ── [Fix #1] Submit 强制滚底：用户主动发送 prompt 时 LOADING_EPOCH 递增 ──
@@ -130,7 +170,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     // 到当前的底部位置即可——user bubble 到达后 proximity 自然跟随。
     let prev_epoch = *ctx.prev_loading_epoch.read();
     *ctx.prev_loading_epoch.write_no_update() = ctx.loading_epoch;
-    if ctx.loading_epoch != prev_epoch && ctx.total_visual_rows > 0 && ctx.vis_height > 0 {
+    if ctx.loading_epoch != prev_epoch && ctx.follow_visual_rows > 0 && ctx.vis_height > 0 {
         tracing::trace!(
             target: "msg_scroll_diag",
             prev_epoch,
@@ -138,7 +178,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
             "auto_follow: submit detected (LOADING_EPOCH changed) → force scroll_to_bottom",
         );
         ctx.scroll_state.write().scroll_to_bottom();
-        *ctx.last_scrolled_at.write_no_update() = ctx.total_visual_rows;
+        *ctx.last_scrolled_at.write_no_update() = ctx.follow_visual_rows;
         *ctx.follow_bottom.write() = true;
         // 不 return——继续走后续逻辑处理 user bubble / 流式增长
     }
@@ -164,7 +204,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     let prev = *ctx.prev_items_len.read();
 
     // ── 零内容保护 ──
-    if ctx.total_visual_rows == 0 || ctx.vis_height == 0 {
+    if ctx.follow_visual_rows == 0 || ctx.vis_height == 0 {
         *ctx.prev_items_len.write_no_update() = ctx.items_len;
         tracing::trace!(target: "msg_scroll_diag", "auto_follow: early return (zero total or vis)");
         return;
@@ -184,7 +224,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
             "auto_follow: consuming reset force-scroll sentinel → scroll_to_bottom",
         );
         ctx.scroll_state.write().scroll_to_bottom();
-        *ctx.last_scrolled_at.write_no_update() = ctx.total_visual_rows;
+        *ctx.last_scrolled_at.write_no_update() = ctx.follow_visual_rows;
         *ctx.follow_bottom.write() = true;
         return;
     }
@@ -205,7 +245,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
         && let Some((_anchor_start, anchor_end)) = ctx.anchor_visual_range
     {
         let max_scroll =
-            viewport_policy::max_scroll(ctx.total_visual_rows, ctx.vis_height as usize);
+            viewport_policy::max_scroll(ctx.follow_visual_rows, ctx.vis_height as usize);
         let scroll_y = ctx.scroll_state.read().offset();
         if let Some(target) =
             anchor_scroll_target(scroll_y, ctx.vis_height as usize, anchor_end, max_scroll)
@@ -218,7 +258,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
                 "auto_follow: interaction anchor → align viewport to block bottom",
             );
             ctx.scroll_state.write().set_offset(target);
-            *ctx.last_scrolled_at.write_no_update() = ctx.total_visual_rows;
+            *ctx.last_scrolled_at.write_no_update() = ctx.follow_visual_rows;
         }
         return;
     }
@@ -286,7 +326,7 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     crate::kit::history_paging::request_older_page_at_boundary(
         !browsing,
         scroll_y,
-        ctx.total_visual_rows,
+        ctx.follow_visual_rows,
         ctx.vis_height as usize,
     );
     // 跟随态在底部：按 after_cursor 拉取更新的一页；consumer 自己合并/退避。
@@ -314,12 +354,12 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     let prev_lsa = *ctx.last_scrolled_at.read();
 
     if ctx.is_loading {
-        if ctx.total_visual_rows > prev_lsa {
+        if ctx.follow_visual_rows > prev_lsa {
             tracing::trace!(target: "msg_scroll_diag", "auto_follow: loading → scroll_to_bottom");
             ctx.scroll_state.write().scroll_to_bottom();
-            *ctx.last_scrolled_at.write_no_update() = ctx.total_visual_rows;
+            *ctx.last_scrolled_at.write_no_update() = ctx.follow_visual_rows;
         } else {
-            tracing::trace!(target: "msg_scroll_diag", total = ctx.total_visual_rows, prev_lsa, "auto_follow: loading → skip (total_rows not greater than prev_lsa)");
+            tracing::trace!(target: "msg_scroll_diag", follow = ctx.follow_visual_rows, prev_lsa, "auto_follow: loading → skip (follow rows not greater than prev_lsa)");
         }
         return;
     }
@@ -327,16 +367,16 @@ pub(in crate::kit::message_area) fn run_auto_follow(ctx: &AutoFollowCtx) {
     if ctx.items_len < prev {
         tracing::trace!(target: "msg_scroll_diag", items_len = ctx.items_len, prev, "auto_follow: shrink → scroll_to_bottom");
         ctx.scroll_state.write().scroll_to_bottom();
-        *ctx.last_scrolled_at.write_no_update() = ctx.total_visual_rows;
+        *ctx.last_scrolled_at.write_no_update() = ctx.follow_visual_rows;
         *ctx.follow_bottom.write() = true;
         return;
     }
 
-    if ctx.total_visual_rows > prev_lsa {
+    if ctx.follow_visual_rows > prev_lsa {
         tracing::trace!(target: "msg_scroll_diag", "auto_follow: non-loading growth → scroll_to_bottom");
         ctx.scroll_state.write().scroll_to_bottom();
-        *ctx.last_scrolled_at.write_no_update() = ctx.total_visual_rows;
+        *ctx.last_scrolled_at.write_no_update() = ctx.follow_visual_rows;
     } else {
-        tracing::trace!(target: "msg_scroll_diag", total = ctx.total_visual_rows, prev_lsa, "auto_follow: non-loading → skip (total_rows not greater than prev_lsa)");
+        tracing::trace!(target: "msg_scroll_diag", follow = ctx.follow_visual_rows, prev_lsa, "auto_follow: non-loading → skip (follow rows not greater than prev_lsa)");
     }
 }

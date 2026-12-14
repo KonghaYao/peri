@@ -76,6 +76,10 @@ pub(in super::super) struct GesturePending {
 /// `use_effect` 闭包提取的上下文结构体。
 /// 所有 `State<T>` 字段在 mod.rs 闭包外构造时用 `.clone()`（State 是 Arc，clone 是廉价引用拷贝）。
 pub(in super::super) struct AutoFollowCtx {
+    /// 跟随锚点高度：core + Kanban 块之前的 footer 前缀；无看板时等于 `total_visual_rows`。
+    /// 新输出增长比较、`last_scrolled_at` 与跟随态上限都使用它。
+    pub follow_visual_rows: usize,
+    /// 完整内容高度（含完整 footer 与 padding）：浏览态上限与 resize clamp 使用。
     pub total_visual_rows: usize,
     pub vis_height: u16,
     pub scroll_state: State<ScrollPos>,
@@ -86,8 +90,8 @@ pub(in super::super) struct AutoFollowCtx {
     /// 粘性吸底开关：用户一向上滚动即 false（浏览模式），滚回真正底部才恢复 true。
     /// 跟随态下内容增长无条件滚底；浏览态下不打扰。
     pub follow_bottom: State<bool>,
-    /// 用于检测 resize：total_visual_rows 变化后钳制 scroll_state.offset 到有效范围。
-    pub prev_total_visual_rows: State<usize>,
+    /// 用于检测内容高度变化：follow 锚点变化后钳制 scroll_state.offset 到有效范围。
+    pub prev_follow_visual_rows: State<usize>,
     /// 用于检测 resize：vis_height 变化（终端高度变化）后，若处于跟随态则跟随到底。
     /// use_effect 依赖不含 vis_height，此哨兵负责补上这个缺口。
     pub prev_vis_height: State<u16>,

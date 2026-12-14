@@ -249,6 +249,7 @@ const LONG_VIEWPORT: usize = 10;
 fn long_fields(offset: usize) -> ScrollbarFields {
     ScrollbarFields {
         content_length: LONG_CONTENT,
+        follow_length: LONG_CONTENT,
         offset,
         viewport_length: LONG_VIEWPORT,
     }
@@ -362,6 +363,7 @@ fn scrollbar_drag_from_thumb_middle_off_column_reaches_bottom_and_restores_follo
     let max_scroll = content - viewport;
     let fields = ScrollbarFields {
         content_length: content,
+        follow_length: content,
         offset: 40,
         viewport_length: viewport,
     };

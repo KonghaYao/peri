@@ -66,7 +66,7 @@ fn request_older_page_after_scroll(
     request_older_page_at_scroll_facts(
         *follow_bottom.read(),
         scroll_state.read().offset(),
-        fields.content_length,
+        fields.follow_length,
         fields.viewport_length,
         moving_earlier,
     )
@@ -99,7 +99,7 @@ fn request_newer_page_after_scroll(
     request_newer_page_at_scroll_facts(
         *follow_bottom.read(),
         scroll_state.read().offset(),
-        fields.content_length,
+        fields.follow_length,
         fields.viewport_length,
     )
 }
@@ -130,7 +130,7 @@ fn request_pages_after_scroll(
     prefetch_older_page_on_approach(
         *follow_bottom.read(),
         scroll_state.read().offset(),
-        fields.content_length,
+        fields.follow_length,
         fields.viewport_length,
     )
 }
@@ -314,6 +314,8 @@ pub(in crate::kit::message_area) fn handle_event(
                 let fields = *scrollbar_fields.read();
                 let max_scroll =
                     viewport_policy::max_scroll(fields.content_length, fields.viewport_length);
+                let follow_max_scroll =
+                    viewport_policy::max_scroll(fields.follow_length, fields.viewport_length);
                 if let Some(bar) = VerticalBar::new(
                     sb_area.height,
                     fields.viewport_length,
@@ -326,7 +328,12 @@ pub(in crate::kit::message_area) fn handle_event(
                             let grab = match bar.press(sb_area, mouse.row) {
                                 VerticalPress::Top => {
                                     scroll_state.write_no_update().set_offset(0);
-                                    super::update_follow_on_scroll(follow_bottom, max_scroll, 0);
+                                    super::update_follow_on_scroll(
+                                        follow_bottom,
+                                        follow_max_scroll,
+                                        max_scroll,
+                                        0,
+                                    );
                                     request_pages_after_scroll(
                                         scroll_state,
                                         scrollbar_fields,
@@ -340,6 +347,7 @@ pub(in crate::kit::message_area) fn handle_event(
                                     scroll_state.write_no_update().set_offset(max_scroll);
                                     super::update_follow_on_scroll(
                                         follow_bottom,
+                                        follow_max_scroll,
                                         max_scroll,
                                         max_scroll,
                                     );
@@ -350,6 +358,7 @@ pub(in crate::kit::message_area) fn handle_event(
                                     scroll_state.write_no_update().set_offset(offset);
                                     super::update_follow_on_scroll(
                                         follow_bottom,
+                                        follow_max_scroll,
                                         max_scroll,
                                         offset,
                                     );
@@ -390,7 +399,12 @@ pub(in crate::kit::message_area) fn handle_event(
                             let grab = scrollbar_drag.read().thumb_offset;
                             let target = bar.drag_offset(sb_area, mouse.row, grab);
                             scroll_state.write_no_update().set_offset(target);
-                            super::update_follow_on_scroll(follow_bottom, max_scroll, target);
+                            super::update_follow_on_scroll(
+                                follow_bottom,
+                                follow_max_scroll,
+                                max_scroll,
+                                target,
+                            );
                             // 拖到顶端同样是「滚动贴边」（REQ-C01-1）。
                             request_pages_after_scroll(
                                 scroll_state,
@@ -705,14 +719,22 @@ pub(in crate::kit::message_area) fn handle_event(
         && key.kind == KeyEventKind::Press
         && focus_router::message_accepts_key(key)
     {
-        // 跟随态下 offset 可能是 usize::MAX 哨兵——先归一化到当帧底部，否则
-        // Up/Down 要先消耗巨大偏移（"滚空气"）才生效。
+        // 跟随态下 offset 可能是 usize::MAX 哨兵——先归一化到当前模式底部
+        // （跟随态为 follow 锚点底，浏览态为完整内容底），否则 Up/Down 要先
+        // 消耗巨大偏移（"滚空气"）才生效。
         let fields = *scrollbar_fields.read();
         let max_scroll = viewport_policy::max_scroll(fields.content_length, fields.viewport_length);
+        let follow_max_scroll =
+            viewport_policy::max_scroll(fields.follow_length, fields.viewport_length);
+        let active_max = if *follow_bottom.read() {
+            follow_max_scroll
+        } else {
+            max_scroll
+        };
         // 与滚轮相同，按键派发结束时已经会绘制这一帧。
         let mut st = scroll_state.write_no_update();
-        if st.offset() > max_scroll {
-            st.set_offset(max_scroll);
+        if st.offset() > active_max {
+            st.set_offset(active_max);
         }
         match key.code {
             KeyCode::Up => st.scroll_up(),
@@ -723,7 +745,12 @@ pub(in crate::kit::message_area) fn handle_event(
         }
         drop(st);
         // [TRAP] read+write 同 state 同线程冲突——write guard 已 drop 再 read。
-        super::update_follow_on_scroll(follow_bottom, max_scroll, scroll_state.read().offset());
+        super::update_follow_on_scroll(
+            follow_bottom,
+            follow_max_scroll,
+            max_scroll,
+            scroll_state.read().offset(),
+        );
         // Ctrl+Up/Home 可以一路滚到已载入窗口顶端（REQ-C01-1）。
         request_pages_after_scroll(
             scroll_state,
