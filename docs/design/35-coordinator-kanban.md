@@ -220,9 +220,9 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 **进入与退出**
 
-1. `coordinator-v1` 是**新会话是否激活**的冻结开关：开启且 kanban 能力未被关闭集（显式关闭、workspace 依赖关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端/Vault/bare）关闭时，会话发布即激活；关闭时不激活。
+1. `coordinator-v1` 决定**新会话是否激活** Coordinator（含 Kanban）能力：`session/new` 按当次配置冻结；restore / fork 构造新会话生命周期时按**当前配置**重新判定（其他 beta flag 仍取会话冻结值）。恢复先撤销旧值的确定性策略插入项，再合入当前显式关闭集与当前部署关闭集，最后按新值重放；两类当前限制在重放后再次合入，只增不减。开启且 kanban 能力未被关闭集（显式关闭、workspace 依赖关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端/Vault/bare）关闭时，会话发布即激活；关闭时不激活。
 2. 模式不是命令，不进入模型；模型没有切换工具。
-3. 模式是会话内状态，不持久化；新进程或冷恢复按会话冻结的 flag 重新激活。同一宿主内的 warm `session/resume`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
+3. 模式是会话内状态，不持久化；新进程或冷恢复按当前配置的 `coordinator-v1` 重新激活，其余 beta flag 用冻结值。同一宿主内的 warm `session/resume`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
 4. 会话发布后立即生效；宿主在 `session/new`、fork、load、resume 发布后发送 `CoordinatorMode` 事件，TUI 据此切换 footer 与状态栏标签。
 5. 进入模式不修改现有会话 Goal；Goal 仍是会话执行意图，kanban goal 是工作区调度目标。
 6. 不提供 slash 命令；beta 关闭时没有可显式启用的入口。
@@ -264,7 +264,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 | `peri-tui/src/kit` | 快照 reducer、Kanban 面板、状态栏、双语文案、Disabled 停止轮询 |
 
 1. Kanban 不再有链槽：v5 能力表声明 `kanban`，由 builtin MCP bridge 提供 direct `Kanban` 工具与 `kanban://` 资源；只有 `ChainSlot::Coordinator` 保留在链末，确保过滤的是所有 middleware 贡献后的最终工具视图。
-2. `coordinator-v1` 冻结值决定新会话是否激活 Coordinator 与 kanban 能力；能力关闭集（含依赖闭包）优先于 flag。
+2. `coordinator-v1` 决定 Coordinator 与 kanban 能力是否激活：`session/new` 按当次配置冻结，restore/fork 按当前配置重判；旧值的确定性策略插入项先撤销，当前显式关闭集与当前部署关闭集在重放后合入且只增不减，因此 live 重判不能重新打开它们。旧快照中无法区分来源的项按 [05 的不可区分限制](05-beta-flags.md#旧快照的不可区分限制)处理。
 3. 开启且能力可用时：按 `coordinator_tool_allowed` 保留白名单 direct 与允许的 deferred；把 `Agent` 的显示描述替换为 coordinator 变体（schema 不变，`invoke` 委托原工具）；ToolSearch 索引只含允许项；ToolInvoke 校验最终目标。
 4. 关闭或能力不可用时：恢复原工具视图；不修改任何工具实例。
 5. 每轮 Reason 前读取模式状态；状态只影响当前 turn 的视图，不改变已装配的工具。
@@ -386,7 +386,7 @@ sequenceDiagram
 5. 主题与无色模式：颜色只取主题 token，不硬编码；NO_COLOR 下颜色被根级剥离，标签文本仍然可见。
 6. 文案：经 i18n 提供，`peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl` 同时登记；模式名在两种语言中都显示 `Coordinator`。Row1 已订阅 `LANG_VERSION`，语言切换后标签随之刷新。
 7. 缓存取舍：模式开关只写 `COORDINATOR_ACTIVE`，在下一个 Reason 边界生效。激活时工具视图收缩到 8 个 direct 白名单工具（含 `ToolSearch` / `ToolInvoke`；`ReadContextArchive` 视目录存在与否）与允许的 deferred 工具，`Agent` 描述被 coordinator 变体替换；工具定义位于请求缓存前缀前部，工具段一变，其后前缀失配。静态 system 段由 `combine_system_prompt_with_dynamic` 边界保护，coordinator 指令位于动态尾部。关闭后工具视图恢复为完整工具集，未过期的旧缓存可能重新命中。供应商侧 TTL（Anthropic ephemeral、OpenAI best-effort）属外部行为，仓库只编码 ephemeral 标记，不承诺实际时长。
-8. 不优化决定：mid-turn RPC 切换当前不可达——`prompt_lock` 串行化命令执行，execute-command 不注入模式；工具集每个 Reason 边界重建。`coordinator-v1` 是 beta flag，决定新会话是否激活，不是用户运行中的模式切换；单次前缀重建的成本低于维护双前缀或延迟生效的复杂度，因此本次不为切换缓存做优化。若未来引入运行中切换，另立设计。
+8. 不优化决定：mid-turn RPC 切换当前不可达——`prompt_lock` 串行化命令执行，execute-command 不注入模式；工具集每个 Reason 边界重建。`coordinator-v1` 只在会话生命周期边界生效（restore/fork 取当前配置），不是用户运行中的模式切换；单次前缀重建的成本低于维护双前缀或延迟生效的复杂度，因此本次不为切换缓存做优化。若未来引入运行中切换，另立设计。
 9. 被拒方案：
    1. 常驻动画或闪烁：增加渲染成本，受 REDUCED_MOTION 约束，且不增加信息量。
    2. coordinator 专用第二 atom：与 `COORDINATOR_ACTIVE` 的单一事实源冲突。
@@ -479,7 +479,7 @@ sequenceDiagram
 
 ## 13. 已知限制
 
-1. coordinator 模式不持久；重启后按会话冻结的 `coordinator-v1` 值重新激活。
+1. coordinator 模式不持久；重启后按当前配置的 `coordinator-v1` 值重新激活（其余 beta flag 仍用冻结值）。
 2. `task_id` 是提示词约定，无运行时强制；Kanban 只能强制自身字段与状态迁移。
 3. Workflow 是流程化、有依赖工作的编排路径，但不是所有工作的默认执行器，也不是看板状态权威；后台执行不进入 coordinator turn 的逐条审批，启动后仍需独立 verifier 核对结果。跨 goal 依赖不支持。
 4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消，`WorkflowKill` 只能终止 workflow run。
@@ -491,5 +491,7 @@ sequenceDiagram
 10. `ToolSearchIndex` 是 host 级缓存；模型实际使用的是每 turn 的 `request_index`。本次不重构 per-session 索引，诊断时不要把控制面缓存当作另一会话的模型面。
 11. Monitor 生命周期跟随会话与后台任务；`tail -f` 类长任务会让会话保持活跃，需要提示 stop 或由用户在 TUI 取消。
 12. `WorkflowKill` 与 `monitor_read` / `monitor_stop` / `monitor_list` 不默认审批；这是现有语义，写进提示词与安全章节以便审计。
+13. 旧快照无法区分「策略插入」「显式关闭」「冻结期部署关闭」；本节限制以 [05 旧快照的不可区分限制](05-beta-flags.md#旧快照的不可区分限制) 为唯一权威。旧 `coordinator-v1=false` 快照里的 kanban / Coordinator 显式或冻结期部署关闭，在 live 开启且当前部署未关闭 kanban 时可能被重新打开；旧 on 且 kanban 已关闭时的显式 Coordinator 关闭，在 live 开启且当前部署允许 kanban 时也可能被重新打开。当前部署关闭集仍优先。
+14. 旧 `coordinator-v1=true` 且 kanban 可用时，Todo 关闭与显式关闭同形；恢复一律保留该关闭，不擅自打开。live 开启且当前部署关闭 kanban 时，Coordinator 与 Todo 同时关闭，**与同配置新建会话不同**（新建会话 Todo 可用）。当前配置显式 `kanban=false` / `workspace=false` / `McpMiddleware=false` / `TodoMiddleware=false` / `CoordinatorMiddleware=false` 会作为当前限制参与重判，不能被 live coordinator on 重新打开。
 
 [返回 20 工具发现与调用](20-tool-system.md) · [设计目录](README.md)

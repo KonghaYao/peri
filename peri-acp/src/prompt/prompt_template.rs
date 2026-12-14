@@ -56,7 +56,7 @@ impl PromptRuntimeEnv {
     /// 从**选定执行环境**探测一次（本地会话即计算宿主；远端执行环境必须由
     /// 其自身提供，宿主不得以本地探测值冒充）。
     ///
-    /// 生产准入点：`workspace::frozen_runtime_env`（按有效 Workspace 来源判定）；
+    /// 生产准入点：`workspace::frozen_runtime_env_with_source`（按有效 Workspace 来源判定）；
     /// 显式远端 Workspace 不调用本函数（H3/D1）。
     pub fn detect(cwd: &str) -> Self {
         #[cfg(test)]

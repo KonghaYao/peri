@@ -10,7 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use peri_acp_types::plugin::PluginLoadResult;
+use peri_acp_types::plugin::{McpServerConfig, PluginLoadResult};
 use peri_acp_types::skills::SkillRoot;
 
 use crate::provider::{ConfigSource, LlmProvider, PeriConfig};
@@ -126,7 +126,7 @@ impl PreparedSessionInputs {
     /// activate 之后经 MCP 资源读取（J6/X8），这里不构成第二条静默重冻路径。
     #[cfg(test)]
     pub(crate) fn prepare_new(host: &AcpServerConfig, cwd: &str) -> Result<Self, AcpError> {
-        let mut inputs = Self::prepare_scope(host, cwd, FrozenSource::Build)?;
+        let mut inputs = Self::prepare_scope(host, cwd, FrozenSource::Build, &HashMap::new())?;
         inputs.build_frozen_after_activation(host, HashMap::new(), &[], &Default::default())?;
         Ok(inputs)
     }
@@ -135,7 +135,7 @@ impl PreparedSessionInputs {
         host: &AcpServerConfig,
         cwd: &str,
     ) -> Result<Self, AcpError> {
-        Self::prepare_scope(host, cwd, FrozenSource::Build)
+        Self::prepare_scope(host, cwd, FrozenSource::Build, &HashMap::new())
     }
 
     /// legacy 首次接纳的**阶段一**：配置/插件/执行目录一次定格，**不构建 frozen**。
@@ -149,7 +149,8 @@ impl PreparedSessionInputs {
         saved_cwd: &str,
         workspace_cwd: &str,
     ) -> Result<Self, AcpError> {
-        let mut inputs = Self::prepare_scope(host, workspace_cwd, FrozenSource::Build)?;
+        let mut inputs =
+            Self::prepare_scope(host, workspace_cwd, FrozenSource::Build, &HashMap::new())?;
         inputs.legacy = Some(LegacyAdoptionInputs {
             saved_cwd: PathBuf::from(saved_cwd),
         });
@@ -158,12 +159,28 @@ impl PreparedSessionInputs {
 
     /// 普通 fork 准备：复用 source 已持久化的精确 frozen 字节，不按当前日期/
     /// 目录重冻；配置与插件按 fork 目录定格一次。
+    #[cfg(test)]
     pub(crate) fn prepare_fork(
         host: &AcpServerConfig,
         cwd: &str,
         source_snapshot: &str,
     ) -> Result<Self, AcpError> {
-        Self::prepare_scope(host, cwd, FrozenSource::Reuse(source_snapshot))
+        Self::prepare_fork_with_servers(host, cwd, source_snapshot, &HashMap::new())
+    }
+
+    /// fork 生产入口：显式传入本次已解析的会话 MCP 声明，remote 判定与装配同源。
+    pub(crate) fn prepare_fork_with_servers(
+        host: &AcpServerConfig,
+        cwd: &str,
+        source_snapshot: &str,
+        session_mcp_servers: &HashMap<String, McpServerConfig>,
+    ) -> Result<Self, AcpError> {
+        Self::prepare_scope(
+            host,
+            cwd,
+            FrozenSource::Reuse(source_snapshot),
+            session_mcp_servers,
+        )
     }
 
     /// 恢复路径的准备（冷 load/resume/legacy 竞争后）：frozen **只接受持久 blob**。
@@ -171,16 +188,32 @@ impl PreparedSessionInputs {
     /// 与 [`Self::prepare_new`] 的唯一区别是事实源：这里解码已保存的字节（winner），
     /// 绝不按当前配置/日期重建——重建会把已发布的冻结输入换成当前目录状态
     /// （ARC-FROZEN-001）。配置与插件仍按同一条只读规则定格一次。
+    #[cfg(test)]
     pub(crate) fn prepare_restore(
         host: &AcpServerConfig,
         cwd: &str,
         persisted_snapshot: &str,
     ) -> Result<Self, AcpError> {
-        Self::prepare_scope(host, cwd, FrozenSource::Reuse(persisted_snapshot))
+        Self::prepare_restore_with_servers(host, cwd, persisted_snapshot, &HashMap::new())
+    }
+
+    /// restore 生产入口：显式传入本次已解析的会话 MCP 声明，remote 判定与装配同源。
+    pub(crate) fn prepare_restore_with_servers(
+        host: &AcpServerConfig,
+        cwd: &str,
+        persisted_snapshot: &str,
+        session_mcp_servers: &HashMap<String, McpServerConfig>,
+    ) -> Result<Self, AcpError> {
+        Self::prepare_scope(
+            host,
+            cwd,
+            FrozenSource::Reuse(persisted_snapshot),
+            session_mcp_servers,
+        )
     }
 
     /// 内容准入的冻结构建：运行环境在本函数内按**有效 Workspace 来源**定格
-    /// （H3/D1，`workspace::frozen_runtime_env`）——调用方不再各自传入探测值，
+    /// （H3/D1，`workspace::frozen_runtime_env_with_source`）——调用方不再各自传入探测值，
     /// 避免远端 Workspace 会话冻结宿主环境冒充远端执行环境。
     ///
     /// `skill_catalog` = P4 内容准入期从 system 来源（builtin `workspace` 实例）
@@ -196,8 +229,12 @@ impl PreparedSessionInputs {
         if self.frozen.is_some() {
             return Ok(());
         }
-        let runtime_env =
-            super::workspace::frozen_runtime_env(host, &self.session_mcp_servers, &self.cwd);
+        let runtime_env = super::workspace::frozen_runtime_env_with_source(
+            host,
+            &self.configuration.config_source,
+            &self.session_mcp_servers,
+            &self.cwd,
+        );
         // Vault 的执行路径只取宿主安装的 connector；普通远端沿用声明路径。
         let prompt_cwd = host
             .vault_workspace
@@ -215,7 +252,11 @@ impl PreparedSessionInputs {
         // 远端 / Vault / bare 没有宿主本地 workspace root：冻结期关闭 kanban，
         // 与 MCP 装配期的同一判定一致，防止 beta 开启时暴露不可执行的看板。
         if self.workspace_bare
-            || super::workspace::workspace_is_remote(host, &self.session_mcp_servers)
+            || super::workspace::workspace_is_remote_with_source(
+                host,
+                &self.configuration.config_source,
+                &self.session_mcp_servers,
+            )
         {
             deployment_closed.insert(crate::session::KANBAN_CAPABILITY.to_string());
         }
@@ -264,6 +305,7 @@ impl PreparedSessionInputs {
         host: &AcpServerConfig,
         cwd: &str,
         frozen_source: FrozenSource<'_>,
+        session_mcp_servers: &HashMap<String, McpServerConfig>,
     ) -> Result<Self, AcpError> {
         let configuration = Self::resolve_configuration(host, cwd)?;
         // 先定格 frozen：恢复 / fork / legacy 复用路径的插件准入必须取自**同一份**
@@ -273,11 +315,46 @@ impl PreparedSessionInputs {
             FrozenSource::Reuse(snapshot) => {
                 let frozen = frozen_snapshot::decode_frozen_snapshot(snapshot)
                     .map_err(workspace::workspace_error)?;
-                // Keep persisted bytes intact for fork/CAS. The effective policy may only
-                // narrow them when another deployment opens this store.
+                // Keep persisted bytes intact for fork/CAS. The effective policy may narrow
+                // them when another deployment opens this store, then re-judge the single
+                // live beta exception (`coordinator-v1`) over the merged closure set.
+                //
+                // 当前 MetaHarness 的显式关闭是低成本能力限制：与部署关闭一起传入，
+                // 重放只增不减，live coordinator on 不得把它们重新打开。
+                let live_betas = configuration.config_source.beta_flags();
+                let current_explicit_closed = crate::session::coordinator_explicit_closures(
+                    &crate::session::policy_from_settings(
+                        configuration.config.config.meta_harness.as_ref(),
+                    )
+                    .disabled_middlewares,
+                );
+                let remote = workspace::workspace_is_remote_with_source(
+                    host,
+                    &configuration.config_source,
+                    session_mcp_servers,
+                );
                 let frozen = match &host.workspace_assembly {
-                    Some(source) => source.capabilities.restrict_frozen(frozen, source.bare),
-                    None => frozen,
+                    Some(source) => source.capabilities.reconcile_frozen(
+                        frozen,
+                        source.bare,
+                        remote,
+                        &live_betas,
+                        &current_explicit_closed,
+                    ),
+                    None => {
+                        // hostless 路径没有部署关闭集，但当前配置来源仍可能把
+                        // workspace 指向 remote；remote 关闭必须与 frozen/装配同源。
+                        let mut deployment_closed = std::collections::HashSet::new();
+                        if remote {
+                            deployment_closed.insert(crate::session::KANBAN_CAPABILITY.to_string());
+                        }
+                        crate::session::apply_live_coordinator_flag(
+                            frozen,
+                            &live_betas,
+                            &deployment_closed,
+                            &current_explicit_closed,
+                        )
+                    }
                 };
                 (Some(frozen), Some(snapshot.to_owned()))
             }
@@ -301,7 +378,7 @@ impl PreparedSessionInputs {
             skill_roots,
             plugin_discovery_failed,
             agent_instructions: None,
-            session_mcp_servers: HashMap::new(),
+            session_mcp_servers: session_mcp_servers.clone(),
             frozen,
             frozen_encoded,
             legacy: None,

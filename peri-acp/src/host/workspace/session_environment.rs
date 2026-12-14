@@ -9,7 +9,10 @@ use super::{
 
 #[path = "session_environment/policy.rs"]
 mod policy;
-pub(crate) use policy::{frozen_runtime_env, workspace_is_remote};
+pub(crate) use policy::{frozen_runtime_env_with_source, workspace_is_remote_with_source};
+
+#[cfg(test)]
+pub(crate) use policy::workspace_is_remote;
 
 pub(super) enum SessionEndState {
     Pending,
@@ -82,6 +85,14 @@ pub(crate) struct SessionEnvironment {
         parking_lot::Mutex<Option<crate::host::workflow_consumer::WorkflowTaskConsumer>>,
     pub(super) workflow_projection:
         parking_lot::Mutex<Option<crate::host::workflow_projection::WorkflowProjection>>,
+}
+
+#[cfg(test)]
+impl SessionEnvironment {
+    /// 环境是否保留本地 workspace 面；remote 判定必须与 frozen 同源。
+    pub(crate) fn local_workspace_enabled(&self) -> bool {
+        self.local_workspace_enabled
+    }
 }
 
 /// 测试观察面：会话环境 shutdown 事件（session_id）。
@@ -298,6 +309,7 @@ impl SessionEnvironment {
         let workspace_remote = policy::apply_kanban_policy(
             &mut disabled_middlewares,
             host,
+            &configuration.config_source,
             session_mcp_servers,
             source.bare,
             &beta_flags,

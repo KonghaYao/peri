@@ -262,8 +262,93 @@ pub(crate) fn apply_kanban_flag_policy(
     apply_kanban_flag_policy_to_disabled(&mut state.disabled_middlewares, beta_flags);
 }
 
-/// 在派生关闭集的入口处应用同一 beta 策略（新会话 MCP 环境早于 frozen 构建）。
+/// 恢复 / fork 时按**当前配置**重新判定 `coordinator-v1`，其余 beta flag 保持冻结值。
+///
+/// 快照只保存策略应用后的关闭集，无法区分策略插入项与显式关闭。重放顺序：
+/// 先撤销旧值的确定性策略插入项得到「显式 + 冻结期部署」关闭集，再合入**当前
+/// 显式关闭集与部署关闭集**（只增不减），最后按新值重新应用策略。持久化字节不变。
+/// 当前显式集只取 coordinator/kanban 相关项；来源准入（`PluginMiddleware`）仍冻结。
+///
+/// 来源不明的旧 `TodoMiddleware` 关闭一律保留：旧 on 快照里的策略插入与显式关闭
+/// 同形，撤销会重开显式关闭；因此该组合可能与同配置新会话不同。
+pub(crate) fn apply_live_coordinator_flag(
+    frozen: crate::session::executor::FrozenSessionData,
+    live: &peri_acp_types::beta_flags::BetaFlags,
+    deployment_closed: &std::collections::HashSet<String>,
+    current_explicit_closed: &std::collections::HashSet<String>,
+) -> crate::session::executor::FrozenSessionData {
+    use peri_acp_types::beta_flags::{BetaFlags, COORDINATOR_V1};
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    let frozen_enabled = frozen.v2_frozen().beta_flags.is_enabled(COORDINATOR_V1);
+    let live_value = live.value(COORDINATOR_V1);
+    let live_enabled = live_value.is_some_and(|value| value.enabled);
+
+    let frozen_disabled = frozen.meta_harness().disabled_middlewares.clone();
+    let old_kanban_closed = kanban_closed(&frozen_disabled);
+    let restrictions_add = deployment_closed
+        .iter()
+        .chain(current_explicit_closed)
+        .any(|item| !frozen_disabled.contains(item));
+    // 值相同且没有新增当前限制：快照已是有效状态，不做无谓改写。
+    if frozen_enabled == live_enabled && !restrictions_add {
+        return frozen;
+    }
+
+    let mut context = frozen.v2_frozen().clone();
+    if frozen_enabled != live_enabled {
+        context.beta_flags = BetaFlags::from_values(
+            context
+                .beta_flags
+                .overrides()
+                .filter(|(id, _)| *id != COORDINATOR_V1)
+                .map(|(id, value)| (id.to_owned(), value))
+                .chain(live_value.map(|value| (COORDINATOR_V1.to_owned(), value))),
+        );
+    }
+
+    let disabled = &mut context.meta_harness.disabled_middlewares;
+    if frozen_enabled {
+        // 旧值开启且 kanban 已关闭时，策略只插入 Coordinator（不插入 Todo）；
+        // 此时 Todo 关闭必为显式，保留。旧值开启且 kanban 可用时策略插入 Todo，
+        // 但它与显式关闭不可区分：一律保留，不擅自打开。
+        if old_kanban_closed {
+            disabled.remove(ChainSlot::Coordinator.name());
+        }
+    } else {
+        // 旧值关闭时策略无条件插入 kanban + Coordinator。显式关闭与策略插入
+        // 不可区分；live 重判时需要撤销策略项。当前限制随后会重新合入。
+        disabled.remove(KANBAN_CAPABILITY);
+        disabled.remove(ChainSlot::Coordinator.name());
+    }
+    // V3+ 的 `runtime_env = None` 表示显式远端：冻结期 kanban 已不可用，不能因
+    // live flag 开启而重新探测宿主路径。V1/V2 用 legacy 标志区分。
+    if context.runtime_env.is_none() && !context.legacy_embedded_environment {
+        disabled.insert(KANBAN_CAPABILITY.to_string());
+    }
+    // 先合入当前限制，让策略看到完整的依赖闭包（例如 workspace 关闭 ⇒ kanban 关闭）。
+    disabled.extend(deployment_closed.iter().cloned());
+    disabled.extend(current_explicit_closed.iter().cloned());
+    apply_kanban_flag_policy_to_disabled(disabled, &context.beta_flags);
+    // 策略只插入关闭项；这里再合一次作为最终只增不减保证，live 重判不能撤销。
+    disabled.extend(deployment_closed.iter().cloned());
+    disabled.extend(current_explicit_closed.iter().cloned());
+
+    crate::session::executor::FrozenSessionData::from_frozen_parts(
+        context,
+        frozen.claude_local_md().map(Arc::from),
+    )
+}
+
+/// 在**首次派生**关闭集的入口处应用同一 beta 策略（新会话 MCP 环境早于 frozen 构建）。
 pub(crate) fn apply_kanban_flag_policy_to_disabled(
+    disabled: &mut std::collections::HashSet<String>,
+    beta_flags: &peri_acp_types::beta_flags::BetaFlags,
+) {
+    apply_kanban_policy(disabled, beta_flags);
+}
+
+fn apply_kanban_policy(
     disabled: &mut std::collections::HashSet<String>,
     beta_flags: &peri_acp_types::beta_flags::BetaFlags,
 ) {
@@ -286,6 +371,29 @@ pub(crate) fn apply_kanban_flag_policy_to_disabled(
     }
 }
 
+/// 当前 MetaHarness 中参与 coordinator / kanban 判定的显式关闭项。
+///
+/// 只挑与 beta 重放相关的能力/槽位；`PluginMiddleware` 等来源准入仍由冻结快照
+/// 决定（ARC-FROZEN-001），不因当前配置改写。
+pub(crate) fn coordinator_explicit_closures(
+    disabled: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    let relevant = [
+        KANBAN_CAPABILITY,
+        "workspace",
+        ChainSlot::Mcp.name(),
+        ChainSlot::Todo.name(),
+        ChainSlot::Coordinator.name(),
+    ];
+    disabled
+        .iter()
+        .filter(|key| relevant.contains(&key.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// v5 能力键；与 builtin 能力表 `name: "kanban"` 同一身份。
 pub(crate) const KANBAN_CAPABILITY: &str = "kanban";
 
@@ -296,6 +404,10 @@ fn kanban_closed(disabled: &std::collections::HashSet<String>) -> bool {
         || peri_acp_types::builtin_mcp::closed_capability_names(disabled.iter().map(String::as_str))
             .contains(KANBAN_CAPABILITY)
 }
+
+#[cfg(test)]
+#[path = "frozen_live_coordinator_test.rs"]
+mod live_coordinator_tests;
 
 /// 命令面与 handler 可用的单一判定：kanban 能力启用（flag 开启且未被能力关闭集关闭）。
 ///

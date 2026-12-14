@@ -10,14 +10,16 @@
 //! - flag 不是通用配置：常态能力参数用各自领域的 typed 字段表达；
 //! - flag 不是 MetaHarness：MetaHarness 关闭已默认装配的组件，flag 开启未默认启用
 //!   的能力；两者都服从配置权威面，注册表与消费面独立；
-//! - flag 不承载安全与数据兼容语义，也不做会话内热生效。
+//! - flag 不承载安全与数据兼容语义，也不做会话内热生效；唯一例外是
+//!   `coordinator-v1` 在 restore / fork 构造新会话生命周期时按当前配置重判。
 //!
 //! 所有条目默认值**恒为 false**，注册表不得声明默认开启条目。
 //!
 //! [`BetaFlags`] 是 resolve 投影（`覆盖.get(id).unwrap_or(false)`）的载体：由合并后
 //! settings 派生（`peri-config`），会话装配期读取一次后随冻结载体
 //! （`peri_agent::session::FrozenContext`）传播——执行路径不重读配置、不解析 flag
-//! 语义。
+//! 语义。restore / fork 时 `coordinator-v1` 例外地从当前配置重取，其余条目仍用
+//! 冻结值；当前显式/部署关闭集最后合入且不能由重判撤销（见设计 §消费契约）。
 
 use std::collections::BTreeMap;
 

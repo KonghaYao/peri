@@ -60,7 +60,7 @@ flowchart TD
 
 [模式装配](../../peri-swarm/src/bootstrap/modes.rs)选定 [`DeploymentCapabilityProfile`](../../peri-swarm/src/actor/runtime/capabilities.rs)。`ActorServiceConfig` 必须显式指定配置，后续的创建、冷恢复和替换共用该值。[宿主装配](../../peri-swarm/src/actor/runtime/host_open.rs)同时提供 `HostCapabilities` 和 `drive_cron_tick`。两种模式均使用 `bare: false`。本机运行与 CLI 的 `--bare` 精简模式是两个独立概念。
 
-[ACP 装配策略](../../peri-acp/src/host/assemble/capability_policy.rs)对 `closed_builtin` 中的未知名称报错。部署显式关闭的内置能力与 `builtin_mcp`、`cron` 等总开关导致的关闭项合并，和会话冻结的限制一起生效。恢复时仅收紧运行中的能力，不重写已有冻结快照。技能面仍由会话策略派生，技能目录依赖 workspace 资源。`coordinator-v1` 默认关闭，启用时看板根取会话的 `workspace.root`。
+[ACP 装配策略](../../peri-acp/src/host/assemble/capability_policy.rs)对 `closed_builtin` 中的未知名称报错。部署显式关闭的内置能力与 `builtin_mcp`、`cron` 等总开关导致的关闭项合并，和会话冻结的限制一起生效。恢复/fork 先按冻结快照重放，再合入当前显式关闭集与当前部署关闭集（只增不减），并按当前配置重判 `coordinator-v1`；其他 beta flag 与持久化字节保持不变。live 重判不能重新打开当前显式或部署关闭的能力；旧快照中来源不明的 Todo 关闭保守保留（可能与新建会话不同，见 [05 的不可区分限制](05-beta-flags.md#旧快照的不可区分限制)）。技能面仍由会话策略派生，技能目录依赖 workspace 资源。`coordinator-v1` 默认关闭，启用时看板根取会话的 `workspace.root`。
 
 ### 实现边界
 
