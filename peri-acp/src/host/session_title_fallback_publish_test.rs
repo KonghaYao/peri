@@ -1,6 +1,118 @@
 //! Fallback commit and notification publication race regressions.
 
 use super::*;
+use crate::transport::types::AcpError;
+use crate::transport::AcpTransport;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::atomic::AtomicBool;
+
+struct FlakyTransport {
+    fail_next: AtomicBool,
+    attempts: AtomicUsize,
+    titles: std::sync::Mutex<Vec<String>>,
+}
+
+impl FlakyTransport {
+    fn failing_once() -> Self {
+        Self {
+            fail_next: AtomicBool::new(true),
+            attempts: AtomicUsize::new(0),
+            titles: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
+    fn titles(&self) -> Vec<String> {
+        self.titles.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AcpTransport for FlakyTransport {
+    async fn send_request(&self, _method: &str, _params: Value) -> Result<Value, AcpError> {
+        Ok(json!({}))
+    }
+
+    async fn send_notification(&self, _method: &str, params: Value) -> Result<(), AcpError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(AcpError::new(-32603, "forced notification failure"));
+        }
+        if let Some(title) = params["update"]["title"].as_str() {
+            self.titles.lock().unwrap().push(title.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn recv(&self) -> Option<crate::transport::types::IncomingMessage> {
+        None
+    }
+
+    async fn send_response(
+        &self,
+        _id: crate::transport::types::RequestId,
+        _result: Result<Value, AcpError>,
+    ) -> Result<(), AcpError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_fallback_notification_is_retried_after_a_later_attempt() {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .with_status(400)
+        .with_body("bad request")
+        .create_async()
+        .await;
+    let url = server.url();
+    let h = ActivationHarness::assemble(&url, server, mock).await;
+    let slot = title_slot(&h).await;
+    let flaky = Arc::new(FlakyTransport::failing_once());
+    let transport: Arc<dyn AcpTransport> = flaky.clone();
+    {
+        let naming = crate::host::session_title::SessionTitle::new(
+            Arc::clone(&slot),
+            &h.session_id,
+            &h.cfg,
+            &transport,
+            true,
+        );
+        naming.observe(&MessageContent::text("hello"));
+    }
+    wait_for_stored_title(&h, "hello").await;
+    wait_for_worker_idle(&slot).await;
+    assert_eq!(flaky.attempts(), 1);
+    assert!(flaky.titles().is_empty());
+    {
+        let naming = crate::host::session_title::SessionTitle::new(
+            Arc::clone(&slot),
+            &h.session_id,
+            &h.cfg,
+            &transport,
+            true,
+        );
+        naming.observe(&MessageContent::text(QUESTION));
+    }
+    wait_for_worker_idle(&slot).await;
+    assert_eq!(flaky.attempts(), 2);
+    assert_eq!(flaky.titles(), vec!["hello".to_owned()]);
+    assert_eq!(
+        h.cfg
+            .session_resources
+            .load_session_meta(&h.session_id)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("hello")
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generation_waits_for_fallback_publication_before_checking_replaceability() {

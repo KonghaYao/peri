@@ -415,13 +415,15 @@ impl SessionTitle {
             if already_handled {
                 return;
             }
-            notify::send_session_info_update_with_title(
+            let delivered = notify::send_session_info_update_with_title(
                 self.transport.as_ref(),
                 &self.session_id,
                 Some(title),
             )
             .await;
-            self.slot.attempts.lock().fallback_notified = true;
+            if delivered {
+                self.slot.attempts.lock().fallback_notified = true;
+            }
             tracing::info!(
                 session_id = %self.session_id,
                 attempt,
@@ -442,13 +444,15 @@ impl SessionTitle {
                     hooks.fallback_committed.notify_one();
                     hooks.release_fallback.notified().await;
                 }
-                notify::send_session_info_update_with_title(
+                let delivered = notify::send_session_info_update_with_title(
                     self.transport.as_ref(),
                     &self.session_id,
                     Some(&fallback),
                 )
                 .await;
-                self.slot.attempts.lock().fallback_notified = true;
+                if delivered {
+                    self.slot.attempts.lock().fallback_notified = true;
+                }
                 tracing::info!(
                     session_id = %self.session_id,
                     attempt,
@@ -563,7 +567,7 @@ impl SessionTitle {
         };
         match result {
             Ok(true) => {
-                notify::send_session_info_update_with_title(
+                let _ = notify::send_session_info_update_with_title(
                     self.transport.as_ref(),
                     &self.session_id,
                     Some(name),
@@ -609,7 +613,7 @@ pub(super) async fn rename(
     if let Some(slot) = slot {
         slot.cancel();
     }
-    notify::send_session_info_update_with_title(transport.as_ref(), &id, Some(name)).await;
+    let _ = notify::send_session_info_update_with_title(transport.as_ref(), &id, Some(name)).await;
     Ok(json!({"sessionId": id, "title": name}))
 }
 

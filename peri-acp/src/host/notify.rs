@@ -338,8 +338,13 @@ pub(crate) async fn send_config_option_update(
         "sessionId": session_id,
         "update": update_value,
     });
-    super::diagnostics::send_session_update(transport, session_id, "config_option_update", payload)
-        .await;
+    let _ = super::diagnostics::send_session_update(
+        transport,
+        session_id,
+        "config_option_update",
+        payload,
+    )
+    .await;
 }
 
 /// 命令投影的部署过滤：stdio 隐藏 rewind/clear。命令本身仍注册。
@@ -430,7 +435,7 @@ pub(crate) async fn send_available_commands_update(
                 "sessionId": sid,
                 "update": update_value,
             });
-            super::diagnostics::send_session_update(
+            let _ = super::diagnostics::send_session_update(
                 tx.as_ref(),
                 &sid,
                 "available_commands_update",
@@ -453,7 +458,7 @@ pub(crate) async fn send_available_commands_update(
         "sessionId": session_id,
         "update": update_value,
     });
-    super::diagnostics::send_session_update(
+    let _ = super::diagnostics::send_session_update(
         transport.as_ref(),
         session_id,
         "available_commands_update",
@@ -497,16 +502,17 @@ pub(crate) async fn send_session_info_update(
     transport: &dyn crate::transport::AcpTransport,
     session_id: &str,
 ) {
-    send_session_info_update_with_title(transport, session_id, None).await;
+    let _ = send_session_info_update_with_title(transport, session_id, None).await;
 }
 
 /// Push a `SessionInfoUpdate` notification with an optional title override.
 /// Called from the `session/rename` handler and the first automatic title commit.
+/// Returns whether delivery succeeded; serialization failure is logged and returns false.
 pub(crate) async fn send_session_info_update_with_title(
     transport: &dyn crate::transport::AcpTransport,
     session_id: &str,
     title: Option<&str>,
-) {
+) -> bool {
     use agent_client_protocol_schema::v2::SessionInfoUpdate;
     let mut info = SessionInfoUpdate::new().updated_at(peri_time::now_utc_rfc3339());
     if let Some(t) = title {
@@ -517,7 +523,7 @@ pub(crate) async fn send_session_info_update_with_title(
         Ok(p) => p,
         Err(e) => {
             tracing::error!(error = %e, "Failed to serialize SessionInfoUpdate");
-            return;
+            return false;
         }
     };
     let payload = serde_json::json!({
@@ -525,7 +531,7 @@ pub(crate) async fn send_session_info_update_with_title(
         "update": update_value,
     });
     super::diagnostics::send_session_update(transport, session_id, "session_info_update", payload)
-        .await;
+        .await
 }
 // test
 

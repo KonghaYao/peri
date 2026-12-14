@@ -81,16 +81,20 @@ pub(super) async fn send_session_update(
     session_id: &str,
     update_kind: &str,
     payload: Value,
-) {
-    if let Err(error) = transport.send_notification("session/update", payload).await {
-        tracing::error!(
-            method = "session/update",
-            session_id,
-            update_kind,
-            code = error.code,
-            error = %error.message,
-            "ACP notification delivery failed"
-        );
+) -> bool {
+    match transport.send_notification("session/update", payload).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::error!(
+                method = "session/update",
+                session_id,
+                update_kind,
+                code = error.code,
+                error = %error.message,
+                "ACP notification delivery failed"
+            );
+            false
+        }
     }
 }
 
