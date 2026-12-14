@@ -76,6 +76,7 @@ impl StubModel {
         self.main_calls.load(Ordering::SeqCst)
     }
 
+    /// Delay main-turn model responses only; background helpers answer immediately.
     fn set_delay(&self, millis: u64) {
         self.delay_ms.store(millis, Ordering::SeqCst);
     }
@@ -150,10 +151,8 @@ async fn stub_chat(State(stub): State<Arc<StubModel>>, body: Bytes) -> Response 
     if crate::state_store_support::is_background_helper(&request) {
         // Peri's prediction/title helper runs beside the turn; it must not
         // shift the deterministic turn text or the recorded request counts.
-        let delay = stub.delay_ms.load(Ordering::SeqCst);
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
+        // `set_delay` simulates main-turn model latency only: helpers answer
+        // immediately so they cannot outlive the host shutdown budget.
         return sse_response(&[format!("{TURN_PREFIX}helper")], 0, "helper");
     }
     // Record the request before sleeping: `main_calls` is the in-flight
