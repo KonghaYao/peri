@@ -326,8 +326,8 @@ async fn run_child_until_terminal_inner(
 
         // Read the queue after the registry: a task can disappear only after
         // its result has been accepted. A failed read cannot establish success.
+        // 活动快照不参与该判定，须在 await 之后读取用于 deadline，见下。
         let unsettled = manager.has_unsettled_tasks();
-        let tasks = manager.registry().child_activity();
         let required = match context.session.queue.has_required_for_run(&execution).await {
             Ok(required) => required,
             Err(error) => {
@@ -335,6 +335,9 @@ async fn run_child_until_terminal_inner(
                 continue;
             }
         };
+        // 快照用于 deadline 决策，必须在 await 之后重读：投递可能已经完成，
+        // 旧快照会把已到期的 delivery deadline 留在原地，导致有输入还先 handoff。
+        let tasks = manager.registry().child_activity();
         if !unsettled
             && !required
             && context.async_ctx.received_after_deadline.lock().is_empty()

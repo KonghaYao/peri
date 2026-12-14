@@ -335,6 +335,7 @@ async fn run_waiting_lead(shell_seconds: Option<u64>) {
         settle_nested_task(&child, &manager, &ticket);
         std::future::pending::<()>().await;
     };
+    let started = tokio::time::Instant::now();
     let outcome = tokio::select! {
         () = worker => unreachable!(),
         outcome = crate::session::subagent::child_runner::run_child_until_terminal(built.context, 10, &child) => outcome,
@@ -344,9 +345,13 @@ async fn run_waiting_lead(shell_seconds: Option<u64>) {
         permit.finish(Ok(()));
     }
     if shell_seconds == Some(300) {
-        assert!(
-            matches!(outcome, ChildRunOutcome::HandedOff { .. }),
-            "{outcome:?}"
+        let ChildRunOutcome::HandedOff { receipt } = outcome else {
+            panic!("a stalled shell must hand off at its deadline: {outcome:?}");
+        };
+        assert!(started.elapsed() >= Duration::from_secs(120));
+        assert_eq!(
+            receipt.reason,
+            super::ChildHandoffReason::SettlementDeadline
         );
         return;
     }
