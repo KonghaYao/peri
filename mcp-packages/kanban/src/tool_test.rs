@@ -579,3 +579,107 @@ async fn test_kanban_tool_retry_increments_attempts_and_requires_ready() {
         "retry clears the previous failure reason"
     );
 }
+
+#[tokio::test]
+async fn test_kanban_tool_replayed_running_receipt_keeps_verifying() {
+    let fixture = Fixture::new();
+    let tool = &fixture.tool;
+    let goal_id = create_goal(tool, "Replay", "P1").await;
+    let task_id = add_task(
+        tool,
+        &goal_id,
+        "Replay task",
+        Some(vec!["item"]),
+        None,
+        None,
+    )
+    .await;
+    ok(
+        tool,
+        json!({"action": "update_task", "goal_id": goal_id, "task_id": task_id, "status": "ready"}),
+    )
+    .await;
+    let running = mark_running(tool, &goal_id, &task_id).await;
+    let executor = running["task"]["executor_task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child = running["task"]["child_thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mark_verifying(tool, &goal_id, &task_id).await;
+
+    // 重放已消费的 running 回执属于同一次执行：不能抹掉 verifier 回执或重开执行。
+    let replayed = ok(
+        tool,
+        json!({
+            "action": "update_task",
+            "goal_id": goal_id,
+            "task_id": task_id,
+            "status": "running",
+            "executor_task_id": executor.clone(),
+            "child_thread_id": child.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(replayed["task"]["status"], "verifying");
+    assert_eq!(replayed["task"]["attempts"], 1);
+    assert_eq!(replayed["task"]["executor_task_id"], executor);
+    assert_eq!(replayed["task"]["child_thread_id"], child);
+    assert_eq!(
+        replayed["task"]["verifier_task_id"],
+        format!("verify-{task_id}")
+    );
+
+    let detail = task_detail(tool, &goal_id, &task_id).await;
+    assert_eq!(detail["task"]["status"], "verifying");
+    assert_eq!(detail["task"]["attempts"], 1);
+    assert_eq!(detail["task"]["executor_task_id"], executor);
+    assert_eq!(detail["task"]["child_thread_id"], child);
+    assert_eq!(
+        detail["task"]["verifier_task_id"],
+        format!("verify-{task_id}")
+    );
+}
+
+#[tokio::test]
+async fn test_kanban_tool_fresh_dispatch_ids_restart_from_verifying() {
+    let fixture = Fixture::new();
+    let tool = &fixture.tool;
+    let goal_id = create_goal(tool, "Retry from verifying", "P1").await;
+    let task_id = add_task(tool, &goal_id, "Retry task", Some(vec!["item"]), None, None).await;
+    ok(
+        tool,
+        json!({"action": "update_task", "goal_id": goal_id, "task_id": task_id, "status": "ready"}),
+    )
+    .await;
+    mark_running(tool, &goal_id, &task_id).await;
+    mark_verifying(tool, &goal_id, &task_id).await;
+
+    // 新的 executor/child 表示真实重试：切回 running 并清掉上一轮的 verifier 回执。
+    let retried = ok(
+        tool,
+        json!({
+            "action": "update_task",
+            "goal_id": goal_id,
+            "task_id": task_id,
+            "status": "running",
+            "executor_task_id": "bg-retry-2",
+            "child_thread_id": "child-retry-2",
+        }),
+    )
+    .await;
+    assert_eq!(retried["task"]["status"], "running");
+    assert_eq!(retried["task"]["attempts"], 2);
+    assert_eq!(retried["task"]["executor_task_id"], "bg-retry-2");
+    assert_eq!(retried["task"]["child_thread_id"], "child-retry-2");
+    assert!(
+        retried["task"].get("verifier_task_id").is_none(),
+        "fresh dispatch clears the previous verifier receipt"
+    );
+
+    let detail = task_detail(tool, &goal_id, &task_id).await;
+    assert_eq!(detail["task"]["status"], "running");
+    assert!(detail["task"].get("verifier_task_id").is_none());
+}

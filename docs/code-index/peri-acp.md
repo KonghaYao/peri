@@ -1,6 +1,6 @@
 # peri-acp 代码索引
 
-更新：2026-11-24
+更新：2026-12-14
 
 部署能力从 `src/host/assemble/capability_policy.rs` 进入创建与恢复流程，配置错误直接拒绝。会话 Cron 的退役查询通过 `_peri/cron_activity` 只在进程内使用。
 
@@ -103,7 +103,7 @@ workspace 资源输入从本次选中 `ConfigSource` 的资源投影取关闭位
 close/delete 成功响应发送后释放。拒绝使用 `-32010` 与稳定 `data.reason`。通知分发已按职责移到
 `host/server_loop/notification.rs`。进入会话恢复仅在 partition 含 working child 时由
 `host/recovery/coordinator.rs` 读取整棵 session tree；内部 child 装配不经过 wire gate。
-`host/prepared_session_inputs.rs::restrict_restored_child` 让隐藏子线程冷恢复后继续使用工作区看板，不从根快照继承向下委派能力。外部集成
+`host/prepared_session_inputs.rs::restrict_restored_child` 让隐藏子线程冷恢复后继续使用工作区看板，不从根快照继承向下委派能力。`host/recovery/runtime_binding.rs::waiting_for_child_results` 在自动续跑前复核直属子线程的投递目标和工作状态，避免中间层提前向上回报。外部集成
 必须在切换前自行 `session/close`/`delete` 当前会话；Peri 不自动回收旧会话，未按约定关闭的
 资源驻留或泄露由客户端承担，边界见 [会话生命周期](../design/40-acp-protocol.md#21-会话生命周期)。
 成功 close/delete 会回收本会话的执行句柄（`Controller::destroy_session`）、caps 与 prompt

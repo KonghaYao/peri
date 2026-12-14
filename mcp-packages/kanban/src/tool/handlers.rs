@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// 判断 `running` 请求是否只是重放 `Verifying` 尝试已绑定的执行回执。
+///
+/// 不变量：verifier 回执属于同一次执行。重放原 `running` 回执（executor/child
+/// 与已绑定值一致）不表示新一轮执行，必须按同一次执行的幂等重放处理。
+fn is_dispatch_receipt_replay(
+    task: &Task,
+    next: TaskStatus,
+    executor: Option<&str>,
+    child: Option<&str>,
+) -> bool {
+    if next != TaskStatus::Running || task.status != TaskStatus::Verifying {
+        return false;
+    }
+    let (Some(executor), Some(child)) = (executor, child) else {
+        return false;
+    };
+    let (Some(bound_executor), Some(bound_child)) = (&task.executor_task_id, &task.child_thread_id)
+    else {
+        return false;
+    };
+    clean_opt(executor.to_string()).as_ref() == Some(bound_executor)
+        && clean_opt(child.to_string()).as_ref() == Some(bound_child)
+}
+
 /// 只在合法进入新执行或验证阶段时重绑对应回执。同阶段允许重放及补齐缺失引用。
 fn bind_dispatch_receipts(
     task: &mut Task,
@@ -10,6 +34,11 @@ fn bind_dispatch_receipts(
     child: Option<String>,
     verifier: Option<String>,
 ) -> Result<(), KanbanError> {
+    // Verifying 阶段重放同一条 running 回执时保留全部字段：若继续走下面的清理
+    // 分支，verifier_task_id 会被抹掉，等于把已完成验证的尝试当成新执行重启。
+    if is_dispatch_receipt_replay(task, next, executor.as_deref(), child.as_deref()) {
+        return Ok(());
+    }
     if next != task.status {
         match next {
             TaskStatus::Running => {
@@ -303,6 +332,16 @@ impl KanbanTool {
         let mut next = args.status.unwrap_or(current);
         if next != current && !current.can_transition_to(next) {
             return Err(task_transition_error(&goal.tasks[index], next));
+        }
+        // 同回执重放保持原状态：不重开执行、不累计 attempts，也不清理 verifier 回执。
+        // 真实重试必须携带新的 executor/child id，仍走下面的 Running 路径。
+        if is_dispatch_receipt_replay(
+            &goal.tasks[index],
+            next,
+            args.executor_task_id.as_deref(),
+            args.child_thread_id.as_deref(),
+        ) {
+            next = current;
         }
 
         let replay = (next == current

@@ -426,19 +426,23 @@ pub(crate) async fn run_continuation_scheduler(
         let Some(req) = recv_until_shutdown(&mut rx, &shutdown).await else {
             break;
         };
-        // eligibility：先在锁内复制环境与关闭事实，释放锁后再查询激活水位。
-        let (environment, closing) = {
+        // 查询期间可能发生恢复早失败、Stop 或新输入。旧请求不能获得新代次。
+        let (environment, observed_epoch) = {
             let sessions = sessions.lock().await;
-            match sessions.get(&req.session_id) {
-                Some(state) => (state.environment.clone(), state.closing),
-                None => (None, false),
-            }
+            let Some(state) = sessions.get(&req.session_id).filter(|state| !state.closing) else {
+                drop(sessions);
+                allow_recovery_readmission(&cfg, &req);
+                continue;
+            };
+            (state.environment.clone(), state.continuation_epoch)
         };
-        if closing {
-            mark_recovery_launch_failed(&cfg, &req);
+        let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(&cfg);
+        // 冷恢复的中间层在任何自动续跑消费资格之前等待。结果入队会再次唤醒，
+        // 若子线程未能启动，下一次显式进入仍可采纳原提醒。
+        if super::recovery::waiting_for_child_results(local, &req.session_id).await {
+            allow_recovery_readmission(local, &req);
             continue;
         }
-        let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(&cfg);
         if req.mq_steering || req.pending_result {
             let mq_allowed = if req.mq_steering {
                 match super::activation::mq_steering_allowed_checked(local, &req.session_id).await {
@@ -462,19 +466,21 @@ pub(crate) async fn run_continuation_scheduler(
             let result_allowed = !req.pending_result
                 || super::activation::result_allowed(local, &req.session_id).await;
             if !mq_allowed || !result_allowed {
-                mark_recovery_launch_failed(&cfg, &req);
+                allow_recovery_readmission(&cfg, &req);
                 continue;
             }
         }
         let epoch = {
             let mut sessions = sessions.lock().await;
             match sessions.get_mut(&req.session_id) {
-                Some(state) if !state.closing => take_continuation_for_request(state, &req),
+                Some(state) if !state.closing && state.continuation_epoch == observed_epoch => {
+                    take_continuation_for_request(state, &req)
+                }
                 _ => None,
             }
         };
         let Some(epoch) = epoch else {
-            mark_recovery_launch_failed(&cfg, &req);
+            allow_recovery_readmission(&cfg, &req);
             continue;
         };
         info!(
@@ -530,20 +536,20 @@ pub(crate) async fn run_continuation_scheduler(
         );
         if let Err(error) = admitted {
             tracing::error!(session_id = %req.session_id, error = ?error, "continuation task admission failed");
-            mark_recovery_launch_failed(&cfg, &req);
+            allow_recovery_readmission(&cfg, &req);
         }
     }
 }
 
-/// 恢复启动请求没有进入 dispatch：写进程内失败事实，供下一次显式进入重试。
+/// 恢复请求在 dispatch 前延期或失败，允许下次显式进入重新准入。
 ///
 /// 只认 `recovery` 来源，普通 bg/steering 续跑的跳过不影响恢复准入。
-fn mark_recovery_launch_failed(cfg: &AcpServerConfig, req: &ContinuationRequest) {
+fn allow_recovery_readmission(cfg: &AcpServerConfig, req: &ContinuationRequest) {
     if !req.recovery {
         return;
     }
     if let Some(runtime) = cfg.session_manager.get_session(&req.session_id) {
-        runtime.mark_recovery_launch_failed();
+        runtime.allow_recovery_readmission();
     }
 }
 

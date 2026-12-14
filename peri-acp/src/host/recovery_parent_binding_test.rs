@@ -120,7 +120,7 @@ async fn repeated_recovery_registration_is_deduplicated() {
         .session_manager
         .get_session("child-b")
         .expect("child session is published")
-        .record_recovery_parent(ThreadId::from(root.clone()), None);
+        .record_recovery_parent(ThreadId::from(root.clone()), None, &[]);
     let parent_manager = harness
         .cfg
         .session_manager
@@ -253,7 +253,7 @@ async fn parent_entry_adopts_an_already_running_recovered_child() {
             .session_manager
             .get_session("child-c")
             .expect("child session is published")
-            .record_recovery_parent(ThreadId::from("child-b"), None),
+            .record_recovery_parent(ThreadId::from("child-b"), None, &[]),
         "模拟 C 已在运行且等待结算"
     );
     let recovery = harness.recovery();
@@ -343,7 +343,7 @@ async fn parent_stop_cancels_cascade_recovered_child_and_persists_stopped() {
         .session_manager
         .get_session("child-b")
         .expect("child session is published")
-        .record_recovery_parent(ThreadId::from(root.clone()), None);
+        .record_recovery_parent(ThreadId::from(root.clone()), None, &[]);
     assert!(recovery::register_recovered_child_for_turn(
         &harness.cfg,
         &harness.sessions,
@@ -410,7 +410,7 @@ async fn parent_close_cancels_recovered_child_registration() {
         .session_manager
         .get_session("child-b")
         .expect("child session is published")
-        .record_recovery_parent(ThreadId::from(root.clone()), None);
+        .record_recovery_parent(ThreadId::from(root.clone()), None, &[]);
     assert!(recovery::register_recovered_child_for_turn(
         &harness.cfg,
         &harness.sessions,
@@ -611,7 +611,7 @@ async fn independent_recovered_child_keeps_inbox_and_survives_parent_stop() {
         .session_manager
         .get_session("child-b")
         .unwrap()
-        .record_recovery_parent(root.clone(), None);
+        .record_recovery_parent(root.clone(), None, &[]);
     assert!(recovery::register_recovered_child_for_turn(
         &harness.cfg,
         &harness.sessions,

@@ -23,6 +23,7 @@ impl SessionBoundAssembler {
 impl SubAgentTool {
     /// Only a newly created top-level lead can own worker sessions. Rebuilding
     /// a tool catalog on resume never promotes a thread based on its title.
+    ///
     /// `result_large_err`：调用方 `invoke_background_agent` 对外只剩 `Box<dyn Error>`，
     /// lint 只是看穿了 `?` 的装箱转换；错误类型属于 Agent 工具契约，不在这里额外装箱。
     #[allow(clippy::result_large_err)]

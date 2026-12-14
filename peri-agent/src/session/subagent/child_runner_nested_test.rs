@@ -14,8 +14,8 @@ use crate::tools::BaseTool;
 
 use peri_acp_types::tasks::BgTaskKind;
 use peri_acp_types::tasks::BgTaskRegistration;
-use peri_acp_types::tasks::TaskManager as TaskManagerPort;
-use std::sync::atomic::AtomicUsize;
+use peri_acp_types::tasks::{TaskManager as TaskManagerPort, TaskRegistrationTicket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -275,26 +275,29 @@ async fn stalled_shell_keeps_its_deadline_alongside_live_worker() {
     run_waiting_lead(Some(300)).await;
 }
 
-async fn run_waiting_lead(shell_seconds: Option<u64>) {
-    use super::{
-        make_child, nested_context, nested_result, permit_for, settle_nested_task,
-        ChildSettlementWindow,
-    };
-    use std::sync::atomic::Ordering;
-
-    let manager = Arc::new(TaskManager::new());
-    let child = make_child(manager.clone(), true);
-    let ticket = TaskManagerPort::register_live_agent(
-        manager.as_ref(),
+fn register_worker(manager: &TaskManager, id: &str) -> TaskRegistrationTicket {
+    TaskManagerPort::register_live_agent(
+        manager,
         peri_acp_types::tasks::LiveAgentRegistration {
-            task_id: "nested-task".into(),
-            child_thread_id: "worker".into(),
+            task_id: id.into(),
+            child_thread_id: format!("worker-{id}"),
             summary: "nested work".into(),
             queue: crate::session::MessageQueue::new(),
             cancel: tokio_util::sync::CancellationToken::new(),
         },
     )
-    .unwrap();
+    .expect("register live worker")
+}
+
+async fn run_waiting_lead(shell_seconds: Option<u64>) {
+    use super::{
+        make_child, nested_context, nested_result, permit_for, settle_nested_task,
+        ChildSettlementWindow,
+    };
+
+    let manager = Arc::new(TaskManager::new());
+    let child = make_child(manager.clone(), true);
+    let ticket = register_worker(&manager, "nested-task");
     let shell = shell_seconds.map(|seconds| {
         let ticket = TaskManagerPort::register(
             manager.as_ref(),
@@ -351,4 +354,182 @@ async fn run_waiting_lead(shell_seconds: Option<u64>) {
     assert!(!window.is_started(), "a second wave must still be possible");
     assert!(initial_calls.load(Ordering::SeqCst) >= 1);
     assert_eq!(result_calls.load(Ordering::SeqCst), 1);
+}
+
+/// 在认领终态后、MQ 准入前暂停投递，确保 lead 首次检查时看到 Completing。
+async fn completing_worker(child: &Session, manager: Arc<TaskManager>) -> impl FnOnce() {
+    use crate::session::bg_complete::{queue_terminal_delivery, task_bg_complete_callback};
+
+    let ticket = register_worker(&manager, "nested-task");
+    manager.confirm_external_execution_stopped(&ticket);
+    let delivery = task_bg_complete_callback(queue_terminal_delivery(child.queue().clone()));
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gate = parking_lot::Mutex::new(Some((entered_tx, release_rx)));
+    let worker = std::thread::spawn(move || {
+        let gated = Arc::new(
+            move |result: &crate::agent::events::BackgroundTaskResult, kind| {
+                let (signal, wait) = gate.lock().take().expect("one terminal delivery");
+                signal.send(()).expect("runner awaits delivery");
+                wait.recv().expect("release terminal delivery");
+                delivery(result, kind)
+            },
+        );
+        assert!(manager
+            .settle_completed(&ticket, super::nested_result(), gated)
+            .unwrap());
+    });
+    entered.await.expect("worker entered completion callback");
+    move || {
+        release.send(()).expect("worker is still delivering");
+        worker.join().expect("worker completion committed");
+    }
+}
+
+struct TwoWaveLead {
+    manager: Arc<TaskManager>,
+    next_worker: tokio::sync::mpsc::UnboundedSender<TaskRegistrationTicket>,
+    consumed: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ReactLLM for TwoWaveLead {
+    async fn generate_reasoning(
+        &self,
+        messages: &[crate::messages::BaseMessage],
+        _tools: &[&dyn BaseTool],
+        _streaming: Option<StreamingContext>,
+    ) -> crate::error::AgentResult<Reasoning> {
+        if messages
+            .iter()
+            .any(|m| m.content().contains("second-result"))
+        {
+            assert_eq!(self.consumed.fetch_add(1, Ordering::SeqCst), 1);
+        } else if messages
+            .iter()
+            .any(|m| m.content().contains("nested-result"))
+        {
+            assert_eq!(self.consumed.fetch_add(1, Ordering::SeqCst), 0);
+            self.next_worker
+                .send(register_worker(&self.manager, "second"))
+                .unwrap();
+        }
+        Ok(Reasoning::with_answer("", "lead response"))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn completing_worker_result_can_launch_another_long_wave() {
+    use crate::session::bg_complete::{queue_terminal_delivery, task_bg_complete_callback};
+
+    let manager = Arc::new(TaskManager::new());
+    let child = super::make_child(manager.clone(), true);
+    let release = completing_worker(&child, manager.clone()).await;
+    let (next_worker, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let lead = Arc::new(TwoWaveLead {
+        manager: manager.clone(),
+        next_worker,
+        consumed: AtomicUsize::new(0),
+    });
+    let mut built = super::fixed_context(&child, "lead");
+    built.context.runtime.llm = lead.clone();
+    let permit = super::permit_for(&child, &built.context).unwrap();
+    let workers = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        release();
+        let ticket = started
+            .recv()
+            .await
+            .expect("lead launched the second worker");
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        manager.confirm_external_execution_stopped(&ticket);
+        let mut result = super::nested_result();
+        result.task_id = "second".into();
+        result.output = "second-result".into();
+        let delivery = task_bg_complete_callback(queue_terminal_delivery(child.queue().clone()));
+        assert!(manager.settle_completed(&ticket, result, delivery).unwrap());
+        std::future::pending::<()>().await;
+    };
+    let outcome = tokio::select! {
+        () = workers => unreachable!(),
+        outcome = super::super::run_child_until_terminal(built.context, 10, &child) => outcome,
+        _ = tokio::time::sleep(Duration::from_secs(190)) => panic!("lead did not settle"),
+    };
+    permit.finish(Ok(()));
+    assert!(matches!(outcome, ChildRunOutcome::Settled), "{outcome:?}");
+    assert_eq!(lead.consumed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_worker_delivery_hands_off_at_deadline() {
+    let manager = Arc::new(TaskManager::new());
+    let child = super::make_child(manager.clone(), true);
+    let release = completing_worker(&child, manager.clone()).await;
+    let built = super::fixed_context(&child, "lead");
+    let permit = super::permit_for(&child, &built.context).unwrap();
+    let started = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(125),
+        super::super::run_child_until_terminal(built.context, 10, &child),
+    )
+    .await
+    .expect("a stalled completion must not keep the lead alive");
+    permit.finish(Ok(()));
+    release();
+    let ChildRunOutcome::HandedOff { receipt } = outcome else {
+        panic!("undelivered worker result must hand off: {outcome:?}");
+    };
+    assert!(started.elapsed() >= Duration::from_secs(120));
+    assert_eq!(
+        receipt.reason,
+        crate::session::subagent::ChildHandoffReason::SettlementDeadline
+    );
+    assert!(receipt
+        .tasks
+        .iter()
+        .any(|task| task.task_id == "nested-task"));
+    assert_eq!(
+        child.queue().len_sync(),
+        1,
+        "late result stays with this lead"
+    );
+}
+
+/// A quick sibling can wake the lead without completing its assignment.
+#[tokio::test(start_paused = true)]
+async fn out_of_order_workers_wake_lead_before_final_return() {
+    let manager = Arc::new(TaskManager::new());
+    let child = super::make_child(manager.clone(), true);
+    let slow = register_worker(&manager, "first");
+    let fast = register_worker(&manager, "second");
+    child.queue().push_sync(QueuedMessage::prompt(
+        MessageSource::UserInput,
+        crate::messages::BaseMessage::human("start both workers"),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let built = super::nested_context(&child, Arc::default(), calls.clone());
+    let permit = super::permit_for(&child, &built.context).unwrap();
+    let workers = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        manager.confirm_external_execution_stopped(&fast);
+        super::settle_nested_task(&child, &manager, &fast);
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "first result must wake lead"
+        );
+        manager.confirm_external_execution_stopped(&slow);
+        super::settle_nested_task(&child, &manager, &slow);
+        std::future::pending::<()>().await;
+    };
+    let outcome = tokio::select! {
+        () = workers => unreachable!(),
+        outcome = super::super::run_child_until_terminal(built.context, 10, &child) => outcome,
+        _ = tokio::time::sleep(Duration::from_secs(190)) => panic!("lead did not settle"),
+    };
+    permit.finish(Ok(()));
+    assert!(matches!(outcome, ChildRunOutcome::Settled), "{outcome:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(child.queue().len_sync(), 0);
 }

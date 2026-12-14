@@ -1,6 +1,6 @@
 # peri-middlewares 代码索引
 
-更新：2026-11-04
+更新：2026-12-14
 
 时间读取、有界等待及 MCP 周期 tick 的底层入口见 [peri-time 索引](peri-time.md)；预算、取消和错误分类仍由各 middleware 与 MCP 生命周期持有。
 
@@ -319,7 +319,7 @@ CI 回归：`assembly_once_scope_test.rs` 用原生 shell 与 UTF-8 日志验证
 - ARC-FROZEN-001：frozen 数据（frozen_claude_md / skills 冻结摘要 / system prompt）会话内不可漂移，SubAgent 复用（`with_frozen_data`/`with_frozen_summary`）
 - ARC-SERIAL-001：工具注册 / 序列化顺序确定（BTreeMap 工具表、稳定排序），不得依赖 HashMap 迭代序（prompt cache 前缀）
 - ARC-SECRET-001：secret 不写日志/错误/fixture；凭证已转入既有数据库，其 secret 保护与授权仍需验收，不能据此宣称共享数据库暴露、授权或 refresh 并发风险已解决（本页不修改 standards）
-- ARC-CANCEL-001：cancel 按 (session_id, turn_id, attempt_id) 三元组；lead 的 worker 使用 Cascade，顶层普通后台委派保留 Independent
+- ARC-CANCEL-001：cancel 按 (session_id, turn_id, attempt_id) 三元组定位为目标态，当前过渡路径是 `SessionManager::cancel_session`；lead 的 worker 使用 Cascade、顶层普通后台委派保留 Independent，选择见 `peri-middlewares/src/subagent/tool/execute_bg.rs` 的 `child_cancel_policy`
 - ARC-EVENT-001：事件链路单事实源 Agent 发射 → ACP 映射 → TUI 消费；SubAgent / Hook 事件须按 `source_agent_id` 归属
 - ARC-BOUNDARY-001：TUI 不得直驱 Agent 运行时；MCP pool / 初始化由 Agent 层会话路径持有（装配端口注入），TUI 仅经 ACP 命令面读取快照
 - ARC-HOST-SHUTDOWN-001：MCP pool lifecycle gate、external non-Clone task owner、weak callback/spawner 与有序关闭契约

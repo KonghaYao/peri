@@ -615,11 +615,12 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
 
     // 冷 child 恢复的本轮把终态、工作意图与结果消息交给一次原子结算（§5.3）：
     // 在 run_prompt 前标记，finish_prompt_turn 据此跳过独立的 work_state 写入。
-    let recovery_parent = cfg
+    let recovery_activation = cfg
         .session_manager
         .get_session(&prompt_session_id)
-        .and_then(|runtime| runtime.recovery_parent());
-    if recovery_parent.is_some() {
+        .filter(|runtime| runtime.recovery_parent().is_some())
+        .map(|runtime| Arc::clone(&runtime.activation));
+    if recovery_activation.is_some() {
         let mut sessions = sessions.lock().await;
         if let Some(state) = sessions.get_mut(&prompt_session_id) {
             state.recovery_settlement_pending = true;
@@ -731,6 +732,12 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 let recovery_attempt = recovery_settlement_pending || recovery_origin;
                 if never_finished && recovery_attempt {
                     recovery_early_failure = true;
+                    if let Some(activation) = &recovery_activation {
+                        // 同一提醒可同时触发 listener 与恢复启动门。撤销路由前
+                        // 先阻止旧请求在没有接收人的情况下再次执行。
+                        activation.pause_failed_child_recovery();
+                        state.continuation_epoch += 1;
+                    }
                 } else if never_finished {
                     abandoned_thread = Some(state.thread_id.clone());
                 }

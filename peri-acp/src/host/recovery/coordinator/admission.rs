@@ -64,7 +64,7 @@ impl HostSessionRecovery {
         // 这样 `discard`、响应失败或进程内表项被清理后，下一次进入仍能采纳旧提醒，
         // 而不会把它误判成永久 AlreadyRunning。
         //
-        // 上一次启动的 continuation 在 Receive 前失败时，进程内标记会说明「启动过但
+        // 上一次续跑在 Receive 前延期或失败时，进程内标记会说明「启动过但
         // 没跑起来」：此时清除 Launched 占位，按同一条提醒重新准入。只在这里消费
         // 标记，因此重试只由显式进入触发，不形成恢复循环。
         let launch_failed = self.take_recovery_launch_failed(session_id).await;
@@ -198,7 +198,7 @@ impl HostSessionRecovery {
         // 收尾都能投递一次（不依赖哪一条续跑请求真正跑到）。
         if let Some(parent) = parent.clone() {
             if let Some(runtime) = self.manager.get_session(session_id) {
-                if !runtime.record_recovery_parent(parent, settlement_seed) {
+                if !runtime.record_recovery_parent(parent, settlement_seed, direct_children) {
                     // 上一轮已登记父任务但尚未结算：不得覆盖它的投递与任务身份。
                     if let Some(outcome) = &enqueued {
                         withdraw_new_reminder(&queue, outcome).await;
@@ -304,7 +304,7 @@ impl HostSessionRecovery {
         )
     }
 
-    /// 读取并清除「上一次恢复启动在 Receive 前失败」的进程内事实。
+    /// 读取并清除「上一次恢复在 Receive 前延期或失败」的进程内事实。
     ///
     /// 标记由 prompt dispatch 在恢复 continuation 早失败时写入；只有显式进入读取，
     /// 且 take 语义保证同一次失败最多触发一次重新准入。

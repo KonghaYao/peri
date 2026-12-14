@@ -26,18 +26,41 @@ pub use background_task_registry::BgTaskInfo;
 
 pub use background_task_registry::BackgroundTaskRegistry;
 
+#[derive(Default)]
+pub(crate) struct ChildActivity {
+    pub running_worker: bool,
+    pub delivering_worker: bool,
+    pub other: bool,
+}
+
 impl BackgroundTaskRegistry {
-    /// A lead awaiting a live worker is still executing its assignment. Orphaned
-    /// tickets, cancelled agents and ordinary background jobs need bounded cleanup.
-    pub(crate) fn waiting_on_live_workers(&self) -> bool {
+    /// Distinguish executing workers from terminal delivery and ordinary cleanup
+    /// in one snapshot. A registered worker can finish while its lead is busy.
+    pub(crate) fn child_activity(&self) -> ChildActivity {
         use peri_acp_types::tasks::BgTaskKind;
 
-        self.tasks.lock().values().any(|task| {
-            task.kind == BgTaskKind::Agent
-                && matches!(task.status, BackgroundTaskStatus::Running)
-                && task.agent_inbox.is_some()
-                && task.cancel_token.as_ref().is_some_and(|t| !t.is_cancelled())
-                && !matches!(&task.cancel_handle, BgCancelHandle::Abort(handle) if handle.is_finished())
-        })
+        let mut activity = ChildActivity::default();
+        for task in self.tasks.lock().values() {
+            if !projection::is_active_status(&task.status) {
+                continue;
+            }
+            if task.kind == BgTaskKind::Agent && task.agent_inbox.is_some() {
+                if matches!(task.status, BackgroundTaskStatus::Completing) {
+                    activity.delivering_worker = true;
+                    continue;
+                }
+                if task
+                    .cancel_token
+                    .as_ref()
+                    .is_some_and(|t| !t.is_cancelled())
+                    && !matches!(&task.cancel_handle, BgCancelHandle::Abort(handle) if handle.is_finished())
+                {
+                    activity.running_worker = true;
+                    continue;
+                }
+            }
+            activity.other = true;
+        }
+        activity
     }
 }

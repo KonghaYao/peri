@@ -86,7 +86,20 @@ flowchart TD
 
 - 顶层新建本地 `lead` 时，会话装配为其绑定一层 `Agent`。同名定义沿用项目、内置、插件的既有查找顺序，定义必须允许 `Agent`。远端 `mcp__…` 定义、普通子代理、fork 和 worker 不获得向下委派能力。子链不能再新建 lead。
 - 中间层可以用原有 `resume_thread_id` 联系和恢复直属 worker。冷恢复不根据标题或消息重新授予下派能力。取消中间层会传递给其 worker。
-- 等待活跃 worker 时，lead 可以在收到结果后安排下一批。并行后台检查仍有 120 秒收尾时限，短检查结束后其时限不再约束 worker。取消、失去运行句柄或停止钩子仍走原有收尾流程，已开始的收尾窗口不会被延长。
+- `lead` 委派独立于 `coordinator-v1`。关闭模式后，顶层仍可发普通消息启动 lead，且保留普通会话原有的等待策略。
+- 取消、失去运行句柄或停止钩子仍走原有收尾流程，已开始的收尾窗口不会被延长。
+
+### 2.2 结果回传
+
+| 时点 | 接收者与行为 |
+| --- | --- |
+| 启动委派 | 发起方得到任务与线程回执，可继续做其他工作。Coordinator 可以先结束当前回合。 |
+| 一名 worker 完成 | 按保存的收件人提交终态与结果。常规委派通知直属 lead，允许乱序处理，其他 worker 继续运行。 |
+| lead 收到回报 | 处理该条消息并按需派出下一批。Worker 的终态投递与后台检查各有 120 秒等待上限，已结清的等待不限制新一批 worker 的执行时间。 |
+| lead 正常结束 | 所有受管任务已结算且必处理消息已消费。lead 向上交付整合结果。Coordinator 收到后才发起独立验收。 |
+| 投递超时、取消或错误 | 按既有交接、取消、失败机制处理。未完成的交接保留待处理项，不能算作成功。 |
+
+父子关系由 `parent_thread_id` 记录。显式恢复沿用[结果路由约定](17-session-durability.md)，收件人由登记的 `completion_target` 决定。看板状态、启动回执和界面上的停止事件都不能单独证明父线程已消费结果。
 
 ## 3. 领域模型与状态机
 
@@ -494,8 +507,9 @@ sequenceDiagram
 6. `bash scripts/check-mcp-data-boundary.sh`。
 7. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib kanban_lead_delegates_one_item_and_collects_worker_evidence` 覆盖三层后台派单、共享板、文件读取及逐层结果回流。
 8. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib lead_dispatch_needs_no_other_tools` 覆盖无需其他工具的一层下派和深度限制。
-9. `./scripts/cargo-rmcp-patched.sh test -p peri-agent --lib child_runner` 覆盖 180 秒 worker 结果回流与异常收尾。
+9. `./scripts/cargo-rmcp-patched.sh test -p peri-agent --lib child_runner` 覆盖乱序回报、投递阻塞、收到结果后再派 180 秒 worker 和异常收尾。
 10. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib coordinator_hidden_child_recovery` 覆盖隐藏子线程冷恢复。
+11. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib recovered_lead` 覆盖中间层等待两个直属 worker、启动失败重试和显式改投。
 
 后续补充（coordinator skill 工具面，按测试名核对）：真实 `McpSkillRegistry` + 真实 `SkillTool`/`DiscoverSkillsTool` 经 CoordinatorMiddleware 过滤后的按名加载、发现、未知 skill、未装配 registry 的显式失败，见 `peri-middlewares/src/mcp/skill_activation_test/test_cases.rs` 的 `coordinator_tool_face`；关闭后下一次 Reason 恢复完整工具集由 `peri-middlewares/src/coordinator/coordinator_test.rs` 的 `deactivated_mode_restores_full_tool_set_on_next_turn_catalog` 覆盖（使用 Stub 工具，不是真实 SkillTool）。
 
