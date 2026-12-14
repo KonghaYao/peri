@@ -180,30 +180,28 @@ fn builtin_agents_are_public_and_locatable() {
             "coder",
             "explorer",
             "general-purpose",
+            "lead",
             "plan",
             "verification"
         ]
     );
-    let coder = builtin
-        .iter()
-        .find(|record| record.agent_id == "coder")
-        .expect("builtin coder");
-    assert_eq!(
-        coder.uri().as_deref(),
-        Some("agent://builtin/coder/agent.md")
-    );
-
-    let located =
-        crate::resources::agents::locate(&input, &budget, ResourceScope::Builtin, None, "coder")
-            .expect("builtin 可按 URI 定位");
-    let bytes = crate::resources::agents::read_record_definition(&located, &budget)
-        .expect("builtin 定义可读");
-    let text = String::from_utf8(bytes).expect("UTF-8");
-    assert!(text.contains("name: coder"), "定义正文应可读：{text:.64}");
-    assert_eq!(
-        located.digest,
-        peri_acp_types::workspace_resources::digest_bytes(text.as_bytes())
-    );
+    for record in builtin {
+        let id = record.agent_id.as_str();
+        assert_eq!(record.uri(), Some(format!("agent://builtin/{id}/agent.md")));
+        let located =
+            crate::resources::agents::locate(&input, &budget, ResourceScope::Builtin, None, id)
+                .expect("builtin 可按 URI 定位");
+        let bytes = crate::resources::agents::read_record_definition(&located, &budget)
+            .expect("builtin 定义可读");
+        let text = String::from_utf8(bytes).expect("UTF-8");
+        let frontmatter = peri_mcp_common::agent_definition::frontmatter::frontmatter_json(&text)
+            .expect("builtin 定义必须有 frontmatter");
+        assert_eq!(frontmatter.get("name").and_then(|v| v.as_str()), Some(id));
+        assert_eq!(
+            located.digest,
+            peri_acp_types::workspace_resources::digest_bytes(text.as_bytes())
+        );
+    }
 
     // 未知 builtin 标识与带 plugin 段的 builtin URI 都是非法/缺失，不是 panic。
     assert!(matches!(

@@ -1,6 +1,6 @@
 //! `Kanban` 工具：单个 `action` 参数覆盖看板全部读写（设计 §5）。
 //!
-//! 工具只维护看板状态；分派、执行与验收由 coordinator 通过其他工具完成。
+//! 工具只维护看板状态；分派、执行与验收由各级 Agent 通过其他工具完成。
 
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
@@ -25,24 +25,24 @@ use crate::types::{
 
 mod handlers;
 
-const KANBAN_DESCRIPTION: &str = "Manage the workspace kanban board: one persistent goal → task → item tree per workspace, stored under .peri/kanban/. The board is workspace-wide and coordinator-owned; no other tool writes it.
+const KANBAN_DESCRIPTION: &str = "Manage the persistent goal → task → item board under .peri/kanban/, shared by all agents in this workspace.
 
 Actions:
 - create_goal: create an active goal (title, optional description/priority).
 - add_task: add a pending task; acceptance[] creates item checkboxes; depends_on lists task ids in the same goal.
 - add_item: append one acceptance item to a task.
 - update_goal: change fields or status. done requires at least one task and every task done/cancelled. cancelled requires a reason, rejects running/verifying tasks, and cancels the remaining open tasks in the same write.
-- update_task: change fields or status. ready requires an active goal, all dependencies done, and at least one acceptance item. running requires executor_task_id + child_thread_id and increments attempts. verifying requires verifier_task_id. done requires every item done/skipped and at least one done. blocked/failed/cancelled require reason. Dependencies are mutable only in pending/ready/blocked (a failed task must return to ready first); items freeze when the task is done/cancelled.
+- update_task: change fields or status. ready requires an active goal, all dependencies done, and at least one acceptance item. running requires executor_task_id + child_thread_id and increments attempts. verifying requires verifier_task_id. Replaying an existing receipt is safe, but conflicting dispatch ids are rejected. done requires every item done/skipped and at least one done. blocked/failed/cancelled require reason. Dependencies are mutable only in pending/ready/blocked (a failed task must return to ready first); items freeze when the task is done/cancelled.
 - update_item: change item status/text while its task is not done/cancelled.
-- get_goal: view=summary (default), full, or task (requires task_id).
+- get_goal: view=summary (default), full, or task (goal_id + task_id) for the assigned brief, file references and acceptance items.
 - list_goals: goal summaries, optional status filter.
 - query: tasks across goals; filters goal_id/status/assignee/ready_only.
 
 Rules:
-1. The board is the workspace's only persistent task board and is coordinator-owned.
+1. Read the current card before updating your part. Use this tool for board changes, never edit the board files directly.
 2. A task must carry acceptance items before it can be ready; record dispatch references when moving to running/verifying.
 3. Keep execution and verification separate; never mark done before independent verification passes.
-4. Write short summaries only; leave full subagent evidence out of the board. Goal/task titles are at most 40 characters and acceptance items at most 60 characters, each on one line; over-limit writes are rejected, so shorten the text instead of truncating.
+4. Keep detailed briefs and evidence in workspace files. Put short instructions and relative file paths in notes, and a summary with evidence paths in result. Goal/task titles are at most 40 characters and acceptance items at most 60 characters, each on one line; over-limit writes are rejected, so shorten the text instead of truncating.
 5. Never write secrets, credentials, tokens, or sensitive content to the board.
 6. ready_candidates are pending/blocked/failed tasks whose dependencies and acceptance preconditions are satisfied; promote them explicitly. blocked_by lists unfinished dependencies. stale_dispatch marks running/verifying tasks whose dispatch references are incomplete; unverified_dispatch means no live dispatch probe is available.";
 
@@ -244,8 +244,8 @@ impl BaseTool for KanbanTool {
                     "items": { "type": "string" },
                     "description": "Acceptance item texts to create with a new task; each single line, max 60 characters."
                 },
-                "notes": { "type": "string", "description": "Free-text task notes; empty clears the section." },
-                "result": { "type": "string", "description": "Short execution or verification summary (single line)." },
+                "notes": { "type": "string", "description": "Task notes and workspace-relative brief paths. Empty clears the section." },
+                "result": { "type": "string", "description": "Single-line summary with workspace-relative evidence paths." },
                 "reason": { "type": "string", "description": "Required for blocked/failed/cancelled; used for goal cancellation." },
                 "executor_task_id": { "type": "string", "description": "Background executor task id for running." },
                 "child_thread_id": { "type": "string", "description": "Executor child thread id for running." },

@@ -28,5 +28,6 @@ pub(crate) use coordinator::{EnteredRecovery, HostSessionRecovery};
 pub(crate) use parent_notice::ChildTurnOutcome;
 pub(crate) use parent_notice::{deliver_child_turn, turn_outcome};
 pub(crate) use runtime_binding::{
-    abort_recovery_launch, finish_recovered_child_without_result, register_recovered_child_for_turn,
+    abort_recovery_launch, finish_recovered_child_without_result,
+    register_recovered_child_for_turn, waiting_for_child_results,
 };

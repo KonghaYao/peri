@@ -39,6 +39,7 @@ unlike definition `tools: []`. Use a nonempty allowlist to restrict a stage.
 | `coder` | yes | Inherits tools; excludes Agent |
 | `explorer` | yes | Inherits tools; excludes Agent; role uses only read-only local and Web tools and returns evidence inline |
 | `general-purpose` | yes | Inherits tools |
+| `lead` | yes | Inherits tools. Workflow stages cannot dispatch workers. |
 | `plan` | yes | Inherits tools; excludes Agent; brief remains read-only |
 | `verification` | yes | Inherits tools; excludes Agent; do not modify the implementation |
 

@@ -525,8 +525,8 @@ declare_builtin_registry! {
             state_root: CapabilityStateRoot::WorkspaceBoard,
         },
         inheritance: CapabilityInheritance {
-            subagent: false,
-            workflow: false,
+            subagent: true,
+            workflow: true,
         },
     },
 }

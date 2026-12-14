@@ -20,6 +20,42 @@ impl SessionBoundAssembler {
     }
 }
 
+impl SubAgentTool {
+    /// Only a newly created top-level lead can own worker sessions. Rebuilding
+    /// a tool catalog on resume never promotes a thread based on its title.
+    ///
+    /// `result_large_err`：调用方 `invoke_background_agent` 对外只剩 `Box<dyn Error>`，
+    /// lint 只是看穿了 `?` 的装箱转换；错误类型属于 Agent 工具契约，不在这里额外装箱。
+    #[allow(clippy::result_large_err)]
+    pub(super) fn bind_new_child(
+        &self,
+        id: &str,
+        definition: &peri_mcp_core::agent_definition::ClaudeAgent,
+        child: &mut super::build_agent::AgentBuildResult,
+    ) -> Result<(), peri_agent::tools::EffectiveToolError> {
+        use peri_agent::tools::{EffectiveToolError, EffectiveToolErrorCode};
+
+        if id != "lead" {
+            return Ok(());
+        }
+        let policy = crate::subagent::fork::definition_filter(
+            &definition.frontmatter.tools,
+            &definition.frontmatter.disallowed_tools,
+            true,
+        );
+        if self.host().child_owner.is_some() || !policy(self) || !(self.inherited_tool_filter)(self)
+        {
+            return Err(EffectiveToolError::new(
+                EffectiveToolErrorCode::PermissionDenied,
+                "A lead must be started from the root with Agent enabled",
+            ));
+        }
+        child.tool_filter = policy;
+        child.tools.push(Box::new(self.clone()));
+        Ok(())
+    }
+}
+
 impl SubagentChainAssembler for SessionBoundAssembler {
     fn assemble(&self, context: &SubagentChainContext) -> MiddlewareChain {
         // 父会话的审批范围是会话事实，必须随委派传给子链；agent 层没有这些
@@ -72,6 +108,10 @@ impl SubagentChainAssembler for SessionBoundAssembler {
         tools: Vec<Arc<dyn BaseTool>>,
         tool_filter: peri_agent::session::tool_catalog::ToolFilter,
     ) -> Vec<Arc<dyn BaseTool>> {
+        let name = self.template.name();
+        if !tools.iter().any(|tool| tool.name() == name) {
+            return tools;
+        }
         let mut bound = self.template.clone();
         bound.parent_session = Arc::new(RwLock::new(Some(Arc::clone(session))));
         bound.parent_agent_id = Arc::new(RwLock::new(
@@ -85,7 +125,14 @@ impl SubagentChainAssembler for SessionBoundAssembler {
         bound.cancel = Some(session.config().cancel_token.as_ref().clone());
         bound.parent_messages = None;
         bound.inherited_tool_filter = tool_filter;
-        bound.parent_tools = Arc::new(tools.clone());
+        // 只把有效的执行工具给下一层，不能把尚指向顶层的 Agent 模板带给 worker。
+        bound.parent_tools = Arc::new(
+            tools
+                .iter()
+                .filter(|tool| tool.name() != name)
+                .cloned()
+                .collect(),
+        );
         let replacement: Arc<dyn BaseTool> = Arc::new(bound);
         tools
             .into_iter()

@@ -123,6 +123,7 @@ pub(super) fn delivery(
     crate::session::RecoveryDelivery {
         parent: ThreadId::from(parent.to_owned()),
         seed,
+        children: Arc::from([]),
         task: None,
     }
 }
@@ -332,6 +333,13 @@ async fn nested_idle_chain_recovers_only_the_working_leaf() {
 
     let report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered, vec!["child-c".to_owned()]);
+    let frozen = harness.sessions.lock().await["child-c"]
+        .frozen
+        .clone()
+        .unwrap();
+    assert!(!crate::session::kanban_capability_enabled(&frozen));
+    assert!(!peri_acp_types::meta_harness::ChainSlot::SubAgent
+        .enabled(&frozen.meta_harness().disabled_middlewares));
     assert_eq!(
         report
             .skipped
@@ -356,6 +364,208 @@ async fn nested_idle_chain_recovers_only_the_working_leaf() {
     assert!(
         parent_notices(&harness, &root).await.is_empty(),
         "结果不统一转投 root"
+    );
+}
+
+#[tokio::test]
+async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
+    use crate::host::requests::tests::recovery_tests::wait_for;
+
+    let mut harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, "lead", &root).await;
+    harness.set_working("lead").await;
+    for worker in ["w1", "w2"] {
+        harness.add_child("lead", worker, &root).await;
+        harness.set_working(worker).await;
+    }
+    harness.spawn_continuation_scheduler();
+    let recovery = harness.recovery();
+    let mut report = recovery.enter(&root).await.unwrap();
+    assert_eq!(report.recovered.len(), 3);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+
+    // 故意让中间层先取得启动资格，排除依赖 worker 已登记的假阳性。
+    report.recovered = vec!["lead".into(), "w1".into()];
+    recovery.launch(&report).await;
+    wait_for("首个 worker 已向 lead 回报", || async {
+        parent_notices(&harness, "lead").await.len() == 1
+    })
+    .await;
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert_eq!(harness.recovery_rows("lead").await.len(), 1);
+    assert_eq!(
+        settled_meta(&harness, "lead").await.work_state,
+        WorkState::Working
+    );
+    assert!(parent_notices(&harness, &root).await.is_empty());
+    assert!(!child_streamed(&harness, "lead"));
+
+    report.recovered = vec!["w2".into()];
+    recovery.launch(&report).await;
+    wait_for("末个 worker 唤醒 lead 后逐层回报", || async {
+        !parent_notices(&harness, &root).await.is_empty()
+    })
+    .await;
+    assert!(parent_notices(&harness, "lead").await.is_empty());
+    assert!(harness.recovery_rows("lead").await.is_empty());
+    assert!(child_streamed(&harness, "lead"));
+    let notices = parent_notices(&harness, &root).await;
+    assert_eq!(notices.len(), 1);
+    assert!(super::reminder_body(&notices[0]).contains("child_thread_id: lead"));
+    assert_eq!(
+        settled_meta(&harness, "lead").await.agent_status,
+        AgentStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn recovered_lead_keeps_its_reminder_when_worker_needs_explicit_retry() {
+    use crate::host::requests::tests::recovery_tests::wait_for;
+
+    let mut harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, "lead", &root).await;
+    harness.add_child("lead", "worker", &root).await;
+    harness.set_working("lead").await;
+    harness.set_working("worker").await;
+    harness.spawn_continuation_scheduler();
+    let recovery = harness.recovery();
+    let report = recovery.enter(&root).await.unwrap();
+    let reminder = harness.recovery_rows("lead").await[0].id;
+    let frozen = harness
+        .sessions
+        .lock()
+        .await
+        .get_mut("worker")
+        .unwrap()
+        .frozen
+        .take();
+    recovery.launch(&report).await;
+    wait_for("worker 早失败后撤销运行登记", || async {
+        harness
+            .cfg
+            .session_manager
+            .get_session("worker")
+            .is_some_and(|runtime| {
+                runtime.recovery_launch_failed() && runtime.recovery_parent().is_none()
+            })
+            && !harness
+                .cfg
+                .session_manager
+                .thread_has_runtime(&"worker".to_owned())
+    })
+    .await;
+    assert!(parent_notices(&harness, &root).await.is_empty());
+    assert_eq!(
+        settled_meta(&harness, "lead").await.work_state,
+        WorkState::Working
+    );
+    assert_eq!(harness.recovery_rows("lead").await[0].id, reminder);
+    assert_eq!(harness.recovery_rows("worker").await.len(), 1);
+    assert!(
+        !crate::host::activation::mq_steering_allowed_checked(&harness.cfg, "worker")
+            .await
+            .unwrap()
+    );
+    assert!(!harness
+        .cfg
+        .session_manager
+        .get_session("worker")
+        .unwrap()
+        .activation
+        .user_stopped());
+
+    harness
+        .sessions
+        .lock()
+        .await
+        .get_mut("worker")
+        .unwrap()
+        .frozen = frozen;
+    let second = recovery.enter(&root).await.unwrap();
+    assert!(
+        second.recovered.iter().any(|thread| thread == "worker"),
+        "{second:?}"
+    );
+    recovery.launch(&second).await;
+    wait_for("补齐 worker 恢复后只回报一次", || async {
+        !parent_notices(&harness, &root).await.is_empty()
+    })
+    .await;
+    assert_eq!(parent_notices(&harness, &root).await.len(), 1);
+    assert!(harness.recovery_rows("lead").await.is_empty());
+    assert_eq!(
+        settled_meta(&harness, "lead").await.agent_status,
+        AgentStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn recovered_lead_does_not_wait_for_a_redirected_worker() {
+    let harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, "lead", &root).await;
+    harness.add_child("lead", "worker", &root).await;
+    harness.set_working("lead").await;
+    harness.set_working("worker").await;
+    let recovery = harness.recovery();
+    recovery.enter(&root).await.unwrap();
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    set_completion_target(&harness, "worker", Some(&root)).await;
+    assert!(!recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+}
+
+#[tokio::test]
+async fn coordinator_hidden_child_recovery_keeps_board_without_regranting_delegation() {
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut harness = RecoveryHarness::durable(workspace.path()).await;
+    let settings = workspace.path().join(".peri");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        r#"{"config":{"betas":{"coordinator-v1":true}}}"#,
+    )
+    .unwrap();
+    let source = crate::provider::ConfigSource::load_at(
+        workspace.path(),
+        workspace.path().join("empty-global.json"),
+    )
+    .unwrap();
+    Arc::get_mut(&mut harness.cfg).unwrap().config_source = Arc::new(source);
+    harness.create_session().await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, "lead", &root).await;
+    harness.add_child("lead", "worker", &root).await;
+    harness.set_working("worker").await;
+    let recovery = harness.recovery();
+    let report = recovery.enter(&root).await.unwrap();
+    assert_eq!(report.recovered, vec!["worker".to_owned()]);
+
+    let manager = &harness.cfg.session_manager;
+    assert!(manager.coordinator_mode_for(&root).unwrap().is_active());
+    assert!(!manager.coordinator_mode_for("worker").unwrap().is_active());
+    let frozen = harness.sessions.lock().await["worker"]
+        .frozen
+        .clone()
+        .unwrap();
+    assert!(crate::session::kanban_capability_enabled(&frozen));
+    let disabled = &frozen.meta_harness().disabled_middlewares;
+    assert!(!ChainSlot::Coordinator.enabled(disabled));
+    assert!(!ChainSlot::SubAgent.enabled(disabled));
+    assert!(!ChainSlot::AskUser.enabled(disabled));
+    assert!(disabled.contains("workflow"));
+    assert!(ChainSlot::Permission.enabled(disabled));
+    let resources = &harness.cfg.session_resources;
+    assert_eq!(
+        resources.load_frozen_state(&root).await.unwrap(),
+        resources
+            .load_frozen_state(&"worker".to_owned())
+            .await
+            .unwrap(),
+        "工作线程的持久快照必须继续与根会话逐字节相同"
     );
 }
 

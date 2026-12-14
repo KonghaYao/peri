@@ -14,7 +14,7 @@ When launching a defined-type sub-agent (`subagent_type` path), choose an ID fro
 
 ## Authorization boundary
 
-Launching an agent allows it to use its assigned tools. When the runtime asks for approval, that decision covers the launch. A running sub-agent does **not** run per-tool HITL approval. This transfer is **single-level**: sub-agents never inherit the `Agent` tool itself, so they cannot recursively launch further sub-agents. Whether approval flows are propagated into sub-agents in the future is a separate product decision — do not assume per-tool approval inside a sub-agent.
+Launching an agent allows it to use its assigned tools. When the runtime asks for approval, that decision covers the launch. A running sub-agent does **not** run per-tool HITL approval. Ordinary sub-agents are leaves. A designated lead can delegate one more level only when its current tool catalog provides `Agent`. Workers cannot delegate further.
 
 ## Default delegation policy
 
@@ -43,7 +43,7 @@ Choose the most specialized ID supplied by the frozen catalog hint or by a curre
 
 ## Writing the prompt
 
-Write the prompt as if briefing a smart colleague who just joined the project:
+When the details already exist, send a short plain-language prompt with the goal and task IDs or a file path. The recipient looks up the references with its own tools. For a standalone prompt, include the following details.
 
 - Explain the **goal** and **why** — don't just list tasks
 - Include relevant **constraints** and **decisions already made**
@@ -67,7 +67,7 @@ Write the prompt as if briefing a smart colleague who just joined the project:
 
 ## Background Tasks
 
-Background tasks are a secondary execution mode — prefer synchronous sub-agents unless you genuinely need to do other work while they run.
+Agent launches are asynchronous. Keep the receipt to match the completion notification.
 
 When you launch background tasks, the system sends a notification upon completion.
 - Inform the user that tasks are running

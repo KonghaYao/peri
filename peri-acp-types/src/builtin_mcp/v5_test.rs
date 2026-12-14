@@ -222,30 +222,26 @@ fn model_names_follow_single_exit_naming() {
 mod validation_tests;
 
 #[test]
-fn inheritance_keeps_kanban_main_only() {
+fn inheritance_includes_workspace_kanban_for_child_and_workflow() {
     use crate::meta_harness::ExecutionProfile;
 
     for capability in BUILTIN_V5_CAPABILITIES {
-        let expected = capability.name != "kanban";
-        assert_eq!(
-            capability.inheritance.subagent, expected,
+        assert!(
+            capability.inheritance.subagent,
             "{} subagent inheritance",
             capability.name
         );
-        assert_eq!(
-            capability.inheritance.workflow, expected,
+        assert!(
+            capability.inheritance.workflow,
             "{} workflow inheritance",
             capability.name
         );
         assert!(capability.inherited_in(ExecutionProfile::Main));
-        assert_eq!(capability.inherited_in(ExecutionProfile::Child), expected);
-        assert_eq!(
-            capability.inherited_in(ExecutionProfile::Workflow {
-                broker: true,
-                permission_mode: true,
-            }),
-            expected
-        );
+        assert!(capability.inherited_in(ExecutionProfile::Child));
+        assert!(capability.inherited_in(ExecutionProfile::Workflow {
+            broker: true,
+            permission_mode: true,
+        }));
     }
 }
 

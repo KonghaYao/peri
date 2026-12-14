@@ -16,7 +16,7 @@
 
 配置冻结能力集，运行时 readiness 在此基础上区分 ready、degraded、disabled。局部失败可收缩有效面，全部失败时启动依赖拒绝放行；能力的继承、实际访问、宿主任务和面板都应反映同一结论。批准的关闭矩阵与真实部署覆盖范围分开记录。
 
-v5 能力表固定七项。`kanban` 依赖 `workspace`；关闭集由 `closed_capability_names` 做依赖传递闭包，因此关闭 `workspace` 会同步关闭 `kanban`，router 不以“依赖缺失”整体失败。`kanban` 的 `CapabilityInheritance` 为 `{subagent:false, workflow:false}`，主链独占；子 Agent / Workflow 的工具面与 `mcp_read_resource` 资源读取都按同一继承策略拒绝 `kanban://`。`McpMiddleware` 关闭、`builtin_mcp` 部署能力缺席、远端 / Vault / bare 会话也在冻结期关闭 `kanban`。
+v5 能力表固定七项。`kanban` 依赖 `workspace`；关闭集由 `closed_capability_names` 做依赖传递闭包，因此关闭 `workspace` 会同步关闭 `kanban`，router 不以“依赖缺失”整体失败。`kanban` 的 `CapabilityInheritance` 为 `{subagent:true, workflow:true}`。工作区内的各级 Agent 和 Workflow 共享看板。工具与 `kanban://` 资源遵循相同的关闭策略。`McpMiddleware` 关闭、`builtin_mcp` 部署能力缺席、远端 / Vault / bare 会话也在冻结期关闭 `kanban`。
 
 部署 `PERI_MCP_BUILTIN` 缺省使用 v5，`legacy` / `v4` 选择旧实例，`off` / `0` 零注入。兼容表由 v5 声明导出；旧逐实例配置与 middleware 策略键显式映射，旧 transcript 名可展示、过滤，v5 执行不接受旧 builtin 前缀。退出兼容期须确认旧配置可解释、仍需冷恢复的会话能读取、外部 MCP 不受影响。部署开关只影响新会话装配，已有会话不热切换；冷恢复按会话冻结的装配模式解释。Standalone `peri mcp-start peri` 的显式 `--capability` 优先于工作区扩展 `mcpServers.peri.x-peri.capabilities`。
 

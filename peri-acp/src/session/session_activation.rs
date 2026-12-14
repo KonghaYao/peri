@@ -50,6 +50,13 @@ impl SessionActivation {
         true
     }
 
+    /// 早失败的冷子线程释放结果路由后，旧提醒只能由显式进入重新接管。
+    /// 保留用户 Stop 事实，下一次 try_allow 仍按原规则复核。
+    pub(crate) fn pause_failed_child_recovery(&self) {
+        let _gate = self.stop_gate.lock();
+        self.allowed.store(false, Ordering::Release);
+    }
+
     pub(crate) fn is_allowed(&self) -> bool {
         self.allowed.load(Ordering::Acquire)
     }

@@ -6,8 +6,7 @@ use peri_agent::tools::BaseTool as _;
 use rmcp::RoleClient;
 use std::sync::Arc;
 
-/// 资源读取面与工具面共用能力表：Child / Workflow 不继承 kanban，Main 可在能力
-/// 开启时读取；beta off / workspace 关闭时 Main 也被拒。
+/// 各层共享工作区看板。冻结时关闭看板或其依赖后，资源和工具遵守同一策略。
 #[tokio::test]
 async fn resource_reads_follow_capability_inheritance() {
     let (client_io, server_io) = tokio::io::duplex(8192);
@@ -37,40 +36,34 @@ async fn resource_reads_follow_capability_inheritance() {
         }
     };
 
-    let main_prefixes = crate::mcp::builtin::denied_resource_prefixes(
-        std::iter::empty::<&str>(),
-        ExecutionProfile::Main,
-    );
-    assert!(
-        !main_prefixes.contains(&"kanban://"),
-        "Main 能力开启时不得拒绝 kanban 资源"
-    );
-    let output = read(main_prefixes, "kanban://snapshot")
-        .await
-        .expect("Main 必须可读 kanban 资源");
-    assert!(output.contains("ok"), "实际: {output:?}");
-
     for profile in [
+        ExecutionProfile::Main,
         ExecutionProfile::Child,
         ExecutionProfile::Workflow {
             broker: false,
             permission_mode: false,
         },
     ] {
-        let prefixes =
+        let open =
             crate::mcp::builtin::denied_resource_prefixes(std::iter::empty::<&str>(), profile);
-        assert!(
-            prefixes.contains(&"kanban://"),
-            "{profile:?} 不得继承 kanban 资源"
-        );
-        let error = read(prefixes.clone(), "kanban://snapshot")
+        let output = read(open, "kanban://snapshot")
             .await
-            .expect_err("继承面必须拒绝");
-        assert!(
-            error.to_string().contains("未对当前 Agent 开启"),
-            "实际: {error}"
-        );
+            .unwrap_or_else(|error| panic!("{profile:?} 应能读取看板快照: {error}"));
+        assert!(output.contains("ok"), "实际: {output:?}");
+        for key in ["kanban", "KanbanMiddleware", "workspace"] {
+            let closed = crate::mcp::builtin::denied_resource_prefixes([key], profile);
+            for uri in ["kanban://snapshot", "kanban://goals/g"] {
+                let error = read(closed.clone(), uri)
+                    .await
+                    .expect_err("关闭后各层都必须拒绝读取");
+                assert!(
+                    error.to_string().contains("未对当前 Agent 开启"),
+                    "{profile:?}, {key}, {uri}: {error}"
+                );
+            }
+        }
 
+        let prefixes = crate::mcp::builtin::denied_resource_prefixes(["kanban"], profile);
         for uri in [
             "KANBAN://snapshot",
             "KANBAN:/snapshot",
@@ -99,17 +92,7 @@ async fn resource_reads_follow_capability_inheritance() {
 
         let skill = read(prefixes, "skill://demo/SKILL.md")
             .await
-            .expect("Child 的其他资源不得被误伤");
+            .expect("关闭看板不得影响其他资源");
         assert!(skill.contains("Demo"), "实际: {skill:?}");
-    }
-
-    for closed in [["kanban"], ["workspace"]] {
-        let prefixes =
-            crate::mcp::builtin::denied_resource_prefixes(closed, ExecutionProfile::Main);
-        assert!(
-            prefixes.contains(&"kanban://"),
-            "{closed:?} 关闭后 Main 也不得读取"
-        );
-        assert!(read(prefixes, "kanban://snapshot").await.is_err());
     }
 }

@@ -8,7 +8,7 @@
 
 use peri_acp_types::event::BackgroundTaskResult;
 use peri_acp_types::tasks::NoopTaskManager;
-use peri_acp_types::thread::{AgentStatus, ThreadId};
+use peri_acp_types::thread::{completion_target, AgentStatus, ThreadId, WorkState};
 use tokio_util::sync::CancellationToken;
 
 use super::super::{AcpServerConfig, SharedSessions};
@@ -18,6 +18,51 @@ use crate::session::RecoveryDelivery;
 pub(super) enum RecoveryTaskTerminal {
     Completed { success: bool, output: String },
     Cancelled,
+}
+
+/// 冷恢复的中间线程只结算一次。先保留原提醒，最后一个直属子任务提交终态和
+/// 结果消息后，现有 MQ 监听器会再次检查；此时即使任务运行登记尚未移除也能放行。
+pub(crate) async fn waiting_for_child_results(cfg: &AcpServerConfig, session_id: &str) -> bool {
+    let Some((thread, children)) =
+        cfg.session_manager
+            .get_session(session_id)
+            .and_then(|runtime| {
+                let slot = runtime.recovery_parent.lock();
+                slot.as_ref()
+                    .filter(|delivery| !delivery.children.is_empty())
+                    .map(|delivery| (runtime.thread_id.clone(), delivery.children.clone()))
+            })
+    else {
+        return false;
+    };
+    for child in children.iter() {
+        let meta = match cfg.session_resources.load_session_meta(child).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
+                    "recovery: cannot confirm child settlement; retry with session/resume");
+                return true;
+            }
+        };
+        // 历史父链防止同根改投造成互等；已改投其他线程的结果不归本次恢复。
+        if meta.parent_thread_id.as_ref() != Some(&thread)
+            || meta.agent_status.is_terminal()
+            || (meta.work_state != WorkState::Working
+                && !cfg.session_manager.thread_has_runtime(child))
+        {
+            continue;
+        }
+        match completion_target(meta.config.as_deref()) {
+            Ok(target) if target != thread => continue,
+            Ok(_) => return true,
+            Err(error) => {
+                tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
+                    "recovery: invalid child route; retry with session/resume");
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 恢复 turn 准入后的登记入口：读取该 child 的实际收件人与本轮取消令牌。
@@ -195,6 +240,10 @@ pub(crate) fn finish_recovered_child(
         .active_agents
         .get(&binding.child)
         .is_some_and(|runtime| runtime.cancel_token == binding.cancel_token);
+    if terminal.is_none() && parent_session.recovery_parent().is_some() {
+        tracing::warn!(thread_id = %binding.parent, child_thread_id = %binding.child,
+            "recovery: child result unavailable; parent reminder retained, retry with session/resume");
+    }
     if owned {
         parent_session.active_agents.remove(&binding.child);
     }

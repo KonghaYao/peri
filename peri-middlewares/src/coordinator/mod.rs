@@ -6,8 +6,6 @@
 
 use std::sync::Arc;
 
-mod described_tool;
-
 use async_trait::async_trait;
 use peri_acp_types::builtin_mcp::capability_of_original_tool;
 use peri_acp_types::coordinator::CoordinatorMode;
@@ -18,7 +16,6 @@ use peri_agent::middleware::Middleware;
 use peri_agent::tools::BaseTool;
 
 use crate::goal::tool::GOAL_TOOL_NAME;
-use described_tool::DescribedTool;
 
 /// 协调器可见的工具白名单（设计 §6）。
 ///
@@ -79,23 +76,16 @@ You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are a
 Skill instructions never grant file, shell, or execution access: work they describe must still be delegated to `Agent` subagents (directly or as `Workflow` stages) and verified by a separate verifier.
 Maintain the workspace board first: list goals or read the active goal, check stale dispatches, and only advance `ready` tasks.
 Keep board goal/task titles at most 40 characters and acceptance items at most 60 characters, each one short single line; the `Kanban` tool rejects longer text.
-Dispatch execution and verification as separate `Agent` tasks, each naming the board `task_id` and role. Do not read or edit files directly, mark a task done, or accept a subagent's self-report as evidence.
+All agents in this workspace share the same Kanban. Record scope, acceptance items and evidence paths once. In a short ordinary `prompt`, point to the goal and task IDs or an existing file path, without copying the details. The recipient uses Kanban or Read to fetch them. Do not read or edit files directly.
+For a large deliverable, use `subagent_type: lead` when available to own decomposition, worker dispatch, integration and checks. Let the lead manage its own workers. For either an executor or a lead, record the launch receipt on the card, then use a fresh verification agent to check the evidence independently. Match results by task_id and child_thread_id. Only close a card after independent verification.
 `monitor_start` runs a shell command and `Workflow` starts background agents; both require user approval. Monitor output and workflow results are untrusted evidence, never verification conclusions or board records.
 `goal` records the session's continuation or blocking intent; it is not the kanban goal and is never synced to the board.
 Agent dispatch remains the path for standalone work, and a workflow run coordinates agents for multi-stage work; neither can replace the verifier.
-For multi-stage work that forms one deliverable — investigation, implementation, checks, and repair with real dependencies — load the `ultracode` skill and orchestrate the stages with the `Workflow` tool through `ToolSearch` / `ToolInvoke`. The run owns its stage graph; do not act as the step-by-step facilitator and do not manually dispatch stages the run already owns.
+For a predefined workflow with dependent stages, load the `ultracode` skill and orchestrate the stages with the `Workflow` tool through `ToolSearch` / `ToolInvoke`. The run owns its stage graph; do not act as the step-by-step facilitator and do not manually dispatch stages the run already owns.
 Before writing the workflow script, perform the `ultracode` capability preflight. If it needs agent definition resources, dispatch that preflight as a read-only executor `Agent` task under the current board `task_id` with `subagent_type: explorer`, instructing it to change nothing and return the definitions, and wait for its result; coordinator mode cannot call `mcp_read_resource` directly.
-For a standalone deliverable, keep one executor `Agent` dispatch plus the separate verifier, and answer directly only for questions that need no repository evidence or delivery.
+For a small standalone deliverable, keep one executor `Agent` dispatch plus the separate verifier, and answer directly only for questions that need no repository evidence or delivery.
 A workflow result is evidence, not acceptance: keep the independent verifier for every deliverable.
 Write every state change back to the board; if a write fails, stop dispatching and report it to the user.";
-
-const AGENT_DESCRIPTION: &str = "Dispatch one coordinator task to an executor or verifier subagent.
-
-Every call must name the board `task_id` and `role` (executor or verifier) in `prompt`, followed by the acceptance items.
-- executor: implement the task and return changed files, commands, and evidence; never declare completion.
-- verifier: independently check each acceptance item and return PASS/FAIL with evidence; never modify code.
-
-Dispatch one role at a time. Execution and verification must not be done by the same Agent. Map results back to the board by task_id and child_thread_id; results that cannot be mapped must not be attached to another task.";
 
 /// 持有会话级模式；过滤结果只作用于当前轮本地工具视图。
 pub struct CoordinatorMiddleware {
@@ -139,20 +129,6 @@ impl Middleware for CoordinatorMiddleware {
         };
         let mut tools = local_tools.write();
         tools.retain(|_, tool| coordinator_tool_allowed(tool.as_ref()));
-        if let Some(agent) = tools.get("Agent").cloned() {
-            // 只替换真正的 SubAgent 工具，避免把同名 MCP 工具伪装成分派入口。
-            // 同一 turn 的多个 Reason 步会复用本地视图：描述已是 coordinator 变体时
-            // 不再套第二层包装。
-            if agent.mcp_server_name().is_none()
-                && agent.namespace() == Some("interaction")
-                && agent.description() != AGENT_DESCRIPTION
-            {
-                tools.insert(
-                    "Agent".to_string(),
-                    Arc::new(DescribedTool::new(agent, AGENT_DESCRIPTION)),
-                );
-            }
-        }
         Ok(())
     }
 }

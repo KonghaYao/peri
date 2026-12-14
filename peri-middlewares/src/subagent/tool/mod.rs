@@ -35,6 +35,10 @@ mod session_binding;
 mod tests;
 
 #[cfg(test)]
+#[path = "../shared_references_test.rs"]
+mod shared_references_test;
+
+#[cfg(test)]
 #[path = "model_failure_test.rs"]
 mod model_failure_tests;
 

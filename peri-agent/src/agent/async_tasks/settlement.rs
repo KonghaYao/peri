@@ -2,7 +2,7 @@ use crate::agent::async_tasks::registry::BackgroundRegistryError;
 use crate::agent::async_tasks::registry::BackgroundTaskRegistry;
 use crate::agent::events::BackgroundTaskResult;
 use peri_acp_types::tasks::{BgRegistryEvent, BgTaskKind, OnBgCompleteFn, TaskRegistrationTicket};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[path = "delivery_retry.rs"]

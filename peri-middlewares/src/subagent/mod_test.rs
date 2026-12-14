@@ -411,6 +411,13 @@ fn test_capability_whitelist_write_disallowed_is_readonly() {
     );
 }
 
+#[test]
+fn kanban_access_counts_as_workspace_write_unless_explicitly_denied() {
+    let definition = "name: a\ndescription: d\ntools: [Read, Kanban]\n";
+    assert!(capability_from_yaml(definition).can_mutate);
+    assert!(!capability_from_yaml(&format!("{definition}disallowedTools: [Kanban]\n")).can_mutate);
+}
+
 /// mcp__* 前缀工具无法静态证明只读 → 白名单含 mcp__ 工具按 writes 保守处理。
 #[test]
 fn test_capability_whitelist_mcp_prefix_is_writes() {

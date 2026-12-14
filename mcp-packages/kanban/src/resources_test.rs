@@ -59,7 +59,7 @@ fn golden_goal(goal_id: &str, task_id: &str, item_a: &str, item_b: &str) -> Stri
 
 #[tokio::test]
 async fn empty_board_snapshot_is_zero_revision() {
-    let (_directory, pair) = board().await;
+    let (directory, pair) = board().await;
     let peer = pair.peer();
 
     let resources = peer.list_all_resources().await.unwrap();
@@ -75,6 +75,17 @@ async fn empty_board_snapshot_is_zero_revision() {
     assert_eq!(snapshot["ok"], true);
     assert_eq!(snapshot["snapshot"]["revision"], 0);
     assert_eq!(snapshot["snapshot"]["goals"], json!([]));
+
+    for action in ["list_goals", "query"] {
+        let body = call_json(&peer, "Kanban", json!({"action": action})).await;
+        assert_eq!(body["total"], 0);
+    }
+    let missing = read_json(&peer, &goal_uri(&new_goal_id())).await;
+    assert_eq!(missing["error"]["kind"], "not_found");
+    assert!(
+        !directory.path().join(".peri").exists(),
+        "只读不创建目录或锁文件"
+    );
 
     pair.shutdown().await;
 }

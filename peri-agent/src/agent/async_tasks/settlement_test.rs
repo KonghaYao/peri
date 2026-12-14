@@ -840,3 +840,19 @@ async fn awaited_settlement_retries_a_failed_commit_before_acknowledging() {
     );
     assert_eq!(route.attempts.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn last_delivery_release_wakes_waiter_after_terminal_was_observed() {
+    use super::registry_settlement::SettlementGuard;
+
+    let (registry, ticket) = registered(BgTaskKind::Agent);
+    let first = SettlementGuard::new(&registry);
+    let last = SettlementGuard::new(&registry);
+    assert!(registry.complete(&ticket, result()));
+    let activity = registry.subscribe_activity();
+    drop(first);
+    assert!(!registry.external_settled());
+    drop(last);
+    assert!(activity.has_changed().unwrap());
+    assert!(registry.external_settled());
+}

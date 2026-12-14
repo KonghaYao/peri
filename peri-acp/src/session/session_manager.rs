@@ -94,7 +94,7 @@ pub struct AcpSession {
     /// 任何一条路径发起，投递都只发生一次（收尾取走即清空）。种子取本次恢复提醒
     /// 的稳定 ID；同一 child 的多次恢复不能共用结果消息身份。
     pub(crate) recovery_parent: parking_lot::Mutex<Option<crate::session::RecoveryDelivery>>,
-    /// 恢复启动的 continuation 在 Receive 前失败（进程内事实，不持久化）。
+    /// 恢复启动在 Receive 前失败或因等待子线程而延期（仅进程内）。
     ///
     /// 由 prompt dispatch 写入、下一次显式进入 take 并清除：允许采纳同一提醒重试，
     /// 不自动重试，也不新增持久相位。
@@ -172,6 +172,8 @@ pub struct SessionManager {
 pub(crate) struct RecoveryDelivery {
     pub(crate) parent: ThreadId,
     pub(crate) seed: Option<peri_acp_types::messages::MessageId>,
+    /// 恢复准入时向本线程回报的候选。任务登记晚于准入，单查运行时可能漏掉它们。
+    pub(crate) children: Arc<[ThreadId]>,
     /// 本次 turn 在直接父级 TaskManager / `active_agents` 的运行登记。
     ///
     /// 只在 turn 真正获得准入后挂上；结算或早失败时收尾。父级未 live 时保持
@@ -211,6 +213,7 @@ impl AcpSession {
         &self,
         parent: ThreadId,
         seed: Option<peri_acp_types::messages::MessageId>,
+        children: &[ThreadId],
     ) -> bool {
         let mut slot = self.recovery_parent.lock();
         if slot
@@ -222,6 +225,7 @@ impl AcpSession {
         *slot = Some(RecoveryDelivery {
             parent,
             seed,
+            children: Arc::from(children),
             task: None,
         });
         true
@@ -280,10 +284,15 @@ impl AcpSession {
         self.recovery_parent.lock().take()
     }
 
-    /// 记录一次恢复启动在 Receive 前失败；下一次显式进入读取并清除。
-    pub(crate) fn mark_recovery_launch_failed(&self) {
+    /// 允许下一次显式进入采纳原提醒，不主动调度。
+    pub(crate) fn allow_recovery_readmission(&self) {
         self.recovery_launch_failed
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 早失败与等待子线程共用同一份重新准入资格。
+    pub(crate) fn mark_recovery_launch_failed(&self) {
+        self.allow_recovery_readmission();
     }
 
     /// 读取并清除恢复启动早失败事实：同一次失败最多触发一次重新准入。

@@ -1,22 +1,28 @@
 //! Registry settlement.
 
 use super::{
-    Arc, AtomicUsize, BackgroundRegistryError, BackgroundTaskRegistry, BackgroundTaskResult,
-    BgRegistryEvent, BgTaskKind, OnBgCompleteFn, Ordering, TaskRegistrationTicket,
+    Arc, BackgroundRegistryError, BackgroundTaskRegistry, BackgroundTaskResult, BgRegistryEvent,
+    BgTaskKind, OnBgCompleteFn, Ordering, TaskRegistrationTicket,
 };
 
-pub(super) struct SettlementGuard<'owner>(&'owner AtomicUsize);
+pub(super) struct SettlementGuard<'owner>(&'owner BackgroundTaskRegistry);
 
 impl<'owner> SettlementGuard<'owner> {
-    pub(super) fn new(in_flight: &'owner AtomicUsize) -> Self {
-        in_flight.fetch_add(1, Ordering::SeqCst);
-        Self(in_flight)
+    pub(super) fn new(registry: &'owner BackgroundTaskRegistry) -> Self {
+        registry
+            .settlements_in_flight
+            .fetch_add(1, Ordering::SeqCst);
+        Self(registry)
     }
 }
 
 impl Drop for SettlementGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        // The task may have published its terminal event while a waiter
+        // still observed this delivery in flight.
+        if self.0.settlements_in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.notify_activity_change();
+        }
     }
 }
 
@@ -35,7 +41,7 @@ impl BackgroundTaskRegistry {
         mut result: BackgroundTaskResult,
         delivery: OnBgCompleteFn,
     ) -> Result<bool, BackgroundRegistryError> {
-        let _settlement = SettlementGuard::new(&self.settlements_in_flight);
+        let _settlement = SettlementGuard::new(self);
         self.validate_ticket(ticket)?;
         if ticket.is_settled() {
             return Ok(false);
@@ -58,6 +64,10 @@ impl BackgroundTaskRegistry {
                 Err(BackgroundRegistryError::TaskCompleting(task_id.into()))
             };
         };
+        if commit_terminal && kind == BgTaskKind::Agent {
+            // Wake the lead before a possibly blocking delivery callback.
+            self.notify_activity_change();
+        }
         result.task_id = task_id.to_owned();
         let outcome = self.deliver_pending(PendingTaskDelivery {
             ticket: ticket.clone(),
@@ -73,7 +83,7 @@ impl BackgroundTaskRegistry {
     }
 
     pub fn retry_pending_deliveries(&self) -> usize {
-        let _settlement = SettlementGuard::new(&self.settlements_in_flight);
+        let _settlement = SettlementGuard::new(self);
         let pending: Vec<_> = self
             .pending_deliveries
             .lock()

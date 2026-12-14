@@ -47,11 +47,11 @@ pub fn fork_context_usage_gate(usage: Option<ContextUsage>) -> Result<(), String
 /// - `workflow`：编排能力（`mcp__workflow__Workflow` / `WorkflowStatus` /
 ///   `WorkflowKill`）整体不进入子执行（workflow as MCP P5：按实例整体排除，
 ///   不再按裸名 `Workflow` 逐名猜）。
-const CHILD_ABSENT_BUILTIN_INSTANCES: [&str; 2] = ["cron", "workflow"];
+pub const CHILD_ABSENT_BUILTIN_INSTANCES: [&str; 2] = ["cron", "workflow"];
 
 /// 子 Agent 继承策略（**单一权威**，与 `subagent/tool/descriptions/agent.md`
 /// 的继承声明同一契约）：父工具集中这些扩展面不进入子执行——
-/// `Agent`（防递归）、`AskUserQuestion`（子链无提问持有者，与子能力投影
+/// 父级 `Agent`（lead 另行绑定一跳工具）、`AskUserQuestion`（子链无提问持有者，与子能力投影
 /// `subagent_chain_capabilities` 的 ask_user=false 一致）、builtin `cron` 与
 /// `workflow` 实例的全部工具（P5：workflow 的排除按实例身份整体处理）。
 ///
@@ -89,6 +89,15 @@ pub fn canonical_tool_filter(
     allowed: &ToolsValue,
     disallowed: &ToolsValue,
 ) -> peri_agent::session::tool_catalog::ToolFilter {
+    definition_filter(allowed, disallowed, false)
+}
+
+/// 只允许会话重新绑定的本地 Agent。名字相同的外部工具在目录刷新时也不能进入。
+pub(super) fn definition_filter(
+    allowed: &ToolsValue,
+    disallowed: &ToolsValue,
+    worker_dispatch: bool,
+) -> peri_agent::session::tool_catalog::ToolFilter {
     let allowed = match allowed {
         ToolsValue::Empty => None,
         ToolsValue::NoTools => Some(Vec::new()),
@@ -106,7 +115,14 @@ pub fn canonical_tool_filter(
     // 定义型与 fork 共用同一继承策略（含 Agent/AskUser/cron/workflow 实例），
     // 再叠加定义自身的 allow/disallow 策略。
     let inheritance = child_inheritance_filter();
-    Arc::new(move |tool| inheritance(tool) && policy(tool))
+    Arc::new(move |tool| {
+        let dispatcher = worker_dispatch
+            && tool.name() == TOOL_AGENT
+            && tool.mcp_server_name().is_none()
+            && tool.namespace() == Some("interaction")
+            && tool.is_direct();
+        (dispatcher || inheritance(tool)) && policy(tool)
+    })
 }
 
 /// Filter tools from parent set based on agent definition's tools/disallowedTools fields.

@@ -199,36 +199,46 @@ fn monitor_and_workflow_capabilities_are_closed_by_disabled_keys() {
 }
 
 #[test]
-fn kanban_capability_is_main_only() {
-    use peri_acp_types::meta_harness::ExecutionProfile;
+fn kanban_capability_follows_workspace_and_agent_policy_at_every_level() {
+    use peri_acp_types::meta_harness::{ChainSlot, ExecutionProfile};
 
-    let kanban = SourceTool {
-        name: "Kanban",
-        server: Some("peri"),
-        builtin: Some("peri"),
-        mcp_tool: None,
-    };
     let base = ToolFilterPolicy::canonical(None, vec![]);
-    let main =
-        ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), ExecutionProfile::Main);
-    assert!(main(&kanban), "主链必须保留 Kanban");
-
     for profile in [
+        ExecutionProfile::Main,
         ExecutionProfile::Child,
         ExecutionProfile::Workflow {
             broker: true,
             permission_mode: true,
         },
     ] {
-        let filter = ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), profile);
-        assert!(!filter(&kanban), "Kanban 不得继承到 {profile:?}");
+        for server in ["peri", "kanban"] {
+            let kanban = SourceTool {
+                name: "Kanban",
+                server: Some(server),
+                builtin: Some(server),
+                mcp_tool: None,
+            };
+            let filter = ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), profile);
+            assert!(filter(&kanban), "{profile:?} 应能使用同一工作区的看板");
+            for key in [
+                "kanban",
+                "KanbanMiddleware",
+                "workspace",
+                ChainSlot::Mcp.name(),
+            ] {
+                let closed = ToolFilterPolicy::with_mcp_policy(
+                    HashSet::from([key.to_owned()]),
+                    base.clone(),
+                    profile,
+                );
+                assert!(!closed(&kanban), "{profile:?} 经 {server} 绕过 {key} 关闭");
+            }
+            let restricted = ToolFilterPolicy::with_mcp_policy(
+                HashSet::new(),
+                ToolFilterPolicy::canonical(None, vec!["Kanban".into()]),
+                profile,
+            );
+            assert!(!restricted(&kanban), "继承必须遵守 Agent 对工具的显式禁用");
+        }
     }
-
-    // 依赖闭包：workspace 关闭时 Kanban 同步关闭。
-    let closed = ToolFilterPolicy::with_mcp_policy(
-        HashSet::from(["workspace".to_string()]),
-        base,
-        ExecutionProfile::Main,
-    );
-    assert!(!closed(&kanban));
 }

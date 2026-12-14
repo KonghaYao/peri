@@ -2,6 +2,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use tokio::time::Instant;
+
 use peri_acp_types::session::MessageKind;
 use peri_acp_types::session::MessagePolicy;
 use peri_acp_types::session::MessageSource;
@@ -11,7 +13,7 @@ use peri_acp_types::system_reminder::ReminderDelivery;
 use peri_acp_types::system_reminder::ReminderSeverity;
 use peri_acp_types::tasks::BgTaskKind;
 
-use crate::agent::async_tasks::handoff::ChildSettlementWindow;
+use crate::agent::async_tasks::handoff::{handoff_max_wait, ChildSettlementWindow};
 use crate::agent::async_tasks::{BackgroundTaskStatus, BgTaskInfo};
 
 use crate::agent::stages::LoopResult;
@@ -45,6 +47,14 @@ fn owner_of(session: &Arc<Session>) -> Option<Arc<ParkedChildOwner>> {
         .and_then(|host| host.child_owner.clone())
 }
 
+fn pending_deadline(deadline: &mut Option<Instant>, pending: bool) {
+    if pending {
+        deadline.get_or_insert_with(|| Instant::now() + handoff_max_wait());
+    } else {
+        *deadline = None;
+    }
+}
+
 async fn has_obligations(
     manager: &crate::agent::async_tasks::TaskManager,
     context: &StageContext,
@@ -56,7 +66,10 @@ async fn has_obligations(
             .queue
             .has_required_for_run(execution)
             .await
-            .unwrap_or(false)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "could not confirm child result delivery");
+                true
+            })
         || !context.async_ctx.received_after_deadline.lock().is_empty()
         || !context.async_ctx.unprocessed_tool_calls.lock().is_empty()
 }
@@ -198,6 +211,8 @@ async fn run_child_until_terminal_inner(
             original_idle_probe.as_ref().is_some_and(|probe| probe())
         })
     });
+    let mut delivery_deadline = None;
+    let mut other_deadline = None;
     let mut result = crate::agent::stages::run_react_loop(context.clone(), max_iterations).await;
 
     loop {
@@ -309,19 +324,51 @@ async fn run_child_until_terminal_inner(
             };
         }
 
-        let obligations = has_obligations(&manager, &context, &execution).await;
-        if !obligations {
-            // 消费最后一次 activity 复核，防止终态与通知竞态被误判为已完成。
+        // Read the queue after the registry: a task can disappear only after
+        // its result has been accepted. A failed read cannot establish success.
+        // tasks 是队列读取前的快照：窗口起点必须用它——队列与注册表两次观察
+        // 必须按「先注册表后队列」的顺序，否则会漏掉在 await 期间完成投递的 worker。
+        let unsettled = manager.has_unsettled_tasks();
+        let tasks = manager.registry().child_activity();
+        let required = match context.session.queue.has_required_for_run(&execution).await {
+            Ok(required) => required,
+            Err(error) => {
+                result = LoopResult::Error(crate::error::AgentError::Other(error));
+                continue;
+            }
+        };
+        // fresh_activity 是 await 后的新鲜快照，仅用于清理已完成的 delivery deadline：
+        // 投递可能已在 await 期间完成，旧快照会把已到期的 delivery deadline
+        // 留在原地，导致有输入还先 handoff。
+        // 不复用 activity 名字：它是上方的 watch receiver，仍需在结尾 select 中使用。
+        let fresh_activity = manager.registry().child_activity();
+        if !unsettled
+            && !required
+            && context.async_ctx.received_after_deadline.lock().is_empty()
+            && context.async_ctx.unprocessed_tool_calls.lock().is_empty()
+        {
             if activity.has_changed().unwrap_or(false) {
                 activity.borrow_and_update();
                 continue;
             }
             return ChildRunOutcome::Settled;
         }
-        if !window.is_started() {
+        let has_input = !stopped_by_hook && required;
+        // An early reply can be waiting before we ever observe a running worker.
+        // Keep delivery and concurrent jobs bounded without charging their time
+        // to the next wave dispatched while consuming that reply.
+        let executing =
+            !stopped_by_hook && (tasks.running_worker || tasks.delivering_worker || has_input);
+        if !executing {
             window.start();
         }
-        if window.expired() && obligations {
+        pending_deadline(&mut delivery_deadline, fresh_activity.delivering_worker);
+        pending_deadline(&mut other_deadline, fresh_activity.other);
+        let deadline = [window.deadline(), delivery_deadline, other_deadline]
+            .into_iter()
+            .flatten()
+            .min();
+        if deadline.is_some_and(|due| due <= Instant::now()) {
             let Some(owner) = owner_of(session) else {
                 return missing_handoff_owner();
             };
@@ -341,14 +388,7 @@ async fn run_child_until_terminal_inner(
             };
         }
 
-        if !stopped_by_hook
-            && context
-                .session
-                .queue
-                .has_required_for_run(&execution)
-                .await
-                .unwrap_or(false)
-        {
+        if has_input {
             let remaining = max_iterations.saturating_sub(context.session.turn.current_step());
             result = crate::agent::stages::run_react_loop(context.clone(), remaining).await;
             continue;
@@ -411,9 +451,9 @@ async fn run_child_until_terminal_inner(
             activity.borrow_and_update();
             continue;
         }
-        let deadline = window
-            .deadline()
-            .expect("settlement window starts before waiting");
+        // Activity normally wakes us immediately. Recheck liveness periodically
+        // in case a worker disappeared without publishing a terminal event.
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + handoff_max_wait());
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return ChildRunOutcome::Interrupted,
@@ -428,30 +468,9 @@ async fn run_child_until_terminal_inner(
                     };
                 }
             }
-            _ = tokio::time::sleep_until(deadline) => {
-                let Some(owner) = owner_of(session) else {
-                    return missing_handoff_owner();
-                };
-                let reason = if stopped_by_hook {
-                    ChildHandoffReason::HookStop
-                } else {
-                    ChildHandoffReason::SettlementDeadline
-                };
-                return match commit_handoff(
-                &context,
-                &owner,
-                reason,
-                pending_act_tool_calls(&context),
-            )
-            .await
-            {
-                    Ok(receipt) => ChildRunOutcome::HandedOff { receipt },
-                    Err(error) => {
-                        tracing::error!(%error, "child settlement handoff persistence failed");
-                        handoff_failure(None, error, owner.pending_receipt())
-                    }
-                };
-            }
+            // The last result or cleanup acknowledgement can race the timer.
+            // Re-read both sources before deciding whether to hand off.
+            _ = tokio::time::sleep_until(deadline) => continue,
         }
     }
 }

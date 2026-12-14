@@ -243,3 +243,43 @@ async fn coordinator_inactive_assembly_leaves_tool_search_face_open() {
     assert!(invoke_example.contains("mcp__peri__cron_list"));
     assert!(has_read, "普通会话工具面不得被 Coordinator 裁剪");
 }
+
+#[test]
+fn coordinator_and_board_do_not_change_agent_contract() {
+    for closed in [
+        None,
+        Some("kanban"),
+        Some("workspace"),
+        Some(ChainSlot::Mcp.name()),
+        Some(ChainSlot::Coordinator.name()),
+    ] {
+        let mut ctx = base_context();
+        ctx.meta_harness_disabled.clear();
+        if let Some(key) = closed {
+            ctx.meta_harness_disabled.insert(key.to_owned());
+        }
+        let mode = Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(true));
+        ctx.coordinator_mode = mode.clone();
+        let out = factory::build_middleware_chain(&ProductionChainAssembler, &ctx).unwrap();
+        let agent = out
+            .chain
+            .collect_tools(&ctx.cwd)
+            .into_iter()
+            .find(|tool| tool.name() == "Agent")
+            .unwrap();
+        let schema = agent.parameters();
+        mode.set_active(true);
+        assert_eq!(agent.parameters(), schema, "closed={closed:?}");
+        let properties = schema["properties"].as_object().unwrap();
+        for key in [
+            "kanban",
+            "brief_file",
+            "goal_id",
+            "task_id",
+            "item_id",
+            "role",
+        ] {
+            assert!(!properties.contains_key(key));
+        }
+    }
+}

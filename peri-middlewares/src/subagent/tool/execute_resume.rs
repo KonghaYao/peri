@@ -161,6 +161,20 @@ impl super::SubAgentTool {
                 };
                 preflight_rejected(&thread_id, "metadata", code, message)
             })?;
+        // Live 投递已由直属 TaskManager 限域。冷恢复的同根校验更宽，不能让
+        // 一个 lead 认领兄弟分支的 worker 或将其完成投递改到自己名下。
+        if host.child_owner.is_some()
+            && (!meta.hidden
+                || host.parent_thread_id.is_none()
+                || meta.parent_thread_id != host.parent_thread_id)
+        {
+            return Err(preflight_rejected(
+                &thread_id,
+                "worker_parent",
+                EffectiveToolErrorCode::PermissionDenied,
+                "A lead may resume only its own direct worker threads",
+            ));
+        }
         if meta.agent_status.is_active() {
             return Err(preflight_rejected(
                 &thread_id,

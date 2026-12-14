@@ -1,24 +1,34 @@
 //! 工作区看板存储：`<workspace>/.peri/kanban/<goal-id>.md`。
 //!
 //! 读取不自动修复；目录不存在视为空看板。写入使用同目录临时文件 + rename，
-//! 写失败清理临时文件并保留原文件。同一 workspace root 的进程级 operation
-//! lock 串行化跨 store/tool 实例的读改写。
+//! 写失败清理临时文件并保留原文件。写 action 在读取前同时取得进程内互斥锁
+//! 与工作区文件锁，直至原子替换完成。
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::parser::{parse_goal_at, render_goal};
 use crate::types::{validate_goal_id, Goal, KanbanError};
 
 const KANBAN_DIR: [&str; 2] = [".peri", "kanban"];
+const WRITE_LOCK_WAIT: Duration = Duration::from_secs(2);
+const WRITE_LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// 锁文件独立于会被 rename 替换的 goal 文件。只关闭句柄，不删除仍可能有等待者的文件。
+#[derive(Debug)]
+pub(crate) struct BoardWriteGuard<'a> {
+    _file: File,
+    _operation: MutexGuard<'a, ()>,
+}
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -100,6 +110,65 @@ impl KanbanStore {
             directory.push(part);
         }
         directory
+    }
+
+    /// 仅在工具的 spawn_blocking 内调用。两层锁共用一个等待预算。
+    pub(crate) fn begin_write(
+        &self,
+        cancelled: &AtomicBool,
+    ) -> Result<BoardWriteGuard<'_>, KanbanError> {
+        self.begin_write_with_wait(cancelled, WRITE_LOCK_WAIT)
+    }
+
+    pub(super) fn begin_write_with_wait(
+        &self,
+        cancelled: &AtomicBool,
+        wait: Duration,
+    ) -> Result<BoardWriteGuard<'_>, KanbanError> {
+        let deadline = Instant::now() + wait;
+        let directory = self.kanban_dir();
+        let path = directory.join(".write.lock");
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(KanbanError::cancelled(&path));
+        }
+        fs::create_dir_all(&directory)
+            .map_err(|error| KanbanError::io(&directory, "create kanban directory", &error))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| KanbanError::io(&path, "open kanban write lock", &error))?;
+        loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(KanbanError::cancelled(&path));
+            }
+            // 其他进程占锁时放开本进程的读操作。
+            if let Some(operation) = self.operation_lock.try_lock() {
+                match file.try_lock() {
+                    Ok(()) => {
+                        return Ok(BoardWriteGuard {
+                            _file: file,
+                            _operation: operation,
+                        })
+                    }
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(error)) => {
+                        return Err(KanbanError::io(&path, "acquire kanban write lock", &error));
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(KanbanError::io(
+                    &path,
+                    "acquire kanban write lock",
+                    &std::io::Error::new(std::io::ErrorKind::TimedOut, "kanban write lock is busy"),
+                ));
+            }
+            std::thread::sleep(remaining.min(WRITE_LOCK_POLL));
+        }
     }
 
     /// 校验 goal id 并返回唯一文件路径；id 形状不允许路径分隔符。
