@@ -47,6 +47,46 @@ async fn kanban_server_lists_the_direct_tool_and_serves_it() {
 }
 
 #[tokio::test]
+async fn cancelled_request_does_not_start_a_board_write() {
+    use rmcp::model::{CallToolRequestParams, CallToolResponse, ServerConfig};
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::{ErrorData, ServerHandler};
+
+    struct Cancelled(KanbanMcpServer);
+
+    impl ServerHandler for Cancelled {
+        fn get_info(&self) -> ServerConfig {
+            self.0.get_info()
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            context.ct.cancel();
+            self.0.call_tool(request, context).await
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let pair = connect(Cancelled(KanbanMcpServer::new(directory.path()))).await;
+    let result = pair
+        .peer()
+        .call_tool(call(
+            "Kanban",
+            json!({"action": "create_goal", "title": "Cancelled"}),
+        ))
+        .await;
+    assert!(matches!(
+        result,
+        Err(rmcp::ServiceError::McpError(error)) if error.message.contains("kanban request cancelled")
+    ));
+    pair.shutdown().await;
+    assert!(!directory.path().join(".peri").exists());
+}
+
+#[tokio::test]
 async fn kanban_server_rejects_unknown_tool_names_at_protocol_level() {
     let directory = tempfile::tempdir().unwrap();
     let pair = connect(KanbanMcpServer::new(directory.path())).await;

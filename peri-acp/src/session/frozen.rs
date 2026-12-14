@@ -323,6 +323,31 @@ pub(crate) fn coordinator_beta_enabled(
             .contains(ChainSlot::Coordinator.name())
 }
 
+/// 隐藏子线程借用根快照时，仅对当前运行时投影子链能力。
+pub(crate) fn restored_child_context(
+    frozen: &super::executor::FrozenSessionData,
+) -> super::executor::FrozenSessionData {
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    let mut context = frozen.v2_frozen().clone();
+    context.meta_harness.disabled_middlewares.extend(
+        [
+            ChainSlot::Coordinator,
+            ChainSlot::SubAgent,
+            ChainSlot::AskUser,
+            ChainSlot::Goal,
+        ]
+        .into_iter()
+        .map(ChainSlot::name)
+        .chain(peri_middlewares::subagent::CHILD_ABSENT_BUILTIN_INSTANCES)
+        .map(str::to_owned),
+    );
+    super::executor::FrozenSessionData::from_frozen_parts(
+        context,
+        frozen.claude_local_md().map(Arc::from),
+    )
+}
+
 /// Assemble the frozen text from the same settings that admitted this workspace.
 pub(crate) fn build_meta_harness_state(
     config: Option<&HashMap<String, bool>>,

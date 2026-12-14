@@ -10,10 +10,10 @@ Fork mode (fork: true):
 - The forked agent follows a structured output format: Scope, Result, Key files, Files changed
 
 Usage:
-- Provide a clear, self-contained task description via the prompt parameter. The sub-agent has no access to the parent conversation history
+- State the assignment briefly in the prompt parameter. The sub-agent has no access to the parent conversation history
 - **subagent_type is REQUIRED for NEW sub-agents** unless fork=true. Specify an exact ID from the available catalog or a current loader suggestion; the loader resolves its definition from the configured source. Do NOT omit this parameter unless you intend to fork the current agent — **or resume** (when `resume_thread_id` is provided, `subagent_type` and `fork` are ignored: resume takes priority)
 - The sub-agent inherits the parent's tool set by default, excluding Agent itself (to prevent recursion)
-- **Authorization boundary**: approving the `Agent` tool grants the sub-agent the right to execute its inherited tools. Sub-agents do NOT run per-tool HITL approval — internal tool calls (Bash, Write, Edit, WebFetch, MCP, ...) execute without further approval prompts. The transfer is single-level: sub-agents cannot recursively launch further sub-agents
+- **Authorization boundary**: approving the `Agent` tool grants the sub-agent the right to execute its inherited tools. Sub-agents do NOT run per-tool HITL approval — internal tool calls (Bash, Write, Edit, WebFetch, MCP, ...) execute without further approval prompts. Only a lead started by the root can delegate one additional level when its tool set permits it. Workers cannot delegate further.
 - Agent definitions may restrict available tools via the tools and disallowedTools fields in frontmatter
 - The sub-agent executes in isolated state — it cannot access the parent's message history or intermediate results
 
@@ -25,7 +25,7 @@ Model selection (model):
 - resume 不接受模型覆盖：`resume_thread_id` 从当前磁盘上的 Agent 定义及其 frontmatter model 重建模型，不保留先前的 model override，本次 resume 调用的 `model` 参数也被忽略
 
 Handoff and follow-up:
-- Include the goal, scope, constraints, decisions, acceptance criteria, and evidence to return. For implementation, pass existing investigation findings and include verification in the assignment.
+- Give the goal, scope and expected evidence. Include only the details the recipient cannot obtain independently. For implementation, include verification in the assignment.
 - Keep a coherent deliverable with the same child through completion; parallelism is optional.
 - For an interrupted/error or `status: incomplete` result, first account for outstanding commands and side effects. Resume the unfinished assignment only when the applicable workflow permits reuse. Under a fresh-instance contract, settle remaining writes and pass the unfinished scope and prior artifacts to a new agent; never resume a finished assignment or use resume as a status probe. A receipt's `resume with Agent(...)` example describes an available operation, not permission to ignore the active contract. An incomplete result does not mean background tasks completed or Shell was cancelled. Copy `child_thread_id` from its receipt field, never from a task id. To clarify an active assignment without risking reactivation, use `send_only: true` with a non-empty `prompt`.
 

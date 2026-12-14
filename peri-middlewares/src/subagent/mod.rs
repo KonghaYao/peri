@@ -24,7 +24,10 @@ mod tool;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub use agent_result::AgentResultTool;
-pub use fork::{build_bg_fork_directive, build_fork_directive, build_prediction_directive};
+pub use fork::{
+    build_bg_fork_directive, build_fork_directive, build_prediction_directive,
+    CHILD_ABSENT_BUILTIN_INSTANCES,
+};
 use parking_lot::RwLock;
 pub use skill_preload::SkillPreloadMiddleware;
 pub use tool::SubAgentTool;

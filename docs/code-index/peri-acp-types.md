@@ -248,7 +248,7 @@ channel 已退役：`SECTION_IDS` 不再包含 `15_channel`，`interaction.rs` �
 
 ## Kanban v5 能力（2026-12）
 
-- `builtin_mcp/v5.rs`：`kanban` 能力（依赖 `workspace`、`WorkspaceBoard` 状态根、`InProcess("host://kanban")`、`{subagent:false, workflow:false}`）；`closed_capability_names` 是关闭集传递闭包唯一实现。
+- `builtin_mcp/v5.rs`：`kanban` 能力（依赖 `workspace`、`WorkspaceBoard` 状态根、`InProcess("host://kanban")`、`{subagent:true, workflow:true}`）；`closed_capability_names` 是关闭集传递闭包唯一实现。
 - `builtin_mcp/v5/tools.rs`：`KANBAN_CAPABILITY_TOOLS` 声明 direct `Kanban`。
 - `builtin_mcp/v5_test.rs` / `v5_test/validation_test.rs` / `builtin_mcp_test.rs`：七项、继承、资源前缀、旧 `KanbanMiddleware` 键映射与保留名。
 - Verify：`cargo test -p peri-acp-types --lib builtin_mcp`。

@@ -3,7 +3,7 @@
 //! Agent 调用恒为后台（Issue #450）：新建、fork、非 active resume 都经
 //! `SessionFactory` 启动后台执行，主流程立即返回；没有同步执行实现。
 //!
-//! 1. 经 `build_agent_from_def` 装配 v2 字段（cancel_policy=Independent）
+//! 1. 经 `build_agent_from_def` 装配 v2 字段（直属 worker 随 lead 取消）
 //! 2. 组装 [`SubagentSpawnConfig`](peri_agent::session::subagent::SubagentSpawnConfig) 经 [`SessionFactory::spawn_subagent`](peri_agent::session::subagent::SessionFactory::spawn_subagent)（Agent 层统一入口）：
 //!    tokio::spawn 内运行 `run_react_loop`，主流程立即返回
 //! 3. 任务完成时统一入口负责 bg_event_sender 通知主 agent + lifecycle hook +
@@ -19,6 +19,14 @@ use peri_agent::tools::BaseTool;
 use peri_mcp_core::agent_definition::ClaudeAgent;
 
 impl super::SubAgentTool {
+    fn child_cancel_policy(&self) -> SubagentCancelPolicy {
+        if self.host().child_owner.is_some() {
+            SubagentCancelPolicy::Cascade
+        } else {
+            SubagentCancelPolicy::Independent
+        }
+    }
+
     /// 后台执行的前置能力门：v5 起所有 Agent 调用都要求任务管理器。
     ///
     /// 无管理器时显式报错，不静默落回同步（同步路径已不可唤醒）。
@@ -51,7 +59,7 @@ impl super::SubAgentTool {
             "fork".to_string(),
             prompt,
             parent_messages,
-            SubagentCancelPolicy::Independent,
+            self.child_cancel_policy(),
             crate::subagent::DEFAULT_SUBAGENT_MAX_ITERATIONS,
             Some(ForkDirectiveKind::Fork),
             llm,
@@ -81,15 +89,16 @@ impl super::SubAgentTool {
         parent_tool_call_id: Option<String>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         self.require_background_support()?;
-        let build_result = self
+        let mut build_result = self
             .build_agent_from_def(&agent_def, &agent_id, &cwd, model)
             .await?;
+        self.bind_new_child(&agent_id, &agent_def, &mut build_result)?;
         let llm = build_result.llm;
         let config = self.spawn_config_base(
             agent_id,
             prompt,
             Vec::new(),
-            SubagentCancelPolicy::Independent,
+            self.child_cancel_policy(),
             build_result.max_iterations,
             None,
             llm,

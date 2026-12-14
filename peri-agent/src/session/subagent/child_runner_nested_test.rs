@@ -259,3 +259,96 @@ async fn receive_commit_crossing_deadline_hands_off_unprocessed_result() {
     );
     assert_eq!(manager.active_count(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn lead_consumes_live_worker_result_after_normal_settlement_deadline() {
+    run_waiting_lead(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_shell_does_not_cap_long_worker() {
+    run_waiting_lead(Some(5)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_shell_keeps_its_deadline_alongside_live_worker() {
+    run_waiting_lead(Some(300)).await;
+}
+
+async fn run_waiting_lead(shell_seconds: Option<u64>) {
+    use super::{
+        make_child, nested_context, nested_result, permit_for, settle_nested_task,
+        ChildSettlementWindow,
+    };
+    use std::sync::atomic::Ordering;
+
+    let manager = Arc::new(TaskManager::new());
+    let child = make_child(manager.clone(), true);
+    let ticket = TaskManagerPort::register_live_agent(
+        manager.as_ref(),
+        peri_acp_types::tasks::LiveAgentRegistration {
+            task_id: "nested-task".into(),
+            child_thread_id: "worker".into(),
+            summary: "nested work".into(),
+            queue: crate::session::MessageQueue::new(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        },
+    )
+    .unwrap();
+    let shell = shell_seconds.map(|seconds| {
+        let ticket = TaskManagerPort::register(
+            manager.as_ref(),
+            BgTaskRegistration {
+                task_id: "shell-task".into(),
+                kind: BgTaskKind::Shell,
+                summary: "check".into(),
+                pid: None,
+                kill: Some(Box::new(|| {})),
+            },
+        )
+        .unwrap();
+        manager.confirm_external_execution_stopped(&ticket);
+        (seconds, ticket)
+    });
+    child.queue().push_sync(QueuedMessage::prompt(
+        MessageSource::UserInput,
+        crate::messages::BaseMessage::human("initial child work"),
+    ));
+    let initial_calls = Arc::new(AtomicUsize::new(0));
+    let result_calls = Arc::new(AtomicUsize::new(0));
+    let mut built = nested_context(&child, initial_calls.clone(), result_calls.clone());
+    let window = Arc::new(ChildSettlementWindow::default());
+    built.context.async_ctx.child_settlement = Some(window.clone());
+    let permit = permit_for(&child, &built.context);
+    let worker = async {
+        if let Some((seconds, shell_ticket)) = shell {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            let mut result = nested_result();
+            result.task_id = "shell-task".into();
+            assert!(manager.complete(&shell_ticket, result));
+        }
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        manager.confirm_external_execution_stopped(&ticket);
+        settle_nested_task(&child, &manager, &ticket);
+        std::future::pending::<()>().await;
+    };
+    let outcome = tokio::select! {
+        () = worker => unreachable!(),
+        outcome = crate::session::subagent::child_runner::run_child_until_terminal(built.context, 10, &child) => outcome,
+        _ = tokio::time::sleep(Duration::from_secs(if shell_seconds == Some(300) {125} else {200})) => panic!("lead missed its deadline"),
+    };
+    if let Some(permit) = permit {
+        permit.finish(Ok(()));
+    }
+    if shell_seconds == Some(300) {
+        assert!(
+            matches!(outcome, ChildRunOutcome::HandedOff { .. }),
+            "{outcome:?}"
+        );
+        return;
+    }
+    assert!(matches!(outcome, ChildRunOutcome::Settled), "{outcome:?}");
+    assert!(!window.is_started(), "a second wave must still be possible");
+    assert!(initial_calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(result_calls.load(Ordering::SeqCst), 1);
+}

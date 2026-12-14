@@ -92,7 +92,12 @@ impl ServerHandler for KanbanMcpServer {
         // owner_session 留空），不 panic。
         let mut tool_context = ToolContext::new(&[], "");
         tool_context.session_id = initiator_session_id_from_meta(&context.meta);
-        peri_mcp_common::invoke_tool_call_with_context(&self.tools, tool_context, &request).await
+        // RMCP 取消只触发令牌，丢弃调用 future 才能通知等待写锁的阻塞线程。
+        tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => Err(McpError::internal_error("kanban request cancelled", None)),
+            result = peri_mcp_common::invoke_tool_call_with_context(&self.tools, tool_context, &request) => result,
+        }
     }
 
     async fn list_resources(

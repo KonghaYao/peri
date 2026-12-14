@@ -318,6 +318,93 @@ async fn v5_default_injects_single_exit_and_aggregates_capabilities() {
     fixture.shutdown().await;
 }
 
+/// 各层按自己的会话身份经真实 MCP 出口操作同一张卡。主会话重读时也应看到最新结果。
+#[tokio::test]
+async fn v5_kanban_is_shared_by_main_child_worker_and_workflow() {
+    use peri_acp_types::meta_harness::ExecutionProfile;
+    use peri_agent::tools::ToolContext;
+    use serde_json::{json, Value};
+
+    async fn call(tools: &[Box<dyn BaseTool>], session: &str, input: Value) -> Value {
+        let board = tools
+            .iter()
+            .find(|tool| tool.name() == "Kanban" && tool.is_direct())
+            .expect("当前层须提供直连 Kanban");
+        let mut ctx = ToolContext::new(&[], ".")
+            .with_session_identity(session, "turn")
+            .with_tool_call_id(format!("call-{session}"));
+        ctx.invocation_id = Some(format!("invocation-{session}").into());
+        let output = board
+            .invoke_output(input, ctx)
+            .await
+            .expect("MCP tools/call");
+        assert_eq!(output.is_error(), Some(false), "{}", output.text);
+        let text = &output.raw().expect("Kanban MCP result").content()[0]["text"];
+        serde_json::from_str(text.as_str().expect("JSON text")).expect("Kanban response")
+    }
+
+    let fixture = Wave3Fixture::start(Wave3Spec {
+        builtin_env: Some("v5"),
+        ..Wave3Spec::default()
+    })
+    .await;
+    let pool = &fixture.pool;
+    for session in ["root", "lead", "worker", "workflow"] {
+        let manager: Arc<dyn peri_acp_types::tasks::TaskManager> =
+            Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
+        pool.bind_session_task_manager(session, &manager);
+    }
+    let main = fixture.projections(&[]);
+    let child = super::open_builtin_bridges(pool, &HashSet::new(), ExecutionProfile::Child);
+    let factory = super::default_workflow_middleware_factory_with_pool(Some(Arc::clone(pool)));
+    let workflow = factory.build_tools(".", &HashSet::new(), None, None);
+
+    let created = call(
+        &main,
+        "root",
+        json!({"action":"create_goal","title":"Project"}),
+    )
+    .await;
+    assert_eq!(created["goal"]["owner_session"], "root");
+    let goal = created["goal"]["id"].as_str().unwrap();
+    let added = call(
+        &child,
+        "lead",
+        json!({
+            "action":"add_task", "goal_id":goal, "title":"Build",
+            "acceptance":["Build passes"], "notes":"docs/brief.md"
+        }),
+    )
+    .await;
+    let task = added["task"]["id"].as_str().unwrap();
+    call(
+        &child,
+        "worker",
+        json!({
+            "action":"update_task", "goal_id":goal, "task_id":task, "result":"out/build.log"
+        }),
+    )
+    .await;
+    let card = call(
+        &workflow,
+        "workflow",
+        json!({
+            "action":"get_goal", "goal_id":goal, "view":"task", "task_id":task
+        }),
+    )
+    .await;
+    assert_eq!(card["task"]["notes"], "docs/brief.md");
+    assert_eq!(card["task"]["result"], "out/build.log");
+    let latest = call(
+        &main,
+        "root",
+        json!({"action":"get_goal", "goal_id":goal, "view":"task", "task_id":task}),
+    )
+    .await;
+    assert_eq!(latest["task"], card["task"]);
+    fixture.shutdown().await;
+}
+
 /// 关闭一个能力时，单出口的工具、direct 提升、必需工具与宿主调用同步消失。
 #[tokio::test]
 async fn v5_capability_closure_hides_all_faces() {

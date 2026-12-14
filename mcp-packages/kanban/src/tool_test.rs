@@ -14,7 +14,8 @@ fn test_kanban_tool_metadata_and_direct() {
     let tool = &fixture.tool;
     assert_eq!(tool.name(), "Kanban");
     assert!(tool.is_direct());
-    assert!(tool.description().contains("coordinator-owned"));
+    assert!(tool.description().contains("shared by all agents"));
+    assert!(tool.description().contains("relative file paths"));
     assert!(tool.description().contains("Never write secrets"));
     let parameters = tool.parameters();
     let actions = parameters["properties"]["action"]["enum"]

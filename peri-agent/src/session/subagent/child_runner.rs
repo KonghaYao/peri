@@ -11,8 +11,9 @@ use peri_acp_types::system_reminder::ReminderDelivery;
 use peri_acp_types::system_reminder::ReminderSeverity;
 use peri_acp_types::tasks::BgTaskKind;
 
-use crate::agent::async_tasks::handoff::ChildSettlementWindow;
+use crate::agent::async_tasks::handoff::{handoff_max_wait, ChildSettlementWindow};
 use crate::agent::async_tasks::{BackgroundTaskStatus, BgTaskInfo};
+use tokio::time::Instant;
 
 use crate::agent::stages::LoopResult;
 use crate::agent::stages::StageContext;
@@ -198,6 +199,8 @@ async fn run_child_until_terminal_inner(
             original_idle_probe.as_ref().is_some_and(|probe| probe())
         })
     });
+    let mut waiting_for_workers = false;
+    let mut other_deadline = None;
     let mut result = crate::agent::stages::run_react_loop(context.clone(), max_iterations).await;
 
     loop {
@@ -318,10 +321,32 @@ async fn run_child_until_terminal_inner(
             }
             return ChildRunOutcome::Settled;
         }
+        let has_input = !stopped_by_hook
+            && context
+                .session
+                .queue
+                .has_required_for_run(&execution)
+                .await
+                .unwrap_or(false);
+        // Worker execution and consuming its notification (which can launch
+        // another batch) precede cleanup. Never extend a started window.
         if !window.is_started() {
-            window.start();
+            let consuming_result = waiting_for_workers && has_input;
+            waiting_for_workers = !stopped_by_hook && manager.registry().waiting_on_live_workers();
+            if !waiting_for_workers && !consuming_result {
+                window.start();
+            }
         }
-        if window.expired() && obligations {
+        // A concurrent shell must still settle on time. Once it has settled,
+        // its deadline must not interrupt an unrelated, longer-running worker.
+        if waiting_for_workers || other_deadline.is_some() {
+            if manager.active_count_excluding(BgTaskKind::Agent) == 0 {
+                other_deadline = None;
+            } else {
+                other_deadline.get_or_insert_with(|| Instant::now() + handoff_max_wait());
+            }
+        }
+        if window.expired() || other_deadline.is_some_and(|due| due <= Instant::now()) {
             let Some(owner) = owner_of(session) else {
                 return missing_handoff_owner();
             };
@@ -341,14 +366,7 @@ async fn run_child_until_terminal_inner(
             };
         }
 
-        if !stopped_by_hook
-            && context
-                .session
-                .queue
-                .has_required_for_run(&execution)
-                .await
-                .unwrap_or(false)
-        {
+        if has_input {
             let remaining = max_iterations.saturating_sub(context.session.turn.current_step());
             result = crate::agent::stages::run_react_loop(context.clone(), remaining).await;
             continue;
@@ -411,9 +429,11 @@ async fn run_child_until_terminal_inner(
             activity.borrow_and_update();
             continue;
         }
-        let deadline = window
-            .deadline()
-            .expect("settlement window starts before waiting");
+        // Activity normally wakes us immediately. Recheck liveness periodically
+        // in case a worker disappeared without publishing a terminal event.
+        let deadline = other_deadline
+            .or_else(|| window.deadline())
+            .unwrap_or_else(|| Instant::now() + handoff_max_wait());
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return ChildRunOutcome::Interrupted,
@@ -429,6 +449,9 @@ async fn run_child_until_terminal_inner(
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
+                if other_deadline.is_some() || !window.is_started() {
+                    continue;
+                }
                 let Some(owner) = owner_of(session) else {
                     return missing_handoff_owner();
                 };

@@ -700,3 +700,153 @@ async fn configured_background_callback_overrides_live_parent_and_retries_origin
     assert!(target.queue().is_empty().await.expect("test MQ len"));
     assert!(parent.queue().is_empty().await.expect("test MQ len"));
 }
+
+fn lead_definition() -> peri_mcp_core::agent_definition::ClaudeAgent {
+    peri_mcp_core::agent_definition::parse_agent_file(
+        "---\nname: lead\ndescription: Manage workers\n---\nDelegate.",
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn lead_dispatch_needs_no_other_tools_and_stops_after_one_level() {
+    use peri_agent::tools::EffectiveToolErrorCode;
+    use peri_mcp_core::agent_definition::ToolsValue::{Empty, List, NoTools};
+    let host = super::HostFixture::open("root").await;
+    let root = host.bind(super::make_subagent_tool(Vec::new()));
+    let mut def = lead_definition();
+    let mut child = root
+        .build_agent_from_def(&def, "lead", &host.cwd, None)
+        .await
+        .unwrap();
+    assert!(child.tools.is_empty());
+    assert!(!(child.tool_filter)(&root));
+    for (allowed, denied) in [
+        (NoTools, Empty),
+        (List(vec!["Read".into()]), Empty),
+        (List(vec!["*".into()]), List(vec!["aGeNt".into()])),
+    ] {
+        def.frontmatter.tools = allowed;
+        def.frontmatter.disallowed_tools = denied;
+        let error = root.bind_new_child("lead", &def, &mut child).unwrap_err();
+        assert_eq!(error.code, EffectiveToolErrorCode::PermissionDenied);
+    }
+    let def = lead_definition();
+    for name in ["general-purpose", "mcp__remote__lead", "verification"] {
+        root.bind_new_child(name, &def, &mut child).unwrap();
+        assert!(child.tools.is_empty());
+    }
+    let mut restricted = root.clone();
+    restricted.inherited_tool_filter = Arc::new(|tool| tool.name() != "Agent");
+    assert!(restricted.bind_new_child("lead", &def, &mut child).is_err());
+    root.bind_new_child("lead", &def, &mut child).unwrap();
+    assert_eq!(child.tools.len(), 1);
+    assert_eq!(child.tools[0].name(), "Agent");
+    assert_eq!(child.tools[0].parameters(), root.parameters());
+    assert!((child.tool_filter)(&root));
+    assert!(!(child.tool_filter)(super::make_tool("Agent").as_ref()));
+
+    let lead = spawn_completed_child(&root, &host.cwd, "outer").await;
+    let dispatcher = super::make_subagent_tool(Vec::new()).with_parent_session(lead.session);
+    let mut worker = dispatcher
+        .build_agent_from_def(&def, "lead", &host.cwd, None)
+        .await
+        .unwrap();
+    assert!(dispatcher
+        .bind_new_child("lead", &def, &mut worker)
+        .is_err());
+    assert!(worker.tools.is_empty());
+    assert!(!(worker.tool_filter)(&dispatcher));
+}
+
+#[tokio::test]
+async fn lead_can_only_resume_workers_in_its_own_branch() {
+    use super::super::session_binding::SessionBoundAssembler;
+    use peri_agent::tools::{EffectiveToolError, EffectiveToolErrorCode};
+
+    let host = super::HostFixture::open("coordinator").await;
+    let tool = host.bind(super::make_subagent_tool(Vec::new()));
+    let first = spawn_completed_child(&tool, &host.cwd, "first").await;
+    let second = spawn_completed_child(&tool, &host.cwd, "second").await;
+    let own_tool = super::make_subagent_tool(Vec::new()).with_parent_session(first.session.clone());
+    let other_tool =
+        super::make_subagent_tool(Vec::new()).with_parent_session(second.session.clone());
+    let own = spawn_completed_child(&own_tool, &host.cwd, "own").await;
+    let other = spawn_completed_child(&other_tool, &host.cwd, "other").await;
+    assert_eq!(first.session.queue().drain_all_async().await.len(), 1);
+
+    let def = lead_definition();
+    let mut lead = tool
+        .build_agent_from_def(&def, "lead", &host.cwd, None)
+        .await
+        .unwrap();
+    tool.bind_new_child("lead", &def, &mut lead).unwrap();
+    let tools = SessionBoundAssembler::new(&tool).bind_tools(
+        &first.session,
+        lead.tools.into_iter().map(Arc::from).collect(),
+        lead.tool_filter,
+    );
+    let dispatcher = tools.iter().find(|tool| tool.name() == "Agent").unwrap();
+    for target in [&other.child_thread_id, &second.child_thread_id] {
+        let error = dispatcher
+            .invoke(
+                serde_json::json!({"resume_thread_id": target}),
+                host.context(&[]),
+            )
+            .await
+            .unwrap_err();
+        let refusal = error.downcast_ref::<EffectiveToolError>().unwrap();
+        assert_eq!(refusal.code, EffectiveToolErrorCode::PermissionDenied);
+        assert!(refusal.message.contains("direct worker"));
+    }
+    let receipt = dispatcher
+        .invoke(
+            serde_json::json!({"resume_thread_id": own.child_thread_id}),
+            host.context(&[]),
+        )
+        .await
+        .unwrap();
+    assert!(receipt.contains("action: resume"));
+    wait_for_background_idle(own_tool.host().task_manager.as_ref().unwrap()).await;
+    assert_eq!(first.session.queue().drain_all_async().await.len(), 1);
+    assert_eq!(second.session.queue().drain_all_async().await.len(), 1);
+}
+
+#[tokio::test]
+async fn worker_token_follows_its_lead_and_policy_is_persisted() {
+    use peri_acp_types::thread::CancelPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let host = super::HostFixture::open_in_with_host(dir.path(), "lead", move |host| {
+        host.register_runtime = Some(Arc::new(move |thread_id, token, _| {
+            tx.send((thread_id, token)).unwrap();
+        }));
+    })
+    .await;
+    let root = host.bind(super::make_subagent_tool(Vec::new()));
+    let lead = spawn_completed_child(&root, &host.cwd, "lead").await;
+    assert_eq!(rx.try_recv().unwrap().0, lead.child_thread_id);
+    let tool = super::make_subagent_tool(Vec::new()).with_parent_session(lead.session.clone());
+    let definition = peri_mcp_core::agent_definition::parse_agent_file(
+        "---\nname: worker\ndescription: Worker\n---\nExecute.",
+    )
+    .unwrap();
+    tool.invoke_background_agent(
+        "worker".into(),
+        definition,
+        "check".into(),
+        host.cwd.clone(),
+        None,
+        Some(host.fresh_tool_call_id("worker")),
+    )
+    .await
+    .unwrap();
+    let (id, token) = rx.try_recv().unwrap();
+    assert!(!token.is_cancelled());
+    lead.session.config().cancel_token.cancel();
+    assert!(token.is_cancelled());
+    wait_for_background_idle(tool.host().task_manager.as_ref().unwrap()).await;
+    let meta = host.fixture.load_meta(&id).await.unwrap();
+    assert_eq!(meta.parent_thread_id.as_ref(), Some(&lead.child_thread_id));
+    assert_eq!(meta.cancel_policy, CancelPolicy::Cascade);
+}

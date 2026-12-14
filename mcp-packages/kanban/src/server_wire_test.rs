@@ -3,7 +3,7 @@
 use rmcp::model::{MetaObject, RequestMetaObject};
 use serde_json::{json, Value};
 
-use super::server_test_support::{call, call_with_meta, connect, first_text, read_json};
+use super::server_test_support::{call, call_json, call_with_meta, connect, first_text, read_json};
 use crate::server::{KanbanMcpServer, KANBAN_SNAPSHOT_URI};
 use crate::store::KanbanStore;
 
@@ -35,6 +35,53 @@ async fn create_goal(
     let text = first_text(&result).expect("create_goal 必须返回文本");
     let body: Value = serde_json::from_str(&text).unwrap();
     body["goal"]["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn workspace_connections_exchange_task_progress_through_the_kanban_tool() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = connect(KanbanMcpServer::new(directory.path())).await;
+    let second = connect(KanbanMcpServer::new(directory.path())).await;
+    let goal_id = create_goal(
+        &first.peer(),
+        "Release",
+        Some(invocation_meta(Some("parent"))),
+    )
+    .await;
+    let added = call_json(
+        &first.peer(),
+        "Kanban",
+        json!({
+            "action": "add_task", "goal_id": goal_id, "title": "Help text",
+            "notes": "docs/brief.md", "acceptance": ["Help lists new flag"]
+        }),
+    )
+    .await;
+    let task_id = added["task"]["id"].as_str().unwrap();
+    let view =
+        json!({"action": "get_goal", "goal_id": goal_id, "view": "task", "task_id": task_id});
+    let task = call_json(&second.peer(), "Kanban", view.clone()).await;
+    assert_eq!(task["task"]["notes"], "docs/brief.md");
+    assert_eq!(task["task"]["items"][0]["text"], "Help lists new flag");
+    call_json(
+        &second.peer(),
+        "Kanban",
+        json!({
+            "action": "update_task", "goal_id": goal_id, "task_id": task_id,
+            "result": "See reports/cli.txt"
+        }),
+    )
+    .await;
+    let updated = call_json(&first.peer(), "Kanban", view).await;
+    assert_eq!(updated["task"]["result"], "See reports/cli.txt");
+
+    let separate = tempfile::tempdir().unwrap();
+    let other = connect(KanbanMcpServer::new(separate.path())).await;
+    let isolated = call_json(&other.peer(), "Kanban", json!({"action": "list_goals"})).await;
+    assert_eq!(isolated["total"], 0);
+    other.shutdown().await;
+    second.shutdown().await;
+    first.shutdown().await;
 }
 
 #[tokio::test]

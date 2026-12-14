@@ -179,6 +179,29 @@ impl PreparedSessionInputs {
         Self::prepare_scope(host, cwd, FrozenSource::Reuse(persisted_snapshot))
     }
 
+    /// 子线程保存的是根会话的原始冻结字节。冷恢复走主链装配，但不能因此把子线程
+    /// 提升为新的协调器。委派仅来自活的父工具绑定，恢复时按叶子收窄当前会话；
+    /// 不改写原始快照、看板或权限审批。普通可见 fork 仍是独立主会话。
+    pub(crate) async fn restrict_restored_child(
+        &mut self,
+        host: &AcpServerConfig,
+        id: &str,
+    ) -> Result<(), AcpError> {
+        let Some(frozen) = self.frozen.as_ref() else {
+            return Ok(());
+        };
+        let meta = host
+            .session_resources
+            .load_session_meta(&id.to_owned())
+            .await
+            .map_err(workspace::resource_error)?;
+        if !meta.hidden || meta.parent_thread_id.is_none() {
+            return Ok(());
+        }
+        self.frozen = Some(crate::session::restored_child_context(frozen));
+        Ok(())
+    }
+
     /// 内容准入的冻结构建：运行环境在本函数内按**有效 Workspace 来源**定格
     /// （H3/D1，`workspace::frozen_runtime_env`）——调用方不再各自传入探测值，
     /// 避免远端 Workspace 会话冻结宿主环境冒充远端执行环境。

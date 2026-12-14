@@ -1,4 +1,4 @@
-//! CoordinatorMiddleware 工具白名单、Agent 描述替换与 ToolSearch 抑制门测试。
+//! CoordinatorMiddleware 工具白名单、Agent 原样保留与 ToolSearch 抑制门测试。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -291,7 +291,7 @@ fn inactive_mode_has_no_side_effects() {
 }
 
 #[test]
-fn active_mode_keeps_whitelist_and_replaces_agent_description() {
+fn active_mode_keeps_whitelist_and_original_agent() {
     let mode = Arc::new(CoordinatorMode::new(true));
     mode.set_active(true);
     let middleware = CoordinatorMiddleware::new(mode);
@@ -357,7 +357,7 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
     assert_eq!(output, "invoked:SkillTool");
 
     let agent_after = catalog.tools.read().get("Agent").cloned().unwrap();
-    assert!(!Arc::ptr_eq(&agent_before, &agent_after));
+    assert!(Arc::ptr_eq(&agent_before, &agent_after));
     assert_eq!(agent_after.name(), "Agent");
     assert_eq!(
         agent_after.parameters(),
@@ -366,19 +366,21 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
     );
     assert!(agent_after.is_direct());
     assert_eq!(agent_after.context_retention(), ContextRetention::Preserve);
-    assert!(agent_after.description().contains("task_id"));
-    assert!(agent_after.description().contains("verifier"));
+    assert_eq!(agent_after.description(), "dispatch subagent");
 
     let output = futures::executor::block_on(
         agent_after.invoke(serde_json::json!({}), ToolContext::new(&[], "/tmp")),
     )
     .unwrap();
-    assert_eq!(output, "invoked:Agent", "invoke 必须逐方法委托原工具");
+    assert_eq!(output, "invoked:Agent", "保留原有调用行为");
 
     let contribution = middleware
         .prompt_contribution()
         .expect("激活时应注入模式说明");
     assert!(contribution.contains("Coordinator Mode"));
+    assert!(contribution.contains("share the same Kanban"));
+    assert!(contribution.contains("without copying"));
+    assert!(contribution.contains("worker dispatch"));
     assert!(contribution.contains("Kanban"));
     assert!(
         contribution.contains("ReadContextArchive"),
@@ -451,13 +453,13 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
         "提示词必须区分 standalone Agent 与多阶段 Workflow: {contribution}"
     );
 
-    // 同一 turn 的后续 Reason 步复用本地视图：不得嵌套第二层包装。
-    let wrapped = catalog.tools.read().get("Agent").cloned().unwrap();
+    // 重复执行也保留原工具。
+
     futures::executor::block_on(middleware.before_reason_catalog(&mut catalog)).unwrap();
-    let wrapped_again = catalog.tools.read().get("Agent").cloned().unwrap();
+    let next_agent = catalog.tools.read().get("Agent").cloned().unwrap();
     assert!(
-        Arc::ptr_eq(&wrapped, &wrapped_again),
-        "重复执行不得重新包装 Agent"
+        Arc::ptr_eq(&agent_before, &next_agent),
+        "重复执行保留原 Agent"
     );
 }
 

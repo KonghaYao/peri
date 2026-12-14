@@ -332,6 +332,13 @@ async fn nested_idle_chain_recovers_only_the_working_leaf() {
 
     let report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered, vec!["child-c".to_owned()]);
+    let frozen = harness.sessions.lock().await["child-c"]
+        .frozen
+        .clone()
+        .unwrap();
+    assert!(!crate::session::kanban_capability_enabled(&frozen));
+    assert!(!peri_acp_types::meta_harness::ChainSlot::SubAgent
+        .enabled(&frozen.meta_harness().disabled_middlewares));
     assert_eq!(
         report
             .skipped
@@ -356,6 +363,59 @@ async fn nested_idle_chain_recovers_only_the_working_leaf() {
     assert!(
         parent_notices(&harness, &root).await.is_empty(),
         "结果不统一转投 root"
+    );
+}
+
+#[tokio::test]
+async fn coordinator_hidden_child_recovery_keeps_board_without_regranting_delegation() {
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut harness = RecoveryHarness::durable(workspace.path()).await;
+    let settings = workspace.path().join(".peri");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        r#"{"config":{"betas":{"coordinator-v1":true}}}"#,
+    )
+    .unwrap();
+    let source = crate::provider::ConfigSource::load_at(
+        workspace.path(),
+        workspace.path().join("empty-global.json"),
+    )
+    .unwrap();
+    Arc::get_mut(&mut harness.cfg).unwrap().config_source = Arc::new(source);
+    harness.create_session().await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, "lead", &root).await;
+    harness.add_child("lead", "worker", &root).await;
+    harness.set_working("worker").await;
+    let recovery = harness.recovery();
+    let report = recovery.enter(&root).await.unwrap();
+    assert_eq!(report.recovered, vec!["worker".to_owned()]);
+
+    let manager = &harness.cfg.session_manager;
+    assert!(manager.coordinator_mode_for(&root).unwrap().is_active());
+    assert!(!manager.coordinator_mode_for("worker").unwrap().is_active());
+    let frozen = harness.sessions.lock().await["worker"]
+        .frozen
+        .clone()
+        .unwrap();
+    assert!(crate::session::kanban_capability_enabled(&frozen));
+    let disabled = &frozen.meta_harness().disabled_middlewares;
+    assert!(!ChainSlot::Coordinator.enabled(disabled));
+    assert!(!ChainSlot::SubAgent.enabled(disabled));
+    assert!(!ChainSlot::AskUser.enabled(disabled));
+    assert!(disabled.contains("workflow"));
+    assert!(ChainSlot::Permission.enabled(disabled));
+    let resources = &harness.cfg.session_resources;
+    assert_eq!(
+        resources.load_frozen_state(&root).await.unwrap(),
+        resources
+            .load_frozen_state(&"worker".to_owned())
+            .await
+            .unwrap(),
+        "工作线程的持久快照必须继续与根会话逐字节相同"
     );
 }
 

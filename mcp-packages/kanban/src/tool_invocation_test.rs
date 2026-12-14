@@ -4,7 +4,7 @@ use peri_agent::tools::{BaseTool, ToolContext};
 use serde_json::{json, Value};
 
 use super::tool_test_support::{
-    add_task, create_goal, err, mark_running, mark_verifying, ok, task_detail, Fixture,
+    add_task, call, create_goal, err, mark_running, mark_verifying, ok, task_detail, Fixture,
 };
 use crate::tool::KanbanTool;
 use crate::types::GoalStatus;
@@ -63,6 +63,181 @@ async fn test_kanban_tool_instances_share_operation_lock_across_threads() {
     let unique: std::collections::HashSet<_> =
         goal.tasks.iter().map(|task| task.id.clone()).collect();
     assert_eq!(unique.len(), 40, "并发写入不得产生重复 task id");
+}
+
+#[tokio::test]
+async fn concurrent_processes_keep_both_sets_of_tasks() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    const GOAL: &str = "PERI_TEST_KANBAN_WRITER_GOAL";
+    const READY: &str = "writer-ready";
+    const COUNT: usize = 8;
+
+    async fn write_tasks(tool: &KanbanTool, goal: &str, writer: &str) {
+        for sequence in 0..COUNT {
+            add_task(
+                tool,
+                goal,
+                &format!("{writer}-{sequence}"),
+                None,
+                None,
+                None,
+            )
+            .await;
+        }
+    }
+
+    if let Ok(goal_id) = std::env::var(GOAL) {
+        let tool = KanbanTool::new(std::env::current_dir().unwrap());
+        // 独立进程没有共享内存锁，父进程持有的文件锁仍须挡住本次写入。
+        let busy = tool
+            .store()
+            .begin_write_with_wait(&AtomicBool::new(false), Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(busy.code(), "io_error");
+        assert!(busy.message().contains("lock is busy"));
+        std::fs::write(READY, []).unwrap();
+        write_tasks(&tool, &goal_id, "child").await;
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let tool = KanbanTool::new(root.path());
+    let goal_id = create_goal(&tool, "Shared board", "P1").await;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tool.store().kanban_dir().join(".write.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tool_invocation_test::concurrent_processes_keep_both_sets_of_tasks",
+        ])
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env(GOAL, &goal_id)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ready = root.path().join(READY);
+    peri_time::timeout(Duration::from_secs(10), async {
+        while !ready.exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "writer exited before lock check"
+            );
+            peri_time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(lock);
+        write_tasks(&tool, &goal_id, "parent").await;
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("cross-process kanban writers did not finish");
+
+    let goal = tool.store().load_goal(&goal_id).unwrap();
+    assert_eq!(goal.tasks.len(), 2 * COUNT);
+    for writer in ["parent", "child"] {
+        for sequence in 0..COUNT {
+            let title = format!("{writer}-{sequence}");
+            assert!(goal.tasks.iter().any(|task| task.title == title), "{title}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn competing_dispatch_receipts_cannot_replace_the_first_running_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let tool = &KanbanTool::new(directory.path());
+    let other = KanbanTool::new(directory.path());
+    let goal_id = create_goal(tool, "Shared", "P1").await;
+    let task_id = add_task(tool, &goal_id, "One owner", Some(vec!["check"]), None, None).await;
+    let update = json!({"action": "update_task", "goal_id": goal_id, "task_id": task_id});
+    let mut ready = update.clone();
+    ready["status"] = json!("ready");
+    ok(tool, ready).await;
+    let dispatch = |name: &str| {
+        let mut args = update.clone();
+        args["status"] = json!("running");
+        args["executor_task_id"] = json!(format!("bg-{name}"));
+        args["child_thread_id"] = json!(format!("thread-{name}"));
+        args["notes"] = json!(name);
+        args
+    };
+    let (first, second) = tokio::join!(call(tool, dispatch("a")), call(&other, dispatch("b")));
+    let (winner, conflict) = match (first, second) {
+        (Ok(winner), Err(error)) | (Err(error), Ok(winner)) => (winner, error),
+        pair => panic!("expected one accepted dispatch and one conflict: {pair:?}"),
+    };
+    assert_eq!(conflict.code(), "invalid_transition");
+    assert!(conflict.message().contains("executor_task_id"));
+    let detail = task_detail(tool, &goal_id, &task_id).await;
+    let name = detail["task"]["notes"].as_str().unwrap();
+    let accepted = dispatch(name);
+    assert_eq!(
+        winner["task"]["child_thread_id"],
+        accepted["child_thread_id"]
+    );
+    assert_eq!(
+        winner["task"]["executor_task_id"],
+        accepted["executor_task_id"]
+    );
+    assert_eq!(winner["task"]["attempts"], 1);
+    assert_eq!(
+        ok(&other, accepted).await,
+        winner,
+        "重放回执不重写时间或次数"
+    );
+
+    for (field, value) in [("child_thread_id", "other"), ("executor_task_id", " ")] {
+        let mut request = update.clone();
+        request[field] = json!(value);
+        request["notes"] = json!("must not be written");
+        let failure = err(&other, request).await;
+        assert_eq!(failure.code(), "invalid_transition");
+        assert!(failure.message().contains(field));
+    }
+    assert_eq!(task_detail(tool, &goal_id, &task_id).await, detail);
+}
+
+#[tokio::test]
+async fn verification_receipt_is_stable_until_the_next_attempt() {
+    let fixture = Fixture::new();
+    let tool = &fixture.tool;
+    let goal_id = create_goal(tool, "Review", "P1").await;
+    let task_id = add_task(tool, &goal_id, "Review", Some(vec!["check"]), None, None).await;
+    let mut update = json!({
+        "action": "update_task", "goal_id": goal_id, "task_id": task_id, "status": "ready"
+    });
+    ok(tool, update.clone()).await;
+    mark_running(tool, &goal_id, &task_id).await;
+    update["status"] = json!("verifying");
+    update["verifier_task_id"] = json!("verify-1");
+    let mut forged = update.clone();
+    forged["executor_task_id"] = json!("other");
+    assert_eq!(err(tool, forged).await.code(), "invalid_transition");
+    let first = ok(tool, update.clone()).await;
+    assert_eq!(ok(tool, update.clone()).await, first);
+    update["verifier_task_id"] = json!("verify-2");
+    let conflict = err(tool, update.clone()).await;
+    assert_eq!(conflict.code(), "invalid_transition");
+    assert!(conflict.message().contains("verifier_task_id"));
+
+    let retry = ok(
+        tool,
+        json!({
+            "action":"update_task", "goal_id":goal_id, "task_id":task_id, "status":"running",
+            "executor_task_id":"bg-2", "child_thread_id":"child-2",
+        }),
+    )
+    .await;
+    assert_eq!(retry["task"]["attempts"], 2);
+    assert!(retry["task"].get("verifier_task_id").is_none());
+    let verified = ok(tool, update).await;
+    assert_eq!(verified["task"]["verifier_task_id"], "verify-2");
 }
 
 #[tokio::test]

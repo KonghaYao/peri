@@ -98,6 +98,10 @@ pub static BUILTIN_AGENTS: &[BuiltinAgent] = &[
         content: include_str!("builtin/agents/general-purpose.md"),
     },
     BuiltinAgent {
+        id: "lead",
+        content: include_str!("builtin/agents/lead.md"),
+    },
+    BuiltinAgent {
         id: "plan",
         content: include_str!("builtin/agents/plan.md"),
     },

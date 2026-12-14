@@ -86,8 +86,7 @@ fn capability_of(id: &str, content: &str) -> TargetCapability {
 
 /// shipped builtin Agent 的声明面能力（事实来源，不复制常量）。
 ///
-/// 定义按 provider 归属分仓：workspace 实例发布 coder / explorer /
-/// general-purpose / plan / verification，web 实例发布 explorer。
+/// workspace 实例发布完整内置目录，web 实例也发布 explorer。
 /// ultracode 的能力表覆盖两者，因此这里同时枚举两张静态表。
 fn builtin_targets() -> Vec<TargetCapability> {
     let sources = BUILTIN_AGENTS
@@ -346,6 +345,18 @@ fn explorer_definition_relies_on_prompt_not_tool_allowlist() {
     assert!(
         body.contains("READ-ONLY"),
         "工具白名单已移除，提示词必须保留只读约束"
+    );
+}
+
+#[test]
+fn lead_inherits_worker_dispatch_and_workspace_tools() {
+    let targets = builtin_targets();
+    let lead = target(&targets, "lead");
+    assert_eq!(lead.boundary, ToolBoundary::Inherit);
+    let required = ["Agent", "Kanban", "Read", "Write"];
+    assert_eq!(
+        preflight_gaps(lead, &required, None).gaps,
+        Vec::<String>::new()
     );
 }
 

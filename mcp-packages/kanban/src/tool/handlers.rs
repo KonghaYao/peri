@@ -2,14 +2,65 @@
 
 use super::*;
 
+/// 只在合法进入新执行或验证阶段时重绑对应回执。同阶段允许重放及补齐缺失引用。
+fn bind_dispatch_receipts(
+    task: &mut Task,
+    next: TaskStatus,
+    executor: Option<String>,
+    child: Option<String>,
+    verifier: Option<String>,
+) -> Result<(), KanbanError> {
+    if next != task.status {
+        match next {
+            TaskStatus::Running => {
+                task.executor_task_id = None;
+                task.child_thread_id = None;
+                task.verifier_task_id = None;
+            }
+            TaskStatus::Verifying => task.verifier_task_id = None,
+            _ => {}
+        }
+    }
+    for (field, bound, supplied) in [
+        ("executor_task_id", &mut task.executor_task_id, executor),
+        ("child_thread_id", &mut task.child_thread_id, child),
+        ("verifier_task_id", &mut task.verifier_task_id, verifier),
+    ] {
+        let Some(value) = supplied else { continue };
+        let receipt = clean_opt(value);
+        if bound.is_some() && *bound != receipt {
+            return Err(KanbanError::invalid_transition(format!(
+                "task {} already has a different {field}; re-read the task before dispatching",
+                task.id
+            )));
+        }
+        *bound = receipt;
+    }
+    if next == TaskStatus::Running
+        && (task.executor_task_id.is_none() || task.child_thread_id.is_none())
+    {
+        return Err(KanbanError::invalid_transition(format!(
+            "task {} cannot enter running without executor_task_id and child_thread_id",
+            task.id
+        )));
+    }
+    if next == TaskStatus::Verifying && task.verifier_task_id.is_none() {
+        return Err(KanbanError::invalid_transition(format!(
+            "task {} cannot enter verifying without verifier_task_id",
+            task.id
+        )));
+    }
+    Ok(())
+}
+
 impl KanbanTool {
     pub(super) fn create_goal(
         &self,
         args: CreateGoalArgs,
         session_id: Option<&str>,
     ) -> Result<String, KanbanError> {
-        let _operation = self.operation_lock.lock();
         let title = require_title(args.title, "goal title")?;
+        let _operation = self.store.begin_write(&self.cancelled)?;
         let mut id = new_goal_id();
         for _ in 0..8 {
             if !self.store.goal_path(&id)?.exists() {
@@ -47,7 +98,7 @@ impl KanbanTool {
     }
 
     pub(super) fn add_task(&self, args: AddTaskArgs) -> Result<String, KanbanError> {
-        let _operation = self.operation_lock.lock();
+        let _operation = self.store.begin_write(&self.cancelled)?;
         let mut goal = self.store.load_goal(&args.goal_id)?;
         if goal.status.is_terminal() {
             return Err(KanbanError::invalid_transition(format!(
@@ -121,7 +172,7 @@ impl KanbanTool {
     }
 
     pub(super) fn add_item(&self, args: AddItemArgs) -> Result<String, KanbanError> {
-        let _operation = self.operation_lock.lock();
+        let _operation = self.store.begin_write(&self.cancelled)?;
         let mut goal = self.store.load_goal(&args.goal_id)?;
         let task_index = find_task_index(&goal, &args.task_id)?;
         if goal.tasks[task_index].status.is_terminal() {
@@ -150,7 +201,7 @@ impl KanbanTool {
     }
 
     pub(super) fn update_goal(&self, args: UpdateGoalArgs) -> Result<String, KanbanError> {
-        let _operation = self.operation_lock.lock();
+        let _operation = self.store.begin_write(&self.cancelled)?;
         let mut goal = self.store.load_goal(&args.goal_id)?;
         if goal.status.is_terminal() {
             return Err(KanbanError::invalid_transition(format!(
@@ -245,7 +296,7 @@ impl KanbanTool {
     }
 
     pub(super) fn update_task(&self, args: UpdateTaskArgs) -> Result<String, KanbanError> {
-        let _operation = self.operation_lock.lock();
+        let _operation = self.store.begin_write(&self.cancelled)?;
         let mut goal = self.store.load_goal(&args.goal_id)?;
         let index = find_task_index(&goal, &args.task_id)?;
         let current = goal.tasks[index].status;
@@ -254,33 +305,18 @@ impl KanbanTool {
             return Err(task_transition_error(&goal.tasks[index], next));
         }
 
-        let executor_supplied = args
-            .executor_task_id
-            .as_deref()
-            .is_some_and(|value| !single_line(value).is_empty());
-        let child_supplied = args
-            .child_thread_id
-            .as_deref()
-            .is_some_and(|value| !single_line(value).is_empty());
-        let verifier_supplied = args
-            .verifier_task_id
-            .as_deref()
-            .is_some_and(|value| !single_line(value).is_empty());
-        if next == TaskStatus::Running
-            && current != TaskStatus::Running
-            && (!executor_supplied || !child_supplied)
-        {
-            return Err(KanbanError::invalid_transition(format!(
-                "task {} cannot enter running without executor_task_id and child_thread_id",
-                args.task_id
-            )));
-        }
-        if next == TaskStatus::Verifying && current != TaskStatus::Verifying && !verifier_supplied {
-            return Err(KanbanError::invalid_transition(format!(
-                "task {} cannot enter verifying without verifier_task_id",
-                args.task_id
-            )));
-        }
+        let replay = (next == current
+            && (args.executor_task_id.is_some()
+                || args.child_thread_id.is_some()
+                || args.verifier_task_id.is_some()))
+        .then(|| goal.tasks[index].clone());
+        bind_dispatch_receipts(
+            &mut goal.tasks[index],
+            next,
+            args.executor_task_id,
+            args.child_thread_id,
+            args.verifier_task_id,
+        )?;
 
         let mut dependency_reset = false;
         if let Some(dependencies) = args.depends_on {
@@ -339,15 +375,6 @@ impl KanbanTool {
             if let Some(result) = args.result {
                 task.result = clean_opt(result);
             }
-            if let Some(executor_task_id) = args.executor_task_id {
-                task.executor_task_id = clean_opt(executor_task_id);
-            }
-            if let Some(child_thread_id) = args.child_thread_id {
-                task.child_thread_id = clean_opt(child_thread_id);
-            }
-            if let Some(verifier_task_id) = args.verifier_task_id {
-                task.verifier_task_id = clean_opt(verifier_task_id);
-            }
             if let Some(reason) = args.reason {
                 if !next.retains_reason() {
                     return Err(KanbanError::invalid_argument(format!(
@@ -356,9 +383,6 @@ impl KanbanTool {
                     )));
                 }
                 task.reason = clean_opt(reason);
-            }
-            if next == TaskStatus::Running && current != TaskStatus::Running && !verifier_supplied {
-                task.verifier_task_id = None;
             }
         }
 
@@ -414,14 +438,6 @@ impl KanbanTool {
                             )));
                         }
                     }
-                    TaskStatus::Verifying => {
-                        if task.verifier_task_id.is_none() {
-                            return Err(KanbanError::invalid_transition(format!(
-                                "task {} cannot enter verifying without verifier_task_id",
-                                task.id
-                            )));
-                        }
-                    }
                     TaskStatus::Done => {
                         if !task.acceptance_complete() {
                             return Err(KanbanError::missing_acceptance(format!(
@@ -439,22 +455,8 @@ impl KanbanTool {
                             )));
                         }
                     }
-                    TaskStatus::Pending => {}
+                    TaskStatus::Pending | TaskStatus::Verifying => {}
                 }
-            }
-            if next == TaskStatus::Running
-                && (task.executor_task_id.is_none() || task.child_thread_id.is_none())
-            {
-                return Err(KanbanError::invalid_transition(format!(
-                    "task {} is running without executor_task_id and child_thread_id",
-                    task.id
-                )));
-            }
-            if next == TaskStatus::Verifying && task.verifier_task_id.is_none() {
-                return Err(KanbanError::invalid_transition(format!(
-                    "task {} is verifying without verifier_task_id",
-                    task.id
-                )));
             }
             if matches!(
                 next,
@@ -485,8 +487,10 @@ impl KanbanTool {
             }
             task.status = next;
         }
-        goal.updated = peri_time::now_utc_rfc3339();
-        self.save_goal(&goal)?;
+        if replay.as_ref() != Some(&goal.tasks[index]) {
+            goal.updated = peri_time::now_utc_rfc3339();
+            self.save_goal(&goal)?;
+        }
 
         let done = goal.completed_task_ids();
         let task = &goal.tasks[index];
@@ -500,7 +504,7 @@ impl KanbanTool {
     }
 
     pub(super) fn update_item(&self, args: UpdateItemArgs) -> Result<String, KanbanError> {
-        let _operation = self.operation_lock.lock();
+        let _operation = self.store.begin_write(&self.cancelled)?;
         let mut goal = self.store.load_goal(&args.goal_id)?;
         let task_index = find_task_index(&goal, &args.task_id)?;
         if goal.tasks[task_index].status.is_terminal() {

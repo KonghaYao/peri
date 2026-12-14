@@ -216,6 +216,7 @@ pub(super) async fn prepare_existing_with_context(
         };
         prepared.workspace_root = Some(workspace.root.clone());
         prepared.session_mcp_servers = effective_servers;
+        prepared.restrict_restored_child(cfg, id).await?;
         let frozen = prepared
             .frozen
             .clone()
