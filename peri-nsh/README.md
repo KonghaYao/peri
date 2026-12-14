@@ -51,16 +51,39 @@ npm start -- --cwd /path/to/project
 
 当前以会话主流程为范围。模型接收文本，图片输入会明确报错。工具列表展示已调用的工具与服务声明的 MCP，不承担插件安装、凭据管理或配置中心职责。没有将终端专用按键、子 Agent 管理、工作流控制、GenUI、Mermaid 图形渲染和主题切换移植成完整面板。思考力度、会话内切换模型等缺少当前 Mini 契约支持的设置不提供虚假入口。每个本机服务同时读取一个前台回合，生成中可浏览已存在的会话。
 
+## 代码组织
+
+NSH 从根目录的 [App.tsx](App.tsx) 挂载窗口。[Workbench](src/ui/shell/Workbench.tsx) 组合各区域、绑定快捷键，并在启动时恢复连接偏好。
+
+| 修改内容 | 代码位置 |
+| --- | --- |
+| 会话、消息、工作区的数据类型及默认值 | [src/domain.ts](src/domain.ts) |
+| 会话导航、历史、回合、搜索与导出内容 | [src/chat/](src/chat/) |
+| 项目管理、会话归属操作、来源导入 | [src/workspace/](src/workspace/) |
+| 工作区切换与保存时序、会话列表、草稿、实时回复、窗口与连接状态 | [src/state/](src/state/) |
+| 快照校验、存储读写、导出文件 | [src/storage/](src/storage/) |
+| 本地服务请求、剪贴板与外部链接 | [src/client/](src/client/) |
+| 视图与交互 | [src/ui/](src/ui/) 按 shell、chat、sidebar、workspace、connection 分组。通用控件在 [shared/](src/ui/shared/) |
+| Mini 生命周期、HTTP 路由与 Managed Agents 协议 | [bridge/](bridge/README.md) |
+| 界面与服务共用的输入大小校验 | [shared/input-size.mjs](shared/input-size.mjs) |
+
+界面调用业务模块并读取状态。业务模块不导入视图。例如打开会话时，[navigation.ts](src/chat/navigation.ts) 选择会话，[turn.ts](src/chat/turn.ts) 将恢复回合的回调传给 [history.ts](src/chat/history.ts)。历史模块负责合并请求、校验归属并更新尾页。[historyWindow.ts](src/ui/chat/historyWindow.ts) 只管理当前阅读窗口。
+
+客户端通过回环 HTTP 调用 Node 服务。`src/` 与 `bridge/` 互不导入。跨运行时共用的纯函数放在根目录 `shared/`，避免引入 NSH 或 Node 专用依赖。
+
 ## 开发与验收
 
 ```sh
 npm run check
 npm test
+npm run test:gateway
 npm run build
 python3 -m pip install playwright
 python3 -m playwright install chromium
 npm run dogfood
 ```
+
+`npm test` 依次运行 [NSH 界面测试](tests/ui/) 和 [Node 测试](tests/node/)，可用 `npm run test:ui` 或 `npm run test:node` 单独运行。浏览器场景和模拟网关放在 [tests/e2e/](tests/e2e/)。`npm run test:gateway` 用 Python 标准库单独测试网关重试。
 
 Dogfood 用隔离的 HOME、临时模型配置和数据目录，需将本机发行版的 `pgboxdb`、`peri-swarm`、`peri-sandbox` 放到 PATH，保留 Mini 默认端口空闲。离线启动不读取个人模型密钥。测试走实际 Web 构建、Node 服务、Mini、PGBoxDB 和工具链，上游模型由确定性的回环服务扮演。默认将截图写入 `.nsh/dogfood/`。也可指定 `npm run dogfood -- --chromium /path/to/chromium --screens /path/to/output`。详见[验证步骤及环境差异](../docs/verification/nsh-mini.md)。
 

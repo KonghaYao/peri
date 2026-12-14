@@ -6,10 +6,11 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { HttpError, authorize, readBody, messageOf, errorBody, validate } from './http-input.mjs'
-import { staticFile } from './http-static.mjs'
+import { HttpError, messageOf, errorBody } from './errors.mjs'
+import { authorize, readBody, validate } from './http/input.mjs'
+import { staticFile } from './http/static.mjs'
 import { connectMini, failStartup } from './mini.mjs'
-import { createTurns } from './http-turn.mjs'
+import { createTurns } from './http/turn.mjs'
 import { createDot, defaultConfigFile } from './dot.mjs'
 
 const DEFAULT_PORT = 49168
@@ -214,7 +215,7 @@ export async function startBridge({
     host = '127.0.0.1:' + server.address().port
     origin = 'http://' + host
     if (!transport) {
-      const { createTransport } = await import('./transport.mjs')
+      const { createTransport } = await import('./managed/transport.mjs')
       mini = await connectMini({ env, offline, signal })
       transport = createTransport({ cwd, baseUrl: mini.baseUrl, apiKey: mini.apiKey, fetch: mini.fetch })
     }

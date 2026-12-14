@@ -94,10 +94,17 @@ dot 标识按规范化工作目录保存在 `$XDG_CONFIG_HOME/peri-nsh/workspace
 
 配置损坏时保留原文件。映射不可读或新标识尚未提交时，`/api/info` 和 `/api/list` 返回 `dotUnavailable: true`。工作台保留已归属的会话，暂停自动导入。打开 dot 可查看错误或重试创建，修复后刷新会话列表即可恢复导入。
 
+## 代码入口
+
+- [server.mjs](server.mjs) 组装服务和命令行入口。[mini.mjs](mini.mjs) 管理 Mini 进程与连接，[dot.mjs](dot.mjs) 维护工作目录到助手会话的映射。
+- [http/](http/) 负责请求校验、静态文件与前台回合的独占和释放。
+- [managed/transport.mjs](managed/transport.mjs) 组合 Managed Agents 客户端、会话操作、历史分页和事件流。[projection.mjs](managed/projection.mjs) 把上游数据转换为工作台消息。
+- [errors.mjs](errors.mjs) 统一错误类型、脱敏和对外错误码。输入大小限制与界面共用 [input-size.mjs](../shared/input-size.mjs)。
+
 ## 验证
 
 ```sh
-node --test --test-concurrency=1 tests/*.test.mjs
+npm run test:node
 ```
 
 生命周期测试使用隔离的临时目录、真实子进程和模拟网关，不启动个人数据库。托管模式出错时在仓库根目录检查 `mise run mini status` 和 `mise run mini logs`。

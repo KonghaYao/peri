@@ -2,4 +2,4 @@
 target/
 out-linux/
 __pycache__/
-!tests/*.py
+!tests/e2e/*.py

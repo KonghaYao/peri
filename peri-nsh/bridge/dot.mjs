@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
-import { HttpError } from './http-input.mjs'
+import { HttpError } from './errors.mjs'
 
 // Only the dot session id per working directory is stored here. Conversation
 // text, tool output and titles stay in Peri, never in this file.
