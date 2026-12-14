@@ -1,4 +1,4 @@
-//! Kanban 领域模型：goal → task → item、状态机、id 规则与共享错误。
+//! Kanban 领域模型：task → item、状态机、id 规则与共享错误。
 //!
 //! 规则单一权威：Markdown parser 与 `Kanban` 工具都只调用本模块的迁移表和结构校验，
 //! 不各自复制状态语义。
@@ -10,11 +10,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const GOAL_ID_PREFIX: &str = "goal-";
 pub const TASK_ID_PREFIX: &str = "task-";
 pub const ITEM_ID_PREFIX: &str = "item-";
 
-/// goal/task 标题软上限（按 Unicode 字符计）。超限拒绝写入，不做截断。
+/// task 标题软上限（按 Unicode 字符计）。超限拒绝写入，不做截断。
 pub const MAX_TITLE_CHARS: usize = 40;
 /// 验收项文本软上限（按 Unicode 字符计）。超限拒绝写入，不做截断。
 pub const MAX_ITEM_TEXT_CHARS: usize = 60;
@@ -231,37 +230,6 @@ impl std::error::Error for KanbanError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum GoalStatus {
-    #[default]
-    Active,
-    Paused,
-    Done,
-    Cancelled,
-}
-
-impl GoalStatus {
-    #[must_use]
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Cancelled)
-    }
-
-    #[must_use]
-    pub const fn allowed_next(self) -> &'static [Self] {
-        match self {
-            Self::Active => &[Self::Paused, Self::Done, Self::Cancelled],
-            Self::Paused => &[Self::Active, Self::Cancelled],
-            Self::Done | Self::Cancelled => &[],
-        }
-    }
-
-    #[must_use]
-    pub fn can_transition_to(self, next: Self) -> bool {
-        self == next || self.allowed_next().contains(&next)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     #[default]
     Pending,
@@ -309,10 +277,13 @@ impl TaskStatus {
         matches!(self, Self::Blocked | Self::Failed | Self::Cancelled)
     }
 
-    /// 依赖只允许在 pending/ready/blocked 上修改（设计 §3 强制校验 11）。
+    /// 依赖只在进入执行/验收或终态后冻结；failed 可替换依赖后回到 ready。
     #[must_use]
     pub const fn dependencies_mutable(self) -> bool {
-        matches!(self, Self::Pending | Self::Ready | Self::Blocked)
+        matches!(
+            self,
+            Self::Pending | Self::Ready | Self::Blocked | Self::Failed
+        )
     }
 }
 
@@ -393,65 +364,7 @@ impl std::str::FromStr for Priority {
     }
 }
 
-// ─── 三级模型 ──────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Goal {
-    pub version: u32,
-    pub title: String,
-    pub id: String,
-    pub status: GoalStatus,
-    pub priority: Priority,
-    pub created: String,
-    pub updated: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_session: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub tasks: Vec<Task>,
-}
-
-impl Goal {
-    /// 批量投影按目标构建一次，避免每条依赖都线性扫描任务列表。
-    pub(crate) fn completed_task_ids(&self) -> HashSet<&str> {
-        self.tasks
-            .iter()
-            .filter(|task| task.status == TaskStatus::Done)
-            .map(|task| task.id.as_str())
-            .collect()
-    }
-
-    #[must_use]
-    pub fn task(&self, task_id: &str) -> Option<&Task> {
-        self.tasks.iter().find(|task| task.id == task_id)
-    }
-
-    #[must_use]
-    pub fn task_mut(&mut self, task_id: &str) -> Option<&mut Task> {
-        self.tasks.iter_mut().find(|task| task.id == task_id)
-    }
-
-    #[must_use]
-    pub fn task_index(&self, task_id: &str) -> Option<usize> {
-        self.tasks.iter().position(|task| task.id == task_id)
-    }
-
-    /// goal 完成条件：至少一个 task，且全部 done/cancelled（设计 §3 强制校验 7）。
-    #[must_use]
-    pub fn completion_blockers(&self) -> Vec<String> {
-        let mut blockers = Vec::new();
-        if self.tasks.is_empty() {
-            blockers.push("goal has no tasks".to_string());
-        }
-        for task in &self.tasks {
-            if !task.status.is_terminal() {
-                blockers.push(format!("task {} is {}", task.id, task.status.as_str()));
-            }
-        }
-        blockers
-    }
-}
+// ─── 双层模型 ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -459,6 +372,10 @@ pub struct Task {
     pub title: String,
     pub status: TaskStatus,
     pub priority: Priority,
+    pub created: String,
+    pub updated: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
     #[serde(default)]
@@ -502,13 +419,13 @@ impl Task {
         any_done
     }
 
-    /// 未完成的依赖 task id（保持依赖声明顺序）。
+    /// 未完成的依赖 task id（保持依赖声明顺序）；只有 done 的 task 满足依赖。
     #[must_use]
-    pub fn blocked_by(&self, goal: &Goal) -> Vec<String> {
+    pub fn blocked_by(&self, board: &[Task]) -> Vec<String> {
         if self.depends_on.is_empty() {
             return Vec::new();
         }
-        self.blocked_by_in(&goal.completed_task_ids())
+        self.blocked_by_in(&completed_task_ids(board))
     }
 
     pub(crate) fn blocked_by_in(&self, done: &HashSet<&str>) -> Vec<String> {
@@ -539,9 +456,28 @@ pub struct Item {
 
 // ─── id ────────────────────────────────────────────────────────────────────────
 
+/// 整板投影按完成状态构建一次，避免每条依赖都线性扫描任务列表。
 #[must_use]
-pub fn new_goal_id() -> String {
-    format!("{GOAL_ID_PREFIX}{}", Uuid::now_v7())
+pub fn completed_task_ids(tasks: &[Task]) -> HashSet<&str> {
+    tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Done)
+        .map(|task| task.id.as_str())
+        .collect()
+}
+
+/// 唯一列表顺序：priority → created → id（稳定排序）。
+#[must_use]
+pub fn task_order(left: &Task, right: &Task) -> std::cmp::Ordering {
+    left.priority
+        .rank()
+        .cmp(&right.priority.rank())
+        .then_with(|| left.created.cmp(&right.created))
+        .then_with(|| left.id.cmp(&right.id))
+}
+
+pub fn sort_tasks(tasks: &mut [Task]) {
+    tasks.sort_by(task_order);
 }
 
 #[must_use]
@@ -552,10 +488,6 @@ pub fn new_task_id() -> String {
 #[must_use]
 pub fn new_item_id() -> String {
     format!("{ITEM_ID_PREFIX}{}", Uuid::now_v7())
-}
-
-pub fn validate_goal_id(id: &str) -> Result<(), String> {
-    validate_prefixed_id(id, GOAL_ID_PREFIX, "goal")
 }
 
 pub fn validate_task_id(id: &str) -> Result<(), String> {
@@ -638,90 +570,83 @@ pub fn notes_contains_h2(notes: &str) -> bool {
 
 // ─── 结构校验与依赖图 ──────────────────────────────────────────────────────────
 
-/// 写入前的完整结构校验：id、重复、悬空依赖、依赖环、时间与 Notes 结构。
-pub fn validate_goal_structure(goal: &Goal) -> Result<(), KanbanError> {
-    validate_goal_id(&goal.id).map_err(KanbanError::invalid_argument)?;
-    if goal.version != 1 {
+/// 单个 task 的结构校验：id、标题、时间、item 与 Notes；不检查跨文件依赖存在性/环。
+pub fn validate_task_structure(task: &Task) -> Result<(), KanbanError> {
+    validate_task_id(&task.id).map_err(KanbanError::invalid_argument)?;
+    if single_line(&task.title).is_empty() {
         return Err(KanbanError::invalid_argument(format!(
-            "goal version must be 1, got {}",
-            goal.version
+            "task {} title must not be empty",
+            task.id
         )));
     }
-    if single_line(&goal.title).is_empty() {
-        return Err(KanbanError::invalid_argument(
-            "goal title must not be empty",
-        ));
+    validate_timestamp(&task.created).map_err(KanbanError::invalid_argument)?;
+    validate_timestamp(&task.updated).map_err(KanbanError::invalid_argument)?;
+    if let Some(notes) = &task.notes {
+        if notes_contains_h2(notes) {
+            return Err(KanbanError::invalid_argument(format!(
+                "task {} notes must not contain an H2 heading",
+                task.id
+            )));
+        }
     }
-    validate_timestamp(&goal.created).map_err(KanbanError::invalid_argument)?;
-    validate_timestamp(&goal.updated).map_err(KanbanError::invalid_argument)?;
-
-    let mut task_ids = HashSet::new();
     let mut item_ids = HashSet::new();
-    for task in &goal.tasks {
-        validate_task_id(&task.id).map_err(KanbanError::invalid_argument)?;
+    for item in &task.items {
+        validate_item_id(&item.id).map_err(KanbanError::invalid_argument)?;
+        if !item_ids.insert(item.id.as_str()) {
+            return Err(KanbanError::invalid_argument(format!(
+                "task {} has duplicate item id '{}'",
+                task.id, item.id
+            )));
+        }
+        if single_line(&item.text).is_empty() {
+            return Err(KanbanError::invalid_argument(format!(
+                "item {} text must not be empty",
+                item.id
+            )));
+        }
+    }
+    let mut seen_dependencies = HashSet::new();
+    for dependency in &task.depends_on {
+        validate_task_id(dependency).map_err(KanbanError::invalid_argument)?;
+        if dependency == &task.id {
+            return Err(KanbanError::dependency_cycle(format!(
+                "task {} cannot depend on itself",
+                task.id
+            )));
+        }
+        if !seen_dependencies.insert(dependency.as_str()) {
+            return Err(KanbanError::invalid_argument(format!(
+                "task {} declares dependency {} more than once",
+                task.id, dependency
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 写入与整板读取前的完整结构校验：逐 task 结构、跨文件依赖存在性与全局环检测。
+pub fn validate_board(tasks: &[Task]) -> Result<(), KanbanError> {
+    let mut task_ids = HashSet::new();
+    for task in tasks {
+        validate_task_structure(task)?;
         if !task_ids.insert(task.id.as_str()) {
             return Err(KanbanError::invalid_argument(format!(
                 "duplicate task id '{}'",
                 task.id
             )));
         }
-        if single_line(&task.title).is_empty() {
-            return Err(KanbanError::invalid_argument(format!(
-                "task {} title must not be empty",
-                task.id
-            )));
-        }
-        if let Some(notes) = &task.notes {
-            if notes_contains_h2(notes) {
-                return Err(KanbanError::invalid_argument(format!(
-                    "task {} notes must not contain an H2 heading",
-                    task.id
-                )));
-            }
-        }
-        for item in &task.items {
-            validate_item_id(&item.id).map_err(KanbanError::invalid_argument)?;
-            if !item_ids.insert(item.id.as_str()) {
-                return Err(KanbanError::invalid_argument(format!(
-                    "duplicate item id '{}'",
-                    item.id
-                )));
-            }
-            if single_line(&item.text).is_empty() {
-                return Err(KanbanError::invalid_argument(format!(
-                    "item {} text must not be empty",
-                    item.id
-                )));
-            }
-        }
     }
-
-    let mut seen_dependencies = HashSet::new();
-    for task in &goal.tasks {
+    for task in tasks {
         for dependency in &task.depends_on {
-            validate_task_id(dependency).map_err(KanbanError::invalid_argument)?;
-            if dependency == &task.id {
-                return Err(KanbanError::dependency_cycle(format!(
-                    "task {} cannot depend on itself",
-                    task.id
-                )));
-            }
             if !task_ids.contains(dependency.as_str()) {
                 return Err(KanbanError::dependency_unmet(format!(
                     "task {} depends on unknown task {}",
                     task.id, dependency
                 )));
             }
-            if !seen_dependencies.insert((task.id.as_str(), dependency.as_str())) {
-                return Err(KanbanError::invalid_argument(format!(
-                    "task {} declares dependency {} more than once",
-                    task.id, dependency
-                )));
-            }
         }
     }
-
-    if let Some(cycle) = find_dependency_cycle(goal) {
+    if let Some(cycle) = find_dependency_cycle(tasks) {
         return Err(KanbanError::dependency_cycle(format!(
             "dependency cycle: {}",
             cycle.join(" -> ")
@@ -732,24 +657,23 @@ pub fn validate_goal_structure(goal: &Goal) -> Result<(), KanbanError> {
 
 /// 返回一个依赖环路径（首尾同 id）；无环返回 `None`。
 #[must_use]
-pub fn find_dependency_cycle(goal: &Goal) -> Option<Vec<String>> {
-    let index: HashMap<&str, usize> = goal
-        .tasks
+pub fn find_dependency_cycle(tasks: &[Task]) -> Option<Vec<String>> {
+    let index: HashMap<&str, usize> = tasks
         .iter()
         .enumerate()
         .map(|(index, task)| (task.id.as_str(), index))
         .collect();
     // 显式栈记录节点和下一条待访问的边。长依赖链不能耗尽调用栈。
-    let mut marks = vec![0_u8; goal.tasks.len()];
+    let mut marks = vec![0_u8; tasks.len()];
     let mut stack = Vec::new();
-    for root in 0..goal.tasks.len() {
+    for root in 0..tasks.len() {
         if marks[root] != 0 {
             continue;
         }
         marks[root] = 1;
         stack.push((root, 0));
         while let Some((node, next)) = stack.last_mut() {
-            let Some(dependency) = goal.tasks[*node].depends_on.get(*next) else {
+            let Some(dependency) = tasks[*node].depends_on.get(*next) else {
                 marks[*node] = 2;
                 stack.pop();
                 continue;
@@ -767,7 +691,7 @@ pub fn find_dependency_cycle(goal: &Goal) -> Option<Vec<String>> {
                     let mut cycle: Vec<_> = stack
                         .iter()
                         .skip_while(|(node, _)| *node != child)
-                        .map(|(node, _)| goal.tasks[*node].id.clone())
+                        .map(|(node, _)| tasks[*node].id.clone())
                         .collect();
                     cycle.push(dependency.clone());
                     return Some(cycle);
@@ -780,30 +704,6 @@ pub fn find_dependency_cycle(goal: &Goal) -> Option<Vec<String>> {
 }
 
 // ─── status 文本（Markdown parser 与错误信息共用）────────────────────────────
-
-impl GoalStatus {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Paused => "paused",
-            Self::Done => "done",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "active" => Ok(Self::Active),
-            "paused" => Ok(Self::Paused),
-            "done" => Ok(Self::Done),
-            "cancelled" => Ok(Self::Cancelled),
-            other => Err(format!(
-                "goal status must be active, paused, done or cancelled: {other}"
-            )),
-        }
-    }
-}
 
 impl TaskStatus {
     #[must_use]

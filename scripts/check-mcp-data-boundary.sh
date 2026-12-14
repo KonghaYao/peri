@@ -20,8 +20,8 @@ checks = {
     'peri-acp/src/host/workspace_workflow.rs': [r'set_bg_registry\(self\.task_manager\(\)\)'],
     'peri-acp/src/host/requests/kanban.rs': [
         r'KanbanStore',
-        r'\bload_goal\b',
-        r'\bload_all_goals\b',
+        r'\bload_board\b',
+        r'\bload_task\b',
         r'\bstd\s*::\s*fs\b',
     ],
     'peri-tui/src/kit/kanban_snapshot.rs': [r'\bstd\s*::\s*fs\b', r'\.peri/kanban'],

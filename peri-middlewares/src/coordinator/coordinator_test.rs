@@ -416,7 +416,17 @@ fn active_mode_keeps_whitelist_and_original_agent() {
     );
     assert!(
         contribution.contains("never synced to the board"),
-        "提示词必须声明会话 Goal 与看板 goal 不自动同步"
+        "提示词必须声明会话 Goal 与看板 task 不自动同步"
+    );
+    assert!(
+        contribution.contains("query") && contribution.contains("get_task"),
+        "提示词必须声明先 query / get_task 看板: {contribution}"
+    );
+    assert!(
+        !contribution.contains("list goals")
+            && !contribution.contains("active goal")
+            && !contribution.contains("kanban goal"),
+        "提示词不得残留旧 goal 工具/概念: {contribution}"
     );
     assert!(
         contribution.contains("ultracode") && contribution.contains("orchestrate the stages"),

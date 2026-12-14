@@ -44,24 +44,23 @@ pub(crate) async fn err(tool: &KanbanTool, input: Value) -> KanbanError {
         .expect_err("kanban call should fail")
 }
 
-pub(crate) async fn create_goal(tool: &KanbanTool, title: &str, priority: &str) -> String {
+pub(crate) async fn create_task(tool: &KanbanTool, title: &str, priority: &str) -> String {
     let response = ok(
         tool,
-        json!({"action": "create_goal", "title": title, "priority": priority}),
+        json!({"action": "create_task", "title": title, "priority": priority}),
     )
     .await;
-    response["goal"]["id"].as_str().unwrap().to_string()
+    response["task"]["id"].as_str().unwrap().to_string()
 }
 
-pub(crate) async fn add_task(
+pub(crate) async fn create_task_with(
     tool: &KanbanTool,
-    goal_id: &str,
     title: &str,
     acceptance: Option<Vec<&str>>,
     depends_on: Option<Vec<&str>>,
     assignee: Option<&str>,
-) -> String {
-    let mut input = json!({"action": "add_task", "goal_id": goal_id, "title": title});
+) -> Value {
+    let mut input = json!({"action": "create_task", "title": title});
     if let Some(acceptance) = acceptance {
         input["acceptance"] = json!(acceptance);
     }
@@ -71,29 +70,43 @@ pub(crate) async fn add_task(
     if let Some(assignee) = assignee {
         input["assignee"] = json!(assignee);
     }
-    let response = ok(tool, input).await;
-    response["task"]["id"].as_str().unwrap().to_string()
+    ok(tool, input).await
 }
 
-pub(crate) async fn task_detail(tool: &KanbanTool, goal_id: &str, task_id: &str) -> Value {
+pub(crate) async fn add_task(
+    tool: &KanbanTool,
+    title: &str,
+    acceptance: Option<Vec<&str>>,
+    depends_on: Option<Vec<&str>>,
+    assignee: Option<&str>,
+) -> String {
+    create_task_with(tool, title, acceptance, depends_on, assignee).await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+pub(crate) async fn task_detail(tool: &KanbanTool, task_id: &str) -> Value {
     ok(
         tool,
-        json!({
-            "action": "get_goal",
-            "goal_id": goal_id,
-            "view": "task",
-            "task_id": task_id,
-        }),
+        json!({"action": "get_task", "view": "full", "task_id": task_id}),
     )
     .await
 }
 
-pub(crate) async fn mark_running(tool: &KanbanTool, goal_id: &str, task_id: &str) -> Value {
+pub(crate) async fn task_summary(tool: &KanbanTool, task_id: &str) -> Value {
+    ok(
+        tool,
+        json!({"action": "get_task", "view": "summary", "task_id": task_id}),
+    )
+    .await
+}
+
+pub(crate) async fn mark_running(tool: &KanbanTool, task_id: &str) -> Value {
     ok(
         tool,
         json!({
             "action": "update_task",
-            "goal_id": goal_id,
             "task_id": task_id,
             "status": "running",
             "executor_task_id": format!("bg-{task_id}"),
@@ -103,12 +116,11 @@ pub(crate) async fn mark_running(tool: &KanbanTool, goal_id: &str, task_id: &str
     .await
 }
 
-pub(crate) async fn mark_verifying(tool: &KanbanTool, goal_id: &str, task_id: &str) -> Value {
+pub(crate) async fn mark_verifying(tool: &KanbanTool, task_id: &str) -> Value {
     ok(
         tool,
         json!({
             "action": "update_task",
-            "goal_id": goal_id,
             "task_id": task_id,
             "status": "verifying",
             "verifier_task_id": format!("verify-{task_id}"),
@@ -118,8 +130,8 @@ pub(crate) async fn mark_verifying(tool: &KanbanTool, goal_id: &str, task_id: &s
     .await
 }
 
-pub(crate) async fn complete_all_items(tool: &KanbanTool, goal_id: &str, task_id: &str) {
-    let detail = task_detail(tool, goal_id, task_id).await;
+pub(crate) async fn complete_all_items(tool: &KanbanTool, task_id: &str) {
+    let detail = task_detail(tool, task_id).await;
     let items = detail["task"]["items"].as_array().unwrap().clone();
     for item in items {
         let item_id = item["id"].as_str().unwrap();
@@ -127,7 +139,6 @@ pub(crate) async fn complete_all_items(tool: &KanbanTool, goal_id: &str, task_id
             tool,
             json!({
                 "action": "update_item",
-                "goal_id": goal_id,
                 "task_id": task_id,
                 "item_id": item_id,
                 "status": "done",

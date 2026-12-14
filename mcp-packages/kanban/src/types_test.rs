@@ -1,20 +1,31 @@
-//! Kanban 状态机、id 与结构校验的单元测试。
+//! Kanban 状态机、id、结构校验与排序的单元测试。
+
+use std::collections::HashSet;
 
 use crate::types::{
-    find_dependency_cycle, new_goal_id, new_item_id, new_task_id, normalize_notes, Goal,
-    GoalStatus, Item, ItemStatus, KanbanErrorKind, Priority, Task, TaskStatus,
+    completed_task_ids, find_dependency_cycle, new_item_id, new_task_id, normalize_notes,
+    sort_tasks, validate_board, validate_task_id, validate_task_structure, Item, ItemStatus,
+    KanbanErrorKind, Priority, Task, TaskStatus,
 };
 
 fn timestamp() -> String {
     "2026-12-10T02:30:00Z".to_string()
 }
 
-fn task(id: String, status: TaskStatus, depends_on: Vec<String>) -> Task {
+fn task_with_created(
+    id: String,
+    status: TaskStatus,
+    depends_on: Vec<String>,
+    created: &str,
+) -> Task {
     Task {
         id,
         title: "task".to_string(),
         status,
         priority: Priority::P2,
+        created: created.to_string(),
+        updated: timestamp(),
+        owner_session: None,
         assignee: None,
         depends_on,
         attempts: 0,
@@ -29,39 +40,16 @@ fn task(id: String, status: TaskStatus, depends_on: Vec<String>) -> Task {
     }
 }
 
-fn goal(tasks: Vec<Task>) -> Goal {
-    Goal {
-        version: 1,
-        title: "goal".to_string(),
-        id: new_goal_id(),
-        status: GoalStatus::Active,
-        priority: Priority::P2,
-        created: timestamp(),
-        updated: timestamp(),
-        owner_session: None,
-        description: None,
-        tasks,
-    }
+fn task(id: String, status: TaskStatus, depends_on: Vec<String>) -> Task {
+    task_with_created(id, status, depends_on, &timestamp())
 }
 
-#[test]
-fn test_goal_transition_matrix_matches_design() {
-    use GoalStatus::{Active, Cancelled, Done, Paused};
-    assert!(Active.can_transition_to(Paused));
-    assert!(Active.can_transition_to(Done));
-    assert!(Active.can_transition_to(Cancelled));
-    assert!(Active.can_transition_to(Active));
-
-    assert!(Paused.can_transition_to(Active));
-    assert!(Paused.can_transition_to(Cancelled));
-    assert!(!Paused.can_transition_to(Done));
-
-    assert!(!Done.can_transition_to(Active));
-    assert!(!Done.can_transition_to(Paused));
-    assert!(!Cancelled.can_transition_to(Active));
-    assert!(Done.is_terminal());
-    assert!(Cancelled.is_terminal());
-    assert!(!Paused.is_terminal());
+fn item(id: String, text: &str, status: ItemStatus) -> Item {
+    Item {
+        id,
+        text: text.to_string(),
+        status,
+    }
 }
 
 #[test]
@@ -114,6 +102,18 @@ fn test_item_transition_matrix_matches_design() {
 }
 
 #[test]
+fn test_dependencies_mutable_only_before_execution_and_verification() {
+    assert!(TaskStatus::Pending.dependencies_mutable());
+    assert!(TaskStatus::Ready.dependencies_mutable());
+    assert!(TaskStatus::Blocked.dependencies_mutable());
+    assert!(TaskStatus::Failed.dependencies_mutable());
+    assert!(!TaskStatus::Running.dependencies_mutable());
+    assert!(!TaskStatus::Verifying.dependencies_mutable());
+    assert!(!TaskStatus::Done.dependencies_mutable());
+    assert!(!TaskStatus::Cancelled.dependencies_mutable());
+}
+
+#[test]
 fn test_priority_parse_and_default() {
     assert_eq!(Priority::default(), Priority::P2);
     assert_eq!("P0".parse::<Priority>().unwrap(), Priority::P0);
@@ -124,14 +124,12 @@ fn test_priority_parse_and_default() {
 
 #[test]
 fn test_ids_are_prefixed_uuid_v7() {
-    let goal_id = new_goal_id();
     let task_id = new_task_id();
     let item_id = new_item_id();
-    assert!(goal_id.starts_with("goal-"));
     assert!(task_id.starts_with("task-"));
     assert!(item_id.starts_with("item-"));
     assert_eq!(
-        uuid::Uuid::parse_str(goal_id.trim_start_matches("goal-"))
+        uuid::Uuid::parse_str(task_id.trim_start_matches("task-"))
             .unwrap()
             .get_version_num(),
         7
@@ -140,12 +138,13 @@ fn test_ids_are_prefixed_uuid_v7() {
 
 #[test]
 fn test_ids_reject_wrong_prefix_paths_and_versions() {
-    let v4 = format!("goal-{}", uuid::Uuid::new_v4());
-    assert!(crate::types::validate_goal_id(&v4).is_err());
-    assert!(crate::types::validate_task_id(&new_goal_id()).is_err());
-    assert!(crate::types::validate_goal_id("goal-../../etc/passwd").is_err());
-    assert!(crate::types::validate_goal_id("goal-").is_err());
-    assert!(crate::types::validate_goal_id(&new_goal_id()).is_ok());
+    let v4 = format!("task-{}", uuid::Uuid::new_v4());
+    let legacy_goal = format!("goal-{}", uuid::Uuid::now_v7());
+    assert!(validate_task_id(&v4).is_err());
+    assert!(validate_task_id(&legacy_goal).is_err());
+    assert!(validate_task_id("task-../../etc/passwd").is_err());
+    assert!(validate_task_id("task-").is_err());
+    assert!(validate_task_id(&new_task_id()).is_ok());
 }
 
 #[test]
@@ -153,16 +152,8 @@ fn test_acceptance_complete() {
     let mut candidate = task(new_task_id(), TaskStatus::Verifying, Vec::new());
     assert!(!candidate.acceptance_complete(), "no items is incomplete");
     candidate.items = vec![
-        Item {
-            id: new_item_id(),
-            text: "a".into(),
-            status: ItemStatus::Done,
-        },
-        Item {
-            id: new_item_id(),
-            text: "b".into(),
-            status: ItemStatus::Skipped,
-        },
+        item(new_item_id(), "a", ItemStatus::Done),
+        item(new_item_id(), "b", ItemStatus::Skipped),
     ];
     assert!(candidate.acceptance_complete());
     candidate.items[0].status = ItemStatus::Pending;
@@ -179,34 +170,155 @@ fn test_dependency_cycle_detection_reports_path() {
     let a = new_task_id();
     let b = new_task_id();
     let c = new_task_id();
-    let goal = goal(vec![
+    let board = vec![
         task(a.clone(), TaskStatus::Pending, vec![b.clone()]),
         task(b.clone(), TaskStatus::Pending, vec![c.clone()]),
         task(c.clone(), TaskStatus::Pending, vec![a.clone()]),
-    ]);
-    let cycle = find_dependency_cycle(&goal).expect("cycle");
+    ];
+    let cycle = find_dependency_cycle(&board).expect("cycle");
     assert_eq!(cycle.first(), cycle.last());
     assert_eq!(cycle.len(), 4, "a -> b -> c -> a");
     assert!(cycle.contains(&a) && cycle.contains(&b) && cycle.contains(&c));
 }
 
 #[test]
-fn test_goal_completion_blockers() {
-    let pending = new_task_id();
-    let done = new_task_id();
-    let mut goal = goal(vec![
-        task(pending.clone(), TaskStatus::Pending, Vec::new()),
-        task(done, TaskStatus::Done, Vec::new()),
-    ]);
-    let blockers = goal.completion_blockers();
-    assert_eq!(blockers.len(), 1);
-    assert!(blockers[0].contains(&pending));
+fn test_board_validation_allows_done_while_other_tasks_open() {
+    let done = task(new_task_id(), TaskStatus::Done, Vec::new());
+    let pending = task(new_task_id(), TaskStatus::Pending, Vec::new());
+    validate_board(&[done, pending]).expect("done 不要求其他 task terminal");
+}
 
-    goal.tasks.clear();
-    assert!(
-        !goal.completion_blockers().is_empty(),
-        "empty goal is blocked"
+#[test]
+fn test_board_validation_requires_global_dependencies_and_rejects_cycles() {
+    let dependency = new_task_id();
+    let dependent = new_task_id();
+    let board = vec![
+        task(dependency.clone(), TaskStatus::Done, Vec::new()),
+        task(
+            dependent.clone(),
+            TaskStatus::Pending,
+            vec![dependency.clone()],
+        ),
+    ];
+    validate_board(&board).expect("跨任意 task 依赖允许");
+
+    let unknown = task(new_task_id(), TaskStatus::Pending, vec![new_task_id()]);
+    let error = validate_board(&[unknown]).unwrap_err();
+    assert_eq!(error.kind(), KanbanErrorKind::DependencyUnmet);
+    assert!(error.to_string().contains("depends on unknown task"));
+
+    let self_dep = new_task_id();
+    let error =
+        validate_board(&[task(self_dep.clone(), TaskStatus::Pending, vec![self_dep])]).unwrap_err();
+    assert_eq!(error.kind(), KanbanErrorKind::DependencyCycle);
+
+    let duplicate = dependency.clone();
+    let error = validate_board(&[
+        task(dependency.clone(), TaskStatus::Done, Vec::new()),
+        task(
+            dependent.clone(),
+            TaskStatus::Pending,
+            vec![dependency, duplicate],
+        ),
+    ])
+    .unwrap_err();
+    assert_eq!(error.kind(), KanbanErrorKind::InvalidArgument);
+
+    let a = new_task_id();
+    let b = new_task_id();
+    let error = validate_board(&[
+        task(a.clone(), TaskStatus::Pending, vec![b.clone()]),
+        task(b.clone(), TaskStatus::Pending, vec![a]),
+    ])
+    .unwrap_err();
+    assert_eq!(error.kind(), KanbanErrorKind::DependencyCycle);
+}
+
+#[test]
+fn test_item_ids_are_unique_per_task_not_per_board() {
+    let shared_item = new_item_id();
+    let first = new_task_id();
+    let second = new_task_id();
+    let mut task_a = task(first.clone(), TaskStatus::Pending, Vec::new());
+    task_a.items = vec![item(shared_item.clone(), "a", ItemStatus::Pending)];
+    let mut task_b = task(second.clone(), TaskStatus::Pending, Vec::new());
+    task_b.items = vec![item(shared_item.clone(), "b", ItemStatus::Pending)];
+    validate_board(&[task_a, task_b]).expect("两个 task 可以有相同 item id");
+
+    let mut duplicate_task = task(new_task_id(), TaskStatus::Pending, Vec::new());
+    duplicate_task.items = vec![
+        item(shared_item.clone(), "a", ItemStatus::Pending),
+        item(shared_item, "b", ItemStatus::Pending),
+    ];
+    let error = validate_task_structure(&duplicate_task).unwrap_err();
+    assert_eq!(error.kind(), KanbanErrorKind::InvalidArgument);
+    assert!(error.to_string().contains("duplicate item id"));
+}
+
+#[test]
+fn test_task_structure_requires_timestamps_and_allows_owner_session() {
+    let mut candidate = task(new_task_id(), TaskStatus::Pending, Vec::new());
+    candidate.owner_session = Some("01a25".to_string());
+    validate_task_structure(&candidate).expect("owner_session 可选");
+
+    candidate.created = "not-a-time".to_string();
+    let error = validate_task_structure(&candidate).unwrap_err();
+    assert_eq!(error.kind(), KanbanErrorKind::InvalidArgument);
+}
+
+#[test]
+fn test_blocked_by_only_accepts_done_and_cancelled_never_satisfies() {
+    let done_id = new_task_id();
+    let cancelled_id = new_task_id();
+    let pending_id = new_task_id();
+    let dependent_id = new_task_id();
+    let board = vec![
+        task(done_id.clone(), TaskStatus::Done, Vec::new()),
+        task(cancelled_id.clone(), TaskStatus::Cancelled, Vec::new()),
+        task(pending_id.clone(), TaskStatus::Pending, Vec::new()),
+        task(
+            dependent_id.clone(),
+            TaskStatus::Pending,
+            vec![pending_id.clone(), done_id.clone(), cancelled_id.clone()],
+        ),
+    ];
+    let done_ids: HashSet<&str> = completed_task_ids(&board);
+    assert_eq!(
+        board[3].blocked_by(&board),
+        vec![pending_id, cancelled_id.clone()],
+        "blocked_by 只认 done；cancelled 永不满足"
     );
+    assert_eq!(board[3].blocked_by_in(&done_ids).len(), 2);
+}
+
+#[test]
+fn test_tasks_sort_by_priority_then_created_then_id() {
+    let mut board = vec![
+        task_with_created(
+            "task-c".into(),
+            TaskStatus::Pending,
+            vec![],
+            "2026-01-02T00:00:00Z",
+        ),
+        task_with_created(
+            "task-b".into(),
+            TaskStatus::Pending,
+            vec![],
+            "2026-01-01T00:00:00Z",
+        ),
+        task_with_created(
+            "task-a".into(),
+            TaskStatus::Pending,
+            vec![],
+            "2026-01-01T00:00:00Z",
+        ),
+    ];
+    board[0].priority = Priority::P2;
+    board[1].priority = Priority::P2;
+    board[2].priority = Priority::P0;
+    sort_tasks(&mut board);
+    let ids: Vec<&str> = board.iter().map(|task| task.id.as_str()).collect();
+    assert_eq!(ids, ["task-a", "task-b", "task-c"]);
 }
 
 #[test]
@@ -237,22 +349,18 @@ fn test_kanban_error_display_contains_code_path_and_line() {
 #[test]
 fn long_dependency_chain_preserves_the_first_back_edge_path() {
     let count = 12_000;
-    let mut board = goal(
-        (0..count)
-            .map(|i| {
-                let deps = (i + 1 < count).then(|| (i + 1).to_string());
-                task(
-                    i.to_string(),
-                    TaskStatus::Pending,
-                    deps.into_iter().collect(),
-                )
-            })
-            .collect(),
-    );
+    let mut board: Vec<Task> = (0..count)
+        .map(|i| {
+            let deps = (i + 1 < count).then(|| (i + 1).to_string());
+            task(
+                i.to_string(),
+                TaskStatus::Pending,
+                deps.into_iter().collect(),
+            )
+        })
+        .collect();
     assert_eq!(find_dependency_cycle(&board), None);
-    board.tasks[count - 1]
-        .depends_on
-        .push((count - 3).to_string());
+    board[count - 1].depends_on.push((count - 3).to_string());
     assert_eq!(
         find_dependency_cycle(&board).unwrap(),
         [count - 3, count - 2, count - 1, count - 3].map(|i| i.to_string())
@@ -261,18 +369,18 @@ fn long_dependency_chain_preserves_the_first_back_edge_path() {
 
 #[test]
 fn batch_dependencies_keep_unmet_ids_in_declared_order() {
-    let board = goal(vec![
+    let board = vec![
         task("a".into(), TaskStatus::Cancelled, vec![]),
         task("b".into(), TaskStatus::Done, vec![]),
         task("c".into(), TaskStatus::Pending, vec![]),
-    ]);
+    ];
     let dependent = task(
         "d".into(),
         TaskStatus::Pending,
         ["c", "b", "missing", "a"].map(String::from).to_vec(),
     );
     assert_eq!(
-        dependent.blocked_by_in(&board.completed_task_ids()),
+        dependent.blocked_by_in(&completed_task_ids(&board)),
         ["c", "missing", "a"]
     );
 }

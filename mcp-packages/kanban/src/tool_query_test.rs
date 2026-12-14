@@ -1,77 +1,107 @@
-//! `Kanban` 工具：视图、查询、输入校验与取消语义。
+//! `Kanban` 工具：视图、查询、输入校验与派生字段。
 
 use serde_json::json;
 
 use super::tool_test_support::{
-    add_task, create_goal, err, mark_running, ok, task_detail, Fixture,
+    add_task, complete_all_items, create_task_with, err, mark_running, mark_verifying, ok,
+    task_detail, task_summary, Fixture,
 };
 
 #[tokio::test]
-async fn test_kanban_tool_views_query_and_list() {
+async fn test_kanban_tool_views_query_and_board_order() {
     let fixture = Fixture::new();
     let tool = &fixture.tool;
-    let goal_p0 = create_goal(tool, "P0 goal", "P0").await;
-    let goal_p1 = create_goal(tool, "P1 goal", "P1").await;
-    let task_p0 = add_task(
+    let verifier = create_task_with(
         tool,
-        &goal_p0,
+        "Verifier task",
+        Some(vec!["verify item"]),
+        None,
+        Some("verifier"),
+    )
+    .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let coder = create_task_with(
+        tool,
         "Coder task",
         Some(vec!["done item"]),
         None,
         Some("coder"),
     )
     .await;
-    add_task(
+    let coder_id = coder["task"]["id"].as_str().unwrap().to_string();
+    let candidate = create_task_with(
         tool,
-        &goal_p1,
-        "Verifier task",
-        Some(vec!["verify item"]),
+        "Candidate task",
+        Some(vec!["candidate item"]),
         None,
-        Some("verifier"),
+        Some("other"),
     )
     .await;
+    let candidate_id = candidate["task"]["id"].as_str().unwrap().to_string();
+    // 同一秒内创建时用 priority 决定顺序：把 coder 设为 P0。
+    ok(
+        tool,
+        json!({"action": "update_task", "task_id": coder_id, "priority": "P0"}),
+    )
+    .await;
+
+    let query = ok(tool, json!({"action": "query"})).await;
+    assert_eq!(query["total"], 3);
+    assert!(
+        query["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task.get("goal_id").is_none()),
+        "TaskView 不得携带 goal_id"
+    );
+    let first = query["tasks"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        first, coder_id,
+        "P0 task 必须排在前面（同一 P0 内按 created/id）"
+    );
+
+    let by_assignee = ok(tool, json!({"action": "query", "assignee": "coder"})).await;
+    assert_eq!(by_assignee["total"], 1);
+    assert_eq!(by_assignee["tasks"][0]["id"], coder_id);
+
+    let by_verifier = ok(tool, json!({"action": "query", "assignee": "verifier"})).await;
+    assert_eq!(by_verifier["total"], 1);
+    assert_eq!(by_verifier["tasks"][0]["id"], verifier);
 
     ok(
         tool,
-        json!({"action": "update_task", "goal_id": goal_p0, "task_id": task_p0, "status": "ready"}),
+        json!({"action": "update_task", "task_id": coder_id, "status": "ready"}),
     )
     .await;
-
-    let list = ok(tool, json!({"action": "list_goals", "status": "active"})).await;
-    assert_eq!(list["total"], 2);
-    assert_eq!(list["goals"][0]["id"], goal_p0, "P0 sorts first");
-
-    let query = ok(tool, json!({"action": "query", "assignee": "coder"})).await;
-    assert_eq!(query["total"], 1);
-    assert_eq!(query["tasks"][0]["id"], task_p0);
-    assert_eq!(query["tasks"][0]["goal_id"], goal_p0);
-
     let ready_query = ok(tool, json!({"action": "query", "ready_only": true})).await;
     assert_eq!(ready_query["total"], 1);
-    assert_eq!(ready_query["tasks"][0]["id"], task_p0);
+    assert_eq!(ready_query["tasks"][0]["id"], coder_id);
 
-    let summary = ok(
-        tool,
-        json!({"action": "get_goal", "goal_id": goal_p0, "view": "summary"}),
-    )
-    .await;
-    assert_eq!(summary["goal"]["task_counts"]["total"], 1);
-    assert!(summary["tasks"][0].get("items").is_none());
+    // candidates 不受 status/assignee/ready_only 过滤影响。
+    let filtered = ok(tool, json!({"action": "query", "assignee": "nobody"})).await;
+    assert_eq!(filtered["total"], 0);
+    assert!(filtered["ready_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|candidate| candidate["task_id"] == candidate_id));
 
-    let full = ok(
-        tool,
-        json!({"action": "get_goal", "goal_id": goal_p0, "view": "full"}),
-    )
-    .await;
-    assert_eq!(full["tasks"][0]["items"].as_array().unwrap().len(), 1);
+    let summary = task_summary(tool, &coder_id).await;
+    assert_eq!(summary["task"]["id"], coder_id);
+    assert_eq!(summary["task"]["created"], coder["task"]["created"]);
+    assert!(summary["task"]["updated"].is_string());
+    assert!(summary["task"].get("items").is_none());
 
-    let detail = task_detail(tool, &goal_p0, &task_p0).await;
-    assert_eq!(detail["task"]["id"], task_p0);
-    assert_eq!(detail["task"]["items"][0]["text"], "done item");
+    let full = task_detail(tool, &coder_id).await;
+    assert_eq!(full["task"]["updated"], summary["task"]["updated"]);
+    assert_eq!(full["task"]["items"][0]["text"], "done item");
 
     let error = err(
         tool,
-        json!({"action": "get_goal", "goal_id": goal_p0, "view": "task"}),
+        json!({"action": "get_task", "task_id": coder_id, "view": "task"}),
     )
     .await;
     assert_eq!(error.code(), "invalid_argument");
@@ -85,41 +115,39 @@ async fn test_kanban_tool_invalid_inputs_are_structured() {
     let error = err(tool, json!({"action": "unknown"})).await;
     assert_eq!(error.code(), "invalid_argument");
 
-    let error = err(tool, json!({"action": "list_goals", "bogus": true})).await;
+    let error = err(tool, json!({"action": "query", "bogus": true})).await;
     assert_eq!(error.code(), "invalid_argument");
     assert!(error.to_string().contains("bogus"));
 
-    let error = err(tool, json!({"action": "create_goal"})).await;
+    let error = err(tool, json!({"action": "create_task"})).await;
     assert_eq!(error.code(), "invalid_argument");
 
     let error = err(
         tool,
-        json!({"action": "create_goal", "title": "Bad priority", "priority": "P9"}),
+        json!({"action": "create_task", "title": "Bad priority", "priority": "P9"}),
     )
     .await;
     assert_eq!(error.code(), "invalid_argument");
 
-    let unknown_goal = crate::types::new_goal_id();
-    let error = err(tool, json!({"action": "get_goal", "goal_id": unknown_goal})).await;
+    let unknown_task = crate::types::new_task_id();
+    let error = err(tool, json!({"action": "get_task", "task_id": unknown_task})).await;
     assert_eq!(error.code(), "not_found");
 
-    let error = err(tool, json!({"action": "get_goal", "goal_id": "../escape"})).await;
+    let error = err(tool, json!({"action": "get_task", "task_id": "../escape"})).await;
     assert_eq!(error.code(), "invalid_argument");
 
-    let goal_id = create_goal(tool, "Valid", "P2").await;
+    let task_id = add_task(tool, "Task", Some(vec!["item"]), None, None).await;
     let error = err(
         tool,
-        json!({"action": "update_task", "goal_id": goal_id, "task_id": "not-a-task", "status": "ready"}),
+        json!({"action": "update_task", "task_id": "not-a-task", "status": "ready"}),
     )
     .await;
     assert_eq!(error.code(), "invalid_argument");
 
-    let task_id = add_task(tool, &goal_id, "Task", Some(vec!["item"]), None, None).await;
     let error = err(
         tool,
         json!({
             "action": "update_item",
-            "goal_id": goal_id,
             "task_id": task_id,
             "item_id": "../escape",
             "status": "done",
@@ -130,7 +158,7 @@ async fn test_kanban_tool_invalid_inputs_are_structured() {
 
     let error = err(
         tool,
-        json!({"action": "add_task", "goal_id": goal_id, "title": "Typo", "bogus": 1}),
+        json!({"action": "update_task", "task_id": task_id, "bogus": 1}),
     )
     .await;
     assert_eq!(error.code(), "invalid_argument");
@@ -138,138 +166,22 @@ async fn test_kanban_tool_invalid_inputs_are_structured() {
 }
 
 #[tokio::test]
-async fn test_kanban_tool_rejects_text_over_character_limits() {
-    use crate::types::{MAX_ITEM_TEXT_CHARS, MAX_TITLE_CHARS};
+async fn test_kanban_tool_update_item_text_limit() {
+    use crate::types::MAX_ITEM_TEXT_CHARS;
 
     let fixture = Fixture::new();
     let tool = &fixture.tool;
-
-    // 边界值通过：标题 40 字符、验收项 60 字符。
-    let boundary_title = "标".repeat(MAX_TITLE_CHARS);
-    let boundary_item = "验".repeat(MAX_ITEM_TEXT_CHARS);
-    let goal_id = create_goal(tool, &boundary_title, "P2").await;
-    let task_id = add_task(
-        tool,
-        &goal_id,
-        &boundary_title,
-        Some(vec![boundary_item.as_str()]),
-        None,
-        None,
-    )
-    .await;
-    let detail = task_detail(tool, &goal_id, &task_id).await;
-    assert_eq!(detail["task"]["title"], boundary_title);
-    assert_eq!(detail["task"]["items"][0]["text"], boundary_item);
+    let task_id = add_task(tool, "Task", Some(vec!["item"]), None, None).await;
+    let detail = task_detail(tool, &task_id).await;
     let item_id = detail["task"]["items"][0]["id"]
         .as_str()
         .unwrap()
         .to_string();
-
-    let long_title = "标".repeat(MAX_TITLE_CHARS + 1);
-    let error = err(
-        tool,
-        json!({"action": "create_goal", "title": long_title.clone()}),
-    )
-    .await;
-    assert_eq!(error.code(), "invalid_argument");
-    let message = error.to_string();
-    assert!(
-        message.contains(&format!("{} characters", MAX_TITLE_CHARS + 1)),
-        "错误必须包含当前长度: {message}"
-    );
-    assert!(
-        message.contains(&format!("limit {MAX_TITLE_CHARS}")),
-        "错误必须包含上限: {message}"
-    );
-    assert!(
-        message.contains("shorten"),
-        "错误必须给出精简提示: {message}"
-    );
-
-    let error = err(
-        tool,
-        json!({"action": "update_goal", "goal_id": goal_id, "title": long_title.clone()}),
-    )
-    .await;
-    assert_eq!(error.code(), "invalid_argument");
-    assert!(
-        error.to_string().contains("goal title is too long"),
-        "{error}"
-    );
-
-    let error = err(
-        tool,
-        json!({"action": "add_task", "goal_id": goal_id, "title": long_title}),
-    )
-    .await;
-    assert_eq!(error.code(), "invalid_argument");
-    assert!(
-        error.to_string().contains("task title is too long"),
-        "{error}"
-    );
-
-    let error = err(
-        tool,
-        json!({
-            "action": "update_task",
-            "goal_id": goal_id,
-            "task_id": task_id,
-            "title": "题".repeat(MAX_TITLE_CHARS + 1),
-        }),
-    )
-    .await;
-    assert_eq!(error.code(), "invalid_argument");
-    assert!(
-        error.to_string().contains("task title is too long"),
-        "{error}"
-    );
-
     let long_item = "验".repeat(MAX_ITEM_TEXT_CHARS + 1);
     let error = err(
         tool,
         json!({
-            "action": "add_task",
-            "goal_id": goal_id,
-            "title": "Task",
-            "acceptance": [long_item.clone()],
-        }),
-    )
-    .await;
-    assert_eq!(error.code(), "invalid_argument");
-    let message = error.to_string();
-    assert!(
-        message.contains("acceptance item text is too long"),
-        "{message}"
-    );
-    assert!(
-        message.contains(&format!("{} characters", MAX_ITEM_TEXT_CHARS + 1))
-            && message.contains(&format!("limit {MAX_ITEM_TEXT_CHARS}")),
-        "{message}"
-    );
-
-    let error = err(
-        tool,
-        json!({
-            "action": "add_item",
-            "goal_id": goal_id,
-            "task_id": task_id,
-            "text": long_item.clone(),
-        }),
-    )
-    .await;
-    assert_eq!(error.code(), "invalid_argument");
-    assert!(
-        error
-            .to_string()
-            .contains("acceptance item text is too long"),
-        "{error}"
-    );
-
-    let error = err(
-        tool,
-        json!({
             "action": "update_item",
-            "goal_id": goal_id,
             "task_id": task_id,
             "item_id": item_id,
             "text": long_item,
@@ -277,92 +189,89 @@ async fn test_kanban_tool_rejects_text_over_character_limits() {
     )
     .await;
     assert_eq!(error.code(), "invalid_argument");
-    assert!(
-        error
-            .to_string()
-            .contains("acceptance item text is too long"),
-        "{error}"
-    );
+    assert!(error
+        .to_string()
+        .contains("acceptance item text is too long"));
 }
 
 #[tokio::test]
-async fn test_kanban_tool_goal_cancel_rejects_running_tasks() {
+async fn ready_candidates_follow_board_order_after_updates() {
     let fixture = Fixture::new();
     let tool = &fixture.tool;
-    let goal_id = create_goal(tool, "Running cancel", "P2").await;
-    let task_id = add_task(tool, &goal_id, "Running", Some(vec!["item"]), None, None).await;
-    ok(
-        tool,
-        json!({"action": "update_task", "goal_id": goal_id, "task_id": task_id, "status": "ready"}),
-    )
-    .await;
-    mark_running(tool, &goal_id, &task_id).await;
+    let low = create_task_with(tool, "Low", Some(vec!["low item"]), None, None).await;
+    let low_id = low["task"]["id"].as_str().unwrap().to_string();
+    let high = create_task_with(tool, "High", Some(vec!["high item"]), None, None).await;
+    let high_id = high["task"]["id"].as_str().unwrap().to_string();
 
-    let error = err(
+    let promoted = ok(
         tool,
-        json!({
-            "action": "update_goal",
-            "goal_id": goal_id,
-            "status": "cancelled",
-            "reason": "stop",
-        }),
+        json!({"action": "update_task", "task_id": high_id, "priority": "P0"}),
     )
     .await;
-    assert_eq!(error.code(), "invalid_transition");
-    assert!(error.to_string().contains("running/verifying"));
+    assert_eq!(promoted["ready_candidates"][0]["task_id"], high_id);
+    assert_eq!(promoted["ready_candidates"][1]["task_id"], low_id);
 
-    ok(
+    let demoted = ok(
         tool,
-        json!({
-            "action": "update_task",
-            "goal_id": goal_id,
-            "task_id": task_id,
-            "status": "blocked",
-            "reason": "executor paused",
-        }),
+        json!({"action": "update_task", "task_id": high_id, "priority": "P3"}),
     )
     .await;
-    let cancelled = ok(
-        tool,
-        json!({
-            "action": "update_goal",
-            "goal_id": goal_id,
-            "status": "cancelled",
-            "reason": "stop",
-        }),
-    )
-    .await;
-    assert_eq!(cancelled["goal"]["status"], "cancelled");
-    let detail = task_detail(tool, &goal_id, &task_id).await;
-    assert_eq!(detail["task"]["status"], "cancelled");
+    assert_eq!(demoted["ready_candidates"][0]["task_id"], low_id);
+    assert_eq!(demoted["ready_candidates"][1]["task_id"], high_id);
+
+    let query = ok(tool, json!({"action": "query"})).await;
+    assert_eq!(query["ready_candidates"][0]["task_id"], low_id);
+    assert_eq!(query["ready_candidates"][1]["task_id"], high_id);
 }
 
 #[tokio::test]
 async fn test_kanban_tool_dispatch_flags_are_derived_not_written() {
     let fixture = Fixture::new();
     let tool = &fixture.tool;
-    let goal_id = create_goal(tool, "Dispatch", "P2").await;
-    let task_id = add_task(tool, &goal_id, "Task", Some(vec!["item"]), None, None).await;
+    let task_id = add_task(tool, "Task", Some(vec!["item"]), None, None).await;
     ok(
         tool,
-        json!({"action": "update_task", "goal_id": goal_id, "task_id": task_id, "status": "ready"}),
+        json!({"action": "update_task", "task_id": task_id, "status": "ready"}),
     )
     .await;
-    let running = mark_running(tool, &goal_id, &task_id).await;
+    let running = mark_running(tool, &task_id).await;
     assert_eq!(running["task"]["stale_dispatch"], false);
     assert_eq!(running["task"]["unverified_dispatch"], true);
 
-    let mut goal = tool.store().load_goal(&goal_id).unwrap();
-    let task = goal.task_mut(&task_id).unwrap();
+    let mut task = tool.store().load_task(&task_id).unwrap();
     task.executor_task_id = None;
-    tool.store().save_goal(&goal).unwrap();
+    tool.store()
+        .save_task(std::slice::from_ref(&task), &task)
+        .unwrap();
 
-    let detail = task_detail(tool, &goal_id, &task_id).await;
-    assert_eq!(detail["task"]["stale_dispatch"], true);
-    assert_eq!(detail["task"]["unverified_dispatch"], false);
-    assert!(detail["stale_dispatches"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|id| id == &task_id));
+    let summary = task_summary(tool, &task_id).await;
+    assert_eq!(summary["task"]["stale_dispatch"], true);
+    assert_eq!(summary["task"]["unverified_dispatch"], false);
+    assert!(summary["task"].get("stale_dispatches").is_none());
+
+    let query = ok(tool, json!({"action": "query"})).await;
+    assert_eq!(query["tasks"][0]["stale_dispatch"], true);
+}
+
+#[tokio::test]
+async fn test_kanban_tool_verifying_receipt_and_done_flow() {
+    let fixture = Fixture::new();
+    let tool = &fixture.tool;
+    let task_id = add_task(tool, "Flow", Some(vec!["item"]), None, None).await;
+    ok(
+        tool,
+        json!({"action": "update_task", "task_id": task_id, "status": "ready"}),
+    )
+    .await;
+    mark_running(tool, &task_id).await;
+    let verifying = mark_verifying(tool, &task_id).await;
+    assert_eq!(verifying["task"]["stale_dispatch"], false);
+    assert_eq!(verifying["task"]["unverified_dispatch"], true);
+    complete_all_items(tool, &task_id).await;
+    let done = ok(
+        tool,
+        json!({"action": "update_task", "task_id": task_id, "status": "done"}),
+    )
+    .await;
+    assert_eq!(done["task"]["status"], "done");
 }

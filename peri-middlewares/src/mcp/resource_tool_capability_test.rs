@@ -52,7 +52,7 @@ async fn resource_reads_follow_capability_inheritance() {
         assert!(output.contains("ok"), "实际: {output:?}");
         for key in ["kanban", "KanbanMiddleware", "workspace"] {
             let closed = crate::mcp::builtin::denied_resource_prefixes([key], profile);
-            for uri in ["kanban://snapshot", "kanban://goals/g"] {
+            for uri in ["kanban://snapshot", "kanban://other"] {
                 let error = read(closed.clone(), uri)
                     .await
                     .expect_err("关闭后各层都必须拒绝读取");

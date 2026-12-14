@@ -842,20 +842,16 @@ msg-todo-available =  (available)
 
 # ---- Coordinator footer (kanban summary replaces todo rows) ----
 footer-kanban-loading = Loading workspace board…
-footer-kanban-empty = No goals on this workspace board
+footer-kanban-empty = No tasks on this workspace board
 footer-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
 footer-kanban-disabled = Kanban is disabled for this session
 footer-kanban-error = Board unavailable: { $message }
-footer-kanban-goal = { $title }
 footer-kanban-task = { $title }
 footer-kanban-more = { $count ->
     [one] … { $count } item not shown
    *[other] … { $count } items not shown
 }
-footer-kanban-counts = { $goals ->
-    [one] 1 goal
-   *[other] { $goals } goals
-} · { $tasks ->
+footer-kanban-counts = { $tasks ->
     [one] 1 task
    *[other] { $tasks } tasks
 } · { $running } running
@@ -1704,16 +1700,15 @@ mermaid-detail-copied = Diagram source copied.
 # ---- Kanban panel ----
 
 panel-title-kanban = Kanban
-panel-desc-kanban = Workspace goal board
+panel-desc-kanban = Workspace task board
 panel-kanban-loading = Loading workspace board…
-panel-kanban-empty = No goals on this workspace board
+panel-kanban-empty = No tasks on this workspace board
 panel-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
 panel-kanban-disabled = Kanban is disabled for this session
 panel-kanban-disabled-hint = Enable coordinator-v1 and start a new session
 panel-kanban-error = Board unavailable: { $message }
 panel-kanban-error-path =   at { $path }
-panel-kanban-goal-header = { $title }  [{ $status } · { $priority } · { $updated }]
-panel-kanban-task-header = { $title }  [{ $status } · { $priority }]
+panel-kanban-task-header = { $title }  [{ $status } · { $priority } · { $updated }]
 panel-kanban-task-meta = id { $id } · assignee { $assignee } · depends { $depends } · attempts { $attempts }
 panel-kanban-task-blocked = blocked by { $blocked }
 panel-kanban-task-stale = stale dispatch reference

@@ -333,5 +333,5 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 - `src/session/frozen.rs`：`apply_kanban_flag_policy` 使用能力键 `kanban`；`kanban_capability_enabled` 同时识别 `McpMiddleware` 关闭；beta 开但能力关闭时保留 Todo、关闭 Coordinator；旧 `KanbanMiddleware` 键仍映射关闭。
 - `src/host/workspace/session_environment.rs` 只保留装配流程；`session_environment/policy.rs` 持有 `workspace_is_remote`、`frozen_runtime_env` 与装配期 beta/remote/bare 策略。
 - `src/host/prepared_session_inputs.rs`、`host/assemble/host_capabilities.rs`、session new/fork/restore/legacy 路径：`workspace_root` 注入；远端/Vault/bare 冻结期关闭 `kanban`。
-- 守卫：`scripts/check-mcp-data-boundary.sh` 禁止 `host/requests/kanban.rs` 出现 `KanbanStore|load_goal|load_all_goals|std::fs`。
+- 守卫：`scripts/check-mcp-data-boundary.sh` 禁止 `host/requests/kanban.rs` 出现 `KanbanStore|load_board|load_task|std::fs`。
 - Verify：`cargo test -p peri-acp --lib kanban_endpoint`、`--lib frozen`、`--lib meta_harness`。

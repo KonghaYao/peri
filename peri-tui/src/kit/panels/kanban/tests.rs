@@ -1,9 +1,9 @@
-//! Kanban 面板状态与渲染：加载 / 空 / 错 / 禁用 / 完整三层树。
+//! Kanban 面板状态与渲染：加载 / 空 / 错 / 禁用 / 完整任务树。
 
 use super::kanban_panel::{KanbanLineKind, render_lines};
 use crate::i18n;
 use crate::kit::kanban_snapshot::KanbanPanelState;
-use peri_acp_types::kanban::{KanbanGoal, KanbanItem, KanbanSnapshot, KanbanTask};
+use peri_acp_types::kanban::{KanbanItem, KanbanSnapshot, KanbanTask};
 
 fn text_of(state: &KanbanPanelState) -> String {
     render_lines(state)
@@ -13,20 +13,16 @@ fn text_of(state: &KanbanPanelState) -> String {
         .join("\n")
 }
 
-fn goal(id: &str, title: &str) -> KanbanGoal {
-    KanbanGoal {
-        id: id.to_string(),
-        title: title.to_string(),
-        status: "active".to_string(),
-        priority: "P1".to_string(),
-        updated: "2026-12-10T02:30:00Z".to_string(),
-        description: Some("description must stay out of the tree".to_string()),
+fn snapshot_with_tasks() -> KanbanSnapshot {
+    KanbanSnapshot {
+        revision: 9,
         tasks: vec![
             KanbanTask {
                 id: "task-running".to_string(),
                 title: "Running task".to_string(),
                 status: "running".to_string(),
                 priority: "P0".to_string(),
+                updated: "2026-12-10T02:30:00Z".to_string(),
                 assignee: Some("coder".to_string()),
                 depends_on: vec!["task-foundation".to_string()],
                 attempts: 2,
@@ -60,6 +56,7 @@ fn goal(id: &str, title: &str) -> KanbanGoal {
                 title: "Waiting task".to_string(),
                 status: "pending".to_string(),
                 priority: "P2".to_string(),
+                updated: "2026-12-10T02:31:00Z".to_string(),
                 assignee: None,
                 depends_on: Vec::new(),
                 attempts: 0,
@@ -85,9 +82,9 @@ fn kanban_panel_empty_state_renders_empty_hint() {
     i18n::init(Some("en"));
     let text = text_of(&KanbanPanelState::Ready(KanbanSnapshot {
         revision: 0,
-        goals: Vec::new(),
+        tasks: Vec::new(),
     }));
-    assert!(text.contains("No goals"), "{text}");
+    assert!(text.contains("No tasks"), "{text}");
 }
 
 #[test]
@@ -95,14 +92,14 @@ fn kanban_panel_error_state_shows_message_and_path_without_task_body() {
     i18n::init(Some("en"));
     let state = KanbanPanelState::Error {
         message: "[kanban:parse_error] bad".to_string(),
-        path: Some("/workspace/.peri/kanban/goal-1.md:12".to_string()),
+        path: Some("/workspace/.peri/kanban/task-1.md:12".to_string()),
     };
     let lines = render_lines(&state);
     assert_eq!(lines[0].kind, KanbanLineKind::Warning);
     let text = text_of(&state);
     assert!(text.contains("[kanban:parse_error] bad"), "{text}");
     assert!(
-        text.contains("/workspace/.peri/kanban/goal-1.md:12"),
+        text.contains("/workspace/.peri/kanban/task-1.md:12"),
         "{text}"
     );
     assert!(!text.contains("acceptance text"), "{text}");
@@ -121,28 +118,26 @@ fn kanban_panel_disabled_state_renders_flag_hint() {
 }
 
 #[test]
-fn kanban_panel_ready_state_renders_goal_task_and_items() {
+fn kanban_panel_ready_state_renders_tasks_and_items() {
     i18n::init(Some("en"));
-    let state = KanbanPanelState::Ready(KanbanSnapshot {
-        revision: 9,
-        goals: vec![goal("goal-1", "Ship board")],
-    });
+    let state = KanbanPanelState::Ready(snapshot_with_tasks());
     let lines = render_lines(&state);
     let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
 
-    assert_eq!(lines[0].kind, KanbanLineKind::Goal);
-    assert!(texts[0].contains("Ship board"), "{:?}", texts[0]);
-    assert!(texts[0].contains("active"), "{:?}", texts[0]);
-    assert!(texts[0].contains("P1"), "{:?}", texts[0]);
+    assert_eq!(lines[0].kind, KanbanLineKind::Task);
+    assert!(
+        !texts[0].starts_with(' '),
+        "task header 顶层（0 缩进）: {:?}",
+        texts[0]
+    );
+    assert!(texts[0].contains("Running task"), "{:?}", texts[0]);
+    assert!(texts[0].contains("running"), "{:?}", texts[0]);
+    assert!(texts[0].contains("P0"), "{:?}", texts[0]);
     assert!(texts[0].contains("2026-12-10T02:30:00Z"), "{:?}", texts[0]);
 
-    let task = lines
-        .iter()
-        .position(|line| line.kind == KanbanLineKind::Task)
-        .expect("task line");
-    assert!(texts[task].starts_with("  "), "task must be indented");
-    assert!(texts[task].contains("Running task"), "{:?}", texts[task]);
-    let meta = lines[task + 1].text.as_str();
+    let meta = texts[1];
+    assert_eq!(lines[1].kind, KanbanLineKind::Meta);
+    assert!(meta.starts_with("  "), "meta 2 缩进: {meta:?}");
     assert!(meta.contains("task-running"), "{meta}");
     assert!(meta.contains("coder"), "{meta}");
     assert!(meta.contains("task-foundation"), "{meta}");
@@ -163,15 +158,28 @@ fn kanban_panel_ready_state_renders_goal_task_and_items() {
         lines
             .iter()
             .filter(|line| line.kind == KanbanLineKind::Item)
-            .all(|line| line.text.starts_with("      ")),
-        "items must be indented below the task"
-    );
-    assert!(
-        !joined.contains("description must stay out of the tree"),
-        "goal description is not part of the tree projection"
+            .all(|line| line.text.starts_with("    ")),
+        "items 4 缩进"
     );
     assert!(
         !joined.contains("Press r"),
         "manual refresh hint must be removed: {joined}"
+    );
+}
+
+#[test]
+fn kanban_panel_preserves_snapshot_order() {
+    i18n::init(Some("en"));
+    let state = KanbanPanelState::Ready(snapshot_with_tasks());
+    let task_titles: Vec<String> = render_lines(&state)
+        .into_iter()
+        .filter(|line| line.kind == KanbanLineKind::Task)
+        .map(|line| line.text)
+        .collect();
+    assert!(task_titles[0].contains("Running task"));
+    assert!(task_titles[1].contains("Waiting task"));
+    assert!(
+        task_titles.iter().all(|title| !title.starts_with(' ')),
+        "所有 task header 顶层（0 缩进）"
     );
 }

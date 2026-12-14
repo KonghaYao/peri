@@ -381,6 +381,6 @@ TUI 生产时间入口统一经 `peri-time`：`kit/entry.rs` 的每日主题以�
 
 ## Kanban 面板轮询（2026-12）
 
-- `src/kit/kanban_snapshot.rs`：`consumer_active` 在 `KanbanPanelState::Disabled` 时返回 false，`poller_should_run` 在同一锁内退休 poller；保留 Disabled 文案，不伪造空看板。
-- 面板/Coordinator footer 只消费 ACP `kanban/snapshot`；不读 `.peri/kanban`，不依赖 `peri-mcp-kanban`。
+- `src/kit/kanban_snapshot.rs`：`consumer_active` 在 `KanbanPanelState::Disabled` 时返回 false，`poller_should_run` 在同一锁内退休 poller；保留 Disabled 文案，不伪造空看板。快照载荷为 `{ revision, tasks[] }`，缺 `tasks` 或旧 `goals` 载荷显式解码失败。
+- 面板/Coordinator footer 只消费 ACP `kanban/snapshot`；不读 `.peri/kanban`，不依赖 `peri-mcp-kanban`。面板按快照顺序展示 task → item 两层；footer 按状态稳定排序，task/item 缩进 0/2 空格，点击 task 行展开子项。
 - Verify：`cargo test -p peri-tui --lib kanban`、`--lib footer_kanban`。

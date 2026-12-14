@@ -239,11 +239,9 @@ fn session_boundary_resets_coordinator_footer_mode_and_board() {
     let old_active = atoms::ACTIVE_SESSION_ID.state().read().clone();
     let old_coordinator = atoms::COORDINATOR_ACTIVE.get();
     let old_kanban = atoms::KANBAN_PANEL.state().read().clone();
-    let old_collapsed_goals = atoms::KANBAN_FOOTER_COLLAPSED_GOALS.state().read().clone();
     let old_expanded_tasks = atoms::KANBAN_FOOTER_EXPANDED_TASKS.state().read().clone();
 
     atoms::COORDINATOR_ACTIVE.set(true);
-    atoms::KANBAN_FOOTER_COLLAPSED_GOALS.set(["goal-old".to_string()].into());
     atoms::KANBAN_FOOTER_EXPANDED_TASKS.set(["task-old".to_string()].into());
     *atoms::KANBAN_PANEL.state().write() = KanbanPanelState::Disabled;
 
@@ -252,13 +250,6 @@ fn session_boundary_resets_coordinator_footer_mode_and_board() {
     assert!(
         !atoms::COORDINATOR_ACTIVE.get(),
         "新会话不得沿用上一会话的 coordinator footer"
-    );
-    assert!(
-        atoms::KANBAN_FOOTER_COLLAPSED_GOALS
-            .state()
-            .read()
-            .is_empty(),
-        "新会话不得沿用上一会话的 goal 折叠集合"
     );
     assert!(
         atoms::KANBAN_FOOTER_EXPANDED_TASKS
@@ -275,7 +266,6 @@ fn session_boundary_resets_coordinator_footer_mode_and_board() {
 
     *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
     atoms::COORDINATOR_ACTIVE.set(old_coordinator);
-    atoms::KANBAN_FOOTER_COLLAPSED_GOALS.set(old_collapsed_goals);
     atoms::KANBAN_FOOTER_EXPANDED_TASKS.set(old_expanded_tasks);
     *atoms::KANBAN_PANEL.state().write() = old_kanban;
 }

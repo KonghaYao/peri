@@ -1,8 +1,9 @@
-//! 工作区看板存储：`<workspace>/.peri/kanban/<goal-id>.md`。
+//! 工作区看板存储：`<workspace>/.peri/kanban/task-<id>.md`。
 //!
-//! 读取不自动修复；目录不存在视为空看板。写入使用同目录临时文件 + rename，
-//! 写失败清理临时文件并保留原文件。写 action 在读取前同时取得进程内互斥锁
-//! 与工作区文件锁，直至原子替换完成。
+//! 读取不自动修复；目录不存在视为空看板。只读取文件名为 `task-` 前缀的 `.md`，
+//! 旧 `goal-*.md` 与其他 `.md` 直接跳过、不打开、不删除。写入使用同目录临时文件 +
+//! rename，写失败清理临时文件并保留原文件。写 action 在读取前同时取得进程内互斥锁
+//! 与工作区文件锁，直至原子替换完成。任何坏 task 文件同时阻断读取与写入。
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -16,14 +17,16 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
 
-use crate::parser::{parse_goal_at, render_goal};
-use crate::types::{validate_goal_id, Goal, KanbanError};
+use crate::parser::{parse_task_at, render_task};
+use crate::types::{
+    sort_tasks, validate_board, validate_task_id, KanbanError, Task, TASK_ID_PREFIX,
+};
 
 const KANBAN_DIR: [&str; 2] = [".peri", "kanban"];
 const WRITE_LOCK_WAIT: Duration = Duration::from_secs(2);
 const WRITE_LOCK_POLL: Duration = Duration::from_millis(10);
 
-/// 锁文件独立于会被 rename 替换的 goal 文件。只关闭句柄，不删除仍可能有等待者的文件。
+/// 锁文件独立于会被 rename 替换的 task 文件。只关闭句柄，不删除仍可能有等待者的文件。
 #[derive(Debug)]
 pub(crate) struct BoardWriteGuard<'a> {
     _file: File,
@@ -171,31 +174,33 @@ impl KanbanStore {
         }
     }
 
-    /// 校验 goal id 并返回唯一文件路径；id 形状不允许路径分隔符。
-    pub fn goal_path(&self, goal_id: &str) -> Result<PathBuf, KanbanError> {
-        validate_goal_id(goal_id).map_err(KanbanError::invalid_argument)?;
-        Ok(self.kanban_dir().join(format!("{goal_id}.md")))
+    /// 校验 task id 并返回唯一文件路径；id 形状不允许路径分隔符。
+    pub fn task_path(&self, task_id: &str) -> Result<PathBuf, KanbanError> {
+        validate_task_id(task_id).map_err(KanbanError::invalid_argument)?;
+        Ok(self.kanban_dir().join(format!("{task_id}.md")))
     }
 
-    /// 读取一个 goal。文件缺失返回 `not_found`；解析失败返回带路径/行号的
+    /// 读取一个 task。文件缺失返回 `not_found`；解析失败返回带路径/行号的
     /// `parse_error`，且不修改文件。
-    pub fn load_goal(&self, goal_id: &str) -> Result<Goal, KanbanError> {
-        let path = self.goal_path(goal_id)?;
+    pub fn load_task(&self, task_id: &str) -> Result<Task, KanbanError> {
+        let path = self.task_path(task_id)?;
         match fs::read_to_string(&path) {
             Ok(content) => {
-                let goal = parse_goal_at(&path, &content)?;
-                self.verify_file_owner(&path, goal_id, &goal, &content)?;
-                Ok(goal)
+                let task = parse_task_at(&path, &content)?;
+                self.verify_file_owner(&path, task_id, &task, &content)?;
+                Ok(task)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
-                KanbanError::not_found(format!("goal {goal_id} does not exist")).with_path(&path),
+                KanbanError::not_found(format!("task {task_id} does not exist")).with_path(&path),
             ),
-            Err(error) => Err(KanbanError::io(&path, "read goal file", &error)),
+            Err(error) => Err(KanbanError::io(&path, "read task file", &error)),
         }
     }
 
-    /// 读取目录内全部 goal。目录不存在返回空列表；任何坏文件直接报错，不跳过。
-    pub fn load_all_goals(&self) -> Result<Vec<Goal>, KanbanError> {
+    /// 读取目录内全部 task，按 `priority → created → id` 稳定排序返回。
+    /// 目录不存在返回空列表；只把 `task-` 前缀的 `.md` 视为看板文件，旧
+    /// `goal-*.md` 与其他文件不打开；任何坏 task 文件直接报错，不跳过。
+    pub fn load_board(&self) -> Result<Vec<Task>, KanbanError> {
         let directory = self.kanban_dir();
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -209,42 +214,59 @@ impl KanbanStore {
                 KanbanError::io(&directory, "read kanban directory entry", &error)
             })?;
             let path = entry.path();
-            if path.extension() == Some(OsStr::new("md")) {
-                paths.push(path);
+            if path.extension() != Some(OsStr::new("md")) {
+                continue;
             }
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            if !name.to_string_lossy().starts_with(TASK_ID_PREFIX) {
+                continue;
+            }
+            paths.push(path);
         }
         paths.sort();
 
-        let mut goals = Vec::with_capacity(paths.len());
+        let mut tasks = Vec::with_capacity(paths.len());
         for path in paths {
-            let stem = goal_file_stem(&path)?;
-            validate_goal_id(stem).map_err(|message| {
-                KanbanError::parse(Some(&path), 1, format!("invalid goal file name: {message}"))
+            let stem = task_file_stem(&path)?;
+            validate_task_id(stem).map_err(|message| {
+                KanbanError::parse(Some(&path), 1, format!("invalid task file name: {message}"))
             })?;
             let content = fs::read_to_string(&path)
-                .map_err(|error| KanbanError::io(&path, "read goal file", &error))?;
-            let goal = parse_goal_at(&path, &content)?;
-            self.verify_file_owner(&path, stem, &goal, &content)?;
-            goals.push(goal);
+                .map_err(|error| KanbanError::io(&path, "read task file", &error))?;
+            let task = parse_task_at(&path, &content)?;
+            self.verify_file_owner(&path, stem, &task, &content)?;
+            tasks.push(task);
         }
-        Ok(goals)
+        validate_board(&tasks)?;
+        sort_tasks(&mut tasks);
+        Ok(tasks)
     }
 
-    /// 原子写入。先在内存完成渲染与结构校验，再写临时文件并 rename；任何一步失败
-    /// 都不触碰原文件。
-    pub fn save_goal(&self, goal: &Goal) -> Result<(), KanbanError> {
-        self.save_goal_with_check(goal, &|| true)
+    /// 原子写入。先执行整板校验并在内存完成渲染，再写临时文件并 rename；任何一步
+    /// 失败都不触碰原文件。
+    pub fn save_task(&self, board: &[Task], task: &Task) -> Result<(), KanbanError> {
+        self.save_task_with_check(board, task, &|| true)
     }
 
     /// 带提交边界的原子写入：`should_commit` 在 rename 前检查。返回 false 时删除
     /// 临时文件并保留原文件，用于外层 future 取消后的回滚。
-    pub fn save_goal_with_check(
+    pub fn save_task_with_check(
         &self,
-        goal: &Goal,
+        board: &[Task],
+        task: &Task,
         should_commit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), KanbanError> {
-        let path = self.goal_path(&goal.id)?;
-        let content = render_goal(goal).map_err(|error| {
+        let path = self.task_path(&task.id)?;
+        validate_board(board)?;
+        if !board.iter().any(|candidate| candidate == task) {
+            return Err(KanbanError::invalid_argument(format!(
+                "task {} is not part of the board",
+                task.id
+            )));
+        }
+        let content = render_task(task).map_err(|error| {
             if error.path().is_some() {
                 error
             } else {
@@ -258,7 +280,7 @@ impl KanbanStore {
         let _guard = self.write_lock.lock();
         let Some(parent) = path.parent() else {
             return Err(KanbanError::invalid_argument(format!(
-                "goal path has no parent: {}",
+                "task path has no parent: {}",
                 path.display()
             )));
         };
@@ -272,10 +294,10 @@ impl KanbanStore {
         &self,
         path: &Path,
         expected_id: &str,
-        goal: &Goal,
+        task: &Task,
         content: &str,
     ) -> Result<(), KanbanError> {
-        if goal.id == expected_id {
+        if task.id == expected_id {
             return Ok(());
         }
         let line = content
@@ -286,20 +308,20 @@ impl KanbanStore {
             Some(path),
             line,
             format!(
-                "goal id '{}' does not match file name '{expected_id}'",
-                goal.id
+                "task id '{}' does not match file name '{expected_id}'",
+                task.id
             ),
         ))
     }
 }
 
 /// 取 `.md` 文件名 stem；非 UTF-8 文件名是坏文件，必须带 path 报错而不是跳过。
-pub(super) fn goal_file_stem(path: &Path) -> Result<&str, KanbanError> {
+pub(super) fn task_file_stem(path: &Path) -> Result<&str, KanbanError> {
     let stem = path
         .file_stem()
-        .ok_or_else(|| KanbanError::parse(Some(path), 1, "invalid goal file name: missing stem"))?;
+        .ok_or_else(|| KanbanError::parse(Some(path), 1, "invalid task file name: missing stem"))?;
     stem.to_str()
-        .ok_or_else(|| KanbanError::parse(Some(path), 1, "goal file name is not valid UTF-8"))
+        .ok_or_else(|| KanbanError::parse(Some(path), 1, "task file name is not valid UTF-8"))
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
@@ -362,7 +384,7 @@ fn write_atomic_with_temp_checked(
     }
     if let Err(error) = fs::rename(temp, path) {
         let _ = fs::remove_file(temp);
-        return Err(KanbanError::io(path, "replace goal file", &error));
+        return Err(KanbanError::io(path, "replace task file", &error));
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Kanban 面板：只读展示会话工作区的三层任务板。
+//! Kanban 面板：只读展示会话工作区的两层任务板。
 //!
 //! 数据来自 `kanban/snapshot` 投影（`KANBAN_PANEL` atom），由 2s 轮询刷新。
 //! 本组件不写看板、不触发分派。
@@ -10,7 +10,7 @@ use crate::kit::atoms::{
 };
 use crate::kit::kanban_snapshot::{KanbanPanelState, ensure_poller, set_panel_state};
 use fluent_bundle::FluentValue;
-use peri_acp_types::kanban::KanbanGoal;
+use peri_acp_types::kanban::KanbanTask;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::panel_mouse::AreaTracker;
 use ratatui_kit::prelude::*;
@@ -24,7 +24,6 @@ use ratatui_kit::ratatui::widgets::Paragraph;
 /// 行类型只决定颜色；文本构建是纯函数，渲染测试不依赖主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KanbanLineKind {
-    Goal,
     Task,
     Item,
     Meta,
@@ -69,12 +68,8 @@ pub fn KanbanPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .into_iter()
         .map(|line| {
             let style = match line.kind {
-                KanbanLineKind::Goal => Style::new()
-                    .fg(theme.component.panel.title)
-                    .add_modifier(ratatui::style::Modifier::BOLD),
-                KanbanLineKind::Task | KanbanLineKind::Item => {
-                    Style::new().fg(theme.semantic.text.primary)
-                }
+                KanbanLineKind::Task => Style::new().fg(theme.component.panel.title),
+                KanbanLineKind::Item => Style::new().fg(theme.semantic.text.primary),
                 KanbanLineKind::Meta => Style::new().fg(theme.semantic.text.muted),
                 KanbanLineKind::Warning => Style::new().fg(theme.semantic.status.warning),
             };
@@ -106,7 +101,7 @@ pub fn KanbanPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     })
 }
 
-/// 纯文本投影：加载 / 空 / 错 / 禁用与完整三层树共用同一入口。
+/// 纯文本投影：加载 / 空 / 错 / 禁用与完整任务树共用同一入口。
 pub(super) fn render_lines(state: &KanbanPanelState) -> Vec<KanbanLine> {
     let mut lines = Vec::new();
     match state {
@@ -130,12 +125,12 @@ pub(super) fn render_lines(state: &KanbanPanelState) -> Vec<KanbanLine> {
             }
         }
         KanbanPanelState::Ready(snapshot) => {
-            if snapshot.goals.is_empty() {
+            if snapshot.tasks.is_empty() {
                 lines.push(meta(i18n::tr("panel-kanban-empty")));
                 lines.push(meta(i18n::tr("panel-kanban-empty-hint")));
             } else {
-                for goal in &snapshot.goals {
-                    push_goal(&mut lines, goal);
+                for task in &snapshot.tasks {
+                    push_task(&mut lines, task);
                 }
             }
         }
@@ -143,96 +138,77 @@ pub(super) fn render_lines(state: &KanbanPanelState) -> Vec<KanbanLine> {
     lines
 }
 
-fn push_goal(lines: &mut Vec<KanbanLine>, goal: &KanbanGoal) {
+fn push_task(lines: &mut Vec<KanbanLine>, task: &KanbanTask) {
     lines.push(KanbanLine {
-        kind: KanbanLineKind::Goal,
+        kind: KanbanLineKind::Task,
         text: i18n::tr_args(
-            "panel-kanban-goal-header",
+            "panel-kanban-task-header",
             &[
-                ("title".to_string(), FluentValue::from(goal.title.clone())),
-                ("status".to_string(), FluentValue::from(goal.status.clone())),
+                ("title".to_string(), FluentValue::from(task.title.clone())),
+                ("status".to_string(), FluentValue::from(task.status.clone())),
                 (
                     "priority".to_string(),
-                    FluentValue::from(goal.priority.clone()),
+                    FluentValue::from(task.priority.clone()),
                 ),
                 (
                     "updated".to_string(),
-                    FluentValue::from(goal.updated.clone()),
+                    FluentValue::from(task.updated.clone()),
                 ),
             ],
         ),
     });
-    for task in &goal.tasks {
+    let assignee = task.assignee.clone().unwrap_or_else(|| "-".to_string());
+    let depends = join_or_dash(&task.depends_on);
+    lines.push(meta(format!(
+        "  {}",
+        i18n::tr_args(
+            "panel-kanban-task-meta",
+            &[
+                ("id".to_string(), FluentValue::from(task.id.clone())),
+                ("assignee".to_string(), FluentValue::from(assignee)),
+                ("depends".to_string(), FluentValue::from(depends)),
+                (
+                    "attempts".to_string(),
+                    FluentValue::from(i64::from(task.attempts)),
+                ),
+            ],
+        )
+    )));
+    if !task.blocked_by.is_empty() {
+        lines.push(warning(format!(
+            "  {}",
+            i18n::tr_args(
+                "panel-kanban-task-blocked",
+                &[(
+                    "blocked".to_string(),
+                    FluentValue::from(join_or_dash(&task.blocked_by)),
+                )],
+            )
+        )));
+    }
+    if task.stale_dispatch {
+        lines.push(warning(format!(
+            "  {}",
+            i18n::tr("panel-kanban-task-stale")
+        )));
+    }
+    for item in &task.items {
         lines.push(KanbanLine {
-            kind: KanbanLineKind::Task,
+            kind: KanbanLineKind::Item,
             text: format!(
-                "  {}",
+                "    {}",
                 i18n::tr_args(
-                    "panel-kanban-task-header",
+                    "panel-kanban-item",
                     &[
-                        ("title".to_string(), FluentValue::from(task.title.clone())),
-                        ("status".to_string(), FluentValue::from(task.status.clone())),
                         (
-                            "priority".to_string(),
-                            FluentValue::from(task.priority.clone()),
+                            "mark".to_string(),
+                            FluentValue::from(item_mark(&item.status)),
                         ),
+                        ("text".to_string(), FluentValue::from(item.text.clone())),
                     ],
                 )
             ),
         });
-        let assignee = task.assignee.clone().unwrap_or_else(|| "-".to_string());
-        let depends = join_or_dash(&task.depends_on);
-        lines.push(meta(format!(
-            "      {}",
-            i18n::tr_args(
-                "panel-kanban-task-meta",
-                &[
-                    ("id".to_string(), FluentValue::from(task.id.clone())),
-                    ("assignee".to_string(), FluentValue::from(assignee)),
-                    ("depends".to_string(), FluentValue::from(depends)),
-                    (
-                        "attempts".to_string(),
-                        FluentValue::from(i64::from(task.attempts)),
-                    ),
-                ],
-            )
-        )));
-        if !task.blocked_by.is_empty() {
-            lines.push(warning(format!(
-                "      {}",
-                i18n::tr_args(
-                    "panel-kanban-task-blocked",
-                    &[(
-                        "blocked".to_string(),
-                        FluentValue::from(join_or_dash(&task.blocked_by)),
-                    )],
-                )
-            )));
-        }
-        if task.stale_dispatch {
-            lines.push(warning(format!(
-                "      {}",
-                i18n::tr("panel-kanban-task-stale")
-            )));
-        }
-        for item in &task.items {
-            lines.push(KanbanLine {
-                kind: KanbanLineKind::Item,
-                text: format!(
-                    "      {}",
-                    i18n::tr_args(
-                        "panel-kanban-item",
-                        &[
-                            (
-                                "mark".to_string(),
-                                FluentValue::from(item_mark(&item.status)),
-                            ),
-                            ("text".to_string(), FluentValue::from(item.text.clone())),
-                        ],
-                    )
-                ),
-            });
-        }
     }
 }
 

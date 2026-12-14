@@ -269,24 +269,18 @@ mod tests {
     fn snapshot_json() -> Value {
         json!({
             "revision": 42,
-            "goals": [{
-                "id": "goal-1",
-                "title": "Ship board",
-                "status": "active",
-                "priority": "P1",
+            "tasks": [{
+                "id": "task-1",
+                "title": "Render",
+                "status": "verifying",
+                "priority": "P0",
                 "updated": "2026-12-10T02:30:00Z",
-                "tasks": [{
-                    "id": "task-1",
-                    "title": "Render",
-                    "status": "verifying",
-                    "priority": "P0",
-                    "assignee": "coder",
-                    "dependsOn": [],
-                    "attempts": 1,
-                    "blockedBy": [],
-                    "staleDispatch": true,
-                    "items": [{"id": "item-1", "text": "check", "status": "in_progress"}]
-                }]
+                "assignee": "coder",
+                "dependsOn": [],
+                "attempts": 1,
+                "blockedBy": [],
+                "staleDispatch": true,
+                "items": [{"id": "item-1", "text": "check", "status": "in_progress"}]
             }]
         })
     }
@@ -298,13 +292,11 @@ mod tests {
             panic!("expected ready snapshot");
         };
         assert_eq!(snapshot.revision, 42);
-        assert_eq!(snapshot.goals[0].title, "Ship board");
-        assert_eq!(
-            snapshot.goals[0].tasks[0].assignee.as_deref(),
-            Some("coder")
-        );
-        assert!(snapshot.goals[0].tasks[0].stale_dispatch);
-        assert_eq!(snapshot.goals[0].tasks[0].items[0].status, "in_progress");
+        assert_eq!(snapshot.tasks[0].title, "Render");
+        assert_eq!(snapshot.tasks[0].updated, "2026-12-10T02:30:00Z");
+        assert_eq!(snapshot.tasks[0].assignee.as_deref(), Some("coder"));
+        assert!(snapshot.tasks[0].stale_dispatch);
+        assert_eq!(snapshot.tasks[0].items[0].status, "in_progress");
     }
 
     #[test]
@@ -313,12 +305,12 @@ mod tests {
         assert_eq!(state_from_result(Err(disabled)), KanbanPanelState::Disabled);
 
         let parse = peri_acp::transport::types::AcpError::new(-32603, "[kanban:parse_error] bad")
-            .with_data(json!({"kind":"parse_error","path":"/w/board/goal-1.md","line":12}));
+            .with_data(json!({"kind":"parse_error","path":"/w/board/task-1.md","line":12}));
         assert_eq!(
             state_from_result(Err(parse)),
             KanbanPanelState::Error {
                 message: "[kanban:parse_error] bad".to_string(),
-                path: Some("/w/board/goal-1.md:12".to_string()),
+                path: Some("/w/board/task-1.md:12".to_string()),
             }
         );
     }
@@ -330,11 +322,16 @@ mod tests {
     }
 
     #[test]
-    fn kanban_state_rejects_snapshot_without_goals() {
+    fn kanban_state_rejects_snapshot_without_tasks() {
         let state = state_from_result(Ok(json!({"revision": 7})));
         assert!(
             matches!(state, KanbanPanelState::Error { .. }),
-            "缺 goals 必须显示解码错误，不能当作空看板"
+            "缺 tasks 必须显示解码错误，不能当作空看板"
+        );
+        let legacy = state_from_result(Ok(json!({"revision": 7, "goals": []})));
+        assert!(
+            matches!(legacy, KanbanPanelState::Error { .. }),
+            "旧 goals 载荷缺 tasks 必须显示解码错误"
         );
     }
 
@@ -586,7 +583,7 @@ mod tests {
             KanbanPanelState::Loading,
             KanbanPanelState::Ready(KanbanSnapshot {
                 revision: 0,
-                goals: Vec::new(),
+                tasks: Vec::new(),
             }),
             KanbanPanelState::Error {
                 message: "boom".to_string(),

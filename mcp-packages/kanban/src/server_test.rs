@@ -18,30 +18,29 @@ async fn kanban_server_lists_the_direct_tool_and_serves_it() {
         .as_array()
         .expect("action 枚举必须出现在 MCP schema");
     for action in [
-        "create_goal",
-        "add_task",
+        "create_task",
         "add_item",
-        "update_goal",
         "update_task",
         "update_item",
-        "get_goal",
-        "list_goals",
+        "get_task",
         "query",
     ] {
         assert!(actions.iter().any(|value| value.as_str() == Some(action)));
     }
+    assert_eq!(actions.len(), 6);
+    assert!(tools[0].input_schema["properties"].get("goal_id").is_none());
 
     let result = peer
         .call_tool(call(
             "Kanban",
-            json!({"action": "create_goal", "title": "Wire goal", "priority": "P1"}),
+            json!({"action": "create_task", "title": "Wire task", "priority": "P1"}),
         ))
         .await
         .unwrap();
-    assert_ne!(result.is_error, Some(true), "create_goal 必须成功");
+    assert_ne!(result.is_error, Some(true), "create_task 必须成功");
     let text = first_text(&result).expect("工具结果必须带文本");
     let body: Value = serde_json::from_str(&text).unwrap();
-    assert!(body["goal"]["id"].as_str().unwrap().starts_with("goal-"));
+    assert!(body["task"]["id"].as_str().unwrap().starts_with("task-"));
 
     pair.shutdown().await;
 }
@@ -75,7 +74,7 @@ async fn cancelled_request_does_not_start_a_board_write() {
         .peer()
         .call_tool(call(
             "Kanban",
-            json!({"action": "create_goal", "title": "Cancelled"}),
+            json!({"action": "create_task", "title": "Cancelled"}),
         ))
         .await;
     assert!(matches!(

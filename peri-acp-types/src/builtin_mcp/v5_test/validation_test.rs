@@ -364,11 +364,9 @@ fn host_injection_and_resources_are_frozen() {
         .static_resources
         .contains(&"workflow://runs"));
     let kanban = capability("kanban").unwrap();
+    assert_eq!(kanban.resources.uri_prefixes, &["kanban://"]);
     assert_eq!(kanban.resources.static_resources, &["kanban://snapshot"]);
-    assert_eq!(
-        kanban.resources.resource_templates,
-        &["kanban://goals/{goalId}"]
-    );
+    assert!(kanban.resources.resource_templates.is_empty());
     assert_eq!(kanban.dependencies, &["workspace"]);
 
     let mut prefixes = HashSet::new();
@@ -488,10 +486,6 @@ fn resource_ownership_is_unique() {
     );
     assert_eq!(
         capability_of_resource_uri("kanban://snapshot").map(|capability| capability.name),
-        Ok("kanban")
-    );
-    assert_eq!(
-        capability_of_resource_uri("kanban://goals/goal-1").map(|capability| capability.name),
         Ok("kanban")
     );
     assert_eq!(

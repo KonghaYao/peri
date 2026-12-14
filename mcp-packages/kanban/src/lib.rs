@@ -1,4 +1,4 @@
-//! 工作区 Kanban：goal → task → item 三级任务板。
+//! 工作区 Kanban：task → item 双层任务板。
 //!
 //! 模块边界（设计 §5/§12）：
 //! - [`types`]：领域模型、状态机、id 与共享错误；
@@ -18,13 +18,11 @@ pub mod store;
 pub mod tool;
 pub mod types;
 
-pub use parser::{parse_goal, parse_goal_at, render_goal};
+pub use parser::{parse_task, parse_task_at, render_task};
 pub use server::KanbanMcpServer;
 pub use store::KanbanStore;
 pub use tool::KanbanTool;
-pub use types::{
-    Goal, GoalStatus, Item, ItemStatus, KanbanError, KanbanErrorKind, Priority, Task, TaskStatus,
-};
+pub use types::{Item, ItemStatus, KanbanError, KanbanErrorKind, Priority, Task, TaskStatus};
 
 #[cfg(test)]
 #[path = "parser_test.rs"]
