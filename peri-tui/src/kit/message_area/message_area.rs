@@ -67,8 +67,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // 订阅 footer 变更信号而不是看板 atom：面板打开但 Coordinator 未激活时，
     // 2s 快照不应触发消息区重渲染。
     let _kanban_footer_revision = hooks.use_atom(&crate::kit::atoms::KANBAN_FOOTER_REVISION);
-    // 展开/折叠是本地展示偏好：点击写 atom 后消息区必须重渲染，不能等下一次快照。
-    let _kanban_footer_goals = hooks.use_atom(&crate::kit::atoms::KANBAN_FOOTER_COLLAPSED_GOALS);
+    // 展开状态是本地展示偏好：点击写 atom 后消息区必须重渲染，不能等下一次快照。
     let _kanban_footer_tasks = hooks.use_atom(&crate::kit::atoms::KANBAN_FOOTER_EXPANDED_TASKS);
     let language = hooks.use_atom(&LANG_VERSION);
     let theme = hooks.use_atom(&THEME_ATOM);

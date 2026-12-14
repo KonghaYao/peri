@@ -31,7 +31,7 @@
 //! - `error` — 层边界错误契约（AgentError）
 //! - `permission` — 权限模式契约（PermissionMode/SharedPermissionMode）
 //! - `coordinator` — 会话级 Coordinator 模式开关（Active/BetaEnabled，内存态）
-//! - `kanban` — 工作区 Kanban 只读快照载荷（goal → task → item）
+//! - `kanban` — 工作区 Kanban 只读快照载荷（task → item）
 //! - `agents` — agent 定义契约（AgentOverrides/AgentCapability）
 //! - `command` — slash 命令契约（PromptStopReason/CommandHandler/CommandContext）
 //! - `skills` — skill 契约（SkillSource/SkillRoot/SkillMetadata）

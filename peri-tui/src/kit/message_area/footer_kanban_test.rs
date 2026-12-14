@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use fluent_bundle::FluentValue;
-use peri_acp_types::kanban::{KanbanGoal, KanbanItem, KanbanSnapshot, KanbanTask};
+use peri_acp_types::kanban::{KanbanItem, KanbanSnapshot, KanbanTask};
 use peri_theme::atoms::THEME_ATOM;
 use peri_theme::semantic::SemanticTokens;
 use ratatui_kit::ratatui::layout::Rect;
@@ -15,7 +15,7 @@ use super::{
     ICON_COLUMNS, KanbanClickTarget, UNKNOWN_ICON, render_kanban_summary,
     render_kanban_summary_with, sorted_tasks,
 };
-use crate::kit::atoms::{KANBAN_FOOTER_COLLAPSED_GOALS, KANBAN_FOOTER_EXPANDED_TASKS};
+use crate::kit::atoms::KANBAN_FOOTER_EXPANDED_TASKS;
 use crate::kit::kanban_snapshot::KanbanPanelState;
 use serial_test::serial;
 
@@ -37,6 +37,7 @@ fn task_with_items(id: &str, title: &str, status: &str, items: Vec<KanbanItem>) 
         title: title.into(),
         status: status.into(),
         priority: "P2".into(),
+        updated: "2026-12-10T02:30:00Z".into(),
         assignee: None,
         depends_on: Vec::new(),
         attempts: 0,
@@ -50,32 +51,12 @@ fn task(id: &str, title: &str, status: &str) -> KanbanTask {
     task_with_items(id, title, status, vec![item("item-1", "check", "pending")])
 }
 
-fn goal(id: &str, title: &str, status: &str, tasks: Vec<KanbanTask>) -> KanbanGoal {
-    KanbanGoal {
-        id: id.into(),
-        title: title.into(),
-        status: status.into(),
-        priority: "P1".into(),
-        updated: "2026-12-10T02:30:00Z".into(),
-        description: None,
-        tasks,
-    }
-}
-
-fn snapshot_with_goals(goals: Vec<KanbanGoal>) -> KanbanSnapshot {
-    KanbanSnapshot { revision: 1, goals }
-}
-
 fn snapshot(tasks: Vec<KanbanTask>) -> KanbanSnapshot {
-    snapshot_with_goals(vec![goal("goal-1", "Ship board", "active", tasks)])
+    KanbanSnapshot { revision: 1, tasks }
 }
 
-fn line_texts_with(
-    state: &KanbanPanelState,
-    collapsed_goals: &HashSet<String>,
-    expanded_tasks: &HashSet<String>,
-) -> Vec<String> {
-    texts_of(render_kanban_summary_with(state, collapsed_goals, expanded_tasks).lines)
+fn line_texts_with(state: &KanbanPanelState, expanded_tasks: &HashSet<String>) -> Vec<String> {
+    texts_of(render_kanban_summary_with(state, expanded_tasks).lines)
 }
 
 fn ids(items: &[&str]) -> HashSet<String> {
@@ -84,19 +65,16 @@ fn ids(items: &[&str]) -> HashSet<String> {
 
 fn all_task_ids(state: &KanbanPanelState) -> HashSet<String> {
     match state {
-        KanbanPanelState::Ready(snapshot) => snapshot
-            .goals
-            .iter()
-            .flat_map(|goal| goal.tasks.iter())
-            .map(|task| task.id.clone())
-            .collect(),
+        KanbanPanelState::Ready(snapshot) => {
+            snapshot.tasks.iter().map(|task| task.id.clone()).collect()
+        }
         _ => HashSet::new(),
     }
 }
 
 /// 历史断言多为“子项展开”形态；用显式 id 集合复现，不依赖全局 atom。
 fn line_texts(state: &KanbanPanelState) -> Vec<String> {
-    line_texts_with(state, &HashSet::new(), &all_task_ids(state))
+    line_texts_with(state, &all_task_ids(state))
 }
 
 fn line_texts_from_atom(state: &KanbanPanelState) -> Vec<String> {
@@ -108,7 +86,7 @@ fn render_lines_from_atom(state: &KanbanPanelState) -> Vec<Line<'static>> {
 }
 
 fn render_expanded(state: &KanbanPanelState) -> Vec<Line<'static>> {
-    render_kanban_summary_with(state, &HashSet::new(), &all_task_ids(state)).lines
+    render_kanban_summary_with(state, &all_task_ids(state)).lines
 }
 
 fn texts_of(lines: Vec<Line<'static>>) -> Vec<String> {
@@ -145,7 +123,7 @@ fn assert_line_color(line: &Line<'static>, expected: Color, label: &str) {
 }
 
 #[test]
-fn ready_snapshot_renders_goal_task_status_and_counts() {
+fn ready_snapshot_renders_task_status_and_counts() {
     use_english();
     let state = KanbanPanelState::Ready(snapshot(vec![
         task("task-1", "Render footer", "running"),
@@ -153,23 +131,13 @@ fn ready_snapshot_renders_goal_task_status_and_counts() {
     ]));
     let lines = line_texts(&state);
 
-    assert_eq!(
-        lines.len(),
-        5,
-        "goal + running + item + done(无子项) + counts"
-    );
-    assert!(lines[0].starts_with("●") && lines[0].ends_with("Ship board"));
-    assert!(lines[1].starts_with("  ●") && lines[1].ends_with("Render footer"));
-    assert!(lines[2].starts_with("    ○") && lines[2].ends_with("check"));
-    assert!(lines[3].starts_with("  ✓") && lines[3].ends_with("Verify footer"));
-    assert_eq!(
-        lines[4],
-        "  1 goal · 2 tasks · 1 running · click rows to toggle"
-    );
+    assert_eq!(lines.len(), 4, "running + item + done(无子项) + counts");
+    assert!(lines[0].starts_with("●") && lines[0].ends_with("Render footer"));
+    assert!(lines[1].starts_with("  ○") && lines[1].ends_with("check"));
+    assert!(lines[2].starts_with("✓") && lines[2].ends_with("Verify footer"));
+    assert_eq!(lines[3], "  2 tasks · 1 running · click rows to toggle");
     assert!(
-        !lines[..4]
-            .iter()
-            .any(|line| line.contains("active") || line.contains("running")),
+        !lines[..3].iter().any(|line| line.contains("running")),
         "已知状态不应再输出文本状态: {lines:?}"
     );
 }
@@ -178,18 +146,13 @@ fn ready_snapshot_renders_goal_task_status_and_counts() {
 #[serial]
 fn default_footer_is_folded_and_skips_items() {
     use_english();
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
     let state = KanbanPanelState::Ready(snapshot(vec![task("task-1", "Render footer", "running")]));
     let lines = line_texts_from_atom(&state);
 
-    assert_eq!(lines.len(), 3, "goal + task + counts");
-    assert_eq!(lines[0], "● Ship board");
-    assert_eq!(lines[1], "  ● Render footer");
-    assert_eq!(
-        lines[2],
-        "  1 goal · 1 task · 1 running · click rows to toggle"
-    );
+    assert_eq!(lines.len(), 2, "task + counts");
+    assert_eq!(lines[0], "● Render footer");
+    assert_eq!(lines[1], "  1 task · 1 running · click rows to toggle");
     assert!(
         !lines.iter().any(|line| line.contains("check")),
         "默认折叠不得渲染验收子项: {lines:?}"
@@ -200,14 +163,13 @@ fn default_footer_is_folded_and_skips_items() {
 #[serial]
 fn clicking_task_row_toggles_its_items() {
     use_english();
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
     let state = KanbanPanelState::Ready(snapshot(vec![task("task-1", "Render footer", "running")]));
 
     let folded = line_texts_from_atom(&state);
     assert!(!folded.iter().any(|line| line.contains("check")));
 
-    let target = render_kanban_summary(&state).targets[1]
+    let target = render_kanban_summary(&state).targets[0]
         .clone()
         .expect("未终态 task 行必须可点击");
     assert_eq!(target, KanbanClickTarget::Task("task-1".into()));
@@ -215,13 +177,10 @@ fn clicking_task_row_toggles_its_items() {
 
     let expanded = line_texts_from_atom(&state);
     assert_eq!(
-        expanded[2], "    ○ check",
+        expanded[1], "  ○ check",
         "点击 task 行后必须展开其验收子项: {expanded:?}"
     );
-    assert_eq!(
-        expanded[3],
-        "  1 goal · 1 task · 1 running · click rows to toggle"
-    );
+    assert_eq!(expanded[2], "  1 task · 1 running · click rows to toggle");
 
     target.toggle();
     let refolded = line_texts_from_atom(&state);
@@ -230,40 +189,6 @@ fn clicking_task_row_toggles_its_items() {
         "再次点击 task 行必须回到折叠态: {refolded:?}"
     );
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-}
-
-#[test]
-#[serial]
-fn clicking_goal_row_toggles_its_task_list() {
-    use_english();
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
-    KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-    let state = KanbanPanelState::Ready(snapshot(vec![task("task-1", "Render footer", "running")]));
-
-    let target = render_kanban_summary(&state).targets[0]
-        .clone()
-        .expect("非空任务列表的 goal 行必须可点击");
-    assert_eq!(target, KanbanClickTarget::Goal("goal-1".into()));
-    target.toggle();
-
-    let collapsed = line_texts_from_atom(&state);
-    assert_eq!(collapsed.len(), 2, "折叠 goal 后只剩 goal 行与统计行");
-    assert!(
-        !collapsed.iter().any(|line| line.contains("Render footer")),
-        "点击 goal 行必须收起任务列表: {collapsed:?}"
-    );
-    assert!(
-        !collapsed.iter().any(|line| line.contains("not shown")),
-        "有意折叠的任务不计入 hidden: {collapsed:?}"
-    );
-
-    target.toggle();
-    let expanded = line_texts_from_atom(&state);
-    assert!(
-        expanded.iter().any(|line| line.contains("Render footer")),
-        "再次点击 goal 行必须恢复任务列表: {expanded:?}"
-    );
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
 }
 
 #[test]
@@ -286,50 +211,22 @@ fn folded_items_do_not_consume_budget_or_hidden_count() {
         items,
     )]));
 
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
     let folded = line_texts_from_atom(&state);
-    assert_eq!(folded.len(), 3, "折叠态只保留 goal + task + counts");
+    assert_eq!(folded.len(), 2, "折叠态只保留 task + counts");
     assert!(!folded.iter().any(|line| line.contains("step")));
     assert!(
         !folded.iter().any(|line| line.contains("not shown")),
         "有意折叠的子项不计入 hidden: {folded:?}"
     );
-    assert_eq!(
-        folded[2],
-        "  1 goal · 1 task · 1 running · click rows to toggle"
-    );
+    assert_eq!(folded[1], "  1 task · 1 running · click rows to toggle");
 
     KANBAN_FOOTER_EXPANDED_TASKS.set(ids(&["task-1"]));
     let expanded = line_texts_from_atom(&state);
     assert_eq!(expanded.len(), 8 + 1 + 1, "8 内容行 + prompt + counts");
-    assert_eq!(expanded[8], "  … 14 items not shown");
-    assert_eq!(
-        expanded[9],
-        "  1 goal · 1 task · 1 running · click rows to toggle"
-    );
+    assert_eq!(expanded[8], "  … 13 items not shown");
+    assert_eq!(expanded[9], "  1 task · 1 running · click rows to toggle");
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-}
-
-#[test]
-fn goal_statuses_use_small_single_width_symbols() {
-    for (status, icon) in [
-        ("active", "●"),
-        ("done", "✓"),
-        ("paused", "◐"),
-        ("cancelled", "✗"),
-    ] {
-        let mut snapshot = snapshot(Vec::new());
-        snapshot.goals[0].status = status.into();
-        let lines = line_texts(&KanbanPanelState::Ready(snapshot));
-
-        assert!(lines[0].starts_with(icon), "{status}: {}", lines[0]);
-        assert!(
-            !lines[0].contains(status),
-            "已知目标状态不应输出文本后缀: {status}: {}",
-            lines[0]
-        );
-    }
 }
 
 #[test]
@@ -353,14 +250,14 @@ fn task_statuses_use_small_single_width_symbols() {
         let lines = line_texts(&state);
 
         assert!(
-            lines[1].starts_with(&format!("  {icon}")),
+            lines[0].starts_with(&format!("{icon} ")),
             "{status}: {}",
-            lines[1]
+            lines[0]
         );
         assert!(
-            !lines[1].contains(status),
+            !lines[0].contains(status),
             "已知任务状态不应输出文本后缀: {status}: {}",
-            lines[1]
+            lines[0]
         );
     }
 }
@@ -382,28 +279,27 @@ fn item_statuses_use_small_single_width_symbols() {
         let lines = line_texts(&state);
 
         assert!(
-            lines[2].starts_with(&format!("    {icon}")),
+            lines[1].starts_with(&format!("  {icon}")),
             "{status}: {}",
-            lines[2]
+            lines[1]
         );
         assert!(
-            !lines[2].contains(status),
+            !lines[1].contains(status),
             "已知子项状态不应输出文本后缀: {status}: {}",
-            lines[2]
+            lines[1]
         );
     }
 }
 
 #[test]
 fn unknown_statuses_use_single_width_neutral_icon_without_text() {
-    let mut snapshot = snapshot(vec![task_with_items(
+    let state = KanbanPanelState::Ready(snapshot(vec![task_with_items(
         "task-1",
         "Work",
         "mystery",
         vec![item("item-1", "check", "queued")],
-    )]);
-    snapshot.goals[0].status = "archived".into();
-    let lines = line_texts(&KanbanPanelState::Ready(snapshot));
+    )]));
+    let lines = line_texts(&state);
 
     assert!(lines[0].starts_with(UNKNOWN_ICON), "{}", lines[0]);
     assert!(
@@ -412,14 +308,9 @@ fn unknown_statuses_use_single_width_neutral_icon_without_text() {
         lines[1]
     );
     assert!(
-        lines[2].starts_with(&format!("    {UNKNOWN_ICON}")),
-        "{}",
-        lines[2]
-    );
-    assert!(
-        !lines[..3].iter().any(|line| line.contains("archived")
-            || line.contains("mystery")
-            || line.contains("queued")),
+        !lines
+            .iter()
+            .any(|line| line.contains("mystery") || line.contains("queued")),
         "未知状态不得附加任何文本回退: {lines:?}"
     );
 }
@@ -438,27 +329,6 @@ fn icon_cells_align_to_one_display_width() {
         ICON_COLUMNS,
         "未知图标必须补到统一宽度"
     );
-}
-
-#[test]
-fn goals_sort_by_status_stably() {
-    let state = KanbanPanelState::Ready(snapshot_with_goals(vec![
-        goal("g1", "done goal", "done", Vec::new()),
-        goal("g2", "active a", "active", Vec::new()),
-        goal("g3", "cancelled goal", "cancelled", Vec::new()),
-        goal("g4", "paused goal", "paused", Vec::new()),
-        goal("g5", "active b", "active", Vec::new()),
-        goal("g6", "unknown goal", "archived", Vec::new()),
-    ]));
-    let lines = line_texts(&state);
-
-    assert_eq!(lines.len(), 6 + 1, "6 goals + counts");
-    assert!(lines[0].ends_with("active a"));
-    assert!(lines[1].ends_with("active b"));
-    assert!(lines[2].ends_with("paused goal"));
-    assert!(lines[3].ends_with("unknown goal"));
-    assert!(lines[4].ends_with("done goal"));
-    assert!(lines[5].ends_with("cancelled goal"));
 }
 
 #[test]
@@ -510,14 +380,14 @@ fn rendered_tasks_are_sorted_before_the_budget() {
     ]));
     let lines = line_texts(&state);
 
-    assert_eq!(lines.len(), 8 + 1, "goal + 7 tasks + counts");
-    assert!(lines[1].ends_with("Running task"));
-    assert!(lines[2].ends_with("Verifying task"));
-    assert!(lines[3].ends_with("Blocked task"));
-    assert!(lines[4].ends_with("Ready task"));
-    assert!(lines[5].ends_with("Pending task"));
-    assert!(lines[6].ends_with("Failed task"));
-    assert!(lines[7].ends_with("Done task"));
+    assert_eq!(lines.len(), 7 + 1, "7 tasks + counts");
+    assert!(lines[0].ends_with("Running task"));
+    assert!(lines[1].ends_with("Verifying task"));
+    assert!(lines[2].ends_with("Blocked task"));
+    assert!(lines[3].ends_with("Ready task"));
+    assert!(lines[4].ends_with("Pending task"));
+    assert!(lines[5].ends_with("Failed task"));
+    assert!(lines[6].ends_with("Done task"));
 }
 
 #[test]
@@ -537,31 +407,13 @@ fn items_sort_by_status_stably() {
     )]));
     let lines = line_texts(&state);
 
-    assert_eq!(lines.len(), 8 + 1, "goal + task + 6 items + counts");
-    assert!(lines[2].ends_with("in progress a"));
-    assert!(lines[3].ends_with("in progress b"));
-    assert!(lines[4].ends_with("pending item"));
-    assert!(lines[5].ends_with("unknown item"));
-    assert!(lines[6].ends_with("done item"));
-    assert!(lines[7].ends_with("skipped item"));
-}
-
-#[test]
-fn goal_colors_use_theme_tokens() {
-    let semantic = semantic();
-    for (status, expected) in [
-        ("active", semantic.accent),
-        ("paused", semantic.status.warning),
-        ("done", semantic.text.dim),
-        ("cancelled", semantic.text.dim),
-        ("mystery", semantic.text.primary),
-    ] {
-        let mut snapshot = snapshot(Vec::new());
-        snapshot.goals[0].status = status.into();
-        let lines = render_lines_from_atom(&KanbanPanelState::Ready(snapshot));
-
-        assert_line_color(&lines[0], expected, status);
-    }
+    assert_eq!(lines.len(), 1 + 6 + 1, "task + 6 items + counts");
+    assert!(lines[1].ends_with("in progress a"));
+    assert!(lines[2].ends_with("in progress b"));
+    assert!(lines[3].ends_with("pending item"));
+    assert!(lines[4].ends_with("unknown item"));
+    assert!(lines[5].ends_with("done item"));
+    assert!(lines[6].ends_with("skipped item"));
 }
 
 #[test]
@@ -586,7 +438,7 @@ fn task_colors_use_theme_tokens() {
         )]));
         let lines = render_lines_from_atom(&state);
 
-        assert_line_color(&lines[1], expected, status);
+        assert_line_color(&lines[0], expected, status);
     }
 }
 
@@ -608,7 +460,7 @@ fn item_colors_use_theme_tokens() {
         )]));
         let lines = render_expanded(&state);
 
-        assert_line_color(&lines[2], expected, status);
+        assert_line_color(&lines[1], expected, status);
     }
 }
 
@@ -620,21 +472,15 @@ fn indentation_uses_two_space_steps_and_unicode_icon_width() {
     assert_eq!(
         lines[0].spans[0].content.width(),
         ICON_COLUMNS + 1,
-        "目标行 0 空格缩进"
+        "task 行 0 空格缩进"
     );
     assert_eq!(
         lines[1].spans[0].content.width(),
         2 + ICON_COLUMNS + 1,
-        "任务行 2 空格缩进"
+        "子项行 2 空格缩进"
     );
-    assert_eq!(
-        lines[2].spans[0].content.width(),
-        4 + ICON_COLUMNS + 1,
-        "子项行 4 空格缩进"
-    );
-    assert_eq!(lines[0].spans[1].content.as_ref(), "Ship board");
-    assert_eq!(lines[1].spans[1].content.as_ref(), "Render footer");
-    assert_eq!(lines[2].spans[1].content.as_ref(), "check");
+    assert_eq!(lines[0].spans[1].content.as_ref(), "Render footer");
+    assert_eq!(lines[1].spans[1].content.as_ref(), "check");
 }
 
 #[test]
@@ -648,7 +494,7 @@ fn terminal_tasks_hide_their_items() {
         )]));
         let lines = line_texts(&state);
 
-        assert_eq!(lines.len(), 3, "goal + terminal task + counts: {status}");
+        assert_eq!(lines.len(), 2, "terminal task + counts: {status}");
         assert!(
             !lines.iter().any(|line| line.contains("hidden child")),
             "终态任务 {status} 不应渲染子项: {lines:?}"
@@ -657,44 +503,10 @@ fn terminal_tasks_hide_their_items() {
             !lines.iter().any(|line| line.contains("not shown")),
             "终态任务子项不算截断: {lines:?}"
         );
-        let targets = render_kanban_summary_with(&state, &HashSet::new(), &HashSet::new()).targets;
-        assert!(
-            targets
-                .iter()
-                .all(|target| !matches!(target, Some(KanbanClickTarget::Task(_)))),
-            "终态任务 {status} 不得生成可点击子项热区"
-        );
-    }
-}
-
-#[test]
-fn terminal_goals_collapse_their_task_lists() {
-    use_english();
-    for status in ["done", "cancelled"] {
-        let state = KanbanPanelState::Ready(snapshot_with_goals(vec![goal(
-            "goal-1",
-            "Terminal goal",
-            status,
-            vec![
-                task_with_items("task-1", "Child task", "done", Vec::new()),
-                task_with_items("task-2", "Open child", "running", Vec::new()),
-            ],
-        )]));
-        let lines = line_texts(&state);
-
-        assert_eq!(lines.len(), 2, "终态 goal 只剩 goal 行 + 统计: {status}");
-        assert!(lines[0].ends_with("Terminal goal"));
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("Child task") || line.contains("Open child")),
-            "终态 goal {status} 不得展开任务: {lines:?}"
-        );
-        assert_eq!(lines[1], "  1 goal · 2 tasks · 1 running");
-        let targets = render_kanban_summary_with(&state, &HashSet::new(), &HashSet::new()).targets;
+        let targets = render_kanban_summary_with(&state, &HashSet::new()).targets;
         assert!(
             targets.iter().all(Option::is_none),
-            "终态 goal {status} 不得生成可点击热区"
+            "终态任务 {status} 不得生成可点击子项热区"
         );
     }
 }
@@ -727,10 +539,7 @@ fn terminal_tasks_beyond_budget_are_not_counted_as_hidden() {
         !lines.iter().any(|line| line.contains("not shown")),
         "终态任务收起不算 hidden: {lines:?}"
     );
-    assert_eq!(
-        lines[8],
-        "  1 goal · 11 tasks · 1 running · click rows to toggle"
-    );
+    assert_eq!(lines[8], "  11 tasks · 1 running · click rows to toggle");
 }
 
 #[test]
@@ -752,7 +561,7 @@ fn non_terminal_tasks_keep_their_items() {
         let lines = line_texts(&state);
 
         assert_eq!(
-            lines[2], "    ● visible child",
+            lines[1], "  ● visible child",
             "非终态任务 {status} 必须保留子项: {lines:?}"
         );
     }
@@ -788,35 +597,35 @@ fn completed_rows_do_not_use_strikethrough() {
 }
 
 #[test]
-fn nine_empty_goals_show_eight_and_prompt_one() {
+fn nine_open_tasks_show_eight_and_prompt_one() {
     use_english();
-    let goals: Vec<KanbanGoal> = (0..9)
+    let tasks: Vec<KanbanTask> = (0..9)
         .map(|index| {
-            goal(
-                &format!("goal-{index}"),
-                &format!("Goal {index}"),
-                "active",
+            task_with_items(
+                &format!("task-{index}"),
+                &format!("Task {index}"),
+                "pending",
                 Vec::new(),
             )
         })
         .collect();
-    let lines = line_texts(&KanbanPanelState::Ready(snapshot_with_goals(goals)));
+    let lines = line_texts(&KanbanPanelState::Ready(snapshot(tasks)));
 
-    assert_eq!(lines.len(), 8 + 1 + 1, "8 goals + prompt + counts");
+    assert_eq!(lines.len(), 8 + 1 + 1, "8 tasks + prompt + counts");
     for index in 0..8 {
         assert!(
-            lines[index].ends_with(&format!("Goal {index}")),
+            lines[index].ends_with(&format!("Task {index}")),
             "{}",
             lines[index]
         );
     }
-    assert!(!lines.iter().any(|line| line.contains("Goal 8")));
+    assert!(!lines.iter().any(|line| line.contains("Task 8")));
     assert_eq!(lines[8], "  … 1 item not shown");
-    assert_eq!(lines[9], "  9 goals · 0 tasks · 0 running");
+    assert_eq!(lines[9], "  9 tasks · 0 running");
 }
 
 #[test]
-fn one_task_with_twenty_items_shows_six_and_prompt_fourteen() {
+fn one_task_with_twenty_items_shows_seven_and_prompt_thirteen() {
     use_english();
     let items: Vec<KanbanItem> = (0..20)
         .map(|index| {
@@ -836,21 +645,17 @@ fn one_task_with_twenty_items_shows_six_and_prompt_fourteen() {
     let lines = line_texts(&state);
 
     assert_eq!(lines.len(), 8 + 1 + 1, "8 内容行 + prompt + counts");
-    assert!(lines[0].ends_with("Ship board"));
-    assert!(lines[1].ends_with("Long task"));
-    for index in 0..6 {
+    assert!(lines[0].ends_with("Long task"));
+    for index in 0..7 {
         assert!(
-            lines[2 + index].ends_with(&format!("step {index}")),
+            lines[1 + index].ends_with(&format!("step {index}")),
             "{}",
-            lines[2 + index]
+            lines[1 + index]
         );
     }
-    assert!(!lines.iter().any(|line| line.contains("step 6")));
-    assert_eq!(lines[8], "  … 14 items not shown");
-    assert_eq!(
-        lines[9],
-        "  1 goal · 1 task · 1 running · click rows to toggle"
-    );
+    assert!(!lines.iter().any(|line| line.contains("step 7")));
+    assert_eq!(lines[8], "  … 13 items not shown");
+    assert_eq!(lines[9], "  1 task · 1 running · click rows to toggle");
 }
 
 #[test]
@@ -889,13 +694,10 @@ fn partial_task_and_hidden_task_are_counted_without_double_counting() {
     assert_eq!(lines.len(), 8 + 1 + 1, "8 内容行 + prompt + counts");
     assert!(lines.iter().any(|line| line.ends_with("alpha 3")));
     assert!(lines.iter().any(|line| line.ends_with("beta 2")));
-    assert!(!lines.iter().any(|line| line.contains("beta 3")));
+    assert!(lines.iter().any(|line| line.ends_with("beta 3")));
     assert!(!lines.iter().any(|line| line.contains("Gamma")));
-    assert_eq!(lines[8], "  … 2 items not shown");
-    assert_eq!(
-        lines[9],
-        "  1 goal · 3 tasks · 3 running · click rows to toggle"
-    );
+    assert_eq!(lines[8], "  … 1 item not shown");
+    assert_eq!(lines[9], "  3 tasks · 3 running · click rows to toggle");
 }
 
 #[test]
@@ -910,13 +712,10 @@ fn terminal_task_items_do_not_consume_budget_or_prompt() {
         )]));
         let lines = line_texts(&state);
 
-        assert_eq!(lines.len(), 2 + 1, "goal + task + counts: {status}");
+        assert_eq!(lines.len(), 1 + 1, "task + counts: {status}");
         assert!(!lines.iter().any(|line| line.contains("step")));
         assert!(!lines.iter().any(|line| line.contains("not shown")));
-        assert_eq!(
-            lines[2],
-            "  1 goal · 1 task · 0 running · click rows to toggle"
-        );
+        assert_eq!(lines[1], "  1 task · 0 running");
     }
 }
 
@@ -936,20 +735,17 @@ fn many_tasks_are_capped_and_prompt_counts_hidden_tasks() {
     let state = KanbanPanelState::Ready(snapshot(tasks));
     let lines = line_texts(&state);
 
-    assert_eq!(lines.len(), 8 + 1 + 1, "goal + 7 tasks + prompt + counts");
-    for index in 0..7 {
+    assert_eq!(lines.len(), 8 + 1 + 1, "8 tasks + prompt + counts");
+    for index in 0..8 {
         assert!(
-            lines[1 + index].ends_with(&format!("Task {index}")),
+            lines[index].ends_with(&format!("Task {index}")),
             "{}",
-            lines[1 + index]
+            lines[index]
         );
     }
-    assert!(!lines.iter().any(|line| line.contains("Task 7")));
-    assert_eq!(lines[8], "  … 5 items not shown");
-    assert_eq!(
-        lines[9],
-        "  1 goal · 12 tasks · 0 running · click rows to toggle"
-    );
+    assert!(!lines.iter().any(|line| line.contains("Task 8")));
+    assert_eq!(lines[8], "  … 4 items not shown");
+    assert_eq!(lines[9], "  12 tasks · 0 running");
 }
 
 #[test]
@@ -973,23 +769,21 @@ fn locale_pluralization_for_prompt_and_counts() {
         crate::i18n::tr_args(
             "footer-kanban-counts",
             &[
-                ("goals".to_string(), FluentValue::from(1)),
                 ("tasks".to_string(), FluentValue::from(1)),
                 ("running".to_string(), FluentValue::from(1)),
             ]
         ),
-        "1 goal · 1 task · 1 running"
+        "1 task · 1 running"
     );
     assert_eq!(
         crate::i18n::tr_args(
             "footer-kanban-counts",
             &[
-                ("goals".to_string(), FluentValue::from(2)),
                 ("tasks".to_string(), FluentValue::from(3)),
                 ("running".to_string(), FluentValue::from(1)),
             ]
         ),
-        "2 goals · 3 tasks · 1 running"
+        "3 tasks · 1 running"
     );
     assert_eq!(
         crate::i18n::tr("footer-kanban-click-hint"),
@@ -1005,6 +799,16 @@ fn locale_pluralization_for_prompt_and_counts() {
         "… 还有 1 项未显示"
     );
     assert_eq!(
+        crate::i18n::tr_args(
+            "footer-kanban-counts",
+            &[
+                ("tasks".to_string(), FluentValue::from(1)),
+                ("running".to_string(), FluentValue::from(1)),
+            ]
+        ),
+        "1 个任务 · 1 个进行中"
+    );
+    assert_eq!(
         crate::i18n::tr("footer-kanban-click-hint"),
         "点击行展开/收起"
     );
@@ -1013,19 +817,20 @@ fn locale_pluralization_for_prompt_and_counts() {
 
 #[test]
 fn empty_board_has_explicit_empty_state() {
+    use_english();
     let state = KanbanPanelState::Ready(KanbanSnapshot {
         revision: 0,
-        goals: Vec::new(),
+        tasks: Vec::new(),
     });
     let text = text_of(&state);
 
     assert!(
-        text.contains("No goals") || text.contains("没有目标"),
+        text.contains("No tasks") || text.contains("没有任务"),
         "空看板必须给出明确空态: {text}"
     );
     assert!(
         text.contains("Kanban") || text.contains("coordinator"),
-        "空态应提示在 coordinator 模式下创建目标: {text}"
+        "空态应提示在 coordinator 模式下创建任务: {text}"
     );
 }
 
@@ -1033,7 +838,7 @@ fn empty_board_has_explicit_empty_state() {
 fn error_state_renders_message() {
     let state = KanbanPanelState::Error {
         message: "parse failed".into(),
-        path: Some("/w/.peri/kanban/goal-1.md:3".into()),
+        path: Some("/w/.peri/kanban/task-1.md:3".into()),
     };
     let text = text_of(&state);
 
@@ -1048,7 +853,6 @@ fn error_state_renders_message() {
 #[serial]
 fn kanban_click_targets_are_absolute_to_footer_lines() {
     use_english();
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
     let state = KanbanPanelState::Ready(snapshot(vec![task("task-1", "Render footer", "running")]));
     let mut footer_lines = vec![Line::from("spinner")];
@@ -1056,13 +860,12 @@ fn kanban_click_targets_are_absolute_to_footer_lines() {
 
     assert_eq!(
         targets[0].line_index, 2,
-        "已有 footer 行 + 看板空行之后才是 goal 行"
+        "已有 footer 行 + 看板空行之后才是 task 行"
     );
-    assert_eq!(targets[1].line_index, 3, "task 行紧随 goal 行");
     assert_eq!(
         super::super::footer::push_kanban_lines(&mut Vec::new(), &state)[0].line_index,
         1,
-        "无前置行时 goal 行位于看板空行之后"
+        "无前置行时 task 行位于看板空行之后"
     );
 }
 
@@ -1110,24 +913,18 @@ fn stale_footer_hits_are_ignored_after_footer_disappears() {
 #[serial]
 fn footer_only_viewport_hits_share_render_scroll_offset() {
     use_english();
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-    let goals: Vec<KanbanGoal> = (0..9)
+    let tasks: Vec<KanbanTask> = (0..9)
         .map(|index| {
-            goal(
-                &format!("goal-{index}"),
-                &format!("Goal {index}"),
-                "active",
-                vec![task_with_items(
-                    &format!("task-{index}"),
-                    "Task",
-                    "running",
-                    Vec::new(),
-                )],
+            task_with_items(
+                &format!("task-{index}"),
+                &format!("Task {index}"),
+                "running",
+                vec![item("item-1", "check", "pending")],
             )
         })
         .collect();
-    let state = KanbanPanelState::Ready(snapshot_with_goals(goals));
+    let state = KanbanPanelState::Ready(snapshot(tasks));
     let mut footer_lines = Vec::new();
     let targets = super::super::footer::push_kanban_lines(&mut footer_lines, &state);
     let width = 39;
@@ -1163,17 +960,17 @@ fn footer_only_viewport_hits_share_render_scroll_offset() {
     assert_eq!(
         super::super::hits::kanban_footer_hit_at(&hits, 5, 9),
         None,
-        "被视口上缘裁掉的 goal 不产生热区"
+        "被视口上缘裁掉的 task 不产生热区"
     );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 5, 11),
-        Some(KanbanClickTarget::Goal("goal-1".into())),
-        "热区必须与渲染 offset=2 对齐"
+    assert!(
+        hits.iter()
+            .any(|hit| matches!(&hit.target, KanbanClickTarget::Task(_))),
+        "视口内的 task 必须产生热区: {hits:?}"
     );
     assert_eq!(
         super::super::hits::kanban_footer_hit_at(&hits, 5, 15),
         None,
-        "视口下缘之外的 goal 不产生热区"
+        "视口下缘之外的 task 不产生热区"
     );
 }
 
@@ -1195,9 +992,8 @@ fn disabled_and_loading_states_are_distinct() {
 
 #[test]
 #[serial]
-fn footer_click_hits_goal_and_task_rows_and_rejects_blank_or_outside() {
+fn footer_click_hits_task_rows_and_rejects_blank_or_outside() {
     use_english();
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
     let state = KanbanPanelState::Ready(snapshot(vec![task("task-1", "Render footer", "running")]));
     let mut footer_lines = Vec::new();
@@ -1218,13 +1014,9 @@ fn footer_click_hits_goal_and_task_rows_and_rejects_blank_or_outside() {
         },
     );
 
-    assert_eq!(hits.len(), 2, "goal 行与 task 行各一个热区");
+    assert_eq!(hits.len(), 1, "只有 task 行一个热区");
     assert_eq!(
         super::super::hits::kanban_footer_hit_at(&hits, 15, 8),
-        Some(KanbanClickTarget::Goal("goal-1".into()))
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 15, 9),
         Some(KanbanClickTarget::Task("task-1".into()))
     );
     assert_eq!(
@@ -1233,7 +1025,7 @@ fn footer_click_hits_goal_and_task_rows_and_rejects_blank_or_outside() {
         "看板上方空行不可点击"
     );
     assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 15, 10),
+        super::super::hits::kanban_footer_hit_at(&hits, 15, 9),
         None,
         "统计行不可点击"
     );
@@ -1263,7 +1055,7 @@ fn footer_click_hits_goal_and_task_rows_and_rejects_blank_or_outside() {
     );
     assert_eq!(
         super::super::hits::kanban_footer_hit_at(&scrolled, 15, 5),
-        Some(KanbanClickTarget::Goal("goal-1".into())),
+        Some(KanbanClickTarget::Task("task-1".into())),
         "滚动后热区必须随屏幕行移动"
     );
 
@@ -1287,7 +1079,6 @@ fn footer_click_hits_goal_and_task_rows_and_rejects_blank_or_outside() {
 #[serial]
 fn footer_click_hit_covers_all_wrapped_rows_of_a_task() {
     use_english();
-    KANBAN_FOOTER_COLLAPSED_GOALS.set(HashSet::new());
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
     let state = KanbanPanelState::Ready(snapshot(vec![task_with_items(
         "task-1",
@@ -1299,7 +1090,7 @@ fn footer_click_hit_covers_all_wrapped_rows_of_a_task() {
     let targets = super::super::footer::push_kanban_lines(&mut footer_lines, &state);
     let width = 14;
     let (_, footer_map) = super::super::selection::build_wrap_map(&footer_lines, width);
-    let task_visual_rows = footer_map[2].visual_end - footer_map[2].visual_start;
+    let task_visual_rows = footer_map[1].visual_end - footer_map[1].visual_start;
     assert!(task_visual_rows > 1, "测试前提：task 行必须折行");
 
     let hits = super::super::hits::compute_kanban_footer_hits(

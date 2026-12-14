@@ -502,13 +502,6 @@ pub static COORDINATOR_ACTIVE: AtomStatic<bool> = AtomStatic::new(|| false);
 /// 2s 快照不应触发消息区重渲染。
 pub static KANBAN_FOOTER_REVISION: AtomStatic<u64> = AtomStatic::new(|| 0);
 
-/// 被用户折叠任务列表的 goal id 集合；空集表示任务列表默认展开。
-///
-/// footer 是摘要，goal 行点击后只保留目标标题，避免长任务列表挤占预算。
-/// 会话内记忆，会话边界清空；不持久化，也不进入看板数据。
-pub static KANBAN_FOOTER_COLLAPSED_GOALS: AtomStatic<HashSet<String>> =
-    AtomStatic::new(HashSet::new);
-
 /// 被用户展开验收子项的 task id 集合；空集表示子项默认折叠。
 ///
 /// 验收项常长于任务标题，默认折叠；点击 task 行后展开。会话内记忆，

@@ -1,25 +1,26 @@
-# Coordinator 模式与 Kanban 三层任务模型
+# Coordinator 模式与 Kanban 双层任务模型
 
 > 状态：已批准目标设计；状态栏 Coordinator 标签已实现。适用于工作区级任务协调；覆盖工具面例外（ToolSearch / Monitor / Workflow / Goal），不覆盖跨工作区聚合与在途执行恢复。
 
-Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`ToolSearch` / `ToolInvoke` 作为受限入口保留，只暴露能力开启的 Monitor、Workflow 与会话 `goal`。`Kanban` 是工作区唯一的 goal → task → item 持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，各级 Agent 共享工作区看板；Workflow 可编排多阶段 Agent 工作，但不能替代独立验收。
+Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`ToolSearch` / `ToolInvoke` 作为受限入口保留，只暴露能力开启的 Monitor、Workflow 与会话 `goal`。`Kanban` 是工作区唯一的 task → item 两层持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，各级 Agent 共享工作区看板；Workflow 可编排多阶段 Agent 工作，但不能替代独立验收。
 
 ## 1. 目标与边界
 
 **目标**
 
-1. 让 coordinator 用一个持久、可审计的三级任务板管理工作区级目标。
+1. 让 coordinator 用一个持久、可审计的两层任务板管理工作区级任务。
 2. 用用户控制的模式切换把 coordinator 的工具面收缩到 direct 核心工具与受限 deferred 入口。
 3. 把任务构建、标注、分派、验收串成一条可重放的流程。
 4. 让 TUI 能看到工作区看板，而不是 turn 级的扁平 todo。
 
 **非目标**
 
-1. 不做跨工作区聚合、跨 goal 依赖、分布式锁或自动合并。
+1. 不做跨工作区聚合、分布式锁、自动合并或无组级汇总/暂停/原子取消。
 2. 不恢复在途 turn、不重建后台任务、不把看板变成执行 journal。
 3. Workflow 不是所有工作的默认执行器；流程化、有依赖、构成单一交付物的工作应交给 Workflow 编排，结果仍需独立 verifier 与看板记录。
-4. kanban goal 与会话 Goal 不自动同步；`goal` 只表达续跑/阻塞意图，不参与看板调度。
+4. 看板 task 与会话 Goal 不自动同步；`goal` 只表达续跑/阻塞意图，不参与看板调度。
 5. 不自动迁移已有的 TodoWrite 列表。
+6. 不读取、不迁移、不删除旧 `goal-*.md` 文件；旧文件静默不可见。
 
 ## 2. 责任与执行路径
 
@@ -30,25 +31,25 @@ Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUse
 | `ToolSearch` / `ToolInvoke` | 在 Coordinator 下按同一 allowlist 发现与代理调用允许的 deferred 工具 | 不扩大白名单；不绕过审批 |
 | Monitor（v5 能力 `monitor`） | 启动、读取、停止、枚举会话内受监控命令；输出作为观察证据 | 不执行实现工作；输出不是验收结论 |
 | Workflow（v5 能力 `workflow`） | 启动与查询后台 Agent 编排；`WorkflowKill` 终止运行 | 不替代 executor / verifier；不是看板状态权威 |
-| `goal`（GoalMiddleware） | 记录当前会话的续跑/阻塞意图 | 不与 kanban goal 同步、不写看板 |
-| `mcp-packages/kanban`（v5 能力 `kanban`） | 解析、校验、读写 goal/task/item；生成 id；提供 `Kanban` 工具与 `kanban://` 只读资源 | 不分派、不验收；不负责会话能力开关 |
+| `goal`（GoalMiddleware） | 记录当前会话的续跑/阻塞意图 | 不与看板 task 同步、不写看板 |
+| `mcp-packages/kanban`（v5 能力 `kanban`） | 解析、校验、读写 task/item；生成 id；提供 `Kanban` 工具与 `kanban://` 只读资源 | 不分派、不验收；不负责会话能力开关 |
 | Agent 工具 | 启动或联系子会话、传递普通消息并返回回执 | 不解析卡号和路径、不读写看板或任务材料 |
 | Lead | 拆分整项交付、管理 worker、整合证据 | 不代替独立验收 |
 | Worker | 执行分工、更新进度并向 lead 汇报 | 不向下派单 |
 | Executor | 执行 task，回传改动、命令与证据 | 不自判完成 |
 | Verifier | 按验收项独立核对，回传 PASS/FAIL | 不改实现代码 |
 | ACP Host | `kanban/snapshot` 的薄适配器：flag/admission 门控后读一次会话 MCP 资源并解包 envelope | 不读 store、不解释任务语义 |
-| TUI 面板 | 只读展示三层看板与状态 | 不写看板、不触发分派 |
-| 会话 Goal | 当前会话的续跑/阻塞意图 | 不与 kanban goal 自动同步 |
+| TUI 面板 | 只读展示两层任务板与状态 | 不写看板、不触发分派 |
+| 会话 Goal | 当前会话的续跑/阻塞意图 | 不与看板 task 自动同步 |
 
-### 2.1 同目录共享与三层委派
+### 2.1 同目录共享与委派
 
 ```mermaid
 flowchart TD
   C[Coordinator] -->|整项委托| L[Lead]
   C -->|单项执行| E[Executor]
   C -->|独立验收| V[Verifier]
-  L -->|验收项或独立卡片| W[Worker]
+  L -->|验收项或独立任务| W[Worker]
   W -->|证据路径与短结果| L
   L -->|汇总| C
 ```
@@ -58,22 +59,22 @@ flowchart TD
 | 操作 | 入口 | 责任 |
 |---|---|---|
 | 创建或联系子会话 | `Agent` | 按原有工具约定传递普通消息和线程回执 |
-| 记录与查询任务 | `Kanban` | 管理目标、任务、验收项、状态和执行回执 |
+| 记录与查询任务 | `Kanban` | 管理任务、验收项、状态和执行回执 |
 | 查阅与交付材料 | `Read`、`Write` 等工作区工具 | 按需读取或写入文件 |
 
-同一工作区的会话、各级 Agent 和 Workflow 读写同一块看板。所有目标、任务和验收项都可见。`owner_session`、`assignee` 和父子关系只用于追踪。选择单卡视图可以减少接收方的上下文占用，不改变可见范围。
+同一工作区的会话、各级 Agent 和 Workflow 读写同一块看板。所有任务和验收项都可见。`owner_session`、`assignee` 和父子关系只用于追踪。完整详情视图可以减少接收方的上下文占用，不改变可见范围。
 
-文件路径、卡片编号和验收项编号在消息里只是文字。发送方自行选择怎样表达，接收方按任务需要查询。没有专用消息格式，也没有隐式读取、内容注入、状态校验或状态同步。Coordinator 仅提供工作指引和可用工具范围，不替换 `Agent` 的描述、参数或实现。没有看板或文件时，一条普通消息也能启动三层委派。
+文件路径、卡片编号和验收项编号在消息里只是文字。发送方自行选择怎样表达，接收方按任务需要查询。没有专用消息格式，也没有隐式读取、内容注入、状态校验或状态同步。Coordinator 仅提供工作指引和可用工具范围，不替换 `Agent` 的描述、参数或实现。没有看板或文件时，一条普通消息也能启动委派。
 
 **交接示例**
 
-1. Coordinator 用 `Kanban` 记录目标、任务、验收项和已有材料的位置，核对依赖与状态，选择已就绪的任务。大型交付物用现有的 `subagent_type` 选择 `lead`。示例中的省略号用真实 ID 代替。
+1. Coordinator 用 `Kanban` 记录任务、验收项和已有材料的位置，核对依赖与状态，选择已就绪的任务。大型交付物用现有的 `subagent_type` 选择 `lead`。示例中的省略号用真实 ID 代替。
 
 ```json
-{"subagent_type":"lead","prompt":"负责 goal-… 的 task-…，按卡片要求交付并附检查记录。"}
+{"subagent_type":"lead","prompt":"负责 task-…，按卡片要求交付并附检查记录。"}
 ```
 
-2. Lead 主动调用 `Kanban`，用 `action=get_goal`、`view=task` 和对应的 `goal_id`、`task_id` 获取最新内容。接收方也可以直接使用 `Read` 查阅约定文件。涉及不同工作目录时，发送方应附上明确的绝对路径。
+2. Lead 主动调用 `Kanban`，用 `action=get_task`、`view=full` 和对应的 `task_id` 获取最新内容。接收方也可以直接使用 `Read` 查阅约定文件。涉及不同工作目录时，发送方应附上明确的绝对路径。
 3. Lead 为可并行的部分划分工作范围。可以共享父卡下的验收项，也可在看板上新建独立任务。下面的分工只用文件引用。
 
 ```json
@@ -82,7 +83,7 @@ flowchart TD
 
 4. Worker 查阅所需材料并用短消息交回结论、路径和阻塞项。Lead 负责合并与检查，结果通过直属父会话的消息队列逐层返回。发起人用 `Kanban` 登记执行回执和验证结论。Coordinator 另开 `verification` 线程独立验收整体交付物。遇到缺卡、无效路径或过期状态，由接收方报告问题，双方核对后再继续。
 
-**三层委派边界**
+**委派边界**
 
 - 顶层新建本地 `lead` 时，会话装配为其绑定一层 `Agent`。同名定义沿用项目、内置、插件的既有查找顺序，定义必须允许 `Agent`。远端 `mcp__…` 定义、普通子代理、fork 和 worker 不获得向下委派能力。子链不能再新建 lead。
 - 中间层可以用原有 `resume_thread_id` 联系和恢复直属 worker。冷恢复不根据标题或消息重新授予下派能力。取消中间层会传递给其 worker。
@@ -106,20 +107,10 @@ flowchart TD
 | 层 | 含义 | 生命周期 |
 | --- | --- | --- |
 | Workspace | 看板归属的根；一个工作区一个 kanban 目录 | 长期 |
-| Goal | 工作区级调度目标；一个文件 | 持久，直到取消 |
-| Task | 可独立分派、独立验收的工作单元 | 持久 |
+| Task | 可独立分派、独立验收的工作单元；一个文件 | 持久 |
 | Item | task 内的验收检查项；不是分派单元 | 持久 |
 | Coordinator 模式 | 当前会话是否收窄到 direct 核心工具与受限 deferred | 会话内、内存、重启重置 |
 | 会话 Goal | 现有 Goal 工具的当前执行意图 | 会话内、内存 |
-
-**Goal 状态**
-
-| 状态 | 允许迁移 |
-| --- | --- |
-| `active` | `paused`、`done`、`cancelled` |
-| `paused` | `active`、`cancelled` |
-| `done` | 终态 |
-| `cancelled` | 终态 |
 
 **Task 状态**
 
@@ -145,57 +136,54 @@ flowchart TD
 
 **强制校验**
 
-1. `pending → ready`：goal 必须 `active`；所有 `depends_on` task 必须 `done`；至少一个验收 item；无依赖环。
+1. `pending → ready`：所有 `depends_on` task 必须 `done`；至少一个验收 item；无依赖环。
 2. `ready → running`：必须带 `executor_task_id` 与 `child_thread_id`；`attempts` 自动加一。
 3. `running → verifying`：必须带 `verifier_task_id`。
 4. `verifying → done`：所有 item 为 `done` 或 `skipped`，且至少一个 `done`。
 5. `blocked`、`failed`、`cancelled`：必须带 `reason`。
-6. goal `paused` 时禁止下属 task 进入 `ready` 或 `running`。
-7. goal `done` 前：至少一个 task，全部为 `done` 或 `cancelled`，无 `failed`/`blocked`/`running`/`verifying`/`pending`/`ready`。
-8. goal `cancelled` 前：不得有 `running`/`verifying` task；其余未终态 task 在同一写入中置为 `cancelled`。
-9. 不允许删除 goal/task/item；用 `cancelled` 保留审计记录。
-10. task 为 `done`/`cancelled` 时禁止再更新其 item。
-11. 依赖只允许在 `pending`/`ready`/`blocked` task 上修改；进入 `running`/`verifying`/终态后冻结。修改 `ready` task 的依赖后必须重新校验，不满足则显式改为 `pending`。
-12. `reason` 只在 `blocked`/`failed`/`cancelled` 保留；恢复推进时清空。`result` 保留最近一次执行或验证摘要。
+6. 没有组级完成：`done` 不要求其他 task terminal；调用方只能对 `query` 结果自行汇总，不能写回看板。
+7. 没有级联取消：取消一个 task 不触碰其他 task，同样需要带 `reason`。
+8. 不允许删除 task/item；用 `cancelled` 保留审计记录。
+9. task 为 `done`/`cancelled` 时禁止再更新其 item。
+10. 依赖只允许在 `pending`/`ready`/`blocked`/`failed` task 上修改；进入 `running`/`verifying`/终态后冻结。`failed` 任务可在返回 `ready` 前替换被取消的依赖。修改 `ready` task 的依赖后必须重新校验，不满足则显式改为 `pending`。
+11. `reason` 只在 `blocked`/`failed`/`cancelled` 保留；恢复推进时清空。`result` 保留最近一次执行或验证摘要。
+12. item id 只在同一 task 内唯一；不同 task 可以使用相同 item id。
 
-task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先级和 active goal 选择表达。
+依赖是整块 workspace board 的全局任务图：任意 task 可依赖任意 task，悬空依赖与环检测覆盖全板。依赖 `cancelled` task 永远不会满足 `done`，依赖方只能修改依赖或取消；`failed` 任务可先修改 `depends_on` 再转 `ready`。
 
 ## 4. 文件契约
 
 **位置**
 
-`<workspace>/.peri/kanban/<goal-id>.md`
+`<workspace>/.peri/kanban/task-<id>.md`
 
 1. 工作区根由宿主从会话解析，工具不接受路径参数。
 2. 本仓库 `.gitignore` 忽略 `.peri/*`；其他工作区需自行配置忽略规则，Peri 不修改用户 `.gitignore`。看板是本地工作区状态，默认不应提交。
 3. 同一工作区的所有会话共享该目录；不同工作区互不可见；目录不存在视为空看板。
-4. goal id 由工具生成：`goal-<uuid-v7>`；task/item 同理。输入 id 必须匹配固定前缀与 UUID 形状，拒绝路径分隔符。
+4. 只把扩展名为 `.md` 且文件名以 `task-` 开头的条目视为看板文件；旧 `goal-*.md` 与任意其他 `.md` 直接跳过、不打开、不迁移、不删除。
+5. task id 由工具生成：`task-<uuid-v7>`；item id 同理。输入 id 必须匹配固定前缀与 UUID 形状，拒绝路径分隔符；`goal-…` 在访问文件前返回 `invalid_argument`。文件名与 task id 不一致返回 `parse_error`。
+6. 一个坏 task 文件同时阻断所有读取与写入，只能手动修复；不提供跳过坏文件或修复入口。
 
 **格式**
 
 ```md
-# Goal: 交付 coordinator 模式
-
-- version: 1
-- id: goal-0193...
-- status: active
-- priority: P1
-- created: 2026-12-10T02:30:00Z
-- updated: 2026-12-10T02:35:00Z
-- owner_session: 01a25...
-- description: 把看板和分派流程落地
-
-## Task: 实现 Kanban 存储
+# Task: 实现 Kanban 存储
 
 - id: task-0193...
 - status: running
 - priority: P1
+- created: 2026-12-10T02:30:00Z
+- updated: 2026-12-10T02:35:00Z
+- owner_session: 01a25...
 - assignee: coder
-- depends_on:
+- depends_on: task-0192..., task-0194...
 - attempts: 1
 - executor_task_id: bg-01a2...
 - child_thread_id: 01a2...
-- result:
+- verifier_task_id: bg-verify
+- result: docs/evidence/build.log
+- reason:
+- description: 实现原子写入
 
 ### Acceptance
 
@@ -209,22 +197,22 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 **语法规则**
 
-1. 第一行必须是 `# Goal: <title>`。
-2. goal 元数据只允许：`version`、`id`、`status`、`priority`、`created`、`updated`、`owner_session`、`description`。
-3. task 元数据只允许：`id`、`status`、`priority`、`assignee`、`depends_on`、`attempts`、`executor_task_id`、`child_thread_id`、`verifier_task_id`、`result`、`reason`、`description`。
-4. `### Acceptance` 下只允许 checkbox item；`[ ]` pending、`[~]` in_progress、`[x]` done、`[-]` skipped。
-5. `### Notes` 为自由文本，遇到下一个 `##` 结束；不允许在其中写 H2。由 `add_task`/`update_task` 的 `notes` 字段写入，空值省略该节。
-6. `depends_on` 为逗号分隔的 task id；空值表示无依赖。
-7. `result`/`reason` 是单行摘要；写入时把换行规范为空格。详细证据放工作区文件，结果中给出路径。
-8. `version` 必须为 `1`；未知字段、未知 H3、重复 id、悬空依赖、依赖环都返回带文件与行号的错误。
+1. 第一行必须是 `# Task: <title>`；空标题拒绝。
+2. 元数据只允许：`id`、`status`、`priority`、`created`、`updated`、`owner_session`、`assignee`、`depends_on`、`attempts`、`executor_task_id`、`child_thread_id`、`verifier_task_id`、`result`、`reason`、`description`。
+3. `id`、`status`、`created`、`updated` 必填；其余可选。`priority` 默认 `P2`，`attempts` 默认 0。
+4. `depends_on` 为逗号分隔的 task id；空值表示无依赖；引用同板任意 task。
+5. `### Acceptance` 下只允许 checkbox item；`[ ]` pending、`[~]` in_progress、`[x]` done、`[-]` skipped。
+6. `### Notes` 为自由文本，直到文件末尾；不得出现 H2/H2-like 标题。由 `create_task`/`update_task` 的 `notes` 字段写入，空值省略该节。
+7. `result`/`reason`/`description` 是单行摘要；写入时把换行规范为空格。详细证据放工作区文件，结果中给出路径。
+8. 不写 `version` 字段；不允许出现任何 H2。未知字段、未知 H3、重复字段、重复 item id（同一 task 内）、非法 id、自依赖与重复依赖返回带 `path:line` 的 `parse_error` / `dependency_cycle`；悬空依赖与依赖环是整板语义错误，消息携带 task id 与依赖 id，不承诺行号。
 9. 写入采用临时文件 + 原子替换；失败时保留原文件。读取时不做自动修复。
 10. `priority` 允许 `P0`–`P3`，默认 `P2`；时间使用 RFC3339 UTC。
 
 **并发**
 
-1. 同一工作区的六个写动作在加载目标前取得进程内互斥锁与 `.peri/kanban/.write.lock` 本地排他锁，持有至原子替换完成。锁文件常驻，关闭句柄释放锁。只读不建目录。
+1. 四个写动作（`create_task`、`add_item`、`update_task`、`update_item`）在加载看板前取得进程内互斥锁与 `.peri/kanban/.write.lock` 本地排他锁，持有至原子替换完成。锁文件常驻，关闭句柄释放锁。只读不建目录。
 2. 两层锁共用 2 秒等待预算，等待时每 10 ms 检查取消。锁失败或超时返回 `io_error`。不同进程须共同遵守文件锁。串行化只覆盖单次读改写，跨调用重复派单和同字段业务冲突仍需调用方协调。
-3. 每次写入前重新读取文件，响应带 `updated`，供 agent 判断是否看过旧版本。同次执行或验证的线程回执允许原值重放，冲突的回执返回 `invalid_transition`，不得覆盖先前绑定。新尝试进入 running 或 verifying 时再绑定对应回执。
+3. 每次写入前重新读取整板，成功写入更新该 task 的 `updated`，响应带 `updated`，供 agent 判断是否看过旧版本。同次执行或验证的线程回执允许原值重放，冲突的回执返回 `invalid_transition`，不得覆盖先前绑定。新尝试进入 running 或 verifying 时再绑定对应回执。
 
 ## 5. Kanban 工具
 
@@ -234,32 +222,32 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 | action | 必填 | 可选 | 结果 |
 | --- | --- | --- | --- |
-| `create_goal` | `title` | `description`、`priority` | 新 goal 与文件 |
-| `add_task` | `goal_id`、`title` | `description`、`priority`、`assignee`、`depends_on`、`acceptance[]`、`notes` | 新 task，可为每个验收项建 item |
-| `add_item` | `goal_id`、`task_id`、`text` | `status` | 新 item |
-| `update_goal` | `goal_id` | `status`、`title`、`description`、`priority`、`reason` | 更新后的 goal |
-| `update_task` | `goal_id`、`task_id` | `status`、`title`、`description`、`priority`、`assignee`、`depends_on`、`notes`、`result`、`reason`、`executor_task_id`、`child_thread_id`、`verifier_task_id` | 更新后的 task |
-| `update_item` | `goal_id`、`task_id`、`item_id` | `status`、`text` | 更新后的 item |
-| `get_goal` | `goal_id` | `view`（`summary`/`full`/`task`）、`task_id` | goal 树或单 task |
-| `list_goals` | 无 | `status` | goal 摘要 |
-| `query` | 无 | `goal_id`、`status`、`assignee`、`ready_only` | 跨 goal 的 task 列表 |
+| `create_task` | `title` | `description`、`priority`、`assignee`、`depends_on`、`acceptance[]`、`notes` | 新 task、`ready_candidates`、文件路径 |
+| `add_item` | `task_id`、`text` | `status` | 新 item、更新后的 task |
+| `update_task` | `task_id` | `status`、`title`、`description`、`priority`、`assignee`、`depends_on`、`notes`、`result`、`reason`、`executor_task_id`、`child_thread_id`、`verifier_task_id` | 更新后的 task、`ready_candidates`、`auto_pending`、文件路径 |
+| `update_item` | `task_id`、`item_id` | `status`、`text` | 更新后的 item、task |
+| `get_task` | `task_id` | `view`（`summary`/`full`） | task 摘要或完整详情 |
+| `query` | 无 | `status`、`assignee`、`ready_only` | task 列表、`ready_candidates`、`total` |
+
+删除旧 action：`create_goal`、`add_task`、`update_goal`、`get_goal`、`list_goals`；删除 `goal_id` 属性，旧调用返回 `invalid arguments`，不静默忽略。工具 schema 通过条件 `required` 对齐上表每个 action 的必填字段。
 
 **响应约定**
 
-1. 默认返回紧凑摘要；`get_goal(view=full)` 才返回全部 item，控制上下文增长。
-2. `get_goal`/`query` 返回 `ready_candidates`、`blocked_by`、`stale_dispatch` 等派生字段，不自动改状态。
-3. `update_task` 成功后返回 `ready_candidates`，由 coordinator 显式把后续 task 置为 `ready`；不做隐式自动推进。
-4. 错误使用结构化 tool error：`not_found`、`parse_error`、`invalid_transition`、`missing_acceptance`、`dependency_unmet`、`dependency_cycle`、`io_error`。不吞错、不静默覆盖。
-5. `create_goal` 默认 `active`；`add_task` 默认 `pending`、`priority=P2`；`add_item` 默认 `pending`。
+1. 默认返回紧凑摘要；`get_task(view=full)` 才返回 `description`、`notes` 与全部 item，控制上下文增长。
+2. `get_task`/`query` 返回 `blocked_by`、`stale_dispatch`、`unverified_dispatch` 等派生字段，不自动改状态；`query` 的 `ready_candidates` 不受过滤条件影响。
+3. `update_task` 成功后返回 `ready_candidates` 与 `auto_pending`，由 coordinator 显式把后续 task 置为 `ready`；不做隐式自动推进。
+4. 错误使用结构化 tool error：`not_found`、`parse_error`、`invalid_transition`、`missing_acceptance`、`dependency_unmet`、`dependency_cycle`、`io_error`、`invalid_argument`。不吞错、不静默覆盖。
+5. `create_task` 默认 `pending`、`priority=P2`，`owner_session` 由会话身份注入；`add_item` 默认 `pending`。
 
 **工具描述要点**
 
-1. 看板在工作区持久化，所有层级共享读写。
+1. 看板是 task → item 两层，在工作区持久化，所有层级共享读写。
 2. task 必须带验收 item 才能 ready；协调者用 task_id 跟踪分派。
 3. 执行与验证必须分开；验证通过前不得 done。
 4. 结果只写摘要，不把完整子 Agent 报告抄进看板。
 5. 不把密钥、凭据或敏感内容写进看板。
-6. goal/task 标题不超过 40 个字符，验收项文本不超过 60 个字符；超限返回 `invalid_argument`，消息包含上限、当前长度与精简提示，不做截断或自动改写。
+6. task 标题不超过 40 个字符，验收项文本不超过 60 个字符；超限返回 `invalid_argument`，消息包含上限、当前长度与精简提示，不做截断或自动改写。
+7. 依赖可跨整个 board，并在 `pending`/`ready`/`blocked`/`failed` 可修改；`failed` 可替换被取消的依赖后再转 `ready`。
 
 ## 6. Coordinator 模式
 
@@ -269,7 +257,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 2. 模式不是命令，不进入模型；模型没有切换工具。
 3. 模式是会话内状态，不持久化；根会话或可见 fork 冷恢复按会话冻结的 flag 重新激活。隐藏子线程冷恢复只保留看板和执行工具，不恢复协调或委派能力。同一宿主内的 warm `session/resume`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
 4. 会话发布后立即生效；宿主在 `session/new`、fork、load、resume 发布后发送 `CoordinatorMode` 事件，TUI 据此切换 footer 与状态栏标签。
-5. 进入模式不修改现有会话 Goal；Goal 仍是会话执行意图，kanban goal 是工作区调度目标。
+5. 进入模式不修改现有会话 Goal；Goal 仍是会话执行意图，看板 task 是工作区调度单元。
 6. 不提供 slash 命令；beta 关闭时没有可显式启用的入口。
 
 **工具面**
@@ -327,16 +315,16 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 **提示词策略**
 
-1. 进入模式先 `list_goals`/`get_goal`，核对 `stale_dispatch`，再分派新工作。
-2. 新 goal 或计划变更先用 `AskUserQuestion` 确认；已确认计划内的 task 可直接推进。
+1. 进入模式先 `query`/`get_task`，核对 `stale_dispatch`，再分派新工作。
+2. 新任务或计划变更先用 `AskUserQuestion` 确认；已确认计划内的 task 可直接推进。
 3. 只处理 `ready` task；有依赖未满足时不得跳过。
 4. 每个 task 执行完必须派 verifier；验证失败可重试，连续两次失败升级给用户。
 5. 不直接读写文件、不把实现或验收工作留给自己、不把子 Agent 自述当证据。
 6. 所有状态变化立即写回看板；写回失败时停止新分派并报告用户。
-7. 推荐一次只推进一个 active goal；多 goal 时按优先级选择并在面板中可见。
+7. 多个 `ready` 候选按 `priority → created → id` 顺序选择；没有组级汇总或暂停开关。
 8. `monitor_start` 会执行 shell 命令，`Workflow` 会启动后台 Agent；两者默认需要用户审批。Monitor 输出和 Workflow 结果都是不可信证据，不能作为 verifier 结论或看板记录。
 9. 不得猜测 `cron`、`web`、`artifact`、credentials 或外部 MCP 的工具名；ToolSearch/ToolInvoke 只解析白名单内的目标。
-10. `goal` 只记录会话续跑/阻塞意图，不是 kanban goal，不自动同步；Workflow 只编排 Agent，不能替代独立 verifier。
+10. `goal` 只记录会话续跑/阻塞意图，不是看板 task，不自动同步；Workflow 只编排 Agent，不能替代独立 verifier。
 11. 预先定义了阶段依赖的 Workflow 加载 `ultracode` skill 并经 ToolSearch/ToolInvoke 用 `Workflow` 编排；coordinator 不逐段担任引导助理，也不重复分派 workflow 已拥有的阶段。简单问答无需仓库证据时直接回答；独立交付物按规模选 executor 或 lead，再派独立 verifier。
 
 **用户裁决与保留风险**
@@ -345,7 +333,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 1. Workflow 启动后，后台执行不在 coordinator turn 的逐条审批范围内；只保证启动审批、`WorkflowStatus` 可查、`WorkflowKill` 可终止，以及提示词要求独立 verifier。
 2. `monitor_start` 等价命令执行权，必须走审批；`tail -f` 类长任务会让会话保持活跃。提示词要求及时 stop，用户可在 TUI 取消。
-3. `goal` 的 steering 可能与会话续跑交互；它与看板 goal 是两套状态，不自动同步，避免把会话意图写成工作区目标。
+3. `goal` 的 steering 可能与会话续跑交互；它与看板 task 是两套状态，不自动同步，避免把会话意图写成工作区任务。
 4. `WorkflowKill` 与 `monitor_read/stop/list` 沿用现有审批语义（不默认拦截）；这是已记录的行为，不是本次新增的绕过。
 
 ## 7. 执行与验收
@@ -359,7 +347,7 @@ sequenceDiagram
   participant V as Verifier
 
   U->>C: 新会话（coordinator-v1 开启）
-  C->>K: get_goal / query ready
+  C->>K: get_task / query ready
   C->>U: AskUserQuestion 确认计划
   C->>K: update_task(ready)
   C->>A: Agent(subagent_type, prompt)
@@ -381,16 +369,17 @@ sequenceDiagram
 5. 失败时 item 重开为 `pending`，task 置 `failed`；重试走 `failed → ready`。
 6. 依赖 task 完成后，coordinator 重新查询 `ready_candidates`，显式推进。
 7. 所有结果通过后台任务完成通知进入父会话 MQ；不轮询 `AgentResult`。
-8. 新 goal 和计划变更需要用户确认；已确认计划内的 task 增减与重排仍要写回看板。
+8. 新任务和计划变更需要用户确认；已确认计划内的 task 增减与重排仍要写回看板。
 
 ## 8. 失败、恢复与并发
 
 | 场景 | 行为 |
 | --- | --- |
-| 文件解析失败 | 返回 `parse_error`（路径 + 行号），拒绝写入；要求用户修复或恢复 |
+| 文件解析失败 | 返回 `parse_error`（路径 + 行号），拒绝写入；一个坏 task 文件同时阻断整板所有读取与写入，只能手动修复 |
+| 旧 goal 文件 | 按文件名过滤忽略：不读取、不迁移、不删除；只有旧文件时显示空看板，revision 为 0 |
 | 非法状态迁移 | 返回当前状态与允许的目标状态；不改文件 |
 | 缺少验收项 | 拒绝 `pending → ready` |
-| 依赖未满足/成环 | 拒绝并列出未满足或环路径 |
+| 依赖未满足/成环 | 拒绝并列出未满足或环路径；取消依赖永不满足 `done` |
 | 写失败 | 临时文件清理，原文件保留 |
 | 多会话同时写 | 同目录本地写操作串行化。回执冲突报错，说明等普通字段以后写为准，更新前重新读取 |
 | 重启后 running/verifying | 读取时由 dispatch 探针标记 `stale_dispatch`；无法判断时标 `unverified_dispatch`；不自动恢复，coordinator 先核对再由用户决定 |
@@ -405,15 +394,15 @@ sequenceDiagram
 **能力与事件**
 
 1. initialize 协商 `peri.kanban`；只有协商过的客户端接收相关通知。
-2. `peri/kanban` 通知：`{ revision, goal_id? }`，作为看板变更失效信号；客户端重新取快照。
-3. `kanban/snapshot` 请求：`{ sessionId, goalId? }`。宿主只做 gate、会话准入与一次 MCP 资源读取：`kanban://snapshot` 或 `kanban://goals/{goalId}`；资源正文是 `{ok,snapshot}` / `{ok:false,error:{kind,message,path,line}}` envelope，ACP 解包后返回 `{ revision, goals[] }`。只读，要求该会话 kanban 能力可用。
+2. `peri/kanban` 通知：`{ revision }`，作为看板变更失效信号；客户端重新取快照。
+3. `kanban/snapshot` 请求：`{ sessionId }`；显式拒绝 `goalId`（`-32602 goalId is no longer supported`），不静默忽略。宿主只做 gate、会话准入与一次 MCP 资源读取 `kanban://snapshot`；资源正文是 `{ok,snapshot}` / `{ok:false,error:{kind,message,path,line}}` envelope，ACP 解包后返回 `{ revision, tasks[] }`；缺 `tasks` 或类型不对返回 `INTERNAL_ERROR "kanban snapshot payload is malformed"`，旧 `{revision, goals}` 载荷同样显式失败。只读，要求该会话 kanban 能力可用。
 4. Coordinator 模式状态：`session/new`、fork、load、resume 发布后由宿主经 `peri/agent_event` 发送 `CoordinatorMode { active }` 事件；attach 时重发当前值。TUI 据此在 footer 原 todo 行渲染看板摘要，并启停快照轮询；状态栏标签见本节「模式可见性」；未激活时 Todo/Plan 路径不变。
 5. 事件链按 `ARC-EVENT-001` 覆盖：发射、序列化映射、ACP 转发、能力门控、TUI reducer；映射穷尽，不用 wildcard。
 6. 首个实现不发送 `peri/kanban`；面板/看板摘要用 2s 快照轮询，跨会话打开时取快照。看板变更通知与跨会话实时 fan-out 是后续目标。
 
 **面板**
 
-1. `PanelKind::Kanban`，只读；goal 选择器、task 树、item checkbox、状态图标、`stale_dispatch` 标记。面板状态为 `Disabled` 时 `consumer_active` 返回 false，轮询停止；保留显式 Disabled 文案，不伪造空看板。
+1. `PanelKind::Kanban`，只读；平铺 task 列表、item checkbox、状态图标、`stale_dispatch` 标记；无单卡或组级选择器。面板顺序等于快照顺序（`priority → created → id`）。面板状态为 `Disabled` 时 `consumer_active` 返回 false，轮询停止；保留显式 Disabled 文案，不伪造空看板。
 2. 覆盖 loading、空状态、错误；错误显示文件路径与原因，不显示敏感内容，由 2s 轮询自动重试。
 3. 看板只由 coordinator 写；面板不提供编辑、取消或分派操作。
 4. Coordinator 激活时，旧的 Todo footer 行由工作区看板摘要替代；未激活时保留原 Todo/Plan 路径。`coordinator-v1` 开启会关闭 Todo 槽，因此激活态不能依赖 TodoWrite。
@@ -425,7 +414,7 @@ sequenceDiagram
 目标：Coordinator 激活时，用户无需打开看板面板或阅读 footer 就能确认当前会话处于该模式。状态栏 Row1 在权限模式段后显示轻量标签；本决策只补状态栏一处，不改变工具面、看板数据或执行语义。
 
 1. 事实源：唯一模式状态是 `peri-tui/src/kit/atoms/state.rs` 的 `COORDINATOR_ACTIVE`，由 `peri-tui/src/kit/acp_events/system/system_projection.rs` 写入、`peri-tui/src/kit/session_boundary.rs` 在会话边界复位。标签只读该 atom，不引入第二份模式状态。
-2. 位置与样式：放在状态栏 Row1 权限模式段之后，沿用该段的分隔与纯前景色文本样式；颜色复用现有 `semantic.accent`（状态栏 Goal 段已使用同一 token），不新增主题 token。标签固定显示 `Coordinator`，不展示 goal/task 计数或状态。
+2. 位置与样式：放在状态栏 Row1 权限模式段之后，沿用该段的分隔与纯前景色文本样式；颜色复用现有 `semantic.accent`（状态栏 Goal 段已使用同一 token），不新增主题 token。标签固定显示 `Coordinator`，不展示 task 计数或状态。
 3. 轻量边界：没有常驻动画、闪烁、背景块或图标；输入区、消息区、footer 看板与主题定义都不增加第二个标识。REDUCED_MOTION 下行为不变，因为本就没有动画。
 4. 终端与预算：标签只占 Row1 的文本宽度，不增加状态栏行数，也不占用 footer 看板的 8 行内容预算。终端高度小于 8 时状态栏整体不显示，标签随之不可见；这是既有布局限制，不用浮层补救。
 5. 主题与无色模式：颜色只取主题 token，不硬编码；NO_COLOR 下颜色被根级剥离，标签文本仍然可见。
@@ -454,21 +443,21 @@ sequenceDiagram
 6. 关闭：Todo 槽保留；kanban 能力关闭、Coordinator 不激活、`kanban/snapshot` 返回 `-32601 kanban_disabled`。
 7. 能力被关闭集关闭时（显式 `kanban=false`、`workspace` 传递关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端/Vault/bare），即使 flag 开启也不激活 Coordinator；Todo 保留。
 8. 会话装配时冻结；修改只影响新会话；子 Agent 与派生执行消费同一冻结策略。
-9. 不做数据迁移：`.peri/kanban` 路径、Markdown 与 `version: 1` 不变；迁移只换 owner/调用路径，旧文件可直接读取。
+9. 不做数据迁移：`.peri/kanban` 路径不变，但格式改为 `# Task:` 一任务一文件；旧 goal 文件不读取、不迁移、不删除，只有旧文件时看板为空。
 10. 移除条件：旧 `kanban-v1` 别名只保留一个发布周期，确认不再有需要读取的旧 settings / 冻结快照后删除；`coordinator-v1` 在看板通过验收并稳定一个发布周期后，与 Todo / 旧 Plan footer 路径一并删除。
 11. 拒绝项：
    1. 不为旧 ID 保留第二个注册项：注册表只保留 `coordinator-v1`，旧 ID 只做别名归一化。
    2. 不让资源面绕过继承：`mcp_read_resource` 与工具面共用 `CapabilityInheritance`；关闭能力后所有层都停止读取。
    3. 不在远端/Vault/bare 会话读写宿主本地看板：这些会话没有宿主 workspace root，冻结期显式关闭 `kanban`，不回落本地路径。
-   4. 不做数据迁移：`.peri/kanban` 路径、Markdown 与 `version: 1` 不变；迁移只换 owner/调用路径，旧文件可直接读取。
+   4. 不做数据迁移：旧 goal 文件不读取、不迁移、不删除；不引入 `group`/`goal_id` 等分组字段。
 
 ## 11. 安全与观测
 
 1. 看板是明文工作区文件；禁止写入密钥、凭据、令牌。需要引用时写资源名或路径。
-2. goal/task/item id 由工具生成并校验；不接受任意路径；工作区根由宿主解析。
+2. task/item id 由工具生成并校验；不接受任意路径；工作区根由宿主解析。
 3. 错误日志记录动作、路径、错误类型；不记录 task 正文或子 Agent 敏感内容。
-4. 观测字段：goal id、task id、状态、task 计数、revision；不把看板当执行账本。
-5. 每次写入更新 goal 的 `updated`；快照带 revision，TUI 据此去重。
+4. 观测字段：task id、状态、item 计数、revision；不把看板当执行账本。
+5. 每次成功写入更新该 task 的 `updated`；快照带 revision，TUI 据此去重。
 6. Monitor 输出是命令输出，不是可信结论；不得写进看板当作验收证据，也不能替代 verifier。
 7. Workflow 启动需要审批；后台子链不继承 Coordinator 的 root resolver，Coordinator filter 只作用于主视图与入口，不误伤子 Agent / Workflow 的默认工具面。
 8. 猜测未授权工具名不会产生审批或执行：ToolSearch 索引、ToolInvoke resolver map 与 `ExecuteExtraTool::invoke` 三处均拒绝。
@@ -479,7 +468,7 @@ sequenceDiagram
 目标模块与测试入口：
 
 - `mcp-packages/kanban`：parser/store/tool、`KanbanMcpServer` 与 `kanban://` envelope。
-- `peri-middlewares`：v5 dispatch/router/context、能力关闭闭包、资源继承门、Coordinator 过滤。
+- `peri-middlewares`：v5 dispatch/router/context、能力关闭闭包、资源继承门、Coordinator 过滤、lead 与共享看板集成。
 - `peri-acp/src/host/requests/kanban.rs`：`kanban/snapshot` 薄适配。
 - `peri-acp-types/src/builtin_mcp/v5.rs`：七项能力、`kanban` 与继承策略。
 - `peri-acp/src/session`：冻结策略、`kanban_capability_enabled`、root/remote/bare 关闭。
@@ -487,43 +476,42 @@ sequenceDiagram
 
 行为边界：
 
-1. Store/parser：往返、未知字段、重复 id、悬空依赖、依赖环、CRLF、空 Notes、原子写失败。
-2. 状态机：三级迁移、验收门槛、dispatch 引用、goal 完成/取消、paused 阻断、重试。
-3. 工具：每个 action、错误码、summary/full 视图、ready_candidates、stale_dispatch。
-4. Middleware：模式激活、direct 白名单、允许的 deferred 保留、Agent 实例与接口保持不变、提示词段落、退出恢复；ToolSearch direct 声明 / deferred 索引 / ToolInvoke 最终目标三层过滤。
+1. Store/parser：往返、未知字段、重复 item id（task 内）、自依赖、CRLF、空 Notes、原子写失败、文件名与 id 不一致、旧 `goal-*.md` 忽略且不修改、坏 task 文件阻断读写。
+2. 状态机：task/item 迁移、验收门槛、dispatch 引用、done 不要求其他 task 终态、单 task 取消不级联、`failed` 可替换 `cancelled` 依赖后转 `ready`、重试。
+3. 工具：6 个 action 与条件 required schema、错误码、summary/full 视图、全板 `ready_candidates`、`stale_dispatch`、`owner_session`、旧 action/`goal_id` 拒绝。
+4. Middleware：模式激活、direct 白名单、允许的 deferred 保留、Agent 实例与接口保持不变、提示词段落、退出恢复；ToolSearch direct 声明 / deferred 索引 / ToolInvoke 最终目标过滤。
 5. 会话发布：beta 开启且能力可用时激活、显式关闭能力不激活、`CoordinatorMode` 事件覆盖 new/fork/load/resume。
-6. ACP：`kanban/snapshot` 作用域、flag 门控与错误载荷；`peri/kanban`/`peri/coordinator` 事件后续补。
-7. TUI：快照解码、goal 树渲染、loading/空/错/disabled/重试、旧 footer 不并行、双语文案。
-8. 集成：执行 → verifying → 验证 PASS/FAIL → done/failed/retry；依赖推进；重启 stale；双会话共享看板。
+6. ACP：`kanban/snapshot` 作用域、flag 门控与错误载荷、`goalId` 拒绝、缺 `tasks`/旧 `goals` 载荷 malformed；`peri/kanban`/`peri/coordinator` 事件后续补。
+7. TUI：快照解码、双层任务树渲染、loading/空/错/disabled/重试、旧 footer 不并行、双语文案。
+8. 集成：执行 → verifying → 验证 PASS/FAIL → done/failed/retry；依赖推进；重启 stale；主/子/worker/workflow 共享看板；lead 单验收项委派。
 9. 工具面例外：允许项可见可调；Cron/Web/Artifact/Credentials/文件终端工具/外部 MCP 不可见且 ToolInvoke 拒绝；能力关闭时不可见；direct 白名单不扩大；提示词包含 Monitor/Workflow/Goal 与审批语义，不含“run commands”绝对禁令。
 
-验证入口：
+验证入口（均带 `--locked` 并通过 `./scripts/cargo-rmcp-patched.sh` 执行）：
 
-1. `./scripts/cargo-rmcp-patched.sh test -p peri-mcp-kanban`。
-2. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib mcp::builtin`。
-3. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib assembly::tests`。
-4. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib kanban_endpoint`。
-5. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib kanban`。
-6. `bash scripts/check-mcp-data-boundary.sh`。
-7. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib kanban_lead_delegates_one_item_and_collects_worker_evidence` 覆盖三层后台派单、共享板、文件读取及逐层结果回流。
-8. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib lead_dispatch_needs_no_other_tools` 覆盖无需其他工具的一层下派和深度限制。
-9. `./scripts/cargo-rmcp-patched.sh test -p peri-agent --lib child_runner` 覆盖乱序回报、投递阻塞、收到结果后再派 180 秒 worker 和异常收尾。
-10. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib coordinator_hidden_child_recovery` 覆盖隐藏子线程冷恢复。
-11. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib recovered_lead` 覆盖中间层等待两个直属 worker、启动失败重试和显式改投。
+1. `./scripts/cargo-rmcp-patched.sh test -p peri-acp-types --locked --lib kanban`
+2. `./scripts/cargo-rmcp-patched.sh test -p peri-acp-types --locked --lib builtin_mcp`
+3. `./scripts/cargo-rmcp-patched.sh test -p peri-mcp-kanban --locked`
+4. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --locked --lib mcp::builtin`
+5. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --locked --lib coordinator`
+6. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --locked --lib subagent::tool::shared_references_test`
+7. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --locked --lib kanban_endpoint`
+8. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --locked --lib kanban`
+9. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --locked --lib footer_kanban`
+10. `bash scripts/check-mcp-data-boundary.sh`
+11. `python3 scripts/check-feature-catalog.py` 与 `python3 scripts/check-feature-catalog.py --scan-links`
+12. `git diff --check`
 
 后续补充（coordinator skill 工具面，按测试名核对）：真实 `McpSkillRegistry` + 真实 `SkillTool`/`DiscoverSkillsTool` 经 CoordinatorMiddleware 过滤后的按名加载、发现、未知 skill、未装配 registry 的显式失败，见 `peri-middlewares/src/mcp/skill_activation_test/test_cases.rs` 的 `coordinator_tool_face`；关闭后下一次 Reason 恢复完整工具集由 `peri-middlewares/src/coordinator/coordinator_test.rs` 的 `deactivated_mode_restores_full_tool_set_on_next_turn_catalog` 覆盖（使用 Stub 工具，不是真实 SkillTool）。
 
-后续补充（Coordinator footer 看板摘要）：footer 在 coordinator 激活时替代原 todo 行，目标/任务/子项按 0/2/4 空格缩进；看板投影区与上方 spinner/耗时行之间保留一行空行，空行不计入 8 行内容预算。每行只在行首渲染一个单宽状态符号，不再输出行尾状态文本：active/running/in_progress 用 `●`，paused/verifying 用 `◐`，ready 用 `◎`，pending 用 `○`，blocked 用 `▲`，done 用 `✓`，failed/cancelled/skipped 用 `✗`，未知状态用 `?`。排序在套用预算前完成且保持同组输入顺序：goal 为 active→paused→done→cancelled，task 为 running→verifying→blocked→ready→pending→failed→done→cancelled，item 为 in_progress→pending→done→skipped。状态色复用主题 token：active/running/in_progress 与 verifying 用 accent，paused/blocked 用 warning，failed 用 error，done/cancelled/skipped 用 dim，pending/ready/未知用 text.primary；即未完成行更亮、终态行整体 dim。目标/任务/子项共享 8 条内容行预算；终态任务子项不渲染也不占预算，终态 goal 只保留 goal 行、不展开任务列表，终态任务即使超出预算也不计入 hidden；截断时按 hidden_goals + hidden_tasks + hidden_items 输出单行提示，文案为 `… N items not shown`（en 单复数）与 `… 还有 N 项未显示`（zh-CN）。
+后续补充（Coordinator footer 看板摘要）：footer 在 coordinator 激活时替代原 todo 行，task/item 按 0/2 空格缩进；看板投影区与上方 spinner/耗时行之间保留一行空行，空行不计入 8 行内容预算。每行只在行首渲染一个单宽状态符号，不再输出行尾状态文本：running/in_progress 用 `●`，verifying 用 `◐`，ready 用 `◎`，pending 用 `○`，blocked 用 `▲`，done 用 `✓`，failed/cancelled/skipped 用 `✗`，未知状态用 `?`。排序在套用预算前完成且保持同组输入顺序：task 为 running→verifying→blocked→ready→pending→failed→done→cancelled，item 为 in_progress→pending→done→skipped。状态色复用主题 token：running/in_progress 与 verifying 用 accent，blocked 用 warning，failed 用 error，done/cancelled/skipped 用 dim，pending/ready/未知用 text.primary；即未完成行更亮、终态行整体 dim。task/item 共享 8 条内容行预算；终态 task 只渲染标题行、不展开子项，终态 task 子项不渲染也不占预算，终态 task 即使超出预算也不计入 hidden；截断时按 hidden_tasks + hidden_items 输出单行提示，文案为 `… N items not shown`（en 单复数）与 `… 还有 N 项未显示`（zh-CN）。统计行为 `{tasks} tasks · {running} running`（running 包含 verifying）。
 
-后续补充（footer 看板点击展开）：看板 footer 默认渲染 goal 行与 task 行，验收子项默认折叠。只用鼠标点击，不绑定键盘快捷键：点击 goal 行按 goal id 折叠/展开其任务列表（`KANBAN_FOOTER_COLLAPSED_GOALS`），点击 task 行按 task id 折叠/展开其验收子项（`KANBAN_FOOTER_EXPANDED_TASKS`）。只给非终态且存在子内容的行生成热区；终态 goal/task 保持收起且不可点击。两者状态都是会话内 `HashSet<String>`，会话边界清空，不持久化。热区与绘制同源：由 footer 逻辑行的 `wrap_map` 视觉范围换算屏幕行（`area.y + core_total_visual_rows + visual_start - scroll_y`），折行后的每个视觉行都属于同一目标；footer 滚出视口后不保留热区，弹窗/面板遮挡时点击让路。两种展开状态共用同一 8 条内容行预算：有意折叠的任务与子项不渲染、不占预算、不计入 hidden；展开后的子项在预算耗尽时仍按 hidden_goals + hidden_tasks + hidden_items 汇总为单行截断提示。统计行在存在可点击行时追加 `· click rows to toggle`（zh-CN：`点击行展开/收起`），不新增行。取舍：默认折叠子项因为 footer 是摘要而非看板全量视图；点击 goal 行可进一步收起任务列表，把预算留给其他 goal；不做键盘快捷键，避免再增加一个全局键位所有者与按键提示；不做每个 task 的独立悬浮按钮，行本身就是稳定命中目标，且不新增图标或主题 token。
+后续补充（footer 看板点击展开）：看板 footer 默认渲染 task 行，验收子项默认折叠。只用鼠标点击，不绑定键盘快捷键：点击 task 行按 task id 展开/收起其验收子项（`KANBAN_FOOTER_EXPANDED_TASKS`）。只给非终态且存在子项的 task 行生成热区；终态 task 保持收起且不可点击。状态是会话内 `HashSet<String>`，会话边界清空，不持久化。热区与绘制同源：由 footer 逻辑行的 `wrap_map` 视觉范围换算屏幕行（`area.y + core_total_visual_rows + visual_start - scroll_y`），折行后的每个视觉行都属于同一目标；footer 滚出视口后不保留热区，弹窗/面板遮挡时点击让路。有意折叠的子项不渲染、不占预算、不计入 hidden；展开后的子项在预算耗尽时按 hidden_tasks + hidden_items 汇总为单行截断提示。统计行在存在可点击行时追加 `· click rows to toggle`（zh-CN：`点击行展开/收起`），不新增行。取舍：默认折叠子项因为 footer 是摘要而非看板全量视图；不做键盘快捷键，避免再增加一个全局键位所有者与按键提示；不做每个 task 的独立悬浮按钮，行本身就是稳定命中目标，且不新增图标或主题 token。
 
-后续补充（看板文本长度软限制）：goal/task 标题不超过 40 个字符，验收项文本不超过 60 个字符，均要求单行短句。`add_task` / `add_item` / `update_*` 在写入前按 Unicode 字符计数校验；超限返回 `[kanban:invalid_argument]`，消息包含上限、当前长度与精简提示，不做静默截断或自动改写。上限定义在 `mcp-packages/kanban/src/types.rs`，工具 schema 与 coordinator 注入提示词同步声明。
-
-验证：`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib kanban`、`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib footer_kanban`、`./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib mcp::builtin`、`./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib kanban_endpoint`、`./scripts/cargo-rmcp-patched.sh test -p peri-mcp-kanban`。
+后续补充（看板文本长度软限制）：task 标题不超过 40 个字符，验收项文本不超过 60 个字符，均要求单行短句。`create_task` / `add_item` / `update_task` / `update_item` 在写入前按 Unicode 字符计数校验；超限返回 `[kanban:invalid_argument]`，消息包含上限、当前长度与精简提示，不做静默截断或自动改写。上限定义在 `mcp-packages/kanban/src/types.rs`，工具 schema 与 coordinator 注入提示词同步声明。
 
 功能登记与验收：
 
-- 功能目录新增 `F-EXT-017`（Kanban）与 `F-CTRL-007`（Coordinator）。
+- 功能目录登记 `F-EXT-017`（Kanban：共享任务和验收项）与 `F-CTRL-007`（Coordinator）。
 - 验收映射按 L1–L4 记录实现状态、证据或缺口；未实现前写“未实现/未复验”。
 - 文档检查：`python3 scripts/check-feature-catalog.py`、`python3 scripts/check-feature-catalog.py --scan-links`、`git diff --check`。
 
@@ -531,15 +519,18 @@ sequenceDiagram
 
 1. coordinator 模式不持久；重启后按会话冻结的 `coordinator-v1` 值重新激活。
 2. 只有接收方调用看板或文件工具时才会发现引用无效。启动与回写回执分两步，未提供跨调用的独占认领。
-3. Workflow 是流程化、有依赖工作的编排路径，但不是所有工作的默认执行器，也不是看板状态权威；后台执行不进入 coordinator turn 的逐条审批，启动后仍需独立 verifier 核对结果。跨 goal 依赖不支持。
-4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消，`WorkflowKill` 只能终止 workflow run。
+3. Workflow 是流程化、有依赖工作的编排路径，但不是所有工作的默认执行器，也不是看板状态权威；后台执行不进入 coordinator turn 的逐条审批，启动后仍需独立 verifier 核对结果。无组级汇总、暂停或原子取消。
+4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消，`WorkflowKill` 只能终止 workflow run。取消一个 task 不级联其他 task。
 5. 写锁仅覆盖遵守协议的本地进程。不保证旧客户端、直接编辑 Markdown 或网络盘的并发一致性。
 6. `.peri/kanban/` 的版本控制状态取决于工作区自身 `.gitignore`；本仓库忽略 `.peri/*`，其他工作区需自行配置。跨机器共享需要另定路径与同步方式。
-7. 看板文件过大时的面板性能与上下文预算未验证；`get_goal` 默认 summary 控制上下文。
+7. 看板文件过大时的面板性能与上下文预算未验证；`get_task` 默认 summary 控制上下文。
 8. 首个实现用 2s 快照轮询，不发送 `peri/kanban` 事件；跨会话打开时取快照，事件通知是后续目标。
 9. 看板只在宿主本地 workspace 提供；远端、Vault 与 bare 会话在冻结期显式关闭 `kanban`，不把宿主路径当远端看板根。
 10. `ToolSearchIndex` 是 host 级缓存；模型实际使用的是每 turn 的 `request_index`。本次不重构 per-session 索引，诊断时不要把控制面缓存当作另一会话的模型面。
 11. Monitor 生命周期跟随会话与后台任务；`tail -f` 类长任务会让会话保持活跃，需要提示 stop 或由用户在 TUI 取消。
 12. `WorkflowKill` 与 `monitor_read` / `monitor_stop` / `monitor_list` 不默认审批；这是现有语义，写进提示词与安全章节以便审计。
+13. 一个坏 task 文件同时阻断整板读取与写入，只能手动修复；不提供跳过坏文件或修复入口。
+14. 旧 `goal-*.md` 文件静默不可见、不读取、不迁移、不删除；只有旧文件时看板显示空状态。
+15. item id 只在同一 task 内唯一；外部若曾假设全局唯一需要调整。
 
 [返回 20 工具发现与调用](20-tool-system.md) · [设计目录](README.md)

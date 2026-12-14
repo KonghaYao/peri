@@ -55,7 +55,7 @@ pub fn canonical_id(id: &str) -> Option<&'static str> {
 /// 注册表只为 flag 提供身份；装配方按冻结值消费，不在此处解释能力语义。
 pub const BETA_FLAGS: &[BetaFlag] = &[BetaFlag {
     id: COORDINATOR_V1,
-    description: "Workspace kanban board (goal -> task -> item) for coordinator mode.",
+    description: "Workspace kanban board (task -> item) for coordinator mode.",
 }];
 
 /// 按 id 查注册表条目；旧 `kanban-v1` 归一化后仍解析到新条目。

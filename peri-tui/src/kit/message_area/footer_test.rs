@@ -5,21 +5,25 @@ use super::TodoStatus;
 
 #[test]
 fn kanban_block_has_one_leading_gap_outside_content_budget() {
-    use peri_acp_types::kanban::{KanbanGoal, KanbanSnapshot};
+    use peri_acp_types::kanban::{KanbanSnapshot, KanbanTask};
 
-    let goals: Vec<KanbanGoal> = (0..9)
-        .map(|index| KanbanGoal {
-            id: format!("goal-{index}"),
-            title: format!("Goal {index}"),
-            status: "active".into(),
+    let tasks: Vec<KanbanTask> = (0..9)
+        .map(|index| KanbanTask {
+            id: format!("task-{index}"),
+            title: format!("Task {index}"),
+            status: "pending".into(),
             priority: "P1".into(),
             updated: "2026-12-10T02:30:00Z".into(),
-            description: None,
-            tasks: Vec::new(),
+            assignee: None,
+            depends_on: Vec::new(),
+            attempts: 0,
+            blocked_by: Vec::new(),
+            stale_dispatch: false,
+            items: Vec::new(),
         })
         .collect();
     let state =
-        crate::kit::kanban_snapshot::KanbanPanelState::Ready(KanbanSnapshot { revision: 1, goals });
+        crate::kit::kanban_snapshot::KanbanPanelState::Ready(KanbanSnapshot { revision: 1, tasks });
     let mut lines = Vec::new();
     super::push_kanban_lines(&mut lines, &state);
 
@@ -29,7 +33,7 @@ fn kanban_block_has_one_leading_gap_outside_content_budget() {
         1 + 8 + 1 + 1,
         "空行不计入 8 行内容预算，截断提示与统计行保持"
     );
-    assert!(lines[8].width() > 0, "第 8 条目标内容仍在预算内");
+    assert!(lines[8].width() > 0, "第 8 条任务内容仍在预算内");
     assert!(lines[9].width() > 0, "截断提示保持");
     assert!(lines[10].width() > 0, "统计行保持为最后一行");
 }

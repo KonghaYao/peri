@@ -1,8 +1,8 @@
 //! `kanban` 能力包的 MCP 面：direct `Kanban` 工具 + `kanban://` 只读资源。
 //!
 //! 生产路径经 v5 单出口 `peri` 的 router 装配；能力关闭、`workspace` 依赖与
-//! 子 Agent/Workflow 继承限制由宿主策略执行。快照一次返回完整 goal/task/item 树，
-//! 避免按 goal 逐个读取。
+//! 子 Agent/Workflow 继承限制由宿主策略执行。快照一次返回完整 task/item 列表，
+//! 只暴露静态资源 `kanban://snapshot`。
 
 use std::fmt::{self, Debug, Formatter};
 use std::path::PathBuf;
@@ -13,8 +13,8 @@ use peri_mcp_common::invocation::initiator_session_id_from_meta;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, Implementation, ListResourceTemplatesResult,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-    ServerCapabilities, ServerConfig,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+    ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -27,9 +27,6 @@ use crate::types::KanbanError;
 
 /// 完整看板快照资源。
 pub const KANBAN_SNAPSHOT_URI: &str = "kanban://snapshot";
-/// 单 goal 资源模板。
-pub const KANBAN_GOAL_URI_TEMPLATE: &str = "kanban://goals/{goalId}";
-const KANBAN_GOAL_URI_PREFIX: &str = "kanban://goals/";
 /// `Implementation::name`，与注册表实例名 `"kanban"` 是两件事。
 const KANBAN_SERVER_NAME: &str = "peri-kanban-mcp";
 
@@ -88,7 +85,7 @@ impl ServerHandler for KanbanMcpServer {
     ) -> Result<CallToolResponse, McpError> {
         // 通用 MCP 调用面没有 ToolContext.session_id；归属只能从宿主注入的
         // `_meta["peri.invocation"].initiatorSessionId` 还原（rmcp 把它放在
-        // RequestContext.meta）。缺失时保持 None（create_goal 的
+        // RequestContext.meta）。缺失时保持 None（create_task 的
         // owner_session 留空），不 panic。
         let mut tool_context = ToolContext::new(&[], "");
         tool_context.session_id = initiator_session_id_from_meta(&context.meta);
@@ -117,10 +114,7 @@ impl ServerHandler for KanbanMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        Ok(ListResourceTemplatesResult::with_all_items(vec![
-            ResourceTemplate::new(KANBAN_GOAL_URI_TEMPLATE, "Kanban goal")
-                .with_mime_type("application/json"),
-        ]))
+        Ok(ListResourceTemplatesResult::with_all_items(Vec::new()))
     }
 
     async fn read_resource(
@@ -129,12 +123,15 @@ impl ServerHandler for KanbanMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.clone();
-        let resource = KanbanResource::parse(&uri).ok_or_else(|| {
-            McpError::resource_not_found(format!("unknown kanban resource: {uri}"), None)
-        })?;
+        if uri != KANBAN_SNAPSHOT_URI {
+            return Err(McpError::resource_not_found(
+                format!("unknown kanban resource: {uri}"),
+                None,
+            ));
+        }
         let store = Arc::clone(&self.store);
         // 看板读写是同步 std::fs；与工具一样移出 async worker。
-        let read = tokio::task::spawn_blocking(move || read_resource_body(&store, resource))
+        let read = tokio::task::spawn_blocking(move || read_snapshot_body(&store))
             .await
             .map_err(|error| {
                 McpError::internal_error(format!("kanban resource worker failed: {error}"), None)
@@ -149,35 +146,7 @@ impl ServerHandler for KanbanMcpServer {
     }
 }
 
-/// `kanban://` 资源选择；未知 URI 在进入 store 前拒绝。
-enum KanbanResource {
-    Snapshot,
-    Goal(String),
-}
-
-impl KanbanResource {
-    fn parse(uri: &str) -> Option<Self> {
-        if uri == KANBAN_SNAPSHOT_URI {
-            return Some(Self::Snapshot);
-        }
-        let goal_id = uri.strip_prefix(KANBAN_GOAL_URI_PREFIX)?;
-        // goal id 形状不允许路径分隔符；空段不是合法模板参数。
-        (!goal_id.is_empty() && !goal_id.contains('/')).then(|| Self::Goal(goal_id.to_owned()))
-    }
-}
-
-fn read_resource_body(
-    store: &KanbanStore,
-    resource: KanbanResource,
-) -> Result<serde_json::Value, KanbanError> {
-    match resource {
-        KanbanResource::Snapshot => {
-            let goals = store.load_all_goals()?;
-            Ok(snapshot::success_envelope(&goals))
-        }
-        KanbanResource::Goal(goal_id) => {
-            let goal = store.load_goal(&goal_id)?;
-            Ok(snapshot::success_envelope(&[goal]))
-        }
-    }
+fn read_snapshot_body(store: &KanbanStore) -> Result<serde_json::Value, KanbanError> {
+    let tasks = store.load_board()?;
+    Ok(snapshot::success_envelope(&tasks))
 }

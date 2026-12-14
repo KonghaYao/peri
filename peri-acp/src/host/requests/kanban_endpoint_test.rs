@@ -1,4 +1,4 @@
-//! `kanban/snapshot` endpoint：beta 门、会话准入、goal 选择与派生字段。
+//! `kanban/snapshot` endpoint：beta 门、会话准入、双层任务与派生字段。
 //!
 //! 夹具走生产 `session/new`：`coordinator-v1` 从会话目录 `.peri/settings.json` 投影并
 //! 冻结，端点的冻结门与命令/中间件共用同一权威判定。
@@ -8,8 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use peri_mcp_kanban::types::{
-    new_goal_id, new_item_id, new_task_id, Goal, GoalStatus, Item, ItemStatus, Priority, Task,
-    TaskStatus,
+    new_item_id, new_task_id, Item, ItemStatus, Priority, Task, TaskStatus,
 };
 use peri_mcp_kanban::KanbanStore;
 use serde_json::{json, Value};
@@ -111,66 +110,59 @@ async fn session_fixture(
     (cfg, sessions, id, transport)
 }
 
-fn sample_goal() -> (Goal, String, String) {
+fn sample_tasks() -> (Task, Task) {
     let first = new_task_id();
     let second = new_task_id();
     let waiting_id = second.clone();
-    let goal = Goal {
-        version: 1,
-        title: "Snapshot goal".to_string(),
-        id: new_goal_id(),
-        status: GoalStatus::Active,
-        priority: Priority::P1,
+    let running = Task {
+        id: first.clone(),
+        title: "Running task".to_string(),
+        status: TaskStatus::Running,
+        priority: Priority::P0,
         created: TS.to_string(),
         updated: TS.to_string(),
         owner_session: None,
-        description: Some("board description".to_string()),
-        tasks: vec![
-            Task {
-                id: first.clone(),
-                title: "Running task".to_string(),
-                status: TaskStatus::Running,
-                priority: Priority::P0,
-                assignee: Some("coder".to_string()),
-                depends_on: Vec::new(),
-                attempts: 2,
-                executor_task_id: None,
-                child_thread_id: None,
-                verifier_task_id: None,
-                result: None,
-                reason: None,
-                description: None,
-                notes: None,
-                items: vec![Item {
-                    id: new_item_id(),
-                    text: "acceptance one".to_string(),
-                    status: ItemStatus::Done,
-                }],
-            },
-            Task {
-                id: second,
-                title: "Waiting task".to_string(),
-                status: TaskStatus::Pending,
-                priority: Priority::P2,
-                assignee: None,
-                depends_on: vec![first.clone()],
-                attempts: 0,
-                executor_task_id: None,
-                child_thread_id: None,
-                verifier_task_id: None,
-                result: None,
-                reason: None,
-                description: None,
-                notes: None,
-                items: vec![Item {
-                    id: new_item_id(),
-                    text: "acceptance two".to_string(),
-                    status: ItemStatus::Pending,
-                }],
-            },
-        ],
+        assignee: Some("coder".to_string()),
+        depends_on: Vec::new(),
+        attempts: 2,
+        executor_task_id: None,
+        child_thread_id: None,
+        verifier_task_id: None,
+        result: None,
+        reason: None,
+        description: Some("task description".to_string()),
+        notes: None,
+        items: vec![Item {
+            id: new_item_id(),
+            text: "acceptance one".to_string(),
+            status: ItemStatus::Done,
+        }],
     };
-    (goal, first, waiting_id)
+    let waiting = Task {
+        id: waiting_id,
+        title: "Waiting task".to_string(),
+        status: TaskStatus::Pending,
+        priority: Priority::P2,
+        created: TS.to_string(),
+        updated: TS.to_string(),
+        owner_session: None,
+        assignee: None,
+        depends_on: vec![first],
+        attempts: 0,
+        executor_task_id: None,
+        child_thread_id: None,
+        verifier_task_id: None,
+        result: None,
+        reason: None,
+        description: None,
+        notes: None,
+        items: vec![Item {
+            id: new_item_id(),
+            text: "acceptance two".to_string(),
+            status: ItemStatus::Pending,
+        }],
+    };
+    (running, waiting)
 }
 
 async fn workspace_root(cfg: &AcpServerConfig, session_id: &str) -> std::path::PathBuf {
@@ -237,25 +229,34 @@ async fn wait_for_snapshot(
 
 #[tokio::test]
 #[serial]
-async fn kanban_snapshot_returns_goal_tree_when_flag_enabled() {
+async fn kanban_snapshot_returns_task_list_when_flag_enabled() {
     let tmp = tempfile::tempdir().unwrap();
     let _home = HomeDirGuard::set(tmp.path());
     let (cfg, mut sessions, id, transport) = session_fixture(&tmp, true).await;
     let root = workspace_root(&cfg, &id).await;
-    let (goal, running_id, waiting_id) = sample_goal();
-    KanbanStore::new(&root).save_goal(&goal).unwrap();
+    let (running, waiting) = sample_tasks();
+    let running_id = running.id.clone();
+    let waiting_id = waiting.id.clone();
+    let board = vec![running, waiting];
+    let store = KanbanStore::new(&root);
+    for task in &board {
+        store.save_task(&board, task).unwrap();
+    }
 
     let value = wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
     assert!(value["revision"].as_u64().unwrap() > 0);
-    assert_eq!(value["goals"][0]["title"], "Snapshot goal");
-    assert_eq!(value["goals"][0]["status"], "active");
-    assert_eq!(value["goals"][0]["priority"], "P1");
-    assert_eq!(value["goals"][0]["tasks"][0]["id"], running_id);
-    assert_eq!(value["goals"][0]["tasks"][0]["staleDispatch"], true);
-    assert_eq!(value["goals"][0]["tasks"][0]["items"][0]["status"], "done");
-    assert_eq!(value["goals"][0]["tasks"][1]["id"], waiting_id);
+    assert!(value.get("goals").is_none());
+    let tasks = value["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["id"], running_id, "P0 任务排在前面");
+    assert_eq!(tasks[0]["status"], "running");
+    assert_eq!(tasks[0]["priority"], "P0");
+    assert_eq!(tasks[0]["updated"], TS);
+    assert_eq!(tasks[0]["staleDispatch"], true);
+    assert_eq!(tasks[0]["items"][0]["status"], "done");
+    assert_eq!(tasks[1]["id"], waiting_id);
     assert_eq!(
-        value["goals"][0]["tasks"][1]["blockedBy"][0], running_id,
+        tasks[1]["blockedBy"][0], running_id,
         "pending task blocked by unfinished dependency"
     );
 
@@ -270,18 +271,33 @@ async fn kanban_snapshot_returns_goal_tree_when_flag_enabled() {
     .await
     .unwrap();
     assert_eq!(again["revision"], value["revision"]);
+}
 
-    let single = crate::host::requests::handle_request(
-        "kanban/snapshot",
-        &json!({"sessionId": id, "goalId": &goal.id}),
-        &cfg,
-        &mut sessions,
-        &transport,
-    )
-    .await
-    .expect("goalId selects one goal");
-    assert_eq!(single["goals"].as_array().unwrap().len(), 1);
-    assert_eq!(single["goals"][0]["id"], goal.id);
+#[tokio::test]
+#[serial]
+async fn kanban_snapshot_rejects_goal_id_with_invalid_params() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = HomeDirGuard::set(tmp.path());
+    let (cfg, mut sessions, id, transport) = session_fixture(&tmp, true).await;
+    wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
+
+    for params in [
+        json!({"sessionId": id, "goalId": format!("goal-{}", uuid::Uuid::now_v7())}),
+        json!({"sessionId": id, "goalId": "not-a-goal"}),
+        json!({"sessionId": id, "goalId": null}),
+    ] {
+        let error = crate::host::requests::handle_request(
+            "kanban/snapshot",
+            &params,
+            &cfg,
+            &mut sessions,
+            &transport,
+        )
+        .await
+        .expect_err("goalId must be rejected");
+        assert_eq!(error.code, -32602);
+        assert_eq!(error.message, "goalId is no longer supported");
+    }
 }
 
 #[tokio::test]
@@ -332,27 +348,6 @@ async fn kanban_snapshot_missing_session_is_rejected() {
 
 #[tokio::test]
 #[serial]
-async fn kanban_snapshot_invalid_goal_id_keeps_structured_error() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _home = HomeDirGuard::set(tmp.path());
-    let (cfg, mut sessions, id, transport) = session_fixture(&tmp, true).await;
-    wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
-
-    let error = crate::host::requests::handle_request(
-        "kanban/snapshot",
-        &json!({"sessionId": id, "goalId": "not-a-goal"}),
-        &cfg,
-        &mut sessions,
-        &transport,
-    )
-    .await
-    .expect_err("malformed goal id must be rejected");
-    assert_eq!(error.code, -32602);
-    assert_eq!(error.data.as_ref().unwrap()["kind"], "invalid_argument");
-}
-
-#[tokio::test]
-#[serial]
 async fn kanban_snapshot_empty_board_has_zero_revision() {
     let tmp = tempfile::tempdir().unwrap();
     let _home = HomeDirGuard::set(tmp.path());
@@ -360,7 +355,39 @@ async fn kanban_snapshot_empty_board_has_zero_revision() {
 
     let value = wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
     assert_eq!(value["revision"], 0);
-    assert_eq!(value["goals"], json!([]));
+    assert_eq!(value["tasks"], json!([]));
+    assert!(value.get("goals").is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn kanban_snapshot_ignores_legacy_goal_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = HomeDirGuard::set(tmp.path());
+    let (cfg, mut sessions, id, transport) = session_fixture(&tmp, true).await;
+    wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
+    let root = workspace_root(&cfg, &id).await;
+    let directory = root.join(".peri/kanban");
+    std::fs::create_dir_all(&directory).unwrap();
+    let legacy_name = format!("goal-{}.md", uuid::Uuid::now_v7());
+    std::fs::write(
+        directory.join(&legacy_name),
+        "# Goal: legacy\n\n- version: 1\n",
+    )
+    .unwrap();
+
+    let value = crate::host::requests::handle_request(
+        "kanban/snapshot",
+        &json!({"sessionId": id}),
+        &cfg,
+        &mut sessions,
+        &transport,
+    )
+    .await
+    .expect("旧 goal 文件应被静默忽略");
+    assert_eq!(value["revision"], 0);
+    assert_eq!(value["tasks"], json!([]));
+    assert!(directory.join(&legacy_name).exists());
 }
 
 /// cwd 子目录会话：看板写入宿主解析的 workspace root，而不是会话 cwd。
@@ -406,7 +433,7 @@ async fn kanban_tool_writes_workspace_root_for_subdirectory_session() {
         .call_instance_tool(
             "kanban",
             "Kanban",
-            json!({"action": "create_goal", "title": "Root board"}),
+            json!({"action": "create_task", "title": "Root board"}),
             None,
         )
         .await
@@ -498,20 +525,17 @@ async fn kanban_snapshot_workspace_close_disables_dependent_capability() {
 
 #[tokio::test]
 #[serial]
-async fn kanban_snapshot_malformed_goal_keeps_structured_error_and_redacts() {
+async fn kanban_snapshot_malformed_task_keeps_structured_error_and_redacts() {
     let tmp = tempfile::tempdir().unwrap();
     let _home = HomeDirGuard::set(tmp.path());
     let (cfg, mut sessions, id, transport) = session_fixture(&tmp, true).await;
     wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
     let root = workspace_root(&cfg, &id).await;
-    let file_name = format!("{}.md", new_goal_id());
+    let task_id = new_task_id();
+    let file_name = format!("{task_id}.md");
     let contents = format!(
-        "# Goal: redaction\n\n- version: 1\n- id: {}\n- status: active\n- priority: P2\n\
-         - created: {TS}\n- updated: {TS}\n\n\
-         ## Task: t\n\n- id: {}\n- status: pending\n- priority: P2\n- attempts: 0\n\
-         # PRIVATE-NOTE-TEXT\n",
-        file_name.trim_end_matches(".md"),
-        new_task_id()
+        "# Task: redaction\n\n- id: {task_id}\n- status: pending\n- created: {TS}\n- updated: {TS}\n\
+         # PRIVATE-NOTE-TEXT\n"
     );
     let directory = root.join(".peri/kanban");
     std::fs::create_dir_all(&directory).unwrap();
@@ -527,34 +551,12 @@ async fn kanban_snapshot_malformed_goal_keeps_structured_error_and_redacts() {
     .await
     .expect_err("malformed board must fail");
     assert_eq!(error.code, -32603);
-    assert_eq!(error.message, "kanban goal file is malformed");
+    assert_eq!(error.message, "kanban task file is malformed");
     let data = error.data.expect("结构化错误必须保留 path/line/kind");
     assert_eq!(data["kind"], "parse_error");
     assert!(data["path"].as_str().unwrap().ends_with(&file_name));
     assert!(data["line"].as_u64().is_some());
     assert!(!error.message.contains("PRIVATE-NOTE-TEXT"));
-}
-
-#[tokio::test]
-#[serial]
-async fn kanban_snapshot_missing_goal_returns_invalid_params() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _home = HomeDirGuard::set(tmp.path());
-    let (cfg, mut sessions, id, transport) = session_fixture(&tmp, true).await;
-    wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
-
-    let error = crate::host::requests::handle_request(
-        "kanban/snapshot",
-        &json!({"sessionId": id, "goalId": new_goal_id()}),
-        &cfg,
-        &mut sessions,
-        &transport,
-    )
-    .await
-    .expect_err("missing goal must be rejected");
-    assert_eq!(error.code, -32602);
-    assert_eq!(error.message, "kanban goal not found");
-    assert_eq!(error.data.as_ref().unwrap()["kind"], "not_found");
 }
 
 #[tokio::test]
@@ -747,5 +749,5 @@ async fn legacy_kanban_v1_fixture_enables_snapshot_and_coordinator() {
 
     let value = wait_for_snapshot(&cfg, &mut sessions, &id, &transport).await;
     assert_eq!(value["revision"], 0);
-    assert_eq!(value["goals"], json!([]));
+    assert_eq!(value["tasks"], json!([]));
 }

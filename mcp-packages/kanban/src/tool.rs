@@ -17,32 +17,29 @@ use serde_json::{json, Value};
 
 use crate::store::KanbanStore;
 use crate::types::{
-    find_dependency_cycle, new_goal_id, new_item_id, new_task_id, normalize_notes,
-    notes_contains_h2, single_line, text_length_error, validate_item_id, validate_task_id, Goal,
-    GoalStatus, Item, ItemStatus, KanbanError, KanbanErrorKind, Priority, Task, TaskStatus,
+    completed_task_ids, find_dependency_cycle, new_item_id, new_task_id, normalize_notes,
+    notes_contains_h2, single_line, task_order, text_length_error, validate_item_id,
+    validate_task_id, Item, ItemStatus, KanbanError, KanbanErrorKind, Priority, Task, TaskStatus,
     MAX_ITEM_TEXT_CHARS, MAX_TITLE_CHARS,
 };
 
 mod handlers;
 
-const KANBAN_DESCRIPTION: &str = "Manage the persistent goal → task → item board under .peri/kanban/, shared by all agents in this workspace.
+const KANBAN_DESCRIPTION: &str = "Manage the persistent task → item board under .peri/kanban/, shared by all agents in this workspace.
 
 Actions:
-- create_goal: create an active goal (title, optional description/priority).
-- add_task: add a pending task; acceptance[] creates item checkboxes; depends_on lists task ids in the same goal.
+- create_task: create a pending task (title; optional description/priority/assignee/depends_on/acceptance/notes).
 - add_item: append one acceptance item to a task.
-- update_goal: change fields or status. done requires at least one task and every task done/cancelled. cancelled requires a reason, rejects running/verifying tasks, and cancels the remaining open tasks in the same write.
-- update_task: change fields or status. ready requires an active goal, all dependencies done, and at least one acceptance item. running requires executor_task_id + child_thread_id and increments attempts. verifying requires verifier_task_id. Replaying an existing receipt is safe, but conflicting dispatch ids are rejected. done requires every item done/skipped and at least one done. blocked/failed/cancelled require reason. Dependencies are mutable only in pending/ready/blocked (a failed task must return to ready first); items freeze when the task is done/cancelled.
+- update_task: change fields or status. ready requires all dependencies done and at least one acceptance item. running requires executor_task_id + child_thread_id and increments attempts. verifying requires verifier_task_id. Replaying an existing receipt is safe, but conflicting dispatch ids are rejected. done requires every item done/skipped and at least one done. blocked/failed/cancelled require reason. Dependencies are mutable only in pending/ready/blocked/failed (a failed task can replace a cancelled dependency before returning to ready); items freeze when the task is done/cancelled.
 - update_item: change item status/text while its task is not done/cancelled.
-- get_goal: view=summary (default), full, or task (goal_id + task_id) for the assigned brief, file references and acceptance items.
-- list_goals: goal summaries, optional status filter.
-- query: tasks across goals; filters goal_id/status/assignee/ready_only.
+- get_task: view=summary (default) or full for the task brief, file references and acceptance items.
+- query: list tasks across the board; filters status/assignee/ready_only.
 
 Rules:
 1. Read the current card before updating your part. Use this tool for board changes, never edit the board files directly.
 2. A task must carry acceptance items before it can be ready; record dispatch references when moving to running/verifying.
 3. Keep execution and verification separate; never mark done before independent verification passes.
-4. Keep detailed briefs and evidence in workspace files. Put short instructions and relative file paths in notes, and a summary with evidence paths in result. Goal/task titles are at most 40 characters and acceptance items at most 60 characters, each on one line; over-limit writes are rejected, so shorten the text instead of truncating.
+4. Keep detailed briefs and evidence in workspace files. Put short instructions and relative file paths in notes, and a summary with evidence paths in result. Task titles are at most 40 characters and acceptance items at most 60 characters, each on one line; over-limit writes are rejected, so shorten the text instead of truncating.
 5. Never write secrets, credentials, tokens, or sensitive content to the board.
 6. ready_candidates are pending/blocked/failed tasks whose dependencies and acceptance preconditions are satisfied; promote them explicitly. blocked_by lists unfinished dependencies. stale_dispatch marks running/verifying tasks whose dispatch references are incomplete; unverified_dispatch means no live dispatch probe is available.";
 
@@ -133,10 +130,10 @@ impl KanbanTool {
     }
 
     /// 提交边界检查：取消位否决即不 rename。
-    fn save_goal(&self, goal: &Goal) -> Result<(), KanbanError> {
+    fn save_task(&self, board: &[Task], task: &Task) -> Result<(), KanbanError> {
         let cancelled = Arc::clone(&self.cancelled);
         self.store
-            .save_goal_with_check(goal, &move || !cancelled.load(Ordering::SeqCst))
+            .save_task_with_check(board, task, &move || !cancelled.load(Ordering::SeqCst))
     }
 
     fn dispatch(&self, input: Value, session_id: Option<&str>) -> Result<String, KanbanError> {
@@ -154,21 +151,13 @@ impl KanbanTool {
         let arguments = Value::Object(object);
 
         match action {
-            "create_goal" => {
-                let args: CreateGoalArgs = parse_args(arguments)?;
-                self.create_goal(args, session_id)
-            }
-            "add_task" => {
-                let args: AddTaskArgs = parse_args(arguments)?;
-                self.add_task(args)
+            "create_task" => {
+                let args: CreateTaskArgs = parse_args(arguments)?;
+                self.create_task(args, session_id)
             }
             "add_item" => {
                 let args: AddItemArgs = parse_args(arguments)?;
                 self.add_item(args)
-            }
-            "update_goal" => {
-                let args: UpdateGoalArgs = parse_args(arguments)?;
-                self.update_goal(args)
             }
             "update_task" => {
                 let args: UpdateTaskArgs = parse_args(arguments)?;
@@ -178,20 +167,16 @@ impl KanbanTool {
                 let args: UpdateItemArgs = parse_args(arguments)?;
                 self.update_item(args)
             }
-            "get_goal" => {
-                let args: GetGoalArgs = parse_args(arguments)?;
-                self.get_goal(args)
-            }
-            "list_goals" => {
-                let args: ListGoalsArgs = parse_args(arguments)?;
-                self.list_goals(args)
+            "get_task" => {
+                let args: GetTaskArgs = parse_args(arguments)?;
+                self.get_task(args)
             }
             "query" => {
                 let args: QueryArgs = parse_args(arguments)?;
                 self.query(args)
             }
             other => Err(KanbanError::invalid_argument(format!(
-                "unknown action '{other}'; expected create_goal, add_task, add_item, update_goal, update_task, update_item, get_goal, list_goals or query"
+                "unknown action '{other}'; expected create_task, add_item, update_task, update_item, get_task or query"
             ))),
         }
     }
@@ -214,16 +199,15 @@ impl BaseTool for KanbanTool {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "create_goal", "add_task", "add_item", "update_goal",
-                        "update_task", "update_item", "get_goal", "list_goals", "query"
+                        "create_task", "add_item", "update_task",
+                        "update_item", "get_task", "query"
                     ],
                     "description": "The kanban operation to perform."
                 },
-                "goal_id": { "type": "string", "description": "Goal id (goal-<uuid-v7>)." },
                 "task_id": { "type": "string", "description": "Task id (task-<uuid-v7>)." },
                 "item_id": { "type": "string", "description": "Acceptance item id (item-<uuid-v7>)." },
-                "title": { "type": "string", "description": "Goal or task title (single line, max 40 characters)." },
-                "description": { "type": "string", "description": "Goal or task description." },
+                "title": { "type": "string", "description": "Task title (single line, max 40 characters)." },
+                "description": { "type": "string", "description": "Task description." },
                 "priority": {
                     "type": "string",
                     "enum": ["P0", "P1", "P2", "P3"],
@@ -231,13 +215,13 @@ impl BaseTool for KanbanTool {
                 },
                 "status": {
                     "type": "string",
-                    "description": "Target status. Goal: active|paused|done|cancelled. Task: pending|ready|running|blocked|verifying|failed|done|cancelled. Item: pending|in_progress|done|skipped."
+                    "description": "Target status. Task: pending|ready|running|blocked|verifying|failed|done|cancelled. Item: pending|in_progress|done|skipped."
                 },
                 "assignee": { "type": "string", "description": "Task assignee label." },
                 "depends_on": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Task ids in the same goal that must be done first."
+                    "description": "Task ids on the same board that must be done first."
                 },
                 "acceptance": {
                     "type": "array",
@@ -246,19 +230,56 @@ impl BaseTool for KanbanTool {
                 },
                 "notes": { "type": "string", "description": "Task notes and workspace-relative brief paths. Empty clears the section." },
                 "result": { "type": "string", "description": "Single-line summary with workspace-relative evidence paths." },
-                "reason": { "type": "string", "description": "Required for blocked/failed/cancelled; used for goal cancellation." },
+                "reason": { "type": "string", "description": "Required for blocked/failed/cancelled." },
                 "executor_task_id": { "type": "string", "description": "Background executor task id for running." },
                 "child_thread_id": { "type": "string", "description": "Executor child thread id for running." },
                 "verifier_task_id": { "type": "string", "description": "Verifier task id for verifying." },
                 "text": { "type": "string", "description": "Acceptance item text (single line, max 60 characters)." },
                 "view": {
                     "type": "string",
-                    "enum": ["summary", "full", "task"],
-                    "description": "get_goal view; defaults to summary."
+                    "enum": ["summary", "full"],
+                    "description": "get_task view; defaults to summary."
                 },
                 "ready_only": { "type": "boolean", "description": "query: return only tasks whose status is ready." }
             },
             "required": ["action"],
+            "allOf": [
+                {
+                    "if": {
+                        "properties": { "action": { "const": "create_task" } },
+                        "required": ["action"]
+                    },
+                    "then": { "required": ["title"] }
+                },
+                {
+                    "if": {
+                        "properties": { "action": { "const": "add_item" } },
+                        "required": ["action"]
+                    },
+                    "then": { "required": ["task_id", "text"] }
+                },
+                {
+                    "if": {
+                        "properties": { "action": { "const": "update_task" } },
+                        "required": ["action"]
+                    },
+                    "then": { "required": ["task_id"] }
+                },
+                {
+                    "if": {
+                        "properties": { "action": { "const": "update_item" } },
+                        "required": ["action"]
+                    },
+                    "then": { "required": ["task_id", "item_id"] }
+                },
+                {
+                    "if": {
+                        "properties": { "action": { "const": "get_task" } },
+                        "required": ["action"]
+                    },
+                    "then": { "required": ["task_id"] }
+                }
+            ],
             "additionalProperties": false
         })
     }
@@ -305,19 +326,7 @@ impl BaseTool for KanbanTool {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateGoalArgs {
-    /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
-    title: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    priority: Option<Priority>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AddTaskArgs {
-    goal_id: String,
+struct CreateTaskArgs {
     /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
     title: String,
     #[serde(default)]
@@ -338,7 +347,6 @@ struct AddTaskArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AddItemArgs {
-    goal_id: String,
     task_id: String,
     /// 单行文本，≤ [`MAX_ITEM_TEXT_CHARS`] 字符。
     text: String,
@@ -348,25 +356,7 @@ struct AddItemArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateGoalArgs {
-    goal_id: String,
-    #[serde(default)]
-    status: Option<GoalStatus>,
-    /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    priority: Option<Priority>,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UpdateTaskArgs {
-    goal_id: String,
     task_id: String,
     #[serde(default)]
     status: Option<TaskStatus>,
@@ -398,7 +388,6 @@ struct UpdateTaskArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateItemArgs {
-    goal_id: String,
     task_id: String,
     item_id: String,
     #[serde(default)]
@@ -410,35 +399,23 @@ struct UpdateItemArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-enum GoalViewKind {
+enum TaskViewKind {
     #[default]
     Summary,
     Full,
-    Task,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GetGoalArgs {
-    goal_id: String,
+struct GetTaskArgs {
+    task_id: String,
     #[serde(default)]
-    view: Option<GoalViewKind>,
-    #[serde(default)]
-    task_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListGoalsArgs {
-    #[serde(default)]
-    status: Option<GoalStatus>,
+    view: Option<TaskViewKind>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryArgs {
-    #[serde(default)]
-    goal_id: Option<String>,
     #[serde(default)]
     status: Option<TaskStatus>,
     #[serde(default)]
@@ -448,72 +425,6 @@ struct QueryArgs {
 }
 
 // ─── 视图 ──────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Serialize)]
-struct GoalView {
-    id: String,
-    title: String,
-    status: GoalStatus,
-    priority: Priority,
-    created: String,
-    updated: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    owner_session: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    task_counts: TaskCounts,
-}
-
-impl GoalView {
-    fn new(goal: &Goal) -> Self {
-        Self {
-            id: goal.id.clone(),
-            title: goal.title.clone(),
-            status: goal.status,
-            priority: goal.priority,
-            created: goal.created.clone(),
-            updated: goal.updated.clone(),
-            owner_session: goal.owner_session.clone(),
-            description: goal.description.clone(),
-            task_counts: TaskCounts::new(&goal.tasks),
-        }
-    }
-}
-
-#[derive(Debug, Default, Serialize)]
-struct TaskCounts {
-    total: usize,
-    pending: usize,
-    ready: usize,
-    running: usize,
-    blocked: usize,
-    verifying: usize,
-    failed: usize,
-    done: usize,
-    cancelled: usize,
-}
-
-impl TaskCounts {
-    fn new(tasks: &[Task]) -> Self {
-        let mut counts = Self {
-            total: tasks.len(),
-            ..Self::default()
-        };
-        for task in tasks {
-            match task.status {
-                TaskStatus::Pending => counts.pending += 1,
-                TaskStatus::Ready => counts.ready += 1,
-                TaskStatus::Running => counts.running += 1,
-                TaskStatus::Blocked => counts.blocked += 1,
-                TaskStatus::Verifying => counts.verifying += 1,
-                TaskStatus::Failed => counts.failed += 1,
-                TaskStatus::Done => counts.done += 1,
-                TaskStatus::Cancelled => counts.cancelled += 1,
-            }
-        }
-        counts
-    }
-}
 
 #[derive(Debug, Default, Serialize)]
 struct ItemCounts {
@@ -544,11 +455,14 @@ impl ItemCounts {
 
 #[derive(Debug, Serialize)]
 struct TaskView {
-    goal_id: String,
     id: String,
     title: String,
     status: TaskStatus,
     priority: Priority,
+    created: String,
+    updated: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     assignee: Option<String>,
     depends_on: Vec<String>,
@@ -570,14 +484,16 @@ struct TaskView {
 }
 
 impl TaskView {
-    fn new(goal: &Goal, task: &Task, done: &HashSet<&str>) -> Self {
+    fn new(task: &Task, done: &HashSet<&str>) -> Self {
         let (stale, unverified) = dispatch_flags(task);
         Self {
-            goal_id: goal.id.clone(),
             id: task.id.clone(),
             title: task.title.clone(),
             status: task.status,
             priority: task.priority,
+            created: task.created.clone(),
+            updated: task.updated.clone(),
+            owner_session: task.owner_session.clone(),
             assignee: task.assignee.clone(),
             depends_on: task.depends_on.clone(),
             attempts: task.attempts,
@@ -606,9 +522,9 @@ struct TaskDetail {
 }
 
 impl TaskDetail {
-    fn new(goal: &Goal, task: &Task, done: &HashSet<&str>) -> Self {
+    fn new(task: &Task, done: &HashSet<&str>) -> Self {
         Self {
-            summary: TaskView::new(goal, task, done),
+            summary: TaskView::new(task, done),
             description: task.description.clone(),
             notes: task.notes.clone(),
             items: task.items.iter().map(ItemView::new).collect(),
@@ -635,7 +551,6 @@ impl ItemView {
 
 #[derive(Debug, Serialize)]
 struct ReadyCandidate {
-    goal_id: String,
     task_id: String,
     title: String,
     status: TaskStatus,
@@ -701,15 +616,16 @@ fn clean_notes(value: String) -> Result<Option<String>, KanbanError> {
     Ok(notes)
 }
 
-fn find_task_index(goal: &Goal, task_id: &str) -> Result<usize, KanbanError> {
+fn find_task_index(board: &[Task], task_id: &str) -> Result<usize, KanbanError> {
     validate_task_id(task_id).map_err(KanbanError::invalid_argument)?;
-    goal.task_index(task_id).ok_or_else(|| {
-        KanbanError::not_found(format!("task {task_id} does not exist in goal {}", goal.id))
-    })
+    board
+        .iter()
+        .position(|task| task.id == task_id)
+        .ok_or_else(|| KanbanError::not_found(format!("task {task_id} does not exist")))
 }
 
 fn resolve_dependencies(
-    goal: &Goal,
+    board: &[Task],
     task_id: &str,
     dependencies: Vec<String>,
 ) -> Result<Vec<String>, KanbanError> {
@@ -722,7 +638,7 @@ fn resolve_dependencies(
                 "task {task_id} cannot depend on itself"
             )));
         }
-        if goal.task(&dependency).is_none() {
+        if board.iter().all(|task| task.id != dependency) {
             return Err(KanbanError::dependency_unmet(format!(
                 "task {task_id} depends on unknown task {dependency}"
             )));
@@ -737,34 +653,22 @@ fn resolve_dependencies(
     Ok(resolved)
 }
 
-fn next_task_id(goal: &Goal) -> String {
-    loop {
-        let candidate = new_task_id();
-        if goal.task(&candidate).is_none() {
-            return candidate;
-        }
-    }
-}
-
-fn next_item_id(goal: &Goal) -> String {
+/// item id 只在所属 task 内唯一；生成后只需避开该 task 已有 item。
+fn next_item_id(items: &[Item]) -> String {
     loop {
         let candidate = new_item_id();
-        if goal
-            .tasks
-            .iter()
-            .all(|task| task.item(&candidate).is_none())
-        {
+        if items.iter().all(|item| item.id != candidate) {
             return candidate;
         }
     }
 }
 
-fn ready_candidates(goal: &Goal, done: &HashSet<&str>) -> Vec<ReadyCandidate> {
-    if goal.status != GoalStatus::Active {
-        return Vec::new();
-    }
-    goal.tasks
-        .iter()
+/// ready 候选按 board 顺序返回（priority → created → id），不再有组级闸门。
+fn ready_candidates(board: &[Task], done: &HashSet<&str>) -> Vec<ReadyCandidate> {
+    let mut ordered: Vec<&Task> = board.iter().collect();
+    ordered.sort_by(|left, right| task_order(left, right));
+    ordered
+        .into_iter()
         .filter(|task| {
             matches!(
                 task.status,
@@ -773,7 +677,6 @@ fn ready_candidates(goal: &Goal, done: &HashSet<&str>) -> Vec<ReadyCandidate> {
                 && task.depends_on.iter().all(|id| done.contains(id.as_str()))
         })
         .map(|task| ReadyCandidate {
-            goal_id: goal.id.clone(),
             task_id: task.id.clone(),
             title: task.title.clone(),
             status: task.status,
@@ -796,32 +699,6 @@ fn dispatch_flags(task: &Task) -> (bool, bool) {
     }
 }
 
-fn stale_dispatches(goal: &Goal) -> Vec<String> {
-    goal.tasks
-        .iter()
-        .filter(|task| dispatch_flags(task).0)
-        .map(|task| task.id.clone())
-        .collect()
-}
-
-fn unverified_dispatches(goal: &Goal) -> Vec<String> {
-    goal.tasks
-        .iter()
-        .filter(|task| dispatch_flags(task).1)
-        .map(|task| task.id.clone())
-        .collect()
-}
-
-fn sort_goals(goals: &mut [Goal]) {
-    goals.sort_by(|left, right| {
-        left.priority
-            .rank()
-            .cmp(&right.priority.rank())
-            .then_with(|| left.created.cmp(&right.created))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-}
-
 fn task_transition_error(task: &Task, next: TaskStatus) -> KanbanError {
     let allowed = task
         .status
@@ -834,23 +711,6 @@ fn task_transition_error(task: &Task, next: TaskStatus) -> KanbanError {
         "task {} is {}; cannot move to {}. Allowed: {}",
         task.id,
         task.status.as_str(),
-        next.as_str(),
-        allowed
-    ))
-}
-
-fn goal_transition_error(goal: &Goal, next: GoalStatus) -> KanbanError {
-    let allowed = goal
-        .status
-        .allowed_next()
-        .iter()
-        .map(|status| status.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    KanbanError::invalid_transition(format!(
-        "goal {} is {}; cannot move to {}. Allowed: {}",
-        goal.id,
-        goal.status.as_str(),
         next.as_str(),
         allowed
     ))

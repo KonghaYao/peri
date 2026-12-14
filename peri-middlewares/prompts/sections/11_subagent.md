@@ -43,7 +43,7 @@ Choose the most specialized ID supplied by the frozen catalog hint or by a curre
 
 ## Writing the prompt
 
-When the details already exist, send a short plain-language prompt with the goal and task IDs or a file path. The recipient looks up the references with its own tools. For a standalone prompt, include the following details.
+When the details already exist, send a short plain-language prompt with the task IDs or a file path. The recipient looks up the references with its own tools. For a standalone prompt, include the following details.
 
 - Explain the **goal** and **why** — don't just list tasks
 - Include relevant **constraints** and **decisions already made**

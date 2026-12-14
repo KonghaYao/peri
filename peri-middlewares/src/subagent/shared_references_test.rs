@@ -105,7 +105,7 @@ impl Workspace {
     }
 }
 
-const BOARD_MARKER: &str = "shared-goal-visible-through-list";
+const BOARD_MARKER: &str = "shared-task-visible-through-query";
 const FILE_MARKER: &str = "brief-available-only-through-read";
 const DECOY: &str = "wrong-brief-from-working-directory";
 const BRIEF: &str = "docs/brief.md";
@@ -162,7 +162,7 @@ impl Script {
             return test_support::text_events("missing file reference");
         };
         let mut ids = assignment.split_whitespace().skip(1);
-        let (Some(goal), Some(task)) = (ids.next(), ids.next()) else {
+        let Some(task) = ids.next() else {
             return test_support::text_events("missing card reference");
         };
         match (self.lead, self.turn.fetch_add(1, Ordering::SeqCst)) {
@@ -170,7 +170,7 @@ impl Script {
                 ToolCallRequest::new(
                     "card-read",
                     "Kanban",
-                    json!({"action":"get_goal","goal_id":goal,"task_id":task,"view":"task"}),
+                    json!({"action":"get_task","task_id":task,"view":"full"}),
                 ),
                 ToolCallRequest::new("brief-read", "Read", json!({"file_path":path})),
             ]),
@@ -201,10 +201,10 @@ impl Script {
                     return test_support::tool_events(vec![ToolCallRequest::new(
                         "board-read",
                         "Kanban",
-                        json!({"action":"list_goals"}),
+                        json!({"action":"query"}),
                     )]);
                 }
-                let prompt = format!("Implement {goal} {task} {item}\nRead {path}");
+                let prompt = format!("Implement {task} {item}\nRead {path}");
                 test_support::tool_events(vec![ToolCallRequest::new(
                     "assign-work",
                     "Agent",
@@ -238,32 +238,28 @@ async fn kanban_lead_delegates_one_item_and_collects_worker_evidence() {
     })
     .await;
     workspace
-        .board(json!({"action":"create_goal","title":BOARD_MARKER}))
+        .board(json!({"action":"create_task","title":BOARD_MARKER}))
         .await;
-    let goal = workspace
-        .board(json!({"action":"create_goal","title":"Implement project"}))
-        .await;
-    let goal_id = goal["goal"]["id"].as_str().unwrap();
     let task = workspace
         .board(json!({
-            "action":"add_task", "goal_id":goal_id, "title":"Project checks",
+            "action":"create_task","title":"Project checks",
             "acceptance":[ITEM,OTHER_ITEM]
         }))
         .await;
-    let task_id = task["task"]["id"].as_str().unwrap();
+    let task_id = task["task"]["id"].as_str().unwrap().to_string();
     workspace
         .board(json!({
-            "action":"update_task", "goal_id":goal_id, "task_id":task_id, "status":"ready"
+            "action":"update_task", "task_id":task_id, "status":"ready"
         }))
         .await;
     let detail = workspace
         .board(json!({
-            "action":"get_goal", "goal_id":goal_id, "task_id":task_id, "view":"task"
+            "action":"get_task", "task_id":task_id, "view":"full"
         }))
         .await;
     let selected = detail["task"]["items"][0]["id"].as_str().unwrap();
     let brief = path.join(BRIEF);
-    let prompt = format!("Lead {goal_id} {task_id}\nRead {}", brief.display());
+    let prompt = format!("Lead {task_id}\nRead {}", brief.display());
     let calls = Arc::new(Mutex::new(Vec::new()));
     let observed = calls.clone();
     let models = AtomicUsize::new(0);
@@ -323,10 +319,7 @@ async fn kanban_lead_delegates_one_item_and_collects_worker_evidence() {
     assert_eq!(lead.prompt, prompt);
     assert_eq!(
         worker.prompt,
-        format!(
-            "Implement {goal_id} {task_id} {selected}\nRead {}",
-            brief.display()
-        )
+        format!("Implement {task_id} {selected}\nRead {}", brief.display())
     );
     for call in [lead, worker] {
         assert!(call.tools.iter().any(|tool| tool == "Kanban"));

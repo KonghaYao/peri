@@ -83,84 +83,42 @@ fn bind_dispatch_receipts(
 }
 
 impl KanbanTool {
-    pub(super) fn create_goal(
+    pub(super) fn create_task(
         &self,
-        args: CreateGoalArgs,
+        args: CreateTaskArgs,
         session_id: Option<&str>,
     ) -> Result<String, KanbanError> {
-        let title = require_title(args.title, "goal title")?;
+        let title = require_title(args.title, "task title")?;
         let _operation = self.store.begin_write(&self.cancelled)?;
-        let mut id = new_goal_id();
+        let mut board = self.store.load_board()?;
+
+        let mut id = new_task_id();
         for _ in 0..8 {
-            if !self.store.goal_path(&id)?.exists() {
+            if board.iter().all(|task| task.id != id) && !self.store.task_path(&id)?.exists() {
                 break;
             }
-            id = new_goal_id();
+            id = new_task_id();
         }
-        let path = self.store.goal_path(&id)?;
-        if path.exists() {
+        let path = self.store.task_path(&id)?;
+        if path.exists() || board.iter().any(|task| task.id == id) {
             return Err(KanbanError::new(
                 KanbanErrorKind::IoError,
-                "failed to allocate a unique goal id",
+                "failed to allocate a unique task id",
             ));
         }
 
-        let now = peri_time::now_utc_rfc3339();
-        let goal = Goal {
-            version: 1,
-            title,
-            id,
-            status: GoalStatus::Active,
-            priority: args.priority.unwrap_or_default(),
-            created: now.clone(),
-            updated: now,
-            owner_session: session_id.map(str::to_string),
-            description: clean_optional(args.description),
-            tasks: Vec::new(),
-        };
-        self.save_goal(&goal)?;
-        Ok(to_json(json!({
-            "updated": goal.updated,
-            "goal": GoalView::new(&goal),
-            "path": path.display().to_string(),
-        })))
-    }
-
-    pub(super) fn add_task(&self, args: AddTaskArgs) -> Result<String, KanbanError> {
-        let _operation = self.store.begin_write(&self.cancelled)?;
-        let mut goal = self.store.load_goal(&args.goal_id)?;
-        if goal.status.is_terminal() {
-            return Err(KanbanError::invalid_transition(format!(
-                "goal {} is {} and cannot accept new tasks",
-                goal.id,
-                goal.status.as_str()
-            )));
-        }
-        let title = require_title(args.title, "task title")?;
-        let task_id = next_task_id(&goal);
         let depends_on = match args.depends_on {
-            Some(dependencies) => resolve_dependencies(&goal, &task_id, dependencies)?,
+            Some(dependencies) => resolve_dependencies(&board, &id, dependencies)?,
             None => Vec::new(),
         };
         let notes = match args.notes {
             Some(notes) => clean_notes(notes)?,
             None => None,
         };
-
-        let mut used_item_ids: HashSet<String> = goal
-            .tasks
-            .iter()
-            .flat_map(|task| task.items.iter().map(|item| item.id.clone()))
-            .collect();
         let mut items = Vec::new();
         for text in args.acceptance.unwrap_or_default() {
             let text = require_item_text(text, "acceptance item text")?;
-            let item_id = loop {
-                let candidate = new_item_id();
-                if used_item_ids.insert(candidate.clone()) {
-                    break candidate;
-                }
-            };
+            let item_id = next_item_id(&items);
             items.push(Item {
                 id: item_id,
                 text,
@@ -168,11 +126,15 @@ impl KanbanTool {
             });
         }
 
+        let now = peri_time::now_utc_rfc3339();
         let task = Task {
-            id: task_id,
+            id,
             title,
             status: TaskStatus::Pending,
             priority: args.priority.unwrap_or_default(),
+            created: now.clone(),
+            updated: now,
+            owner_session: session_id.map(str::to_string),
             assignee: clean_optional(args.assignee),
             depends_on,
             attempts: 0,
@@ -185,158 +147,64 @@ impl KanbanTool {
             notes,
             items,
         };
-        goal.tasks.push(task);
-        self.check_no_cycle(&goal)?;
-        goal.updated = peri_time::now_utc_rfc3339();
-        self.save_goal(&goal)?;
+        board.push(task);
+        self.check_no_cycle(&board)?;
+        let task = board.last().expect("task was just pushed").clone();
+        self.save_task(&board, &task)?;
 
-        let done = goal.completed_task_ids();
-        let task = goal.tasks.last().expect("task was just pushed");
+        let done = completed_task_ids(&board);
         Ok(to_json(json!({
-            "updated": goal.updated,
-            "task": TaskView::new(&goal, task, &done),
-            "ready_candidates": ready_candidates(&goal, &done),
-            "path": self.path(&goal)?,
+            "updated": task.updated,
+            "task": TaskView::new(&task, &done),
+            "ready_candidates": ready_candidates(&board, &done),
+            "path": self.path(&task)?,
         })))
     }
 
     pub(super) fn add_item(&self, args: AddItemArgs) -> Result<String, KanbanError> {
+        validate_task_id(&args.task_id).map_err(KanbanError::invalid_argument)?;
         let _operation = self.store.begin_write(&self.cancelled)?;
-        let mut goal = self.store.load_goal(&args.goal_id)?;
-        let task_index = find_task_index(&goal, &args.task_id)?;
-        if goal.tasks[task_index].status.is_terminal() {
+        let mut board = self.store.load_board()?;
+        let task_index = find_task_index(&board, &args.task_id)?;
+        if board[task_index].status.is_terminal() {
             return Err(KanbanError::invalid_transition(format!(
                 "task {} is {}; acceptance items are frozen",
                 args.task_id,
-                goal.tasks[task_index].status.as_str()
+                board[task_index].status.as_str()
             )));
         }
         let text = require_item_text(args.text, "acceptance item text")?;
         let item = Item {
-            id: next_item_id(&goal),
+            id: next_item_id(&board[task_index].items),
             text,
             status: args.status.unwrap_or_default(),
         };
-        goal.tasks[task_index].items.push(item.clone());
-        goal.updated = peri_time::now_utc_rfc3339();
-        self.save_goal(&goal)?;
-        let done = goal.completed_task_ids();
-        let task = &goal.tasks[task_index];
+        board[task_index].items.push(item.clone());
+        board[task_index].updated = peri_time::now_utc_rfc3339();
+        let task = board[task_index].clone();
+        self.save_task(&board, &task)?;
+        let done = completed_task_ids(&board);
         Ok(to_json(json!({
             "item": ItemView::new(&item),
-            "updated": goal.updated,
-            "task": TaskView::new(&goal, task, &done),
-        })))
-    }
-
-    pub(super) fn update_goal(&self, args: UpdateGoalArgs) -> Result<String, KanbanError> {
-        let _operation = self.store.begin_write(&self.cancelled)?;
-        let mut goal = self.store.load_goal(&args.goal_id)?;
-        if goal.status.is_terminal() {
-            return Err(KanbanError::invalid_transition(format!(
-                "goal {} is {} and is immutable",
-                goal.id,
-                goal.status.as_str()
-            )));
-        }
-        if let Some(title) = args.title {
-            goal.title = require_title(title, "goal title")?;
-        }
-        if let Some(description) = args.description {
-            goal.description = clean_opt(description);
-        }
-        if let Some(priority) = args.priority {
-            goal.priority = priority;
-        }
-
-        let mut cancelled_tasks = Vec::new();
-        if let Some(status) = args.status {
-            if !goal.status.can_transition_to(status) {
-                return Err(goal_transition_error(&goal, status));
-            }
-            if args.reason.is_some() && status != GoalStatus::Cancelled {
-                return Err(KanbanError::invalid_argument(
-                    "reason is only accepted when cancelling a goal",
-                ));
-            }
-            match status {
-                GoalStatus::Done => {
-                    let blockers = goal.completion_blockers();
-                    if !blockers.is_empty() {
-                        return Err(KanbanError::invalid_transition(format!(
-                            "goal {} cannot be done: {}",
-                            goal.id,
-                            blockers.join("; ")
-                        )));
-                    }
-                }
-                GoalStatus::Cancelled => {
-                    let reason = clean_opt(args.reason.unwrap_or_default()).ok_or_else(|| {
-                        KanbanError::invalid_transition(format!(
-                            "goal {} cannot be cancelled without a reason",
-                            goal.id
-                        ))
-                    })?;
-                    let running: Vec<String> = goal
-                        .tasks
-                        .iter()
-                        .filter(|task| {
-                            matches!(task.status, TaskStatus::Running | TaskStatus::Verifying)
-                        })
-                        .map(|task| task.id.clone())
-                        .collect();
-                    if !running.is_empty() {
-                        return Err(KanbanError::invalid_transition(format!(
-                            "goal {} cannot be cancelled while tasks are running/verifying: {}",
-                            goal.id,
-                            running.join(", ")
-                        )));
-                    }
-                    for task in &mut goal.tasks {
-                        if !task.status.is_terminal() {
-                            task.status = TaskStatus::Cancelled;
-                            task.reason = Some(reason.clone());
-                            cancelled_tasks.push(task.id.clone());
-                        }
-                    }
-                }
-                GoalStatus::Active | GoalStatus::Paused => {
-                    if args.reason.is_some() {
-                        return Err(KanbanError::invalid_argument(
-                            "reason is only accepted when cancelling a goal",
-                        ));
-                    }
-                }
-            }
-            goal.status = status;
-        } else if args.reason.is_some() {
-            return Err(KanbanError::invalid_argument(
-                "reason is only accepted when cancelling a goal",
-            ));
-        }
-
-        goal.updated = peri_time::now_utc_rfc3339();
-        self.save_goal(&goal)?;
-        Ok(to_json(json!({
-            "updated": goal.updated,
-            "goal": GoalView::new(&goal),
-            "cancelled_tasks": cancelled_tasks,
+            "updated": task.updated,
+            "task": TaskView::new(&task, &done),
         })))
     }
 
     pub(super) fn update_task(&self, args: UpdateTaskArgs) -> Result<String, KanbanError> {
+        validate_task_id(&args.task_id).map_err(KanbanError::invalid_argument)?;
         let _operation = self.store.begin_write(&self.cancelled)?;
-        let mut goal = self.store.load_goal(&args.goal_id)?;
-        let index = find_task_index(&goal, &args.task_id)?;
-        let current = goal.tasks[index].status;
+        let mut board = self.store.load_board()?;
+        let index = find_task_index(&board, &args.task_id)?;
+        let current = board[index].status;
         let mut next = args.status.unwrap_or(current);
         if next != current && !current.can_transition_to(next) {
-            return Err(task_transition_error(&goal.tasks[index], next));
+            return Err(task_transition_error(&board[index], next));
         }
         // 同回执重放保持原状态：不重开执行、不累计 attempts，也不清理 verifier 回执。
         // 真实重试必须携带新的 executor/child id，仍走下面的 Running 路径。
         if is_dispatch_receipt_replay(
-            &goal.tasks[index],
+            &board[index],
             next,
             args.executor_task_id.as_deref(),
             args.child_thread_id.as_deref(),
@@ -348,9 +216,9 @@ impl KanbanTool {
             && (args.executor_task_id.is_some()
                 || args.child_thread_id.is_some()
                 || args.verifier_task_id.is_some()))
-        .then(|| goal.tasks[index].clone());
+        .then(|| board[index].clone());
         bind_dispatch_receipts(
-            &mut goal.tasks[index],
+            &mut board[index],
             next,
             args.executor_task_id,
             args.child_thread_id,
@@ -366,11 +234,11 @@ impl KanbanTool {
                     current.as_str()
                 )));
             }
-            let resolved = resolve_dependencies(&goal, &args.task_id, dependencies)?;
-            goal.tasks[index].depends_on = resolved;
-            self.check_no_cycle(&goal)?;
+            let resolved = resolve_dependencies(&board, &args.task_id, dependencies)?;
+            board[index].depends_on = resolved;
+            self.check_no_cycle(&board)?;
             if current == TaskStatus::Ready {
-                let unmet = goal.tasks[index].blocked_by(&goal);
+                let unmet = board[index].blocked_by(&board);
                 if !unmet.is_empty() {
                     if next == TaskStatus::Running {
                         return Err(KanbanError::dependency_unmet(format!(
@@ -395,7 +263,7 @@ impl KanbanTool {
         }
 
         {
-            let task = &mut goal.tasks[index];
+            let task = &mut board[index];
             if let Some(title) = args.title {
                 task.title = require_title(title, "task title")?;
             }
@@ -426,25 +294,17 @@ impl KanbanTool {
         }
 
         {
-            let task = &goal.tasks[index];
+            let task = &board[index];
             if next != current {
                 match next {
                     TaskStatus::Ready => {
-                        if goal.status != GoalStatus::Active {
-                            return Err(KanbanError::invalid_transition(format!(
-                                "goal {} is {}; task {} cannot enter ready",
-                                goal.id,
-                                goal.status.as_str(),
-                                task.id
-                            )));
-                        }
                         if !task.has_acceptance() {
                             return Err(KanbanError::missing_acceptance(format!(
                                 "task {} needs at least one acceptance item before ready",
                                 task.id
                             )));
                         }
-                        let unmet = task.blocked_by(&goal);
+                        let unmet = task.blocked_by(&board);
                         if !unmet.is_empty() {
                             return Err(KanbanError::dependency_unmet(format!(
                                 "task {} dependencies are not done: {}",
@@ -454,21 +314,13 @@ impl KanbanTool {
                         }
                     }
                     TaskStatus::Running => {
-                        if goal.status != GoalStatus::Active {
-                            return Err(KanbanError::invalid_transition(format!(
-                                "goal {} is {}; task {} cannot enter running",
-                                goal.id,
-                                goal.status.as_str(),
-                                task.id
-                            )));
-                        }
                         if !task.has_acceptance() {
                             return Err(KanbanError::missing_acceptance(format!(
                                 "task {} needs at least one acceptance item before running",
                                 task.id
                             )));
                         }
-                        let unmet = task.blocked_by(&goal);
+                        let unmet = task.blocked_by(&board);
                         if !unmet.is_empty() {
                             return Err(KanbanError::dependency_unmet(format!(
                                 "task {} dependencies are not done: {}",
@@ -511,7 +363,7 @@ impl KanbanTool {
         }
 
         {
-            let task = &mut goal.tasks[index];
+            let task = &mut board[index];
             if !next.retains_reason() {
                 task.reason = None;
             }
@@ -526,50 +378,52 @@ impl KanbanTool {
             }
             task.status = next;
         }
-        if replay.as_ref() != Some(&goal.tasks[index]) {
-            goal.updated = peri_time::now_utc_rfc3339();
-            self.save_goal(&goal)?;
-        }
+        let task = if replay.as_ref() != Some(&board[index]) {
+            board[index].updated = peri_time::now_utc_rfc3339();
+            let task = board[index].clone();
+            self.save_task(&board, &task)?;
+            task
+        } else {
+            board[index].clone()
+        };
 
-        let done = goal.completed_task_ids();
-        let task = &goal.tasks[index];
+        let done = completed_task_ids(&board);
         Ok(to_json(json!({
-            "updated": goal.updated,
-            "task": TaskView::new(&goal, task, &done),
-            "ready_candidates": ready_candidates(&goal, &done),
+            "updated": task.updated,
+            "task": TaskView::new(&task, &done),
+            "ready_candidates": ready_candidates(&board, &done),
             "auto_pending": dependency_reset,
-            "path": self.path(&goal)?,
+            "path": self.path(&task)?,
         })))
     }
 
     pub(super) fn update_item(&self, args: UpdateItemArgs) -> Result<String, KanbanError> {
+        validate_task_id(&args.task_id).map_err(KanbanError::invalid_argument)?;
+        validate_item_id(&args.item_id).map_err(KanbanError::invalid_argument)?;
         let _operation = self.store.begin_write(&self.cancelled)?;
-        let mut goal = self.store.load_goal(&args.goal_id)?;
-        let task_index = find_task_index(&goal, &args.task_id)?;
-        if goal.tasks[task_index].status.is_terminal() {
+        let mut board = self.store.load_board()?;
+        let task_index = find_task_index(&board, &args.task_id)?;
+        if board[task_index].status.is_terminal() {
             return Err(KanbanError::invalid_transition(format!(
                 "task {} is {}; acceptance items are frozen",
                 args.task_id,
-                goal.tasks[task_index].status.as_str()
+                board[task_index].status.as_str()
             )));
         }
-        validate_item_id(&args.item_id).map_err(KanbanError::invalid_argument)?;
-        let item_index = goal.tasks[task_index]
-            .item_index(&args.item_id)
-            .ok_or_else(|| {
-                KanbanError::not_found(format!(
-                    "item {} does not exist in task {}",
-                    args.item_id, args.task_id
-                ))
-            })?;
-        let current = goal.tasks[task_index].items[item_index].status;
+        let item_index = board[task_index].item_index(&args.item_id).ok_or_else(|| {
+            KanbanError::not_found(format!(
+                "item {} does not exist in task {}",
+                args.item_id, args.task_id
+            ))
+        })?;
+        let current = board[task_index].items[item_index].status;
         let new_text = match args.text {
             Some(text) => Some(require_item_text(text, "acceptance item text")?),
             None => None,
         };
         let text_changed = new_text
             .as_deref()
-            .is_some_and(|text| text != goal.tasks[task_index].items[item_index].text);
+            .is_some_and(|text| text != board[task_index].items[item_index].text);
         let next = match args.status {
             Some(status) => status,
             // 文本变化意味着旧验收结论不再成立；未显式指定状态时重开终态 item。
@@ -594,123 +448,70 @@ impl KanbanTool {
             )));
         }
         if let Some(text) = new_text {
-            goal.tasks[task_index].items[item_index].text = text;
+            board[task_index].items[item_index].text = text;
         }
-        goal.tasks[task_index].items[item_index].status = next;
-        goal.updated = peri_time::now_utc_rfc3339();
-        self.save_goal(&goal)?;
-        let done = goal.completed_task_ids();
-        let task = &goal.tasks[task_index];
+        board[task_index].items[item_index].status = next;
+        board[task_index].updated = peri_time::now_utc_rfc3339();
+        let task = board[task_index].clone();
+        self.save_task(&board, &task)?;
+        let done = completed_task_ids(&board);
         let item = &task.items[item_index];
         Ok(to_json(json!({
             "item": ItemView::new(item),
-            "updated": goal.updated,
-            "task": TaskView::new(&goal, task, &done),
+            "updated": task.updated,
+            "task": TaskView::new(&task, &done),
         })))
     }
 
-    pub(super) fn get_goal(&self, args: GetGoalArgs) -> Result<String, KanbanError> {
+    pub(super) fn get_task(&self, args: GetTaskArgs) -> Result<String, KanbanError> {
+        validate_task_id(&args.task_id).map_err(KanbanError::invalid_argument)?;
         let _operation = self.operation_lock.lock();
-        let goal = self.store.load_goal(&args.goal_id)?;
-        let view = args.view.unwrap_or(GoalViewKind::Summary);
-        if args.task_id.is_some() && view != GoalViewKind::Task {
-            return Err(KanbanError::invalid_argument(
-                "task_id is only accepted with view=task",
-            ));
-        }
-
-        let done = goal.completed_task_ids();
-        let mut response = json!({
-            "goal": GoalView::new(&goal),
-            "ready_candidates": ready_candidates(&goal, &done),
-            "stale_dispatches": stale_dispatches(&goal),
-            "unverified_dispatches": unverified_dispatches(&goal),
-        });
-        match view {
-            GoalViewKind::Summary => {
-                let tasks: Vec<TaskView> = goal
-                    .tasks
-                    .iter()
-                    .map(|task| TaskView::new(&goal, task, &done))
-                    .collect();
-                response["tasks"] = json!(tasks);
-            }
-            GoalViewKind::Full => {
-                let tasks: Vec<TaskDetail> = goal
-                    .tasks
-                    .iter()
-                    .map(|task| TaskDetail::new(&goal, task, &done))
-                    .collect();
-                response["tasks"] = json!(tasks);
-            }
-            GoalViewKind::Task => {
-                let task_id = args
-                    .task_id
-                    .as_deref()
-                    .ok_or_else(|| KanbanError::invalid_argument("view=task requires task_id"))?;
-                let index = find_task_index(&goal, task_id)?;
-                response["task"] = json!(TaskDetail::new(&goal, &goal.tasks[index], &done));
-            }
-        }
+        let board = self.store.load_board()?;
+        let index = find_task_index(&board, &args.task_id)?;
+        let done = completed_task_ids(&board);
+        let task = &board[index];
+        let view = args.view.unwrap_or_default();
+        let response = match view {
+            TaskViewKind::Summary => json!({ "task": TaskView::new(task, &done) }),
+            TaskViewKind::Full => json!({ "task": TaskDetail::new(task, &done) }),
+        };
         Ok(to_json(response))
-    }
-
-    pub(super) fn list_goals(&self, args: ListGoalsArgs) -> Result<String, KanbanError> {
-        let _operation = self.operation_lock.lock();
-        let mut goals = self.store.load_all_goals()?;
-        if let Some(status) = args.status {
-            goals.retain(|goal| goal.status == status);
-        }
-        sort_goals(&mut goals);
-        let total = goals.len();
-        let views: Vec<GoalView> = goals.iter().map(GoalView::new).collect();
-        Ok(to_json(json!({
-            "goals": views,
-            "total": total,
-        })))
     }
 
     pub(super) fn query(&self, args: QueryArgs) -> Result<String, KanbanError> {
         let _operation = self.operation_lock.lock();
-        let mut goals = match args.goal_id {
-            Some(goal_id) => vec![self.store.load_goal(&goal_id)?],
-            None => self.store.load_all_goals()?,
-        };
-        sort_goals(&mut goals);
+        // load_board 已按 priority → created → id 稳定排序。
+        let board = self.store.load_board()?;
+        let done = completed_task_ids(&board);
 
         let ready_only = args.ready_only.unwrap_or(false);
         let mut tasks = Vec::new();
-        let mut candidates = Vec::new();
-        for goal in &goals {
-            let done = goal.completed_task_ids();
-            for task in &goal.tasks {
-                if let Some(status) = args.status {
-                    if task.status != status {
-                        continue;
-                    }
-                }
-                if let Some(assignee) = &args.assignee {
-                    if task.assignee.as_deref() != Some(assignee.as_str()) {
-                        continue;
-                    }
-                }
-                if ready_only && task.status != TaskStatus::Ready {
+        for task in &board {
+            if let Some(status) = args.status {
+                if task.status != status {
                     continue;
                 }
-                tasks.push(TaskView::new(goal, task, &done));
             }
-            candidates.extend(ready_candidates(goal, &done));
+            if let Some(assignee) = &args.assignee {
+                if task.assignee.as_deref() != Some(assignee.as_str()) {
+                    continue;
+                }
+            }
+            if ready_only && task.status != TaskStatus::Ready {
+                continue;
+            }
+            tasks.push(TaskView::new(task, &done));
         }
         let total = tasks.len();
         Ok(to_json(json!({
             "tasks": tasks,
-            "ready_candidates": candidates,
+            "ready_candidates": ready_candidates(&board, &done),
             "total": total,
         })))
     }
 
-    pub(super) fn check_no_cycle(&self, goal: &Goal) -> Result<(), KanbanError> {
-        if let Some(cycle) = find_dependency_cycle(goal) {
+    pub(super) fn check_no_cycle(&self, board: &[Task]) -> Result<(), KanbanError> {
+        if let Some(cycle) = find_dependency_cycle(board) {
             return Err(KanbanError::dependency_cycle(format!(
                 "dependency cycle: {}",
                 cycle.join(" -> ")
@@ -719,7 +520,7 @@ impl KanbanTool {
         Ok(())
     }
 
-    pub(super) fn path(&self, goal: &Goal) -> Result<String, KanbanError> {
-        Ok(self.store.goal_path(&goal.id)?.display().to_string())
+    pub(super) fn path(&self, task: &Task) -> Result<String, KanbanError> {
+        Ok(self.store.task_path(&task.id)?.display().to_string())
     }
 }

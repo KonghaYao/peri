@@ -842,14 +842,13 @@ msg-todo-available =  (可开始)
 
 # ---- Coordinator footer（看板摘要占用原 todo 行）----
 footer-kanban-loading = 正在加载工作区看板…
-footer-kanban-empty = 当前工作区看板没有目标
-footer-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建目标
+footer-kanban-empty = 当前工作区看板没有任务
+footer-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建任务
 footer-kanban-disabled = 当前会话未启用 Kanban
 footer-kanban-error = 看板不可用：{ $message }
-footer-kanban-goal = { $title }
 footer-kanban-task = { $title }
 footer-kanban-more = … 还有 { $count } 项未显示
-footer-kanban-counts = { $goals } 个目标 · { $tasks } 个任务 · { $running } 个进行中
+footer-kanban-counts = { $tasks } 个任务 · { $running } 个进行中
 footer-kanban-click-hint = 点击行展开/收起
 
 # ---- @image 行（image-p0-p1-spec §4 T4）----
@@ -1690,16 +1689,15 @@ mermaid-detail-copied = 已复制图源码。
 # ---- Kanban 面板 ----
 
 panel-title-kanban = 看板
-panel-desc-kanban = 工作区目标看板
+panel-desc-kanban = 工作区任务看板
 panel-kanban-loading = 正在加载工作区看板…
-panel-kanban-empty = 当前工作区看板没有目标
-panel-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建目标
+panel-kanban-empty = 当前工作区看板没有任务
+panel-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建任务
 panel-kanban-disabled = 当前会话未启用 Kanban
 panel-kanban-disabled-hint = 启用 coordinator-v1 后新建会话
 panel-kanban-error = 看板不可用：{ $message }
 panel-kanban-error-path =   位置 { $path }
-panel-kanban-goal-header = { $title }  [{ $status } · { $priority } · { $updated }]
-panel-kanban-task-header = { $title }  [{ $status } · { $priority }]
+panel-kanban-task-header = { $title }  [{ $status } · { $priority } · { $updated }]
 panel-kanban-task-meta = id { $id } · 执行者 { $assignee } · 依赖 { $depends } · 尝试 { $attempts }
 panel-kanban-task-blocked = 阻塞于 { $blocked }
 panel-kanban-task-stale = 分派引用已失效

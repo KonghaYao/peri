@@ -1,109 +1,96 @@
 //! 严格 Markdown parser / writer（设计 §4）。
 //!
-//! 读取不做自动修复：未知字段、未知 H2/H3、重复 id、悬空依赖与依赖环都返回带
-//! 文件路径与行号的错误。写入只生成 parser 能重新读取的规范文本。
+//! 读取不做自动修复：未知字段、未知 H2/H3、重复 item id、自依赖与重复依赖都返回
+//! 带文件路径与行号的错误；跨文件依赖存在性与依赖环由整板校验报告。写入只生成
+//! parser 能重新读取的规范文本。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::types::{
-    find_dependency_cycle, is_h2_like, is_h2_line, normalize_notes, notes_contains_h2, single_line,
-    validate_goal_id, validate_goal_structure, validate_item_id, validate_task_id,
-    validate_timestamp, Goal, GoalStatus, Item, ItemStatus, KanbanError, Priority, Task,
-    TaskStatus,
+    is_h2_like, is_h2_line, normalize_notes, notes_contains_h2, single_line, validate_item_id,
+    validate_task_id, validate_task_structure, validate_timestamp, Item, ItemStatus, KanbanError,
+    Priority, Task, TaskStatus,
 };
 
-const GOAL_HEADER: &str = "# Goal: ";
-const TASK_HEADER: &str = "## Task: ";
+const TASK_HEADER: &str = "# Task: ";
 const ACCEPTANCE_HEADER: &str = "### Acceptance";
 const NOTES_HEADER: &str = "### Notes";
 
 /// 从内存文本解析（无文件上下文）。
-pub fn parse_goal(content: &str) -> Result<Goal, KanbanError> {
+pub fn parse_task(content: &str) -> Result<Task, KanbanError> {
     parse_inner(content, None)
 }
 
 /// 从文件文本解析：错误携带路径与行号。
-pub fn parse_goal_at(path: &Path, content: &str) -> Result<Goal, KanbanError> {
+pub fn parse_task_at(path: &Path, content: &str) -> Result<Task, KanbanError> {
     parse_inner(content, Some(path))
 }
 
 /// 写入规范 Markdown。结构不合法时拒绝生成无法回读的文本。
-pub fn render_goal(goal: &Goal) -> Result<String, KanbanError> {
-    validate_goal_structure(goal)?;
+pub fn render_task(task: &Task) -> Result<String, KanbanError> {
+    validate_task_structure(task)?;
 
     let mut out = String::new();
-    out.push_str(GOAL_HEADER);
-    out.push_str(&single_line(&goal.title));
+    out.push_str(TASK_HEADER);
+    out.push_str(&single_line(&task.title));
     out.push_str("\n\n");
-    out.push_str(&format!("- version: {}\n", goal.version));
-    out.push_str(&format!("- id: {}\n", goal.id));
-    out.push_str(&format!("- status: {}\n", goal.status.as_str()));
-    out.push_str(&format!("- priority: {}\n", goal.priority.as_str()));
-    out.push_str(&format!("- created: {}\n", goal.created));
-    out.push_str(&format!("- updated: {}\n", goal.updated));
-    push_optional_metadata(&mut out, "owner_session", goal.owner_session.as_deref());
-    push_optional_metadata(&mut out, "description", goal.description.as_deref());
+    out.push_str(&format!("- id: {}\n", task.id));
+    out.push_str(&format!("- status: {}\n", task.status.as_str()));
+    out.push_str(&format!("- priority: {}\n", task.priority.as_str()));
+    out.push_str(&format!("- created: {}\n", task.created));
+    out.push_str(&format!("- updated: {}\n", task.updated));
+    push_optional_metadata(&mut out, "owner_session", task.owner_session.as_deref());
+    push_optional_metadata(&mut out, "assignee", task.assignee.as_deref());
+    out.push_str("- depends_on:");
+    if !task.depends_on.is_empty() {
+        out.push(' ');
+        out.push_str(&task.depends_on.join(", "));
+    }
+    out.push('\n');
+    out.push_str(&format!("- attempts: {}\n", task.attempts));
+    push_optional_metadata(
+        &mut out,
+        "executor_task_id",
+        task.executor_task_id.as_deref(),
+    );
+    push_optional_metadata(&mut out, "child_thread_id", task.child_thread_id.as_deref());
+    push_optional_metadata(
+        &mut out,
+        "verifier_task_id",
+        task.verifier_task_id.as_deref(),
+    );
+    push_optional_metadata(&mut out, "result", task.result.as_deref());
+    push_optional_metadata(&mut out, "reason", task.reason.as_deref());
+    push_optional_metadata(&mut out, "description", task.description.as_deref());
 
-    for task in &goal.tasks {
+    if !task.items.is_empty() {
         out.push('\n');
-        out.push_str(TASK_HEADER);
-        out.push_str(&single_line(&task.title));
+        out.push_str(ACCEPTANCE_HEADER);
         out.push_str("\n\n");
-        out.push_str(&format!("- id: {}\n", task.id));
-        out.push_str(&format!("- status: {}\n", task.status.as_str()));
-        out.push_str(&format!("- priority: {}\n", task.priority.as_str()));
-        push_optional_metadata(&mut out, "assignee", task.assignee.as_deref());
-        out.push_str("- depends_on:");
-        if !task.depends_on.is_empty() {
+        for item in &task.items {
+            out.push_str("- [");
+            out.push_str(item.status.checkbox());
+            out.push_str("] ");
+            out.push_str(&item.id);
             out.push(' ');
-            out.push_str(&task.depends_on.join(", "));
+            out.push_str(&single_line(&item.text));
+            out.push('\n');
+        }
+    }
+
+    if let Some(notes) = task.notes.as_deref().and_then(normalize_notes) {
+        if notes_contains_h2(&notes) {
+            return Err(KanbanError::invalid_argument(format!(
+                "task {} notes must not contain an H2 heading",
+                task.id
+            )));
         }
         out.push('\n');
-        out.push_str(&format!("- attempts: {}\n", task.attempts));
-        push_optional_metadata(
-            &mut out,
-            "executor_task_id",
-            task.executor_task_id.as_deref(),
-        );
-        push_optional_metadata(&mut out, "child_thread_id", task.child_thread_id.as_deref());
-        push_optional_metadata(
-            &mut out,
-            "verifier_task_id",
-            task.verifier_task_id.as_deref(),
-        );
-        push_optional_metadata(&mut out, "result", task.result.as_deref());
-        push_optional_metadata(&mut out, "reason", task.reason.as_deref());
-        push_optional_metadata(&mut out, "description", task.description.as_deref());
-
-        if !task.items.is_empty() {
-            out.push('\n');
-            out.push_str(ACCEPTANCE_HEADER);
-            out.push_str("\n\n");
-            for item in &task.items {
-                out.push_str("- [");
-                out.push_str(item.status.checkbox());
-                out.push_str("] ");
-                out.push_str(&item.id);
-                out.push(' ');
-                out.push_str(&single_line(&item.text));
-                out.push('\n');
-            }
-        }
-
-        if let Some(notes) = task.notes.as_deref().and_then(normalize_notes) {
-            if notes_contains_h2(&notes) {
-                return Err(KanbanError::invalid_argument(format!(
-                    "task {} notes must not contain an H2 heading",
-                    task.id
-                )));
-            }
-            out.push('\n');
-            out.push_str(NOTES_HEADER);
-            out.push_str("\n\n");
-            out.push_str(&notes);
-            out.push('\n');
-        }
+        out.push_str(NOTES_HEADER);
+        out.push_str("\n\n");
+        out.push_str(&notes);
+        out.push('\n');
     }
     Ok(out)
 }
@@ -126,34 +113,20 @@ fn push_optional_metadata(out: &mut String, key: &str, value: Option<&str>) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
-    GoalMeta,
     TaskMeta,
     Acceptance,
     Notes,
-}
-
-struct GoalDraft {
-    title: String,
-    version: Option<u32>,
-    version_line: Option<usize>,
-    id: Option<String>,
-    status: Option<GoalStatus>,
-    priority: Option<Priority>,
-    created: Option<String>,
-    updated: Option<String>,
-    owner_session: Option<String>,
-    description: Option<String>,
-    seen_keys: HashSet<String>,
-    tasks: Vec<Task>,
 }
 
 struct TaskDraft {
     header_line: usize,
     title: String,
     id: Option<String>,
-    id_line: Option<usize>,
     status: Option<TaskStatus>,
     priority: Option<Priority>,
+    created: Option<String>,
+    updated: Option<String>,
+    owner_session: Option<String>,
     assignee: Option<String>,
     depends_on: Vec<String>,
     depends_line: Option<usize>,
@@ -174,97 +147,62 @@ struct TaskDraft {
 struct Parser<'a> {
     source: Option<&'a Path>,
     lines: Vec<&'a str>,
-    goal: GoalDraft,
-    task: Option<TaskDraft>,
+    task: TaskDraft,
     section: Section,
-    seen_ids: HashSet<String>,
-    task_lines: HashMap<String, usize>,
-    dependency_lines: HashMap<String, usize>,
+    item_ids: HashSet<String>,
 }
 
 impl<'a> Parser<'a> {
-    fn run(mut self) -> Result<Goal, KanbanError> {
+    fn run(mut self) -> Result<Task, KanbanError> {
         let mut index = 1;
         while index < self.lines.len() {
             let line_number = index + 1;
             let text = self.lines[index];
 
             if self.section == Section::Notes {
-                if !is_h2_line(text) {
-                    if is_h2_like(text) {
-                        return Err(parse_error(
-                            self.source,
-                            line_number,
-                            "notes must not contain an H2 heading",
-                        ));
-                    }
-                    if let Some(task) = self.task.as_mut() {
-                        task.notes.push(text.to_string());
-                        index += 1;
-                        continue;
-                    }
+                if is_h2_like(text) {
                     return Err(parse_error(
                         self.source,
                         line_number,
-                        "notes section outside a task",
+                        "notes must not contain an H2 heading",
                     ));
                 }
-                // Notes 遇到下一个 H2 结束；H3 在 Notes 中是自由文本（设计 §4 规则 5）。
-                self.section = Section::TaskMeta;
-            }
-
-            if is_h2_line(text) {
-                self.finish_task()?;
-                let Some(title) = text.strip_prefix(TASK_HEADER) else {
-                    return Err(parse_error(
-                        self.source,
-                        line_number,
-                        format!("unknown H2 heading '{text}'"),
-                    ));
-                };
-                let title = title.trim();
-                if title.is_empty() {
-                    return Err(parse_error(
-                        self.source,
-                        line_number,
-                        "task title must not be empty",
-                    ));
-                }
-                self.task = Some(TaskDraft::new(title.to_string(), line_number));
-                self.section = Section::TaskMeta;
+                // Notes 是自由文本直到文件末尾；H3 在 Notes 中同样是自由文本。
+                self.task.notes.push(text.to_string());
                 index += 1;
                 continue;
             }
 
+            if is_h2_line(text) {
+                return Err(parse_error(
+                    self.source,
+                    line_number,
+                    format!("H2 heading is not allowed: '{text}'"),
+                ));
+            }
+
             if text.starts_with("### ") {
-                let Some(task) = self.task.as_mut() else {
-                    return Err(parse_error(
-                        self.source,
-                        line_number,
-                        "H3 section outside a task",
-                    ));
-                };
                 match text {
                     ACCEPTANCE_HEADER => {
-                        if task.acceptance_seen {
+                        if self.task.acceptance_seen {
                             return Err(parse_error(
                                 self.source,
                                 line_number,
                                 "duplicate '### Acceptance' section",
                             ));
                         }
-                        task.acceptance_seen = true;
+                        self.task.acceptance_seen = true;
                         self.section = Section::Acceptance;
                     }
                     NOTES_HEADER => {
-                        if task.notes_seen {
+                        if self.task.notes_seen {
                             return Err(parse_error(
                                 self.source,
                                 line_number,
                                 "duplicate '### Notes' section",
                             ));
                         }
-                        task.notes_seen = true;
+                        self.task.notes_seen = true;
                         self.section = Section::Notes;
                     }
                     other => {
@@ -280,30 +218,21 @@ impl<'a> Parser<'a> {
             }
 
             match self.section {
-                Section::GoalMeta | Section::TaskMeta => {
+                Section::TaskMeta => {
                     if text.trim().is_empty() {
                         index += 1;
                         continue;
                     }
                     if text.starts_with('#') {
-                        let section = if self.task.is_some() {
-                            "task metadata"
-                        } else {
-                            "goal metadata"
-                        };
                         return Err(parse_error(
                             self.source,
                             line_number,
-                            format!("unexpected heading in {section} '{text}'"),
+                            format!("unexpected heading in task metadata '{text}'"),
                         ));
                     }
                     let (key, value) = split_metadata(text)
                         .map_err(|message| parse_error(self.source, line_number, message))?;
-                    if self.task.is_some() {
-                        self.apply_task_metadata(key, value, line_number)?;
-                    } else {
-                        self.apply_goal_metadata(key, value, line_number)?;
-                    }
+                    self.apply_metadata(key, value, line_number)?;
                 }
                 Section::Acceptance => {
                     if text.trim().is_empty() {
@@ -317,98 +246,16 @@ impl<'a> Parser<'a> {
             index += 1;
         }
 
-        self.finish_task()?;
-        self.finish_goal()
+        self.finish_task()
     }
 
-    fn apply_goal_metadata(
+    fn apply_metadata(
         &mut self,
         key: &str,
         value: &str,
         line_number: usize,
     ) -> Result<(), KanbanError> {
-        if !self.goal.seen_keys.insert(key.to_string()) {
-            return Err(parse_error(
-                self.source,
-                line_number,
-                format!("duplicate goal field '{key}'"),
-            ));
-        }
-        match key {
-            "version" => {
-                let version = value.parse::<u32>().map_err(|_| {
-                    parse_error(
-                        self.source,
-                        line_number,
-                        format!("goal version must be an integer: {value}"),
-                    )
-                })?;
-                self.goal.version = Some(version);
-                self.goal.version_line = Some(line_number);
-            }
-            "id" => {
-                validate_goal_id(value)
-                    .map_err(|message| parse_error(self.source, line_number, message))?;
-                if !self.seen_ids.insert(value.to_string()) {
-                    return Err(parse_error(
-                        self.source,
-                        line_number,
-                        format!("duplicate id '{value}'"),
-                    ));
-                }
-                self.goal.id = Some(value.to_string());
-            }
-            "status" => {
-                self.goal.status = Some(
-                    GoalStatus::parse(value)
-                        .map_err(|message| parse_error(self.source, line_number, message))?,
-                );
-            }
-            "priority" => {
-                self.goal.priority = Some(
-                    value
-                        .parse::<Priority>()
-                        .map_err(|message| parse_error(self.source, line_number, message))?,
-                );
-            }
-            "created" => {
-                validate_timestamp(value)
-                    .map_err(|message| parse_error(self.source, line_number, message))?;
-                self.goal.created = Some(value.to_string());
-            }
-            "updated" => {
-                validate_timestamp(value)
-                    .map_err(|message| parse_error(self.source, line_number, message))?;
-                self.goal.updated = Some(value.to_string());
-            }
-            "owner_session" => {
-                self.goal.owner_session = non_empty(value);
-            }
-            "description" => {
-                self.goal.description = non_empty(value);
-            }
-            other => {
-                return Err(parse_error(
-                    self.source,
-                    line_number,
-                    format!("unknown goal field '{other}'"),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn apply_task_metadata(
-        &mut self,
-        key: &str,
-        value: &str,
-        line_number: usize,
-    ) -> Result<(), KanbanError> {
-        let task = self
-            .task
-            .as_mut()
-            .expect("task metadata requires a current task");
-        if !task.seen_keys.insert(key.to_string()) {
+        if !self.task.seen_keys.insert(key.to_string()) {
             return Err(parse_error(
                 self.source,
                 line_number,
@@ -419,32 +266,44 @@ impl<'a> Parser<'a> {
             "id" => {
                 validate_task_id(value)
                     .map_err(|message| parse_error(self.source, line_number, message))?;
-                task.id = Some(value.to_string());
-                task.id_line = Some(line_number);
+                self.task.id = Some(value.to_string());
             }
             "status" => {
-                task.status = Some(
+                self.task.status = Some(
                     TaskStatus::parse(value)
                         .map_err(|message| parse_error(self.source, line_number, message))?,
                 );
             }
             "priority" => {
-                task.priority = Some(
+                self.task.priority = Some(
                     value
                         .parse::<Priority>()
                         .map_err(|message| parse_error(self.source, line_number, message))?,
                 );
             }
+            "created" => {
+                validate_timestamp(value)
+                    .map_err(|message| parse_error(self.source, line_number, message))?;
+                self.task.created = Some(value.to_string());
+            }
+            "updated" => {
+                validate_timestamp(value)
+                    .map_err(|message| parse_error(self.source, line_number, message))?;
+                self.task.updated = Some(value.to_string());
+            }
+            "owner_session" => {
+                self.task.owner_session = non_empty(value);
+            }
             "assignee" => {
-                task.assignee = non_empty(value);
+                self.task.assignee = non_empty(value);
             }
             "depends_on" => {
-                task.depends_line = Some(line_number);
-                task.depends_on = parse_dependencies(value)
+                self.task.depends_line = Some(line_number);
+                self.task.depends_on = parse_dependencies(value)
                     .map_err(|message| parse_error(self.source, line_number, message))?;
             }
             "attempts" => {
-                task.attempts = Some(value.parse::<u32>().map_err(|_| {
+                self.task.attempts = Some(value.parse::<u32>().map_err(|_| {
                     parse_error(
                         self.source,
                         line_number,
@@ -453,22 +312,22 @@ impl<'a> Parser<'a> {
                 })?);
             }
             "executor_task_id" => {
-                task.executor_task_id = non_empty(value);
+                self.task.executor_task_id = non_empty(value);
             }
             "child_thread_id" => {
-                task.child_thread_id = non_empty(value);
+                self.task.child_thread_id = non_empty(value);
             }
             "verifier_task_id" => {
-                task.verifier_task_id = non_empty(value);
+                self.task.verifier_task_id = non_empty(value);
             }
             "result" => {
-                task.result = non_empty(value).map(|value| single_line(&value));
+                self.task.result = non_empty(value).map(|value| single_line(&value));
             }
             "reason" => {
-                task.reason = non_empty(value).map(|value| single_line(&value));
+                self.task.reason = non_empty(value).map(|value| single_line(&value));
             }
             "description" => {
-                task.description = non_empty(value).map(|value| single_line(&value));
+                self.task.description = non_empty(value).map(|value| single_line(&value));
             }
             other => {
                 return Err(parse_error(
@@ -525,18 +384,14 @@ impl<'a> Parser<'a> {
                 "acceptance item text must not be empty",
             ));
         }
-        if !self.seen_ids.insert(id.to_string()) {
+        if !self.item_ids.insert(id.to_string()) {
             return Err(parse_error(
                 self.source,
                 line_number,
-                format!("duplicate id '{id}'"),
+                format!("duplicate item id '{id}'"),
             ));
         }
-        let task = self
-            .task
-            .as_mut()
-            .expect("acceptance requires a current task");
-        task.items.push(Item {
+        self.task.items.push(Item {
             id: id.to_string(),
             text: text.to_string(),
             status,
@@ -544,10 +399,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn finish_task(&mut self) -> Result<(), KanbanError> {
-        let Some(draft) = self.task.take() else {
-            return Ok(());
-        };
+    fn finish_task(self) -> Result<Task, KanbanError> {
+        let draft = self.task;
         let id = draft.id.ok_or_else(|| {
             parse_error(
                 self.source,
@@ -562,17 +415,40 @@ impl<'a> Parser<'a> {
                 "task is missing required field 'status'",
             )
         })?;
-        let id_line = draft.id_line.unwrap_or(draft.header_line);
-        if !self.seen_ids.insert(id.clone()) {
-            return Err(parse_error(
+        let created = draft.created.ok_or_else(|| {
+            parse_error(
                 self.source,
-                id_line,
-                format!("duplicate id '{id}'"),
-            ));
-        }
-        self.task_lines.insert(id.clone(), draft.header_line);
-        if let Some(line) = draft.depends_line {
-            self.dependency_lines.insert(id.clone(), line);
+                draft.header_line,
+                "task is missing required field 'created'",
+            )
+        })?;
+        let updated = draft.updated.ok_or_else(|| {
+            parse_error(
+                self.source,
+                draft.header_line,
+                "task is missing required field 'updated'",
+            )
+        })?;
+
+        let depends_line = draft.depends_line.unwrap_or(draft.header_line);
+        let mut dependencies_seen: HashSet<&str> = HashSet::new();
+        for dependency in &draft.depends_on {
+            validate_task_id(dependency)
+                .map_err(|message| parse_error(self.source, depends_line, message))?;
+            if dependency == &id {
+                return Err(KanbanError::dependency_cycle_at(
+                    self.source,
+                    depends_line,
+                    format!("task {id} cannot depend on itself"),
+                ));
+            }
+            if !dependencies_seen.insert(dependency.as_str()) {
+                return Err(parse_error(
+                    self.source,
+                    depends_line,
+                    format!("task {id} declares dependency {dependency} more than once"),
+                ));
+            }
         }
 
         let notes = if draft.notes.is_empty() {
@@ -580,11 +456,15 @@ impl<'a> Parser<'a> {
         } else {
             normalize_notes(&draft.notes.join("\n"))
         };
-        let task = Task {
+
+        Ok(Task {
             id,
             title: draft.title,
             status,
             priority: draft.priority.unwrap_or_default(),
+            created,
+            updated,
+            owner_session: draft.owner_session,
             assignee: draft.assignee,
             depends_on: draft.depends_on,
             attempts: draft.attempts.unwrap_or(0),
@@ -596,97 +476,7 @@ impl<'a> Parser<'a> {
             description: draft.description,
             notes,
             items: draft.items,
-        };
-        self.goal.tasks.push(task);
-        Ok(())
-    }
-
-    fn finish_goal(self) -> Result<Goal, KanbanError> {
-        let version_line = self.goal.version_line.unwrap_or(1);
-        let version = self.goal.version.ok_or_else(|| {
-            parse_error(self.source, 1, "goal is missing required field 'version'")
-        })?;
-        if version != 1 {
-            return Err(parse_error(
-                self.source,
-                version_line,
-                format!("goal version must be 1, got {version}"),
-            ));
-        }
-        let id = self
-            .goal
-            .id
-            .ok_or_else(|| parse_error(self.source, 1, "goal is missing required field 'id'"))?;
-        let status = self.goal.status.ok_or_else(|| {
-            parse_error(self.source, 1, "goal is missing required field 'status'")
-        })?;
-        let created = self.goal.created.ok_or_else(|| {
-            parse_error(self.source, 1, "goal is missing required field 'created'")
-        })?;
-        let updated = self.goal.updated.ok_or_else(|| {
-            parse_error(self.source, 1, "goal is missing required field 'updated'")
-        })?;
-
-        let goal = Goal {
-            version,
-            title: self.goal.title,
-            id,
-            status,
-            priority: self.goal.priority.unwrap_or_default(),
-            created,
-            updated,
-            owner_session: self.goal.owner_session,
-            description: self.goal.description,
-            tasks: self.goal.tasks,
-        };
-
-        let task_ids: HashSet<&str> = goal.tasks.iter().map(|task| task.id.as_str()).collect();
-        let mut dependencies_seen: HashSet<(&str, &str)> = HashSet::new();
-        for task in &goal.tasks {
-            let line = self
-                .dependency_lines
-                .get(&task.id)
-                .copied()
-                .unwrap_or_else(|| self.task_lines.get(&task.id).copied().unwrap_or(1));
-            for dependency in &task.depends_on {
-                validate_task_id(dependency)
-                    .map_err(|message| parse_error(self.source, line, message))?;
-                if dependency == &task.id {
-                    return Err(KanbanError::dependency_cycle_at(
-                        self.source,
-                        line,
-                        format!("task {} cannot depend on itself", task.id),
-                    ));
-                }
-                if !task_ids.contains(dependency.as_str()) {
-                    return Err(KanbanError::dependency_unmet_at(
-                        self.source,
-                        line,
-                        format!("task {} depends on unknown task {}", task.id, dependency),
-                    ));
-                }
-                if !dependencies_seen.insert((task.id.as_str(), dependency.as_str())) {
-                    return Err(parse_error(
-                        self.source,
-                        line,
-                        format!(
-                            "task {} declares dependency {} more than once",
-                            task.id, dependency
-                        ),
-                    ));
-                }
-            }
-        }
-
-        if let Some(cycle) = find_dependency_cycle(&goal) {
-            let line = self.task_lines.get(&cycle[0]).copied().unwrap_or(1);
-            return Err(KanbanError::dependency_cycle_at(
-                self.source,
-                line,
-                format!("dependency cycle: {}", cycle.join(" -> ")),
-            ));
-        }
-        Ok(goal)
+        })
     }
 }
 
@@ -696,9 +486,11 @@ impl TaskDraft {
             header_line,
             title,
             id: None,
-            id_line: None,
             status: None,
             priority: None,
+            created: None,
+            updated: None,
+            owner_session: None,
             assignee: None,
             depends_on: Vec::new(),
             depends_line: None,
@@ -722,15 +514,15 @@ fn parse_error(source: Option<&Path>, line: usize, message: impl Into<String>) -
     KanbanError::parse(source, line, message)
 }
 
-fn parse_inner(content: &str, source: Option<&Path>) -> Result<Goal, KanbanError> {
+fn parse_inner(content: &str, source: Option<&Path>) -> Result<Task, KanbanError> {
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let first = lines.first().copied().unwrap_or_default();
-    let Some(title) = first.strip_prefix(GOAL_HEADER) else {
+    let Some(title) = first.strip_prefix(TASK_HEADER) else {
         return Err(KanbanError::parse(
             source,
             1,
-            "first line must be '# Goal: <title>'",
+            "first line must be '# Task: <title>'",
         ));
     };
     let title = title.trim();
@@ -738,32 +530,16 @@ fn parse_inner(content: &str, source: Option<&Path>) -> Result<Goal, KanbanError
         return Err(KanbanError::parse(
             source,
             1,
-            "goal title must not be empty",
+            "task title must not be empty",
         ));
     }
 
     let parser = Parser {
         source,
         lines,
-        goal: GoalDraft {
-            title: title.to_string(),
-            version: None,
-            version_line: None,
-            id: None,
-            status: None,
-            priority: None,
-            created: None,
-            updated: None,
-            owner_session: None,
-            description: None,
-            seen_keys: HashSet::new(),
-            tasks: Vec::new(),
-        },
-        task: None,
-        section: Section::GoalMeta,
-        seen_ids: HashSet::new(),
-        task_lines: HashMap::new(),
-        dependency_lines: HashMap::new(),
+        task: TaskDraft::new(title.to_string(), 1),
+        section: Section::TaskMeta,
+        item_ids: HashSet::new(),
     };
     parser.run()
 }

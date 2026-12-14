@@ -362,26 +362,32 @@ async fn v5_kanban_is_shared_by_main_child_worker_and_workflow() {
     let created = call(
         &main,
         "root",
-        json!({"action":"create_goal","title":"Project"}),
+        json!({"action":"create_task","title":"Project"}),
     )
     .await;
-    assert_eq!(created["goal"]["owner_session"], "root");
-    let goal = created["goal"]["id"].as_str().unwrap();
-    let added = call(
+    assert_eq!(created["task"]["owner_session"], "root");
+    let task = created["task"]["id"].as_str().unwrap();
+    call(
         &child,
         "lead",
         json!({
-            "action":"add_task", "goal_id":goal, "title":"Build",
-            "acceptance":["Build passes"], "notes":"docs/brief.md"
+            "action":"add_item", "task_id":task, "text":"Build passes"
         }),
     )
     .await;
-    let task = added["task"]["id"].as_str().unwrap();
+    call(
+        &child,
+        "lead",
+        json!({
+            "action":"update_task", "task_id":task, "notes":"docs/brief.md"
+        }),
+    )
+    .await;
     call(
         &child,
         "worker",
         json!({
-            "action":"update_task", "goal_id":goal, "task_id":task, "result":"out/build.log"
+            "action":"update_task", "task_id":task, "result":"out/build.log"
         }),
     )
     .await;
@@ -389,7 +395,7 @@ async fn v5_kanban_is_shared_by_main_child_worker_and_workflow() {
         &workflow,
         "workflow",
         json!({
-            "action":"get_goal", "goal_id":goal, "view":"task", "task_id":task
+            "action":"get_task", "view":"full", "task_id":task
         }),
     )
     .await;
@@ -398,7 +404,7 @@ async fn v5_kanban_is_shared_by_main_child_worker_and_workflow() {
     let latest = call(
         &main,
         "root",
-        json!({"action":"get_goal", "goal_id":goal, "view":"task", "task_id":task}),
+        json!({"action":"get_task", "view":"full", "task_id":task}),
     )
     .await;
     assert_eq!(latest["task"], card["task"]);

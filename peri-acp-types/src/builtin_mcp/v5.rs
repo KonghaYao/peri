@@ -514,7 +514,7 @@ declare_builtin_registry! {
         resources: CapabilityResourceSurface {
             uri_prefixes: &["kanban://"],
             static_resources: &["kanban://snapshot"],
-            resource_templates: &["kanban://goals/{goalId}"],
+            resource_templates: &[],
             default_subscriptions: &[],
         },
         host_injection: NO_HOST_INJECTION,
