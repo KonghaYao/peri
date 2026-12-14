@@ -326,8 +326,10 @@ async fn run_child_until_terminal_inner(
 
         // Read the queue after the registry: a task can disappear only after
         // its result has been accepted. A failed read cannot establish success.
-        // 活动快照不参与该判定，须在 await 之后读取用于 deadline，见下。
+        // tasks 是队列读取前的快照：窗口起点必须用它——队列与注册表两次观察
+        // 必须按「先注册表后队列」的顺序，否则会漏掉在 await 期间完成投递的 worker。
         let unsettled = manager.has_unsettled_tasks();
+        let tasks = manager.registry().child_activity();
         let required = match context.session.queue.has_required_for_run(&execution).await {
             Ok(required) => required,
             Err(error) => {
@@ -335,9 +337,11 @@ async fn run_child_until_terminal_inner(
                 continue;
             }
         };
-        // 快照用于 deadline 决策，必须在 await 之后重读：投递可能已经完成，
-        // 旧快照会把已到期的 delivery deadline 留在原地，导致有输入还先 handoff。
-        let tasks = manager.registry().child_activity();
+        // fresh_activity 是 await 后的新鲜快照，仅用于清理已完成的 delivery deadline：
+        // 投递可能已在 await 期间完成，旧快照会把已到期的 delivery deadline
+        // 留在原地，导致有输入还先 handoff。
+        // 不复用 activity 名字：它是上方的 watch receiver，仍需在结尾 select 中使用。
+        let fresh_activity = manager.registry().child_activity();
         if !unsettled
             && !required
             && context.async_ctx.received_after_deadline.lock().is_empty()
@@ -358,8 +362,8 @@ async fn run_child_until_terminal_inner(
         if !executing {
             window.start();
         }
-        pending_deadline(&mut delivery_deadline, tasks.delivering_worker);
-        pending_deadline(&mut other_deadline, tasks.other);
+        pending_deadline(&mut delivery_deadline, fresh_activity.delivering_worker);
+        pending_deadline(&mut other_deadline, fresh_activity.other);
         let deadline = [window.deadline(), delivery_deadline, other_deadline]
             .into_iter()
             .flatten()
