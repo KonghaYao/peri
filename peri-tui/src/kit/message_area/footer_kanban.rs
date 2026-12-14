@@ -17,9 +17,6 @@ use crate::i18n;
 use crate::kit::atoms::KANBAN_FOOTER_EXPANDED_TASKS;
 use crate::kit::kanban_snapshot::KanbanPanelState;
 
-/// footer 是摘要，不替代面板：task/item 内容行合计超过上限时只保留计数。
-const MAX_TASK_LINES: usize = 8;
-
 const TASK_INDENT: &str = "";
 const ITEM_INDENT: &str = "  ";
 const META_INDENT: &str = "  ";
@@ -126,52 +123,23 @@ fn push_ready(
         return;
     }
 
-    let mut content_lines = 0usize;
-    let mut hidden_tasks = 0usize;
-    let mut hidden_items = 0usize;
+    // 摘要不设固定行数上限：全部 task 与已展开子项自然展开，超出视口由消息区滚动承载。
     for task in sorted_tasks(&snapshot.tasks) {
-        if content_lines >= MAX_TASK_LINES {
-            // 终态任务默认收起，不算被预算截掉的内容。
-            if !task_is_terminal(&task.status) {
-                hidden_tasks += 1;
-            }
-            continue;
-        }
         // task 行可点击：终态任务与空验收项没有可切换内容。
         let task_target = (!task_is_terminal(&task.status) && !task.items.is_empty())
             .then(|| KanbanClickTarget::Task(task.id.clone()));
         summary.push(task_line(task, semantic), task_target);
-        content_lines += 1;
-        // 终态任务的子项不渲染，也不占预算。
+        // 终态任务只渲染标题行，不展开子项。
         if task_is_terminal(&task.status) {
             continue;
         }
-        // 默认折叠子项；有意隐藏的子项不计入 hidden 预算提示。
+        // 默认折叠子项。
         if !expanded_tasks.contains(&task.id) {
             continue;
         }
         for item in sorted_items(&task.items) {
-            if content_lines < MAX_TASK_LINES {
-                summary.push(item_line(item, semantic), None);
-                content_lines += 1;
-            } else {
-                hidden_items += 1;
-            }
+            summary.push(item_line(item, semantic), None);
         }
-    }
-
-    let hidden_total = hidden_tasks + hidden_items;
-    if hidden_total > 0 {
-        summary.push(
-            meta(
-                i18n::tr_args(
-                    "footer-kanban-more",
-                    &[("count".to_string(), FluentValue::from(hidden_total))],
-                ),
-                semantic,
-            ),
-            None,
-        );
     }
 
     let tasks_total = snapshot.tasks.len();
@@ -315,3 +283,7 @@ fn item_rank(status: &str) -> u8 {
 #[cfg(test)]
 #[path = "footer_kanban_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "footer_kanban_hit_test.rs"]
+mod hit_tests;

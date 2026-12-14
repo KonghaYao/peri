@@ -141,7 +141,7 @@ pub(super) fn footer_body<'a>(
 }
 
 /// footer 看板块：先留一行空行与上方 spinner/耗时行分开，再渲染摘要。
-/// 空行不属于 8 行内容预算，也不参与截断计数。
+/// 摘要不设固定行数上限，随内容自然展开并由消息区滚动承载。
 /// 返回逐行点击目标；`line_index` 已把顶部空行计入。
 pub(super) fn push_kanban_lines(
     lines: &mut Vec<Line<'static>>,

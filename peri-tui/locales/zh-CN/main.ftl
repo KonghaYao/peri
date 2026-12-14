@@ -847,7 +847,6 @@ footer-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建任�
 footer-kanban-disabled = 当前会话未启用 Kanban
 footer-kanban-error = 看板不可用：{ $message }
 footer-kanban-task = { $title }
-footer-kanban-more = … 还有 { $count } 项未显示
 footer-kanban-counts = { $tasks } 个任务 · { $running } 个进行中
 footer-kanban-click-hint = 点击行展开/收起
 
