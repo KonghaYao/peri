@@ -1,7 +1,6 @@
 use super::{AcpTuiClient, json};
 
 use crate::acp_client::AcpNotification;
-use peri_acp::event::AcpEvent;
 use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::IncomingMessage;
 
@@ -15,8 +14,7 @@ async fn cancel_sends_plain_notification_without_recovery_protocol() {
         panic!("expected cancellation notification");
     };
     assert_eq!(method, "session/cancel");
-    assert_eq!(params["sessionId"], "session");
-    assert!(params.get("commandId").is_none());
+    assert_eq!(params, json!({"sessionId":"session"}));
     client.close();
 }
 
@@ -48,10 +46,12 @@ async fn managed_cancel_preserves_matching_terminal_but_rejects_duplicate() {
     client.spawn_pump(notifications);
     server
         .send_notification(
-            "peri/agent_event",
-            json!({"sessionId":"session", "event": AcpEvent::UserInputRunStarted {
-                generation:"generation".into(), request_id:"run".into(),
-            }}),
+            "session/update",
+            json!({
+                "sessionId":"session",
+                "update":{"sessionUpdate":"state_update","state":"running"},
+                "_meta":{"peri.requestId":"run","peri.generation":"generation","peri.runKind":"queued"},
+            }),
         )
         .await
         .expect("managed cancel preserves matching terminal but rejects duplicate: fixture task and request must complete successfully");
@@ -60,13 +60,24 @@ async fn managed_cancel_preserves_matching_terminal_but_rejects_duplicate() {
         Some(AcpNotification::AgentEvent { .. })
     ));
     client.cancel().await.expect("managed cancel preserves matching terminal but rejects duplicate: fixture task and request must complete successfully");
-    assert!(
-        matches!(server.recv().await, Some(IncomingMessage::Notification { method, params })
-        if method == "session/cancel" && params["generation"] == "generation" && params["requestId"] == "run")
+    let Some(IncomingMessage::Notification { method, params }) = server.recv().await else {
+        panic!("expected managed cancellation notification");
+    };
+    assert_eq!(method, "session/cancel");
+    assert_eq!(
+        params,
+        json!({
+            "sessionId":"session",
+            "_meta":{"peri.generation":"generation","peri.requestId":"run"}
+        })
     );
-    let done = json!({"sessionId":"session", "requestId":"run", "stopReason":"cancelled"});
+    let done = json!({
+        "sessionId":"session",
+        "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"},
+        "_meta":{"peri.requestId":"run"}
+    });
     server
-        .send_notification("peri/agent_event_done", done.clone())
+        .send_notification("session/update", done.clone())
         .await
         .expect("managed cancel preserves matching terminal but rejects duplicate: fixture task and request must complete successfully");
     let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
@@ -78,7 +89,7 @@ async fn managed_cancel_preserves_matching_terminal_but_rejects_duplicate() {
         if stop_reason == "cancelled" && request_id.as_deref() == Some("run"))
     );
     server
-        .send_notification("peri/agent_event_done", done)
+        .send_notification("session/update", done)
         .await
         .expect("managed cancel preserves matching terminal but rejects duplicate: fixture task and request must complete successfully");
     server

@@ -123,17 +123,8 @@ async fn a_grace_close_waits_for_the_continuation_terminal() {
     log.begin_turn("req-1", "turn_1").await.expect("turn");
     drain(&mut events);
     assert_eq!(log.note_steer(), 1);
-    log.ingest(
-        "peri/agent_event",
-        &json!({
-            "event_json": json!({
-                "type": "user_input_run_started",
-                "value": { "request_id": "req-2" },
-            })
-            .to_string(),
-        }),
-    )
-    .await;
+    log.ingest("session/update", &queued_run_started("req-2"))
+        .await;
 
     let grace = Duration::from_secs(5);
     let closing = {
@@ -158,11 +149,8 @@ async fn a_grace_close_waits_for_the_continuation_terminal() {
         "the safety net must wait out the grace period"
     );
 
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-2" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
+        .await;
     closing.await.expect("close_lost_turn_after_grace");
 
     assert!(log.active_turn().is_none());
@@ -200,17 +188,8 @@ async fn a_grace_close_forces_the_turn_after_the_grace_without_terminal() {
     log.begin_turn("req-1", "turn_1").await.expect("turn");
     drain(&mut events);
     assert_eq!(log.note_steer(), 1);
-    log.ingest(
-        "peri/agent_event",
-        &json!({
-            "event_json": json!({
-                "type": "user_input_run_started",
-                "value": { "request_id": "req-2" },
-            })
-            .to_string(),
-        }),
-    )
-    .await;
+    log.ingest("session/update", &queued_run_started("req-2"))
+        .await;
 
     let grace = Duration::from_secs(5);
     let closing = {
@@ -261,7 +240,7 @@ async fn a_grace_close_forces_the_turn_after_the_grace_without_terminal() {
     assert_eq!(row.state, SessionState::Failed);
 }
 
-/// Blocking finding 1: a `user_input_run_started` that reaches the reader only
+/// Blocking finding 1: a queued running state that reaches the reader only
 /// after a later steer was noted must claim the oldest unresolved steer, not
 /// the current counter. Inheriting the counter let the older run's `cancelled`
 /// terminal close the newer steer's turn while the host still ran it.
@@ -281,11 +260,11 @@ async fn a_late_run_started_claims_the_oldest_steer_not_the_current_counter() {
     assert_eq!(log.note_steer(), 2);
 
     // A's run start arrives late and claims steer A (1), not the counter (2).
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
     // The host cancels A's run for C: that terminal must not close the turn C
     // still owns.
-    log.ingest("peri/agent_event_done", &run_terminal("req-2", "cancelled"))
+    log.ingest("session/update", &run_terminal("req-2", "cancelled"))
         .await;
     assert_eq!(
         log.active_turn().as_deref(),
@@ -301,9 +280,9 @@ async fn a_late_run_started_claims_the_oldest_steer_not_the_current_counter() {
     );
 
     // C's run starts, claims C, and its terminal closes the turn.
-    log.ingest("peri/agent_event", &queued_run_started("req-3"))
+    log.ingest("session/update", &queued_run_started("req-3"))
         .await;
-    log.ingest("peri/agent_event_done", &run_terminal("req-3", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-3", "end_turn"))
         .await;
 
     assert_eq!(log.active_turn(), None);
@@ -342,7 +321,7 @@ async fn a_retained_continuation_terminal_closes_the_turn_after_the_rollback() {
     log.begin_turn("req-1", "turn_1").await.expect("turn");
     drain(&mut events);
     assert_eq!(log.note_steer(), 1);
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
 
     // The continuation terminal passes the filter and waits in `settle`; a
@@ -350,7 +329,7 @@ async fn a_retained_continuation_terminal_closes_the_turn_after_the_rollback() {
     let finishing = {
         let log = Arc::clone(&log);
         tokio::spawn(async move {
-            log.ingest("peri/agent_event_done", &run_terminal("req-2", "end_turn"))
+            log.ingest("session/update", &run_terminal("req-2", "end_turn"))
                 .await;
         })
     };
@@ -408,11 +387,11 @@ async fn a_superseded_continuation_terminal_is_replayed_after_the_rollback() {
     drain(&mut events);
 
     assert_eq!(log.note_steer(), 1);
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
     // Steer 2 is noted before the adopted run reports: the run is superseded.
     assert_eq!(log.note_steer(), 2);
-    log.ingest("peri/agent_event_done", &run_terminal("req-2", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
         .await;
 
     assert_eq!(
@@ -465,14 +444,14 @@ async fn each_queued_run_claims_the_oldest_unclaimed_steer() {
 
     assert_eq!(log.note_steer(), 1);
     assert_eq!(log.note_steer(), 2);
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
-    log.ingest("peri/agent_event", &queued_run_started("req-3"))
+    log.ingest("session/update", &queued_run_started("req-3"))
         .await;
 
     // `req-2` owns steer 1, which steer 2 has superseded: its terminal is
     // stranded while `req-3` owns the turn.
-    log.ingest("peri/agent_event_done", &run_terminal("req-2", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
         .await;
     assert_eq!(
         log.active_turn().as_deref(),
@@ -484,7 +463,7 @@ async fn each_queued_run_claims_the_oldest_unclaimed_steer() {
         StreamEvent::Turn(TurnEvent::Completed { .. } | TurnEvent::Failed { .. })
     )));
 
-    log.ingest("peri/agent_event_done", &run_terminal("req-3", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-3", "end_turn"))
         .await;
 
     assert_eq!(log.active_turn(), None);
@@ -525,15 +504,15 @@ async fn a_continuation_terminal_replaces_the_retained_prompt_terminal() {
 
     // The steered prompt attempt's `cancelled` terminal is retained first.
     assert_eq!(log.note_steer(), 1);
-    log.ingest("peri/agent_event_done", &run_terminal("req-1", "cancelled"))
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
         .await;
     assert_eq!(log.active_turn().as_deref(), Some("req-1"));
 
     // The queued run owns the turn from now on; a newer steer supersedes it.
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
     assert_eq!(log.note_steer(), 2);
-    log.ingest("peri/agent_event_done", &run_terminal("req-2", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
         .await;
     assert_eq!(
         log.active_turn().as_deref(),
@@ -642,13 +621,13 @@ async fn a_newer_continuation_terminal_replaces_the_superseded_one() {
     // A continues the turn (generation 1); its terminal arrives after B was
     // noted, so it is retained.
     assert_eq!(log.note_steer(), 1);
-    log.ingest("peri/agent_event", &queued_run_started("run-a"))
+    log.ingest("session/update", &queued_run_started("run-a"))
         .await;
     assert_eq!(log.note_steer(), 2);
-    log.ingest("peri/agent_event_done", &run_terminal("run-a", "cancelled"))
+    log.ingest("session/update", &run_terminal("run-a", "cancelled"))
         .await;
     // A second terminal of the same run keeps the first outcome.
-    log.ingest("peri/agent_event_done", &run_terminal("run-a", "end_turn"))
+    log.ingest("session/update", &run_terminal("run-a", "end_turn"))
         .await;
     {
         let state = log.state.lock();
@@ -666,10 +645,10 @@ async fn a_newer_continuation_terminal_replaces_the_superseded_one() {
 
     // B claims generation 2 and C supersedes it: B's terminal replaces A's
     // retained one because B is the current continuation.
-    log.ingest("peri/agent_event", &queued_run_started("run-b"))
+    log.ingest("session/update", &queued_run_started("run-b"))
         .await;
     assert_eq!(log.note_steer(), 3);
-    log.ingest("peri/agent_event_done", &run_terminal("run-b", "end_turn"))
+    log.ingest("session/update", &run_terminal("run-b", "end_turn"))
         .await;
     {
         let state = log.state.lock();
@@ -733,7 +712,7 @@ async fn a_terminal_from_a_run_the_turn_no_longer_continues_does_not_close() {
     log.begin_turn("req-1", "turn_1").await.expect("turn");
     drain(&mut events);
     assert_eq!(log.note_steer(), 1);
-    log.ingest("peri/agent_event", &queued_run_started("req-9"))
+    log.ingest("session/update", &queued_run_started("req-9"))
         .await;
 
     // A stale closer: it decided on `req-3`'s terminal with no unresolved
@@ -765,7 +744,7 @@ async fn a_terminal_from_a_run_the_turn_no_longer_continues_does_not_close() {
 
     // The adopted run's own terminal closes the turn: the closer yielded only
     // once.
-    log.ingest("peri/agent_event_done", &run_terminal("req-9", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-9", "end_turn"))
         .await;
 
     assert_eq!(log.active_turn(), None);
@@ -802,7 +781,7 @@ async fn a_prompt_terminal_does_not_close_a_turn_a_continuation_owns() {
     log.begin_turn("req-1", "turn_1").await.expect("turn");
     drain(&mut events);
     assert_eq!(log.note_steer(), 1);
-    log.ingest("peri/agent_event", &queued_run_started("req-9"))
+    log.ingest("session/update", &queued_run_started("req-9"))
         .await;
 
     log.finish_turn_observed(
@@ -832,7 +811,7 @@ async fn a_prompt_terminal_does_not_close_a_turn_a_continuation_owns() {
 
     // The adopted run's own terminal closes the turn: the closer yielded only
     // once.
-    log.ingest("peri/agent_event_done", &run_terminal("req-9", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-9", "end_turn"))
         .await;
 
     assert_eq!(log.active_turn(), None);
@@ -878,7 +857,7 @@ async fn a_prompt_terminal_in_settle_yields_to_a_run_adopted_meanwhile() {
     let finishing = {
         let log = Arc::clone(&log);
         tokio::spawn(async move {
-            log.ingest("peri/agent_event_done", &run_terminal("req-1", "cancelled"))
+            log.ingest("session/update", &run_terminal("req-1", "cancelled"))
                 .await;
         })
     };
@@ -892,7 +871,7 @@ async fn a_prompt_terminal_in_settle_yields_to_a_run_adopted_meanwhile() {
     assert_eq!(log.note_steer(), 1);
     log.abandon_steer(1).await;
     assert_eq!(log.note_steer(), 2);
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
     finishing.await.expect("finish_turn");
 
@@ -924,7 +903,7 @@ async fn a_prompt_terminal_in_settle_yields_to_a_run_adopted_meanwhile() {
 
     // The adopted run's own terminal is the turn's: it closes the turn and its
     // `end_turn` — not the retained prompt `cancelled` — is published.
-    log.ingest("peri/agent_event_done", &run_terminal("req-2", "end_turn"))
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
         .await;
 
     assert_eq!(log.active_turn(), None);

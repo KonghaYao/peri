@@ -4,7 +4,7 @@ async fn test_effective_host_caps_requires_external_negotiation_but_preserves_in
     let mgr = make_session_manager(&tmp).await;
     assert!(
         mgr.effective_host_caps().oauth,
-        "未 initialize 的进程内 TUI 路径保持 all_enabled"
+        "无连接的内部调用允许访问全部能力"
     );
     mgr.set_pending_caps(peri_acp_types::PeriCaps::default());
     assert!(

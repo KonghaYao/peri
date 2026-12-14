@@ -27,7 +27,7 @@ pub use peri_agent::session::exec::stage_builder::CachedLlmInstances;
 /// Session-scoped agent component pool.
 ///
 /// Populated on first prompt, reused on subsequent prompts.
-/// Invalidated when provider changes (model switch via `session/set_model`).
+/// Invalidated when provider changes (model switch via `session/set_config_option`).
 #[derive(Default)]
 pub struct AgentPool {
     /// Cached LLM instances (biggest allocation win).

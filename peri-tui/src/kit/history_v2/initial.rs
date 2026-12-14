@@ -72,7 +72,7 @@ impl fmt::Display for InitialAdmissionError {
     }
 }
 
-/// 构造 `session/load` 的 initial 请求体（不含 `_meta` 外壳）。
+/// 构造 `session/resume` 的 initial 请求体（不含 `_meta` 外壳）。
 pub fn initial_request_value(
     limits: &HistoryLimits,
     request_key: peri_acp_types::history_v2::DecimalU64,
@@ -103,7 +103,7 @@ pub fn admit_load_response(
         .ok_or_else(|| {
             InitialAdmissionError::new(
                 InitialRejection::Missing,
-                "session/load response has no _meta object",
+                "session/resume response has no _meta object",
             )
         })?;
     let history = meta
@@ -111,7 +111,7 @@ pub fn admit_load_response(
         .ok_or_else(|| {
             InitialAdmissionError::new(
                 InitialRejection::Missing,
-                "session/load response has no _meta[\"peri.history\"]",
+                "session/resume response has no _meta[\"peri.history\"]",
             )
         })?;
 
@@ -126,7 +126,7 @@ pub fn admit_load_response(
     initial.validate().map_err(|error| {
         InitialAdmissionError::new(InitialRejection::Invalid, error.to_string())
     })?;
-    // 首屏必须回显本次 session/load 的 requestKey；否则无法确认响应属于当前
+    // 首屏必须回显本次 session/resume 的 requestKey；否则无法确认响应属于当前
     // 候选，不能把另一请求的结果提交为 Stable。
     if initial.request_key != expected_request_key {
         return Err(InitialAdmissionError::new(
@@ -235,7 +235,7 @@ fn validate_page(
 /// H5c：V2 新会话的第一个窗口。
 ///
 /// 与 [`admit_open_response`] 共用窗口构造，但允许从空状态建立：`session/new` 没有
-/// `session/load` initial，open 响应本身就是首窗。不伪造 delivery/live 边界。
+/// `session/resume` initial，open 响应本身就是首窗。不伪造 delivery/live 边界。
 pub fn admit_new_session_open(
     session_id: &str,
     page: &HistoryWindowPage,

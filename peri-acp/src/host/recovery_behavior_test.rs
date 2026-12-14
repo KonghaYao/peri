@@ -303,7 +303,7 @@ async fn normal_user_prompt_early_failure_does_not_set_recovery_flag() {
     let error = host::dispatch_prompt_turn(
         json!({
             "sessionId": thread_id,
-            "prompt": [{"type": "text", "text": "hello"}],
+            "message":{"role":"user","content":"hello"},
         }),
         PromptOrigin::User,
         None,

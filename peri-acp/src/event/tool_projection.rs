@@ -1,17 +1,28 @@
 // Live 事件与持久历史共享工具的标准 ACP 投影；adapter 保留来源和兼容字段差异。
-use agent_client_protocol_schema::v1::{
-    Content, ContentBlock, ImageContent, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+use agent_client_protocol_schema::v2::{
+    ContentBlock, ImageContent, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolKind,
 };
 use peri_acp_types::builtin_mcp;
 use peri_acp_types::error::SafeSubagentFailure;
 use serde_json::Value;
 
-pub(crate) fn project_tool_start(id: &str, name: &str, input: &Value) -> ToolCall {
-    ToolCall::new(id.to_owned(), name.to_owned())
+pub(crate) fn project_tool_start(id: &str, name: &str, input: &Value) -> ToolCallUpdate {
+    ToolCallUpdate::new(id)
+        .name(name.to_owned())
+        .title(name.to_owned())
         .kind(infer_tool_kind(name))
         .status(ToolCallStatus::InProgress)
-        .raw_input(Some(input.clone()))
+        .raw_input(input.clone())
+}
+
+/// Both halves of a tool invocation use one v2 update type. History has
+/// to classify them by state, even if the result itself is empty.
+pub(crate) fn is_tool_start(update: &ToolCallUpdate) -> bool {
+    matches!(
+        update.status.value(),
+        Some(ToolCallStatus::InProgress | ToolCallStatus::Pending)
+    )
 }
 
 pub(crate) fn project_tool_completion(
@@ -26,21 +37,18 @@ pub(crate) fn project_tool_completion(
     // 纯文本，不改变机器消费方对字符串的既有解析。
     let (displayed, omitted) = display_images(images);
     content.extend(displayed.into_iter().map(|image| {
-        ToolCallContent::Content(Content::new(ContentBlock::Image(ImageContent::new(
+        ToolCallContent::from(ContentBlock::Image(ImageContent::new(
             image.data.clone(),
             image.mime_type.clone(),
-        ))))
+        )))
     }));
-    let update = ToolCallUpdate::new(
-        id.to_owned(),
-        ToolCallUpdateFields::new()
-            .status(if is_error {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            })
-            .content(content),
-    );
+    let update = ToolCallUpdate::new(id)
+        .status(if is_error {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
+        })
+        .content(content);
     let mut peri_meta = serde_json::Map::new();
     if let Some(failure) = failure {
         peri_meta.insert("subagentFailure".to_string(), serde_json::json!(failure));
@@ -115,8 +123,8 @@ pub fn tool_result_content(output: &str, is_error: bool) -> Vec<ToolCallContent>
     } else {
         output
     };
-    vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
-        TextContent::new(text),
+    vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
+        text,
     )))]
 }
 
@@ -130,7 +138,7 @@ pub fn tool_result_content(output: &str, is_error: bool) -> Vec<ToolCallContent>
 ///
 /// 归一未命中（未知 / 外部 `mcp__*`，例如 `mcp__foo__bar`、大小写不匹配的
 /// `mcp__web__fetch`）时保持原样 ⇒ 分类结果与迁移前逐位一致（仍为 `Other`）。
-/// 投影真值（`ToolCall` 载荷上的 name）**不**被归一改写：仍是 effective name。
+/// 投影真值（`ToolCallUpdate` 载荷上的 name）**不**被归一改写：仍是 effective name。
 fn infer_tool_kind(name: &str) -> ToolKind {
     let name = builtin_mcp::original_tool_name_of_effective(name).unwrap_or(name);
     match name {

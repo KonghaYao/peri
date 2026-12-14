@@ -232,7 +232,7 @@ impl HostSessionRecovery {
             },
         }
 
-        // 逐 child 复核：已有运行实例的连接现有运行；冷 child 按 `session/load` 同一
+        // 逐 child 复核：已有运行实例的连接现有运行；冷 child 按 `session/resume` 同一
         // 装配路径取得独立运行实例后自行接纳提醒——父级不是收件人，也不启动父级模型。
         // 外围任务按各 child 自己的直接 owner 查询，只写进它自己的提醒。
         for child in &partition.children {
@@ -306,7 +306,7 @@ impl HostSessionRecovery {
         .await
     }
 
-    /// 冷 child：没有本进程实例时按 `session/load` 同一路径装配，再按同一套复核
+    /// 冷 child：没有本进程实例时按 `session/resume` 同一路径装配，再按同一套复核
     /// 接纳它自己的提醒。父级只提供收件地址，绝不因 child 恢复而启动父级模型。
     ///
     /// 投递目标在装配前先校验：装配会加载全量有效历史并发布运行实例，缺目标或
@@ -519,7 +519,7 @@ impl HostSessionRecovery {
         outcome
     }
 
-    /// 冷 child 的运行实例：与 `session/load` 同一条装配路径（不发会话响应）。
+    /// 冷 child 的运行实例：与 `session/resume` 同一条装配路径（不发会话响应）。
     pub(super) async fn assemble_child_session(
         &self,
         thread: &ThreadId,

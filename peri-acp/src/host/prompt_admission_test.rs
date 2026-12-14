@@ -34,7 +34,7 @@ async fn work_state_commit_failure_rejects_prompt_before_model_call() {
     let error = host::dispatch_prompt_turn(
         json!({
             "sessionId": thread_id,
-            "prompt": [{"type": "text", "text": "hello"}],
+            "message":{"role":"user","content":"hello"},
         }),
         PromptOrigin::User,
         None,
@@ -111,7 +111,7 @@ async fn admission_rollback_only_clears_its_own_token() {
             host::dispatch_prompt_turn(
                 json!({
                     "sessionId": thread_id,
-                    "prompt": [{"type": "text", "text": "hello"}],
+                    "message":{"role":"user","content":"hello"},
                 }),
                 PromptOrigin::User,
                 None,
@@ -182,7 +182,7 @@ async fn assert_stop_around_work_intent(pause_point: &str) {
             host::dispatch_prompt_turn(
                 json!({
                     "sessionId": thread_id,
-                    "prompt": [{"type": "text", "text": "hello"}],
+                    "message":{"role":"user","content":"hello"},
                 }),
                 PromptOrigin::User,
                 None,

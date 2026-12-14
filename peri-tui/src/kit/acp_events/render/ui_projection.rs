@@ -76,17 +76,20 @@ pub(crate) fn drain_input_buffer() {
     }
 }
 
-/// 从 ACP SessionUpdate::Plan JSON 中提取 TodoItem 列表并写入 TODO_ITEMS atom。
+/// 从 ACP SessionUpdate::PlanUpdate JSON 中提取 TodoItem 列表并写入 TODO_ITEMS atom。
 ///
 /// 使用类型安全 serde 反序列化将 Plan JSON 映射为 TodoItem 列表。
 /// Plan JSON 格式:
-///   {"sessionUpdate":"plan","entries":[{"content":"Fix bug","status":"in_progress","priority":"medium"}]}
+///   {"sessionUpdate":"plan_update","plan":{"type":"items","planId":"session-plan","entries":[]}}
 pub fn handle_plan_update(update: &serde_json::Value) {
     use crate::kit::message_area::{TodoItem, TodoStatus};
-    use agent_client_protocol::schema::v1::{Plan, PlanEntryStatus};
+    use agent_client_protocol_schema::v2::{PlanEntryStatus, PlanUpdate, PlanUpdateContent};
 
-    let plan: Plan = match serde_json::from_value(update.clone()) {
-        Ok(p) => p,
+    let plan = match serde_json::from_value::<PlanUpdate>(update.clone()) {
+        Ok(update) => match update.plan {
+            PlanUpdateContent::Items(plan) => plan,
+            _ => return,
+        },
         Err(e) => {
             tracing::warn!(error = %e, "handle_plan_update: failed to deserialize Plan");
             return;

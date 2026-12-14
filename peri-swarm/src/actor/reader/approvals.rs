@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::elicitation;
 
 impl ItemLog {
     pub async fn begin_permission(
@@ -6,6 +7,11 @@ impl ItemLog {
         acp_request_id: &Value,
         params: &Value,
     ) -> Result<PermissionStart, SwarmError> {
+        let subject = &params["subject"];
+        if subject["type"] != "tool_call" || !subject["toolCall"].is_object() {
+            return Ok(PermissionStart::Refuse);
+        }
+        let call = &subject["toolCall"];
         let origin = params.get("_meta").and_then(|meta| meta.get("peri.mcp"));
         // An empty label/tool is not a fact: treat it as "unknown" so the
         // projection uses `server_label: ""` (official type has no null) and
@@ -22,21 +28,14 @@ impl ItemLog {
             .filter(|tool| !tool.is_empty())
             .map(str::to_owned)
             .or_else(|| {
-                params
-                    .get("toolCall")
-                    .and_then(|call| call.get("title"))
+                call.get("title")
                     .and_then(Value::as_str)
                     .filter(|title| !title.is_empty())
                     .map(str::to_owned)
             });
-        let arguments = params
-            .get("toolCall")
-            .and_then(|call| call.get("rawInput"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let tool_call_id = params
-            .get("toolCall")
-            .and_then(|call| call.get("toolCallId"))
+        let arguments = call.get("rawInput").cloned().unwrap_or(Value::Null);
+        let tool_call_id = call
+            .get("toolCallId")
             .and_then(Value::as_str)
             .map(str::to_owned);
 
@@ -82,6 +81,80 @@ impl ItemLog {
             "toolCallId": tool_call_id,
             "arguments": arguments,
         });
+        self.register_action(
+            acp_request_id,
+            request_id,
+            turn_request_id,
+            action.to_json(),
+            payload,
+            Some(APPROVAL_VALIDITY),
+        )
+        .await?;
+        Ok(PermissionStart::Pending)
+    }
+
+    /// Form requests have no allow-list bypass. Even an unrestricted session
+    /// must wait for a real user response.
+    pub(crate) async fn begin_elicitation(
+        &self,
+        acp_request_id: &Value,
+        request: Value,
+        validity: Option<Duration>,
+    ) -> Result<(), SwarmError> {
+        let (turn_id, turn_request_id) = {
+            let state = self.state.lock();
+            state
+                .turn_id
+                .clone()
+                .zip(state.active.clone())
+                .ok_or_else(|| SwarmError::invalid_input("question requires an active turn"))?
+        };
+        let request_id = format!("{}{}", elicitation::ID_PREFIX, Uuid::now_v7());
+        let action = elicitation::action(&request_id, &turn_id, &request);
+        let payload = json!({
+            "type": elicitation::REQUEST_TYPE,
+            "state": "pending",
+            "requestId": request_id,
+            "turnId": turn_id,
+            "turnRequestId": turn_request_id,
+            "request": request,
+        });
+        // A truncated marker would be impossible to reconstruct on reconnect.
+        let (payload, truncated) = ItemView::fit_payload(payload);
+        if truncated {
+            return Err(SwarmError::invalid_input(
+                "question exceeds the item size limit",
+            ));
+        }
+        self.register_action(
+            acp_request_id,
+            request_id,
+            turn_request_id,
+            action,
+            payload,
+            validity,
+        )
+        .await
+    }
+
+    async fn register_action(
+        &self,
+        acp_request_id: &Value,
+        request_id: String,
+        turn_request_id: String,
+        action: Value,
+        payload: Value,
+        validity: Option<Duration>,
+    ) -> Result<(), SwarmError> {
+        let deadline_unix = validity
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .map_or(i64::MAX, |seconds| unix_now().saturating_add(seconds));
+        // A terminal must either see this registration and settle it, or win
+        // before any fact for the previous generation can be appended.
+        let _terminal = self.turn_terminal.lock().await;
+        if self.state.lock().active.as_deref() != Some(turn_request_id.as_str()) {
+            return Err(SwarmError::invalid_input("the requesting turn has ended"));
+        }
         let seq = self
             .append_item(
                 ProjectedItem {
@@ -101,12 +174,12 @@ impl ItemLog {
                     acp_request_id: acp_request_id.clone(),
                     turn_request_id,
                     item_seq: seq,
-                    deadline_unix: unix_now().saturating_add(APPROVAL_VALIDITY.as_secs() as i64),
+                    deadline_unix,
                 },
             );
         }
         self.broadcast_required_actions(seq).await;
-        Ok(PermissionStart::Pending)
+        Ok(())
     }
 
     /// Answer a pending approval exactly once.
@@ -124,7 +197,10 @@ impl ItemLog {
         decision: ApprovalDecision,
         input_id: Option<String>,
     ) -> ApprovalReply {
-        match self.claim_approval(request_id, input_id.clone()).await {
+        match self
+            .claim_approval(request_id, &decision, input_id.clone())
+            .await
+        {
             ApprovalClaim::Claimed { acp_request_id } => {
                 match self
                     .complete_approval_claim(request_id, decision, input_id)
@@ -160,8 +236,18 @@ impl ItemLog {
     pub async fn claim_approval(
         &self,
         request_id: &str,
+        decision: &ApprovalDecision,
         input_id: Option<String>,
     ) -> ApprovalClaim {
+        if request_id.starts_with(elicitation::ID_PREFIX)
+            != matches!(decision, ApprovalDecision::Elicitation(_))
+        {
+            return ApprovalClaim::Failed {
+                error: SwarmError::invalid_input(
+                    "response does not match the requested action type",
+                ),
+            };
+        }
         let now = unix_now();
         // Lock order is `state` then `approvals` everywhere (see
         // `required_actions`); reading the generation first keeps that rule.
@@ -204,6 +290,13 @@ impl ItemLog {
                     };
                     match invalid {
                         None => {
+                            if !decision.matches_action(&pending.action) {
+                                return ApprovalClaim::Failed {
+                                    error: SwarmError::invalid_input(
+                                        "response does not match the pending form",
+                                    ),
+                                };
+                            }
                             approvals.delivering.insert(request_id.to_owned());
                             return ApprovalClaim::Claimed {
                                 acp_request_id: pending.acp_request_id,
@@ -280,7 +373,7 @@ impl ItemLog {
         let seq = match self
             .persist_approval_settlement(
                 request_id,
-                Some(decision),
+                Some(decision.as_str()),
                 SettlementReason::Answered,
                 input_id.as_deref(),
             )
@@ -308,7 +401,7 @@ impl ItemLog {
             approvals.settled.insert(
                 request_id.to_owned(),
                 SettledApproval {
-                    decision: Some(decision),
+                    decision: Some(decision.as_str()),
                     reason: SettlementReason::Answered,
                     input_id: input_id.clone(),
                 },
@@ -356,13 +449,41 @@ impl ItemLog {
     /// and returns the explicit `5xx`; it is never silently reported as settled.
     pub async fn settle_expired_approvals(&self) -> Result<usize, SwarmError> {
         let now = unix_now();
-        let expired: Vec<String> = {
+        self.settle_matching_approvals(SettlementReason::Expired, |pending| {
+            pending.deadline_unix < now
+        })
+        .await
+    }
+
+    pub(crate) async fn withdraw_request(
+        &self,
+        acp_request_id: &Value,
+    ) -> Result<usize, SwarmError> {
+        // The host has already dropped its waiter. Even when persisting the
+        // withdrawal fails, a late answer cannot be delivered or acknowledged.
+        for pending in self.approvals.lock().pending.values_mut() {
+            if pending.acp_request_id == *acp_request_id {
+                pending.deadline_unix = i64::MIN;
+            }
+        }
+        self.settle_matching_approvals(SettlementReason::Withdrawn, |pending| {
+            pending.acp_request_id == *acp_request_id
+        })
+        .await
+    }
+
+    async fn settle_matching_approvals(
+        &self,
+        reason: SettlementReason,
+        matches: impl Fn(&PendingApproval) -> bool,
+    ) -> Result<usize, SwarmError> {
+        let drained: Vec<String> = {
             let approvals = self.approvals.lock();
             approvals
                 .pending
                 .iter()
                 .filter(|(id, pending)| {
-                    pending.deadline_unix < now
+                    matches(pending)
                         && !approvals.delivering.contains(*id)
                         && !approvals.settling.contains(*id)
                 })
@@ -371,10 +492,10 @@ impl ItemLog {
         };
         let mut settled = 0;
         let mut first_error: Option<SwarmError> = None;
-        for request_id in expired {
+        for request_id in drained {
             {
                 let mut approvals = self.approvals.lock();
-                // The expiry decision was taken under the lock above; re-check
+                // The settlement decision was taken under the lock above; re-check
                 // so an answer that started meanwhile keeps ownership.
                 if approvals.delivering.contains(&request_id)
                     || approvals.settling.contains(&request_id)
@@ -385,7 +506,7 @@ impl ItemLog {
                 approvals.settling.insert(request_id.clone());
             }
             match self
-                .persist_approval_settlement(&request_id, None, SettlementReason::Expired, None)
+                .persist_approval_settlement(&request_id, None, reason, None)
                 .await
             {
                 Ok(seq) => {
@@ -398,7 +519,7 @@ impl ItemLog {
                             request_id.clone(),
                             SettledApproval {
                                 decision: None,
-                                reason: SettlementReason::Expired,
+                                reason,
                                 input_id: None,
                             },
                         );
@@ -422,66 +543,10 @@ impl ItemLog {
 
     /// Drop pending approvals whose owning turn just ended.
     pub async fn settle_turn_approvals(&self, turn_request_id: &str) -> Result<usize, SwarmError> {
-        let drained: Vec<String> = {
-            let approvals = self.approvals.lock();
-            approvals
-                .pending
-                .iter()
-                .filter(|(id, pending)| {
-                    pending.turn_request_id == turn_request_id
-                        && !approvals.delivering.contains(*id)
-                        && !approvals.settling.contains(*id)
-                })
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        let mut settled = 0;
-        let mut first_error: Option<SwarmError> = None;
-        for request_id in drained {
-            {
-                let mut approvals = self.approvals.lock();
-                if approvals.delivering.contains(&request_id)
-                    || approvals.settling.contains(&request_id)
-                    || !approvals.pending.contains_key(&request_id)
-                {
-                    continue;
-                }
-                approvals.settling.insert(request_id.clone());
-            }
-            match self
-                .persist_approval_settlement(&request_id, None, SettlementReason::TurnEnded, None)
-                .await
-            {
-                Ok(seq) => {
-                    {
-                        let mut approvals = self.approvals.lock();
-                        approvals.settling.remove(&request_id);
-                        approvals.pending.remove(&request_id);
-                        approvals.delivering.remove(&request_id);
-                        approvals.settled.insert(
-                            request_id.clone(),
-                            SettledApproval {
-                                decision: None,
-                                reason: SettlementReason::TurnEnded,
-                                input_id: None,
-                            },
-                        );
-                    }
-                    self.broadcast_settlement(seq).await;
-                    settled += 1;
-                }
-                Err(error) => {
-                    self.approvals.lock().settling.remove(&request_id);
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(settled),
-        }
+        self.settle_matching_approvals(SettlementReason::TurnEnded, |pending| {
+            pending.turn_request_id == turn_request_id
+        })
+        .await
     }
 
     /// Drop every pending approval because the actor/transport is gone.
@@ -545,7 +610,7 @@ impl ItemLog {
                 pending.deadline_unix >= now
                     && active.as_deref() == Some(pending.turn_request_id.as_str())
             })
-            .map(|pending| pending.action.to_json())
+            .map(|pending| pending.action.clone())
             .collect()
     }
 
@@ -576,7 +641,7 @@ impl ItemLog {
                     pending.deadline_unix >= now
                         && active.as_deref() == Some(pending.turn_request_id.as_str())
                 })
-                .map(|pending| pending.action.to_json())
+                .map(|pending| pending.action.clone())
                 .collect();
             (seq, actions)
         };
@@ -609,15 +674,15 @@ impl ItemLog {
     pub(super) async fn persist_approval_settlement(
         &self,
         request_id: &str,
-        decision: Option<ApprovalDecision>,
+        decision: Option<&'static str>,
         reason: SettlementReason,
         input_id: Option<&str>,
     ) -> Result<u64, SwarmError> {
         let payload = json!({
-            "type": crate::domain::MCP_APPROVAL_REQUEST,
+            "type": elicitation::request_type(request_id),
             "state": "settled",
             "requestId": request_id,
-            "decision": decision.map(ApprovalDecision::as_str),
+            "decision": decision,
             "reason": reason.as_str(),
             "inputId": input_id,
         });

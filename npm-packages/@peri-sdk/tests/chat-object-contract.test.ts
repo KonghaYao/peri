@@ -26,13 +26,11 @@ function text(text: string, messageId?: string, thought = false) {
 }
 /**
  * 注入一份 canonical 完整快照。REQ-C02 之后 Compact 不再重建窗口（只更新 compaction 元数据），
- * 唯一以 `messages_json` 重建历史的事件是 `rewind_completed`（保留实时执行状态）。
+ * 唯一以 `messages` 重建历史的事件是 `rewind_completed`（保留实时执行状态）。
  */
 function history(messages: unknown[]): JsonRpcNotification {
     return { jsonrpc: "2.0", method: "peri/agent_event", params: {
-        sessionId: "s1", event_json: JSON.stringify({ type: "rewind_completed", value: {
-            messages_json: JSON.stringify(messages),
-        } }),
+        sessionId: "s1", event: { type: "rewind_completed", value: { messages } },
     } };
 }
 function entries(docs: ChatDocument): Y.Map<unknown>[] {
@@ -55,8 +53,8 @@ function blocks(entry: Y.Map<unknown>) {
 test("交错 ACP 与 canonical 历史产生相同有序块，工具结果晚到不重排", () => {
     const live = create(); live.acceptDeliveredUserInput("u1", "read");
     live.acceptBatch([text("A", "a1"), text("R", "a1", true),
-        update("tool_call", { toolCallId: "t1", status: "in_progress" }),
-        update("tool_call", { toolCallId: "t2", status: "in_progress" }), text("B", "a1"),
+        update("tool_call_update", { toolCallId: "t1", status: "in_progress" }),
+        update("tool_call_update", { toolCallId: "t2", status: "in_progress" }), text("B", "a1"),
         update("tool_call_update", { toolCallId: "t2", status: "completed" }),
         update("tool_call_update", { toolCallId: "t1", status: "completed" })]);
     const replay = create();
@@ -112,7 +110,7 @@ test("同 turn 前序已完成消息的迟到 chunk 不切换当前 Entry", () =
 
 test("缺失工具 status 的补丁不推进 pending，终态补元数据不改变完成时间", () => {
     const docs = create(); docs.acceptDeliveredUserInput("u1", "read");
-    docs.accept(update("tool_call", { toolCallId: "t1", status: "pending" }));
+    docs.accept(update("tool_call_update", { toolCallId: "t1", status: "pending" }));
     docs.accept(update("tool_call_update", { toolCallId: "t1", title: "Read" }));
     expect(tool(docs).get("status")).toBe("pending");
     now = COMPLETED;
@@ -126,14 +124,15 @@ test("缺失工具 status 的补丁不推进 pending，终态补元数据不改�
 
 test("旧 turn 的工具 ID 不得被新 turn 重绑或更新", () => {
     const docs = create(); docs.acceptDeliveredUserInput("u1", "read");
-    docs.accept(update("tool_call", { toolCallId: "t1", status: "completed", result: { contentText: "first" } }));
+    docs.accept(update("tool_call_update", { toolCallId: "t1", status: "completed", result: { contentText: "first" } }));
     const before = tool(docs).toJSON(); docs.completeTurn();
     docs.acceptDeliveredUserInput("u2", "next");
     docs.accept(update("tool_call_update", { toolCallId: "t1", status: "completed", result: { contentText: "late" } }));
     expect(tool(docs).toJSON()).toEqual(before);
     expect(blocks(entries(docs)[3]!)).toEqual([]);
-    expect(() => docs.accept(update("tool_call", { toolCallId: "t1", status: "pending" })))
-        .toThrow("tool_id_reused");
+    docs.accept(update("tool_call_update", { toolCallId: "t1", status: "pending" }));
+    expect(tool(docs).toJSON()).toEqual(before);
+    expect(blocks(entries(docs)[3]!)).toEqual([]);
 });
 
 test("历史未知时间不得使用当前时钟，hidden reasoning 与 system prompt 不写 Yjs", () => {
@@ -153,7 +152,7 @@ test("live hidden reasoning 不写入正文，退出后晚到块不创建幽灵�
     docs.accept(update("agent_thought_chunk", { content: { type: "text", visibility: "hidden", text: "PRIVATE_REASONING_MARKER" } }));
     expect(blocks(entries(docs)[1]!)).toEqual([]);
     docs.completeTurn(); const before = docs.chat.toJSON();
-    docs.accept(text("late")); docs.accept(update("tool_call", { toolCallId: "late" }));
+    docs.accept(text("late")); docs.accept(update("tool_call_update", { toolCallId: "late" }));
     expect(docs.chat.toJSON()).toEqual(before);
 });
 
@@ -161,7 +160,7 @@ test("原始失败诊断不进入公开 error，失败只归未完成 Entry", ()
     const docs = create(); docs.acceptDeliveredUserInput("u", "read");
     docs.accept(text("A", "a1")); docs.accept(text("B", "a2")); now = COMPLETED;
     docs.accept({ jsonrpc: "2.0", method: "peri/agent_event", params: { sessionId: "s1",
-        event_json: JSON.stringify({ type: "agent_execution_failed", value: { error: "PRIVATE_DIAGNOSTIC_MARKER" } }),
+        event: { type: "agent_execution_failed", value: { error: "PRIVATE_DIAGNOSTIC_MARKER" } },
     } });
     expect(entries(docs)[1]!.get("error")).toBeNull();
     expect(entries(docs)[2]!.get("error")).toEqual({ code: "execution_failed", message: "执行失败" });
@@ -178,7 +177,10 @@ test("turn 记录随生命周推进，终态保留 stopReason 且不重复收敛
     expect(turn().get("startedAt")).toBe(CREATED);
     docs.accept(text("A")); now = COMPLETED;
     expect(turn().get("status")).toBe("running");
-    docs.accept({ jsonrpc: "2.0", method: "peri/agent_event_done", params: { sessionId: "s1", stopReason: "end_turn" } });
+    docs.accept({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } },
+    });
     expect(turn().toJSON()).toMatchObject({ status: "completed", completedAt: COMPLETED, stopReason: "end_turn", error: null });
     expect(turn().get("interactionStatus")).toBe("none");
     expect(docs.completeTurn()).toBe(false);
@@ -194,7 +196,7 @@ test("取消与失败分别写 cancelled 与 execution_failed，重放 turn 无�
     expect(turns.get("turn:u")!.get("status")).toBe("accepting");
     now = COMPLETED;
     docs.accept({ jsonrpc: "2.0", method: "peri/agent_event", params: { sessionId: "s1",
-        event_json: JSON.stringify({ type: "agent_execution_failed", value: {} }),
+        event: { type: "agent_execution_failed", value: {} },
     } });
     expect(turns.get("turn:u")!.toJSON()).toMatchObject({ status: "error", error: { code: "execution_failed" }, completedAt: COMPLETED });
     expect(turns.get("turn:u")!.get("startedAt")).toBe(CREATED);

@@ -64,6 +64,10 @@ struct Wave3Fixture {
 
 impl Wave3Fixture {
     async fn start(spec: Wave3Spec) -> Self {
+        Self::start_with_pool(spec, Arc::new(McpClientPool::new_pending())).await
+    }
+
+    async fn start_with_pool(spec: Wave3Spec, pool: Arc<McpClientPool>) -> Self {
         let fixture = tempfile::tempdir().expect("tempdir");
         let home = fixture.path().join("home");
         let project = fixture.path().join("project");
@@ -78,7 +82,6 @@ impl Wave3Fixture {
             LoaderEnvGuard::redirect_with_builtin_env(&home, spec.builtin_env.or(Some("legacy")));
         let cwd = project.to_string_lossy().to_string();
 
-        let pool = Arc::new(McpClientPool::new_pending());
         super::bind_fixture_session(&pool);
         let (cron_trigger_tx, triggers) = tokio::sync::mpsc::unbounded_channel();
         let scheduler = Arc::new(parking_lot::Mutex::new(CronScheduler::new(cron_trigger_tx)));
@@ -506,5 +509,54 @@ async fn v5_closure_matrix_covers_every_capability() {
         }
 
         fixture.shutdown().await;
+    }
+}
+
+/// A live owner retains both the config subscription and resource consumer
+/// across initialization. Dropping the client before either listen is cancelled
+/// leaves rmcp draining pending responses until after our server deadline.
+#[tokio::test]
+async fn builtin_subscriptions_close_before_eof_with_a_live_cron_driver() {
+    use crate::mcp::builtin::runtime::{
+        BuiltinServerExit, TickCloseOutcome, BUILTIN_CONVERGE_TIMEOUT,
+    };
+    use crate::mcp::task_scope::McpTaskOwner;
+
+    for stop_owner_first in [true, false] {
+        let (mut owner, spawner) = McpTaskOwner::new();
+        let pool = Arc::new(McpClientPool::new_pending_with_spawner(spawner));
+        let fixture = Wave3Fixture::start_with_pool(
+            Wave3Spec {
+                tick_enabled: true,
+                builtin_env: Some("v5"),
+                ..Wave3Spec::default()
+            },
+            pool.clone(),
+        )
+        .await;
+        let _subscription = pool
+            .subscribe_instance_resource("workspace", "workspace://git/ref")
+            .await
+            .expect("create a second live builtin subscription");
+        assert!(owner.active_count() >= 2);
+        pool.begin_shutdown();
+        // Observe the actual exit, since a pool-level report does not distinguish
+        // a graceful close from a supervised abort after the deadline.
+        let supervisor = pool.builtin_server_tasks.lock().remove("peri").unwrap();
+        if stop_owner_first {
+            owner.begin_shutdown();
+            let _ = owner.shutdown().await;
+        }
+        fixture.shutdown().await;
+        let outcome = supervisor.close(BUILTIN_CONVERGE_TIMEOUT).await;
+        if !stop_owner_first {
+            let _ = owner.shutdown().await;
+        }
+        assert!(matches!(outcome.tick, TickCloseOutcome::Joined));
+        assert!(
+            matches!(outcome.server, BuiltinServerExit::Quit(_)),
+            "{:?}",
+            outcome.server
+        );
     }
 }

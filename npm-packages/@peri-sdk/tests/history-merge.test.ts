@@ -160,7 +160,7 @@ describe("history projection merge", () => {
       item("s1:summary", 10, [{ position: 0, update: text("agent_message_chunk", "compacted summary") }]),
       item("s1:tool", 20, [{
         position: 0,
-        update: { sessionUpdate: "tool_call", toolCallId: "call-1", title: "Read", status: "in_progress", kind: "read" },
+        update: { sessionUpdate: "tool_call_update", toolCallId: "call-1", title: "Read", status: "in_progress", kind: "read" },
       }]),
     ]));
 
@@ -181,7 +181,7 @@ describe("history projection merge", () => {
     mergeHistoryPage(docs, historyPage([
       item("s1:call", 10, [{
         position: 0,
-        update: { sessionUpdate: "tool_call", toolCallId: "call-9", title: "Bash", status: "in_progress" },
+        update: { sessionUpdate: "tool_call_update", toolCallId: "call-9", title: "Bash", status: "in_progress" },
       }]),
     ]));
     expect(readSessionView(docs.chat, docs.session).entries[0]!.blocks[0])
@@ -205,7 +205,7 @@ describe("history projection merge", () => {
   test("a replay result payload does not duplicate the tool block on a second entry", () => {
     const docs = new ChatDocument();
     docs.accept(replay("s1", "s1:call", {
-      sessionUpdate: "tool_call", toolCallId: "call-11", title: "Read", status: "in_progress",
+      sessionUpdate: "tool_call_update", toolCallId: "call-11", title: "Read", status: "in_progress",
       arguments: { path: "/demo/notes.txt" },
     }, 10));
     docs.accept(replay("s1", "s1:result", {
@@ -226,7 +226,7 @@ describe("history projection merge", () => {
     mergeHistoryPage(docs, historyPage([
       item("s1:call", 10, [{
         position: 0,
-        update: { sessionUpdate: "tool_call", toolCallId: "call-10", title: "Bash", status: "in_progress" },
+        update: { sessionUpdate: "tool_call_update", toolCallId: "call-10", title: "Bash", status: "in_progress" },
       }]),
     ]));
     mergeHistoryPage(docs, historyPage([
@@ -291,7 +291,7 @@ describe("history projection merge", () => {
     mergeHistoryPage(docs, historyPage([
       item("s1:call", 10, [{
         position: 0,
-        update: { sessionUpdate: "tool_call", toolCallId: "call-awaiting", title: "Read", status: "in_progress" },
+        update: { sessionUpdate: "tool_call_update", toolCallId: "call-awaiting", title: "Read", status: "in_progress" },
       }]),
     ]));
 
@@ -304,7 +304,7 @@ describe("history projection merge", () => {
   test("history pages never advance the live plan, tasks, queue, or current turn (A24)", () => {
     const docs = new ChatDocument();
     docs.accept(update("s1", "user_message_chunk", { messageId: "live-user", content: { type: "text", text: "current work" } }));
-    docs.accept(update("s1", "plan", { entries: [{ content: "Current todo", status: "in_progress" }] }));
+    docs.accept(update("s1", "plan_update", { plan: { planId: "session-plan", type: "items", entries: [{ content: "Current todo", status: "in_progress" }] } }));
     docs.accept({ jsonrpc: "2.0", method: "peri/unstable_event", params: { sessionId: "s1", event: "bg-task-started", data: {
       task_id: "bg-1", kind: "shell", summary: "Build", started_at: "2026-10-13T00:00:00Z", revision: 1,
     } } });
@@ -316,7 +316,7 @@ describe("history projection merge", () => {
     mergeHistoryPage(docs, historyPage([
       item("s1:old-todo", 5, [{
         position: 0,
-        update: { sessionUpdate: "tool_call", toolCallId: "call-todo", title: "TodoWrite", status: "in_progress",
+        update: { sessionUpdate: "tool_call_update", toolCallId: "call-todo", title: "TodoWrite", status: "in_progress",
           arguments: { todos: [{ content: "Old todo", status: "pending" }] } },
       }]),
       item("s1:old-answer", 6, [{ position: 0, update: text("agent_message_chunk", "older answer") }]),

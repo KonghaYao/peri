@@ -33,7 +33,7 @@ fn service_config(tmp: &tempfile::TempDir) -> ActorServiceConfig {
         session_store_path: Some(tmp.path().join("threads.db")),
         model: Some("configured-model".to_owned()),
         channel_capacity: 16,
-        ..ActorServiceConfig::default()
+        ..ActorServiceConfig::cluster_closed()
     }
 }
 

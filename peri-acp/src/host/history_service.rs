@@ -8,7 +8,7 @@
 //! - **锁内不 await**：所有后端调用在锁外，返回后重新短锁校验窗口与 revision。
 //!
 //! 本模块不读取 SQLite、不改 TUI；后端口径由 [`HistoryV2Backend`] 提供，本地 own 实现
-//! 见 `history_v2_adapter`，`session/load` 的 wire 准入见 [`super::history_v2_load`]。
+//! 见 `history_v2_adapter`，`session/resume` 的 wire 准入见 [`super::history_v2_load`]。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,7 +65,7 @@ use self::state::{HistoryClock, SystemClock, WindowAccess, WindowRegistry};
 pub(super) const HISTORY_MAX_PARAMS_BYTES: usize = 64 * 1024;
 /// page/seek/body/close/open 的统一总期限（设计 §12.4）；生产路径不可关闭。
 pub(super) const HISTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// initial 的独立总期限：与 `session/load` 的冷启动期限一致，不使用分页的 10 秒。
+/// initial 的独立总期限：与 `session/resume` 的冷启动期限一致，不使用分页的 10 秒。
 pub(super) const HISTORY_INITIAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// 同时执行的历史读（open/page/seek/body）上限；close 走快速路径不占配额。
 ///

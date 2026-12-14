@@ -358,6 +358,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             model: None,
             channel_capacity: 512,
             sandbox: None,
+            capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
         },
     ));
@@ -745,7 +746,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
     assert!(is_strictly_increasing(&replayed));
 
     // S9a4b: the first turn after the rebuild attaches the persisted session
-    // (`session/load`), then runs exactly that one new turn. History replay is
+    // (`session/resume`), then runs exactly that one new turn. History replay is
     // not projected into `swarm_items`, so the old items stay byte-identical
     // and the new items append after them.
     let before_reattach: Vec<(u64, String)> = page_after
@@ -803,7 +804,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             .map(|item| (item.seq, item.item_id.clone()))
             .collect::<Vec<_>>(),
         before_reattach,
-        "session/load replay must not duplicate or renumber persisted items"
+        "session/resume replay must not duplicate or renumber persisted items"
     );
     assert!(
         page_after_reattach.items.len() > before_reattach.len(),

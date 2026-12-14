@@ -25,6 +25,16 @@ use super::call_tool;
 use crate::mcp::apps::McpCapabilityProfile;
 use crate::mcp::client::{client_capabilities_for_call, InteractionRoute};
 
+#[derive(Default)]
+struct ExecutionProbe(bool);
+
+impl peri_acp_types::tasks::ExternalExecutionGuard for ExecutionProbe {
+    fn confirm_stopped(&mut self) {
+        assert!(!self.0, "execution was confirmed twice");
+        self.0 = true;
+    }
+}
+
 struct AcceptBroker {
     content: serde_json::Value,
 }
@@ -429,6 +439,7 @@ async fn two_rounds_echo_opaque_state_and_send_keyed_responses() {
     });
     let route = route("multi_round", broker, CancellationToken::new());
     let capabilities = call_capabilities();
+    let mut execution = ExecutionProbe::default();
 
     let result = call_tool(
         &peer,
@@ -436,6 +447,7 @@ async fn two_rounds_echo_opaque_state_and_send_keyed_responses() {
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        Some(&mut execution),
     )
     .await
     .expect("two MRTR rounds");
@@ -457,6 +469,7 @@ async fn two_rounds_echo_opaque_state_and_send_keyed_responses() {
             "wire _meta must declare form + url when an interaction route exists"
         );
     }
+    assert!(!execution.0, "the resumed call still belongs to the bridge");
     close(service, server_task).await;
 }
 
@@ -467,6 +480,7 @@ async fn plain_tool_without_an_interaction_route_still_works() {
         &peer,
         CallToolRequestParams::new("multi_round"),
         Some(Duration::from_secs(5)),
+        None,
         None,
         None,
     )
@@ -499,6 +513,7 @@ async fn explicit_cancel_is_returned_as_cancel_and_the_call_finishes() {
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        None,
     )
     .await
     .expect("cancel round still receives the final result");
@@ -526,6 +541,7 @@ async fn url_accept_omits_content_and_returns_the_final_result_once() {
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        None,
     )
     .await
     .expect("URL MRTR round");
@@ -575,6 +591,7 @@ async fn repeated_url_requirements_are_asked_again_instead_of_auto_continuing() 
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        None,
     )
     .await
     .expect("URL requirements across three rounds");
@@ -599,6 +616,7 @@ async fn omitted_request_state_stays_omitted_on_the_next_round() {
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        None,
     )
     .await
     .expect("state omission round");
@@ -631,6 +649,7 @@ async fn cancelling_the_tool_route_stops_continuation() {
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        None,
     )
     .await
     .expect_err("cancelled tool call must not continue");
@@ -662,6 +681,7 @@ async fn repeated_input_required_stops_at_round_cap() {
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        None,
     )
     .await
     .expect_err("round cap must fail explicitly");
@@ -688,6 +708,7 @@ async fn sampling_request_fails_explicitly_without_fabricated_answer() {
         Some(Duration::from_secs(5)),
         Some(&route),
         Some(&capabilities),
+        None,
     )
     .await
     .expect_err("sampling must fail explicitly");
@@ -702,18 +723,64 @@ async fn sampling_request_fails_explicitly_without_fabricated_answer() {
 async fn input_required_without_route_fails_explicitly() {
     let (peer, _calls, _metas, _declared, service, server_task) = fixture(Mode::TwoRounds).await;
     let capabilities = call_capabilities();
+    let mut execution = ExecutionProbe::default();
     let error = call_tool(
         &peer,
         CallToolRequestParams::new("multi_round"),
         Some(Duration::from_secs(5)),
         None,
         Some(&capabilities),
+        Some(&mut execution),
     )
     .await
     .expect_err("no interaction route must fail");
     assert!(
         error.to_string().contains("no interaction route"),
         "unexpected error: {error}"
+    );
+    assert!(execution.0, "local rejection must not strand a session");
+    close(service, server_task).await;
+}
+
+#[tokio::test]
+async fn unsupported_elicitation_settles_the_answered_round_without_retry() {
+    struct Unsupported;
+
+    #[async_trait]
+    impl UserInteractionBroker for Unsupported {
+        async fn request(
+            &self,
+            _owner: TrustedInteractionOwner,
+            _ctx: InteractionContext,
+        ) -> InteractionResponse {
+            InteractionResponse::Failed {
+                failure: peri_acp_types::interaction::InteractionFailure::MethodUnsupported,
+            }
+        }
+    }
+
+    let (peer, calls, _metas, _declared, service, server_task) = fixture(Mode::TwoRounds).await;
+    let route = route(
+        "multi_round",
+        Arc::new(Unsupported),
+        CancellationToken::new(),
+    );
+    let mut execution = ExecutionProbe::default();
+    let error = call_tool(
+        &peer,
+        CallToolRequestParams::new("multi_round"),
+        Some(Duration::from_secs(5)),
+        Some(&route),
+        Some(&call_capabilities()),
+        Some(&mut execution),
+    )
+    .await
+    .expect_err("missing client capability cannot approve a tool");
+    assert!(error.to_string().contains("MCP elicitation channel failed"));
+    assert_eq!(calls.lock().len(), 1);
+    assert!(
+        execution.0,
+        "no remote request remains after input_required"
     );
     close(service, server_task).await;
 }
@@ -747,6 +814,7 @@ async fn parallel_calls_with_the_same_input_key_stay_isolated() {
             Some(Duration::from_secs(5)),
             Some(&alpha_route),
             Some(&capabilities),
+            None,
         )
         .await
     };
@@ -759,6 +827,7 @@ async fn parallel_calls_with_the_same_input_key_stay_isolated() {
             Some(Duration::from_secs(5)),
             Some(&beta_route),
             Some(&capabilities),
+            None,
         )
         .await
     };
@@ -786,18 +855,24 @@ async fn parallel_calls_with_the_same_input_key_stay_isolated() {
 async fn transport_timeout_is_reported_without_waiting_for_the_user() {
     let (peer, _calls, _metas, _declared, service, server_task) = fixture(Mode::Slow).await;
     let capabilities = call_capabilities();
+    let mut execution = ExecutionProbe::default();
     let error = call_tool(
         &peer,
         CallToolRequestParams::new("multi_round"),
         Some(Duration::from_millis(50)),
         None,
         Some(&capabilities),
+        Some(&mut execution),
     )
     .await
     .expect_err("slow tool must time out");
     assert!(
         matches!(error, rmcp::ServiceError::Timeout { .. }),
         "unexpected error: {error}"
+    );
+    assert!(
+        !execution.0,
+        "timeout does not prove the remote call stopped"
     );
     close(service, server_task).await;
 }
@@ -871,6 +946,7 @@ async fn legacy_initialize_has_no_elicitation_and_normal_tools_still_work() {
         &peer,
         CallToolRequestParams::new("echo"),
         Some(Duration::from_secs(5)),
+        None,
         None,
         None,
     )

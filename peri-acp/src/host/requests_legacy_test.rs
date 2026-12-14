@@ -69,8 +69,8 @@ async fn legacy_history_context_then_load_restores_saved_cwd_and_frozen_snapshot
     assert!(bridge.load_session_binding(&id).await.unwrap().is_none());
     assert!(bridge.load_frozen_snapshot(&id).await.unwrap().is_none());
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":id,"cwd":cwd}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":id,"cwd":cwd}),
         &cfg,
         &mut sessions,
         &transport,
@@ -184,10 +184,10 @@ async fn legacy_history_missing_directory_is_readable_without_adoption() {
     .unwrap();
     assert_eq!(response["payloads"].as_array().unwrap().len(), 1);
     assert!(response["binding"].is_null());
-    for method in ["session/load", "session/resume"] {
+    for replay in [json!({"type":"start"}), serde_json::Value::Null] {
         assert!(crate::host::requests::handle_request(
-            method,
-            &json!({"sessionId":id,"cwd":tmp.path()}),
+            "session/resume",
+            &json!({"replayFrom":replay,"sessionId":id,"cwd":tmp.path()}),
             &cfg,
             &mut sessions,
             &transport
@@ -224,8 +224,8 @@ async fn legacy_history_load_ignores_wrong_directory_and_preserves_saved_cwd() {
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":id,"cwd":other}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":id,"cwd":other}),
         &cfg,
         &mut sessions,
         &transport,
@@ -277,8 +277,8 @@ async fn legacy_history_rejects_bad_frozen_without_adoption() {
             .await
             .unwrap();
         let error = crate::host::requests::handle_request(
-            "session/load",
-            &json!({"sessionId":id}),
+            "session/resume",
+            &json!({"replayFrom":{"type":"start"},"sessionId":id}),
             &cfg,
             &mut sessions,
             &transport,
@@ -326,8 +326,8 @@ async fn legacy_history_fix_does_not_rebuild_missing_native_snapshot() {
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
     let error = crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":id}),
         &cfg,
         &mut sessions,
         &transport,
@@ -386,8 +386,8 @@ async fn legacy_history_freezes_saved_workspace_configuration_and_plugins() {
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":id}),
         &cfg,
         &mut sessions,
         &transport,
@@ -476,8 +476,8 @@ async fn legacy_first_adoption_bootstraps_resources_before_atomic_adoption() {
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":id}),
         &cfg,
         &mut sessions,
         &transport,
@@ -607,10 +607,10 @@ async fn legacy_adoption_is_write_once_and_loser_reads_winner() {
         "既有字节（winner）不得被后来者覆盖"
     );
 
-    // 发布面读取 winner：session/load 后的 live 冻结输入与 winner 字节同源。
+    // 发布面读取 winner：session/resume 后的 live 冻结输入与 winner 字节同源。
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":legacy_id.clone()}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":legacy_id.clone()}),
         &cfg,
         &mut sessions,
         &transport,
@@ -674,8 +674,8 @@ async fn legacy_read_only_store_does_not_bootstrap_or_adopt() {
     let mut sessions = HashMap::new();
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     let error = crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":id}),
         &read_only_cfg,
         &mut sessions,
         &transport,
@@ -761,8 +761,8 @@ async fn legacy_bootstrap_applies_request_declared_mcp_servers() {
     // mcpServers 的 wire 形状取自 SDK 类型序列化（形状漂移解析器必须跟着改）。
     // 远端 workspace 声明：`workspace_source` 是装配后同步可见的池事实
     // （不依赖后台 initialize 的连接结果）。
-    let declared = serde_json::to_value(agent_client_protocol_schema::v1::McpServer::Http(
-        agent_client_protocol_schema::v1::McpServerHttp::new("workspace", "http://127.0.0.1:9/mcp"),
+    let declared = serde_json::to_value(agent_client_protocol_schema::v2::McpServer::Http(
+        agent_client_protocol_schema::v2::McpServerHttp::new("workspace", "http://127.0.0.1:9/mcp"),
     ))
     .unwrap();
     super::super::session_lifecycle::restore::prepare_existing(
@@ -843,8 +843,8 @@ async fn unverified_parent_child_session_fails_before_bootstrap() {
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
     let error = crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": id}),
         &cfg,
         &mut sessions,
         &transport,
@@ -913,8 +913,8 @@ async fn legacy_child_session_inherits_the_verified_parent_binding() {
 
     // 父会话先接纳（无 frozen root 的重链路径）：绑定与 frozen 一次成立。
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": parent}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": parent}),
         &cfg,
         &mut sessions,
         &transport,
@@ -926,8 +926,8 @@ async fn legacy_child_session_inherits_the_verified_parent_binding() {
 
     // 子会话接纳：没有自己的观测快照与内容读取，绑定与冻结输入都来自父会话。
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": child}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": child}),
         &cfg,
         &mut sessions,
         &transport,

@@ -1,40 +1,58 @@
 #!/usr/bin/env bash
-# peri-swarm-mini entrypoint.
-#
-# One container hosts the single-node stack:
-#   * PostgreSQL through the external `pgx` CLI. pgx carries no embedded
-#     archive: the first start downloads PostgreSQL 18 and the pg_search
-#     extension into $HOME/.theseus on the data volume. pgx keeps its
-#     password and state sidecars next to the data directory as
-#     <data-dir>.pgx-password and <data-dir>.pgx-state.json (mode 0600),
-#   * the peri-swarm Mini gateway with its local scheduler.
-#
-# PostgreSQL starts first so the gateway can open both stores immediately.
-# If either child exits the container stops; SIGTERM drains the gateway before
-# pgx stops PostgreSQL.
+# The gateway and PGBoxDB share the Mini container. Either child exiting
+# shuts down the stack. On SIGTERM drain the gateway before its stores.
 set -Eeuo pipefail
 
 HOME_DIR="${HOME:?HOME must be set}"
-PG_DATA_DIR="$HOME_DIR/pg"
-PGX_LOG="$HOME_DIR/pgx.log"
-PG_PORT="${PERI_SWARM_MINI_PG_PORT:-5432}"
-PG_HOST=127.0.0.1
+export PGBOXDB_HOME="$HOME_DIR/pgboxdb" PGBOXDB_LISTEN=127.0.0.1
+export PGBOXDB_PORT=5432 PGBOXDB_DURABILITY=full
+unset PGBOXDB_PASSWORD PGBOXDB_RUN_DIR
+DB_LOG="$HOME_DIR/pgboxdb.log"
+READY="$HOME_DIR/.gateway-ready"
 
 SETTINGS_SECRET="${PERI_SWARM_SETTINGS_SECRET:-/run/secrets/swarm_settings}"
 SETTINGS_PATH="$HOME_DIR/.peri/settings.json"
 
 umask 077
-mkdir -p "$HOME_DIR/.peri" "$PG_DATA_DIR" "$HOME_DIR/workspace"
+rm -f "$READY"
 
-if [ ! -r "$SETTINGS_SECRET" ]; then
+check_token() {
+    local LC_ALL=C name="$1" token="$2"
+    if [[ ${#token} -lt 16 || $token == *[![:graph:]]* ||
+          $token == change-me-* || $token == replace-with-* ]]; then
+        echo "peri-swarm-mini: set $name to a unique random token (at least 16 visible ASCII bytes, no spaces)" >&2
+        exit 1
+    fi
+}
+check_token PERI_SWARM_API_KEY "${PERI_SWARM_API_KEY:-}"
+if [[ -n ${PERI_SWARM_SANDBOX_BASE_URL:-} || -n ${PERI_SWARM_BUN_TOKEN:-} ]]; then
+    check_token PERI_SANDBOX_TOKEN "${PERI_SWARM_BUN_TOKEN:-}"
+    if [[ $PERI_SWARM_API_KEY == "$PERI_SWARM_BUN_TOKEN" ]]; then
+        echo "peri-swarm-mini: gateway and sandbox tokens must differ" >&2
+        exit 1
+    fi
+fi
+
+if [[ -e "$HOME_DIR/pg" || -L "$HOME_DIR/pg" ]]; then
+    echo "peri-swarm-mini: legacy database volume detected, restore a logical dump into a new volume" >&2
+    exit 1
+fi
+mkdir -p "$HOME_DIR/.peri" "$HOME_DIR/workspace"
+
+if [ ! -r "$SETTINGS_SECRET" ] || [ ! -s "$SETTINGS_SECRET" ] || [ ! -f "$SETTINGS_SECRET" ]; then
     echo "peri-swarm-mini: model settings not readable at $SETTINGS_SECRET" >&2
     echo "peri-swarm-mini: copy config/settings.example.json, fill it in, and mount it as the swarm_settings secret" >&2
+    exit 1
+fi
+if grep -Eq 'REPLACE-WITH-(PROVIDER-KEY|MODEL-ID)' "$SETTINGS_SECRET"; then
+    echo "peri-swarm-mini: replace example provider credentials and model IDs in the settings secret" >&2
     exit 1
 fi
 BUILD_TMP="$SETTINGS_PATH.tmp.$$"
 cp "$SETTINGS_SECRET" "$BUILD_TMP"
 chmod 600 "$BUILD_TMP"
 mv "$BUILD_TMP" "$SETTINGS_PATH"
+export PERI_SWARM_SETTINGS_PATH="$SETTINGS_PATH"
 
 # The gateway requires a stable machine id. Mini runs exactly one process, but
 # the id still has to survive restarts. Publish a complete file: an interrupted
@@ -52,7 +70,9 @@ if [ ! -s "$MACHINE_ID_FILE" ]; then
         # Hard-link instead of rename: it creates the target only when it is
         # still missing, so a valid id is never replaced. A zero-length file
         # left by a power loss is not valid; drop it so linking can proceed.
-        rm -f "$MACHINE_ID_FILE"
+        if [ -f "$MACHINE_ID_FILE" ] && [ ! -s "$MACHINE_ID_FILE" ]; then
+            rm -f "$MACHINE_ID_FILE"
+        fi
         ln "$tmp" "$MACHINE_ID_FILE" 2>/dev/null || true
     fi
     rm -f "$tmp"
@@ -69,12 +89,12 @@ esac
 export PERI_SWARM_MACHINE_ID="$MACHINE_ID"
 
 SWARM_PID=""
-PGX_PID=""
+DB_PID=""
 
 stop_child() {
-    local pid="$1" signal="${2:-TERM}"
+    local pid="$1" max_tries="$2"
     [ -n "$pid" ] || return 0
-    if ! kill -"$signal" "$pid" 2>/dev/null; then
+    if ! kill -TERM "$pid" 2>/dev/null; then
         wait "$pid" 2>/dev/null || true
         return 0
     fi
@@ -82,7 +102,7 @@ stop_child() {
     # reaped, so `kill -0` alone would spin for the whole grace period. Stop
     # waiting as soon as /proc reports the zombie state, then reap it.
     local tries=0 stat=""
-    while [ "$tries" -lt 150 ]; do
+    while [ "$tries" -lt "$max_tries" ]; do
         kill -0 "$pid" 2>/dev/null || break
         if [ -r "/proc/$pid/stat" ]; then
             read -r stat < "/proc/$pid/stat" || true
@@ -104,95 +124,115 @@ stop_child() {
 
 cleanup() {
     trap - TERM INT EXIT
-    # The gateway only runs its drain-and-close path for SIGINT
-    # (tokio::signal::ctrl_c); SIGTERM would kill it without closing the stores.
-    stop_child "$SWARM_PID" INT
-    # pgx stops PostgreSQL gracefully on SIGTERM; stop_child keeps the SIGKILL
-    # fallback for a child that does not exit.
-    stop_child "$PGX_PID" TERM
+    rm -f "$READY"
+    # Both processes handle SIGTERM. Keep PGBoxDB running for up to 60s
+    # of gateway drain, then allow 30s for PGBoxDB to shut down.
+    stop_child "$SWARM_PID" 300
+    stop_child "$DB_PID" 150
 }
 trap cleanup EXIT
 trap 'cleanup; exit 0' TERM INT
 
-echo "peri-swarm-mini: starting PostgreSQL 18 through pgx on $PG_HOST:$PG_PORT"
-# pgx prints the password-bearing connection URL on stdout, and `status` and
-# `url` repeat it. Drop stdout, keep stderr (download and init progress) in the
-# log, and never echo either command's output.
-: > "$PGX_LOG"
-/usr/local/bin/pgx start \
-    --data-dir "$PG_DATA_DIR" \
-    --host "$PG_HOST" \
-    --port "$PG_PORT" \
-    >/dev/null 2>>"$PGX_LOG" &
-PGX_PID=$!
-
-tries=0
-while ! /usr/local/bin/pgx status --data-dir "$PG_DATA_DIR" 2>/dev/null | grep -qx running; do
-    if ! kill -0 "$PGX_PID" 2>/dev/null; then
-        echo "peri-swarm-mini: pgx exited before PostgreSQL became ready (see $PGX_LOG)" >&2
+# serve reads environment settings only on the first boot. On a restart,
+# validate the saved configuration before the engine can open a listener.
+config="$PGBOXDB_HOME/config.json"
+if [[ ! -e "$PGBOXDB_HOME" && ! -L "$PGBOXDB_HOME" ]]; then
+    DB_PASSWORD="$(openssl rand -hex 32)"
+elif [[ ! -L "$PGBOXDB_HOME" && ! -L "$PGBOXDB_HOME/data" && ! -L "$config" && -f "$config" &&
+        -f "$PGBOXDB_HOME/data/PG_VERSION" ]]; then
+    if ! DB_PASSWORD="$(node -e '
+        const fs = require("node:fs")
+        const path = process.argv[1]
+        const c = JSON.parse(fs.readFileSync(path, "utf8"))
+        const stat = fs.statSync(path)
+        if ((stat.mode & 0o077) || stat.uid !== process.getuid() || stat.nlink !== 1 ||
+            c.run_dir != null || c.port !== 5432 ||
+            c.durability !== "full" || !Array.isArray(c.listen) ||
+            c.listen.length !== 1 || c.listen[0] !== "127.0.0.1" ||
+            !/^[a-f0-9]{64}$/.test(c.password)) process.exit(1)
+        process.stdout.write(c.password)
+    ' "$config" 2>/dev/null)"; then
+        echo "peri-swarm-mini: invalid or unsafe saved PGBoxDB configuration" >&2
         exit 1
     fi
-    tries=$((tries + 1))
-    if [ "$tries" -gt 1200 ]; then
-        echo "peri-swarm-mini: PostgreSQL was not ready after 600s" >&2
+else
+    echo "peri-swarm-mini: incomplete or unrecognized PGBoxDB home, refusing to initialize" >&2
+    exit 1
+fi
+
+echo "peri-swarm-mini: starting PGBoxDB on $PGBOXDB_LISTEN:$PGBOXDB_PORT"
+# The CLI can emit complete credentials on stdout. Keep stdout private and
+# limit stderr to the diagnostic log on the persistent volume.
+: > "$DB_LOG"
+PGBOXDB_PASSWORD="$DB_PASSWORD" pgboxdb serve >/dev/null 2>>"$DB_LOG" &
+DB_PID=$!
+deadline=$((SECONDS + 90))
+until status="$(timeout 5 pgboxdb --json status 2>/dev/null)"; do
+    if ! kill -0 "$DB_PID" 2>/dev/null || (( SECONDS >= deadline )); then
+        echo "peri-swarm-mini: PGBoxDB failed to become ready (see $DB_LOG)" >&2
         exit 1
     fi
     sleep 0.5
 done
 
-# The URL contains the generated superuser password. Keep it in a variable,
-# derive both store URLs from it, and never print it.
-if ! PGX_URL="$(/usr/local/bin/pgx url --data-dir "$PG_DATA_DIR")"; then
-    echo "peri-swarm-mini: pgx url failed" >&2
-    exit 1
-fi
-PGX_URL="${PGX_URL%/}"
-case "$PGX_URL" in
-    postgresql://*/postgres)
-        PGX_BASE="${PGX_URL%/postgres}"
-        ;;
-    *)
-        echo "peri-swarm-mini: pgx url did not return a postgresql://.../postgres URL" >&2
-        exit 1
-        ;;
-esac
-
-# pgx only creates the default `postgres` database. Create both stores before
-# the gateway starts; psql comes from the installation pgx downloaded.
-shopt -s nullglob
-psql_bins=("$HOME_DIR"/.theseus/postgresql/*/bin/psql)
-shopt -u nullglob
-if [ "${#psql_bins[@]}" -eq 0 ]; then
-    echo "peri-swarm-mini: psql not found under $HOME_DIR/.theseus/postgresql" >&2
-    exit 1
-fi
-PSQL="$(printf '%s\n' "${psql_bins[@]}" | sort -V | tail -n 1)"
-if [ ! -x "$PSQL" ]; then
-    echo "peri-swarm-mini: selected psql is not executable" >&2
+if ! node -e '
+    const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+    if (!s.running || s.pid !== Number(process.argv[1]) || s.port !== 5432 ||
+        s.home !== process.env.PGBOXDB_HOME || s.durability !== "full") process.exit(1)
+' "$DB_PID" <<< "$status" 2>/dev/null; then
+    echo "peri-swarm-mini: unexpected PGBoxDB runtime" >&2
     exit 1
 fi
 
-# psql receives the URL as an argument, so the password is visible in this
-# container's process list while the command runs. It is never written to a
-# file or the log; the container runs a single user.
+catalog="$(timeout 10 pgboxdb --json ls 2>>"$DB_LOG")"
 for database in peri_session peri_swarm_state; do
-    exists="$("$PSQL" "$PGX_URL" -v ON_ERROR_STOP=1 -tAc \
-        "SELECT 1 FROM pg_database WHERE datname = '$database'")"
-    if [ "$exists" != "1" ]; then
-        "$PSQL" "$PGX_URL" -v ON_ERROR_STOP=1 \
-            -c "CREATE DATABASE \"$database\"" >/dev/null
+    if ! state="$(node -e '
+        const rows = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+        const db = rows.find(row => row.name === process.argv[1])
+        if (!db) process.stdout.write("missing")
+        else if (db.status !== "ready" || db.ttl !== "unlimited" ||
+                 db.expires_at !== null) process.exit(1)
+    ' "$database" <<< "$catalog" 2>/dev/null)"; then
+        echo "peri-swarm-mini: expected a permanent and ready PGBoxDB database: $database" >&2
+        exit 1
     fi
+    if [[ $state == missing ]]; then
+        # Omitting --ttl creates a permanent database.
+        timeout 30 pgboxdb create "$database" >/dev/null 2>>"$DB_LOG"
+    fi
+    if ! url="$(timeout 5 pgboxdb url "$database" 2>>"$DB_LOG")" ||
+       [[ $url != "postgres://postgres:$DB_PASSWORD@127.0.0.1:5432/$database" ]]; then
+        echo "peri-swarm-mini: invalid local PGBoxDB URL for $database" >&2
+        exit 1
+    fi
+    case "$database" in
+        peri_session) export PERI_SWARM_SESSION_STORE="$url" ;;
+        peri_swarm_state) export PERI_SWARM_STATE_STORE="$url" ;;
+    esac
 done
+unset DB_PASSWORD url catalog
 
-export PERI_SWARM_SESSION_STORE="$PGX_BASE/peri_session"
-export PERI_SWARM_STATE_STORE="$PGX_BASE/peri_swarm_state"
-
-echo "peri-swarm-mini: starting peri-swarm"
-/usr/local/bin/peri-swarm &
+# The read-only state probe needs a migrated schema. Let the gateway do the
+# first migration, then gate Docker readiness on all dependency checks.
+peri-swarm check-config --mini
+echo "peri-swarm-mini: starting peri-swarm --mini"
+peri-swarm --mini &
 SWARM_PID=$!
+deadline=$((SECONDS + 90))
+until curl --noproxy '*' -fs --max-time 2 http://127.0.0.1:8080/healthz >/dev/null; do
+    if ! kill -0 "$SWARM_PID" 2>/dev/null || ! kill -0 "$DB_PID" 2>/dev/null ||
+       (( SECONDS >= deadline )); then
+        echo "peri-swarm-mini: gateway failed to become healthy after startup" >&2
+        exit 1
+    fi
+    sleep 0.5
+done
+peri-swarm check-config --mini --probe
+touch "$READY"
+echo "peri-swarm-mini: dependency probes passed"
 
 set +e
-wait -n "$SWARM_PID" "$PGX_PID"
+wait -n "$SWARM_PID" "$DB_PID"
 status=$?
 set -e
 echo "peri-swarm-mini: a child process exited (status $status); stopping the stack" >&2

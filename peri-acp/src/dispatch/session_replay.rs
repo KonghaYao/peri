@@ -1,11 +1,6 @@
-//! ACP session/load history replay via `session/update` notifications.
+//! ACP v2 `session/resume` history replay via `session/update`.
 //!
-//! Per ACP v1 spec, `session/load` MUST replay the entire conversation to the
-//! client via `session/update` notifications (`user_message_chunk` +
-//! `agent_message_chunk`) BEFORE responding to the request.
-//!
-//! Tool interactions (`ToolUse` / `ToolResult`) are replayed via standard
-//! `tool_call` / `tool_call_update` events so the TUI can render tool cards.
+//! A tool's start and result patch the same `tool_call_update` identity.
 //!
 //! ## 投影只有一份实现
 //!
@@ -23,14 +18,12 @@
 //!
 //! 未协商路径**不得**改用热态有效集合：那会丢掉 Full Compact 归档的原文，完整回放就不再
 //! 完整（REQ §5.3）。判据必须来自**当前连接**的协商事实，不得回读进程 / 会话级 caps 注册表。
-//!
-//! Reference: <https://agentclientprotocol.com/protocol/v1/session-setup#loading-a-session>
 
 use std::collections::HashMap;
 
-use agent_client_protocol_schema::v1::{
-    ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
-    ToolCall, ToolCallUpdate,
+use agent_client_protocol_schema::v2::{
+    ContentBlock, ContentChunk, SessionId, SessionUpdate, TextContent, ToolCallUpdate,
+    UpdateSessionNotification,
 };
 use peri_acp_types::history_page::HistoryForwardCursor;
 use peri_acp_types::messages::{
@@ -355,7 +348,7 @@ pub async fn replay_canonical_history_streamed(
             {
                 tracing::warn!(
                     session_id,
-                    "session/load: canonical history segment read is unsupported by this store; \
+                    "session/resume: canonical history segment read is unsupported by this store; \
                      falling back to the full canonical read"
                 );
                 return replay_canonical_history_fallback(
@@ -380,7 +373,7 @@ pub async fn replay_canonical_history_streamed(
             session_id,
             rows = segment.payloads.len(),
             has_more = segment.next_cursor.is_some(),
-            "session/load: canonical history segment delivered"
+            "session/resume: canonical history segment delivered"
         );
         match segment.next_cursor {
             Some(next) => cursor = Some(next),
@@ -420,7 +413,7 @@ async fn replay_canonical_history_fallback(
 /// - `BaseMessage::Human`  → `SessionUpdate::UserMessageChunk`
 /// - `BaseMessage::Ai`     → `Reasoning` blocks as `AgentThoughtChunk`,
 ///   `Text` blocks as `AgentMessageChunk`,
-///   `ToolUse` blocks as `ToolCall` (periReplay=true)
+///   `ToolUse` blocks as `ToolCallUpdate` (periReplay=true)
 /// - `BaseMessage::Tool`   → `ToolResult` blocks as `ToolCallUpdate` (periReplay=true)
 /// - Other variants         → silently skipped
 pub async fn replay_session_history(
@@ -452,7 +445,8 @@ async fn send_projected(
 ) -> Result<(), ReplayError> {
     match update {
         ProjectedUpdate::Session(update) => {
-            let notif = SessionNotification::new(SessionId::new(session_id.to_string()), *update);
+            let notif =
+                UpdateSessionNotification::new(SessionId::new(session_id.to_string()), *update);
             sender.send(notif).await
         }
         ProjectedUpdate::SystemReminder(reminder) => {
@@ -516,8 +510,8 @@ pub fn project_message_updates(
                     for tc in tool_calls {
                         let tool_call =
                             tool_projection::project_tool_start(&tc.id, &tc.name, &tc.arguments);
-                        updates.push(ProjectedUpdate::session(SessionUpdate::ToolCall(
-                            replay_tool(tool_call, caps, marks),
+                        updates.push(ProjectedUpdate::session(SessionUpdate::ToolCallUpdate(
+                            replay_tool_update(tool_call, caps, marks),
                         )));
                     }
                     return updates;
@@ -551,8 +545,8 @@ pub fn project_message_updates(
                     PeriContentBlock::ToolUse { id, name, input } => {
                         emitted_ids.insert(id.clone());
                         let tc = tool_projection::project_tool_start(id, name, input);
-                        updates.push(ProjectedUpdate::session(SessionUpdate::ToolCall(
-                            replay_tool(tc, caps, marks),
+                        updates.push(ProjectedUpdate::session(SessionUpdate::ToolCallUpdate(
+                            replay_tool_update(tc, caps, marks),
                         )));
                     }
                     // Image / Document / Unknown → 跳过
@@ -565,8 +559,8 @@ pub fn project_message_updates(
                 if !emitted_ids.contains(&tc.id) {
                     let tool_call =
                         tool_projection::project_tool_start(&tc.id, &tc.name, &tc.arguments);
-                    updates.push(ProjectedUpdate::session(SessionUpdate::ToolCall(
-                        replay_tool(tool_call, caps, marks),
+                    updates.push(ProjectedUpdate::session(SessionUpdate::ToolCallUpdate(
+                        replay_tool_update(tool_call, caps, marks),
                     )));
                 }
             }
@@ -585,7 +579,7 @@ pub fn project_message_updates(
                 outcome: ToolOutcome::Unreported,
             }
             .projected_text(None);
-            let mut update = tool_projection::project_tool_completion(
+            let update = tool_projection::project_tool_completion(
                 tool_call_id,
                 &result_text,
                 *is_error,
@@ -599,7 +593,7 @@ pub fn project_message_updates(
                 &[],
             );
             // 历史 rawOutput 保持字符串；live adapter 保留 JSON 解析兼容行为。
-            update.fields.raw_output = Some(serde_json::Value::String(result_text));
+            let update = update.raw_output(serde_json::Value::String(result_text));
             updates.push(ProjectedUpdate::session(SessionUpdate::ToolCallUpdate(
                 replay_tool_update(update, caps, marks),
             )));
@@ -644,33 +638,19 @@ fn replay_chunk(
     marks: Option<&EntryMarks<'_>>,
     message_id: peri_acp_types::messages::MessageId,
 ) -> ContentChunk {
-    let mut chunk = ContentChunk::new(content);
-    // ACP 标准 messageId 语义：replay 时携带消息真实 ID，与流式路径一致
-    // （同一消息的 reasoning/text chunk 共享 ID，客户端段边界行为一致）。
-    // v1 wire 上的 messageId 是字符串（规范消息 ID 的 UUID 串）。
-    chunk.message_id = Some(agent_client_protocol_schema::v1::MessageId::from(
-        message_id.as_uuid().to_string(),
-    ));
-    chunk.meta = replay_meta(caps, marks);
-    chunk
+    ContentChunk::new(content, message_id.as_uuid().to_string()).meta(replay_meta(caps, marks))
 }
 
-/// 给 `ToolCall` 打上回放 meta 标记（`periReplay` + 代次 + 位置戳，见 `replay_meta`）。
-fn replay_tool(mut tc: ToolCall, caps: &PeriCaps, marks: Option<&EntryMarks<'_>>) -> ToolCall {
-    tc.meta = replay_meta(caps, marks);
-    tc
-}
-
-/// 给 `ToolCallUpdate` 打上回放 meta 标记（与 [`replay_tool`] 同一份规则）。
+/// Add replay position without replacing tool failure details.
 fn replay_tool_update(
     mut tu: ToolCallUpdate,
     caps: &PeriCaps,
     marks: Option<&EntryMarks<'_>>,
 ) -> ToolCallUpdate {
     if let Some(meta) = replay_meta(caps, marks) {
-        tu.meta
-            .get_or_insert_with(serde_json::Map::new)
-            .extend(meta);
+        let mut merged = tu.meta.take().unwrap_or_default();
+        merged.extend(meta);
+        tu.meta = agent_client_protocol_schema::MaybeUndefined::Value(merged);
     }
     tu
 }
@@ -691,7 +671,7 @@ fn extract_text(content: &PeriMessageContent) -> String {
     }
 }
 
-/// Abstraction over how to send a `SessionNotification`.
+/// Abstraction over how to send a `UpdateSessionNotification`.
 ///
 /// `send_system_reminder` 是**必需**方法：replay 出口不得继承默认 no-op 冒充
 /// 成功。每个 sender 必须显式决定（按 H8 受众规则过滤后）结构化事件或客户端
@@ -702,7 +682,7 @@ fn extract_text(content: &PeriMessageContent) -> String {
 /// （[`write_entry_marks`] / `replay_meta`），不允许各自发明字段名。
 #[async_trait::async_trait]
 pub trait ReplaySender: Send + Sync {
-    async fn send(&self, notif: SessionNotification) -> Result<(), ReplayError>;
+    async fn send(&self, notif: UpdateSessionNotification) -> Result<(), ReplayError>;
 
     async fn send_system_reminder(
         &self,

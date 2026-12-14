@@ -3,8 +3,8 @@
 //! 两个 `peri acp` 子进程先后打开同一个临时库：
 //!
 //! 1. 进程 A 收到用户 prompt、在模型请求挂起（等于 turn 中途）时被 SIGKILL；
-//! 2. 进程 B 对同一库 `session/load`，必须从中断处恢复：只调用一次模型，且请求里带着
-//!    恢复提醒正文；同一进程内再次 `session/load` 不得产生第二次 turn。
+//! 2. 进程 B 对同一库 `session/resume`，必须从中断处恢复：只调用一次模型，且请求里带着
+//!    恢复提醒正文；同一进程内再次 `session/resume` 不得产生第二次 turn。
 //!
 //! 隔离：`HOME`、`TMPDIR` 与 `--db-path` 全部指向用例自己的临时目录，模型端点由本用例
 //! 的 TCP 服务器充当，不接触真实库、网络或真实模型。
@@ -230,14 +230,17 @@ impl AcpProcess {
         self.initialize_with_meta(json!({})).await;
     }
 
-    async fn initialize_with_meta(&mut self, meta: Value) {
+    async fn initialize_with_meta(&mut self, mut meta: Value) {
+        meta["peri.extensions"] = json!(true);
         let id = self
             .request(
                 "initialize",
-                json!({"protocolVersion": 1, "clientCapabilities": {"_meta": meta}}),
+                json!({"protocolVersion": 2, "info":{"name":"peri-recovery-test","version":"1"}, "capabilities": {"_meta": meta}}),
             )
             .await;
-        self.response(id).await.expect("initialize 必须成功");
+        let result = self.response(id).await.expect("initialize 必须成功");
+        assert_eq!(result["protocolVersion"], 2);
+        assert_eq!(result["capabilities"]["_meta"]["peri.extensions"], true);
     }
 
     async fn kill(mut self) -> String {
@@ -314,31 +317,29 @@ async fn crash_mid_turn_then_load_in_a_new_process_recovers_exactly_once() {
             json!({"sessionId": session_id, "prompt":[{"type":"text","text":"crash me"}]}),
         )
         .await;
-    // 模型请求到达 = 工作意图已提交、turn 已开始；prompt 提前返回说明它失败了。
-    let first = tokio::select! {
-        request = wait_for_request(&mut arrive_rx, || stderr_tail(&crashed_log)) => request,
-        response = crashed.response(prompt_id) => panic!("session/prompt 提前返回：{response:?}"),
-    };
+    // v2 在输入插入时应答，实际运行以模型请求到达为准。
+    crashed.response(prompt_id).await.expect("输入应被接纳");
+    let first = wait_for_request(&mut arrive_rx, || stderr_tail(&crashed_log)).await;
     assert!(
         first.to_string().contains("crash me"),
         "第一个进程的模型请求应携带用户输入：{first}"
     );
     crashed.kill().await;
 
-    // ── 进程 B：对同一库 session/load，恢复必须发生且只发生一次 ──
+    // ── 进程 B：对同一库 session/resume，恢复必须发生且只发生一次 ──
     let resumed_log = root.join("resumed.log");
     let mut resumed = AcpProcess::spawn(&root, &db_path, &resumed_log);
     resumed.initialize().await;
     let load_id = resumed
         .request(
-            "session/load",
-            json!({"sessionId": session_id, "cwd": root.to_str().expect("crash mid turn then load in a new process recovers exactly once: fixture paths and protocol text must be valid UTF-8")}),
+            "session/resume",
+            json!({"sessionId": session_id, "replayFrom":{"type":"start"}, "cwd": root.to_str().expect("crash mid turn then load in a new process recovers exactly once: fixture paths and protocol text must be valid UTF-8")}),
         )
         .await;
     resumed
         .response(load_id)
         .await
-        .expect("session/load 必须成功");
+        .expect("session/resume 必须成功");
 
     let recovered = wait_for_request(&mut arrive_rx, || stderr_tail(&resumed_log)).await;
     assert!(
@@ -353,8 +354,8 @@ async fn crash_mid_turn_then_load_in_a_new_process_recovers_exactly_once() {
     // 同一进程再次进入同一根：入口幂等，不得产生第三个 turn。
     let reenter_id = resumed
         .request(
-            "session/load",
-            json!({"sessionId": session_id, "cwd": root.to_str().expect("crash mid turn then load in a new process recovers exactly once: fixture paths and protocol text must be valid UTF-8")}),
+            "session/resume",
+            json!({"sessionId": session_id, "replayFrom":{"type":"start"}, "cwd": root.to_str().expect("crash mid turn then load in a new process recovers exactly once: fixture paths and protocol text must be valid UTF-8")}),
         )
         .await;
     let _ = resumed.response(reenter_id).await;
@@ -419,10 +420,9 @@ async fn pending_user_input_does_not_supersede_the_recovery_turn() {
             json!({"sessionId": session_id, "prompt":[{"type":"text","text":"crash me"}]}),
         )
         .await;
-    let first = tokio::select! {
-        request = wait_for_request(&mut arrive_rx, || stderr_tail(&crashed_log)) => request,
-        response = crashed.response(prompt_id) => panic!("session/prompt 提前返回：{response:?}"),
-    };
+    // v2 在输入插入时应答，实际运行以模型请求到达为准。
+    crashed.response(prompt_id).await.expect("输入应被接纳");
+    let first = wait_for_request(&mut arrive_rx, || stderr_tail(&crashed_log)).await;
     assert!(first.to_string().contains("crash me"));
     let enqueue_id = crashed
         .request(
@@ -451,7 +451,6 @@ async fn pending_user_input_does_not_supersede_the_recovery_turn() {
             "peri.userInputQueue": true,
             "peri.replay": true,
             "peri.agentEvent": true,
-            "peri.agentEventDone": true,
             "peri.historyPagination": true,
             "peri.historyWindowV1": true,
             "peri.sessionWorkspaceV1": true,
@@ -459,14 +458,14 @@ async fn pending_user_input_does_not_supersede_the_recovery_turn() {
         .await;
     let load_id = resumed
         .request(
-            "session/load",
-            json!({"sessionId": session_id, "cwd": root.to_str().expect("pending user input does not supersede the recovery turn: fixture paths and protocol text must be valid UTF-8")}),
+            "session/resume",
+            json!({"sessionId": session_id, "replayFrom":{"type":"start"}, "cwd": root.to_str().expect("pending user input does not supersede the recovery turn: fixture paths and protocol text must be valid UTF-8")}),
         )
         .await;
     resumed
         .response(load_id)
         .await
-        .expect("session/load 必须成功");
+        .expect("session/resume 必须成功");
 
     let recovered = wait_for_request(&mut arrive_rx, || stderr_tail(&resumed_log)).await;
     assert!(

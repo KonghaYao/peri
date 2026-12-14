@@ -11,7 +11,8 @@ use peri_acp_types::history_v2::{
 use peri_acp_types::system_reminder::ReminderDelivery;
 
 use crate::dispatch::{self, ProjectedUpdate};
-use agent_client_protocol_schema::v1::{ContentBlock, ContentChunk, SessionUpdate};
+use crate::event::tool_projection::is_tool_start;
+use agent_client_protocol_schema::v2::{ContentBlock, ContentChunk, SessionUpdate};
 
 /// oversize 可见性判定的最大前缀字节数；不得为判定读取整条正文。
 pub(super) const VISIBILITY_PREFIX_BYTES: u32 = 1024;
@@ -36,32 +37,32 @@ pub(super) fn projected_sub_item(
                 SessionUpdate::AgentThoughtChunk(chunk) => Some(HistorySubItem::Reasoning(
                     text_sub_item(sub_item_id, "assistant", &chunk)?,
                 )),
-                SessionUpdate::ToolCall(tool_call) => {
+                SessionUpdate::ToolCallUpdate(tool_call) if is_tool_start(&tool_call) => {
                     Some(HistorySubItem::ToolCall(HistoryToolCallSubItem {
                         sub_item_id,
                         // 调用与结果跨历史行配对：键只由会话与 toolCallId 决定，
                         // 不能把各自所在 entryId 混入，否则同一调用会得到两个键。
                         invocation_key: format!("{session_id}:{}", tool_call.tool_call_id.0),
-                        title: tool_call.title.clone(),
-                        status: tool_status(tool_call.status),
+                        title: tool_call.title.take()?,
+                        status: tool_status(tool_call.status.take()?),
                         input: Some(
                             tool_call
                                 .raw_input
-                                .clone()
+                                .take()
                                 .unwrap_or(serde_json::Value::Null),
                         ),
                         body: None,
                     }))
                 }
                 SessionUpdate::ToolCallUpdate(update) => {
-                    let Some(status) = update.fields.status else {
+                    let Some(status) = update.status.take() else {
                         tracing::warn!(
                             entry_id,
                             "history v2 projection skipped a tool result without status"
                         );
                         return None;
                     };
-                    let output = match update.fields.raw_output {
+                    let output = match update.raw_output.take() {
                         Some(serde_json::Value::String(text)) => text,
                         Some(value) => serde_json::to_string(&value).ok()?,
                         None => {
@@ -136,7 +137,7 @@ fn text_sub_item(
     })
 }
 
-fn tool_status(status: agent_client_protocol_schema::v1::ToolCallStatus) -> String {
+fn tool_status(status: agent_client_protocol_schema::v2::ToolCallStatus) -> String {
     enum_name(&status)
 }
 
@@ -153,7 +154,6 @@ fn session_update_name(update: &SessionUpdate) -> &'static str {
         SessionUpdate::UserMessageChunk(_) => "user_message_chunk",
         SessionUpdate::AgentMessageChunk(_) => "agent_message_chunk",
         SessionUpdate::AgentThoughtChunk(_) => "agent_thought_chunk",
-        SessionUpdate::ToolCall(_) => "tool_call",
         SessionUpdate::ToolCallUpdate(_) => "tool_call_update",
         _ => "other",
     }

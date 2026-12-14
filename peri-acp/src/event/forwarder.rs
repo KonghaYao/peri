@@ -44,12 +44,11 @@ fn extract_message_id(event: &ExecutorEvent) -> Option<String> {
 /// 启动 EventBus forwarder task。
 ///
 /// 消费 `handles` 内三层 v2 事件（render / state / observe），经协议序列化面映射
-/// （`events_v2::*_event_to_executor`，v1 ExecutorEvent 中间态已退役、仅保留为
-/// ACP 协议化载体——批 2「v1-retire」）转为 [`ExecutorEvent`]，然后调用 `on_event`
+/// （`event_v2::*_event_to_executor`）转为 [`ExecutorEvent`]，然后调用 `on_event`
 /// 闭包投递到调用方指定的目标。
 ///
 /// **事件三层化（3.0 M-event-chain）**：闭包签名携带 `UnstampedEvent`（事件源
-/// 身份：turn_id / agent_id / message_id / delivery_class）与 v1 payload；
+/// 身份：turn_id / agent_id / message_id / delivery_class）与事件载荷。
 /// 调用方（ACP 发射点）应把两者交给 Controller（`Controller::publish_event`）
 /// 统一发射——Controller 经 Runtime 补打 session_id / session_seq 后广播，
 /// ACP 协议化消费侧从 `Controller::subscribe` 订阅（不再直连
@@ -134,8 +133,8 @@ pub(crate) async fn forward_eventbus<F>(
                 match ev_res {
                     Ok(ev) => {
                         // v2 SubagentStart/Stop 只在 child EventBus emit（经
-                        // subagent_event_forwarder 消费并过滤 v1 mapper 转发，防与工具侧
-                        // v1 直发双发，见 subagent_event_forwarder.rs），主 EventBus 上
+                        // subagent_event_forwarder 消费并过滤重复转发，防与工具侧
+                        // 直发重复，见 subagent_event_forwarder.rs），主 EventBus 上
                         // 不会出现这两个变体，故此处无需过滤。Langfuse 消费在 child
                         // forwarder 侧直达 bridge（C4）。
                         // Langfuse: observe 层追踪（LLM/Tool/Stage/Compact）

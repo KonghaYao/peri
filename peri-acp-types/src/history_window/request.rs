@@ -21,7 +21,7 @@ pub struct HistoryWindowSeekAnchor {
     pub source: crate::history_window::HistorySource,
 }
 
-/// `session/load` 内 `history` 的判别联合。
+/// `_peri/history/read` 内 `history` 的判别联合。
 #[derive(Clone, Debug)]
 pub enum HistoryWindowRequest {
     Open(HistoryWindowOpenRequest),

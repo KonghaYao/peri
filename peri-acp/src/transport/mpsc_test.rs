@@ -1,7 +1,6 @@
 //! Tests for mpsc
 
 use crate::transport::mpsc::ChannelMessage;
-use crate::transport::mpsc::TRANSPORT_BACKPRESSURE_CODE;
 use crate::transport::router::RequestRouter;
 use crate::transport::types::AcpError;
 use crate::transport::types::IncomingMessage;
@@ -62,7 +61,7 @@ async fn test_notification() {
     }
 }
 
-/// 统一 host 对 `session/prompt` fatal failure 返回 `Err(AcpError)` 后，
+/// 统一 host 对 `_peri/turn` fatal failure 返回 `Err(AcpError)` 后，
 /// mpsc transport 将标准 JSON-RPC error 完整送回 `send_request` 的 Err
 /// （code / message / data 逐字段一致，RequestId 经 router 配对）。
 ///
@@ -74,7 +73,7 @@ async fn test_error_response_roundtrip_preserves_code_message_data() {
 
     let server_handle = tokio::spawn(async move {
         if let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
-            assert_eq!(method, "session/prompt");
+            assert_eq!(method, "_peri/turn");
             let _ = server
                 .send_response(
                     id,
@@ -93,8 +92,8 @@ async fn test_error_response_roundtrip_preserves_code_message_data() {
 
     let err = client
         .send_request(
-            "session/prompt",
-            json!({"prompt": [{"type": "text", "text": "hi"}]}),
+            "_peri/turn",
+            json!({"sessionId":"s1","prompt": [{"type": "text", "text": "hi"}]}),
         )
         .await
         .expect_err("fatal 失败响应必须落到 send_request 的 Err");
@@ -325,7 +324,8 @@ async fn test_send_or_close_times_out_and_closes_connection_when_peer_stalls() {
     .await
     .expect_err("满队列必须显式失败，不能无限 await");
 
-    assert_eq!(error.code, TRANSPORT_BACKPRESSURE_CODE);
+    assert_eq!(error.code, -32020);
+    assert_eq!(error.data, Some(json!({"reason": "transport_capacity"})));
     assert!(
         error.message.contains("backpressure"),
         "错误语义必须可观测: {}",

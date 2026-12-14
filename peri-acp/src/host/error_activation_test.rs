@@ -38,7 +38,11 @@ impl ActivationHarness {
                     .recorded
                     .notifications()
                     .iter()
-                    .filter(|(method, _)| method == "peri/agent_event_done")
+                    .filter(|(method, params)| {
+                        method == "session/update"
+                            && params["update"]["sessionUpdate"] == "state_update"
+                            && params["update"]["state"] == "idle"
+                    })
                     .count();
                 let sessions = self.sessions.lock().await;
                 let state = &sessions[&self.session_id];
@@ -271,7 +275,9 @@ async fn assembly_failure_blocks_old_watermark_and_automatically_processes_new_e
             .recorded
             .notifications()
             .iter()
-            .filter(|(method, _)| method == "peri/agent_event_done")
+            .filter(|(method, params)| method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle")
             .count(),
         1
     );

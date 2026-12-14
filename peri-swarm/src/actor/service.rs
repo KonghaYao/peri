@@ -10,7 +10,7 @@
 //! One [`SessionRuntime`] owns one [`AcpChild`] and its [`ItemLog`]. Turn
 //! admission is serialized per session through that generation's gate so that:
 //!
-//! - an idle `mode=turn` input runs `session/prompt` and awaits its reply;
+//! - an idle `mode=turn` input runs `_peri/turn` and awaits its reply;
 //! - an input submitted while a turn is running goes through the host's
 //!   user-input queue (`session/input/enqueue` → `session/input/dispatch`) and
 //!   is appended to the running turn;
@@ -21,7 +21,7 @@
 //! The last point is why `session/cancel` is sent **untargeted**: the host only
 //! honors a targeted cancel for queue-managed attempts
 //! (`UserInputMailbox::stop_matching` requires `active.managed`), while a root
-//! `session/prompt` registers an external, unmanaged attempt. Binding is
+//! `_peri/turn` registers an external, unmanaged attempt. Binding is
 //! therefore enforced here — the running turn holds the slot, a new turn needs
 //! the slot to be empty, and cancel waits for the slot to leave its turn.
 
@@ -117,7 +117,7 @@ const STEER_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Upper bound while an attempt-level prompt reply (no `stopReason`) waits for
 /// the turn's real terminal. The agent may legitimately run for minutes, so
-/// this is only a safety net against a lost `peri/agent_event_done`.
+/// this is only a safety net against a lost an idle `session/update`.
 const ATTEMPT_REPLY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// How long `cancel_turn` waits for the host to leave the slot after
@@ -232,7 +232,7 @@ pub struct AcpSwarmService {
     activation: Arc<InitGate<Arc<Activation>>>,
     /// Inline path for standalone test executors without an owned handle.
     activation_inline: AsyncMutex<Option<Arc<Activation>>>,
-    /// Host assembly single-flight: one key, one `session/new`/`session/load`.
+    /// Host assembly single-flight: one key, one `session/new`/`session/resume`.
     live_init: Arc<InitGate<bool>>,
     /// Per-command budget for waiting on [`Self::live_init`] and
     /// [`Self::activation`], in milliseconds. The keyed directory injects its
@@ -674,6 +674,7 @@ impl AcpSwarmService {
     ) -> ChildConfig {
         let session_store = self.session_store();
         ChildConfig {
+            capability_profile: self.config.capability_profile,
             cwd,
             session_store,
             machine_id: self.config.machine_id,
@@ -789,8 +790,8 @@ impl AcpSwarmService {
         }
     }
 
-    /// Run one `session/prompt` turn and await its reply.
-    /// Read one `session/load` page from the host. Paging never mutates
+    /// Run one `_peri/turn` turn and await its reply.
+    /// Read one `_peri/history/read` page from the host. Paging never mutates
     /// `swarm_items` and never starts a turn.
     pub async fn load_history(
         &self,

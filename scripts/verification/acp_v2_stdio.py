@@ -23,9 +23,11 @@ import urllib.request
 from jsonschema import Draft202012Validator
 
 
+CLIENT = {"name": "peri-independent-stdio-probe", "version": "1"}
+
+
 class Peer:
-    def __init__(self, binary, root, version, schema, preview=True, permission="bypass"):
-        self.version = version
+    def __init__(self, binary, root, schema, *, initialize=True, permission="bypass"):
         self.schema = schema
         self.seq = 0
         self.sid = None
@@ -33,9 +35,6 @@ class Peer:
         self.mail = queue.Queue()
         self.stderr_tail = collections.deque(maxlen=200)
         env = dict(os.environ, HOME=str(root / "home"))
-        env.pop("PERI_ACP_V2_PREVIEW", None)
-        if preview:
-            env["PERI_ACP_V2_PREVIEW"] = "1"
         self.agent = subprocess.Popen(
             [str(binary), "--config-file", str(root / "settings.json"),
              "--db-path", str(root / "sessions.sqlite"), "--permission-mode", permission,
@@ -46,13 +45,9 @@ class Peer:
         threading.Thread(target=self.read, daemon=True).start()
         # Drain stderr while the agent runs; a full pipe would otherwise block it.
         threading.Thread(target=self.read_stderr, daemon=True).start()
-        init = {"protocolVersion": version}
-        if version == 2:
-            init["info"] = {"name": "peri-independent-stdio-probe", "version": "1"}
         try:
-            assert self.call("initialize", init, "InitializeResponse")["protocolVersion"] == (
-                2 if preview and version == 2 else 1
-            )
+            if initialize:
+                self.initialize()
         except BaseException:
             # `lifecycle` only tracks successfully constructed peers; reap the
             # child here so a silent initialize keeps no orphan.
@@ -60,6 +55,11 @@ class Peer:
                 self.agent.kill()
             self.agent.wait()
             raise
+
+    def initialize(self):
+        result = self.call("initialize", {"protocolVersion": 2, "info": CLIENT}, "InitializeResponse")
+        assert result["protocolVersion"] == 2, result
+        assert "agentCapabilities" not in result, result
 
     @property
     def stderr_text(self):
@@ -75,7 +75,7 @@ class Peer:
             self.stderr_tail.append(line)
 
     def check(self, definition, obj):
-        if self.version == 2 and definition:
+        if definition:
             definitions = self.schema["$defs"]
             assert definition in definitions, f"Missing ACP schema definition: {definition}"
             errors = Draft202012Validator({
@@ -183,28 +183,62 @@ def page_through(peer, limit, cwd, cursor=None, max_pages=1000):
 def lifecycle(binary, root, schema):
     peers = []
     try:
-        peer = Peer(binary, root, 2, schema)
+        peer = Peer(binary, root, schema, initialize=False)
         peers.append(peer)
+        first = peer.response(peer.request("session/new", {"cwd": str(root)}))["error"]
+        assert first["code"] == -32600, first
+        # A rejected handshake must never unlock the session methods.
+        for invalid in (
+            {"protocolVersion": 0, "info": CLIENT},
+            {"protocolVersion": 1},
+            {"protocolVersion": 1, "info": CLIENT},
+            {"info": CLIENT},
+            {"protocolVersion": "2", "info": CLIENT},
+            {"protocolVersion": 2, "info": CLIENT, "clientCapabilities": {}},
+            {"protocolVersion": 2, "info": CLIENT, "clientInfo": CLIENT},
+        ):
+            refused = peer.response(peer.request("initialize", invalid))["error"]
+            if invalid.get("protocolVersion") in (0, 1):
+                assert refused["code"] == -32022, (invalid, refused)
+                peer.check("UnsupportedProtocolVersionErrorData", refused["data"])
+                assert refused["data"] == {"requested": invalid["protocolVersion"], "supported": [2]}, refused
+            else:
+                assert refused["code"] == -32602, (invalid, refused)
+            blocked = peer.response(peer.request("session/new", {"cwd": str(root)}))["error"]
+            assert blocked["code"] == -32600, blocked
+        peer.initialize()
         # Repeating initialize is allowed before the first other request.
         # A failed repeat leaves the last successful negotiation in effect.
-        client = {"name": "peri-independent-stdio-probe", "version": "1"}
-        assert peer.call("initialize", {"protocolVersion": 2, "info": client},
-                         "InitializeResponse")["protocolVersion"] == 2
+        peer.initialize()
         assert peer.response(peer.request("initialize", {"protocolVersion": 2}))["error"]["code"] == -32602
-        assert peer.response(peer.request("initialize", {"protocolVersion": 65536, "info": client}))["error"]["code"] == -32602
+        assert peer.response(peer.request("initialize", {"protocolVersion": 65536, "info": CLIENT}))["error"]["code"] == -32602
         sid = peer.sid = peer.call("session/new", {"cwd": str(root)}, "NewSessionResponse")["sessionId"]
-        assert peer.response(peer.request("initialize", {"protocolVersion": 2, "info": client}))["error"]["code"] == -32600
+        assert peer.response(peer.request("initialize", {"protocolVersion": 2, "info": CLIENT}))["error"]["code"] == -32600
+        # Removed methods and internal host calls are not client entry points.
+        for method, params in (
+            ("session/load", {"sessionId": sid, "cwd": str(root), "mcpServers": []}),
+            ("session/set_mode", {"sessionId": sid, "modeId": "bypass"}),
+            ("session/set_model", {"sessionId": sid, "modelId": "sonnet"}),
+            ("authenticate", {"methodId": "terminal"}),
+            ("_peri/stdio-v2/session-list", {}),
+            ("_peri/stdio-v2/input", {}),
+            ("_peri/stdio-v2/config", {}),
+        ):
+            denied = peer.response(peer.request(method, params))["error"]
+            assert denied["code"] == -32601, (method, denied)
+        print("PASS v2 only: rejected invalid and missing versions, pre-init calls, "
+              "removed and internal methods")
         # v2 addresses every session by id, so one connection may hold several.
         other = peer.call("session/new", {"cwd": str(root)}, "NewSessionResponse")["sessionId"]
         assert other != sid
-        # A resume of a session this connection never attached is a host-level
-        # failure, never the v1-style "one active session" rejection: `-32000`
-        # is reserved for Authentication required in the pinned schema.
+        # A missing stored session names itself just like an unattached prompt.
+        missing_id = "00000000-0000-7000-8000-000000000000"
         unknown = peer.response(peer.request("session/resume", {
-            "sessionId": "00000000-0000-7000-8000-000000000000", "cwd": str(root)
+            "sessionId": missing_id, "cwd": str(root)
         }))["error"]
-        assert unknown["code"] != -32000, unknown
-        # cwd is a required absolute path; the preview advertises neither extra
+        assert unknown["code"] == -32002 and unknown["data"]["sessionId"] == missing_id, unknown
+        peer.check("SessionNotFoundErrorData", unknown["data"])
+        # cwd is a required absolute path; the agent advertises neither extra
         # roots nor system prompts.
         assert peer.response(peer.request("session/new", {}))["error"]["code"] == -32602
         assert peer.response(peer.request("session/new", {"cwd": "relative"}))["error"]["code"] == -32602
@@ -321,7 +355,7 @@ def lifecycle(binary, root, schema):
         # A 255-character key is the accepted upper bound; the 256-character
         # key above was rejected without creating a receipt.
         key = "k" * 255
-        args = prompt(sid, "Please reply to this ACP Preview verification prompt.", key)
+        args = prompt(sid, "Please reply to this ACP v2 verification prompt.", key)
         start = len(peer.frames)
         request = peer.request("session/prompt", args)
         duplicate = peer.request("session/prompt", args)
@@ -341,7 +375,7 @@ def lifecycle(binary, root, schema):
         print("PASS v2 negotiate/new/list; committed echo + early ACK; streamed answer, idle, keyed dedup/conflict")
 
         # S4: replay ordering and the deferred queue. The host pushes the
-        # configuration snapshot and command table before its load reply; those
+        # configuration snapshot and command table before its resume reply; those
         # live updates must be parked and flushed after the reply, never lost or
         # interleaved with the replay sequence.
         replay_at = len(peer.frames)
@@ -410,7 +444,7 @@ def lifecycle(binary, root, schema):
         assert peer.response(peer.request("session/prompt", prompt(sid, "Closed")))["error"]["code"] == -32002
 
         # S4: session/list pages over the durable keyset. Three sessions with
-        # history make a page size of one meaningful; `limit` is a preview-only
+        # history make a page size of one meaningful; `limit` is a Peri
         # extension (the pinned request has no page-size field).
         third = peer.call("session/new", {"cwd": str(root)}, "NewSessionResponse")["sessionId"]
         start = len(peer.frames)
@@ -443,7 +477,7 @@ def lifecycle(binary, root, schema):
               "resumed without gaps; exact cwd; invalid cursor -32602")
         peer.close()
 
-        restored = Peer(binary, root, 2, schema)
+        restored = Peer(binary, root, schema)
         peers.append(restored)
         restored.sid = sid
         # The cursor captured in the previous process keeps the same durable
@@ -480,7 +514,7 @@ def lifecycle(binary, root, schema):
         restored.call("session/close", {"sessionId": sid}, "CloseSessionResponse")
         restored.call("session/close", {"sessionId": sid}, "CloseSessionResponse")
         restored.close()
-        reopened = Peer(binary, root, 2, schema)
+        reopened = Peer(binary, root, schema)
         peers.append(reopened)
         reopened.sid = sid
         reopened.call("session/resume", {"sessionId": sid, "cwd": str(root),
@@ -494,7 +528,7 @@ def lifecycle(binary, root, schema):
         # the retry returns the original messageId, inserts nothing, and replay
         # shows the message exactly once; different content under the key is
         # `-32602` rather than a silent dedup. Keys are scoped to the session.
-        durable = Peer(binary, root, 2, schema)
+        durable = Peer(binary, root, schema)
         peers.append(durable)
         durable.sid = sid
         durable.call("session/resume", {"sessionId": sid, "cwd": str(root)},
@@ -507,7 +541,7 @@ def lifecycle(binary, root, schema):
         durable.idle(start)
         durable.close()
 
-        retry = Peer(binary, root, 2, schema)
+        retry = Peer(binary, root, schema)
         peers.append(retry)
         retry.sid = sid
         retry.call("session/resume", {"sessionId": sid, "cwd": str(root)},
@@ -533,7 +567,7 @@ def lifecycle(binary, root, schema):
                        for f in retry.frames[before:]), "a retry must not replay the user message"
         retry.close()
 
-        counted = Peer(binary, root, 2, schema)
+        counted = Peer(binary, root, schema)
         peers.append(counted)
         counted.sid = sid
         replay_at = len(counted.frames)
@@ -557,7 +591,7 @@ def lifecycle(binary, root, schema):
 
         # Explicit bypass must be overridden by the negotiated v2 connection;
         # otherwise this probe would see the tool auto-approved and fail.
-        approval = Peer(binary, root, 2, schema, permission="bypass")
+        approval = Peer(binary, root, schema, permission="bypass")
         peers.append(approval)
         approval.sid = approval.call("session/new", {"cwd": str(root)}, "NewSessionResponse")["sessionId"]
         start = len(approval.frames)
@@ -588,7 +622,7 @@ def lifecycle(binary, root, schema):
 
         # S3: the configuration surface is the same on every entry point, and the
         # mode it exposes is the connection's actual approval policy.
-        config = Peer(binary, root, 2, schema)
+        config = Peer(binary, root, schema)
         peers.append(config)
         new = config.call("session/new", {"cwd": str(root)}, "NewSessionResponse")
         config.sid = sid = new["sessionId"]
@@ -648,27 +682,14 @@ def lifecycle(binary, root, schema):
             "the new mode must apply to the next turn's approval policy"
         assert (root / "approval-probe.txt").exists(), "the bypassed tool must have run"
         usage = config.update(start, "usage_update")["params"]["update"]
-        assert usage["used"] == 0 and isinstance(usage["size"], int), usage
-        assert "cost" not in usage, usage
+        # The stream reports 37 prompt tokens and 5 output tokens. Context
+        # occupancy counts only the prompt seen by this model invocation.
+        assert usage["used"] == 37 and isinstance(usage["size"], int), usage
+        assert set(usage) == {"sessionUpdate", "used", "size"}, usage
         config.call("session/close", {"sessionId": sid}, "CloseSessionResponse")
         config.close()
         print("PASS v2 mode change governs the next turn; UsageUpdate carries used/size only")
 
-        for enabled in [True, False]:
-            legacy = Peer(binary, root, 1, schema, preview=enabled)
-            peers.append(legacy)
-            legacy.sid = legacy.call("session/new", {"cwd": str(root), "mcpServers": []})["sessionId"]
-            result = legacy.call("session/prompt", prompt(legacy.sid, "Legacy client still works"))
-            assert result["stopReason"] == "end_turn", result
-            # Preview-only internal methods do not exist on a v1 connection,
-            # even when the preview transport is enabled.
-            for internal in ("_peri/stdio-v2/session-list", "_peri/stdio-v2/input",
-                             "_peri/stdio-v2/config"):
-                denied = legacy.response(legacy.request(internal, {}))["error"]
-                assert denied["code"] == -32601, (internal, denied)
-            legacy.call("session/close", {"sessionId": legacy.sid})
-            legacy.close()
-        print("PASS v1 client with Preview enabled and disabled")
     finally:
         for peer in peers:
             if peer.agent.poll() is None:
@@ -686,7 +707,7 @@ def main():
                         help="Built, unmodified upstream v2_one_shot_client")
     args = parser.parse_args()
     schema = json.loads(args.schema.read_text())
-    with tempfile.TemporaryDirectory(prefix="peri-acp-preview-") as temp, contextlib.ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix="peri-acp-v2-") as temp, contextlib.ExitStack() as stack:
         root = Path(temp).resolve()
         (root / "home").mkdir()
         with socket.socket() as socket_probe:
@@ -695,6 +716,7 @@ def main():
         stub = subprocess.Popen(
             ["node", str(Path(__file__).resolve().parents[2] / "peri-swarm/scripts/local_model_stub.mjs")],
             env={**os.environ, "PERI_STUB_PORT": str(port), "PERI_STUB_CHUNK_DELAY_MS": "135",
+                 "PERI_STUB_STREAM_USAGE": "1",
                  "PERI_STUB_COMMANDS": json.dumps({
                      "verify": "printf probe > approval-probe.txt",
                      "hold": "sleep 4",
@@ -728,7 +750,7 @@ def main():
             probe = subprocess.run(
                 [str(args.official_client.resolve()), "--command", str(launcher), "Verify ACP v2"],
                 capture_output=True, text=True, cwd=root, timeout=30,
-                env={**os.environ, "HOME": str(root / "home"), "PERI_ACP_V2_PREVIEW": "1"},
+                env={**os.environ, "HOME": str(root / "home")},
             )
             assert probe.returncode == 0, probe.stderr
             assert "stub-echo:" in probe.stdout and "Some(EndTurn)" in probe.stderr

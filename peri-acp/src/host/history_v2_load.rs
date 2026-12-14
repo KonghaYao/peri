@@ -1,4 +1,4 @@
-//! `session/load` 的 History V2 initial 准入（设计 §4.4、§6.1、§12.1）。
+//! `session/resume` 的 History V2 initial 准入（设计 §4.4、§6.1、§12.1）。
 //!
 //! 解析与校验发生在会话生命周期装配**之前**：V2 连接必须显式请求 `initial`；请求形状、
 //! 版本与预算错误按 `-32602` 拒绝；initial 与旧顶层私有历史字段互斥。未协商 V2 的连接
@@ -26,11 +26,11 @@ pub(crate) struct LoadInitial {
     pub(crate) limits: HistoryLimits,
     /// 本连接的实时投递注册表：initial 成功装配时绑定到会话，供执行轮 sink 使用。
     pub(crate) live: Arc<super::live_delivery::LiveDelivery>,
-    /// 本次 `session/load` 成功响应的 JSON-RPC 包络字节数（按实际请求 id 计算）。
+    /// 本次 `session/resume` 成功响应的 JSON-RPC 包络字节数（按实际请求 id 计算）。
     pub(crate) envelope_bytes: u64,
 }
 
-/// 解析 `session/load` 的 `_meta["peri.history"]`。
+/// 解析 `session/resume` 的 `_meta["peri.history"]`。
 ///
 /// - 携带旧顶层私有字段：无论是否协商 V2 都在装配前 `-32602` 拒绝；
 /// - 没有 meta：V2 连接显式拒绝（initial 必填）；标准连接返回 `None`，走标准完整回放；
@@ -53,7 +53,7 @@ pub(crate) fn parse(
         if raw.is_some() {
             return Err(invalid_request(
                 "history_initial_mixed_fields",
-                format!("{field} is no longer supported on session/load"),
+                format!("{field} is no longer supported on session/resume"),
             ));
         }
         let handled_by_v1 = match *field {
@@ -68,14 +68,14 @@ pub(crate) fn parse(
         }
         return Err(invalid_request(
             "history_legacy_fields_removed",
-            format!("{field} is no longer supported on session/load"),
+            format!("{field} is no longer supported on session/resume"),
         ));
     }
     let Some(raw) = raw else {
         if facts.history_v2 {
             return Err(invalid_request(
                 "history_initial_required",
-                "session/load on a History V2 connection requires _meta[\"peri.history\"]",
+                "session/resume on a History V2 connection requires _meta[\"peri.history\"]",
             ));
         }
         return Ok(None);

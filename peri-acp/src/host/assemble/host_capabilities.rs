@@ -1,5 +1,9 @@
 //! Implementation of the APIs re-exported by the parent module.
 
+use std::collections::HashSet;
+
+use peri_acp_types::builtin_mcp::{closed_capability_names, BUILTIN_V5_CAPABILITIES};
+
 use super::AcpServerConfig;
 use super::AgentCatalogPort;
 use super::Arc;
@@ -52,6 +56,8 @@ pub struct HostCapabilities {
     pub cron: bool,
     pub plugins: bool,
     pub settings_hooks: bool,
+    /// Additional v5 capability names unavailable in this deployment.
+    pub closed_builtin: &'static [&'static str],
 }
 
 impl Default for HostCapabilities {
@@ -62,22 +68,29 @@ impl Default for HostCapabilities {
             cron: true,
             plugins: true,
             settings_hooks: true,
+            closed_builtin: &[],
         }
     }
 }
 
-// These are frozen source restrictions, separate from MetaHarness middleware keys.
+// Source restrictions have no corresponding MetaHarness middleware slot.
 const STDIO_MCP_UNAVAILABLE: &str = "deployment:stdio-mcp";
 const SETTINGS_HOOKS_UNAVAILABLE: &str = "deployment:settings-hooks";
 
 impl HostCapabilities {
-    pub(crate) fn frozen_closures(self) -> std::collections::HashSet<String> {
-        let mut closed = std::collections::HashSet::new();
-        for capability in peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES {
-            if !self.builtin_mcp || (capability.name == "cron" && !self.cron) {
-                closed.insert(capability.name.to_owned());
-            }
+    fn frozen_closures(self) -> HashSet<String> {
+        let mut closed = HashSet::new();
+        if !self.builtin_mcp {
+            closed.extend(
+                BUILTIN_V5_CAPABILITIES
+                    .iter()
+                    .map(|item| item.name.to_owned()),
+            );
         }
+        if !self.cron {
+            closed.insert("cron".to_owned());
+        }
+        closed.extend(self.closed_builtin.iter().copied().map(str::to_owned));
         if !self.plugins {
             closed.insert(peri_middlewares::assembly::PLUGIN_FACE_CLOSED_KEY.to_owned());
         }
@@ -90,14 +103,11 @@ impl HostCapabilities {
         closed
     }
 
-    /// Reopening may only narrow deployment availability. Older snapshots did
-    /// not record the two source-only limits and retain their prior behavior.
-    pub(crate) fn limit_session_sources(
-        self,
-        disabled: &std::collections::HashSet<String>,
-    ) -> Self {
+    pub(crate) fn limit_session_sources(self, disabled: &HashSet<String>) -> Self {
+        let closed = closed_capability_names(disabled.iter().map(String::as_str));
         Self {
-            cron: self.cron && !disabled.contains("cron"),
+            builtin_mcp: self.builtin_mcp && closed.len() < BUILTIN_V5_CAPABILITIES.len(),
+            cron: self.cron && !closed.contains("cron"),
             plugins: self.plugins && !peri_middlewares::assembly::plugin_face_closed(disabled),
             stdio_mcp: self.stdio_mcp && !disabled.contains(STDIO_MCP_UNAVAILABLE),
             settings_hooks: self.settings_hooks && !disabled.contains(SETTINGS_HOOKS_UNAVAILABLE),
@@ -105,6 +115,9 @@ impl HostCapabilities {
         }
     }
 }
+
+#[path = "capability_policy.rs"]
+mod capability_policy;
 
 /// 会话准备面的严格只读插件发现（无合成清单、无插件缓存写）。
 ///
@@ -364,15 +377,25 @@ pub fn build_session_manager(
 /// 边 2 assemble 路径）；行为与迁移前三路径（launch / cli_print / stdio）
 /// 各自装配一致（cron tick 驱动、MCP 初始化、孤儿插件清理时机均复刻）。
 pub async fn assemble_server_config(input: HostAssemblyInput) -> AcpServerConfig {
-    assemble_server_config_with_capabilities(input, HostCapabilities::default()).await
+    assemble_server_config_with_capabilities(input, HostCapabilities::default())
+        .await
+        .expect("the standalone host has no named exclusions")
 }
 
-/// Deployment entry for environments without local optional resources.
+/// Validate deployment policy before starting any host-owned capability.
 pub async fn assemble_server_config_with_capabilities(
     input: HostAssemblyInput,
     capabilities: HostCapabilities,
-) -> AcpServerConfig {
-    assemble_server_config_with_mcp_profile(
+) -> Result<AcpServerConfig, crate::transport::types::AcpError> {
+    if let Err(error) = capabilities.validate() {
+        if let Some(shutdown) = &input.session_store_shutdown {
+            if let Err(close_error) = shutdown.shutdown().await {
+                tracing::error!(%close_error, "failed to close store after invalid deployment configuration");
+            }
+        }
+        return Err(error);
+    }
+    Ok(assemble_server_config_with_mcp_profile(
         input,
         peri_middlewares::mcp::apps::McpCapabilityProfile::disabled(),
         false,
@@ -380,7 +403,7 @@ pub async fn assemble_server_config_with_capabilities(
         capabilities,
         None,
     )
-    .await
+    .await)
 }
 
 /// stdio deployment variant. The assembly boundary derives the concrete MCP profile;
@@ -442,6 +465,13 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         .as_ref()
         .is_some_and(|prepared| prepared.discovery_failed);
 
+    // Apply the upper bound before allocating host resources such as the scheduler.
+    let capabilities = if session_scoped {
+        capabilities
+    } else {
+        capabilities.limit_session_sources(&capabilities.session_closures(bare))
+    };
+    let drive_cron_tick = drive_cron_tick && capabilities.cron;
     // 用户级 `.claude` 与准备面、插件 RPC 共用同一权威（HOME 优先）：
     // 见 `peri_middlewares::plugin::claude_home`。
     let claude_dir = capabilities

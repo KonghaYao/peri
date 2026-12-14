@@ -1,6 +1,6 @@
 //! `session/fork` 的生产入口：源会话准备走短锁，fork 自身的 DB/资源 I/O 全部在锁外。
 //!
-//! 与 `session/load` 的差异保留在这里：源会话身份、继承边界、目标新身份和响应语义都是
+//! 与 `session/resume` 的差异保留在这里：源会话身份、继承边界、目标新身份和响应语义都是
 //! fork 自己的；共享的只是“确保源会话 live”的准备阶段。
 
 use std::sync::Arc;
@@ -160,12 +160,10 @@ pub(crate) async fn handle_fork_shared(
             &frozen_data,
         ))
     };
+    if let Some(environment) = &environment {
+        environment.activate_restored().await;
+    }
     if let Some(chain) = workflow_chain.as_ref() {
-        // 消费者接线等待 MCP 初始化终态；激活必须先于 attach（与 session/new
-        // 同序），否则池初始化永远等不到 activation。
-        if let Some(environment) = &environment {
-            environment.activate();
-        }
         if let Err(error) = super::super::attach_session_workflow(environment.as_ref(), chain).await
         {
             if let Some(environment) = &environment {
@@ -242,9 +240,6 @@ pub(crate) async fn handle_fork_shared(
         ));
     }
 
-    if let Some(environment) = &environment {
-        environment.activate();
-    }
     tracing::info!(source = %source_id, new = %new_session_id, "Session forked");
     notify::send_available_commands_update(
         transport,

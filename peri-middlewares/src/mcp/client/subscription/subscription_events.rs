@@ -1,3 +1,4 @@
+use super::super::service::OwnedSubscription;
 use super::GetMeta as _;
 use super::{
     json, Arc, CanonicalReminderSource, Duration, InboxHandle, McpClientPool,
@@ -175,11 +176,23 @@ impl McpClientPool {
     /// 指数退避（1s/2s/4s）重新 `Peer::listen` 恢复，最多重试
     /// [`Self::SUBSCRIPTION_RETRY_LIMIT`] 次；期间收到正常通知会重置计数。
     /// 连接关闭、配置移除或重试耗尽后退出循环并告警。
+    #[cfg(test)]
     pub(crate) async fn spawn_subscription_loop(
         self: &Arc<Self>,
         server: &str,
-        mut subscription: Subscription,
+        subscription: Subscription,
     ) {
+        self.spawn_owned_subscription_loop(server, subscription, Default::default())
+            .await;
+    }
+
+    async fn spawn_owned_subscription_loop(
+        self: &Arc<Self>,
+        server: &str,
+        subscription: Subscription,
+        owner: std::sync::Weak<super::super::McpServiceOwner>,
+    ) {
+        let mut subscription = OwnedSubscription::new(subscription, owner);
         let _admission = self.lifecycle_registration.lock();
         if !self.is_open() {
             return;
@@ -191,7 +204,7 @@ impl McpClientPool {
             // 剩余重试次数：收到通知即重置，保证每段中断序列都有独立恢复机会
             let mut retries_left = Self::SUBSCRIPTION_RETRY_LIMIT;
             loop {
-                match subscription.next().await {
+                match subscription.stream().next().await {
                     Ok(Some(notification @ ServerNotification::ResourceUpdatedNotification(_))) => {
                         retries_left = Self::SUBSCRIPTION_RETRY_LIMIT;
                         let ServerNotification::ResourceUpdatedNotification(ref notif) =
@@ -246,13 +259,13 @@ impl McpClientPool {
                         // 仅对异常结束（Lagged/Abrupt）重试；Graceful/Cancelled
                         // 为正常终止，不恢复
                         let retriable = matches!(
-                            subscription.end(),
+                            subscription.stream().end(),
                             Some(SubscriptionEnd::Lagged { .. }) | Some(SubscriptionEnd::Abrupt)
                         );
                         if !retriable || retries_left == 0 {
                             tracing::info!(
                                 server = %task_server,
-                                end = ?subscription.end(),
+                                end = ?subscription.stream().end(),
                                 "订阅流结束，停止消费"
                             );
                             break;
@@ -300,7 +313,7 @@ impl McpClientPool {
         self: &Arc<Self>,
         server: &str,
         retries_left: &mut usize,
-    ) -> Option<Subscription> {
+    ) -> Option<OwnedSubscription> {
         *retries_left -= 1;
         let attempt = Self::SUBSCRIPTION_RETRY_LIMIT - *retries_left;
         let delay_secs = Self::SUBSCRIPTION_RETRY_BASE_DELAY_SECS << (attempt - 1);
@@ -314,9 +327,11 @@ impl McpClientPool {
         // 连接可能已被移除/重连：取 services 表中的当前 peer
         let peer = {
             let services = self.services.lock();
-            services.get(server).map(|s| s.peer().clone())
+            services
+                .get(server)
+                .map(|s| (s.peer().clone(), s.subscription_owner()))
         };
-        let Some(peer) = peer else {
+        let Some((peer, owner)) = peer else {
             tracing::info!(server = %server, "连接已关闭，订阅循环退出");
             return None;
         };
@@ -335,7 +350,7 @@ impl McpClientPool {
         match peri_time::timeout(SUBSCRIPTION_LISTEN_TIMEOUT, peer.listen(filter)).await {
             Ok(Ok(new_subscription)) => {
                 tracing::info!(server = %server, "订阅流重新建立");
-                Some(new_subscription)
+                Some(OwnedSubscription::new(new_subscription, owner))
             }
             Ok(Err(e)) => {
                 tracing::warn!(
@@ -478,7 +493,8 @@ pub(crate) async fn setup_subscription(
     .await
     {
         Ok(Ok(subscription)) => {
-            pool.spawn_subscription_loop(name, subscription).await;
+            pool.spawn_owned_subscription_loop(name, subscription, rs.subscription_owner())
+                .await;
             tracing::info!(
                 server = %name,
                 resources = ?sub.resources,

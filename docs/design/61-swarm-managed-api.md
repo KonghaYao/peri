@@ -6,7 +6,7 @@
 
 1. 网关用部署级 Bearer 校验数据请求，健康检查独立。支持的 beta 值为 `agents=v1`；另有 `x-peri-swarm-contract` 响应头与 `x-peri-swarm-expect` 请求版本门禁。Vault 的 beta 门禁另见其专题。
 2. `POST /v1/agents/sessions` 创建或复用公开会话；会话 actor 在状态库登记身份后建立 ACP Session。首轮 `input` 支持一个官方 `user` 消息，按顺序用换行合并非空 `input_text`，也接受已有的字符串和文本对象。流式创建先建立订阅，再调度首轮，客户端读取响应可能晚于首轮开始。非流式首轮错误可直接返回 HTTP 错误，流式首轮失败通过流报告。
-3. `POST .../{id}/events` 接受一条消息、取消或 MCP 审批回复。消息的 `202` 表示已持久化输入收据、用户 item 和 turn 预留。模型的输出和终态从 SSE、items 或 turns 读取。官方 events 信封只受理一条，不提供整批原子提交。
+3. `POST .../{id}/events` 接受一条消息、取消、MCP 审批回复或 [AskUserQuestion 表单答复](../reference/swarm-agent-integration.md)。表单通过 `peri_elicitation_request` 标识，答复类型为 `agent.session.input.peri_elicitation_request_result`。回答只能结算原问题，不能结算其他会话或审批。消息的 `202` 表示已持久化输入收据、用户 item 和 turn 预留。模型的输出和终态从 SSE、items 或 turns 读取。官方 events 信封只受理一条，不提供整批原子提交。
 4. 重试同一输入需复用同一 `inputId` 或 `Idempotency-Key` 字节串。相同内容返回已有回执，不重复执行；不同内容为 `409 input_conflict`。无键的官方消息生成一次性 ID。创建用的幂等键稳定的是 logical ID；对已空闲会话再次提交带初始输入的 create 可能发起新 turn。要保证追问去重，请使用 events 的输入键。
 
 普通输入先登记不可撤销的收据，再记录用户条目并预留 turn。每条收据从 `accepted` 走向 `handed_off` 或 `failed`，重复写同一状态安全，迟到的相反结算不能改写结果。预留或启动失败的收据再次提交返回 `503 queue_unavailable`，确认失败后可用新键重提。已启动的 turn 不能再排队，已结束的 turn 不能被迟到的启动写入重新打开。恢复时仍以 turn 记录判定执行结果。[收据提交](../../peri-swarm/src/actor/service/commit.rs) · [持久化并发测试](../../peri-swarm/src/store/postgres/contract_test/turns.rs)

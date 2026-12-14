@@ -65,6 +65,18 @@ async fn start_cancel_server_loop(
         .run()
         .await;
     });
+    let initialized = client
+        .send_request(
+            "initialize",
+            json!({
+                "protocolVersion": 2,
+                "info": {"name": "task-cancel-tests", "version": "1"},
+                "capabilities": {"_meta": {"peri.extensions": true, "peri.userInputQueue": true}}
+            }),
+        )
+        .await
+        .expect("task control requires a successful ACP v2 handshake");
+    assert_eq!(initialized["protocolVersion"], 2);
     (client, task)
 }
 
@@ -208,7 +220,9 @@ async fn pending_cancel_does_not_block_control_requests() {
                 .await
         }
     });
-    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("cancel request must enter the external task handler");
 
     let bg_tasks = tokio::time::timeout(
         std::time::Duration::from_secs(1),

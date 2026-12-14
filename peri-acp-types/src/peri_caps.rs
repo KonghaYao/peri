@@ -5,7 +5,7 @@ use serde_json::Value;
 
 /// TUI 自定义消费能力声明。
 ///
-/// TUI 在 `InitializeRequest.clientCapabilities._meta` 中以 `peri.xxx` keys 声明消费能力。
+/// TUI 在 `InitializeRequest.capabilities._meta` 中以 `peri.xxx` keys 声明消费能力。
 /// 每个 flag 默认为 false —— 其他 TUI 程序不需要 peri 自定义数据。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PeriCaps {
@@ -33,9 +33,6 @@ pub struct PeriCaps {
     /// 控制 `peri/agent_event` 通知通道的发送（Category ③ 全部）
     #[serde(default)]
     pub agent_event: bool,
-    /// 控制 `peri/agent_event_done`（TurnDone）通知的发送
-    #[serde(default)]
-    pub agent_event_done: bool,
     /// 控制 `peri/agent_activity` 隐私安全活动摘要通知。
     ///
     /// 与 TUI legacy `agent_event` 不同，本通道禁止携带消息、工具正文、
@@ -85,7 +82,7 @@ pub struct PeriCaps {
     /// Versioned project/workspace queries and immutable session execution context.
     #[serde(default)]
     pub session_workspace_v1: bool,
-    /// `session/load` 的历史分页扩展（REQ §5.2/§5.3）：`cursor`/`limit` 请求字段与
+    /// `_peri/history/read` 的历史分页扩展（REQ §5.2/§5.3）：`cursor`/`limit` 请求字段与
     /// `nextCursor`/`snapshotToken` 响应字段。
     ///
     /// 默认 false —— 未协商的通用 ACP 客户端仍走标准完整回放投影；声明后
@@ -93,7 +90,7 @@ pub struct PeriCaps {
     /// 门控按**当前连接**的协商结果判定，不继承会话内保存的旧能力（REQ §5.3）。
     #[serde(default)]
     pub history_pagination: bool,
-    /// `peri.historyWindowV1`：`session/load` 的 open/page/seek 双向窗口协议。
+    /// `peri.historyWindowV1`：`_peri/history/read` 的 open/page/seek 双向窗口协议。
     ///
     /// 与 [`Self::history_pagination`] 独立、不互相推导：旧 `cursor` 分页保持原语义，
     /// 只有显式声明本能力（`true`）的连接才允许携带 `history` 字段。默认 false，
@@ -105,23 +102,20 @@ pub struct PeriCaps {
     ///
     /// 客户端声明只在 `initialize` 的 `_meta` 中出现（由 `session_caps` 协商，
     /// 本结构不解析）；Some 表示服务端已确认 V2 可用并写入
-    /// `agentCapabilities._meta["peri.history"]`。默认 None = 不宣告。
+    /// `capabilities._meta["peri.history"]`。默认 None = 不宣告。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_v2: Option<HistoryServerCapability>,
     /// ACP MCP register/restart/stop control, negotiated on the current connection.
     #[serde(default)]
     pub mcp_control_v1: bool,
     /// `peri.uiCommands`：TUI 上送的 ui 域命令明细（空 = 不广播 ui 条目）。
-    /// 门控语义反转：TUI 声明明细 → ACP 注册为 `ui:*` 条目，而非 ACP 附加
-    /// 硬编码列表；旧客户端 bool `true` 由 [`PeriCaps::from_client_meta`]
-    /// 退化为 `default_ui_commands` 明细（注册冲突按注册表裁决，见该函数
-    /// 注释）。
+    /// 仅接受客户端实际提供的命令明细。
     #[serde(default)]
     pub ui_commands: Vec<UiCommandSpec>,
 }
 
 impl PeriCaps {
-    /// 从 `clientCapabilities._meta` JSON map 解析。
+    /// 从 `capabilities._meta` JSON map 解析。
     pub fn from_client_meta(meta: &serde_json::Map<String, Value>) -> Self {
         fn meta_bool(meta: &serde_json::Map<String, Value>, key: &str) -> bool {
             meta.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
@@ -132,7 +126,6 @@ impl PeriCaps {
             skill_names: meta_bool(meta, "peri.skillNames"),
             replay: meta_bool(meta, "peri.replay"),
             agent_event: meta_bool(meta, "peri.agentEvent"),
-            agent_event_done: meta_bool(meta, "peri.agentEventDone"),
             agent_activity: meta_bool(meta, "peri.agentActivity"),
             oauth: meta_bool(meta, "peri.oauth"),
             unstable_event: meta_bool(meta, "peri.unstableEvent"),
@@ -156,15 +149,10 @@ impl PeriCaps {
         }
     }
 
-    /// `peri.uiCommands` 兼容两态解析：
-    /// - 数组 → `Vec<UiCommandSpec>`（serde 解析失败按空处理 + warn）；
-    /// - 旧客户端 bool `true` → 退化为 `default_ui_commands` 明细（明细与旧
-    ///   ACP 硬编码列表一致；注册时同名冲突按注册表裁决，见该函数注释）；
-    /// - 未声明 / `false` / 其他类型 → 空（外部客户端默认不接收界面性命令）。
+    /// 未声明或格式错误时不注册任何客户端命令。
     fn meta_ui_commands(meta: &serde_json::Map<String, Value>) -> Vec<UiCommandSpec> {
         match meta.get("peri.uiCommands") {
-            None | Some(Value::Bool(false)) => Vec::new(),
-            Some(Value::Bool(true)) => default_ui_commands(),
+            None => Vec::new(),
             Some(Value::Array(_)) => serde_json::from_value(meta["peri.uiCommands"].clone())
                 .unwrap_or_else(|e| {
                     tracing::warn!(error = %e, "peri.uiCommands 数组解析失败，按空处理");
@@ -173,14 +161,14 @@ impl PeriCaps {
             Some(other) => {
                 tracing::warn!(
                     value = %other,
-                    "peri.uiCommands 类型不受支持（期望数组或 bool），按空处理"
+                    "peri.uiCommands 类型不受支持（期望数组），按空处理"
                 );
                 Vec::new()
             }
         }
     }
 
-    /// 序列化到 `agentCapabilities._meta`（InitializeResponse 回显）。
+    /// 序列化到 `capabilities._meta`（InitializeResponse 回显）。
     pub fn to_agent_meta(&self) -> serde_json::Map<String, Value> {
         let mut m = serde_json::Map::new();
         m.insert("peri.tokenStats".into(), Value::Bool(self.token_stats));
@@ -191,10 +179,6 @@ impl PeriCaps {
         m.insert("peri.skillNames".into(), Value::Bool(self.skill_names));
         m.insert("peri.replay".into(), Value::Bool(self.replay));
         m.insert("peri.agentEvent".into(), Value::Bool(self.agent_event));
-        m.insert(
-            "peri.agentEventDone".into(),
-            Value::Bool(self.agent_event_done),
-        );
         m.insert(
             "peri.agentActivity".into(),
             Value::Bool(self.agent_activity),
@@ -261,7 +245,6 @@ impl PeriCaps {
             skill_names: true,
             replay: true,
             agent_event: true,
-            agent_event_done: true,
             agent_activity: true,
             oauth: true,
             unstable_event: true,
@@ -282,10 +265,7 @@ impl PeriCaps {
     }
 }
 
-/// 默认 ui 域命令明细（11 条，旧客户端 bool `true` 退化与 [`PeriCaps::all_enabled`]
-/// 内部路径（MpscTransport，TUI 默认全 cap）填写的兜底集合，数据迁移自
-/// `peri-acp/src/dispatch/commands.rs` 的 `UI_COMMANDS` 列表）。Phase 4 TUI
-/// 显式上送明细后由 TUI 明细替换。
+/// 进程内全能力客户端使用的 UI 命令明细。
 ///
 /// 注意：明细注册进注册表时按「第一等级裸名跨域互斥」裁决（设计 §63/§64，
 /// 纯拒绝不覆盖）——`ui:clear` 与内置 `core:clear` 同名冲突被拒，实际广播

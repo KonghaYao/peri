@@ -8,7 +8,6 @@ export type TurnInteractionStatus = "none" | "awaiting_permission" | "awaiting_i
 /** Single authority for turn identity, write guards, and terminal convergence. */
 export class TurnMachine {
     private nextTurn = 0;
-    private startedTurns = 0;
 
     constructor(private readonly docs: DocModel) {}
 
@@ -53,7 +52,6 @@ export class TurnMachine {
         const previous = this.activeTurn();
         if (previous) this.exit(replay ? "completed" : "cancelled");
         const turnId = replayId ? `turn:${replayId}` : `turn:${++this.nextTurn}`;
-        this.startedTurns++;
         const info = this.docs.info();
         const requestId = string(info.get("pendingRequestId"));
         info.set("activeTurnId", turnId);
@@ -146,12 +144,7 @@ export class TurnMachine {
         this.docs.turns().set(turnId, turn);
     }
 
-    acceptsDone(requestId: string | null): boolean {
-        const activeRequestId = string(this.docs.info().get("activeRequestId"));
-        if (requestId && activeRequestId) return requestId === activeRequestId;
-        // First-turn ACP implementations may emit done without a run-started event.
-        // Later turns need an identity before a wire request may terminate them.
-        if (requestId && !activeRequestId) return this.startedTurns <= 1;
-        return true;
+    acceptsCompletion(requestId: string | null): boolean {
+        return requestId === string(this.docs.info().get("activeRequestId"));
     }
 }

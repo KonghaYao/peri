@@ -25,6 +25,7 @@ pub(in crate::host) async fn run_prompt_with_outcome(
     cont_tx: Option<tokio::sync::mpsc::UnboundedSender<executor::ContinuationRequest>>,
     continuation: bool,
     input_ticket: Option<host::user_input::UserInputRun>,
+    completion: Option<crate::session::event_sink::TurnCompletion>,
 ) -> Result<PromptOutcome, AcpError> {
     let notifications = host::execution::ExecutionNotifications::from_params(&mut params)?;
     let session_id = host::extract_session_id(&params, "").to_owned();
@@ -48,6 +49,7 @@ pub(in crate::host) async fn run_prompt_with_outcome(
         cont_tx,
         continuation,
         input_ticket,
+        completion,
         &notifications,
         attempt_activation.as_ref(),
     )

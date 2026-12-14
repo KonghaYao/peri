@@ -104,7 +104,7 @@ async fn test_load_commit_window_stable_input_keeps_existing_lane() {
     let (close_id, close_params) = super::support::expect_request(&server, "session/close").await;
     assert_eq!(close_params["sessionId"], "session-a");
     server.send_response(close_id, Ok(json!({}))).await.expect("load commit window stable input keeps existing lane: fixture task and request must complete successfully");
-    let (load_id, load_params) = super::support::expect_request(&server, "session/load").await;
+    let (load_id, load_params) = super::support::expect_request(&server, "session/resume").await;
     assert_eq!(load_params["sessionId"], "session-b");
     server
         .send_response(load_id, Ok(json!({"sessionId": "session-b"})))

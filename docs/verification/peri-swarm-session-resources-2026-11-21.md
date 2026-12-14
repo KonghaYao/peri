@@ -1,5 +1,7 @@
 # Peri Swarm 官方会话资源面验收（list / update / delete / turns）
 
+> 历史记录。文中的事件名和测试名以当时基线为准。当前回合开始与完成统一使用 [ACP v2 状态通知](../design/40-acp-protocol.md)。
+
 - 状态：代码与契约测试证据记录；**真实 `openai@7.60.0` SDK 客户端已对本进程内网关执行
   create/retrieve/update/turns.list 探针**；无活体 Loom/Rivet/Bun engine
 - 后续变更注记：`prompt_cache_options: {}` 已按官方默认 `ttl=30m` 处理，不再是“未配置”；

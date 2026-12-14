@@ -1,7 +1,7 @@
 //! ACP notification → Swarm item projection (`design §6.1`).
 //!
 //! This module is deliberately **pure**: it consumes the JSON wire shape of
-//! `session/update`, `peri/agent_event`, and `peri/agent_event_done` and
+//! `session/update` and `peri/agent_event` and
 //! produces transport-neutral projections. It never imports `peri-acp`, so the
 //! only module that owns the ACP dependency stays `actor/runtime.rs`.
 //!
@@ -15,7 +15,6 @@ use crate::domain::{ItemKind, ItemSource, TokenSample, UsageSample};
 
 pub const SESSION_UPDATE: &str = "session/update";
 pub const AGENT_EVENT: &str = "peri/agent_event";
-pub const AGENT_EVENT_DONE: &str = "peri/agent_event_done";
 
 /// One append-only item derived from an ACP notification.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,8 +30,8 @@ pub enum Projected {
     Item(ProjectedItem),
     TurnStarted {
         request_id: String,
-        generation: Option<String>,
-        /// `true` for a queued (`user_input_run_started`) run: the host runs a
+        generation: String,
+        /// `true` for a queued (`peri.runKind = queued`) run: the host runs a
         /// user input that was handed off mid-turn. It continues the open turn
         /// instead of opening a new one.
         queued: bool,
@@ -43,7 +42,7 @@ pub enum Projected {
     /// One host `usage_update`, normalized for the turn accumulator.
     Usage(UsageSample),
     TurnCompleted {
-        request_id: Option<String>,
+        request_id: String,
         stop_reason: String,
     },
     ExecutionFailed {
@@ -59,13 +58,12 @@ pub fn project(method: &str, params: &Value) -> Vec<Projected> {
     match method {
         SESSION_UPDATE => project_session_update(params),
         AGENT_EVENT => project_agent_event(params),
-        AGENT_EVENT_DONE => project_agent_event_done(params),
         _ => Vec::new(),
     }
 }
 
 fn project_session_update(params: &Value) -> Vec<Projected> {
-    // `session/load` replays persisted history through the same notification
+    // `session/resume` replays persisted history through the same notification
     // channel. `swarm_items` is the single replayable record (`design §6.1`);
     // projecting replayed updates would duplicate every historical item after a
     // reconnect, so replay frames are ignored here.
@@ -85,6 +83,9 @@ fn project_session_update(params: &Value) -> Vec<Projected> {
     let source = source_from_meta(params);
 
     match kind {
+        "state_update" if source == ItemSource::root() => {
+            project_state(params, update).into_iter().collect()
+        }
         "agent_message_chunk" | "agent_thought_chunk" => {
             let Some(text) = update
                 .get("content")
@@ -107,7 +108,10 @@ fn project_session_update(params: &Value) -> Vec<Projected> {
                 payload: json!({ "messageId": message_id, "text": text }),
             })]
         }
-        "tool_call" => {
+        "tool_call_update"
+            if update["title"].is_string()
+                && !matches!(update["status"].as_str(), Some("completed" | "failed")) =>
+        {
             let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
                 return Vec::new();
             };
@@ -173,9 +177,8 @@ fn project_session_update(params: &Value) -> Vec<Projected> {
         // `user_message_chunk` echo would duplicate it. Command/config updates
         // are not transcript items (`design §6.1` mapping table).
         "user_message_chunk"
-        | "plan"
+        | "plan_update"
         | "available_commands_update"
-        | "current_mode_update"
         | "config_option_update"
         | "session_info_update" => Vec::new(),
         _ => Vec::new(),
@@ -261,32 +264,13 @@ fn token_sample(meta: &Value) -> Option<TokenSample> {
 }
 
 fn project_agent_event(params: &Value) -> Vec<Projected> {
-    let Some(raw) = params.get("event_json").and_then(Value::as_str) else {
-        return Vec::new();
-    };
-    let Ok(event) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
+    let event = &params["event"];
     let Some(event_type) = event.get("type").and_then(Value::as_str) else {
         return Vec::new();
     };
-    let value = event.get("value").cloned().unwrap_or(Value::Null);
+    let value = &event["value"];
 
     match event_type {
-        "execution_started" | "user_input_run_started" => {
-            let Some(request_id) = value.get("request_id").and_then(Value::as_str) else {
-                return Vec::new();
-            };
-            let generation = value
-                .get("generation")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            vec![Projected::TurnStarted {
-                request_id: request_id.to_owned(),
-                generation,
-                queued: event_type == "user_input_run_started",
-            }]
-        }
         "user_input_queue_changed" => value
             .get("snapshot")
             .and_then(|snapshot| snapshot.get("generation"))
@@ -310,10 +294,10 @@ fn project_agent_event(params: &Value) -> Vec<Projected> {
         // projected as a receipt owned by `child:<instanceId>` so clients can
         // fold child output separately from the root turn lifecycle.
         "subagent_stopped" => {
-            child_receipt(value.get("instance_id").and_then(Value::as_str), &event)
+            child_receipt(value.get("instance_id").and_then(Value::as_str), event)
         }
         "background_task_completed" => {
-            child_receipt(value.get("child_thread_id").and_then(Value::as_str), &event)
+            child_receipt(value.get("child_thread_id").and_then(Value::as_str), event)
         }
         "user_input_delivered" => vec![Projected::Item(ProjectedItem {
             kind: ItemKind::Receipt,
@@ -341,26 +325,50 @@ fn child_receipt(instance_id: Option<&str>, event: &Value) -> Vec<Projected> {
     })]
 }
 
-fn project_agent_event_done(params: &Value) -> Vec<Projected> {
-    let Some(stop_reason) = params.get("stopReason").and_then(Value::as_str) else {
-        let request_id = params
-            .get("requestId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        // Dropping this silently strands the turn: nothing else can close it.
-        tracing::warn!(
+fn project_state(params: &Value, update: &Value) -> Option<Projected> {
+    let meta = &params["_meta"];
+    let request_id = meta["peri.requestId"]
+        .as_str()
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    match update["state"].as_str()? {
+        // A bare running update resumes an interaction. Only an explicit run
+        // identity can claim a queued input or establish a generation.
+        "running" => Some(Projected::TurnStarted {
             request_id,
-            "peri/agent_event_done without stopReason; turn has no terminal"
-        );
-        return Vec::new();
-    };
-    vec![Projected::TurnCompleted {
-        request_id: params
-            .get("requestId")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        stop_reason: stop_reason.to_owned(),
-    }]
+            generation: meta["peri.generation"]
+                .as_str()
+                .filter(|id| !id.is_empty())?
+                .to_owned(),
+            queued: match meta["peri.runKind"].as_str()? {
+                "queued" => true,
+                "execution" => false,
+                _ => return None,
+            },
+        }),
+        "idle" => Some(Projected::TurnCompleted {
+            request_id,
+            stop_reason: update["stopReason"]
+                .as_str()
+                .filter(|reason| !reason.is_empty())?
+                .to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// Only live idle transitions carrying an outcome can complete a root run.
+/// The runtime also verifies session ownership before ingesting the frame.
+pub(super) fn is_idle_terminal(params: &Value) -> bool {
+    let update = &params["update"];
+    update["sessionUpdate"] == "state_update"
+        && update["state"] == "idle"
+        && update["stopReason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+        && !is_replay(params)
+        && !is_replay(update)
+        && source_from_meta(params) == ItemSource::root()
 }
 
 /// `_meta.periReplay == true` on a notification or on its update payload.
@@ -641,7 +649,7 @@ mod tests {
 
     #[test]
     fn replayed_usage_update_is_ignored() {
-        // `session/load` replays usage updates; counting them again would
+        // `session/resume` replays usage updates; counting them again would
         // double the turn's tokens after a reconnect.
         let projected = project(
             SESSION_UPDATE,
@@ -680,7 +688,7 @@ mod tests {
         let start = project(
             SESSION_UPDATE,
             &update(json!({
-                "sessionUpdate": "tool_call",
+                "sessionUpdate": "tool_call_update",
                 "toolCallId": "call-1",
                 "title": "Read",
                 "status": "pending",
@@ -729,43 +737,37 @@ mod tests {
     }
 
     #[test]
-    fn execution_started_projects_a_turn_start() {
-        let event = json!({
-            "type": "execution_started",
-            "value": { "generation": "gen-1", "request_id": "req-1" },
-        });
-        let projected = project(
-            AGENT_EVENT,
-            &json!({ "sessionId": "s1", "event_json": event.to_string() }),
-        );
-        assert_eq!(
-            projected,
-            vec![Projected::TurnStarted {
-                request_id: "req-1".into(),
-                generation: Some("gen-1".into()),
-                queued: false,
-            }]
-        );
-    }
-
-    #[test]
-    fn queued_run_start_is_marked_as_a_continuation() {
-        let event = json!({
-            "type": "user_input_run_started",
-            "value": { "generation": "gen-1", "request_id": "req-2" },
-        });
-        let projected = project(
-            AGENT_EVENT,
-            &json!({ "sessionId": "s1", "event_json": event.to_string() }),
-        );
-        assert_eq!(
-            projected,
-            vec![Projected::TurnStarted {
-                request_id: "req-2".into(),
-                generation: Some("gen-1".into()),
-                queued: true,
-            }]
-        );
+    fn running_state_with_run_identity_marks_execution_or_continuation() {
+        let update = json!({"sessionUpdate":"state_update","state":"running"});
+        for (kind, queued) in [("execution", false), ("queued", true)] {
+            let projected = project(
+                SESSION_UPDATE,
+                &json!({
+                    "sessionId": "s1", "update": update,
+                    "_meta": {"peri.requestId":"req-1", "peri.generation":"gen-1", "peri.runKind":kind},
+                }),
+            );
+            assert_eq!(
+                projected,
+                vec![Projected::TurnStarted {
+                    request_id: "req-1".into(),
+                    generation: "gen-1".into(),
+                    queued,
+                }]
+            );
+        }
+        for meta in [
+            json!({}),
+            json!({"peri.requestId":"req-1", "peri.generation":"gen-1"}),
+            json!({"peri.requestId":"req-1", "peri.runKind":"queued"}),
+            json!({"peri.requestId":"req-1", "peri.generation":"gen-1", "peri.runKind":"queued", "periReplay":true}),
+        ] {
+            assert!(project(
+                SESSION_UPDATE,
+                &json!({"sessionId":"s1", "update": update, "_meta":meta})
+            )
+            .is_empty());
+        }
     }
 
     #[test]
@@ -779,10 +781,7 @@ mod tests {
                 "instance_id": "child-1",
             },
         });
-        let projected = project(
-            AGENT_EVENT,
-            &json!({ "sessionId": "s1", "event_json": event.to_string() }),
-        );
+        let projected = project(AGENT_EVENT, &json!({ "sessionId": "s1", "event": event }));
         let Projected::Item(item) = &projected[0] else {
             panic!("expected item");
         };
@@ -795,24 +794,40 @@ mod tests {
     }
 
     #[test]
-    fn agent_event_done_is_the_root_turn_terminal() {
+    fn idle_state_update_is_the_root_turn_terminal() {
         let projected = project(
-            AGENT_EVENT_DONE,
-            &json!({ "sessionId": "s1", "stopReason": "end_turn", "requestId": "req-1" }),
+            SESSION_UPDATE,
+            &json!({
+                "sessionId": "s1", "_meta": {"peri.requestId": "req-1"},
+                "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}
+            }),
         );
         assert_eq!(
             projected,
             vec![Projected::TurnCompleted {
-                request_id: Some("req-1".into()),
+                request_id: "req-1".into(),
                 stop_reason: "end_turn".into(),
             }]
         );
     }
 
     #[test]
+    fn stale_uncorrelated_and_child_states_do_not_settle_a_root_turn() {
+        let update =
+            json!({"sessionUpdate":"state_update", "state":"idle", "stopReason":"cancelled"});
+        for meta in [
+            json!({}),
+            json!({"peri.requestId":"req-1", "periReplay":true}),
+            json!({"peri.requestId":"req-1", "peri":{"sourceAgentId":"child"}}),
+        ] {
+            assert!(project(SESSION_UPDATE, &json!({"_meta":meta, "update": update})).is_empty());
+        }
+    }
+
+    #[test]
     fn malformed_frames_are_ignored() {
-        assert!(project(AGENT_EVENT, &json!({ "event_json": "not-json" })).is_empty());
-        assert!(project(AGENT_EVENT_DONE, &json!({})).is_empty());
+        assert!(project(AGENT_EVENT, &json!({ "event": "not-an-object" })).is_empty());
+
         assert!(project("session/update", &json!({})).is_empty());
         assert!(project("unknown/method", &json!({})).is_empty());
     }

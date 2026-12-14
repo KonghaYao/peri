@@ -1,4 +1,4 @@
-//! 历史页 RPC：`session/load` + `cursor` 的只读浏览出口（REQ §5.1 `HistoryPage` 模式）。
+//! 历史页 RPC：`_peri/history/read` + `cursor` 的只读浏览出口（REQ §5.1 `HistoryPage` 模式）。
 //!
 //! 与 [`AcpTuiClient::load_session`] 的关键差别，全部来自服务端的分流契约
 //! （`peri-acp/src/host/history_page.rs`）：
@@ -20,13 +20,13 @@ use crate::kit::history_paging::{HistoryBodyRequest, WindowRequest};
 use super::AcpTuiClient;
 
 impl AcpTuiClient {
-    /// `session/load` 的唯一发送出口：由 V2 出站调度器串行调用，生命周期仍在
+    /// `session/resume` 的唯一发送出口：由 V2 出站调度器串行调用，生命周期仍在
     /// `session.rs` 中完成。
     pub(crate) async fn send_session_load(
         &self,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, AcpError> {
-        self.transport.send_request("session/load", params).await
+        self.transport.send_request("session/resume", params).await
     }
 
     /// 拉取一页更早历史。返回原始响应体，由调用方（`history_page_consumer`）
@@ -42,7 +42,9 @@ impl AcpTuiClient {
             "cursor": cursor,
             "limit": limit,
         });
-        self.transport.send_request("session/load", params).await
+        self.transport
+            .send_request("_peri/history/read", params)
+            .await
     }
 
     /// `peri.historyWindowV1` 的 open/page/seek。`history` 与旧顶层
@@ -59,7 +61,9 @@ impl AcpTuiClient {
             "sessionId": session_id,
             "history": request.to_value(),
         });
-        self.transport.send_request("session/load", params).await
+        self.transport
+            .send_request("_peri/history/read", params)
+            .await
     }
 
     /// `session/history/body`：有界范围正文块（不整取超大条目）。
@@ -123,7 +127,7 @@ mod tests {
             else {
                 panic!("expected request");
             };
-            assert_eq!(method, "session/load");
+            assert_eq!(method, "_peri/history/read");
             assert_eq!(params["sessionId"], "s1");
             assert_eq!(params["history"]["kind"], "open");
             for legacy in ["cursor", "limit", "loadGeneration", "cwd", "mcpServers"] {

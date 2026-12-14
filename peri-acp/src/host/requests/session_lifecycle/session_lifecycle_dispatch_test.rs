@@ -418,7 +418,8 @@ async fn host_assembly_opt_in_reaches_config() {
             },
             Default::default(),
         )
-        .await;
+        .await
+        .expect("valid deployment capabilities");
         assert_eq!(
             cfg.reserved_root_session_id, expected,
             "装配输入必须原样落进 AcpServerConfig"

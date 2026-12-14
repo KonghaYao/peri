@@ -100,11 +100,8 @@ async fn test_subagent_stopped_safe_failure_survives_acp_wire_consumption() {
     );
 
     assert_eq!(notifications[1].0, "peri/agent_event");
-    let event_json = notifications[1].1["event_json"]
-        .as_str()
-        .expect("legacy ACP event_json");
-    let event: crate::event::AcpEvent =
-        serde_json::from_str(event_json).expect("decode actual ACP event wire");
+    let event: crate::event::AcpEvent = serde_json::from_value(notifications[1].1["event"].clone())
+        .expect("decode actual ACP event wire");
     let crate::event::AcpEvent::SubagentStopped {
         agent_name,
         result,

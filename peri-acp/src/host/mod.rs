@@ -1,7 +1,7 @@
 //! ACP Host — transport-agnostic request handler（自 peri-tui 迁出归位）。
 //!
 //! Accepts any [`crate::transport::AcpTransport`] implementation (mpsc for TUI, stdio for IDE),
-//! builds and executes ReAct agents, and pushes [`agent_client_protocol::schema::v1::SessionUpdate`] notifications
+//! builds and executes ReAct agents, and pushes [`agent_client_protocol_schema::v2::SessionUpdate`] notifications
 //! back through the transport. ACP Host = 部署单元（`docs/top-level.md` §7/§19）：
 //! 由 cli/TUI 作为部署装配点启动，TUI 进程不再持有控制面。
 //!
@@ -13,8 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use crate::session::state_builders::{
-    apply_profile_effort, apply_thinking_effort, build_config_options, build_mode_state,
-    parse_permission_mode,
+    apply_profile_effort, build_config_options, parse_permission_mode, permission_mode_id,
 };
 use peri_acp_types::command::command_route::RouteEntry;
 use peri_acp_types::cron::CronSchedulerPort;
@@ -33,6 +32,7 @@ pub(crate) mod compact_config;
 mod connection_context;
 use connection_context as connection;
 mod lifecycle;
+mod work_state;
 mod workspace;
 /// session 级交互装配（idle 准入规则链 / 交互门取用）；见模块文档。
 mod workspace_interaction;
@@ -57,7 +57,7 @@ mod history_page;
 mod history_service;
 /// History V2 own 历史适配器（H3a1）：复用窗口读取端口，不开新表/列。
 mod history_v2_adapter;
-/// `session/load` 的 History V2 initial 准入（H4b）：生命周期装配前解析与拒绝。
+/// `session/resume` 的 History V2 initial 准入（H4b）：生命周期装配前解析与拒绝。
 mod history_v2_load;
 /// `peri.historyWindowV1` 的 Host coordinator 与 open/page/seek 路由。
 mod history_window;
@@ -116,6 +116,7 @@ mod host_telemetry;
 #[path = "prepared_test.rs"]
 mod prepared_tests;
 mod prompt;
+pub use prompt::TurnResult;
 mod prompt_dispatch;
 pub mod prompt_handle;
 /// 进入会话时的恢复（设计 §3/§4）：范围、实例判定、提醒接纳与延后启动。
@@ -180,3 +181,16 @@ mod oauth_cap_tests;
 
 #[path = "acp_server_config.rs"]
 mod acp_server_config;
+
+/// Only an explicit start cursor requests a replay. Reject malformed cursors
+/// before acquiring a session reservation or loading any persistent state.
+fn replay_requested(params: &serde_json::Value) -> Result<bool, crate::transport::types::AcpError> {
+    match params.get("replayFrom") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(cursor) if cursor["type"] == "start" => Ok(true),
+        Some(_) => Err(crate::transport::types::AcpError::new(
+            -32602,
+            "Unsupported replay cursor",
+        )),
+    }
+}

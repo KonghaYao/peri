@@ -76,7 +76,7 @@ async fn window_open_is_enqueued_only_after_session_initialization_succeeds() {
     let load = tokio::spawn(async move { loader.load_session(WINDOW_SESSION, "/tmp", None).await });
 
     let (id, method, _) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server.send_response(id, Ok(json!({}))).await.expect("window open is enqueued only after session initialization succeeds: fixture task and request must complete successfully");
 
     let (id, method, _) = next_request(&server).await;
@@ -112,7 +112,7 @@ async fn failed_session_initialization_does_not_enqueue_window_open() {
     let load = tokio::spawn(async move { loader.load_session(WINDOW_SESSION, "/tmp", None).await });
 
     let (id, method, _) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server.send_response(id, Ok(json!({}))).await.expect("failed session initialization does not enqueue window open: fixture task and request must complete successfully");
 
     let (id, method, _) = next_request(&server).await;

@@ -244,9 +244,7 @@ pub(crate) struct SessionWorkflowChain {
 /// 事件发布：session 级路径与迁移前一致（`controller: None`），不启用事件
 /// 发布——publish_hook 传 None，workflow 事件仅由内部 handler 消费
 /// （usage/progress），不进入协议化事件流。TUI/stdio 主会话 session/new 均
-/// 走此路径；每-turn executor 调用点（`host/prompt.rs` /
-/// `host/stdio/session/prompt_exec.rs`）仍传 Some（与迁移前一致）。统一发射
-/// 接线留待单独裁定。
+/// 走此路径。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_session_workflow_chain(
     provider: Arc<RwLock<LlmProvider>>,

@@ -27,7 +27,7 @@ fn tool_start_item(entry_id: &str, position: u64, tool_id: &str) -> WindowPageIt
         oversize: false,
         sub_items: vec![WindowSubItem {
             position: 0,
-            update: json!({"sessionUpdate": "tool_call", "toolCallId": tool_id, "title": "Bash", "rawInput": { "command": "true" }}),
+            update: json!({"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "title": "Bash", "rawInput": { "command": "true" }}),
             system_reminder: false,
         }],
         descriptor: None,

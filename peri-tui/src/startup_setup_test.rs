@@ -1,48 +1,8 @@
-//! `--setup` / `PERI_ACP_SETUP` 入口与参数互斥的单元测试。
+//! Explicit setup selection and trusted-host argument conflicts.
 
 use clap::Parser;
 
-use super::{Cli, Commands, setup_conflicts_with_settings_stdin, setup_requested, validate_cli};
-
-#[test]
-fn setup_requested_from_cli_flag() {
-    assert!(setup_requested(true, None));
-    assert!(
-        setup_requested(true, Some("0")),
-        "explicit --setup must win over an arbitrary environment value"
-    );
-}
-
-#[test]
-fn setup_requested_accepts_documented_env_values() {
-    for value in ["1", "true", "on", "yes"] {
-        assert!(
-            setup_requested(false, Some(value)),
-            "PERI_ACP_SETUP={value:?} must request setup"
-        );
-    }
-}
-
-#[test]
-fn setup_requested_normalizes_whitespace_and_case() {
-    for value in [" 1 ", "\ttrue\n", " ON ", "Yes"] {
-        assert!(
-            setup_requested(false, Some(value)),
-            "PERI_ACP_SETUP={value:?} must be trimmed and compared case-insensitively"
-        );
-    }
-}
-
-#[test]
-fn setup_requested_rejects_other_values() {
-    for value in ["", " ", "0", "false", "off", "no", "2", "setup"] {
-        assert!(
-            !setup_requested(false, Some(value)),
-            "PERI_ACP_SETUP={value:?} must not be guessed as enabled"
-        );
-    }
-    assert!(!setup_requested(false, None));
-}
+use super::{Cli, Commands, validate_cli};
 
 #[test]
 fn cli_parses_setup_flag_for_default_and_acp_commands() {
@@ -81,16 +41,9 @@ fn validate_cli_accepts_setup_without_settings_stdin() {
 }
 
 #[test]
-fn setup_conflict_applies_to_both_sources() {
-    let plain = Cli::try_parse_from(["peri", "acp"]).expect("peri acp: valid invocation");
-    assert!(!setup_conflicts_with_settings_stdin(false, &plain.command));
-    assert!(
-        !setup_conflicts_with_settings_stdin(true, &plain.command),
-        "a whitelisted ACP invocation without --settings-stdin must not conflict"
-    );
-
-    let stdin = Cli::try_parse_from(["peri", "acp", "--settings-stdin"])
-        .expect("peri acp --settings-stdin: valid invocation");
-    assert!(setup_conflicts_with_settings_stdin(true, &stdin.command));
-    assert!(!setup_conflicts_with_settings_stdin(false, &stdin.command));
+fn settings_stdin_alone_enters_acp_without_setup() {
+    let cli = Cli::try_parse_from(["peri", "acp", "--settings-stdin"])
+        .expect("trusted launcher arguments");
+    assert!(!cli.setup);
+    assert!(validate_cli(&cli).is_ok());
 }

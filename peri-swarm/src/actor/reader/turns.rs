@@ -416,7 +416,7 @@ impl ItemLog {
     /// Close a gateway turn: flush streamed text, then publish the terminal.
     ///
     /// Idempotent: a terminal for a turn that is no longer active (late
-    /// `peri/agent_event_done`, or the prompt response after an early cancel)
+    /// an idle `session/update`, or the prompt response after an early cancel)
     /// is a no-op, so a cancel bound to turn N can never terminate turn N+1.
     ///
     /// If a steer takes over during `settle`, keep the full `outcome` for a

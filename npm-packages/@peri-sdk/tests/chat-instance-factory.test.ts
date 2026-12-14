@@ -119,7 +119,7 @@ describe("createChatInstance", () => {
             method: "session/update",
             params: {
                 update: {
-                    sessionUpdate: "tool_call",
+                    sessionUpdate: "tool_call_update",
                     toolCallId: "call-1",
                     title: "large input",
                     rawInput: { text: "x".repeat(200) },
@@ -236,7 +236,7 @@ describe("default factory wiring", () => {
             params: {
                 sessionId: "session-new",
                 update: {
-                    sessionUpdate: "tool_call",
+                    sessionUpdate: "tool_call_update",
                     toolCallId: "tool-1",
                     title: "Shell",
                     rawInput: argumentsValue,

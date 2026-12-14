@@ -102,24 +102,22 @@ pub enum AcpEventData {
     /// `None` means this provider observation did not expose usable cache detail.
     CacheUsageUpdated(Option<CacheUsageSample>),
 
-    /// session/load 历史恢复开始。Replay 不是 agent turn，不能触发 loading。
+    /// session/resume 历史恢复开始。Replay 不是 agent turn，不能触发 loading。
     SessionReplayStarted,
 
-    /// session/load 历史恢复结束。
+    /// session/resume 历史恢复结束。
     SessionReplayDone,
 
     /// `"turn-done"` -- agent finished this turn (Streaming -> Idle).
     TurnDone,
 
-    /// `peri/agent_event_done` retains the execution identity for bridge settlement.
+    /// The idle state update retains the execution identity for bridge settlement.
     AgentDone {
         request_id: Option<String>,
     },
 
     /// `"turn-interrupted"` -- agent was interrupted (user cancel / timeout).
-    /// `request_id` 为被中断 turn 的 prompt requestId（服务器经
-    /// `peri/agent_event_done` 回带）——TUI 用它识别事件所属 turn，
-    /// 丢弃早于当前 turn 的 stale 事件（Issue 2026-08-05）。
+    /// 用 idle 状态更新携带的 `_meta["peri.requestId"]` 过滤迟到的中断通知。
     TurnInterrupted {
         reason: String,
         request_id: Option<String>,
@@ -162,7 +160,7 @@ pub enum AcpEventData {
     },
 
     /// TUI 内部事件：直接将完整 AI 文本气泡追加到 committed。
-    /// 用于 session/load replay 及任何需要旁路 current_turn 直接归档的场景。
+    /// 用于 session/resume replay 及任何需要旁路 current_turn 直接归档的场景。
     /// `reasoning` 非空时会创建独立的 reasoning 折叠块；`message_id` 是 ACP
     /// 消息身份，回放/历史页据此保留逐个 reasoning 的折叠覆盖能力。
     CommittedAssistantText {
@@ -246,14 +244,9 @@ pub enum AcpEventData {
         outcome: InteractionUiOutcome,
     },
 
-    /// `"rewind-preview"` -- preview of changes that will be undone.
-    RewindPreview(RewindPreview),
-
-    /// Rewind 已完成——messages_json 为 BaseMessage 数组的 JSON。
-    /// 由 AcpEvent::RewindCompleted（peri/agent_event）转换而来，
-    /// dispatch_and_notify 反序列化后替换 state.committed。
+    /// `peri/agent_event` supplies the post-rewind transcript as structured messages.
     RewindCompleted {
-        messages_json: String,
+        messages: Vec<Value>,
     },
 
     /// `"oauth-needed"` -- MCP server authorization required.
@@ -351,7 +344,7 @@ pub enum AcpEventData {
     // -- §4.8 Agent Event Extensions (P1-5) ----------------------------------
     /// `"turn-committed"` — ReAct 迭代提交信号。
     TurnCommitted {
-        messages_json: String,
+        messages: Vec<Value>,
         steps: usize,
     },
 
@@ -361,7 +354,7 @@ pub enum AcpEventData {
     /// `"compact-completed"` — 上下文压缩完成（状态重建信号 + 展示信息）。
     CompactCompleted {
         summary: String,
-        messages_json: String,
+        messages: Vec<Value>,
         /// 压缩触发方式: "auto" | "manual"。
         trigger: String,
         /// 实际采用的压缩策略。
@@ -438,7 +431,7 @@ pub enum AcpEventData {
     PluginSearchResult(PluginSearchResult),
 
     // -- 本地事件（不来自 wire）--------------------------------------------
-    /// 历史页响应（`session/load` + cursor 的响应体）经消费者注入桥接任务。
+    /// 历史页响应（`session/resume` + cursor 的响应体）经消费者注入桥接任务。
     ///
     /// 它不是 wire 事件：`history_page_consumer` 在 RPC 之后构造它，走
     /// `LOCAL_EVENT_TX` 与本地提交同一入口，从而与 `committed` 的其它写入者
@@ -552,11 +545,6 @@ impl AcpEventData {
             "file-suggestions" => decode_or_unknown(event, data, AcpEventData::FileSuggestions),
 
             // §4.5 Interaction requests
-            "rewind-preview" => decode_or_unknown(event, data, AcpEventData::RewindPreview),
-            "rewind-completed" => {
-                let messages_json = data["messages_json"].as_str().unwrap_or("").to_string();
-                AcpEventData::RewindCompleted { messages_json }
-            }
             "oauth-needed" => decode_or_unknown(event, data, AcpEventData::OauthNeeded),
             "oauth-completed" => {
                 let server_name = data["server_name"].as_str().unwrap_or("").to_string();
@@ -673,7 +661,7 @@ impl AcpEventData {
 // ---------------------------------------------------------------------------
 
 /// 命令执行反馈（Phase 1 `CommandFeedback` 的 TUI 侧结构化镜像）。
-/// 经 `convert_agent_event`（peri/agent_event 通道）解析 wire 字符串后构造。
+/// 由 `decode_agent_event` 从 `peri/agent_event` 对象构造。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiCommandFeedback {
     pub level: FeedbackLevel,
@@ -790,6 +778,5 @@ use crate::kit::stream_data::{TuiReasoningChunk, TuiTextChunk, TuiToolEnded, Tui
 
 use peri_acp_types::event_data::{
     AskUser, BudgetWarning, FileSuggestions, HitlPending, OauthNeeded, PluginActionResult,
-    PluginSearchResult, PluginSnapshot, Prediction, Progress, RewindPreview, SystemNotification,
-    ToolCount,
+    PluginSearchResult, PluginSnapshot, Prediction, Progress, SystemNotification, ToolCount,
 };

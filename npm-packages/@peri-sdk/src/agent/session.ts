@@ -1,3 +1,4 @@
+import { decodeAgentEvent } from "../state/protocol";
 import type { JsonRpcNotification, Transport } from "../transport/types";
 import { EventQueue } from "../transport/event-queue";
 import { raceAbort, throwIfAborted } from "../util/abort";
@@ -9,29 +10,27 @@ import { queueGenerationOf, rejectedQueueSnapshot, SessionQueueStaleError } from
  * 单个 Session 的纯 ACP 客户端。
  *
  * 传输由调用方注入（自定义 transport）；本类只做 `initialize`、
- * `session/new|load`、输入队列命令、取消、翻页请求、`session/close` 与原始诊断流。
+ * `session/new|resume`、输入队列命令、取消、翻页请求、`session/close` 与原始诊断流。
  * 它不 claim、不关闭宿主、不做 Yjs 投影，也不依赖 Agent/展示门面。
  */
 
 /** 启动阶段；供上层映射为 SessionCreationError 的 `stage`。 */
 type SessionStartStage =
     | "initialize" | "mcp-connect" | "session/new" | "claim"
-    | "session/load" | "input-snapshot";
+    | "session/resume" | "input-snapshot";
 
-/** `session/new|load` 后的会话身份、初始化材料与队列快照。 */
+/** `session/new|resume` 后的会话身份、初始化材料与队列快照。 */
 export type SessionStartResult = {
     sessionId: string;
     path: string;
     generation: string;
-    /** 原始 `session/new|load` 响应；供上层输出 seed config。 */
+    /** 原始 `session/new|resume` 响应；供上层输出 seed config。 */
     seed: unknown;
-    /** 本次 load 代次的回放通知，响应成功后一次性交付。 */
+    /** 本次恢复时的回放通知，响应成功后一次性交付。 */
     historyBatch: JsonRpcNotification[];
     history: { snapshotToken: string | null; nextCursor: string | null };
     /** `session/input/snapshot` 响应。 */
     queueSnapshot: unknown;
-    /** 未协商分页的旧式回放需要在安装后收口 turn。 */
-    replayTurnPending: boolean;
 };
 
 export class SessionStartError extends Error {
@@ -48,7 +47,7 @@ export class SessionStartError extends Error {
 
 type SessionStartRequest = {
     path: string;
-    /** `null`/省略 = `session/new`；字符串 = `session/load`。 */
+    /** `null`/省略 = `session/new`；字符串 = `session/resume`。 */
     sessionId?: string | null;
     instructions?: string;
     mcpServers?: unknown;
@@ -70,7 +69,7 @@ interface SessionClientOptions {
     onQueueSnapshot?: (snapshot: unknown) => void;
     /** 用户输入已投递（文本为本地登记的内容；外部输入可能为空）。 */
     onDelivered?: (inputId: string, text: string) => void;
-    /** initialize 之后、`session/new|load` 之前（MCP 反向通道就绪）。 */
+    /** initialize 之后、`session/new|resume` 之前（MCP 反向通道就绪）。 */
     onBeforeSession?: () => Promise<void>;
 }
 
@@ -80,12 +79,9 @@ type QueueSnapshot = { generation?: unknown };
 type QueueReceipt = { results?: Array<{ inputId?: string; state?: string }>; snapshot?: unknown };
 
 const STATE_EVENTS = new Set([
-    "session/update", "peri/agent_event", "peri/agent_event_done", "peri/unstable_event",
+    "session/update", "peri/agent_event", "peri/unstable_event",
 ]);
 const RAW_EVENTS = new Set(["session/update", "peri/agent_event"]);
-const REPLAY_KINDS = new Set([
-    "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
-]);
 /** 启动期间暂存 live 通知的上限；超出显式记录，不无限增长。 */
 const MAX_DEFERRED_LIVE = 4096;
 
@@ -97,25 +93,6 @@ function record(value: unknown): Record<string, unknown> | null {
 
 function nonEmpty(value: unknown): string | null {
     return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-/** 回放通知的 load 代次（`_meta.periLoadGeneration`）。 */
-function loadGenerationOf(notification: { params?: unknown }): string | null {
-    const params = record(notification.params);
-    if (!params) return null;
-    const updateMeta = record(record(params.update)?._meta);
-    const paramsMeta = record(params._meta);
-    return nonEmpty(updateMeta?.periLoadGeneration) ?? nonEmpty(paramsMeta?.periLoadGeneration);
-}
-
-function decodeAgentEvent(raw: unknown): { type: string; value: Record<string, unknown> } | null {
-    if (typeof raw !== "string") return null;
-    let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { return null; }
-    const event = record(parsed);
-    const type = nonEmpty(event?.type);
-    const value = record(event?.value);
-    return type && value ? { type, value } : null;
 }
 
 export class Session {
@@ -130,7 +107,6 @@ export class Session {
     private startupCleanupPromise?: Promise<void>;
     private loadGeneration?: string;
     private replayInstalled = false;
-    private replayTurnPending = false;
     private readonly stagedReplay: JsonRpcNotification[] = [];
     private readonly deferredLive: JsonRpcNotification[] = [];
     private live = false;
@@ -182,7 +158,6 @@ export class Session {
                     "peri.userInputQueue": true,
                     "peri.agentEvent": true,
                     "peri.sessionWorkspaceV1": true,
-                    "peri.agentEventDone": true,
                     "peri.replay": true,
                     "peri.tokenStats": true,
                     "peri.planEntryActiveForm": true,
@@ -200,7 +175,6 @@ export class Session {
             let seed: unknown;
             let historyBatch: JsonRpcNotification[] = [];
             let history: SessionStartResult["history"] = { snapshotToken: null, nextCursor: null };
-            let replayTurnPending = false;
             if (request.sessionId === null || request.sessionId === undefined) {
                 stage = "session/new";
                 // `session/new` 可能已经创建会话：不 race，保留 createdSessionId 交给正常清理。
@@ -219,19 +193,20 @@ export class Session {
                 throwIfAborted(signal, "Session claim");
                 await control.onSessionCreated?.(id);
             } else {
-                stage = "session/load";
+                stage = "session/resume";
                 const generation = crypto.randomUUID();
                 this.loadGeneration = generation;
                 const loaded = await raceAbort(this.transport.request<{
                     _meta?: { periLoadGeneration?: unknown };
-                }>("session/load", {
+                }>("session/resume", {
                     ...params,
                     sessionId: request.sessionId,
+                    replayFrom: { type: "start" },
                     loadGeneration: generation,
-                }), signal, "session/load");
+                }), signal, "session/resume");
                 const echoed = nonEmpty(record(loaded._meta)?.periLoadGeneration);
                 if (echoed !== null && echoed !== generation)
-                    throw new Error("session/load response belongs to a superseded load generation");
+                    throw new Error("session/resume response belongs to a superseded load generation");
                 this.sessionId = request.sessionId;
                 seed = loaded;
                 historyBatch = [...this.stagedReplay];
@@ -242,7 +217,6 @@ export class Session {
                     snapshotToken: nonEmpty(loadedRecord?.snapshotToken),
                     nextCursor: nonEmpty(loadedRecord?.nextCursor),
                 };
-                replayTurnPending = this.replayTurnPending;
             }
             stage = "input-snapshot";
             throwIfAborted(signal, "session/input/snapshot");
@@ -266,7 +240,6 @@ export class Session {
                 historyBatch,
                 history,
                 queueSnapshot: snapshot,
-                replayTurnPending,
             };
         } catch (error) {
             await this.failStartup(error, stage);
@@ -303,34 +276,26 @@ export class Session {
     private receive(event: JsonRpcNotification): void {
         if (!event || !STATE_EVENTS.has(event.method)) return;
         const params = record(event.params);
+        if (event.method === "peri/agent_event" && !decodeAgentEvent(params?.event)) return;
         const eventSession = nonEmpty(params?.sessionId);
         const expected = this.sessionId ?? this.requestedSessionId;
         if (expected && eventSession && eventSession !== expected) return;
-        const generation = loadGenerationOf(event);
+        const updateMeta = record(record(params?.update)?._meta);
+        const paramsMeta = record(params?._meta);
+        const generation = nonEmpty(updateMeta?.periLoadGeneration) ?? nonEmpty(paramsMeta?.periLoadGeneration);
+        // Peri 回放必须归属当前 resume。缺失代次的历史帧不能当作实时输入。
+        if (generation === null && (updateMeta?.periReplay === true || paramsMeta?.periReplay === true)) return;
         if (generation !== null) {
             // 历史回放：非本代次（迟到/被取代）直接丢弃；本代次在响应前只暂存。
             if (generation !== this.loadGeneration) return;
             if (RAW_EVENTS.has(event.method)) this.notifications.push(event);
-            // 响应已安装整批回放后，同代次重复回放只影响文档，不进事实。
+            // 响应已安装整批回放后，同代次重复回放不得再次进入文档。
             if (this.replayInstalled) return;
             this.stagedReplay.push(event);
             return;
         }
         if (RAW_EVENTS.has(event.method)) this.notifications.push(event);
-        this.noteReplayTurn(event);
         this.deliverState(event);
-    }
-
-    private noteReplayTurn(event: JsonRpcNotification): void {
-        if (event.method === "peri/agent_event_done") {
-            this.replayTurnPending = false;
-            return;
-        }
-        if (event.method !== "session/update") return;
-        const update = record(record(event.params)?.update);
-        const replay = record(update?._meta)?.periReplay === true;
-        if (!replay) return;
-        if (REPLAY_KINDS.has(String(update?.sessionUpdate))) this.replayTurnPending = true;
     }
 
     private deliverState(event: JsonRpcNotification): void {
@@ -349,8 +314,8 @@ export class Session {
     private acceptAgentEvent(event: JsonRpcNotification): void {
         if (event.method !== "peri/agent_event") return;
         const params = record(event.params);
-        const decoded = decodeAgentEvent(params?.event_json);
-        if (!decoded) return;
+        const decoded = decodeAgentEvent(params?.event);
+        if (!decoded?.value) return;
         if (decoded.type === "user_input_queue_changed") {
             // 队列换代没有单独 RPC；通知里的快照是 generation 的权威来源。
             this.adoptQueueGeneration(decoded.value.snapshot);
@@ -366,7 +331,7 @@ export class Session {
 
     /** 当前绑定的队列 generation；翻页请求不得改变它。 */
     requestHistoryPage(cursor: string, limit: number | undefined): Promise<unknown> {
-        return this.activeTransport().request("session/load", {
+        return this.activeTransport().request("_peri/history/read", {
             sessionId: this.id,
             cursor,
             ...(limit === undefined ? {} : { limit }),
@@ -549,9 +514,14 @@ export class Session {
         return snapshot;
     }
 
-    /** 当前 ACP 的取消是一次会话级通知；未完成 turn 的收敛由 Peri 决定。 */
-    async cancel(): Promise<void> {
-        await this.activeTransport().notify("session/cancel", { sessionId: this.id });
+    /** 绑定具体 turn 的取消携带队列代次，避免延迟通知误停后续执行。 */
+    async cancel(attempt: { requestId: string; generation: string } | null = null): Promise<void> {
+        await this.activeTransport().notify("session/cancel", {
+            sessionId: this.id,
+            ...(attempt ? {
+                _meta: { "peri.requestId": attempt.requestId, "peri.generation": attempt.generation },
+            } : {}),
+        });
     }
 
     /** 写入会话配置；响应中的 configOptions 由 ACP 通知投影接管，这里只确认请求成功。 */
@@ -559,6 +529,7 @@ export class Session {
         await this.activeTransport().request("session/set_config_option", {
             sessionId: this.id,
             configId,
+            type: "id",
             value,
         });
     }

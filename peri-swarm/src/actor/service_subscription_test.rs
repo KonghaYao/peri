@@ -26,7 +26,7 @@ async fn a_cold_subscription_replays_persisted_items_and_follows_later_appends()
         .await
         .unwrap();
 
-    let service = AcpSwarmService::new(Arc::clone(&store), ActorServiceConfig::default());
+    let service = AcpSwarmService::new(Arc::clone(&store), ActorServiceConfig::cluster_closed());
     let id = logical_id();
     let subscription = service.subscribe(&id, EventCursor::START).await.unwrap();
     assert!(!service.is_live(&id));
@@ -54,7 +54,7 @@ async fn a_cold_subscription_replays_persisted_items_and_follows_later_appends()
 /// [回归测试] 订阅未知会话时返回 404，不分配事件通道。
 #[tokio::test]
 async fn a_tail_subscription_to_an_unknown_session_fails_before_allocating_a_hub() {
-    let service = AcpSwarmService::in_memory(ActorServiceConfig::default());
+    let service = AcpSwarmService::in_memory(ActorServiceConfig::cluster_closed());
     let error = service
         .subscribe(&logical_id(), EventCursor::Tail)
         .await
@@ -85,7 +85,8 @@ async fn the_live_pending_approval_is_the_list_overlay() {
 
     // A cold executor holds no live approval: the overlay is runtime state.
     let cold: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
-    let cold_service = AcpSwarmService::new(Arc::clone(&cold), ActorServiceConfig::default());
+    let cold_service =
+        AcpSwarmService::new(Arc::clone(&cold), ActorServiceConfig::cluster_closed());
     cold.swarm_upsert_session(session_row(Vec::new()))
         .await
         .unwrap();
@@ -135,7 +136,7 @@ async fn the_live_pending_approval_is_the_list_overlay() {
 #[tokio::test]
 async fn the_subscription_budget_rejects_one_over_the_limit_and_a_drop_releases_it() {
     let service =
-        AcpSwarmService::in_memory(ActorServiceConfig::default()).with_max_subscriptions(2);
+        AcpSwarmService::in_memory(ActorServiceConfig::cluster_closed()).with_max_subscriptions(2);
     let id = logical_id();
 
     let first = service.open_stream(&id).await.expect("first");
@@ -160,7 +161,7 @@ async fn the_subscription_budget_rejects_one_over_the_limit_and_a_drop_releases_
 /// D6 默认每会话 32 个活动订阅，与宿主无关的预订阅也计数。
 #[tokio::test]
 async fn the_default_budget_is_thirty_two_active_subscriptions() {
-    let service = AcpSwarmService::in_memory(ActorServiceConfig::default());
+    let service = AcpSwarmService::in_memory(ActorServiceConfig::cluster_closed());
     let id = logical_id();
     let mut held = Vec::new();
     for _ in 0..32 {
@@ -185,7 +186,7 @@ async fn the_default_budget_is_thirty_two_active_subscriptions() {
 /// 不足以让接收端 EOF（删除/休眠的“无遗留”依赖这条）。
 #[tokio::test]
 async fn ending_the_hub_closes_subscribers_even_while_a_writer_clone_lives() {
-    let service = AcpSwarmService::in_memory(ActorServiceConfig::default());
+    let service = AcpSwarmService::in_memory(ActorServiceConfig::cluster_closed());
     let id = logical_id();
     let subscription = service.open_stream(&id).await.expect("pre-subscribe");
     let (_, mut live) = subscription.into_parts();
@@ -212,7 +213,7 @@ async fn deleting_a_session_ends_its_subscription_and_frees_the_budget() {
         .swarm_upsert_session(session_row(Vec::new()))
         .await
         .expect("session row");
-    let service = AcpSwarmService::new(Arc::clone(&store), ActorServiceConfig::default())
+    let service = AcpSwarmService::new(Arc::clone(&store), ActorServiceConfig::cluster_closed())
         .with_max_subscriptions(1);
     let id = logical_id();
     let subscription = service
@@ -242,7 +243,7 @@ async fn deleting_a_session_ends_its_subscription_and_frees_the_budget() {
 async fn a_key_mismatch_fails_before_a_hub_is_allocated() {
     let factory = SessionFactory::per_activation(
         Arc::new(MemorySwarmStore::new()),
-        ActorServiceConfig::default(),
+        ActorServiceConfig::cluster_closed(),
         None,
     );
     let service = factory.executor(logical_id());

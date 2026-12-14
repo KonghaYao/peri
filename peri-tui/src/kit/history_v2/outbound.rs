@@ -1,11 +1,11 @@
 //! History V2 连接级出站调度。
 //!
-//! 所有 V2 RPC（`session/load` initial、open/page/seek/body/close）都进入同一个
+//! 所有 V2 RPC（`session/resume` initial、open/page/seek/body/close）都进入同一个
 //! FIFO 队列；消费者任务严格按入队顺序发送。requestKey 的分配与入队必须在同一
 //! 临界区内完成：原子分配只能保证编号唯一，不能保证“先分配的编号先上线”。
 //!
 //! 窗口类请求由消费者结算本地状态；body / load 只负责发送，把原始响应经 oneshot
-//! 回传给调用方（详情面板 / `session/load` 生命周期），调用方各自保留超时、
+//! 回传给调用方（详情面板 / `session/resume` 生命周期），调用方各自保留超时、
 //! 在途标记与严格解码。
 
 use std::sync::Mutex;
@@ -29,7 +29,7 @@ pub(crate) enum OutboundCommand {
         params: Value,
         reply: oneshot::Sender<Result<Value, AcpError>>,
     },
-    /// `session/load`：只发送并回传原始响应，生命周期仍由 `session.rs` 负责。
+    /// `session/resume`：只发送并回传原始响应，生命周期仍由 `session.rs` 负责。
     Load {
         params: Value,
         reply: oneshot::Sender<Result<Value, AcpError>>,
@@ -114,7 +114,7 @@ where
     Ok(Submit::Queued(receiver))
 }
 
-/// 提交一次 `session/load`；同时返回实际写入 wire 的 requestKey，供响应回显校验。
+/// 提交一次 `session/resume`；同时返回实际写入 wire 的 requestKey，供响应回显校验。
 pub(crate) fn submit_load<F>(build: F) -> Result<(DecimalU64, Submit<Value>), SubmitError>
 where
     F: FnOnce(DecimalU64) -> Value,

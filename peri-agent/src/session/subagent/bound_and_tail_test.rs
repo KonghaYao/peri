@@ -271,7 +271,7 @@ fn tail_spawn_config(
 
 #[tokio::test(flavor = "current_thread")]
 async fn spawn_guard_accepts_same_directory_with_trailing_separator() {
-    // session/load 恢复后的 live cwd 带尾分隔符，父快照保留创建时的无分隔符形态。
+    // session/resume 恢复后的 live cwd 带尾分隔符，父快照保留创建时的无分隔符形态。
     let store = MockSessionResources::new();
     let manager = Arc::new(TaskManager::new());
     let mut config = tail_spawn_config(store.clone(), TailOutcome::Completed);

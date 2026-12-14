@@ -58,7 +58,7 @@ const OFFICIAL_APPROVAL_RESULT_EVENT: &str = "agent.session.input.mcp_approval_r
 pub enum SubmitEvent {
     /// A user/control input that opens or steers a turn.
     Input(InputSubmission),
-    /// An answer to a pending MCP approval. It settles one tool call and never
+    /// An answer to a pending approval or form. It settles one request and never
     /// creates or queues a turn.
     Approval(ApprovalAnswer),
 }
@@ -112,6 +112,15 @@ struct OfficialApprovalResponseBody {
     decision: Option<Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ElicitationResultBody {
+    #[serde(rename = "type")]
+    _kind: String,
+    request_id: String,
+    response: crate::domain::elicitation::ElicitationResponse,
+}
+
 pub fn resolve_event(
     logical_id: &LogicalId,
     body: SubmitEventBody,
@@ -128,7 +137,9 @@ pub fn resolve_event(
     };
     let approval = items.len() == 1
         && items[0].get("type").and_then(Value::as_str) == Some(OFFICIAL_APPROVAL_RESULT_EVENT);
-    if !approval {
+    let elicitation =
+        items.len() == 1 && items[0]["type"] == crate::domain::elicitation::RESULT_EVENT;
+    if !approval && !elicitation {
         return resolve_official_envelope(logical_id, events, &body, headers)
             .map(SubmitEvent::Input);
     }
@@ -137,6 +148,25 @@ pub fn resolve_event(
             field,
             "`events` cannot be combined with native submission fields",
         ));
+    }
+    if elicitation {
+        let entry = ElicitationResultBody::deserialize(&items[0])
+            .map_err(|_| official_invalid("events[0]", "invalid elicitation result"))?;
+        if !entry
+            .request_id
+            .starts_with(crate::domain::elicitation::ID_PREFIX)
+            || entry.request_id.chars().any(char::is_control)
+        {
+            return Err(official_invalid(
+                "events[0].request_id",
+                "expected a pending elicitation id",
+            ));
+        }
+        return Ok(SubmitEvent::Approval(ApprovalAnswer {
+            request_id: entry.request_id,
+            decision: crate::domain::ApprovalDecision::Elicitation(entry.response),
+            input_id: resolve_input_id(logical_id, headers)?,
+        }));
     }
     let entry = OfficialApprovalResultBody::deserialize(&items[0])
         .map_err(|_| approval_shape_error(&items[0]))?;
@@ -158,6 +188,12 @@ pub fn resolve_event(
             )
         })?
         .to_owned();
+    if request_id.starts_with(crate::domain::elicitation::ID_PREFIX) {
+        return Err(official_invalid(
+            "events[0].request_id",
+            "expected an MCP approval id",
+        ));
+    }
     let decision = match entry.response {
         Some(response) => {
             // `response.type` is the official discriminant for an MCP tool

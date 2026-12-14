@@ -94,15 +94,15 @@ class PagedTransport implements Transport {
 
   async request<T>(method: string, params?: unknown): Promise<T> {
     this.calls.push({ method, params });
-    if (method === "initialize") return { protocolVersion: 1 } as T;
+    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as T;
     if (method === "session/new") return { sessionId: SESSION } as T;
-    if (method === "session/load") {
+    if (method === "_peri/history/read") {
+      const pending = deferred<unknown>();
+      this.pages.push({ params: params as Record<string, unknown>, settle: pending.resolve, fail: pending.reject });
+      return pending.promise as Promise<T>;
+    }
+    if (method === "session/resume") {
       const request = (params ?? {}) as Record<string, unknown>;
-      if (typeof request.cursor === "string") {
-        const pending = deferred<unknown>();
-        this.pages.push({ params: request, settle: pending.resolve, fail: pending.reject });
-        return pending.promise as Promise<T>;
-      }
       const generation = typeof request.loadGeneration === "string" ? request.loadGeneration : null;
       this.lastLoadGeneration = generation;
       const replayGeneration = this.replayGeneration ?? generation ?? "";
@@ -184,15 +184,16 @@ describe("history load staging and pagination", () => {
     const document = attachDisplay(instance);
     await instance.bindExisting(SESSION);
 
-    // session/load 的 cwd 来自 Store 中的持久路径，而不是调用方句柄 path。
+    // session/resume 的 cwd 来自 Store 中的持久路径，而不是调用方句柄 path。
     expect(paths).toEqual(["/tmp/workspace"]);
     const initialize = transport.calls.find((call) => call.method === "initialize")?.params as {
-      clientCapabilities?: { _meta?: Record<string, unknown> };
+      capabilities?: { _meta?: Record<string, unknown> };
     };
-    expect(initialize.clientCapabilities?._meta?.["peri.historyPagination"]).toBe(true);
-    const load = transport.calls.find((call) => call.method === "session/load")?.params as Record<string, unknown>;
+    expect(initialize.capabilities?._meta?.["peri.historyPagination"]).toBe(true);
+    const load = transport.calls.find((call) => call.method === "session/resume")?.params as Record<string, unknown>;
     expect(typeof load.loadGeneration).toBe("string");
     expect(load.cursor).toBeUndefined();
+    expect(load.replayFrom).toEqual({ type: "start" });
 
     const paging = instance.loadEarlierHistory(2);
     expect(transport.pages).toHaveLength(1);
@@ -279,13 +280,21 @@ describe("history load staging and pagination", () => {
     await instance.close();
   });
 
-  test("replay from a superseded generation never reaches the window", async () => {
+  test("replay without the active generation never reaches the window", async () => {
     const transport = new PagedTransport();
     transport.replayEntries = [{ entryId: "s1:stale", position: 10, text: "stale replay" }];
     transport.replayGeneration = "superseded-generation";
     const instance = makeInstance(transport);
     const document = attachDisplay(instance);
     await instance.bindExisting(SESSION);
+    transport.emit(replayUpdate("s1:empty", 11, "empty generation", ""));
+    transport.emit({
+      jsonrpc: "2.0", method: "session/update",
+      params: {
+        sessionId: SESSION, _meta: { periReplay: true },
+        update: { sessionUpdate: "user_message_chunk", messageId: "foreign", content: { type: "text", text: "foreign" } },
+      },
+    });
 
     expect(entryTexts(document)).toEqual([]);
     await instance.close();
@@ -294,11 +303,11 @@ describe("history load staging and pagination", () => {
   test("a failed load leaves no staged replay behind", async () => {
     const transport = new PagedTransport();
     transport.replayEntries = [{ entryId: "s1:summary", position: 20, text: "compacted summary" }];
-    transport.initialLoadError = new Error("session/load failed");
+    transport.initialLoadError = new Error("session/resume failed");
     const instance = makeInstance(transport);
     const document = attachDisplay(instance);
 
-    await expect(instance.bindExisting(SESSION)).rejects.toThrow("session/load failed");
+    await expect(instance.bindExisting(SESSION)).rejects.toThrow("session/resume failed");
     expect(entryTexts(document)).toEqual([]);
     await instance.close();
   });
@@ -306,11 +315,11 @@ describe("history load staging and pagination", () => {
   test("a failed load discards its staged replay, and a retry installs exactly one copy (A22)", async () => {
     const transport = new PagedTransport();
     transport.replayEntries = [{ entryId: "s1:summary", position: 20, text: "compacted summary" }];
-    transport.initialLoadError = new Error("session/load failed");
+    transport.initialLoadError = new Error("session/resume failed");
     const instance = makeInstance(transport);
     const document = attachDisplay(instance);
 
-    await expect(instance.bindExisting(SESSION)).rejects.toThrow("session/load failed");
+    await expect(instance.bindExisting(SESSION)).rejects.toThrow("session/resume failed");
     const failedGeneration = transport.lastLoadGeneration!;
     expect(failedGeneration.length).toBeGreaterThan(0);
     expect(entryTexts(document)).toEqual([]);
@@ -364,6 +373,29 @@ describe("history load staging and pagination", () => {
     await instance.close();
   });
 
+  test("a malformed rewind cannot invalidate an in-flight page or erase previously loaded messages", async () => {
+    const transport = new PagedTransport();
+    const instance = makeInstance(transport);
+    const document = attachDisplay(instance);
+    await instance.bindExisting(SESSION);
+    const first = instance.loadEarlierHistory();
+    transport.pages[0]!.settle(pageResponse([pageItem("s1:kept", 10, "keep me")], "cursor-2"));
+    await first;
+
+    const next = instance.loadEarlierHistory();
+    for (const value of [{ messages_json: "[]" }, { messages: "[]" }, { messages: [null] }]) {
+      transport.emit({
+        jsonrpc: "2.0", method: "peri/agent_event",
+        params: { sessionId: SESSION, event: { type: "rewind_completed", value } },
+      });
+    }
+    expect(entryTexts(document)).toEqual(["keep me"]);
+    transport.pages[1]!.settle(pageResponse([pageItem("s1:older", 5, "older answer")], null));
+    await expect(next).resolves.toEqual({ applied: 1, nextCursor: null });
+    expect(entryTexts(document)).toEqual(["older answer", "keep me"]);
+    await instance.close();
+  });
+
   test("a page that arrives after rewind is rejected and the window is cleared", async () => {
     const transport = new PagedTransport();
     const instance = makeInstance(transport);
@@ -376,7 +408,7 @@ describe("history load staging and pagination", () => {
       method: "peri/agent_event",
       params: {
         sessionId: SESSION,
-        event_json: JSON.stringify({ type: "rewind_completed", value: { messages_json: "[]" } }),
+        event: { type: "rewind_completed", value: { messages: [] } },
       },
     });
     await expect(instance.loadEarlierHistory()).rejects.toMatchObject({

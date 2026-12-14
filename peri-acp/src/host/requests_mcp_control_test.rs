@@ -249,7 +249,7 @@ async fn slow_control_keeps_server_loop_and_new_capability_list_responsive() {
             IncomingMessage::Request {
                 id: RequestId::Number(1),
                 method: "initialize".into(),
-                params: json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"peri.mcpControlV1":true}}}),
+                params: json!({"protocolVersion": 2, "info":{"name":"test", "version":"1"},"capabilities":{"_meta":{"peri.mcpControlV1":true}}}),
             },
             IncomingMessage::Request {
                 id: RequestId::Number(2),
@@ -305,10 +305,7 @@ async fn slow_control_keeps_server_loop_and_new_capability_list_responsive() {
             .1
             .as_ref()
             .unwrap();
-        assert_eq!(
-            init["agentCapabilities"]["_meta"]["peri.mcpControlV1"],
-            true
-        );
+        assert_eq!(init["capabilities"]["_meta"]["peri.mcpControlV1"], true);
     }
     pool.release.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {

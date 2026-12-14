@@ -33,9 +33,9 @@ test("task summaries retain their existing length and whitespace constraints", (
 test("subagent names preserve diagnostic-shaped content within the title budget", () => {
     const docs = new ChatDocument();
     docs.accept({ jsonrpc: "2.0", method: "peri/agent_event", params: {
-        sessionId: "fixture", event_json: JSON.stringify({ type: "subagent_started", value: {
+        sessionId: "fixture", event: { type: "subagent_started", value: {
             instance_id: "sub", agent_name: diagnostic, is_background: true,
-        } }),
+        } },
     } });
     expect(tasks(docs).get("sub")?.get("title")).toBe(diagnostic.slice(0, 120));
 });

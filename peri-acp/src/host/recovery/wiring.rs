@@ -20,11 +20,11 @@ use crate::transport::types::AcpError;
 /// `session/new` 不在此列：新 thread 的工作意图恒为 `idle`，进入在响应之后完成
 /// （见 `ServerLoop::dispatch_request`），避免恢复准备推迟会话响应。
 pub(crate) fn starts_session_recovery(method: &str) -> bool {
-    matches!(method, "session/load" | "session/resume")
+    matches!(method, "session/resume")
 }
 
 /// 会话 setup 方法涉及的会话 id：`session/new` | `session/fork` 取响应里的新 id，
-/// `session/load` | `session/resume` 取请求里的 `sessionId`；非 setup 方法与失败的
+/// `session/resume` 取请求里的 `sessionId`；非 setup 方法与失败的
 /// 调用返回 `None`（失败响应不做后置初始化）。
 pub(crate) fn session_setup(
     method: &str,
@@ -37,7 +37,7 @@ pub(crate) fn session_setup(
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        "session/load" | "session/resume" => {
+        "session/resume" => {
             let session_id = super::super::extract_session_id(params, "");
             (!session_id.is_empty()).then(|| session_id.to_owned())
         }

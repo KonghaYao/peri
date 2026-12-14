@@ -233,7 +233,7 @@ async fn harness() -> BackgroundHarness {
             settings_json: Some(settings_json(&base_url)),
             session_store_path: Some(session_store),
             channel_capacity: 64,
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
         None,
     );

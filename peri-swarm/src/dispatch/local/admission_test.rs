@@ -249,8 +249,11 @@ async fn concurrent_commands_of_one_key_share_a_slot() {
 
 fn directory(options: LocalOptions) -> (Arc<LocalSessionDirectory>, Arc<dyn SwarmStore>) {
     let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
-    let factory =
-        SessionFactory::per_activation(Arc::clone(&store), ActorServiceConfig::default(), None);
+    let factory = SessionFactory::per_activation(
+        Arc::clone(&store),
+        ActorServiceConfig::cluster_closed(),
+        None,
+    );
     (
         Arc::new(LocalSessionDirectory::with_options(
             factory,
@@ -539,7 +542,7 @@ async fn an_abandoned_waiter_does_not_free_the_initializing_key_slot() {
     let store_port: Arc<dyn SwarmStore> = store.clone();
     let factory = SessionFactory::per_activation(
         Arc::clone(&store_port),
-        ActorServiceConfig::default(),
+        ActorServiceConfig::cluster_closed(),
         None,
     );
     let directory = Arc::new(LocalSessionDirectory::with_options(
@@ -752,7 +755,8 @@ async fn idle_probe_timeout_is_isolated_to_one_key() {
     let free = key("agent-b");
     let store = Arc::new(GatedInitStore::new(blocked.as_str()));
     let port: Arc<dyn SwarmStore> = store.clone();
-    let factory = SessionFactory::per_activation(port.clone(), ActorServiceConfig::default(), None);
+    let factory =
+        SessionFactory::per_activation(port.clone(), ActorServiceConfig::cluster_closed(), None);
     let directory = LocalSessionDirectory::with_idle(
         factory,
         port,
@@ -783,7 +787,8 @@ async fn dropping_delete_does_not_reopen_a_partially_deleted_generation() {
     let store = Arc::new(GatedInitStore::new(id.as_str()));
     store.inner.swarm_upsert_session(row(&id)).await.unwrap();
     let port: Arc<dyn SwarmStore> = store.clone();
-    let factory = SessionFactory::per_activation(port.clone(), ActorServiceConfig::default(), None);
+    let factory =
+        SessionFactory::per_activation(port.clone(), ActorServiceConfig::cluster_closed(), None);
     let directory = Arc::new(LocalSessionDirectory::new(factory, port));
     let first = directory.entry_for(&id);
     let deletion = tokio::spawn({
@@ -848,7 +853,8 @@ async fn slow_initial_input_does_not_hold_the_cold_key_slot() {
     let store = Arc::new(GatedInitStore::new(a.as_str()));
     store.inner.swarm_upsert_session(row(&a)).await.unwrap();
     let port: Arc<dyn SwarmStore> = store.clone();
-    let factory = SessionFactory::per_activation(port.clone(), ActorServiceConfig::default(), None);
+    let factory =
+        SessionFactory::per_activation(port.clone(), ActorServiceConfig::cluster_closed(), None);
     let directory = Arc::new(LocalSessionDirectory::with_options(
         factory,
         port,

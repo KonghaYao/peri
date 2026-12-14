@@ -20,7 +20,7 @@ async fn session_load_v2_cold_restore_binds_live_delivery() {
 
     let response = client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("1", 524_288)),
         )
         .await
@@ -51,7 +51,7 @@ async fn session_load_v2_cold_restore_initial_failure_keeps_session() {
 
     client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("3", 524_288)),
         )
         .await
@@ -60,7 +60,10 @@ async fn session_load_v2_cold_restore_initial_failure_keeps_session() {
 
     // 同键不同预算：冷恢复发布后 initial 拒绝，恢复本身已经完成。
     let error = client
-        .send_request("session/load", load_params(&sid, initial_meta("3", 65_536)))
+        .send_request(
+            "session/resume",
+            load_params(&sid, initial_meta("3", 65_536)),
+        )
         .await
         .expect_err("同键不同参数必须显式失败");
     assert_eq!(
@@ -95,7 +98,7 @@ async fn session_resume_v2_detaches_live_delivery_owned_by_another_connection() 
 
     let response = client_a
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("1", 524_288)),
         )
         .await
@@ -196,7 +199,7 @@ async fn session_load_v2_live_updates_follow_boundary_and_reload_replaces_stream
 
     let first = client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("1", 524_288)),
         )
         .await
@@ -235,7 +238,7 @@ async fn session_load_v2_live_updates_follow_boundary_and_reload_replaces_stream
 
     let second = client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("2", 524_288)),
         )
         .await

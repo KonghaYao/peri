@@ -20,7 +20,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
 use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -29,9 +29,7 @@ use url::Url;
 
 use super::error::from_bytes_rejection;
 use super::AppState;
-use crate::config::{
-    parse_env_switch, ConfigError, DeploymentApiKey, SETTINGS_JSON_ENV, SETTINGS_PATH_ENV,
-};
+use crate::config::{parse_env_switch, ConfigError, SETTINGS_JSON_ENV, SETTINGS_PATH_ENV};
 use crate::domain::{ErrorCode, ErrorKind, SwarmError};
 
 /// Opt-in switch for the two OpenAI-compatible routes. Default off; a value
@@ -76,7 +74,7 @@ struct ProviderDocument {
 #[derive(Clone)]
 pub struct OpenAiPassthrough {
     client: reqwest::Client,
-    client_key: DeploymentApiKey,
+    client_authorization: HeaderValue,
     gateway_url: String,
     routes: BTreeMap<String, String>,
 }
@@ -85,7 +83,7 @@ impl std::fmt::Debug for OpenAiPassthrough {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenAiPassthrough")
             .field("aliases", &self.routes.len())
-            .field("client_key", &self.client_key)
+            .field("client_key", &"<redacted>")
             .finish_non_exhaustive()
     }
 }
@@ -263,12 +261,13 @@ impl OpenAiPassthrough {
         }
 
         let gateway_url = chat_completions_url(&provider.base_url, variable)?;
-        let client_key = DeploymentApiKey::new(provider.api_key.clone()).map_err(|_| {
-            ConfigError::invalid(
-                variable,
-                format!("provider `{provider_id}` must have a non-empty apiKey"),
-            )
-        })?;
+        // Upstream provider credentials have their own format. Never apply
+        // the inbound deployment key policy to a local model provider.
+        let mut client_authorization =
+            HeaderValue::from_str(&format!("Bearer {}", provider.api_key)).map_err(|_| {
+                ConfigError::invalid(variable, "provider apiKey is not a valid header value")
+            })?;
+        client_authorization.set_sensitive(true);
         let client = reqwest::Client::builder()
             .connect_timeout(GATEWAY_CONNECT_TIMEOUT)
             // The gateway is an internal deployment address. An environment or
@@ -287,7 +286,7 @@ impl OpenAiPassthrough {
 
         Ok(Self {
             client,
-            client_key,
+            client_authorization,
             gateway_url,
             routes,
         })
@@ -377,10 +376,7 @@ pub async fn chat_completions(
         .post(passthrough.gateway_url())
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, accept)
-        .header(
-            AUTHORIZATION,
-            format!("Bearer {}", passthrough.client_key.expose()),
-        )
+        .header(AUTHORIZATION, passthrough.client_authorization.clone())
         .body(payload);
     let upstream = request.send().await.map_err(|error| {
         tracing::warn!(error = %error, "llm gateway request failed");

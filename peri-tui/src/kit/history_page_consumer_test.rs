@@ -55,15 +55,15 @@ fn item(entry_id: &str, position: u64) -> Value {
     })
 }
 
-/// 收下一条 `session/load` 请求，按 `result` 应答，返回请求参数。
+/// 收下一条 `_peri/history/read` 请求，按 `result` 应答，返回请求参数。
 async fn serve_one(server: &MpscServerTransport, result: Result<Value, AcpError>) -> Value {
     let message = tokio::time::timeout(Duration::from_secs(2), server.recv())
         .await
-        .expect("session/load should become in-flight")
+        .expect("_peri/history/read should become in-flight")
         .expect("server transport open");
     match message {
         IncomingMessage::Request { id, method, params } => {
-            assert_eq!(method, "session/load");
+            assert_eq!(method, "_peri/history/read");
             server.send_response(id, result).await.expect("respond");
             params
         }
@@ -322,7 +322,7 @@ async fn test_handle_request_drops_stale_browsing_before_rpc() {
         tokio::time::timeout(Duration::from_millis(200), server.recv())
             .await
             .is_err(),
-        "过期浏览身份不得发出 session/load 请求"
+        "过期浏览身份不得发出 _peri/history/read 请求"
     );
 }
 

@@ -25,7 +25,7 @@ async fn test_user_input_capability_requires_explicit_server_support() {
         server_transport
             .send_response(
                 id,
-                Ok(json!({"agentCapabilities":{"_meta":{"peri.userInputQueue":true}}})),
+                Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.userInputQueue":true}}})),
             )
             .await
             .expect("user input capability requires explicit server support: fixture task and request must complete successfully");
@@ -41,32 +41,38 @@ async fn test_user_input_capability_requires_explicit_server_support() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn test_user_input_old_server_keeps_legacy_path() {
+async fn test_queue_capability_requires_echo() {
     let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
     client.spawn_pump(notification_tx);
     let server = tokio::spawn(async move {
-        let IncomingMessage::Request { id, .. } = server_transport.recv().await.expect("user input old server keeps legacy path: fixture task and request must complete successfully") else {
+        let IncomingMessage::Request { id, .. } = server_transport.recv().await.expect(
+            "queue capability requires echo: fixture task and request must complete successfully",
+        ) else {
             panic!("应收到 initialize");
         };
         server_transport
-            .send_response(id, Ok(json!({"agentCapabilities":{}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true}}})))
             .await
-            .expect("user input old server keeps legacy path: fixture task and request must complete successfully");
+            .expect("queue capability requires echo: fixture task and request must complete successfully");
     });
-    client.register_ui_commands(&[]).await.expect("user input old server keeps legacy path: fixture task and request must complete successfully");
+    client.register_ui_commands(&[]).await.expect(
+        "queue capability requires echo: fixture task and request must complete successfully",
+    );
     assert!(
         !client.supports_user_input_queue(),
         "缺少能力不能猜测支持或双发"
     );
-    server.await.expect("user input old server keeps legacy path: fixture task and request must complete successfully");
+    server.await.expect(
+        "queue capability requires echo: fixture task and request must complete successfully",
+    );
     client.close();
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn test_plugin_selection_capability_requires_explicit_server_echo() {
-    for (agent_meta, expected) in [
+    for (mut agent_meta, expected) in [
         (json!({"peri.userInputQueue": true}), false),
         (
             json!({
@@ -76,6 +82,7 @@ async fn test_plugin_selection_capability_requires_explicit_server_echo() {
             true,
         ),
     ] {
+        agent_meta["peri.extensions"] = json!(true);
         let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
         let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
         client.spawn_pump(notification_tx);
@@ -89,12 +96,15 @@ async fn test_plugin_selection_capability_requires_explicit_server_echo() {
             };
             assert_eq!(method, "initialize");
             assert_eq!(
-                params["clientCapabilities"]["_meta"]["peri.userInputQueue.pluginSelections"],
+                params["capabilities"]["_meta"]["peri.userInputQueue.pluginSelections"],
                 json!(true),
                 "TUI 必须显式请求子能力，不能只凭队列能力发送 pluginSelections"
             );
             server_transport
-                .send_response(id, Ok(json!({"agentCapabilities": {"_meta": agent_meta}})))
+                .send_response(
+                    id,
+                    Ok(json!({"protocolVersion": 2, "capabilities": {"_meta": agent_meta}})),
+                )
                 .await
                 .expect(
                     "plugin selection capability requires explicit server echo: fixture response",
@@ -135,7 +145,7 @@ async fn test_prompt_in_session_writes_plugin_selections_wire_shape() {
         else {
             panic!("应收到 prompt");
         };
-        assert_eq!(method, "session/prompt");
+        assert_eq!(method, "_peri/turn");
         assert_eq!(
             params["pluginSelections"],
             json!([{"pluginId": "alpha"}, {"pluginId": "beta@market"}]),
@@ -224,7 +234,7 @@ async fn test_user_input_control_does_not_wait_for_long_prompt() {
     else {
         panic!("应收到 prompt");
     };
-    assert_eq!(method, "session/prompt", "先保持现有 prompt 在途");
+    assert_eq!(method, "_peri/turn", "先保持现有 prompt 在途");
     let server = tokio::spawn(async move {
         let IncomingMessage::Request { id, method, params } =
             server_transport.recv().await.expect("user input control does not wait for long prompt: fixture task and request must complete successfully")
@@ -287,7 +297,7 @@ async fn test_user_input_load_binds_snapshot_before_live_delivery() {
     let IncomingMessage::Request { id, method, .. } = server_transport.recv().await.expect("user input load binds snapshot before live delivery: fixture task and request must complete successfully") else {
         panic!("应收到 load");
     };
-    assert_eq!(method, "session/load", "先加载同一会话");
+    assert_eq!(method, "session/resume", "先加载同一会话");
     server_transport
         .send_response(id, Ok(json!({})))
         .await
@@ -308,14 +318,16 @@ async fn test_user_input_load_binds_snapshot_before_live_delivery() {
         .send_notification(
             "peri/agent_event",
             json!({
-                "sessionId":"s", "event_json":serde_json::to_string(&AcpEvent::UserInputDelivered {
-                    generation:"g".into(), input_id:"a".into(),
-                    content:peri_acp_types::messages::MessageContent::text("queued"),
-                }).expect("user input load binds snapshot before live delivery: fixture data must serialize to JSON")
+                "sessionId": "s",
+                "event": AcpEvent::UserInputDelivered {
+                    generation: "g".into(),
+                    input_id: "a".into(),
+                    content: peri_acp_types::messages::MessageContent::text("queued"),
+                },
             }),
         )
         .await
-        .expect("user input load binds snapshot before live delivery: fixture must serialize to JSON");
+        .expect("send queued input while loading the snapshot");
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(30), notifications.recv())
             .await
@@ -377,10 +389,10 @@ async fn test_user_input_stop_preserves_managed_run_identity_on_wire() {
     else {
         panic!("应收到 cancel 通知");
     };
-    assert_eq!(method, "session/cancel", "沿现有取消协议发送");
+    assert_eq!(method, "session/cancel");
     assert_eq!(
         params,
-        json!({"sessionId":"s","generation":"g","requestId":"run"}),
+        json!({"sessionId":"s","_meta":{"peri.generation":"g","peri.requestId":"run"}}),
         "Stop 必须在退役本地 marker 之前保存目标身份，避免取消后续 run"
     );
     assert!(

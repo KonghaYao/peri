@@ -71,7 +71,7 @@ async fn a_released_lease_notifies_waiters_and_runs_the_hook() {
 #[tokio::test]
 async fn a_subscription_lease_ends_with_the_stream() {
     let store: Arc<_> = Arc::new(MemorySwarmStore::new());
-    let service = AcpSwarmService::new(store, ActorServiceConfig::default());
+    let service = AcpSwarmService::new(store, ActorServiceConfig::cluster_closed());
     let id = logical_id();
     let stream = service.open_stream(&id).await.expect("pre-subscribe");
 

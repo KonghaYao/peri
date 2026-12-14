@@ -5,9 +5,9 @@
 //!   LlmCallEnd(usage), MessageAdded → `updates` with SessionUpdate
 //! - **Other variants**: no SessionUpdate output
 
-use agent_client_protocol::schema::v1::{
-    ContentBlock, ContentChunk, MessageId, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    SessionUpdate, TextContent, UsageUpdate,
+use agent_client_protocol_schema::v2::{
+    ContentBlock, ContentChunk, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanUpdate,
+    PlanUpdateContent, SessionUpdate, TextContent, UsageUpdate,
 };
 use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::PeriCaps;
@@ -51,7 +51,7 @@ impl MappedEvent {
 ///
 /// `context_window` 是当前模型的上下文窗口大小（tokens），用于填充 UsageUpdate.size。
 ///
-/// - ① 标准 ACP（IDE）：SessionUpdate 序列化（7 个 SessionUpdate 变体）
+/// - ① 标准 ACP（IDE）：SessionUpdate 序列化
 /// - 其余所有变体：无 SessionUpdate 输出
 pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) -> Vec<MappedEvent> {
     match event {
@@ -65,11 +65,10 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
         } => {
             vec![MappedEvent::standard_with_src(
                 vec![SessionUpdate::AgentMessageChunk(
-                    ContentChunk::new(ContentBlock::Text(TextContent::new(chunk.clone())))
-                        // ACP 标准 messageId 语义：同一消息的 chunk 共享 ID，
-                        // 变化即新消息（客户端据此做段边界与推理结束推断）。
-                        // v1 wire 上的 messageId 是字符串（规范消息 ID 的 UUID 串）。
-                        .message_id(MessageId::from(message_id.as_uuid().to_string())),
+                    ContentChunk::new(
+                        ContentBlock::Text(TextContent::new(chunk.clone())),
+                        message_id.as_uuid().to_string(),
+                    ),
                 )],
                 source_agent_id.clone(),
             )]
@@ -83,8 +82,10 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
         } => {
             vec![MappedEvent::standard_with_src(
                 vec![SessionUpdate::AgentThoughtChunk(
-                    ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone())))
-                        .message_id(MessageId::from(message_id.as_uuid().to_string())),
+                    ContentChunk::new(
+                        ContentBlock::Text(TextContent::new(text.clone())),
+                        message_id.as_uuid().to_string(),
+                    ),
                 )],
                 source_agent_id.clone(),
             )]
@@ -100,8 +101,7 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
             ..
         } => {
             let mut tool_call = tool_projection::project_tool_start(tool_call_id, name, input);
-            // 真实所属 assistant 消息经 ACP `_meta` 扩展透传；标准 `ToolCall`
-            // 没有消息归属字段，且 `message_id` 仍是 turn 派生的 v1 兼容值。
+            // 真实所属 assistant 消息经 ACP `_meta` 扩展透传；标准 `ToolCallUpdate` 没有消息归属字段。
             // `originReadable` 区分「已持久化可回读」与「确认没有可回读 origin」
             // （嵌套执行）；旧服务端/旧事件缺该字段时不写，客户端自行回退。
             let mut peri_meta = serde_json::Map::new();
@@ -126,7 +126,7 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
                 )]));
             }
             vec![MappedEvent::standard_with_src(
-                vec![SessionUpdate::ToolCall(tool_call)],
+                vec![SessionUpdate::ToolCallUpdate(tool_call)],
                 source_agent_id.clone(),
             )]
         }
@@ -141,19 +141,17 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
             subagent_failure,
             ..
         } => {
-            let raw_output = match serde_json::from_str::<serde_json::Value>(output) {
-                Ok(v) => Some(v),
-                Err(_) => Some(serde_json::Value::String(output.clone())),
-            };
-            let mut update = tool_projection::project_tool_completion(
+            let raw_output = serde_json::from_str::<serde_json::Value>(output)
+                .unwrap_or_else(|_| serde_json::Value::String(output.clone()));
+            let update = tool_projection::project_tool_completion(
                 tool_call_id,
                 output,
                 *is_error,
                 subagent_failure.as_ref(),
                 images,
-            );
-            update.fields.title = Some(name.clone());
-            update.fields.raw_output = raw_output;
+            )
+            .title(name.clone())
+            .raw_output(raw_output);
             vec![MappedEvent::standard_with_src(
                 vec![SessionUpdate::ToolCallUpdate(update)],
                 source_agent_id.clone(),
@@ -194,9 +192,11 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
                     entry
                 })
                 .collect();
-            vec![MappedEvent::standard(vec![SessionUpdate::Plan(Plan::new(
-                plan_entries,
-            ))])]
+            // The whole todo list replaces one stable plan for this session.
+            let plan = PlanUpdateContent::items("session-plan", plan_entries);
+            vec![MappedEvent::standard(vec![SessionUpdate::PlanUpdate(
+                PlanUpdate::new(plan),
+            )])]
         }
 
         ExecutorEvent::LlmCallEnd {
@@ -251,6 +251,7 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
             vec![MappedEvent {
                 updates: vec![SessionUpdate::UserMessageChunk(ContentChunk::new(
                     ContentBlock::Text(TextContent::new(text.to_string())),
+                    msg.id().as_uuid().to_string(),
                 ))],
                 source_agent_id: None,
             }]

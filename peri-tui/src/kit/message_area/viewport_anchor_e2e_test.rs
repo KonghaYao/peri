@@ -78,7 +78,7 @@ fn user_update(text: &str) -> serde_json::Value {
 
 fn tool_start(tool_id: &str, tool_name: &str) -> serde_json::Value {
     json!({
-        "sessionUpdate": "tool_call",
+        "sessionUpdate": "tool_call_update",
         "toolCallId": tool_id,
         "title": tool_name,
         "rawInput": { "file_path": "/tmp/x" },

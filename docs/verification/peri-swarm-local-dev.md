@@ -48,7 +48,7 @@ Peri 二进制为 `target/debug/peri`。每次运行的二进制 SHA-256 记录�
 | 输入幂等：并发同 key、不同内容 409、完成后重放 | 通过；恰好一次执行，状态库只有一行 `swarm_inputs` | 同上 §12.8–§12.9 |
 | Bun 空闲回收：在途请求阻断回收，回收后文件与绑定保留，重新 ensure 新 `runId` | 通过（阈值 2 s，真实 4 s 慢命令） | 同上 §13 |
 | 服务不可用：Bun 停机、Loom 停机 | 通过；错误 `502 upstream_unavailable` 可见，持久 items 中 `tool_result` 为 `failed`，无本机 SQLite 接管 | 同上 §13.6–§13.7 |
-| 仅杀 Rust 宿主后的 reattach | 通过；历史只读不触达 Bun，首次输入触发 `session/load`，旧文件哈希/mtime 不变，工具调用未重放 | 同上 §14 |
+| 仅杀 Rust 宿主后的 reattach | 通过；历史只读不触达 Bun，首次输入触发 `session/resume`，旧文件哈希/mtime 不变，工具调用未重放 | 同上 §14 |
 
 未达成的历史断言保留在原始记录中，不回填为通过：S9a2 首轮「创建阶段 start 计数为
 0」在修复前未达成（§6），修复后的运行见同一文档 §10。
@@ -60,7 +60,7 @@ Peri 二进制为 `target/debug/peri`。每次运行的二进制 SHA-256 记录�
 | HTTP 路由、Bearer/`OpenAI-Beta` 门禁、状态码与错误信封 | 真实 `peri-swarm` 进程（axum） |
 | 会话行、item seq/内容、输入回执、两库 schema | 真实 Loom 逻辑库（Hrana） |
 | actor 生命周期、SSE 广播、idle/running 状态、reattach 路由 | 真实 Rivet engine 3.1.1 + `SwarmActor` |
-| 进程内 ACP 会话、`session/new`/`session/load`、流式通知、工具 wire | 真实 Peri ACP Host 与 middleware |
+| 进程内 ACP 会话、`session/new`/`session/resume`、流式通知、工具 wire | 真实 Peri ACP Host 与 middleware |
 | SRT 隔离、沙箱进程组、文件写入 | 真实 `peri-sandbox` + 真实 SRT（macOS `sandbox-exec`） |
 | 回答文本、delta 切分、模型调用次数 | 本地确定性 stub（`stub-echo:<sha1>#<n>`、`[[tool:...]]` 指令） |
 | 工具选择与最终答复质量 | **未验证**：stub 固定返回单一工具调用与固定文本 |
@@ -203,7 +203,7 @@ session`）：
 | --- | --- |
 | `SessionState::Creating`（`"creating"`），`ensure_live` 不把它当作 `running` 拒绝 | `domain/session.rs`、`store/turso.rs`、`actor/service.rs` |
 | 写入顺序改为「校验/分配 root id → 绑定 workspace → 写 `creating` 行 → `session/new` → 行改 `idle`」；行写入失败即不启动 host | `actor/service.rs::create_session` |
-| 重试 `creating` 行：先 `session/load`，Peri 会话不存在才用行内 root id 建会话，`-32010` 冲突后再 attach 一次；都失败返回 `502 create_recovery_failed` 并保留行 | `actor/service.rs::recover_creating_row` / `live_for_creating_row` |
+| 重试 `creating` 行：先 `session/resume`，Peri 会话不存在才用行内 root id 建会话，`-32010` 冲突后再 attach 一次；都失败返回 `502 create_recovery_failed` 并保留行 | `actor/service.rs::recover_creating_row` / `live_for_creating_row` |
 | 调用方预留的 root id 在写库前校验 UUIDv7，拒绝时不落行 | `actor/service.rs::validate_root_session_id` |
 | 恢复路径的 session id 不一致统一为 `session_id_mismatch` | `actor/service.rs::spawn_runtime` |
 
@@ -211,7 +211,7 @@ session`）：
 
 | 断言 | 用例 |
 | --- | --- |
-| 预置 `creating` 行 → 重试使用同一 root id、`state=idle`、`session/load` 可读、不产生 turn | `actor_runtime_test::creating_row_resumes_with_the_persisted_root_session_id` |
+| 预置 `creating` 行 → 重试使用同一 root id、`state=idle`、`session/resume` 可读、不产生 turn | `actor_runtime_test::creating_row_resumes_with_the_persisted_root_session_id` |
 | 预置 `creating` 行且 Peri 会话已存在 → attach 同一 root id，不重放初始输入，items 不重复 | `actor_runtime_test::creating_row_with_a_persisted_peri_session_reattaches_without_replaying` |
 | 重试同 `logicalId`（即使请求带了另一个 root id）只保留一行与原 root id | `actor_runtime_test::retried_create_keeps_one_row_and_the_first_root_session_id` |
 | `spawn_runtime` 失败后行保留 `creating`，再次调用仍用同一 root id，初始输入恰好执行一次 | `actor_runtime_test::failed_create_keeps_the_creating_row_and_retries_with_the_same_root_id` |

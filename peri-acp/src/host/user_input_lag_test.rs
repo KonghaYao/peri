@@ -40,7 +40,7 @@ async fn user_input_subscription_lag_republishes_current_snapshot() {
                         return None;
                     }
                     let event: crate::event::AcpEvent =
-                        serde_json::from_str(payload["event_json"].as_str()?).ok()?;
+                        serde_json::from_value(payload["event"].clone()).ok()?;
                     match event {
                         crate::event::AcpEvent::UserInputQueueChanged { snapshot } => {
                             Some(snapshot)

@@ -72,23 +72,6 @@ fn nonempty_string(value: Option<&Value>) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-fn permission_session_id(params: &Value) -> Option<&str> {
-    match (params.get("sessionId"), params.get("session_id")) {
-        (Some(camel), Some(snake)) => {
-            let camel = nonempty_string(Some(camel))?;
-            let snake = nonempty_string(Some(snake))?;
-            (camel == snake).then_some(camel)
-        }
-        (Some(camel), None) => nonempty_string(Some(camel)),
-        (None, Some(snake)) => nonempty_string(Some(snake)),
-        (None, None) => None,
-    }
-}
-
-fn elicitation_session_id(params: &Value) -> Option<&str> {
-    nonempty_string(params.get("sessionId"))
-}
-
 pub(super) fn plan_reverse_request(
     method: &str,
     id: RequestId,
@@ -96,11 +79,11 @@ pub(super) fn plan_reverse_request(
     lifecycle: &InteractionLifecycle,
 ) -> Option<RegisterDecision> {
     let kind = ReverseInteractionKind::from_method(method)?;
-    let session_id = match kind {
-        ReverseInteractionKind::Permission => permission_session_id(&params),
-        ReverseInteractionKind::Elicitation => elicitation_session_id(&params),
-    }
-    .map(str::to_string);
+    let session_id = if params.get("session_id").is_none() {
+        nonempty_string(params.get("sessionId")).map(str::to_owned)
+    } else {
+        None
+    };
     Some(lifecycle.register_reverse(kind, id, session_id.as_deref(), params))
 }
 
@@ -182,11 +165,11 @@ impl AcpTuiClient {
         loop {
             let msg = transport.recv().await;
             match msg {
-                Some(IncomingMessage::Notification { method, params }) => {
+                Some(IncomingMessage::Notification { method, mut params }) => {
                     // 服务端撤销挂起请求（提问超时）：按 wire id 认领并结算，
                     // 关闭问答面板/交互块，让后续输入恢复为普通 prompt。
                     if method
-                        == agent_client_protocol_schema::v1::PROTOCOL_LEVEL_METHOD_NAMES
+                        == agent_client_protocol_schema::v2::PROTOCOL_LEVEL_METHOD_NAMES
                             .cancel_request
                     {
                         let request_id = params.get("requestId").and_then(|value| {
@@ -221,26 +204,21 @@ impl AcpTuiClient {
                     };
                     if method == "peri/agent_event" {
                         event_count += 1;
-                        let session_id = params
+                        // An empty sessionId explicitly denotes a connection-wide event.
+                        let Some(session_id) = params
                             .get("sessionId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        // Prefer pre-serialized string (avoids clone + double-deserialize).
-                        // Fall back to old "event" Value field for backward compat during rollout.
-                        let event_result = if let Some(event_str) =
-                            params.get("event_json").and_then(|v| v.as_str())
-                        {
-                            serde_json::from_str::<AcpEvent>(event_str)
-                        } else if let Some(event_value) = params.get("event") {
-                            serde_json::from_value::<AcpEvent>(event_value.clone())
-                        } else {
-                            warn!(
-                                "ACP client pump: agent_event notification missing 'event_json' or 'event' field"
-                            );
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        else {
+                            warn!("ACP client pump: agent_event is missing sessionId");
                             continue;
                         };
-                        match event_result {
+                        let Some(payload) = params.get_mut("event").filter(|v| v.is_object())
+                        else {
+                            warn!("ACP client pump: agent_event requires an event object");
+                            continue;
+                        };
+                        match serde_json::from_value::<AcpEvent>(payload.take()) {
                             Ok(event) => {
                                 if let AcpEvent::UserInputDelivered { generation, .. } = &event {
                                     let _gate = lifecycle.operation_gate().lock().await;
@@ -258,71 +236,6 @@ impl AcpTuiClient {
                                                 ),
                                         );
                                     }
-                                    continue;
-                                }
-                                if let AcpEvent::ExecutionStarted {
-                                    generation,
-                                    request_id,
-                                }
-                                | AcpEvent::UserInputRunStarted {
-                                    generation,
-                                    request_id,
-                                } = &event
-                                {
-                                    if generation.is_empty() || request_id.is_empty() {
-                                        continue;
-                                    }
-                                    let managed_start =
-                                        matches!(&event, AcpEvent::UserInputRunStarted { .. });
-                                    if managed_start
-                                        && !user_input_queue
-                                            .load(std::sync::atomic::Ordering::Acquire)
-                                    {
-                                        continue;
-                                    }
-                                    let _gate = lifecycle.operation_gate().lock().await;
-                                    if !lifecycle
-                                        .matches_user_input_generation(&session_id, generation)
-                                    {
-                                        if managed_start
-                                            || lifecycle
-                                                .user_input_snapshot_identity(&session_id)
-                                                .is_some()
-                                        {
-                                            continue;
-                                        }
-                                        let Some((stable_session, local_generation)) =
-                                            lifecycle.stable_identity()
-                                        else {
-                                            continue;
-                                        };
-                                        if stable_session != session_id
-                                            || !lifecycle.bind_user_input_generation(
-                                                &session_id,
-                                                local_generation,
-                                                generation,
-                                            )
-                                        {
-                                            continue;
-                                        }
-                                    }
-                                    let Some(claims) = lifecycle.open_execution(
-                                        &session_id,
-                                        generation,
-                                        request_id,
-                                        managed_start,
-                                    ) else {
-                                        continue;
-                                    };
-                                    Self::settle_claims(&transport, &notification_tx, claims).await;
-                                    Self::deliver_ordinary(
-                                        &lifecycle,
-                                        &transport,
-                                        &notification_tx,
-                                        session_id.clone(),
-                                        AcpNotification::AgentEvent { session_id, event }
-                                            .with_child_origin(child_origin.clone(), view_epoch),
-                                    );
                                     continue;
                                 }
                                 debug!(
@@ -377,11 +290,126 @@ impl AcpTuiClient {
                         // duplicate without forwarding it into the UI loop.
                         debug!("ACP client pump: ignoring duplicate agent activity projection");
                     } else if method == "session/update" {
-                        let session_id = params
-                            .get("sessionId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
+                        let Some(session_id) =
+                            nonempty_string(params.get("sessionId")).map(str::to_owned)
+                        else {
+                            warn!("ACP client pump: session/update is missing sessionId");
+                            continue;
+                        };
+                        // A replay can include both ends of an earlier turn. Neither
+                        // can transfer ownership of the current turn's interactions.
+                        let live_root_state = child_origin.is_none()
+                            && params["update"]["sessionUpdate"] == "state_update"
+                            && params["_meta"]["periReplay"] != true
+                            && params["update"]["_meta"]["periReplay"] != true;
+                        // Only an identified root start opens a new execution.
+                        // Ordinary running updates also follow interactive responses.
+                        if live_root_state
+                            && params["update"]["state"] == "running"
+                            && let Some(run_kind @ ("execution" | "queued")) =
+                                nonempty_string(params.pointer("/_meta/peri.runKind"))
+                            && let Some(generation) =
+                                nonempty_string(params.pointer("/_meta/peri.generation"))
+                            && let Some(request_id) =
+                                nonempty_string(params.pointer("/_meta/peri.requestId"))
+                        {
+                            let managed_start = run_kind == "queued";
+                            if managed_start
+                                && !user_input_queue.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                continue;
+                            }
+                            let _gate = lifecycle.operation_gate().lock().await;
+                            if !lifecycle.matches_user_input_generation(&session_id, generation) {
+                                if managed_start
+                                    || lifecycle
+                                        .user_input_snapshot_identity(&session_id)
+                                        .is_some()
+                                {
+                                    continue;
+                                }
+                                let Some((stable_session, local_generation)) =
+                                    lifecycle.stable_identity()
+                                else {
+                                    continue;
+                                };
+                                if stable_session != session_id
+                                    || !lifecycle.bind_user_input_generation(
+                                        &session_id,
+                                        local_generation,
+                                        generation,
+                                    )
+                                {
+                                    continue;
+                                }
+                            }
+                            let Some(claims) = lifecycle.open_execution(
+                                &session_id,
+                                generation,
+                                request_id,
+                                managed_start,
+                            ) else {
+                                continue;
+                            };
+                            Self::settle_claims(&transport, &notification_tx, claims).await;
+                            let event = if managed_start {
+                                AcpEvent::UserInputRunStarted {
+                                    generation: generation.to_owned(),
+                                    request_id: request_id.to_owned(),
+                                }
+                            } else {
+                                AcpEvent::ExecutionStarted {
+                                    generation: generation.to_owned(),
+                                    request_id: request_id.to_owned(),
+                                }
+                            };
+                            Self::deliver_ordinary(
+                                &lifecycle,
+                                &transport,
+                                &notification_tx,
+                                session_id.clone(),
+                                AcpNotification::AgentEvent { session_id, event },
+                            );
+                            continue;
+                        }
+                        // An idle snapshot without a stop reason is not a completed turn.
+                        // A child run must never settle its parent's interactions.
+                        if live_root_state
+                            && params["update"]["state"] == "idle"
+                            && let Some(reason) =
+                                nonempty_string(params.pointer("/update/stopReason"))
+                        {
+                            let stop_reason = reason.to_owned();
+                            let request_id =
+                                nonempty_string(params.pointer("/_meta/peri.requestId"))
+                                    .map(str::to_owned);
+                            let _gate = lifecycle.operation_gate().lock().await;
+                            if !lifecycle
+                                .should_forward_prompt_terminal(&session_id, request_id.as_deref())
+                            {
+                                continue;
+                            }
+                            debug!(
+                                session_id = %session_id,
+                                total_events = event_count,
+                                "ACP client pump: foreground work ended"
+                            );
+                            let claims = lifecycle
+                                .close_prompt_by_wire_identity(&session_id, request_id.as_deref());
+                            Self::settle_claims(&transport, &notification_tx, claims).await;
+                            Self::deliver_ordinary(
+                                &lifecycle,
+                                &transport,
+                                &notification_tx,
+                                session_id.clone(),
+                                AcpNotification::AgentDone {
+                                    session_id,
+                                    stop_reason,
+                                    request_id,
+                                },
+                            );
+                            continue;
+                        }
                         Self::deliver_ordinary(
                             &lifecycle,
                             &transport,
@@ -419,49 +447,6 @@ impl AcpTuiClient {
                             }
                             .with_child_origin(child_origin.clone(), view_epoch),
                         );
-                    } else if method == "peri/agent_event_done" {
-                        let session_id = params
-                            .get("sessionId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        debug!(
-                            session_id = %session_id,
-                            total_events = event_count,
-                            "ACP client pump: received agent_event_done"
-                        );
-                        let stop_reason = params
-                            .get("stopReason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("end_turn")
-                            .to_string();
-                        // requestId 为可选字段；Immediate 命令 Done 也回带发起它的 id。
-                        let request_id = params
-                            .get("requestId")
-                            .and_then(|v| v.as_str())
-                            .map(String::from);
-                        {
-                            let _gate = lifecycle.operation_gate().lock().await;
-                            if !lifecycle
-                                .should_forward_prompt_terminal(&session_id, request_id.as_deref())
-                            {
-                                continue;
-                            }
-                            let claims = lifecycle
-                                .close_prompt_by_wire_identity(&session_id, request_id.as_deref());
-                            Self::settle_claims(&transport, &notification_tx, claims).await;
-                            Self::deliver_ordinary(
-                                &lifecycle,
-                                &transport,
-                                &notification_tx,
-                                session_id.clone(),
-                                AcpNotification::AgentDone {
-                                    session_id,
-                                    stop_reason,
-                                    request_id,
-                                },
-                            );
-                        }
                     } else if method == "peri/prediction_ready" {
                         let session_id = params
                             .get("sessionId")

@@ -98,13 +98,13 @@ pub(crate) struct SessionState {
     /// 进程重启后归零——重启后的旧游标仍要过存储那一关（锚点/范围身份查表）。
     /// **追加消息与 Full/Smart compact 不推进它**：REQ-H02 要求一次在途浏览不被它们打断。
     pub(crate) structure_version: u64,
-    /// live session 实例代次：每次发布新 `SessionState` 或显式 `session/load` 重新对齐时
+    /// live session 实例代次：每次发布新 `SessionState` 或显式 `session/resume` 重新对齐时
     /// 生成。与既有 `LoadGeneration` 无关（后者只标记一次初始回放）。
     pub(crate) session_generation: u64,
     /// `peri.historyWindowV1` 的轻量运行期事实：ticket、committed tail、checkpoint、
     /// rewind 状态。**不保存历史正文**。
     pub(crate) history_window: HistoryWindowCoordinator,
-    /// 本会话当前绑定的实时投递注册表（V2 `session/load` 成功装配时写入）。
+    /// 本会话当前绑定的实时投递注册表（V2 `session/resume` 成功装配时写入）。
     ///
     /// 注册表归**连接**所有；这里只保存 `Arc` 供执行轮的事件 sink 选用。非 V2 会话为
     /// `None`，事件保持既有 wire 形状。
@@ -117,7 +117,7 @@ pub(crate) struct SessionState {
     /// 生命周期 = 本 session 状态（跨轮存活），不随某一轮的 broker 重建：
     /// `run_prompt` 每轮新建 `AcpTransportBroker`（ACP transport 是可替换
     /// endpoint），但都借用本句柄，跨轮互斥因此成立（设计 §4.3）。session
-    /// 关闭/重建（`session/close` → 本结构 remove；`session/load` 新建）后
+    /// 关闭/重建（`session/close` → 本结构 remove；`session/resume` 新建）后
     /// 得到新门，旧门的等待者随旧 session 一起结束。
     pub(crate) interaction_gate: Arc<tokio::sync::Mutex<()>>,
     /// **session 级 Host 入口请求序号**：Host 程序化交互归属
@@ -149,7 +149,7 @@ impl SessionState {
     /// 只读/不可执行 store 的视图态：可回放历史与占用，但没有任何执行环境。
     ///
     /// 这是独立的只读视图生命周期（设计 §3）：不注册可执行 runtime 的 MCP 池、
-    /// 不领取 AgentPool；`session/prompt` 由 runtime 上的执行阻断返回 `-32017`。
+    /// 不领取 AgentPool；`_peri/turn` 由 runtime 上的执行阻断返回 `-32017`。
     pub(crate) fn view_only(session_id: String, thread_id: String, cwd: String) -> Self {
         Self {
             session_id,
@@ -378,7 +378,7 @@ pub(crate) type PromptLocks = Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::
 
 /// Main ACP server loop. Accepts any `AcpTransport` (mpsc for TUI, stdio for IDE).
 ///
-/// `session/prompt` is spawned into a background task so the loop stays
+/// `_peri/turn` is spawned into a background task so the loop stays
 /// responsive to `session/cancel` and other incoming messages.
 ///
 /// **内部 AsyncContinuation**：spawn 一个 per-session coalesce 的 continuation
@@ -394,10 +394,7 @@ pub async fn run_acp_server(
     let _ = handle.shutdown().await;
 }
 
-/// stdio 宿主入口：注入**调用方持有的**共享 session 集合（批 3 §7 #10：
-/// legacy `type:cancel` 全 session 兜底中断回调需与宿主遍历同一 session map——
-/// stdio 装配点构造 transport 时已注入取消回调，因此 session map 必须由装配点
-/// 创建并注入，不能由本函数私建）。
+/// 使用装配点提供的会话集合运行宿主。
 pub(crate) async fn run_acp_server_with_sessions(
     transport: Arc<dyn crate::transport::AcpTransport>,
     cfg: AcpServerConfig,

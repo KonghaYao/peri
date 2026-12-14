@@ -39,7 +39,7 @@ async fn submitted_turn_completes_after_the_actor_idle_timeout() {
         ActorServiceConfig {
             settings_json: Some(settings_json(&format!("http://{address}/v1"))),
             session_store_path: Some(tmp.path().join("threads.db")),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
     ));
     let mut config = actor_config();

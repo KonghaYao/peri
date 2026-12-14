@@ -1,63 +1,114 @@
-//! Explicit capability negotiation for the ACP v2 stdio preview.
-//!
-//! The agent advertises only what this preview can honour; the client's
-//! declaration is captured so peer requests can be gated instead of being sent
-//! to a client that would answer Method not found.
+//! Client capabilities that affect stdio routing.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
-/// Client side declarations this preview acts on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ClientCapabilities {
     pub elicitation_form: bool,
     pub elicitation_url: bool,
+    pub extensions: bool,
 }
 
 impl ClientCapabilities {
-    /// Capture the elicitation modes advertised in `initialize`.
-    ///
-    /// v2 names the client declaration `capabilities` (v1's `clientCapabilities`
-    /// is not part of the pinned `InitializeRequest`). Per the pinned schema an
-    /// absent or `null` mode is "not advertised" and an empty object advertises
-    /// it; anything else is treated as not advertised so a malformed declaration
-    /// cannot unlock a request the client cannot answer.
     pub(super) fn capture(params: &Value) -> Self {
-        let elicitation = params
-            .get("capabilities")
-            .and_then(|capabilities| capabilities.get("elicitation"));
+        let capabilities = &params["capabilities"];
+        let elicitation = &capabilities["elicitation"];
         Self {
-            elicitation_form: advertised(elicitation, "form"),
-            elicitation_url: advertised(elicitation, "url"),
+            elicitation_form: elicitation["form"].is_object(),
+            elicitation_url: elicitation["url"].is_object(),
+            extensions: capabilities["_meta"]["peri.extensions"] == true,
         }
     }
 
-    /// Peri only ever sends form elicitations over this adapter.
-    pub(super) fn supports_form_elicitation(self) -> bool {
-        self.elicitation_form
+    /// The in-process host advertises more operations than this transport can
+    /// dispatch. Only publish the intersection with the negotiated wire surface.
+    pub(super) fn negotiate(&mut self, response: &mut Value) {
+        self.extensions &= response["capabilities"]["_meta"]["peri.extensions"] == true;
+        if self.extensions {
+            if let Some(meta) = response
+                .pointer_mut("/capabilities/_meta")
+                .and_then(Value::as_object_mut)
+            {
+                meta.retain(|name, _| name == "peri.mcpApps" || supports_meta(name));
+            }
+        } else {
+            if let Some(capabilities) = response["capabilities"].as_object_mut() {
+                capabilities.remove("_meta");
+            }
+            if let Some(mcp) = response
+                .pointer_mut("/capabilities/session/mcp")
+                .and_then(Value::as_object_mut)
+            {
+                mcp.remove("acp");
+            }
+        }
+        if let Some(session) = response
+            .pointer_mut("/capabilities/session")
+            .and_then(Value::as_object_mut)
+        {
+            session.remove("fork");
+        }
+    }
+
+    pub(super) fn supports_peer(self, method: &str, params: &Value) -> bool {
+        match method {
+            "session/request_permission" => true,
+            "elicitation/create" => match params.get("mode").and_then(Value::as_str) {
+                Some("url") => self.elicitation_url,
+                Some("form") => self.elicitation_form,
+                _ => false,
+            },
+            "mcp/message" => self.extensions,
+            _ => false,
+        }
     }
 }
 
-fn advertised(elicitation: Option<&Value>, mode: &str) -> bool {
-    elicitation
-        .and_then(|elicitation| elicitation.get(mode))
-        .is_some_and(Value::is_object)
+/// Only negotiate the Peri capabilities backed by the stdio method and
+/// notification tables. In particular, the in-process history window suppresses
+/// ordinary replay and requires additional body and child browsing methods.
+pub(super) fn supports_meta(name: &str) -> bool {
+    !name.starts_with("peri.")
+        || matches!(
+            name,
+            "peri.extensions"
+                | "peri.tokenStats"
+                | "peri.usageCoverage"
+                | "peri.skillNames"
+                | "peri.replay"
+                | "peri.agentEvent"
+                | "peri.unstableEvent"
+                | "peri.planEntryActiveForm"
+                | "peri.systemReminder"
+                | "peri.userInputQueue"
+                | "peri.userInputQueue.toolBoundary"
+                | "peri.userInputQueue.pluginSelections"
+                | "peri.sessionWorkspaceV1"
+                | "peri.historyPagination"
+        )
 }
 
-/// `initialize` result for a v2 connection.
-///
-/// Baseline session methods are implied by `session: {}`; `delete` is advertised
-/// because S1 lands `session/delete`. Config controls (S3), authentication,
-/// extra roots and system prompts are deliberately absent.
-pub(super) fn initialize_response() -> Value {
-    json!({
-        "protocolVersion": 2,
-        "info": {"name": "peri", "title": "Peri", "version": env!("CARGO_PKG_VERSION")},
-        "capabilities": {"session": {
-            "prompt": {"image": {}},
-            "mcp": {"stdio": {}, "http": {}},
-            "delete": {}
-        }}
-    })
+/// Only explicitly negotiated public extensions can reach the shared host.
+/// Internal operations (including those used to settle prompts) stay private.
+pub(super) fn extension_request(method: &str) -> bool {
+    matches!(
+        method,
+        "session/input/snapshot"
+            | "session/input/enqueue"
+            | "session/input/dispatch"
+            | "session/input/takeback"
+            | "session/bg-tasks"
+            | "session/cancel-bg-task"
+            | "session/rename"
+            | "_peri/history/read"
+            | "peri/mcp/apps/list"
+            | "peri/mcp/apps/attach"
+            | "peri/mcp/apps/request"
+            | "peri/mcp/apps/cancel"
+            | "peri/mcp/apps/detach"
+            | "peri/mcp/apps/close"
+            | "peri/mcp/apps/rerun"
+    )
 }
 
 #[cfg(test)]

@@ -573,8 +573,15 @@ impl BootstrapConfig {
     fn actor_config(
         &self,
         vaults: crate::actor::vault_mount::VaultRuntimeConfig,
+        capability_profile: crate::actor::DeploymentCapabilityProfile,
     ) -> ActorServiceConfig {
+        tracing::info!(
+            profile = ?capability_profile,
+            drive_cron_tick = capability_profile.drive_cron_tick(),
+            "selected Swarm host capabilities"
+        );
         ActorServiceConfig {
+            capability_profile,
             settings_json: self.settings_json.clone(),
             session_store_path: None,
             session_store: Some(self.session_store_deployment()),

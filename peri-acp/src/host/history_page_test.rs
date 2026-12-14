@@ -1,4 +1,4 @@
-//! `session/load` 分流的参数规则（REQ §5.1~§5.3、验收 A25）。
+//! `session/resume` 分流的参数规则（REQ §5.1~§5.3、验收 A25）。
 //!
 //! 这些用例只走 [`classify`]：模式是**请求参数 + 当前连接能力**的函数，
 //! 每一次非法输入都必须得到显式拒绝，而不是退回 [`SessionLoadMode::InitialLoad`]。

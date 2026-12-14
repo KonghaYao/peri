@@ -30,10 +30,6 @@ const MPSC_QUEUE_CAPACITY: usize = 16_384;
 /// 不静默丢帧，也不无限 await（取消/关闭必须仍能推进）。
 const MPSC_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// JSON-RPC server error code（-32000..=-32099）用于表达“传输层背压”，
-/// 与 host 的 turn execution failure 共用同一段保留码但语义由 message 区分。
-const TRANSPORT_BACKPRESSURE_CODE: i64 = -32000;
-
 // ---------- internal channel message types ----------
 
 #[derive(Debug)]
@@ -145,7 +141,7 @@ impl Drop for CancelOnDrop {
             return;
         }
         let message = ChannelMessage::Notification {
-            method: agent_client_protocol_schema::v1::PROTOCOL_LEVEL_METHOD_NAMES
+            method: agent_client_protocol_schema::v2::PROTOCOL_LEVEL_METHOD_NAMES
                 .cancel_request
                 .to_string(),
             params: serde_json::json!({ "requestId": self.id }),
@@ -180,8 +176,7 @@ async fn send_or_close(
                 "进程内 ACP 传输队列已满，写端等待超时，关闭连接"
             );
             router.close();
-            Err(AcpError::new(
-                TRANSPORT_BACKPRESSURE_CODE,
+            Err(AcpError::transport_capacity(
                 "ACP transport backpressure: peer is not draining messages",
             ))
         }

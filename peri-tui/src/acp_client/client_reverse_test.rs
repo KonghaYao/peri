@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{RequestPermissionOutcome, RequestPermissionResponse};
-use agent_client_protocol_schema::v1::{CreateElicitationResponse, ElicitationAction};
+use agent_client_protocol_schema::v2::{CreateElicitationResponse, ElicitationAction};
+use agent_client_protocol_schema::v2::{RequestPermissionOutcome, RequestPermissionResponse};
 use peri_acp::transport::AcpTransport;
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -215,19 +215,15 @@ async fn test_bridge_publish_and_transition_are_one_operation_gate_order() {
 #[test]
 fn test_permission_reverse_session_id_matrix_fail_closed() {
     let lifecycle = lifecycle(Some("s1"), true);
-    for params in [
+    assert_forward(super::pump::plan_reverse_request(
+        "session/request_permission",
+        RequestId::Number(1),
         json!({"sessionId": "s1"}),
+        &lifecycle,
+    ));
+    for params in [
         json!({"session_id": "s1"}),
         json!({"sessionId": "s1", "session_id": "s1"}),
-    ] {
-        assert_forward(super::pump::plan_reverse_request(
-            "session/request_permission",
-            RequestId::Number(1),
-            params,
-            &lifecycle,
-        ));
-    }
-    for params in [
         json!({}),
         json!({"sessionId": null}),
         json!({"sessionId": ""}),
@@ -438,7 +434,7 @@ async fn test_initial_ensure_and_submit_ensure_share_one_lifecycle_request_both_
         else {
             panic!("expected prompt request")
         };
-        assert_eq!(method, "session/prompt");
+        assert_eq!(method, "_peri/turn");
         assert_eq!(params["sessionId"], "shared");
         server_transport
             .send_response(id, Ok(json!({})))
@@ -493,7 +489,8 @@ async fn test_startup_restore_reservation_wins_submit_ensure_both_orders() {
                 tokio::spawn(async move { submit_client.ensure_session("/tmp", None).await });
             (submit, load)
         };
-        let (load_id, params) = receive_lifecycle_request(&server_transport, "session/load").await;
+        let (load_id, params) =
+            receive_lifecycle_request(&server_transport, "session/resume").await;
         assert_eq!(params["sessionId"], "restored");
         server_transport
             .send_response(load_id, Ok(json!({})))
@@ -516,8 +513,7 @@ async fn test_startup_restore_reservation_wins_submit_ensure_both_orders() {
                 )
                 .await
         });
-        let (prompt_id, params) =
-            receive_lifecycle_request(&server_transport, "session/prompt").await;
+        let (prompt_id, params) = receive_lifecycle_request(&server_transport, "_peri/turn").await;
         assert_eq!(params["sessionId"], "restored");
         server_transport
             .send_response(prompt_id, Ok(json!({})))
@@ -577,7 +573,8 @@ async fn test_ordinary_load_reservation_blocks_prompt_until_target_commits() {
         .send_response(close_id, Ok(json!({})))
         .await
         .expect("ordinary load reservation blocks prompt until target commits: fixture task and request must complete successfully");
-    let (load_id, load_params) = receive_lifecycle_request(&server_transport, "session/load").await;
+    let (load_id, load_params) =
+        receive_lifecycle_request(&server_transport, "session/resume").await;
     assert_eq!(load_params["sessionId"], "target");
     server_transport
         .send_response(load_id, Ok(json!({})))
@@ -586,7 +583,7 @@ async fn test_ordinary_load_reservation_blocks_prompt_until_target_commits() {
     assert_eq!(load.await.expect("ordinary load reservation blocks prompt until target commits: the fixture operation must finish without an inner failure").expect("ordinary load reservation blocks prompt until target commits: the fixture operation must finish without an inner failure"), "target");
     // Act
     let (prompt_id, prompt_params) =
-        receive_lifecycle_request(&server_transport, "session/prompt").await;
+        receive_lifecycle_request(&server_transport, "_peri/turn").await;
     // Assert
     assert_eq!(prompt_params["sessionId"], "target");
     server_transport
@@ -630,7 +627,7 @@ async fn test_multiple_load_reservations_release_only_after_last_guard() {
     drop(second);
 
     let (prompt_id, prompt_params) =
-        receive_lifecycle_request(&server_transport, "session/prompt").await;
+        receive_lifecycle_request(&server_transport, "_peri/turn").await;
     assert_eq!(prompt_params["sessionId"], "old");
     server_transport
         .send_response(prompt_id, Ok(json!({})))
@@ -671,7 +668,7 @@ async fn test_failed_load_dispatch_releases_reservation() {
             .await
     });
     let (prompt_id, prompt_params) =
-        receive_lifecycle_request(&server_transport, "session/prompt").await;
+        receive_lifecycle_request(&server_transport, "_peri/turn").await;
     assert_eq!(prompt_params["sessionId"], "old");
     server_transport
         .send_response(prompt_id, Ok(json!({})))

@@ -4,14 +4,15 @@
 //! 文本。这里**不**暴露 canonical JSON 信封，也不返回隐藏的 model-only reminder。
 //! 单条工具输入有独立上限，避免一个参数把详情首屏撑爆。
 
-use agent_client_protocol_schema::v1::{
-    ContentBlock, EmbeddedResourceResource, SessionUpdate, ToolCall, ToolCallUpdate,
+use agent_client_protocol_schema::v2::{
+    ContentBlock, EmbeddedResourceResource, SessionUpdate, ToolCallUpdate,
 };
 use peri_acp_types::store::PersistedPayload;
 use peri_acp_types::PeriCaps;
 use sha2::{Digest, Sha256};
 
 use crate::dispatch::{self, ProjectedUpdate};
+use crate::event::tool_projection::is_tool_start;
 
 /// 单条工具调用输入在展示文本中的上限（设计 §8.3 的“有界语义头”扩展）。
 pub(super) const TOOL_INPUT_LIMIT_BYTES: usize = 64 * 1024;
@@ -53,7 +54,9 @@ fn render_update(update: ProjectedUpdate) -> Option<String> {
             SessionUpdate::UserMessageChunk(chunk) => render_content(&chunk.content),
             SessionUpdate::AgentMessageChunk(chunk) => render_content(&chunk.content),
             SessionUpdate::AgentThoughtChunk(chunk) => render_content(&chunk.content),
-            SessionUpdate::ToolCall(tool_call) => Some(render_tool_call(&tool_call)),
+            SessionUpdate::ToolCallUpdate(tool_call) if is_tool_start(&tool_call) => {
+                render_tool_call(&tool_call)
+            }
             SessionUpdate::ToolCallUpdate(update) => render_tool_result(&update),
             _ => None,
         },
@@ -73,26 +76,28 @@ fn render_update(update: ProjectedUpdate) -> Option<String> {
 fn render_content(block: &ContentBlock) -> Option<String> {
     match block {
         ContentBlock::Text(text) => Some(text.text.clone()),
-        ContentBlock::Image(image) => {
-            Some(attachment("图片", &image.mime_type, image.uri.as_deref()))
-        }
-        ContentBlock::Audio(audio) => Some(attachment("音频", &audio.mime_type, None)),
+        ContentBlock::Image(image) => Some(attachment(
+            "图片",
+            image.mime_type.as_ref(),
+            image.uri.as_deref(),
+        )),
+        ContentBlock::Audio(audio) => Some(attachment("音频", audio.mime_type.as_ref(), None)),
         ContentBlock::ResourceLink(link) => {
             let label = link.title.clone().unwrap_or_else(|| link.name.clone());
             let media_type = link
                 .mime_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_owned());
-            Some(attachment(&label, &media_type, Some(&link.uri)))
+                .as_ref()
+                .map_or("application/octet-stream", AsRef::as_ref);
+            Some(attachment(&label, media_type, Some(&link.uri)))
         }
         ContentBlock::Resource(resource) => match &resource.resource {
             EmbeddedResourceResource::TextResourceContents(text) => Some(text.text.clone()),
             EmbeddedResourceResource::BlobResourceContents(blob) => {
                 let media_type = blob
                     .mime_type
-                    .clone()
-                    .unwrap_or_else(|| "application/octet-stream".to_owned());
-                Some(attachment(&blob.uri, &media_type, Some(&blob.uri)))
+                    .as_ref()
+                    .map_or("application/octet-stream", AsRef::as_ref);
+                Some(attachment(&blob.uri, media_type, Some(&blob.uri)))
             }
             _ => None,
         },
@@ -110,24 +115,24 @@ fn attachment(label: &str, media_type: &str, uri: Option<&str>) -> String {
     text
 }
 
-fn render_tool_call(tool_call: &ToolCall) -> String {
+fn render_tool_call(tool_call: &ToolCallUpdate) -> Option<String> {
     let mut text = format!(
         "工具调用：{}\n状态：{}",
-        tool_call.title,
-        enum_name(&tool_call.status)
+        tool_call.title.value()?,
+        enum_name(tool_call.status.value()?)
     );
-    if let Some(input) = &tool_call.raw_input {
+    if let Some(input) = tool_call.raw_input.value() {
         let rendered = serde_json::to_string(input).unwrap_or_else(|_| "null".to_owned());
         text.push_str("\n输入：\n");
         text.push_str(&bounded(&rendered, TOOL_INPUT_LIMIT_BYTES));
     }
-    text
+    Some(text)
 }
 
 fn render_tool_result(update: &ToolCallUpdate) -> Option<String> {
-    let status = update.fields.status?;
-    let mut text = format!("工具结果：{}", enum_name(&status));
-    if let Some(output) = &update.fields.raw_output {
+    let status = update.status.value()?;
+    let mut text = format!("工具结果：{}", enum_name(status));
+    if let Some(output) = update.raw_output.value() {
         let rendered = match output {
             serde_json::Value::String(value) => value.clone(),
             value => serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned()),
@@ -182,7 +187,7 @@ mod tests {
 
     #[test]
     fn non_text_block_renders_attachment_note() {
-        let block = ContentBlock::Image(agent_client_protocol_schema::v1::ImageContent::new(
+        let block = ContentBlock::Image(agent_client_protocol_schema::v2::ImageContent::new(
             "aGVsbG8=",
             "image/png",
         ));

@@ -163,7 +163,7 @@ async fn test_initializing_cohort_cancels_after_same_session_reload() {
     let loader = client.clone();
     let reload =
         tokio::spawn(async move { loader.load_session("probe-session-a", ".", None).await });
-    let (load_id, load_params) = super::support::expect_request(&server, "session/load").await;
+    let (load_id, load_params) = super::support::expect_request(&server, "session/resume").await;
     assert_eq!(load_params["sessionId"], "probe-session-a");
     server
         .send_response(load_id, Ok(json!({"sessionId": "probe-session-a"})))
@@ -218,7 +218,7 @@ async fn test_input_during_session_load_keeps_new_cohort() {
     let (close_id, close_params) = super::support::expect_request(&server, "session/close").await;
     assert_eq!(close_params["sessionId"], "session-a");
     server.send_response(close_id, Ok(json!({}))).await.expect("input during session load keeps new cohort: fixture task and request must complete successfully");
-    let (load_id, load_params) = super::support::expect_request(&server, "session/load").await;
+    let (load_id, load_params) = super::support::expect_request(&server, "session/resume").await;
     assert_eq!(load_params["sessionId"], "session-b");
 
     // 加载尚未完成时的用户输入：属于 B 的 cohort，不能落回 A 的车道。

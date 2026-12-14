@@ -697,7 +697,7 @@ fn rewind_completed_resets_window_and_consumer_reservation() {
     super::dispatch_for_bridge(
         &mut state,
         &AcpEventData::RewindCompleted {
-            messages_json: "[]".into(),
+            messages: Vec::new(),
         },
     );
     assert_eq!(state.window.segment_count(), 0);

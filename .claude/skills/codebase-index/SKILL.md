@@ -65,7 +65,7 @@ description: 代码库速查索引 —— docs/code-index/ 下的 crate 速查�
    根路由的 `session → peri-agent` 指执行循环，不是存储实现。
    权限与工具面问题同时看 `peri-middlewares`（子 Agent 过滤器）与 `peri-agent`（`ToolFilterPolicy`），
    两边各取 1 行命中条目即可。
-9. 相近条目要区分场景：`session/load` 历史分页与 context archive 的原文/附件分页不是同一套实现。
+9. 相近条目要区分场景：`_peri/history/read` 历史分页与 context archive 的原文/附件分页不是同一套实现。
 
 ## 构建/更新流程（构建者视角）
 

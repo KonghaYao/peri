@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{option_accepts, option_to_v2, options_from, set_config_option};
+use super::{option_accepts, set_config_option};
 use crate::host::stdio::v2::state::{Attach, Connection, Routed};
 use crate::transport::types::RequestId;
 
@@ -36,47 +36,6 @@ fn error_code(routed: Routed) -> i64 {
 }
 
 #[test]
-fn option_projection_renames_identity_and_drops_private_metadata() {
-    let projected = option_to_v2(json!({
-        "id": "mode",
-        "name": "Session Mode",
-        "type": "select",
-        "currentValue": "default",
-        "category": "mode",
-        "options": [{"group": "g1", "name": "Group", "options": [{"value": "default", "name": "Default"}]}],
-        "_meta": {"private": true}
-    }));
-    assert_eq!(
-        projected,
-        json!({
-            "configId": "mode",
-            "name": "Session Mode",
-            "type": "select",
-            "currentValue": "default",
-            "category": "mode",
-            "options": [{"groupId": "g1", "name": "Group", "options": [{"value": "default", "name": "Default"}]}]
-        })
-    );
-}
-
-#[test]
-fn replies_and_notifications_are_projected_from_their_v1_shape() {
-    let reply = json!({
-        "configOptions": [{"id": "mode", "name": "Session Mode", "type": "select",
-                            "currentValue": "default", "options": [{"value": "default", "name": "Default"}]}],
-        "_meta": {"peri.identity": "x"}
-    });
-    assert_eq!(
-        options_from(&reply),
-        vec![
-            json!({"configId": "mode", "name": "Session Mode", "type": "select",
-                    "currentValue": "default", "options": [{"value": "default", "name": "Default"}]})
-        ]
-    );
-    assert!(options_from(&json!({"sessionId": "A"})).is_empty());
-}
-
-#[test]
 fn a_select_only_accepts_the_values_it_lists() {
     let option = mode_option();
     assert!(option_accepts(&option, "default"));
@@ -93,7 +52,7 @@ fn a_select_only_accepts_the_values_it_lists() {
 }
 
 #[test]
-fn set_config_option_translates_the_pinned_value_shape() {
+fn set_config_option_preserves_the_pinned_value_shape() {
     let mut connection = connection_with_config();
     let routed = set_config_option(
         &mut connection,
@@ -105,7 +64,7 @@ fn set_config_option_translates_the_pinned_value_shape() {
             assert_eq!(method, "session/set_config_option");
             assert_eq!(
                 params,
-                json!({"sessionId": "A", "configId": "mode", "value": "bypass"})
+                json!({"sessionId": "A", "configId": "mode", "type":"id", "value": "bypass"})
             );
         }
         _ => panic!("expected a forwarded request"),

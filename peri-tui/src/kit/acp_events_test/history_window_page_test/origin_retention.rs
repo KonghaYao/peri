@@ -155,7 +155,7 @@ fn tool_only_turn_origin_message_is_evictable_and_page_refetchable() {
             sub_items: vec![WindowSubItem {
                 position: 0,
                 update: serde_json::json!({
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "tool-pure",
                     "title": "Read",
                     "rawInput": { "file_path": "/tmp/x" },

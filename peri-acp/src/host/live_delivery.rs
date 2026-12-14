@@ -1,6 +1,6 @@
 //! History V2 实时投递：每连接、每会话一条有序 `session/update` 流（设计 §6.3、§9.5）。
 //!
-//! 连接在 V2 `session/load` 装配首屏前建立（或替换）本会话的流并暂停：首屏装配期间
+//! 连接在 V2 `session/resume` 装配首屏前建立（或替换）本会话的流并暂停：首屏装配期间
 //! 产生的 transcript 更新进入有界缓冲，**load 响应发送之后**才按序补发；之后进入
 //! 直发状态。每条 transcript 更新在顶层 `_meta["peri.delivery"]` 上携带
 //! `streamId` / `deliveryId` / `eventSeq`（十进制字符串），客户端据此检测缺口。
@@ -474,7 +474,7 @@ fn attach_delivery(payload: &mut Value, stream_id: &str, seq: u64) {
 
 /// 非 V2 路径接管会话时撤销实时绑定。
 ///
-/// 标准 `session/load`/`session/resume` 的连接不得继承上一条连接的投递身份：旧流关闭，
+/// 标准 `session/resume` 的连接不得继承上一条连接的投递身份：旧流关闭，
 /// 会话侧的 `Arc` 清空，后续事件保持 V1 wire 形状。
 pub(crate) async fn detach_session(sessions: &super::SharedSessions, session_id: &str) {
     let previous = {

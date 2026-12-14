@@ -327,13 +327,13 @@ impl AcpSwarmService {
         let _activity = self.activity.acquire(ActivityKind::Approval);
         match runtime
             .log
-            .claim_approval(request_id, input_id.clone())
+            .claim_approval(request_id, &decision, input_id.clone())
             .await
         {
             ApprovalClaim::Claimed { acp_request_id } => {
                 if let Err(error) = runtime
                     .child
-                    .respond_permission(&acp_request_id, decision)
+                    .respond_permission(&acp_request_id, &decision)
                     .await
                 {
                     // The reservation is released and the pending action stays

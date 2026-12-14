@@ -571,3 +571,14 @@ async fn an_invalid_settings_document_is_reported_without_its_values() {
     );
     assert!(!full_text(&outcome).contains(SETTINGS_PATH_ENV));
 }
+
+#[tokio::test]
+async fn short_deployment_key_fails_before_probes_and_is_redacted() {
+    let mut pairs = base_pairs();
+    set(&mut pairs, API_KEY_ENV, "too-short-key");
+    let outcome = run(&pairs, mini(true)).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.report.checks.len(), 1);
+    assert_eq!(outcome.report.checks[0].source, API_KEY_ENV);
+    assert!(!full_text(&outcome).contains("too-short-key"));
+}

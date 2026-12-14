@@ -11,7 +11,7 @@ fn store() -> Arc<dyn SwarmStore> {
 fn config() -> ActorServiceConfig {
     ActorServiceConfig {
         channel_capacity: 8,
-        ..ActorServiceConfig::default()
+        ..ActorServiceConfig::cluster_closed()
     }
 }
 

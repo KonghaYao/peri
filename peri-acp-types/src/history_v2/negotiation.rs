@@ -25,7 +25,7 @@ pub const HISTORY_DEFAULT_BODY_CHUNK_BYTES: u32 = 64 * 1024;
 /// 默认连接窗口数上限。
 pub const HISTORY_DEFAULT_MAX_WINDOWS: u32 = 8;
 
-/// 服务端在 `agentCapabilities._meta["peri.history"].limits` 中公布的预算。
+/// 服务端在 `capabilities._meta["peri.history"].limits` 中公布的预算。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HistoryLimits {
@@ -100,7 +100,7 @@ impl HistoryLimits {
     }
 }
 
-/// 客户端在 `initialize` 的 `clientCapabilities._meta["peri.history"]` 中声明。
+/// 客户端在 `initialize` 的 `capabilities._meta["peri.history"]` 中声明。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HistoryClientCapability {
@@ -120,7 +120,7 @@ impl HistoryClientCapability {
             .map(Some)
             .map_err(|_| {
                 HistoryContractError::invalid_request(
-                    "clientCapabilities._meta[\"peri.history\"] has an invalid shape",
+                    "capabilities._meta[\"peri.history\"] has an invalid shape",
                 )
             })
     }
@@ -147,7 +147,7 @@ impl HistoryClientCapability {
     }
 }
 
-/// 服务端在 `agentCapabilities._meta["peri.history"]` 中回显。
+/// 服务端在 `capabilities._meta["peri.history"]` 中回显。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HistoryServerCapability {
@@ -180,7 +180,7 @@ impl HistoryServerCapability {
         };
         let capability: Self = serde_json::from_value(value.clone()).map_err(|_| {
             HistoryContractError::invalid_request(
-                "agentCapabilities._meta[\"peri.history\"] has an invalid shape",
+                "capabilities._meta[\"peri.history\"] has an invalid shape",
             )
         })?;
         if capability.version != HISTORY_V2_VERSION

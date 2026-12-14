@@ -50,11 +50,20 @@ async fn test_initial_snapshot_reserves_generation_before_delivery() {
     let binding_client = client.clone();
     let binding = tokio::spawn(async move { binding_client.user_input_snapshot("s").await });
     let request_id = next_request(&server, "session/input/snapshot").await;
-    server.send_notification("peri/agent_event", json!({
-        "sessionId":"s", "event_json":serde_json::to_string(&AcpEvent::UserInputDelivered {
-            generation:"g".into(), input_id:"input".into(), content:MessageContent::text("synthetic input"),
-        }).expect("initial snapshot reserves generation before delivery: fixture data must serialize to JSON"),
-    })).await.expect("initial snapshot reserves generation before delivery: fixture must serialize to JSON");
+    server
+        .send_notification(
+            "peri/agent_event",
+            json!({
+                "sessionId": "s",
+                "event": AcpEvent::UserInputDelivered {
+                    generation: "g".into(),
+                    input_id: "input".into(),
+                    content: MessageContent::text("synthetic input"),
+                },
+            }),
+        )
+        .await
+        .expect("send delivery during initial snapshot");
     assert!(notifications.try_recv().is_err());
     let mut response = snapshot();
     response["activeRequestId"] = json!("run");

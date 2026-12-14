@@ -548,7 +548,7 @@ impl SqliteSessionDatabase {
 
     /// 已有绑定的权威复核：关系一致且执行目录仍可用。
     ///
-    /// 这是**一次准入的复核动作**：调用方（`session/load`、prompt 轮、`workflow/resume`
+    /// 这是**一次准入的复核动作**：调用方（`session/resume`、prompt 轮、`workflow/resume`
     /// 等）以此为本次准入判定的全部依据，一次准入只应调用一次。准入内的后续检查用
     /// `reassert_session_binding_impl`；两者现在等价，都不启动外部进程。
     pub(super) async fn validate_session_binding_impl(

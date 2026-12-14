@@ -48,17 +48,17 @@ async fn bridge_delivery_failure_claims_and_settles_registered_interaction() {
         std::time::Duration::from_secs(2),
         server_transport.send_request(
             "session/request_permission",
-            json!({"sessionId":"s1","toolCall":{"title":"Bash","rawInput":{}}}),
+            json!({"sessionId":"s1","subject": {"type":"tool_call", "toolCall":{"title":"Bash","rawInput":{}}}}),
         ),
     )
     .await
     .expect("bridge rejection must not leave reverse request hanging")
     .expect("bridge rejection must settle the reverse request");
-    let response: agent_client_protocol::schema::v1::RequestPermissionResponse =
+    let response: agent_client_protocol_schema::v2::RequestPermissionResponse =
         serde_json::from_value(response).expect("bridge delivery failure claims and settles registered interaction: fixture JSON must match the expected schema");
     assert!(matches!(
         response.outcome,
-        agent_client_protocol::schema::v1::RequestPermissionOutcome::Cancelled
+        agent_client_protocol_schema::v2::RequestPermissionOutcome::Cancelled
     ));
     shutdown.cancel();
 }

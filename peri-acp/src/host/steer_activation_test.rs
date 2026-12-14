@@ -99,7 +99,10 @@ async fn wait_for_done_reason(harness: &ActivationHarness, reason: &str) {
                 .notifications()
                 .iter()
                 .any(|(method, params)| {
-                    method == "peri/agent_event_done" && params["stopReason"] == reason
+                    method == "session/update"
+                        && params["update"]["sessionUpdate"] == "state_update"
+                        && params["update"]["state"] == "idle"
+                        && params["update"]["stopReason"] == reason
                 });
             if done {
                 return;
@@ -116,9 +119,13 @@ fn done_reasons(harness: &ActivationHarness) -> Vec<String> {
         .recorded
         .notifications()
         .into_iter()
-        .filter(|(method, _)| method == "peri/agent_event_done")
+        .filter(|(method, params)| {
+            method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle"
+        })
         .map(|(_, params)| {
-            params["stopReason"]
+            params["update"]["stopReason"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string()
@@ -560,7 +567,9 @@ async fn failed_attach_keeps_drop_fallback_and_allows_next_dispatch() {
             .recorded
             .notifications()
             .iter()
-            .any(|(method, _)| method == "peri/agent_event_done"),
+            .any(|(method, params)| method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle"),
         "attach 失败必须走 Ok(Value::Null)，不应触发 Err 的 error done"
     );
 

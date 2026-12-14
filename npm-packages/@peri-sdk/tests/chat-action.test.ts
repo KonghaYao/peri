@@ -224,9 +224,16 @@ test("answer 复用 parseInteractionAnswer 校验并保留公开答案", () => {
         payload: { interactionId: "int-2", answer: { kind: "elicitation", decision: { action: "decline" } } },
     });
 
+    // URL elicitation 确认导航时不携带表单 content。
+    const urlAnswer = { kind: "elicitation", decision: { action: "accept" } };
+    expect(parseChatUserAction({
+        type: "answer", requestId: "r-url",
+        payload: { interactionId: "int-url", answer: urlAnswer },
+    })).toMatchObject({ payload: { answer: urlAnswer } });
+
     for (const answer of [
         { kind: "permission", decision: "allow_always" },
-        { kind: "elicitation", decision: { action: "accept" } },
+        { kind: "elicitation", decision: { action: "accept", content: null } },
         { decision: { action: "decline" } },
     ]) {
         expect(() => parseChatUserAction({ type: "answer", requestId: "r", payload: { interactionId: "int-3", answer } }))

@@ -1,10 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import * as Y from "yjs";
-import { SessionDocs } from "../src/state/session-docs";
+import { ChatDocument } from "../src/view/chat-document";
+import { PeriInstance } from "../src/agent/peri-instance";
 import { COMPACTION_STATUS } from "../src/state/session-projection";
-import { MemoryKV } from "../src/kv/memory-kv";
-import { ManagedAgents } from "../src/managed/managed-agents";
-import { Sandbox } from "../src/sandbox/sandbox";
 import type { JsonRpcNotification } from "../src/transport/types";
 import type { Transport } from "../src/transport/types";
 
@@ -25,11 +23,33 @@ function update(
   };
 }
 
+function runningUpdate(requestId: string, kind = "queued", generation = "generation-1"): JsonRpcNotification {
+  return {
+    jsonrpc: "2.0", method: "session/update",
+    params: {
+      sessionId: "s1",
+      update: { sessionUpdate: "state_update", state: "running" },
+      _meta: { "peri.requestId": requestId, "peri.generation": generation, "peri.runKind": kind },
+    },
+  };
+}
+
+function idleUpdate(stopReason: string, requestId?: string): JsonRpcNotification {
+  return {
+    jsonrpc: "2.0", method: "session/update",
+    params: {
+      sessionId: "s1",
+      update: { sessionUpdate: "state_update", state: "idle", stopReason },
+      ...(requestId ? { _meta: { "peri.requestId": requestId } } : {}),
+    },
+  };
+}
+
 function textChunk(sessionId: string, kind: string, messageId: string, text: string, eventId?: string) {
   return update(sessionId, kind, { messageId, content: { type: "text", text } }, eventId);
 }
 
-function entries(docs: SessionDocs): Array<Y.Map<unknown>> {
+function entries(docs: ChatDocument): Array<Y.Map<unknown>> {
   const root = docs.chat.getMap<unknown>("root");
   const order = root.get("entryOrder") as Y.Array<string>;
   const byId = root.get("entries") as Y.Map<Y.Map<unknown>>;
@@ -54,17 +74,17 @@ const ASSISTANT_ONE = "00000000-0000-4000-8000-000000000002";
 const USER_TWO = "00000000-0000-4000-8000-000000000003";
 const ASSISTANT_TWO = "00000000-0000-4000-8000-000000000004";
 
-function legacyEvent(sessionId: string, type: string, value: Record<string, unknown>): JsonRpcNotification {
+function agentEvent(sessionId: string, type: string, value?: Record<string, unknown>): JsonRpcNotification {
   return {
     jsonrpc: "2.0",
     method: "peri/agent_event",
-    params: { sessionId, event_json: JSON.stringify({ type, value }) },
+    params: { sessionId, event: value ? { type, value } : { type } },
   };
 }
 
 describe("ACP to Yjs session documents", () => {
   test("streams user, thought, and answer chunks into ordered Yjs entries", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", "user-1", "Build it"));
     docs.accept(textChunk("s1", "agent_thought_chunk", "assistant-1", "First "));
     docs.accept(textChunk("s1", "agent_thought_chunk", "assistant-1", "inspect"));
@@ -82,9 +102,9 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("tool calls keep their identity and a terminal status cannot regress", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", "user-1", "Read README.md"));
-    docs.accept(update("s1", "tool_call", {
+    docs.accept(update("s1", "tool_call_update", {
       toolCallId: "call-1", title: "Read", status: "in_progress",
       rawInput: { path: "README.md" },
     }));
@@ -106,15 +126,15 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("a canonical rewind snapshot does not claim an unpaired tool call succeeded", () => {
-    const docs = new SessionDocs();
-    docs.accept(legacyEvent("s1", "rewind_completed", {
-      messages_json: JSON.stringify([
+    const docs = new ChatDocument();
+    docs.accept(agentEvent("s1", "rewind_completed", {
+      messages: [
         { role: "user", id: USER_ONE, content: "Run a tool" },
         {
           role: "assistant", id: ASSISTANT_ONE,
           content: [{ type: "tool_use", id: "call-without-result", name: "Read" }],
         },
-      ]),
+      ],
     }));
 
     const tools = docs.chat.getMap<unknown>("root").get("toolCalls") as Y.Map<Y.Map<unknown>>;
@@ -122,10 +142,10 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("a new user turn cancels the unfinished assistant and its tool", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "First request"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "Working"));
-    docs.accept(update("s1", "tool_call", {
+    docs.accept(update("s1", "tool_call_update", {
       toolCallId: "call-in-progress", title: "Read", status: "in_progress",
     }));
     docs.accept(textChunk("s1", "user_message_chunk", USER_TWO, "Second request"));
@@ -138,13 +158,11 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("a late chunk from a terminal turn does not create a phantom turn", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
+    docs.accept(runningUpdate("request-1"));
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Question"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "Answer"));
-    docs.accept({
-      jsonrpc: "2.0", method: "peri/agent_event_done",
-      params: { sessionId: "s1", stopReason: "end_turn", requestId: "request-1" },
-    });
+    docs.accept(idleUpdate("end_turn", "request-1"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_TWO, "Late old output"));
 
     expect(entries(docs)).toHaveLength(2);
@@ -154,21 +172,21 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("rewind keeps the live turn, its request identity, and pending interactions", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Before rewind"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "partial answer"));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     const liveTurn = info.get("activeTurnId");
     const liveStatus = info.get("activeTurnStatus");
     const liveRequest = info.get("activeRequestId");
-    docs.accept(legacyEvent("s1", "user_input_run_started", { request_id: "request-live" }));
+    docs.accept(runningUpdate("request-live"));
     expect(info.get("pendingRequestId")).toBe("request-live");
     const pending = new Y.Map<unknown>();
     pending.set("1", { id: 1, kind: "permission", sessionId: "s1", toolCallId: "call-1" });
     info.set("pendingInteractions", pending);
     info.set("activeTurnInteractionStatus", "awaiting_permission");
 
-    docs.accept(legacyEvent("s1", "rewind_completed", { messages_json: "[]" }));
+    docs.accept(agentEvent("s1", "rewind_completed", { messages: [] }));
 
     // 范围真的变了：窗口按保留消息刷新（这里为空），但执行状态与未决交互不能跟着清空。
     expect(entries(docs)).toHaveLength(0);
@@ -181,7 +199,7 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("replayed notifications with an explicit event id do not append text twice", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     const first = textChunk("s1", "user_message_chunk", "user-1", "Hello", "event-1");
     const second = textChunk("s1", "agent_message_chunk", "assistant-1", "World", "event-2");
     docs.accept(first);
@@ -196,11 +214,11 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("ACP replay chunks carrying the same messageId replace prior live text", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", "user-1", "Hello"));
     docs.accept(textChunk("s1", "agent_message_chunk", "assistant-1", "World"));
 
-    // session/load replays complete message content with the canonical messageId.
+    // session/resume replays complete message content with the canonical messageId.
     // When the replay capability is negotiated, ACP marks the chunk itself.
     docs.accept(update("s1", "user_message_chunk", {
       messageId: "user-1", content: { type: "text", text: "Hello" },
@@ -218,7 +236,7 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("multiple replay chunks of one user message preserve every text block", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "live draft"));
     docs.accept(update("s1", "user_message_chunk", {
       messageId: USER_ONE, content: { type: "text", text: "first " }, _meta: { periReplay: true },
@@ -230,7 +248,7 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("a later replayed user turn completes the prior historical assistant", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     const replay = (kind: string, messageId: string, text: string) => update("s1", kind, {
       messageId, content: { type: "text", text }, _meta: { periReplay: true },
     });
@@ -241,7 +259,7 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("different assistant messageIds in one turn remain separate entries", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Run tool, then answer"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "I will inspect."));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_TWO, "Inspection complete."));
@@ -253,7 +271,7 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("adjacent identical text blocks in one replayed assistant message both survive", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(update("s1", "user_message_chunk", {
       messageId: USER_ONE, content: { type: "text", text: "Echo" },
       _meta: { periReplay: true },
@@ -268,15 +286,39 @@ describe("ACP to Yjs session documents", () => {
     expect(textOf(entries(docs)[1]!, "text")).toBe("haha");
   });
 
+  test("child and replay state updates never change foreground request identity or completion", () => {
+    const docs = new ChatDocument();
+    const scopes = [
+      { _meta: { periReplay: true } },
+      { _meta: { peri: { sourceAgentId: "child" } } },
+      { updateMeta: { periReplay: true } },
+    ];
+    const scoped = (frame: JsonRpcNotification, scope: typeof scopes[number]) => {
+      const params = frame.params as { _meta?: object; update: object };
+      docs.accept({ ...frame, params: {
+        ...params, _meta: { ...params._meta, ...scope._meta },
+        update: { ...params.update, _meta: scope.updateMeta },
+      } });
+    };
+    docs.accept(runningUpdate("primary"));
+    for (const scope of scopes) scoped(runningUpdate("wrong"), scope);
+    docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Question"));
+    docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "Answer"));
+    const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
+    expect(info.get("activeRequestId")).toBe("primary");
+    for (const scope of scopes) scoped(idleUpdate("end_turn", "primary"), scope);
+    docs.accept(idleUpdate("end_turn"));
+    expect(info.get("activeTurnStatus")).toBe("running");
+    docs.accept(idleUpdate("end_turn", "primary"));
+    expect(info.get("activeTurnStatus")).toBe("completed");
+  });
+
   test("ACP turn completion finalizes the assistant entry without adding a message", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
+    docs.accept(runningUpdate("request-1"));
     docs.accept(textChunk("s1", "user_message_chunk", "user-1", "Question"));
     docs.accept(textChunk("s1", "agent_message_chunk", "assistant-1", "Answer"));
-    docs.accept({
-      jsonrpc: "2.0",
-      method: "peri/agent_event_done",
-      params: { sessionId: "s1", stopReason: "end_turn", requestId: "request-1" },
-    });
+    docs.accept(idleUpdate("end_turn", "request-1"));
 
     const visible = entries(docs);
     expect(visible).toHaveLength(2);
@@ -285,13 +327,11 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("max_tokens turn done keeps an incomplete terminal state", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
+    docs.accept(runningUpdate("request-1"));
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Long answer"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "Partial answer"));
-    docs.accept({
-      jsonrpc: "2.0", method: "peri/agent_event_done",
-      params: { sessionId: "s1", stopReason: "max_tokens", requestId: "request-1" },
-    });
+    docs.accept(idleUpdate("max_tokens", "request-1"));
 
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     expect(info.get("activeTurnStatus")).not.toBe("completed");
@@ -299,46 +339,33 @@ describe("ACP to Yjs session documents", () => {
     expect(textOf(entries(docs)[1]!, "text")).toBe("Partial answer");
   });
 
-  test("late done from an older input request cannot finish the next turn", () => {
-    const docs = new SessionDocs();
-    docs.accept(legacyEvent("s1", "user_input_run_started", {
-      generation: "generation-1", request_id: "old-request",
-    }));
+  test("a late idle update from an older input request cannot finish the next turn", () => {
+    const docs = new ChatDocument();
+    docs.accept(runningUpdate("old-request"));
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "First"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "First reply"));
-    docs.accept(legacyEvent("s1", "user_input_run_started", {
-      generation: "generation-1", request_id: "new-request",
-    }));
+    docs.accept(runningUpdate("new-request"));
     docs.accept(textChunk("s1", "user_message_chunk", USER_TWO, "Second"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_TWO, "Second reply"));
 
-    docs.accept({
-      jsonrpc: "2.0", method: "peri/agent_event_done",
-      params: { sessionId: "s1", stopReason: "end_turn", requestId: "old-request" },
-    });
+    docs.accept(idleUpdate("end_turn", "old-request"));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     expect(info.get("activeTurnStatus")).toBe("running");
     expect(entries(docs).at(-1)?.get("status")).toBe("streaming");
 
-    docs.accept({
-      jsonrpc: "2.0", method: "peri/agent_event_done",
-      params: { sessionId: "s1", stopReason: "end_turn", requestId: "new-request" },
-    });
+    docs.accept(idleUpdate("end_turn", "new-request"));
     expect(info.get("activeTurnStatus")).toBe("completed");
     expect(entries(docs).at(-1)?.get("status")).toBe("completed");
   });
 
-  test("a late identified done cannot finish a later turn without a run-started event", () => {
-    const docs = new SessionDocs();
+  test("a late identified done cannot finish a later turn without a tagged running update", () => {
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "First"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "First reply"));
     docs.accept(textChunk("s1", "user_message_chunk", USER_TWO, "Second"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_TWO, "Second reply"));
 
-    docs.accept({
-      jsonrpc: "2.0", method: "peri/agent_event_done",
-      params: { sessionId: "s1", stopReason: "end_turn", requestId: "old-request" },
-    });
+    docs.accept(idleUpdate("end_turn", "old-request"));
 
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     expect(info.get("activeTurnStatus")).toBe("running");
@@ -346,19 +373,19 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("cancel requested stops new deltas and done closes the same turn", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Stop"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "Before"));
-    expect(docs.requestCancel()).not.toBeNull();
+    expect(docs.applyFact({ kind: "turn-cancel", restore: false })).toBe(true);
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, " after"));
-    docs.accept({ jsonrpc: "2.0", method: "peri/agent_event_done", params: { sessionId: "s1", stopReason: "cancelled" } });
+    docs.accept(idleUpdate("cancelled"));
     expect(textOf(entries(docs)[1]!, "text")).toBe("Before");
     expect(entries(docs)[1]!.get("status")).toBe("cancelled");
   });
 
   test("separate Agent session document pairs do not share state", () => {
-    const first = new SessionDocs();
-    const second = new SessionDocs();
+    const first = new ChatDocument();
+    const second = new ChatDocument();
     first.accept(textChunk("s1", "user_message_chunk", "user-1", "Only first"));
     second.accept(textChunk("s2", "user_message_chunk", "user-2", "Only second"));
 
@@ -369,15 +396,15 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("subagent lifecycle is mirrored as safe task state", () => {
-    const docs = new SessionDocs();
-    docs.accept(legacyEvent("s1", "subagent_started", {
+    const docs = new ChatDocument();
+    docs.accept(agentEvent("s1", "subagent_started", {
       instance_id: "child-1", agent_name: "reviewer", is_background: true,
     }));
-    docs.accept(legacyEvent("s1", "subagent_stopped", {
+    docs.accept(agentEvent("s1", "subagent_stopped", {
       instance_id: "child-1", agent_name: "reviewer", is_error: true,
       result: "private tool output", subagent_failure: { diagnostic: "private path" },
     }));
-    docs.accept(legacyEvent("s1", "subagent_started", {
+    docs.accept(agentEvent("s1", "subagent_started", {
       instance_id: "child-1", agent_name: "reviewer", is_background: true,
     }));
 
@@ -390,7 +417,7 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("background task snapshot recovers a missed start and update", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept({
       jsonrpc: "2.0", method: "peri/unstable_event",
       params: {
@@ -421,7 +448,7 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("rewind replaces streamed chat with exactly the retained canonical messages", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Keep question"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "Keep answer"));
     docs.accept(textChunk("s1", "user_message_chunk", USER_TWO, "Remove question"));
@@ -435,8 +462,8 @@ describe("ACP to Yjs session documents", () => {
       { role: "user", id: USER_ONE, content: "Keep question" },
       { role: "assistant", id: ASSISTANT_ONE, content: "Keep answer" },
     ];
-    docs.accept(legacyEvent("s1", "rewind_completed", {
-      summary: "Rewound two messages", messages_json: JSON.stringify(retained),
+    docs.accept(agentEvent("s1", "rewind_completed", {
+      summary: "Rewound two messages", messages: retained,
     }));
 
     const visible = entries(docs);
@@ -452,24 +479,24 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("rewind keeps root collection handles for Yjs observers", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     const root = docs.chat.getMap<unknown>("root");
     const order = root.get("entryOrder");
     const entriesMap = root.get("entries");
     const toolsMap = root.get("toolCalls");
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Before"));
-    docs.accept(legacyEvent("s1", "rewind_completed", { messages_json: "[]" }));
+    docs.accept(agentEvent("s1", "rewind_completed", { messages: [] }));
     expect(root.get("entryOrder")).toBe(order);
     expect(root.get("entries")).toBe(entriesMap);
     expect(root.get("toolCalls")).toBe(toolsMap);
   });
 
   test("compact keeps the loaded window, live turn, and pending interactions", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Old question"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "Old answer"));
-    docs.accept(update("s1", "tool_call", { toolCallId: "call-live", title: "Read", status: "in_progress" }));
-    docs.accept(legacyEvent("s1", "user_input_run_started", { request_id: "request-live" }));
+    docs.accept(update("s1", "tool_call_update", { toolCallId: "call-live", title: "Read", status: "in_progress" }));
+    docs.accept(runningUpdate("request-live"));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     const liveTurn = info.get("activeTurnId");
     const liveStatus = info.get("activeTurnStatus");
@@ -483,8 +510,8 @@ describe("ACP to Yjs session documents", () => {
       { role: "user", id: USER_TWO, content: "Current question" },
       { role: "assistant", id: ASSISTANT_TWO, content: [{ type: "text", text: "Current answer" }] },
     ];
-    docs.accept(legacyEvent("s1", "compact_completed", {
-      summary: "Compacted context", messages_json: JSON.stringify(committed),
+    docs.accept(agentEvent("s1", "compact_completed", {
+      summary: "Compacted context", messages: committed,
       trigger: "auto", strategy: "full", affected_count: 2,
       estimated_tokens_saved: 100, files: [], skills: [],
     }));
@@ -508,13 +535,13 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("compact failure only updates the failure display", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Keep me"));
-    docs.accept(update("s1", "tool_call", { toolCallId: "call-live", title: "Read", status: "in_progress" }));
-    docs.accept(legacyEvent("s1", "compact_started", {}));
+    docs.accept(update("s1", "tool_call_update", { toolCallId: "call-live", title: "Read", status: "in_progress" }));
+    docs.accept(agentEvent("s1", "compact_started"));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     expect(info.get("compactionStatus")).toBe("running");
-    docs.accept(legacyEvent("s1", "agent_execution_failed", { message: "provider detail" }));
+    docs.accept(agentEvent("s1", "agent_execution_failed", { message: "provider detail" }));
 
     // 失败只反映在执行状态上：消息区与工具状态不被清空。
     expect(entries(docs)).toHaveLength(2);
@@ -528,17 +555,17 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("a manual compact failure converges the compact display (A12)", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Keep me"));
-    docs.accept(update("s1", "tool_call", { toolCallId: "call-live", title: "Read", status: "in_progress" }));
-    docs.accept(legacyEvent("s1", "compact_started", {}));
+    docs.accept(update("s1", "tool_call_update", { toolCallId: "call-live", title: "Read", status: "in_progress" }));
+    docs.accept(agentEvent("s1", "compact_started"));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     expect(info.get("compactionStatus")).toBe("running");
 
     // 手动 Compact 的真实失败载体：pipeline EarlyReturn → CommandFeedback(Error, UiOnly)
     // → AcpEvent::CommandFeedback（peri-acp/src/event/{mod.rs,mapper.rs}），
     // 经 peri/agent_event 以 `{type, value:{level, message, channel}}` 抵达。
-    docs.accept(legacyEvent("s1", "command_feedback", {
+    docs.accept(agentEvent("s1", "command_feedback", {
       level: "error", message: "compact produced no effect", channel: "uiOnly",
     }));
 
@@ -554,14 +581,14 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("a cancelled manual compact converges the compact display (A12)", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Keep me"));
-    docs.accept(legacyEvent("s1", "compact_started", {}));
+    docs.accept(agentEvent("s1", "compact_started"));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
 
     // 取消不是执行失败：服务端发 Warning「compact cancelled」（compact_pipeline.rs 的
     // PipelineOutcome::Cancelled 分支），SDK 侧同样必须离开 running。
-    docs.accept(legacyEvent("s1", "command_feedback", {
+    docs.accept(agentEvent("s1", "command_feedback", {
       level: "warning", message: "compact cancelled", channel: "uiOnly",
     }));
 
@@ -575,17 +602,17 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("feedback from another command never rewrites the compact display (A12)", () => {
-    const docs = new SessionDocs();
-    docs.accept(legacyEvent("s1", "compact_started", {}));
-    docs.accept(legacyEvent("s1", "compact_completed", {
+    const docs = new ChatDocument();
+    docs.accept(agentEvent("s1", "compact_started"));
+    docs.accept(agentEvent("s1", "compact_completed", {
       trigger: "manual", strategy: "full", affected_count: 2, estimated_tokens_saved: 100,
-      messages_json: JSON.stringify([]),
+      messages: [],
     }));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     const compaction = info.get("compaction");
 
     // 没有进行中的 Compact 时，命令反馈与本展示无关（feedback 不带命令名）。
-    docs.accept(legacyEvent("s1", "command_feedback", {
+    docs.accept(agentEvent("s1", "command_feedback", {
       level: "error", message: "/clear failed", channel: "uiOnly",
     }));
 
@@ -594,16 +621,16 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("after a compact the live turn keeps streaming into the same entry (REQ-C02)", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", USER_ONE, "Question"));
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, "partial answer"));
     const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
     const liveTurn = info.get("activeTurnId");
     const liveEntry = info.get("activeAssistantEntryId");
 
-    docs.accept(legacyEvent("s1", "compact_completed", {
+    docs.accept(agentEvent("s1", "compact_completed", {
       trigger: "auto", strategy: "full", affected_count: 2, estimated_tokens_saved: 10,
-      messages_json: JSON.stringify([{ role: "user", id: USER_TWO, content: "compacted transcript" }]),
+      messages: [{ role: "user", id: USER_TWO, content: "compacted transcript" }],
     }));
     // Compact 之后的流式增量仍落在同一个 turn / 同一条 assistant 条目。
     docs.accept(textChunk("s1", "agent_message_chunk", ASSISTANT_ONE, " continued"));
@@ -615,14 +642,19 @@ describe("ACP to Yjs session documents", () => {
   });
 
   test("unknown and malformed notifications leave both documents unchanged", () => {
-    const docs = new SessionDocs();
+    const docs = new ChatDocument();
     docs.accept(textChunk("s1", "user_message_chunk", "user-1", "Retain me"));
     const chatBefore = docs.chat.getMap("root").toJSON();
     const sessionBefore = docs.session.getMap("root").toJSON();
 
     docs.accept(update("s1", "future_update", { arbitrary: "value" }));
     docs.accept({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: null } });
-    docs.accept({ jsonrpc: "2.0", method: "peri/agent_event", params: { sessionId: "s1", event_json: "{" } });
+    docs.accept({ jsonrpc: "2.0", method: "peri/agent_event", params: { sessionId: "s1", event: "{" } });
+    docs.accept(agentEvent("s1", "compact_completed", { messages: "[]" }));
+    docs.accept(agentEvent("s1", "rewind_completed", { messages: "[]" }));
+    docs.accept(agentEvent("s1", "rewind_completed", {
+      messages: [{ role: "user", id: "would-replace", content: "bad" }, { role: "assistant" }],
+    }));
 
     expect(docs.chat.getMap("root").toJSON()).toEqual(chatBefore);
     expect(docs.session.getMap("root").toJSON()).toEqual(sessionBefore);
@@ -636,24 +668,25 @@ class ReplayTransport implements Transport {
 
   async request<T>(method: string, params?: unknown): Promise<T> {
     this.calls.push({ method, params });
-    if (method === "initialize") return { protocolVersion: 1 } as T;
+    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as T;
     if (method === "session/new") return { sessionId: "s1" } as T;
     if (method === "session/input/enqueue") {
       const inputId = (params as { inputId: string }).inputId;
-      this.emit(legacyEvent("s1", "user_input_delivered", { input_id: inputId, generation: "generation-1" }));
+      this.emit(agentEvent("s1", "user_input_delivered", { input_id: inputId, generation: "generation-1" }));
       return { results: [{ inputId, state: "delivered" }] } as T;
     }
-    if (method === "session/load") {
-      // ACP sends replay notifications before its session/load response.
+    if (method === "session/resume") {
+      // ACP sends replay notifications before its session/resume response.
+      const periLoadGeneration = (params as { loadGeneration: string }).loadGeneration;
       this.emit(update("s1", "user_message_chunk", {
         messageId: "user-1", content: { type: "text", text: "Saved prompt" },
-        _meta: { periReplay: true },
+        _meta: { periReplay: true, periLoadGeneration, periEntryId: "s1:user-1" },
       }));
       this.emit(update("s1", "agent_message_chunk", {
         messageId: "assistant-1", content: { type: "text", text: "Saved answer" },
-        _meta: { periReplay: true },
+        _meta: { periReplay: true, periLoadGeneration, periEntryId: "s1:assistant-1" },
       }));
-      if (this.failLoad) throw new Error("session/load failed");
+      if (this.failLoad) throw new Error("session/resume failed");
       return {} as T;
     }
     if (method === "session/input/snapshot") return { generation: "generation-1" } as T;
@@ -677,34 +710,27 @@ class ReplayTransport implements Transport {
   async close(): Promise<void> {}
 }
 
-const replayStorage = {
-  getSessions: async () => [],
-  getSession: async (id: string) => ({ id, cwd: "/tmp/workspace", title: null, messageCount: 0, createdAt: "now", updatedAt: "now" }),
-};
+function replayInstance(transport: ReplayTransport) {
+  const instance = new PeriInstance({
+    resolveSessionPath: async () => "/tmp/workspace",
+    acquireHost: async () => ({ transport, close: async () => ({ confirmed: true }) }),
+  });
+  const docs = new ChatDocument();
+  instance.attach((fact) => docs.applyFact(fact));
+  return { instance, docs };
+}
 
-test("Session projects load replay and later live ACP events without a stream consumer", async () => {
+test("Session projects resume replay and later live ACP events without a stream consumer", async () => {
   const transport = new ReplayTransport();
-  const sandbox = new Sandbox({
-    id: "workspace-1",
-    storage: replayStorage,
-    transportFactory: () => transport,
-  });
-  const agent = new ManagedAgents({ kv: new MemoryKV() }).createAgent({
-    path: "/tmp/workspace",
-    id: "agent-1",
-    sandbox,
-  });
-  const docs = agent.docs;
-  await agent.session.start("s1");
+  const { instance, docs } = replayInstance(transport);
+  await instance.bindExisting("s1");
 
-  expect(agent.docs).toBe(docs);
-  expect(agent.session.docs).toBe(docs);
   expect(entries(docs).map((entry) => entry.get("role"))).toEqual(["user", "assistant"]);
   expect(textOf(entries(docs)[0]!, "text")).toBe("Saved prompt");
   expect(textOf(entries(docs)[1]!, "text")).toBe("Saved answer");
   expect(entries(docs)[1]!.get("status")).toBe("completed");
   const info = docs.session.getMap<unknown>("root").get("session") as Y.Map<unknown>;
-  expect(info.get("activeTurnStatus")).toBe("completed");
+  expect(info.get("activeTurnId")).toBeFalsy();
 
   transport.emit(textChunk("s1", "user_message_chunk", "user-2", "Follow up"));
   transport.emit(textChunk("s1", "agent_message_chunk", "assistant-2", "New answer"));
@@ -714,45 +740,32 @@ test("Session projects load replay and later live ACP events without a stream co
   expect(entries(docs)).toHaveLength(4);
 
   const initialize = transport.calls.find((call) => call.method === "initialize")?.params as {
-    clientCapabilities?: { _meta?: Record<string, unknown> };
+    capabilities?: { _meta?: Record<string, unknown> };
   };
-  expect(initialize.clientCapabilities?._meta?.["peri.replay"]).toBe(true);
-  await agent.close();
-  expect(textOf(entries(agent.docs)[3]!, "text")).toBe("New answer");
-  expect(entries(agent.docs)[3]!.get("status")).toBe("cancelled");
+  expect(initialize.capabilities?._meta?.["peri.replay"]).toBe(true);
+  await instance.close();
+  expect(textOf(entries(docs)[3]!, "text")).toBe("New answer");
+  expect(entries(docs)[3]!.get("status")).toBe("cancelled");
   expect(info.get("activeTurnStatus")).toBe("cancelled");
 });
 
-test("failed session/load discards replay from the rejected attempt", async () => {
+test("failed session/resume discards replay from the rejected attempt", async () => {
   const transport = new ReplayTransport();
   transport.failLoad = true;
-  const agent = new ManagedAgents({ kv: new MemoryKV() }).createAgent({
-    path: "/tmp/workspace",
-    id: "failed-agent",
-    sandbox: new Sandbox({
-      id: "failed-workspace", storage: replayStorage, transportFactory: () => transport,
-    }),
-  });
-  const attemptedDocs = agent.docs;
-
-  await expect(agent.session.start("s1")).rejects.toThrow("session/load failed");
-  expect(agent.docs).not.toBe(attemptedDocs);
-  expect(entries(agent.docs)).toHaveLength(0);
-  await agent.session.cleanupStartup();
+  const { instance, docs } = replayInstance(transport);
+  await expect(instance.bindExisting("s1")).rejects.toThrow("session/resume failed");
+  expect(entries(docs)).toHaveLength(0);
+  await instance.close();
 });
 
 test("real mailbox delivery creates the user entry before assistant output", async () => {
   const transport = new ReplayTransport();
-  const agent = new ManagedAgents({ kv: new MemoryKV() }).createAgent({
-    path: "/tmp/workspace",
-    id: "delivered-agent",
-    sandbox: new Sandbox({ id: "delivered-workspace", transportFactory: () => transport }),
-  });
-  await agent.session.start(null);
-  await agent.session.send("Implement the feature");
+  const { instance, docs } = replayInstance(transport);
+  await instance.bindNew({ path: "/tmp/workspace" });
+  await instance.send("input-1", "Implement the feature");
   transport.emit(textChunk("s1", "agent_message_chunk", "assistant-1", "Done"));
-  expect(entries(agent.docs).map((entry) => entry.get("role"))).toEqual(["user", "assistant"]);
-  expect(textOf(entries(agent.docs)[0]!, "text")).toBe("Implement the feature");
-  expect(textOf(entries(agent.docs)[1]!, "text")).toBe("Done");
-  await agent.close();
+  expect(entries(docs).map((entry) => entry.get("role"))).toEqual(["user", "assistant"]);
+  expect(textOf(entries(docs)[0]!, "text")).toBe("Implement the feature");
+  expect(textOf(entries(docs)[1]!, "text")).toBe("Done");
+  await instance.close();
 });

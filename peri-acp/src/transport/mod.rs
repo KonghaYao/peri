@@ -9,9 +9,7 @@
 //!
 //! The [`RequestTransport`] trait is the minimal send-only slice used by the
 //! interaction broker ([`AcpTransportBroker`](crate::broker)); it is
-//! implemented blanket for all [`AcpTransport`]s and directly for the ACP SDK
-//! `ConnectionTo` handle (stdio production path), so broker assembly is
-//! transport-agnostic.
+//! implemented for all [`AcpTransport`]s.
 
 pub mod mpsc;
 pub mod request_router;

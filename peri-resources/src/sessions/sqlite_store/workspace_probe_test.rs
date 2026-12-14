@@ -188,7 +188,7 @@ async fn test_worktree_history_access_child() {
     }
 }
 
-/// 子进程模式：已有会话恢复执行前的绑定复核（`session/load` 的准入步骤）。
+/// 子进程模式：已有会话恢复执行前的绑定复核（`session/resume` 的准入步骤）。
 #[tokio::test]
 async fn test_worktree_bound_session_validation_child() {
     let Ok(database) = std::env::var(VALIDATE_DATABASE) else {
@@ -484,7 +484,7 @@ async fn test_worktree_repository_registration_keeps_git_calls_bounded() {
 /// [回归测试] 已有会话的恢复准入不启动任何外部探测。
 ///
 /// 文件对象身份与 Git 布局不再参与准入：复核只读 SQL 关系并检查 cwd 可用，
-/// 不会为 `session/load` 叠加 Git 发现成本。
+/// 不会为 `session/resume` 叠加 Git 发现成本。
 #[cfg(unix)]
 #[tokio::test]
 async fn test_worktree_bound_session_validation_never_probes_git() {

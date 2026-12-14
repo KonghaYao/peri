@@ -11,10 +11,13 @@ use super::Serialize;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum AcpEvent {
+    /// Client-side projection of v2 running state. Never a wire event.
+    #[serde(skip)]
     ExecutionStarted {
         generation: String,
         request_id: String,
     },
+    #[serde(skip)]
     UserInputRunStarted {
         generation: String,
         request_id: String,
@@ -27,11 +30,10 @@ pub enum AcpEvent {
         generation: String,
         content: peri_acp_types::messages::MessageContent,
     },
-    /// State snapshot (complete message history) — messages serialized as JSON strings.
-    /// TUI deserializes via `serde_json::from_str::<Vec<BaseMessage>>`.
+    /// Complete message history as structured message objects.
     StateSnapshot {
-        /// JSON-serialized `Vec<BaseMessage>`
-        messages_json: String,
+        /// Message array
+        messages: Vec<serde_json::Value>,
     },
     /// 单次 ReAct 迭代提交信号（v2 路径专用）
     ///
@@ -42,8 +44,8 @@ pub enum AcpEvent {
     /// 与 `StateSnapshot` 区别：`StateSnapshot` 用于完整快照（如 compact 后），
     /// `TurnCommitted` 用于每个 ReAct 迭代边界的高频提交（含工具路径与回答路径）。
     TurnCommitted {
-        /// JSON-serialized `Vec<BaseMessage>` (当前 transcript 的可见消息全量快照)
-        messages_json: String,
+        /// Message array (当前 transcript 的可见消息全量快照)
+        messages: Vec<serde_json::Value>,
         /// 当前 ReAct 步数
         steps: usize,
     },
@@ -110,10 +112,9 @@ pub enum AcpEvent {
     /// Context compaction completed（状态重建信号 + TUI 展示信息）
     CompactCompleted {
         summary: String,
-        /// JSON-serialized `Vec<BaseMessage>` (the new message list after compact)
-        messages_json: String,
-        /// 压缩触发方式: "auto" | "manual"（旧事件缺省视为 "auto"）
-        #[serde(default = "default_compact_trigger")]
+        /// Message array (the new message list after compact)
+        messages: Vec<serde_json::Value>,
+        /// 压缩触发方式为 "auto" 或 "manual"。
         trigger: String,
         /// 实际采用的压缩策略。
         strategy: String,
@@ -129,8 +130,8 @@ pub enum AcpEvent {
     /// Rewind completed
     RewindCompleted {
         summary: String,
-        /// JSON-serialized `Vec<BaseMessage>` (messages after rewind)
-        messages_json: String,
+        /// Message array (messages after rewind)
+        messages: Vec<serde_json::Value>,
     },
     /// Background agent task completed
     BackgroundTaskCompleted {
@@ -210,7 +211,22 @@ pub enum AcpEvent {
     },
 }
 
-/// CompactCompleted.trigger 缺省值：旧事件（无 trigger 字段）按 "auto" 处理。
-pub(super) fn default_compact_trigger() -> String {
-    "auto".to_string()
+impl AcpEvent {
+    /// The extension carries one structured event. Encode the same envelope
+    /// for the event pump, OAuth notifications and command-driven updates.
+    pub(crate) fn into_notification(
+        self,
+        session_id: &str,
+    ) -> serde_json::Result<serde_json::Value> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Notification<'a> {
+            session_id: &'a str,
+            event: AcpEvent,
+        }
+        serde_json::to_value(Notification {
+            session_id,
+            event: self,
+        })
+    }
 }

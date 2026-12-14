@@ -99,7 +99,7 @@ async fn interactive_new_session_carries_instructions_and_headless_does_not() {
     );
 }
 
-/// `session/load` 恢复服务端已冻结的旧值，客户端不补注入。
+/// `session/resume` 恢复服务端已冻结的旧值，客户端不补注入。
 #[tokio::test]
 #[serial_test::serial]
 async fn session_load_does_not_carry_instructions() {
@@ -109,18 +109,18 @@ async fn session_load_does_not_carry_instructions() {
     let loader = client.clone();
     let load = tokio::spawn(async move { loader.load_session("existing", "/tmp", None).await });
     let (id, method, params) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     assert!(
         params
             .get("_meta")
             .and_then(|meta| meta.get(INSTRUCTIONS_KEY))
             .is_none(),
-        "session/load 不得补注入 peri.instructions：{params}"
+        "session/resume 不得补注入 peri.instructions：{params}"
     );
     server
         .send_response(id, Ok(serde_json::json!({})))
         .await
-        .expect("session/load response must be delivered");
+        .expect("session/resume response must be delivered");
     assert_eq!(
         load.await
             .expect("load session task must not panic")

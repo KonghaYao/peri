@@ -241,16 +241,31 @@ jobs:
                   PERI_SANDBOX_TEST_BIN: ${{ github.workspace }}/target/debug/peri-sandbox
               run: mise run test:sandbox-sdk
 
+            # The native PGX CLI exercises Unix sockets and checks its data home.
+            # Keep this separate from the PostgreSQL 18 contract suite below.
+            - name: Test native Mini with PGX (PGBoxDB)
+              if: runner.os == 'Linux'
+              shell: bash
+              run: |
+                  python3 scripts/test-mini.py
+                  pgboxdb=$(bash deploy/peri-swarm-mini/install-pgboxdb.sh)
+                  if [[ ! -x target/debug/peri-swarm || ! -x target/debug/peri-sandbox ]]; then
+                    cargo build --locked -p peri-swarm --bin peri-swarm -p peri-sandbox --bin peri-sandbox
+                  fi
+                  export PATH="$(dirname "$pgboxdb"):$PWD/target/debug:$PATH"
+                  python3 scripts/verification/swarm_mini.py --cron
+
             - name: Run PostgreSQL session and Swarm state contracts
               if: runner.os == 'Linux'
               shell: bash
               run: |
-                  db=$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine)
+                  db=$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18-alpine)
                   trap 'docker stop "$db" >/dev/null' EXIT
                   for _ in {1..60}; do
-                    docker exec "$db" pg_isready -q -U postgres && break
+                    docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres && break
                     sleep 1
                   done
+                  docker exec "$db" psql -U postgres -h 127.0.0.1 -Atqc 'SHOW server_version_num' | grep -Ex '18[0-9]{4}'
                   address=$(docker port "$db" 5432/tcp)
                   export PERI_TEST_POSTGRES_URL="postgresql://postgres@${address}/postgres"
                   cargo test --locked -p peri-resources --lib -- --ignored sessions::remote:: --test-threads=2

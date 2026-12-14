@@ -62,7 +62,9 @@
 | 职责 | 入口 | 行为 |
 | --- | --- | --- |
 | PeriInstance | `src/agent/peri-instance.ts` | 一次激活的 Session/运行后端/交互/队列/历史/载荷控制；剥离 Yjs，只输出事实 |
-| Session | `src/agent/session.ts`、`src/agent/session-close.ts` | 纯 ACP 客户端：`session/new|load`、input 队列命令、`session/cancel`、有界 `session/close`、历史分页 |
+| ACP v2 握手 | `src/agent/acp-handshake.ts` | 检查协议版本与 `capabilities._meta["peri.extensions"]` 回显，失败时停止启动 |
+| Session | `src/agent/session.ts`、`src/agent/session-close.ts` | `session/new` 与 `session/resume`、输入队列命令、`session/cancel`、有界 `session/close` |
+| 历史 | `src/state/history-browser.ts`、`src/state/history-merge.ts` | 绑定恢复回放的快照与游标，校验 `_peri/history/read` 响应，幂等合并消息与工具 |
 | 交互 | `src/agent/{interaction-broker,ask-user-question}.ts`、`src/contracts/interaction.ts` | 权限/elicitation/AskUserQuestion 的 ACP 反向请求与回答；turn 结束用安全默认收敛 |
 | MCP over ACP | `src/agent/acp-mcp-bridge.ts`、`src/contracts/acp.ts` | `acp` 声明走反向 `mcp/message`；直接实例单次借用，跨激活必须用工厂；owned 实例由激活关闭 |
 | 载荷 | `src/state/tool-payloads.ts`、`src/chat/payload-access.ts`、`src/payload/reader.ts` | 内容寻址引用、inline/单项/会话预算、`readPayload` 字节与 JSON 校验；错误码 `unauthorized`/`unavailable`/`too_large`/`integrity_error`/`aborted`/`transport_error` |
@@ -76,13 +78,14 @@
 | View 共享 | `src/view/view-registry.ts` | `ChatViewRegistry`：按 Chat id 复用同一个 `ChatView`；提供 attach/get/dispose/disposeAll；从主入口与 `/portable` 导出，不从 `/view` 导出 |
 | 同步连接 | `src/view/chat-sync.ts`、`src/view/channel.ts` | `ChatYjsChannel` 只做逻辑帧；HELLO/SNAPSHOT/UPDATE/ACK、交付信用、有界背压与终止 |
 | 副本 | `src/view/chat-replica.ts` | 浏览器只读：HELLO resume、gap repair、generation/schema 校验、`read()`/`subscribe()` |
-| 文档模型 | `src/view/chat-document.ts`、`src/state/{doc-model,protocol,session-projection,task-projection,interaction-projection,turn-machine}.ts` | ACP 通知 → Entry/Block/Tool/Turn/Task/Plan/Interaction；历史幂等合并、终态收敛、closed 展示事实 |
+| 文档模型 | `src/view/chat-document.ts`、`src/state/{doc-model,protocol,chat-projection,session-projection,task-projection,interaction-projection,turn-machine}.ts` | ACP 通知 → Entry/Block/Tool/Turn/Task/Plan/Interaction；历史幂等合并、终态收敛、closed 展示事实 |
 | 只读视图 | `src/view/session-view.ts`、`src/view/read-cache.ts` | `readSessionView` 纯读取完整 `SessionView`；不再导出按身份选择器，未知块/孤立工具引用显式诊断；无 `getSnapshot`/`subscribe` 门面 |
 | 同步协议 | `src/sync/{wire,peer,delivery,session-doc-sync,session-doc-replica}.ts` | 二进制帧、协议版本、状态向量、离线补齐与慢客户端上界 |
 
 ## 验证入口
 
 - `bun run typecheck` 检查 SDK、demo 和类型测试。SDK 自身构建无需准备其他沙箱 npm 包。
+- `bun scripts/check-acp-v2.ts /path/to/peri` 用本地模拟模型与真实宿主验证配置、输入投递、跨进程恢复、继续对话、历史翻页和运行中取消。脚本只在临时 SQLite 库里标记已归档的首轮消息，结束后删除临时目录。
 - 仓库根运行 `mise run test:sandbox-sdk`。[本地沙箱验收](../verification/peri-sandbox-native-v1.md) 记录如何指定 Rust 二进制，单独复跑 SDK 与真实进程的联测。
 - `bun test tests test`：单元/行为测试；`test/` 覆盖执行准入、Session 关闭/启动与 SessionOwnership。
 - `bun run test`：先 `bun run build`（唯一 TS 构建）再全量测试。

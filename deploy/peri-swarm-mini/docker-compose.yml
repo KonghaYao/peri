@@ -1,15 +1,13 @@
 # peri-swarm-mini：单机部署（两个容器）。
 #
 # peri-swarm-mini 容器同时承载：
-#   * peri-swarm 网关（进程内调度会话，PostgreSQL 作为会话库 + 状态库）
-#   * 外部 pgx 提供的外置 PostgreSQL 18：pgx 二进制不带 PG，首次启动下载
-#     PostgreSQL 与 pg_search，缓存落在数据卷的 $HOME/.theseus
+#   * peri-swarm 网关（进程内调度会话，会话库与状态库相互独立）
+#   * 镜像内预装的 PGBoxDB，仅监听网关容器的 127.0.0.1:5432
 #
 # peri-sandbox 容器承载 hosted（openai_hosted）会话的沙箱执行服务：
 # Rust `peri-sandbox serve` + Peri + SRT/bwrap，通过 Compose 内网 + 内部 Bearer 访问。
 #
-# 只发布 8080；5432（PostgreSQL）和 8081（沙箱）只监听容器内
-# 网络，不对外暴露。
+# 仅在宿主机回环地址发布网关端口，沙箱的 8081 仅供 Compose 内网访问。
 name: peri-swarm-mini
 
 services:
@@ -21,6 +19,7 @@ services:
     # PERI_SWARM_API_KEY 与可选的端口/沙箱设置从本目录 .env 注入。
     env_file: .env
     environment:
+      PERI_SWARM_API_KEY: ${PERI_SWARM_API_KEY:?set PERI_SWARM_API_KEY in .env}
       # 容器内必须绑 0.0.0.0 才能被宿主机端口映射访问；Bearer 仍是唯一鉴权。
       PERI_SWARM_BIND: 0.0.0.0:8080
       PERI_SWARM_BIND_ALLOW_NON_LOOPBACK: "1"
@@ -30,12 +29,12 @@ services:
       PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in .env}
     ports:
       # 只发布到宿主机 loopback；TLS 和对外入口交给更外层。
-      - "${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}:8080"
+      - target: 8080
+        published: "${PERI_SWARM_PORT:-8080}"
+        host_ip: 127.0.0.1
     volumes:
-      # PostgreSQL 数据、pgx 的密码/状态 sidecar、$HOME/.theseus 里的 PG 与
-      # pg_search 下载缓存、machine-id、工作区都在这个卷里；
-      # 删卷等于清空整个 mini 实例。pgx 0.3.0 为 PG 18，旧 PG 17.12 数据卷
-      # 不兼容，升级需重建卷或先做 dump/restore。
+      # 持久化 PGBoxDB 的数据与配置、machine-id 和工作区。旧卷需另做
+      # 逻辑导出，再还原到新卷，不能直接挂载到这个版本。
       - peri-swarm-mini-data:/var/lib/peri-swarm-mini
     secrets:
       # entrypoint 复制到 $HOME/.peri/settings.json；源文件不要提交。
@@ -46,14 +45,9 @@ services:
       # 环境创建走沙箱服务；服务未就绪时 hosted 会话会 503。
       peri-sandbox:
         condition: service_healthy
-    healthcheck:
-      # 只有网关就绪后才算健康；PostgreSQL 由 entrypoint 先行等待。
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 120s
-    # entrypoint 先排空网关，再停止 PostgreSQL；给两步留出上限。
+    # 继承镜像健康检查。PGBoxDB 双库初始化、check-config --mini --probe
+    # 通过后才算就绪；后续继续检查 /healthz。
+    # entrypoint 先排空网关，再停止 PGBoxDB；给两步留出上限。
     stop_grace_period: 100s
     restart: unless-stopped
 

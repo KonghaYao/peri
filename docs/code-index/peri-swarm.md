@@ -10,6 +10,8 @@
 [Swarm 托管宿主](../design/60-swarm-host.md)、[Mini 与 Cluster 的调度边界](../design/65-swarm-session-scheduling.md)、[托管会话与事件](../design/61-swarm-managed-api.md)、
 [环境与 MCP](../design/63-swarm-environments.md)、[注册表与自动化](../design/62-swarm-registry.md)。
 
+[本机启动与恢复](../reference/swarm-mini.md)由 `mise-tasks/mini`、`scripts/mini.py`、`scripts/mini_pg.py` 管理。真实服务验证见 `scripts/verification/swarm_mini.py`。
+
 ## 导出入口与实现定位
 
 | 导出入口 | 实现文件 |
@@ -74,7 +76,7 @@ Mini 且不探测 Engine。无 `telemetry` 构建由
 | 会话、事件、items、turns、subagents、metrics、environments handlers | [`peri-swarm/src/http/handlers.rs`](../../peri-swarm/src/http/handlers.rs) |
 | SSE 编码（`create_response`、`event_response`、`event_stream`、heartbeat/gap） | [`peri-swarm/src/http/sse.rs`](../../peri-swarm/src/http/sse.rs) |
 | 请求解析入口（create/update body、`resolve_logical_id`、`resolve_create_agent`） | [`peri-swarm/src/http/request.rs`](../../peri-swarm/src/http/request.rs) |
-| `POST /events` 与官方事件信封（message / cancel / approval result） | [`peri-swarm/src/http/request/events.rs`](../../peri-swarm/src/http/request/events.rs) |
+| `POST /events` 与官方事件信封（message / cancel / approval result / elicitation result） | [`peri-swarm/src/http/request/events.rs`](../../peri-swarm/src/http/request/events.rs) |
 | MCP 工具声明规范化、transport、`require_approval`、`allowed_tools`、`defer_loading` | [`peri-swarm/src/http/request/mcp.rs`](../../peri-swarm/src/http/request/mcp.rs) |
 | 列表窗口、游标、`Idempotency-Key`、`Last-Event-ID` | [`peri-swarm/src/http/request/pages.rs`](../../peri-swarm/src/http/request/pages.rs) |
 | `metadata` / `prompt_cache_options` 解析 | [`peri-swarm/src/http/request/metadata.rs`](../../peri-swarm/src/http/request/metadata.rs) |
@@ -127,8 +129,11 @@ Automation 的定时触发与投递租约由 `scheduler/` 独立负责。
 
 ## 执行运行时（actor）
 
+- `bootstrap/modes.rs` 显式选择 `actor/runtime/capabilities.rs` 中的部署策略。启动和重附着共用 `actor/runtime/host_open.rs`。Cron 活动查询参与 `actor/service/retirement.rs` 的 Mini 空闲退役检查。
+- `actor/runtime/incoming.rs` 接收宿主请求，`domain/elicitation.rs` 约束 AskUserQuestion 表单与回复。标准 `session/update` 的 running / idle 由 `actor/projection.rs` 匹配根会话、执行身份和回合。
+
 `actor` 装配 `peri-acp` 运行时（`actor/runtime/` 打开进程内 ACP 宿主并做
-`session/load` 重附着）；`projection` 是纯 JSON 映射，`reader` 负责追加持久化与广播。
+`session/resume` 重附着）；`projection` 是纯 JSON 映射，`reader` 负责追加持久化与广播。
 这两组 crate 还有多处直接消费（示例），不是只有 `actor` 导入：
 
 - `http/request/mcp.rs` 复用 `peri-acp-types` 的 `mcp_tool_policy::ToolAllowlist::parse` 做

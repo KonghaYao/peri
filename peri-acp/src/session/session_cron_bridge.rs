@@ -4,6 +4,7 @@
 //! at the session publication boundary, dropped (task aborted) when the
 //! session closes. Survives turn end and session/cancel.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use peri_acp_types::cron::CronContinuationRequest;
@@ -14,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 pub struct SessionCronBridge {
     handle: tokio::task::JoinHandle<()>,
     shutdown: CancellationToken,
+    activity: Arc<()>,
+    dispatched: Arc<AtomicU64>,
 }
 
 impl SessionCronBridge {
@@ -28,12 +31,22 @@ impl SessionCronBridge {
     ) -> Self {
         let shutdown = CancellationToken::new();
         let shutdown_clone = shutdown.clone();
+        let activity = Arc::new(());
+        let owner = Arc::downgrade(&activity);
+        let dispatched = Arc::new(AtomicU64::new(0));
+        let sequence = Arc::clone(&dispatched);
         let handle = peri_agent::session::cron_events::forward_cron_triggers(
             pool,
             shutdown_clone,
             move |trigger| {
+                // Take ownership before the MCP outbox can be acknowledged.
+                let Some(activity) = owner.upgrade() else {
+                    return false;
+                };
+                sequence.fetch_add(1, Ordering::Release);
                 continuation_tx
                     .send(CronContinuationRequest {
+                        activity,
                         session_id: session_id.clone(),
                         inbox: inbox.clone(),
                         trigger,
@@ -41,7 +54,19 @@ impl SessionCronBridge {
                     .is_ok()
             },
         );
-        Self { handle, shutdown }
+        Self {
+            handle,
+            shutdown,
+            activity,
+            dispatched,
+        }
+    }
+
+    /// A change across two resource reads catches a firing that was queued
+    /// and finished while the host was checking whether it could retire.
+    pub(crate) fn idle_epoch(&self) -> Option<u64> {
+        let epoch = self.dispatched.load(Ordering::Acquire);
+        (Arc::strong_count(&self.activity) == 1).then_some(epoch)
     }
 
     /// Graceful stop: cancel token then abort as a backstop.

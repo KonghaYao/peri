@@ -4,70 +4,106 @@ use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::IncomingMessage;
 use serde_json::json;
 
-/// Issue 2026-08-05 返工链路测试：pump 解析 `peri/agent_event_done` 的
-/// requestId → `AgentDone.request_id`（服务器回带 → TUI stale 配对）。
 #[tokio::test]
-async fn test_pump_parses_agent_event_done_request_id() {
-    let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
-    let (client, notification_tx, mut notification_rx) = AcpTuiClient::new(client_transport);
+async fn pump_accepts_only_structured_agent_events() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, tx, mut rx) = AcpTuiClient::new(transport);
     client.lifecycle.force_stable("s1", false);
-    client.spawn_pump(notification_tx);
+    client.spawn_pump(tx);
+    let event = json!({"type": "coordinator_mode", "value": {"active": true}});
+    for params in [
+        json!({"event": event}),
+        json!({"sessionId": "s1"}),
+        json!({"sessionId": "s1", "event": event.to_string()}),
+        json!({"sessionId": "s1", "event": ["coordinator_mode", {"active": true}]}),
+        json!({"sessionId": "s1", "event": event}),
+        json!({"sessionId": "s1", "event": {"type": "coordinator_mode", "value": {"active": false}}}),
+    ] {
+        server
+            .send_notification("peri/agent_event", params)
+            .await
+            .expect("send event fixture");
+    }
+    for expected in [true, false] {
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("receive structured event"),
+            Some(AcpNotification::AgentEvent {
+                session_id,
+                event: AcpEvent::CoordinatorMode { active },
+            }) if session_id == "s1" && active == expected
+        ));
+    }
+    client.close();
+}
 
-    server_transport
+#[tokio::test]
+async fn pump_matches_idle_terminal_with_request_metadata() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, tx, mut rx) = AcpTuiClient::new(transport);
+    client.lifecycle.force_stable("s1", false);
+    client.spawn_pump(tx);
+
+    server
         .send_notification(
-            "peri/agent_event_done",
+            "session/update",
             json!({
                 "sessionId": "s1",
-                "stopReason": "cancelled",
-                "requestId": "rid-1",
+                "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled"},
+                "_meta": {"peri.requestId": "rid-1"},
             }),
         )
         .await
-        .expect("pump parses agent event done request id: fixture task and request must complete successfully");
+        .expect("send idle state update");
 
-    match notification_rx.recv().await.expect("pump parses agent event done request id: fixture task and request must complete successfully") {
-        AcpNotification::AgentDone {
-            session_id,
-            stop_reason,
-            request_id,
-        } => {
-            assert_eq!(session_id, "s1");
-            assert_eq!(stop_reason, "cancelled");
-            assert_eq!(request_id.as_deref(), Some("rid-1"));
-        }
-        other => panic!("expected AgentDone, got {other:?}"),
-    }
+    assert!(matches!(
+        rx.recv().await,
+        Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: Some(request_id) })
+            if session_id == "s1" && stop_reason == "cancelled" && request_id == "rid-1"
+    ));
+    client.close();
 }
 
-/// 兼容性：requestId 缺失时 AgentDone.request_id 应为 None（continuation /
-/// Immediate 命令 / stdio 等路径）。
 #[tokio::test]
-async fn test_pump_agent_event_done_without_request_id() {
-    let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
-    let (client, notification_tx, mut notification_rx) = AcpTuiClient::new(client_transport);
+async fn pump_ignores_nonterminal_snapshots_and_accepts_idle_without_request_id() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, tx, mut rx) = AcpTuiClient::new(transport);
     client.lifecycle.force_stable("s1", false);
-    client.spawn_pump(notification_tx);
-
-    server_transport
+    client.spawn_pump(tx);
+    for update in [
+        json!({"sessionUpdate":"state_update", "state":"running"}),
+        json!({"sessionUpdate":"state_update", "state":"requires_action"}),
+        json!({"sessionUpdate":"state_update", "state":"idle"}),
+        json!({"sessionUpdate":"state_update", "state":"idle", "stopReason":null}),
+        json!({"sessionUpdate":"state_update", "state":"idle", "stopReason":false}),
+    ] {
+        server
+            .send_notification("session/update", json!({"sessionId":"s1", "update":update}))
+            .await
+            .expect("send state snapshot");
+        assert!(matches!(
+            rx.recv().await,
+            Some(AcpNotification::SessionUpdate { params, .. }) if params["update"] == update
+        ));
+    }
+    server
         .send_notification(
-            "peri/agent_event_done",
-            json!({ "sessionId": "s1", "stopReason": "end_turn" }),
+            "session/update",
+            json!({
+                "sessionId":"s1",
+                "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"},
+            }),
         )
         .await
-        .expect("pump agent event done without request id: fixture task and request must complete successfully");
+        .expect("send completed turn");
 
-    match notification_rx.recv().await.expect("pump agent event done without request id: fixture task and request must complete successfully") {
-        AcpNotification::AgentDone {
-            session_id,
-            stop_reason,
-            request_id,
-        } => {
-            assert_eq!(session_id, "s1");
-            assert_eq!(stop_reason, "end_turn");
-            assert_eq!(request_id, None);
-        }
-        other => panic!("expected AgentDone, got {other:?}"),
-    }
+    assert!(matches!(
+        rx.recv().await,
+        Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: None })
+            if session_id == "s1" && stop_reason == "end_turn"
+    ));
+    client.close();
 }
 
 // ── M3 回归：已删除会话的延迟通知必须被过滤 ──────────────────────────────
@@ -83,18 +119,24 @@ async fn test_pump_drops_events_from_deleted_session_when_current_none() {
     // 删除会话（模拟：current 置 None + 黑名单插入）
     client.lifecycle.mark_deleted("deleted-sess");
 
-    // 已删除会话的残流通知（agent_event / unstable_event / agent_done）
+    // 已删除会话的残流通知（agent_event 和会话终态）
     server_transport
         .send_notification(
             "peri/agent_event",
-            json!({ "sessionId": "deleted-sess", "event_json": serde_json::to_string(&AcpEvent::StateSnapshot { messages_json: "[]".to_string() }).expect("pump drops events from deleted session when current none: fixture data must serialize to JSON") }),
+            json!({
+                "sessionId": "deleted-sess",
+                "event": AcpEvent::StateSnapshot { messages: Vec::new() },
+            }),
         )
         .await
-        .expect("pump drops events from deleted session when current none: fixture must serialize to JSON");
+        .expect("send state snapshot from deleted session");
     server_transport
         .send_notification(
-            "peri/agent_event_done",
-            json!({ "sessionId": "deleted-sess", "stopReason": "cancelled" }),
+            "session/update",
+            json!({
+                "sessionId": "deleted-sess",
+                "update": {"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"},
+            }),
         )
         .await
         .expect("pump drops events from deleted session when current none: fixture task and request must complete successfully");
@@ -184,8 +226,11 @@ async fn test_delete_session_clears_current_and_blacklists() {
     // 已删除会话的残流被过滤
     server_transport
         .send_notification(
-            "peri/agent_event_done",
-            json!({ "sessionId": "sess-1", "stopReason": "cancelled" }),
+            "session/update",
+            json!({
+                "sessionId": "sess-1",
+                "update": {"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"},
+            }),
         )
         .await
         .expect("delete session clears current and blacklists: fixture task and request must complete successfully");
@@ -213,7 +258,7 @@ async fn test_prompt_with_response_preserves_stop_reason() {
         else {
             panic!("应收到 prompt 请求");
         };
-        assert_eq!(method, "session/prompt");
+        assert_eq!(method, "_peri/turn");
         server_transport
             .send_response(id, Ok(json!({"stopReason": "max_tokens"})))
             .await
@@ -228,7 +273,7 @@ async fn test_prompt_with_response_preserves_stop_reason() {
         .expect("prompt with response preserves stop reason: fixture task and request must complete successfully");
     assert_eq!(
         response.stop_reason,
-        agent_client_protocol::schema::v1::StopReason::MaxTokens
+        agent_client_protocol_schema::v2::StopReason::MaxTokens
     );
     server.await.expect("prompt with response preserves stop reason: fixture task and request must complete successfully");
     client.close();
@@ -247,7 +292,7 @@ async fn test_prompt_with_response_rejects_missing_stop_reason_and_releases_leas
             else {
                 panic!("应收到 prompt 请求");
             };
-            assert_eq!(method, "session/prompt");
+            assert_eq!(method, "_peri/turn");
             server_transport
                 .send_response(id, Ok(response))
                 .await
@@ -259,21 +304,17 @@ async fn test_prompt_with_response_rejects_missing_stop_reason_and_releases_leas
         .prompt_with_response(&content, None)
         .await
         .expect_err("prompt with response rejects missing stop reason and releases lease: the invalid fixture must be rejected");
-    assert!(
-        error
-            .to_string()
-            .contains("invalid session/prompt response")
-    );
+    assert!(error.to_string().contains("invalid _peri/turn response"));
     let response = client.prompt_with_response(&content, None).await.expect("prompt with response rejects missing stop reason and releases lease: fixture task and request must complete successfully");
     assert_eq!(
         response.stop_reason,
-        agent_client_protocol::schema::v1::StopReason::EndTurn
+        agent_client_protocol_schema::v2::StopReason::EndTurn
     );
     server.await.expect("prompt with response rejects missing stop reason and releases lease: fixture task and request must complete successfully");
     client.close();
 }
 
-/// [上传式附件回归] 图片块必须原样进入 `session/prompt` 的 `message.content`。
+/// [上传式附件回归] 图片块必须原样进入 `_peri/turn` 的 `message.content`。
 ///
 /// TUI 的剪贴板图片不再落盘、不再经 `@image <path>` 文本，全部依赖这条 wire
 /// 形态上行；任何把 content 降级为字符串（或丢弃 block）的改动都会在此失败。
@@ -299,7 +340,7 @@ async fn test_prompt_carries_image_blocks_on_the_wire() {
         else {
             panic!("应收到 prompt 请求");
         };
-        assert_eq!(method, "session/prompt");
+        assert_eq!(method, "_peri/turn");
         let wire = params
             .pointer("/message/content")
             .expect("message.content 必须存在于 wire 参数");

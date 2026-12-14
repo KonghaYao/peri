@@ -2,7 +2,7 @@ import type { JsonRpcNotification, Transport } from "../src/transport/types";
 
 let generation = 0;
 
-/** 最小 ACP transport：满足 Session 启动所需的 initialize/session/new|load/snapshot/close。 */
+/** 最小 ACP transport：满足 Session 启动所需的 initialize/session/new|resume/snapshot/close。 */
 export class TestTransport implements Transport {
     readonly generationId: string;
     readonly requests: Array<{ method: string; params?: unknown }> = [];
@@ -20,11 +20,11 @@ export class TestTransport implements Transport {
 
     async request<T>(method: string, params?: unknown): Promise<T> {
         this.requests.push({ method, params });
-        if (method === "initialize") return { protocolVersion: 1 } as T;
+        if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as T;
         if (method === "session/new") {
             return { sessionId: this.newSessionId } as T;
         }
-        if (method === "session/load") {
+        if (method === "session/resume") {
             return {
                 sessionId: (params as { sessionId: string }).sessionId,
             } as T;

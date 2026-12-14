@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol_schema::v2::{
     CloseSessionResponse, DeleteSessionResponse, ForkSessionResponse, ListSessionsResponse,
     NewSessionResponse, SessionId,
 };
@@ -46,10 +46,38 @@ pub(super) use session_lifecycle_dispatch::workflow_face_closed;
 
 pub(super) use session_lifecycle_dispatch::attach_session_workflow;
 
-pub(crate) use session_lifecycle_dispatch::handle_initialize;
+pub(crate) fn handle_initialize(params: &Value, cfg: &AcpServerConfig) -> Result<Value, AcpError> {
+    dispatch::validate_initialize(params)?;
+    let peri_caps = super::session_caps::effective_peri_caps(cfg, params)?;
 
-pub(crate) use session_lifecycle_dispatch::initialize_client_meta;
-pub(crate) use session_lifecycle_dispatch::initialize_peri_caps;
+    // 暂存 caps，session/new 时 consume
+    cfg.session_manager.set_pending_caps(peri_caps.clone());
+
+    let apps = session_apps_capability::apps_capability(cfg);
+    let mut resp = dispatch::build_initialize_response(&peri_caps, apps.as_ref());
+    if params["capabilities"]["_meta"]["peri.extensions"] == true {
+        resp["capabilities"]["_meta"]["peri.extensions"] = Value::Bool(true);
+    }
+    Ok(resp)
+}
+
+/// `initialize` 请求声明的 peri caps（唯一解析点）。
+///
+/// 两处消费同一份事实：会话级暂存（`set_pending_caps`，供会话能力投影）与
+/// 连接级协商值（`ConnectionContext`，供按当前连接分流的判定）。
+pub(crate) fn initialize_peri_caps(params: &Value) -> PeriCaps {
+    PeriCaps::from_client_meta(&initialize_client_meta(params))
+}
+
+/// `initialize` 的 `capabilities._meta`；缺失或非对象时为空 map。
+pub(crate) fn initialize_client_meta(params: &Value) -> serde_json::Map<String, Value> {
+    params
+        .get("capabilities")
+        .and_then(|c| c.get("_meta"))
+        .and_then(|m| m.as_object())
+        .cloned()
+        .unwrap_or_default()
+}
 
 pub(super) use session_lifecycle_dispatch::enabled_meta_sections;
 

@@ -22,7 +22,9 @@ pub mod vault_mount;
 
 pub use deployment::{install_deployment, ActorDeployment, StaticDeployment};
 pub use reader::ItemLog;
-pub use runtime::{AcpChild, CancelTarget, ChildConfig, ChildShutdown};
+pub use runtime::{
+    AcpChild, CancelTarget, ChildConfig, ChildShutdown, DeploymentCapabilityProfile,
+};
 pub use service::{AcpSwarmService, ActorServiceConfig};
 #[cfg(feature = "rivet")]
 pub use swarm::{SwarmActor, ACTOR_NAME};

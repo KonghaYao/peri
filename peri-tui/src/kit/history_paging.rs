@@ -2,7 +2,7 @@
 //!
 //! ACP 侧的契约（见 `peri-acp/src/host/history_page.rs` 模块文档）：
 //!
-//! - 入口仍是 `session/load`：带 `cursor` + `limit` = 历史页，响应形状
+//! - 入口仍是 `_peri/history/read`：带 `cursor` + `limit` = 历史页，响应形状
 //!   `{sessionId, snapshotToken, nextCursor, items[{entryId, position, oversize,
 //!   subItems[{position, update}]}]}`；初始 load 的响应同样带 `nextCursor` /
 //!   `snapshotToken`（仅协商过 `peri.historyPagination` 的连接才有）。

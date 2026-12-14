@@ -1,4 +1,4 @@
-//! Connection and per-session state for the ACP v2 stdio preview.
+//! Connection and per-session state for the ACP v2 stdio protocol.
 //!
 //! One connection holds a slot per attached session. Each slot owns the
 //! foreground state machine, its turn epoch, the blocking-request count that
@@ -10,11 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::host::history_page::{self, SessionLoadMode};
 use crate::transport::types::{AcpError, RequestId};
 
 use super::capabilities::ClientCapabilities;
-use super::errors;
 use super::prompts::Prompts;
 use super::replay::Deferred;
 
@@ -22,14 +20,6 @@ use super::replay::Deferred;
 /// hold exists to avoid losing a handful of metadata updates, not to buffer a
 /// stream: past the bound the adapter drops and keeps serving.
 pub(super) const MAX_HELD_UPDATES: usize = 256;
-
-#[derive(Default)]
-pub(super) enum Version {
-    #[default]
-    Unset,
-    One,
-    Two,
-}
 
 /// Aggregate foreground activity of one session (pinned `StateUpdate`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -106,7 +96,7 @@ pub(super) struct Slot {
     /// The session's configuration options as last reported by the host, in
     /// their v2 shape. `session/set_config_option` validates against this list so
     /// an unknown id or an out-of-range value is refused instead of being
-    /// silently accepted by the v1 handler.
+    /// silently accepted.
     pub config: Vec<Value>,
     held: Vec<Value>,
 }
@@ -172,23 +162,16 @@ impl Slot {
         self.replays.get_mut(&owner)
     }
 
-    /// Take the suppressed state snapshot and keep its stop reason only when it
-    /// describes the foreground state about to be published.
-    pub(super) fn take_suppressed_stop_reason(&mut self, foreground: Foreground) -> Option<String> {
-        let state = self.pending_state.take()?;
-        let published = state.get("state").and_then(Value::as_str);
-        let matches = match foreground {
-            Foreground::Idle => published == Some("idle"),
-            Foreground::Running => published == Some("running"),
-            Foreground::RequiresAction => published == Some("requires_action"),
+    /// Replay coalesces snapshots. Keep the whole matching envelope so the
+    /// caller can still pair its run identity and inspect any execution error.
+    pub(super) fn take_suppressed_state(&mut self) -> Option<Value> {
+        let params = self.pending_state.take()?;
+        let expected = match self.foreground {
+            Foreground::Idle => "idle",
+            Foreground::Running => "running",
+            Foreground::RequiresAction => "requires_action",
         };
-        if !matches {
-            return None;
-        }
-        state
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+        (params["update"]["state"] == expected).then_some(params)
     }
 
     /// Foreground work started. Returns whether `running` must be published.
@@ -279,7 +262,7 @@ impl Slot {
 
 /// Outcome of routing one inbound v2 request.
 pub(super) enum Routed {
-    /// Forward to the shared host under an internal (or v1) method name.
+    /// Forward to the shared host under its own method name or an internal request.
     ///
     /// `id` is the request id the host must answer with: the client's own id for
     /// passthrough methods, a fresh internal id where the adapter keeps the
@@ -312,70 +295,31 @@ pub(super) enum Reply {
     Input(String),
     Withdraw(String),
     Cancel,
-    /// `session/set_config_option`: the reply's `configOptions` need the v2
-    /// identity field.
-    ConfigOptions,
-    /// A `session/resume` reply parked until the host answers the configuration
-    /// fetch; the client request is answered once its option list is known.
-    ConfigFetch {
-        client: RequestId,
-        session: String,
-        /// The already-projected reply that is waiting for `configOptions`.
-        result: Result<Value, AcpError>,
-        /// Live updates taken from the slot when the setup reply was ready; they
-        /// are written after the client's reply, per the replay contract.
-        deferred: Vec<Value>,
-    },
-    /// `session/list`: the preview-only internal query; the client's reply is
+    /// A successful option change refreshes this slot's option cache.
+    ConfigOptions(String),
+    /// `session/list`: the private internal query; the client's reply is
     /// written once the host has paged storage.
     SessionList {
         client: RequestId,
     },
-    /// A v1 setup whose success binds the connection's single session.
-    V1Setup {
-        /// `Some` for `session/load|resume`, `None` for `session/new|fork`.
-        session: Option<String>,
-    },
-    /// A v1 close, which releases that binding when it succeeds.
-    V1Close(String),
-}
-
-/// The v1 one-session gate's answer to an inbound setup request.
-pub(super) enum V1Admission {
-    /// Not a setup request: forward untouched.
-    Pass,
-    /// Forward; the reply binds or releases the connection's session.
-    Tracked(Reply),
-    /// Refused before the host sees it, with the host's own error shape.
-    Refused(AcpError),
 }
 
 #[derive(Default)]
 pub(super) struct Connection {
-    pub version: Version,
     /// A non-initialize request has arrived. Repeating `initialize` is only
     /// allowed before this point.
-    pub initialized: bool,
-    /// What the client declared in `initialize`.
-    pub client: ClientCapabilities,
+    pub started: bool,
+    /// Set only after the host confirms a successful v2 handshake.
+    pub client: Option<ClientCapabilities>,
     pub replies: HashMap<RequestId, Reply>,
     pub slots: HashMap<String, Slot>,
     /// Source of [`Slot::incarnation`]. Monotonic per connection.
     next_incarnation: u64,
-    /// The v1 session this connection currently holds.
-    ///
-    /// The preview wrapper reports `allows_concurrent_sessions` before the
-    /// version is negotiated, so the shared host skips its historical
-    /// one-session gate for every connection through it. A v1 client gets that
-    /// gate here instead.
-    v1_current: Option<String>,
-    /// A v1 setup is in flight and may bind the connection.
-    v1_setup: bool,
 }
 
 impl Connection {
-    pub(super) fn is_two(&self) -> bool {
-        matches!(self.version, Version::Two)
+    pub(super) fn extensions(&self) -> bool {
+        self.client.is_some_and(|client| client.extensions)
     }
 
     /// Insert a slot if absent; a new slot gets a fresh connection-wide identity.
@@ -415,71 +359,6 @@ impl Connection {
             .max_by_key(|(owner, _)| *owner)
     }
 
-    /// Reproduce the host's one-session-per-connection rule for a v1 client.
-    ///
-    /// Mirrors `host::connection_context`: a setup is refused while another one
-    /// is in flight; a connection that holds a session may only re-attach that
-    /// same session; close releases it. v2 connections never reach this.
-    ///
-    /// A read-only `session/load` (a page cursor or a `history` window) is not a
-    /// setup: the host classifies `session/load` before it reserves or binds
-    /// anything, answers those from storage, and never attaches a session. Such
-    /// a request therefore passes untouched — otherwise a v1 connection bound to
-    /// A could not page B's history, and a successful page would bind the
-    /// connection to B. Capability truth stays with the host, which re-runs the
-    /// same classifier with the connection's real declarations. A request the
-    /// classifier cannot treat as read-only history keeps the setup admission:
-    /// an unbound connection sees the host's own error shape, while a connection
-    /// bound to another session (or with a setup in flight) is refused here
-    /// first.
-    pub(super) fn admit_v1_setup(&mut self, method: &str, params: &Value) -> V1Admission {
-        if method == "session/load" && read_only_history(params) {
-            return V1Admission::Pass;
-        }
-        let restore = match method {
-            "session/new" | "session/fork" => None,
-            "session/load" | "session/resume" => Some(
-                params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            ),
-            _ => return V1Admission::Pass,
-        };
-        if self.v1_setup {
-            return V1Admission::Refused(errors::session_setup_in_progress());
-        }
-        if self.v1_current.is_some() {
-            let reuse = restore
-                .as_ref()
-                .is_some_and(|requested| requested.as_deref() == self.v1_current.as_deref());
-            return if reuse {
-                V1Admission::Pass
-            } else {
-                V1Admission::Refused(errors::session_switch_required())
-            };
-        }
-        self.v1_setup = true;
-        V1Admission::Tracked(Reply::V1Setup {
-            session: restore.flatten(),
-        })
-    }
-
-    pub(super) fn commit_v1_setup(&mut self, session_id: &str) {
-        self.v1_setup = false;
-        self.v1_current = Some(session_id.to_owned());
-    }
-
-    pub(super) fn fail_v1_setup(&mut self) {
-        self.v1_setup = false;
-    }
-
-    pub(super) fn release_v1_session(&mut self, session_id: &str) {
-        if self.v1_current.as_deref() == Some(session_id) {
-            self.v1_current = None;
-        }
-    }
-
     /// The slot of a session this connection may still address.
     pub(super) fn slot(&self, session_id: &str) -> Option<&Slot> {
         self.slots
@@ -511,18 +390,6 @@ impl Connection {
             .flat_map(|slot| slot.prompts.acknowledge(input_id))
             .collect()
     }
-}
-
-/// Whether a `session/load` request is a read-only history read.
-///
-/// Runs the host's only classifier with both capabilities assumed: the wrapper
-/// decides "is this a setup at all", not whether this connection may page. The
-/// host re-classifies with the negotiated capabilities and owns that answer.
-fn read_only_history(params: &Value) -> bool {
-    matches!(
-        history_page::classify(params, true, true),
-        Ok(SessionLoadMode::HistoryPage(_) | SessionLoadMode::HistoryWindow { .. })
-    )
 }
 
 #[cfg(test)]

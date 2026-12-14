@@ -278,7 +278,7 @@ pub async fn run_kit_fullscreen(
     //     提供无会话时的默认权限显示；当前会话权限经 ACP 读取和修改。
     let _ = atoms::PERMISSION_MODE_HANDLE.set(app.services.permission_mode.clone());
 
-    // 2e. 首次启动未配置 Provider，或显式 --setup / PERI_ACP_SETUP：
+    // 2e. 首次启动未配置 Provider，或显式 --setup：
     //     SetupWizard 独占一个 fullscreen 生命周期。wizard 即使是引导界面也
     //     支持 Esc/q 退出（避免首次启动锁死）。
     //
@@ -419,6 +419,34 @@ pub async fn run_kit_fullscreen(
         }
     }
 
+    // Snapshot refresh and session restore can both issue RPCs. Negotiate before
+    // starting either task so neither can race the mandatory ACP handshake.
+    if let Some((client, _)) = acp_client.as_ref() {
+        let specs: Vec<peri_acp_types::command::command_route::UiCommandSpec> =
+            crate::kit::ui_command::ui_command_specs()
+                .iter()
+                .map(
+                    |spec| peri_acp_types::command::command_route::UiCommandSpec {
+                        name: spec.name.into(),
+                        aliases: spec.aliases.iter().map(|alias| (*alias).into()).collect(),
+                        description: spec.description.into(),
+                        args: None,
+                    },
+                )
+                .collect();
+        if let Err(error) = client.register_ui_commands(&specs).await {
+            shutdown.cancel();
+            client.close();
+            teardown_app(&mut app).await;
+            return Err(anyhow::anyhow!("ACP v2 initialize failed: {error}"));
+        } else if let Err(message) = client.require_history_v2_startup() {
+            shutdown.cancel();
+            client.close();
+            teardown_app(&mut app).await;
+            return Err(anyhow::anyhow!(message));
+        }
+    }
+
     // Start snapshots only after setup has either completed and attached ACP,
     // or was skipped for an already configured process. A client-less snapshot
     // would permanently retain offline session/model state.
@@ -532,36 +560,6 @@ pub async fn run_kit_fullscreen(
         }
         // 4dz. ACP client handle — for panels to send raw requests
         let _ = atoms::ACP_CLIENT_HANDLE.set(std::sync::Arc::new(client.clone()));
-        let specs: Vec<peri_acp_types::command::command_route::UiCommandSpec> =
-            crate::kit::ui_command::ui_command_specs()
-                .iter()
-                .map(
-                    |spec| peri_acp_types::command::command_route::UiCommandSpec {
-                        name: spec.name.into(),
-                        aliases: spec.aliases.iter().map(|alias| (*alias).into()).collect(),
-                        description: spec.description.into(),
-                        args: None,
-                    },
-                )
-                .collect();
-        if let Err(error) = client.register_ui_commands(&specs).await {
-            if crate::kit::atoms::HISTORY_V2.get() {
-                // beta 开启时 initialize 失败不能继续：后续 session/new|load 会落到标准
-                // 全量回放，UI 看起来正常但协议已与用户选择不符。启动期显式失败。
-                shutdown.cancel();
-                client.close();
-                teardown_app(&mut app).await;
-                return Err(anyhow::anyhow!(
-                    "History V2 initialize failed: {error}. 服务端未启用/不支持 History V2；关闭 beta 后重试"
-                ));
-            }
-            tracing::warn!(error = %error, "kit: ui command capability negotiation failed");
-        } else if let Err(message) = client.require_history_v2_startup() {
-            shutdown.cancel();
-            client.close();
-            teardown_app(&mut app).await;
-            return Err(anyhow::anyhow!(message));
-        }
         let _steer_handle = crate::kit::steer_consumer::spawn_steer_consumer(
             client.clone(),
             steer_rx,
@@ -618,11 +616,6 @@ pub async fn run_kit_fullscreen(
         if opts.resume_session.is_none() && !opts.continue_session {
             let client = client.clone();
             tokio::spawn(async move {
-                // 5a. 上送 ui 域命令明细（设计 §88，Phase 3 caps 通道）：必须在
-                //     new_session 之前完成 caps 协商（initialize 为进程级一次性），
-                //     host 将明细注册为 ui:* 条目 → 投影回推刷新补全缓存。
-                //     上送失败仅 warn——host 回退 all_enabled 兜底明细（11 条
-                //     旧表），不阻断会话创建（R2 双写窗口防御）。
                 match client.ensure_session(&cwd_for_init, None).await {
                     Ok(session_id) => {
                         tracing::info!(%session_id, "kit: initial session created");

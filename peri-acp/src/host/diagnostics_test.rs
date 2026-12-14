@@ -57,7 +57,10 @@ async fn error_response_logs_context_without_payload_and_preserves_wire_error() 
         let (client, server) = mpsc::mpsc_transport_pair();
         let request = tokio::spawn(async move {
             client
-                .send_request("session/load", json!({"sessionId": "session-42"}))
+                .send_request(
+                    "session/resume",
+                    json!({"replayFrom":{"type":"start"},"sessionId": "session-42"}),
+                )
                 .await
         });
         let Some(IncomingMessage::Request { id, method, params }) = server.recv().await else {
@@ -87,7 +90,7 @@ async fn error_response_logs_context_without_payload_and_preserves_wire_error() 
         let logs = buffer.text();
         for expected in [
             level,
-            "session/load",
+            "session/resume",
             "session-42",
             "restore incomplete",
             &format!("rpc_id={rpc_id}"),
@@ -108,7 +111,7 @@ async fn successful_and_cancelled_responses_are_not_warning_logs() {
     ] {
         let (_client, server) = mpsc::mpsc_transport_pair();
         let buffer = LogBuffer::default();
-        ResponseDiagnostics::new(RequestId::Number(1), "session/prompt", &json!({}))
+        ResponseDiagnostics::new(RequestId::Number(1), "_peri/turn", &json!({}))
             .send(&server, result)
             .with_subscriber(buffer.subscriber())
             .await
@@ -146,13 +149,13 @@ async fn delivery_failure_is_logged_even_for_successful_response() {
 }
 
 #[test]
-fn legacy_session_id_is_retained_in_diagnostics() {
+fn diagnostics_ignore_invalid_session_id_field() {
     let diagnostics = ResponseDiagnostics::new(
         RequestId::Number(1),
-        "session/load",
-        &json!({"session_id": "legacy-session"}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"session_id": "legacy-session"}),
     );
-    assert_eq!(diagnostics.session_id.as_deref(), Some("legacy-session"));
+    assert!(diagnostics.session_id.is_none());
 }
 
 #[tokio::test]

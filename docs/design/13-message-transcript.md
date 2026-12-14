@@ -4,7 +4,7 @@
 
 ## 1. 消息身份与顺序
 
-消息以稳定的 `MessageId` 寻址。内部新建消息默认生成 UUIDv7；[stdio v2](41-acp-stdio-preview.md) 为有幂等键的输入派生 UUIDv5，以便跨连接重试识别原消息。重放顺序取决于已提交的历史顺序，不能按 UUID 或显示行号重新排序。`BaseMessage` 保存规范内容块；文本、工具调用/结果、图片、推理和 provider 状态按各自类型保留。适配器可在请求边界转换表示，例如为 Chat Completions 工具结果图片生成 wire 消息；这些投影不写回真实用户历史。[内容类型](../../peri-acp-types/src/messages/) · [模型适配](06-model-adapters.md)
+消息以稳定的 `MessageId` 寻址。内部新建消息默认生成 UUIDv7；[stdio v2](41-acp-stdio.md) 为有幂等键的输入派生 UUIDv5，以便跨连接重试识别原消息。重放顺序取决于已提交的历史顺序，不能按 UUID 或显示行号重新排序。`BaseMessage` 保存规范内容块；文本、工具调用/结果、图片、推理和 provider 状态按各自类型保留。适配器可在请求边界转换表示，例如为 Chat Completions 工具结果图片生成 wire 消息；这些投影不写回真实用户历史。[内容类型](../../peri-acp-types/src/messages/) · [模型适配](06-model-adapters.md)
 
 ## 2. 写入与加载
 

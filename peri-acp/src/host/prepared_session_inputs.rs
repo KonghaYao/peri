@@ -98,7 +98,7 @@ pub(crate) struct PreparedSessionInputs {
         std::collections::HashMap<String, peri_acp_types::plugin::McpServerConfig>,
     /// frozen 事实源：new/legacy 是本次构建产物，恢复路径是持久 blob 的注入结果。
     pub(crate) frozen: Option<FrozenSessionData>,
-    /// 版本化 snapshot 字节；与 `frozen` 始终同源。
+    /// 原始 snapshot 字节；本次部署追加的运行时限制不改写持久字节。
     pub(crate) frozen_encoded: Option<String>,
     /// 仅 legacy：取自保存的绝对 cwd。
     pub(crate) legacy: Option<LegacyAdoptionInputs>,
@@ -209,7 +209,9 @@ impl PreparedSessionInputs {
                     .and_then(|server| server.workspace_path.as_deref())
             })
             .unwrap_or(&self.cwd);
-        let mut deployment_closed = self.deployment_capabilities.frozen_closures();
+        let mut deployment_closed = self
+            .deployment_capabilities
+            .session_closures(self.workspace_bare);
         // 远端 / Vault / bare 没有宿主本地 workspace root：冻结期关闭 kanban，
         // 与 MCP 装配期的同一判定一致，防止 beta 开启时暴露不可执行的看板。
         if self.workspace_bare
@@ -271,6 +273,12 @@ impl PreparedSessionInputs {
             FrozenSource::Reuse(snapshot) => {
                 let frozen = frozen_snapshot::decode_frozen_snapshot(snapshot)
                     .map_err(workspace::workspace_error)?;
+                // Keep persisted bytes intact for fork/CAS. The effective policy may only
+                // narrow them when another deployment opens this store.
+                let frozen = match &host.workspace_assembly {
+                    Some(source) => source.capabilities.restrict_frozen(frozen, source.bare),
+                    None => frozen,
+                };
                 (Some(frozen), Some(snapshot.to_owned()))
             }
         };

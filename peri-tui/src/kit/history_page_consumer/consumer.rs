@@ -1,4 +1,4 @@
-//! 历史页消费者——HISTORY_PAGES_TX channel → `session/load`（带 cursor 的历史页）。
+//! 历史页消费者——HISTORY_PAGES_TX channel → `_peri/history/read`（带 cursor 的历史页）。
 //!
 //! ## 设计
 //!
@@ -90,7 +90,7 @@ pub(crate) struct FetchError {
 /// 该会话的翻页彻底停滞（不崩、不越界，但再也读不到更早历史）。
 ///
 /// 大结果补读复用同一期限（见 `acp_events::history_page`）：补读同样经
-/// `session/load`，同样不能在静默连接上永久悬挂。
+/// `_peri/history/read`，同样不能在静默连接上永久悬挂。
 ///
 /// 超时按**普通失败**结算（`invalidates: false`）：释放认领、只记原因、保留游标——
 /// 服务端沉默不代表浏览范围失效，退避（`REQUEST_BACKOFF_MS`）之后仍可重试。

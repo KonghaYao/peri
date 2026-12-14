@@ -140,7 +140,11 @@ async fn late_background_result_is_processed_without_default_iteration_limit() {
                 .recorded
                 .notifications()
                 .iter()
-                .filter(|(method, _)| method == "peri/agent_event_done")
+                .filter(|(method, params)| {
+                    method == "session/update"
+                        && params["update"]["sessionUpdate"] == "state_update"
+                        && params["update"]["state"] == "idle"
+                })
                 .count();
             let sessions = harness.sessions.lock().await;
             let state = &sessions[&harness.session_id];

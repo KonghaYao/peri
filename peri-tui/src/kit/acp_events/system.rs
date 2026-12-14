@@ -1,5 +1,5 @@
 //! System event handlers — BudgetWarning, SystemNotification, Prediction,
-//! FileSuggestions, Interaction events (HitlPending, AskUser, RewindPreview,
+//! FileSuggestions, Interaction events (HitlPending, AskUser,
 //! RewindCompleted, OauthNeeded), Background Tasks, Plugin events, WorkflowProgress,
 //! Unknown.
 //!

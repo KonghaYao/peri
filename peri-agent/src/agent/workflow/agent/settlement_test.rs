@@ -1,7 +1,7 @@
 //! workflow child 在 `execute` 退出路径上的工作意图结算。
 //!
 //! 回归：child 以 `active + working` 入队初始指令，run 结束后必须收敛为终态 +
-//! 不自动续跑；否则父会话每次 `session/load` 都会把它选为恢复候选。
+//! 不自动续跑；否则父会话每次 `session/resume` 都会把它选为恢复候选。
 
 use std::sync::Arc;
 

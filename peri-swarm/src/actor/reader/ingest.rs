@@ -6,7 +6,7 @@ impl ItemLog {
             // `ingest_batch` stages items; this arm keeps the match total for
             // callers that hand over a single projected event.
             Projected::Item(item) => self.push_item(item).await,
-            // The gateway opens the turn before `session/prompt`, so the
+            // The gateway opens the turn before `_peri/turn`, so the
             // host's own start frame only confirms the generation. A queued
             // (MQ) run has its own request id: it is adopted as the
             // continuation of the open turn, never a second Swarm turn.
@@ -19,7 +19,7 @@ impl ItemLog {
                 if state.active.as_deref() == Some(request_id.as_str())
                     && state.generation.is_none()
                 {
-                    state.generation = generation;
+                    state.generation = Some(generation);
                 } else if queued && state.active.is_some() {
                     // A queued run continues the turn only while a steer still
                     // waits to be adopted: an adopted run alone does not adopt a
@@ -52,6 +52,14 @@ impl ItemLog {
                 request_id,
                 stop_reason,
             } => {
+                let outcome = if stop_reason == "error" {
+                    TurnOutcome::Failed {
+                        code: -32603,
+                        message: "Peri execution failed".to_owned(),
+                    }
+                } else {
+                    TurnOutcome::Completed(stop_reason)
+                };
                 let closes = {
                     let mut state = self.state.lock();
                     let Some(active) = state.active.clone() else {
@@ -62,29 +70,20 @@ impl ItemLog {
                     };
                     let max_unresolved = state.max_unresolved();
                     let steer_owns = state.steer_owns_turn();
-                    match request_id.as_deref() {
+                    match request_id.as_str() {
                         // The prompt attempt of the open turn. A steer
                         // cancels it on purpose: the turn continues in the
                         // queued run, so this terminal is not the turn's.
-                        Some(running) if running == active => {
+                        running if running == active => {
                             if !steer_owns {
                                 // No steer and no continuation own the turn,
                                 // so the unresolved maximum is `0`.
-                                Some((
-                                    active,
-                                    TurnOutcome::Completed(stop_reason),
-                                    max_unresolved,
-                                    None,
-                                ))
+                                Some((active, outcome, max_unresolved, None))
                             } else {
                                 // Keep the prompt outcome in case the handoff
                                 // fails. It carries no source: only a replay
                                 // with no queued run owning the turn may use it.
-                                state.suppress_terminal(
-                                    running,
-                                    TurnOutcome::Completed(stop_reason),
-                                    None,
-                                );
+                                state.suppress_terminal(running, outcome, None);
                                 None
                             }
                         }
@@ -98,7 +97,7 @@ impl ItemLog {
                         // dropped, because the newer steer's handoff may still
                         // fail and then this run's terminal is the turn's. A
                         // dropped terminal could never be replayed.
-                        Some(running) => {
+                        running => {
                             let continuation = state
                                 .continuation
                                 .as_ref()
@@ -107,31 +106,18 @@ impl ItemLog {
                                 Some(generation) if generation < max_unresolved => {
                                     // `active` is the turn the terminal would
                                     // close; the run id is only its source.
-                                    state.suppress_terminal(
-                                        &active,
-                                        TurnOutcome::Completed(stop_reason),
-                                        Some(running),
-                                    );
+                                    state.suppress_terminal(&active, outcome, Some(running));
                                     None
                                 }
                                 Some(_) => Some((
                                     active,
-                                    TurnOutcome::Completed(stop_reason),
+                                    outcome,
                                     max_unresolved,
                                     Some(running.to_owned()),
                                 )),
                                 None => None,
                             }
                         }
-                        // Legacy/terminal frames without a request id only
-                        // close a turn that no steer has taken over.
-                        None if !steer_owns => Some((
-                            active,
-                            TurnOutcome::Completed(stop_reason),
-                            max_unresolved,
-                            None,
-                        )),
-                        None => None,
                     }
                 };
                 if let Some((closed, outcome, expected, source)) = closes {

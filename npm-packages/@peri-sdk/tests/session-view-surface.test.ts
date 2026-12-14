@@ -28,7 +28,7 @@ test("视图暴露完整 Entry/Tool/Turn/Interaction 与 schemaVersions", () => 
     const docs = create();
     docs.acceptDeliveredUserInput("u", "read README");
     mark(docs, "a1", "Working");
-    docs.accept(update("tool_call", { toolCallId: "t1", title: "Read", status: "in_progress", arguments: { path: "README.md" } }));
+    docs.accept(update("tool_call_update", { toolCallId: "t1", title: "Read", status: "in_progress", arguments: { path: "README.md" } }));
     docs.applyFact({ kind: "interaction-began", record: {
         id: "interaction:1", kind: "permission", sessionId: "s1", toolCallId: "t1", title: "Read",
         options: [{ optionId: "allow_once", name: "Allow" }],
@@ -69,7 +69,7 @@ test("视图按身份暴露 entry/turn/tool/plan 集合，缺失与空集合可�
     const docs = create();
     docs.acceptDeliveredUserInput("u", "read");
     mark(docs, "a1", "Answer");
-    docs.accept(update("plan", { entries: [{ content: "Inspect", status: "in_progress" }] }));
+    docs.accept(update("plan_update", { plan: { planId: "session-plan", type: "items", entries: [{ content: "Inspect", status: "in_progress" }] } }));
     const view = readSessionView(docs.chat, docs.session);
     const entry = view.entries[1]!;
     expect(view.entries.find((item) => item.entryId === entry.entryId)).toMatchObject({ entryId: entry.entryId });

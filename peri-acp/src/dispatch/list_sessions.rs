@@ -1,6 +1,6 @@
 //! List sessions via 会话资源门面，返回 ACP [`SessionInfo`] entries。
 
-use agent_client_protocol_schema::v1::{SessionId, SessionInfo};
+use agent_client_protocol_schema::v2::{SessionId, SessionInfo};
 use anyhow::{Context, Result};
 use peri_acp_types::workspace::{ScopedThreadQuery, ThreadScope};
 use peri_controller::Controller;

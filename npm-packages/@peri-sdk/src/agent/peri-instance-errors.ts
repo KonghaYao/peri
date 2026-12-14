@@ -6,7 +6,7 @@
  */
 
 export type PeriInstanceBindStage =
-    | "mcp-connect" | "session/new" | "claim" | "session/load" | "rename" | "input-snapshot";
+    | "mcp-connect" | "session/new" | "claim" | "session/resume" | "rename" | "input-snapshot";
 
 /** 绑定阶段失败；`createdSessionId` 已创建时上层不得盲目重复新建。 */
 export class PeriInstanceBindError extends Error {

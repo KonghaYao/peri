@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use crate::cli_args::OutputFormat;
-use agent_client_protocol::schema::v1::StopReason;
+use agent_client_protocol_schema::v2::StopReason;
 use anyhow::Result;
 use peri_acp::host::assemble::HostAssemblyInput;
 
@@ -223,6 +223,7 @@ pub async fn run_print(
     let mut pending_tasks: u32 = 0;
     let operation = async {
         // ── ephemeral session：new → prompt（流式收集事件）→ close ──
+        acp_client.initialize_print().await?;
         let session_id = acp_client.new_session(&cwd, None).await?;
 
         {
@@ -235,7 +236,7 @@ pub async fn run_print(
                 tokio::select! {
                     biased;
                     res = &mut prompt_fut => {
-                        let response = res.map_err(|e| anyhow::anyhow!("session/prompt 失败: {e}"))?;
+                        let response = res.map_err(|e| anyhow::anyhow!("_peri/turn 失败: {e}"))?;
                         // test-support 诊断：把 ACP 终态（含 `_meta`）留给端到端测试断言。
                         // 生产构建不含本分支。
                         #[cfg(feature = "test-support")]
@@ -250,7 +251,7 @@ pub async fn run_print(
                     }
                     notif = notification_rx.recv() => {
                         if !consume_print_notification(&acp_client, &mut output, notif).await {
-                            anyhow::bail!("session/prompt notification channel closed before terminal response");
+                            anyhow::bail!("_peri/turn notification channel closed before terminal response");
                         }
                     }
                 }
@@ -278,12 +279,12 @@ pub async fn run_print(
     if let Some(stop_reason) = stop_reason {
         // result 只在 deployment 已结束后发出；任务终态与清理失败分别表达。
         let cleanup_error = cleanup_result.as_ref().err().map(|_| "ACP cleanup failed");
-        output.output_final(stop_reason, pending_tasks, cleanup_error);
+        output.output_final(stop_reason.clone(), pending_tasks, cleanup_error);
         cleanup_result?;
         require_completed(stop_reason, pending_tasks)
     } else {
         cleanup_result?;
-        anyhow::bail!("session/prompt ended without a terminal response")
+        anyhow::bail!("_peri/turn ended without a terminal response")
     }
 }
 
@@ -319,12 +320,12 @@ fn pending_tasks_from_meta(meta: Option<&serde_json::Map<String, Value>>) -> u32
 
 fn require_completed(stop_reason: StopReason, pending_tasks: u32) -> Result<()> {
     if pending_tasks > 0 {
-        anyhow::bail!("session/prompt incomplete: pendingTasks={pending_tasks}")
+        anyhow::bail!("_peri/turn incomplete: pendingTasks={pending_tasks}")
     }
     if stop_reason == StopReason::EndTurn {
         Ok(())
     } else {
-        anyhow::bail!("session/prompt incomplete: {}", json!(stop_reason))
+        anyhow::bail!("_peri/turn incomplete: {}", json!(stop_reason))
     }
 }
 
@@ -378,7 +379,22 @@ async fn auto_approve(
     owner: peri_tui::acp_client::InteractionOwner,
     params: &Value,
 ) {
-    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    use peri_tui::acp_client::interaction_response::{
+        permission_cancelled_response, permission_tool_call,
+    };
+    let Some(tool_call) = permission_tool_call(params) else {
+        if let Err(error) = client
+            .respond_interaction(
+                &owner,
+                permission_cancelled_response(),
+                "Unsupported permission subject".into(),
+            )
+            .await
+        {
+            tracing::warn!(%error, "print mode: permission cancellation failed");
+        }
+        return;
+    };
     let tool_name = tool_call
         .get("title")
         .and_then(|v| v.as_str())
@@ -468,7 +484,7 @@ impl PrintOutput {
     ///
     /// 提取逻辑与 TUI `kit/acp_notifier.rs` 一致（同一协议化事实源）：
     /// `params.update` 携带 `sessionUpdate` tag；流式 tag 为
-    /// `agent_message_chunk` / `tool_call` / `tool_call_update`。
+    /// `agent_message_chunk` / `tool_call_update`。
     fn handle_session_update(&mut self, params: &Value) -> Option<String> {
         let update = params.get("update")?;
         let tag = update.get("sessionUpdate").and_then(|v| v.as_str())?;
@@ -517,14 +533,16 @@ impl PrintOutput {
                     }
                 }
             }
-            "tool_call" => {
+            "tool_call_update"
+                if update["title"].is_string()
+                    && !matches!(update["status"].as_str(), Some("completed" | "failed")) =>
+            {
                 if self.fmt == OutputFormat::StreamJson {
                     let tool_call_id = update
                         .get("toolCallId")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    // ACP SDK ToolCall 使用 "title" 字段，而非 "name"
                     let name = update
                         .get("title")
                         .and_then(|v| v.as_str())
@@ -551,15 +569,10 @@ impl PrintOutput {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let status = update
-                        .get("status")
-                        .or_else(|| update.get("fields").and_then(|f| f.get("status")))
-                        .and_then(|v| v.as_str());
+                    let status = update.get("status").and_then(|v| v.as_str());
                     // 仅 completed/failed 视为工具结果；其余状态（in_progress 等）跳过
                     let _ = status.filter(|s| matches!(*s, "completed" | "failed"))?;
-                    let output = update
-                        .get("rawOutput")
-                        .or_else(|| update.get("fields").and_then(|f| f.get("rawOutput")));
+                    let output = update.get("rawOutput");
                     let output = match output {
                         Some(Value::String(s)) => s.clone(),
                         Some(v) => serde_json::to_string(v).unwrap_or_default(),
@@ -616,7 +629,7 @@ impl PrintOutput {
             stop_reason == StopReason::EndTurn && pending_tasks == 0 && cleanup_error.is_none();
         let mut result = json!({
             "type": "result",
-            "stop_reason": stop_reason,
+            "stop_reason": json!(stop_reason)["stopReason"],
             "status": if completed { "completed" } else { "incomplete" },
             "is_error": !completed,
             "pending_tasks": pending_tasks,
@@ -640,8 +653,8 @@ impl PrintOutput {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol::schema::v1::{RequestPermissionOutcome, RequestPermissionResponse};
-    use agent_client_protocol_schema::v1::{CreateElicitationResponse, ElicitationAction};
+    use agent_client_protocol_schema::v2::{CreateElicitationResponse, ElicitationAction};
+    use agent_client_protocol_schema::v2::{RequestPermissionOutcome, RequestPermissionResponse};
 
     use super::*;
 
@@ -656,6 +669,35 @@ mod tests {
         assert_eq!(
             unimplemented_print_flags(Some("high"), &allowed, &disallowed),
             vec!["--effort", "--allowed-tools", "--disallowed-tools"]
+        );
+    }
+
+    #[test]
+    fn v2_tool_updates_emit_one_use_and_one_terminal_result() {
+        let mut output = PrintOutput::new(OutputFormat::StreamJson);
+        let mut emit = |update: Value| {
+            output
+                .handle_session_update(&json!({"sessionId":"s", "update":update}))
+                .map(|line| serde_json::from_str::<Value>(&line).expect("stream JSON"))
+        };
+        let mut update = json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"t1",
+            "status":"in_progress", "name":"Read", "title":"Read", "rawInput":{"path":"demo"}
+        });
+        assert_eq!(
+            emit(update.clone()),
+            Some(json!({
+                "type":"tool_use", "id":"t1", "name":"Read", "input":{"path":"demo"}
+            }))
+        );
+        let progress =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"in_progress"});
+        assert!(emit(progress).is_none());
+        update["status"] = json!("completed");
+        update["rawOutput"] = json!("done");
+        assert_eq!(
+            emit(update),
+            Some(json!({"type":"tool_result","id":"t1","output":"done"}))
         );
     }
 
@@ -711,11 +753,11 @@ mod tests {
         ] {
             for fmt in [OutputFormat::Json, OutputFormat::StreamJson] {
                 let output = PrintOutput::new(fmt);
-                let result = output.result(stop_reason, 0, None);
-                assert_eq!(result["stop_reason"], json!(stop_reason));
+                let result = output.result(stop_reason.clone(), 0, None);
+                assert_eq!(result["stop_reason"], json!(stop_reason)["stopReason"]);
                 assert_eq!(result["status"], "incomplete");
                 assert_eq!(result["is_error"], true);
-                assert!(require_completed(stop_reason, 0).is_err());
+                assert!(require_completed(stop_reason.clone(), 0).is_err());
             }
         }
     }

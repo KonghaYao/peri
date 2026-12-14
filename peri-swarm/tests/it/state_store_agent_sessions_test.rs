@@ -64,7 +64,7 @@ fn service_router(
             machine_id: Some(*machine),
             workspace_root: Some(root.to_path_buf()),
             model: Some(MODEL.to_owned()),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
     ));
     let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(

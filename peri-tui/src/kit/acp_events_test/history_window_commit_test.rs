@@ -753,7 +753,7 @@ fn test_compact_completed_does_not_seal_or_release_window_segments() {
         &mut state,
         &AcpEventData::CompactCompleted {
             summary: "summary".into(),
-            messages_json: "[]".into(),
+            messages: Vec::new(),
             trigger: "manual".into(),
             strategy: "full".into(),
             affected_count: 10,

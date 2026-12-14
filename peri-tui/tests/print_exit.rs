@@ -500,7 +500,7 @@ async fn provider_error_exits_process_with_failure() {
     let output = run_print("text", ProviderScenario::Reject, true).await;
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("session/prompt"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("_peri/turn"));
 }
 
 #[tokio::test]

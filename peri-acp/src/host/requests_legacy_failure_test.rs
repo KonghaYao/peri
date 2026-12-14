@@ -118,8 +118,8 @@ async fn legacy_post_adoption_load_failure_drains_environment_without_rollback()
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
     let error = crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": id}),
         &cfg,
         &mut sessions,
         &transport,

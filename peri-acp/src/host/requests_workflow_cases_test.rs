@@ -114,8 +114,8 @@ async fn session_new_and_load_publish_task_snapshots_and_revisioned_changes() {
     let load_transport: Arc<dyn crate::transport::AcpTransport> = load_mock.clone();
     let mut loaded_sessions = HashMap::new();
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":sid,"cwd":tmp.path()}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":sid,"cwd":tmp.path()}),
         &second_cfg,
         &mut loaded_sessions,
         &load_transport,
@@ -883,5 +883,3 @@ async fn test_resume_calls_workflow_tool_with_resume_from() {
         err.message
     );
 }
-
-// ── session/delete（标准 ACP，agentclientprotocol.com/protocol/v1/session-delete）──

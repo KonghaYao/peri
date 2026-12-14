@@ -93,7 +93,6 @@ fn test_default_all_false() {
     assert!(!caps.skill_names);
     assert!(!caps.replay);
     assert!(!caps.agent_event);
-    assert!(!caps.agent_event_done);
     assert!(!caps.agent_activity);
     assert!(!caps.oauth);
     assert!(!caps.unstable_event);
@@ -110,7 +109,6 @@ fn test_from_client_meta_all_true() {
         "peri.skillNames": true,
         "peri.replay": true,
         "peri.agentEvent": true,
-        "peri.agentEventDone": true,
         "peri.agentActivity": true,
         "peri.oauth": true,
         "peri.unstableEvent": true,
@@ -126,7 +124,6 @@ fn test_from_client_meta_all_true() {
     assert!(caps.skill_names);
     assert!(caps.replay);
     assert!(caps.agent_event);
-    assert!(caps.agent_event_done);
     assert!(caps.agent_activity);
     assert!(caps.oauth);
     assert!(caps.unstable_event);
@@ -213,7 +210,6 @@ fn test_all_enabled() {
     assert!(caps.skill_names);
     assert!(caps.replay);
     assert!(caps.agent_event);
-    assert!(caps.agent_event_done);
     assert!(caps.agent_activity);
     assert!(caps.oauth);
     assert!(caps.unstable_event);
@@ -241,10 +237,10 @@ fn test_ui_commands_roundtrip() {
     // 未声明 → 空（外部客户端默认不接收界面性命令）
     let caps = PeriCaps::from_client_meta(&serde_json::json!({}).as_object().unwrap().clone());
     assert!(caps.ui_commands.is_empty());
-    // 旧客户端 bool true → 退化为默认 11 条明细（等价现状行为）
+    // 布尔值不能代替显式命令清单。
     let meta = serde_json::json!({ "peri.uiCommands": true });
     let caps = PeriCaps::from_client_meta(meta.as_object().unwrap());
-    assert_eq!(caps.ui_commands, super::default_ui_commands());
+    assert!(caps.ui_commands.is_empty());
     // bool false → 空
     let meta = serde_json::json!({ "peri.uiCommands": false });
     let caps = PeriCaps::from_client_meta(meta.as_object().unwrap());

@@ -2,7 +2,7 @@
 //!
 //! Tests key components end-to-end: transport, broker, event mapping.
 
-use agent_client_protocol::schema::v1::SessionId;
+use agent_client_protocol_schema::v2::SessionId;
 use peri_acp_types::PeriCaps;
 use serde_json::json;
 
@@ -137,7 +137,7 @@ async fn test_event_mapper_text_chunk() {
 
 #[test]
 fn test_event_mapper_todo_update_maps_to_plan() {
-    use agent_client_protocol::schema::v1::{PlanEntryPriority, PlanEntryStatus, SessionUpdate};
+    use agent_client_protocol_schema::v2::{PlanEntryPriority, PlanEntryStatus, SessionUpdate};
     use peri_acp::event::map_event;
     use peri_agent::agent::events::{ExecutorEvent, TodoEntry, TodoStatus};
 
@@ -167,7 +167,11 @@ fn test_event_mapper_todo_update_maps_to_plan() {
     );
 
     match &mapped[0].updates[0] {
-        SessionUpdate::Plan(plan) => {
+        SessionUpdate::PlanUpdate(update) => {
+            let agent_client_protocol_schema::v2::PlanUpdateContent::Items(plan) = &update.plan
+            else {
+                panic!("expected an item plan");
+            };
             assert_eq!(plan.entries.len(), 3);
             assert_eq!(plan.entries[0].content, "Fix the bug");
             assert_eq!(plan.entries[0].status, PlanEntryStatus::InProgress);
@@ -178,6 +182,6 @@ fn test_event_mapper_todo_update_maps_to_plan() {
             // TodoItem 无 priority，默认 Medium
             assert_eq!(plan.entries[0].priority, PlanEntryPriority::Medium);
         }
-        other => panic!("Expected SessionUpdate::Plan, got {:?}", other),
+        other => panic!("Expected SessionUpdate::PlanUpdate, got {:?}", other),
     }
 }

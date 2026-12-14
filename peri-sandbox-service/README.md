@@ -316,16 +316,14 @@ Vault 与 `--disabled-srt`、执行端模式互斥；Vault 根不得与普通根
 
 | 形态 | 组成 | 要点 |
 | --- | --- | --- |
-| Mini Compose | 网关 + 外部安装的 `pgx`（前台运行 PostgreSQL 18）+ `peri-sandbox`（`process-group`） | 只有 8081 内部 `expose`；`PERI_SWARM_SANDBOX_BASE_URL=http://peri-sandbox:8081` |
-| 完整 Compose | 2 个网关副本 + 单副本有状态 `peri-sandbox` + nginx | 网关共享 PG/engine；sandbox 只在内网，不发布宿主端口 |
+| Mini Compose | 网关、PGX（PGBoxDB） 与 `peri-sandbox`（`process-group`） | Sandbox 的 8081 仅在容器网络内可见。网关连接 `http://peri-sandbox:8081`。此部署未配置 Vault。 |
+| Cluster 单机演练 Compose | 2 个网关副本 + 单副本有状态 `peri-sandbox` + nginx | 网关共享 PG/engine；sandbox 只在内网，不发布宿主端口 |
 | herdr-compose 执行池 | compose 管机器/转发；主控 `serve` + 每机执行端 `serve` | 见 [deploy/peri-sandbox-herdr](../deploy/peri-sandbox-herdr/README.md) |
 
 - 镜像目标 `peri-sandbox` 已是 Rust 二进制；`peri-sandbox-vaults` 追加 Vault 根与
   socket 目录。旧版 Compose 注释中的 “Bun 桥” 只是历史字样。
-- `pgx` 是外部工具，在 `deploy/peri-swarm-mini` 目录运行 `mise install --locked github:usecontextlayer/pgx` 安装对应平台的原生二进制；
-  首次启动会下载 PostgreSQL 与 `pg_search`；当前 pgx 0.3.0 为 PostgreSQL 18。
-  Swarm 使用两个 PG 库。执行端只使用本地 SQLite。裸机步骤见
-  [Mini 裸机步骤](../deploy/peri-swarm-mini/README.md)。
+- Mini 本机与 Compose 均使用 [PGX（PGBoxDB 0.2.0）](../docs/reference/swarm-mini.md#数据库选择)。Cluster 使用 PostgreSQL 18。
+  Swarm 使用两个独立数据库，Sandbox 执行端使用本地 SQLite。见 [Mini 启动指南](../docs/reference/swarm-mini.md)。
 - 容器内 SRT 需要 `seccomp=unconfined` 与 `systempaths=unconfined`（bwrap 的
   namespace/procfs），再加 `no-new-privileges:true`；不需要 privileged。
 - 完整 Compose 的 sandbox 是**单副本**：不要 `--scale`，不要多宿主机共享同一卷。

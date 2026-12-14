@@ -113,7 +113,7 @@ async fn assert_persistence_failure_is_atomic(
     } else {
         let value = if config_id == "model" { "opus" } else { "high" };
         config_options::handle_set_config_option(
-            &json!({"sessionId":"session", "configId":config_id, "value":value}),
+            &json!({"sessionId":"session", "type":"id","configId":config_id, "value":value}),
             &cfg,
             &mut sessions,
             &transport,
@@ -204,7 +204,7 @@ async fn successful_options_persist_before_publishing_and_invalidate_cache() {
         let mock = Arc::new(MockTransport::default());
         let transport: Arc<dyn crate::transport::AcpTransport> = mock.clone();
         config_options::handle_set_config_option(
-            &json!({"sessionId":"session", "configId":config_id, "value":value}),
+            &json!({"sessionId":"session", "type":"id","configId":config_id, "value":value}),
             &cfg,
             &mut sessions,
             &transport,
@@ -254,7 +254,7 @@ async fn missing_snapshot_rejects_persistence_but_mode_stays_runtime_only() {
     let transport: Arc<dyn crate::transport::AcpTransport> = mock.clone();
     for config_id in ["model", "thinking_effort", "context_1m"] {
         let error = config_options::handle_set_config_option(
-            &json!({"sessionId":"session", "configId":config_id, "value":"opus"}),
+            &json!({"sessionId":"session", "type":"id","configId":config_id, "value":"opus"}),
             &cfg,
             &mut sessions,
             &transport,
@@ -279,7 +279,7 @@ async fn missing_snapshot_rejects_persistence_but_mode_stays_runtime_only() {
         "seed-fingerprint"
     );
     config_options::handle_set_config_option(
-        &json!({"sessionId":"session", "configId":"mode", "value":"auto"}),
+        &json!({"sessionId":"session", "type":"id","configId":"mode", "value":"auto"}),
         &cfg,
         &mut sessions,
         &transport,
@@ -538,7 +538,7 @@ async fn invalid_model_candidate_is_rejected_before_persistence() {
     let transport: Arc<dyn crate::transport::AcpTransport> = mock.clone();
     let revision = cfg.config_source.snapshot().unwrap().revision();
     let error = config_options::handle_set_config_option(
-        &json!({"sessionId":"session", "configId":"model", "value":"unknown-tier"}),
+        &json!({"sessionId":"session", "type":"id","configId":"model", "value":"unknown-tier"}),
         &cfg,
         &mut sessions,
         &transport,

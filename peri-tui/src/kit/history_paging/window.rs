@@ -112,7 +112,7 @@ pub(crate) struct WindowSeekRequest {
     pub after_limit: u16,
 }
 
-/// `session/load` 的 `history` 判别联合。与旧顶层 `cursor/limit` 互斥。
+/// `_peri/history/read` 的 `history` 判别联合。与旧顶层 `cursor/limit` 互斥。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WindowRequest {
     Open(WindowOpenRequest),

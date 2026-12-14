@@ -10,6 +10,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_client_protocol_schema::v2::{
+    PermissionOption, PermissionOptionKind, RequestPermissionRequest, RequestPermissionSubject,
+    SessionId, ToolCallUpdate,
+};
 use async_trait::async_trait;
 use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
 use serde_json::{json, Value};
@@ -34,10 +38,10 @@ pub(super) const CWD: &str = r"C:\workspace";
 #[cfg(not(windows))]
 pub(super) const CWD: &str = "/workspace";
 
-/// A v1-shaped option list matching what the host builds for a live session.
+/// An option list matching what the host builds for a live session.
 pub(super) fn config_options(mode: &str) -> Value {
     json!([{
-        "id": "mode",
+        "configId": "mode",
         "name": "Session Mode",
         "type": "select",
         "currentValue": mode,
@@ -240,9 +244,6 @@ impl Harness {
     }
 
     /// Complete `initialize`, optionally declaring client capabilities.
-    ///
-    /// The declaration goes under the v2 field name `capabilities`; the adapter
-    /// translates it to the v1 `clientCapabilities` the host reads.
     pub(super) async fn negotiate_with(&mut self, capabilities: Value) {
         let id = self.id();
         let mut params = json!({
@@ -255,36 +256,18 @@ impl Harness {
         self.request(id.clone(), "initialize", params).await;
         let forwarded = self.expect_forwarded().await;
         assert_eq!(forwarded.method, "initialize");
-        self.respond(forwarded.id.clone(), Ok(json!({"protocolVersion": 1})))
-            .await;
+        assert_eq!(forwarded.params["protocolVersion"], 2);
+        let capabilities = &forwarded.params["capabilities"];
+        assert_eq!(capabilities["_meta"]["peri.userInputQueue"], true);
+        assert_eq!(capabilities["_meta"]["peri.replay"], true);
+        let response = crate::dispatch::init::initialize_response(json!({
+            "session": {},
+            "_meta": {"peri.extensions": capabilities["_meta"]["peri.extensions"] == true}
+        }));
+        self.respond(forwarded.id, Ok(response)).await;
         let (answered, result) = self.expect_out().await.response();
         assert_eq!(answered, id);
         assert_eq!(result.expect("initialize result")["protocolVersion"], 2);
-    }
-
-    /// Complete a v1 `initialize`, which the adapter forwards untouched.
-    pub(super) async fn negotiate_v1(&mut self) {
-        let id = self.id();
-        self.request(
-            id.clone(),
-            "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": true}}}),
-        )
-        .await;
-        let forwarded = self.expect_forwarded().await;
-        assert_eq!(forwarded.method, "initialize");
-        assert_eq!(
-            forwarded.params["clientCapabilities"]["fs"]["readTextFile"], true,
-            "v1 parameters must reach the host unchanged"
-        );
-        self.respond(
-            forwarded.id,
-            Ok(json!({"protocolVersion": 1, "agentCapabilities": {}})),
-        )
-        .await;
-        let (answered, result) = self.expect_out().await.response();
-        assert_eq!(answered, id);
-        assert_eq!(result.expect("v1 initialize result")["protocolVersion"], 1);
     }
 
     pub(super) async fn request(&self, id: RequestId, method: &str, params: Value) {
@@ -304,6 +287,22 @@ impl Harness {
                 params,
             })
             .await;
+    }
+
+    pub(super) async fn expect_forwarded_notification(
+        &mut self,
+        expected: &str,
+        expected_params: Value,
+    ) {
+        let message = tokio::time::timeout(WAIT, self.forwarded.recv())
+            .await
+            .expect("no forwarded notification")
+            .expect("pump stopped");
+        let IncomingMessage::Notification { method, params } = message else {
+            panic!("expected a notification");
+        };
+        assert_eq!(method, expected);
+        assert_eq!(params, expected_params);
     }
 
     pub(super) async fn expect_forwarded(&mut self) -> Forwarded {
@@ -362,7 +361,7 @@ impl Harness {
         self.v2
             .send_notification(
                 "peri/agent_event",
-                json!({"sessionId": sid, "event_json": event.to_string()}),
+                json!({"sessionId": sid, "event": event}),
             )
             .await
             .expect("event write");
@@ -371,8 +370,8 @@ impl Harness {
     pub(super) async fn send_done(&self, sid: &str, stop_reason: &str) {
         self.v2
             .send_notification(
-                "peri/agent_event_done",
-                json!({"sessionId": sid, "stopReason": stop_reason}),
+                "session/update",
+                json!({"sessionId":sid,"_meta":{"peri.requestId":"run-id"},"update":crate::session::event_sink::idle_update(stop_reason)}),
             )
             .await
             .expect("done write");
@@ -392,7 +391,7 @@ impl Harness {
         assert_eq!(forwarded.method, "session/new");
         self.respond(
             forwarded.id,
-            Ok(json!({"sessionId": sid, "modes": {}, "configOptions": options})),
+            Ok(json!({"sessionId": sid, "configOptions": options})),
         )
         .await;
         let (answered, result) = self.expect_out().await.response();
@@ -471,25 +470,10 @@ impl Harness {
 
     /// Turn started event (`running` publication point for tests).
     pub(super) async fn start_turn(&self, sid: &str) {
-        self.send_event(
-            sid,
-            json!({"type": "user_input_run_started", "value": {
-                "generation": "g", "request_id": "r"
-            }}),
-        )
-        .await;
-    }
-
-    /// Answer the option snapshot a `session/resume` reply waits for.
-    ///
-    /// A resume has no v1 `configOptions`, so the adapter asks the host for the
-    /// list before it answers the client; the reply keeps its v1 shape.
-    pub(super) async fn fetch_config(&mut self, session_id: &str, options: Value) {
-        let forwarded = self.expect_forwarded().await;
-        assert_eq!(forwarded.method, super::CONFIG);
-        assert_eq!(forwarded.params["sessionId"], session_id);
-        self.respond(forwarded.id, Ok(json!({"configOptions": options})))
-            .await;
+        self.v2.send_notification("session/update", json!({
+            "sessionId":sid, "update":{"sessionUpdate":"state_update","state":"running"},
+            "_meta":{"peri.requestId":"run-id","peri.generation":"g","peri.runKind":"queued"}
+        })).await.unwrap();
     }
 
     pub(super) fn v2(&self) -> Arc<V2Stdio> {
@@ -547,5 +531,13 @@ pub(super) async fn begin_turn(harness: &Harness, sid: &str) {
 }
 
 pub(super) fn permission(sid: &str) -> Value {
-    json!({"sessionId": sid, "toolCall": {"title": "run a tool"}})
+    let options = vec![
+        PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
+        PermissionOption::new("reject_once", "Reject", PermissionOptionKind::RejectOnce),
+    ];
+    let tool = ToolCallUpdate::new("call").title("run a tool");
+    json!(
+        RequestPermissionRequest::new(SessionId::new(sid), "run a tool", options)
+            .subject(RequestPermissionSubject::from(tool))
+    )
 }

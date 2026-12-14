@@ -225,7 +225,10 @@ async fn warm_load_keeps_generation_and_old_window() {
     let generation = opened["sessionGeneration"].as_str().unwrap().to_owned();
 
     client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect("initial load on a live session must still succeed");
     crate::host::requests::tests::history_page_wire_tests::s9c_drain_notifications(&client).await;
@@ -313,8 +316,8 @@ async fn initialize_request_controls_history_window_v1() {
         .send_request(
             "initialize",
             json!({
-                "protocolVersion": 1,
-                "clientCapabilities": { "_meta": { "peri.replay": true } },
+                "protocolVersion": 2, "info":{"name":"test", "version":"1"},
+                "capabilities": { "_meta": { "peri.replay": true } },
             }),
         )
         .await
@@ -350,8 +353,8 @@ async fn initialize_request_controls_history_window_v1() {
         .send_request(
             "initialize",
             json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
+                "protocolVersion": 2, "info":{"name":"test", "version":"1"},
+                "capabilities": {
                     "_meta": { "peri.historyWindowV1": true },
                 },
             }),
@@ -398,7 +401,10 @@ async fn rejected_initial_load_and_warm_attach_keep_generation_and_ticket() {
         states.get_mut(&sid).unwrap().context_ownership = crate::host::ContextOwnership::HandedOff;
     }
     let rejected = client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .unwrap_err();
     assert_eq!(rejected.code, -32010);
@@ -437,7 +443,10 @@ async fn rejected_initial_load_and_warm_attach_keep_generation_and_ticket() {
     // warm load 只推进本连接自己的 loadGeneration：共享 session generation 不变，
     // 另一连接已发布的固定读取视图继续有效。
     client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect("successful initial load");
     crate::host::requests::tests::history_page_wire_tests::s9c_drain_notifications(&client).await;
@@ -479,6 +488,6 @@ mod read_gate_tests;
 #[path = "history_page_window_test/oversize_overflow_test.rs"]
 mod oversize_overflow_tests;
 
-/// F04：窗口连接的 `session/load` 跳过历史回放，首屏由 open 提供。
+/// F04：窗口连接的 `session/resume` 跳过历史回放，首屏由 open 提供。
 #[path = "history_page_window_test/load_skip_replay_test.rs"]
 mod load_skip_replay_tests;

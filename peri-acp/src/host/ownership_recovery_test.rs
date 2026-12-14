@@ -91,7 +91,7 @@ async fn run_host_prompt(
     transport: Arc<dyn AcpTransport>,
 ) -> Result<serde_json::Value, crate::transport::types::AcpError> {
     prompt::run_prompt(
-        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "continue"}]}),
+        json!({"sessionId": sid, "message":{"role":"user","content":"continue"}}),
         &sessions,
         &cfg,
         &transport,
@@ -717,7 +717,7 @@ async fn sticky_unknown_prompt_case(recover: bool) {
     // 第一遍覆盖 Resident 未及时收到失效结果；第二遍覆盖审查指出的 ReloadRequired。
     for _ in 0..2 {
         let error = prompt::run_prompt(
-            json!({"sessionId": ctx.session_id, "prompt": [{"type": "text", "text": "continue"}]}),
+            json!({"sessionId": ctx.session_id, "message":{"role":"user","content":"continue"}}),
             &sessions,
             &cfg,
             &transport,
@@ -757,7 +757,7 @@ async fn sticky_unknown_prompt_case(recover: bool) {
         );
         store.drain_persistence(id).await.unwrap();
         let response = prompt::run_prompt(
-            json!({"sessionId": ctx.session_id, "prompt": [{"type": "text", "text": "continue"}]}),
+            json!({"sessionId": ctx.session_id, "message":{"role":"user","content":"continue"}}),
             &sessions,
             &cfg,
             &transport,

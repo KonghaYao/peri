@@ -18,11 +18,8 @@ async fn a_failed_steer_handoff_closes_the_turn_with_the_prompt_terminal() {
     // not close it yet.
     let epoch = log.note_steer();
     assert_eq!(epoch, 1);
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "cancelled", "requestId": "req-1" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
+        .await;
     assert_eq!(log.active_turn().as_deref(), Some("req-1"));
     assert!(
         !drain(&mut events)
@@ -363,17 +360,8 @@ async fn a_rollback_does_not_reuse_the_generation_a_later_steer_advances() {
     // The second steer is adopted by its queued run. The claim removes 2 from
     // the unresolved set, so only the changed continuation identity can defer
     // the closer that is already settling.
-    log.ingest(
-        "peri/agent_event",
-        &json!({
-            "event_json": json!({
-                "type": "user_input_run_started",
-                "value": { "request_id": "req-2" },
-            })
-            .to_string(),
-        }),
-    )
-    .await;
+    log.ingest("session/update", &queued_run_started("req-2"))
+        .await;
     finishing.await.expect("finish_turn");
 
     assert_eq!(
@@ -388,11 +376,8 @@ async fn a_rollback_does_not_reuse_the_generation_a_later_steer_advances() {
         "the yielding closer must not publish a terminal"
     );
 
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-2" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
+        .await;
 
     assert!(log.active_turn().is_none());
     let terminals: Vec<_> = drain(&mut events)
@@ -432,11 +417,8 @@ async fn a_failed_steer_does_not_release_an_earlier_steers_turn() {
     // Steer A was handed off; the host cancelled the prompt attempt, whose
     // terminal is not the turn's.
     assert_eq!(log.note_steer(), 1);
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "cancelled", "requestId": "req-1" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
+        .await;
     assert_eq!(log.active_turn().as_deref(), Some("req-1"));
 
     // Steer B fails before A's queued run started. Rolling B back must not
@@ -453,22 +435,10 @@ async fn a_failed_steer_does_not_release_an_earlier_steers_turn() {
     );
 
     // A's queued run is adopted and closes the turn with its own terminal.
-    log.ingest(
-        "peri/agent_event",
-        &json!({
-            "event_json": json!({
-                "type": "user_input_run_started",
-                "value": { "request_id": "req-2" },
-            })
-            .to_string(),
-        }),
-    )
-    .await;
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-2" }),
-    )
-    .await;
+    log.ingest("session/update", &queued_run_started("req-2"))
+        .await;
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
+        .await;
 
     assert!(log.active_turn().is_none());
     let terminals: Vec<_> = drain(&mut events)
@@ -507,11 +477,8 @@ async fn out_of_order_steer_rollbacks_release_the_turn_only_at_the_last_one() {
 
     assert_eq!(log.note_steer(), 1);
     assert_eq!(log.note_steer(), 2);
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "cancelled", "requestId": "req-1" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
+        .await;
     assert_eq!(log.active_turn().as_deref(), Some("req-1"));
 
     // The later steer rolls back first: steer 1 still owns the turn.
@@ -706,7 +673,7 @@ async fn a_rolled_back_steer_does_not_strand_the_continuation_terminal() {
     log.begin_turn("req-1", "turn_1").await.expect("turn");
     drain(&mut events);
     assert_eq!(log.note_steer(), 1);
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
 
     // The continuation terminal reaches `settle`; a second steer is admitted
@@ -714,11 +681,8 @@ async fn a_rolled_back_steer_does_not_strand_the_continuation_terminal() {
     let finishing = {
         let log = Arc::clone(&log);
         tokio::spawn(async move {
-            log.ingest(
-                "peri/agent_event_done",
-                &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-2" }),
-            )
-            .await;
+            log.ingest("session/update", &run_terminal("req-2", "end_turn"))
+                .await;
         })
     };
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -767,12 +731,9 @@ async fn a_failed_newer_steer_does_not_hand_the_turn_to_the_older_run() {
     // Steer A's prompt attempt is cancelled, then its queued run continues the
     // turn.
     assert_eq!(log.note_steer(), 1);
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "cancelled", "requestId": "req-1" }),
-    )
-    .await;
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
+        .await;
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
 
     // B fails while C is still waiting to start.
@@ -781,11 +742,8 @@ async fn a_failed_newer_steer_does_not_hand_the_turn_to_the_older_run() {
     log.abandon_steer(2).await;
 
     // A's terminal must not close the turn C still owns.
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-2" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
+        .await;
     assert_eq!(
         log.active_turn().as_deref(),
         Some("req-1"),
@@ -800,13 +758,10 @@ async fn a_failed_newer_steer_does_not_hand_the_turn_to_the_older_run() {
     );
 
     // C's queued run takes over and closes the turn.
-    log.ingest("peri/agent_event", &queued_run_started("req-3"))
+    log.ingest("session/update", &queued_run_started("req-3"))
         .await;
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-3" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-3", "end_turn"))
+        .await;
 
     assert_eq!(log.active_turn(), None);
     let terminals: Vec<_> = drain(&mut events)
@@ -844,12 +799,9 @@ async fn a_rolled_back_steer_still_lets_the_adopted_run_close_the_turn() {
     drain(&mut events);
 
     assert_eq!(log.note_steer(), 1);
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "cancelled", "requestId": "req-1" }),
-    )
-    .await;
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
+        .await;
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
 
     assert_eq!(log.note_steer(), 2);
@@ -860,11 +812,8 @@ async fn a_rolled_back_steer_still_lets_the_adopted_run_close_the_turn() {
         "the adopted run owns the turn"
     );
 
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-2" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
+        .await;
 
     assert_eq!(log.active_turn(), None);
     let terminals: Vec<_> = drain(&mut events)
@@ -903,12 +852,9 @@ async fn a_rolled_back_steer_does_not_replay_the_prompts_terminal_for_a_live_run
     // The steered prompt attempt's terminal is retained; a queued run owns the
     // turn from then on.
     assert_eq!(log.note_steer(), 1);
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "cancelled", "requestId": "req-1" }),
-    )
-    .await;
-    log.ingest("peri/agent_event", &queued_run_started("req-2"))
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
+        .await;
+    log.ingest("session/update", &queued_run_started("req-2"))
         .await;
 
     // A later steer is rolled back, then the first one too: the set is empty,
@@ -928,11 +874,8 @@ async fn a_rolled_back_steer_does_not_replay_the_prompts_terminal_for_a_live_run
         "the prompt's cancelled terminal must not be replayed"
     );
 
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "end_turn", "requestId": "req-2" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-2", "end_turn"))
+        .await;
 
     assert_eq!(log.active_turn(), None);
     let terminals: Vec<_> = drain(&mut events)

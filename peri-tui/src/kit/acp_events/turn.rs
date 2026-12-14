@@ -56,7 +56,7 @@ pub(super) fn handle_turn_done(state: &mut BridgeState) {
     state.publish_barrier();
     super::render::push_acp_state(state);
 
-    // REQ-C02 / A12: 手动 Compact 完成后**不再**触发完整 session/load 重放。
+    // REQ-C02 / A12: 手动 Compact 完成后**不再**触发完整 session/resume 重放。
     // 已加载的历史窗口、翻页进度与阅读位置原样保留——模型上下文收缩不等于界面
     // 删除历史。Compact 提示由 handle_compact_completed 直接注入当前视图
     // （inject_system_note），本次 flush 把它并入 committed；因此这里只清标志，
@@ -72,12 +72,12 @@ pub(super) fn handle_turn_done(state: &mut BridgeState) {
         tracing::info!(
             session_id = %state.active_session_id,
             committed_len = state.committed.len(),
-            "TurnDone: compact completed, history window kept (no session/load)"
+            "TurnDone: compact completed, history window kept (no session/resume)"
         );
     }
 
     // (g) C1: agent 完成本轮——drain INPUT_BUFFER，按顺序重新提交。
-    // 排队输入与本轮结束之间不再有异步 session/load 竞争（thread 切换的重放
+    // 排队输入与本轮结束之间不再有异步 session/resume 竞争（thread 切换的重放
     // 仍由 ThreadLoadDispatcher 在同步边界取得 load reservation，见
     // thread_load_consumer.rs）。
     super::render::drain_input_buffer();

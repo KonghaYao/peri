@@ -305,7 +305,7 @@ async fn fixture() -> Fixture {
         store.clone(),
         ActorServiceConfig {
             session_store_path: Some(db_path),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
     ));
     let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(

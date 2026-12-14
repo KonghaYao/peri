@@ -4,7 +4,7 @@
 
 ## 1. 进入条件
 
-普通 `session/load` 或 `session/resume` 进入恢复流程。进程启动、列表、只读历史浏览、创建新会话及 fork 均不触发旧工作的恢复。进入一个根的子树只检查该范围；已在线的执行沿用原实例。父会话可以空闲，只有有工作意图的 child 续跑。[宿主入口](../../peri-acp/src/host/recovery/wiring.rs)
+普通 `session/resume` 进入恢复流程。进程启动、列表、只读历史浏览、创建新会话及 fork 均不触发旧工作的恢复。进入一个根的子树只检查该范围；已在线的执行沿用原实例。父会话可以空闲，只有有工作意图的 child 续跑。[宿主入口](../../peri-acp/src/host/recovery/wiring.rs)
 
 ## 2. 持久事实
 

@@ -523,7 +523,7 @@ async fn model_config_update_invalidates_saved_context_usage() {
         "session/config_update",
         &json!({
             "sessionId": harness.session_id,
-            "configId": "model",
+            "type":"id","configId": "model",
             "value": alias,
         }),
         &mut sessions,

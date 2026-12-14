@@ -87,7 +87,7 @@ async fn test_replay_persisted_history_publishes_final_assistant_in_order() {
     use crate::acp_client::AcpNotification;
     use crate::kit::atoms::VIEW_MODELS;
     use crate::kit::tui_render_unit::TuiRenderUnit;
-    use agent_client_protocol_schema::v1::SessionNotification;
+    use agent_client_protocol_schema::v2::UpdateSessionNotification;
     use peri_acp::dispatch::{ReplayError, ReplaySender, replay_persisted_session_history};
     use peri_acp_types::PeriCaps;
     use peri_acp_types::messages::BaseMessage;
@@ -99,7 +99,7 @@ async fn test_replay_persisted_history_publishes_final_assistant_in_order() {
     struct WireSender(mpsc::Sender<AcpNotification>);
     #[async_trait::async_trait]
     impl ReplaySender for WireSender {
-        async fn send(&self, notif: SessionNotification) -> Result<(), ReplayError> {
+        async fn send(&self, notif: UpdateSessionNotification) -> Result<(), ReplayError> {
             self.0
                 .send(AcpNotification::SessionUpdate {
                     session_id: notif.session_id.to_string(),

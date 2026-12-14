@@ -14,11 +14,11 @@ describe("transport independent session view", () => {
         const source = new ChatDocument();
         source.accept(update("user_message_chunk", { content: { type: "text", text: "Build" } }));
         source.accept(update("agent_message_chunk", { content: { type: "text", text: "Done" } }));
-        source.accept(update("tool_call", {
+        source.accept(update("tool_call_update", {
             toolCallId: "tool-1", title: "Read", status: "completed",
             arguments: { path: "README.md" }, result: { contentText: "File" },
         }));
-        source.accept(update("plan", { entries: [{ content: "Inspect", status: "in_progress", _meta: { activeForm: "Inspecting" } }] }));
+        source.accept(update("plan_update", { plan: { planId: "session-plan", type: "items", entries: [{ content: "Inspect", status: "in_progress", _meta: { activeForm: "Inspecting" } }] } }));
         source.accept({ jsonrpc: "2.0", method: "peri/unstable_event", params: { sessionId: "s1", event: "bg-task-snapshot", data: {
             revision: 1, tasks: [{ task_id: "task-1", status: "running", kind: "shell", summary: "Checking" }],
         } } });

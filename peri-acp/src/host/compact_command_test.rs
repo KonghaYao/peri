@@ -35,13 +35,7 @@ fn enable_compact_command(ctx: &mut SessionContext, model: Arc<dyn Model>) {
 async fn run_manual_compact(ctx: SessionContext, sessions: SharedSessions) -> serde_json::Value {
     let (client, server) = mpsc::mpsc_transport_pair();
     let caps = Arc::new(dashmap::DashMap::new());
-    caps.insert(
-        ctx.session_id.clone(),
-        PeriCaps {
-            agent_event_done: true,
-            ..Default::default()
-        },
-    );
+    caps.insert(ctx.session_id.clone(), PeriCaps::default());
     let mut turn = crate::host::executor_flow_tests::compact_history_tests::make_compact_turn(
         &ctx, &sessions, false,
     )
@@ -83,11 +77,14 @@ async fn run_manual_compact(ctx: SessionContext, sessions: SharedSessions) -> se
             .unwrap()
             .unwrap();
         if let IncomingMessage::Notification { method, params } = notification {
-            if method == "peri/agent_event_done" {
+            if method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle"
+            {
                 assert_eq!(params["sessionId"], ctx.session_id);
                 assert_eq!(
-                    params["stopReason"], response["stopReason"],
-                    "done 通知与 PromptResponse 必须表达同一终态"
+                    params["update"]["stopReason"], response["stopReason"],
+                    "done 通知与 TurnResult 必须表达同一终态"
                 );
                 break;
             }

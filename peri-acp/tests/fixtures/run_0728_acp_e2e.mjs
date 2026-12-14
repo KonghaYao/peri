@@ -273,9 +273,11 @@ function spawnPeri() {
 function createRpc(child) {
   let nextId = 1;
   const pending = new Map();
+  let turn;
   let transportError;
   function disconnect(error) {
     transportError ??= error;
+    turn?.reject(transportError);
     for (const waiter of pending.values()) waiter.reject(transportError);
     pending.clear();
   }
@@ -329,6 +331,10 @@ function createRpc(child) {
       });
       if (message.method === "session/update") {
         const update = message.params?.update ?? {};
+        if (turn && message.params?.sessionId === turn.sessionId && update.sessionUpdate === "state_update") {
+          if (update.state === "running" || update.state === "requires_action") turn.started = true;
+          if (update.state === "idle" && turn.started) turn.resolve(update.stopReason);
+        }
         if (update.sessionUpdate === "tool_call_update") {
           report.timeline.push({
             at: new Date().toISOString(),
@@ -473,6 +479,30 @@ function createRpc(child) {
   }
 
   const rpc = {
+    // PromptResponse acknowledges insertion. Its frame can arrive on either
+    // side of the state updates, so observe this session before writing.
+    async prompt(sessionId, prompt) {
+      let timer;
+      const idle = new Promise((resolve, reject) => {
+        turn = { sessionId, started: false, resolve, reject };
+        timer = setTimeout(() => reject(new Error("timeout waiting for idle state")), 60_000);
+      });
+      try {
+        const receipt = rpc.request("session/prompt", { sessionId, prompt }).then((result) => {
+          if (typeof result?.messageId !== "string" || !result.messageId) {
+            throw new Error("session/prompt returned no messageId");
+          }
+          note("prompt_response", { messageId: result.messageId });
+          return result;
+        });
+        const [response, stopReason] = await Promise.all([receipt, idle]);
+        if (stopReason !== "end_turn") throw new Error(`unexpected idle stop reason: ${stopReason}`);
+        return { messageId: response.messageId, stopReason };
+      } finally {
+        clearTimeout(timer);
+        turn = undefined;
+      }
+    },
     request(method, params, timeoutMs = 60_000) {
       if (transportError) return Promise.reject(transportError);
       const id = nextId++;
@@ -532,17 +562,13 @@ async function main() {
     peer = spawnPeri();
     const rpc = createRpc(peer.child);
     const init = await rpc.request("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-        ...(scenario === "no_interaction_host"
-          ? {}
-          : { elicitation: { form: {}, url: {} } }),
-      },
-      clientInfo: { name: "peri-0728-e2e", version: "1.0.0" },
+      protocolVersion: 2,
+      capabilities: scenario === "no_interaction_host" ? {} : { elicitation: { form: {}, url: {} } },
+      info: { name: "peri-0728-e2e", version: "1.0.0" },
     });
-    if (init?.protocolVersion !== 1) throw new Error("initialize did not negotiate ACP version 1");
+    if (init?.protocolVersion !== 2 || !init.info?.name || !init.info?.version) {
+      throw new Error("initialize did not negotiate ACP v2 with agent info");
+    }
     note("acp_initialize", { protocolVersion: init.protocolVersion });
 
     const session = await rpc.request("session/new", {
@@ -565,19 +591,8 @@ async function main() {
       }
     }
 
-    const prompt = await rpc.request(
-      "session/prompt",
-      {
-        sessionId,
-        prompt: [{ type: "text", text: "run the fixture tool" }],
-      },
-      60_000,
-    );
-    report.prompt = prompt;
-    note("prompt_response", { stopReason: prompt?.stopReason ?? null });
-    if (prompt?.stopReason !== "end_turn") {
-      throw new Error(`session/prompt did not end the fixture turn: ${JSON.stringify(prompt)}`);
-    }
+    report.prompt = await rpc.prompt(sessionId, [{ type: "text", text: "run the fixture tool" }]);
+    await rpc.request("session/close", { sessionId });
   } catch (error) {
     report.acpErrors.push({ kind: "driver_error", error: String(error) });
   } finally {
@@ -704,7 +719,8 @@ async function main() {
       report.mcp.executions === 1 &&
       executions[0]?.name === "plain_echo" &&
       report.elicitations.length === 0 &&
-      report.acpErrors.some((entry) => entry.kind === "non_interactive_client"),
+      calls.some((call) => call.name === "request_approval" && call.inputResponses == null) &&
+      !report.acpRequests.some((entry) => entry.method === "elicitation/create"),
     legacy_handshake: () => {
       const initialize = records.filter((record) => record.event === "initialize");
       return (
@@ -728,7 +744,6 @@ async function main() {
   };
   const check = Object.hasOwn(scenarioChecks, scenario) && scenarioChecks[scenario];
   for (const { kind, error } of report.acpErrors) {
-    if (scenario === "no_interaction_host" && kind === "non_interactive_client") continue;
     report.reasons.push(error ?? kind);
   }
   if (!check) {

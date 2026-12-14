@@ -2,8 +2,8 @@
 
 mod history;
 mod notification;
-mod stdio_preview_config;
-mod stdio_preview_input;
+mod stdio_input;
+mod tasks;
 
 use std::sync::Arc;
 
@@ -23,9 +23,7 @@ use super::PromptLocks;
 use super::SharedSessions;
 use crate::transport::types::{AcpError, IncomingMessage, RequestId};
 
-pub(in crate::host) use server_loop::{
-    cleanup_incomplete_error_session_id, cleanup_incomplete_session_id, ServerLoop,
-};
+pub(in crate::host) use server_loop::{cleanup_incomplete_error_session_id, ServerLoop};
 
 #[path = "server_loop/server_loop.rs"]
 #[expect(

@@ -156,7 +156,7 @@ async fn prepare_live_shared(
         .session_resources
         .inspect_availability(Some(&id))
         .await
-        .map_err(crate::host::workspace::resource_error)?;
+        .map_err(|error| super::availability_error(&id, error))?;
     use peri_acp_types::session_resources::{
         AccessMode, ExecutionAvailability, SessionResourceError, SessionResourceErrorKind,
     };

@@ -18,7 +18,7 @@
 //
 // S9a3b1 makes the tool command a function of the *input*: the last user
 // message may carry `[[tool:<name>]]`, resolved against `PERI_STUB_COMMANDS`
-// (a JSON object of name -> shell command). That turn-scoped decision is
+// (shell commands or Read, Write and AskUserQuestion requests). The decision is
 // stateless and concurrency-safe: a tool call is emitted only while the
 // conversation after the directive-bearing user message has no `tool` result
 // yet, so several sessions can interleave turns on one stub. The legacy
@@ -66,7 +66,7 @@ const REMEMBER_CODE = /^Remember the verification code ([a-f0-9]{32}) for our ne
 const RECALL_CODE = 'What verification code did I give you? Reply with the code only.';
 const CODE_ACKNOWLEDGEMENT = 'stub-code-saved';
 
-/** `PERI_STUB_COMMANDS` is a JSON object of directive name -> shell command. */
+/** A directive selects a shell command or a structured workspace Read/Write call. */
 function parseCommands(raw) {
   if (raw === undefined || raw.trim().length === 0) return {};
   let parsed;
@@ -82,16 +82,28 @@ function parseCommands(raw) {
   }
   const commands = {};
   for (const [name, command] of Object.entries(parsed)) {
-    if (!/^[A-Za-z0-9._-]+$/.test(name) || typeof command !== 'string' || command.trim().length === 0) {
+    const shell = typeof command === 'string' && command.trim().length > 0;
+    const file = ['Read', 'Write'].includes(command?.tool)
+      && typeof command.arguments?.file_path === 'string'
+      && (command.tool === 'Read' || typeof command.arguments.content === 'string');
+    const ask = command?.tool === 'AskUserQuestion' && Array.isArray(command.arguments?.questions)
+      && command.arguments.questions.length > 0 && command.arguments.questions.length <= 4;
+    const expected = command?.expectResult;
+    if (!/^[A-Za-z0-9._-]+$/.test(name) || !(shell || file || ask)
+        || (expected !== undefined && (typeof expected !== 'string' || !expected))) {
       console.error(`[model-stub] invalid PERI_STUB_COMMANDS entry: ${JSON.stringify(name)}`);
       process.exit(2);
     }
-    commands[name] = command;
+    commands[name] = shell ? { tool: 'Bash', arguments: { command } } : command;
   }
   return commands;
 }
 
 const COMMANDS = parseCommands(process.env.PERI_STUB_COMMANDS);
+const cron = process.env.PERI_STUB_CRON_CHECK === '1'
+  ? (await import('../../scripts/verification/swarm_mini_cron.mjs')).cronProbe()
+  : undefined;
+if (cron) Object.assign(COMMANDS, cron.commands);
 
 const state = {
   mainCalls: 0,
@@ -157,12 +169,12 @@ function toolNames(body) {
  * The workspace tool is exposed directly (`Bash`) when the session workspace is
  * a remote MCP; keep the `mcp__<server>__Bash` fallback for other assemblies.
  */
-function bashToolName(body) {
+function workspaceToolName(body, tool) {
   const names = toolNames(body);
   return (
-    names.find((name) => name === 'Bash') ??
-    names.find((name) => name.endsWith('__Bash')) ??
-    names.find((name) => name.toLowerCase().endsWith('bash')) ??
+    names.find((name) => name === tool) ??
+    names.find((name) => name.endsWith(`__${tool}`)) ??
+    (tool === 'Bash' ? names.find((name) => name.toLowerCase().endsWith('bash')) : null) ??
     null
   );
 }
@@ -335,6 +347,23 @@ function sendToolCallCompletion(response, { id, model, callId, toolName, argumen
   });
 }
 
+// Opt into the OpenAI usage-only chunk for metering tests. Other probes rely
+// on the default stream ending without any provider usage report.
+function endStream(response, id, model) {
+  if (process.env.PERI_STUB_STREAM_USAGE === '1') {
+    const chunk = {
+      id,
+      object: 'chat.completion.chunk',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [],
+      usage: { prompt_tokens: 37, completion_tokens: 5, total_tokens: 42 },
+    };
+    response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  }
+  response.end('data: [DONE]\n\n');
+}
+
 /**
  * OpenAI chat-completions streaming shape for one tool call: the first chunk
  * carries `id`/`type`/`name`, the second carries the full argument string, and
@@ -385,7 +414,7 @@ async function sendToolCallSse(response, { id, model, callId, toolName, argument
       completionChunk({ id, model, delta: {}, finishReason: 'tool_calls' }),
     )}\n\n`,
   );
-  response.end('data: [DONE]\n\n');
+  endStream(response, id, model);
 }
 
 async function sendSse(response, { id, model, text }) {
@@ -412,7 +441,7 @@ async function sendSse(response, { id, model, text }) {
       completionChunk({ id, model, delta: {}, finishReason: 'stop' }),
     )}\n\n`,
   );
-  response.end('data: [DONE]\n\n');
+  endStream(response, id, model);
 }
 
 async function handleChat(_request, response, body) {
@@ -441,6 +470,7 @@ async function handleChat(_request, response, body) {
   const index = state.mainCalls;
   const directiveText = directiveTextOf(body);
   const messages = messagesOf(body);
+  cron?.observe(messages, messageText);
   const turnStart = currentTurnStart(body);
   const turnText = messageText(messages[turnStart]?.content).trim();
   const rememberingCode = REMEMBER_CODE.test(turnText);
@@ -448,9 +478,9 @@ async function handleChat(_request, response, body) {
   // The reply digest follows the turn's own directive text, not the trailing
   // `<system-reminder>` user message (which is identical for every turn).
   const userText = rememberingCode || recallingCode ? turnText : directiveText ?? lastUserText(body);
-  const bashName = bashToolName(body);
   const directive = directiveText === null ? null : directiveOf(directiveText);
   const directiveCommand = directive === null ? undefined : COMMANDS[directive];
+  const toolName = workspaceToolName(body, directiveCommand?.tool ?? 'Bash');
   if (directive !== null && directiveCommand === undefined) {
     state.otherCalls += 1;
     state.otherRequests.push({
@@ -461,11 +491,11 @@ async function handleChat(_request, response, body) {
     console.error(`[model-stub] main call #${index} unknown tool directive ${directive}`);
     return sendJson(response, 400, { error: { message: `unknown tool directive: ${directive}` } });
   }
-  if (directiveCommand !== undefined && bashName === null) {
+  if (directiveCommand !== undefined && toolName === null) {
     state.otherCalls += 1;
     state.otherRequests.push({
       model,
-      reason: `tool directive ${directive} without a Bash tool`,
+      reason: `tool directive ${directive} without a ${directiveCommand.tool} tool`,
       at: new Date().toISOString(),
     });
   }
@@ -473,18 +503,17 @@ async function handleChat(_request, response, body) {
   // turn of every session. The legacy path applies the same per-turn rule: one
   // tool call per user message, no process restart needed.
   const directiveTurn =
-    directiveCommand !== undefined && bashName !== null && !toolResultSinceDirective(body);
+    directiveCommand !== undefined && toolName !== null && !toolResultSinceDirective(body);
   const legacyTurn =
-    TOOL_FALLBACK_ENABLED && bashName !== null && !toolResultSinceTurnStart(body);
+    TOOL_FALLBACK_ENABLED && toolName !== null && !toolResultSinceTurnStart(body);
   if (directiveTurn || (directiveCommand === undefined && legacyTurn)) {
     state.toolCalls += 1;
     const callId = `call_stub_${index}`;
-    const command = directiveTurn ? directiveCommand : TOOL_COMMAND;
-    const argumentsText = JSON.stringify({ command });
+    const argumentsText = JSON.stringify(directiveTurn ? directiveCommand.arguments : { command: TOOL_COMMAND });
     state.turns.push({
       n: index,
       kind: 'tool_call',
-      toolName: bashName,
+      toolName,
       callId,
       arguments: argumentsText,
       directive,
@@ -496,11 +525,11 @@ async function handleChat(_request, response, body) {
     });
     if (state.turns.length > MAX_TURNS) state.turns.shift();
     console.error(
-      `[model-stub] main call #${index} model=${model} tool=${bashName} arguments=${argumentsText}`,
+      `[model-stub] main call #${index} model=${model} tool=${toolName} arguments=${argumentsText}`,
     );
     const id = `chatcmpl-stub-tool-${index}`;
-    if (stream) return sendToolCallSse(response, { id, model, callId, toolName: bashName, argumentsText });
-    return sendToolCallCompletion(response, { id, model, callId, toolName: bashName, argumentsText });
+    if (stream) return sendToolCallSse(response, { id, model, callId, toolName, argumentsText });
+    return sendToolCallCompletion(response, { id, model, callId, toolName, argumentsText });
   }
 
   let reply = replyFor(userText, index);
@@ -514,6 +543,13 @@ async function handleChat(_request, response, body) {
     lastUserText: userText.slice(0, 400),
     toolNames: toolNames(body),
     toolResultSeen: hasToolResult(body),
+    // Keep user answers out of the diagnostic endpoint. Check only the tool
+    // result on this turn, never a previous reply or the user's own prompt.
+    ...(directiveCommand?.expectResult ? {
+      resultMatches: messages.slice(turnStart + 1).some((message) =>
+        (message?.role === 'tool' || message?.role === 'function')
+          && messageText(message.content).includes(directiveCommand.expectResult)),
+    } : {}),
     messageCount: messagesOf(body).length,
     stream,
     at: new Date().toISOString(),
@@ -570,6 +606,7 @@ const server = http.createServer(async (request, response) => {
       otherCalls: state.otherCalls,
       toolCalls: state.toolCalls,
       directives: Object.keys(COMMANDS),
+      cron: cron?.status,
       turns: state.turns,
       otherRequests: state.otherRequests,
     });

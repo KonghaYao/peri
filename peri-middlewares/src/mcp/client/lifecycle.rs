@@ -436,8 +436,19 @@ impl McpClientPool {
         for process in self.processes.lock().iter() {
             process.begin_close();
         }
+        // Keep only committed in-process clients alive until their subscription
+        // tasks have stopped. Other services still receive cancellation here.
+        {
+            let builtins = self.builtin_server_tasks.lock();
+            let services = self.services.lock();
+            for name in builtins.keys() {
+                if let Some(service) = services.get(name) {
+                    service.defer_builtin_close();
+                }
+            }
+        }
         for service in self.shared_services.lock().iter() {
-            service.begin_close();
+            service.begin_pool_shutdown();
         }
     }
 

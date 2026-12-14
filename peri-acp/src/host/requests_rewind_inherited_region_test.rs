@@ -276,7 +276,7 @@ async fn test_rewind_with_an_inherited_region_only_clears_own_archived_prefix() 
         crate::host::requests::tests::rewind_cases::agent_events(&mock, "rewind_completed");
     assert_eq!(events.len(), 1);
     let event_messages: Vec<BaseMessage> =
-        serde_json::from_str(events[0]["messages_json"].as_str().unwrap()).unwrap();
+        serde_json::from_value(events[0]["messages"].clone()).unwrap();
     assert_eq!(
         event_messages
             .iter()

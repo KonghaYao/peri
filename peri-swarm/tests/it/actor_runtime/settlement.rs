@@ -37,7 +37,7 @@ async fn a_failed_session_projects_its_latest_turn_error() {
     let service = ProductionSwarmService::with_commands(
         store.clone(),
         None,
-        AcpSwarmService::new(store, ActorServiceConfig::default()).defer_turn_execution(),
+        AcpSwarmService::new(store, ActorServiceConfig::cluster_closed()).defer_turn_execution(),
     );
     let view = service.retrieve_session(&logical).await.expect("retrieve");
     assert_eq!(view.status, SessionStatus::Failed);
@@ -93,7 +93,7 @@ async fn startup_settlement_closes_turns_left_by_a_previous_host() {
 
     // Mini assembly: the startup scan belongs to the directory, not to a key.
     let factory =
-        SessionFactory::per_activation(store.clone(), ActorServiceConfig::default(), None);
+        SessionFactory::per_activation(store.clone(), ActorServiceConfig::cluster_closed(), None);
     let directory = Arc::new(LocalSessionDirectory::new(factory, store.clone()));
     assert_eq!(directory.settle_ownerless_sessions().await.unwrap(), 1);
     let service =

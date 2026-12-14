@@ -357,7 +357,7 @@ impl TurnJob {
                     runtime.log.finish_turn(request_id, outcome).await;
                 } else if !steered {
                     // The prompt reply is **not** the turn terminal:
-                    // `peri/agent_event_done`, ingested in item order, is.
+                    // an idle `session/update`, ingested in item order, is.
                     // Closing on the reply flushed live streams as
                     // `complete:true` while the session's items were still
                     // queued, then discarded the real terminal as late and left
@@ -368,7 +368,7 @@ impl TurnJob {
                         request_id = %request_id,
                         stop_reason = ?reply.stop_reason,
                         pending_tasks = reply.pending_tasks,
-                        "session/prompt replied; waiting for the turn terminal"
+                        "_peri/turn replied; waiting for the turn terminal"
                     );
                     if !runtime
                         .log

@@ -1,10 +1,48 @@
 # peri-swarm-mini
 
-Mini 用于单机开发和本地验证。Swarm 在一个进程中调度会话，PostgreSQL 与 Sandbox 独立运行。正式部署使用 [Cluster](../README.md)。现行差异见[托管宿主](../../docs/design/60-swarm-host.md)，共享实现的目标与验收边界见[会话调度](../../docs/design/65-swarm-session-scheduling.md)。
+Mini 适合**单操作者、单租户、可信调用方**。网关在一个进程内调度会话。持有 API key 的人可以在
+`type=none` 会话的工作目录读写文件，还可能通过内置工作区、插件、settings hooks 或 stdio MCP
+执行本机命令。每个会话默认有自己的目录，仍共享网关进程的系统权限。只向可信调用方提供
+Bearer，保护模型配置和项目文件。多副本演练见 [Cluster Compose](../README.md)。
 
-## 裸机启动
+## 本机启动（bare metal）
 
-准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。Mini 跳过 Rivet 环境变量，使用本机调度。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat`、`bash` 和 `rg`，在 macOS 使用 `sandbox-exec`。
+详细的启动、停止、恢复与故障排查见 [Mini 本机运行指南](../../docs/reference/swarm-mini.md)。
+
+在仓库根目录准备 Python 3、mise、`~/.peri/settings.json`（参照[模型模板](config/settings.example.json)），
+并把 `peri-sandbox` 和 `peri-swarm` 放入 PATH 或构建到 `target/release`。默认启用 SRT，
+Linux 需要 `bwrap`、`socat`、`bash` 和 `rg`，macOS 使用 `sandbox-exec`。
+
+```bash
+scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox
+scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features
+mise run mini up
+```
+
+`up` 在前台运行。Mini 使用 [pgx.dev](https://pgx.dev/) 的 PGX，项目已更名为
+[PGBoxDB](https://github.com/pgrundev/pgboxdb)。本机与 Compose 使用相同的 0.2.0 发行包。
+启动器依次启动 PGBoxDB、创建两个持久库、启动 Sandbox 和网关，通过健康与依赖检查后才报告就绪。
+三个端口分别是回环地址上的 5432、8081、8080。首次在线启动会按需下载并校验发行包。
+按 Ctrl-C 退出，或在另一个终端运行下列命令。也可直接用 `python3 scripts/mini.py` 替代 `mise run mini`。
+
+```bash
+mise run mini status
+mise run mini logs
+mise run mini down
+```
+
+状态目录默认是 `PERI_MINI_DATA=$HOME/.local/state/peri-mini`。其中 `env`（0600）保存自动生成的
+独立凭据，`machine-id` 持续标识本机，日志分别为 `pgboxdb.log`、`sandbox.log`、`gateway.log`。
+`down` 保留数据。**仅在明确要销毁本地状态且已备份后**使用 `mise run mini reset --yes`。
+该命令只删除已停止、带 supervisor 标记的专用目录。首次启动前已存在状态或额外文件的目录
+不会自动获得标记，不能用此命令清空。后来在顶层加入额外文件也会阻止重置。
+
+离线部署时在同平台上执行 `bash deploy/peri-swarm-mini/install-pgboxdb.sh`，复制完整安装目录，
+将其中的 `bin` 加入 PATH。`mise run mini preflight --offline` 检查安装、配置与端口。
+`mise run mini up --offline` 要求已预置。模型和外部工具可能仍需联网。
+详情见[数据库选择](../../docs/reference/swarm-mini.md#数据库选择)。
+
+### 构建与配置预检
 
 `peri-swarm` 的 feature 决定编入哪些能力：`rivet` 是 Cluster 的 actor 宿主，`telemetry` 是 OTLP/HTTP 导出，`full = ["rivet", "telemetry"]` 是默认值。Mini 只需要网关，因此精简构建固定 `--no-default-features`；要在 Mini 里启用 OTLP，用 `--no-default-features --features telemetry`，它与完整构建的 `--mini` 走同一个初始化。没有 `telemetry` feature 时，如果设置了任一 `OTEL_EXPORTER_OTLP_*_ENDPOINT`（且 `OTEL_SDK_DISABLED` 不是 `true`），进程会启动失败并只报变量名，不会静默无遥测。
 
@@ -19,49 +57,10 @@ peri-swarm check-config --mini --json --compare baseline.json
 
 `--probe` 的状态库检查要求当前 `swarm_meta` schema，首次部署（空库）会报 `failed`，因此首次启动前用默认预检；数据库初始化完成后可加 `--probe` 复验。报告与错误只含变量名、布尔、枚举与库 `target()`，不含 API key、DSN 密码、沙箱 token 或 settings 密钥。字段与退出码见 [网关说明](../../peri-swarm/README.md#配置预检check-config)。
 
-`pgx` 是外部工具，PostgreSQL 由 pgx 在首次启动时下载，不随网关发布。本目录的 [mise.toml](mise.toml) 声明上游 pgx 原生发行包，裸机和镜像共用锁文件，先在该目录安装：
-
-```bash
-cd deploy/peri-swarm-mini
-mise install --locked github:usecontextlayer/pgx
-```
-
-pgx 0.3.0 的 PostgreSQL 是 **18**。旧 Mini 镜像的 17.12 数据卷不能直接复用：数据目录版本不匹配会让启动失败，需重建数据卷，或先用旧版本 `pg_dump` 后导入。首次启动需要出网：pgx 先下载自身平台二进制，再通过 GitHub 下载 PostgreSQL 18 安装包并安装/启用 `pg_search`，缓存位于 `$HOME/.theseus/postgresql`。`pgx start` 前台运行时会向 stdout 打印含密码的连接 URL，不要把它写进日志或提交。密码和状态 sidecar 由 pgx 放在数据目录同级：`<data-dir>.pgx-password` 与 `<data-dir>.pgx-state.json`（0600）。
-
-先保存状态目录，运行以下三段命令，每段使用一个终端。终端启动前加载同一份环境配置。模型配置沿用 `~/.peri/settings.json`。以下命令都在 `deploy/peri-swarm-mini` 目录执行，`mise exec` 使用该目录的 `mise.toml`。
-
-```bash
-export PERI_MINI_DATA="$HOME/.local/state/peri-mini"
-mkdir -p "$PERI_MINI_DATA/workspace"
-mise exec -- pgx start --data-dir "$PERI_MINI_DATA/pg" \
-  --host 127.0.0.1 --port 5432
-```
-
-```bash
-export PERI_MINI_DATA="$HOME/.local/state/peri-mini"
-export PERI_SWARM_BUN_TOKEN='<生成的沙箱凭据>'
-export PERI_SWARM_SANDBOXES_ROOT="$PERI_MINI_DATA/sandboxes"
-peri-sandbox serve
-```
-
-```bash
-export PERI_MINI_DATA="$HOME/.local/state/peri-mini"
-PGX_URL="$(mise exec -- pgx url --data-dir "$PERI_MINI_DATA/pg")"
-PSQL="$(find "$HOME/.theseus/postgresql" -type f -path '*/bin/psql' | sort | tail -n 1)"
-for db in peri_session peri_swarm_state; do
-  if [ "$("$PSQL" "$PGX_URL" -tAc "SELECT 1 FROM pg_database WHERE datname = '$db'")" != "1" ]; then
-    "$PSQL" "$PGX_URL" -c "CREATE DATABASE \"$db\""
-  fi
-done
-export PERI_SWARM_BUN_TOKEN='<同一个沙箱凭据>'
-export PERI_SWARM_API_KEY='<独立生成的网关凭据>'
-export PERI_SWARM_MACHINE_ID='<此部署固定的 UUID>'
-export PERI_SWARM_WORKSPACE_ROOT="$PERI_MINI_DATA/workspace"
-export PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081
-export PERI_SWARM_SESSION_STORE="${PGX_URL%/postgres}/peri_session"
-export PERI_SWARM_STATE_STORE="${PGX_URL%/postgres}/peri_swarm_state"
-peri-swarm
-```
+本机自动生成的沙箱凭据名为 `PERI_SWARM_BUN_TOKEN`。手工启动二进制时使用同一份凭据和两个不同的
+数据库，并在启动网关前配置 `PERI_SWARM_MACHINE_ID`、`PERI_SWARM_WORKSPACE_ROOT`、
+`PERI_SWARM_API_KEY` 等[部署变量](../../peri-swarm/README.md)。请保护 `pgboxdb/config.json` 和
+`pgboxdb url` 的输出，两者均包含数据库密码。
 
 网关 `GET http://127.0.0.1:8080/healthz` 可检查进程。OpenAI Agents 客户端使用网关地址和 `PERI_SWARM_API_KEY`。连接、会话与流式读取的完整流程见 [外部 Agent 接入指南](../../docs/reference/swarm-agent-integration.md)。普通工作区显式裸跑时使用 `peri-sandbox serve --disabled-srt`。
 
@@ -113,18 +112,97 @@ Vault 会话不参与启动扫描，仍由 Vault 的专用 stop/opening fence �
 步骤、样例 manifest、清单生成与无 Herdr 本地模拟见
 [peri-sandbox-herdr](../peri-sandbox-herdr/README.md)。
 
-## Vault
+## Compose 常驻运行
 
-Vault 使用同一份 Rust Sandbox，在启用的 Linux 宿主上以独立根和私有 Unix socket 运行。启动参数和接管要求见 [Rust Vault 运行时](../../docs/design/68-sandbox-vault-runtime.md#裸机启用)。
+[Compose 配置](docker-compose.yml) 启动两个容器。网关镜像包含 `peri-swarm --mini` 和
+经过 SHA-256 校验的 PGBoxDB 0.2.0 完整发行包。首次启动在网关卷中初始化 PGX，使用
+`full` 持久化模式，同一实例中的 `peri_session` 和 `peri_swarm_state` 均不设过期时间。
+独立的 `peri-sandbox` 容器为
+`openai_hosted` 会话管理工作目录，默认不挂载宿主仓库。启动前确认 Docker Compose v2、
+OpenSSL 可用，构建时能访问发行包和基础镜像。
 
-## 可选容器运行
+以下命令用于全新部署。已有部署请保留现有密钥和配置。先在仓库根目录运行第一段，再编辑
+`config/settings.json`，填入实际的 provider 凭据、地址和模型名称，替换全部模板标记。
 
-保留 [Compose 配置](docker-compose.yml) 以便使用容器运行相同的 Rust Mini。网关镜像包含 Mini 与外部 pgx 二进制，不含 node、mise 或 PostgreSQL；首次启动在容器内下载 PostgreSQL 18 与 `pg_search` 到数据卷，需要出网。执行镜像包含 peri-sandbox。运行 Vault 的宿主需要为执行服务委派可写的 cgroup v2。
+```bash
+cd deploy/peri-swarm-mini
+umask 077
+(
+  set -euC
+  api_key="$(openssl rand -hex 32)"
+  sandbox_token="$(openssl rand -hex 32)"
+  sed -e "s/^PERI_SWARM_API_KEY=$/PERI_SWARM_API_KEY=$api_key/" \
+      -e "s/^PERI_SANDBOX_TOKEN=$/PERI_SANDBOX_TOKEN=$sandbox_token/" .env.example > .env
+  cat config/settings.example.json > config/settings.json
+)
+```
 
-镜像默认用 `--no-default-features` 构建（无 Rivet、无 OTLP）。需要 Mini + OTLP 时改构建参数，产物仍是 Mini：
+两个 Bearer 各自至少 16 个可见 ASCII 字符，不含空白，不能相同。`.env` 用 `PERI_SWARM_API_KEY` 和
+`PERI_SANDBOX_TOKEN`。后者由 Compose 映射为两容器内相同的 `PERI_SWARM_BUN_TOKEN`，
+只用于内部服务。宿主 shell 同名变量会覆盖 `.env`。不要提交或打印包含这些值的完整 Compose 配置。
+
+`swarm_settings` 文件 secret 在网关容器内挂载到 `/run/secrets/swarm_settings`。
+Linux 上 Compose 可能保留宿主文件权限。确认容器用户可读该文件，例如在默认 UID 映射的
+Linux 上执行 `setfacl -m u:10001:r config/settings.json`。使用 rootless 或用户命名空间重映射时
+按实际映射的 UID 授权。网关在每次启动时更新卷中的 `$HOME/.peri/settings.json`（0600）。
+
+```bash
+docker compose config --quiet
+docker compose up --build -d --wait --wait-timeout 780
+docker compose ps
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+网关容器显式设置 `PERI_SWARM_BIND=0.0.0.0:8080` 和 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK=1`，
+宿主只发布 `127.0.0.1:${PERI_SWARM_PORT:-8080}`。数据库仅监听网关容器回环地址，
+Sandbox 的 8081 仅供容器内网访问。二者都不发布到宿主。网关先执行 `check-config --mini`，
+首次迁移后等待 `/healthz`，再运行 `check-config --mini --probe`，核对状态库 schema v4、
+会话库连接和 Sandbox。全部通过后容器才变为健康。后续健康检查持续访问 `/healthz`。
+排障可用 `docker compose logs --tail=100 peri-swarm-mini`。不要公开原始日志。
+客户端使用网关地址和独立的 API key，示例见[接入指南](../../docs/reference/swarm-agent-integration.md)。
+
+`docker compose down` 停止服务并保留两个数据卷。网关先排空会话再停止 PGBoxDB。
+`down -v` 会删除数据库、machine-id、沙箱及工作目录。请勿把旧 Mini 的原生 PostgreSQL 卷
+直接挂到 PGBoxDB。先备份旧卷和设置，再用新卷初始化。此流程不自动迁移旧数据。
+
+### 版本与验收
+
+| 路径 | 数据库 | 验证范围 |
+| --- | --- | --- |
+| Mini 本机运行 | PGX（PGBoxDB 0.2.0） | Linux amd64、arm64 和 macOS arm64。离线启动需要预置完整发行包 |
+| Mini Compose | 与本机相同的 PGBoxDB，Debian trixie 运行镜像 | 发布流程在原生 Linux amd64 和 arm64 上分别启动两容器。实际验收以对应镜像的工作流结果为准 |
+| Cluster Compose、Swarm 数据库 CI | 官方 `postgres:18-alpine` | [Cluster 升级说明](../README.md)。CI 的数据库契约测试不覆盖整栈 |
+| 旧原生端到端记录 | 17.12 | 仅代表旧版本的历史验证 |
+
+PGBoxDB 面向本机开发和测试。正常重启时保留工作区、机器标识和两个数据库。
+需要生产数据库保障的服务请使用 [Cluster 与 PostgreSQL 18](../README.md)。
+
+`agent-v*` 发布的二进制压缩包与 GHCR 上的 `peri-swarm-mini`、`peri-sandbox-mini` OCI 镜像
+分开构建。要在本机检查原生镜像，在仓库根目录运行以下命令（arm64 主机将末尾参数改为 `arm64`）。
+脚本创建独立的临时 Compose 项目和数据卷，验证端口、就绪、鉴权和 `type=none` 会话的创建、
+重启后读取，最后清理临时卷。测试不调用上游模型。
+
+```bash
+docker compose -f deploy/peri-swarm-mini/docker-compose.yml build
+python3 scripts/swarm-mini-image-smoke.py peri-swarm-mini:local peri-sandbox:mini amd64
+```
+
+网关镜像包含 Node 和经过摘要校验的 Workflow sidecar。构建时检查入口和运行时，镜像 smoke 还会
+向 sidecar 发送 `workflow/start`，确认一个本地脚本运行到 `workflow/done`。通过网关委派
+模型任务的完整流程需要单独验收。
+本机源码构建要使用 Workflow 时，请准备 Node，用锁定的 Bun 执行
+`scripts/build-workflow-sidecar.sh --out-dir target/release`，将校验后的资源放在网关可执行文件旁。
+
+镜像默认使用 `--no-default-features`。如需 OTLP，在仓库根目录构建相同 Mini 模式的遥测版本。
 
 ```bash
 docker build \
   --build-arg PERI_SWARM_BUILD_FEATURES="--no-default-features --features telemetry" \
   -f deploy/peri-swarm-mini/Dockerfile -t peri-swarm-mini:telemetry .
 ```
+
+## Vault
+
+Vault 仅在 Linux cgroup v2 本机路径有验证记录。Mini Compose 没有 Vault 配置，不能据此认定
+Vault 生产部署已经验收。独立根、私有 Unix socket 与接管要求见
+[Rust Vault 运行时](../../docs/design/68-sandbox-vault-runtime.md#linux-本机验证)。

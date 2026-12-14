@@ -57,7 +57,7 @@ async fn an_expired_cursor_is_rejected_without_an_initial_load() {
     // 先决条件：该游标此刻真的可用（拒绝不能来自「游标本就无效」）。
     let page = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -110,7 +110,7 @@ async fn an_expired_cursor_is_rejected_without_an_initial_load() {
 
     let error = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await

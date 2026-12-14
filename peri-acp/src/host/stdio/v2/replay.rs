@@ -1,4 +1,4 @@
-//! Replay and live-update buffering for the ACP v2 stdio preview.
+//! Replay and live-update buffering for the ACP v2 stdio transport.
 //!
 //! The host marks replayed notifications with `_meta.periReplay`; anything it
 //! emits while a replay is streaming without that marker is live activity of an
@@ -14,10 +14,10 @@ use std::collections::VecDeque;
 
 use serde_json::{json, Value};
 
-use crate::transport::types::{AcpError, IncomingMessage, RequestId};
+use crate::transport::types::{AcpError, RequestId};
 
-use super::state::{Attach, Connection, Reply, Slot};
-use super::{config, errors, lifecycle, updates, V2Stdio, CONFIG};
+use super::state::{Attach, Connection, Slot};
+use super::{errors, updates, V2Stdio};
 
 /// Upper bound on live updates parked during one replay. Past the bound the
 /// adapter drops and keeps serving; the client can resynchronize by issuing
@@ -46,20 +46,18 @@ impl Deferred {
     /// instead of parked: it is a snapshot, not an event, and the caller keeps
     /// only the newest one for a later authoritative publication.
     ///
-    /// `available_commands_update`, `config_option_update` and
-    /// `current_mode_update` replace the whole table, so only the newest per kind
-    /// is kept: the host may broadcast the same table more than once while a
-    /// load is in flight, and parking each broadcast would flush it twice.
+    /// `available_commands_update` and `config_option_update` replace the
+    /// whole table, so only the newest per kind is kept.
     /// `session_info_update` is a **patch** in the pinned v2 schema (omitted
     /// fields keep their value), so every patch is parked in arrival order —
     /// merging them by kind would drop the title or timestamp one of them carries.
-    pub(super) fn hold(&mut self, update: Value) -> Option<Value> {
-        if is_state_update(&update) {
-            return Some(update);
+    pub(super) fn hold(&mut self, params: Value) -> Option<Value> {
+        if is_state_update(&params["update"]) {
+            return Some(params);
         }
-        if let Some(kind) = whole_snapshot_kind(&update) {
+        if let Some(kind) = whole_snapshot_kind(&params["update"]) {
             self.updates
-                .retain(|parked| whole_snapshot_kind(parked) != Some(kind));
+                .retain(|parked| whole_snapshot_kind(&parked["update"]) != Some(kind));
         }
         if self.updates.len() >= MAX_DEFERRED_UPDATES {
             tracing::warn!(
@@ -68,7 +66,7 @@ impl Deferred {
             );
             return None;
         }
-        self.updates.push_back(update);
+        self.updates.push_back(params);
         None
     }
 
@@ -89,9 +87,7 @@ fn is_state_update(update: &Value) -> bool {
 /// as a patch, so two of them are not interchangeable.
 fn whole_snapshot_kind(update: &Value) -> Option<&str> {
     match update.get("sessionUpdate").and_then(Value::as_str) {
-        kind @ Some(
-            "available_commands_update" | "config_option_update" | "current_mode_update",
-        ) => kind,
+        kind @ Some("available_commands_update" | "config_option_update") => kind,
         _ => None,
     }
 }
@@ -163,7 +159,6 @@ pub(super) fn hold_live(slot: &mut Slot, update: Value) {
 /// `session_cleanup_incomplete`: that session stays reserved until an explicit
 /// close drains it, so the slot survives as `Attaching` and the close still
 /// reaches the host.
-#[allow(clippy::too_many_arguments)] // the setup reply is one protocol step; each fact is explicit
 pub(super) async fn settle_setup(
     stdio: &V2Stdio,
     wire: &mut Connection,
@@ -172,14 +167,8 @@ pub(super) async fn settle_setup(
     session: Option<String>,
     replay: bool,
     owner: u64,
-    two: bool,
 ) -> Result<(), AcpError> {
     let mut flush: Vec<(String, Value)> = Vec::new();
-    let method = if session.is_some() {
-        "session/resume"
-    } else {
-        "session/new"
-    };
     let mut sid: Option<String> = session.clone();
     // Live updates taken from the slot when this attempt finishes
     // replay; written after the reply, per the pinned order.
@@ -220,14 +209,14 @@ pub(super) async fn settle_setup(
                 }
                 slot.attached = true;
                 let foreground = slot.foreground;
-                let mut stop_reason = None;
+                let mut snapshot = None;
                 if owned {
                     if session.is_some() {
                         deferred = slot.deferred.finish();
                     }
                     // A turn that ended while the replay held its snapshot is
                     // reported through the authoritative snapshot below.
-                    stop_reason = slot.take_suppressed_stop_reason(foreground);
+                    snapshot = slot.take_suppressed_state();
                 }
                 if owned && replay {
                     stdio
@@ -240,18 +229,15 @@ pub(super) async fn settle_setup(
                     // is required after any replay and before it, and
                     // the host pushes the command table and options
                     // ahead of its own reply.
-                    stdio
-                        .update(sid, updates::state(foreground, stop_reason.as_deref()))
-                        .await?;
+                    if let Some(params) = snapshot {
+                        stdio.write(slot, params).await?;
+                    } else {
+                        stdio.update(sid, updates::state(foreground, None)).await?;
+                    }
                     if owned {
-                        let held = slot.flush_held();
-                        let projected = held
-                            .into_iter()
-                            .flat_map(|update| {
-                                updates::project_update(update, false).unwrap_or_default()
-                            })
-                            .collect();
-                        stdio.emit_now(slot, sid, projected).await?;
+                        for params in slot.flush_held() {
+                            stdio.write(slot, params).await?;
+                        }
                     }
                 } else if owned {
                     // A new session's id only becomes routable with
@@ -356,16 +342,14 @@ pub(super) async fn settle_setup(
         }
     }
     let projected = result
-        .map(|value| lifecycle::lifecycle_result(method, value))
-        .map_err(|error| {
-            if two {
-                errors::setup_failure(error, sid.as_deref())
-            } else {
-                error
+        .map(|mut value| {
+            if !wire.extensions() {
+                updates::remove_meta(&mut value);
             }
-        });
-    // Cache the option list the host reported; `session/new` and
-    // `session/load` already carry it in their reply.
+            value
+        })
+        .map_err(|error| errors::setup_failure(error, sid.as_deref()));
+    // Both setup methods return the current configuration.
     if let Ok(value) = &projected {
         if let Some(options) = value.get("configOptions").and_then(Value::as_array) {
             if let Some(slot) = sid
@@ -376,55 +360,25 @@ pub(super) async fn settle_setup(
             }
         }
     }
-    // A resume reply has no v1 `configOptions`; ask the host for the
-    // list `session/new` returns and answer the client once it is
-    // known, so both entry points expose the same configuration
-    // surface. `session/load` already replayed it.
-    if projected.is_ok() && session.is_some() && !replay {
-        if let Some(session_id) = sid.as_deref() {
-            let config_id = RequestId::String(uuid::Uuid::now_v7().to_string());
-            wire.replies.insert(
-                config_id.clone(),
-                Reply::ConfigFetch {
-                    client: id,
-                    session: session_id.to_owned(),
-                    result: projected,
-                    deferred,
-                },
-            );
-            stdio
-                .park(IncomingMessage::Request {
-                    id: config_id,
-                    method: CONFIG.into(),
-                    params: config::fetch_params(session_id),
-                })
-                .await;
-            return Ok(());
-        }
-    }
     stdio.inner.send_response(id, projected).await?;
     if !deferred.is_empty() {
         if let Some(sid) = sid.as_deref() {
             if let Some(slot) = wire.slots.get_mut(sid) {
-                stdio.flush_deferred(slot, sid, deferred).await?;
-            }
-        }
-    }
-    if let Some(state) = suppressed {
-        if let Some(sid) = sid.as_deref() {
-            stdio.update(sid, state).await?;
-        }
-    }
-    for (sid, update) in flush {
-        let slot = wire.slots.get_mut(&sid);
-        let projected = updates::project_update(update, false).unwrap_or_default();
-        match slot {
-            Some(slot) => stdio.emit(slot, &sid, projected).await?,
-            None => {
-                for update in projected {
-                    stdio.update(&sid, update).await?;
+                for params in deferred {
+                    stdio.write(slot, params).await?;
                 }
             }
+        }
+    }
+    if let Some(params) = suppressed {
+        stdio
+            .inner
+            .send_notification("session/update", params)
+            .await?;
+    }
+    for (sid, params) in flush {
+        if let Some(slot) = wire.slots.get_mut(&sid) {
+            stdio.emit(slot, params).await?;
         }
     }
     Ok(())

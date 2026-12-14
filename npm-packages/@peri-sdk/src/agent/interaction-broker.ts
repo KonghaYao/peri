@@ -149,7 +149,8 @@ export class InteractionBroker {
     private async permission(params: unknown): Promise<unknown> {
         const value = record(params);
         const sessionId = this.requireSession(value?.sessionId);
-        const tool = record(value?.toolCall);
+        const subject = record(value?.subject);
+        const tool = subject?.type === "tool_call" ? record(subject.toolCall) : null;
         const toolCallId = nonEmpty(tool?.toolCallId);
         if (!toolCallId) throw new Error("ACP permission has no toolCallId");
         const choices = Array.isArray(value?.options) ? value.options.flatMap((raw) => {
@@ -163,7 +164,7 @@ export class InteractionBroker {
             kind: "permission",
             sessionId,
             toolCallId,
-            title: nonEmpty(tool?.title) ?? "Tool",
+            title: nonEmpty(value?.title) ?? nonEmpty(tool?.title) ?? "Tool",
             options: choices,
             ...(this.turnId() ? { turnId: this.turnId()! } : {}),
         };

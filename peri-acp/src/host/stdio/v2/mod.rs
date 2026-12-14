@@ -1,9 +1,7 @@
-//! Opt-in stdio-only adapter around the shared ACP Host.
+//! ACP v2 stdio routing, foreground state and durable prompt acknowledgements.
 //!
-//! The adapter owns the v2 wire shape, not turn execution. It holds one slot per
-//! session attached over this connection, routes notifications and blocking peer
-//! requests through that slot's foreground state machine, and keeps v1 traffic
-//! byte-identical by forwarding it untouched.
+//! The shared host executes turns. Each session on this connection owns its
+//! replay boundary, pending prompts and blocking peer requests.
 
 mod capabilities;
 mod config;
@@ -20,13 +18,12 @@ mod updates;
 #[path = "test_harness.rs"]
 mod harness;
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::transport::types::{AcpError, IncomingMessage, RequestId};
@@ -40,7 +37,6 @@ pub(in crate::host) const INPUT: &str = "_peri/stdio-v2/input";
 pub(in crate::host) const WITHDRAW: &str = "_peri/stdio-v2/withdraw";
 pub(in crate::host) const CANCEL: &str = "_peri/stdio-v2/cancel";
 pub(in crate::host) const CLOSE: &str = "_peri/stdio-v2/close";
-pub(in crate::host) const CONFIG: &str = "_peri/stdio-v2/config";
 pub(in crate::host) const SESSION_LIST: &str = "_peri/stdio-v2/session-list";
 
 /// Methods v2 never advertises per-object cancellation for.
@@ -54,36 +50,10 @@ fn handed_off(reply: &Value) -> bool {
     reply.get("state").and_then(Value::as_str) == Some(HANDED_OFF)
 }
 
-/// The requested `protocolVersion`, if the request carries the field.
-///
-/// The pinned v2 type is a JSON integer in `0..=65535`. A present value outside
-/// that shape is refused before any negotiation or connection mutation:
-/// silently treating `-1`, `1.5` or `"2"` as "absent" would fall through to the
-/// v1 path, bind the connection to ACP v1 and make the intended v2 negotiation
-/// impossible. A missing field keeps the historical v1 path.
-fn requested_protocol_version(params: &Value) -> Result<Option<u64>, AcpError> {
-    let Some(raw) = params.get("protocolVersion") else {
-        return Ok(None);
-    };
-    raw.as_u64()
-        .filter(|version| *version <= 65535)
-        .map(Some)
-        .ok_or_else(errors::invalid_protocol_version)
-}
-
 pub(super) struct V2Stdio {
     inner: Arc<dyn AcpTransport>,
     permissions: Arc<SharedPermissionMode>,
     wire: Mutex<Connection>,
-    /// Requests the adapter owes the host while answering it (the configuration
-    /// snapshot a `session/resume` reply waits for).
-    ///
-    /// The host answers a setup request on its receive loop, so calling back
-    /// through `inner` would wait on the loop that is currently blocked on this
-    /// reply. These are returned from `recv` instead, exactly like a client
-    /// request, and the client's own reply stays parked until they are answered.
-    pending: Mutex<VecDeque<IncomingMessage>>,
-    pending_wake: Notify,
 }
 
 impl V2Stdio {
@@ -95,15 +65,7 @@ impl V2Stdio {
             inner,
             permissions,
             wire: Mutex::default(),
-            pending: Mutex::default(),
-            pending_wake: Notify::new(),
         }
-    }
-
-    /// Queue a request the host must answer before it can see the client's reply.
-    async fn park(&self, message: IncomingMessage) {
-        self.pending.lock().await.push_back(message);
-        self.pending_wake.notify_waiters();
     }
 
     async fn update(&self, sid: &str, update: Value) -> Result<(), AcpError> {
@@ -112,55 +74,23 @@ impl V2Stdio {
             .await
     }
 
-    /// Send projected live updates for one session.
-    ///
-    /// While a replay holds the session they are parked instead (bounded) and
-    /// flushed after the resume reply; see [`replay`].
-    async fn emit(
-        &self,
-        slot: &mut state::Slot,
-        sid: &str,
-        updates: Vec<Value>,
-    ) -> Result<(), AcpError> {
-        for update in updates {
-            if let Some(update) = replay::route_live(slot, update) {
-                self.write(slot, sid, update).await?;
-            }
+    /// Hold complete notification envelopes during replay. The envelope's
+    /// metadata identifies the originating agent and replay generation.
+    async fn emit(&self, slot: &mut state::Slot, params: Value) -> Result<(), AcpError> {
+        if let Some(params) = replay::route_live(slot, params) {
+            self.write(slot, params).await?;
         }
         Ok(())
     }
 
-    /// Send projected updates without the replay hold: replay payloads and the
-    /// resume completion sequence (marker, state snapshot, flushed buffer).
-    async fn emit_now(
-        &self,
-        slot: &mut state::Slot,
-        sid: &str,
-        updates: Vec<Value>,
-    ) -> Result<(), AcpError> {
-        for update in updates {
-            self.write(slot, sid, update).await?;
-        }
-        Ok(())
-    }
-
-    /// Write one already-projected update.
-    ///
-    /// A `config_option_update` also refreshes the option cache that
-    /// `session/set_config_option` validates against, so the adapter's view of
-    /// what is settable always matches what the client was last told.
-    async fn write(
-        &self,
-        slot: &mut state::Slot,
-        sid: &str,
-        update: Value,
-    ) -> Result<(), AcpError> {
-        if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
-            if let Some(options) = update.get("configOptions").and_then(Value::as_array) {
+    async fn write(&self, slot: &mut state::Slot, params: Value) -> Result<(), AcpError> {
+        let update = &params["update"];
+        if update["sessionUpdate"] == "config_option_update" {
+            if let Some(options) = update["configOptions"].as_array() {
                 slot.config = options.clone();
             }
         }
-        self.update(sid, update).await
+        self.inner.send_notification("session/update", params).await
     }
 
     /// Publish one foreground snapshot, honouring the replay hold.
@@ -171,179 +101,60 @@ impl V2Stdio {
         foreground: Foreground,
         stop_reason: Option<&str>,
     ) -> Result<(), AcpError> {
-        self.emit(slot, sid, vec![updates::state(foreground, stop_reason)])
-            .await
+        self.emit(
+            slot,
+            json!({"sessionId":sid, "update":updates::state(foreground, stop_reason)}),
+        )
+        .await
     }
 
-    /// Project and write live updates taken from the slot's replay buffer.
-    async fn flush_deferred(
-        &self,
-        slot: &mut state::Slot,
-        sid: &str,
-        deferred: Vec<Value>,
-    ) -> Result<(), AcpError> {
-        let projected = deferred
-            .into_iter()
-            .flat_map(|update| updates::project_update(update, false).unwrap_or_default())
-            .collect();
-        self.emit_now(slot, sid, projected).await
-    }
-
-    /// Route one inbound message, translating or answering it as needed.
     async fn inbound(&self, msg: IncomingMessage) -> Option<IncomingMessage> {
         let mut wire = self.wire.lock().await;
-        let (id, method, params) = match msg {
-            IncomingMessage::Request { id, method, params } => {
-                if !wire.is_two() && method != "initialize" {
-                    return self
-                        .forward_or_reject_v1(&mut wire, id, method, params)
+        match msg {
+            IncomingMessage::Request { id, method, params } if method == "initialize" => {
+                if wire.started
+                    || wire
+                        .replies
+                        .values()
+                        .any(|reply| matches!(reply, Reply::Initialize(_)))
+                {
+                    let _ = self
+                        .inner
+                        .send_response(id, Err(errors::already_initialized()))
                         .await;
-                }
-                if method == "initialize" {
-                    return self.initialize(&mut wire, id, params).await;
-                }
-                (id, method, params)
-            }
-            IncomingMessage::Notification { method, params } if wire.is_two() => {
-                return self.notification(&mut wire, method, params).await;
-            }
-            other => return Some(other),
-        };
-        wire.initialized = true;
-        self.v2_request(&mut wire, id, method, params).await
-    }
-
-    /// Before v2 is negotiated the connection may still be a v1 client.
-    async fn forward_or_reject_v1(
-        &self,
-        wire: &mut Connection,
-        id: RequestId,
-        method: String,
-        params: Value,
-    ) -> Option<IncomingMessage> {
-        // Preview-only internal methods do not exist for a v1 connection, not
-        // even when the preview transport is enabled: a v1 client must never be
-        // able to drive the v2 adapter's internal surface.
-        if matches!(
-            method.as_str(),
-            INPUT | WITHDRAW | CANCEL | CLOSE | CONFIG | SESSION_LIST
-        ) {
-            let _ = self
-                .inner
-                .send_response(id, Err(errors::unknown_method(&method)))
-                .await;
-            return None;
-        }
-        wire.initialized = true;
-        wire.version = state::Version::One;
-        // The shared host skipped its one-session gate for this connection
-        // because the wrapper reports multi-session support before the version
-        // is known; a v1 connection keeps that gate here.
-        match wire.admit_v1_setup(&method, &params) {
-            state::V1Admission::Pass => {}
-            state::V1Admission::Tracked(reply) => {
-                wire.replies.insert(id.clone(), reply);
-            }
-            state::V1Admission::Refused(error) => {
-                let _ = self.inner.send_response(id, Err(error)).await;
-                return None;
-            }
-        }
-        // A confirmed close/delete releases the v1 binding, as it does in the
-        // shared host.
-        if matches!(method.as_str(), "session/close" | "session/delete") {
-            if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                wire.replies
-                    .insert(id.clone(), Reply::V1Close(sid.to_owned()));
-            }
-        }
-        Some(IncomingMessage::Request { id, method, params })
-    }
-
-    async fn initialize(
-        &self,
-        wire: &mut Connection,
-        id: RequestId,
-        params: Value,
-    ) -> Option<IncomingMessage> {
-        let requested = match requested_protocol_version(&params) {
-            Ok(version) => version,
-            Err(error) => {
-                let _ = self.inner.send_response(id, Err(error)).await;
-                return None;
-            }
-        };
-        let repeat = wire.is_two();
-        if repeat && wire.initialized {
-            let _ = self
-                .inner
-                .send_response(id, Err(errors::already_initialized()))
-                .await;
-            return None;
-        }
-        // ACP v2 reads protocolVersion before any other parameter and rejects
-        // out-of-range values (0..=65535) with Invalid params. The pinned v2
-        // `InitializeRequest` also requires `info`: a client that declares a v2
-        // version without it sent an invalid v2 request, so it is refused
-        // instead of silently falling back to the v1 surface. A version below 2
-        // (including 0) is still a v1 negotiation and keeps that path.
-        if !repeat && requested.is_some_and(|version| version >= 2) && params.get("info").is_none()
-        {
-            let _ = self
-                .inner
-                .send_response(
-                    id,
-                    Err(errors::invalid_params(
-                        "ACP v2 initialize requires the client info document",
-                    )),
-                )
-                .await;
-            return None;
-        }
-        let negotiable = (matches!(wire.version, state::Version::Unset) || repeat)
-            && requested.is_some_and(|version| version >= 2)
-            && params.get("info").is_some();
-        if negotiable {
-            match params::initialize_params(&params) {
-                Ok(translated) => {
-                    wire.replies.insert(
-                        id.clone(),
-                        Reply::Initialize(ClientCapabilities::capture(&params)),
-                    );
-                    return Some(IncomingMessage::Request {
-                        id,
-                        method: "initialize".into(),
-                        params: translated,
-                    });
-                }
-                Err(error) => {
-                    let _ = self.inner.send_response(id, Err(error)).await;
                     return None;
                 }
+                match params::initialize_params(params) {
+                    Ok(params) => {
+                        wire.replies.insert(
+                            id.clone(),
+                            Reply::Initialize(ClientCapabilities::capture(&params)),
+                        );
+                        Some(IncomingMessage::Request { id, method, params })
+                    }
+                    Err(error) => {
+                        let _ = self.inner.send_response(id, Err(error)).await;
+                        None
+                    }
+                }
             }
+            IncomingMessage::Request { id, method, params } => {
+                if wire.client.is_none() {
+                    let _ = self
+                        .inner
+                        .send_response(id, Err(errors::not_initialized()))
+                        .await;
+                    return None;
+                }
+                wire.started = true;
+                self.v2_request(&mut wire, id, method, params).await
+            }
+            IncomingMessage::Notification { method, params } => {
+                wire.client?;
+                self.notification(&mut wire, method, params).await
+            }
+            other @ IncomingMessage::Response { .. } => Some(other),
         }
-        if repeat {
-            // The pinned protocol allows repeats only before the first other
-            // request; a repeat below v2 cannot renegotiate this connection and
-            // must not disturb the last success.
-            let _ = self
-                .inner
-                .send_response(
-                    id,
-                    Err(errors::invalid_params(
-                        "ACP v2 Preview requires protocolVersion 2 and client info",
-                    )),
-                )
-                .await;
-            return None;
-        }
-        wire.initialized = true;
-        wire.version = state::Version::One;
-        Some(IncomingMessage::Request {
-            id,
-            method: "initialize".into(),
-            params,
-        })
     }
 
     /// The v2 method table. Unknown methods are rejected, never forwarded.
@@ -355,6 +166,16 @@ impl V2Stdio {
         params: Value,
     ) -> Option<IncomingMessage> {
         let routed = match method.as_str() {
+            "session/new" | "session/resume"
+                if !wire.extensions()
+                    && params["mcpServers"].as_array().is_some_and(|servers| {
+                        servers.iter().any(|server| server["type"] == "acp")
+                    }) =>
+            {
+                Routed::Answered(Err(errors::invalid_params(
+                    "MCP over ACP was not negotiated",
+                )))
+            }
             "session/new" => lifecycle::new_session(wire, id.clone(), &params),
             "session/resume" => lifecycle::resume_session(wire, id.clone(), &params),
             "session/list" => list::request(wire, id.clone(), &params),
@@ -362,26 +183,48 @@ impl V2Stdio {
             "session/delete" => lifecycle::delete_session(wire, id.clone(), &params),
             "session/prompt" => lifecycle::prompt(wire, id.clone(), &params),
             "session/set_config_option" => config::set_config_option(wire, id.clone(), &params),
-            "auth/login" | "auth/logout" | "session/fork" | "mcp/message" => {
-                Routed::Answered(Err(errors::unknown_method(&method)))
+            m if wire.extensions() && capabilities::extension_request(m) => {
+                // The shared host authorizes storage reads and MCP Apps by
+                // their own scoped identities. Queue and session operations
+                // must address a completed attach on this connection.
+                if m.starts_with("session/") {
+                    let sid = params["sessionId"].as_str().unwrap_or_default();
+                    if wire.slot(sid).is_none() {
+                        let _ = self
+                            .inner
+                            .send_response(id, Err(errors::session_not_found(sid)))
+                            .await;
+                        return None;
+                    }
+                }
+                Routed::Forward {
+                    id: id.clone(),
+                    method,
+                    params,
+                }
             }
             m if OBJECT_CANCELS.contains(&m) => {
                 Routed::Answered(Err(errors::unsupported_object_cancel(m)))
             }
             _ => Routed::Answered(Err(errors::unknown_method(&method))),
         };
-        self.settle(routed, id).await
+        self.settle(routed, id, wire.extensions()).await
     }
 
-    async fn settle(&self, routed: Routed, answer_id: RequestId) -> Option<IncomingMessage> {
+    async fn settle(
+        &self,
+        routed: Routed,
+        answer_id: RequestId,
+        extensions: bool,
+    ) -> Option<IncomingMessage> {
         match routed {
             Routed::Forward {
                 id,
                 method,
                 params: mut forwarded,
             } => {
-                if let Some(fields) = forwarded.as_object_mut() {
-                    fields.remove("_meta");
+                if !extensions {
+                    updates::remove_meta(&mut forwarded);
                 }
                 Some(IncomingMessage::Request {
                     id,
@@ -426,6 +269,16 @@ impl V2Stdio {
             }
             "session/cancel" => {
                 let sid = params.get("sessionId").and_then(Value::as_str)?.to_owned();
+                // Validate the attempt in the host mailbox before revoking
+                // anything. It may have been superseded by a newer turn.
+                if let crate::host::notify::CancelTarget::Attempt { .. } =
+                    crate::host::notify::cancel_target(&params)?
+                {
+                    if !wire.extensions() || !wire.slots.get(&sid)?.attached {
+                        return None;
+                    }
+                    return Some(IncomingMessage::Notification { method, params });
+                }
                 let input_ids = {
                     let slot = wire
                         .slots
@@ -453,15 +306,16 @@ impl V2Stdio {
                     params: json!({"sessionId": sid, "inputIds": input_ids}),
                 })
             }
-            // v2 does not implement MCP over ACP.
-            "mcp/message" => None,
+            "mcp/message" if wire.extensions() => {
+                Some(IncomingMessage::Notification { method, params })
+            }
             _ => None,
         }
     }
 
     /// Publish `running` for a turn that just started (or resumed) and settle a
     /// delivered prompt.
-    async fn agent_event(&self, wire: &mut Connection, sid: &str, event: &crate::event::AcpEvent) {
+    async fn input_delivered(&self, wire: &mut Connection, sid: &str, input_id: &str) {
         let Some(slot) = wire.slots.get_mut(sid) else {
             return;
         };
@@ -472,40 +326,30 @@ impl V2Stdio {
         if slot.attach != Attach::Attached && !slot.is_replaying() && slot.foreground.is_idle() {
             return;
         }
-        match event {
-            crate::event::AcpEvent::UserInputRunStarted { .. }
-            | crate::event::AcpEvent::ExecutionStarted { .. } => {
-                if slot.begin_turn() {
-                    let _ = self
-                        .publish_state(slot, sid, Foreground::Running, None)
-                        .await;
-                }
+
+        let delivered = slot.prompts.accepted(sid, input_id);
+        if slot.begin_turn() {
+            let _ = self
+                .publish_state(slot, sid, Foreground::Running, None)
+                .await;
+        }
+        if let Some((message, waiters)) = delivered {
+            let _ = self
+                .emit(slot, json!({"sessionId":sid, "update":message}))
+                .await;
+            for waiter in waiters {
+                let _ = self
+                    .inner
+                    .send_response(waiter, Ok(json!({"messageId": input_id})))
+                    .await;
             }
-            crate::event::AcpEvent::UserInputDelivered { input_id, .. } => {
-                let delivered = slot.prompts.accepted(sid, input_id);
-                if slot.begin_turn() {
-                    let _ = self
-                        .publish_state(slot, sid, Foreground::Running, None)
-                        .await;
-                }
-                if let Some((message, waiters)) = delivered {
-                    let _ = self.emit(slot, sid, vec![message]).await;
-                    for waiter in waiters {
-                        let _ = self
-                            .inner
-                            .send_response(waiter, Ok(json!({"messageId": input_id})))
-                            .await;
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
 
 #[async_trait]
 impl AcpTransport for V2Stdio {
-    fn owns_stdio_preview_requests(&self) -> bool {
+    fn owns_stdio_requests(&self) -> bool {
         true
     }
 
@@ -516,7 +360,7 @@ impl AcpTransport for V2Stdio {
 
     async fn observe_execution_failure(&self, sid: &str) {
         let mut wire = self.wire.lock().await;
-        if !wire.is_two() {
+        if wire.client.is_none() {
             return;
         }
         if let Some(slot) = wire.slots.get_mut(sid) {
@@ -530,7 +374,7 @@ impl AcpTransport for V2Stdio {
         }
         let waiters = {
             let mut wire = self.wire.lock().await;
-            if !wire.is_two() {
+            if wire.client.is_none() {
                 return;
             }
             let Some(slot) = wire.slots.get_mut(session_id) else {
@@ -560,24 +404,15 @@ impl AcpTransport for V2Stdio {
         params: Value,
         token: CancellationToken,
     ) -> Result<Value, AcpError> {
-        let (v2, client) = {
-            let wire = self.wire.lock().await;
-            (wire.is_two(), wire.client)
-        };
-        if !v2 {
-            return self
-                .inner
-                .send_cancellable_request(method, params, token)
-                .await;
-        }
-        // This adapter only ever emits form elicitations. A client that did not
-        // advertise `elicitation.form` would answer Method not found; failing here
-        // lets the broker take its MethodUnsupported degradation without a
-        // round-trip or a dangling request.
-        if method == "elicitation/create" && !client.supports_form_elicitation() {
+        let client = self
+            .wire
+            .lock()
+            .await
+            .client
+            .ok_or_else(errors::not_initialized)?;
+        if !client.supports_peer(method, &params) {
             return Err(errors::unknown_method(method));
         }
-        let params = params::peer_request(method, params)?;
         let sid = params
             .get("sessionId")
             .and_then(Value::as_str)
@@ -639,12 +474,13 @@ impl AcpTransport for V2Stdio {
         result
     }
 
-    async fn send_notification(&self, method: &str, params: Value) -> Result<(), AcpError> {
+    async fn send_notification(&self, method: &str, mut params: Value) -> Result<(), AcpError> {
         let mut wire = self.wire.lock().await;
-        if !wire.is_two() {
-            return self.inner.send_notification(method, params).await;
+        if wire.client.is_none() {
+            return Err(errors::not_initialized());
         }
-        if method == "$/cancel_request" {
+        let extensions = wire.extensions();
+        if method == "$/cancel_request" || (extensions && method == "mcp/message") {
             return self.inner.send_notification(method, params).await;
         }
         let Some(sid) = params
@@ -656,96 +492,82 @@ impl AcpTransport for V2Stdio {
         };
         match method {
             "session/update" => {
-                let Some(update) = params.get("update").cloned() else {
-                    return Ok(());
-                };
                 let Some(slot) = wire.slots.get_mut(&sid) else {
                     return Ok(());
                 };
-                let replaying = slot.is_replaying();
-                let replayed = replay::marked(&params, &update);
-                // Live activity of an already attached session is held during a
-                // replay and flushed after the resume reply.
-                if replaying && !replayed {
-                    replay::hold_live(slot, update);
-                    return Ok(());
+                let update = &params["update"];
+                if update["sessionUpdate"] == "state_update" {
+                    if slot.attach != Attach::Attached
+                        && !slot.is_replaying()
+                        && slot.foreground.is_idle()
+                    {
+                        return Ok(());
+                    }
+                    match update["state"].as_str() {
+                        Some("running") => {
+                            if !slot.begin_turn() {
+                                return Ok(());
+                            }
+                        }
+                        Some("idle") => {
+                            // Only a committed withdrawal settles a separate queued prompt.
+                            let failed = std::mem::take(&mut slot.execution_failed);
+                            if !slot.end_turn() {
+                                return Ok(());
+                            }
+                            if failed && update["stopReason"] != "cancelled" {
+                                params["update"] = crate::session::event_sink::idle_update("error");
+                            }
+                        }
+                        _ => return Ok(()),
+                    }
+                    if !extensions {
+                        if let Some(object) = params.as_object_mut() {
+                            object.remove("_meta");
+                        }
+                    }
+                    return self.emit(slot, params).await;
                 }
-                if slot.attach == Attach::Attaching
-                    && !replaying
-                    && updates::is_attach_held(&update)
-                {
-                    slot.hold(update);
-                    return Ok(());
-                }
-                // During replay the first chunk of each message gets a
-                // replacement boundary, so a message already streamed live is
-                // not appended twice. Live chunks never reset a message.
-                let reset = replayed && replay::reset_replayed_chunk(slot, &update);
-                if let Some(updates) = updates::project_update(update, reset) {
+                let replayed = replay::marked(&params, update);
+                let reset = replayed && replay::reset_replayed_chunk(slot, update);
+                let hold = slot.attach == Attach::Attaching
+                    && !slot.is_replaying()
+                    && updates::is_attach_held(update);
+                for params in updates::project(params, reset, extensions) {
                     if replayed {
-                        self.emit_now(slot, &sid, updates).await?;
+                        self.write(slot, params).await?;
+                    } else if hold {
+                        slot.hold(params);
                     } else {
-                        self.emit(slot, &sid, updates).await?;
+                        self.emit(slot, params).await?;
+                    }
+                }
+                return Ok(());
+            }
+            "peri/agent_event" => {
+                // Only delivery affects prompt admission. Do not decode or copy
+                // every other event (including full transcript snapshots).
+                let event = &params["event"];
+                if event["type"] == "user_input_delivered" {
+                    if let Some(input_id) = event["value"]["input_id"].as_str() {
+                        self.input_delivered(&mut wire, &sid, input_id).await;
                     }
                 }
             }
-            "peri/agent_event" => {
-                let Some(event) = params
-                    .get("event_json")
-                    .and_then(Value::as_str)
-                    .and_then(|data| serde_json::from_str::<crate::event::AcpEvent>(data).ok())
-                else {
-                    return Ok(());
-                };
-                self.agent_event(&mut wire, &sid, &event).await;
-            }
-            "peri/agent_event_done" => {
-                let Some(slot) = wire.slots.get_mut(&sid) else {
-                    return Ok(());
-                };
-                if slot.attach != Attach::Attached
-                    && !slot.is_replaying()
-                    && slot.foreground.is_idle()
-                {
-                    return Ok(());
-                }
-                let reason = params
-                    .get("stopReason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("error");
-                let failed = std::mem::take(&mut slot.execution_failed);
-                let reason = if failed && reason != "cancelled" {
-                    "error"
-                } else {
-                    reason
-                };
-                // A turn ending is not evidence that a separately queued prompt
-                // was cancelled. Only a committed withdrawal settles it.
-                if slot.end_turn() {
-                    self.publish_state(slot, &sid, Foreground::Idle, Some(reason))
-                        .await?;
-                }
-            }
             _ => {}
+        }
+        if extensions
+            && wire.slots.contains_key(&sid)
+            && matches!(method, "peri/agent_event" | "peri/unstable_event")
+        {
+            return self.inner.send_notification(method, params).await;
         }
         Ok(())
     }
 
     async fn recv(&self) -> Option<IncomingMessage> {
         loop {
-            // Register before observing the queue so a park that lands while this
-            // task is waiting for the client cannot be missed.
-            let parked = self.pending_wake.notified();
-            tokio::pin!(parked);
-            parked.as_mut().enable();
-            if let Some(message) = self.pending.lock().await.pop_front() {
-                return Some(message);
-            }
-            let message = tokio::select! {
-                biased;
-                () = &mut parked => continue,
-                message = self.inner.recv() => message?,
-            };
+            let message = self.inner.recv().await?;
             if let Some(message) = self.inbound(message).await {
                 return Some(message);
             }
@@ -758,15 +580,16 @@ impl AcpTransport for V2Stdio {
         result: Result<Value, AcpError>,
     ) -> Result<(), AcpError> {
         let mut wire = self.wire.lock().await;
-        let two = wire.is_two();
+        let extensions = wire.extensions();
         let result = match wire.replies.remove(&id) {
-            Some(Reply::Initialize(client)) => result.map(|_| {
-                wire.version = state::Version::Two;
-                wire.client = client;
-                // v1 stdio keeps its historical bypass mode. The negotiated
-                // preview uses the existing Peri approval policy and broker.
+            Some(Reply::Initialize(mut client)) => result.and_then(|mut response| {
+                if response["protocolVersion"] != 2 {
+                    return Err(errors::internal("Host did not negotiate ACP v2"));
+                }
+                client.negotiate(&mut response);
+                wire.client = Some(client);
                 self.permissions.store(PermissionMode::Default);
-                capabilities::initialize_response()
+                Ok(response)
             }),
             Some(Reply::Input(input)) => {
                 match result {
@@ -774,11 +597,7 @@ impl AcpTransport for V2Stdio {
                         // A prompt's workspace/resource failure reaches the
                         // waiting client through this path; map it like every
                         // other v2 outbound host failure.
-                        let error = if two {
-                            errors::host_failure(error, errors::HostContext::Prompt)
-                        } else {
-                            error
-                        };
+                        let error = errors::host_failure(error, errors::HostContext::Prompt);
                         for waiter in wire.reject_prompt(&input) {
                             self.inner.send_response(waiter, Err(error.clone())).await?;
                         }
@@ -820,119 +639,39 @@ impl AcpTransport for V2Stdio {
                 }
                 return Ok(());
             }
-            Some(Reply::ConfigOptions) => result.map(|mut value| {
-                if let Some(object) = value.as_object_mut() {
-                    config::project_options(object);
+            Some(Reply::ConfigOptions(session)) => result.map(|mut value| {
+                if let Some(options) = value["configOptions"].as_array() {
+                    if let Some(slot) = wire.slots.get_mut(&session) {
+                        slot.config = options.clone();
+                    }
+                }
+                if !extensions {
+                    updates::remove_meta(&mut value);
                 }
                 value
             }),
             Some(Reply::SessionList { client }) => {
-                let result = result.map_err(|error| {
-                    if two {
-                        errors::host_failure(error, errors::HostContext::SessionList)
-                    } else {
-                        error
-                    }
-                });
+                let result = result
+                    .map_err(|error| errors::host_failure(error, errors::HostContext::SessionList));
                 return self.inner.send_response(client, result).await;
-            }
-            Some(Reply::ConfigFetch {
-                client,
-                session,
-                result: mut parked,
-                deferred,
-            }) => {
-                let fetch = result;
-                match (parked.as_mut(), fetch) {
-                    (Ok(value), Ok(reply)) => {
-                        let options = config::options_from(&reply);
-                        if let Some(slot) = wire.slots.get_mut(&session) {
-                            slot.config = options.clone();
-                        }
-                        if let Some(object) = value.as_object_mut() {
-                            object.insert("configOptions".into(), Value::Array(options));
-                        }
-                    }
-                    // The session is attached and usable; a missing option list
-                    // is reported as "no options advertised" rather than by
-                    // failing a resume the host already committed.
-                    (Ok(_), Err(error)) => tracing::warn!(
-                        code = error.code,
-                        session = %session,
-                        "ACP v2 configuration fetch failed; the resume reply omits configOptions"
-                    ),
-                    (Err(_), _) => {}
-                }
-                let parked =
-                    parked.map_err(|error| if two { errors::normalize(error) } else { error });
-                self.inner.send_response(client, parked).await?;
-                if !deferred.is_empty() {
-                    if let Some(slot) = wire.slots.get_mut(&session) {
-                        self.flush_deferred(slot, &session, deferred).await?;
-                    }
-                }
-                return Ok(());
             }
             Some(Reply::Setup {
                 session,
                 replay,
                 owner,
             }) => {
-                return replay::settle_setup(
-                    self, &mut wire, id, result, session, replay, owner, two,
-                )
-                .await;
+                return replay::settle_setup(self, &mut wire, id, result, session, replay, owner)
+                    .await;
             }
-            Some(Reply::V1Setup { session }) => {
-                match &result {
-                    Ok(value) => {
-                        let sid = session
-                            .as_deref()
-                            .or_else(|| value.get("sessionId").and_then(Value::as_str))
-                            .map(str::to_owned);
-                        match sid {
-                            Some(sid) => wire.commit_v1_setup(&sid),
-                            None => wire.fail_v1_setup(),
-                        }
-                    }
-                    // A failed setup normally binds nothing. The exception is the
-                    // host's cleanup-incomplete failure: the host keeps that
-                    // session reserved until an explicit close drains it (see
-                    // `host::server_loop::cleanup_incomplete_session_id`), so the
-                    // historical v1 rule binds the connection to A as well —
-                    // otherwise a client could set up B before A is drained. The
-                    // v1 error response itself stays untouched.
-                    Err(_) => {
-                        match crate::host::server_loop::cleanup_incomplete_session_id(&result) {
-                            Some(sid) => wire.commit_v1_setup(sid),
-                            None => wire.fail_v1_setup(),
-                        }
-                    }
-                }
-                result
-            }
-            Some(Reply::V1Close(sid)) if result.is_ok() => {
-                wire.release_v1_session(&sid);
-                result
-            }
-            Some(Reply::V1Close(_)) => result,
             Some(Reply::Close(sid) | Reply::Delete(sid)) if result.is_ok() => {
                 Ok(self.teardown(&mut wire, &sid).await)
             }
-            Some(Reply::Close(_) | Reply::Delete(_)) => result.map_err(|error| {
-                if two {
-                    errors::host_failure(error, errors::HostContext::Close)
-                } else {
-                    error
-                }
-            }),
+            Some(Reply::Close(_) | Reply::Delete(_)) => {
+                result.map_err(|error| errors::host_failure(error, errors::HostContext::Close))
+            }
             None => result,
         };
-        let result = if two {
-            result.map_err(errors::normalize)
-        } else {
-            result
-        };
+        let result = result.map_err(errors::normalize);
         self.inner.send_response(id, result).await
     }
 }

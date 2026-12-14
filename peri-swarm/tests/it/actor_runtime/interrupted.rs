@@ -206,7 +206,7 @@ async fn exercise_interrupted_entry(durable_work: bool) {
         .await
         .expect("a queued turn")
         .expect("the fresh prompt runs");
-    // session/prompt 可能先于终态通知返回，终态从调用方看是异步的；与既有
+    // _peri/turn 可能先于终态通知返回，终态从调用方看是异步的；与既有
     // `wait_turn` 契约一致，等待 completed 落盘后再断言。
     wait_turn(&next, &logical, &new_id, "completed").await;
     assert_eq!(stub.main_calls(), usize::from(durable_work) + 1);

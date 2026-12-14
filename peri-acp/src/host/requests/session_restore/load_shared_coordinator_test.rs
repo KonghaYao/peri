@@ -1,4 +1,4 @@
-//! `session/load` finish path 重发 Coordinator 模式。
+//! `session/resume` finish path 重发 Coordinator 模式。
 //!
 //! TUI 在会话边界清空 footer 开关；宿主仍激活时必须在 load 响应阶段补发当前值。
 //! 本用例直接覆盖生产 `handle_load_shared` 共用的 `finish_load_response`。
@@ -75,12 +75,7 @@ fn coordinator_events(notifications: &[(String, Value)]) -> Vec<Value> {
     notifications
         .iter()
         .filter(|(method, _)| method == "peri/agent_event")
-        .filter_map(|(_, params)| {
-            params
-                .get("event_json")
-                .and_then(Value::as_str)
-                .and_then(|json| serde_json::from_str::<Value>(json).ok())
-        })
+        .filter_map(|(_, params)| params.get("event").cloned())
         .filter(|event| event.get("type").and_then(Value::as_str) == Some("coordinator_mode"))
         .collect()
 }

@@ -103,7 +103,7 @@ pub enum RecoverySkipReason {
     ///
     /// Host 恢复改为独立装配冷 child，不再产生该分类；保留取值供 agent 侧路径复用。
     ParentNotLive,
-    /// 冷 child 按 `session/load` 同一路径装配失败：保留数据，本次不启动。
+    /// 冷 child 按 `session/resume` 同一路径装配失败：保留数据，本次不启动。
     AssemblyFailed,
     /// 准备期间会话代次变化：旧准备不得落到新生命周期。
     Superseded,

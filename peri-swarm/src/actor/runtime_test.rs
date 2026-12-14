@@ -22,6 +22,7 @@ fn config(
     session_resources: Option<Arc<dyn SessionResources>>,
 ) -> ChildConfig {
     ChildConfig {
+        capability_profile: super::DeploymentCapabilityProfile::ClusterClosed,
         cwd: PathBuf::from("/tmp/peri-swarm-runtime-test"),
         session_store,
         machine_id,
@@ -150,8 +151,8 @@ use crate::domain::{McpHeader, McpToolKind, McpToolSpec};
 use crate::sandbox::SandboxMcpBinding;
 
 use super::{
-    session_load_params, session_new_params, META_ALLOWED_TOOLS, META_DEFER_LOADING, META_EXTRA,
-    META_REQUIRE_APPROVAL,
+    session_new_params, session_resume_params, SessionEntry, META_ALLOWED_TOOLS,
+    META_DEFER_LOADING, META_EXTRA, META_REQUIRE_APPROVAL,
 };
 
 fn declared_tools() -> Vec<McpToolSpec> {
@@ -452,10 +453,10 @@ fn a_workspace_binding_without_outer_token_omits_authorization() {
     );
 }
 
-// ── S9a4b: `session/load` reattach wire shape ───────────────────────────────
+// ── S9a4b: `session/resume` reattach wire shape ───────────────────────────────
 
 #[test]
-fn reattach_loads_the_persisted_id_with_the_same_servers_and_no_new_meta() {
+fn reattach_resumes_the_persisted_id_with_the_same_servers_and_no_new_meta() {
     let binding = SandboxMcpBinding {
         logical_env_id: "env_03".to_owned(),
         sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
@@ -465,7 +466,8 @@ fn reattach_loads_the_persisted_id_with_the_same_servers_and_no_new_meta() {
         mcp_url: "http://127.0.0.1:8081/sandboxes/env_03/mcp".to_owned(),
         token: Some("outer-secret".to_owned()),
     };
-    let params = session_load_params(
+    let params = session_resume_params(
+        SessionEntry::Resume,
         "/tmp/ws",
         "0192f0c4-0000-7000-8000-000000000002",
         Some(&binding),
@@ -477,11 +479,12 @@ fn reattach_loads_the_persisted_id_with_the_same_servers_and_no_new_meta() {
         json!("0192f0c4-0000-7000-8000-000000000002"),
         "reattach must reuse the persisted root session id"
     );
+    assert_eq!(params["replayFrom"], json!({"type":"start"}));
     assert_eq!(params["cwd"], json!("/tmp/ws"));
     assert_eq!(
         params.get("_meta"),
         None,
-        "session/load has no rootSessionId/instructions meta: identity comes from sessionId"
+        "session/resume has no rootSessionId/instructions meta: identity comes from sessionId"
     );
     let servers = params["mcpServers"].as_array().expect("mcpServers");
     assert_eq!(servers.len(), 3);
@@ -499,8 +502,14 @@ fn reattach_loads_the_persisted_id_with_the_same_servers_and_no_new_meta() {
 }
 
 #[test]
-fn reattach_without_servers_keeps_the_load_request_minimal() {
-    let params = session_load_params("/tmp/ws", "0192f0c4-0000-7000-8000-000000000002", None, &[]);
+fn interrupted_turn_resumes_without_historical_replay() {
+    let params = session_resume_params(
+        SessionEntry::Interrupted,
+        "/tmp/ws",
+        "0192f0c4-0000-7000-8000-000000000002",
+        None,
+        &[],
+    );
     assert_eq!(
         params,
         json!({
@@ -528,4 +537,74 @@ fn child_config_debug_reports_presence_without_exposing_configuration() {
     assert!(debug.contains("mcp_tool_count: 1"));
     assert!(debug.contains("has_settings_json: true"));
     assert!(debug.contains("has_instructions: true"));
+}
+
+/// Exercise real ACP initialization against a local store. No prompt is submitted:
+/// the model endpoint is deliberately unreachable.
+#[tokio::test]
+async fn mini_and_cluster_open_different_session_capabilities_and_preserve_closures() {
+    use super::{AcpChild, DeploymentCapabilityProfile, ItemLog};
+    use crate::store::MemorySwarmStore;
+    use peri_acp::transport::AcpTransport;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let mut cfg = config(
+        None,
+        None,
+        SessionStoreDeployment::local_path(cwd.join("threads.db")),
+        None,
+    );
+    cfg.cwd = cwd;
+    cfg.settings_json = Some(json!({
+        "config": {
+            "active_alias":"sonnet",
+            "providers":[{"id":"offline", "type":"openai", "apiKey":"unused", "baseUrl":"http://127.0.0.1:1/v1"}],
+            "profiles":{"sonnet":{"provider":"offline","model":"stub-model"}}
+        }
+    }).to_string());
+    for (profile, attach, local_enabled) in [
+        (DeploymentCapabilityProfile::MiniFull, false, true),
+        (DeploymentCapabilityProfile::ClusterClosed, true, false),
+        (DeploymentCapabilityProfile::ClusterClosed, false, false),
+        (DeploymentCapabilityProfile::MiniFull, true, false),
+    ] {
+        cfg.capability_profile = profile;
+        if !attach {
+            cfg.root_session_id = Uuid::now_v7().to_string();
+        }
+        let (tx, _rx) = tokio::sync::broadcast::channel(32);
+        let log = Arc::new(ItemLog::new(
+            "test",
+            Arc::new(MemorySwarmStore::new()),
+            tx,
+            Arc::default(),
+        ));
+        let child = if attach {
+            AcpChild::attach(cfg.clone(), log).await
+        } else {
+            AcpChild::spawn(cfg.clone(), log).await
+        }
+        .expect("open a session under the selected deployment");
+        let params = json!({"sessionId":cfg.root_session_id});
+        let listed = child.client.send_request("mcp/list", params.clone()).await;
+        let cron = child.client.send_request("cron/list", params).await;
+        assert!(child.shutdown().await.complete);
+        let servers = listed.expect("query session MCP directory");
+        let has_read = servers["servers"].as_array().unwrap().iter().any(|server| {
+            server["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "Read"))
+        });
+        assert_eq!(
+            has_read, local_enabled,
+            "workspace presence with {profile:?}, attach={attach}"
+        );
+        if local_enabled {
+            assert_eq!(cron.unwrap()["jobs"], json!([]));
+        } else {
+            assert_eq!(cron.unwrap_err().code, -32601);
+        }
+    }
 }

@@ -1,15 +1,18 @@
 use super::AcpTuiClient;
 
+use peri_acp::transport::AcpTransport;
+use peri_acp::transport::mpsc::mpsc_transport_pair;
 use peri_acp::transport::types::IncomingMessage;
 use serde_json::json;
 
 /// 走一次真实 initialize 协商，返回写入 atom 的窗口能力。
 ///
 /// 客户端在**本地 beta 开启**时以 `PeriCaps::all_enabled` 为基座显式声明请求能力；
-/// 服务端能力事实只来自响应的 `agentCapabilities._meta.peri.historyWindowV1` 回显，
+/// 服务端能力事实只来自响应的 `capabilities._meta.peri.historyWindowV1` 回显，
 /// 未回显一律 fail-closed。
-async fn negotiate_history_window(agent_capabilities: serde_json::Value) -> bool {
-    let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
+async fn negotiate_history_window(mut agent_capabilities: serde_json::Value) -> bool {
+    agent_capabilities["_meta"]["peri.extensions"] = json!(true);
+    let (client_transport, server_transport) = mpsc_transport_pair();
     let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
     client.spawn_pump(notification_tx);
     let server = tokio::spawn(async move {
@@ -19,13 +22,19 @@ async fn negotiate_history_window(agent_capabilities: serde_json::Value) -> bool
             panic!("应收到 initialize");
         };
         assert_eq!(method, "initialize", "应先协商能力");
+        assert_eq!(params["protocolVersion"], 2);
+        assert_eq!(params["info"]["name"], "peri-tui");
+        assert_eq!(params["capabilities"]["_meta"]["peri.extensions"], true);
         assert_eq!(
-            params["clientCapabilities"]["_meta"]["peri.historyWindowV1"],
+            params["capabilities"]["_meta"]["peri.historyWindowV1"],
             json!(true),
             "本地 beta 开启时 TUI 仍显式请求窗口能力（协商输入，不是能力事实）"
         );
         server_transport
-            .send_response(id, Ok(json!({"agentCapabilities": agent_capabilities})))
+            .send_response(
+                id,
+                Ok(json!({"protocolVersion": 2, "capabilities": agent_capabilities})),
+            )
             .await
             .expect(
                 "negotiate history window: fixture task and request must complete successfully",
@@ -49,11 +58,11 @@ async fn negotiate_history_window(agent_capabilities: serde_json::Value) -> bool
 /// 本地 beta 关闭时必须声明 `peri.historyWindowV1=false`。
 ///
 /// host 以该声明判断「首屏由窗口 open 交付」，声明 true 却因本地开关不发 open
-/// 会让 `session/load` 跳过回放，恢复会话首屏历史缺失（R01）。
+/// 会让 `session/resume` 跳过回放，恢复会话首屏历史缺失（R01）。
 #[tokio::test]
 #[serial_test::serial]
 async fn local_disabled_beta_does_not_declare_history_window() {
-    let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client_transport, server_transport) = mpsc_transport_pair();
     let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
     client.spawn_pump(notification_tx);
     let server = tokio::spawn(async move {
@@ -64,7 +73,7 @@ async fn local_disabled_beta_does_not_declare_history_window() {
         };
         assert_eq!(method, "initialize");
         assert_eq!(
-            params["clientCapabilities"]["_meta"]["peri.historyWindowV1"],
+            params["capabilities"]["_meta"]["peri.historyWindowV1"],
             json!(false),
             "本地 beta 关闭时不得声明窗口能力，否则 host 会跳过历史回放"
         );
@@ -72,7 +81,7 @@ async fn local_disabled_beta_does_not_declare_history_window() {
             .send_response(
                 id,
                 Ok(json!({
-                    "agentCapabilities": {"_meta": {"peri.historyWindowV1": true}}
+                    "protocolVersion": 2, "capabilities": {"_meta": {"peri.extensions":true, "peri.historyWindowV1": true}}
                 })),
             )
             .await
@@ -103,7 +112,7 @@ async fn local_disabled_beta_does_not_declare_history_window() {
 #[tokio::test]
 #[serial_test::serial]
 async fn test_ui_capability_negotiation_keeps_legacy_oauth_contract() {
-    let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client_transport, server_transport) = mpsc_transport_pair();
     let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
     client.spawn_pump(notification_tx);
     let server = tokio::spawn(async move {
@@ -113,7 +122,7 @@ async fn test_ui_capability_negotiation_keeps_legacy_oauth_contract() {
             panic!("应收到 initialize");
         };
         assert_eq!(method, "initialize", "应先协商能力");
-        let meta = &params["clientCapabilities"]["_meta"];
+        let meta = &params["capabilities"]["_meta"];
         assert_eq!(
             meta["peri.oauth"],
             json!(false),
@@ -129,7 +138,7 @@ async fn test_ui_capability_negotiation_keeps_legacy_oauth_contract() {
             "ui 命令明细须随协商上送"
         );
         server_transport
-            .send_response(id, Ok(json!({"agentCapabilities": {}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true}}})))
             .await
             .expect("ui capability negotiation keeps legacy oauth contract: fixture task and request must complete successfully");
     });
@@ -166,7 +175,7 @@ async fn test_history_window_capability_requires_explicit_server_true() {
 #[serial_test::serial]
 async fn test_mcp_control_requires_server_true_and_resets_on_close() {
     for advertised in [json!(null), json!(false), json!("true"), json!(true)] {
-        let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+        let (transport, server) = mpsc_transport_pair();
         let (client, _, _) = AcpTuiClient::new(transport);
         assert!(!client.supports_mcp_control(), "initialize 前禁止控制");
         let supported = advertised == json!(true);
@@ -176,13 +185,13 @@ async fn test_mcp_control_requires_server_true_and_resets_on_close() {
             };
             assert_eq!(method, "initialize");
             assert_eq!(
-                params["clientCapabilities"]["_meta"]["peri.mcpControlV1"],
+                params["capabilities"]["_meta"]["peri.mcpControlV1"],
                 json!(true)
             );
             server
                 .send_response(
                     id,
-                    Ok(json!({"agentCapabilities":{"_meta":{"peri.mcpControlV1":advertised}}})),
+                    Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.mcpControlV1":advertised}}})),
                 )
                 .await
                 .expect("mcp control requires server true and resets on close: fixture task and request must complete successfully");
@@ -218,7 +227,7 @@ async fn test_history_v2_declaration_requires_explicit_server_selection() {
         "notification": "_peri/history/changed",
         "limits": &limits,
     });
-    let response_meta = json!({"peri.history": server_capability});
+    let response_meta = json!({"peri.extensions":true, "peri.history": server_capability});
 
     let (client_transport, server_transport) = mpsc_transport_pair();
     let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
@@ -230,7 +239,7 @@ async fn test_history_v2_declaration_requires_explicit_server_selection() {
             panic!("应收到 initialize");
         };
         assert_eq!(method, "initialize");
-        let meta = &params["clientCapabilities"]["_meta"];
+        let meta = &params["capabilities"]["_meta"];
         assert_eq!(
             meta[HISTORY_META_KEY],
             json!({"versions": [2], "requestedProfile": "windowed"}),
@@ -249,7 +258,7 @@ async fn test_history_v2_declaration_requires_explicit_server_selection() {
         server_transport
             .send_response(
                 id,
-                Ok(json!({"agentCapabilities": {"_meta": response_meta}})),
+                Ok(json!({"protocolVersion": 2, "capabilities": {"_meta": response_meta}})),
             )
             .await
             .unwrap();
@@ -282,7 +291,7 @@ async fn test_history_v2_declaration_requires_explicit_server_selection() {
         };
         assert_eq!(method, "initialize");
         server_transport
-            .send_response(id, Ok(json!({"agentCapabilities": {}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true}}})))
             .await
             .unwrap();
     });
@@ -331,7 +340,7 @@ async fn non_v2_connection_resets_previous_negotiation_atoms() {
         default_items: 10,
         ..HistoryLimits::default()
     };
-    let response_meta = json!({
+    let response_meta = json!({"peri.extensions":true,
         "peri.history": {
             "version": 2,
             "selectedProfile": "windowed",
@@ -353,7 +362,7 @@ async fn non_v2_connection_resets_previous_negotiation_atoms() {
         server_transport
             .send_response(
                 id,
-                Ok(json!({"agentCapabilities": {"_meta": response_meta}})),
+                Ok(json!({"protocolVersion": 2, "capabilities": {"_meta": response_meta}})),
             )
             .await
             .unwrap();
@@ -382,7 +391,7 @@ async fn non_v2_connection_resets_previous_negotiation_atoms() {
         };
         assert_eq!(method, "initialize");
         server_transport
-            .send_response(id, Ok(json!({"agentCapabilities": {}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true}}})))
             .await
             .unwrap();
     });
@@ -409,5 +418,36 @@ async fn non_v2_connection_resets_previous_negotiation_atoms() {
     crate::kit::atoms::HISTORY_WINDOW_V1.set(false);
     crate::kit::atoms::HISTORY_WINDOW_CAPABLE.set(false);
 }
-use peri_acp::transport::AcpTransport;
-use peri_acp::transport::mpsc::mpsc_transport_pair;
+
+#[tokio::test]
+async fn print_requires_v2_and_explicit_peri_extension_support() {
+    for reply in [
+        json!({"protocolVersion":1,"capabilities":{"_meta":{"peri.extensions":true}}}),
+        json!({"protocolVersion":2,"capabilities":{}}),
+        json!({"capabilities":{"_meta":{"peri.extensions":true}}}),
+    ] {
+        let (transport, server) = mpsc_transport_pair();
+        let (client, tx, _) = AcpTuiClient::new(transport);
+        client.spawn_pump(tx);
+        let host = tokio::spawn(async move {
+            let Some(IncomingMessage::Request { id, method, params }) = server.recv().await else {
+                panic!("expected ACP handshake")
+            };
+            assert_eq!(method, "initialize");
+            assert_eq!(params["protocolVersion"], 2);
+            assert_eq!(params["info"]["name"], "peri-print");
+            assert_eq!(params["capabilities"]["_meta"]["peri.extensions"], true);
+            server
+                .send_response(id, Ok(reply))
+                .await
+                .expect("reply to initialize");
+        });
+        let error = client
+            .initialize_print()
+            .await
+            .expect_err("must not downgrade");
+        assert_eq!(error.code, -32602);
+        client.close();
+        host.await.expect("handshake task");
+    }
+}

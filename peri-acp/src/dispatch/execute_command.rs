@@ -67,7 +67,7 @@ fn check_immediate_level(entry: &RouteEntry) -> Result<(), AcpError> {
 /// # Errors
 ///
 /// Returns `AcpError` when:
-/// - `session_id` is missing
+/// - `sessionId` is missing
 /// - `command` is missing
 /// - The command string does not match any registered command
 /// - The matched command returns `Inject` / `Delegate`（execute-command RPC
@@ -93,7 +93,6 @@ pub async fn execute_command(
 ) -> Result<Value, AcpError> {
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?
         .to_string();
@@ -162,13 +161,13 @@ pub async fn execute_command(
                 };
                 executor_helpers::emit_command_feedback(event_sink, &session_id, &mut result).await;
                 event_sink.push_done(&session_id, "end_turn", None).await;
-                let messages_json: Vec<Value> = result
+                let projected_messages: Vec<Value> = result
                     .messages
                     .iter()
                     .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
                     .collect();
                 return Ok(serde_json::json!({
-                    "messages": messages_json,
+                    "messages": projected_messages,
                     "stop_reason": format!("{:?}", result.stop_reason),
                 }));
             }
@@ -261,13 +260,13 @@ pub async fn execute_command(
     event_sink.push_done(&session_id, "end_turn", None).await;
 
     // Serialize the result messages into a compact JSON array of { role, content }.
-    let messages_json: Vec<Value> = messages
+    let projected_messages: Vec<Value> = messages
         .iter()
         .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
         .collect();
 
     Ok(serde_json::json!({
-        "messages": messages_json,
+        "messages": projected_messages,
         "stop_reason": format!("{:?}", stop_reason),
     }))
 }
@@ -279,7 +278,6 @@ pub async fn execute_command(
 pub fn extract_execute_command_params(params: &Value) -> Result<(String, String, Value), AcpError> {
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?
         .to_string();

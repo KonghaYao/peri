@@ -29,7 +29,7 @@ async fn test_aborted_prompt_lease_settles_registered_reverse() {
     let IncomingMessage::Request { method, .. } = server.recv().await.expect("aborted prompt lease settles registered reverse: fixture task and request must complete successfully") else {
         panic!()
     };
-    assert_eq!(method, "session/prompt");
+    assert_eq!(method, "_peri/turn");
     let reverse_server = server.clone();
     let reverse = tokio::spawn(async move {
         reverse_server

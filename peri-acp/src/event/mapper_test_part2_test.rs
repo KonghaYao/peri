@@ -40,7 +40,7 @@ fn test_text_chunk_without_source_agent_id() {
 
 #[test]
 fn test_tool_start_maps_to_session_update_with_tool_info() {
-    // ToolStart → ToolCall SessionUpdate，携带 tool_call_id/name/kind/status/raw_input
+    // ToolStart → ToolCallUpdate，携带 tool_call_id/name/kind/status/raw_input
     let event = ExecutorEvent::ToolStart {
         message_id: MessageId::new(),
         tool_call_id: "tc-456".to_string(),
@@ -59,14 +59,19 @@ fn test_tool_start_maps_to_session_update_with_tool_info() {
         "应携带 source_agent_id"
     );
     match &mapped[0].updates[0] {
-        SessionUpdate::ToolCall(tc) => {
+        SessionUpdate::ToolCallUpdate(tc) => {
             assert_eq!(tc.tool_call_id.0.as_ref(), "tc-456");
-            assert_eq!(tc.title, "Bash");
-            assert_eq!(tc.kind, ToolKind::Execute, "Bash 应推断为 Execute");
-            assert_eq!(tc.status, ToolCallStatus::InProgress);
-            assert!(tc.raw_input.is_some(), "raw_input 应存在");
+            assert_eq!(tc.name.value().map(String::as_str), Some("Bash"));
+            assert_eq!(tc.title.value().map(String::as_str), Some("Bash"));
+            assert_eq!(
+                tc.kind,
+                MaybeUndefined::Value(ToolKind::Execute),
+                "Bash 应推断为 Execute"
+            );
+            assert_eq!(tc.status, MaybeUndefined::Value(ToolCallStatus::InProgress));
+            assert!(tc.raw_input.is_value(), "raw_input 应存在");
         }
-        other => panic!("预期 ToolCall，实际: {:?}", other),
+        other => panic!("预期 ToolCallUpdate，实际: {:?}", other),
     }
 }
 
@@ -120,14 +125,16 @@ fn test_tool_start_infer_tool_kind_variants() {
         };
         let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
         match &mapped[0].updates[0] {
-            SessionUpdate::ToolCall(tc) => {
+            SessionUpdate::ToolCallUpdate(tc) => {
                 assert_eq!(
-                    tc.kind, expected_kind,
+                    tc.kind.value(),
+                    Some(&expected_kind),
                     "工具名 {} 的 kind 应为 {:?}",
-                    name, expected_kind
+                    name,
+                    expected_kind
                 );
             }
-            other => panic!("{} 预期 ToolCall，实际: {:?}", name, other),
+            other => panic!("{} 预期 ToolCallUpdate，实际: {:?}", name, other),
         }
     }
 
@@ -147,14 +154,19 @@ fn test_tool_start_infer_tool_kind_variants() {
         origin_readable: None,
     };
     match &crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default())[0].updates[0] {
-        SessionUpdate::ToolCall(tc) => {
-            assert_eq!(tc.kind, ToolKind::Other, "{lowered} 不得被误分类为 Fetch");
+        SessionUpdate::ToolCallUpdate(tc) => {
             assert_eq!(
-                tc.title, lowered,
+                tc.kind,
+                MaybeUndefined::Value(ToolKind::Other),
+                "{lowered} 不得被误分类为 Fetch"
+            );
+            assert_eq!(
+                tc.title.value(),
+                Some(&lowered),
                 "投影真值仍是模型面名字（归一不改写载荷）"
             );
         }
-        other => panic!("{lowered} 预期 ToolCall，实际: {:?}", other),
+        other => panic!("{lowered} 预期 ToolCallUpdate，实际: {:?}", other),
     }
 }
 
@@ -183,7 +195,11 @@ fn test_todo_update_maps_to_session_update() {
     assert_eq!(mapped.len(), 1);
     assert_eq!(mapped[0].updates.len(), 1);
     match &mapped[0].updates[0] {
-        SessionUpdate::Plan(plan) => {
+        SessionUpdate::PlanUpdate(PlanUpdate {
+            plan: PlanUpdateContent::Items(plan),
+            ..
+        }) => {
+            assert_eq!(plan.plan_id.to_string(), "session-plan");
             assert_eq!(plan.entries.len(), 3, "Plan 应包含 3 个条目");
             assert_eq!(plan.entries[0].content, "实现功能 A");
             assert_eq!(plan.entries[0].status, PlanEntryStatus::InProgress);
@@ -211,7 +227,11 @@ fn test_todo_active_form_requires_negotiated_capability() {
         ..PeriCaps::default()
     };
     let mapped = crate::event::mapper::map_event(&event, 200_000, &caps);
-    let SessionUpdate::Plan(plan) = &mapped[0].updates[0] else {
+    let SessionUpdate::PlanUpdate(PlanUpdate {
+        plan: PlanUpdateContent::Items(plan),
+        ..
+    }) = &mapped[0].updates[0]
+    else {
         panic!("预期 Plan")
     };
     assert_eq!(
@@ -231,7 +251,10 @@ fn test_todo_update_empty_entries() {
     let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
     assert_eq!(mapped.len(), 1);
     match &mapped[0].updates[0] {
-        SessionUpdate::Plan(plan) => {
+        SessionUpdate::PlanUpdate(PlanUpdate {
+            plan: PlanUpdateContent::Items(plan),
+            ..
+        }) => {
             assert!(plan.entries.is_empty(), "空 TodoUpdate 应产出空 Plan");
         }
         other => panic!("预期 Plan，实际: {:?}", other),
@@ -351,8 +374,10 @@ fn test_command_feedback_no_session_update() {
 
 #[test]
 fn test_message_added_produces_user_message_chunk() {
+    let message = BaseMessage::human("bg result text");
+    let id = message.id().as_uuid().to_string();
     let result = crate::event::mapper::map_event(
-        &ExecutorEvent::MessageAdded(BaseMessage::human("bg result text")),
+        &ExecutorEvent::MessageAdded(message),
         200000,
         &PeriCaps::default(),
     );
@@ -362,8 +387,8 @@ fn test_message_added_produces_user_message_chunk() {
         "MessageAdded 应产生 SessionUpdate"
     );
     match &result[0].updates[0] {
-        SessionUpdate::UserMessageChunk(_chunk) => {
-            // UserMessageChunk 携带 ContentChunk，由 ACP SDK 序列化——不测试内部结构
+        SessionUpdate::UserMessageChunk(chunk) => {
+            assert_eq!(chunk.message_id.to_string(), id);
         }
         other => panic!("应为 UserMessageChunk，实际: {:?}", other),
     }
@@ -401,10 +426,10 @@ fn test_tool_start_origin_message_id_is_carried_in_acp_meta() {
         source_agent_id: None,
     };
     let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
-    let SessionUpdate::ToolCall(tool_call) = &mapped[0].updates[0] else {
-        panic!("ToolStart 应映射为 ToolCall");
+    let SessionUpdate::ToolCallUpdate(tool_call) = &mapped[0].updates[0] else {
+        panic!("ToolStart 应映射为 ToolCallUpdate");
     };
-    let meta = tool_call.meta.as_ref().expect("_meta 必须存在");
+    let meta = tool_call.meta.value().expect("_meta 必须存在");
     assert_eq!(
         meta.get("peri")
             .and_then(|peri| peri.get("originMessageId"))
@@ -421,7 +446,7 @@ fn test_tool_start_origin_message_id_is_carried_in_acp_meta() {
     );
 
     // wire key 是 `_meta`（ACP SDK 的 serde rename），不是 `meta`。
-    let wire = serde_json::to_value(SessionUpdate::ToolCall(tool_call.clone())).unwrap();
+    let wire = serde_json::to_value(SessionUpdate::ToolCallUpdate(tool_call.clone())).unwrap();
     assert_eq!(
         wire.get("_meta")
             .and_then(|meta| meta.get("peri"))
@@ -441,10 +466,10 @@ fn test_tool_start_origin_message_id_is_carried_in_acp_meta() {
         source_agent_id: None,
     };
     let mapped = crate::event::mapper::map_event(&nested, 200_000, &PeriCaps::default());
-    let SessionUpdate::ToolCall(tool_call) = &mapped[0].updates[0] else {
-        panic!("ToolStart 应映射为 ToolCall");
+    let SessionUpdate::ToolCallUpdate(tool_call) = &mapped[0].updates[0] else {
+        panic!("ToolStart 应映射为 ToolCallUpdate");
     };
-    let meta = tool_call.meta.as_ref().expect("_meta 必须存在");
+    let meta = tool_call.meta.value().expect("_meta 必须存在");
     assert_eq!(
         meta.get("peri")
             .and_then(|peri| peri.get("originReadable"))
@@ -470,10 +495,10 @@ fn test_tool_start_origin_message_id_is_carried_in_acp_meta() {
         source_agent_id: None,
     };
     let mapped = crate::event::mapper::map_event(&legacy_origin, 200_000, &PeriCaps::default());
-    let SessionUpdate::ToolCall(tool_call) = &mapped[0].updates[0] else {
-        panic!("ToolStart 应映射为 ToolCall");
+    let SessionUpdate::ToolCallUpdate(tool_call) = &mapped[0].updates[0] else {
+        panic!("ToolStart 应映射为 ToolCallUpdate");
     };
-    let meta = tool_call.meta.as_ref().expect("_meta 必须存在");
+    let meta = tool_call.meta.value().expect("_meta 必须存在");
     assert!(
         meta.get("peri")
             .and_then(|peri| peri.get("originReadable"))
@@ -491,8 +516,54 @@ fn test_tool_start_origin_message_id_is_carried_in_acp_meta() {
         source_agent_id: None,
     };
     let mapped = crate::event::mapper::map_event(&legacy, 200_000, &PeriCaps::default());
-    let SessionUpdate::ToolCall(tool_call) = &mapped[0].updates[0] else {
-        panic!("ToolStart 应映射为 ToolCall");
+    let SessionUpdate::ToolCallUpdate(tool_call) = &mapped[0].updates[0] else {
+        panic!("ToolStart 应映射为 ToolCallUpdate");
     };
-    assert!(tool_call.meta.is_none(), "旧事件不得凭空补造归属");
+    assert!(tool_call.meta.is_undefined(), "旧事件不得凭空补造归属");
+}
+
+#[test]
+fn v2_tool_result_patches_the_existing_invocation_without_clearing_its_input() {
+    use crate::event::mapper::map_event;
+    use crate::event::tool_projection::is_tool_start;
+
+    let input = serde_json::json!({"path":"a.rs"});
+    let start = ExecutorEvent::ToolStart {
+        message_id: MessageId::new(),
+        tool_call_id: "call-1".into(),
+        name: "Read".into(),
+        input: input.clone(),
+        source_agent_id: None,
+        origin_message_id: None,
+        origin_readable: None,
+    };
+    let end = ExecutorEvent::ToolEnd {
+        message_id: MessageId::new(),
+        tool_call_id: "call-1".into(),
+        name: "Read".into(),
+        output: String::new(),
+        is_error: false,
+        images: vec![],
+        source_agent_id: None,
+        subagent_failure: None,
+    };
+    let decode = |event| {
+        let mapped = map_event(event, 200_000, &PeriCaps::default());
+        let wire = serde_json::to_value(&mapped[0].updates[0]).unwrap();
+        assert_eq!(wire["sessionUpdate"], "tool_call_update");
+        let SessionUpdate::ToolCallUpdate(update) = serde_json::from_value(wire).unwrap() else {
+            panic!("expected v2 tool call update");
+        };
+        update
+    };
+    let mut call = decode(&start);
+    let result = decode(&end);
+    assert!(is_tool_start(&call));
+    assert!(!is_tool_start(&result));
+    assert!(result.raw_input.is_undefined());
+    assert_eq!(call.tool_call_id, result.tool_call_id);
+    call.apply_update(result);
+    assert_eq!(call.raw_input.value(), Some(&input));
+    assert_eq!(call.status.value(), Some(&ToolCallStatus::Completed));
+    assert_eq!(call.raw_output.value(), Some(&serde_json::json!("")));
 }

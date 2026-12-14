@@ -1,4 +1,4 @@
-//! H4b：`session/load` 接入 History V2 `initial`（设计 §4.4、§6.1–6.5、§12.1）。
+//! H4b：`session/resume` 接入 History V2 `initial`（设计 §4.4、§6.1–6.5、§12.1）。
 //!
 //! 走真实 `ServerLoop` + MPSC transport：连接级协商、生命周期装配、initial 服务调用与
 //! 响应挂载都在派发链上，只测服务层会漏掉「准入发生在装配之前」。
@@ -43,7 +43,7 @@ fn initial_meta_with_limit(request_key: &str, limit: u32, target_bytes: u64) -> 
 }
 
 fn load_params(sid: &str, meta: Value) -> Value {
-    let mut params = json!({ "sessionId": sid });
+    let mut params = json!({ "sessionId": sid, "replayFrom":{"type":"start"} });
     params
         .as_object_mut()
         .unwrap()
@@ -98,7 +98,7 @@ async fn session_load_v2_reopened_read_only_store_keeps_history_readable() {
     for request_key in ["1", "3"] {
         let response = client
             .send_request(
-                "session/load",
+                "session/resume",
                 load_params(&sid, initial_meta_with_limit(request_key, 2, 524_288)),
             )
             .await
@@ -145,9 +145,9 @@ async fn session_load_v2_reopened_read_only_store_keeps_history_readable() {
     }
     let error = client
         .send_request(
-            "session/prompt",
+            "_peri/turn",
             json!({
-                "sessionId": sid, "prompt": [{"type": "text", "text": "continue"}],
+                "sessionId": sid, "message":{"role":"user","content":"continue"},
             }),
         )
         .await
@@ -165,7 +165,7 @@ async fn session_load_v2_reopened_read_only_store_keeps_history_readable() {
         .unwrap_err();
     let reopened = client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("5", 524_288)),
         )
         .await
@@ -236,7 +236,10 @@ fn session_load_v2_process_restart_preserves_history() {
                 root.join("saved").to_str().unwrap()
             );
             let response = client
-                .send_request("session/load", load_params(sid, initial_meta("1", 524_288)))
+                .send_request(
+                    "session/resume",
+                    load_params(sid, initial_meta("1", 524_288)),
+                )
                 .await
                 .unwrap();
             let initial = &response["_meta"]["peri.history"];
@@ -318,13 +321,13 @@ async fn session_load_v2_initial_returns_page_and_window_continues() {
 
     let response = client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta_with_limit("1", 2, 524_288)),
         )
         .await
         .expect("V2 initial load 必须成功");
 
-    assert!(response["modes"].is_object(), "标准 modes 字段必须保留");
+    assert!(response.get("modes").is_none());
     assert!(
         response["configOptions"].is_array(),
         "标准 configOptions 字段必须保留"
@@ -454,11 +457,11 @@ async fn session_load_v2_same_request_key_replays_initial_bytes() {
     let params = load_params(&sid, initial_meta("7", 524_288));
 
     let first = client
-        .send_request("session/load", params.clone())
+        .send_request("session/resume", params.clone())
         .await
         .expect("首次 initial 成功");
     let second = client
-        .send_request("session/load", params)
+        .send_request("session/resume", params)
         .await
         .expect("同 requestKey 重放必须成功");
 
@@ -484,7 +487,7 @@ async fn session_load_v2_closed_window_replay_is_delivery_expired() {
     let params = load_params(&sid, initial_meta("1", 524_288));
 
     let response = client
-        .send_request("session/load", params.clone())
+        .send_request("session/resume", params.clone())
         .await
         .expect("首次 initial 成功");
     let page = &response["_meta"]["peri.history"]["page"];
@@ -506,7 +509,7 @@ async fn session_load_v2_closed_window_replay_is_delivery_expired() {
         .expect("关闭窗口必须成功");
 
     let error = client
-        .send_request("session/load", params)
+        .send_request("session/resume", params)
         .await
         .expect_err("窗口关闭后的同键重试必须显式失败");
     assert_eq!(error.code, -32000);
@@ -534,14 +537,17 @@ async fn session_load_v2_initial_failure_returns_effect_without_execution() {
 
     client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("3", 524_288)),
         )
         .await
         .expect("首次 initial 成功");
 
     let error = client
-        .send_request("session/load", load_params(&sid, initial_meta("3", 65_536)))
+        .send_request(
+            "session/resume",
+            load_params(&sid, initial_meta("3", 65_536)),
+        )
         .await
         .expect_err("同键不同预算必须显式失败");
     assert_eq!(error.code, -32000);
@@ -575,17 +581,24 @@ async fn session_load_v2_legacy_response_is_unchanged_and_missing_meta_is_reject
     let fixture = PageFixture::new(&tmp).await;
     let sid = fixture.sid.clone();
 
-    let (legacy_client, _sessions, legacy_task) =
-        spawn_loop(Arc::clone(&fixture.cfg), fixture.sessions.clone(), None).await;
+    let (legacy_client, _sessions, legacy_task) = spawn_loop(
+        Arc::clone(&fixture.cfg),
+        fixture.sessions.clone(),
+        Some(PeriCaps::default()),
+    )
+    .await;
     let legacy = legacy_client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect("legacy load 必须保持成功");
     assert!(
         legacy["_meta"].get("peri.history").is_none(),
         "legacy-only 响应不得出现 V2 key：{legacy}"
     );
-    assert!(legacy["modes"].is_object());
+    assert!(legacy.get("modes").is_none());
     assert!(legacy["configOptions"].is_array());
     legacy_task.abort();
 
@@ -596,7 +609,10 @@ async fn session_load_v2_legacy_response_is_unchanged_and_missing_meta_is_reject
     )
     .await;
     let error = v2_client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect_err("V2 连接的 load 缺 initial 必须显式拒绝");
     assert_eq!(error.code, -32602);
@@ -631,7 +647,7 @@ async fn session_load_v2_mixed_fields_and_unnegotiated_initial_are_rejected() {
         let mut params = load_params(&sid, initial_meta("1", 524_288));
         params[field] = value;
         let error = v2_client
-            .send_request("session/load", params)
+            .send_request("session/resume", params)
             .await
             .unwrap_err();
         assert_eq!(error.code, -32602, "{field} 必须按格式错误拒绝");
@@ -647,11 +663,15 @@ async fn session_load_v2_mixed_fields_and_unnegotiated_initial_are_rejected() {
     );
     v2_task.abort();
 
-    let (legacy_client, _sessions, legacy_task) =
-        spawn_loop(Arc::clone(&fixture.cfg), fixture.sessions.clone(), None).await;
+    let (legacy_client, _sessions, legacy_task) = spawn_loop(
+        Arc::clone(&fixture.cfg),
+        fixture.sessions.clone(),
+        Some(PeriCaps::default()),
+    )
+    .await;
     let error = legacy_client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("1", 524_288)),
         )
         .await
@@ -680,7 +700,7 @@ async fn session_history_body_is_method_not_found() {
     task.abort();
 }
 
-/// 同一连接连续多次 `session/load`：每次 initial 替换同会话旧窗口，不触发容量上限。
+/// 同一连接连续多次 `session/resume`：每次 initial 替换同会话旧窗口，不触发容量上限。
 #[tokio::test]
 #[serial]
 async fn session_load_v2_repeated_loads_do_not_exhaust_window_capacity() {
@@ -692,7 +712,7 @@ async fn session_load_v2_repeated_loads_do_not_exhaust_window_capacity() {
     for key in 1..=10 {
         let response = client
             .send_request(
-                "session/load",
+                "session/resume",
                 load_params(&sid, initial_meta(&key.to_string(), 524_288)),
             )
             .await
@@ -722,7 +742,7 @@ async fn session_close_invalidates_v2_windows() {
 
     let response = client
         .send_request(
-            "session/load",
+            "session/resume",
             load_params(&sid, initial_meta("1", 524_288)),
         )
         .await

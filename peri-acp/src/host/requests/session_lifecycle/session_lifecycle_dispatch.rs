@@ -5,7 +5,6 @@ use super::dispatch;
 use super::info;
 use super::notify;
 use super::restore;
-use super::session_apps_capability;
 use super::session_mcp_setup;
 use super::warn;
 use super::AcpError;
@@ -22,7 +21,6 @@ use super::ListSessionsResponse;
 use super::NewSessionDraft;
 use super::NewSessionMeta;
 use super::NewSessionResponse;
-use super::PeriCaps;
 use super::ResolvedWorkspace;
 use super::SessionBinding;
 use super::SessionId;
@@ -118,47 +116,6 @@ pub(in super::super) async fn attach_session_workflow(
             })?;
     }
     Ok(())
-}
-
-pub(crate) fn handle_initialize(params: &Value, cfg: &AcpServerConfig) -> Result<Value, AcpError> {
-    let version = params
-        .get("protocolVersion")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1);
-    info!(protocol_version = %version, "ACP initialize");
-
-    // 解析 clientCapabilities._meta 中的 peri 自定义 flag，并按后端实际能力收敛：
-    // 客户端声明不能让未实现窗口端口（remote）变成端到端可用。
-    let peri_caps = super::super::session_caps::effective_peri_caps(cfg, params)?;
-
-    // 暂存 caps，session/new 时 consume
-    cfg.session_manager.set_pending_caps(peri_caps.clone());
-
-    let apps = session_apps_capability::apps_capability(cfg);
-    let mut resp = dispatch::build_initialize_response(&peri_caps, apps.as_ref());
-    // 客户端声明终端认证能力（ACP v1 auth.terminal 或 Registry 旧标记）时广告
-    // 一次性配置向导；未声明时保持 authMethods: []。判定只在
-    // `dispatch::terminal_auth_methods` 一处，降级宿主共用。
-    resp.auth_methods = dispatch::terminal_auth_methods(params);
-    serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, format!("Serialize failed: {e}")))
-}
-
-/// `initialize` 请求声明的 peri caps（唯一解析点）。
-///
-/// 两处消费同一份事实：会话级暂存（`set_pending_caps`，供会话能力投影）与
-/// 连接级协商值（`ConnectionContext`，供按当前连接分流的判定）。
-pub(crate) fn initialize_peri_caps(params: &Value) -> PeriCaps {
-    PeriCaps::from_client_meta(&initialize_client_meta(params))
-}
-
-/// `initialize` 的 `clientCapabilities._meta`；缺失或非对象时为空 map。
-pub(crate) fn initialize_client_meta(params: &Value) -> serde_json::Map<String, Value> {
-    params
-        .get("clientCapabilities")
-        .and_then(|c| c.get("_meta"))
-        .and_then(|m| m.as_object())
-        .cloned()
-        .unwrap_or_default()
 }
 
 pub(in super::super) fn enabled_meta_sections(
@@ -574,15 +531,12 @@ pub(crate) async fn new_session_from_prepared(
     );
 
     info!(session_id = %session_id, "ACP session created with ThreadStore");
-    let modes = super::super::super::build_mode_state(&cfg.permission_mode);
     let config_options = {
         let c = cfg.peri_config.read();
         let p = cfg.provider.read();
         config_update::make_config_options(&c, &p, cfg.permission_mode.load())
     };
-    let resp = NewSessionResponse::new(SessionId::new(&*session_id))
-        .modes(modes)
-        .config_options(config_options);
+    let resp = NewSessionResponse::new(SessionId::new(&*session_id)).config_options(config_options);
     // 将暂存的 peri caps 关联到新 session（MpscTransport 路径：若未
     // 显式调用 initialize（TUI 内部连接），默认全部 cap=true）。首次
     // AvailableCommandsUpdate 必须由 host 在 session/new response 成功发送后
@@ -717,7 +671,7 @@ pub(crate) async fn handle_list(params: &Value, cfg: &AcpServerConfig) -> Result
             .entries
             .iter()
             .map(|entry| {
-                agent_client_protocol::schema::v1::SessionInfo::new(
+                agent_client_protocol_schema::v2::SessionInfo::new(
                     SessionId::new(entry.thread.id.clone()),
                     entry.effective_cwd.clone(),
                 )
@@ -893,12 +847,10 @@ pub(crate) async fn handle_fork(
     // fork 会话同样绑定 builtin `workflow` 实例槽位（同一份运行时）。
     // 绑定失败按会话初始化失败处理（design §6.2）：先排空已建环境，**排空确认之后**
     // 才撤销未发布的创建（顺序不变量），不发布半可用会话。
+    if let Some(environment) = &environment {
+        environment.activate_restored().await;
+    }
     if let Some(chain) = workflow_chain.as_ref() {
-        // 消费者接线等待 MCP 初始化终态；激活必须先于 attach（与 session/new
-        // 同序），否则池初始化永远等不到 activation。
-        if let Some(environment) = &environment {
-            environment.activate();
-        }
         if let Err(error) = attach_session_workflow(environment.as_ref(), chain).await {
             if let Some(environment) = &environment {
                 if !environment.shutdown().await {
@@ -953,9 +905,6 @@ pub(crate) async fn handle_fork(
         },
     );
 
-    if let Some(environment) = &environment {
-        environment.activate();
-    }
     info!(source = %source_id, new = %new_session_id, "Session forked");
     // Push AvailableCommandsUpdate notification + 预热 MCP skill 发现
     // （决策 B 扩展，与 session/new 同构；stdio 装配面同款行为——fork 产生

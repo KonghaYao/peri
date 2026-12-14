@@ -132,7 +132,7 @@ async fn actor_cancel_without_a_host_refuses_a_persisted_open_turn_before_receip
     let service: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
         store.clone(),
         None,
-        AcpSwarmService::new(store.clone(), ActorServiceConfig::default()),
+        AcpSwarmService::new(store.clone(), ActorServiceConfig::cluster_closed()),
     ));
     let (router, workspace) = harness_with_service(service, 15_000);
     let id = "agent-cancel";

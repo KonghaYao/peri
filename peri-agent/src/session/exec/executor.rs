@@ -2,8 +2,7 @@
 //! 物理迁入，ACP 侧 `crate::session::executor` 薄壳 re-export 保兼容）。
 //!
 //! Provides [`run_session_loop`] which encapsulates the common agent execution
-//! pipeline used by both TUI (via `TransportEventSink`) and stdio (via
-//! `StdioEventSink`) paths.
+//! pipeline shared by TUI and stdio through `TransportEventSink`.
 //!
 //! Compact 由 v2 `stages/compact.rs`（`run_react_loop` 在每轮开头调
 //! `compact_v2::run_compact`）统一处理，不再需要外层 loop + resubmit，

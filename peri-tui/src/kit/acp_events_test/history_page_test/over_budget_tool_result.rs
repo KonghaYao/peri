@@ -229,7 +229,7 @@ async fn test_history_page_over_budget_result_defers_then_refetches_by_origin_cu
         let IncomingMessage::Request { id, method, params } = message else {
             panic!("expected request");
         };
-        assert_eq!(method, "session/load");
+        assert_eq!(method, "_peri/history/read");
         assert_eq!(params["sessionId"], "s1");
         assert_eq!(params["cursor"], "cursor-result");
         assert_eq!(params["limit"], 50);

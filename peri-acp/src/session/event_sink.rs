@@ -1,32 +1,15 @@
-//! Event sink abstraction for ACP session event routing.
-//!
-//! Different frontends (TUI via MpscTransport, IDE via stdio SDK) route agent
-//! execution events differently. [`EventSink`] abstracts this so the core
-//! prompt execution logic can live in `peri-acp`.
-//!
-//! L5：trait 定义已契约化至 `peri-acp-types::event::EventSink`（命令执行体 /
-//! 事件发射辅助经契约端口调用），本模块保留 ACP 协议面实现
-//! （TransportEventSink / StdioEventSink 等）。
+//! ACP v2 transport-backed event routing for TUI and stdio.
 
-mod legacy;
-mod stdio_event_sink;
-use stdio_event_sink as stdio;
+mod agent_event;
 
-pub use stdio::StdioEventSink;
-
-// Re-export SDK types used by StdioEventSink.
-pub use agent_client_protocol::schema::v1::SessionId as SdkSessionId;
-pub use agent_client_protocol::schema::v1::SessionNotification;
-pub use agent_client_protocol::schema::v1::SessionUpdate;
-pub use agent_client_protocol::Client;
-pub use agent_client_protocol::ConnectionTo;
+use agent_client_protocol_schema::v2::SessionUpdate;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use peri_acp_types::event::{CompactStrategy, ExecutorEvent};
 use peri_acp_types::PeriCaps;
 use serde_json::json;
 use std::sync::Arc;
-use tracing::{debug, error};
+use tracing::error;
 
 use crate::event;
 use crate::event::activity;
@@ -41,6 +24,35 @@ pub(super) use transport_event_sink::attach_child_origin;
 pub use transport_event_sink::CompactCommitObserver;
 
 pub use transport_event_sink::TransportEventSink;
+
+/// Shared terminal projection for local consumers, stdio and late settlement failures.
+pub(crate) fn idle_update(reason: &str) -> serde_json::Value {
+    let mut update = json!({"sessionUpdate":"state_update","state":"idle","stopReason":reason});
+    if reason == "error" {
+        update["error"] = json!({"code":-32603, "message":"Peri execution failed"});
+    }
+    update
+}
+
+/// Per-turn completion barrier. The event pump finishes before transcript
+/// adoption and mailbox settlement. Publishing idle at that point allows an
+/// immediate resume to race the previous turn's lifecycle lock.
+#[derive(Clone, Default)]
+pub(crate) struct TurnCompletion(Arc<parking_lot::Mutex<Option<serde_json::Value>>>);
+
+impl TurnCompletion {
+    pub(crate) async fn publish(self, transport: &dyn AcpTransport, failed: bool) {
+        let pending = self.0.lock().take();
+        if let Some(mut payload) = pending {
+            if failed && payload["update"]["stopReason"] != "cancelled" {
+                payload["update"] = idle_update("error");
+            }
+            if let Err(error) = transport.send_notification("session/update", payload).await {
+                tracing::error!(%error, "failed to publish settled turn");
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "event_sink_test.rs"]

@@ -10,7 +10,7 @@ use crate::store::MemorySwarmStore;
 fn entry() -> Arc<KeyEntry> {
     let executor = Arc::new(AcpSwarmService::new(
         Arc::new(MemorySwarmStore::new()),
-        ActorServiceConfig::default(),
+        ActorServiceConfig::cluster_closed(),
     ));
     Arc::new(KeyEntry::new(1, executor))
 }

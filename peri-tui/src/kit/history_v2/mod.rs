@@ -1,6 +1,6 @@
 //! H5a/H5b：History V2 的 TUI 单一状态、首屏准入与翻页 reducer。
 //!
-//! 本模块是 V2 历史在 TUI 的唯一状态模型：`session/load` 的 initial 页通过
+//! 本模块是 V2 历史在 TUI 的唯一状态模型：`session/resume` 的 initial 页通过
 //! [`initial::admit_load_response`] 一次性建立窗口身份（window/ticket/token/游标/
 //! coverage）与交付边界（deliveryId/liveBoundary）。H5b 的 page/seek/body 合并扩展
 //! 同一个 [`HistoryV2Window`]，不另建窗口状态。
@@ -216,7 +216,7 @@ pub fn reset_state() {
     atoms::HISTORY_V2_STATE.set(HistoryV2State::default());
 }
 
-/// 候选 `session/load` 的边界复位：清空本地窗口，但保留该会话的暂存登记。
+/// 候选 `session/resume` 的边界复位：清空本地窗口，但保留该会话的暂存登记。
 ///
 /// 候选失败时旧窗口靠快照恢复；边界与失败之间到达的旧流更新必须仍在暂存里，
 /// 否则它们既不在快照高水位内、也不会被服务端重发。
@@ -265,7 +265,7 @@ pub(crate) fn negotiate_from_initialize_response(
     result: &Value,
 ) -> Result<Option<HistoryServerCapability>, String> {
     let meta = result
-        .pointer("/agentCapabilities/_meta")
+        .pointer("/capabilities/_meta")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_else(Map::new);

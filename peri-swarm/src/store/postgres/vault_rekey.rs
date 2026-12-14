@@ -23,7 +23,10 @@ pub enum VaultRekeyOutcome {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum VaultRekeyError {
-    #[error("vault rekey requires an accessible Swarm state schema v2")]
+    #[error(
+        "vault rekey requires an accessible Swarm state schema v{}",
+        super::schema::SWARM_STATE_SCHEMA_VERSION
+    )]
     SchemaUnavailable,
     #[error("vault rekey requires a different next key")]
     SameKey,

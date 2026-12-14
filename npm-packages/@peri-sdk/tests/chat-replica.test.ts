@@ -230,8 +230,8 @@ describe("ChatReplica", () => {
     test("tool reference updates invalidate only the affected block", async () => {
         const document = new ChatDocument({ binding: TARGET });
         document.applyFact({ kind: "input-delivered", inputId: "u1", text: "Read" });
-        document.accept(update("tool_call", { toolCallId: "first", status: "pending" }));
-        document.accept(update("tool_call", { toolCallId: "second", status: "pending" }));
+        document.accept(update("tool_call_update", { toolCallId: "first", status: "pending" }));
+        document.accept(update("tool_call_update", { toolCallId: "second", status: "pending" }));
         const { sync, connection, client } = serverConnection(document);
         const replica = new ChatReplica();
         const replicaConnection = replica.connect(client);

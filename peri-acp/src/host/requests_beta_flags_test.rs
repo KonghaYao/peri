@@ -164,7 +164,7 @@ async fn removed_full_async_tools_is_dropped_and_has_no_effect() {
     );
 }
 
-/// 既有会话保持冻结值：新建（未配置）→ 磁盘改成开启 → `session/load` 恢复
+/// 既有会话保持冻结值：新建（未配置）→ 磁盘改成开启 → `session/resume` 恢复
 /// → 恢复会话仍用持久 blob 的冻结值（不按当前配置重建）。
 ///
 /// 覆盖 `SessionEnvironment::assemble_with_frozen` 的 `Some(frozen)` 分支
@@ -205,14 +205,14 @@ async fn restored_session_keeps_frozen_beta_flag() {
     // （活跃表命中只补历史、不重装配，覆盖不到 `Some(frozen)` 分支）。
     let mut restored_sessions = HashMap::new();
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": id, "cwd": target}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": id, "cwd": target}),
         &cfg,
         &mut restored_sessions,
         &transport,
     )
     .await
-    .expect("session/load 必须成功");
+    .expect("session/resume 必须成功");
     let restored = restored_sessions.get(&id).expect("恢复后的会话必须登记");
     let frozen = restored.frozen.as_ref().expect("恢复必须载入 frozen");
     assert!(

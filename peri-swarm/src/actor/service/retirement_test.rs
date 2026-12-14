@@ -42,11 +42,11 @@ fn tool() -> McpToolSpec {
 fn permission() -> Value {
     json!({
         "_meta": { "peri.mcp": { "server": "server-a", "tool": "search" } },
-        "toolCall": {
+        "subject": {"type":"tool_call", "toolCall": {
             "toolCallId": "call-1",
             "title": "search",
             "rawInput": { "query": "x" },
-        },
+        }},
     })
 }
 
@@ -98,12 +98,29 @@ async fn fixture(
     manual: bool,
     tools: Vec<McpToolSpec>,
 ) -> Fixture {
+    fixture_with_config(
+        complete_stop,
+        vault,
+        manual,
+        tools,
+        ActorServiceConfig::cluster_closed(),
+    )
+    .await
+}
+
+async fn fixture_with_config(
+    complete_stop: bool,
+    vault: bool,
+    manual: bool,
+    tools: Vec<McpToolSpec>,
+    config: ActorServiceConfig,
+) -> Fixture {
     let store = Arc::new(MemorySwarmStore::new());
     store
         .swarm_upsert_session(session_row(tools.clone()))
         .await
         .expect("session row");
-    let mut service = AcpSwarmService::new(store.clone(), ActorServiceConfig::default());
+    let mut service = AcpSwarmService::new(store.clone(), config);
     let handoff = manual.then(|| Arc::new(ManualHandoff::new()));
     if let Some(handoff) = &handoff {
         service = service.with_manual_handoff(Arc::clone(handoff));
@@ -179,6 +196,81 @@ async fn idle(service: &AcpSwarmService) -> RetirementOutcome {
         .close_generation(&logical_id(), RetirementReason::Idle, Duration::ZERO)
         .await
         .expect("idle blockers")
+}
+
+#[tokio::test]
+async fn mini_rechecks_cron_even_when_pending_tasks_is_zero() {
+    use crate::actor::DeploymentCapabilityProfile;
+    let fixture = fixture_with_config(
+        true,
+        false,
+        false,
+        Vec::new(),
+        ActorServiceConfig::new(DeploymentCapabilityProfile::MiniFull),
+    )
+    .await;
+    let server = Arc::clone(&fixture.server);
+    let host = tokio::spawn(async move {
+        for answer in [
+            Ok(json!({ "active": true })),
+            Err(AcpError::new(-32603, "resource unavailable")),
+            Ok(json!({})),
+            Ok(json!({ "active": false })),
+        ] {
+            let Some(peri_acp::transport::types::IncomingMessage::Request { id, method, params }) =
+                server.recv().await
+            else {
+                panic!("expected a cron activity request")
+            };
+            assert_eq!(method, "_peri/cron_activity");
+            assert_eq!(params, json!({ "sessionId": "sess-retirement" }));
+            server.send_response(id, answer).await.unwrap();
+        }
+    });
+
+    assert_eq!(fixture.runtime.pending_background(), 0);
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert!(blockers.active_cron);
+    assert_eq!(blockers.describe()["activeCron"], true);
+    for _ in 0..2 {
+        let blockers = expect_blocked(idle(&fixture.service).await);
+        assert!(blockers.cron_unconfirmed);
+        assert!(fixture.service.is_live(&logical_id()));
+    }
+    assert!(matches!(
+        idle(&fixture.service).await,
+        RetirementOutcome::Retired { .. }
+    ));
+    host.await.unwrap();
+    assert!(!fixture.service.is_live(&logical_id()));
+}
+
+#[tokio::test]
+async fn cluster_idle_and_explicit_mini_close_need_no_cron_answer() {
+    use crate::actor::DeploymentCapabilityProfile::{ClusterClosed, MiniFull};
+    for (profile, reason) in [
+        (ClusterClosed, RetirementReason::Idle),
+        (MiniFull, RetirementReason::Delete),
+        (MiniFull, RetirementReason::ProcessExit),
+    ] {
+        let fixture = fixture_with_config(
+            true,
+            false,
+            false,
+            Vec::new(),
+            ActorServiceConfig::new(profile),
+        )
+        .await;
+        let outcome = fixture
+            .service
+            .close_generation(&logical_id(), reason, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, RetirementOutcome::Retired { .. }),
+            "{profile:?} {reason:?}"
+        );
+    }
 }
 
 fn expect_blocked(outcome: RetirementOutcome) -> RetirementBlockers {
@@ -501,7 +593,7 @@ async fn counted_fixture(complete_stop: bool, counters: &LifecycleCounters) -> F
         .expect("session row");
     let factory = SessionFactory::per_activation_counted(
         store.clone(),
-        ActorServiceConfig::default(),
+        ActorServiceConfig::cluster_closed(),
         None,
         counters.clone(),
     );

@@ -1,4 +1,4 @@
-//! Host OAuth subscription and independently negotiated safe/legacy delivery.
+//! Host OAuth subscription and independently negotiated safe/extension delivery.
 
 use std::sync::Arc;
 
@@ -7,13 +7,13 @@ use super::{task_scope, AcpServerConfig};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OAuthDeliveryPolicy {
     pub(super) safe: bool,
-    pub(super) legacy: bool,
+    pub(super) extension: bool,
 }
 
 pub(super) fn oauth_delivery_policy(caps: &peri_acp_types::PeriCaps) -> OAuthDeliveryPolicy {
     OAuthDeliveryPolicy {
         safe: caps.oauth,
-        legacy: caps.agent_event,
+        extension: caps.agent_event,
     }
 }
 
@@ -44,29 +44,23 @@ async fn send_safe_oauth_event(
     }
 }
 
-async fn send_legacy_oauth_event(
+async fn send_extension_oauth_event(
     transport: &Arc<dyn crate::transport::AcpTransport>,
     session_id: &str,
     event: crate::event::AcpEvent,
 ) {
-    let event_json = match serde_json::to_string(&event) {
+    let payload = match event.into_notification(session_id) {
         Ok(json) => json,
         Err(error) => {
-            tracing::error!(error = %error, "legacy OAuth event serialize failed");
+            tracing::error!(error = %error, "extension OAuth event serialize failed");
             return;
         }
     };
     if let Err(error) = transport
-        .send_notification(
-            "peri/agent_event",
-            serde_json::json!({
-                "sessionId": session_id,
-                "event_json": event_json,
-            }),
-        )
+        .send_notification("peri/agent_event", payload)
         .await
     {
-        tracing::debug!(error = %error, "legacy OAuth notification send failed");
+        tracing::debug!(error = %error, "extension OAuth notification send failed");
     }
 }
 
@@ -143,8 +137,8 @@ async fn deliver_oauth_event(
                     ),
                 }
             }
-            if policy.legacy {
-                send_legacy_oauth_event(
+            if policy.extension {
+                send_extension_oauth_event(
                     oauth_transport,
                     session_id,
                     crate::event::AcpEvent::OauthNeeded {
@@ -171,8 +165,8 @@ async fn deliver_oauth_event(
                 )
                 .await;
             }
-            if policy.legacy {
-                send_legacy_oauth_event(
+            if policy.extension {
+                send_extension_oauth_event(
                     oauth_transport,
                     session_id,
                     crate::event::AcpEvent::OauthCompleted { server_name },
@@ -199,8 +193,8 @@ async fn deliver_oauth_event(
                 )
                 .await;
             }
-            if policy.legacy {
-                send_legacy_oauth_event(
+            if policy.extension {
+                send_extension_oauth_event(
                     oauth_transport,
                     session_id,
                     crate::event::AcpEvent::OauthFailed {
@@ -227,8 +221,8 @@ async fn deliver_oauth_event(
                 )
                 .await;
             }
-            if policy.legacy {
-                send_legacy_oauth_event(
+            if policy.extension {
+                send_extension_oauth_event(
                     oauth_transport,
                     session_id,
                     crate::event::AcpEvent::OauthFailed {
@@ -255,8 +249,8 @@ async fn deliver_oauth_event(
                 )
                 .await;
             }
-            if policy.legacy {
-                send_legacy_oauth_event(
+            if policy.extension {
+                send_extension_oauth_event(
                     oauth_transport,
                     session_id,
                     crate::event::AcpEvent::OauthRestored { server_name },

@@ -1,13 +1,5 @@
-//! ACP Registry 认证握手与首次配置的进程级回归。
-//!
-//! 每个用例都以隔离的 `HOME` 启动真实 `peri acp`，经 stdin/stdout 发送
-//! newline-delimited JSON-RPC，验证：
-//!
-//! - 干净环境（无 provider）的 `initialize` 成功并按客户端能力广告 terminal auth；
-//! - 同一连接的 `session/new` 返回 `-32000` + `data.reason="auth_required"`；
-//! - 未声明认证能力时 `authMethods` 为空；
-//! - 已配置 provider 的宿主 `session/new` 成功，不要求先配置；
-//! - stdin EOF 后进程干净退出 0。
+//! 以隔离 HOME 启动真实 peri acp，验证有无 provider 均只接收 ACP v2。
+//! 未配置时给出可执行的 setup 提示，写入配置后重连可创建会话。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -89,7 +81,7 @@ impl AcpProcess {
     }
 
     async fn initialize(&mut self, extra: Value) -> Value {
-        let mut params = json!({ "protocolVersion": 1 });
+        let mut params = json!({ "protocolVersion": 2, "info":{"name":"peri-test","version":"1"} });
         if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
             params.extend(extra.clone());
         }
@@ -177,39 +169,13 @@ fn write_configured_settings(home: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn clean_home_advertises_terminal_auth_and_rejects_session_new() {
+async fn clean_home_accepts_v2_and_rejects_session_new() {
     let home = isolated_home();
     let mut process = AcpProcess::spawn(home.path());
-
-    let initialize = process
-        .initialize(json!({
-            "clientCapabilities": { "auth": { "terminal": true } }
-        }))
-        .await;
-    assert!(
-        initialize.get("error").is_none(),
-        "initialize: {initialize}"
-    );
-    assert_eq!(initialize["result"]["protocolVersion"], 1, "{initialize}");
-    let methods = initialize["result"]["authMethods"]
-        .as_array()
-        .unwrap_or_else(|| panic!("authMethods must be an array: {initialize}"));
-    assert_eq!(
-        methods.len(),
-        1,
-        "exactly one terminal auth method: {initialize}"
-    );
-    assert_eq!(methods[0]["type"], "terminal", "{initialize}");
-    assert_eq!(methods[0]["id"], "peri-setup", "{initialize}");
-    assert_eq!(
-        methods[0]["args"],
-        json!(["--setup"]),
-        "setup args: {initialize}"
-    );
-    assert_eq!(
-        methods[0]["env"]["PERI_ACP_SETUP"], "1",
-        "setup env: {initialize}"
-    );
+    let initialize = process.initialize(json!({})).await;
+    assert_eq!(initialize["result"]["protocolVersion"], 2, "{initialize}");
+    assert_eq!(initialize["result"]["capabilities"], json!({}));
+    assert!(initialize["result"].get("authMethods").is_none());
 
     let session = process
         .request(
@@ -237,18 +203,45 @@ async fn clean_home_advertises_terminal_auth_and_rejects_session_new() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn clean_home_without_auth_marker_keeps_auth_methods_empty() {
-    let home = isolated_home();
-    let mut process = AcpProcess::spawn(home.path());
-
-    let initialize = process.initialize(json!({})).await;
-    assert_eq!(
-        initialize["result"]["authMethods"],
-        json!([]),
-        "unmarked client must not get auth methods: {initialize}"
-    );
-
-    process.exit().await;
+async fn invalid_handshakes_never_downgrade_either_host() {
+    for configured in [false, true] {
+        let home = isolated_home();
+        if configured {
+            write_configured_settings(home.path());
+        }
+        let mut process = AcpProcess::spawn(home.path());
+        let premature = process
+            .request("session/new", json!({"cwd":home.path()}))
+            .await;
+        assert_eq!(premature["error"]["code"], -32600, "{premature}");
+        let unsupported = process
+            .request(
+                "initialize",
+                json!({"protocolVersion":1, "info":{"name":"peri-test","version":"1"}}),
+            )
+            .await;
+        assert_eq!(unsupported["error"]["code"], -32022, "{unsupported}");
+        assert_eq!(
+            unsupported["error"]["data"],
+            json!({"requested":1,"supported":[2]})
+        );
+        for params in [
+            json!({"protocolVersion":2, "info":{"name":"peri-test","version":"1"}, "clientCapabilities":{}}),
+            json!({"protocolVersion":2, "info":{"name":"peri-test","version":"1"}, "clientInfo":{"name":"old","version":"1"}}),
+            json!({"protocolVersion":2}),
+            json!({"info":{"name":"peri-test","version":"1"}}),
+        ] {
+            let rejected = process.request("initialize", params).await;
+            assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        }
+        let initialized = process.initialize(json!({})).await;
+        assert_eq!(initialized["result"]["protocolVersion"], 2, "{initialized}");
+        for method in ["session/load", "session/set_mode", "authenticate"] {
+            let removed = process.request(method, json!({})).await;
+            assert_eq!(removed["error"]["code"], -32601, "{method} {removed}");
+        }
+        process.exit().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -280,11 +273,8 @@ async fn configured_home_creates_a_session_without_setup() {
         initialize.get("error").is_none(),
         "initialize: {initialize}"
     );
-    assert_eq!(
-        initialize["result"]["authMethods"],
-        json!([]),
-        "configured host must not advertise auth: {initialize}"
-    );
+    assert_eq!(initialize["result"]["protocolVersion"], 2);
+    assert!(initialize["result"].get("authMethods").is_none());
 
     let session = process
         .request(

@@ -34,7 +34,7 @@ export type TakeBackAction = ChatUserActionBase<"take_back", { inputId: string }
 export type LoadEarlierHistoryAction = ChatUserActionBase<"load_earlier_history", { limit?: number }>;
 export type CancelAction = ChatUserActionBase<"cancel", Record<string, never>>;
 export type AnswerAction = ChatUserActionBase<"answer", { interactionId: string; answer: InteractionAnswer }>;
-/** 会话配置（模型/权限模式/推理强度）；`configId` 对应 ACP `SessionConfigOption.id`。 */
+/** 会话配置（模型/权限模式/推理强度）；`configId` 对应 ACP `SessionConfigOption.configId`。 */
 export type SetConfigOptionAction = ChatUserActionBase<"set_config_option", {
     configId: string;
     value: string;

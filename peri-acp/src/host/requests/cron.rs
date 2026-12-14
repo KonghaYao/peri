@@ -2,8 +2,58 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::super::SessionState;
+use super::super::{AcpServerConfig, SessionState};
 use crate::transport::types::AcpError;
+
+/// In-process idle probe. The caller has already cloned the session environment
+/// and released the sessions lock. Never return job IDs or prompt text.
+pub(super) async fn has_active_work(cfg: &AcpServerConfig, id: &str) -> Result<bool, AcpError> {
+    // A session may disable cron even when the host drives ticks.
+    if cfg.cron_scheduler.is_none() {
+        return Ok(false);
+    }
+    let unavailable = || AcpError::new(-32603, "cron activity unavailable");
+    let idle_epoch = || {
+        let session = cfg
+            .session_manager
+            .get_session(id)
+            .ok_or_else(unavailable)?;
+        let bridge = session.cron_bridge.as_ref().ok_or_else(unavailable)?;
+        Ok::<_, AcpError>(bridge.idle_epoch())
+    };
+    let Some(before) = idle_epoch()? else {
+        return Ok(true);
+    };
+    let pool = cfg.mcp_pool.as_ref().ok_or_else(unavailable)?;
+    // Read in delivery order: future firings, unacknowledged outbox, then
+    // the continuation that owns the firing after the bridge acknowledges it.
+    #[derive(serde::Deserialize)]
+    struct Jobs {
+        jobs: Vec<peri_acp_types::cron::CronTaskInfo>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Outbox {
+        triggers: Vec<serde::de::IgnoredAny>,
+    }
+    let jobs = pool
+        .read_instance_resource("cron", "cron://jobs")
+        .await
+        .map_err(|_| unavailable())?;
+    let jobs: Jobs = serde_json::from_str(&jobs).map_err(|_| unavailable())?;
+    if jobs
+        .jobs
+        .iter()
+        .any(|job| job.enabled && job.next_fire.is_some())
+    {
+        return Ok(true);
+    }
+    let outbox = pool
+        .read_instance_resource("cron", "cron://triggers")
+        .await
+        .map_err(|_| unavailable())?;
+    let outbox: Outbox = serde_json::from_str(&outbox).map_err(|_| unavailable())?;
+    Ok(!outbox.triggers.is_empty() || idle_epoch()? != Some(before))
+}
 
 pub(super) async fn handle(
     method: &str,

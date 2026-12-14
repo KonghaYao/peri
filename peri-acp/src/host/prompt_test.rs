@@ -1,7 +1,7 @@
 use crate::host::prompt::prompt_turn::execution_failure_to_acp_error;
 use crate::host::prompt::prompt_turn::ACP_TURN_EXECUTION_FAILED_CODE;
 
-/// legacy `session/prompt` 与队列路径共用同一 fail-closed 语义：未协商
+/// legacy `_peri/turn` 与队列路径共用同一 fail-closed 语义：未协商
 /// `pluginSelections` 时非空选择必须在轮次开始前拒绝，缺省/null 仍为空。
 #[test]
 fn test_legacy_prompt_plugin_selections_require_negotiated_capability() {
@@ -122,7 +122,7 @@ fn test_continuation_recall_not_consumed_or_overwritten() {
 //
 // 测外部协议行为（`run_prompt` 尾部的 wire 形态决定），不断言内部局部变量：
 // fatal → `Err(AcpError)`（code/message/data 契约）；cancel / max-iterations /
-// end-turn → 成功 `PromptResponse`。`ExecutionFailureKind` 穷尽映射 + 脱敏
+// end-turn → 成功 `TurnResult`。`ExecutionFailureKind` 穷尽映射 + 脱敏
 // 消息基线一并固定。
 mod wire_projection {
     use peri_acp_types::error::AgentError;
@@ -370,7 +370,7 @@ mod wire_projection {
             crate::session::executor::PromptStopReason::EndTurn,
             0,
         )
-        .expect_err("fatal failure 必须映射为 Err，不得返回成功 PromptResponse");
+        .expect_err("fatal failure 必须映射为 Err，不得返回成功 TurnResult");
         assert_eq!(err.code, ACP_TURN_EXECUTION_FAILED_CODE);
         assert_eq!(err.message, "middleware fatal");
         assert_eq!(err.data, Some(serde_json::json!({"kind": "internal"})));
@@ -381,7 +381,7 @@ mod wire_projection {
         assert_eq!(wire["data"], serde_json::json!({"kind": "internal"}));
     }
 
-    /// 用户 cancel → 成功 `PromptResponse(Cancelled)`，不升级为请求错误。
+    /// 用户 cancel → 成功 `TurnResult(Cancelled)`，不升级为请求错误。
     #[test]
     fn prompt_wire_response_cancel_is_success_prompt_response() {
         let value = crate::host::prompt::prompt_turn::prompt_wire_response(
@@ -389,12 +389,12 @@ mod wire_projection {
             crate::session::executor::PromptStopReason::Cancelled,
             0,
         )
-        .expect("cancel 必须返回成功 PromptResponse");
+        .expect("cancel 必须返回成功 TurnResult");
         assert_eq!(value["stopReason"], "cancelled", "{value}");
         assert!(value.get("error").is_none(), "成功响应不应携带 error 字段");
     }
 
-    /// 最大轮数 → 成功 `PromptResponse(MaxTurnRequests)`。
+    /// 最大轮数 → 成功 `TurnResult(MaxTurnRequests)`。
     #[test]
     fn prompt_wire_response_max_turn_requests_is_success_prompt_response() {
         let value = crate::host::prompt::prompt_turn::prompt_wire_response(
@@ -402,7 +402,7 @@ mod wire_projection {
             crate::session::executor::PromptStopReason::MaxTurnRequests,
             0,
         )
-        .expect("max-iterations 必须返回成功 PromptResponse");
+        .expect("max-iterations 必须返回成功 TurnResult");
         assert_eq!(value["stopReason"], "max_turn_requests", "{value}");
         assert!(value.get("error").is_none());
     }
@@ -419,7 +419,7 @@ mod wire_projection {
         assert!(value.get("error").is_none());
     }
 
-    /// 正常完成 → 成功 `PromptResponse(EndTurn)`。
+    /// 正常完成 → 成功 `TurnResult(EndTurn)`。
     #[test]
     fn prompt_wire_response_end_turn_is_success_prompt_response() {
         let value = crate::host::prompt::prompt_turn::prompt_wire_response(
@@ -427,7 +427,7 @@ mod wire_projection {
             crate::session::executor::PromptStopReason::EndTurn,
             0,
         )
-        .expect("正常完成必须返回成功 PromptResponse");
+        .expect("正常完成必须返回成功 TurnResult");
         assert_eq!(value["stopReason"], "end_turn", "{value}");
         assert!(value.get("error").is_none());
     }
@@ -454,7 +454,7 @@ mod wire_projection {
             crate::session::executor::PromptStopReason::EndTurn,
             0,
         )
-        .expect_err("启动准入失败必须映射为协议错误，不得返回成功 PromptResponse");
+        .expect_err("启动准入失败必须映射为协议错误，不得返回成功 TurnResult");
         assert_eq!(err.code, ACP_TURN_EXECUTION_FAILED_CODE);
         assert_eq!(
             err.message,

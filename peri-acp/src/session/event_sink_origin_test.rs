@@ -54,8 +54,5 @@ async fn child_origin_crosses_standard_and_legacy_wire_without_relabeling() {
         "child"
     );
     assert_eq!(notifications[2].0, "peri/agent_event");
-    assert!(
-        serde_json::from_str::<AcpEvent>(notifications[0].1["event_json"].as_str().unwrap())
-            .is_ok()
-    );
+    assert!(serde_json::from_value::<AcpEvent>(notifications[0].1["event"].clone()).is_ok());
 }

@@ -506,7 +506,7 @@ async fn a_cursor_after_an_approval_row_does_not_resurrect_the_action() {
         ActorServiceConfig {
             settings_json: Some("{}".to_owned()),
             session_store_path: Some(tmp.path().join("threads.db")),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
         None,
     );

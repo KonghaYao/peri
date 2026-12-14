@@ -11,7 +11,7 @@ use peri_acp::transport::types::{IncomingMessage, RequestId};
 pub(super) async fn expect_prompt(server: &MpscServerTransport) -> (RequestId, String, String) {
     let incoming = tokio::time::timeout(Duration::from_secs(5), server.recv())
         .await
-        .expect("expected session/prompt")
+        .expect("expected _peri/turn")
         .expect("transport must stay open");
     let IncomingMessage::Request {
         id, method, params, ..
@@ -19,7 +19,7 @@ pub(super) async fn expect_prompt(server: &MpscServerTransport) -> (RequestId, S
     else {
         panic!("expected request, got {incoming:?}");
     };
-    assert_eq!(method, "session/prompt");
+    assert_eq!(method, "_peri/turn");
     let session_id = params["sessionId"]
         .as_str()
         .expect("prompt carries sessionId")

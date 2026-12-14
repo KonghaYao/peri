@@ -162,6 +162,7 @@ async fn unreachable_session_store_fails_without_creating_a_local_store() {
     ));
     let child_error = AcpChild::spawn(
         ChildConfig {
+            capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             cwd: cwd.clone(),
             session_store: unreachable,
             machine_id: Some(machine),

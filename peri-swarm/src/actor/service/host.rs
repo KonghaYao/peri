@@ -139,7 +139,7 @@ impl AcpSwarmService {
         {
             SessionEntry::RecoverCreating
         } else {
-            SessionEntry::Load
+            SessionEntry::Resume
         };
         let runtime = self
             .spawn_runtime(SpawnRequest {

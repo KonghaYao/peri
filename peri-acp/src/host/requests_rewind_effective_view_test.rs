@@ -4,7 +4,6 @@ use peri_acp_types::messages::MessageId;
 
 use peri_acp_types::store::PersistedPayload;
 use serde_json::json;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -497,12 +496,8 @@ async fn test_rewind_completed_event_carries_the_effective_view() {
     let events =
         crate::host::requests::tests::rewind_cases::agent_events(&mock, "rewind_completed");
     assert_eq!(events.len(), 1, "应恰好发一条重建信号: {events:?}");
-    let messages_json = events[0]
-        .get("messages_json")
-        .and_then(Value::as_str)
-        .expect("messages_json 缺失");
     let messages: Vec<peri_acp_types::messages::BaseMessage> =
-        serde_json::from_str(messages_json).unwrap();
+        serde_json::from_value(events[0]["messages"].clone()).unwrap();
     let event_ids: Vec<MessageId> = messages
         .iter()
         .map(peri_acp_types::messages::BaseMessage::id)

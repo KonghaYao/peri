@@ -1,11 +1,11 @@
 //! Central construction and mapping for ACP v2 error codes.
 //!
-//! The v2 adapter and the preview-only host handlers build their errors from the
+//! The v2 adapter and the private host handlers build their errors from the
 //! constructors and constants here, so no bare code literal lives in a request
 //! path. The pinned v2 schema reserves `-32000` for **Authentication required**,
-//! so the preview never emits it: capacity, backpressure and a busy session use
+//! so the configured host never emits it: capacity, backpressure and a busy session use
 //! Peri's own server error `-32020` with a stable `data.reason`
-//! (`prompt_capacity`, `session_busy`), unknown sessions use `-32002` with
+//! (`prompt_capacity`, `transport_capacity`, `session_busy`), unknown sessions use `-32002` with
 //! `data.sessionId` (`SessionNotFoundErrorData`), and `state_update.error`
 //! reports execution failure as `-32603`.
 //!
@@ -20,6 +20,7 @@
 use serde_json::{json, Value};
 
 use crate::transport::types::AcpError;
+pub(super) use crate::transport::types::CAPACITY;
 
 /// Method not found or not advertised on this connection.
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
@@ -33,11 +34,7 @@ pub(super) const INVALID_REQUEST: i64 = -32600;
 pub(crate) const SESSION_NOT_FOUND: i64 = -32002;
 /// Request cancelled (prompt withdrawn before insertion, close settlement).
 pub(super) const CANCELLED: i64 = -32800;
-/// Peri-defined server error for capacity/backpressure and for a busy session
-/// (pinned allows custom server errors in `-32000..=-32099`). `data.reason`
-/// distinguishes the two families: `prompt_capacity` vs `session_busy`.
-pub(super) const CAPACITY: i64 = -32020;
-/// The host's `-32010` conflict code: the v1 session-switch/setup gates and the
+/// The host's `-32010` conflict code: the setup gates and the
 /// close/cleanup passthrough. A v2 setup never forwards the host's busy
 /// rejection under this code; it answers `session_busy` (`-32020`) instead.
 pub(super) const SESSION_SWITCH: i64 = -32010;
@@ -53,7 +50,7 @@ const HOST_CLOSE_INCOMPLETE: &str = "Session close incomplete";
 pub(super) fn unknown_method(method: &str) -> AcpError {
     AcpError::new(
         METHOD_NOT_FOUND,
-        format!("Method not supported by Peri ACP v2 Preview: {method}"),
+        format!("Method not supported by Peri ACP v2: {method}"),
     )
 }
 
@@ -66,7 +63,7 @@ pub(crate) fn internal(message: impl Into<String>) -> AcpError {
     AcpError::new(INTERNAL, message)
 }
 
-/// A preview-only handler answered for a session that is no longer active on the
+/// A private handler answered for a session that is no longer active on the
 /// host. The request named this session, so the reply is the pinned
 /// [`session_not_found`] shape: `-32002` carries the id and clients can drop the
 /// local state they still hold for it.
@@ -120,33 +117,8 @@ pub(super) fn already_initialized() -> AcpError {
     AcpError::new(INVALID_REQUEST, "Connection already initialized")
 }
 
-pub(super) fn invalid_protocol_version() -> AcpError {
-    AcpError::new(INVALID_PARAMS, "Invalid protocolVersion")
-}
-
-/// The v1 connection still holds another session.
-///
-/// The preview wrapper reports multi-session support before the version is
-/// negotiated, so the shared host no longer applies this gate; the adapter
-/// enforces it for `Version::One` with the host's code, reason and message
-/// (`host/connection_context.rs`).
-pub(super) fn session_switch_required() -> AcpError {
-    session_switch(
-        crate::host::connection_context::SESSION_SWITCH_REQUIRED_REASON,
-        "Close the current session with session/close before switching sessions",
-    )
-}
-
-/// Another v1 setup is still in flight on this connection.
-pub(super) fn session_setup_in_progress() -> AcpError {
-    session_switch(
-        crate::host::connection_context::SESSION_SETUP_IN_PROGRESS_REASON,
-        "Another session setup is in progress",
-    )
-}
-
-fn session_switch(reason: &'static str, message: &'static str) -> AcpError {
-    AcpError::new(SESSION_SWITCH, message).with_data(json!({ "reason": reason }))
+pub(super) fn not_initialized() -> AcpError {
+    AcpError::new(INVALID_REQUEST, "ACP v2 initialize is required")
 }
 
 /// `terminal/cancel` and `tool_call/cancel`: this agent never advertises per-object
@@ -154,9 +126,7 @@ fn session_switch(reason: &'static str, message: &'static str) -> AcpError {
 pub(super) fn unsupported_object_cancel(method: &str) -> AcpError {
     AcpError::new(
         INVALID_PARAMS,
-        format!(
-            "{method} is not supported: Peri ACP v2 Preview never advertises per-object cancel"
-        ),
+        format!("{method} is not supported: Peri ACP v2 never advertises per-object cancel"),
     )
 }
 
@@ -168,7 +138,7 @@ pub(super) fn unsupported_object_cancel(method: &str) -> AcpError {
 pub(super) enum HostContext<'a> {
     /// A `session/new` / `session/resume` reply; the id is `None` for `new`.
     Setup { session_id: Option<&'a str> },
-    /// The preview-only `session/list` storage query.
+    /// The private `session/list` storage query.
     SessionList,
     /// A prompt's admission/workspace path.
     Prompt,
@@ -213,7 +183,7 @@ fn cleanup_incomplete_internal(error: AcpError, fallback_session: Option<&str>) 
 
 /// Map a host-passthrough error that a v2 client would misread.
 ///
-/// `-32000` means Authentication required in the pinned schema; Peri's v1 paths
+/// `-32000` means Authentication required in the pinned schema; Peri's domain handlers
 /// use it for backpressure, MCP control and history domain failures. That code
 /// is remapped to `-32020` with the original `reason` preserved when there is
 /// one.

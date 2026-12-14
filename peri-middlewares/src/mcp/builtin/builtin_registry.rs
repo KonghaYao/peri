@@ -725,3 +725,48 @@ pub(super) fn direct_tool_name_strings(instance: &BuiltinMcpInstance) -> Vec<Str
         .map(|tool| tool.original_name.to_string())
         .collect()
 }
+
+/// Session and Vault workspaces are bound after the loader builds the builtin
+/// overlay. Only a host-assigned remote workspace may displace the local route.
+/// Update execution, readiness and subscriptions together before first discovery.
+pub(crate) fn reconcile_remote_workspace(servers: &mut HashMap<String, McpServerConfig>) {
+    if !matches!(
+        servers
+            .get("workspace")
+            .and_then(|server| server.source.as_ref()),
+        Some(ConfigSource::WorkspaceRemote)
+    ) {
+        return;
+    }
+    let name = builtin_mcp::BUILTIN_V5_SERVER_NAME;
+    let Some(server) = servers.get_mut(name) else {
+        return;
+    };
+    if !matches!(&server.source, Some(ConfigSource::Builtin { instance }) if instance == name) {
+        return;
+    }
+    let closed = BTreeSet::from([String::from("workspace")]);
+    let env = server.env.get_or_insert_default();
+    let enabled = super::router::RouterTemplate::host_capabilities(env, &closed);
+    if enabled.is_empty() {
+        // Bare hosts only had the local workspace. An empty system server would
+        // otherwise leave readiness waiting for a capability it cannot provide.
+        servers.remove(name);
+        return;
+    }
+    env.insert(
+        builtin_mcp::BUILTIN_V5_CAPABILITIES_ENV.to_owned(),
+        enabled.join(","),
+    );
+    if let Some(tools) = server.system_mcp_tools.as_mut() {
+        *tools = visible_required_tools(name, tools, &closed);
+    }
+    if let Some(subscriptions) = server.subscriptions.as_mut() {
+        subscriptions.resources =
+            visible_subscription_resources(name, &subscriptions.resources, &closed);
+    }
+}
+
+#[cfg(test)]
+#[path = "remote_workspace_test.rs"]
+mod remote_workspace_test;

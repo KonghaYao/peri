@@ -33,17 +33,31 @@ async function run(t, mode, scenario = "plain_tool") {
   return { code, report: JSON.parse(stdout) };
 }
 
-for (const [mode, expectedCode] of [["success", 0], ["prompt-error", 1]]) {
+for (const [mode, expectedCode] of [["success", 0], ["late-receipt", 0], ["prompt-error", 1]]) {
   test(`driver reports the full tool result and prompt outcome (${mode})`, async (t) => {
     const { code, report } = await run(t, mode);
     assert.equal(code, expectedCode);
     assert.equal(report.pass, expectedCode === 0);
     assert.equal(report.mcp.executions, 1);
-    assert.equal(report.timeline.find((event) => event.event === "tool_call_update").content.length, 256 * 1024);
+    const tool = report.timeline.find((event) => event.event === "tool_call_update");
+    assert.equal(tool.content[0].content.text.length, 256 * 1024);
     if (mode === "prompt-error") assert.match(report.reasons.join(" "), /prompt failed after tool/);
-    else assert.equal(report.prompt.stopReason, "end_turn");
+    else assert.deepEqual(report.prompt, { messageId: "fixture-message", stopReason: "end_turn" });
   });
 }
+
+test("the driver requires ACP v2, an insertion receipt and an idle end_turn", async (t) => {
+  const cases = [
+    ["wrong-version", /did not negotiate ACP v2/],
+    ["bad-receipt", /no messageId/],
+    ["cancelled", /unexpected idle stop reason: cancelled/],
+  ];
+  await Promise.all(cases.map(async ([mode, reason]) => {
+    const { code, report } = await run(t, mode);
+    assert.equal(code, 1);
+    assert.match(report.reasons.join(" "), reason);
+  }));
+});
 
 test("a missing tools/list response prevents dispatch of session/prompt", async (t) => {
   const { code, report } = await run(t, "no-list");
@@ -54,11 +68,14 @@ test("a missing tools/list response prevents dispatch of session/prompt", async 
   assert.equal(report.prompt, null);
 });
 
-test("the non-interactive scenario accepts its expected rejection", async (t) => {
+test("the non-interactive peer receives no unadvertised elicitation", async (t) => {
   const { code, report } = await run(t, "noninteractive", "no_interaction_host");
   assert.equal(code, 0);
   assert.equal(report.pass, true);
-  assert.deepEqual(report.acpErrors.map((error) => error.kind), ["non_interactive_client"]);
+  assert.deepEqual(report.acpErrors, []);
+  const invalid = await run(t, "unadvertised", "no_interaction_host");
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.report.reasons.join(" "), /non_interactive_client/);
 });
 
 test("real MCP evidence cannot hide abnormal ACP exit or a stray response", async (t) => {

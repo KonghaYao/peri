@@ -367,7 +367,7 @@ pub(crate) fn request_reopen(force: bool) -> bool {
 
 /// 新会话首个 V2 窗口：等价于失败恢复用的 open，但允许在空状态上建立窗口。
 ///
-/// 不伪造 `session/load` initial；服务端 `open` 返回的页面就是首窗。
+/// 不伪造 `session/resume` initial；服务端 `open` 返回的页面就是首窗。
 pub(crate) fn request_open_latest(session_id: &str) -> bool {
     if !v2_path_active() || session_id.is_empty() {
         return false;

@@ -141,7 +141,7 @@ pub struct BridgeState {
     /// 当前活跃 session 的 ID。事件携带的 active_session_id 不匹配时丢弃。
     pub active_session_id: String,
     /// `/compact` 刚刚完成、且本轮尚无后续流事件。REQ-C02 / A12：TurnDone
-    /// **不再**触发 session/load 重放；标志只用于两件事——清掉仅服务同会话
+    /// **不再**触发 session/resume 重放；标志只用于两件事——清掉仅服务同会话
     /// reset 边界的 `PENDING_COMPACT_NOTE`，以及去重紧随 compact 的 UiOnly 反馈。
     /// S4.1 方案 B：CompactCompleted 置位后，任何流事件（TextChunk/
     /// ReasoningChunk/ToolStarted/ToolEnded/SubagentStarted）到达即清除——
@@ -482,10 +482,7 @@ pub(crate) fn dispatch_for_bridge(
         InteractionTerminal { owner, outcome } => {
             system::handle_interaction_terminal(state, owner, outcome)
         }
-        // Rewind v2：rewind-preview 推送已退役（候选改由打开面板时实时查询），
-        // 变体保留以向后兼容旧服务端。
-        RewindPreview(_) => {}
-        RewindCompleted { messages_json } => system::handle_rewind_completed(state, messages_json),
+        RewindCompleted { messages } => system::handle_rewind_completed(state, messages),
         OauthNeeded(on) => system::handle_oauth_needed(state, on),
         OauthCompleted { server_name } => system::handle_oauth_completed(state, server_name),
         OauthFailed { server_name, error } => {
@@ -513,10 +510,7 @@ pub(crate) fn dispatch_for_bridge(
         } => subagent::handle_subagent_stopped(state, agent_id, result, *is_error),
 
         // ── §4.8 Agent Event Extensions ──
-        TurnCommitted {
-            messages_json: _,
-            steps,
-        } => turn::handle_turn_committed(state, *steps),
+        TurnCommitted { steps, .. } => turn::handle_turn_committed(state, *steps),
         CompactStarted => compact::handle_compact_started(state),
         CompactCompleted {
             summary,

@@ -29,7 +29,7 @@ describe("ChatView", () => {
     test("a late View rebuilds output, queue, tasks and interactions from the fact log", async () => {
         const source = new FakeFactSource();
         source.bind(TARGET);
-        source.emit({ kind: "seed-config", response: { configOptions: [], modes: { currentModeId: "code" } } });
+        source.emit({ kind: "seed-config", response: { configOptions: [{ configId: "mode", name: "Mode", type: "select", currentValue: "code", options: [{ value: "code", name: "Code" }] }] } });
         source.emit({ kind: "history-batch", notifications: [
             update("user_message_chunk", { messageId: "u1", content: { type: "text", text: "Saved" } }),
             update("agent_message_chunk", { messageId: "a1", content: { type: "text", text: "Answer" } }),

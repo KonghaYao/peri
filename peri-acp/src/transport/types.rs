@@ -42,6 +42,10 @@ pub enum IncomingMessage {
     },
 }
 
+/// ACP v2 reserves -32000 for authentication. Peri capacity errors expose
+/// their scope via `data.reason`, including before host dispatch.
+pub(crate) const CAPACITY: i64 = -32020;
+
 /// ACP transport-level error, compatible with JSON-RPC 2.0 error objects.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpError {
@@ -59,6 +63,10 @@ impl AcpError {
             message: message.into(),
             data: None,
         }
+    }
+
+    pub(super) fn transport_capacity(message: &'static str) -> Self {
+        Self::new(CAPACITY, message).with_data(serde_json::json!({"reason": "transport_capacity"}))
     }
 
     pub fn with_data(mut self, data: Value) -> Self {

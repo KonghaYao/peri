@@ -96,9 +96,11 @@ async fn setup() -> (SnapshotSource, MpscServerTransport, tempfile::TempDir) {
     server
         .send_response(
             id,
-            Ok(json!({"agentCapabilities":{"_meta":{
-                "peri.sessionWorkspaceV1":true
-            }}})),
+            Ok(
+                json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true,
+                    "peri.sessionWorkspaceV1":true
+                }}}),
+            ),
         )
         .await
         .expect("setup: fixture task and request must complete successfully");

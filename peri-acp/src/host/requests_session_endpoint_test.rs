@@ -4,7 +4,7 @@
 //! `spawn_mcp_apps_request` 调用 ⇒ `session/new` 后从未 prompt 的连接不注册，
 //! 调度触发（cron / loop）的审批从「弹窗」退化为「未获批准」。
 //!
-//! 本用例走**真实 server loop**（`ServerLoop::run`）：`initialize` → `session/load`
+//! 本用例走**真实 server loop**（`ServerLoop::run`）：`initialize` → `session/resume`
 //! （运行期丢失后的恢复路径），随后用调度触发归属（Host，无请求作用域）发起审批，
 //! 断言它**真实送达**该连接（审批帧）而不是 `Unanswered`。反证用一条不经 server
 //! loop 建立的会话（等价于修复前状态）：同一归属得到 `NoOnlineEndpoint`。
@@ -121,17 +121,17 @@ fn scheduled_owner() -> TrustedInteractionOwner {
     TrustedInteractionOwner::host("peri/cron/scheduled-trigger".to_string(), 1)
 }
 
-/// `session/load` 之后，调度触发的审批必须可达本连接（端点是会话级的）。
+/// `session/resume` 之后，调度触发的审批必须可达本连接（端点是会话级的）。
 #[tokio::test]
 #[serial]
 async fn session_load_registers_connection_endpoint_and_scheduled_approval_is_deliverable() {
     let fixture = Fixture::new().await;
     let id = fixture.id.clone();
-    // 运行期丢失：运行时状态清零（持久存储保留）⇒ `session/load` 走**完整恢复**
+    // 运行期丢失：运行时状态清零（持久存储保留）⇒ `session/resume` 走**完整恢复**
     // 路径（重建会话环境），而不是 `AlreadyLive` 复用。
     let sessions: crate::host::SharedSessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let mut cfg = fixture.cfg;
-    // 会话环境（含交互 router）由工作区装配产出：本用例要断言 `session/load` 之后
+    // 会话环境（含交互 router）由工作区装配产出：本用例要断言 `session/resume` 之后
     // 重建设的 router 里本连接是**在线 endpoint**。
     cfg.workspace_assembly = Some(crate::host::assemble::WorkspaceAssembly {
         startup_cwd: fixture.cwd.to_string_lossy().into_owned(),
@@ -145,12 +145,12 @@ async fn session_load_registers_connection_endpoint_and_scheduled_approval_is_de
         (
             RequestId::Number(1),
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {}}}),
+            json!({"protocolVersion": 2, "info":{"name":"test", "version":"1"}, "capabilities": {"_meta": {}}}),
         ),
         (
             RequestId::Number(2),
-            "session/load",
-            json!({"sessionId": id}),
+            "session/resume",
+            json!({"replayFrom":{"type":"start"},"sessionId": id}),
         ),
     ]);
     let erased: Arc<dyn crate::transport::AcpTransport> =
@@ -179,19 +179,19 @@ async fn session_load_registers_connection_endpoint_and_scheduled_approval_is_de
 
     transport
         .response(2)
-        .unwrap_or_else(|error| panic!("session/load 必须返回结果（真实 server loop）：{error}"));
+        .unwrap_or_else(|error| panic!("session/resume 必须返回结果（真实 server loop）：{error}"));
 
     let environment = {
         let guard = sessions.lock().await;
         let state = guard.get(&id).unwrap_or_else(|| {
             panic!(
-                "session/load 必须登记会话；现有键: {:?}",
+                "session/resume 必须登记会话；现有键: {:?}",
                 guard.keys().collect::<Vec<_>>()
             )
         });
         state.environment.clone().unwrap_or_else(|| {
             panic!(
-                "session/load 必须重建会话环境（closing={}, frozen={}, history={}, cwd={}）",
+                "session/resume 必须重建会话环境（closing={}, frozen={}, history={}, cwd={}）",
                 state.closing,
                 state.frozen.is_some(),
                 state.history_payloads.len(),
@@ -205,7 +205,7 @@ async fn session_load_registers_connection_endpoint_and_scheduled_approval_is_de
         .await;
     assert!(
         !matches!(response, InteractionResponse::Unanswered { .. }),
-        "session/load 后调度触发的审批必须可达（端点注册是会话级的），实际: {response:?}"
+        "session/resume 后调度触发的审批必须可达（端点注册是会话级的），实际: {response:?}"
     );
     let frames = transport.permission_frames();
     assert_eq!(
@@ -216,9 +216,9 @@ async fn session_load_registers_connection_endpoint_and_scheduled_approval_is_de
     assert_eq!(frames[0]["sessionId"], id, "审批帧必须携带本会话身份");
 }
 
-/// 重启后的 `session/load` 必须把恢复会话的 `TaskManager` 重新绑到会话 MCP 池。
+/// 重启后的 `session/resume` 必须把恢复会话的 `TaskManager` 重新绑到会话 MCP 池。
 ///
-/// 生产 `session/load|resume|fork` 走分阶段恢复路径，不经过
+/// 生产 `session/resume` 和 `session/fork` 走分阶段恢复路径，不经过
 /// `handle_request_for_connection` 里的 `bind_session_tasks`；漏绑时首个 MCP 工具
 /// 调用会被 `begin_external_task_execution` 以 `session task manager unavailable`
 /// 拒绝。本用例用**新的** `SessionManager`（同一持久存储）模拟进程重启，只观察
@@ -253,12 +253,12 @@ async fn session_load_binds_restored_task_manager() {
         (
             RequestId::Number(1),
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {}}}),
+            json!({"protocolVersion": 2, "info":{"name":"test", "version":"1"}, "capabilities": {"_meta": {}}}),
         ),
         (
             RequestId::Number(2),
-            "session/load",
-            json!({"sessionId": id}),
+            "session/resume",
+            json!({"replayFrom":{"type":"start"},"sessionId": id}),
         ),
     ]);
     let erased: Arc<dyn crate::transport::AcpTransport> =
@@ -287,11 +287,11 @@ async fn session_load_binds_restored_task_manager() {
 
     transport
         .response(2)
-        .unwrap_or_else(|error| panic!("session/load 必须返回结果（真实 server loop）：{error}"));
+        .unwrap_or_else(|error| panic!("session/resume 必须返回结果（真实 server loop）：{error}"));
     let session = cfg
         .session_manager
         .get_session(&id)
-        .expect("session/load 必须登记恢复会话");
+        .expect("session/resume 必须登记恢复会话");
     assert!(
         session
             .task_events_started
@@ -355,7 +355,7 @@ async fn session_without_loop_registration_is_not_deliverable() {
         ),
         other => panic!("未注册 endpoint 的连接不得收到审批，实际: {other:?}"),
     }
-    // `session/load|resume|new` 三条路径在真实 server loop 里都会注册端点；
+    // `session/resume|new` 三条路径在真实 server loop 里都会注册端点；
     // 本条反证说明「不注册」时的退化形态（fail-closed，不是自动批准）。
     assert!(
         environment
@@ -376,7 +376,7 @@ async fn session_fork_registers_connection_endpoint_and_scheduled_approval_is_de
     let source_id = fixture.id.clone();
     let sessions: crate::host::SharedSessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let mut cfg = fixture.cfg;
-    // 运行期丢失：清空会话表后由真实 server loop 先 `session/load` 恢复源会话，
+    // 运行期丢失：清空会话表后由真实 server loop 先 `session/resume` 恢复源会话，
     // 成功 close 释放连接绑定后，再 `session/fork` 派生新会话。
     cfg.workspace_assembly = Some(crate::host::assemble::WorkspaceAssembly {
         startup_cwd: fixture.cwd.to_string_lossy().into_owned(),
@@ -390,12 +390,12 @@ async fn session_fork_registers_connection_endpoint_and_scheduled_approval_is_de
         (
             RequestId::Number(1),
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {}}}),
+            json!({"protocolVersion": 2, "info":{"name":"test", "version":"1"}, "capabilities": {"_meta": {}}}),
         ),
         (
             RequestId::Number(2),
-            "session/load",
-            json!({"sessionId": source_id}),
+            "session/resume",
+            json!({"replayFrom":{"type":"start"},"sessionId": source_id}),
         ),
         (
             RequestId::Number(3),
@@ -434,7 +434,7 @@ async fn session_fork_registers_connection_endpoint_and_scheduled_approval_is_de
 
     transport
         .response(2)
-        .unwrap_or_else(|error| panic!("session/load 必须返回结果（真实 server loop）：{error}"));
+        .unwrap_or_else(|error| panic!("session/resume 必须返回结果（真实 server loop）：{error}"));
     transport
         .response(3)
         .unwrap_or_else(|error| panic!("session/close 必须先成功释放连接绑定：{error}"));
@@ -569,7 +569,7 @@ async fn invoke_during_prompt_is_admitted_through_the_real_server_loop() {
         (
             RequestId::Number(1),
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {}}}),
+            json!({"protocolVersion": 2, "info":{"name":"test", "version":"1"}, "capabilities": {"_meta": {}}}),
         ),
         (
             RequestId::Number(2),

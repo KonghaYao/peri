@@ -257,7 +257,7 @@ async fn creating_row_resumes_with_the_persisted_root_session_id() {
         .expect("the peri session is readable");
     assert!(
         history.snapshot_token.is_some(),
-        "session/load addressed the recovered peri session"
+        "session/resume addressed the recovered peri session"
     );
     assert_eq!(stub.main_calls(), 0, "recovery prompts no turn");
     let reports = service.shutdown_all().await;
@@ -342,7 +342,7 @@ async fn creating_row_with_a_persisted_peri_session_reattaches_without_replaying
     assert_eq!(
         items_of(&second, &logical).await,
         before,
-        "session/load replay does not duplicate persisted items"
+        "session/resume replay does not duplicate persisted items"
     );
     assert_eq!(second.shutdown_all().await[0].session_id, reserved);
 }
@@ -543,7 +543,7 @@ async fn create_rejects_a_root_session_id_the_host_could_never_honor() {
         ActorServiceConfig {
             session_store_path: Some(session_store_path(&tmp)),
             channel_capacity: 16,
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
     )
     .defer_turn_execution();

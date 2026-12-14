@@ -1,0 +1,83 @@
+# 在本机运行 Swarm Mini
+
+Mini 给一个可信操作者提供本机 HTTP 和 SSE 接口。它与 Cluster 共享 Agent、会话与历史、消息队列、工具注册表和 HTTP 契约。Mini 在进程内调度，通过 PGX 在本机管理会话库和状态库，不需要 Rivet。要用容器部署，见 [Mini Compose](../../deploy/peri-swarm-mini/README.md)。多副本见 [Cluster](../../deploy/README.md)。
+
+**先确定谁可以使用网关。** Mini 的部署密钥允许调用者在 `type=none` 会话内读写文件、运行本机命令，还可能触发插件、配置钩子和 stdio MCP。不同工作目录共享同一系统账号的权限。请使用专用普通账号，保持回环监听，只加载可信配置。不要把这个入口直接暴露到公网或交给不受信任的租户。
+
+## 数据库选择
+
+| 部署 | 数据库运行时 | 管理方式 |
+| --- | --- | --- |
+| Mini 本机和 Mini Compose | [PGX](https://pgx.dev/)（已更名为 [PGBoxDB](https://github.com/pgrundev/pgboxdb)，固定 0.2.0） | `pgboxdb serve` 在前台运行，创建无 TTL 的 `peri_session` 和 `peri_swarm_state` |
+| Swarm Cluster | PostgreSQL 18 | 自管数据库或 [Cluster Compose](../../deploy/README.md) |
+
+两种部署使用相同的 PostgreSQL 协议、SQL 存储代码和 schema。Mini 使用 PGX 自带的引擎，安装完整的 PGBoxDB 发行包即可。请核对 `pgboxdb --json version` 返回的版本。旧命令 `pgx` 和同名 PostgreSQL 下载器都不能用于本流程。
+
+Mini 选用 `full` 持久化模式，保留正常停机前写入的会话。上游将 PGBoxDB 定位为本地开发和测试运行时。重要数据应独立备份。需要生产级数据库保障时使用 Cluster。
+
+## 首次启动
+
+1. 在 Linux x86_64、Linux arm64 或 Apple Silicon macOS 准备 Python 3、mise 和仓库的 Rust 构建环境。将[模板](../../deploy/peri-swarm-mini/config/settings.example.json)中的模型、地址和凭据替换为可用值，保存到运行账号的 `~/.peri/settings.json`。已有配置直接沿用。
+2. 准备匹配平台的 `peri-swarm` 和 `peri-sandbox`。脚本先查 PATH，再查仓库的 `target/release`。Linux 上的沙箱需要可用的 bubblewrap、socat、bash 和 ripgrep，macOS 使用 sandbox-exec。用 `peri-sandbox doctor` 核实本机条件。
+3. 在仓库根目录运行以下命令。已装好二进制时直接执行最后一行。
+
+```bash
+bash scripts/cargo-rmcp-patched.sh build --locked --release --no-default-features -p peri-swarm --bin peri-swarm
+bash scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox --bin peri-sandbox
+mise run mini up
+```
+
+`up` 在前台保持运行。首次联网启动会按需安装固定版本的 PGBoxDB，下载地址和 SHA-256 校验由[安装脚本](../../deploy/peri-swarm-mini/install-pgboxdb.sh)管理。随后启动数据库、创建两个库、启动 Sandbox、执行网关结构预检并启动网关。两端健康检查及 `check-config --mini --probe` 成功后才报告就绪。新库的表由网关创建，当前 Swarm 状态库版本为 v4。
+
+| 服务 | 本机地址 | 排障位置 |
+| --- | --- | --- |
+| PGX（PGBoxDB） | `127.0.0.1:5432` | `pgboxdb.log` |
+| Sandbox | `http://127.0.0.1:8081` | `sandbox.log` 和 `/healthz` |
+| Gateway | `http://127.0.0.1:8080` | `gateway.log` 和 `/healthz` |
+
+在另一个终端运行 `mise run mini status` 或 `mise run mini logs`。重复执行 `up` 会检查已有实例的状态。按 Ctrl-C 或运行 `mise run mini down` 依次停止网关、沙箱和本次启动的 PGBoxDB。复用的实例由原启动者管理。可以用 `python3 scripts/mini.py` 替换命令里的 `mise run mini`。
+
+## 数据与恢复
+
+默认目录为 `$HOME/.local/state/peri-mini`。可以在首次运行前把 `PERI_MINI_DATA` 指向独立的绝对路径。后续所有管理命令使用同一个目录。
+
+- `env` 权限为 0600，保存独立生成的 `PERI_SWARM_API_KEY` 与 `PERI_SWARM_BUN_TOKEN`。客户端只使用前者。手工传入网关密钥时，至少使用 16 个可见 ASCII 字节且不能包含空格。可用 `openssl rand -hex 32` 生成。已有短密钥需在升级前轮换，并同步更新客户端。模型供应商密钥不受此长度约束。
+- `machine-id` 是持久 UUID，本机凭据 `pgboxdb-password` 与数据库目录 `pgboxdb/` 都需保密，后者保存两库，`workspace/` 与 `sandboxes/` 保存会话目录与沙箱数据。停止服务后成组备份并妥善保护凭据和 settings。恢复时保留原绝对路径、账号权限和机器标识，启动后用会话 ID 查询历史。进程中断的未完成 turn 依照[会话恢复规则](swarm-agent-integration.md)结算。
+- 同一状态库只允许一个 Mini 进程。切换部署模式前应停止原进程。早期 Mini 的原生 PostgreSQL 数据目录不能直接交给 PGBoxDB。保留原实例与备份，使用新的 `PERI_MINI_DATA` 初始化 Mini。启动器不会自动转换旧数据，迁移历史需单独验证逻辑导入结果。
+- `down` 保留数据。**`mise run mini reset --yes` 会删除整个受管状态目录**，包括数据库、机器标识、凭据和工作区。只在确认备份并完成停机后使用。
+
+## 工作区与能力
+
+| 行为 | Mini | Cluster |
+| --- | --- | --- |
+| `environment.type=none` | 内置 workspace 以该会话的 cwd 执行 Read、Write 与 Bash | 关闭内置 workspace |
+| `openai_hosted` | 绑定的远端 workspace 提供文件与终端工具，本机同类工具退出 | 同样路由到已绑定的 Sandbox |
+| 插件、settings hooks、stdio MCP | 允许在宿主按会话配置装配 | 部署层关闭 |
+| Cron | 从宿主驱动 tick，启用且仍有下次触发时间的计划、待投递和在途触发都会阻止空闲退役 | 关闭会话 Cron |
+| 技能和看板 | 技能按会话配置与工作区派生。看板由 `coordinator-v1` 控制，默认关闭 | 仍受会话策略与部署关闭集约束 |
+
+模式由启动入口选定。HTTP 请求不能切换部署策略。会话冻结时关闭的能力不会因迁到 Mini 自动放开。恢复到权限更窄的宿主时取两者交集。共享同一 Git 顶层目录的会话启用看板后可能共享看板。网页搜索、制品、工作流等仍需相应的服务、凭据或运行环境。Cron 需要宿主在线，不能靠计划唤醒已停止的网关。Linux 原生 Vault 有独立的运行和验收要求，Mini Compose 不提供 Vault。
+
+## 离线预置与常见故障
+
+在可联网的同平台环境执行 `bash deploy/peri-swarm-mini/install-pgboxdb.sh`。把安装目录中的完整发行包复制到目标机器，保留文件权限和相对目录结构，将发行包的 `bin` 加入 PATH。仅复制 CLI 会缺少数据库引擎和初始化模板。离线模式只约束启动依赖，模型和外部工具仍按其配置访问网络。
+
+```bash
+pgboxdb --json version
+mise run mini preflight --offline
+mise run mini up --offline
+```
+
+| 症状 | 处理 |
+| --- | --- |
+| 缺 settings 或模型无法解析 | 检查运行账号、配置文件内容、活动 profile 及 provider 绑定 |
+| 端口占用 | 用 `mini status` 和 `lsof -nP -iTCP -sTCP:LISTEN` 确认占用者。不要终止无关进程 |
+| PGBoxDB 安装或初始化失败 | 检查版本、架构、系统库和完整的发行目录。确认运行账号可以创建本地 Unix 套接字，状态路径足够短。Linux x86_64 发行包需要 glibc 2.39 或更新版本 |
+| 两库冲突或已有自定义 DSN | 取消外部 `PERI_SWARM_SESSION_STORE` 和 `PERI_SWARM_STATE_STORE`。自管数据库请按[网关手册](../../peri-swarm/README.md)直接启动服务 |
+| 沙箱不可达、网关退出或停止超时 | 查看对应日志、状态库进程锁和依赖健康。等待本代退出，确认停止后再重试。不要删除状态文件强制接管 |
+
+## 验证
+
+`python3 scripts/test-mini.py` 验证进程管理。将 PGBoxDB 0.2.0 和 Node 放入 PATH，准备好两个服务二进制并释放回环端口后，运行 `python3 scripts/verification/swarm_mini.py`，在临时目录用本地模型桩验证真实网关、会话、工作区工具、SSE 与重启恢复。脚本还会向真实托管环境上传文件，在重启后核对绑定及下载内容。在具备 SRT 运行条件的机器上加 `--hosted`，可进一步验证沙箱 worker 的 Read、Write 和 Bash。加 `--cron` 可用真实分钟时钟验证空闲保活、触发投递和删除任务后的退役。客户端调用和问答事件见[外部 Agent 接入指南](swarm-agent-integration.md)。
+
+[PGX 验证记录](../verification/swarm-mini-pgx.md)列出了实测版本、数据库契约结果、环境限制与复验命令。

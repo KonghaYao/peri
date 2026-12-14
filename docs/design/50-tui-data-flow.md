@@ -8,7 +8,7 @@
 
 | 阶段 | 行为与所有者 |
 | --- | --- |
-| 输入 | 协商用户输入队列后，composer 将普通输入交给 steer consumer，使用同一个 inputId 入队、交接。用户气泡由 UserInputDelivered 生成。未协商时经 submit consumer 发送 session/prompt。 |
+| 输入 | 协商用户输入队列后，composer 将普通输入交给 steer consumer，使用同一个 inputId 入队、交接。用户气泡由 UserInputDelivered 生成。未协商时经 submit consumer 发送 _peri/turn。 |
 | 执行 | Host/Agent 发布带身份的开始、输出和终态。新输入回滚记录绑定原提交请求，不能被其他执行的开始或取消取走。 |
 | 解码 | ACP 投影后，客户端通知泵与 notifier 解码 wire，保留 session、message、request 与来源身份。 |
 | 归约 | bridge 检查当前 session 和 generation 后更新 committed、CurrentTurn 及独立的 UI 状态；业务终态和预览分别结算。 |

@@ -1,6 +1,16 @@
-use super::{is_attach_held, project_update, state};
+use super::{is_attach_held, project, state};
 use crate::host::stdio::v2::state::Foreground;
-use serde_json::json;
+use serde_json::{json, Value};
+
+fn project_update(update: Value, reset: bool) -> Option<Vec<Value>> {
+    let projected = project(json!({"sessionId":"A","update":update}), reset, false);
+    (!projected.is_empty()).then(|| {
+        projected
+            .into_iter()
+            .map(|params| params["update"].clone())
+            .collect()
+    })
+}
 
 #[test]
 fn replay_resets_existing_message_before_appending_and_preserves_canonical_id() {
@@ -25,7 +35,6 @@ fn attach_hold_covers_only_session_metadata_updates() {
     for kind in [
         "available_commands_update",
         "config_option_update",
-        "current_mode_update",
         "session_info_update",
     ] {
         assert!(
@@ -61,15 +70,15 @@ fn state_updates_carry_the_pinned_state_and_stop_reason() {
 }
 
 #[test]
-fn a_plan_becomes_a_whole_list_upsert_under_one_stable_id() {
+fn a_plan_retains_its_identity_without_exposing_private_metadata() {
     let projected = project_update(
         json!({
-            "sessionUpdate": "plan",
+            "sessionUpdate": "plan_update", "plan":{"planId":"session-plan", "type":"items",
             "entries": [
                 {"content": "first", "priority": "high", "status": "pending",
                  "_meta": {"activeForm": "doing first"}},
                 {"content": "second", "priority": "low", "status": "completed"}
-            ]
+            ]}
         }),
         false,
     )
@@ -93,14 +102,14 @@ fn a_plan_becomes_a_whole_list_upsert_under_one_stable_id() {
 }
 
 #[test]
-fn commands_gain_the_v2_kind_and_input_discriminators() {
+fn commands_gain_the_pinned_command_discriminator_and_keep_typed_inputs() {
     let projected = project_update(
         json!({
             "sessionUpdate": "available_commands_update",
             "_meta": {"skillNames": ["x"]},
             "availableCommands": [
                 {"name": "compact", "description": "shrink", "_meta": {"periKind": "core"}},
-                {"name": "verify", "description": "run", "input": {"hint": "what to verify"}}
+                {"name": "verify", "description": "run", "input": {"type":"text","hint": "what to verify"}}
             ]
         }),
         false,
@@ -145,13 +154,13 @@ fn usage_and_session_info_pass_through_without_private_metadata() {
 }
 
 #[test]
-fn config_option_updates_rename_identity() {
+fn config_option_updates_keep_the_advertised_identity() {
     assert_eq!(
         project_update(
             json!({
                 "sessionUpdate": "config_option_update",
                 "_meta": {"private": true},
-                "configOptions": [{"id": "mode", "name": "Session Mode", "type": "select",
+                "configOptions": [{"configId": "mode", "name": "Session Mode", "type": "select",
                                    "currentValue": "default", "category": "mode",
                                    "options": [{"value": "default", "name": "Default"}]}]
             }),
@@ -168,7 +177,7 @@ fn config_option_updates_rename_identity() {
 }
 
 #[test]
-fn v1_only_updates_are_dropped_rather_than_rewritten() {
+fn unsupported_updates_are_dropped() {
     for update in [
         json!({"sessionUpdate": "current_mode_update", "currentModeId": "default"}),
         json!({"sessionUpdate": "models_update", "models": []}),

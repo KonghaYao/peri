@@ -11,7 +11,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn test_deployment_error_exit_closes_pump_and_joins_host() {
-    for method in ["session/new", "session/prompt"] {
+    for method in ["session/new", "_peri/turn"] {
         let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
         let (client, tx, mut notifications) = AcpTuiClient::new(transport);
         client.spawn_pump(tx);
@@ -102,7 +102,7 @@ async fn test_deployment_incomplete_exit_is_visible_and_preserves_business_error
             });
             let error = super::finish_operation(
                 async {
-                    client.send_raw_request("session/prompt", json!({})).await?;
+                    client.send_raw_request("_peri/turn", json!({})).await?;
                     Ok(())
                 },
                 &client,
@@ -166,7 +166,7 @@ async fn test_deployment_telemetry_pending_never_changes_business_result() {
             });
             let outcome = super::finish_operation(
                 async {
-                    client.send_raw_request("session/prompt", json!({})).await?;
+                    client.send_raw_request("_peri/turn", json!({})).await?;
                     Ok(())
                 },
                 &client,

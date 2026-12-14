@@ -108,10 +108,7 @@ fn agent_events(mock: &MockTransport, expected_type: &str) -> Vec<Value> {
         if method != "peri/agent_event" {
             continue;
         }
-        let Some(event_json) = params.get("event_json").and_then(Value::as_str) else {
-            continue;
-        };
-        let parsed: Value = serde_json::from_str(event_json).expect("event_json 必须是 JSON");
+        let parsed = &params["event"];
         if parsed.get("type").and_then(Value::as_str) == Some(expected_type) {
             events.push(parsed.get("value").cloned().unwrap_or(Value::Null));
         }

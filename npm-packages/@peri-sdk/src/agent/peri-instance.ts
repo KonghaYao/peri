@@ -1,7 +1,7 @@
 import type { ChatFact } from "../contracts/chat";
 import type { HistoryPageOutcome, PeriInstancePort } from "./port";
 import type { HistoryPageItem } from "../state/history-merge";
-import { toolContentText } from "../state/protocol";
+import { decodeAgentEvent, snapshotToolRef, toolContentText, turnCompletion, turnExitStatus, turnStart } from "../state/protocol";
 import { HistoryBrowser } from "../state/history-browser";
 import { PayloadStore, PayloadStoreError, type PayloadField } from "../state/payload-store";
 import { TaskGapDetector } from "../state/task-gap";
@@ -59,9 +59,9 @@ export interface PeriInstanceCloseOptions extends CloseOptions {
 
 export interface PeriInstanceOptions {
     acquireHost: PeriHostActivator;
-    /** 读取持久 cwd；`session/load` 只用它，不发送冻结 prompt 覆盖。 */
+    /** 读取持久 cwd；`session/resume` 只用它，不发送冻结 prompt 覆盖。 */
     resolveSessionPath: (sessionId: string) => Promise<string | null>;
-    /** `session/load` 重发的 MCP 声明（待决项 D4 的默认选择）。 */
+    /** `session/resume` 重发的 MCP 声明（待决项 D4 的默认选择）。 */
     defaultMcpServers?: Record<string, AcpMcpServer>;
     payloadBudgets?: ToolPayloadBudgets;
     /** 测试/确定性内容寻址用；生产默认每个绑定随机。 */
@@ -82,7 +82,6 @@ type BindOptions = {
     onSessionCreated?: (sessionId: string) => void | Promise<void>;
 };
 
-type TurnStatus = "completed" | "cancelled" | "error";
 
 function record(value: unknown): Record<string, unknown> | null {
     return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -94,17 +93,7 @@ function nonEmpty(value: unknown): string | null {
     return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function decodeAgentEvent(raw: unknown): { type: string; value: Record<string, unknown> } | null {
-    if (typeof raw !== "string") return null;
-    let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { return null; }
-    const event = record(parsed);
-    const type = nonEmpty(event?.type);
-    const value = record(event?.value);
-    return type && value ? { type, value } : null;
-}
-
-/** 把声明转换成 ACP `session/new|load` 的 `mcpServers` 数组。 */
+/** 把声明转换成 ACP `session/new|resume` 的 `mcpServers` 数组。 */
 export function acpMcpServers(servers: Record<string, AcpMcpServer> | undefined): unknown[] {
     return Object.entries(servers ?? {}).map(([name, server]) => {
         if (server.type === "acp")
@@ -118,6 +107,7 @@ export function acpMcpServers(servers: Record<string, AcpMcpServer> | undefined)
                     name: header, value,
                 })),
             };
+        if (server.type !== "stdio") throw new TypeError("Expected an explicit ACP v2 MCP server type");
         return {
             name,
             type: "stdio",
@@ -151,9 +141,8 @@ export class PeriInstance implements PeriInstancePort {
     private closedFactEmitted = false;
     private runningValue = false;
     private turnSerial = 0;
-    private startedTurns = 0;
     private turnId: string | null = null;
-    private activeRequestId: string | null = null;
+    private activeAttempt: ReturnType<typeof turnStart> = null;
     private activeUserMessageId: string | null = null;
     private readonly trackedInputs = new Map<string, string>();
     private readonly deliveredFacts = new Set<string>();
@@ -207,7 +196,7 @@ export class PeriInstance implements PeriInstancePort {
     }
 
     async bindExisting(sessionId: string): Promise<{ sessionId: string }> {
-        return this.runBind({ sessionId }, "session/load");
+        return this.runBind({ sessionId }, "session/resume");
     }
 
     private runBind(options: BindOptions, stage: PeriInstanceBindStage): Promise<{ sessionId: string }> {
@@ -228,7 +217,7 @@ export class PeriInstance implements PeriInstancePort {
             throwIfAborted(this.startupSignal, "Peri session binding");
             const path = options.path ?? await this.options.resolveSessionPath(options.sessionId ?? "");
             if (!path)
-                throw new PeriInstanceBindError("session/load", null,
+                throw new PeriInstanceBindError("session/resume", null,
                     `Session not found: ${options.sessionId ?? ""}`);
             activation = await this.acquireActivation(path);
             this.activation = activation;
@@ -333,7 +322,6 @@ export class PeriInstance implements PeriInstancePort {
                 kind: "history-batch",
                 notifications: started.historyBatch.map((notification) => this.normalizeNotification(notification)),
             });
-        if (started.replayTurnPending) this.emit({ kind: "turn-complete", status: "completed" });
         this.emit({ kind: "input-queue", snapshot: started.queueSnapshot });
         this.emitRunState();
         this.session?.beginLive();
@@ -462,7 +450,8 @@ export class PeriInstance implements PeriInstancePort {
     async cancel(): Promise<"requested" | "idle"> {
         const session = this.requireSession();
         if (!this.runningValue) return "idle";
-        await session.cancel();
+        // Only queued turns own a mailbox attempt. Other executions require session-wide cancellation.
+        await session.cancel(this.activeAttempt?.kind === "queued" ? this.activeAttempt : null);
         this.emit({ kind: "turn-cancel", restore: false });
         return "requested";
     }
@@ -562,7 +551,8 @@ export class PeriInstance implements PeriInstancePort {
                 throw error;
             }
         }
-        // Session 已确认关闭：未决交互按安全默认失效，任务补读停止。
+        // close 已确认且未收到独立的执行终态时，结束仍在进行的前台轮次。
+        this.finishTurn("cancelled");
         this.broker?.close();
         this.broker = null;
         this.taskGap.reset();
@@ -615,7 +605,7 @@ export class PeriInstance implements PeriInstancePort {
         this.needsReloadValue = false;
         this.runningValue = false;
         this.turnId = null;
-        this.activeRequestId = null;
+        this.activeAttempt = null;
         this.trackedInputs.clear();
         this.history.reset();
         this.removeExternalAbort?.();
@@ -651,16 +641,24 @@ export class PeriInstance implements PeriInstancePort {
                 this.seenEvents.delete(oldest);
             }
         }
-        if (notification.method === "session/update") return;
-        if (notification.method === "peri/agent_event") {
-            const event = decodeAgentEvent(params?.event_json);
-            if (event) this.acceptAgentEvent(event.type, event.value);
+        if (notification.method === "session/update") {
+            const attempt = turnStart(params);
+            if (attempt) {
+                this.activeAttempt = attempt;
+                if (!this.runningValue) {
+                    this.activeUserMessageId = null;
+                    this.beginTurn();
+                }
+            }
+            const completion = turnCompletion(params);
+            if (completion && completion.requestId === (this.activeAttempt?.requestId ?? null)) {
+                this.finishTurn(completion.stopReason);
+            }
             return;
         }
-        if (notification.method === "peri/agent_event_done") {
-            const requestId = nonEmpty(params?.requestId);
-            if (!this.acceptsDone(requestId)) return;
-            this.finishTurn(nonEmpty(params?.stopReason));
+        if (notification.method === "peri/agent_event") {
+            const event = decodeAgentEvent(params?.event);
+            if (event?.value) this.acceptAgentEvent(event.type, event.value);
             return;
         }
         if (notification.method === "peri/unstable_event") {
@@ -672,22 +670,13 @@ export class PeriInstance implements PeriInstancePort {
         const update = record(raw);
         if (nonEmpty(update?.sessionUpdate) !== "user_message_chunk") return;
         if (record(update?._meta)?.periReplay === true) return;
-        const messageId = nonEmpty(update?.messageId) ?? nonEmpty(record(update?._meta)?.periMessageId);
+        const messageId = nonEmpty(update?.messageId);
         if (messageId && messageId === this.activeUserMessageId) return;
         if (messageId) this.activeUserMessageId = messageId;
         if (!this.runningValue || messageId !== null) this.beginTurn();
     }
 
     private acceptAgentEvent(type: string, value: Record<string, unknown>): void {
-        if (type === "user_input_run_started") {
-            this.activeRequestId = nonEmpty(value.request_id);
-            // 外部输入可能先以 user_message_chunk 开轮；同一轮不重复开新 turn。
-            if (!this.runningValue) {
-                this.activeUserMessageId = null;
-                this.beginTurn();
-            }
-            return;
-        }
         if (type === "user_input_queue_changed") {
             this.applyQueueSnapshot(value.snapshot);
             return;
@@ -712,7 +701,7 @@ export class PeriInstance implements PeriInstancePort {
         }
         // 外部客户端的输入没有本地文本：投递事实交给随后的 user_message_chunk 表达。
         if (!tracked && text.length === 0) return;
-        // 正常顺序是 run_started → delivered；delivered 只在没有运行 turn 时兜底开轮。
+        // 正常顺序是带执行身份的 running → delivered；delivered 只在没有运行 turn 时兜底开轮。
         if (!this.runningValue) {
             this.activeUserMessageId = null;
             this.beginTurn();
@@ -738,30 +727,21 @@ export class PeriInstance implements PeriInstancePort {
     private beginTurn(): void {
         if (this.runningValue) this.emit({ kind: "turn-cancel", restore: false });
         this.turnSerial++;
-        this.startedTurns++;
         this.turnId = `turn:${this.turnSerial}`;
         this.runningValue = true;
         this.emitRunState();
     }
 
-    private acceptsDone(requestId: string | null): boolean {
-        if (requestId && this.activeRequestId) return requestId === this.activeRequestId;
-        if (requestId && !this.activeRequestId) return this.startedTurns <= 1;
-        return true;
-    }
-
-    private finishTurn(stopReason: string | null): void {
+    private finishTurn(stopReason: string): void {
         // 轮次结束是交互失效的权威边界；即使运行标记已收敛也要清空 pending。
         this.broker?.abortAll();
         if (!this.runningValue) return;
-        const status: TurnStatus = stopReason === "cancelled" ? "cancelled"
-            : stopReason === "max_tokens" || stopReason === "max_turn_requests" || stopReason === "error"
-                ? "error" : "completed";
+        const status = turnExitStatus(stopReason);
         this.runningValue = false;
         this.turnId = null;
         this.activeUserMessageId = null;
-        this.activeRequestId = null;
-        this.emit({ kind: "turn-complete", status, ...(stopReason ? { stopReason } : {}) });
+        this.activeAttempt = null;
+        this.emit({ kind: "turn-complete", status, stopReason });
         this.emitRunState();
     }
 
@@ -777,104 +757,60 @@ export class PeriInstance implements PeriInstancePort {
 
     private normalizeNotification(notification: JsonRpcNotification): JsonRpcNotification {
         if (notification.method === "peri/agent_event")
-            return this.normalizeRewindNotification(notification);
+            return this.normalizeSnapshotNotification(notification);
         if (notification.method !== "session/update") return notification;
         const params = record(notification.params);
         const update = record(params?.update);
         if (!params || !update) return notification;
         const kind = nonEmpty(update.sessionUpdate);
-        if (kind !== "tool_call" && kind !== "tool_call_update") return notification;
+        if (kind !== "tool_call_update") return notification;
         const normalized = this.normalizeUpdate(update);
         return normalized === update ? notification : { ...notification, params: { ...params, update: normalized } };
     }
 
-    /**
-     * rewind 的 `messages_json` 是唯一绕过实时归一化的工具参数入口。
-     *
-     * 发 `notice` 之前把大参数换成 `argumentsRef`；超预算写 `argumentsError`；非法 JSON
-     * 保留原事件并记录原因（View 仍会拒绝，不伪造空历史）。
-     */
-    private normalizeRewindNotification(notification: JsonRpcNotification): JsonRpcNotification {
+    /** 快照与实时工具调用共用载荷预算。只改写通知副本，原始诊断流仍能读到原始参数。 */
+    private normalizeSnapshotNotification(notification: JsonRpcNotification): JsonRpcNotification {
         const params = record(notification.params);
-        const event = decodeAgentEvent(params?.event_json);
-        if (!event || event.type !== "rewind_completed") return notification;
-        const messagesJson = event.value.messages_json;
-        if (typeof messagesJson !== "string") return notification;
-        let parsed: unknown;
-        try {
-            parsed = JSON.parse(messagesJson);
-        } catch (error) {
-            console.error("[peri-sdk] rewind_completed.messages_json is not valid JSON", error);
-            return notification;
-        }
-        if (!Array.isArray(parsed)) {
-            console.error("[peri-sdk] rewind_completed.messages_json is not a message array");
-            return notification;
-        }
-        let changed = false;
-        for (const rawMessage of parsed) {
-            const message = record(rawMessage);
-            if (!message) continue;
+        const event = decodeAgentEvent(params?.event);
+        if (!event?.value || !Array.isArray(event.value.messages)) return notification;
+        const messages = event.value.messages.map((raw: unknown) => {
+            const message = record(raw);
+            if (!message) return raw;
+            const next = { ...message };
             if (Array.isArray(message.content)) {
-                for (const rawBlock of message.content) {
-                    const block = record(rawBlock);
-                    if (!block || block.type !== "tool_use") continue;
-                    changed = this.normalizeSnapshotArguments(block, "input") || changed;
-                }
+                next.content = message.content.map((block) => record(block)?.type === "tool_use"
+                    ? this.normalizeSnapshotArguments(block, "input") : block);
             }
             if (Array.isArray(message.tool_calls)) {
-                for (const rawCall of message.tool_calls) {
-                    const call = record(rawCall);
-                    if (!call) continue;
-                    changed = this.normalizeSnapshotArguments(call, "arguments") || changed;
-                }
+                next.tool_calls = message.tool_calls.map((call) => this.normalizeSnapshotArguments(call, "arguments"));
             }
-        }
-        if (!changed) return notification;
-        const nextEvent = {
-            type: event.type,
-            value: { ...event.value, messages_json: JSON.stringify(parsed) },
-        };
-        return {
-            ...notification,
-            params: { ...params, event_json: JSON.stringify(nextEvent) },
-        };
+            return next;
+        });
+        const nextEvent = { type: event.type, value: { ...event.value, messages } };
+        return { ...notification, params: { ...params, event: nextEvent } };
     }
 
-    /** 与实时 tool_call 共用 PayloadStore 预算；引用存在时删除内联值。 */
-    private normalizeSnapshotArguments(
-        target: Record<string, unknown>,
-        field: "input" | "arguments",
-    ): boolean {
-        if (target.argumentsRef !== undefined) {
-            if (target[field] === undefined) return false;
-            delete target[field];
-            delete target.argumentsError;
-            return true;
-        }
-        const value = target[field];
-        if (value === undefined) return false;
+    private normalizeSnapshotArguments(raw: unknown, field: "input" | "arguments"): unknown {
+        const target = record(raw);
+        if (!target || (target[field] === undefined && target.argumentsRef === undefined)) return raw;
+        const next = { ...target };
+        delete next[field];
+        delete next.argumentsRef;
+        delete next.argumentsError;
+        const ref = snapshotToolRef(target.argumentsRef);
+        if (ref) return { ...next, argumentsRef: ref };
+        if (target[field] === undefined) return next;
         try {
-            const normalized = this.payloads.normalize("arguments", value);
-            if (normalized.kind === "inline") {
-                target[field] = normalized.value;
-                delete target.argumentsError;
-                return false;
-            }
-            delete target[field];
-            delete target.argumentsError;
-            target.argumentsRef = normalized.ref;
-            return true;
+            const normalized = this.payloads.normalize("arguments", target[field]);
+            return normalized.kind === "inline"
+                ? { ...next, [field]: normalized.value }
+                : { ...next, argumentsRef: normalized.ref };
         } catch (error) {
-            if (error instanceof ToolPayloadCapacityError) {
-                // 不静默丢数据：公开错误随快照进入投影，原文不写入文档。
-                delete target[field];
-                delete target.argumentsRef;
-                target.argumentsError = "payload_too_large";
-                return true;
-            }
-            console.error("[peri-sdk] rewind tool payload normalization failed", error);
-            return false;
+            // 超预算或不合法的参数都不能把原文带入展示事实。
+            if (error instanceof ToolPayloadCapacityError)
+                return { ...next, argumentsError: "payload_too_large" };
+            console.error("[peri-sdk] snapshot tool payload normalization failed", error);
+            return next;
         }
     }
 
@@ -886,12 +822,12 @@ export class PeriInstance implements PeriInstancePort {
             delete next.rawInput;
         }
         const status = nonEmpty(update.status);
-        if (status === "completed" || status === "error") {
+        if (status === "completed" || status === "failed") {
             const contentText = toolContentText(update.content);
             const result: Record<string, unknown> = {};
             if (contentText !== null)
-                result.contentText = status === "error" && !contentText.trim() ? "Tool execution failed" : contentText;
-            else if (status === "error") result.contentText = "Tool execution failed";
+                result.contentText = status === "failed" && !contentText.trim() ? "Tool execution failed" : contentText;
+            else if (status === "failed") result.contentText = "Tool execution failed";
             if (update.rawOutput !== undefined) result.rawOutput = update.rawOutput;
             if (Object.keys(result).length > 0) this.applyPayload(next, "result", result, rejected);
             delete next.rawOutput;
@@ -960,9 +896,9 @@ function bindErrorStage(error: unknown, fallback: PeriInstanceBindStage): PeriIn
     if (error instanceof SessionStartError) {
         if (error.stage === "mcp-connect") return "mcp-connect";
         if (error.stage === "claim") return "claim";
-        if (error.stage === "session/load") return "session/load";
+        if (error.stage === "session/resume") return "session/resume";
         if (error.stage === "input-snapshot") return "input-snapshot";
-        return fallback === "session/load" ? "session/load" : "session/new";
+        return fallback === "session/resume" ? "session/resume" : "session/new";
     }
     return fallback;
 }

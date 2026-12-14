@@ -820,7 +820,7 @@ pub(super) fn retry_delay(attempts: u32) -> std::time::Duration {
     std::time::Duration::from_millis(millis)
 }
 
-/// Degraded 到点后生成一次 `open(latest)` 重试；不自动退化为完整 `session/load`。
+/// Degraded 到点后生成一次 `open(latest)` 重试；不自动退化为完整 `_peri/history/read`。
 pub(crate) fn window_request_wire(
     request: &WindowConsumerRequest,
     in_flight: &WindowInFlight,

@@ -143,11 +143,7 @@ async fn recovery_reminder_survives_an_earlier_failed_attempt() {
             .notifications()
             .iter()
             .any(|(method, params)| {
-                method == "peri/agent_event"
-                    && params["event_json"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .contains("user_input_delivered")
+                method == "peri/agent_event" && params["event"]["type"] == "user_input_delivered"
             })
     })
     .await;

@@ -1,5 +1,5 @@
 //! Read-only ACP windows for the actor history helper. An initial setup
-//! (uncursored session/load) would re-enter the recovery coordinator.
+//! (`session/resume`) would re-enter the recovery coordinator.
 use super::AcpTransport;
 use super::{AcpChild, ChildError};
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ impl AcpChild {
             params["limit"] = json!(limit);
         }
         self.client
-            .send_request("session/load", params)
+            .send_request("_peri/history/read", params)
             .await
             .map_err(ChildError::rpc)
     }
@@ -55,7 +55,7 @@ impl AcpChild {
         let mut response = self
             .client
             .send_request(
-                "session/load",
+                "_peri/history/read",
                 json!({"sessionId":self.session_id,"history":history}),
             )
             .await

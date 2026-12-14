@@ -21,7 +21,6 @@ impl ResponseDiagnostics {
             method: method.to_owned(),
             session_id: params
                 .get("sessionId")
-                .or_else(|| params.get("session_id"))
                 .or_else(|| params.get("ownerSessionId"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
@@ -97,7 +96,7 @@ pub(super) async fn send_session_update(
 
 /// 成功响应包络在 `result` 对象之外的字节数（`{"jsonrpc":"2.0","id":<id>,"result":}`）。
 ///
-/// id 由客户端提供、长度无协议上限，`session/load` 的首屏预算必须按**实际**请求 id
+/// id 由客户端提供、长度无协议上限，`session/resume` 的首屏预算必须按**实际**请求 id
 /// 计入包络，不能只序列化 result 对象。
 pub(super) fn response_envelope_bytes(id: &RequestId) -> u64 {
     let id = match id {
@@ -115,7 +114,7 @@ pub(super) fn response_envelope_bytes(id: &RequestId) -> u64 {
         .unwrap_or_default()
 }
 
-/// `session/load` 的后置 `_meta["peri.recovery"]` 可能把已按预算定长的响应推过
+/// `session/resume` 的后置 `_meta["peri.recovery"]` 可能把已按预算定长的响应推过
 /// `maxResponseBytes`。历史首屏是必需载荷、recovery 只是附加事实：超限时移除
 /// recovery 元数据，保证单响应不越过协商上限。返回是否发生了移除。
 pub(super) fn drop_recovery_meta_if_over_budget(

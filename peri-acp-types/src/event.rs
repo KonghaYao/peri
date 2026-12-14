@@ -33,7 +33,7 @@ impl std::error::Error for EventSinkError {}
 /// 事件发射端口（L5：自 `peri-acp/src/session/event_sink.rs` 迁入）。
 ///
 /// 接收 [`ExecutorEvent`] 并路由到对应 transport。实现方为 ACP 协议面
-/// （TransportEventSink / StdioEventSink 等）：v1 `ExecutorEvent` 中间态已退役，
+/// （TransportEventSink 等）：v1 `ExecutorEvent` 中间态已退役，
 /// 本 trait 是 ACP 协议序列化面入口——输入为协议化载体事件（由 v2 事件经
 /// `event_v2::*_event_to_executor` 转换而来，或命令/bg 等无 v2 等价物的
 /// 功能载体事件），输出为 ACP wire 通知（SessionUpdate / AcpEvent）。
@@ -76,7 +76,7 @@ pub trait EventSink: Send + Sync {
     ///
     /// Used to inject terminal signals (e.g. "turn-done") that don't originate
     /// from an ExecutorEvent variant. Default: no-op (for non-TUI sinks like
-    /// StdioEventSink that don't support the unstable-event channel).
+    /// TransportEventSink that don't support the unstable-event channel).
     async fn push_unstable_event(
         &self,
         _session_id: &str,

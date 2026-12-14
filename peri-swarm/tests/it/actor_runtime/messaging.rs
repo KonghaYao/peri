@@ -23,6 +23,7 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
                 model: None,
                 channel_capacity: 512,
                 sandbox: None,
+                capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
                 vaults: Default::default(),
             },
         )
@@ -431,7 +432,7 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
         "paging visits every seq once, in order"
     );
 
-    // ── ACP history paging (`session/load`) ───────────────────────────────
+    // ── ACP history paging (`_peri/history/read`) ───────────────────────────────
     let initial = service
         .load_history(&logical, None, None)
         .await
@@ -469,7 +470,7 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
     assert_eq!(reports[0].session_id, root_session_id);
 }
 
-#[ignore = "local ACP measurement; the production idle path uses session/prompt"]
+#[ignore = "local ACP measurement; the production idle path uses _peri/turn"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mq_dispatch_produces_a_turn() {
     // Measurement for `design §9 R2`: does `session/input/enqueue` +
@@ -487,6 +488,7 @@ async fn idle_mq_dispatch_produces_a_turn() {
     ));
     let child = peri_swarm::actor::AcpChild::spawn(
         peri_swarm::actor::ChildConfig {
+            capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             cwd: tmp.path().to_path_buf(),
             session_store: peri_swarm::actor::runtime::local_session_store(Some(
                 session_store_path(&tmp),
@@ -561,6 +563,7 @@ async fn model_unavailable_is_a_diagnosable_error() {
             model: None,
             channel_capacity: 16,
             sandbox: None,
+            capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
         },
     )

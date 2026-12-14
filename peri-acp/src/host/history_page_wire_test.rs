@@ -55,7 +55,7 @@ mod window_tests;
 #[path = "child_history_test.rs"]
 mod child_history_tests;
 
-/// G5：session/load 不在全局 sessions 锁内做资源/DB I/O。
+/// G5：session/resume 不在全局 sessions 锁内做资源/DB I/O。
 #[path = "history_page_window_lock_test.rs"]
 mod window_lock_tests;
 
@@ -224,7 +224,7 @@ fn pagination_caps() -> PeriCaps {
 
 /// 拒绝的响应面：错误码 + `data.reason` 精确匹配，且 `data` **只有** `reason` 一个键。
 ///
-/// 初始 load 的响应字段（`nextCursor` / `snapshotToken` / `modes` / `configOptions` /
+/// 初始 load 的响应字段（`nextCursor` / `snapshotToken` / `configOptions` /
 /// `_meta.periLoadGeneration` / `_meta.peri.sessionWorkspaceV1`）一个都不许随拒绝出现：
 /// 它们同时是「这次请求被降级成初始 load」的指纹。
 fn assert_page_rejection(
@@ -284,7 +284,7 @@ async fn walk_pages(
     for _ in 0..16 {
         let reply = client
             .send_request(
-                "session/load",
+                "_peri/history/read",
                 json!({ "sessionId": session_id, "cursor": cursor, "limit": limit }),
             )
             .await
@@ -376,8 +376,8 @@ async fn session_switch_response_write_failure_only_rolls_back_reservation() {
         incoming: std::sync::Mutex::new(std::collections::VecDeque::from([
             crate::transport::types::IncomingMessage::Request {
                 id: crate::transport::types::RequestId::Number(1),
-                method: "session/load".to_owned(),
-                params: json!({ "sessionId": fixture.sid }),
+                method: "session/resume".to_owned(),
+                params: json!({ "sessionId": fixture.sid, "replayFrom":{"type":"start"} }),
             },
         ])),
     });
@@ -402,10 +402,10 @@ async fn session_switch_response_write_failure_only_rolls_back_reservation() {
     }
     .run()
     .await;
-    let next = connection
-        .lock()
-        .await
-        .reserve_session_setup_for("session/load", &json!({ "sessionId": "B" }));
+    let next = connection.lock().await.reserve_session_setup_for(
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"}, "sessionId": "B" }),
+    );
     assert!(
         next.is_ok(),
         "发送失败后的 RAII drop 必须释放 reservation：{next:?}"
@@ -507,12 +507,15 @@ async fn session_switch_history_read_only_bypasses_setup_gate() {
     )
     .await;
     client
-        .send_request("session/load", json!({ "sessionId": fixture.sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": fixture.sid }),
+        )
         .await
         .expect("A setup 必须成功");
     let page = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": other, "cursor": cursor, "limit": 1 }),
         )
         .await
@@ -520,7 +523,7 @@ async fn session_switch_history_read_only_bypasses_setup_gate() {
     assert!(!page["items"].as_array().unwrap().is_empty());
     let opened = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": other,
                 "history": { "kind": "open", "direction": "before", "limit": 10 },
@@ -574,7 +577,7 @@ async fn session_switch_history_read_only_bypasses_setup_gate() {
 
 /// 非阻塞取走客户端队列里**已经入队**的全部通知。
 ///
-/// 服务端把通知与响应写进同一个无界通道、由同一个 pump 顺序转发，因此 `session/load` 的响应
+/// 服务端把通知与响应写进同一个无界通道、由同一个 pump 顺序转发，因此 `session/resume` 的响应
 /// 被 `RequestRouter` 分流时，它在响应**之前**发出的回放通知已全部进入客户端队列。这里用
 /// `biased` + `ready(())` 只做「取到空为止」，既不会漏也不会等：不依赖任何等待时限。
 async fn s9c_drain_notifications(

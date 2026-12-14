@@ -4,7 +4,9 @@
 
 ## 环境如何附着
 
-`type=none` 的会话无需沙箱。hosted 会话可以预留新环境，也可以引用本部署已经登记的 `environment_id`。独立的 `environments.create` 只接受空的 hosted 配置。预留不启动 SRT。`swarm_bindings` 保存逻辑环境、沙箱身份与工作区，Sandbox 服务保存目录归属和实际运行状态。复用时核对原绑定，缺失或身份改变会显式失败。
+`type=none` 不连接 Sandbox。[Mini](../reference/swarm-mini.md) 默认允许内置 workspace 使用宿主的会话目录，Cluster 关闭本机内置工具。省略 `tools` 和 `agent.tools` 时，调用方声明的 MCP 工具集为空。内部中间件仍可提供 SubAgent、AskUser 等工具，最终可用范围取决于部署和会话策略。
+
+hosted 会话可以预留新环境，也可以引用本部署已经登记的 `environment_id`。独立的 `environments.create` 只接受空的 hosted 配置。预留不启动 SRT。`swarm_bindings` 保存逻辑环境、沙箱身份与工作区，Sandbox 服务保存目录归属和实际运行状态。复用时核对原绑定，缺失或身份改变会显式失败。
 
 | 操作 | 条件与结果 |
 | --- | --- |
@@ -17,7 +19,7 @@
 
 ## 调用方声明
 
-调用方用 `tools` 或 `agent.tools` 提交 HTTP MCP server；若同时提供，两者必须相同。网关规范化 server 名称、URL 和 headers，保存声明以便重载。首建与 load 均从同一份声明生成 ACP `mcpServers`；`require_approval` 经宿主审批通道强制执行。`allowed_tools` 经 `_meta` 转发并由宿主在桥接构建时强制执行：它只收窄该 server 的**工具**面（不含 resources/prompts），与审批正交，也不能重新打开被部署关闭的能力；内部 workspace 条目不携带该策略。支持 `null`/省略、`[]`（该 server 工具全不可达，仍连接、仍发现）、字符串数组与 `{tool_names, read_only:false}`；`{read_only:true}` 返回 `422 unsupported_contract`（rmcp 明确工具注解不得驱动客户端的使用决策），未知键、非字符串元素、空串与其他形状返回 `400 invalid_input`，`details.field` 精确到层。重复 `server_label` 在 HTTP 层 `400`。声明会话冻结：`POST /v1/agents/sessions/{id}` 更新 `agent.tools` 会重启 host，下一次交互按新声明重建策略。旧行里无法解释的对象形状（含 `{"mode":"filter"}`、`read_only:true`）在转发时降级为 `[]` 并打 `mcp.tool_policy` 警告，行本身不改写。`.mcp.json` 不提供该字段。保存的 Agent 与自动化引用也沿用创建时冻结的 MCP 声明，恢复同一会话不会改读注册表。
+调用方用 `tools` 或 `agent.tools` 提交 HTTP MCP server；若同时提供，两者必须相同。网关规范化 server 名称、URL 和 headers，保存声明以便重载。首建与恢复均从同一份声明生成 ACP `mcpServers`；`require_approval` 经宿主审批通道强制执行。`allowed_tools` 经 `_meta` 转发并由宿主在桥接构建时强制执行：它只收窄该 server 的**工具**面（不含 resources/prompts），与审批正交，也不能重新打开被部署关闭的能力；内部 workspace 条目不携带该策略。支持 `null`/省略、`[]`（该 server 工具全不可达，仍连接、仍发现）、字符串数组与 `{tool_names, read_only:false}`；`{read_only:true}` 返回 `422 unsupported_contract`（rmcp 明确工具注解不得驱动客户端的使用决策），未知键、非字符串元素、空串与其他形状返回 `400 invalid_input`，`details.field` 精确到层。重复 `server_label` 在 HTTP 层 `400`。声明会话冻结：`POST /v1/agents/sessions/{id}` 更新 `agent.tools` 会重启 host，下一次交互按新声明重建策略。旧行里无法解释的对象形状（含 `{"mode":"filter"}`、`read_only:true`）在转发时降级为 `[]` 并打 `mcp.tool_policy` 警告，行本身不改写。`.mcp.json` 不提供该字段。保存的 Agent 与自动化引用也沿用创建时冻结的 MCP 声明，恢复同一会话不会改读注册表。
 
 `defer_loading` 是 Peri 的 server 级布尔扩展。缺省或 true 维持 deferred，模型通过 ToolSearch/ToolInvoke 发现与执行；false 将该 server 的工具直接列入模型 schema，名称仍为 `mcp__{server}__{tool}`。ACP 显式键 `_meta["peri.openai.defer_loading"]` 是提升依据。非法类型在 HTTP 层拒绝。普通 server 连接可后台完成，direct 不保证第一轮已经看到；内部 workspace 是独立的系统 MCP，其连接按宿主规则等待。[声明装配](../../peri-swarm/src/actor/runtime.rs) · [工具出口](23-mcp-builtin-routing.md)
 
@@ -37,7 +39,7 @@ hosted 的内部 server 名固定为 `workspace`。装配、重新附着会话�
 
 多机主控用 `PERI_SANDBOX_NODES_FILE` 读取 herdr-compose 转到本机的 loopback 端口和执行端 token 的变量名（可用 `peri-sandbox compose-nodes` 或 `deploy/peri-sandbox-herdr/generate-nodes-file.py` 从 compose manifest 生成）。执行端设置 `PERI_SANDBOX_NODE_ID`，把节点名与状态根独有的身份绑定。主控使用持久存放的分配和命令序号处理重试，执行端独立校验该归属。主控及执行端分别使用本地 SQLite。Swarm 仍只配置单一 `PERI_SWARM_SANDBOX_BASE_URL` 指向主控。
 
-切换时停掉原服务，备份 PG 绑定和沙箱目录，离线对账后运行 `peri-sandbox import-bindings`。Vault 独立核对预留日志与 cgroup 归属。[启动命令](../../deploy/peri-swarm-mini/README.md#裸机启动) · [验收记录](../verification/peri-sandbox-native-v1.md)
+切换时停掉原服务，备份 PG 绑定和沙箱目录，离线对账后运行 `peri-sandbox import-bindings`。Vault 独立核对预留日志与 cgroup 归属。[Mini 本机启动](../reference/swarm-mini.md) · [验收记录](../verification/peri-sandbox-native-v1.md)
 
 ## 环境文件
 

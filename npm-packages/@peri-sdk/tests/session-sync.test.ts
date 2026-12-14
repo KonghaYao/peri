@@ -17,7 +17,7 @@ test("bounded binary batches preserve Unicode streaming, normalized tool results
     docs.accept(update("user_message_chunk", { content: { text: "go" } }));
     const pieces = Array.from({ length: 1000 }, (_, index) => `片段 ${index} 🌙\n`);
     for (const text of pieces) docs.accept(update("agent_message_chunk", { content: { text } }));
-    docs.accept(update("tool_call", { toolCallId: "large", status: "completed", result: { contentText: "done" } }));
+    docs.accept(update("tool_call_update", { toolCallId: "large", status: "completed", result: { contentText: "done" } }));
     docs.completeTurn();
     await sync.close();
     const view = readSessionView(replica.chat, replica.session);

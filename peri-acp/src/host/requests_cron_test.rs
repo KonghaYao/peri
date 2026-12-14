@@ -164,6 +164,7 @@ async fn deployment_with_capabilities(
         capabilities,
     )
     .await
+    .expect("valid deployment capabilities")
 }
 
 #[tokio::test]
@@ -177,6 +178,7 @@ async fn restricted_deployment_omits_local_optional_capabilities_in_session() {
         cron: false,
         plugins: false,
         settings_hooks: false,
+        closed_builtin: &[],
     };
     let cfg = deployment_with_capabilities(&tmp, true, capabilities).await;
     assert!(cfg.cron_scheduler.is_none());
@@ -212,7 +214,7 @@ async fn restricted_deployment_omits_local_optional_capabilities_in_session() {
     let response = tokio::time::timeout(
         Duration::from_secs(15),
         crate::host::prompt::run_prompt(
-            json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]}),
+            json!({"sessionId": id, "message":{"role":"user","content":"hello"}}),
             &shared,
             &env.cfg,
             &transport,
@@ -252,8 +254,8 @@ async fn restricted_deployment_omits_local_optional_capabilities_in_session() {
     .expect("restricted session closes");
     assert!(!shared.lock().await.contains_key(&id));
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": id}),
         &cfg,
         &mut *shared.lock().await,
         &transport,
@@ -364,6 +366,28 @@ async fn new_session(
         .to_owned()
 }
 
+async fn active_cron(
+    cfg: &AcpServerConfig,
+    id: &str,
+    transport: &Arc<dyn crate::transport::AcpTransport>,
+) -> bool {
+    let response = crate::host::requests::session_io::handle(
+        "_peri/cron_activity",
+        &json!({"sessionId": id}),
+        cfg,
+        transport,
+    )
+    .await
+    .unwrap();
+    let active = response["active"].as_bool().unwrap();
+    assert_eq!(
+        response,
+        json!({ "active": active }),
+        "the probe must not disclose prompts"
+    );
+    active
+}
+
 #[tokio::test]
 #[serial]
 async fn cron_deployment_registration_and_tick_are_session_scoped() {
@@ -411,6 +435,8 @@ async fn cron_deployment_registration_and_tick_are_session_scoped() {
     );
     let task_a = visible[0].id.clone();
     assert!(cron_jobs(&env_b).await.is_empty());
+    assert!(active_cron(&env_a.cfg, &a, &transport).await);
+    assert!(!active_cron(&env_b.cfg, &b, &transport).await);
     let sched_a = scheduler(&env_a);
     let sched_b = scheduler(&env_b);
     assert!(!Arc::ptr_eq(&sched_a, &sched_b));
@@ -427,6 +453,15 @@ async fn cron_deployment_registration_and_tick_are_session_scoped() {
             .is_err(),
         "one due task must produce exactly one continuation, without cross-session broadcast"
     );
+    // Disable further ticks. The first firing still owns a continuation after
+    // the outbox ACK, even while it waits for host admission.
+    cron_tool(&env_a, &a, &cwd, "cron_toggle", json!({"id": task_a})).await;
+    assert!(sched_a.lock().pending_triggers().is_empty());
+    assert!(active_cron(&env_a.cfg, &a, &transport).await);
+    drop(trigger);
+    assert!(!active_cron(&env_a.cfg, &a, &transport).await);
+    cron_tool(&env_a, &a, &cwd, "cron_toggle", json!({"id": task_a})).await;
+    assert!(active_cron(&env_a.cfg, &a, &transport).await);
 
     let model = Arc::new(CronModel::default());
     let fingerprint = crate::session::agent_pool::fingerprint(&env_a.cfg.provider.read().clone());
@@ -474,6 +509,13 @@ async fn cron_deployment_registration_and_tick_are_session_scoped() {
     cron_tool(&env_a, &a, &cwd, "cron_remove", json!({"id": task_a})).await;
     assert!(cron_jobs(&env_a).await.is_empty());
     assert!(!sched_a.lock().force_next_fire_to_past(&task_a));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while active_cron(&env_a.cfg, &a, &transport).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a completed firing must release its idle blocker");
     cron_tool(
         &env_a,
         &a,
@@ -635,7 +677,8 @@ async fn meta_harness_cron_false_disables_session_cron_scheduler_and_bridge() {
         },
         Default::default(),
     )
-    .await;
+    .await
+    .expect("valid deployment capabilities");
     assert!(cfg.cron_scheduler.is_some());
 
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
@@ -647,6 +690,7 @@ async fn meta_harness_cron_false_disables_session_cron_scheduler_and_bridge() {
         env.cfg.cron_scheduler.is_none(),
         "meta_harness.cron=false must disable session cron_scheduler"
     );
+    assert!(!active_cron(&env.cfg, &id, &transport).await);
     assert!(
         !env.cfg.session_manager.cron_bridge_for(&id),
         "meta_harness.cron=false must not start SessionCronBridge polling"

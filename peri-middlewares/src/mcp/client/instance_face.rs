@@ -181,6 +181,7 @@ impl McpClientPool {
             Some(TOOL_CALL_TIMEOUT),
             None,
             None,
+            None,
         )
         .await
         {
@@ -354,6 +355,12 @@ impl McpClientPool {
         let filter = SubscriptionFilter::builder()
             .resource_subscriptions([uri.to_string()])
             .build();
+        let owner = self
+            .services
+            .lock()
+            .get(&handle.name)
+            .map(|service| service.subscription_owner())
+            .unwrap_or_default();
         let subscription = peri_time::timeout(SUBSCRIPTION_LISTEN_TIMEOUT, peer.listen(filter))
             .await
             .map_err(|_| {
@@ -373,11 +380,14 @@ impl McpClientPool {
                 }
                 .to_string()
             })?;
+        let subscription = super::service::OwnedSubscription::new(subscription, owner);
         let sequence = self
             .next_instance_subscription
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Removal, reconnect and shutdown stop subscriptions by physical server
+        // name. A v5 capability such as workspace can be served by peri.
         let key = super::super::McpTaskKey::InstanceStateSubscription {
-            instance: instance.to_string(),
+            instance: handle.name.clone(),
             uri: uri.to_string(),
             sequence,
         };
@@ -407,7 +417,7 @@ impl McpClientPool {
 /// 实例移除 / 池关闭）。缓冲满时丢弃通知——唤醒信号不承担可靠投递，消费方按
 /// 快照与游标补读（design §4.3）。
 async fn forward_instance_resource_updates(
-    mut subscription: rmcp::service::Subscription,
+    mut subscription: super::service::OwnedSubscription,
     uri: &str,
     updates: mpsc::Sender<String>,
     cancel: tokio_util::sync::CancellationToken,
@@ -416,7 +426,7 @@ async fn forward_instance_resource_updates(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            item = subscription.next() => match item {
+            item = subscription.stream().next() => match item {
                 Ok(Some(ServerNotification::ResourceUpdatedNotification(notification))) => {
                     if notification.params.uri != uri {
                         continue;
