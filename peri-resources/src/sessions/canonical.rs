@@ -489,6 +489,10 @@ pub(in crate::sessions) fn role_of(msg: &BaseMessage) -> &'static str {
 pub(super) const SET_TITLE_IF_ABSENT_SQL: &str =
     "UPDATE threads SET title = $1 WHERE id = $2 AND title IS NULL";
 
+/// An automatic result may upgrade only the deterministic fallback it wrote itself.
+pub(super) const REPLACE_TITLE_IF_EQUAL_SQL: &str =
+    "UPDATE threads SET title = $1 WHERE id = $2 AND title = $3";
+
 pub(super) const REMOVE_EXECUTION_RECOVERY_TABLES: &[&str] = &[
     "DROP TABLE IF EXISTS session_work_commands",
     "DROP TABLE IF EXISTS session_work_receipts",

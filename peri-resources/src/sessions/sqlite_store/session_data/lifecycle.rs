@@ -183,6 +183,33 @@ impl SqliteSessionData {
         Ok(result.rows_affected() == 1)
     }
 
+    pub(super) async fn retitle_if_equal(
+        &self,
+        id: &ThreadId,
+        expected: &str,
+        title: &str,
+    ) -> SessionResourceResult<bool> {
+        self.writable()?;
+        let mut tx = self
+            .database
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| super::map_sqlx(&e))?;
+        self.require_session(&mut tx, id).await?;
+        let result = sqlx::query(crate::sessions::canonical::REPLACE_TITLE_IF_EQUAL_SQL)
+            .bind(title)
+            .bind(id.as_str())
+            .bind(expected)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| super::map_sqlx(&e))?;
+        tx.commit()
+            .await
+            .map_err(|_| super::commit_failure(Some(id.clone())))?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub(super) async fn update_stored_meta(
         &self,
         id: &ThreadId,

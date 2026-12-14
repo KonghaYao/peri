@@ -774,6 +774,19 @@ impl SessionResources for SessionResourcesImpl {
             .await
     }
 
+    async fn replace_title_if_equal(
+        &self,
+        id: &ThreadId,
+        expected: &str,
+        title: &str,
+    ) -> SessionResourceResult<bool> {
+        self.gate
+            .with_mutation(id, || {
+                self.gate.data().replace_title_if_equal(id, expected, title)
+            })
+            .await
+    }
+
     async fn set_work_state(&self, id: &ThreadId, state: WorkState) -> SessionResourceResult<()> {
         self.gate
             .with_mutation(id, || self.gate.data().set_work_state(id, state))

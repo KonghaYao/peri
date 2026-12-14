@@ -761,6 +761,19 @@ pub trait SessionResources: Send + Sync {
         Err(SessionResourceError::unsupported())
     }
 
+    /// Atomically replace a title only when it still equals `expected`.
+    ///
+    /// Lets an automatic result upgrade its own deterministic fallback without
+    /// overwriting a manual rename. Only a committed write returns true.
+    async fn replace_title_if_equal(
+        &self,
+        _id: &ThreadId,
+        _expected: &str,
+        _title: &str,
+    ) -> SessionResourceResult<bool> {
+        Err(SessionResourceError::unsupported())
+    }
+
     /// 写入 durable 工作意图（`threads.work_state`）。
     ///
     /// 只写这一列：它表达中断后的续跑意图，不承担运行态与列表排序。默认实现返回

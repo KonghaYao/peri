@@ -540,6 +540,28 @@ impl SessionDataPort for RemoteSessionData {
         Ok(counts.first() == Some(&1))
     }
 
+    async fn replace_title_if_equal(
+        &self,
+        id: &ThreadId,
+        expected: &str,
+        title: &str,
+    ) -> SessionResourceResult<bool> {
+        use crate::sessions::remote::sql::{StatementSpec, Value};
+        let inputs = vec![id.to_string(), expected.to_owned(), title.to_owned()];
+        let statement = StatementSpec::new(
+            crate::sessions::canonical::REPLACE_TITLE_IF_EQUAL_SQL,
+            vec![
+                Value::Text(title.to_owned()),
+                Value::Text(id.to_string()),
+                Value::Text(expected.to_owned()),
+            ],
+        );
+        let counts = self
+            .commit_effects("replace_title_if_equal", &inputs, vec![statement], id)
+            .await?;
+        Ok(counts.first() == Some(&1))
+    }
+
     async fn set_work_state(&self, id: &ThreadId, state: WorkState) -> SessionResourceResult<()> {
         self.write_work_state(id, state).await
     }

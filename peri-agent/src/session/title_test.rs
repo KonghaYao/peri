@@ -4,6 +4,9 @@ use super::*;
 fn seed_ignores_acknowledgments_and_keeps_the_users_request_after_a_long_paste() {
     assert_eq!(seed(&MessageContent::Text("好的！".into())), None);
     assert_eq!(seed(&MessageContent::Text("/compact".into())), None);
+    assert_eq!(seed(&MessageContent::Text("/mcp/mcp".into())), None);
+    assert_eq!(seed(&MessageContent::Text("/mcp/mcp list".into())), None);
+    assert_eq!(seed(&MessageContent::Text("/model gpt-4".into())), None);
     assert_eq!(
         seed(&MessageContent::Raw(vec![
             serde_json::json!({"type":"image"})
@@ -77,5 +80,63 @@ fn explicit_plans_remain_plans_and_vague_followups_stay_unnamed() {
     assert_eq!(
         parse(r#"{"title":"改进日志导出"}"#, "请规划日志导出").as_deref(),
         Some("改进日志导出方案")
+    );
+}
+
+#[test]
+fn fallback_title_is_normalized_bounded_and_never_empty() {
+    assert_eq!(
+        fallback(&MessageContent::Text("  排查\n\t滚动   卡顿  ".into())),
+        "排查 滚动 卡顿"
+    );
+    assert_eq!(
+        fallback(&MessageContent::Text("/mcp/mcp".into())),
+        "/mcp/mcp"
+    );
+    assert_eq!(fallback(&MessageContent::Text("hello".into())), "hello");
+    let attachment_only = MessageContent::Raw(vec![serde_json::json!({"type":"image"})]);
+    assert!(!fallback(&attachment_only).is_empty());
+    let long = format!("请排查 {}", "慢".repeat(100));
+    let title = fallback(&MessageContent::Text(long));
+    assert_eq!(title.chars().count(), MAX_TITLE);
+    assert!(title.ends_with('…') && title.starts_with("请排查 "));
+    assert_eq!(
+        fallback(&MessageContent::Blocks(vec![ContentBlock::Text {
+            text: "Fix CSV export".into(),
+        }])),
+        "Fix CSV export"
+    );
+}
+
+#[test]
+fn parse_accepts_json_inside_markdown_fences() {
+    let subject = "看一下 https://github.com/example/repo/issues/509 为什么恢复后滚动卡顿";
+    for response in [
+        "```json\n{\"title\":\"排查滚动卡顿\"}\n```",
+        "```JSON\n{\"title\":\"排查滚动卡顿\"}\n```",
+        "```\n{\"title\":\"排查滚动卡顿\"}\n```",
+        "```json {\"title\":\"排查滚动卡顿\"}```",
+        "`{\"title\":\"排查滚动卡顿\"}`",
+        "  ` {\"title\":\"排查滚动卡顿\"} `  ",
+    ] {
+        assert_eq!(
+            parse(response, subject).as_deref(),
+            Some("#509 排查滚动卡顿"),
+            "{response}"
+        );
+    }
+    assert_eq!(
+        parse("```text\n{\"title\":\"排查滚动卡顿\"}\n```", subject),
+        None
+    );
+    assert_eq!(
+        parse("`{\"title\":\"排查 `滚动` 卡顿\"}`", subject),
+        None,
+        "single-backtick stripping must not weaken title validation"
+    );
+    assert_eq!(
+        parse("``{\"title\":\"排查滚动卡顿\"}``", subject),
+        None,
+        "only one enclosing backtick pair is unwrapped"
     );
 }
