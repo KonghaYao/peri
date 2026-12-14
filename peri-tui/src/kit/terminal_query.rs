@@ -4,12 +4,26 @@
 //! （回复 `CSI 6 ; height ; width t`）。查询必须发生在 TUI 进入 raw mode 与
 //! crossterm `EventStream` 之前的一次启动窗口内：本模块同步写查询并短超时读取，
 //! 结果由调用方缓存，渲染路径不再触碰终端输入。
+//!
+//! 已知限制：
+//! - 探测在进入 raw mode 后的极短窗口内执行；本模块逐字节读取，CSI 回复后的
+//!   额外字节留在 stdin 供后续 `EventStream` 消费，但窗口内已被读作回复前缀的
+//!   输入无法回灌到上层输入层（本模块不重构输入层），因此仅在 stdin 无待处理
+//!   输入时执行并保持短超时。
+//! - 超时后若解析器停在半条转义序列，只做小额有界宽限消费迟到尾段；宽限之后
+//!   才到达的极端延迟仍可能残留，无法在无输入层重构的前提下彻底消除。
 
 use std::io;
 use std::time::{Duration, Instant};
 
 /// 单元格像素查询等待上限：正常终端应答应在毫秒级返回，超时不可感知。
 pub(crate) const CELL_SIZE_QUERY_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// 超时后仅用于消费半条 CSI 迟到尾段的宽限上限。
+const CELL_SIZE_TAIL_GRACE_TIMEOUT: Duration = Duration::from_millis(20);
+
+/// 宽限读取最多额外消费的字节数。
+const MAX_GRACE_BYTES: usize = 32;
 
 /// CSI 16t：查询单元格像素尺寸。
 pub(crate) const CELL_SIZE_QUERY: &[u8] = b"\x1b[16t";
@@ -20,9 +34,6 @@ const MAX_QUERY_BYTES: usize = 512;
 /// 单格像素合理上限：真实终端字号再大也不会超过该值。
 const MAX_CELL_PIXELS: u16 = 1024;
 
-/// 单次读取缓冲大小。
-const READ_CHUNK_BYTES: usize = 32;
-
 /// 单条 CSI 参数串缓冲上限（`6;height;width` 远小于该值）。
 const MAX_PARAM_BYTES: usize = 32;
 
@@ -30,40 +41,110 @@ const MAX_PARAM_BYTES: usize = 32;
 pub(crate) trait CellSizeIo {
     /// 向终端写入 `CSI 16 t` 查询。
     fn write_query(&mut self) -> io::Result<()>;
-    /// 在 `timeout` 内等待并读取一段输入；超时或 EOF 返回 `Ok(0)`。
+    /// 在 `timeout` 内等待并至多读取 `buf.len()` 字节；超时或 EOF 返回 `Ok(0)`。
     fn read_chunk(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellSizeQueryOutcome {
+    Found((u16, u16)),
+    NoReply,
+    RejectedReply,
+}
+
 /// 查询并解析单元格像素；返回 `(width, height)`。
-pub(crate) fn query_cell_size(io: &mut impl CellSizeIo, timeout: Duration) -> Option<(u16, u16)> {
-    if io.write_query().is_err() {
-        return None;
+///
+/// 写失败、读取失败或中断之外 IO 错误返回 `Err`；无应答、超时、EOF 或无效
+/// 回复返回 `Ok(None)`。读取按单字节消费，避免吞掉 CSI 回复后的用户输入。
+pub(crate) fn query_cell_size(
+    io: &mut impl CellSizeIo,
+    timeout: Duration,
+) -> io::Result<Option<(u16, u16)>> {
+    match query_cell_size_outcome(io, timeout)? {
+        CellSizeQueryOutcome::Found(cell) => Ok(Some(cell)),
+        CellSizeQueryOutcome::NoReply => {
+            tracing::debug!(
+                reason = "timeout_no_reply",
+                "terminal cell size probe returned no reply"
+            );
+            Ok(None)
+        }
+        CellSizeQueryOutcome::RejectedReply => {
+            tracing::debug!(
+                reason = "invalid_reply",
+                "terminal cell size probe ignored invalid reply"
+            );
+            Ok(None)
+        }
     }
+}
+
+fn query_cell_size_outcome(
+    io: &mut impl CellSizeIo,
+    timeout: Duration,
+) -> io::Result<CellSizeQueryOutcome> {
+    io.write_query()?;
     let deadline = Instant::now() + timeout;
     let mut parser = CellSizeParser::new();
-    let mut buf = [0u8; READ_CHUNK_BYTES];
     let mut consumed = 0usize;
+    let mut byte = [0u8; 1];
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return None;
+            break;
         }
         let remaining = deadline.saturating_duration_since(now);
-        match io.read_chunk(&mut buf, remaining) {
-            Ok(0) => return None,
+        match io.read_chunk(&mut byte, remaining) {
+            Ok(0) => break,
             Ok(n) => {
                 consumed += n;
-                if let Some(cell) = parser.feed(&buf[..n]) {
-                    return Some(cell);
+                if let Some(cell) = parser.feed(&byte[..n]) {
+                    return Ok(CellSizeQueryOutcome::Found(cell));
                 }
                 if consumed >= MAX_QUERY_BYTES {
-                    return None;
+                    break;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(err) => return Err(err),
         }
     }
+    if parser.is_incomplete() {
+        consume_incomplete_tail(io, &mut parser, &mut consumed)?;
+    }
+    Ok(if parser.rejected_reply() {
+        CellSizeQueryOutcome::RejectedReply
+    } else {
+        CellSizeQueryOutcome::NoReply
+    })
+}
+
+/// 超时后只消费半条转义序列的迟到尾段；迟到的完整回复也不产生尺寸。
+fn consume_incomplete_tail(
+    io: &mut impl CellSizeIo,
+    parser: &mut CellSizeParser,
+    consumed: &mut usize,
+) -> io::Result<()> {
+    let deadline = Instant::now() + CELL_SIZE_TAIL_GRACE_TIMEOUT;
+    let limit = consumed.saturating_add(MAX_GRACE_BYTES);
+    let mut byte = [0u8; 1];
+    while parser.is_incomplete() && *consumed < limit {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match io.read_chunk(&mut byte, remaining) {
+            Ok(0) => break,
+            Ok(n) => {
+                *consumed += n;
+                let _ = parser.feed(&byte[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +163,7 @@ pub(crate) struct CellSizeParser {
     params: [u8; MAX_PARAM_BYTES],
     len: usize,
     invalid: bool,
+    rejected_reply: bool,
 }
 
 impl CellSizeParser {
@@ -92,7 +174,18 @@ impl CellSizeParser {
             params: [0; MAX_PARAM_BYTES],
             len: 0,
             invalid: false,
+            rejected_reply: false,
         }
+    }
+
+    /// 是否停在未完成的转义序列（单独的 ESC 或半条 CSI）。
+    pub(crate) fn is_incomplete(&self) -> bool {
+        !matches!(self.state, State::Ground)
+    }
+
+    /// 是否见过以 `t` 结束但未通过尺寸校验的 CSI 回复。
+    pub(crate) fn rejected_reply(&self) -> bool {
+        self.rejected_reply
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Option<(u16, u16)> {
@@ -130,6 +223,9 @@ impl CellSizeParser {
                         } else {
                             None
                         };
+                        if byte == b't' && parsed.is_none() {
+                            self.rejected_reply = true;
+                        }
                         self.reset();
                         if parsed.is_some() {
                             return parsed;
@@ -196,43 +292,88 @@ fn valid_cell_pixels(width: u16, height: u16) -> bool {
 ///
 /// 必须在首次进入 TUI fullscreen（raw mode / crossterm `EventStream` 建立）
 /// 之前调用：查询期间临时开启 raw mode 并在返回前恢复，stdin 已有待处理输入
-/// 时跳过，避免吞掉用户按键。
+/// 时跳过，避免吞掉用户按键。IO、raw mode 与恢复失败记录 warn；跳过、无应答、
+/// 超时与无效回复记录 debug，仅输出类别与 ErrorKind。
 #[cfg(unix)]
 pub(crate) fn query_terminal_cell_size(timeout: Duration) -> Option<(u16, u16)> {
     use std::io::IsTerminal;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        tracing::debug!(reason = "not_tty", "terminal cell size probe skipped");
         return None;
     }
     if unix_io::stdin_has_pending_input() {
+        tracing::debug!(
+            reason = "stdin_pending_input",
+            "terminal cell size probe skipped"
+        );
         return None;
     }
-    let guard = RawModeGuard::enter().ok()?;
+    let guard = match RawModeGuard::enter() {
+        Ok(guard) => guard,
+        Err(error) => {
+            tracing::warn!(
+                stage = "raw_mode_enter",
+                error_kind = ?error.kind(),
+                "terminal cell size probe failed"
+            );
+            return None;
+        }
+    };
     let mut io = unix_io::StdinCellSizeIo;
-    let cell = query_cell_size(&mut io, timeout);
-    drop(guard);
-    cell
+    let outcome = query_cell_size(&mut io, timeout);
+    if let Err(error) = guard.restore() {
+        tracing::warn!(
+            stage = "raw_mode_restore",
+            error_kind = ?error.kind(),
+            "terminal cell size probe failed"
+        );
+    }
+    match outcome {
+        Ok(cell) => cell,
+        Err(error) => {
+            tracing::warn!(
+                stage = "io",
+                error_kind = ?error.kind(),
+                "terminal cell size probe failed"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(not(unix))]
 pub(crate) fn query_terminal_cell_size(_timeout: Duration) -> Option<(u16, u16)> {
+    tracing::debug!(
+        reason = "unsupported_platform",
+        "terminal cell size probe skipped"
+    );
     None
 }
 
 #[cfg(unix)]
-struct RawModeGuard;
+struct RawModeGuard {
+    active: bool,
+}
 
 #[cfg(unix)]
 impl RawModeGuard {
     fn enter() -> io::Result<Self> {
         ratatui::crossterm::terminal::enable_raw_mode()?;
-        Ok(Self)
+        Ok(Self { active: true })
+    }
+
+    fn restore(mut self) -> io::Result<()> {
+        self.active = false;
+        ratatui::crossterm::terminal::disable_raw_mode()
     }
 }
 
 #[cfg(unix)]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        let _ = ratatui::crossterm::terminal::disable_raw_mode();
+        if self.active {
+            let _ = ratatui::crossterm::terminal::disable_raw_mode();
+        }
     }
 }
 

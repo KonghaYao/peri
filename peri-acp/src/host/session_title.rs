@@ -156,12 +156,46 @@ pub(crate) struct TitleSlot {
     // Commit and notify in the same order as /rename. No gate is held during inference.
     publication: tokio::sync::Mutex<()>,
     stop: CancellationToken,
+    #[cfg(test)]
+    test_hooks: Mutex<Option<Arc<TitleTestHooks>>>,
+}
+
+#[cfg(test)]
+pub(super) struct TitleTestHooks {
+    pub(super) fallback_committed: tokio::sync::Notify,
+    pub(super) release_fallback: tokio::sync::Notify,
+    pub(super) generate_started: tokio::sync::Notify,
+    pub(super) generate_checked: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl Default for TitleTestHooks {
+    fn default() -> Self {
+        Self {
+            fallback_committed: tokio::sync::Notify::new(),
+            release_fallback: tokio::sync::Notify::new(),
+            generate_started: tokio::sync::Notify::new(),
+            generate_checked: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 impl TitleSlot {
     pub(super) fn cancel(&self) {
         self.stop.cancel();
         self.attempts.lock().finish(true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_test_hooks(&self) -> Arc<TitleTestHooks> {
+        let hooks = Arc::new(TitleTestHooks::default());
+        *self.test_hooks.lock() = Some(Arc::clone(&hooks));
+        hooks
+    }
+
+    #[cfg(test)]
+    fn test_hooks(&self) -> Option<Arc<TitleTestHooks>> {
+        self.test_hooks.lock().clone()
     }
 }
 
@@ -373,6 +407,11 @@ impl SessionTitle {
             .await
         {
             Ok(true) => {
+                #[cfg(test)]
+                if let Some(hooks) = self.slot.test_hooks() {
+                    hooks.fallback_committed.notify_one();
+                    hooks.release_fallback.notified().await;
+                }
                 self.slot.attempts.lock().fallback_written = Some(fallback.clone());
                 notify::send_session_info_update_with_title(
                     self.transport.as_ref(),
@@ -400,18 +439,33 @@ impl SessionTitle {
     }
 
     async fn generate(&self, seed: &str) -> GenerateOutcome {
-        let meta = match self.resources.load_session_meta(&self.session_id).await {
-            Ok(meta) => meta,
-            Err(_) => return GenerateOutcome::Failed(FailureClass::MetadataUnavailable),
-        };
-        if meta.hidden {
-            return GenerateOutcome::Skipped;
+        #[cfg(test)]
+        if let Some(hooks) = self.slot.test_hooks() {
+            hooks.generate_started.notify_one();
         }
-        if let Some(title) = meta.title.as_deref() {
-            let replaceable = self.slot.attempts.lock().fallback_written.as_deref() == Some(title);
-            if !replaceable {
+        {
+            // The decision must share publication with fallback/rename writes so a
+            // committed fallback is observed together with its fallback_written marker.
+            // The lock never spans the model request.
+            let _guard = self.slot.publication.lock().await;
+            let meta = match self.resources.load_session_meta(&self.session_id).await {
+                Ok(meta) => meta,
+                Err(_) => return GenerateOutcome::Failed(FailureClass::MetadataUnavailable),
+            };
+            if meta.hidden {
                 return GenerateOutcome::Skipped;
             }
+            if let Some(title) = meta.title.as_deref() {
+                let replaceable =
+                    self.slot.attempts.lock().fallback_written.as_deref() == Some(title);
+                if !replaceable {
+                    return GenerateOutcome::Skipped;
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(hooks) = self.slot.test_hooks() {
+            hooks.generate_checked.notify_one();
         }
         let mut provider = {
             let config = self.config.read();

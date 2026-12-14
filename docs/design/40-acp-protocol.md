@@ -20,7 +20,7 @@ ACP 让客户端提交意图、观察 Agent 和回答交互。Host 管理连接�
 | --- | --- |
 | `session/new` / `session/fork` | 成功返回新会话身份。可信宿主可选择允许根会话预留 UUIDv7；身份冲突显式失败。 |
 | `session/resume` | 按已保存的绑定装配已有身份。省略 `replayFrom` 只附着，`replayFrom: {"type":"start"}` 请求回放，首屏交付取决于历史能力。进入会话时才尝试必要的恢复。 |
-| `session/list` / `session/rename` | 列表查询持久会话，显式改名写入标题。自动标题优先异步生成；生成失败、超时、非正常结束响应、取消或首条输入不适合生成时，用首条用户消息的规范化截断文本写入确定性兜底标题，保证后续有消息的根会话不再无标题。自动标题只填空值，或在本会话仍等于自身写入的兜底值时升级；不覆盖手工改名（含取消与改名竞态），浏览历史不生成标题。 |
+| `session/list` / `session/rename` | 列表查询持久会话，显式改名写入标题。自动标题优先异步生成；仅当冻结策略启用 `SessionTitle`、会话非 hidden、宿主未 shutdown、元数据可读写且写入成功时，生成失败（含 parse 拒绝）、超时、非正常结束响应、取消或首条输入被 seed 拒绝会用首条用户消息的规范化截断文本（纯附件或无文本输入为 `新会话`）写入确定性兜底标题。`SessionTitle=false`、shutdown 中断、元数据读取或写入失败、worker spawn 失败等情况可保持空标题。自动标题只填空值，或在本会话仍等于自身写入的兜底值时按值升级；不覆盖手工改名（含取消与改名竞态），浏览历史不生成标题。 |
 | `session/close` / `session/delete` | 前者释放运行与连接绑定，后者删除会话树。清理未完成须显式重试 close。 |
 | `session/prompt` / `session/cancel` | stdio 的 prompt 在输入写入历史后确认，回合结果由 `state_update` 的 idle 和 stopReason 给出。整轮取消与单个请求撤回分开处理。 |
 | `_peri/turn` | 仅进程内的调用可等待执行结果。stdio 不暴露这个方法。 |

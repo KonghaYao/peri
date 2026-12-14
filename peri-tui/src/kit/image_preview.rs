@@ -13,8 +13,10 @@
 //! - Sixel 直接按像素绘制，目标像素必须由真实单元格尺寸换算。尺寸优先取
 //!   `TIOCGWINSZ` 像素字段（crossterm `window_size`）；该字段为 0 时使用 TUI
 //!   初始化阶段一次性 CSI 16t 查询的缓存值（`terminal_query`），查询发生在
-//!   进入 fullscreen/`EventStream` 之前，渲染路径不读写 stdin；Sixel 仍拿不到
-//!   真实尺寸时退回文本降级，宁可 false negative 也不让像素溢出预留区；
+//!   进入 fullscreen/`EventStream` 之前，渲染路径不读写 stdin；该 CSI 16t
+//!   缓存是启动快照，`EventStream` 持有 stdin 没有安全的运行时重探测点，
+//!   因此不重探测；`TIOCGWINSZ` 有像素字段的终端仍每次实时生效；Sixel 仍
+//!   拿不到真实尺寸时退回文本降级，宁可 false negative 也不让像素溢出预留区；
 //! - Kitty 拿不到真实尺寸时沿用 `Picker::halfblocks` 的 10×20 默认字体，与既有
 //!   降级语义一致；
 //! - `is_tmux` 无法外部注入（picker.rs `pub(crate)` 字段，S2 §1 边界 2）——
@@ -76,6 +78,10 @@ pub(crate) fn resolve_cell_pixel_size(
 }
 
 /// CSI 16t 探针结果缓存：启动阶段查询一次，渲染/请求路径只读。
+///
+/// 这是启动快照，不随终端缩放/字体变化重探测：`EventStream` 持有 stdin，
+/// 没有安全的运行时重探测点。`TIOCGWINSZ` 提供像素字段的终端仍经
+/// [`window_cell_pixel_size`] 实时生效。
 pub(crate) struct CellPixelCache(OnceLock<Option<(u16, u16)>>);
 
 impl CellPixelCache {
