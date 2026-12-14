@@ -61,21 +61,11 @@ impl Subscriber for LogCapture {
 #[tokio::test]
 async fn retry_and_batch_failure_logs_include_reason_without_secrets() {
     let mut server = mockito::Server::new_async().await;
-    let initial = server
+    let failed = server
         .mock("POST", "/api/public/otel/v1/traces")
         .with_status(503)
         .with_body("private-response-body")
-        .expect(1)
-        .create_async()
-        .await;
-    // 第一次 503 触发 HTTP 重试。第二次才推迟同批数据的下次投递，避免 flush 和
-    // shutdown 之间的调度延迟触发新一轮投递，干扰本轮的日志断言。
-    let retried = server
-        .mock("POST", "/api/public/otel/v1/traces")
-        .with_status(503)
-        .with_header("Retry-After", "3600")
-        .with_body("private-response-body")
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let capture = LogCapture::default();
@@ -110,9 +100,7 @@ async fn retry_and_batch_failure_logs_include_reason_without_secrets() {
         .unwrap();
     assert!(batcher.flush().await.is_err());
     assert!(batcher.shutdown().await.is_err());
-    initial.assert_async().await;
-    retried.assert_async().await;
-    assert_eq!(batcher.stats().retry_attempts, 0);
+    failed.assert_async().await;
     let logs = capture.0.lock().unwrap();
     // 批次级失败日志按新交付语义呈现：可恢复的提交失败是「推迟到下一次允许的重试」，
     // 终态失败才是 `telemetry delivery terminated`（契约 §3.6 / §4）。

@@ -1,5 +1,5 @@
-export type ToolStatus = "pending" | "in_progress" | "completed" | "failed" | "cancelled";
-export type ToolChange = { path: string; added: number; removed: number; oldLines?: number; newLines?: number };
+type ToolStatus = "pending" | "in_progress" | "completed" | "failed" | "cancelled";
+type ToolChange = { path: string; added: number; removed: number; oldLines?: number; newLines?: number };
 export type ToolTodo = { content: string; status: string; activeForm?: string };
 export type ToolEntry = {
   id: string;
@@ -68,7 +68,7 @@ export type Draft = {
   model?: string;
   unconfirmed?: { turnId: string; digest: string };
 };
-export type SessionLink = { project: string; archived?: boolean; position?: number };
+type SessionLink = { project: string; archived?: boolean; position?: number };
 export type SessionInfo = { sessionId: string; title: string; updatedAt?: string };
 export type ThreadState = {
   older?: string;

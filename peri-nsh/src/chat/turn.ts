@@ -23,7 +23,7 @@ import { attached, attachedSources, queued, draft, draftKey, edit, sourceGroup }
 import { liveStartedAt, liveThought, livePlan, liveUsage, liveTools, status, streaming } from "../state/live";
 import { mergeHistory, updateHistory, thread } from "../state/sessions";
 
-export type Permission = {
+type Permission = {
   type: "permission";
   title: string;
   input?: unknown;
@@ -66,7 +66,7 @@ type Turn = {
   stopError?: string;
   timeout?: number;
 };
-export const preparingKey = signal("");
+const preparingKey = signal("");
 export const preparing = computed(() => preparingKey() === draftKey());
 let preparation: AbortController | undefined;
 const creations = new WeakMap<Draft, string>();

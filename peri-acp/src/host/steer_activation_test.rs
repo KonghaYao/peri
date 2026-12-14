@@ -272,8 +272,6 @@ async fn steer_managed_turn_schedules_continuation_without_second_dispatch() {
         observed.lock().unwrap().iter().any(|steering| *steering),
         "收尾必须发出 mq_steering continuation"
     );
-    // MQ 出队和历史落库先于邮箱的 mark_delivered。等续跑结束后再读取交付结果。
-    wait_for_done_reason(&harness, "end_turn").await;
     let snapshot = mailbox.snapshot().await;
     assert!(
         snapshot
@@ -289,6 +287,8 @@ async fn steer_managed_turn_schedules_continuation_without_second_dispatch() {
             .any(|item| item.input_id == INPUT_ID && item.state == UserInputState::Delivered),
         "steer 输入必须交付"
     );
+    // 第二个 done 由独立 event pump 发送，可能晚于历史落库；纳入等待后再断言完整序列。
+    wait_for_done_reason(&harness, "end_turn").await;
     assert_eq!(
         done_reasons(&harness),
         ["cancelled", "end_turn"],

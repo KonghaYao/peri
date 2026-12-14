@@ -123,9 +123,6 @@ export function Chip(p: { label: string; icon?: Glyph; click: () => void; select
     />
   );
 }
-export function Hint(p: { children: JSX.Element }) {
-  return <Text style={{ fontSize: 13, lineHeight: 22, color: gray }}>{p.children}</Text>;
-}
 export function Empty(p: { icon: Glyph; title: string; detail: string; label?: string; click?: () => void }) {
   return (
     <View class="gap-3 items-center justify-center p-6" style={{ minHeight: 180 }}>
