@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `PERI_IMAGE` | 图片协议覆盖：`kitty` 强制 Kitty，`sixel` 强制 Sixel，`iterm2` 记录 iTerm2 能力（当前渲染仍禁用），`off` 或未知非空值禁用；空值走自动探测。大小写不敏感。 | `peri-tui/src/kit/terminal_caps.rs` |
 | `NO_COLOR` | 存在即关闭颜色，即使为空；同时禁用 italic。 | 同上 |
-| `TERM` | `dumb` 时关闭颜色并降级 ASCII 字符；含 `sixel`、`mlterm` 或 `foot` 时标记 Sixel 能力（实际像素渲染还需终端报告单元格像素尺寸，否则文本降级）；其他值按常规能力探测。 | 同上 |
+| `TERM` | `dumb` 时关闭颜色并降级 ASCII 字符；含 `sixel`、`mlterm` 或 `foot` 时标记 Sixel 能力（实际像素渲染还需取得真实单元格像素尺寸：`TIOCGWINSZ` 像素字段为 0 时在 TUI 初始化阶段做一次 CSI 16t 查询，仍取不到则文本降级）；其他值按常规能力探测。 | 同上 |
 | `COLORTERM` | `truecolor` 或 `24bit` 宣告 24 位颜色；有其他值时关闭 truecolor 判定，未设置时参考终端品牌。 | 同上 |
 | `TERM_PROGRAM` | 辅助判断 truecolor、italic 和图片协议；Kitty/Ghostty/WezTerm/Warp 自动选 Kitty，Windows Terminal（含 `Windows_Terminal` 写法）标记 Sixel 能力，iTerm.app 记录 iTerm2。 | 同上 |
 | `WT_SESSION` | Windows Terminal 会话标识；存在时标记 Sixel 能力。该变量不能区分 1.21/1.22，且 Windows 侧无法取得单元格像素尺寸，因此实际仍走文本降级。 | 同上 |

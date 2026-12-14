@@ -124,7 +124,16 @@ pub async fn run_kit_fullscreen(
 
     // 1a. 终端能力探测（一次）：NO_COLOR / TERM=dumb / COLORTERM / TERM_PROGRAM。
     //     写入 TERMINAL_CAPS atom，渲染层据此做 NO_COLOR 剥离与符号降级（§4.1/§12）。
-    atoms::TERMINAL_CAPS.set(crate::kit::terminal_caps::detect_caps());
+    let caps = crate::kit::terminal_caps::detect_caps();
+    atoms::TERMINAL_CAPS.set(caps);
+    // 1a1. 单元格像素 CSI 16t 探测（一次）：只在此处、任何 fullscreen 建立
+    //      raw mode / crossterm EventStream 之前执行；查询自身临时进入并恢复
+    //      raw mode，放到 blocking 线程避免阻塞 async runtime。
+    let graphics = caps.graphics;
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::kit::image_preview::probe_cell_pixel_size_at_startup(graphics);
+    })
+    .await;
     // 1a2. reduced motion（一次）：只关装饰性扫光，spinner 节拍照旧。
     atoms::REDUCED_MOTION.set(crate::kit::terminal_caps::detect_reduced_motion());
 

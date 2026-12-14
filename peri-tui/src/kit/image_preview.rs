@@ -10,9 +10,13 @@
 //! 集成边界（S2 §1）：
 //! - 不走 `Picker::from_query_stdio` 的 stdin 探测（与决策文档 §3.4「query 必须
 //!   在 fullscreen 前」的时序约束解耦），协议由 `caps.graphics` 品牌映射决定；
-//! - Sixel 直接按像素绘制，目标像素必须由真实单元格尺寸换算。本模块用
-//!   `TIOCGWINSZ` 的像素字段（crossterm `window_size`）取尺寸；取不到时退回
-//!   文本降级，宁可 false negative 也不让像素溢出预留区；
+//! - Sixel 直接按像素绘制，目标像素必须由真实单元格尺寸换算。尺寸优先取
+//!   `TIOCGWINSZ` 像素字段（crossterm `window_size`）；该字段为 0 时使用 TUI
+//!   初始化阶段一次性 CSI 16t 查询的缓存值（`terminal_query`），查询发生在
+//!   进入 fullscreen/`EventStream` 之前，渲染路径不读写 stdin；Sixel 仍拿不到
+//!   真实尺寸时退回文本降级，宁可 false negative 也不让像素溢出预留区；
+//! - Kitty 拿不到真实尺寸时沿用 `Picker::halfblocks` 的 10×20 默认字体，与既有
+//!   降级语义一致；
 //! - `is_tmux` 无法外部注入（picker.rs `pub(crate)` 字段，S2 §1 边界 2）——
 //!   tmux 内降级/乱码风险接受，T1 矩阵（TMUX 存在 → None）与 `PERI_IMAGE=off`
 //!   逃生位已覆盖；
@@ -43,11 +47,16 @@ use ratatui_image::{Resize, ResizeEncodeRender};
 
 use super::terminal_caps::{GraphicsProtocol, TerminalCaps};
 
-/// 终端单元格像素尺寸；终端不报告（非 TTY / 平台未实现）时返回 `None`。
+/// 终端单元格像素尺寸（宽, 高）；终端不报告（非 TTY / 平台未实现）时返回 `None`。
 ///
-/// Sixel 按像素直接落屏，只有拿到真实单元格尺寸才能把编码像素限制在预留
-/// 单元格内；取不到时 [`supported`] 保持文本降级。
+/// 优先 `TIOCGWINSZ` 像素字段；字段为 0 时回落到 TUI 初始化阶段 CSI 16t
+/// 查询的缓存值（[`probe_cell_pixel_size_at_startup`]）。本函数只读缓存，不在
+/// 渲染/请求路径读写 stdin；两者都取不到时 [`supported`] 对 Sixel 保持文本降级。
 pub(crate) fn cell_pixel_size() -> Option<(u16, u16)> {
+    resolve_cell_pixel_size(window_cell_pixel_size(), CELL_PIXEL_PROBE.cached())
+}
+
+fn window_cell_pixel_size() -> Option<(u16, u16)> {
     let size = terminal::window_size().ok()?;
     if size.columns == 0 || size.rows == 0 || size.width == 0 || size.height == 0 {
         return None;
@@ -56,17 +65,74 @@ pub(crate) fn cell_pixel_size() -> Option<(u16, u16)> {
     is_valid_cell_size(cell).then_some(cell)
 }
 
+/// 单元格像素来源优先级：`TIOCGWINSZ` 有效值优先，否则使用 CSI 16t 探针缓存。
+pub(crate) fn resolve_cell_pixel_size(
+    window_px: Option<(u16, u16)>,
+    probed_px: Option<(u16, u16)>,
+) -> Option<(u16, u16)> {
+    window_px
+        .filter(|cell| is_valid_cell_size(*cell))
+        .or_else(|| probed_px.filter(|cell| is_valid_cell_size(*cell)))
+}
+
+/// CSI 16t 探针结果缓存：启动阶段查询一次，渲染/请求路径只读。
+pub(crate) struct CellPixelCache(OnceLock<Option<(u16, u16)>>);
+
+impl CellPixelCache {
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(crate) fn get_or_probe(
+        &self,
+        probe: impl FnOnce() -> Option<(u16, u16)>,
+    ) -> Option<(u16, u16)> {
+        *self
+            .0
+            .get_or_init(|| probe().filter(|cell| is_valid_cell_size(*cell)))
+    }
+
+    pub(crate) fn cached(&self) -> Option<(u16, u16)> {
+        self.0
+            .get()
+            .copied()
+            .flatten()
+            .filter(|cell| is_valid_cell_size(*cell))
+    }
+}
+
+static CELL_PIXEL_PROBE: CellPixelCache = CellPixelCache::new();
+
+/// TUI 初始化阶段探测并缓存单元格像素（必须在首次 `fullscreen()` 之前调用）。
+///
+/// 仅当像素协议可能启用（Kitty/Sixel）且 `TIOCGWINSZ` 拿不到像素字段时发一次
+/// CSI 16t 查询；无 TTY、无应答或非法回复缓存为 `None`，后续保持 10×20 降级。
+pub(crate) fn probe_cell_pixel_size_at_startup(graphics: GraphicsProtocol) {
+    if !matches!(graphics, GraphicsProtocol::Kitty | GraphicsProtocol::Sixel) {
+        return;
+    }
+    if window_cell_pixel_size().is_some() {
+        return;
+    }
+    let _ = CELL_PIXEL_PROBE.get_or_probe(|| {
+        crate::kit::terminal_query::query_terminal_cell_size(
+            crate::kit::terminal_query::CELL_SIZE_QUERY_TIMEOUT,
+        )
+    });
+}
+
 fn is_valid_cell_size((width, height): (u16, u16)) -> bool {
     width > 0 && height > 0
 }
 
 /// 从 [`TerminalCaps`] 品牌映射构造 `Picker`。
 ///
-/// 不走 `from_query_stdio`（不读写 stdin）。拿到真实单元格像素时（`TIOCGWINSZ`
-/// 的像素字段）**Kitty 与 Sixel 都用它**构造字体尺寸：编码像素网格必须与终端
-/// 实际单元格一致，否则图片会被拉伸（宽高比失真）——这是 Ghostty 下「看起来
-/// 不铺满/比例不对」的根因之一。取不到时退回 halfblocks 默认 10×20（仅影响
-/// 清晰度；布局由单元格数决定）。
+/// 不走 `from_query_stdio`（不在 picker 构造路径读写 stdin；启动阶段的一次
+/// CSI 16t 查询由 [`probe_cell_pixel_size_at_startup`] 缓存）。拿到真实单元格
+/// 像素时（`TIOCGWINSZ` 像素字段或启动探针）**Kitty 与 Sixel 都用它**构造字体
+/// 尺寸：编码像素网格必须与终端实际单元格一致，否则图片会被拉伸或按错误像素
+/// 尺寸落屏——这是 Herdr/Ghostty 下「看起来不铺满/宽度偏小」的根因之一。
+/// 取不到时退回 halfblocks 默认 10×20（仅影响清晰度；布局由单元格数决定）。
 /// 注意：`Picker` 构造时按环境探测 tmux（TERM 以 `tmux` 开头或
 /// `TERM_PROGRAM == "tmux"` 时 spawn `tmux set -p allow-passthrough on`）；
 /// T1 探测矩阵保证自动探测下 `graphics` 非 None 时 TMUX 环境变量不存在，仅
@@ -95,7 +161,8 @@ pub(crate) fn picker_for_with_cell_size(
 }
 
 /// ratatui-image 9.0 起把固定 font size 的构造标为 deprecated（推荐 stdin
-/// 查询）；本模块按 S2 边界不读 stdin，改用 ioctl 实测尺寸。
+/// 查询）；本模块按 S2 边界不在 picker 构造路径读 stdin，尺寸来自 `TIOCGWINSZ`
+/// 或 TUI 初始化阶段缓存的 CSI 16t 探针结果。
 #[allow(deprecated)]
 fn picker_with_cell_size((width, height): (u16, u16)) -> Picker {
     Picker::from_fontsize(FontSize::new(width, height))
@@ -326,7 +393,8 @@ impl InlineImageEncoder {
     }
 
     /// 编码器使用的单元格像素（真实探测值，或 halfblocks 默认 10×20）。
-    /// 几何计算在拿不到 `TIOCGWINSZ` 像素字段时用它保持一致性。
+    /// 几何计算在拿不到真实单元格像素（`TIOCGWINSZ` 像素字段与 CSI 16t 探针
+    /// 均无可用值）时用它保持一致性。
     #[must_use]
     pub fn font_size(&self) -> (u16, u16) {
         let font = self.picker.font_size();
@@ -360,8 +428,8 @@ impl InlineImageEncoder {
 /// （编码像素与预留区一致，防止溢出）；ITerm2 / None 恒 false
 /// （决策文档 §8.2「可恢复降级」，宁可 false negative）。
 ///
-/// 二次判定 `picker_for` 的协议类型（目前恒真：本模块强制设置、不触碰 stdin
-/// 探测；保留判定点以覆盖未来版本内置黑名单降级的可能）。
+/// 二次判定 `picker_for` 的协议类型（目前恒真：本模块强制设置协议类型；
+/// 保留判定点以覆盖未来版本内置黑名单降级的可能）。
 pub fn supported(caps: &TerminalCaps) -> bool {
     supported_with_cell_size(caps, cell_pixel_size())
 }
