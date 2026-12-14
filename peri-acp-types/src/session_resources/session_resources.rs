@@ -790,8 +790,7 @@ pub trait SessionResources: Send + Sync {
     /// 默认实现退回 [`Self::set_work_state`]（无条件写 `idle`）：没有事务能力的
     /// 后端只能保证「没有新工作时写 idle」，不能凭空判定待处理消息。
     async fn settle_work_state_after_turn(&self, id: &ThreadId) -> SessionResourceResult<bool> {
-        self.set_work_state(id, WorkState::Idle).await?;
-        Ok(true)
+        super::defaults::settle_work_state_after_turn(self, id).await
     }
 
     /// 写入最近一次有效上下文占用快照（`threads.context_usage_tokens`）。
@@ -863,12 +862,7 @@ pub trait SessionResources: Send + Sync {
         thread_id: &ThreadId,
         filter: MqFilter,
     ) -> SessionResourceResult<Vec<MqHeader>> {
-        Ok(self
-            .mq_query(thread_id, filter)
-            .await?
-            .into_iter()
-            .map(|entry| entry.header())
-            .collect())
+        super::defaults::mq_headers(self, thread_id, filter).await
     }
 
     /// 本 thread 的 MQ 行数。默认退回完整查询。
@@ -878,10 +872,7 @@ pub trait SessionResources: Send + Sync {
 
     /// 本 thread 是否至少有一条 MQ 行。默认退回完整查询。
     async fn mq_exists(&self, thread_id: &ThreadId) -> SessionResourceResult<bool> {
-        Ok(!self
-            .mq_query(thread_id, MqFilter::default())
-            .await?
-            .is_empty())
+        super::defaults::mq_exists(self, thread_id).await
     }
 
     /// 本 thread 的最大 `(enqueued_at, id)`。默认退回完整查询。
@@ -889,11 +880,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         thread_id: &ThreadId,
     ) -> SessionResourceResult<Option<MqWatermark>> {
-        Ok(self
-            .mq_query(thread_id, MqFilter::default())
-            .await?
-            .last()
-            .map(MqEntry::watermark))
+        super::defaults::mq_watermark(self, thread_id).await
     }
 
     /// 取消一条仍在 MQ 的用户输入，并返回整行原稿。

@@ -3,6 +3,7 @@
 use peri_acp_types::session_resources::history::TranscriptRestoreState;
 use std::fmt::{self, Debug, Formatter};
 
+use super::draft_initialization::DraftInitialization;
 use super::oauth_credentials;
 
 pub(super) use std::collections::HashMap;
@@ -59,35 +60,6 @@ pub(super) const SETTLE_WAIT: Duration = Duration::from_secs(10);
 pub(in crate::sessions) enum SessionDataHome {
     LocalLibrary,
     RemoteStore,
-}
-
-pub(super) struct DraftInitialization {
-    pub(super) id: ThreadId,
-    pub(super) gate: MutationGate,
-}
-
-#[async_trait]
-impl SessionInitialization for DraftInitialization {
-    fn thread_id(&self) -> &ThreadId {
-        &self.id
-    }
-
-    async fn commit_frozen(&self, frozen: &FrozenSnapshotBytes) -> SessionResourceResult<()> {
-        self.gate
-            .with_exclusive(&self.id, || {
-                self.gate.data().commit_frozen(&self.id, frozen)
-            })
-            .await
-    }
-
-    async fn abandon(self: Arc<Self>) -> SessionResourceResult<()> {
-        self.gate.ensure_session_write()?;
-        self.gate
-            .with_registration(&self.id, || {
-                self.gate.data().revoke_unpublished_draft(&self.id)
-            })
-            .await
-    }
 }
 
 /// 会话资源门面（生产实现）。

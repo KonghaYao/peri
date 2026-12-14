@@ -55,17 +55,7 @@ impl SessionDataPort for SqliteSessionData {
         &self,
         id: &ThreadId,
     ) -> SessionResourceResult<Option<peri_acp_types::workspace::WorkspaceId>> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT workspace_id FROM threads WHERE id = ?1")
-                .bind(id)
-                .fetch_optional(&self.database.pool)
-                .await
-                .map_err(|error| super::super::failure::read_failure(error.into()))?;
-        row.map(|(id,)| {
-            id.parse()
-                .map_err(|_| super::super::failure::corrupt("stored workspace id is invalid"))
-        })
-        .transpose()
+        self.catalog_workspace_id(id).await
     }
     async fn list_machines(
         &self,

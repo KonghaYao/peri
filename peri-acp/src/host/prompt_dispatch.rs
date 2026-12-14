@@ -14,6 +14,9 @@ use super::PromptLocks;
 use super::SharedSessions;
 use crate::transport::types::AcpError;
 
+mod title_ingress;
+use title_ingress::observe_suspended_title;
+
 #[derive(Clone, Copy)]
 pub(crate) enum PromptOrigin {
     User,
@@ -167,29 +170,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                     format!("prompt injection into suspended turn failed: {error}"),
                 ));
             }
-            // 挂起注入不经过 prompt_turn，也不在输入邮箱记录里，交付事件不会补发；
-            // 必须在此显式进入同一命名入口，否则该输入永远不触发标题。
-            let naming = {
-                let mut states = sessions.lock().await;
-                states.get_mut(&prompt_session_id).map(|state| {
-                    let slot = Arc::clone(&state.title.get_or_insert_with(Default::default).slot);
-                    let enabled = state
-                        .frozen
-                        .as_ref()
-                        .map(|frozen| frozen.meta_harness().session_title_enabled)
-                        .unwrap_or(true);
-                    super::session_title::SessionTitle::new(
-                        slot,
-                        &prompt_session_id,
-                        cfg,
-                        transport,
-                        enabled,
-                    )
-                })
-            };
-            if let Some(naming) = naming {
-                naming.observe(&content);
-            }
+            observe_suspended_title(sessions, cfg, transport, &prompt_session_id, &content).await;
             tracing::info!(
                 session_id = %prompt_session_id,
                 "prompt injected while turn suspended (await_wake); loop will wake and consume"

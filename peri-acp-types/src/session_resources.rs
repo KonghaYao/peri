@@ -43,6 +43,8 @@ pub use error::{
 mod session_resources;
 pub use self::session_resources::SessionResources;
 
+mod defaults;
+
 mod child_resume_claim;
 pub use child_resume_claim::ChildResumeClaim;
 
