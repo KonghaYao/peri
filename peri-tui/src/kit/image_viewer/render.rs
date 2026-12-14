@@ -44,8 +44,8 @@ pub(crate) fn draw(
     let text_primary = theme.semantic.text.primary;
     let text_secondary = theme.semantic.text.secondary;
     let action_style = button_style(
-        ButtonChrome::Bracketed { padded: false },
-        ButtonTone::Secondary,
+        ButtonChrome::Filled,
+        ButtonTone::Primary,
         ButtonState::Normal,
         &theme,
     );

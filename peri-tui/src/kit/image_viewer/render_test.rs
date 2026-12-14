@@ -6,7 +6,7 @@ use image::{DynamicImage, RgbaImage};
 use peri_theme::atoms::THEME_ATOM;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 
 use crate::kit::image_preview::InlineImageEncoder;
 use crate::kit::terminal_caps::{GraphicsProtocol, TerminalCaps};
@@ -81,12 +81,36 @@ fn draws_frame_title_toolbar_and_percent() {
         "标题应包含查看器与文件名: {title_row:?}"
     );
     let toolbar_row = buffer_text(&buf, 21);
-    for expected in ["[−]", "100%", "[+]", "[Fit]", "[×]"] {
+    let mut search_from = 0;
+    for expected in [" − ", "100%", " + ", " Fit ", " × "] {
+        let Some(offset) = toolbar_row[search_from..].find(expected) else {
+            panic!("工具栏缺少或乱序 {expected:?}: {toolbar_row:?}");
+        };
+        search_from += offset + expected.len();
+    }
+
+    let layout = super::super::layout::layout(viewer.term_rect(), &viewer.chrome()).expect("布局");
+    let toolbar = layout.toolbar;
+    let theme = THEME_ATOM.state().read().clone();
+    for rect in [
+        toolbar.zoom_out,
+        toolbar.zoom_in,
+        toolbar.fit,
+        toolbar.close,
+    ] {
+        let style = buf.cell((rect.x, rect.y)).expect("动作按钮单元格").style();
+        assert_eq!(style.fg, Some(theme.semantic.accent), "动作按钮使用强调色");
         assert!(
-            toolbar_row.contains(expected),
-            "工具栏缺少 {expected:?}: {toolbar_row:?}"
+            style.add_modifier.contains(Modifier::REVERSED),
+            "动作按钮使用反色填充"
         );
     }
+    let percent_style = buf
+        .cell((toolbar.percent.x, toolbar.percent.y))
+        .expect("比例标签单元格")
+        .style();
+    assert_eq!(percent_style.fg, Some(theme.semantic.text.primary));
+    assert!(!percent_style.add_modifier.contains(Modifier::REVERSED));
 }
 
 #[serial]
