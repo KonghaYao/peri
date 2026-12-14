@@ -15,6 +15,7 @@
 | --- | --- |
 | 跨模块边界、事件、Prompt、工具、中间件、能力关闭、安全 | [architecture-contracts.md](architecture-contracts.md) |
 | Rust 实现 | [rust.md](rust.md) |
+| `peri-nsh` 前端视觉、Chat、导航与交互验收 | [nsh.md](nsh.md) 与 [工作台说明](../../peri-nsh/README.md) |
 | `peri-tui` 界面与交互 | [tui.md](tui.md) 与 [TUI 代码索引](../code-index/peri-tui.md) |
 | Git 分支创建、upstream、历史整理与 push 安全 | [git.md](git.md) |
 | 测试（根 workspace、submodule、独立/side project 的范围与命令） | [testing.md](testing.md) |

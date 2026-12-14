@@ -161,6 +161,9 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-MODEL-006 | 源码存在 | [契约](../design/06-model-adapters.md) | [源码](../../peri-model/src/runtime)；缺口：模型重试的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-MODEL-007 | 源码存在 | [契约](../design/06-model-adapters.md) | [源码](../../peri-model/src/anthropic/request.rs)；缺口：推理预算的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-MODEL-008 | 源码存在 | [契约](../design/06-model-adapters.md) | [源码](../../peri-model/src/protocol)；缺口：Token 用量的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-NSH-001 | 本机启动器已实现 | [契约](../../peri-nsh/bridge/README.md) | [生命周期测试](../../peri-nsh/tests/node/mini.test.mjs)、[实测边界](nsh-mini.md) | Web 启停已验，原生平台待验 |
+| F-NSH-002 | 图形会话主链已实现 | [契约](../../peri-nsh/README.md) | [端到端场景](../../peri-nsh/tests/e2e/dogfood.py)、[实测边界](nsh-mini.md) | 本机确定性模型，在线模型未验 |
+| F-NSH-003 | 导航树已实现 | [契约](../standards/nsh.md) | [拖放路径](../../peri-nsh/tests/e2e/drag.py)、[侧栏交互](../../peri-nsh/tests/ui/sidebar.test.tsx) | Chromium 已验 |
 | F-TUI-001 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：输入提交的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-002 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：流式消息的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-003 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：工具活动的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |

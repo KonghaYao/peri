@@ -36,6 +36,29 @@ fn oversized_payload_keeps_identity_and_original_size() {
 }
 
 #[test]
+fn truncated_opener_requires_a_reserved_root_input_identity_and_marker() {
+    let mut row = item(1);
+    row.item_id = "itim_input_x".into();
+    row.payload = json!({"_truncated":true, "originalBytes":MAX_PAYLOAD_BYTES+1});
+    assert_eq!(row.message_role(), None);
+    row.truncated = true;
+    assert_eq!(row.message_role(), Some("user"));
+    row.source.agent_id = "child:test".into();
+    assert_eq!(row.message_role(), None);
+    row.source = ItemSource::root();
+    row.kind = ItemKind::Thought;
+    assert_eq!(row.message_role(), None);
+    row.kind = ItemKind::Message;
+    row.item_id = "itim_input_".into();
+    assert_eq!(row.message_role(), None);
+    row.item_id = "itim_answer".into();
+    assert_eq!(row.message_role(), None);
+    row.item_id = "itim_input_x".into();
+    row.payload = json!({"_truncated":"true"});
+    assert_eq!(row.message_role(), None);
+}
+
+#[test]
 fn item_serializes_with_camel_case_fields() {
     let value = serde_json::to_value(item(7)).expect("item");
     assert_eq!(value["id"], json!("itim_test"));

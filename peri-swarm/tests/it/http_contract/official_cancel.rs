@@ -70,6 +70,54 @@ async fn start_turn(router: &Router, index: u8) -> String {
 }
 
 #[tokio::test]
+async fn targeted_stop_validates_the_id_and_binds_the_receipt() {
+    let harness = manual_harness();
+    let (status, _) = create_session(&harness, json!({"logicalId": "agent-cancel"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let router = &harness.router;
+    let first = start_turn(router, 1).await;
+    let stop = async |target: Value, key: &'static str| {
+        send(
+            router,
+            Method::POST,
+            EVENTS,
+            Some(json!({"events": [{"type":"agent.session.input.cancel", "turn_id":target}]})),
+            Some(TOKEN),
+            &[("idempotency-key", key)],
+        )
+        .await
+    };
+    for invalid in [Value::Null, json!(""), json!(false), json!("turn_1\n")] {
+        let (status, _, body) = stop(invalid, CANCEL_ID).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["details"]["field"], "events[0].turn_id");
+    }
+    let (status, _, receipt) = stop(json!(first), CANCEL_ID).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["disposition"], "inserted");
+    assert_eq!(get(router, "").await["status"], "idle");
+
+    let second = start_turn(router, 2).await;
+    let (status, _, body) = stop(json!(first), "late").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "session_conflict");
+    let (status, _, replay) = stop(json!(first), CANCEL_ID).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["disposition"], "existing");
+    let (status, _, body) = stop(json!(second), CANCEL_ID).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "input_conflict");
+    // Dropping the target is also a change of payload, never a fallback.
+    let (status, body) = submit_cancel(router, CANCEL_ID).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "input_conflict");
+    assert_eq!(
+        get(router, &format!("/turns/{second}")).await["status"],
+        "in_progress"
+    );
+}
+
+#[tokio::test]
 async fn cancel_closes_the_active_turn_without_creating_an_item_and_retry_spares_the_next_turn() {
     let harness = manual_harness();
     let (status, _) = create_session(&harness, json!({"logicalId": "agent-cancel"})).await;

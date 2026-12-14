@@ -87,6 +87,25 @@ impl ItemView {
         self.payload.get("recovered").and_then(Value::as_bool) == Some(true)
     }
 
+    /// 截断会移除 role，但网关为根输入保留的稳定 ID 仍能确定回合边界。
+    /// 只恢复归属，不把截断标记投影为用户正文。
+    pub(crate) fn message_role(&self) -> Option<&str> {
+        self.payload
+            .get("role")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                (self.truncated
+                    && self.kind == ItemKind::Message
+                    && self.source.is_root()
+                    && self.payload.get("_truncated").and_then(Value::as_bool) == Some(true)
+                    && self
+                        .item_id
+                        .strip_prefix(crate::domain::official::USER_ITEM_PREFIX)
+                        .is_some_and(|id| !id.is_empty()))
+                .then_some("user")
+            })
+    }
+
     /// Payload is truncated to a marker when it exceeds [`MAX_PAYLOAD_BYTES`];
     /// `itemId`/`seq`/`kind` stay intact (`design §2.6`).
     #[must_use]

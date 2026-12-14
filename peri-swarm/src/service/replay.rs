@@ -157,7 +157,7 @@ pub(crate) fn classify_row(
         .get("text")
         .and_then(|text| text.as_str())
         .unwrap_or_default();
-    match item.payload.get("role").and_then(|role| role.as_str()) {
+    match item.message_role() {
         Some("user") => {
             // A user item after the open turn produced its final assistant
             // frame starts the next turn: live accepts a new turn only while
@@ -514,6 +514,9 @@ impl OfficialReplay {
         text: &str,
         out: &mut Vec<StreamEvent>,
     ) {
+        if item.truncated {
+            return;
+        }
         out.push(StreamEvent::Official(OfficialEvent::turn_item_added(
             item.seq,
             &self.logical_id,
@@ -631,7 +634,7 @@ pub async fn replay_backlog(
         .filter(|item| {
             item.kind == crate::domain::ItemKind::Message
                 && item.source.is_root()
-                && item.payload["role"].as_str() == Some("user")
+                && item.message_role() == Some("user")
         })
         .map(|item| crate::domain::turn_id_for_item(&item.item_id))
         .collect();
@@ -771,7 +774,7 @@ fn first_turn_row_role(items: &[crate::domain::ItemView]) -> Option<&'static str
         {
             continue;
         }
-        match item.payload.get("role").and_then(|role| role.as_str()) {
+        match item.message_role() {
             Some("user") => return Some("user"),
             Some("assistant") if item.payload.get("complete") == Some(&json!(true)) => {
                 return Some("assistant");
@@ -833,7 +836,7 @@ pub(crate) async fn turn_at_cursor(
             {
                 continue;
             }
-            match view.payload.get("role").and_then(|role| role.as_str()) {
+            match view.message_role() {
                 Some("user") => {
                     if opener.is_some() && complete_since_opener {
                         return Ok(Some(previous_turn(opener, newest_complete)));

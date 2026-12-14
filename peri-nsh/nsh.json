@@ -1,0 +1,35 @@
+{
+  "name": "Peri",
+  "id": "dev.peri-code.workspace",
+  "version": "0.1.0",
+  "build": 1,
+  "capabilities": {
+    "network": {
+      "hosts": [
+        "127.0.0.1"
+      ]
+    },
+    "fs": {
+      "read": [
+        "${dataDir}/workspaces"
+      ],
+      "write": [
+        "${dataDir}/exports",
+        "${dataDir}/workspaces"
+      ]
+    },
+    "clipboard": true,
+    "picker": true,
+    "openUrl": {
+      "schemes": [
+        "https",
+        "http"
+      ]
+    },
+    "windows": {
+      "kinds": [
+        "normal"
+      ]
+    }
+  }
+}

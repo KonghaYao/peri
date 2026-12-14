@@ -430,6 +430,11 @@ curl -sS -X POST "$BASE/v1/agents/sessions/agent-demo-01/events" \
 已中断——以 `turn` 终态与后续 `turns.retrieve` 为准。
 
 控制命令由会话执行者的 `TurnGate` 裁决（`peri-swarm/src/actor/service/control.rs`）：
+Peri 扩展允许在取消事件内指定 `"turn_id": "turn_input_…"`，值取自会话的 turns 响应。
+网关在准入时核对当前运行或已排队的回合。若目标已结束或被替换，首次请求返回
+`409 session_conflict`，不写收据。重试沿用原键和目标，改换目标会触发 `409 input_conflict`。
+省略字段时保留上述会话级行为，显式传 `null` 或空字符串会返回 400。
+
 cancel 在准入时绑定当时运行 turn 的 `requestId`，同键重放的取消仍只指向该目标；目标已离开
 slot 时不会命中后来的 turn。没有运行 slot 但存在已受理未启动的 turn 时，取消会在同一准入内
 把它标为 `cancelled`，runner 的 `claim_turn` 看到终态后直接退出，模型调用为 0。宿主替换后

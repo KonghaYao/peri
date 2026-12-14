@@ -20,6 +20,86 @@ fn running(request_id: &str) -> TurnSlot {
     }
 }
 
+fn targeted(input_id: &str, turn_id: &str) -> InputSubmission {
+    let mut submission = cancel_submission(input_id);
+    submission.kind = InputKind::CancelTurn {
+        turn_id: turn_id.to_owned(),
+    };
+    submission
+}
+
+#[tokio::test]
+async fn targeted_stop_does_not_cancel_a_new_running_turn_or_record_a_receipt() {
+    let fixture = fixture(false).await;
+    fixture.log.begin_turn("prompt-2", "turn_2").await.unwrap();
+    fixture.runtime.gate.publish(running("prompt-2"));
+    let error = fixture
+        .service
+        .accept_input(&logical_id(), targeted(CANCEL_ID, "turn_1"))
+        .await
+        .expect_err("a stop for the previous turn must be rejected at admission");
+    assert_eq!(error.code(), ErrorCode::SessionConflict);
+    assert_no_host_request(&fixture.server);
+    assert!(fixture.runtime.gate.is_current("prompt-2"));
+    assert!(fixture
+        .store
+        .swarm_get_input(LOGICAL_ID, CANCEL_ID)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn targeted_stop_only_cancels_its_queued_turn_even_after_a_replay() {
+    let fixture = fixture(false).await;
+    let id = logical_id();
+    let first = crate::domain::turn_id_for_input("first");
+    let second = crate::domain::turn_id_for_input("second");
+    for input_id in ["first", "second"] {
+        let mut input = steer_submission(input_id, "queued");
+        input.mode = InputMode::Turn;
+        fixture.service.accept_input(&id, input).await.unwrap();
+        let result = fixture
+            .service
+            .accept_input(&id, targeted(CANCEL_ID, &first))
+            .await
+            .unwrap();
+        let expected = if input_id == "first" {
+            Disposition::Inserted
+        } else {
+            Disposition::Existing
+        };
+        assert_eq!(result.disposition, expected);
+    }
+    let late = fixture
+        .service
+        .accept_input(&id, targeted("late", &first))
+        .await
+        .unwrap_err();
+    assert_eq!(late.code(), ErrorCode::SessionConflict);
+    let retarget = fixture
+        .service
+        .accept_input(&id, targeted(CANCEL_ID, &second))
+        .await
+        .unwrap_err();
+    assert_eq!(retarget.code(), ErrorCode::InputConflict);
+    let first = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, &first)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, &second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status, TurnStatus::Cancelled);
+    assert_eq!(second.status, TurnStatus::Queued);
+    assert_no_host_request(&fixture.server);
+}
+
 #[tokio::test]
 async fn targeted_cancel_uses_v2_session_metadata() {
     let fixture = fixture(false).await;

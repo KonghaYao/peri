@@ -162,6 +162,43 @@ async fn mid_turn_pages_keep_steer_and_tool_calls_on_the_original_turn() {
 }
 
 #[tokio::test]
+async fn truncated_opener_keeps_the_answer_on_its_own_turn_across_pages() {
+    let store = MemorySwarmStore::new();
+    user(&store, 1, "itim_previous").await;
+    let opener = "itim_input_x";
+    let (marker, truncated) = ItemView::fit_payload(json!({
+        "role": "user",
+        "inputId": "x",
+        "text": "x".repeat(crate::domain::item::MAX_PAYLOAD_BYTES),
+    }));
+    assert!(truncated);
+    append(&store, 2, opener, ItemKind::Message, marker, truncated).await;
+    turn(&store, opener, TurnStatus::Completed).await;
+    append(
+        &store,
+        3,
+        "itim_answer",
+        ItemKind::Message,
+        json!({"role":"assistant","text":"final","complete":true}),
+        false,
+    )
+    .await;
+
+    for (order, after, limit) in [
+        (ItemOrder::Asc, Some(1), 2),
+        (ItemOrder::Asc, Some(2), 1),
+        (ItemOrder::Desc, None, 1),
+    ] {
+        let result = page(&store, order, after, limit).await;
+        let data = result["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "itim_answer");
+        assert_eq!(data[0]["turn_id"], "turn_input_x");
+        assert_eq!(data[0]["content"][0]["text"], "final");
+    }
+}
+
+#[tokio::test]
 async fn a_truly_truncated_completion_only_moves_the_boundary_through_its_persisted_turn() {
     let store = MemorySwarmStore::new();
     user(&store, 1, "itim_first").await;

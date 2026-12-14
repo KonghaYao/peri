@@ -345,10 +345,11 @@ fn resolve_official_envelope(
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| official_invalid("events[0].type", "event must declare a string `type`"))?;
-    if let Some(extra) = event
-        .keys()
-        .find(|key| !matches!(key.as_str(), "type" | "input"))
-    {
+    if let Some(extra) = event.keys().find(|key| match key.as_str() {
+        "type" | "input" => false,
+        "turn_id" => kind != OFFICIAL_CANCEL_EVENT,
+        _ => true,
+    }) {
         return Err(official_invalid(
             format!("events[0].{extra}"),
             "this event field is not supported",
@@ -361,7 +362,25 @@ fn resolve_official_envelope(
                 "the cancel event does not accept `input`",
             ));
         }
-        return official_submission(logical_id, headers, InputKind::Control, "cancel".to_owned());
+        let control = match event.get("turn_id") {
+            None => InputKind::Control,
+            Some(Value::String(id))
+                if id.starts_with("turn_")
+                    && (6..=128).contains(&id.len())
+                    && id.bytes().all(|byte| byte.is_ascii_graphic()) =>
+            {
+                InputKind::CancelTurn {
+                    turn_id: id.clone(),
+                }
+            }
+            Some(_) => {
+                return Err(official_invalid(
+                    "events[0].turn_id",
+                    "expected a non-empty turn id",
+                ));
+            }
+        };
+        return official_submission(logical_id, headers, control, "cancel".to_owned());
     }
     if kind != OFFICIAL_INPUT_EVENT {
         return Err(official_invalid(

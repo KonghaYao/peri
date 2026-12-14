@@ -122,7 +122,7 @@ impl<'a> ItemGroup<'a> {
                         && text_field(&row.payload, "role") == Some("assistant")))
                 && row.payload["complete"].as_bool() == Some(true)
         });
-        let (selected, class) = match (last.kind, text_field(&last.payload, "role"), complete) {
+        let (selected, class) = match (last.kind, last.message_role(), complete) {
             (ItemKind::Message, Some("user"), _) if last.source.is_root() => {
                 (last, GroupClass::User)
             }

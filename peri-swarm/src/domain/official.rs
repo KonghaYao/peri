@@ -39,10 +39,12 @@ pub fn turn_id_for_item(item_id: &str) -> String {
     format!("turn_{}", item_id.strip_prefix("itim_").unwrap_or(item_id))
 }
 
+pub(crate) const USER_ITEM_PREFIX: &str = "itim_input_";
+
 /// Stable user-item id of one accepted input (`itim_input_<inputId>`).
 #[must_use]
 pub fn user_item_id_for_input(input_id: &str) -> String {
-    format!("itim_input_{input_id}")
+    format!("{USER_ITEM_PREFIX}{input_id}")
 }
 
 /// Stable turn id of one accepted `POST /events` input (`turn_input_<inputId>`).
