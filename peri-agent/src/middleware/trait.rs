@@ -306,6 +306,10 @@ pub trait Middleware: Send + Sync {
         Ok(())
     }
 
+    /// Called only after a successful, applied Full Compact, before the next Reason.
+    /// This is not the general `after_compact` observation (which also sees no-ops).
+    async fn after_applied_full_compact(&self, _cancel: &tokio_util::sync::CancellationToken) {}
+
     // ── 权限审批（观测层）──
 
     /// 权限审批请求时触发（观测层，只读）。

@@ -340,6 +340,9 @@ pub(crate) fn restored_child_context(
         .into_iter()
         .map(ChainSlot::name)
         .chain(peri_middlewares::subagent::CHILD_ABSENT_BUILTIN_INSTANCES)
+        .chain(std::iter::once(
+            peri_agent::session::factory::RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED,
+        ))
         .map(str::to_owned),
     );
     super::executor::FrozenSessionData::from_frozen_parts(

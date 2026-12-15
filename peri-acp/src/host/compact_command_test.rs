@@ -409,3 +409,199 @@ async fn test_manual_compact_publishes_history_window_checkpoint() {
         "compact must publish a committed tail"
     );
 }
+
+#[derive(Default)]
+struct InstructionPoolFixture {
+    input: Mutex<Option<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>>,
+    seen: Mutex<
+        Option<(
+            String,
+            Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>,
+        )>,
+    >,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl peri_acp_types::ports::McpPoolPort for InstructionPoolFixture {
+    async fn refresh_project_instructions(
+        &self,
+        session_id: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        assert!(!cancel.is_cancelled());
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let snapshot = self
+            .input
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("fixture read error")?;
+        *self.seen.lock().unwrap() = Some((session_id.to_owned(), Arc::new(snapshot)));
+        Ok(())
+    }
+
+    fn refreshed_project_instructions(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(owner, _)| owner == session_id)
+            .map(|(_, snapshot)| snapshot.clone())
+    }
+
+    async fn shutdown(&self) -> peri_acp_types::ports::McpPoolShutdownReport {
+        peri_acp_types::ports::McpPoolShutdownReport::Complete {
+            settled_services: 0,
+            failed_services: 0,
+        }
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn full_compact_replaces_what_the_first_reason_actually_reads() {
+    use crate::host::executor_flow_tests::CapturePromptModel;
+    use peri_acp_types::workspace_resources::ProjectInstructionSnapshot;
+    use peri_model::ModelMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::set(dir.path());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(CapturePromptModel {
+        requests: requests.clone(),
+    });
+    let (mut ctx, store, sessions) = super::make_compact_context(&dir, model).await;
+    enable_compact_command(&mut ctx, Arc::new(SummaryModel));
+    let pool = Arc::new(InstructionPoolFixture::default());
+    ctx.mcp_pool = Some(pool.clone());
+    {
+        use peri_acp_types::meta_harness::ChainSlot;
+        let mut by_id = sessions.lock().await;
+        let state = by_id.get_mut(&ctx.session_id).unwrap();
+        let frozen = state.frozen.as_ref().unwrap();
+        let mut projected = frozen.v2_frozen().clone();
+        // These unrelated slots need a concrete McpClientPool. This fixture
+        // mocks only the instruction port; the real builtin provider is tested
+        // separately. AgentsMd and the production model bridge stay enabled.
+        projected.meta_harness.disabled_middlewares.extend(
+            [
+                ChainSlot::Mcp,
+                ChainSlot::SubAgent,
+                ChainSlot::AtMention,
+                ChainSlot::Image,
+                ChainSlot::GitAttribution,
+            ]
+            .into_iter()
+            .map(ChainSlot::name)
+            .map(str::to_owned),
+        );
+        state.frozen = Some(
+            crate::session::executor::FrozenSessionData::from_frozen_parts(
+                projected,
+                frozen.claude_local_md().map(Arc::from),
+            ),
+        );
+    }
+
+    async fn run_reason(ctx: SessionContext, sessions: &SharedSessions, force_full: bool) {
+        let turn = super::make_compact_turn(&ctx, sessions, force_full).await;
+        let result = crate::host::executor_flow_tests::execution_fixture::run_session_loop(
+            ctx.clone(),
+            turn,
+        )
+        .await;
+        assert!(result.ok, "{:?}", result.failure);
+        assert_eq!(result.history_replaced_by_compaction, force_full);
+        crate::host::prompt::finish_prompt_turn(
+            sessions,
+            &ctx.session_id,
+            false,
+            result,
+            ctx.session_resources.clone(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let system = || {
+        requests
+            .lock()
+            .unwrap()
+            .last()
+            .expect("a real Reason model request")
+            .messages
+            .iter()
+            .filter_map(ModelMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    *pool.input.lock().unwrap() = Some(ProjectInstructionSnapshot {
+        main: Some("PROJECT_AFTER_MANUAL_100".into()),
+        local: None,
+    });
+    run_reason(ctx.clone(), &sessions, false).await;
+    assert_eq!(pool.calls.load(Ordering::SeqCst), 0);
+    assert!(system().contains("FROZEN_CLAUDE_SENTINEL"));
+    run_manual_compact(ctx.clone(), sessions.clone()).await;
+    assert_eq!(store.compact_commits.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.calls.load(Ordering::SeqCst), 1);
+    run_reason(ctx.clone(), &sessions, false).await;
+    assert!(system().contains("PROJECT_AFTER_MANUAL_100"));
+    assert!(!system().contains("FROZEN_CLAUDE_SENTINEL"));
+
+    // A transport/provider error keeps the previous project contribution.
+    *pool.input.lock().unwrap() = None;
+    run_reason(ctx.clone(), &sessions, true).await;
+    assert_eq!(pool.calls.load(Ordering::SeqCst), 2);
+    assert!(system().contains("PROJECT_AFTER_MANUAL_100"));
+
+    // An explicitly empty successful snapshot is deletion. The very first
+    // model request of the compacting turn must see it, with the base intact.
+    *pool.input.lock().unwrap() = Some(ProjectInstructionSnapshot {
+        main: None,
+        local: None,
+    });
+    run_reason(ctx.clone(), &sessions, true).await;
+    assert_eq!(pool.calls.load(Ordering::SeqCst), 3);
+    assert!(!system().contains("PROJECT_AFTER_MANUAL_100"));
+    assert!(!system().contains("FROZEN_CLAUDE_SENTINEL"));
+    assert!(system().contains("BASE_FROZEN_SYSTEM_SENTINEL"));
+
+    // Simulate a cold reattachment's new live pool. The unchanged immutable
+    // admission snapshot becomes visible again.
+    let cold_pool = Arc::new(InstructionPoolFixture::default());
+    ctx.mcp_pool = Some(cold_pool.clone());
+    run_reason(ctx.clone(), &sessions, false).await;
+    assert!(system().contains("FROZEN_CLAUDE_SENTINEL"));
+
+    // ACP-restored hidden children enter through the main assembler. Exercise
+    // the production projection that restrict_restored_child applies after it
+    // verifies hidden + parent metadata, not an arbitrary title or role name.
+    {
+        let mut by_id = sessions.lock().await;
+        let state = by_id.get_mut(&ctx.session_id).unwrap();
+        let projected = crate::session::restored_child_context(state.frozen.as_ref().unwrap());
+        state.frozen = Some(projected);
+    }
+    *cold_pool.input.lock().unwrap() = Some(ProjectInstructionSnapshot {
+        main: Some("MUST_NOT_REFRESH_HIDDEN_CHILD".into()),
+        local: None,
+    });
+    assert_eq!(
+        run_manual_compact(ctx.clone(), sessions.clone()).await["stopReason"],
+        "end_turn"
+    );
+    run_reason(ctx, &sessions, true).await;
+    assert_eq!(cold_pool.calls.load(Ordering::SeqCst), 0);
+    assert!(system().contains("FROZEN_CLAUDE_SENTINEL"));
+    assert!(!system().contains("MUST_NOT_REFRESH_HIDDEN_CHILD"));
+}

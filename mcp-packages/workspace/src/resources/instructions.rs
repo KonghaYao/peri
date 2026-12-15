@@ -17,6 +17,7 @@
 //!   import 数量上限 `max_imports`，超限的 import 保留占位符并记 warn。
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use peri_acp_types::workspace_resources;
@@ -101,8 +102,10 @@ pub(crate) fn scan(cwd: &Path, budget: &ResourceBudget, excludes: &[String]) -> 
     let scope_canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
 
     let mut imports: Vec<ImportRecord> = Vec::new();
-    let (main, selected) = scan_main(cwd, &scope_canonical, budget, &mut imports, excludes);
-    let local = scan_local(cwd, &scope_canonical, budget);
+    let rules = InstructionReadPolicy::Admission;
+    let (main, selected) =
+        scan_main(cwd, &scope_canonical, budget, &mut imports, excludes, rules).unwrap_or_default();
+    let local = scan_local(cwd, &scope_canonical, budget, rules).unwrap_or_default();
 
     let index = InstructionIndex {
         scope: "workspace",
@@ -126,6 +129,68 @@ pub(crate) fn scan(cwd: &Path, budget: &ResourceBudget, excludes: &[String]) -> 
     };
 
     InstructionBundle { main, local, index }
+}
+
+#[derive(Clone, Copy)]
+enum InstructionReadPolicy {
+    Admission,
+    Refresh,
+}
+
+impl InstructionReadPolicy {
+    fn read(self, root: &Path, file: &Path, max_bytes: u64) -> Result<String, ReadFailure> {
+        match self {
+            Self::Admission => read_bounded_text(file, max_bytes),
+            Self::Refresh => read_refresh_text(root, file, max_bytes),
+        }
+    }
+
+    fn strict(self) -> bool {
+        matches!(self, Self::Refresh)
+    }
+}
+
+/// Refresh uses identical candidate/exclude/import selection, but never interprets
+/// a read error as a deletion or accepts a source outside the admitted workspace.
+pub(crate) fn read_refresh_bundle(
+    cwd: &Path,
+    admitted_root: &Path,
+    budget: &ResourceBudget,
+    excludes: &[String],
+) -> Result<InstructionRead, ResourceError> {
+    if !cfg!(unix) {
+        return Err(ResourceError::Denied);
+    }
+    if !cwd
+        .canonicalize()
+        .is_ok_and(|current| current == admitted_root)
+    {
+        return Err(ResourceError::Denied);
+    }
+    let rules = InstructionReadPolicy::Refresh;
+    let mut imports = Vec::new();
+    let (main, _) = scan_main(cwd, admitted_root, budget, &mut imports, excludes, rules)
+        .map_err(refresh_resource_error)?;
+    let local = scan_local(cwd, admitted_root, budget, rules).map_err(refresh_resource_error)?;
+    let text = serde_json::to_string(&workspace_resources::ProjectInstructionSnapshot {
+        main: main.map(|doc| doc.text),
+        local: local.map(|doc| doc.text),
+    })
+    .map_err(|_| ResourceError::Io)?;
+    let digest = workspace_resources::digest_bytes(text.as_bytes());
+    Ok(InstructionRead {
+        mime: MIME_JSON,
+        text,
+        digest,
+    })
+}
+
+fn refresh_resource_error(failure: ReadFailure) -> ResourceError {
+    match failure {
+        ReadFailure::Denied => ResourceError::Denied,
+        ReadFailure::OverBudget => ResourceError::Budget,
+        ReadFailure::ReadError | ReadFailure::NotUtf8 | ReadFailure::NotFound => ResourceError::Io,
+    }
 }
 
 /// main 候选排除判定（与迁移前宿主 `find_file` 的 glob 口径逐字一致：对候选的
@@ -157,17 +222,18 @@ fn scan_main(
     budget: &ResourceBudget,
     imports: &mut Vec<ImportRecord>,
     excludes: &[String],
-) -> (Option<InstructionDoc>, Option<String>) {
+    rules: InstructionReadPolicy,
+) -> Result<(Option<InstructionDoc>, Option<String>), ReadFailure> {
     for relative in MAIN_CANDIDATES {
         let path = cwd.join(relative);
         if is_excluded(&path, excludes) {
             continue;
         }
-        match read_bounded_text(&path, budget.max_file_bytes) {
+        match rules.read(scope_canonical, &path, budget.max_file_bytes) {
             Ok(raw) => {
                 if raw.trim().is_empty() {
                     // 首个存在但为空：不继续尝试后继候选（现状语义）。
-                    return (None, Some(relative.to_string()));
+                    return Ok((None, Some(relative.to_string())));
                 }
                 let mut state = ImportState {
                     imports,
@@ -188,20 +254,21 @@ fn scan_main(
                         IMPORT_DEPTH,
                         budget,
                         &mut state,
-                    )
+                        rules,
+                    )?
                 } else {
                     raw
                 };
                 let text = bound_final_text(text, budget);
                 let digest = workspace_resources::digest_bytes(text.as_bytes());
-                return (
+                return Ok((
                     Some(InstructionDoc {
                         text,
                         digest,
                         source_label: relative.to_string(),
                     }),
                     Some(relative.to_string()),
-                );
+                ));
             }
             // 正常不存在：试下一个候选（不是错误，不记诊断）。
             Err(ReadFailure::NotFound) => continue,
@@ -211,43 +278,52 @@ fn scan_main(
                     category = failure.category(),
                     "指令候选读取失败（不是「不存在」），main 视为不可用"
                 );
-                return (None, None);
+                return if rules.strict() {
+                    Err(failure)
+                } else {
+                    Ok((None, None))
+                };
             }
         }
     }
-    (None, None)
+    Ok((None, None))
 }
 
 /// 本地叠加文档：`CLAUDE.local.md`（空 → 不存在）。
 fn scan_local(
     cwd: &Path,
-    _scope_canonical: &Path,
+    scope_canonical: &Path,
     budget: &ResourceBudget,
-) -> Option<InstructionDoc> {
+    rules: InstructionReadPolicy,
+) -> Result<Option<InstructionDoc>, ReadFailure> {
     let path = cwd.join(LOCAL_FILE);
-    let text = match read_bounded_text(&path, budget.max_file_bytes) {
+    let text = match rules.read(scope_canonical, &path, budget.max_file_bytes) {
         Ok(text) => text,
         // 正常不存在：不是错误，不记诊断。
-        Err(ReadFailure::NotFound) => return None,
+        Err(ReadFailure::NotFound) => return Ok(None),
         Err(failure) => {
             tracing::warn!(
                 file = LOCAL_FILE,
                 category = failure.category(),
                 "本地指令叠加文档读取失败（不是「不存在」），本次不贡献 local 正文"
             );
-            return None;
+            return if rules.strict() {
+                Err(failure)
+            } else {
+                Ok(None)
+            };
         }
     };
     if text.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let text = bound_final_text(text, budget);
     let digest = workspace_resources::digest_bytes(text.as_bytes());
-    Some(InstructionDoc {
+    Ok(Some(InstructionDoc {
         text,
         digest,
         source_label: LOCAL_FILE.to_string(),
-    })
+    }))
 }
 
 /// 读取失败分类（M9）：**正常不存在不是错误**（不记诊断），其余类别都要能在
@@ -262,6 +338,7 @@ pub(crate) enum ReadFailure {
     NotUtf8,
     /// 超过读取预算。
     OverBudget,
+    Denied,
 }
 
 impl ReadFailure {
@@ -271,6 +348,7 @@ impl ReadFailure {
             Self::ReadError => "read-error",
             Self::NotUtf8 => "not-utf8",
             Self::OverBudget => "over-budget",
+            Self::Denied => "outside-workspace",
         }
     }
 }
@@ -301,6 +379,103 @@ pub(crate) fn read_bounded_text(path: &Path, max_bytes: u64) -> Result<String, R
         return Err(ReadFailure::OverBudget);
     }
     String::from_utf8(bytes).map_err(|_| ReadFailure::NotUtf8)
+}
+
+/// The live path is stricter than historical admission: errors cannot take the
+/// place of an absent file, and only a validated workspace source can be read.
+fn read_refresh_text(root: &Path, file: &Path, max_bytes: u64) -> Result<String, ReadFailure> {
+    let canonical = match file.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(file) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                    Err(ReadFailure::NotFound)
+                }
+                _ => Err(ReadFailure::ReadError),
+            };
+        }
+        Err(_) => return Err(ReadFailure::ReadError),
+    };
+    if !canonical.starts_with(root) {
+        return Err(ReadFailure::Denied);
+    }
+    let before = canonical.metadata().map_err(|_| ReadFailure::ReadError)?;
+    if !before.is_file() {
+        return Err(ReadFailure::ReadError);
+    }
+    if before.len() > max_bytes {
+        return Err(ReadFailure::OverBudget);
+    }
+    let mut handle = open_refresh_file(&canonical)?;
+    let opened = handle.metadata().map_err(|_| ReadFailure::ReadError)?;
+    if !opened.is_file() || !same_file_revision(&before, &opened) {
+        return Err(ReadFailure::ReadError);
+    }
+    let mut bytes = Vec::new();
+    (&mut handle)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| ReadFailure::ReadError)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ReadFailure::OverBudget);
+    }
+    let latest = file.canonicalize().map_err(|_| ReadFailure::ReadError)?;
+    if latest != canonical || !latest.starts_with(root) {
+        return Err(ReadFailure::Denied);
+    }
+    let latest_meta = latest.metadata().map_err(|_| ReadFailure::ReadError)?;
+    if !same_file_revision(&opened, &latest_meta) || bytes.len() as u64 != opened.len() {
+        return Err(ReadFailure::ReadError);
+    }
+    String::from_utf8(bytes).map_err(|_| ReadFailure::NotUtf8)
+}
+
+#[cfg(unix)]
+fn open_refresh_file(path: &Path) -> Result<std::fs::File, ReadFailure> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::path::Component;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut entries = path.components().peekable();
+    if entries.next() != Some(Component::RootDir) {
+        return Err(ReadFailure::Denied);
+    }
+    let mut directory =
+        open("/", flags | OFlags::DIRECTORY, Mode::empty()).map_err(|_| ReadFailure::ReadError)?;
+    while let Some(entry) = entries.next() {
+        let Component::Normal(entry) = entry else {
+            return Err(ReadFailure::Denied);
+        };
+        if entries.peek().is_none() {
+            // A racing path swap cannot turn a checked file into a blocking FIFO
+            // or turn an opened directory component into an external symlink.
+            return openat(&directory, entry, flags, Mode::empty())
+                .map(std::fs::File::from)
+                .map_err(|_| ReadFailure::ReadError);
+        }
+        directory = openat(&directory, entry, flags | OFlags::DIRECTORY, Mode::empty())
+            .map_err(|_| ReadFailure::ReadError)?;
+    }
+    Err(ReadFailure::ReadError)
+}
+
+#[cfg(not(unix))]
+fn open_refresh_file(_path: &Path) -> Result<std::fs::File, ReadFailure> {
+    Err(ReadFailure::Denied)
+}
+
+fn same_file_revision(opened: &std::fs::Metadata, latest: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != latest.dev()
+            || opened.ino() != latest.ino()
+            || opened.ctime() != latest.ctime()
+            || opened.ctime_nsec() != latest.ctime_nsec()
+        {
+            return false;
+        }
+    }
+    opened.len() == latest.len() && opened.modified().ok() == latest.modified().ok()
 }
 
 /// 最终文本预算（M9）：超限时保留有界前缀 + 显式截断说明（不先生成巨串再截，
@@ -348,9 +523,10 @@ fn resolve_imports(
     depth: u32,
     budget: &ResourceBudget,
     state: &mut ImportState<'_>,
-) -> String {
+    rules: InstructionReadPolicy,
+) -> Result<String, ReadFailure> {
     if depth == 0 {
-        return content.to_string();
+        return Ok(content.to_string());
     }
     let mut result = String::with_capacity(content.len());
     let mut pos = 0;
@@ -411,7 +587,7 @@ fn resolve_imports(
         // 单文件上限与**整棵展开树**的剩余累计预算取小：预算按递归共享，
         // 不先生成巨串再截（M9）。
         let cap = budget.max_file_bytes.min(state.remaining_bytes);
-        let imported = match read_bounded_text(&resolved, cap) {
+        let imported = match rules.read(scope_canonical, &resolved, cap) {
             Ok(imported) => imported,
             // 正常不存在：保留原始占位符，不记诊断（与 !is_file 同语义）。
             Err(ReadFailure::NotFound) => {
@@ -420,6 +596,9 @@ fn resolve_imports(
                 continue;
             }
             Err(failure) => {
+                if rules.strict() {
+                    return Err(failure);
+                }
                 tracing::warn!(
                     import = import_path,
                     category = failure.category(),
@@ -451,11 +630,12 @@ fn resolve_imports(
             depth - 1,
             budget,
             state,
-        );
+            rules,
+        )?;
         result.push_str(&resolved_content);
         pos = placeholder_end;
     }
-    result
+    Ok(result)
 }
 
 /// 一次读取请求的产物。

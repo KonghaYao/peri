@@ -775,3 +775,96 @@ async fn bare_agents_root_is_wired_and_loses_same_id_to_the_claude_root() {
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn workspace_refresh_rpc_observes_changes_errors_deletion_and_close() {
+    let fixture = SkillFixture::new(r#""01_intro":true"#, false);
+    let cfg = skill_server_config(&fixture._tmp, fixture.startup.clone()).await;
+    let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
+    let mut sessions = HashMap::new();
+    let response = crate::host::requests::handle_request(
+        "session/new",
+        &json!({"cwd": fixture.target}),
+        &cfg,
+        &mut sessions,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let id = response["sessionId"].as_str().unwrap();
+    let pool = sessions[id]
+        .environment
+        .as_ref()
+        .unwrap()
+        .cfg
+        .mcp_pool
+        .clone()
+        .unwrap();
+    assert!(pool.refreshed_project_instructions(id).is_none());
+    let document = std::path::Path::new(&fixture.target).join("AGENTS.md");
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    std::fs::write(&document, "WORKSPACE_REFRESH_000").unwrap();
+    pool.refresh_project_instructions(id, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.refreshed_project_instructions(id)
+            .unwrap()
+            .main
+            .as_deref(),
+        Some("WORKSPACE_REFRESH_000")
+    );
+    assert!(pool
+        .refreshed_project_instructions("another-session")
+        .is_none());
+
+    // A pre-cancelled refresh cannot consume the updated project data.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    std::fs::write(&document, "WORKSPACE_REFRESH_001").unwrap();
+    pool.refresh_project_instructions(id, &cancelled)
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.refreshed_project_instructions(id)
+            .unwrap()
+            .main
+            .as_deref(),
+        Some("WORKSPACE_REFRESH_000")
+    );
+
+    // Non-UTF-8 is not evidence of deletion and cannot blank the overlay.
+    std::fs::write(&document, [0xfe]).unwrap();
+    assert!(pool
+        .refresh_project_instructions(id, &cancel)
+        .await
+        .is_err());
+    assert_eq!(
+        pool.refreshed_project_instructions(id)
+            .unwrap()
+            .main
+            .as_deref(),
+        Some("WORKSPACE_REFRESH_000")
+    );
+
+    std::fs::remove_file(&document).unwrap();
+    pool.refresh_project_instructions(id, &cancel)
+        .await
+        .unwrap();
+    let absent = pool.refreshed_project_instructions(id).unwrap();
+    assert!(absent.main.is_none() && absent.local.is_none());
+
+    crate::host::requests::handle_request(
+        "session/close",
+        &json!({"sessionId": id}),
+        &cfg,
+        &mut sessions,
+        &transport,
+    )
+    .await
+    .unwrap();
+    assert!(pool.refreshed_project_instructions(id).is_none());
+}

@@ -113,6 +113,7 @@ fn make_intercept_request<'a>(
         Arc::new(CompactConfig::default);
     InterceptRequest {
         mcp_pool: None,
+        refresh_project_instructions: false,
         async_result_mailbox: None,
         goal_controller: None,
         content,

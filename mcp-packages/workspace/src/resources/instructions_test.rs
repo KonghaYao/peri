@@ -518,3 +518,35 @@ fn local_document_read_failure_is_isolated_from_main() {
     assert!(bundle.local.is_none(), "编码非法的 local 不贡献正文");
     assert!(!bundle.index.documents[1].present);
 }
+
+#[cfg(unix)]
+#[test]
+fn live_instruction_refresh_rejects_special_and_external_sources() {
+    use rustix::fs::{mkfifoat, Mode, CWD};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("private");
+    std::fs::write(&external, "OUTSIDE_REFRESH_SENTINEL").unwrap();
+    let candidate = root.join("AGENTS.md");
+    std::os::unix::fs::symlink(&external, &candidate).unwrap();
+    assert!(matches!(
+        super::read_refresh_bundle(&root, &root, &super::ResourceBudget::default(), &[]),
+        Err(super::ResourceError::Denied),
+    ));
+    std::fs::remove_file(&candidate).unwrap();
+    mkfifoat(CWD, &candidate, Mode::RUSR | Mode::WUSR).unwrap();
+    assert!(matches!(
+        super::read_refresh_bundle(&root, &root, &super::ResourceBudget::default(), &[]),
+        Err(super::ResourceError::Io),
+    ));
+    std::fs::remove_file(&candidate).unwrap();
+    std::fs::write(&candidate, "IN_ROOT_REFRESH_SENTINEL").unwrap();
+    assert!(
+        super::read_refresh_bundle(&root, &root, &super::ResourceBudget::default(), &[])
+            .unwrap()
+            .text
+            .contains("IN_ROOT_REFRESH_SENTINEL")
+    );
+}

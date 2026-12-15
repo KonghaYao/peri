@@ -408,6 +408,18 @@ impl MiddlewareChain {
         Ok(())
     }
 
+    pub async fn run_after_applied_full_compact(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        for middleware in &self.middlewares {
+            if cancel.is_cancelled() {
+                break;
+            }
+            middleware.after_applied_full_compact(cancel).await;
+        }
+    }
+
     // ── 权限审批 ──
 
     /// 顺序执行 on_permission_request 钩子（观测层）

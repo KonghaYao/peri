@@ -80,6 +80,18 @@ pub const MIME_MARKDOWN: &str = "text/markdown";
 pub const MIME_TEXT: &str = "text/plain";
 /// `application/json`（指令索引等结构化文档）。
 pub const MIME_JSON: &str = "application/json";
+
+/// Internal, fixed workspace resource for a live, all-or-nothing instruction read.
+pub const INSTRUCTION_REFRESH_URI: &str = "peri-instruction://workspace/refresh";
+
+/// The complete project instruction contribution. An empty but successful snapshot
+/// explicitly replaces a previous contribution when the source files were deleted.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectInstructionSnapshot {
+    pub main: Option<String>,
+    pub local: Option<String>,
+}
 /// `application/octet-stream`（非 UTF-8 附件）。
 pub const MIME_OCTET_STREAM: &str = "application/octet-stream";
 

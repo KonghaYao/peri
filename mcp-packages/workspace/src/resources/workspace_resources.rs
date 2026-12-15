@@ -183,14 +183,18 @@ pub(crate) struct ResourcePayload {
 /// 资源提供器（构造期冻结 cwd 与输入；只读）。
 pub(crate) struct WorkspaceResourceProvider {
     pub(super) cwd: PathBuf,
+    admitted_instruction_root: Option<PathBuf>,
     pub(super) input: WorkspaceResourcesInput,
 }
 
 impl WorkspaceResourceProvider {
     #[must_use]
     pub fn new(cwd: impl Into<PathBuf>, input: WorkspaceResourcesInput) -> Self {
+        let cwd = cwd.into();
+        let admitted_instruction_root = super::path::canonical_root(&cwd);
         Self {
-            cwd: cwd.into(),
+            cwd,
+            admitted_instruction_root,
             input,
         }
     }
@@ -375,13 +379,26 @@ impl WorkspaceResourceProvider {
         if let Some(parsed) = super::parse_agent_uri(uri) {
             return self.read_agent(uri, &parsed);
         }
-        if let Some(document) = super::parse_instruction_uri(uri) {
-            let read = instructions::read(
+        let instruction = if uri == peri_acp_types::workspace_resources::INSTRUCTION_REFRESH_URI {
+            Some(instructions::read_refresh_bundle(
+                &self.cwd,
+                self.admitted_instruction_root
+                    .as_deref()
+                    .ok_or(ResourceError::Denied)?,
+                &self.budget(),
+                &self.input.instruction_excludes,
+            )?)
+        } else if let Some(document) = super::parse_instruction_uri(uri) {
+            Some(instructions::read(
                 &self.cwd,
                 &self.budget(),
                 document,
                 &self.input.instruction_excludes,
-            )?;
+            )?)
+        } else {
+            None
+        };
+        if let Some(read) = instruction {
             return Ok(ResourcePayload {
                 uri: uri.to_string(),
                 mime: read.mime.to_string(),
