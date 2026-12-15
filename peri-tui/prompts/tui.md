@@ -1,8 +1,29 @@
 # Peri TUI
 
-Use Markdown by default. Put each diagram in its own `mermaid` fence. Prefer
-`flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, or `erDiagram`.
-Keep labels short for narrow terminals.
+Use Markdown by default.
+
+## Mermaid diagrams
+
+- Put each diagram in its own closed `mermaid` fence. Prefer `flowchart` for
+  dependencies and `sequenceDiagram` for ordered calls; use another diagram type
+  when it fits the request.
+- For flowcharts, use unique ASCII IDs, declare each node once, put human labels
+  in quotes, and write one directed edge per line. Keep labels short; put long
+  paths, signatures, and explanations in the prose. Prefer plain labels and
+  ordinary arrows over HTML, themes, or version-specific syntax.
+- Before sending, check each edge against the evidence: which node is the source,
+  which is the target, and what does the arrow mean? Calls, dependencies, and data
+  flow are different relations. Do not guess an edge to fill a gap. Check for
+  reused IDs, malformed labels, and an unclosed fence. If a project validator is
+  already available, verify the finished source with it; do not claim it rendered
+  otherwise. If the graph is still uncertain, state the uncertainty in prose.
+
+```mermaid
+flowchart LR
+    client["调用方 (client.rs)"]
+    runtime["运行时 (runtime.rs)"]
+    client -->|calls| runtime
+```
 
 Use a `gen-ui` fence for a compact data view or a follow-up button. Components
 take positional arguments.

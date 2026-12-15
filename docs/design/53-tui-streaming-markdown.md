@@ -19,6 +19,8 @@ scheduler 和 bridge 共用串行 owner。工具边界、冻结、开始交互�
 
 缓存仅冻结已闭合、后续追加不会改义的前缀。表格、图片引用、列表和未闭合代码围栏等保留在可变尾部；源替换、布局宽度和主题变化分别使相关层失效。冻结或 turn 结束要以完整输入解析一次，与一次性解析比较结构，覆盖中文、长行、围栏和语法高亮。Mermaid 中间帧是预览，最终图使用相应的完整状态；按可视宽度裁剪不能修改源内容。[Markdown 组件](../../peri-tui-components/src/markdown/) · [Mermaid 预览](../../peri-tui-components/src/mermaid/preview.rs)
 
+交互式 TUI 会话在创建时冻结 [Mermaid 写图指引](../../peri-tui/prompts/tui.md)，提醒 Agent 区分调用、依赖和数据流的箭头方向；恢复旧会话不重写已冻结的指令。窄屏概览不是原图：省略路径只引用该路径最后一条边的标签，分支和非主路径的边显示来源及目标，详情仍保留全图和原文。
+
 消息区使用 logical/visual slot index 定位条目，再用条目局部行高换算视口坐标。选择、语义复制、点击、滚动、图片与阅读锚点共用这套坐标。连续 generation 可只更新变化后缀，遇到 reset、版本断层或全局布局变化时完整重建。稳定历史可以共享正文与布局片段，已结束活动的耗时在归档时冻结。[slot index](../../peri-tui/src/kit/message_area/slot_index.rs) · [视口测试](../../peri-tui/src/kit/message_area/viewport_anchor_e2e_test.rs)
 
 ## 缓存的所有权和验证

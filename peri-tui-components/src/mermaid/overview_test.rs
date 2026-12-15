@@ -497,3 +497,70 @@ fn architecture_overview_fits_40_and_33_columns_within_row_budget() {
         );
     }
 }
+
+#[test]
+fn path_gap_never_borrows_a_label_from_another_incoming_edge() {
+    let source = "flowchart LR\nA[Start]\nB[Read]\nC[Check]\nD[Result]\nX[Side]\nX -->|side label| D\nA --> B\nB --> C\nC -->|path label| D\n";
+    let overview = overview::build(source).expect("diagram parses");
+    let lines = overview.lines(80, 21);
+    let gap = lines
+        .iter()
+        .find(|line| line.starts_with("↓省略"))
+        .expect("compact path omitted two intermediate nodes");
+    assert!(gap.contains("path label"), "{gap}");
+    assert!(!gap.contains("side label"), "{gap}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Side —side label→ Result")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn compact_branches_show_their_real_source_and_destination() {
+    let source = r#"flowchart LR
+      A["Entry"]
+      B["Router"]
+      C["Primary"]
+      D["Fallback"]
+      E["Finish"]
+      A --> B
+      B --> C
+      C --> E
+      B -->|retry| D
+      D --> E
+    "#;
+    let overview = overview::build(source).expect("diagram parses");
+    let lines = overview.lines(80, 21);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Router —retry→ Fallback")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("↳ Fallback retry")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn narrow_branch_overview_prioritizes_both_endpoint_ids_over_long_labels() {
+    let source = "flowchart LR
+A[Client with a long label]
+B[Primary worker]
+C[Fallback worker with a long label]
+A --> B
+A -->|Long routing explanation| C
+";
+    let overview = overview::build(source).expect("diagram parses");
+    let lines = overview.lines(18, 21);
+    assert!(max_width(&lines) <= 18, "{lines:#?}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("↳ A → C")),
+        "{lines:#?}"
+    );
+}

@@ -225,6 +225,26 @@ impl Overview {
         }
     }
 
+    fn compact_edge_line(&self, edge: &Relation, width: usize) -> String {
+        let full = format!("↳ {}", self.edge_label_line(edge));
+        if full.width() <= width {
+            return full;
+        }
+        // When space is tight, show the two endpoints before the edge label. Use
+        // the same IDs shown in the node rows if their display labels do not fit.
+        let names = format!("↳ {} → {}", edge.from.label, edge.to.label);
+        let mut endpoints = if names.width() <= width {
+            names
+        } else {
+            format!("↳ {} → {}", edge.from.id, edge.to.id)
+        };
+        if let Some(label) = edge.label.as_deref().filter(|label| !label.is_empty()) {
+            endpoints.push_str(" · ");
+            endpoints.push_str(label);
+        }
+        fit(&endpoints, width)
+    }
+
     /// 分组概览：跨组关系按首次出现顺序聚合重复项，其余行留作组名与数量。
     fn grouped_lines(&self, width: usize, max_rows: usize) -> Vec<String> {
         let header = format!(
@@ -381,28 +401,24 @@ impl Overview {
                 continue;
             };
             let gap = next_index.saturating_sub(*index);
+            // An omitted segment may have other edges entering its end node.
+            // Only quote the actual path edge immediately before that milestone.
+            let incoming_label = self
+                .all_edges
+                .iter()
+                .find(|edge| {
+                    edge.from.id == plan.path[*next_index - 1]
+                        && edge.to.id == plan.path[*next_index]
+                })
+                .and_then(|edge| edge.label.as_deref())
+                .filter(|label| !label.is_empty());
             if gap <= 1 {
-                let next = &plan.path[*next_index];
-                let edge_label = self
-                    .all_edges
-                    .iter()
-                    .find(|edge| edge.from.id == *node_id && edge.to.id == *next)
-                    .and_then(|edge| edge.label.as_deref())
-                    .filter(|label| !label.is_empty());
-                match edge_label {
+                match incoming_label {
                     Some(label) => body.push(fit(&format!("↓ {label}"), width)),
                     None => body.push("↓".to_string()),
                 }
             } else {
-                let entering = self
-                    .all_edges
-                    .iter()
-                    .find(|edge| {
-                        edge.to.id == plan.path[*next_index]
-                            && edge.label.as_deref().is_some_and(|label| !label.is_empty())
-                    })
-                    .and_then(|edge| edge.label.as_deref());
-                match entering {
+                match incoming_label {
                     Some(label) => body.push(fit(
                         &format!("↓省略{}节点·{label}", gap.saturating_sub(1)),
                         width,
@@ -411,18 +427,8 @@ impl Overview {
                 }
             }
         }
-        for edge in &plan.branch_edges {
-            body.push(fit(
-                &format!(
-                    "↳ {} {}",
-                    edge.to.label,
-                    edge.label.as_deref().unwrap_or_default()
-                ),
-                width,
-            ));
-        }
-        for edge in &plan.off_path {
-            body.push(fit(&format!("↳ {}", self.edge_label_line(edge)), width));
+        for edge in plan.branch_edges.iter().chain(&plan.off_path) {
+            body.push(self.compact_edge_line(edge, width));
         }
         let hint = fit(&format!("展开详情查看 {} 节点", self.node_count), width);
         let available = max_rows.saturating_sub(2);
