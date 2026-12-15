@@ -4,10 +4,11 @@
 //! `item` rows and raw passthrough frames) and JSON `data`. `contentSchema`
 //! maps that string back to the exact payload type, and the `item` frame keeps
 //! both persisted [`ItemView`] and live [`ItemDelta`] payloads in a single
-//! `oneOf`. Raw frames exclude every known event name so the frame `oneOf` is
-//! mutually exclusive.
+//! `oneOf`. `SseFrame` is an open `anyOf` union: typed branches are matched by
+//! event name first, while raw passthrough accepts any event name (including a
+//! known one whose payload failed to decode) as the fallback branch.
 
-use utoipa::openapi::schema::Type;
+use utoipa::openapi::schema::{AnyOfBuilder, Type};
 use utoipa::openapi::{ObjectBuilder, OneOfBuilder, Ref, RefOr, Schema};
 use utoipa::{PartialSchema, ToSchema};
 
@@ -49,19 +50,11 @@ pub fn known_event_names() -> Vec<&'static str> {
 }
 
 fn raw_event_schema() -> RefOr<Schema> {
-    // utoipa 6 has no typed `not` keyword; `Extensions` serializes raw JSON
-    // Schema members, so the frame branches stay mutually exclusive.
-    let mut extensions = utoipa::openapi::extensions::Extensions::default();
-    extensions.insert(
-        "not".to_owned(),
-        serde_json::json!({ "enum": known_event_names() }),
-    );
     ObjectBuilder::new()
         .schema_type(Type::String)
         .description(Some(
-            "Opaque event name forwarded verbatim from a newer actor frame; never one of the known gateway event names.",
+            "Event name forwarded verbatim. May be unknown or may reuse a known event name when its payload could not be decoded or validated (for example a raw `item` frame with non-JSON data). Clients prefer typed branches by event name and fall back here on unknown events or parse/validation failure.",
         ))
-        .extensions(Some(extensions))
         .into()
 }
 
@@ -192,11 +185,11 @@ fn raw_frame() -> RefOr<Schema> {
         ObjectBuilder::new()
             .schema_type(Type::String)
             .description(Some(
-                "Raw data payload forwarded verbatim; not necessarily JSON.",
+                "Raw data payload forwarded verbatim; may be non-JSON even when the event name is known.",
             ))
             .into(),
-        Some("SSE id carried by the original raw frame; present only when that frame supplied a numeric id."),
-        "Decode-failure passthrough frame from a newer actor event family; its event name excludes every known gateway event name.",
+        Some("SSE id carried by the original raw frame; present when that frame supplied a numeric id, including raw frames that reuse a known event name such as `item`."),
+        "Fallback passthrough frame for payloads the gateway could not decode or validate. `event` is forwarded verbatim (unknown or a known event name) and `data` may be non-JSON; clients try typed branches by event name first and fall back here on unknown events or parse/validation failure.",
     )
 }
 
@@ -219,7 +212,7 @@ pub struct SseRawFrame;
 
 impl PartialSchema for SseFrame {
     fn schema() -> RefOr<Schema> {
-        OneOfBuilder::new()
+        AnyOfBuilder::new()
             .item(Ref::from_schema_name("SseItemFrame"))
             .item(Ref::from_schema_name("SseTurnFrame"))
             .item(Ref::from_schema_name("SseGapFrame"))
@@ -227,7 +220,9 @@ impl PartialSchema for SseFrame {
             .item(Ref::from_schema_name("SseSessionFrame"))
             .item(Ref::from_schema_name("SseOfficialFrame"))
             .item(Ref::from_schema_name("SseRawFrame"))
-            .description(Some("One rendered SSE frame."))
+            .description(Some(
+                "One rendered SSE frame: open union of typed event branches plus a raw passthrough fallback. Clients dispatch by `event` first; when the event is unknown or the typed payload fails JSON parse/schema validation (for example a raw `item` frame with non-JSON data), fall back to `SseRawFrame`. Typed branches are mutually exclusive by event name; the raw branch may also match a typed frame.",
+            ))
             .into()
     }
 }

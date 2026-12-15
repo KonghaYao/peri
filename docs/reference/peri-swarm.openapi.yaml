@@ -2038,7 +2038,7 @@ paths:
     get:
       tags:
       - sessions
-      description: 'Streams persisted backlog (when a cursor is given) followed by live events as SSE. Each frame is modeled by `SseFrame`: `item`, `turn`, `gap`, `heartbeat`, the 16 official event names, and raw passthrough. Only persisted `item` frames carry an SSE `id`.'
+      description: Streams persisted backlog (when a cursor is given) followed by live events as SSE. `SseFrame` is an open union of typed branches (`item`, `turn`, `gap`, `heartbeat`, `session`, the 16 official event names) plus a raw passthrough fallback; clients dispatch by `event` first, then parse/validate `data`, and fall back to raw on unknown events or decoding failures. Persisted `item` frames carry an SSE `id` equal to `seq`; raw passthrough frames may also preserve the original SSE `id` even when reusing a known event name.
       operationId: streamSessionEvents
       parameters:
       - name: logical_id
@@ -7628,7 +7628,7 @@ components:
           description: Must be `null`; positive limits return 422.
           minimum: 0
     SseFrame:
-      oneOf:
+      anyOf:
       - $ref: '#/components/schemas/SseItemFrame'
       - $ref: '#/components/schemas/SseTurnFrame'
       - $ref: '#/components/schemas/SseGapFrame'
@@ -7636,7 +7636,7 @@ components:
       - $ref: '#/components/schemas/SseSessionFrame'
       - $ref: '#/components/schemas/SseOfficialFrame'
       - $ref: '#/components/schemas/SseRawFrame'
-      description: One rendered SSE frame.
+      description: 'One rendered SSE frame: open union of typed event branches plus a raw passthrough fallback. Clients dispatch by `event` first; when the event is unknown or the typed payload fails JSON parse/schema validation (for example a raw `item` frame with non-JSON data), fall back to `SseRawFrame`. Typed branches are mutually exclusive by event name; the raw branch may also match a typed frame.'
     SseGapFrame:
       type: object
       description: Terminal subscription gap; reconnect from the last persisted item seq.
@@ -7729,43 +7729,20 @@ components:
       additionalProperties: false
     SseRawFrame:
       type: object
-      description: Decode-failure passthrough frame from a newer actor event family; its event name excludes every known gateway event name.
+      description: Fallback passthrough frame for payloads the gateway could not decode or validate. `event` is forwarded verbatim (unknown or a known event name) and `data` may be non-JSON; clients try typed branches by event name first and fall back here on unknown events or parse/validation failure.
       required:
       - event
       - data
       properties:
         data:
           type: string
-          description: Raw data payload forwarded verbatim; not necessarily JSON.
+          description: Raw data payload forwarded verbatim; may be non-JSON even when the event name is known.
         event:
           type: string
-          description: Opaque event name forwarded verbatim from a newer actor frame; never one of the known gateway event names.
-          not:
-            enum:
-            - item
-            - turn
-            - gap
-            - heartbeat
-            - session
-            - agent.session.created
-            - agent.session.in_progress
-            - agent.session.turn.created
-            - agent.session.turn.in_progress
-            - agent.session.turn.item.added
-            - agent.session.turn.item.done
-            - agent.session.turn.content_part.added
-            - agent.session.turn.content_part.done
-            - agent.session.turn.output_text.delta
-            - agent.session.turn.output_text.done
-            - agent.session.turn.completed
-            - agent.session.turn.failed
-            - agent.session.requires_action
-            - agent.session.idle
-            - agent.session.failed
-            - error
+          description: Event name forwarded verbatim. May be unknown or may reuse a known event name when its payload could not be decoded or validated (for example a raw `item` frame with non-JSON data). Clients prefer typed branches by event name and fall back here on unknown events or parse/validation failure.
         id:
           type: string
-          description: SSE id carried by the original raw frame; present only when that frame supplied a numeric id.
+          description: SSE id carried by the original raw frame; present when that frame supplied a numeric id, including raw frames that reuse a known event name such as `item`.
       additionalProperties: false
     SseSessionFrame:
       type: object

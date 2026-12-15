@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::spec;
-use super::sse_schemas::{known_event_names, FIXED_EVENT_NAMES, OFFICIAL_EVENT_NAMES};
 
 fn spec_value() -> Value {
     serde_json::to_value(spec()).expect("OpenAPI document serializes to JSON")
@@ -352,9 +351,10 @@ fn sse_responses_use_item_schema_with_full_payloads() {
         serde_json::json!({ "$ref": "#/components/schemas/SseFrame" })
     );
 
-    let frame_variants: BTreeSet<&str> = schemas["SseFrame"]["oneOf"]
+    assert!(schemas["SseFrame"].get("oneOf").is_none());
+    let frame_variants: BTreeSet<&str> = schemas["SseFrame"]["anyOf"]
         .as_array()
-        .expect("SseFrame oneOf")
+        .expect("SseFrame anyOf")
         .iter()
         .map(|item| item["$ref"].as_str().expect("frame ref"))
         .collect();
@@ -422,21 +422,20 @@ fn sse_responses_use_item_schema_with_full_payloads() {
         .collect();
     assert_eq!(payload_types, event_names);
 
-    // Raw frames exclude every known event name so only one frame branch matches.
+    // Raw is the open fallback branch: any event name (including a known one).
     let raw_event = &schemas["SseRawFrame"]["properties"]["event"];
-    let rejected: BTreeSet<&str> = raw_event["not"]["enum"]
-        .as_array()
-        .expect("raw event not.enum")
-        .iter()
-        .map(|value| value.as_str().expect("rejected event name"))
-        .collect();
-    let expected_rejected: BTreeSet<&str> = known_event_names().into_iter().collect();
-    assert_eq!(rejected, expected_rejected);
-    assert_eq!(
-        expected_rejected.len(),
-        FIXED_EVENT_NAMES.len() + OFFICIAL_EVENT_NAMES.len()
-    );
+    assert_eq!(raw_event["type"], "string");
+    assert!(raw_event.get("not").is_none());
     assert!(raw_event.get("enum").is_none());
+    let raw_description = schemas["SseRawFrame"]["description"]
+        .as_str()
+        .expect("raw frame description");
+    assert!(raw_description.contains("Fallback"));
+    let frame_description = schemas["SseFrame"]["description"]
+        .as_str()
+        .expect("SseFrame description");
+    assert!(frame_description.contains("anyOf") || frame_description.contains("open union"));
+    assert!(frame_description.contains("fall back to `SseRawFrame`"));
 
     // ItemView and ItemDelta have disjoint field sets and must be strict objects.
     for payload in ["ItemView", "ItemDelta"] {
@@ -455,6 +454,13 @@ fn sse_responses_use_item_schema_with_full_payloads() {
         .as_str()
         .expect("raw id description");
     assert!(raw_id_description.contains("numeric id"));
+    assert!(raw_id_description.contains("known event name"));
+    let stream_description = spec["paths"]["/v1/agents/sessions/{logical_id}/events"]["get"]
+        ["description"]
+        .as_str()
+        .expect("stream description");
+    assert!(stream_description.contains("raw passthrough frames may also preserve"));
+    assert!(!stream_description.contains("Only persisted `item` frames carry"));
 }
 
 #[test]
@@ -533,3 +539,6 @@ fn yaml_comparison_normalizes_crlf_checkout() {
     assert_ne!(crlf, yaml);
     assert_eq!(normalize_line_endings(&crlf), normalize_line_endings(&yaml));
 }
+
+#[path = "sse_contract_test.rs"]
+mod sse_contract_tests;

@@ -725,7 +725,7 @@ pub async fn submit_event(
     path = "/v1/agents/sessions/{logical_id}/events",
     operation_id = "streamSessionEvents",
     tag = "sessions",
-    description = "Streams persisted backlog (when a cursor is given) followed by live events as SSE. Each frame is modeled by `SseFrame`: `item`, `turn`, `gap`, `heartbeat`, the 16 official event names, and raw passthrough. Only persisted `item` frames carry an SSE `id`.",
+    description = "Streams persisted backlog (when a cursor is given) followed by live events as SSE. `SseFrame` is an open union of typed branches (`item`, `turn`, `gap`, `heartbeat`, `session`, the 16 official event names) plus a raw passthrough fallback; clients dispatch by `event` first, then parse/validate `data`, and fall back to raw on unknown events or decoding failures. Persisted `item` frames carry an SSE `id` equal to `seq`; raw passthrough frames may also preserve the original SSE `id` even when reusing a known event name.",
     params(
         ("logical_id" = String, Path, description = "Public session identity."),
         ("afterSeq" = Option<u64>, Query, description = "Resume cursor; must match `after`/`Last-Event-ID` when both are supplied."),
