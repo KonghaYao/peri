@@ -841,3 +841,19 @@ fn face_does_not_synthesize_tools_for_closed_capabilities() {
         "关闭目标不得被解析: {error}"
     );
 }
+
+#[test]
+fn build_teams_hint_only_follows_active_coordinator_mode() {
+    let mode = Arc::new(CoordinatorMode::new(true));
+    let middleware = CoordinatorMiddleware::new(mode.clone());
+    assert!(middleware.prompt_contribution().is_none());
+    mode.set_active(true);
+    let prompt = middleware
+        .prompt_contribution()
+        .expect("active coordinator prompt");
+    assert!(prompt.contains("discover and load `build-teams` if available"));
+    assert!(prompt.contains("Delegate repository work"));
+    assert!(prompt.contains("do not register its receipt as an executor receipt"));
+    mode.set_active(false);
+    assert!(middleware.prompt_contribution().is_none());
+}

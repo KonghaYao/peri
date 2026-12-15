@@ -53,7 +53,7 @@ Do not widen permissions or claim unrun checks succeeded.
 Each assignment has one role and a fresh instance. Execution includes locating code,
 local decisions, test code, and self-checks. Independent verification uses a fresh
 verifier when risk or the user requires it. Planner and explorer are not implementers.
-Assign a local, web or mixed read-only investigation to one explorer. Provide the question and the evidence needed. Use a command-capable execution stage for measurements or file delivery.
+Keep one investigation with one owner when the answer requires a shared trace or judgment. Split independent evidence questions that have distinct outputs into parallel branches. For local stable inputs, restrict the dispatched stage with a verified nonempty `allowedTools` list such as `["Read","Grep","Glob"]`; do not infer restricted tools from a bare agent type. Keep stages with unverified tool bounds, including applicable recovery, or conflicting host hooks out of the speculative read-only wave. Provide the question and required evidence. Use a command-capable execution stage for measurements or file delivery.
 A pure investigation or acceptance-only request does not require implementation.
 
 ## Task, resource, and version boundaries

@@ -508,3 +508,86 @@ fn declared_workspace_resource_templates_match_wire_values() {
         "v5 声明表的资源模板必须与 workspace wire 值逐字一致"
     );
 }
+
+#[test]
+fn build_teams_skill_and_versioned_role_use_existing_workspace_resources() {
+    const SKILL: &str = "skill://builtin/build-teams/SKILL.md";
+    const ROLE: &str = "agent://project/project-contract-scout/agent.md";
+    const NEXT: &str = "agent://project/project-contract-scout-v2/agent.md";
+    let cwd = tempdir();
+    let root = cwd.path().join(".claude/agents");
+    let input = WorkspaceResourcesInput::new()
+        .with_agent_root(ResourceRoot::new(root.clone(), ResourceScope::Project));
+    let provider = WorkspaceResourceProvider::new(cwd.path(), input.clone());
+    let skill = provider
+        .get_skill(SKILL)
+        .expect("build-teams is discoverable");
+    assert_eq!(skill.skill.uri, SKILL);
+    let record = provider
+        .read(SKILL)
+        .expect("registered built-in is readable");
+    let ResourceBody::Text(content) = record.body else {
+        panic!("the skill must be a Markdown resource");
+    };
+    let frontmatter = peri_mcp_common::agent_definition::frontmatter::frontmatter_json(&content)
+        .expect("skill frontmatter");
+    assert_eq!(frontmatter["userInvocable"], true);
+
+    fn role_example(markdown: &str) -> String {
+        let normalized = markdown.replace("\r\n", "\n");
+        let (_, rest) = normalized
+            .split_once("```markdown\n")
+            .expect("role template opening fence");
+        let (sample, _) = rest
+            .split_once("\n```")
+            .expect("role template closing fence");
+        sample.to_owned()
+    }
+
+    let lf = content.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    let sample = role_example(&lf);
+    assert_eq!(
+        role_example(&crlf),
+        sample,
+        "Windows checkout must parse identically"
+    );
+    write(&root.join("project-contract-scout.md"), sample.as_bytes());
+    assert!(provider.list_resources().iter().any(|r| r.uri == ROLE));
+    let role = provider
+        .read(ROLE)
+        .expect("project agent resolves to template");
+    let ResourceBody::Text(text) = role.body else {
+        panic!("the role must be text");
+    };
+    assert_eq!(text, sample);
+    let fields = peri_mcp_common::agent_definition::frontmatter::frontmatter_json(&text)
+        .expect("role frontmatter");
+    assert_eq!(fields["name"], "project-contract-scout");
+    assert_eq!(fields["model"], "inherit");
+    assert_eq!(fields["tools"], serde_json::json!(["Read", "Grep", "Glob"]));
+    for forbidden in ["permissionMode", "hooks", "mcpServers"] {
+        assert!(!fields.contains_key(forbidden));
+    }
+
+    let revision = sample.replace(
+        "name: project-contract-scout",
+        "name: project-contract-scout-v2",
+    );
+    write(
+        &root.join("project-contract-scout-v2.md"),
+        revision.as_bytes(),
+    );
+    let next = provider
+        .read(NEXT)
+        .expect("new revision is separately discoverable");
+    assert_ne!(next.digest, role.digest);
+    assert_eq!(provider.read(ROLE).unwrap().digest, role.digest);
+
+    let disabled = WorkspaceResourceProvider::new(cwd.path(), input.with_disable_bundled(true));
+    assert!(disabled.get_skill(SKILL).is_err());
+    assert!(
+        disabled.read(ROLE).is_ok(),
+        "bundled skills do not own project agents"
+    );
+}
