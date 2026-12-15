@@ -21,6 +21,18 @@ pub use peri_acp_types::frozen::{
 
 pub use peri_acp_types::meta_harness::ChainSlot;
 
+/// Runtime-only deny key for an ACP-restored hidden child using the main assembler.
+/// The frozen AgentsMd contribution stays active; this is not a chain slot.
+pub const RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED: &str =
+    "@runtime/restored-child-project-instruction-refresh";
+
+/// Shared by automatic chain assembly and the manual compact command.
+#[must_use]
+pub fn project_instruction_refresh_allowed(disabled: &std::collections::HashSet<String>) -> bool {
+    !disabled.contains(ChainSlot::AgentsMd.name())
+        && !disabled.contains(RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED)
+}
+
 /// The contract declaration preserves production hook order across executors.
 #[must_use]
 pub fn production_blueprint() -> Vec<ChainSlot> {

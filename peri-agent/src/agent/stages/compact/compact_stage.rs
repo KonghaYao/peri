@@ -503,7 +503,10 @@ pub(super) async fn compact_core(
                 );
                 // P1-3: 直接操作 StageContext.token_tracker
                 ctx.compact.token_tracker.write().reset();
-                // 注：token_tracker reset 为只读 token 操作，无需 drain recall
+                ctx.runtime
+                    .middleware_chain
+                    .run_after_applied_full_compact(&ctx.session.turn.cancel_token)
+                    .await;
             }
 
             // 每次 Started 都须闭合；失败/无变更不能伪装成 MessagesCompacted。

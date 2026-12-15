@@ -518,3 +518,41 @@ fn local_document_read_failure_is_isolated_from_main() {
     assert!(bundle.local.is_none(), "编码非法的 local 不贡献正文");
     assert!(!bundle.index.documents[1].present);
 }
+
+#[cfg(unix)]
+#[test]
+fn live_instruction_refresh_rejects_special_and_external_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("private");
+    std::fs::write(&external, "OUTSIDE_REFRESH_SENTINEL").unwrap();
+    let candidate = root.join("AGENTS.md");
+    std::os::unix::fs::symlink(&external, &candidate).unwrap();
+    assert!(matches!(
+        super::scan_verified(&root, &root, &super::ResourceBudget::default(), &[]),
+        Err(super::ResourceError::Denied),
+    ));
+    std::fs::remove_file(&candidate).unwrap();
+    // rustix 1.x 的 mkfifoat/mknodat 在 Apple 目标被排除，改用 POSIX mkfifo
+    // 工具在 macOS/Linux 的 Unix 目标上统一创建 FIFO。
+    let status = std::process::Command::new("mkfifo")
+        .arg(&candidate)
+        .status()
+        .expect("mkfifo 必须可执行");
+    assert!(status.success(), "创建 FIFO 失败：{status}");
+    assert!(matches!(
+        super::scan_verified(&root, &root, &super::ResourceBudget::default(), &[]),
+        Err(super::ResourceError::Io),
+    ));
+    std::fs::remove_file(&candidate).unwrap();
+    std::fs::write(&candidate, "IN_ROOT_REFRESH_SENTINEL").unwrap();
+    assert!(
+        super::scan_verified(&root, &root, &super::ResourceBudget::default(), &[])
+            .unwrap()
+            .main
+            .unwrap()
+            .text
+            .contains("IN_ROOT_REFRESH_SENTINEL")
+    );
+}

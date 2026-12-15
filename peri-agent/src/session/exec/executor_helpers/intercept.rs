@@ -72,6 +72,7 @@ pub struct InterceptRequest<'request> {
     /// 会话级 goal 控制面（手动 `/compact` 硬记忆的运行时来源）。
     pub goal_controller: Option<Arc<dyn peri_acp_types::goal::GoalController>>,
     pub mcp_pool: Option<Arc<dyn peri_acp_types::ports::McpPoolPort>>,
+    pub refresh_project_instructions: bool,
     /// 会话级后台结果处理责任；`/compact` 必须据此保护未覆盖的终态通知。
     pub async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
     // ── 注入面（L5 依赖反转）──
@@ -249,6 +250,16 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
         Arc::new(commit_state.clone()),
     );
     if let Some(pool) = req.mcp_pool.clone() {
+        if req.refresh_project_instructions {
+            deps.insert(
+                std::any::TypeId::of::<
+                    crate::session::exec::compact_pipeline::ProjectInstructionRefresh,
+                >(),
+                Arc::new(
+                    crate::session::exec::compact_pipeline::ProjectInstructionRefresh(pool.clone()),
+                ),
+            );
+        }
         deps.insert(
             std::any::TypeId::of::<Arc<dyn peri_acp_types::ports::McpPoolPort>>(),
             Arc::new(pool),

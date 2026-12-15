@@ -274,6 +274,25 @@ impl Default for PeripheralTasks {
 /// `McpClientPool`，路径不变。
 #[async_trait::async_trait]
 pub trait McpPoolPort: Any + Send + Sync {
+    /// Refresh only the project instruction contribution after a durable Full Compact.
+    /// An unavailable provider must leave the previous snapshot intact.
+    async fn refresh_project_instructions(
+        &self,
+        _session_id: &str,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Session-scoped live replacement. `Some` with both documents empty is an
+    /// explicit deletion; `None` preserves the immutable admission snapshot.
+    fn refreshed_project_instructions(
+        &self,
+        _session_id: &str,
+    ) -> Option<Arc<crate::workspace_resources::ProjectInstructionSnapshot>> {
+        None
+    }
+
     /// Control a server in this pool after the host has admitted the session request.
     async fn control_mcp(
         self: Arc<Self>,

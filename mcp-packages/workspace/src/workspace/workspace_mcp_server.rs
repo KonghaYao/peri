@@ -509,7 +509,7 @@ impl ServerHandler for WorkspaceMcpServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         if request.uri.starts_with("peri-output://") {
             let outputs = Arc::clone(&self.outputs);
@@ -540,7 +540,8 @@ impl ServerHandler for WorkspaceMcpServer {
             ));
         };
         let uri = request.uri.clone();
-        let payload = tokio::task::spawn_blocking(move || provider.read(&uri))
+        let verify = verify_instruction_request(&context);
+        let payload = tokio::task::spawn_blocking(move || provider.read_for_request(&uri, verify))
             .await
             .map_err(|_| McpError::internal_error("resource read failed", None))?
             .map_err(map_resource_read_error)?;
@@ -871,6 +872,14 @@ impl ServerHandler for WorkspaceMcpServer {
 /// - `NotFound`：合法 URI 但目标不存在或未公开 → `-32002`（MCP core 的
 ///   resource not found）；
 /// - `Budget` / `Io`：服务器侧拒绝或失败 → `-32603`。
+fn verify_instruction_request(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .meta
+        .get(peri_acp_types::workspace_resources::META_KEY_VERIFY_PROJECT_INSTRUCTIONS)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 pub(super) fn map_resource_read_error(error: ResourceError) -> McpError {
     match error {
         ResourceError::InvalidUri | ResourceError::Denied => {

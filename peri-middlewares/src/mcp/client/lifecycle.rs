@@ -420,6 +420,7 @@ impl McpClientPool {
         }
         self.lifecycle
             .store(1, std::sync::atomic::Ordering::Release);
+        self.project_instruction_overlays.write().clear();
         // 关闭事务开始：未完成的首次加载 attempt 先取消并唤醒等待方；
         // 受管任务随后由 task owner 统一终止，迟到结果无法提交。
         self.control.cancel_load_attempts();

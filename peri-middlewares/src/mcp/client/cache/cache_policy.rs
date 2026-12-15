@@ -170,7 +170,49 @@ impl McpClientPool {
         peer: &Peer<RoleClient>,
     ) -> Result<(ReadResourceResult, Option<ConnectionCacheTicket>), rmcp::service::ServiceError>
     {
+        self.read_resource_with_meta(server_name, uri, peer, None)
+            .await
+    }
+
+    pub(in crate::mcp::client) async fn read_resource_with_meta(
+        &self,
+        server_name: &str,
+        uri: &str,
+        peer: &Peer<RoleClient>,
+        fresh: Option<rmcp::model::RequestMetaObject>,
+    ) -> Result<(ReadResourceResult, Option<ConnectionCacheTicket>), rmcp::service::ServiceError>
+    {
         let connection = self.capture_cache_connection(server_name, peer)?;
+        if let Some(meta) = fresh {
+            use super::super::output_store::PendingWorkspaceRequest;
+            use rmcp::{
+                model::{ClientRequest, ReadResourceRequest, ServerResult},
+                service::{PeerRequestOptions, ServiceError},
+            };
+
+            // rmcp keys its own fresh AND stale response cache by URI only.
+            // The same standard MCP request must bypass that cache as well.
+            let request = peer
+                .send_request_with_option(
+                    ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
+                        ReadResourceRequestParams::new(uri).with_meta(meta),
+                    )),
+                    PeerRequestOptions::no_options(),
+                )
+                .await?;
+            let pending = PendingWorkspaceRequest::new(
+                peer,
+                request.id.clone(),
+                "workspace instruction read cancelled",
+            );
+            let response = request.await_response().await;
+            pending.complete();
+            let ServerResult::ReadResourceResult(result) = response? else {
+                return Err(ServiceError::UnexpectedResponse);
+            };
+            self.require_cache_connection_current(&connection)?;
+            return Ok((result, None));
+        }
         if uri.starts_with("peri-output://") || !self.connection_cache_allowed(&connection) {
             let result = peer
                 .read_resource(ReadResourceRequestParams::new(uri))

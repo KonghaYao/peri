@@ -197,6 +197,26 @@ pub(crate) struct Wire {
 
 impl Wire {
     pub(crate) async fn connect(handler: impl ServerHandler) -> Self {
+        Self::connect_with(handler, None).await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn connect_cache_capable(handler: impl ServerHandler) -> Self {
+        // SEP-2549 TTL/scope hints are intentionally stripped on legacy wire.
+        Self::connect_with(
+            handler,
+            Some(rmcp::ClientLifecycleMode::Auto {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+                legacy_version: None,
+            }),
+        )
+        .await
+    }
+
+    async fn connect_with(
+        handler: impl ServerHandler,
+        lifecycle: Option<rmcp::ClientLifecycleMode>,
+    ) -> Self {
         let (client_io, server_io) = tokio::io::duplex(8192);
         let server = tokio::spawn(async move {
             handler
@@ -207,17 +227,21 @@ impl Wire {
                 .await
                 .unwrap();
         });
-        let client = tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::mcp::client::PeriClientHandler::new(
-                crate::mcp::client::mcpp_client_info_for_profile(
-                    &crate::mcp::apps::McpCapabilityProfile::disabled(),
-                ),
-                None,
-                None,
-            )
-            .serve(client_io),
-        )
+        let handler = crate::mcp::client::PeriClientHandler::new(
+            crate::mcp::client::mcpp_client_info_for_profile(
+                &crate::mcp::apps::McpCapabilityProfile::disabled(),
+            ),
+            None,
+            None,
+        );
+        let client = tokio::time::timeout(Duration::from_secs(2), async {
+            match lifecycle {
+                Some(lifecycle) => {
+                    rmcp::serve_client_with_lifecycle(handler, client_io, lifecycle).await
+                }
+                None => handler.serve(client_io).await,
+            }
+        })
         .await
         .unwrap()
         .unwrap();

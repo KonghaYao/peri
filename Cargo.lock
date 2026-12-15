@@ -4187,6 +4187,7 @@ dependencies = [
  "peri-time",
  "regex",
  "rmcp",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "tempfile",

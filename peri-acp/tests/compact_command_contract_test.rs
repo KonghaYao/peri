@@ -59,6 +59,7 @@ async fn test_cancelled_compact_done_agrees_with_prompt_result() {
     let content = MessageContent::text("/compact");
     let result = intercept_immediate_command(InterceptRequest {
         mcp_pool: None,
+        refresh_project_instructions: false,
         async_result_mailbox: None,
         goal_controller: None,
         content: &content,

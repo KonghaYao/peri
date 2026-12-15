@@ -82,6 +82,7 @@ pub async fn run_pipeline(ctx: CommandContext) -> PipelineOutcome {
         .unwrap_or_default();
     // 手动压缩同样不得归档尚未被主模型响应覆盖的终态通知：保护集合来自会话
     // mailbox，Summary 只读取可归档历史。
+    let project_instructions = ctx.dep::<ProjectInstructionRefresh>();
     let protected = ctx
         .dep::<AsyncResultMailbox>()
         .map(|mailbox| mailbox.protected_snapshot())
@@ -404,6 +405,18 @@ pub async fn run_pipeline(ctx: CommandContext) -> PipelineOutcome {
         "compact: v2 run_compact 完成"
     );
 
+    if compact_result.outcome().is_full_applied() && !cancel_token.is_cancelled() {
+        if let Some(refresh) = project_instructions {
+            if let Err(error) = refresh
+                .0
+                .refresh_project_instructions(&session_id, &cancel_token)
+                .await
+            {
+                tracing::warn!(%error, "full compact kept the previous project instructions");
+            }
+        }
+    }
+
     // 阶段 6: 组装最终消息（从 transcript visible_messages 取）
     let assembled = assemble_compact_messages(&transcript, compact_result.summary.as_deref());
 
@@ -555,6 +568,8 @@ pub struct AssembledMessages {
 /// Phase 5 Step 4：错误/成功反馈统一经 `feedback` 字段返回（编排层
 /// emit_command_feedback 发射），本函数内零事件代码（CompactStarted /
 /// CompactCompleted 阶段信号除外）。
+pub(crate) struct ProjectInstructionRefresh(pub Arc<dyn peri_acp_types::ports::McpPoolPort>);
+
 pub async fn execute_compact(ctx: CommandContext) -> CommandResult {
     match run_pipeline(ctx).await {
         PipelineOutcome::Completed {

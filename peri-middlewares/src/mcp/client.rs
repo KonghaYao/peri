@@ -99,6 +99,7 @@ pub use types::{
 };
 
 mod ports;
+mod project_instruction_refresh;
 mod session_bindings;
 mod workspace_watch;
 

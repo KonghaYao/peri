@@ -80,6 +80,14 @@ pub const MIME_MARKDOWN: &str = "text/markdown";
 pub const MIME_TEXT: &str = "text/plain";
 /// `application/json`（指令索引等结构化文档）。
 pub const MIME_JSON: &str = "application/json";
+
+/// The complete project instruction contribution. An empty but successful snapshot
+/// explicitly replaces a previous contribution when the source files were deleted.
+#[derive(Debug, Clone)]
+pub struct ProjectInstructionSnapshot {
+    pub main: Option<String>,
+    pub local: Option<String>,
+}
 /// `application/octet-stream`（非 UTF-8 附件）。
 pub const MIME_OCTET_STREAM: &str = "application/octet-stream";
 
@@ -98,6 +106,9 @@ pub const META_KEY_SCOPE: &str = "io.peri/scope";
 pub const META_KEY_PLUGIN: &str = "io.peri/plugin";
 /// 内容 digest（`sha256:{64 位小写 hex}`，对**原始字节**计算）。
 pub const META_KEY_DIGEST: &str = "io.peri/digest";
+/// The existing instruction read route must distinguish failures from absence.
+/// The provider echoes this on the existing resources after verification.
+pub const META_KEY_VERIFY_PROJECT_INSTRUCTIONS: &str = "io.peri/verifyProjectInstructions";
 /// Agent 定义的 frontmatter JSON 对象（W5 冻结；逐字不改写，仅供宿主目录
 /// 投影推断 model tier / 写能力标签——**正文不随 metadata 公开**）。
 ///

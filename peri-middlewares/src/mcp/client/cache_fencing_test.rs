@@ -349,3 +349,119 @@ async fn delayed_skill_and_legacy_discovery_cannot_publish_or_cache_a_retired_co
         wire.close().await;
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_instruction_read_bypasses_both_caches_without_overwriting_them() {
+    use peri_acp_types::workspace_resources::{
+        INSTRUCTION_MAIN_URI, META_KEY_VERIFY_PROJECT_INSTRUCTIONS,
+    };
+    use peri_mcp_workspace::{WorkspaceMcpServer, WorkspaceResourcesInput};
+    use rmcp::model::{CacheScope, RequestMetaObject, ResourceContents};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The real workspace provider normally does not cache live files. Give
+    // its actual responses a TTL only here, to reproduce both stale caches.
+    struct CacheableWorkspace(WorkspaceMcpServer, Arc<AtomicUsize>);
+    impl ServerHandler for CacheableWorkspace {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            self.0.get_info()
+        }
+
+        async fn read_resource(
+            &self,
+            request: ReadResourceRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let mut response = self.0.read_resource(request, context).await?;
+            if let ReadResourceResponse::Complete(result) = &mut response {
+                result.ttl_ms = Some(60000);
+                result.cache_scope = Some(CacheScope::Public);
+            }
+            Ok(response)
+        }
+    }
+
+    fn check(result: &rmcp::model::ReadResourceResult, expected: &str) {
+        assert!(matches!(
+            result.contents.as_slice(),
+            [ResourceContents::TextResourceContents { text, .. }]
+                if text == expected
+        ));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let document = dir.path().join("AGENTS.md");
+    std::fs::write(&document, "wire-1").unwrap();
+    let server = WorkspaceMcpServer::new(dir.path().to_string_lossy(), None)
+        .with_resources(WorkspaceResourcesInput::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let wire = Wire::connect_cache_capable(CacheableWorkspace(server, calls.clone())).await;
+    let pool = McpClientPool::new_empty();
+    install_acp(&wire, &pool, "connection");
+    let peer = wire.client.peer();
+    assert!(peer.response_cache_config().await.enabled);
+    let uri = INSTRUCTION_MAIN_URI;
+
+    let (old, ticket) = pool
+        .read_resource_cached("server", uri, peer)
+        .await
+        .unwrap();
+    check(&old, "wire-1");
+    assert_eq!(
+        old.ttl_ms,
+        Some(60_000),
+        "cache-capable wire must carry TTL"
+    );
+    assert_eq!(old.cache_scope, Some(CacheScope::Public));
+    assert!(ticket.is_some(), "Peri cache must be eligible");
+    pool.cache_verified_resource("server", ticket, &old).await;
+    let origin = pool.cache_origin("server");
+    assert!(
+        pool.resource_cache
+            .get_json::<serde_json::Value>(&origin, "resources/read", uri)
+            .await
+            .is_some(),
+        "Peri cache must actually be warm"
+    );
+    std::fs::write(&document, "wire-2").unwrap();
+    let old_peer = peer
+        .read_resource(ReadResourceRequestParams::new(uri))
+        .await
+        .unwrap();
+    check(&old_peer, "wire-1");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "SDK cache must actually be warm"
+    );
+
+    let mut meta = RequestMetaObject::default();
+    meta.0
+         .0
+        .insert(META_KEY_VERIFY_PROJECT_INSTRUCTIONS.to_owned(), true.into());
+    let (fresh, ticket) = pool
+        .read_resource_with_meta("server", uri, peer, Some(meta))
+        .await
+        .unwrap();
+    check(&fresh, "wire-2");
+    assert!(
+        ticket.is_none(),
+        "fresh results never populate the Peri cache"
+    );
+
+    let old_peer = peer
+        .read_resource(ReadResourceRequestParams::new(uri))
+        .await
+        .unwrap();
+    check(&old_peer, "wire-1");
+    let (old_pool, _) = pool
+        .read_resource_cached("server", uri, peer)
+        .await
+        .unwrap();
+    check(&old_pool, "wire-1");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    pool.clients.write().clear();
+    wire.close().await;
+}

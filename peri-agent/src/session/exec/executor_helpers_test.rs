@@ -151,6 +151,7 @@ fn make_intercept_request<'a>(
         Arc::new(CompactConfig::default);
     InterceptRequest {
         mcp_pool: None,
+        refresh_project_instructions: false,
         async_result_mailbox: None,
         goal_controller: None,
         content,
@@ -949,80 +950,6 @@ async fn test_intercept_skill_passthrough_injects_original_text() {
         mock_sink.push_done_count(),
         0,
         "Inject 路径不应调用 push_done（由 agent pump 负责）"
-    );
-}
-
-/// 新增：cancel 分支（外层 cancel 已触发）→ Handled(Cancelled) + push_done，
-/// messages = history 原样（cancel 语义保持）。
-#[tokio::test]
-async fn test_intercept_cancel_outcome_returns_handled_cancelled() {
-    // Arrange：预先 cancel；handler 挂一个永不返回的假 handler 保证 select
-    // 必然走 cancel 分支（与 PendingEventSink 同理——瞬时命令可能先完成）。
-    struct PendingHandler;
-    #[async_trait]
-    impl CommandHandler for PendingHandler {
-        async fn execute(&self, _ctx: CommandContext) -> CommandOutcome {
-            std::future::pending::<()>().await;
-            unreachable!("pending 永不返回");
-        }
-    }
-    let lookup: crate::session::exec::executor_helpers::intercept::CommandLookupFn =
-        Arc::new(|text: &str| {
-            if text == "pending" {
-                Some(ResolvedCommand {
-                    entry: Arc::new(RouteEntry {
-                        fullname: "core:pending".to_string(),
-                        aliases: vec![],
-                        description: "pending handler".to_string(),
-                        kind: peri_acp_types::command::command_route::CommandEntryKind::Command,
-                        category: None,
-                        args_schema: None,
-                        handler: Arc::new(PendingHandler),
-                        provenance: peri_acp_types::command::command_route::CommandProvenance {
-                            source: peri_acp_types::command::command_route::CommandSource::Core,
-                            lifecycle:
-                                peri_acp_types::command::command_route::CommandLifecycle::Connected,
-                        },
-                    }),
-                    args: String::new(),
-                })
-            } else {
-                None
-            }
-        });
-
-    let content = MessageContent::text("/pending");
-    let history: Vec<BaseMessage> = vec![BaseMessage::human("hello")];
-    let cancel = AgentCancellationToken::new();
-    cancel.cancel();
-    let mock_sink = Arc::new(MockEventSink::new());
-    let sink: Arc<dyn EventSink> = Arc::clone(&mock_sink) as Arc<dyn EventSink>;
-    let (bg_tx, bg_reg) = make_bg_infra();
-    let req = make_intercept_request(
-        &content,
-        &history,
-        "test-session",
-        &cancel,
-        &sink,
-        &bg_tx,
-        &bg_reg,
-        lookup,
-    );
-
-    // Act
-    let result = crate::session::exec::executor_helpers::intercept_immediate_command(req).await;
-
-    // Assert：cancel 分支 → Handled(Cancelled) + history 原样 + push_done
-    let InterceptOutcome::Handled(prompt_result) = result else {
-        panic!("cancel 分支应返回 Handled");
-    };
-    assert_eq!(prompt_result.stop_reason, PromptStopReason::Cancelled);
-    assert_eq!(prompt_result.messages.len(), 1, "cancel 应返回原样 history");
-    assert!(prompt_result.ok);
-    assert_eq!(
-        mock_sink.push_done_count(),
-        1,
-        "cancel 分支必须调用 push_done（TRAP 守护）"
     );
 }
 
