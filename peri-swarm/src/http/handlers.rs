@@ -680,7 +680,7 @@ fn official_resource(path: &str) -> &'static str {
         (status = 409, description = "`unsupported_contract`, `input_conflict`, `required_action_settled`, or `session_conflict`.", body = crate::http::openapi::ErrorEnvelope),
         (status = 413, description = "`request_too_large`; request body exceeds 8 MiB or a field exceeds its limit.", body = crate::http::openapi::ErrorEnvelope),
         (status = 415, description = "`invalid_content_type`; JSON body requires `Content-Type: application/json`.", body = crate::http::openapi::ErrorEnvelope),
-        (status = 502, description = "`upstream_unavailable`; approval delivery to the host failed.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 502, description = "`upstream_unavailable` when approval delivery to the host fails, or `session_resume_required` (details.operation = `session_resume_required`) when a cancel event is submitted without a live host while a persisted unfinished turn still requires resume.", body = crate::http::openapi::ErrorEnvelope),
         (status = 503, description = "`queue_unavailable`, `required_action_settlement_failed`, or store unavailable.", body = crate::http::openapi::ErrorEnvelope)
     )
 )]

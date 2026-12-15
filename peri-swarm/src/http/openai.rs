@@ -381,20 +381,20 @@ pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, S
     ),
     request_body(
         content = crate::http::openapi::ChatCompletionsRequest,
-        description = "OpenAI chat completions body; `model` must name a configured profile alias, other fields are forwarded unchanged."
+        description = "OpenAI chat completions body; `model` must name a configured profile alias, other fields are forwarded unchanged. Parsed from raw JSON bytes, so the request `Content-Type` header is not checked."
     ),
     responses(
         (status = 200, description = "Upstream 2xx response relayed as-is (status mirrors upstream, usually 200). Response headers forwarded: `content-type`, `cache-control`, `retry-after`, `x-request-id`.", content(
             (crate::http::openapi::ChatCompletionResponse = "application/json"),
             (String = "text/event-stream")
         )),
-        (status = 400, description = "`invalid_input`, `invalid_content_type`, `unsupported_beta`, or a gateway request-shape rejection.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 400, description = "`invalid_input`, `invalid_request`, `unsupported_beta`, or a gateway request-shape rejection.", body = crate::http::openapi::ErrorEnvelope),
         (status = 401, description = "`unauthorized`; missing or invalid deployment Bearer key.", body = crate::http::openapi::ErrorEnvelope),
         (status = 404, description = "`passthrough_disabled` when the passthrough is off, or `model_not_found` for an unknown alias.", body = crate::http::openapi::ErrorEnvelope),
         (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
         (status = 409, description = "`unsupported_contract` for an invalid `x-peri-swarm-expect` header.", body = crate::http::openapi::ErrorEnvelope),
-        (status = 413, description = "`request_too_large`; request body exceeds 8 MiB or the upstream rejected it as too large.", body = crate::http::openapi::ErrorEnvelope),
-        (status = 415, description = "`invalid_content_type`; non-empty body requires a JSON content type.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 413, description = "`request_too_large` when the request body exceeds 8 MiB, or `invalid_input` when the upstream rejected it as too large.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 422, description = "`invalid_input`; the upstream model gateway rejected the request with 422 (body withheld).", body = crate::http::openapi::ErrorEnvelope),
         (status = 429, description = "`rate_limited`; upstream throttling with `Retry-After` preserved.", body = crate::http::openapi::ErrorEnvelope),
         (status = 502, description = "`upstream_unavailable` (`operation: llm_gateway`) on connection failure or other upstream errors.", body = crate::http::openapi::ErrorEnvelope)
     )

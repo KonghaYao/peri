@@ -138,7 +138,26 @@ pub fn spec() -> utoipa::openapi::OpenApi {
     {
         api.info.license = None;
     }
+    tighten_sse_payload_schemas(&mut api);
     api
+}
+
+/// `ItemView` and `ItemDelta` serialize disjoint field sets. utoipa 6 has no
+/// container-level `additional_properties` override, so mark both strict here:
+/// a persisted `ItemView` must not also satisfy the `ItemDelta` branch.
+fn tighten_sse_payload_schemas(api: &mut utoipa::openapi::OpenApi) {
+    let Some(components) = api.components.as_mut() else {
+        return;
+    };
+    for name in ["ItemView", "ItemDelta"] {
+        if let Some(utoipa::openapi::RefOr::T(utoipa::openapi::Schema::Object(object))) =
+            components.schemas.get_mut(name)
+        {
+            object.additional_properties = Some(Box::new(
+                utoipa::openapi::schema::AdditionalProperties::FreeForm(false),
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

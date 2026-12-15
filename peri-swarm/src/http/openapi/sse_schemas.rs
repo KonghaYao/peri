@@ -1,9 +1,11 @@
 //! OpenAPI 3.2 `itemSchema` model for the gateway SSE stream.
 //!
 //! Each item is one rendered SSE frame: `event`, optional `id` (persisted
-//! `item` rows only) and JSON `data`. `contentSchema` maps that string back to
-//! the exact payload type, and the `item` frame keeps both persisted
-//! [`ItemView`] and live [`ItemDelta`] payloads in a single `oneOf`.
+//! `item` rows and raw passthrough frames) and JSON `data`. `contentSchema`
+//! maps that string back to the exact payload type, and the `item` frame keeps
+//! both persisted [`ItemView`] and live [`ItemDelta`] payloads in a single
+//! `oneOf`. Raw frames exclude every known event name so the frame `oneOf` is
+//! mutually exclusive.
 
 use utoipa::openapi::schema::Type;
 use utoipa::openapi::{ObjectBuilder, OneOfBuilder, Ref, RefOr, Schema};
@@ -12,6 +14,9 @@ use utoipa::{PartialSchema, ToSchema};
 use crate::domain::{
     CreateSessionResponse, GapReason, ItemDelta, ItemView, OfficialEvent, TurnEvent,
 };
+
+/// Non-official SSE event names emitted by the gateway itself.
+pub const FIXED_EVENT_NAMES: [&str; 5] = ["item", "turn", "gap", "heartbeat", "session"];
 
 /// Official event names, matching `OfficialEvent`'s serde `type` tag.
 pub const OFFICIAL_EVENT_NAMES: [&str; 16] = [
@@ -32,6 +37,33 @@ pub const OFFICIAL_EVENT_NAMES: [&str; 16] = [
     "agent.session.failed",
     "error",
 ];
+
+/// Every event name claimed by a dedicated frame branch.
+#[must_use]
+pub fn known_event_names() -> Vec<&'static str> {
+    FIXED_EVENT_NAMES
+        .iter()
+        .chain(OFFICIAL_EVENT_NAMES.iter())
+        .copied()
+        .collect()
+}
+
+fn raw_event_schema() -> RefOr<Schema> {
+    // utoipa 6 has no typed `not` keyword; `Extensions` serializes raw JSON
+    // Schema members, so the frame branches stay mutually exclusive.
+    let mut extensions = utoipa::openapi::extensions::Extensions::default();
+    extensions.insert(
+        "not".to_owned(),
+        serde_json::json!({ "enum": known_event_names() }),
+    );
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .description(Some(
+            "Opaque event name forwarded verbatim from a newer actor frame; never one of the known gateway event names.",
+        ))
+        .extensions(Some(extensions))
+        .into()
+}
 
 fn single_event(name: &str) -> RefOr<Schema> {
     ObjectBuilder::new()
@@ -55,20 +87,28 @@ fn json_data<T: ToSchema>() -> RefOr<Schema> {
         .into()
 }
 
-fn frame(event: RefOr<Schema>, data: RefOr<Schema>, id: bool, description: &str) -> RefOr<Schema> {
+fn frame(
+    event: RefOr<Schema>,
+    data: RefOr<Schema>,
+    id_description: Option<&str>,
+    description: &str,
+) -> RefOr<Schema> {
     let mut builder = ObjectBuilder::new()
         .schema_type(Type::Object)
         .description(Some(description))
         .property("event", event)
         .property("data", data)
         .required("event")
-        .required("data");
-    if id {
+        .required("data")
+        .additional_properties(Some(
+            utoipa::openapi::schema::AdditionalProperties::FreeForm(false),
+        ));
+    if let Some(id_description) = id_description {
         builder = builder.property(
             "id",
             ObjectBuilder::new()
                 .schema_type(Type::String)
-                .description(Some("SSE id. Present only on persisted item frames.")),
+                .description(Some(id_description)),
         );
     }
     builder.into()
@@ -86,11 +126,11 @@ fn item_frame() -> RefOr<Schema> {
                     .item(Ref::from_schema_name("ItemDelta")),
             ))
             .description(Some(
-                "Persisted ItemView (`id` present, `seq` field) or live delta ItemDelta (`id` absent, no `seq`).",
+                "Persisted ItemView (`seq` and `truncated` fields present; frame carries SSE `id`) or live delta ItemDelta (same payload `id`, no `seq`/`truncated`; frame has no SSE `id`).",
             ))
             .into(),
-        true,
-        "Persisted item row or live delta; same event name, distinguished by the `seq` field and SSE `id`.",
+        Some("SSE id equal to the persisted item `seq`; present only on persisted ItemView frames, absent on live delta frames."),
+        "Persisted item row or live delta; same event name, distinguished by the `seq`/`truncated` fields and SSE `id`.",
     )
 }
 
@@ -98,7 +138,7 @@ fn turn_frame() -> RefOr<Schema> {
     frame(
         single_event("turn"),
         json_data::<TurnEvent>(),
-        false,
+        None,
         "Gateway turn lifecycle: started, completed or failed.",
     )
 }
@@ -107,7 +147,7 @@ fn gap_frame() -> RefOr<Schema> {
     frame(
         single_event("gap"),
         json_data::<GapPayload>(),
-        false,
+        None,
         "Terminal subscription gap; reconnect from the last persisted item seq.",
     )
 }
@@ -116,7 +156,7 @@ fn heartbeat_frame() -> RefOr<Schema> {
     frame(
         single_event("heartbeat"),
         json_data::<HeartbeatPayload>(),
-        false,
+        None,
         "Periodic keepalive carrying the session's current maximum item seq.",
     )
 }
@@ -125,7 +165,7 @@ fn session_frame() -> RefOr<Schema> {
     frame(
         single_event("session"),
         json_data::<CreateSessionResponse>(),
-        false,
+        None,
         "Initial frame of POST /v1/agents/sessions?stream=true only; never emitted by GET .../events.",
     )
 }
@@ -141,27 +181,22 @@ fn official_frame() -> RefOr<Schema> {
                 "JSON-encoded OfficialEvent. When include_obfuscation is enabled, the JSON object also carries a connection-local `obfuscation` string.",
             ))
             .into(),
-        false,
+        None,
         "Official AgentSessionEvent frame; event name equals the payload `type` field.",
     )
 }
 
 fn raw_frame() -> RefOr<Schema> {
     frame(
-        ObjectBuilder::new()
-            .schema_type(Type::String)
-            .description(Some(
-                "Opaque event name forwarded verbatim from a newer actor frame.",
-            ))
-            .into(),
+        raw_event_schema(),
         ObjectBuilder::new()
             .schema_type(Type::String)
             .description(Some(
                 "Raw data payload forwarded verbatim; not necessarily JSON.",
             ))
             .into(),
-        true,
-        "Decode-failure passthrough frame; never generated by current gateway events.",
+        Some("SSE id carried by the original raw frame; present only when that frame supplied a numeric id."),
+        "Decode-failure passthrough frame from a newer actor event family; its event name excludes every known gateway event name.",
     )
 }
 

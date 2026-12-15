@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::spec;
+use super::sse_schemas::{known_event_names, FIXED_EVENT_NAMES, OFFICIAL_EVENT_NAMES};
 
 fn spec_value() -> Value {
     serde_json::to_value(spec()).expect("OpenAPI document serializes to JSON")
@@ -17,6 +18,10 @@ fn yaml_text() -> String {
         yaml.push('\n');
     }
     yaml
+}
+
+fn normalize_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 fn spec_path() -> PathBuf {
@@ -416,6 +421,85 @@ fn sse_responses_use_item_schema_with_full_payloads() {
         })
         .collect();
     assert_eq!(payload_types, event_names);
+
+    // Raw frames exclude every known event name so only one frame branch matches.
+    let raw_event = &schemas["SseRawFrame"]["properties"]["event"];
+    let rejected: BTreeSet<&str> = raw_event["not"]["enum"]
+        .as_array()
+        .expect("raw event not.enum")
+        .iter()
+        .map(|value| value.as_str().expect("rejected event name"))
+        .collect();
+    let expected_rejected: BTreeSet<&str> = known_event_names().into_iter().collect();
+    assert_eq!(rejected, expected_rejected);
+    assert_eq!(
+        expected_rejected.len(),
+        FIXED_EVENT_NAMES.len() + OFFICIAL_EVENT_NAMES.len()
+    );
+    assert!(raw_event.get("enum").is_none());
+
+    // ItemView and ItemDelta have disjoint field sets and must be strict objects.
+    for payload in ["ItemView", "ItemDelta"] {
+        assert_eq!(
+            schemas[payload]["additionalProperties"],
+            serde_json::json!(false),
+            "{payload} must reject fields outside its wire shape"
+        );
+    }
+    let item_description = schemas["SseItemFrame"]["properties"]["data"]["description"]
+        .as_str()
+        .expect("item data description");
+    assert!(item_description.contains("same payload `id`"));
+    assert!(item_description.contains("no `seq`/`truncated`"));
+    let raw_id_description = schemas["SseRawFrame"]["properties"]["id"]["description"]
+        .as_str()
+        .expect("raw id description");
+    assert!(raw_id_description.contains("numeric id"));
+}
+
+#[test]
+fn openai_passthrough_statuses_match_implementation() {
+    let spec = spec_value();
+    let operation = &spec["paths"]["/v1/chat/completions"]["post"];
+    let responses = operation["responses"].as_object().expect("responses");
+    assert!(!responses.contains_key("415"));
+    assert!(responses.contains_key("422"));
+    assert!(responses["422"]["description"]
+        .as_str()
+        .expect("422 description")
+        .contains("invalid_input"));
+    let bad_request = responses["400"]["description"]
+        .as_str()
+        .expect("400 description");
+    assert!(!bad_request.contains("invalid_content_type"));
+    assert!(operation["requestBody"]["description"]
+        .as_str()
+        .expect("request body description")
+        .contains("Content-Type"));
+}
+
+#[test]
+fn session_resume_required_is_documented_on_session_mutations() {
+    let spec = spec_value();
+    for (method, path) in [
+        ("post", "/v1/agents/sessions/{logical_id}"),
+        ("delete", "/v1/agents/sessions/{logical_id}"),
+    ] {
+        let description = spec["paths"][path][method]["responses"]["502"]["description"]
+            .as_str()
+            .expect("502 description");
+        assert!(
+            description.contains("session_resume_required"),
+            "{method} {path}: {description}"
+        );
+    }
+    let submit = spec["paths"]["/v1/agents/sessions/{logical_id}/events"]["post"]["responses"]
+        ["502"]["description"]
+        .as_str()
+        .expect("submit 502 description");
+    assert!(submit.contains("session_resume_required"));
+    assert!(submit.contains("cancel"));
+    assert!(submit.contains("upstream_unavailable"));
 }
 
 #[test]
@@ -436,8 +520,16 @@ fn generated_yaml_matches_committed_reference() {
         )
     });
     assert_eq!(
-        committed,
-        yaml,
+        normalize_line_endings(&committed),
+        normalize_line_endings(&yaml),
         "docs/reference/peri-swarm.openapi.yaml is stale; regenerate with UPDATE_OPENAPI=1 cargo test -p peri-swarm --lib openapi"
     );
+}
+
+#[test]
+fn yaml_comparison_normalizes_crlf_checkout() {
+    let yaml = yaml_text();
+    let crlf = yaml.replace('\n', "\r\n");
+    assert_ne!(crlf, yaml);
+    assert_eq!(normalize_line_endings(&crlf), normalize_line_endings(&yaml));
 }
