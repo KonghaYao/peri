@@ -372,8 +372,8 @@ fn test_subagent_selection_guide_has_no_specific_mapping() {
         "Selection Guide 不应含具体任务→agent 映射"
     );
     assert!(
-        result
-            .contains("`readonly` agents may run concurrently, `writes` agents must be sequenced"),
+        result.contains("Follow any available `[access]` tags.")
+            && result.contains("Overlap read-only agents only on stable inputs"),
         "按 access 标签并行化的通用原则应保留"
     );
 }

@@ -332,6 +332,40 @@ async fn agent_definition_without_a_resource_face_reports_a_gap() {
 }
 
 #[tokio::test]
+async fn build_teams_project_role_loads_with_built_in_agents_disabled() {
+    const ROLE: &str = "project-contract-scout";
+    let dir = tempfile::tempdir().unwrap();
+    let roles = dir.path().join(".claude/agents");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::fs::write(
+        roles.join("project-contract-scout.md"),
+        "---\nname: project-contract-scout\ndescription: Project contract scout\nmodel: inherit\ntools: [Read, Grep, Glob]\n---\nRead the scoped project sources.\n",
+    )
+    .unwrap();
+    let fixture = crate::mcp::agent_face_fixture::AgentFaceFixture::connect(dir.path()).await;
+    let catalog = fixture.registry.local_catalog(false);
+    let entry = catalog.iter().find(|entry| entry.id == ROLE).unwrap();
+    assert_eq!(entry.uri, "agent://project/project-contract-scout/agent.md");
+    assert!(!entry.can_mutate);
+    let cwd = dir.path().to_str().unwrap();
+    let mut tool = tool_with_built_ins_disabled(cwd)
+        .with_mcp_agents(Some(Arc::clone(&fixture.registry)), None);
+    tool.parent_tools = Arc::new(
+        ["Read", "Grep", "Glob", "Write", "Bash", "Kanban", "Agent"]
+            .into_iter()
+            .map(make_tool)
+            .collect(),
+    );
+    let definition = tool.load_agent_def(ROLE).await.unwrap();
+    let child = tool
+        .build_agent_from_def(&definition, ROLE, cwd, None)
+        .await
+        .unwrap();
+    let names: Vec<_> = child.tools.iter().map(|tool| tool.name()).collect();
+    assert_eq!(names, ["Read", "Grep", "Glob"]);
+}
+
+#[tokio::test]
 async fn built_in_policy_is_enforced_by_the_registry_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();

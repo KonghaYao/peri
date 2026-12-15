@@ -453,9 +453,10 @@ fn active_mode_keeps_whitelist_and_original_agent() {
         "提示词必须声明单交付物是一次 executor 分派加独立 verifier: {contribution}"
     );
     assert!(
-        contribution.contains("read-only executor `Agent` task")
+        contribution.contains("perform the `ultracode` capability preflight")
+            && contribution.contains("This is not an executor")
             && contribution.contains("cannot call `mcp_read_resource` directly"),
-        "提示词必须声明 ultracode 预检使用只读 executor Agent 且不直接调用 mcp_read_resource: {contribution}"
+        "提示词必须声明 ultracode 预检使用只读 Agent 且不直接调用 mcp_read_resource: {contribution}"
     );
     assert!(
         contribution.contains("directly or as `Workflow` stages"),
@@ -840,4 +841,20 @@ fn face_does_not_synthesize_tools_for_closed_capabilities() {
         error.to_string().contains("not found"),
         "关闭目标不得被解析: {error}"
     );
+}
+
+#[test]
+fn build_teams_hint_only_follows_active_coordinator_mode() {
+    let mode = Arc::new(CoordinatorMode::new(true));
+    let middleware = CoordinatorMiddleware::new(mode.clone());
+    assert!(middleware.prompt_contribution().is_none());
+    mode.set_active(true);
+    let prompt = middleware
+        .prompt_contribution()
+        .expect("active coordinator prompt");
+    assert!(prompt.contains("discover and load `build-teams` if available"));
+    assert!(prompt.contains("Delegate repository work"));
+    assert!(prompt.contains("do not register its receipt as an executor receipt"));
+    mode.set_active(false);
+    assert!(middleware.prompt_contribution().is_none());
 }
