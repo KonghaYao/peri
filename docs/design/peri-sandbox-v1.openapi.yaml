@@ -156,7 +156,7 @@ paths:
       - $ref: "#/components/parameters/SandboxId"
     post:
       operationId: callWorkspaceMcp
-      description: Streamable HTTP endpoint for the ready Workspace worker. MCP governs the JSON-RPC and SSE payloads.
+      description: Streamable HTTP endpoint for a registered workspace. A cold request can start the worker; concurrent first requests share startup. MCP governs the JSON-RPC and SSE payloads.
       requestBody:
         required: true
         content:

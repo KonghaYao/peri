@@ -381,6 +381,9 @@ fn active_mode_keeps_whitelist_and_original_agent() {
     assert!(contribution.contains("share the same Kanban"));
     assert!(contribution.contains("without copying"));
     assert!(contribution.contains("worker dispatch"));
+    assert!(contribution.contains("expected_attempts"));
+    assert!(contribution.contains("verifier_task_id"));
+    assert!(contribution.contains("skipped checks"));
     assert!(contribution.contains("Kanban"));
     assert!(
         contribution.contains("ReadContextArchive"),

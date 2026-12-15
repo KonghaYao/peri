@@ -1,6 +1,6 @@
 # ACP 协议与会话边界
 
-> Peri 仅支持 ACP v2。TUI、print、Swarm、SDK 和 [stdio](41-acp-stdio.md) 使用同一套握手和事件契约。
+> 状态：现行设计。Peri 仅支持 ACP v2。TUI、print、Swarm、SDK 和 [stdio](41-acp-stdio.md) 使用同一套握手和事件契约。
 
 ACP 让客户端提交意图、观察 Agent 和回答交互。Host 管理连接、会话装配和请求路由，Agent 通过 mailbox 执行，持久化服务保存历史。打开一个只读历史窗口不会启动任务。方法注册、wire 类型及事件映射分别见[请求路由](../../peri-acp/src/host/requests/request_dispatch.rs)、[协议契约](../../peri-acp-types/src/lib.rs)和[事件出口](../../peri-acp/src/event/)。
 
@@ -18,7 +18,7 @@ ACP 让客户端提交意图、观察 Agent 和回答交互。Host 管理连接�
 
 | 操作 | 客户端可以依赖的结果 |
 | --- | --- |
-| `session/new` / `session/fork` | 成功返回新会话身份。可信宿主可选择允许根会话预留 UUIDv7；身份冲突显式失败。 |
+| `session/new` / `session/fork` | 成功返回新会话身份。`session/fork` 是进程内 Host 操作，stdio 调用返回 `-32601`。可信宿主可选择允许根会话预留 UUIDv7；身份冲突显式失败。 |
 | `session/resume` | 按已保存的绑定装配已有身份。省略 `replayFrom` 只附着，`replayFrom: {"type":"start"}` 请求回放，首屏交付取决于历史能力。进入会话时才尝试必要的恢复。 |
 | `session/list` / `session/rename` | 列表查询持久会话，显式改名写入标题。自动标题优先异步生成；仅当冻结策略启用 `SessionTitle`、会话非 hidden、宿主未 shutdown、元数据可读写且写入成功时，生成失败（含 parse 拒绝）、超时、非正常结束响应、取消或首条输入被 seed 拒绝会用首条用户消息的规范化截断文本（纯附件或无文本输入为 `新会话`）写入确定性兜底标题。`SessionTitle=false`、shutdown 中断、元数据读取或写入失败、worker spawn 失败等情况可保持空标题。自动标题只填空值，或在本会话仍等于自身写入的兜底值时按值升级；不覆盖手工改名（含取消与改名竞态），浏览历史不生成标题。 |
 | `session/close` / `session/delete` | 前者释放运行与连接绑定，后者删除会话树。清理未完成须显式重试 close。 |
@@ -73,7 +73,7 @@ stdio 同时管理多个会话。进程内宿主按客户端的会话切换约�
 
 进程内客户端和已协商扩展的 SDK 从通知外层 `params._meta` 读取执行身份。开始时包含 `peri.requestId`、`peri.generation` 和 `peri.runKind`（`queued` 为队列执行，`execution` 为宿主执行）。从交互恢复的普通 `running` 不接管新的执行。仅同一根会话且 `peri.requestId` 匹配的 `idle` 结算这一轮。初次附着时的空闲快照和回放不结算执行。结束通知在执行结果、持久化与队列收尾后发布，随后才释放同一会话的执行锁。
 
-协商 `peri.extensions` 并成功附着会话后，stdio 客户端可用 `session/bg-tasks` 查询任务，以 `session/cancel-bg-task` 请求取消所属会话树的后台任务。请求携带 `sessionId` 和 `taskId`，任务归属由会话宿主检查。该操作不取消前台回合。
+协商 `peri.extensions` 并成功附着会话后，stdio 客户端可用 `session/bg-tasks` 查询任务，以 `session/cancel-bg-task` 请求取消所属会话树的后台任务。[查询和取消](../../peri-acp/src/host/requests/session_tasks.rs)都要提供 `sessionId`；仅取消还需要 `taskId`。任务归属由会话宿主检查。该操作不取消前台回合。
 
 整轮停止只发送一次 `session/cancel`。要定向停止队列中的某次执行，须在 `params._meta` 同时给出 `peri.requestId` 和 `peri.generation`。不完整、类型错误、未协商或过期的目标不产生副作用。单独撤回尚未写入历史的 stdio prompt 使用 `$/cancel_request` 及原 JSON-RPC 请求 id。
 

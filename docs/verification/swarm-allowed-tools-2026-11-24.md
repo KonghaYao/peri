@@ -3,7 +3,7 @@
 - 状态：**实现完成（本机 Mini / 进程内 host 验证通过）**；Cluster 形态、真实第三方 MCP server、Windows 未验证，见 §6。
 - 日期：2026-11-24（机器时钟）
 - 基线：`origin/main` = `a752200a4`（fetch 后）；分支 `fix/swarm-allowed-tools`。
-- 设计：[`swarm-allowed-tools-enforcement.md`](../../../peri-worktrees/swarm-audit/.peri/plans/swarm-allowed-tools-enforcement.md)（工作区外文件，仅本记录引用其结论）
+- 设计：`swarm-allowed-tools-enforcement.md`（工作区外文件，仅本记录引用其结论）
 - 契约：[调用方声明](../design/63-swarm-environments.md#调用方声明)、[Swarm README 的 P2 MCP 行](../../peri-swarm/README.md)
 - 范围：`peri-acp-types`（声明类型与解析）、`peri-acp`（`_meta` 消费）、`peri-swarm`（HTTP 准入 + `_meta` 转发/降级 + e2e）、`peri-middlewares`（桥接过滤 + 调用前复核 + 发现回退 + Host invoke 分类）。
 

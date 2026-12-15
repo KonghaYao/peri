@@ -32,7 +32,7 @@
 
 ## 就绪与停止
 
-[Rust 本地命令](../../peri-sandbox-service/src/local/)在工作区中拉起 worker，完成 MCP 握手后才交付连接信息。默认地址为 `127.0.0.1` 上系统分配的端口，路径为 `/mcp`。每次启动获得独立凭据。不要记录就绪消息的完整内容。
+[Rust 本地命令](../../peri-sandbox-service/src/local/)在工作区中拉起 worker，完成 MCP 握手后才交付连接信息。默认地址为 `127.0.0.1` 上系统分配的端口，路径为 `/mcp`。[本地路由](../../peri-sandbox-service/src/local/http.rs)注册 POST、GET 和 DELETE；[托管 v1](../../peri-sandbox-service/src/v1/mod.rs) 的 `/v1/sandboxes/{id}/mcp` 只注册 POST。每次本地启动获得独立凭据。不要记录就绪消息的完整内容。
 
 | 模式 | 就绪消息 | 停止 |
 | --- | --- | --- |

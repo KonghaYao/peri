@@ -30,13 +30,13 @@ const KANBAN_DESCRIPTION: &str = "Manage the persistent task → item board unde
 Actions:
 - create_task: create a pending task (title; optional description/priority/assignee/depends_on/acceptance/notes).
 - add_item: append one acceptance item to a task.
-- update_task: change fields or status. ready requires all dependencies done and at least one acceptance item. running requires executor_task_id + child_thread_id and increments attempts. verifying requires verifier_task_id. Replaying an existing receipt is safe, but conflicting dispatch ids are rejected. done requires every item done/skipped and at least one done. blocked/failed/cancelled require reason. Dependencies are mutable only in pending/ready/blocked/failed (a failed task can replace a cancelled dependency before returning to ready); items freeze when the task is done/cancelled.
+- update_task: change fields or status. ready requires all dependencies done and at least one acceptance item. running requires executor_task_id + child_thread_id and increments attempts. A new attempt reopens all checks. verifying requires a verifier_task_id distinct from executor_task_id. Replaying an existing receipt is safe, but conflicting dispatch ids are rejected. done requires every item done/skipped and at least one done. blocked/failed/cancelled require reason. Dependencies are mutable only in pending/ready/blocked/failed (a failed task can replace a cancelled dependency before returning to ready); items freeze when the task is done/cancelled.
 - update_item: change item status/text while its task is not done/cancelled.
 - get_task: view=summary (default) or full for the task brief, file references and acceptance items.
 - query: list tasks across the board; filters status/assignee/ready_only.
 
 Rules:
-1. Read the current card before updating your part. Use this tool for board changes, never edit the board files directly.
+1. Read the current card before updating your part. For add_item, update_item and update_task, send expected_attempts from the original assignment. If stale, reconcile with the parent; do not relabel old evidence. Use this tool for board changes, never edit the board files directly.
 2. A task must carry acceptance items before it can be ready; record dispatch references when moving to running/verifying.
 3. Keep execution and verification separate; never mark done before independent verification passes.
 4. Keep detailed briefs and evidence in workspace files. Put short instructions and relative file paths in notes, and a summary with evidence paths in result. Task titles are at most 40 characters and acceptance items at most 60 characters, each on one line; over-limit writes are rejected, so shorten the text instead of truncating.
@@ -205,6 +205,10 @@ impl BaseTool for KanbanTool {
                     "description": "The kanban operation to perform."
                 },
                 "task_id": { "type": "string", "description": "Task id (task-<uuid-v7>)." },
+                "expected_attempts": {
+                    "type": "integer", "minimum": 0, "maximum": 4294967295_u64,
+                    "description": "Optional task.attempts before add_item, update_item or update_task. A mismatch rejects the write, even on replay."
+                },
                 "item_id": { "type": "string", "description": "Acceptance item id (item-<uuid-v7>)." },
                 "title": { "type": "string", "description": "Task title (single line, max 40 characters)." },
                 "description": { "type": "string", "description": "Task description." },
@@ -348,6 +352,8 @@ struct CreateTaskArgs {
 #[serde(deny_unknown_fields)]
 struct AddItemArgs {
     task_id: String,
+    #[serde(default)]
+    expected_attempts: Option<u32>,
     /// 单行文本，≤ [`MAX_ITEM_TEXT_CHARS`] 字符。
     text: String,
     #[serde(default)]
@@ -358,6 +364,8 @@ struct AddItemArgs {
 #[serde(deny_unknown_fields)]
 struct UpdateTaskArgs {
     task_id: String,
+    #[serde(default)]
+    expected_attempts: Option<u32>,
     #[serde(default)]
     status: Option<TaskStatus>,
     /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
@@ -389,6 +397,8 @@ struct UpdateTaskArgs {
 #[serde(deny_unknown_fields)]
 struct UpdateItemArgs {
     task_id: String,
+    #[serde(default)]
+    expected_attempts: Option<u32>,
     item_id: String,
     #[serde(default)]
     status: Option<ItemStatus>,
@@ -485,7 +495,8 @@ struct TaskView {
 
 impl TaskView {
     fn new(task: &Task, done: &HashSet<&str>) -> Self {
-        let (stale, unverified) = dispatch_flags(task);
+        let active = matches!(task.status, TaskStatus::Running | TaskStatus::Verifying);
+        let stale = task.stale_dispatch();
         Self {
             id: task.id.clone(),
             title: task.title.clone(),
@@ -499,7 +510,7 @@ impl TaskView {
             attempts: task.attempts,
             blocked_by: task.blocked_by_in(done),
             stale_dispatch: stale,
-            unverified_dispatch: unverified,
+            unverified_dispatch: active && !stale,
             item_counts: ItemCounts::new(&task.items),
             executor_task_id: task.executor_task_id.clone(),
             child_thread_id: task.child_thread_id.clone(),
@@ -683,20 +694,6 @@ fn ready_candidates(board: &[Task], done: &HashSet<&str>) -> Vec<ReadyCandidate>
             priority: task.priority,
         })
         .collect()
-}
-
-fn dispatch_flags(task: &Task) -> (bool, bool) {
-    match task.status {
-        TaskStatus::Running => {
-            let complete = task.executor_task_id.is_some() && task.child_thread_id.is_some();
-            (!complete, complete)
-        }
-        TaskStatus::Verifying => {
-            let complete = task.verifier_task_id.is_some();
-            (!complete, complete)
-        }
-        _ => (false, false),
-    }
 }
 
 fn task_transition_error(task: &Task, next: TaskStatus) -> KanbanError {

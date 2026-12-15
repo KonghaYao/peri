@@ -15,6 +15,8 @@
 | [50 TUI 事件与视图](50-tui-data-flow.md) | 用户发出操作后，哪层更新界面，哪层持有事实？ | [对话工作台](51-tui-chat-workbench.md) · [流式 Markdown](53-tui-streaming-markdown.md) |
 | [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [65 Mini 与 Cluster 会话调度](65-swarm-session-scheduling.md) · [托管 API](61-swarm-managed-api.md) · [环境](63-swarm-environments.md) · [Vault 运行时](68-sandbox-vault-runtime.md) · [注册表与自动化](62-swarm-registry.md) |
 
+**跨层入口**　NSH 通过 [本机启动器](../../peri-nsh/bridge/README.md) 复用 Mini 的 [Managed Agents HTTP](61-swarm-managed-api.md)，不直接操作 TUI 或替代 ACP 宿主。Coordinator 的 [工作区看板](35-coordinator-kanban.md)、[会话任务](16-session-async-tasks.md) 与 [Workflow](30-workflow.md) 分别保存验收、运行和编排信息。
+
 **专门集成**　[70 长期记忆接入](70-memory-plugin.md) · [71 遥测导出](71-telemetry-export.md)。
 
 每章主文给出执行路径、责任归属与专题入口。子文档说明可观察行为、失败边界和验证位置。**现行设计**描述源码已采用的契约；**已批准目标**标出仍需实现或验收的部分。规模、跨平台和长时运行结论以注明版本和负载的验证记录为准。
@@ -23,4 +25,4 @@
 
 功能变更从[功能目录](../reference/feature-catalog.md)找到唯一契约，同步[验收映射](../verification/feature-acceptance.md)。L1–L4 对应可观察的用户结果，尚未复验的能力保留缺口。评级与 E2E 要求见[分级规则](../standards/features.md)和[测试标准](../standards/testing.md)。
 
-工程不变量由[标准索引](../standards/index.md)维护，源码入口见[代码索引](../code-index/)，实施和验收进度见[GitHub Issues](https://github.com/KonghaYao/peri/issues)。完整分区见[权威文档总入口](../README.md)。
+工程不变量由[标准索引](../standards/index.md)维护，源码入口见[代码索引](../code-index/README.md)，实施和验收进度见[GitHub Issues](https://github.com/KonghaYao/peri/issues)。完整分区见[权威文档总入口](../README.md)。

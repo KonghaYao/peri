@@ -108,3 +108,45 @@ async fn invocation_meta_session_owns_created_tasks() {
 
     pair.shutdown().await;
 }
+
+#[tokio::test]
+async fn late_acceptance_over_mcp_cannot_change_another_connections_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = connect(KanbanMcpServer::new(directory.path())).await;
+    let reviewer = connect(KanbanMcpServer::new(directory.path())).await;
+    let peer = owner.peer();
+    let created = call_json(
+        &peer,
+        "Kanban",
+        json!({
+            "action":"create_task", "title":"Proof", "acceptance":["Check assumptions"]
+        }),
+    )
+    .await;
+    let id = &created["task"]["id"];
+    let mut launch = json!({"action":"update_task", "task_id":id, "status":"ready"});
+    call_json(&peer, "Kanban", launch.clone()).await;
+    launch["status"] = json!("running");
+    launch["executor_task_id"] = json!("bg-a");
+    launch["child_thread_id"] = json!("child-a");
+    launch["expected_attempts"] = json!(0);
+    call_json(&peer, "Kanban", launch).await;
+    let before = read_json(&peer, KANBAN_SNAPSHOT_URI).await;
+    let item = &before["snapshot"]["tasks"][0]["items"][0]["id"];
+    let stale = reviewer
+        .peer()
+        .call_tool(call(
+            "Kanban",
+            json!({
+                "action":"update_item", "task_id":id, "item_id":item,
+                "status":"done", "expected_attempts":0
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true));
+    assert!(first_text(&stale).unwrap().contains("expected_attempts"));
+    assert_eq!(read_json(&peer, KANBAN_SNAPSHOT_URI).await, before);
+    reviewer.shutdown().await;
+    owner.shutdown().await;
+}

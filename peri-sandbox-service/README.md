@@ -60,23 +60,22 @@ Sandbox API v1 管理多个工作区，并可在 Linux 上启用 Vault 私桥。
 再配 `version_prefix` / `matching`；不要对 agent 与 sandbox 共用同一个 `tools."github:KonghaYao/peri"` 键，
 否则会互相覆盖、无法分开 pin（见 [mise github backend](https://mise.jdx.dev/dev-tools/backends/github.html)）。
 
-全局安装（先写入别名，再 `mise use`；tag `peri-sandbox-v0.2.0` → 版本 `0.2.0`）：
+全局安装（示例固定 [`peri-sandbox-v0.2.1`](https://github.com/KonghaYao/peri/releases/tag/peri-sandbox-v0.2.1)，不是当前主线构建；可用命令以所安装版本为准）。将下面的设置合并到 `~/.config/mise/config.toml`。已有同名表时更新对应键，不要重复追加表头。
 
-```bash
-# ~/.config/mise/config.toml 或项目 mise.toml
-cat >> ~/.config/mise/config.toml <<'EOF'
+```toml
 [tool_alias]
 peri-sandbox = "github:KonghaYao/peri"
 
 [tools.peri-sandbox]
-version = "0.2.0"
+version = "0.2.1"
 version_prefix = "peri-sandbox-v"
 matching = "peri-sandbox-"
-EOF
+```
 
-mise use -g peri-sandbox@0.2.0
+```bash
+mise use -g peri-sandbox@0.2.1
 mise install
-peri-sandbox serve
+peri-sandbox --help
 ```
 
 项目内固定版本（可复制 [`mise.example.toml`](mise.example.toml)）：
@@ -86,15 +85,17 @@ peri-sandbox serve
 peri-sandbox = "github:KonghaYao/peri"
 
 [tools.peri-sandbox]
-version = "0.2.0"
+version = "0.2.1"
 version_prefix = "peri-sandbox-v"
 matching = "peri-sandbox-"
 ```
 
 ```bash
 mise install
-peri-sandbox doctor   # 或 peri-sandbox serve
+peri-sandbox --help
 ```
+
+上面只检查安装。托管服务的 `doctor` 和 `serve` 即使只监听回环地址也要先配置与网关共享的 `PERI_SWARM_BUN_TOKEN`，见[鉴权](#鉴权)。本地单实例使用 `doctor --local`，无需托管服务密钥；若发行版缺少本地子命令，请从源码构建。
 
 Release 资产：`peri-sandbox-linux-x86_64.tar.gz`、`peri-sandbox-linux-aarch64.tar.gz`、
 `peri-sandbox-macos-aarch64.tar.gz`（与 `peri-<platform>.tar.gz` 同形）；容器镜像不在该
@@ -111,9 +112,9 @@ Release 中，见上文 Mini 镜像发布线。
 | `peri-sandbox-service`（bin `peri-sandbox`） | v1 API、生命周期、MCP 转发、文件桥、worker 拉起、Linux Vault 私桥 |
 | worker `mcp-start` | 同一二进制的隐藏入口；固定 argv：`mcp-start peri --capability workspace --stdio --confine-to-workspace --workspace <path>` |
 | `peri-sandbox-protocol` | 共享的 Sandbox 身份派生与工作区响应头，以及 Vault 私桥协议 |
-| `SandboxClient`（Swarm 内） | native v1 客户端：reserve/start/observe/stop/delete 与文件读写 |
+| `SandboxClient`（Swarm 内） | native v1 客户端：预留、读取绑定、观察、停止、退役与文件读写；普通 worker 由执行端按需启动 |
 
-每台执行机运行一个服务实例，由它持有 `workspace`、`home`、`policy.json` 与本地 `sandbox.sqlite`。单个服务可以管理多个 worker。每个 worker 通过 stdio 提供 `workspace` 能力。Swarm 持有会话、Rivet actor、逻辑绑定和模板预置。
+每台执行机运行一个服务实例，由它持有 `workspace`、`home`、`policy.json` 与本地 `sandbox.sqlite`。单个服务可以管理多个 worker。每个 worker 通过 stdio 提供 `workspace` 能力。Swarm 持有逻辑环境与会话绑定；Mini 在本机调度，Cluster 使用 Rivet actor。
 
 ## 2. 拓扑与职责边界
 
@@ -159,9 +160,9 @@ Swarm 派生的普通身份为 `sandbox_id = "sbx_" + hex`，`hex` 为
 | 退役 | `DELETE /v1/sandboxes/{id}` | 仅停止后可删；清理目录与绑定，`phase=retired`，ID 永不复用 |
 
 - `PUT` 只预留，不启动 worker；同一 ID 复用身份，`profile` 固定为 `default`。
-- `start` 是单飞：并发 `start` 返回 `202`，Swarm 轮询 `GET` 直到 ready（上限 60s）。
+- 显式 `POST .../start` 可预热 worker。同类启动操作进行中时返回 `202` 和 `Location`，调用方可据此查询状态。普通 Swarm 预留只登记，首次 `POST .../mcp` 可直接触发启动；[并发冷请求共用一次启动](tests/mcp_proxy.rs)。
 - idle 默认 30 分钟（`PERI_SWARM_IDLE_MS`，`0` 关闭）。回收后线上投影为 `stopped`，
-  需要显式 `POST /start` 或重新 `PUT` 才唤醒；`/mcp` 不会隐式冷启动。
+  保留工作区和登记。下一次 MCP 请求或显式 `POST .../start` 可唤醒，不必重新 `PUT`。
 - stop 无法证实整组退出时返回 `outcome-unknown`，manager 记录 `stop_incomplete` 并
   阻止自动重启，直到重新预留。
 - `DELETE` 已退役的 ID 幂等返回 `204`；对已退役 ID 再 `PUT` 返回 `409 sandbox-id-retired`。
@@ -179,7 +180,7 @@ Swarm 派生的普通身份为 `sandbox_id = "sbx_" + hex`，`hex` 为
 | `GET .../files` | 有界列表；`prefix`、`cursor`、`limit` 1..100（默认 50）、`order=asc\|desc` |
 | `GET .../file?path=` | 原始字节下载；`path` 为 workspace 相对路径 |
 | `PUT .../file?path=` | `application/octet-stream` 上传；返回 `{path,size_bytes}` |
-| `POST .../mcp` | Streamable HTTP MCP 代理；v1 只注册 POST，且要求 ready |
+| `POST .../mcp` | Streamable HTTP MCP 代理；v1 只注册 POST。普通工作区按需启动或复用 worker，就绪后转发 |
 | `GET /internal/v1/node` | 执行端身份；仅执行端模式，standalone 返回 404 |
 
 ### 状态与投影
@@ -401,8 +402,8 @@ Rust 命令必须经仓库补丁脚本，直接 `cargo` 可能因 rmcp 补丁解
 - 文件桥没有删除、重命名：只有 list、download、upload。列表预算 5 万条目录项，
   超出 413；v1 上传上限 8 MiB；网关 inline 文件上限 4 MiB。
 - 写入的 15s 是进程内 deadline，不会杀死已进入的系统调用；晚到响应可能返回
-  `write_outcome_unknown`，调用方必须先核对状态再决定重试。
-- idle 回收只投影 `stopped`，不保留内存 reservation；`/mcp` 不会自动唤醒。
+  内部 `write_outcome_unknown`（v1 为 `503 outcome-unknown`），调用方必须先核对状态再决定重试。
+- idle 回收后的 `stopped` 不是退役；[按需启动](src/v1/mod.rs)仍受登记、操作冲突和旧运行退出证明约束。
 - v1 的 MCP 路由仅注册 POST。代理读体 413/408 有单元测试，慢客户端经真实 socket 未覆盖。
 - macOS tmp 不可信时停止拒绝删除目录，服务返回 `stop_incomplete`，不伪装成功。
 - Vault 需要非 root Linux 与委派 cgroup v2。TLS 部署验收见独立环境的记录。

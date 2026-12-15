@@ -32,6 +32,8 @@ Compact 的三项环境变量在宿主装配时覆盖 `config.compact`；Agent �
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
+| `PERI_HOME` | 仅此处指 MCP CLI 的全局 settings 路由；非默认显式配置路径优先，其次是去空白后的非空目录下的 `settings.json`，再回到 `~/.peri/settings.json`。不代表所有存储目录都重定向。 | [MCP CLI](../../peri-tui/src/mcp_cli/context.rs) |
+| `PERI_INSTALL_DIR` | 安装、更新与回读使用同一目录。未设置或为空时用 `~/.peri`。 | [更新器](../../peri-tui/src/update.rs) |
 
 ## MCP、工具与会话
 
@@ -58,6 +60,11 @@ Compact 的三项环境变量在宿主装配时覆盖 `config.compact`；Agent �
 ```
 
 `${…}` 由 MCP 配置加载器展开。旧 `mcpServers.artifact.env` 仅在 legacy 装配生效，默认 v5 不迁移它；未配置有效 URL 时会使用公共默认服务。Web 能力启用时，v5 兼容读取旧 `mcpServers.web.env`，同名键优先使用 `peri.env`。外部 Artifact MCP 子进程使用它自己的 `env`。边界见 [v5 装配](../design/23-mcp-builtin-routing.md) 和 [Artifact 操作参考](../reference/artifact-remote-storage.md)。
+
+### 宿主注入，不是用户开关
+
+- [内置 MCP](../../peri-acp-types/src/builtin_mcp/v5.rs) 的 `PERI_MCP_V5_CAPABILITIES` 按注册顺序传递逗号分隔的能力名。宿主 overlay 覆盖该键，手填不能扩大权限。
+- [Unix 进程登记](../../peri-process/src/broker.rs) 使用 `PERI_PROCESS_BROKER_SOCKET` 和 `PERI_PROCESS_BROKER_TOKEN` 传递监督端点与临时令牌。由受信启动器提供，不写入项目环境样例或日志。
 
 ## Langfuse 与日志
 
@@ -112,6 +119,8 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
+| `PERI_SANDBOX_LEGACY_HTTP` | 为 `1` 时拒绝启动原生 v1 服务；不是切回旧版的开关。 | [服务配置](../../peri-sandbox-service/src/config.rs) |
+| `PERI_SANDBOX_SRT_CLI` | 旧外部 SRT 入口。原生托管 `serve` 和 `doctor` 使用内嵌 SRT，必须未设置或为空；非空即拒绝启动。 | [服务配置](../../peri-sandbox-service/src/config.rs) · [拒绝用例](../../peri-sandbox-service/src/config_test.rs) |
 | `PERI_SANDBOX_PROVIDER` | 托管 `serve` 缺省在 macOS 使用进程组，在 Linux 选择 `process-group`。本地 `run` 缺省为 `auto`，在 Linux 选择 `systemd`，在 macOS 使用进程组。裸跑由命令行 `--disabled-srt` 显式选择。`systemd` 提供 cgroup 级 CPU、内存和进程数额度。 | `peri-sandbox-service/src/lifecycle/provider.rs` |
 | `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs` |
 | `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。名字沿用已移除的 Bun 服务。 | `peri-sandbox-service/src/config.rs` |
@@ -157,6 +166,22 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_AUTOMATION_BATCH` | 每 tick 领取的到期计划与 invocation 上限，默认 `16`，有效范围 `1..=64`。 | 同上 |
 | `PERI_SWARM_AUTOMATION_LEASE_SECS` | 一个副本持有已领取 invocation 的租约秒数，默认 `120`，有效范围 `10..=3600`；过期后可被其他副本重抢。 | 同上 |
 | `PERI_SWARM_AUTOMATION_MAX_ATTEMPTS` | 可重试投递失败的最大尝试次数，默认 `5`，有效范围 `1..=20`；超限写 `failed delivery_attempts_exhausted`。 | 同上 |
+
+## Swarm 启动与部署
+
+下表区分直接启动网关和上层启动器。Mini 启动器可代填参数；[本机指南](../reference/swarm-mini.md)给出数据目录与 PGX 的准备方式。不要把开发环境的默认值当作多副本配置。
+
+| 变量 | 作用与默认值 | 消费入口 |
+| --- | --- | --- |
+| `PERI_SWARM_BIND`、`PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` | 直接启动默认 `127.0.0.1:8080`。非回环必须显式允许，开关默认关，接受 `1/true/yes/on` 或 `0/false/no/off`。 | [启动解析](../../peri-swarm/src/bootstrap.rs) · [地址与开关](../../peri-swarm/src/config.rs) |
+| `PERI_SWARM_SESSION_STORE`、`PERI_SWARM_STATE_STORE`、`PERI_SWARM_STORE_ENGINE` | 前两项为会话库与状态库的必需 PostgreSQL DSN，不能指向同库。引擎缺省 `postgres`，也接受 `postgresql`。不要将带凭据的 DSN 写入日志。 | [启动解析](../../peri-swarm/src/bootstrap.rs) |
+| `PERI_SWARM_MACHINE_ID`、`PERI_SWARM_WORKSPACE_ROOT` | 直接启动时要求稳定的机器 UUID 与规范化的工作区绝对路径。工作区身份不等于把该路径自动开放给远程会话。 | [启动解析](../../peri-swarm/src/bootstrap.rs) · [宿主边界](../design/60-swarm-host.md) |
+| `PERI_SWARM_MODEL`、`PERI_SWARM_SETTINGS_JSON` | 可选非空模型名及可解析的 settings JSON；应用于宿主装配，非会话凭据字段。 | [宿主启动](../../peri-swarm/src/bootstrap.rs) |
+| `PERI_SWARM_OPENAI_PASSTHROUGH`、`PERI_SWARM_SETTINGS_PATH` | 直通默认关闭，取值同监听开关。开启后优先读非空文件路径，缺键才读 `PERI_SWARM_SETTINGS_JSON`；无配置或读取失败时报错。 | [OpenAI 直通](../../peri-swarm/src/http/openai.rs) |
+| `PERI_SWARM_SSE_HEARTBEAT_MS` | SSE 心跳间隔，整数 1–600000 毫秒，默认 15000。 | [HTTP 配置](../../peri-swarm/src/config.rs) |
+| `PERI_SWARM_RIVET_ENDPOINT`、`PERI_SWARM_RIVET_TOKEN_ENV` | Cluster 默认 `http://127.0.0.1:6420`。后者填写令牌的环境变量名而非令牌，非回环引擎必须提供该变量名，且它指向的值不能是空白。 | [Rivet 解析](../../peri-swarm/src/bootstrap.rs) |
+| `PERI_SWARM_RIVET_NAMESPACE`、`PERI_SWARM_RIVET_POOL`、`PERI_SWARM_RIVET_ENGINE_SPAWN` | Cluster 缺省分别为 `default`、`peri-swarm`、`always`。第三项接受 `always/auto/never`；非回环引擎必须用 `never`。 | [Rivet 解析](../../peri-swarm/src/bootstrap.rs) |
+| `PERI_SWARM_STORE_LOCATOR`、`PERI_SWARM_STORE_CREDENTIAL_ENV`、`PERI_SWARM_MODEL_CREDENTIAL_ENV` | 独立 `SwarmConfig` 解析器的可选 PostgreSQL locator 和凭据变量名，未提供时不设置；不替代直接启动所需的两库 DSN。 | [配置解析器](../../peri-swarm/src/config.rs) |
 
 ## Swarm 网关维护
 

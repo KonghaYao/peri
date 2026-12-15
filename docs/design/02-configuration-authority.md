@@ -13,9 +13,11 @@
 | Settings | 工作区按领域覆盖全局。profiles 整体替换，MetaHarness 和 beta 开关逐键合并。 |
 | Provider | `MODEL_PROVIDER`、`MODEL_TYPE` 齐备时选择指定 provider 和档位；两者都缺省时使用 active profile，仅给一个时无有效绑定。保存可接受缺模型容量的未完成绑定，执行须满足所选档位的要求。 |
 | MCP | 基础配置按 global、plugin、project 的顺序合并，手工条目参与插件去重。参与 cache 开关的来源任一为 false 即关闭。 |
-| 观测、界面与资源 | Langfuse 在全局设置上应用具名环境覆盖；UI 消费合并设置；资源开关 `disableBundledSkills` 从全局投影。 |
+| 观测、界面与资源 | Langfuse 在全局设置上应用具名环境覆盖；UI 消费合并设置；[资源开关](../../peri-config/src/resources/resource_configuration.rs)只读全局：先取 `config.disableBundledSkills`，缺键才取顶层 `disableBundledSkills`。选中值非布尔或两处均缺省时为 `false`。 |
 
 `resolve` 校验已采集输入并生成不可变快照。revision 由作用域和内容决定；多文件按序采集。领域解释返回 `field`、`revision`、`contributors`、`rule`，说明参加计算的来源，不逐字段报告胜者或原值。[来源规则](../../peri-config/src/assembly.rs) · [Provider 解析](../../peri-config/src/provider.rs)
+
+排查 provider 选择时以实际绑定为准。`assembly.rs` 中 `Provider` 的 `merge_rule` 仍将环境变量描述为后备来源；`provider.rs` 在两项环境变量齐备时直接用该组合解析，不会在组合无效时改用 active profile。
 
 独立运行 `peri mcp-start` 时只解析命令参数和项目 MCP 配置。命令参数优先于 `mcpServers.peri.x-peri.capabilities` 和内置默认值。嵌入式宿主从快照与部署策略选择能力，二者共用声明表。模式及旧键的兼容范围见 [内置 MCP 单出口](23-mcp-builtin-routing.md)。
 

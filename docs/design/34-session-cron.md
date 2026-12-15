@@ -128,6 +128,6 @@ flowchart TD
 
 - **调度与授权**　[时间和启停](../../mcp-packages/cron/src/mod_test.rs)、[真实 MCP 资源及确认](../../mcp-packages/cron/src/server_test.rs)、[会话隔离和关闭能力](../../peri-acp/src/host/requests_cron_test.rs)。核对实例释放、跨轮、无自动驱动和审批拒绝。确认记录不能替代执行结果。
 - **队列与关闭**　[队列存储](../../peri-resources/src/sessions/resources_mq_test.rs)、[会话消息契约](14-thread-mq.md)。区分在途写入、历史命中、撤回与未知，验证停止和关闭不误报成功。
-- **终端展示**　[快照](../../peri-tui/src/kit/service_snapshot_test.rs)、[底部点击](../../peri-tui/src/kit/bg_task_click_test.rs)、[面板场景](../verification/tui-integration-cases/13-panel-display.md)。从实际注册到关闭面板后的底部绘制，分别检查有无执行、失权、切换、重排和窄屏。仅有组件断言不能证明整条路径成立。
+- **终端展示**　[快照](../../peri-tui/src/kit/service_snapshot_test/cron_refresh.rs)、[底部点击](../../peri-tui/src/kit/bg_task_click_test.rs)、[面板场景](../verification/tui-integration-cases/13-panel-display.md)。从实际注册到关闭面板后的底部绘制，分别检查有无执行、失权、切换、重排和窄屏。仅有组件断言不能证明整条路径成立。
 
 [总体架构](01-architecture.md) · [时间契约](28-time-runtime.md) · [TUI 数据流](50-tui-data-flow.md) · [设计目录](README.md)

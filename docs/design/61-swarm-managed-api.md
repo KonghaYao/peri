@@ -5,13 +5,15 @@
 ## 从创建到追问
 
 1. 网关用部署级 Bearer 校验数据请求，健康检查独立。支持的 beta 值为 `agents=v1`；另有 `x-peri-swarm-contract` 响应头与 `x-peri-swarm-expect` 请求版本门禁。Vault 的 beta 门禁另见其专题。
-2. `POST /v1/agents/sessions` 创建或复用公开会话；会话 actor 在状态库登记身份后建立 ACP Session。首轮 `input` 支持一个官方 `user` 消息，按顺序用换行合并非空 `input_text`，也接受已有的字符串和文本对象。流式创建先建立订阅，再调度首轮，客户端读取响应可能晚于首轮开始。非流式首轮错误可直接返回 HTTP 错误，流式首轮失败通过流报告。
-3. `POST .../{id}/events` 接受一条消息、取消、MCP 审批回复或 [AskUserQuestion 表单答复](../reference/swarm-agent-integration.md)。表单通过 `peri_elicitation_request` 标识，答复类型为 `agent.session.input.peri_elicitation_request_result`。回答只能结算原问题，不能结算其他会话或审批。消息的 `202` 表示已持久化输入收据、用户 item 和 turn 预留。模型的输出和终态从 SSE、items 或 turns 读取。官方 events 信封只受理一条，不提供整批原子提交。
-4. 重试同一输入需复用同一 `inputId` 或 `Idempotency-Key` 字节串。相同内容返回已有回执，不重复执行；不同内容为 `409 input_conflict`。无键的官方消息生成一次性 ID。创建用的幂等键稳定的是 logical ID；对已空闲会话再次提交带初始输入的 create 可能发起新 turn。要保证追问去重，请使用 events 的输入键。
+2. `POST /v1/agents/sessions` 创建或复用公开会话；会话执行者在状态库登记身份后建立 ACP Session。首轮 `input` 支持一个官方 `user` 消息，按顺序用换行合并非空 `input_text`，也接受已有的字符串和文本对象。流式创建先建立订阅，再调度首轮，客户端读取响应可能晚于首轮开始。非流式首轮错误可直接返回 HTTP 错误，流式首轮失败通过流报告。
+3. `POST .../{id}/events` 接受一条消息、取消、MCP 审批回复或 [AskUserQuestion 表单答复](../reference/swarm-agent-integration.md)。表单通过 `peri_elicitation_request` 标识，答复类型为 `agent.session.input.peri_elicitation_request_result`。回答只能结算原问题，不能结算其他会话或审批。普通新回合消息的 `202 inserted` 表示已持久化输入收据、用户 item 和 `queued` 预留。向已有 turn 注入 steer 或提交控制答复不会新建 turn。模型的输出和终态从 SSE、items 或 turns 读取。官方 events 信封只受理一条，不提供整批原子提交。
+4. 重试同一输入需复用同一 `inputId` 或 `Idempotency-Key` 字节串。普通输入同键同内容不重复执行，失败收据的重放规则见下文；不同内容为 `409 input_conflict`。无键的官方消息生成一次性 ID。未指定 `logicalId` 时，创建键可派生稳定的会话身份，不是追问键。普通 HTTP 创建的[首轮](../../peri-swarm/src/actor/service/turns.rs)按根会话身份使用内部收据；已有首轮不能用重复 create 追加。冷会话已有历史时还可能只返回已存会话。追问请向 events 提交新的输入键。
 
-普通输入先登记不可撤销的收据，再记录用户条目并预留 turn。每条收据从 `accepted` 走向 `handed_off` 或 `failed`，重复写同一状态安全，迟到的相反结算不能改写结果。预留或启动失败的收据再次提交返回 `503 queue_unavailable`，确认失败后可用新键重提。已启动的 turn 不能再排队，已结束的 turn 不能被迟到的启动写入重新打开。恢复时仍以 turn 记录判定执行结果。[收据提交](../../peri-swarm/src/actor/service/commit.rs) · [持久化并发测试](../../peri-swarm/src/store/postgres/contract_test/turns.rs)
+普通输入先登记不可撤销的收据，再记录用户条目并预留 turn。每条收据从 `accepted` 走向 `handed_off` 或 `failed`，重复写同一状态安全，迟到的相反结算不能改写结果。失败收据再次提交返回 `503 queue_unavailable`。普通 turn 的提交已不在途时，若收据仍为 `accepted` 但预留行缺失或已失败，[重放检查](../../peri-swarm/src/actor/service/turns.rs)也返回 `503`（`operation=replay_failed_input`）。确认需要重新执行后才换新键。已启动的 turn 不能再排队，已结束的 turn 不能被迟到的启动写入重新打开。恢复时仍以 turn 记录判定执行结果。[收据提交](../../peri-swarm/src/actor/service/commit.rs) · [持久化并发测试](../../peri-swarm/src/store/postgres/contract_test/turns.rs)
 
-会话同一时刻只准入一个普通 turn，已持久化但尚未启动的 turn 也占位。冲突返回 `409 turn_in_progress`。取消只向已取得 slot 的 turn 投递，空闲取消可成为 no-op；取消收到 202 不证明执行已停止。首次下发失败不写成功收据，同键重试下发失败会标示原收据已受理。actor 重启后不会把同一取消键误投给新的 turn。[准入与控制](../../peri-swarm/src/actor/service) · [HTTP 契约测试](../../peri-swarm/tests/it/http_contract)
+会话同一时刻只准入一个普通 turn，已持久化但尚未启动的 turn 也占位。冲突返回 `409 turn_in_progress`。取消运行中的 turn 时绑定当前 `requestId`，收到 `202` 不证明执行已停止。若只有 `queued` 预留，取消在同一准入锁内将其结算为 `cancelled`，执行者随后不再调用模型。没有目标的空闲会话接受未指定目标的取消，但不影响下一轮。Peri 扩展支持在取消事件中指定 `turn_id`：首次提交时目标不匹配返回 `409 session_conflict`，不写收据；同一键改换目标返回 `409 input_conflict`。首次下发失败不写成功收据，同键重试下发失败会标示原收据已受理。actor 重启后不会把同一取消键误投给新的 turn。[准入与控制](../../peri-swarm/src/actor/service) · [HTTP 契约测试](../../peri-swarm/tests/it/http_contract)
+
+[写入口](../../peri-swarm/src/actor/service/api.rs)会在查旧收据前尝试[结算未启动的预留](../../peri-swarm/src/actor/service/activation.rs)。普通非 Vault 会话在没有活动宿主、受管任务或待移交工作的情况下，单次扫描最多 200 行，将无人领取的 queued 行及相应收据置为 failed。只读查询不做这项清理；同键重试可能改变旧预留状态，但不会因此重放执行。
 
 ## SDK 请求边界
 

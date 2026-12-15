@@ -35,6 +35,9 @@ mod store_test;
 mod types_test;
 
 #[cfg(test)]
+#[path = "tool_attempt_test.rs"]
+mod tool_attempt_test;
+#[cfg(test)]
 #[path = "tool_invocation_test.rs"]
 mod tool_invocation_test;
 #[cfg(test)]

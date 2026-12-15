@@ -10,7 +10,7 @@
 | 持久身份 | [v1/registry.rs](../../peri-sandbox-service/src/v1/registry.rs)、[bindings.rs](../../peri-sandbox-service/src/bindings.rs)、[protocol](../../peri-sandbox-protocol/src/lib.rs) | SQLite 保存登记和运行绑定。协议 crate 持有 ID 格式、派生函数与工作区响应头。旧普通 `bindings.json` 可离线导入。 |
 | 启停和回收 | [lifecycle](../../peri-sandbox-service/src/lifecycle/)、[idle.rs](../../peri-sandbox-service/src/idle.rs) | 按环境串行提交身份变更。worker 完成 MCP 握手与工具列表后才可用。停止先结算在途请求和后台任务，再确认退出。 |
 | Worker 和设置 | [mcp_start.rs](../../peri-sandbox-service/src/mcp_start.rs)、[launcher](../../peri-sandbox-service/src/lifecycle/launch.rs)、[settings.rs](../../peri-sandbox-service/src/settings.rs) | 同一二进制提供 stdio Workspace worker。设置提供默认和命名 profile。旧文件的 `periPath` 与 `periSha256` 可保留并校验格式。 |
-| MCP | [mcp](../../peri-sandbox-service/src/mcp/) | v1 路由转发现有 worker。响应体 guard 持有在途占用，订阅 relay 和任务记账参与回收判定。 |
+| MCP | [mcp](../../peri-sandbox-service/src/mcp/) | [v1 路由](../../peri-sandbox-service/src/v1/mod.rs)按需启动或复用普通工作区的 worker，再转发请求。响应体 guard 持有在途占用，订阅 relay 和任务记账参与回收判定。 |
 | 文件 | [files](../../peri-sandbox-service/src/files/) | v1 分页列表和原始字节读写。路径锚定在 workspace；写入使用原子提交、准入限额和删除屏障。 |
 | 多机主控 | [v1/cluster.rs](../../peri-sandbox-service/src/v1/cluster.rs)、[compose_inventory.rs](../../peri-sandbox-service/src/v1/compose_inventory.rs)、[deploy/peri-sandbox-herdr](../../deploy/peri-sandbox-herdr/) | 经 herdr-compose loopback 连接各执行端；`compose-nodes` 从 compose ports 生成清单；持久化分配与操作序号。 |
 | Vault | [vault](../../peri-sandbox-service/src/vault/) | 私有 Unix socket 和继承 FD 交接凭据。Vault 独立根和 cgroup 归属，使用内嵌 SRT。 |

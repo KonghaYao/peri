@@ -27,7 +27,7 @@
 | F-CTRL-004 | L2 | 中间件生命周期；执行 hooks 遵循链序 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-005 | L2 | 声明诊断；重复身份、未知依赖和冲突显式失败 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-006 | L2 | 宿主注入；端口实现不成为第二能力权威 | [契约](../design/04-middleware-system.md) |
-| F-CTRL-007 | L2 | Coordinator 模式，含普通消息传递引用、三层委派、工具面收缩与状态栏标识 | [契约](../design/35-coordinator-kanban.md) |
+| F-CTRL-007 | L2 | Coordinator 新会话冻结，收缩工具面并显示状态；普通消息可独立委派 lead 与 worker | [契约](../design/35-coordinator-kanban.md) |
 | F-PROMPT-001 | L2 | 静态段落；只收集已装配能力声明 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-002 | L2 | 请求期贡献；动态注入服从同源能力事实 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-003 | L2 | 段落覆盖；不能复活缺席能力 | [契约](../design/03-meta-harness.md) |
@@ -168,7 +168,7 @@
 | F-TUI-011 | L3 | 模型面板；选择与设置作用域可见 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-012 | L3 | 插件面板；安装状态与错误可见 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-013 | L3 | MCP 面板；连接状态、鉴权与错误可见 | [契约](../design/50-tui-data-flow.md) |
-| F-TUI-014 | L3 | Workflow 面板；运行与节点状态分开投影 | [契约](../design/50-tui-data-flow.md) |
+| F-TUI-014 | L3 | Workflow 面板；运行与节点状态分开投影，活动运行计入后台工作 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-015 | L3 | 查看和管理会话计划，区分计划信息与实际执行 | [契约](../design/34-session-cron.md) |
 | F-TUI-016 | L3 | 会话浏览器；列表选择不等于执行所有权 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-017 | L4 | 主题切换；展示配色不改变业务状态 | [契约](../design/50-tui-data-flow.md) |
@@ -206,19 +206,19 @@
 | F-EXT-013 | L3 | Goal 提醒；目标提示不另建执行控制面 | [契约](../design/08-system-reminder.md) |
 | F-EXT-014 | L3 | Todo 管理；任务清单不成为执行调度器 | [契约](../design/20-tool-system.md) |
 | F-EXT-015 | L3 | 图像输入；媒体转换遵循模型协议边界 | [契约](../design/06-model-adapters.md) |
-| F-EXT-017 | L2 | Kanban 看板，同一工作区的 Agent 共享任务和验收项 | [契约](../design/35-coordinator-kanban.md) |
+| F-EXT-017 | L2 | Kanban 看板；同一工作区共享任务和验收项，TUI 只读，旧 goal 文件不迁移 | [契约](../design/35-coordinator-kanban.md) |
 | F-CLI-001 | L3 | 非交互输出；print 模式复用 Agent 执行链 | [契约](../design/01-architecture.md) |
 | F-CLI-002 | L3 | 身份登录；认证结果供模型连接使用 | [契约](../design/02-configuration-authority.md) |
 | F-CLI-003 | L4 | 版本更新；升级检查与运行会话分离 | [契约](../design/01-architecture.md) |
 | F-CLI-004 | L3 | 元数据查询；只读查询不更改执行事实 | [契约](../design/29-meta-control.md) |
 | F-CLI-005 | L3 | Workflow CLI；运行与分发共用工作流语义 | [契约](../design/30-workflow.md) |
 | F-CLI-006 | L3 | 启动配置；显式参数进入统一配置路径 | [契约](../design/02-configuration-authority.md) |
-| F-CLI-007 | L3 | 首次配置入口；缺少 provider 时指引运行 `peri --setup` | [契约](../design/40-acp-protocol.md) |
+| F-CLI-007 | L3 | 首次配置；TUI 可进入向导，未配置的 stdio 宿主提示 `peri --setup` 后重连 | [契约](../design/40-acp-protocol.md) |
 | F-CLI-008 | L3 | 仅支持 ACP v2，所有客户端强制握手 | [契约](../design/41-acp-stdio.md) |
 | F-SWARM-001 | L1 | 会话 HTTP 面；sessions/events/items/turns 路由与 Bearer 门禁 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-002 | L1 | 会话身份；logicalId 与 rootSessionId 分离 | [契约](../design/60-swarm-host.md) |
 | F-SWARM-003 | L1 | 事件续读；无游标只送实时（不读行）、显式回放；lookback 播种与末尾终态；官方 `agent.session.*` 帧；items 分页默认 `desc`、行预算 | [契约](../design/61-swarm-managed-api.md) |
-| F-SWARM-004 | L1 | 输入幂等；任意非空 ASCII `Idempotency-Key` 派生 UUIDv5，同键同文复用、异文 409；官方信封单条 message；受理后 202 | [契约](../design/61-swarm-managed-api.md) |
+| F-SWARM-004 | L1 | 输入幂等；任意非空 ASCII `Idempotency-Key` 派生 UUIDv5，同键异文 409；可重放 202、失败收据 503 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-005 | L2 | 双库归属；会话事实与 Swarm 事实互不建表 | [契约](../design/60-swarm-host.md) |
 | F-SWARM-006 | L2 | MCP 注入；agent.tools 官方 `transport` 与平铺别名映射 ACP 声明，`defer_loading` 可提升 direct | [契约](../design/63-swarm-environments.md) |
 | F-SWARM-007 | L2 | 宿主沙箱；沙箱服务懒预留与 workspace 代理，retrieve 观察实时状态、list 为 `state:null`，最后引用删除后停机保留数据 | [契约](../design/63-swarm-environments.md) |
@@ -229,7 +229,7 @@
 | F-SWARM-012 | L1 | 官方资源；list/update/delete/turns/subagents，默认字段/环境 `none`，空 update no-op，未映射资源显式 404 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-013 | L1 | 事件持久化粒度；turn 终止按 item 合并文本与推理，工具与审批逐帧 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-014 | L1 | 官方 items 投影；`data` 为官方条目，`items` 保留原始行，恢复行不投影 | [契约](../design/61-swarm-managed-api.md) |
-| F-SWARM-015 | L1 | 官方取消；cancel 事件受理、收据后写、首次与重发失败可分 | [契约](../design/61-swarm-managed-api.md) |
+| F-SWARM-015 | L1 | 取消；运行中发送取消，未领取的 queued 回合直接结算，支持 turn_id 锁定目标 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-016 | L1 | 官方文本 delta；实时逐 chunk、回放单条全文，chunk 不落库 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-018 | L3 | 观测与查询；usage 记账、OTel 三信号、OpenObserve 部署 | [网关用量契约](../design/60-swarm-host.md) |
 | F-SWARM-019 | L1 | 官方环境面；创建/读取/列表与状态观察，不支持字段 422、files inline 写入/列举；Peri 扩展 DELETE 停止并清理无引用绑定，保留数据 | [契约](../design/63-swarm-environments.md) |

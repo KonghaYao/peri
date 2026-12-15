@@ -87,7 +87,7 @@ Rewind · Fork · Resume<br>
 
 ## Get started
 
-The installers download published `agent-v*` release binaries, not builds of the current branch. Set `PERI_INSTALL_VERSION` to a full tag from [Releases](https://github.com/KonghaYao/peri/releases) to install that version. The scripts verify the release archive against its published SHA-256 checksum.
+The install scripts select the highest stable `agent-vX.Y.Z` release by default, not a build of the current branch. The current agent archive includes the CLI and its resource sidecar, not Swarm Mini, the NSH client or the Sandbox service. Set `PERI_INSTALL_VERSION` to a full tag from [Releases](https://github.com/KonghaYao/peri/releases) to install that version. The scripts verify the release archive against its published SHA-256 checksum.
 
 **macOS / Linux**
 
@@ -132,23 +132,25 @@ For a script-managed install, `peri update --use-proxy` (cross-platform) updates
 Also installable with [mise](https://mise.jdx.dev/) through the `github:KonghaYao/peri` tool;
 set `version_prefix = "agent-v"` to strip the release tag prefix.
 
-The sandbox execution binary (`peri-sandbox`) uses a **separate mise tool alias** on the same github backend — see [peri-sandbox-service/README.md](peri-sandbox-service/README.md#安装mise):
+The example below pins [Sandbox v0.2.1](https://github.com/KonghaYao/peri/releases/tag/peri-sandbox-v0.2.1), which may differ from the current branch. The sandbox execution binary (`peri-sandbox`) uses a **separate mise tool alias** on the same github backend — see [peri-sandbox-service/README.md](peri-sandbox-service/README.md#安装mise):
 
 ```toml
 [tool_alias]
 peri-sandbox = "github:KonghaYao/peri"
 
 [tools.peri-sandbox]
-version = "0.2.0"
+version = "0.2.1"
 version_prefix = "peri-sandbox-v"
 matching = "peri-sandbox-"
 ```
 
 ```bash
-mise use -g peri-sandbox@0.2.0
+mise use -g peri-sandbox@0.2.1
 mise install
-peri-sandbox serve
+peri-sandbox --help
 ```
+
+For managed `serve` or `doctor`, configure the shared secret `PERI_SWARM_BUN_TOKEN` first, even on loopback. For a local workspace, follow the [local Sandbox instructions](peri-sandbox-service/README.md#在本机启动一个工作区) and check that the installed version supports `run`.
 
 Follow the installer's PATH instructions and run Peri from your project directory. If no usable model provider is configured, the interactive setup wizard opens before your first session.
 
@@ -159,8 +161,11 @@ peri -p "Summarize this project" # Run a non-interactive task and exit
 peri update                     # Update a script-managed installation
 ```
 
-To self-host the swarm backend, see [Docker Compose single-host deployment](deploy/README.md):
-peri-swarm replicas behind nginx with PostgreSQL, OpenObserve, a sandbox service, and an LLM gateway.
+Choose the entry point that fits your work:
+
+- **Coordinate local tasks in the TUI.** Enable `coordinator-v1` (off by default) under `/config` and start a **new local session** with Kanban available. Look for the Coordinator indicator. Use `/kanban` to inspect the shared workspace board (tasks and acceptance items), `/tasks` for background work, and `/workflows` for workflow runs. The board is read-only in the TUI: a dispatch receipt is not a verification result. [Coordinator scope and limitations](docs/design/35-coordinator-kanban.md)
+- **Use a local gateway or desktop/web UI.** Follow the [Swarm Mini guide](docs/reference/swarm-mini.md) or [NSH setup](peri-nsh/README.md). NSH uses Mini, not the CLI's stdio server.
+- **Rehearse a Cluster deployment.** The [single-host Compose stack](deploy/README.md) runs Swarm replicas behind nginx with PostgreSQL, OpenObserve, a sandbox service, and an LLM gateway.
 
 Without an explicit permission mode, the default is Bypass. Headless `-p` does not show approval prompts. Permission modes are not OS sandboxing; use an isolated workspace when running untrusted projects.
 
@@ -169,7 +174,7 @@ Without an explicit permission mode, the default is Bypass. Headless `-p` does n
 
 - Use `/login` to manage providers, `/model` to configure and select model profiles, and `/threads` to browse saved sessions.
 - By default, global settings are in `~/.peri/settings.json` and the local session database is `~/.peri/threads/threads.db`. Select different paths with `--config-file` and `--db-path`. See [configuration sources and precedence](docs/design/02-configuration-authority.md).
-- For an external ACP client, run `peri --setup` once in a terminal if model settings are not ready. After setup exits, configure the client to launch `peri acp --cwd /path/to/project` as a stdio subprocess. Put global options such as `--config-file` before `acp`. The stdio entry starts in Bypass; the client can select a different permission mode for the session.
+- For an external **ACP v2** client (the stdio server does not accept v1), run `peri --setup` once in a terminal if model settings are not ready. After setup exits, configure the client to launch `peri acp --cwd /path/to/project` as a stdio subprocess. Put global options such as `--config-file` before `acp`. The stdio entry starts in Bypass; the client can select a different permission mode for the session.
 - Workflows require Node.js. Extensions may need other dependencies.
 - Claude Code compatibility varies by feature. Caching depends on your provider and workload.
 - Coordination uses skills and a shared runtime. MetaHarness changes apply to new sessions; MCP Apps needs a compatible host.

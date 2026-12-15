@@ -490,6 +490,48 @@ fn indentation_uses_two_space_steps_and_unicode_icon_width() {
 }
 
 #[test]
+fn done_with_skipped_checks_warns_before_title_without_expanding() {
+    let mut checks = vec![item("proof", "proof written", "done")];
+    checks.extend((1..12).map(|n| item(&format!("check-{n}"), "private details", "skipped")));
+    let title = "A very long title for a proof review";
+    let state = KanbanPanelState::Ready(snapshot(vec![
+        task_with_items("partial", title, "done", checks),
+        task_with_items("full", "All checked", "done", vec![item("a", "A", "done")]),
+    ]));
+    for (lang, label) in [("en", "11/12 skipped"), ("zh-CN", "跳过 11/12 项")] {
+        crate::i18n::init(Some(lang));
+        let summary = render_kanban_summary_with(&state, &all_task_ids(&state));
+        assert_eq!(summary.lines.len(), 3);
+        assert_eq!(summary.targets, vec![None; 3]);
+        let warning = &summary.lines[0].spans[1];
+        assert_eq!(warning.style.fg, Some(semantic().status.warning));
+        assert!(warning.content.width() + ICON_COLUMNS < 20);
+        let texts = texts_of(summary.lines);
+        assert_eq!(texts[0], format!("✓ [{label}] {title}"));
+        assert_eq!(texts[1], "✓ All checked");
+    }
+    use_english();
+}
+
+#[test]
+fn missing_dispatch_is_visible_on_folded_active_tasks_without_changing_targets() {
+    use_english();
+    for status in ["running", "verifying"] {
+        let mut active = task("proof", "Proof", status);
+        active.stale_dispatch = true;
+        let state = KanbanPanelState::Ready(snapshot(vec![active]));
+        let summary = render_kanban_summary_with(&state, &HashSet::new());
+        assert_eq!(
+            summary.targets[0],
+            Some(KanbanClickTarget::Task("proof".into()))
+        );
+        let texts = texts_of(summary.lines);
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].ends_with("[missing or conflicting receipt] Proof"));
+    }
+}
+
+#[test]
 fn terminal_tasks_hide_their_items() {
     for status in ["done", "cancelled"] {
         let state = KanbanPanelState::Ready(snapshot(vec![task_with_items(

@@ -34,11 +34,6 @@ fn bind_dispatch_receipts(
     child: Option<String>,
     verifier: Option<String>,
 ) -> Result<(), KanbanError> {
-    // Verifying 阶段重放同一条 running 回执时保留全部字段：若继续走下面的清理
-    // 分支，verifier_task_id 会被抹掉，等于把已完成验证的尝试当成新执行重启。
-    if is_dispatch_receipt_replay(task, next, executor.as_deref(), child.as_deref()) {
-        return Ok(());
-    }
     if next != task.status {
         match next {
             TaskStatus::Running => {
@@ -65,19 +60,25 @@ fn bind_dispatch_receipts(
         }
         *bound = receipt;
     }
-    if next == TaskStatus::Running
-        && (task.executor_task_id.is_none() || task.child_thread_id.is_none())
-    {
+    if let Some(problem) = task.receipt_error_for(next) {
         return Err(KanbanError::invalid_transition(format!(
-            "task {} cannot enter running without executor_task_id and child_thread_id",
-            task.id
+            "task {} {} {problem}",
+            task.id,
+            next.as_str()
         )));
     }
-    if next == TaskStatus::Verifying && task.verifier_task_id.is_none() {
-        return Err(KanbanError::invalid_transition(format!(
-            "task {} cannot enter verifying without verifier_task_id",
-            task.id
-        )));
+    Ok(())
+}
+
+/// 写锁内比较本次消息所属的尝试；不使用秒级时间戳，允许同轮并发更新不同项。
+fn check_attempt(task: &Task, expected: Option<u32>) -> Result<(), KanbanError> {
+    if let Some(attempt) = expected {
+        if attempt != task.attempts {
+            return Err(KanbanError::invalid_transition(format!(
+                "task {} expected_attempts={attempt}, current attempts={}; reconcile the original dispatch before writing",
+                task.id, task.attempts
+            )));
+        }
     }
     Ok(())
 }
@@ -166,6 +167,7 @@ impl KanbanTool {
         let _operation = self.store.begin_write(&self.cancelled)?;
         let mut board = self.store.load_board()?;
         let task_index = find_task_index(&board, &args.task_id)?;
+        check_attempt(&board[task_index], args.expected_attempts)?;
         if board[task_index].status.is_terminal() {
             return Err(KanbanError::invalid_transition(format!(
                 "task {} is {}; acceptance items are frozen",
@@ -196,6 +198,7 @@ impl KanbanTool {
         let _operation = self.store.begin_write(&self.cancelled)?;
         let mut board = self.store.load_board()?;
         let index = find_task_index(&board, &args.task_id)?;
+        check_attempt(&board[index], args.expected_attempts)?;
         let current = board[index].status;
         let mut next = args.status.unwrap_or(current);
         if next != current && !current.can_transition_to(next) {
@@ -211,6 +214,16 @@ impl KanbanTool {
         ) {
             next = current;
         }
+
+        // 旧卡允许省略 attempts（解析为 0），重绑之前也要检查既有回执。
+        let prior = &board[index];
+        let starting = next == TaskStatus::Running && next != current;
+        let retry = starting
+            && (prior.attempts > 0
+                || current == TaskStatus::Verifying
+                || prior.executor_task_id.is_some()
+                || prior.child_thread_id.is_some()
+                || prior.verifier_task_id.is_some());
 
         let replay = (next == current
             && (args.executor_task_id.is_some()
@@ -367,11 +380,13 @@ impl KanbanTool {
             if !next.retains_reason() {
                 task.reason = None;
             }
-            if next == TaskStatus::Running && current != TaskStatus::Running {
-                task.attempts = task.attempts.saturating_add(1);
+            // 重放已在入口归一化。新一轮不能沿用旧证明的验收或跳过决定。
+            if starting {
+                task.attempts = task.attempts.checked_add(1).ok_or_else(|| {
+                    KanbanError::invalid_transition(format!("task {} attempts exhausted", task.id))
+                })?;
             }
-            // 失败后所有验收项都要重开，包括仍在进行的检查。
-            if next == TaskStatus::Failed && current != TaskStatus::Failed {
+            if retry || (next == TaskStatus::Failed && current != next) {
                 for item in &mut task.items {
                     item.status = ItemStatus::Pending;
                 }
@@ -403,6 +418,7 @@ impl KanbanTool {
         let _operation = self.store.begin_write(&self.cancelled)?;
         let mut board = self.store.load_board()?;
         let task_index = find_task_index(&board, &args.task_id)?;
+        check_attempt(&board[task_index], args.expected_attempts)?;
         if board[task_index].status.is_terminal() {
             return Err(KanbanError::invalid_transition(format!(
                 "task {} is {}; acceptance items are frozen",
