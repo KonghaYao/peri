@@ -847,10 +847,6 @@ footer-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
 footer-kanban-disabled = Kanban is disabled for this session
 footer-kanban-error = Board unavailable: { $message }
 footer-kanban-task = { $title }
-footer-kanban-more = { $count ->
-    [one] … { $count } item not shown
-   *[other] … { $count } items not shown
-}
 footer-kanban-counts = { $tasks ->
     [one] 1 task
    *[other] { $tasks } tasks

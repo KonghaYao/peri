@@ -635,6 +635,16 @@ pub(crate) trait SessionDataPort: Send + Sync {
         Err(super::failure::unsupported())
     }
 
+    /// Replace a title only if it still equals `expected`.
+    async fn replace_title_if_equal(
+        &self,
+        _id: &ThreadId,
+        _expected: &str,
+        _title: &str,
+    ) -> SessionResourceResult<bool> {
+        Err(super::failure::unsupported())
+    }
+
     /// 只写 durable 工作意图这一列，不改 `updated_at`，也不改运行态。
     ///
     /// 默认实现返回 `Unsupported`：工作意图要么如实持久化，要么显式拒绝。

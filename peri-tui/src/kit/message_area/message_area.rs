@@ -132,16 +132,21 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         .max(1);
     let kanban_handle = crate::kit::atoms::KANBAN_PANEL.state();
     let kanban_state = kanban_handle.read();
-    let (footer_lines, keepgoing_layout, footer_has_content, footer_kanban_targets) =
-        footer::build_footer_lines(
-            &mut hooks,
-            is_loading,
-            &todo_items,
-            &kanban_state,
-            coordinator_active,
-            keepgoing_blocked,
-            vis_width,
-        );
+    let (
+        footer_lines,
+        keepgoing_layout,
+        footer_has_content,
+        footer_kanban_targets,
+        footer_kanban_start_line,
+    ) = footer::build_footer_lines(
+        &mut hooks,
+        is_loading,
+        &todo_items,
+        &kanban_state,
+        coordinator_active,
+        keepgoing_blocked,
+        vis_width,
+    );
     drop(kanban_state);
     // keepgoing 按钮屏幕点击区域 (y, x_start, width)，每帧更新，点击 handler 实时读取
     // （handler 闭包捕获的是 State 句柄而非帧快照，滚动后坐标仍正确）
@@ -336,6 +341,16 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // 吸底跟随恢复判定会扣除它们（scroll::should_follow_after_user_scroll）。
     let total_visual_rows =
         total_visual_rows(core_total_visual_rows, footer_visual_rows, is_loading);
+    // follow 锚点与总内容范围分离：看板块不参与吸底跟随（见 footer::follow_anchor）。
+    let follow_anchor = footer::follow_anchor(
+        core_total_visual_rows,
+        footer_visual_rows,
+        &footer_wrap_map,
+        footer_kanban_start_line,
+        total_visual_rows,
+    );
+    let follow_visual_rows = follow_anchor.visual_rows;
+    let follow_content_rows = follow_anchor.content_rows;
 
     handlers::register_kanban_footer_click(&mut hooks, footer_kanban_hits);
     handlers::register_keepgoing_click(&mut hooks, keepgoing_rect);
@@ -441,7 +456,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // 在事件边界直接写 FOCUSED_ENTRY = None，仲裁与渲染同源读取——不再需要
     // effect 收敛局部 entry_focus（旧双轨：仲裁读局部、清除只写共享 → 窗口期）。
 
-    let prev_total_visual_rows = hooks.use_state(|| 0usize);
+    let prev_follow_visual_rows = hooks.use_state(|| 0usize);
     // [Fix] resize 高度变化哨兵：vis_height 加入 effect 依赖，终端高度变化时触发
     // auto_follow 的 resize 跟随逻辑（否则 resize 缩小视口后底部 footer/spinner 消失）。
     let prev_vis_height = hooks.use_state(|| 0u16);
@@ -460,6 +475,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         {
             move || {
                 scroll::run_auto_follow(&scroll::AutoFollowCtx {
+                    follow_visual_rows,
                     total_visual_rows,
                     vis_height,
                     scroll_state,
@@ -468,7 +484,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
                     items_len,
                     is_loading,
                     follow_bottom,
-                    prev_total_visual_rows,
+                    prev_follow_visual_rows,
                     prev_vis_height,
                     loading_epoch,
                     prev_loading_epoch,
@@ -492,7 +508,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
             items_len,
             vm_generation,
             is_loading,
-            total_visual_rows,
+            follow_visual_rows,
             (vis_height, grid),
             loading_epoch,
             bridge_reset_counter,
@@ -584,10 +600,21 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // 只有 ~60 行，highlight 成本可忽略。Drag 期间频繁跨逻辑行变化也不会卡。
     //
 
-    // clamp scroll_y 不超过 max_scroll（替代 ScrollView 渲染时的 clamp）
-    let max_scroll = viewport_policy::max_scroll(total_visual_rows, vis_height as usize);
+    // clamp scroll_y 不超过当前模式的有效上缘（替代 ScrollView 渲染时的 clamp）：
+    // 跟随态收敛到 follow 锚点底（usize::MAX 哨兵解析为锚点底），浏览态可到完整内容底。
+    let follow_now = *follow_bottom.read();
+    let max_scroll = viewport_policy::scroll_limit(
+        follow_now,
+        follow_visual_rows,
+        total_visual_rows,
+        vis_height as usize,
+    );
     let scroll_y_raw = scroll_state.read().offset();
-    let scroll_y = viewport_policy::clamp_top(scroll_y_raw, total_visual_rows, vis_height as usize);
+    let scroll_y = viewport_policy::clamp_top(
+        scroll_y_raw,
+        viewport_policy::scroll_height(follow_now, follow_visual_rows, total_visual_rows),
+        vis_height as usize,
+    );
 
     // [Fix] 每帧钳制 scroll_state.offset 到 [0, max_scroll]。
     // apply_scroll 的 scroll_down() 无限递增 offset，没有上限感知——用户可以一直
@@ -605,6 +632,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     {
         let mut g = scrollbar_fields.write_no_update();
         g.content_length = total_visual_rows;
+        g.follow_length = follow_visual_rows;
         g.offset = scroll_y;
         g.viewport_length = vis_height as usize;
     }
@@ -614,10 +642,10 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // 事件路径直接读当帧视口事实即可。
 
     let new_output_active = scroll::new_output_indicator_active(
-        *follow_bottom.read(),
+        follow_now,
         scroll_y,
         vis_height as usize,
-        core_total_visual_rows + footer_visual_rows,
+        follow_content_rows,
     );
     // 指示器独占视口最后一行，正文裁剪预算扣除该行。
     let vp_height = (vis_height as usize).saturating_sub(usize::from(new_output_active));

@@ -473,7 +473,7 @@ fn mounted_viewer_opens_from_request_and_draws_frame() {
         opened_at + 1
     );
     assert!(
-        frame.contains("[×]"),
+        frame.contains(" × "),
         "工具栏应绘制关闭动作（命中区同源）；第 {} 帧：\n{frame}",
         opened_at + 1
     );

@@ -1,4 +1,4 @@
-//! Coordinator footer 看板摘要渲染测试：状态、排序、颜色、层级与截断。
+//! Coordinator footer 看板摘要渲染测试：状态、排序、颜色、层级与自然展开。
 
 use std::collections::HashSet;
 
@@ -6,7 +6,6 @@ use fluent_bundle::FluentValue;
 use peri_acp_types::kanban::{KanbanItem, KanbanSnapshot, KanbanTask};
 use peri_theme::atoms::THEME_ATOM;
 use peri_theme::semantic::SemanticTokens;
-use ratatui_kit::ratatui::layout::Rect;
 use ratatui_kit::ratatui::style::{Color, Modifier};
 use ratatui_kit::ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
@@ -193,7 +192,7 @@ fn clicking_task_row_toggles_its_items() {
 
 #[test]
 #[serial]
-fn folded_items_do_not_consume_budget_or_hidden_count() {
+fn folded_items_stay_hidden_until_expanded_then_render_without_truncation() {
     use_english();
     let items: Vec<KanbanItem> = (0..20)
         .map(|index| {
@@ -215,17 +214,24 @@ fn folded_items_do_not_consume_budget_or_hidden_count() {
     let folded = line_texts_from_atom(&state);
     assert_eq!(folded.len(), 2, "折叠态只保留 task + counts");
     assert!(!folded.iter().any(|line| line.contains("step")));
-    assert!(
-        !folded.iter().any(|line| line.contains("not shown")),
-        "有意折叠的子项不计入 hidden: {folded:?}"
-    );
+    assert!(!folded.iter().any(|line| line.contains("not shown")));
     assert_eq!(folded[1], "  1 task · 1 running · click rows to toggle");
 
     KANBAN_FOOTER_EXPANDED_TASKS.set(ids(&["task-1"]));
     let expanded = line_texts_from_atom(&state);
-    assert_eq!(expanded.len(), 8 + 1 + 1, "8 内容行 + prompt + counts");
-    assert_eq!(expanded[8], "  … 13 items not shown");
-    assert_eq!(expanded[9], "  1 task · 1 running · click rows to toggle");
+    assert_eq!(expanded.len(), 1 + 20 + 1, "task + 全部 20 项 + counts");
+    for index in 0..20 {
+        assert!(
+            expanded[1 + index].ends_with(&format!("step {index}")),
+            "{}",
+            expanded[1 + index]
+        );
+    }
+    assert_eq!(expanded[21], "  1 task · 1 running · click rows to toggle");
+    assert!(
+        !expanded.iter().any(|line| line.contains("not shown")),
+        "自然展开不得出现截断提示: {expanded:?}"
+    );
     KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
 }
 
@@ -368,7 +374,7 @@ fn tasks_sort_by_status_stably_and_cover_all_statuses() {
 }
 
 #[test]
-fn rendered_tasks_are_sorted_before_the_budget() {
+fn rendered_tasks_are_sorted() {
     let state = KanbanPanelState::Ready(snapshot(vec![
         task_with_items("t1", "Done task", "done", Vec::new()),
         task_with_items("t2", "Pending task", "pending", Vec::new()),
@@ -501,7 +507,7 @@ fn terminal_tasks_hide_their_items() {
         );
         assert!(
             !lines.iter().any(|line| line.contains("not shown")),
-            "终态任务子项不算截断: {lines:?}"
+            "终态任务子项不渲染，也不产生截断提示: {lines:?}"
         );
         let targets = render_kanban_summary_with(&state, &HashSet::new()).targets;
         assert!(
@@ -512,7 +518,7 @@ fn terminal_tasks_hide_their_items() {
 }
 
 #[test]
-fn terminal_tasks_beyond_budget_are_not_counted_as_hidden() {
+fn terminal_tasks_render_only_titles_among_many_tasks() {
     use_english();
     let items: Vec<KanbanItem> = (0..6)
         .map(|index| {
@@ -534,12 +540,27 @@ fn terminal_tasks_beyond_budget_are_not_counted_as_hidden() {
     }));
     let lines = line_texts(&KanbanPanelState::Ready(snapshot(tasks)));
 
-    assert_eq!(lines.len(), 8 + 1, "8 内容行 + counts，无截断提示");
+    assert_eq!(
+        lines.len(),
+        1 + 6 + 10 + 1,
+        "active + 6 items + 10 done tasks + counts"
+    );
+    for index in 0..6 {
+        assert!(lines[1 + index].ends_with(&format!("step {index}")));
+    }
+    for index in 0..10 {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.ends_with(&format!("Done {index}"))),
+            "缺少 Done {index}: {lines:?}"
+        );
+    }
     assert!(
         !lines.iter().any(|line| line.contains("not shown")),
-        "终态任务收起不算 hidden: {lines:?}"
+        "全部任务与已展开项均应显示: {lines:?}"
     );
-    assert_eq!(lines[8], "  11 tasks · 1 running · click rows to toggle");
+    assert_eq!(lines[17], "  11 tasks · 1 running · click rows to toggle");
 }
 
 #[test]
@@ -597,7 +618,7 @@ fn completed_rows_do_not_use_strikethrough() {
 }
 
 #[test]
-fn nine_open_tasks_show_eight_and_prompt_one() {
+fn nine_open_tasks_all_render_without_prompt() {
     use_english();
     let tasks: Vec<KanbanTask> = (0..9)
         .map(|index| {
@@ -611,55 +632,59 @@ fn nine_open_tasks_show_eight_and_prompt_one() {
         .collect();
     let lines = line_texts(&KanbanPanelState::Ready(snapshot(tasks)));
 
-    assert_eq!(lines.len(), 8 + 1 + 1, "8 tasks + prompt + counts");
-    for index in 0..8 {
+    assert_eq!(lines.len(), 9 + 1, "9 tasks + counts");
+    for index in 0..9 {
         assert!(
             lines[index].ends_with(&format!("Task {index}")),
             "{}",
             lines[index]
         );
     }
-    assert!(!lines.iter().any(|line| line.contains("Task 8")));
-    assert_eq!(lines[8], "  … 1 item not shown");
+    assert!(!lines.iter().any(|line| line.contains("not shown")));
     assert_eq!(lines[9], "  9 tasks · 0 running");
 }
 
 #[test]
-fn one_task_with_twenty_items_shows_seven_and_prompt_thirteen() {
+fn expanded_task_items_render_without_truncation() {
     use_english();
-    let items: Vec<KanbanItem> = (0..20)
-        .map(|index| {
-            item(
-                &format!("item-{index}"),
-                &format!("step {index}"),
-                "pending",
-            )
-        })
-        .collect();
-    let state = KanbanPanelState::Ready(snapshot(vec![task_with_items(
-        "task-1",
-        "Long task",
-        "running",
-        items,
-    )]));
-    let lines = line_texts(&state);
+    for count in [20usize, 100] {
+        let items: Vec<KanbanItem> = (0..count)
+            .map(|index| {
+                item(
+                    &format!("item-{index}"),
+                    &format!("step {index}"),
+                    "pending",
+                )
+            })
+            .collect();
+        let state = KanbanPanelState::Ready(snapshot(vec![task_with_items(
+            "task-1",
+            "Long task",
+            "running",
+            items,
+        )]));
+        let lines = line_texts(&state);
 
-    assert_eq!(lines.len(), 8 + 1 + 1, "8 内容行 + prompt + counts");
-    assert!(lines[0].ends_with("Long task"));
-    for index in 0..7 {
-        assert!(
-            lines[1 + index].ends_with(&format!("step {index}")),
-            "{}",
-            lines[1 + index]
+        assert_eq!(lines.len(), 1 + count + 1, "{count} 项全部渲染 + counts");
+        assert!(lines[0].ends_with("Long task"));
+        for index in 0..count {
+            assert!(
+                lines[1 + index].ends_with(&format!("step {index}")),
+                "{}",
+                lines[1 + index]
+            );
+        }
+        assert_eq!(
+            lines[1 + count],
+            "  1 task · 1 running · click rows to toggle"
         );
+        assert!(!lines.iter().any(|line| line.contains("not shown")));
+        assert!(!lines.iter().any(|line| line.contains("未显示")));
     }
-    assert!(!lines.iter().any(|line| line.contains("step 7")));
-    assert_eq!(lines[8], "  … 13 items not shown");
-    assert_eq!(lines[9], "  1 task · 1 running · click rows to toggle");
 }
 
 #[test]
-fn partial_task_and_hidden_task_are_counted_without_double_counting() {
+fn multiple_running_tasks_render_all_items_without_truncation() {
     use_english();
     let state = KanbanPanelState::Ready(snapshot(vec![
         task_with_items(
@@ -691,17 +716,21 @@ fn partial_task_and_hidden_task_are_counted_without_double_counting() {
     ]));
     let lines = line_texts(&state);
 
-    assert_eq!(lines.len(), 8 + 1 + 1, "8 内容行 + prompt + counts");
-    assert!(lines.iter().any(|line| line.ends_with("alpha 3")));
-    assert!(lines.iter().any(|line| line.ends_with("beta 2")));
-    assert!(lines.iter().any(|line| line.ends_with("beta 3")));
-    assert!(!lines.iter().any(|line| line.contains("Gamma")));
-    assert_eq!(lines[8], "  … 1 item not shown");
-    assert_eq!(lines[9], "  3 tasks · 3 running · click rows to toggle");
+    assert_eq!(lines.len(), 3 + 7 + 1, "3 tasks + 7 items + counts");
+    for text in [
+        "Alpha", "alpha 1", "alpha 3", "Beta", "beta 3", "Gamma", "gamma 1",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.ends_with(text)),
+            "缺少 {text}: {lines:?}"
+        );
+    }
+    assert_eq!(lines[10], "  3 tasks · 3 running · click rows to toggle");
+    assert!(!lines.iter().any(|line| line.contains("not shown")));
 }
 
 #[test]
-fn terminal_task_items_do_not_consume_budget_or_prompt() {
+fn terminal_task_items_are_not_rendered_or_counted() {
     use_english();
     for status in ["done", "cancelled"] {
         let items: Vec<KanbanItem> = (0..20)
@@ -720,51 +749,39 @@ fn terminal_task_items_do_not_consume_budget_or_prompt() {
 }
 
 #[test]
-fn many_tasks_are_capped_and_prompt_counts_hidden_tasks() {
+fn many_tasks_render_all_titles_without_truncation_prompt() {
     use_english();
-    let tasks: Vec<KanbanTask> = (0..12)
-        .map(|index| {
-            task_with_items(
-                &format!("task-{index}"),
-                &format!("Task {index}"),
-                "pending",
-                Vec::new(),
-            )
-        })
-        .collect();
-    let state = KanbanPanelState::Ready(snapshot(tasks));
-    let lines = line_texts(&state);
+    for count in [12usize, 50] {
+        let tasks: Vec<KanbanTask> = (0..count)
+            .map(|index| {
+                task_with_items(
+                    &format!("task-{index}"),
+                    &format!("Task {index}"),
+                    "pending",
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let state = KanbanPanelState::Ready(snapshot(tasks));
+        let lines = line_texts(&state);
 
-    assert_eq!(lines.len(), 8 + 1 + 1, "8 tasks + prompt + counts");
-    for index in 0..8 {
-        assert!(
-            lines[index].ends_with(&format!("Task {index}")),
-            "{}",
-            lines[index]
-        );
+        assert_eq!(lines.len(), count + 1, "{count} tasks + counts");
+        for index in 0..count {
+            assert!(
+                lines[index].ends_with(&format!("Task {index}")),
+                "{}",
+                lines[index]
+            );
+        }
+        assert!(!lines.iter().any(|line| line.contains("not shown")));
+        assert!(!lines.iter().any(|line| line.contains("未显示")));
+        assert_eq!(lines[count], format!("  {count} tasks · 0 running"));
     }
-    assert!(!lines.iter().any(|line| line.contains("Task 8")));
-    assert_eq!(lines[8], "  … 4 items not shown");
-    assert_eq!(lines[9], "  12 tasks · 0 running");
 }
 
 #[test]
-fn locale_pluralization_for_prompt_and_counts() {
+fn locale_counts_and_click_hint() {
     use_english();
-    assert_eq!(
-        crate::i18n::tr_args(
-            "footer-kanban-more",
-            &[("count".to_string(), FluentValue::from(1))]
-        ),
-        "… 1 item not shown"
-    );
-    assert_eq!(
-        crate::i18n::tr_args(
-            "footer-kanban-more",
-            &[("count".to_string(), FluentValue::from(2))]
-        ),
-        "… 2 items not shown"
-    );
     assert_eq!(
         crate::i18n::tr_args(
             "footer-kanban-counts",
@@ -791,13 +808,6 @@ fn locale_pluralization_for_prompt_and_counts() {
     );
 
     crate::i18n::init(Some("zh-CN"));
-    assert_eq!(
-        crate::i18n::tr_args(
-            "footer-kanban-more",
-            &[("count".to_string(), FluentValue::from(1))]
-        ),
-        "… 还有 1 项未显示"
-    );
     assert_eq!(
         crate::i18n::tr_args(
             "footer-kanban-counts",
@@ -850,131 +860,6 @@ fn error_state_renders_message() {
 }
 
 #[test]
-#[serial]
-fn kanban_click_targets_are_absolute_to_footer_lines() {
-    use_english();
-    KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-    let state = KanbanPanelState::Ready(snapshot(vec![task("task-1", "Render footer", "running")]));
-    let mut footer_lines = vec![Line::from("spinner")];
-    let targets = super::super::footer::push_kanban_lines(&mut footer_lines, &state);
-
-    assert_eq!(
-        targets[0].line_index, 2,
-        "已有 footer 行 + 看板空行之后才是 task 行"
-    );
-    assert_eq!(
-        super::super::footer::push_kanban_lines(&mut Vec::new(), &state)[0].line_index,
-        1,
-        "无前置行时 task 行位于看板空行之后"
-    );
-}
-
-#[test]
-#[serial]
-fn stale_footer_hits_are_ignored_after_footer_disappears() {
-    use_english();
-    KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-    let stale = super::super::hits::KanbanFooterHitLayer {
-        visible: false,
-        hits: vec![super::super::hits::KanbanFooterHit {
-            row_start: 8,
-            row_end: 9,
-            x_start: 0,
-            x_end: 40,
-            target: KanbanClickTarget::Task("task-1".into()),
-        }],
-    };
-
-    assert_eq!(
-        super::super::hits::kanban_footer_click_target(&stale, 5, 8),
-        None,
-        "footer 不可见时旧坐标必须未命中（handler 会放行事件）"
-    );
-    if let Some(target) = super::super::hits::kanban_footer_click_target(&stale, 5, 8) {
-        target.toggle();
-    }
-    assert!(
-        KANBAN_FOOTER_EXPANDED_TASKS.state().read().is_empty(),
-        "footer 消失后的陈旧热区不得改变展开集合"
-    );
-
-    let visible = super::super::hits::KanbanFooterHitLayer {
-        visible: true,
-        hits: stale.hits.clone(),
-    };
-    assert_eq!(
-        super::super::hits::kanban_footer_click_target(&visible, 5, 8),
-        Some(KanbanClickTarget::Task("task-1".into())),
-        "同一热区在 footer 可见时必须命中，差异只能来自生命周期标记"
-    );
-}
-
-#[test]
-#[serial]
-fn footer_only_viewport_hits_share_render_scroll_offset() {
-    use_english();
-    KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-    let tasks: Vec<KanbanTask> = (0..9)
-        .map(|index| {
-            task_with_items(
-                &format!("task-{index}"),
-                &format!("Task {index}"),
-                "running",
-                vec![item("item-1", "check", "pending")],
-            )
-        })
-        .collect();
-    let state = KanbanPanelState::Ready(snapshot(tasks));
-    let mut footer_lines = Vec::new();
-    let targets = super::super::footer::push_kanban_lines(&mut footer_lines, &state);
-    let width = 39;
-    let (total_rows, footer_map) = super::super::selection::build_wrap_map(&footer_lines, width);
-    assert!(total_rows > 4 + 2, "测试前提：footer 必须高于视口");
-
-    let offset = crate::kit::message_area::viewport_policy::paragraph_scroll_offset(0, 2, 0);
-    assert_eq!(offset, 2, "footer-only 渲染必须跟随 scroll_y");
-    assert_eq!(
-        crate::kit::message_area::viewport_policy::paragraph_scroll_offset(5, 2, 1),
-        1,
-        "有 core 时仍使用首行剩余偏移"
-    );
-    assert_eq!(
-        crate::kit::message_area::viewport_policy::paragraph_scroll_offset(5, 7, 0),
-        2,
-        "视口完全在 footer 内时偏移为 scroll_y - core_total"
-    );
-
-    let hits = super::super::hits::compute_kanban_footer_hits(
-        &targets,
-        &footer_map,
-        super::super::hits::KanbanFooterViewport {
-            empty: false,
-            area: Some(Rect::new(0, 10, 40, 4)),
-            core_total_visual_rows: 0,
-            scroll_y: 2,
-            viewport_height: 4,
-            vis_width: width,
-            paragraph_scroll_offset: offset,
-        },
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 5, 9),
-        None,
-        "被视口上缘裁掉的 task 不产生热区"
-    );
-    assert!(
-        hits.iter()
-            .any(|hit| matches!(&hit.target, KanbanClickTarget::Task(_))),
-        "视口内的 task 必须产生热区: {hits:?}"
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 5, 15),
-        None,
-        "视口下缘之外的 task 不产生热区"
-    );
-}
-
-#[test]
 fn disabled_and_loading_states_are_distinct() {
     let disabled = text_of(&KanbanPanelState::Disabled);
     let loading = text_of(&KanbanPanelState::Loading);
@@ -988,137 +873,4 @@ fn disabled_and_loading_states_are_distinct() {
         "加载态必须明确: {loading}"
     );
     assert_ne!(disabled, loading);
-}
-
-#[test]
-#[serial]
-fn footer_click_hits_task_rows_and_rejects_blank_or_outside() {
-    use_english();
-    KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-    let state = KanbanPanelState::Ready(snapshot(vec![task("task-1", "Render footer", "running")]));
-    let mut footer_lines = Vec::new();
-    let targets = super::super::footer::push_kanban_lines(&mut footer_lines, &state);
-    let (_, footer_map) = super::super::selection::build_wrap_map(&footer_lines, 39);
-    let area = Rect::new(10, 5, 40, 20);
-    let hits = super::super::hits::compute_kanban_footer_hits(
-        &targets,
-        &footer_map,
-        super::super::hits::KanbanFooterViewport {
-            empty: false,
-            area: Some(area),
-            core_total_visual_rows: 2,
-            scroll_y: 0,
-            viewport_height: 20,
-            vis_width: 39,
-            paragraph_scroll_offset: 0,
-        },
-    );
-
-    assert_eq!(hits.len(), 1, "只有 task 行一个热区");
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 15, 8),
-        Some(KanbanClickTarget::Task("task-1".into()))
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 15, 7),
-        None,
-        "看板上方空行不可点击"
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 15, 9),
-        None,
-        "统计行不可点击"
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 9, 8),
-        None,
-        "内容左边界外不可点击"
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&hits, 50, 8),
-        None,
-        "内容右边界外不可点击"
-    );
-
-    let scrolled = super::super::hits::compute_kanban_footer_hits(
-        &targets,
-        &footer_map,
-        super::super::hits::KanbanFooterViewport {
-            empty: false,
-            area: Some(area),
-            core_total_visual_rows: 2,
-            scroll_y: 3,
-            viewport_height: 20,
-            vis_width: 39,
-            paragraph_scroll_offset: 0,
-        },
-    );
-    assert_eq!(
-        super::super::hits::kanban_footer_hit_at(&scrolled, 15, 5),
-        Some(KanbanClickTarget::Task("task-1".into())),
-        "滚动后热区必须随屏幕行移动"
-    );
-
-    let offscreen = super::super::hits::compute_kanban_footer_hits(
-        &targets,
-        &footer_map,
-        super::super::hits::KanbanFooterViewport {
-            empty: false,
-            area: Some(area),
-            core_total_visual_rows: 2,
-            scroll_y: 30,
-            viewport_height: 20,
-            vis_width: 39,
-            paragraph_scroll_offset: 0,
-        },
-    );
-    assert!(offscreen.is_empty(), "footer 滚出视口后不得残留热区");
-}
-
-#[test]
-#[serial]
-fn footer_click_hit_covers_all_wrapped_rows_of_a_task() {
-    use_english();
-    KANBAN_FOOTER_EXPANDED_TASKS.set(HashSet::new());
-    let state = KanbanPanelState::Ready(snapshot(vec![task_with_items(
-        "task-1",
-        "Task title that wraps onto several rows",
-        "running",
-        vec![item("item-1", "check", "pending")],
-    )]));
-    let mut footer_lines = Vec::new();
-    let targets = super::super::footer::push_kanban_lines(&mut footer_lines, &state);
-    let width = 14;
-    let (_, footer_map) = super::super::selection::build_wrap_map(&footer_lines, width);
-    let task_visual_rows = footer_map[1].visual_end - footer_map[1].visual_start;
-    assert!(task_visual_rows > 1, "测试前提：task 行必须折行");
-
-    let hits = super::super::hits::compute_kanban_footer_hits(
-        &targets,
-        &footer_map,
-        super::super::hits::KanbanFooterViewport {
-            empty: false,
-            area: Some(Rect::new(0, 0, width, 20)),
-            core_total_visual_rows: 0,
-            scroll_y: 0,
-            viewport_height: 20,
-            vis_width: width,
-            paragraph_scroll_offset: 0,
-        },
-    );
-    let task_hit = hits
-        .iter()
-        .find(|hit| matches!(&hit.target, KanbanClickTarget::Task(id) if id == "task-1"))
-        .expect("task 行必须有热区");
-    assert_eq!(
-        usize::from(task_hit.row_end - task_hit.row_start),
-        task_visual_rows,
-        "折行后的每个视觉行都必须落在同一 task 热区"
-    );
-    for row in task_hit.row_start..task_hit.row_end {
-        assert_eq!(
-            super::super::hits::kanban_footer_hit_at(&hits, 1, row),
-            Some(KanbanClickTarget::Task("task-1".into()))
-        );
-    }
 }

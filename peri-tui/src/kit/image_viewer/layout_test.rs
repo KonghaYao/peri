@@ -96,12 +96,12 @@ fn hit_distinguishes_canvas_chrome_mask_and_outside() {
 }
 
 #[test]
-fn action_text_shares_bracket_format_with_rendering() {
+fn action_text_shares_filled_format_with_rendering() {
     let chrome = chrome();
-    assert_eq!(action_text(&chrome, ViewerAction::ZoomOut), "[-]");
-    assert_eq!(action_text(&chrome, ViewerAction::ZoomIn), "[+]");
-    assert_eq!(action_text(&chrome, ViewerAction::Fit), "[Fit]");
-    assert_eq!(action_text(&chrome, ViewerAction::Close), "[x]");
+    assert_eq!(action_text(&chrome, ViewerAction::ZoomOut), " - ");
+    assert_eq!(action_text(&chrome, ViewerAction::ZoomIn), " + ");
+    assert_eq!(action_text(&chrome, ViewerAction::Fit), " Fit ");
+    assert_eq!(action_text(&chrome, ViewerAction::Close), " x ");
 }
 
 #[test]

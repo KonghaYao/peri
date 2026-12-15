@@ -4,7 +4,7 @@ use super::TodoItem;
 use super::TodoStatus;
 
 #[test]
-fn kanban_block_has_one_leading_gap_outside_content_budget() {
+fn kanban_block_has_one_leading_gap_and_renders_all_tasks() {
     use peri_acp_types::kanban::{KanbanSnapshot, KanbanTask};
 
     let tasks: Vec<KanbanTask> = (0..9)
@@ -28,13 +28,8 @@ fn kanban_block_has_one_leading_gap_outside_content_budget() {
     super::push_kanban_lines(&mut lines, &state);
 
     assert_eq!(lines[0].width(), 0, "看板整体上方保留一行空行");
-    assert_eq!(
-        lines.len(),
-        1 + 8 + 1 + 1,
-        "空行不计入 8 行内容预算，截断提示与统计行保持"
-    );
-    assert!(lines[8].width() > 0, "第 8 条任务内容仍在预算内");
-    assert!(lines[9].width() > 0, "截断提示保持");
+    assert_eq!(lines.len(), 1 + 9 + 1, "空行 + 全部 9 条任务 + 统计行");
+    assert!(lines[9].width() > 0, "第 9 条任务也必须渲染");
     assert!(lines[10].width() > 0, "统计行保持为最后一行");
 }
 

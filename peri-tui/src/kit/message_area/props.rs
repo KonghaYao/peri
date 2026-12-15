@@ -54,7 +54,11 @@ impl Hook for MsgAreaTracker {
 /// item position；绘制与命中都由同一个 `VerticalBar` 从这组字段推导。
 #[derive(Default, Clone, Copy)]
 pub(super) struct ScrollbarFields {
+    /// 完整内容高度（含完整 footer 与滚动 padding）：滚动条长度与浏览态最大滚动范围。
     pub(super) content_length: usize,
+    /// 吸底 follow 锚点高度：跟随态上限、follow/浏览边界与历史分页边界判定使用。
+    /// 无看板时等于 `content_length`，保持既有行为。
+    pub(super) follow_length: usize,
     pub(super) offset: usize,
     pub(super) viewport_length: usize,
 }

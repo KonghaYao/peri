@@ -20,6 +20,34 @@ pub(crate) fn clamp_top(top: usize, height: usize, viewport: usize) -> usize {
     top.min(max_scroll(height, viewport))
 }
 
+/// 当前滚动模式下的内容高度：跟随态用 follow 锚点，浏览态用完整内容高度。
+#[must_use]
+pub(crate) fn scroll_height(
+    follow_bottom: bool,
+    follow_visual_rows: usize,
+    total_visual_rows: usize,
+) -> usize {
+    if follow_bottom {
+        follow_visual_rows
+    } else {
+        total_visual_rows
+    }
+}
+
+/// 当前滚动模式下的最大滚动上缘。
+#[must_use]
+pub(crate) fn scroll_limit(
+    follow_bottom: bool,
+    follow_visual_rows: usize,
+    total_visual_rows: usize,
+    viewport: usize,
+) -> usize {
+    max_scroll(
+        scroll_height(follow_bottom, follow_visual_rows, total_visual_rows),
+        viewport,
+    )
+}
+
 /// 打开/重建时的初始上缘：running 贴尾，completed 贴头。
 #[must_use]
 pub(crate) fn initial_top(running: bool, height: usize, viewport: usize) -> usize {

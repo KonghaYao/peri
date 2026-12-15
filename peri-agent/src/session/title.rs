@@ -9,9 +9,8 @@ const INSTRUCTIONS: &str = include_str!("title/prompt.txt");
 const MAX_TITLE: usize = 48;
 const HALF_INPUT: usize = 512;
 
-pub fn seed(content: &MessageContent) -> Option<String> {
-    // Keep both ends: an error log or a handoff often precedes the actual request.
-    let blocks: Vec<&str> = match content {
+fn text_blocks(content: &MessageContent) -> Vec<&str> {
+    match content {
         MessageContent::Text(text) => vec![text.as_str()],
         MessageContent::Blocks(items) => items
             .iter()
@@ -26,7 +25,62 @@ pub fn seed(content: &MessageContent) -> Option<String> {
             .filter_map(|block| block["text"].as_str())
             .filter(|text| !text.trim().is_empty())
             .collect(),
+    }
+}
+
+/// A deterministic title from the first user message, used when LLM naming cannot produce one.
+///
+/// Unlike `seed`, it never rejects greetings, slash commands, or attachment-only input: every
+/// delivered root-session message must leave a non-empty title.
+pub fn fallback(content: &MessageContent) -> String {
+    let raw = text_blocks(content).join(" ");
+    let mut normalized = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            pending_space = !normalized.is_empty();
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(ch);
+        }
+    }
+    if normalized.is_empty() {
+        return "新会话".to_owned();
+    }
+    if normalized.chars().count() <= MAX_TITLE {
+        return normalized;
+    }
+    let mut truncated: String = normalized.chars().take(MAX_TITLE - 1).collect();
+    while truncated.ends_with(char::is_whitespace) {
+        truncated.pop();
+    }
+    truncated.push('…');
+    truncated
+}
+
+/// Slash commands (including nested names and argument forms) never feed the title prompt.
+fn slash_command_only(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix('/') else {
+        return false;
     };
+    let Some(command) = rest.split_whitespace().next() else {
+        return false;
+    };
+    !command.is_empty()
+        && command.bytes().all(|b| {
+            b.is_ascii_alphabetic() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b':' | b'/')
+        })
+        && !command.starts_with('/')
+        && !command.ends_with('/')
+        && !command.contains("//")
+}
+
+pub fn seed(content: &MessageContent) -> Option<String> {
+    // Keep both ends: an error log or a handoff often precedes the actual request.
+    let blocks = text_blocks(content);
     let chars = blocks
         .iter()
         .flat_map(|block| block.chars().chain(std::iter::once('\n')));
@@ -39,9 +93,7 @@ pub fn seed(content: &MessageContent) -> Option<String> {
     }
     let text = head.trim();
     let key = text.trim_matches(|c: char| c.is_whitespace() || "。.!！?？".contains(c));
-    let command_only = key.strip_prefix('/').is_some_and(|word| {
-        !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
-    });
+    let command_only = slash_command_only(key);
     if key.is_empty()
         || command_only
         || only_filler_words(key)
@@ -174,9 +226,42 @@ struct Reply {
     title: Option<String>,
 }
 
+fn strip_json_fence(response: &str) -> &str {
+    let trimmed = response.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let (info, body) = match rest.split_once('\n') {
+            Some((info, body)) => (info.trim(), body),
+            None => {
+                let split = rest
+                    .find(|c: char| c.is_whitespace() || c == '{')
+                    .unwrap_or(rest.len());
+                (rest[..split].trim(), rest[split..].trim())
+            }
+        };
+        if !info.is_empty() && !info.eq_ignore_ascii_case("json") {
+            return trimmed;
+        }
+        let body = body.trim();
+        return match body.rfind("```") {
+            Some(index) if body[index + 3..].trim().is_empty() => body[..index].trim_end(),
+            _ => body,
+        };
+    }
+    // 单反引号包裹的 JSON（可含首尾空白）；只剥外层这一对，标题内反引号仍由 parse 拒绝。
+    if let Some(inner) = trimmed
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        if !inner.starts_with('`') && !inner.ends_with('`') {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
 /// A malformed or unsupported name leaves the session eligible for clarification.
 pub fn parse(response: &str, seed: &str) -> Option<String> {
-    let value: Reply = serde_json::from_str(response.trim()).ok()?;
+    let value: Reply = serde_json::from_str(strip_json_fence(response)).ok()?;
     let raw = value.title?;
     let title = raw.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE ||

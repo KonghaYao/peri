@@ -1,5 +1,6 @@
 use super::viewport_policy::{
-    clamp_top, follow_top, initial_top, max_scroll, new_output_indicator_active,
+    clamp_top, follow_top, initial_top, max_scroll, new_output_indicator_active, scroll_height,
+    scroll_limit,
 };
 
 #[test]
@@ -78,4 +79,35 @@ fn resize_keeps_readers_at_the_tail_or_on_their_current_row() {
     assert_eq!(follow_top(70, 100, 30, 100, 10, false), 90);
     assert_eq!(follow_top(12, 100, 30, 100, 10, false), 12);
     assert!(!new_output_indicator_active(false, usize::MAX, 30, 100));
+}
+
+#[test]
+fn scroll_limit_uses_follow_anchor_when_following_and_total_when_browsing() {
+    let follow_visual_rows = 33usize;
+    let total_visual_rows = 88usize;
+    let viewport = 20usize;
+    assert_eq!(
+        scroll_height(true, follow_visual_rows, total_visual_rows),
+        33
+    );
+    assert_eq!(
+        scroll_height(false, follow_visual_rows, total_visual_rows),
+        88
+    );
+    assert_eq!(
+        scroll_limit(true, follow_visual_rows, total_visual_rows, viewport),
+        13
+    );
+    assert_eq!(
+        scroll_limit(false, follow_visual_rows, total_visual_rows, viewport),
+        68
+    );
+    assert_eq!(
+        clamp_top(
+            usize::MAX,
+            scroll_height(true, follow_visual_rows, total_visual_rows),
+            viewport,
+        ),
+        13
+    );
 }

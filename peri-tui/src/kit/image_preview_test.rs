@@ -131,6 +131,122 @@ fn picker_uses_probed_cell_size_for_kitty_and_sixel() {
     );
 }
 
+#[test]
+fn cell_pixel_size_prefers_tiocgwinsz_then_probe_fallback() {
+    assert_eq!(
+        super::resolve_cell_pixel_size(Some((10, 20)), Some((16, 34))),
+        Some((10, 20)),
+        "TIOCGWINSZ 有效值优先"
+    );
+    assert_eq!(
+        super::resolve_cell_pixel_size(None, Some((16, 34))),
+        Some((16, 34)),
+        "TIOCGWINSZ 像素字段为 0（None）时使用 CSI 16t 探针值"
+    );
+    assert_eq!(
+        super::resolve_cell_pixel_size(Some((0, 20)), Some((16, 34))),
+        Some((16, 34)),
+        "TIOCGWINSZ 零值不是有效信号"
+    );
+    assert_eq!(
+        super::resolve_cell_pixel_size(None, Some((0, 16))),
+        None,
+        "非法探针值忽略并保留 None 降级"
+    );
+    assert_eq!(super::resolve_cell_pixel_size(None, None), None);
+}
+
+#[test]
+fn probe_cache_reuses_first_reply_without_requerying() {
+    use std::cell::Cell;
+
+    let cache = super::CellPixelCache::new();
+    let calls = Cell::new(0);
+    let first = cache.get_or_probe(|| {
+        calls.set(calls.get() + 1);
+        Some((16, 34))
+    });
+    let second = cache.get_or_probe(|| {
+        calls.set(calls.get() + 1);
+        Some((20, 40))
+    });
+    assert_eq!(first, Some((16, 34)));
+    assert_eq!(second, Some((16, 34)), "应答复用缓存，不重复查询终端");
+    assert_eq!(calls.get(), 1);
+    assert_eq!(cache.cached(), Some((16, 34)));
+
+    let none_cache = super::CellPixelCache::new();
+    assert_eq!(none_cache.get_or_probe(|| None), None);
+    assert_eq!(none_cache.cached(), None);
+    assert_eq!(
+        none_cache.get_or_probe(|| Some((16, 34))),
+        None,
+        "无应答缓存 None，不再查询"
+    );
+
+    let invalid_cache = super::CellPixelCache::new();
+    assert_eq!(invalid_cache.get_or_probe(|| Some((0, 16))), None);
+    assert_eq!(invalid_cache.cached(), None);
+}
+
+#[test]
+fn real_cell_pixels_reach_picker_sizing_and_placement() {
+    use crate::kit::image_view::sizing::{Budget, Fill, placement};
+    use crate::kit::inline_image::single_budget;
+
+    let caps = caps(GraphicsProtocol::Kitty);
+    let picker = super::picker_for_with_cell_size(&caps, Some((16, 34)));
+    assert_eq!(
+        (picker.font_size().width, picker.font_size().height),
+        (16, 34),
+        "真实 cell 像素必须进入 Picker"
+    );
+    assert_eq!(
+        picker.protocol_type(),
+        ratatui_image::picker::ProtocolType::Kitty
+    );
+
+    // #658 高度预算不变：30 行消息区 → 单图 12 行。
+    let budget = single_budget(100, 30);
+    assert_eq!(budget, Budget::new(100, 12));
+    let fake = placement(1600, 1000, (10, 20), budget, Fill::Upscale2x).expect("fake cell");
+    let real = placement(1600, 1000, (16, 34), budget, Fill::Upscale2x).expect("real cell");
+    assert_eq!(fake.pixels, (384, 240));
+    assert_eq!((fake.cols, fake.rows), (39, 12));
+    assert_eq!(real.pixels, (652, 408));
+    assert_eq!((real.cols, real.rows), (41, 12));
+    assert!(
+        real.pixels.0 > fake.pixels.0 && real.cols > fake.cols,
+        "真实 16×34 单元格下目标像素与占格宽度应大于 10×20 假设"
+    );
+
+    let encoder = super::InlineImageEncoder::for_caps(&caps, Some((16, 34))).expect("encoder");
+    assert_eq!(encoder.font_size(), (16, 34));
+    let small = placement(160, 100, (16, 34), budget, Fill::Upscale2x).expect("small placement");
+    let encoded = encoder
+        .encode_placement(solid_image(160, 100), &small)
+        .expect("encode placement");
+    assert_eq!(encoded.pixel_size(), small.pixels);
+    assert_eq!((encoded.cols(), encoded.rows()), (small.cols, small.rows));
+}
+
+#[test]
+fn herdr_sized_image_width_increases_with_real_cell_pixels() {
+    use crate::kit::image_view::sizing::{Budget, Fill, placement};
+
+    // 实测终端 102×45，消息区约 45 行 → 单图 18 行；原图 1558×730。
+    let budget = Budget::new(102, 18);
+    let fake = placement(1558, 730, (10, 20), budget, Fill::Upscale2x).expect("fake cell");
+    let real = placement(1558, 730, (16, 34), budget, Fill::Upscale2x).expect("real cell");
+    assert_eq!(fake.pixels, (768, 360));
+    assert_eq!((fake.cols, fake.rows), (77, 18));
+    assert_eq!(real.pixels, (1306, 612));
+    assert_eq!((real.cols, real.rows), (82, 18));
+    assert!(real.cols > fake.cols);
+    assert_eq!(fake.x_offset, 12);
+    assert_eq!(real.x_offset, 10);
+}
+
 /// `Resize::Scale` 允许放大到目标格数；`Resize::Fit` 不放大（保持旧契约）。
 #[test]
 fn encode_scaled_upscales_to_target_while_fit_does_not() {

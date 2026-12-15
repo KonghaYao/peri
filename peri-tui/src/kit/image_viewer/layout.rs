@@ -176,7 +176,7 @@ pub(crate) fn action_text(chrome: &ViewerChrome, action: ViewerAction) -> String
         ViewerAction::Fit => &chrome.fit,
         ViewerAction::Close => &chrome.close,
     };
-    ButtonChrome::Bracketed { padded: false }.text(label)
+    ButtonChrome::Filled.text(label)
 }
 
 /// 命中测试：动作 > 比例标签 > 画布 > 外框 > 遮罩。

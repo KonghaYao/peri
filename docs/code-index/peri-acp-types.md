@@ -1,5 +1,7 @@
 # peri-acp-types 代码索引
 
+更新：2026-12-14
+
 模型认证账号引用的纯校验入口为 `model.rs::valid_account_reference`：原样接受 1–128 个 ASCII 字母、数字、下划线或连字符；`peri-config`、TUI Login 与 credentials Store 共用，Store 保留最终校验。
 
 > 速查表：把「我想做什么」映射到文件。细节以代码为准。历史迁移批次与旧机制取代过程由 Git 历史保留，本文件只描述现行实现。
@@ -244,7 +246,7 @@ channel 已退役：`SECTION_IDS` 不再包含 `15_channel`，`interaction.rs` �
 
 `src/session/message_queue.rs` 保留原导出与测试模块；队列持久操作位于 `src/session/message_queue/message_queue.rs`，消息载荷位于 `src/session/message_queue/queued_message.rs`，生产者与生命周期能力视图位于 `src/session/message_queue/producer_queue.rs`，既有同步测试适配位于 `src/session/message_queue/test_support.rs`。
 
-`src/session_resources.rs` 保留契约导出；会话行为端口位于 `src/session_resources/session_resources.rs`，未发布创建与 child resume 认领分别位于 `src/session_resources/session_initialization.rs` 与 `src/session_resources/child_resume_claim.rs`。
+`src/session_resources.rs` 保留契约导出；会话行为端口位于 `src/session_resources/session_resources.rs`，trait 共享默认实现位于 `src/session_resources/defaults.rs`，未发布创建与 child resume 认领分别位于 `src/session_resources/session_initialization.rs` 与 `src/session_resources/child_resume_claim.rs`。
 
 ## Kanban v5 能力（2026-12）
 

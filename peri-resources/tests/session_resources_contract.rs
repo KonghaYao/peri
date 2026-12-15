@@ -130,6 +130,23 @@ async fn test_contract_create_append_rewind_and_reopen() {
     assert!(snapshot.meta.title.is_none());
     assert!(facade.set_title_if_absent(&id, "Generated").await.unwrap());
     assert!(!facade.set_title_if_absent(&id, "Late").await.unwrap());
+    assert!(facade
+        .replace_title_if_equal(&id, "Generated", "Upgraded")
+        .await
+        .unwrap());
+    assert!(!facade
+        .replace_title_if_equal(&id, "Generated", "Late")
+        .await
+        .unwrap());
+    assert_eq!(
+        facade
+            .load_session_meta(&id)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Upgraded")
+    );
     facade
         .update_session_meta(
             &id,
@@ -141,6 +158,10 @@ async fn test_contract_create_append_rewind_and_reopen() {
         .await
         .unwrap();
     assert!(!facade.set_title_if_absent(&id, "Late").await.unwrap());
+    assert!(!facade
+        .replace_title_if_equal(&id, "Upgraded", "Late")
+        .await
+        .unwrap());
     assert_eq!(
         facade
             .load_session_meta(&id)

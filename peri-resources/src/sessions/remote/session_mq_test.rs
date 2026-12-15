@@ -266,6 +266,16 @@ async fn receive_classifies_from_batch_counts() {
         .set_title_if_absent(&main, "Stale")
         .await
         .unwrap());
+    assert!(fixture
+        .data
+        .replace_title_if_equal(&main, "Generated", "Upgraded")
+        .await
+        .unwrap());
+    assert!(!fixture
+        .data
+        .replace_title_if_equal(&main, "Generated", "Late")
+        .await
+        .unwrap());
     fixture
         .data
         .update_meta(
@@ -280,6 +290,11 @@ async fn receive_classifies_from_batch_counts() {
     assert!(!fixture
         .data
         .set_title_if_absent(&main, "Late")
+        .await
+        .unwrap());
+    assert!(!fixture
+        .data
+        .replace_title_if_equal(&main, "Upgraded", "Late")
         .await
         .unwrap());
     assert_eq!(

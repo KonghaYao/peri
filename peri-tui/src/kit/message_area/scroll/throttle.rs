@@ -93,13 +93,21 @@ pub(super) fn apply_scroll(
     }
     let fields = *scrollbar_fields.read();
     let max_scroll = viewport_policy::max_scroll(fields.content_length, fields.viewport_length);
+    let follow_max_scroll =
+        viewport_policy::max_scroll(fields.follow_length, fields.viewport_length);
+    let active_max = if *follow_bottom.read() {
+        follow_max_scroll
+    } else {
+        max_scroll
+    };
     let mut state = scroll_state.write_no_update();
     // 跟随态下 offset 可能是 usize::MAX 哨兵（scroll_to_bottom 设置、渲染 clamp
-    // 前）——先归一化到当帧底部，否则滚轮上滚要先"滚空气"。
-    let final_offset = land_scroll_delta(state.offset(), delta, max_scroll);
+    // 前）——先归一化到当帧底部，否则滚轮上滚要先"滚空气"；向下滚动仍以完整内容
+    // 底为界，越过 follow 锚点后由 update_follow_on_scroll 转入浏览态。
+    let final_offset = land_scroll_delta(state.offset().min(active_max), delta, max_scroll);
     state.set_offset(final_offset);
     drop(state);
-    super::update_follow_on_scroll(follow_bottom, max_scroll, final_offset);
+    super::update_follow_on_scroll(follow_bottom, follow_max_scroll, max_scroll, final_offset);
 }
 
 use crate::kit::atoms::TUI_CONFIG_HANDLE;

@@ -15,6 +15,8 @@ use self::auto_follow::update_follow_on_scroll;
 use self::auto_follow::{
     anchor_scroll_target, consume_reset_force_bottom, should_follow_after_user_scroll,
 };
+#[cfg(test)]
+pub(crate) use self::auto_follow::{next_follow_after_user_scroll, should_follow_in_scroll_range};
 pub(crate) use self::gesture::entry_click_target_index;
 use self::gesture::selection_captures_pointer;
 #[cfg(test)]

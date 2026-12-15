@@ -3,6 +3,22 @@
 use super::{SessionResourceResult, SqliteSessionData, ThreadId};
 
 impl SqliteSessionData {
+    pub(super) async fn catalog_workspace_id(
+        &self,
+        id: &ThreadId,
+    ) -> SessionResourceResult<Option<peri_acp_types::workspace::WorkspaceId>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT workspace_id FROM threads WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.database.pool)
+                .await
+                .map_err(|error| super::read_failure(error.into()))?;
+        row.map(|(id,)| {
+            id.parse()
+                .map_err(|_| super::corrupt("stored workspace id is invalid"))
+        })
+        .transpose()
+    }
     pub(super) async fn catalog_machines(
         &self,
     ) -> SessionResourceResult<Vec<peri_acp_types::workspace::MachineInfo>> {

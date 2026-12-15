@@ -14,6 +14,9 @@ use super::PromptLocks;
 use super::SharedSessions;
 use crate::transport::types::AcpError;
 
+mod title_ingress;
+use title_ingress::observe_suspended_title;
+
 #[derive(Clone, Copy)]
 pub(crate) enum PromptOrigin {
     User,
@@ -158,7 +161,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 .handle()
                 .push_prompt(
                     peri_acp_types::session::MessageSource::UserInput,
-                    BaseMessage::human(content),
+                    BaseMessage::human(content.clone()),
                 )
                 .await
             {
@@ -167,6 +170,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                     format!("prompt injection into suspended turn failed: {error}"),
                 ));
             }
+            observe_suspended_title(sessions, cfg, transport, &prompt_session_id, &content).await;
             tracing::info!(
                 session_id = %prompt_session_id,
                 "prompt injected while turn suspended (await_wake); loop will wake and consume"
