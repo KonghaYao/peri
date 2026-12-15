@@ -334,9 +334,14 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 // Coordinator 必须最后装配，才能看到 ToolSearch / SubAgent 等上游
                 // 完成后的最终工具视图。Kanban 已迁为 builtin `kanban` 能力。
                 ChainSlot::Coordinator => {
-                    chain.add(Box::new(CoordinatorMiddleware::new(Arc::clone(
-                        &ctx.coordinator_mode,
-                    ))));
+                    let coordinator = CoordinatorMiddleware::new(Arc::clone(&ctx.coordinator_mode))
+                        .with_goal_controller(
+                            goal_controller
+                                .as_ref()
+                                .filter(|_| selected.contains(&ChainSlot::Goal))
+                                .cloned(),
+                        );
+                    chain.add(Box::new(coordinator));
                 }
             }
         }
