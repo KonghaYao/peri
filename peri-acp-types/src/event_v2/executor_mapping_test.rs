@@ -201,6 +201,32 @@ fn test_tool_ended_maps() {
 }
 
 #[test]
+fn tool_end_moves_the_image_buffer() {
+    let (turn_id, agent_id) = ids();
+    let data = "AAAA".repeat(65_536);
+    let allocation = data.as_ptr();
+    let event = RenderEvent::ToolEnded {
+        turn_id,
+        agent_id,
+        tool_call_id: "read-image".into(),
+        name: "Read".into(),
+        output: "image".into(),
+        is_error: false,
+        images: vec![crate::tools::ToolImage {
+            mime_type: "image/png".into(),
+            data,
+        }],
+        subagent_failure: None,
+    };
+    let mapped = crate::event_v2::executor_mapping::render_event_to_executor(event);
+    let Some(ExecutorEvent::ToolEnd { images, .. }) = mapped else {
+        panic!("expected ToolEnd");
+    };
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].data.as_ptr(), allocation);
+}
+
+#[test]
 fn test_render_event_tool_ended_carries_output() {
     // ToolEnded 携带非空 output → 共享协议映射 透传后 ExecutorEvent::ToolEnd.output 非空
     let (turn_id, agent_id) = ids();

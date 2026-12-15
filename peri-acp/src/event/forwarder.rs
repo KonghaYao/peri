@@ -107,10 +107,12 @@ pub(crate) async fn forward_eventbus<F>(
                 if let Some(ref bridge) = bridge {
                     bridge.process_render_event(&ev);
                 }
-                if let Some(exec_ev) = event_v2::render_event_to_executor(ev.clone()) {
+                let turn_id = ev.turn_id();
+                let agent_id = ev.agent_id();
+                if let Some(exec_ev) = event_v2::render_event_to_executor(ev) {
                     let source = UnstampedEvent::new(
-                        ev.turn_id().to_string(),
-                        ev.agent_id().to_string(),
+                        turn_id.to_string(),
+                        agent_id.to_string(),
                         extract_message_id(&exec_ev),
                         EventDeliveryClass::Critical,
                     );
@@ -118,11 +120,12 @@ pub(crate) async fn forward_eventbus<F>(
                 }
             }
             Some(ev) = handles.state_rx.recv() => {
-                // Langfuse: state 层追踪（当前无映射）
-                if let Some(exec_ev) = event_v2::state_event_to_executor(ev.clone()) {
+                let turn_id = ev.turn_id();
+                let agent_id = ev.agent_id();
+                if let Some(exec_ev) = event_v2::state_event_to_executor(ev) {
                     let source = UnstampedEvent::new(
-                        ev.turn_id().to_string(),
-                        ev.agent_id().to_string(),
+                        turn_id.to_string(),
+                        agent_id.to_string(),
                         extract_message_id(&exec_ev),
                         EventDeliveryClass::Critical,
                     );
@@ -142,10 +145,12 @@ pub(crate) async fn forward_eventbus<F>(
                             // 共享入口在采样后借用请求 Arc，避免在冻结准入前复制上下文。
                             bridge.process_observe_event(&ev);
                         }
-                        if let Some(exec_ev) = event_v2::observe_event_to_executor(ev.clone()) {
+                        let turn_id = ev.turn_id();
+                        let agent_id = ev.agent_id();
+                        if let Some(exec_ev) = event_v2::observe_event_to_executor(ev) {
                             let source = UnstampedEvent::new(
-                                ev.turn_id().to_string(),
-                                ev.agent_id().to_string(),
+                                turn_id.to_string(),
+                                agent_id.to_string(),
                                 extract_message_id(&exec_ev),
                                 EventDeliveryClass::Broadcast,
                             );

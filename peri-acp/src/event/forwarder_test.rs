@@ -380,8 +380,8 @@ async fn test_forwarder_shares_snapshot_until_freeze_then_releases_it() {
             let ExecutorEvent::LlmCallStart { messages, .. } = event else {
                 panic!("unexpected mapped event");
             };
-            // 单线程 runtime 中此同步回调先于 worker 运行，原快照、ev、mapper 与冻结来源各持一份 Arc。
-            assert_eq!(Arc::strong_count(&messages), 4);
+            // 同步回调先于单线程 worker 运行。ev 已移入映射，只有原快照、映射结果和冻结来源持有 Arc。
+            assert_eq!(Arc::strong_count(&messages), 3);
             assert!(Arc::ptr_eq(&messages, &original.upgrade().unwrap()));
         },
         Some(bridge),

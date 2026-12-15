@@ -471,3 +471,97 @@ async fn test_sqlite_subagent_spawn_full_micro_cold_resume_preserves_provenance(
         .await
         .expect("the shutdown fixture result is required for this assertion");
 }
+
+#[tokio::test]
+async fn nested_fork_keeps_only_flags_for_inherited_messages() {
+    use crate::messages::ContentBlock;
+    use peri_acp_types::session_resources::ChildSnapshot;
+    use peri_acp_types::store::{InheritedContext, MessageFlags};
+    use peri_acp_types::thread::AgentStatus;
+
+    let repo = crate::session::test_resources::git_repository();
+    let db = tempfile::tempdir().expect("temporary session directory");
+    let resources = peri_resources::Resources::open_with(Some(db.path().join("nested.db")))
+        .await
+        .expect("temporary session store");
+    let (store, shutdown) = resources.into_parts();
+    let workspace = store
+        .resolve_workspace(repo.path())
+        .await
+        .expect("workspace");
+    let root = super::create_bound_root(&store, &workspace, None).await;
+    let mut target = super::bound_session(&store, &workspace, None, Some(root.clone()));
+    target.meta.hidden = true;
+    let parent_id = target.thread_id.clone();
+    let hidden = BaseMessage::human(vec![ContentBlock::image_base64("image/png", "AAAA")]);
+    let call = BaseMessage::ai_with_tool_calls(
+        "tool",
+        vec![ToolCallRequest::new(
+            "nested-bash",
+            "Bash",
+            serde_json::json!({"command":"fixture"}),
+        )],
+    );
+    let visible = BaseMessage::tool_result("nested-bash", "parent-output-".repeat(1_000));
+    let mut inherited = InheritedContext::default();
+    inherited.flags.insert(
+        hidden.id(),
+        MessageFlags {
+            excluded: true,
+            ..Default::default()
+        },
+    );
+    inherited.flags.insert(
+        visible.id(),
+        MessageFlags {
+            truncated: true,
+            projection: Some(directive(visible.id())),
+            ..Default::default()
+        },
+    );
+    inherited.payloads = vec![
+        PersistedPayload::Message(hidden),
+        PersistedPayload::Message(call.clone()),
+        PersistedPayload::Message(visible.clone()),
+    ];
+    store
+        .save_child(&ChildSnapshot {
+            target,
+            parent_id: root.clone(),
+            root_id: root,
+            inherited,
+        })
+        .await
+        .expect("parent with an excluded ancestor");
+    let cwd = workspace.cwd.to_string_lossy().into_owned();
+    let parent = Session::new(
+        Arc::from(cwd.as_str()),
+        FrozenContext::builder().build(),
+        Some(parent_id),
+    );
+    let config = spawn_config(store.clone(), vec![call, visible.clone()], &cwd);
+    let child = SessionFactory::spawn_subagent(Some(&parent), config)
+        .await
+        .expect("the omitted image must not leave a dangling flag");
+    super::wait_status_settled(&*store, &child.child_thread_id).await;
+    let saved = store
+        .load_session_snapshot(&child.child_thread_id)
+        .await
+        .expect("the nested fork must round-trip");
+    assert_eq!(
+        saved.meta.agent_status,
+        AgentStatus::Done,
+        "{:?}",
+        saved.meta
+    );
+    assert_eq!(saved.inherited.payloads.len(), 2);
+    assert_eq!(saved.inherited.payloads[1].id(), visible.id());
+    assert_eq!(saved.inherited.flags.len(), 1);
+    let flags = &saved.inherited.flags[&visible.id()];
+    assert!(flags.truncated);
+    assert_eq!(flags.projection, Some(directive(visible.id())));
+    child.session.transcript().read().shutdown_persistence();
+    drop(child);
+    drop(store);
+    shutdown.shutdown().await.expect("close temporary store");
+}

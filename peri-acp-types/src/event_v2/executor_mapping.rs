@@ -81,7 +81,7 @@ pub fn render_event_to_executor(event: RenderEvent) -> Option<ExecutorEvent> {
             name,
             output,
             is_error,
-            images: images.clone(),
+            images,
             source_agent_id: None,
             subagent_failure,
         }),

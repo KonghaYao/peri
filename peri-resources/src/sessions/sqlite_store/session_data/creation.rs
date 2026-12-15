@@ -323,12 +323,13 @@ impl SqliteSessionData {
             .meta
             .snapshot_at_message_id
             .map(|id| id.as_uuid().to_string());
+        // 当前表只写信封，计算未使用的定位区间会额外复制每张图片的序列化正文。
         let inherited = child
             .inherited
-            .to_json_with_spans()
+            .to_json()
             .map_err(|_| super::corrupt("inherited context is not serializable"))?;
         // 发布前校验引用边界，损坏的继承区不能落库。
-        InheritedContext::from_json(&inherited.json)
+        InheritedContext::from_json(&inherited)
             .map_err(|_| super::corrupt("inherited context has invalid message references"))?;
         let mut tx = self
             .database
@@ -385,7 +386,7 @@ impl SqliteSessionData {
             .await
             .map_err(super::write_failure)?;
         sqlx::query("UPDATE threads SET inherited_context = ?1 WHERE id = ?2")
-            .bind(&inherited.json)
+            .bind(&inherited)
             .bind(child.target.thread_id.as_str())
             .execute(&mut *tx)
             .await

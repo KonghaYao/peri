@@ -29,18 +29,21 @@ impl WorkflowExecution {
             .session_id
             .as_ref()
             .ok_or("Blocked: workflow initiating session identity unavailable")?;
-        // 准入只消费 meta/binding/frozen：读有效视图，不加载 own 正文。
-        let snapshot = resources
-            .load_active_snapshot(parent_id)
+        // Workflow 子会话的继承区为空，准入和祖先遍历都不需要消息正文。
+        let binding = resources
+            .load_session_binding(parent_id)
             .await
             .map_err(|error| error.to_string())?;
-        let BindingState::Bound(binding) = snapshot.binding else {
+        let BindingState::Bound(binding) = binding else {
             return Err("Blocked: workflow parent execution binding unavailable".into());
         };
-        let FrozenState::Present(frozen) = snapshot.frozen else {
+        let frozen = resources
+            .load_frozen_state(parent_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let FrozenState::Present(frozen) = frozen else {
             return Err("Blocked: workflow parent frozen authorization unavailable".into());
         };
-        ensure_same_execution_directory(&snapshot.meta.cwd, &context.cwd)?;
         let mut root_id = parent_id.clone();
         let mut seen = HashSet::new();
         loop {
@@ -48,10 +51,13 @@ impl WorkflowExecution {
                 return Err("Blocked: workflow parent session ancestry is cyclic".into());
             }
             let ancestor = resources
-                .load_active_snapshot(&root_id)
+                .load_session_meta(&root_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            match ancestor.meta.parent_thread_id {
+            if &root_id == parent_id {
+                ensure_same_execution_directory(&ancestor.cwd, &context.cwd)?;
+            }
+            match ancestor.parent_thread_id {
                 Some(parent) => root_id = parent,
                 None => break,
             }

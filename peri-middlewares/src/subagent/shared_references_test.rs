@@ -136,6 +136,14 @@ impl Script {
         _cancel: tokio_util::sync::CancellationToken,
     ) -> Vec<peri_model::ModelResult<peri_model::ModelStreamEvent>> {
         let history = test_support::base_messages(&request);
+        assert!(
+            !request.messages.iter().any(|message| matches!(
+                message,
+                peri_model::ModelMessage::User { content }
+                    if content.iter().any(|block| matches!(block, peri_model::ContentBlock::Image { .. }))
+            )),
+            "named lead and worker must not inherit the coordinator's image"
+        );
         let prompt = history
             .iter()
             .filter(|message| matches!(message, BaseMessage::Human { .. }))
@@ -292,14 +300,29 @@ async fn kanban_lead_delegates_one_item_and_collects_worker_evidence() {
     for field in ["kanban", "brief_file", "item_id"] {
         assert!(tool.parameters()["properties"].get(field).is_none());
     }
+    let root_messages = [BaseMessage::human(vec![
+        peri_agent::messages::ContentBlock::image_base64(
+            "image/png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        ),
+    ])];
+    host.fixture
+        .append_messages(&host.parent_id, &root_messages)
+        .await
+        .expect("persist coordinator image");
     let receipt = tool
         .invoke(
             json!({"subagent_type":"lead", "prompt":prompt}),
-            host.context_with(&[], "assign-lead".into()),
+            host.context_with(&root_messages, "assign-lead".into()),
         )
         .await
         .expect("dispatch the built-in lead using the ordinary Agent prompt");
     let completion = host.wait_background_completion().await;
+    let root = host.fixture.load_messages(&host.parent_id).await.unwrap();
+    assert_eq!(
+        root[0].message_content(),
+        root_messages[0].message_content()
+    );
     let tree = host
         .fixture
         .list_session_threads(&host.parent_id)

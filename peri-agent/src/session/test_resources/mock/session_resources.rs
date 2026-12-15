@@ -214,6 +214,20 @@ impl SessionResources for MockSessionResources {
         })
     }
 
+    async fn load_frozen_state(&self, id: &ThreadId) -> SessionResourceResult<FrozenState> {
+        let regions = self
+            .regions
+            .lock()
+            .expect("self regions mutex must remain unpoisoned throughout the test");
+        let region = regions
+            .get(id)
+            .ok_or_else(|| SessionResourceError::new(SessionResourceErrorKind::NotFound))?;
+        Ok(match &region.frozen {
+            Some(bytes) => FrozenState::Present(FrozenSnapshotBytes::new(bytes.clone())),
+            None => FrozenState::LegacyAbsent,
+        })
+    }
+
     async fn load_session_binding(&self, id: &ThreadId) -> SessionResourceResult<BindingState> {
         // 与生产门面同口径：绑定只来自记录的 binding 区；无 binding 但有父会话
         // 的 region 归为外部/未注册，其余未登记会话仍按真实语义报 `NotFound`。
@@ -267,12 +281,12 @@ impl SessionResources for MockSessionResources {
     }
 
     async fn load_session_meta(&self, id: &ThreadId) -> SessionResourceResult<ThreadMeta> {
-        match self.region(id).and_then(|region| region.meta) {
-            Some(meta) => Ok(meta),
-            None => Err(SessionResourceError::new(
-                SessionResourceErrorKind::NotFound,
-            )),
-        }
+        self.regions
+            .lock()
+            .expect("self regions mutex must remain unpoisoned throughout the test")
+            .get(id)
+            .and_then(|region| region.meta.clone())
+            .ok_or_else(|| SessionResourceError::new(SessionResourceErrorKind::NotFound))
     }
 
     async fn list_sessions(
@@ -358,12 +372,17 @@ impl SessionResources for MockSessionResources {
             })?;
         }
         // 历史优先：已移交的 ID 不再回到 MQ（与真实 adapter 的判定顺序一致）。
-        let handed_off = self.region(thread_id).is_some_and(|region| {
-            region
-                .payloads
-                .iter()
-                .any(|payload| payload.id() == input.id)
-        });
+        let handed_off = self
+            .regions
+            .lock()
+            .expect("self regions mutex must remain unpoisoned throughout the test")
+            .get(thread_id)
+            .is_some_and(|region| {
+                region
+                    .payloads
+                    .iter()
+                    .any(|payload| payload.id() == input.id)
+            });
         if handed_off {
             let mut clock = self
                 .mq_clock
@@ -620,6 +639,14 @@ impl SessionResources for MockSessionResources {
 
     async fn save_child(&self, child: &ChildSnapshot) -> SessionResourceResult<()> {
         self.ensure_writable()?;
+        let barrier = self
+            .child_save_barrier
+            .lock()
+            .expect("child save barrier mutex must remain unpoisoned")
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
         let target = &child.target;
         // 与真实门面同构：child 的 frozen 逐字节取自 root 已保存快照、绑定继承父会话、
         // 继承区来自调用方；这里不做 SQL 层校验，但保留「一次写入成立」的形状。
