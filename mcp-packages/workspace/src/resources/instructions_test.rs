@@ -522,8 +522,6 @@ fn local_document_read_failure_is_isolated_from_main() {
 #[cfg(unix)]
 #[test]
 fn live_instruction_refresh_rejects_special_and_external_sources() {
-    use rustix::fs::{mkfifoat, Mode, CWD};
-
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -536,7 +534,13 @@ fn live_instruction_refresh_rejects_special_and_external_sources() {
         Err(super::ResourceError::Denied),
     ));
     std::fs::remove_file(&candidate).unwrap();
-    mkfifoat(CWD, &candidate, Mode::RUSR | Mode::WUSR).unwrap();
+    // rustix 1.x 的 mkfifoat/mknodat 在 Apple 目标被排除，改用 POSIX mkfifo
+    // 工具在 macOS/Linux 的 Unix 目标上统一创建 FIFO。
+    let status = std::process::Command::new("mkfifo")
+        .arg(&candidate)
+        .status()
+        .expect("mkfifo 必须可执行");
+    assert!(status.success(), "创建 FIFO 失败：{status}");
     assert!(matches!(
         super::scan_verified(&root, &root, &super::ResourceBudget::default(), &[]),
         Err(super::ResourceError::Io),
