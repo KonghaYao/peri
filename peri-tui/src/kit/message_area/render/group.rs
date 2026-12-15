@@ -75,7 +75,7 @@ fn subagent_entry_line(env: &RenderEnv, data: &TuiSubAgentGroup, grid: &GridSpec
     spans.push(Span::styled(
         crate::truncate::truncate_to_width(name, grid.process_content_width().max(1)),
         Style::default()
-            .fg(sem.text.primary)
+            .fg(sem.text.muted)
             .add_modifier(Modifier::BOLD),
     ));
     Line::from(spans)
@@ -84,7 +84,7 @@ fn subagent_entry_line(env: &RenderEnv, data: &TuiSubAgentGroup, grid: &GridSpec
 /// §6.7 单个子工具调用行（设计文档 §3 形态规格）：
 /// `[outer 空][indent 留空][│][gap]{⠋|✓|×} {Verb}  {summary}  {duration}`——嵌套
 /// 从属弱化形态：过程区续行前缀 + 无 bold label + dim 符号，与主时间线 tool
-/// activity row（bold primary + 状态色符号）差异化（P2）；error 符号与错误词
+/// activity row（bold label + 状态色符号）差异化（P2）；error 符号与错误词
 /// 不弱化（P3 错误不弱化）。全部行（含首行）走过程区续行风格——工具行永远
 /// 不是独立 entry 首行，结构上即从属；缩进由过程区前缀承担（与组头同列）。
 fn subagent_tool_line(env: &RenderEnv, card: &TuiToolCard, grid: &GridSpec) -> Line<'static> {
@@ -112,7 +112,7 @@ fn subagent_tool_line(env: &RenderEnv, card: &TuiToolCard, grid: &GridSpec) -> L
     let name = crate::kit::tool_display::format_tool_name(&card.tool_name);
     spans.push(Span::styled(
         name.clone(),
-        Style::default().fg(sem.text.primary),
+        Style::default().fg(sem.text.muted),
     ));
     // duration：running 秒 / completed 冻结值（与工具卡片同一口径；亚秒极快
     // 无值可显示时不占位）。
@@ -150,10 +150,9 @@ fn subagent_tool_line(env: &RenderEnv, card: &TuiToolCard, grid: &GridSpec) -> L
     // duration 是右缘元数据，不做正文裁剪的目标；`used` 在裁剪后重算。
     super::helpers::fit_summary_to_content(&mut spans, grid);
     let used: usize = spans.iter().map(|s| s.content.width()).sum();
-    if let Some(meta) = duration_text
-        .as_deref()
-        .and_then(|d| super::helpers::place_meta(grid, used, d, Style::default().fg(sem.text.dim)))
-    {
+    if let Some(meta) = duration_text.as_deref().and_then(|d| {
+        super::helpers::place_meta(grid, used, d, Style::default().fg(sem.text.muted))
+    }) {
         spans.extend(meta);
     }
     Line::from(spans)
@@ -181,7 +180,10 @@ pub(crate) fn subagent_error_reason_lines(
                 },
                 Style::default().fg(sem.status.error),
             ));
-            spans.push(Span::styled(text, Style::default().fg(sem.text.muted)));
+            spans.push(Span::styled(
+                text,
+                Style::default().fg(super::process_body_color(&sem.text)),
+            ));
             Line::from(spans)
         })
         .collect()
@@ -219,7 +221,7 @@ pub(crate) fn subagent_error_reason(data: &TuiSubAgentGroup) -> Option<&str> {
 /// 组头只切换整组，成员标题只切换该成员。
 ///
 /// `frame` 由两种时间线宿主提供（孤立组成员传 `None`）：尾部工作组把
-/// 扫光铺在整行标题上（不是追加状态标签）；`None` 时标题保持静态 muted，避免
+/// 以同一 muted 字色改变标题字重（不是追加状态标签）；`None` 时标题保持静态，避免
 /// 详情里复制出的旧快照继续闪。
 pub(super) fn render_collapsed_group_lines(
     env: &RenderEnv,
@@ -251,24 +253,25 @@ pub(super) fn render_collapsed_group_lines(
     let content_width = grid.process_content_width();
     let keep = content_width.saturating_sub(failed_suffix.width()).max(1);
     let title_trunc = crate::truncate::truncate_to_width(&data.title, keep);
-    // 尾部工作组：扫光铺满整行标题（基色仍取静态 muted，光带扫过时提亮到
-    // primary）——不用追加标签占宽，窄屏也不会把状态挤掉。
+    // 尾部工作组以字重表示活动，前景仍然为统一的过程灰。
     if data.is_working
         && let Some(frame) = frame
     {
-        let caps = env.caps;
-        spans.extend(peri_tui_components::shimmer::shimmer_spans(
+        let title = peri_tui_components::shimmer::shimmer_spans(
             &title_trunc,
             frame.saturating_mul(100),
             peri_tui_components::shimmer::ShimmerStyle {
                 base: sem.text.muted,
-                highlight: sem.text.primary,
-                // truecolor 与颜色输出都不可用时走 DIM/普通/BOLD（NO_COLOR 只剥色，
-                // modifier 保留，运动仍可辨识）。
-                truecolor: caps.truecolor && caps.color,
+                highlight: sem.text.muted,
+                // 只变化字重，不引入更亮或更暗的字色。
+                truecolor: false,
                 animated: !env.reduced_motion,
             },
-        ));
+        );
+        spans.extend(title.into_iter().map(|mut span| {
+            span.style = span.style.remove_modifier(Modifier::DIM);
+            span
+        }));
     } else {
         spans.push(Span::styled(
             title_trunc,

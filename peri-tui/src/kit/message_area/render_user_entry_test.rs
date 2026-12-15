@@ -89,9 +89,9 @@ fn test_system_reminder_collapsed_shows_only_muted_header() {
     );
     assert!(!super::all_text(&lines).contains("sensitive reminder body"));
     let sem = THEME_ATOM.state().read().semantic;
-    for span in &lines[0].spans {
-        if !span.content.trim().is_empty() && span.content.as_ref() != "\u{2502}" {
-            assert_eq!(span.style.fg, Some(sem.text.dim));
+    for span in lines[0].spans.iter().skip(2) {
+        if !span.content.trim().is_empty() {
+            assert_eq!(span.style.fg, Some(sem.text.muted));
             assert!(
                 !span.style.add_modifier.contains(Modifier::BOLD),
                 "header 不应使用 bold"
@@ -135,6 +135,16 @@ fn test_system_reminder_expanded_shows_body() {
     let text = super::all_text(&lines);
     assert!(text.contains("first line"));
     assert!(text.contains("second line"));
+    let env = crate::kit::entry_render_cache::RenderEnv::current();
+    let body_gray = render::process_body_color(&env.theme.semantic.text);
+    for expected in ["first line", "second line"] {
+        let span = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content == expected)
+            .expect(expected);
+        assert_eq!(span.style.fg, Some(body_gray));
+    }
 }
 
 // ── T4：用户气泡 @image 行（image-p0-p1-spec §4）────────────────────────

@@ -8,6 +8,17 @@ use ratatui_kit::ratatui::style::{Color, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+/// Recolor Markdown body while preserving emphasis and semantic-copy padding.
+pub(super) fn with_process_body_color(mut line: Line<'static>, gray: Color) -> Line<'static> {
+    for span in &mut line.spans {
+        // Code padding is whitespace with no foreground; copy semantics rely on that.
+        if !span.content.trim().is_empty() {
+            span.style.fg = Some(gray);
+        }
+    }
+    line
+}
+
 // ── 工具卡片辅助函数（内联自 view_render/tool_card.rs）─────────────────
 
 pub(super) fn compact_output_lines(text: &str, max_lines: usize, max_width: usize) -> Vec<String> {

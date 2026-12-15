@@ -22,7 +22,7 @@ const TOOL_OUTPUT_MAX_LINES: usize = 4;
 ///   suffix 与 duration 三档——状态符号占过程区左缘标记列（§3）；进入/退出
 ///   台阶由入口包装统一插入（§6）。
 /// - 续行 `[outer][留空][│][gap]{内容}`：与首行标签同列（§4/§5）。
-/// - summary 着色：Bash → syntax.command；Read/Write/Edit → syntax.path；其余 muted。
+/// - 工具标题、行内摘要和时长使用 muted；展开纯文本用过程正文灰，语法、diff 和错误色不变。
 /// - error：× + status.error 符号色 + 明确错误词（`— Failed`），正文不整块染红。
 /// - 默认 Collapsed：running / completed / error 都只有单行 header；展开后
 ///   completed 输出 ≤4 行，Bash 展开显示 `$ command` + 分隔线 + 输出。
@@ -188,7 +188,7 @@ fn render_tool_plan(
     spans.push(Span::styled(
         label,
         Style::default()
-            .fg(sem.text.primary)
+            .fg(sem.text.muted)
             .add_modifier(Modifier::BOLD),
     ));
 
@@ -212,7 +212,10 @@ fn render_tool_plan(
         ));
     }
     if !plan.suffix.is_empty() {
-        spans.push(Span::styled(plan.suffix, Style::default().fg(sem.text.dim)));
+        spans.push(Span::styled(
+            plan.suffix,
+            Style::default().fg(sem.text.muted),
+        ));
     }
     if !error_word.is_empty() {
         spans.push(Span::styled(
@@ -229,7 +232,7 @@ fn render_tool_plan(
     super::helpers::fit_summary_to_content(&mut spans, grid);
     let used: usize = spans.iter().map(|span| span.content.width()).sum();
     if let Some(meta) = duration_text.as_deref().and_then(|duration| {
-        super::helpers::place_meta(grid, used, duration, Style::default().fg(sem.text.dim))
+        super::helpers::place_meta(grid, used, duration, Style::default().fg(sem.text.muted))
     }) {
         spans.extend(meta);
     }
@@ -596,7 +599,10 @@ fn project_shell_tool(
         completed_details.extend(render_diff_lines(env, diff, grid));
     } else if !data.output_summary.is_empty() {
         completed_details.push(divider_fill_line(env, grid));
-        completed_details.extend(output_details(&data.output_summary, sem.text.muted));
+        completed_details.extend(output_details(
+            &data.output_summary,
+            super::process_body_color(&sem.text),
+        ));
     }
 
     ToolRenderPlan {
@@ -646,7 +652,10 @@ fn project_generic_tool(env: &RenderEnv, data: &TuiToolCard, grid: &GridSpec) ->
     if let Some(diff) = &data.diff {
         completed_details.extend(render_diff_lines(env, diff, grid));
     } else if !data.output_summary.is_empty() {
-        completed_details.extend(output_details(&data.output_summary, sem.text.muted));
+        completed_details.extend(output_details(
+            &data.output_summary,
+            super::process_body_color(&sem.text),
+        ));
     }
 
     let mut error_details = Vec::new();

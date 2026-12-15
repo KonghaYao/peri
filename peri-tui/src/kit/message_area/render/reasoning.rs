@@ -14,7 +14,7 @@ const REASONING_BODY_MAX_LINES: usize = 100;
 /// - 默认 `Collapsed`（running / completed 同一高度）：单行活动或完成摘要，不渲染
 ///   tail。展开过程组时仍保留成员自己的折叠状态。
 /// - 用户 Space 覆盖 `Preview`：running 时 `[│][gap]Thinking…` + elapsed + 最近
-///   ≤4 个视觉行 tail（wrap 后取尾；muted+italic，无 italic → dim）。
+///   ≤4 个视觉行 tail（wrap 后取尾；使用过程正文灰，可用时保留 italic）。
 /// - Completed/Collapsed：单行 `[│][gap]Thought for 12s · N lines`（N = 视觉行总数）。
 /// - Completed/Expanded：`[│][gap]Thought for 12s · N lines` + 前 ≤100 个视觉行正文。
 /// - 空 reasoning 仍显示 `Thinking…`（不出现空白 block）。
@@ -42,13 +42,12 @@ pub(super) fn render_reasoning_block(
 ) -> Vec<Line<'static>> {
     let sem = env.theme.semantic;
     let caps = env.caps;
-    // 正文样式：muted + italic；无 italic 能力 → dim（§4.1/§12）。
+    // 正文与摘要区分；终端支持时保留斜体。
+    let body_fg = super::process_body_color(&sem.text);
     let body_style = if caps.italic {
-        Style::default()
-            .fg(sem.text.muted)
-            .add_modifier(Modifier::ITALIC)
+        Style::default().fg(body_fg).add_modifier(Modifier::ITALIC)
     } else {
-        Style::default().fg(sem.text.dim)
+        Style::default().fg(body_fg)
     };
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -85,8 +84,7 @@ pub(super) fn render_reasoning_block(
         // 「假展开」误导（正文只在 Expanded 渲染）。
         // 对齐工具卡片（§6.4 硬编码英文后缀口径）：`Thought for 12s · 26 lines`
         // / `Thought · 26 lines`（时长不可得降级）。语言对齐工具区域（避免中英
-        // 混杂）；信息层级低于工具——整行 dim（icon + 摘要；工具主干为
-        // primary/syntax 色，dim 与其最低后缀级持平）。
+        // 混杂）；摘要与其他过程文字同为 muted，前缀颜色独立。
         let summary = if reasoning.duration_ms.is_some() {
             format!(
                 "Thought for {}s · {} lines",
@@ -102,7 +100,7 @@ pub(super) fn render_reasoning_block(
             "\u{2502}",
             Style::default().fg(sem.text.dim),
         );
-        spans.push(Span::styled(summary, Style::default().fg(sem.text.dim)));
+        spans.push(Span::styled(summary, Style::default().fg(sem.text.muted)));
         lines.push(Line::from(spans));
 
         if reasoning.fold == FoldState::Expanded {
@@ -134,9 +132,7 @@ pub(crate) fn render_running_reasoning_header(
         "\u{2502}",
         Style::default().fg(sem.status.running),
     );
-    // 对齐工具卡片语言（§6.4 硬编码英文口径，避免中英混杂）；信息层级
-    // 低于工具——label 用 muted（工具 label 为 primary+bold），活动感由
-    // ◐（running 色）承担。
+    // 标签和时长统一为过程灰；活动状态仍由前缀和时长表示。
     spans.push(Span::styled(
         "Thinking…",
         Style::default().fg(sem.text.muted),
@@ -144,7 +140,7 @@ pub(crate) fn render_running_reasoning_header(
     let used: usize = spans.iter().map(|s| s.content.width()).sum();
     let elapsed = format!("{}s", reasoning.duration_secs_at(env.now));
     if let Some(meta) =
-        super::helpers::place_meta(grid, used, &elapsed, Style::default().fg(sem.text.dim))
+        super::helpers::place_meta(grid, used, &elapsed, Style::default().fg(sem.text.muted))
     {
         spans.extend(meta);
     }

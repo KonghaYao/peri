@@ -389,7 +389,6 @@ fn render_localized_entry(
                 return RenderedEntry::default();
             }
 
-            let md_text_fg = env.theme.component.markdown.text;
             let line_color = env.theme.semantic.accent;
 
             // 短回复（§6，`TuiAssistantBubble::is_brief`）：正文并入过程带——
@@ -398,6 +397,12 @@ fn render_localized_entry(
             // `transcript::start_zone`）。长回复与 Compact/Narrow（indent == 0，
             // 过程区前缀回退基准形态）走文本区形态。
             let brief = data.is_brief();
+            let process_fg = super::process_body_color(&env.theme.semantic.text);
+            let md_text_fg = if brief {
+                process_fg
+            } else {
+                env.theme.component.markdown.text
+            };
             let body_width = if brief {
                 grid.process_content_width()
             } else {
@@ -418,6 +423,7 @@ fn render_localized_entry(
             );
             let body_line = |line: Line<'static>| -> Line<'static> {
                 if brief {
+                    let line = self::helpers::with_process_body_color(line, process_fg);
                     self::helpers::process_prefixed_cont_line(grid, line_color, line)
                 } else {
                     self::helpers::prefixed_cont_line(grid, line_color, line)
@@ -725,7 +731,14 @@ fn render_localized_entry(
                                     button.x_start = button.x_start.saturating_add(prefix);
                                     button.x_end = button.x_end.saturating_add(prefix);
                                 }
-                                lines.extend(rendered.lines.into_iter().map(&body_line));
+                                // Interactive controls retain their own focus/disabled colors.
+                                lines.extend(rendered.lines.into_iter().map(|line| {
+                                    if brief {
+                                        helpers::process_prefixed_cont_line(grid, line_color, line)
+                                    } else {
+                                        body_line(line)
+                                    }
+                                }));
                                 genui_buttons.extend(rendered.buttons);
                                 if let Some(layout) = md_lines.as_deref_mut() {
                                     layout.genui_ranges.push(start..lines.len());
@@ -758,7 +771,8 @@ fn render_localized_entry(
             // （< 50ms）无值可显示 → 跳过。
             if let Some(meta) = data.duration_ms.and_then(format_completed_duration) {
                 let sem = env.theme.semantic;
-                let meta_style = Style::default().fg(sem.text.dim);
+                let meta_style =
+                    Style::default().fg(if brief { sem.text.muted } else { sem.text.dim });
                 if let Some(last_non_empty) = lines.iter_mut().rev().find(|l| !l.spans.is_empty()) {
                     let used: usize = last_non_empty.spans.iter().map(|s| s.content.width()).sum();
                     if let Some(meta_spans) =
