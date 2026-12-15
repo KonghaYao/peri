@@ -487,6 +487,17 @@ async fn test_spawn_subagent_main_agent_via_host_writes_parent_link() {
 async fn test_spawn_subagent_copies_frozen_from_parent() {
     let store = MockSessionResources::new();
     store.register_bound_session("parent-thread-2", "/tmp/work");
+    let image = BaseMessage::human(vec![
+        crate::messages::ContentBlock::text("hello"),
+        crate::messages::ContentBlock::image_base64(
+            "image/png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        ),
+    ]);
+    store
+        .append_message(&"parent-thread-2".to_owned(), image.clone())
+        .await
+        .expect("fork must be able to recover the canonical image");
     let parent = Session::new(
         Arc::from("/tmp/work"),
         FrozenContext::builder()
@@ -501,7 +512,7 @@ async fn test_spawn_subagent_copies_frozen_from_parent() {
     let config = SubagentSpawnConfig {
         agent_name: "fork".to_string(),
         prompt: "continue".to_string(),
-        parent_messages: vec![BaseMessage::human("hello")],
+        parent_messages: vec![BaseMessage::human("hello").with_message_id(image.id())],
         cancel_policy: SubagentCancelPolicy::Cascade,
         max_iterations: 200,
         fork_directive_kind: Some(ForkDirectiveKind::Fork),
@@ -558,9 +569,13 @@ async fn test_spawn_subagent_copies_frozen_from_parent() {
     );
 
     // fork 路径：parent_messages 注入 transcript（子 agent 看到父会话上下文）
+    assert_eq!(store.snapshot_reads(), 1, "fork 只读一次父会话正文");
     let tx = spawned.session.transcript();
     let guard = tx.read();
     let messages = guard.visible_messages();
+    assert!(messages.iter().any(|message| {
+        message.id() == image.id() && message.message_content() == image.message_content()
+    }));
     assert!(
         messages.iter().any(|m| m.content() == "hello"),
         "parent_messages 必须注入子 transcript"

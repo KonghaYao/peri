@@ -4,6 +4,8 @@
 //! 身份账本随 generation 回收；展示窗口与交付日志有界，但交付槽位在 enqueue
 //! 时预留，因此日志不会在消息写入 transcript 后溢出。
 
+use std::sync::Arc;
+
 use peri_acp_types::identity::SessionSeq;
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::session::UserInputState;
@@ -18,7 +20,8 @@ pub(super) const DELIVERY_JOURNAL_CAPACITY: usize = 128;
 #[derive(Clone, Debug)]
 pub(crate) struct PendingDeliveryNotification {
     pub(crate) input_id: String,
-    pub(crate) content: MessageContent,
+    // 事件泵在每条事件前检查日志。快照独立保存序号，共享不可变正文，避免反复复制图片。
+    pub(crate) content: Arc<MessageContent>,
     /// 对应 `UserInputDelivered` 事件发布时补打的序号；绑定前为 `None`。
     ///
     /// 交付事件经可靠 render FIFO 由 forwarder 发布，发布成功后立即绑定；
@@ -80,9 +83,14 @@ pub(super) fn retain_terminal(
     };
     let identity = state
         .records
-        .iter()
+        .iter_mut()
         .find(|record| record.input_id == id)
-        .map(|record| (record.fingerprint, record.state))
+        .map(|record| {
+            // 交付日志或撤回回执已接管正文。终态展示与去重只需要身份，避免继续保留图片。
+            record.content = MessageContent::default();
+            record.original_draft = String::new();
+            (record.fingerprint, record.state)
+        })
         .or(fallback);
     let Some((fingerprint, terminal_state)) = identity else {
         // 无记录且调用方无兜底身份：不能假定调用方仍持有记录，否则

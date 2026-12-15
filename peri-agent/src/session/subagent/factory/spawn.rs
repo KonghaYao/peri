@@ -175,11 +175,15 @@ pub(super) async fn spawn_subagent_impl(
             .collect(),
         flags: Default::default(),
     };
+    let mut parent_facts = None;
     if !inherited.payloads.is_empty() {
+        // 同一 ID 只允许从 canonical 区移交一次，内存路径也要拒绝重复的投影。
+        peri_acp_types::store::history::ensure_distinct_ids(&inherited.payloads, |_| false)?;
         if let (Some(store), Some(parent_id)) = (&session_resources, &parent_thread_id) {
             // 继承来源是一次**一致快照**：canonical payload（含 reminder）与 flags 同一次
             // 读取。正文只取父会话当前有效条目——已排除正文不再是继承来源。
             let snapshot = store.load_active_snapshot(parent_id).await?;
+            parent_facts = Some((snapshot.meta, snapshot.binding, snapshot.frozen));
             let mut canonical = snapshot
                 .inherited
                 .payloads
@@ -193,10 +197,11 @@ pub(super) async fn spawn_subagent_impl(
                     .map(|payload| (payload.id(), payload)),
             );
             for payload in &mut inherited.payloads {
-                if let Some(original) = canonical.get(&payload.id()) {
-                    *payload = original.clone();
+                if let Some(original) = canonical.remove(&payload.id()) {
+                    *payload = original;
                 }
             }
+            drop(canonical);
             let inherited_ids = inherited
                 .payloads
                 .iter()
@@ -206,7 +211,12 @@ pub(super) async fn spawn_subagent_impl(
             // 而父会话已压缩的继承前缀仍会以正文形式进入子会话继承区。缺了这些标记，
             // 子会话会把父会话已经退出有效上下文的原文当成活跃上下文发给模型。
             // 有界读取（按继承 id 取，含 excluded）避免为此全量加载父历史。
-            inherited.flags = snapshot.inherited.flags;
+            // 嵌套 fork 只继承本次选中的条目，未选中的祖先标记不能成为悬空引用。
+            let mut ancestor_flags = snapshot.inherited.flags;
+            inherited.flags = inherited_ids
+                .iter()
+                .filter_map(|id| ancestor_flags.remove(id).map(|flags| (*id, flags)))
+                .collect();
             inherited
                 .flags
                 .extend(store.load_message_flags(parent_id, &inherited_ids).await?);
@@ -216,14 +226,14 @@ pub(super) async fn spawn_subagent_impl(
             // 父会话 Full Compact 释放它们之后这里取不到 canonical 是正确结果。
             let transcript = parent.transcript();
             let transcript = transcript.read();
-            let canonical = transcript
+            let mut canonical = transcript
                 .active_payloads()
                 .into_iter()
                 .map(|payload| (payload.id(), payload))
                 .collect::<std::collections::HashMap<_, _>>();
             for payload in &mut inherited.payloads {
-                if let Some(original) = canonical.get(&payload.id()) {
-                    *payload = original.clone();
+                if let Some(original) = canonical.remove(&payload.id()) {
+                    *payload = original;
                 }
             }
             inherited.flags = inherited
@@ -245,10 +255,17 @@ pub(super) async fn spawn_subagent_impl(
         let parent_id = parent_thread_id
             .clone()
             .ok_or("spawn_subagent: 持久化 child 需要 parent thread id（无父会话则无继承来源）")?;
-        // 本步只消费 binding/frozen/meta：读有效视图，不加载 own 正文。
-        let snapshot = store.load_active_snapshot(&parent_id).await?;
-        let binding = match &snapshot.binding {
-            peri_acp_types::session_resources::BindingState::Bound(binding) => binding.clone(),
+        // 命名子任务不继承父消息，不能为每个并发任务重读图文历史。fork 复用继承时的快照。
+        let (meta, binding, frozen) = match parent_facts {
+            Some(facts) => facts,
+            None => (
+                store.load_session_meta(&parent_id).await?,
+                store.load_session_binding(&parent_id).await?,
+                store.load_frozen_state(&parent_id).await?,
+            ),
+        };
+        let binding = match binding {
+            peri_acp_types::session_resources::BindingState::Bound(binding) => binding,
             other => {
                 return Err(format!(
                     "spawn_subagent: parent session {parent_id} has no execution binding ({other:?}); child cannot inherit one"
@@ -258,7 +275,7 @@ pub(super) async fn spawn_subagent_impl(
         };
         // child frozen 取不可变 parent/root 的**已持久化**字节，不重扫目录、不按当前日期重冻；
         // 门面会再校验它与 root 已保存快照逐字节相同。
-        let frozen = match snapshot.frozen {
+        let frozen = match frozen {
             peri_acp_types::session_resources::FrozenState::Present(bytes) => bytes,
             other => {
                 return Err(format!(
@@ -270,7 +287,7 @@ pub(super) async fn spawn_subagent_impl(
         // 父快照与本次派发是同一执行目录的两种文本形态（如绑定恢复自带尾分隔符）时
         // 仍属同一目录；按组件比较，不把文本差异当成换了工作区。
         if !peri_acp_types::workspace::same_execution_directory(
-            std::path::Path::new(&snapshot.meta.cwd),
+            std::path::Path::new(&meta.cwd),
             std::path::Path::new(&cwd),
         ) {
             return Err(peri_acp_types::workspace::WorkspaceError::ExecutionBindingMismatch.into());
@@ -294,9 +311,10 @@ pub(super) async fn spawn_subagent_impl(
             },
             parent_id,
             root_id,
-            inherited: inherited.clone(),
+            inherited,
         };
         store.save_child(&child).await?;
+        inherited = child.inherited;
         crate::session::subagent::factory::persist_completion_target(
             store.as_ref(),
             &child_thread_id,

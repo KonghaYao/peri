@@ -4,6 +4,8 @@ use crate::session::user_input_mailbox::UserInputMailbox;
 use crate::session::user_input_mailbox::UserInputQueueError;
 use parking_lot::Mutex;
 use peri_acp_types::event_v2::StateEvent;
+use peri_acp_types::identity::SessionSeq;
+use peri_acp_types::messages::ContentBlock;
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::EnqueueUserInputRequest;
@@ -34,6 +36,115 @@ fn fill_withdrawn(mailbox: &UserInputMailbox) {
             .expect("the enqueue sync fixture result is required for this assertion");
         withdraw(mailbox, &input);
     }
+}
+
+#[test]
+fn terminal_records_release_images_without_losing_delivery_or_identity() {
+    for terminal in [UserInputState::Delivered, UserInputState::Withdrawn] {
+        let (mailbox, inbox) = crate::session::user_input_mailbox::tests::make_mailbox();
+        mailbox
+            .attach_external_attempt_sync(CancellationToken::new(), false)
+            .expect("the mailbox must have an active attempt");
+        let mut input = crate::session::user_input_mailbox::tests::make_input(&mailbox, "图片");
+        let image = ContentBlock::image_base64("image/png", "AAAA".repeat(1024));
+        input.content = MessageContent::blocks(vec![image]);
+        mailbox.enqueue_sync(&input).expect("image accepted");
+        if terminal == UserInputState::Delivered {
+            mailbox.enter_idle_sync();
+            let messages = inbox.queue_for_test().drain_all_sync();
+            let message = messages[0].message().expect("image input");
+            let id = message.id();
+            mailbox.mark_claimed_sync(&[id]);
+            let inputs = [(id, message.message_content().clone())];
+            let delivered = futures::executor::block_on(mailbox.mark_delivered(&inputs));
+            assert_eq!(delivered, vec![input.input_id.clone()]);
+            assert_eq!(
+                mailbox.pending_delivery_notifications()[0].content.as_ref(),
+                &input.content
+            );
+            mailbox.ack_delivery_notification(&input.input_id);
+        } else {
+            let request = TakeBackUserInputRequest {
+                session_id: input.session_id.clone(),
+                generation: input.generation.clone(),
+                command_id: uuid::Uuid::now_v7().to_string(),
+                input_id: input.input_id.clone(),
+            };
+            for _ in 0..2 {
+                let receipt = mailbox
+                    .take_back_sync(&request)
+                    .expect("withdraw or replay");
+                let returned = receipt
+                    .taken_back
+                    .expect("withdrawal must return the image");
+                assert_eq!(returned.content, input.content);
+                assert_eq!(returned.original_draft, input.original_draft);
+            }
+        }
+        assert!(mailbox.pending_delivery_notifications().is_empty());
+        {
+            let state = mailbox.state.lock();
+            let record = &state.records[0];
+            assert_eq!(record.state, terminal);
+            assert!(record.content.is_empty());
+            assert_eq!(record.original_draft.capacity(), 0);
+        }
+        input.command_id = uuid::Uuid::now_v7().to_string();
+        let receipt = mailbox
+            .enqueue_sync(&input)
+            .expect("same image is a replay");
+        assert_eq!(receipt.results[0].state, terminal);
+        assert!(inbox.queue_for_test().is_empty_sync());
+        input.command_id = uuid::Uuid::now_v7().to_string();
+        input.content = MessageContent::text("different");
+        assert_eq!(
+            mailbox.enqueue_sync(&input).unwrap_err(),
+            UserInputQueueError::IdentityConflict
+        );
+    }
+}
+
+#[test]
+fn delivery_snapshots_share_image_until_ack_and_keep_their_own_sequence() {
+    let (mailbox, inbox) = crate::session::user_input_mailbox::tests::make_mailbox();
+    mailbox
+        .attach_external_attempt_sync(CancellationToken::new(), false)
+        .expect("active attempt");
+    let mut input = crate::session::user_input_mailbox::tests::make_input(&mailbox, "图片");
+    input.content = MessageContent::blocks(vec![ContentBlock::image_base64(
+        "image/png",
+        "AAAA".repeat(65_536),
+    )]);
+    mailbox.enqueue_sync(&input).expect("image accepted");
+    mailbox.enter_idle_sync();
+    let messages = inbox.queue_for_test().drain_all_sync();
+    let message = messages[0].message().expect("image input");
+    let id = message.id();
+    mailbox.mark_claimed_sync(&[id]);
+    let inputs = [(id, message.message_content().clone())];
+    let delivered = futures::executor::block_on(mailbox.mark_delivered(&inputs));
+    assert_eq!(delivered, vec![input.input_id.clone()]);
+
+    let before = mailbox.pending_delivery_notifications();
+    let sequence = SessionSeq::initial();
+    mailbox.bind_delivery_sequence(&input.input_id, sequence);
+    for _ in 0..32 {
+        let next = mailbox.pending_delivery_notifications();
+        assert_eq!(next[0].session_seq, Some(sequence));
+        assert!(Arc::ptr_eq(&before[0].content, &next[0].content));
+    }
+    assert_eq!(before[0].session_seq, None);
+    let retained = Arc::downgrade(&before[0].content);
+    drop(before);
+    assert!(
+        retained.upgrade().is_some(),
+        "unacknowledged image must survive"
+    );
+    mailbox.ack_delivery_notification(&input.input_id);
+    assert!(
+        retained.upgrade().is_none(),
+        "ack must release the journal image"
+    );
 }
 
 #[test]

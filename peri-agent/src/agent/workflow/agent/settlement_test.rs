@@ -228,6 +228,7 @@ async fn wait_for_terminal_child(
 async fn completed_run_settles_child_to_done_and_idle() {
     let resources = crate::session::test_resources::mock::MockSessionResources::new();
     resources.register_bound_session(PARENT, CWD);
+    resources.fail_snapshot_load_at(1);
     let ctx = workflow_context(
         CWD.into(),
         resources.clone() as Arc<dyn SessionResources>,
@@ -238,6 +239,7 @@ async fn completed_run_settles_child_to_done_and_idle() {
         .execute(params())
         .await;
     assert!(matches!(result, AgentRunResult::Ok { .. }), "{result:?}");
+    assert_eq!(resources.snapshot_reads(), 0, "workflow 不继承父会话正文");
 
     let meta = child_meta(&resources);
     assert_eq!(meta.agent_status, AgentStatus::Done);

@@ -232,7 +232,7 @@ pub(super) async fn run_receive_with_budget(
     if !user_inputs.is_empty() {
         if let Some(mailbox) = &input.context.session.user_input_mailbox {
             let delivered = mailbox.mark_delivered(&user_inputs).await;
-            for (id, content) in &user_inputs {
+            for (id, content) in user_inputs {
                 let input_id = id.as_uuid().to_string();
                 if delivered.contains(&input_id) {
                     // 交付事件走同一条 render FIFO，但只等待容量、不降级丢弃：
@@ -247,7 +247,7 @@ pub(super) async fn run_receive_with_budget(
                             agent_id: input.context.session.agent_id,
                             generation: mailbox.generation().to_owned(),
                             input_id,
-                            content: content.clone(),
+                            content,
                         })
                         .await;
                 }

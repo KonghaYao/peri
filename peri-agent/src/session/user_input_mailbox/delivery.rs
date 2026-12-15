@@ -1,6 +1,7 @@
 //! 交付确认日志与未领取输入的回收。
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::messages::MessageId;
@@ -24,7 +25,7 @@ impl UserInputMailbox {
 
     /// 事件泵的补发来源：按 Receive 实际交付顺序返回尚未推送的确认。
     ///
-    /// 调用方必须先推送、再 [`Self::ack_delivery_notification`]；本方法只复制，
+    /// 调用方必须先推送、再 [`Self::ack_delivery_notification`]；本方法只取浅快照，
     /// 不持有锁等待 UI。进程内日志不持久化，重启后不承诺恢复展示。
     pub(crate) fn pending_delivery_notifications(&self) -> Vec<PendingDeliveryNotification> {
         self.state.lock().delivery_journal.iter().cloned().collect()
@@ -89,7 +90,7 @@ impl UserInputMailbox {
                         // UserInputDelivered，日志条目仍会在本轮尾部补发，不会静默丢失。
                         delivery_journal.push_back(PendingDeliveryNotification {
                             input_id: record.input_id.clone(),
-                            content: content.clone(),
+                            content: Arc::new(content.clone()),
                             session_seq: None,
                         });
                     }

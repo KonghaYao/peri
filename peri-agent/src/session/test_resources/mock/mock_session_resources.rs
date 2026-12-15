@@ -146,6 +146,8 @@ pub(crate) struct MockSessionResources {
     pub(crate) flags_load_gate: Mutex<Option<ResumeLoadGate>>,
     pub(crate) active_write_gate: Mutex<Option<ResumeLoadGate>>,
     pub(crate) working_write_gate: Mutex<Option<ResumeLoadGate>>,
+    /// 在保存 child 前会合，确保并发创建时各自的快照确实同时存活。
+    pub(crate) child_save_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     pub(crate) fail_working_write: AtomicBool,
     /// 交接提醒的持久化门：让用例在「flush 已成功、提醒尚未写入」之间观察。
     pub(crate) reminder_append_gate: Mutex<Option<ResumeLoadGate>>,
@@ -222,6 +224,7 @@ impl MockSessionResources {
             flags_load_gate: Mutex::new(None),
             active_write_gate: Mutex::new(None),
             working_write_gate: Mutex::new(None),
+            child_save_barrier: Mutex::new(None),
             fail_working_write: AtomicBool::new(false),
             reminder_append_gate: Mutex::new(None),
             archive_probe_gate: Mutex::new(None),

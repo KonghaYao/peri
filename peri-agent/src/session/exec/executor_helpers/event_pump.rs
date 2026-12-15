@@ -136,7 +136,7 @@ async fn drain_delivery_journal(
                 &ExecutorEvent::UserInputDelivered {
                     generation: mailbox.generation().to_owned(),
                     input_id: pending.input_id.clone(),
-                    content: pending.content,
+                    content: pending.content.as_ref().clone(),
                 },
                 ctx.effective_context_window,
             )

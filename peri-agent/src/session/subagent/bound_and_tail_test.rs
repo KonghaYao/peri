@@ -1,6 +1,7 @@
 //! Bound subagent identity and background tail behavior.
 
 use crate::agent::async_tasks::TaskManager;
+use crate::messages::{BaseMessage, ContentBlock};
 
 use crate::session::subagent::tests::EmptyChainAssembler;
 use crate::session::subagent::tests::TailChunkLLM;
@@ -266,6 +267,83 @@ fn tail_spawn_config(
         frozen_claude_local_md: None,
         frozen_skill_summary: None,
         frozen_date: None,
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn named_children_skip_parent_image_history_in_parallel() {
+    let store = MockSessionResources::new();
+    let manager = Arc::new(TaskManager::new());
+    let parent = Session::new(
+        Arc::from("/tmp/tail-fixture"),
+        FrozenContext::builder().build(),
+        Some("tail-parent".into()),
+    );
+    let configs: Vec<_> = (0..4)
+        .map(|i| {
+            let mut config = tail_spawn_config(store.clone(), TailOutcome::Completed);
+            config.agent_name = format!("worker-{i}");
+            config.task_manager = Some(manager.clone());
+            config
+        })
+        .collect();
+    let image = ContentBlock::image_base64("image/png", "AAAA".repeat(65_536));
+    let message = BaseMessage::human(vec![image]);
+    parent.transcript().write().append(message.clone());
+    store
+        .append_message(&"tail-parent".to_owned(), message)
+        .await
+        .expect("parent image must be persisted");
+    store.fail_snapshot_load_at(1);
+    *store.child_save_barrier.lock().expect("child save barrier") =
+        Some(Arc::new(tokio::sync::Barrier::new(configs.len())));
+    let pending = configs
+        .into_iter()
+        .map(|config| SessionFactory::spawn_subagent(Some(&parent), config));
+    let children = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        futures::future::try_join_all(pending),
+    )
+    .await
+    .expect("all four child creations must overlap at save_child")
+    .expect("named children only need the parent binding, metadata and frozen state");
+    wait_execution_idle(&manager).await;
+    assert_eq!(store.snapshot_reads(), 0);
+    assert_eq!(children.len(), 4);
+    for child in children {
+        assert_eq!(child.session.transcript().read().ancestor_len(), 0);
+        let meta = store
+            .load_session_meta(&child.child_thread_id)
+            .await
+            .expect("persisted worker");
+        assert_eq!(meta.parent_thread_id.as_deref(), Some("tail-parent"));
+        assert_eq!(meta.agent_status, AgentStatus::Done);
+    }
+}
+
+#[tokio::test]
+async fn fork_rejects_duplicate_inherited_ids_before_child_creation() {
+    use peri_acp_types::store::history::HistoryError;
+
+    for persisted in [false, true] {
+        let store = MockSessionResources::new();
+        let mut config = tail_spawn_config(store.clone(), TailOutcome::Completed);
+        config.fork_directive_kind = Some(crate::session::subagent::ForkDirectiveKind::Fork);
+        if !persisted {
+            config.session_resources = None;
+        }
+        let message = BaseMessage::human("canonical");
+        let id = message.id();
+        config.parent_messages = vec![message, BaseMessage::human("alias").with_message_id(id)];
+        let Err(error) = SessionFactory::spawn_subagent(None, config).await else {
+            panic!("a duplicate message ID must not create a child");
+        };
+        assert_eq!(
+            error.downcast_ref::<HistoryError>(),
+            Some(&HistoryError::DuplicateId { id })
+        );
+        assert_eq!(store.snapshot_reads(), 0);
+        assert_eq!(store.threads().len(), 1);
     }
 }
 
