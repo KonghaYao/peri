@@ -106,7 +106,8 @@ fn reviewed_prompt_bytes_and_single_copy_are_stable() {
         hex
     }
     // 升级来源时同时复核 NOTICE 的原文范围，不能整段改写。
-    let prompt = super::super::PROMPT_CONTRIBUTION;
+    let prompt = super::super::prompt_contribution_text();
+    let prompt = prompt.as_ref();
     let (base, extra) = prompt.split_once("\n\n## Scope\n").unwrap();
     assert_eq!(
         digest(base),

@@ -98,6 +98,16 @@ Write every state change back to the board; if a write fails, stop dispatching a
     include_str!("persistence.md")
 );
 
+/// 提示正文；Windows 检出可能把 `include_str!` 的换行转成 CRLF，统一回 LF 以保持字节稳定。
+fn prompt_contribution_text() -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    if include_str!("persistence.md").contains('\r') {
+        Cow::Owned(PROMPT_CONTRIBUTION.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(PROMPT_CONTRIBUTION)
+    }
+}
+
 /// 持有会话级模式；过滤结果只作用于当前轮本地工具视图。
 pub struct CoordinatorMiddleware {
     mode: Arc<CoordinatorMode>,
@@ -136,7 +146,7 @@ impl Middleware for CoordinatorMiddleware {
         // 冻结期渲染的段落仍会残留。
         self.mode
             .is_active()
-            .then(|| PROMPT_CONTRIBUTION.to_string())
+            .then(|| prompt_contribution_text().into_owned())
     }
 
     async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
