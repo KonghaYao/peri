@@ -397,7 +397,7 @@ async fn fresh_instruction_read_bypasses_both_caches_without_overwriting_them() 
     let server = WorkspaceMcpServer::new(dir.path().to_string_lossy(), None)
         .with_resources(WorkspaceResourcesInput::default());
     let calls = Arc::new(AtomicUsize::new(0));
-    let wire = Wire::connect(CacheableWorkspace(server, calls.clone())).await;
+    let wire = Wire::connect_cache_capable(CacheableWorkspace(server, calls.clone())).await;
     let pool = McpClientPool::new_empty();
     install_acp(&wire, &pool, "connection");
     let peer = wire.client.peer();
@@ -409,6 +409,12 @@ async fn fresh_instruction_read_bypasses_both_caches_without_overwriting_them() 
         .await
         .unwrap();
     check(&old, "wire-1");
+    assert_eq!(
+        old.ttl_ms,
+        Some(60_000),
+        "cache-capable wire must carry TTL"
+    );
+    assert_eq!(old.cache_scope, Some(CacheScope::Public));
     assert!(ticket.is_some(), "Peri cache must be eligible");
     pool.cache_verified_resource("server", ticket, &old).await;
     let origin = pool.cache_origin("server");
