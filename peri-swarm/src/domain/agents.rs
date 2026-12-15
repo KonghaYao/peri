@@ -31,6 +31,7 @@ pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: u32 = 6;
 /// Official `AgentReasoning.effort`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum ReasoningEffort {
     None,
     Minimal,
@@ -44,6 +45,7 @@ pub enum ReasoningEffort {
 /// Official `AgentReasoning.summary`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum ReasoningSummary {
     Concise,
     Detailed,
@@ -52,17 +54,20 @@ pub enum ReasoningSummary {
 
 /// Resolved reasoning configuration; both sub-fields are `null` when the model
 /// selects its own default and summaries are disabled.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentReasoning {
     #[serde(default, deserialize_with = "null_default")]
+    #[schema(required = true)]
     pub effort: Option<ReasoningEffort>,
     #[serde(default, deserialize_with = "null_default")]
+    #[schema(required = true)]
     pub summary: Option<ReasoningSummary>,
 }
 
 /// Official `Agent.service_tier`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum ServiceTier {
     #[default]
     Auto,
@@ -90,6 +95,7 @@ impl ServiceTier {
 /// Official `TextFormat`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum TextFormat {
     #[default]
     Text,
@@ -101,6 +107,7 @@ pub enum TextFormat {
 /// Official `AgentText.verbosity`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum TextVerbosity {
     Low,
     #[default]
@@ -109,7 +116,7 @@ pub enum TextVerbosity {
 }
 
 /// Resolved text configuration.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentText {
     #[serde(default, deserialize_with = "null_default")]
     pub format: TextFormat,
@@ -118,7 +125,7 @@ pub struct AgentText {
 }
 
 /// Resolved `multi_agent` configuration.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MultiAgent {
     #[serde(default)]
     pub enabled: bool,
@@ -154,14 +161,14 @@ impl MultiAgent {
 }
 
 /// Official `Agent.compaction`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Compaction {
     #[serde(rename = "async", default)]
     pub asynchronous: bool,
 }
 
 /// Official `Agent.experimental`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Experimental {
     #[serde(default)]
     pub time_awareness: bool,
@@ -170,6 +177,7 @@ pub struct Experimental {
 /// `experimental` update patch: keys merge, omitted keys keep their value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ExperimentalPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_awareness: Option<bool>,
@@ -178,6 +186,7 @@ pub struct ExperimentalPatch {
 /// `PersistedMcpTransport` connection origin.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum McpConnectionOrigin {
     #[default]
     Service,
@@ -187,6 +196,7 @@ pub enum McpConnectionOrigin {
 /// Credential-free MCP transport.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum McpTransport {
     Http {
         #[serde(default, deserialize_with = "null_default")]
@@ -204,13 +214,15 @@ pub enum McpTransport {
 }
 
 /// Official `PersistedAgentToolResourceMcp`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct McpAgentTool {
     #[serde(default)]
+    #[schema(required = true)]
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default, deserialize_with = "null_default")]
     pub connection_origin: McpConnectionOrigin,
     #[serde(default)]
+    #[schema(required = true)]
     pub credential_id: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub request_metadata: BTreeMap<String, Value>,
@@ -221,7 +233,7 @@ pub struct McpAgentTool {
 }
 
 /// Official `PersistedAgentToolResourceWebSearch.Location`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct WebSearchLocation {
     #[serde(default)]
     pub city: Option<String>,
@@ -236,6 +248,7 @@ pub struct WebSearchLocation {
 /// Official web-search context size.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum WebSearchContextSize {
     Low,
     #[default]
@@ -246,6 +259,7 @@ pub enum WebSearchContextSize {
 /// Official web-search source mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum WebSearchMode {
     Disabled,
     Cached,
@@ -254,7 +268,7 @@ pub enum WebSearchMode {
 }
 
 /// Official `PersistedAgentToolResourceWebSearch`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct WebSearchAgentTool {
     #[serde(default)]
     pub allowed_domains: Option<Vec<String>>,
@@ -267,7 +281,7 @@ pub struct WebSearchAgentTool {
 }
 
 /// Official `PersistedAgentToolResourceFunction`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct FunctionAgentTool {
     #[serde(default)]
     pub defer_loading: bool,
@@ -286,6 +300,7 @@ pub struct FunctionAgentTool {
 /// `context_size=medium`, `computer_use.include_screenshots=false`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum PersistedAgentTool {
     Function(FunctionAgentTool),
     ToolSearch,
@@ -323,12 +338,14 @@ impl PersistedAgentTool {
 }
 
 /// Resolved definition of one reusable agent.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentDefinition {
     pub model: String,
     #[serde(default)]
+    #[schema(required = true)]
     pub instructions: Option<String>,
     #[serde(default)]
+    #[schema(required = true)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub metadata: BTreeMap<String, String>,
@@ -480,7 +497,7 @@ impl AgentRow {
 }
 
 /// Official `Agent`: identity and timestamps plus the resolved definition.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialAgent {
     pub id: String,
     pub object: String,
@@ -491,7 +508,7 @@ pub struct OfficialAgent {
 }
 
 /// Official `AgentDeleted`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentDeleted {
     pub id: String,
     pub deleted: bool,

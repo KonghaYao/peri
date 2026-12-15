@@ -10,6 +10,7 @@ use crate::domain::official::OfficialEvent;
 /// `turn_id` (see [`OfficialEvent`]) and not an ACP `messageId`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum TurnEvent {
     Started {
         #[serde(rename = "requestId")]
@@ -74,7 +75,7 @@ impl TurnEvent {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TurnFailure {
     pub code: i64,
     pub message: String,
@@ -90,6 +91,7 @@ pub struct TurnFailure {
 /// gateways compatible.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum GapReason {
     /// This reader fell behind the broadcast channel.
     #[default]

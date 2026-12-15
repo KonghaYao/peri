@@ -335,6 +335,21 @@ impl OpenAiPassthrough {
 }
 
 /// `GET /v1/models`: the configured profile aliases in the OpenAI list shape.
+#[utoipa::path(
+    get,
+    path = "/v1/models",
+    operation_id = "listModels",
+    tag = "openai",
+    description = "Opt-in OpenAI-compatible passthrough (PERI_SWARM_OPENAI_PASSTHROUGH). When disabled this route still runs the auth/beta guard and answers 404 `passthrough_disabled`.",
+    responses(
+        (status = 200, description = "Configured profile aliases in the OpenAI list shape.", body = crate::http::openapi::OpenAiModelListResponse),
+        (status = 400, description = "`unsupported_beta`; optional `OpenAI-Beta` header must be `agents=v1` when present.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; missing or invalid deployment Bearer key.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`passthrough_disabled` when PERI_SWARM_OPENAI_PASSTHROUGH is off.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract` for an invalid `x-peri-swarm-expect` header.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, SwarmError> {
     let passthrough = state
         .openai_passthrough()
@@ -355,6 +370,35 @@ pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, S
 
 /// `POST /v1/chat/completions`: rewrite the model alias, call the internal
 /// gateway and stream its response back without buffering.
+#[utoipa::path(
+    post,
+    path = "/v1/chat/completions",
+    operation_id = "createChatCompletion",
+    tag = "openai",
+    description = "Opt-in OpenAI-compatible passthrough. Validates a JSON object with a configured profile alias in `model`, rewrites it to the internal route, drops the caller Authorization, and relays the upstream 2xx response body as a stream without buffering. Failure bodies from the gateway are withheld and mapped to the Swarm error envelope.",
+    params(
+        ("Accept" = Option<String>, Header, description = "Forwarded to the upstream gateway; defaults to `application/json`.")
+    ),
+    request_body(
+        content = crate::http::openapi::ChatCompletionsRequest,
+        description = "OpenAI chat completions body; `model` must name a configured profile alias, other fields are forwarded unchanged."
+    ),
+    responses(
+        (status = 200, description = "Upstream 2xx response relayed as-is (status mirrors upstream, usually 200). Response headers forwarded: `content-type`, `cache-control`, `retry-after`, `x-request-id`.", content(
+            (crate::http::openapi::ChatCompletionResponse = "application/json"),
+            (String = "text/event-stream")
+        )),
+        (status = 400, description = "`invalid_input`, `invalid_content_type`, `unsupported_beta`, or a gateway request-shape rejection.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; missing or invalid deployment Bearer key.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`passthrough_disabled` when the passthrough is off, or `model_not_found` for an unknown alias.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract` for an invalid `x-peri-swarm-expect` header.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 413, description = "`request_too_large`; request body exceeds 8 MiB or the upstream rejected it as too large.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 415, description = "`invalid_content_type`; non-empty body requires a JSON content type.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 429, description = "`rate_limited`; upstream throttling with `Retry-After` preserved.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 502, description = "`upstream_unavailable` (`operation: llm_gateway`) on connection failure or other upstream errors.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,

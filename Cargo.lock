@@ -4389,6 +4389,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2 0.11.1",
  "sqlx",
  "tempfile",
@@ -4401,6 +4402,8 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
+ "utoipa 6.0.0",
+ "utoipa-axum",
  "uuid",
  "zeroize",
 ]
@@ -5566,7 +5569,7 @@ dependencies = [
  "serde",
  "serde_bare",
  "serde_bytes",
- "utoipa",
+ "utoipa 5.5.0",
  "vbare",
  "vbare-compiler",
  "vbare-gen",
@@ -7975,7 +7978,32 @@ dependencies = [
  "indexmap 2.14.0",
  "serde",
  "serde_json",
- "utoipa-gen",
+ "utoipa-gen 5.5.0",
+]
+
+[[package]]
+name = "utoipa"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
+dependencies = [
+ "indexmap 2.14.0",
+ "serde",
+ "serde_json",
+ "utoipa-gen 6.0.1",
+]
+
+[[package]]
+name = "utoipa-axum"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "865319162dc3d0032e1e40ed11bd49d5b78e8ef576740589fd6823e2e9977423"
+dependencies = [
+ "axum 0.8.9",
+ "pastey",
+ "tower-layer",
+ "tower-service",
+ "utoipa 6.0.0",
 ]
 
 [[package]]
@@ -7988,6 +8016,17 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "uuid",
+]
+
+[[package]]
+name = "utoipa-gen"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d935f1c83fdf8b88f09bbe050d0cea78ea4afee6d7b0317403228c1200b2c8ab"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]

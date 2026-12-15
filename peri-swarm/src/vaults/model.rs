@@ -10,22 +10,24 @@ use super::{crypto::Sealed, limits, validation, VaultError};
 pub type Metadata = BTreeMap<String, String>;
 pub const ENVIRONMENT_VARIABLE: &str = "environment_variable";
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct Vault {
     pub id: String,
     pub object: VaultObject,
     pub created_at: i64,
+    #[schema(required = true)]
     pub name: Option<String>,
+    #[schema(value_type = BTreeMap<String, String>)]
     pub metadata: Metadata,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 pub enum VaultObject {
     #[serde(rename = "vault")]
     Vault,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct VaultCredential {
     pub id: String,
     pub object: CredentialObject,
@@ -33,17 +35,18 @@ pub struct VaultCredential {
     pub created_at: i64,
     pub updated_at: i64,
     pub name: String,
+    #[schema(value_type = BTreeMap<String, String>)]
     pub metadata: Metadata,
     pub auth: CredentialAuth,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 pub enum CredentialObject {
     #[serde(rename = "vault.credential")]
     Credential,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CredentialAuth {
     EnvironmentVariable {
@@ -63,7 +66,7 @@ impl CredentialAuth {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Networking {
     Limited { allowed_hosts: Vec<String> },

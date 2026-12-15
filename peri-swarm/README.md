@@ -5,7 +5,7 @@ peri-swarm 提供 OpenAI Managed Agents 兼容的 HTTP 和 SSE 接口。Mini 通
 Cluster 使用 PostgreSQL 18，Mini 使用 [PGX（PGBoxDB）](../docs/reference/swarm-mini.md#数据库选择)。两者通过 PostgreSQL 协议分别连接会话库和状态库，同一实例可以承载两库。Hosted 工具另需 Rust `peri-sandbox` 托管的 workspace MCP。使用 `environment=none` 的本地模拟可直接参阅[多副本故障测试](scripts/distributed/README.md)与[两版 SDK 回归](scripts/sdk_sessions/README.md)。接口范围与错误约定见[兼容性说明](../docs/design/61-swarm-managed-api.md)。
 
 - **接入**：[启动顺序](#启动顺序)、[Node SDK 示例](#node-sdk-同会话追问与续读)；使用者视角的单一入口见 [外部 Agent 接入指南](../docs/reference/swarm-agent-integration.md)。
-- **实现契约**：[Peri Swarm 设计](../docs/design/60-swarm-host.md)；[生产拓扑](#生产部署拓扑目标)仅为目标。
+- **实现契约**：[Peri Swarm 设计](../docs/design/60-swarm-host.md)；[OpenAPI 3.2 文档](../docs/reference/peri-swarm.openapi.yaml)（由 [openapi 注解](src/http/openapi/mod.rs)生成，`scripts/check-swarm-openapi.sh` 校验 diff）；[生产拓扑](#生产部署拓扑目标)仅为目标。
 - **验收**：[本地环境](../docs/verification/peri-swarm-local-dev.md)、
   [追问、空闲回收与宿主中断](../docs/verification/peri-swarm-local-followup-2026-11-23.md)、
   [状态库 PostgreSQL 迁移](../docs/verification/peri-swarm-postgres-state-2026-11-24.md)、

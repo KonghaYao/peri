@@ -14,6 +14,7 @@ mod automations;
 mod error;
 mod handlers;
 pub mod openai;
+pub mod openapi;
 pub mod request;
 mod session_vaults;
 mod sse;

@@ -22,6 +22,7 @@ pub const ENVIRONMENT_TEMPLATE_DELETED_OBJECT: &str = "agent.environment.templat
 /// Official `EnvironmentTemplate.Network.access`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum NetworkAccess {
     #[default]
     Enabled,
@@ -55,7 +56,7 @@ pub struct TemplateNetwork {
 }
 
 /// Official `EnvironmentTemplate.Network` projection (no `blocked_domains`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TemplateNetworkView {
     pub access: NetworkAccess,
     pub allowed_domains: Vec<String>,
@@ -71,7 +72,7 @@ impl From<&TemplateNetwork> for TemplateNetworkView {
 }
 
 /// Official `EnvironmentTemplate.Packages`; every list defaults to empty.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TemplatePackages {
     #[serde(default, deserialize_with = "null_default")]
     pub npm: Vec<String>,
@@ -82,7 +83,7 @@ pub struct TemplatePackages {
 }
 
 /// Official `EnvironmentTemplate.Desktop`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TemplateDesktop {
     pub enabled: bool,
 }
@@ -94,6 +95,7 @@ pub struct TemplateDesktop {
 /// loudly instead of dropping the archive.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum TemplateSkill {
     SkillReference {
         skill_id: String,
@@ -201,12 +203,13 @@ impl TemplateRow {
 }
 
 /// Official `EnvironmentTemplate`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialEnvironmentTemplate {
     pub id: String,
     pub object: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[schema(required = true)]
     pub name: Option<String>,
     pub capability_directories: Vec<String>,
     /// Always empty: a non-empty list is rejected before storage.
@@ -221,7 +224,7 @@ pub struct OfficialEnvironmentTemplate {
 }
 
 /// Official `EnvironmentTemplateDeleted`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EnvironmentTemplateDeleted {
     pub id: String,
     pub deleted: bool,

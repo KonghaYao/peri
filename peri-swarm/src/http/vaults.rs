@@ -68,6 +68,29 @@ pub(crate) async fn method_not_allowed() -> Result<Response, VaultApiError> {
 }
 
 /// `POST /v1/vaults`：空 body 或 `{name?,metadata?}` → `201 Vault`。
+#[utoipa::path(
+    post,
+    path = "/v1/vaults",
+    operation_id = "createVault",
+    tag = "vaults",
+    description = "Creates a vault; an empty body is allowed. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    request_body(
+        content = Option<crate::http::openapi::vault_schemas::VaultCreateRequest>,
+        content_type = "application/json",
+        description = "Empty body is treated as `{}`; a present body must be a JSON object (JSON `null` is rejected)."
+    ),
+    responses(
+        (status = 201, description = "Vault created.", body = Vault),
+        (status = 400, description = "`unsupported_beta`, `invalid_input`, or `unknown_field` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`, `identity_conflict`, or `vault_quota_exceeded`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 413, description = "`body_too_large` (request body exceeds 256 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 415, description = "`unsupported_media_type` (non-empty body without `Content-Type: application/json`).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn create_vault(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -84,6 +107,30 @@ pub async fn create_vault(
 }
 
 /// `GET /v1/vaults`：ID 游标分页。
+#[utoipa::path(
+    get,
+    path = "/v1/vaults",
+    operation_id = "listVaults",
+    tag = "vaults",
+    description = "Lists vaults with ID-cursor pagination. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("after" = Option<String>, Query, description = "Opaque cursor: `vault_<canonical UUIDv7>`; empty is ignored and malformed values return `400 invalid_query`."),
+        ("limit" = Option<u32>, Query, minimum = 1, maximum = 100, description = "Page size (default 20, range 1..=100); invalid values return `400 invalid_query`."),
+        ("order" = Option<String>, Query, description = "Sort order: `asc` or `desc` (default `desc`)."),
+        ("status" = Option<String>, Query, description = "Filter status: `active` or `archived`; cannot be combined with `status[]`."),
+        ("status[]" = Option<Vec<String>>, Query, description = "Repeated status filter (`active` or `archived`); duplicates or mixing with scalar `status` return `400 invalid_query`."),
+        ("metadata[<key>]" = Option<String>, Query, description = "Repeatable metadata filter (`metadata[<key>]=value`); at most 16 pairs, key 1..=64 chars without `[`/`]`, value <=512 chars, no NUL. Unknown query keys return `400 invalid_query`.")
+    ),
+    responses(
+        (status = 200, description = "Vault page.", body = crate::http::openapi::vault_schemas::VaultPage),
+        (status = 400, description = "`unsupported_beta` or `invalid_query` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn list_vaults(
     State(state): State<AppState>,
     uri: Uri,
@@ -97,6 +144,26 @@ pub async fn list_vaults(
 }
 
 /// `GET /v1/vaults/{vault_id}`。
+#[utoipa::path(
+    get,
+    path = "/v1/vaults/{vault_id}",
+    operation_id = "getVault",
+    tag = "vaults",
+    description = "Retrieves a vault by id. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`.")
+    ),
+    responses(
+        (status = 200, description = "Vault.", body = Vault),
+        (status = 400, description = "`unsupported_beta` or `invalid_input` for a malformed `vault_id` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn get_vault(
     State(state): State<AppState>,
     Path(vault_id): Path<String>,
@@ -109,6 +176,33 @@ pub async fn get_vault(
 }
 
 /// `POST /v1/vaults/{vault_id}`：更新 name/metadata；空 body 为 no-op。
+#[utoipa::path(
+    post,
+    path = "/v1/vaults/{vault_id}",
+    operation_id = "updateVault",
+    tag = "vaults",
+    description = "Updates vault name and/or metadata; an empty body is a no-op. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`.")
+    ),
+    request_body(
+        content = Option<crate::http::openapi::vault_schemas::VaultUpdateRequest>,
+        content_type = "application/json",
+        description = "Empty body is a no-op; a present body must be a JSON object with only `name` and `metadata`."
+    ),
+    responses(
+        (status = 200, description = "Updated vault.", body = Vault),
+        (status = 400, description = "`unsupported_beta`, `invalid_input`, or `unknown_field` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 413, description = "`body_too_large` (request body exceeds 256 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 415, description = "`unsupported_media_type` (non-empty body without `Content-Type: application/json`).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn update_vault(
     State(state): State<AppState>,
     Path(vault_id): Path<String>,
@@ -126,6 +220,26 @@ pub async fn update_vault(
 }
 
 /// `DELETE /v1/vaults/{vault_id}`：级联删除全部 credential。
+#[utoipa::path(
+    delete,
+    path = "/v1/vaults/{vault_id}",
+    operation_id = "deleteVault",
+    tag = "vaults",
+    description = "Deletes a vault and cascades to its credentials. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`.")
+    ),
+    responses(
+        (status = 200, description = "Vault deleted.", body = crate::http::openapi::vault_schemas::VaultDeleted),
+        (status = 400, description = "`unsupported_beta` or `invalid_input` for a malformed `vault_id` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn delete_vault(
     State(state): State<AppState>,
     Path(vault_id): Path<String>,
@@ -143,6 +257,34 @@ pub async fn delete_vault(
 }
 
 /// `POST /v1/vaults/{vault_id}/credentials`：secret 只写。
+#[utoipa::path(
+    post,
+    path = "/v1/vaults/{vault_id}/credentials",
+    operation_id = "createCredential",
+    tag = "vaults",
+    description = "Creates a write-only credential under a vault. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`.")
+    ),
+    request_body(
+        content = crate::http::openapi::vault_schemas::CredentialCreateRequest,
+        content_type = "application/json",
+        description = "An empty body is rejected with `400 invalid_input`."
+    ),
+    responses(
+        (status = 201, description = "Credential created (secret value never returned).", body = VaultCredential),
+        (status = 400, description = "`unsupported_beta`, `invalid_input`, or `unknown_field` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`, `identity_conflict`, or `vault_quota_exceeded`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 413, description = "`body_too_large` (request body exceeds 256 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 415, description = "`unsupported_media_type` (non-empty body without `Content-Type: application/json`).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 422, description = "`unsupported_credential_auth` (`auth.type` is `static_bearer` or `mcp_oauth`).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn create_credential(
     State(state): State<AppState>,
     Path(vault_id): Path<String>,
@@ -160,6 +302,32 @@ pub async fn create_credential(
 }
 
 /// `GET /v1/vaults/{vault_id}/credentials`：不返回 secret。
+#[utoipa::path(
+    get,
+    path = "/v1/vaults/{vault_id}/credentials",
+    operation_id = "listCredentials",
+    tag = "vaults",
+    description = "Lists credentials under a vault with ID-cursor pagination (secret values never returned). Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`."),
+        ("after" = Option<String>, Query, description = "Opaque cursor: `cred_<canonical UUIDv7>`; empty is ignored and malformed values return `400 invalid_query`."),
+        ("limit" = Option<u32>, Query, minimum = 1, maximum = 100, description = "Page size (default 20, range 1..=100); invalid values return `400 invalid_query`."),
+        ("order" = Option<String>, Query, description = "Sort order: `asc` or `desc` (default `desc`)."),
+        ("status" = Option<String>, Query, description = "Filter status: `active` or `archived`; cannot be combined with `status[]`."),
+        ("status[]" = Option<Vec<String>>, Query, description = "Repeated status filter (`active` or `archived`); duplicates or mixing with scalar `status` return `400 invalid_query`."),
+        ("metadata[<key>]" = Option<String>, Query, description = "Repeatable metadata filter (`metadata[<key>]=value`); at most 16 pairs, key 1..=64 chars without `[`/`]`, value <=512 chars, no NUL. Unknown query keys return `400 invalid_query`.")
+    ),
+    responses(
+        (status = 200, description = "Credential page (secret values never returned).", body = crate::http::openapi::vault_schemas::CredentialPage),
+        (status = 400, description = "`unsupported_beta`, `invalid_input` for a malformed `vault_id`, or `invalid_query` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn list_credentials(
     State(state): State<AppState>,
     Path(vault_id): Path<String>,
@@ -177,6 +345,27 @@ pub async fn list_credentials(
 }
 
 /// `GET /v1/vaults/{vault_id}/credentials/{credential_id}`。
+#[utoipa::path(
+    get,
+    path = "/v1/vaults/{vault_id}/credentials/{credential_id}",
+    operation_id = "getCredential",
+    tag = "vaults",
+    description = "Retrieves a credential without its secret value. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`."),
+        ("credential_id" = String, Path, description = "Credential id (`cred_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_credential`.")
+    ),
+    responses(
+        (status = 200, description = "Credential (secret value never returned).", body = VaultCredential),
+        (status = 400, description = "`unsupported_beta` or `invalid_input` for malformed path ids (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault` or `unknown_credential`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn get_credential(
     State(state): State<AppState>,
     Path((vault_id, credential_id)): Path<(String, String)>,
@@ -189,6 +378,35 @@ pub async fn get_credential(
 }
 
 /// `POST /v1/vaults/{vault_id}/credentials/{credential_id}`：metadata 或轮换。
+#[utoipa::path(
+    post,
+    path = "/v1/vaults/{vault_id}/credentials/{credential_id}",
+    operation_id = "updateCredential",
+    tag = "vaults",
+    description = "Updates credential metadata and/or rotates its secret; an empty body is rejected. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`."),
+        ("credential_id" = String, Path, description = "Credential id (`cred_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_credential`.")
+    ),
+    request_body(
+        content = crate::http::openapi::vault_schemas::CredentialUpdateRequest,
+        content_type = "application/json",
+        description = "`{}` is a valid no-op update; an empty body is rejected with `400 invalid_input`."
+    ),
+    responses(
+        (status = 200, description = "Updated credential (secret value never returned).", body = VaultCredential),
+        (status = 400, description = "`unsupported_beta`, `invalid_input`, or `unknown_field` (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault` or `unknown_credential`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract` or `identity_conflict` (concurrent rotation).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 413, description = "`body_too_large` (request body exceeds 256 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 415, description = "`unsupported_media_type` (non-empty body without `Content-Type: application/json`).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 422, description = "`unsupported_credential_auth` (`auth.type` is `static_bearer` or `mcp_oauth`).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn update_credential(
     State(state): State<AppState>,
     Path((vault_id, credential_id)): Path<(String, String)>,
@@ -213,6 +431,27 @@ pub async fn update_credential(
 }
 
 /// `DELETE /v1/vaults/{vault_id}/credentials/{credential_id}`。
+#[utoipa::path(
+    delete,
+    path = "/v1/vaults/{vault_id}/credentials/{credential_id}",
+    operation_id = "deleteCredential",
+    tag = "vaults",
+    description = "Deletes a credential. Vault responses carry `x-peri-swarm-contract: 1` and `Cache-Control: no-store`.",
+    params(
+        ("vault_id" = String, Path, description = "Vault id (`vault_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_vault`."),
+        ("credential_id" = String, Path, description = "Credential id (`cred_<canonical UUIDv7>`); malformed ids return `400 invalid_input`, unknown ids return `404 unknown_credential`.")
+    ),
+    responses(
+        (status = 200, description = "Credential deleted.", body = crate::http::openapi::vault_schemas::CredentialDeleted),
+        (status = 400, description = "`unsupported_beta` or `invalid_input` for malformed path ids (Vault error envelope).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 401, description = "`unauthorized`; includes `WWW-Authenticate: Bearer`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 404, description = "`unknown_vault` or `unknown_credential`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 405, description = "`method_not_allowed` for an unsupported method on this registered path.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 409, description = "`unsupported_contract`.", body = crate::http::openapi::ErrorEnvelope),
+        (status = 414, description = "`query_too_large` (request target exceeds 16 KiB).", body = crate::http::openapi::ErrorEnvelope),
+        (status = 503, description = "`vaults_disabled` when the Vault service is not attached, `vault_key_unavailable`, or another Vault storage-unavailable code.", body = crate::http::openapi::ErrorEnvelope)
+    )
+)]
 pub async fn delete_credential(
     State(state): State<AppState>,
     Path((vault_id, credential_id)): Path<(String, String)>,

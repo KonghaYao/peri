@@ -7,6 +7,7 @@ use super::{ItemKind, ItemView, OfficialContent, TurnStatus};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum OfficialSessionItem {
     Message {
         id: Option<String>,
@@ -42,6 +43,7 @@ pub enum OfficialSessionItem {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum MessageRole {
     User,
     Assistant,
@@ -49,6 +51,7 @@ pub enum MessageRole {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum MessagePhase {
     Commentary,
     FinalAnswer,
@@ -56,6 +59,7 @@ pub enum MessagePhase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum OutputItemStatus {
     InProgress,
     Completed,
@@ -64,6 +68,7 @@ pub enum OutputItemStatus {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum FunctionCallStatus {
     InProgress,
     Completed,
@@ -73,6 +78,7 @@ pub enum FunctionCallStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum SummaryText {
     SummaryText { text: String },
 }

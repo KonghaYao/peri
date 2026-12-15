@@ -218,7 +218,7 @@ impl MessageRole {
 }
 
 /// The canonical public turn snapshot (`TurnsAPI.Turn`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialTurn {
     pub id: String,
     pub object: String,
@@ -226,10 +226,15 @@ pub struct OfficialTurn {
     pub session_id: String,
     pub status: String,
     pub created_at: i64,
+    #[schema(required = true)]
     pub started_at: Option<i64>,
+    #[schema(required = true)]
     pub completed_at: Option<i64>,
+    #[schema(required = true)]
     pub subagent_id: Option<String>,
+    #[schema(required = true)]
     pub error: Option<Value>,
+    #[schema(required = true)]
     pub usage: Option<Value>,
 }
 
@@ -347,6 +352,7 @@ impl Serialize for TurnPage {
 /// One content block of an official `message` item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
+#[derive(utoipa::ToSchema)]
 pub enum OfficialContent {
     #[serde(rename = "input_text")]
     InputText { text: String },
@@ -355,13 +361,14 @@ pub enum OfficialContent {
 }
 
 /// The `message` member of `AgentSessionItem`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialMessageItem {
     pub id: String,
     #[serde(rename = "type")]
     pub kind: String,
     pub role: String,
     pub status: String,
+    #[schema(required = true)]
     pub phase: Option<String>,
     pub content: Vec<OfficialContent>,
     pub turn_id: String,
@@ -416,10 +423,11 @@ pub use crate::domain::session_resource::OfficialSession;
 ///
 /// The gateway has one failure category: the persisted turn row records
 /// `{"code":"internal_error"}`. No finer classification is derived here.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialSessionError {
     pub code: String,
     pub message: String,
+    #[schema(required = true)]
     pub param: Option<String>,
     #[serde(rename = "type")]
     pub kind: String,
@@ -446,6 +454,7 @@ impl OfficialSessionError {
 /// replay; reasoning and environment frames are absent (`design §4.2.1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
+#[derive(utoipa::ToSchema)]
 pub enum OfficialEvent {
     #[serde(rename = "agent.session.created")]
     SessionCreated {
@@ -475,7 +484,9 @@ pub enum OfficialEvent {
     TurnItemAdded {
         event_id: String,
         session_id: String,
+        #[schema(required = true)]
         turn_id: Option<String>,
+        #[schema(required = true)]
         output_index: Option<u32>,
         item: OfficialMessageItem,
     },
@@ -483,6 +494,7 @@ pub enum OfficialEvent {
     TurnItemDone {
         event_id: String,
         session_id: String,
+        #[schema(required = true)]
         turn_id: Option<String>,
         output_index: u32,
         item: OfficialMessageItem,
@@ -491,6 +503,7 @@ pub enum OfficialEvent {
     TurnContentPartAdded {
         event_id: String,
         session_id: String,
+        #[schema(required = true)]
         turn_id: Option<String>,
         item_id: String,
         content_index: u32,
@@ -501,6 +514,7 @@ pub enum OfficialEvent {
     TurnContentPartDone {
         event_id: String,
         session_id: String,
+        #[schema(required = true)]
         turn_id: Option<String>,
         item_id: String,
         content_index: u32,
@@ -511,6 +525,7 @@ pub enum OfficialEvent {
     TurnOutputTextDelta {
         event_id: String,
         session_id: String,
+        #[schema(required = true)]
         turn_id: Option<String>,
         item_id: String,
         content_index: u32,
@@ -521,6 +536,7 @@ pub enum OfficialEvent {
     TurnOutputTextDone {
         event_id: String,
         session_id: String,
+        #[schema(required = true)]
         turn_id: Option<String>,
         item_id: String,
         content_index: u32,
@@ -533,6 +549,7 @@ pub enum OfficialEvent {
         session_id: String,
         turn_id: String,
         turn: OfficialTurn,
+        #[schema(required = true)]
         usage: Option<Value>,
     },
     #[serde(rename = "agent.session.turn.failed")]
@@ -541,6 +558,7 @@ pub enum OfficialEvent {
         session_id: String,
         turn_id: String,
         turn: OfficialTurn,
+        #[schema(required = true)]
         usage: Option<Value>,
     },
     /// A current `required_actions` snapshot.

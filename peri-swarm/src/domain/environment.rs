@@ -53,6 +53,7 @@ impl Default for EnvironmentsWindow {
 /// Official `EnvironmentInfo.status` values this deployment can produce.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum EnvironmentStatus {
     Pending,
     Ready,
@@ -78,7 +79,7 @@ impl EnvironmentStatus {
 /// a bridge error code; the message is always a fixed public string. Provider
 /// detail (paths, hosts, OS errors) is logged internally and never projected,
 /// so the public error body never carries a token, URL or workspace path.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EnvironmentError {
     pub code: String,
     pub message: String,
@@ -99,7 +100,7 @@ impl EnvironmentError {
 /// Intentionally has no `workspacePath`, `sandboxId`, `runId` or `mcpUrl`:
 /// those are internal bridge facts. `error` is a gateway extension (the official
 /// object has no such field) and is present only for a failed environment.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialEnvironment {
     pub id: String,
     pub object: String,
@@ -130,11 +131,13 @@ impl OfficialEnvironment {
 }
 
 /// One official `CursorPage<EnvironmentInfo>` page.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EnvironmentPage {
     pub object: String,
     pub data: Vec<OfficialEnvironment>,
+    #[schema(required = true)]
     pub first_id: Option<String>,
+    #[schema(required = true)]
     pub last_id: Option<String>,
     pub has_more: bool,
 }
@@ -175,7 +178,7 @@ pub const MAX_ENVIRONMENT_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// 字段名就是官方 snake_case，**不要**加 `rename_all`。刻意不含沙箱物理路径：
 /// `path` 是官方逻辑命名空间（`/workspace/...`），物理根只出现在
 /// `sandbox.workspacePath`。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialEnvironmentFile {
     pub environment_id: String,
     pub object: String,
@@ -197,10 +200,11 @@ impl OfficialEnvironmentFile {
 
 /// 官方 `TokenPage<EnvironmentFile>`：序列化必须恰好
 /// `{data,has_more,next}`（`next` 是下一次请求的 `page`，末页为 `null`）。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EnvironmentFilePage {
     pub data: Vec<OfficialEnvironmentFile>,
     pub has_more: bool,
+    #[schema(required = true)]
     pub next: Option<String>,
 }
 
