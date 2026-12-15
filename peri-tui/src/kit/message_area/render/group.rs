@@ -133,7 +133,7 @@ fn subagent_tool_line(env: &RenderEnv, card: &TuiToolCard, grid: &GridSpec) -> L
         if !summary.is_empty() {
             spans.push(Span::styled(
                 format!("  {summary}"),
-                Style::default().fg(super::process_body_color(&sem.text)),
+                Style::default().fg(sem.text.muted),
             ));
         }
     }

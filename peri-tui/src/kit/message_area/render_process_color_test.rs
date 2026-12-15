@@ -107,7 +107,7 @@ fn process_body_uses_neutral_gray_between_metadata_and_primary() {
 }
 
 #[test]
-fn process_tool_summary_and_expanded_output_use_body_gray() {
+fn process_tool_header_stays_muted_while_expanded_output_uses_body_gray() {
     let grid = GridSpec::grid_for(100);
     let mut data = super::tool_card("Kanban", "brief summary", false, false);
     data.fold = FoldState::Expanded;
@@ -117,7 +117,7 @@ fn process_tool_summary_and_expanded_output_use_body_gray() {
     let text = &env.theme.semantic.text;
     for (needle, color) in [
         ("Kanban", text.muted),
-        ("brief summary", render::process_body_color(text)),
+        ("brief summary", text.muted),
         ("body output", render::process_body_color(text)),
     ] {
         assert!(

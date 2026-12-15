@@ -22,7 +22,7 @@ const TOOL_OUTPUT_MAX_LINES: usize = 4;
 ///   suffix 与 duration 三档——状态符号占过程区左缘标记列（§3）；进入/退出
 ///   台阶由入口包装统一插入（§6）。
 /// - 续行 `[outer][留空][│][gap]{内容}`：与首行标签同列（§4/§5）。
-/// - 工具标题和时长使用 muted，摘要和纯文本输出用过程正文灰；保留语法、diff 与错误配色。
+/// - 工具标题、行内摘要和时长使用 muted；展开纯文本用过程正文灰，语法、diff 和错误色不变。
 /// - error：× + status.error 符号色 + 明确错误词（`— Failed`），正文不整块染红。
 /// - 默认 Collapsed：running / completed / error 都只有单行 header；展开后
 ///   completed 输出 ≤4 行，Bash 展开显示 `$ command` + 分隔线 + 输出。
@@ -208,7 +208,7 @@ fn render_tool_plan(
     if !summary.is_empty() {
         spans.push(Span::styled(
             format!(" {summary}"),
-            Style::default().fg(super::process_body_color(&sem.text)),
+            Style::default().fg(sem.text.muted),
         ));
     }
     if !plan.suffix.is_empty() {
