@@ -803,10 +803,32 @@ async fn workspace_refresh_rpc_observes_changes_errors_deletion_and_close() {
         .clone()
         .unwrap();
     assert!(pool.refreshed_project_instructions(id).is_none());
-    let document = std::path::Path::new(&fixture.target).join("AGENTS.md");
+    // session/new read the old project document through the ordinary resource
+    // path; a fresh read must see edits without a resource invalidation event.
+    assert!(sessions[id]
+        .frozen
+        .as_ref()
+        .unwrap()
+        .claude_md()
+        .unwrap()
+        .contains(PROJECT_INSTRUCTION_SENTINEL));
+    let root = std::path::Path::new(&fixture.target);
+    let document = root.join("AGENTS.md");
+    let fallback = root.join("CLAUDE.md");
+    let fixture_import = root.join("refresh-import.md");
+    let local = root.join("CLAUDE.local.md");
     let cancel = tokio_util::sync::CancellationToken::new();
 
     std::fs::write(&document, "WORKSPACE_REFRESH_000").unwrap();
+    std::fs::write(
+        &fallback,
+        "FALLBACK_RULES
+
+<!-- @import refresh-import.md -->",
+    )
+    .unwrap();
+    std::fs::write(&fixture_import, "IMPORTED_RULES").unwrap();
+    std::fs::write(&local, "LOCAL_RULES").unwrap();
     pool.refresh_project_instructions(id, &cancel)
         .await
         .unwrap();
@@ -816,6 +838,13 @@ async fn workspace_refresh_rpc_observes_changes_errors_deletion_and_close() {
             .main
             .as_deref(),
         Some("WORKSPACE_REFRESH_000")
+    );
+    assert_eq!(
+        pool.refreshed_project_instructions(id)
+            .unwrap()
+            .local
+            .as_deref(),
+        Some("LOCAL_RULES")
     );
     assert!(pool
         .refreshed_project_instructions("another-session")
@@ -851,6 +880,22 @@ async fn workspace_refresh_rpc_observes_changes_errors_deletion_and_close() {
     );
 
     std::fs::remove_file(&document).unwrap();
+    pool.refresh_project_instructions(id, &cancel)
+        .await
+        .unwrap();
+    let via_fallback = pool.refreshed_project_instructions(id).unwrap();
+    assert_eq!(
+        via_fallback.main.as_deref(),
+        Some(
+            "FALLBACK_RULES
+
+IMPORTED_RULES"
+        )
+    );
+    assert_eq!(via_fallback.local.as_deref(), Some("LOCAL_RULES"));
+
+    std::fs::remove_file(&fallback).unwrap();
+    std::fs::remove_file(&local).unwrap();
     pool.refresh_project_instructions(id, &cancel)
         .await
         .unwrap();

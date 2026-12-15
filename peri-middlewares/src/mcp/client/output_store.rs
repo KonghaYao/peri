@@ -21,22 +21,38 @@ const MAX_LINES: usize = 2000;
 /// 正文按剩余额度截断），因此模型看到的文本有硬上界。
 const MAX_BYTES: usize = 100_000;
 
-struct PendingOutput {
+pub(super) struct PendingWorkspaceRequest {
     peer: Peer<RoleClient>,
     id: Option<RequestId>,
+    reason: &'static str,
 }
 
-impl Drop for PendingOutput {
+impl PendingWorkspaceRequest {
+    pub(super) fn new(peer: &Peer<RoleClient>, id: RequestId, reason: &'static str) -> Self {
+        Self {
+            peer: peer.clone(),
+            id: Some(id),
+            reason,
+        }
+    }
+
+    pub(super) fn complete(mut self) {
+        self.id.take();
+    }
+}
+
+impl Drop for PendingWorkspaceRequest {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
             let peer = self.peer.clone();
+            let reason = self.reason;
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     let _ = peri_time::timeout(
                         Duration::from_secs(1),
                         peer.notify_cancelled(CancelledNotificationParam::new(
                             Some(id),
-                            Some("output store cancelled".into()),
+                            Some(reason.into()),
                         )),
                     )
                     .await;
@@ -96,15 +112,13 @@ impl McpClientPool {
         .await
         .map_err(|_| "output store timed out")?
         .map_err(|_| "output store RPC failed")?;
-        let mut pending = PendingOutput {
-            peer: peer.clone(),
-            id: Some(request.id.clone()),
-        };
+        let pending =
+            PendingWorkspaceRequest::new(peer, request.id.clone(), "output store cancelled");
         let result = peri_time::timeout_at(deadline, request.await_response())
             .await
             .map_err(|_| "output store timed out")?
             .map_err(|_| "output store RPC failed")?;
-        pending.id.take();
+        pending.complete();
         if !workspace_available(self)
             || self.acp_owners.read().get("workspace").cloned() != owner
             || !self

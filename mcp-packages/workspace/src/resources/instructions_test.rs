@@ -532,19 +532,21 @@ fn live_instruction_refresh_rejects_special_and_external_sources() {
     let candidate = root.join("AGENTS.md");
     std::os::unix::fs::symlink(&external, &candidate).unwrap();
     assert!(matches!(
-        super::read_refresh_bundle(&root, &root, &super::ResourceBudget::default(), &[]),
+        super::scan_verified(&root, &root, &super::ResourceBudget::default(), &[]),
         Err(super::ResourceError::Denied),
     ));
     std::fs::remove_file(&candidate).unwrap();
     mkfifoat(CWD, &candidate, Mode::RUSR | Mode::WUSR).unwrap();
     assert!(matches!(
-        super::read_refresh_bundle(&root, &root, &super::ResourceBudget::default(), &[]),
+        super::scan_verified(&root, &root, &super::ResourceBudget::default(), &[]),
         Err(super::ResourceError::Io),
     ));
     std::fs::remove_file(&candidate).unwrap();
     std::fs::write(&candidate, "IN_ROOT_REFRESH_SENTINEL").unwrap();
     assert!(
-        super::read_refresh_bundle(&root, &root, &super::ResourceBudget::default(), &[])
+        super::scan_verified(&root, &root, &super::ResourceBudget::default(), &[])
+            .unwrap()
+            .main
             .unwrap()
             .text
             .contains("IN_ROOT_REFRESH_SENTINEL")

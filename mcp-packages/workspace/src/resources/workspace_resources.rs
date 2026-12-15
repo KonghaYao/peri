@@ -203,6 +203,23 @@ impl WorkspaceResourceProvider {
         self.input.budget
     }
 
+    fn scan_instructions(
+        &self,
+        verify: bool,
+    ) -> Result<instructions::InstructionBundle, ResourceError> {
+        let budget = self.budget();
+        let excludes = &self.input.instruction_excludes;
+        if verify {
+            let root = self
+                .admitted_instruction_root
+                .as_deref()
+                .ok_or(ResourceError::Denied)?;
+            instructions::scan_verified(&self.cwd, root, &budget, excludes)
+        } else {
+            Ok(instructions::scan(&self.cwd, &budget, excludes))
+        }
+    }
+
     /// 全部公开资源的发现批（技能文件 + agent 定义 + 指令文档）。
     #[must_use]
     pub fn list_resources(&self) -> Vec<Resource> {
@@ -371,39 +388,41 @@ impl WorkspaceResourceProvider {
         templates
     }
 
-    /// 读取任意资源 URI（按 scheme 分派；未知 scheme / 非法形态 → `InvalidUri`）。
+    #[cfg(test)]
     pub fn read(&self, uri: &str) -> Result<ResourcePayload, ResourceError> {
+        self.read_for_request(uri, false)
+    }
+
+    /// 读取任意资源 URI（按 scheme 分派；未知 scheme / 非法形态 → `InvalidUri`）。
+    pub fn read_for_request(
+        &self,
+        uri: &str,
+        verify_instructions: bool,
+    ) -> Result<ResourcePayload, ResourceError> {
         if let Some(parsed) = super::parse_skill_uri(uri) {
             return self.read_skill(uri, &parsed);
         }
         if let Some(parsed) = super::parse_agent_uri(uri) {
             return self.read_agent(uri, &parsed);
         }
-        let instruction = if uri == peri_acp_types::workspace_resources::INSTRUCTION_REFRESH_URI {
-            Some(instructions::read_refresh_bundle(
-                &self.cwd,
-                self.admitted_instruction_root
-                    .as_deref()
-                    .ok_or(ResourceError::Denied)?,
-                &self.budget(),
-                &self.input.instruction_excludes,
-            )?)
-        } else if let Some(document) = super::parse_instruction_uri(uri) {
-            Some(instructions::read(
-                &self.cwd,
-                &self.budget(),
+        if let Some(document) = super::parse_instruction_uri(uri) {
+            let read = instructions::project_document(
+                self.scan_instructions(verify_instructions)?,
                 document,
-                &self.input.instruction_excludes,
-            )?)
-        } else {
-            None
-        };
-        if let Some(read) = instruction {
+            )?;
+            let mut meta = resource_meta(ResourceScope::Project, None, Some(&read.digest));
+            if verify_instructions {
+                meta.0.insert(
+                    peri_acp_types::workspace_resources::META_KEY_VERIFY_PROJECT_INSTRUCTIONS
+                        .to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+            }
             return Ok(ResourcePayload {
                 uri: uri.to_string(),
                 mime: read.mime.to_string(),
-                digest: read.digest.clone(),
-                meta: resource_meta(ResourceScope::Project, None, Some(&read.digest)),
+                digest: read.digest,
+                meta,
                 body: ResourceBody::Text(read.text),
             });
         }

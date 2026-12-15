@@ -1,13 +1,16 @@
-//! Compact refresh deliberately bypasses both resource caches; local edits
-//! do not send MCP list/content invalidations.
+//! Admission and post-Compact read the same workspace resources.
+//! Post-Compact reads the existing index and documents fresh, with verification.
 use std::{sync::Arc, time::Duration};
 
 use peri_acp_types::{
     builtin_mcp,
     plugin::ConfigSource,
-    workspace_resources::{ProjectInstructionSnapshot, INSTRUCTION_REFRESH_URI},
+    workspace_resources::{
+        digest_bytes, ProjectInstructionSnapshot, INSTRUCTION_INDEX_URI, INSTRUCTION_LOCAL_URI,
+        INSTRUCTION_MAIN_URI, META_KEY_VERIFY_PROJECT_INSTRUCTIONS,
+    },
 };
-use rmcp::model::{ReadResourceRequestParams, ResourceContents};
+use rmcp::model::{RequestMetaObject, ResourceContents};
 use tokio_util::sync::CancellationToken;
 
 use super::{mcp_client_pool::collect_with_single_recollect, ClientStatus, McpClientPool};
@@ -67,59 +70,109 @@ impl McpClientPool {
         // M9：`resources/list` 只是发现提示，**不证明正文已锁定**。首次采集
         // 出现不一致（已列出的指令资源读取失败）时只做一次有界重采集；仍不一致
         // 就返回明确的可重试准入错误，不提交半套冻结数据。
-        let server = handle.name.clone();
-        collect_with_single_recollect("workspace instruction face", || {
-            self.collect_instruction_documents(&server, &peer)
+        self.read_workspace_instruction_documents(&handle.name, &peer, false)
+            .await
+    }
+
+    /// Admission discovers through the ordinary resource list. Post-Compact
+    /// uses the existing instruction index to verify absence without calling
+    /// the unified router's all-capability resources/list. Both consume only
+    /// the same two instruction document URIs and share the retry/body path.
+    async fn read_workspace_instruction_documents(
+        &self,
+        server: &str,
+        peer: &rmcp::service::Peer<rmcp::service::RoleClient>,
+        fresh: bool,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let request_meta = fresh.then(|| {
+            let mut meta = RequestMetaObject::default();
+            meta.0 .0.insert(
+                META_KEY_VERIFY_PROJECT_INSTRUCTIONS.to_owned(),
+                serde_json::Value::Bool(true),
+            );
+            meta
+        });
+        collect_with_single_recollect("workspace instruction face", || async {
+            let documents = if let Some(meta) = &request_meta {
+                self.read_verified_instruction_index(server, peer, meta.clone())
+                    .await?
+            } else {
+                self.list_all_resources_cached(server, peer)
+                    .await
+                    .map_err(|error| format!("resources/list failed: {error}"))?
+                    .into_iter()
+                    .filter_map(|resource| {
+                        matches!(
+                            resource.uri.as_str(),
+                            INSTRUCTION_MAIN_URI | INSTRUCTION_LOCAL_URI
+                        )
+                        .then_some((resource.uri, None))
+                    })
+                    .collect()
+            };
+            let mut main = None;
+            let mut local = None;
+            for (uri, expected_digest) in documents {
+                let (result, ticket) = self
+                    .read_resource_with_meta(server, &uri, peer, request_meta.clone())
+                    .await
+                    .map_err(|_| format!("listed instruction resource {uri} could not be read"))?;
+                self.cache_verified_resource(server, ticket, &result).await;
+                let text = if let Some(expected) = expected_digest {
+                    let text = verified_text(&result, &uri)?;
+                    if digest_bytes(text.as_bytes()) != expected {
+                        return Err(format!(
+                            "workspace instruction resource {uri} changed during the read"
+                        ));
+                    }
+                    Some(text.to_owned())
+                } else {
+                    result.contents.iter().find_map(|content| match content {
+                        ResourceContents::TextResourceContents { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                };
+                match uri.as_str() {
+                    INSTRUCTION_MAIN_URI => main = text,
+                    INSTRUCTION_LOCAL_URI => local = text,
+                    _ => return Err("workspace returned an unknown instruction resource".into()),
+                }
+            }
+            Ok((main, local))
         })
         .await
     }
 
-    /// 一次 list→read 采集（main / local）；任一已列出资源读取失败即返回 `Err`。
-    pub(super) async fn collect_instruction_documents(
+    async fn read_verified_instruction_index(
         &self,
         server: &str,
         peer: &rmcp::service::Peer<rmcp::service::RoleClient>,
-    ) -> Result<(Option<String>, Option<String>), String> {
-        use peri_acp_types::workspace_resources;
-        use peri_acp_types::workspace_resources::INSTRUCTION_LOCAL_URI;
-        use peri_acp_types::workspace_resources::INSTRUCTION_MAIN_URI;
-        let resources = self
-            .list_all_resources_cached(server, peer)
+        meta: RequestMetaObject,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        let (result, _) = self
+            .read_resource_with_meta(server, INSTRUCTION_INDEX_URI, peer, Some(meta))
             .await
-            .map_err(|error| format!("resources/list failed: {error}"))?;
-        let mut main: Option<String> = None;
-        let mut local: Option<String> = None;
-        for resource in resources {
-            // 只读固定的两条指令 URI（不按 scheme 泛化：其余 scheme 不在此面）。
-            let uri = resource.uri.as_str();
-            let is_main = uri == INSTRUCTION_MAIN_URI;
-            let is_local = uri == INSTRUCTION_LOCAL_URI;
-            if !is_main && !is_local {
-                continue;
+            .map_err(|_| "workspace instruction index verification failed".to_owned())?;
+        let index: InstructionIndex =
+            serde_json::from_str(verified_text(&result, INSTRUCTION_INDEX_URI)?)
+                .map_err(|_| "workspace returned an invalid instruction index".to_owned())?;
+        if index.documents.len() != 2 {
+            return Err("workspace instruction index did not describe both documents".into());
+        }
+        let mut result = Vec::new();
+        for uri in [INSTRUCTION_MAIN_URI, INSTRUCTION_LOCAL_URI] {
+            let mut matches = index.documents.iter().filter(|item| item.uri == uri);
+            let item = matches
+                .next()
+                .ok_or("workspace instruction index is incomplete")?;
+            if matches.next().is_some() || item.present != item.digest.is_some() {
+                return Err("workspace instruction index is inconsistent".into());
             }
-            if workspace_resources::parse_instruction_uri(uri).is_none() {
-                continue;
-            }
-            let (result, ticket) =
-                self.read_resource_cached(server, uri, peer)
-                    .await
-                    .map_err(|error| {
-                        format!("listed instruction resource {uri} could not be read: {error}")
-                    })?;
-            self.cache_verified_resource(server, ticket, &result).await;
-            let Some(text) = result.contents.iter().find_map(|content| match content {
-                ResourceContents::TextResourceContents { text, .. } => Some(text.clone()),
-                _ => None,
-            }) else {
-                continue;
-            };
-            match (is_main, is_local) {
-                (true, _) => main = Some(text),
-                (_, true) => local = Some(text),
-                _ => {}
+            if item.present {
+                result.push((uri.to_owned(), item.digest.clone()));
             }
         }
-        Ok((main, local))
+        Ok(result)
     }
 
     pub(super) async fn refresh_local_project_instructions(
@@ -127,7 +180,7 @@ impl McpClientPool {
         session_id: &str,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
-        // Without a descriptor-anchored local reader, keep the frozen text.
+        // Retain the initial Unix-local scope; other platforms keep frozen instructions.
         if !cfg!(unix) || cancel.is_cancelled() || !self.is_open() {
             return Ok(());
         }
@@ -167,25 +220,15 @@ impl McpClientPool {
             .as_ref()
             .ok_or("local workspace reader unavailable")?;
         let _permit = handle.call_gate.try_acquire().map_err(str::to_owned)?;
-        let response = tokio::select! {
+        let (main, local) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
-            result = peri_time::timeout(Duration::from_secs(2),
-                peer.read_resource(ReadResourceRequestParams::new(INSTRUCTION_REFRESH_URI))) => {
-                result.map_err(|_| "workspace instruction refresh timed out".to_owned())?
-                    .map_err(|_| "workspace instruction read failed (previous instructions kept)".to_owned())?
-            },
+            result = peri_time::timeout(
+                Duration::from_secs(2),
+                self.read_workspace_instruction_documents(&handle.name, peer, true),
+            ) => result.map_err(|_| "workspace instruction refresh timed out".to_owned())??,
         };
-        let [ResourceContents::TextResourceContents { text, uri, .. }] =
-            response.contents.as_slice()
-        else {
-            return Err("workspace returned no instruction snapshot".into());
-        };
-        if uri != INSTRUCTION_REFRESH_URI {
-            return Err("workspace returned a mismatched instruction resource".into());
-        }
-        let snapshot: ProjectInstructionSnapshot = serde_json::from_str(text)
-            .map_err(|_| "workspace returned an invalid instruction snapshot")?;
+        let snapshot = ProjectInstructionSnapshot { main, local };
         if [&snapshot.main, &snapshot.local]
             .into_iter()
             .flatten()
@@ -214,4 +257,42 @@ impl McpClientPool {
         }
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize)]
+struct InstructionIndex {
+    documents: Vec<InstructionIndexEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct InstructionIndexEntry {
+    uri: String,
+    present: bool,
+    digest: Option<String>,
+}
+
+fn verified_text<'a>(
+    result: &'a rmcp::model::ReadResourceResult,
+    expected: &str,
+) -> Result<&'a str, String> {
+    let [ResourceContents::TextResourceContents {
+        text, uri, meta, ..
+    }] = result.contents.as_slice()
+    else {
+        return Err(format!(
+            "workspace did not return a single instruction resource {expected}"
+        ));
+    };
+    if uri != expected
+        || meta
+            .as_ref()
+            .and_then(|meta| meta.get(META_KEY_VERIFY_PROJECT_INSTRUCTIONS))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    {
+        return Err(format!(
+            "workspace did not verify instruction resource {expected}"
+        ));
+    }
+    Ok(text)
 }

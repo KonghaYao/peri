@@ -15,7 +15,7 @@
 ### DOC-LOADER-001
 
 - **Scope**：项目指令与段落覆盖文档的来源（`AgentsMdMiddleware`）。
-- **Rule**：文档读取不向父目录递归继承。主会话项目指令由 builtin `workspace` 实例按 `peri-instruction://workspace/{main|local}` 资源提供：主文档候选是 cwd 下的 `AGENTS.md` → `CLAUDE.md` → `.claude/AGENTS.md`（取首个存在；选中文件为空即视为不存在且不试后继），`CLAUDE.local.md` 独立成 local 资源；`@import` 展开（深度上限 3、防环、越界保留占位符并 warn）与 excludes 都在 provider 侧，宿主 `AgentsMdMiddleware` 不直接读盘或回退宿主文件读取；默认注入冻结正文，仅在 [ARC-FROZEN-001](architecture-contracts.md#arc-frozen-001) 规定的已提交 Full Compact 后采用同一可信 provider 的运行态刷新。段落覆盖文档同样经资源面读取（`peri-meta://workspace/{section_id}`，语义见 [meta-harness 设计](../design/03-meta-harness.md)），不可得时 warn 并保持内置段落。
+- **Rule**：文档读取不向父目录递归继承。主会话项目指令由 builtin `workspace` 实例按 `peri-instruction://workspace/{main|local}` 资源提供：主文档候选是 cwd 下的 `AGENTS.md` → `CLAUDE.md` → `.claude/AGENTS.md`（取首个存在；选中文件为空即视为不存在且不试后继），`CLAUDE.local.md` 独立成 local 资源；`@import` 展开（深度上限 3、防环、越界保留占位符并 warn）与 excludes 都在 provider 侧，宿主 `AgentsMdMiddleware` 不直接读盘或回退宿主文件读取；默认注入冻结正文，仅在 [ARC-FROZEN-001](architecture-contracts.md#arc-frozen-001) 规定的已提交 Full Compact 后，通过同一可信 provider 的既有 `index`、`main`、`local` 资源一次无缓存刷新。段落覆盖文档同样经资源面读取（`peri-meta://workspace/{section_id}`，语义见 [meta-harness 设计](../design/03-meta-harness.md)），不可得时 warn 并保持内置段落。
 - **Verify**：人工检查 `mcp-packages/workspace/src/resources/instructions.rs`（候选优先级、`@import`、excludes）、`mcp-packages/workspace/src/resources/meta.rs`（段落覆盖来源）与 `peri-middlewares/src/agents_md/mod.rs`（纯 adapter、无 `std::fs`）。
 
 ### DOC-STABLE-001
