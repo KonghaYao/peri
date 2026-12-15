@@ -330,6 +330,31 @@ flowchart TD
 10. `goal` 只记录会话续跑/阻塞意图，不是看板 task，不自动同步；Workflow 只编排 Agent，不能替代独立 verifier。
 11. 预先定义了阶段依赖的 Workflow 加载 `ultracode` skill 并经 ToolSearch/ToolInvoke 用 `Workflow` 编排；coordinator 不逐段担任引导助理，也不重复分派 workflow 已拥有的阶段。简单问答无需仓库证据时直接回答；独立交付物按规模选 executor 或 lead，再派独立 verifier。
 
+**持续推进与退出复核**
+
+`CoordinatorMiddleware::prompt_contribution` 在模式激活时保留原指令，按请求追加
+[持续推进与完成审计](../../peri-middlewares/src/coordinator/persistence.md)。
+Codex 选段的固定版本与字节范围见 [NOTICE](../../peri-middlewares/NOTICE)。保持冻结前缀、
+角色、能力关闭集和委派协议不变。用户要求止于计划时，完成约定的评审和修订即交审。
+先按本会话授权筛选卡，再按优先级排序。未明确移交的其他会话卡片不参与选择。
+共享看板可见性、优先级和建卡归属都不能授予执行权。
+Workflow 的运行编号及探查员的预检回执都不能充当交付 Agent 的执行与子线程回执。
+若没有已获批的真实交付职责能提供这两项绑定，启动前报告缺口并请用户决定，保留卡片状态和轮次。
+
+1. [复核窗口](../../peri-middlewares/src/coordinator/persistence.rs) 只在模式激活、有真实用户首批输入和
+   `ModelTurn` 归属时建立。只观察本次 session、turn、attempt 的已提交工具回执。
+   单次调用必须能核对内置 Kanban 目标、调用 ID、结构化完成证据、任务 ID 和 `owner_session`。
+   本轮新建的 `pending` 卡首次显式转为 `ready`、尝试次数为零、无执行者、子线程或验收者回执、依赖已清且有验收项时才成为候选。
+   允许建卡前的只读准备、同卡补充验收项及单卡复查。不会遍历共享看板或从旧卡恢复主动派发。
+2. 任一不同的工具操作、原始多调用批次（含解析失败的调用）、写入不明、拒绝、回执异常或后续用户输入都使候选失效。
+   处于活动或阻塞状态的会话 Goal 自行负责接续。历史完成的 Goal 仅在身份保持不变时允许复核。
+3. `after_agent` 先消费候选。正常退出时等待已经受理的入队提交，给既有 MQ 消息、停止意图、
+   后台活动与 Goal 让路。复用 `CompletionReminder` 最多投递一条 `coordinator/review_ready`
+   提醒，按 `continue_current_run` 绑定原执行。提醒只要求确认当前授权、回执及未完成工作，
+   不更改卡片或直接派发。消息队列与并发用户输入之间没有新增原子性保证。
+4. 仅剩分离运行的 Agent 时允许本轮结束，完成仍经父会话 MQ 返回。已批准工作已满足且证据充分时停止；
+   需要决定时只暂停受影响部分。没有额外定时器、持久状态或跨会话恢复机制。
+
 **用户裁决与保留风险**
 
 用户已裁决：Coordinator 开启 ToolSearch，并允许 Monitor、Workflow 系列与 Goal；此前“不扩面”的建议被覆盖。保留风险如下：
@@ -491,6 +516,8 @@ sequenceDiagram
 8. 集成：执行 → verifying → 验证 PASS/FAIL → done/failed/retry；依赖推进；重启 stale；主/子/worker/workflow 共享看板；lead 单验收项委派。
 9. 工具面例外：允许项可见可调；Cron/Web/Artifact/Credentials/文件终端工具/外部 MCP 不可见且 ToolInvoke 拒绝；能力关闭时不可见；direct 白名单不扩大；提示词包含 Monitor/Workflow/Goal 与审批语义，不含“run commands”绝对禁令。
 
+复核回归覆盖真实 v5 Kanban 派发、同名外部工具、在途入队、后台让路、用户插问、重复完成回调与提示词来源校验。用下方 coordinator 筛选执行。模型决策对照应区分现有指令、仅加本地约束及完整选段三组，固定输入、模型与预算，单列真实工具执行证据。
+
 验证入口（均带 `--locked` 并通过 `./scripts/cargo-rmcp-patched.sh` 执行）：
 
 1. `./scripts/cargo-rmcp-patched.sh test -p peri-acp-types --locked --lib kanban`
@@ -498,7 +525,7 @@ sequenceDiagram
 3. `./scripts/cargo-rmcp-patched.sh test -p peri-mcp-kanban --locked`
 4. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --locked --lib mcp::builtin`
 5. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --locked --lib coordinator`
-6. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --locked --lib subagent::tool::shared_references_test`
+6. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --locked --lib kanban_lead_delegates_one_item_and_collects_worker_evidence`
 7. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --locked --lib kanban_endpoint`
 8. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --locked --lib kanban`
 9. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --locked --lib footer_kanban`

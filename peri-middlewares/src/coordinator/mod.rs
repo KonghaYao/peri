@@ -4,6 +4,12 @@
 //! middleware 完成后才运行，过滤的是最终工具视图。模式状态是内存态，会话发布时
 //! 由冻结的 `coordinator-v1` 值激活；本中间件不读写看板。
 
+mod persistence;
+
+use parking_lot::Mutex;
+use peri_agent::agent::react::{AgentOutput, Reasoning, ToolCall, ToolResult};
+use peri_agent::goal::GoalController;
+use persistence::ReviewWindow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,6 +20,7 @@ use peri_agent::error::AgentResult;
 use peri_agent::middleware::capabilities as hook_state;
 use peri_agent::middleware::Middleware;
 use peri_agent::tools::BaseTool;
+use peri_model::StopReason;
 
 use crate::goal::tool::GOAL_TOOL_NAME;
 
@@ -69,7 +76,7 @@ pub fn coordinator_tool_allowed(tool: &dyn BaseTool) -> bool {
     tool.name() == GOAL_TOOL_NAME
 }
 
-const PROMPT_CONTRIBUTION: &str = "## Coordinator Mode
+const PROMPT_CONTRIBUTION: &str = concat!("## Coordinator Mode
 
 You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are available, plus the read-only `ReadContextArchive` when a restored archived context requires recovery, and `SkillTool` / `DiscoverSkillsTool` for reading skill instructions.
 `ToolSearch` / `ToolInvoke` are available, but this mode only exposes the Monitor tools (`monitor_start`, `monitor_read`, `monitor_stop`, `monitor_list`), the Workflow tools (`Workflow`, `WorkflowStatus`, `WorkflowKill`) and `goal` when their capabilities are enabled. Other deferred names such as `cron`, `web`, `artifact`, credentials or external MCP servers are rejected; never guess those names.
@@ -86,17 +93,31 @@ For a predefined workflow with dependent stages, load the `ultracode` skill and 
 Before writing the workflow script, perform the `ultracode` capability preflight. If it needs agent definition resources, dispatch that preflight as a read-only executor `Agent` task under the current board `task_id` with `subagent_type: explorer`, instructing it to change nothing and return the definitions, and wait for its result; coordinator mode cannot call `mcp_read_resource` directly.
 For a small standalone deliverable, keep one executor `Agent` dispatch plus the separate verifier, and answer directly only for questions that need no repository evidence or delivery.
 A workflow result is evidence, not acceptance: keep the independent verifier for every deliverable.
-Write every state change back to the board; if a write fails, stop dispatching and report it to the user.";
+Write every state change back to the board; if a write fails, stop dispatching and report it to the user.",
+    "\n\n",
+    include_str!("persistence.md")
+);
 
 /// 持有会话级模式；过滤结果只作用于当前轮本地工具视图。
 pub struct CoordinatorMiddleware {
     mode: Arc<CoordinatorMode>,
+    goal: Option<Arc<dyn GoalController>>,
+    review: Mutex<Option<ReviewWindow>>,
 }
 
 impl CoordinatorMiddleware {
     #[must_use]
     pub fn new(mode: Arc<CoordinatorMode>) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            goal: None,
+            review: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_goal_controller(mut self, goal: Option<Arc<dyn GoalController>>) -> Self {
+        self.goal = goal;
+        self
     }
 }
 
@@ -118,6 +139,70 @@ impl Middleware for CoordinatorMiddleware {
             .then(|| PROMPT_CONTRIBUTION.to_string())
     }
 
+    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
+        self.begin_review(state);
+        Ok(())
+    }
+
+    async fn before_input(&self, state: &mut dyn hook_state::BeforeInputState) -> AgentResult<()> {
+        self.observe_input(state);
+        Ok(())
+    }
+
+    async fn after_model(
+        &self,
+        _state: &mut dyn hook_state::StateView,
+        reasoning: &Reasoning,
+    ) -> AgentResult<()> {
+        // 未解析的调用不会进入 after_tools_batch。须先按模型的原始批次判定，
+        // 避免把一项成功、一项未解析的混合批次误认成单次操作。
+        // Act 构造的 AgentOutput 不保留所有提供商停止原因。
+        let ordinary = match reasoning.tool_calls.as_slice() {
+            [] => {
+                reasoning.stop_reason == StopReason::EndTurn
+                    && reasoning
+                        .final_answer
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+            }
+            [_] => matches!(
+                reasoning.stop_reason,
+                StopReason::ToolUse | StopReason::EndTurn
+            ),
+            _ => false,
+        };
+        if !ordinary || reasoning.stream_interruption.is_some() {
+            *self.review.lock() = None;
+        }
+        Ok(())
+    }
+
+    async fn before_tool(
+        &self,
+        state: &mut dyn hook_state::BeforeToolState,
+        call: &ToolCall,
+    ) -> AgentResult<ToolCall> {
+        self.bind_call(state, call);
+        Ok(call.clone())
+    }
+
+    async fn after_tools_batch(
+        &self,
+        state: &mut dyn hook_state::AfterToolsBatchState,
+        results: &[(ToolCall, ToolResult)],
+    ) -> AgentResult<()> {
+        self.observe_commit(state, results);
+        Ok(())
+    }
+
+    async fn after_agent(
+        &self,
+        state: &mut dyn hook_state::AfterAgentState,
+        output: &AgentOutput,
+    ) -> AgentResult<AgentOutput> {
+        self.review_completion(state, output).await
+    }
+
     async fn before_reason_catalog(
         &self,
         state: &mut dyn hook_state::CatalogState,
@@ -137,3 +222,7 @@ impl Middleware for CoordinatorMiddleware {
 #[cfg(test)]
 #[path = "coordinator_test.rs"]
 mod coordinator_test;
+
+#[cfg(test)]
+#[path = "persistence_test.rs"]
+mod persistence_test;

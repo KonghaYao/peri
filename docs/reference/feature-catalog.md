@@ -27,7 +27,7 @@
 | F-CTRL-004 | L2 | 中间件生命周期；执行 hooks 遵循链序 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-005 | L2 | 声明诊断；重复身份、未知依赖和冲突显式失败 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-006 | L2 | 宿主注入；端口实现不成为第二能力权威 | [契约](../design/04-middleware-system.md) |
-| F-CTRL-007 | L2 | Coordinator 新会话冻结，收缩工具面并显示状态；普通消息可独立委派 lead 与 worker | [契约](../design/35-coordinator-kanban.md) |
+| F-CTRL-007 | L2 | Coordinator 新会话冻结，收缩工具面并显示状态；普通消息可独立委派 lead 与 worker，新建卡就绪后提前退出时可复核一次 | [契约](../design/35-coordinator-kanban.md) |
 | F-PROMPT-001 | L2 | 静态段落；只收集已装配能力声明 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-002 | L2 | 请求期贡献；动态注入服从同源能力事实 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-003 | L2 | 段落覆盖；不能复活缺席能力 | [契约](../design/03-meta-harness.md) |
