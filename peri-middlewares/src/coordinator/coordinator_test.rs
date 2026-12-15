@@ -453,9 +453,10 @@ fn active_mode_keeps_whitelist_and_original_agent() {
         "提示词必须声明单交付物是一次 executor 分派加独立 verifier: {contribution}"
     );
     assert!(
-        contribution.contains("read-only executor `Agent` task")
+        contribution.contains("perform the `ultracode` capability preflight")
+            && contribution.contains("This is not an executor")
             && contribution.contains("cannot call `mcp_read_resource` directly"),
-        "提示词必须声明 ultracode 预检使用只读 executor Agent 且不直接调用 mcp_read_resource: {contribution}"
+        "提示词必须声明 ultracode 预检使用只读 Agent 且不直接调用 mcp_read_resource: {contribution}"
     );
     assert!(
         contribution.contains("directly or as `Workflow` stages"),
