@@ -19,13 +19,13 @@
 - [ ] 输入框多行时上下移动光标
 - [ ] 超长文本自动换行
 - [ ] IME 显示正常（macOS）
-- [ ] Ctrl+U：有文本时删到行首；无文本时消息区向上翻页
-- [ ] Ctrl+D：消息区向下翻页
-- [ ] Ctrl+C：有输入文本时清空；空输入且 Agent 运行时发出取消请求；空闲且无输入时，2 秒内再次按下退出
+- [ ] Ctrl+U：清空整个输入；不作为消息区翻页键
+- [ ] Ctrl+D：无补全时向前删除，不作为消息区翻页键
+- [ ] Ctrl+C：无模态弹窗时，运行中发出取消请求；空闲时再次按下可退出（窗口 1 秒，200 毫秒内防重入）。不要把有草稿视为清空快捷键
 - [ ] Esc：关闭 @mention/slash 补全
   - [ ] 无补全、面板或弹窗时，间隔少于 500 毫秒连按两次打开 Rewind 选择器
-- [ ] Ctrl+T 循环切换模型
-- [ ] Ctrl+Shift+T 循环切换 Provider
+- [ ] Ctrl+T 高亮状态栏模型段，不切换模型
+- [ ] Ctrl+Shift+T 高亮模型段，不切换 Provider
 - [ ] Shift+Tab 循环切换权限模式
 
 ## 2. Slash / Mention 补全
@@ -46,10 +46,14 @@
 | `/hooks` | Hooks |
 | `/plugin` | Plugin |
 | `/cron-list` | Cron |
+| `/kanban` | Kanban |
 | `/workflows` | Workflow |
 | `/theme` | Theme |
 | `/login` | Login |
 | `/threads` | Threads |
+
+- [ ] 在能访问本地工作区的 TUI 中，通过 `/config` 启用 `coordinator-v1`。留在原会话确认模式不热切换，再新建会话核对状态栏与 `/kanban` 只读面板；新建或更新卡片后核对同工作区另一会话的轮询刷新。
+- [ ] 区分工作区卡片、`/tasks` 后台任务和 `/workflows` 运行记录；派发登记不等于验收。分别检查空板、不可用、加载失败、切换工作区与窄屏下的展开/折叠。见 [Coordinator 设计](../design/35-coordinator-kanban.md)。
 
 - [ ] 输入 `@` 弹出文件 mention
 - [ ] 模糊关键词能匹配非前缀命中的文件（如 `@ipua` → `input_area.rs`）
@@ -120,6 +124,7 @@
 - [ ] Hooks
 - [ ] Plugins
 - [ ] Cron
+- [ ] Kanban（只读工作区看板）
 - [ ] Workflow
 - [ ] Theme
 - [ ] Login
@@ -169,7 +174,7 @@ AskUser 是 Panel（由 agent 提问被动触发，不在上面的 panel 清单�
 - [ ] 状态栏第一行显示 `alias model effort` 三段格式（如 `opus claude-sonnet-4-20250514 high`），而非 provider 前缀
 - [ ] 模型段中 effort 使用独立 effort 色，模型名使用 model_info 色
 - [ ] SetupWizard 页面的 provider 信息也显示完整模型名
-- [ ] 模型切换时（Ctrl+T / /model 面板）状态栏实时更新
+- [ ] 通过 `/model` 切换后，状态栏实时更新
 - [ ] 点击状态栏模型段弹出**小弹出层**（锚定在模型段上方，非居中大弹窗）
 - [ ] 小弹窗 hover 行高亮、点击行即切换并关闭；↑/↓ 选择 + Enter 切换 + Esc 关闭（键盘全程可用）
 - [ ] 弹窗内切换 alias 后状态栏实时更新且模型段闪烁
@@ -181,6 +186,7 @@ AskUser 是 Panel（由 agent 提问被动触发，不在上面的 panel 清单�
 - [ ] 浏览到最旧位置后 ↓ 返回编辑态，草稿自动恢复
 - [ ] 纯空白文本（仅空格）不保存为草稿
 - [ ] 连续输入相同文本不入栈（去重）
+- [ ] [单条输入](../../peri-tui/src/kit/input_history.rs)超过 64 KiB 时不写入历史，消息仍照常提交。
 - [ ] 历史最多保留 1000 条且 UTF-8 文本总量不超过 4 MiB；触及任一上限时淘汰最旧记录
 
 ## 8. 预测输入
@@ -192,8 +198,8 @@ AskUser 是 Panel（由 agent 提问被动触发，不在上面的 panel 清单�
 
 ## 9. macOS Option 键兼容层
 
-- [ ] macOS 终端：Alt+M 循环切换模型（等价 Ctrl+T）
-- [ ] macOS 终端：Alt+Shift+M 循环切换 Provider（等价 Ctrl+Shift+T）
+- [ ] macOS 终端：Option+M 发送 µ 时高亮模型段（等价 Ctrl+T）
+- [ ] macOS 终端：Option+Shift+M 发送 Â 时高亮模型段（等价 Ctrl+Shift+T）
 - [ ] 标准终端：Ctrl+T / Ctrl+Shift+T 行为不变
 
 ## 10. 极小终端 / 重绘稳定性

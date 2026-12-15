@@ -1,8 +1,10 @@
 # Coordinator 模式与 Kanban 双层任务模型
 
-> 状态：已批准目标设计；状态栏 Coordinator 标签已实现。适用于工作区级任务协调；覆盖工具面例外（ToolSearch / Monitor / Workflow / Goal），不覆盖跨工作区聚合与在途执行恢复。
+> 状态：现行实现与已批准目标分列。已实现新会话冻结、工具筛选、普通 Agent → lead → worker 委派、工作区 task → item 持久化、只读查询、TUI 轮询与状态栏。事件推送、跨会话广播不作为现有保证。适用于工作区级任务协调；覆盖工具面例外（ToolSearch / Monitor / Workflow / Goal），不覆盖跨工作区聚合与在途执行恢复。
 
 Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`ToolSearch` / `ToolInvoke` 作为受限入口保留，只暴露能力开启的 Monitor、Workflow 与会话 `goal`。`Kanban` 是工作区唯一的 task → item 两层持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，各级 Agent 共享工作区看板；Workflow 可编排多阶段 Agent 工作，但不能替代独立验收。
+
+**版本边界。** 在 `agent-v5.8.1` 和 `e20e4c2`，派发、验收和看板登记不是一个事务；旧轮次的验收不会因所有重派路径自动失效。同任务回执互斥检查、重派全面重验、`expected_attempts` 写入保护及折叠行回执/跳过提示属于独立的配套补丁，不能从上述版本推定可用。仅应用文档更新不会改变这些行为。基线实现见 [写入路径](../../mcp-packages/kanban/src/tool/handlers.rs) 与 [底部展示](../../peri-tui/src/kit/message_area/footer_kanban.rs)。
 
 ## 1. 目标与边界
 
@@ -15,7 +17,7 @@ Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUse
 
 **非目标**
 
-1. 不做跨工作区聚合、分布式锁、自动合并或无组级汇总/暂停/原子取消。
+1. 不做跨工作区聚合、分布式锁、自动合并，也不提供组级汇总、暂停或原子取消。
 2. 不恢复在途 turn、不重建后台任务、不把看板变成执行 journal。
 3. Workflow 不是所有工作的默认执行器；流程化、有依赖、构成单一交付物的工作应交给 Workflow 编排，结果仍需独立 verifier 与看板记录。
 4. 看板 task 与会话 Goal 不自动同步；`goal` 只表达续跑/阻塞意图，不参与看板调度。
@@ -137,8 +139,8 @@ flowchart TD
 **强制校验**
 
 1. `pending → ready`：所有 `depends_on` task 必须 `done`；至少一个验收 item；无依赖环。
-2. `ready → running`：必须带 `executor_task_id` 与 `child_thread_id`；`attempts` 自动加一。
-3. `running → verifying`：必须带 `verifier_task_id`。
+2. 每次实际进入 `running` 都需 `executor_task_id` 与 `child_thread_id`；`attempts` 加一（溢出拒绝）。再次派发重开全部 item，包括之前跳过的检查；首次派发不重置预置项。验证中同一执行回执重放不重开。
+3. `running → verifying` 和 `verifying → done`：须保有执行与子线程回执，且 `verifier_task_id` 不得与 `executor_task_id` 相同。这只排除显式复用同一回执，不证明独立性。
 4. `verifying → done`：所有 item 为 `done` 或 `skipped`，且至少一个 `done`。
 5. `blocked`、`failed`、`cancelled`：必须带 `reason`。
 6. 没有组级完成：`done` 不要求其他 task terminal；调用方只能对 `query` 结果自行汇总，不能写回看板。
@@ -213,6 +215,7 @@ flowchart TD
 1. 四个写动作（`create_task`、`add_item`、`update_task`、`update_item`）在加载看板前取得进程内互斥锁与 `.peri/kanban/.write.lock` 本地排他锁，持有至原子替换完成。锁文件常驻，关闭句柄释放锁。只读不建目录。
 2. 两层锁共用 2 秒等待预算，等待时每 10 ms 检查取消。锁失败或超时返回 `io_error`。不同进程须共同遵守文件锁。串行化只覆盖单次读改写，跨调用重复派单和同字段业务冲突仍需调用方协调。
 3. 每次写入前重新读取整板，成功写入更新该 task 的 `updated`，响应带 `updated`，供 agent 判断是否看过旧版本。同次执行或验证的线程回执允许原值重放，冲突的回执返回 `invalid_transition`，不得覆盖先前绑定。新尝试进入 running 或 verifying 时再绑定对应回执。
+4. 变更已有卡片时可传 `expected_attempts`。在同一写锁内按卡片写前的 `attempts` 比较；不符先于回执重放返回 `invalid_transition`，不写盘。登记执行时传派发前计数，后续按登记返回的计数回写。重发登记遇冲突先比对原回执，相符即已登记；不可盲目再次分派或用新计数补写旧结果。旧客户端省略时保留原接口，不保护跨轮写入；同轮同字段仍需协调。
 
 ## 5. Kanban 工具
 
@@ -223,9 +226,9 @@ flowchart TD
 | action | 必填 | 可选 | 结果 |
 | --- | --- | --- | --- |
 | `create_task` | `title` | `description`、`priority`、`assignee`、`depends_on`、`acceptance[]`、`notes` | 新 task、`ready_candidates`、文件路径 |
-| `add_item` | `task_id`、`text` | `status` | 新 item、更新后的 task |
-| `update_task` | `task_id` | `status`、`title`、`description`、`priority`、`assignee`、`depends_on`、`notes`、`result`、`reason`、`executor_task_id`、`child_thread_id`、`verifier_task_id` | 更新后的 task、`ready_candidates`、`auto_pending`、文件路径 |
-| `update_item` | `task_id`、`item_id` | `status`、`text` | 更新后的 item、task |
+| `add_item` | `task_id`、`text` | `expected_attempts`、`status` | 新 item、更新后的 task |
+| `update_task` | `task_id` | `expected_attempts`、`status`、`title`、`description`、`priority`、`assignee`、`depends_on`、`notes`、`result`、`reason`、`executor_task_id`、`child_thread_id`、`verifier_task_id` | 更新后的 task、`ready_candidates`、`auto_pending`、文件路径 |
+| `update_item` | `task_id`、`item_id` | `expected_attempts`、`status`、`text` | 更新后的 item、task |
 | `get_task` | `task_id` | `view`（`summary`/`full`） | task 摘要或完整详情 |
 | `query` | 无 | `status`、`assignee`、`ready_only` | task 列表、`ready_candidates`、`total` |
 
@@ -363,9 +366,9 @@ sequenceDiagram
 ```
 
 1. 分派前 task 必须是 `ready` 且有验收 item。
-2. 执行回执到达后立即写 `running` 与引用；写回失败则停止后续分派。
+2. 给新执行方传目标轮次（当前计数加一），给验证方传当前轮次；登记未完成时先向父线程回传证据，不猜轮次。执行回执到达后立即写 `running` 与引用；写回失败则停止后续分派。
 3. 执行结果到达后派 verifier；拿到 verifier 回执后再写 `verifying`（带 `verifier_task_id`），不得直接 `done`。
-4. verifier 按 item 回传 PASS/FAIL；coordinator 据此更新 item，再更新 task。
+4. verifier 按 item 回传 PASS/FAIL；coordinator 据此更新 item，再带本轮 verifier 回执更新 task。向用户说明跳过的检查与剩余假设。
 5. 失败时 item 重开为 `pending`，task 置 `failed`；重试走 `failed → ready`。
 6. 依赖 task 完成后，coordinator 重新查询 `ready_candidates`，显式推进。
 7. 所有结果通过后台任务完成通知进入父会话 MQ；不轮询 `AgentResult`。
@@ -382,7 +385,7 @@ sequenceDiagram
 | 依赖未满足/成环 | 拒绝并列出未满足或环路径；取消依赖永不满足 `done` |
 | 写失败 | 临时文件清理，原文件保留 |
 | 多会话同时写 | 同目录本地写操作串行化。回执冲突报错，说明等普通字段以后写为准，更新前重新读取 |
-| 重启后 running/verifying | 读取时由 dispatch 探针标记 `stale_dispatch`；无法判断时标 `unverified_dispatch`；不自动恢复，coordinator 先核对再由用户决定 |
+| 重启后 running/verifying | 活动卡片回执缺失或执行与验证 ID 冲突时标 `stale_dispatch`；回执齐全也只标 `unverified_dispatch`，不作活性推断；不自动恢复，coordinator 先核对再由用户决定 |
 | 分派成功但看板写失败 | 停止新分派，报告用户；看板仍为 ready，存在孤儿 dispatch |
 | 用户取消后台任务 | 用户经 TUI Tasks 面板取消；coordinator 等到终态后更新看板；第一版无 coordinator 取消工具 |
 | 缺少编号或文件不可用 | 子会话可以启动。接收方在需要时查证并向发起人报告缺失内容 |
@@ -408,6 +411,8 @@ sequenceDiagram
 4. Coordinator 激活时，旧的 Todo footer 行由工作区看板摘要替代；未激活时保留原 Todo/Plan 路径。`coordinator-v1` 开启会关闭 Todo 槽，因此激活态不能依赖 TodoWrite。
 5. 新文案同步 `peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl`；键位与 footer 同源，遵守 `TUI-EVENT-002`。
 6. 面板入口：`/kanban` 命令（UI 域，模型不可见）。
+
+**折叠看板提示**：终态仍不展开；完成卡片有跳过项时在标题前显示跳过数及总数。执行或验证中的卡片若 `stale_dispatch` 为真，在同一逻辑行提示回执缺失或冲突，不改变统计、点击目标和排序。
 
 **模式可见性**
 

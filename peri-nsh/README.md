@@ -5,7 +5,7 @@ Peri 的 NSH 客户端共用一套桌面与 Web 界面。启动器管理本机 S
 ## 第一次使用
 
 1. 安装 [Native Shell 0.9.0](https://github.com/longbridge/nsh/releases/tag/v0.9.0) 和 Node.js 22 或更新版本。
-2. 在可信的单用户设备上按 [Mini 本机运行指南](../docs/reference/swarm-mini.md) 准备 Python 3、模型配置、`peri-swarm`、`peri-sandbox` 及平台依赖。在仓库根目录运行 `python3 scripts/mini.py preflight` 检查环境。首次在线启动可下载并校验 PGX（现名 PGBoxDB）。无需提前启动 Mini。
+2. 需要托管 Mini 时，在可信的单用户设备上按 [Mini 本机运行指南](../docs/reference/swarm-mini.md) 准备 Python 3、模型配置、`peri-swarm`、`peri-sandbox` 及平台依赖。在仓库根目录运行 `python3 scripts/mini.py preflight` 检查环境。首次在线启动可下载并校验 PGX（现名 PGBoxDB）。无需提前启动 Mini。Windows 不支持托管启动；请先准备独立运行的 Mini，按[外接说明](bridge/README.md#接入独立运行的-mini)配置回环地址和密钥，跳过本机托管预检。
 3. 进入 `peri-nsh/`，选择一种启动方式。将示例路径换成已有的本机目录。
 
 ### 桌面
@@ -28,6 +28,8 @@ npm start -- --cwd /path/to/project
 **文件与信任范围**　`--cwd` 的规范路径标识工作区，未自动挂载项目目录。每个 `environment.type = "none"` 会话使用 Mini 管理的目录。目录分开不提供操作系统隔离，工具有可能以本机用户权限执行命令。只在可信设备使用，不向公网转发端口。项目说明随该项目每轮消息发送，文件、笔记和链接需手动选中。内容会交给配置的模型提供方。
 
 ## 聊天与 TUI 的对应关系
+
+工作台的 `/` 菜单是客户端操作，不是 TUI 命令列表。选定会话前可用 `/model`；进入会话后可用 `/tools` 和 `/export`。要查看本地工作区的 Coordinator 看板，请在对应的 Peri TUI 会话打开 `/kanban`。工作台没有 `/config` 或 `/kanban` 面板，聊天中的待办也不是工作区看板。
 
 | 操作 | 工作台 |
 | --- | --- |

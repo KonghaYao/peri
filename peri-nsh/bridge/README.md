@@ -4,7 +4,7 @@ Web 和原生桌面共用一个只监听 `127.0.0.1` 的 Node.js 22+ 服务。�
 
 ## 从源码启动
 
-先按 [Mini 部署说明](../../deploy/peri-swarm-mini/README.md) 准备 Python 3、`peri-swarm`、`peri-sandbox` 和本机模型配置。在仓库根目录执行 `mise run mini preflight` 可排查缺失的依赖。首次在线启动允许 Mini 安装 PGBoxDB。离线使用需事先备好完整的 PGBoxDB 分发。
+使用托管模式时，先按 [Mini 本机运行指南](../../docs/reference/swarm-mini.md) 准备 Python 3、`peri-swarm`、`peri-sandbox` 和本机模型配置。在仓库根目录执行 `mise run mini preflight` 可排查缺失的依赖。首次在线启动允许 Mini 安装 PGBoxDB。离线使用需事先备好完整的 PGBoxDB 分发。
 
 以下命令在 `peri-nsh/` 执行。网页和桌面任选一种。
 
@@ -28,6 +28,8 @@ node scripts/desktop.mjs --cwd /absolute/path/to/project
 本机服务只向自己的前台子进程发送关闭信号，保留原有实例、数据库和用户文件。主管进程因信号退出、返回非零状态或排空超时均视为关闭失败。若复用的实例退出或替换，请重启本机服务。多个工作台复用同一实例时，最先启动它的工作台退出会使其他工作台失去连接。需要独立生命周期时请使用下节的接入方式。
 
 ### 接入独立运行的 Mini
+
+建议使用与工作台同一版本的 Mini。启动时的健康检查和会话列表请求不验证停止功能。网关必须支持带 `turn_id` 的 `agent.session.input.cancel`；如果停止请求被拒绝，先核对目标回合和服务版本，不要改发无目标的取消请求。只有收到目标回合的取消终态才表示已取消。
 
 在运行本机服务的终端设置以下两个环境变量。地址只能是本机 IPv4 回环上的 HTTP 端口。服务会验证密钥和网关协议，连接失败不会另起实例。
 

@@ -27,7 +27,7 @@
 | 阶段 | 决定者 | 稳定约定 |
 | --- | --- | --- |
 | 寻址 | 会话调度器 | 本地目录按 `logicalId` 查找。Cluster 的 actor 名称为 `swarm-session`，key 为 `["agent", logicalId]`。副本共享 engine、namespace 和 pool。 |
-| 创建 | 会话 actor | 先持久化 `logicalId → rootSessionId` 与 `creating`，再用预留的 UUIDv7 调用 ACP `session/new`。成功后写 `idle`。创建中断可用原身份核对。 |
+| 创建 | 会话执行者（Mini 本地或 Cluster actor） | 先持久化 `logicalId → rootSessionId` 与 `creating`，再用预留的 UUIDv7 调用 ACP `session/new`。成功后写 `idle`。创建中断可用原身份核对。 |
 | 执行 | ACP Host 与 Peri Agent | 会话执行者管理准入、在途 turn 和订阅。Peri Agent 可以调度内部 SubAgent。`sessions.subagents` 提供只读子线程树。网关不提供 OpenAI `multi_agent` 外部编排，子线程没有独立的 Rivet actor。 |
 | 工作区 | 沙箱服务 | 普通 hosted 会话创建时只预留环境并保存绑定，重新附着只核对原绑定。沙箱服务在首个 MCP 请求到达后启动 worker，并发请求共用一次启动。多会话可显式共享普通环境；挂载 Vault 的会话需要独占环境。 |
 | 观察 | 网关 | 客户端断线后执行继续。查询会话、翻页与重连依赖已持久化的身份和游标。 |
@@ -44,7 +44,7 @@ Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态�
 
 普通同步 turn 失去宿主后，执行者先通过 Peri 的会话资源接口核对工作状态，保留需要处理的持久消息，再将 Swarm 中遗留的 turn 收敛到终态。两次写入分属不同数据库，重复恢复仍按该顺序执行。该逻辑不能代替外部工具自身的幂等保护。
 
-宿主重启时，普通会话的只读请求可以从持久视图回答。新输入先查重，再按原 root ID、cwd 与 MCP 配置核对运行状态。遇到未完成的 `creating`，先尝试 `session/resume`，确认会话缺失才按原 ID 创建。若上次执行的工具结果无法确认，旧 turn 记为中断；历史命令不重发。已持久化的异步结果由 Peri MQ 按自身契约恢复。Vault 绑定还需独立的旧运行停止证明。[宿主中断验证](../verification/peri-swarm-local-followup-2026-11-23.md) · [异步任务](16-session-async-tasks.md)
+宿主重启时，普通会话的只读请求可以从持久视图回答。新输入先查重，再按原 root ID、cwd 与 MCP 配置核对运行状态。对未完成的 `creating`，只有通过身份核对的 create 重试才可走创建恢复：先尝试 `session/resume`，确认会话缺失才按原 ID 创建。普通输入不会补建缺失的根会话。若上次执行的工具结果无法确认，旧 turn 记为中断；历史命令不重发。已持久化的异步结果由 Peri MQ 按自身契约恢复。Vault 绑定还需独立的旧运行停止证明。[宿主中断验证](../verification/peri-swarm-local-followup-2026-11-23.md) · [异步任务](16-session-async-tasks.md)
 
 ## 专题与验收边界
 

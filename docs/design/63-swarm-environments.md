@@ -1,6 +1,6 @@
 # Swarm 环境、MCP 与 Vault
 
-> `peri-sandbox` 同一 Rust 二进制服务普通 Sandbox API v1 和私有 Vault。此处定义 Swarm 的公开资源与装配契约。[实例隔离](67-sandbox-instance.md) · [Sandbox v1](peri-sandbox-v1.openapi.yaml) · [Vault 运行时](68-sandbox-vault-runtime.md)
+> 状态：现行设计。`peri-sandbox` 同一 Rust 二进制服务普通 Sandbox API v1 和私有 Vault。此处定义 Swarm 的公开资源与装配契约。[实例隔离](67-sandbox-instance.md) · [Sandbox v1](peri-sandbox-v1.openapi.yaml) · [Vault 运行时](68-sandbox-vault-runtime.md)
 
 ## 环境如何附着
 
@@ -23,7 +23,7 @@ hosted 会话可以预留新环境，也可以引用本部署已经登记的 `en
 
 `defer_loading` 是 Peri 的 server 级布尔扩展。缺省或 true 维持 deferred，模型通过 ToolSearch/ToolInvoke 发现与执行；false 将该 server 的工具直接列入模型 schema，名称仍为 `mcp__{server}__{tool}`。ACP 显式键 `_meta["peri.openai.defer_loading"]` 是提升依据。非法类型在 HTTP 层拒绝。普通 server 连接可后台完成，direct 不保证第一轮已经看到；内部 workspace 是独立的系统 MCP，其连接按宿主规则等待。[声明装配](../../peri-swarm/src/actor/runtime.rs) · [工具出口](23-mcp-builtin-routing.md)
 
-hosted 的内部 server 名固定为 `workspace`。装配、重新附着会话和受理新用户输入时显式请求 `start`。Swarm 对直接返回和 `202` 后的轮询使用同一就绪条件：状态为 `ready` 且 MCP URL 与配置的 Sandbox 地址吻合。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test.rs)
+hosted 的内部 server 名固定为 `workspace`。普通环境的[预留与绑定读取](../../peri-swarm/src/sandbox/client/native.rs)不主动调用 `/start`。Swarm 从受信的服务地址和沙箱 ID 派生 MCP URL；资源若返回 URL，必须与之相符。首次 MCP 请求可触发[执行端按需启动](../../peri-sandbox-service/src/v1/mod.rs)，[并发请求共用一次启动](../../peri-sandbox-service/tests/mcp_proxy.rs)。会话装配期间的 `initialize` 或 `tools/list` 也可能触发启动，不保证延迟到首次工具调用。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test/mod.rs)
 
 ## Sandbox v1
 
@@ -34,7 +34,7 @@ hosted 的内部 server 名固定为 `workspace`。装配、重新附着会话�
 | 备注 | `source` 以首次登记值为准。它只出现在资源投影里。 |
 | 执行 | `peri-sandbox serve` 默认用内嵌 SRT。显式的 `--disabled-srt` 以服务账户运行普通 Workspace。工作区的执行模式在登记后固定。 |
 | 拓扑 | 一份 `peri-sandbox` 可独立登记与执行，也可以作为统一主控连接多个同二进制的执行实例。[KonghaYao/herdr-compose](https://github.com/KonghaYao/herdr-compose) 托管启动命令和 SSH 端口转发；主控只读 loopback 清单。 |
-| MCP | ready 时返回固定 `mcp_url`。启停和回收复用同一 URL。在执行端已就绪的实例上转发实际调用。 |
+| MCP | ready 时返回固定 `mcp_url`。启停和回收复用同一 URL。普通已登记工作区可由 `POST .../mcp` 按需启动或复用 worker，显式 `POST .../start` 可用于预热。 |
 | 保留与删除 | `stop` 回收运行资源并保留数据。显式 DELETE 在确认已停止后清理并退役。Swarm 释放普通环境只调用 `stop`。 |
 
 多机主控用 `PERI_SANDBOX_NODES_FILE` 读取 herdr-compose 转到本机的 loopback 端口和执行端 token 的变量名（可用 `peri-sandbox compose-nodes` 或 `deploy/peri-sandbox-herdr/generate-nodes-file.py` 从 compose manifest 生成）。执行端设置 `PERI_SANDBOX_NODE_ID`，把节点名与状态根独有的身份绑定。主控使用持久存放的分配和命令序号处理重试，执行端独立校验该归属。主控及执行端分别使用本地 SQLite。Swarm 仍只配置单一 `PERI_SWARM_SANDBOX_BASE_URL` 指向主控。
@@ -46,8 +46,8 @@ hosted 的内部 server 名固定为 `workspace`。装配、重新附着会话�
 `POST /v1/agents/environments/{id}/files` 接受标准 base64 编码的 inline 数据，解码后最多 4 MiB；`file_id` 明确不支持。GET 以 `page` 续读仅包含普通文件的列表，返回 `data, has_more, next`。这两个操作都可以对冷环境执行，不启动模型、沙箱进程或工具调用。没有下载、单文件删除或独立 Files API。
 
 - API 的 `/workspace/…` 始终映射到绑定的沙箱工作区。两端都验证路径，拒绝逃逸、保留目录、符号链接及非法组件；列表可以使用逻辑根过滤。
-- 写入在受限子进程中完成，同一目标按序处理；使用同目录临时文件和 rename，替换之前复核目标身份。排队与字节量有上限；删除环境须等待尚未结清的写入。超时后若子进程未被确认停止，保留相应的占用并报告结果未知。
-- 列举也有隔离和扫描预算，递归遍历不跟随符号链接。它提供尽力一致的目录观察；并发改动可能跨页可见。预算耗尽显式失败，不给出截断后却标为完整的页。
+- [Rust 文件桥](../../peri-sandbox-service/src/files/write.rs)在进程内的阻塞任务中写入，同一目标按序处理。以目录文件描述符为锚，使用同目录临时文件和 `renameat`，提交前后复核目录身份。排队与字节量有上限；关闭或删除须等待在途写入。超时不能中断系统调用，占用保留到实际 I/O 返回；结果不明时先核对再重试。
+- [列举](../../peri-sandbox-service/src/files/walk.rs)同样以目录文件描述符为锚，受扫描预算约束，递归遍历不跟随符号链接。它提供尽力一致的目录观察；并发改动可能跨页可见。预算耗尽显式失败，不给出截断后却标为完整的页。
 - 未知环境返回 404，参数或路径冲突映射到公开请求错误，文件过大返回 413，沙箱服务不可达或写入结果未知返回 503。客户端应核实状态后再决定重试。
 
 网关契约测试使用 [`sandbox_stub`](../../peri-swarm/tests/it/sandbox_stub.rs) 替身；网关测试与真实文件系统约束的覆盖范围见 [文件验收记录](../verification/swarm-issue-651-2026-12-01.md)（历史，Bun 桥时代）与 [Rust 文件实现](../../peri-sandbox-service/src/files/)。

@@ -6,7 +6,7 @@
 
 - **Scope**：`peri-tui`、`peri-acp`、`peri-agent`。
 - **Rule**：TUI 的用户交互主路径经 ACP transport 调用服务；不得从 TUI 直接驱动 `peri-agent` 或 `peri-middlewares` 的 Agent 运行时。TUI 可在启动和配置层复用相关 crate 的类型与初始化能力，Agent 执行入口仍保持在 ACP 会话路径。
-- **Verify**：人工检查 TUI 的 prompt、cancel、session 等请求经 ACP client/transport；RCRA 循环定义与 cancel 执行权在 Agent 层——循环本体为 `peri-agent/src/agent/stages/mod.rs` 的 `run_react_loop`（Receive 唯一退出口 + cancel 检查，Model 中止由 Agent 发起），子 agent 的 Cascade/Independent 判定与终止执行复用 `peri-acp-types/src/session/runtime.rs` 定义的 `cancel_cascade_agents` / `cancel_all_agents`（Agent session runtime 持有和调用；`AgentRuntime`/`CancelPolicy`/`AgentStatus` 的契约类型以 `peri-acp-types` 为事实源）；ACP 仅定位（`SessionManager::cancel_session` / `close_session` 查 session 映射）并传递 active_agents 注册表，经 `peri-agent/src/session/exec/executor_helpers.rs` 的 `build_and_execute_agent_v2` 驱动循环（执行本体在 Agent 层 `session/exec/`，ACP 侧仅协议化薄壳 `peri-acp/src/session/executor.rs` 与装配面宿主 `peri-acp/src/host/stage_builder.rs` 驱动调用）。
+- **Verify**：人工检查 TUI 的 prompt、cancel、session 等请求经 ACP client/transport；RCRA 循环定义与 cancel 执行权在 Agent 层——循环本体为 `peri-agent/src/agent/stages/react_loop.rs` 的 `run_react_loop`（Receive 唯一退出口 + cancel 检查，Model 中止由 Agent 发起），子 agent 的 Cascade/Independent 判定与终止执行复用 `peri-acp-types/src/session/agent_runtime.rs` 定义的 `cancel_cascade_agents` / `cancel_all_agents`（Agent session runtime 持有和调用；`AgentRuntime`/`CancelPolicy`/`AgentStatus` 的契约类型以 `peri-acp-types` 为事实源）；ACP 仅定位（`SessionManager::cancel_session` / `close_session` 查 session 映射）并传递 active_agents 注册表，经 `peri-agent/src/session/exec/executor_helpers.rs` 的 `build_and_execute_agent_v2` 驱动循环（执行本体在 Agent 层 `session/exec/`，ACP 侧仅协议化薄壳 `peri-acp/src/session/executor.rs` 与装配面宿主 `peri-acp/src/host/stage_builder.rs` 驱动调用）。
 
 ### ARC-MCP-DATA-001
 
@@ -128,7 +128,7 @@
 ### ARC-STDIO-001
 
 - **Scope**：ACP stdio/IDE transport 与统一 host。
-- **Rule**：stdio 请求必须经 `run_acp_stdio → run_acp_server_with_sessions → handle_request` 进入统一 ACP host，禁止恢复独立 typed-handler 业务路径。`session/new` response 必须先于首次 commands notification；stdio 的 rewind/clear 类输入不由命令层拦截，而是落入模型 prompt。ACP v2 在握手前不接收会话操作。只有已附着的会话可以通过 `session/cancel` 取消前台工作，按请求撤回使用 `$/cancel_request`，非 JSON-RPC 帧无控制权限。唯一例外是常规配置缺少 provider（非 `--settings-stdin`）的 auth-required 降级宿主：`run_acp_stdio` 保留同一 `StdioTransport`，只接答 `initialize` 与拒绝 `session/*`，不构造 `AcpServerConfig`、不复制 `handle_request` 业务分发；配置完成后重连仍走完整链。
+- **Rule**：stdio 中交由宿主执行的业务请求必须经 `run_acp_stdio → V2Stdio → run_acp_server_with_sessions → handle_request` 进入统一 ACP host，禁止恢复独立 typed-handler 业务路径。`session/new` response 必须先于首次 commands notification；stdio 的 rewind/clear 类输入不由命令层拦截，而是落入模型 prompt。ACP v2 在握手前不接收会话操作。只有已附着的会话可以通过 `session/cancel` 取消前台工作，按请求撤回使用 `$/cancel_request`，非 JSON-RPC 帧无控制权限。唯一例外是常规配置缺少 provider（非 `--settings-stdin`）的 auth-required 降级宿主：`run_acp_stdio` 保留同一 `StdioTransport`，只接答 `initialize` 与拒绝 `session/*`，不构造 `AcpServerConfig`、不复制 `handle_request` 业务分发；配置完成后重连仍走完整链。
 - **Verify**：`cargo test -p peri-acp --lib host::stdio`；人工检查 `peri-acp/src/host/stdio/mod.rs` 与 `run_server_integration_test.rs` 的 initialize/new、response ordering、rename、prompt error、command filter 和 cancel 用例。
 
 ### ARC-TRANSPORT-001
@@ -148,7 +148,7 @@
 
 - **Scope**：`langfuse-client`（暂存端口与 native 适配器）、`peri-controller`（Langfuse session/tracer 消费）、`peri-acp`（宿主装配注入）、`peri-config`（配置投影）。
 - **Rule**：遥测暂存的资源能力面只在 `langfuse-client` 内定义——sealed 的 `SpoolStore` 端口加 `NativeSpool` 适配器；crate 外只能经 trait 消费，`ObjectId` 只能在 crate 内构造，外部不能伪造对象身份或自实现端口。控制面只消费 trait：`peri-controller` 的 `LangfuseSession::{new,new_owned}` 只接受 `Option<Arc<dyn SpoolStore>>`，不得在 controller 内打开目录/文件或引入文件系统依赖；依赖方向固定为 controller → langfuse-client 端口，禁止新增 `peri-resources → langfuse-client`，也不得反向依赖 `peri-controller`/`peri-acp`。能力由部署装配点按 `spool_enabled` 决定是否注入 native 实现：关闭时不构造 native、不扫描/清理旧对象；未提供能力（None，无持久化宿主）时按分类原因降级到有界内存路径，不得用内存 FS 冒充磁盘卸载。原生工厂与 join 由宿主 task scope 持有并等待，遥测在 Batcher join 前不释放部署资源；关闭结果按 ARC-HOST-SHUTDOWN-001 的 pending/移交语义报告，未确认完成不得报 Complete。
-- **Boundary**：HTTP 重试、编码与 OTLP 字段语义仍归 `langfuse-client` 自身契约；目录布局、锁与 quota 记账属实现细节，只在验证中检查不变量（跨进程独占、失败删除保留 claim/quota；锁文件父目录已被并发删除不得升级为 IO 故障；能力探针对端持锁算竞争，不得降级为 `Unavailable`）。宿主注入点 `peri-acp/src/host/telemetry.rs::assemble` 属契约 §7 P4b：已接线——按 `spool_enabled`、凭据与可解析 route 决定是否打开 native 端口，打开失败只 WARN 并降级为有界内存模式（不阻断遥测）；装配与关闭证据见[当时的实施报告](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-10-12-langfuse-telemetry-spool-report.md)。
+- **Boundary**：HTTP 重试、编码与 OTLP 字段语义仍归 `langfuse-client` 自身契约；目录布局、锁与 quota 记账属实现细节，只在验证中检查不变量（跨进程独占、失败删除保留 claim/quota；锁文件父目录已被并发删除不得升级为 IO 故障；能力探针对端持锁算竞争，不得降级为 `Unavailable`）。宿主注入点 `peri-acp/src/host/host_telemetry.rs::assemble` 属契约 §7 P4b：已接线——按 `spool_enabled`、凭据与可解析 route 决定是否打开 native 端口，打开失败只 WARN 并降级为有界内存模式（不阻断遥测）；装配与关闭证据见[当时的实施报告](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-10-12-langfuse-telemetry-spool-report.md)。
 - **Verify**：`cargo test -p langfuse-client --lib -- spool`、`cargo test -p langfuse-client --lib -- memory`、`cargo test -p peri-controller --lib -- langfuse`；人工检查 `langfuse-client/src/spool.rs`（sealed 端口与唯一重导出面）、`langfuse-client/src/spool/native.rs`（唯一 native 构造入口）、`peri-controller/src/langfuse/session.rs` 只持有 trait、`peri-acp` 装配点与 `Cargo.toml` 依赖边未新增反向依赖。
 
 ### ARC-MCP-ACP-001

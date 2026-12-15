@@ -1,5 +1,7 @@
 # ACP v2 stdio
 
+> 状态：现行设计，限定外部 stdio 适配器。进程内 Host 的方法不因使用同一协议版本而全部开放。
+
 以 `peri acp --cwd /absolute/project` 启动，无需协议开关。客户端按 [ACP 协议](40-acp-protocol.md) 完成握手。适配器负责请求关联与流状态，实际执行和持久化沿用 Host、Agent mailbox 与 transcript。帧结构见[固定的协议 schema](../../scripts/verification/fixtures/acp-v2-schema.json)。
 
 ## 连接与会话
@@ -15,7 +17,7 @@
 | `session/cancel`、`$/cancel_request` | 前者作用于整个 turn，后者只处理可以确认撤回的单个 prompt 请求。 |
 | `session/close`、`session/delete` | 都转发给宿主。close 释放附着，delete 提交持久删除。确认撤回的 prompt 应逐项结算，即便后续清理失败。 |
 
-协商只公布实际支持的图片、stdio/HTTP MCP 和 session delete。permission 为基础反向请求；只有客户端声明 `elicitation.form` 后才发送表单。声明 URL 模式后才可接收 URL 交互。协商 Peri 扩展后可接入 MCP over ACP、输入队列、历史分页和会话改名。stdio 不提供 fork、provider 变更或鉴权方法。对 terminal/tool 单对象取消返回 invalid params；其他未支持方法返回 method not found。[能力声明](../../peri-acp/src/host/stdio/v2/capabilities.rs)
+协商只公布实际支持的图片、stdio/HTTP MCP 和 session delete。permission 为基础反向请求；只有客户端声明 `elicitation.form` 后才发送表单。声明 URL 模式后才可接收 URL 交互。协商 Peri 扩展后可接入 MCP over ACP、输入队列、后台任务查询与取消、历史分页和会话改名。stdio 的 `_peri/history/read` 使用 `peri.historyPagination`，不协商进程内的历史窗口。stdio 不提供 fork、provider 变更或鉴权方法。对 terminal/tool 单对象取消返回 invalid params；其他未支持方法返回 method not found。[能力声明](../../peri-acp/src/host/stdio/v2/capabilities.rs)
 
 ## 重试与取消
 

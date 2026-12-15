@@ -5,7 +5,8 @@
 #
 #   mise use -g peri-sandbox@0.2.1
 #   mise install
-#   peri-sandbox serve
+#   peri-sandbox --help
+# 托管 serve / doctor 需先配置 PERI_SWARM_BUN_TOKEN；不要把密钥写入本示例。
 
 [tool_alias]
 peri-sandbox = "github:KonghaYao/peri"

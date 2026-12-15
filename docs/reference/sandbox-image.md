@@ -12,7 +12,7 @@
 多架构镜像由对应平台的 native runner 构建；每个平台在打 tag 前运行真实 worker 冒烟
 （`scripts/sandbox-image-smoke.sh`：PUT 201、POST start 200、`state=ready`、日志出现
 `sandbox worker is ready`），任一平台失败都不会产生版本 tag。tag 规则：每次发布
-`<version>`；tag push 时额外打 `latest`；sandbox 额外打 `sha-<short>`（提交前 7 位）。
+`<version>`。只有 tag push 才额外发布 `latest`，且仅 sandbox 在该事件下再发布 `sha-<short>`（提交前 7 位）；手动运行仅发布版本标签。见[镜像发布工作流](../../.github/workflows/release-mini-image.yml)。
 
 安装：`mise use -g peri-sandbox@<ver>`（需 `[tool_alias] peri-sandbox = "github:KonghaYao/peri"`，见 `peri-sandbox-service/README.md`）。
 本地或 Compose 仍可用 Dockerfile target `peri-sandbox` 自建镜像：

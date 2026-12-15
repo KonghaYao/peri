@@ -33,8 +33,8 @@
 ### DOC-HISTORY-001
 
 - **Scope**：活跃工作、调查报告、实施记录与复盘。
-- **Rule**：需要跟踪的工作在 [GitHub Issues](https://github.com/KonghaYao/peri/issues) 记录范围、进度、未决事项和验收条件，优先更新已有相关议题。已批准的设计（包括 npm 包和部署契约）由 `docs/design/` 维护；可复核的验收结果记入 `docs/verification/`，注明基线与局限。关闭议题前同步受影响的设计、标准与证据。已移除的过程文档从 Git 历史检索。
-- **Verify**：抽查相关议题的状态、未验收项及其设计或验证链接；需要引用历史裁决时，核对原提交及文件。
+- **Rule**：需要跟踪的工作在 [GitHub Issues](https://github.com/KonghaYao/peri/issues) 记录范围、进度、未决事项和验收条件，优先更新已有相关议题。已批准的设计（包括 npm 包和部署契约）由 `docs/design/` 维护；可复核的验收结果记入 `docs/verification/`，注明基线与局限。关闭议题前同步受影响的设计、标准与证据。已移除的过程文档从 Git 历史检索。[变更日志](../../CHANGELOG.md)中区分主线、发布版与独立组件，按对应标签核对资产，不用主线状态改写历史验收。
+- **Verify**：抽查相关议题的状态、未验收项及其设计或验证链接；需要引用历史裁决时，核对原提交及文件。复核 #446 历史盘点时，先确保本地可解析清单所列基线，再运行 `python3 scripts/check-feature-catalog.py --inventory`。该命令检查历史集合，不替代当前全仓链接扫描。
 
 ### DOC-DESIGN-001
 
@@ -52,4 +52,4 @@
 
 - **Scope**：文档移动、合并与删除。
 - **Rule**：同一变更同步根 `CLAUDE.md`、standards、code-index、验证记录和其他受影响的仓内引用，必要时在相关 GitHub Issue 更新入口。历史语境只保留有效的当前导航；被删过程文档通过 Git 检索，不在现行文档中保留失效直链。
-- **Verify**：运行仓库 Markdown 本地链接检查与 `git diff --check`；用 `rg` 检查旧文件名无残留。
+- **Verify**：运行 `python3 scripts/check-feature-catalog.py --scan-links` 与 `git diff --check`；用 `rg` 检查旧文件名无残留。

@@ -165,16 +165,43 @@ fn push_ready(
 
 fn task_line(task: &KanbanTask, semantic: SemanticTokens) -> Line<'static> {
     let visual = task_visual(&task.status, semantic);
-    Line::from(vec![
-        icon_span(TASK_INDENT, visual),
-        Span::styled(
-            i18n::tr_args(
-                "footer-kanban-task",
-                &[("title".to_string(), FluentValue::from(task.title.clone()))],
-            ),
-            Style::default().fg(visual.color),
+    // 警示放在标题之前，窄屏折行也能先看到；只展示快照事实，不推断线程存活。
+    let warning = match task.status.as_str() {
+        "running" | "verifying" if task.stale_dispatch => Some(i18n::tr("footer-kanban-stale")),
+        "done" => {
+            let skipped = task
+                .items
+                .iter()
+                .filter(|item| item.status == "skipped")
+                .count();
+            (skipped > 0).then(|| {
+                i18n::tr_args(
+                    "footer-kanban-skipped",
+                    &[
+                        ("count".to_string(), FluentValue::from(skipped)),
+                        ("total".to_string(), FluentValue::from(task.items.len())),
+                    ],
+                )
+            })
+        }
+        _ => None,
+    };
+    let mut spans = Vec::with_capacity(if warning.is_some() { 3 } else { 2 });
+    spans.push(icon_span(TASK_INDENT, visual));
+    if let Some(label) = warning {
+        spans.push(Span::styled(
+            format!("[{label}] "),
+            Style::default().fg(semantic.status.warning),
+        ));
+    }
+    spans.push(Span::styled(
+        i18n::tr_args(
+            "footer-kanban-task",
+            &[("title".to_string(), FluentValue::from(task.title.clone()))],
         ),
-    ])
+        Style::default().fg(visual.color),
+    ));
+    Line::from(spans)
 }
 
 fn item_line(item: &KanbanItem, semantic: SemanticTokens) -> Line<'static> {

@@ -400,6 +400,30 @@ pub struct Task {
 }
 
 impl Task {
+    /// 只检查当前尝试的回执结构，不能证明线程存活或核验者身份。
+    pub(crate) fn receipt_error_for(&self, status: TaskStatus) -> Option<&'static str> {
+        use TaskStatus::{Done, Running, Verifying};
+        if matches!(status, Running | Verifying | Done)
+            && (self.executor_task_id.is_none() || self.child_thread_id.is_none())
+        {
+            return Some("requires executor_task_id and child_thread_id");
+        }
+        if matches!(status, Verifying | Done) {
+            if self.verifier_task_id.is_none() {
+                return Some("requires verifier_task_id");
+            }
+            if self.verifier_task_id == self.executor_task_id {
+                return Some("verifier_task_id must differ from executor_task_id");
+            }
+        }
+        None
+    }
+
+    pub(crate) fn stale_dispatch(&self) -> bool {
+        matches!(self.status, TaskStatus::Running | TaskStatus::Verifying)
+            && self.receipt_error_for(self.status).is_some()
+    }
+
     #[must_use]
     pub fn has_acceptance(&self) -> bool {
         !self.items.is_empty()

@@ -22,6 +22,16 @@
 
 [会话身份与执行绑定](../design/11-session-identity.md) · [Machine、Workspace 与 Session 存储](../design/12-session-storage.md)
 
+## 协调、运行与验收
+
+| 术语 | 不能混淆的边界 |
+| --- | --- |
+| Coordinator | 会话创建时冻结的协调模式。普通 Agent 也可以按提示委派 lead，存在子线程不能证明该模式已启用。[开关](../design/05-beta-flags.md) |
+| Kanban task / item | 同工作区的持久卡片与验收项，不是会话 Goal、后台任务或 Workflow run。旧 goal 文件不会自动迁移。[看板](../design/35-coordinator-kanban.md) |
+| 回执 / 终态 / 验收 | 任务 ID 能定位派发；执行终态说明这次运行如何结束；验收需要另行核对产物。Automation 的 Invocation completed 也只代表目标已受理。[异步任务](../design/16-session-async-tasks.md) · [自动化](../design/62-swarm-registry.md) |
+| Mini / Cluster | Mini 在本地调度，Cluster 通过 Rivet 定位会话；两者复用进程内 ACP Host。NSH 是接入 Mini 的客户端。[调度](../design/65-swarm-session-scheduling.md) · [NSH](../../peri-nsh/README.md) |
+| ACP v2 / History V2 | 前者是连接协议；后者是独立协商的历史加载能力。握手成功不代表已启用 History V2。[协议](../design/40-acp-protocol.md) |
+
 ## MCP 缓存
 
 | 术语 | 在 Peri 中的含义 |

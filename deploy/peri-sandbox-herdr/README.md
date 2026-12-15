@@ -59,7 +59,7 @@ export PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081
 
 ```bash
 # Prefer a built binary, or the published Linux asset (check uname -m):
-#   peri-sandbox-v0.2.0 / peri-sandbox-linux-x86_64.tar.gz  or …-aarch64.tar.gz
+#   peri-sandbox-v0.2.1 / peri-sandbox-linux-x86_64.tar.gz  or …-aarch64.tar.gz
 export PERI_SANDBOX_BIN=/path/to/peri-sandbox
 ./simulate-local-multi-port.sh
 ```

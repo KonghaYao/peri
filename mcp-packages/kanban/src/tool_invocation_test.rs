@@ -383,38 +383,38 @@ async fn test_kanban_tool_item_text_change_reopens_without_explicit_status() {
     assert_eq!(unchanged["item"]["status"], "done");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_kanban_tool_cancelled_before_commit_does_not_write() {
-    use std::time::Duration;
+#[test]
+fn test_kanban_tool_cancelled_before_commit_does_not_write() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
 
-    let directory = tempfile::tempdir().unwrap();
-    let tool = Arc::new(KanbanTool::new(directory.path()));
-    let task_id = create_task(&tool, "Cancel", "P2").await;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = Fixture::new();
+    let tool = &fixture.tool;
+    let task_id = runtime.block_on(create_task(tool, "Cancel", "P2"));
 
-    let operation_lock = tool.operation_lock();
-    let held = operation_lock.lock();
-    let handle = tokio::spawn({
-        let tool = Arc::clone(&tool);
-        let task_id = task_id.clone();
-        async move {
-            ok(
-                &tool,
-                json!({
-                    "action": "update_task",
-                    "task_id": task_id,
-                    "title": "Changed title",
-                }),
-            )
-            .await
-        }
-    });
-    // 让 spawn_blocking 工作线程进入 action；它会在 operation lock 上等待。
-    std::thread::sleep(Duration::from_millis(100));
-    handle.abort();
-    drop(held);
-    assert!(handle.await.unwrap_err().is_cancelled());
-    // 等 worker 释放 operation lock，确保它已跑到提交前检查。
-    drop(operation_lock.lock());
+    {
+        let _entered = runtime.enter();
+        let operation_lock = tool.operation_lock();
+        let _held = operation_lock.lock();
+        // 先轮询到等待 blocking worker，再在持锁时销毁请求，确保取消先于提交。
+        let mut request = Box::pin(ok(
+            tool,
+            json!({
+                "action": "update_task",
+                "task_id": task_id,
+                "title": "Changed title",
+            }),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        drop(request);
+    }
+    // 关闭当前线程运行时会等所有 blocking worker 退出；回读不再跟写入竞速。
+    drop(runtime);
 
     let task = tool.store().load_task(&task_id).unwrap();
     assert_eq!(task.title, "Cancel", "取消后不得提交写入");

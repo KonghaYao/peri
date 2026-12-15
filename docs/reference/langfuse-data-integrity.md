@@ -58,7 +58,7 @@ SHA-256 映射；父子关系共用 span ID 映射。类型以观测字段及 na
 | SPAN(compact) | `compact` / `micro-compact` | id(`span_*`)、input、output | metadata | **name 即类型**：Micro 策略记录 `micro-compact`，Full/Smart/Skip 记录 `compact`；input=执行前状态（strategy/trigger/estimated_tokens_before/cache_hit_rate_before），output=执行结果（summary/files_count/skills_count/micro_cleared/duration_ms/estimated_tokens_saved/estimated_tokens_after/full_escalation_reason/outcome）；失败时 output=`{"error_class":"compact_failure","message":...}` |
 | TOOL | 工具名（Bash/Read/Edit…） | id(`obs_*`)、input（工具入参）、output | level、metadata（`tool_call_id`） | 失败时 output 为 `{"error_class": "tool_failure"}`；`tool_call_id` 与同批 Generation `tool_calls[].id` 对齐 |
 | AGENT | `agent-run` / `subagent-*` | id、output、input | metadata（`child_thread_id` 等） | input = on_turn_start 的对话输入；subagent AGENT obs 以 `child_thread_id` 关联子会话 |
-| EVENT | `cache-hit-rate-low` | id、input（告警指标）、level | output | 告警类；指标事件（`tool.error` / `mcp.error` 等）同属 EVENT，来源见 `peri-controller/src/langfuse/metric_sink.rs`。归属：指标事件挂到该会话活跃 turn 的 trace 根 span 下（父观测 = trace id 映射的根 span，不再制造第二个 root observation）；子 agent 的 thread id 在 `on_subagent_start` 登记，其指标归同一 trace；前台子 agent 随 turn 结束清理，**后台子 agent 活过父 turn**，登记保留到自身 `on_subagent_stop`，避免 turn 结束后仍在产生的指标分裂成独立 root trace；未采样 turn 仍有登记，其指标共享该 turn trace 但无父观测；仅无活跃登记（turn 未开始 / 前台 turn 已结束 / 无 `sid`）才回退独立 root trace，事件不丢（`turn_traces.rs` 注册表，turn 开始登记、结束按 trace 清理，`clear_trace` 保留跨 turn 存活的后台登记） |
+| EVENT | `cache-hit-rate-low` | id、input（告警指标）、level | output | 告警类；指标事件（`tool.error` / `mcp.error` 等）同属 EVENT，来源见 `peri-controller/src/langfuse/langfuse_metrics_sink.rs`。归属：指标事件挂到该会话活跃 turn 的 trace 根 span 下（父观测 = trace id 映射的根 span，不再制造第二个 root observation）；子 agent 的 thread id 在 `on_subagent_start` 登记，其指标归同一 trace；前台子 agent 随 turn 结束清理，**后台子 agent 活过父 turn**，登记保留到自身 `on_subagent_stop`，避免 turn 结束后仍在产生的指标分裂成独立 root trace；未采样 turn 仍有登记，其指标共享该 turn trace 但无父观测；仅无活跃登记（turn 未开始 / 前台 turn 已结束 / 无 `sid`）才回退独立 root trace，事件不丢（`turn_traces.rs` 注册表，turn 开始登记、结束按 trace 清理，`clear_trace` 保留跨 turn 存活的后台登记） |
 
 ### 字段来源规则（OTLP attribute 映射）
 
@@ -67,7 +67,7 @@ SHA-256 映射；父子关系共用 span ID 映射。类型以观测字段及 na
 - `usage`：`langfuse.observation.usage_details`（含 cache_read/cache_creation_input_tokens）
 - `metadata`：`langfuse.observation.metadata`；trace 级为 `langfuse.trace.metadata`（逐键展开 `langfuse.trace.metadata.<key>`）
 - **不要把密钥、token、连接串等敏感值放进 `LANGFUSE_METADATA` 或 `LANGFUSE_TAGS`**：Langfuse 侧把它们当可检索属性存储，且会随 OTLP 正文进入暂存文件；Peri 只校验顶层 JSON 对象，不扫描内容。
-- 上传侧按事件职责构造：`llm_events.rs` 构造 Generation，`span_events.rs` 构造阶段/Compact/Workflow，`tool_events.rs::emit_tools_flush` 构造工具批次及工具；`turn.rs` 构造 Trace/agent-run，session 关联通过观测属性传递，不发送无身份 Session span。`metric_sink.rs` 构造指标 Event，归属查 `turn_traces.rs`。共同入队入口仍是 `event_builder.rs::try_add_or_warn_via_session`；Workflow/子 agent 在内存收齐终态后一次导出，不依赖重复 ID 去重。
+- 上传侧按事件职责构造：`llm_events.rs` 构造 Generation，`span_events.rs` 构造阶段/Compact/Workflow，`tool_events.rs::emit_tools_flush` 构造工具批次及工具；`turn.rs` 构造 Trace/agent-run，session 关联通过观测属性传递，不发送无身份 Session span。`langfuse_metrics_sink.rs` 构造指标 Event，归属查 `turn_traces.rs`。共同入队入口仍是 `event_builder.rs::try_add_or_warn_via_session`；Workflow/子 agent 在内存收齐终态后一次导出，不依赖重复 ID 去重。
 
 ---
 

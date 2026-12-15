@@ -18,7 +18,9 @@
 | `LC_ALL` | 终端 locale 的优先来源；为 `C` 或 `POSIX` 时使用 ASCII 符号。 | 同上 |
 | `LANG` | `LC_ALL` 缺失时的 locale；为 `C` 或 `POSIX` 时使用 ASCII 符号。 | 同上 |
 | `PERI_SCROLL_THROTTLE_MS` | 鼠标拖拽（滚动条 / 文本选区）节流毫秒数；滚轮滚动已逐事件落地，不受此值影响。有效整数至少按 1 ms 处理，`TuiConfig.scroll_fps` 优先；缺省 50 ms。 | `peri-tui/src/kit/message_area/scroll/throttle.rs` |
-| `PERI_RENDER_TIMING` | `1` 或 `true`（不区分大小写）时记录渲染阶段耗时；缺省关闭。 | `peri-tui/src/kit/message_area/vm_cache.rs` |
+| `PERI_PROGRAM_STATUS` | stdout 为 TTY 时默认发送 OSC 7501 状态；`0/off/false/no` 关闭，未知值保持开启。 | [状态上报](../../peri-tui/src/kit/program_status.rs) |
+| `PERI_PROGRAM_RESUME`、`OSC7577_TOKEN` | stdout 为 TTY 且终端注入令牌时才可发送 OSC 7577。开关默认开启，`0/off/false/no` 关闭。令牌初始化时从环境移除，不作为用户配置保存。 | [恢复上报](../../peri-tui/src/kit/program_resume.rs) |
+| `PERI_RENDER_TIMING` | `1` 或 `true`（不区分大小写）时记录渲染阶段耗时；缺省关闭。 | `peri-tui/src/kit/message_area/vm_cache_slot.rs` |
 | `PERI_NO_HIGHLIGHT` | `1` 或 `true` 时关闭消息区选中文本高亮；缺省关闭此回退。 | `peri-tui/src/kit/message_area/mod.rs` |
 | `PERI_DISABLE_DRAG_SELECT` | `1` 或 `true` 时跳过消息区鼠标拖拽选中；缺省允许。 | `peri-tui/src/kit/message_area/scroll/event.rs` |
 | `PERI_REDUCED_MOTION` | `1`、`true`、`yes` 或 `on`（大小写与首尾空白不敏感）时关闭尾部折叠组标题行的扫光，标题保留为静态 muted 文本；spinner 与工具图标节拍不变。缺省开启动画。 | `peri-tui/src/kit/terminal_caps.rs`、`peri-tui/src/kit/entry.rs` |
