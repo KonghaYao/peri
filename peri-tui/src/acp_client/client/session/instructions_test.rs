@@ -133,7 +133,8 @@ async fn session_load_does_not_carry_instructions() {
 fn tui_mermaid_prompt_example_passes_both_renderers() {
     use peri_tui_components::mermaid::engine::{RenderEngine, render_final_with, render_full_with};
     use peri_tui_components::mermaid::stream::DiagramMode;
-    let instructions = crate::acp_client::TUI_SESSION_INSTRUCTIONS;
+    // Windows 检出可能把 include_str! 的换行转成 CRLF，解析前统一回 LF。
+    let instructions = crate::acp_client::TUI_SESSION_INSTRUCTIONS.replace("\r\n", "\n");
     let (_, rest) = instructions
         .split_once("```mermaid\n")
         .expect("the prompt contains a Mermaid example");
