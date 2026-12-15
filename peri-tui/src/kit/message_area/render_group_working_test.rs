@@ -159,19 +159,14 @@ fn working_group_shimmers_the_whole_title_row() {
         span_styles(second_spans.iter().copied()),
         "不同帧的标题样式必须不同"
     );
-    assert!(
-        first_spans
-            .iter()
-            .all(|span| span.style.add_modifier.contains(Modifier::BOLD)),
-        "truecolor 扫光统一 BOLD"
-    );
-    assert!(
-        first_spans
-            .iter()
-            .all(|span| matches!(span.style.fg, Some(Color::Rgb(..)))),
-        "truecolor 扫光输出 RGB"
-    );
     let sem = peri_theme::atoms::THEME_ATOM.state().read().semantic;
+    assert!(
+        first_spans
+            .iter()
+            .chain(&second_spans)
+            .all(|span| span.style.fg == Some(sem.text.muted)),
+        "动画的所有字符保持同一种主题灰"
+    );
     assert_eq!(
         marker_span(first_line).style.fg,
         Some(sem.text.dim),
@@ -377,10 +372,8 @@ fn buffer_cells_carry_the_frame_style() {
     };
     let first = paint(0);
     let second = paint(7);
-    let differing = (0..80)
-        .filter(|&x| first[(x, 0)].fg != second[(x, 0)].fg)
-        .count();
-    assert!(differing > 0, "两帧在终端 buffer 里的标题前景色必须不同");
+    assert!((0..80).all(|x| first[(x, 0)].fg == second[(x, 0)].fg));
+    assert!((0..80).any(|x| first[(x, 0)].modifier != second[(x, 0)].modifier));
     let painted: String = (0..80).map(|x| first[(x, 0)].symbol()).collect();
     assert!(!painted.contains("Working"), "buffer 里不出现 Working");
 }

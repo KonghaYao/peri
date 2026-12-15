@@ -57,7 +57,7 @@ pub(super) fn render_system_reminder_lines(
         super::helpers::process_first_prefix(env, grid, symbol, Style::default().fg(sem.text.dim));
     spans.push(Span::styled(
         crate::truncate::truncate_to_width(&heading, grid.process_content_width()),
-        Style::default().fg(sem.text.dim),
+        Style::default().fg(sem.text.muted),
     ));
     let mut lines = vec![Line::from(spans)];
     if data.fold == FoldState::Expanded {
@@ -68,7 +68,7 @@ pub(super) fn render_system_reminder_lines(
                 &[("name".into(), FluentValue::from(relay.label()))],
             );
             let mut spans = super::helpers::process_cont_prefix(grid, sem.accents.reasoning);
-            spans.push(Span::styled(text, Style::default().fg(sem.text.dim)));
+            spans.push(Span::styled(text, Style::default().fg(sem.text.muted)));
             lines.push(Line::from(spans));
         }
         {
@@ -77,7 +77,10 @@ pub(super) fn render_system_reminder_lines(
             });
             for text in iteration_items {
                 let mut spans = super::helpers::process_cont_prefix(grid, sem.accents.reasoning);
-                spans.push(Span::styled(text, Style::default().fg(sem.text.muted)));
+                spans.push(Span::styled(
+                    text,
+                    Style::default().fg(super::process_body_color(&sem.text)),
+                ));
                 lines.push(Line::from(spans));
             }
         }
