@@ -53,6 +53,7 @@ async fn background_child_hands_off_reports_failure() {
         child.config().cancel_token.as_ref().clone(),
         built,
         None,
+        None,
     )
     .await
     .expect("the spawn background subagent fixture result is required for this assertion");
@@ -116,6 +117,7 @@ async fn background_child_settles_before_deadline_reports_success() {
         None,
         child.config().cancel_token.as_ref().clone(),
         built,
+        None,
         None,
     )
     .await
@@ -187,6 +189,7 @@ async fn background_child_cancellation_reports_interrupted_terminal() {
         None,
         child.config().cancel_token.as_ref().clone(),
         built,
+        None,
         None,
     )
     .await
@@ -264,6 +267,7 @@ async fn background_drain_failure_blocks_resume() {
         None,
         child.config().cancel_token.as_ref().clone(),
         built,
+        None,
         None,
     )
     .await
