@@ -924,7 +924,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 
 | 项 | Mini | Cluster |
 | --- | --- | --- |
-| 启动 | `mise run mini up` 或手工 `peri-swarm --mini` | `docker compose up -d --build` |
+| 启动 | `mise -E mini run mini up`（先 `mise -E mini install --locked`）或手工 `peri-swarm --mini` | `docker compose up -d --build` |
 | 会话执行 | 本机 `AcpSwarmService`，无 Rivet | 网关 + Rivet actor |
 | 受理回执 | 进程内 `LocalHandoff` 登记后执行；`submit_input` 等终态 | actor action 返回“已移交”；`submit_input` 不等模型，终态走 SSE/`turns` |
 | 订阅 | 进程内 hub，预订阅失败返回 503 JSON | actor `/events` 转发；actor 流异常以 `gap(transport)` 结束 |
