@@ -419,6 +419,18 @@ impl SessionDataPort for RemoteSessionData {
         self.read_tree(root).await
     }
 
+    async fn export_session(
+        &self,
+        root: &ThreadId,
+        include_inherited: bool,
+        sink: tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> SessionResourceResult<()> {
+        self.store()
+            .await?
+            .export_session(root, include_inherited, sink)
+            .await
+    }
+
     async fn append_history(
         &self,
         id: &ThreadId,

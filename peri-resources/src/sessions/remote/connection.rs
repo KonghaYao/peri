@@ -87,6 +87,16 @@ pub(super) trait RemoteTransport: Send + Sync {
         &self,
         statements: Vec<StatementSpec>,
     ) -> TransportResult<Vec<Vec<Vec<Value>>>>;
+    /// One snapshot for all rows, with backpressure. Keep domain errors (e.g.
+    /// invalid ancestry) distinct from a lost transport generation.
+    async fn export_session(
+        &self,
+        _root: &str,
+        _include_inherited: bool,
+        _sink: &tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> TransportResult<SessionResourceResult<()>> {
+        Err(TransportError::Before(RemoteFailureClass::Unsupported))
+    }
     async fn close(&self) -> TransportResult<()>;
 }
 

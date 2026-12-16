@@ -571,6 +571,19 @@ impl SessionResources for SessionResourcesImpl {
         self.gate.data().list_session_tree(root).await
     }
 
+    /// Stream the committed subtree from one snapshot. Dropping the receiver cancels the read.
+    async fn export_session(
+        &self,
+        root: &ThreadId,
+        include_inherited: bool,
+        sink: tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> SessionResourceResult<()> {
+        self.gate
+            .data()
+            .export_session(root, include_inherited, sink)
+            .await
+    }
+
     // ── 写入 ──
 
     async fn append_history(

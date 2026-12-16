@@ -12,6 +12,7 @@ mod canonical;
 mod session_data_port;
 use session_data_port as data;
 mod discovery;
+mod export;
 mod failure;
 mod filesystem_thread_store;
 use filesystem_thread_store as filesystem;

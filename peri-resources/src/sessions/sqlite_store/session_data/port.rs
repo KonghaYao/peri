@@ -1,27 +1,19 @@
 //! `SessionDataPort` 的 SQLite 接线；数据面主体文件只保留类型、模块装配与测试挂载。
 
 use super::{
-    async_trait, compaction, context, session_rows, ActiveSessionSnapshot, AgentStatus, Arc,
-    BindingState, ChildResumeRecord, ChildSnapshot, CloseSettlement, CompactionChange,
-    ForkSnapshot, FrozenSnapshotBytes, FrozenState, HashMap, HistoryCursor, HistoryForwardCursor,
-    HistoryPage, HistoryPageBounds, HistorySegment, MessageFlags, MessageId, MqCancelOutcome,
-    MqEnqueueOutcome, MqEntry, MqFilter, MqInput, MqReceiveOutcome, MqReceiveSelection, NewSession,
-    NewSessionDraft, Ordering, PersistedPayload, PersistenceRecovery, ResolvedWorkspace,
-    RewindBoundary, RewindCandidate, RewindOutcome, ScopedThreadPage, ScopedThreadQuery,
-    SessionBinding, SessionDataPort, SessionMetaPatch, SessionResourceResult, SessionSnapshot,
-    SqliteSessionData, TerminalSettlementOutcome, ThreadId, ThreadMeta, TrustedSystemReminder,
-    WorkState,
+    async_trait, binding_row_state_on, compaction, context, frozen_bytes_on, frozen_state_on,
+    machine_id_on, projection_json, recovery_scope_statement_with, session_rows,
+    strict_thread_root_on, thread_root_on, ActiveSessionSnapshot, AgentStatus, Arc,
+    BindingRowState, BindingState, ChildResumeRecord, ChildSnapshot, CloseSettlement,
+    CompactionChange, ForkSnapshot, FrozenSnapshotBytes, FrozenState, HashMap, HistoryCursor,
+    HistoryForwardCursor, HistoryPage, HistoryPageBounds, HistorySegment, MessageFlags, MessageId,
+    MqCancelOutcome, MqEnqueueOutcome, MqEntry, MqFilter, MqInput, MqReceiveOutcome,
+    MqReceiveSelection, NewSession, NewSessionDraft, Ordering, PersistedPayload,
+    PersistenceRecovery, ResolvedWorkspace, RewindBoundary, RewindCandidate, RewindOutcome,
+    ScopedThreadPage, ScopedThreadQuery, SessionBinding, SessionDataPort, SessionMetaPatch,
+    SessionResourceResult, SessionSnapshot, SqliteSessionData, TerminalSettlementOutcome, ThreadId,
+    ThreadMeta, ThreadRootFailure, TrustedSystemReminder, WorkState,
 };
-use crate::sessions::sqlite_store::session_data::binding_row_state_on;
-use crate::sessions::sqlite_store::session_data::frozen_bytes_on;
-use crate::sessions::sqlite_store::session_data::frozen_state_on;
-use crate::sessions::sqlite_store::session_data::machine_id_on;
-use crate::sessions::sqlite_store::session_data::projection_json;
-use crate::sessions::sqlite_store::session_data::recovery_scope_statement_with;
-use crate::sessions::sqlite_store::session_data::strict_thread_root_on;
-use crate::sessions::sqlite_store::session_data::thread_root_on;
-use crate::sessions::sqlite_store::session_data::BindingRowState;
-use crate::sessions::sqlite_store::session_data::ThreadRootFailure;
 use peri_acp_types::session_resources::history::TranscriptRestoreState;
 
 use crate::sessions::sqlite_store::row_mapping::THREAD_META_COLUMNS;
@@ -605,6 +597,15 @@ impl SessionDataPort for SqliteSessionData {
             .list_session_threads(root)
             .await
             .map_err(super::read_failure)
+    }
+
+    async fn export_session(
+        &self,
+        root: &ThreadId,
+        include_inherited: bool,
+        sink: tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> SessionResourceResult<()> {
+        self.export_tree(root, include_inherited, sink).await
     }
 
     async fn append_history(

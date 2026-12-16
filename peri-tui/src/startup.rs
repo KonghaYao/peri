@@ -1,5 +1,6 @@
 use super::{
-    cli_args, cli_auth, cli_mcp_start, cli_meta, cli_plugin, cli_print, cli_tui, cli_workflow,
+    cli_args, cli_auth, cli_mcp_start, cli_meta, cli_plugin, cli_print, cli_session, cli_tui,
+    cli_workflow,
 };
 
 use std::ffi::{OsStr, OsString};
@@ -153,6 +154,11 @@ pub(super) enum Commands {
     Workflow {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
+    },
+    /// 导出持久化会话及其子会话
+    Session {
+        #[command(subcommand)]
+        action: cli_session::SessionAction,
     },
     /// 查询 Peri 持久化 metadata
     Meta {
@@ -491,29 +497,31 @@ pub(super) fn validate_cli(cli: &Cli) -> std::result::Result<(), String> {
     {
         return Err("--resume requires a non-empty session ID".into());
     }
-    if matches!(cli.command, Some(Commands::Meta { .. }))
-        && (cli.print.is_some()
-            || cli.output_format.is_some()
-            || cli.max_turns.is_some()
-            || cli.bare
-            || cli.permission_mode.is_some()
-            || cli.skip_permissions
-            || cli.model.is_some()
-            || cli.effort.is_some()
-            || cli.cont
-            || cli.resume.is_some()
-            || cli.session_id.is_some()
-            || cli.session_name.is_some()
-            || cli.no_session_persistence
-            || cli.allowed_tools.is_some()
-            || cli.disallowed_tools.is_some()
-            || cli.settings.is_some()
-            || cli.config_file.is_some())
+    if matches!(cli.command, Some(Commands::Session { .. })) && cli.setup {
+        return Err("--setup cannot be combined with session export".into());
+    }
+    if matches!(
+        cli.command,
+        Some(Commands::Meta { .. } | Commands::Session { .. })
+    ) && (cli.print.is_some()
+        || cli.output_format.is_some()
+        || cli.max_turns.is_some()
+        || cli.bare
+        || cli.permission_mode.is_some()
+        || cli.skip_permissions
+        || cli.model.is_some()
+        || cli.effort.is_some()
+        || cli.cont
+        || cli.resume.is_some()
+        || cli.session_id.is_some()
+        || cli.session_name.is_some()
+        || cli.no_session_persistence
+        || cli.allowed_tools.is_some()
+        || cli.disallowed_tools.is_some()
+        || cli.settings.is_some()
+        || cli.config_file.is_some())
     {
-        return Err(
-            "meta only accepts session store options (--db-path / --session-store*) and session --json"
-                .into(),
-        );
+        return Err("meta and session only accept session store options (--db-path / --session-store*) before the subcommand".into());
     }
     Ok(())
 }
@@ -623,18 +631,17 @@ pub(super) fn top_level_option_shape(arg: &OsStr) -> Option<TopLevelOptionShape>
     })
 }
 
-/// 按已接受的顶层 grammar走到 subcommand槽位。已知 option严格消费 `Cli` 声明的值；
-/// malformed option-like token只消费自身，使后续明确的 `meta` shape保持可见，同时
-/// 不把任意 option value或普通 positional中的 `meta`误判为 command。
-pub(super) fn malformed_argv_requests_meta(args: &[OsString]) -> bool {
+/// clap 出错时仍按顶层选项的形状识别只读子命令，避免参数错误或 --help
+/// 触发配置加载，也不把普通选项值里的 meta 或 session 当成子命令。
+fn malformed_argv_requests(args: &[OsString], command: &str, action: &str) -> bool {
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "meta" {
+        if arg == command {
             return true;
         }
         if arg == "--" {
-            return args.get(index + 1).is_some_and(|next| next == "meta");
+            return args.get(index + 1).is_some_and(|next| next == command);
         }
         if ["-h", "--help", "-V", "--version"]
             .iter()
@@ -660,8 +667,8 @@ pub(super) fn malformed_argv_requests_meta(args: &[OsString]) -> bool {
                     .get(index)
                     .is_some_and(|value| !value.to_string_lossy().starts_with('-'))
                 {
-                    if args[index] == "meta"
-                        && args.get(index + 1).is_some_and(|next| next == "session")
+                    if args[index] == command
+                        && args.get(index + 1).is_some_and(|next| next == action)
                     {
                         return true;
                     }
@@ -675,64 +682,33 @@ pub(super) fn malformed_argv_requests_meta(args: &[OsString]) -> bool {
     false
 }
 
-pub(super) fn argv_requests_meta(args: &[OsString]) -> bool {
-    match Cli::try_parse_from(args) {
+pub(super) fn argv_requests_meta(args: &[OsString], parsed: &clap::error::Result<Cli>) -> bool {
+    match parsed {
         Ok(cli) => matches!(cli.command, Some(Commands::Meta { .. })),
-        Err(_) => malformed_argv_requests_meta(args),
+        Err(_) => malformed_argv_requests(args, "meta", "session"),
     }
 }
 
-pub(super) fn argv_requests_meta_json(args: &[OsString]) -> bool {
-    args.iter().any(|arg| arg == OsStr::new("--json"))
+pub(super) fn read_only_deployment(
+    cli: &Cli,
+) -> std::result::Result<SessionStoreDeployment, String> {
+    validate_cli(cli)?;
+    session_store_deployment(cli, AccessMode::ReadOnly).map_err(String::from)
 }
 
-pub(super) fn emit_meta_outcome(outcome: cli_meta::MetaCommandOutcome) -> Result<()> {
-    if let Some(output) = outcome.stdout {
-        print!("{output}");
+fn try_run_read_only_before_configuration(args: &[OsString]) -> Option<Result<()>> {
+    let parsed = Cli::try_parse_from(args);
+    if argv_requests_meta(args, &parsed) {
+        let json = args.iter().any(|arg| arg == "--json");
+        return Some(cli_meta::run_before_configuration(parsed.ok(), json));
     }
-    if let Some(error) = outcome.stderr {
-        eprint!("{error}");
-    }
-    if outcome.exit_code != 0 {
-        std::process::exit(i32::from(outcome.exit_code));
-    }
-    Ok(())
-}
-
-pub(super) fn try_run_meta_before_configuration(args: &[OsString]) -> Option<Result<()>> {
-    if !argv_requests_meta(args) {
-        return None;
-    }
-    let json = argv_requests_meta_json(args);
-    let cli = match Cli::try_parse_from(args) {
-        Ok(cli) => cli,
-        Err(_) => return Some(emit_meta_outcome(cli_meta::invalid_argument_outcome(json))),
-    };
-    if validate_cli(&cli).is_err() {
-        return Some(emit_meta_outcome(cli_meta::invalid_argument_outcome(json)));
-    }
-    // meta 是显式只读入口：只读意图 + 同一份定位描述，先 UUID/grammar 再打开；
-    // 不加载 provider/MCP/Agent，也不新建本机执行登记。
-    let deployment = match session_store_deployment(&cli, AccessMode::ReadOnly) {
-        Ok(deployment) => deployment,
-        Err(_) => return Some(emit_meta_outcome(cli_meta::invalid_argument_outcome(json))),
-    };
-    let Some(Commands::Meta { action }) = cli.command else {
-        return Some(emit_meta_outcome(cli_meta::invalid_argument_outcome(json)));
-    };
-    let runtime = match cli_args::build_runtime() {
-        Ok(runtime) => runtime,
-        Err(_) => return Some(emit_meta_outcome(cli_meta::internal_error_outcome(json))),
-    };
-    let outcome = match action {
-        MetaAction::Session { session_id, json } => {
-            runtime.block_on(cli_meta::run_meta_session(deployment, session_id, json))
+    match parsed {
+        Ok(cli) if matches!(cli.command, Some(Commands::Session { .. })) => {
+            Some(cli_session::run_before_configuration(cli))
         }
-        MetaAction::Machines { json } => {
-            runtime.block_on(cli_meta::run_meta_machines(deployment, json))
-        }
-    };
-    Some(emit_meta_outcome(outcome))
+        Err(error) if malformed_argv_requests(args, "session", "export") => error.exit(),
+        _ => None,
+    }
 }
 
 // ─── 入口 ──────────────────────────────────────────────────────────────────
@@ -751,9 +727,8 @@ pub(super) fn run() -> Result<()> {
     if cli_workflow::argv_requests_workflow(&args) {
         return cli_workflow::run_before_configuration(&args);
     }
-    if argv_requests_meta(&args) {
-        return try_run_meta_before_configuration(&args)
-            .expect("Meta argv detection and dispatch must agree");
+    if let Some(outcome) = try_run_read_only_before_configuration(&args) {
+        return outcome;
     }
 
     // Set jemalloc MALLOC_CONF env vars before ordinary runtime startup.
@@ -916,7 +891,9 @@ pub(super) fn run() -> Result<()> {
                 .await
             })
         }
-        Some(Commands::Meta { .. }) => unreachable!("Meta 在配置读取前完成 dispatch"),
+        Some(Commands::Meta { .. } | Commands::Session { .. }) => {
+            unreachable!("只读命令在配置读取前完成 dispatch")
+        }
         Some(Commands::Workflow { .. }) => {
             unreachable!("Workflow 在配置读取前完成 dispatch")
         }

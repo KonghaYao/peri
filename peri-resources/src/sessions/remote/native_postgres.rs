@@ -19,6 +19,9 @@ use super::{
     Value, LOCK_STORE, REQUEST_BUDGET,
 };
 
+#[path = "session_export.rs"]
+mod session_export;
+
 pub(in super::super) struct PgTransport {
     pool: PgPool,
 }
@@ -242,6 +245,15 @@ impl RemoteTransport for PgTransport {
         }
         tx.commit().await.map_err(before)?;
         Ok(results)
+    }
+
+    async fn export_session(
+        &self,
+        root: &str,
+        include_inherited: bool,
+        sink: &tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> TransportResult<SessionResourceResult<()>> {
+        session_export::stream(&self.pool, root, include_inherited, sink).await
     }
 
     async fn close(&self) -> TransportResult<()> {

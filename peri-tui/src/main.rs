@@ -6,8 +6,10 @@ mod cli_mcp_start;
 mod cli_meta;
 mod cli_plugin;
 mod cli_print;
+mod cli_session;
 mod cli_tui;
 mod cli_workflow;
+mod session_export;
 
 #[cfg(test)]
 #[path = "main_test.rs"]

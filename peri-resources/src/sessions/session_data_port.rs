@@ -527,6 +527,20 @@ pub(crate) trait SessionDataPort: Send + Sync {
     /// 以 `root` 为根的整棵树 metadata（含自身）。
     async fn list_session_tree(&self, root: &ThreadId) -> SessionResourceResult<Vec<ThreadMeta>>;
 
+    /// Stream the committed subtree from one snapshot. Dropping the receiver cancels the read.
+    async fn export_session(
+        &self,
+        _root: &ThreadId,
+        _include_inherited: bool,
+        _sink: tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> SessionResourceResult<()> {
+        Err(
+            peri_acp_types::session_resources::SessionResourceError::new(
+                peri_acp_types::session_resources::SessionResourceErrorKind::Unsupported,
+            ),
+        )
+    }
+
     /// 追加 canonical payload 批次：顺序稳定、计数一致维护，
     /// id 冲突（已存在或批次内重复）必须失败，不得静默忽略。
     async fn append_history(

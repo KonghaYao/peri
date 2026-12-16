@@ -240,7 +240,7 @@ fn test_argv_meta_detection_respects_top_level_subcommand_position() {
         let mut args = vec![OsString::from("peri")];
         args.extend(ordinary.iter().map(OsString::from));
         assert!(
-            !super::argv_requests_meta(&args),
+            !super::argv_requests_meta(&args, &Cli::try_parse_from(&args)),
             "ordinary argv was classified as Meta: {ordinary:?}"
         );
     }
@@ -306,7 +306,7 @@ fn test_argv_meta_detection_respects_top_level_subcommand_position() {
         let mut args = vec![OsString::from("peri")];
         args.extend(meta.iter().map(OsString::from));
         assert!(
-            super::argv_requests_meta(&args),
+            super::argv_requests_meta(&args, &Cli::try_parse_from(&args)),
             "Meta argv was not classified as Meta: {meta:?}"
         );
     }
@@ -317,7 +317,10 @@ fn test_argv_meta_detection_respects_top_level_subcommand_position() {
         OsString::from("--model"),
         OsString::from("meta"),
     ];
-    assert!(!super::argv_requests_meta(&other_command));
+    assert!(!super::argv_requests_meta(
+        &other_command,
+        &Cli::try_parse_from(&other_command)
+    ));
 }
 
 #[test]

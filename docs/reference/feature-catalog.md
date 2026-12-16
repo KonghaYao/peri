@@ -53,6 +53,7 @@
 | F-SESSION-007 | L2 | 跨工作区续作；新环境使用新会话 | [契约](../design/11-session-identity.md) |
 | F-SESSION-008 | L3 | 会话归档；列表位置不等于删除与停止 | [契约](../design/11-session-identity.md) |
 | F-SESSION-009 | L3 | 会话删除；遵守持久记录与运行资源边界 | [契约](../design/11-session-identity.md) |
+| F-SESSION-010 | L3 | 单文件导出会话子树、持久消息和可选继承快照 | [契约](../design/12-session-storage.md#导出会话树) |
 | F-MQ-001 | L1 | 持久收件箱；消息是待处理输入事实源 | [契约](../design/14-thread-mq.md) |
 | F-MQ-002 | L1 | 原子 Receive；接纳与交付记录保持一致 | [契约](../design/14-thread-mq.md) |
 | F-MQ-003 | L1 | 子任务结果；可靠交接后才结算责任 | [契约](../design/14-thread-mq.md) |

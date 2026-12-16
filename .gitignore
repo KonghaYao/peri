@@ -167,6 +167,7 @@ claude-blog-cn
 !scripts/mini_pg.py
 !scripts/test-mini.py
 !scripts/verification/swarm_mini.py
+!scripts/verification/session_export.py
 !scripts/swarm-mini-image-smoke.py
 !scripts/test-i386.py
 !scripts/test-loongarch64.py
