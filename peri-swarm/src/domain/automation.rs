@@ -38,6 +38,7 @@ pub const AUTOMATION_INVOCATION_OBJECT: &str = "agent.automation.invocation";
 /// Official `Automation.type`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum AutomationKind {
     Once,
     Periodic,
@@ -56,6 +57,7 @@ impl AutomationKind {
 /// Official `Automation.status`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum AutomationStatus {
     Active,
     Paused,
@@ -76,6 +78,7 @@ impl AutomationStatus {
 /// Official `Automation.pause_reason`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum PauseReason {
     TargetSessionFailed,
 }
@@ -92,6 +95,7 @@ impl PauseReason {
 /// Official `Automation.created_by`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum AutomationCreatedBy {
     /// `POST /v1/agents/automations` records the developer.
     Developer,
@@ -112,6 +116,7 @@ pub enum AutomationCreatedBy {
 /// ([`AutomationEnvironmentView`]).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum AutomationEnvironment {
     None,
     #[serde(rename = "openai_hosted")]
@@ -124,6 +129,7 @@ pub enum AutomationEnvironment {
 /// Official `AutomationEnvironmentResourceOpenAIHosted.container_size`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum ContainerSize {
     Small,
     Medium,
@@ -135,17 +141,27 @@ pub enum ContainerSize {
 /// Every override field is `null` in this deployment; `environment_id` may be
 /// set by a prewarmed target. `env`/`setup_commands` never exist in the
 /// response.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AutomationHostedEnvironmentView {
+    #[schema(required = true)]
     pub capability_directories: Option<Vec<String>>,
+    #[schema(required = true)]
     pub container_size: Option<ContainerSize>,
+    #[schema(required = true)]
     pub desktop: Option<TemplateDesktop>,
+    #[schema(required = true)]
     pub environment_id: Option<String>,
+    #[schema(required = true)]
     pub environment_template_id: Option<String>,
+    #[schema(required = true)]
     pub files: Option<Vec<Value>>,
+    #[schema(required = true)]
     pub network: Option<TemplateNetworkView>,
+    #[schema(required = true)]
     pub packages: Option<TemplatePackages>,
+    #[schema(required = true)]
     pub plugins: Option<Vec<Value>>,
+    #[schema(required = true)]
     pub skills: Option<Vec<TemplateSkill>>,
 }
 
@@ -157,6 +173,7 @@ pub struct AutomationHostedEnvironmentView {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum AutomationEnvironmentView {
     None,
     #[serde(rename = "openai_hosted")]
@@ -188,6 +205,7 @@ impl From<&AutomationEnvironment> for AutomationEnvironmentView {
 /// Official input message role.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum InputRole {
     #[default]
     User,
@@ -196,6 +214,7 @@ pub enum InputRole {
 /// Official input item type (`type` is optional in the params).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum InputMessageKind {
     #[default]
     Message,
@@ -205,6 +224,7 @@ pub enum InputMessageKind {
 /// layer, so only text exists here and any other tag fails loudly.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum AutomationInputContent {
     InputText { text: String },
 }
@@ -219,7 +239,7 @@ impl AutomationInputContent {
 }
 
 /// One official `AgentSessionInputMessageParam`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AutomationInputMessage {
     pub content: Vec<AutomationInputContent>,
     #[serde(default)]
@@ -251,10 +271,11 @@ impl AutomationInputMessage {
 ///
 /// It deliberately has no `name`/`metadata`: the official inline target agent
 /// has no such fields, and session metadata belongs to the target.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AutomationAgentConfig {
     pub model: String,
     #[serde(default)]
+    #[schema(required = true)]
     pub instructions: Option<String>,
     #[serde(default)]
     pub tools: Vec<PersistedAgentTool>,
@@ -299,6 +320,7 @@ impl From<&AgentDefinition> for AutomationAgentConfig {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum AutomationTarget {
     NewSession {
         #[serde(default)]
@@ -358,9 +380,12 @@ impl AutomationTarget {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum OfficialAutomationTarget {
     NewSession {
+        #[schema(required = true)]
         agent: Option<AutomationAgentConfig>,
+        #[schema(required = true)]
         agent_id: Option<String>,
         environment: AutomationEnvironmentView,
         input: Vec<AutomationInputMessage>,
@@ -559,7 +584,7 @@ impl AutomationPatch {
 }
 
 /// Official periodic `Automation`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PeriodicAutomation {
     pub id: String,
     pub object: String,
@@ -573,11 +598,12 @@ pub struct PeriodicAutomation {
     pub target: OfficialAutomationTarget,
     pub timezone: String,
     /// Always emitted; usually `null`.
+    #[schema(required = true)]
     pub pause_reason: Option<PauseReason>,
 }
 
 /// Official one-time `Automation`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OneTimeAutomation {
     pub id: String,
     pub object: String,
@@ -589,19 +615,21 @@ pub struct OneTimeAutomation {
     pub status: AutomationStatus,
     pub target: OfficialAutomationTarget,
     /// Always emitted; usually `null`.
+    #[schema(required = true)]
     pub pause_reason: Option<PauseReason>,
 }
 
 /// Official `Automation` union.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum OfficialAutomation {
     Periodic(PeriodicAutomation),
     Once(OneTimeAutomation),
 }
 
 /// Official `AutomationDeleted`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AutomationDeleted {
     pub id: String,
     pub deleted: bool,
@@ -622,6 +650,7 @@ impl AutomationDeleted {
 /// Official `AutomationInvocation.status`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum InvocationStatus {
     Queued,
     Completed,
@@ -644,6 +673,7 @@ impl InvocationStatus {
 /// Official `AutomationInvocation.skip_reason`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum SkipReason {
     PendingDelivery,
 }
@@ -658,7 +688,7 @@ impl SkipReason {
 }
 
 /// Official `AutomationInvocation.error`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct InvocationError {
     pub code: String,
     pub message: String,
@@ -677,6 +707,7 @@ impl InvocationError {
 /// Official `AutomationInvocation.source`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum InvocationSource {
     Manual,
     Automation { automation: Box<OfficialAutomation> },
@@ -733,16 +764,20 @@ impl InvocationRow {
 }
 
 /// Official `AutomationInvocation`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialAutomationInvocation {
     pub id: String,
     pub automation_id: String,
     pub object: String,
     pub created_at: i64,
+    #[schema(required = true)]
     pub scheduled_at: Option<i64>,
+    #[schema(required = true)]
     pub session_id: Option<String>,
     pub status: InvocationStatus,
+    #[schema(required = true)]
     pub error: Option<InvocationError>,
+    #[schema(required = true)]
     pub skip_reason: Option<SkipReason>,
     pub source: InvocationSource,
 }

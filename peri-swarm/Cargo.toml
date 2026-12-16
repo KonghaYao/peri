@@ -109,8 +109,11 @@ uuid.workspace = true
 base64 = "=0.22.1"
 ring = "=0.17.14"
 zeroize = "=1.9.0"
+utoipa = "=6.0.0"
+utoipa-axum = "=0.3.0"
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_norway.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 tower.workspace = true

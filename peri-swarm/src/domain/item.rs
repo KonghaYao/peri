@@ -11,6 +11,7 @@ pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Item kinds exposed by the Swarm contract (`design §2.5`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum ItemKind {
     Message,
     Thought,
@@ -43,6 +44,7 @@ impl ItemKind {
 /// Origin of an item. `agentId` is `root` or `child:<sessionId>`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ItemSource {
     pub agent_id: String,
     pub task_id: Option<String>,
@@ -70,6 +72,7 @@ impl ItemSource {
 /// item log; `seq` stays the pagination cursor (`after`/`nextCursor`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ItemView {
     pub id: String,
     pub seq: u64,
@@ -144,6 +147,7 @@ impl ItemView {
 /// clients render `item` and a missing `id` is already the signal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ItemDelta {
     /// Mirrors `item_id` so SDK types that extend `{ id }` can traverse it.
     pub id: String,
@@ -157,6 +161,7 @@ pub struct ItemDelta {
 /// Query window for `GET /items` (`design §2.6` plus the SDK `order` field).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum ItemOrder {
     Asc,
     Desc,

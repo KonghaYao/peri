@@ -12,7 +12,7 @@ pub const MAX_METADATA_KEY_CHARS: usize = 64;
 pub const MAX_METADATA_VALUE_CHARS: usize = 512;
 
 /// Default prompt cache lifetime (`SessionCreateParams.PromptCacheOptions.ttl`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub enum PromptCacheTtl {
     #[serde(rename = "30m")]
     ThirtyMinutes,
@@ -44,7 +44,7 @@ impl PromptCacheTtl {
 /// A session with no configured value stores `NULL`; on the wire `null` clears
 /// it. An input object without `ttl` is the official default `30m`, not
 /// "unset".
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PromptCacheOptions {
     pub ttl: PromptCacheTtl,
 }
@@ -124,6 +124,7 @@ impl Serialize for SessionPage {
 /// `sessions.delete` response (`AgentSessionDeleted`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SessionDeleted {
     pub id: String,
     pub object: String,
@@ -149,6 +150,7 @@ impl SessionDeleted {
 /// one (`design §3`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum SessionState {
     Creating,
     Idle,
@@ -206,6 +208,7 @@ impl SessionState {
 /// projecting it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum SessionStatus {
     Idle,
     InProgress,
@@ -259,6 +262,7 @@ impl SessionStatus {
 /// the sandbox is started lazily by the first real MCP request, not by the gateway.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum EnvironmentKind {
     None,
     #[serde(rename = "openai_hosted")]
@@ -277,6 +281,7 @@ impl EnvironmentKind {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct EnvironmentRef {
     #[serde(rename = "type")]
     pub kind: EnvironmentKind,
@@ -309,13 +314,17 @@ impl EnvironmentRef {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct TurnView {
+    #[schema(required = true)]
     pub request_id: Option<String>,
+    #[schema(required = true)]
     pub started_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum SandboxState {
     Cold,
     Starting,
@@ -342,25 +351,33 @@ impl SandboxState {
 /// 和上次 reserve 的 `runId`，不访问桥。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SandboxView {
     pub logical_env_id: String,
+    #[schema(required = true)]
     pub sandbox_id: Option<String>,
+    #[schema(required = true)]
     pub run_id: Option<String>,
+    #[schema(required = true)]
     pub state: Option<SandboxState>,
+    #[schema(required = true)]
     pub workspace_path: Option<String>,
 }
 
 /// Official spending projection. Without a billing authority, the only
 /// supported configuration is unlimited and recorded spend is unknown.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SpendControl {
+    #[schema(required = true)]
     pub consumed: Option<u64>,
+    #[schema(required = true)]
     pub limit: Option<u64>,
 }
 
 /// Response body for `GET /sessions/{logicalId}` and the `session` SSE event.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SessionView {
     pub id: String,
     pub object: String,
@@ -383,6 +400,7 @@ pub struct SessionView {
     pub last_active_at: i64,
     pub agent: SessionAgentResource,
     pub environment: EnvironmentRef,
+    #[schema(required = true)]
     pub sandbox: Option<SandboxView>,
     /// Official `AgentSession.required_actions`.
     ///
@@ -390,19 +408,24 @@ pub struct SessionView {
     /// same validity judgement feeds `sessions.retrieve`, SSE snapshots and
     /// `sessions.list`.
     #[serde(rename = "required_actions", default)]
+    #[schema(required = true)]
     pub required_actions: Vec<Value>,
     /// 持久挂载的公开 Vault ID；不代表这些 Vault 仍存在。
     #[serde(rename = "vault_ids", default)]
+    #[schema(required = true)]
     pub vault_ids: Vec<String>,
     /// Official `AgentSession.usage`: the session's aggregated turn usage on
     /// `sessions.retrieve`; `null` when no turn observed any usage, and on
     /// `sessions.list` (which does not scan turns).
     #[serde(default)]
+    #[schema(required = true)]
     pub usage: Option<Value>,
     #[serde(rename = "spend_control", default)]
+    #[schema(required = true)]
     pub spend_control: SpendControl,
     /// Official `AgentSession.error`; `null` while the session is not failed.
     #[serde(default)]
+    #[schema(required = true)]
     pub error: Option<String>,
     /// Caller metadata, exactly as persisted. Never synthesized.
     pub metadata: BTreeMap<String, String>,
@@ -413,12 +436,14 @@ pub struct SessionView {
     /// unlike the rest of this Swarm-defined projection; the official SDK reads
     /// only that name, so it overrides `rename_all = "camelCase"`.
     #[serde(rename = "prompt_cache_options")]
+    #[schema(required = true)]
     pub prompt_cache_options: Option<PromptCacheOptions>,
 }
 
 /// Response body for `POST /sessions`: [`SessionView`] plus the `created` flag.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct CreateSessionResponse {
     #[serde(flatten)]
     pub session: SessionView,

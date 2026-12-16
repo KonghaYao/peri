@@ -772,13 +772,16 @@ pub(crate) async fn handle_fork(
     // 普通 fork 复用 source 已持久化的精确 frozen 字节（内存对象只是同一次保存的
     // 解码视图），不按当前日期/目录重冻。frozen 与本次保存同源：字节来自 source
     // 快照，装配消费 `prepared` 的解码视图，不二次构建。
-    let mut prepared = super::super::super::prepared::PreparedSessionInputs::prepare_fork(
-        cfg,
-        cwd,
-        fork_source.frozen.as_str(),
-    )?;
+    let session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
+    let mut prepared =
+        super::super::super::prepared::PreparedSessionInputs::prepare_fork_with_servers(
+            cfg,
+            cwd,
+            fork_source.frozen.as_str(),
+            &session_mcp_servers,
+        )?;
     prepared.workspace_root = Some(workspace.root.clone());
-    prepared.session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
+    prepared.session_mcp_servers = session_mcp_servers;
     let frozen_data = prepared
         .frozen
         .clone()

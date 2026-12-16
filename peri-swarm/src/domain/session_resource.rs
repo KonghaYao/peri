@@ -17,13 +17,14 @@ use crate::domain::session_agent::SessionAgentResource;
 ///
 /// Required collections are present but empty; a field the gateway did not
 /// record is left as the official default instead of being invented.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialSession {
     pub id: String,
     pub object: String,
     pub status: String,
     pub created_at: i64,
     pub last_active_at: i64,
+    #[schema(required = true)]
     pub error: Option<String>,
     pub agent: SessionAgentResource,
     /// Official `AgentSession.environment`: the session's declared/bound
@@ -35,10 +36,13 @@ pub struct OfficialSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_options: Option<PromptCacheOptions>,
     pub required_actions: Vec<Value>,
+    #[schema(required = true)]
     pub usage: Option<Value>,
     #[serde(default)]
+    #[schema(required = true)]
     pub spend_control: SpendControl,
     #[serde(default)]
+    #[schema(required = true)]
     pub vault_ids: Vec<String>,
 }
 

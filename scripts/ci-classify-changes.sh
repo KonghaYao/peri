@@ -54,6 +54,12 @@ docs_only_patterns=(
     '^docs/'
 )
 
+# 生成物虽落在 docs/ 下，却由 peri-swarm 注解生成并由 CI 契约测试逐字节校验；
+# 只改它也必须跑完整 Rust 验证，不能被 docs-only 跳过。
+docs_only_exceptions=(
+    '^docs/reference/peri-swarm\.openapi\.yaml$'
+)
+
 # ─── 解析 base 版本并取一份 `git diff --name-status -M -z` 输出 ──────────────
 docs_only="false"
 reason="$full_reason"
@@ -138,6 +144,14 @@ if [[ -z "$reason" && "$have_diff" == true ]]; then
                 break
             fi
         done
+        if [[ "$matched" == true ]]; then
+            for pattern in "${docs_only_exceptions[@]}"; do
+                if [[ "$token" =~ $pattern ]]; then
+                    matched=false
+                    break
+                fi
+            done
+        fi
         if [[ "$matched" != true ]]; then
             is_docs_only=false
             if [[ -z "$offending" ]]; then

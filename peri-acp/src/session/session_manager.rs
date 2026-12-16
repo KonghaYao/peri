@@ -545,7 +545,7 @@ impl SessionManager {
             .map(|session| Arc::clone(&session.coordinator_mode))
     }
 
-    /// 用会话冻结值初始化模式：`coordinator-v1` 开启且两槽未被显式关闭时默认激活。
+    /// 用本生命周期生效的 beta 值初始化模式：`coordinator-v1` 开启且两槽未被显式关闭时默认激活。
     /// 只在会话发布点调用；模式没有用户命令开关，`active` 与 beta 可用值同源。
     pub(crate) fn set_coordinator_beta_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(session) = self.inner.sessions.get(session_id) {

@@ -34,15 +34,18 @@ impl SubagentsWindow {
 /// `name` and `closed_at` are nullable in the SDK; `instructions` is always
 /// `null` because the gateway does not persist a subagent's opening task as
 /// official content.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OfficialSubagent {
     pub id: String,
     pub object: String,
     pub session_id: String,
     pub parent_agent_id: String,
+    #[schema(required = true)]
     pub name: Option<String>,
+    #[schema(required = true)]
     pub instructions: Option<Vec<serde_json::Value>>,
     pub opened_at: i64,
+    #[schema(required = true)]
     pub closed_at: Option<i64>,
     pub status: String,
 }

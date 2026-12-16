@@ -81,12 +81,12 @@ fn task_snapshot_value_preserves_child_thread_identity() {
 /// 改造：原实现丢弃 `_params`，现记录供 available_commands_update 回调重发
 /// 断言）。
 #[derive(Default)]
-struct MockTransport {
+pub(crate) struct MockTransport {
     notifications: std::sync::Mutex<Vec<(String, Value)>>,
 }
 
 impl MockTransport {
-    fn notifications(&self) -> Vec<(String, Value)> {
+    pub(crate) fn notifications(&self) -> Vec<(String, Value)> {
         self.notifications.lock().unwrap().clone()
     }
 }

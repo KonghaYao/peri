@@ -52,6 +52,7 @@ where
 /// Official `AgentToolResource` discriminator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum SessionAgentToolKind {
     #[default]
     Mcp,
@@ -61,19 +62,22 @@ pub enum SessionAgentToolKind {
 /// authorization and other runtime declarations never leave the store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum SessionAgentToolTransport {
     Http { server_url: String },
 }
 
 /// One public `AgentToolResource` of a session.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SessionAgentToolResource {
     #[serde(rename = "type")]
     pub kind: SessionAgentToolKind,
     pub server_label: String,
+    #[schema(required = true)]
     pub credential_id: Option<String>,
     pub transport: SessionAgentToolTransport,
     pub request_metadata: BTreeMap<String, Value>,
+    #[schema(required = true)]
     pub allowed_tools: Option<Vec<String>>,
     pub required: bool,
     pub connection_origin: McpConnectionOrigin,
@@ -132,9 +136,10 @@ fn historical_allowed_tools(value: Option<&Value>) -> Option<Vec<String>> {
 }
 
 /// Official `SessionAgentResource` carried by `AgentSession.agent`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SessionAgentResource {
     pub id: String,
+    #[schema(required = true)]
     pub name: Option<String>,
     /// Wire `model` is a string (`minLength: 0`); a row without one projects
     /// the empty string instead of inventing a deployment default.
@@ -142,6 +147,7 @@ pub struct SessionAgentResource {
     pub reasoning: AgentReasoning,
     pub text: AgentText,
     pub service_tier: ServiceTier,
+    #[schema(required = true)]
     pub instructions: Option<String>,
     pub tools: Vec<SessionAgentToolResource>,
     pub multi_agent: MultiAgent,

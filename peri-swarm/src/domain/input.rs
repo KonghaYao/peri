@@ -9,6 +9,7 @@ use super::{ErrorCode, ErrorKind, SwarmError};
 /// request parser instead of being silently dropped (`design §2.4`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(utoipa::ToSchema)]
 pub enum ContentBlock {
     Text { text: String },
 }
@@ -29,6 +30,7 @@ impl ContentBlock {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum InputKind {
     User,
     Control,
@@ -64,6 +66,7 @@ impl InputKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum InputMode {
     Turn,
     Steer,
@@ -82,6 +85,7 @@ impl InputMode {
 /// Receipt state persisted in `swarm_inputs.state`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum InputState {
     Accepted,
     HandedOff,
@@ -102,6 +106,7 @@ impl InputState {
 /// Result of one `POST /events` acceptance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum Disposition {
     /// Newly accepted input.
     Inserted,
@@ -184,6 +189,7 @@ impl InputSubmission {
 /// Response body for an accepted `POST /events`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct InputOutcome {
     pub input_id: String,
     pub accepted: bool,

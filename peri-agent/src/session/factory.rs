@@ -267,7 +267,7 @@ pub struct AssemblyContext {
     pub broker: Arc<dyn UserInteractionBroker>,
     /// 权限模式
     pub permission_mode: Arc<SharedPermissionMode>,
-    /// 会话级 Coordinator 模式（内存态；会话发布时按 `coordinator-v1` 冻结值激活，与装配共用同一 `Arc`）
+    /// 会话级 Coordinator 模式（内存态；会话发布时按 `coordinator-v1` 生效值激活，与装配共用同一 `Arc`）
     pub coordinator_mode: Arc<peri_acp_types::coordinator::CoordinatorMode>,
     // ── 模型 ──
     /// 模型名称（GitAttribution 注入用）

@@ -9,18 +9,23 @@ use peri_acp_types::beta_flags::BetaFlags;
 use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
 
 use crate::host::AcpServerConfig;
+use crate::provider::ConfigSource as SettingsConfigSource;
 
 /// 在派生关闭集处应用与冻结期相同的 beta / remote / bare 策略。
 ///
+/// `config_source` 必须是本次**已解析**的会话配置来源；不能用 host startup 的
+/// `host.config_source`，否则跨 cwd 的新会话会 frozen 为 remote、环境仍按 local。
 /// 返回 `workspace_remote`（供 `HostAssemblyInput` 的防御位复用）。
 pub(super) fn apply_kanban_policy(
     disabled_middlewares: &mut HashSet<String>,
     host: &AcpServerConfig,
+    config_source: &SettingsConfigSource,
     session_mcp_servers: &HashMap<String, McpServerConfig>,
     bare: bool,
     beta_flags: &BetaFlags,
 ) -> bool {
-    let workspace_remote = workspace_is_remote(host, session_mcp_servers);
+    let workspace_remote =
+        workspace_is_remote_with_source(host, config_source, session_mcp_servers);
     if bare || workspace_remote {
         disabled_middlewares.insert(crate::session::KANBAN_CAPABILITY.to_string());
     }
@@ -28,12 +33,23 @@ pub(super) fn apply_kanban_policy(
     workspace_remote
 }
 
-/// 会话是否绑定到远端 / Vault 执行环境。
-///
-/// 与 [`frozen_runtime_env`] 共用同一判定：这类环境没有宿主本地 workspace root，
-/// kanban 必须在冻结期关闭，不能把宿主路径当看板根。
+/// 测试便捷入口：以 host startup 配置来源判定。生产路径必须用
+/// [`workspace_is_remote_with_source`] 传入本次已解析来源。
+#[cfg(test)]
 pub(crate) fn workspace_is_remote(
     host: &AcpServerConfig,
+    session_mcp_servers: &HashMap<String, McpServerConfig>,
+) -> bool {
+    workspace_is_remote_with_source(host, host.config_source.as_ref(), session_mcp_servers)
+}
+
+/// 与 `workspace_is_remote` 同规则，但配置面取**本次已解析**的来源。
+///
+/// restore / fork 的 cwd 可能不同于 host startup；此时 `host.config_source` 不是该
+/// 会话的配置权威，必须传入 `PreparedConfiguration::config_source`。
+pub(crate) fn workspace_is_remote_with_source(
+    host: &AcpServerConfig,
+    config_source: &SettingsConfigSource,
     session_mcp_servers: &HashMap<String, McpServerConfig>,
 ) -> bool {
     if host.vault_workspace.is_some() {
@@ -56,7 +72,7 @@ pub(crate) fn workspace_is_remote(
     }
     // 配置来源的 `workspace.url` 在池初始化之前也可见：显式远端 workspace 的
     // 看板不在宿主机上。
-    host.config_source.snapshot().is_some_and(|snapshot| {
+    config_source.snapshot().is_some_and(|snapshot| {
         snapshot
             .mcp()
             .mcp_servers
@@ -77,12 +93,15 @@ pub(crate) fn workspace_is_remote(
 ///   unavailable 并显式标记，**不冒充**；
 /// - builtin `workspace`（同进程实例）或无 `workspace` 面 ⇒ 计算宿主即选定执行
 ///   环境：准入期探测一次，随后随冻结持久化（ARC-FROZEN-001）。
-pub(crate) fn frozen_runtime_env(
+///
+/// 与 `frozen_runtime_env_with_source` 同规则，配置面取本次已解析的来源。
+pub(crate) fn frozen_runtime_env_with_source(
     host: &AcpServerConfig,
+    config_source: &SettingsConfigSource,
     session_mcp_servers: &HashMap<String, McpServerConfig>,
     cwd: &str,
 ) -> Option<crate::prompt::PromptRuntimeEnv> {
-    if workspace_is_remote(host, session_mcp_servers) {
+    if workspace_is_remote_with_source(host, config_source, session_mcp_servers) {
         tracing::warn!(
             cwd = %cwd,
             "显式远端 Workspace：宿主探测值不是该执行环境，冻结运行环境标记为 unavailable"

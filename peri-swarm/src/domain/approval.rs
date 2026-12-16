@@ -32,6 +32,7 @@ pub const APPROVAL_ID_PREFIX: &str = "appr_";
 /// Projection of a settled approval returned to the HTTP layer.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ApprovalReceipt {
     pub request_id: String,
     pub decision: Option<String>,

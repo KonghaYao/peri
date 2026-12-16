@@ -99,6 +99,7 @@ impl TokenSample {
 /// case is spelled `none` (an explicit fact, not a missing value).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(utoipa::ToSchema)]
 pub enum UsageCoverage {
     /// Every observed model call reported token counts.
     Complete,
@@ -120,6 +121,7 @@ pub enum UsageCoverage {
 /// `coverage` is derived and injected by [`TurnUsage::to_json`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(utoipa::ToSchema)]
 pub struct TurnUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
@@ -287,6 +289,7 @@ fn add(target: &mut Option<u64>, value: u64) {
 /// (legacy rows carry no call count); `coverage = "unknown"` marks that case.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(utoipa::ToSchema)]
 pub struct UsageTotals {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
@@ -299,9 +302,11 @@ pub struct UsageTotals {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
     /// Turns that contributed at least one usage fact.
+    #[schema(required = true)]
     pub turns: u64,
     /// Calls that reported tokens (sum of the turns' `calls`). Stays a required
     /// `u64`; `0` reads as "no reported call", contextualized by `coverage`.
+    #[schema(required = true)]
     pub calls: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_used: Option<u64>,
@@ -441,8 +446,11 @@ impl MetricsWindow {
 /// not shown as `0`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(utoipa::ToSchema)]
 pub struct AgentMetricsSession {
+    #[schema(required = true)]
     pub session_id: String,
+    #[schema(required = true)]
     pub agent_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -456,8 +464,10 @@ pub struct AgentMetricsSession {
     pub cache_creation_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+    #[schema(required = true)]
     pub turns: u64,
     /// Calls that reported tokens; `0` is meaningful only with `coverage`.
+    #[schema(required = true)]
     pub calls: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_calls: Option<u64>,
@@ -466,11 +476,12 @@ pub struct AgentMetricsSession {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub turns_without_model_calls: u64,
     /// The session row's `last_activity_at` (RFC3339).
+    #[schema(required = true)]
     pub last_active_at: String,
 }
 
 /// `GET /v1/agents/metrics` response.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentMetrics {
     pub start_time: i64,
     pub end_time: i64,

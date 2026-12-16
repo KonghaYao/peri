@@ -43,27 +43,26 @@ impl HostCapabilities {
         closed
     }
 
-    /// Leave the persisted snapshot and its prompt untouched. Apply the current host's
-    /// restrictions to the in-memory chain used by the root and its subagents.
-    pub(crate) fn restrict_frozen(
+    /// Leave the persisted snapshot and its prompt untouched. Merge the current host's
+    /// restrictions into the in-memory chain used by the root and its subagents, then
+    /// re-judge `coordinator-v1` against the current configuration.
+    ///
+    /// Deployment closures are merged before the beta policy replays and are never
+    /// removed by it, so a live flag flip cannot reopen a capability this deployment
+    /// closed.
+    pub(crate) fn reconcile_frozen(
         self,
         frozen: FrozenSessionData,
         bare: bool,
+        remote: bool,
+        live: &peri_acp_types::beta_flags::BetaFlags,
+        current_explicit_closed: &HashSet<String>,
     ) -> FrozenSessionData {
-        let closed = self.session_closures(bare);
-        if closed.is_subset(&frozen.meta_harness().disabled_middlewares) {
-            return frozen;
+        let mut closed = self.session_closures(bare);
+        if remote {
+            closed.insert(crate::session::KANBAN_CAPABILITY.to_string());
         }
-        let mut context = frozen.v2_frozen().clone();
-        context.meta_harness.disabled_middlewares.extend(closed);
-        crate::session::apply_kanban_flag_policy_to_disabled(
-            &mut context.meta_harness.disabled_middlewares,
-            &context.beta_flags,
-        );
-        FrozenSessionData::from_frozen_parts(
-            context,
-            frozen.claude_local_md().map(std::sync::Arc::from),
-        )
+        crate::session::apply_live_coordinator_flag(frozen, live, &closed, current_explicit_closed)
     }
 }
 
