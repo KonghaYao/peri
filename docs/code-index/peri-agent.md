@@ -28,6 +28,8 @@ F09 事件健康度：共享 `peri-acp-types/src/event_v2/bus.rs` 提供 `BusHea
 
 Agent 委派恒为后台：工具只登记任务并立即返回，不存在等待子任务完成的同步路径。`session/subagent/background.rs` 负责注册与执行；终态按 `BackgroundTaskResult` 发布，投递成功才结算父任务，失败由 owner 保留结果重试。终态、`work_state` 与父 MQ 结果由 `TerminalMqRoute::settle` 一次提交（Done/Idle、Cancelled/Stopped、Error/Idle）；无路由的路径用 `SessionResources::settle_terminal_without_result` 一次写入终态与工作意图，写入点推迟到事件排空之后：排空失败按 Error 收口，且不会先写 Done 再改写既有终态；重复收尾是 no-op。关闭屏障由 `ParkedChildOwner` 与 `drain_child_scope` 承担，不把未结清的执行当作已完成。回归入口 `session::subagent::child_runner::tests`、`session::subagent::terminal_settlement_test` 与 `session::subagent::close_test`。
 
+长运行子任务的时间预算提醒由 `session/subagent/runtime_reminder.rs` 发送：子执行实际开始后 30 分钟/1 小时向直接父会话 Inbox 入队 `Info`（不唤醒 loop），1.5 小时/2 小时入队 `Defer` + `Warning`（唤醒 loop）；子执行结束、取消或 panic 时由 guard 中止定时任务。回归入口 `session::subagent::runtime_reminder_tests`。
+
 Child 当前进程的晚到任务结果由 `session/subagent/child_runner.rs` 保留消费责任，后台与前台委派共享该 runner；bounded idle 退出不直接等价于委派成果完成。Child 准备自然结束但仍持有运行中的 Shell 时，runner 使 RCRA 跳过通用 bounded idle，向当前执行投递一次 Required SystemReminder，提供 Shell 任务 ID 与状态；是否等待或用 Bash 结束进程由模型决定，任务归属不转移。`background.rs` 对事件转发失败继续可靠发布失败终态并结算，不保留已退出 worker 的假 Running。挂起事件在 `RenderEvent` FIFO 中，与恢复后的输出保持顺序；子 Agent forwarder 不将自己的挂起投影到父 Agent。定向入口 `session::subagent::child_runner::tests`、`session::subagent::tests::bound_and_tail_cases` 与 `agent::subagent_event_forwarder`。
 
 后台完成回调 `session/bg_complete.rs` 使用 `TaskTerminalDelivery::accept` 同步确认当前队列接纳，成功后 TaskManager 立即结算，不再启动 detached 投递任务并保留虚假的 Completing。异步 delivery 仍由其 owner await，不能通过同步回调伪造成功；失败保留原结果供重试。回归入口 `session::bg_complete::tests`；宿主晚到激活见 ACP 代码索引。

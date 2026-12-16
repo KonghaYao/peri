@@ -27,12 +27,17 @@ mod directives;
 mod factory;
 mod lifecycle;
 mod resource_owner;
+mod runtime_reminder;
 pub use close::{close_subagent_session_scope, SubagentCloseState};
 pub use resource_owner::{ChildExecutionPermit, ParkedChildOwner};
 mod terminal_settlement;
 mod types;
 mod util;
 mod v2_bridge;
+
+#[cfg(test)]
+#[path = "subagent/runtime_reminder_test.rs"]
+mod runtime_reminder_tests;
 
 pub use crate::agent::async_tasks::handoff::{
     commit_child_handoff, ChildSettlementWindow, HandoffCommitError,

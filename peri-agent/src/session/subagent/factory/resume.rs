@@ -398,6 +398,7 @@ pub(super) async fn resume_subagent_impl(
         parent_tool_call_id,
         cancel_token.clone(),
         v2_ctx,
+        crate::session::subagent::factory::parent_inbox(parent),
         Some(&mut claim),
     )
     .await

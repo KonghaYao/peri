@@ -2,6 +2,13 @@
 
 use super::{Arc, Session, SubagentResumeConfig, SubagentSpawnConfig, SubagentSpawned};
 
+/// 父会话 Inbox 的生产端句柄，供子任务运行时长提醒投递。
+pub(crate) fn parent_inbox(
+    parent: Option<&Arc<Session>>,
+) -> Option<peri_acp_types::session::InboxHandle> {
+    parent.map(|parent| parent.queue().producer().to_handle())
+}
+
 /// 配置回调优先；只有宿主声明过目标的同一回调才能恢复，不能猜测闭包的接收方。
 pub(super) fn completion_target(
     parent: Option<&Arc<Session>>,

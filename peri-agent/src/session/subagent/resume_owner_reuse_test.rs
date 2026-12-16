@@ -645,6 +645,7 @@ async fn test_post_handoff_history_flush_failure() {
         child.config().cancel_token.as_ref().clone(),
         built,
         None,
+        None,
     )
     .await
     .expect("the spawn background subagent fixture result is required for this assertion");

@@ -19,6 +19,8 @@ use subagent_factory::persist_completion_target;
 
 use subagent_factory::completion_delivery;
 
+pub(super) use subagent_factory::parent_inbox;
+
 pub(super) use subagent_factory::validate_thread_id_format;
 
 pub(super) use subagent_factory::execution_root;

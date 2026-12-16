@@ -462,6 +462,7 @@ pub(super) async fn spawn_subagent_impl(
         parent_tool_call_id,
         cancel_token.clone(),
         v2_ctx,
+        crate::session::subagent::factory::parent_inbox(parent),
         None,
     )
     .await

@@ -107,6 +107,7 @@ pub(super) async fn spawn_background_subagent(
     parent_tool_call_id: Option<String>,
     cancel_token: CancellationToken,
     v2_ctx: V2SubagentContext,
+    parent_inbox: Option<peri_acp_types::session::InboxHandle>,
     resume_claim: Option<&mut crate::session::subagent::factory::ResumeClaim>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let resuming = resume_claim.is_some();
@@ -181,6 +182,7 @@ pub(super) async fn spawn_background_subagent(
     // 后台任务 future 持有 `session_resources`；放行前的 Working 写入与失败恢复
     // 需要同一句柄，先克隆一份留在本函数。
     let work_state_resources = session_resources.clone();
+    let reminder_cancel = cancel_token.clone();
     let execution = async move {
         let mut unstarted_registration = unstarted_registration;
         let mut cleanup_guard = cleanup_guard;
@@ -238,6 +240,17 @@ pub(super) async fn spawn_background_subagent(
             }
         }
         let started_at = peri_time::monotonic_now();
+        // 运行时长提醒：30m/1h 只入队 Info（不唤醒 loop）；1.5h/2h 升级为
+        // Defer + Warning 唤醒主 agent，给它一个明确的时间预算信号。
+        let _runtime_reminders = parent_inbox.map(|inbox| {
+            crate::session::subagent::runtime_reminder::spawn_runtime_reminders(
+                inbox,
+                task_id_for_task.clone(),
+                child_thread_id_for_task.clone(),
+                agent_name_for_task.clone(),
+                reminder_cancel,
+            )
+        });
         // context 将被 move 进 run_react_loop，turn_id 提前提取（Start/Stop emit 用）
         let execution_turn = v2_ctx.context.session.turn.clone();
         let event_stream = peri_acp_types::event::ChildEventStream::new(
