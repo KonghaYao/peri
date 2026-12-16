@@ -77,18 +77,22 @@ def sandbox_service(stack, launcher, path, url, token):
 
 
 def probe_nsh(stack):
-    # Give NSH only the gateway address and API key, without Mini's state
-    # directory or Sandbox token. Closing NSH must leave Mini running.
+    # Give the client probe only the gateway address and API key, without
+    # Mini's state directory or Sandbox token. Closing it must leave Mini running.
     env = {key: stack.env[key] for key in ("PATH", "HOME", "TMPDIR", "PERI_SWARM_API_KEY")}
     env["PERI_NSH_MINI_URL"] = f"http://{HOST}:{stack.gateway}"
     subprocess.run(["node", "--input-type=module", "-e", """
-        import { connectMini } from './peri-nsh/bridge/mini.mjs'
-        const client = await connectMini()
-        try {
-            if (client.mode !== 'external') throw new Error('NSH did not attach to external Mini')
-        } finally {
-            await client.close()
+        const base = process.env.PERI_NSH_MINI_URL
+        const health = await fetch(base + '/healthz')
+        if (!health.ok || (await health.json()).status !== 'ok') throw new Error('healthz failed')
+        const sessions = await fetch(base + '/v1/agents/sessions?limit=1', {
+          headers: { Authorization: 'Bearer ' + process.env.PERI_SWARM_API_KEY,
+            'OpenAI-Beta': 'agents=v1', 'x-peri-swarm-expect': '1' },
+        })
+        if (!sessions.ok || sessions.headers.get('x-peri-swarm-contract') !== '1') {
+          throw new Error('external gateway contract failed')
         }
+        await sessions.body?.cancel()
     """], cwd=ROOT, env=env, check=True, timeout=20)
 
 

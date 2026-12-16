@@ -1,6 +1,6 @@
 # 在本机运行 Swarm Mini
 
-Linux 可优先使用[原生发行包](../../deploy/peri-mini-native/README.md)，直接部署 Mini 与 Sandbox 并接入 NSH。构建和验收见[二进制发布说明](mini-native.md)。
+Linux 可优先使用[原生发行包](../../deploy/peri-mini-native/README.md)，直接部署 Mini 与 Sandbox 并接入 [NSH](https://github.com/KonghaYao/peri-nsh)。构建和验收见[二进制发布说明](mini-native.md)。
 
 Mini 给一个可信操作者提供本机 HTTP 和 SSE 接口。它与 Cluster 共享 Agent、会话与历史、消息队列、工具注册表和 HTTP 契约。Mini 在进程内调度，通过 PGX 在本机管理会话库和状态库，不需要 Rivet。要用容器部署，见 [Mini Compose](../../deploy/peri-swarm-mini/README.md)。多副本见 [Cluster](../../deploy/README.md)。
 

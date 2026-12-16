@@ -2,7 +2,7 @@
 
 > 状态：现行设计。分布式部署的容量目标与验收边界见 [Peri Swarm](60-swarm-host.md)。
 
-本机从 TUI、print 或 ACP 客户端发起任务；[NSH](../../peri-nsh/README.md) 和其他 Managed Agents 客户端则先连接 [Swarm 网关](60-swarm-host.md)，由 Mini 本地调度或 Cluster 的 Rivet 适配器把请求路由到会话执行者。网关在进程内使用 ACP Host，不另建 Agent 循环。宿主选择工作目录、配置、资源和模型，为会话准备执行环境。Agent 从该会话的队列接收输入，调用模型和工具，向客户端交付可观察的输出。会话历史跨进程保存，执行中的任务与审批有各自的生命周期。
+本机从 TUI、print 或 ACP 客户端发起任务；[NSH](https://github.com/KonghaYao/peri-nsh/blob/main/README.md) 和其他 Managed Agents 客户端则先连接 [Swarm 网关](60-swarm-host.md)，由 Mini 本地调度或 Cluster 的 Rivet 适配器把请求路由到会话执行者。网关在进程内使用 ACP Host，不另建 Agent 循环。宿主选择工作目录、配置、资源和模型，为会话准备执行环境。Agent 从该会话的队列接收输入，调用模型和工具，向客户端交付可观察的输出。会话历史跨进程保存，执行中的任务与审批有各自的生命周期。
 
 ## 一次输入经过哪些组件
 

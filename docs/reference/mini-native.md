@@ -26,7 +26,7 @@ install -m 755 -t staging target/release/peri-swarm
 mise exec -- python3 scripts/package-mini-native.py --bin-dir staging --version 0.0.0 --platform "linux-$(uname -m)" --output dist
 ```
 
-若已有对应的独立 NSH 客户端归档，可单独生成其部署包。以下示例要求一个顶层目录，内含 start.mjs、tui/peri-nsh 和客户端资源。打包器保留原始字节，校验目录结构，不编译客户端。发布方需核实客户端架构和来源。
+若已有对应的独立 NSH 客户端归档，可单独生成其部署包。NSH 客户端源码与安装说明由独立仓库 [KonghaYao/peri-nsh](https://github.com/KonghaYao/peri-nsh) 维护。以下示例要求一个顶层目录，内含 start.mjs、tui/peri-nsh 和客户端资源。打包器保留原始字节，校验目录结构，不编译客户端。发布方需核实客户端架构和来源。
 
 ```console
 mise exec -- python3 scripts/package-mini-native.py --client-archive /path/to/peri-nsh-0.1.0-linux-x64.tar.gz --version 0.1.0 --platform linux-x86_64 --output dist
