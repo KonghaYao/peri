@@ -1,0 +1,9 @@
+[env]
+PERI_MINI_SANDBOX_URL = '{{env.PERI_MINI_SANDBOX_URL | default(value="http://127.0.0.1:8081")}}'
+PERI_MINI_DATA = '{{env.PERI_MINI_DATA | default(value=env.HOME ~ "/.local/state/peri-mini-native")}}'
+
+[tasks.mini]
+description = "Manage this machine's Mini gateway and PGBoxDB"
+raw = true
+raw_args = true
+run = "exec peri-swarm-mini"

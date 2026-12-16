@@ -1,0 +1,17 @@
+[env]
+PERI_NSH_MINI_URL = '{{env.PERI_NSH_MINI_URL | default(value="http://127.0.0.1:8080")}}'
+PERI_NSH_ENVIRONMENT = '{{env.PERI_NSH_ENVIRONMENT | default(value="openai_hosted")}}'
+
+[tasks.bridge]
+description = "Connect the NSH bridge to the configured external Mini"
+run = 'exec node {{tools["http:peri-nsh"].path | quote}}/start.mjs'
+raw = true
+raw_args = true
+dir = "{{ cwd }}"
+quiet = true
+
+[tasks.tui]
+run = "exec peri-nsh"
+raw = true
+raw_args = true
+quiet = true

@@ -1,0 +1,203 @@
+name: Release Mini native
+
+on:
+    push:
+        tags: ["peri-mini-v*"]
+    workflow_dispatch:
+        inputs:
+            version:
+                description: "Package version X.Y.Z (build and verify only)"
+                type: string
+                required: true
+                default: "0.0.0"
+
+permissions:
+    contents: read
+
+concurrency:
+    group: mini-native-${{ github.ref }}
+    cancel-in-progress: false
+
+defaults:
+    run:
+        shell: bash
+
+jobs:
+    prepare:
+        name: Check packaging and build the pinned Workflow runner
+        if: github.event_name == 'workflow_dispatch' || github.event.created
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        env:
+            MISE_ENABLE_TOOLS: bun,node,python
+        outputs:
+            version: ${{ steps.version.outputs.version }}
+        steps:
+            - name: Validate native package version
+              id: version
+              env:
+                  MANUAL_VERSION: ${{ inputs.version }}
+              run: |
+                  set -euo pipefail
+                  version="${MANUAL_VERSION:-}"
+                  if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+                      [[ "$GITHUB_REF" == refs/tags/peri-mini-v* ]]
+                      version="${GITHUB_REF_NAME#peri-mini-v}"
+                  fi
+                  if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+                      echo "Expected a Mini version of the form X.Y.Z" >&2
+                      exit 1
+                  fi
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup-mise
+
+            - name: Test the supervisor and the native release entry points
+              run: |
+                  set -euo pipefail
+                  python3 scripts/test-mini.py
+                  python3 scripts/test-mini-native.py
+
+            # Bun bundles the JS once. The build script verifies the full
+            # entry digest and package metadata against the Rust constants.
+            - name: Build shared Workflow resources
+              run: mise run sidecar:build -- --out-dir "$RUNNER_TEMP/sidecar"
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: mini-workflow-sidecar
+                  path: ${{ runner.temp }}/sidecar/
+                  if-no-files-found: error
+                  retention-days: 7
+
+    build:
+        name: Build Mini and test mise profiles on ${{ matrix.platform }}
+        needs: prepare
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 120
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - platform: linux-x86_64
+                      runner: ubuntu-24.04
+                    - platform: linux-aarch64
+                      runner: ubuntu-24.04-arm
+        env:
+            PLATFORM: ${{ matrix.platform }}
+            VERSION: ${{ needs.prepare.outputs.version }}
+            MISE_ENABLE_TOOLS: rust,python,cmake,node,ripgrep
+            CARGO_INCREMENTAL: "0"
+            CARGO_TERM_COLOR: always
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup-mise
+
+            - name: Check native host and install build prerequisites
+              run: |
+                  set -euo pipefail
+                  [[ "$(uname -m)" == "${PLATFORM#linux-}" ]]
+                  mise -y --env ci bootstrap packages apply --manager apt
+
+            - name: Build only Mini with the locked Rust patches
+              env:
+                  RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
+              run: |
+                  set -euo pipefail
+                  mise run cargo -- build --locked --release --no-default-features -p peri-swarm --bin peri-swarm
+                  install -Dm755 -t "$RUNNER_TEMP/native-bin" target/release/peri-swarm
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: mini-workflow-sidecar
+                  path: ${{ runner.temp }}/native-bin
+
+            - name: Package Mini with mise profiles and verify the shipped Workflow runner
+              run: |
+                  set -euo pipefail
+                  python3 scripts/package-mini-native.py --bin-dir "$RUNNER_TEMP/native-bin" \
+                      --version "$VERSION" --platform "$PLATFORM" --output dist
+                  mini="peri-swarm-mini-$PLATFORM"
+                  (
+                      cd dist
+                      sha256sum --strict --check "$mini.tar.gz.sha256" "peri-mini-mise-$PLATFORM.zip.sha256"
+                  )
+                  tar -xzf "dist/$mini.tar.gz" -C "$RUNNER_TEMP"
+                  # The packager checks the JS digest and metadata against Rust.
+                  runner=("$RUNNER_TEMP/$mini"/bin/peri-resources/workflow/*/dist/peri-workflow.js)
+                  [[ "${#runner[@]}" == 1 && -s "${runner[0]}" ]]
+                  node "${runner[0]}" --help >/dev/null
+
+            - name: Install the release profiles and exercise Mini with the published Sandbox
+              run: |
+                  set -euo pipefail
+                  # The repository tool filter excludes the profiles' HTTP tools.
+                  unset MISE_ENABLE_TOOLS
+                  profiles="$RUNNER_TEMP/profiles"
+                  unzip -q "dist/peri-mini-mise-$PLATFORM.zip" -d "$profiles"
+                  archive="peri-swarm-mini-$PLATFORM.tar.gz"
+                  cmp "dist/$archive" "$profiles/runtime/$archive"
+                  for profile in runtime sandbox; do
+                      (
+                          cd "$profiles/$profile"
+                          [[ -s mise.toml && -s mise.lock ]]
+                          mise trust
+                          mise -y bootstrap packages apply --manager apt
+                          mise install --locked
+                      )
+                  done
+                  python3 scripts/verification/mini_native.py --profiles "$profiles"
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: mini-native-${{ matrix.platform }}
+                  path: |
+                      dist/peri-swarm-mini-${{ matrix.platform }}.tar.gz
+                      dist/peri-swarm-mini-${{ matrix.platform }}.tar.gz.sha256
+                      dist/peri-mini-mise-${{ matrix.platform }}.zip
+                      dist/peri-mini-mise-${{ matrix.platform }}.zip.sha256
+                  compression-level: 0
+                  if-no-files-found: error
+                  retention-days: 14
+
+    publish:
+        name: Publish verified Mini archives and mise profiles
+        needs: build
+        if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/peri-mini-v')
+        runs-on: ubuntu-24.04
+        timeout-minutes: 10
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: mini-native-linux-*
+                  path: dist
+                  merge-multiple: true
+
+            # Recompute from the four expected filenames. Never publish the
+            # intermediate JS artifact or replace the main Agent release.
+            - name: Verify both platforms and create the dedicated GitHub Release
+              working-directory: dist
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  assets=()
+                  : > checksums.txt
+                  for platform in linux-x86_64 linux-aarch64; do
+                      for archive in "peri-swarm-mini-$platform.tar.gz" "peri-mini-mise-$platform.zip"; do
+                          test -s "$archive"
+                          sha256sum "$archive" | cmp - "$archive.sha256"
+                          cat "$archive.sha256" >> checksums.txt
+                          assets+=("$archive" "$archive.sha256")
+                      done
+                  done
+                  gh release create "$GITHUB_REF_NAME" "${assets[@]}" checksums.txt \
+                      --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+                      --title "Peri Mini ${GITHUB_REF_NAME#peri-mini-v}" \
+                      --notes "Download peri-mini-mise for your Linux platform and verify checksums.txt before extracting. The ZIP includes Mini and locked mise profiles for the runtime and the separately published Sandbox. Built from $GITHUB_SHA."

@@ -24,6 +24,12 @@ bun = "1.4.5" # changing Bun can change the workflow sidecar digest
 "apt:pkg-config" = "latest"
 "apt:xz-utils" = "latest"
 
+[tasks.mini]
+description = "Manage Swarm Mini (install dependencies with mise -E mini install --locked)"
+raw = true
+raw_args = true
+run = "exec python3 scripts/mini.py"
+
 [tasks.cargo]
 description = "Run Cargo with the repository patches"
 file = "scripts/cargo-rmcp-patched.sh"

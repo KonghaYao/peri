@@ -1,12 +1,14 @@
 # Peri 工作台
 
+Linux 推荐先[安装 Mini 和 Sandbox 原生包](../deploy/peri-mini-native/README.md)，再使用[外接 Mini 模式](bridge/README.md#接入独立运行的-mini)连接已部署的服务。
+
 Peri 的 NSH 客户端共用一套桌面与 Web 界面。启动器管理本机 Swarm Mini，Node 服务通过 [OpenAI Managed Agents API](../docs/design/61-swarm-managed-api.md) 创建、恢复和控制会话。模型请求和工具执行归 Mini 管理，客户端无需安装独立的 Peri CLI。
 
 ## 第一次使用
 
 1. 安装 [Native Shell 0.9.0](https://github.com/longbridge/nsh/releases/tag/v0.9.0) 和 Node.js 22 或更新版本。
-2. 需要托管 Mini 时，在可信的单用户设备上按 [Mini 本机运行指南](../docs/reference/swarm-mini.md) 准备 Python 3、模型配置、`peri-swarm`、`peri-sandbox` 及平台依赖。在仓库根目录运行 `python3 scripts/mini.py preflight` 检查环境。首次在线启动可下载并校验 PGX（现名 PGBoxDB）。无需提前启动 Mini。Windows 不支持托管启动；请先准备独立运行的 Mini，按[外接说明](bridge/README.md#接入独立运行的-mini)配置回环地址和密钥，跳过本机托管预检。
-3. 进入 `peri-nsh/`，选择一种启动方式。将示例路径换成已有的本机目录。
+2. 需要托管 Mini 时，在可信的单用户设备上按 [Mini 本机运行指南](../docs/reference/swarm-mini.md) 准备模型配置、`peri-swarm` 和平台依赖。在仓库根目录执行 `mise -E mini install --locked` 安装 PGBoxDB 和 Sandbox，再执行 `mise -E mini run mini preflight`。无需提前启动 Mini。Windows 请按[外接说明](bridge/README.md#接入独立运行的-mini)连接独立运行的 Mini，跳过托管预检。
+3. 进入 `peri-nsh/`，选择一种启动方式。将示例路径换成已有的本机目录。托管模式下给启动命令加上 `mise -E mini exec --`，例如 `mise -E mini exec -- npm run desktop -- --cwd /path/to/project`，让工作台继承已安装的工具路径。
 
 ### 桌面
 

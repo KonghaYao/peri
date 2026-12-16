@@ -1,4 +1,4 @@
-"""Install and operate Mini's private PGBoxDB distribution and durable stores."""
+"""Locate the mise-provided PGBoxDB distribution and operate Mini's private stores."""
 
 import json
 import os
@@ -6,12 +6,12 @@ from pathlib import Path
 import shutil
 import subprocess
 
-DEPLOY = Path(__file__).resolve().parents[1] / "deploy/peri-swarm-mini"
 HOST = "127.0.0.1"
 PORT = 5432
 DATABASES = {"PERI_SWARM_SESSION_STORE": "peri_session", "PERI_SWARM_STATE_STORE": "peri_swarm_state"}
 VERSION = "0.2.0"
-INSTALL = "bash deploy/peri-swarm-mini/install-pgboxdb.sh"
+INSTALL_HINT = ("Run 'mise -E mini install --locked' at the repository root or "
+                "'mise install --locked' in the binary package directory.")
 HOME = "pgboxdb"
 PASSWORD = "pgboxdb-password"
 
@@ -39,31 +39,31 @@ def environment(root, password):
                 PGBOXDB_PORT=str(PORT), PGBOXDB_DURABILITY="full", PGBOXDB_PASSWORD=password)
 
 
-def find_pgboxdb(install=False):
-    local = Path.home() / ".local/share/peri-mini/pgboxdb" / VERSION / "bin/pgboxdb"
-    binary = Path(shutil.which("pgboxdb") or local).resolve()
-    if install and not binary.exists():
-        print(f"Installing PGBoxDB {VERSION} with SHA-256 verification…", flush=True)
-        result = run(["bash", DEPLOY / "install-pgboxdb.sh"], timeout=600, env=clean_environment())
-        if result.returncode:
-            raise MiniError(f"PGBoxDB download or verification failed. Check network access and run: {INSTALL}")
-    # Check the native release layout before execution. In particular, never
-    # run a package-manager shim that could download a runtime in offline mode.
+def find_pgboxdb():
+    path = shutil.which("pgboxdb", path=os.environ.get("PATH", ""))
+    if not path:
+        raise MiniError(f"PGBoxDB {VERSION} missing from PATH. {INSTALL_HINT}")
+    # Reject incomplete releases and package-manager shims before executing them.
+    binary = Path(path).resolve()
     prefix = binary.parent.parent
+    engine = prefix / "bin/postgres"
     share = prefix / "share/pgboxdb"
     if (not binary.is_file() or not os.access(binary, os.X_OK)
-            or not os.access(prefix / "bin/postgres", os.X_OK)
+            or not engine.is_file() or not os.access(engine, os.X_OK)
             or not (share / "dist.json").is_file()
+            or not (share / "base-cluster/PG_VERSION").is_file()
             or not (share / "base-cluster/global/pg_control").is_file()):
-        raise MiniError(f"Expected the complete PGBoxDB {VERSION} distribution at {binary}. "
-                        f"Put its bin directory on PATH or run: {INSTALL}")
-    result = run([binary, "--json", "version"], env=clean_environment())
+        raise MiniError(f"Expected the complete PGBoxDB {VERSION} distribution at {binary}. {INSTALL_HINT}")
     try:
+        manifest = json.loads((share / "dist.json").read_text())
+        if not isinstance(manifest, dict) or manifest.get("pgboxdb_version") != VERSION:
+            raise ValueError
+        result = run([binary, "--json", "version"], env=clean_environment())
         info = json.loads(result.stdout)
         if result.returncode or not isinstance(info, dict) or info.get("pgboxdb_version") != VERSION:
             raise ValueError
-    except ValueError:
-        raise MiniError(f"Cannot run PGBoxDB {VERSION} at {binary}. Check architecture and run: {INSTALL}") from None
+    except (MiniError, OSError, ValueError):
+        raise MiniError(f"Cannot verify PGBoxDB {VERSION} at {binary}. Check the architecture. {INSTALL_HINT}") from None
     return str(binary)
 
 

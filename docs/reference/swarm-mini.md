@@ -1,5 +1,7 @@
 # 在本机运行 Swarm Mini
 
+Linux 可优先使用[原生发行包](../../deploy/peri-mini-native/README.md)，直接部署 Mini 与 Sandbox 并接入 NSH。构建和验收见[二进制发布说明](mini-native.md)。
+
 Mini 给一个可信操作者提供本机 HTTP 和 SSE 接口。它与 Cluster 共享 Agent、会话与历史、消息队列、工具注册表和 HTTP 契约。Mini 在进程内调度，通过 PGX 在本机管理会话库和状态库，不需要 Rivet。要用容器部署，见 [Mini Compose](../../deploy/peri-swarm-mini/README.md)。多副本见 [Cluster](../../deploy/README.md)。
 
 **先确定谁可以使用网关。** Mini 的部署密钥允许调用者在 `type=none` 会话内读写文件、运行本机命令，还可能触发插件、配置钩子和 stdio MCP。不同工作目录共享同一系统账号的权限。请使用专用普通账号，保持回环监听，只加载可信配置。不要把这个入口直接暴露到公网或交给不受信任的租户。
@@ -17,17 +19,18 @@ Mini 选用 `full` 持久化模式，保留正常停机前写入的会话。上�
 
 ## 首次启动
 
-1. 在 Linux x86_64、Linux arm64 或 Apple Silicon macOS 准备 Python 3、mise 和仓库的 Rust 构建环境。将[模板](../../deploy/peri-swarm-mini/config/settings.example.json)中的模型、地址和凭据替换为可用值，保存到运行账号的 `~/.peri/settings.json`。已有配置直接沿用。
-2. 准备匹配平台的 `peri-swarm` 和 `peri-sandbox`。脚本先查 PATH，再查仓库的 `target/release`。Linux 上的沙箱需要可用的 bubblewrap、socat、bash 和 ripgrep，macOS 使用 sandbox-exec。用 `peri-sandbox doctor` 核实本机条件。
-3. 在仓库根目录运行以下命令。已装好二进制时直接执行最后一行。
+1. 从源码启动时，在 Linux x86_64、Linux arm64 或 Apple Silicon macOS 准备 mise 和仓库的构建环境。将[模板](../../deploy/peri-swarm-mini/config/settings.example.json)中的模型、地址和凭据替换为可用值，保存到运行账号的 `~/.peri/settings.json`。已有配置直接沿用。
+2. Linux 上的沙箱需要可用的 bubblewrap、socat、bash 和 ripgrep，macOS 使用 sandbox-exec。安装后可用 `mise -E mini exec -- peri-sandbox doctor` 核实本机条件。
+3. 在仓库根目录运行以下命令。`-E mini` 额外安装 PGBoxDB 和 Sandbox，分平台下载地址和 SHA-256 见 [mise.mini.toml](../../mise.mini.toml) 和 [mise.mini.lock](../../mise.mini.lock)。脚本先在 PATH 查找 `peri-swarm`，再查仓库的 `target/release`。已有匹配的网关时可跳过构建。
 
 ```bash
-bash scripts/cargo-rmcp-patched.sh build --locked --release --no-default-features -p peri-swarm --bin peri-swarm
-bash scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox --bin peri-sandbox
-mise run mini up
+mise -E mini install --locked
+mise -E mini run cargo build --locked --release -p peri-swarm --no-default-features --bin peri-swarm
+mise -E mini run mini preflight
+mise -E mini run mini up
 ```
 
-`up` 在前台保持运行。首次联网启动会按需安装固定版本的 PGBoxDB，下载地址和 SHA-256 校验由[安装脚本](../../deploy/peri-swarm-mini/install-pgboxdb.sh)管理。随后启动数据库、创建两个库、启动 Sandbox、执行网关结构预检并启动网关。两端健康检查及 `check-config --mini --probe` 成功后才报告就绪。新库的表由网关创建，当前 Swarm 状态库版本为 v4。
+`up` 在前台保持运行。默认依次启动数据库、创建两个库、启动 Sandbox、执行网关结构预检并启动网关。两端健康检查及 `check-config --mini --probe` 成功后才报告就绪。新库的表由网关创建，当前 Swarm 状态库版本为 v4。
 
 | 服务 | 本机地址 | 排障位置 |
 | --- | --- | --- |
@@ -35,7 +38,7 @@ mise run mini up
 | Sandbox | `http://127.0.0.1:8081` | `sandbox.log` 和 `/healthz` |
 | Gateway | `http://127.0.0.1:8080` | `gateway.log` 和 `/healthz` |
 
-在另一个终端运行 `mise run mini status` 或 `mise run mini logs`。重复执行 `up` 会检查已有实例的状态。按 Ctrl-C 或运行 `mise run mini down` 依次停止网关、沙箱和本次启动的 PGBoxDB。复用的实例由原启动者管理。可以用 `python3 scripts/mini.py` 替换命令里的 `mise run mini`。
+在另一个终端运行 `mise -E mini run mini status` 或 `mise -E mini run mini logs`。重复执行 `up` 会检查已有实例的状态。按 Ctrl-C 或运行 `mise -E mini run mini down` 依次停止网关、本次启动的沙箱和 PGBoxDB。独立部署的 Sandbox 由原启动者管理。
 
 ## 数据与恢复
 
@@ -44,7 +47,7 @@ mise run mini up
 - `env` 权限为 0600，保存独立生成的 `PERI_SWARM_API_KEY` 与 `PERI_SWARM_BUN_TOKEN`。客户端只使用前者。手工传入网关密钥时，至少使用 16 个可见 ASCII 字节且不能包含空格。可用 `openssl rand -hex 32` 生成。已有短密钥需在升级前轮换，并同步更新客户端。模型供应商密钥不受此长度约束。
 - `machine-id` 是持久 UUID，本机凭据 `pgboxdb-password` 与数据库目录 `pgboxdb/` 都需保密，后者保存两库，`workspace/` 与 `sandboxes/` 保存会话目录与沙箱数据。停止服务后成组备份并妥善保护凭据和 settings。恢复时保留原绝对路径、账号权限和机器标识，启动后用会话 ID 查询历史。进程中断的未完成 turn 依照[会话恢复规则](swarm-agent-integration.md)结算。
 - 同一状态库只允许一个 Mini 进程。切换部署模式前应停止原进程。早期 Mini 的原生 PostgreSQL 数据目录不能直接交给 PGBoxDB。保留原实例与备份，使用新的 `PERI_MINI_DATA` 初始化 Mini。启动器不会自动转换旧数据，迁移历史需单独验证逻辑导入结果。
-- `down` 保留数据。**`mise run mini reset --yes` 会删除整个受管状态目录**，包括数据库、机器标识、凭据和工作区。只在确认备份并完成停机后使用。
+- `down` 保留数据。**`mise -E mini run mini reset --yes` 会删除整个受管状态目录**，包括数据库、机器标识、凭据和工作区。只在确认备份并完成停机后使用。
 
 ## 工作区与能力
 
@@ -60,12 +63,15 @@ mise run mini up
 
 ## 离线预置与常见故障
 
-在可联网的同平台环境执行 `bash deploy/peri-swarm-mini/install-pgboxdb.sh`。把安装目录中的完整发行包复制到目标机器，保留文件权限和相对目录结构，将发行包的 `bin` 加入 PATH。仅复制 CLI 会缺少数据库引擎和初始化模板。离线模式只约束启动依赖，模型和外部工具仍按其配置访问网络。
+断网前在目标机器完成上面的安装和构建。用 `mise -E mini where http:pgboxdb` 查看完整安装目录，保留其中的数据库引擎和初始化模板。仅复制 CLI 无法启动数据库。
+
+Mini 的 `preflight` 和 `up` 都只使用预装依赖，保留 `--offline` 供旧命令使用。让 mise 本身离线运行需另外设置 `MISE_OFFLINE=1`。模型和外部工具仍按其配置访问网络。
 
 ```bash
-pgboxdb --json version
-mise run mini preflight --offline
-mise run mini up --offline
+export MISE_OFFLINE=1
+mise -E mini exec -- pgboxdb --json version
+mise -E mini run mini preflight --offline
+mise -E mini run mini up --offline
 ```
 
 | 症状 | 处理 |

@@ -4,17 +4,17 @@ Web 和原生桌面共用一个只监听 `127.0.0.1` 的 Node.js 22+ 服务。�
 
 ## 从源码启动
 
-使用托管模式时，先按 [Mini 本机运行指南](../../docs/reference/swarm-mini.md) 准备 Python 3、`peri-swarm`、`peri-sandbox` 和本机模型配置。在仓库根目录执行 `mise run mini preflight` 可排查缺失的依赖。首次在线启动允许 Mini 安装 PGBoxDB。离线使用需事先备好完整的 PGBoxDB 分发。
+使用托管模式时，先按 [Mini 本机运行指南](../../docs/reference/swarm-mini.md) 准备 `peri-swarm`、本机模型配置和平台依赖。在仓库根目录执行 `mise -E mini install --locked` 安装 PGBoxDB 和 Sandbox，再执行 `mise -E mini run mini preflight` 检查环境。独立运行的 Mini 可按[外接说明](#接入独立运行的-mini)直接连接。
 
 以下命令在 `peri-nsh/` 执行。网页和桌面任选一种。
 
 ```sh
 nsh package --target web
-node bridge/server.mjs --cwd /absolute/path/to/project
+mise -E mini exec -- node bridge/server.mjs --cwd /absolute/path/to/project
 ```
 
 ```sh
-node scripts/desktop.mjs --cwd /absolute/path/to/project
+mise -E mini exec -- node scripts/desktop.mjs --cwd /absolute/path/to/project
 ```
 
 网页打开终端显示的地址，默认是 `http://127.0.0.1:49168/`。桌面启动器优先使用完整桌面包里的原生程序。源码版在客户端目录运行 PATH 中的 NSH 0.9.0。macOS 打包目录中的 `Peri.command` 会验签并启动服务和应用。
@@ -49,7 +49,7 @@ unset PERI_SWARM_API_KEY PERI_NSH_MINI_URL
 | --- | --- |
 | `--cwd DIR` | 从真实路径派生会话分区，默认取当前目录。 |
 | `--port PORT` | 选择工作台端口，0 表示自动选择。 |
-| `--offline` | 托管启动时要求 Mini 使用已预置的 PGBoxDB，不能与独立模式同时使用。 |
+| `--offline` | 仅供托管模式兼容旧命令。Mini 始终使用预装依赖。要让 mise 离线运行，另设 `MISE_OFFLINE=1`。 |
 | `--dist DIR` | 网页资源目录，默认 `.nsh/out/Peri/`。只指定可信的打包产物。 |
 | `--desktop EXE` | 在 `bridge/server.mjs` 启动时固定桌面程序，网页只能请求打开该程序。 |
 | `--launch` | 搭配 `--desktop` 在服务就绪后启动桌面端，退出时关闭服务。 |
@@ -109,4 +109,4 @@ dot 标识按规范化工作目录保存在 `$XDG_CONFIG_HOME/peri-nsh/workspace
 npm run test:node
 ```
 
-生命周期测试使用隔离的临时目录、真实子进程和模拟网关，不启动个人数据库。托管模式出错时在仓库根目录检查 `mise run mini status` 和 `mise run mini logs`。
+生命周期测试使用隔离的临时目录、真实子进程和模拟网关，不启动个人数据库。托管模式出错时在仓库根目录检查 `mise -E mini run mini status` 和 `mise -E mini run mini logs`。

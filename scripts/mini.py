@@ -30,10 +30,11 @@ GATEWAY, SANDBOX = 8080, 8081
 PG_WAIT, HTTP_WAIT = 60, 60
 DRAIN = {"gateway": 60, "sandbox": 15, "pgboxdb": 15}
 KEY, TOKEN = "PERI_SWARM_API_KEY", "PERI_SWARM_BUN_TOKEN"
+EXTERNAL, BINDING = "PERI_MINI_SANDBOX_URL", "sandbox-url"
 MARKER = ".peri-mini"
 RUNTIME = "supervisor.json"
 LOGS = ("pgboxdb", "sandbox", "gateway")
-PRIVATE = {RUNTIME, "env", "stop", MARKER, pg.PASSWORD,
+PRIVATE = {RUNTIME, "env", "stop", MARKER, BINDING, pg.PASSWORD,
            *(name + ".log" for name in LOGS)}
 MANAGED = PRIVATE | {"machine-id", pg.HOME, "workspace", "sandboxes"}
 HINTS = {
@@ -200,6 +201,67 @@ def healthy(port):
         conn.close()
 
 
+def external_sandbox(root):
+    """A persisted session store must never silently use a different Sandbox."""
+    requested = os.environ.get(EXTERNAL)
+    path = root / BINDING
+    managed = (root / "sandboxes").exists()
+    if path.exists():
+        try:
+            saved, = path.read_text().splitlines()
+        except ValueError:
+            raise MiniError(f"Restore the original {path}") from None
+        if managed or (requested is not None and requested != saved):
+            raise MiniError(f"{EXTERNAL} conflicts with {path}. Use a separate PERI_MINI_DATA")
+        requested = saved
+    elif requested is not None and managed:
+        raise MiniError(f"Managed Sandbox data found. Use a separate PERI_MINI_DATA for {EXTERNAL}")
+    elif not managed and any((root / name).exists() for name in ("machine-id", "workspace", pg.HOME, pg.PASSWORD)):
+        # Managed Mini has always created sandboxes/ before either database.
+        raise MiniError(f"Missing Sandbox binding. Restore {path} or choose a new PERI_MINI_DATA")
+    if requested is None:
+        return None
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", requested)
+    if not match or int(match[1]) > 65535 or int(match[1]) in (GATEWAY, pg.PORT):
+        raise MiniError(f"{EXTERNAL} must be http://127.0.0.1:<port> on a dedicated port")
+    return requested
+
+
+def check_external(base, auth):
+    if TOKEN not in auth:
+        raise MiniError(f"Set {TOKEN} to the external Sandbox bearer before first use")
+    port = int(base.rsplit(":", 1)[1])
+
+    def probe(route, status, code=None, *, authenticated=False):
+        conn = HTTPConnection(pg.HOST, port, timeout=2)
+        try:
+            headers = {"Authorization": "Bearer " + auth[TOKEN]} if authenticated else {}
+            conn.request("GET", route, headers=headers)
+            response = conn.getresponse()
+            expected = "application/problem+json" if code else "application/json"
+            if response.status != status or response.headers.get_content_type() != expected:
+                raise ValueError
+            body = response.read(4097)
+            if len(body) > 4096:
+                raise ValueError
+            data = json.loads(body)
+            if not isinstance(data, dict) or data.get("status") != (status if code else "ok"):
+                raise ValueError
+            if code and data.get("type") != "urn:peri:sandbox:problem:" + code:
+                raise ValueError
+        except (HTTPException, OSError, ValueError, RecursionError):
+            raise MiniError(f"External Sandbox probe failed. Check {EXTERNAL}, Sandbox v1 and {TOKEN}") from None
+        finally:
+            conn.close()
+
+    # /healthz is public. Verify the protected route rejects anonymous access
+    # before sending the bearer, then check the v1 Problem for an unused ID.
+    probe("/healthz", 200)
+    path = "/v1/sandboxes/sbx_" + secrets.token_hex(16)
+    probe(path, 401, "unauthorized")
+    probe(path, 404, "sandbox-not-found", authenticated=True)
+
+
 def read_settings(path):
     try:
         text = path.read_text() if path.is_file() else ""
@@ -211,20 +273,26 @@ def read_settings(path):
         raise MiniError(f"Provide completed settings in {path}. See deploy/peri-swarm-mini/config/settings.example.json") from None
 
 
-def preflight(root, offline, install):
+def preflight(root):
     settings = Path.home() / ".peri/settings.json"
     read_settings(settings)
-    credentials(root, False)
+    auth = credentials(root, False)
     identity(root, False)
     password = database_password(root)
     pg.check_home(root, password)
-    swarm, sandbox = binary("peri-swarm"), binary("peri-sandbox")
-    check_port(SANDBOX)
+    swarm = binary("peri-swarm")
+    external = external_sandbox(root)
+    if external:
+        check_external(external, auth)
+        sandbox = None
+    else:
+        sandbox = binary("peri-sandbox")
+        check_port(SANDBOX)
     check_port(GATEWAY)
-    database = pg.find_pgboxdb(install and not offline)
+    database = pg.find_pgboxdb()
     if not password or not pg.running(database, pg.environment(root, password)):
         check_port(pg.PORT)
-    return settings, swarm, sandbox, database
+    return settings, swarm, sandbox, database, external
 
 
 def runtime(root):
@@ -268,7 +336,8 @@ def ensure_stopped(root):
 def status(root, active):
     state = runtime(root)
     info = state.get("children", {})
-    ready = active and state.get("phase") == "ready"
+    external = external_sandbox(root)
+    ready = active and state.get("phase") == "ready" and state.get("externalSandbox") == external
     try:
         password = database_password(root)
         pg.check_home(root, password)
@@ -278,6 +347,14 @@ def status(root, active):
         running = False
     emit(f"pgboxdb: {'running' if running else 'unavailable'} on {pg.HOST}:{pg.PORT}")
     for name, port in (("sandbox", SANDBOX), ("gateway", GATEWAY)):
+        if name == "sandbox" and external:
+            try:
+                if ready:
+                    check_external(external, credentials(root, False))
+            except MiniError:
+                ready = False
+            emit(f"sandbox (external): {'healthy' if ready else 'unavailable'} at {external}")
+            continue
         child = info.get(name, {})
         ok = active and alive(child.get("pid")) and healthy(port)
         emit(f"{name}: {'healthy' if ok else 'unavailable'} at http://{pg.HOST}:{port}")
@@ -322,6 +399,8 @@ def reset(root):
             raise MiniError(f"Refusing to reset a directory not created by Mini: {root}")
         if any(item.name not in MANAGED or item.is_mount() for item in root.iterdir()):
             raise MiniError(f"Unrecognized files or mounted directories in {root}. Move them before resetting Mini")
+        if (root / BINDING).exists() and (root / "sandboxes").exists():
+            raise MiniError("Refusing to reset a directory with both external and managed Sandbox data")
         home = root / pg.HOME
         if (home / "data/postmaster.pid").exists():
             raise MiniError("A PGBoxDB PID file remains. Verify the database is stopped before resetting")
@@ -362,9 +441,8 @@ def append_log(path, source, sensitive):
 
 
 class Supervisor:
-    def __init__(self, root, offline):
+    def __init__(self, root):
         self.root = root
-        self.offline = offline
         self.state = {"run": str(uuid4()), "pid": os.getpid(), "children": {}, "phase": "starting"}
         self.children = {}
         self.readers = {}
@@ -445,9 +523,14 @@ class Supervisor:
 
     def start(self):
         root = self.root
-        settings, swarm, sandbox, database = preflight(root, self.offline, True)
-        for directory in ("workspace", "sandboxes"):
-            (root / directory).mkdir(exist_ok=True)
+        settings, swarm, sandbox, database, external = preflight(root)
+        if external:
+            if not (root / BINDING).exists():
+                atomic(root / BINDING, external + "\n")
+            self.state["externalSandbox"] = external
+        else:
+            (root / "sandboxes").mkdir(exist_ok=True)
+        (root / "workspace").mkdir(exist_ok=True)
         auth = credentials(root, True)
         machine = identity(root, True)
         self.sensitive.extend(auth.values())
@@ -467,16 +550,17 @@ class Supervisor:
         pg.check_home(root, password)
         stores = pg.provision(database, env)
         self.check()
-        base = f"http://{pg.HOST}:{SANDBOX}"
-        sandbox_env = {k: v for k, v in os.environ.items()
-                       if not k.startswith(("PERI_SWARM_", "PERI_WEB_", "PERI_ARTIFACTS_", "PGBOXDB_"))}
-        sandbox_env.update(PERI_SWARM_BUN_BIND=f"{pg.HOST}:{SANDBOX}", PERI_SANDBOX_PUBLIC_BASE_URL=base,
-                           PERI_SWARM_SANDBOXES_ROOT=str(root / "sandboxes"), PERI_SWARM_BUN_TOKEN=auth[TOKEN],
-                           PERI_SWARM_IDLE_MS=os.getenv("PERI_SWARM_IDLE_MS", "1800000"))
-        self.spawn("sandbox", [sandbox, "serve"], sandbox_env)
-        self.wait("sandbox", HTTP_WAIT, lambda: healthy(SANDBOX))
+        base = external or f"http://{pg.HOST}:{SANDBOX}"
+        if not external:
+            sandbox_env = {k: v for k, v in os.environ.items()
+                           if not k.startswith(("PERI_SWARM_", "PERI_WEB_", "PERI_ARTIFACTS_", "PGBOXDB_"))}
+            sandbox_env.update(PERI_SWARM_BUN_BIND=f"{pg.HOST}:{SANDBOX}", PERI_SANDBOX_PUBLIC_BASE_URL=base,
+                               PERI_SWARM_SANDBOXES_ROOT=str(root / "sandboxes"), PERI_SWARM_BUN_TOKEN=auth[TOKEN],
+                               PERI_SWARM_IDLE_MS=os.getenv("PERI_SWARM_IDLE_MS", "1800000"))
+            self.spawn("sandbox", [sandbox, "serve"], sandbox_env)
+            self.wait("sandbox", HTTP_WAIT, lambda: healthy(SANDBOX))
         gateway = {k: v for k, v in os.environ.items() if not k.startswith("PGBOXDB_") and k not in (
-            "PERI_SWARM_SANDBOX_BEARER_ENV", "PERI_SWARM_BIND_ALLOW_NON_LOOPBACK",
+            EXTERNAL, "PERI_SWARM_SANDBOX_BEARER_ENV", "PERI_SWARM_BIND_ALLOW_NON_LOOPBACK",
             "PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK", "PERI_SWARM_SETTINGS_JSON")}
         gateway.update(auth)
         gateway.update(stores)
@@ -487,6 +571,8 @@ class Supervisor:
         self.spawn("gateway", [swarm, "--mini"], gateway)
         self.wait("gateway", HTTP_WAIT, lambda: healthy(GATEWAY))
         self.check_config(swarm, gateway, probe=True)
+        if external:
+            check_external(external, auth)
         self.check()
         self.state["phase"] = "ready"
         self.publish()
@@ -533,7 +619,8 @@ def main():
     for action in ("up", "preflight", "status", "down", "logs", "reset"):
         sub = actions.add_parser(action, allow_abbrev=False)
         if action in ("up", "preflight"):
-            sub.add_argument("--offline", action="store_true", help="require a preinstalled PGBoxDB distribution")
+            sub.add_argument("--offline", action="store_true",
+                             help="Compatibility flag only. Mini never downloads PGBoxDB at runtime")
         if action == "reset":
             sub.add_argument("--yes", action="store_true", required=True, help="delete the entire Mini state directory")
     args = parser.parse_args()
@@ -543,7 +630,7 @@ def main():
             if name in os.environ:
                 raise MiniError(f"Unset {name}. Mini provisions its own PGBoxDB databases")
     if args.action == "preflight":
-        preflight(root, args.offline, False)
+        preflight(root)
         emit("Mini preflight passed")
         return 0
     if args.action == "up":
@@ -557,7 +644,7 @@ def main():
             ensure_stopped(root)
             if not any(root.iterdir()):
                 atomic(root / MARKER, str(root) + "\n")
-            Supervisor(root, args.offline).run()
+            Supervisor(root).run()
     elif not root.exists():
         emit("No Mini data directory")
         return 1 if args.action == "status" else 0

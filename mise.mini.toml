@@ -1,0 +1,35 @@
+# Opt in with mise -E mini. Keep the complete PGBoxDB distribution,
+# including the postgres engine, base cluster and license notices.
+min_version = "2026.12.1"
+
+[tools."http:pgboxdb"]
+version = "0.2.0"
+strip_components = 1
+bin_path = "bin"
+
+[tools."http:pgboxdb".platforms.linux-x64]
+url = "https://github.com/pgrundev/pgboxdb/releases/download/v0.2.0/pgboxdb-0.2.0-linux-amd64.tar.gz"
+checksum = "sha256:72fcf76dde297084f146f9fa3475c49de3e77dd1213fcbb6a02d45f0f656cdba"
+
+[tools."http:pgboxdb".platforms.linux-arm64]
+url = "https://github.com/pgrundev/pgboxdb/releases/download/v0.2.0/pgboxdb-0.2.0-linux-arm64.tar.gz"
+checksum = "sha256:74bcdcd73115c7ae180c8356e37b1152efee0194301df7cc21685a6cc5611884"
+
+[tools."http:pgboxdb".platforms.macos-arm64]
+url = "https://github.com/pgrundev/pgboxdb/releases/download/v0.2.0/pgboxdb-0.2.0-darwin-arm64.tar.gz"
+checksum = "sha256:d8f5c1b180d0e5202a4d9fafadd04920f80d0bc5efeb303aa0dbef1f6059790b"
+
+[tools."http:peri-sandbox"]
+version = "0.2.1"
+
+[tools."http:peri-sandbox".platforms.linux-x64]
+url = "https://github.com/KonghaYao/peri/releases/download/peri-sandbox-v0.2.1/peri-sandbox-linux-x86_64.tar.gz"
+checksum = "sha256:2ba699373b4178f5e9a1bbd8dc0b86f7b8a8c6a1d00e95fb57e70dc2acd843cf"
+
+[tools."http:peri-sandbox".platforms.linux-arm64]
+url = "https://github.com/KonghaYao/peri/releases/download/peri-sandbox-v0.2.1/peri-sandbox-linux-aarch64.tar.gz"
+checksum = "sha256:cd5a729e0cb2e9904b2eb83309e67f8d20932b2262c537c723fbd5fff6e967af"
+
+[tools."http:peri-sandbox".platforms.macos-arm64]
+url = "https://github.com/KonghaYao/peri/releases/download/peri-sandbox-v0.2.1/peri-sandbox-macos-aarch64.tar.gz"
+checksum = "sha256:317cc3005496a93c38e458d034d487904720a96c48fac8417a6711e34c089ce1"

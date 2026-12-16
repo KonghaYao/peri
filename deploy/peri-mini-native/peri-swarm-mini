@@ -1,0 +1,37 @@
+#!/usr/bin/env -S python3 -IB
+"""Use the packaged Mini supervisor and a separately operated Sandbox."""
+
+import os
+from pathlib import Path
+import sys
+
+
+def main():
+    base = Path(__file__).resolve().parents[1]
+    if sys.argv[1:] == ["--version"]:
+        print("peri-swarm-mini", (base / "VERSION").read_text().strip())
+        return 0
+
+    if len(sys.argv) == 1 or sys.argv[1] in ("--help", "-h"):
+        print("peri-swarm-mini {up|preflight|status|down|logs|--version}")
+        print("For up/preflight, set PERI_MINI_SANDBOX_URL and supply PERI_SWARM_BUN_TOKEN on first use.")
+        print("Install the pinned tools with mise install --locked before starting.")
+        return 0
+    if sys.argv[1] in ("up", "preflight") and not os.getenv("PERI_MINI_SANDBOX_URL", "").strip():
+        sys.exit("Set PERI_MINI_SANDBOX_URL to the independent Sandbox, e.g. http://127.0.0.1:8081")
+    # Do not resolve an unrelated gateway on PATH if the installation is incomplete.
+    binary = base / "bin/peri-swarm"
+    if not binary.is_file() or binary.is_symlink() or not os.access(binary, os.X_OK):
+        sys.exit("Missing packaged bin/peri-swarm. Reinstall the complete Mini archive")
+    os.environ["PATH"] = str(binary.parent) + os.pathsep + os.environ.get("PATH", os.defpath)
+    sys.path.insert(0, str(base / "scripts"))
+    import mini
+
+    try:
+        return mini.main()
+    except (mini.MiniError, OSError) as error:
+        sys.exit(f"peri-swarm-mini: {error}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

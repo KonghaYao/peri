@@ -248,7 +248,11 @@ jobs:
               shell: bash
               run: |
                   python3 scripts/test-mini.py
-                  pgboxdb=$(bash deploy/peri-swarm-mini/install-pgboxdb.sh)
+                  mise -E mini lock --check --platform linux-x64,linux-arm64,macos-arm64 http:pgboxdb http:peri-sandbox
+                  # Exercise the Sandbox built from this checkout.
+                  export MISE_ENABLE_TOOLS="$MISE_ENABLE_TOOLS,http:pgboxdb"
+                  mise -E mini install --locked http:pgboxdb
+                  pgboxdb=$(mise -E mini which pgboxdb)
                   if [[ ! -x target/debug/peri-swarm || ! -x target/debug/peri-sandbox ]]; then
                     cargo build --locked -p peri-swarm --bin peri-swarm -p peri-sandbox --bin peri-sandbox
                   fi

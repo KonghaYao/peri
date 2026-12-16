@@ -10,7 +10,7 @@
 [Swarm 托管宿主](../design/60-swarm-host.md)、[Mini 与 Cluster 的调度边界](../design/65-swarm-session-scheduling.md)、[托管会话与事件](../design/61-swarm-managed-api.md)、
 [环境与 MCP](../design/63-swarm-environments.md)、[注册表与自动化](../design/62-swarm-registry.md)。
 
-[本机启动与恢复](../reference/swarm-mini.md)由 `mise-tasks/mini`、`scripts/mini.py`、`scripts/mini_pg.py` 管理。真实服务验证见 `scripts/verification/swarm_mini.py`。
+[本机启动与恢复](../reference/swarm-mini.md)由 `mise.toml` 中的 `mini` 任务、`mise.mini.toml`、`scripts/mini.py`、`scripts/mini_pg.py` 管理。真实服务验证见 `scripts/verification/swarm_mini.py`。
 
 ## 导出入口与实现定位
 
