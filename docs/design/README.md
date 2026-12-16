@@ -15,7 +15,7 @@
 | [50 TUI 事件与视图](50-tui-data-flow.md) | 用户发出操作后，哪层更新界面，哪层持有事实？ | [对话工作台](51-tui-chat-workbench.md) · [流式 Markdown](53-tui-streaming-markdown.md) |
 | [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [65 Mini 与 Cluster 会话调度](65-swarm-session-scheduling.md) · [托管 API](61-swarm-managed-api.md) · [环境](63-swarm-environments.md) · [Vault 运行时](68-sandbox-vault-runtime.md) · [注册表与自动化](62-swarm-registry.md) |
 
-**跨层入口**　NSH 通过 [本机启动器](../../peri-nsh/bridge/README.md) 复用 Mini 的 [Managed Agents HTTP](61-swarm-managed-api.md)，不直接操作 TUI 或替代 ACP 宿主。Coordinator 的 [工作区看板](35-coordinator-kanban.md)、[会话任务](16-session-async-tasks.md) 与 [Workflow](30-workflow.md) 分别保存验收、运行和编排信息。
+**跨层入口**　NSH 通过[本机启动器](https://github.com/KonghaYao/peri-nsh/blob/main/bridge/README.md) 复用 Mini 的 [Managed Agents HTTP](61-swarm-managed-api.md)，不直接操作 TUI 或替代 ACP 宿主。Coordinator 的 [工作区看板](35-coordinator-kanban.md)、[会话任务](16-session-async-tasks.md) 与 [Workflow](30-workflow.md) 分别保存验收、运行和编排信息。
 
 **专门集成**　[70 长期记忆接入](70-memory-plugin.md) · [71 遥测导出](71-telemetry-export.md)。
 

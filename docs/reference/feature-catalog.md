@@ -152,9 +152,6 @@
 | F-MODEL-006 | L2 | 模型重试；保留错误分类与预算 | [契约](../design/06-model-adapters.md) |
 | F-MODEL-007 | L3 | 推理预算；thinking 与 effort 按 provider 投影 | [契约](../design/06-model-adapters.md) |
 | F-MODEL-008 | L3 | Token 用量；模型计量与本地估计明确区分 | [契约](../design/06-model-adapters.md) |
-| F-NSH-001 | L2 | 本机客户端管理 Mini 的启动、身份验证和关停，复用外部实例时保留其生命周期 | [契约](../../peri-nsh/bridge/README.md) |
-| F-NSH-002 | L2 | 图形工作台通过 Managed Agents 发送、续读、回答和停止会话 | [契约](../../peri-nsh/README.md) |
-| F-NSH-003 | L4 | 项目和会话跨项目拖放、键盘整理与宽度持久化 | [契约](../standards/nsh.md) |
 | F-TUI-001 | L2 | 输入提交；绑定提交时的会话身份 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-002 | L2 | 流式消息；ACP 事件投影为稳定展示状态 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-003 | L2 | 工具活动；调用身份连接开始、输出和终态 | [契约](../design/50-tui-data-flow.md) |

@@ -164,7 +164,7 @@ peri update                     # Update a script-managed installation
 Choose the entry point that fits your work:
 
 - **Coordinate local tasks in the TUI.** Enable `coordinator-v1` (off by default) under `/config` and start a **new local session** with Kanban available. Look for the Coordinator indicator. Use `/kanban` to inspect the shared workspace board (tasks and acceptance items), `/tasks` for background work, and `/workflows` for workflow runs. The board is read-only in the TUI: a dispatch receipt is not a verification result. [Coordinator scope and limitations](docs/design/35-coordinator-kanban.md)
-- **Use a local gateway or desktop/web UI.** Follow the [Swarm Mini guide](docs/reference/swarm-mini.md) or [NSH setup](peri-nsh/README.md). NSH uses Mini, not the CLI's stdio server.
+- **Use a local gateway or desktop/web UI.** Follow the [Swarm Mini guide](docs/reference/swarm-mini.md) or [NSH setup](https://github.com/KonghaYao/peri-nsh/blob/main/README.md). NSH uses Mini, not the CLI's stdio server.
 - **Rehearse a Cluster deployment.** The [single-host Compose stack](deploy/README.md) runs Swarm replicas behind nginx with PostgreSQL, OpenObserve, a sandbox service, and an LLM gateway.
 
 Without an explicit permission mode, the default is Bypass. Headless `-p` does not show approval prompts. Permission modes are not OS sandboxing; use an isolated workspace when running untrusted projects.

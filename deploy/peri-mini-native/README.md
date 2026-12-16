@@ -47,7 +47,7 @@ mise run mini up
 
 ## 连接独立 NSH
 
-若 NSH 在第三台主机，在客户端保持到 Mini 的隧道，例如 `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 user@mini-host`。在单独的 client 目录使用匹配该客户端归档的 mise 配置。PERI_NSH_MINI_URL 默认为 http://127.0.0.1:8080，PERI_NSH_ENVIRONMENT 默认为 openai_hosted。
+若 NSH 在第三台主机，在客户端保持到 Mini 的隧道，例如 `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 user@mini-host`。客户端源码、独立安装与 [环境变量说明](https://github.com/KonghaYao/peri-nsh/blob/main/docs/environment-variables.md) 见 [KonghaYao/peri-nsh](https://github.com/KonghaYao/peri-nsh)。在单独的 client 目录使用匹配该客户端归档的 mise 配置。PERI_NSH_MINI_URL 默认为 http://127.0.0.1:8080，PERI_NSH_ENVIRONMENT 默认为 openai_hosted。
 
 ```console
 mise trust

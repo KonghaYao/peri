@@ -479,7 +479,7 @@ worldDrift 压到 0。通用 re-anchor 脚本已被 ref + source-anchored 取代
 ### 8.3 Submodule 与独立项目
 
 - `.gitmodules` 当前只声明 `peri-cool/`；它不是根 Cargo workspace crate。先初始化 submodule，再进入其目录读取 manifest/README 并运行本地命令。E2E 套件已迁至 `KonghaYao/peri-e2e`，不再以 submodule 形式存在。
-- `peri-nsh/` 是独立 NSH 客户端。进入该目录执行 `npm run check`、`npm test`、`npm run build`。改变交互或 Mini 接入时，按[工作台说明](../../peri-nsh/README.md)准备环境并执行 `npm run dogfood`，保留截图和实际覆盖范围。
+- `peri-nsh` 已迁至独立仓库 [KonghaYao/peri-nsh](https://github.com/KonghaYao/peri-nsh)。客户端检查与验收在该仓库按[工作台说明](https://github.com/KonghaYao/peri-nsh/blob/main/README.md)执行 `mise run check`、`mise run test`、`mise run build` 与 `mise run verify`；改变交互或 Mini 接入时执行 `mise -E mini exec -- npm run dogfood`，保留截图和实际覆盖范围。
 - `side-projects/` 下项目有各自的 `Cargo.toml` 或 `package.json`，不由 `cargo test --workspace` 覆盖。只在任务涉及对应项目时进入目录，按其 manifest scripts 或 README 执行。
 - 仓库顶层出现目录不等于属于根 workspace。`peri-theme/` 虽未写入根 `Cargo.toml` 的显式 members 列表，但当前 `cargo metadata` 将其识别为 workspace package，因此使用 `cargo test -p peri-theme`；分类以命令输出为准。
 - `acp-hub/` 与 `agm/` 当前工作树中不存在 manifest；不得保留或执行旧测试矩阵命令，也不得从历史 issue 猜测迁移位置。仅在当前代码重新出现 manifest 后，按其实际归属补回命令。

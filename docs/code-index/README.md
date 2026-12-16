@@ -40,7 +40,7 @@
 
 ## 根工作区之外与配套入口
 
-- [NSH](../../peri-nsh/README.md) · [本机桥接](../../peri-nsh/bridge/README.md)：客户端与网关生命周期分开核对。
+- [NSH](https://github.com/KonghaYao/peri-nsh/blob/main/README.md) · [本机桥接](https://github.com/KonghaYao/peri-nsh/blob/main/bridge/README.md)：独立仓库维护客户端与网关生命周期核对。
 - [TypeScript SDK](peri-ts-sdk.md) · [OpenUI](peri-openui.md) · [Workflow runner](../../npm-packages/@peri-workflow/README.md) · [长期记忆插件](../../npm-packages/memory-plugin/README.md)：各包按本身的依赖、脚本与分发版本验证。
 - [部署](../../deploy/README.md) · [Mini](../../deploy/peri-swarm-mini/README.md) · [多节点 Sandbox](../../deploy/peri-sandbox-herdr/README.md) · [示例](../../examples/README.md)。
 - [离线分析器](peri-analysis.md)和[聊天实验](../../side-projects/mcp-apps/chat/README.md)不属于根 Cargo 构建；用户站 `peri-cool` 是[独立子模块](../../.gitmodules)。
