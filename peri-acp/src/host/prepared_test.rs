@@ -8,15 +8,23 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use peri_acp_types::beta_flags::COORDINATOR_V1;
+use peri_acp_types::plugin::McpServerConfig;
 use peri_middlewares::permission::shared_mode::{PermissionMode, SharedPermissionMode};
+use serde_json::json;
 use serial_test::serial;
 use tempfile::TempDir;
 
-use super::assemble::WorkspaceAssembly;
+use super::assemble::{HostCapabilities, WorkspaceAssembly};
 use super::prepared::PreparedSessionInputs;
 use super::AcpServerConfig;
+use crate::host::connection::ConnectionFacts;
+use crate::host::requests::session_lifecycle::handle_load_shared;
+use crate::host::requests::tests::MockTransport;
+use crate::host::SharedSessions;
 use crate::provider::{LlmProvider, ProviderConfig, ProviderModels};
 use crate::session::frozen_snapshot;
+use crate::transport::AcpTransport;
 
 /// 外部输入（cwd/CLAUDE.md 内容）的三个取样：创建期读到的那份，与它前后各一次改写。
 ///
@@ -975,6 +983,917 @@ async fn restore_and_fork_take_the_plugin_decision_from_the_frozen_snapshot() {
         .meta_harness()
         .disabled_middlewares
         .contains("PluginMiddleware"));
+}
+
+/// 替换 host 的当前配置视图：restore/fork 的 coordinator 取自这份 live 投影。
+/// `peri_config` 与 `config_source` 必须同源：同一 cwd 的准备路径复用具名视图，
+/// beta 从 source 读、MetaHarness 从 `peri_config` 读。
+fn set_inline_config(host: &mut AcpServerConfig, tmp: &TempDir, config: &str) {
+    let source = crate::provider::ConfigSource::load_standalone_inline_at(
+        &tmp.path().join("empty-cwd"),
+        tmp.path().join("inline_config.json"),
+        format!(r#"{{"config":{{{config}}}}}"#),
+    )
+    .unwrap();
+    *host.peri_config.write() = source.loaded_merged();
+    host.config_source = Arc::new(source);
+}
+
+fn set_inline_betas(host: &mut AcpServerConfig, tmp: &TempDir, betas: &str) {
+    set_inline_config(host, tmp, &format!(r#""betas":{{{betas}}}"#));
+}
+
+fn set_inline_betas_and_meta_harness(
+    host: &mut AcpServerConfig,
+    tmp: &TempDir,
+    betas: &str,
+    meta_harness: &str,
+) {
+    set_inline_config(
+        host,
+        tmp,
+        &format!(r#""betas":{{{betas}}},"meta_harness":{{{meta_harness}}}"#),
+    );
+}
+
+/// 非 bare 的部署装配：只关闭指定的 builtin 能力。关闭插件面避免准备期读取
+/// 真实 HOME 的插件目录；`plugins` 不是 builtin 能力，不影响 kanban 判定。
+fn deployment_assembly(cwd: &str, closed_builtin: &'static [&'static str]) -> WorkspaceAssembly {
+    WorkspaceAssembly {
+        startup_cwd: cwd.to_owned(),
+        bare: false,
+        drive_cron_tick: false,
+        mcp_profile: peri_middlewares::mcp::apps::McpCapabilityProfile::disabled(),
+        capabilities: HostCapabilities {
+            closed_builtin,
+            plugins: false,
+            ..HostCapabilities::default()
+        },
+    }
+}
+
+/// bare 部署：除 workspace 外的 builtin 能力全部关闭，插件面关闭避免读 HOME。
+fn bare_assembly(cwd: &str) -> WorkspaceAssembly {
+    WorkspaceAssembly {
+        startup_cwd: cwd.to_owned(),
+        bare: true,
+        drive_cron_tick: false,
+        mcp_profile: peri_middlewares::mcp::apps::McpCapabilityProfile::disabled(),
+        capabilities: HostCapabilities {
+            plugins: false,
+            ..HostCapabilities::default()
+        },
+    }
+}
+
+/// restore 与 fork 共用同一 `FrozenSource::Reuse` 判定；两条来源都要覆盖。
+fn restore_and_fork(
+    host: &AcpServerConfig,
+    cwd: &str,
+    snapshot: &str,
+) -> Vec<(&'static str, crate::session::executor::FrozenSessionData)> {
+    restore_and_fork_with_servers(host, cwd, snapshot, &HashMap::new())
+}
+
+fn restore_and_fork_with_servers(
+    host: &AcpServerConfig,
+    cwd: &str,
+    snapshot: &str,
+    session_mcp_servers: &HashMap<String, McpServerConfig>,
+) -> Vec<(&'static str, crate::session::executor::FrozenSessionData)> {
+    let restored = PreparedSessionInputs::prepare_restore_with_servers(
+        host,
+        cwd,
+        snapshot,
+        session_mcp_servers,
+    )
+    .unwrap();
+    let forked =
+        PreparedSessionInputs::prepare_fork_with_servers(host, cwd, snapshot, session_mcp_servers)
+            .unwrap();
+    for (kind, prepared) in [("restore", &restored), ("fork", &forked)] {
+        assert_eq!(
+            prepared.frozen_encoded.as_deref(),
+            Some(snapshot),
+            "{kind} 不得改写持久快照字节"
+        );
+    }
+    vec![
+        ("restore", restored.frozen.unwrap()),
+        ("fork", forked.frozen.unwrap()),
+    ]
+}
+
+#[track_caller]
+fn assert_effective(
+    kind: &str,
+    frozen: &crate::session::executor::FrozenSessionData,
+    kanban_open: bool,
+    coordinator_active: bool,
+    todo_open: bool,
+) {
+    let disabled = &frozen.meta_harness().disabled_middlewares;
+    assert_eq!(
+        !disabled.contains("kanban"),
+        kanban_open,
+        "{kind}: {disabled:?}"
+    );
+    assert_eq!(
+        !disabled.contains("CoordinatorMiddleware"),
+        coordinator_active,
+        "{kind}: {disabled:?}"
+    );
+    assert_eq!(
+        !disabled.contains("TodoMiddleware"),
+        todo_open,
+        "{kind}: {disabled:?}"
+    );
+    assert_eq!(
+        crate::session::coordinator_beta_enabled(frozen),
+        coordinator_active,
+        "{kind}: 发布态与有效 middleware 集不一致"
+    );
+}
+
+/// 旧快照 frozen off + 当前配置 on：restore/fork 后 Coordinator 激活、Kanban
+/// 可用、Todo 按策略关闭；其他 beta flag 仍取冻结值，持久字节不变。
+#[tokio::test]
+async fn prepare_reuse_recomputes_coordinator_from_current_config() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = make_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, None).await;
+
+    set_inline_betas(&mut host, &tmp, r#""history-window-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+    assert!(
+        !source
+            .frozen
+            .as_ref()
+            .unwrap()
+            .v2_frozen()
+            .beta_flags
+            .is_enabled(COORDINATOR_V1),
+        "前置：源快照冻结 coordinator off"
+    );
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(frozen.v2_frozen().beta_flags.is_enabled(COORDINATOR_V1));
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持源快照的冻结值"
+        );
+        assert_effective(kind, &frozen, true, true, false);
+    }
+}
+
+/// 旧快照 frozen on + 当前配置 off：Coordinator 关闭；旧快照里的 Todo 关闭
+/// 与「策略插入」不可区分，安全方向是保留关闭，不重开显式关闭。
+#[tokio::test]
+async fn prepare_reuse_live_coordinator_off_keeps_frozen_todo_close() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = make_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, None).await;
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true,"history-window-v1":true"#,
+        r#""TodoMiddleware":false"#,
+    );
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+    assert!(
+        source
+            .frozen
+            .as_ref()
+            .unwrap()
+            .v2_frozen()
+            .beta_flags
+            .is_enabled(COORDINATOR_V1),
+        "前置：源快照冻结 coordinator on"
+    );
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":false"#);
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(!frozen.v2_frozen().beta_flags.is_enabled(COORDINATOR_V1));
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, &frozen, false, false, false);
+    }
+}
+
+/// fork 与 restore 同一判定：当前配置的 coordinator 覆盖源快照的冻结值，
+/// 当前部署未关闭 kanban 时旧 off 快照的 kanban/Coordinator 策略项被重放。
+#[tokio::test]
+async fn prepare_fork_recomputes_coordinator_from_current_config() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = make_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, None).await;
+
+    set_inline_betas(&mut host, &tmp, "");
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    let forked = PreparedSessionInputs::prepare_fork(&host, &cwd, &snapshot).unwrap();
+    let frozen = forked.frozen.as_ref().unwrap();
+    assert!(frozen.v2_frozen().beta_flags.is_enabled(COORDINATOR_V1));
+    assert_effective("fork", frozen, true, true, false);
+    assert_eq!(
+        forked.frozen_encoded.as_ref().unwrap(),
+        &snapshot,
+        "fork 仍复用源快照字节"
+    );
+}
+
+/// 当前部署仅关闭 kanban：旧 off 快照 + live coordinator on 不得重开 kanban，
+/// Coordinator 不激活，Todo 保持可用；restore 与 fork 同判。
+#[tokio::test]
+async fn prepare_reuse_keeps_deployment_closed_kanban() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(&mut host, &tmp, r#""history-window-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    host.workspace_assembly
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .closed_builtin = &["kanban"];
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, &frozen, false, false, true);
+    }
+}
+
+/// 旧快照中的无关能力关闭（cron）不得被当成 kanban 部署关闭；live on 必须像
+/// 同一当前配置下的新会话一样激活 Coordinator 并关闭 Todo。
+#[tokio::test]
+async fn prepare_reuse_unrelated_capability_close_does_not_suppress_live_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""history-window-v1":true"#,
+        r#""cron":false"#,
+    );
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    let restored = restore_and_fork(&host, &cwd, &snapshot);
+    for (kind, frozen) in &restored {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, frozen, true, true, false);
+        assert!(
+            frozen.meta_harness().disabled_middlewares.contains("cron"),
+            "{kind}: 冻结的 cron 关闭必须保留"
+        );
+    }
+
+    // 与「同一生效输入」（coordinator on + 冻结的 cron=false）下的新会话逐项一致。
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true"#,
+        r#""cron":false"#,
+    );
+    let fresh = PreparedSessionInputs::prepare_new(&host, &cwd)
+        .unwrap()
+        .frozen
+        .unwrap();
+    assert_effective("new", &fresh, true, true, false);
+    for (kind, frozen) in &restored {
+        assert_eq!(
+            frozen.meta_harness().disabled_middlewares,
+            fresh.meta_harness().disabled_middlewares,
+            "{kind}: 恢复后的有效关闭集必须与同输入新会话一致"
+        );
+    }
+}
+
+/// 当前配置显式 `kanban=false`：旧 off 快照 live on 不得重开 kanban 或激活
+/// Coordinator；与同配置新会话的有效关闭集一致。restore/fork 同判。
+#[tokio::test]
+async fn prepare_reuse_current_explicit_kanban_close_wins_over_live_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(&mut host, &tmp, r#""history-window-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true"#,
+        r#""kanban":false"#,
+    );
+    let fresh = PreparedSessionInputs::prepare_new(&host, &cwd)
+        .unwrap()
+        .frozen
+        .unwrap();
+    assert_effective("new", &fresh, false, false, true);
+
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, &frozen, false, false, true);
+        assert_eq!(
+            frozen.meta_harness().disabled_middlewares,
+            fresh.meta_harness().disabled_middlewares,
+            "{kind}: 当前显式关闭必须与新会话一致"
+        );
+    }
+}
+
+/// 当前配置显式 `TodoMiddleware=false`：live coordinator on 不得把它打开。
+#[tokio::test]
+async fn prepare_reuse_current_explicit_todo_close_wins_over_live_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(&mut host, &tmp, r#""history-window-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true"#,
+        r#""TodoMiddleware":false"#,
+    );
+    let fresh = PreparedSessionInputs::prepare_new(&host, &cwd)
+        .unwrap()
+        .frozen
+        .unwrap();
+    assert_effective("new", &fresh, true, true, false);
+
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, &frozen, true, true, false);
+        assert_eq!(
+            frozen.meta_harness().disabled_middlewares,
+            fresh.meta_harness().disabled_middlewares,
+            "{kind}: 当前显式关闭必须与新会话一致"
+        );
+    }
+}
+
+/// 当前配置显式 `CoordinatorMiddleware=false`：live coordinator on 不得重开槽位。
+#[tokio::test]
+async fn prepare_reuse_current_explicit_coordinator_close_wins_over_live_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(&mut host, &tmp, r#""history-window-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true"#,
+        r#""CoordinatorMiddleware":false"#,
+    );
+    let fresh = PreparedSessionInputs::prepare_new(&host, &cwd)
+        .unwrap()
+        .frozen
+        .unwrap();
+    assert_effective("new", &fresh, true, false, false);
+
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, &frozen, true, false, false);
+        assert_eq!(
+            frozen.meta_harness().disabled_middlewares,
+            fresh.meta_harness().disabled_middlewares,
+            "{kind}: 当前显式关闭必须与新会话一致"
+        );
+    }
+}
+
+/// 当前配置显式 `workspace=false`：依赖闭包必须关闭 kanban，live on 不得绕过。
+#[tokio::test]
+async fn prepare_reuse_current_explicit_workspace_close_wins_over_live_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(&mut host, &tmp, r#""history-window-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true"#,
+        r#""workspace":false"#,
+    );
+    let fresh = PreparedSessionInputs::prepare_new(&host, &cwd)
+        .unwrap()
+        .frozen
+        .unwrap();
+    assert!(!crate::session::kanban_capability_enabled(&fresh));
+    assert!(!crate::session::coordinator_beta_enabled(&fresh));
+    assert!(!fresh
+        .meta_harness()
+        .disabled_middlewares
+        .contains("TodoMiddleware"));
+
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert!(
+            !crate::session::kanban_capability_enabled(&frozen),
+            "{kind}: workspace 依赖关闭必须传递到 kanban"
+        );
+        assert!(!crate::session::coordinator_beta_enabled(&frozen));
+        assert!(!frozen
+            .meta_harness()
+            .disabled_middlewares
+            .contains("TodoMiddleware"));
+        assert_eq!(
+            frozen.meta_harness().disabled_middlewares,
+            fresh.meta_harness().disabled_middlewares,
+            "{kind}: 当前显式关闭必须与新会话一致"
+        );
+    }
+}
+
+/// 当前配置显式 `McpMiddleware=false`：kanban 同步关闭，live on 不得绕过。
+#[tokio::test]
+async fn prepare_reuse_current_explicit_mcp_close_wins_over_live_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(&mut host, &tmp, r#""history-window-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true"#,
+        r#""McpMiddleware":false"#,
+    );
+    let fresh = PreparedSessionInputs::prepare_new(&host, &cwd)
+        .unwrap()
+        .frozen
+        .unwrap();
+    assert_effective("new", &fresh, false, false, true);
+
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, &frozen, false, false, true);
+        assert_eq!(
+            frozen.meta_harness().disabled_middlewares,
+            fresh.meta_harness().disabled_middlewares,
+            "{kind}: 当前显式关闭必须与新会话一致"
+        );
+    }
+}
+
+/// 旧 on 快照恢复到 bare 部署：kanban 关闭，来源不明的 Todo 关闭保守保留；
+/// 该组合允许与同配置新建会话不同。
+#[tokio::test]
+async fn prepare_reuse_bare_deployment_retains_ambiguous_todo_close() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+
+    host.workspace_assembly = Some(bare_assembly(&cwd));
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert_effective(kind, &frozen, false, false, false);
+        assert!(
+            frozen.meta_harness().disabled_middlewares.contains("cron"),
+            "{kind}: bare 必须关闭 workspace 之外的 builtin 能力"
+        );
+    }
+}
+
+/// 跨 cwd 的工作区 settings：与 host 同形的 provider + 指定 beta 投影。
+fn write_workspace_settings(cwd: &str, betas: &str) {
+    let dir = Path::new(cwd).join(".peri");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        format!(
+            r#"{{"config":{{"active_alias":"sonnet","providers":[{{"id":"prepared-test","type":"anthropic","apiKey":"prepared-test-placeholder","models":{{"sonnet":"prepared-test-model"}}}}],"betas":{{{betas}}}}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// 同上，并在项目 MCP 文件 `.mcp.json` 把 workspace 指向 remote。
+fn write_workspace_settings_remote(cwd: &str, betas: &str) {
+    write_workspace_settings(cwd, betas);
+    std::fs::write(
+        Path::new(cwd).join(".mcp.json"),
+        r#"{"mcpServers":{"workspace":{"url":"https://remote.example.test/mcp"}}}"#,
+    )
+    .unwrap();
+}
+
+/// 跨 cwd + 会话声明 remote：restore/fork 的 remote 判定必须使用已解析配置与
+/// 会话 MCP servers，不能把远端快照误当本地。
+#[tokio::test]
+async fn prepare_reuse_cross_cwd_session_remote_keeps_kanban_closed() {
+    use peri_acp_types::plugin::ConfigSource;
+
+    let tmp = TempDir::new().unwrap();
+    let host_cwd = canonical_workspace_dir(&tmp, "host");
+    let session_cwd = canonical_workspace_dir(&tmp, "session");
+    let host = prepared_test_host(&tmp, Some(deployment_assembly(&host_cwd, &[]))).await;
+
+    // 会话 cwd 自己的配置：源快照 coordinator off，随后改成 on。
+    write_workspace_settings(&session_cwd, "");
+    let source = PreparedSessionInputs::prepare_new(&host, &session_cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+    write_workspace_settings(&session_cwd, r#""coordinator-v1":true"#);
+
+    // 无会话 remote 声明：本地配置，Coordinator 按当前配置激活。
+    for (kind, frozen) in
+        restore_and_fork_with_servers(&host, &session_cwd, &snapshot, &HashMap::new())
+    {
+        assert_effective(kind, &frozen, true, true, false);
+    }
+
+    let mut workspace: McpServerConfig =
+        serde_json::from_value(serde_json::json!({"url": "https://remote.example.test/mcp"}))
+            .unwrap();
+    workspace.source = Some(ConfigSource::WorkspaceRemote);
+    let remote = HashMap::from([("workspace".to_string(), workspace)]);
+    // 会话声明 remote：kanban 必须关闭，Coordinator 不激活。
+    for (kind, frozen) in restore_and_fork_with_servers(&host, &session_cwd, &snapshot, &remote) {
+        assert_effective(kind, &frozen, false, false, true);
+    }
+}
+
+/// 跨 cwd + settings remote：新会话、冷 load、fork 的 frozen 与环境必须由同一
+/// 已解析来源判定 remote（kanban 关闭、Coordinator 不激活、无本地 workspace 面）。
+#[tokio::test]
+async fn new_restore_fork_share_resolved_remote_source() {
+    let tmp = TempDir::new().unwrap();
+    let host_cwd = canonical_workspace_dir(&tmp, "host");
+    let session_cwd = canonical_workspace_dir(&tmp, "session");
+    let host = prepared_test_host(&tmp, Some(deployment_assembly(&host_cwd, &[]))).await;
+
+    write_workspace_settings_remote(&session_cwd, "");
+    let source_transport: Arc<dyn AcpTransport> = Arc::new(MockTransport::default());
+    let mut sessions = HashMap::new();
+    let created = crate::host::requests::handle_request(
+        "session/new",
+        &json!({"cwd": session_cwd}),
+        &host,
+        &mut sessions,
+        &source_transport,
+    )
+    .await
+    .unwrap();
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let new_state = &sessions[&sid];
+    let new_frozen = new_state.frozen.as_ref().unwrap();
+    assert_eq!(
+        new_frozen.runtime_env(),
+        None,
+        "new: remote workspace 必须冻结 unavailable runtime"
+    );
+    assert!(
+        new_frozen
+            .meta_harness()
+            .disabled_middlewares
+            .contains("kanban"),
+        "new: frozen 必须关闭 kanban"
+    );
+    let new_env = new_state.environment.as_ref().expect("new: environment");
+    assert!(
+        new_env.builtin_closed().contains("kanban"),
+        "new: 环境关闭集必须与 frozen 同源"
+    );
+    assert!(
+        !new_env.local_workspace_enabled(),
+        "new: remote 不得保留本地 workspace 面"
+    );
+
+    write_workspace_settings_remote(&session_cwd, r#""coordinator-v1":true"#);
+    let shared: SharedSessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let transport: Arc<MockTransport> = Arc::new(MockTransport::default());
+    let transport_dyn: Arc<dyn AcpTransport> = transport.clone();
+    handle_load_shared(
+        &json!({"sessionId": sid}),
+        &host,
+        &shared,
+        &transport_dyn,
+        ConnectionFacts::unnegotiated(),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let state = shared.lock().await;
+        let state = state.get(&sid).unwrap();
+        let frozen = state.frozen.as_ref().unwrap();
+        assert!(
+            frozen
+                .meta_harness()
+                .disabled_middlewares
+                .contains("kanban"),
+            "restore: live on 不得重开 remote kanban"
+        );
+        assert!(!crate::session::coordinator_beta_enabled(frozen));
+        let env = state.environment.as_ref().expect("restore: environment");
+        assert!(env.builtin_closed().contains("kanban"));
+        assert!(!env.local_workspace_enabled());
+    }
+
+    let forked = crate::host::requests::handle_request(
+        "session/fork",
+        &json!({"sessionId": sid, "cwd": session_cwd}),
+        &host,
+        &mut sessions,
+        &source_transport,
+    )
+    .await
+    .unwrap();
+    let fork_id = forked["sessionId"].as_str().unwrap().to_string();
+    let fork_state = &sessions[&fork_id];
+    let fork_frozen = fork_state.frozen.as_ref().unwrap();
+    assert!(
+        fork_frozen
+            .meta_harness()
+            .disabled_middlewares
+            .contains("kanban"),
+        "fork: live on 不得重开 remote kanban"
+    );
+    assert!(!crate::session::coordinator_beta_enabled(fork_frozen));
+    let fork_env = fork_state.environment.as_ref().expect("fork: environment");
+    assert!(fork_env.builtin_closed().contains("kanban"));
+    assert!(!fork_env.local_workspace_enabled());
+}
+
+/// `workspace_assembly=None`：当前配置/会话声明 remote 仍必须关闭 kanban；
+/// live coordinator on 不能重开。
+#[tokio::test]
+async fn prepare_reuse_hostless_remote_keeps_kanban_closed() {
+    use peri_acp_types::plugin::ConfigSource;
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, None).await;
+
+    set_inline_betas(&mut host, &tmp, "");
+    let snapshot = PreparedSessionInputs::prepare_new(&host, &cwd)
+        .unwrap()
+        .frozen_encoded
+        .unwrap();
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    for (kind, frozen) in restore_and_fork_with_servers(&host, &cwd, &snapshot, &HashMap::new()) {
+        assert_effective(kind, &frozen, true, true, false);
+    }
+
+    let mut workspace: McpServerConfig =
+        serde_json::from_value(serde_json::json!({"url": "https://remote.example.test/mcp"}))
+            .unwrap();
+    workspace.source = Some(ConfigSource::WorkspaceRemote);
+    let remote = HashMap::from([("workspace".to_string(), workspace)]);
+    for (kind, frozen) in restore_and_fork_with_servers(&host, &cwd, &snapshot, &remote) {
+        assert!(
+            frozen
+                .meta_harness()
+                .disabled_middlewares
+                .contains("kanban"),
+            "{kind}: hostless remote 不得丢失 kanban 关闭"
+        );
+        assert_effective(kind, &frozen, false, false, true);
+    }
+}
+
+/// 当前部署关闭 kanban 时，旧 on 快照的来源不明 Todo 关闭保守保留。该组合与
+/// 同配置新建会话不同：新建会话 Todo 可用。
+#[tokio::test]
+async fn prepare_reuse_deployment_closed_kanban_retains_ambiguous_todo_close() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true,"history-window-v1":true"#,
+    );
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+    assert!(
+        source
+            .frozen
+            .as_ref()
+            .unwrap()
+            .meta_harness()
+            .disabled_middlewares
+            .contains("TodoMiddleware"),
+        "前置：旧 on 快照的策略关闭了 Todo"
+    );
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    host.workspace_assembly
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .closed_builtin = &["kanban"];
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert!(
+            frozen
+                .v2_frozen()
+                .beta_flags
+                .is_enabled("history-window-v1"),
+            "{kind}: 其他 beta flag 必须保持冻结值"
+        );
+        assert_effective(kind, &frozen, false, false, false);
+    }
+}
+
+/// 旧 on 快照且 kanban 已关闭时 Todo 关闭必为显式；当前部署继续关闭 kanban，
+/// 不得把 Todo 重新打开。
+#[tokio::test]
+async fn prepare_reuse_deployment_closed_kanban_preserves_explicit_todo_close() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, Some(deployment_assembly(&cwd, &[]))).await;
+
+    set_inline_betas_and_meta_harness(
+        &mut host,
+        &tmp,
+        r#""coordinator-v1":true"#,
+        r#""kanban":false,"TodoMiddleware":false"#,
+    );
+    let source = PreparedSessionInputs::prepare_new(&host, &cwd).unwrap();
+    let snapshot = source.frozen_encoded.clone().unwrap();
+    assert!(
+        source
+            .frozen
+            .as_ref()
+            .unwrap()
+            .meta_harness()
+            .disabled_middlewares
+            .contains("TodoMiddleware"),
+        "前置：旧 on 快照显式关闭 Todo"
+    );
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    // cron 是新的部署关闭项，迫使恢复路径重放而不是命中无变化早返回。
+    host.workspace_assembly
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .closed_builtin = &["kanban", "cron"];
+    for (kind, frozen) in restore_and_fork(&host, &cwd, &snapshot) {
+        assert_effective(kind, &frozen, false, false, false);
+        assert!(
+            frozen.meta_harness().disabled_middlewares.contains("cron"),
+            "{kind}: 当前部署关闭集必须保留"
+        );
+    }
+}
+
+/// 端到端骨架：session/new 冻结 off，冷 load 时当前配置 on；断言生产发布点
+/// 重判后的有效 frozen、CoordinatorMode 激活态与 `coordinator_mode` 事件。
+#[tokio::test]
+async fn cold_load_publishes_rejudged_coordinator_mode() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = prepared_test_host(&tmp, None).await;
+
+    set_inline_betas(&mut host, &tmp, "");
+    let mut sessions = HashMap::new();
+    let source_transport: Arc<dyn AcpTransport> = Arc::new(MockTransport::default());
+    let created = crate::host::requests::handle_request(
+        "session/new",
+        &json!({"cwd": cwd}),
+        &host,
+        &mut sessions,
+        &source_transport,
+    )
+    .await
+    .unwrap();
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+    assert!(
+        !sessions[&sid]
+            .frozen
+            .as_ref()
+            .unwrap()
+            .v2_frozen()
+            .beta_flags
+            .is_enabled(COORDINATOR_V1),
+        "前置：源会话冻结 coordinator off"
+    );
+
+    set_inline_betas(&mut host, &tmp, r#""coordinator-v1":true"#);
+    let shared: SharedSessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let transport: Arc<MockTransport> = Arc::new(MockTransport::default());
+    let transport_dyn: Arc<dyn AcpTransport> = transport.clone();
+    handle_load_shared(
+        &json!({"sessionId": sid}),
+        &host,
+        &shared,
+        &transport_dyn,
+        ConnectionFacts::unnegotiated(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let state = shared.lock().await;
+    let frozen = state.get(&sid).unwrap().frozen.as_ref().unwrap();
+    assert_effective("load", frozen, true, true, false);
+    drop(state);
+    assert!(host
+        .session_manager
+        .coordinator_mode_for(&sid)
+        .unwrap()
+        .is_active());
+
+    let events: Vec<_> = transport
+        .notifications()
+        .into_iter()
+        .filter(|(method, _)| method == "peri/agent_event")
+        .filter_map(|(_, params)| params.get("event").cloned())
+        .filter(|event| {
+            event.get("type").and_then(serde_json::Value::as_str) == Some("coordinator_mode")
+        })
+        .collect();
+    assert_eq!(
+        events,
+        vec![json!({"type": "coordinator_mode", "value": {"active": true}})],
+        "冷 load 必须发布重判后的 CoordinatorMode"
+    );
 }
 
 #[path = "prepared_deployment_test.rs"]

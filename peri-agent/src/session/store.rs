@@ -81,7 +81,7 @@ pub struct FrozenContext {
     pub meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
     /// Beta flag 冻结值（覆盖 id → 有效值 + 来源层；会话创建时从配置快照投影一次，
     /// 会话内不可变，SubAgent/fork 复用——见 `docs/design/05-beta-flags.md`「消费契约」）。
-    ///
+    /// restore / fork 构造新会话时 `coordinator-v1` 按当前配置重判，其余条目仍用此值。
     /// 装配面（工具池 / middleware）只消费它，不回读配置源；空投影 = 全部按 false。
     pub beta_flags: peri_acp_types::beta_flags::BetaFlags,
     pub builtin_assembly_mode: peri_acp_types::builtin_mcp::BuiltinAssemblyMode,

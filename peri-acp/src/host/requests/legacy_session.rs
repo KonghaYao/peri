@@ -154,8 +154,12 @@ pub(super) async fn prepare_for_restore(
                 .await
                 .map_err(workspace::resource_error)?;
             let persisted = persisted_frozen_bytes(&resources, &id).await?;
-            let mut prepared =
-                PreparedSessionInputs::prepare_restore(cfg, &workspace_cwd, &persisted)?;
+            let mut prepared = PreparedSessionInputs::prepare_restore_with_servers(
+                cfg,
+                &workspace_cwd,
+                &persisted,
+                &effective_servers,
+            )?;
             prepared.workspace_root = Some(workspace.root.clone());
             prepared.session_mcp_servers = effective_servers;
             Ok(Some(LegacyAdoption {
@@ -257,7 +261,12 @@ pub(super) async fn prepare_for_restore(
                     }
                 }
                 let mut prepared =
-                    PreparedSessionInputs::prepare_restore(cfg, &workspace_cwd, &persisted)?;
+                    PreparedSessionInputs::prepare_restore_with_servers(
+                    cfg,
+                    &workspace_cwd,
+                    &persisted,
+                    &effective_servers,
+                )?;
                 prepared.workspace_root = Some(workspace.root.clone());
                 prepared.session_mcp_servers = effective_servers;
                 Ok(LegacyAdoption {
@@ -331,7 +340,12 @@ async fn prepare_child_for_restore(
         .map_err(workspace::resource_error)?;
     let persisted = persisted_frozen_bytes(&resources, &meta.id).await?;
     let workspace_cwd = workspace.cwd.to_string_lossy().into_owned();
-    let mut prepared = PreparedSessionInputs::prepare_restore(cfg, &workspace_cwd, &persisted)?;
+    let mut prepared = PreparedSessionInputs::prepare_restore_with_servers(
+        cfg,
+        &workspace_cwd,
+        &persisted,
+        &effective_servers,
+    )?;
     prepared.workspace_root = Some(workspace.root.clone());
     prepared.session_mcp_servers = effective_servers;
     Ok(LegacyAdoption {

@@ -212,7 +212,12 @@ pub(super) async fn prepare_existing_with_context(
         // 其结果（已按接纳/winner 字节定格），不再二次注入或重建。
         let mut prepared = match legacy_adoption {
             Some(adoption) => adoption.prepared,
-            None => PreparedSessionInputs::prepare_restore(cfg, &cwd, &persisted)?,
+            None => PreparedSessionInputs::prepare_restore_with_servers(
+                cfg,
+                &cwd,
+                &persisted,
+                &effective_servers,
+            )?,
         };
         prepared.workspace_root = Some(workspace.root.clone());
         prepared.session_mcp_servers = effective_servers;

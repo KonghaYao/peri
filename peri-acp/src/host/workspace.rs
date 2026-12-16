@@ -17,9 +17,11 @@ pub(crate) use session_environment::SessionEnvironment;
 #[cfg(test)]
 pub(crate) use session_environment::take_shutdown_observations;
 
-pub(crate) use session_environment::frozen_runtime_env;
+pub(crate) use session_environment::frozen_runtime_env_with_source;
 
+#[cfg(test)]
 pub(crate) use session_environment::workspace_is_remote;
+pub(crate) use session_environment::workspace_is_remote_with_source;
 
 pub(crate) use session_environment::workspace_error;
 
