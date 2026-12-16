@@ -266,22 +266,23 @@ impl RemoteStore {
         budget: Duration,
         call: impl Future<Output = TransportResult<T>>,
     ) -> Budgeted<T> {
-        let lease = self.gate.lease(self.generation);
-        super::connection::within_budget(
-            async move {
-                let mut lease = lease;
-                let outcome = call.await;
-                match &outcome {
-                    Ok(_) => lease.release(),
-                    Err(error) if !failure::invalidates_connection(error) => lease.release(),
-                    // 连接层失败：这一代从此不可再用。
-                    Err(_) => lease.invalidate(),
-                }
-                outcome
-            },
-            budget,
-        )
-        .await
+        super::connection::within_budget(self.in_generation(call), budget).await
+    }
+
+    // Snapshot streaming budgets each I/O separately, but must retire the
+    // same generation if interrupted during one of those calls.
+    async fn in_generation<T>(
+        &self,
+        call: impl Future<Output = TransportResult<T>>,
+    ) -> TransportResult<T> {
+        let mut lease = self.gate.lease(self.generation);
+        let outcome = call.await;
+        match &outcome {
+            Ok(_) => lease.release(),
+            Err(error) if !failure::invalidates_connection(error) => lease.release(),
+            Err(_) => lease.invalidate(),
+        }
+        outcome
     }
 
     /// 不受代际守卫约束的传输调用（退场路径：连接本来就不再用）。
@@ -549,6 +550,24 @@ impl RemoteStore {
             Err(BatchFailure::NotApplied { class, .. }) | Err(BatchFailure::Unknown { class }) => {
                 Err(class.into_session_resource_error())
             }
+        }
+    }
+
+    pub(super) async fn export_session(
+        &self,
+        root: &str,
+        include_inherited: bool,
+        sink: tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> SessionResourceResult<()> {
+        let read = self.in_generation(self.transport.export_session(
+            root,
+            include_inherited,
+            &sink,
+        ));
+        tokio::select! {
+            biased;
+            _ = sink.closed() => Err(crate::sessions::export::closed()),
+            result = read => result.map_err(|err| read_batch_error(&err))?,
         }
     }
 

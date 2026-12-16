@@ -85,6 +85,10 @@ mod initialization_tests;
 mod session_shape_tests;
 
 #[cfg(test)]
+#[path = "session_export_test.rs"]
+mod session_export_tests;
+
+#[cfg(test)]
 #[path = "session_history_page_test.rs"]
 mod session_history_page_tests;
 

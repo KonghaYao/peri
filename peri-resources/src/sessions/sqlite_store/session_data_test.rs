@@ -796,6 +796,9 @@ mod history_window_tests;
 #[path = "session_history_inherited_test.rs"]
 mod history_inherited_tests;
 
+#[path = "session_export_test.rs"]
+mod session_export_tests;
+
 #[path = "session_history_segment_test.rs"]
 mod history_segment_tests;
 

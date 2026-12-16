@@ -31,6 +31,35 @@
 
 迁移保留 thread ID、父子、历史、消息顺序和冻结上下文；hidden 与 archived 各自保留。可确定的旧归属使用保存的路径证据；来源未知显式标记。缺失的旧远端快照不凭本地同名目录补造；在尚可读取历史的情况下，执行仍需独立准入。远程 SQLite 到 PostgreSQL 需要显式数据迁移。[共享表形状](../../peri-resources/src/sessions/schema_shape.rs) · [归属迁移](../../peri-resources/src/sessions/storage_v2_plan.rs) · [远端迁移](../../peri-resources/src/sessions/remote/schema.rs)
 
+## 导出会话树
+
+在终端运行 `peri session export`，指定完整会话 UUID。命令直接只读打开指定存储，无需启动模型或恢复工作。
+
+```sh
+peri session export <SESSION_ID> -o ./case.jsonl
+peri --db-path ./threads.db session export <SESSION_ID> --include-inherited
+```
+
+默认保存到 `~/.peri/exports/`，名称带起点 ID 和时间。指定文件时父目录需要存在。CLI 的 Ctrl+C 在取消成功后以 130 退出。写入使用目标目录内的临时文件，检查消息计数、读事务和文件写入都成功后才发布，不覆盖同名文件。Unix 下新文件默认仅属主可读写。消息可能包含源码、工具输出、内部提示和密钥，分享前请检查。
+
+**范围**　读取起点与沿 `parent_thread_id` 到达的所有后代，包括隐藏、已终止和空的子会话。选择子会话不向上或向同级扩展，独立 fork 不属于原树。整棵树共享一个只读快照，包括所有已提交的自有消息和保留的压缩前正文。读取期间的新提交、已撤销的历史、草稿与待发队列均不补入。该文件供离线分析，不能导入续跑。
+
+**继承**　默认只带父关系和可空的快照截止 ID。可在导出命令后添加 `--include-inherited`。此时每个节点单独写出已存的继承信封，可能包含所选子树之外的祖先正文。缺失的旧快照写为 null，不根据当前父历史推断。两种模式都不读取凭证表、运行配置或磁盘附件，已内嵌的图片随消息保留。
+
+### JSONL v1
+
+每行一个 UTF-8 JSON 对象。消费者应检查开头、版本和结尾计数。大字段在写入时分块，读取者仍需注意单行可能很大。
+
+| `type` | 语义 |
+| --- | --- |
+| `header` | `version` 为 1，`root_id` 指定起点，`include_inherited` 指定范围，`started_at` 为导出开始时间 |
+| `thread` | `id`、`parent_thread_id`、`snapshot_at_message_id`、标题、时间、隐藏标记、持久状态及消息数。一个节点对应一个连续记录组 |
+| `inherited` | 可选。与 `thread_id` 对应的 `content` 是冻结继承信封的原文字符串或 null |
+| `message` | `thread_id`、从 1 开始的线程内 `seq`、`message_id`、`role`、`truncated`、`excluded`、`content`、`projection`。正文与非空投影保留存储中的 JSON 文本，解析外层后可单独解码 |
+| `end` | `threads` 含起点，`messages` 只统计自有消息，`counts` 逐线程给出 `id` 与 `messages` |
+
+[只读接口](../../peri-acp-types/src/session_export.rs) 按 ID 查树并检查工作区归属与环。SQLite 在读事务中增量读取大型列，PostgreSQL 用只读 REPEATABLE READ 事务按块传输。消息按线程内存储顺序输出。应用层只保留树元数据、有界队列和写缓冲，取消或失败时停止读取并清理临时文件。旧库缺少所需列时显式失败，导出不执行迁移。
+
 ## 能力边界与验证
 
 `SessionResources` 暴露行为接口，尤其区分加载历史、有效上下文、历史窗口和执行准入。具体后端需明确支持某个可选协议；本地 SQLite 与 PostgreSQL 可共同支持 Session 存储，同时拥有不同的窗口读取能力。远端测试应使用独立 PostgreSQL 实例，核对不存在本地库时仍可写、只读打开无迁移副作用，以及相同路径、不同机器的会话与凭证保持隔离。[资源端口](../../peri-acp-types/src/session_resources/session_resources.rs) · [部署边界测试](../../peri-resources/src/sessions/remote/cloud_deployment_test.rs)

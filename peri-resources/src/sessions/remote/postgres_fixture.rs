@@ -97,6 +97,17 @@ impl RemoteTransport for PgTestTransport {
         self.inner.consistent_read(statements).await
     }
 
+    async fn export_session(
+        &self,
+        root: &str,
+        include_inherited: bool,
+        sink: &tokio::sync::mpsc::Sender<peri_acp_types::session_export::ExportEvent>,
+    ) -> TransportResult<peri_acp_types::session_resources::SessionResourceResult<()>> {
+        self.inner
+            .export_session(root, include_inherited, sink)
+            .await
+    }
+
     async fn close(&self) -> TransportResult<()> {
         Ok(()) // The fixture owns the shared server connection.
     }

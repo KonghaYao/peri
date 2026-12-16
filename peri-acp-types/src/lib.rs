@@ -104,6 +104,7 @@ pub mod runtime;
 pub mod sentinel;
 pub mod session;
 pub mod session_authorization;
+pub mod session_export;
 pub mod session_resources;
 pub mod session_store_deployment;
 pub use session_store_deployment as session_store;

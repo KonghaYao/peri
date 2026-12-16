@@ -143,9 +143,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         _id: &ThreadId,
     ) -> SessionResourceResult<ResolvedWorkspace> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     // ── 读取 ──
@@ -158,9 +156,7 @@ pub trait SessionResources: Send + Sync {
     /// Added archive bodies are recovery_only and stay excluded through rewind/refork.
     /// Preserve the frozen source tail and verify catalog/member identities before returning.
     async fn load_fork_snapshot(&self, _id: &ThreadId) -> SessionResourceResult<SessionSnapshot> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 一次一致读取的执行关键有效视图：同一份 metadata/binding/frozen/inherited，
@@ -198,9 +194,7 @@ pub trait SessionResources: Send + Sync {
     /// payload、flags 与 inherited 一并读入内存）。会话不存在是 `NotFound`，行存在但
     /// 从未保存 frozen 是 [`FrozenState::LegacyAbsent`]。
     async fn load_frozen_state(&self, _id: &ThreadId) -> SessionResourceResult<FrozenState> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 后端是否实现 `peri.historyWindowV1` 的边界/页/正文读取端口。
@@ -290,9 +284,7 @@ pub trait SessionResources: Send + Sync {
         _limit: usize,
         _byte_budget: usize,
     ) -> SessionResourceResult<HistoryPage> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 有界读取**一段 canonical 完整历史**（向前方向）：未协商 `peri.historyPagination` 的
@@ -337,9 +329,7 @@ pub trait SessionResources: Send + Sync {
         _limit: usize,
         _byte_budget: usize,
     ) -> SessionResourceResult<HistorySegment> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 有界读取浏览范围边界（一次单行查询）：该会话自有历史最旧一条 + 范围身份。
@@ -354,9 +344,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         _id: &ThreadId,
     ) -> SessionResourceResult<HistoryPageBounds> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// Read the browsing bounds and the first displayable active own message. When
@@ -660,6 +648,16 @@ pub trait SessionResources: Send + Sync {
 
     /// 以 `root` 为根的整棵会话树 metadata（含自身）。
     async fn list_session_tree(&self, root: &ThreadId) -> SessionResourceResult<Vec<ThreadMeta>>;
+
+    /// Stream the committed subtree from one snapshot. Dropping the receiver cancels the read.
+    async fn export_session(
+        &self,
+        _root: &ThreadId,
+        _include_inherited: bool,
+        _sink: tokio::sync::mpsc::Sender<crate::session_export::ExportEvent>,
+    ) -> SessionResourceResult<()> {
+        Err(SessionResourceError::unsupported())
+    }
 
     // ── 写入 ──
 

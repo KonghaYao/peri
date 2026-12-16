@@ -1,6 +1,11 @@
-use super::MachineAction;
+use std::sync::Arc;
+
+use super::startup::{MetaAction, read_only_deployment};
+use super::{Cli, Commands, MachineAction, cli_args};
 use anyhow::{Context, Result, bail, ensure};
-use peri_acp_types::session_resources::{SessionResourceError, SessionResourceErrorKind};
+use peri_acp_types::session_resources::{
+    SessionResourceError, SessionResourceErrorKind, SessionResources,
+};
 use peri_acp_types::session_store::SessionStoreDeployment;
 use peri_acp_types::thread::{ThreadId, ThreadMeta};
 use peri_acp_types::workspace::MachineIdentityKind;
@@ -8,6 +13,50 @@ use peri_acp_types::workspace::{MachineInfo, WorkspaceInfo};
 use peri_resources::StoreOpenFailure;
 use serde::Serialize;
 use uuid::Uuid;
+
+pub(super) fn run_before_configuration(cli: Option<Cli>, json: bool) -> Result<()> {
+    let Some(cli) = cli else {
+        return emit_meta_outcome(invalid_argument_outcome(json));
+    };
+    let Ok(deployment) = read_only_deployment(&cli) else {
+        return emit_meta_outcome(invalid_argument_outcome(json));
+    };
+    let Some(Commands::Meta { action }) = cli.command else {
+        return emit_meta_outcome(invalid_argument_outcome(json));
+    };
+    let Ok(runtime) = cli_args::build_runtime() else {
+        return emit_meta_outcome(internal_error_outcome(json));
+    };
+    let outcome = match action {
+        MetaAction::Session { session_id, json } => {
+            runtime.block_on(run_meta_session(deployment, session_id, json))
+        }
+        MetaAction::Machines { json } => runtime.block_on(run_meta_machines(deployment, json)),
+    };
+    emit_meta_outcome(outcome)
+}
+
+fn emit_meta_outcome(outcome: MetaCommandOutcome) -> Result<()> {
+    if let Some(output) = outcome.stdout {
+        print!("{output}");
+    }
+    if let Some(error) = outcome.stderr {
+        eprint!("{error}");
+    }
+    if outcome.exit_code != 0 {
+        std::process::exit(i32::from(outcome.exit_code));
+    }
+    Ok(())
+}
+
+/// 启动层统一装配只读会话句柄。只读命令不创建运行 owner，也无需管理宿主生命周期。
+pub(super) async fn open_read_only_sessions(
+    deployment: &SessionStoreDeployment,
+) -> Result<Arc<dyn SessionResources>> {
+    Ok(peri_resources::Resources::open_deployment(deployment)
+        .await?
+        .into_session_resources())
+}
 
 pub(crate) async fn run_machine_adopt(
     action: MachineAction,
@@ -108,13 +157,12 @@ pub(crate) async fn run_meta_machines(
     deployment: SessionStoreDeployment,
     json: bool,
 ) -> MetaCommandOutcome {
-    let resources = match peri_resources::Resources::open_deployment(&deployment).await {
-        Ok(resources) => resources,
+    let sessions = match open_read_only_sessions(&deployment).await {
+        Ok(sessions) => sessions,
         Err(error) => {
             return error_outcome_with_message(map_open_error(&error), json, format!("{error:#}"));
         }
     };
-    let sessions = resources.session_resources();
     let current_machine_id = match peri_resources::sessions::current_machine_id() {
         Ok(id) => id.to_owned(),
         Err(error) => {
@@ -305,14 +353,13 @@ pub(crate) async fn run_meta_session(
 
     // 统一只读入口：与 TUI/print/stdio 共享同一个 typed open request 与后端选择点，
     // 访问意图在入口处固定为只读（不写任何本机文件、不登记 owner、不建目录）。
-    let resources = match peri_resources::Resources::open_deployment(&deployment).await {
-        Ok(resources) => resources,
+    let sessions = match open_read_only_sessions(&deployment).await {
+        Ok(sessions) => sessions,
         Err(error) => {
             return error_outcome_with_message(map_open_error(&error), json, format!("{error:#}"));
         }
     };
-    let meta = match resources
-        .session_resources()
+    let meta = match sessions
         .load_session_meta(&ThreadId::from(session_id))
         .await
     {
