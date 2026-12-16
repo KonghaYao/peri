@@ -379,6 +379,34 @@ fn new_session_policy_preserves_explicit_todo_close_when_deployment_closes_kanba
 }
 
 #[test]
+fn live_coordinator_restore_then_hidden_child_narrowing_keeps_kanban_only() {
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    let frozen = frozen_with(false, &["kanban", "CoordinatorMiddleware"]);
+    let restored =
+        apply_live_coordinator_flag(frozen, &flags(true), &HashSet::new(), &HashSet::new());
+    assert!(crate::session::coordinator_beta_enabled(&restored));
+
+    let child = crate::session::restored_child_context(&restored);
+    let disabled = disabled(&child);
+    for slot in [
+        ChainSlot::Coordinator,
+        ChainSlot::SubAgent,
+        ChainSlot::AskUser,
+        ChainSlot::Goal,
+    ] {
+        assert!(
+            !slot.enabled(disabled),
+            "隐藏子线程恢复不得重新获得 {}: {disabled:?}",
+            slot.name()
+        );
+    }
+    assert!(!disabled.contains("kanban"), "{disabled:?}");
+    assert!(crate::session::kanban_capability_enabled(&child));
+    assert!(!crate::session::coordinator_beta_enabled(&child));
+}
+
+#[test]
 fn explicit_coordinator_close_survives_when_kanban_was_open() {
     // 旧 on 且 kanban 可用时策略插入 Todo；Coordinator 关闭不在策略输出里，必为显式。
     let frozen = frozen_with(true, &["CoordinatorMiddleware", "TodoMiddleware"]);

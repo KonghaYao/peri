@@ -170,6 +170,10 @@ pub(super) struct TitleTestHooks {
     pub(super) release_fallback: tokio::sync::Notify,
     pub(super) generate_started: tokio::sync::Notify,
     pub(super) generate_checked: tokio::sync::Notify,
+    /// Opt-in gate before the fallback write starts (for shutdown-cancellation tests).
+    pub(super) pause_fallback_write: std::sync::atomic::AtomicBool,
+    pub(super) fallback_write_entered: tokio::sync::Notify,
+    pub(super) fallback_write_release: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -180,6 +184,9 @@ impl Default for TitleTestHooks {
             release_fallback: tokio::sync::Notify::new(),
             generate_started: tokio::sync::Notify::new(),
             generate_checked: tokio::sync::Notify::new(),
+            pause_fallback_write: std::sync::atomic::AtomicBool::new(false),
+            fallback_write_entered: tokio::sync::Notify::new(),
+            fallback_write_release: tokio::sync::Notify::new(),
         }
     }
 }
@@ -333,21 +340,19 @@ impl SessionTitle {
             HostTaskKind::SessionTitle,
             async move {
                 let _guard = FallbackGuard(Arc::clone(&worker.slot));
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => {
-                        tracing::info!(
-                            session_id = %worker.session_id,
-                            attempt,
-                            failure = FailureClass::Shutdown.as_str(),
-                            "session title task stopped during shutdown"
-                        );
-                    }
-                    () = worker.slot.stop.cancelled() => {
-                        worker.persist_fallback(&shutdown, reason, attempt).await;
-                    }
-                    () = worker.write_fallback(reason, attempt) => {}
+                if shutdown.is_cancelled() {
+                    tracing::info!(
+                        session_id = %worker.session_id,
+                        attempt,
+                        failure = FailureClass::Shutdown.as_str(),
+                        "session title task stopped during shutdown"
+                    );
+                    return;
                 }
+                // Once persistence starts, finish it instead of racing shutdown/stop:
+                // dropping a storage mutation mid-flight marks the session's pending
+                // writes as uncertain and blocks close settlement.
+                worker.write_fallback(reason, attempt).await;
             },
         );
         if result.is_err() {
@@ -361,7 +366,7 @@ impl SessionTitle {
         }
     }
 
-    /// Persists the deterministic fallback without letting a shutdown wait on it.
+    /// Persists the deterministic fallback without cancelling an in-flight write.
     /// A manual `session/rename` holds `publication` across its write and cancellation,
     /// so this writer observes the manual title and exits without writing once it
     /// acquires the same lock.
@@ -371,23 +376,31 @@ impl SessionTitle {
         reason: FailureClass,
         attempt: u8,
     ) {
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
-                tracing::info!(
-                    session_id = %self.session_id,
-                    attempt,
-                    failure = FailureClass::Shutdown.as_str(),
-                    "session title fallback skipped during shutdown"
-                );
-            }
-            () = self.write_fallback(reason, attempt) => {}
+        if shutdown.is_cancelled() {
+            tracing::info!(
+                session_id = %self.session_id,
+                attempt,
+                failure = FailureClass::Shutdown.as_str(),
+                "session title fallback skipped during shutdown"
+            );
+            return;
         }
+        self.write_fallback(reason, attempt).await;
     }
 
     /// Commits the deterministic fallback, or republishes a fallback this slot already
     /// committed if a cancellation interrupted its earlier notification.
     async fn write_fallback(&self, reason: FailureClass, attempt: u8) {
+        #[cfg(test)]
+        if let Some(hooks) = self.slot.test_hooks() {
+            if hooks
+                .pause_fallback_write
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                hooks.fallback_write_entered.notify_one();
+                hooks.fallback_write_release.notified().await;
+            }
+        }
         let Some(fallback) = self.slot.attempts.lock().fallback.clone() else {
             return;
         };

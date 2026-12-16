@@ -162,6 +162,50 @@ async fn generation_waits_for_fallback_publication_before_checking_replaceabilit
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_during_fallback_write_keeps_close_settlement_clean() {
+    use std::sync::atomic::Ordering;
+
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |_| sse_reply(&json!({"title": TITLE}).to_string()))
+        .create_async()
+        .await;
+    let url = server.url();
+    let h = ActivationHarness::assemble(&url, server, mock).await;
+    let slot = title_slot(&h).await;
+    let hooks = slot.install_test_hooks();
+    hooks.pause_fallback_write.store(true, Ordering::Release);
+    let fallback = "hello";
+    observe_with_slot(&h, &slot, MessageContent::text(fallback));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hooks.fallback_write_entered.notified(),
+    )
+    .await
+    .expect("fallback write must start");
+
+    // Shutdown cancels the session's task token; an in-flight storage mutation
+    // must finish rather than be dropped and poison pending writes.
+    h.cfg
+        .host_task_owner
+        .as_ref()
+        .expect("host task owner")
+        .begin_shutdown();
+    hooks.fallback_write_release.notify_one();
+    hooks.release_fallback.notify_one();
+
+    wait_for_stored_title(&h, fallback).await;
+    wait_for_worker_idle(&slot).await;
+    h.cfg
+        .session_resources
+        .mark_session_closing(&h.session_id)
+        .await
+        .expect("shutdown-cancelled fallback must not poison pending writes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slot_cancel_after_fallback_commit_still_publishes_title() {
     let mut server = mockito::Server::new_async().await;
     let mock = server
