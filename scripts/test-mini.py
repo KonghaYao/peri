@@ -1,5 +1,6 @@
 """Process-level tests with temporary homes, real signals and loopback listeners."""
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 import unittest
 
@@ -38,18 +40,7 @@ def exit_service(signum, _frame):
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
 env = os.environ
-if tool == "bash":
-    import shutil
-    assert len(args) == 1 and Path(args[0]).name == "install-pgboxdb.sh"
-    assert "PGBOXDB_HOME" not in env and "PGBOXDB_PASSWORD" not in env
-    record("install pgboxdb")
-    prefix = Path.home() / ".local/share/peri-mini/pgboxdb/0.2.0"
-    (prefix / "bin").mkdir(parents=True)
-    shutil.copytree(Path.home() / "share", prefix / "share")
-    shutil.copy2(Path.home() / "bin/postgres", prefix / "bin/postgres")
-    shutil.copy2(__file__, prefix / "bin/pgboxdb")
-    print(prefix / "bin/pgboxdb")
-elif tool == "pgboxdb":
+if tool == "pgboxdb":
     assert not any(k in env for k in ("PGHOST", "PGBOXDB_RUN_DIR", "PERI_SWARM_API_KEY", "PERI_SWARM_BUN_TOKEN"))
     if args == ["--json", "version"]:
         print(json.dumps({"pgboxdb_version": env.get("VERSION", "0.2.0")}))
@@ -112,6 +103,9 @@ else:
         (Path.home() / "token").write_text(token)
     else:
         assert (Path.home() / "token").read_text() == token
+        target = Path.home() / "expected-sandbox"
+        if target.exists():
+            assert env["PERI_SWARM_SANDBOX_BASE_URL"] == target.read_text()
         assert env["PERI_SWARM_STATE_STORE"].endswith("/peri_swarm_state")
         assert env["PERI_SWARM_SESSION_STORE"].endswith("/peri_session")
         assert Path(env["PERI_SWARM_SETTINGS_PATH"]).is_file()
@@ -140,7 +134,7 @@ else:
 
 
 def ports():
-    sockets = [socket.socket() for _ in range(3)]
+    sockets = [socket.socket() for _ in range(4)]
     try:
         for sock in sockets:
             sock.bind(("127.0.0.1", 0))
@@ -160,6 +154,7 @@ class MiniTest(unittest.TestCase):
         self.bin.mkdir()
         self.share = self.home / "share/pgboxdb"
         (self.share / "base-cluster/global").mkdir(parents=True)
+        (self.share / "base-cluster/PG_VERSION").write_text("18\n")
         (self.share / "base-cluster/global/pg_control").touch()
         (self.share / "dist.json").write_text('{"pgboxdb_version":"0.2.0"}')
         (self.bin / "postgres").touch(mode=0o700)
@@ -178,7 +173,8 @@ class MiniTest(unittest.TestCase):
                         PERI_MINI_DATA=str(self.root), PGHOST="wrong", PGBOXDB_HOME="/wrong",
                         PGBOXDB_RUN_DIR="/wrong", PGBOXDB_PASSWORD="wrong", PGBOXDB_DURABILITY="ephemeral",
                         PERI_SWARM_BIND_ALLOW_NON_LOOPBACK="1")
-        self.ports = ports()
+        available = ports()
+        self.ports, self.external_port = available[:3], available[3]
         # Isolate parallel tests without introducing deployment knobs.
         self.script = self.home / "run.py"
         self.script.write_text(f"""
@@ -223,6 +219,131 @@ except (mini.MiniError, OSError) as exc:
             process.terminate()
         process.communicate(timeout=10)
 
+    def external_sandbox(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get("Authorization")
+                self.server.calls.append((self.path, auth))
+                if self.path == "/healthz":
+                    status, data = 200, {"status": "ok"}
+                else:
+                    status, code = 401, "unauthorized"
+                    if auth == "Bearer " + self.server.token or self.server.anonymous:
+                        status, code = 404, self.server.missing
+                    data = {"type": "urn:peri:sandbox:problem:" + code, "status": status}
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json" if status == 200 else "application/problem+json")
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", self.external_port), Handler)
+        self.addCleanup(server.server_close)
+        server.calls, server.anonymous, server.missing = [], False, "sandbox-not-found"
+        server.token = "private-external-sandbox-token"
+        base = f"http://127.0.0.1:{self.external_port}"
+        (self.home / "token").write_text(server.token)
+        (self.home / "expected-sandbox").write_text(base)
+        self.env.update(PERI_MINI_SANDBOX_URL=base, PERI_SWARM_BUN_TOKEN=server.token)
+        thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_external_lifecycle_pins_the_binding_and_never_owns_the_service(self):
+        service = self.external_sandbox()
+        (self.bin / "peri-sandbox").unlink()
+        self.cli("preflight", "--offline")
+        self.assertFalse(self.root.exists())
+        process = self.up()
+        target = self.root / "sandbox-url"
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        state = json.loads((self.root / "supervisor.json").read_text())
+        self.assertEqual(state["externalSandbox"], self.env.pop("PERI_MINI_SANDBOX_URL"))
+        self.assertNotIn("sandbox", state["children"])
+        self.assertFalse((self.root / "sandboxes").exists())
+        del self.env["PERI_SWARM_BUN_TOKEN"]
+        output = self.cli("status") + self.cli("up") + self.cli("logs")
+        self.assertIn("sandbox (external): healthy", output)
+        self.assertEqual(self.events.read_text().count("peri-swarm start"), 1)
+        probes = set()
+        for i in range(0, len(service.calls), 3):
+            health, challenge, accepted = service.calls[i:i+3]
+            self.assertEqual(health, ("/healthz", None))
+            self.assertRegex(challenge[0], r"^/v1/sandboxes/sbx_[a-f0-9]{32}$")
+            self.assertIsNone(challenge[1])
+            self.assertEqual(accepted, (challenge[0], "Bearer " + service.token))
+            probes.add(challenge[0])
+        self.assertGreaterEqual(len(probes), 4)
+        self.assertEqual(3 * len(probes), len(service.calls))
+
+        other = f"http://127.0.0.1:{self.ports[1]}"
+        self.env["PERI_MINI_SANDBOX_URL"] = other
+        self.assertIn("conflicts", self.cli("up", fail=True))
+        count = len(service.calls)
+        self.cli("down")
+        output += process.communicate(timeout=5)[0]
+        self.assertIn("conflicts", self.cli("up", fail=True))
+        self.assertEqual(len(service.calls), count)
+        del self.env["PERI_MINI_SANDBOX_URL"]
+        process = self.up()
+        service.missing = "file-not-found"
+        self.assertIn("external): unavailable", self.cli("status", fail=True))
+        self.cli("up", fail=True)
+        self.cli("down")
+        output += process.communicate(timeout=5)[0]
+        self.assertNotIn(service.token, output + json.dumps(state))
+        self.assertNotIn("peri-sandbox", self.events.read_text())
+        self.assertIn("probe failed", self.cli("up", fail=True))
+        binding = target.read_text()
+        target.unlink()
+        self.assertIn("Missing Sandbox binding", self.cli("up", fail=True))
+        target.touch(mode=0o600)
+        target.write_text(binding)
+        count = len(service.calls)
+        self.cli("reset", "--yes")
+        self.assertFalse(self.root.exists())
+        self.assertEqual(len(service.calls), count)
+        self.assertGreaterEqual(service.fileno(), 0)
+
+    def test_external_rejects_unsafe_addresses_credentials_and_other_http_services_before_starting(self):
+        service = self.external_sandbox()
+        base = self.env["PERI_MINI_SANDBOX_URL"]
+        for url in ("", "http://localhost:9090", "https://127.0.0.1:9090", "http://127.0.0.1:0",
+                    "http://127.0.0.1:65536", base + "/", base + "?secret", base + "/mcp"):
+            self.env["PERI_MINI_SANDBOX_URL"] = url
+            error = self.cli("up", "--offline", fail=True)
+            self.assertIn("PERI_MINI_SANDBOX_URL", error)
+            self.assertNotIn("secret", error)
+        self.env["PERI_MINI_SANDBOX_URL"] = base
+        self.env["PERI_SWARM_API_KEY"] = service.token
+        self.assertIn("different values", self.cli("up", fail=True))
+        del self.env["PERI_SWARM_API_KEY"], self.env["PERI_SWARM_BUN_TOKEN"]
+        self.assertIn("PERI_SWARM_BUN_TOKEN", self.cli("up", fail=True))
+        self.assertFalse(service.calls)
+        self.env["PERI_SWARM_BUN_TOKEN"] = service.token
+        service.anonymous = True
+        self.assertIn("probe failed", self.cli("up", fail=True))
+        self.assertFalse(any(auth for _, auth in service.calls))
+        service.anonymous = False
+        self.env["PERI_SWARM_BUN_TOKEN"] = "incorrect"
+        error = self.cli("up", fail=True)
+        self.assertIn("probe failed", error)
+        self.assertNotIn("incorrect", error)
+        self.assertFalse(self.events.exists())
+        self.assertFalse((self.root / "sandbox-url").exists())
+        self.assertFalse((self.root / "env").exists())
+
+    def test_managed_data_cannot_be_redirected_to_an_external_sandbox(self):
+        process = self.up()
+        self.env["PERI_MINI_SANDBOX_URL"] = f"http://127.0.0.1:{self.ports[1]}"
+        self.assertIn("separate PERI_MINI_DATA", self.cli("up", fail=True))
+        self.cli("down")
+        process.communicate(timeout=5)
+        self.assertIn("separate PERI_MINI_DATA", self.cli("up", fail=True))
+
     def test_full_lifecycle(self):
         self.cli("preflight", "--offline")
         self.assertFalse(self.root.exists())
@@ -262,18 +383,33 @@ except (mini.MiniError, OSError) as exc:
         self.cli("reset", "--yes")
         self.assertFalse(self.root.exists())
 
-    def test_only_online_up_installs_and_startup_retries_a_transient_socket_error(self):
-        (self.bin / "pgboxdb").rename(self.bin / "bash")
-        self.env["TRANSIENT"] = "1"
-        for args in (("preflight",), ("preflight", "--offline"), ("up", "--offline")):
-            self.assertIn("install-pgboxdb.sh", self.cli(*args, fail=True))
+    def test_requires_pgboxdb_on_path_without_install_or_home_fallback(self):
+        legacy = self.home / ".local/share/peri-mini/pgboxdb/0.2.0"
+        (legacy / "bin").mkdir(parents=True)
+        (self.bin / "pgboxdb").rename(legacy / "bin/pgboxdb")
+        (legacy / "bin/postgres").symlink_to(self.bin / "postgres")
+        (legacy / "share").symlink_to(self.home / "share")
+        for command in ("bash", "curl", "mise"):
+            trap = self.bin / command
+            trap.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n(Path.home() / 'events').touch()\n")
+            trap.chmod(0o700)
+        for action in ("preflight", "up"):
+            for mode in ((), ("--offline",)):
+                error = self.cli(action, *mode, fail=True)
+                self.assertIn("missing from PATH", error)
+                self.assertIn("mise install --locked", error)
         self.assertFalse(self.events.exists())
+        self.assertFalse(self.password.exists())
+        self.env["PATH"] = str(legacy / "bin") + os.pathsep + str(self.bin)
+        self.cli("preflight")
+
+    def test_startup_retries_a_transient_socket_error(self):
+        self.env["TRANSIENT"] = "1"
         process = self.up(offline=False)
         self.assertTrue((self.home_db / "data/attempted").exists())
         self.cli("down")
         process.communicate(timeout=10)
         self.cli("preflight", "--offline")
-        self.assertEqual(self.events.read_text().count("install pgboxdb"), 1)
 
     def test_drain_timeout_retains_dependencies_and_can_retry(self):
         process = self.up()
@@ -325,7 +461,7 @@ except (mini.MiniError, OSError) as exc:
         (self.share / "base-cluster/global/pg_control").unlink()
         self.assertIn("complete PGBoxDB", self.cli("up", "--offline", fail=True))
         (self.bin / "pgboxdb").unlink()
-        self.assertIn("install-pgboxdb.sh", self.cli("up", "--offline", fail=True))
+        self.assertIn("mise install --locked", self.cli("up", "--offline", fail=True))
         self.assertFalse(self.events.exists())
         self.assertFalse((self.root / "env").exists())
 
@@ -335,6 +471,10 @@ except (mini.MiniError, OSError) as exc:
             error = self.cli("up", *mode, fail=True)
             self.assertIn(str(self.bin / "pgboxdb"), error)
             self.assertIn("0.2.0", error)
+            self.assertIn("mise install --locked", error)
+        del self.env["VERSION"]
+        (self.share / "dist.json").write_text('{"pgboxdb_version":"0.1.3"}')
+        self.assertIn("mise install --locked", self.cli("preflight", fail=True))
         self.assertFalse((self.root / "env").exists())
         self.assertFalse(self.home_db.exists())
 

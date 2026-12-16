@@ -312,6 +312,7 @@ impl ReactLLM for EchoLLM {
 | 启动 TUI / 组件预览 | `mise run dev -- --cwd=examples/minimal` / `mise run dev:tui -- --dump` |
 | 本地编译 / 带补丁的 Cargo | `mise run build` / `mise run cargo -- check --locked -p peri-tui` |
 | 本地检查 | `mise run check:changed`、`mise run hooks:install`、`mise run hooks` |
+| Linux 原生 Mini 与 Sandbox 发行 | `python3 scripts/test-mini.py`、`python3 scripts/test-mini-native.py`。按[原生发布路径](../reference/mini-native.md)解压后在两个服务目录分别执行 `mise install --locked`，运行 `python3 scripts/verification/mini_native.py --profiles <解压目录>` 校验连接和重启。 |
 | 本地 Rust 沙箱与 TypeScript SDK 联测（Linux / macOS） | `mise run test:sandbox-sdk`。可用 `PERI_SANDBOX_TEST_BIN` 指定已有二进制。覆盖范围见[验收记录](../verification/peri-sandbox-native-v1.md)。 |
 | 测试 / 后台全量检查 | `mise run test`、`mise run test:doc` / `mise run verify -- start`、`mise run verify -- read` |
 | 交叉编译 / sidecar | `mise -E cross tasks ls` / `mise run sidecar:build` |

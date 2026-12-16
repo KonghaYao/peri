@@ -19,7 +19,7 @@ Swarm 的 OpenAI 兼容客户端使用 npm `openai`，不是 `@peri-code/sdk`。
 
 ## 在本机启动 Mini
 
-已准备两个服务二进制与模型配置时，在仓库根目录执行 `mise run mini up`。启动、离线预置与备份见[本机手册](../docs/reference/swarm-mini.md)，容器配置见 [Mini Compose](../deploy/peri-swarm-mini/README.md)。
+已准备两个服务二进制与模型配置时，在仓库根目录执行 `mise -E mini install --locked` 后运行 `mise -E mini run mini up`。启动、离线预置与备份见[本机手册](../docs/reference/swarm-mini.md)，容器配置见 [Mini Compose](../deploy/peri-swarm-mini/README.md)。
 
 Mini 面向单个可信操作者。网关按会话 cwd 提供本机文件和终端工具，允许插件、stdio MCP、settings hooks 及 Cron。网关密钥可授权本机命令执行。请保持默认回环监听。Cluster 关闭这些来源，已有会话的关闭集也继续生效。托管工作区只保留远端文件和终端工具。Cron 还有下次触发、待交付或正在执行时，Mini 会保留宿主。
 

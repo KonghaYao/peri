@@ -30,6 +30,10 @@ RUN --mount=type=bind,source=deploy/images/apt.conf,target=/etc/apt/apt.conf.d/9
     mise -y bootstrap packages apply --manager apt \
     && rm -rf /var/lib/apt/lists/* \
     && mise install --locked
+COPY mise.mini.toml mise.mini.lock ./
+RUN export MISE_ENABLE_TOOLS="$MISE_ENABLE_TOOLS,http:pgboxdb" \
+    && mise -E mini install --locked http:pgboxdb \
+    && cp -a "$(mise -E mini where http:pgboxdb)" /opt/pgboxdb
 COPY . .
 
 # Reuse the release's frozen Bun build and Rust-side digest check. Runtime
@@ -67,10 +71,8 @@ RUN --mount=from=mise,source=/usr/local/bin/mise,target=/usr/local/bin/mise \
 
 # Install the same pinned, native distribution used on bare metal. Keep
 # the engine, share files, license and notices alongside the CLI.
-RUN --mount=type=bind,source=deploy/peri-swarm-mini/install-pgboxdb.sh,target=/tmp/install-pgboxdb.sh \
-    --mount=type=bind,source=deploy/peri-swarm-mini/pgboxdb.sha256,target=/tmp/pgboxdb.sha256 \
-    bash /tmp/install-pgboxdb.sh /opt/pgboxdb \
-    && chmod -R a+rX /opt/pgboxdb \
+COPY --from=build-peri-swarm /opt/pgboxdb /opt/pgboxdb
+RUN chmod -R a+rX /opt/pgboxdb \
     && ln -s /opt/pgboxdb/bin/pgboxdb /usr/local/bin/pgboxdb
 
 COPY --from=build-peri-swarm /out/peri-swarm /usr/local/bin/peri-swarm
@@ -92,6 +94,8 @@ ENV HOME=/var/lib/peri-swarm-mini \
 
 # Check the actual runtime libraries with the same UID as the service.
 RUN pgboxdb version >/dev/null \
+    && /opt/pgboxdb/bin/postgres --version >/dev/null \
+    && test -s /opt/pgboxdb/share/pgboxdb/base-cluster/global/pg_control \
     && node /usr/local/bin/peri-resources/workflow/*/dist/peri-workflow.js --help >/dev/null
 
 EXPOSE 8080

@@ -1,0 +1,11 @@
+[env]
+PERI_SWARM_BUN_BIND = '{{env.PERI_SWARM_BUN_BIND | default(value="127.0.0.1:8081")}}'
+PERI_SANDBOX_PUBLIC_BASE_URL = '{{env.PERI_SANDBOX_PUBLIC_BASE_URL | default(value="http://127.0.0.1:8081")}}'
+PERI_SWARM_SANDBOXES_ROOT = '{{env.PERI_SWARM_SANDBOXES_ROOT | default(value=env.HOME ~ "/.local/state/peri-sbx")}}'
+
+[tasks.doctor]
+run = "peri-sandbox doctor"
+
+[tasks.serve]
+raw = true
+run = "exec peri-sandbox serve"

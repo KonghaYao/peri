@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-#MISE description="Run the single-user Swarm Mini stack (up, preflight, status, logs, down, reset)"
-#MISE raw=true
-set -eu
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-exec python3 "$repo_root/scripts/mini.py" "$@"

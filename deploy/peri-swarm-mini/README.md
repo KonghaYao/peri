@@ -9,38 +9,38 @@ Bearer，保护模型配置和项目文件。多副本演练见 [Cluster Compose
 
 详细的启动、停止、恢复与故障排查见 [Mini 本机运行指南](../../docs/reference/swarm-mini.md)。
 
-在仓库根目录准备 Python 3、mise、`~/.peri/settings.json`（参照[模型模板](config/settings.example.json)），
-并把 `peri-sandbox` 和 `peri-swarm` 放入 PATH 或构建到 `target/release`。默认启用 SRT，
+Linux 可直接使用[原生发行包](../peri-mini-native/README.md)。从源码启动时，准备 mise 和
+`~/.peri/settings.json`（参照[模型模板](config/settings.example.json)），在仓库根目录执行以下命令。
+mise 安装 PGBoxDB 和 Sandbox。已有 `peri-swarm` 在 PATH 时可跳过构建。默认启用 SRT，
 Linux 需要 `bwrap`、`socat`、`bash` 和 `rg`，macOS 使用 `sandbox-exec`。
 
 ```bash
-scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox
-scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features
-mise run mini up
+mise -E mini install --locked
+mise -E mini run cargo build --locked --release -p peri-swarm --no-default-features --bin peri-swarm
+mise -E mini run mini preflight
+mise -E mini run mini up
 ```
 
 `up` 在前台运行。Mini 使用 [pgx.dev](https://pgx.dev/) 的 PGX，项目已更名为
 [PGBoxDB](https://github.com/pgrundev/pgboxdb)。本机与 Compose 使用相同的 0.2.0 发行包。
 启动器依次启动 PGBoxDB、创建两个持久库、启动 Sandbox 和网关，通过健康与依赖检查后才报告就绪。
-三个端口分别是回环地址上的 5432、8081、8080。首次在线启动会按需下载并校验发行包。
-按 Ctrl-C 退出，或在另一个终端运行下列命令。也可直接用 `python3 scripts/mini.py` 替代 `mise run mini`。
+三个端口分别是回环地址上的 5432、8081、8080。按 Ctrl-C 退出，或在另一个终端运行下列命令。
 
 ```bash
-mise run mini status
-mise run mini logs
-mise run mini down
+mise -E mini run mini status
+mise -E mini run mini logs
+mise -E mini run mini down
 ```
 
 状态目录默认是 `PERI_MINI_DATA=$HOME/.local/state/peri-mini`。其中 `env`（0600）保存自动生成的
 独立凭据，`machine-id` 持续标识本机，日志分别为 `pgboxdb.log`、`sandbox.log`、`gateway.log`。
-`down` 保留数据。**仅在明确要销毁本地状态且已备份后**使用 `mise run mini reset --yes`。
+`down` 保留数据。**仅在明确要销毁本地状态且已备份后**使用 `mise -E mini run mini reset --yes`。
 该命令只删除已停止、带 supervisor 标记的专用目录。首次启动前已存在状态或额外文件的目录
 不会自动获得标记，不能用此命令清空。后来在顶层加入额外文件也会阻止重置。
 
-离线部署时在同平台上执行 `bash deploy/peri-swarm-mini/install-pgboxdb.sh`，复制完整安装目录，
-将其中的 `bin` 加入 PATH。`mise run mini preflight --offline` 检查安装、配置与端口。
-`mise run mini up --offline` 要求已预置。模型和外部工具可能仍需联网。
-详情见[数据库选择](../../docs/reference/swarm-mini.md#数据库选择)。
+离线使用前完成上面的安装和构建。Mini 的 `preflight` 和 `up` 都只使用已安装的依赖，
+`--offline` 保留用于兼容旧命令。设置 `MISE_OFFLINE=1` 可让 mise 离线运行。
+模型和外部工具可能仍需联网。详见[离线预置与常见故障](../../docs/reference/swarm-mini.md#离线预置与常见故障)。
 
 ### 构建与配置预检
 
