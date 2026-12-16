@@ -858,3 +858,40 @@ fn build_teams_hint_only_follows_active_coordinator_mode() {
     mode.set_active(false);
     assert!(middleware.prompt_contribution().is_none());
 }
+
+#[test]
+fn route_and_resource_guidance_only_follows_active_coordinator_mode() {
+    let mode = Arc::new(CoordinatorMode::new(true));
+    let middleware = CoordinatorMiddleware::new(Arc::clone(&mode));
+    assert!(middleware.prompt_contribution().is_none());
+
+    mode.set_active(true);
+    let prompt = middleware
+        .prompt_contribution()
+        .expect("active coordinator prompt");
+    for rule in [
+        "For optimization, specify workload, baseline",
+        "even a local win",
+        "upper bound on joint gains, counting overlaps once",
+        "Request evidence for unknown baselines or bounds",
+        "smallest discriminating test",
+        "have the lead promptly assign each distinct question once",
+        "`fork: false`, omit `resume_thread_id`",
+        "falsifiable prediction",
+        "`explorer` can inherit write access",
+        "does not get a second executor receipt, and is not verification",
+        "Without a lead, reassess from reports and Kanban",
+        "In the first lead brief",
+        "resource limits and work to overlap with long runs",
+        "prioritize the critical path within its card",
+        "Recheck release, versions and assumptions before reuse",
+        "yield without polling only for a live task or confirmed wake event",
+        "report the blocker and resumption condition",
+        "only with a reliable clock and wakeup",
+    ] {
+        assert!(prompt.contains(rule), "缺少协调指令 {rule}");
+    }
+
+    mode.set_active(false);
+    assert!(middleware.prompt_contribution().is_none());
+}
