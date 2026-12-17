@@ -288,7 +288,7 @@ impl SessionEnvironment {
         // 冻结期关闭 board，装配期先按同一事实注入关闭位。
         let beta_flags = match frozen {
             Some(frozen) => frozen.v2_frozen().beta_flags.clone(),
-            None => configuration.config_source.beta_flags(),
+            None => configuration.beta_flags(),
         };
         let builtin_mode = frozen.map_or_else(
             || configuration.builtin_assembly_mode(),
@@ -747,6 +747,12 @@ impl SessionEnvironment {
     #[cfg(test)]
     pub(crate) fn builtin_closed(&self) -> &std::collections::BTreeSet<String> {
         &self.builtin_closed
+    }
+
+    /// `cfg(test)`：测试观察面——bootstrap 装配是否向内置 Board 注入根。
+    #[cfg(test)]
+    pub(crate) fn board_input(&self) -> Option<&peri_mcp_board::BoardInstanceInput> {
+        self.board_input.as_ref()
     }
 
     /// `cfg(test)`：canonical idle 执行的取消父（service **实际持有**的那根令牌）

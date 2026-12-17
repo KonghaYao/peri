@@ -10,6 +10,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use peri_acp_types::beta_flags::BetaFlagOrigin;
+use peri_acp_types::beta_flags::BetaFlagValue;
+use peri_acp_types::beta_flags::BetaFlags;
+use peri_acp_types::beta_flags::COORDINATOR_V1;
 use peri_acp_types::plugin::PluginLoadResult;
 use peri_acp_types::skills::SkillRoot;
 
@@ -54,6 +58,8 @@ pub(crate) struct PreparedConfiguration {
     pub(crate) config: Arc<PeriConfig>,
     pub(crate) provider: LlmProvider,
     builtin_assembly_mode: peri_acp_types::builtin_mcp::BuiltinAssemblyMode,
+    /// 旧会话接纳路径的 beta 投影覆盖（强制关闭 `coordinator-v1`）；其他路径为 `None`。
+    beta_flags_override: Option<BetaFlags>,
 }
 
 impl PreparedConfiguration {
@@ -76,11 +82,43 @@ impl PreparedConfiguration {
             config,
             provider,
             builtin_assembly_mode,
+            beta_flags_override: None,
         }
     }
 
     pub(crate) fn builtin_assembly_mode(&self) -> peri_acp_types::builtin_mcp::BuiltinAssemblyMode {
         self.builtin_assembly_mode
+    }
+
+    /// 本次准备的 beta 投影：旧会话接纳的显式覆盖优先，否则取本次配置来源快照。
+    /// 冻结与 bootstrap 装配共用同一投影，避免装配期与冻结期各读一份配置。
+    pub(crate) fn beta_flags(&self) -> BetaFlags {
+        self.beta_flags_override
+            .clone()
+            .unwrap_or_else(|| self.config_source.beta_flags())
+    }
+
+    /// 无冻结快照的旧会话按普通会话恢复：不因当前 `coordinator-v1` 开启而
+    /// 装配 Board 或激活 Coordinator；保留其它 flag 及其来源层元数据。
+    fn disable_coordinator_v1_for_legacy(&mut self) {
+        let mut entries: Vec<(String, BetaFlagValue)> = self
+            .config_source
+            .beta_flags()
+            .overrides()
+            .map(|(id, value)| (id.to_owned(), value))
+            .collect();
+        if let Some((_, value)) = entries.iter_mut().find(|(id, _)| id == COORDINATOR_V1) {
+            value.enabled = false;
+        } else {
+            entries.push((
+                COORDINATOR_V1.to_owned(),
+                BetaFlagValue {
+                    enabled: false,
+                    origin: BetaFlagOrigin::Global,
+                },
+            ));
+        }
+        self.beta_flags_override = Some(BetaFlags::from_values(entries));
     }
 }
 
@@ -161,6 +199,7 @@ impl PreparedSessionInputs {
         workspace_cwd: &str,
     ) -> Result<Self, AcpError> {
         let mut inputs = Self::prepare_scope(host, workspace_cwd, FrozenSource::Build)?;
+        inputs.configuration.disable_coordinator_v1_for_legacy();
         inputs.legacy = Some(LegacyAdoptionInputs {
             saved_cwd: PathBuf::from(saved_cwd),
         });
@@ -266,7 +305,7 @@ impl PreparedSessionInputs {
         // beta flag 投影：从本次选中的配置来源（快照）派生一次，随冻结载体传播
         // ——此后本会话（含 SubAgent）只消费该冻结值，执行路径不重读配置；生效项与
         // 来源层的装配诊断在会话环境装配点记录（`host/workspace.rs`）。
-        let beta_flags = self.configuration.config_source.beta_flags();
+        let beta_flags = self.configuration.beta_flags();
         let mut frozen = host
             .session_manager
             .build_frozen_data_with_deployment_closure(
