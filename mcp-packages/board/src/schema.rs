@@ -36,7 +36,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "key":id,"text":{"type":"string","description":"Scope, authorized inputs and writes, required evidence and acceptance criteria."},
                     "for":id,
                     "labels":{"type":"object","additionalProperties":{"type":"string"},
-                        "description":"kind, employment (contractor or employee), language, resource. Explicit delegate=research lets a non-review employee request up to four read-only follow-ups for themselves or contractors."},
+                        "description":"kind (default implementation; investigation, research, review and verification are read-only), employment (contractor or employee), language, resource. Explicit delegate=research lets a non-review employee request up to four read-only follow-ups for themselves or contractors."},
                     "needs":{"type":"array","maxItems":20,"items":{"oneOf":[id,{"type":"object","properties":{"key":id},"required":["key"],"additionalProperties":false}]}}
                 }
             }}

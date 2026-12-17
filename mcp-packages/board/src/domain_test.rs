@@ -492,6 +492,64 @@ async fn only_non_review_employee_receives_project_history() {
     assert!(thread["tasks"][0]["elapsedMs"].is_u64());
 }
 
+#[test]
+fn read_only_kind_policy_matches_scheduling_and_tool_contract() {
+    for kind in ["investigation", "research", "review", "verification"] {
+        assert!(crate::is_read_only_kind(kind), "{kind} must be read-only");
+    }
+    for kind in ["implementation", "unknown-kind"] {
+        assert!(
+            !crate::is_read_only_kind(kind),
+            "{kind} must not be read-only"
+        );
+    }
+}
+
+#[tokio::test]
+async fn investigation_tasks_are_parallel_readers() {
+    let b = Board::new().await;
+    let rows = b
+        .create(json!([
+            {"key":"a","text":"inspect a","labels":{"kind":"investigation"}},
+            {"key":"b","text":"inspect b","labels":{"kind":"investigation"}}
+        ]))
+        .await;
+    let _first = b.claim(&rows[0]).await;
+    let _second = b.claim(&rows[1]).await;
+    assert_eq!(b.poll().await["leases"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn investigation_and_implementation_remain_mutually_exclusive() {
+    let b = Board::new().await;
+    let rows = b
+        .create(json!([
+            {"key":"investigate","text":"inspect","labels":{"kind":"investigation"}},
+            {"key":"write-a","text":"write a"},
+            {"key":"write-b","text":"write b"}
+        ]))
+        .await;
+    let writer = b.claim(&rows[1]).await;
+    assert!(b
+        .request(
+            "BoardClaim",
+            json!({"taskId":rows[0]["id"],"claimId":"reader"})
+        )
+        .await
+        .is_err());
+    assert_eq!(b.poll().await["tasks"], json!([]));
+    b.complete(&writer, "saved").await;
+    let _reader = b.claim(&rows[0]).await;
+    assert!(b
+        .request(
+            "BoardClaim",
+            json!({"taskId":rows[2]["id"],"claimId":"writer-b"})
+        )
+        .await
+        .is_err());
+    assert_eq!(b.poll().await["tasks"], json!([]));
+}
+
 #[tokio::test]
 async fn resource_and_writer_contention_and_failed_retry() {
     let b = Board::new().await;

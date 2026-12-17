@@ -11,8 +11,17 @@ pub(super) fn review(kind: &str) -> bool {
     matches!(kind, "review" | "verification")
 }
 
+/// Board kinds that read the workspace without writing it. Unknown kinds are
+/// treated as writers so a new label never silently becomes parallel.
+pub fn is_read_only_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "investigation" | "research" | "review" | "verification"
+    )
+}
+
 fn readonly(root: &Message) -> bool {
-    review(label(root, "kind")) || label(root, "kind") == "research"
+    is_read_only_kind(label(root, "kind"))
 }
 
 pub(super) fn employment(root: &Message) -> &'static str {

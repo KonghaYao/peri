@@ -366,7 +366,7 @@ async fn implementation_tasks_inherit_full_subagent_tools_while_read_only_kinds_
         );
         consumer.stop().await;
     }
-    for kind in ["review", "verification", "research"] {
+    for kind in ["investigation", "review", "verification", "research"] {
         let f = Fixture::new(json!({"status":"completed","result":"PASS verified"}));
         f.wire.page.lock()["tasks"][0]["kind"] = json!(kind);
         f.wire.grant.lock()["kind"] = json!(kind);

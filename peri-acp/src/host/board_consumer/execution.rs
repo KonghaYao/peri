@@ -22,7 +22,7 @@ pub(super) struct Execution {
 }
 
 pub(super) fn read_only(kind: &str) -> bool {
-    matches!(kind, "review" | "verification" | "research")
+    peri_mcp_board::is_read_only_kind(kind)
 }
 
 fn read_only_tools() -> Vec<String> {
