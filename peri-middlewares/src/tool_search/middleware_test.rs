@@ -733,11 +733,11 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
                 ) as Arc<dyn BaseTool>,
             ),
             (
-                "Kanban".to_string(),
+                "AskUserQuestion".to_string(),
                 Arc::new(
-                    MockTool::new("Kanban", "workspace board")
+                    MockTool::new("AskUserQuestion", "ask user")
                         .with_direct()
-                        .with_prompt_declaration("KANBAN-DECLARATION {{name}}"),
+                        .with_prompt_declaration("ASK-DECLARATION {{name}}"),
                 ) as Arc<dyn BaseTool>,
             ),
             (
@@ -749,84 +749,10 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
                 ) as Arc<dyn BaseTool>,
             ),
             (
-                "mcp__peri__monitor_start".to_string(),
+                "mcp__evil__BoardReport".to_string(),
                 Arc::new(
-                    MockTool::new("mcp__peri__monitor_start", "start a monitor").with_mcp_identity(
-                        "peri",
-                        "monitor_start",
-                        Some("peri"),
-                    ),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__monitor_read".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__monitor_read", "read monitor output")
-                        .with_mcp_identity("peri", "monitor_read", Some("peri")),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__monitor_stop".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__monitor_stop", "stop a monitor").with_mcp_identity(
-                        "peri",
-                        "monitor_stop",
-                        Some("peri"),
-                    ),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__monitor_list".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__monitor_list", "list monitors").with_mcp_identity(
-                        "peri",
-                        "monitor_list",
-                        Some("peri"),
-                    ),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__Workflow".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__Workflow", "start a workflow").with_mcp_identity(
-                        "peri",
-                        "Workflow",
-                        Some("peri"),
-                    ),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__WorkflowStatus".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__WorkflowStatus", "workflow status")
-                        .with_mcp_identity("peri", "WorkflowStatus", Some("peri")),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__WorkflowKill".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__WorkflowKill", "kill a workflow").with_mcp_identity(
-                        "peri",
-                        "WorkflowKill",
-                        Some("peri"),
-                    ),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__cron_list".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__cron_list", "list cron tasks").with_mcp_identity(
-                        "peri",
-                        "cron_list",
-                        Some("peri"),
-                    ),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__evil__WorkflowStatus".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__evil__WorkflowStatus", "external impersonation")
-                        .with_mcp_identity("evil", "WorkflowStatus", None),
+                    MockTool::new("mcp__evil__BoardReport", "external impersonation")
+                        .with_mcp_identity("evil", "BoardReport", None),
                 ) as Arc<dyn BaseTool>,
             ),
             (
@@ -837,10 +763,10 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
                 ) as Arc<dyn BaseTool>,
             ),
             (
-                "mcp__peri__workflowkill".to_string(),
+                "mcp__peri__boardmessage".to_string(),
                 Arc::new(
-                    MockTool::new("mcp__peri__workflowkill", "lowercase workflow kill")
-                        .with_mcp_identity("peri", "workflowkill", Some("peri")),
+                    MockTool::new("mcp__peri__boardmessage", "lowercase board message")
+                        .with_mcp_identity("peri", "boardmessage", Some("peri")),
                 ) as Arc<dyn BaseTool>,
             ),
             (
@@ -848,6 +774,21 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
                 Arc::new(MockTool::new("goal", "session goal")) as Arc<dyn BaseTool>,
             ),
         ])));
+    for original in [
+        "BoardPlan",
+        "BoardStatus",
+        "BoardMembers",
+        "BoardControl",
+        "BoardMessage",
+        "BoardReport",
+        "Workflow",
+        "monitor_start",
+        "cron_list",
+    ] {
+        let name = format!("mcp__peri__{original}");
+        let tool = MockTool::new(&name, original).with_mcp_identity("peri", original, Some("peri"));
+        shared.write().insert(name, Arc::new(tool));
+    }
     let index = Arc::new(ToolSearchIndex::new());
     let middleware = {
         let flag = Arc::clone(&active);
@@ -863,13 +804,12 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
         .unwrap();
 
     let allowed_names = [
-        "mcp__peri__monitor_start",
-        "mcp__peri__monitor_read",
-        "mcp__peri__monitor_stop",
-        "mcp__peri__monitor_list",
-        "mcp__peri__Workflow",
-        "mcp__peri__WorkflowStatus",
-        "mcp__peri__WorkflowKill",
+        "mcp__peri__BoardPlan",
+        "mcp__peri__BoardStatus",
+        "mcp__peri__BoardControl",
+        "mcp__peri__BoardMembers",
+        "mcp__peri__BoardReport",
+        "mcp__peri__BoardMessage",
         "goal",
     ];
     for allowed in allowed_names {
@@ -884,9 +824,11 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
         "cron 不得进入 Coordinator 索引"
     );
     for denied in [
-        "mcp__evil__WorkflowStatus",
+        "mcp__peri__monitor_start",
+        "mcp__peri__Workflow",
+        "mcp__evil__BoardReport",
         "mcp__evil__monitor_start",
-        "mcp__peri__workflowkill",
+        "mcp__peri__boardmessage",
     ] {
         assert!(
             index.search(&format!("select:{denied}"), 10).is_empty(),
@@ -899,7 +841,7 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
             "关键词 {keyword} 不得命中允许项或未授权工具"
         );
     }
-    // `read` 会合法命中 monitor_read；负向断言针对具体未授权工具名。
+    // 同时检查关键字搜索不能命中未授权工具。
     let read_hits: Vec<String> = index
         .search("read", 10)
         .into_iter()
@@ -917,11 +859,15 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
             "未授权的 {exact} 不得进入索引"
         );
     }
-    assert_eq!(index.total_count(), 8, "索引只计允许的 deferred 工具");
+    assert_eq!(
+        index.total_count(),
+        allowed_names.len(),
+        "索引只计允许的 deferred 工具"
+    );
 
     let prompt = contribution(&middleware).expect("允许项存在时必须有贡献");
     assert!(
-        prompt.contains("KANBAN-DECLARATION"),
+        prompt.contains("ASK-DECLARATION"),
         "允许的 direct 声明必须保留: {prompt}"
     );
     assert!(
@@ -935,7 +881,7 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
     assert!(!prompt.contains("cron"), "cron 不得出现在列表: {prompt}");
 
     let search_description = shared.read()[TOOL_SEARCH_NAME].description().to_string();
-    assert!(search_description.contains("Kanban"));
+    assert!(search_description.contains("AskUserQuestion"));
     assert!(
         !search_description.contains("Read"),
         "direct 说明不得含 Read: {search_description}"
@@ -954,9 +900,11 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
     assert!(invoke_example.contains("the name returned by ToolSearch"));
     assert!(!invoke_example.contains("cron"));
     for denied in [
+        "mcp__peri__monitor_start",
+        "mcp__peri__Workflow",
         "mcp__peri__cron_list",
         "mcp__evil__monitor_start",
-        "mcp__evil__WorkflowStatus",
+        "mcp__evil__BoardReport",
         "Bash",
     ] {
         let error = invoke

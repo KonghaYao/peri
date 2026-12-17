@@ -127,7 +127,7 @@ impl SessionManager {
         meta_harness_state
             .disabled_middlewares
             .extend(deployment_closed.iter().cloned());
-        apply_kanban_flag_policy(&mut meta_harness_state, beta_flags);
+        apply_board_flag_policy(&mut meta_harness_state, beta_flags);
 
         // 波 4 演进（C2）：收集结果 = 执行面能力事实驱动的段落集合
         // （`prompt_policy`）——基础段（01-06 / 07_runtime / persona）与
@@ -249,74 +249,74 @@ pub(crate) fn derived_prompt_template(
     crate::prompt::PromptTemplate::new(state, &sections)
 }
 
-/// `coordinator-v1` 只控制默认装配：开启时关闭 Todo；flag 关闭时下线 kanban 能力与
-/// Coordinator。flag 开启但 kanban 已被部署/远端/bare 关闭时，保留 Todo 并关闭
+/// `coordinator-v1` 只控制默认装配：开启时关闭 Todo；flag 关闭时下线 board 能力与
+/// Coordinator。flag 开启但 board 已被部署/远端/bare 关闭时，保留 Todo 并关闭
 /// Coordinator（不把不可用能力伪装成可用）。
 ///
-/// MetaHarness 的显式关闭优先：flag 开启不得把用户显式关闭的 Kanban/Coordinator
+/// MetaHarness 的显式关闭优先：flag 开启不得把用户显式关闭的 Board/Coordinator
 /// 重新拉回链上；`coordinator_beta_enabled` 会据此让会话发布点不激活模式。
-pub(crate) fn apply_kanban_flag_policy(
+pub(crate) fn apply_board_flag_policy(
     state: &mut peri_acp_types::meta_harness::MetaHarnessState,
     beta_flags: &peri_acp_types::beta_flags::BetaFlags,
 ) {
-    apply_kanban_flag_policy_to_disabled(&mut state.disabled_middlewares, beta_flags);
+    apply_board_flag_policy_to_disabled(&mut state.disabled_middlewares, beta_flags);
 }
 
 /// 在派生关闭集的入口处应用同一 beta 策略（新会话 MCP 环境早于 frozen 构建）。
-pub(crate) fn apply_kanban_flag_policy_to_disabled(
+pub(crate) fn apply_board_flag_policy_to_disabled(
     disabled: &mut std::collections::HashSet<String>,
     beta_flags: &peri_acp_types::beta_flags::BetaFlags,
 ) {
     use peri_acp_types::meta_harness::ChainSlot;
 
-    // Mcp 槽位关闭时主链没有 MCP 工具面；kanban 作为其能力必须同步关闭。
-    if disabled.contains(ChainSlot::Mcp.name()) {
-        disabled.insert(KANBAN_CAPABILITY.to_string());
-    }
-
-    if beta_flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1) {
-        if kanban_closed(disabled) {
-            disabled.insert(ChainSlot::Coordinator.name().to_string());
-        } else {
-            disabled.insert(ChainSlot::Todo.name().to_string());
-        }
+    // Both faces must be available before closing Todo. An explicitly disabled
+    // Coordinator must never expose Board management to an ordinary session.
+    if beta_flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1)
+        && !disabled.contains(ChainSlot::Coordinator.name())
+        && !board_closed(disabled)
+    {
+        // Neither the tool chain nor the static prompt should advertise direct delegation.
+        disabled.insert(ChainSlot::Todo.name().to_owned());
+        disabled.insert(ChainSlot::SubAgent.name().to_owned());
     } else {
-        disabled.insert(KANBAN_CAPABILITY.to_string());
-        disabled.insert(ChainSlot::Coordinator.name().to_string());
+        disabled.insert(BOARD_CAPABILITY.to_owned());
+        disabled.insert(ChainSlot::Coordinator.name().to_owned());
     }
 }
 
-/// v5 能力键；与 builtin 能力表 `name: "kanban"` 同一身份。
-pub(crate) const KANBAN_CAPABILITY: &str = "kanban";
+/// v5 能力键；与 builtin 能力表 `name: "board"` 同一身份。
+pub(crate) const BOARD_CAPABILITY: &str = "board";
 
-fn kanban_closed(disabled: &std::collections::HashSet<String>) -> bool {
+fn board_closed(disabled: &std::collections::HashSet<String>) -> bool {
     use peri_acp_types::meta_harness::ChainSlot;
 
+    // All Board tools are deferred and need ToolSearch to be reachable.
     disabled.contains(ChainSlot::Mcp.name())
+        || disabled.contains(ChainSlot::ToolSearch.name())
         || peri_acp_types::builtin_mcp::closed_capability_names(disabled.iter().map(String::as_str))
-            .contains(KANBAN_CAPABILITY)
+            .contains(BOARD_CAPABILITY)
 }
 
-/// 命令面与 handler 可用的单一判定：kanban 能力启用（flag 开启且未被能力关闭集关闭）。
+/// 命令面与 handler 可用的单一判定：board 能力启用（flag 开启且未被能力关闭集关闭）。
 ///
 /// 只看冻结后的 `disabled_middlewares`，因此不会出现「命令可用但能力不在 router 上」。
-pub(crate) fn kanban_capability_enabled(
+pub(crate) fn board_capability_enabled(
     frozen: &crate::session::executor::FrozenSessionData,
 ) -> bool {
     frozen
         .v2_frozen()
         .beta_flags
         .is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1)
-        && !kanban_closed(&frozen.meta_harness().disabled_middlewares)
+        && !board_closed(&frozen.meta_harness().disabled_middlewares)
 }
 
-/// Coordinator 模式可用：kanban 能力启用且 Coordinator 槽位未被显式关闭。
+/// Coordinator 模式可用：board 能力启用且 Coordinator 槽位未被显式关闭。
 pub(crate) fn coordinator_beta_enabled(
     frozen: &crate::session::executor::FrozenSessionData,
 ) -> bool {
     use peri_acp_types::meta_harness::ChainSlot;
 
-    kanban_capability_enabled(frozen)
+    board_capability_enabled(frozen)
         && !frozen
             .meta_harness()
             .disabled_middlewares
@@ -340,9 +340,10 @@ pub(crate) fn restored_child_context(
         .into_iter()
         .map(ChainSlot::name)
         .chain(peri_middlewares::subagent::CHILD_ABSENT_BUILTIN_INSTANCES)
-        .chain(std::iter::once(
+        .chain([
+            BOARD_CAPABILITY,
             peri_agent::session::factory::RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED,
-        ))
+        ])
         .map(str::to_owned),
     );
     super::executor::FrozenSessionData::from_frozen_parts(

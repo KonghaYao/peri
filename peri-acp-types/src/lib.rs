@@ -31,7 +31,7 @@
 //! - `error` — 层边界错误契约（AgentError）
 //! - `permission` — 权限模式契约（PermissionMode/SharedPermissionMode）
 //! - `coordinator` — 会话级 Coordinator 模式开关（Active/BetaEnabled，内存态）
-//! - `kanban` — 工作区 Kanban 只读快照载荷（task → item）
+//! - `board` — 内置 Board 的用户视图
 //! - `agents` — agent 定义契约（AgentOverrides/AgentCapability）
 //! - `command` — slash 命令契约（PromptStopReason/CommandHandler/CommandContext）
 //! - `skills` — skill 契约（SkillSource/SkillRoot/SkillMetadata）
@@ -54,6 +54,7 @@ pub mod command;
 // 注册表顶层 re-export（Phase 2 消费方路径 `peri_acp_types::command_registry::*`，
 // 挂载本体在 command.rs 契约子模块区，避免双份模块实例）。
 pub use command::command_registry;
+pub mod board;
 pub mod compact;
 pub mod compact_reminder;
 pub mod configuration;
@@ -76,7 +77,6 @@ mod history_window_request;
 pub mod hooks;
 pub mod identity;
 pub mod interaction;
-pub mod kanban;
 pub mod mcp;
 pub mod mcp_apps;
 pub mod mcp_apps_facade;

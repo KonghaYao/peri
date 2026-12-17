@@ -840,20 +840,6 @@ genui-partial-state-unsupported = gen-ui: state actions are disabled while the b
 msg-tip-prefix =   ⎿  Tip: 
 msg-todo-available =  (available)
 
-# ---- Coordinator footer (kanban summary replaces todo rows) ----
-footer-kanban-loading = Loading workspace board…
-footer-kanban-empty = No tasks on this workspace board
-footer-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
-footer-kanban-skipped = { $count }/{ $total } skipped
-footer-kanban-stale = missing or conflicting receipt
-footer-kanban-disabled = Kanban is disabled for this session
-footer-kanban-error = Board unavailable: { $message }
-footer-kanban-task = { $title }
-footer-kanban-counts = { $tasks ->
-    [one] 1 task
-   *[other] { $tasks } tasks
-} · { $running } running
-footer-kanban-click-hint = click rows to toggle
 
 # ---- @image lines (image-p0-p1-spec §4 T4) ----
 # 用户气泡 `@image <path>` 行的 meta 行文案；$name 为文件名（hover 时为绝对路径），
@@ -1486,7 +1472,7 @@ panel-theme-daily-off = OFF
 panel-theme-download-label = download from github
 panel-theme-footer-hint =   Ctrl+T::daily({ $status })  Ctrl+D::{ $download }
 
-# ---- Workflow Panel kanban ----
+# ---- Workflow Panel ----
 workflow-loading-runs = Loading workflow runs
 workflow-no-runs = No workflow runs in current session
 workflow-footer-shortcuts = Tab::next-run · Shift+Tab::prev-run · ←/→::pane · ↑/↓::navigate · Enter::kill-run · Esc::close
@@ -1695,22 +1681,59 @@ mermaid-unsupported = Diagram is not drawn inline: { $reason }. Source is in the
 mermaid-open-diagram = View diagram
 mermaid-detail-copied = Diagram source copied.
 
-# ---- Kanban panel ----
-
-panel-title-kanban = Kanban
-panel-desc-kanban = Workspace task board
-panel-kanban-loading = Loading workspace board…
-panel-kanban-empty = No tasks on this workspace board
-panel-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
-panel-kanban-disabled = Kanban is disabled for this session
-panel-kanban-disabled-hint = Enable coordinator-v1 and start a new session
-panel-kanban-error = Board unavailable: { $message }
-panel-kanban-error-path =   at { $path }
-panel-kanban-task-header = { $title }  [{ $status } · { $priority } · { $updated }]
-panel-kanban-task-meta = id { $id } · assignee { $assignee } · depends { $depends } · attempts { $attempts }
-panel-kanban-task-blocked = blocked by { $blocked }
-panel-kanban-task-stale = stale dispatch reference
-panel-kanban-item = { $mark } { $text }
-panel-kanban-decode-error = Invalid board snapshot: { $message }
-panel-kanban-no-client = ACP client unavailable
-panel-kanban-no-session = No active session
+## Board
+board-tasks = Tasks
+board-discussion = Discussion
+board-members = Members
+board-inbox = Inbox
+board-count = tasks
+board-loading = Loading…
+board-sort-id = By ID
+board-sort-state = By state
+board-filter = Filter
+board-all = All
+board-claimed = Running
+board-ready = Ready
+board-waiting = Waiting
+board-failed = Failed
+board-blocked = Blocked
+board-completed = Done
+board-canceled = Canceled
+board-active = Active
+board-idle = Idle
+board-working = Working
+board-coordinator = Coordinator
+board-employee = Employee
+board-contractor = Contractor
+board-expand = Expand
+board-collapse = Collapse
+board-reopen = Reopen
+board-unblock = Unblock
+board-reply-hint = @name to ask a member directly. Click Send.
+board-reply = Reply
+board-send = Send
+board-cancel = Cancel
+board-open = Full thread
+board-log = View log
+board-more = More
+board-affects = Affects
+board-saving = Sending…
+board-long = Reply too long
+board-empty = No entries
+board-select = Select a task
+board-offline = Board unavailable
+board-denied = Permission denied
+board-disabled = Board disabled for this session
+board-invalid = Invalid request
+board-missing = Task not found
+board-refresh = Refresh
+board-state = State
+board-id = ID
+board-title = Task
+board-actor = Actor
+board-needs = Needs
+board-replies = Replies
+board-elapsed = Elapsed
+board-stale = Page expired
+board-history = Activity log
+board-view-thread = View thread

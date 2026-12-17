@@ -368,6 +368,50 @@ async fn test_resume_invalid_identity_is_a_typed_preflight_rejection() {
     assert!(rejection.message.contains("invalid thread id"));
 }
 
+#[tokio::test]
+async fn board_child_cannot_be_restarted_through_agent_even_by_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionFixture::open_in(dir.path()).await;
+    let cwd = store.workspace_cwd();
+    let parent_id = store
+        .create_thread(ThreadMeta::new_at(cwd.clone(), peri_time::now_wall()))
+        .await
+        .unwrap();
+    let parent = peri_agent::session::Session::new(
+        Arc::from(cwd.as_str()),
+        peri_agent::session::FrozenContext::builder().build(),
+        Some(parent_id.clone()),
+    );
+    let id = uuid::Uuid::now_v7().to_string();
+    super::preset_resumable_thread(
+        &store,
+        &id,
+        "workflow:board:task:1",
+        Some(&parent_id),
+        vec![BaseMessage::human("previous assignment")],
+    )
+    .await;
+    let tool = super::make_subagent_tool(vec![])
+        .with_session_resources(store.facade())
+        .with_parent_thread_id(parent_id)
+        .with_parent_session(parent.clone());
+    let error = tool
+        .invoke(
+            serde_json::json!({"resume_thread_id": id, "prompt":"resume without a lease"}),
+            super::preset_child_ctx(&id, &cwd),
+        )
+        .await
+        .unwrap_err();
+    let rejection = error
+        .downcast_ref::<peri_agent::tools::EffectiveToolError>()
+        .unwrap();
+    assert_eq!(
+        rejection.code,
+        peri_agent::tools::EffectiveToolErrorCode::PermissionDenied
+    );
+    assert!(rejection.message.contains("Board-managed"));
+}
+
 /// 校验：thread 状态 active（未正常收尾）→ Err（R-M4 文本）。
 /// title 用 "fork"——fork 路径不依赖 agent_def，可先于 resume 校验触达
 #[tokio::test]

@@ -612,3 +612,19 @@ async fn test_unstable_event_reminder_entry_marks_precede_content() {
     );
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn board_change_notification_carries_only_the_session_invalidation() {
+    let (tx, mut rx) = mpsc::channel(crate::kit::acp_bridge::BRIDGE_QUEUE_CAPACITY);
+    let owner = forward_notification(
+        &BridgeSink::direct(tx),
+        AcpNotification::BoardChanged {
+            session_id: "s1".into(),
+        },
+    )
+    .await;
+    assert!(owner.is_none());
+    let event = rx.try_recv().expect("board invalidation");
+    assert_eq!(event.active_session_id, "s1");
+    assert!(matches!(event.event, AcpEventData::BoardChanged));
+}

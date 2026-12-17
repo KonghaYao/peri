@@ -382,6 +382,9 @@ pub(crate) async fn cleanup_unpublished_restore(
     environment: Option<Arc<crate::host::workspace::SessionEnvironment>>,
 ) {
     let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
+    if let Some(environment) = &environment {
+        environment.stop_board_consumer().await;
+    }
     let _ = local.session_manager.close_session(session_id).await;
     if let Some(environment) = environment {
         let _ = environment.shutdown().await;

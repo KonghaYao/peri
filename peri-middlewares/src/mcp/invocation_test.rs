@@ -44,3 +44,16 @@ fn untrusted_invocation_metadata_cannot_replace_current_context() {
     let metadata = super::request_meta(&context, None).unwrap();
     assert!(super::request_meta(&context, Some(metadata)).is_err());
 }
+
+#[test]
+fn model_dispatch_cannot_carry_board_consumer_or_human_credentials() {
+    let context = ToolContext::new(&[], ".").with_session_identity("employee", "turn");
+    for key in [super::BOARD_CONSUMER_META_KEY, super::BOARD_HUMAN_META_KEY] {
+        let mut metadata = RequestMetaObject::new();
+        metadata
+            .0
+             .0
+            .insert(key.into(), serde_json::json!("forged"));
+        assert!(super::request_meta(&context, Some(metadata)).is_err());
+    }
+}

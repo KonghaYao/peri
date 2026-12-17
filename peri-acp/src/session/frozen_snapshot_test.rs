@@ -14,6 +14,7 @@ fn make_frozen() -> FrozenSessionData {
     disabled_middlewares.insert("web".to_string());
     // 与构造期一致：coordinator-v1 = on 时默认下线 Todo，恢复重放策略才是幂等的。
     disabled_middlewares.insert("TodoMiddleware".to_string());
+    disabled_middlewares.insert("SubAgentMiddleware".to_string());
     let context = peri_agent::session::FrozenContext {
         system_prompt: Arc::from("system-v1"),
         external_instructions: None,
@@ -211,10 +212,10 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
     // V1 旧 blob 缺 beta_flags 键 → 空投影（一切按 false），不按当前配置重建。
     assert!(restored.v2_frozen().beta_flags.is_empty());
     assert!(!restored.v2_frozen().beta_flags.is_enabled(SNAPSHOT_FLAG));
-    // 恢复必须按持久化的 flag（缺失 = off）重放 kanban 默认装配：旧快照没有
-    // 对应关闭项，若原样恢复会同时装配 Kanban 与 Todo。
+    // 恢复必须按持久化的 flag（缺失 = off）重放 board 默认装配：旧快照没有
+    // 对应关闭项，若原样恢复会同时装配 Board 与 Todo。
     let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("board"), "{disabled:?}");
     assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(!crate::session::coordinator_beta_enabled(&restored));
     // 旧 blob 缺行为策略键 → 两者按开关引入前的行为默认开启。
@@ -230,12 +231,12 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
 
 /// coordinator-v1 冻结值随快照恢复：flag-on 时重放 Todo 默认关闭，显式关闭仍然优先。
 #[test]
-fn restored_flag_on_snapshot_applies_kanban_policy_and_keeps_explicit_disables() {
+fn restored_flag_on_snapshot_applies_board_policy_and_keeps_explicit_disables() {
     let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
     let restored = crate::session::frozen_snapshot::decode_frozen_snapshot(&raw).unwrap();
     let disabled = &restored.meta_harness().disabled_middlewares;
     assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
-    assert!(!disabled.contains("kanban"), "{disabled:?}");
+    assert!(!disabled.contains("board"), "{disabled:?}");
     assert!(!disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(crate::session::coordinator_beta_enabled(&restored));
 
@@ -255,9 +256,9 @@ fn restored_flag_on_snapshot_applies_kanban_policy_and_keeps_explicit_disables()
     ));
 }
 
-/// flag 缺失的旧快照：恢复按 off 处理，不得把 Kanban 重新拉回链上。
+/// flag 缺失的旧快照：恢复按 off 处理，不得把 Board 重新拉回链上。
 #[test]
-fn restored_old_snapshot_without_kanban_flag_stays_off() {
+fn restored_old_snapshot_without_board_flag_stays_off() {
     let raw = r#"{"version":1,"data":{
         "system_prompt":"system-v1",
         "claude_md":"claude-v1",
@@ -271,14 +272,14 @@ fn restored_old_snapshot_without_kanban_flag_stays_off() {
         crate::session::frozen_snapshot::decode_frozen_snapshot(raw).expect("旧 V1 blob 必须可读");
     assert!(restored.v2_frozen().beta_flags.is_empty());
     let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("board"), "{disabled:?}");
     assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(!crate::session::coordinator_beta_enabled(&restored));
 }
 
 /// 显式 off 的旧快照与缺键同样处理：恢复后仍是关闭态，不升级为 on。
 #[test]
-fn restored_old_snapshot_with_explicit_kanban_off_stays_off() {
+fn restored_old_snapshot_with_explicit_board_off_stays_off() {
     let raw = r#"{"version":1,"data":{
         "system_prompt":"system-v1",
         "claude_md":"claude-v1",
@@ -296,7 +297,7 @@ fn restored_old_snapshot_with_explicit_kanban_off_stays_off() {
         .beta_flags
         .is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
     let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("board"), "{disabled:?}");
     assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(!crate::session::coordinator_beta_enabled(&restored));
 }
@@ -443,55 +444,36 @@ fn frozen_assembly_mode_survives_restore_and_old_snapshots_keep_v4_identity() {
     ));
 }
 
-/// 旧快照的 `"KanbanMiddleware"` 关闭键仍映射到 `kanban` 能力：flag 开启时保留
-/// Todo、关闭 Coordinator，且能力不可用。
 #[test]
-fn restored_legacy_kanban_key_still_closes_capability() {
+fn board_off_keeps_coordinator_off_after_restore() {
     let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
     let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    value["data"]["meta_harness"]["disabled_middlewares"] = serde_json::json!(["KanbanMiddleware"]);
+    value["data"]["meta_harness"]["disabled_middlewares"] = serde_json::json!(["board"]);
     let restored =
         crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()).unwrap();
-    let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("KanbanMiddleware"), "{disabled:?}");
-    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
-    assert!(!crate::session::kanban_capability_enabled(&restored));
+    assert!(!crate::session::board_capability_enabled(&restored));
     assert!(!crate::session::coordinator_beta_enabled(&restored));
 }
 
-/// 旧冻结 blob 的 `kanban-v1` 恢复时归一化为 `coordinator-v1`，新键生效。
 #[test]
-fn restored_legacy_kanban_flag_normalizes_to_coordinator() {
-    let raw = r#"{"version":1,"data":{
-        "system_prompt":"system-v1",
-        "claude_md":"claude-v1",
-        "claude_local_md":null,
-        "skill_summary":"skills-v1",
-        "date":"2026-09-01",
-        "language":null,
-        "meta_harness":{"section_overrides":{},"disabled_middlewares":[],"built_in_subagents_enabled":true},
-        "beta_flags":{"overrides":{"kanban-v1":{"enabled":true,"origin":"Global"}}}
-    }}"#;
-    let restored =
-        crate::session::frozen_snapshot::decode_frozen_snapshot(raw).expect("旧 blob 必须可读");
-    assert!(restored
-        .v2_frozen()
-        .beta_flags
-        .is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
-    assert_eq!(
-        restored
-            .v2_frozen()
-            .beta_flags
-            .overrides()
-            .collect::<Vec<_>>(),
-        vec![(
-            "coordinator-v1",
-            peri_acp_types::beta_flags::BetaFlagValue {
-                enabled: true,
-                origin: peri_acp_types::beta_flags::BetaFlagOrigin::Global,
+fn legacy_or_unknown_coordinator_backend_is_read_only() {
+    let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
+    for flag in ["coordinator-v1", "kanban-v1"] {
+        for protocol in [None, Some(2)] {
+            let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let data = &mut value["data"];
+            data["beta_flags"]["overrides"] = serde_json::json!({
+                (flag): {"enabled":true,"origin":"Global"}
+            });
+            if let Some(version) = protocol {
+                data["board_protocol"] = serde_json::json!(version);
+            } else {
+                data.as_object_mut().unwrap().remove("board_protocol");
             }
-        )]
-    );
-    assert!(crate::session::coordinator_beta_enabled(&restored));
+            assert!(matches!(
+                crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()),
+                Err(FrozenSnapshotError::BoardBindingRequired)
+            ));
+        }
+    }
 }

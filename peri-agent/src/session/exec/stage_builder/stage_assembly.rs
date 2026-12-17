@@ -293,8 +293,12 @@ pub fn build_stage_context(
         let manager = task_manager.clone();
         let mcp_pool = input.mcp_pool.clone();
         let session_id = session_id.clone();
+        // Board has its own durable claims and completion route. Suppress
+        // Goal auto-continuation, without creating a second PendingHandoff.
+        let coordinator = Arc::clone(&input.coordinator_mode);
         Some(Arc::new(move || {
-            manager.active_count() > 0
+            (coordinator.is_active() && coordinator.board_pending())
+                || manager.active_count() > 0
                 || mcp_pool
                     .as_ref()
                     .is_some_and(|pool| pool.has_active_tasks(&session_id))
@@ -315,7 +319,7 @@ pub fn build_stage_context(
                 coordinator_mode.is_active(),
                 mcp_busy,
             );
-            bounded_wait.should_wait(busy)
+            bounded_wait.should_wait(busy || coordinator_mode.board_wait_count() > 0)
         }))
     };
     let handoff_deadline: Option<Arc<dyn Fn() -> Option<tokio::time::Instant> + Send + Sync>> = {
@@ -502,7 +506,8 @@ pub fn build_stage_context(
         builder
     };
 
-    let context = builder.build();
+    let mut context = builder.build();
+    context.async_ctx.board_updates = input.coordinator_mode.board_wait_updates();
     input
         .retry_events
         .set_context(&session_id, &context.session.turn);

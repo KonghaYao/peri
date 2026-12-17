@@ -40,12 +40,6 @@ pub(crate) use restore::{
     cleanup_unpublished_restore, publication_test_hook, rollback_restore_publication,
 };
 
-pub(super) use session_lifecycle_dispatch::create_session_workflow_chain;
-
-pub(super) use session_lifecycle_dispatch::workflow_face_closed;
-
-pub(super) use session_lifecycle_dispatch::attach_session_workflow;
-
 pub(crate) fn handle_initialize(params: &Value, cfg: &AcpServerConfig) -> Result<Value, AcpError> {
     dispatch::validate_initialize(params)?;
     let peri_caps = super::session_caps::effective_peri_caps(cfg, params)?;

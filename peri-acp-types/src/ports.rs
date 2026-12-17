@@ -334,6 +334,11 @@ pub trait McpPoolPort: Any + Send + Sync {
         Err("MCP OAuth flow unavailable".into())
     }
 
+    /// Mark a Board worker for restricted workspace access before its first tool call.
+    fn register_board_child(&self, _session_id: &str) -> Result<(), String> {
+        Err("Board worker isolation is unavailable".into())
+    }
+
     fn bind_agent_session(
         &self,
         _session_id: &str,

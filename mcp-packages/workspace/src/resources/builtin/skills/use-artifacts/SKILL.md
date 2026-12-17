@@ -13,7 +13,7 @@ Artifacts are public HTML pages you upload to a hosting service. They have stabl
 ## When to use artifacts
 
 **Good artifact content:**
-- Progress panels / kanbans (task list with status)
+- Progress panels (task list with status)
 - Research reports and analysis (data + findings + recommendations)
 - Design docs / decision records (with context and rationale)
 - Data visualizations (tables, SVG charts, flow diagrams)

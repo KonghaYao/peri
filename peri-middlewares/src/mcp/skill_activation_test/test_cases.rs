@@ -796,7 +796,7 @@ mod coordinator_tool_face {
         )
         .await;
         let mut entries = skill_entries(Some(Arc::clone(&fx.registry)));
-        for name in ["Kanban", "Agent", "AskUserQuestion", "Read", "Bash"] {
+        for name in ["Agent", "AskUserQuestion", "Read", "Bash"] {
             entries.push(Arc::new(NamedTool(name)));
         }
         let catalog = coordinator_catalog(entries).await;

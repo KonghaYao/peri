@@ -46,6 +46,10 @@ pub const TASK_OWNER_META_KEY: &str = "peri/taskOwner";
 /// 宿主注入的 thread 归属键；恢复查询与任务过滤共用。
 pub const THREAD_OWNER_META_KEY: &str = "peri/threadOwner";
 
+/// Board 消费者令牌和用户界面发起会话，仅由受信宿主写入 MCP _meta。
+pub const BOARD_CONSUMER_META_KEY: &str = "peri/boardConsumer";
+pub const BOARD_HUMAN_META_KEY: &str = "peri/boardHuman";
+
 /// 宿主消费者令牌键；仅 workflow 回填通道接收。
 pub const WORKFLOW_CONSUMER_META_KEY: &str = "peri/workflowConsumer";
 
@@ -87,7 +91,7 @@ pub enum CapabilityStateRoot {
     WorkflowRuntime,
     /// Sandbox 工作区根，由 Sandbox Actor 持有（workspace）。
     SandboxWorkspace,
-    /// 宿主本地 workspace 看板根（`<workspace>/.peri/kanban`，kanban）。
+    /// 项目内嵌 Board，绑定范围由会话宿主提供。
     WorkspaceBoard,
 }
 
@@ -114,7 +118,7 @@ pub struct CapabilityHostInjection {
     pub task_owner_meta_key: Option<&'static str>,
     /// 宿主注入的 thread 归属键；仅 scoped 能力有值。
     pub thread_owner_meta_key: Option<&'static str>,
-    /// 宿主注入的消费者令牌键；仅 workflow 回填通道有值。
+    /// 宿主注入的消费者令牌键；供宿主工作消费者回填。
     pub consumer_meta_key: Option<&'static str>,
 }
 
@@ -259,7 +263,7 @@ pub enum CapabilityNameError {
 mod tools;
 
 use tools::{
-    ARTIFACT_CAPABILITY_TOOLS, CRON_CAPABILITY_TOOLS, KANBAN_CAPABILITY_TOOLS,
+    ARTIFACT_CAPABILITY_TOOLS, BOARD_CAPABILITY_TOOLS, CRON_CAPABILITY_TOOLS,
     MONITOR_CAPABILITY_TOOLS, WEB_CAPABILITY_TOOLS, WORKFLOW_CAPABILITY_TOOLS,
     WORKSPACE_CAPABILITY_TOOLS,
 };
@@ -505,28 +509,31 @@ declare_builtin_registry! {
             workflow: true,
         },
     },
-    Kanban {
-        name: "kanban",
-        legacy_instance: "kanban",
-        legacy_policy_key: "KanbanMiddleware",
+    Board {
+        name: "board",
+        legacy_instance: "board",
+        legacy_policy_key: "BoardMiddleware",
         dependencies: &["workspace"],
-        tools: KANBAN_CAPABILITY_TOOLS,
+        tools: BOARD_CAPABILITY_TOOLS,
         resources: CapabilityResourceSurface {
-            uri_prefixes: &["kanban://"],
-            static_resources: &["kanban://snapshot"],
+            uri_prefixes: &["board://"],
+            static_resources: &["board://changes"],
             resource_templates: &[],
             default_subscriptions: &[],
         },
-        host_injection: NO_HOST_INJECTION,
-        execution: in_process("host://kanban"),
+        host_injection: CapabilityHostInjection {
+            consumer_meta_key: Some(BOARD_CONSUMER_META_KEY),
+            ..NO_HOST_INJECTION
+        },
+        execution: in_process("host://board"),
         state: CapabilityState {
             credential_namespace: None,
             credential_keys: &[],
             state_root: CapabilityStateRoot::WorkspaceBoard,
         },
         inheritance: CapabilityInheritance {
-            subagent: true,
-            workflow: true,
+            subagent: false,
+            workflow: false,
         },
     },
 }
@@ -586,7 +593,7 @@ pub fn legacy_policy_keys() -> impl Iterator<Item = &'static str> + Clone {
 /// 关闭集的能力身份（依赖传递闭包）。
 ///
 /// 输入接受 v5 能力名与迁移期旧关闭键；被依赖能力关闭时，依赖它的能力也进入
-/// 关闭集，直到不动点。这样 `workspace` 关闭时 `kanban` 不会以“依赖缺失”
+/// 关闭集，直到不动点。这样 `workspace` 关闭时 `board` 不会以“依赖缺失”
 /// 让整个 router 启动失败。
 pub fn closed_capability_names<'a>(
     switches: impl IntoIterator<Item = &'a str>,

@@ -2,12 +2,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
-use super::footer_kanban::KanbanFooterTargetLine;
-use super::selection::WrappedLineInfo;
 use crate::components::spinner::verb;
 use crate::components::spinner::{SpinnerMode, SpinnerState};
 use crate::i18n;
-use crate::kit::kanban_snapshot::KanbanPanelState;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::button::{
@@ -114,10 +111,9 @@ pub(super) struct KeepGoingLayout {
     pub(super) width: u16,
 }
 
-/// footer 主体：Coordinator 激活时看板摘要优先占用原 todo 行，否则沿用 todo/idle。
+/// 协调模式的任务视图由独立区域负责。
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FooterBody<'a> {
-    Kanban(&'a KanbanPanelState),
     Todo(&'a [TodoItem]),
     Idle,
     Empty,
@@ -126,12 +122,11 @@ pub(super) enum FooterBody<'a> {
 pub(super) fn footer_body<'a>(
     coordinator_active: bool,
     todo_items: &'a [TodoItem],
-    kanban_state: &'a KanbanPanelState,
     is_loading: bool,
     has_summary: bool,
 ) -> FooterBody<'a> {
     if coordinator_active {
-        FooterBody::Kanban(kanban_state)
+        FooterBody::Empty
     } else if !todo_items.is_empty() {
         FooterBody::Todo(todo_items)
     } else if is_loading || has_summary {
@@ -141,95 +136,15 @@ pub(super) fn footer_body<'a>(
     }
 }
 
-/// 消息区吸底跟随锚点：`visual_rows` 是跟随态的可滚动高度，`content_rows` 是
-/// 锚点内容底（不含滚动 padding，供新输出指示器判定）。
-///
-/// 看板 footer 存在时只把 Kanban 块之前的 footer 前缀计入锚点（core + 前缀），
-/// 不把 padding 计入锚点：padding 属于完整内容末尾，计入会把看板首行拉进跟随视口。
-/// 无看板 footer 时 `visual_rows` 沿用完整总高度，与非 Coordinator 路径一致。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FollowAnchor {
-    pub(super) visual_rows: usize,
-    pub(super) content_rows: usize,
-}
-
-/// 计算吸底跟随锚点。`kanban_start_line` 是看板块首行（含其前置空行）在
-/// `footer_lines` 中的逻辑行索引；`None` 表示当前 footer 不是看板 body。
-pub(super) fn follow_anchor(
-    core_rows: usize,
-    footer_rows: usize,
-    footer_wrap_map: &[WrappedLineInfo],
-    kanban_start_line: Option<usize>,
-    total_rows: usize,
-) -> FollowAnchor {
-    let content_rows = match kanban_start_line {
-        Some(0) => core_rows,
-        Some(start) => {
-            let prefix_rows = footer_wrap_map
-                .get(start - 1)
-                .map_or(0, |entry| entry.visual_end);
-            core_rows.saturating_add(prefix_rows)
-        }
-        None => core_rows.saturating_add(footer_rows),
-    };
-    let visual_rows = if kanban_start_line.is_some() {
-        content_rows
-    } else {
-        total_rows
-    };
-    FollowAnchor {
-        visual_rows,
-        content_rows,
-    }
-}
-
-/// footer 看板块：先留一行空行与上方 spinner/耗时行分开，再渲染摘要。
-/// 摘要不设固定行数上限，随内容自然展开并由消息区滚动承载。
-/// 返回逐行点击目标；`line_index` 已把顶部空行计入。
-pub(super) fn push_kanban_lines(
-    lines: &mut Vec<Line<'static>>,
-    state: &KanbanPanelState,
-) -> Vec<KanbanFooterTargetLine> {
-    let base = lines.len();
-    lines.push(Line::from(""));
-    let summary = super::footer_kanban::render_kanban_summary(state);
-    let targets = summary
-        .targets
-        .iter()
-        .enumerate()
-        .filter_map(|(index, target)| {
-            target.clone().map(|target| KanbanFooterTargetLine {
-                line_index: base + index + 1,
-                target,
-            })
-        })
-        .collect();
-    lines.extend(summary.lines);
-    targets
-}
-
-/// 构建 footer 行 + keepgoing 按钮布局信息 + 看板逐行点击目标。
-///
-/// `keepgoing_blocked` 为 true 时按钮以禁用样式渲染（防抖中，不可点击）。
-/// 返回 `(lines, layout, has_content, kanban_targets, kanban_start_line)`：layout 仅在按钮实际渲染时存在；
-/// `has_content` 表示 footer 是否有实质内容（loading / summary / todo / 看板），
-/// 供调用方区分"footer 常驻占位"与"真实内容"（如 Welcome 空态判定）；
-/// `kanban_start_line` 非空表示当前 footer body 是看板，其值是看板块首行索引。
+/// 构建 footer、继续按钮位置与是否包含实质内容。
 pub(super) fn build_footer_lines(
     hooks: &mut Hooks,
     is_loading: bool,
     todo_items: &[TodoItem],
-    kanban_state: &KanbanPanelState,
     coordinator_active: bool,
     keepgoing_blocked: bool,
     vis_width: u16,
-) -> (
-    Vec<Line<'static>>,
-    Option<KeepGoingLayout>,
-    bool,
-    Vec<KanbanFooterTargetLine>,
-    Option<usize>,
-) {
+) -> (Vec<Line<'static>>, Option<KeepGoingLayout>, bool) {
     let theme = THEME_ATOM.state();
     let theme = std::sync::Arc::clone(&theme.read());
     let semantic = theme.semantic;
@@ -285,15 +200,17 @@ pub(super) fn build_footer_lines(
     }
 
     let has_summary = *summary_elapsed_ms.read() > 0;
-    let has_content = is_loading || has_summary || !todo_items.is_empty() || coordinator_active;
+    let has_content = is_loading || has_summary || (!coordinator_active && !todo_items.is_empty());
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut keepgoing_layout: Option<KeepGoingLayout> = None;
-    // footer 常驻：spinner 组件永远渲染在消息区下方（active 动画 / summary / idle 静止图标）。
+    // 普通模式 footer 常驻：spinner 组件永远渲染在消息区下方（active 动画 / summary / idle 静止图标）。
     // [Why] 无早退——恢复历史（rewind/session new）会清零 summary，若此时 idle 且无 todo，
     // 旧实现提前返回空导致 spinner 组件整体消失（hidden），违背 active/inactive 二态约定。
-    lines.push(Line::from(""));
-    lines.push(Line::from(""));
+    if !coordinator_active {
+        lines.push(Line::from(""));
+        lines.push(Line::from(""));
+    }
     if is_loading {
         let token_count = crate::kit::atoms::SPINNER_TOKEN_COUNT.get();
         let summary = crate::kit::atoms::PREDICTION.state().read().summary.clone();
@@ -361,19 +278,7 @@ pub(super) fn build_footer_lines(
             lines.push(summary_line);
         }
     }
-    let mut kanban_targets = Vec::new();
-    let mut kanban_start_line = None;
-    match footer_body(
-        coordinator_active,
-        todo_items,
-        kanban_state,
-        is_loading,
-        has_summary,
-    ) {
-        FooterBody::Kanban(state) => {
-            kanban_start_line = Some(lines.len());
-            kanban_targets = push_kanban_lines(&mut lines, state);
-        }
+    match footer_body(coordinator_active, todo_items, is_loading, has_summary) {
         FooterBody::Todo(items) => lines.extend(render_todo_lines(items)),
         FooterBody::Idle => {
             // idle：静止图标 + 默认 verb 占位（inactive 态）。todo/summary 存在时本身即为占位内容。
@@ -384,14 +289,10 @@ pub(super) fn build_footer_lines(
         }
         FooterBody::Empty => {}
     }
-    lines.push(Line::from(""));
-    (
-        lines,
-        keepgoing_layout,
-        has_content,
-        kanban_targets,
-        kanban_start_line,
-    )
+    if !coordinator_active {
+        lines.push(Line::from(""));
+    }
+    (lines, keepgoing_layout, has_content)
 }
 
 #[cfg(test)]

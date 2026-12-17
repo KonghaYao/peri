@@ -11,7 +11,7 @@ use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::meta_harness::ExecutionProfile;
 use peri_agent::messages::{BaseMessage, ToolCallRequest};
 use peri_agent::tools::BaseTool;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::tests::HostFixture;
 use crate::mcp::builtin::{context::BuiltinInstanceContext, runtime};
@@ -29,18 +29,17 @@ struct Workspace {
 }
 
 impl Workspace {
-    async fn connect(cwd: &Path, root: &Path) -> Self {
+    async fn connect(cwd: &Path) -> Self {
         let server = BUILTIN_V5_SERVER_NAME;
         let context = BuiltinInstanceContext::new(cwd.to_string_lossy().into_owned())
-            .with_workspace_root(root.to_path_buf())
             .with_workspace_resources(peri_mcp_workspace::WorkspaceResourcesInput::new());
         let env = HashMap::from([(
             BUILTIN_V5_CAPABILITIES_ENV.to_string(),
-            "workspace,kanban".to_string(),
+            "workspace".to_string(),
         )]);
         let (io, supervisor) =
             runtime::spawn_builtin_transport_with_context(server, &context, &env)
-                .expect("workspace and kanban")
+                .expect("workspace")
                 .into_parts();
         let service = client::serve_client_auto(
             io,
@@ -79,15 +78,6 @@ impl Workspace {
         }
     }
 
-    async fn board(&self, args: Value) -> Value {
-        let text = self
-            .pool
-            .call_instance_tool("kanban", "Kanban", args, None)
-            .await
-            .expect("Kanban tools/call");
-        serde_json::from_str(&text).expect("kanban JSON")
-    }
-
     async fn close(mut self) {
         self.pool.clients.write().clear();
         let _ = self
@@ -105,13 +95,10 @@ impl Workspace {
     }
 }
 
-const BOARD_MARKER: &str = "shared-task-visible-through-query";
 const FILE_MARKER: &str = "brief-available-only-through-read";
 const DECOY: &str = "wrong-brief-from-working-directory";
 const BRIEF: &str = "docs/brief.md";
-const ITEM: &str = "implement selected check";
-const OTHER_ITEM: &str = "inspect unrelated check";
-const WORKER_DONE: &str = "worker-confirmed-board-and-brief";
+const WORKER_DONE: &str = "worker-confirmed-brief";
 const LEAD_DONE: &str = "lead-received-worker-confirmation";
 
 #[derive(Debug)]
@@ -165,54 +152,18 @@ impl Script {
             prompt: prompt.clone(),
             messages: messages.clone(),
         });
-        // 只有脚本模型知道这两句简短交接语的写法。没有向模型工厂注入卡片信息。
-        let Some((assignment, path)) = prompt.split_once("\nRead ") else {
+        // 普通 lead 仍可按公开文件交接。子 Agent 不应取得项目调度权限。
+        let Some((_, path)) = prompt.split_once("\nRead ") else {
             return test_support::text_events("missing file reference");
         };
-        let mut ids = assignment.split_whitespace().skip(1);
-        let Some(task) = ids.next() else {
-            return test_support::text_events("missing card reference");
-        };
         match (self.lead, self.turn.fetch_add(1, Ordering::SeqCst)) {
-            (_, 0) => test_support::tool_events(vec![
-                ToolCallRequest::new(
-                    "card-read",
-                    "Kanban",
-                    json!({"action":"get_task","task_id":task,"view":"full"}),
-                ),
-                ToolCallRequest::new("brief-read", "Read", json!({"file_path":path})),
-            ]),
-            (lead, 1) if messages.contains(FILE_MARKER) => {
-                let card = history.iter().find_map(|message| match message {
-                    BaseMessage::Tool {
-                        is_error: false, ..
-                    } => {
-                        // The model sees the MCP payload followed by a separate
-                        // execution status line. Read only the returned JSON object.
-                        message.content().lines().find_map(|line| {
-                            serde_json::from_str::<Value>(line)
-                                .ok()
-                                .filter(|card| card["task"]["id"] == task)
-                        })
-                    }
-                    _ => None,
-                });
-                let Some(card) = card else {
-                    return test_support::text_events("missing task details");
-                };
-                let selected = &card["task"]["items"][0];
-                let item = selected["id"].as_str().unwrap();
-                if !lead {
-                    if ids.next() != Some(item) || selected["text"] != ITEM {
-                        return test_support::text_events("wrong acceptance item");
-                    }
-                    return test_support::tool_events(vec![ToolCallRequest::new(
-                        "board-read",
-                        "Kanban",
-                        json!({"action":"query"}),
-                    )]);
-                }
-                let prompt = format!("Implement {task} {item}\nRead {path}");
+            (_, 0) => test_support::tool_events(vec![ToolCallRequest::new(
+                "brief-read",
+                "Read",
+                json!({"file_path":path}),
+            )]),
+            (true, 1) if messages.contains(FILE_MARKER) => {
+                let prompt = format!("Implement check\nRead {path}");
                 test_support::tool_events(vec![ToolCallRequest::new(
                     "assign-work",
                     "Agent",
@@ -220,9 +171,7 @@ impl Script {
                 )])
             }
             (true, _) if messages.contains(WORKER_DONE) => test_support::text_events(LEAD_DONE),
-            (false, _) if messages.contains(BOARD_MARKER) && messages.contains(FILE_MARKER) => {
-                test_support::text_events(WORKER_DONE)
-            }
+            (false, _) if messages.contains(FILE_MARKER) => test_support::text_events(WORKER_DONE),
             _ => test_support::text_events("no confirmation yet"),
         }
     }
@@ -230,7 +179,7 @@ impl Script {
 test_support::fixture_model_impl!(Script);
 
 #[tokio::test]
-async fn kanban_lead_delegates_one_item_and_collects_worker_evidence() {
+async fn standalone_lead_delegates_brief_and_collects_worker_evidence() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let cwd = path.join("package");
@@ -238,36 +187,15 @@ async fn kanban_lead_delegates_one_item_and_collects_worker_evidence() {
     std::fs::write(path.join(BRIEF), FILE_MARKER).unwrap();
     std::fs::create_dir_all(cwd.join("docs")).unwrap();
     std::fs::write(cwd.join(BRIEF), DECOY).unwrap();
-    let workspace = Workspace::connect(&cwd, path).await;
+    let workspace = Workspace::connect(&cwd).await;
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let host = HostFixture::open_in_with_host(&cwd, "kanban-root", |host| {
+    let host = HostFixture::open_in_with_host(&cwd, "lead-root", |host| {
         host.mcp_pool = Some(workspace.pool.clone());
         host.bg_event_sender = Some(events);
     })
     .await;
-    workspace
-        .board(json!({"action":"create_task","title":BOARD_MARKER}))
-        .await;
-    let task = workspace
-        .board(json!({
-            "action":"create_task","title":"Project checks",
-            "acceptance":[ITEM,OTHER_ITEM]
-        }))
-        .await;
-    let task_id = task["task"]["id"].as_str().unwrap().to_string();
-    workspace
-        .board(json!({
-            "action":"update_task", "task_id":task_id, "status":"ready"
-        }))
-        .await;
-    let detail = workspace
-        .board(json!({
-            "action":"get_task", "task_id":task_id, "view":"full"
-        }))
-        .await;
-    let selected = detail["task"]["items"][0]["id"].as_str().unwrap();
     let brief = path.join(BRIEF);
-    let prompt = format!("Lead {task_id}\nRead {}", brief.display());
+    let prompt = format!("Lead check\nRead {}", brief.display());
     let calls = Arc::new(Mutex::new(Vec::new()));
     let observed = calls.clone();
     let models = AtomicUsize::new(0);
@@ -297,7 +225,7 @@ async fn kanban_lead_delegates_one_item_and_collects_worker_evidence() {
             None,
         ),
     );
-    for field in ["kanban", "brief_file", "item_id"] {
+    for field in ["board", "brief_file", "taskId"] {
         assert!(tool.parameters()["properties"].get(field).is_none());
     }
     let root_messages = [BaseMessage::human(vec![
@@ -342,19 +270,17 @@ async fn kanban_lead_delegates_one_item_and_collects_worker_evidence() {
     assert_eq!(lead.prompt, prompt);
     assert_eq!(
         worker.prompt,
-        format!("Implement {task_id} {selected}\nRead {}", brief.display())
+        format!("Implement check\nRead {}", brief.display())
     );
     for call in [lead, worker] {
-        assert!(call.tools.iter().any(|tool| tool == "Kanban"));
+        assert!(!call
+            .tools
+            .iter()
+            .any(|tool| tool.starts_with("mcp__peri__Board")));
         assert!(call.tools.iter().any(|tool| tool == "Read"));
         assert_eq!(call.tools.iter().any(|tool| tool == "Agent"), call.lead);
-        assert!(!call.messages.contains(ITEM));
-        assert!(!call.messages.contains(OTHER_ITEM));
-        assert!(!call.messages.contains("Project checks"));
-        assert!(!call.messages.contains(BOARD_MARKER));
         assert!(!call.messages.contains(FILE_MARKER));
     }
-    assert!(!lead.messages.contains(selected));
     assert!(calls.iter().all(|call| !call.messages.contains(DECOY)));
     let lead_id = completion.child_thread_id.as_deref().unwrap();
     assert!(receipt.contains(lead_id));

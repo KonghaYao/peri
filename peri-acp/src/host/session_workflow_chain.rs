@@ -1,36 +1,19 @@
-//! Workflow agent 装配面薄壳（p1-wa 收口）。
-//!
-//! 执行体已随 p1-wa 物理迁入 `peri_agent::agent::workflow`（`agent.rs` /
-//! `factory.rs`——session 运行单元归 Agent 层，§2）；中间件链 / 工具 /
-//! tool resolver / session 级 WorkflowMiddleware 装配经
-//! [`peri_agent::agent::workflow::WorkflowAgentFactory`] 端口注入（peri-middlewares 实现，ACP 宿主
-//! 装配点注入）。
-//!
-//! 本模块保留 ACP 装配面职责（§0 边 2：ACP 不再持有 middlewares/workflow
-//! 引用——`scripts/import-exemptions.conf` 的 L5 豁免随本任务移除）：
-//!
-//! 1. `create_session_workflow_chain`：session 级 workflow 装配编排
-//!    （executor 构造 + progress channel + `WorkflowRuntime` 创建；旧链
-//!    middleware 端口已随 P5 删除，运行时是 MCP 实例与消费者的共享状态）；
-//! 2. 注入面构造 helpers（provider/peri_config 投影模型工厂、publish hook、
-//!    forwarder launcher、system prompt fallback）——构造点收敛在本模块，
-//!    防注入面漂移（`host/requests.rs` / `host/stdio` 装配面共用）。
+//! Shared Agent executor assembly for Workflow and Board. Workflow alone
+//! owns its progress stream and script runtime. Board execution inherits
+//! the session's approval broker and the same live permission mode.
 
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use peri_acp_types::agents::AgentOverrides;
-use peri_acp_types::mcp_skills::McpSkillRegistry;
 use peri_acp_types::ports::AgentCatalogPort;
 use peri_acp_types::workflow::AgentExecutor;
 use peri_acp_types::workflow::ProgressEvent;
 use peri_agent::agent::workflow;
 use peri_agent::agent::workflow::WorkflowAgentContext;
-use peri_agent::agent::workflow::WorkflowAgentFactory;
 use peri_agent::agent::workflow::WorkflowAgentPromptBuilder;
 use peri_agent::agent::workflow::WorkflowModel;
 use peri_agent::agent::workflow::WorkflowModelFactory;
-use peri_agent::agent::workflow::WorkflowPublishHook;
 use peri_agent::agent::workflow::WorkflowSystemPromptFallback;
 use peri_agent::session::exec::executor_helpers::ForwarderLauncherFn;
 
@@ -186,8 +169,7 @@ pub(crate) fn build_workflow_agent_prompt_builder(
 
 /// workflow agent 链能力事实（H2）：与调用点实际注入的 broker / permission_mode
 /// 及冻结 disabled 集合同源（`build_workflow_middlewares` 的条件镜像，parity
-/// 测试锁定）。生产调用点的 broker/permission_mode 恒 None ⇒ 审批通道无效
-/// （`PermissionMiddleware::disabled()`），workflow prompt 因此不声明 10_hitl。
+/// 测试锁定）。审批能力只在对应宿主提供 broker 和 permission mode 时声明。
 pub(crate) fn workflow_capabilities(
     disabled: &std::collections::HashSet<String>,
     broker_present: bool,
@@ -223,59 +205,26 @@ pub(crate) fn project_workflow_system_prompt(
     template.render(&env, agent_catalog)
 }
 
-/// 会话 workflow 装配结果：运行时与执行依赖。
-///
-/// 执行依赖（executor）是该会话 workflow agent 的唯一执行入口
-/// （消费者 `WorkflowTaskConsumer` 经运行时消费任务并调用它，design §5.5）；
-/// `runtime` 绑定进 builtin `workflow` 实例槽位，MCP 工具/资源面与消费者共享同一份
-/// 状态；完成结果通过 MCP 资源投影为 Defer 唤醒主循环。
-pub(crate) struct SessionWorkflowChain {
-    pub(crate) runtime: Arc<peri_mcp_workflow::WorkflowRuntime>,
-    pub(crate) executor: Arc<dyn AgentExecutor>,
-}
-
-/// 创建 session 级 workflow 装配链（session/new / load / resume 共用，GAP-05）。
-///
-/// 编排：构造 executor（`WorkflowAgentContext` 注入面）+ progress 通道 +
-/// `WorkflowRuntime`（领域控制面，P5 起是唯一权威；旧链 middleware 已删除）。
-/// 返回链路（运行时与执行依赖）；调用方随后经
-/// `attach_session_workflow` 绑定实例槽位并启动消费者。
-///
-/// 事件发布：session 级路径与迁移前一致（`controller: None`），不启用事件
-/// 发布——publish_hook 传 None，workflow 事件仅由内部 handler 消费
-/// （usage/progress），不进入协议化事件流。TUI/stdio 主会话 session/new 均
-/// 走此路径。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_session_workflow_chain(
-    provider: Arc<RwLock<LlmProvider>>,
-    peri_config: &RwLock<PeriConfig>,
+/// Both consumers use the same model and frozen inputs. Passing an approval
+/// broker here never enables a disabled Workflow MCP instance.
+pub(crate) fn create_session_executor(
+    cfg: &super::AcpServerConfig,
     cwd: &str,
     session_id: &str,
     frozen_data: &FrozenSessionData,
-    middleware_factory: Arc<dyn WorkflowAgentFactory>,
-    publish_hook: Option<WorkflowPublishHook>,
-    agent_catalog: Arc<dyn AgentCatalogPort>,
-    mcp_skill_registry: Option<Arc<McpSkillRegistry>>,
-    session_resources: Arc<dyn peri_acp_types::session_resources::SessionResources>,
-    transport_route: Option<peri_acp_types::model::ModelTransportRoute>,
-) -> SessionWorkflowChain {
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>>,
+) -> Arc<dyn AgentExecutor> {
+    let agent_catalog = Arc::clone(&cfg.agent_catalog);
     let prepared =
         crate::session::prepare_derived_environment(frozen_data, cwd, agent_catalog.as_ref());
     let frozen_data = &prepared;
-    let compact_config = super::compact_config::load_compact_config(&peri_config.read());
-    let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
-    // H2：workflow agent 链的能力事实——与下面传入的 broker / permission_mode
-    // 及冻结 disabled 集合同源（`build_workflow_middlewares` 的条件镜像，
-    // parity 测试锁定）。本构造点的 broker/permission_mode 恒 None ⇒ 审批
-    // 通道无效（`PermissionMiddleware::disabled()`），因此 workflow prompt 不
-    // 声明 10_hitl；不再依赖「按执行类型过滤某段」的第二份名单。
-    let workflow_broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>> = None;
-    let workflow_permission_mode: Option<Arc<peri_acp_types::permission::SharedPermissionMode>> =
-        None;
+    let compact_config = super::compact_config::load_compact_config(&cfg.peri_config.read());
+    let permission_mode = broker.as_ref().map(|_| Arc::clone(&cfg.permission_mode));
     let workflow_capabilities = workflow_capabilities(
         &frozen_data.meta_harness().disabled_middlewares,
-        workflow_broker.is_some(),
-        workflow_permission_mode.is_some(),
+        broker.is_some(),
+        permission_mode.is_some(),
     );
     // H2：生产传入的 system prompt 必须是**按 workflow 能力投影**后的冻结输入
     // 重建（不是主会话冻结字节的复制——那会把 workflow 链不具备的审批/提问/
@@ -286,16 +235,16 @@ pub(crate) fn create_session_workflow_chain(
         agent_catalog.as_ref(),
         cwd,
     );
-    let wf_executor = workflow::create_executor(WorkflowAgentContext {
+    workflow::create_executor(WorkflowAgentContext {
         cwd: cwd.to_string(),
         frozen_claude_md: frozen_data.claude_md().map(|s| s.to_string()),
         frozen_claude_local_md: frozen_data.claude_local_md().map(|s| s.to_string()),
         frozen_skill_summary: frozen_data.skill_summary().map(|s| s.to_string()),
         // W4b（F4/J5）：workflow agent 的技能来源 = 会话级 MCP registry（与主链
         // 同一份）；None = 未装配技能面（如 print/无会话 registry）。
-        mcp_skill_registry,
+        mcp_skill_registry: cfg.session_manager.mcp_skill_registry_for(session_id),
         session_id: Some(session_id.to_string()),
-        session_resources: Some(session_resources),
+        session_resources: Some(Arc::clone(&cfg.session_resources)),
         compact_config: Some(compact_config),
         cancel: None,
         // H2：按 workflow 能力投影重建的冻结 prompt（不再复制主冻结 prompt）。
@@ -303,11 +252,11 @@ pub(crate) fn create_session_workflow_chain(
         external_instructions: frozen_data.v2_frozen().external_instructions.clone(),
         environment_prompt: frozen_data.v2_frozen().environment_prompt.clone(),
         legacy_embedded_instructions: frozen_data.v2_frozen().legacy_embedded_instructions,
-        broker: workflow_broker,
-        permission_mode: workflow_permission_mode,
+        broker,
+        permission_mode,
         frozen_date: Some(frozen_data.date().to_string()),
         frozen_language: frozen_data.language().map(|s| s.to_string()),
-        progress_tx: Some(progress_tx),
+        progress_tx,
         subagent_ctx_builder: None,
         agent_prompt_builder: build_workflow_agent_prompt_builder(
             Arc::clone(&agent_catalog),
@@ -315,8 +264,12 @@ pub(crate) fn create_session_workflow_chain(
             workflow_capabilities,
             frozen_data.runtime_env().cloned(),
         ),
-        model_factory: build_model_factory(&provider, peri_config, transport_route),
-        middleware_factory: Arc::clone(&middleware_factory),
+        model_factory: build_model_factory(
+            &cfg.provider,
+            &cfg.peri_config,
+            cfg.model_transport_route.clone(),
+        ),
+        middleware_factory: Arc::clone(&cfg.workflow_middleware_factory),
         system_prompt_fallback: build_workflow_system_prompt_fallback(
             agent_catalog,
             frozen_data.meta_harness().clone(),
@@ -324,7 +277,7 @@ pub(crate) fn create_session_workflow_chain(
             frozen_data.runtime_env().cloned(),
         ),
         forwarder_launcher: build_workflow_forwarder_launcher(),
-        publish_hook,
+        publish_hook: None,
         // Langfuse 观测：与迁移前一致（调用点均传 None，workflow agent 路径
         // 未启用遥测；注入面预留，未来接线经 LangfuseHooks 构造）。
         langfuse_hooks: None,
@@ -332,20 +285,7 @@ pub(crate) fn create_session_workflow_chain(
         // MetaHarness：装配期关闭集合（源自同一冻结数据，与段落覆盖同源——
         // 设计 §2.5，禁止重读配置）。
         meta_harness_disabled: frozen_data.meta_harness().disabled_middlewares.clone(),
-    });
-    let (notification_tx, _) = tokio::sync::broadcast::channel(32);
-    // Runtime business broadcasts stay inside the MCP owner. The Host reads
-    // retained completion results through workflow://background-tasks.
-    let runtime = Arc::new(peri_mcp_workflow::WorkflowRuntime::new(
-        Arc::clone(&wf_executor),
-        cwd,
-        notification_tx,
-        Some(progress_rx),
-    ));
-    SessionWorkflowChain {
-        runtime,
-        executor: wf_executor,
-    }
+    })
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use peri_acp_types::{builtin_mcp, meta_harness::ExecutionProfile};
+
 use super::{
     async_trait, fmt, json, Arc, BaseTool, ClientStatus, ConfigSource, Debug, Formatter,
     McpAgentRegistry, McpClientPool, McpSkillRegistry, OAuthStatus, RwLock, SharedToolMap,
@@ -9,6 +11,23 @@ pub(super) const TOOL_NAME: &str = "DiscoverMCP";
 pub(super) const DEFAULT_MAX_RESULTS: usize = 5;
 
 pub(super) const MAX_RESULTS_CAP: usize = 20;
+
+// The fallback diagnostic snapshot can outlive the catalog. Apply the same
+// inheritance rule there, including when a child has a parent's discovery tool.
+fn discoverable_tool(source: Option<&ConfigSource>, name: &str, profile: ExecutionProfile) -> bool {
+    let Some(ConfigSource::Builtin { instance }) = source else {
+        return true;
+    };
+    builtin_mcp::capability_of_original_tool(name).is_some_and(|(cap, tool)| {
+        (builtin_mcp::is_v5_server_name(instance) || instance == cap.legacy_instance)
+            && tool.model_visible
+            && cap.inherited_in(profile)
+    })
+}
+
+fn discoverable_resource(uri: &str, profile: ExecutionProfile) -> bool {
+    builtin_mcp::capability_of_resource_uri(uri).map_or(true, |cap| cap.inherited_in(profile))
+}
 
 /// 只读查询 MCP 域：搜索 MCP server/tool/resource/skill、列出服务器清单、
 /// 查看服务器连接详情。不提供执行（工具走 ToolInvoke、资源走
@@ -66,7 +85,7 @@ impl DiscoverMCPTool {
         self
     }
 
-    pub(super) fn catalog_tools(&self, needle: Option<&str>) -> Option<Vec<Value>> {
+    fn catalog_tools(&self, needle: Option<&str>, profile: ExecutionProfile) -> Option<Vec<Value>> {
         let slot = self.catalog.upgrade()?;
         let catalog = slot.read().clone()?;
         let tools = catalog.read();
@@ -89,6 +108,13 @@ impl DiscoverMCPTool {
                     let handle = self
                         .pool
                         .client_visible_to(server, self.session_id.as_deref());
+                    if !discoverable_tool(
+                        handle.as_ref().and_then(|h| h.source.as_ref()),
+                        original_name,
+                        profile,
+                    ) {
+                        return None;
+                    }
                     let raw_tool = handle.as_ref().and_then(|handle| {
                         handle
                             .tools
@@ -119,7 +145,7 @@ impl DiscoverMCPTool {
         )
     }
 
-    pub(super) fn search(&self, params: &Value) -> Value {
+    fn search(&self, params: &Value, profile: ExecutionProfile) -> Value {
         let Some(query) = params.get("query") else {
             return err_obj(-32602, "缺少 query 参数（string）");
         };
@@ -161,7 +187,7 @@ impl DiscoverMCPTool {
             }
         }
 
-        let catalog_tools = self.catalog_tools(Some(&needle));
+        let catalog_tools = self.catalog_tools(Some(&needle), profile);
         if let Some(tools) = &catalog_tools {
             results.extend(tools.iter().cloned());
         }
@@ -177,6 +203,7 @@ impl DiscoverMCPTool {
                     let allowlist = self.pool.server_tool_allowlist(&handle.name);
                     let uncatalogued_tools = handle.tools.iter().filter(|tool| {
                         catalog_tools.is_none()
+                            && discoverable_tool(handle.source.as_ref(), &tool.name, profile)
                             && allowlist
                                 .as_ref()
                                 .is_none_or(|policy| policy.admits(tool.name.as_ref()))
@@ -200,7 +227,9 @@ impl DiscoverMCPTool {
                     }
                 }
                 for resource in &handle.resources {
-                    if resource.uri.to_lowercase().contains(&needle) {
+                    if discoverable_resource(&resource.uri, profile)
+                        && resource.uri.to_lowercase().contains(&needle)
+                    {
                         results.push(json!({
                             "type": "resource",
                             "server": handle.name,
@@ -253,7 +282,7 @@ impl DiscoverMCPTool {
         Value::Array(results)
     }
 
-    pub(super) fn list(&self, params: &Value) -> Value {
+    fn list(&self, params: &Value, profile: ExecutionProfile) -> Value {
         let Some(server) = params.get("server").and_then(Value::as_str) else {
             return err_obj(-32602, "缺少 server 参数（string）");
         };
@@ -275,7 +304,7 @@ impl DiscoverMCPTool {
             Some(_) => return err_obj(-32602, "domain 必须是字符串"),
         };
 
-        let tools: Vec<Value> = match self.catalog_tools(None) {
+        let tools: Vec<Value> = match self.catalog_tools(None, profile) {
             Some(entries) => entries
                 .into_iter()
                 .filter(|entry| entry["server"] == server)
@@ -285,14 +314,21 @@ impl DiscoverMCPTool {
                 .iter()
                 .filter(|tool| {
                     // 诊断回退同样服从会话白名单（目录分支已天然过滤）。
-                    self.pool
-                        .server_tool_allowlist(server)
-                        .is_none_or(|policy| policy.admits(tool.name.as_ref()))
+                    discoverable_tool(handle.source.as_ref(), &tool.name, profile)
+                        && self
+                            .pool
+                            .server_tool_allowlist(server)
+                            .is_none_or(|policy| policy.admits(tool.name.as_ref()))
                 })
                 .map(|t| Value::String(t.name.to_string()))
                 .collect(),
         };
-        let resources: Vec<String> = handle.resources.iter().map(|r| r.uri.clone()).collect();
+        let resources: Vec<String> = handle
+            .resources
+            .iter()
+            .filter(|r| discoverable_resource(&r.uri, profile))
+            .map(|r| r.uri.clone())
+            .collect();
         let skills: Vec<String> = self.skill_names_of(server);
         let agents: Vec<String> = self
             .agent_registry
@@ -558,7 +594,7 @@ impl BaseTool for DiscoverMCPTool {
     async fn invoke(
         &self,
         input: Value,
-        _ctx: ToolContext<'_>,
+        ctx: ToolContext<'_>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         // 错误也走 Ok 返回错误对象（不 Err）——JSON-RPC 错误契约。
         let Some(method) = input.get("method").and_then(Value::as_str) else {
@@ -570,9 +606,14 @@ impl BaseTool for DiscoverMCPTool {
             Some(_) => return Ok(err_obj(-32602, "params 必须是对象").to_string()),
         };
 
+        let profile = if self.session_id == ctx.session_id {
+            ExecutionProfile::Main
+        } else {
+            ExecutionProfile::Child
+        };
         let result = match method {
-            "search" => self.search(&params),
-            "list" => self.list(&params),
+            "search" => self.search(&params, profile),
+            "list" => self.list(&params, profile),
             "detail" => self.detail(&params),
             other => err_obj(-32601, format!("未知 method: {other}")),
         };

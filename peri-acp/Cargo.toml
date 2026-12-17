@@ -69,6 +69,7 @@ peri-process = { path = "../peri-process" }
 peri-mcp-cron.workspace = true
 peri-mcp-workspace.workspace = true
 peri-mcp-workflow.workspace = true
+peri-mcp-board.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
@@ -90,4 +91,3 @@ rmcp = { workspace = true, features = ["client", "transport-async-rw", "server"]
 # 特性只在本 crate 的测试构建生效，不进生产 API 面。
 peri-middlewares = { path = "../peri-middlewares", features = ["test-support"] }
 peri-acp-types = { path = "../peri-acp-types", features = ["test-support"] }
-peri-mcp-kanban.workspace = true

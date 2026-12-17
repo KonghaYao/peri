@@ -82,8 +82,8 @@ fn unknown_capability_is_typed_and_names_the_source() {
         );
     }
     assert!(
-        message.contains("kanban"),
-        "message must list kanban: {message}"
+        message.contains("board"),
+        "message must list board: {message}"
     );
     assert!(
         message.contains(&expected_capability_names()),
@@ -531,8 +531,8 @@ fn none_selector_and_disabling_every_legacy_instance_are_empty_errors() {
     let legacy_six_file = parse_mcp_file_capabilities(&legacy_six).unwrap();
     let legacy_six_resolved = resolve_capabilities(None, Some(&legacy_six_file)).unwrap();
     assert!(
-        legacy_six_resolved.is_enabled(BuiltinCapability::Kanban),
-        "只禁用旧六项时 kanban 必须仍默认启用"
+        legacy_six_resolved.is_enabled(BuiltinCapability::Board),
+        "只禁用旧六项时 board 必须仍默认启用"
     );
 
     let all_disabled = json!({
@@ -543,7 +543,7 @@ fn none_selector_and_disabling_every_legacy_instance_are_empty_errors() {
             "cron": {"disabled": true},
             "monitor": {"disabled": true},
             "workflow": {"disabled": true},
-            "kanban": {"disabled": true}
+            "board": {"disabled": true}
         }
     });
     let file = parse_mcp_file_capabilities(&all_disabled).unwrap();

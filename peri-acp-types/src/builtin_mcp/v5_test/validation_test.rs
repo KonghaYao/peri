@@ -132,7 +132,7 @@ fn user_defined_peri_and_migration_names_are_reserved() {
         "cron",
         "monitor",
         "workflow",
-        "kanban",
+        "board",
     ] {
         assert!(is_reserved_server_name(name), "{name} 必须是保留名");
         assert_eq!(
@@ -363,11 +363,28 @@ fn host_injection_and_resources_are_frozen() {
         .resources
         .static_resources
         .contains(&"workflow://runs"));
-    let kanban = capability("kanban").unwrap();
-    assert_eq!(kanban.resources.uri_prefixes, &["kanban://"]);
-    assert_eq!(kanban.resources.static_resources, &["kanban://snapshot"]);
-    assert!(kanban.resources.resource_templates.is_empty());
-    assert_eq!(kanban.dependencies, &["workspace"]);
+    let board = capability("board").unwrap();
+    assert_eq!(board.resources.uri_prefixes, &["board://"]);
+    assert_eq!(board.resources.static_resources, &["board://changes"]);
+    assert!(board.resources.resource_templates.is_empty());
+    assert_eq!(board.dependencies, &["workspace"]);
+    assert_eq!(
+        board.host_injection.consumer_meta_key,
+        Some(BOARD_CONSUMER_META_KEY)
+    );
+    for op in [
+        "BoardPoll",
+        "BoardConsumerReady",
+        "BoardClaim",
+        "BoardRenew",
+        "BoardRelease",
+        "BoardResult",
+        "BoardDeliveryAck",
+        "BoardClose",
+    ] {
+        let command = capability_tool("board", op).expect("registered host command");
+        assert!(!command.model_visible && !command.advertised && !command.direct);
+    }
 
     let mut prefixes = HashSet::new();
     for capability in BUILTIN_V5_CAPABILITIES {
@@ -438,12 +455,12 @@ fn execution_binding_and_state_roots_are_frozen() {
         capability("workflow").unwrap().state.state_root,
         CapabilityStateRoot::WorkflowRuntime
     );
-    let kanban = capability("kanban").unwrap();
+    let board = capability("board").unwrap();
     assert_eq!(
-        kanban.execution.binding,
+        board.execution.binding,
         CapabilityExecutionBinding::InProcess
     );
-    assert_eq!(kanban.state.state_root, CapabilityStateRoot::WorkspaceBoard);
+    assert_eq!(board.state.state_root, CapabilityStateRoot::WorkspaceBoard);
 }
 
 #[test]
@@ -485,8 +502,8 @@ fn resource_ownership_is_unique() {
         Ok("workflow")
     );
     assert_eq!(
-        capability_of_resource_uri("kanban://snapshot").map(|capability| capability.name),
-        Ok("kanban")
+        capability_of_resource_uri("board://changes").map(|capability| capability.name),
+        Ok("board")
     );
     assert_eq!(
         capability_of_resource_uri("unknown://x"),

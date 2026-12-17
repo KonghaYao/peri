@@ -818,32 +818,17 @@ fn system_mcp_tools_equals_declared_direct_set_for_every_instance() {
             "{} 的 system_mcp_tools 必须等于声明为 direct 的原始名集合（A5/A17）",
             instance.name
         );
-        // `system_mcp_tools == []` 是 wave 2 的**合法终态**（cron 零 direct、零工具
-        // 提升，A4/A5），语义是「保留 1R readiness 约束，但不做必需工具校验」，不是
-        // 「实例注入后无人可用」。因此这里按实例分别断言非空 / 空，而不是一律非空。
+        // 只含 deferred 工具的能力仍受 readiness 约束，必需工具列表为空。
         match instance.name {
             "web" | "artifact" => assert!(
                 !tools.is_empty(),
                 "{} 的 direct 集合为空 ⇒ 该实例注入后不产生任何 direct 工具",
                 instance.name
             ),
-            "cron" | "monitor" => assert!(
-                tools.is_empty(),
-                "{} 的 direct 集合必须为空（cron / monitor 工具一律 deferred）",
-                instance.name
-            ),
-            // workflow（wave 5 注册表）：与 cron 同形——四项一律 deferred（模型面
-            // `mcp__workflow__*`），`system_mcp_tools` 为空集。
-            "workflow" => assert!(
-                tools.is_empty(),
-                "{} 的 direct 集合必须为空（workflow 工具一律 deferred）",
-                instance.name
-            ),
-            // workspace（wave 3 落地，AW3-03：7 项一律 direct，且 7 项都来自 `BaseTool`
-            // 实现，无 deferred 项）。期望值**从注册表派生**，不在此处第二份硬编码名单：
-            // 上方已把 `tools` 与注册表派生的 direct 集合逐项比对，这里锁住的是「全部声明
-            // 工具都是 direct」这条独立事实（若将来有 workspace 工具被降级为 deferred，
-            // 本条会红，而 `is_direct()` 的运行时面也会同步变化）。
+            "cron" | "monitor" | "workflow" | "board" => {
+                assert!(tools.is_empty(), "{} 的工具一律 deferred", instance.name)
+            }
+            // 除与声明逐项比对外，独立锁住 workspace 已发布工具均为 direct。
             "workspace" => {
                 assert!(
                     !tools.is_empty(),
@@ -862,10 +847,6 @@ fn system_mcp_tools_equals_declared_direct_set_for_every_instance() {
                         .all(|tool| tool.direct),
                     "workspace wire 目录不得有 deferred 工具（AW3-03：7 项一律 direct）"
                 );
-            }
-            "kanban" => {
-                assert_eq!(tools.len(), 1, "kanban 只有一个 direct 工具");
-                assert_eq!(tools[0], "Kanban");
             }
             other => panic!("新增实例 {other} 必须在本测试内显式登记 direct 语义"),
         }

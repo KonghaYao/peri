@@ -200,7 +200,7 @@ fn layout(
     model: Option<std::ops::Range<usize>>,
     goal: Option<std::ops::Range<usize>>,
 ) -> super::StatusBarLayout {
-    super::layout_status_bar(spans, width, super::ROW1_MAX_LINES, model, goal)
+    super::layout_status_bar(spans, width, super::ROW1_MAX_LINES, model, goal, None)
 }
 
 fn layout_text(layout: &super::StatusBarLayout) -> Vec<String> {
@@ -630,4 +630,16 @@ fn active_execution_counts_dedupe_by_identity_and_include_generic_mcp() {
         super::ExecutionCounts::default(),
         "等待中的计划不进入执行来源"
     );
+}
+
+#[test]
+fn running_count_click_opens_tasks_only_over_visible_cells() {
+    let spans = [
+        ratatui_kit::ratatui::text::Span::raw("Task "),
+        ratatui_kit::ratatui::text::Span::raw("2 agent"),
+    ];
+    let layout = super::layout_status_bar(&spans, 80, 1, None, None, Some(1..2));
+    assert_eq!(layout.task_hits, [(0, 5, 12)]);
+    let clipped = super::layout_status_bar(&spans, 4, 1, None, None, Some(1..2));
+    assert!(clipped.task_hits.is_empty());
 }

@@ -121,6 +121,17 @@ pub(crate) async fn handle_notification(
                     return outcome;
                 };
                 token.cancel();
+                // Ctrl+C stops only this answer. Board grants belong to the session
+                // consumer and plan changes require an explicit BoardControl operation.
+                // Its deliveries use the durable inbox, never the legacy Agent callback.
+                if state
+                    .frozen
+                    .as_ref()
+                    .is_some_and(crate::session::coordinator_beta_enabled)
+                {
+                    state.continuation_armed = false;
+                    return outcome;
+                }
                 // 置位内部续跑标记（只影响当前被取消的 prompt）：被取消 prompt
                 // 的独立 bg agent 结果完成时，continuation scheduler 原子 take
                 // 后运行一次 AsyncContinuation，使父 agent 消费 deferred callback。

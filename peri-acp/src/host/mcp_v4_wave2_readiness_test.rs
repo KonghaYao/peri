@@ -186,14 +186,14 @@ async fn wave2_ready_gate_matrix() {
 ///    故意无 cron 输入，若它被静默接受，下一段 `run_initialize` 里
 ///    cron 会以 `InstanceInputMissing` 失败（不是注册表全实例 ready）；
 /// ② `run_initialize` 收口为 `Ready { total }`（`total` == 注册表实例数，随波次增长）、
-///    [WAVE2_INSTANCES] 四个实例 ready、工具面与注册表逐字相等 —— 这同时是「注入早于
+///    [WAVE2_INSTANCES] 和绑定的 Board 均 ready、工具面与注册表逐字相等 —— 这同时是「注入早于
 ///    initialize」的证据（注入晚于封口只会被 typed 拒绝，实例只能以 `ContextMissing`
 ///    收口，见 B 段实测）；
 /// ③ 封口**之后**的再注入换分支返回 `InitializationStarted`（`initialize_started` 先判，
 ///    封口优先，见 `McpClientPool::set_builtin_instance_context` 的判定顺序），且被拒的
-///    注入**不改变**任何事实（四个实例仍 ready）。
+///    注入**不改变**任何事实（原有实例仍 ready）。
 ///
-/// **B 段（未注入 + 先 initialize）**：四个实例全部 typed `ContextMissing` 失败、pool 收口
+/// **B 段（未注入 + 先 initialize）**：注册表实例全部 typed `ContextMissing` 失败、pool 收口
 /// 为 `Failed`（**不是**「ready 空配置」，也不 fallback 到别的传输形态）；此后的**首次**
 /// 注入同样被 `InitializationStarted` 拒绝，且不救活任何实例。
 ///
@@ -212,13 +212,17 @@ async fn context_injected_before_initialize_and_rejects_duplicate() {
     let scheduler = Arc::new(parking_lot::Mutex::new(peri_mcp_cron::CronScheduler::new(
         cron_tx,
     )));
-    // 宿主组合根的**唯一**一份上下文：cron 输入齐备（workflow 空槽同会话装配形态）。
+    // 完整的本地会话上下文。Board 缺少项目与会话绑定时会在初始化前被移除。
     let first = BuiltinInstanceContext::new(cwd.clone())
         .with_cron(CronInstanceInput {
             scheduler,
             tick_enabled: false,
         })
-        .with_workflow(WorkflowInstanceInput::slot());
+        .with_workflow(WorkflowInstanceInput::slot())
+        .with_board(peri_mcp_board::BoardInstanceInput::new(
+            dirs.workspace.clone(),
+            "wave2-context".to_owned(),
+        ));
     let (_owner, spawner) = McpTaskOwner::new();
     let pool = Arc::new(McpClientPool::new_pending_with_spawner(spawner));
     pool.bind_execution_cwd(&dirs.workspace)
@@ -255,12 +259,14 @@ async fn context_injected_before_initialize_and_rejects_duplicate() {
     .await
     .expect("真实初始化必须有界收敛（不得挂起）");
     let status = status_rx.borrow().clone();
-    // 期望值从**注册表**派生（实例数随波次增长：wave 1 两个 → wave 5 五个）。
+    // 首个上下文有完整输入，期望值从注册表派生。
     let expected_ready = peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES.len();
     assert!(
         matches!(status, McpInitStatus::Ready { total } if total == expected_ready),
         "首个上下文生效 ⇒ {expected_ready} 个实例必须全部 ready（第二份上下文若被静默接受，cron 会以 InstanceInputMissing 失败）: {status:?}"
     );
+    let board_tools = crate::host::mcp_v4_wave2::declared_tool_names("board");
+    crate::host::mcp_v4_wave2::assert_instance_ready(&pool, "board", &board_tools);
     for (instance, expected) in WAVE2_INSTANCES {
         crate::host::mcp_v4_wave2::assert_instance_ready(&pool, instance, expected);
     }
@@ -275,7 +281,8 @@ async fn context_injected_before_initialize_and_rejects_duplicate() {
         Some(BuiltinContextError::InitializationStarted),
         "封口后的注入（即使已有上下文）必须先报封口分支，不得改报 AlreadyInjected"
     );
-    // 被拒的注入不改变任何事实：四个实例仍 ready、工具面不变。
+    // 被拒的注入不改变任何事实：包括 Board 在内的实例仍 ready、工具面不变。
+    crate::host::mcp_v4_wave2::assert_instance_ready(&pool, "board", &board_tools);
     for (instance, expected) in WAVE2_INSTANCES {
         crate::host::mcp_v4_wave2::assert_instance_ready(&pool, instance, expected);
     }
@@ -301,29 +308,24 @@ async fn context_injected_before_initialize_and_rejects_duplicate() {
     let status = status_rx.borrow().clone();
     assert!(
         matches!(status, McpInitStatus::Failed(_)),
-        "四个 builtin 实例全部失败 ⇒ pool 必须收口为 Failed，而不是「ready 空配置」: {status:?}"
+        "全部 builtin 实例失败 ⇒ pool 必须收口为 Failed，而不是「ready 空配置」: {status:?}"
     );
     let failed_text = match &status {
         McpInitStatus::Failed(text) => text.clone(),
         other => panic!("初始化必须收口为 Failed，实际: {other:?}"),
     };
-    // 失败计数从**注册表**派生，不写死字面量：实例数随波次增长（wave 1 两个 → wave 3
-    // 四个），写死会让本断言在「少盯一个实例」时继续绿。生产文本由 connectable 计数
-    // 生成（`peri-middlewares/src/mcp/initialize.rs:542`）。
-    let expected_failed = format!(
-        "{} 个服务器连接失败",
-        peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES.len()
-    );
+    // 整份上下文缺失时，所有实例都应报告 ContextMissing，包括 Board。
+    let expected_failed = format!("{expected_ready} 个服务器连接失败");
     assert!(
         failed_text.contains(&expected_failed),
-        "四个实例都必须计入失败（不得因缺上下文就静默跳过）: {failed_text}"
+        "全部实例都必须计入失败（不得因缺上下文就静默跳过）: {failed_text}"
     );
     assert!(
         failed_text.contains("上下文未注入"),
         "失败原因必须是 typed `ContextMissing` 文本（不 fallback 到别的传输形态）: {failed_text}"
     );
-    for (instance, _) in WAVE2_INSTANCES {
-        crate::host::mcp_v4_wave2::assert_no_ready_evidence(&pool, instance, "上下文未注入");
+    for instance in peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES.iter() {
+        crate::host::mcp_v4_wave2::assert_no_ready_evidence(&pool, instance.name, "上下文未注入");
     }
     // 晚注入（**首次**注入，但封口已置真）⇒ typed 拒绝，且不救活任何实例。
     let late_cwd = late_dirs.workspace_str();
@@ -344,10 +346,10 @@ async fn context_injected_before_initialize_and_rejects_duplicate() {
         Some(BuiltinContextError::InitializationStarted),
         "晚于 `run_initialize` 的**首次**注入必须是 typed 拒绝（否则会出现「上下文在，但实例按旧上下文建」的假象）"
     );
-    for (instance, _) in WAVE2_INSTANCES {
-        crate::host::mcp_v4_wave2::assert_no_ready_evidence(&pool, instance, "上下文未注入");
+    for instance in peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES.iter() {
+        crate::host::mcp_v4_wave2::assert_no_ready_evidence(&pool, instance.name, "上下文未注入");
     }
     println!(
-        "[W2 context] 未注入场景：四个实例全部 Failed（ready = 0，pool = {status:?}）；首次晚注入={first_late_err:?}（被拒后仍无实例 ready）"
+        "[W2 context] 未注入场景：全部实例 Failed（ready = 0，pool = {status:?}）；首次晚注入={first_late_err:?}（被拒后仍无实例 ready）"
     );
 }

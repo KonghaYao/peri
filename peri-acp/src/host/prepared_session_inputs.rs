@@ -22,6 +22,17 @@ use super::assemble::{HostCapabilities, PreparedPlugins};
 use super::workspace;
 use super::AcpServerConfig;
 
+/// WorkflowExecution records a private run identity in the hidden child's
+/// title. Only the Board consumer may start another attempt under a new grant.
+pub(super) fn board_managed_child(meta: &peri_acp_types::thread::ThreadMeta) -> bool {
+    meta.hidden
+        && meta.parent_thread_id.is_some()
+        && meta
+            .title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("workflow:board:"))
+}
+
 /// legacy 接纳输入：新建与 fork 没有这一项。
 ///
 /// 顶层字段（`configuration` / `plugin_data` / `frozen` / `frozen_encoded`）就是按
@@ -77,9 +88,9 @@ impl PreparedConfiguration {
 pub(crate) struct PreparedSessionInputs {
     /// 规范化后的执行目录。
     pub(crate) cwd: String,
-    /// 宿主解析的 workspace root（kanban 看板根）；由各准入路径在 resolve 后填入。
+    /// 宿主解析的 workspace root（board 看板根）；由各准入路径在 resolve 后填入。
     pub(crate) workspace_root: Option<PathBuf>,
-    /// 部署以 bare 语义启动：kanban 在冻结期关闭（会话 cfg 不携带
+    /// 部署以 bare 语义启动：board 在冻结期关闭（会话 cfg 不携带
     /// `workspace_assembly`，必须在准备输入定格）。
     pub(crate) workspace_bare: bool,
     /// Frozen from the deployment host before P4 switches to the session-local cfg.
@@ -195,6 +206,12 @@ impl PreparedSessionInputs {
             .load_session_meta(&id.to_owned())
             .await
             .map_err(workspace::resource_error)?;
+        if board_managed_child(&meta) {
+            return Err(AcpError::new(
+                -32010,
+                "Board-managed work must be continued through the Board",
+            ));
+        }
         if !meta.hidden || meta.parent_thread_id.is_none() {
             return Ok(());
         }
@@ -235,12 +252,16 @@ impl PreparedSessionInputs {
         let mut deployment_closed = self
             .deployment_capabilities
             .session_closures(self.workspace_bare);
-        // 远端 / Vault / bare 没有宿主本地 workspace root：冻结期关闭 kanban，
+        // 远端 / Vault / bare 没有宿主本地 workspace root：冻结期关闭 board，
         // 与 MCP 装配期的同一判定一致，防止 beta 开启时暴露不可执行的看板。
         if self.workspace_bare
+            || self.workspace_root.is_none()
+            || self.configuration.builtin_assembly_mode()
+                == peri_acp_types::builtin_mcp::BuiltinAssemblyMode::Disabled
             || super::workspace::workspace_is_remote(host, &self.session_mcp_servers)
+            || super::workspace::configured_remote_workspace(&self.configuration.config_source)
         {
-            deployment_closed.insert(crate::session::KANBAN_CAPABILITY.to_string());
+            deployment_closed.insert(crate::session::BOARD_CAPABILITY.to_string());
         }
         // beta flag 投影：从本次选中的配置来源（快照）派生一次，随冻结载体传播
         // ——此后本会话（含 SubAgent）只消费该冻结值，执行路径不重读配置；生效项与
@@ -298,10 +319,17 @@ impl PreparedSessionInputs {
                     .map_err(workspace::workspace_error)?;
                 // Keep persisted bytes intact for fork/CAS. The effective policy may only
                 // narrow them when another deployment opens this store.
+                let requires_board = crate::session::coordinator_beta_enabled(&frozen);
                 let frozen = match &host.workspace_assembly {
                     Some(source) => source.capabilities.restrict_frozen(frozen, source.bare),
                     None => frozen,
                 };
+                if requires_board && !crate::session::coordinator_beta_enabled(&frozen) {
+                    return Err(workspace::view_only_error(
+                        "unavailable",
+                        AcpError::new(-32010, "Board is disabled in this deployment"),
+                    ));
+                }
                 (Some(frozen), Some(snapshot.to_owned()))
             }
         };

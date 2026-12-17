@@ -161,6 +161,20 @@ impl super::SubAgentTool {
                 };
                 preflight_rejected(&thread_id, "metadata", code, message)
             })?;
+        // Board 执行由独立的 Workflow 执行器持有，不注册普通 Agent 的 live inbox。
+        // 冷恢复也只能在包内重新确认租约后由宿主发起，禁止按普通定义重建权限。
+        if meta
+            .title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("workflow:board:"))
+        {
+            return Err(preflight_rejected(
+                &thread_id,
+                "board_owner",
+                EffectiveToolErrorCode::PermissionDenied,
+                "Board-managed work must be continued through the Board",
+            ));
+        }
         // Live 投递已由直属 TaskManager 限域。冷恢复的同根校验更宽，不能让
         // 一个 lead 认领兄弟分支的 worker 或将其完成投递改到自己名下。
         if host.child_owner.is_some()

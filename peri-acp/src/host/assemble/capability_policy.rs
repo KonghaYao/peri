@@ -56,7 +56,7 @@ impl HostCapabilities {
         }
         let mut context = frozen.v2_frozen().clone();
         context.meta_harness.disabled_middlewares.extend(closed);
-        crate::session::apply_kanban_flag_policy_to_disabled(
+        crate::session::apply_board_flag_policy_to_disabled(
             &mut context.meta_harness.disabled_middlewares,
             &context.beta_flags,
         );
@@ -98,10 +98,7 @@ mod tests {
         assert!(!effective.cron);
         assert!(effective.builtin_mcp);
         let closed = closed_capability_names(disabled.iter().map(String::as_str));
-        assert_eq!(
-            closed,
-            ["workspace", "kanban", "cron"].into_iter().collect()
-        );
+        assert_eq!(closed, ["workspace", "board", "cron"].into_iter().collect());
         let all = HostCapabilities {
             builtin_mcp: false,
             ..caps

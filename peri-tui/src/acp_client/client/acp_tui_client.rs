@@ -77,6 +77,8 @@ pub enum AcpNotification {
         event: String,
         data: Value,
     },
+    /// Only an invalidation. Read authorized data via the session request path.
+    BoardChanged { session_id: String },
     /// S4 私有通知 `peri/history_committed`（展示提交事实）。
     HistoryCommitted { session_id: String, params: Value },
 }

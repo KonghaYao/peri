@@ -136,7 +136,8 @@ pub(super) async fn shutdown_host(
     // 同步撤该连接附件的交付资格。**不撤销 record**（裁决 D6：record 终态撤销只在
     // `apps/close` / session close / incarnation 换代 / 保留到期），也不取消已
     // dispatch 的调用（由 invocation owner 收尾，R7/A8）。
-    for environment in session_environments(sessions).await {
+    let environments = session_environments(sessions).await;
+    for environment in &environments {
         environment
             .interaction_router()
             .retire_connection(&connection_id);
@@ -178,6 +179,17 @@ pub(super) async fn shutdown_host(
         }
         ids
     };
+    // EOF ends all session views. Stop Board claim loops concurrently before draining
+    // their executors. Never hold the sessions mutex across a lease handoff.
+    let mut board_drains = tokio::task::JoinSet::new();
+    for environment in environments {
+        board_drains.spawn(async move { environment.stop_board_consumer().await });
+    }
+    while let Some(result) = board_drains.join_next().await {
+        if let Err(error) = result {
+            tracing::warn!(%error, "Board consumer shutdown task failed");
+        }
+    }
     let mut all_ids: BTreeSet<String> = local_ids.into_iter().collect();
     all_ids.extend(cfg.session_manager.session_ids());
     for session_id in &all_ids {

@@ -571,6 +571,149 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-access"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "board-core",
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "board-client"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "board-core",
+ "futures-util",
+ "hex",
+ "percent-encoding",
+ "reqwest 0.12.28",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "board-core"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "chrono",
+ "indexmap 2.14.0",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "board-messages"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "base64 0.22.1",
+ "board-access",
+ "board-core",
+ "chrono",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
+name = "board-server"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "axum 0.8.9",
+ "base64 0.22.1",
+ "board-access",
+ "board-client",
+ "board-core",
+ "board-messages",
+ "board-store",
+ "board-sync",
+ "board-tasks",
+ "chrono",
+ "futures-util",
+ "hex",
+ "percent-encoding",
+ "rand 0.8.7",
+ "regex",
+ "ring",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "board-store"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "board-access",
+ "board-core",
+ "board-messages",
+ "board-sync",
+ "chrono",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
+name = "board-sync"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "base64 0.22.1",
+ "board-access",
+ "board-core",
+ "board-messages",
+ "chrono",
+ "hex",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "unicode-normalization",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "board-tasks"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "base64 0.22.1",
+ "board-access",
+ "board-core",
+ "board-messages",
+ "chrono",
+ "hex",
+ "rand 0.8.7",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "uuid",
+]
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3821,10 +3964,10 @@ dependencies = [
  "peri-agent",
  "peri-config",
  "peri-controller",
+ "peri-mcp-board",
  "peri-mcp-common",
  "peri-mcp-credentials",
  "peri-mcp-cron",
- "peri-mcp-kanban",
  "peri-mcp-workflow",
  "peri-mcp-workspace",
  "peri-middlewares",
@@ -3986,6 +4129,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "peri-mcp-board"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs 7.0.0",
+ "hex",
+ "peri-acp-types",
+ "peri-mcp-common",
+ "rmcp",
+ "rs-board",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "peri-mcp-common"
 version = "0.2.0"
 dependencies = [
@@ -4081,27 +4244,6 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "peri-mcp-kanban"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "chrono",
- "parking_lot",
- "peri-acp-types",
- "peri-agent",
- "peri-mcp-common",
- "peri-time",
- "rmcp",
- "serde",
- "serde_json",
- "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -4223,11 +4365,11 @@ dependencies = [
  "peri-agent",
  "peri-config",
  "peri-mcp-artifact",
+ "peri-mcp-board",
  "peri-mcp-common",
  "peri-mcp-core",
  "peri-mcp-credentials",
  "peri-mcp-cron",
- "peri-mcp-kanban",
  "peri-mcp-monitor",
  "peri-mcp-web",
  "peri-mcp-workflow",
@@ -5854,6 +5996,24 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "rs-board"
+version = "0.90.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "board-client",
+ "board-core",
+ "board-server",
+ "board-store",
+ "futures-util",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

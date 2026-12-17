@@ -11,6 +11,7 @@ use peri_agent::session::exec::executor::FrozenSessionData;
 use serde::{Deserialize, Serialize};
 
 const FROZEN_SNAPSHOT_VERSION: u64 = 4;
+const BOARD_PROTOCOL: u8 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FrozenSnapshotError {
@@ -18,6 +19,8 @@ pub(crate) enum FrozenSnapshotError {
     Invalid(#[from] serde_json::Error),
     #[error("unsupported frozen snapshot version: {0}")]
     UnsupportedVersion(u64),
+    #[error("This Coordinator session uses a different task backend. Open history read-only and start a new Board session.")]
+    BoardBindingRequired,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +64,10 @@ struct FrozenSnapshotV1 {
     /// （ARC-FROZEN-001）。
     #[serde(default)]
     beta_flags: BetaFlagsSnapshotV1,
+    // The same beta flag previously enabled a different task backend. Never replay its
+    // prompt or unfinished work against Board, including on fork or cold child recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    board_protocol: Option<u8>,
     /// 冻结运行环境（H3）。V1 的可选加性字段：旧 blob 没有该键 → `None`
     /// （unavailable，不重探本地值冒充）；新 blob 写入结构化环境快照。
     #[serde(default)]
@@ -124,6 +131,11 @@ pub(crate) fn encode_frozen_snapshot(
             session_title_enabled: meta.session_title_enabled,
             prediction_enabled: meta.prediction_enabled,
         },
+        board_protocol: frozen
+            .v2_frozen()
+            .beta_flags
+            .is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1)
+            .then_some(BOARD_PROTOCOL),
         beta_flags: BetaFlagsSnapshotV1 {
             overrides: frozen
                 .v2_frozen()
@@ -304,8 +316,17 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         session_title_enabled: data.meta_harness.session_title_enabled,
         prediction_enabled: data.meta_harness.prediction_enabled,
     };
-    let beta_flags = peri_acp_types::beta_flags::BetaFlags::from_values(
-        data.beta_flags.overrides.into_iter().map(|(id, value)| {
+    let mut flags = data.beta_flags.overrides;
+    if flags.remove("kanban-v1").is_some_and(|flag| flag.enabled)
+        || (flags
+            .get(peri_acp_types::beta_flags::COORDINATOR_V1)
+            .is_some_and(|flag| flag.enabled)
+            && data.board_protocol != Some(BOARD_PROTOCOL))
+    {
+        return Err(FrozenSnapshotError::BoardBindingRequired);
+    }
+    let beta_flags =
+        peri_acp_types::beta_flags::BetaFlags::from_values(flags.into_iter().map(|(id, value)| {
             (
                 id,
                 peri_acp_types::beta_flags::BetaFlagValue {
@@ -320,13 +341,9 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
                     },
                 },
             )
-        }),
-    );
-    // 恢复必须像新建一样按**持久化的** flag 重放默认装配策略：PR 之前的快照既没有
-    // `coordinator-v1` 覆盖也没有对应关闭项，若原样恢复会让关闭态同时启用 kanban 能力与
-    // Todo。旧 blob 的 `kanban-v1` 由 `BetaFlags::from_values` 归一化为新键；新旧同时
-    // 存在时新键胜出。策略只插入关闭项，因此显式关闭仍然优先；不读取当轮 settings。
-    super::frozen::apply_kanban_flag_policy(&mut meta_harness, &beta_flags);
+        }));
+    // Absent flags stay off. Never rebuild this decision from the current deployment.
+    super::frozen::apply_board_flag_policy(&mut meta_harness, &beta_flags);
     // D5：旧快照的覆盖总预算只诊断、不改写（返回值与正文逐字保持）。
     crate::prompt::section_validation::log_override_budget_audit(&meta_harness);
     let frozen = peri_agent::session::FrozenContext {

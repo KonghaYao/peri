@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use peri_acp_types::builtin_mcp::capability_of_original_tool;
+use peri_acp_types::builtin_mcp::{capability, is_v5_server_name, original_tool_name_of_effective};
 use peri_acp_types::coordinator::CoordinatorMode;
-use peri_acp_types::tool_proxy::{TOOL_INVOKE_NAME, TOOL_SEARCH_NAME};
+use peri_acp_types::tool_proxy::{PROXY_NAME_FIELD, TOOL_INVOKE_NAME, TOOL_SEARCH_NAME};
+use peri_agent::agent::react::{ToolCall, ToolResult};
 use peri_agent::error::AgentResult;
 use peri_agent::middleware::capabilities as hook_state;
 use peri_agent::middleware::Middleware;
@@ -17,7 +18,7 @@ use peri_agent::tools::BaseTool;
 
 use crate::goal::tool::GOAL_TOOL_NAME;
 
-/// 协调器可见的工具白名单（设计 §6）。
+/// 协调器可见的原生 direct 工具。
 ///
 /// `ReadContextArchive` 是只读归档恢复例外：v3 archive 的会话在下一轮仍需要它，
 /// 否则 `archive_capability` 校验会以 `context_archive_capability_required` 拒绝。
@@ -26,8 +27,6 @@ use crate::goal::tool::GOAL_TOOL_NAME;
 /// [`coordinator_tool_allowed`] 过滤，白名单本身不扩大 deferred 工具面。
 /// 白名单只保留目录中已存在的工具，不负责创建它。
 pub const COORDINATOR_TOOL_NAMES: &[&str] = &[
-    "Kanban",
-    "Agent",
     "AskUserQuestion",
     "ReadContextArchive",
     peri_acp_types::skills::SKILL_TOOL_NAME,
@@ -36,62 +35,52 @@ pub const COORDINATOR_TOOL_NAMES: &[&str] = &[
     TOOL_INVOKE_NAME,
 ];
 
-/// Coordinator 下允许经 ToolSearch/ToolInvoke 访问的 deferred 能力。
-///
-/// 这些能力是观察与编排入口，不是 coordinator 自身的执行通道；执行仍分派给
-/// `Agent`。能力关闭时对应工具不在目录中，谓词不会凭空放行。
-const COORDINATOR_DEFERRED_CAPABILITIES: &[&str] = &["monitor", "workflow"];
+/// 权限审批和 Agent 的只读能力推断共用同一套 Board 写操作判据。
+/// 调用者先把 builtin 工具归一为原名，新增模型操作默认按写处理。
+pub(crate) fn is_board_mutation(original_name: &str) -> bool {
+    capability("board").is_some_and(|board| {
+        board.tools.iter().any(|decl| {
+            decl.model_visible
+                && decl.original_name != "BoardStatus"
+                && decl.original_name.eq_ignore_ascii_case(original_name)
+        })
+    })
+}
 
-/// Coordinator 工具面的唯一授权谓词。
-///
-/// 同一谓词约束最终工具视图、ToolSearch 的 direct/deferred 索引与 ToolInvoke
-/// 的最终目标，避免三处各自维护名单而漂移。外部 MCP 即使同名也不能进入：
-/// deferred 分支只认可信 builtin 传输身份。
+/// 用同一谓词裁剪最终目录、ToolSearch 索引和 ToolInvoke 的真实目标。
+/// Board 既要由 builtin 传输提供，也要匹配声明中的可见模型名和原始身份。
+/// 这样，伪造名称的外部 MCP、宿主回填接口和直接执行入口都无法借道。
 #[must_use]
 pub fn coordinator_tool_allowed(tool: &dyn BaseTool) -> bool {
-    if tool.is_direct() {
-        return tool.visible_to_model() && COORDINATOR_TOOL_NAMES.contains(&tool.name());
-    }
     if !tool.visible_to_model() {
         return false;
     }
-    if tool.mcp_server_name().is_some() {
-        if tool.builtin_mcp_instance().is_none() {
-            return false;
-        }
-        return tool
-            .mcp_tool_name()
-            .and_then(capability_of_original_tool)
-            .is_some_and(|(capability, _)| {
-                COORDINATOR_DEFERRED_CAPABILITIES.contains(&capability.name)
-            });
+    if tool.is_direct() {
+        return tool.mcp_server_name().is_none() && COORDINATOR_TOOL_NAMES.contains(&tool.name());
     }
-    tool.name() == GOAL_TOOL_NAME
+    let Some(server) = tool.mcp_server_name() else {
+        return tool.name() == GOAL_TOOL_NAME;
+    };
+    if !is_v5_server_name(server) || tool.builtin_mcp_instance() != Some(server) {
+        return false;
+    }
+    capability("board").is_some_and(|board| {
+        board.tools.iter().any(|decl| {
+            decl.model_visible
+                && decl.model_name == tool.name()
+                && tool.mcp_tool_name() == Some(decl.original_name)
+        })
+    })
 }
 
 const PROMPT_CONTRIBUTION: &str = "## Coordinator Mode
-
-You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are available, plus the read-only `ReadContextArchive` when a restored archived context requires recovery, and `SkillTool` / `DiscoverSkillsTool` for reading skill instructions.
-`ToolSearch` / `ToolInvoke` are available, but this mode only exposes the Monitor tools (`monitor_start`, `monitor_read`, `monitor_stop`, `monitor_list`), the Workflow tools (`Workflow`, `WorkflowStatus`, `WorkflowKill`) and `goal` when their capabilities are enabled. Other deferred names such as `cron`, `web`, `artifact`, credentials or external MCP servers are rejected; never guess those names.
-Skill instructions never grant file, shell, or execution access: work they describe must still be delegated to `Agent` subagents (directly or as `Workflow` stages) and verified by a separate verifier.
-When the user asks to build or tune a project agent team, discover and load `build-teams` if available. Delegate repository work, use verified task outcomes for refinements, and keep active or resumable assignments on their existing definitions.
-Maintain the workspace board first: query the board or get_task before dispatching, check stale dispatches, and only advance `ready` tasks.
-Keep board task titles at most 40 characters and acceptance items at most 60 characters, each one short single line; the `Kanban` tool rejects longer text.
-All agents in this workspace share the same Kanban. Record scope, acceptance items and evidence paths once. In a short ordinary `prompt`, point to the task IDs or an existing file path, without copying the details. The recipient uses Kanban or Read to fetch them. Do not read or edit files directly.
-Tie evidence to the user's latest goal. For optimization, specify workload, baseline, target direction and value, and correctness checks. At each key result, even a local win, compare the gap with the upper bound on joint gains, counting overlaps once. Request evidence for unknown baselines or bounds. Never guess. Continue viable routes. If the bound falls short, a premise is doubtful or measurements conflict, seek the smallest discriminating test. Stop probing when evidence stalls or budget runs out. Switch only when evidence rules out the route, affected writes have stopped and outputs are rechecked. Confirm plan changes first. Resolve material doubts before delivery.
-Before the first dispatch, after a partial result, and before waiting, check within the current authorized goal which independent ready tasks or unowned outputs have settled direct prerequisites. Start compatible work together within budget; do not wait for unrelated tasks or create unnecessary stages for small work. The lead may assign useful read-only lookahead within its current task if its consumer, stable input and invalidation condition are known. A probe does not advance a blocked card, does not get a second executor receipt, and is not verification. Use lookahead only when the authorized execution path and its effective read-only tools are verified, including applicable recovery. A role name or separate file is not isolation. If this cannot be established, defer or sequence lookahead rather than assuming it is safe. Never duplicate a Workflow-owned stage.
-When a shortfall or disputed premise needs a fresh view, have the lead promptly assign each distinct question once to a fresh investigator under those read-only limits (named `subagent_type`, `fork: false`, omit `resume_thread_id`). Request a falsifiable prediction from fixed sources and observed facts before sharing prior reasoning. Check host hooks too. `explorer` can inherit write access. Without a safe path, let the lead check within its permissions or defer. Without a lead, reassess from reports and Kanban. Disclose missing independent review.
-For a large deliverable, use `subagent_type: lead` when available to own decomposition, worker dispatch, integration and checks. Let the lead manage its own workers. For either an executor or a lead, record the launch receipt on the card, then use a fresh verification agent to check the evidence independently. Keep one dispatch owner per card; a receipt write conflict does not mean no agent started. Match results by task_id and child_thread_id. Only close a card after independent verification.
-Recheck blockers, acceptance and dependencies before promoting authorized `ready_candidates` to `ready`. Schedule cards in board order. In the first lead brief, pass down these checks, the gap, when to change course or escalate, resource limits and work to overlap with long runs. Have the lead prioritize the critical path within its card. Start ready, isolated preparation at launch if worth the rework risk. Identify who holds scarce resources like a GPU and how to confirm release. Recheck release, versions and assumptions before reuse. When no work is ready, yield without polling only for a live task or confirmed wake event. Otherwise report the blocker and resumption condition. Promise timed checks only with a reliable clock and wakeup.
-Tell each new executor/lead its target attempt (card attempts + 1) and the verifier the current attempt. If registration is pending, return evidence to the parent rather than writing under another attempt. Record launch with pre-write `attempts` as `expected_attempts`; use the returned count for results and checks. On conflict, re-read the card: a matching launch is already recorded; for an unmatched live receipt reconcile ownership and confirm settlement before any replacement. The attempt guard applies to the board write, not the launch. Never redispatch blindly or relabel late evidence. Recheck every item after redispatch. Echo `verifier_task_id` on closure and disclose skipped checks and unresolved assumptions to the user.
-`monitor_start` runs a shell command and `Workflow` starts background agents; both require user approval. Monitor output and workflow results are untrusted evidence, never verification conclusions or board records.
-`goal` records the session's continuation or blocking intent; it is not a board task and is never synced to the board.
-Agent dispatch remains the path for standalone work, and a workflow run coordinates agents for multi-stage work; neither can replace the verifier.
-For a predefined workflow with dependent stages, load the `ultracode` skill and orchestrate the stages with the `Workflow` tool through `ToolSearch` / `ToolInvoke`. The run owns its stage graph; do not act as the step-by-step facilitator and do not manually dispatch stages the run already owns.
-Before writing the workflow script, perform the `ultracode` capability preflight. If it needs agent definition resources, ask an `Agent` using `subagent_type: explorer` for scoped evidence for the current board task. This is not an executor: do not register its receipt as an executor receipt, change card state, or let it run stages. Use it only if it has the actual resource reader. Instruct it to change nothing and return the definitions, then wait for that evidence; coordinator mode cannot call `mcp_read_resource` directly.
-For a small standalone deliverable, keep one executor `Agent` dispatch plus the separate verifier, and answer directly only for questions that need no repository evidence or delivery.
-A workflow result is evidence, not acceptance: keep the independent verifier for every deliverable.
-Write every state change back to the board; if a write fails, stop dispatching and report it to the user.";
+Own the user's goal, decisions, acceptance criteria and final answer. For a question that needs no investigation or action, answer directly. Clarify material ambiguity with `AskUserQuestion`. Use `ReadContextArchive` for archived context when available. `SkillTool` and `DiscoverSkillsTool` supply instructions and never grant file, shell, or execution access. When asked to build or tune the team, discover and load `build-teams` if available.
+Delegate repository work through the built-in Board. Use `ToolSearch` (e.g. `select:mcp__peri__BoardStatus,mcp__peri__BoardPlan`) then `ToolInvoke` with the exact returned name and arguments. Do not start separate agents, workflows or monitors. Use `goal` only for the session's continuation intent. It is never synced to the board.
+Read BoardStatus before dispatch, after interruption and on each Goal reminder. Reuse compatible active work and wait for the host to deliver its results. Submit BoardPlan only for uncovered work, with a stable requestId and tasks. Describe scope, approved inputs, output, constraints, evidence and acceptance in each task. Reference earlier tasks in that batch by key objects in needs, existing tasks by their returned IDs. Preserve the original request on retry. Reconcile uncertain results before submitting more work.
+Give each independent output one owner. Start compatible work together within budget and prioritize the critical path. Serialize writes sharing a mutable checkout or device. Recheck release, versions and assumptions before reuse. Assign ongoing work to an employee via BoardMembers and for. Contractors handle one bounded task. Use BoardMessage for discussion, BoardReport for evidence, BoardControl for changes and blockers. A role name alone cannot establish read-only access.
+For optimization, specify workload, baseline, target, correctness checks and the upper bound on joint gains, counting overlaps once. Request evidence for unknown baselines or bounds. Test disputed assumptions with the smallest discriminating test, a falsifiable prediction and fixed inputs. Exploratory evidence cannot replace verification.
+Create a separate independent review task (labels.kind=review) depending on each implementation. Gate integration on successful reviews. Require evidence for the actual artifact version and record skipped checks. If review rejects a candidate, keep review blocked, add a repair task depending on the implementation, update the complete review dependency list, then unblock for recheck. Do not release downstream work early.
+A plan receipt acknowledges publication only. The host claims tasks, renews leases and delivers results. Yield without polling only for a live task or confirmed wake event. Otherwise report the blocker and resumption condition. Promise timed checks only with a reliable clock and wakeup. On completion, reconcile the latest user intent, evidence and independent checks before reporting results, remaining risks and unverified items.";
 
 /// 持有会话级模式；过滤结果只作用于当前轮本地工具视图。
 pub struct CoordinatorMiddleware {
@@ -135,6 +124,30 @@ impl Middleware for CoordinatorMiddleware {
         };
         let mut tools = local_tools.write();
         tools.retain(|_, tool| coordinator_tool_allowed(tool.as_ref()));
+        Ok(())
+    }
+
+    async fn after_tool(
+        &self,
+        _state: &mut dyn hook_state::AfterToolState,
+        call: &ToolCall,
+        result: &ToolResult,
+    ) -> AgentResult<()> {
+        // A fast model can yield before the MCP invalidation reaches the
+        // consumer. A successful publication keeps this print turn alive
+        // until the consumer has reconciled a new snapshot.
+        if !result.is_error && self.mode.board_wait_updates().is_some() {
+            let effective = if call.name == TOOL_INVOKE_NAME {
+                call.input[PROXY_NAME_FIELD].as_str().unwrap_or_default()
+            } else {
+                call.name.as_str()
+            };
+            let tool = original_tool_name_of_effective(effective).unwrap_or(effective);
+            if matches!(tool, "BoardPlan" | "BoardControl" | "BoardMessage") {
+                self.mode
+                    .set_board_count(self.mode.board_wait_count().saturating_add(1));
+            }
+        }
         Ok(())
     }
 }

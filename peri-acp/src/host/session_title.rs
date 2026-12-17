@@ -600,6 +600,18 @@ pub(super) async fn rename(
         Some(slot) => Some(slot.publication.lock().await),
         None => None,
     };
+    // An offline rename must not turn a lease-bound child into a resumable
+    // ordinary thread. Visible sessions may still use any title.
+    let meta = cfg
+        .session_resources
+        .load_session_meta(&id)
+        .await
+        .map_err(super::workspace::resource_error)?;
+    if super::prepared::board_managed_child(&meta)
+        || (meta.hidden && name.starts_with("workflow:board:"))
+    {
+        return Err(AcpError::new(-32010, "Board worker titles are reserved"));
+    }
     cfg.session_resources
         .update_session_meta(
             &id,

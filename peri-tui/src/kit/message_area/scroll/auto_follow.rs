@@ -21,7 +21,7 @@ pub(super) fn should_follow_after_user_scroll(max_scroll: usize, offset_y: usize
     offset_y >= max_scroll.saturating_sub(SCROLL_PADDING)
 }
 
-/// 带下方完整内容范围的跟随判定：有限偏移严格越过 follow 锚点（进入看板区域）
+/// 带下方完整内容范围的跟随判定：有限偏移严格越过 follow 锚点
 /// 视为浏览；`usize::MAX` 哨兵（End / 强制滚底）按跟随锚点底判定为跟随。
 #[must_use]
 pub(crate) fn should_follow_in_scroll_range(
@@ -38,7 +38,7 @@ pub(crate) fn should_follow_in_scroll_range(
     should_follow_after_user_scroll(follow_max_scroll, offset_y)
 }
 
-/// 带原跟随状态的下一次 follow 判定：`usize::MAX` 哨兵（End）在存在 Kanban 下方
+/// 带原跟随状态的下一次 follow 判定：`usize::MAX` 哨兵（End）在存在跟随锚点下方
 /// 内容时保持原模式——跟随态解析到锚点底，浏览态解析到完整内容底；其余走区间判定。
 #[must_use]
 pub(crate) fn next_follow_after_user_scroll(

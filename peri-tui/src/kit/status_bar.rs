@@ -141,7 +141,9 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // `BG_TASKS` 还包含近期终态行与历史回放，直接按类型相加会把已完成/回放任务
     // 计成运行中。等待中的 Cron 计划不属于执行，不参与这里的计数。
     let counts = active_execution_counts(&bg_display.read());
+    let mut tasks = None;
     if counts.total() > 0 {
+        let start = spans.len();
         spans.push(separator());
         let mut parts = vec![];
         if counts.shell > 0 {
@@ -160,6 +162,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             parts.join(" "),
             Style::default().fg(THEME_ATOM.state().read().semantic.loading),
         ));
+        tasks = Some(start..spans.len());
     }
 
     // 7. 会话建立中
@@ -180,12 +183,14 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         lines,
         model_hits,
         goal_hits,
+        task_hits,
     } = layout_status_bar(
         &spans,
         prev_size.width,
         ROW1_MAX_LINES,
         model_start.map(|start| start..model_end),
         goal_start.map(|start| start..goal_end),
+        tasks,
     );
     let row_height = (lines.len() as u16).max(1);
 
@@ -216,6 +221,10 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
                 if hit_test(&goal_hits, area, mouse.column, mouse.row).is_some() {
                     crate::kit::panel_registry::open_panel(PanelKind::Goal);
+                    return EventResult::Consumed;
+                }
+                if hit_test(&task_hits, area, mouse.column, mouse.row).is_some() {
+                    crate::kit::panel_registry::open_panel(PanelKind::Tasks);
                     return EventResult::Consumed;
                 }
             }
@@ -418,7 +427,7 @@ pub fn StatusBar(props: &StatusBarProps, mut hooks: Hooks) -> impl Into<AnyEleme
 /// Row1 最多显示两行；超出部分裁掉且不产生热区。
 const ROW1_MAX_LINES: usize = 2;
 
-/// Row1 的一次布局：可见行与模型/Goal 热区同源。
+/// Row1 的一次布局：可见行与模型/Goal/运行数热区同源。
 struct StatusBarLayout {
     /// 实际绘制的行（已按宽度折行并裁到可见高度）。
     lines: Vec<Line<'static>>,
@@ -426,6 +435,7 @@ struct StatusBarLayout {
     model_hits: Vec<(u16, u16, u16)>,
     /// Goal 段命中区间，语义同上。
     goal_hits: Vec<(u16, u16, u16)>,
+    task_hits: Vec<(u16, u16, u16)>,
 }
 
 /// 折行后的一个显示单元格；`span` 记录它来自哪个原始 span，供命中区间归属。
@@ -455,25 +465,21 @@ fn layout_status_bar(
     max_lines: usize,
     model: Option<std::ops::Range<usize>>,
     goal: Option<std::ops::Range<usize>>,
+    tasks: Option<std::ops::Range<usize>>,
 ) -> StatusBarLayout {
     let cells = wrap_cells(spans, usize::from(width), max_lines);
     // 首帧宽度未知（0）时无法校验列坐标，不给出可能错位的热区。
-    let hits_available = width > 0;
+    let hits = |range: Option<std::ops::Range<usize>>| {
+        range
+            .filter(|_| width > 0)
+            .map(|range| hit_ranges(&cells, &range))
+            .unwrap_or_default()
+    };
     StatusBarLayout {
         lines: cells_to_lines(&cells, spans),
-        model_hits: if hits_available {
-            model
-                .map(|range| hit_ranges(&cells, &range))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        },
-        goal_hits: if hits_available {
-            goal.map(|range| hit_ranges(&cells, &range))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        },
+        model_hits: hits(model),
+        goal_hits: hits(goal),
+        task_hits: hits(tasks),
     }
 }
 

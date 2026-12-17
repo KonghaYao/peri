@@ -77,8 +77,8 @@ fn process_agent_and_tool_names_use_the_same_muted_foreground() {
     for (entry, needle) in [
         (agent.clone(), expected_name.as_str()),
         (
-            TuiRenderUnit::TuiToolCard(super::tool_card("Kanban", "updated", false, false)),
-            "Kanban",
+            TuiRenderUnit::TuiToolCard(super::tool_card("BoardStatus", "updated", false, false)),
+            "BoardStatus",
         ),
     ] {
         let lines = render::vm_to_lines(&entry, &grid);
@@ -109,14 +109,14 @@ fn process_body_uses_neutral_gray_between_metadata_and_primary() {
 #[test]
 fn process_tool_header_stays_muted_while_expanded_output_uses_body_gray() {
     let grid = GridSpec::grid_for(100);
-    let mut data = super::tool_card("Kanban", "brief summary", false, false);
+    let mut data = super::tool_card("BoardStatus", "brief summary", false, false);
     data.fold = FoldState::Expanded;
     data.output_summary = "body output".into();
     let lines = render::vm_to_lines(&TuiRenderUnit::TuiToolCard(data), &grid);
     let env = crate::kit::entry_render_cache::RenderEnv::current();
     let text = &env.theme.semantic.text;
     for (needle, color) in [
-        ("Kanban", text.muted),
+        ("BoardStatus", text.muted),
         ("brief summary", text.muted),
         ("body output", render::process_body_color(text)),
     ] {

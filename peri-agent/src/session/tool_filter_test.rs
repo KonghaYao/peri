@@ -199,10 +199,16 @@ fn monitor_and_workflow_capabilities_are_closed_by_disabled_keys() {
 }
 
 #[test]
-fn kanban_capability_follows_workspace_and_agent_policy_at_every_level() {
+fn board_capability_follows_workspace_and_agent_policy_at_every_level() {
     use peri_acp_types::meta_harness::{ChainSlot, ExecutionProfile};
 
     let base = ToolFilterPolicy::canonical(None, vec![]);
+    let board = SourceTool {
+        name: "mcp__peri__BoardStatus",
+        server: Some("peri"),
+        builtin: Some("peri"),
+        mcp_tool: Some("BoardStatus"),
+    };
     for profile in [
         ExecutionProfile::Main,
         ExecutionProfile::Child,
@@ -211,34 +217,25 @@ fn kanban_capability_follows_workspace_and_agent_policy_at_every_level() {
             permission_mode: true,
         },
     ] {
-        for server in ["peri", "kanban"] {
-            let kanban = SourceTool {
-                name: "Kanban",
-                server: Some(server),
-                builtin: Some(server),
-                mcp_tool: None,
-            };
-            let filter = ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), profile);
-            assert!(filter(&kanban), "{profile:?} 应能使用同一工作区的看板");
-            for key in [
-                "kanban",
-                "KanbanMiddleware",
-                "workspace",
-                ChainSlot::Mcp.name(),
-            ] {
-                let closed = ToolFilterPolicy::with_mcp_policy(
-                    HashSet::from([key.to_owned()]),
-                    base.clone(),
-                    profile,
-                );
-                assert!(!closed(&kanban), "{profile:?} 经 {server} 绕过 {key} 关闭");
-            }
-            let restricted = ToolFilterPolicy::with_mcp_policy(
-                HashSet::new(),
-                ToolFilterPolicy::canonical(None, vec!["Kanban".into()]),
+        let filter = ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), profile);
+        assert_eq!(
+            filter(&board),
+            matches!(profile, ExecutionProfile::Main),
+            "{profile:?}"
+        );
+        for key in ["board", "workspace", ChainSlot::Mcp.name()] {
+            let closed = ToolFilterPolicy::with_mcp_policy(
+                HashSet::from([key.to_owned()]),
+                base.clone(),
                 profile,
             );
-            assert!(!restricted(&kanban), "继承必须遵守 Agent 对工具的显式禁用");
+            assert!(!closed(&board), "{profile:?} 绕过 {key} 关闭");
         }
+        let restricted = ToolFilterPolicy::with_mcp_policy(
+            HashSet::new(),
+            ToolFilterPolicy::canonical(None, vec!["mcp__peri__BoardStatus".into()]),
+            profile,
+        );
+        assert!(!restricted(&board), "继承必须遵守 Agent 对工具的显式禁用");
     }
 }

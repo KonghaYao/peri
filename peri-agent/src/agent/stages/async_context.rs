@@ -32,6 +32,8 @@ pub struct AsyncContext {
     /// Registry lifecycle signal. This is only a wake source; Receive re-checks
     /// the registry's active count after every notification.
     pub idle_registry: Option<tokio::sync::watch::Receiver<u64>>,
+    /// Only print sessions wait for their Board work and final MQ delivery.
+    pub board_updates: Option<tokio::sync::watch::Receiver<u32>>,
     /// 会话级 idle-suspended 标志（宿主 SessionAccessPort 注入的共享 Arc）。
     ///
     /// run_react_loop 在 await_wake 挂起期间置 true、醒来/取消时复位。

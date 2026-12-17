@@ -1,6 +1,6 @@
-//! ratatui-kit WorkflowPanel kanban component.
+//! ratatui-kit WorkflowPanel component.
 //!
-//! Displays workflow run status in a kanban-style layout: run tabs at top,
+//! Displays workflow run status in a column layout: run tabs at top,
 //! phases on left, agents on right, footer shortcuts at bottom.
 
 use std::time::Duration;

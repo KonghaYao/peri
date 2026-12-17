@@ -68,6 +68,14 @@ pub(super) struct WorkspaceLiveTask {
     pub started_at: Option<String>,
 }
 
+/// Board consumer credentials are scoped to the host's in-process binding.
+/// A similarly named external or ACP connection must never receive them.
+fn trusted_board_handle(handle: &McpClientHandle) -> bool {
+    matches!(&handle.source, Some(crate::mcp::config::ConfigSource::Builtin { instance })
+        if instance == &handle.name
+            && (instance == "board" || peri_acp_types::builtin_mcp::is_v5_server_name(instance)))
+}
+
 impl McpClientPool {
     /// 解析池内实例的可消费句柄（按实例消费的统一入口）。
     ///
@@ -83,6 +91,9 @@ impl McpClientPool {
             }
             .to_string()
         })?;
+        if instance == "board" && !trusted_board_handle(&handle) {
+            return Err("Board requires a trusted builtin connection".to_owned());
+        }
         if !matches!(handle.status, ClientStatus::Connected) || handle.peer.is_none() {
             let status = if matches!(handle.status, ClientStatus::Connected) {
                 ClientStatus::Disconnected
@@ -105,6 +116,9 @@ impl McpClientPool {
         let Some(handle) = self.capability_client(capability) else {
             return false;
         };
+        if capability == "board" && !trusted_board_handle(&handle) {
+            return false;
+        }
         if !matches!(handle.status, ClientStatus::Connected) {
             return false;
         }

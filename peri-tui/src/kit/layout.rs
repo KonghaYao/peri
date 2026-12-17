@@ -4,6 +4,7 @@
 #![allow(clippy::needless_update)]
 
 use crate::kit::atoms;
+use crate::kit::board::{self, BoardPanel};
 use crate::kit::input_area::InputArea;
 use crate::kit::message_area::MessageArea;
 use crate::kit::message_area::grid::GridSpec;
@@ -198,6 +199,8 @@ pub fn SessionColumn(
     let acp = hooks.use_atom(&atoms::ACP_STATE);
     let active_panel = hooks.use_atom(&atoms::ACTIVE_PANEL);
 
+    let coordinator = hooks.use_atom(&atoms::COORDINATOR_ACTIVE);
+    let board_view = hooks.use_atom(&board::BOARD);
     let loading = acp.read().is_loading;
     let panel_open = active_panel.read().is_some();
 
@@ -213,11 +216,21 @@ pub fn SessionColumn(
     // 队列（queued）/弹出层超过预算时由 InputArea 先截断队列（transcript
     // ≥3 行优先于 composer > status；40×8 + 队列场景 transcript 不再被挤到
     // 2 行）。预算低于 composer 最低需求时 InputArea 保 composer（优雅降级）。
-    let input_max_height = input_height_budget(
+    let shared = input_height_budget(
         props.term_h,
         props.plan.status_bar.height(),
         props.bottom_rows,
     );
+    let board_rows = if *coordinator.read() && !panel_open {
+        board::height(
+            &board_view.read(),
+            props.term_h,
+            shared.saturating_sub(crate::kit::bg_task_area::rows::RESERVED_COMPOSER_ROWS),
+        )
+    } else {
+        0
+    };
+    let input_max_height = shared.saturating_sub(board_rows);
 
     element!(
         View(
@@ -233,6 +246,9 @@ pub fn SessionColumn(
 
             // 面板位于消息流之上、输入区之上；参与主布局，不再是根级浮动覆盖。
             // SubAgent transcript 使用同一居中带；设置等独立面板仍使用各自的宽度。
+            CenterBand(grid: grid) {
+                BoardPanel(rows: board_rows, columns: grid.band_width)
+            }
             PanelOverlay()
 
             // 面板打开时隐藏输入区，避免输入框抢占用户注意力；关闭面板后自动恢复。

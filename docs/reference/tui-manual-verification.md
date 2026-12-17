@@ -46,14 +46,13 @@
 | `/hooks` | Hooks |
 | `/plugin` | Plugin |
 | `/cron-list` | Cron |
-| `/kanban` | Kanban |
 | `/workflows` | Workflow |
 | `/theme` | Theme |
 | `/login` | Login |
 | `/threads` | Threads |
 
-- [ ] 在能访问本地工作区的 TUI 中，通过 `/config` 启用 `coordinator-v1`。留在原会话确认模式不热切换，再新建会话核对状态栏与 `/kanban` 只读面板；新建或更新卡片后核对同工作区另一会话的轮询刷新。
-- [ ] 区分工作区卡片、`/tasks` 后台任务和 `/workflows` 运行记录；派发登记不等于验收。分别检查空板、不可用、加载失败、切换工作区与窄屏下的展开/折叠。见 [Coordinator 设计](../design/35-coordinator-kanban.md)。
+- [ ] 在本地工作区的 TUI 中，通过 `/config` 启用 `coordinator-v1`。原会话模式不热切换，新建会话应显示 Coordinator 与输入框上方的 Board。点击标题文字、空白列和右端操作区，分别核对展开和收起。
+- [ ] 区分 Board、`/tasks` 后台任务和 `/workflows` 运行记录。检查空板、加载失败、切换工作区、鼠标滚轮和窄屏下的折叠。操作期间保留草稿和主对话位置。详见 [Board 验收](../verification/board-dogfood.md)。
 
 - [ ] 输入 `@` 弹出文件 mention
 - [ ] 模糊关键词能匹配非前缀命中的文件（如 `@ipua` → `input_area.rs`）
@@ -124,7 +123,6 @@
 - [ ] Hooks
 - [ ] Plugins
 - [ ] Cron
-- [ ] Kanban（只读工作区看板）
 - [ ] Workflow
 - [ ] Theme
 - [ ] Login

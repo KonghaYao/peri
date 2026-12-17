@@ -1,18 +1,14 @@
-//! v5 builtin 单出口 router（`peri`）：聚合六项能力的 tools/resources/tasks。
+//! v5 builtin 单出口 router（`peri`）：聚合已启用能力的 tools/resources/tasks。
 //!
 //! 运行时边界：router 只做解析、路由、任务归属、错误/panic 隔离与 readiness，
 //! 不复制能力业务规则。能力面以 [`BUILTIN_V5_CAPABILITIES`] 为唯一声明源；handler
-//! 仍由 `peri-mcp-*` crate 提供（in-process），或由 [`UpstreamProxy`] 代理上游
+//! 仍由 `peri-mcp-*` crate 提供（in-process），或由 [`crate::mcp::upstream_proxy::UpstreamProxy`] 代理上游
 //! （workspace 的 Sandbox MCP descriptor 路径）。
 //!
 //! 开关语义：关闭的能力不进入工具、资源、订阅与任务路由；初始化失败的能力只降级
 //! 自己；全部失败时 [`RouterTemplate::create`] 返回错误（fail-closed），不启动空出口。
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    panic::AssertUnwindSafe,
-    path::{Path, PathBuf},
-};
+use std::panic::AssertUnwindSafe;
 
 use futures::FutureExt;
 use peri_acp_types::{
@@ -21,11 +17,10 @@ use peri_acp_types::{
             capability as find_capability, capability_of_original_tool, capability_of_resource_uri,
             resolve_model_tool, BuiltinCapability, RoutedTool,
         },
-        BUILTIN_V5_CAPABILITIES, BUILTIN_V5_CAPABILITIES_ENV,
+        BUILTIN_V5_CAPABILITIES,
     },
     skills::SKILLS_EXTENSION_ID,
 };
-use peri_mcp_workspace::WorkspaceMcpServer;
 use rmcp::{
     model::Implementation,
     model::{
@@ -44,11 +39,8 @@ use rmcp::{
 };
 use thiserror::Error;
 
+pub(crate) use self::build::{build_host_router, RouterTemplate};
 use self::router_handler::CapabilityHandler;
-use super::context::BuiltinInstanceContext;
-use super::dispatch::{builtin_server_handler_with_env, BuiltinServerHandler};
-use super::standalone::StandaloneFactory;
-use crate::mcp::upstream_proxy::UpstreamProxy;
 
 /// 单出口 server 名（v5 保留名）。
 const ROUTER_SERVER_NAME: &str = "peri";
@@ -106,370 +98,32 @@ impl RouterEntry {
                 .any(|prefix| uri.starts_with(prefix))
     }
 
-    fn accepts_subscriptions(&self) -> bool {
-        !self.declared.resources.default_subscriptions.is_empty()
-    }
-
-    fn supports_tasks(&self) -> bool {
-        self.handler.get_info().capabilities.supports_tasks()
-    }
-}
-
-fn capability_dependencies_ready(
-    capability: &'static BuiltinCapability,
-    enabled: &BTreeSet<&'static str>,
-) -> Result<(), RouterBuildError> {
-    for dependency in capability.dependencies {
-        if !enabled.contains(dependency) {
-            return Err(RouterBuildError::DependencyDisabled {
-                capability: capability.name,
-                dependency,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// 声明顺序的启用能力集；未知名字是加载期 typed error。
-fn selected_capabilities(
-    enabled: &[String],
-) -> Result<Vec<&'static BuiltinCapability>, RouterBuildError> {
-    let mut requested = BTreeSet::new();
-    for name in enabled {
-        let capability = find_capability(name)
-            .ok_or_else(|| RouterBuildError::UnknownCapability { name: name.clone() })?;
-        requested.insert(capability.name);
-    }
-    if requested.is_empty() {
-        return Err(RouterBuildError::NoCapabilities { degraded: vec![] });
-    }
-    for capability in BUILTIN_V5_CAPABILITIES {
-        if requested.contains(capability.name) {
-            capability_dependencies_ready(capability, &requested)?;
-        }
-    }
-    Ok(BUILTIN_V5_CAPABILITIES
-        .iter()
-        .filter(|capability| requested.contains(capability.name))
-        .collect())
-}
-
-/// 能力装配源：in-process handler 工厂或上游代理。
-enum SelectionSource {
-    Builtin(Box<StandaloneFactory>),
-    Upstream(UpstreamProxy),
-    Failed(String),
-}
-
-struct Selection {
-    declared: &'static BuiltinCapability,
-    source: SelectionSource,
-}
-
-/// 会话级 router 模板：共享 handler 工厂（workspace/monitor 任务表、cron tick），
-/// 每个会话通过 [`Self::create`] 建立独立 router 状态。
-pub(crate) struct RouterTemplate {
-    selections: Vec<Selection>,
-    disabled: Vec<&'static str>,
-    workspace: Option<WorkspaceMcpServer>,
-}
-
-impl RouterTemplate {
-    /// 由能力开关构建 in-process 能力集；单能力初始化失败只降级该能力。
-    pub(crate) fn new(
-        enabled: &[String],
-        workspace: PathBuf,
-        confined: bool,
-    ) -> Result<Self, RouterBuildError> {
-        Self::build(enabled, workspace, None, confined)
-    }
-
-    /// 宿主路径的能力集：配置标记 ∩ 会话关闭集；缺失标记时退回全部能力。
-    pub(crate) fn host_capabilities(
-        env: &HashMap<String, String>,
-        closed: &BTreeSet<String>,
-    ) -> Vec<String> {
-        let closed_capabilities =
-            peri_acp_types::builtin_mcp::closed_capability_names(closed.iter().map(String::as_str));
-        let configured = env
-            .get(BUILTIN_V5_CAPABILITIES_ENV)
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
+    /// Only the handler owning a resource can accept a subscription to it.
+    /// Dynamic resources (workflow runs) and explicit signals (board changes)
+    /// are independent of the resources automatically subscribed at startup.
+    fn subscribe_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        let candidate = self.handler.accepted_subscription_filter(requested)?;
+        let mut filter = requested
+            .intersection(&candidate)
+            .supported_by(&self.handler.get_info().capabilities);
+        filter.resource_subscriptions = filter
+            .resource_subscriptions
+            .map(|uris| {
+                uris.into_iter()
+                    .filter(|uri| self.accepts_resource(uri))
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_else(|| {
-                super::enabled_capabilities(closed)
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
-            });
-        configured
-            .into_iter()
-            .filter(|name| {
-                find_capability(name)
-                    .is_none_or(|capability| !closed_capabilities.contains(capability.name))
-            })
-            .collect()
-    }
-
-    /// workspace 能力改由上游代理提供（Sandbox MCP descriptor 路径）。
-    /// 宿主装配接入前只由 router 测试消费。
-    #[allow(dead_code)]
-    pub(crate) fn with_workspace_upstream(
-        enabled: &[String],
-        workspace: PathBuf,
-        proxy: UpstreamProxy,
-    ) -> Result<Self, RouterBuildError> {
-        Self::build(enabled, workspace, Some(proxy), false)
-    }
-
-    fn build(
-        enabled: &[String],
-        workspace: PathBuf,
-        workspace_proxy: Option<UpstreamProxy>,
-        confined: bool,
-    ) -> Result<Self, RouterBuildError> {
-        let selected = selected_capabilities(enabled)?;
-        let requested: BTreeSet<&'static str> =
-            selected.iter().map(|capability| capability.name).collect();
-        let mut selections = Vec::with_capacity(selected.len());
-        let mut workspace_handle = None;
-        for declared in selected {
-            let source = if declared.name == "workspace" {
-                match &workspace_proxy {
-                    Some(proxy) => SelectionSource::Upstream(proxy.clone()),
-                    None => match build_factory(declared, &workspace, confined) {
-                        Ok(factory) => {
-                            workspace_handle = factory.workspace_handle();
-                            SelectionSource::Builtin(Box::new(factory))
-                        }
-                        Err(reason) => {
-                            degrade(declared, &reason);
-                            SelectionSource::Failed(reason)
-                        }
-                    },
-                }
-            } else {
-                match build_factory(declared, &workspace, confined) {
-                    Ok(factory) => SelectionSource::Builtin(Box::new(factory)),
-                    Err(reason) => {
-                        degrade(declared, &reason);
-                        SelectionSource::Failed(reason)
-                    }
-                }
-            };
-            selections.push(Selection { declared, source });
+            .filter(|uris| !uris.is_empty());
+        if self.declared.name != "workspace" {
+            filter.task_ids = None;
+        } else if requested == &SubscriptionFilter::default() {
+            // Sandbox uses notifications: {} to hold an idle Workspace stream.
+            // rmcp needs Some(empty) to ACK it. Never apply this to a nonempty
+            // request whose resources or tasks were rejected by the handler.
+            return Some(filter);
         }
-        let disabled = BUILTIN_V5_CAPABILITIES
-            .iter()
-            .filter(|capability| !requested.contains(capability.name))
-            .map(|capability| capability.name)
-            .collect();
-        Ok(Self {
-            selections,
-            disabled,
-            workspace: workspace_handle,
-        })
+        (filter.resource_subscriptions.is_some() || filter.task_ids.is_some()).then_some(filter)
     }
-
-    /// 会话 handler；全部能力不可用时 fail-closed。
-    pub(crate) fn create(&self) -> Result<BuiltinRouter, RouterBuildError> {
-        self.create_with_workspace().map(|(router, _)| router)
-    }
-
-    /// 会话 handler 与 workspace shell 任务句柄。
-    ///
-    /// 宿主 transport 的监督者需要在关闭时收敛 workspace shell 任务；句柄只在
-    /// workspace 能力真的装配成功时存在。
-    pub(crate) fn create_with_workspace(
-        &self,
-    ) -> Result<
-        (
-            BuiltinRouter,
-            Option<peri_mcp_workspace::WorkspaceMcpServer>,
-        ),
-        RouterBuildError,
-    > {
-        let mut entries = Vec::new();
-        let mut degraded: Vec<(&'static str, String)> = Vec::new();
-        let workspace_handle = self.workspace.clone();
-        for selection in &self.selections {
-            match &selection.source {
-                SelectionSource::Builtin(factory) => match create_handler(factory) {
-                    Ok(handler) => entries.push(RouterEntry {
-                        declared: selection.declared,
-                        handler: CapabilityHandler::InProcess(Box::new(handler)),
-                    }),
-                    Err(reason) => {
-                        degrade(selection.declared, &reason);
-                        degraded.push((selection.declared.name, reason));
-                    }
-                },
-                SelectionSource::Upstream(proxy) => entries.push(RouterEntry {
-                    declared: selection.declared,
-                    handler: CapabilityHandler::Upstream(proxy.clone()),
-                }),
-                SelectionSource::Failed(reason) => {
-                    degraded.push((selection.declared.name, reason.clone()));
-                }
-            }
-        }
-        let degraded_reasons: Vec<String> = degraded
-            .iter()
-            .map(|(name, reason)| format!("{name}: {reason}"))
-            .collect();
-        if entries.len() + degraded.len() != self.selections.len() {
-            // 不可达：每个 selection 恰好落入 entries 或 degraded。
-            return Err(RouterBuildError::NoCapabilities {
-                degraded: degraded_reasons,
-            });
-        }
-        if !entries.iter().any(RouterEntry::is_ready) {
-            return Err(RouterBuildError::NoCapabilities {
-                degraded: degraded_reasons,
-            });
-        }
-        if !degraded.is_empty() {
-            tracing::warn!(
-                degraded = %degraded_reasons.join(", "),
-                "builtin capability router started with degraded capabilities"
-            );
-        }
-        Ok((
-            BuiltinRouter {
-                entries,
-                disabled: self.disabled.clone(),
-                degraded,
-                tasks: TaskRoutes::default(),
-            },
-            workspace_handle,
-        ))
-    }
-
-    /// workspace shell 任务清理句柄（跨会话共享）。
-    pub(crate) fn workspace_handle(&self) -> Option<WorkspaceMcpServer> {
-        self.workspace.clone()
-    }
-}
-
-/// 宿主会话的单出口装配：从已注入的实例上下文构造每个能力的 in-process handler。
-///
-/// 与 standalone 模板的区别：不需要跨连接复用工厂；每次 transport spawn 构造一套
-/// handler（与迁移期逐实例 spawn 的会话语义一致）。单能力构造失败只降级自己，
-/// 全部失败返回 [`RouterBuildError::NoCapabilities`]（fail-closed）。
-pub(crate) fn build_host_router(
-    context: &BuiltinInstanceContext,
-    env: &HashMap<String, String>,
-) -> Result<
-    (
-        BuiltinRouter,
-        Option<peri_mcp_workspace::WorkspaceMcpServer>,
-    ),
-    RouterBuildError,
-> {
-    let enabled = RouterTemplate::host_capabilities(env, &context.closed);
-    let selected = selected_capabilities(&enabled)?;
-    let requested: BTreeSet<&'static str> =
-        selected.iter().map(|capability| capability.name).collect();
-    let mut entries = Vec::new();
-    let mut degraded: Vec<(&'static str, String)> = Vec::new();
-    let mut workspace_handle = None;
-    for declared in selected {
-        let instance = declared.legacy_instance;
-        match catch_build(declared.name, || {
-            builtin_server_handler_with_env(instance, context, env)
-                .ok_or_else(|| format!("handler not wired for capability {instance}"))
-        }) {
-            Ok(handler) => {
-                if let BuiltinServerHandler::Workspace(server) = &handler {
-                    workspace_handle = Some(server.clone());
-                }
-                entries.push(RouterEntry {
-                    declared,
-                    handler: CapabilityHandler::InProcess(Box::new(handler)),
-                });
-            }
-            Err(reason) => {
-                degrade(declared, &reason);
-                degraded.push((declared.name, reason));
-            }
-        }
-    }
-    let degraded_reasons: Vec<String> = degraded
-        .iter()
-        .map(|(name, reason)| format!("{name}: {reason}"))
-        .collect();
-    if !entries.iter().any(RouterEntry::is_ready) {
-        return Err(RouterBuildError::NoCapabilities {
-            degraded: degraded_reasons,
-        });
-    }
-    if !degraded.is_empty() {
-        tracing::warn!(
-            degraded = %degraded_reasons.join(", "),
-            "builtin capability router started with degraded capabilities"
-        );
-    }
-    let disabled = BUILTIN_V5_CAPABILITIES
-        .iter()
-        .filter(|capability| !requested.contains(capability.name))
-        .map(|capability| capability.name)
-        .collect();
-    Ok((
-        BuiltinRouter {
-            entries,
-            disabled,
-            degraded,
-            tasks: TaskRoutes::default(),
-        },
-        workspace_handle,
-    ))
-}
-
-fn build_factory(
-    declared: &'static BuiltinCapability,
-    workspace: &Path,
-    confined: bool,
-) -> Result<StandaloneFactory, String> {
-    catch_build(declared.name, || {
-        StandaloneFactory::try_new(declared.legacy_instance, workspace.to_path_buf(), confined)
-            .map_err(|error| error.to_string())
-    })
-}
-
-fn create_handler(factory: &StandaloneFactory) -> Result<BuiltinServerHandler, String> {
-    catch_build("builtin handler", || {
-        factory.create().map_err(|error| error.to_string())
-    })
-}
-
-/// 初始化 panic 在 router 边界收敛为能力降级，不终止进程。
-fn catch_build<T>(
-    capability: &str,
-    build: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    match std::panic::catch_unwind(AssertUnwindSafe(build)) {
-        Ok(result) => result,
-        Err(_) => {
-            tracing::error!(
-                capability,
-                "builtin capability panicked during initialization"
-            );
-            Err("panicked during initialization".to_owned())
-        }
-    }
-}
-
-fn degrade(capability: &BuiltinCapability, reason: &str) {
-    tracing::warn!(
-        capability = capability.name,
-        reason,
-        "builtin capability degraded"
-    );
 }
 
 /// 单出口 router；能力 handler 与任务归属按会话持有。
@@ -574,6 +228,21 @@ impl BuiltinRouter {
             effective,
             capabilities,
         }
+    }
+
+    /// An rmcp SubscriptionContext has one owner. Refuse mixed-capability streams
+    /// before acknowledgment rather than silently dropping one source's events.
+    fn subscription_owner(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<(&RouterEntry, SubscriptionFilter)> {
+        let mut owners = self.ready_entries().filter_map(|entry| {
+            entry
+                .subscribe_filter(requested)
+                .map(|filter| (entry, filter))
+        });
+        let first = owners.next()?;
+        owners.next().is_none().then_some(first)
     }
 
     fn ready_entries(&self) -> impl Iterator<Item = &RouterEntry> {
@@ -989,40 +658,14 @@ impl ServerHandler for BuiltinRouter {
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        let mut uris: Vec<String> = Vec::new();
-        let mut accepts_tasks = false;
-        for entry in self.ready_entries() {
-            accepts_tasks |= entry.supports_tasks();
-            for uri in entry.declared.resources.default_subscriptions {
-                if !uris.iter().any(|existing| existing == uri) {
-                    uris.push((*uri).to_owned());
-                }
-            }
-        }
-        if uris.is_empty() && !accepts_tasks {
-            return None;
-        }
-        let mut builder = SubscriptionFilter::builder();
-        if !uris.is_empty() {
-            builder = builder.resource_subscriptions(uris);
-        }
-        if accepts_tasks {
-            if let Some(task_ids) = &requested.task_ids {
-                builder = builder.task_ids(task_ids.clone());
-            }
-        }
-        Some(requested.intersection(&builder.build()))
+        self.subscription_owner(requested).map(|(_, filter)| filter)
     }
 
     async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
-        // 现代订阅由单一资源能力承接；多能力 fan-out 需要独立 sink，首阶段不做。
-        for entry in self.ready_entries() {
-            if entry.accepts_subscriptions() && entry.declared.name == "workspace" {
-                return guarded(entry.declared.name, entry.handler.listen(context)).await;
-            }
-        }
-        context.cancelled().await;
-        Ok(())
+        let (entry, _) = self.subscription_owner(context.accepted()).ok_or_else(|| {
+            McpError::invalid_params("subscription owner is no longer available", None)
+        })?;
+        guarded(entry.declared.name, entry.handler.listen(context)).await
     }
 
     async fn list_skills(
@@ -1124,6 +767,7 @@ impl std::fmt::Debug for BuiltinRouter {
     }
 }
 
+mod build;
 mod readiness;
 mod router_handler;
 mod tasks;

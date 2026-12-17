@@ -119,7 +119,7 @@ struct FixtureDirs {
     claude_home: PathBuf,
 }
 
-/// v4 wave2 suite 固定走六实例回滚路径；默认装配已经是 v5 单出口。
+/// v4 wave2 使用逐实例回滚路径，Board 随会话绑定装配。默认装配为 v5 单出口。
 struct BuiltinInjectionLegacy {
     previous: Option<OsString>,
     applied: bool,
@@ -367,7 +367,7 @@ async fn assemble_host_with_workspace_input(
             session_store_shutdown: None,
             cwd: dirs.workspace_str(),
             bare: false,
-            workspace_root: None,
+            board_input: None,
             workspace_remote: false,
             lazy_workspace: false,
             drive_cron_tick,
@@ -558,7 +558,7 @@ fn panel_row(pool: &McpClientPool, instance: &str) -> peri_middlewares::mcp::Ser
 /// ① transport：`peer` 在（句柄不是「光秃的 Connected」）；
 /// ② 协议初始化：modern 握手协商出 `peer_info.server_info`，且句柄版本与它同源
 ///    （历史缓存不得冒充本次协商）；
-/// ③ 能力协商：server 声明 `tools` 能力（五个 handler 只声明 tools）；
+/// ③ 能力协商：server 声明 `tools` 能力；
 /// ④ `tools/list`：live 名单与注册表声明**逐字逐序**相等（不是「非空」就算完）。
 ///
 /// 面板行同时取证（`transport_type == "builtin"` 的运行时身份 + `status_label`）。
@@ -584,7 +584,7 @@ fn assert_instance_ready(pool: &McpClientPool, instance: &str, expected_tools: &
         .unwrap_or_else(|| panic!("{instance} 必须协商出 server_info（真实 handler 的 get_info）"));
     assert!(
         peer_info.capabilities.tools.is_some(),
-        "{instance} 必须协商出 tools 能力（五个 builtin handler 只声明 tools）"
+        "{instance} 必须协商出 tools 能力"
     );
     assert_eq!(
         handle.version.as_deref(),

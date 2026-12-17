@@ -20,7 +20,7 @@
 | [`mcp-packages/web`](../../mcp-packages/web/Cargo.toml) | [`peri-mcp-web`](../../mcp-packages/web/src/lib.rs) | [代码索引](mcp-packages.md) |
 | [`mcp-packages/artifact`](../../mcp-packages/artifact/Cargo.toml) | [`peri-mcp-artifact`](../../mcp-packages/artifact/src/lib.rs) | [代码索引](mcp-packages.md) |
 | [`mcp-packages/cron`](../../mcp-packages/cron/Cargo.toml) | [`peri-mcp-cron`](../../mcp-packages/cron/src/lib.rs) | [代码索引](mcp-packages.md) |
-| [`mcp-packages/kanban`](../../mcp-packages/kanban/Cargo.toml) | [`peri-mcp-kanban`](../../mcp-packages/kanban/src/lib.rs) | [代码索引](mcp-packages.md) |
+| [`mcp-packages/board`](../../mcp-packages/board/Cargo.toml) | [`peri-mcp-board`](../../mcp-packages/board/src/lib.rs) | [代码索引](mcp-packages.md) |
 | [`mcp-packages/monitor`](../../mcp-packages/monitor/Cargo.toml) | [`peri-mcp-monitor`](../../mcp-packages/monitor/src/lib.rs) | [代码索引](mcp-packages.md) |
 | [`mcp-packages/workspace`](../../mcp-packages/workspace/Cargo.toml) | [`peri-mcp-workspace`](../../mcp-packages/workspace/src/lib.rs) | [代码索引](mcp-packages.md) |
 | [`mcp-packages/workflow`](../../mcp-packages/workflow/Cargo.toml) | [`peri-mcp-workflow`](../../mcp-packages/workflow/src/lib.rs) | [代码索引](mcp-packages.md) |

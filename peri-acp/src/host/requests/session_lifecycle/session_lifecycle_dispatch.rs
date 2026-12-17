@@ -39,85 +39,6 @@ pub(super) fn fork_source_error(error: anyhow::Error) -> AcpError {
     }
 }
 
-/// 创建 session 级 workflow 装配链（session/new / load / resume 共用，GAP-05）。
-///
-/// 构造收拢在 host 装配面（`host/workflow_agent.rs`：executor 注入面 +
-/// `WorkflowRuntime` 创建）；P5 起运行时是 MCP 实例与消费者的共享权威，
-/// 旧链 middleware 端口已删除。返回链路（运行时 + 执行依赖 + 通知句柄）。
-pub(in super::super) fn create_session_workflow_chain(
-    cfg: &AcpServerConfig,
-    cwd: &str,
-    session_id: &str,
-    frozen_data: &crate::session::executor::FrozenSessionData,
-) -> crate::host::workflow_agent::SessionWorkflowChain {
-    crate::host::workflow_agent::create_session_workflow_chain(
-        Arc::clone(&cfg.provider),
-        &cfg.peri_config,
-        cwd,
-        session_id,
-        frozen_data,
-        Arc::clone(&cfg.workflow_middleware_factory),
-        // session 级路径与迁移前一致，不启用事件发布（workflow 事件仅由
-        // 内部 handler 消费：usage/progress）；统一发射接线留待单独裁定。
-        None,
-        Arc::clone(&cfg.agent_catalog),
-        // W4b（F4）：workflow agent 与主链共用会话级 MCP skill registry
-        // （会话已登记时取到；未登记/print 模式为 None → 技能工具为空面）。
-        cfg.session_manager.mcp_skill_registry_for(session_id),
-        cfg.session_resources.clone(),
-        cfg.model_transport_route.clone(),
-    )
-}
-
-/// P5 用户裁决（2026-10-11）：`"WorkflowMiddleware"` 命中会话关闭集 ⇒ workflow
-/// 实例与消费者都不装配（唯一物理关闭特例；ARC-CAPABILITY-CLOSURE-001 的既有语义
-/// 是非物理投影关闭，本特例经裁决，注记见 `docs/design/31-workflow-mcp.md`「一次任务如何完成」）。
-///
-/// 门控同 [`create_session_workflow_chain`]：该特例只对本地 workflow 运行时生效。
-pub(in super::super) fn workflow_face_closed(
-    frozen_data: &crate::session::executor::FrozenSessionData,
-) -> bool {
-    peri_middlewares::assembly::builtin_closed_instances(
-        &frozen_data.meta_harness().disabled_middlewares,
-    )
-    .contains("workflow")
-}
-
-/// 把会话级 `WorkflowRuntime` 绑定进 builtin `workflow` 实例槽位并启动消费者
-/// （design §5.5 / §6.2：装配任一步失败按会话初始化失败处理并回收已建资源）。
-///
-/// 语义：
-/// - 环境缺失（本部署无会话环境）不是失败；
-/// - 环境未注入实例槽位（无 builtin 池的部署形态）无需绑定；
-/// - 首次绑定与同一实例重复绑定（幂等）成立；
-/// - 槽位已绑定不同实例是装配异常：返回错误，由调用方排空环境并撤销未发布的
-///   创建 —— 不得降级为警告后带病发布（否则实例面永久未绑定或两份状态）。
-pub(in super::super) async fn attach_session_workflow(
-    environment: Option<&Arc<super::super::super::workspace::SessionEnvironment>>,
-    chain: &crate::host::workflow_agent::SessionWorkflowChain,
-) -> Result<(), AcpError> {
-    if let Some(environment) = environment {
-        if let Some(binding) = environment.bind_workflow_runtime(&chain.runtime) {
-            if matches!(binding, peri_mcp_workflow::BindOutcome::Conflict) {
-                return Err(AcpError::new(
-                    -32603,
-                    "builtin workflow instance slot is already bound to a different runtime",
-                ));
-            }
-        }
-        // 消费者在发布之前接线（订阅在后台建立）；就绪屏障保证订阅就绪前
-        // `Workflow` 工具拒绝新启动。
-        environment
-            .start_workflow_consumer(Arc::clone(&chain.executor))
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "workflow consumer setup failed");
-                AcpError::new(-32603, error)
-            })?;
-    }
-    Ok(())
-}
-
 pub(in super::super) fn enabled_meta_sections(
     config: &crate::provider::PeriConfig,
 ) -> std::collections::HashSet<String> {
@@ -464,31 +385,17 @@ pub(crate) async fn new_session_from_prepared(
         &cwd,
         environment.as_ref().map(|env| env.task_manager()),
     );
-    cfg.session_manager.set_coordinator_beta_enabled(
-        &session_id,
-        crate::session::coordinator_beta_enabled(&frozen_data),
-    );
 
-    // Create session-scoped workflow runtime at session/new (GAP-05: inject frozen data)。
-    // P5：关闭集命中 workflow 时不创建运行时、不绑定、不启动消费者（实例也不会 spawn）。
-    let workflow_chain = if workflow_face_closed(&frozen_data) {
-        None
-    } else {
-        Some(create_session_workflow_chain(
-            cfg,
-            &cwd,
-            &session_id,
-            &frozen_data,
-        ))
-    };
-    // P5：builtin `workflow` 实例与本运行时共享同一份状态（会话发布之前绑定，
-    // 实例面对外可见时槽位必然已就绪）。绑定失败按会话初始化失败处理
-    // （design §6.2）：先排空已起环境、再撤销未发布的创建，不发布半可用会话。
-    if let Some(chain) = workflow_chain.as_ref() {
-        if let Err(error) = attach_session_workflow(environment.as_ref(), chain).await {
-            drain_and_abandon(environment.as_ref(), &initialization).await?;
-            return Err(error);
-        }
+    if let Err(error) = crate::host::workspace::attach_consumers(
+        cfg,
+        &session_id,
+        environment.as_ref(),
+        &frozen_data,
+    )
+    .await
+    {
+        drain_and_abandon(environment.as_ref(), &initialization).await?;
+        return Err(error);
     }
 
     // ── P6：发布（`sessions.insert` 是唯一对外可见点）──
@@ -828,45 +735,32 @@ pub(crate) async fn handle_fork(
         cwd,
         environment.as_ref().map(|env| env.task_manager()),
     );
-    cfg.session_manager.set_coordinator_beta_enabled(
-        &new_session_id,
-        crate::session::coordinator_beta_enabled(&frozen_data),
-    );
     let caps = cfg.session_manager.ensure_session_caps(&new_session_id);
-    // P5：关闭集命中 workflow 时不创建运行时、不绑定、不启动消费者（实例也不会 spawn）。
-    let workflow_chain = if workflow_face_closed(&frozen_data) {
-        None
-    } else {
-        Some(create_session_workflow_chain(
-            cfg,
-            cwd,
-            &new_session_id,
-            &frozen_data,
-        ))
-    };
-    // fork 会话同样绑定 builtin `workflow` 实例槽位（同一份运行时）。
-    // 绑定失败按会话初始化失败处理（design §6.2）：先排空已建环境，**排空确认之后**
-    // 才撤销未发布的创建（顺序不变量），不发布半可用会话。
     if let Some(environment) = &environment {
         environment.activate_restored().await;
     }
-    if let Some(chain) = workflow_chain.as_ref() {
-        if let Err(error) = attach_session_workflow(environment.as_ref(), chain).await {
-            if let Some(environment) = &environment {
-                if !environment.shutdown().await {
-                    return Err(AcpError::new(
-                        -32603,
-                        "workflow runtime binding failed and the unpublished fork environment \
+    if let Err(error) = crate::host::workspace::attach_consumers(
+        cfg,
+        &new_session_id,
+        environment.as_ref(),
+        &frozen_data,
+    )
+    .await
+    {
+        if let Some(environment) = &environment {
+            if !environment.shutdown().await {
+                return Err(AcpError::new(
+                    -32603,
+                    "consumer startup failed and the unpublished fork environment \
                          did not confirm shutdown",
-                    ));
-                }
+                ));
             }
-            cfg.session_resources
-                .abandon_initialization(&new_thread_id)
-                .await
-                .map_err(super::super::super::workspace::resource_error)?;
-            return Err(error);
         }
+        cfg.session_resources
+            .abandon_initialization(&new_thread_id)
+            .await
+            .map_err(super::super::super::workspace::resource_error)?;
+        return Err(error);
     }
 
     sessions.insert(
