@@ -349,7 +349,7 @@ async fn listen_ack_stream_pins_worker_until_disconnect() {
         ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
         "listen-1"
     );
-    assert!(ack["params"]["notifications"].is_object());
+    assert_eq!(ack["params"]["notifications"], json!({}));
 
     // 流式 listen 持有在途 pin：越过 idle 阈值也不得回收。
     tokio::time::sleep(Duration::from_millis(1_100)).await;

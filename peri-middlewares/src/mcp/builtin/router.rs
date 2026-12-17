@@ -116,6 +116,11 @@ impl RouterEntry {
             .filter(|uris| !uris.is_empty());
         if self.declared.name != "workspace" {
             filter.task_ids = None;
+        } else if requested == &SubscriptionFilter::default() {
+            // Sandbox uses notifications: {} to hold an idle Workspace stream.
+            // rmcp needs Some(empty) to ACK it. Never apply this to a nonempty
+            // request whose resources or tasks were rejected by the handler.
+            return Some(filter);
         }
         (filter.resource_subscriptions.is_some() || filter.task_ids.is_some()).then_some(filter)
     }

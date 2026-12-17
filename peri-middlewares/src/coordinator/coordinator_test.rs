@@ -364,6 +364,8 @@ fn active_mode_retains_skill_tools_and_removes_untracked_dispatch() {
         "Coordinator Mode",
         "BoardPlan",
         "BoardStatus",
+        "on each Goal reminder",
+        "only for uncovered work",
         "BoardReport",
         "stable requestId",
         "independent review",

@@ -435,22 +435,29 @@ async fn subscription_filter_routes_only_enabled_resources_to_their_owner() {
         "root".to_string(),
     ));
     let (router, _) = super::build_host_router(&context, &env).expect("router builds");
+    let empty = SubscriptionFilter::default();
+    let (owner, filter) = router
+        .subscription_owner(&empty)
+        .expect("empty listen keeps the Workspace stream open");
+    assert_eq!(owner.declared.name, "workspace");
+    assert_eq!(filter, empty);
     let accepted = |router: &BuiltinRouter, uris: &[&str]| {
         let filter = SubscriptionFilter::builder()
             .resource_subscriptions(uris.iter().copied())
             .build();
         rmcp::ServerHandler::accepted_subscription_filter(router, &filter)
-            .and_then(|filter| filter.resource_subscriptions)
     };
     assert_eq!(
-        accepted(&router, &["workspace://git/ref", "cron://jobs"]),
+        accepted(&router, &["workspace://git/ref", "cron://jobs"])
+            .and_then(|filter| filter.resource_subscriptions),
         Some(vec!["workspace://git/ref".to_owned()])
     );
     assert_eq!(
-        accepted(&router, &["board://changes"]),
+        accepted(&router, &["board://changes"]).and_then(|filter| filter.resource_subscriptions),
         Some(vec!["board://changes".to_owned()])
     );
     assert!(accepted(&router, &["board://changes", "workspace://git/ref"]).is_none());
+    assert!(accepted(&router, &["workspace://unknown"]).is_none());
     let closed = context.with_closed(std::collections::BTreeSet::from(["board".to_string()]));
     let (router, _) = super::build_host_router(&closed, &env).expect("workspace remains");
     assert!(accepted(&router, &["board://changes"]).is_none());

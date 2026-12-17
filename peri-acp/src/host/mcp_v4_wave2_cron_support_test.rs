@@ -160,6 +160,14 @@ pub(super) struct AssembledHostFixture {
 }
 
 impl AssembledHostFixture {
+    // assemble_host_with_tick 没有注入会话级 Board 绑定，其他实例都应装配。
+    fn expected_instances() -> impl Iterator<Item = &'static str> {
+        peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES
+            .iter()
+            .map(|instance| instance.name)
+            .filter(|name| *name != "board")
+    }
+
     pub(super) async fn start(dirs: FixtureDirs, drive_cron_tick: bool) -> Self {
         let mut cfg =
             crate::host::mcp_v4_wave2::assemble_host_with_tick(&dirs, drive_cron_tick).await;
@@ -192,12 +200,19 @@ impl AssembledHostFixture {
             "装配自己的初始化任务必须成功: {snapshot}"
         );
         let infos = pool.all_server_infos();
-        let expected_ready = peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES.len();
+        let mut expected = Self::expected_instances().collect::<Vec<_>>();
+        let mut actual = infos
+            .iter()
+            .map(|info| info.name.as_str())
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        actual.sort_unstable();
         assert_eq!(
-            infos.len(),
-            expected_ready,
-            "装配池必须恰含完整 builtin 注册表: {snapshot}"
+            actual, expected,
+            "未绑定 Board 的装配池必须恰含其余 builtin 实例: {snapshot}"
         );
+        assert!(pool.client("board").is_none(), "未绑定 Board 不得留下句柄");
+        let expected_ready = expected.len();
         assert_eq!(
             infos.iter().filter(|info| info.status == ClientStatus::Connected).count(),
             expected_ready,
@@ -237,9 +252,9 @@ impl AssembledHostFixture {
     }
 
     pub(super) fn assert_all_ready(&self) {
-        for instance in peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES.iter() {
-            let expected = crate::host::mcp_v4_wave2::declared_tool_names(instance.name);
-            crate::host::mcp_v4_wave2::assert_instance_ready(&self.pool, instance.name, &expected);
+        for instance in Self::expected_instances() {
+            let expected = crate::host::mcp_v4_wave2::declared_tool_names(instance);
+            crate::host::mcp_v4_wave2::assert_instance_ready(&self.pool, instance, &expected);
         }
     }
 
