@@ -761,7 +761,14 @@ impl ServerHandler for WorkspaceMcpServer {
             _ = context.ct.cancelled() => (Ok(CallToolResponse::Complete(rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text("Tool execution cancelled.")]))), None),
             captured = crate::filesystem::transaction::capture_committed_image(async {
                 if let Some(tools) = board_tools {
-                    return peri_mcp_common::invoke_tool_call(tools, &self.cwd, &request).await;
+                    // Board children keep the confined file tool table, while
+                    // Bash stays on the owner-scoped shell path below so
+                    // implementation assignments inherit the declared tool.
+                    // Read-only tasks are narrowed by allowed-tools at the
+                    // executor boundary, not by this table.
+                    if request.name.as_ref() != "Bash" {
+                        return peri_mcp_common::invoke_tool_call(tools, &self.cwd, &request).await;
+                    }
                 }
                 // Host-only query face (design §6): answered here instead of
                 // `tools/list` so the model-facing seven-tool surface stays put.

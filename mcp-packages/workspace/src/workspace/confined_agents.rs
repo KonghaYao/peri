@@ -1,10 +1,11 @@
 //! The Workspace instance serves all sessions in its pool. Board children use
-//! the same file implementations with canonical-root enforcement. No child
-//! argument can select the unrestricted table or enable shell execution.
+//! the same file implementations with canonical-root enforcement, while Bash
+//! stays on the normal owner-scoped shell path. No child argument can select
+//! the unrestricted file table.
 
 use super::{
-    Arc, BaseTool, EditFileTool, GlobFilesTool, GrepTool, ReadFileTool, WorkspaceMcpServer,
-    WriteFileTool,
+    Arc, BaseTool, EditFileTool, FolderOperationsTool, GlobFilesTool, GrepTool, ReadFileTool,
+    WorkspaceMcpServer, WriteFileTool,
 };
 use peri_acp_types::builtin_mcp::BoardChildren;
 use rmcp::model::RequestMetaObject;
@@ -29,10 +30,12 @@ impl WorkspaceMcpServer {
     /// Use the host's child registration, never a model-supplied argument.
     #[must_use]
     pub fn with_confined_agents(mut self, registry: BoardChildren) -> Self {
-        self.board = Some(BoardTools {
-            registry,
-            tools: file_tools(&self.cwd, true),
-        });
+        let mut tools = file_tools(&self.cwd, true);
+        tools.push(Arc::new(FolderOperationsTool::with_policy(
+            self.cwd.as_str(),
+            true,
+        )));
+        self.board = Some(BoardTools { registry, tools });
         self
     }
 
@@ -72,7 +75,7 @@ mod tests {
         let tools = server.board_tools(&meta).unwrap();
         assert_eq!(
             tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
-            vec!["Read", "Write", "Edit", "Glob", "Grep"]
+            vec!["Read", "Write", "Edit", "Glob", "Grep", "folder_operations"]
         );
         for (name, args, rejected) in [
             ("Read", json!({"file_path": outside}), true),
@@ -82,7 +85,17 @@ mod tests {
                 true,
             ),
             ("Grep", json!({"path": "..", "pattern": "private"}), true),
+            (
+                "folder_operations",
+                json!({"operation": "list", "folder_path": outside}),
+                true,
+            ),
             ("Read", json!({"file_path": "public.txt"}), false),
+            (
+                "folder_operations",
+                json!({"operation": "list", "folder_path": "."}),
+                false,
+            ),
         ] {
             let request =
                 CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
