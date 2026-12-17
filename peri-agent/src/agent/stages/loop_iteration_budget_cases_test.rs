@@ -79,6 +79,57 @@ async fn test_run_react_loop_info_only_does_not_wake_model() {
 }
 
 #[tokio::test]
+async fn mcp_info_is_visible_without_starting_a_model_iteration() {
+    use peri_acp_types::session::{MessageKind, SessionInbox};
+    use peri_acp_types::system_reminder::{ReminderCategory, ReminderDelivery, ReminderSeverity};
+
+    let session = Session::new(
+        Arc::from("/tmp/mcp-info-only"),
+        FrozenContext::builder().build(),
+        None,
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let context = StageContext::builder(
+        session.start_turn(),
+        session.transcript(),
+        session.queue().clone(),
+    )
+    .with_llm(Arc::new(CountingFinalAnswerLLM {
+        calls: calls.clone(),
+        answer: "must not run",
+    }))
+    .build();
+    let reminder = crate::session::producer_reminders::trusted_reminder(
+        ReminderCategory::ExternalEvent,
+        "mcp",
+        "mcp_event_occurrence",
+        ReminderSeverity::Info,
+        ReminderDelivery::Required,
+        "passive event".into(),
+        None,
+        serde_json::json!({}),
+    );
+    let inbox = SessionInbox::new(Arc::new(session.queue().clone()));
+    let event = inbox
+        .handle()
+        .push_system_reminder(MessageKind::Info, MessageSource::McpNotification, reminder)
+        .await
+        .expect("enqueue passive MCP notification");
+
+    let result = crate::agent::stages::run_react_loop(context.clone(), 1).await;
+    assert!(matches!(result, LoopResult::Completed));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(context.session.async_result_mailbox.pending_count(), 0);
+    let messages = session
+        .transcript()
+        .read()
+        .visible_model_messages()
+        .expect("render passive notification for the next request");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id(), event.entry.id);
+}
+
+#[tokio::test]
 async fn test_run_react_loop_defer_still_continues_to_model() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let session = Session::new(

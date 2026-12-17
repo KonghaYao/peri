@@ -229,9 +229,11 @@ pub(super) fn ensure_skill_recovery(
     active: &[String],
     historical: &[String],
 ) -> String {
-    let sections = peri_acp_types::compact::parse_skill_recovery_sections(&summary);
+    let draft = peri_acp_types::compact::parse_skill_recovery_for_append(&summary);
+    let sections = draft.sections;
     let missing_active: Vec<&String> = active
         .iter()
+        .filter(|name| !draft.withdrawn.contains(name))
         .filter(|name| !sections.active.iter().any(|existing| existing == *name))
         .collect();
     let missing_historical: Vec<&String> = historical
@@ -243,6 +245,10 @@ pub(super) fn ensure_skill_recovery(
         .collect();
     if missing_active.is_empty() && missing_historical.is_empty() {
         return summary;
+    }
+    if let Some(fence) = draft.open_fence.map(str::to_owned) {
+        summary.push('\n');
+        summary.push_str(&fence);
     }
     if !missing_active.is_empty() {
         summary.push_str("\n\n## Recovery resources (hard guarantee)\n");

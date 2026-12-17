@@ -294,7 +294,10 @@ async fn process_entry(
     status: MqReceiveStatus,
 ) {
     let message = QueuedMessage::from_mq_entry(entry.clone());
-    let terminal_result = entry.source.is_background_completion();
+    // McpNotification 也承载被动订阅和仅界面可见的诊断。按持久化策略
+    // 恢复处理责任，避免普通通知在移交历史时被升级为 Ready。
+    let terminal_result =
+        entry.source.is_background_completion() && entry.policy.ensures_processing();
     let delivery_id = message.delivery_id;
     let payload_id = payload_id(&entry.payload);
 

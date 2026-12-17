@@ -575,3 +575,96 @@ fn a_negated_reload_in_the_historical_section_does_not_count() {
     );
     assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
 }
+
+#[test]
+fn recovery_does_not_turn_operational_notes_into_reload_calls_over_forty_handoffs() {
+    use peri_acp_types::compact::{extract_skill_recovery_sections, CONTINUATION_HINT};
+    use peri_acp_types::messages::BaseMessage;
+
+    let mut previous = BaseMessage::human(format!(
+        "{CONTINUATION_HINT}\n## Recovery resources\n- SkillTool(\"alpha\")\n\
+        - 任务文件 /tmp/task.md\n- 主日志 /tmp/run.log\n- Contract: operator only\n\
+        ## Historical skills\n- `beta`"
+    ));
+    for round in 1..=40 {
+        let prior = extract_skill_recovery_sections([&previous]);
+        let draft = format!(
+            "## Recovery resources\n- checkpoint-{round} belongs to the operator\n\
+            - 下一次 check receipt\n- plan the next step\n- `README.md` is required\n\
+            ## Next steps\n- update report"
+        );
+        let next = super::ensure_skill_recovery(draft, &prior.active, &prior.historical);
+        assert_eq!(
+            next.matches("SkillTool(").count(),
+            1,
+            "round {round}: {next}"
+        );
+        assert!(next.contains("SkillTool(\"alpha\")"));
+        assert!(next.contains("## Historical skills (inventory only)\n"));
+        assert!(next.contains("- `beta`"));
+        previous = BaseMessage::human(format!("{CONTINUATION_HINT}\n{next}"));
+    }
+}
+
+#[test]
+fn an_unclosed_example_cannot_swallow_the_generated_inventory() {
+    for fence in ["````", "~~~"] {
+        let draft = format!(
+            "Recovery: reload multitask before delegating\n{fence}md\n- SkillTool(\"example\")"
+        );
+        let active = vec!["multitask".to_owned(), "alpha".to_owned()];
+        let historical = vec!["beta".to_owned()];
+        let out = super::ensure_skill_recovery(draft, &active, &historical);
+        let parsed = peri_acp_types::compact::parse_skill_recovery_sections(&out);
+        assert_eq!(parsed.active, active);
+        assert_eq!(parsed.historical, historical);
+        assert_eq!(
+            super::ensure_skill_recovery(out.clone(), &active, &historical),
+            out
+        );
+    }
+}
+
+#[test]
+fn grouped_calls_and_explicit_withdrawals_are_not_reissued() {
+    let draft = "## 2. Recovery resources\n\
+        - `SkillTool(\"a\")`；`SkillTool(\"b\")`、`SkillTool(\"c\")`.\n\
+        - `temp` was invoked then explicitly retracted; not an active obligation.\n\
+        - SkillTool(\"closed\") — explicitly ended; do not reload\n\
+        - `retry` reload failed";
+    let names = ["a", "b", "c", "temp", "closed", "retry"].map(str::to_owned);
+    let out = super::ensure_skill_recovery(draft.to_owned(), &names, &[]);
+    let added = out.strip_prefix(draft).unwrap();
+    assert_eq!(added.matches("SkillTool(").count(), 1, "{out}");
+    assert!(added.contains("SkillTool(\"retry\")"));
+    assert_eq!(super::ensure_skill_recovery(out.clone(), &names, &[]), out);
+}
+
+#[test]
+fn explicit_exit_supersedes_the_prior_activation_until_reactivated() {
+    use peri_acp_types::compact::{extract_skill_recovery_sections, CONTINUATION_HINT};
+    use peri_acp_types::messages::BaseMessage;
+    let prior = BaseMessage::human(format!(
+        "{CONTINUATION_HINT}\n## Recovery resources\n- SkillTool(\"alpha\")"
+    ));
+    for section in ["Historical skills", "Recovery resources"] {
+        let draft = format!(
+            "## Recovery resources\n- SkillTool(\"alpha\")\n\
+            ## {section}\n- SkillTool(\"alpha\") — explicitly ended; do not reload"
+        );
+        let out = super::ensure_skill_recovery(draft.clone(), &["alpha".into()], &[]);
+        assert_eq!(out, draft);
+        let exit = BaseMessage::human(format!("{CONTINUATION_HINT}\n{out}"));
+        let after = extract_skill_recovery_sections([&prior, &exit]);
+        assert!(after.active.is_empty());
+        assert_eq!(after.historical, ["alpha"]);
+        let second = super::ensure_skill_recovery("done".into(), &after.active, &after.historical);
+        assert!(!second.contains("SkillTool("));
+        let again = BaseMessage::human(format!(
+            "{CONTINUATION_HINT}\n## Recovery resources\n- SkillTool(\"alpha\")"
+        ));
+        let restored = extract_skill_recovery_sections([&prior, &exit, &again]);
+        assert_eq!(restored.active, ["alpha"]);
+        assert!(restored.historical.is_empty());
+    }
+}

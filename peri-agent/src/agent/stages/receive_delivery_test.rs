@@ -59,6 +59,81 @@ fn drain_system_reminder_events(handles: &mut EventHandles) -> usize {
 }
 
 #[tokio::test]
+async fn mcp_info_stays_out_of_protected_view_when_restoring_a_queued_terminal() {
+    use crate::agent::async_tasks::delivery::SessionTerminalDelivery;
+    use peri_acp_types::session::SessionInbox;
+    use peri_acp_types::system_reminder::{
+        ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,
+        ReminderSource, SystemReminder, TrustedSystemReminderFactory, SYSTEM_REMINDER_VERSION,
+    };
+
+    let bound = TestSession::open().await;
+    let terminal_id = crate::messages::MessageId::new();
+    {
+        let inbox = SessionInbox::new(Arc::new(bound.queue()));
+        let diagnostic = TrustedSystemReminderFactory::for_producer()
+            .construct(SystemReminder {
+                version: SYSTEM_REMINDER_VERSION,
+                category: ReminderCategory::Diagnostic,
+                source: ReminderSource("mcp".into()),
+                kind: "mcp_events_terminated".into(),
+                severity: ReminderSeverity::Warning,
+                delivery: ReminderDelivery::Required,
+                audiences: ReminderAudiences(vec![
+                    ReminderAudience::Tui,
+                    ReminderAudience::Diagnostics,
+                ]),
+                body: "subscription ended".into(),
+                summary: None,
+                metadata: serde_json::json!({}),
+            })
+            .expect("construct TUI-only subscription diagnostic");
+        inbox
+            .handle()
+            .push_system_reminder(
+                MessageKind::Info,
+                MessageSource::McpNotification,
+                diagnostic,
+            )
+            .await
+            .expect("enqueue subscription diagnostic");
+        let terminal = crate::session::producer_reminders::trusted_reminder(
+            ReminderCategory::Task,
+            "mcp",
+            "completed",
+            ReminderSeverity::Info,
+            ReminderDelivery::Required,
+            "task complete".into(),
+            None,
+            serde_json::json!({"task_id": "task-1"}),
+        );
+        SessionTerminalDelivery::for_queue(bound.queue())
+            .deliver(terminal_id, &terminal, MessageSource::McpNotification)
+            .await
+            .expect("deliver terminal through its original mailbox");
+    }
+    // 同一持久 MQ 绑定全新执行，旧 mailbox 中的 Queued 记录不再可用。
+    let context = make_bound_context(&bound);
+    let output = crate::agent::stages::receive::run_receive(ReceiveInput {
+        context: context.clone(),
+    })
+    .await
+    .expect("receive persisted notifications");
+    assert_eq!(output.consumed_count, 2);
+    assert_eq!(output.process_message_ids, vec![terminal_id]);
+    let protected = context.session.async_result_mailbox.protected_snapshot();
+    let transcript = context.session.transcript.read();
+    assert_eq!(transcript.active_payloads().len(), 2);
+    let view = context
+        .model_view
+        .view_with_protected(&transcript, &Default::default(), &protected)
+        .expect("render restored results for Reason");
+    assert_eq!(view.len(), 1, "TUI diagnostic must not reach the model");
+    assert_eq!(view[0].id(), terminal_id);
+    assert_eq!(protected.ids(), vec![terminal_id]);
+}
+
+#[tokio::test]
 async fn stable_terminal_delivery_id_is_recorded_once_across_receive_runs() {
     use peri_acp_types::system_reminder::{
         ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,

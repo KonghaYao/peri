@@ -14,6 +14,8 @@ System Reminder 让能力变化、任务结果与控制提示携带可验证的�
 
 Envelope 还含 `version`、`body`、可选 `summary` 及受限的对象 `metadata`。source、kind 使用稳定标识。category 是有限枚举，包含 Capability、Task、Lifecycle、Guidance、Security、ExternalEvent、Diagnostic 与历史兼容用的 Legacy。路由按字段判断，正文和本地化标题可以独立演进。
 
+同一 `McpNotification` 来源可以承载普通事件和待处理结果。Receive 读取队列中持久化的处理策略，只有承担处理责任的后台结果才进入受保护结果集。被动 Info 可随下一次正常请求送达，仅面向界面的诊断仍按受众过滤。队列恢复也遵循这一规则。[队列恢复测试](../../peri-agent/src/agent/stages/receive_delivery_test.rs)
+
 ## Goal 续跑与阻塞唤醒
 
 Goal 提醒会唤醒同一个任务。普通接续按用户最新要求、压缩摘要或会话中的工具结果继续执行。轮次只用于记录。只有验收证据覆盖所请求的结果才声明完成；一条路径受阻时，仍可执行的独立工作应继续。

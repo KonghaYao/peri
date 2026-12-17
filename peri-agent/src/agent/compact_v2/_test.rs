@@ -542,3 +542,7 @@ async fn test_run_compact_preserves_ancestor_flags_after_micro() {
         "compact 后至少一条自有消息应有 truncated 标记"
     );
 }
+
+#[cfg(test)]
+#[path = "density_experiment_test.rs"]
+mod density_experiment_test;
