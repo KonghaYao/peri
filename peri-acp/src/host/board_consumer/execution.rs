@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use peri_acp_types::tools::BaseTool;
 use peri_acp_types::workflow::{AgentExecutor, AgentRunParams, AgentRunResult};
 use peri_agent::session::async_router::AsyncRouter;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::protocol::{Assignment, Client, Delivery};
+use super::submit::{BoardSubmitTool, Submission};
 
 #[derive(Clone)]
 pub(super) struct Execution {
@@ -102,12 +104,34 @@ fn classify(result: AgentRunResult, grant: &Assignment) -> Report {
             };
         }
     };
-    let report = match output {
-        Value::String(text) => serde_json::from_str::<Report>(&text),
-        value => serde_json::from_value::<Report>(value),
+    let report = match &output {
+        Value::String(text) => serde_json::from_str::<Report>(text),
+        value => serde_json::from_value::<Report>(value.clone()),
     };
-    let Ok(mut report) = report else {
-        return blocked("Agent ended without a structured result. Inspect the assignment.");
+    let mut report = match report {
+        Ok(report) => report,
+        Err(_) => match output {
+            // Plain final text is accepted as completed evidence; malformed
+            // structured objects still fail closed.
+            Value::String(text) => {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    return Report {
+                        status: Verdict::Failed,
+                        result: "Agent ended without a result.".into(),
+                        follow_ups: None,
+                    };
+                }
+                Report {
+                    status: Verdict::Completed,
+                    result: text,
+                    follow_ups: None,
+                }
+            }
+            _ => {
+                return blocked("Agent ended without a structured result. Inspect the assignment.")
+            }
+        },
     };
     report.result = report.result.trim().to_owned();
     if report.result.is_empty()
@@ -152,7 +176,7 @@ fn assignment_params(grant: &Assignment, run_id: &str) -> AgentRunParams {
         "Give concrete evidence (artifacts, checks, limitations). Missing inputs or permissions mean blocked. Do not report another task as your own."
     };
     let prompt = format!(
-        "Board assignment #{} · {} · {} · {}. Work only on this assignment.\n{}\n\n{}\nEnd with exactly one JSON object, no Markdown: {{\"status\":\"completed\",\"result\":\"evidence\"}}. Allowed status: completed, blocked, failed. Keep result within 1000 UTF-16 units.",
+        "Board assignment #{} · {} · {} · {}. Work only on this assignment.\n{}\n\n{}\nWhen finished, call the BoardSubmit tool once with {{\"status\":\"completed\",\"result\":\"evidence\"}}. Allowed status: completed, blocked, failed. You may include followUps. Keep result within 1000 UTF-16 units. BoardSubmit records the result, settles this task, and ends this run. If BoardSubmit is unavailable, output exactly one JSON object with the same structure, no Markdown.",
         grant.task_id, grant.actor, grant.employment, grant.kind, grant.prompt, mandate
     );
     AgentRunParams {
@@ -188,7 +212,16 @@ impl Execution {
             return Ok(());
         }
         let params = assignment_params(&grant, &run_id);
-        let report = self.execute_held(&grant, &receipt, params, &stop).await;
+        let mut base = receipt.clone();
+        base["runId"] = json!(run_id);
+        let submission = Arc::new(Submission::new(base));
+        let tool = Box::new(BoardSubmitTool::new(
+            self.client.clone(),
+            Arc::clone(&submission),
+        ));
+        let report = self
+            .execute_held(&grant, &receipt, params, &stop, submission, tool)
+            .await;
         self.executor.forget_run(&run_id);
         let Some(report) = report else {
             // A lost lease fences this attempt, even if execution was about to succeed.
@@ -209,31 +242,54 @@ impl Execution {
         receipt: &Value,
         params: AgentRunParams,
         stop: &CancellationToken,
+        submission: Arc<Submission>,
+        tool: Box<dyn BaseTool>,
     ) -> Option<Report> {
         let period = Duration::from_secs(grant.lease_seconds / 3);
-        let execution = self.executor.execute(params);
+        let execution = self.executor.execute_with_tools(params, vec![tool]);
         tokio::pin!(execution);
         loop {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => {
+                    if submission.finished() {
+                        return None;
+                    }
                     // Only shutdown settles a still-held assignment. An epoch
                     // missing from the latest snapshot was already fenced.
                     return self.shutdown.is_cancelled().then(||
                         blocked("Execution interrupted. Check partial changes before resuming.")
                     );
                 }
-                outcome = &mut execution => return Some(classify(outcome, grant)),
+                outcome = &mut execution => {
+                    if submission.finished() {
+                        return None;
+                    }
+                    return Some(classify(outcome, grant));
+                },
                 _ = tokio::time::sleep(period) => {}
             }
             // Failing closed also handles an expired or revoked grant. Do not
             // wait for the old agent to finish before revoking its authority.
             match self.client.call("BoardRenew", receipt.clone()).await {
                 Ok(reply) if reply["active"] != false => {}
-                Ok(_) => return None,
-                Err(err) if err.contains("claim_lost") => return None,
+                Ok(_) => {
+                    if submission.finished() {
+                        return None;
+                    }
+                    return None;
+                }
+                Err(err) if err.contains("claim_lost") => {
+                    if submission.finished() {
+                        return None;
+                    }
+                    return None;
+                }
                 Err(err) => {
                     warn!(error = %err, task_id = %grant.task_id, "Board lease renewal unconfirmed");
+                    if submission.finished() {
+                        return None;
+                    }
                     return Some(blocked(
                         "Lease renewal unconfirmed. Check partial changes before retrying.",
                     ));

@@ -331,4 +331,4 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 
 - `src/session/frozen.rs` 的 `apply_board_flag_policy` 合并 `coordinator-v1`、能力关闭集与 Coordinator 槽位策略。`host/workspace/session_environment/policy.rs` 处理部署环境。
 - `src/host/workspace_board.rs` 为本地会话提供受信实例输入。`src/host/requests/board.rs` 将界面请求转为会话内的 builtin MCP 调用。
-- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol}.rs` 管理派工、续租、结算和交付。执行与关闭检查见 `cargo test -p peri-acp --lib board`。
+- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol,submit}.rs` 管理派工、续租、结算和交付；`submit.rs` 是宿主注入的 BoardSubmit 协议工具，以当前认领回填 BoardResult 并复用包内结算。执行与关闭检查见 `cargo test -p peri-acp --lib board`。

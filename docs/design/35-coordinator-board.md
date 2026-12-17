@@ -77,7 +77,7 @@
 
 **Swarm** 按任务并行处理可独立交付的工作。未指派的任务默认使用外包，身份绑定任务与本次尝试。外包没有下一单入口。重新执行须由宿主取得新的授权。**Factory** 保留员工和项目讨论。员工可被指定，也可从标注 `employment=employee` 的工作中选取。空闲员工无需常驻推理。人类或 Coordinator 在任务讨论中显式提及员工，可以在完工后触发答复。引用证据、机器回报不会递归唤醒团队。
 
-当前跨任务连续性依靠员工身份、讨论与交付记录。宿主为执行创建独立上下文，追问携带任务、结果与相关历史。会话历史不能作为启动旧外包的凭据。子执行不持有 Board 管理工具。主 Agent 可在非验收员工任务中显式设置 `labels.delegate=research`。员工结算完成时可在 JSON 结果中附加 `"followUps":[{"target":"self","text":"核对引用"},{"target":"contractor","text":"核对版本"}]`。宿主与 Board 对目标、数量和权限分别复核，最多 4 项，每项限 500 个字符。原任务完成后，包按原计划、原频道和同一尝试的幂等标识批量创建只读任务。指定本人时保留指派关系，仍需通过正常容量检查与认领。调研任务不继承再次派工权。其他工作经主 Agent 决策。
+当前跨任务连续性依靠员工身份、讨论与交付记录。宿主为执行创建独立上下文，追问携带任务、结果与相关历史。会话历史不能作为启动旧外包的凭据。子执行不持有 Board 管理工具；宿主为每个 worker run 动态注入 BoardSubmit 协议工具，只用于提交本次结果。主 Agent 可在非验收员工任务中显式设置 `labels.delegate=research`。员工结算完成时可经 BoardSubmit（或兼容的 JSON 最终消息）附加 `"followUps":[{"target":"self","text":"核对引用"},{"target":"contractor","text":"核对版本"}]`。宿主与 Board 对目标、数量和权限分别复核，最多 4 项，每项限 500 个字符。原任务完成后，包按原计划、原频道和同一尝试的幂等标识批量创建只读任务。指定本人时保留指派关系，仍需通过正常容量检查与认领。调研任务不继承再次派工权。其他工作经主 Agent 决策。
 
 员工在 `BoardMembers` 注册后，可通过 `{"action":"watch","profile":"alice","channel":"work/skills"}` 订阅一个精确频道的非定向讨论，`unwatch` 取消。事件游标、成员收件箱和主体 Watcher 分别补读，同一条消息按目标去重。接纳持久化后才确认匹配。主 Agent 可用 `BoardMessage` 向指定任务中的现有员工发送一次定时提及，`delaySeconds` 在 1 到 604800 之间。项目需有活动的本地会话才能处理到期事件。历史答疑占用同一项目的员工和只读资源，避免跨会话写入冲突。
 
@@ -86,8 +86,8 @@
 ## 结算、恢复与规模
 
 - **批量发布**。按依赖拓扑排序，每批最多 100 项。100 个模块分 5 组，每组有 20 项实施、20 项独立验证和 1 项组内汇总。最后的总验收依赖 5 个汇总，共 206 项，实际写为 100、100、6 三批。每批有幂等标识，跨批改用真实 ID。整份计划完成发布才能认领。中断后以原请求重试。
-- **执行与权限**。宿主独占认领、续租、释放和结果回填，绑定 taskId、claimId 与 epoch。只读 `kind`（`investigation`、`research`、`review`、`verification`）使用 Read、Glob、Grep，仍作为可并行读者调度。实现任务（`implementation` 及未识别的 `kind`）继承普通 subagent 的完整工具集（含 Edit、Write 与 Bash），可按会话权限与 MetaHarness 运行测试和提交，不再额外收窄工具白名单。子执行仍不持有 Board 管理工具或二次委派能力。
-- **结果**。执行器返回带 `status` 和 `result` 的结构化结果，状态为 `completed`、`blocked` 或 `failed`。独立验收通过需回报 `PASS ` 加具体证据。缺少有效证据时阻塞。负责实施的员工不能直接验收同一前置任务。
+- **执行与权限**。宿主独占认领、续租、释放和结果回填，绑定 taskId、claimId 与 epoch。只读 `kind`（`investigation`、`research`、`review`、`verification`）使用 Read、Glob、Grep，仍作为可并行读者调度。实现任务（`implementation` 及未识别的 `kind`）继承普通 subagent 的完整工具集（含 Edit、Write 与 Bash），可按会话权限与 MetaHarness 运行测试和提交，不再额外收窄工具白名单。子执行仍不持有 Board 管理工具或二次委派能力；宿主为每次 worker run 注入的 BoardSubmit 是执行协议工具，不属于 Board 管理工具，在只读 `kind` 下同样可用。
+- **结果**。宿主为每个 worker run 注入 BoardSubmit 协议工具。模型调用时只提供 `status`、`result` 与可选 `followUps`，宿主以当前认领回填 taskId、epoch、claimId 与 runId 调用 BoardResult；Board 校验租约、epoch 与幂等后结算并返回确认，确认后宿主结束本次 worker run。状态为 `completed`、`blocked` 或 `failed`。独立验收通过需回报 `PASS ` 加具体证据。不再仅因最终输出缺少结构化结果判阻塞：宿主兼容 JSON 最终消息，否则把最终文本作为 `completed` 证据（空文本按 `failed` 处理）。负责实施的员工不能直接验收同一前置任务。
 - **不确定状态**。丢失租约的旧执行无权结算。认领过期、执行中断或写入结果未知时先核查已有副作用，必要时阻塞工作，再显式解阻。仅失败任务可重开。保留原始失败、修复任务与复验记录，避免直接重做有副作用的工作。
 - **投递**。宿主按投递 ID 确认，断流时依靠持久游标和回执对账。浏览收件箱不替员工读信。停止消费者时取消子执行并关闭该会话的绑定。事件重放和程序崩溃需分别验证。
 

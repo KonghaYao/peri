@@ -247,26 +247,12 @@ pub(super) fn requested_model<'a>(
     }
 }
 
-#[async_trait::async_trait]
-impl AgentExecutor for WorkflowAgentExecutor {
-    fn bind_execution_manager(
+impl WorkflowAgentExecutor {
+    async fn run_execution(
         &self,
-        manager: Arc<dyn peri_acp_types::tasks::TaskManager>,
-    ) -> Result<(), String> {
-        match self.execution_manager.set(manager) {
-            Ok(()) => Ok(()),
-            Err(manager)
-                if self
-                    .execution_manager
-                    .get()
-                    .is_some_and(|current| Arc::ptr_eq(current, &manager)) =>
-            {
-                Ok(())
-            }
-            Err(_) => Err("workflow executor is already bound to another session owner".into()),
-        }
-    }
-    async fn execute(&self, params: AgentRunParams) -> AgentRunResult {
+        params: AgentRunParams,
+        extra_tools: Vec<Box<dyn crate::tools::BaseTool>>,
+    ) -> AgentRunResult {
         debug!(
             agent_id = params.agent_id,
             label = ?params.label,
@@ -408,6 +394,13 @@ impl AgentExecutor for WorkflowAgentExecutor {
             );
             tools.retain(|tool| tool_name_in(allowed, tool.name()) && filter(tool.as_ref()));
         }
+        // Host protocol tools bypass definition/allowedTools filtering: they are
+        // part of the execution protocol, not part of the model capability grant.
+        let protocol_tool_names: std::collections::HashSet<String> = extra_tools
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        tools.extend(extra_tools);
 
         // 4. 指定 agent type 时按相同的 subagent overrides 渲染 prompt；否则
         // 继续复用 session 冻结的默认 subagent prompt。
@@ -436,6 +429,11 @@ impl AgentExecutor for WorkflowAgentExecutor {
         );
         for mw in mw_items {
             chain.add(mw);
+        }
+        if !protocol_tool_names.is_empty() {
+            chain.add(Box::new(super::submit_stop::StopAfterToolMiddleware::new(
+                protocol_tool_names,
+            )));
         }
 
         // 6. v2 stages 装配（替代 SubAgentBuilder）
@@ -657,7 +655,11 @@ impl AgentExecutor for WorkflowAgentExecutor {
         );
 
         // push prompt 到 queue
-        let assignment_prompt = super::report::assignment_prompt(&params.prompt);
+        let assignment_prompt = if params.run_id.starts_with("board:") {
+            params.prompt.clone()
+        } else {
+            super::report::assignment_prompt(&params.prompt)
+        };
         if let Err(detail) =
             enqueue_workflow_initial_prompt(session.queue(), &assignment_prompt).await
         {
@@ -759,6 +761,39 @@ impl AgentExecutor for WorkflowAgentExecutor {
         }
 
         projected.result
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for WorkflowAgentExecutor {
+    fn bind_execution_manager(
+        &self,
+        manager: Arc<dyn peri_acp_types::tasks::TaskManager>,
+    ) -> Result<(), String> {
+        match self.execution_manager.set(manager) {
+            Ok(()) => Ok(()),
+            Err(manager)
+                if self
+                    .execution_manager
+                    .get()
+                    .is_some_and(|current| Arc::ptr_eq(current, &manager)) =>
+            {
+                Ok(())
+            }
+            Err(_) => Err("workflow executor is already bound to another session owner".into()),
+        }
+    }
+
+    async fn execute(&self, params: AgentRunParams) -> AgentRunResult {
+        self.run_execution(params, Vec::new()).await
+    }
+
+    async fn execute_with_tools(
+        &self,
+        params: AgentRunParams,
+        tools: Vec<Box<dyn crate::tools::BaseTool>>,
+    ) -> AgentRunResult {
+        self.run_execution(params, tools).await
     }
 
     fn execution_limits(

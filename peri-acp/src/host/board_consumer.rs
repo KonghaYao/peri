@@ -3,6 +3,7 @@
 
 mod execution;
 mod protocol;
+mod submit;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

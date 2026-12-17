@@ -7,10 +7,14 @@ use parking_lot::Mutex;
 use peri_acp_types::coordinator::CoordinatorMode;
 use peri_acp_types::ports::{McpPoolPort, McpPoolShutdownReport, McpResourceSubscription};
 use peri_acp_types::session::{MessageQueue, MessageSource, SessionInbox};
+use peri_acp_types::tools::{BaseTool, ToolContext, ToolOutput};
 use peri_acp_types::workflow::{AgentExecutor, AgentRunParams, AgentRunResult, Usage};
+use peri_agent::session::async_router::AsyncRouter;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::execution::Execution;
+use super::protocol::{Assignment, Client};
 use super::BoardTaskConsumer;
 
 #[derive(Default)]
@@ -24,6 +28,7 @@ struct Wire {
     lose_result: AtomicBool,
     lose_ack: AtomicBool,
     fail_listen: AtomicBool,
+    result_error: Mutex<Option<String>>,
 }
 
 impl Wire {
@@ -119,6 +124,9 @@ impl McpPoolPort for Wire {
                 json!({"accepted":true})
             }
             "BoardResult" => {
+                if let Some(error) = self.result_error.lock().take() {
+                    return Err(error);
+                }
                 if self.lose_result.swap(false, Ordering::SeqCst) {
                     return Err("connection resetting".to_string());
                 }
@@ -143,6 +151,9 @@ struct Model {
     answer: Value,
     wait: AtomicBool,
     forgotten: AtomicBool,
+    injected: Mutex<Vec<Vec<String>>>,
+    submit_inputs: Vec<Value>,
+    outputs: Mutex<Vec<ToolOutput>>,
 }
 
 #[async_trait]
@@ -153,6 +164,35 @@ impl AgentExecutor for Model {
 
     async fn execute(&self, params: AgentRunParams) -> AgentRunResult {
         self.params.lock().push(params);
+        self.finish().await
+    }
+
+    async fn execute_with_tools(
+        &self,
+        params: AgentRunParams,
+        tools: Vec<Box<dyn BaseTool>>,
+    ) -> AgentRunResult {
+        self.params.lock().push(params);
+        self.injected
+            .lock()
+            .push(tools.iter().map(|tool| tool.name().to_string()).collect());
+        for input in &self.submit_inputs {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name() == "BoardSubmit")
+                .expect("BoardSubmit must be injected into board runs");
+            let output = tool
+                .invoke_output(input.clone(), ToolContext::new(&[], ""))
+                .await
+                .expect("BoardSubmit must return a typed output");
+            self.outputs.lock().push(output);
+        }
+        self.finish().await
+    }
+}
+
+impl Model {
+    async fn finish(&self) -> AgentRunResult {
         if self.wait.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -177,6 +217,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(answer: Value) -> Self {
+        Self::with_submits(answer, Vec::new())
+    }
+
+    fn with_submits(answer: Value, submit_inputs: Vec<Value>) -> Self {
         Self {
             wire: Arc::new(Wire::ready()),
             model: Arc::new(Model {
@@ -184,6 +228,9 @@ impl Fixture {
                 answer,
                 wait: AtomicBool::new(false),
                 forgotten: AtomicBool::new(false),
+                injected: Mutex::new(Vec::new()),
+                submit_inputs,
+                outputs: Mutex::new(Vec::new()),
             }),
             queue: Arc::new(MessageQueue::new()),
             mode: Arc::new(CoordinatorMode::new(true)),
@@ -530,4 +577,148 @@ async fn reconnect_does_not_restart_live_claim_and_shutdown_settles_it() {
     assert_eq!(f.wire.arguments("BoardResult")[0]["status"], "blocked");
     assert_eq!(f.wire.arguments("BoardClose").len(), 1);
     assert!(!f.mode.board_pending());
+}
+
+fn grant(kind: &str) -> Assignment {
+    serde_json::from_value(json!({
+        "taskId": "7",
+        "epoch": 3,
+        "actor": "inspector",
+        "prompt": "verify docs",
+        "kind": kind,
+        "employment": "employee",
+        "canDelegate": false,
+        "leaseSeconds": 120
+    }))
+    .expect("grant fixture must deserialize")
+}
+
+async fn run_claim(f: &Fixture, kind: &str, claim_id: &str) -> Result<(), String> {
+    let execution = Execution {
+        client: Client {
+            pool: f.wire.clone(),
+            token: "secret".into(),
+        },
+        executor: f.model.clone() as Arc<dyn AgentExecutor>,
+        router: AsyncRouter::new(SessionInbox::new(f.queue.clone()).handle()),
+        shutdown: CancellationToken::new(),
+    };
+    execution
+        .run(grant(kind), claim_id.to_owned(), CancellationToken::new())
+        .await
+}
+
+#[tokio::test]
+async fn submit_tool_records_current_claim_once_and_ends_run() {
+    let claim_id = "claim-submit";
+    let f = Fixture::with_submits(
+        json!("done"),
+        vec![json!({
+            "taskId": "999",
+            "epoch": 42,
+            "claimId": "forged-claim",
+            "runId": "forged-run",
+            "status": "completed",
+            "result": "implemented and tested"
+        })],
+    );
+    let result = run_claim(&f, "research", claim_id).await;
+    assert!(result.is_ok(), "{result:?}");
+    let injected = f.model.injected.lock();
+    assert_eq!(injected.len(), 1);
+    assert!(
+        injected[0].iter().any(|name| name == "BoardSubmit"),
+        "BoardSubmit must be injected: {:?}",
+        injected[0]
+    );
+    drop(injected);
+    let params = f.model.params.lock()[0].clone();
+    assert_eq!(
+        params.allowed_tools,
+        Some(vec!["Read".into(), "Glob".into(), "Grep".into()])
+    );
+    assert_eq!(params.run_id, format!("board:{claim_id}"));
+    assert!(params.prompt.contains("BoardSubmit"));
+
+    let outputs = f.model.outputs.lock();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].is_error(), Some(false));
+    drop(outputs);
+
+    let results = f.wire.arguments("BoardResult");
+    assert_eq!(results.len(), 1, "settled submission must not be repeated");
+    let receipt = &results[0];
+    assert_eq!(receipt["taskId"], "7");
+    assert_eq!(receipt["epoch"], 3);
+    assert_eq!(receipt["claimId"], claim_id);
+    assert_eq!(receipt["runId"], format!("board:{claim_id}"));
+    assert_eq!(receipt["status"], "completed");
+    assert_eq!(receipt["result"], "implemented and tested");
+    assert!(receipt.get("followUps").is_none());
+    for forged in ["999", "42", "forged-claim", "forged-run"] {
+        assert!(!receipt.to_string().contains(forged), "{receipt}");
+    }
+}
+
+#[tokio::test]
+async fn claim_lost_marks_submission_terminal_without_host_resubmit() {
+    let f = Fixture::with_submits(
+        json!("done"),
+        vec![json!({"status": "completed", "result": "evidence"})],
+    );
+    *f.wire.result_error.lock() = Some("claim_lost".into());
+    let result = run_claim(&f, "research", "claim-lost").await;
+    assert!(result.is_ok(), "{result:?}");
+    let outputs = f.model.outputs.lock();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].is_error(), Some(false));
+    let value: Value = serde_json::from_str(&outputs[0].text).expect("terminal output is JSON");
+    assert_eq!(value["accepted"], false);
+    assert_eq!(value["terminal"], true);
+    assert_eq!(value["reason"], "claim_lost");
+    assert_eq!(f.wire.arguments("BoardResult").len(), 1);
+}
+
+#[tokio::test]
+async fn failed_submit_keeps_open_and_corrected_retry_settles_once() {
+    let f = Fixture::with_submits(
+        json!("done"),
+        vec![
+            json!({"status": "completed", "result": "first try"}),
+            json!({"status": "completed", "result": "corrected evidence"}),
+        ],
+    );
+    *f.wire.result_error.lock() = Some("connection resetting".into());
+    let result = run_claim(&f, "research", "claim-retry").await;
+    assert!(result.is_ok(), "{result:?}");
+    let outputs = f.model.outputs.lock();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].is_error(), Some(true));
+    assert!(outputs[0].text.contains("connection resetting"));
+    assert_eq!(outputs[1].is_error(), Some(false));
+    let results = f.wire.arguments("BoardResult");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["result"], "first try");
+    assert_eq!(results[1]["result"], "corrected evidence");
+    assert_eq!(results[1]["claimId"], "claim-retry");
+}
+
+#[tokio::test]
+async fn non_json_final_text_completes_and_empty_output_fails() {
+    let f = Fixture::new(json!("Implemented the fix; tests passed."));
+    let result = run_claim(&f, "implementation", "claim-text").await;
+    assert!(result.is_ok(), "{result:?}");
+    let results = f.wire.arguments("BoardResult");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["status"], "completed");
+    assert_eq!(results[0]["result"], "Implemented the fix; tests passed.");
+    assert_eq!(results[0]["runId"], "board:claim-text");
+
+    let f = Fixture::new(json!(""));
+    let result = run_claim(&f, "implementation", "claim-empty").await;
+    assert!(result.is_ok(), "{result:?}");
+    let results = f.wire.arguments("BoardResult");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["status"], "failed");
+    assert!(!results[0]["result"].as_str().unwrap_or_default().is_empty());
 }

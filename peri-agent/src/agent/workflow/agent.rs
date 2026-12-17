@@ -32,6 +32,7 @@ mod execution;
 mod observation;
 mod report;
 mod result;
+mod submit_stop;
 
 pub use workflow_agent_executor::WorkflowLangfuseEventHandler;
 
