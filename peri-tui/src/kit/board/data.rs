@@ -1,6 +1,6 @@
 //! Coalesce invalidations and read only the current view. A receipt is applied
 //! only if session, attachment epoch and navigation still match.
-use super::{Action, BOARD, STATES, Tab, View};
+use super::{Action, BOARD, STATES, Tab, TaskSort, View};
 use crate::acp_client::AcpTuiClient;
 use crate::kit::atoms::{ACP_CLIENT_HANDLE, COORDINATOR_ACTIVE};
 use parking_lot::Mutex;
@@ -96,7 +96,6 @@ struct Refresh {
     tasks: Option<Tasks>,
     members: Option<Members>,
     inbox: Option<Messages>,
-    discussion: Option<Messages>,
     selected: Option<String>,
 }
 
@@ -120,7 +119,10 @@ async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Resul
     update.selected = view.selected.clone();
     match view.tab {
         Tab::Tasks => {
-            params["sort"] = json!(if view.by_id { "id" } else { "state" });
+            params["sort"] = json!(match view.sort {
+                TaskSort::Id => "id",
+                TaskSort::State => "state",
+            });
             if view.filter > 0 {
                 params["state"] = json!(STATES[view.filter]);
             }
@@ -138,18 +140,6 @@ async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Resul
             update.members = Some(request(client, identity, "board/members", params).await?)
         }
         Tab::Inbox => update.inbox = Some(request(client, identity, "board/inbox", params).await?),
-        Tab::Discussion => {}
-    }
-    if matches!(view.tab, Tab::Discussion | Tab::Tasks)
-        && let Some(id) = &update.selected
-    {
-        let mut query = page(if view.selected == update.selected {
-            &view.thread.cursor
-        } else {
-            ""
-        });
-        query["taskId"] = json!(id);
-        update.discussion = Some(request(client, identity, "board/thread", query).await?);
     }
     Ok(update)
 }
@@ -183,19 +173,11 @@ fn publish(view: &mut View, old: &View, result: Result<Refresh>) {
         view.member_page.next = members.cursor.clone().unwrap_or_default();
         view.members = members;
     }
-    if view.editing && view.selected != update.selected {
-        // A sort change must never retarget an in-progress human reply.
-        return;
-    }
     if let Some(id) = update.selected {
         view.choose(id)
-    } else if matches!(view.tab, Tab::Tasks | Tab::Discussion) {
+    } else if view.tab == Tab::Tasks {
         view.selected = None;
-        view.discussion = Messages::default();
-    }
-    if let Some(messages) = update.discussion {
-        view.thread.next = messages.cursor.clone().unwrap_or_default();
-        view.discussion = messages;
+        view.detail_page = Default::default();
     }
 }
 
@@ -245,7 +227,7 @@ async fn consume(client: &AcpTuiClient, reader: &Reader) {
 }
 
 pub(super) fn dispatch(action: Action) {
-    if !matches!(action, Action::Send | Action::Write(..)) {
+    if !matches!(action, Action::Write(..)) {
         let dirty = BOARD.state().write().change(action);
         if dirty {
             refresh()
@@ -269,24 +251,13 @@ pub(super) fn dispatch(action: Action) {
         if view.saving || !view.expanded || view.loading || !COORDINATOR_ACTIVE.get() {
             return;
         }
-        let (method, args) = match action {
-            Action::Send if view.editing => {
-                let Some(draft) = view.reply.as_ref() else {
-                    return;
-                };
-                if draft.text.trim().is_empty() || view.selected.as_ref() != Some(&draft.task) {
-                    return;
-                }
-                (
-                    "board/reply",
-                    json!({"taskId":draft.task,"requestId":draft.request,"text":draft.text}),
-                )
-            }
-            Action::Write(method, id) if view.selected.as_ref() == Some(&id) && !view.editing => {
-                (method, json!({"taskId":id}))
-            }
-            _ => return,
+        let Action::Write(method, id) = action else {
+            return;
         };
+        if view.selected.as_ref() != Some(&id) {
+            return;
+        }
+        let args = json!({"taskId":id});
         view.saving = true;
         view.write_error = None;
         (method, args, view.generation)
@@ -307,10 +278,8 @@ pub(super) fn dispatch(action: Action) {
                 view.write_error = Some(error);
                 return;
             }
-            view.editing = false;
-            view.reply = None;
             view.more = false;
-            view.thread = Default::default();
+            view.detail_page = Default::default();
             view.revision = view.revision.wrapping_add(1);
         }
         refresh();

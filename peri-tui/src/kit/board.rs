@@ -9,7 +9,6 @@ mod tests;
 
 use peri_acp_types::board::{Members, Messages, Summary, Tasks};
 use ratatui_kit::prelude::Atom;
-use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) use data::{refresh, reset};
 pub(crate) use panel::BoardPanel;
@@ -20,9 +19,15 @@ pub(crate) static BOARD: Atom<View> = Atom::new(View::default);
 enum Tab {
     #[default]
     Tasks,
-    Discussion,
     Members,
     Inbox,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum TaskSort {
+    #[default]
+    State,
+    Id,
 }
 
 const STATES: [&str; 8] = [
@@ -64,28 +69,20 @@ impl Page {
     }
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-struct Draft {
-    task: String,
-    request: String,
-    text: String,
-}
-
 #[derive(Clone, Default)]
 pub(crate) struct View {
     pub(crate) expanded: bool,
     tab: Tab,
     selected: Option<String>,
-    by_id: bool,
+    sort: TaskSort,
     filter: usize,
     page: Page,
-    thread: Page,
+    detail_page: Page,
     member_page: Page,
     inbox_page: Page,
     task_selection: Option<String>,
     summary: Option<Summary>,
     tasks: Tasks,
-    discussion: Messages,
     members: Members,
     inbox: Messages,
     loading: bool,
@@ -93,9 +90,6 @@ pub(crate) struct View {
     write_error: Option<&'static str>,
     saving: bool,
     more: bool,
-    log: bool,
-    reply: Option<Draft>,
-    editing: bool,
     generation: u64,
     revision: u64,
 }
@@ -106,16 +100,12 @@ enum Action {
     Select(String),
     Jump(String),
     Tab(Tab),
-    Sort,
+    Sort(TaskSort),
     Filter,
     Next(bool),
     Refresh,
     More,
-    Log,
     Write(&'static str, String),
-    Reply(String),
-    Send,
-    Dismiss,
 }
 
 impl View {
@@ -124,7 +114,6 @@ impl View {
             Tab::Tasks => &self.page,
             Tab::Members => &self.member_page,
             Tab::Inbox => &self.inbox_page,
-            Tab::Discussion => &self.thread,
         }
     }
 
@@ -133,14 +122,12 @@ impl View {
             Tab::Tasks => &mut self.page,
             Tab::Members => &mut self.member_page,
             Tab::Inbox => &mut self.inbox_page,
-            Tab::Discussion => &mut self.thread,
         }
     }
 
     fn change_tab(&mut self, tab: Tab) {
         if self.tab != tab {
-            // A dependency or Inbox jump may leave the filtered task page.
-            // Keep the original task selection and every list's cursor.
+            // Keep the task selection and every list's cursor while switching tabs.
             if self.tab == Tab::Tasks {
                 self.task_selection = self.selected.clone();
             } else if tab == Tab::Tasks
@@ -151,16 +138,13 @@ impl View {
             self.tab = tab;
         }
         self.more = false;
-        self.log = false;
     }
 
     fn choose(&mut self, id: String) {
         if self.selected.as_ref() != Some(&id) {
-            self.discussion = Messages::default();
-            self.thread = Page::default();
+            self.detail_page = Page::default();
             self.selected = Some(id);
             self.more = false;
-            self.log = false;
         }
     }
 
@@ -168,32 +152,35 @@ impl View {
         if self.saving && action != Action::Toggle {
             return false;
         }
-        if self.editing && !matches!(action, Action::Dismiss | Action::Send | Action::Toggle) {
-            return false;
-        }
         match action {
-            Action::Toggle => {
-                self.expanded = !self.expanded;
-                self.editing = false;
-            }
+            Action::Toggle => self.expanded = !self.expanded,
             Action::Select(id) => self.choose(id),
             Action::Jump(id) => {
                 self.expanded = true;
-                self.change_tab(Tab::Discussion);
+                self.change_tab(Tab::Tasks);
+                self.filter = 0;
+                self.page = Page::default();
+                self.tasks = Tasks::default();
+                self.detail_page = Page::default();
                 self.choose(id);
             }
             Action::Tab(tab) => self.change_tab(tab),
-            Action::Sort | Action::Filter => {
-                if action == Action::Sort {
-                    self.by_id = !self.by_id;
-                } else {
-                    self.filter = (self.filter + 1) % STATES.len();
+            Action::Sort(order) => {
+                if self.sort == order {
+                    return false;
                 }
+                self.sort = order;
                 self.page = Page::default();
                 self.tasks = Tasks::default();
                 self.selected = None;
-                self.discussion = Messages::default();
-                self.thread = Page::default();
+                self.detail_page = Page::default();
+            }
+            Action::Filter => {
+                self.filter = (self.filter + 1) % STATES.len();
+                self.page = Page::default();
+                self.tasks = Tasks::default();
+                self.selected = None;
+                self.detail_page = Page::default();
             }
             Action::Next(forward) => {
                 let page = self.current_page_mut();
@@ -203,62 +190,19 @@ impl View {
                 if self.tab == Tab::Tasks {
                     self.tasks = Tasks::default();
                     self.selected = None;
-                    self.discussion = Messages::default();
-                    self.thread = Page::default();
+                    self.detail_page = Page::default();
                 }
             }
             Action::More => {
                 self.more = !self.more;
                 return false;
             }
-            Action::Log => {
-                self.log = !self.log;
-                self.thread.offset = 0;
-                return false;
-            }
-            Action::Reply(id) => {
-                if self.reply.as_ref().is_none_or(|d| d.task != id) {
-                    self.reply = Some(Draft {
-                        task: id,
-                        ..Default::default()
-                    });
-                }
-                self.editing = true;
-                self.write_error = None;
-                return false;
-            }
-            Action::Dismiss => {
-                self.editing = false;
-                self.reply = None;
-                self.write_error = None;
-                return false;
-            }
-            Action::Send | Action::Write(..) => return false,
+            Action::Write(..) => return false,
             Action::Refresh => self.write_error = None,
         }
         self.revision = self.revision.wrapping_add(1);
         self.loading = true;
         true
-    }
-
-    fn edit(&mut self, text: Option<&str>) {
-        let Some(draft) = self.reply.as_mut() else {
-            return;
-        };
-        if self.saving {
-            return;
-        }
-        if let Some(add) = text {
-            if draft.text.len().saturating_add(add.len()) > 16_384 {
-                self.write_error = Some("board-long");
-                return;
-            }
-            draft.text.push_str(add);
-        } else if let Some((last, _)) = draft.text.grapheme_indices(true).next_back() {
-            draft.text.truncate(last);
-        }
-        self.write_error = None;
-        draft.request = uuid::Uuid::new_v4().to_string();
     }
 
     fn issue(&self) -> Option<&peri_acp_types::board::Task> {
