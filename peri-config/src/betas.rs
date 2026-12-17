@@ -8,8 +8,7 @@
 //!
 //! 类型 [`BetaFlags`] 定义在契约 crate（`peri-acp-types`）：它同时是会话冻结载体
 //! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。ACP 注册表当前为
-//! `coordinator-v1`；旧 `kanban-v1` 经 `canonical_id` 归一化为同一 flag，只保留一个
-//! 发布周期。[`is_known`] 同时接受 TUI 本地键 `history-window-v1` 与 `history-v2`。
+//! `coordinator-v1`。[`is_known`] 同时接受 TUI 本地键。
 
 use crate::app::PeriConfig;
 
@@ -25,7 +24,7 @@ pub const HISTORY_WINDOW_V1: &str = "history-window-v1";
 /// （fail-closed），不会静默回退；因此该键只控制「是否尝试协商」，不是能力事实。
 pub const HISTORY_V2: &str = "history-v2";
 
-/// beta 键是否被接受：ACP 注册表（含旧 `kanban-v1` 别名）+ 本 crate 的 TUI 本地 beta。
+/// beta 键是否被接受：ACP 注册表+ 本 crate 的 TUI 本地 beta。
 #[must_use]
 pub fn is_known(id: &str) -> bool {
     id == HISTORY_WINDOW_V1 || id == HISTORY_V2 || peri_acp_types::beta_flags::find(id).is_some()
@@ -39,24 +38,15 @@ pub fn is_known(id: &str) -> bool {
 pub(crate) fn resolve(global: &PeriConfig, merged: &PeriConfig) -> BetaFlags {
     let mut entries = std::collections::BTreeMap::new();
     for (id, enabled) in &merged.config.betas.overrides {
-        let canonical = peri_acp_types::beta_flags::canonical_id(id)
-            .unwrap_or(id)
-            .to_string();
-        if id == peri_acp_types::beta_flags::LEGACY_KANBAN_V1
-            && merged
-                .config
-                .betas
-                .overrides
-                .contains_key(peri_acp_types::beta_flags::COORDINATOR_V1)
-        {
+        if !is_known(id) {
             continue;
         }
-        let origin = match global.config.betas.get(&canonical) {
+        let origin = match global.config.betas.get(id) {
             Some(global_value) if global_value == *enabled => BetaFlagOrigin::Global,
             _ => BetaFlagOrigin::Workspace,
         };
         entries.insert(
-            canonical,
+            id.clone(),
             BetaFlagValue {
                 enabled: *enabled,
                 origin,

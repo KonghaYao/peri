@@ -190,6 +190,17 @@ impl HostSessionRecovery {
                 .list_session_tree(&root)
                 .await
                 .map_err(RecoveryError::from)?;
+            // Board owns the lease, result and retry path. A crashed worker's
+            // working intent must never become a second ordinary execution
+            // or add a child to the main session's recovery reminder.
+            let managed: std::collections::HashSet<_> = tree
+                .iter()
+                .filter(|meta| crate::host::prepared::board_managed_child(meta))
+                .map(|meta| &meta.id)
+                .collect();
+            partition
+                .children
+                .retain(|child| !managed.contains(&child.thread_id));
             // 范围仍来自历史父链；任务提醒与运行登记使用当前结果接收关系。
             for child in &mut partition.children {
                 child.parent_thread_id = tree

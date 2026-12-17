@@ -209,7 +209,7 @@ pub enum AcpEventData {
     },
 
     /// 会话级 Coordinator 模式状态（会话发布或 attach 时到达）。
-    /// 激活时 MessageArea footer 用看板摘要占用 todo 行；未激活时保持 todo 路径。
+    /// 激活后独立显示 Board；未激活时保持 todo 路径。
     CoordinatorMode {
         active: bool,
     },
@@ -218,6 +218,9 @@ pub enum AcpEventData {
     /// 经 peri/agent_event 通道送达，无标准 SessionUpdate；level/channel 为
     /// wire string 化 camelCase：`"info"|"warning"|"error"`、`"uiOnly"|"session"`）。
     CommandFeedback(TuiCommandFeedback),
+
+    /// A notification to re-read authorized views, never an inbox ACK.
+    BoardChanged,
 
     // -- §4.4 Input assist -------------------------------------------------
     /// `"prediction"` -- input prediction suggestion (grey placeholder).

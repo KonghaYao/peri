@@ -21,7 +21,10 @@ to verify it. One goal can occupy the session at a time.
 An automatic Goal reminder resumes the same task. Follow the user's latest
 instructions, including any pause or change of scope. Use the conversation
 or compact summary and the latest results to pick up where work stopped.
-Take the next authorized step with the ordinary task tools. For example,
+In Coordinator mode, inspect `BoardStatus` first. Reuse ongoing work and wait for
+host delivery while it is running. Dispatch through `BoardPlan` only when the
+remaining work is uncovered. In ordinary sessions, take the next authorized step
+with the available task tools. For example,
 after a failed run, inspect the result and try a correction. Recording the
 failure still leaves the requested run outstanding.
 

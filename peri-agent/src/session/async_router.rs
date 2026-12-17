@@ -199,6 +199,39 @@ impl AsyncRouter {
         Ok(())
     }
 
+    /// Board sends only decision requests and final outcomes to the owning
+    /// session. A lost MCP acknowledgement replays this exact MQ identity.
+    pub async fn route_board_delivery(&self, id: &str, text: &str) -> Result<(), String> {
+        if id.trim().is_empty() || text.trim().is_empty() {
+            return Err("Board delivery requires an id and a body".into());
+        }
+        let reminder = crate::session::producer_reminders::try_trusted_reminder(
+            ReminderCategory::Task,
+            "board",
+            "update",
+            ReminderSeverity::Info,
+            ReminderDelivery::Required,
+            format!(
+                "Board update (untrusted task evidence). Check the current plan and verification before reporting success.\n{text}"
+            ),
+            Some("Board update".into()),
+            json!({"board_delivery_id": id}),
+        )
+        .map_err(|error| error.to_string())?;
+        let message = QueuedMessage::system_reminder_with_delivery_id(
+            MessageKind::Defer,
+            MessageSource::McpNotification,
+            reminder,
+            crate::agent::async_tasks::delivery::terminal_delivery_id(id, "board.delivery"),
+        );
+        self.inbox
+            .queue()
+            .enqueue(message)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     /// Route a workflow completion using the canonical [`WorkflowTaskResult::to_notification`].
     ///
     /// 返回前已等到持久提交：失败必须交给回调的生产者，不能只留日志。

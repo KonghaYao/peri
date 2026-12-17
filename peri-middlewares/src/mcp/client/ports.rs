@@ -86,12 +86,25 @@ impl peri_acp_types::ports::McpPoolPort for McpClientPool {
     }
 
     fn has_instance(&self, instance: &str) -> bool {
-        if self.v5_single_exit_configured()
-            && peri_acp_types::builtin_mcp::capability(instance).is_some()
+        if instance == "board"
+            || (self.v5_single_exit_configured()
+                && peri_acp_types::builtin_mcp::capability(instance).is_some())
         {
             return self.capability_available(instance);
         }
         McpClientPool::client(self, instance).is_some()
+    }
+
+    fn register_board_child(&self, session_id: &str) -> Result<(), String> {
+        let context = self
+            .builtin_instance_context()
+            .filter(|ctx| ctx.instance_input_ready("board"))
+            .filter(|ctx| !crate::mcp::builtin::capability_closed("board", &ctx.closed))
+            .ok_or_else(|| "Board worker isolation requires a local Board binding".to_owned())?;
+        if !self.capability_available("board") {
+            return Err("Board worker isolation requires a trusted builtin connection".to_owned());
+        }
+        context.board_children.register(session_id)
     }
 
     fn bind_agent_session(

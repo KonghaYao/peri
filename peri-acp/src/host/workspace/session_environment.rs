@@ -9,7 +9,7 @@ use super::{
 
 #[path = "session_environment/policy.rs"]
 mod policy;
-pub(crate) use policy::{frozen_runtime_env, workspace_is_remote};
+pub(crate) use policy::{configured_remote_workspace, frozen_runtime_env, workspace_is_remote};
 
 pub(super) enum SessionEndState {
     Pending,
@@ -19,7 +19,7 @@ pub(super) enum SessionEndState {
     Failed,
 }
 
-/// 会话执行目录与 host 解析的 workspace root（kanban 看板根）。
+/// 会话执行目录与 host 解析的 workspace root（board 看板根）。
 pub(crate) struct SessionWorkspaceScope<'a> {
     pub(crate) cwd: &'a str,
     pub(crate) root: Option<&'a std::path::Path>,
@@ -74,6 +74,9 @@ pub(crate) struct SessionEnvironment {
     /// blob 的投影，而不是当轮配置/目录状态的投影（ARC-FROZEN-001）。
     #[cfg(test)]
     pub(super) builtin_closed: std::collections::BTreeSet<String>,
+    pub(super) board_input: Option<peri_mcp_board::BoardInstanceInput>,
+    pub(super) board_consumer:
+        parking_lot::Mutex<Option<crate::host::board_consumer::BoardTaskConsumer>>,
     /// builtin `workflow` 实例的运行时槽位（会话就绪后绑定，见
     /// [`Self::bind_workflow_runtime`]）；`None` = 本环境未注入该槽位。
     pub(super) workflow_input: Option<peri_mcp_workflow::WorkflowInstanceInput>,
@@ -266,16 +269,8 @@ impl SessionEnvironment {
         // ACP 会话任务仍由 SessionManager 登记；Workspace Bash owner 独立，
         // 通过 MCP Tasks 回执和订阅与本会话通信。
         let task_manager = host.session_manager.new_session_task_manager();
-        // A24 关闭集：从**同一份 frozen snapshot** 派生（设计 §2.5：禁止回退当轮 config；
-        // fork 复用 source 的 frozen 字节时两者可能不同）。它是订阅建立门的唯一输入，
-        // 不改变 pool 级就绪与面板连接状态（ARC-CAPABILITY-CLOSURE-001）。
-        //
-        // W4b 收口：同一份 disabled 集合同批派生**宿主技能面关闭位**
-        //（`"SkillsMiddleware" ∈ disabled`，与链槽装配的跳过判据同一字面量，见
-        // `peri_middlewares/src/assembly.rs` 的 `ChainSlot::Skills` 分支）——链槽关闭
-        // 时发现管线的 `core:{skill}` 裸名投影同批撤下（不得留幽灵路由）；workspace
-        // 实例本身不受影响；系统来源不注册 `{server}:{skill}` 路由。两个位一次派生、随 builtin 实例
-        // 上下文注入 pool，不在别处第三次读配置。
+        // One closure set governs the tool chain, MCP subscriptions and resource discovery.
+        // Restores and forks only use frozen flags, never the current settings.
         let mut disabled_middlewares: std::collections::HashSet<String> = match frozen {
             Some(frozen) => frozen.meta_harness().disabled_middlewares.clone(),
             None => {
@@ -289,15 +284,25 @@ impl SessionEnvironment {
         // the same deployment ceiling here, including on direct snapshot restores.
         disabled_middlewares.extend(source.capabilities.session_closures(source.bare));
         // 新会话的 MCP 环境早于 frozen 构建；这里必须应用同一 beta 策略，否则
-        // flag 关闭时首个模型请求仍会看到 kanban 工具。远端 / Vault / bare 在
-        // 冻结期关闭 kanban，装配期先按同一事实注入关闭位。
+        // flag 关闭时首个模型请求仍会看到 board 工具。远端 / Vault / bare 在
+        // 冻结期关闭 board，装配期先按同一事实注入关闭位。
         let beta_flags = match frozen {
             Some(frozen) => frozen.v2_frozen().beta_flags.clone(),
             None => configuration.config_source.beta_flags(),
         };
-        let workspace_remote = policy::apply_kanban_policy(
+        let builtin_mode = frozen.map_or_else(
+            || configuration.builtin_assembly_mode(),
+            |frozen| frozen.v2_frozen().builtin_assembly_mode,
+        );
+        if workspace.root.is_none()
+            || builtin_mode == peri_acp_types::builtin_mcp::BuiltinAssemblyMode::Disabled
+        {
+            disabled_middlewares.insert(crate::session::BOARD_CAPABILITY.to_owned());
+        }
+        let workspace_remote = policy::apply_board_policy(
             &mut disabled_middlewares,
             host,
+            &configuration.config_source,
             session_mcp_servers,
             source.bare,
             &beta_flags,
@@ -311,20 +316,7 @@ impl SessionEnvironment {
         } else {
             &no_plugins
         };
-        // ── W4b：builtin `workspace` 实例的**真实资源面**输入 ──
-        //
-        // 技能来源（J5）整体归位 MCP 侧：user/project 根 + 插件根 + builtin
-        // 静态资产由该实例的 provider 读取，宿主侧不再
-        // 有任何技能文件系统读取点。输入在 `run_initialize` **之前**随上下文一次
-        // 注入（AW3-11 / W4a 已建立的节奏），装配期不第二次读配置：
-        //
-        // - `skill_roots`：用户、项目与 F11（插件 manifest → 根 + 插件标签）
-        //   适配器的产物，只产出「路径 + scope/标签」，**不读技能
-        //   内容**；Builtin 占位根不映射为资源根（资产是 provider 的内置静态面，
-        //   由 `disable_bundled` 位控制）。
-        // - `disable_bundled`：只从本次选中的配置来源投影；无可信配置时关闭。
-        // - 缺根（目录不存在）交给 provider 既有语义处理（缺失目录 = 空批）。
-        // - Agent 项目/插件根与指令面（`peri-instruction://`）由同一 provider 装配。
+        // Only pass roots and resource policy. The workspace MCP provider owns discovery.
         let disable_bundled = configuration
             .config_source
             .resource_configuration()
@@ -380,6 +372,12 @@ impl SessionEnvironment {
         // 早于本点不可得），环境装配返回后经 `bind_workflow_runtime` 绑定**同一份**
         // 实例——MCP 面与旧链共享同一状态（`Arc::ptr_eq` 可观察）。
         let workflow_input = peri_mcp_workflow::WorkflowInstanceInput::slot();
+        let board_input = policy::board_input(
+            workspace.root,
+            session_id,
+            local_workspace_enabled,
+            &builtin_closed,
+        )?;
         let input = assemble::HostAssemblyInput {
             provider: configuration.provider.clone(),
             peri_config: Arc::new(parking_lot::RwLock::new((*configuration.config).clone())),
@@ -399,15 +397,12 @@ impl SessionEnvironment {
             session_store_shutdown: None,
             cwd: cwd.clone(),
             bare: source.bare,
-            workspace_root: workspace.root.map(std::path::Path::to_path_buf),
+            board_input: board_input.clone(),
             workspace_remote,
             // 部署级 opt-in 原样继承：同一部署的会话 MCP 池按同一 workspace 语义装配。
             lazy_workspace: host.lazy_workspace,
             drive_cron_tick: source.drive_cron_tick,
-            builtin_assembly_mode: Some(frozen.map_or_else(
-                || configuration.builtin_assembly_mode(),
-                |frozen| frozen.v2_frozen().builtin_assembly_mode,
-            )),
+            builtin_assembly_mode: Some(builtin_mode),
             workspace_input: None,
             workspace_resources: Some(workspace_resources),
             workflow_input: Some(workflow_input.clone()),
@@ -639,6 +634,8 @@ impl SessionEnvironment {
             task_manager,
             #[cfg(test)]
             builtin_closed: closed_for_test,
+            board_input,
+            board_consumer: parking_lot::Mutex::new(None),
             workflow_input: Some(workflow_input),
             workflow_consumer: parking_lot::Mutex::new(None),
             workflow_projection: parking_lot::Mutex::new(None),
@@ -800,6 +797,9 @@ impl SessionEnvironment {
         if let Some(port) = self.cfg.acp_mcp.as_ref() {
             port.close_session(&self.session_id).await;
         }
+        // Stop taking Board work before closing other projections, even if one of them
+        // needs another shutdown attempt. The MCP pool must still accept lease releases.
+        self.stop_board_consumer().await;
         // 终态 hook 的收尾结果不参与关闭成败：hook 是尽力而为的会话通知，
         // 完成/失败/证据未结算都不得阻止本次资源排空（Windows 上进程启动与
         // job 结算都可能超过等待窗口）。仅在 hook 仍在飞时要求客户端重试。
@@ -912,16 +912,11 @@ impl SessionEnvironment {
     }
 }
 
-pub(crate) fn workspace_error(error: impl Into<anyhow::Error>) -> AcpError {
-    let error = error.into();
-    AcpError::new(-32010, error.to_string())
-}
-
 /// 门面行为失败 → ACP 错误：本机 workspace 语义保留领域分类，
 /// 其余按行为失败上报，不把失败伪装成 workspace 问题。
 pub(crate) fn resource_error(error: SessionResourceError) -> AcpError {
     match error.workspace_error() {
-        Some(workspace) => workspace_error(workspace.clone()),
+        Some(workspace) => super::workspace_error(workspace.clone()),
         None => AcpError::new(-32010, error.to_string()),
     }
 }

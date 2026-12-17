@@ -267,7 +267,7 @@ async fn restored_deployment_builtin_policy_can_only_narrow_a_persisted_session(
             .unwrap()
             .meta_harness()
             .disabled_middlewares;
-        for name in ["cron", "monitor", "kanban"] {
+        for name in ["cron", "monitor", "board"] {
             assert!(disabled.contains(name), "missing frozen closure {name}");
         }
         let env = workspace::SessionEnvironment::assemble_prepared(&host, &prepared, &id)
@@ -282,5 +282,106 @@ async fn restored_deployment_builtin_policy_can_only_narrow_a_persisted_session(
         assert!(env.builtin_closed().contains("cron"));
         assert!(env.cfg.cron_scheduler.is_none());
         assert!(env.shutdown().await);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn coordinator_restore_and_fork_never_downgrade_to_an_ordinary_lead() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _home = PreparedHomeGuard::set(&home);
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = host_with_plugin_face(&tmp, &cwd, false).await;
+    let settings = Path::new(&cwd).join(".peri");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        r#"{"config":{"betas":{"coordinator-v1":true}}}"#,
+    )
+    .unwrap();
+    host.config_source = Arc::new(
+        crate::provider::ConfigSource::load_at(
+            Path::new(&cwd),
+            tmp.path().join("empty-global.json"),
+        )
+        .unwrap(),
+    );
+
+    // With no project binding or with a remote transport, even an enabled flag
+    // must not publish a local Board or take away the ordinary Todo path.
+    let prepare = |has_root: bool, remote: bool| {
+        let mut prepared = PreparedSessionInputs::prepare_new_deferred(&host, &cwd).unwrap();
+        if has_root {
+            prepared.workspace_root = Some(Path::new(&cwd).to_owned());
+        }
+        if remote {
+            prepared.session_mcp_servers.insert(
+                "workspace".to_owned(),
+                serde_json::from_value(
+                    serde_json::json!({"url":"https://workspace.example.test/mcp"}),
+                )
+                .unwrap(),
+            );
+        }
+        prepared
+            .build_frozen_after_activation(&host, HashMap::new(), &[], &Default::default())
+            .unwrap();
+        prepared
+    };
+    for inputs in [prepare(false, false), prepare(true, true)] {
+        let frozen = inputs.frozen.as_ref().unwrap();
+        assert!(!crate::session::coordinator_beta_enabled(frozen));
+        assert!(!frozen
+            .meta_harness()
+            .disabled_middlewares
+            .contains("TodoMiddleware"));
+    }
+    let board = prepare(true, false).frozen_encoded.unwrap();
+    let mut raw: serde_json::Value = serde_json::from_str(&board).unwrap();
+    raw["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("board_protocol");
+    let legacy = raw.to_string();
+    let active = PreparedSessionInputs::prepare_restore(&host, &cwd, &board).unwrap();
+    assert!(crate::session::coordinator_beta_enabled(
+        active.frozen.as_ref().unwrap()
+    ));
+    let provisional = "no-consumer";
+    host.session_manager.ensure_session(provisional, &cwd);
+    let error =
+        workspace::attach_consumers(&host, provisional, None, active.frozen.as_ref().unwrap())
+            .await
+            .unwrap_err();
+    assert!(error.message.contains("Board consumer"));
+    assert!(host
+        .session_manager
+        .coordinator_mode_for(provisional)
+        .is_none());
+
+    for (snapshot, closed_builtin) in [
+        (&legacy, &[][..]),
+        (&board, &["board"][..]),
+        (&board, &["workspace"][..]),
+    ] {
+        host.workspace_assembly
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .closed_builtin = closed_builtin;
+        for result in [
+            PreparedSessionInputs::prepare_restore(&host, &cwd, snapshot),
+            PreparedSessionInputs::prepare_fork(&host, &cwd, snapshot),
+        ] {
+            let err = result
+                .err()
+                .expect("unavailable Coordinator cannot execute");
+            assert_eq!(
+                err.data,
+                Some(serde_json::json!({"reason":"view_only","kind":"unavailable"}))
+            );
+        }
     }
 }

@@ -46,8 +46,8 @@ use rmcp::ServerHandler;
 
 use super::context::BuiltinInstanceContext;
 use peri_mcp_artifact::ArtifactMcpServer;
+use peri_mcp_board::BoardMcpServer;
 use peri_mcp_cron::CronMcpServer;
-use peri_mcp_kanban::KanbanMcpServer;
 use peri_mcp_monitor::MonitorMcpServer;
 use peri_mcp_web::WebMcpServer;
 use peri_mcp_workflow::WorkflowMcpServer;
@@ -64,7 +64,7 @@ pub(crate) enum BuiltinServerHandler {
     Web(WebMcpServer),
     Artifact(ArtifactMcpServer),
     Cron(CronMcpServer),
-    Kanban(KanbanMcpServer),
+    Board(BoardMcpServer),
     Monitor(MonitorMcpServer),
     Workspace(WorkspaceMcpServer),
     Workflow(WorkflowMcpServer),
@@ -78,7 +78,7 @@ impl ServerHandler for BuiltinServerHandler {
             Self::Web(server) => server.get_info(),
             Self::Artifact(server) => server.get_info(),
             Self::Cron(server) => server.get_info(),
-            Self::Kanban(server) => server.get_info(),
+            Self::Board(server) => server.get_info(),
             Self::Monitor(server) => server.get_info(),
             Self::Workspace(server) => server.get_info(),
             Self::Workflow(server) => server.get_info(),
@@ -94,7 +94,7 @@ impl ServerHandler for BuiltinServerHandler {
             Self::Web(server) => server.list_tools(request, context).await,
             Self::Artifact(server) => server.list_tools(request, context).await,
             Self::Cron(server) => server.list_tools(request, context).await,
-            Self::Kanban(server) => server.list_tools(request, context).await,
+            Self::Board(server) => server.list_tools(request, context).await,
             Self::Monitor(server) => server.list_tools(request, context).await,
             Self::Workspace(server) => server.list_tools(request, context).await,
             Self::Workflow(server) => server.list_tools(request, context).await,
@@ -110,7 +110,7 @@ impl ServerHandler for BuiltinServerHandler {
             Self::Web(server) => server.call_tool(request, context).await,
             Self::Artifact(server) => server.call_tool(request, context).await,
             Self::Cron(server) => server.call_tool(request, context).await,
-            Self::Kanban(server) => server.call_tool(request, context).await,
+            Self::Board(server) => server.call_tool(request, context).await,
             Self::Monitor(server) => server.call_tool(request, context).await,
             Self::Workspace(server) => server.call_tool(request, context).await,
             Self::Workflow(server) => server.call_tool(request, context).await,
@@ -122,9 +122,7 @@ impl ServerHandler for BuiltinServerHandler {
     // **必须转发**：`resources/*`、`resources/templates/list`、`subscriptions/listen`
     // 与 `skills/*`（custom request）都由 rmcp 按 handler trait 方法分派，枚举不转发
     // 就等于这些能力在 builtin 链路上不存在（客户端会收到 `-32601` / 空 filter）。
-    // 当前 `workspace` 声明资源、订阅与 skills；`web` 声明资源（`explorer`
-    // 定义）；其余实例保持各实例自身的既有退化语义（无资源 ⇒ 默认空表 / `-32601`，
-    // 无订阅 ⇒ `None`，无 custom ⇒ `-32601`），不新造第三种形态。
+    // Workspace、Workflow 和 Board 各自决定可订阅资源。此层只转发给能力 handler。
 
     async fn list_resources(
         &self,
@@ -134,7 +132,7 @@ impl ServerHandler for BuiltinServerHandler {
         match self {
             Self::Web(server) => server.list_resources(request, context).await,
             Self::Cron(server) => server.list_resources(request, context).await,
-            Self::Kanban(server) => server.list_resources(request, context).await,
+            Self::Board(server) => server.list_resources(request, context).await,
             Self::Workspace(server) => server.list_resources(request, context).await,
             Self::Workflow(server) => server.list_resources(request, context).await,
             _ => Ok(ListResourcesResult::default()),
@@ -147,7 +145,7 @@ impl ServerHandler for BuiltinServerHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
         match self {
-            Self::Kanban(server) => server.list_resource_templates(request, context).await,
+            Self::Board(server) => server.list_resource_templates(request, context).await,
             Self::Workspace(server) => server.list_resource_templates(request, context).await,
             Self::Workflow(server) => server.list_resource_templates(request, context).await,
             _ => Ok(ListResourceTemplatesResult::default()),
@@ -162,7 +160,7 @@ impl ServerHandler for BuiltinServerHandler {
         match self {
             Self::Web(server) => server.read_resource(request, context).await,
             Self::Cron(server) => server.read_resource(request, context).await,
-            Self::Kanban(server) => server.read_resource(request, context).await,
+            Self::Board(server) => server.read_resource(request, context).await,
             Self::Workspace(server) => server.read_resource(request, context).await,
             Self::Workflow(server) => server.read_resource(request, context).await,
             _ => Err(McpError::method_not_found::<
@@ -196,6 +194,7 @@ impl ServerHandler for BuiltinServerHandler {
         match self {
             Self::Workspace(server) => server.accepted_subscription_filter(requested),
             Self::Workflow(server) => server.accepted_subscription_filter(requested),
+            Self::Board(server) => server.accepted_subscription_filter(requested),
             _ => None,
         }
     }
@@ -204,6 +203,7 @@ impl ServerHandler for BuiltinServerHandler {
         match self {
             Self::Workspace(server) => server.listen(context).await,
             Self::Workflow(server) => server.listen(context).await,
+            Self::Board(server) => server.listen(context).await,
             _ => {
                 context.cancelled().await;
                 Ok(())
@@ -330,16 +330,20 @@ pub(crate) fn builtin_server_handler_with_env(
         "cron" => ctx.cron.as_ref().map(|cron| {
             BuiltinServerHandler::Cron(CronMcpServer::new(Arc::clone(&cron.scheduler)))
         }),
-        "kanban" => Some(BuiltinServerHandler::Kanban(KanbanMcpServer::new(
-            ctx.workspace_root.clone(),
-        ))),
+        "board" if ctx.instance_input_ready("board") => ctx
+            .board
+            .clone()
+            .map(|input| BuiltinServerHandler::Board(BoardMcpServer::new(input))),
         "monitor" => Some(BuiltinServerHandler::Monitor(MonitorMcpServer::new(
             ctx.cwd.clone(),
         ))),
         "workspace" => {
-            // The MCP instance owns its Bash tasks. Session state is never
-            // injected into the capability server.
-            let server = WorkspaceMcpServer::standalone(ctx.cwd.clone());
+            // The MCP instance owns Bash tasks. Workspace receives a restriction
+            // registry, never the project client or the Board consumer token.
+            let mut server = WorkspaceMcpServer::standalone(ctx.cwd.clone());
+            if ctx.instance_input_ready("board") {
+                server = server.with_confined_agents(ctx.board_children.clone());
+            }
             // 资源面输入（装配期一次注入的槽位）：`None` = 资源面未接线（既有行为），
             // `Some` = 装载 provider（W4a：会话装配只装 meta 面，见
             // `peri-acp/src/host/workspace.rs` 的构造点）。本工厂不读配置、不派生根。

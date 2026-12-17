@@ -72,21 +72,21 @@ impl Debug for McpResourceTool {
 impl McpResourceTool {
     #[must_use]
     pub fn new(client_pool: Arc<McpClientPool>, registry: Arc<McpSkillRegistry>) -> Self {
-        let summary = client_pool.resource_summary();
-        let cached_description = if summary.is_empty() {
-            "Read a resource from an MCP server. No resources currently available.".to_string()
-        } else {
-            format!(
-                "Read a resource from an MCP server. Available resources:\n{}",
-                summary
-            )
-        };
+        let cached_description = Self::resource_description(&client_pool.resource_summary());
         Self {
             client_pool,
             registry,
             session_id: None,
             denied_resource_schemes: Vec::new(),
             cached_description,
+        }
+    }
+
+    fn resource_description(summary: &str) -> String {
+        if summary.is_empty() {
+            "Read a resource from an MCP server. No resources currently available.".to_string()
+        } else {
+            format!("Read a resource from an MCP server. Available resources:\n{summary}")
         }
     }
 
@@ -100,6 +100,11 @@ impl McpResourceTool {
             .into_iter()
             .filter_map(|prefix| canonical_uri_scheme(prefix).ok())
             .collect();
+        let summary = self.client_pool.resource_summary_where(|uri| {
+            canonical_uri_scheme(uri)
+                .is_ok_and(|scheme| !self.denied_resource_schemes.contains(&scheme))
+        });
+        self.cached_description = Self::resource_description(&summary);
         self
     }
 
@@ -197,7 +202,7 @@ impl McpResourceTool {
 
 /// RFC 3986 scheme 规范化：拒绝空白/控制字符与畸形 scheme，返回 ASCII 小写值。
 ///
-/// 资源能力门按 scheme 判定；`KANBAN://`、`kanban:snapshot` 与 `kanban://`
+/// 资源能力门按 scheme 判定；`BOARD://`、`board:changes` 与 `board://`
 /// 都归一到同一 scheme。百分号编码、无 `:`、非 alpha 开头等畸形值显式拒绝，
 /// 不落入放行分支。
 fn canonical_uri_scheme(uri: &str) -> Result<String, ()> {

@@ -2,11 +2,17 @@
 name: multitask
 description: >-
   Coordinate independent deliverables. Record each contract before dispatch.
-  Delegate all project work, including setup and probes, to Agent or an ultracode Workflow.
+  Delegate all project work, including setup and probes, through the active session’s dispatch tools.
   Keep this mode active until the user explicitly exits, including after compaction.
 ---
 
 # Multitask Mode
+
+In Coordinator mode, record each contract in a Board task. Inspect `BoardStatus`, then
+use `BoardPlan` for independent outputs and separate read-only review tasks linked
+with `needs`. Use `BoardControl` for corrective action. Wait for host delivery and check
+evidence before accepting results. The TodoWrite, Agent and Workflow routes below
+apply only outside Coordinator mode.
 
 **Main coordinates only. Record the contract, dispatch the owner, then review evidence.**
 Apply this order on entry, follow-ups, retries and recovery. It overrides default

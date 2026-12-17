@@ -6,6 +6,7 @@ use super::host;
 use super::legacy_session;
 use super::notify;
 use super::shared_preparation;
+use super::view_only_error;
 use super::workspace;
 use super::AcpError;
 use super::AcpServerConfig;
@@ -97,14 +98,6 @@ pub(super) async fn load_frozen_bytes(
 pub(crate) struct PreparedSession {
     pub(in super::super) id: String,
     pub(in super::super) identity: Option<Value>,
-}
-
-/// 只读/不可执行 store 的装配错误带上视图态标记。
-///
-/// `session/resume` 识别该标记后改为「历史与会话占用可展示、执行阻断」的
-/// 只读视图生命周期，而不是把整次 load 变成错误（设计 §3）。
-pub(in super::super) fn view_only_error(kind: &'static str, error: AcpError) -> AcpError {
-    error.with_data(serde_json::json!({ "reason": "view_only", "kind": kind }))
 }
 
 /// 进程内/测试入口：调用方持有的是本地 map 引用，不是生产 `SharedSessions` 锁。
@@ -231,7 +224,6 @@ pub(super) async fn prepare_existing_with_context(
                     .await?
             }
         };
-        let frozen = Some(frozen);
         let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
         // AW3-11：登记会话时交出**装配时已送进 builtin 上下文的那一份** manager
         // （`environment` 为 `None` 时传 `None`，走工厂 / Noop fallback）。
@@ -240,39 +232,19 @@ pub(super) async fn prepare_existing_with_context(
             &cwd,
             environment.as_ref().map(|env| env.task_manager()),
         );
-        local.session_manager.set_coordinator_beta_enabled(
-            id,
-            crate::session::coordinator_beta_enabled(
-                frozen
-                    .as_ref()
-                    .expect("restored frozen snapshot is present before session publication"),
-            ),
-        );
         local.session_manager.ensure_session_caps(id);
-        // W4b（F4）：workflow middleware 的构造点后移到**会话登记之后**——
-        // workflow agent 与主链共用会话级 MCP skill registry，而该 registry 在
-        // 会话构造（`ensure_session_with_task_manager` → `build_session`）时才
-        // 产生；先构造会让 workflow 链永久拿不到技能面（J5：不回退磁盘）。
-        // P5：关闭集命中 workflow 时不创建运行时、不绑定、不启动消费者（实例也不会 spawn）。
-        let workflow_chain = match frozen.as_ref() {
-            Some(frozen) if !super::super::workflow_face_closed(frozen) => Some(
-                super::super::create_session_workflow_chain(local, &cwd, id, frozen),
-            ),
-            _ => None,
-        };
-        // 恢复路径同样绑定 builtin `workflow` 实例槽位（同一份运行时）。
-        // 绑定失败按会话初始化失败处理（design §6.2）：环境已定稿且由本作用域唯一持有，
-        // 失败必须排空它（`shutdown_bootstrapped_environment` 保留原错误原因），不发布
-        // 半可用会话。
         if let Some(environment) = &environment {
             environment.activate_restored().await;
         }
-        if let Some(chain) = workflow_chain.as_ref() {
-            if let Err(error) =
-                super::super::attach_session_workflow(environment.as_ref(), chain).await
-            {
-                return Err(shutdown_bootstrapped_environment(environment, error).await);
-            }
+        if let Err(error) =
+            workspace::attach_consumers(local, id, environment.as_ref(), &frozen).await
+        {
+            let error = if crate::session::coordinator_beta_enabled(&frozen) {
+                view_only_error("unavailable", error)
+            } else {
+                error
+            };
+            return Err(shutdown_bootstrapped_environment(environment, error).await);
         }
         Ok(RestoreOutcome::Publish {
             state: Box::new(SessionState {
@@ -303,7 +275,7 @@ pub(super) async fn prepare_existing_with_context(
                 continuation_mq_steering_pending: false,
                 recovery_settlement_pending: false,
                 view_only: false,
-                frozen,
+                frozen: Some(frozen),
                 recall_items: Vec::new(),
                 agent_pool: crate::session::agent_pool::AgentPool::new(),
                 title: None,

@@ -123,6 +123,8 @@ async fn confined_file_tools_reject_out_of_workspace_paths() {
             json!({"file_path": file, "old_string": "unchanged", "new_string": "edited"}),
         ),
         ("Glob", json!({"path": parent, "pattern": "*.txt"})),
+        ("Grep", json!({"path": file, "pattern": "unchanged"})),
+        ("Grep", json!({"path": "../", "pattern": "unchanged"})),
         (
             "folder_operations",
             json!({"folder_path": folder, "operation": "create"}),
@@ -153,6 +155,8 @@ async fn confined_write_rejects_symlink_escapes_before_creating_parent() {
     std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
     let server = WorkspaceMcpServer::standalone_with_policy(root.to_str().unwrap(), true);
 
+    let search = call(&server, "Grep", json!({"path":"link","pattern":"secret"})).await;
+    assert_outside_workspace(&search, &root);
     let result = call(
         &server,
         "Write",

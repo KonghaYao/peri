@@ -1,0 +1,10 @@
+//! Peri's built-in project Board. Protocol clients receive scoped views and
+//! opaque receipts. The embedded SDK and claim proofs never leave this crate.
+mod domain;
+mod factory;
+mod input;
+mod schema;
+mod server;
+
+pub use input::BoardInstanceInput;
+pub use server::{BoardMcpServer, CHANGES_URI};

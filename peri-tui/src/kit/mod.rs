@@ -98,7 +98,7 @@ pub mod welcome;
 
 /// 服务端恢复准备失败且该会话不可执行时，`_peri/turn` 的确定性拒绝码。
 pub(crate) const RECOVERY_EXECUTION_BLOCKED_CODE: i64 = -32017;
-pub mod kanban_snapshot;
+pub mod board;
 pub mod workflow_snapshot;
 
 // Phase 3: 导出布局组件

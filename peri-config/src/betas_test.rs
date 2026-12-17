@@ -91,19 +91,10 @@ fn test_history_v2_beta_defaults_false_and_accepts_override() {
 }
 
 #[test]
-fn from_merged_normalizes_legacy_key() {
-    let merged = config_with(&[("kanban-v1", true)]);
-    let flags = from_merged(&merged);
-    assert!(flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
-    assert!(flags.is_enabled("kanban-v1"));
-    assert_eq!(flags.overrides().count(), 1);
-}
-
-#[test]
-fn resolve_new_key_wins_over_legacy() {
-    let global = config_with(&[("kanban-v1", true)]);
+fn from_merged_ignores_retired_keys() {
+    assert!(from_merged(&config_with(&[("kanban-v1", true)])).is_empty());
     let merged = config_with(&[("kanban-v1", true), ("coordinator-v1", false)]);
-    let flags = super::resolve(&global, &merged);
+    let flags = from_merged(&merged);
     assert!(!flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
     assert_eq!(flags.overrides().count(), 1);
 }

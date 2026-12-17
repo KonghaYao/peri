@@ -297,9 +297,72 @@ pub(super) const WORKFLOW_CAPABILITY_TOOLS: &[CapabilityTool] = &[
     ),
 ];
 
-pub(super) const KANBAN_CAPABILITY_TOOLS: &[CapabilityTool] = &[direct!(
-    "Kanban",
-    ContextRetention::StateBearing,
-    true,
-    None
-)];
+// The model receives the scoped commands through discovery. Execution receipts
+// and private capabilities travel on the authenticated host channel only.
+pub(super) const BOARD_CAPABILITY_TOOLS: &[CapabilityTool] = &[
+    deferred!(
+        "board",
+        "BoardPlan",
+        true,
+        ContextRetention::SideEffectReceipt,
+        false
+    ),
+    deferred!(
+        "board",
+        "BoardStatus",
+        true,
+        ContextRetention::Recomputable,
+        true
+    ),
+    deferred!(
+        "board",
+        "BoardControl",
+        true,
+        ContextRetention::SideEffectReceipt,
+        true
+    ),
+    deferred!(
+        "board",
+        "BoardMembers",
+        true,
+        ContextRetention::SideEffectReceipt,
+        true
+    ),
+    deferred!(
+        "board",
+        "BoardMessage",
+        true,
+        ContextRetention::SideEffectReceipt,
+        true
+    ),
+    deferred!(
+        "board",
+        "BoardReport",
+        true,
+        ContextRetention::SideEffectReceipt,
+        true
+    ),
+    host_only!(
+        "board",
+        "BoardConsumerReady",
+        ContextRetention::PreviewOnly,
+        false
+    ),
+    host_only!("board", "BoardPoll", ContextRetention::PreviewOnly, false),
+    host_only!("board", "BoardClaim", ContextRetention::PreviewOnly, false),
+    host_only!("board", "BoardRenew", ContextRetention::PreviewOnly, false),
+    host_only!(
+        "board",
+        "BoardRelease",
+        ContextRetention::PreviewOnly,
+        false
+    ),
+    host_only!("board", "BoardResult", ContextRetention::PreviewOnly, false),
+    host_only!(
+        "board",
+        "BoardDeliveryAck",
+        ContextRetention::PreviewOnly,
+        false
+    ),
+    host_only!("board", "BoardClose", ContextRetention::PreviewOnly, false),
+];

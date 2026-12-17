@@ -67,7 +67,7 @@ fn blueprint_sequence_is_canonical() {
             "ToolSearch",
             // 第七组：Goal（Goal 在链最后）
             "Goal",
-            // 第八组：Coordinator（必须在链末过滤工具视图；Kanban 已迁为 builtin 能力）
+            // 第八组：Coordinator（必须在链末过滤工具视图；Board 由 builtin 能力）
             "Coordinator",
         ]
     );
@@ -122,14 +122,14 @@ fn default_config_produces_canonical_chain() {
     );
 }
 
-/// `coordinator-v1` 开启的装配面：Todo 关闭，链末只有 Coordinator（Kanban 已迁为
-/// builtin `kanban` 能力，不再由链槽提供静态工具）。
+/// `coordinator-v1` 的冻结策略停用 Todo 和普通子 Agent，Board 由 MCP 提供。
 #[test]
-fn kanban_flag_enabled_keeps_coordinator_at_chain_end() {
+fn board_flag_enabled_keeps_coordinator_at_chain_end() {
     let mut ctx = super::base_context();
     ctx.meta_harness_disabled.remove("CoordinatorMiddleware");
-    ctx.meta_harness_disabled
-        .insert("TodoMiddleware".to_string());
+    for slot in [ChainSlot::Todo, ChainSlot::SubAgent] {
+        ctx.meta_harness_disabled.insert(slot.name().to_owned());
+    }
 
     let names = super::assemble_names(&ctx);
     assert!(
@@ -142,18 +142,20 @@ fn kanban_flag_enabled_keeps_coordinator_at_chain_end() {
         "Coordinator 必须在链末: {names:?}"
     );
     assert!(
-        !names.iter().any(|name| name == "KanbanMiddleware"),
-        "Kanban 链槽已删除: {names:?}"
+        !names.iter().any(|name| name == "BoardMiddleware"),
+        "Board 由 MCP 能力提供: {names:?}"
     );
 
     let tools = super::assemble_tool_names(&ctx);
     assert!(
-        !tools.iter().any(|name| name == "Kanban"),
-        "Kanban 只能经 MCP bridge 提供: {tools:?}"
+        !tools.iter().any(|name| name == "mcp__peri__BoardPlan"),
+        "Board 只能经 MCP bridge 提供: {tools:?}"
     );
     assert!(
-        tools.iter().any(|name| name == "Agent"),
-        "Coordinator 模式依赖 Agent 分派工具: {tools:?}"
+        !tools
+            .iter()
+            .any(|name| name == "Agent" || name == "AgentResult"),
+        "Coordinator 不保留普通 Agent 派发入口: {tools:?}"
     );
 }
 

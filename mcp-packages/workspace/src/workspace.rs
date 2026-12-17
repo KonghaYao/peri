@@ -4,7 +4,7 @@
 //!
 //! Construction freezes one host cwd and gives it to all seven tools. In default mode cwd is
 //! not a capability root: file tools can address absolute paths outside cwd. Standalone CLI
-//! callers can opt in to confining Read (including images), Write, Edit, Glob and
+//! callers and embedded Board sessions can confine Read (including images), Write, Edit, Glob, Grep and
 //! folder_operations to the canonical workspace root. Bash does not use this resolver;
 //! the opt-in is not an OS sandbox.
 //!

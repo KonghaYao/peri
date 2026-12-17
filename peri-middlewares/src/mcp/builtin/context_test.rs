@@ -167,12 +167,20 @@ fn instance_input_ready_truth_table() {
 }
 
 #[test]
-fn kanban_requires_a_local_workspace() {
+fn board_requires_a_local_workspace() {
     let local = BuiltinInstanceContext::new("ctx-cwd");
-    assert!(local.instance_input_ready("kanban"));
+    assert!(
+        !local.instance_input_ready("board"),
+        "cwd is not a trusted binding"
+    );
+    let local = local.with_board(peri_mcp_board::BoardInstanceInput::new(
+        std::env::temp_dir(),
+        "main".to_string(),
+    ));
+    assert!(local.instance_input_ready("board"));
     let remote = local.with_workspace_remote(true);
     assert!(
-        !remote.instance_input_ready("kanban"),
+        !remote.instance_input_ready("board"),
         "远端 / Vault 会话不得装配本地看板"
     );
     assert!(

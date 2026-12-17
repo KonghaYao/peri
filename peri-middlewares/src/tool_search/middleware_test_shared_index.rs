@@ -32,8 +32,8 @@ fn full_face_tools() -> peri_agent::agent::stages::SharedToolMap {
             ),
         ),
         (
-            "Kanban",
-            Arc::new(MockTool::new("Kanban", "workspace board").with_direct()),
+            "AskUserQuestion",
+            Arc::new(MockTool::new("AskUserQuestion", "ask user").with_direct()),
         ),
         (
             "Read",
@@ -44,11 +44,11 @@ fn full_face_tools() -> peri_agent::agent::stages::SharedToolMap {
             ),
         ),
         (
-            "mcp__peri__monitor_start",
+            "mcp__peri__BoardPlan",
             Arc::new(
-                MockTool::new("mcp__peri__monitor_start", "start a monitor").with_mcp_identity(
+                MockTool::new("mcp__peri__BoardPlan", "publish tasks").with_mcp_identity(
                     "peri",
-                    "monitor_start",
+                    "BoardPlan",
                     Some("peri"),
                 ),
             ),
@@ -143,7 +143,7 @@ async fn shared_host_index_does_not_leak_across_faces() {
     );
     assert!(!search_b.description().contains("cron"));
     assert_eq!(
-        search_result_count(&search_b, "select:mcp__peri__monitor_start").await,
+        search_result_count(&search_b, "select:mcp__peri__BoardPlan").await,
         1
     );
     assert_eq!(

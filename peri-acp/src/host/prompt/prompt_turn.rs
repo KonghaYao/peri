@@ -403,10 +403,21 @@ pub(super) async fn run_prompt_attempt(
             .ok_or_else(|| AcpError::new(-32602, "session not found"))?;
         // 冻结输入是执行前置条件，必须在移交正文所有权**之前**验证：
         // 否则缺少 frozen 的会话会停在 Host 空手、执行器未启动的状态。
-        if state.frozen.is_none() {
+        let Some(frozen) = state.frozen.as_ref() else {
             return Err(AcpError::new(
                 -32603,
                 "Session has no frozen snapshot; refusing to rebuild it from the current state",
+            ));
+        };
+        if crate::session::coordinator_beta_enabled(frozen)
+            && !state
+                .environment
+                .as_ref()
+                .is_some_and(|env| env.board_consumer_ready())
+        {
+            return Err(AcpError::new(
+                -32010,
+                "Coordinator is paused until its Board consumer reconnects",
             ));
         }
         if state.event_health().dirty {

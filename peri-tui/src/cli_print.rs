@@ -183,7 +183,7 @@ pub async fn run_print(
         session_store_shutdown: Some(Box::new(session_store_shutdown)),
         cwd: cwd.clone(),
         bare,
-        workspace_root: None,
+        board_input: None,
         workspace_remote: false,
         // print 不是 cold 代理宿主：远端 workspace 按既有语义启动期探测。
         lazy_workspace: false,
@@ -210,6 +210,7 @@ pub async fn run_print(
     })
     .await;
     host_config.model_transport_route = model_transport_route;
+    let sessions = host_config.session_manager.clone();
     let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (acp_client, notification_tx, mut notification_rx) = AcpTuiClient::new(client_transport);
     let server_transport = Arc::new(server_transport);
@@ -225,6 +226,12 @@ pub async fn run_print(
         // ── ephemeral session：new → prompt（流式收集事件）→ close ──
         acp_client.initialize_print().await?;
         let session_id = acp_client.new_session(&cwd, None).await?;
+        // A print session closes immediately after its only prompt. It cannot
+        // detach Board work and receive a later continuation like a TUI.
+        if let Some(mode) = sessions.coordinator_mode_for(&session_id) {
+            mode.wait_for_board_delivery();
+        }
+        drop(sessions);
 
         {
             // prompt future 借用 acp_client，收敛在块内以便之后 drop(client)

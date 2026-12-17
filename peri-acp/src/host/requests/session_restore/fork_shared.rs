@@ -144,43 +144,33 @@ pub(crate) async fn handle_fork_shared(
         cwd,
         environment.as_ref().map(|env| env.task_manager()),
     );
-    cfg.session_manager.set_coordinator_beta_enabled(
-        &new_session_id,
-        crate::session::coordinator_beta_enabled(&frozen_data),
-    );
     let caps = cfg.session_manager.ensure_session_caps(&new_session_id);
 
-    let workflow_chain = if super::super::workflow_face_closed(&frozen_data) {
-        None
-    } else {
-        Some(super::super::create_session_workflow_chain(
-            cfg,
-            cwd,
-            &new_session_id,
-            &frozen_data,
-        ))
-    };
     if let Some(environment) = &environment {
         environment.activate_restored().await;
     }
-    if let Some(chain) = workflow_chain.as_ref() {
-        if let Err(error) = super::super::attach_session_workflow(environment.as_ref(), chain).await
-        {
-            if let Some(environment) = &environment {
-                if !environment.shutdown().await {
-                    return Err(AcpError::new(
-                        -32603,
-                        "workflow runtime binding failed and the unpublished fork environment \
+    if let Err(error) = crate::host::workspace::attach_consumers(
+        cfg,
+        &new_session_id,
+        environment.as_ref(),
+        &frozen_data,
+    )
+    .await
+    {
+        if let Some(environment) = &environment {
+            if !environment.shutdown().await {
+                return Err(AcpError::new(
+                    -32603,
+                    "consumer startup failed and the unpublished fork environment \
                          did not confirm shutdown",
-                    ));
-                }
+                ));
             }
-            cfg.session_resources
-                .abandon_initialization(&new_thread_id)
-                .await
-                .map_err(crate::host::workspace::resource_error)?;
-            return Err(error);
         }
+        cfg.session_resources
+            .abandon_initialization(&new_thread_id)
+            .await
+            .map_err(crate::host::workspace::resource_error)?;
+        return Err(error);
     }
 
     let state = SessionState {

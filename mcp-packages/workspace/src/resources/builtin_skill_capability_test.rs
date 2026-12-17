@@ -353,7 +353,7 @@ fn lead_inherits_worker_dispatch_and_workspace_tools() {
     let targets = builtin_targets();
     let lead = target(&targets, "lead");
     assert_eq!(lead.boundary, ToolBoundary::Inherit);
-    let required = ["Agent", "Kanban", "Read", "Write"];
+    let required = ["Agent", "Read", "Write"];
     assert_eq!(
         preflight_gaps(lead, &required, None).gaps,
         Vec::<String>::new()

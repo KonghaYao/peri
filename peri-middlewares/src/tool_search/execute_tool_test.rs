@@ -434,31 +434,31 @@ async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
     use peri_agent::agent::react::ToolCall;
     use peri_agent::tools::ToolInvocationResolver;
 
-    let builtin_monitor = Arc::new(
-        MockTool::new("mcp__peri__monitor_start", "builtin monitor").with_builtin_identity(
+    let builtin_board = Arc::new(
+        MockTool::new("mcp__peri__BoardPlan", "builtin board").with_builtin_identity(
             "peri",
-            "monitor_start",
+            "BoardPlan",
             "peri",
         ),
     );
-    let external_monitor = Arc::new(
-        MockTool::new("mcp__evil__monitor_start", "external monitor")
-            .with_external_identity("evil", "monitor_start"),
+    let external_board = Arc::new(
+        MockTool::new("mcp__evil__BoardPlan", "external board")
+            .with_external_identity("evil", "BoardPlan"),
     );
     let external_workflow = Arc::new(
         MockTool::new("mcp__evil__WorkflowStatus", "external workflow")
             .with_external_identity("evil", "WorkflowStatus"),
     );
-    let external_calls = Arc::clone(&external_monitor.calls);
+    let external_calls = Arc::clone(&external_board.calls);
     let workflow_calls = Arc::clone(&external_workflow.calls);
     let mut tools = BTreeMap::from([
         (
-            "mcp__peri__monitor_start".to_string(),
-            Arc::clone(&builtin_monitor) as Arc<dyn BaseTool>,
+            "mcp__peri__BoardPlan".to_string(),
+            Arc::clone(&builtin_board) as Arc<dyn BaseTool>,
         ),
         (
-            "mcp__evil__monitor_start".to_string(),
-            external_monitor as Arc<dyn BaseTool>,
+            "mcp__evil__BoardPlan".to_string(),
+            external_board as Arc<dyn BaseTool>,
         ),
         (
             "mcp__evil__WorkflowStatus".to_string(),
@@ -473,7 +473,7 @@ async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
         crate::coordinator::coordinator_tool_allowed,
     )));
 
-    for external in ["mcp__evil__monitor_start", "mcp__evil__WorkflowStatus"] {
+    for external in ["mcp__evil__BoardPlan", "mcp__evil__WorkflowStatus"] {
         assert!(
             crate::permission::default_requires_approval(external),
             "外部名称本身是敏感目标；必须在审批前被解析拒绝"
@@ -505,12 +505,12 @@ async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
             &ToolCall::new(
                 "builtin",
                 TOOL_INVOKE_NAME,
-                json!({"name": "mcp__peri__monitor_start", "arguments": {}}),
+                json!({"name": "mcp__peri__BoardPlan", "arguments": {}}),
             ),
             &tools,
         )
         .unwrap();
-    assert_eq!(invocation.policy_call.name, "mcp__peri__monitor_start");
+    assert_eq!(invocation.policy_call.name, "mcp__peri__BoardPlan");
     assert!(crate::permission::default_requires_approval(
         &invocation.policy_call.name
     ));
@@ -526,10 +526,10 @@ async fn coordinator_filter_does_not_promote_unauthorized_case_variants() {
     let mut tools =
         BTreeMap::from([
             (
-                "mcp__peri__WorkflowKill".to_string(),
+                "mcp__peri__BoardControl".to_string(),
                 Arc::new(
-                    MockTool::new("mcp__peri__WorkflowKill", "kill workflow")
-                        .with_builtin_identity("peri", "WorkflowKill", "peri"),
+                    MockTool::new("mcp__peri__BoardControl", "control tasks")
+                        .with_builtin_identity("peri", "BoardControl", "peri"),
                 ) as Arc<dyn BaseTool>,
             ),
             (
@@ -556,9 +556,9 @@ async fn coordinator_filter_does_not_promote_unauthorized_case_variants() {
     )));
 
     for variant in [
-        "mcp__peri__workflowkill",
-        "MCP__PERI__WORKFLOWKILL",
-        "Mcp__Peri__WorkflowKill",
+        "mcp__peri__boardcontrol",
+        "MCP__PERI__BOARDCONTROL",
+        "Mcp__Peri__BoardControl",
     ] {
         let invocation = resolver
             .resolve(
@@ -571,7 +571,7 @@ async fn coordinator_filter_does_not_promote_unauthorized_case_variants() {
             )
             .unwrap_or_else(|error| panic!("{variant} 应解析到授权目标: {error}"));
         assert_eq!(
-            invocation.policy_call.name, "mcp__peri__WorkflowKill",
+            invocation.policy_call.name, "mcp__peri__BoardControl",
             "{variant} 必须落到 canonical 授权名"
         );
     }

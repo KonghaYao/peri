@@ -514,6 +514,26 @@ impl AgentExecutor for WorkflowAgentExecutor {
             session_resources: Some(execution.resources.clone()),
             ..Default::default()
         });
+        // The child exists durably. Arm settlement before any fallible
+        // admission so cancellation cannot strand an active hidden child.
+        let mut child_settlement = execution.settlement(Arc::clone(&session));
+        if params.run_id.starts_with("board:") {
+            let registration = mcp_pool
+                .as_ref()
+                .ok_or_else(|| "Board child requires a local MCP pool".to_owned())
+                .and_then(|pool| pool.register_board_child(&session_id));
+            if let Err(detail) = registration {
+                let closed = close_session_scope(&session, &session_id).await;
+                child_settlement.settle(AgentStatus::Error).await;
+                return AgentRunResult::Dead {
+                    scope_close_incomplete: !closed,
+                    reason: Some("execution-blocked".into()),
+                    detail: Some(detail),
+                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                    token_count: observation.snapshot().reported_output_tokens(),
+                };
+            }
+        }
         // 在线 admission + 订阅收件：本会话的工具任务由自己的 TaskManager 拥有，
         // 必须在首次 MCP 工具调用前按自身地址登记 Inbox/TaskManager（与子会话
         // `subagent/factory/context.rs` 同一步）。未登记时
@@ -529,10 +549,6 @@ impl AgentExecutor for WorkflowAgentExecutor {
                 task_manager.clone(),
             );
         }
-        // child 已落库、运行实例已建立：从第一次 await（初始指令入队）起，所有退出
-        // 路径都必须结算工作意图，否则父会话进入时会把它当作待续跑候选。显式路径
-        // await `settle`，future 被 drop 时由 Drop 先停后台工作再兜底结算。
-        let mut child_settlement = execution.settlement(Arc::clone(&session));
         let v2_ctx = ctx_builder.build(
             Some(session),
             llm,

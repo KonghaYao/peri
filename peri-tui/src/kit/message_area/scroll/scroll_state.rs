@@ -76,7 +76,7 @@ pub(in super::super) struct GesturePending {
 /// `use_effect` 闭包提取的上下文结构体。
 /// 所有 `State<T>` 字段在 mod.rs 闭包外构造时用 `.clone()`（State 是 Arc，clone 是廉价引用拷贝）。
 pub(in super::super) struct AutoFollowCtx {
-    /// 跟随锚点高度：core + Kanban 块之前的 footer 前缀；无看板时等于 `total_visual_rows`。
+    /// 跟随锚点高度。
     /// 新输出增长比较、`last_scrolled_at` 与跟随态上限都使用它。
     pub follow_visual_rows: usize,
     /// 完整内容高度（含完整 footer 与 padding）：浏览态上限与 resize clamp 使用。

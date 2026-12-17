@@ -25,6 +25,7 @@ use parking_lot::Mutex;
 use peri_acp_types::builtin_mcp;
 use thiserror::Error;
 
+use peri_mcp_board::BoardInstanceInput;
 use peri_mcp_cron::CronScheduler;
 use peri_mcp_workflow::WorkflowInstanceInput;
 use peri_mcp_workspace::{WorkspaceInstanceInput, WorkspaceResourcesInput};
@@ -70,9 +71,11 @@ impl Debug for CronInstanceInput {
 pub struct BuiltinInstanceContext {
     /// host 单 cwd：`artifact` 实例的相对路径解析根。不支持多 cwd。
     pub cwd: String,
-    /// 宿主解析的 workspace root（kanban 看板根）；默认等于 cwd。
-    pub workspace_root: std::path::PathBuf,
-    /// 本会话绑定远端 / Vault 执行环境：kanban 不装配（`instance_input_ready=false`）。
+    /// The trusted host binding is the only source of project and caller identity.
+    pub board: Option<BoardInstanceInput>,
+    /// Restrictions follow the issuing pool, including across Workspace reconnection.
+    pub board_children: builtin_mcp::BoardChildren,
+    /// 本会话绑定远端 / Vault 执行环境：board 不装配（`instance_input_ready=false`）。
     pub workspace_remote: bool,
     /// `cron` 实例输入；`None` = 未提供（`cron` 实例不可装配，见 [`Self::instance_input_ready`]）。
     pub cron: Option<CronInstanceInput>,
@@ -118,7 +121,7 @@ impl Debug for BuiltinInstanceContext {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("BuiltinInstanceContext");
         debug.field("cwd", &self.cwd);
-        debug.field("workspace_root", &self.workspace_root);
+        debug.field("board_bound", &self.board.is_some());
         debug.field("workspace_remote", &self.workspace_remote);
         debug
             .field("skills_face_closed", &self.skills_face_closed)
@@ -132,7 +135,8 @@ impl BuiltinInstanceContext {
     pub fn new(cwd: impl Into<String>) -> Self {
         let cwd = cwd.into();
         Self {
-            workspace_root: std::path::PathBuf::from(&cwd),
+            board: None,
+            board_children: builtin_mcp::BoardChildren::default(),
             cwd,
             workspace_remote: false,
             cron: None,
@@ -144,14 +148,14 @@ impl BuiltinInstanceContext {
         }
     }
 
-    /// 覆盖 kanban 看板根（宿主解析的 workspace root，不是会话 cwd）。
+    /// Bind one view of a host-managed project. A cwd alone never grants access.
     #[must_use]
-    pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
-        self.workspace_root = root;
+    pub fn with_board(mut self, input: BoardInstanceInput) -> Self {
+        self.board = Some(input);
         self
     }
 
-    /// 标记本会话绑定远端 / Vault 执行环境；kanban 不可装配。
+    /// 标记本会话绑定远端 / Vault 执行环境；board 不可装配。
     #[must_use]
     pub fn with_workspace_remote(mut self, remote: bool) -> Self {
         self.workspace_remote = remote;
@@ -208,10 +212,9 @@ impl BuiltinInstanceContext {
     /// 该实例所需的上下文输入是否齐备——**唯一**判定，供 `runtime`（拒绝装配）与后续
     /// 实例装配共同使用，避免各自硬编码实例名。
     ///
-    /// 判定按注册表名（`peri_acp_types::builtin_mcp::find(instance)?.name`），不另立第二张
-    /// 实例名字表：`cron` 需要 [`Self::cron`]；`workflow` 需要 [`Self::workflow`]
-    /// （会话级编排状态与消费者都随会话存在，顶层装配没有）；`web` / `artifact`
-    /// 不需要额外输入（`artifact` 的解析根是 [`Self::cwd`]）。
+    /// 按注册表中的实例名判断。`cron` 需要 [`Self::cron`]，`workflow` 需要
+    /// [`Self::workflow`]，`board` 需要本地宿主提供的 [`Self::board`]。
+    /// `web` 和 `artifact` 不需要额外输入。
     ///
     /// `workspace` **不在本判定内**（AW3-11 明文）：它落 `Some(_) => true` 分支——
     /// [`Self::workspace`] 为 `None` 时 handler 照常装配（可见但退化），把「缺 session 级输入」
@@ -230,8 +233,8 @@ impl BuiltinInstanceContext {
         match builtin_mcp::find(instance).map(|registered| registered.name) {
             Some("cron") => self.cron.is_some(),
             Some("workflow") => self.workflow.is_some(),
-            // 远端 / Vault 没有宿主本地 board root；kanban 不装配。
-            Some("kanban") => !self.workspace_remote,
+            // 远端 / Vault 没有宿主本地 board root；board 不装配。
+            Some("board") => !self.workspace_remote && self.board.is_some(),
             Some(_) => true,
             None => false,
         }

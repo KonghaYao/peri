@@ -1,0 +1,810 @@
+//! Pure, cell-based layout. Truncation and click intervals use the same widths.
+use super::{Action, Page, STATES, Tab, View};
+use crate::i18n::tr;
+use peri_acp_types::board::{Message, Task};
+use peri_theme::semantic::SemanticTokens;
+use ratatui_kit::ratatui::{
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+pub(super) struct Targets {
+    pub generation: u64,
+    pub editor: bool,
+    clicks: Vec<(usize, Range<usize>, Action)>,
+    scroll: Vec<(Range<usize>, bool, usize)>,
+}
+
+impl Targets {
+    pub fn click(&self, x: usize, y: usize) -> Option<Action> {
+        self.clicks
+            .iter()
+            .rev()
+            .find(|(row, range, _)| *row == y && range.contains(&x))
+            .map(|(_, _, a)| a.clone())
+    }
+
+    pub fn scroll(&self, view: &mut View, y: usize, down: bool) {
+        let Some((_, detail, max)) = self.scroll.iter().find(|(range, _, _)| range.contains(&y))
+        else {
+            return;
+        };
+        let page = if *detail {
+            &mut view.thread
+        } else {
+            view.current_page_mut()
+        };
+        let bounded = page.offset.min(*max);
+        page.offset = if down {
+            bounded.saturating_add(2).min(*max)
+        } else {
+            bounded.saturating_sub(2)
+        };
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Frame {
+    pub lines: Vec<Line<'static>>,
+    pub targets: Targets,
+}
+
+struct Row {
+    full: usize,
+    line: Line<'static>,
+    actions: Vec<(Range<usize>, Action)>,
+}
+
+fn fit(text: &str, n: usize) -> String {
+    let clean = text.replace(char::is_control, " ");
+    if clean.width() <= n {
+        return clean;
+    }
+    if n == 0 {
+        return String::new();
+    }
+    let mut left = n - 1;
+    let mut out = String::new();
+    for g in clean.graphemes(true) {
+        let size = g.width();
+        if size > left {
+            break;
+        }
+        out.push_str(g);
+        left -= size;
+    }
+    out.push('…');
+    out
+}
+
+impl Row {
+    fn new(width: usize) -> Self {
+        Self {
+            full: width,
+            line: Line::default(),
+            actions: Vec::new(),
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.full.saturating_sub(self.line.width())
+    }
+
+    fn add(&mut self, text: &str, color: Color, n: usize, action: Option<Action>) {
+        let start = self.line.width();
+        let width = n.min(self.remaining());
+        let mut label = fit(text, width);
+        label.push_str(&" ".repeat(width.saturating_sub(label.width())));
+        self.line
+            .spans
+            .push(Span::styled(label, Style::default().fg(color)));
+        if let Some(action) = action {
+            self.actions.push((start..start + width, action))
+        }
+    }
+
+    fn text(&mut self, text: &str, color: Color) {
+        self.add(text, color, text.width(), None);
+    }
+
+    fn button(&mut self, text: &str, color: Color, action: Action) {
+        self.add(text, color, text.width(), Some(action));
+    }
+
+    fn right(&mut self, text: &str, color: Color, action: Action) {
+        self.add(
+            "",
+            color,
+            self.remaining().saturating_sub(text.width()),
+            None,
+        );
+        self.button(text, color, action);
+    }
+
+    fn all(&mut self, action: Action) {
+        self.actions.insert(0, (0..self.full, action));
+    }
+
+    fn push(self, frame: &mut Frame) {
+        let row = frame.lines.len();
+        frame
+            .targets
+            .clicks
+            .extend(self.actions.into_iter().map(|(x, a)| (row, x, a)));
+        frame.lines.push(self.line);
+    }
+}
+
+fn state_name(state: &str) -> String {
+    match state {
+        "waiting" | "claimed" | "ready" | "failed" | "completed" | "blocked" | "canceled"
+        | "all" | "idle" | "working" | "active" | "coordinator" | "employee" | "contractor" => {
+            tr(&format!("board-{state}"))
+        }
+        _ => state.to_owned(),
+    }
+}
+
+fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
+    let mut row = Row::new(w);
+    row.line = row.line.style(Style::default().bg(c.surface.raised));
+    let action = if view.expanded {
+        "board-collapse"
+    } else {
+        "board-expand"
+    };
+    let end = format!(" {} ", tr(action));
+    row.text(
+        if view.expanded {
+            " ▾ Board "
+        } else {
+            " ▸ Board "
+        },
+        c.accent,
+    );
+    let available = |row: &Row| row.remaining().saturating_sub(end.width());
+    if let Some(data) = &view.summary {
+        let counts = &data.counts;
+        if w >= 80 && !data.channel.is_empty() {
+            let channel = fit(&data.channel, 16);
+            row.text(&format!("/ {channel}  │ "), c.text.muted);
+        }
+        let total = if w >= 64 {
+            format!("{} {}", counts.total, tr("board-count"))
+        } else {
+            format!("{}/{}", counts.completed, counts.total)
+        };
+        row.add(
+            &total,
+            c.text.primary,
+            total.width().min(available(&row)),
+            None,
+        );
+        let cells = [
+            (counts.completed, "completed", c.text.muted),
+            (counts.claimed, "claimed", c.accent),
+            (counts.waiting, "waiting", c.text.secondary),
+            (counts.ready, "ready", c.text.secondary),
+            (counts.blocked, "blocked", c.status.warning),
+            (counts.failed, "failed", c.status.error),
+            (counts.canceled, "canceled", c.text.muted),
+        ];
+        let mut labels: Vec<_> = cells
+            .into_iter()
+            .filter(|(n, state, _)| *n > 0 && (*state != "completed" || w >= 64))
+            .collect();
+        let needed: usize = labels
+            .iter()
+            .map(|(n, key, _)| format!(" · {n} {}", state_name(key)).width())
+            .sum();
+        if needed > available(&row) {
+            labels.sort_by_key(|(_, key, _)| match *key {
+                "failed" => 0,
+                "blocked" => 1,
+                "claimed" => 2,
+                _ => 3,
+            });
+        }
+        for (n, key, color) in labels {
+            let entry = format!(" · {n} {}", state_name(key));
+            if entry.width() <= available(&row) {
+                row.text(&entry, color);
+            }
+        }
+    }
+    if let Some(error) = view.error {
+        let label = format!(" {}", tr(error));
+        if available(&row) > 1 {
+            row.add(&label, c.status.error, available(&row), None)
+        }
+    } else if view.summary.is_none() || view.loading {
+        let label = format!(" {}", tr("board-loading"));
+        if label.width() <= available(&row) {
+            row.text(&label, c.text.muted)
+        }
+    }
+    row.right(&end, c.accent, Action::Toggle);
+    row.all(Action::Toggle);
+    row
+}
+
+fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
+    let mut row = Row::new(w);
+    let tab_defs = [
+        (Tab::Tasks, "board-tasks"),
+        (Tab::Discussion, "board-discussion"),
+        (Tab::Members, "board-members"),
+        (Tab::Inbox, "board-inbox"),
+    ];
+    for (tab, key) in tab_defs {
+        let mut label = format!(" {} ", tr(key));
+        if tab == Tab::Inbox
+            && let Some(n) = view.inbox.unread
+            && n > 0
+            && w >= 64
+        {
+            label.push_str(&n.to_string())
+        }
+        let color = if view.tab == tab {
+            c.accent
+        } else {
+            c.text.secondary
+        };
+        row.button(&label, color, Action::Tab(tab));
+        if tab == view.tab
+            && let Some(span) = row.line.spans.last_mut()
+        {
+            span.style = span
+                .style
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        }
+        if w >= 80 {
+            row.text("  ", c.text.muted)
+        }
+    }
+    if view.tab == Tab::Tasks {
+        let sort = tr(if view.by_id {
+            "board-sort-id"
+        } else {
+            "board-sort-state"
+        });
+        let filter = if view.filter == 0 {
+            tr("board-filter")
+        } else {
+            state_name(STATES[view.filter])
+        };
+        let (sort, filter) = if row.remaining() < sort.width() + filter.width() + 5 {
+            (
+                "↕ ".to_owned(),
+                if view.filter == 0 {
+                    "▽ ".to_owned()
+                } else {
+                    "▼ ".to_owned()
+                },
+            )
+        } else {
+            (format!("{sort} ▾  "), format!("{filter} "))
+        };
+        row.add(
+            "",
+            c.text.muted,
+            row.remaining()
+                .saturating_sub(sort.width() + filter.width()),
+            None,
+        );
+        row.button(&sort, c.text.secondary, Action::Sort);
+        row.button(&filter, c.accent, Action::Filter);
+    }
+    row
+}
+
+fn task_row(task: Option<&Task>, selected: bool, w: usize, c: SemanticTokens) -> Row {
+    let mut row = Row::new(w);
+    if selected {
+        row.line = row.line.style(
+            Style::default()
+                .bg(c.surface.selection)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+    let status = if w < 50 { 3 } else { 11 };
+    let id = if w < 50 { 6 } else { 8 };
+    let actor = if w >= 90 {
+        18
+    } else if w >= 62 {
+        12
+    } else {
+        0
+    };
+    let deps = if w >= 85 {
+        16
+    } else if w >= 72 {
+        9
+    } else {
+        0
+    };
+    let replies = if w >= 100 { 8 } else { 0 };
+    let elapsed = if w >= 100 { 9 } else { 0 };
+    let title = w.saturating_sub(status + id + actor + deps + replies + elapsed);
+    if let Some(t) = task {
+        row.all(Action::Select(t.id.clone()));
+        let (icon, fg) = match t.state.as_str() {
+            "failed" => ("×", c.status.error),
+            "claimed" => ("◐", c.accent),
+            "blocked" => ("!", c.status.warning),
+            "completed" => ("✓", c.text.muted),
+            "canceled" => ("–", c.text.dim),
+            "ready" => ("●", c.status.success),
+            _ => ("○", c.text.secondary),
+        };
+        let label = if status == 3 {
+            format!(" {icon}")
+        } else {
+            format!(" {icon} {}", state_name(&t.state))
+        };
+        row.add(&label, fg, status, None);
+        row.add(&format!("#{}", t.id), fg, id, None);
+        let color = if matches!(t.state.as_str(), "completed" | "canceled") {
+            c.text.muted
+        } else {
+            c.text.primary
+        };
+        row.add(&t.text, color, title, None);
+        if actor > 0 {
+            let name = t
+                .actor
+                .as_deref()
+                .filter(|actor| !actor.is_empty())
+                .unwrap_or("—");
+            row.add(&format!(" {name}"), c.accents.user, actor, None);
+        }
+        let after_deps = row.line.width() + deps;
+        for dep in &t.needs {
+            let display = format!(" #{dep}");
+            if row.line.width() + display.width() > after_deps {
+                break;
+            }
+            row.button(&display, c.syntax.path, Action::Jump(dep.clone()));
+        }
+        row.add("", fg, after_deps.saturating_sub(row.line.width()), None);
+        if replies > 0 {
+            row.add(&format!(" {}", t.replies), c.text.secondary, replies, None);
+        }
+        if elapsed > 0 {
+            let duration = match t.elapsed_ms.map(|ms| ms / 1000) {
+                None => " —".into(),
+                Some(s) if s < 60 => format!(" {s}s"),
+                Some(s) if s < 3600 => format!(" {}m{:02}s", s / 60, s % 60),
+                Some(s) => format!(" {}h{:02}m", s / 3600, (s / 60) % 60),
+            };
+            row.add(&duration, c.text.muted, elapsed, None);
+        }
+    } else {
+        for (label, n) in [
+            ("state", status),
+            ("id", id),
+            ("title", title),
+            ("actor", actor),
+            ("needs", deps),
+            ("replies", replies),
+            ("elapsed", elapsed),
+        ] {
+            if n > 0 {
+                row.add(&tr(&format!("board-{label}")), c.text.muted, n, None)
+            }
+        }
+    }
+    row
+}
+
+pub(super) fn local_time(stamp: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|stamp| {
+            stamp
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string()
+        })
+}
+
+fn message_rows(message: &Message, w: usize, c: SemanticTokens, inbox: bool) -> Vec<Row> {
+    let mut row = Row::new(w);
+    if let Some(id) = message.task_id.as_ref().filter(|_| inbox) {
+        row.text(&format!(" #{id} "), c.syntax.path);
+        row.all(Action::Jump(id.clone()));
+    }
+    if let Some(time) = message
+        .created_at
+        .as_deref()
+        .filter(|_| w >= 72)
+        .and_then(local_time)
+    {
+        row.text(&format!(" {time} "), c.text.muted);
+    }
+    row.add(
+        &message.actor,
+        c.accents.user,
+        if w >= 64 { 17 } else { 9 },
+        None,
+    );
+    let mut rows = Vec::new();
+    if inbox {
+        row.add(&message.text, c.text.primary, row.remaining(), None);
+    } else {
+        append_body(&mut rows, &mut row, &message.text, w, c);
+    }
+    rows.push(row);
+    rows
+}
+
+fn append_body(rows: &mut Vec<Row>, row: &mut Row, text: &str, w: usize, c: SemanticTokens) {
+    // Limit materialization to the page. Wrap at grapheme boundaries and use a
+    // single span per line rather than one per character.
+    let mut chunk = String::new();
+    let mut left = row.remaining();
+    for g in text.graphemes(true) {
+        let newline = g.contains('\n');
+        if newline || g.width() > left {
+            row.text(&chunk, c.text.primary);
+            rows.push(std::mem::replace(row, Row::new(w)));
+            row.text("  ", c.text.muted);
+            chunk.clear();
+            left = row.remaining();
+        }
+        if !newline {
+            chunk.push_str(g);
+            left = left.saturating_sub(g.width());
+        }
+    }
+    row.text(&chunk, c.text.primary);
+}
+
+fn window(frame: &mut Frame, rows: Vec<Row>, count: usize, offset: usize, detail: bool) {
+    let start = frame.lines.len();
+    let max = rows.len().saturating_sub(count);
+    for row in rows.into_iter().skip(offset.min(max)).take(count) {
+        row.push(frame)
+    }
+    if frame.lines.len() > start {
+        frame
+            .targets
+            .scroll
+            .push((start..frame.lines.len(), detail, max));
+    }
+}
+
+fn paging(row: &mut Row, page: &Page, c: SemanticTokens) {
+    if !page.previous.is_empty() {
+        row.button(" ‹ ", c.syntax.path, Action::Next(false));
+    }
+    if !page.next.is_empty() {
+        row.button(" › ", c.syntax.path, Action::Next(true));
+    }
+}
+
+fn actions(view: &View, w: usize, c: SemanticTokens) -> Row {
+    let mut row = Row::new(w);
+    if view.saving {
+        row.text(&tr("board-saving"), c.accent);
+        return row;
+    }
+    if view.editing
+        && let Some(draft) = &view.reply
+    {
+        let send = format!(" {} ", tr("board-send"));
+        let cancel = format!(" {} ", tr("board-cancel"));
+        let field = w.saturating_sub(send.width() + cancel.width());
+        let label = format!(" #{} › ", draft.task);
+        row.add(&label, c.accent, label.width().min(field), None);
+        let room = field.saturating_sub(row.line.width());
+        let mut tail = draft.text.as_str();
+        let mut width = tail.width();
+        while width >= room && !tail.is_empty() {
+            if let Some(g) = tail.graphemes(true).next() {
+                width = width.saturating_sub(g.width());
+                tail = &tail[g.len()..];
+            }
+        }
+        if draft.text.is_empty() {
+            row.add(
+                &format!("▏{}", tr("board-reply-hint")),
+                c.text.secondary,
+                room,
+                None,
+            );
+        } else {
+            row.add(&format!("{tail}▏"), c.text.primary, room, None);
+        }
+        row.button(&send, c.accent, Action::Send);
+        row.button(&cancel, c.text.secondary, Action::Dismiss);
+        return row;
+    }
+    if let Some(error) = view.write_error.or(view.error) {
+        let retry = format!(" {} ", tr("board-refresh"));
+        row.add(
+            &tr(error),
+            c.status.error,
+            w.saturating_sub(retry.width()),
+            None,
+        );
+        row.right(&retry, c.accent, Action::Refresh);
+        return row;
+    }
+    let detail = view.tab == Tab::Discussion;
+    paging(&mut row, view.current_page(), c);
+    if matches!(view.tab, Tab::Tasks | Tab::Discussion)
+        && let Some(id) = &view.selected
+    {
+        let label = format!(" {} ", tr("board-reply"));
+        row.button(&label, c.syntax.path, Action::Reply(id.clone()));
+        if !detail {
+            row.button(
+                &format!(" {} ", tr("board-open")),
+                c.syntax.path,
+                Action::Tab(Tab::Discussion),
+            );
+        }
+        let active = view.discussion.tasks.first().filter(|t| t.id == *id);
+        let op = active.and_then(|t| match t.state.as_str() {
+            "failed" => Some(("board-reopen", "board/reopen")),
+            "blocked" => Some(("board-unblock", "board/unblock")),
+            _ => None,
+        });
+        if let Some((label, method)) = op {
+            if view.more {
+                row.right(
+                    &format!(" {} ", tr(label)),
+                    c.accent,
+                    Action::Write(method, id.clone()),
+                );
+            } else {
+                let label = if row.remaining() >= 18 {
+                    format!(" … {} ", tr("board-more"))
+                } else {
+                    " … ".into()
+                };
+                row.right(&label, c.text.secondary, Action::More);
+            }
+        }
+    } else {
+        row.right(
+            &format!(" {} ", tr("board-refresh")),
+            c.syntax.path,
+            Action::Refresh,
+        );
+    }
+    row
+}
+
+fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mut Frame) {
+    let Some(id) = &view.selected else { return };
+    if available == 0 {
+        return;
+    }
+    let mut row = Row::new(w);
+    row.text(&format!(" ▾ #{id} "), c.accent);
+    let label = if view.log {
+        "board-history"
+    } else {
+        "board-discussion"
+    };
+    row.text(&tr(label), c.text.primary);
+    let button = if view.log {
+        "board-discussion"
+    } else {
+        "board-log"
+    };
+    let log = format!(" {} › ", tr(button));
+    let deps: Vec<_> = view
+        .tasks
+        .tasks
+        .iter()
+        .filter(|t| t.needs.contains(id))
+        .collect();
+    if !deps.is_empty() && row.remaining() > log.width() + 20 {
+        row.text(&format!("   {} ", tr("board-affects")), c.text.muted);
+        for dep in deps {
+            let label = format!(" #{}", dep.id);
+            if row.remaining() < label.width() + log.width() {
+                break;
+            }
+            row.button(&label, c.syntax.path, Action::Jump(dep.id.clone()));
+        }
+    }
+    row.right(&log, c.syntax.path, Action::Log);
+    row.push(frame);
+    let mut rows = Vec::new();
+    if let Some(task) = view.discussion.tasks.first().filter(|task| task.id == *id) {
+        if view.log || view.tab == Tab::Discussion {
+            if view.log {
+                let mut row = Row::new(w);
+                if let Some(time) = task.created_at.as_deref().and_then(local_time) {
+                    row.text(&format!(" {time} "), c.text.muted);
+                }
+                row.text(&format!(" {} ", state_name(&task.state)), c.text.primary);
+                if let Some(actor) = &task.actor {
+                    row.text(actor, c.accents.user);
+                }
+                rows.push(row);
+            }
+            let mut row = Row::new(w);
+            row.text("  ", c.text.secondary);
+            append_body(&mut rows, &mut row, &task.text, w, c);
+            rows.push(row);
+            for text in [task.reason.as_deref(), task.result.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|t| !t.is_empty())
+            {
+                let mut line = Row::new(w);
+                line.text("  ", c.text.secondary);
+                append_body(&mut rows, &mut line, text, w, c);
+                rows.push(line);
+            }
+            if !task.needs.is_empty() {
+                let mut row = Row::new(w);
+                row.text(&format!("  {} ", tr("board-needs")), c.text.muted);
+                for need in &task.needs {
+                    row.button(
+                        &format!(" #{need}"),
+                        c.syntax.path,
+                        Action::Jump(need.clone()),
+                    );
+                }
+                rows.push(row);
+            }
+        }
+        for msg in &view.discussion.messages {
+            rows.extend(message_rows(msg, w, c, false));
+        }
+    }
+    if rows.is_empty() {
+        let mut row = Row::new(w);
+        row.text(
+            &tr(if view.loading {
+                "board-loading"
+            } else {
+                "board-empty"
+            }),
+            c.text.muted,
+        );
+        rows.push(row);
+    }
+    window(
+        frame,
+        rows,
+        available.saturating_sub(1),
+        view.thread.offset,
+        true,
+    );
+}
+
+pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> Frame {
+    let mut frame = Frame::default();
+    frame.targets.generation = view.generation;
+    if height == 0 || w == 0 {
+        return frame;
+    }
+    header(view, w, c).push(&mut frame);
+    if height < 2 {
+        return frame;
+    }
+    if !view.expanded {
+        if let Some(task) = view.issue() {
+            let mut row = Row::new(w);
+            row.text(&format!(" └ #{} ", task.id), c.status.error);
+            let text = format!(
+                "{}  ·  {}",
+                task.text,
+                task.reason.as_deref().unwrap_or_default()
+            );
+            let label = format!(" {} › ", tr("board-view-thread"));
+            row.add(
+                &text,
+                c.text.primary,
+                row.remaining().saturating_sub(label.width()),
+                None,
+            );
+            row.right(&label, c.syntax.path, Action::Jump(task.id.clone()));
+            row.all(Action::Jump(task.id.clone()));
+            row.push(&mut frame);
+        }
+        return frame;
+    }
+    if height >= 3 {
+        tabs(view, w, c).push(&mut frame);
+    }
+    let content_start = frame.lines.len();
+    let available = height - content_start;
+    let footer = usize::from(available >= 2 || view.editing);
+    let count = available.saturating_sub(footer);
+    match view.tab {
+        Tab::Tasks => {
+            let columns = usize::from(count >= 4 && w >= 50 && !view.tasks.tasks.is_empty());
+            if columns > 0 {
+                task_row(None, false, w, c).push(&mut frame)
+            }
+            let left = count - columns;
+            let details = if left >= 5 && view.selected.is_some() {
+                (left / 3).clamp(2, 6)
+            } else {
+                0
+            };
+            let list = left.saturating_sub(details);
+            let mut rows = Vec::new();
+            for task in &view.tasks.tasks {
+                rows.push(task_row(
+                    Some(task),
+                    view.selected.as_ref() == Some(&task.id),
+                    w,
+                    c,
+                ));
+            }
+            let visible = list.min(rows.len());
+            window(&mut frame, rows, list, view.page.offset, false);
+            if details > 0 {
+                detail(view, w, left - visible, c, &mut frame)
+            }
+        }
+        Tab::Discussion => detail(view, w, count, c, &mut frame),
+        Tab::Members => {
+            let mut rows = Vec::new();
+            for member in &view.members.members {
+                let mut row = Row::new(w);
+                row.add(&format!(" {}", member.actor), c.accents.user, w / 3, None);
+                row.add(&state_name(&member.employment), c.text.primary, w / 3, None);
+                row.text(&state_name(&member.state), c.text.muted);
+                if let Some(id) = &member.task_id {
+                    row.text(&format!(" #{id}"), c.syntax.path);
+                    row.all(Action::Jump(id.clone()));
+                }
+                rows.push(row)
+            }
+            window(&mut frame, rows, count, view.current_page().offset, false)
+        }
+        Tab::Inbox => {
+            let rows = view
+                .inbox
+                .messages
+                .iter()
+                .flat_map(|m| message_rows(m, w, c, true))
+                .collect();
+            window(&mut frame, rows, count, view.current_page().offset, false)
+        }
+    }
+    if count > 0 && frame.lines.len() == content_start {
+        let mut row = Row::new(w);
+        let empty = if view.loading {
+            "board-loading"
+        } else if view.tab == Tab::Discussion && view.selected.is_none() {
+            "board-select"
+        } else {
+            "board-empty"
+        };
+        row.text(&tr(view.error.unwrap_or(empty)), c.text.muted);
+        row.all(Action::Refresh);
+        row.push(&mut frame);
+    }
+    if footer > 0 {
+        if height >= 3
+            && view.editing
+            && let Some(error) = view.write_error
+        {
+            if frame.lines.len() >= height - 1 {
+                frame.lines.truncate(height - 2);
+                frame.targets.clicks.retain(|(y, _, _)| *y < height - 2);
+            }
+            let mut row = Row::new(w);
+            row.text(&tr(error), c.status.error);
+            row.push(&mut frame)
+        }
+        frame.targets.editor = view.editing;
+        actions(view, w, c).push(&mut frame);
+    }
+    frame
+}

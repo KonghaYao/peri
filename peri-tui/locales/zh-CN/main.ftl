@@ -840,17 +840,6 @@ genui-partial-state-unsupported = gen-ui：块仍在流式生成，状态操作�
 msg-tip-prefix =   ⎿  提示: 
 msg-todo-available =  (可开始)
 
-# ---- Coordinator footer（看板摘要占用原 todo 行）----
-footer-kanban-loading = 正在加载工作区看板…
-footer-kanban-empty = 当前工作区看板没有任务
-footer-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建任务
-footer-kanban-skipped = 跳过 { $count }/{ $total } 项
-footer-kanban-stale = 回执缺失或冲突
-footer-kanban-disabled = 当前会话未启用 Kanban
-footer-kanban-error = 看板不可用：{ $message }
-footer-kanban-task = { $title }
-footer-kanban-counts = { $tasks } 个任务 · { $running } 个进行中
-footer-kanban-click-hint = 点击行展开/收起
 
 # ---- @image 行（image-p0-p1-spec §4 T4）----
 # 用户气泡 `@image <path>` 行的 meta 行文案；$name 为文件名（hover 时为绝对路径），
@@ -1478,7 +1467,7 @@ panel-theme-daily-off = 关
 panel-theme-download-label = 从 GitHub 下载
 panel-theme-footer-hint =   Ctrl+T::daily({ $status })  Ctrl+D::{ $download }
 
-# ---- Workflow Panel kanban ----
+# ---- Workflow Panel ----
 workflow-loading-runs = 正在加载工作流运行信息
 workflow-no-runs = 当前会话无工作流运行
 workflow-footer-shortcuts = Tab::切换运行 · Shift+Tab::上一个 · ←/→::切换面板 · ↑/↓::导航 · Enter::终止运行 · Esc::关闭
@@ -1687,22 +1676,59 @@ mermaid-unsupported = 图未内联绘制：{ $reason }。源码可在图详情�
 mermaid-open-diagram = 查看图
 mermaid-detail-copied = 已复制图源码。
 
-# ---- Kanban 面板 ----
-
-panel-title-kanban = 看板
-panel-desc-kanban = 工作区任务看板
-panel-kanban-loading = 正在加载工作区看板…
-panel-kanban-empty = 当前工作区看板没有任务
-panel-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建任务
-panel-kanban-disabled = 当前会话未启用 Kanban
-panel-kanban-disabled-hint = 启用 coordinator-v1 后新建会话
-panel-kanban-error = 看板不可用：{ $message }
-panel-kanban-error-path =   位置 { $path }
-panel-kanban-task-header = { $title }  [{ $status } · { $priority } · { $updated }]
-panel-kanban-task-meta = id { $id } · 执行者 { $assignee } · 依赖 { $depends } · 尝试 { $attempts }
-panel-kanban-task-blocked = 阻塞于 { $blocked }
-panel-kanban-task-stale = 分派引用已失效
-panel-kanban-item = { $mark } { $text }
-panel-kanban-decode-error = 看板快照格式错误：{ $message }
-panel-kanban-no-client = ACP 客户端不可用
-panel-kanban-no-session = 当前没有活跃会话
+## Board
+board-tasks = 任务
+board-discussion = 讨论
+board-members = 成员
+board-inbox = 收件箱
+board-count = 项任务
+board-loading = 加载中…
+board-sort-id = 按编号排序
+board-sort-state = 按状态排序
+board-filter = 筛选
+board-all = 全部
+board-claimed = 进行中
+board-ready = 可领取
+board-waiting = 等待
+board-failed = 失败
+board-blocked = 阻塞
+board-completed = 已完成
+board-canceled = 已取消
+board-active = 活跃
+board-idle = 空闲
+board-working = 执行中
+board-coordinator = 主代理
+board-employee = 员工
+board-contractor = 外包
+board-expand = 展开
+board-collapse = 收起
+board-reopen = 重新打开
+board-unblock = 解除阻塞
+board-reply-hint = @成员名 定向提问，点击发送
+board-reply = 回复
+board-send = 发送
+board-cancel = 取消
+board-open = 完整讨论
+board-log = 查看日志
+board-more = 更多操作
+board-affects = 影响下游
+board-saving = 正在提交…
+board-long = 回复内容过长
+board-empty = 暂无内容
+board-select = 请选择任务
+board-offline = 暂时无法连接
+board-denied = 无权执行此操作
+board-disabled = 当前会话未启用
+board-invalid = 请求参数无效
+board-missing = 任务已不存在
+board-refresh = 刷新
+board-state = 状态
+board-id = 编号
+board-title = 任务
+board-actor = 执行者
+board-needs = 前置任务
+board-replies = 回复
+board-elapsed = 耗时
+board-stale = 列表已过期
+board-history = 活动日志
+board-view-thread = 查看讨论

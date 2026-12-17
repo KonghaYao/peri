@@ -382,10 +382,10 @@ fn legacy_switches_freeze_to_their_owner_and_conflicts_only_narrow() {
     }
 }
 
-/// `coordinator-v1` 冻结策略：开启时 Todo 下线、Kanban/Coordinator 上链；关闭时反之。
+/// `coordinator-v1` 冻结策略：开启时 Todo 下线、Board/Coordinator 上链；关闭时反之。
 /// 同一份冻结值还必须能被会话发布点投影到 `CoordinatorMode.beta_enabled` 与激活态。
 #[tokio::test]
-async fn kanban_beta_flag_freezes_middleware_switches() {
+async fn board_beta_flag_freezes_middleware_switches() {
     use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, COORDINATOR_V1};
 
     let tmp = tempfile::TempDir::new().unwrap();
@@ -443,16 +443,18 @@ async fn kanban_beta_flag_freezes_middleware_switches() {
 
     let off = build(false);
     let disabled = &off.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("board"), "{disabled:?}");
     assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("SubAgentMiddleware"), "{disabled:?}");
     assert!(!crate::session::coordinator_beta_enabled(&off));
 
     let on = build(true);
     let disabled = &on.meta_harness().disabled_middlewares;
-    assert!(!disabled.contains("kanban"), "{disabled:?}");
+    assert!(!disabled.contains("board"), "{disabled:?}");
     assert!(!disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("SubAgentMiddleware"), "{disabled:?}");
     assert!(crate::session::coordinator_beta_enabled(&on));
 
     // MetaHarness 显式关闭优先：flag 开启也不得把 Coordinator 拉回链上，
@@ -472,34 +474,40 @@ async fn kanban_beta_flag_freezes_middleware_switches() {
     );
     let disabled = &explicitly_closed.meta_harness().disabled_middlewares;
     assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(!disabled.contains("kanban"), "{disabled:?}");
-    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("board"), "{disabled:?}");
+    assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
     let beta = crate::session::coordinator_beta_enabled(&explicitly_closed);
     assert!(!beta, "显式关闭的槽位必须让模式不激活");
 
-    // flag 开启但 kanban 被显式关闭：保留 Todo，关闭 Coordinator。
-    let mut kanban_closed_config = (*config).clone();
-    kanban_closed_config.config.meta_harness = Some(mh_cfg(&[("kanban", false)]));
-    let kanban_closed_config = Arc::new(kanban_closed_config);
-    let kanban_closed = mgr.build_frozen_data_with_deployment_closure(
-        &kanban_closed_config,
-        &cwd,
-        None,
-        &flags(true),
-        HashMap::new(),
-        &[],
-        &Default::default(),
-        &Default::default(),
-    );
-    let disabled = &kanban_closed.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("kanban"), "{disabled:?}");
-    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
-    assert!(
-        !crate::session::kanban_capability_enabled(&kanban_closed),
-        "显式关闭的 kanban 不得可用"
-    );
-    assert!(!crate::session::coordinator_beta_enabled(&kanban_closed));
+    // Closing transport, discovery, workspace or Board gives the same effective policy.
+    for gate in [
+        "board",
+        "workspace",
+        peri_acp_types::meta_harness::ChainSlot::Mcp.name(),
+        peri_acp_types::meta_harness::ChainSlot::ToolSearch.name(),
+    ] {
+        let mut closed_config = (*config).clone();
+        closed_config.config.meta_harness = Some(mh_cfg(&[(gate, false)]));
+        let closed = mgr.build_frozen_data_with_deployment_closure(
+            &Arc::new(closed_config),
+            &cwd,
+            None,
+            &flags(true),
+            HashMap::new(),
+            &[],
+            &Default::default(),
+            &Default::default(),
+        );
+        let disabled = &closed.meta_harness().disabled_middlewares;
+        assert!(disabled.contains("board"), "{gate}: {disabled:?}");
+        assert!(
+            disabled.contains("CoordinatorMiddleware"),
+            "{gate}: {disabled:?}"
+        );
+        assert!(!disabled.contains("TodoMiddleware"), "{gate}: {disabled:?}");
+        assert!(!crate::session::board_capability_enabled(&closed));
+        assert!(!crate::session::coordinator_beta_enabled(&closed));
+    }
 
     // 会话发布点：beta 值同时写入可用性与激活态；没有用户命令开关。
     let mode_for = |session_id: &str, enabled: bool| {

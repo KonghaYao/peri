@@ -8,12 +8,20 @@ use super::{
 #[derive(Debug)]
 pub struct GrepTool {
     pub cwd: String,
+    confined: bool,
 }
 
 impl GrepTool {
     #[must_use]
     pub fn new(cwd: impl Into<String>) -> Self {
-        Self { cwd: cwd.into() }
+        Self::with_policy(cwd, false)
+    }
+
+    pub(crate) fn with_policy(cwd: impl Into<String>, confined: bool) -> Self {
+        Self {
+            cwd: cwd.into(),
+            confined,
+        }
     }
 }
 
@@ -587,10 +595,25 @@ impl BaseTool for GrepTool {
                 .map(|n| n as usize),
         };
 
-        let parsed = match grep_input.to_parsed_args() {
+        let mut parsed = match grep_input.to_parsed_args() {
             Ok(p) => p,
             Err(e) => return Err(ToolFailure::new("Invalid output_mode. Use content, files_with_matches, count, or files_without_matches.", format!("Error: {e}")).into()),
         };
+        if self.confined {
+            // The walker skips symlink entries, but the user-supplied search
+            // root itself can be a link or a direct path to a single file.
+            let root = super::super::resolve_path_with_policy(
+                &self.cwd,
+                parsed.path.as_deref().unwrap_or("."),
+                true,
+            )?;
+            parsed.path = Some(root.into_os_string().into_string().map_err(|_| {
+                ToolFailure::new(
+                    "Choose a UTF-8 path inside the workspace.",
+                    "Invalid search root",
+                )
+            })?);
+        }
 
         // glob 语法在遍历前校验一次：非法过滤器报错，不退化成「搜索全部文件」，
         // 也不在 walker 热循环里重复编译（`*.{ts,tsx}` 在这里展开成多个 pattern）。

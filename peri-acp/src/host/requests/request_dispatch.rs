@@ -1,7 +1,7 @@
 //! Implementation of the APIs re-exported by the parent module.
 
 use super::{
-    config_options, cron, json, kanban, mcp_control, mcp_oauth, plugin, rewind, session_lifecycle,
+    board, config_options, cron, json, mcp_control, mcp_oauth, plugin, rewind, session_lifecycle,
     storage_v2, user_input, workflow, AcpError, AcpServerConfig, Arc, BgRegistryEvent,
     ConnectionFacts, HashMap, Ordering, SessionState, TransportEventSink, Value,
 };
@@ -172,7 +172,10 @@ pub(crate) async fn handle_request_for_connection(
                 .is_some_and(|env| env.mcp_control_enabled),
         ),
         "cron/list" | "cron/toggle" | "cron/remove" => cron::handle(method, params, sessions).await,
-        "kanban/snapshot" => kanban::handle_snapshot(params, cfg, sessions).await,
+        "board/summary" | "board/tasks" | "board/thread" | "board/members" | "board/inbox"
+        | "board/reply" | "board/reopen" | "board/unblock" => {
+            board::handle(method, params, cfg, sessions).await
+        }
         "mcp/oauth_start" => mcp_oauth::handle_oauth_start(params, cfg, &connection),
         "mcp/oauth_callback" => mcp_oauth::handle_oauth_callback(params, cfg, &connection),
         "mcp/oauth_cancel" => mcp_oauth::handle_oauth_cancel(params, cfg, &connection),

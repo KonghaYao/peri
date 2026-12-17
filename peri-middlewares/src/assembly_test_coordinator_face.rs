@@ -100,12 +100,9 @@ fn face_assembly_tools() -> Vec<Arc<dyn BaseTool>> {
     vec![
         Arc::new(StubFaceTool::direct("ToolSearch")),
         Arc::new(StubFaceTool::direct("ToolInvoke")),
-        Arc::new(StubFaceTool::direct("Kanban")),
+        Arc::new(StubFaceTool::direct("Agent")),
         Arc::new(StubFaceTool::direct("Read")),
-        Arc::new(StubFaceTool::builtin(
-            "mcp__peri__monitor_start",
-            "monitor_start",
-        )),
+        Arc::new(StubFaceTool::builtin("mcp__peri__BoardPlan", "BoardPlan")),
         Arc::new(StubFaceTool::builtin("mcp__peri__cron_list", "cron_list")),
         Arc::new(StubFaceTool::deferred("goal")),
     ]
@@ -137,6 +134,9 @@ async fn coordinator_active_assembly_injects_tool_search_face() {
     let mut ctx = base_context();
     ctx.meta_harness_disabled
         .remove(ChainSlot::Coordinator.name());
+    for slot in [ChainSlot::Todo, ChainSlot::SubAgent] {
+        ctx.meta_harness_disabled.insert(slot.name().to_owned());
+    }
     let mode = Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(true));
     mode.set_active(true);
     ctx.coordinator_mode = mode;
@@ -144,6 +144,12 @@ async fn coordinator_active_assembly_injects_tool_search_face() {
 
     let out = factory::build_middleware_chain(&ProductionChainAssembler, &ctx)
         .expect("assembly with coordinator active");
+    assert!(out.subagent_mw.is_none());
+    assert!(!out
+        .chain
+        .collect_prompt_sections()
+        .iter()
+        .any(|s| s.id == "11_subagent"));
     out.chain
         .run_before_reason_catalog(&mut AgentState::new(ctx.cwd.clone()))
         .await
@@ -167,7 +173,7 @@ async fn coordinator_active_assembly_injects_tool_search_face() {
     };
 
     assert_eq!(
-        search_count(&search, "select:mcp__peri__monitor_start").await,
+        search_count(&search, "select:mcp__peri__BoardPlan").await,
         1
     );
     assert_eq!(search_count(&search, "select:goal").await, 1);
@@ -228,7 +234,7 @@ async fn coordinator_inactive_assembly_leaves_tool_search_face_open() {
         1
     );
     assert_eq!(
-        search_count(&search, "select:mcp__peri__monitor_start").await,
+        search_count(&search, "select:mcp__peri__BoardPlan").await,
         1
     );
     assert!(
@@ -245,10 +251,10 @@ async fn coordinator_inactive_assembly_leaves_tool_search_face_open() {
 }
 
 #[test]
-fn coordinator_and_board_do_not_change_agent_contract() {
+fn standalone_agent_schema_has_no_board_control_fields() {
     for closed in [
         None,
-        Some("kanban"),
+        Some("board"),
         Some("workspace"),
         Some(ChainSlot::Mcp.name()),
         Some(ChainSlot::Coordinator.name()),
@@ -258,8 +264,6 @@ fn coordinator_and_board_do_not_change_agent_contract() {
         if let Some(key) = closed {
             ctx.meta_harness_disabled.insert(key.to_owned());
         }
-        let mode = Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(true));
-        ctx.coordinator_mode = mode.clone();
         let out = factory::build_middleware_chain(&ProductionChainAssembler, &ctx).unwrap();
         let agent = out
             .chain
@@ -268,11 +272,9 @@ fn coordinator_and_board_do_not_change_agent_contract() {
             .find(|tool| tool.name() == "Agent")
             .unwrap();
         let schema = agent.parameters();
-        mode.set_active(true);
-        assert_eq!(agent.parameters(), schema, "closed={closed:?}");
         let properties = schema["properties"].as_object().unwrap();
         for key in [
-            "kanban",
+            "board",
             "brief_file",
             "goal_id",
             "task_id",

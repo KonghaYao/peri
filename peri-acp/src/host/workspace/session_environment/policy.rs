@@ -1,4 +1,4 @@
-//! 会话装配期的 kanban 能力关闭策略与 workspace 远端判定。
+//! 会话装配期的 board 能力关闭策略与 workspace 远端判定。
 //!
 //! 这些 helper 只消费装配期的已定格事实（frozen / 配置视图 / 会话 MCP 声明），
 //! 不读磁盘、不启动资源；主装配文件只保留装配流程。
@@ -13,25 +13,27 @@ use crate::host::AcpServerConfig;
 /// 在派生关闭集处应用与冻结期相同的 beta / remote / bare 策略。
 ///
 /// 返回 `workspace_remote`（供 `HostAssemblyInput` 的防御位复用）。
-pub(super) fn apply_kanban_policy(
+pub(super) fn apply_board_policy(
     disabled_middlewares: &mut HashSet<String>,
     host: &AcpServerConfig,
+    configuration: &crate::provider::ConfigSource,
     session_mcp_servers: &HashMap<String, McpServerConfig>,
     bare: bool,
     beta_flags: &BetaFlags,
 ) -> bool {
-    let workspace_remote = workspace_is_remote(host, session_mcp_servers);
+    let workspace_remote = workspace_is_remote(host, session_mcp_servers)
+        || configured_remote_workspace(configuration);
     if bare || workspace_remote {
-        disabled_middlewares.insert(crate::session::KANBAN_CAPABILITY.to_string());
+        disabled_middlewares.insert(crate::session::BOARD_CAPABILITY.to_string());
     }
-    crate::session::apply_kanban_flag_policy_to_disabled(disabled_middlewares, beta_flags);
+    crate::session::apply_board_flag_policy_to_disabled(disabled_middlewares, beta_flags);
     workspace_remote
 }
 
 /// 会话是否绑定到远端 / Vault 执行环境。
 ///
 /// 与 [`frozen_runtime_env`] 共用同一判定：这类环境没有宿主本地 workspace root，
-/// kanban 必须在冻结期关闭，不能把宿主路径当看板根。
+/// board 必须在冻结期关闭，不能把宿主路径当看板根。
 pub(crate) fn workspace_is_remote(
     host: &AcpServerConfig,
     session_mcp_servers: &HashMap<String, McpServerConfig>,
@@ -39,12 +41,10 @@ pub(crate) fn workspace_is_remote(
     if host.vault_workspace.is_some() {
         return true;
     }
-    if matches!(
-        session_mcp_servers
-            .get("workspace")
-            .and_then(|config| config.source.as_ref()),
-        Some(ConfigSource::WorkspaceRemote)
-    ) {
+    if session_mcp_servers
+        .get("workspace")
+        .is_some_and(remote_workspace)
+    {
         return true;
     }
     if host
@@ -56,14 +56,20 @@ pub(crate) fn workspace_is_remote(
     }
     // 配置来源的 `workspace.url` 在池初始化之前也可见：显式远端 workspace 的
     // 看板不在宿主机上。
-    host.config_source.snapshot().is_some_and(|snapshot| {
+    configured_remote_workspace(&host.config_source)
+}
+
+fn remote_workspace(config: &McpServerConfig) -> bool {
+    config.url.is_some() || matches!(config.source, Some(ConfigSource::WorkspaceRemote))
+}
+
+pub(crate) fn configured_remote_workspace(source: &crate::provider::ConfigSource) -> bool {
+    source.snapshot().is_some_and(|snapshot| {
         snapshot
             .mcp()
             .mcp_servers
             .get("workspace")
-            .is_some_and(|config| {
-                config.url.is_some() || matches!(config.source, Some(ConfigSource::WorkspaceRemote))
-            })
+            .is_some_and(remote_workspace)
     })
 }
 
@@ -90,4 +96,23 @@ pub(crate) fn frozen_runtime_env(
         return None;
     }
     Some(crate::prompt::PromptRuntimeEnv::detect(cwd))
+}
+
+/// Never infer ownership from a process CWD or a remote mount.
+pub(super) fn board_input(
+    root: Option<&std::path::Path>,
+    session_id: &str,
+    local_workspace_enabled: bool,
+    closed: &std::collections::BTreeSet<String>,
+) -> Result<Option<peri_mcp_board::BoardInstanceInput>, super::AcpError> {
+    if !local_workspace_enabled || closed.contains(crate::session::BOARD_CAPABILITY) {
+        return Ok(None);
+    }
+    let root = root
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| super::AcpError::new(-32010, "Board requires a verified project root"))?;
+    Ok(Some(peri_mcp_board::BoardInstanceInput::new(
+        root.to_path_buf(),
+        session_id.to_owned(),
+    )))
 }

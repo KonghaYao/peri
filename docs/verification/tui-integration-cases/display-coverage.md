@@ -31,10 +31,9 @@
 | `Workflow` | P1-12、P1-14 |
 | `AskUser` | P0-65、P1-12 |
 | `Status`、`Memory`、`Goal` | P1-12、P1-15 |
-| `Kanban` | P1-12、P1-27 |
 | `HistoryDetail`、`MermaidDiagram` | P1-12；Mermaid 另见流式预览回归 |
 
-`PanelKind` 当前共 21 个变体。P1-12 是逐项打开与关闭的目录巡检；其他用例核对身份、状态和失败，不能由目录巡检替代。ChatGPT 登录/状态/注销是 Login 面板内的认证子视图，不是 `PopupKind::OAuth`，对应 P0-87、P0-88。
+`PanelKind` 当前共 20 个变体。P1-12 是逐项打开与关闭的目录巡检；其他用例核对身份、状态和失败，不能由目录巡检替代。ChatGPT 登录/状态/注销是 Login 面板内的认证子视图，不是 `PopupKind::OAuth`，对应 P0-87、P0-88。
 
 ## PopupKind
 
@@ -70,6 +69,7 @@
 | --- | --- |
 | `AppShell`、`SessionColumn`、`Welcome`、`SetupWizard` | P0-01、P0-31、P1-08 |
 | `MessageArea`、`InputArea`、`StatusBar`、`BgTaskArea` | P0-45～P0-57、P1-20～P1-22、P1-26 |
+| `SessionColumn` 内嵌 Board | P1-27 |
 | `SteerQueue`、`SlashCompletion`、`MentionPopup` | P0-56、P1-10、P2-01 |
 | `ImageOverlay`、`PanelOverlay`、`PopupOverlay` | P0-30、P1-19、P0-62～P0-65 |
 

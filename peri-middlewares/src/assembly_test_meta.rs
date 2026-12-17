@@ -130,7 +130,7 @@ fn builtin_capability_closure_matrix_covers_all_faces() {
             .into_iter()
             .map(|tool| (tool.name().to_string(), tool.is_direct()))
             .collect();
-        // 依赖传递闭包：关闭 workspace 时 kanban 同步关闭。
+        // 依赖传递闭包：关闭 workspace 时 board 同步关闭。
         let closed_names =
             peri_acp_types::builtin_mcp::closed_capability_names(policy_keys.iter().copied());
         let effective_closed_tools: Vec<&str> = all_declarations

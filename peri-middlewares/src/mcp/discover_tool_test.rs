@@ -913,3 +913,61 @@ async fn empty_pool_and_registry_search_and_list_do_not_panic() {
 }
 
 include!("discover_tool_test/result_ordering_and_limits.rs");
+
+#[tokio::test]
+async fn diagnostic_discovery_respects_board_inheritance_and_host_only_commands() {
+    let pool = Arc::new(McpClientPool::new_empty());
+    let mut handle = make_handle(
+        "peri",
+        vec![
+            make_tool("BoardPlan", "Plan work"),
+            make_tool("BoardClaim", "Worker lease"),
+            make_tool("Bash", "Run a command"),
+        ],
+        vec![
+            Resource::new("board://changes", "changes"),
+            Resource::new("workspace://git/ref", "branch"),
+        ],
+    );
+    Arc::make_mut(&mut handle).source = Some(ConfigSource::Builtin {
+        instance: "peri".into(),
+    });
+    insert_handle(&pool, handle);
+    let discover = DiscoverMCPTool::new(Arc::clone(&pool), None).with_session_id("parent");
+    for session in ["parent", "child"] {
+        for (method, params) in [
+            ("list", json!({"server":"peri"})),
+            ("search", json!({"query":"Board"})),
+        ] {
+            let output = discover
+                .invoke(
+                    json!({"method":method,"params":params}),
+                    ToolContext::new(&[], ".").with_session_identity(session, "turn"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                output.contains("BoardPlan"),
+                session == "parent",
+                "{output}"
+            );
+            assert_eq!(
+                output.contains("board://changes"),
+                session == "parent",
+                "{output}"
+            );
+            assert!(!output.contains("BoardClaim"), "{output}");
+            if method == "list" {
+                assert!(
+                    output.contains("Bash") && output.contains("workspace://git/ref"),
+                    "{output}"
+                );
+            }
+        }
+    }
+    let child =
+        crate::mcp::resource_tool::McpResourceTool::new(pool, Arc::new(McpSkillRegistry::new()))
+            .with_denied_resource_prefixes(["board://"]);
+    assert!(!child.description().contains("board://"));
+    assert!(child.description().contains("workspace://git/ref"));
+}

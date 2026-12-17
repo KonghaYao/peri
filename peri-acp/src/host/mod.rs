@@ -136,6 +136,7 @@ pub mod session_workflow_chain;
 mod unify_wire_baseline_tests;
 mod user_input;
 pub use session_workflow_chain as workflow_agent;
+pub(crate) mod board_consumer;
 /// 宿主侧 workflow 任务消费者（P3 就绪与订阅接线，design `workflow-mcp` §5.5）。
 pub(crate) mod workflow_consumer;
 #[cfg(test)]

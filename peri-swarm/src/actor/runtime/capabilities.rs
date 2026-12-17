@@ -23,7 +23,7 @@ impl DeploymentCapabilityProfile {
             cron: local,
             plugins: local,
             settings_hooks: local,
-            // Kanban follows coordinator-v1. Skills follow the session assembly plan.
+            // Board follows coordinator-v1. Skills follow the session assembly plan.
             closed_builtin: &[],
         }
     }

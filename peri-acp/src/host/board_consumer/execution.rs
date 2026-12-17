@@ -1,0 +1,319 @@
+//! Each claim authorizes one Agent execution. Retries submit the same outcome;
+//! they never call the model again to reconstruct a lost acknowledgement.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use peri_acp_types::workflow::{AgentExecutor, AgentRunParams, AgentRunResult};
+use peri_agent::session::async_router::AsyncRouter;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use super::protocol::{Assignment, Client, Delivery};
+
+#[derive(Clone)]
+pub(super) struct Execution {
+    pub client: Client,
+    pub executor: Arc<dyn AgentExecutor>,
+    pub router: AsyncRouter,
+    pub shutdown: CancellationToken,
+}
+
+pub(super) fn read_only(kind: &str) -> bool {
+    matches!(kind, "review" | "verification" | "research")
+}
+
+// Deliberately exclude arbitrary shell, folder mutation, and deferred invokers.
+// Only the host may submit outcomes, using the grant for this exact task.
+fn tools(kind: &str) -> Vec<String> {
+    let mut allowed = vec!["Read", "Glob", "Grep"];
+    if !read_only(kind) {
+        allowed.extend(["Edit", "Write"]);
+    }
+    allowed.into_iter().map(String::from).collect()
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Verdict {
+    Completed,
+    Blocked,
+    Failed,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Target {
+    #[serde(rename = "self")]
+    Employee,
+    Contractor,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FollowUp {
+    text: String,
+    target: Target,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    status: Verdict,
+    result: String,
+    follow_ups: Option<Vec<FollowUp>>,
+}
+
+fn blocked(reason: &str) -> Report {
+    Report {
+        status: Verdict::Blocked,
+        result: reason.to_owned(),
+        follow_ups: None,
+    }
+}
+
+fn classify(result: AgentRunResult, grant: &Assignment) -> Report {
+    let review = matches!(grant.kind.as_str(), "review" | "verification");
+    let output = match result {
+        AgentRunResult::Ok { output, .. } => output,
+        AgentRunResult::Skipped => return blocked("Agent skipped execution. Check prerequisites."),
+        AgentRunResult::Dead {
+            scope_close_incomplete: true,
+            ..
+        } => return blocked("Execution cleanup incomplete. Check side effects before retrying."),
+        AgentRunResult::Dead {
+            reason: Some(reason),
+            ..
+        } if matches!(reason.as_str(), "execution-blocked" | "interrupted") => {
+            return blocked("Agent interrupted or unavailable. Check prerequisites and side effects before retrying.");
+        }
+        AgentRunResult::Dead { reason, .. } => {
+            return Report {
+                status: Verdict::Failed,
+                result: reason.unwrap_or_else(|| "Agent execution failed".into()),
+                follow_ups: None,
+            };
+        }
+    };
+    let report = match output {
+        Value::String(text) => serde_json::from_str::<Report>(&text),
+        value => serde_json::from_value::<Report>(value),
+    };
+    let Ok(mut report) = report else {
+        return blocked("Agent ended without a structured result. Inspect the assignment.");
+    };
+    report.result = report.result.trim().to_owned();
+    if report.result.is_empty()
+        || report.result.contains('\0')
+        || report.result.encode_utf16().count() > 1000
+    {
+        return blocked("Agent returned invalid or oversized evidence. Inspect the assignment.");
+    }
+    if let Some(follow_ups) = &mut report.follow_ups {
+        if !grant.can_delegate
+            || grant.employment != "employee"
+            || review
+            || !matches!(report.status, Verdict::Completed)
+            || follow_ups.len() > 4
+        {
+            return blocked("This assignment did not authorize the requested follow-ups.");
+        }
+        for item in follow_ups {
+            item.text = item.text.trim().to_owned();
+            if item.text.is_empty() || item.text.contains('\0') || item.text.chars().count() > 500 {
+                return blocked("Follow-up text must contain 1–500 characters.");
+            }
+        }
+    }
+    if review && matches!(report.status, Verdict::Completed) {
+        let Some(evidence) = report.result.strip_prefix("PASS ") else {
+            report.status = Verdict::Blocked;
+            return report;
+        };
+        if evidence.trim().is_empty() {
+            return blocked("Independent review returned no evidence.");
+        }
+    }
+    report
+}
+
+fn assignment_params(grant: &Assignment, run_id: &str) -> AgentRunParams {
+    let review = matches!(grant.kind.as_str(), "review" | "verification");
+    let mandate = if review {
+        "Review independently without edits. Only if every check passes, prefix result with PASS followed by a space and concrete evidence. Otherwise return blocked with the defects."
+    } else {
+        "Give concrete evidence (artifacts, checks, limitations). Missing inputs or permissions mean blocked. Do not report another task as your own."
+    };
+    let prompt = format!(
+        "Board assignment #{} · {} · {} · {}. Work only on this assignment.\n{}\n\n{}\nEnd with exactly one JSON object, no Markdown: {{\"status\":\"completed\",\"result\":\"evidence\"}}. Allowed status: completed, blocked, failed. Keep result within 1000 UTF-16 units.",
+        grant.task_id, grant.actor, grant.employment, grant.kind, grant.prompt, mandate
+    );
+    AgentRunParams {
+        run_id: run_id.to_owned(),
+        agent_id: grant.epoch,
+        prompt,
+        model: grant.model.clone(),
+        agent_type: grant.agent.clone(),
+        allowed_tools: Some(tools(&grant.kind)),
+        label: Some(format!("Board #{} · {}", grant.task_id, grant.actor)),
+        isolation: None,
+        phase: None,
+        schema: None,
+        max_tokens: None,
+    }
+}
+
+impl Execution {
+    pub async fn run(
+        &self,
+        grant: Assignment,
+        claim_id: String,
+        stop: CancellationToken,
+    ) -> Result<(), String> {
+        let run_id = format!("board:{claim_id}");
+        let mut receipt = json!({
+            "taskId": grant.task_id, "epoch": grant.epoch, "claimId": claim_id,
+        });
+        if stop.is_cancelled() {
+            if self.shutdown.is_cancelled() {
+                self.client.call("BoardRelease", receipt).await?;
+            }
+            return Ok(());
+        }
+        let params = assignment_params(&grant, &run_id);
+        let report = self.execute_held(&grant, &receipt, params, &stop).await;
+        self.executor.forget_run(&run_id);
+        let Some(report) = report else {
+            // A lost lease fences this attempt, even if execution was about to succeed.
+            return Ok(());
+        };
+        receipt["status"] = json!(report.status);
+        receipt["result"] = json!(report.result);
+        if let Some(follow_ups) = report.follow_ups.filter(|v| !v.is_empty()) {
+            receipt["followUps"] = json!(follow_ups);
+        }
+        receipt["runId"] = json!(run_id);
+        self.submit("BoardResult", receipt, &stop).await
+    }
+
+    async fn execute_held(
+        &self,
+        grant: &Assignment,
+        receipt: &Value,
+        params: AgentRunParams,
+        stop: &CancellationToken,
+    ) -> Option<Report> {
+        let period = Duration::from_secs(grant.lease_seconds / 3);
+        let execution = self.executor.execute(params);
+        tokio::pin!(execution);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    // Only shutdown settles a still-held assignment. An epoch
+                    // missing from the latest snapshot was already fenced.
+                    return self.shutdown.is_cancelled().then(||
+                        blocked("Execution interrupted. Check partial changes before resuming.")
+                    );
+                }
+                outcome = &mut execution => return Some(classify(outcome, grant)),
+                _ = tokio::time::sleep(period) => {}
+            }
+            // Failing closed also handles an expired or revoked grant. Do not
+            // wait for the old agent to finish before revoking its authority.
+            match self.client.call("BoardRenew", receipt.clone()).await {
+                Ok(reply) if reply["active"] != false => {}
+                Ok(_) => return None,
+                Err(err) if err.contains("claim_lost") => return None,
+                Err(err) => {
+                    warn!(error = %err, task_id = %grant.task_id, "Board lease renewal unconfirmed");
+                    return Some(blocked(
+                        "Lease renewal unconfirmed. Check partial changes before retrying.",
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn submit(
+        &self,
+        tool: &str,
+        receipt: Value,
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
+        let mut backoff = Duration::from_millis(200);
+        for attempt in 1..=6 {
+            match self.client.call(tool, receipt.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(err) if err.contains("claim_lost") || attempt == 6 => return Err(err),
+                Err(err) => {
+                    warn!(tool, attempt, error = %err, "Board receipt not acknowledged");
+                    tokio::select! {
+                        _ = stop.cancelled() => return Err(err),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(3));
+                }
+            }
+        }
+        Err(format!("{tool} retry limit exceeded"))
+    }
+
+    pub async fn deliver(&self, item: Delivery, stop: CancellationToken) -> Result<(), String> {
+        let mut ack = json!({"id": item.id});
+        if let Some(actor) = item.employee() {
+            // Answering a historical question requires no new task lease and
+            // cannot reopen work or mutate the project.
+            let run_id = format!("board:reply:{}", uuid::Uuid::new_v4());
+            let params = AgentRunParams {
+                run_id: run_id.clone(),
+                agent_id: 1,
+                prompt: format!(
+                    "You are {actor}. Answer this project question read-only. Cite evidence and limitations. Do not execute new work. Return plain text within 1000 UTF-16 units.\n{}",
+                    item.text
+                ),
+                schema: None,
+                model: None,
+                max_tokens: None,
+                agent_type: None,
+                isolation: None,
+                allowed_tools: Some(tools("research")),
+                label: Some(format!("Board reply · {actor}")),
+                phase: None,
+            };
+            let reply = tokio::select! {
+                biased;
+                _ = stop.cancelled() => None,
+                result = self.executor.execute(params) => Some(result)
+            };
+            self.executor.forget_run(&run_id);
+            match reply {
+                Some(AgentRunResult::Ok {
+                    output: Value::String(text),
+                    ..
+                }) if !text.trim().is_empty()
+                    && !text.contains('\0')
+                    && text.encode_utf16().count() <= 1000 =>
+                {
+                    ack["reply"] = json!(text);
+                }
+                None => return Ok(()),
+                _ => {
+                    let task = item.task_id.as_deref().unwrap_or("unknown");
+                    let reason = format!(
+                        "{actor} could not answer the question on #{task}. Inspect the thread."
+                    );
+                    self.router.route_board_delivery(&item.id, &reason).await?;
+                    ack["error"] = json!(reason);
+                }
+            }
+        } else {
+            self.router
+                .route_board_delivery(&item.id, &item.text)
+                .await?;
+        }
+        self.submit("BoardDeliveryAck", ack, &stop).await
+    }
+}

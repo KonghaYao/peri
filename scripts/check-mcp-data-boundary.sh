@@ -18,13 +18,7 @@ checks = {
     'peri-acp/src/host/workspace.rs': [r'set_bg_registry\(self\.task_manager\(\)\)'],
     'peri-acp/src/host/workspace/session_environment.rs': [r'set_bg_registry\(self\.task_manager\(\)\)'],
     'peri-acp/src/host/workspace_workflow.rs': [r'set_bg_registry\(self\.task_manager\(\)\)'],
-    'peri-acp/src/host/requests/kanban.rs': [
-        r'KanbanStore',
-        r'\bload_board\b',
-        r'\bload_task\b',
-        r'\bstd\s*::\s*fs\b',
-    ],
-    'peri-tui/src/kit/kanban_snapshot.rs': [r'\bstd\s*::\s*fs\b', r'\.peri/kanban'],
+    'peri-acp/src/host/requests/board.rs': [r'\bstd\s*::\s*fs\b', r'\brs_board\b', r'\bLocalBoard\b'],
 }
 failures = []
 for name, patterns in checks.items():
@@ -36,7 +30,16 @@ for base in ['peri-acp/src', 'peri-agent/src']:
     for path in (root / base).rglob('*.rs'):
         if 'test' not in path.name and re.search(r'\bWorkflowNotifications\b', path.read_text()):
             failures.append(f'{path.relative_to(root)}: removed broadcast data path returned')
-for missing in ['peri-middlewares/src/kanban']:
+# The embedded SDK and private lease proofs belong exclusively to the Board package.
+for base in ['peri-acp/src', 'peri-agent/src', 'peri-tui/src', 'peri-middlewares/src']:
+    for path in (root / base).rglob('*.rs'):
+        if 'test' in path.name:
+            continue
+        source = path.read_text()
+        if re.search(r'\b(?:rs_board|LocalBoard|ClaimProof|KanbanStore)\b|kanban://snapshot', source):
+            failures.append(f'{path.relative_to(root)}: direct board data access')
+for missing in ['peri-middlewares/src/kanban', 'mcp-packages/kanban', 'peri-acp/src/host/requests/kanban.rs',
+                'peri-tui/src/kit/kanban_snapshot.rs', 'peri-tui/src/kit/panels/kanban.rs']:
     if (root / missing).exists():
         failures.append(f'{missing}: removed kanban middleware path returned')
 # TUI ships only normal `[dependencies]`; dev/build deps are test/build-time and
@@ -50,17 +53,22 @@ def normal_dependencies(data):
     return dependencies
 
 
-toml_path = root / 'peri-tui/Cargo.toml'
-try:
-    toml_data = tomllib.loads(toml_path.read_text())
-except tomllib.TOMLDecodeError as error:
-    failures.append(f'peri-tui/Cargo.toml: invalid TOML: {error}')
-else:
-    prohibited = {'peri-mcp-cron', 'peri-mcp-workflow', 'peri-mcp-kanban'}
-    for dependency in sorted(prohibited & set(normal_dependencies(toml_data))):
-        failures.append(
-            f'peri-tui/Cargo.toml: forbidden normal dependency: {dependency}'
-        )
+paths = [*root.glob('peri-*/Cargo.toml'), *root.glob('mcp-packages/*/Cargo.toml')]
+for path in paths:
+    if path.parent == root / 'mcp-packages' / 'board':
+        continue
+    try:
+        manifest = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as error:
+        failures.append(f'{path.relative_to(root)}: invalid TOML: {error}')
+        continue
+    prohibited = {'rs-board', 'peri-mcp-kanban'}
+    if path.parent.name == 'peri-tui':
+        prohibited.update({'peri-mcp-cron', 'peri-mcp-workflow', 'peri-mcp-board'})
+    for name, spec in normal_dependencies(manifest).items():
+        package = spec.get('package', name) if isinstance(spec, dict) else name
+        if package in prohibited:
+            failures.append(f'{path.relative_to(root)}: forbidden normal dependency: {package}')
 
 if failures:
     raise SystemExit('\n'.join(failures))

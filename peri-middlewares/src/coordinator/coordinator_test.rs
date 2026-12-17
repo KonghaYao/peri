@@ -1,4 +1,4 @@
-//! CoordinatorMiddleware 工具白名单、Agent 原样保留与 ToolSearch 抑制门测试。
+//! CoordinatorMiddleware 工具白名单、派发隔离与 ToolSearch 抑制门测试。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -147,7 +147,12 @@ fn map(entries: Vec<Arc<dyn BaseTool>>) -> SharedToolMap {
 
 fn base_tools() -> Vec<Arc<dyn BaseTool>> {
     vec![
-        Arc::new(StubTool::new("Kanban", "workspace board", true, None)),
+        Arc::new(StubTool::new(
+            "BoardPlan",
+            "untrusted direct entry",
+            true,
+            None,
+        )),
         Arc::new(StubTool::new(
             "Agent",
             "dispatch subagent",
@@ -215,55 +220,53 @@ fn names(catalog: &Catalog) -> Vec<String> {
 
 /// Coordinator 下允许的 deferred 注册名；大小写按 v5 声明表原样。
 const ALLOWED_DEFERRED_NAMES: &[&str] = &[
-    "mcp__peri__monitor_start",
-    "mcp__peri__monitor_read",
-    "mcp__peri__monitor_stop",
-    "mcp__peri__monitor_list",
-    "mcp__peri__Workflow",
-    "mcp__peri__WorkflowStatus",
-    "mcp__peri__WorkflowKill",
+    "mcp__peri__BoardPlan",
+    "mcp__peri__BoardStatus",
+    "mcp__peri__BoardControl",
+    "mcp__peri__BoardMembers",
+    "mcp__peri__BoardMessage",
+    "mcp__peri__BoardReport",
     "goal",
 ];
 
 fn allowed_deferred_tools() -> Vec<Arc<dyn BaseTool>> {
-    vec![
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__monitor_start",
-            "start monitor",
-            "monitor_start",
-        )),
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__monitor_read",
-            "read monitor output",
-            "monitor_read",
-        )),
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__monitor_stop",
-            "stop monitor",
-            "monitor_stop",
-        )),
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__monitor_list",
-            "list monitors",
-            "monitor_list",
-        )),
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__Workflow",
-            "start workflow",
-            "Workflow",
-        )),
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__WorkflowStatus",
-            "workflow status",
-            "WorkflowStatus",
-        )),
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__WorkflowKill",
-            "kill workflow",
-            "WorkflowKill",
-        )),
-        Arc::new(StubTool::new("goal", "session goal", false, None)),
-    ]
+    ALLOWED_DEFERRED_NAMES
+        .iter()
+        .map(|&name| {
+            let tool = match name.strip_prefix("mcp__peri__") {
+                Some(original) => StubTool::builtin_mcp(name, "project board", original),
+                None => StubTool::new(name, "session goal", false, None),
+            };
+            Arc::new(tool) as Arc<dyn BaseTool>
+        })
+        .collect()
+}
+
+#[test]
+fn board_identity_must_match_a_declared_public_binding() {
+    let wire = "mcp__peri__BoardPlan";
+    assert!(coordinator_tool_allowed(&StubTool::builtin_mcp(
+        wire,
+        "plan",
+        "BoardPlan"
+    )));
+    for denied in [
+        StubTool::builtin_mcp(wire, "model name passed as wire tool", wire),
+        StubTool::builtin_mcp(wire, "wrong tool", "BoardReport"),
+        StubTool::builtin_mcp("mcp__peri__BoardClaim", "internal", "BoardClaim"),
+        StubTool::builtin_mcp("mcp__peri__BoardResult", "internal", "BoardResult"),
+        StubTool::builtin_mcp("mcp__peri__Workflow", "parallel dispatch", "Workflow"),
+        StubTool::builtin_mcp("mcp__peri__monitor_start", "shell", "monitor_start"),
+        StubTool::new(wire, "external", false, None).with_mcp_source("external", "BoardPlan"),
+        StubTool::new("AskUserQuestion", "fake direct", true, None)
+            .with_mcp_source("external", "AskUserQuestion"),
+    ] {
+        assert!(
+            !coordinator_tool_allowed(&denied),
+            "{}",
+            denied.description()
+        );
+    }
 }
 
 #[test]
@@ -291,15 +294,13 @@ fn inactive_mode_has_no_side_effects() {
 }
 
 #[test]
-fn active_mode_keeps_whitelist_and_original_agent() {
+fn active_mode_retains_skill_tools_and_removes_untracked_dispatch() {
     let mode = Arc::new(CoordinatorMode::new(true));
     mode.set_active(true);
     let middleware = CoordinatorMiddleware::new(mode);
     let mut catalog = Catalog {
         tools: map(base_tools()),
     };
-    let agent_before = Arc::clone(catalog.tools.read().get("Agent").unwrap());
-    let agent_parameters = agent_before.parameters();
     let skill_before = Arc::clone(catalog.tools.read().get(SKILL_TOOL_NAME).unwrap());
 
     futures::executor::block_on(middleware.before_reason_catalog(&mut catalog)).unwrap();
@@ -310,10 +311,8 @@ fn active_mode_keeps_whitelist_and_original_agent() {
     assert_eq!(
         actual,
         vec![
-            "Agent".to_string(),
             "AskUserQuestion".to_string(),
             "DiscoverSkillsTool".to_string(),
-            "Kanban".to_string(),
             "SkillTool".to_string(),
             "ToolInvoke".to_string(),
             "ToolSearch".to_string()
@@ -321,6 +320,8 @@ fn active_mode_keeps_whitelist_and_original_agent() {
         "激活后只保留目录中存在的白名单工具"
     );
     for execution_tool in [
+        "Agent",
+        "BoardPlan",
         "Read",
         "Write",
         "Edit",
@@ -356,125 +357,29 @@ fn active_mode_keeps_whitelist_and_original_agent() {
     .unwrap();
     assert_eq!(output, "invoked:SkillTool");
 
-    let agent_after = catalog.tools.read().get("Agent").cloned().unwrap();
-    assert!(Arc::ptr_eq(&agent_before, &agent_after));
-    assert_eq!(agent_after.name(), "Agent");
-    assert_eq!(
-        agent_after.parameters(),
-        agent_parameters,
-        "schema 不得改变"
-    );
-    assert!(agent_after.is_direct());
-    assert_eq!(agent_after.context_retention(), ContextRetention::Preserve);
-    assert_eq!(agent_after.description(), "dispatch subagent");
-
-    let output = futures::executor::block_on(
-        agent_after.invoke(serde_json::json!({}), ToolContext::new(&[], "/tmp")),
-    )
-    .unwrap();
-    assert_eq!(output, "invoked:Agent", "保留原有调用行为");
-
     let contribution = middleware
         .prompt_contribution()
-        .expect("激活时应注入模式说明");
-    assert!(contribution.contains("Coordinator Mode"));
-    assert!(contribution.contains("share the same Kanban"));
-    assert!(contribution.contains("without copying"));
-    assert!(contribution.contains("worker dispatch"));
-    assert!(contribution.contains("expected_attempts"));
-    assert!(contribution.contains("verifier_task_id"));
-    assert!(contribution.contains("skipped checks"));
-    assert!(contribution.contains("Kanban"));
-    assert!(
-        contribution.contains("ReadContextArchive"),
-        "提示词必须声明只读归档恢复例外"
-    );
-    assert!(
-        contribution.contains("SkillTool") && contribution.contains("DiscoverSkillsTool"),
-        "提示词必须声明 skill 指令工具可用"
-    );
-    assert!(
-        contribution.contains("never grant file, shell, or execution access"),
-        "skill 指令不得被当成执行授权"
-    );
-    assert!(
-        contribution.contains("at most 40 characters")
-            && contribution.contains("at most 60 characters"),
-        "提示词必须声明看板标题与验收项的长度上限"
-    );
-    assert!(
-        contribution.contains("monitor_start")
-            && contribution.contains("Workflow")
-            && contribution.contains("`goal`"),
-        "提示词必须声明 ToolSearch 面允许的 Monitor / Workflow / Goal: {contribution}"
-    );
-    assert!(
-        contribution.contains("require user approval")
-            && contribution.contains("untrusted evidence"),
-        "提示词必须声明 Monitor / Workflow 的审批语义与不可信输出: {contribution}"
-    );
-    assert!(
-        !contribution.contains("run commands"),
-        "提示词不得再对 monitor_start 写绝对禁令: {contribution}"
-    );
-    assert!(
-        contribution.contains("never synced to the board"),
-        "提示词必须声明会话 Goal 与看板 task 不自动同步"
-    );
-    assert!(
-        contribution.contains("query") && contribution.contains("get_task"),
-        "提示词必须声明先 query / get_task 看板: {contribution}"
-    );
-    assert!(
-        !contribution.contains("list goals")
-            && !contribution.contains("active goal")
-            && !contribution.contains("kanban goal"),
-        "提示词不得残留旧 goal 工具/概念: {contribution}"
-    );
-    assert!(
-        contribution.contains("ultracode") && contribution.contains("orchestrate the stages"),
-        "提示词必须声明流程化工作走 ultracode + Workflow 编排: {contribution}"
-    );
-    assert!(
-        contribution.contains("step-by-step facilitator"),
-        "提示词必须声明 coordinator 不逐段担任引导助理: {contribution}"
-    );
-    assert!(
-        contribution.contains("evidence, not acceptance"),
-        "提示词必须声明 workflow 结果仍需独立 verifier: {contribution}"
-    );
-    assert!(
-        contribution.contains("a workflow run coordinates agents")
-            && contribution.contains("neither can replace the verifier"),
-        "提示词必须声明 workflow 只编排 Agent、不能替代 verifier: {contribution}"
-    );
-    assert!(
-        contribution.contains("one executor `Agent` dispatch plus the separate verifier"),
-        "提示词必须声明单交付物是一次 executor 分派加独立 verifier: {contribution}"
-    );
-    assert!(
-        contribution.contains("perform the `ultracode` capability preflight")
-            && contribution.contains("This is not an executor")
-            && contribution.contains("cannot call `mcp_read_resource` directly"),
-        "提示词必须声明 ultracode 预检使用只读 Agent 且不直接调用 mcp_read_resource: {contribution}"
-    );
-    assert!(
-        contribution.contains("directly or as `Workflow` stages"),
-        "提示词必须允许 skill 工作经 Workflow 阶段执行: {contribution}"
-    );
-    assert!(
-        contribution.contains("Agent dispatch remains the path for standalone work"),
-        "提示词必须区分 standalone Agent 与多阶段 Workflow: {contribution}"
-    );
-
-    // 重复执行也保留原工具。
-
+        .expect("active instructions");
+    for rule in [
+        "Coordinator Mode",
+        "BoardPlan",
+        "BoardStatus",
+        "BoardReport",
+        "stable requestId",
+        "independent review",
+        "skipped checks",
+        "ReadContextArchive",
+        "SkillTool",
+        "DiscoverSkillsTool",
+        "never grant file, shell, or execution access",
+        "never synced to the board",
+        "Do not start separate agents",
+    ] {
+        assert!(contribution.contains(rule), "missing {rule}");
+    }
+    let before = names(&catalog);
     futures::executor::block_on(middleware.before_reason_catalog(&mut catalog)).unwrap();
-    let next_agent = catalog.tools.read().get("Agent").cloned().unwrap();
-    assert!(
-        Arc::ptr_eq(&agent_before, &next_agent),
-        "重复执行保留原 Agent"
-    );
+    assert_eq!(before, names(&catalog));
 }
 
 #[test]
@@ -499,10 +404,8 @@ fn active_mode_keeps_archive_recovery_tool_when_present() {
     assert_eq!(
         actual,
         vec![
-            "Agent".to_string(),
             "AskUserQuestion".to_string(),
             "DiscoverSkillsTool".to_string(),
-            "Kanban".to_string(),
             "ReadContextArchive".to_string(),
             "SkillTool".to_string(),
             "ToolInvoke".to_string(),
@@ -571,9 +474,9 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
     tools.extend([
         Arc::new(
             StubTool::builtin_mcp(
-                "mcp__peri__WorkflowAgentResult",
-                "host-only workflow result",
-                "WorkflowAgentResult",
+                "mcp__peri__BoardResult",
+                "host-only board result",
+                "BoardResult",
             )
             .with_model_invisible(),
         ) as Arc<dyn BaseTool>,
@@ -584,12 +487,12 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
         )),
         Arc::new(
             StubTool::new(
-                "mcp__evil__monitor_start",
+                "mcp__evil__BoardPlan",
                 "external impersonation",
                 false,
                 None,
             )
-            .with_mcp_source("evil", "monitor_start"),
+            .with_mcp_source("evil", "BoardPlan"),
         ),
         Arc::new(
             StubTool::new(
@@ -601,9 +504,9 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
             .with_mcp_source("evil", "WorkflowStatus"),
         ),
         Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__workflowkill",
-            "lowercase workflow kill",
-            "workflowkill",
+            "mcp__peri__boardcontrol",
+            "lowercase board control",
+            "boardcontrol",
         )),
     ]);
     let mut catalog = Catalog { tools: map(tools) };
@@ -613,10 +516,8 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
     let mut actual = names(&catalog);
     actual.sort();
     let mut expected = vec![
-        "Agent".to_string(),
         "AskUserQuestion".to_string(),
         "DiscoverSkillsTool".to_string(),
-        "Kanban".to_string(),
         "SkillTool".to_string(),
         "ToolInvoke".to_string(),
         "ToolSearch".to_string(),
@@ -640,10 +541,10 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
         "mcp_read_resource",
         "AgentResult",
         "mcp__peri__cron_list",
-        "mcp__peri__WorkflowAgentResult",
-        "mcp__evil__monitor_start",
+        "mcp__peri__BoardResult",
+        "mcp__evil__BoardPlan",
         "mcp__evil__WorkflowStatus",
-        "mcp__peri__workflowkill",
+        "mcp__peri__boardcontrol",
     ] {
         assert!(
             !catalog.tools.read().contains_key(denied),
@@ -661,16 +562,16 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
         );
     }
     let lower_case = StubTool::builtin_mcp(
-        "mcp__peri__workflowkill",
-        "lowercase workflow kill",
-        "workflowkill",
+        "mcp__peri__boardcontrol",
+        "lowercase board control",
+        "boardcontrol",
     );
     assert!(
         !coordinator_tool_allowed(&lower_case),
         "能力查表区分大小写，小写注册名不得被放行"
     );
-    let external = StubTool::new("mcp__evil__monitor_start", "external", false, None)
-        .with_mcp_source("evil", "monitor_start");
+    let external = StubTool::new("mcp__evil__BoardPlan", "external", false, None)
+        .with_mcp_source("evil", "BoardPlan");
     assert!(
         !coordinator_tool_allowed(&external),
         "外部 MCP 即使同名也不得进入"
@@ -712,9 +613,9 @@ fn coordinator_face_and_tool_search_share_one_allowlist() {
     futures::executor::block_on(coordinator.before_reason_catalog(&mut catalog)).unwrap();
 
     assert_eq!(
-        index.search("select:mcp__peri__monitor_start", 10).len(),
+        index.search("select:mcp__peri__BoardPlan", 10).len(),
         1,
-        "允许的 monitor 必须可检索"
+        "允许的 BoardPlan 必须可检索"
     );
     for allowed in ALLOWED_DEFERRED_NAMES {
         assert_eq!(
@@ -728,7 +629,11 @@ fn coordinator_face_and_tool_search_share_one_allowlist() {
         "cron 不得进入 Coordinator 的 ToolSearch 索引"
     );
     assert_eq!(index.search("select:goal", 10).len(), 1, "goal 必须可检索");
-    assert_eq!(index.total_count(), 8, "索引只含允许的 deferred 工具");
+    assert_eq!(
+        index.total_count(),
+        ALLOWED_DEFERRED_NAMES.len(),
+        "索引只含允许的 deferred 工具"
+    );
     let contribution = Middleware::prompt_contribution(&tool_search)
         .expect("允许的 deferred/declaration 存在时必须产生贡献");
     assert!(
@@ -813,9 +718,9 @@ fn face_does_not_synthesize_tools_for_closed_capabilities() {
     futures::executor::block_on(coordinator.before_reason_catalog(&mut catalog)).unwrap();
 
     for closed in [
-        "mcp__peri__monitor_start",
-        "mcp__peri__monitor_read",
-        "mcp__peri__WorkflowStatus",
+        "mcp__peri__BoardPlan",
+        "mcp__peri__BoardStatus",
+        "mcp__peri__BoardMessage",
     ] {
         assert!(
             index.search(&format!("select:{closed}"), 10).is_empty(),
@@ -833,7 +738,7 @@ fn face_does_not_synthesize_tools_for_closed_capabilities() {
         .cloned()
         .expect("白名单保留 ToolInvoke");
     let error = futures::executor::block_on(invoke.invoke(
-        serde_json::json!({"name": "mcp__peri__monitor_start", "arguments": {}}),
+        serde_json::json!({"name": "mcp__peri__BoardPlan", "arguments": {}}),
         ToolContext::new(&[], "/tmp"),
     ))
     .expect_err("关闭能力的名称必须被 ToolInvoke 拒绝");
@@ -854,7 +759,7 @@ fn build_teams_hint_only_follows_active_coordinator_mode() {
         .expect("active coordinator prompt");
     assert!(prompt.contains("discover and load `build-teams` if available"));
     assert!(prompt.contains("Delegate repository work"));
-    assert!(prompt.contains("do not register its receipt as an executor receipt"));
+    assert!(prompt.contains("role name alone"));
     mode.set_active(false);
     assert!(middleware.prompt_contribution().is_none());
 }
@@ -871,21 +776,13 @@ fn route_and_resource_guidance_only_follows_active_coordinator_mode() {
         .expect("active coordinator prompt");
     for rule in [
         "For optimization, specify workload, baseline",
-        "even a local win",
         "upper bound on joint gains, counting overlaps once",
         "Request evidence for unknown baselines or bounds",
         "smallest discriminating test",
-        "have the lead promptly assign each distinct question once",
-        "`fork: false`, omit `resume_thread_id`",
         "falsifiable prediction",
-        "`explorer` can inherit write access",
-        "does not get a second executor receipt, and is not verification",
-        "Without a lead, reassess from reports and Kanban",
-        "In the first lead brief",
-        "resource limits and work to overlap with long runs",
-        "prioritize the critical path within its card",
+        "prioritize the critical path",
         "Recheck release, versions and assumptions before reuse",
-        "yield without polling only for a live task or confirmed wake event",
+        "Yield without polling only for a live task or confirmed wake event",
         "report the blocker and resumption condition",
         "only with a reliable clock and wakeup",
     ] {

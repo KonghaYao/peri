@@ -52,6 +52,7 @@ pub(super) const WORKFLOW_TOOL_NAME: &str = "Workflow";
 /// - `Edit`：文件编辑
 /// - `folder_operations`：目录操作
 /// - `Agent`：子 Agent 委派（子 Agent 不含 HITL，可传递绕过审批）
+/// - Board 可派工、调整团队、写入证据或通过提及唤醒成员。只读查询走 BoardStatus。
 /// - `Workflow`：工作流启动（后台子链不含 HITL，等价于委派执行权）
 /// - `cron_register`：定时任务注册（可定时触发任意 prompt，等价于代理执行权）
 /// - `monitor_start`：启动监控命令（可执行任意 shell，等价于命令执行权）
@@ -69,6 +70,7 @@ pub(super) fn default_requires_approval_without_builtin(tool_name: &str) -> bool
         || tool_name == TOOL_FOLDER_OPS
         || tool_name == TOOL_AGENT
         || tool_name == WORKFLOW_TOOL_NAME
+        || crate::coordinator::is_board_mutation(tool_name)
         || tool_name == TOOL_WRITE
         || tool_name == TOOL_EDIT
         || tool_name.starts_with("delete_")

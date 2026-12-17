@@ -554,6 +554,7 @@ fn apply_v5_single_exit(
     if remote_workspace {
         disabled_capabilities.insert("workspace");
     }
+    let disabled_capabilities = builtin_mcp::closed_capability_names(disabled_capabilities);
     let enabled: Vec<&'static str> = builtin_mcp::BUILTIN_V5_CAPABILITIES
         .iter()
         .filter(|capability| policy.capability_enabled(capability.name))

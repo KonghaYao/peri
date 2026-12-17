@@ -6,8 +6,6 @@ use crate::beta_flags::BetaFlags;
 use crate::beta_flags::BETA_FLAGS;
 
 /// id 必须唯一且为 kebab-case（发布后不得改名，settings 键身份）。
-///
-/// 当前注册表为空：用例保持对新增条目的约束，空清单本身不报错。
 #[test]
 fn test_registry_ids_are_unique_kebab_case() {
     let mut seen = std::collections::HashSet::new();
@@ -48,76 +46,12 @@ fn test_removed_full_async_tools_is_not_registered() {
     assert!(crate::beta_flags::find("full-async-tools").is_none());
 }
 
-/// 注册表只保留 `coordinator-v1`；旧 `kanban-v1` 只作为别名解析。
 #[test]
-fn test_coordinator_v1_registered_and_legacy_alias_resolves() {
-    assert_eq!(BETA_FLAGS.len(), 1);
-    assert_eq!(BETA_FLAGS[0].id, crate::beta_flags::COORDINATOR_V1);
-    assert!(!BETA_FLAGS[0].description.trim().is_empty());
-    let legacy = crate::beta_flags::find("kanban-v1").expect("旧 ID 仍可解析");
-    assert_eq!(legacy.id, crate::beta_flags::COORDINATOR_V1);
-    assert_eq!(
-        crate::beta_flags::canonical_id("kanban-v1"),
-        Some(crate::beta_flags::COORDINATOR_V1)
-    );
-    assert_eq!(
-        crate::beta_flags::canonical_id("coordinator-v1"),
-        Some(crate::beta_flags::COORDINATOR_V1)
-    );
-    assert!(!BetaFlags::default().is_enabled("coordinator-v1"));
-    assert!(!BetaFlags::default().is_enabled("kanban-v1"));
-}
-
-#[test]
-fn test_from_values_normalizes_legacy_id() {
-    let flags = BetaFlags::from_values([(
-        "kanban-v1".to_string(),
-        BetaFlagValue {
-            enabled: true,
-            origin: BetaFlagOrigin::Global,
-        },
-    )]);
-    let overrides: Vec<_> = flags.overrides().collect();
-    assert_eq!(
-        overrides,
-        vec![(
-            "coordinator-v1",
-            BetaFlagValue {
-                enabled: true,
-                origin: BetaFlagOrigin::Global,
-            }
-        )]
-    );
-    assert!(flags.is_enabled("kanban-v1"));
-}
-
-#[test]
-fn test_new_id_wins_when_both_present() {
-    let both = |new_enabled: bool, old_enabled: bool| {
-        BetaFlags::from_values([
-            (
-                "kanban-v1".to_string(),
-                BetaFlagValue {
-                    enabled: old_enabled,
-                    origin: BetaFlagOrigin::Global,
-                },
-            ),
-            (
-                "coordinator-v1".to_string(),
-                BetaFlagValue {
-                    enabled: new_enabled,
-                    origin: BetaFlagOrigin::Workspace,
-                },
-            ),
-        ])
-    };
-    let new_true_old_false = both(true, false);
-    assert!(new_true_old_false.is_enabled("coordinator-v1"));
-    assert_eq!(new_true_old_false.overrides().count(), 1);
-
-    let new_false_old_true = both(false, true);
-    assert!(!new_false_old_true.is_enabled("coordinator-v1"));
-    assert_eq!(new_false_old_true.overrides().count(), 1);
+fn coordinator_id_is_explicit_and_off_by_default() {
+    let id = crate::beta_flags::COORDINATOR_V1;
+    assert_eq!(crate::beta_flags::find(id).unwrap().id, id);
+    assert!(!BetaFlags::default().is_enabled(id));
+    assert!(crate::beta_flags::find("kanban-v1").is_none());
 }
 
 /// 查找未命中。

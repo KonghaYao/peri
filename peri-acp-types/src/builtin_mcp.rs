@@ -21,6 +21,28 @@ use serde::{Deserialize, Serialize};
 
 use v5::CapabilityTool;
 
+/// Session-local set of worker identities with restricted workspace access.
+/// Entries live until pool teardown, so even requests delivered after a child
+/// unbinds cannot fall back to the parent's file access.
+#[derive(Clone, Debug, Default)]
+pub struct BoardChildren(
+    std::sync::Arc<parking_lot::RwLock<std::collections::HashSet<uuid::Uuid>>>,
+);
+
+impl BoardChildren {
+    pub fn register(&self, session_id: &str) -> Result<(), String> {
+        let id = uuid::Uuid::parse_str(session_id)
+            .map_err(|_| "Board worker requires a valid session UUID".to_owned())?;
+        self.0.write().insert(id);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn contains(&self, session_id: &str) -> bool {
+        uuid::Uuid::parse_str(session_id).is_ok_and(|id| self.0.read().contains(&id))
+    }
+}
+
 /// Session-frozen builtin assembly choice; independent of the live deployment environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +70,7 @@ pub struct BuiltinMcpInstance {
 
 /// 迁移期 v4 实例视图（顺序即能力表顺序）。
 ///
-/// **回滚专用**：`PERI_MCP_BUILTIN=legacy` 的六实例注入、关闭集与 standalone
+/// **回滚专用**。`PERI_MCP_BUILTIN=legacy` 的逐实例注入、关闭集与 standalone
 /// CLI adapter 消费它；所有字段都来自 [`BUILTIN_V5_CAPABILITIES`]，不另存字面量。M4 删除。
 pub static BUILTIN_MCP_INSTANCES: LazyLock<Vec<BuiltinMcpInstance>> = LazyLock::new(|| {
     BUILTIN_V5_CAPABILITIES
@@ -90,10 +112,11 @@ pub use v5::{
     capability, capability_of_legacy_instance, capability_of_legacy_policy_key,
     capability_of_original_tool, capability_of_resource_uri, capability_of_switch, capability_tool,
     closed_capability_names, is_reserved_server_name, is_v5_server_name, legacy_policy_keys,
-    BUILTIN_V5_CAPABILITIES, BUILTIN_V5_CAPABILITIES_ENV, BUILTIN_V5_SERVER_NAME,
+    BOARD_CONSUMER_META_KEY, BOARD_HUMAN_META_KEY, BUILTIN_V5_CAPABILITIES,
+    BUILTIN_V5_CAPABILITIES_ENV, BUILTIN_V5_SERVER_NAME,
 };
 
-/// 名字是否为 builtin server（迁移期六实例或 v5 单出口 `peri`）。
+/// 名字是否为 builtin server（迁移期实例或 v5 单出口 `peri`）。
 pub fn is_builtin_server_name(name: &str) -> bool {
     is_v5_server_name(name) || find(name).is_some()
 }

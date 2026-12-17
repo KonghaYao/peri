@@ -84,7 +84,7 @@ pub(crate) use session_restore_dispatch::assemble_for_recovery;
 
 pub(crate) use session_restore_dispatch::PreparedSession;
 
-pub(super) use session_restore_dispatch::view_only_error;
+pub(super) use workspace::view_only_error;
 
 pub(crate) use session_restore_dispatch::prepare_existing;
 

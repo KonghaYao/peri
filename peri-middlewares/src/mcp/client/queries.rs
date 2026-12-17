@@ -183,6 +183,10 @@ impl McpClientPool {
     }
     #[must_use]
     pub fn resource_summary(&self) -> String {
+        self.resource_summary_where(|_| true)
+    }
+
+    pub(crate) fn resource_summary_where(&self, visible: impl Fn(&str) -> bool) -> String {
         let clients = self.clients.read();
         let mut resource_clients: Vec<_> = clients
             .values()
@@ -192,17 +196,21 @@ impl McpClientPool {
         resource_clients.sort_by(|left, right| left.name.cmp(&right.name));
         resource_clients
             .into_iter()
-            .map(|c| {
-                format!(
-                    "- server \"{}\": {} ({} resources)",
-                    c.name,
-                    c.resources
-                        .iter()
-                        .map(|r| r.uri.clone())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    c.resources.len()
-                )
+            .filter_map(|c| {
+                let uris: Vec<_> = c
+                    .resources
+                    .iter()
+                    .map(|r| r.uri.as_str())
+                    .filter(|uri| visible(uri))
+                    .collect();
+                (!uris.is_empty()).then(|| {
+                    format!(
+                        "- server \"{}\": {} ({} resources)",
+                        c.name,
+                        uris.join(", "),
+                        uris.len()
+                    )
+                })
             })
             .collect::<Vec<_>>()
             .join("\n")

@@ -6,14 +6,14 @@ use peri_agent::tools::BaseTool as _;
 use rmcp::RoleClient;
 use std::sync::Arc;
 
-/// 各层共享工作区看板。冻结时关闭看板或其依赖后，资源和工具遵守同一策略。
+/// 仅主会话可读 Board 通知。关闭能力或依赖后，资源和工具遵守同一策略。
 #[tokio::test]
 async fn resource_reads_follow_capability_inheritance() {
     let (client_io, server_io) = tokio::io::duplex(8192);
     tokio::spawn(resource_server(
         server_io,
         vec![
-            ("kanban://snapshot", "{\"ok\":true}"),
+            ("board://changes", "{\"ok\":true}"),
             ("skill://demo/SKILL.md", "# Demo\n"),
         ],
     ));
@@ -46,13 +46,18 @@ async fn resource_reads_follow_capability_inheritance() {
     ] {
         let open =
             crate::mcp::builtin::denied_resource_prefixes(std::iter::empty::<&str>(), profile);
-        let output = read(open, "kanban://snapshot")
-            .await
-            .unwrap_or_else(|error| panic!("{profile:?} 应能读取看板快照: {error}"));
-        assert!(output.contains("ok"), "实际: {output:?}");
-        for key in ["kanban", "KanbanMiddleware", "workspace"] {
+        let output = read(open, "board://changes").await;
+        if !matches!(profile, ExecutionProfile::Main) {
+            assert!(output
+                .unwrap_err()
+                .to_string()
+                .contains("未对当前 Agent 开启"));
+        } else {
+            assert!(output.expect("Board notification signal").contains("ok"));
+        }
+        for key in ["board", "BoardMiddleware", "workspace"] {
             let closed = crate::mcp::builtin::denied_resource_prefixes([key], profile);
-            for uri in ["kanban://snapshot", "kanban://other"] {
+            for uri in ["board://changes", "board://other"] {
                 let error = read(closed.clone(), uri)
                     .await
                     .expect_err("关闭后各层都必须拒绝读取");
@@ -63,12 +68,12 @@ async fn resource_reads_follow_capability_inheritance() {
             }
         }
 
-        let prefixes = crate::mcp::builtin::denied_resource_prefixes(["kanban"], profile);
+        let prefixes = crate::mcp::builtin::denied_resource_prefixes(["board"], profile);
         for uri in [
-            "KANBAN://snapshot",
-            "KANBAN:/snapshot",
-            "kanban:snapshot",
-            "kanban:/snapshot",
+            "BOARD://changes",
+            "BOARD:/changes",
+            "board:changes",
+            "board:/changes",
         ] {
             let error = read(prefixes.clone(), uri)
                 .await
@@ -79,10 +84,10 @@ async fn resource_reads_follow_capability_inheritance() {
             );
         }
         for uri in [
-            " kanban://snapshot",
-            "\tkanban://snapshot",
-            "kanban://snapshot ",
-            "kanban%3A//snapshot",
+            " board://changes",
+            "\tboard://changes",
+            "board://changes ",
+            "board%3A//changes",
         ] {
             let error = read(prefixes.clone(), uri)
                 .await

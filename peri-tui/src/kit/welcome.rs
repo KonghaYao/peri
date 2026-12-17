@@ -96,6 +96,7 @@ pub struct WelcomeProps {
 #[component]
 pub fn Welcome(props: &WelcomeProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _lang_ver = hooks.use_atom(&LANG_VERSION);
+    let coordinator = hooks.use_atom(&crate::kit::atoms::COORDINATOR_ACTIVE);
     let semantic = THEME_ATOM.state().read().semantic;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let narrow = props.width < NARROW_THRESHOLD;
@@ -151,14 +152,16 @@ pub fn Welcome(props: &WelcomeProps, mut hooks: Hooks) -> impl Into<AnyElement<'
         Span::styled("/help", Style::default().fg(semantic.status.warning)),
     ]));
 
-    lines.push(Line::from(""));
-    lines.push(
-        Line::from(vec![Span::styled(
-            i18n::tr("welcome-shortcuts"),
-            Style::default().fg(semantic.text.dim),
-        )])
-        .centered(),
-    );
+    if !*coordinator.read() {
+        lines.push(Line::from(""));
+        lines.push(
+            Line::from(vec![Span::styled(
+                i18n::tr("welcome-shortcuts"),
+                Style::default().fg(semantic.text.dim),
+            )])
+            .centered(),
+        );
+    }
 
     let centered_lines: Vec<Line<'static>> =
         lines.into_iter().map(|line| line.centered()).collect();

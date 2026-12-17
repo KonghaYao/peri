@@ -4,46 +4,15 @@ use super::TodoItem;
 use super::TodoStatus;
 
 #[test]
-fn kanban_block_has_one_leading_gap_and_renders_all_tasks() {
-    use peri_acp_types::kanban::{KanbanSnapshot, KanbanTask};
-
-    let tasks: Vec<KanbanTask> = (0..9)
-        .map(|index| KanbanTask {
-            id: format!("task-{index}"),
-            title: format!("Task {index}"),
-            status: "pending".into(),
-            priority: "P1".into(),
-            updated: "2026-12-10T02:30:00Z".into(),
-            assignee: None,
-            depends_on: Vec::new(),
-            attempts: 0,
-            blocked_by: Vec::new(),
-            stale_dispatch: false,
-            items: Vec::new(),
-        })
-        .collect();
-    let state =
-        crate::kit::kanban_snapshot::KanbanPanelState::Ready(KanbanSnapshot { revision: 1, tasks });
-    let mut lines = Vec::new();
-    super::push_kanban_lines(&mut lines, &state);
-
-    assert_eq!(lines[0].width(), 0, "看板整体上方保留一行空行");
-    assert_eq!(lines.len(), 1 + 9 + 1, "空行 + 全部 9 条任务 + 统计行");
-    assert!(lines[9].width() > 0, "第 9 条任务也必须渲染");
-    assert!(lines[10].width() > 0, "统计行保持为最后一行");
-}
-
-#[test]
-fn coordinator_active_uses_kanban_body_over_todo() {
+fn coordinator_active_hides_todo_body() {
     let items = vec![TodoItem {
         status: TodoStatus::Pending,
         content: "旧 todo".into(),
     }];
-    let state = crate::kit::kanban_snapshot::KanbanPanelState::Loading;
 
     assert!(matches!(
-        super::footer_body(true, &items, &state, false, false),
-        super::FooterBody::Kanban(_)
+        super::footer_body(true, &items, false, false),
+        super::FooterBody::Empty
     ));
 }
 
@@ -53,18 +22,17 @@ fn inactive_coordinator_keeps_todo_body() {
         status: TodoStatus::InProgress,
         content: "现有 todo".into(),
     }];
-    let state = crate::kit::kanban_snapshot::KanbanPanelState::Loading;
 
     assert!(matches!(
-        super::footer_body(false, &items, &state, false, false),
+        super::footer_body(false, &items, false, false),
         super::FooterBody::Todo(_)
     ));
     assert!(matches!(
-        super::footer_body(false, &[], &state, false, false),
+        super::footer_body(false, &[], false, false),
         super::FooterBody::Idle
     ));
     assert!(matches!(
-        super::footer_body(false, &[], &state, true, false),
+        super::footer_body(false, &[], true, false),
         super::FooterBody::Empty
     ));
 }
