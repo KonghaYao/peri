@@ -489,6 +489,10 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
 
     let forwarder_done = Arc::new(AtomicBool::new(false));
     let done_for_launcher = Arc::clone(&forwarder_done);
+    let captured_parent_events: Arc<
+        std::sync::Mutex<Vec<(String, peri_acp_types::event::ExecutorEvent)>>,
+    > = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_for_hook = Arc::clone(&captured_parent_events);
     let captured = Arc::new(CapturingV2Builder {
         session: std::sync::Mutex::new(None),
     });
@@ -542,7 +546,12 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
                 done.store(true, Ordering::SeqCst);
             })
         }),
-        publish_hook: None,
+        publish_hook: Some(Arc::new(move |session_id, _source, event| {
+            captured_for_hook
+                .lock()
+                .expect("captured parent events mutex must remain unpoisoned throughout the test")
+                .push((session_id.to_string(), event.clone()));
+        })),
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: Default::default(),
@@ -608,6 +617,60 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
         peri_acp_types::thread::WorkState::Idle,
         "入队失败后不得留下续跑意图"
     );
+
+    let events = captured_parent_events
+        .lock()
+        .expect("captured parent events mutex must remain unpoisoned throughout the test");
+    assert!(
+        events
+            .iter()
+            .all(|(session_id, _)| session_id == "workflow-parent"),
+        "父侧事件以父会话 id 发布"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(_, event)| matches!(
+                event.payload(),
+                peri_acp_types::event::ExecutorEvent::SubagentStarted { .. }
+            ))
+            .count(),
+        1,
+        "入队失败路径先发恰好一次 Started"
+    );
+    let stopped: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event.payload() {
+            peri_acp_types::event::ExecutorEvent::SubagentStopped {
+                result,
+                is_error,
+                instance_id,
+                ..
+            } => Some((result.clone(), *is_error, instance_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped.len(), 1, "入队失败路径恰好一次 Stopped");
+    let (summary, is_error, instance_id) = &stopped[0];
+    assert!(*is_error);
+    assert!(
+        summary.contains("could not be admitted"),
+        "Stopped 摘要须带失败原因: {summary}"
+    );
+    let stopped_event = events.last().expect("至少包含 Started 与 Stopped 两个事件");
+    assert!(
+        matches!(
+            stopped_event.1.payload(),
+            peri_acp_types::event::ExecutorEvent::SubagentStopped { .. }
+        ),
+        "Stopped 必须是该 child 的最后一个事件"
+    );
+    let origin = stopped_event
+        .1
+        .child_origin()
+        .expect("Stopped 必须包裹 child origin");
+    assert_eq!(origin.child_thread_id, *instance_id);
+    assert_eq!(child.id, *instance_id, "instance_id 即 child thread id");
 }
 
 /// 有效迭代上限按实际解析值记录：无 agentType 的 200 与定义 max_turns（含

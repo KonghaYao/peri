@@ -803,6 +803,63 @@ fn test_flush_does_not_reorder_completed_subagent_after_running_group() {
     );
 }
 
+/// Board contractor 作为父会话后台子运行：隐藏子会话的 Started/Stopped 必须产生
+/// 主会话任务面板可见的 TuiSubAgentGroup，并保持 Board label 作为展示名。
+#[test]
+#[serial]
+fn test_board_contractor_events_create_visible_subagent_group() {
+    crate::kit::atoms::init_atoms();
+    *VIEW_MODELS.state().write() = ViewModelsSnapshot::default();
+    crate::kit::atoms::BG_AGENT_IDS.state().write().clear();
+    let mut state = make_state(SessionPhase::PromptRunning, 0);
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::SubagentStarted {
+            agent_id: "board-child-7".into(),
+            agent_name: "Board #7 · inspector".into(),
+            is_background: true,
+            parent_tool_call_id: None,
+        },
+    );
+    let running = VIEW_MODELS.state().read().clone();
+    let group = running
+        .items
+        .iter()
+        .find_map(|unit| match unit {
+            TuiRenderUnit::TuiSubAgentGroup(group) if group.agent_id == "board-child-7" => {
+                Some(group)
+            }
+            _ => None,
+        })
+        .expect("Board contractor 必须作为可见 TuiSubAgentGroup 出现在主会话视图");
+    assert_eq!(group.agent_name, "Board #7 · inspector");
+    assert!(group.is_running, "Started 后分组处于运行态");
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::SubagentStopped {
+            agent_id: "board-child-7".into(),
+            result: "inspected".into(),
+            is_error: false,
+        },
+    );
+    let stopped = VIEW_MODELS.state().read().clone();
+    let group = stopped
+        .items
+        .iter()
+        .find_map(|unit| match unit {
+            TuiRenderUnit::TuiSubAgentGroup(group) if group.agent_id == "board-child-7" => {
+                Some(group)
+            }
+            _ => None,
+        })
+        .expect("Stopped 后分组仍可见（终态）");
+    assert_eq!(group.agent_name, "Board #7 · inspector");
+    assert!(!group.is_running, "Stopped 后分组必须结束运行态");
+    assert!(!group.is_error);
+}
+
 #[path = "subagent_routing_test/background_routing.rs"]
 mod background_routing;
 

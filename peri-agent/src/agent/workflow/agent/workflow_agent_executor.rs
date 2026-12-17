@@ -6,9 +6,12 @@ pub(super) use std::fmt::{self, Debug, Formatter};
 pub(super) use std::sync::Arc;
 
 pub(super) use peri_acp_types::compact::CompactConfig;
+pub(super) use peri_acp_types::event::ChildEventStream;
 pub(super) use peri_acp_types::event::ExecutorEvent;
+pub(super) use peri_acp_types::identity::EventDeliveryClass;
 pub(super) use peri_acp_types::interaction::UserInteractionBroker;
 pub(super) use peri_acp_types::messages::BaseMessage;
+pub(super) use peri_acp_types::runtime::UnstampedEvent;
 pub(super) use peri_acp_types::session::MessageKind;
 pub(super) use peri_acp_types::session::MessageSource;
 pub(super) use peri_acp_types::session::QueuedMessage;
@@ -585,9 +588,38 @@ impl AgentExecutor for WorkflowAgentExecutor {
         // 语义迭代计数归 TurnContext（循环内 advance_step 推进）：循环消费 context
         // 后仍可读，用于 attempt 的真实用量；未进入循环的执行才留 None。
         let turn = Arc::clone(&context.session.turn);
+        let execution_binding = turn.execution_binding();
+        let event_stream = ChildEventStream::new(session_id.clone(), execution_binding.clone());
+        let parent_source = UnstampedEvent::new(
+            execution_binding.turn_id.to_string(),
+            session_id.clone(),
+            None,
+            EventDeliveryClass::Critical,
+        );
+        let agent_name = params
+            .label
+            .clone()
+            .or_else(|| params.agent_type.clone())
+            .unwrap_or_else(|| "workflow-agent".into());
         let handler_for_forwarder = Arc::clone(&event_handler);
         let publish_hook = self.ctx.publish_hook.clone();
         let sid_for_forwarder = self.ctx.session_id.clone();
+        let mut parent_events = match (publish_hook.as_ref(), sid_for_forwarder.as_ref()) {
+            (Some(hook), Some(parent_session_id)) => {
+                let mut events = ChildSubagentEvents::new(
+                    Arc::clone(hook),
+                    parent_session_id.clone(),
+                    event_stream.clone(),
+                    parent_source,
+                    agent_name,
+                    session_id.clone(),
+                );
+                events.emit_started();
+                Some(events)
+            }
+            _ => None,
+        };
+        let stream_for_forwarder = event_stream;
         let forwarder_handle = (self.ctx.forwarder_launcher)(
             event_handles,
             sid_for_forwarder.clone().unwrap_or_default(),
@@ -599,7 +631,8 @@ impl AgentExecutor for WorkflowAgentExecutor {
                 handler_for_forwarder.on_event(exec_ev.clone());
                 if let (Some(hook), Some(sid)) = (publish_hook.as_ref(), sid_for_forwarder.as_ref())
                 {
-                    hook(sid, &source, &exec_ev);
+                    let wrapped = stream_for_forwarder.wrap(exec_ev);
+                    hook(sid, &source, &wrapped);
                 }
             }),
         );
@@ -615,8 +648,12 @@ impl AgentExecutor for WorkflowAgentExecutor {
             let _ = await_workflow_forwarder(event_bus, forwarder_handle).await;
             let scope_closed = close_session_scope(&session, &session_id).await;
             child_settlement.settle(AgentStatus::Error).await;
-            return initial_prompt_enqueue_failure(detail, started_at, &observation)
+            let result = initial_prompt_enqueue_failure(detail, started_at, &observation)
                 .after_scope_close(scope_closed);
+            if let Some(events) = parent_events.as_mut() {
+                events.finish(&result);
+            }
+            return result;
         }
 
         let mut execution_guard = match peri_acp_types::tasks::TaskManager::begin_external_execution(
@@ -629,7 +666,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
                 let _ = await_workflow_forwarder(event_bus, forwarder_handle).await;
                 let scope_closed = close_session_scope(&session, &session_id).await;
                 child_settlement.settle(AgentStatus::Error).await;
-                return AgentRunResult::Dead {
+                let result = AgentRunResult::Dead {
                     scope_close_incomplete: false,
                     reason: Some("execution-blocked".into()),
                     detail: Some(detail),
@@ -637,6 +674,10 @@ impl AgentExecutor for WorkflowAgentExecutor {
                     token_count: observation.snapshot().reported_output_tokens(),
                 }
                 .after_scope_close(scope_closed);
+                if let Some(events) = parent_events.as_mut() {
+                    events.finish(&result);
+                }
+                return result;
             }
         };
         // 7. 运行 v2 ReAct 循环
@@ -694,6 +735,10 @@ impl AgentExecutor for WorkflowAgentExecutor {
             drop(handle);
         }
 
+        if let Some(events) = parent_events.as_mut() {
+            events.finish(&projected.result);
+        }
+
         projected.result
     }
 
@@ -712,6 +757,116 @@ impl AgentExecutor for WorkflowAgentExecutor {
         self.execution_limits
             .write()
             .retain(|(run, _), _| run != run_id);
+    }
+}
+
+/// 父会话任务面板可见的子运行事件发射器。
+///
+/// Started 在 forwarder 启动前发出；正常退出经 [`Self::finish`] 在 forwarder
+/// drain 之后发出 Stopped 并解除 Drop 兜底。异常早退（panic、future drop 等）
+/// 由 Drop 补发一次失败终态，保证每个 run 恰好一对 Started/Stopped。
+pub(super) struct ChildSubagentEvents {
+    publish_hook: WorkflowPublishHook,
+    parent_session_id: String,
+    stream: ChildEventStream,
+    source: UnstampedEvent,
+    agent_name: String,
+    child_thread_id: String,
+    stopped: bool,
+}
+
+impl ChildSubagentEvents {
+    pub(super) fn new(
+        publish_hook: WorkflowPublishHook,
+        parent_session_id: String,
+        stream: ChildEventStream,
+        source: UnstampedEvent,
+        agent_name: String,
+        child_thread_id: String,
+    ) -> Self {
+        Self {
+            publish_hook,
+            parent_session_id,
+            stream,
+            source,
+            agent_name,
+            child_thread_id,
+            stopped: false,
+        }
+    }
+
+    pub(super) fn emit_started(&mut self) {
+        self.emit(ExecutorEvent::SubagentStarted {
+            agent_name: self.agent_name.clone(),
+            instance_id: self.child_thread_id.clone(),
+            is_background: true,
+            parent_tool_call_id: None,
+        });
+    }
+
+    pub(super) fn finish(&mut self, result: &AgentRunResult) {
+        let (summary, is_error) = subagent_stop_summary(result);
+        self.emit_stopped(summary, is_error);
+    }
+
+    fn emit_stopped(&mut self, summary: String, is_error: bool) {
+        if self.stopped {
+            return;
+        }
+        // 先置位再调用钩子，避免钩子 panic 触发 Drop 二次发射。
+        self.stopped = true;
+        self.emit(ExecutorEvent::SubagentStopped {
+            agent_name: self.agent_name.clone(),
+            result: summary,
+            is_error,
+            instance_id: self.child_thread_id.clone(),
+            subagent_failure: None,
+        });
+    }
+
+    fn emit(&self, event: ExecutorEvent) {
+        let wrapped = self.stream.wrap(event);
+        (self.publish_hook)(&self.parent_session_id, &self.source, &wrapped);
+    }
+}
+
+impl Drop for ChildSubagentEvents {
+    fn drop(&mut self) {
+        if !self.stopped {
+            self.emit_stopped("Workflow agent failed".into(), true);
+        }
+    }
+}
+
+/// 把执行结果投影为父会话任务面板的 Stopped 摘要与失败位。
+pub(super) fn subagent_stop_summary(result: &AgentRunResult) -> (String, bool) {
+    const MAX_SUMMARY_CHARS: usize = 200;
+    match result {
+        AgentRunResult::Ok { output, .. } => {
+            let summary = match output {
+                serde_json::Value::String(text) if !text.is_empty() => text.clone(),
+                serde_json::Value::String(_) => "completed".into(),
+                other => {
+                    let rendered = other.to_string();
+                    let truncated: String = rendered.chars().take(MAX_SUMMARY_CHARS).collect();
+                    if truncated.is_empty() {
+                        "completed".into()
+                    } else {
+                        truncated
+                    }
+                }
+            };
+            (summary, false)
+        }
+        AgentRunResult::Skipped => ("skipped".into(), false),
+        AgentRunResult::Dead { detail, reason, .. } => (
+            detail
+                .clone()
+                .or_else(|| reason.clone())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Workflow agent failed".into()),
+            true,
+        ),
     }
 }
 

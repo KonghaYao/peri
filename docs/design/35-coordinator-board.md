@@ -55,7 +55,7 @@
 | [中间件](../../peri-middlewares/src/coordinator/mod.rs) | 在最终工具面、发现索引和调用目标使用同一过滤规则。主 Agent 保留澄清、上下文、技能与工具代理，只能通过本地 Goal 和受信 Board 进行目标管理与派工。禁止直接委派 Agent、Workflow、监控和同名外部 MCP。 |
 | [声明与路由](23-mcp-builtin-routing.md) | builtin `peri` 的 `board` 依赖 `workspace`。Child 和 Workflow 均不继承。服务端核对发起会话，人类请求和消费者各由宿主绑定独立的元数据，工具参数无权选择身份。 |
 | [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.90.0](https://github.com/KonghaYao/rs-board/tree/v0.90.0) 的 `local` 功能内嵌运行。宿主给出已确认的本地根和会话。包按规范化根的摘要在 `~/.peri/boards/` 下隔离数据，同一进程的同项目实例共享项目状态。执行按计划所属会话投递。 |
-| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes`，建立基线后声明就绪。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。 |
+| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes`，建立基线后声明就绪。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
 | [TUI](../../peri-tui/src/kit/board) | 只消费 ACP 视图和受限操作。数据和密钥留在包与宿主边界内。 |
 
 项目协作能力延续 F-EXT-017，原来的双层卡片文件、快照端点与独立面板退役。已有文件保留在原处，系统不导入、改写或继续调度这些记录。旧协调模式快照缺少匹配的协议绑定，恢复时只查看历史，执行需新建会话。无冻结快照的旧会话按普通会话恢复，不因当前 `coordinator-v1` 开关启用 Coordinator/Board；新会话仍按当前配置。启用新模式前请核实旧任务的实际执行和交付情况。
