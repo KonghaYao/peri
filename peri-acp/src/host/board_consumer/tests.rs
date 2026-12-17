@@ -348,6 +348,45 @@ async fn one_claim_and_one_mq_entry_even_when_both_receipts_are_lost() {
 }
 
 #[tokio::test]
+async fn implementation_tasks_inherit_full_subagent_tools_while_read_only_kinds_stay_narrow() {
+    for employment in ["contractor", "employee"] {
+        let f = Fixture::new(json!({"status":"completed","result":"implemented"}));
+        f.wire.page.lock()["tasks"][0]["kind"] = json!("implementation");
+        {
+            let mut grant = f.wire.grant.lock();
+            grant["kind"] = json!("implementation");
+            grant["employment"] = json!(employment);
+        }
+        let consumer = f.start().await.unwrap();
+        eventually(|| !f.wire.arguments("BoardResult").is_empty()).await;
+        let params = f.model.params.lock()[0].clone();
+        assert_eq!(
+            params.allowed_tools, None,
+            "{employment} implementation must inherit the full subagent tool set"
+        );
+        consumer.stop().await;
+    }
+    for kind in ["review", "verification", "research"] {
+        let f = Fixture::new(json!({"status":"completed","result":"PASS verified"}));
+        f.wire.page.lock()["tasks"][0]["kind"] = json!(kind);
+        f.wire.grant.lock()["kind"] = json!(kind);
+        let consumer = f.start().await.unwrap();
+        eventually(|| !f.wire.arguments("BoardResult").is_empty()).await;
+        let params = f.model.params.lock()[0].clone();
+        assert_eq!(
+            params.allowed_tools,
+            Some(vec![
+                "Read".to_string(),
+                "Glob".to_string(),
+                "Grep".to_string()
+            ]),
+            "{kind} must remain read-only"
+        );
+        consumer.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn follow_ups_require_a_bounded_employee_grant_and_a_completed_report() {
     let valid = json!([
         {"text":"confirm source", "target":"self"},

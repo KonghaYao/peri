@@ -25,14 +25,19 @@ pub(super) fn read_only(kind: &str) -> bool {
     matches!(kind, "review" | "verification" | "research")
 }
 
-// Deliberately exclude arbitrary shell, folder mutation, and deferred invokers.
-// Only the host may submit outcomes, using the grant for this exact task.
-fn tools(kind: &str) -> Vec<String> {
-    let mut allowed = vec!["Read", "Glob", "Grep"];
-    if !read_only(kind) {
-        allowed.extend(["Edit", "Write"]);
-    }
-    allowed.into_iter().map(String::from).collect()
+fn read_only_tools() -> Vec<String> {
+    ["Read", "Glob", "Grep"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
+// Implementation assignments inherit the executor's full subagent tool set
+// (including Bash for builds, tests and commits); agent definitions,
+// permissions and MetaHarness still apply there. Read-only kinds keep the
+// read-only face because the Board schedules them as concurrent readers.
+fn allowed_tools(kind: &str) -> Option<Vec<String>> {
+    read_only(kind).then(read_only_tools)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -156,7 +161,7 @@ fn assignment_params(grant: &Assignment, run_id: &str) -> AgentRunParams {
         prompt,
         model: grant.model.clone(),
         agent_type: grant.agent.clone(),
-        allowed_tools: Some(tools(&grant.kind)),
+        allowed_tools: allowed_tools(&grant.kind),
         label: Some(format!("Board #{} · {}", grant.task_id, grant.actor)),
         isolation: None,
         phase: None,
@@ -279,7 +284,7 @@ impl Execution {
                 max_tokens: None,
                 agent_type: None,
                 isolation: None,
-                allowed_tools: Some(tools("research")),
+                allowed_tools: Some(read_only_tools()),
                 label: Some(format!("Board reply · {actor}")),
                 phase: None,
             };
