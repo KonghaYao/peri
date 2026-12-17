@@ -111,6 +111,12 @@ impl Journal {
         self.plan(root)
             .is_some_and(|plan| plan.pending.is_none() && matches!(plan.dispatch, Dispatch::Open))
     }
+
+    pub fn notifiable(&self, root: &Message) -> bool {
+        self.plan(root).is_some_and(|plan| {
+            plan.pending.is_none() && matches!(plan.dispatch, Dispatch::Open | Dispatch::Paused)
+        })
+    }
 }
 
 pub(super) struct ProjectFiles {

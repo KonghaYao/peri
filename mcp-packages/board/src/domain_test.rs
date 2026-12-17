@@ -60,6 +60,45 @@ impl Board {
     }
 }
 
+struct DeliveryBoard {
+    board: Board,
+    factory: crate::factory::Factory,
+}
+
+impl DeliveryBoard {
+    async fn new() -> Self {
+        let board = Board::new().await;
+        let factory = crate::factory::Factory::open(board.dir.path())
+            .await
+            .unwrap();
+        Self { board, factory }
+    }
+
+    async fn poll(&mut self) -> Value {
+        let mut page = self.board.ok("BoardPoll", json!({})).await;
+        self.factory
+            .poll(&self.board.app, "primary", &mut page)
+            .await
+            .unwrap();
+        page
+    }
+
+    async fn ack(&mut self, delivery: &Value) {
+        self.factory
+            .ack(&self.board.app, "primary", &json!({"id": delivery["id"]}))
+            .await
+            .unwrap();
+    }
+
+    async fn settle(&self, ticket: &Value, status: &str, result: &str) {
+        let mut request = ticket.clone();
+        request["runId"] = json!("run-1");
+        request["status"] = json!(status);
+        request["result"] = json!(result);
+        self.board.ok("BoardResult", request).await;
+    }
+}
+
 fn outcome(ticket: &Value, report: &str) -> Value {
     let mut request = ticket.clone();
     request["runId"] = json!("run-1");
@@ -650,6 +689,138 @@ async fn sdk_commit_survives_loss_of_the_final_private_ack() {
     let durable = b.app.files.read().await.unwrap();
     let settled = durable.claims.values().next().unwrap();
     assert!(settled.committed && settled.token.is_empty() && settled.proof.is_none());
+}
+
+#[tokio::test]
+async fn issue_delivery_gets_new_id_after_unblock_with_same_reason() {
+    let mut b = DeliveryBoard::new().await;
+    let tasks = b.board.create(json!([{"key":"a","text":"work"}])).await;
+    let id = tasks[0]["id"].clone();
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"block","taskId":id,"reason":"x"}),
+        )
+        .await;
+    let first = b.poll().await;
+    let first_delivery = first["deliveries"][0].clone();
+    assert_eq!(first["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(first_delivery["taskId"], id);
+    assert_eq!(b.poll().await["deliveries"][0]["id"], first_delivery["id"]);
+    b.ack(&first_delivery).await;
+    assert_eq!(b.poll().await["deliveries"], json!([]));
+    b.board
+        .ok("BoardControl", json!({"action":"unblock","taskId":id}))
+        .await;
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"block","taskId":id,"reason":"x"}),
+        )
+        .await;
+    let second = b.poll().await;
+    let second_delivery = second["deliveries"][0].clone();
+    assert_eq!(second["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(second_delivery["taskId"], id);
+    assert_ne!(second_delivery["id"], first_delivery["id"]);
+    assert_eq!(b.poll().await["deliveries"][0]["id"], second_delivery["id"]);
+    b.ack(&second_delivery).await;
+    assert_eq!(b.poll().await["deliveries"], json!([]));
+}
+
+#[tokio::test]
+async fn paused_plan_still_delivers_issues_until_acked() {
+    let mut b = DeliveryBoard::new().await;
+    let tasks = b
+        .board
+        .create(json!([
+            {"key":"a","text":"first","labels":{"kind":"research"}},
+            {"key":"b","text":"second","labels":{"kind":"research"}}
+        ]))
+        .await;
+    let first = b.board.claim(&tasks[0]).await;
+    let second = b.board.claim(&tasks[1]).await;
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"pause","taskId":tasks[0]["id"]}),
+        )
+        .await;
+    b.settle(&first, "blocked", "need input").await;
+    b.settle(&second, "failed", "boom").await;
+    let paused = b.poll().await;
+    assert_eq!(paused["tasks"], json!([]));
+    let deliveries = paused["deliveries"].as_array().unwrap().clone();
+    assert_eq!(deliveries.len(), 2);
+    let mut found: Vec<_> = deliveries
+        .iter()
+        .map(|d| d["taskId"].as_str().unwrap())
+        .collect();
+    found.sort_unstable();
+    let mut expected = vec![
+        tasks[0]["id"].as_str().unwrap(),
+        tasks[1]["id"].as_str().unwrap(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    assert_eq!(b.poll().await["deliveries"], paused["deliveries"]);
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"resume","taskId":tasks[0]["id"]}),
+        )
+        .await;
+    assert_eq!(b.poll().await["deliveries"], paused["deliveries"]);
+    for delivery in &deliveries {
+        b.ack(delivery).await;
+    }
+    assert_eq!(b.poll().await["deliveries"], json!([]));
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"pause","taskId":tasks[0]["id"]}),
+        )
+        .await;
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"resume","taskId":tasks[0]["id"]}),
+        )
+        .await;
+    assert_eq!(b.poll().await["deliveries"], json!([]));
+}
+
+#[tokio::test]
+async fn paused_plan_still_reports_completed_summary_once() {
+    let mut b = DeliveryBoard::new().await;
+    let tasks = b.board.create(json!([{"key":"a","text":"deliver"}])).await;
+    let ticket = b.board.claim(&tasks[0]).await;
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"pause","taskId":tasks[0]["id"]}),
+        )
+        .await;
+    b.board.complete(&ticket, "artifact").await;
+    let first = b.poll().await;
+    assert_eq!(first["tasks"], json!([]));
+    let deliveries = first["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let delivery = deliveries[0].clone();
+    assert!(delivery["text"]
+        .as_str()
+        .unwrap()
+        .contains("1 tasks completed"));
+    assert_eq!(b.poll().await["deliveries"], first["deliveries"]);
+    b.ack(&delivery).await;
+    assert_eq!(b.poll().await["deliveries"], json!([]));
+    b.board
+        .ok(
+            "BoardControl",
+            json!({"action":"resume","taskId":tasks[0]["id"]}),
+        )
+        .await;
+    assert_eq!(b.poll().await["deliveries"], json!([]));
 }
 
 #[tokio::test]

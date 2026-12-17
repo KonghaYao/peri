@@ -177,12 +177,13 @@ impl Operation<'_> {
             if task.state == TaskState::Claimed {
                 leases.push(json!({"taskId":root.id,"epoch":task.epoch}));
             }
-            if !self.journal.active(root) {
+            if !self.journal.notifiable(root) {
                 continue;
             }
+            let active = self.journal.active(root);
             plans.entry(plan).or_default().push(root);
             let issue = match task.state {
-                TaskState::Ready => match capacity.actor(self, root) {
+                TaskState::Ready if active => match capacity.actor(self, root) {
                     Ok(actor) => {
                         ready = true;
                         if let Some(actor) = actor {
@@ -219,6 +220,7 @@ impl Operation<'_> {
                     self.session,
                     &root.id,
                     &task.epoch.to_string(),
+                    &root.version.to_string(),
                     task.state.as_str(),
                     &reason,
                 ]);

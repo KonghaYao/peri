@@ -85,7 +85,7 @@ impl Operation<'_> {
                 continue;
             }
             let task = meta(&root)?;
-            if task.epoch == grant.epoch && !self.journal.canceled(&root) {
+            if task.epoch == grant.epoch && self.journal.active(&root) {
                 match task.state {
                     TaskState::Claimed => continue,
                     TaskState::Completed => {
