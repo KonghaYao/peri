@@ -528,13 +528,37 @@ impl AgentExecutor for WorkflowAgentExecutor {
             if let Err(detail) = registration {
                 let closed = close_session_scope(&session, &session_id).await;
                 child_settlement.settle(AgentStatus::Error).await;
-                return AgentRunResult::Dead {
+                let result = AgentRunResult::Dead {
                     scope_close_incomplete: !closed,
                     reason: Some("execution-blocked".into()),
                     detail: Some(detail),
                     duration_ms: Some(started_at.elapsed().as_millis() as u64),
                     token_count: observation.snapshot().reported_output_tokens(),
                 };
+                // This run never reaches v2 context construction, so no turn
+                // exists yet; a fresh binding still gives the failure pair a
+                // consistent child origin for the task panel.
+                if let (Some(hook), Some(parent_session_id)) =
+                    (self.ctx.publish_hook.clone(), self.ctx.session_id.clone())
+                {
+                    let binding = session.start_turn().execution_binding();
+                    let mut events = ChildSubagentEvents::new(
+                        hook,
+                        parent_session_id,
+                        ChildEventStream::new(session_id.clone(), binding.clone()),
+                        UnstampedEvent::new(
+                            binding.turn_id.to_string(),
+                            session_id.clone(),
+                            None,
+                            EventDeliveryClass::Critical,
+                        ),
+                        subagent_agent_name(&params),
+                        session_id.clone(),
+                    );
+                    events.emit_started();
+                    events.finish(&result);
+                }
+                return result;
             }
         }
         // 在线 admission + 订阅收件：本会话的工具任务由自己的 TaskManager 拥有，
@@ -596,11 +620,6 @@ impl AgentExecutor for WorkflowAgentExecutor {
             None,
             EventDeliveryClass::Critical,
         );
-        let agent_name = params
-            .label
-            .clone()
-            .or_else(|| params.agent_type.clone())
-            .unwrap_or_else(|| "workflow-agent".into());
         let handler_for_forwarder = Arc::clone(&event_handler);
         let publish_hook = self.ctx.publish_hook.clone();
         let sid_for_forwarder = self.ctx.session_id.clone();
@@ -611,7 +630,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
                     parent_session_id.clone(),
                     event_stream.clone(),
                     parent_source,
-                    agent_name,
+                    subagent_agent_name(&params),
                     session_id.clone(),
                 );
                 events.emit_started();
@@ -836,6 +855,15 @@ impl Drop for ChildSubagentEvents {
             self.emit_stopped("Workflow agent failed".into(), true);
         }
     }
+}
+
+/// 父会话任务面板使用的子运行展示名。
+pub(super) fn subagent_agent_name(params: &AgentRunParams) -> String {
+    params
+        .label
+        .clone()
+        .or_else(|| params.agent_type.clone())
+        .unwrap_or_else(|| "workflow-agent".into())
 }
 
 /// 把执行结果投影为父会话任务面板的 Stopped 摘要与失败位。

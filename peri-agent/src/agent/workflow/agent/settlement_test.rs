@@ -641,6 +641,73 @@ async fn failed_workflow_run_publishes_exactly_one_error_stop() {
 }
 
 #[tokio::test]
+async fn board_registration_failure_publishes_started_and_error_stop() {
+    let resources = crate::session::test_resources::mock::MockSessionResources::new();
+    resources.register_bound_session(PARENT, CWD);
+    let captured: CapturedParentEvents = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ctx = capturing_context(
+        resources.clone() as Arc<dyn SessionResources>,
+        Arc::new(DoneModel),
+        Some(PARENT),
+        Arc::clone(&captured),
+    );
+    let mut run = params();
+    run.run_id = "board:claim-1".into();
+    run.label = Some("Board #7 · inspector".into());
+
+    let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
+        .execute(run)
+        .await;
+    let AgentRunResult::Dead { detail, .. } = &result else {
+        panic!("expected Dead, got {result:?}");
+    };
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|text| text.contains("local MCP pool")),
+        "registration failure keeps its detail: {result:?}"
+    );
+
+    let events = captured
+        .lock()
+        .expect("self captured events mutex must remain unpoisoned throughout the test");
+    assert_eq!(
+        count_payload(&events, |event| matches!(
+            event,
+            ExecutorEvent::SubagentStarted { .. }
+        )),
+        1,
+        "registration failure must still publish Started once: {events:?}"
+    );
+    assert_eq!(
+        count_payload(&events, |event| matches!(
+            event,
+            ExecutorEvent::SubagentStopped { .. }
+        )),
+        1,
+        "registration failure must publish Stopped once: {events:?}"
+    );
+    let last = events
+        .last()
+        .expect("registration failure must publish Stopped");
+    assert!(
+        last.2.child_origin().is_some(),
+        "Stopped must carry the child origin: {events:?}"
+    );
+    assert!(
+        matches!(
+            last.2.payload(),
+            ExecutorEvent::SubagentStopped {
+                agent_name,
+                is_error: true,
+                ..
+            } if agent_name == "Board #7 · inspector"
+        ),
+        "Stopped must be the last event and report the failure: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn dropped_run_still_publishes_one_error_stop() {
     let resources = crate::session::test_resources::mock::MockSessionResources::new();
     resources.register_bound_session(PARENT, CWD);
