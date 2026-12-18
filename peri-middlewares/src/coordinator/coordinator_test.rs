@@ -366,6 +366,8 @@ fn active_mode_retains_skill_tools_and_removes_untracked_dispatch() {
         "BoardStatus",
         "on each Goal reminder",
         "view=result, taskId and epoch",
+        "stored in full without truncation",
+        "pagination only splits the stored text for reading",
         "only for uncovered work",
         "BoardReport",
         "stable requestId",
@@ -380,6 +382,7 @@ fn active_mode_retains_skill_tools_and_removes_untracked_dispatch() {
     ] {
         assert!(contribution.contains(rule), "missing {rule}");
     }
+    assert!(!contribution.contains("truncated result"), "{contribution}");
     let before = names(&catalog);
     futures::executor::block_on(middleware.before_reason_catalog(&mut catalog)).unwrap();
     assert_eq!(before, names(&catalog));
