@@ -61,12 +61,38 @@ pub(super) fn project_items(
                 }
             }
             "reasoning" => {
-                for part in required_array(item, "summary")? {
+                let summary: &[Value] = required_array(item, "summary")?;
+                for part in summary {
                     if required_string(part, "type")? != "summary_text" {
                         return Err(request::invalid(
                             "Unsupported Responses reasoning summary type",
                         ));
                     }
+                }
+                let content_parts: &[Value] = match item.get("content").filter(|value| !value.is_null()) {
+                    Some(value) => value.as_array().map(Vec::as_slice).ok_or_else(|| {
+                        request::invalid("Responses reasoning content must be an array")
+                    })?,
+                    None => &[],
+                };
+                for part in content_parts {
+                    if required_string(part, "type")? != "reasoning_text" {
+                        return Err(request::invalid(
+                            "Unsupported Responses reasoning content type",
+                        ));
+                    }
+                }
+                let has_reasoning_text = content_parts.iter().any(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                });
+                let parts = if has_reasoning_text {
+                    content_parts
+                } else {
+                    summary
+                };
+                for part in parts {
                     content.push(ContentBlock::reasoning(required_string_allow_empty(
                         part, "text",
                     )?));

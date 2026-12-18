@@ -541,6 +541,46 @@ fn reasoning_summary_stream_and_encrypted_item_survive_completion() {
 }
 
 #[test]
+fn raw_reasoning_text_stream_projects_reasoning_content() {
+    let (decode, _) = decoder();
+    let item = json!({
+        "type":"reasoning","id":"r","status":"completed","summary":[],
+        "content":[{"type":"reasoning_text","text":"think step"}]
+    });
+    let mut events = Vec::new();
+    for event in [
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"r","summary":[],"content":[]}}),
+        json!({"type":"response.content_part.added","output_index":0,"item_id":"r","content_index":0,"part":{"type":"reasoning_text","text":""}}),
+        json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","content_index":0,"delta":"think "}),
+        json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","content_index":0,"delta":"step"}),
+        json!({"type":"response.reasoning_text.done","output_index":0,"item_id":"r","content_index":0,"text":"think step"}),
+        json!({"type":"response.content_part.done","output_index":0,"item_id":"r","content_index":0,"part":{"type":"reasoning_text","text":"think step"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item.clone()}),
+        completed(vec![item]),
+    ] {
+        events.extend(feed(&decode, event).unwrap());
+    }
+    let reasoning: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelStreamEvent::ReasoningDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "think step");
+    let Some(ModelStreamEvent::Completed(result)) = events.last() else {
+        panic!("completed expected")
+    };
+    let ModelMessage::Assistant { content, .. } = result.message() else {
+        unreachable!()
+    };
+    assert!(content.iter().any(|block| matches!(
+        block,
+        crate::ContentBlock::Reasoning { text, .. } if text == "think step"
+    )));
+}
+
+#[test]
 fn completed_compacted_output_recovers_only_finished_stream_items() {
     let (decode, eof) = decoder();
     let reasoning = json!({"type":"reasoning","id":"reason_0","status":"completed","summary":[{"type":"summary_text","text":"checked"}],"encrypted_content":"cipher"});

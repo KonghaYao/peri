@@ -12,7 +12,7 @@ pub(super) struct StreamItem {
     identity: Value,
     pub index: usize,
     kind: String,
-    parts: BTreeMap<usize, (String, String)>,
+    parts: BTreeMap<(&'static str, usize), (String, String)>,
     arguments: String,
     done: Option<Value>,
 }
@@ -163,7 +163,7 @@ impl StreamItem {
         self.ensure_live()?;
         let valid = match self.kind.as_str() {
             "message" => matches!(part_kind, "output_text" | "refusal"),
-            "reasoning" => part_kind == "summary_text",
+            "reasoning" => matches!(part_kind, "summary_text" | "reasoning_text"),
             _ => false,
         };
         if !valid {
@@ -171,9 +171,10 @@ impl StreamItem {
                 "Responses delta kind does not match its output item",
             ));
         }
+        let channel = part_channel(&self.kind, part_kind);
         let part = self
             .parts
-            .entry(index)
+            .entry((channel, index))
             .or_insert_with(|| (part_kind.to_owned(), String::new()));
         if part.0 != part_kind {
             return Err(request::invalid(
@@ -221,7 +222,7 @@ impl StreamItem {
         self.ensure_live()?;
         let emitted = self
             .parts
-            .get(&index)
+            .get(&(part_channel(&self.kind, kind), index))
             .map(|part| part.1.as_str())
             .unwrap_or("");
         let suffix = text
@@ -260,30 +261,58 @@ impl StreamItem {
         if self.kind == "function_call" {
             return self.arguments_done(response::required_string_allow_empty(item, "arguments")?);
         }
-        let field = if self.kind == "message" {
-            "content"
+        let mut events = Vec::new();
+        if self.kind == "message" {
+            let parts = response::required_array(item, "content")?;
+            self.reconcile_parts(parts, "content", None, &mut events)?;
         } else {
-            "summary"
-        };
-        let parts = response::required_array(item, field)?;
-        if self.parts.keys().any(|index| *index >= parts.len()) {
+            let summary = response::required_array(item, "summary")?;
+            self.reconcile_parts(summary, "summary", Some("summary_text"), &mut events)?;
+            if let Some(content) = item.get("content").filter(|value| !value.is_null()) {
+                let content = content.as_array().ok_or_else(|| {
+                    request::invalid("Responses reasoning content must be an array")
+                })?;
+                self.reconcile_parts(
+                    content,
+                    "content",
+                    Some("reasoning_text"),
+                    &mut events,
+                )?;
+            }
+        }
+        Ok(events)
+    }
+
+    fn reconcile_parts(
+        &mut self,
+        parts: &[Value],
+        channel: &'static str,
+        expected_kind: Option<&str>,
+        events: &mut Vec<ModelStreamEvent>,
+    ) -> ModelResult<()> {
+        if self
+            .parts
+            .keys()
+            .any(|(part_channel, index)| *part_channel == channel && *index >= parts.len())
+        {
             return Err(request::invalid(
                 "Responses snapshot omitted previously emitted content",
             ));
         }
-        let mut events = Vec::new();
-        {
-            let indexed_parts = parts.iter().enumerate();
-            for (index, part) in indexed_parts {
-                let kind = response::required_string(part, "type")?;
-                let text = response::required_string_allow_empty(
-                    part,
-                    if kind == "refusal" { "refusal" } else { "text" },
-                )?;
-                events.extend(self.part_done(index, kind, text)?);
+        for (index, part) in parts.iter().enumerate() {
+            let kind = response::required_string(part, "type")?;
+            if expected_kind.is_some_and(|expected| expected != kind) {
+                return Err(request::invalid(
+                    "Unsupported Responses reasoning part type",
+                ));
             }
+            let text = response::required_string_allow_empty(
+                part,
+                if kind == "refusal" { "refusal" } else { "text" },
+            )?;
+            events.extend(self.part_done(index, kind, text)?);
         }
-        Ok(events)
+        Ok(())
     }
 
     fn ensure_live(&self) -> ModelResult<()> {
@@ -320,6 +349,14 @@ impl StreamItem {
             name: None,
             arguments_delta: delta.to_owned(),
         }]
+    }
+}
+
+fn part_channel(kind: &str, part_kind: &str) -> &'static str {
+    if kind == "reasoning" && part_kind == "summary_text" {
+        "summary"
+    } else {
+        "content"
     }
 }
 
