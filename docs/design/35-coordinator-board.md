@@ -93,6 +93,6 @@
 
 ## 界面
 
-主对话、Board、输入框和状态栏依次排列。点击标题任意位置展开或收起，收起只请求摘要。展开后按需查看任务、成员与收件箱；任务列表点击列头切换按状态或编号排序，任务详情只展示活动日志，不展示讨论。无独立命令或快捷键。界面通过 ACP 的 `board/summary`、`board/tasks`、`board/members`、`board/inbox` 提供查询，`board/changed` 提示刷新。界面人类操作限 `board/unblock`、`board/reopen`。切换会话或缩放后应使用新的数据与鼠标命中范围。
+主对话、Board、输入框和状态栏依次排列。点击标题任意位置展开或收起，收起只请求摘要。标题行显示任务总数与非零状态计数，收起时优先保留阻塞与进行中；宽度不足时这两项改用与任务行一致的图标、数字和配色，不被其他计数挤掉。展开后按需查看任务、成员与收件箱；任务列表点击列头切换按状态或编号排序，任务详情只展示活动日志，不展示讨论。无独立命令或快捷键。界面通过 ACP 的 `board/summary`、`board/tasks`、`board/members`、`board/inbox` 提供查询，`board/changed` 提示刷新。界面人类操作限 `board/unblock`、`board/reopen`。切换会话或缩放后应使用新的数据与鼠标命中范围。
 
 [验收清单](../verification/board-dogfood.md) · [架构](01-architecture.md) · [设计目录](README.md)
