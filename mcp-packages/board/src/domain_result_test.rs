@@ -1,6 +1,6 @@
 use super::{Domain, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 struct Board {
@@ -173,32 +173,65 @@ async fn oversized_result_is_persisted_verbatim_and_recorded_with_path_and_prefi
     assert!(name.contains(&claim_key), "{name}");
 }
 
+#[test]
+fn long_absolute_path_falls_back_to_board_relative_location() {
+    let board_dir = std::env::temp_dir()
+        .join("a".repeat(220))
+        .join("b".repeat(220));
+    let name = "task-1-epoch-1-claim.txt";
+    let path = board_dir.join("results").join(name);
+    assert!(path.is_absolute(), "{path:?}");
+    assert!(
+        path.to_string_lossy().encode_utf16().count() > super::results::MAX_PATH_UTF16,
+        "{path:?}"
+    );
+    let location = super::results::display_path(&path, &board_dir, super::results::MAX_PATH_UTF16);
+    let relative = Path::new(&location);
+    assert!(!relative.is_absolute(), "{location}");
+    assert_eq!(relative, Path::new("results").join(name));
+}
+
+#[test]
+fn long_absolute_path_outside_board_falls_back_to_file_name() {
+    let board_dir = std::env::temp_dir().join("a".repeat(220)).join("board");
+    let path = std::env::temp_dir()
+        .join("b".repeat(220))
+        .join("c".repeat(220))
+        .join("task-9-epoch-2-claim.txt");
+    assert!(
+        path.to_string_lossy().encode_utf16().count() > super::results::MAX_PATH_UTF16,
+        "{path:?}"
+    );
+    let location = super::results::display_path(&path, &board_dir, super::results::MAX_PATH_UTF16);
+    assert_eq!(location, "task-9-epoch-2-claim.txt");
+}
+
 #[tokio::test]
-async fn long_absolute_path_falls_back_to_board_relative_location() {
+async fn record_uses_board_relative_location_when_absolute_path_exceeds_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("a".repeat(170)).join("b".repeat(170));
-    std::fs::create_dir_all(&root).unwrap();
-    let app = Domain::open(&root).await.unwrap();
-    let b = Board { app, dir };
-    let task = b.create().await;
-    let ticket = b.claim(&task).await;
-    let content = format!("long-path {}", "q".repeat(1100));
-    b.complete(&ticket, &content).await;
-    let thread = b.thread(&ticket).await;
-    let record = thread["tasks"][0]["result"].as_str().unwrap();
-    let marker = record.split_once('\n').unwrap().0;
-    let location = marker
-        .split_once("full result saved to ")
-        .unwrap()
-        .1
-        .strip_suffix(']')
+    let files = super::journal::ProjectFiles::open(dir.path())
+        .await
         .unwrap();
-    assert!(!std::path::Path::new(location).is_absolute(), "{location}");
-    assert!(location.starts_with("results/task-"), "{location}");
-    let saved = root.join(location);
-    assert!(saved.to_string_lossy().encode_utf16().count() > 400);
-    assert_eq!(std::fs::read_to_string(saved).unwrap(), content);
-    assert!(record.encode_utf16().count() <= 1000);
+    let content = format!("long-path {}", "q".repeat(1100));
+    let units = content.encode_utf16().count();
+    let record =
+        super::results::record_with_path_limit(&files, "7", "claim-key", 2, &content, 1).await;
+    assert!(record.encode_utf16().count() <= 1000, "{record}");
+    assert!(
+        record.contains(&format!("{units} UTF-16 units")),
+        "{record}"
+    );
+    let location = saved_path(&record);
+    assert!(!location.is_absolute(), "{location:?}");
+    assert_eq!(location.parent(), Some(Path::new("results")));
+    assert_eq!(
+        location.file_name().unwrap(),
+        "task-7-epoch-2-claim-key.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(&location)).unwrap(),
+        content
+    );
 }
 
 #[tokio::test]

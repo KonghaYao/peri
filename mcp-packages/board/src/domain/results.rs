@@ -11,7 +11,7 @@ use tokio::task::spawn_blocking;
 pub(super) const MAX_RESULT_UTF16: usize = 1000;
 /// Keep the marker plus path readable before spending the remaining budget on
 /// the prefix summary. Longer absolute paths fall back to a board-relative path.
-const MAX_PATH_UTF16: usize = 400;
+pub(super) const MAX_PATH_UTF16: usize = 400;
 const FAILURE_REASON_UTF16: usize = 240;
 
 fn utf16_len(text: &str) -> usize {
@@ -30,9 +30,9 @@ fn truncate_utf16(text: &str, max_units: usize) -> &str {
     text
 }
 
-fn display_path(path: &Path, board_dir: &Path) -> String {
+pub(super) fn display_path(path: &Path, board_dir: &Path, max_path_utf16: usize) -> String {
     let absolute = path.to_string_lossy().into_owned();
-    if utf16_len(&absolute) <= MAX_PATH_UTF16 {
+    if utf16_len(&absolute) <= max_path_utf16 {
         return absolute;
     }
     path.strip_prefix(board_dir)
@@ -140,6 +140,19 @@ pub(super) async fn record(
     epoch: u64,
     result: &str,
 ) -> String {
+    record_with_path_limit(files, task_id, claim_key, epoch, result, MAX_PATH_UTF16).await
+}
+
+/// `max_path_utf16` is injectable so tests can exercise path fallback without
+/// creating an OS-length directory that Windows SQLite cannot open.
+pub(super) async fn record_with_path_limit(
+    files: &ProjectFiles,
+    task_id: &str,
+    claim_key: &str,
+    epoch: u64,
+    result: &str,
+    max_path_utf16: usize,
+) -> String {
     let content = result.trim();
     if content.is_empty() {
         return String::new();
@@ -150,7 +163,7 @@ pub(super) async fn record(
     }
     let board_dir = files.dir();
     let (dir, path) = result_paths(board_dir, task_id, claim_key, epoch);
-    let location = display_path(&path, board_dir);
+    let location = display_path(&path, board_dir, max_path_utf16);
     match write_result(dir, path, result.to_owned()).await {
         Ok(_) => assemble(
             format!("[truncated: {units} UTF-16 units; full result saved to {location}]"),
