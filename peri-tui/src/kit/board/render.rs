@@ -15,7 +15,7 @@ use unicode_width::UnicodeWidthStr;
 pub(super) struct Targets {
     pub generation: u64,
     clicks: Vec<(usize, Range<usize>, Action)>,
-    scroll: Vec<(Range<usize>, bool, usize)>,
+    scroll: Vec<(Range<usize>, bool, usize, usize)>,
 }
 
 impl Targets {
@@ -28,7 +28,8 @@ impl Targets {
     }
 
     pub fn scroll(&self, view: &mut View, y: usize, down: bool) {
-        let Some((_, detail, max)) = self.scroll.iter().find(|(range, _, _)| range.contains(&y))
+        let Some((_, detail, max, step)) =
+            self.scroll.iter().find(|(range, ..)| range.contains(&y))
         else {
             return;
         };
@@ -39,9 +40,9 @@ impl Targets {
         };
         let bounded = page.offset.min(*max);
         page.offset = if down {
-            bounded.saturating_add(2).min(*max)
+            bounded.saturating_add(*step).min(*max)
         } else {
-            bounded.saturating_sub(2)
+            bounded.saturating_sub(*step)
         };
     }
 }
@@ -550,7 +551,7 @@ fn window(frame: &mut Frame, rows: Vec<Row>, count: usize, offset: usize, detail
         frame
             .targets
             .scroll
-            .push((start..frame.lines.len(), detail, max));
+            .push((start..frame.lines.len(), detail, max, count.clamp(1, 2)));
     }
 }
 
