@@ -113,10 +113,18 @@ impl Operation<'_> {
         if !matches!(view, "summary" | "tasks") {
             return Err(invalid("unknown BoardStatus view"));
         }
+        let plan_id = if view == "tasks" && self.args.get("planId").is_some() {
+            Some(required(self.args, "planId")?)
+        } else {
+            None
+        };
         let channel = self.args["channel"].as_str().filter(|c| !c.is_empty());
         let query = channel.map(TaskQuery::new).unwrap_or_default();
         let mut entries = self.list(query).await?;
         entries.retain(|row| self.journal.published(&row.message));
+        if let Some(plan_id) = plan_id {
+            entries.retain(|row| label(&row.message, PLAN) == plan_id);
+        }
         let mut counts = json!({"total":entries.len(),"failed":0,"blocked":0,"claimed":0,"ready":0,"waiting":0,"completed":0,"canceled":0});
         for row in &entries {
             let n = &mut counts[meta(&row.message)?.state.as_str()];

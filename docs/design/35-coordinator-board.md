@@ -67,7 +67,7 @@
 | Wire 名 | 操作 |
 | --- | --- |
 | `BoardPlan` | 发布任务、依赖、分配对象和标签。计划回执只确认发布。 |
-| `BoardStatus` | 读取 `summary`、`tasks`、`thread`、`members`、`inbox`。按返回的 cursor 分页，讨论需要 taskId。 |
+| `BoardStatus` | 读取 `summary`、`tasks`、`thread`、`members`、`inbox`。`tasks` 可用 `planId` 只返回该计划的任务，其他视图忽略 `planId`。按返回的 cursor 分页，讨论需要 taskId。 |
 | `BoardControl` | `assign`、`block`、`unblock`、`reopen`、`cancel`、`needs` 调整任务。`pause` 和 `resume` 控制所属计划的新派工；暂停只阻止新派工，异常与完成通知仍会投递。 |
 | `BoardMembers` | `add`、`remove`、`list` 管理持久员工。移除前移交未完工作和问题。 |
 | `BoardMessage` | 向指定任务回复，可提及登记员工。重试沿用 requestId。 |

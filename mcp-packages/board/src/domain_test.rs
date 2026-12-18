@@ -327,6 +327,123 @@ async fn large_graph_roundtrip_counts_pages_and_cross_batch_ids() {
 }
 
 #[tokio::test]
+async fn tasks_status_filters_by_plan_id() {
+    let b = Board::new().await;
+    let first = b
+        .create(json!([
+            {"key":"a","text":"first plan one"},
+            {"key":"b","text":"first plan two"}
+        ]))
+        .await;
+    let second = b
+        .ok(
+            "BoardPlan",
+            json!({"requestId":"r2","tasks":[{"key":"c","text":"second plan"}]}),
+        )
+        .await;
+    let first_ids: Vec<_> = first
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    let page = b
+        .ok("BoardStatus", json!({"view":"tasks","planId":"r1"}))
+        .await;
+    assert_eq!(page["counts"]["total"], 2);
+    let ids: Vec<_> = page["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, first_ids);
+    assert!(page["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["planId"] == "r1"));
+    let other = b
+        .ok("BoardStatus", json!({"view":"tasks","planId":"r2"}))
+        .await;
+    assert_eq!(other["counts"]["total"], 1);
+    assert_eq!(other["tasks"][0]["id"], second["tasks"][0]["id"]);
+    let missing = b
+        .ok("BoardStatus", json!({"view":"tasks","planId":"missing"}))
+        .await;
+    assert_eq!(missing["counts"]["total"], 0);
+    assert_eq!(missing["tasks"], json!([]));
+    assert_eq!(missing["cursor"], "");
+    let all = b.ok("BoardStatus", json!({"view":"tasks"})).await;
+    assert_eq!(all["counts"]["total"], 3);
+    assert_eq!(all["tasks"].as_array().unwrap().len(), 3);
+    let summary = b
+        .ok("BoardStatus", json!({"view":"summary","planId":"missing"}))
+        .await;
+    assert_eq!(summary["counts"]["total"], 3);
+    assert!(b
+        .request("BoardStatus", json!({"view":"tasks","planId":""}))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn tasks_status_plan_id_composes_with_state_and_cursor() {
+    let b = Board::new().await;
+    let rows = b
+        .create(json!([
+            {"key":"a","text":"ready one"},
+            {"key":"b","text":"finished"},
+            {"key":"c","text":"ready two"}
+        ]))
+        .await;
+    let other = b
+        .ok(
+            "BoardPlan",
+            json!({"requestId":"r2","tasks":[{"key":"d","text":"other plan"}]}),
+        )
+        .await;
+    let finished = b.claim(&rows[1]).await;
+    b.complete(&finished, "done").await;
+    let completed = b
+        .ok(
+            "BoardStatus",
+            json!({"view":"tasks","planId":"r1","state":"completed"}),
+        )
+        .await;
+    assert_eq!(completed["counts"]["total"], 3);
+    assert_eq!(completed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(completed["tasks"][0]["id"], rows[1]["id"]);
+    let first = b
+        .ok(
+            "BoardStatus",
+            json!({"view":"tasks","planId":"r1","state":"ready","limit":1}),
+        )
+        .await;
+    let first_id = first["tasks"][0]["id"].as_str().unwrap().to_owned();
+    assert_ne!(first["cursor"], "");
+    let rest = b
+        .ok(
+            "BoardStatus",
+            json!({"view":"tasks","planId":"r1","state":"ready","limit":1,"cursor":first["cursor"]}),
+        )
+        .await;
+    assert_eq!(rest["cursor"], "");
+    let mut seen = vec![
+        first_id,
+        rest["tasks"][0]["id"].as_str().unwrap().to_owned(),
+    ];
+    seen.sort();
+    let mut expected = vec![
+        rows[0]["id"].as_str().unwrap().to_owned(),
+        rows[2]["id"].as_str().unwrap().to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(seen, expected);
+    assert!(!seen.contains(&other["tasks"][0]["id"].as_str().unwrap().to_owned()));
+}
+
+#[tokio::test]
 async fn sixteen_contractor_slots_cap_parallel_implementations() {
     let b = Board::new().await;
     let tasks = b

@@ -41,9 +41,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                 }
             }}
         }), &["requestId","tasks"]),
-        tool("BoardStatus","Read the project summary, tasks, task thread, members or Coordinator inbox. Follow the returned cursor until empty. Thread requires taskId.", json!({
+        tool("BoardStatus","Read the project summary, tasks, task thread, members or Coordinator inbox. tasks accepts planId to return only that plan's tasks; other views ignore planId. Follow the returned cursor until empty. Thread requires taskId.", json!({
             "view":{"enum":["summary","tasks","thread","members","inbox"]},
-            "taskId":id,"channel":id,"cursor":{"type":"string"},"sort":{"enum":["id","state"]},
+            "taskId":id,"planId":id,"channel":id,"cursor":{"type":"string"},"sort":{"enum":["id","state"]},
             "state":{"enum":["all","ready","waiting","claimed","blocked","failed","completed","canceled"]},
             "limit":{"type":"integer","minimum":1,"maximum":200}
         }),&[]),
