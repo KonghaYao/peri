@@ -83,6 +83,22 @@ fn blocked(reason: &str) -> Report {
     }
 }
 
+fn renewal_rejected(reply: &Value, receipt: &Value) -> Option<&'static str> {
+    match reply.get("active") {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => return Some("lease inactive"),
+        Some(_) => return Some("invalid active field"),
+        None => return Some("missing active field"),
+    }
+    if reply.get("taskId") != receipt.get("taskId") {
+        return Some("taskId mismatch");
+    }
+    if reply.get("epoch") != receipt.get("epoch") {
+        return Some("epoch mismatch");
+    }
+    None
+}
+
 const MAX_RESULT_UTF16: usize = 1000;
 const FAILURE_RETRY_HINT: &str =
     "Coordinator: check the workspace for uncommitted changes or existing commits before retrying.";
@@ -303,29 +319,24 @@ impl Execution {
             }
             // Failing closed also handles an expired or revoked grant. Do not
             // wait for the old agent to finish before revoking its authority.
-            match self.client.call("BoardRenew", receipt.clone()).await {
-                Ok(reply) if reply["active"] != false => {}
-                Ok(_) => {
-                    if submission.finished() {
-                        return None;
-                    }
-                    return None;
-                }
+            let unconfirmed = match self.client.call("BoardRenew", receipt.clone()).await {
+                Ok(reply) => renewal_rejected(&reply, receipt).map(str::to_owned),
                 Err(err) if err.contains("claim_lost") => {
                     if submission.finished() {
                         return None;
                     }
                     return None;
                 }
-                Err(err) => {
-                    warn!(error = %err, task_id = %grant.task_id, "Board lease renewal unconfirmed");
-                    if submission.finished() {
-                        return None;
-                    }
-                    return Some(blocked(
-                        "Lease renewal unconfirmed. Check partial changes before retrying.",
-                    ));
+                Err(err) => Some(err),
+            };
+            if let Some(reason) = unconfirmed {
+                warn!(error = %reason, task_id = %grant.task_id, "Board lease renewal unconfirmed");
+                if submission.finished() {
+                    return None;
                 }
+                return Some(blocked(
+                    "Lease renewal unconfirmed. Check partial changes before retrying.",
+                ));
             }
         }
     }

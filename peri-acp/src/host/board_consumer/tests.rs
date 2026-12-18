@@ -33,6 +33,7 @@ struct Wire {
     ready: AtomicBool,
     rejected_claim: AtomicBool,
     result_error: Mutex<Option<String>>,
+    renew_reply: Mutex<Option<Value>>,
 }
 
 impl Wire {
@@ -162,7 +163,12 @@ impl McpPoolPort for Wire {
                 if self.lose_lease.load(Ordering::SeqCst) {
                     return Err("claim_lost".into());
                 }
-                json!({"accepted":true})
+                if let Some(reply) = self.renew_reply.lock().clone() {
+                    return Ok(reply.to_string());
+                }
+                let task_id = args["taskId"].clone();
+                let epoch = args["epoch"].clone();
+                json!({"taskId":task_id,"epoch":epoch,"active":true,"until":0})
             }
             "BoardResult" => {
                 if let Some(error) = self.result_error.lock().take() {
@@ -418,6 +424,65 @@ async fn long_claim_renews_until_lost_then_cancels_the_worker() {
     assert_eq!(f.wire.arguments("BoardRenew")[1], renewed);
     assert!(f.wire.arguments("BoardResult").is_empty());
     consumer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_or_mismatched_renew_replies_fail_closed() {
+    let cases = [
+        (
+            "inactive",
+            json!({"taskId":"7","epoch":3,"active":false,"until":0}),
+        ),
+        ("missing-active", json!({"taskId":"7","epoch":3,"until":0})),
+        (
+            "non-boolean-active",
+            json!({"taskId":"7","epoch":3,"active":"true","until":0}),
+        ),
+        (
+            "null-active",
+            json!({"taskId":"7","epoch":3,"active":null,"until":0}),
+        ),
+        (
+            "task-mismatch",
+            json!({"taskId":"8","epoch":3,"active":true,"until":0}),
+        ),
+        (
+            "epoch-mismatch",
+            json!({"taskId":"7","epoch":4,"active":true,"until":0}),
+        ),
+        (
+            "missing-task-id",
+            json!({"epoch":3,"active":true,"until":0}),
+        ),
+        (
+            "missing-epoch",
+            json!({"taskId":"7","active":true,"until":0}),
+        ),
+    ];
+    for (label, reply) in cases {
+        let f = Fixture::new(json!("ignored"));
+        f.model.wait.store(true, Ordering::SeqCst);
+        *f.wire.renew_reply.lock() = Some(reply);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_claim(&f, "implementation", &format!("claim-{label}")),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{label}: invalid renewal must not continue execution"));
+        assert!(outcome.is_ok(), "{label}: {outcome:?}");
+        assert!(f.model.forgotten.load(Ordering::SeqCst), "{label}");
+        assert_eq!(f.wire.arguments("BoardRenew").len(), 1, "{label}");
+        let results = f.wire.arguments("BoardResult");
+        assert_eq!(results.len(), 1, "{label}");
+        assert_eq!(results[0]["status"], "blocked", "{label}");
+        assert_eq!(
+            results[0]["result"],
+            "Lease renewal unconfirmed. Check partial changes before retrying.",
+            "{label}"
+        );
+        assert_eq!(f.model.params.lock().len(), 1, "{label}");
+        assert!(f.wire.arguments("BoardRelease").is_empty(), "{label}");
+    }
 }
 
 #[test]
