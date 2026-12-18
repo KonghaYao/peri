@@ -41,9 +41,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                 }
             }}
         }), &["requestId","tasks"]),
-        tool("BoardStatus","Read the project summary, tasks, task thread, members or Coordinator inbox. tasks accepts planId to return only that plan's tasks; other views ignore planId. Follow the returned cursor until empty. Thread requires taskId.", json!({
-            "view":{"enum":["summary","tasks","thread","members","inbox"]},
-            "taskId":id,"planId":id,"channel":id,"cursor":{"type":"string"},"sort":{"enum":["id","state"]},
+        tool("BoardStatus","Read the project summary, tasks, thread, members or Coordinator inbox. For tasks, planId selects a plan in this session. Thread requires taskId. For a truncated result, the owning Coordinator can read view=result with taskId and epoch. Concatenate the returned result strings, passing the cursor until empty. Result pages have a fixed byte limit.", json!({
+            "view":{"enum":["summary","tasks","thread","result","members","inbox"]},
+            "taskId":id,"epoch":{"type":"integer","minimum":1},"planId":id,"channel":id,"cursor":{"type":"string"},"sort":{"enum":["id","state"]},
             "state":{"enum":["all","ready","waiting","claimed","blocked","failed","completed","canceled"]},
             "limit":{"type":"integer","minimum":1,"maximum":200}
         }),&[]),

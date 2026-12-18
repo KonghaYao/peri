@@ -1,7 +1,7 @@
 //! Scheduler policy on top of rs-board snapshots. Poll only suggests candidates;
 //! claiming recomputes all restrictions under the same project gate.
 use super::{invalid, key, label, meta, profile_of, Operation, Result, PLAN, SESSION};
-use rs_board::{Message, TaskQuery, TaskState, TaskSummary};
+use rs_board::{Message, TaskState, TaskSummary};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -159,12 +159,9 @@ impl<'a> Capacity<'a> {
 }
 
 impl Operation<'_> {
-    pub(super) async fn poll(&mut self) -> Result<Value> {
-        self.resume_batches().await?;
-        self.finish_delegations().await?;
-        let mut rows = self.list(TaskQuery::default()).await?;
-        self.finish_cancellations(&mut rows).await?;
-        self.reconcile_expired(&mut rows).await?;
+    pub(super) fn poll(&mut self) -> Result<Value> {
+        let mut rows = self.list(None)?;
+        self.reconcile_expired(&mut rows)?;
         let capacity = Capacity::snapshot(self, &rows)?;
         let mut plans: BTreeMap<&str, Vec<&Message>> = BTreeMap::new();
         let mut tasks = Vec::new();

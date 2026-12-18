@@ -116,7 +116,7 @@ peri-mcp-web = { path = "mcp-packages/web" }
 peri-mcp-artifact = { path = "mcp-packages/artifact" }
 peri-mcp-cron = { path = "mcp-packages/cron" }
 peri-mcp-board = { path = "mcp-packages/board" }
-rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.90.0", features = ["local"] }
+rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.91.0", features = ["local"] }
 peri-mcp-monitor = { path = "mcp-packages/monitor" }
 peri-mcp-workspace = { path = "mcp-packages/workspace" }
 peri-mcp-workflow = { path = "mcp-packages/workflow" }

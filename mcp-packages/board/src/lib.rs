@@ -5,6 +5,7 @@ mod factory;
 mod input;
 mod schema;
 mod server;
+mod storage;
 
 pub use domain::{actors_conflict, is_read_only_kind};
 pub use input::BoardInstanceInput;

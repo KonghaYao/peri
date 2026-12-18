@@ -419,3 +419,45 @@ async fn same_employee_runs_one_task_while_other_actors_run_concurrently() {
     let second = call(&s, "BoardClaim", json!({"taskId":ids[1],"claimId":"a2"})).await;
     assert_eq!(second["actor"], "alice");
 }
+
+#[tokio::test]
+async fn only_the_owning_coordinator_can_read_full_result_pages() {
+    let tmp = TempDir::new().unwrap();
+    let owner = server(&tmp, "primary");
+    call(&owner, "BoardConsumerReady", json!({"ready":true})).await;
+    let plan = call(
+        &owner,
+        "BoardPlan",
+        json!({
+            "requestId":"plan", "tasks":[{"key":"job", "text":"collect evidence"}]
+        }),
+    )
+    .await;
+    let id = &plan["tasks"][0]["id"];
+    let grant = call(&owner, "BoardClaim", json!({"taskId":id, "claimId":"run"})).await;
+    let text = "repeat ".repeat(240);
+    call(
+        &owner,
+        "BoardResult",
+        json!({
+            "taskId":id, "epoch":grant["epoch"], "claimId":"run",
+            "status":"completed", "result":text, "runId":"agent"
+        }),
+    )
+    .await;
+    let args = json!({"view":"result", "taskId":id, "epoch":grant["epoch"]});
+    for caller in [Caller::Human, Caller::Consumer] {
+        assert!(owner
+            .invoke("BoardStatus", args.clone(), caller)
+            .await
+            .is_err());
+    }
+    let other = server(&tmp, "secondary");
+    assert!(other
+        .invoke("BoardStatus", args.clone(), Caller::Coordinator)
+        .await
+        .is_err());
+    assert_eq!(call(&owner, "BoardStatus", args).await["result"], text);
+    call(&other, "BoardClose", json!({})).await;
+    call(&owner, "BoardClose", json!({})).await;
+}
