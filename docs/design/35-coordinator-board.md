@@ -54,7 +54,7 @@
 | --- | --- |
 | [中间件](../../peri-middlewares/src/coordinator/mod.rs) | 在最终工具面、发现索引和调用目标使用同一过滤规则。主 Agent 保留澄清、上下文、技能与工具代理，只能通过本地 Goal 和受信 Board 进行目标管理与派工。禁止直接委派 Agent、Workflow、监控和同名外部 MCP。 |
 | [声明与路由](23-mcp-builtin-routing.md) | builtin `peri` 的 `board` 依赖 `workspace`。Child 和 Workflow 均不继承。服务端核对发起会话，人类请求和消费者各由宿主绑定独立的元数据，工具参数无权选择身份。 |
-| [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行，并用[固定补丁](../../patches/README.md)解除结果、原因与线程回复的长度限制（不改表结构或 wire 格式，任务说明仍限 10k UTF-16 单位、取消原因仍限 1000）。宿主给出已确认的本地根和会话。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。 |
+| [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行，并用[固定补丁](../../patches/README.md)解除结果、原因与线程回复的长度限制（不改表结构或 wire 格式，任务说明仍限 10k UTF-16 单位、取消原因仍限 1000）。宿主给出已确认的本地根和会话，对人类经 ACP `board/reply` 提交的回复正文不另设长度上限，只校验非空与无 NUL。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。 |
 | [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes` 并读取初始快照，先声明就绪（`BoardConsumerReady(true)`），再执行基线复核与认领。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
 | [TUI](../../peri-tui/src/kit/board) | 只消费 ACP 视图和受限操作。数据和密钥留在包与宿主边界内。 |
 
@@ -80,7 +80,7 @@
 | `BoardStatus` | 读取 `summary`、`tasks`、`thread`、`members`、`inbox`、`result`。任务结果与线程证据按自由长度完整保存，不截断。`tasks` 的 `planId` 筛选限定在当前会话。讨论需要 `taskId`。仅所属 Coordinator 可凭 `taskId` 和 `epoch` 分页读取已结算尝试的存储原文；分页只是传输与读取方式。 |
 | `BoardControl` | `assign`、`block`、`unblock`、`reopen`、`cancel`、`needs` 调整任务。`pause` 和 `resume` 控制所属计划的新派工；暂停只阻止新派工，异常与完成通知仍会投递。`cancelPlan` 取消所属计划的未完成任务，保留已完成项并停止后续派工。 |
 | `BoardMembers` | `add`、`remove`、`list` 管理持久员工。移除前移交未完工作和问题。 |
-| `BoardMessage` | 向指定任务回复，可提及登记员工。重试沿用 requestId。 |
+| `BoardMessage` | 向指定任务回复，可提及登记员工。重试沿用 requestId。回复正文按自由长度保存，仅拒绝空白与 NUL。 |
 | `BoardReport` | 在指定任务留下证据。追加证据不改变租约结算。 |
 
 ## 同一执行器的两种协作方式

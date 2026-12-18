@@ -526,3 +526,47 @@ async fn only_the_owning_coordinator_can_read_full_result_pages() {
     call(&other, "BoardClose", json!({})).await;
     call(&owner, "BoardClose", json!({})).await;
 }
+
+#[tokio::test]
+async fn human_reply_keeps_over_16k_text_without_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let s = server(&tmp, "a");
+    call(&s, "BoardConsumerReady", json!({"ready":true})).await;
+    let plan = call(
+        &s,
+        "BoardPlan",
+        json!({"requestId":"p","tasks":[{"key":"work","text":"write"}]}),
+    )
+    .await;
+    let task = plan["tasks"][0]["id"].clone();
+    let text = format!("reply\n{}", "界".repeat(10_001));
+    assert!(text.len() > 16_384);
+    assert!(text.encode_utf16().count() > 10_000);
+    let message = s
+        .invoke(
+            "BoardMessage",
+            json!({"taskId":task,"requestId":"long","text":text}),
+            Caller::Human,
+        )
+        .await
+        .unwrap();
+    assert_eq!(message["text"], text);
+    let thread = call(&s, "BoardStatus", json!({"view":"thread","taskId":task})).await;
+    let posted = thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["text"] == text)
+        .expect("long reply must be stored intact");
+    assert_eq!(posted["actor"], crate::factory::HUMAN);
+    let error = s
+        .invoke(
+            "BoardMessage",
+            json!({"taskId":task,"requestId":"nul","text":"bad\0text"}),
+            Caller::Human,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("NUL"), "{error}");
+    call(&s, "BoardClose", json!({})).await;
+}
