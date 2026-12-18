@@ -5,7 +5,6 @@ mod execution;
 mod protocol;
 mod submit;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -16,14 +15,13 @@ use peri_acp_types::session::InboxHandle;
 use peri_acp_types::workflow::AgentExecutor;
 use peri_agent::session::async_router::AsyncRouter;
 use serde_json::json;
-use tokio::task::{Id, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use uuid::Uuid;
 
 use self::execution::Execution;
 use self::protocol::{Client, Page};
 use super::interaction_router::SessionInteractionRouter;
+use super::task_consumer::jobs::{Departure, Scheduler};
 
 // Local backpressure. The project allowance in BoardClaim can be smaller
 // and remains authoritative across concurrent sessions.
@@ -45,21 +43,18 @@ struct Driver {
     session: String,
     stop: CancellationToken,
     connected: Arc<AtomicBool>,
-    running: HashMap<Id, Job>,
-    jobs: JoinSet<Result<(), String>>,
+    scheduler: Scheduler<JobKey, Job>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum JobKey {
+    Task(String),
+    Delivery(String),
 }
 
 enum Job {
-    Work {
-        task_id: String,
-        actor: String,
-        epoch: u64,
-        cancel: CancellationToken,
-    },
-    Delivery {
-        id: String,
-        employee: Option<String>,
-    },
+    Work { actor: String, epoch: u64 },
+    Delivery { employee: Option<String> },
 }
 
 impl Job {
@@ -70,9 +65,8 @@ impl Job {
             Self::Work { actor: busy, .. } => peri_mcp_board::actors_conflict(busy, actor),
             Self::Delivery {
                 employee: Some(busy),
-                ..
             } => peri_mcp_board::actors_conflict(busy, actor),
-            Self::Delivery { employee: None, .. } => false,
+            Self::Delivery { employee: None } => false,
         }
     }
 }
@@ -107,8 +101,7 @@ impl BoardTaskConsumer {
             session,
             stop: stop.clone(),
             connected: connected.clone(),
-            jobs: JoinSet::new(),
-            running: HashMap::new(),
+            scheduler: Scheduler::new(stop.clone(), Some(MAX_RUNNING)),
         };
         let mut handle = tokio::spawn(driver.run(baseline));
         // The owner of shutdown outlives any one session/close request. A
@@ -206,8 +199,12 @@ impl Driver {
             backoff = (backoff * 2).min(RESCAN);
         }
         self.stop.cancel();
-        while let Some(result) = self.jobs.join_next_with_id().await {
-            self.finished(result);
+        let drained = self
+            .scheduler
+            .drain(DRAIN_TIMEOUT, |departure| Self::log_departure(&departure))
+            .await;
+        if !drained.drained {
+            warn!("Board consumer did not drain before shutdown");
         }
     }
 
@@ -229,8 +226,8 @@ impl Driver {
                     dirty = true;
                     continue;
                 }
-                Some(result) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => {
-                    self.finished(result);
+                Some(departure) = self.scheduler.join_next(), if self.scheduler.has_jobs() => {
+                    self.finished(departure);
                     dirty = true;
                     continue;
                 }
@@ -257,20 +254,27 @@ impl Driver {
         }
     }
 
-    fn finished(&mut self, result: Result<(Id, Result<(), String>), tokio::task::JoinError>) {
-        let id = match result {
-            Ok((id, result)) => {
-                if let Err(error) = result {
-                    warn!(%error, "Board execution not acknowledged");
-                }
-                id
-            }
-            Err(error) => {
-                warn!(%error, "Board task terminated unexpectedly");
-                error.id()
-            }
-        };
-        self.running.remove(&id);
+    fn log_departure(departure: &Departure<JobKey>) {
+        match &departure.outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "Board execution not acknowledged"),
+            Err(error) => warn!(%error, "Board task terminated unexpectedly"),
+        }
+    }
+
+    fn finished(&mut self, departure: Departure<JobKey>) {
+        Self::log_departure(&departure);
+        if let Some(key) = departure.key {
+            self.scheduler.remove(&key);
+            self.scheduler.forget_claim(&key);
+        }
+    }
+
+    async fn release(&self, task_id: &str, claim_id: &str, epoch: u64) {
+        let receipt = json!({"taskId":task_id,"claimId":claim_id,"epoch":epoch});
+        if let Err(error) = self.work.client.call("BoardRelease", receipt).await {
+            warn!(%error, "Board changed assignment could not be released");
+        }
     }
 
     async fn scan(&mut self, page: Page) {
@@ -284,88 +288,99 @@ impl Driver {
         } else {
             self.mode.set_board_pending(page.active);
         }
-        for job in self.running.values() {
-            if let Job::Work {
-                task_id,
-                epoch,
-                cancel,
-                ..
-            } = job
-            {
-                if !page
-                    .leases
-                    .iter()
-                    .any(|lease| lease.task_id == *task_id && lease.epoch == *epoch)
-                {
-                    cancel.cancel();
-                }
-            }
-        }
+        self.scheduler.cancel_where(|key, job| {
+            let (JobKey::Task(task_id), Job::Work { epoch, .. }) = (key, job) else {
+                return false;
+            };
+            !page
+                .leases
+                .iter()
+                .any(|lease| lease.task_id == *task_id && lease.epoch == *epoch)
+        });
         for item in page.deliveries {
-            if self.running.len() >= MAX_RUNNING || self.stop.is_cancelled() {
+            if !self.scheduler.can_spawn() || self.stop.is_cancelled() {
                 break;
             }
             let employee = item.employee();
-            if self.running.values().any(|entry| {
-                matches!(entry, Job::Delivery{id, ..} if id == &item.id)
-                    || employee.is_some_and(|actor| entry.conflicts(actor))
-            }) {
+            if self
+                .scheduler
+                .is_running(&JobKey::Delivery(item.id.clone()))
+                || employee.is_some_and(|actor| {
+                    self.scheduler
+                        .iter()
+                        .any(|(_, entry, _)| entry.conflicts(actor))
+                })
+            {
                 continue;
             }
+            let key = JobKey::Delivery(item.id.clone());
             let job = Job::Delivery {
-                id: item.id.clone(),
                 employee: employee.map(str::to_owned),
             };
             let work = self.work.clone();
-            let stop = self.stop.child_token();
-            let handle = self
-                .jobs
-                .spawn(async move { work.deliver(item, stop).await });
-            self.running.insert(handle.id(), job);
+            let spawned = self.scheduler.spawn(key, job, move |stop| async move {
+                work.deliver(item, stop).await
+            });
+            debug_assert!(
+                spawned,
+                "Board delivery preconditions were checked before spawn"
+            );
         }
         for task in page.tasks {
-            if self.running.len() >= MAX_RUNNING || self.stop.is_cancelled() {
+            if !self.scheduler.can_spawn() || self.stop.is_cancelled() {
                 break;
             }
-            if self.running.values().any(|entry| {
-                matches!(entry, Job::Work { task_id, .. } if task_id == &task.id)
-                    || entry.conflicts(&task.actor)
-            }) {
+            let key = JobKey::Task(task.id.clone());
+            if self.scheduler.is_running(&key)
+                || self
+                    .scheduler
+                    .iter()
+                    .any(|(_, entry, _)| entry.conflicts(&task.actor))
+            {
                 continue;
             }
-            let claim_id = Uuid::new_v4().to_string();
+            let claim_id = self.scheduler.claim_id(&key);
             let grant = match self.work.client.claim(&task.id, &claim_id).await {
                 Ok(Some(grant)) => grant,
-                Ok(None) => continue,
+                Ok(None) => {
+                    self.scheduler.forget_claim(&key);
+                    continue;
+                }
                 Err(error) => {
+                    if error.contains("claim_lost") {
+                        self.scheduler.forget_claim(&key);
+                    }
                     warn!(%error, task_id = %task.id, "Board claim not granted");
                     continue;
                 }
             };
             if self
-                .running
-                .values()
-                .any(|entry| entry.conflicts(&grant.actor))
+                .scheduler
+                .iter()
+                .any(|(_, entry, _)| entry.conflicts(&grant.actor))
             {
                 // Another local job took the actor between the snapshot and claim.
-                let receipt = json!({"taskId":task.id,"claimId":claim_id,"epoch":grant.epoch});
-                if let Err(error) = self.work.client.call("BoardRelease", receipt).await {
-                    warn!(%error, "Board changed assignment could not be released");
-                }
+                self.release(&task.id, &claim_id, grant.epoch).await;
+                self.scheduler.forget_claim(&key);
                 continue;
             }
-            let cancel = self.stop.child_token();
+            let epoch = grant.epoch;
             let job = Job::Work {
-                task_id: task.id,
                 actor: grant.actor.clone(),
-                epoch: grant.epoch,
-                cancel: cancel.clone(),
+                epoch,
             };
             let work = self.work.clone();
-            let handle = self
-                .jobs
-                .spawn(async move { work.run(grant, claim_id, cancel).await });
-            self.running.insert(handle.id(), job);
+            let run_claim = claim_id.clone();
+            let spawned = self
+                .scheduler
+                .spawn(key.clone(), job, move |cancel| async move {
+                    work.run(grant, run_claim, cancel).await
+                });
+            if !spawned {
+                warn!(task_id = %task.id, "Board task was not scheduled");
+                self.release(&task.id, &claim_id, epoch).await;
+                self.scheduler.forget_claim(&key);
+            }
         }
     }
 

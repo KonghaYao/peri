@@ -351,23 +351,17 @@ async fn long_claim_renews_until_lost_then_cancels_the_worker() {
 fn jobs_conflict_only_on_the_same_explicit_actor() {
     let work = super::Job::Work {
         actor: "alice".into(),
-        task_id: "7".into(),
         epoch: 3,
-        cancel: CancellationToken::new(),
     };
     assert!(work.conflicts("alice"));
     assert!(!work.conflicts("bob"));
     assert!(!work.conflicts("contractor/8/1"));
     let reply = super::Job::Delivery {
-        id: "ask".into(),
         employee: Some("bob".into()),
     };
     assert!(reply.conflicts("bob"));
     assert!(!reply.conflicts("alice"));
-    let public = super::Job::Delivery {
-        id: "done".into(),
-        employee: None,
-    };
+    let public = super::Job::Delivery { employee: None };
     assert!(!public.conflicts("alice"));
     assert!(!public.conflicts("bob"));
 }

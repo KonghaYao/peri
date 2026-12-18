@@ -14,6 +14,7 @@ use tracing::warn;
 
 use super::protocol::{Assignment, Client, Delivery};
 use super::submit::{BoardSubmitTool, Submission};
+use crate::host::task_consumer::jobs::select_cancel;
 use crate::host::task_consumer::retry::{bounded, RetryPolicy};
 
 #[derive(Clone)]
@@ -380,11 +381,7 @@ impl Execution {
                 label: Some(format!("Board reply · {actor}")),
                 phase: None,
             };
-            let reply = tokio::select! {
-                biased;
-                _ = stop.cancelled() => None,
-                result = self.executor.execute(params) => Some(result)
-            };
+            let reply = select_cancel(&stop, self.executor.execute(params)).await;
             self.executor.forget_run(&run_id);
             match reply {
                 Some(AgentRunResult::Ok {
