@@ -1,41 +1,33 @@
-//! The full UTF-8 result and the bounded Board evidence share one transaction.
+//! Full task results, neutralized evidence and raw pagination share one transaction.
 use super::{invalid, label, meta, Result, PLAN, SESSION};
 use crate::storage::PeriTx;
 use rs_board::Message;
 use rusqlite::{params, DatabaseName, OptionalExtension};
 use serde_json::{json, Value};
 
-const MAX_RESULT_UTF16: usize = 1000;
+/// Results longer than this also retain their original bytes in `peri_result`
+/// for `BoardStatus view=result` pagination. Task state and thread evidence
+/// always keep the complete trimmed result.
+const PAGED_RESULT_UTF16: usize = 1000;
 const PAGE_BYTES: usize = 8192;
 
-fn truncate_utf16(text: &str, max_units: usize) -> &str {
-    let mut used = 0;
-    for (index, character) in text.char_indices() {
-        used += character.len_utf16();
-        if used > max_units {
-            return &text[..index];
-        }
-    }
-    text
+/// Whether `record` also keeps the raw bytes in `peri_result` for pagination.
+pub(crate) fn is_paged(result: &str) -> bool {
+    result.encode_utf16().count() > PAGED_RESULT_UTF16
 }
 
-/// Preserve the original bytes, including leading and trailing whitespace.
-/// A database error aborts the whole settlement.
+/// Preserve the full trimmed result on the task and thread evidence. Results
+/// over the pagination threshold also store their original bytes, including
+/// leading and trailing whitespace, in `peri_result`. A database error aborts
+/// the whole settlement.
 pub(super) fn record(tx: PeriTx<'_>, task_id: &str, epoch: u64, result: &str) -> Result<String> {
-    let units = result.encode_utf16().count();
-    if units <= MAX_RESULT_UTF16 {
-        return Ok(result.trim().to_owned());
+    if is_paged(result) {
+        tx.db.execute(
+            "INSERT INTO peri_result (board_id, task_id, epoch, body) VALUES (?1, ?2, ?3, ?4)",
+            params![tx.board_id, task_id, epoch, result.as_bytes()],
+        )?;
     }
-    tx.db.execute(
-        "INSERT INTO peri_result (board_id, task_id, epoch, body) VALUES (?1, ?2, ?3, ?4)",
-        params![tx.board_id, task_id, epoch, result.as_bytes()],
-    )?;
-    let marker = format!(
-        "[truncated: {units} UTF-16 units; BoardStatus view=result taskId={task_id} epoch={epoch}]"
-    );
-    let room = MAX_RESULT_UTF16.saturating_sub(marker.encode_utf16().count() + 1);
-    let prefix = truncate_utf16(result.trim(), room);
-    Ok(format!("{marker}\n{prefix}"))
+    Ok(result.trim().to_owned())
 }
 
 /// A worker can quote Board markup in plain evidence. Neutralize the two

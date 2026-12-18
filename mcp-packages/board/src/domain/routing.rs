@@ -1,7 +1,7 @@
 //! Scheduler policy on top of rs-board snapshots. Poll only suggests candidates;
 //! claiming recomputes all restrictions under the same project gate.
 use super::{invalid, key, label, meta, profile_of, Operation, Result, PLAN, SESSION};
-use rs_board::{Message, TaskState, TaskSummary};
+use rs_board::{Message, Task, TaskState, TaskSummary};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -158,6 +158,30 @@ impl<'a> Capacity<'a> {
     }
 }
 
+fn issue_text(plan: &str, root: &Message, task: &Task, reason: &str) -> String {
+    let full = format!(
+        "Board {plan} #{} {} · {reason}. Inspect the thread and resolve before continuing.",
+        root.id, task.state
+    );
+    if full.len() <= super::MAX_DELIVERY_TEXT_BYTES {
+        return full;
+    }
+    let pointer = match task.state {
+        TaskState::Failed => format!(
+            "read the full text with BoardStatus view=result taskId={} epoch={}",
+            root.id, task.epoch
+        ),
+        _ => format!(
+            "read the full text with BoardStatus view=thread taskId={}",
+            root.id
+        ),
+    };
+    format!(
+        "Board {plan} #{} {} · The reason is too large to embed in this reminder; {pointer}. Inspect the thread and resolve before continuing.",
+        root.id, task.state
+    )
+}
+
 impl Operation<'_> {
     pub(super) fn poll(&mut self) -> Result<Value> {
         let mut rows = self.list(None)?;
@@ -225,10 +249,7 @@ impl Operation<'_> {
                     task.state.as_str(),
                     &reason,
                 ]);
-                let text = format!(
-                    "Board {plan} #{} {} · {}. Inspect the thread and resolve before continuing.",
-                    root.id, task.state, reason
-                );
+                let text = issue_text(plan, root, task, &reason);
                 deliveries.push(json!({"id":id,"taskId":root.id,"text":text}));
             }
         }

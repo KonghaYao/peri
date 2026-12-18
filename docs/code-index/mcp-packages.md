@@ -91,5 +91,5 @@ Agent 定义与任务 scope 的规则及测试归 `peri-mcp-core`，`peri-mcp-co
 - `mcp-packages/board/src/input.rs` 使用宿主绑定的工作区和会话，`server.rs` 区分模型、宿主消费者和人类操作，`schema.rs` 声明模型工具。
 - `domain.rs` 与 `domain/` 封装 rs-board，`factory.rs` 处理成员和投递。项目数据的读写只在包内发生。调度只约束同演员、非空同名 `resource`、员工单任务与外包上限，不按 `kind` 判定读写并发；`actors_conflict` 是宿主与包共用的演员冲突裁决。
 - `mcp-packages/board/src/storage.rs` 实现共享 SQLite 主文件的 `Backend`/`BoardTx`：按 `board_id` 逻辑隔离快照、事件、计划、认领凭证、成员、订阅游标、投递回执与长结果；项目租约每 10 秒续期、45 秒到期，获取写锁后及提交前校验持有者、代次与期限；同一数据库路径与项目在进程内共用一个工作实例。
-- `domain/results.rs` 处理长结果：超过 1000 UTF-16 单位的原文按 UTF-8 字节写入 `peri_result`，任务与证据保留摘要和查询提示；`BoardStatus(view=result)` 按 `taskId`/`epoch` 校验已结算尝试，以固定 8192 字节页与游标在 UTF-8 字符边界分页。
+- `domain/results.rs` 保存自由长度结果：任务结果与线程证据记录完整 trim 文本，不生成截断摘要标记；超过 1000 UTF-16 单位时另将未裁剪的原始 UTF-8 字节写入 `peri_result`；`BoardStatus(view=result)` 按 `taskId`/`epoch` 校验所属会话与已结算尝试，以固定 8192 字节页与游标在 UTF-8 字符边界分页（分页只是读取/传输方式），旧版截断摘要记录仍可读取且不删除旧数据。超过 64 KiB 的投递在提醒侧改用 `BoardStatus view=result` 指针，避免超过 SystemReminder 正文上限（见 `domain.rs` 的 `MAX_DELIVERY_TEXT_BYTES`、`domain/routing.rs` 与 `factory.rs`）。
 - 运行 `scripts/check-mcp-data-boundary.sh` 与 `cargo test -p peri-mcp-board`。真实模型和界面检查见 [Board 验收](../verification/board-dogfood.md)。

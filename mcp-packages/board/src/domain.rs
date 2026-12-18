@@ -13,6 +13,7 @@ use crate::storage::{Owner, PeriSqliteBackend, PeriTx, RENEW_INTERVAL};
 use commands::TxClient;
 use journal::Journal;
 pub(crate) use journal::SCHEMA;
+pub(crate) use results::is_paged;
 pub use routing::{actors_conflict, is_read_only_kind};
 use rs_board::{BoardError, Client, Commands, EmbeddedBoard, Message, Task, Worker};
 use serde_json::Value;
@@ -28,6 +29,10 @@ const SESSION: &str = "peri.session";
 const PLAN: &str = "plan";
 const KEY: &str = "peri.key";
 const DEFAULT_CHANNEL: &str = "work";
+/// Delivery text stays below the 64 KiB SystemReminder body limit after the
+/// agent-side header wraps it. Longer result or reason bodies become a
+/// BoardStatus pointer instead of embedding an oversized body.
+pub(crate) const MAX_DELIVERY_TEXT_BYTES: usize = 60 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DomainError {

@@ -114,7 +114,7 @@ fn read_result(ticket: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn utf16_boundary_distinguishes_1000_from_1001_units() {
+async fn results_keep_full_text_at_and_above_1000_utf16_units() {
     for content in [
         "a".repeat(1000),
         "a".repeat(1001),
@@ -131,17 +131,14 @@ async fn utf16_boundary_distinguishes_1000_from_1001_units() {
         b.complete(&ticket, &content).await;
         let thread = b.thread(&ticket).await;
         let record = thread["tasks"][0]["result"].as_str().unwrap();
-        assert_eq!(thread["messages"][0]["text"], record);
+        let trimmed = content.trim();
+        assert_eq!(record, trimmed);
+        assert_eq!(thread["messages"][0]["text"], trimmed);
+        assert!(!record.contains("[truncated"));
         if units > 1000 {
-            assert!(record.contains(&format!("[truncated: {units} UTF-16 units")));
-            assert!(record.contains("BoardStatus view=result"));
-            assert!(record.encode_utf16().count() <= 1000);
-            let (_, prefix) = record.split_once('\n').unwrap();
-            assert!(content.trim().starts_with(prefix));
             assert_eq!(b.full_result(&ticket).await, content);
             assert_eq!(b.saved_count().await, 1);
         } else {
-            assert_eq!(record, content);
             assert_eq!(b.saved_count().await, 0);
             assert!(b
                 .request("BoardStatus", read_result(&ticket))
@@ -174,13 +171,10 @@ async fn result_pages_are_utf8_exact_after_reopen_and_revalidate_the_session() {
     let b = b.reopen().await;
     assert_eq!(b.complete(&ticket, &text).await, ack);
     assert_eq!(b.saved_count().await, 1);
-    assert_eq!(
-        b.thread(&ticket).await["messages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let thread = b.thread(&ticket).await;
+    assert_eq!(thread["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(thread["messages"][0]["text"], text.trim());
+    assert_eq!(thread["tasks"][0]["result"], text.trim());
     assert_eq!(b.full_result(&ticket).await, text);
     for request in [read_result(&ticket), args.clone()] {
         assert!(b
@@ -214,6 +208,9 @@ async fn settled_attempts_retain_independent_results_across_retries() {
     let first = b.claim(&task).await;
     let failed = "explain failure ".repeat(750);
     b.settle(&first, "failed", &failed).await;
+    let first_thread = b.thread(&first).await;
+    assert_eq!(first_thread["tasks"][0]["reason"], failed.trim());
+    assert_eq!(first_thread["messages"][0]["text"], failed.trim());
     let old_page = b.ok("BoardStatus", read_result(&first)).await;
     b.ok(
         "BoardControl",
@@ -228,6 +225,16 @@ async fn settled_attempts_retain_independent_results_across_retries() {
         .is_err());
     let completed = "new evidence ".repeat(850);
     b.complete(&second, &completed).await;
+    let second_thread = b.thread(&second).await;
+    assert_eq!(second_thread["tasks"][0]["result"], completed.trim());
+    let evidence: Vec<_> = second_thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert!(evidence.contains(&failed.trim()));
+    assert!(evidence.contains(&completed.trim()));
     assert_eq!(b.full_result(&first).await, failed);
     assert_eq!(b.full_result(&second).await, completed);
     let mut mixed = read_result(&second);
@@ -282,13 +289,10 @@ async fn failed_commit_rolls_back_full_result_evidence_and_settlement() {
     request["result"] = json!(format!("{text}different suffix"));
     assert!(b.request("BoardResult", request).await.is_err());
     assert_eq!(b.full_result(&ticket).await, text);
-    assert_eq!(
-        b.thread(&ticket).await["messages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let thread = b.thread(&ticket).await;
+    assert_eq!(thread["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(thread["messages"][0]["text"], text.trim());
+    assert_eq!(thread["tasks"][0]["result"], text.trim());
     assert_eq!(b.saved_count().await, 1);
 }
 
@@ -327,12 +331,117 @@ async fn evidence_cannot_activate_board_schema_blocks_or_address_another_actor()
     b.complete(&ticket, &text).await;
     let thread = b.thread(&ticket).await;
     let evidence = thread["messages"][0]["text"].as_str().unwrap();
-    assert!(evidence.contains("json＃unknown@1"));
-    assert!(!evidence.contains("@peri/coordinator"));
-    assert!(evidence.encode_utf16().count() <= 1000);
+    assert_eq!(
+        evidence,
+        format!(
+            "＠peri/coordinator\n```json＃unknown@1\n{{}}\n```\n{}",
+            "界".repeat(1500)
+        )
+    );
+    assert!(evidence.encode_utf16().count() > 1000);
+    assert!(!evidence.contains("[truncated"));
     assert!(thread["tasks"][0]["result"]
         .as_str()
         .unwrap()
         .contains("json#unknown@1"));
+    assert_eq!(thread["tasks"][0]["result"], text);
+    assert_eq!(b.full_result(&ticket).await, text);
+}
+
+#[tokio::test]
+async fn empty_and_nul_results_are_rejected_without_side_effects() {
+    let b = Board::new().await;
+    let task = b.create().await;
+    let ticket = b.claim(&task).await;
+    let long_nul = format!("bad\0{}", "界".repeat(1001));
+    for (text, expected) in [
+        ("", "nonempty"),
+        (" \n ", "nonempty"),
+        ("bad\0evidence", "NUL"),
+        (long_nul.as_str(), "NUL"),
+    ] {
+        let mut request = ticket.clone();
+        request["runId"] = json!("run-1");
+        request["status"] = json!("completed");
+        request["result"] = json!(text);
+        let error = b.request("BoardResult", request).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{text:?}: {error}");
+    }
+    let b = b.reopen().await;
+    let thread = b.thread(&ticket).await;
+    assert_eq!(thread["tasks"][0]["state"], "claimed");
+    assert_eq!(thread["messages"], json!([]));
+    assert_eq!(b.saved_count().await, 0);
+    assert!(b
+        .request("BoardStatus", read_result(&ticket))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn legacy_truncated_records_keep_their_stored_result_pages_readable() {
+    let b = Board::new().await;
+    let task = b.create().await;
+    let ticket = b.claim(&task).await;
+    let text = format!("legacy result\n{}", "界".repeat(1500));
+    let units = text.encode_utf16().count();
+    b.complete(&ticket, &text).await;
+    let task_id = ticket["taskId"].as_str().unwrap().to_owned();
+    let epoch = ticket["epoch"].as_u64().unwrap();
+    let legacy = format!(
+        "[truncated: {units} UTF-16 units; BoardStatus view=result taskId={task_id} epoch={epoch}]\n{}",
+        text.trim().chars().take(100).collect::<String>()
+    );
+    let marker = legacy.clone();
+    b.app
+        .transact(move |_, tx| {
+            let body: Vec<u8> = tx.db.query_row(
+                "SELECT body FROM board_state WHERE board_id = ?1",
+                [tx.board_id],
+                |row| row.get(0),
+            )?;
+            let mut state: Value = serde_json::from_slice(&body)?;
+            state["messages"][task_id.as_str()]["task"]["result"] = json!(marker);
+            for message in state["messages"].as_object_mut().unwrap().values_mut() {
+                if message["labels"]["kind"] == "evidence" {
+                    message["text"] = json!(marker);
+                }
+            }
+            tx.db.execute(
+                "UPDATE board_state SET body = ?1 WHERE board_id = ?2",
+                rusqlite::params![serde_json::to_vec(&state)?, tx.board_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let b = b.reopen().await;
+    let thread = b.thread(&ticket).await;
+    assert_eq!(thread["tasks"][0]["result"], legacy);
+    assert_eq!(thread["messages"][0]["text"], legacy);
+    assert_eq!(b.full_result(&ticket).await, text);
+    assert_eq!(b.saved_count().await, 1);
+}
+
+#[tokio::test]
+async fn results_over_64kib_keep_full_task_and_thread_text_and_paginate() {
+    let b = Board::new().await;
+    let task = b.create().await;
+    let ticket = b.claim(&task).await;
+    let text = format!("large result\n{}", "界😀e\u{301}\r\n".repeat(9_000));
+    assert!(text.len() > 64 * 1024);
+    let ack = b.complete(&ticket, &text).await;
+    assert_eq!(b.complete(&ticket, &text).await, ack);
+    let thread = b.thread(&ticket).await;
+    assert_eq!(thread["tasks"][0]["result"], text.trim());
+    assert_eq!(thread["messages"][0]["text"], text.trim());
+    assert!(!thread["messages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[truncated"));
+    assert_eq!(b.full_result(&ticket).await, text);
+    assert_eq!(b.saved_count().await, 1);
+    let b = b.reopen().await;
+    assert_eq!(b.thread(&ticket).await["tasks"][0]["result"], text.trim());
     assert_eq!(b.full_result(&ticket).await, text);
 }

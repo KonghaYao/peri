@@ -201,6 +201,68 @@ async fn factory_recovers_followups_and_acks_without_reopening_the_original_job(
 }
 
 #[tokio::test]
+async fn followup_question_delivery_omits_a_result_that_exceeds_the_reminder_limit() {
+    let tmp = TempDir::new().unwrap();
+    let a = server(&tmp, "a");
+    call(&a, "BoardConsumerReady", json!({"ready":true})).await;
+    call(
+        &a,
+        "BoardMembers",
+        json!({"action":"add","profile":"alice"}),
+    )
+    .await;
+    let plan = call(&a, "BoardPlan", json!({"requestId":"test","tasks":[
+        {"key":"design","text":"decide whether to keep the old input","for":"alice","labels":{"kind":"research"}}
+    ]})).await;
+    let task = plan["tasks"][0]["id"].clone();
+    let grant = call(&a, "BoardClaim", json!({"taskId":task,"claimId":"slot"})).await;
+    let big = format!("Keep v1 because:\n{}", "界".repeat(30_000));
+    assert!(big.len() > 64 * 1024);
+    call(&a, "BoardResult", json!({
+        "taskId":task,"claimId":"slot","epoch":grant["epoch"],"runId":"r","status":"completed","result":big
+    })).await;
+    let final_page = call(&a, "BoardPoll", json!({})).await;
+    for delivery in final_page["deliveries"].as_array().unwrap() {
+        call(&a, "BoardDeliveryAck", json!({"id":delivery["id"]})).await;
+    }
+    a.invoke(
+        "BoardMessage",
+        json!({"taskId":task,"requestId":"q","text":"@alice 为什么保留旧版输入格式？"}),
+        Caller::Human,
+    )
+    .await
+    .unwrap();
+    let page = call(&a, "BoardPoll", json!({})).await;
+    let deliveries = page["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let text = deliveries[0]["text"].as_str().unwrap();
+    assert!(
+        text.len() < 1024,
+        "delivery text must stay small: {}",
+        text.len()
+    );
+    assert!(!text.contains("界"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "BoardStatus view=result taskId={} epoch={}",
+            task.as_str().expect("task id"),
+            grant["epoch"]
+        )),
+        "{text}"
+    );
+    let thread = call(&a, "BoardStatus", json!({"view":"thread","taskId":task})).await;
+    assert_eq!(thread["tasks"][0]["result"], big);
+    let evidence = thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["labels"]["kind"] == "evidence")
+        .expect("evidence reply");
+    assert_eq!(evidence["text"], big);
+    call(&a, "BoardClose", json!({})).await;
+}
+
+#[tokio::test]
 async fn reject_project_with_private_board_storage_in_scope() {
     let tmp = TempDir::new().unwrap();
     let instance = BoardInstanceInput::with_storage(
@@ -457,6 +519,9 @@ async fn only_the_owning_coordinator_can_read_full_result_pages() {
         .invoke("BoardStatus", args.clone(), Caller::Coordinator)
         .await
         .is_err());
+    let thread = call(&owner, "BoardStatus", json!({"view":"thread","taskId":id})).await;
+    assert_eq!(thread["tasks"][0]["result"], text.trim());
+    assert_eq!(thread["messages"][0]["text"], text.trim());
     assert_eq!(call(&owner, "BoardStatus", args).await["result"], text);
     call(&other, "BoardClose", json!({})).await;
     call(&owner, "BoardClose", json!({})).await;
