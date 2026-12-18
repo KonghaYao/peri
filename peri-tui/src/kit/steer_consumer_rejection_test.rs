@@ -1,0 +1,197 @@
+//! 准入阶段拒绝的提示与草稿恢复边界回归。
+//!
+//! 构造器复用父模块 `tests`；单独成文件以控制单文件规模。
+
+use peri_acp::transport::AcpTransport;
+use peri_acp_types::messages::MessageContent;
+use peri_acp_types::session::{UserInput, UserInputQueueSnapshot};
+use serde_json::json;
+
+use crate::kit::steer_state::SteerState;
+
+use super::*;
+
+/// 准入阶段被服务端明确拒绝：提示必须复述原因，原稿只恢复一次，不自动重发。
+#[tokio::test]
+#[serial_test::serial]
+async fn test_admit_storage_rejection_reports_cause_restores_draft_once_without_retry() {
+    let _restore = RestoreProjection {
+        steers: STEERS.state().read().clone(),
+        session: atoms::ACTIVE_SESSION_ID.state().read().clone(),
+        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+    };
+    let previous_notice = notice_text();
+    atoms::NOTIFICATION.set(None);
+    atoms::ACTIVE_SESSION_ID.set("s".into());
+    atoms::BRIDGE_RESET_COUNTER.set(7);
+    let mut projection = SteerState::default();
+    projection.reset_session("s", 7);
+    projection.accept_snapshot(
+        UserInputQueueSnapshot {
+            session_id: "s".into(),
+            generation: "g".into(),
+            revision: 1,
+            active_request_id: None,
+            items: vec![],
+            terminal_items: vec![],
+        },
+        7,
+        true,
+    );
+    let input_id = uuid::Uuid::now_v7().to_string();
+    let draft = "我可以重启了吗";
+    let command = SteerCommand {
+        session_id: "s".into(),
+        epoch: 7,
+        command_id: "rejected-command".into(),
+        generation: None,
+        auto_dispatch: false,
+        kind: SteerCommandKind::Enqueue(UserInput {
+            input_id: input_id.clone(),
+            original_draft: draft.into(),
+            content: MessageContent::text(draft),
+            plugin_selections: Vec::new(),
+        }),
+    };
+    projection.begin(command.clone());
+    STEERS.set(projection);
+    let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, notifications, _) = AcpTuiClient::new(client_transport);
+    client.force_stable_for_test("s", false);
+    client.spawn_pump(notifications);
+    let (tx, shutdown, consumer) = start_consumer(&client);
+    tx.send(command)
+        .expect("rejected admission fixture channel must deliver");
+
+    let (enqueue_id, _) = expect_rpc(&server_transport, "session/input/enqueue").await;
+    let reason =
+        "Thread MQ storage failed: persistence outcome is unknown; reload the session (Unknown)";
+    server_transport
+        .send_response(
+            enqueue_id,
+            Err(AcpError::new(-32602, reason).with_data(json!({"rejected": true}))),
+        )
+        .await
+        .expect("rejected admission fixture response must be delivered");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if notice_text().is_some()
+                && !STEERS.state().read().pending_recovery_ids("s").is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rejection must surface a notice and keep the draft");
+    let notice = notice_text().expect("rejection notice must exist");
+    assert!(
+        notice.contains(reason),
+        "准入被拒必须复述服务端原因，不能只给通用结论：{notice}"
+    );
+    assert_ne!(
+        notice,
+        crate::i18n::tr("steer-input-rejected"),
+        "服务端给出原因时不得退回通用提示"
+    );
+    assert_eq!(
+        STEERS.state().read().pending_recovery_ids("s"),
+        vec![input_id.clone()],
+        "明确拒绝只恢复一份原稿"
+    );
+    assert!(
+        STEERS
+            .state()
+            .read()
+            .pending_command("s", "rejected-command")
+            .is_none(),
+        "明确拒绝不得留下待重试命令"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), server_transport.recv())
+            .await
+            .is_err(),
+        "明确拒绝不得自动重发入队"
+    );
+    assert_eq!(
+        STEERS
+            .state()
+            .write()
+            .recover("s", 7, true)
+            .expect("rejected draft must be recoverable")
+            .original_draft,
+        draft
+    );
+    assert!(
+        STEERS.state().write().recover("s", 7, true).is_none(),
+        "重复读取不得生成第二份草稿"
+    );
+    shutdown.cancel();
+    consumer.await.expect("consumer must stop");
+    restore_notice(previous_notice);
+    client.close();
+}
+
+/// 输入框已有新稿时，被拒原稿不得覆盖当前编辑；清空后再恢复且只恢复一次。
+#[test]
+fn test_rejected_enqueue_does_not_overwrite_occupied_draft() {
+    let mut state = SteerState::default();
+    state.reset_session("s", 7);
+    let command = SteerCommand {
+        session_id: "s".into(),
+        epoch: 7,
+        command_id: "c".into(),
+        generation: None,
+        auto_dispatch: false,
+        kind: SteerCommandKind::Enqueue(UserInput {
+            input_id: "b".into(),
+            original_draft: "被拒的原稿".into(),
+            content: MessageContent::text("被拒的原稿"),
+            plugin_selections: Vec::new(),
+        }),
+    };
+    state.begin(command.clone());
+    state.reject(&command, true);
+    assert!(
+        state.recover("s", 7, false).is_none(),
+        "当前编辑非空时不得覆盖用户新稿"
+    );
+    assert_eq!(
+        state
+            .recover("s", 7, true)
+            .expect("输入框清空后必须取回被拒原稿")
+            .original_draft,
+        "被拒的原稿"
+    );
+    assert!(
+        state.recover("s", 7, true).is_none(),
+        "被拒原稿只能恢复一次"
+    );
+}
+
+/// 双语 FTL 必须都提供复述原因的准入拒绝文案。
+#[test]
+fn test_steer_input_rejected_reason_notice_is_translated_in_both_locales() {
+    let error = "persistence outcome is unknown; reload the session (Unknown)".to_string();
+    for lang in ["en", "zh-CN"] {
+        let registry = crate::i18n::LcRegistry::new(Some(lang));
+        let args = vec![("error".to_string(), error.clone().into())];
+        let notice = registry.tr_args("steer-input-rejected-reason", &args);
+        assert!(
+            notice.contains(&error) && !notice.contains("steer-input-rejected-reason"),
+            "{lang} 缺少 steer-input-rejected-reason 文案：{notice}"
+        );
+    }
+}
+
+/// 服务端原因缺失时退回原通用提示，不显示空占位。
+#[test]
+fn test_admit_rejection_without_reason_keeps_generic_notice() {
+    let error = AcpError::new(-32602, "  ");
+    assert_eq!(
+        super::super::failure_notice(SteerStage::Admit, true, &error),
+        crate::i18n::tr("steer-input-rejected")
+    );
+}

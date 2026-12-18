@@ -162,7 +162,8 @@ pub(crate) fn spawn_steer_consumer(
 ///
 /// 会话未能建立的失败发生在输入受理之前，服务端已给出原因：提示必须复述该原因，
 /// 不能沿用「输入未被接收」这一结论——用户据此无法判断是输入被拒还是环境不可用。
-/// 入队被拒或回执不明的结论保持原样。
+/// 准入被拒同样复述服务端原因：存储未结清、队列已满等原因决定下一步（例如重载会话），
+/// 通用的「输入未被接收」会吞掉原因，让用户反复重试也无法恢复。原因缺失时才退回通用结论。
 fn failure_notice(stage: SteerStage, rejected: bool, error: &AcpError) -> String {
     if error.code == super::RECOVERY_EXECUTION_BLOCKED_CODE {
         return crate::i18n::tr_args(
@@ -170,12 +171,17 @@ fn failure_notice(stage: SteerStage, rejected: bool, error: &AcpError) -> String
             &[("error".into(), error.message.clone().into())],
         );
     }
+    let reason = error.message.trim();
     match (stage, rejected) {
         (SteerStage::Prepare, true) => crate::i18n::tr_args(
             "steer-session-unavailable",
             &[("error".into(), error.message.clone().into())],
         ),
-        (_, true) => crate::i18n::tr("steer-input-rejected"),
+        (_, true) if reason.is_empty() => crate::i18n::tr("steer-input-rejected"),
+        (_, true) => crate::i18n::tr_args(
+            "steer-input-rejected-reason",
+            &[("error".into(), reason.to_owned().into())],
+        ),
         (_, false) => crate::i18n::tr("steer-input-uncertain"),
     }
 }

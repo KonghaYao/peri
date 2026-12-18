@@ -42,6 +42,9 @@ async fn expect_rpc(
 #[path = "steer_consumer_dispatch_test.rs"]
 mod dispatch;
 
+#[path = "steer_consumer_rejection_test.rs"]
+mod rejection;
+
 pub(super) struct RestoreProjection {
     pub(super) steers: SteerState,
     pub(super) session: String,
@@ -441,11 +444,12 @@ fn test_failure_notice_distinguishes_preparation_from_admission() {
         prepared.contains(reason),
         "准备失败必须复述服务端给出的原因：{prepared}"
     );
-    assert_eq!(
-        super::failure_notice(SteerStage::Admit, true, &error),
-        crate::i18n::tr("steer-input-rejected"),
-        "入队被拒沿用原结论"
+    let rejected = super::failure_notice(SteerStage::Admit, true, &error);
+    assert!(
+        rejected.contains(reason) && rejected != crate::i18n::tr("steer-input-rejected"),
+        "准入被拒也必须复述服务端原因：{rejected}"
     );
+    assert_ne!(prepared, rejected, "准备失败与准入被拒的结论不同");
     assert_eq!(
         super::failure_notice(SteerStage::Admit, false, &error),
         crate::i18n::tr("steer-input-uncertain"),
