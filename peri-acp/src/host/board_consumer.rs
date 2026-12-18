@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
-use self::execution::{read_only, Execution};
+use self::execution::Execution;
 use self::protocol::{Client, Page};
 use super::interaction_router::SessionInteractionRouter;
 
@@ -54,7 +54,6 @@ enum Job {
         task_id: String,
         actor: String,
         epoch: u64,
-        write: bool,
         cancel: CancellationToken,
     },
     Delivery {
@@ -64,19 +63,15 @@ enum Job {
 }
 
 impl Job {
-    // All children share one execution root. Multiple readers can coexist.
-    // Historical questions count as readers and occupy an employee too.
-    fn conflicts(&self, actor: &str, write: bool) -> bool {
+    // All children share one execution root. Same-actor work is serialized;
+    // historical questions also occupy their employee through the same rule.
+    fn conflicts(&self, actor: &str) -> bool {
         match self {
-            Self::Work {
-                actor: busy,
-                write: writer,
-                ..
-            } => write || *writer || actor == busy,
+            Self::Work { actor: busy, .. } => peri_mcp_board::actors_conflict(busy, actor),
             Self::Delivery {
                 employee: Some(busy),
                 ..
-            } => write || actor == busy,
+            } => peri_mcp_board::actors_conflict(busy, actor),
             Self::Delivery { employee: None, .. } => false,
         }
     }
@@ -313,7 +308,7 @@ impl Driver {
             let employee = item.employee();
             if self.running.values().any(|entry| {
                 matches!(entry, Job::Delivery{id, ..} if id == &item.id)
-                    || employee.is_some_and(|actor| entry.conflicts(actor, false))
+                    || employee.is_some_and(|actor| entry.conflicts(actor))
             }) {
                 continue;
             }
@@ -332,10 +327,9 @@ impl Driver {
             if self.running.len() >= MAX_RUNNING || self.stop.is_cancelled() {
                 break;
             }
-            let write = !read_only(&task.kind);
             if self.running.values().any(|entry| {
                 matches!(entry, Job::Work { task_id, .. } if task_id == &task.id)
-                    || entry.conflicts(&task.actor, write)
+                    || entry.conflicts(&task.actor)
             }) {
                 continue;
             }
@@ -348,13 +342,12 @@ impl Driver {
                     continue;
                 }
             };
-            if write == read_only(&grant.kind)
-                || self
-                    .running
-                    .values()
-                    .any(|entry| entry.conflicts(&grant.actor, write))
+            if self
+                .running
+                .values()
+                .any(|entry| entry.conflicts(&grant.actor))
             {
-                // The assignment changed between the snapshot and claim.
+                // Another local job took the actor between the snapshot and claim.
                 let receipt = json!({"taskId":task.id,"claimId":claim_id,"epoch":grant.epoch});
                 if let Err(error) = self.work.client.call("BoardRelease", receipt).await {
                     warn!(%error, "Board changed assignment could not be released");
@@ -366,7 +359,6 @@ impl Driver {
                 task_id: task.id,
                 actor: grant.actor.clone(),
                 epoch: grant.epoch,
-                write,
                 cancel: cancel.clone(),
             };
             let work = self.work.clone();

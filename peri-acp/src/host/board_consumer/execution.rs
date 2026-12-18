@@ -37,7 +37,7 @@ fn read_only_tools() -> Vec<String> {
 // Implementation assignments inherit the executor's full subagent tool set
 // (including Bash for builds, tests and commits); agent definitions,
 // permissions and MetaHarness still apply there. Read-only kinds keep the
-// read-only face because the Board schedules them as concurrent readers.
+// read-only tool face; scheduling no longer depends on kind.
 fn allowed_tools(kind: &str) -> Option<Vec<String>> {
     read_only(kind).then(read_only_tools)
 }

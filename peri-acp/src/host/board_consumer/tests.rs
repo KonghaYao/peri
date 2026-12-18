@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -23,6 +24,7 @@ struct Wire {
     updates: Mutex<Option<tokio::sync::mpsc::Sender<String>>>,
     page: Mutex<Value>,
     grant: Mutex<Value>,
+    grants: Mutex<HashMap<String, Value>>,
     lose_claim: AtomicBool,
     lose_lease: AtomicBool,
     lose_result: AtomicBool,
@@ -105,17 +107,41 @@ impl McpPoolPort for Wire {
         assert_eq!(meta, Some(json!({"peri/boardConsumer":"secret"})));
         assert!(!args.to_string().contains("secret"));
         self.calls.lock().push((tool.to_owned(), args.clone()));
-        let mut page = self.page.lock();
         let result = match tool {
             "BoardConsumerReady" | "BoardClose" => json!({}),
-            "BoardPoll" => page.clone(),
+            "BoardPoll" => self.page.lock().clone(),
             "BoardClaim" => {
-                assert_eq!(args["taskId"], "7");
-                *page = json!({"active":true,"tasks":[],"deliveries":[],"leases":[{"taskId":"7","epoch":3}]});
+                let task_id = args["taskId"].as_str().expect("task id").to_owned();
+                let grant = if task_id == "7" {
+                    self.grant.lock().clone()
+                } else {
+                    self.grants
+                        .lock()
+                        .get(&task_id)
+                        .cloned()
+                        .expect("missing grant fixture")
+                };
+                assert_eq!(grant["taskId"], task_id);
+                let epoch = grant["epoch"].as_u64().expect("epoch");
+                {
+                    let mut page = self.page.lock();
+                    if let Some(tasks) = page["tasks"].as_array_mut() {
+                        tasks.retain(|task| task["id"] != task_id);
+                    }
+                    if !page["leases"]
+                        .as_array()
+                        .is_some_and(|leases| leases.iter().any(|lease| lease["taskId"] == task_id))
+                    {
+                        page["leases"]
+                            .as_array_mut()
+                            .expect("leases array")
+                            .push(json!({"taskId":task_id,"epoch":epoch}));
+                    }
+                }
                 if self.lose_claim.swap(false, Ordering::SeqCst) {
                     return Err("lost grant reply".into());
                 }
-                self.grant.lock().clone()
+                grant
             }
             "BoardRenew" => {
                 if self.lose_lease.load(Ordering::SeqCst) {
@@ -130,14 +156,14 @@ impl McpPoolPort for Wire {
                 if self.lose_result.swap(false, Ordering::SeqCst) {
                     return Err("connection resetting".to_string());
                 }
-                *page = json!({"active":false,"tasks":[],"leases":[],"deliveries":[{"id":"done","text":"inspect the result"}]});
+                *self.page.lock() = json!({"active":false,"tasks":[],"leases":[],"deliveries":[{"id":"done","text":"inspect the result"}]});
                 json!({})
             }
             "BoardDeliveryAck" => {
                 if self.lose_ack.swap(false, Ordering::SeqCst) {
                     return Err("missing ACK".into());
                 }
-                page["deliveries"] = json!([]);
+                self.page.lock()["deliveries"] = json!([]);
                 json!({})
             }
             _ => return Err(format!("unexpected {tool}")),
@@ -317,24 +343,108 @@ async fn long_claim_renews_until_lost_then_cancels_the_worker() {
 }
 
 #[test]
-fn shared_root_readers_never_collide_with_a_writer_or_their_own_employee() {
-    let reader = super::Job::Work {
+fn jobs_conflict_only_on_the_same_explicit_actor() {
+    let work = super::Job::Work {
         actor: "alice".into(),
         task_id: "7".into(),
         epoch: 3,
         cancel: CancellationToken::new(),
-        write: false,
     };
-    assert!(reader.conflicts("alice", false));
-    assert!(!reader.conflicts("bob", false));
-    assert!(reader.conflicts("bob", true));
+    assert!(work.conflicts("alice"));
+    assert!(!work.conflicts("bob"));
+    assert!(!work.conflicts("contractor/8/1"));
     let reply = super::Job::Delivery {
         id: "ask".into(),
         employee: Some("bob".into()),
     };
-    assert!(reply.conflicts("bob", false));
-    assert!(reply.conflicts("alice", true));
-    assert!(!reply.conflicts("alice", false));
+    assert!(reply.conflicts("bob"));
+    assert!(!reply.conflicts("alice"));
+    let public = super::Job::Delivery {
+        id: "done".into(),
+        employee: None,
+    };
+    assert!(!public.conflicts("alice"));
+    assert!(!public.conflicts("bob"));
+}
+
+#[tokio::test]
+async fn one_scan_claims_every_independent_task_without_kind_serialization() {
+    let f = Fixture::new(json!("done"));
+    f.model.wait.store(true, Ordering::SeqCst);
+    *f.wire.page.lock() = json!({
+        "active":true,
+        "tasks":[
+            {"id":"7","kind":"implementation","actor":"contractor/7/1"},
+            {"id":"8","kind":"implementation","actor":"contractor/8/1"},
+            {"id":"9","kind":"research","actor":"contractor/9/1"}
+        ],
+        "deliveries":[],
+        "leases":[]
+    });
+    {
+        let mut grant = f.wire.grant.lock();
+        grant["kind"] = json!("implementation");
+        grant["actor"] = json!("contractor/7/1");
+        grant["employment"] = json!("contractor");
+    }
+    {
+        let mut grants = f.wire.grants.lock();
+        for (id, kind) in [("8", "implementation"), ("9", "research")] {
+            grants.insert(
+                id.into(),
+                json!({
+                    "taskId":id,"epoch":3,"actor":format!("contractor/{id}/1"),
+                    "employment":"contractor","kind":kind,"prompt":"work","leaseSeconds":120
+                }),
+            );
+        }
+    }
+    let consumer = f.start().await.unwrap();
+    eventually(|| f.model.params.lock().len() == 3).await;
+    let claims = f.wire.arguments("BoardClaim");
+    assert_eq!(claims.len(), 3);
+    let mut task_ids: Vec<_> = claims
+        .iter()
+        .map(|args| args["taskId"].as_str().unwrap().to_owned())
+        .collect();
+    task_ids.sort();
+    assert_eq!(task_ids, ["7", "8", "9"]);
+    let run_ids: std::collections::HashSet<_> = f
+        .model
+        .params
+        .lock()
+        .iter()
+        .map(|params| params.run_id.clone())
+        .collect();
+    assert_eq!(run_ids.len(), 3);
+    consumer.stop().await;
+}
+
+#[tokio::test]
+async fn local_running_limit_caps_one_scan_at_sixteen() {
+    let f = Fixture::new(json!("done"));
+    f.model.wait.store(true, Ordering::SeqCst);
+    let mut tasks = Vec::new();
+    {
+        let mut grants = f.wire.grants.lock();
+        for n in 0..17 {
+            let id = (n + 8).to_string();
+            tasks.push(json!({"id":id,"actor":format!("contractor/{id}/1")}));
+            grants.insert(
+                id.clone(),
+                json!({
+                    "taskId":id,"epoch":1,"actor":format!("contractor/{id}/1"),
+                    "employment":"contractor","kind":"implementation","prompt":"work","leaseSeconds":120
+                }),
+            );
+        }
+    }
+    *f.wire.page.lock() = json!({"active":true,"tasks":tasks,"deliveries":[],"leases":[]});
+    let consumer = f.start().await.unwrap();
+    eventually(|| f.model.params.lock().len() == super::MAX_RUNNING).await;
+    assert_eq!(f.wire.arguments("BoardClaim").len(), super::MAX_RUNNING);
+    assert_eq!(f.wire.page.lock()["tasks"].as_array().unwrap().len(), 1);
+    consumer.stop().await;
 }
 
 #[tokio::test]

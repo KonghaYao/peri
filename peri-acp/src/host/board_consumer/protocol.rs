@@ -29,7 +29,6 @@ pub(super) struct Page {
 #[derive(Deserialize)]
 pub(super) struct Candidate {
     pub id: String,
-    pub kind: String,
     pub actor: String,
 }
 
