@@ -154,6 +154,7 @@ fn no_color_reaches_the_rendered_child_transcript() {
         ))],
         false,
         EntryStatus::Completed,
+        false,
         None,
     );
     VIEW_MODELS.set(ViewModelsSnapshot {

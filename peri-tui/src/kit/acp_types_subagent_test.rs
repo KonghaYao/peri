@@ -482,3 +482,69 @@ fn test_subagent_content_hash_changes_with_child_content() {
         "不同 child 内容应产出不同 content_hash（M1 修复前会相等）"
     );
 }
+
+/// 后台 subagent 的 `is_background` 必须进入 `TuiSubAgentGroup`（渲染层据此使用
+/// 静态 running 标记）；前台组保持 false。
+#[test]
+fn test_current_turn_background_subagent_propagates_is_background_to_group() {
+    let mut background = CurrentTurn::new();
+    background.start_subagent_with_background("bg-1".into(), "worker".into(), true, None);
+    let background_group = background
+        .view_models()
+        .iter()
+        .find_map(|unit| match unit {
+            TuiRenderUnit::TuiSubAgentGroup(group) => Some(group),
+            _ => None,
+        })
+        .expect("background subagent group");
+    assert!(
+        background_group.is_background,
+        "start_subagent_with_background(true) 必须传播到 TuiSubAgentGroup"
+    );
+    assert!(background_group.is_running);
+
+    let mut foreground = CurrentTurn::new();
+    foreground.start_subagent("fg-1".into(), "worker".into(), None);
+    let foreground_group = foreground
+        .view_models()
+        .iter()
+        .find_map(|unit| match unit {
+            TuiRenderUnit::TuiSubAgentGroup(group) => Some(group),
+            _ => None,
+        })
+        .expect("foreground subagent group");
+    assert!(
+        !foreground_group.is_background,
+        "前台子 Agent 的 is_background 必须保持 false"
+    );
+}
+
+/// `SubAgentAccumulator::view_model` 缓存必须跟随 `is_background` 失效。
+#[test]
+fn test_subagent_view_model_cache_invalidates_on_is_background_change() {
+    let mut acc = SubAgentAccumulator::new("agent-1".into(), "worker".into());
+    acc.append_text("hello", None);
+    let foreground = acc.view_model();
+    assert!(
+        matches!(
+            &foreground,
+            TuiRenderUnit::TuiSubAgentGroup(group) if !group.is_background
+        ),
+        "初始前台视图"
+    );
+
+    acc.is_background = true;
+    let background = acc.view_model();
+    assert!(
+        matches!(
+            &background,
+            TuiRenderUnit::TuiSubAgentGroup(group) if group.is_background
+        ),
+        "is_background 变化后缓存必须重建"
+    );
+    assert_ne!(
+        foreground.content_hash(),
+        background.content_hash(),
+        "后台标记必须改变内容 hash"
+    );
+}

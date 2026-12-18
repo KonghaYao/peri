@@ -26,6 +26,19 @@ fn test_turn_done_with_only_background_child_keeps_current_turn_bounded() {
     );
     assert!(state.current_turn.has_running_subagent());
     assert!(!state.current_turn.has_running_sync_subagent());
+    let background_group = state
+        .current_turn
+        .view_models()
+        .iter()
+        .find_map(|unit| match unit {
+            TuiRenderUnit::TuiSubAgentGroup(group) => Some(group),
+            _ => None,
+        })
+        .expect("background subagent group");
+    assert!(
+        background_group.is_background,
+        "SubagentStarted(is_background=true) 必须进入 TuiSubAgentGroup"
+    );
 
     for round in 0..1000 {
         super::dispatch_and_notify(

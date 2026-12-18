@@ -30,6 +30,7 @@ pub(super) fn group(instance_id: &str, text: &str) -> TuiSubAgentGroup {
         view_models: im::vector![TuiRenderUnit::TuiAssistantBubble(bubble.into())],
         collapsed: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         preview_omitted: false,

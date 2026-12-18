@@ -47,7 +47,8 @@ pub(super) fn detail_header_lines(
     env: &RenderEnv,
     elapsed: Option<&str>,
 ) -> Vec<Line<'static>> {
-    let (symbol, color) = status_symbol_and_color(env, group.is_running, group.is_error);
+    let (symbol, color) =
+        status_symbol_and_color(env, group.is_running, group.is_error, group.is_background);
     let symbol_text = format!("{symbol} ");
     // Drop optional metadata first on narrow terminals so the agent name remains readable.
     let elapsed = elapsed.filter(|s| s.width() + symbol_text.width() + 8 <= width);
@@ -820,6 +821,7 @@ pub(super) fn project_live_detail(
         detail.nested_units.clone(),
         detail.preview_omitted,
         status,
+        true,
         detail.subagent_result.clone(),
         hash,
     )

@@ -111,6 +111,7 @@ fn test_vm_to_lines_all_variants_width_1() {
         collapsed: false,
         preview_omitted: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         fold: FoldState::Collapsed,

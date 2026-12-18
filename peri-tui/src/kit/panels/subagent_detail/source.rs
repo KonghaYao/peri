@@ -73,6 +73,9 @@ impl GroupSelection {
                     && group.agent_id == detail.agent_id.as_deref().unwrap_or(id)
                     && group.is_error == detail.subagent_is_error
                     && group.error_reason == detail.subagent_result
+                    // Live task details are always background; a cached foreground
+                    // group must not be reused for the same occurrence.
+                    && group.is_background
             }
             _ => true,
         };

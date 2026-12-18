@@ -139,6 +139,7 @@ fn test_fold_key_of_maps_vm_identities() {
         collapsed: false,
         preview_omitted: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         fold: FoldState::Collapsed,

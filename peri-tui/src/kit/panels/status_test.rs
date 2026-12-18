@@ -185,6 +185,7 @@ fn subagent_group(id: &str) -> TuiSubAgentGroup {
         view_models: im::Vector::new(),
         collapsed: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         preview_omitted: false,

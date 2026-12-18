@@ -168,6 +168,25 @@ fn subagent_group(
     is_error: bool,
     error_reason: Option<&str>,
 ) -> TuiRenderUnit {
+    subagent_group_with_background(children, is_running, is_error, error_reason, false)
+}
+
+fn background_subagent_group(
+    children: im::Vector<TuiRenderUnit>,
+    is_running: bool,
+    is_error: bool,
+    error_reason: Option<&str>,
+) -> TuiRenderUnit {
+    subagent_group_with_background(children, is_running, is_error, error_reason, true)
+}
+
+fn subagent_group_with_background(
+    children: im::Vector<TuiRenderUnit>,
+    is_running: bool,
+    is_error: bool,
+    error_reason: Option<&str>,
+    is_background: bool,
+) -> TuiRenderUnit {
     TuiRenderUnit::TuiSubAgentGroup(TuiSubAgentGroup {
         instance_id: "instance-agent-1".into(),
         agent_id: "agent-1".into(),
@@ -176,6 +195,7 @@ fn subagent_group(
         collapsed: false,
         preview_omitted: false,
         is_running,
+        is_background,
         is_error,
         error_reason: error_reason.map(String::from),
         fold: FoldState::Collapsed,

@@ -603,6 +603,7 @@ fn test_tui_render_unit_subagent_group_construction() {
         view_models: im::Vector::from(vec![inner]),
         collapsed: true,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         fold: FoldState::Collapsed,
@@ -632,6 +633,7 @@ fn test_subagent_group_hash_and_eq_include_is_error_and_error_reason() {
             collapsed: false,
             preview_omitted: false,
             is_running: false,
+            is_background: false,
             is_error,
             error_reason: error_reason.map(String::from),
             fold: FoldState::Collapsed,
@@ -977,6 +979,7 @@ fn keyed_subagent() -> TuiSubAgentGroup {
         preview_omitted: false,
         collapsed: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         fold: FoldState::Collapsed,
@@ -1157,9 +1160,11 @@ fn subagent_group_constructor_maps_status_and_hash_once() {
         im::vector![child],
         true,
         EntryStatus::Error,
+        false,
         Some("boom".into()),
     );
     assert!(!group.is_running);
+    assert!(!group.is_background);
     assert!(group.is_error);
     assert_eq!(group.error_reason.as_deref(), Some("boom"));
     assert_eq!(group.fold, FoldState::Expanded, "error 组按 §7 展开");
@@ -1180,10 +1185,63 @@ fn subagent_group_constructor_maps_status_and_hash_once() {
         im::Vector::new(),
         false,
         EntryStatus::Running,
+        false,
         None,
     );
     assert!(running.is_running && !running.is_error);
+    assert!(!running.is_background);
     assert_eq!(running.fold, FoldState::Collapsed);
+
+    let background_running = TuiSubAgentGroup::new(
+        "inst-3".into(),
+        "agent-3".into(),
+        "coder".into(),
+        im::Vector::new(),
+        false,
+        EntryStatus::Running,
+        true,
+        None,
+    );
+    assert!(background_running.is_running && background_running.is_background);
+    assert!(!background_running.is_error);
+}
+
+/// `is_background` 参与 hash 与 PartialEq——后台/前台标记翻转必须让渲染缓存失效。
+#[test]
+fn test_subagent_group_hash_and_eq_include_is_background() {
+    let mut foreground = TuiSubAgentGroup::new(
+        "instance-bg-1".into(),
+        "sa-1".into(),
+        "explorer".into(),
+        im::Vector::new(),
+        false,
+        EntryStatus::Running,
+        false,
+        None,
+    );
+    let mut background = foreground.clone();
+    background.is_background = true;
+    background.recompute_hash();
+    foreground.recompute_hash();
+
+    assert_ne!(
+        foreground.content_hash, background.content_hash,
+        "is_background 必须改 hash"
+    );
+    assert_ne!(foreground, background, "is_background 必须参与 PartialEq");
+
+    let mut same = TuiSubAgentGroup::new(
+        "instance-bg-1".into(),
+        "sa-1".into(),
+        "explorer".into(),
+        im::Vector::new(),
+        false,
+        EntryStatus::Running,
+        true,
+        None,
+    );
+    same.recompute_hash();
+    assert_eq!(background, same, "同构后台组相等（hash 公式确定性）");
 }
 
 #[test]

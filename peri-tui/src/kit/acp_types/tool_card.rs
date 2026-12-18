@@ -309,8 +309,14 @@ impl SubAgentAccumulator {
 
     pub(crate) fn view_model(&mut self) -> TuiRenderUnit {
         // 缓存命中——直接返回。子 turn 的 VM 缓存由 mutation 时 eager sync 维护，
-        // 这里不再需要 child_turn.clone() + view_models() 全量重建。
-        if let Some(vm) = self.cached_view_model.borrow().as_ref() {
+        // 这里不再需要 child_turn.clone() + view_models() 全量重建。后台标记变化
+        // 必须使缓存失效（渲染层据此选择静态/动画符号）。
+        if let Some(vm) = self.cached_view_model.borrow().as_ref()
+            && matches!(
+                vm,
+                TuiRenderUnit::TuiSubAgentGroup(group) if group.is_background == self.is_background
+            )
+        {
             return vm.clone();
         }
 
@@ -336,6 +342,7 @@ impl SubAgentAccumulator {
             child_vms.clone(),
             self.preview_omitted,
             status,
+            self.is_background,
             self.error_reason.clone(),
             child_hash,
         );

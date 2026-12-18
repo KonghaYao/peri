@@ -590,6 +590,7 @@ fn test_apply_fold_toggle_subagent_opens_detail_panel() {
         collapsed: false,
         preview_omitted: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         fold: FoldState::Collapsed,

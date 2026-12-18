@@ -376,6 +376,142 @@ fn test_subagent_failed_reason_line_and_completed() {
     );
 }
 
+/// 后台异步 running 子 Agent：组头使用静态 ◐（ASCII *），不播放 braille
+/// 动画；running 语义色保持不变。前台 running 仍保留 loading 动画；error 优先。
+#[test]
+fn test_background_subagent_entry_uses_static_running_marker() {
+    crate::i18n::init(Some("en"));
+    let grid = GridSpec::grid_for(80);
+    let sem = THEME_ATOM.state().read().semantic;
+    let background = super::background_subagent_group(im::Vector::new(), true, false, None);
+    let lines = render::vm_to_lines(&background, &grid);
+    let text = super::header_of(&lines);
+    assert!(
+        text.contains('\u{25d0}'),
+        "后台 running 组头使用静态 ◐，实际 {text:?}"
+    );
+    assert!(
+        !text
+            .chars()
+            .any(|c| crate::components::spinner::animation::BRAILLE_LOADING_FRAMES.contains(&c)),
+        "后台 running 组头不得出现 braille 动画帧，实际 {text:?}"
+    );
+    let symbol_span = lines[0]
+        .spans
+        .iter()
+        .find(|sp| sp.content.contains('\u{25d0}'))
+        .expect("后台组头符号 span");
+    assert_eq!(
+        symbol_span.style.fg,
+        Some(sem.status.running),
+        "后台 running 使用 running 语义色，实际 {:?}",
+        symbol_span.style
+    );
+
+    // 前台 running 仍走 loading 动画。
+    let foreground = super::subagent_group(im::Vector::new(), true, false, None);
+    let foreground_text = super::header_of(&render::vm_to_lines(&foreground, &grid));
+    assert!(
+        super::is_running_frame(&foreground_text),
+        "前台 running 组头保持动画符号，实际 {foreground_text:?}"
+    );
+
+    // error 符号优先于后台 running。
+    let background_error =
+        super::background_subagent_group(im::Vector::new(), true, true, Some("boom"));
+    let error_text = super::header_of(&render::vm_to_lines(&background_error, &grid));
+    assert!(
+        error_text.contains('\u{d7}') && !error_text.contains('\u{25d0}'),
+        "error 符号优先于后台 running，实际 {error_text:?}"
+    );
+}
+
+/// 后台子工具行同样使用静态 running 符号（无 braille 帧）；前台工具行仍动画。
+#[test]
+fn test_background_subagent_tool_line_uses_static_running_marker() {
+    crate::i18n::init(Some("en"));
+    let grid = GridSpec::grid_for(80);
+    let sem = THEME_ATOM.state().read().semantic;
+    let children = im::Vector::from(vec![TuiRenderUnit::TuiToolCard(super::tool_card(
+        "Read", "file.rs", false, true,
+    ))]);
+
+    let background = super::background_subagent_group(children.clone(), true, false, None);
+    let lines = render::vm_to_lines(&background, &grid);
+    assert_eq!(lines.len(), 1, "1 个后台工具行，实际 {}", lines.len());
+    let text = super::line_text(&lines[0]);
+    assert!(
+        text.contains('\u{25d0}'),
+        "后台工具行使用静态 ◐，实际 {text:?}"
+    );
+    assert!(
+        !text
+            .chars()
+            .any(|c| crate::components::spinner::animation::BRAILLE_LOADING_FRAMES.contains(&c)),
+        "后台工具行不得出现 braille 动画帧，实际 {text:?}"
+    );
+    let symbol_span = lines[0]
+        .spans
+        .iter()
+        .find(|sp| sp.content.contains('\u{25d0}'))
+        .expect("后台工具行符号 span");
+    assert_eq!(
+        symbol_span.style.fg,
+        Some(sem.text.dim),
+        "后台工具行 running 符号保持低显著 dim 色，实际 {:?}",
+        symbol_span.style
+    );
+
+    let foreground = super::subagent_group(children, true, false, None);
+    let foreground_lines = render::vm_to_lines(&foreground, &grid);
+    assert!(
+        super::is_running_frame(&super::line_text(&foreground_lines[0])),
+        "前台工具行保持动画符号，实际 {:?}",
+        super::line_text(&foreground_lines[0])
+    );
+}
+
+/// 符号裁决单点：error 优先；后台 running 使用静态符号（Unicode ◐ / ASCII *）；
+/// 前台 running 保持 braille 动画；running 语义色不变。
+#[test]
+fn test_status_symbol_and_color_background_static_and_error_priority() {
+    let mut env = crate::kit::entry_render_cache::RenderEnv::capture(
+        std::sync::Arc::new(peri_theme::builtin::dark_theme()),
+        0,
+    );
+    let running_color = env.theme.semantic.status.running;
+    env.caps.unicode = true;
+    env.frame = 5;
+
+    let (background, color) =
+        crate::kit::message_area::render::status_symbol_and_color(&env, true, false, true);
+    assert_eq!(background, "\u{25d0}");
+    assert_eq!(color, running_color);
+
+    let (foreground, color) =
+        crate::kit::message_area::render::status_symbol_and_color(&env, true, false, false);
+    assert!(
+        foreground
+            .chars()
+            .any(|c| crate::components::spinner::animation::BRAILLE_LOADING_FRAMES.contains(&c)),
+        "前台 running 使用 braille 动画，实际 {foreground:?}"
+    );
+    assert_eq!(color, running_color);
+
+    let (error, error_color) =
+        crate::kit::message_area::render::status_symbol_and_color(&env, true, true, true);
+    assert_eq!(error, "\u{d7}", "error 符号优先于后台 running");
+    assert_eq!(error_color, env.theme.semantic.status.error);
+
+    env.caps.unicode = false;
+    let (background, _) =
+        crate::kit::message_area::render::status_symbol_and_color(&env, true, false, true);
+    assert_eq!(background, "*", "ASCII 后台 running 使用静态 *");
+    let (error, _) =
+        crate::kit::message_area::render::status_symbol_and_color(&env, true, true, true);
+    assert_eq!(error, "x", "ASCII error 符号仍优先");
+}
+
 // ── divider / todo（§6.6/§6.9）──────────────────────────────────────────
 
 /// Divider 接续左侧竖线，下一行直接是用户正文。

@@ -165,7 +165,7 @@ fn render_tool_plan(
 ) -> Vec<Line<'static>> {
     let sem = env.theme.semantic;
     let (status_symbol, symbol_color) =
-        super::helpers::status_symbol_and_color(env, data.is_running, data.is_error);
+        super::helpers::status_symbol_and_color(env, data.is_running, data.is_error, false);
     let symbol = if !data.is_running && !data.is_error && data.fold == FoldState::Expanded {
         super::helpers::sym(env).expanded.to_string()
     } else {

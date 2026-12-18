@@ -76,6 +76,9 @@ pub struct TuiSubAgentGroup {
     pub collapsed: bool,
     /// Whether the sub-agent is still streaming.
     pub is_running: bool,
+    /// 后台异步运行（跨 turn）。运行中显示静态 `running` 标记而不是 loading 动画；
+    /// 参与 hash/PartialEq（缓存失效）。
+    pub is_background: bool,
     /// Parent 终态唯一事实源——`SubagentStopped.is_error`；nested child tool
     /// error 不提升 block error。参与 hash/PartialEq（终态变化必须刷新缓存）。
     pub is_error: bool,
@@ -139,6 +142,7 @@ impl TuiSubAgentGroup {
     /// 消息区累计器（`SubAgentAccumulator::view_model`）与详情面板
     /// （`find_live_detail_subagent`）都走这里，避免两处各写一遍字段与
     /// `fold_for_status`/`recompute_hash` 的组合。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         instance_id: String,
         agent_id: String,
@@ -146,6 +150,7 @@ impl TuiSubAgentGroup {
         view_models: im::Vector<TuiRenderUnit>,
         preview_omitted: bool,
         status: EntryStatus,
+        is_background: bool,
         error_reason: Option<String>,
     ) -> Self {
         let hash = Self::child_hash(&view_models);
@@ -156,6 +161,7 @@ impl TuiSubAgentGroup {
             view_models,
             preview_omitted,
             status,
+            is_background,
             error_reason,
             hash,
         )
@@ -169,6 +175,7 @@ impl TuiSubAgentGroup {
         view_models: im::Vector<TuiRenderUnit>,
         preview_omitted: bool,
         status: EntryStatus,
+        is_background: bool,
         error_reason: Option<String>,
         child_hash: u64,
     ) -> Self {
@@ -180,6 +187,7 @@ impl TuiSubAgentGroup {
             preview_omitted,
             collapsed: false,
             is_running: status == EntryStatus::Running,
+            is_background,
             is_error: status == EntryStatus::Error,
             error_reason,
             fold: fold_for_status(FoldTarget::SubAgent, status),
@@ -212,6 +220,7 @@ impl TuiSubAgentGroup {
         h = super::hash::tui_hash_combine(h, u64::from(self.preview_omitted));
         h = super::hash::tui_hash_combine(h, 0); // collapsed 恒为 false（详情面板保持展开；消息区折叠由 fold 驱动）
         h = super::hash::tui_hash_combine(h, u64::from(self.is_running));
+        h = super::hash::tui_hash_combine(h, u64::from(self.is_background));
         h = super::hash::tui_hash_combine(h, u64::from(self.is_error));
         h = super::hash::tui_hash_combine(
             h,
@@ -227,7 +236,7 @@ impl TuiSubAgentGroup {
     }
 }
 
-tui_impl_partial_eq!(TuiSubAgentGroup: instance_id, agent_id, agent_name, view_models, preview_omitted, collapsed, is_running, is_error, error_reason, fold, user_modified);
+tui_impl_partial_eq!(TuiSubAgentGroup: instance_id, agent_id, agent_name, view_models, preview_omitted, collapsed, is_running, is_background, is_error, error_reason, fold, user_modified);
 
 /// 正文空档折叠组——相邻正文段落之间的过程单元（工具 / thinking / 通知等）。
 ///
