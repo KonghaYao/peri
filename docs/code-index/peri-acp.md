@@ -1,6 +1,6 @@
 # peri-acp 代码索引
 
-更新：2026-12-14
+更新：2026-12-17
 
 部署能力从 `src/host/assemble/capability_policy.rs` 进入创建与恢复流程，配置错误直接拒绝。会话 Cron 的退役查询通过 `_peri/cron_activity` 只在进程内使用。
 
@@ -331,4 +331,4 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 
 - `src/session/frozen.rs` 的 `apply_board_flag_policy` 合并 `coordinator-v1`、能力关闭集与 Coordinator 槽位策略。`host/workspace/session_environment/policy.rs` 处理部署环境。
 - `src/host/workspace_board.rs` 为本地会话提供受信实例输入。`src/host/requests/board.rs` 将界面请求转为会话内的 builtin MCP 调用。
-- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol,submit}.rs` 管理派工、续租、结算和交付；`submit.rs` 是宿主注入的 BoardSubmit 协议工具，以当前认领回填 BoardResult 并复用包内结算。执行与关闭检查见 `cargo test -p peri-acp --lib board`。
+- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol,submit}.rs` 管理派工、续租、结算和交付；一次扫描按本地上限依次认领多个无依赖任务并并发运行，同演员冲突复用 `peri_mcp_board::actors_conflict`，不按 kind 区分读写并发；`submit.rs` 是宿主注入的 BoardSubmit 协议工具，以当前认领回填 BoardResult 并复用包内结算。执行与关闭检查见 `cargo test -p peri-acp --lib board`。

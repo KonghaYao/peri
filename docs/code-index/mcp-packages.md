@@ -89,5 +89,5 @@ Agent 定义与任务 scope 的规则及测试归 `peri-mcp-core`，`peri-mcp-co
 ## Board 包
 
 - `mcp-packages/board/src/input.rs` 使用宿主绑定的工作区和会话，`server.rs` 区分模型、宿主消费者和人类操作，`schema.rs` 声明模型工具。
-- `domain.rs` 与 `domain/` 封装 rs-board，`factory.rs` 处理成员和投递。项目数据的读写只在包内发生。
+- `domain.rs` 与 `domain/` 封装 rs-board，`factory.rs` 处理成员和投递。项目数据的读写只在包内发生。调度只约束同演员、非空同名 `resource`、员工单任务与外包上限，不按 `kind` 判定读写并发；`actors_conflict` 是宿主与包共用的演员冲突裁决。
 - 运行 `scripts/check-mcp-data-boundary.sh` 与 `cargo test -p peri-mcp-board`。真实模型和界面检查见 [Board 验收](../verification/board-dogfood.md)。
