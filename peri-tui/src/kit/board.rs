@@ -7,7 +7,7 @@ mod render;
 #[path = "board/board_test.rs"]
 mod tests;
 
-use peri_acp_types::board::{Members, Messages, Summary, Tasks};
+use peri_acp_types::board::{Members, Messages, SUMMARY_TASK_LIMIT, Summary, Tasks};
 use ratatui_kit::prelude::Atom;
 
 pub(crate) use data::{refresh, reset};
@@ -108,6 +108,16 @@ enum Action {
     Write(&'static str, String),
 }
 
+fn collapsed_rank(state: &str) -> Option<u8> {
+    // Mirrors the server's state sort for the states shown while collapsed.
+    match state {
+        "failed" => Some(0),
+        "blocked" => Some(1),
+        "claimed" => Some(2),
+        _ => None,
+    }
+}
+
 impl View {
     fn current_page(&self) -> &Page {
         match self.tab {
@@ -205,17 +215,35 @@ impl View {
         true
     }
 
-    fn issue(&self) -> Option<&peri_acp_types::board::Task> {
-        self.summary.as_ref()?.tasks.first()
+    /// Exception rows shown while collapsed: failed, blocked and claimed only,
+    /// ordered like the server state sort and bounded by [`SUMMARY_TASK_LIMIT`].
+    fn collapsed_tasks(&self) -> Vec<&peri_acp_types::board::Task> {
+        let Some(summary) = &self.summary else {
+            return Vec::new();
+        };
+        let mut tasks: Vec<_> = summary
+            .tasks
+            .iter()
+            .filter(|task| collapsed_rank(&task.state).is_some())
+            .collect();
+        tasks.sort_by_key(|task| collapsed_rank(&task.state));
+        tasks.truncate(SUMMARY_TASK_LIMIT);
+        tasks
     }
 }
 
-/// Keep the single-row header even in a 40×8 terminal. Status hints yield first.
+/// Collapsed height is header plus bounded exception rows, capped by the
+/// available budget. Short terminals (<14 rows) and empty/finished boards keep
+/// only the header so the transcript and composer keep their reserved rows.
 pub(crate) fn height(view: &View, term: u16, available: u16) -> u16 {
     if view.expanded {
         available.min((term.saturating_mul(3) / 5).max(3)).min(26)
     } else {
-        let extra = view.issue().is_some() && term >= 14;
-        available.min(1 + u16::from(extra))
+        let rows = if term >= 14 {
+            view.collapsed_tasks().len() as u16
+        } else {
+            0
+        };
+        available.min(1 + rows)
     }
 }
