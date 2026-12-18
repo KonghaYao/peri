@@ -234,6 +234,9 @@ impl AsyncRouter {
                         "Board delivery exceeds reminder wire limits; embedding a pointer only"
                     ),
                 }
+                // 已知限制：Board 投递 wire 没有结构化 epoch，回退提醒只能保留
+                // 去重用的 board_delivery_id；被省略正文里的 taskId/epoch 无法
+                // 可靠重建，因此指针文案尚不是可直接执行的定位值。
                 let pointer = |metadata: serde_json::Value| {
                     crate::session::producer_reminders::try_trusted_reminder(
                         ReminderCategory::Task,
