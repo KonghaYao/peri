@@ -166,3 +166,27 @@ async fn oversized_dead_failure_evidence_keeps_full_detail_and_the_retry_hint() 
         assert!(!evidence.contains("[truncated"));
     }
 }
+
+#[tokio::test]
+async fn dead_failure_evidence_replaces_nul_bytes() {
+    for (detail, expected) in [
+        ("short\0detail".to_string(), "short\u{fffd}detail"),
+        (
+            format!("{}nul\0detail", "a".repeat(1200)),
+            "nul\u{fffd}detail",
+        ),
+    ] {
+        let f = Fixture::new(json!("ignored"));
+        *f.model.outcome.lock() = Some(dead_outcome(Some("max\0iterations"), Some(detail)));
+        let result = run_claim(&f, "implementation", "claim-dead-nul").await;
+        assert!(result.is_ok(), "{result:?}");
+        let results = f.wire.arguments("BoardResult");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["status"], "failed");
+        let evidence = results[0]["result"].as_str().expect("failed evidence");
+        assert!(!evidence.contains('\0'), "{evidence}");
+        assert!(evidence.contains("max\u{fffd}iterations"), "{evidence}");
+        assert!(evidence.contains(expected), "{evidence}");
+        assert!(evidence.ends_with("before retrying."), "{evidence}");
+    }
+}

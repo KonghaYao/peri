@@ -103,12 +103,15 @@ const FAILURE_RETRY_HINT: &str =
     "Coordinator: check the workspace for uncommitted changes or existing commits before retrying.";
 
 fn failure_evidence(reason: Option<String>, detail: Option<String>) -> String {
-    let reason = reason
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    let detail = detail
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+    // BoardResult rejects NUL, but the Dead arm settles without that validator;
+    // replace NUL so a failed attempt still reaches settlement.
+    let clean = |value: Option<String>| {
+        value
+            .map(|value| value.replace('\0', "\u{fffd}").trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let reason = clean(reason);
+    let detail = clean(detail);
     let summary = match (reason, detail) {
         (Some(reason), Some(detail)) if detail != reason => format!("{reason}: {detail}"),
         (Some(reason), _) => reason,
