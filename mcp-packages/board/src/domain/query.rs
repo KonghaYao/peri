@@ -1,5 +1,6 @@
 //! Read projections for Coordinator and the inline panel.
 use super::{invalid, label, meta, profile_of, required, Operation, Result, DEFAULT_CHANNEL, PLAN};
+use peri_acp_types::board::SUMMARY_TASK_LIMIT;
 use rs_board::{Message, TaskState, TaskSummary};
 use serde_json::{json, Value};
 
@@ -151,11 +152,13 @@ impl Operation<'_> {
         let order = self.args["sort"].as_str().unwrap_or("id");
         let state = self.args["state"].as_str().unwrap_or("all");
         if view == "summary" {
+            // Active exceptions ordered by the same state rank as sort=state:
+            // failed, blocked, then claimed. Counts above still cover all states.
             entries.retain(|row| {
                 row.message
                     .task
                     .as_ref()
-                    .is_some_and(|t| rank(t.state) <= 1)
+                    .is_some_and(|t| rank(t.state) <= rank(TaskState::Claimed))
             });
         } else if state != "all" && !state.is_empty() {
             let state: TaskState = state.parse().map_err(invalid)?;
@@ -173,9 +176,14 @@ impl Operation<'_> {
                 .ok_or_else(|| invalid("stale page cursor, refresh the first page"))?
                 + 1
         };
-        let end = entries
-            .len()
-            .min(start + if view == "summary" { 1 } else { limit });
+        let end = entries.len().min(
+            start
+                + if view == "summary" {
+                    SUMMARY_TASK_LIMIT
+                } else {
+                    limit
+                },
+        );
         let mut tasks = Vec::new();
         for row in &entries[start..end] {
             tasks.push(self.project_status(&row.message, row.replies)?);

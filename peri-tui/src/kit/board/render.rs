@@ -161,6 +161,26 @@ fn state_marker(state: &str, c: SemanticTokens) -> (&'static str, Color) {
     }
 }
 
+fn state_color(state: &str, c: SemanticTokens) -> Color {
+    state_marker(state, c).1
+}
+
+fn state_label(state: &str, icon: &'static str, full: bool) -> String {
+    if full {
+        format!(" {icon} {}", state_name(state))
+    } else {
+        format!(" {icon}")
+    }
+}
+
+fn task_title_color(state: &str, c: SemanticTokens) -> Color {
+    if matches!(state, "completed" | "canceled") {
+        c.text.muted
+    } else {
+        c.text.primary
+    }
+}
+
 fn count_entry(n: u64, key: &str) -> String {
     format!(" · {n} {}", state_name(key))
 }
@@ -251,17 +271,18 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
             None,
         );
         let cells = [
-            (counts.completed, "completed", c.text.muted),
-            (counts.claimed, "claimed", c.accent),
-            (counts.waiting, "waiting", c.text.secondary),
-            (counts.ready, "ready", c.text.secondary),
-            (counts.blocked, "blocked", c.status.warning),
-            (counts.failed, "failed", c.status.error),
-            (counts.canceled, "canceled", c.text.muted),
+            (counts.completed, "completed"),
+            (counts.claimed, "claimed"),
+            (counts.waiting, "waiting"),
+            (counts.ready, "ready"),
+            (counts.blocked, "blocked"),
+            (counts.failed, "failed"),
+            (counts.canceled, "canceled"),
         ];
         let mut labels: Vec<_> = cells
             .into_iter()
-            .filter(|(n, state, _)| *n > 0 && (*state != "completed" || w >= 64))
+            .filter(|(n, state)| *n > 0 && (*state != "completed" || w >= 64))
+            .map(|(n, state)| (n, state, state_color(state, c)))
             .collect();
         if view.expanded {
             let needed: usize = labels
@@ -358,6 +379,34 @@ fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
     row
 }
 
+fn collapsed_task_row(task: &Task, w: usize, c: SemanticTokens) -> Row {
+    let mut row = Row::new(w);
+    let (icon, fg) = state_marker(&task.state, c);
+    row.all(Action::Jump(task.id.clone()));
+    row.text(" └ ", fg);
+    row.text(&state_label(&task.state, icon, w >= 50), fg);
+    row.text(&format!(" #{} ", task.id), fg);
+    let reason = task.reason.as_deref().unwrap_or_default().trim();
+    let text = if reason.is_empty() {
+        task.text.clone()
+    } else {
+        format!("{}  ·  {}", task.text, reason)
+    };
+    let action = if w >= 50 {
+        format!(" {} › ", tr("board-view-task"))
+    } else {
+        " › ".to_owned()
+    };
+    row.add(
+        &text,
+        task_title_color(&task.state, c),
+        row.remaining().saturating_sub(action.width()),
+        None,
+    );
+    row.right(&action, c.syntax.path, Action::Jump(task.id.clone()));
+    row
+}
+
 fn task_row(
     task: Option<&Task>,
     selected: bool,
@@ -395,19 +444,10 @@ fn task_row(
     if let Some(t) = task {
         row.all(Action::Select(t.id.clone()));
         let (icon, fg) = state_marker(&t.state, c);
-        let label = if status == 3 {
-            format!(" {icon}")
-        } else {
-            format!(" {icon} {}", state_name(&t.state))
-        };
+        let label = state_label(&t.state, icon, status != 3);
         row.add(&label, fg, status, None);
         row.add(&format!("#{}", t.id), fg, id, None);
-        let color = if matches!(t.state.as_str(), "completed" | "canceled") {
-            c.text.muted
-        } else {
-            c.text.primary
-        };
-        row.add(&t.text, color, title, None);
+        row.add(&t.text, task_title_color(&t.state, c), title, None);
         if actor > 0 {
             let name = t
                 .actor
@@ -715,24 +755,11 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
         return frame;
     }
     if !view.expanded {
-        if let Some(task) = view.issue() {
-            let mut row = Row::new(w);
-            row.text(&format!(" └ #{} ", task.id), c.status.error);
-            let text = format!(
-                "{}  ·  {}",
-                task.text,
-                task.reason.as_deref().unwrap_or_default()
-            );
-            let label = format!(" {} › ", tr("board-view-task"));
-            row.add(
-                &text,
-                c.text.primary,
-                row.remaining().saturating_sub(label.width()),
-                None,
-            );
-            row.right(&label, c.syntax.path, Action::Jump(task.id.clone()));
-            row.all(Action::Jump(task.id.clone()));
-            row.push(&mut frame);
+        for task in view.collapsed_tasks() {
+            if frame.lines.len() >= height {
+                break;
+            }
+            collapsed_task_row(task, w, c).push(&mut frame);
         }
         return frame;
     }

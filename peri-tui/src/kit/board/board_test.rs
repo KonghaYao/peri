@@ -455,6 +455,345 @@ fn expanded_header_keeps_existing_count_order() {
     );
 }
 
+fn exception_task(id: &str, state: &str, text: &str, reason: Option<&str>) -> Task {
+    Task {
+        id: id.into(),
+        text: text.into(),
+        state: state.into(),
+        reason: reason.map(str::to_owned),
+        ..Default::default()
+    }
+}
+
+#[test]
+#[serial]
+fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    view.summary.as_mut().unwrap().tasks = vec![
+        exception_task("51", "claimed", "进行中 A", None),
+        exception_task("53", "ready", "可领取任务", None),
+        exception_task("54", "blocked", "阻塞 A", Some("等待输入")),
+        exception_task("55", "failed", "失败 A", Some("Missing CLI")),
+        exception_task("56", "waiting", "等待任务", None),
+        exception_task("57", "completed", "完成任务", None),
+        exception_task("58", "canceled", "取消任务", None),
+        exception_task("59", "blocked", "阻塞 B", Some("等待权限")),
+        exception_task("60", "claimed", "进行中 B", None),
+    ];
+    let sem = peri_theme::builtin::dark_theme().semantic;
+    let expected = [
+        ("55", "×", "失败", "失败 A", sem.status.error),
+        ("54", "!", "阻塞", "阻塞 A", sem.status.warning),
+        ("59", "!", "阻塞", "阻塞 B", sem.status.warning),
+        ("51", "◐", "进行中", "进行中 A", sem.accent),
+        ("60", "◐", "进行中", "进行中 B", sem.accent),
+    ];
+    assert_eq!(height(&view, 30, 18), 6);
+    let frame = draw(&view, 106, 6);
+    assert_eq!(frame.lines.len(), 1 + expected.len());
+    assert!(
+        frame
+            .lines
+            .iter()
+            .all(|line| !line.to_string().trim().is_empty())
+    );
+    let text = frame
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for hidden in [
+        "53",
+        "56",
+        "57",
+        "58",
+        "可领取任务",
+        "等待任务",
+        "完成任务",
+        "取消任务",
+    ] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+    for (line, (id, icon, label, title, color)) in frame.lines[1..].iter().zip(expected) {
+        let row = line.to_string();
+        assert!(row.contains(&format!("#{id}")), "{row}");
+        let label_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(icon))
+            .unwrap_or_else(|| panic!("missing icon {icon}: {row}"));
+        assert_eq!(label_span.style.fg, Some(color), "{id}: {row}");
+        assert!(label_span.content.contains(label), "{id}: {row}");
+        let id_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(&format!("#{id}")))
+            .unwrap();
+        assert_eq!(id_span.style.fg, Some(color), "{id}: {row}");
+        let title_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(title))
+            .unwrap_or_else(|| panic!("missing title {title}: {row}"));
+        assert_eq!(title_span.style.fg, Some(sem.text.primary), "{id}: {row}");
+        assert!(row.contains("查看任务"), "{row}");
+    }
+    assert!(frame.lines[1].to_string().contains("Missing CLI"));
+    assert!(frame.lines[2].to_string().contains("等待输入"));
+
+    let narrow = draw(&view, 40, 6);
+    assert_eq!(narrow.lines.len(), 6);
+    for (line, (id, icon, _, _, color)) in narrow.lines[1..].iter().zip(expected) {
+        let row = line.to_string();
+        assert!(
+            row.contains(icon) && row.contains(&format!("#{id}")),
+            "{row}"
+        );
+        let span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(icon))
+            .unwrap();
+        assert_eq!(span.style.fg, Some(color), "{id}: {row}");
+    }
+
+    let mut expanded = view.clone();
+    expanded.selected = None;
+    expanded.expanded = true;
+    expanded.tasks.tasks = view.summary.as_ref().unwrap().tasks.clone();
+    let expanded = draw(&expanded, 106, 18);
+    for (id, icon, label, title, color) in expected {
+        let line = expanded
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains(&format!("#{id}")))
+            .unwrap_or_else(|| panic!("missing expanded row #{id}"));
+        let row = line.to_string();
+        let label_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(icon))
+            .unwrap_or_else(|| panic!("missing expanded icon {icon}: {row}"));
+        assert_eq!(label_span.style.fg, Some(color), "{id}: {row}");
+        assert!(label_span.content.contains(label), "{id}: {row}");
+        let id_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(&format!("#{id}")))
+            .unwrap();
+        assert_eq!(id_span.style.fg, Some(color), "{id}: {row}");
+        let title_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains(title))
+            .unwrap_or_else(|| panic!("missing expanded title {title}: {row}"));
+        assert_eq!(title_span.style.fg, Some(sem.text.primary), "{id}: {row}");
+    }
+}
+
+#[test]
+#[serial]
+fn collapsed_height_is_bounded_and_short_or_empty_boards_keep_header_only() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    view.summary.as_mut().unwrap().tasks = (0..20)
+        .map(|i| {
+            exception_task(
+                &format!("{}", 100 + i),
+                if i % 2 == 0 { "claimed" } else { "blocked" },
+                "任务",
+                None,
+            )
+        })
+        .collect();
+    assert_eq!(height(&view, 8, 2), 1);
+    assert_eq!(height(&view, 13, 10), 1);
+    assert_eq!(height(&view, 14, 20), 1 + SUMMARY_TASK_LIMIT as u16);
+    assert_eq!(height(&view, 14, 3), 3);
+    assert_eq!(height(&view, 14, 0), 0);
+    let frame = draw(&view, 40, 14);
+    assert_eq!(frame.lines.len(), 1 + SUMMARY_TASK_LIMIT);
+    assert!(frame.lines[1].to_string().contains("#101"));
+    assert!(frame.lines[6].to_string().contains("#111"));
+    let all = frame
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!all.contains("#100"), "{all}");
+    let short = draw(&view, 40, height(&view, 8, 2) as usize);
+    assert_eq!(short.lines.len(), 1);
+    assert!(short.lines[0].to_string().contains("▸ Board"));
+    assert!(short.targets.click(0, 1).is_none());
+
+    view.summary.as_mut().unwrap().tasks = vec![
+        exception_task("1", "ready", "ready", None),
+        exception_task("2", "waiting", "waiting", None),
+        exception_task("3", "completed", "completed", None),
+        exception_task("4", "canceled", "canceled", None),
+    ];
+    assert_eq!(height(&view, 40, 24), 1);
+    let finished = draw(&view, 106, 1);
+    assert_eq!(finished.lines.len(), 1);
+    assert!(!finished.lines[0].to_string().contains('└'));
+    view.summary = None;
+    assert_eq!(height(&view, 40, 24), 1);
+    assert_eq!(draw(&view, 106, 4).lines.len(), 1);
+}
+
+#[test]
+#[serial]
+fn collapsed_exception_rows_click_only_jumps_and_toggles() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    let mut failed = exception_task("55", "failed", "失败", Some("原因"));
+    failed.needs = vec!["41".into()];
+    view.summary.as_mut().unwrap().tasks = vec![
+        exception_task("51", "claimed", "进行中", None),
+        exception_task("54", "blocked", "阻塞", Some("等待")),
+        failed,
+    ];
+    assert_eq!(height(&view, 30, 18), 4);
+    let frame = draw(&view, 106, 4);
+    for x in 0..106 {
+        assert_eq!(frame.targets.click(x, 0), Some(Action::Toggle));
+    }
+    for (y, id) in [(1, "55"), (2, "54"), (3, "51")] {
+        for x in 0..106 {
+            assert_eq!(
+                frame.targets.click(x, y),
+                Some(Action::Jump(id.into())),
+                "x={x} y={y}"
+            );
+        }
+    }
+    assert!(view.change(frame.targets.click(50, 3).unwrap()));
+    assert!(view.expanded);
+    assert_eq!(view.selected.as_deref(), Some("51"));
+    assert_eq!(view.tab, Tab::Tasks);
+    assert!(view.change(Action::Toggle));
+    assert!(!view.expanded);
+    assert_eq!(height(&view, 30, 18), 4);
+    let frame = draw(&view, 106, 4);
+    assert_eq!(frame.lines.len(), 4);
+    assert_eq!(frame.targets.click(100, 2), Some(Action::Jump("54".into())));
+}
+
+#[test]
+#[serial]
+fn header_count_colors_derive_from_state_marker_map() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    let summary = view.summary.as_mut().unwrap();
+    summary.channel.clear();
+    summary.counts = Counts {
+        total: 20,
+        completed: 2,
+        claimed: 3,
+        waiting: 4,
+        ready: 5,
+        blocked: 1,
+        failed: 1,
+        canceled: 4,
+    };
+    let sem = peri_theme::builtin::dark_theme().semantic;
+    let expected = [
+        ("2 已完成", sem.text.muted),
+        ("3 进行中", sem.accent),
+        ("4 等待", sem.text.secondary),
+        ("5 可领取", sem.status.success),
+        ("1 阻塞", sem.status.warning),
+        ("1 失败", sem.status.error),
+        ("4 已取消", sem.text.dim),
+    ];
+    for expanded in [false, true] {
+        view.expanded = expanded;
+        let frame = draw(&view, 160, 14);
+        let header = &frame.lines[0];
+        let text = header.to_string();
+        for (needle, color) in expected {
+            let span = header
+                .spans
+                .iter()
+                .find(|span| span.content.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {text}"));
+            assert_eq!(span.style.fg, Some(color), "{needle}: {text}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn mounted_collapsed_board_renders_bounded_exception_rows() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("zh-CN"));
+    let original = BOARD.state().read().clone();
+    struct Restore(View);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *BOARD.state().write() = self.0.clone();
+        }
+    }
+    let _restore = Restore(original);
+    let mut view = fixture();
+    view.summary.as_mut().unwrap().tasks = vec![
+        exception_task("51", "claimed", "进行中任务", None),
+        exception_task("52", "claimed", "进行中任务二", None),
+        exception_task("54", "blocked", "阻塞任务", Some("等待")),
+        exception_task("55", "failed", "失败任务", Some("原因")),
+    ];
+    let rows = height(&view, 30, 30);
+    assert_eq!(rows, 5);
+    *BOARD.state().write() = view.clone();
+    let buffer = ratatui_kit::test_util::render_frames(
+        ratatui_kit::element!(BoardPanel(rows: rows, columns: 106u16)),
+        106,
+        rows,
+        3,
+    );
+    let screen: Vec<String> = (0..rows)
+        .map(|y| {
+            (0..106u16)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .replace(' ', "")
+        })
+        .collect();
+    assert!(screen[0].contains("▸Board"), "{screen:#?}");
+    assert!(
+        screen[1].contains("×失败#55失败任务") && screen[1].contains("原因"),
+        "{screen:#?}"
+    );
+    assert!(
+        screen[2].contains("!阻塞#54阻塞任务") && screen[2].contains("等待"),
+        "{screen:#?}"
+    );
+    assert!(screen[3].contains("◐进行中#51进行中任务"), "{screen:#?}");
+    assert!(screen[4].contains("◐进行中#52进行中任务二"), "{screen:#?}");
+    assert!(
+        screen.iter().all(|line| !line.trim().is_empty()),
+        "{screen:#?}"
+    );
+    let narrow_rows = height(&view, 8, 2);
+    assert_eq!(narrow_rows, 1);
+    *BOARD.state().write() = view;
+    let narrow = ratatui_kit::test_util::render_frames(
+        ratatui_kit::element!(BoardPanel(rows: narrow_rows, columns: 40u16)),
+        40,
+        narrow_rows,
+        3,
+    );
+    let line: String = (0..40u16)
+        .map(|x| narrow[(x, 0)].symbol())
+        .collect::<String>()
+        .replace(' ', "");
+    assert!(line.contains("▸Board"), "{line:?}");
+    assert!(!line.contains("失败"), "{line:?}");
+}
+
 #[test]
 fn display_timestamps_use_local_time_and_ignore_invalid_input() {
     let utc = render::local_time("2026-12-17T02:45:00Z");

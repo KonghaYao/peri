@@ -2,6 +2,12 @@
 //! consumer metadata and execution inputs from the ACP wire.
 use serde::{Deserialize, Serialize};
 
+/// Maximum active exception tasks returned by `BoardStatus(view="summary")`.
+///
+/// Tasks are ordered by state priority (failed, blocked, claimed) and bounded
+/// so the default model-visible status view stays small.
+pub const SUMMARY_TASK_LIMIT: usize = 6;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub total: u64,
@@ -36,7 +42,9 @@ pub struct Summary {
     #[serde(default)]
     pub channel: String,
     pub counts: Counts,
-    /// Highest priority exception, if one exists.
+    /// Active exception tasks (failed, blocked, claimed) in that priority
+    /// order, capped at [`SUMMARY_TASK_LIMIT`]. Remaining states are reflected
+    /// in `counts` only.
     pub tasks: Vec<Task>,
 }
 
