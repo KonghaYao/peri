@@ -14,6 +14,7 @@ use tracing::warn;
 
 use super::protocol::{Assignment, Client, Delivery};
 use super::submit::{BoardSubmitTool, Submission};
+use crate::host::task_consumer::retry::{bounded, RetryPolicy};
 
 #[derive(Clone)]
 pub(super) struct Execution {
@@ -335,22 +336,26 @@ impl Execution {
         receipt: Value,
         stop: &CancellationToken,
     ) -> Result<(), String> {
-        let mut backoff = Duration::from_millis(200);
-        for attempt in 1..=6 {
-            match self.client.call(tool, receipt.clone()).await {
-                Ok(_) => return Ok(()),
-                Err(err) if err.contains("claim_lost") || attempt == 6 => return Err(err),
-                Err(err) => {
-                    warn!(tool, attempt, error = %err, "Board receipt not acknowledged");
-                    tokio::select! {
-                        _ = stop.cancelled() => return Err(err),
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(3));
+        let client = &self.client;
+        let receipt_ref = &receipt;
+        bounded(
+            6,
+            RetryPolicy::exponential(Duration::from_millis(200), 2, Duration::from_secs(3)),
+            stop,
+            move |attempt, error: &String| {
+                if error.contains("claim_lost") {
+                    return false;
                 }
-            }
-        }
-        Err(format!("{tool} retry limit exceeded"))
+                warn!(tool, attempt, error = %error, "Board receipt not acknowledged");
+                true
+            },
+            move |_attempt| {
+                let client = client;
+                let receipt = receipt_ref;
+                async move { client.call(tool, receipt.clone()).await.map(|_| ()) }
+            },
+        )
+        .await
     }
 
     pub async fn deliver(&self, item: Delivery, stop: CancellationToken) -> Result<(), String> {

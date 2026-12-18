@@ -41,6 +41,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use super::task_consumer::retry::{sleep_backoff, until_cancelled, RetryPolicy};
+
 /// builtin workflow 实例名（池内寻址）。
 const WORKFLOW_INSTANCE: &str = "workflow";
 /// 回填工具名（host-only，`model_visible = false`）。
@@ -56,6 +58,8 @@ const RESUBSCRIBE_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const RESUBSCRIBE_MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// 关闭时等待在飞执行收口的上界；超时强制中止并记录（design §5.5 第 ②/④ 步）。
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 回填投递的初始退避（线性增长，上界见 `BACKFILL_MAX_BACKOFF`）。
+const BACKFILL_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// 回填投递的退避上界。结果在服务器接受前一直保留：通道恢复后继续重投，
 /// 不重新执行工具。
 const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -208,7 +212,7 @@ async fn run(
                 }
             }
         }
-        if !sleep_or_cancel(&cancel, backoff).await {
+        if !sleep_backoff(&cancel, backoff).await {
             break;
         }
         backoff = (backoff * 2).min(RESUBSCRIBE_MAX_BACKOFF);
@@ -546,70 +550,66 @@ async fn backfill_task(
 ) {
     let mut meta = Map::new();
     meta.insert(WORKFLOW_CONSUMER_META_KEY.to_string(), Value::String(token));
-    let mut attempt: u64 = 0;
-    loop {
-        if task_cancel.is_cancelled() {
-            return;
-        }
-        attempt = attempt.saturating_add(1);
-        match pool
-            .call_instance_tool(
-                WORKFLOW_INSTANCE,
-                backfill_tool,
-                arguments.clone(),
-                Some(Value::Object(meta.clone())),
-            )
-            .await
-        {
-            Ok(_) => {
-                debug!(
-                    target: "workflow.consumer",
-                    run_id = %run_id,
-                    task_id = %task_id,
-                    backfill_tool,
-                    attempt,
-                    "workflow task result delivered"
-                );
-                return;
-            }
-            Err(error) => {
-                let backoff = Duration::from_millis(250 * attempt.min(20));
-                if attempt == 1 {
-                    warn!(
-                        target: "workflow.consumer",
-                        run_id = %run_id,
-                        task_id = %task_id,
-                        backfill_tool,
-                        error = %error,
-                        "workflow task result delivery failed; retaining the computed \
-                         outcome and retrying until accepted"
-                    );
-                } else {
+    let policy = RetryPolicy::linear(BACKFILL_INITIAL_BACKOFF, BACKFILL_MAX_BACKOFF);
+    let pool_ref = &pool;
+    let backfill_tool_ref = backfill_tool;
+    let arguments_ref = &arguments;
+    let meta_ref = &meta;
+    let run_id_ref = run_id;
+    let task_id_ref = task_id;
+    let _ = until_cancelled(policy, task_cancel, move |attempt| {
+        let pool = pool_ref;
+        let arguments = arguments_ref;
+        let meta = meta_ref;
+        async move {
+            match pool
+                .call_instance_tool(
+                    WORKFLOW_INSTANCE,
+                    backfill_tool_ref,
+                    arguments.clone(),
+                    Some(Value::Object(meta.clone())),
+                )
+                .await
+            {
+                Ok(_) => {
                     debug!(
                         target: "workflow.consumer",
-                        run_id = %run_id,
-                        task_id = %task_id,
-                        backfill_tool,
+                        run_id = %run_id_ref,
+                        task_id = %task_id_ref,
+                        backfill_tool = backfill_tool_ref,
                         attempt,
-                        error = %error,
-                        "workflow task result delivery retry failed"
+                        "workflow task result delivered"
                     );
+                    Ok(())
                 }
-                if !sleep_or_cancel(task_cancel, backoff.min(BACKFILL_MAX_BACKOFF)).await {
-                    return;
+                Err(error) => {
+                    if attempt == 1 {
+                        warn!(
+                            target: "workflow.consumer",
+                            run_id = %run_id_ref,
+                            task_id = %task_id_ref,
+                            backfill_tool = backfill_tool_ref,
+                            error = %error,
+                            "workflow task result delivery failed; retaining the computed \
+                             outcome and retrying until accepted"
+                        );
+                    } else {
+                        debug!(
+                            target: "workflow.consumer",
+                            run_id = %run_id_ref,
+                            task_id = %task_id_ref,
+                            backfill_tool = backfill_tool_ref,
+                            attempt,
+                            error = %error,
+                            "workflow task result delivery retry failed"
+                        );
+                    }
+                    Err(error)
                 }
             }
         }
-    }
-}
-
-/// 可取消的退避等待；返回 `false` = 已取消。
-async fn sleep_or_cancel(cancel: &CancellationToken, backoff: Duration) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => false,
-        _ = tokio::time::sleep(backoff) => true,
-    }
+    })
+    .await;
 }
 
 fn consumer_meta(token: &str) -> Value {
