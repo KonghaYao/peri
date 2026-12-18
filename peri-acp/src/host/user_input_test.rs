@@ -712,3 +712,73 @@ async fn test_user_input_error_response_does_not_prune_or_bump_revision() {
         "错误响应不得清理尚未确认的待发记录"
     );
 }
+
+/// [回归] 父轮结束后，子任务 Started/Stopped 仍经会话级订阅送达 TUI。
+#[tokio::test]
+async fn child_lifecycle_events_reach_agent_event_without_active_turn() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (cfg, _, sid) = make_user_input_session(&tmp).await;
+    let transport = Arc::new(MockTransport::default());
+    let wire: Arc<dyn crate::transport::AcpTransport> = transport.clone();
+    crate::host::user_input::ensure_mailbox(&sid, &cfg, &wire)
+        .await
+        .unwrap();
+    let child_id = "board-child-7";
+    let stream = peri_acp_types::event::ChildEventStream::new(
+        child_id.into(),
+        peri_acp_types::session::ExecutionBinding {
+            turn_id: peri_acp_types::session::TurnId::new(),
+            attempt_id: peri_acp_types::identity::AttemptId::new(),
+        },
+    );
+    let source = peri_acp_types::runtime::UnstampedEvent::new(
+        "parent-turn",
+        child_id,
+        None,
+        peri_acp_types::identity::EventDeliveryClass::Critical,
+    );
+    for event in [
+        peri_acp_types::event::ExecutorEvent::SubagentStarted {
+            agent_name: "board-worker".into(),
+            instance_id: child_id.into(),
+            is_background: true,
+            parent_tool_call_id: None,
+        },
+        peri_acp_types::event::ExecutorEvent::SubagentStopped {
+            agent_name: "board-worker".into(),
+            instance_id: child_id.into(),
+            result: "done".into(),
+            is_error: false,
+            subagent_failure: None,
+        },
+    ] {
+        cfg.controller
+            .publish_event(&sid, &source, stream.wrap(event));
+    }
+    peri_time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let received: Vec<Value> = transport
+                .notifications()
+                .into_iter()
+                .filter_map(|(method, payload)| (method == "peri/agent_event").then_some(payload))
+                .collect();
+            if received.len() == 2 {
+                for (payload, expected) in received
+                    .iter()
+                    .zip(["subagent_started", "subagent_stopped"])
+                {
+                    assert_eq!(payload["sessionId"].as_str(), Some(sid.as_str()));
+                    assert_eq!(payload["event"]["type"].as_str(), Some(expected));
+                    let origin: peri_acp_types::event::ChildEventOrigin =
+                        serde_json::from_value(payload["_meta"]["peri"]["childRun"].clone())
+                            .expect("child origin 必须保留在 wire 上");
+                    assert_eq!(origin.child_thread_id, child_id);
+                }
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("父轮结束后 Started/Stopped 仍须送达 peri/agent_event");
+}
