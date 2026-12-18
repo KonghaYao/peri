@@ -69,3 +69,7 @@ mod tests;
 #[cfg(test)]
 #[path = "agent/settlement_test.rs"]
 mod settlement_tests;
+
+#[cfg(test)]
+#[path = "agent/settlement_execute_with_tools_test.rs"]
+mod settlement_execute_with_tools_tests;
