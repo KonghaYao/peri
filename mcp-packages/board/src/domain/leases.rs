@@ -3,7 +3,7 @@
 use super::{
     invalid,
     journal::{now_ms, Receipt},
-    key, label, meta, required,
+    key, label, meta, required, results,
     routing::{employment, review, Capacity},
     DomainError, Operation, Result, PLAN,
 };
@@ -349,15 +349,11 @@ impl Operation<'_> {
                 self.files.write(&self.journal).await?;
             }
             let held = client.resume_claim(proof, LEASE).await?;
-            let note = summary(result);
+            let note = results::record(self.files, id, &claim_key, epoch, result).await;
             if state != TaskState::Ready {
                 // Stable attachment to this *attempt*; an old candidate is never
                 // accepted as evidence for the next epoch.
-                let mut evidence = result.trim().chars().take(4800).collect::<String>();
-                if evidence.len() < result.trim().len() {
-                    evidence.push_str("\n[truncated; see host run]");
-                }
-                let post = Post::reply(evidence)
+                let post = Post::reply(note.as_str())
                     .id(format!("result-{claim_key}"))
                     .label("kind", "evidence")
                     .label("epoch", epoch.to_string())

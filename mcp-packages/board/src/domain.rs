@@ -5,6 +5,7 @@ mod journal;
 mod leases;
 mod plan;
 mod query;
+mod results;
 mod routing;
 
 pub(crate) use journal::save_private;
@@ -190,3 +191,7 @@ impl Operation<'_> {
 #[cfg(test)]
 #[path = "domain_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "domain_result_test.rs"]
+mod result_tests;

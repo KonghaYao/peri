@@ -120,6 +120,7 @@ impl Journal {
 }
 
 pub(super) struct ProjectFiles {
+    dir: PathBuf,
     path: PathBuf,
     _lock: File,
 }
@@ -146,12 +147,18 @@ impl ProjectFiles {
                 .open(dir.join("board.lock"))?;
             lock.try_lock()
                 .map_err(|err| invalid(format!("cannot acquire project board lock: {err}")))?;
+            let path = dir.join("receipts.json");
             Ok(Self {
-                path: dir.join("receipts.json"),
+                dir,
+                path,
                 _lock: lock,
             })
         })
         .await?
+    }
+
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub async fn read(&self) -> Result<Journal> {
