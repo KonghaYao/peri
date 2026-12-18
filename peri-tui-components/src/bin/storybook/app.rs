@@ -3,6 +3,8 @@
 use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 
+use peri_tui_components::button::{Button, ButtonChrome, ButtonState, ButtonTone};
+use peri_tui_components::text::truncate_to_width;
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::buffer::Buffer;
@@ -14,17 +16,16 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Widget};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
+use unicode_width::UnicodeWidthStr;
 
 use crate::stories::{
-    ACCENT, BG, BORDER, STORIES, StoryState, accent_style, handle_story_mouse, muted_style,
-    normal_style, render_story, selected_style,
+    STORIES, StoryState, handle_story_mouse, muted_style, normal_style, render_story, theme,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct LayoutMetrics {
     /// 可见 story 行（含首行对应的 story 下标偏移）。
     story_rows: Rect,
@@ -33,6 +34,7 @@ struct LayoutMetrics {
     variant_rows: Rect,
     variant_first: usize,
     story_area: Rect,
+    toggle: Rect,
     /// Stories 面板整体（含边框），滚轮命中范围。
     nav_area: Rect,
     /// 最近一次绘制时 Stories 面板内容区高度与最大滚动行数。
@@ -40,30 +42,16 @@ struct LayoutMetrics {
     nav_max_scroll: usize,
 }
 
-impl Default for LayoutMetrics {
-    fn default() -> Self {
-        Self {
-            story_rows: Rect::new(0, 0, 0, 0),
-            story_first: 0,
-            variant_rows: Rect::new(0, 0, 0, 0),
-            variant_first: 0,
-            story_area: Rect::new(0, 0, 0, 0),
-            nav_area: Rect::new(0, 0, 0, 0),
-            nav_height: 0,
-            nav_max_scroll: 0,
-        }
-    }
-}
-
 struct App {
     story: usize,
     variant: usize,
     state: StoryState,
     metrics: LayoutMetrics,
+    expanded: bool,
     /// Stories 面板内容的滚动行数：面板放不下全部 story + variant 时由滚轮移动。
     nav_scroll: usize,
-    /// 选择变化后请求下一次绘制把当前 variant 滚进视口（只揭示一次，避免抢走滚轮）。
-    pending_reveal: bool,
+    /// 首帧揭示选中的组件，切换后揭示变体。之后的滚轮位置由用户决定。
+    pending_reveal: Option<usize>,
 }
 
 impl App {
@@ -74,9 +62,18 @@ impl App {
             variant: 0,
             state: (STORIES[story].variants[0].initial)(),
             metrics: LayoutMetrics::default(),
+            expanded: false,
             nav_scroll: 0,
-            pending_reveal: false,
+            pending_reveal: Some(story),
         }
+    }
+
+    fn start(story: usize, variant: usize) -> Self {
+        let mut app = Self::new(story);
+        if variant != 0 {
+            app.select_variant(variant);
+        }
+        app
     }
 
     fn current(&self) -> &'static crate::stories::Story {
@@ -97,7 +94,7 @@ impl App {
         }
         self.story = index;
         self.variant = 0;
-        self.pending_reveal = true;
+        self.pending_reveal = Some(nav_layout(self).variant_first + self.variant);
         self.reset_state();
     }
 
@@ -106,17 +103,21 @@ impl App {
             return;
         }
         self.variant = index;
-        self.pending_reveal = true;
+        self.pending_reveal = Some(nav_layout(self).variant_first + self.variant);
         self.reset_state();
     }
 }
 
 fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let area = frame.area();
+    let sem = theme().semantic;
+    frame
+        .buffer_mut()
+        .set_style(area, normal_style().bg(sem.surface.default));
     if area.width < 40 || area.height < 10 {
         app.metrics = LayoutMetrics::default();
         Paragraph::new("Terminal too small: need at least 40x10")
-            .style(accent_style())
+            .style(Style::new().fg(sem.accent))
             .render(area, frame.buffer_mut());
         return;
     }
@@ -126,41 +127,53 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
         Constraint::Length(1),
     ])
     .split(area);
+    if app.expanded {
+        // Never leave hit targets from a previous, wider split layout behind.
+        app.metrics = LayoutMetrics::default();
+        draw_preview(frame, rows[1], app);
+    } else {
+        let nav_width = area.width.saturating_sub(20).clamp(20, 30);
+        let [sidebar, preview] =
+            Layout::horizontal([Constraint::Length(nav_width), Constraint::Min(0)]).areas(rows[1]);
+        draw_stories(frame, sidebar, app);
+        draw_preview(frame, preview, app);
+    }
     draw_header(frame, rows[0], app);
-    let nav_width = area.width.saturating_sub(20).clamp(20, 30);
-    let columns =
-        Layout::horizontal([Constraint::Length(nav_width), Constraint::Min(0)]).split(rows[1]);
-    draw_stories(frame, columns[0], app);
-    draw_preview(frame, columns[1], app);
     draw_footer(frame, rows[2], app);
 }
 
-fn draw_header(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+fn draw_header(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let buf = frame.buffer_mut();
-    buf.set_style(area, Style::new().bg(BG));
-    let title = " peri-tui storybook ";
-    let count = format!(" {} / {} ", app.story + 1, STORIES.len());
-    let right = " peri-tui-components ";
-    // 左右两段都按显示列宽计：只有右侧标签不会覆盖计数时才渲染。
-    let left_width = UnicodeWidthStr::width(title) + UnicodeWidthStr::width(count.as_str());
-    let show_right = left_width + UnicodeWidthStr::width(right) <= area.width as usize;
-    Line::from(vec![
+    let sem = theme().semantic;
+    buf.set_style(area, Style::new().bg(sem.surface.sunken));
+    let left = Line::from(vec![
+        Span::styled(" ✳ ", Style::new().fg(sem.accent)),
         Span::styled(
-            title,
-            Style::new()
-                .fg(BG)
-                .bg(ACCENT)
-                .add_modifier(ratatui::style::Modifier::BOLD),
+            "peri-tui storybook",
+            normal_style().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(count, muted_style()),
-    ])
-    .render(area, buf);
-    if show_right {
-        Paragraph::new(right)
+        Span::styled(
+            format!("  {} / {} ", app.story + 1, STORIES.len()),
+            muted_style(),
+        ),
+    ]);
+    let toggle = Button::new(
+        if app.expanded { "split" } else { "expand" },
+        ButtonChrome::Bracketed { padded: false },
+        ButtonTone::Primary,
+        ButtonState::Normal,
+    );
+    let rect = Rect::new(area.right() - toggle.width() - 1, area.y, toggle.width(), 1);
+    app.metrics.toggle = rect;
+    let label = "peri-tui-components  ";
+    if left.width() + label.width() <= usize::from(rect.x - area.x) {
+        Paragraph::new(label)
             .alignment(Alignment::Right)
             .style(muted_style())
-            .render(area, buf);
+            .render(Rect::new(area.x, area.y, rect.x - area.x, 1), buf);
     }
+    left.render(area, buf);
+    toggle.render(buf, rect, theme());
 }
 
 /// Stories 面板的虚拟行布局：story 行 → 空行 → `Variants` 标题 → variant 行。
@@ -183,13 +196,11 @@ fn nav_layout(app: &App) -> NavLayout {
     }
 }
 
-/// 把当前 variant 滚进视口。只在选择变化后执行一次，之后的滚轮位置由用户决定。
-fn reveal_variant(app: &mut App, nav: &NavLayout) {
+fn reveal_row(app: &mut App, target: usize) {
     let height = app.metrics.nav_height as usize;
     if height == 0 {
         return;
     }
-    let target = nav.variant_first + app.variant;
     if target < app.nav_scroll {
         app.nav_scroll = target;
     } else if target >= app.nav_scroll + height {
@@ -198,10 +209,13 @@ fn reveal_variant(app: &mut App, nav: &NavLayout) {
 }
 
 fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let sem = theme().semantic;
     let block = Block::bordered()
-        .border_style(BORDER)
+        .border_type(BorderType::Rounded)
+        .style(normal_style().bg(sem.surface.sunken))
+        .border_style(Style::new().fg(sem.border.default))
         .title(" Stories ")
-        .title_style(accent_style());
+        .title_style(normal_style().add_modifier(Modifier::BOLD));
     let inner = block.inner(area);
     block.render(area, frame.buffer_mut());
 
@@ -216,9 +230,8 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     if inner.width == 0 || height == 0 {
         return;
     }
-    if app.pending_reveal {
-        app.pending_reveal = false;
-        reveal_variant(app, &nav);
+    if let Some(target) = app.pending_reveal.take() {
+        reveal_row(app, target);
     }
     app.nav_scroll = app.nav_scroll.min(max_scroll);
 
@@ -233,26 +246,19 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
         app.metrics.story_first = first;
         for (index, story) in STORIES.iter().enumerate().take(story_end).skip(first) {
             let selected = index == app.story;
-            let marker = if selected { "▸ " } else { "  " };
-            // 标题字段吃满剩余宽度，右侧 variant 计数始终可见。
-            let title_width = inner.width.saturating_sub(5) as usize;
-            let title = truncate_to_width(story.title, title_width);
-            let text = format!("{marker}{title:<title_width$} {:>2}", story.variants.len());
-            let style = if selected {
-                selected_style()
-            } else {
-                normal_style()
-            };
             let row = Rect::new(inner.x, inner.y + (index - first) as u16, inner.width, 1);
-            buf.set_style(row, style);
-            buf.set_stringn(row.x, row.y, &text, row.width as usize, style);
+            let count = format!(" {:>2} ", story.variants.len());
+            nav_row(buf, row, selected, story.title, &count);
         }
     }
 
     if first <= nav.variant_title && nav.variant_title < last {
         let y = inner.y + (nav.variant_title - first) as u16;
-        Line::from(Span::styled(" Variants", accent_style()))
-            .render(Rect::new(inner.x, y, inner.width, 1), buf);
+        Line::from(Span::styled(
+            " Variants",
+            normal_style().add_modifier(Modifier::BOLD),
+        ))
+        .render(Rect::new(inner.x, y, inner.width, 1), buf);
     }
 
     let variant_start = first.max(nav.variant_first);
@@ -268,91 +274,115 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
         for virtual_row in variant_start..last {
             let index = virtual_row - nav.variant_first;
             let selected = index == app.variant;
-            let style = if selected {
-                selected_style()
-            } else {
-                normal_style()
-            };
             let row = Rect::new(
                 inner.x,
                 inner.y + (virtual_row - first) as u16,
                 inner.width,
                 1,
             );
-            buf.set_style(row, style);
-            buf.set_stringn(
-                row.x,
-                row.y,
-                format!(" {} {}", index + 1, variants[index].key),
-                row.width as usize,
-                style,
-            );
+            nav_row(buf, row, selected, variants[index].key, "");
         }
     }
 }
 
-/// 按显示列宽截断，避免 CJK 标题越过侧栏内宽。
-fn truncate_to_width(text: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + char_width > width {
-            break;
-        }
-        out.push(ch);
-        used += char_width;
-    }
-    out
+fn nav_row(buf: &mut Buffer, row: Rect, selected: bool, label: &str, count: &str) {
+    let sem = theme().semantic;
+    let style = if selected {
+        let style = normal_style()
+            .bg(sem.surface.raised)
+            .add_modifier(Modifier::BOLD);
+        buf.set_style(row, style);
+        style
+    } else {
+        Style::new().fg(sem.text.secondary)
+    };
+    let width = usize::from(row.width).saturating_sub(3 + count.width());
+    let label = truncate_to_width(label, width);
+    let gap = width.saturating_sub(label.width());
+    let marker = if selected { " ▸ " } else { "   " };
+    Line::from(vec![
+        Span::styled(marker, Style::new().fg(sem.accent)),
+        Span::styled(label, style),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(count, muted_style()),
+    ])
+    .render(row, buf);
 }
 
 fn draw_preview(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let story = app.current();
     let variant = app.current_variant();
+    let sem = theme().semantic;
+    let title = format!("{} · {}", story.title, variant.key);
+    let title = truncate_to_width(&title, usize::from(area.width.saturating_sub(4)));
     let block = Block::bordered()
-        .border_style(BORDER)
-        .title(format!(" {} · {} ", story.title, variant.key))
-        .title_style(accent_style());
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(sem.border.default))
+        .title(format!(" {title} "))
+        .title_style(Style::new().fg(sem.accent).add_modifier(Modifier::BOLD));
     let inner = block.inner(area);
-    block.render(area, frame.buffer_mut());
     let buf = frame.buffer_mut();
-    buf.set_style(inner, Style::new().bg(BG).fg(crate::stories::FG));
-    if inner.width == 0 || inner.height == 0 {
-        app.metrics.story_area = Rect::new(0, 0, 0, 0);
-        return;
+    block.render(area, buf);
+    let note = truncate_to_width(variant.note, usize::from(inner.width.saturating_sub(2)));
+    Line::styled(format!(" {note}"), muted_style()).render(inner, buf);
+    let pad = u16::from(inner.width >= 38);
+    let mut story_area = Rect::new(
+        inner.x + pad,
+        inner.y + 1,
+        inner.width - pad * 2,
+        inner.height - 1,
+    );
+    if let StoryState::TextArea {
+        editor, focused, ..
+    } = &app.state
+    {
+        story_area = crate::composer::draw(buf, story_area, *focused, &editor.text);
     }
-    Line::from(Span::styled(format!(" {}", variant.note), muted_style()))
-        .render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
-    if inner.height < 2 {
-        app.metrics.story_area = Rect::new(0, 0, 0, 0);
-        return;
-    }
-    let story_area = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
     app.metrics.story_area = story_area;
     render_story(&mut app.state, story_area, buf);
 }
 
 fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let buf = frame.buffer_mut();
-    buf.set_style(area, Style::new().bg(BG));
-    let story = app.current();
+    let sem = theme().semantic;
+    buf.set_style(area, Style::new().bg(sem.surface.sunken));
     let variant = app.current_variant();
-    let left = format!(
-        " {}/{} · variant {}/{} ",
-        story.key,
-        variant.key,
-        app.variant + 1,
-        story.variants.len()
-    );
-    let right = " wheel: stories/preview · q quit ";
-    let show_right = left.len() + right.len() <= area.width as usize;
-    Paragraph::new(left).style(muted_style()).render(area, buf);
-    if show_right {
-        Paragraph::new(right)
-            .alignment(Alignment::Right)
-            .style(muted_style())
-            .render(area, buf);
-    }
+    let position = format!(" {}/{} ", app.variant + 1, app.current().variants.len());
+    let hint = match &app.state {
+        StoryState::TextArea { focused: true, .. } => "Ctrl-Z undo · Esc quit ",
+        StoryState::TextArea { .. } => "click to edit · q quit ",
+        StoryState::Review(_) | StoryState::Activity(_) => "click title to toggle · q quit ",
+        StoryState::Spinner(_) | StoryState::Overlay(_) => "q quit ",
+        StoryState::Streaming(_) => "drag to seek · q quit ",
+        StoryState::Chart { .. } | StoryState::Image(_) => "q quit ",
+        _ => "wheel to scroll · q quit ",
+    };
+    let hint = if area.width < 60 && hint.ends_with("q quit ") {
+        "q quit "
+    } else {
+        hint
+    };
+    let budget = usize::from(area.width).saturating_sub(position.width() + hint.width() + 2);
+    let path = format!("{}/{}", app.current().key, variant.key);
+    let label = if path.width() <= budget {
+        path
+    } else {
+        truncate_to_width(variant.key, budget)
+    };
+    Line::from(vec![
+        Span::styled(
+            position,
+            Style::new()
+                .fg(sem.model_accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {label}"), normal_style()),
+    ])
+    .render(area, buf);
+    Paragraph::new(hint)
+        .alignment(Alignment::Right)
+        .style(muted_style())
+        .render(area, buf);
 }
 
 fn row_index(rows: Rect, column: u16, row: u16) -> Option<usize> {
@@ -368,6 +398,13 @@ fn row_index(rows: Rect, column: u16, row: u16) -> Option<usize> {
 const NAV_WHEEL_ROWS: usize = 3;
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && row_index(app.metrics.toggle, mouse.column, mouse.row).is_some()
+    {
+        handle_resize(&mut app.state);
+        app.expanded = !app.expanded;
+        return;
+    }
     // Stories 面板放不下全部条目时，滚轮移动面板内容。
     if crate::stories::rect_contains(app.metrics.nav_area, mouse.column, mouse.row) {
         match mouse.kind {
@@ -421,7 +458,15 @@ fn handle_key(state: &mut StoryState, key: KeyEvent) -> bool {
 /// 终端尺寸变化后布局已重建：清掉按钮按下态，但保留选中 variant 与滚动位置。
 fn handle_resize(state: &mut StoryState) {
     match state {
-        StoryState::Document { pressed_button, .. } => *pressed_button = None,
+        StoryState::Document {
+            pressed_button,
+            h_drag,
+            ..
+        } => {
+            *pressed_button = None;
+            *h_drag = None;
+        }
+        StoryState::Scrollbar { grab, .. } => *grab = None,
         StoryState::Streaming(document) => document.cancel_press(),
         _ => {}
     }
@@ -489,14 +534,20 @@ pub(crate) fn run(start_story: usize, start_variant: usize) -> io::Result<()> {
     execute!(out, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
-    let mut app = App::new(start_story);
-    app.select_variant(start_variant);
+    let mut app = App::start(start_story, start_variant);
 
+    let no_color = std::env::var_os("NO_COLOR").is_some()
+        || std::env::var_os("TERM").is_some_and(|value| value == "dumb");
     loop {
         // 动画进度由 wall clock 决定；每轮都推进，否则连续到达的鼠标事件会让
         // `poll` 一直返回 true，播放表停在原地。
         crate::stories::tick_at(&mut app.state, Instant::now());
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| {
+            draw(frame, &mut app);
+            if no_color {
+                peri_tui_components::style::strip_buffer_colors(frame.buffer_mut());
+            }
+        })?;
         // 只有播放表或活动 spinner 才缩短轮询间隔；进度完全由 wall clock 决定。
         let timeout = if crate::stories::is_animating(&app.state) {
             Duration::from_millis(16)
@@ -550,8 +601,7 @@ fn dump_screen(app: &mut App, width: u16, height: u16) -> String {
 }
 
 pub(crate) fn dump_one(story: usize, variant: usize, width: u16, height: u16) {
-    let mut app = App::new(story);
-    app.select_variant(variant);
+    let mut app = App::start(story, variant);
     println!("{}", dump_screen(&mut app, width, height));
 }
 
@@ -574,6 +624,10 @@ pub(crate) fn dump_all(width: u16, height: u16) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "layout_test.rs"]
+mod layout_tests;
 
 #[cfg(test)]
 #[path = "app_test.rs"]

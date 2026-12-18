@@ -43,7 +43,7 @@ Markdown 表格逐行渲染（复用一行 Buffer），不再为整表分配 `�
 面板高度/内容行数由 `panel_layout` 按终端高度与主题上下限统一计算（首帧预测与实测扣除同一组边框行）。
 组件 API 与使用示例见
 [`peri-tui-components/README.md`](../../peri-tui-components/README.md)；
-组件视觉检查用 `./dev-tui.sh`（storybook：鼠标优先，覆盖 textarea/list/scrollbar/completion/overlay/spinner/image/markdown/openui/mermaid/mermaid-compare/mermaid-matrix/mermaid-unsupported/charts，`--list`/`--dump` 支持无 TTY）。Mermaid 的终稿与流式前缀示例见 `peri-tui-components/src/bin/storybook/stories/mermaid.rs`；`mermaid_compare.rs` 是 limu 对照页；`mermaid_matrix.rs` 经引擎内联入口把 25 类 limu 图型固定渲染 80/40 两档（含 21 行裁剪提示），并为 8 类被 limu-ascii 拒绝的图型展示真实 mermaid-text 回退或 SourceOnly 原因页，回归测试在模块内。
+组件视觉检查用 `./dev-tui.sh`（storybook：鼠标优先，覆盖 textarea/list/scrollbar/completion/activity/review/overlay/spinner/image/markdown/openui/mermaid/mermaid-compare/mermaid-matrix/mermaid-unsupported/charts，`--list`/`--dump` 支持无 TTY）。`src/bin/storybook/stories/catalog.rs` 注册示例，`activity.rs` 演示工具折叠与本地重试动画，`review.rs` 演示差异预览，`app.rs` 管理侧栏收放与命中，`composer.rs` 划分示例对话和可编辑区。Mermaid 的终稿与流式前缀示例见 `peri-tui-components/src/bin/storybook/stories/mermaid.rs`；`mermaid_compare.rs` 是 limu 对照页；`mermaid_matrix.rs` 经引擎内联入口把 25 类 limu 图型固定渲染 80/40 两档（含 21 行裁剪提示），并为 8 类被 limu-ascii 拒绝的图型展示真实 mermaid-text 回退或 SourceOnly 原因页，回归测试在模块内。
 `panels/shared/list.rs` 仅保留应用的首帧高度策略；业务对象转换、主题解析、
 焦点路由及动作执行仍由 TUI 持有。
 

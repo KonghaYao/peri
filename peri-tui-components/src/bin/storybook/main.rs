@@ -7,6 +7,7 @@
 
 mod app;
 mod charts;
+mod composer;
 mod stories;
 
 use std::io;
@@ -74,6 +75,7 @@ fn print_help() {
          MOUSE:\n\
          \x20   click story / variant   switch views\n\
          \x20   click preview           use the component (caret, selection)\n\
+         \x20   expand / split          hide or restore the sidebar\n\
          \x20   wheel over stories      scroll the story/variant list\n\
          \x20   wheel over preview      scroll list / scrollbar / document\n\
          \x20   drag bottom bar         pan wide Mermaid diagrams\n\n\

@@ -15,7 +15,7 @@ use ratatui_kit::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use peri_tui_components::shimmer::{ShimmerStyle, shimmer_spans};
 use peri_tui_components::spinner::Spinner;
 
-use super::{ACCENT, MUTED, StoryState, Variant, muted_style, rect_contains};
+use super::{StoryState, Variant, muted_style, rect_contains, theme};
 
 /// footer 活动行的帧集（宿主 `animation::BRAILLE_FRAMES` 的固定副本）。
 const FOOTER_FRAMES: &[char] = &[
@@ -23,10 +23,7 @@ const FOOTER_FRAMES: &[char] = &[
 ];
 
 /// 运行中工具图标的帧集（宿主 `animation::BRAILLE_LOADING_FRAMES`）。
-const TOOL_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-
-/// 工具进行中符号色（宿主语义色 `status.running` 的固定替身）。
-const RUNNING: Color = Color::Yellow;
+pub(super) const TOOL_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// 宿主 footer / 工具动画的帧间隔（`animation.rs`：100ms/帧）。
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
@@ -51,7 +48,7 @@ pub(crate) struct SpinnerState {
 }
 
 impl SpinnerState {
-    fn new(case: SpinnerCase) -> Self {
+    pub(super) fn new(case: SpinnerCase) -> Self {
         // 固定输入：dump 永远从同一帧开始。
         let frame = match case {
             SpinnerCase::Idle => 0,
@@ -147,7 +144,10 @@ fn spinner_line(
 ) -> Line<'static> {
     let mut spans = vec![Span::styled(verb.to_string(), Style::new().fg(color))];
     if let Some(suffix) = suffix {
-        spans.push(Span::styled(format!(" ({suffix})"), Style::new().fg(MUTED)));
+        spans.push(Span::styled(
+            format!(" ({suffix})"),
+            Style::new().fg(theme().semantic.text.muted),
+        ));
     }
     Spinner::new(frames, frame)
         .icon_style(Style::new().fg(color))
@@ -158,7 +158,13 @@ fn spinner_line(
 pub(crate) fn render(state: &SpinnerState, area: Rect, buf: &mut Buffer) {
     let lines: Vec<Line<'static>> = match state.case {
         SpinnerCase::Idle => vec![
-            spinner_line(FOOTER_FRAMES, 0, "格物致知", None, MUTED),
+            spinner_line(
+                FOOTER_FRAMES,
+                0,
+                "格物致知",
+                None,
+                theme().semantic.text.muted,
+            ),
             Line::from(""),
             note("host frame 0 · idle row is static"),
         ],
@@ -168,7 +174,7 @@ pub(crate) fn render(state: &SpinnerState, area: Rect, buf: &mut Buffer) {
                 state.frame,
                 "思考中…",
                 Some("12s · ↓ 1.5k tokens"),
-                ACCENT,
+                theme().semantic.accent,
             ),
             Line::from(""),
             note(format!(
@@ -182,7 +188,13 @@ pub(crate) fn render(state: &SpinnerState, area: Rect, buf: &mut Buffer) {
                 .glyph()
                 .unwrap_or(' ');
             vec![
-                spinner_line(TOOL_FRAMES, state.frame, "Bash  cargo test", None, RUNNING),
+                spinner_line(
+                    TOOL_FRAMES,
+                    state.frame,
+                    "Bash  cargo test",
+                    None,
+                    theme().semantic.status.running,
+                ),
                 Line::from(""),
                 note(format!(
                     "tool glyph {} · host frame {} / {}",
@@ -194,13 +206,16 @@ pub(crate) fn render(state: &SpinnerState, area: Rect, buf: &mut Buffer) {
             ]
         }
         SpinnerCase::Shimmer => {
-            let mut spans = vec![Span::styled("▸ ", Style::new().fg(MUTED))];
+            let mut spans = vec![Span::styled(
+                "▸ ",
+                Style::new().fg(theme().semantic.text.muted),
+            )];
             spans.extend(shimmer_spans(
                 "Read 2 · Thought ×2 · Glob",
                 state.frame.saturating_mul(100),
                 ShimmerStyle {
-                    base: MUTED,
-                    highlight: Color::White,
+                    base: theme().semantic.text.muted,
+                    highlight: theme().semantic.text.primary,
                     truecolor: true,
                     animated: true,
                 },
