@@ -137,3 +137,7 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "retry_test.rs"]
+mod tests;
