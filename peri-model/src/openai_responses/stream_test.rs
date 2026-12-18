@@ -48,7 +48,7 @@ fn decoder() -> crate::runtime::stream::SseDecoders {
         &ModelRequest::default().with_tools(vec![request_test::tool()]),
     )
     .unwrap();
-    super::stream::decoders(built.binding, built.tool_names)()
+    super::stream::decoders(built.binding, built.tool_names, false)()
 }
 
 fn feed(
@@ -541,7 +541,7 @@ fn reasoning_summary_stream_and_encrypted_item_survive_completion() {
 }
 
 #[test]
-fn raw_reasoning_text_stream_projects_reasoning_content() {
+fn raw_reasoning_text_stays_in_native_items_by_default() {
     let (decode, _) = decoder();
     let item = json!({
         "type":"reasoning","id":"r","status":"completed","summary":[],
@@ -567,18 +567,25 @@ fn raw_reasoning_text_stream_projects_reasoning_content() {
             _ => None,
         })
         .collect();
-    assert_eq!(reasoning, "think step");
+    assert!(reasoning.is_empty());
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, ModelStreamEvent::RawReasoningDelta { .. })));
     let Some(ModelStreamEvent::Completed(result)) = events.last() else {
         panic!("completed expected")
     };
     let ModelMessage::Assistant { content, .. } = result.message() else {
         unreachable!()
     };
-    assert!(content.iter().any(|block| matches!(
-        block,
-        crate::ContentBlock::Reasoning { text, .. } if text == "think step"
-    )));
+    assert!(matches!(
+        content.as_slice(),
+        [crate::ContentBlock::ProviderState { data, .. }]
+            if data["items"][0]["content"][0]["text"] == "think step"
+    ));
 }
+
+#[path = "reasoning_stream_test.rs"]
+mod reasoning;
 
 #[test]
 fn completed_compacted_output_recovers_only_finished_stream_items() {
@@ -751,7 +758,7 @@ fn plan_function_namespace_maps_to_original_tool_name_and_is_preserved_for_repla
         &ModelRequest::default().with_tools(vec![request_test::tool()]),
     )
     .unwrap();
-    let factory = super::stream::decoders(built.binding, built.tool_names);
+    let factory = super::stream::decoders(built.binding, built.tool_names, false);
     let item = json!({"id":"fc_plan","type":"function_call","call_id":"call_plan","name":"read_file","namespace":"peri","arguments":"{}"});
     let (decode, _) = factory();
     let events = feed(&decode, completed(vec![item.clone()])).unwrap();

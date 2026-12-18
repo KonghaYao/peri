@@ -494,6 +494,9 @@ impl AgentModelBridge {
                         });
                     }
                 }
+                // Raw reasoning is only for explicit model-stream consumers. It must
+                // never reach ACP thought chunks, observers or portable history.
+                Some(Ok(ModelStreamEvent::RawReasoningDelta { .. })) => {}
                 Some(Ok(ModelStreamEvent::ReasoningDelta { text })) => {
                     if let Some(context) = &streaming {
                         if context.cancel.is_cancelled() {

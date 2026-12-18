@@ -650,6 +650,13 @@ impl Model for ThinkingToolModel {
         )?;
         Ok(ModelStream::with_parent_cancellation(
             stream::iter(vec![
+                // Only the following summary may reach the thought renderer.
+                Ok(ModelStreamEvent::RawReasoningDelta {
+                    output_index: 0,
+                    item_id: Some("r".into()),
+                    content_index: 0,
+                    text: "source-only".into(),
+                }),
                 Ok(ModelStreamEvent::ReasoningDelta {
                     text: "think".into(),
                 }),

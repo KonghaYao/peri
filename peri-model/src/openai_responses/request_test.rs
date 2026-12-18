@@ -347,3 +347,138 @@ fn replay_rejects_duplicate_native_item_ids_and_call_ids() {
     items[3]["id"] = json!("fc_new");
     assert!(response::project_items(&items, ResponsesProfile::Platform, None).is_err());
 }
+
+#[test]
+fn v1_replay_keeps_summary_projection_and_source_bound_reasoning() {
+    let source = config(ResponsesProfile::Platform);
+    let foreign = config(ResponsesProfile::Platform).with_credential_ref("other-account");
+    let binding = request::build_request(&source, &ModelRequest::default())
+        .unwrap()
+        .binding;
+    for summary in [Some("portable"), Some(""), None] {
+        let parts: Vec<_> = summary
+            .into_iter()
+            .map(|text| json!({"type":"summary_text","text":text}))
+            .collect();
+        let items = vec![
+            json!({
+                "id":"rs_1", "type":"reasoning", "summary":parts,
+                "content":[{"type":"reasoning_text","text":"source-only"}],
+                "encrypted_content":"opaque-ciphertext"
+            }),
+            json!({
+                "id":"msg_1", "type":"message", "role":"assistant",
+                "content":[{"type":"output_text","text":"answer"}]
+            }),
+        ];
+        // Construct the v1 fixture independently of the current projection and writer.
+        let mut blocks = Vec::new();
+        if let Some(text) = summary {
+            blocks.push(ContentBlock::reasoning(text));
+        }
+        blocks.push(ContentBlock::text("answer"));
+        blocks.push(ContentBlock::ProviderState {
+            provider: "openai_responses".into(),
+            data: json!({"version":1,"binding":binding,"items":items}),
+        });
+        let saved = ModelMessage::assistant(blocks, Vec::new());
+        assert_eq!(state_message(&source, &items), saved);
+        let history = ModelRequest::new(vec![saved]);
+        let native = request::build_request(&source, &history).unwrap();
+        assert_eq!(native.body["input"], json!(items));
+
+        let alternate = request::build_request(&foreign, &history).unwrap();
+        let mut expected = Vec::new();
+        if let Some(text) = summary.filter(|text| !text.is_empty()) {
+            expected.push(json!({"type":"output_text","text":text}));
+        }
+        expected.push(json!({"type":"output_text","text":"answer"}));
+        assert_eq!(
+            alternate.body["input"],
+            json!([{"type":"message","role":"assistant","content":expected}])
+        );
+    }
+}
+
+#[test]
+fn reasoning_validates_text_on_both_channels_including_unprojected_parts() {
+    let profile = ResponsesProfile::Platform;
+    let mut item = output_items()[1].clone();
+    item["content"] = json!([{"type":"reasoning_text","text":"source-only"}]);
+    for channel in ["summary", "content"] {
+        for invalid in [None, Some(Value::Null), Some(json!(42))] {
+            let mut malformed = item.clone();
+            let part = malformed[channel][0].as_object_mut().unwrap();
+            if let Some(value) = invalid {
+                part.insert("text".into(), value);
+            } else {
+                part.remove("text");
+            }
+            assert!(
+                response::project_items(std::slice::from_ref(&malformed), profile, None).is_err(),
+                "accepted invalid {channel} text in {malformed}"
+            );
+        }
+    }
+    item["content"][0]["text"] = json!("");
+    let (blocks, _) = response::project_items(&[item], profile, None).unwrap();
+    assert_eq!(blocks, vec![ContentBlock::reasoning("Need file")]);
+}
+
+#[test]
+fn summary_configuration_is_independent_of_effort_and_raw_events() {
+    let profile = ResponsesProfile::Platform;
+    let build = |config: ResponsesConfig| {
+        request::build_request(&config, &ModelRequest::default())
+            .unwrap()
+            .body
+    };
+    let default_body = build(config(profile));
+    assert!(default_body.get("reasoning").is_none());
+    assert_eq!(
+        build(config(profile).with_raw_reasoning_events(true)),
+        default_body
+    );
+    assert_eq!(
+        build(config(profile).with_reasoning_summary(true))["reasoning"],
+        json!({"summary":"auto"})
+    );
+    assert_eq!(
+        build(
+            config(profile)
+                .with_reasoning_summary(false)
+                .with_reasoning_effort("high")
+        )["reasoning"],
+        json!({"effort":"high"})
+    );
+}
+
+#[test]
+fn foreign_requests_keep_the_summary_without_native_reasoning() {
+    let items = [
+        json!({"type":"reasoning","id":"rs_private","encrypted_content":"private-cipher",
+            "summary":[{"type":"summary_text","text":"portable-summary"}],
+            "content":[{"type":"reasoning_text","text":"private-raw"}]}),
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}),
+    ];
+    let request = ModelRequest::new(vec![
+        ModelMessage::user_text("question"),
+        state_message(&config(ResponsesProfile::Platform), &items),
+        ModelMessage::user_text("continue"),
+    ]);
+    let endpoint = Url::parse("https://other.example.test/v1").unwrap();
+    let anthropic = crate::AnthropicModel::new(crate::AnthropicConfig::new(
+        endpoint.clone(),
+        "key",
+        "model",
+    ));
+    let compatible = crate::OpenAiModel::new(crate::OpenAiConfig::new(endpoint, "key", "model"));
+    for target in [&anthropic as &dyn Model, &compatible] {
+        let prepared = target.prepare_stream(request.clone()).unwrap();
+        let wire = prepared.checkpoint().to_string();
+        assert!(wire.contains("portable-summary"));
+        for private in ["rs_private", "private-raw", "private-cipher"] {
+            assert!(!wire.contains(private));
+        }
+    }
+}

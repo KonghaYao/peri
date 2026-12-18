@@ -23,6 +23,8 @@ use super::RequestAuth;
 use super::RequestCredential;
 use super::Serialize;
 use super::Url;
+use crate::{ModelResponse, ModelStreamEvent};
+use futures::StreamExt;
 use std::fmt::{Debug, Formatter};
 
 pub(crate) const PROVIDER_NAME: &str = "openai_responses";
@@ -48,6 +50,8 @@ pub struct ResponsesConfig {
     pub(super) profile: ResponsesProfile,
     pub(super) credential_ref: String,
     pub(super) reasoning_effort: Option<String>,
+    pub(super) reasoning_summary: Option<bool>,
+    emit_raw_reasoning: bool,
     pub(super) max_tokens: Option<u32>,
     pub(super) context_window: Option<u32>,
     pub(super) runtime: ModelRuntimeConfig,
@@ -66,6 +70,8 @@ impl ResponsesConfig {
             // a safe fallback: it can only reduce replay reuse across restarts.
             credential_ref: format!("ephemeral:{:032x}", rand::random::<u128>()),
             reasoning_effort: None,
+            reasoning_summary: None,
+            emit_raw_reasoning: false,
             max_tokens: None,
             context_window: None,
             runtime: ModelRuntimeConfig::default(),
@@ -101,6 +107,22 @@ impl ResponsesConfig {
         self
     }
 
+    /// Request automatic summaries independently of effort for providers that
+    /// support them. Leaving this unset preserves the existing request shape.
+    #[must_use]
+    pub fn with_reasoning_summary(mut self, enabled: bool) -> Self {
+        self.reasoning_summary = Some(enabled);
+        self
+    }
+
+    /// Emit source-bound raw reasoning events to explicit stream consumers only.
+    /// Disabled by default. This does not request additional data from the server.
+    #[must_use]
+    pub fn with_raw_reasoning_events(mut self, enabled: bool) -> Self {
+        self.emit_raw_reasoning = enabled;
+        self
+    }
+
     #[must_use]
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
@@ -129,6 +151,8 @@ impl fmt::Debug for ResponsesConfig {
             .field("profile", &self.profile)
             .field("credential_ref", &self.credential_ref)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("emit_raw_reasoning", &self.emit_raw_reasoning)
             .field("max_tokens", &self.max_tokens)
             .field("context_window", &self.context_window)
             .field("runtime", &self.runtime)
@@ -234,7 +258,11 @@ impl crate::Model for ResponsesModel {
         });
         let runtime = self.config.runtime.clone();
         let bearer = self.config.bearer.clone();
-        let decoders = stream::decoders(built.binding.clone(), built.tool_names.clone());
+        let decoders = stream::decoders(
+            built.binding.clone(),
+            built.tool_names.clone(),
+            self.config.emit_raw_reasoning,
+        );
         if let Some(auth) = self.config.auth.clone() {
             let endpoint_auth = Arc::clone(&auth);
             let request_factory = Arc::new(move |credential: &RequestCredential| {
@@ -270,6 +298,27 @@ impl crate::Model for ResponsesModel {
                 decoders,
             ))
         }))
+    }
+
+    // Responses reconciles every accepted item before Completed. Rebuilding
+    // missing fields from provisional deltas would resurrect truncated reasoning
+    // and function calls, including when another finished call yields ToolUse.
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<ModelResponse> {
+        let mut stream = self.stream(request, cancellation).await?;
+        while let Some(event) = stream.next().await {
+            match event? {
+                ModelStreamEvent::Completed(response) => return Ok(response),
+                ModelStreamEvent::Interrupted { error, .. } => return Err(error),
+                _ => {}
+            }
+        }
+        Err(ModelError::protocol(
+            ProtocolErrorKind::StreamEndedWithoutCompleted,
+        ))
     }
 
     async fn stream(

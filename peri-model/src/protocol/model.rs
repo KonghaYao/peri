@@ -22,6 +22,13 @@ pub enum ModelStreamEvent {
     ReasoningDelta {
         text: String,
     },
+    /// Opt-in, source-bound text. Never aggregate into portable assistant history.
+    RawReasoningDelta {
+        output_index: usize,
+        item_id: Option<String>,
+        content_index: usize,
+        text: String,
+    },
     ToolCallDelta {
         index: usize,
         id: Option<String>,
@@ -253,6 +260,7 @@ pub trait Model: Send + Sync {
                 event = stream.next() => match event {
                     Some(Ok(ModelStreamEvent::TextDelta { text: delta })) => text.push_str(&delta),
                     Some(Ok(ModelStreamEvent::ReasoningDelta { text: delta })) => reasoning.push_str(&delta),
+                    Some(Ok(ModelStreamEvent::RawReasoningDelta { .. })) => {}
                     Some(Ok(ModelStreamEvent::ToolCallDelta {
                         index,
                         id,

@@ -30,7 +30,7 @@ fn decoder() -> SseDecoders {
         &ModelRequest::default().with_tools(vec![request_test::tool()]),
     )
     .unwrap();
-    super::stream::decoders(built.binding, built.tool_names)()
+    super::stream::decoders(built.binding, built.tool_names, false)()
 }
 
 fn feed(decode: &SseDecoder, value: Value) -> ModelResult<Vec<ModelStreamEvent>> {
@@ -323,4 +323,40 @@ fn incomplete_does_not_relax_identity_status_or_completed_argument_validation() 
         feed(&decode, terminal).is_err(),
         "快照不能改写已发出的参数前缀"
     );
+}
+
+#[test]
+fn truncated_reasoning_can_omit_partial_channels_without_losing_a_finished_tool() {
+    for done in [false, true] {
+        let (decode, _) = decoder();
+        let kept = call("completed", "{}");
+        let reasoning = json!({"id":"r","type":"reasoning","summary":[],"status":"incomplete"});
+        for event in [
+            json!({"type":"response.output_item.done","output_index":0,"item":kept}),
+            json!({"type":"response.output_item.added","output_index":1,
+                "item":{"id":"r","type":"reasoning","summary":[]}}),
+            json!({"type":"response.reasoning_text.delta","item_id":"r","output_index":1,
+                "content_index":0,"delta":"partial"}),
+        ] {
+            feed(&decode, event).unwrap();
+        }
+        if done {
+            feed(
+                &decode,
+                json!({"type":"response.output_item.done","output_index":1,
+                "item":reasoning}),
+            )
+            .unwrap();
+        }
+        let mut terminal = incomplete();
+        terminal["response"]["output"] = json!([kept, reasoning]);
+        let events = feed(&decode, terminal).unwrap();
+        let Some(ModelStreamEvent::Completed(result)) = events.last() else {
+            panic!("expected a completed tool")
+        };
+        assert_eq!(result.stop_reason(), &StopReason::ToolUse);
+        let history = ModelRequest::new(vec![result.message().clone()]);
+        let replay = request::build_request(&config(), &history).unwrap();
+        assert_eq!(replay.body["input"], json!([kept]));
+    }
 }

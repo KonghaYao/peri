@@ -21,11 +21,16 @@ use super::request;
 use super::response;
 use super::stream_item::StreamItem;
 
-pub(super) fn decoders(binding: ReplayBinding, tools: BTreeSet<String>) -> SseDecoderFactory {
+pub(super) fn decoders(
+    binding: ReplayBinding,
+    tools: BTreeSet<String>,
+    emit_raw_reasoning: bool,
+) -> SseDecoderFactory {
     Arc::new(move || {
         let state = Arc::new(Mutex::new(ResponsesStream {
             binding: binding.clone(),
             tools: tools.clone(),
+            emit_raw_reasoning,
             items: BTreeMap::new(),
             response_id: None,
             completed: false,
@@ -58,6 +63,7 @@ pub(super) fn decoders(binding: ReplayBinding, tools: BTreeSet<String>) -> SseDe
 struct ResponsesStream {
     binding: ReplayBinding,
     tools: BTreeSet<String>,
+    emit_raw_reasoning: bool,
     items: BTreeMap<usize, StreamItem>,
     response_id: Option<String>,
     completed: bool,
@@ -250,7 +256,13 @@ impl ResponsesStream {
                 "Responses item ID belongs to two output indices",
             ));
         }
-        let (item, events) = StreamItem::try_new(index, value, self.binding.profile, &self.tools)?;
+        let (item, events) = StreamItem::try_new(
+            index,
+            value,
+            self.binding.profile,
+            &self.tools,
+            self.emit_raw_reasoning,
+        )?;
         self.items.insert(index, item);
         Ok(events)
     }

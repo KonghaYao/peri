@@ -61,41 +61,17 @@ pub(super) fn project_items(
                 }
             }
             "reasoning" => {
-                let summary: &[Value] = required_array(item, "summary")?;
-                for part in summary {
-                    if required_string(part, "type")? != "summary_text" {
-                        return Err(request::invalid(
-                            "Unsupported Responses reasoning summary type",
-                        ));
-                    }
-                }
-                let content_parts: &[Value] = match item.get("content").filter(|value| !value.is_null()) {
-                    Some(value) => value.as_array().map(Vec::as_slice).ok_or_else(|| {
-                        request::invalid("Responses reasoning content must be an array")
-                    })?,
-                    None => &[],
-                };
-                for part in content_parts {
-                    if required_string(part, "type")? != "reasoning_text" {
-                        return Err(request::invalid(
-                            "Unsupported Responses reasoning content type",
-                        ));
-                    }
-                }
-                let has_reasoning_text = content_parts.iter().any(|part| {
-                    part.get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.is_empty())
-                });
-                let parts = if has_reasoning_text {
-                    content_parts
-                } else {
-                    summary
-                };
-                for part in parts {
-                    content.push(ContentBlock::reasoning(required_string_allow_empty(
-                        part, "text",
+                validate_finished_status(item)?;
+                // v1 replay compares this projection with saved assistant blocks. Keep
+                // provider-only text in the original item, even when summary is empty.
+                for part in required_array(item, "summary")? {
+                    content.push(ContentBlock::reasoning(reasoning_text(
+                        part,
+                        "summary_text",
                     )?));
+                }
+                for part in reasoning_content(item)? {
+                    reasoning_text(part, "reasoning_text")?;
                 }
             }
             "function_call" => {
@@ -130,6 +106,22 @@ pub(super) fn project_items(
         }
     }
     Ok((content, calls))
+}
+
+pub(super) fn reasoning_content(item: &Value) -> ModelResult<&[Value]> {
+    match item.get("content") {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(_) => required_array(item, "content").map(Vec::as_slice),
+    }
+}
+
+pub(super) fn reasoning_text<'a>(part: &'a Value, expected: &str) -> ModelResult<&'a str> {
+    if required_string(part, "type")? != expected {
+        return Err(request::invalid(
+            "Unsupported Responses reasoning part type",
+        ));
+    }
+    required_string_allow_empty(part, "text")
 }
 
 fn validate_finished_status(item: &Value) -> ModelResult<()> {
