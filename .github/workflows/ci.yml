@@ -46,6 +46,9 @@ jobs:
             - name: Test developer launchers
               run: python scripts/test-mise-dev.py
 
+            - name: Test Cargo patch cache helper
+              run: python3 scripts/test-prepare-patch-cache.py
+
             - name: Check feature and authority documentation
               run: mise run check:docs
 
