@@ -8,6 +8,9 @@ mod transactions;
 #[path = "domain_delivery_test.rs"]
 mod delivery;
 
+#[path = "domain_summary_test.rs"]
+mod summary;
+
 struct Board {
     app: Domain,
     dir: TempDir,
