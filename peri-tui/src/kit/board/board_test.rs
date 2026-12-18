@@ -275,6 +275,85 @@ fn returning_from_other_tabs_restores_filtered_page_and_task() {
 }
 
 #[test]
+#[serial]
+fn collapsed_header_shows_blocked_and_claimed_with_expanded_colors() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    view.summary.as_mut().unwrap().counts.blocked = 1;
+    let sem = peri_theme::builtin::dark_theme().semantic;
+    let frame = draw(&view, 106, 2);
+    let header = &frame.lines[0];
+    let text = header.to_string();
+    let blocked = text.find("1 阻塞").unwrap_or_else(|| panic!("{text}"));
+    let claimed = text.find("4 进行中").unwrap_or_else(|| panic!("{text}"));
+    assert!(blocked < claimed, "{text}");
+    for (needle, color) in [("阻塞", sem.status.warning), ("进行中", sem.accent)] {
+        let span = header
+            .spans
+            .iter()
+            .find(|span| span.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}: {text}"));
+        assert_eq!(span.style.fg, Some(color), "{needle}: {text}");
+    }
+}
+
+#[test]
+#[serial]
+fn collapsed_header_keeps_blocked_and_claimed_visible_when_narrow() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    view.summary.as_mut().unwrap().counts.blocked = 1;
+    let text = draw(&view, 40, 2).lines[0].to_string();
+    assert!(text.contains("1 阻塞"), "{text}");
+    assert!(text.contains("4 进行中"), "{text}");
+
+    crate::i18n::init(Some("en"));
+    let sem = peri_theme::builtin::dark_theme().semantic;
+    let frame = draw(&view, 40, 2);
+    let header = &frame.lines[0];
+    let text = header.to_string();
+    assert!(text.contains("! 1"), "{text}");
+    assert!(text.contains("◐ 4"), "{text}");
+    for (needle, color) in [("!", sem.status.warning), ("◐", sem.accent)] {
+        let span = header
+            .spans
+            .iter()
+            .find(|span| span.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}: {text}"));
+        assert_eq!(span.style.fg, Some(color), "{needle}: {text}");
+    }
+}
+
+#[test]
+#[serial]
+fn collapsed_header_hides_zero_blocked_and_claimed_counts() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    view.summary.as_mut().unwrap().counts = Counts {
+        total: 5,
+        completed: 5,
+        ..Default::default()
+    };
+    let text = draw(&view, 106, 2).lines[0].to_string();
+    assert!(!text.contains("阻塞"), "{text}");
+    assert!(!text.contains("进行中"), "{text}");
+    assert!(text.contains("5 已完成"), "{text}");
+}
+
+#[test]
+#[serial]
+fn expanded_header_keeps_existing_count_order() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    view.change(Action::Toggle);
+    let text = draw(&view, 106, 14).lines[0].to_string();
+    assert!(
+        text.contains(" · 4 已完成 · 4 进行中 · 2 等待 · 1 失败"),
+        "{text}"
+    );
+}
+
+#[test]
 fn display_timestamps_use_local_time_and_ignore_invalid_input() {
     let utc = render::local_time("2026-12-17T02:45:00Z");
     assert!(utc.is_some());

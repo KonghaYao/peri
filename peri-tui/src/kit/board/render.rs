@@ -148,6 +148,71 @@ fn state_name(state: &str) -> String {
     }
 }
 
+fn state_marker(state: &str, c: SemanticTokens) -> (&'static str, Color) {
+    match state {
+        "failed" => ("×", c.status.error),
+        "claimed" => ("◐", c.accent),
+        "blocked" => ("!", c.status.warning),
+        "completed" => ("✓", c.text.muted),
+        "canceled" => ("–", c.text.dim),
+        "ready" => ("●", c.status.success),
+        _ => ("○", c.text.secondary),
+    }
+}
+
+fn count_entry(n: u64, key: &str) -> String {
+    format!(" · {n} {}", state_name(key))
+}
+
+fn push_count(row: &mut Row, n: u64, key: &str, color: Color, end_width: usize) {
+    let entry = count_entry(n, key);
+    if entry.width() <= row.remaining().saturating_sub(end_width) {
+        row.text(&entry, color);
+    }
+}
+
+/// Collapsed bar keeps blocked and claimed visible; narrow widths fall back to
+/// the same icons and colors as expanded task rows instead of dropping them.
+fn collapsed_counts(
+    row: &mut Row,
+    mut labels: Vec<(u64, &'static str, Color)>,
+    end_width: usize,
+    c: SemanticTokens,
+) {
+    labels.sort_by_key(|(_, key, _)| match *key {
+        "blocked" => 0,
+        "claimed" => 1,
+        _ => 2,
+    });
+    let live: Vec<_> = labels
+        .iter()
+        .filter(|(_, key, _)| matches!(*key, "blocked" | "claimed"))
+        .copied()
+        .collect();
+    let full: usize = live
+        .iter()
+        .map(|(n, key, _)| count_entry(*n, key).width())
+        .sum();
+    if full <= row.remaining().saturating_sub(end_width) {
+        for (n, key, color) in labels {
+            push_count(row, n, key, color, end_width);
+        }
+        return;
+    }
+    for (n, key, _) in live {
+        let (icon, color) = state_marker(key, c);
+        let entry = format!(" {icon} {n}");
+        if entry.width() <= row.remaining().saturating_sub(end_width) {
+            row.text(&entry, color);
+        }
+    }
+    for (n, key, color) in labels {
+        if !matches!(key, "blocked" | "claimed") {
+            push_count(row, n, key, color, end_width);
+        }
+    }
+}
+
 fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
     row.line = row.line.style(Style::default().bg(c.surface.raised));
@@ -157,6 +222,7 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
         "board-expand"
     };
     let end = format!(" {} ", tr(action));
+    let end_width = end.width();
     row.text(
         if view.expanded {
             " ▾ Board "
@@ -165,7 +231,7 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
         },
         c.accent,
     );
-    let available = |row: &Row| row.remaining().saturating_sub(end.width());
+    let available = |row: &Row| row.remaining().saturating_sub(end_width);
     if let Some(data) = &view.summary {
         let counts = &data.counts;
         if w >= 80 && !data.channel.is_empty() {
@@ -196,23 +262,24 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
             .into_iter()
             .filter(|(n, state, _)| *n > 0 && (*state != "completed" || w >= 64))
             .collect();
-        let needed: usize = labels
-            .iter()
-            .map(|(n, key, _)| format!(" · {n} {}", state_name(key)).width())
-            .sum();
-        if needed > available(&row) {
-            labels.sort_by_key(|(_, key, _)| match *key {
-                "failed" => 0,
-                "blocked" => 1,
-                "claimed" => 2,
-                _ => 3,
-            });
-        }
-        for (n, key, color) in labels {
-            let entry = format!(" · {n} {}", state_name(key));
-            if entry.width() <= available(&row) {
-                row.text(&entry, color);
+        if view.expanded {
+            let needed: usize = labels
+                .iter()
+                .map(|(n, key, _)| count_entry(*n, key).width())
+                .sum();
+            if needed > available(&row) {
+                labels.sort_by_key(|(_, key, _)| match *key {
+                    "failed" => 0,
+                    "blocked" => 1,
+                    "claimed" => 2,
+                    _ => 3,
+                });
             }
+            for (n, key, color) in labels {
+                push_count(&mut row, n, key, color, end_width);
+            }
+        } else {
+            collapsed_counts(&mut row, labels, end_width, c);
         }
     }
     if let Some(error) = view.error {
@@ -326,15 +393,7 @@ fn task_row(
     let title = w.saturating_sub(status + id + actor + deps + replies + elapsed);
     if let Some(t) = task {
         row.all(Action::Select(t.id.clone()));
-        let (icon, fg) = match t.state.as_str() {
-            "failed" => ("×", c.status.error),
-            "claimed" => ("◐", c.accent),
-            "blocked" => ("!", c.status.warning),
-            "completed" => ("✓", c.text.muted),
-            "canceled" => ("–", c.text.dim),
-            "ready" => ("●", c.status.success),
-            _ => ("○", c.text.secondary),
-        };
+        let (icon, fg) = state_marker(&t.state, c);
         let label = if status == 3 {
             format!(" {icon}")
         } else {
