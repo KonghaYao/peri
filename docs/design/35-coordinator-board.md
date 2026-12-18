@@ -55,7 +55,7 @@
 | [中间件](../../peri-middlewares/src/coordinator/mod.rs) | 在最终工具面、发现索引和调用目标使用同一过滤规则。主 Agent 保留澄清、上下文、技能与工具代理，只能通过本地 Goal 和受信 Board 进行目标管理与派工。禁止直接委派 Agent、Workflow、监控和同名外部 MCP。 |
 | [声明与路由](23-mcp-builtin-routing.md) | builtin `peri` 的 `board` 依赖 `workspace`。Child 和 Workflow 均不继承。服务端核对发起会话，人类请求和消费者各由宿主绑定独立的元数据，工具参数无权选择身份。 |
 | [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行。宿主给出已确认的本地根和会话。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。 |
-| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes`，建立基线后声明就绪。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
+| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes` 并读取初始快照，先声明就绪（`BoardConsumerReady(true)`），再执行基线复核与认领。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
 | [TUI](../../peri-tui/src/kit/board) | 只消费 ACP 视图和受限操作。数据和密钥留在包与宿主边界内。 |
 
 项目协作能力延续 F-EXT-017，原来的双层卡片文件、快照端点与独立面板退役。已有文件保留在原处，系统不导入、改写或继续调度这些记录。旧协调模式快照缺少匹配的协议绑定，恢复时只查看历史，执行需新建会话。无冻结快照的旧会话按普通会话恢复，不因当前 `coordinator-v1` 开关启用 Coordinator/Board；新会话仍按当前配置。启用新模式前请核实旧任务的实际执行和交付情况。
@@ -66,7 +66,7 @@
 
 工作区根路径规范化后取 SHA-256 作为 `board_id`。该值由宿主确定，所有持久化主键和外键都包含项目范围。进程内同一数据库路径与项目共用一个工作实例。不同项目可以并行执行，SQLite 写事务串行，模型和外部工具在事务外运行。
 
-同一项目只允许一个调度进程。宿主每 10 秒续约，租期 45 秒。接管过期项目时递增代次，每次写入在获取写锁后及提交前校验持有者、代次和期限。会话执行权与任务的 epoch 分开校验。正常关闭最后一个视图时，等正在执行的操作和后台任务结束后释放租约。异常退出后，新宿主仍须核实已发生的文件修改。
+同一项目只允许一个调度进程。宿主每 10 秒续约项目租约，租期 45 秒；任务认领租期为 120 秒，宿主按租期的 1/3 续租，失租（`active=false`、`claim_lost` 或租约从快照消失）即围栏本次尝试，不再结算结果。接管过期项目时递增代次，每次写入在获取写锁后及提交前校验持有者、代次和期限。会话执行权与任务的 epoch 分开校验。正常关闭最后一个视图时，等正在执行的操作和后台任务结束后释放租约。异常退出后，新宿主仍须核实已发生的文件修改。
 
 命令通过 `EmbeddedBoard::transact` 与项目私表共用事务。认领与凭证一起写入。结算时，完整结果、线程证据、任务状态、获准的后续调研和回执一起提交。提交失败不发布缓存或成功通知。丢失响应时，按原请求与认领标识重试，相同输入返回原回执，冲突输入拒绝。订阅匹配先与游标和待投递引用一起保存，再向 SDK 确认。员工的原生答复与投递确认一起提交。
 
@@ -78,7 +78,7 @@
 | --- | --- |
 | `BoardPlan` | 发布任务、依赖、分配对象和标签。计划回执只确认发布。 |
 | `BoardStatus` | 读取 `summary`、`tasks`、`thread`、`members`、`inbox`、`result`。`tasks` 的 `planId` 筛选限定在当前会话。讨论需要 `taskId`。仅所属 Coordinator 可凭 `taskId` 和 `epoch` 分页读取已结算的超长结果。 |
-| `BoardControl` | `assign`、`block`、`unblock`、`reopen`、`cancel`、`needs` 调整任务。`pause` 和 `resume` 控制所属计划的新派工；暂停只阻止新派工，异常与完成通知仍会投递。 |
+| `BoardControl` | `assign`、`block`、`unblock`、`reopen`、`cancel`、`needs` 调整任务。`pause` 和 `resume` 控制所属计划的新派工；暂停只阻止新派工，异常与完成通知仍会投递。`cancelPlan` 取消所属计划的未完成任务，保留已完成项并停止后续派工。 |
 | `BoardMembers` | `add`、`remove`、`list` 管理持久员工。移除前移交未完工作和问题。 |
 | `BoardMessage` | 向指定任务回复，可提及登记员工。重试沿用 requestId。 |
 | `BoardReport` | 在指定任务留下证据。追加证据不改变租约结算。 |

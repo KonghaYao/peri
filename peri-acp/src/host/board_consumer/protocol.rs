@@ -102,8 +102,9 @@ impl Client {
             .pool
             .subscribe_instance_resource("board", CHANGES)
             .await?;
-        // Subscribe first. The snapshot closes the gap before subscription;
-        // readiness is published by the shared runner after baseline reconcile.
+        // Subscribe first. The snapshot closes the gap before subscription.
+        // The shared runner publishes readiness after this handshake and before
+        // baseline reconcile, because BoardClaim requires ready ownership.
         let page = self.poll().await?;
         Ok((stream, page))
     }
