@@ -236,7 +236,7 @@ pub(crate) fn create_session_executor(
     frozen_data: &FrozenSessionData,
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
     broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>>,
-    publish_to_parent: bool,
+    profile: ExecutionProfile,
 ) -> Arc<dyn AgentExecutor> {
     let agent_catalog = Arc::clone(&cfg.agent_catalog);
     let prepared =
@@ -269,10 +269,7 @@ pub(crate) fn create_session_executor(
         session_id: Some(session_id.to_string()),
         session_resources: Some(Arc::clone(&cfg.session_resources)),
         compact_config: Some(compact_config),
-        profile: ExecutionProfile {
-            publication: workflow_publish_hook(&cfg.controller, publish_to_parent),
-            ..Default::default()
-        },
+        profile,
         // H2：按 workflow 能力投影重建的冻结 prompt（不再复制主冻结 prompt）。
         system_prompt: Some(workflow_system_prompt),
         external_instructions: frozen_data.v2_frozen().external_instructions.clone(),
@@ -396,6 +393,39 @@ mod tests {
         assert!(
             subscription.try_recv().expect("订阅可读").is_none(),
             "单次发布不应产生额外事件"
+        );
+    }
+
+    #[tokio::test]
+    async fn board_execution_profile_selects_board_semantics() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = peri_agent::resources::open_session_resources_with(Some(
+            directory.path().join("threads.db"),
+        ))
+        .await
+        .unwrap();
+        let controller = Arc::new(peri_controller::Controller::new(resources));
+        let profile = crate::host::board_consumer::execution_profile(&controller);
+        assert!(profile.publication.is_some());
+        assert_eq!(
+            profile.child.admit,
+            peri_agent::agent::profile::ChildAdmit::Board
+        );
+        assert_eq!(profile.output, peri_agent::agent::profile::OutputMode::Raw);
+        assert_eq!(
+            profile.protocol_tools,
+            peri_agent::agent::profile::ProtocolTools::board_submit()
+        );
+        assert!(profile.cancel.is_none());
+        let workflow = ExecutionProfile::default();
+        assert!(workflow.publication.is_none());
+        assert_eq!(
+            workflow.child.admit,
+            peri_agent::agent::profile::ChildAdmit::None
+        );
+        assert_eq!(
+            workflow.output,
+            peri_agent::agent::profile::OutputMode::Envelope
         );
     }
 }

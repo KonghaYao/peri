@@ -18,7 +18,7 @@ pub(super) use peri_acp_types::workflow::AgentRunResult;
 pub(super) use peri_acp_types::workflow::ProgressEvent;
 pub(super) use tracing::{debug, warn};
 
-pub(super) use crate::agent::profile::{ChildAdmit, ExecutionProfile, OutputMode};
+pub(super) use crate::agent::profile::{ChildAdmit, ExecutionProfile};
 pub(super) use crate::agent::token::ContextBudget;
 pub(super) use crate::agent::workflow::factory::{
     WorkflowAgentFactory, WorkflowAgentPromptBuilder, WorkflowModelFactory, WorkflowPublishHook,
@@ -515,15 +515,7 @@ impl WorkflowAgentExecutor {
         // The child exists durably. Arm settlement before any fallible
         // admission so cancellation cannot strand an active hidden child.
         let mut child_settlement = execution.settlement(Arc::clone(&session));
-        // Step a compatibility: the Board adapter does not yet build an explicit
-        // profile, so the legacy `board:` convention still selects its admission
-        // until the prefix special-case is removed in #1429.
-        let child_admit = if params.run_id.starts_with("board:") {
-            ChildAdmit::Board
-        } else {
-            self.ctx.profile.child.admit
-        };
-        if child_admit == ChildAdmit::Board {
+        if self.ctx.profile.child.admit == ChildAdmit::Board {
             let registration = mcp_pool
                 .as_ref()
                 .ok_or_else(|| "Board child requires a local MCP pool".to_owned())
@@ -661,14 +653,7 @@ impl WorkflowAgentExecutor {
         );
 
         // push prompt 到 queue
-        // Step a compatibility: keep the legacy Board prefix's raw prompt until
-        // #1429 switches Board to a configured Raw profile.
-        let output_mode = if params.run_id.starts_with("board:") {
-            OutputMode::Raw
-        } else {
-            self.ctx.profile.output
-        };
-        let assignment_prompt = output_mode.wrap_prompt(&params.prompt);
+        let assignment_prompt = self.ctx.profile.output.wrap_prompt(&params.prompt);
         if let Err(detail) =
             enqueue_workflow_initial_prompt(session.queue(), &assignment_prompt).await
         {

@@ -73,3 +73,7 @@ mod settlement_tests;
 #[cfg(test)]
 #[path = "agent/settlement_execute_with_tools_test.rs"]
 mod settlement_execute_with_tools_tests;
+
+#[cfg(test)]
+#[path = "agent/profile_execution_test.rs"]
+mod profile_execution_tests;

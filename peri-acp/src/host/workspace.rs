@@ -94,7 +94,7 @@ async fn start_consumers(
             Ok(())
         };
     };
-    let build = |progress, broker, publish_to_parent| {
+    let build = |progress, broker, profile| {
         crate::host::workflow_agent::create_session_executor(
             &env.cfg,
             &env.cwd,
@@ -102,7 +102,7 @@ async fn start_consumers(
             frozen,
             progress,
             broker,
-            publish_to_parent,
+            profile,
         )
     };
     if !peri_acp_types::builtin_mcp::closed_capability_names(
@@ -115,7 +115,11 @@ async fn start_consumers(
     .contains("workflow")
     {
         let (progress, events) = tokio::sync::mpsc::unbounded_channel();
-        let executor = build(Some(progress), None, false);
+        let executor = build(
+            Some(progress),
+            None,
+            peri_agent::agent::profile::ExecutionProfile::default(),
+        );
         let (notifications, _) = tokio::sync::broadcast::channel(32);
         let runtime = Arc::new(peri_mcp_workflow::WorkflowRuntime::new(
             Arc::clone(&executor),
@@ -138,7 +142,11 @@ async fn start_consumers(
     }
     if board_enabled {
         // Board contractor 作为父会话后台子运行展示在任务面板：事件必须回发父会话控制面。
-        let executor = build(None, Some(env.interaction_router.clone()), true);
+        let executor = build(
+            None,
+            Some(env.interaction_router.clone()),
+            crate::host::board_consumer::execution_profile(&env.cfg.controller),
+        );
         let started = env
             .start_board_consumer(executor)
             .await

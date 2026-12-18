@@ -645,14 +645,14 @@ async fn board_registration_failure_publishes_started_and_error_stop() {
     let resources = crate::session::test_resources::mock::MockSessionResources::new();
     resources.register_bound_session(PARENT, CWD);
     let captured: CapturedParentEvents = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let ctx = capturing_context(
+    let mut ctx = capturing_context(
         resources.clone() as Arc<dyn SessionResources>,
         Arc::new(DoneModel),
         Some(PARENT),
         Arc::clone(&captured),
     );
+    ctx.profile.child.admit = ChildAdmit::Board;
     let mut run = params();
-    run.run_id = "board:claim-1".into();
     run.label = Some("Board #7 · inspector".into());
 
     let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
