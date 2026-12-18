@@ -280,7 +280,12 @@ impl<T: MiddlewareState + ?Sized> BackgroundActivity for T {
 ///     state.replace_message(message);
 /// }
 /// ```
-pub trait BeforeModelState: StateView + MessageAppend + QueueState {}
+pub trait BeforeModelState: StateView + MessageAppend + QueueState {
+    /// 本次请求是否需要核对已到达的 Board 回投。只读，不确认或消费消息。
+    fn has_ready_board_update(&self) -> bool {
+        false
+    }
+}
 
 /// 启动闸门（首批输入准备完成后、Compact 前）真实支持的能力：只暂存与取出本次
 /// 准入的候选工具更新，不暴露 transcript、队列或目录写权限。
@@ -475,7 +480,11 @@ impl<T: BeforeInputState + MessageAppend + CatalogState + HookOutputState + ?Siz
 impl<T: MiddlewareState + ?Sized> BeforeToolState for T {}
 impl<T: MiddlewareState + ?Sized> AfterToolState for T {}
 impl<T: MiddlewareState + ?Sized> AfterAgentState for T {}
-impl<T: MiddlewareState + ?Sized> BeforeModelState for T {}
+impl<T: MiddlewareState + ?Sized> BeforeModelState for T {
+    fn has_ready_board_update(&self) -> bool {
+        MiddlewareState::has_ready_board_update(self)
+    }
+}
 
 #[cfg(test)]
 #[path = "capabilities_test.rs"]

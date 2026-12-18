@@ -49,6 +49,10 @@ pub trait MiddlewareState: Send + Sync {
     fn input_message_ids(&self) -> Option<&[MessageId]> {
         None
     }
+    /// 缺少会话级结果来源的适配器不能从消息正文推断 Board 事件。
+    fn has_ready_board_update(&self) -> bool {
+        false
+    }
     fn add_message(&mut self, message: BaseMessage);
     /// 按稳定 MessageId 替换已有可见消息，保持消息顺序和数量。
     ///

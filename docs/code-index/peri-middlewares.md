@@ -338,6 +338,7 @@ CI 回归：`assembly_once_scope_test.rs` 用原生 shell 与 UTF-8 日志验证
 ## Board v5 能力装配
 
 - `src/coordinator/mod.rs` 保留原生澄清、Goal、技能、上下文和工具发现入口。Board 工具按内建来源与能力声明匹配，Coordinator 无直接 Agent 或 Workflow 派发入口。
+- `CoordinatorMiddleware::prompt_contribution` 在模式激活时追加 `src/coordinator/persistence.md`，选段来源见 `NOTICE`。`before_model` 按本会话待处理的 Board 回投重算复核提示，同批只追加一次，不从 `after_agent` 发起续跑。回归见 `src/coordinator/{persistence_unit_test,persistence_test}.rs`。
 
 - `src/mcp/builtin/builtin_registry.rs`：`closed_capabilities` / `enabled_capabilities` / `capability_closed` / `is_tool_closed` / `is_resource_closed` 使用依赖闭包；`denied_resource_prefixes(switches, profile)` 从能力表派生被禁资源前缀。
 - `src/mcp/builtin/{router,dispatch,context}.rs`：Board handler 接入与受信实例输入注入。

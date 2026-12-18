@@ -187,6 +187,8 @@ struct ResultRecord {
     /// monitor ALERT 的重投幂等由 MQ 历史（`AlreadyHandedOff`）保证，
     /// 覆盖后无需保留回执，否则长驻 monitor 会话的 `covered` 会单调增长。
     retires_on_cover: bool,
+    /// 只在接收可信投递时核对一次。通知正文始终是不可信的任务证据。
+    board_update: bool,
     attempt_id: Option<String>,
     request_id: Option<String>,
     diagnostic: Option<AsyncResultDiagnostic>,
@@ -300,6 +302,7 @@ impl AsyncResultMailbox {
                 state: AsyncResultState::Queued,
                 canonical_committed: false,
                 retires_on_cover: retires_on_cover(&source, reminder),
+                board_update: is_board_update(delivery_id, &source, reminder),
                 attempt_id: None,
                 request_id: None,
                 diagnostic: None,
@@ -454,6 +457,7 @@ impl AsyncResultMailbox {
                 state: rebuilt_state,
                 canonical_committed: true,
                 retires_on_cover: retires_on_cover(&source, reminder),
+                board_update: is_board_update(delivery_id, &source, reminder),
                 attempt_id: None,
                 request_id: None,
                 diagnostic: None,
@@ -511,6 +515,19 @@ impl AsyncResultMailbox {
             .records
             .values()
             .any(|record| record.state == AsyncResultState::Ready)
+    }
+
+    /// 仅投影本会话已正式移交、等待模型处理的 Board 通知。复用原有
+    /// capture / cover 生命周期，不另建唤醒、完成记录或已读游标。
+    pub(crate) fn has_ready_board_update(&self, session_id: &str) -> bool {
+        !session_id.trim().is_empty()
+            && session_id == self.scope.session_id
+            && self
+                .state
+                .lock()
+                .records
+                .values()
+                .any(|record| record.state == AsyncResultState::Ready && record.board_update)
     }
 
     /// 最后一次接纳分配的代数（与队列 admission watermark 同语义）。
@@ -834,6 +851,27 @@ fn retires_on_cover(source: &MessageSource, reminder: &TrustedSystemReminder) ->
     source == &MessageSource::McpNotification
         && reminder.source.0 == "monitor"
         && reminder.kind == "alert_matched"
+}
+
+fn is_board_update(
+    id: MessageId,
+    source: &MessageSource,
+    reminder: &TrustedSystemReminder,
+) -> bool {
+    use peri_acp_types::system_reminder::{ReminderAudience, ReminderCategory, ReminderDelivery};
+
+    let reminder = reminder.as_reminder();
+    source == &MessageSource::McpNotification
+        && reminder.source.0 == "board"
+        && reminder.kind == "update"
+        && reminder.category == ReminderCategory::Task
+        && reminder.delivery == ReminderDelivery::Required
+        && reminder.audiences.contains(ReminderAudience::Model)
+        && reminder.metadata["board_delivery_id"]
+            .as_str()
+            .is_some_and(|key| {
+                !key.trim().is_empty() && super::async_router::board_delivery_id(key) == id
+            })
 }
 
 fn task_identity(reminder: &TrustedSystemReminder) -> (String, Option<String>) {

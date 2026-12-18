@@ -172,6 +172,15 @@ impl MiddlewareState for AgentContext<'_> {
         &self.ctx.session.queue
     }
 
+    fn has_ready_board_update(&self) -> bool {
+        self.session_id.as_deref().is_some_and(|id| {
+            self.ctx
+                .session
+                .async_result_mailbox
+                .has_ready_board_update(id)
+        })
+    }
+
     fn has_active_background_tasks(&self) -> bool {
         // 优先使用独立的活动事实：coordinator 的 turn 退出探针会忽略 Agent，
         // Todo/Goal 不能因此误判「无后台活动」。

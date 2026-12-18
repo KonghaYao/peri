@@ -29,6 +29,11 @@ use serde_json::json;
 use std::fmt::{self, Debug, Formatter};
 use tracing::debug;
 
+/// Stable across upgrades, including retries of an unacknowledged delivery.
+pub(super) fn board_delivery_id(id: &str) -> crate::messages::MessageId {
+    crate::agent::async_tasks::delivery::terminal_delivery_id(id, "board.delivery")
+}
+
 /// Shared projection for inbox routing and the queue-only executor path.
 pub(crate) fn background_result_reminder(
     result: &BackgroundTaskResult,
@@ -222,7 +227,7 @@ impl AsyncRouter {
             MessageKind::Defer,
             MessageSource::McpNotification,
             reminder,
-            crate::agent::async_tasks::delivery::terminal_delivery_id(id, "board.delivery"),
+            board_delivery_id(id),
         );
         self.inbox
             .queue()

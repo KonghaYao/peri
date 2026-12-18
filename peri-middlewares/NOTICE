@@ -1,0 +1,18 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+
+Peri 在 src/coordinator/persistence.md 中选用了 OpenAI Codex 的 16 段英文提示词。
+上游版本为 https://github.com/openai/codex 的 rust-v0.177.4，
+提交 50c90d2e9294930c2a5ee77eb106498f1e2a096e。Apache License 2.0 全文见仓库根目录 LICENSE。
+
+选段按各来源的 UTF-8 字节位置标注，偏移从零开始，格式为偏移量+长度。
+
+codex-rs/models-manager/models.json
+取 slug 为 gpt-6.3-astra 的 model_messages.persistent_instructions 解码值。
+848+275, 1125+87, 1350+1392, 2745+686, 3562+346, 4790+107, 4899+205
+
+codex-rs/ext/goal/templates/goals/continuation.md
+255+75, 331+33, 539+162, 1203+160, 1819+72, 2490+499, 2991+358, 3688+612, 4302+116
+
+Peri 保留所选片段的原文和顺序，删去其余内容，另加分隔换行及本地协调、
+委派、独立验收和等待规则。

@@ -200,6 +200,135 @@ async fn factory_recovers_followups_and_acks_without_reopening_the_original_job(
     call(&b, "BoardClose", json!({})).await;
 }
 
+// Only the second deliverable is a direct dependency of the review.
+async fn pending_review(owner: &BoardMcpServer) -> (Value, Value) {
+    call(owner, "BoardConsumerReady", json!({"ready":true})).await;
+    let plan = json!({"requestId":"release","tasks":[
+        {"key":"build","text":"build package"},
+        {"key":"docs","text":"write release notes","needs":[{"key":"build"}]},
+        {"key":"check","text":"check release notes","needs":[{"key":"docs"}],"labels":{"kind":"review"}}
+    ]});
+    let receipt = call(owner, "BoardPlan", plan.clone()).await;
+    for (index, key) in ["build", "docs"].into_iter().enumerate() {
+        let id = &receipt["tasks"][index]["id"];
+        let grant = call(owner, "BoardClaim", json!({"taskId":id,"claimId":key})).await;
+        call(
+            owner,
+            "BoardResult",
+            json!({
+                "taskId":id,"claimId":key,"epoch":grant["epoch"],"runId":key,
+                "status":"completed","result":format!("produced {key}")
+            }),
+        )
+        .await;
+    }
+    let id = &receipt["tasks"][2]["id"];
+    let grant = call(owner, "BoardClaim", json!({"taskId":id,"claimId":"check"})).await;
+    let result = json!({
+        "taskId":id,"claimId":"check","epoch":grant["epoch"],"runId":"check",
+        "status":"completed","result":"PASS checked release notes"
+    });
+    (plan, result)
+}
+
+#[tokio::test]
+async fn completion_reports_missing_direct_review_until_owner_acknowledges() {
+    let tmp = TempDir::new().unwrap();
+    let owner = server(&tmp, "owner");
+    let (plan, result) = pending_review(&owner).await;
+    assert_eq!(
+        call(&owner, "BoardPoll", json!({})).await["deliveries"],
+        json!([])
+    );
+    call(&owner, "BoardResult", result).await;
+    let page = call(&owner, "BoardPoll", json!({})).await;
+    let deliveries = &page["deliveries"];
+    assert_eq!(deliveries.as_array().unwrap().len(), 1);
+    let text = deliveries[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(
+            "3 tasks completed, 1 independent checks, 1 deliverables without a direct review"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("request missing checks before delivery"),
+        "{text}"
+    );
+    let id = deliveries[0]["id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    let ack = json!({"id":id});
+
+    // Shared status and even knowledge of the ID cannot consume the owner's delivery.
+    let other = server(&tmp, "other");
+    assert_eq!(
+        call(&other, "BoardStatus", json!({})).await["counts"]["completed"],
+        3
+    );
+    assert_eq!(
+        call(&other, "BoardPoll", json!({})).await["deliveries"],
+        json!([])
+    );
+    call(&other, "BoardDeliveryAck", ack.clone()).await;
+    call(&other, "BoardClose", json!({})).await;
+    call(&owner, "BoardClose", json!({})).await;
+
+    let resumed = server(&tmp, "owner");
+    assert_eq!(
+        &call(&resumed, "BoardPoll", json!({})).await["deliveries"],
+        deliveries
+    );
+    call(&resumed, "BoardDeliveryAck", ack.clone()).await;
+    call(&resumed, "BoardDeliveryAck", ack).await;
+    call(&resumed, "BoardClose", json!({})).await;
+
+    let reopened = server(&tmp, "owner");
+    call(&reopened, "BoardConsumerReady", json!({"ready":true})).await;
+    call(&reopened, "BoardPlan", plan).await;
+    let page = call(&reopened, "BoardPoll", json!({})).await;
+    assert_eq!(page["deliveries"], json!([]));
+    assert_eq!(page["tasks"], json!([]));
+    call(&reopened, "BoardClose", json!({})).await;
+}
+
+#[tokio::test]
+async fn canceled_plan_rejects_late_review_after_restart_and_replay() {
+    let tmp = TempDir::new().unwrap();
+    let owner = server(&tmp, "owner");
+    let (plan, result) = pending_review(&owner).await;
+    let id = &result["taskId"];
+    call(
+        &owner,
+        "BoardControl",
+        json!({
+            "action":"cancelPlan","taskId":id,"reason":"release withdrawn"
+        }),
+    )
+    .await;
+    call(&owner, "BoardClose", json!({})).await;
+    let resumed = server(&tmp, "owner");
+    call(&resumed, "BoardConsumerReady", json!({"ready":true})).await;
+    let replay = call(&resumed, "BoardPlan", plan).await;
+    assert_eq!(replay["tasks"][2]["id"], *id);
+    let err = resumed
+        .invoke("BoardResult", result.clone(), Caller::Consumer)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("claim_lost"), "{err}");
+    let thread = call(
+        &resumed,
+        "BoardStatus",
+        json!({"view":"thread","taskId":id}),
+    )
+    .await;
+    assert_eq!(thread["tasks"][0]["state"], "canceled");
+    assert_eq!(thread["messages"], json!([]));
+    let page = call(&resumed, "BoardPoll", json!({})).await;
+    assert_eq!(page["active"], false);
+    assert_eq!(page["deliveries"], json!([]));
+    call(&resumed, "BoardClose", json!({})).await;
+}
+
 #[tokio::test]
 async fn reject_project_with_private_board_storage_in_scope() {
     let tmp = TempDir::new().unwrap();
