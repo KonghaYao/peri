@@ -148,6 +148,29 @@ fn task_header_click_sorts_without_top_right_sort_control() {
 
 #[test]
 #[serial]
+fn single_row_detail_viewport_scrolls_one_row_at_a_time() {
+    crate::i18n::init(Some("en"));
+    let mut view = fixture();
+    view.change(Action::Toggle);
+    let frame = draw(&view, 40, 8);
+    // 40x8 leaves one body row for the detail pane (line 6).
+    let mut offsets = Vec::new();
+    for _ in 0..4 {
+        frame.targets.scroll(&mut view, 6, true);
+        offsets.push(view.detail_page.offset);
+    }
+    assert_eq!(offsets, vec![1, 2, 3, 3]);
+    assert_eq!(view.page.offset, 0);
+    let mut up = Vec::new();
+    for _ in 0..4 {
+        frame.targets.scroll(&mut view, 6, false);
+        up.push(view.detail_page.offset);
+    }
+    assert_eq!(up, vec![2, 1, 0, 0]);
+}
+
+#[test]
+#[serial]
 fn task_detail_shows_activity_log_without_discussion_section() {
     crate::i18n::init(Some("zh-CN"));
     let mut view = fixture();
