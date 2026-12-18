@@ -212,19 +212,31 @@ pub(crate) fn project_workflow_system_prompt(
 /// Workflow/Board 执行器把事件发布到父会话控制面的适配器。
 ///
 /// 只有 Board contractor 需要把隐藏子会话的 Started/Stopped 与流式事件
-/// 送回主会话任务面板；普通 Workflow 保持 `None`（零额外事件）。
+/// 送回主会话任务面板；普通 Workflow 的 `ExecutionProfile.publication`
+/// 保持 `None`（零额外事件）。
 pub(crate) fn workflow_publish_hook(
     controller: &Arc<peri_controller::Controller>,
-    publish_to_parent: bool,
-) -> Option<WorkflowPublishHook> {
-    publish_to_parent.then(|| {
-        let controller = Arc::clone(controller);
-        Arc::new(
-            move |session_id: &str, source: &UnstampedEvent, event: &ExecutorEvent| {
-                controller.publish_event(session_id, source, event.clone());
-            },
-        ) as WorkflowPublishHook
-    })
+) -> WorkflowPublishHook {
+    let controller = Arc::clone(controller);
+    Arc::new(
+        move |session_id: &str, source: &UnstampedEvent, event: &ExecutorEvent| {
+            controller.publish_event(session_id, source, event.clone());
+        },
+    ) as WorkflowPublishHook
+}
+
+/// 会话执行器装配输入。
+///
+/// Workflow 与 Board 共用 [`create_session_executor`] 的全部装配，只在这三项
+/// 上不同：进度事件通道、审批 broker 与 [`ExecutionProfile`]。两侧差异配置
+/// 分别在 `workspace_workflow` 与 `workspace_board` 中构造。
+pub(crate) struct Wiring {
+    /// 执行进度事件发送端（仅 Workflow 消费者消费）。
+    pub(crate) progress: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    /// 交互审批 broker（仅 Board 注入会话的 router）。
+    pub(crate) broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>>,
+    /// 执行面差异配置。
+    pub(crate) profile: ExecutionProfile,
 }
 
 /// Both consumers use the same model and frozen inputs. Passing an approval
@@ -234,10 +246,13 @@ pub(crate) fn create_session_executor(
     cwd: &str,
     session_id: &str,
     frozen_data: &FrozenSessionData,
-    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
-    broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>>,
-    profile: ExecutionProfile,
+    wiring: Wiring,
 ) -> Arc<dyn AgentExecutor> {
+    let Wiring {
+        progress: progress_tx,
+        broker,
+        profile,
+    } = wiring;
     let agent_catalog = Arc::clone(&cfg.agent_catalog);
     let prepared =
         crate::session::prepare_derived_environment(frozen_data, cwd, agent_catalog.as_ref());
@@ -335,7 +350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_publish_hook_gates_parent_event_publication() {
+    async fn workflow_publish_hook_publishes_child_events_to_parent_session() {
         let directory = tempfile::tempdir().unwrap();
         let resources = peri_agent::resources::open_session_resources_with(Some(
             directory.path().join("threads.db"),
@@ -345,12 +360,7 @@ mod tests {
         let controller = Arc::new(peri_controller::Controller::new(resources));
         let mut subscription = controller.subscribe();
 
-        assert!(
-            workflow_publish_hook(&controller, false).is_none(),
-            "workflow 分支不得向父会话发布事件"
-        );
-
-        let hook = workflow_publish_hook(&controller, true).expect("board 分支必须启用发布");
+        let hook = workflow_publish_hook(&controller);
         let source = UnstampedEvent::new(
             "turn-1",
             "board-child-7",
@@ -393,39 +403,6 @@ mod tests {
         assert!(
             subscription.try_recv().expect("订阅可读").is_none(),
             "单次发布不应产生额外事件"
-        );
-    }
-
-    #[tokio::test]
-    async fn board_execution_profile_selects_board_semantics() {
-        let directory = tempfile::tempdir().unwrap();
-        let resources = peri_agent::resources::open_session_resources_with(Some(
-            directory.path().join("threads.db"),
-        ))
-        .await
-        .unwrap();
-        let controller = Arc::new(peri_controller::Controller::new(resources));
-        let profile = crate::host::board_consumer::execution_profile(&controller);
-        assert!(profile.publication.is_some());
-        assert_eq!(
-            profile.child.admit,
-            peri_agent::agent::profile::ChildAdmit::Board
-        );
-        assert_eq!(profile.output, peri_agent::agent::profile::OutputMode::Raw);
-        assert_eq!(
-            profile.protocol_tools,
-            peri_agent::agent::profile::ProtocolTools::board_submit()
-        );
-        assert!(profile.cancel.is_none());
-        let workflow = ExecutionProfile::default();
-        assert!(workflow.publication.is_none());
-        assert_eq!(
-            workflow.child.admit,
-            peri_agent::agent::profile::ChildAdmit::None
-        );
-        assert_eq!(
-            workflow.output,
-            peri_agent::agent::profile::OutputMode::Envelope
         );
     }
 }

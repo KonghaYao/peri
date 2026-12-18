@@ -13,9 +13,6 @@ use peri_acp_types::coordinator::CoordinatorMode;
 use peri_acp_types::ports::{McpPoolPort, McpResourceSubscription};
 use peri_acp_types::session::InboxHandle;
 use peri_acp_types::workflow::AgentExecutor;
-use peri_agent::agent::profile::{
-    ChildAdmit, ChildProfile, ExecutionProfile, OutputMode, ProtocolTools,
-};
 use peri_agent::session::async_router::AsyncRouter;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -26,26 +23,11 @@ use self::protocol::{Client, Page};
 use super::interaction_router::SessionInteractionRouter;
 use super::task_consumer::jobs::{Departure, Scheduler};
 use super::task_consumer::runner::{self, Backend, ReconnectPolicy, DRAIN_TIMEOUT};
-use super::workflow_agent::workflow_publish_hook;
 
 // Local backpressure. The project allowance in BoardClaim can be smaller
 // and remains authoritative across concurrent sessions.
 const MAX_RUNNING: usize = 16;
 const RESCAN: Duration = Duration::from_secs(5);
-
-/// Board 执行面 profile：子运行事件发布到父会话、子会话注册为 Board
-/// worker、原始文本输出、仅 `BoardSubmit` 成功终止。
-pub(crate) fn execution_profile(controller: &Arc<peri_controller::Controller>) -> ExecutionProfile {
-    ExecutionProfile {
-        publication: workflow_publish_hook(controller, true),
-        child: ChildProfile {
-            admit: ChildAdmit::Board,
-        },
-        output: OutputMode::Raw,
-        protocol_tools: ProtocolTools::board_submit(),
-        ..Default::default()
-    }
-}
 
 pub(crate) struct BoardTaskConsumer {
     stop: CancellationToken,

@@ -1,8 +1,30 @@
 //! Session composition and lifecycle of the Workflow MCP consumers.
 use super::SessionEnvironment;
+use crate::host::workflow_agent::Wiring;
+use peri_agent::agent::profile::ExecutionProfile;
 use std::sync::Arc;
 
 impl SessionEnvironment {
+    /// Workflow 侧执行器装配输入与进度事件接收端：`progress` 交给执行器，
+    /// `events` 交给 `WorkflowRuntime`；默认 profile 保持 Workflow 契约
+    /// （不向父会话发布、envelope 输出）。
+    pub(crate) fn workflow_wiring(
+        &self,
+    ) -> (
+        Wiring,
+        tokio::sync::mpsc::UnboundedReceiver<peri_acp_types::workflow::ProgressEvent>,
+    ) {
+        let (progress, events) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Wiring {
+                progress: Some(progress),
+                broker: None,
+                profile: ExecutionProfile::default(),
+            },
+            events,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn workflow_projection_client_for_test(
         &self,

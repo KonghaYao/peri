@@ -5,9 +5,32 @@ use std::time::Duration;
 
 use super::SessionEnvironment;
 use crate::host::board_consumer::BoardTaskConsumer;
+use crate::host::workflow_agent::{workflow_publish_hook, Wiring};
 use peri_acp_types::workflow::AgentExecutor;
+use peri_agent::agent::profile::{
+    ChildAdmit, ChildProfile, ExecutionProfile, OutputMode, ProtocolTools,
+};
 
 impl SessionEnvironment {
+    /// Board 侧执行器装配输入：注册 Board child、向父会话发布子运行事件、
+    /// 原始文本输出、仅 `BoardSubmit` 成功终止；审批沿用本会话交互 router。
+    pub(crate) fn board_wiring(&self) -> Wiring {
+        Wiring {
+            progress: None,
+            broker: Some(Arc::clone(&self.interaction_router)
+                as Arc<dyn peri_acp_types::interaction::UserInteractionBroker>),
+            profile: ExecutionProfile {
+                publication: Some(workflow_publish_hook(&self.cfg.controller)),
+                child: ChildProfile {
+                    admit: ChildAdmit::Board,
+                },
+                output: OutputMode::Raw,
+                protocol_tools: ProtocolTools::board_submit(),
+                ..Default::default()
+            },
+        }
+    }
+
     pub(crate) fn board_consumer_ready(&self) -> bool {
         self.board_consumer
             .lock()
