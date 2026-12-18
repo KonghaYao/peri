@@ -23,8 +23,9 @@
 //! - 执行依赖（executor）由会话装配面注入**与旧链同一实例**，不在此二次构造
 //!   （P5 删除旧链后，本模块是该依赖的唯一持有者）。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use peri_acp_types::ports::{McpPoolPort, McpResourceSubscription};
@@ -119,6 +120,7 @@ impl WorkflowTaskConsumer {
                 session_id: session_id.clone(),
                 root: task_cancel.clone(),
                 active: None,
+                run_tasks: Arc::new(ActiveRunTasks::default()),
             };
             runner::run(&mut backend, &task_cancel).await;
             debug!(
@@ -156,6 +158,89 @@ impl Drop for WorkflowTaskConsumer {
 /// 任务在会话内的逻辑键：`(runId, taskId)`（`taskId` 作用域 = 单次 run）。
 type TaskKey = (String, String);
 
+/// 同一 run 的在飞任务计数。
+///
+/// `forget_run` 回收的是整个 run 的执行上限事实；同一 run 下多个 agent/tool 任务
+/// 可以并行执行，单个任务先退出时不能清掉其他在飞任务尚未结算的 limits。计数在
+/// 任务进入执行时登记、退出时递减，只有最后一个任务离场才真正回收。
+#[derive(Default)]
+struct ActiveRunTasks {
+    counts: Mutex<HashMap<String, usize>>,
+}
+
+impl ActiveRunTasks {
+    fn enter(self: &Arc<Self>, run_id: &str) -> Arc<Self> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *counts.entry(run_id.to_string()).or_insert(0) += 1;
+        Arc::clone(self)
+    }
+
+    /// 递减该 run 的在飞计数；返回是否已无在飞任务（需要回收 limits）。
+    fn leave(&self, run_id: &str) -> bool {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = counts.get_mut(run_id) else {
+            return true;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(run_id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+tokio::task_local! {
+    /// 当前任务所属消费者的 run 在飞计数；直接调用任务辅助函数（测试）时未绑定，
+    /// 由守卫按单任务立即回收。
+    static ACTIVE_RUN_TASKS: Arc<ActiveRunTasks>;
+}
+
+async fn scope_active_run_tasks<T>(
+    tasks: Arc<ActiveRunTasks>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    ACTIVE_RUN_TASKS.scope(tasks, future).await
+}
+
+/// 任务退出守卫：无论成功、错误、取消、早退、序列化失败还是 panic，都通知执行器
+/// 回收该 run 的执行上限记录，避免任务离场后 limits 残留。
+struct ForgetRunGuard {
+    executor: Arc<dyn AgentExecutor>,
+    run_id: String,
+    tracker: Option<Arc<ActiveRunTasks>>,
+}
+
+impl ForgetRunGuard {
+    fn new(executor: Arc<dyn AgentExecutor>, run_id: &str) -> Self {
+        let tracker = ACTIVE_RUN_TASKS.try_with(|tasks| tasks.enter(run_id)).ok();
+        Self {
+            executor,
+            run_id: run_id.to_string(),
+            tracker,
+        }
+    }
+}
+
+impl Drop for ForgetRunGuard {
+    fn drop(&mut self) {
+        let should_forget = self
+            .tracker
+            .as_ref()
+            .is_none_or(|tasks| tasks.leave(&self.run_id));
+        if should_forget {
+            self.executor.forget_run(&self.run_id);
+        }
+    }
+}
+
 /// 当前订阅会话的在飞执行集合；订阅结束/关闭时整体取消并有界收口。
 struct ActiveWorkflowSession {
     cancel: CancellationToken,
@@ -171,6 +256,7 @@ struct WorkflowBackend {
     session_id: String,
     root: CancellationToken,
     active: Option<ActiveWorkflowSession>,
+    run_tasks: Arc<ActiveRunTasks>,
 }
 
 enum DriveEvent {
@@ -187,11 +273,21 @@ impl WorkflowBackend {
             executor,
             tool_invoker,
             active,
+            run_tasks,
             ..
         } = self;
         let active = active.as_mut().expect("active workflow session");
         let ActiveWorkflowSession { cancel, scheduler } = active;
-        scan(pool, executor, tool_invoker, token, scheduler, cancel).await
+        scan(
+            pool,
+            executor,
+            tool_invoker,
+            token,
+            scheduler,
+            cancel,
+            run_tasks,
+        )
+        .await
     }
 }
 
@@ -334,6 +430,7 @@ async fn scan(
     token: &str,
     scheduler: &mut Scheduler<TaskKey, ()>,
     cancel: &CancellationToken,
+    run_tasks: &Arc<ActiveRunTasks>,
 ) -> Result<(), String> {
     let payload = pool
         .read_instance_resource(WORKFLOW_INSTANCE, TASKS_URI)
@@ -379,11 +476,12 @@ async fn scan(
             let executor = Arc::clone(executor);
             let tool_invoker = Arc::clone(tool_invoker);
             let token = token.to_string();
+            let run_tasks = Arc::clone(run_tasks);
             // 按任务种类分派：agent 走引擎执行器，tool 走会话 canonical 调用管线。
             // 两条路径共用同一 claim / 终态回填 / 取消语义。
             let spawned = match kind {
-                WorkflowTaskKind::Agent => {
-                    scheduler.spawn(key, (), move |task_cancel| async move {
+                WorkflowTaskKind::Agent => scheduler.spawn(key, (), move |task_cancel| {
+                    scope_active_run_tasks(run_tasks, async move {
                         execute_and_backfill(
                             pool,
                             executor,
@@ -396,19 +494,22 @@ async fn scan(
                         .await;
                         Ok::<(), String>(())
                     })
-                }
-                WorkflowTaskKind::Tool => scheduler.spawn(key, (), move |task_cancel| async move {
-                    invoke_tool_and_backfill(
-                        pool,
-                        tool_invoker,
-                        token,
-                        run_id,
-                        task_id,
-                        tool_payload,
-                        task_cancel,
-                    )
-                    .await;
-                    Ok::<(), String>(())
+                }),
+                WorkflowTaskKind::Tool => scheduler.spawn(key, (), move |task_cancel| {
+                    scope_active_run_tasks(run_tasks, async move {
+                        invoke_tool_and_backfill(
+                            pool,
+                            executor,
+                            tool_invoker,
+                            token,
+                            run_id,
+                            task_id,
+                            tool_payload,
+                            task_cancel,
+                        )
+                        .await;
+                        Ok::<(), String>(())
+                    })
                 }),
             };
             debug_assert!(spawned, "workflow task key was not running before spawn");
@@ -454,6 +555,7 @@ async fn execute_and_backfill_with<F>(
 ) where
     F: FnOnce(&AgentRunResult) -> Result<Value, String>,
 {
+    let _forget_run = ForgetRunGuard::new(Arc::clone(&executor), &run_id);
     let result = match params {
         Some(params) => match select_cancel(&task_cancel, executor.execute(params)).await {
             Some(result) => result,
@@ -566,6 +668,7 @@ async fn backfill_agent_result<F>(
 #[allow(clippy::too_many_arguments)]
 async fn invoke_tool_and_backfill(
     pool: Arc<dyn McpPoolPort>,
+    executor: Arc<dyn AgentExecutor>,
     invoker: Arc<dyn WorkflowToolInvoker>,
     token: String,
     run_id: String,
@@ -575,6 +678,7 @@ async fn invoke_tool_and_backfill(
 ) {
     invoke_tool_and_backfill_with(
         pool,
+        executor,
         invoker,
         token,
         run_id,
@@ -590,6 +694,7 @@ async fn invoke_tool_and_backfill(
 #[allow(clippy::too_many_arguments)]
 async fn invoke_tool_and_backfill_with<F>(
     pool: Arc<dyn McpPoolPort>,
+    executor: Arc<dyn AgentExecutor>,
     invoker: Arc<dyn WorkflowToolInvoker>,
     token: String,
     run_id: String,
@@ -600,6 +705,7 @@ async fn invoke_tool_and_backfill_with<F>(
 ) where
     F: FnOnce(&WorkflowToolOutcome) -> Result<Value, String>,
 {
+    let _forget_run = ForgetRunGuard::new(Arc::clone(&executor), &run_id);
     let (outcome, tool_name) = match payload {
         Some((tool_name, arguments)) => {
             let call = WorkflowToolCall {
@@ -884,3 +990,7 @@ mod resilience_tests;
 #[cfg(test)]
 #[path = "workflow_consumer_delivery_test.rs"]
 mod delivery_tests;
+
+#[cfg(test)]
+#[path = "workflow_consumer_forget_test.rs"]
+mod forget_tests;

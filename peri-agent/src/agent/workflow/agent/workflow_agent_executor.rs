@@ -148,6 +148,11 @@ impl WorkflowAgentExecutor {
         let mut recorded = self.execution_limits.write();
         recorded.insert((run_id.to_string(), agent_id), limits);
     }
+
+    #[cfg(test)]
+    pub(super) fn execution_limits_len(&self) -> usize {
+        self.execution_limits.read().len()
+    }
 }
 
 /// 创建携带 frozen data 的 workflow agent executor。
