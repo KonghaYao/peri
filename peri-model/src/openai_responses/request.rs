@@ -97,7 +97,13 @@ pub(super) fn build_request(
         ) {
             return Err(invalid("Unsupported Responses reasoning effort"));
         }
-        body["reasoning"] = json!({"effort": effort, "summary": "auto"});
+        body["reasoning"] = json!({"effort": effort});
+    }
+    if config
+        .reasoning_summary
+        .unwrap_or(config.reasoning_effort.is_some())
+    {
+        body["reasoning"]["summary"] = json!("auto");
     }
     if config.profile == ResponsesProfile::Platform {
         if let Some(max_tokens) = request.max_tokens.or(config.max_tokens) {

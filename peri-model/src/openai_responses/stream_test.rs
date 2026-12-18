@@ -48,7 +48,7 @@ fn decoder() -> crate::runtime::stream::SseDecoders {
         &ModelRequest::default().with_tools(vec![request_test::tool()]),
     )
     .unwrap();
-    super::stream::decoders(built.binding, built.tool_names)()
+    super::stream::decoders(built.binding, built.tool_names, false)()
 }
 
 fn feed(
@@ -541,6 +541,53 @@ fn reasoning_summary_stream_and_encrypted_item_survive_completion() {
 }
 
 #[test]
+fn raw_reasoning_text_stays_in_native_items_by_default() {
+    let (decode, _) = decoder();
+    let item = json!({
+        "type":"reasoning","id":"r","status":"completed","summary":[],
+        "content":[{"type":"reasoning_text","text":"think step"}]
+    });
+    let mut events = Vec::new();
+    for event in [
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"r","summary":[],"content":[]}}),
+        json!({"type":"response.content_part.added","output_index":0,"item_id":"r","content_index":0,"part":{"type":"reasoning_text","text":""}}),
+        json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","content_index":0,"delta":"think "}),
+        json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","content_index":0,"delta":"step"}),
+        json!({"type":"response.reasoning_text.done","output_index":0,"item_id":"r","content_index":0,"text":"think step"}),
+        json!({"type":"response.content_part.done","output_index":0,"item_id":"r","content_index":0,"part":{"type":"reasoning_text","text":"think step"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item.clone()}),
+        completed(vec![item]),
+    ] {
+        events.extend(feed(&decode, event).unwrap());
+    }
+    let reasoning: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelStreamEvent::ReasoningDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(reasoning.is_empty());
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, ModelStreamEvent::RawReasoningDelta { .. })));
+    let Some(ModelStreamEvent::Completed(result)) = events.last() else {
+        panic!("completed expected")
+    };
+    let ModelMessage::Assistant { content, .. } = result.message() else {
+        unreachable!()
+    };
+    assert!(matches!(
+        content.as_slice(),
+        [crate::ContentBlock::ProviderState { data, .. }]
+            if data["items"][0]["content"][0]["text"] == "think step"
+    ));
+}
+
+#[path = "reasoning_stream_test.rs"]
+mod reasoning;
+
+#[test]
 fn completed_compacted_output_recovers_only_finished_stream_items() {
     let (decode, eof) = decoder();
     let reasoning = json!({"type":"reasoning","id":"reason_0","status":"completed","summary":[{"type":"summary_text","text":"checked"}],"encrypted_content":"cipher"});
@@ -711,7 +758,7 @@ fn plan_function_namespace_maps_to_original_tool_name_and_is_preserved_for_repla
         &ModelRequest::default().with_tools(vec![request_test::tool()]),
     )
     .unwrap();
-    let factory = super::stream::decoders(built.binding, built.tool_names);
+    let factory = super::stream::decoders(built.binding, built.tool_names, false);
     let item = json!({"id":"fc_plan","type":"function_call","call_id":"call_plan","name":"read_file","namespace":"peri","arguments":"{}"});
     let (decode, _) = factory();
     let events = feed(&decode, completed(vec![item.clone()])).unwrap();

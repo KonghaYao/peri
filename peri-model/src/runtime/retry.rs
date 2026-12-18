@@ -353,22 +353,17 @@ async fn run_retrying_stream(
             };
             match item {
                 Some(Ok(event)) => {
-                    let event_commits_attempt = matches!(
+                    let delta = matches!(
                         event,
                         ModelStreamEvent::TextDelta { .. }
                             | ModelStreamEvent::ReasoningDelta { .. }
-                            | ModelStreamEvent::ToolCallDelta { .. }
-                            | ModelStreamEvent::Completed(_)
-                    );
-                    visible |= matches!(
-                        event,
-                        ModelStreamEvent::TextDelta { .. }
-                            | ModelStreamEvent::ReasoningDelta { .. }
+                            | ModelStreamEvent::RawReasoningDelta { .. }
                             | ModelStreamEvent::ToolCallDelta { .. }
                     );
-                    usage_after_visible |= visible && matches!(event, ModelStreamEvent::Usage(_));
                     let completed = matches!(event, ModelStreamEvent::Completed(_));
-                    if event_commits_attempt && !committed {
+                    visible |= delta;
+                    usage_after_visible |= visible && matches!(event, ModelStreamEvent::Usage(_));
+                    if (delta || completed) && !committed {
                         committed = true;
                         for usage in provisional_usage.drain(..) {
                             if !send_event(&sender, &cancellation, Ok(usage)).await {

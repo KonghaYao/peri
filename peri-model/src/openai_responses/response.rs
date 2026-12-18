@@ -61,15 +61,17 @@ pub(super) fn project_items(
                 }
             }
             "reasoning" => {
+                validate_finished_status(item)?;
+                // v1 replay compares this projection with saved assistant blocks. Keep
+                // provider-only text in the original item, even when summary is empty.
                 for part in required_array(item, "summary")? {
-                    if required_string(part, "type")? != "summary_text" {
-                        return Err(request::invalid(
-                            "Unsupported Responses reasoning summary type",
-                        ));
-                    }
-                    content.push(ContentBlock::reasoning(required_string_allow_empty(
-                        part, "text",
+                    content.push(ContentBlock::reasoning(reasoning_text(
+                        part,
+                        "summary_text",
                     )?));
+                }
+                for part in reasoning_content(item)? {
+                    reasoning_text(part, "reasoning_text")?;
                 }
             }
             "function_call" => {
@@ -104,6 +106,22 @@ pub(super) fn project_items(
         }
     }
     Ok((content, calls))
+}
+
+pub(super) fn reasoning_content(item: &Value) -> ModelResult<&[Value]> {
+    match item.get("content") {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(_) => required_array(item, "content").map(Vec::as_slice),
+    }
+}
+
+pub(super) fn reasoning_text<'a>(part: &'a Value, expected: &str) -> ModelResult<&'a str> {
+    if required_string(part, "type")? != expected {
+        return Err(request::invalid(
+            "Unsupported Responses reasoning part type",
+        ));
+    }
+    required_string_allow_empty(part, "text")
 }
 
 fn validate_finished_status(item: &Value) -> ModelResult<()> {

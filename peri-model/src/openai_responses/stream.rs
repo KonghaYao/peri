@@ -21,11 +21,16 @@ use super::request;
 use super::response;
 use super::stream_item::StreamItem;
 
-pub(super) fn decoders(binding: ReplayBinding, tools: BTreeSet<String>) -> SseDecoderFactory {
+pub(super) fn decoders(
+    binding: ReplayBinding,
+    tools: BTreeSet<String>,
+    emit_raw_reasoning: bool,
+) -> SseDecoderFactory {
     Arc::new(move || {
         let state = Arc::new(Mutex::new(ResponsesStream {
             binding: binding.clone(),
             tools: tools.clone(),
+            emit_raw_reasoning,
             items: BTreeMap::new(),
             response_id: None,
             completed: false,
@@ -58,6 +63,7 @@ pub(super) fn decoders(binding: ReplayBinding, tools: BTreeSet<String>) -> SseDe
 struct ResponsesStream {
     binding: ReplayBinding,
     tools: BTreeSet<String>,
+    emit_raw_reasoning: bool,
     items: BTreeMap<usize, StreamItem>,
     response_id: Option<String>,
     completed: bool,
@@ -134,20 +140,15 @@ impl ResponsesStream {
             }
             "response.output_text.delta"
             | "response.refusal.delta"
-            | "response.reasoning_summary_text.delta" => {
-                let part_kind = match kind {
-                    "response.output_text.delta" => "output_text",
-                    "response.refusal.delta" => "refusal",
-                    _ => "summary_text",
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta" => {
+                let (part_kind, index_field) = match kind {
+                    "response.output_text.delta" => ("output_text", "content_index"),
+                    "response.refusal.delta" => ("refusal", "content_index"),
+                    "response.reasoning_summary_text.delta" => ("summary_text", "summary_index"),
+                    _ => ("reasoning_text", "content_index"),
                 };
-                let part_index = index(
-                    &value,
-                    if part_kind == "summary_text" {
-                        "summary_index"
-                    } else {
-                        "content_index"
-                    },
-                )?;
+                let part_index = index(&value, index_field)?;
                 self.item(&value)?.part_delta(
                     part_index,
                     part_kind,
@@ -156,20 +157,15 @@ impl ResponsesStream {
             }
             "response.output_text.done"
             | "response.refusal.done"
-            | "response.reasoning_summary_text.done" => {
-                let part_kind = match kind {
-                    "response.output_text.done" => "output_text",
-                    "response.refusal.done" => "refusal",
-                    _ => "summary_text",
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done" => {
+                let (part_kind, index_field) = match kind {
+                    "response.output_text.done" => ("output_text", "content_index"),
+                    "response.refusal.done" => ("refusal", "content_index"),
+                    "response.reasoning_summary_text.done" => ("summary_text", "summary_index"),
+                    _ => ("reasoning_text", "content_index"),
                 };
-                let part_index = index(
-                    &value,
-                    if part_kind == "summary_text" {
-                        "summary_index"
-                    } else {
-                        "content_index"
-                    },
-                )?;
+                let part_index = index(&value, index_field)?;
                 let field = if part_kind == "refusal" {
                     "refusal"
                 } else {
@@ -260,7 +256,13 @@ impl ResponsesStream {
                 "Responses item ID belongs to two output indices",
             ));
         }
-        let (item, events) = StreamItem::try_new(index, value, self.binding.profile, &self.tools)?;
+        let (item, events) = StreamItem::try_new(
+            index,
+            value,
+            self.binding.profile,
+            &self.tools,
+            self.emit_raw_reasoning,
+        )?;
         self.items.insert(index, item);
         Ok(events)
     }
