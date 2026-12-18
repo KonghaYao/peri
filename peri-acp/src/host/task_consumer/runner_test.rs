@@ -26,6 +26,7 @@ struct LifecycleBackend {
     fail_refreshes: usize,
     drives: usize,
     sessions_before_cancel: usize,
+    ready_before_baseline: bool,
 }
 
 impl LifecycleBackend {
@@ -42,6 +43,7 @@ impl LifecycleBackend {
             fail_refreshes: 0,
             drives: 0,
             sessions_before_cancel: 1,
+            ready_before_baseline: false,
         }
     }
 
@@ -76,6 +78,10 @@ impl Backend for LifecycleBackend {
         }
         self.record("refresh:ok");
         Ok(())
+    }
+
+    fn ready_before_baseline(&self) -> bool {
+        self.ready_before_baseline
     }
 
     async fn drive(&mut self, _session: ()) {
@@ -130,8 +136,71 @@ async fn run_orders_connect_baseline_before_ready_and_withdraws_after_drive() {
             "refresh:ok",
             "ready:true",
             "drive",
-            "ready:false",
             "shutdown:5000",
+            "ready:false",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn run_ready_before_baseline_orders_ready_then_refresh() {
+    let cancel = CancellationToken::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut backend = LifecycleBackend::new(
+        cancel.clone(),
+        events.clone(),
+        quick_policy(Reconnect::Keep),
+    );
+    backend.ready_before_baseline = true;
+
+    run_lifecycle(&mut backend, &cancel).await;
+
+    assert_eq!(
+        recorded_events(&events),
+        [
+            "connect",
+            "ready:true",
+            "refresh:ok",
+            "drive",
+            "shutdown:5000",
+            "ready:false",
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_consecutive_baseline_failures_grow_backoff_until_ready() {
+    let cancel = CancellationToken::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut backend =
+        LifecycleBackend::new(cancel.clone(), events.clone(), ReconnectPolicy::keep());
+    backend.fail_refreshes = 3;
+
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), run(&mut backend, &cancel))
+        .await
+        .expect("runner must finish promptly");
+
+    // 3 次连续基线失败：200 + 400 + 800ms；成功后基线+就绪才重置。
+    assert_eq!(start.elapsed(), Duration::from_millis(1_400));
+    assert_eq!(
+        recorded_events(&events),
+        [
+            "connect",
+            "refresh:err",
+            "ready:false",
+            "connect",
+            "refresh:err",
+            "ready:false",
+            "connect",
+            "refresh:err",
+            "ready:false",
+            "connect",
+            "refresh:ok",
+            "ready:true",
+            "drive",
+            "shutdown:5000",
+            "ready:false",
         ]
     );
 }
@@ -160,8 +229,8 @@ async fn run_baseline_failure_stays_not_ready_and_reconnects() {
             "refresh:ok",
             "ready:true",
             "drive",
-            "ready:false",
             "shutdown:5000",
+            "ready:false",
         ]
     );
 }
@@ -188,8 +257,8 @@ async fn run_connect_failure_withdraws_ready_and_recovers() {
             "refresh:ok",
             "ready:true",
             "drive",
-            "ready:false",
             "shutdown:5000",
+            "ready:false",
         ]
     );
 }
@@ -219,14 +288,14 @@ async fn run_reconnect_keep_preserves_session_work_across_subscriptions() {
             "refresh:ok",
             "ready:true",
             "drive",
-            "ready:false",
             "shutdown:5000",
+            "ready:false",
         ]
     );
 }
 
 #[tokio::test]
-async fn run_reconnect_cancel_shuts_down_session_before_reconnecting() {
+async fn run_reconnect_cancel_shuts_down_session_before_withdrawing_ready() {
     let cancel = CancellationToken::new();
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut backend = LifecycleBackend::new(
@@ -245,14 +314,14 @@ async fn run_reconnect_cancel_shuts_down_session_before_reconnecting() {
             "refresh:ok",
             "ready:true",
             "drive",
-            "ready:false",
             "shutdown:5000",
+            "ready:false",
             "connect",
             "refresh:ok",
             "ready:true",
             "drive",
-            "ready:false",
             "shutdown:5000",
+            "ready:false",
         ]
     );
 }
