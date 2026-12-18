@@ -217,35 +217,12 @@ impl ResponsesModel {
             })?;
         Ok(HttpRequest::new(request))
     }
-}
 
-#[async_trait]
-impl crate::Model for ResponsesModel {
-    fn capabilities(&self) -> ModelCapabilities {
-        ModelCapabilities {
-            supports_tools: true,
-            supports_reasoning: true,
-            supports_vision: true,
-            supports_streaming: true,
-        }
-    }
-
-    fn output_token_limit(&self) -> Option<u32> {
-        match self.config.profile {
-            ResponsesProfile::Platform => self.config.max_tokens,
-            ResponsesProfile::ChatGptPlan => None,
-        }
-    }
-
-    fn context_window(&self) -> Option<u32> {
-        self.config.context_window
-    }
-
-    fn prepare_request(&self, request: &ModelRequest) -> ModelResult<PreparedModelRequest> {
-        request::build_request(&self.config, request)?.observe(&self.config.runtime)
-    }
-
-    fn prepare_stream(&self, request: ModelRequest) -> ModelResult<PreparedModelCall> {
+    fn prepare_call(
+        &self,
+        request: ModelRequest,
+        emit_raw_reasoning: bool,
+    ) -> ModelResult<PreparedModelCall> {
         let (client, transport) = self.http.client_and_transport()?;
         let call_context = request.call_context.clone();
         let built = Arc::new(request::build_request(&self.config, &request)?);
@@ -261,7 +238,7 @@ impl crate::Model for ResponsesModel {
         let decoders = stream::decoders(
             built.binding.clone(),
             built.tool_names.clone(),
-            self.config.emit_raw_reasoning,
+            emit_raw_reasoning,
         );
         if let Some(auth) = self.config.auth.clone() {
             let endpoint_auth = Arc::clone(&auth);
@@ -299,6 +276,37 @@ impl crate::Model for ResponsesModel {
             ))
         }))
     }
+}
+
+#[async_trait]
+impl crate::Model for ResponsesModel {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            supports_tools: true,
+            supports_reasoning: true,
+            supports_vision: true,
+            supports_streaming: true,
+        }
+    }
+
+    fn output_token_limit(&self) -> Option<u32> {
+        match self.config.profile {
+            ResponsesProfile::Platform => self.config.max_tokens,
+            ResponsesProfile::ChatGptPlan => None,
+        }
+    }
+
+    fn context_window(&self) -> Option<u32> {
+        self.config.context_window
+    }
+
+    fn prepare_request(&self, request: &ModelRequest) -> ModelResult<PreparedModelRequest> {
+        request::build_request(&self.config, request)?.observe(&self.config.runtime)
+    }
+
+    fn prepare_stream(&self, request: ModelRequest) -> ModelResult<PreparedModelCall> {
+        self.prepare_call(request, self.config.emit_raw_reasoning)
+    }
 
     // Responses reconciles every accepted item before Completed. Rebuilding
     // missing fields from provisional deltas would resurrect truncated reasoning
@@ -308,7 +316,12 @@ impl crate::Model for ResponsesModel {
         request: ModelRequest,
         cancellation: CancellationToken,
     ) -> ModelResult<ModelResponse> {
-        let mut stream = self.stream(request, cancellation).await?;
+        if cancellation.is_cancelled() {
+            return Err(ModelError::cancelled());
+        }
+        // complete() never exposes raw deltas. Emitting one to the retry
+        // layer would commit an otherwise invisible, retryable attempt.
+        let mut stream = self.prepare_call(request, false)?.start(cancellation)?;
         while let Some(event) = stream.next().await {
             match event? {
                 ModelStreamEvent::Completed(response) => return Ok(response),

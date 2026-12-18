@@ -171,8 +171,7 @@ async fn complete_does_not_restore_truncated_reasoning_before_replay() {
     }
 }
 
-#[tokio::test]
-async fn only_delivered_reasoning_prevents_transparent_retry() {
+fn raw_retry_fixture(enabled: bool) -> (ResponsesModel, Arc<QueueTransport>) {
     let partial: Vec<_> = [
         json!({"type":"response.output_item.added","output_index":0,
             "item":{"id":"r","type":"reasoning","summary":[]}}),
@@ -182,21 +181,37 @@ async fn only_delivered_reasoning_prevents_transparent_retry() {
     .into_iter()
     .flat_map(fragmented)
     .collect();
+    let transport = Arc::new(QueueTransport {
+        responses: Mutex::new(VecDeque::from([partial, fragmented(completed(vec![]))])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let retry = crate::RetryConfig::default()
+        .with_max_attempts(2)
+        .with_base_delay(std::time::Duration::ZERO);
+    let config = config()
+        .with_raw_reasoning_events(enabled)
+        .with_runtime(crate::ModelRuntimeConfig::default().with_retry(retry));
+    let model = ResponsesModel::with_transport(config, transport.clone());
+    (model, transport)
+}
+
+#[tokio::test]
+async fn complete_retries_after_raw_only_interruption_even_when_streaming_raw_is_enabled() {
     for enabled in [false, true] {
-        let transport = Arc::new(QueueTransport {
-            responses: Mutex::new(VecDeque::from([
-                partial.clone(),
-                fragmented(completed(vec![])),
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
-        let retry = crate::RetryConfig::default()
-            .with_max_attempts(2)
-            .with_base_delay(std::time::Duration::ZERO);
-        let config = config()
-            .with_raw_reasoning_events(enabled)
-            .with_runtime(crate::ModelRuntimeConfig::default().with_retry(retry));
-        let model = ResponsesModel::with_transport(config, transport.clone());
+        let (model, transport) = raw_retry_fixture(enabled);
+        let response = model
+            .complete(ModelRequest::default(), CancellationToken::new())
+            .await
+            .expect("complete never delivers raw deltas to its caller");
+        assert_eq!(response.stop_reason(), &crate::StopReason::EndTurn);
+        assert_eq!(transport.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn only_delivered_reasoning_prevents_transparent_retry() {
+    for enabled in [false, true] {
+        let (model, transport) = raw_retry_fixture(enabled);
         let events: Vec<_> = model
             .stream(ModelRequest::default(), CancellationToken::new())
             .await
