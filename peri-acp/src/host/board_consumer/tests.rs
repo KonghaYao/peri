@@ -639,7 +639,6 @@ async fn model_exit_and_rejected_review_do_not_pass() {
         json!({"status":"completed","result":"FAIL missing CLI"}),
         json!({"status":"completed","result":"PASS"}),
         json!({"status":"completed","result":"PASSABLE"}),
-        json!({"status":"completed","result":"PASS 😀".repeat(180)}),
     ] {
         let f = Fixture::new(answer);
         let consumer = f.start().await.unwrap();
@@ -894,3 +893,6 @@ async fn oversized_dead_failure_evidence_is_truncated_but_keeps_the_retry_hint()
     assert!(evidence.contains("before retrying"), "{evidence}");
     assert!(evidence.encode_utf16().count() <= 1000);
 }
+
+#[path = "result_test.rs"]
+mod result_tests;

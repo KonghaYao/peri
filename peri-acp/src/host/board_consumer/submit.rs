@@ -114,7 +114,9 @@ impl BaseTool for BoardSubmitTool {
     fn description(&self) -> &str {
         "Submit the final result for this Board assignment. The host fills in the current \
          lease's taskId, epoch, claimId and runId, the Board validates lease, epoch and \
-         idempotency before settling, and a successful submission ends this run."
+         idempotency before settling, and a successful submission ends this run. Results \
+         over 1000 UTF-16 units are accepted; Board persists the full result to a file and \
+         records a truncation marker, path and prefix."
     }
 
     fn parameters(&self) -> Value {
@@ -127,7 +129,10 @@ impl BaseTool for BoardSubmitTool {
                     "type": "string",
                     "enum": ["completed", "blocked", "failed"]
                 },
-                "result": {"type": "string"},
+                "result": {
+                    "type": "string",
+                    "description": "Concrete evidence. Results over 1000 UTF-16 units are accepted and persisted by Board; the stored record keeps a truncation marker, file path and prefix."
+                },
                 "followUps": {
                     "type": "array",
                     "maxItems": 4,

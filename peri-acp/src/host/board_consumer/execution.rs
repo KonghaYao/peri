@@ -168,11 +168,8 @@ fn classify(result: AgentRunResult, grant: &Assignment) -> Report {
         },
     };
     report.result = report.result.trim().to_owned();
-    if report.result.is_empty()
-        || report.result.contains('\0')
-        || report.result.encode_utf16().count() > 1000
-    {
-        return blocked("Agent returned invalid or oversized evidence. Inspect the assignment.");
+    if report.result.is_empty() || report.result.contains('\0') {
+        return blocked("Agent returned invalid or empty evidence. Inspect the assignment.");
     }
     if let Some(follow_ups) = &mut report.follow_ups {
         if !grant.can_delegate
@@ -210,7 +207,7 @@ fn assignment_params(grant: &Assignment, run_id: &str) -> AgentRunParams {
         "Give concrete evidence (artifacts, checks, limitations). Missing inputs or permissions mean blocked. Do not report another task as your own."
     };
     let prompt = format!(
-        "Board assignment #{} · {} · {} · {}. Work only on this assignment.\n{}\n\n{}\nWhen finished, call the BoardSubmit tool once with {{\"status\":\"completed\",\"result\":\"evidence\"}}. Allowed status: completed, blocked, failed. You may include followUps. Keep result within 1000 UTF-16 units. BoardSubmit records the result, settles this task, and ends this run. If BoardSubmit is unavailable, output exactly one JSON object with the same structure, no Markdown.",
+        "Board assignment #{} · {} · {} · {}. Work only on this assignment.\n{}\n\n{}\nWhen finished, call the BoardSubmit tool once with {{\"status\":\"completed\",\"result\":\"evidence\"}}. Allowed status: completed, blocked, failed. You may include followUps. Keep result concise (within 1000 UTF-16 units when possible); longer results are accepted and Board saves the full result to a file, recording a truncation marker, path and prefix. BoardSubmit records the result, settles this task, and ends this run. If BoardSubmit is unavailable, output exactly one JSON object with the same structure, no Markdown.",
         grant.task_id, grant.actor, grant.employment, grant.kind, grant.prompt, mandate
     );
     AgentRunParams {
