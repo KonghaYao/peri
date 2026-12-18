@@ -498,8 +498,18 @@ async fn one_claim_and_one_mq_entry_even_when_both_receipts_are_lost() {
     let calls = f.wire.calls.lock();
     assert_eq!(calls[0].0, "subscribe");
     assert_eq!(calls[1].0, "BoardPoll");
-    assert_eq!(calls[2].0, "BoardConsumerReady");
-    assert_eq!(calls[2].1["ready"], true);
+    let claim = calls
+        .iter()
+        .position(|(name, _)| name == "BoardClaim")
+        .expect("baseline reconcile must claim the task");
+    let ready = calls
+        .iter()
+        .position(|(name, args)| name == "BoardConsumerReady" && args["ready"] == true)
+        .expect("consumer ready must be published");
+    assert!(
+        claim < ready,
+        "baseline reconcile must complete before ready"
+    );
     assert_eq!(calls.last().unwrap().0, "BoardClose");
 }
 

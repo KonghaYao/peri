@@ -102,9 +102,9 @@ impl Client {
             .pool
             .subscribe_instance_resource("board", CHANGES)
             .await?;
-        // Subscribe first. The snapshot closes the gap before subscription.
+        // Subscribe first. The snapshot closes the gap before subscription;
+        // readiness is published by the shared runner after baseline reconcile.
         let page = self.poll().await?;
-        self.ready(true).await?;
         Ok((stream, page))
     }
 

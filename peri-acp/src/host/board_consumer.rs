@@ -22,12 +22,12 @@ use self::execution::Execution;
 use self::protocol::{Client, Page};
 use super::interaction_router::SessionInteractionRouter;
 use super::task_consumer::jobs::{Departure, Scheduler};
+use super::task_consumer::runner::{self, Backend, ReconnectPolicy, DRAIN_TIMEOUT};
 
 // Local backpressure. The project allowance in BoardClaim can be smaller
 // and remains authoritative across concurrent sessions.
 const MAX_RUNNING: usize = 16;
 const RESCAN: Duration = Duration::from_secs(5);
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct BoardTaskConsumer {
     stop: CancellationToken,
@@ -44,6 +44,12 @@ struct Driver {
     stop: CancellationToken,
     connected: Arc<AtomicBool>,
     scheduler: Scheduler<JobKey, Job>,
+    initial: Option<(McpResourceSubscription, Page)>,
+}
+
+struct BoardSession {
+    stream: McpResourceSubscription,
+    baseline: Option<Page>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -102,8 +108,13 @@ impl BoardTaskConsumer {
             stop: stop.clone(),
             connected: connected.clone(),
             scheduler: Scheduler::new(stop.clone(), Some(MAX_RUNNING)),
+            initial: Some(baseline),
         };
-        let mut handle = tokio::spawn(driver.run(baseline));
+        let mut handle = tokio::spawn(async move {
+            let mut driver = driver;
+            let cancel = driver.stop.clone();
+            runner::run(&mut driver, &cancel).await;
+        });
         // The owner of shutdown outlives any one session/close request. A
         // caller that disconnects mid-drain cannot prevent BoardClose.
         let pool = client.pool.clone();
@@ -161,55 +172,7 @@ impl Drop for BoardTaskConsumer {
 }
 
 impl Driver {
-    async fn run(mut self, first: (McpResourceSubscription, Page)) {
-        let mut stream = Some(first);
-        let mut backoff = Duration::from_millis(200);
-        loop {
-            let session = match stream.take() {
-                Some(initial) => Ok(initial),
-                None => tokio::select! {
-                    biased;
-                    _ = self.stop.cancelled() => break,
-                    result = self.work.client.connect() => result,
-                },
-            };
-            match session {
-                Ok((stream, page)) => {
-                    self.connected.store(true, Ordering::Release);
-                    backoff = Duration::from_millis(200);
-                    let stop = self.stop.clone();
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => break,
-                        _ = self.consume(stream, page) => {}
-                    }
-                }
-                Err(error) => warn!(%error, "Board subscription unavailable"),
-            }
-            self.connected.store(false, Ordering::Release);
-            if let Err(error) = self.work.client.ready(false).await {
-                warn!(%error, "Could not withdraw Board consumer readiness");
-            }
-            // Live grants continue to renew in separate owned tasks. A
-            // reconnection never starts a second copy of a live child.
-            tokio::select! {
-                _ = self.stop.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(RESCAN);
-        }
-        self.stop.cancel();
-        let drained = self
-            .scheduler
-            .drain(DRAIN_TIMEOUT, |departure| Self::log_departure(&departure))
-            .await;
-        if !drained.drained {
-            warn!("Board consumer did not drain before shutdown");
-        }
-    }
-
-    async fn consume(&mut self, mut stream: McpResourceSubscription, first: Page) {
-        self.scan(first).await;
+    async fn consume(&mut self, mut stream: McpResourceSubscription) {
         let mut refresh = tokio::time::interval(RESCAN);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         refresh.tick().await;
@@ -399,6 +362,69 @@ impl Driver {
             }
         })
         .await;
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Driver {
+    type Session = BoardSession;
+
+    fn name(&self) -> &'static str {
+        "board"
+    }
+
+    async fn connect(&mut self) -> Result<BoardSession, String> {
+        let (stream, page) = match self.initial.take() {
+            Some(initial) => initial,
+            None => self.work.client.connect().await?,
+        };
+        Ok(BoardSession {
+            stream,
+            baseline: Some(page),
+        })
+    }
+
+    async fn refresh(&mut self, session: &mut BoardSession) -> Result<(), String> {
+        if let Some(page) = session.baseline.take() {
+            self.scan(page).await;
+        }
+        Ok(())
+    }
+
+    async fn drive(&mut self, session: BoardSession) {
+        self.consume(session.stream).await;
+    }
+
+    async fn set_ready(&mut self, ready: bool) -> Result<(), String> {
+        if ready {
+            self.work.client.ready(true).await?;
+            self.connected.store(true, Ordering::Release);
+        } else {
+            self.connected.store(false, Ordering::Release);
+            // Shutdown during an active session is closed by BoardClose; keep
+            // the prior behavior of not blocking on readiness withdrawal.
+            if !self.stop.is_cancelled() {
+                self.work.client.ready(false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_shutdown(&mut self, timeout: Duration) -> usize {
+        self.stop.cancel();
+        let drained = self
+            .scheduler
+            .drain(timeout, |departure| Self::log_departure(&departure))
+            .await;
+        if drained.drained {
+            0
+        } else {
+            drained.remaining
+        }
+    }
+
+    fn reconnect_policy(&self) -> ReconnectPolicy {
+        ReconnectPolicy::keep()
     }
 }
 
