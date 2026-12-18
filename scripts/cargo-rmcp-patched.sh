@@ -91,14 +91,17 @@ cargo_crate_dir="$crate_dir"
 cargo_config_file="$config_file"
 srt_patch_file="$repo_root/patches/srt-0.0.83-vault-masked-headers.patch"
 srt_source="$(bash "$repo_root/scripts/prepare-peri-srt-patch.sh" "$repo_root" "$(sha256_file "$srt_patch_file")" "$python_bin")"
+rs_board_patch_file="$repo_root/patches/rs-board-v0.91.0-free-length-results.patch"
+rs_board_source="$(bash "$repo_root/scripts/prepare-peri-rs-board-patch.sh" "$repo_root" "$(sha256_file "$rs_board_patch_file")" "$python_bin")"
 if command -v cygpath >/dev/null 2>&1; then
     cargo_crate_dir="$(cygpath -w "$crate_dir")"
     # Git Bash launches a native cargo.exe, which needs the config path in the
     # same Windows form as the patched crate paths inside that config.
     cargo_config_file="$(cygpath -w "$config_file")"
     srt_source="$(cygpath -w "$srt_source")"
+    rs_board_source="$(cygpath -w "$rs_board_source")"
 fi
-"$python_bin" - "$cargo_crate_dir" "$config_file" "$srt_source" <<'PY'
+"$python_bin" - "$cargo_crate_dir" "$config_file" "$srt_source" "$rs_board_source" <<'PY'
 import json
 import pathlib
 import sys
@@ -109,6 +112,11 @@ pathlib.Path(sys.argv[2]).write_text(
     + '[patch."https://github.com/KonghaYao/sandbox-runtime-rs.git"]\n'
     + 'srt-core = { path = ' + json.dumps(sys.argv[3] + '/crates/srt-core') + ' }\n'
     + 'srt-proxy = { path = ' + json.dumps(sys.argv[3] + '/crates/srt-proxy') + ' }\n'
+    + '[patch."https://github.com/KonghaYao/rs-board"]\n'
+    + 'board-core = { path = ' + json.dumps(sys.argv[4] + '/crates/board-core') + ' }\n'
+    + 'board-access = { path = ' + json.dumps(sys.argv[4] + '/crates/board-access') + ' }\n'
+    + 'board-tasks = { path = ' + json.dumps(sys.argv[4] + '/crates/board-tasks') + ' }\n'
+    + 'board-messages = { path = ' + json.dumps(sys.argv[4] + '/crates/board-messages') + ' }\n'
 )
 PY
 
