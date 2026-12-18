@@ -21,9 +21,19 @@ class PreparePatchCacheTests(unittest.TestCase):
         self.upstream = root / "upstream"
         self.cache = root / "cache"
         self.upstream.mkdir()
+        home = root / "home"
+        home.mkdir()
+        git_config = root / "gitconfig"
+        git_config.write_text("", encoding="utf-8")
         env = os.environ.copy()
         env.update(
             {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "XDG_CONFIG_HOME": str(root / "xdg-config"),
+                "GIT_CONFIG_GLOBAL": str(git_config),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
                 "GIT_AUTHOR_NAME": "Peri Test",
                 "GIT_AUTHOR_EMAIL": "peri-test@example.invalid",
                 "GIT_COMMITTER_NAME": "Peri Test",
@@ -31,11 +41,15 @@ class PreparePatchCacheTests(unittest.TestCase):
             }
         )
         self.env = env
-        subprocess.run(["git", "init", "-q"], cwd=self.upstream, check=True)
+        subprocess.run(
+            ["git", "init", "-q"], cwd=self.upstream, env=self.env, check=True
+        )
         source = self.upstream / "hello.txt"
         source.write_text("old\n", encoding="utf-8")
         subprocess.run(
-            ["git", "-C", str(self.upstream), "add", "hello.txt"], check=True
+            ["git", "-C", str(self.upstream), "add", "hello.txt"],
+            env=self.env,
+            check=True,
         )
         subprocess.run(
             ["git", "-C", str(self.upstream), "commit", "-q", "-m", "initial"],
@@ -43,7 +57,9 @@ class PreparePatchCacheTests(unittest.TestCase):
             check=True,
         )
         self.revision = subprocess.check_output(
-            ["git", "-C", str(self.upstream), "rev-parse", "HEAD"], text=True
+            ["git", "-C", str(self.upstream), "rev-parse", "HEAD"],
+            env=self.env,
+            text=True,
         ).strip()
         subprocess.run(
             [
@@ -54,11 +70,12 @@ class PreparePatchCacheTests(unittest.TestCase):
                 "uploadpack.allowAnySHA1InWant",
                 "true",
             ],
+            env=self.env,
             check=True,
         )
         source.write_text("new\n", encoding="utf-8")
         diff = subprocess.check_output(
-            ["git", "-C", str(self.upstream), "diff"], text=True
+            ["git", "-C", str(self.upstream), "diff"], env=self.env, text=True
         )
         source.write_text("old\n", encoding="utf-8")
         self.patch_file = root / "change.patch"
@@ -107,8 +124,28 @@ class PreparePatchCacheTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=self.env,
         )
         self.assertEqual(reverse.returncode, 0, reverse.stderr)
+
+    def test_fixture_isolates_git_configuration(self):
+        hostile_home = Path(self.temporary.name) / "hostile-home"
+        hostile_home.mkdir()
+        (hostile_home / ".gitconfig").write_text(
+            "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent\n",
+            encoding="utf-8",
+        )
+        env = self.env.copy()
+        env["HOME"] = str(hostile_home)
+        env["USERPROFILE"] = str(hostile_home)
+        result = subprocess.run(
+            ["git", "-C", str(self.upstream), "config", "--get", "commit.gpgsign"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout, "")
 
     def test_builds_then_reuses_cache(self):
         for _ in range(2):
@@ -117,6 +154,7 @@ class PreparePatchCacheTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=30,
+                env=self.env,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assert_checkout_ready()
@@ -131,6 +169,7 @@ class PreparePatchCacheTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=30,
+            env=self.env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale_lock.is_dir())
@@ -156,7 +195,8 @@ open(sys.argv[2], "w").close()
 time.sleep(60)
 """
         holder = subprocess.Popen(
-            [sys.executable, "-c", holder_code, str(lock_path), str(ready)]
+            [sys.executable, "-c", holder_code, str(lock_path), str(ready)],
+            env=self.env,
         )
         try:
             deadline = time.monotonic() + 10
@@ -175,6 +215,7 @@ time.sleep(60)
             capture_output=True,
             text=True,
             timeout=30,
+            env=self.env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(time.monotonic() - started, 10)
@@ -182,10 +223,18 @@ time.sleep(60)
 
     def test_concurrent_builders_publish_one_usable_cache(self):
         first = subprocess.Popen(
-            self.helper_command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            self.helper_command(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
         )
         second = subprocess.Popen(
-            self.helper_command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            self.helper_command(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
         )
         for process in (first, second):
             _, stderr = process.communicate(timeout=60)
