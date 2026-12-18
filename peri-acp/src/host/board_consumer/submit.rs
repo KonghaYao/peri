@@ -115,8 +115,8 @@ impl BaseTool for BoardSubmitTool {
         "Submit the final result for this Board assignment. The host fills in the current \
          lease's taskId, epoch, claimId and runId, the Board validates lease, epoch and \
          idempotency before settling, and a successful submission ends this run. Results \
-         over 1000 UTF-16 units are accepted. Board stores the full text for the owning \
-         Coordinator and shows a bounded summary on the task."
+         of any length are accepted and stored in full without truncation on the task and \
+         thread; the owning Coordinator can page long results with BoardStatus view=result."
     }
 
     fn parameters(&self) -> Value {
@@ -131,7 +131,7 @@ impl BaseTool for BoardSubmitTool {
                 },
                 "result": {
                     "type": "string",
-                    "description": "Concrete evidence. Put the key finding first. Board summarizes results over 1000 UTF-16 units and retains the full text for the owning Coordinator."
+                    "description": "Concrete evidence. Put the key finding first. The full result and reason are stored without truncation; BoardStatus view=result pages long results for reading."
                 },
                 "followUps": {
                     "type": "array",
