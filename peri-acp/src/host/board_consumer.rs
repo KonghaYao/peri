@@ -94,7 +94,8 @@ impl BoardTaskConsumer {
             .await
             .map_err(|_| "Board consumer initialization timed out".to_owned())??;
         let stop = CancellationToken::new();
-        let connected = Arc::new(AtomicBool::new(true));
+        // Truthful local readiness: only set after BoardConsumerReady(true) succeeds.
+        let connected = Arc::new(AtomicBool::new(false));
         let driver = Driver {
             work: Execution {
                 client: client.clone(),
@@ -389,6 +390,12 @@ impl Backend for Driver {
             self.scan(page).await;
         }
         Ok(())
+    }
+
+    fn ready_before_baseline(&self) -> bool {
+        // Board server rejects BoardClaim until BoardConsumerReady(true) sets
+        // state.owns; the connect snapshot is still read before readiness.
+        true
     }
 
     async fn drive(&mut self, session: BoardSession) {

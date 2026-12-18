@@ -30,6 +30,8 @@ struct Wire {
     lose_result: AtomicBool,
     lose_ack: AtomicBool,
     fail_listen: AtomicBool,
+    ready: AtomicBool,
+    rejected_claim: AtomicBool,
     result_error: Mutex<Option<String>>,
 }
 
@@ -108,9 +110,22 @@ impl McpPoolPort for Wire {
         assert!(!args.to_string().contains("secret"));
         self.calls.lock().push((tool.to_owned(), args.clone()));
         let result = match tool {
-            "BoardConsumerReady" | "BoardClose" => json!({}),
+            "BoardConsumerReady" => {
+                let ready = args["ready"].as_bool().expect("ready flag");
+                self.ready.store(ready, Ordering::SeqCst);
+                json!({"ready":ready})
+            }
+            "BoardClose" => {
+                self.ready.store(false, Ordering::SeqCst);
+                json!({})
+            }
             "BoardPoll" => self.page.lock().clone(),
             "BoardClaim" => {
+                // Mirror the real Board server ownership gate (server.rs:99-100).
+                if !self.ready.load(Ordering::SeqCst) {
+                    self.rejected_claim.store(true, Ordering::SeqCst);
+                    return Err("board consumer is not ready; no work started".into());
+                }
                 let task_id = args["taskId"].as_str().expect("task id").to_owned();
                 let grant = if task_id == "7" {
                     self.grant.lock().clone()
@@ -299,6 +314,64 @@ async fn failed_subscribe_never_admits_work() {
     assert!(f.start().await.is_err());
     assert!(f.wire.arguments("BoardConsumerReady").is_empty());
     assert!(f.model.params.lock().is_empty());
+}
+
+#[tokio::test]
+async fn wire_fixture_rejects_claim_before_ready_and_accepts_after() {
+    let f = Fixture::new(json!("ignored"));
+    let args = json!({"taskId":"7","claimId":"gate"});
+    let meta = Some(json!({"peri/boardConsumer":"secret"}));
+    let error = f
+        .wire
+        .call_instance_tool("board", "BoardClaim", args.clone(), meta.clone())
+        .await
+        .expect_err("BoardClaim must be gated by server ownership");
+    assert!(error.contains("not ready"), "{error}");
+    assert!(f
+        .wire
+        .call_instance_tool(
+            "board",
+            "BoardConsumerReady",
+            json!({"ready":true}),
+            meta.clone(),
+        )
+        .await
+        .is_ok());
+    assert!(f
+        .wire
+        .call_instance_tool("board", "BoardClaim", args, meta)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn baseline_claim_succeeds_after_ready_gate() {
+    let f = Fixture::new(json!("done"));
+    let consumer = f.start().await.unwrap();
+    assert!(
+        !consumer.ready(),
+        "local readiness must wait for BoardConsumerReady(true)"
+    );
+    eventually(|| f.model.params.lock().len() == 1).await;
+    {
+        let calls = f.wire.calls.lock();
+        assert_eq!(calls[0].0, "subscribe");
+        assert_eq!(calls[1].0, "BoardPoll");
+        let ready = calls
+            .iter()
+            .position(|(name, args)| name == "BoardConsumerReady" && args["ready"] == true)
+            .expect("consumer ready must be published");
+        let claim = calls
+            .iter()
+            .position(|(name, _)| name == "BoardClaim")
+            .expect("baseline task must be claimed");
+        assert!(
+            ready < claim,
+            "baseline BoardClaim must run under server ready ownership: {calls:?}"
+        );
+    }
+    assert!(!f.wire.rejected_claim.load(Ordering::SeqCst));
+    consumer.stop().await;
 }
 
 #[tokio::test]
@@ -498,18 +571,19 @@ async fn one_claim_and_one_mq_entry_even_when_both_receipts_are_lost() {
     let calls = f.wire.calls.lock();
     assert_eq!(calls[0].0, "subscribe");
     assert_eq!(calls[1].0, "BoardPoll");
-    let claim = calls
-        .iter()
-        .position(|(name, _)| name == "BoardClaim")
-        .expect("baseline reconcile must claim the task");
     let ready = calls
         .iter()
         .position(|(name, args)| name == "BoardConsumerReady" && args["ready"] == true)
         .expect("consumer ready must be published");
+    let claim = calls
+        .iter()
+        .position(|(name, _)| name == "BoardClaim")
+        .expect("baseline reconcile must claim the task");
     assert!(
-        claim < ready,
-        "baseline reconcile must complete before ready"
+        ready < claim,
+        "BoardClaim requires ready ownership from BoardConsumerReady(true)"
     );
+    assert!(!f.wire.rejected_claim.load(Ordering::SeqCst));
     assert_eq!(calls.last().unwrap().0, "BoardClose");
 }
 
