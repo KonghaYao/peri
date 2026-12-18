@@ -27,7 +27,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     let message = json!({"taskId":id,"requestId":id,"text":id});
     let required = &["taskId", "requestId", "text"];
     vec![
-        tool("BoardPlan", "Publish an executable project plan. Reuse requestId only for the exact same request. Give every deliverable an independent kind=review task depending on its implementation. Use {key} for a key in this plan or a string for an existing task ID. 'for' names a registered employee. Unassigned tasks default to single-task contractors. A receipt means published, not verified.", json!({
+        tool("BoardPlan", "Publish an executable project plan. Reuse requestId only for the exact same request. Give every deliverable an independent kind=review task depending on its implementation. Use {key} for a key in this plan or a string for an existing task ID. 'for' names a registered employee. Unassigned tasks default to single-task contractors. Independent tasks published together run concurrently within capacity limits. A receipt means published, not verified.", json!({
             "channel":{"type":"string","default":"work"},
             "requestId":id,
             "tasks":{"type":"array","minItems":1,"items":{
@@ -36,7 +36,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "key":id,"text":{"type":"string","description":"Scope, authorized inputs and writes, required evidence and acceptance criteria."},
                     "for":id,
                     "labels":{"type":"object","additionalProperties":{"type":"string"},
-                        "description":"kind (default implementation; investigation, research, review and verification are read-only), employment (contractor or employee), language, resource. Explicit delegate=research lets a non-review employee request up to four read-only follow-ups for themselves or contractors."},
+                        "description":"kind (default implementation; investigation, research, review and verification use the read-only tool face), employment (contractor or employee), language, resource (nonempty values serialize tasks sharing that resource). Explicit delegate=research lets a non-review employee request up to four read-only follow-ups for themselves or contractors."},
                     "needs":{"type":"array","maxItems":20,"items":{"oneOf":[id,{"type":"object","properties":{"key":id},"required":["key"],"additionalProperties":false}]}}
                 }
             }}

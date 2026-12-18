@@ -250,7 +250,7 @@ async fn pause_and_cancel_fence_old_attempts() {
     b.ok("BoardControl", json!({"action":"resume","taskId":id}))
         .await;
     let lease = b.claim(&t[0]).await;
-    assert_eq!(b.poll().await["tasks"], json!([]));
+    assert_eq!(b.poll().await["tasks"][0]["id"], t[1]["id"]);
     assert!(b
         .request(
             "BoardControl",
@@ -327,12 +327,12 @@ async fn large_graph_roundtrip_counts_pages_and_cross_batch_ids() {
 }
 
 #[tokio::test]
-async fn just_sixteen_read_only_contractor_slots() {
+async fn sixteen_contractor_slots_cap_parallel_implementations() {
     let b = Board::new().await;
     let tasks = b
         .create(Value::Array(
             (0..17)
-                .map(|n| json!({"key":n.to_string(),"text":"survey","labels":{"kind":"research"}}))
+                .map(|n| json!({"key":n.to_string(),"text":"implement"}))
                 .collect(),
         ))
         .await;
@@ -493,7 +493,7 @@ async fn only_non_review_employee_receives_project_history() {
 }
 
 #[test]
-fn read_only_kind_policy_matches_scheduling_and_tool_contract() {
+fn read_only_kind_policy_is_independent_of_actor_conflicts() {
     for kind in ["investigation", "research", "review", "verification"] {
         assert!(crate::is_read_only_kind(kind), "{kind} must be read-only");
     }
@@ -503,87 +503,91 @@ fn read_only_kind_policy_matches_scheduling_and_tool_contract() {
             "{kind} must not be read-only"
         );
     }
+    assert!(crate::actors_conflict("alice", "alice"));
+    assert!(!crate::actors_conflict("alice", "bob"));
 }
 
 #[tokio::test]
-async fn investigation_tasks_are_parallel_readers() {
+async fn independent_implementation_and_read_only_tasks_claim_concurrently() {
     let b = Board::new().await;
     let rows = b
         .create(json!([
-            {"key":"a","text":"inspect a","labels":{"kind":"investigation"}},
-            {"key":"b","text":"inspect b","labels":{"kind":"investigation"}}
-        ]))
-        .await;
-    let _first = b.claim(&rows[0]).await;
-    let _second = b.claim(&rows[1]).await;
-    assert_eq!(b.poll().await["leases"].as_array().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn investigation_and_implementation_remain_mutually_exclusive() {
-    let b = Board::new().await;
-    let rows = b
-        .create(json!([
-            {"key":"investigate","text":"inspect","labels":{"kind":"investigation"}},
             {"key":"write-a","text":"write a"},
-            {"key":"write-b","text":"write b"}
+            {"key":"write-b","text":"write b"},
+            {"key":"inspect","text":"inspect","labels":{"kind":"investigation"}},
+            {"key":"review","text":"review","labels":{"kind":"review"}}
         ]))
         .await;
-    let writer = b.claim(&rows[1]).await;
-    assert!(b
-        .request(
-            "BoardClaim",
-            json!({"taskId":rows[0]["id"],"claimId":"reader"})
-        )
-        .await
-        .is_err());
-    assert_eq!(b.poll().await["tasks"], json!([]));
-    b.complete(&writer, "saved").await;
-    let _reader = b.claim(&rows[0]).await;
-    assert!(b
-        .request(
-            "BoardClaim",
-            json!({"taskId":rows[2]["id"],"claimId":"writer-b"})
-        )
-        .await
-        .is_err());
-    assert_eq!(b.poll().await["tasks"], json!([]));
+    let mut claims = Vec::new();
+    for (index, row) in rows.as_array().unwrap().iter().enumerate() {
+        let lease = b
+            .ok(
+                "BoardClaim",
+                json!({"taskId":row["id"],"claimId":format!("parallel-{index}")}),
+            )
+            .await;
+        assert_eq!(lease["epoch"], 1);
+        claims.push(lease);
+    }
+    let actors: std::collections::HashSet<_> = claims
+        .iter()
+        .map(|lease| lease["actor"].as_str().unwrap())
+        .collect();
+    assert_eq!(actors.len(), 4);
+    let poll = b.poll().await;
+    assert_eq!(poll["leases"].as_array().unwrap().len(), 4);
+    assert_eq!(poll["tasks"], json!([]));
 }
 
 #[tokio::test]
-async fn resource_and_writer_contention_and_failed_retry() {
+async fn explicit_resource_mutex_and_failed_retry_stay_fenced() {
     let b = Board::new().await;
     let rows = b
         .create(json!([
-            {"key":"a","text":"measure","labels":{"kind":"research","resource":"gpu"}},
-            {"key":"b","text":"measure again","labels":{"kind":"research","resource":"gpu"}},
-            {"key":"c","text":"edit"}
+            {"key":"a","text":"measure","labels":{"resource":"gpu"}},
+            {"key":"b","text":"measure again","labels":{"resource":"gpu"}},
+            {"key":"c","text":"edit elsewhere"}
         ]))
         .await;
-    let first = b.claim(&rows[0]).await;
-    assert_eq!(b.poll().await["tasks"], json!([]));
-    for i in [1, 2] {
-        assert!(b
-            .request(
-                "BoardClaim",
-                json!({"taskId":rows[i]["id"],"claimId":i.to_string()})
-            )
-            .await
-            .is_err());
-    }
-    let mut failed = outcome(&first, "retryable");
+    let first = b
+        .ok(
+            "BoardClaim",
+            json!({"taskId":rows[0]["id"],"claimId":"gpu"}),
+        )
+        .await;
+    let second = b
+        .ok(
+            "BoardClaim",
+            json!({"taskId":rows[2]["id"],"claimId":"other"}),
+        )
+        .await;
+    assert_ne!(first["actor"], second["actor"]);
+    assert!(b
+        .request(
+            "BoardClaim",
+            json!({"taskId":rows[1]["id"],"claimId":"same-resource"})
+        )
+        .await
+        .is_err());
+    let poll = b.poll().await;
+    assert_eq!(poll["leases"].as_array().unwrap().len(), 2);
+    assert_eq!(poll["tasks"], json!([]));
+    let first_ticket = json!({"taskId":rows[0]["id"],"claimId":"gpu","epoch":first["epoch"]});
+    let mut failed = outcome(&first_ticket, "retryable");
     failed["status"] = json!("failed");
     assert_eq!(b.ok("BoardResult", failed).await["state"], "failed");
-    assert_eq!(b.poll().await["tasks"].as_array().unwrap().len(), 2);
+    let poll = b.poll().await;
+    assert_eq!(poll["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(poll["tasks"][0]["id"], rows[1]["id"]);
     b.ok(
         "BoardControl",
-        json!({"action":"reopen","taskId":first["taskId"]}),
+        json!({"action":"reopen","taskId":rows[0]["id"]}),
     )
     .await;
-    let retry = json!({"taskId":first["taskId"],"claimId":"attempt2"});
+    let retry = json!({"taskId":rows[0]["id"],"claimId":"attempt2"});
     assert_eq!(b.ok("BoardClaim", retry).await["epoch"], 2);
     assert!(b
-        .request("BoardResult", outcome(&first, "stale"))
+        .request("BoardResult", outcome(&first_ticket, "stale"))
         .await
         .is_err());
 }
@@ -906,7 +910,7 @@ async fn graph_cycle_across_batch_boundary_has_no_partial_side_effect() {
 }
 
 #[tokio::test]
-async fn project_capacity_is_shared_but_write_permissions_are_session_scoped() {
+async fn project_capacity_is_shared_while_sessions_keep_own_task_permissions() {
     let b = Board::new().await;
     let tasks = b.create(json!([{"key":"a","text":"edit"}])).await;
     let reader = scope(
@@ -923,11 +927,16 @@ async fn project_capacity_is_shared_but_write_permissions_are_session_scoped() {
         json!({"taskId":another["tasks"][0]["id"],"claimId":"second-claim"}),
     );
     let writer = b.claim(&tasks[0]).await;
-    assert!(b
-        .app
+    b.app
         .call("BoardClaim", &claim, "coordinator")
         .await
-        .is_err());
+        .unwrap();
+    let second_poll = b
+        .app
+        .call("BoardPoll", &scope("second", json!({})), "coordinator")
+        .await
+        .unwrap();
+    assert_eq!(second_poll["leases"].as_array().unwrap().len(), 1);
     let cancel = scope(
         "second",
         json!({"action":"cancelPlan","taskId":tasks[0]["id"],"reason":"foreign task"}),
@@ -938,11 +947,6 @@ async fn project_capacity_is_shared_but_write_permissions_are_session_scoped() {
         .await
         .is_err());
     b.complete(&writer, "saved").await;
-    b.app
-        .call("BoardClaim", &claim, "coordinator")
-        .await
-        .unwrap();
-    assert_eq!(b.poll().await["leases"], json!([]));
 }
 
 #[tokio::test]

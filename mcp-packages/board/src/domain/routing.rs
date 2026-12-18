@@ -11,13 +11,20 @@ pub(super) fn review(kind: &str) -> bool {
     matches!(kind, "review" | "verification")
 }
 
-/// Board kinds that read the workspace without writing it. Unknown kinds are
-/// treated as writers so a new label never silently becomes parallel.
+/// Board kinds that receive the read-only tool surface. Scheduling never uses
+/// this classification; unknown kinds keep the full tool set.
 pub fn is_read_only_kind(kind: &str) -> bool {
     matches!(
         kind,
         "investigation" | "research" | "review" | "verification"
     )
+}
+
+/// Actor-level execution conflict shared with the host consumer. Task kind
+/// never serializes work; only an already-busy actor conflicts. Explicit
+/// resources and capacity limits are checked by the claim path.
+pub fn actors_conflict(active: &str, candidate: &str) -> bool {
+    active == candidate
 }
 
 fn readonly(root: &Message) -> bool {
@@ -38,8 +45,6 @@ pub(super) fn employment(root: &Message) -> &'static str {
 pub(super) struct Capacity<'a> {
     employees: HashSet<&'a str>,
     contractors: usize,
-    writers: usize,
-    readers: usize,
     resources: HashSet<&'a str>,
     completed_by: HashMap<&'a str, &'a str>,
     uncertain: HashSet<&'a str>,
@@ -73,11 +78,6 @@ impl<'a> Capacity<'a> {
                             slots.contractors += 1;
                         }
                         slots.resources.insert(label(root, "resource"));
-                        if readonly(root) {
-                            slots.readers += 1;
-                        } else {
-                            slots.writers += 1;
-                        }
                     }
                 }
                 TaskState::Canceled => {
@@ -114,13 +114,10 @@ impl<'a> Capacity<'a> {
         if self.uncertain.contains(root.id.as_str()) {
             return Err(invalid("expired attempt needs side-effect reconciliation; block then explicitly unblock to retry"));
         }
-        let answering = op.args["_answering"]
+        let answering: Vec<&str> = op.args["_answering"]
             .as_array()
-            .map(Vec::as_slice)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        if !readonly(root) && !answering.is_empty() {
-            return Ok(None);
-        }
         let candidate = if employment(root) == "employee" {
             let requested = task.assignee.as_deref().map(profile_of);
             let mut eligible = op
@@ -140,9 +137,10 @@ impl<'a> Capacity<'a> {
                     "no eligible independent employee; reassign or add a member",
                 ));
             }
-            let Some(actor) =
-                eligible.find(|p| !self.employees.contains(p) && !answering.iter().any(|v| v == p))
-            else {
+            let Some(actor) = eligible.find(|p| {
+                !self.employees.iter().any(|busy| actors_conflict(busy, p))
+                    && !answering.iter().any(|busy| actors_conflict(busy, p))
+            }) else {
                 return Ok(None);
             };
             actor.to_owned()
@@ -152,9 +150,6 @@ impl<'a> Capacity<'a> {
             }
             format!("contractor/{}/{}", root.id, task.epoch + 1)
         };
-        if self.writers > 0 || (self.readers > 0 && !readonly(root)) {
-            return Ok(None);
-        }
         let resource = label(root, "resource");
         if !resource.is_empty() && self.resources.contains(resource) {
             return Ok(None);
@@ -266,7 +261,7 @@ impl Operation<'_> {
         tasks.sort_by_key(|(unassigned, _)| *unassigned);
         let tasks = tasks.into_iter().map(|(_, t)| t).collect::<Vec<_>>();
         Ok(
-            json!({"tasks":tasks,"leases":leases,"active":ready||!leases.is_empty(),"deliveries":deliveries, "_writer":capacity.writers > 0,"_busy":capacity.employees}),
+            json!({"tasks":tasks,"leases":leases,"active":ready||!leases.is_empty(),"deliveries":deliveries, "_busy":capacity.employees}),
         )
     }
 }

@@ -45,7 +45,7 @@ pub(crate) struct State {
     // session so reconnecting one plan cannot steal another plan's executor.
     owners: HashMap<String, Weak<Binding>>,
     // Historical questions have no task lease. Keep them in the same
-    // workspace reader/writer and employee budgets as normal assignments.
+    // employee budget as normal assignments without serializing by task kind.
     answers: HashMap<String, (String, Weak<Binding>)>,
 }
 

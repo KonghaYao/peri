@@ -6,6 +6,6 @@ mod input;
 mod schema;
 mod server;
 
-pub use domain::is_read_only_kind;
+pub use domain::{actors_conflict, is_read_only_kind};
 pub use input::BoardInstanceInput;
 pub use server::{BoardMcpServer, CHANGES_URI};

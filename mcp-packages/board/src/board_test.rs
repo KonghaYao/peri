@@ -288,7 +288,7 @@ async fn interactive_views_decode_and_member_removal_respects_open_assignments()
 }
 
 #[tokio::test]
-async fn historical_answers_share_the_project_employee_and_reader_budget() {
+async fn historical_answers_occupy_only_their_employee_without_kind_serialization() {
     let tmp = TempDir::new().unwrap();
     let a = server(&tmp, "first");
     let b = server(&tmp, "second");
@@ -304,53 +304,118 @@ async fn historical_answers_share_the_project_employee_and_reader_budget() {
     let plan = call(
         &a,
         "BoardPlan",
-        json!({"requestId":"doc","tasks":[{"key":"file","text":"Write README.md"}]}),
+        json!({"requestId":"doc","tasks":[
+            {"key":"file","text":"Write README.md"},
+            {"key":"answer","text":"Review README.md","for":"alice","labels":{"kind":"review"}}
+        ]}),
     )
     .await;
     let id = &plan["tasks"][0]["id"];
+    let alice_task = &plan["tasks"][1]["id"];
     let grant = call(&a, "BoardClaim", json!({"taskId":id,"claimId":"start"})).await;
     let question = json!({"taskId":id,"requestId":"order","text":"@alice what is the order?"});
-    call(&b, "BoardMessage", question.clone()).await;
-    assert_eq!(
-        call(&b, "BoardPoll", json!({})).await["deliveries"],
-        json!([])
-    );
+    call(&b, "BoardMessage", question).await;
+    // A claimed implementation no longer hides historical answers.
+    let message = call(&b, "BoardPoll", json!({})).await["deliveries"][0]["id"].clone();
+    assert!(message.is_string());
+    // The answer reserves alice and blocks her task, not unrelated work.
+    assert!(a
+        .invoke(
+            "BoardClaim",
+            json!({"taskId":alice_task,"claimId":"alice-answering"}),
+            Caller::Consumer
+        )
+        .await
+        .is_err());
     call(
         &a,
         "BoardRelease",
         json!({"claimId":"start","epoch":grant["epoch"],"taskId":id}),
     )
     .await;
-    let message = call(&b, "BoardPoll", json!({})).await["deliveries"][0]["id"].clone();
-    assert!(message.is_string());
-    call(&a, "BoardMessage", question).await;
     let page = call(&a, "BoardPoll", json!({})).await;
     assert_eq!(page["deliveries"], json!([]));
-    assert_eq!(page["tasks"], json!([]));
-    assert!(a
-        .invoke(
-            "BoardClaim",
-            json!({"taskId":id,"claimId":"stale"}),
-            Caller::Consumer
-        )
-        .await
-        .is_err());
+    let ready: Vec<_> = page["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["id"].clone())
+        .collect();
+    assert!(ready.contains(id));
+    assert!(!ready.contains(alice_task));
     call(
         &b,
         "BoardDeliveryAck",
         json!({"id":message,"reply":"First draft, then review."}),
     )
     .await;
-    let next = call(&a, "BoardPoll", json!({})).await;
-    assert_eq!(next["deliveries"][0]["actor"], "alice");
-    call(
-        &a,
-        "BoardDeliveryAck",
-        json!({"id":next["deliveries"][0]["id"],"reply":"Draft first."}),
+    let released = call(&a, "BoardPoll", json!({})).await;
+    let ready: Vec<_> = released["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["id"].clone())
+        .collect();
+    assert!(ready.contains(id));
+    assert!(ready.contains(alice_task));
+}
+
+#[tokio::test]
+async fn same_employee_runs_one_task_while_other_actors_run_concurrently() {
+    let tmp = TempDir::new().unwrap();
+    let s = server(&tmp, "s");
+    call(&s, "BoardConsumerReady", json!({"ready":true})).await;
+    for profile in ["alice", "bob"] {
+        call(
+            &s,
+            "BoardMembers",
+            json!({"action":"add","profile":profile}),
+        )
+        .await;
+    }
+    let plan = call(
+        &s,
+        "BoardPlan",
+        json!({"requestId":"staff","tasks":[
+            {"key":"a1","text":"edit a","for":"alice"},
+            {"key":"a2","text":"edit a again","for":"alice"},
+            {"key":"b1","text":"edit b","for":"bob"},
+            {"key":"c","text":"inspect","labels":{"kind":"investigation"}}
+        ]}),
     )
     .await;
-    assert_eq!(
-        call(&a, "BoardPoll", json!({})).await["tasks"][0]["id"],
-        *id
-    );
+    let ids: Vec<_> = plan["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["id"].as_str().unwrap().to_owned())
+        .collect();
+    let first = call(&s, "BoardClaim", json!({"taskId":ids[0],"claimId":"a1"})).await;
+    assert_eq!(first["actor"], "alice");
+    let bob = call(&s, "BoardClaim", json!({"taskId":ids[2],"claimId":"b1"})).await;
+    assert_eq!(bob["actor"], "bob");
+    let inspection = call(&s, "BoardClaim", json!({"taskId":ids[3],"claimId":"c"})).await;
+    assert!(inspection["actor"]
+        .as_str()
+        .unwrap()
+        .starts_with("contractor/"));
+    assert!(s
+        .invoke(
+            "BoardClaim",
+            json!({"taskId":ids[1],"claimId":"a2"}),
+            Caller::Consumer
+        )
+        .await
+        .is_err());
+    call(
+        &s,
+        "BoardResult",
+        json!({
+            "taskId":first["taskId"],"claimId":"a1","epoch":first["epoch"],
+            "runId":"r","status":"completed","result":"done"
+        }),
+    )
+    .await;
+    let second = call(&s, "BoardClaim", json!({"taskId":ids[1],"claimId":"a2"})).await;
+    assert_eq!(second["actor"], "alice");
 }

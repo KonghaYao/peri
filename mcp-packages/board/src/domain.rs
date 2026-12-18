@@ -9,7 +9,7 @@ mod routing;
 
 pub(crate) use journal::save_private;
 use journal::{Journal, ProjectFiles};
-pub use routing::is_read_only_kind;
+pub use routing::{actors_conflict, is_read_only_kind};
 use rs_board::{Client, LocalBoard, Message, Task, Worker};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

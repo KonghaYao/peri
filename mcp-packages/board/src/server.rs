@@ -1,4 +1,5 @@
 use crate::{
+    domain::actors_conflict,
     factory::{COORDINATOR, HUMAN},
     input::{invalid, BoardInstanceInput, Result as BoardResult},
     schema,
@@ -131,10 +132,8 @@ impl BoardMcpServer {
             "BoardPoll" => {
                 let mut result = domain.call(name, &args, COORDINATOR).await?;
                 state.factory.poll(domain, session, &mut result).await?;
-                let writer = result["_writer"] == true;
                 let busy = result["_busy"].take();
                 if let Some(fields) = result.as_object_mut() {
-                    fields.remove("_writer");
                     fields.remove("_busy");
                 }
                 if let Some(items) = result["deliveries"].as_array_mut() {
@@ -143,13 +142,13 @@ impl BoardMcpServer {
                         else {
                             return true;
                         };
-                        !writer
-                            && !busy
-                                .as_array()
-                                .is_some_and(|list| list.iter().any(|v| v == actor))
-                            && item["id"]
-                                .as_str()
-                                .is_some_and(|id| state.reserve_answer(actor, id, binding))
+                        !busy.as_array().is_some_and(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .any(|busy| actors_conflict(busy, actor))
+                        }) && item["id"]
+                            .as_str()
+                            .is_some_and(|id| state.reserve_answer(actor, id, binding))
                     });
                 }
                 return Ok(result);
