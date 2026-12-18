@@ -86,7 +86,7 @@ pub(crate) async fn handle_request_for_connection(
     ) {
         let id = session_id.ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?;
         if let Some(state) = sessions.get(id) {
-            if state.closing {
+            if state.closing && !session_io::has_command_receipt(cfg, method, id, params) {
                 return Err(session_io::closing_error(method));
             }
         } else if method != "session/rename" {

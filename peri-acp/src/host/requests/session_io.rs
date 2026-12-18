@@ -43,16 +43,42 @@ pub(in crate::host) fn closing_error(method: &str) -> AcpError {
     }
 }
 
+/// 关闭闸门是否应让这次请求继续：既有命令回执优先于关闭拒绝，
+/// 否则一次可能已受理请求的重试会被误判为确定未受理。
+///
+/// 回执只随 generation 生命周期回收，保留期间按 `commandId` 解析；
+/// 请求内容与回执指纹不符时仍由邮箱在回放路径拒绝。
+pub(in crate::host) fn has_command_receipt(
+    cfg: &AcpServerConfig,
+    method: &str,
+    session_id: &str,
+    params: &Value,
+) -> bool {
+    is_input_mutation(method)
+        && params
+            .get("commandId")
+            .and_then(Value::as_str)
+            .is_some_and(|command_id| {
+                cfg.session_manager
+                    .user_input_mailbox_for(session_id)
+                    .is_some_and(|mailbox| mailbox.has_command_receipt(command_id))
+            })
+}
+
 pub(in crate::host) fn prepare(
     method: &str,
     params: &Value,
+    cfg: &AcpServerConfig,
     sessions: &HashMap<String, SessionState>,
 ) -> Result<Option<Arc<super::super::workspace::SessionEnvironment>>, AcpError> {
     let session_id = params.get("sessionId").and_then(Value::as_str);
     let state = session_id.and_then(|session_id| sessions.get(session_id));
     if handles(method) {
         let state = state.ok_or_else(|| AcpError::new(-32602, "session not found"))?;
-        if method != "session/input/snapshot" && state.closing {
+        if method != "session/input/snapshot"
+            && state.closing
+            && !session_id.is_some_and(|id| has_command_receipt(cfg, method, id, params))
+        {
             return Err(closing_error(method));
         }
         if method == "_peri/cron_activity" && state.environment.is_none() {

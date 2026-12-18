@@ -61,7 +61,7 @@ impl ServerLoop<'_> {
                 let request = async {
                     let prepared = {
                         let sessions = sessions.lock().await;
-                        requests::session_io::prepare(&method, &params, &sessions)?
+                        requests::session_io::prepare(&method, &params, &cfg, &sessions)?
                     };
                     let local = prepared.as_ref().map(|environment| &environment.cfg).unwrap_or(&cfg);
                     requests::session_io::handle(&method, &params, local, &transport).await

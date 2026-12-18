@@ -214,6 +214,15 @@ impl UserInputMailbox {
         &self.generation
     }
 
+    /// 该命令是否已有可回放的受理回执。
+    ///
+    /// 关闭闸门据此让已受理请求的重试继续命中既有回执，
+    /// 避免把可能已入队的输入改判为确定拒绝。
+    #[must_use]
+    pub fn has_command_receipt(&self, command_id: &str) -> bool {
+        self.state.lock().commands.contains_key(command_id)
+    }
+
     pub(crate) fn has_handed_off_inputs(&self) -> bool {
         self.state
             .lock()

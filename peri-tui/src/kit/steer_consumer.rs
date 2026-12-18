@@ -221,10 +221,19 @@ fn reject_command(command: &mut SteerCommand, error: &AcpError) -> bool {
     // `-32017` 是服务端对不可执行会话的确定性拒绝，重试同一 prompt 不会成功。
     // `-32010` 只在携带稳定关闭标记时表示输入变更被确定拒绝；重载、过载等
     // 其它同码错误仍可能已经受理，继续按未知结果保留并重试。
+    //
+    // 以上协议码只对首次尝试成立：重试可能对应一条此前已发出、甚至已被受理的
+    // 请求，超时后才命中的关闭闸门或会话缺失只能说明本次未受理，原请求结果
+    // 仍未知；重试一律保持未知，等待回执解析或对账。
+    let retrying = STEERS
+        .state()
+        .read()
+        .command_was_attempted(&command.session_id, &command.command_id);
     let rejected = not_admitted
-        || matches!(error.code, -32602..=-32600)
-        || error.code == super::RECOVERY_EXECUTION_BLOCKED_CODE
-        || is_session_input_closing(error);
+        || (!retrying
+            && (matches!(error.code, -32602..=-32600)
+                || error.code == super::RECOVERY_EXECUTION_BLOCKED_CODE
+                || is_session_input_closing(error)));
     STEERS.state().write().reject(command, rejected);
     rejected
 }

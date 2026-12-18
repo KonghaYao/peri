@@ -424,3 +424,107 @@ fn test_unmarked_conflict_error_keeps_unknown_semantics() {
         );
     }
 }
+
+/// 已发出过请求的重试命中关闭闸门或会话缺失：只能证明本次未受理，原请求
+/// 可能已入队，必须保持未知结果而不是按首次尝试的标记规则恢复草稿。
+#[test]
+#[serial_test::serial]
+fn test_closing_and_session_missing_on_retry_keep_unknown() {
+    let _restore = RestoreProjection {
+        steers: STEERS.state().read().clone(),
+        session: atoms::ACTIVE_SESSION_ID.state().read().clone(),
+        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+    };
+    atoms::ACTIVE_SESSION_ID.set("s".into());
+    atoms::BRIDGE_RESET_COUNTER.set(7);
+    let mut state = SteerState::default();
+    state.reset_session("s", 7);
+    let mut command = first_input_command(7, "retry-command", "retry-input", "可能已受理的原稿");
+    command.session_id = "s".into();
+    command.generation = Some("g".into());
+    state.begin(command.clone());
+    STEERS.set(state);
+
+    assert!(
+        !super::super::reject_command(&mut command, &AcpError::new(-32603, "receipt unavailable")),
+        "首次回执丢失必须保持未知结果"
+    );
+    assert!(
+        STEERS
+            .state()
+            .read()
+            .command_was_attempted("s", "retry-command"),
+        "未知结果必须记录该命令曾发出请求"
+    );
+    for error in [
+        AcpError::new(-32010, "Session is closing")
+            .with_data(json!({"reason": SESSION_INPUT_CLOSING_REASON})),
+        AcpError::new(-32602, "session not found"),
+    ] {
+        assert!(
+            !super::super::reject_command(&mut command, &error),
+            "重试命中会话拒绝时必须保持未知：{error:?}"
+        );
+        assert!(
+            STEERS
+                .state()
+                .read()
+                .pending_command("s", "retry-command")
+                .is_some(),
+            "未知结果必须保留待处理命令：{error:?}"
+        );
+        assert!(
+            STEERS.state().read().pending_recovery_ids("s").is_empty(),
+            "未知结果不得恢复成重复草稿：{error:?}"
+        );
+    }
+}
+
+/// 首次请求即返回会话缺失：请求从未被受理，仍按确定拒绝恢复原稿。
+#[test]
+#[serial_test::serial]
+fn test_session_missing_on_first_attempt_is_definitive_rejection() {
+    let _restore = RestoreProjection {
+        steers: STEERS.state().read().clone(),
+        session: atoms::ACTIVE_SESSION_ID.state().read().clone(),
+        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+    };
+    atoms::ACTIVE_SESSION_ID.set("s".into());
+    atoms::BRIDGE_RESET_COUNTER.set(7);
+    let mut state = SteerState::default();
+    state.reset_session("s", 7);
+    let draft = "会话缺失的原稿";
+    let mut command = first_input_command(7, "missing-command", "missing-input", draft);
+    command.session_id = "s".into();
+    command.generation = Some("g".into());
+    state.begin(command.clone());
+    STEERS.set(state);
+
+    let error = AcpError::new(-32602, "session not found");
+    assert!(
+        super::super::reject_command(&mut command, &error),
+        "首次尝试的会话缺失必须判为确定拒绝"
+    );
+    assert!(
+        STEERS
+            .state()
+            .read()
+            .pending_command("s", "missing-command")
+            .is_none(),
+        "确定拒绝不得留下待重试命令"
+    );
+    assert_eq!(
+        STEERS.state().read().pending_recovery_ids("s"),
+        vec!["missing-input".to_string()],
+        "确定拒绝只恢复一份原稿"
+    );
+    assert_eq!(
+        STEERS
+            .state()
+            .write()
+            .recover("s", 7, true)
+            .expect("确定拒绝必须恢复原稿")
+            .original_draft,
+        draft
+    );
+}

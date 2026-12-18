@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use fluent_bundle::FluentValue;
 use peri_acp_types::messages::{ContentBlock, ImageSource, MessageContent};
 use peri_acp_types::session::{
     UserInput, UserInputQueueReceipt, UserInputQueueSnapshot, UserInputState,
@@ -10,30 +9,13 @@ use ratatui_kit::prelude::Atom;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::atoms::{self, PendingAttachment};
+pub(crate) use super::steer_command::{SteerCommand, SteerCommandKind};
 use super::steer_queue::{SteerItemState, SteerQueueAction, SteerQueueItem};
+pub(crate) use super::steer_report::FatalSubmissionReport;
 use super::tui_render_unit::UserAttachment;
 
 pub(crate) static STEERS: Atom<SteerState> = Atom::new(SteerState::default);
 pub(crate) static STEER_TX: OnceLock<UnboundedSender<SteerCommand>> = OnceLock::new();
-
-#[derive(Clone, Debug)]
-pub(crate) enum SteerCommandKind {
-    Refresh,
-    Enqueue(UserInput),
-    Dispatch(Vec<String>),
-    TakeBack { id: String, restore_draft: bool },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct SteerCommand {
-    pub(crate) session_id: String,
-    pub(crate) epoch: u64,
-    pub(crate) command_id: String,
-    pub(crate) generation: Option<String>,
-    /// 入队受理后自动跟进的发送选择；失败只保留待发送项，不回退为重新入队。
-    pub(crate) auto_dispatch: bool,
-    pub(crate) kind: SteerCommandKind,
-}
 
 #[derive(Clone, Debug, Default)]
 struct SessionSteers {
@@ -47,6 +29,8 @@ struct SessionSteers {
     auto_dispatched: HashSet<String>,
     // 仅影响待发送区展示；正式聊天气泡仍由 Delivered 确认。
     direct_submissions: HashSet<String>,
+    // 已发出过至少一次请求的命令：重试据此区分首次拒绝与可能已受理的未知结果。
+    attempted_commands: HashSet<String>,
     // 致命执行失败后结果未知的完整请求：保留原稿、附件与命令身份，等待服务端
     // 终态或实例快照对账；不能换 id 重发，也不能把缺失当作已交付。
     unsettled: Vec<UnsettledInput>,
@@ -69,47 +53,6 @@ struct UnsettledInput {
     command_id: String,
     stage: UnsettledStage,
     epoch: u64,
-}
-
-/// 致命执行失败的结算报告：用户可见的失败反馈按两类语义分别统计。
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FatalSubmissionReport {
-    /// 确定未发出的输入，已放回原稿恢复队列。
-    pub(crate) not_sent: Vec<UserInput>,
-    /// 结果未知的输入，完整请求仍保留在 `unsettled`。
-    pub(crate) uncertain: Vec<UserInput>,
-}
-
-impl FatalSubmissionReport {
-    /// 测试断言用：报告是否未结算任何输入。
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.not_sent.is_empty() && self.uncertain.is_empty()
-    }
-
-    /// 失败反馈文案：失败不能通过清空输入来“结束”，必须说明输入去向。
-    pub(crate) fn notice(&self) -> Option<String> {
-        let count_value = |count: usize| FluentValue::from(count as u64);
-        match (self.not_sent.len(), self.uncertain.len()) {
-            (0, 0) => None,
-            (count, 0) => Some(crate::i18n::tr_args(
-                "steer-fatal-not-sent",
-                &[("count".into(), count_value(count))],
-            )),
-            (0, count) => Some(crate::i18n::tr_args(
-                "steer-fatal-uncertain",
-                &[("count".into(), count_value(count))],
-            )),
-            (not_sent, uncertain) => Some(crate::i18n::tr_args(
-                "steer-fatal-mixed",
-                &[
-                    ("not_sent".into(), count_value(not_sent)),
-                    ("uncertain".into(), count_value(uncertain)),
-                ],
-            )),
-        }
-    }
 }
 
 /// 服务端在同一线性化点生成 revision 与内容；同 revision 只接受同一投影重复到达。
@@ -197,6 +140,7 @@ impl SessionSteers {
         });
         for command_id in settled_commands {
             self.queued_at.remove(&command_id);
+            self.attempted_commands.remove(&command_id);
         }
         // Delivered 的气泡只由事件泵按有序交付日志推送；终态快照只清除提交反馈。
         // 这里合成气泡会绕过 assistant 输出所在 FIFO，无法证明插入位置。
@@ -310,6 +254,7 @@ impl SteerState {
             .queued_at
             .entry(command.command_id.clone())
             .or_insert_with(peri_time::monotonic_now);
+        session.attempted_commands.remove(&command.command_id);
         session.pending.push(command);
     }
 
@@ -428,6 +373,7 @@ impl SteerState {
         self.accept_snapshot(receipt.snapshot, command.epoch, true);
         let session = self.sessions.entry(command.session_id.clone()).or_default();
         session.queued_at.remove(&command.command_id);
+        session.attempted_commands.remove(&command.command_id);
         session
             .pending
             .retain(|pending| pending.command_id != command.command_id);
@@ -455,6 +401,7 @@ impl SteerState {
 
     pub(crate) fn rebind_initial(&mut self, command: &SteerCommand, session_id: &str, epoch: u64) {
         let mut direct = false;
+        let mut attempted = false;
         if let Some(previous) = self.sessions.get_mut(&command.session_id) {
             previous.queued_at.remove(&command.command_id);
             if let SteerCommandKind::Enqueue(input) = &command.kind {
@@ -463,23 +410,33 @@ impl SteerState {
             previous
                 .pending
                 .retain(|pending| pending.command_id != command.command_id);
+            attempted = previous.attempted_commands.remove(&command.command_id);
         }
         let mut bound = command.clone();
         bound.session_id = session_id.to_owned();
         bound.epoch = epoch;
         self.begin(bound);
+        let session = self
+            .sessions
+            .get_mut(session_id)
+            .expect("bound session exists");
+        if attempted {
+            session
+                .attempted_commands
+                .insert(command.command_id.clone());
+        }
         if direct && let SteerCommandKind::Enqueue(input) = &command.kind {
-            self.sessions
-                .get_mut(session_id)
-                .expect("bound session exists")
-                .direct_submissions
-                .insert(input.input_id.clone());
+            session.direct_submissions.insert(input.input_id.clone());
         }
     }
 
     pub(crate) fn reject(&mut self, command: &SteerCommand, definitely_rejected: bool) {
         let session = self.sessions.entry(command.session_id.clone()).or_default();
         session.queued_at.remove(&command.command_id);
+        let was_pending = session
+            .pending
+            .iter()
+            .any(|pending| pending.command_id == command.command_id);
         let mut settled_unknown = false;
         if let SteerCommandKind::Enqueue(input) = &command.kind {
             // 超时/未知结果必须重新可见；明确拒绝则交给原稿恢复。
@@ -520,7 +477,22 @@ impl SteerState {
                 });
             }
         }
+        if definitely_rejected {
+            session.attempted_commands.remove(&command.command_id);
+        } else if was_pending {
+            // 保留重试的命令曾发出过请求；后续关闭/会话缺失拒绝不再当作首次确定拒绝。
+            session
+                .attempted_commands
+                .insert(command.command_id.clone());
+        }
         // 结果不明确时仍保留原请求和输入身份；不改走旧 prompt 或重新生成 ID。
+    }
+
+    /// 该命令是否已发出过至少一次请求；重试据此与首次尝试区分。
+    pub(crate) fn command_was_attempted(&self, session_id: &str, command_id: &str) -> bool {
+        self.sessions
+            .get(session_id)
+            .is_some_and(|session| session.attempted_commands.contains(command_id))
     }
 
     /// 致命执行失败（含交付日志溢出）必须结束本地提交反馈，避免用户停留在
@@ -564,6 +536,7 @@ impl SteerState {
         });
         for command in settled {
             session.queued_at.remove(&command.command_id);
+            session.attempted_commands.remove(&command.command_id);
             let SteerCommandKind::Enqueue(input) = command.kind else {
                 continue;
             };
