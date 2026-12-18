@@ -1,9 +1,9 @@
 //! Implementation of the APIs re-exported by the parent module.
 
 use super::{
-    board, config_options, cron, json, mcp_control, mcp_oauth, plugin, rewind, session_lifecycle,
-    storage_v2, user_input, workflow, AcpError, AcpServerConfig, Arc, BgRegistryEvent,
-    ConnectionFacts, HashMap, Ordering, SessionState, TransportEventSink, Value,
+    board, config_options, cron, json, mcp_control, mcp_oauth, plugin, rewind, session_io,
+    session_lifecycle, storage_v2, user_input, workflow, AcpError, AcpServerConfig, Arc,
+    BgRegistryEvent, ConnectionFacts, HashMap, Ordering, SessionState, TransportEventSink, Value,
 };
 
 /// 无连接上下文的请求入口：进程内直接调用与单测。
@@ -87,7 +87,7 @@ pub(crate) async fn handle_request_for_connection(
         let id = session_id.ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?;
         if let Some(state) = sessions.get(id) {
             if state.closing {
-                return Err(AcpError::new(-32010, "Session is closing"));
+                return Err(session_io::closing_error(method));
             }
         } else if method != "session/rename" {
             return Err(AcpError::new(-32602, "session not found"));

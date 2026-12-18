@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use peri_acp::transport::types::AcpError;
 use peri_acp_types::session::{
-    DispatchUserInputsRequest, EnqueueUserInputRequest, TakeBackUserInputRequest,
+    DispatchUserInputsRequest, EnqueueUserInputRequest, SESSION_INPUT_CLOSING_REASON,
+    TakeBackUserInputRequest,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +14,8 @@ use super::steer_state::{STEERS, SteerCommand, SteerCommandKind};
 use crate::acp_client::AcpTuiClient;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+/// 会话冲突码；只有同时携带 [`SESSION_INPUT_CLOSING_REASON`] 才是关闭导致的确定拒绝。
+const SESSION_CLOSING_CODE: i64 = -32010;
 /// 准备阶段期限：会话创建包含工作区发现与服务端准入，比回执预算宽松。
 ///
 /// 两个阶段不共用期限：准备慢于回执预算时输入尚未发出，
@@ -216,11 +219,28 @@ fn reject_command(command: &mut SteerCommand, error: &AcpError) -> bool {
     }
     // 入队请求尚未发送时，会话准备失败是确定未受理；不能把原稿卡在未知回执中。
     // `-32017` 是服务端对不可执行会话的确定性拒绝，重试同一 prompt 不会成功。
+    // `-32010` 只在携带稳定关闭标记时表示输入变更被确定拒绝；重载、过载等
+    // 其它同码错误仍可能已经受理，继续按未知结果保留并重试。
     let rejected = not_admitted
         || matches!(error.code, -32602..=-32600)
-        || error.code == super::RECOVERY_EXECUTION_BLOCKED_CODE;
+        || error.code == super::RECOVERY_EXECUTION_BLOCKED_CODE
+        || is_session_input_closing(error);
     STEERS.state().write().reject(command, rejected);
     rejected
+}
+
+/// 服务端是否以“会话关闭”明确拒绝了本次输入变更。
+///
+/// 不能只看 `-32010`：同码还用于重载、过载等可能仍可恢复的冲突；必须同时核对
+/// `data.reason` 稳定标记，才能判定请求确定未受理。
+fn is_session_input_closing(error: &AcpError) -> bool {
+    error.code == SESSION_CLOSING_CODE
+        && error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some(SESSION_INPUT_CLOSING_REASON)
 }
 
 /// 一次输入投递：先准备会话，再发送请求并等待受理回执。

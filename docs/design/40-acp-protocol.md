@@ -47,7 +47,7 @@ stdio 同时管理多个会话。进程内宿主按客户端的会话切换约�
 
 ## 输入与交互
 
-协商 `peri.userInputQueue` 后，enqueue、dispatch、takeback 和 snapshot 维护同一批输入。队列受理、输入写入 transcript、回合完成分别有自己的事实。普通 enqueue 不打断执行；用户显式发送特定输入时按当前模型或工具阶段交接。[用户输入队列](15-user-input-queue.md)
+协商 `peri.userInputQueue` 后，enqueue、dispatch、takeback 和 snapshot 维护同一批输入。队列受理、输入写入 transcript、回合完成分别有自己的事实。普通 enqueue 不打断执行；用户显式发送特定输入时按当前模型或工具阶段交接。会话关闭期间的输入变更（enqueue、dispatch、takeback）以 `-32010` 和 `data.reason = "session_input_closing"` 明确拒绝，snapshot 仍可读取；未带该标记的同码冲突仍按未知结果处理。[用户输入队列](15-user-input-queue.md)
 
 宿主通过 `session/request_permission` 和 `elicitation/create` 发起反向请求。审批对象位于 `subject.toolCall`。回答绑定请求身份；拒绝、超时、断连、客户端不支持与真实提交空内容分别处理。放弃在途 elicitation 应取消该请求，使前端有机会结算交互。[交互 Broker](43-interaction-brokers.md)
 

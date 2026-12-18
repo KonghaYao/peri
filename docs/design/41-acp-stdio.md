@@ -23,7 +23,7 @@
 
 设置 idempotencyKey 后，消息 id 以 UUIDv5 从 sessionId 和 key 派生；无键时生成新的 UUIDv7。正在等待的同键同内容请求共享一次提交；已写入 transcript 的同键同内容重试直接返回原 messageId。复用 key 提交不同内容返回 `-32602`。幂等识别期限随消息保留期限变化，会话删除或 rewind 真正移除相应历史后，不能依赖原记录去重。Compact 只改变模型投影并保留原文。
 
-确认撤回才以 `-32800` 结算。只有执行终态、没有具体 input 身份时，不猜测某条待答 prompt 已被撤回。相同 session 内待提交和单次提交等待者均有上限，超额返回 `-32020`。客户端可据 `data.reason` 区分容量与会话忙。close 未清理完时保留可重试 close 的 slot，拒绝通过该 slot 继续投递 prompt。[请求归并](../../peri-acp/src/host/stdio/v2/prompts.rs) · [错误映射](../../peri-acp/src/host/stdio/v2/errors.rs)
+确认撤回才以 `-32800` 结算。只有执行终态、没有具体 input 身份时，不猜测某条待答 prompt 已被撤回。相同 session 内待提交和单次提交等待者均有上限，超额返回 `-32020`。客户端可据 `data.reason` 区分容量与会话忙。close 未清理完时保留可重试 close 的 slot，拒绝通过该 slot 继续投递 prompt。协商 `peri.extensions` 后，扩展请求（含输入队列）的宿主错误原样透传，不经过 `host_failure` 归一化；会话关闭时的输入变更拒绝因此保留 `-32010` 与 `data.reason = "session_input_closing"`，客户端据此区分确定的未受理与结果未知的同码冲突。[请求归并](../../peri-acp/src/host/stdio/v2/prompts.rs) · [错误映射](../../peri-acp/src/host/stdio/v2/errors.rs)
 
 ## 回放一致性
 
