@@ -396,7 +396,6 @@ async fn permanent_tool_backfill_rejection_stops_retries_and_releases_scheduler(
     assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
         invoke_tool_and_backfill(
             pool_job,
-            executor,
             invoker,
             token,
             run_id,
@@ -527,7 +526,6 @@ async fn transient_tool_backfill_failure_retries_and_preserves_outcome() {
     assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
         invoke_tool_and_backfill(
             pool_job,
-            executor,
             invoker,
             token,
             run_id,

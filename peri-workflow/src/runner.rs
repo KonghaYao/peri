@@ -58,5 +58,9 @@ pub use workflow_runner::WorkflowRunner;
 #[path = "runner_test.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "runner_limits_test.rs"]
+mod limits_tests;
+
 #[path = "runner/workflow_runner.rs"]
 mod workflow_runner;

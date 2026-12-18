@@ -659,7 +659,6 @@ async fn missing_tool_payload_settles_failed_and_releases_scheduler() {
     assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
         invoke_tool_and_backfill_with(
             pool_job,
-            executor,
             invoker,
             token,
             run_id,
@@ -732,7 +731,6 @@ async fn unserializable_tool_outcome_settles_failed_and_releases_scheduler() {
     assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
         invoke_tool_and_backfill_with(
             pool_job,
-            executor,
             invoker,
             token,
             run_id,

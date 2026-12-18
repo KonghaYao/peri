@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use peri_acp_types::session_resources::SessionResources;
 use peri_acp_types::workflow::{AgentExecutor, AgentRunResult};
@@ -100,13 +101,25 @@ async fn forget_run_clears_limits_from_multiple_runs_and_exit_paths() {
 
     let mut dropped_params = params();
     dropped_params.run_id = "run-dropped".into();
-    let handle = tokio::spawn({
+    let mut handle = tokio::spawn({
         let executor = Arc::clone(&executor);
         async move { executor.execute(dropped_params).await }
     });
-    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = entered.notified() => {}
+            finished = &mut handle => {
+                panic!("executor finished before reaching the abort gate: {finished:?}");
+            }
+        }
+    })
+    .await
+    .expect("executor never reached the abort gate");
     handle.abort();
-    let _ = handle.await;
+    assert!(
+        matches!(handle.await, Err(error) if error.is_cancelled()),
+        "aborted run must join as cancelled"
+    );
     assert!(
         executor.execution_limits("run-dropped", 1).is_some(),
         "cancelled run must keep limits until the task forgets the run"
