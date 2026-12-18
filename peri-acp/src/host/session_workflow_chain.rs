@@ -11,6 +11,7 @@ use peri_acp_types::ports::AgentCatalogPort;
 use peri_acp_types::runtime::UnstampedEvent;
 use peri_acp_types::workflow::AgentExecutor;
 use peri_acp_types::workflow::ProgressEvent;
+use peri_agent::agent::profile::ExecutionProfile;
 use peri_agent::agent::workflow;
 use peri_agent::agent::workflow::WorkflowAgentContext;
 use peri_agent::agent::workflow::WorkflowAgentPromptBuilder;
@@ -268,7 +269,10 @@ pub(crate) fn create_session_executor(
         session_id: Some(session_id.to_string()),
         session_resources: Some(Arc::clone(&cfg.session_resources)),
         compact_config: Some(compact_config),
-        cancel: None,
+        profile: ExecutionProfile {
+            publication: workflow_publish_hook(&cfg.controller, publish_to_parent),
+            ..Default::default()
+        },
         // H2：按 workflow 能力投影重建的冻结 prompt（不再复制主冻结 prompt）。
         system_prompt: Some(workflow_system_prompt),
         external_instructions: frozen_data.v2_frozen().external_instructions.clone(),
@@ -299,7 +303,6 @@ pub(crate) fn create_session_executor(
             frozen_data.runtime_env().cloned(),
         ),
         forwarder_launcher: build_workflow_forwarder_launcher(),
-        publish_hook: workflow_publish_hook(&cfg.controller, publish_to_parent),
         // Langfuse 观测：与迁移前一致（调用点均传 None，workflow agent 路径
         // 未启用遥测；注入面预留，未来接线经 LangfuseHooks 构造）。
         langfuse_hooks: None,

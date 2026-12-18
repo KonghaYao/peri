@@ -16,9 +16,9 @@ pub(super) use peri_acp_types::workflow::AgentExecutor;
 pub(super) use peri_acp_types::workflow::AgentRunParams;
 pub(super) use peri_acp_types::workflow::AgentRunResult;
 pub(super) use peri_acp_types::workflow::ProgressEvent;
-pub(super) use tokio_util::sync::CancellationToken;
 pub(super) use tracing::{debug, warn};
 
+pub(super) use crate::agent::profile::{ChildAdmit, ExecutionProfile, OutputMode};
 pub(super) use crate::agent::token::ContextBudget;
 pub(super) use crate::agent::workflow::factory::{
     WorkflowAgentFactory, WorkflowAgentPromptBuilder, WorkflowModelFactory, WorkflowPublishHook,
@@ -66,8 +66,8 @@ pub struct WorkflowAgentContext {
     pub session_resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
     /// Compact 配置（None = 不启用自动 compact）
     pub compact_config: Option<CompactConfig>,
-    /// 取消令牌（None = workflow agent 创建内部 token）
-    pub cancel: Option<CancellationToken>,
+    /// 执行面差异配置（发布、子会话准入、输出协议、协议工具停止与取消）。
+    pub profile: ExecutionProfile,
 
     /// 标准 system prompt（session/new 时冻结的 build_system_prompt() 输出）。
     /// None = 回退到注入的 [`WorkflowSystemPromptFallback`] 运行时构建。
@@ -103,9 +103,6 @@ pub struct WorkflowAgentContext {
     pub system_prompt_fallback: WorkflowSystemPromptFallback,
     /// EventBus forwarder 启动器（ACP 宿主构造）。
     pub forwarder_launcher: ForwarderLauncherFn,
-    /// 事件发射钩子（`Controller::publish_event` 适配；None = 无控制面宿主，
-    /// 如 print 场景——保持内部消费）。
-    pub publish_hook: Option<WorkflowPublishHook>,
     /// Langfuse 观测钩子（turn 开始/结束；None = 遥测禁用——迁移前
     /// `langfuse_session` 恒 None，调用点未接线，保持现状）。
     pub langfuse_hooks: Option<LangfuseHooks>,
@@ -181,7 +178,7 @@ pub fn create_default_executor(
         session_id: None,
         session_resources: None,
         compact_config: None,
-        cancel: None,
+        profile: ExecutionProfile::default(),
         system_prompt: None,
         external_instructions: None,
         environment_prompt: None,
@@ -197,7 +194,6 @@ pub fn create_default_executor(
         middleware_factory,
         system_prompt_fallback,
         forwarder_launcher,
-        publish_hook: None,
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: std::collections::HashSet::new(),
@@ -424,14 +420,21 @@ impl WorkflowAgentExecutor {
         for mw in mw_items {
             chain.add(mw);
         }
-        if !protocol_tool_names.is_empty() {
+        let terminating_tools = self
+            .ctx
+            .profile
+            .protocol_tools
+            .terminating
+            .select(&protocol_tool_names);
+        if !terminating_tools.is_empty() {
             chain.add(Box::new(super::submit_stop::StopAfterToolMiddleware::new(
-                protocol_tool_names,
+                terminating_tools,
+                self.ctx.profile.protocol_tools.stop_reminder.clone(),
             )));
         }
 
         // 6. v2 stages 装配（替代 SubAgentBuilder）
-        let cancel_token = self.ctx.cancel.clone().unwrap_or_default();
+        let cancel_token = self.ctx.profile.cancel_token();
         let (max_iterations, iteration_limit_source) =
             resolve_iteration_limit(agent_definition.as_ref());
         // 上限已解析就先记录上限本身；用量要等循环推进，未进入循环时保持 None。
@@ -512,7 +515,15 @@ impl WorkflowAgentExecutor {
         // The child exists durably. Arm settlement before any fallible
         // admission so cancellation cannot strand an active hidden child.
         let mut child_settlement = execution.settlement(Arc::clone(&session));
-        if params.run_id.starts_with("board:") {
+        // Step a compatibility: the Board adapter does not yet build an explicit
+        // profile, so the legacy `board:` convention still selects its admission
+        // until the prefix special-case is removed in #1429.
+        let child_admit = if params.run_id.starts_with("board:") {
+            ChildAdmit::Board
+        } else {
+            self.ctx.profile.child.admit
+        };
+        if child_admit == ChildAdmit::Board {
             let registration = mcp_pool
                 .as_ref()
                 .ok_or_else(|| "Board child requires a local MCP pool".to_owned())
@@ -530,9 +541,10 @@ impl WorkflowAgentExecutor {
                 // This run never reaches v2 context construction, so no turn
                 // exists yet; a fresh binding still gives the failure pair a
                 // consistent child origin for the task panel.
-                if let (Some(hook), Some(parent_session_id)) =
-                    (self.ctx.publish_hook.clone(), self.ctx.session_id.clone())
-                {
+                if let (Some(hook), Some(parent_session_id)) = (
+                    self.ctx.profile.publication.clone(),
+                    self.ctx.session_id.clone(),
+                ) {
                     let binding = session.start_turn().execution_binding();
                     let mut events = ChildSubagentEvents::new(
                         hook,
@@ -613,7 +625,7 @@ impl WorkflowAgentExecutor {
             EventDeliveryClass::Critical,
         );
         let handler_for_forwarder = Arc::clone(&event_handler);
-        let publish_hook = self.ctx.publish_hook.clone();
+        let publish_hook = self.ctx.profile.publication.clone();
         let sid_for_forwarder = self.ctx.session_id.clone();
         let mut parent_events = match (publish_hook.as_ref(), sid_for_forwarder.as_ref()) {
             (Some(hook), Some(parent_session_id)) => {
@@ -649,11 +661,14 @@ impl WorkflowAgentExecutor {
         );
 
         // push prompt 到 queue
-        let assignment_prompt = if params.run_id.starts_with("board:") {
-            params.prompt.clone()
+        // Step a compatibility: keep the legacy Board prefix's raw prompt until
+        // #1429 switches Board to a configured Raw profile.
+        let output_mode = if params.run_id.starts_with("board:") {
+            OutputMode::Raw
         } else {
-            super::report::assignment_prompt(&params.prompt)
+            self.ctx.profile.output
         };
+        let assignment_prompt = output_mode.wrap_prompt(&params.prompt);
         if let Err(detail) =
             enqueue_workflow_initial_prompt(session.queue(), &assignment_prompt).await
         {
@@ -710,6 +725,7 @@ impl WorkflowAgentExecutor {
                 observation: &observation,
                 params: &params,
                 effective_model: &model_name,
+                output: self.ctx.profile.output,
                 // 上限取执行器解析值，用量取循环自己的语义迭代计数
                 // （`advance_step` 与预算检查同点推进）。
                 execution_limits: peri_acp_types::workflow::AgentExecutionLimits {
@@ -916,7 +932,7 @@ impl Debug for WorkflowAgentContext {
                 &self.session_resources.is_some(),
             )
             .field("compact_config_present", &self.compact_config.is_some())
-            .field("cancel_present", &self.cancel.is_some())
+            .field("profile", &self.profile)
             .field("system_prompt_present", &self.system_prompt.is_some())
             .field(
                 "external_instructions_present",
@@ -939,7 +955,6 @@ impl Debug for WorkflowAgentContext {
                 "subagent_ctx_builder_present",
                 &self.subagent_ctx_builder.is_some(),
             )
-            .field("publish_hook_present", &self.publish_hook.is_some())
             .field("langfuse_hooks_present", &self.langfuse_hooks.is_some())
             .field(
                 "langfuse_event_handler_present",

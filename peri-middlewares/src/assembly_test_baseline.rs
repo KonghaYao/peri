@@ -365,7 +365,7 @@ async fn test_workflow_executor_cancel_during_model_stream_is_interrupted() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut ctx = super::workflow_context_with_disabled(&[]);
     fixture.bind(&mut ctx);
-    ctx.cancel = Some(cancel.clone());
+    ctx.profile.cancel = Some(cancel.clone());
     ctx.model_factory = Arc::new(move |_model, _max_tokens, _observer| {
         peri_agent::agent::workflow::WorkflowModel {
             model: Arc::clone(&model),

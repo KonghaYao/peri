@@ -13,6 +13,7 @@ use peri_acp_types::workflow::AgentRunResult;
 use peri_acp_types::workflow::Usage;
 use tracing::{debug, warn};
 
+use crate::agent::profile::OutputMode;
 use crate::agent::stages::LoopResult;
 use crate::agent::workflow::agent::observation::{RunStats, WorkflowObservation};
 use crate::session::Session;
@@ -97,6 +98,8 @@ pub(super) struct ProjectionInputs<'a> {
     pub observation: &'a WorkflowObservation,
     pub params: &'a AgentRunParams,
     pub effective_model: &'a str,
+    /// 输出协议（决定从 transcript 提取 envelope 还是最新可见纯文本）。
+    pub output: OutputMode,
     /// 执行器解析的有效迭代上限与用量；未采集的用量保持 `None`。
     pub execution_limits: AgentExecutionLimits,
     pub started_at: Instant,
@@ -113,6 +116,7 @@ pub(super) fn project_run_result(
         observation,
         params,
         effective_model,
+        output: output_mode,
         execution_limits,
         started_at,
     } = inputs;
@@ -131,7 +135,7 @@ pub(super) fn project_run_result(
     }
     match loop_result {
         LoopResult::Completed | LoopResult::HookStopped { .. } => {
-            let output = super::report::extract_output(session);
+            let output = super::report::extract_output_for(session, output_mode);
             ProjectedResult {
                 result: completed_result(
                     output,

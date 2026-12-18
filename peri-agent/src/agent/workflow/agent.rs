@@ -30,7 +30,7 @@ mod workflow_agent_executor;
 
 mod execution;
 mod observation;
-mod report;
+pub(crate) mod report;
 mod result;
 mod submit_stop;
 

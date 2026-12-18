@@ -12,6 +12,7 @@ use peri_acp_types::session_resources::SessionResources;
 use peri_acp_types::thread::{AgentStatus, ThreadMeta, WorkState};
 use peri_acp_types::workflow::{AgentExecutor, AgentRunParams, AgentRunResult};
 
+use crate::agent::profile::ExecutionProfile;
 use crate::agent::workflow::agent::WorkflowAgentContext;
 
 pub(super) const PARENT: &str = "workflow-parent";
@@ -166,7 +167,7 @@ pub(super) fn workflow_context(
         session_id: Some(PARENT.into()),
         session_resources: Some(resources),
         compact_config: None,
-        cancel: None,
+        profile: ExecutionProfile::default(),
         system_prompt: Some("workflow system".into()),
         external_instructions: None,
         environment_prompt: None,
@@ -197,7 +198,6 @@ pub(super) fn workflow_context(
                 }
             })
         }),
-        publish_hook: None,
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: Default::default(),
@@ -401,7 +401,7 @@ fn capturing_context(
     let mut ctx = workflow_context(CWD.into(), resources, model);
     ctx.session_id = parent_session_id.map(str::to_string);
     ctx.forwarder_launcher = forwarding_launcher(Arc::new(std::sync::Mutex::new(Vec::new())));
-    ctx.publish_hook = Some(Arc::new(move |session_id, source, event| {
+    ctx.profile.publication = Some(Arc::new(move |session_id, source, event| {
         captured
             .lock()
             .expect("self captured events mutex must remain unpoisoned throughout the test")
@@ -559,7 +559,7 @@ async fn parent_events_stay_silent_without_parent_session_or_publish_hook() {
         "无父会话 id 时不得发布任何事件"
     );
 
-    // publish_hook=None（普通 Workflow）：父侧发射面缺失，转发仍工作但不产生
+    // profile.publication=None（普通 Workflow）：父侧发射面缺失，转发仍工作但不产生
     // Started/Stopped 事件，run 保持原行为。
     let forwarded: Arc<std::sync::Mutex<Vec<ExecutorEvent>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -509,7 +509,17 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
             resources.clone() as Arc<dyn peri_acp_types::session_resources::SessionResources>
         ),
         compact_config: None,
-        cancel: None,
+        profile: crate::agent::profile::ExecutionProfile {
+            publication: Some(Arc::new(move |session_id, _source, event| {
+                captured_for_hook
+                    .lock()
+                    .expect(
+                        "captured parent events mutex must remain unpoisoned throughout the test",
+                    )
+                    .push((session_id.to_string(), event.clone()));
+            })),
+            ..Default::default()
+        },
         system_prompt: Some("workflow system".into()),
         external_instructions: None,
         environment_prompt: None,
@@ -546,12 +556,6 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
                 done.store(true, Ordering::SeqCst);
             })
         }),
-        publish_hook: Some(Arc::new(move |session_id, _source, event| {
-            captured_for_hook
-                .lock()
-                .expect("captured parent events mutex must remain unpoisoned throughout the test")
-                .push((session_id.to_string(), event.clone()));
-        })),
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: Default::default(),
