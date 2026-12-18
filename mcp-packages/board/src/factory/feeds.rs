@@ -2,24 +2,16 @@
 //! same channel with their own inbox. Receipt IDs span all three event feeds.
 use super::*;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default)]
 pub(super) struct Feeds {
     pub(super) generation: u64,
     pub(super) joined: BTreeMap<String, u64>,
     pub(super) watches: BTreeMap<String, Subscription>,
     pub(super) inboxes: BTreeMap<String, u64>,
-    // Journal one registration change before touching either native registry.
-    pending: Option<Change>,
     pub(super) scan: std::collections::VecDeque<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Change {
-    actor: String,
-    previous: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Subscription {
     pub(super) channel: String,
     pub(super) since: u64,
@@ -27,8 +19,8 @@ pub(super) struct Subscription {
 
 impl Feeds {
     pub(super) fn watch(&mut self, actor: &str, channel: Option<&str>) -> Result<()> {
-        let previous = self.watches.get(actor).map(|w| w.channel.clone());
-        if previous.as_deref() == channel {
+        let previous = self.watches.get(actor).map(|w| w.channel.as_str());
+        if previous == channel {
             return Ok(());
         }
         if let Some(channel) = channel {
@@ -55,56 +47,57 @@ impl Feeds {
         } else {
             self.watches.remove(actor);
         }
-        self.pending = Some(Change {
-            actor: actor.into(),
-            previous,
-        });
+        Ok(())
+    }
+
+    /// Establish each new employee's inbox baseline, the principal's watchers
+    /// and the employee's follows in the same transaction as the roster.
+    pub(super) fn apply_changes(
+        &mut self,
+        old: &Self,
+        principal: &rs_board::Client,
+        commands: &mut rs_board::Commands<'_>,
+    ) -> Result<()> {
+        for actor in self.joined.keys().filter(|a| !old.joined.contains_key(*a)) {
+            let request = principal
+                .as_profile(actor)
+                .local_request("GET", "/me/inbox?unread=1&limit=1")?;
+            let tail = commands.execute(&request)?;
+            let cursor = field(&tail, "cursor")?
+                .parse()
+                .map_err(|_| invalid("invalid inbox tail"))?;
+            self.inboxes.insert(actor.clone(), cursor);
+        }
+        if self.watches == old.watches {
+            return Ok(());
+        }
+        let mut watch = json!({});
+        for (actor, sub) in &self.watches {
+            watch[actor] = json!({"tail":format!("{} --label peri.source",sub.channel)});
+        }
+        let register = principal
+            .local_request("POST", "/watchers")?
+            .with_body(json!({"watch":watch}));
+        commands.execute(&register)?;
+        for (before, after, path) in [
+            (&old.watches, &self.watches, "/me/inbox/unfollow"),
+            (&self.watches, &old.watches, "/me/inbox/follow"),
+        ] {
+            for (actor, sub) in before {
+                if after.get(actor) != Some(sub) {
+                    let request = principal
+                        .as_profile(actor)
+                        .local_request("POST", path)?
+                        .with_body(json!({"channel":sub.channel}));
+                    commands.execute(&request)?;
+                }
+            }
+        }
         Ok(())
     }
 }
 
 impl Factory {
-    /// Retrying the registered channel, follow and unfollow is idempotent even
-    /// if a crash interrupted the previous change before its receipt was saved.
-    pub(super) async fn sync_feeds(&mut self, domain: &Domain) -> Result<()> {
-        let feeds = &self.receipts.feeds;
-        let Some(change) = &feeds.pending else {
-            return Ok(());
-        };
-        let mut watch = json!({});
-        for (actor, sub) in &feeds.watches {
-            watch[actor] = json!({"tail":format!("{} --label peri.source",sub.channel)});
-        }
-        domain
-            .principal()
-            .send("/watchers", json!({"watch":watch}))
-            .await?;
-        let client = domain.client(&change.actor);
-        if let Some(channel) = &change.previous {
-            client
-                .send("/me/inbox/unfollow", json!({"channel":channel}))
-                .await?;
-        }
-        if let Some(sub) = feeds.watches.get(&change.actor) {
-            client
-                .send("/me/inbox/follow", json!({"channel":sub.channel}))
-                .await?;
-        }
-        let mut next = self.receipts.clone();
-        next.feeds.pending = None;
-        self.save(next).await
-    }
-
-    pub(super) async fn start_inbox(domain: &Domain, actor: &str) -> Result<u64> {
-        let client = domain.client(actor);
-        // A new membership never revives items from an earlier membership.
-        // Snapshot and tail come from the same atomic inbox read.
-        let tail = client.get("/me/inbox?unread=1&limit=1").await?;
-        field(&tail, "cursor")?
-            .parse()
-            .map_err(|_| invalid("invalid inbox tail"))
-    }
-
     pub(super) async fn take_inboxes(
         domain: &Domain,
         next: &mut Receipts,
@@ -174,7 +167,7 @@ impl Factory {
             }
         }
         if dirty || !matches.is_empty() {
-            self.save(next).await?;
+            self.save(domain, next).await?;
         }
         // The lease stays local. Losing this ACK redelivers the same message
         // ID, which is deduplicated against pending and settled deliveries.

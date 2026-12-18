@@ -27,7 +27,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     let message = json!({"taskId":id,"requestId":id,"text":id});
     let required = &["taskId", "requestId", "text"];
     vec![
-        tool("BoardPlan", "Publish an executable project plan. Reuse requestId only for the exact same request. Give every deliverable an independent kind=review task depending on its implementation. Use {key} for a key in this plan or a string for an existing task ID. 'for' names a registered employee. Unassigned tasks default to single-task contractors. A receipt means published, not verified.", json!({
+        tool("BoardPlan", "Publish an executable project plan. Reuse requestId only for the exact same request. Give every deliverable an independent kind=review task depending on its implementation. Use {key} for a key in this plan or a string for an existing task ID. 'for' names a registered employee. Unassigned tasks default to single-task contractors. Independent tasks published together run concurrently within capacity limits. A receipt means published, not verified.", json!({
             "channel":{"type":"string","default":"work"},
             "requestId":id,
             "tasks":{"type":"array","minItems":1,"items":{
@@ -36,14 +36,14 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "key":id,"text":{"type":"string","description":"Scope, authorized inputs and writes, required evidence and acceptance criteria."},
                     "for":id,
                     "labels":{"type":"object","additionalProperties":{"type":"string"},
-                        "description":"kind, employment (contractor or employee), language, resource. Explicit delegate=research lets a non-review employee request up to four read-only follow-ups for themselves or contractors."},
+                        "description":"kind (default implementation; investigation, research, review and verification use the read-only tool face), employment (contractor or employee), language, resource (nonempty values serialize tasks sharing that resource). Explicit delegate=research lets a non-review employee request up to four read-only follow-ups for themselves or contractors."},
                     "needs":{"type":"array","maxItems":20,"items":{"oneOf":[id,{"type":"object","properties":{"key":id},"required":["key"],"additionalProperties":false}]}}
                 }
             }}
         }), &["requestId","tasks"]),
-        tool("BoardStatus","Read the project summary, tasks, task thread, members or Coordinator inbox. Follow the returned cursor until empty. Thread requires taskId.", json!({
-            "view":{"enum":["summary","tasks","thread","members","inbox"]},
-            "taskId":id,"channel":id,"cursor":{"type":"string"},"sort":{"enum":["id","state"]},
+        tool("BoardStatus","Read the project summary, tasks, thread, members or Coordinator inbox. For tasks, planId selects a plan in this session. Thread requires taskId. For a truncated result, the owning Coordinator can read view=result with taskId and epoch. Concatenate the returned result strings, passing the cursor until empty. Result pages have a fixed byte limit.", json!({
+            "view":{"enum":["summary","tasks","thread","result","members","inbox"]},
+            "taskId":id,"epoch":{"type":"integer","minimum":1},"planId":id,"channel":id,"cursor":{"type":"string"},"sort":{"enum":["id","state"]},
             "state":{"enum":["all","ready","waiting","claimed","blocked","failed","completed","canceled"]},
             "limit":{"type":"integer","minimum":1,"maximum":200}
         }),&[]),

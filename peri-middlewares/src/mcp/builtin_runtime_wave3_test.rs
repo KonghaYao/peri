@@ -465,6 +465,26 @@ async fn v5_board_workers_keep_workspace_limits_after_release() {
     pool.register_board_child(child).expect("register worker");
     assert!(pool.register_board_child("not-a-uuid").is_err());
     let session = |id: &str| Some(json!({"peri.invocation":{"initiatorSessionId":id}}));
+    let bash = pool
+        .call_instance_tool(
+            "workspace",
+            "Bash",
+            json!({"command": "echo board-worker-bash"}),
+            session(child),
+        )
+        .await
+        .expect("registered Board child executes the declared Bash tool");
+    assert!(bash.contains("board-worker-bash"), "{bash}");
+    let directory = pool
+        .call_instance_tool(
+            "workspace",
+            "folder_operations",
+            json!({"operation":"list","folder_path":"."}),
+            session(child),
+        )
+        .await
+        .expect("registered Board child lists the confined workspace");
+    assert!(directory.contains("local.txt"), "{directory}");
     let external = json!({"file_path":outside});
     let from_parent = pool
         .call_instance_tool("workspace", "Read", external.clone(), session("root"))

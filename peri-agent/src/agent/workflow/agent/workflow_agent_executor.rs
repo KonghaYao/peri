@@ -6,22 +6,19 @@ pub(super) use std::fmt::{self, Debug, Formatter};
 pub(super) use std::sync::Arc;
 
 pub(super) use peri_acp_types::compact::CompactConfig;
+pub(super) use peri_acp_types::event::ChildEventStream;
 pub(super) use peri_acp_types::event::ExecutorEvent;
+pub(super) use peri_acp_types::identity::EventDeliveryClass;
 pub(super) use peri_acp_types::interaction::UserInteractionBroker;
-pub(super) use peri_acp_types::messages::BaseMessage;
-pub(super) use peri_acp_types::session::MessageKind;
-pub(super) use peri_acp_types::session::MessageSource;
-pub(super) use peri_acp_types::session::QueuedMessage;
+pub(super) use peri_acp_types::runtime::UnstampedEvent;
 pub(super) use peri_acp_types::thread::AgentStatus;
 pub(super) use peri_acp_types::workflow::AgentExecutor;
 pub(super) use peri_acp_types::workflow::AgentRunParams;
 pub(super) use peri_acp_types::workflow::AgentRunResult;
 pub(super) use peri_acp_types::workflow::ProgressEvent;
-pub(super) use tokio_util::sync::CancellationToken;
 pub(super) use tracing::{debug, warn};
 
-pub(super) use crate::agent::model_bridge::AgentModelBridge;
-
+pub(super) use crate::agent::profile::{ChildAdmit, ExecutionProfile};
 pub(super) use crate::agent::token::ContextBudget;
 pub(super) use crate::agent::workflow::factory::{
     WorkflowAgentFactory, WorkflowAgentPromptBuilder, WorkflowModelFactory, WorkflowPublishHook,
@@ -69,8 +66,8 @@ pub struct WorkflowAgentContext {
     pub session_resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
     /// Compact 配置（None = 不启用自动 compact）
     pub compact_config: Option<CompactConfig>,
-    /// 取消令牌（None = workflow agent 创建内部 token）
-    pub cancel: Option<CancellationToken>,
+    /// 执行面差异配置（发布、子会话准入、输出协议、协议工具停止与取消）。
+    pub profile: ExecutionProfile,
 
     /// 标准 system prompt（session/new 时冻结的 build_system_prompt() 输出）。
     /// None = 回退到注入的 [`WorkflowSystemPromptFallback`] 运行时构建。
@@ -106,9 +103,6 @@ pub struct WorkflowAgentContext {
     pub system_prompt_fallback: WorkflowSystemPromptFallback,
     /// EventBus forwarder 启动器（ACP 宿主构造）。
     pub forwarder_launcher: ForwarderLauncherFn,
-    /// 事件发射钩子（`Controller::publish_event` 适配；None = 无控制面宿主，
-    /// 如 print 场景——保持内部消费）。
-    pub publish_hook: Option<WorkflowPublishHook>,
     /// Langfuse 观测钩子（turn 开始/结束；None = 遥测禁用——迁移前
     /// `langfuse_session` 恒 None，调用点未接线，保持现状）。
     pub langfuse_hooks: Option<LangfuseHooks>,
@@ -184,7 +178,7 @@ pub fn create_default_executor(
         session_id: None,
         session_resources: None,
         compact_config: None,
-        cancel: None,
+        profile: ExecutionProfile::default(),
         system_prompt: None,
         external_instructions: None,
         environment_prompt: None,
@@ -200,7 +194,6 @@ pub fn create_default_executor(
         middleware_factory,
         system_prompt_fallback,
         forwarder_launcher,
-        publish_hook: None,
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: std::collections::HashSet::new(),
@@ -244,26 +237,12 @@ pub(super) fn requested_model<'a>(
     }
 }
 
-#[async_trait::async_trait]
-impl AgentExecutor for WorkflowAgentExecutor {
-    fn bind_execution_manager(
+impl WorkflowAgentExecutor {
+    async fn run_execution(
         &self,
-        manager: Arc<dyn peri_acp_types::tasks::TaskManager>,
-    ) -> Result<(), String> {
-        match self.execution_manager.set(manager) {
-            Ok(()) => Ok(()),
-            Err(manager)
-                if self
-                    .execution_manager
-                    .get()
-                    .is_some_and(|current| Arc::ptr_eq(current, &manager)) =>
-            {
-                Ok(())
-            }
-            Err(_) => Err("workflow executor is already bound to another session owner".into()),
-        }
-    }
-    async fn execute(&self, params: AgentRunParams) -> AgentRunResult {
+        params: AgentRunParams,
+        extra_tools: Vec<Box<dyn crate::tools::BaseTool>>,
+    ) -> AgentRunResult {
         debug!(
             agent_id = params.agent_id,
             label = ?params.label,
@@ -405,6 +384,13 @@ impl AgentExecutor for WorkflowAgentExecutor {
             );
             tools.retain(|tool| tool_name_in(allowed, tool.name()) && filter(tool.as_ref()));
         }
+        // Host protocol tools bypass definition/allowedTools filtering: they are
+        // part of the execution protocol, not part of the model capability grant.
+        let protocol_tool_names: std::collections::HashSet<String> = extra_tools
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        tools.extend(extra_tools);
 
         // 4. 指定 agent type 时按相同的 subagent overrides 渲染 prompt；否则
         // 继续复用 session 冻结的默认 subagent prompt。
@@ -434,9 +420,21 @@ impl AgentExecutor for WorkflowAgentExecutor {
         for mw in mw_items {
             chain.add(mw);
         }
+        let terminating_tools = self
+            .ctx
+            .profile
+            .protocol_tools
+            .terminating
+            .select(&protocol_tool_names);
+        if !terminating_tools.is_empty() {
+            chain.add(Box::new(super::submit_stop::StopAfterToolMiddleware::new(
+                terminating_tools,
+                self.ctx.profile.protocol_tools.stop_reminder.clone(),
+            )));
+        }
 
         // 6. v2 stages 装配（替代 SubAgentBuilder）
-        let cancel_token = self.ctx.cancel.clone().unwrap_or_default();
+        let cancel_token = self.ctx.profile.cancel_token();
         let (max_iterations, iteration_limit_source) =
             resolve_iteration_limit(agent_definition.as_ref());
         // 上限已解析就先记录上限本身；用量要等循环推进，未进入循环时保持 None。
@@ -517,7 +515,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
         // The child exists durably. Arm settlement before any fallible
         // admission so cancellation cannot strand an active hidden child.
         let mut child_settlement = execution.settlement(Arc::clone(&session));
-        if params.run_id.starts_with("board:") {
+        if self.ctx.profile.child.admit == ChildAdmit::Board {
             let registration = mcp_pool
                 .as_ref()
                 .ok_or_else(|| "Board child requires a local MCP pool".to_owned())
@@ -525,13 +523,38 @@ impl AgentExecutor for WorkflowAgentExecutor {
             if let Err(detail) = registration {
                 let closed = close_session_scope(&session, &session_id).await;
                 child_settlement.settle(AgentStatus::Error).await;
-                return AgentRunResult::Dead {
+                let result = AgentRunResult::Dead {
                     scope_close_incomplete: !closed,
                     reason: Some("execution-blocked".into()),
                     detail: Some(detail),
                     duration_ms: Some(started_at.elapsed().as_millis() as u64),
                     token_count: observation.snapshot().reported_output_tokens(),
                 };
+                // This run never reaches v2 context construction, so no turn
+                // exists yet; a fresh binding still gives the failure pair a
+                // consistent child origin for the task panel.
+                if let (Some(hook), Some(parent_session_id)) = (
+                    self.ctx.profile.publication.clone(),
+                    self.ctx.session_id.clone(),
+                ) {
+                    let binding = session.start_turn().execution_binding();
+                    let mut events = ChildSubagentEvents::new(
+                        hook,
+                        parent_session_id,
+                        ChildEventStream::new(session_id.clone(), binding.clone()),
+                        UnstampedEvent::new(
+                            binding.turn_id.to_string(),
+                            session_id.clone(),
+                            None,
+                            EventDeliveryClass::Critical,
+                        ),
+                        subagent_agent_name(&params),
+                        session_id.clone(),
+                    );
+                    events.emit_started();
+                    events.finish(&result);
+                }
+                return result;
             }
         }
         // 在线 admission + 订阅收件：本会话的工具任务由自己的 TaskManager 拥有，
@@ -585,9 +608,33 @@ impl AgentExecutor for WorkflowAgentExecutor {
         // 语义迭代计数归 TurnContext（循环内 advance_step 推进）：循环消费 context
         // 后仍可读，用于 attempt 的真实用量；未进入循环的执行才留 None。
         let turn = Arc::clone(&context.session.turn);
+        let execution_binding = turn.execution_binding();
+        let event_stream = ChildEventStream::new(session_id.clone(), execution_binding.clone());
+        let parent_source = UnstampedEvent::new(
+            execution_binding.turn_id.to_string(),
+            session_id.clone(),
+            None,
+            EventDeliveryClass::Critical,
+        );
         let handler_for_forwarder = Arc::clone(&event_handler);
-        let publish_hook = self.ctx.publish_hook.clone();
+        let publish_hook = self.ctx.profile.publication.clone();
         let sid_for_forwarder = self.ctx.session_id.clone();
+        let mut parent_events = match (publish_hook.as_ref(), sid_for_forwarder.as_ref()) {
+            (Some(hook), Some(parent_session_id)) => {
+                let mut events = ChildSubagentEvents::new(
+                    Arc::clone(hook),
+                    parent_session_id.clone(),
+                    event_stream.clone(),
+                    parent_source,
+                    subagent_agent_name(&params),
+                    session_id.clone(),
+                );
+                events.emit_started();
+                Some(events)
+            }
+            _ => None,
+        };
+        let stream_for_forwarder = event_stream;
         let forwarder_handle = (self.ctx.forwarder_launcher)(
             event_handles,
             sid_for_forwarder.clone().unwrap_or_default(),
@@ -599,13 +646,14 @@ impl AgentExecutor for WorkflowAgentExecutor {
                 handler_for_forwarder.on_event(exec_ev.clone());
                 if let (Some(hook), Some(sid)) = (publish_hook.as_ref(), sid_for_forwarder.as_ref())
                 {
-                    hook(sid, &source, &exec_ev);
+                    let wrapped = stream_for_forwarder.wrap(exec_ev);
+                    hook(sid, &source, &wrapped);
                 }
             }),
         );
 
         // push prompt 到 queue
-        let assignment_prompt = super::report::assignment_prompt(&params.prompt);
+        let assignment_prompt = self.ctx.profile.output.wrap_prompt(&params.prompt);
         if let Err(detail) =
             enqueue_workflow_initial_prompt(session.queue(), &assignment_prompt).await
         {
@@ -615,8 +663,12 @@ impl AgentExecutor for WorkflowAgentExecutor {
             let _ = await_workflow_forwarder(event_bus, forwarder_handle).await;
             let scope_closed = close_session_scope(&session, &session_id).await;
             child_settlement.settle(AgentStatus::Error).await;
-            return initial_prompt_enqueue_failure(detail, started_at, &observation)
+            let result = initial_prompt_enqueue_failure(detail, started_at, &observation)
                 .after_scope_close(scope_closed);
+            if let Some(events) = parent_events.as_mut() {
+                events.finish(&result);
+            }
+            return result;
         }
 
         let mut execution_guard = match peri_acp_types::tasks::TaskManager::begin_external_execution(
@@ -629,7 +681,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
                 let _ = await_workflow_forwarder(event_bus, forwarder_handle).await;
                 let scope_closed = close_session_scope(&session, &session_id).await;
                 child_settlement.settle(AgentStatus::Error).await;
-                return AgentRunResult::Dead {
+                let result = AgentRunResult::Dead {
                     scope_close_incomplete: false,
                     reason: Some("execution-blocked".into()),
                     detail: Some(detail),
@@ -637,6 +689,10 @@ impl AgentExecutor for WorkflowAgentExecutor {
                     token_count: observation.snapshot().reported_output_tokens(),
                 }
                 .after_scope_close(scope_closed);
+                if let Some(events) = parent_events.as_mut() {
+                    events.finish(&result);
+                }
+                return result;
             }
         };
         // 7. 运行 v2 ReAct 循环
@@ -654,6 +710,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
                 observation: &observation,
                 params: &params,
                 effective_model: &model_name,
+                output: self.ctx.profile.output,
                 // 上限取执行器解析值，用量取循环自己的语义迭代计数
                 // （`advance_step` 与预算检查同点推进）。
                 execution_limits: peri_acp_types::workflow::AgentExecutionLimits {
@@ -694,7 +751,44 @@ impl AgentExecutor for WorkflowAgentExecutor {
             drop(handle);
         }
 
+        if let Some(events) = parent_events.as_mut() {
+            events.finish(&projected.result);
+        }
+
         projected.result
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for WorkflowAgentExecutor {
+    fn bind_execution_manager(
+        &self,
+        manager: Arc<dyn peri_acp_types::tasks::TaskManager>,
+    ) -> Result<(), String> {
+        match self.execution_manager.set(manager) {
+            Ok(()) => Ok(()),
+            Err(manager)
+                if self
+                    .execution_manager
+                    .get()
+                    .is_some_and(|current| Arc::ptr_eq(current, &manager)) =>
+            {
+                Ok(())
+            }
+            Err(_) => Err("workflow executor is already bound to another session owner".into()),
+        }
+    }
+
+    async fn execute(&self, params: AgentRunParams) -> AgentRunResult {
+        self.run_execution(params, Vec::new()).await
+    }
+
+    async fn execute_with_tools(
+        &self,
+        params: AgentRunParams,
+        tools: Vec<Box<dyn crate::tools::BaseTool>>,
+    ) -> AgentRunResult {
+        self.run_execution(params, tools).await
     }
 
     fn execution_limits(
@@ -715,152 +809,89 @@ impl AgentExecutor for WorkflowAgentExecutor {
     }
 }
 
-/// 启动 workflow agent 前的初始指令入队。
+/// 父会话任务面板可见的子运行事件发射器。
 ///
-/// 接纳失败必须让本次任务失败：没有初始指令的运行只会走完空循环并被报告为成功。
-pub(super) async fn enqueue_workflow_initial_prompt(
-    queue: &crate::session::MessageQueue,
-    prompt: &str,
-) -> Result<(), String> {
-    queue
-        .enqueue_sent(QueuedMessage::new(
-            MessageKind::Prompt,
-            MessageSource::UserInput,
-            BaseMessage::human(prompt.to_owned()),
-        ))
-        .await
-        .map(|_| ())
-        .map_err(|error| {
-            warn!(%error, "workflow agent prompt enqueue failed");
-            format!("workflow initial prompt could not be admitted to the thread MQ: {error}")
-        })
+/// Started 在 forwarder 启动前发出；正常退出经 [`Self::finish`] 在 forwarder
+/// drain 之后发出 Stopped 并解除 Drop 兜底。异常早退（panic、future drop 等）
+/// 由 Drop 补发一次失败终态，保证每个 run 恰好一对 Started/Stopped。
+pub(super) struct ChildSubagentEvents {
+    publish_hook: WorkflowPublishHook,
+    parent_session_id: String,
+    stream: ChildEventStream,
+    source: UnstampedEvent,
+    agent_name: String,
+    child_thread_id: String,
+    stopped: bool,
 }
 
-/// 初始指令未接纳时的任务终态：失败，绝不继续运行。
-pub(super) fn initial_prompt_enqueue_failure(
-    detail: String,
-    started_at: std::time::Instant,
-    observation: &crate::agent::workflow::agent::observation::WorkflowObservation,
-) -> peri_acp_types::workflow::AgentRunResult {
-    peri_acp_types::workflow::AgentRunResult::Dead {
-        scope_close_incomplete: false,
-        reason: Some("initial-prompt-enqueue-failed".into()),
-        detail: Some(detail),
-        duration_ms: Some(started_at.elapsed().as_millis() as u64),
-        token_count: observation.snapshot().reported_output_tokens(),
+impl ChildSubagentEvents {
+    pub(super) fn new(
+        publish_hook: WorkflowPublishHook,
+        parent_session_id: String,
+        stream: ChildEventStream,
+        source: UnstampedEvent,
+        agent_name: String,
+        child_thread_id: String,
+    ) -> Self {
+        Self {
+            publish_hook,
+            parent_session_id,
+            stream,
+            source,
+            agent_name,
+            child_thread_id,
+            stopped: false,
+        }
+    }
+
+    pub(super) fn emit_started(&mut self) {
+        self.emit(ExecutorEvent::SubagentStarted {
+            agent_name: self.agent_name.clone(),
+            instance_id: self.child_thread_id.clone(),
+            is_background: true,
+            parent_tool_call_id: None,
+        });
+    }
+
+    pub(super) fn finish(&mut self, result: &AgentRunResult) {
+        let (summary, is_error) = subagent_stop_summary(result);
+        self.emit_stopped(summary, is_error);
+    }
+
+    fn emit_stopped(&mut self, summary: String, is_error: bool) {
+        if self.stopped {
+            return;
+        }
+        // 先置位再调用钩子，避免钩子 panic 触发 Drop 二次发射。
+        self.stopped = true;
+        self.emit(ExecutorEvent::SubagentStopped {
+            agent_name: self.agent_name.clone(),
+            result: summary,
+            is_error,
+            instance_id: self.child_thread_id.clone(),
+            subagent_failure: None,
+        });
+    }
+
+    fn emit(&self, event: ExecutorEvent) {
+        let wrapped = self.stream.wrap(event);
+        (self.publish_hook)(&self.parent_session_id, &self.source, &wrapped);
     }
 }
 
-/// 结清 workflow 子会话作用域（幂等）。
-///
-/// workflow agent 的 session 使用独立取消令牌，父会话关闭不会级联到它；
-/// 若不在本 run 收尾时结清，其 workspace 任务作用域与外部执行证据会一直
-/// 保留在会话 MCP 池绑定中，父会话关闭将被 `verify_environment_close` 以
-/// `Incomplete: child ... resources or required messages unfinished` 拒绝
-/// （-32010），且父会话停在半关闭态，重试也无法成功。
-///
-/// 返回是否结清。失败只记录：run 结果已产出，清理不完整不得改写结果语义，
-/// 但调用方据此把 child 终态降级为失败，不把未释放资源的执行记成正常完成。
-pub(super) async fn close_session_scope(
-    session: &Arc<crate::session::Session>,
-    session_id: &str,
-) -> bool {
-    match crate::session::subagent::close_subagent_session_scope(session.clone()).await {
-        Ok(()) => true,
-        Err(error) => {
-            warn!(
-                session_id = %session_id,
-                %error,
-                "workflow agent session scope close incomplete"
-            );
-            false
+impl Drop for ChildSubagentEvents {
+    fn drop(&mut self) {
+        if !self.stopped {
+            self.emit_stopped("Workflow agent failed".into(), true);
         }
     }
 }
 
-pub(super) async fn await_workflow_forwarder(
-    event_bus: Arc<crate::agent::events_v2::EventBus>,
-    handle: tokio::task::JoinHandle<()>,
-) -> Result<(), peri_acp_types::session::ExecutionFailure> {
-    drop(event_bus);
-    handle.await.map_err(|_| {
-        peri_acp_types::session::ExecutionFailure::internal(
-            "Workflow agent event forwarding failed",
-        )
-    })
-}
+#[path = "workflow_agent_helpers.rs"]
+mod workflow_agent_helpers;
 
-/// 工作流与 agent.md 的工具名匹配沿用 subagent 的大小写无关语义。
-/// 单独的 `*` 表示保留全部候选工具；随后仍由 disallowedTools 过滤。
-pub(super) fn tool_name_in(names: &[String], tool_name: &str) -> bool {
-    use peri_acp_types::builtin_mcp;
-
-    // 只按注册表归一 builtin，外部 MCP 工具保留完整身份。两侧都归一，
-    // 让旧 agent.md 声明与模型面的 effective name 表达同一能力边界。
-    let original = builtin_mcp::original_tool_name_of_effective(tool_name).unwrap_or(tool_name);
-    matches!(names, [wildcard] if wildcard == "*")
-        || names.iter().any(|name| {
-            name.eq_ignore_ascii_case(tool_name)
-                || builtin_mcp::original_tool_name_of_effective(name)
-                    .unwrap_or(name)
-                    .eq_ignore_ascii_case(original)
-        })
-}
-
-/// 构造 workflow agent 的模型边界（M4）。
-///
-/// base system 为按 workflow 能力投影后的冻结输入；动态贡献**在每次
-/// `ModelRequest` 构造时**从同一条链读取（`before_agent` 已填充缓存），组合
-/// 统一走 `combine_system_prompt_with_dynamic`（M1 权威，分隔符与 reserved
-/// marker 校验不在此重复实现）。
-pub(crate) fn workflow_model_bridge(
-    base_model: Arc<dyn peri_model::Model>,
-    system_prompt: String,
-    external_instructions: Option<Arc<str>>,
-    environment_prompt: Option<Arc<str>>,
-    legacy_embedded_instructions: bool,
-    chain: Arc<MiddlewareChain>,
-    session_id: &str,
-) -> Box<dyn crate::agent::react::ReactLLM + Send + Sync> {
-    let contribution_chain = Arc::clone(&chain);
-    Box::new(
-        AgentModelBridge::from_arc(base_model)
-            .with_system(system_prompt)
-            .with_external_instructions(external_instructions)
-            .with_environment_prompt(environment_prompt)
-            .with_legacy_prompt_provenance(legacy_embedded_instructions, true)
-            .with_system_contribution_provider(Arc::new(move || {
-                contribution_chain.collect_prompt_contributions()
-            }))
-            .with_session_id(session_id),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn select_workflow_system_prompt(
-    definition: Option<&crate::agent::workflow::factory::WorkflowAgentDefinition>,
-    frozen_default: Option<&str>,
-    agent_prompt_builder: &crate::agent::workflow::factory::WorkflowAgentPromptBuilder,
-    fallback: &crate::agent::workflow::factory::WorkflowSystemPromptFallback,
-    cwd: &str,
-    date: Option<&str>,
-    language: Option<&str>,
-    skill_access: SkillToolAccess,
-) -> String {
-    match definition {
-        Some(definition) => agent_prompt_builder(
-            definition.prompt_overrides.as_ref(),
-            cwd,
-            date,
-            language,
-            skill_access,
-        ),
-        None => frozen_default
-            .filter(|_| skill_access == SkillToolAccess::Full)
-            .map(str::to_owned)
-            .unwrap_or_else(|| fallback(cwd, date, language, skill_access)),
-    }
-}
+pub(crate) use workflow_agent_helpers::workflow_model_bridge;
+pub(super) use workflow_agent_helpers::*;
 
 impl Debug for WorkflowAgentContext {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
@@ -886,7 +917,7 @@ impl Debug for WorkflowAgentContext {
                 &self.session_resources.is_some(),
             )
             .field("compact_config_present", &self.compact_config.is_some())
-            .field("cancel_present", &self.cancel.is_some())
+            .field("profile", &self.profile)
             .field("system_prompt_present", &self.system_prompt.is_some())
             .field(
                 "external_instructions_present",
@@ -909,7 +940,6 @@ impl Debug for WorkflowAgentContext {
                 "subagent_ctx_builder_present",
                 &self.subagent_ctx_builder.is_some(),
             )
-            .field("publish_hook_present", &self.publish_hook.is_some())
             .field("langfuse_hooks_present", &self.langfuse_hooks.is_some())
             .field(
                 "langfuse_event_handler_present",

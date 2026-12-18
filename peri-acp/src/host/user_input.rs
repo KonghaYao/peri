@@ -193,24 +193,41 @@ pub(super) async fn ensure_mailbox(
                     loop {
                         match subscriber.recv().await {
                             Ok(message) if message.envelope.session_id == sid => {
-                                if let Some(ExecutorEvent::UserInputQueueChanged(snapshot)) =
-                                    message.event
-                                {
-                                    if snapshot.generation == generation {
-                                        if let Err(error) = sink
-                                            .push_event(
-                                                &sid,
-                                                &ExecutorEvent::UserInputQueueChanged(snapshot),
-                                                0,
-                                            )
-                                            .await
-                                        {
+                                match message.event {
+                                    Some(ExecutorEvent::UserInputQueueChanged(snapshot)) => {
+                                        if snapshot.generation == generation {
+                                            if let Err(error) = sink
+                                                .push_event(
+                                                    &sid,
+                                                    &ExecutorEvent::UserInputQueueChanged(snapshot),
+                                                    0,
+                                                )
+                                                .await
+                                            {
+                                                tracing::warn!(
+                                                    error = %error,
+                                                    "user input snapshot send failed"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    // 父轮结束后事件泵已退出；复用会话级订阅把子任务
+                                    // 生命周期继续送到 TUI，避免任务面板永远停留在运行中。
+                                    Some(event @ ExecutorEvent::Originated(_))
+                                        if matches!(
+                                            event.payload(),
+                                            ExecutorEvent::SubagentStarted { .. }
+                                                | ExecutorEvent::SubagentStopped { .. }
+                                        ) =>
+                                    {
+                                        if let Err(error) = sink.push_event(&sid, &event, 0).await {
                                             tracing::warn!(
                                                 error = %error,
-                                                "user input snapshot send failed"
+                                                "child lifecycle event send failed"
                                             );
                                         }
                                     }
+                                    _ => {}
                                 }
                             }
                             Ok(_) => {}

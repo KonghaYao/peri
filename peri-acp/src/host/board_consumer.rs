@@ -3,8 +3,8 @@
 
 mod execution;
 mod protocol;
+mod submit;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -15,20 +15,19 @@ use peri_acp_types::session::InboxHandle;
 use peri_acp_types::workflow::AgentExecutor;
 use peri_agent::session::async_router::AsyncRouter;
 use serde_json::json;
-use tokio::task::{Id, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use uuid::Uuid;
 
-use self::execution::{read_only, Execution};
+use self::execution::Execution;
 use self::protocol::{Client, Page};
 use super::interaction_router::SessionInteractionRouter;
+use super::task_consumer::jobs::{Departure, Scheduler};
+use super::task_consumer::runner::{self, Backend, ReconnectPolicy, DRAIN_TIMEOUT};
 
 // Local backpressure. The project allowance in BoardClaim can be smaller
 // and remains authoritative across concurrent sessions.
 const MAX_RUNNING: usize = 16;
 const RESCAN: Duration = Duration::from_secs(5);
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct BoardTaskConsumer {
     stop: CancellationToken,
@@ -44,39 +43,36 @@ struct Driver {
     session: String,
     stop: CancellationToken,
     connected: Arc<AtomicBool>,
-    running: HashMap<Id, Job>,
-    jobs: JoinSet<Result<(), String>>,
+    scheduler: Scheduler<JobKey, Job>,
+    initial: Option<(McpResourceSubscription, Page)>,
+}
+
+struct BoardSession {
+    stream: McpResourceSubscription,
+    baseline: Option<Page>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum JobKey {
+    Task(String),
+    Delivery(String),
 }
 
 enum Job {
-    Work {
-        task_id: String,
-        actor: String,
-        epoch: u64,
-        write: bool,
-        cancel: CancellationToken,
-    },
-    Delivery {
-        id: String,
-        employee: Option<String>,
-    },
+    Work { actor: String, epoch: u64 },
+    Delivery { employee: Option<String> },
 }
 
 impl Job {
-    // All children share one execution root. Multiple readers can coexist.
-    // Historical questions count as readers and occupy an employee too.
-    fn conflicts(&self, actor: &str, write: bool) -> bool {
+    // All children share one execution root. Same-actor work is serialized;
+    // historical questions also occupy their employee through the same rule.
+    fn conflicts(&self, actor: &str) -> bool {
         match self {
-            Self::Work {
-                actor: busy,
-                write: writer,
-                ..
-            } => write || *writer || actor == busy,
+            Self::Work { actor: busy, .. } => peri_mcp_board::actors_conflict(busy, actor),
             Self::Delivery {
                 employee: Some(busy),
-                ..
-            } => write || actor == busy,
-            Self::Delivery { employee: None, .. } => false,
+            } => peri_mcp_board::actors_conflict(busy, actor),
+            Self::Delivery { employee: None } => false,
         }
     }
 }
@@ -98,7 +94,8 @@ impl BoardTaskConsumer {
             .await
             .map_err(|_| "Board consumer initialization timed out".to_owned())??;
         let stop = CancellationToken::new();
-        let connected = Arc::new(AtomicBool::new(true));
+        // Truthful local readiness: only set after BoardConsumerReady(true) succeeds.
+        let connected = Arc::new(AtomicBool::new(false));
         let driver = Driver {
             work: Execution {
                 client: client.clone(),
@@ -111,10 +108,14 @@ impl BoardTaskConsumer {
             session,
             stop: stop.clone(),
             connected: connected.clone(),
-            jobs: JoinSet::new(),
-            running: HashMap::new(),
+            scheduler: Scheduler::new(stop.clone(), Some(MAX_RUNNING)),
+            initial: Some(baseline),
         };
-        let mut handle = tokio::spawn(driver.run(baseline));
+        let mut handle = tokio::spawn(async move {
+            let mut driver = driver;
+            let cancel = driver.stop.clone();
+            runner::run(&mut driver, &cancel).await;
+        });
         // The owner of shutdown outlives any one session/close request. A
         // caller that disconnects mid-drain cannot prevent BoardClose.
         let pool = client.pool.clone();
@@ -172,51 +173,7 @@ impl Drop for BoardTaskConsumer {
 }
 
 impl Driver {
-    async fn run(mut self, first: (McpResourceSubscription, Page)) {
-        let mut stream = Some(first);
-        let mut backoff = Duration::from_millis(200);
-        loop {
-            let session = match stream.take() {
-                Some(initial) => Ok(initial),
-                None => tokio::select! {
-                    biased;
-                    _ = self.stop.cancelled() => break,
-                    result = self.work.client.connect() => result,
-                },
-            };
-            match session {
-                Ok((stream, page)) => {
-                    self.connected.store(true, Ordering::Release);
-                    backoff = Duration::from_millis(200);
-                    let stop = self.stop.clone();
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => break,
-                        _ = self.consume(stream, page) => {}
-                    }
-                }
-                Err(error) => warn!(%error, "Board subscription unavailable"),
-            }
-            self.connected.store(false, Ordering::Release);
-            if let Err(error) = self.work.client.ready(false).await {
-                warn!(%error, "Could not withdraw Board consumer readiness");
-            }
-            // Live grants continue to renew in separate owned tasks. A
-            // reconnection never starts a second copy of a live child.
-            tokio::select! {
-                _ = self.stop.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(RESCAN);
-        }
-        self.stop.cancel();
-        while let Some(result) = self.jobs.join_next_with_id().await {
-            self.finished(result);
-        }
-    }
-
-    async fn consume(&mut self, mut stream: McpResourceSubscription, first: Page) {
-        self.scan(first).await;
+    async fn consume(&mut self, mut stream: McpResourceSubscription) {
         let mut refresh = tokio::time::interval(RESCAN);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         refresh.tick().await;
@@ -233,8 +190,8 @@ impl Driver {
                     dirty = true;
                     continue;
                 }
-                Some(result) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => {
-                    self.finished(result);
+                Some(departure) = self.scheduler.join_next(), if self.scheduler.has_jobs() => {
+                    self.finished(departure);
                     dirty = true;
                     continue;
                 }
@@ -261,20 +218,27 @@ impl Driver {
         }
     }
 
-    fn finished(&mut self, result: Result<(Id, Result<(), String>), tokio::task::JoinError>) {
-        let id = match result {
-            Ok((id, result)) => {
-                if let Err(error) = result {
-                    warn!(%error, "Board execution not acknowledged");
-                }
-                id
-            }
-            Err(error) => {
-                warn!(%error, "Board task terminated unexpectedly");
-                error.id()
-            }
-        };
-        self.running.remove(&id);
+    fn log_departure(departure: &Departure<JobKey>) {
+        match &departure.outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "Board execution not acknowledged"),
+            Err(error) => warn!(%error, "Board task terminated unexpectedly"),
+        }
+    }
+
+    fn finished(&mut self, departure: Departure<JobKey>) {
+        Self::log_departure(&departure);
+        if let Some(key) = departure.key {
+            self.scheduler.remove(&key);
+            self.scheduler.forget_claim(&key);
+        }
+    }
+
+    async fn release(&self, task_id: &str, claim_id: &str, epoch: u64) {
+        let receipt = json!({"taskId":task_id,"claimId":claim_id,"epoch":epoch});
+        if let Err(error) = self.work.client.call("BoardRelease", receipt).await {
+            warn!(%error, "Board changed assignment could not be released");
+        }
     }
 
     async fn scan(&mut self, page: Page) {
@@ -288,91 +252,99 @@ impl Driver {
         } else {
             self.mode.set_board_pending(page.active);
         }
-        for job in self.running.values() {
-            if let Job::Work {
-                task_id,
-                epoch,
-                cancel,
-                ..
-            } = job
-            {
-                if !page
-                    .leases
-                    .iter()
-                    .any(|lease| lease.task_id == *task_id && lease.epoch == *epoch)
-                {
-                    cancel.cancel();
-                }
-            }
-        }
+        self.scheduler.cancel_where(|key, job| {
+            let (JobKey::Task(task_id), Job::Work { epoch, .. }) = (key, job) else {
+                return false;
+            };
+            !page
+                .leases
+                .iter()
+                .any(|lease| lease.task_id == *task_id && lease.epoch == *epoch)
+        });
         for item in page.deliveries {
-            if self.running.len() >= MAX_RUNNING || self.stop.is_cancelled() {
+            if !self.scheduler.can_spawn() || self.stop.is_cancelled() {
                 break;
             }
             let employee = item.employee();
-            if self.running.values().any(|entry| {
-                matches!(entry, Job::Delivery{id, ..} if id == &item.id)
-                    || employee.is_some_and(|actor| entry.conflicts(actor, false))
-            }) {
+            if self
+                .scheduler
+                .is_running(&JobKey::Delivery(item.id.clone()))
+                || employee.is_some_and(|actor| {
+                    self.scheduler
+                        .iter()
+                        .any(|(_, entry, _)| entry.conflicts(actor))
+                })
+            {
                 continue;
             }
+            let key = JobKey::Delivery(item.id.clone());
             let job = Job::Delivery {
-                id: item.id.clone(),
                 employee: employee.map(str::to_owned),
             };
             let work = self.work.clone();
-            let stop = self.stop.child_token();
-            let handle = self
-                .jobs
-                .spawn(async move { work.deliver(item, stop).await });
-            self.running.insert(handle.id(), job);
+            let spawned = self.scheduler.spawn(key, job, move |stop| async move {
+                work.deliver(item, stop).await
+            });
+            debug_assert!(
+                spawned,
+                "Board delivery preconditions were checked before spawn"
+            );
         }
         for task in page.tasks {
-            if self.running.len() >= MAX_RUNNING || self.stop.is_cancelled() {
+            if !self.scheduler.can_spawn() || self.stop.is_cancelled() {
                 break;
             }
-            let write = !read_only(&task.kind);
-            if self.running.values().any(|entry| {
-                matches!(entry, Job::Work { task_id, .. } if task_id == &task.id)
-                    || entry.conflicts(&task.actor, write)
-            }) {
+            let key = JobKey::Task(task.id.clone());
+            if self.scheduler.is_running(&key)
+                || self
+                    .scheduler
+                    .iter()
+                    .any(|(_, entry, _)| entry.conflicts(&task.actor))
+            {
                 continue;
             }
-            let claim_id = Uuid::new_v4().to_string();
+            let claim_id = self.scheduler.claim_id(&key);
             let grant = match self.work.client.claim(&task.id, &claim_id).await {
                 Ok(Some(grant)) => grant,
-                Ok(None) => continue,
+                Ok(None) => {
+                    self.scheduler.forget_claim(&key);
+                    continue;
+                }
                 Err(error) => {
+                    if error.contains("claim_lost") {
+                        self.scheduler.forget_claim(&key);
+                    }
                     warn!(%error, task_id = %task.id, "Board claim not granted");
                     continue;
                 }
             };
-            if write == read_only(&grant.kind)
-                || self
-                    .running
-                    .values()
-                    .any(|entry| entry.conflicts(&grant.actor, write))
+            if self
+                .scheduler
+                .iter()
+                .any(|(_, entry, _)| entry.conflicts(&grant.actor))
             {
-                // The assignment changed between the snapshot and claim.
-                let receipt = json!({"taskId":task.id,"claimId":claim_id,"epoch":grant.epoch});
-                if let Err(error) = self.work.client.call("BoardRelease", receipt).await {
-                    warn!(%error, "Board changed assignment could not be released");
-                }
+                // Another local job took the actor between the snapshot and claim.
+                self.release(&task.id, &claim_id, grant.epoch).await;
+                self.scheduler.forget_claim(&key);
                 continue;
             }
-            let cancel = self.stop.child_token();
+            let epoch = grant.epoch;
             let job = Job::Work {
-                task_id: task.id,
                 actor: grant.actor.clone(),
-                epoch: grant.epoch,
-                write,
-                cancel: cancel.clone(),
+                epoch,
             };
             let work = self.work.clone();
-            let handle = self
-                .jobs
-                .spawn(async move { work.run(grant, claim_id, cancel).await });
-            self.running.insert(handle.id(), job);
+            let run_claim = claim_id.clone();
+            let spawned = self
+                .scheduler
+                .spawn(key.clone(), job, move |cancel| async move {
+                    work.run(grant, run_claim, cancel).await
+                });
+            if !spawned {
+                warn!(task_id = %task.id, "Board task was not scheduled");
+                self.release(&task.id, &claim_id, epoch).await;
+                self.scheduler.forget_claim(&key);
+            }
         }
     }
 
@@ -391,6 +363,75 @@ impl Driver {
             }
         })
         .await;
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Driver {
+    type Session = BoardSession;
+
+    fn name(&self) -> &'static str {
+        "board"
+    }
+
+    async fn connect(&mut self) -> Result<BoardSession, String> {
+        let (stream, page) = match self.initial.take() {
+            Some(initial) => initial,
+            None => self.work.client.connect().await?,
+        };
+        Ok(BoardSession {
+            stream,
+            baseline: Some(page),
+        })
+    }
+
+    async fn refresh(&mut self, session: &mut BoardSession) -> Result<(), String> {
+        if let Some(page) = session.baseline.take() {
+            self.scan(page).await;
+        }
+        Ok(())
+    }
+
+    fn ready_before_baseline(&self) -> bool {
+        // Board server rejects BoardClaim until BoardConsumerReady(true) sets
+        // state.owns; the connect snapshot is still read before readiness.
+        true
+    }
+
+    async fn drive(&mut self, session: BoardSession) {
+        self.consume(session.stream).await;
+    }
+
+    async fn set_ready(&mut self, ready: bool) -> Result<(), String> {
+        if ready {
+            self.work.client.ready(true).await?;
+            self.connected.store(true, Ordering::Release);
+        } else {
+            self.connected.store(false, Ordering::Release);
+            // Shutdown during an active session is closed by BoardClose; keep
+            // the prior behavior of not blocking on readiness withdrawal.
+            if !self.stop.is_cancelled() {
+                self.work.client.ready(false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_shutdown(&mut self, timeout: Duration) -> usize {
+        self.stop.cancel();
+        let drained = self
+            .scheduler
+            .drain(timeout, |departure| Self::log_departure(&departure))
+            .await;
+        if drained.drained {
+            0
+        } else {
+            drained.remaining
+        }
+    }
+
+    fn reconnect_policy(&self) -> ReconnectPolicy {
+        ReconnectPolicy::keep()
     }
 }
 

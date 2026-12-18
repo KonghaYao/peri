@@ -6,14 +6,18 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use peri_acp_types::agents::AgentOverrides;
+use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::ports::AgentCatalogPort;
+use peri_acp_types::runtime::UnstampedEvent;
 use peri_acp_types::workflow::AgentExecutor;
 use peri_acp_types::workflow::ProgressEvent;
+use peri_agent::agent::profile::ExecutionProfile;
 use peri_agent::agent::workflow;
 use peri_agent::agent::workflow::WorkflowAgentContext;
 use peri_agent::agent::workflow::WorkflowAgentPromptBuilder;
 use peri_agent::agent::workflow::WorkflowModel;
 use peri_agent::agent::workflow::WorkflowModelFactory;
+use peri_agent::agent::workflow::WorkflowPublishHook;
 use peri_agent::agent::workflow::WorkflowSystemPromptFallback;
 use peri_agent::session::exec::executor_helpers::ForwarderLauncherFn;
 
@@ -205,6 +209,36 @@ pub(crate) fn project_workflow_system_prompt(
     template.render(&env, agent_catalog)
 }
 
+/// Workflow/Board 执行器把事件发布到父会话控制面的适配器。
+///
+/// 只有 Board contractor 需要把隐藏子会话的 Started/Stopped 与流式事件
+/// 送回主会话任务面板；普通 Workflow 的 `ExecutionProfile.publication`
+/// 保持 `None`（零额外事件）。
+pub(crate) fn workflow_publish_hook(
+    controller: &Arc<peri_controller::Controller>,
+) -> WorkflowPublishHook {
+    let controller = Arc::clone(controller);
+    Arc::new(
+        move |session_id: &str, source: &UnstampedEvent, event: &ExecutorEvent| {
+            controller.publish_event(session_id, source, event.clone());
+        },
+    ) as WorkflowPublishHook
+}
+
+/// 会话执行器装配输入。
+///
+/// Workflow 与 Board 共用 [`create_session_executor`] 的全部装配，只在这三项
+/// 上不同：进度事件通道、审批 broker 与 [`ExecutionProfile`]。两侧差异配置
+/// 分别在 `workspace_workflow` 与 `workspace_board` 中构造。
+pub(crate) struct Wiring {
+    /// 执行进度事件发送端（仅 Workflow 消费者消费）。
+    pub(crate) progress: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    /// 交互审批 broker（仅 Board 注入会话的 router）。
+    pub(crate) broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>>,
+    /// 执行面差异配置。
+    pub(crate) profile: ExecutionProfile,
+}
+
 /// Both consumers use the same model and frozen inputs. Passing an approval
 /// broker here never enables a disabled Workflow MCP instance.
 pub(crate) fn create_session_executor(
@@ -212,9 +246,13 @@ pub(crate) fn create_session_executor(
     cwd: &str,
     session_id: &str,
     frozen_data: &FrozenSessionData,
-    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
-    broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>>,
+    wiring: Wiring,
 ) -> Arc<dyn AgentExecutor> {
+    let Wiring {
+        progress: progress_tx,
+        broker,
+        profile,
+    } = wiring;
     let agent_catalog = Arc::clone(&cfg.agent_catalog);
     let prepared =
         crate::session::prepare_derived_environment(frozen_data, cwd, agent_catalog.as_ref());
@@ -246,7 +284,7 @@ pub(crate) fn create_session_executor(
         session_id: Some(session_id.to_string()),
         session_resources: Some(Arc::clone(&cfg.session_resources)),
         compact_config: Some(compact_config),
-        cancel: None,
+        profile,
         // H2：按 workflow 能力投影重建的冻结 prompt（不再复制主冻结 prompt）。
         system_prompt: Some(workflow_system_prompt),
         external_instructions: frozen_data.v2_frozen().external_instructions.clone(),
@@ -277,7 +315,6 @@ pub(crate) fn create_session_executor(
             frozen_data.runtime_env().cloned(),
         ),
         forwarder_launcher: build_workflow_forwarder_launcher(),
-        publish_hook: None,
         // Langfuse 观测：与迁移前一致（调用点均传 None，workflow agent 路径
         // 未启用遥测；注入面预留，未来接线经 LangfuseHooks 构造）。
         langfuse_hooks: None,
@@ -310,5 +347,62 @@ mod tests {
 
         assert_eq!(built.model_name, "workflow-model");
         assert_eq!(built.tier, None);
+    }
+
+    #[tokio::test]
+    async fn workflow_publish_hook_publishes_child_events_to_parent_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = peri_agent::resources::open_session_resources_with(Some(
+            directory.path().join("threads.db"),
+        ))
+        .await
+        .unwrap();
+        let controller = Arc::new(peri_controller::Controller::new(resources));
+        let mut subscription = controller.subscribe();
+
+        let hook = workflow_publish_hook(&controller);
+        let source = UnstampedEvent::new(
+            "turn-1",
+            "board-child-7",
+            None,
+            peri_acp_types::identity::EventDeliveryClass::Critical,
+        );
+        let origin = peri_acp_types::event::ChildEventStream::new(
+            "board-child-7".into(),
+            peri_acp_types::session::ExecutionBinding {
+                turn_id: peri_acp_types::session::TurnId::new(),
+                attempt_id: peri_acp_types::identity::AttemptId::new(),
+            },
+        );
+        let event = ExecutorEvent::SubagentStarted {
+            agent_name: "Board #7 · inspector".into(),
+            instance_id: "board-child-7".into(),
+            is_background: true,
+            parent_tool_call_id: None,
+        };
+        hook("board-parent", &source, &origin.wrap(event));
+
+        let message = subscription
+            .try_recv()
+            .expect("订阅可读")
+            .expect("enabled hook 必须发布事件");
+        assert_eq!(message.envelope.session_id, "board-parent");
+        let Some(ExecutorEvent::Originated(originated)) = message.event else {
+            panic!("发布事件必须保留 child origin 包裹");
+        };
+        assert_eq!(originated.origin.child_thread_id, "board-child-7");
+        assert!(matches!(
+            originated.event.as_ref(),
+            ExecutorEvent::SubagentStarted {
+                agent_name,
+                instance_id,
+                is_background: true,
+                ..
+            } if agent_name == "Board #7 · inspector" && instance_id == "board-child-7"
+        ));
+        assert!(
+            subscription.try_recv().expect("订阅可读").is_none(),
+            "单次发布不应产生额外事件"
+        );
     }
 }

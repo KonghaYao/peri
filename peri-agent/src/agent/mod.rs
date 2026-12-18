@@ -16,6 +16,7 @@ pub mod agent_model_bridge;
 pub use agent_model_bridge as model_bridge;
 pub mod agent_state;
 pub mod model_call;
+pub mod profile;
 pub mod react;
 pub mod session;
 pub mod stages;

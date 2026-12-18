@@ -1,4 +1,4 @@
-//! A session gets a view. The project owns the store, lock and deadline worker.
+//! A session gets a view. The project owns a database scope, lease and deadline worker.
 use crate::domain::{Domain, DomainError};
 use crate::factory::Factory;
 use sha2::{Digest, Sha256};
@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Weak,
+    },
 };
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
@@ -24,16 +27,21 @@ pub(crate) struct Binding {
     storage: Option<PathBuf>,
     pub session: String,
     token: String,
-    view: Mutex<View>,
+    closed: AtomicBool,
+    view: Mutex<Option<Arc<Project>>>,
 }
 
-#[derive(Default)]
-struct View {
-    closed: bool,
-    project: Option<Arc<Project>>,
+impl Binding {
+    pub(crate) fn ensure_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(invalid("board view is closed"));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Project {
+    slot: Arc<ProjectSlot>,
     pub domain: Domain,
     pub updates: watch::Sender<u64>,
     pub state: Mutex<State>,
@@ -45,13 +53,16 @@ pub(crate) struct State {
     // session so reconnecting one plan cannot steal another plan's executor.
     owners: HashMap<String, Weak<Binding>>,
     // Historical questions have no task lease. Keep them in the same
-    // workspace reader/writer and employee budgets as normal assignments.
+    // employee budget as normal assignments without serializing by task kind.
     answers: HashMap<String, (String, Weak<Binding>)>,
 }
 
 impl State {
     pub fn answering(&mut self) -> Vec<String> {
-        self.answers.retain(|_, (_, view)| view.strong_count() > 0);
+        // A canceled MCP response can leave an in-memory reservation after a
+        // durable answer. Reconcile it with the refreshed delivery queue.
+        self.answers
+            .retain(|_, (id, view)| view.strong_count() > 0 && self.factory.is_pending(id));
         self.answers.keys().cloned().collect()
     }
 
@@ -103,7 +114,8 @@ impl State {
     }
 }
 
-type Projects = HashMap<PathBuf, Weak<Project>>;
+type ProjectSlot = Mutex<Weak<Project>>;
+type Projects = HashMap<(PathBuf, String), Weak<ProjectSlot>>;
 static PROJECTS: LazyLock<Mutex<Projects>> = LazyLock::new(Mutex::default);
 
 impl fmt::Debug for BoardInstanceInput {
@@ -118,11 +130,7 @@ impl BoardInstanceInput {
     /// Only the host chooses the workspace and the consumer identity.
     #[must_use]
     pub fn new(root: PathBuf, session_id: String) -> Self {
-        Self::with_storage(
-            root,
-            session_id,
-            dirs::home_dir().map(|p| p.join(".peri").join("boards")),
-        )
+        Self::with_storage(root, session_id, dirs::home_dir().map(|p| p.join(".peri")))
     }
 
     pub(crate) fn with_storage(root: PathBuf, session: String, storage: Option<PathBuf>) -> Self {
@@ -131,6 +139,7 @@ impl BoardInstanceInput {
             storage,
             session,
             token: Uuid::new_v4().to_string(),
+            closed: AtomicBool::new(false),
             view: Mutex::default(),
         }))
     }
@@ -142,10 +151,8 @@ impl BoardInstanceInput {
 
     pub(crate) async fn project(&self) -> Result<Arc<Project>> {
         let mut view = self.0.view.lock().await;
-        if view.closed {
-            return Err(invalid("board view is closed"));
-        }
-        if let Some(project) = &view.project {
+        self.0.ensure_open()?;
+        if let Some(project) = view.as_ref() {
             return Ok(project.clone());
         }
         let data = self
@@ -166,21 +173,32 @@ impl BoardInstanceInput {
         // allow a project view to include the private store or its receipts.
         prepare_private_dir(data).await?;
         let data = tokio::fs::canonicalize(data).await?;
-        if data.starts_with(&root) || root.starts_with(&data) {
+        if data.starts_with(&root) {
             return Err(invalid(
                 "choose a workspace separate from the private Board directory",
             ));
         }
         let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
-        let dir = data.join(hex::encode(digest));
-        let mut projects = PROJECTS.lock().await;
-        projects.retain(|_, weak| weak.strong_count() > 0);
-        let project = match projects.get(&dir).and_then(Weak::upgrade) {
-            Some(project) => project,
-            None => {
-                let domain = Domain::open(&dir).await?;
-                let factory = Factory::open(&dir).await?;
+        let key = (data.join("board.sqlite"), hex::encode(digest));
+        // Keep SQLite waits and worker shutdown outside the global map lock.
+        let slot = {
+            let mut projects = PROJECTS.lock().await;
+            projects.retain(|_, weak| weak.strong_count() > 0);
+            let entry = projects.entry(key.clone()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let slot = Arc::new(ProjectSlot::default());
+                *entry = Arc::downgrade(&slot);
+                slot
+            })
+        };
+        let mut current = slot.lock().await;
+        let project = match current.upgrade() {
+            Some(project) if project.domain.running() => project,
+            _ => {
+                let domain = Domain::bind(&key.0, &key.1).await?;
+                let factory = Factory::open(&domain).await?;
                 let project = Arc::new(Project {
+                    slot: slot.clone(),
                     domain,
                     updates: watch::channel(0).0,
                     state: Mutex::new(State {
@@ -189,27 +207,35 @@ impl BoardInstanceInput {
                         answers: HashMap::new(),
                     }),
                 });
-                projects.insert(dir, Arc::downgrade(&project));
+                *current = Arc::downgrade(&project);
                 project
             }
         };
-        view.project = Some(project.clone());
+        *view = Some(project.clone());
         Ok(project)
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
+        // Losing the response must not strand a session or employee reservation.
+        let input = self.clone();
+        tokio::spawn(async move { input.close_view().await }).await?
+    }
+
+    async fn close_view(&self) -> Result<()> {
         let mut view = self.0.view.lock().await;
-        view.closed = true;
-        if let Some(project) = view.project.take() {
+        self.0.closed.store(true, Ordering::Release);
+        if let Some(project) = view.take() {
             let mut state = project.state.lock().await;
             state.release_answer(&self.0, None);
             if state.owns(&self.0) {
                 state.ready(&self.0, false)?;
             }
             drop(state);
-            let mut projects = PROJECTS.lock().await;
+            let mut current = project.slot.lock().await;
             if Arc::strong_count(&project) == 1 {
-                projects.retain(|_, p| !p.ptr_eq(&Arc::downgrade(&project)));
+                if current.ptr_eq(&Arc::downgrade(&project)) {
+                    *current = Weak::new();
+                }
                 project.domain.shutdown().await?;
             }
         }
@@ -228,3 +254,7 @@ async fn prepare_private_dir(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "input_test.rs"]
+mod tests;

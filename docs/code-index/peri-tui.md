@@ -382,5 +382,5 @@ TUI 生产时间入口统一经 `peri-time`：`kit/entry.rs` 的每日主题以�
 
 ## 内嵌 Board
 
-- `src/kit/board/` 负责 ACP 数据投影、布局和鼠标命中，主消息区与输入框分别保留滚动与草稿。标题整行点击切换，界面不依赖 MCP 包。
+- `src/kit/board/` 负责 ACP 数据投影、布局和鼠标命中，主消息区与输入框分别保留滚动与草稿。标题整行点击切换，收起时优先保留阻塞与进行中计数，窄宽回退到展开任务行同源的图标与配色，界面不依赖 MCP 包。
 - `cargo test -p peri-tui --lib board` 覆盖组件回归。真实鼠标、缩放与跨会话检查见 [P1-27](../verification/tui-integration-cases/13-panel-display.md)。

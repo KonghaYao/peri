@@ -38,6 +38,7 @@ struct StubPool {
     runtime: std::sync::OnceLock<Arc<WorkflowRuntime>>,
     subscribe_fails: bool,
     calls: Mutex<Vec<CallRecord>>,
+    events: Arc<Mutex<Vec<&'static str>>>,
     tasks_payload: Mutex<String>,
     /// 前 N 次回填投递返回通道错误（验证结果保留与重投）。
     backfill_failures: AtomicUsize,
@@ -51,6 +52,7 @@ impl StubPool {
             runtime: std::sync::OnceLock::new(),
             subscribe_fails,
             calls: Mutex::new(Vec::new()),
+            events: Arc::new(Mutex::new(Vec::new())),
             tasks_payload: Mutex::new(tasks_payload.to_string()),
             backfill_failures: AtomicUsize::new(0),
             _updates: Mutex::new(None),
@@ -106,6 +108,9 @@ impl McpPoolPort for StubPool {
         }
         match tool {
             "WorkflowConsumerReady" => {
+                if !arguments["ready"].as_bool().unwrap() {
+                    self.events.lock().unwrap().push("ready:false");
+                }
                 runtime.set_consumer_ready(arguments["ready"].as_bool().unwrap());
                 Ok("{}".into())
             }
@@ -352,6 +357,90 @@ async fn consumer_stop_returns_and_cancels() {
         !runtime.consumer_ready(),
         "停止后必须回落 not-ready（不再接受新启动）"
     );
+}
+
+/// 关闭顺序：先取消本地执行并收口，再发送 WorkflowConsumerReady(false)。
+/// 服务端 ready(false) 会结算 Executing 任务；若它先到，本地执行仍可能产生副作用。
+struct PendingExecutor {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+struct AbortProbe(Arc<Mutex<Vec<&'static str>>>);
+
+impl Drop for AbortProbe {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("executor:aborted");
+    }
+}
+
+#[async_trait]
+impl AgentExecutor for PendingExecutor {
+    async fn execute(&self, _params: AgentRunParams) -> AgentRunResult {
+        self.events.lock().unwrap().push("executor:started");
+        let _probe = AbortProbe(Arc::clone(&self.events));
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn stop_aborts_local_execution_before_withdrawing_workflow_readiness() {
+    let pool = Arc::new(StubPool::new(
+        false,
+        &task_payload("t-cancel-order", "run-cancel-order"),
+    ));
+    let events = Arc::clone(&pool.events);
+    let executor: Arc<dyn AgentExecutor> = Arc::new(PendingExecutor {
+        events: Arc::clone(&events),
+    });
+    let runtime = runtime_with(Arc::clone(&executor));
+    assert!(pool.runtime.set(runtime.clone()).is_ok());
+    let params = AgentRunParams {
+        run_id: "run-cancel-order".to_string(),
+        agent_id: 1,
+        prompt: "hello".to_string(),
+        schema: None,
+        model: None,
+        max_tokens: None,
+        agent_type: None,
+        isolation: None,
+        allowed_tools: None,
+        label: None,
+        phase: None,
+    };
+    let _ = runtime
+        .tasks()
+        .publish("t-cancel-order".to_string(), params);
+    let consumer = WorkflowTaskConsumer::start(
+        Arc::clone(&pool) as Arc<dyn McpPoolPort>,
+        runtime.bind_consumer_token(),
+        executor,
+        noop_tool_invoker(),
+        "session-cancel-order".to_string(),
+    );
+    assert!(wait_ready(&runtime, true).await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !events.lock().unwrap().contains(&"executor:started") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("task must enter local execution");
+
+    consumer.stop().await;
+    let log = events.lock().unwrap().clone();
+    let aborted = log
+        .iter()
+        .position(|event| *event == "executor:aborted")
+        .unwrap_or_else(|| panic!("local execution must be aborted: {log:?}"));
+    let ready_false = log
+        .iter()
+        .position(|event| *event == "ready:false")
+        .unwrap_or_else(|| panic!("readiness must be withdrawn: {log:?}"));
+    assert!(
+        aborted < ready_false,
+        "local execution must abort before WorkflowConsumerReady(false): {log:?}"
+    );
+    assert!(!runtime.consumer_ready());
 }
 
 // ─── 脚本工具任务消费（issue #407）─────────────────────────────────────────

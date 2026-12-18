@@ -1093,6 +1093,17 @@ pub trait AgentExecutor: Send + Sync {
     /// 执行单个 workflow agent，返回 AgentRunResult
     async fn execute(&self, params: AgentRunParams) -> AgentRunResult;
 
+    /// 执行单个 workflow agent，并追加宿主协议工具。
+    ///
+    /// 额外工具不受 definition/allowedTools 过滤，只用于执行协议本身。
+    async fn execute_with_tools(
+        &self,
+        params: AgentRunParams,
+        _tools: Vec<Box<dyn crate::tools::BaseTool>>,
+    ) -> AgentRunResult {
+        self.execute(params).await
+    }
+
     /// 本次执行实际解析到的硬上限与用量（宿主结算路径读取）。
     ///
     /// 默认未知：限额数值只由执行器在解析后给出，宿主不得自行推断或写死默认值。

@@ -1,3 +1,4 @@
+use crate::agent::profile::OutputMode;
 use crate::agent::stages::LoopResult;
 use crate::agent::workflow::agent::observation::RunStats;
 use crate::agent::workflow::agent::observation::WorkflowObservation;
@@ -245,6 +246,7 @@ fn run_projection_keeps_forwarder_failure_priority_and_cancel_terminal() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 200,
                 iteration_limit_source: peri_acp_types::workflow::IterationLimitSource::Default,
@@ -283,6 +285,7 @@ fn run_projection_keeps_forwarder_failure_priority_and_cancel_terminal() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 200,
                 iteration_limit_source: peri_acp_types::workflow::IterationLimitSource::Default,
@@ -319,6 +322,7 @@ fn run_projection_keeps_forwarder_failure_priority_and_cancel_terminal() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 200,
                 iteration_limit_source: peri_acp_types::workflow::IterationLimitSource::Default,
@@ -356,6 +360,7 @@ fn dead_result_reports_tokens_only_when_usage_was_reported() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 200,
                 iteration_limit_source: peri_acp_types::workflow::IterationLimitSource::Default,
@@ -544,6 +549,7 @@ fn interrupted_after_incomplete_close_reports_failure_telemetry() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 200,
                 iteration_limit_source: peri_acp_types::workflow::IterationLimitSource::Default,
@@ -613,6 +619,7 @@ fn formal_report_survives_compaction_and_cleanup_through_schema_projection() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 200,
                 iteration_limit_source: peri_acp_types::workflow::IterationLimitSource::Default,
@@ -645,6 +652,7 @@ fn iteration_exhaustion_reports_structured_reason_and_measured_usage() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 2,
                 iteration_limit_source:
@@ -683,6 +691,7 @@ fn completed_run_records_resolved_limit_and_measured_iterations() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 400,
                 iteration_limit_source:
@@ -710,6 +719,7 @@ fn non_limit_errors_keep_the_generic_dead_reason() {
             observation: &observation,
             params: &params,
             effective_model: "effective",
+            output: OutputMode::Envelope,
             execution_limits: super::AgentExecutionLimits {
                 iteration_limit: 400,
                 iteration_limit_source:
@@ -724,4 +734,38 @@ fn non_limit_errors_keep_the_generic_dead_reason() {
         matches!(&projected.result, AgentRunResult::Dead { reason, .. }
         if reason.as_deref() == Some("runagent-threw"))
     );
+}
+
+#[test]
+fn raw_output_projection_extracts_latest_plain_message() {
+    let session = Session::new(Arc::from("/unused"), FrozenContext::builder().build(), None);
+    session.transcript().write().append_batch(vec![
+        crate::messages::BaseMessage::ai(
+            "<workflow-result>{\"status\":\"passed\"}</workflow-result>",
+        ),
+        crate::messages::BaseMessage::ai("plain final answer"),
+    ]);
+    let params = params(None);
+    let observation = WorkflowObservation::new(&params, None, None);
+    let projected = super::project_run_result(
+        LoopResult::Completed,
+        Ok(()),
+        super::ProjectionInputs {
+            session: &session,
+            observation: &observation,
+            params: &params,
+            effective_model: "effective",
+            output: OutputMode::Raw,
+            execution_limits: super::AgentExecutionLimits {
+                iteration_limit: 200,
+                iteration_limit_source: peri_acp_types::workflow::IterationLimitSource::Default,
+                iterations_used: None,
+            },
+            started_at: Instant::now(),
+        },
+    );
+    let AgentRunResult::Ok { output, .. } = projected.result else {
+        panic!("completed raw output must project to Ok");
+    };
+    assert_eq!(output, json!("plain final answer"));
 }

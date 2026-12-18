@@ -572,8 +572,8 @@ dependencies = [
 
 [[package]]
 name = "board-access"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "board-core",
  "chrono",
@@ -585,8 +585,8 @@ dependencies = [
 
 [[package]]
 name = "board-client"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -603,8 +603,8 @@ dependencies = [
 
 [[package]]
 name = "board-core"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "chrono",
  "indexmap 2.14.0",
@@ -615,8 +615,8 @@ dependencies = [
 
 [[package]]
 name = "board-messages"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "base64 0.22.1",
  "board-access",
@@ -630,8 +630,8 @@ dependencies = [
 
 [[package]]
 name = "board-server"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -660,8 +660,8 @@ dependencies = [
 
 [[package]]
 name = "board-store"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "board-access",
  "board-core",
@@ -674,8 +674,8 @@ dependencies = [
 
 [[package]]
 name = "board-sync"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "base64 0.22.1",
  "board-access",
@@ -697,8 +697,8 @@ dependencies = [
 
 [[package]]
 name = "board-tasks"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "base64 0.22.1",
  "board-access",
@@ -4139,12 +4139,14 @@ dependencies = [
  "peri-mcp-common",
  "rmcp",
  "rs-board",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -6000,8 +6002,8 @@ dependencies = [
 
 [[package]]
 name = "rs-board"
-version = "0.90.0"
-source = "git+https://github.com/KonghaYao/rs-board?tag=v0.90.0#1ce607ef499c62f2e88c46aaf1bac28624ec6a66"
+version = "0.91.0"
+source = "git+https://github.com/KonghaYao/rs-board?tag=v0.91.0#bb96867a93293715fd99584f6795bc88e12a8367"
 dependencies = [
  "anyhow",
  "async-stream",

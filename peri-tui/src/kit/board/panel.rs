@@ -8,9 +8,7 @@ use super::{
 };
 use crate::kit::{atoms, mouse_router};
 use peri_theme::atoms::THEME_ATOM;
-use ratatui_kit::crossterm::event::{
-    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
-};
+use ratatui_kit::crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::{
     layout::{Constraint, Direction, Rect},
@@ -68,28 +66,6 @@ pub fn BoardPanel(props: &BoardPanelProps, mut hooks: Hooks) -> impl Into<AnyEle
                     }
                     _ => return EventResult::Ignored,
                 }
-                EventResult::Consumed
-            }
-            // A board reply has its own draft. It cannot enter the composer
-            // history or trigger a slash command, even while the agent runs.
-            Event::Key(key) if current.editor && BOARD.state().read().editing => {
-                if key.kind != KeyEventKind::Release {
-                    match key.code {
-                        KeyCode::Char(c)
-                            if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                        {
-                            BOARD.state().write().edit(Some(&c.to_string()));
-                        }
-                        KeyCode::Backspace => BOARD.state().write().edit(None),
-                        _ => {}
-                    }
-                }
-                EventResult::Consumed
-            }
-            Event::Paste(text) if current.editor && BOARD.state().read().editing => {
-                BOARD.state().write().edit(Some(&text));
                 EventResult::Consumed
             }
             _ => EventResult::Ignored,

@@ -3,7 +3,12 @@
 
 use std::sync::Arc;
 
+use peri_acp_types::event::{ChildEventStream, ExecutorEvent};
+use peri_acp_types::identity::{AttemptId, EventDeliveryClass};
 use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
+use peri_acp_types::runtime::UnstampedEvent;
+use peri_acp_types::session::{ExecutionBinding, TurnId};
+use peri_agent::agent::profile::{ChildAdmit, OutputMode, ProtocolTools, TerminatingTools};
 
 use super::workspace::SessionEnvironment;
 use crate::host::assemble;
@@ -367,4 +372,130 @@ async fn skill_catalog_waits_for_system_dependencies_only() {
         started.elapsed() < std::time::Duration::from_secs(1),
         "普通 MCP 未完成不得拖住技能读取"
     );
+}
+
+#[tokio::test]
+async fn workflow_wiring_uses_default_profile_and_progress_channel() {
+    let fixture = seam_fixture().await;
+    let environment = SessionEnvironment::assemble(&fixture.cfg, &fixture.cwd, "wiring-workflow")
+        .await
+        .unwrap()
+        .unwrap();
+    let (wiring, _events) = environment.workflow_wiring();
+    assert!(wiring.progress.is_some(), "Workflow 需要执行进度通道");
+    assert!(wiring.broker.is_none(), "Workflow 不注入审批 broker");
+    let profile = wiring.profile;
+    assert!(profile.publication.is_none(), "Workflow 不向父会话发布");
+    assert_eq!(profile.child.admit, ChildAdmit::None);
+    assert_eq!(profile.output, OutputMode::Envelope);
+    assert_eq!(
+        profile.protocol_tools,
+        ProtocolTools::default(),
+        "Workflow 保留全部注入协议工具终止的默认策略"
+    );
+    assert_eq!(
+        profile.protocol_tools.terminating,
+        TerminatingTools::AllInjected
+    );
+    assert!(profile.cancel.is_none());
+    assert!(!profile.cancel_token().is_cancelled());
+    assert!(environment.shutdown().await);
+}
+
+#[tokio::test]
+async fn board_wiring_uses_board_profile_and_session_broker() {
+    let fixture = seam_fixture().await;
+    let environment = SessionEnvironment::assemble(&fixture.cfg, &fixture.cwd, "wiring-board")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut subscription = environment.cfg.controller.subscribe();
+    let wiring = environment.board_wiring();
+    assert!(wiring.progress.is_none(), "Board 不消费 Workflow 进度通道");
+    let expected_broker: Arc<dyn peri_acp_types::interaction::UserInteractionBroker> =
+        environment.interaction_router().clone();
+    assert!(Arc::ptr_eq(
+        wiring
+            .broker
+            .as_ref()
+            .expect("Board 必须注入会话审批 broker"),
+        &expected_broker
+    ));
+    let profile = wiring.profile;
+    assert_eq!(profile.child.admit, ChildAdmit::Board);
+    assert_eq!(profile.output, OutputMode::Raw);
+    assert_eq!(profile.protocol_tools, ProtocolTools::board_submit());
+    assert!(profile.cancel.is_none());
+    assert!(!profile.cancel_token().is_cancelled());
+
+    let hook = profile
+        .publication
+        .clone()
+        .expect("Board wiring 必须向父会话发布子运行事件");
+    let source = UnstampedEvent::new(
+        "turn-1",
+        "board-child-7",
+        None,
+        EventDeliveryClass::Critical,
+    );
+    let origin = ChildEventStream::new(
+        "board-child-7".into(),
+        ExecutionBinding {
+            turn_id: TurnId::new(),
+            attempt_id: AttemptId::new(),
+        },
+    );
+    hook(
+        "board-parent",
+        &source,
+        &origin.wrap(ExecutorEvent::SubagentStarted {
+            agent_name: "Board #7 · inspector".into(),
+            instance_id: "board-child-7".into(),
+            is_background: true,
+            parent_tool_call_id: None,
+        }),
+    );
+    let message = subscription
+        .try_recv()
+        .expect("订阅可读")
+        .expect("Board wiring 必须把子事件发布到父会话");
+    assert_eq!(message.envelope.session_id, "board-parent");
+    assert!(environment.shutdown().await);
+}
+
+#[tokio::test]
+async fn shared_session_executor_assembly_accepts_both_wirings() {
+    let fixture = seam_fixture().await;
+    let environment =
+        SessionEnvironment::assemble(&fixture.cfg, &fixture.cwd, "wiring-shared-executor")
+            .await
+            .unwrap()
+            .unwrap();
+    let frozen = crate::session::executor::FrozenSessionData::from_frozen_parts(
+        peri_agent::session::FrozenContext::builder()
+            .system_prompt("FROZEN_SHARED_ASSEMBLY")
+            .date("1999-12-31")
+            .build(),
+        None,
+    );
+    let (workflow_wiring, _events) = environment.workflow_wiring();
+    let workflow_executor = crate::host::workflow_agent::create_session_executor(
+        &environment.cfg,
+        &fixture.cwd,
+        "wiring-shared-executor",
+        &frozen,
+        workflow_wiring,
+    );
+    let board_executor = crate::host::workflow_agent::create_session_executor(
+        &environment.cfg,
+        &fixture.cwd,
+        "wiring-shared-executor",
+        &frozen,
+        environment.board_wiring(),
+    );
+    assert!(
+        !Arc::ptr_eq(&workflow_executor, &board_executor),
+        "两种 wiring 必须分别组装为独立执行器"
+    );
+    assert!(environment.shutdown().await);
 }

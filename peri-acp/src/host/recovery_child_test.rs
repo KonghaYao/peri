@@ -564,6 +564,11 @@ async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebind
         assert!(token.is_cancelled());
         assert!(!states[&id].continuation_armed);
         assert!(outcome.continuation.is_none());
+        crate::host::requests::tests::recovery_tests::wait_for(
+            "Board consumer becomes ready after session start",
+            || async { environment.board_consumer_ready() },
+        )
+        .await;
         assert!(environment.board_consumer_ready());
         states.get_mut(&id).unwrap().cancel_token = None;
         crate::host::requests::session_lifecycle::handle_close(&request, &harness.cfg, &mut states)
@@ -573,12 +578,20 @@ async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebind
         assert!(!states.contains_key(&id));
     }
     harness.load_session(&id).await;
+    let environment = harness
+        .sessions
+        .lock()
+        .await
+        .get(&id)
+        .and_then(|state| state.environment.clone())
+        .expect("resumed session environment");
+    crate::host::requests::tests::recovery_tests::wait_for(
+        "resumed Board consumer becomes ready",
+        || async { environment.board_consumer_ready() },
+    )
+    .await;
     let mut states = harness.sessions.lock().await;
-    assert!(states[&id]
-        .environment
-        .as_ref()
-        .unwrap()
-        .board_consumer_ready());
+    assert!(environment.board_consumer_ready());
     assert!(harness
         .cfg
         .session_manager

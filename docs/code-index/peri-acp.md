@@ -1,6 +1,6 @@
 # peri-acp 代码索引
 
-更新：2026-12-14
+更新：2026-12-17
 
 部署能力从 `src/host/assemble/capability_policy.rs` 进入创建与恢复流程，配置错误直接拒绝。会话 Cron 的退役查询通过 `_peri/cron_activity` 只在进程内使用。
 
@@ -284,7 +284,7 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 | Host 任务所有权 | host/task_scope.rs | `HostTaskOwner` / `HostTaskSpawner`；生产 timeout driver + 测试 controlled phase driver |
 | 装配 | `host/assemble.rs` | `assemble_server_config`；`build_legacy_frozen_data` 按保存目录准备配置与插件输入；新建 MCP pool 在初始化前绑定 `ConfigSource` snapshot，host Langfuse 消费同快照的 observability；观测成功时安装指标出口，未配置时不安装、指标不落盘 |
 | stage 构建 | host/stage_builder.rs | `build_stage_context`：消费单一 `FrozenSessionData`，派生 frozen language/MetaHarness/date 与 Agent 装配输入，禁止从当轮 config 建第二事实源；frozen 中的项目指令正文来自 P4 内容准入期经 builtin `workspace` 实例读取的 `peri-instruction://workspace/{main|local}` 资源（`AgentsMdMiddleware` 为纯 adapter、不读盘） |
-| workflow 宿主面 | host/session_workflow_chain.rs + host/workflow_consumer.rs + host/requests/workflow.rs | 本地运行时路径（`create_session_workflow_chain` 经 `WorkflowAgentFactory` 端口装配 executor/runtime 链、`WorkflowTaskConsumer` 就绪屏障 + 订阅 `workflow://tasks`、`workflow_face_closed` 关闭集特例、`AcpServerConfig::workflow_middleware_factory`）；ACP 四 handler（`host/requests/workflow.rs`）经**会话池协议面**调用实例 `Workflow`/`WorkflowStatus`/`WorkflowKill` |
+| workflow 宿主面 | host/session_workflow_chain.rs + host/workflow_consumer.rs + host/requests/workflow.rs | 本地运行时路径（`create_session_workflow_chain` 经 `WorkflowAgentFactory` 端口装配 executor/runtime 链、`WorkflowTaskConsumer` 就绪屏障 + 订阅 `workflow://tasks`、`workflow_face_closed` 关闭集特例、`AcpServerConfig::workflow_middleware_factory`）；`create_session_executor` 经 `Wiring { progress, broker, profile }` 统一装配两侧执行器：`workspace_workflow.rs::workflow_wiring` 提供进度通道与默认 `ExecutionProfile`（不向父发布），`workspace_board.rs::board_wiring` 提供会话审批 broker 与 Board profile（父会话发布钩子 `workflow_publish_hook`、`ChildAdmit::Board`、`OutputMode::Raw`、`ProtocolTools::board_submit()`）；`run_id` 仅作身份与结算键，不驱动行为分支；ACP 四 handler（`host/requests/workflow.rs`）经**会话池协议面**调用实例 `Workflow`/`WorkflowStatus`/`WorkflowKill` |
 | 初始化 | host/requests/session_lifecycle.rs + dispatch/init.rs | `validate_initialize` 校验版本和客户端信息，`build_initialize_response` 公布能力。缺少 provider 时由 `host/stdio/auth_required_gate.rs` 返回配置指引。回归 `dispatch/init_test.rs`、`host/stdio/auth_required_gate_test.rs` |
 | stdio 部署 | host/stdio/ | `run_acp_stdio`（`StdioInput` → `assemble_stdio_config` → `run_acp_server_with_sessions`，业务处理走统一宿主）；常规配置缺 provider（非 `--settings-stdin`）时 `StdioAssembly::NeedsSetup` → `auth_required_gate::run_auth_required_gate`，在同一 `StdioTransport` 上只答 `initialize` 并以 `-32000` 拒绝 `session/*`；集成测试 `run_server_integration_test.rs`（initialize → session/new → 通知 wire 链路）与 `auth_required_gate_test.rs` |
 | ACP v2 stdio | host/stdio/v2/ | `V2Stdio`（`AcpTransport` 实现，`mod.rs`：入站版本协商与通知拦截、方法表、peer 请求门控、stdio 内部方法名）持 `HashMap<SessionId, Slot>`；`state.rs` 每 slot 的 `Attach`/epoch/`Foreground`/blocking 聚合与 epoch 校验，`lifecycle.rs` new/resume/close/delete 准入与结果投影（resume 先以 `Attaching` 建 slot，setup 期间的 session 元数据通知 hold 后冲刷），`list.rs` `session/list` 的 base64url keyset 游标编解码、`cwd` 后过滤连续取页（`limit` 是响应上限，每页只取仍缺条数）与宿主侧 `_peri/stdio-v2/session-list` 查询，`replay.rs` `_meta.periReplay` 回放/live 判别、每 setup attempt 的 replay 状态（失败交还可恢复）、被 hold 压掉的最终状态补发、每会话有界 deferred 队列与 setup 完成顺序（`replay_complete` 恰一次 → state 快照 → 响应 → 冲刷 deferred），`params.rs` initialize/prompt/setup 参数翻译，`capabilities.rs` client elicitation 捕获与 agent 能力广告，`errors.rs` v2 错误构造与常量的集中处（`-32000` 不出现，容量/背压与 busy `-32020`+`reason`，未知会话 `-32002`+`sessionId`；宿主 `-32010` 仅 close/delete 的 close-incomplete 透传，其余由 `host_failure` 归一化，见 `errors.rs`），`updates.rs` update 投影与 state_update，`prompts.rs` 每会话在途 prompt 准入（幂等键派生 messageId：`UUIDv5(ns, sessionId␟key)`，去重由存储的历史事实回答）；多会话由 `AcpTransport::allows_concurrent_sessions` 打开（stdio 允许并发附着，进程内连接单会话），宿主在 `host/acp_server_config.rs` 装配 `ConnectionContext::allow_concurrent_sessions`，`host/server_loop/server_loop.rs` 路由 `_peri/stdio-v2/session-list` 到 `list::handle`。回归 `host/stdio/v2/*_test.rs`（`test_harness.rs` 进程内 fake transport）与 `scripts/verification/acp_v2_stdio.py`（默认 schema fixture `scripts/verification/fixtures/acp-v2-schema.json`） |
@@ -323,12 +323,12 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 | 功能 | 文件 | 边界 |
 | --- | --- | --- |
 | Workflow 执行消费者 | `src/host/workflow_consumer.rs` | 资源读取 + 订阅发现；鉴权工具领取、就绪、回填；不持运行时/任务表引用；claimId 保证领取请求可重试 |
-| Workflow 会话装配 | `src/host/workspace_workflow.rs` | 绑定实例运行时与消费者令牌；启动 MCP 执行消费者及后台目录投影，实例与 Host 各持独立 TaskManager |
+| Workflow 会话装配 | `src/host/workspace_workflow.rs` | `workflow_wiring` 构建进度通道 + 默认执行 profile，与 Board 共用 `create_session_executor`；绑定实例运行时与消费者令牌；启动 MCP 执行消费者及后台目录投影，实例与 Host 各持独立 TaskManager |
 | Workflow 后台目录与终态 | `src/host/workflow_projection.rs` | `workflow://background-tasks` → Host 外部任务目录；异步投递 await 真实会话提交后才 `WorkflowCompletionAck`；取消经 `WorkflowKill`；关闭经 `WorkflowClose` 并确认最终投影 |
 | Cron 触发客户端 | `peri-agent/src/session/cron_events.rs` | Session 与 print 共用 MCP 消费者；失败保留、确认重试不重复本地交付 |
 
 ## 内嵌 Board
 
 - `src/session/frozen.rs` 的 `apply_board_flag_policy` 合并 `coordinator-v1`、能力关闭集与 Coordinator 槽位策略。`host/workspace/session_environment/policy.rs` 处理部署环境。
-- `src/host/workspace_board.rs` 为本地会话提供受信实例输入。`src/host/requests/board.rs` 将界面请求转为会话内的 builtin MCP 调用。
-- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol}.rs` 管理派工、续租、结算和交付。执行与关闭检查见 `cargo test -p peri-acp --lib board`。
+- `src/host/workspace_board.rs` 为本地会话提供受信实例输入，并经 `board_wiring` 构建 Board 执行器装配输入（子会话注册 Board、父会话事件发布、Raw 输出、BoardSubmit 终止、会话审批 broker）。`src/host/requests/board.rs` 将界面请求转为会话内的 builtin MCP 调用。
+- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol,submit}.rs` 管理派工、续租、结算和交付；一次扫描按本地上限依次认领多个无依赖任务并并发运行，同演员冲突复用 `peri_mcp_board::actors_conflict`，不按 kind 区分读写并发；`submit.rs` 是宿主注入的 BoardSubmit 协议工具，以当前认领回填 BoardResult 并复用包内结算。执行与关闭检查见 `cargo test -p peri-acp --lib board`。

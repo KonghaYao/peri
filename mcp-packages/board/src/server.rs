@@ -1,4 +1,5 @@
 use crate::{
+    domain::actors_conflict,
     factory::{COORDINATOR, HUMAN},
     input::{invalid, BoardInstanceInput, Result as BoardResult},
     schema,
@@ -82,11 +83,16 @@ impl BoardMcpServer {
         {
             return Err(invalid("reserved board metadata"));
         }
+        if name == "BoardStatus" && args["view"] == "result" && caller != Caller::Coordinator {
+            return Err(invalid("unauthorized board result view"));
+        }
         let project = self.input.project().await?;
         let mut state = project.state.lock().await;
         let binding = &self.input.0;
+        binding.ensure_open()?;
         let session = binding.session.as_str();
         let domain = &project.domain;
+        state.factory.refresh_if_needed(domain).await?;
         args["_session"] = json!(session);
         args["_employees"] = state.factory.employees();
         if matches!(name, "BoardPoll" | "BoardClaim") {
@@ -109,6 +115,10 @@ impl BoardMcpServer {
                 let ready = args["ready"]
                     .as_bool()
                     .ok_or_else(|| invalid("missing ready flag"))?;
+                if ready {
+                    // A replaced owner cannot advertise itself as ready.
+                    domain.transact(|_, _| Ok(())).await?;
+                }
                 state.ready(binding, ready)?;
                 return Ok(json!({"ready":ready}));
             }
@@ -131,10 +141,8 @@ impl BoardMcpServer {
             "BoardPoll" => {
                 let mut result = domain.call(name, &args, COORDINATOR).await?;
                 state.factory.poll(domain, session, &mut result).await?;
-                let writer = result["_writer"] == true;
                 let busy = result["_busy"].take();
                 if let Some(fields) = result.as_object_mut() {
-                    fields.remove("_writer");
                     fields.remove("_busy");
                 }
                 if let Some(items) = result["deliveries"].as_array_mut() {
@@ -143,13 +151,13 @@ impl BoardMcpServer {
                         else {
                             return true;
                         };
-                        !writer
-                            && !busy
-                                .as_array()
-                                .is_some_and(|list| list.iter().any(|v| v == actor))
-                            && item["id"]
-                                .as_str()
-                                .is_some_and(|id| state.reserve_answer(actor, id, binding))
+                        !busy.as_array().is_some_and(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .any(|busy| actors_conflict(busy, actor))
+                        }) && item["id"]
+                            .as_str()
+                            .is_some_and(|id| state.reserve_answer(actor, id, binding))
                     });
                 }
                 return Ok(result);

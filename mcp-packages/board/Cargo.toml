@@ -7,6 +7,8 @@ license = "Apache-2.0"
 
 [dependencies]
 rs-board.workspace = true
+rusqlite = { version = "0.32.1", features = ["bundled", "blob"] }
+tracing.workspace = true
 base64 = "0.22"
 hex = "0.4"
 dirs.workspace = true
@@ -19,4 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 uuid.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true

@@ -37,9 +37,12 @@ use peri_mcp_workflow::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
+
+use super::task_consumer::jobs::{select_cancel, Scheduler};
+use super::task_consumer::retry::{until_cancelled, RetryPolicy};
+use super::task_consumer::runner::{self, Backend, ReconnectPolicy, DRAIN_TIMEOUT};
 
 /// builtin workflow 实例名（池内寻址）。
 const WORKFLOW_INSTANCE: &str = "workflow";
@@ -50,12 +53,8 @@ const TOOL_RESULT_TOOL: &str = "WorkflowToolResult";
 /// `InvocationOrigin::Host { namespace: "workflow" }` 的调用序号权威（进程内单调；
 /// 只作执行身份的表达，不参与安全裁决）。
 static WORKFLOW_TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
-/// 订阅重建的初始退避。
-const RESUBSCRIBE_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-/// 订阅重建退避上界（实例初始化中 / 重连期间不空转）。
-const RESUBSCRIBE_MAX_BACKOFF: Duration = Duration::from_secs(5);
-/// 关闭时等待在飞执行收口的上界；超时强制中止并记录（design §5.5 第 ②/④ 步）。
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 回填投递的初始退避（线性增长，上界见 `BACKFILL_MAX_BACKOFF`）。
+const BACKFILL_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// 回填投递的退避上界。结果在服务器接受前一直保留：通道恢复后继续重投，
 /// 不重新执行工具。
 const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -112,7 +111,21 @@ impl WorkflowTaskConsumer {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
-            run(pool, token, executor, tool_invoker, session_id, task_cancel).await;
+            let mut backend = WorkflowBackend {
+                pool,
+                token,
+                executor,
+                tool_invoker,
+                session_id: session_id.clone(),
+                root: task_cancel.clone(),
+                active: None,
+            };
+            runner::run(&mut backend, &task_cancel).await;
+            debug!(
+                target: "workflow.consumer",
+                session_id = %session_id,
+                "workflow task consumer stopped"
+            );
         });
         Self { cancel, handle }
     }
@@ -140,207 +153,145 @@ impl Drop for WorkflowTaskConsumer {
     }
 }
 
-/// 消费者主循环：绑定令牌 → 订阅 → 消费 → 订阅终止后退避重建。
-async fn run(
+/// 当前订阅会话的在飞执行集合；订阅结束/关闭时整体取消并有界收口。
+struct ActiveWorkflowSession {
+    cancel: CancellationToken,
+    scheduler: Scheduler<(String, String), ()>,
+}
+
+/// Workflow 消费者适配：MCP 资源订阅 + 基线/增量扫描 + 按种类分派执行与回填。
+struct WorkflowBackend {
     pool: Arc<dyn McpPoolPort>,
     token: String,
     executor: Arc<dyn AgentExecutor>,
     tool_invoker: Arc<dyn WorkflowToolInvoker>,
     session_id: String,
-    cancel: CancellationToken,
-) {
-    // 令牌绑定先于订阅：回填授权（`consumer_bound`）与就绪位（`consumer_ready`）是两条
-    // 独立判定；绑定幂等（重复返回同一令牌）。
-    let mut backoff = RESUBSCRIBE_INITIAL_BACKOFF;
-    let mut announced = false;
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        match tokio::select! {
-            biased;
-            // 建立订阅可能等待实例侧就绪（有界）：会话关闭不等满超时。
-            _ = cancel.cancelled() => break,
-            subscription = pool.subscribe_instance_resource(WORKFLOW_INSTANCE, TASKS_URI) => {
-                subscription
-            }
-        } {
-            Ok(subscription) => {
-                backoff = RESUBSCRIBE_INITIAL_BACKOFF;
-                if announced {
-                    info!(
-                        target: "workflow.consumer",
-                        session_id = %session_id,
-                        "workflow task subscription re-established"
-                    );
-                }
-                announced = false;
-                drive(
-                    &pool,
-                    &executor,
-                    &tool_invoker,
-                    &session_id,
-                    &token,
-                    subscription,
-                    &cancel,
-                )
-                .await;
-                // 订阅终止（实例重连 / 移除 / 池释放）：就绪位回落，重建后再置位。
-                let _ = set_ready(&pool, &token, false).await;
-            }
-            Err(error) => {
-                let _ = set_ready(&pool, &token, false).await;
-                if !announced {
-                    announced = true;
-                    warn!(
-                        target: "workflow.consumer",
-                        session_id = %session_id,
-                        error = %error,
-                        "workflow task subscription unavailable; retrying"
-                    );
-                } else {
-                    debug!(
-                        target: "workflow.consumer",
-                        session_id = %session_id,
-                        error = %error,
-                        "workflow task subscription still unavailable"
-                    );
-                }
-            }
-        }
-        if !sleep_or_cancel(&cancel, backoff).await {
-            break;
-        }
-        backoff = (backoff * 2).min(RESUBSCRIBE_MAX_BACKOFF);
-    }
-    let _ = set_ready(&pool, &token, false).await;
-    debug!(target: "workflow.consumer", session_id = %session_id, "workflow task consumer stopped");
+    root: CancellationToken,
+    active: Option<ActiveWorkflowSession>,
 }
 
-/// 单条订阅的生命周期：基线 → 置就绪 → 增量唤醒 → 收口在飞执行。
-async fn drive(
-    pool: &Arc<dyn McpPoolPort>,
-    executor: &Arc<dyn AgentExecutor>,
-    tool_invoker: &Arc<dyn WorkflowToolInvoker>,
-    session_id: &str,
-    token: &str,
-    mut subscription: McpResourceSubscription,
-    cancel: &CancellationToken,
-) {
-    let mut inflight: JoinSet<()> = JoinSet::new();
-    let drive_cancel = cancel.child_token();
-    let mut executions = std::collections::HashMap::new();
-    let mut claims = std::collections::HashMap::new();
-    let mut poll = tokio::time::interval(Duration::from_millis(250));
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // A replaced subscription cannot leave abandoned executing claims behind.
-    if set_ready(pool, token, false).await.is_err() {
-        return;
+enum DriveEvent {
+    Wake(Option<String>),
+    Tick,
+    Departure(Option<tokio::task::JoinError>),
+}
+
+impl WorkflowBackend {
+    async fn scan_active(&mut self) -> Result<(), String> {
+        let Self {
+            pool,
+            token,
+            executor,
+            tool_invoker,
+            active,
+            ..
+        } = self;
+        let active = active.as_mut().expect("active workflow session");
+        let ActiveWorkflowSession { cancel, scheduler } = active;
+        scan(pool, executor, tool_invoker, token, scheduler, cancel).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for WorkflowBackend {
+    type Session = McpResourceSubscription;
+
+    fn name(&self) -> &'static str {
+        "workflow"
     }
 
-    // 订阅确认后立即 read 建立基线（design §4.3 第 1 步）。基线失败不置就绪：
-    // 句柄随本函数返回 drop（注销订阅），由外层退避重建。
-    if let Err(error) = scan(
-        pool,
-        executor,
-        tool_invoker,
-        token,
-        &mut inflight,
-        &mut executions,
-        &mut claims,
-        &drive_cancel,
-    )
-    .await
-    {
-        warn!(
-            target: "workflow.consumer",
-            session_id,
-            error = %error,
-            "workflow task baseline read failed; consumer stays not-ready"
-        );
-        return;
+    async fn connect(&mut self) -> Result<McpResourceSubscription, String> {
+        let subscription = self
+            .pool
+            .subscribe_instance_resource(WORKFLOW_INSTANCE, TASKS_URI)
+            .await?;
+        let cancel = self.root.child_token();
+        let scheduler = Scheduler::new(cancel.clone(), None);
+        self.active = Some(ActiveWorkflowSession { cancel, scheduler });
+        Ok(subscription)
     }
-    if set_ready(pool, token, true).await.is_err() {
-        return;
-    }
-    info!(
-        target: "workflow.consumer",
-        session_id,
-        "workflow task consumer ready"
-    );
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            wake = subscription.next() => match wake {
-                Some(uri) if uri == TASKS_URI => {
-                    if let Err(error) = scan(
-                        pool, executor, tool_invoker, token, &mut inflight, &mut executions, &mut claims, &drive_cancel,
-                    )
-                    .await
-                    {
+    async fn refresh(&mut self, _session: &mut McpResourceSubscription) -> Result<(), String> {
+        self.scan_active().await
+    }
+
+    async fn drive(&mut self, mut subscription: McpResourceSubscription) {
+        let mut poll = tokio::time::interval(Duration::from_millis(250));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let event = {
+                let active = self.active.as_mut().expect("active workflow session");
+                tokio::select! {
+                    biased;
+                    wake = subscription.next() => DriveEvent::Wake(wake),
+                    _ = poll.tick() => DriveEvent::Tick,
+                    departure = active.scheduler.join_next(), if active.scheduler.has_jobs() => {
+                        DriveEvent::Departure(departure.and_then(|departure| departure.outcome.err()))
+                    },
+                }
+            };
+            match event {
+                DriveEvent::Wake(Some(uri)) if uri == TASKS_URI => {
+                    if let Err(error) = self.scan_active().await {
                         // 通知只是唤醒信号：单次读取失败不改变就绪位，下一次唤醒重试。
                         warn!(
                             target: "workflow.consumer",
-                            session_id,
+                            session_id = %self.session_id,
                             error = %error,
                             "workflow task scan failed; next wake-up retries"
                         );
                     }
                 }
-                Some(_) => {}
-                None => break,
-            },
-            _ = poll.tick() => {
-                if let Err(error) = scan(pool, executor, tool_invoker, token, &mut inflight, &mut executions, &mut claims, &drive_cancel).await {
-                    warn!(%error, "workflow task reconciliation failed");
-                    break;
+                DriveEvent::Wake(Some(_)) => {}
+                DriveEvent::Wake(None) => break,
+                DriveEvent::Tick => {
+                    if let Err(error) = self.scan_active().await {
+                        warn!(%error, "workflow task reconciliation failed");
+                        break;
+                    }
                 }
-            },
-            Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
-                if let Err(error) = joined {
+                DriveEvent::Departure(Some(error)) => {
                     warn!(
                         target: "workflow.consumer",
-                        session_id,
+                        session_id = %self.session_id,
                         error = %error,
                         "workflow task execution panicked"
                     );
                 }
+                DriveEvent::Departure(None) => {}
             }
         }
     }
 
-    drive_cancel.cancel();
-    // 收口：在飞执行的子令牌随父取消传导；有界等待，超时强制中止并记录。
-    if tokio::time::timeout(DRAIN_TIMEOUT, async {
-        while inflight.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        warn!(
-            target: "workflow.consumer",
-            session_id,
-            inflight = inflight.len(),
-            "workflow task executions did not drain in time; aborting"
-        );
-        inflight.abort_all();
-        while inflight.join_next().await.is_some() {}
+    async fn set_ready(&mut self, ready: bool) -> Result<(), String> {
+        set_ready(&self.pool, &self.token, ready).await
+    }
+
+    async fn on_shutdown(&mut self, timeout: Duration) -> usize {
+        let Some(mut active) = self.active.take() else {
+            return 0;
+        };
+        active.cancel.cancel();
+        let outcome = active.scheduler.drain(timeout, |_| {}).await;
+        if outcome.drained {
+            0
+        } else {
+            outcome.remaining
+        }
+    }
+
+    fn reconnect_policy(&self) -> ReconnectPolicy {
+        ReconnectPolicy::cancel()
     }
 }
 
 /// 读取任务基线并对可 claim 的任务登记执行（幂等：重复扫描由唯一 claim 吸收）。
-// 消费者装配面：端口、任务表状态与取消逐项注入；分组会与调用点的可变借用冲突。
-#[allow(clippy::too_many_arguments)]
 async fn scan(
     pool: &Arc<dyn McpPoolPort>,
     executor: &Arc<dyn AgentExecutor>,
     tool_invoker: &Arc<dyn WorkflowToolInvoker>,
     token: &str,
-    inflight: &mut JoinSet<()>,
-    executions: &mut std::collections::HashMap<(String, String), CancellationToken>,
-    claims: &mut std::collections::HashMap<(String, String), String>,
+    scheduler: &mut Scheduler<(String, String), ()>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let payload = pool
@@ -353,26 +304,17 @@ async fn scan(
         .iter()
         .map(|task| (task.run_id.clone(), task.task_id.clone()))
         .collect();
-    executions.retain(|key, cancellation| {
-        if active.contains(key) {
-            true
-        } else {
-            cancellation.cancel();
-            false
-        }
-    });
-    claims.retain(|key, _| active.contains(key));
+    scheduler.retain_running(|key| active.contains(key));
+    scheduler.retain_claims(|key| active.contains(key));
     for task in page.active_tasks {
         if cancel.is_cancelled() {
             break;
         }
         let key = (task.run_id.clone(), task.task_id.clone());
-        if executions.contains_key(&key) {
+        if scheduler.is_running(&key) {
             continue;
         }
-        let claim_id = claims
-            .entry(key.clone())
-            .or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        let claim_id = scheduler.claim_id(&key);
         let payload = pool
             .call_instance_tool(
                 WORKFLOW_INSTANCE,
@@ -384,27 +326,25 @@ async fn scan(
         let record: Option<WorkflowTaskRecord> = serde_json::from_str(&payload)
             .map_err(|error| format!("invalid workflow claim: {error}"))?;
         if let Some(record) = record {
-            let task_cancel = cancel.child_token();
-            executions.insert(key, task_cancel.clone());
             let pool = Arc::clone(pool);
             let executor = Arc::clone(executor);
             let tool_invoker = Arc::clone(tool_invoker);
             let token = token.to_string();
             // 按任务种类分派：agent 走引擎执行器，tool 走会话 canonical 调用管线。
             // 两条路径共用同一 claim / 终态回填 / 取消语义。
-            match record.kind() {
+            let spawned = match record.kind() {
                 WorkflowTaskKind::Agent => {
-                    inflight.spawn(async move {
+                    scheduler.spawn(key, (), move |task_cancel| async move {
                         execute_and_backfill(pool, executor, token, record, task_cancel).await;
-                    });
+                        Ok::<(), String>(())
+                    })
                 }
-                WorkflowTaskKind::Tool => {
-                    inflight.spawn(async move {
-                        invoke_tool_and_backfill(pool, tool_invoker, token, record, task_cancel)
-                            .await;
-                    });
-                }
-            }
+                WorkflowTaskKind::Tool => scheduler.spawn(key, (), move |task_cancel| async move {
+                    invoke_tool_and_backfill(pool, tool_invoker, token, record, task_cancel).await;
+                    Ok::<(), String>(())
+                }),
+            };
+            debug_assert!(spawned, "workflow task key was not running before spawn");
         }
     }
     Ok(())
@@ -429,11 +369,11 @@ async fn execute_and_backfill(
         );
         return;
     };
-    let result = tokio::select! {
-        biased;
-        // kill / 会话关闭：任务表已由取消路径提交 `cancelled` 终态（唯一提交点），
-        // 执行侧只负责停止，不重复结算（迟到回填由任务表幂等吸收）。
-        _ = task_cancel.cancelled() => {
+    let result = match select_cancel(&task_cancel, executor.execute(params)).await {
+        Some(result) => result,
+        None => {
+            // kill / 会话关闭：任务表已由取消路径提交 `cancelled` 终态（唯一提交点），
+            // 执行侧只负责停止，不重复结算（迟到回填由任务表幂等吸收）。
             debug!(
                 target: "workflow.consumer",
                 run_id = %run_id,
@@ -442,7 +382,6 @@ async fn execute_and_backfill(
             );
             return;
         }
-        result = executor.execute(params) => result,
     };
     let result_value = match serde_json::to_value(&result) {
         Ok(value) => value,
@@ -546,70 +485,66 @@ async fn backfill_task(
 ) {
     let mut meta = Map::new();
     meta.insert(WORKFLOW_CONSUMER_META_KEY.to_string(), Value::String(token));
-    let mut attempt: u64 = 0;
-    loop {
-        if task_cancel.is_cancelled() {
-            return;
-        }
-        attempt = attempt.saturating_add(1);
-        match pool
-            .call_instance_tool(
-                WORKFLOW_INSTANCE,
-                backfill_tool,
-                arguments.clone(),
-                Some(Value::Object(meta.clone())),
-            )
-            .await
-        {
-            Ok(_) => {
-                debug!(
-                    target: "workflow.consumer",
-                    run_id = %run_id,
-                    task_id = %task_id,
-                    backfill_tool,
-                    attempt,
-                    "workflow task result delivered"
-                );
-                return;
-            }
-            Err(error) => {
-                let backoff = Duration::from_millis(250 * attempt.min(20));
-                if attempt == 1 {
-                    warn!(
-                        target: "workflow.consumer",
-                        run_id = %run_id,
-                        task_id = %task_id,
-                        backfill_tool,
-                        error = %error,
-                        "workflow task result delivery failed; retaining the computed \
-                         outcome and retrying until accepted"
-                    );
-                } else {
+    let policy = RetryPolicy::linear(BACKFILL_INITIAL_BACKOFF, BACKFILL_MAX_BACKOFF);
+    let pool_ref = &pool;
+    let backfill_tool_ref = backfill_tool;
+    let arguments_ref = &arguments;
+    let meta_ref = &meta;
+    let run_id_ref = run_id;
+    let task_id_ref = task_id;
+    let _ = until_cancelled(policy, task_cancel, move |attempt| {
+        let pool = pool_ref;
+        let arguments = arguments_ref;
+        let meta = meta_ref;
+        async move {
+            match pool
+                .call_instance_tool(
+                    WORKFLOW_INSTANCE,
+                    backfill_tool_ref,
+                    arguments.clone(),
+                    Some(Value::Object(meta.clone())),
+                )
+                .await
+            {
+                Ok(_) => {
                     debug!(
                         target: "workflow.consumer",
-                        run_id = %run_id,
-                        task_id = %task_id,
-                        backfill_tool,
+                        run_id = %run_id_ref,
+                        task_id = %task_id_ref,
+                        backfill_tool = backfill_tool_ref,
                         attempt,
-                        error = %error,
-                        "workflow task result delivery retry failed"
+                        "workflow task result delivered"
                     );
+                    Ok(())
                 }
-                if !sleep_or_cancel(task_cancel, backoff.min(BACKFILL_MAX_BACKOFF)).await {
-                    return;
+                Err(error) => {
+                    if attempt == 1 {
+                        warn!(
+                            target: "workflow.consumer",
+                            run_id = %run_id_ref,
+                            task_id = %task_id_ref,
+                            backfill_tool = backfill_tool_ref,
+                            error = %error,
+                            "workflow task result delivery failed; retaining the computed \
+                             outcome and retrying until accepted"
+                        );
+                    } else {
+                        debug!(
+                            target: "workflow.consumer",
+                            run_id = %run_id_ref,
+                            task_id = %task_id_ref,
+                            backfill_tool = backfill_tool_ref,
+                            attempt,
+                            error = %error,
+                            "workflow task result delivery retry failed"
+                        );
+                    }
+                    Err(error)
                 }
             }
         }
-    }
-}
-
-/// 可取消的退避等待；返回 `false` = 已取消。
-async fn sleep_or_cancel(cancel: &CancellationToken, backoff: Duration) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => false,
-        _ = tokio::time::sleep(backoff) => true,
-    }
+    })
+    .await;
 }
 
 fn consumer_meta(token: &str) -> Value {

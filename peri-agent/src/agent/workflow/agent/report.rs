@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
+use crate::agent::profile::OutputMode;
 use crate::messages::BaseMessage;
 use crate::session::Session;
 
 const OPEN: &str = "<workflow-result>";
 const CLOSE: &str = "</workflow-result>";
 
-pub(super) fn assignment_prompt(prompt: &str) -> String {
+pub(crate) fn assignment_prompt(prompt: &str) -> String {
     format!(
         "{prompt}\n\nWorkflow handoff protocol: publish the final assignment report as an entire \
          assistant message enclosed in {OPEN} and {CLOSE}. Put only the requested result inside \
@@ -72,6 +73,34 @@ pub(super) fn extract_output(session: &Arc<Session>) -> String {
             .map(|message| message.content()),
     )
 }
+
+pub(super) fn extract_output_for(session: &Arc<Session>, mode: OutputMode) -> String {
+    match mode {
+        OutputMode::Envelope => extract_output(session),
+        OutputMode::Raw => extract_plain_output(session),
+    }
+}
+
+/// Raw output keeps the latest visible assistant text verbatim, including text
+/// that resembles a workflow-result envelope. Excluded and inherited entries
+/// follow the same visibility boundary as the Envelope fallback.
+fn extract_plain_output(session: &Arc<Session>) -> String {
+    let transcript = session.transcript();
+    let transcript = transcript.read();
+    transcript.entries()[transcript.ancestor_len()..]
+        .iter()
+        .filter(|entry| !transcript.flags(entry.id()).excluded)
+        .filter_map(|entry| entry.as_message())
+        .rev()
+        .filter(|message| matches!(message, BaseMessage::Ai { .. }))
+        .map(|message| message.content())
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[path = "report_test.rs"]
+mod report_tests;
 
 #[cfg(test)]
 mod tests {

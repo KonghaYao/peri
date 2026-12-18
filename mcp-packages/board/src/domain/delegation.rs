@@ -1,13 +1,12 @@
 //! Employees can attach bounded, read-only research to their own plan.
 //! A follow-up cannot extend its mandate, fork again, or count as a review.
-//! Persist the proposed rows with the settlement intent. Materialize them
-//! only after the SDK confirms completion of that exact parent epoch.
+//! Create the authorized batch after settling its parent in the same transaction.
 use super::{
     actor_id, invalid,
     journal::Receipt,
-    label, meta,
+    label,
     routing::{employment, review},
-    Operation, Result, KEY, PLAN, SESSION,
+    Result, KEY, PLAN, SESSION,
 };
 use rs_board::{Message, TaskState};
 use serde::{Deserialize, Serialize};
@@ -53,9 +52,14 @@ pub(super) fn parse(root: &Message, state: TaskState, value: &Value) -> Result<V
     Ok(rows)
 }
 
-fn payload(parent: &Message, grant: &Receipt, claim_key: &str) -> Result<Value> {
+pub(super) fn payload(
+    parent: &Message,
+    grant: &Receipt,
+    claim_key: &str,
+    follow_ups: &[FollowUp],
+) -> Result<Value> {
     let mut rows = Vec::new();
-    for (i, follow) in grant.follow_ups.iter().enumerate() {
+    for (i, follow) in follow_ups.iter().enumerate() {
         let name = format!("peri-child-{}-{}-{i}", parent.id, grant.epoch);
         let employee = matches!(follow.target, Target::Employee);
         let mut row = json!({
@@ -71,43 +75,4 @@ fn payload(parent: &Message, grant: &Receipt, claim_key: &str) -> Result<Value> 
         rows.push(row);
     }
     Ok(json!({"channel":parent.channel,"id":format!("follow-{claim_key}"),"tasks":rows}))
-}
-
-impl Operation<'_> {
-    pub(super) async fn finish_delegations(&mut self) -> Result<()> {
-        let mut committed = Vec::new();
-        for (claim_key, grant) in &self.journal.claims {
-            if grant.follow_ups.is_empty() {
-                continue;
-            }
-            let root = self.task(&grant.task_id).await?;
-            if label(&root, SESSION) != self.session {
-                continue;
-            }
-            let task = meta(&root)?;
-            if task.epoch == grant.epoch && !self.journal.canceled(&root) {
-                match task.state {
-                    TaskState::Claimed => continue,
-                    TaskState::Completed => {
-                        let batch = payload(&root, grant, claim_key)?;
-                        self.client
-                            .as_profile(&grant.actor)
-                            .send("/tasks/batch", batch)
-                            .await?;
-                    }
-                    _ => {}
-                }
-            }
-            committed.push(claim_key.clone());
-        }
-        if !committed.is_empty() {
-            for key in committed {
-                if let Some(receipt) = self.journal.claims.get_mut(&key) {
-                    receipt.follow_ups.clear();
-                }
-            }
-            self.files.write(&self.journal).await?;
-        }
-        Ok(())
-    }
 }

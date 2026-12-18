@@ -1,5 +1,5 @@
 //! Pure, cell-based layout. Truncation and click intervals use the same widths.
-use super::{Action, Page, STATES, Tab, View};
+use super::{Action, Page, STATES, Tab, TaskSort, View};
 use crate::i18n::tr;
 use peri_acp_types::board::{Message, Task};
 use peri_theme::semantic::SemanticTokens;
@@ -14,7 +14,6 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Default)]
 pub(super) struct Targets {
     pub generation: u64,
-    pub editor: bool,
     clicks: Vec<(usize, Range<usize>, Action)>,
     scroll: Vec<(Range<usize>, bool, usize)>,
 }
@@ -34,7 +33,7 @@ impl Targets {
             return;
         };
         let page = if *detail {
-            &mut view.thread
+            &mut view.detail_page
         } else {
             view.current_page_mut()
         };
@@ -149,6 +148,71 @@ fn state_name(state: &str) -> String {
     }
 }
 
+fn state_marker(state: &str, c: SemanticTokens) -> (&'static str, Color) {
+    match state {
+        "failed" => ("×", c.status.error),
+        "claimed" => ("◐", c.accent),
+        "blocked" => ("!", c.status.warning),
+        "completed" => ("✓", c.text.muted),
+        "canceled" => ("–", c.text.dim),
+        "ready" => ("●", c.status.success),
+        _ => ("○", c.text.secondary),
+    }
+}
+
+fn count_entry(n: u64, key: &str) -> String {
+    format!(" · {n} {}", state_name(key))
+}
+
+fn push_count(row: &mut Row, n: u64, key: &str, color: Color, end_width: usize) {
+    let entry = count_entry(n, key);
+    if entry.width() <= row.remaining().saturating_sub(end_width) {
+        row.text(&entry, color);
+    }
+}
+
+/// Collapsed bar keeps blocked and claimed visible; narrow widths fall back to
+/// the same icons and colors as expanded task rows instead of dropping them.
+fn collapsed_counts(
+    row: &mut Row,
+    mut labels: Vec<(u64, &'static str, Color)>,
+    end_width: usize,
+    c: SemanticTokens,
+) {
+    labels.sort_by_key(|(_, key, _)| match *key {
+        "blocked" => 0,
+        "claimed" => 1,
+        _ => 2,
+    });
+    let live: Vec<_> = labels
+        .iter()
+        .filter(|(_, key, _)| matches!(*key, "blocked" | "claimed"))
+        .copied()
+        .collect();
+    let full: usize = live
+        .iter()
+        .map(|(n, key, _)| count_entry(*n, key).width())
+        .sum();
+    if full <= row.remaining().saturating_sub(end_width) {
+        for (n, key, color) in labels {
+            push_count(row, n, key, color, end_width);
+        }
+        return;
+    }
+    for (n, key, _) in live {
+        let (icon, color) = state_marker(key, c);
+        let entry = format!(" {icon} {n}");
+        if entry.width() <= row.remaining().saturating_sub(end_width) {
+            row.text(&entry, color);
+        }
+    }
+    for (n, key, color) in labels {
+        if !matches!(key, "blocked" | "claimed") {
+            push_count(row, n, key, color, end_width);
+        }
+    }
+}
+
 fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
     row.line = row.line.style(Style::default().bg(c.surface.raised));
@@ -158,6 +222,7 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
         "board-expand"
     };
     let end = format!(" {} ", tr(action));
+    let end_width = end.width();
     row.text(
         if view.expanded {
             " ▾ Board "
@@ -166,7 +231,7 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
         },
         c.accent,
     );
-    let available = |row: &Row| row.remaining().saturating_sub(end.width());
+    let available = |row: &Row| row.remaining().saturating_sub(end_width);
     if let Some(data) = &view.summary {
         let counts = &data.counts;
         if w >= 80 && !data.channel.is_empty() {
@@ -197,23 +262,24 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
             .into_iter()
             .filter(|(n, state, _)| *n > 0 && (*state != "completed" || w >= 64))
             .collect();
-        let needed: usize = labels
-            .iter()
-            .map(|(n, key, _)| format!(" · {n} {}", state_name(key)).width())
-            .sum();
-        if needed > available(&row) {
-            labels.sort_by_key(|(_, key, _)| match *key {
-                "failed" => 0,
-                "blocked" => 1,
-                "claimed" => 2,
-                _ => 3,
-            });
-        }
-        for (n, key, color) in labels {
-            let entry = format!(" · {n} {}", state_name(key));
-            if entry.width() <= available(&row) {
-                row.text(&entry, color);
+        if view.expanded {
+            let needed: usize = labels
+                .iter()
+                .map(|(n, key, _)| count_entry(*n, key).width())
+                .sum();
+            if needed > available(&row) {
+                labels.sort_by_key(|(_, key, _)| match *key {
+                    "failed" => 0,
+                    "blocked" => 1,
+                    "claimed" => 2,
+                    _ => 3,
+                });
             }
+            for (n, key, color) in labels {
+                push_count(&mut row, n, key, color, end_width);
+            }
+        } else {
+            collapsed_counts(&mut row, labels, end_width, c);
         }
     }
     if let Some(error) = view.error {
@@ -236,7 +302,6 @@ fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
     let tab_defs = [
         (Tab::Tasks, "board-tasks"),
-        (Tab::Discussion, "board-discussion"),
         (Tab::Members, "board-members"),
         (Tab::Inbox, "board-inbox"),
     ];
@@ -267,42 +332,38 @@ fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
         }
     }
     if view.tab == Tab::Tasks {
-        let sort = tr(if view.by_id {
-            "board-sort-id"
-        } else {
-            "board-sort-state"
-        });
         let filter = if view.filter == 0 {
             tr("board-filter")
         } else {
             state_name(STATES[view.filter])
         };
-        let (sort, filter) = if row.remaining() < sort.width() + filter.width() + 5 {
-            (
-                "↕ ".to_owned(),
-                if view.filter == 0 {
-                    "▽ ".to_owned()
-                } else {
-                    "▼ ".to_owned()
-                },
-            )
+        let filter = if row.remaining() < filter.width() + 2 {
+            if view.filter == 0 {
+                "▽ ".to_owned()
+            } else {
+                "▼ ".to_owned()
+            }
         } else {
-            (format!("{sort} ▾  "), format!("{filter} "))
+            format!("{filter} ")
         };
         row.add(
             "",
             c.text.muted,
-            row.remaining()
-                .saturating_sub(sort.width() + filter.width()),
+            row.remaining().saturating_sub(filter.width()),
             None,
         );
-        row.button(&sort, c.text.secondary, Action::Sort);
         row.button(&filter, c.accent, Action::Filter);
     }
     row
 }
 
-fn task_row(task: Option<&Task>, selected: bool, w: usize, c: SemanticTokens) -> Row {
+fn task_row(
+    task: Option<&Task>,
+    selected: bool,
+    sort: TaskSort,
+    w: usize,
+    c: SemanticTokens,
+) -> Row {
     let mut row = Row::new(w);
     if selected {
         row.line = row.line.style(
@@ -332,15 +393,7 @@ fn task_row(task: Option<&Task>, selected: bool, w: usize, c: SemanticTokens) ->
     let title = w.saturating_sub(status + id + actor + deps + replies + elapsed);
     if let Some(t) = task {
         row.all(Action::Select(t.id.clone()));
-        let (icon, fg) = match t.state.as_str() {
-            "failed" => ("×", c.status.error),
-            "claimed" => ("◐", c.accent),
-            "blocked" => ("!", c.status.warning),
-            "completed" => ("✓", c.text.muted),
-            "canceled" => ("–", c.text.dim),
-            "ready" => ("●", c.status.success),
-            _ => ("○", c.text.secondary),
-        };
+        let (icon, fg) = state_marker(&t.state, c);
         let label = if status == 3 {
             format!(" {icon}")
         } else {
@@ -384,18 +437,28 @@ fn task_row(task: Option<&Task>, selected: bool, w: usize, c: SemanticTokens) ->
             row.add(&duration, c.text.muted, elapsed, None);
         }
     } else {
-        for (label, n) in [
-            ("state", status),
-            ("id", id),
-            ("title", title),
-            ("actor", actor),
-            ("needs", deps),
-            ("replies", replies),
-            ("elapsed", elapsed),
-        ] {
-            if n > 0 {
-                row.add(&tr(&format!("board-{label}")), c.text.muted, n, None)
+        let cells = [
+            ("state", status, Some(Action::Sort(TaskSort::State))),
+            ("id", id, Some(Action::Sort(TaskSort::Id))),
+            ("title", title, None),
+            ("actor", actor, None),
+            ("needs", deps, None),
+            ("replies", replies, None),
+            ("elapsed", elapsed, None),
+        ];
+        for (label, n, action) in cells {
+            if n == 0 {
+                continue;
             }
+            let mut text = tr(&format!("board-{label}"));
+            let active = matches!(&action, Some(Action::Sort(order)) if *order == sort);
+            if active {
+                text.push_str(" ▾");
+            } else if action.is_some() {
+                text.push_str(" ↕");
+            }
+            let color = if active { c.accent } else { c.text.muted };
+            row.add(&text, color, n, action);
         }
     }
     row
@@ -493,37 +556,6 @@ fn actions(view: &View, w: usize, c: SemanticTokens) -> Row {
         row.text(&tr("board-saving"), c.accent);
         return row;
     }
-    if view.editing
-        && let Some(draft) = &view.reply
-    {
-        let send = format!(" {} ", tr("board-send"));
-        let cancel = format!(" {} ", tr("board-cancel"));
-        let field = w.saturating_sub(send.width() + cancel.width());
-        let label = format!(" #{} › ", draft.task);
-        row.add(&label, c.accent, label.width().min(field), None);
-        let room = field.saturating_sub(row.line.width());
-        let mut tail = draft.text.as_str();
-        let mut width = tail.width();
-        while width >= room && !tail.is_empty() {
-            if let Some(g) = tail.graphemes(true).next() {
-                width = width.saturating_sub(g.width());
-                tail = &tail[g.len()..];
-            }
-        }
-        if draft.text.is_empty() {
-            row.add(
-                &format!("▏{}", tr("board-reply-hint")),
-                c.text.secondary,
-                room,
-                None,
-            );
-        } else {
-            row.add(&format!("{tail}▏"), c.text.primary, room, None);
-        }
-        row.button(&send, c.accent, Action::Send);
-        row.button(&cancel, c.text.secondary, Action::Dismiss);
-        return row;
-    }
     if let Some(error) = view.write_error.or(view.error) {
         let retry = format!(" {} ", tr("board-refresh"));
         row.add(
@@ -535,21 +567,11 @@ fn actions(view: &View, w: usize, c: SemanticTokens) -> Row {
         row.right(&retry, c.accent, Action::Refresh);
         return row;
     }
-    let detail = view.tab == Tab::Discussion;
     paging(&mut row, view.current_page(), c);
-    if matches!(view.tab, Tab::Tasks | Tab::Discussion)
+    if view.tab == Tab::Tasks
         && let Some(id) = &view.selected
     {
-        let label = format!(" {} ", tr("board-reply"));
-        row.button(&label, c.syntax.path, Action::Reply(id.clone()));
-        if !detail {
-            row.button(
-                &format!(" {} ", tr("board-open")),
-                c.syntax.path,
-                Action::Tab(Tab::Discussion),
-            );
-        }
-        let active = view.discussion.tasks.first().filter(|t| t.id == *id);
+        let active = view.tasks.tasks.iter().find(|t| &t.id == id);
         let op = active.and_then(|t| match t.state.as_str() {
             "failed" => Some(("board-reopen", "board/reopen")),
             "blocked" => Some(("board-unblock", "board/unblock")),
@@ -588,79 +610,60 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
     }
     let mut row = Row::new(w);
     row.text(&format!(" ▾ #{id} "), c.accent);
-    let label = if view.log {
-        "board-history"
-    } else {
-        "board-discussion"
-    };
-    row.text(&tr(label), c.text.primary);
-    let button = if view.log {
-        "board-discussion"
-    } else {
-        "board-log"
-    };
-    let log = format!(" {} › ", tr(button));
+    row.text(&tr("board-history"), c.text.primary);
     let deps: Vec<_> = view
         .tasks
         .tasks
         .iter()
         .filter(|t| t.needs.contains(id))
         .collect();
-    if !deps.is_empty() && row.remaining() > log.width() + 20 {
+    if !deps.is_empty() && row.remaining() > 20 {
         row.text(&format!("   {} ", tr("board-affects")), c.text.muted);
         for dep in deps {
             let label = format!(" #{}", dep.id);
-            if row.remaining() < label.width() + log.width() {
+            if row.remaining() < label.width() {
                 break;
             }
             row.button(&label, c.syntax.path, Action::Jump(dep.id.clone()));
         }
     }
-    row.right(&log, c.syntax.path, Action::Log);
     row.push(frame);
     let mut rows = Vec::new();
-    if let Some(task) = view.discussion.tasks.first().filter(|task| task.id == *id) {
-        if view.log || view.tab == Tab::Discussion {
-            if view.log {
-                let mut row = Row::new(w);
-                if let Some(time) = task.created_at.as_deref().and_then(local_time) {
-                    row.text(&format!(" {time} "), c.text.muted);
-                }
-                row.text(&format!(" {} ", state_name(&task.state)), c.text.primary);
-                if let Some(actor) = &task.actor {
-                    row.text(actor, c.accents.user);
-                }
-                rows.push(row);
-            }
-            let mut row = Row::new(w);
-            row.text("  ", c.text.secondary);
-            append_body(&mut rows, &mut row, &task.text, w, c);
-            rows.push(row);
-            for text in [task.reason.as_deref(), task.result.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|t| !t.is_empty())
-            {
-                let mut line = Row::new(w);
-                line.text("  ", c.text.secondary);
-                append_body(&mut rows, &mut line, text, w, c);
-                rows.push(line);
-            }
-            if !task.needs.is_empty() {
-                let mut row = Row::new(w);
-                row.text(&format!("  {} ", tr("board-needs")), c.text.muted);
-                for need in &task.needs {
-                    row.button(
-                        &format!(" #{need}"),
-                        c.syntax.path,
-                        Action::Jump(need.clone()),
-                    );
-                }
-                rows.push(row);
-            }
+    if let Some(task) = view.tasks.tasks.iter().find(|task| task.id == *id) {
+        let mut row = Row::new(w);
+        if let Some(time) = task.created_at.as_deref().and_then(local_time) {
+            row.text(&format!(" {time} "), c.text.muted);
         }
-        for msg in &view.discussion.messages {
-            rows.extend(message_rows(msg, w, c, false));
+        row.text(&format!(" {} ", state_name(&task.state)), c.text.primary);
+        if let Some(actor) = &task.actor {
+            row.text(actor, c.accents.user);
+        }
+        rows.push(row);
+        let mut row = Row::new(w);
+        row.text("  ", c.text.secondary);
+        append_body(&mut rows, &mut row, &task.text, w, c);
+        rows.push(row);
+        for text in [task.reason.as_deref(), task.result.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_empty())
+        {
+            let mut line = Row::new(w);
+            line.text("  ", c.text.secondary);
+            append_body(&mut rows, &mut line, text, w, c);
+            rows.push(line);
+        }
+        if !task.needs.is_empty() {
+            let mut row = Row::new(w);
+            row.text(&format!("  {} ", tr("board-needs")), c.text.muted);
+            for need in &task.needs {
+                row.button(
+                    &format!(" #{need}"),
+                    c.syntax.path,
+                    Action::Jump(need.clone()),
+                );
+            }
+            rows.push(row);
         }
     }
     if rows.is_empty() {
@@ -679,7 +682,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
         frame,
         rows,
         available.saturating_sub(1),
-        view.thread.offset,
+        view.detail_page.offset,
         true,
     );
 }
@@ -703,7 +706,7 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
                 task.text,
                 task.reason.as_deref().unwrap_or_default()
             );
-            let label = format!(" {} › ", tr("board-view-thread"));
+            let label = format!(" {} › ", tr("board-view-task"));
             row.add(
                 &text,
                 c.text.primary,
@@ -721,13 +724,13 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
     }
     let content_start = frame.lines.len();
     let available = height - content_start;
-    let footer = usize::from(available >= 2 || view.editing);
+    let footer = usize::from(available >= 2);
     let count = available.saturating_sub(footer);
     match view.tab {
         Tab::Tasks => {
             let columns = usize::from(count >= 4 && w >= 50 && !view.tasks.tasks.is_empty());
             if columns > 0 {
-                task_row(None, false, w, c).push(&mut frame)
+                task_row(None, false, view.sort, w, c).push(&mut frame)
             }
             let left = count - columns;
             let details = if left >= 5 && view.selected.is_some() {
@@ -741,6 +744,7 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
                 rows.push(task_row(
                     Some(task),
                     view.selected.as_ref() == Some(&task.id),
+                    view.sort,
                     w,
                     c,
                 ));
@@ -751,7 +755,6 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
                 detail(view, w, left - visible, c, &mut frame)
             }
         }
-        Tab::Discussion => detail(view, w, count, c, &mut frame),
         Tab::Members => {
             let mut rows = Vec::new();
             for member in &view.members.members {
@@ -781,8 +784,6 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
         let mut row = Row::new(w);
         let empty = if view.loading {
             "board-loading"
-        } else if view.tab == Tab::Discussion && view.selected.is_none() {
-            "board-select"
         } else {
             "board-empty"
         };
@@ -791,19 +792,6 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
         row.push(&mut frame);
     }
     if footer > 0 {
-        if height >= 3
-            && view.editing
-            && let Some(error) = view.write_error
-        {
-            if frame.lines.len() >= height - 1 {
-                frame.lines.truncate(height - 2);
-                frame.targets.clicks.retain(|(y, _, _)| *y < height - 2);
-            }
-            let mut row = Row::new(w);
-            row.text(&tr(error), c.status.error);
-            row.push(&mut frame)
-        }
-        frame.targets.editor = view.editing;
         actions(view, w, c).push(&mut frame);
     }
     frame
