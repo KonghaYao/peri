@@ -38,7 +38,7 @@ use peri_mcp_workflow::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use super::task_consumer::jobs::{select_cancel, Departure, Scheduler};
 use super::task_consumer::retry::{until_cancelled, RetryPolicy};
@@ -55,8 +55,8 @@ const TOOL_RESULT_TOOL: &str = "WorkflowToolResult";
 static WORKFLOW_TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 回填投递的初始退避（线性增长，上界见 `BACKFILL_MAX_BACKOFF`）。
 const BACKFILL_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
-/// 回填投递的退避上界。结果在服务器接受前一直保留：通道恢复后继续重投，
-/// 不重新执行工具。
+/// 回填投递的退避上界。瞬时故障下结果在服务器接受前一直保留：通道恢复后继续
+/// 重投，不重新执行工具；稳定永久拒绝则停止重试并交由任务离场释放本地登记。
 const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// `workflow://tasks` 正文的最小消费视图。
@@ -703,11 +703,76 @@ async fn backfill_tool_outcome<F>(
     .await;
 }
 
+/// 判断回填投递错误是否为永久拒绝（参数非法、冲突终态、权限/关闭、服务端不变量
+/// 等稳定错误码/类别）。未知错误按瞬时故障处理，优先保留结果继续重投。
+///
+/// 宿主消费面把 MCP 协议错误折叠为字符串，这里按 JSON-RPC 错误码、rmcp 类别名与
+/// 服务端稳定错误文本分类；工具级待提交重试（`terminal commit pending`）保持瞬时。
+fn is_permanent_backfill_rejection(error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    const STABLE_CODES: &[&str] = &[
+        "-32600", // invalid request
+        "-32601", // method not found
+        "-32602", // invalid params
+        "-32603", // internal error
+        "-32700", // parse error
+        "invalid_params",
+        "invalid_request",
+        "internal_error",
+        "parse_error",
+        "method_not_found",
+    ];
+    const STABLE_MESSAGES: &[&str] = &[
+        "invalid request",
+        "invalid params",
+        "invalid argument",
+        "missing argument",
+        "missing 'result' argument",
+        "invalid 'result' argument",
+        "missing 'outcome' argument",
+        "invalid 'outcome' argument",
+        "missing 'runid'",
+        "missing 'taskid'",
+        "invalid 'runid'",
+        "invalid 'taskid'",
+        "request metadata",
+        "workflow consumer is not bound",
+        "invalid workflow consumer token",
+        "results are only accepted from the consumer",
+        "not 'executing'",
+        "not executing",
+        "non-terminal state",
+        "terminal state",
+        "already terminal",
+        "already settled",
+        "terminal conflict",
+        "state conflict",
+        "refused to settle",
+        "unknown workflow task",
+        "unknown workflow tool",
+        "unknown consumer command",
+        "claimid must be nonempty",
+        "workflow instance is closed",
+        "permission",
+        "denied",
+        "unauthorized",
+        "forbidden",
+        "not allowed",
+        "not permitted",
+        "unsupported",
+    ];
+    STABLE_CODES
+        .iter()
+        .chain(STABLE_MESSAGES.iter())
+        .any(|pattern| lowered.contains(pattern))
+}
+
 /// 可重试回填一次任务终态（先提交任务表由实例完成；本函数只负责投递与退避）。
 ///
-/// 投递失败时**保留已计算的 outcome**并持续重投（退避有上界），直到服务器接受或
-/// 任务被取消：`await tool(...)` 不会因一次通道故障永久悬挂，重投也不会重新执行
-/// 工具。任务在投递成功前保持 executing；run 终止路径仍会取消并结算未回填任务。
+/// 瞬时故障（通道/超时等）保留已计算的 outcome 并持续重投（退避有上界），直到
+/// 服务器接受或任务被取消：重投不会重新执行工具，也不会改变 outcome。稳定永久
+/// 拒绝记录错误日志后停止重试，由任务离场释放本地 running 与 claim；任务在结果
+/// 被接受前保持 executing，run 终止路径仍会取消并结算未回填任务。
 #[allow(clippy::too_many_arguments)]
 async fn backfill_task(
     pool: Arc<dyn McpPoolPort>,
@@ -750,6 +815,21 @@ async fn backfill_task(
                         attempt,
                         "workflow task result delivered"
                     );
+                    Ok(())
+                }
+                Err(error) if is_permanent_backfill_rejection(&error) => {
+                    error!(
+                        target: "workflow.consumer",
+                        run_id = %run_id_ref,
+                        task_id = %task_id_ref,
+                        backfill_tool = backfill_tool_ref,
+                        attempt,
+                        error = %error,
+                        "workflow task result permanently rejected; stopping retries and \
+                         releasing the task"
+                    );
+                    // 永久拒绝无法通过重投修复：返回 Ok 让 until_cancelled 停止，
+                    // 不更改已计算 outcome，也不触发重新执行。
                     Ok(())
                 }
                 Err(error) => {
@@ -800,3 +880,7 @@ async fn set_ready(pool: &Arc<dyn McpPoolPort>, token: &str, ready: bool) -> Res
 #[cfg(test)]
 #[path = "workflow_consumer_resilience_test.rs"]
 mod resilience_tests;
+
+#[cfg(test)]
+#[path = "workflow_consumer_delivery_test.rs"]
+mod delivery_tests;
