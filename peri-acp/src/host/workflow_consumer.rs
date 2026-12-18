@@ -246,8 +246,15 @@ impl Backend for WorkflowBackend {
                 DriveEvent::Wake(None) => break,
                 DriveEvent::Tick => {
                     if let Err(error) = self.scan_active().await {
-                        warn!(%error, "workflow task reconciliation failed");
-                        break;
+                        // 周期对账与通知唤醒同属尽力扫描：瞬时读取/认领失败不能
+                        // 结束订阅会话，否则 runner 会按重连策略取消在飞任务并撤销
+                        // 就绪；保留现有执行，等下一次 tick / 唤醒重试。
+                        warn!(
+                            target: "workflow.consumer",
+                            session_id = %self.session_id,
+                            error = %error,
+                            "workflow task reconciliation failed; next tick retries"
+                        );
                     }
                 }
                 DriveEvent::Departure(Some(error)) => {
@@ -561,3 +568,7 @@ async fn set_ready(pool: &Arc<dyn McpPoolPort>, token: &str, ready: bool) -> Res
     .await
     .map(|_| ())
 }
+
+#[cfg(test)]
+#[path = "workflow_consumer_resilience_test.rs"]
+mod resilience_tests;
