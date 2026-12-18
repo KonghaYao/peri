@@ -175,6 +175,7 @@ impl McpPoolPort for Wire {
 struct Model {
     params: Mutex<Vec<AgentRunParams>>,
     answer: Value,
+    outcome: Mutex<Option<AgentRunResult>>,
     wait: AtomicBool,
     forgotten: AtomicBool,
     injected: Mutex<Vec<Vec<String>>>,
@@ -222,6 +223,9 @@ impl Model {
         if self.wait.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        if let Some(outcome) = self.outcome.lock().clone() {
+            return outcome;
+        }
         AgentRunResult::Ok {
             output: self.answer.clone(),
             usage: Usage { output_tokens: 1 },
@@ -252,6 +256,7 @@ impl Fixture {
             model: Arc::new(Model {
                 params: Mutex::new(Vec::new()),
                 answer,
+                outcome: Mutex::new(None),
                 wait: AtomicBool::new(false),
                 forgotten: AtomicBool::new(false),
                 injected: Mutex::new(Vec::new()),
@@ -831,4 +836,61 @@ async fn non_json_final_text_completes_and_empty_output_fails() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["status"], "failed");
     assert!(!results[0]["result"].as_str().unwrap_or_default().is_empty());
+}
+
+fn dead_outcome(reason: Option<&str>, detail: Option<String>) -> AgentRunResult {
+    AgentRunResult::Dead {
+        scope_close_incomplete: false,
+        reason: reason.map(str::to_owned),
+        detail,
+        duration_ms: None,
+        token_count: None,
+    }
+}
+
+#[tokio::test]
+async fn max_iterations_failure_evidence_includes_detail_and_workspace_hint() {
+    let f = Fixture::new(json!("ignored"));
+    *f.model.outcome.lock() = Some(dead_outcome(
+        Some("max-iterations"),
+        Some("Max iterations exceeded (200)".into()),
+    ));
+    let result = run_claim(&f, "implementation", "claim-max-iterations").await;
+    assert!(result.is_ok(), "{result:?}");
+    let results = f.wire.arguments("BoardResult");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["status"], "failed");
+    let evidence = results[0]["result"].as_str().expect("failed evidence");
+    assert!(evidence.contains("max-iterations"), "{evidence}");
+    assert!(
+        evidence.contains("Max iterations exceeded (200)"),
+        "{evidence}"
+    );
+    assert!(
+        evidence.contains("uncommitted changes") && evidence.contains("existing commits"),
+        "{evidence}"
+    );
+    assert!(evidence.contains("before retrying"), "{evidence}");
+    assert!(evidence.encode_utf16().count() <= 1000);
+    assert!(results[0].get("followUps").is_none());
+}
+
+#[tokio::test]
+async fn oversized_dead_failure_evidence_is_truncated_but_keeps_the_retry_hint() {
+    let f = Fixture::new(json!("ignored"));
+    let detail = format!("Max iterations exceeded (200): {}", "😀".repeat(800));
+    *f.model.outcome.lock() = Some(dead_outcome(Some("max-iterations"), Some(detail)));
+    let result = run_claim(&f, "implementation", "claim-max-iterations-long").await;
+    assert!(result.is_ok(), "{result:?}");
+    let results = f.wire.arguments("BoardResult");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["status"], "failed");
+    let evidence = results[0]["result"].as_str().expect("failed evidence");
+    assert!(evidence.contains("max-iterations"), "{evidence}");
+    assert!(
+        evidence.contains("Max iterations exceeded (200)"),
+        "{evidence}"
+    );
+    assert!(evidence.contains("before retrying"), "{evidence}");
+    assert!(evidence.encode_utf16().count() <= 1000);
 }

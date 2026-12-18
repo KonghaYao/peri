@@ -81,6 +81,40 @@ fn blocked(reason: &str) -> Report {
     }
 }
 
+const MAX_RESULT_UTF16: usize = 1000;
+const FAILURE_RETRY_HINT: &str =
+    "Coordinator: check the workspace for uncommitted changes or existing commits before retrying.";
+
+fn truncate_utf16(text: &str, max_units: usize) -> &str {
+    let mut used = 0;
+    for (index, character) in text.char_indices() {
+        let next = used + character.len_utf16();
+        if next > max_units {
+            return &text[..index];
+        }
+        used = next;
+    }
+    text
+}
+
+fn failure_evidence(reason: Option<String>, detail: Option<String>) -> String {
+    let reason = reason
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let detail = detail
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let summary = match (reason, detail) {
+        (Some(reason), Some(detail)) if detail != reason => format!("{reason}: {detail}"),
+        (Some(reason), _) => reason,
+        (None, Some(detail)) => detail,
+        (None, None) => "Agent execution failed".to_owned(),
+    };
+    // Keep the retry hint visible even when the failure detail is oversized.
+    let budget = MAX_RESULT_UTF16.saturating_sub(FAILURE_RETRY_HINT.encode_utf16().count() + 1);
+    format!("{}\n{FAILURE_RETRY_HINT}", truncate_utf16(&summary, budget))
+}
+
 fn classify(result: AgentRunResult, grant: &Assignment) -> Report {
     let review = matches!(grant.kind.as_str(), "review" | "verification");
     let output = match result {
@@ -96,10 +130,10 @@ fn classify(result: AgentRunResult, grant: &Assignment) -> Report {
         } if matches!(reason.as_str(), "execution-blocked" | "interrupted") => {
             return blocked("Agent interrupted or unavailable. Check prerequisites and side effects before retrying.");
         }
-        AgentRunResult::Dead { reason, .. } => {
+        AgentRunResult::Dead { reason, detail, .. } => {
             return Report {
                 status: Verdict::Failed,
-                result: reason.unwrap_or_else(|| "Agent execution failed".into()),
+                result: failure_evidence(reason, detail),
                 follow_ups: None,
             };
         }
