@@ -20,9 +20,13 @@ checkout="$cache_dir/$patch_id"
 # git apply matches on every platform.
 normalized_patch="$(mktemp "${TMPDIR:-/tmp}/peri-rs-board-patch.XXXXXXXX")"
 staging=""
+lock_dir=""
 cleanup() {
     if [[ -n "$staging" ]]; then
         rm -rf -- "$staging"
+    fi
+    if [[ -n "$lock_dir" ]]; then
+        rmdir -- "$lock_dir" 2>/dev/null || true
     fi
     rm -f -- "$normalized_patch"
 }
@@ -43,46 +47,87 @@ checkout_usable() {
         git -C "$checkout" apply --check --reverse "$patch_file" >/dev/null 2>&1
 }
 
+# Concurrent builds share one cache path. Serialize replacement with an atomic
+# directory lock, and rebuild only when no valid checkout was published while
+# waiting for the lock.
+acquire_lock() {
+    local lock="$cache_dir/prepare.lock"
+    local attempt=0
+    while ! mkdir -- "$lock" 2>/dev/null; do
+        if [[ ! -d "$cache_dir" || ! -w "$cache_dir" ]]; then
+            echo "error: rs-board patch cache directory is not writable: $cache_dir" >&2
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        if (( attempt >= 300 )); then
+            echo "error: timed out waiting for the rs-board patch cache lock: $lock" >&2
+            return 1
+        fi
+        sleep 1
+    done
+    lock_dir="$lock"
+    return 0
+}
+
+release_lock() {
+    if [[ -n "$lock_dir" ]]; then
+        rmdir -- "$lock_dir" 2>/dev/null || true
+        lock_dir=""
+    fi
+}
+
+# Called in an `if`, so `set -e` does not abort this function: every step must
+# check its own status, and no Git command may run with an empty staging path.
 build_and_publish() {
-    mkdir -p "$cache_dir"
-    staging="$(mktemp -d "$cache_dir/staging.XXXXXXXX")"
-    git -C "$staging" init -q
-    git -C "$staging" fetch -q --depth 1 https://github.com/KonghaYao/rs-board "$revision"
-    git -C "$staging" checkout -q --detach FETCH_HEAD
-    test "$(git -C "$staging" rev-parse HEAD)" = "$revision"
-    git -C "$staging" apply --check "$patch_file"
-    git -C "$staging" apply --whitespace=error "$patch_file"
-    printf '%s\n' "$patch_id" > "$staging/.peri-patch-sha256"
-    # Drop the invalid directory at our own cache path (a stale or half-published
-    # leftover), then publish the complete preparation in one rename.
-    rm -rf -- "$checkout"
-    "$python_bin" - "$staging" "$checkout" <<'PY'
+    mkdir -p "$cache_dir" || return 1
+    local dir
+    dir="$(mktemp -d "$cache_dir/staging.XXXXXXXX")" || return 1
+    [[ -n "$dir" ]] || return 1
+    staging="$dir"
+    git -C "$staging" init -q || return 1
+    git -C "$staging" fetch -q --depth 1 https://github.com/KonghaYao/rs-board "$revision" || return 1
+    git -C "$staging" checkout -q --detach FETCH_HEAD || return 1
+    [[ "$(git -C "$staging" rev-parse HEAD)" == "$revision" ]] || return 1
+    git -C "$staging" apply --check "$patch_file" || return 1
+    git -C "$staging" apply --whitespace=error "$patch_file" || return 1
+    printf '%s\n' "$patch_id" > "$staging/.peri-patch-sha256" || return 1
+    # The caller holds the cache lock, so an invalid directory at this path
+    # cannot be a valid checkout another builder just published and is using.
+    rm -rf -- "$checkout" || return 1
+    "$python_bin" - "$staging" "$checkout" <<'PY' || return 1
 import os
 import sys
 
 os.rename(sys.argv[1], sys.argv[2])
 PY
+    staging=""
+    return 0
 }
 
-if ! have_current_stamp; then
-    for attempt in 1 2; do
-        if build_and_publish && checkout_usable; then
-            break
-        fi
-        # A parallel builder may have won the rename. Reuse its directory only
-        # when it is actually valid; otherwise drop it and rebuild once.
-        rm -rf -- "${staging:-}" 2>/dev/null || true
-        staging=""
-        if checkout_usable; then
-            break
-        fi
-        echo "error: rs-board patch cache is invalid after attempt $attempt: $checkout" >&2
-        rm -rf -- "$checkout"
-        if [[ "$attempt" == 2 ]]; then
-            echo "error: unable to prepare the rs-board patch cache: $checkout" >&2
-            exit 1
-        fi
-    done
+mkdir -p "$cache_dir" || {
+    echo "error: cannot create the rs-board patch cache directory: $cache_dir" >&2
+    exit 1
+}
+
+if ! checkout_usable; then
+    acquire_lock || exit 1
+    # Another builder may have published a valid checkout while we waited.
+    if ! checkout_usable; then
+        for attempt in 1 2; do
+            if build_and_publish && checkout_usable; then
+                break
+            fi
+            rm -rf -- "${staging:-}" 2>/dev/null || true
+            staging=""
+            if [[ "$attempt" == 2 ]]; then
+                echo "error: unable to prepare the rs-board patch cache: $checkout" >&2
+                exit 1
+            fi
+            echo "error: rs-board patch cache is invalid after attempt $attempt: $checkout" >&2
+            rm -rf -- "$checkout"
+        done
+    fi
+    release_lock
 fi
 
 test "$(cat "$checkout/.peri-patch-sha256")" = "$patch_id" || {
