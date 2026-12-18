@@ -101,14 +101,17 @@ impl UserInputMailbox {
             request,
             tool_boundary,
         ));
+        // 已接受的命令在关闭后仍回放既有回执（含指纹冲突检查）：幂等重试
+        // 只返回此前结果，不重新准入输入；关闭闸门放行的重试依赖这一点。
+        self.validate_session(&request.session_id, &request.generation)?;
+        if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
+            return Ok(receipt);
+        }
         self.validate_current(
             &request.session_id,
             &request.generation,
             &request.command_id,
         )?;
-        if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
-            return Ok(receipt);
-        }
         crate::session::user_input_mailbox::state::validate_input_id(&request.input_id)?;
         let input_uuid =
             uuid::Uuid::parse_str(&request.input_id).expect("input id was validated above");
@@ -367,14 +370,15 @@ impl UserInputMailbox {
             request,
             may_interrupt,
         ));
+        self.validate_session(&request.session_id, &request.generation)?;
+        if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
+            return Ok(receipt);
+        }
         self.validate_current(
             &request.session_id,
             &request.generation,
             &request.command_id,
         )?;
-        if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
-            return Ok(receipt);
-        }
         let mut distinct = std::collections::HashSet::new();
         if request.input_ids.iter().any(|id| {
             crate::session::user_input_mailbox::state::validate_input_id(id).is_err()
@@ -588,14 +592,15 @@ impl UserInputMailbox {
             request,
             include_dispatching,
         ));
+        self.validate_session(&request.session_id, &request.generation)?;
+        if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
+            return Ok(receipt);
+        }
         self.validate_current(
             &request.session_id,
             &request.generation,
             &request.command_id,
         )?;
-        if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
-            return Ok(receipt);
-        }
         crate::session::user_input_mailbox::state::validate_input_id(&request.input_id)?;
         // 先固定记录身份：等待 MQ 取消期间对账可能清掉 Queued 记录，终态仍须
         // 由这个指纹写入，否则同一 ID 会重新获得执行资格。
@@ -850,6 +855,13 @@ impl UserInputMailbox {
         Ok(())
     }
 
+    fn validate_session(&self, session: &str, generation: &str) -> Result<(), UserInputQueueError> {
+        if session != self.session_id || generation != self.generation {
+            return Err(UserInputQueueError::StaleSession);
+        }
+        Ok(())
+    }
+
     fn validate(
         &self,
         state: &MailboxState,
@@ -857,9 +869,7 @@ impl UserInputMailbox {
         generation: &str,
         command: &str,
     ) -> Result<(), UserInputQueueError> {
-        if session != self.session_id || generation != self.generation {
-            return Err(UserInputQueueError::StaleSession);
-        }
+        self.validate_session(session, generation)?;
         if !state.valid {
             return Err(UserInputQueueError::Closed);
         }

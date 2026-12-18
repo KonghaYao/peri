@@ -167,6 +167,7 @@ async fn closing_gate_replays_existing_command_receipt_before_rejecting() {
     .unwrap();
     assert_eq!(accepted["results"][0]["inputId"], input_id);
     states.get_mut(&session_id).unwrap().closing = true;
+    mailbox.invalidate();
 
     let replayed = crate::host::requests::handle_request(
         "session/input/enqueue",
