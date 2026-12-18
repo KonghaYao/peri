@@ -783,6 +783,8 @@ fn route_and_resource_guidance_only_follows_active_coordinator_mode() {
         "smallest discriminating test",
         "falsifiable prediction",
         "prioritize the critical path",
+        "Submit independent tasks together in one BoardPlan",
+        "task kind never serializes work",
         "Recheck release, versions and assumptions before reuse",
         "Yield without polling only for a live task or confirmed wake event",
         "report the blocker and resumption condition",
