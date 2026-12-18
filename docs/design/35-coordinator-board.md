@@ -54,11 +54,21 @@
 | --- | --- |
 | [中间件](../../peri-middlewares/src/coordinator/mod.rs) | 在最终工具面、发现索引和调用目标使用同一过滤规则。主 Agent 保留澄清、上下文、技能与工具代理，只能通过本地 Goal 和受信 Board 进行目标管理与派工。禁止直接委派 Agent、Workflow、监控和同名外部 MCP。 |
 | [声明与路由](23-mcp-builtin-routing.md) | builtin `peri` 的 `board` 依赖 `workspace`。Child 和 Workflow 均不继承。服务端核对发起会话，人类请求和消费者各由宿主绑定独立的元数据，工具参数无权选择身份。 |
-| [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.90.0](https://github.com/KonghaYao/rs-board/tree/v0.90.0) 的 `local` 功能内嵌运行。宿主给出已确认的本地根和会话。包按规范化根的摘要在 `~/.peri/boards/` 下隔离数据，同一进程的同项目实例共享项目状态。执行按计划所属会话投递。 |
+| [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行。宿主给出已确认的本地根和会话。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。 |
 | [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes`，建立基线后声明就绪。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
 | [TUI](../../peri-tui/src/kit/board) | 只消费 ACP 视图和受限操作。数据和密钥留在包与宿主边界内。 |
 
 项目协作能力延续 F-EXT-017，原来的双层卡片文件、快照端点与独立面板退役。已有文件保留在原处，系统不导入、改写或继续调度这些记录。旧协调模式快照缺少匹配的协议绑定，恢复时只查看历史，执行需新建会话。无冻结快照的旧会话按普通会话恢复，不因当前 `coordinator-v1` 开关启用 Coordinator/Board；新会话仍按当前配置。启用新模式前请核实旧任务的实际执行和交付情况。
+
+## 单机存储与并发
+
+[存储适配器](../../mcp-packages/board/src/storage.rs) 实现 rs-board 的 `Backend` 和 `BoardTx`，将快照、事件、计划、认领凭证、成员、订阅游标、投递回执与长结果保存在一个 SQLite 主文件。运行时 SQLite 会管理 `-wal`、`-shm` 辅助文件。旧的分项目目录不扫描、不导入、不删除。无法识别的新库格式直接报错。
+
+工作区根路径规范化后取 SHA-256 作为 `board_id`。该值由宿主确定，所有持久化主键和外键都包含项目范围。进程内同一数据库路径与项目共用一个工作实例。不同项目可以并行执行，SQLite 写事务串行，模型和外部工具在事务外运行。
+
+同一项目只允许一个调度进程。宿主每 10 秒续约，租期 45 秒。接管过期项目时递增代次，每次写入在获取写锁后及提交前校验持有者、代次和期限。会话执行权与任务的 epoch 分开校验。正常关闭最后一个视图时，等正在执行的操作和后台任务结束后释放租约。异常退出后，新宿主仍须核实已发生的文件修改。
+
+命令通过 `EmbeddedBoard::transact` 与项目私表共用事务。认领与凭证一起写入。结算时，完整结果、线程证据、任务状态、获准的后续调研和回执一起提交。提交失败不发布缓存或成功通知。丢失响应时，按原请求与认领标识重试，相同输入返回原回执，冲突输入拒绝。订阅匹配先与游标和待投递引用一起保存，再向 SDK 确认。员工的原生答复与投递确认一起提交。
 
 ## 主 Agent 的六个工具
 
@@ -67,7 +77,7 @@
 | Wire 名 | 操作 |
 | --- | --- |
 | `BoardPlan` | 发布任务、依赖、分配对象和标签。计划回执只确认发布。 |
-| `BoardStatus` | 读取 `summary`、`tasks`、`thread`、`members`、`inbox`。`tasks` 可用 `planId` 只返回该计划的任务，其他视图忽略 `planId`。按返回的 cursor 分页，讨论需要 taskId。 |
+| `BoardStatus` | 读取 `summary`、`tasks`、`thread`、`members`、`inbox`、`result`。`tasks` 的 `planId` 筛选限定在当前会话。讨论需要 `taskId`。仅所属 Coordinator 可凭 `taskId` 和 `epoch` 分页读取已结算的超长结果。 |
 | `BoardControl` | `assign`、`block`、`unblock`、`reopen`、`cancel`、`needs` 调整任务。`pause` 和 `resume` 控制所属计划的新派工；暂停只阻止新派工，异常与完成通知仍会投递。 |
 | `BoardMembers` | `add`、`remove`、`list` 管理持久员工。移除前移交未完工作和问题。 |
 | `BoardMessage` | 向指定任务回复，可提及登记员工。重试沿用 requestId。 |
@@ -85,9 +95,9 @@
 
 ## 结算、恢复与规模
 
-- **批量发布**。按依赖拓扑排序，每批最多 100 项。100 个模块分 5 组，每组有 20 项实施、20 项独立验证和 1 项组内汇总。最后的总验收依赖 5 个汇总，共 206 项，实际写为 100、100、6 三批。每批有幂等标识，跨批改用真实 ID。整份计划完成发布才能认领。中断后以原请求重试。
+- **批量发布**。按依赖拓扑排序，每批最多 100 项。100 个模块分 5 组，每组有 20 项实施、20 项独立验证和 1 项组内汇总。最后的总验收依赖 5 个汇总，共 206 项，实际写为 100、100、6 三批。每批有幂等标识，跨批改用真实 ID。所有批次和计划回执同事务提交。任一批次失败则整份回滚，中断后可以原请求重试。
 - **执行与权限**。宿主独占认领、续租、释放和结果回填，绑定 taskId、claimId 与 epoch。只读 `kind`（`investigation`、`research`、`review`、`verification`）使用 Read、Glob、Grep，不再作为读者参与并发调度。实现任务（`implementation` 及未识别的 `kind`）继承普通 subagent 的完整工具集（含 Edit、Write 与 Bash），可按会话权限与 MetaHarness 运行测试和提交，不再额外收窄工具白名单。子执行仍不持有 Board 管理工具或二次委派能力；宿主为每次 worker run 注入的 BoardSubmit 是执行协议工具，不属于 Board 管理工具，在只读 `kind` 下同样可用。
-- **结果**。宿主为每个 worker run 注入 BoardSubmit 协议工具。模型调用时只提供 `status`、`result` 与可选 `followUps`，宿主以当前认领回填 taskId、epoch、claimId 与 runId 调用 BoardResult；Board 校验租约、epoch 与幂等后结算并返回确认，确认后宿主结束本次 worker run。状态为 `completed`、`blocked` 或 `failed`。独立验收通过需回报 `PASS ` 加具体证据。不再仅因最终输出缺少结构化结果判阻塞：宿主兼容 JSON 最终消息，否则把最终文本作为 `completed` 证据（空文本按 `failed` 处理）。结果不超过 1000 UTF-16 单位时按原样记录且不落盘；超过时 Board 先把完整结果按 UTF-8 写入项目 Board 数据目录下的 `results/`（文件名含 taskId、epoch 与 claim 摘要），任务结果与线程证据均记录不超过 1000 UTF-16 单位的截断标记、文件路径（过长时用相对 Board 数据目录的可定位短路径）和前缀摘要；写入失败时显式记录降级标记而不是静默丢失。BoardSubmit 提交与最终文本回退都经 BoardResult 走同一规则。负责实施的员工不能直接验收同一前置任务。
+- **结果**。宿主为每个 worker run 注入 BoardSubmit 协议工具。模型调用时只提供 `status`、`result` 与可选 `followUps`，宿主以当前认领回填 taskId、epoch、claimId 与 runId 调用 BoardResult；Board 校验租约、epoch 与幂等后结算并返回确认，确认后宿主结束本次 worker run。状态为 `completed`、`blocked` 或 `failed`。独立验收通过需回报 `PASS ` 加具体证据。不再仅因最终输出缺少结构化结果判阻塞：宿主兼容 JSON 最终消息，否则把最终文本作为 `completed` 证据（空文本按 `failed` 处理）。结果原文不超过 1000 个 UTF-16 单位时，任务和证据记录去除首尾空白后的文本。超过时，将原始 UTF-8 字节写入 `peri_result`，任务和证据保留不超过 1000 个 UTF-16 单位的摘要与查询提示。若写入失败，本次结算整体回滚。所属 Coordinator 使用 `BoardStatus(view="result", taskId, epoch)` 读取首段，后续沿用相同参数并传回 `cursor`。每页重新验证会话与结算状态，按 UTF-8 字符边界返回最多 8192 字节的 `result`，空游标表示结束。BoardSubmit 提交与最终文本回退都经 BoardResult 走同一规则。负责实施的员工不能直接验收同一前置任务。
 - **不确定状态**。丢失租约的旧执行无权结算。认领过期、执行中断或写入结果未知时先核查已有副作用，必要时阻塞工作，再显式解阻。仅失败任务可重开。保留原始失败、修复任务与复验记录，避免直接重做有副作用的工作。
 - **投递**。宿主按投递 ID 确认，断流时依靠持久游标和回执对账。浏览收件箱不替员工读信。停止消费者时取消子执行并关闭该会话的绑定。事件重放和程序崩溃需分别验证。
 

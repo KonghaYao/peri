@@ -1,7 +1,9 @@
 //! Only policy and delivery receipts are stored here. Messages, evidence, task
 //! state and ownership are always read from the embedded board.
 mod feeds;
+mod receipts;
 mod reminders;
+pub(crate) use receipts::SCHEMA;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -9,13 +11,11 @@ use crate::{
     input::{invalid, Result},
 };
 use rs_board::{EventKind, Message, Post, TaskQuery, TaskState};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
-    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -29,18 +29,17 @@ pub(crate) fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("missing or empty {name}")))
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone)]
 struct Receipts {
     employees: BTreeSet<String>,
-    #[serde(default)]
     feeds: feeds::Feeds,
     cursor: String,
     // A pending delivery holds references, never private model/tool context.
     pending: BTreeMap<String, FollowUp>,
-    confirmed: BTreeMap<String, BTreeSet<String>>,
+    confirmed: Arc<BTreeMap<String, BTreeSet<String>>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 struct FollowUp {
     session: String,
     task: String,
@@ -49,25 +48,15 @@ struct FollowUp {
 }
 
 pub(crate) struct Factory {
-    path: PathBuf,
     receipts: Receipts,
+    // A canceled request may have committed before its future was dropped.
+    // Reload under the same domain gate before serving another request.
+    needs_refresh: bool,
 }
 
 impl Factory {
-    pub async fn open(dir: &Path) -> Result<Self> {
-        let path = dir.join("delivery.json");
-        let receipts = match tokio::fs::read(&path).await {
-            Ok(data) => serde_json::from_slice(&data)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Receipts::default(),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self { path, receipts })
-    }
-
-    async fn save(&mut self, next: Receipts) -> Result<()> {
-        crate::domain::save_private(&self.path, serde_json::to_vec(&next)?).await?;
-        self.receipts = next;
-        Ok(())
+    pub(crate) fn is_pending(&self, id: &str) -> bool {
+        self.receipts.pending.contains_key(id)
     }
 
     pub fn employees(&self) -> Value {
@@ -85,17 +74,14 @@ impl Factory {
             {
                 return Err(invalid("use a canonical, non-reserved employee profile"));
             }
-            self.sync_feeds(domain).await?;
             let mut next = self.receipts.clone();
             match action {
                 "add" => {
                     if next.employees.insert(profile.to_owned()) {
-                        let baseline = Self::start_inbox(domain, profile).await?;
                         next.feeds.generation += 1;
                         next.feeds
                             .joined
                             .insert(profile.into(), next.feeds.generation);
-                        next.feeds.inboxes.insert(profile.into(), baseline);
                     }
                 }
                 "watch" | "unwatch" => {
@@ -140,8 +126,7 @@ impl Factory {
                 }
                 _ => return Err(invalid("expected add, remove, watch, unwatch or list")),
             }
-            self.save(next).await?;
-            self.sync_feeds(domain).await?;
+            self.save(domain, next).await?;
         }
         let mut members =
             vec![json!({"actor":COORDINATOR,"employment":"coordinator","state":"active"})];
@@ -339,7 +324,6 @@ impl Factory {
     }
 
     async fn catch_up(&mut self, domain: &Domain) -> Result<()> {
-        self.sync_feeds(domain).await?;
         let client = domain.client(COORDINATOR);
         let mut next = self.receipts.clone();
         // Bound a single scan so a busy board cannot starve heartbeats.
@@ -422,8 +406,8 @@ impl Factory {
         if id.len() > 512 {
             return Err(invalid("invalid delivery ID"));
         }
-        let mut next = self.receipts.clone();
-        if let Some(p) = next.pending.remove(id) {
+        let mut answer = None;
+        if let Some(p) = self.receipts.pending.get(id) {
             if p.session != session {
                 return Err(invalid("foreign delivery"));
             }
@@ -433,21 +417,16 @@ impl Factory {
                 } else {
                     field(args, "reply")?.to_owned()
                 };
-                let key = format!("answer:{id}");
-                domain
-                    .client(&p.actor)
-                    .reply_with(&p.task, Post::reply(reply).id(key))
-                    .await?;
+                let request = domain.client(&p.actor).local_request("POST", "/messages")?;
+                answer = Some(request.with_body(json!({
+                    "id":format!("answer:{id}"), "re":p.task, "text":reply
+                })));
             }
         } else if id.starts_with("message:") {
             // Unknown IDs must not silence future questions.
             return Ok(json!({"accepted":true}));
         }
-        next.confirmed
-            .entry(session.to_string())
-            .or_default()
-            .insert(id.into());
-        self.save(next).await?;
+        self.confirm(domain, session, id, answer).await?;
         Ok(json!({"accepted":true}))
     }
 }

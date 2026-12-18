@@ -1,5 +1,6 @@
-//! Project-local rs-board boundary. Only this module knows claim credentials.
-//! The per-project lock covers policy checks, SDK operations and recovery receipts.
+//! One logical Board per workspace. Credentials and SDK commands share a
+//! short, synchronous transaction on the same database connection.
+mod commands;
 mod delegation;
 mod journal;
 mod leases;
@@ -8,14 +9,19 @@ mod query;
 mod results;
 mod routing;
 
-pub(crate) use journal::save_private;
-use journal::{Journal, ProjectFiles};
+use crate::storage::{Owner, PeriSqliteBackend, PeriTx, RENEW_INTERVAL};
+use commands::TxClient;
+use journal::Journal;
+pub(crate) use journal::SCHEMA;
 pub use routing::{actors_conflict, is_read_only_kind};
-use rs_board::{Client, LocalBoard, Message, Task, Worker};
+use rs_board::{BoardError, Client, Commands, EmbeddedBoard, Message, Task, Worker};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::Arc};
-use tokio::sync::Mutex;
+use std::{cell::RefCell, path::Path, sync::Arc};
+use tokio::{
+    sync::{oneshot, Mutex},
+    task::{spawn_blocking, JoinHandle},
+};
 
 pub(crate) const PRINCIPAL: &str = "local:user:peri";
 const SESSION: &str = "peri.session";
@@ -29,6 +35,10 @@ pub(crate) enum DomainError {
     Policy(String),
     #[error("rs-board: {0}")]
     Sdk(#[from] rs_board::Error),
+    #[error("rs-board: {0}")]
+    Board(#[from] BoardError),
+    #[error("board database: {0}")]
+    Database(#[from] rusqlite::Error),
     #[error("board data: {0}")]
     Data(#[from] serde_json::Error),
     #[error("board storage: {0}")]
@@ -37,9 +47,9 @@ pub(crate) enum DomainError {
     Join(#[from] tokio::task::JoinError),
 }
 
-type Result<T> = std::result::Result<T, DomainError>;
+pub(crate) type Result<T> = std::result::Result<T, DomainError>;
 
-fn invalid(reason: impl Into<String>) -> DomainError {
+pub(crate) fn invalid(reason: impl Into<String>) -> DomainError {
     DomainError::Policy(reason.into())
 }
 
@@ -86,77 +96,178 @@ fn label<'a>(message: &'a Message, name: &str) -> &'a str {
 }
 
 pub(crate) struct Domain {
-    board: LocalBoard,
-    files: Arc<ProjectFiles>,
-    gate: Arc<Mutex<Option<Worker>>>,
+    board: EmbeddedBoard<PeriSqliteBackend>,
+    gate: Arc<Mutex<Option<Background>>>,
+}
+
+struct Background {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<Result<()>>,
+}
+
+// A different workspace can temporarily hold SQLite's single writer slot.
+// Never replay a host command. Renewal is a fenced, idempotent SQL update.
+async fn renew(owner: &Owner) -> Result<()> {
+    let mut retries = 3;
+    loop {
+        let lease = owner.clone();
+        let result = spawn_blocking(move || lease.renew()).await?;
+        match result {
+            Err(DomainError::Database(ref error))
+                if retries > 0
+                    && matches!(
+                        error.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    ) =>
+            {
+                retries -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+// Dropping the last view closes the stop channel even if BoardClose never arrived.
+// The worker holds the backend alive until any in-flight operation has drained.
+async fn supervise(worker: Worker, owner: Owner, mut stop: oneshot::Receiver<()>) -> Result<()> {
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break Ok(()),
+            _ = tokio::time::sleep(RENEW_INTERVAL) => {
+                if let Err(error) = renew(&owner).await {
+                    tracing::error!(%error, "Board owner renewal failed, stopping the project worker");
+                    break Err(error);
+                }
+            }
+        }
+    };
+    let stopped = worker.shutdown().await;
+    let released = spawn_blocking(move || owner.release()).await?;
+    stopped?;
+    released?;
+    result
 }
 
 impl Domain {
+    #[cfg(test)]
     pub(crate) async fn open(dir: &Path) -> Result<Self> {
-        let files = Arc::new(ProjectFiles::open(dir).await?);
-        let board = LocalBoard::open_sqlite(dir)
-            .await
-            .map_err(rs_board::Error::from)?;
-        let gate = Arc::new(Mutex::new(Some(board.start_background())));
-        Ok(Self { board, files, gate })
+        Self::bind(&dir.join("board.sqlite"), "test").await
+    }
+
+    pub(crate) async fn bind(path: &Path, board_id: &str) -> Result<Self> {
+        let path = path.to_owned();
+        let id = board_id.to_owned();
+        let backend = spawn_blocking(move || PeriSqliteBackend::open(&path, &id)).await??;
+        let owner = backend.owner();
+        let board = EmbeddedBoard::new(backend);
+        let worker = board.local().start_background();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(supervise(worker, owner, stopped));
+        let gate = Arc::new(Mutex::new(Some(Background { stop, task })));
+        Ok(Self { board, gate })
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        // A busy gate is an admitted operation or shutdown. Opening another
+        // project handle is serialized with shutdown by the project slot.
+        self.gate.try_lock().map_or(true, |gate| {
+            gate.as_ref().is_some_and(|bg| !bg.task.is_finished())
+        })
     }
 
     pub(crate) fn principal(&self) -> Client {
-        Client::local_as(self.board.clone(), PRINCIPAL, None)
+        Client::local_as(self.board.local(), PRINCIPAL, None)
     }
 
     pub(crate) fn client(&self, profile: &str) -> Client {
-        Client::local_as(self.board.clone(), PRINCIPAL, Some(profile))
+        Client::local_as(self.board.local(), PRINCIPAL, Some(profile))
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
         let mut open = self.gate.lock().await;
-        if let Some(worker) = open.take() {
-            worker.shutdown().await.map_err(rs_board::Error::from)?;
+        if let Some(background) = open.take() {
+            let _ = background.stop.send(());
+            background.task.await??;
         }
         Ok(())
     }
 
-    pub(crate) async fn call(&self, name: &str, args: &Value, profile: &str) -> Result<Value> {
+    pub(crate) async fn transact<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Commands<'_>, PeriTx<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let gate = Arc::clone(&self.gate).lock_owned().await;
-        if gate.is_none() {
-            return Err(invalid("board is closed"));
+        if gate.as_ref().is_none_or(|bg| bg.task.is_finished()) {
+            return Err(invalid("board is closed or its project lease was lost"));
         }
-        let client = self.client(canonical(profile)?);
-        let files = Arc::clone(&self.files);
-        let name = name.to_owned();
-        let args = args.clone();
-        // A dropped MCP response must not cancel half a write. Once admitted, the
-        // operation owns the guard until its receipt is durable. shutdown drains it.
-        tokio::spawn(async move {
+        let board = self.board.clone();
+        // Once admitted the transaction owns the gate, including when an MCP
+        // response is dropped. Return the original typed error after rollback.
+        spawn_blocking(move || {
             let _gate = gate;
-            let mut op = Operation {
-                client,
-                session: required(&args, "_session")?,
-                args: &args,
-                journal: files.read().await?,
-                files: &files,
-            };
-            match name.as_str() {
-                "BoardPlan" => op.publish().await,
-                "BoardStatus" => op.status().await,
-                "BoardControl" => op.control().await,
-                "BoardPoll" => op.poll().await,
-                "BoardClaim" => op.claim().await,
-                "BoardRenew" | "BoardRelease" | "BoardResult" => op.update(&name).await,
-                _ => Err(invalid("unsupported board operation")),
-            }
+            let mut failure = None;
+            let outcome = board.transact(|commands, tx| {
+                run(commands, tx).map_err(|error| {
+                    failure = Some(error);
+                    BoardError::new(500, "host_error", "Board transaction aborted")
+                })
+            });
+            outcome.map_err(|error| failure.unwrap_or_else(|| error.into()))
         })
         .await?
+    }
+
+    pub(crate) async fn call(&self, name: &str, args: &Value, profile: &str) -> Result<Value> {
+        let client = self.client(canonical(profile)?);
+        let name = name.to_owned();
+        let args = args.clone();
+        self.transact(move |commands, host| {
+            let commands = RefCell::new(commands);
+            let execute =
+                |request: &rs_board::core::Request| commands.borrow_mut().execute(request);
+            let client = TxClient::new(client, &execute);
+            let session = required(&args, "_session")?;
+            // Large results can span many pages. Look up only the requested
+            // attempt and its plan rather than reading the workspace journal.
+            if name == "BoardStatus" && args["view"] == "result" {
+                let root = client.owned(session, &args)?;
+                return results::page(host, &root, &args);
+            }
+            let mut op = Operation {
+                client,
+                session,
+                args: &args,
+                journal: Journal::load(host)?,
+                host,
+            };
+            let reply = match name.as_str() {
+                "BoardPlan" => op.publish(),
+                "BoardStatus" => op.status(),
+                "BoardControl" => op.control(),
+                "BoardPoll" => op.poll(),
+                "BoardClaim" => op.claim(),
+                "BoardRenew" | "BoardRelease" | "BoardResult" => op.update(&name),
+                _ => Err(invalid("unsupported board operation")),
+            }?;
+            if name != "BoardStatus" {
+                op.journal.save(host)?;
+            }
+            Ok(reply)
+        })
+        .await
     }
 }
 
 struct Operation<'a> {
-    client: Client,
+    client: TxClient<'a>,
     session: &'a str,
     args: &'a Value,
     journal: Journal,
-    files: &'a ProjectFiles,
+    host: PeriTx<'a>,
 }
 
 impl Operation<'_> {
@@ -168,20 +279,27 @@ impl Operation<'_> {
             .filter_map(Value::as_str)
     }
 
-    async fn task(&self, id: &str) -> Result<Message> {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid("expected a task ID"));
-        }
-        let root = self.client.thread_after(id, id, 1).await?.message;
+    fn task(&self, id: &str) -> Result<Message> {
+        self.client.task(id)
+    }
+
+    fn owned(&self) -> Result<Message> {
+        self.client.owned(self.session, self.args)
+    }
+}
+
+impl TxClient<'_> {
+    fn task(&self, id: &str) -> Result<Message> {
+        let root = self.thread_after(id, id, 1)?.message;
         if root.id != id || root.task.is_none() || root.deleted {
             return Err(invalid("expected a current task root"));
         }
         Ok(root)
     }
 
-    async fn owned(&self) -> Result<Message> {
-        let root = self.task(required(self.args, "taskId")?).await?;
-        if label(&root, SESSION) != self.session {
+    fn owned(&self, session: &str, args: &Value) -> Result<Message> {
+        let root = self.task(required(args, "taskId")?)?;
+        if label(&root, SESSION) != session {
             return Err(invalid("task is owned by another session"));
         }
         Ok(root)
@@ -195,3 +313,37 @@ mod tests;
 #[cfg(test)]
 #[path = "domain_result_test.rs"]
 mod result_tests;
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+    use rs_board::Backend;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn renewal_retries_a_transient_writer_lock_but_rejects_a_stale_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("board.sqlite");
+        let mut backend = PeriSqliteBackend::open(&path, "test").unwrap();
+        let owner = backend.owner();
+        backend
+            .transaction(|_, tx| {
+                tx.db.busy_timeout(Duration::ZERO).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // First renewal fails immediately. Drop the writer during the backoff.
+        assert!(matches!(owner.renew(), Err(DomainError::Database(_))));
+        let (result, ()) = tokio::join!(renew(&owner), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            other.execute_batch("COMMIT").unwrap();
+        });
+        result.unwrap();
+        other
+            .execute("UPDATE boards SET generation=generation+1", [])
+            .unwrap();
+        assert!(matches!(renew(&owner).await, Err(DomainError::Board(_))));
+    }
+}

@@ -1,6 +1,5 @@
 use super::{Domain, Result};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 struct Board {
@@ -77,35 +76,55 @@ impl Board {
         .await
     }
 
-    fn results_dir(&self) -> PathBuf {
-        self.dir.path().join("results")
+    async fn full_result(&self, ticket: &Value) -> String {
+        let mut result = String::new();
+        let mut args = read_result(ticket);
+        loop {
+            let page = self.ok("BoardStatus", args.clone()).await;
+            assert_eq!(page["taskId"], ticket["taskId"]);
+            assert_eq!(page["epoch"], ticket["epoch"]);
+            let body = page["result"].as_str().unwrap();
+            assert!(!body.is_empty() && body.len() <= 8192);
+            result.push_str(body);
+            let cursor = page["cursor"].as_str().unwrap();
+            if cursor.is_empty() {
+                return result;
+            }
+            assert_ne!(args["cursor"], cursor);
+            args["cursor"] = json!(cursor);
+        }
+    }
+
+    async fn saved_count(&self) -> i64 {
+        self.app
+            .transact(|_, tx| {
+                Ok(tx.db.query_row(
+                    "SELECT count(*) FROM peri_result WHERE board_id = ?1",
+                    [tx.board_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
     }
 }
 
-fn saved_path(record: &str) -> PathBuf {
-    let marker = record.split_once('\n').map_or(record, |(marker, _)| marker);
-    let location = marker
-        .split_once("full result saved to ")
-        .expect("marker must include the file location")
-        .1
-        .strip_suffix(']')
-        .expect("marker must close");
-    PathBuf::from(location)
+fn read_result(ticket: &Value) -> Value {
+    json!({"view":"result","taskId":ticket["taskId"],"epoch":ticket["epoch"]})
 }
 
 #[tokio::test]
 async fn utf16_boundary_distinguishes_1000_from_1001_units() {
-    let cases = [
-        ("a".repeat(1000), false),
-        ("a".repeat(1001), true),
-        ("界".repeat(1000), false),
-        ("界".repeat(1001), true),
-        (format!("{}ab", "😀".repeat(499)), false),
-        (format!("{}a", "😀".repeat(500)), true),
-    ];
-    for (content, over_limit) in cases {
+    for content in [
+        "a".repeat(1000),
+        "a".repeat(1001),
+        "界".repeat(1000),
+        "界".repeat(1001),
+        format!("{}ab", "😀".repeat(499)),
+        format!("{}a", "😀".repeat(500)),
+        format!(" {} ", "😀".repeat(500)),
+    ] {
         let units = content.encode_utf16().count();
-        assert_eq!(over_limit, units > 1000);
         let b = Board::new().await;
         let task = b.create().await;
         let ticket = b.claim(&task).await;
@@ -113,185 +132,207 @@ async fn utf16_boundary_distinguishes_1000_from_1001_units() {
         let thread = b.thread(&ticket).await;
         let record = thread["tasks"][0]["result"].as_str().unwrap();
         assert_eq!(thread["messages"][0]["text"], record);
-        if over_limit {
-            assert!(record.contains("[truncated:"), "{record}");
-            assert!(record.contains("full result saved to "), "{record}");
+        if units > 1000 {
+            assert!(record.contains(&format!("[truncated: {units} UTF-16 units")));
+            assert!(record.contains("BoardStatus view=result"));
             assert!(record.encode_utf16().count() <= 1000);
-            assert_eq!(record.chars().filter(|c| *c == '\n').count(), 1);
-            assert_eq!(
-                std::fs::read_to_string(saved_path(record)).unwrap(),
-                content
-            );
+            let (_, prefix) = record.split_once('\n').unwrap();
+            assert!(content.trim().starts_with(prefix));
+            assert_eq!(b.full_result(&ticket).await, content);
+            assert_eq!(b.saved_count().await, 1);
         } else {
             assert_eq!(record, content);
-            assert!(!b.results_dir().exists());
+            assert_eq!(b.saved_count().await, 0);
+            assert!(b
+                .request("BoardStatus", read_result(&ticket))
+                .await
+                .is_err());
         }
+        assert!(!b.dir.path().join("results").exists());
     }
 }
 
 #[tokio::test]
-async fn oversized_result_is_persisted_verbatim_and_recorded_with_path_and_prefix() {
-    let content = format!("prefix-界-😀-{}", "x".repeat(1100));
-    let units = content.encode_utf16().count();
-    assert!(units > 1000);
+async fn result_pages_are_utf8_exact_after_reopen_and_revalidate_the_session() {
     let b = Board::new().await;
     let task = b.create().await;
-    let task_id = task["id"].as_str().unwrap().to_owned();
     let ticket = b.claim(&task).await;
+    let mut args = read_result(&ticket);
+    assert!(b.request("BoardStatus", args.clone()).await.is_err());
+    // The first page would split an emoji at byte 8192.
+    let text = format!(
+        "{}😀{}\r\n尾 ",
+        "界".repeat(2730),
+        "é🙂e\u{301}\r\n".repeat(53_800)
+    );
+    assert_eq!(text.len(), 600_000);
+    let ack = b.complete(&ticket, &text).await;
+    let first = b.ok("BoardStatus", args.clone()).await;
+    assert_eq!(first["result"].as_str().unwrap().len(), 8190);
+    args["cursor"] = first["cursor"].clone();
+    assert_ne!(args["cursor"], "");
+    let b = b.reopen().await;
+    assert_eq!(b.complete(&ticket, &text).await, ack);
+    assert_eq!(b.saved_count().await, 1);
+    assert_eq!(
+        b.thread(&ticket).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(b.full_result(&ticket).await, text);
+    for request in [read_result(&ticket), args.clone()] {
+        assert!(b
+            .app
+            .call("BoardStatus", &scope("other", request), "coordinator")
+            .await
+            .is_err());
+    }
+    let id = ticket["taskId"].as_str().unwrap();
     let epoch = ticket["epoch"].as_u64().unwrap();
-    let claim_id = ticket["claimId"].as_str().unwrap();
-    b.complete(&ticket, &content).await;
-
-    let thread = b.thread(&ticket).await;
-    assert_eq!(thread["tasks"][0]["state"], "completed");
-    let record = thread["tasks"][0]["result"].as_str().unwrap();
-    assert_eq!(thread["messages"][0]["text"], record);
-    assert!(record.encode_utf16().count() <= 1000);
-    assert!(
-        record.contains(&format!("{units} UTF-16 units")),
-        "{record}"
-    );
-    let (marker, prefix) = record
-        .split_once('\n')
-        .expect("record must contain marker and prefix");
-    assert!(marker.starts_with("[truncated: "), "{marker}");
-    assert!(!prefix.is_empty());
-    assert!(content.trim().starts_with(prefix));
-    assert!(
-        prefix.encode_utf16().count() > 400,
-        "prefix too short: {prefix}"
-    );
-
-    let path = saved_path(record);
-    assert!(path.is_absolute(), "{path:?}");
-    assert_eq!(path.parent().unwrap(), b.results_dir());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-    let name = path.file_name().unwrap().to_string_lossy();
-    let claim_key = super::key(&["primary", claim_id]);
-    assert!(name.contains(&task_id), "{name}");
-    assert!(name.contains(&format!("epoch-{epoch}")), "{name}");
-    assert!(name.contains(&claim_key), "{name}");
-}
-
-#[test]
-fn long_absolute_path_falls_back_to_board_relative_location() {
-    let board_dir = std::env::temp_dir()
-        .join("a".repeat(220))
-        .join("b".repeat(220));
-    let name = "task-1-epoch-1-claim.txt";
-    let path = board_dir.join("results").join(name);
-    assert!(path.is_absolute(), "{path:?}");
-    assert!(
-        path.to_string_lossy().encode_utf16().count() > super::results::MAX_PATH_UTF16,
-        "{path:?}"
-    );
-    let location = super::results::display_path(&path, &board_dir, super::results::MAX_PATH_UTF16);
-    let relative = Path::new(&location);
-    assert!(!relative.is_absolute(), "{location}");
-    assert_eq!(relative, Path::new("results").join(name));
-}
-
-#[test]
-fn long_absolute_path_outside_board_falls_back_to_file_name() {
-    let board_dir = std::env::temp_dir().join("a".repeat(220)).join("board");
-    let path = std::env::temp_dir()
-        .join("b".repeat(220))
-        .join("c".repeat(220))
-        .join("task-9-epoch-2-claim.txt");
-    assert!(
-        path.to_string_lossy().encode_utf16().count() > super::results::MAX_PATH_UTF16,
-        "{path:?}"
-    );
-    let location = super::results::display_path(&path, &board_dir, super::results::MAX_PATH_UTF16);
-    assert_eq!(location, "task-9-epoch-2-claim.txt");
+    for cursor in [
+        json!(format!("{id}:{epoch}:1")), // Inside the first UTF-8 character.
+        json!(format!("{id}:{epoch}:{}", text.len())),
+        json!("other"),
+        json!(false),
+    ] {
+        args["cursor"] = cursor;
+        assert!(b.request("BoardStatus", args.clone()).await.is_err());
+    }
+    for invalid_epoch in [json!(epoch + 1), json!(0), Value::Null] {
+        let mut args = read_result(&ticket);
+        args["epoch"] = invalid_epoch;
+        assert!(b.request("BoardStatus", args).await.is_err());
+    }
 }
 
 #[tokio::test]
-async fn record_uses_board_relative_location_when_absolute_path_exceeds_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let files = super::journal::ProjectFiles::open(dir.path())
+async fn settled_attempts_retain_independent_results_across_retries() {
+    let b = Board::new().await;
+    let task = b.create().await;
+    let first = b.claim(&task).await;
+    let failed = "explain failure ".repeat(750);
+    b.settle(&first, "failed", &failed).await;
+    let old_page = b.ok("BoardStatus", read_result(&first)).await;
+    b.ok(
+        "BoardControl",
+        json!({"taskId":task["id"],"action":"reopen"}),
+    )
+    .await;
+    let mut second = json!({"taskId":task["id"],"claimId":"retry"});
+    second["epoch"] = b.ok("BoardClaim", second.clone()).await["epoch"].clone();
+    assert!(b
+        .request("BoardStatus", read_result(&second))
+        .await
+        .is_err());
+    let completed = "new evidence ".repeat(850);
+    b.complete(&second, &completed).await;
+    assert_eq!(b.full_result(&first).await, failed);
+    assert_eq!(b.full_result(&second).await, completed);
+    let mut mixed = read_result(&second);
+    mixed["cursor"] = old_page["cursor"].clone();
+    assert!(b.request("BoardStatus", mixed).await.is_err());
+    assert_eq!(b.saved_count().await, 2);
+}
+
+#[tokio::test]
+async fn failed_commit_rolls_back_full_result_evidence_and_settlement() {
+    let b = Board::new().await;
+    let task = b.create().await;
+    let ticket = b.claim(&task).await;
+    // Let all commands and INSERTs succeed, then reject COMMIT itself.
+    b.app
+        .transact(|_, tx| {
+            tx.db.execute_batch(
+                "CREATE TABLE reject_result (
+                missing TEXT REFERENCES boards(board_id) DEFERRABLE INITIALLY DEFERRED
+            );
+            CREATE TRIGGER reject_insert AFTER INSERT ON peri_result
+            BEGIN
+                INSERT INTO reject_result VALUES ('missing-board');
+            END;",
+            )?;
+            Ok(())
+        })
         .await
         .unwrap();
-    let content = format!("long-path {}", "q".repeat(1100));
-    let units = content.encode_utf16().count();
-    let record =
-        super::results::record_with_path_limit(&files, "7", "claim-key", 2, &content, 1).await;
-    assert!(record.encode_utf16().count() <= 1000, "{record}");
-    assert!(
-        record.contains(&format!("{units} UTF-16 units")),
-        "{record}"
-    );
-    let location = saved_path(&record);
-    assert!(!location.is_absolute(), "{location:?}");
-    assert_eq!(location.parent(), Some(Path::new("results")));
-    assert_eq!(
-        location.file_name().unwrap(),
-        "task-7-epoch-2-claim-key.txt"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join(&location)).unwrap(),
-        content
-    );
-}
-
-#[tokio::test]
-async fn persistence_failure_degrades_to_explicit_marker_with_prefix() {
-    let b = Board::new().await;
-    let task = b.create().await;
-    let ticket = b.claim(&task).await;
-    std::fs::write(b.results_dir(), b"not a directory").unwrap();
-    let content = format!("summary-prefix {}", "y".repeat(1100));
-    let units = content.encode_utf16().count();
-    b.complete(&ticket, &content).await;
-
-    let thread = b.thread(&ticket).await;
-    assert_eq!(thread["tasks"][0]["state"], "completed");
-    let record = thread["tasks"][0]["result"].as_str().unwrap();
-    assert_eq!(thread["messages"][0]["text"], record);
-    assert!(record.contains("[truncated:"), "{record}");
-    assert!(record.contains("persistence failed"), "{record}");
-    assert!(
-        record.contains(&format!("{units} UTF-16 units")),
-        "{record}"
-    );
-    assert!(record.contains("summary-prefix"), "{record}");
-    assert!(!record.contains("full result saved to"), "{record}");
-    assert!(record.encode_utf16().count() <= 1000);
-}
-
-#[tokio::test]
-async fn replay_and_crash_recovery_keep_one_file_and_the_same_record() {
-    let b = Board::new().await;
-    let task = b.create().await;
-    let ticket = b.claim(&task).await;
-    let content = format!("replay-exact {}", "z".repeat(1200));
-    let before = b.app.files.read().await.unwrap();
-    let first = b.complete(&ticket, &content).await;
-    let thread = b.thread(&ticket).await;
-    let record = thread["tasks"][0]["result"].as_str().unwrap().to_owned();
-    let path = saved_path(&record);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-
-    assert_eq!(b.complete(&ticket, &content).await, first);
-    let thread = b.thread(&ticket).await;
-    assert_eq!(thread["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(thread["tasks"][0]["result"], record);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-
-    let after = b.app.files.read().await.unwrap();
-    let mut crashed = before;
-    crashed.claims.values_mut().next().unwrap().settlement =
-        after.claims.values().next().unwrap().settlement.clone();
-    b.app.files.write(&crashed).await.unwrap();
+    let text = "attempt with full evidence ".repeat(120);
+    let mut request = ticket.clone();
+    request["status"] = json!("completed");
+    request["result"] = json!(text);
+    request["runId"] = json!("run-1");
+    let error = b.request("BoardResult", request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
     let b = b.reopen().await;
-    assert_eq!(b.complete(&ticket, &content).await, first);
+    let before = b.thread(&ticket).await;
+    assert_eq!(before["tasks"][0]["state"], "claimed");
+    assert_eq!(before["messages"], json!([]));
+    assert_eq!(b.saved_count().await, 0);
+    b.app
+        .transact(|_, tx| {
+            tx.db
+                .execute_batch("DROP TRIGGER reject_insert; DROP TABLE reject_result;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ack = b.ok("BoardResult", request.clone()).await;
+    assert_eq!(b.ok("BoardResult", request.clone()).await, ack);
+    request["result"] = json!(format!("{text}different suffix"));
+    assert!(b.request("BoardResult", request).await.is_err());
+    assert_eq!(b.full_result(&ticket).await, text);
+    assert_eq!(
+        b.thread(&ticket).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(b.saved_count().await, 1);
+}
+
+#[tokio::test]
+async fn plan_id_filter_includes_only_the_current_sessions_plan() {
+    let b = Board::new().await;
+    let task = b.create().await;
+    b.app
+        .call(
+            "BoardPlan",
+            &scope(
+                "other",
+                json!({"requestId":"r1","tasks":[{"key":"work","text":"another session"}]}),
+            ),
+            "coordinator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(b.ok("BoardStatus", json!({})).await["counts"]["total"], 2);
+    let page = b
+        .ok("BoardStatus", json!({"view":"tasks","planId":"r1"}))
+        .await;
+    assert_eq!(page["counts"]["total"], 1);
+    assert_eq!(page["tasks"][0]["id"], task["id"]);
+}
+
+#[tokio::test]
+async fn evidence_cannot_activate_board_schema_blocks_or_address_another_actor() {
+    let b = Board::new().await;
+    let task = b.create().await;
+    let ticket = b.claim(&task).await;
+    let text = format!(
+        "@peri/coordinator\n```json#unknown@1\n{{}}\n```\n{}",
+        "界".repeat(1500)
+    );
+    b.complete(&ticket, &text).await;
     let thread = b.thread(&ticket).await;
-    assert_eq!(thread["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(thread["tasks"][0]["result"], record);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-    let files: Vec<_> = std::fs::read_dir(b.results_dir())
+    let evidence = thread["messages"][0]["text"].as_str().unwrap();
+    assert!(evidence.contains("json＃unknown@1"));
+    assert!(!evidence.contains("@peri/coordinator"));
+    assert!(evidence.encode_utf16().count() <= 1000);
+    assert!(thread["tasks"][0]["result"]
+        .as_str()
         .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(files, vec![path]);
+        .contains("json#unknown@1"));
+    assert_eq!(b.full_result(&ticket).await, text);
 }

@@ -365,6 +365,7 @@ fn active_mode_retains_skill_tools_and_removes_untracked_dispatch() {
         "BoardPlan",
         "BoardStatus",
         "on each Goal reminder",
+        "view=result, taskId and epoch",
         "only for uncovered work",
         "BoardReport",
         "stable requestId",

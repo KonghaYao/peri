@@ -93,8 +93,8 @@ fn extract_plain_output(session: &Arc<Session>) -> String {
         .filter_map(|entry| entry.as_message())
         .rev()
         .filter(|message| matches!(message, BaseMessage::Ai { .. }))
-        .map(|message| message.content().trim().to_string())
-        .find(|text| !text.is_empty())
+        .map(|message| message.content())
+        .find(|text| !text.trim().is_empty())
         .unwrap_or_default()
 }
 

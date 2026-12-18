@@ -83,11 +83,16 @@ impl BoardMcpServer {
         {
             return Err(invalid("reserved board metadata"));
         }
+        if name == "BoardStatus" && args["view"] == "result" && caller != Caller::Coordinator {
+            return Err(invalid("unauthorized board result view"));
+        }
         let project = self.input.project().await?;
         let mut state = project.state.lock().await;
         let binding = &self.input.0;
+        binding.ensure_open()?;
         let session = binding.session.as_str();
         let domain = &project.domain;
+        state.factory.refresh_if_needed(domain).await?;
         args["_session"] = json!(session);
         args["_employees"] = state.factory.employees();
         if matches!(name, "BoardPoll" | "BoardClaim") {
@@ -110,6 +115,10 @@ impl BoardMcpServer {
                 let ready = args["ready"]
                     .as_bool()
                     .ok_or_else(|| invalid("missing ready flag"))?;
+                if ready {
+                    // A replaced owner cannot advertise itself as ready.
+                    domain.transact(|_, _| Ok(())).await?;
+                }
                 state.ready(binding, ready)?;
                 return Ok(json!({"ready":ready}));
             }

@@ -2,6 +2,9 @@ use super::{Domain, Result};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+#[path = "domain_transaction_test.rs"]
+mod transactions;
+
 struct Board {
     app: Domain,
     dir: TempDir,
@@ -26,6 +29,13 @@ impl Board {
         drop(app);
         let app = Domain::open(dir.path()).await.unwrap();
         Self { app, dir }
+    }
+
+    async fn journal(&self) -> super::journal::Journal {
+        self.app
+            .transact(|_, tx| super::journal::Journal::load(tx))
+            .await
+            .unwrap()
     }
 
     async fn request(&self, name: &str, args: Value) -> Result<Value> {
@@ -68,9 +78,7 @@ struct DeliveryBoard {
 impl DeliveryBoard {
     async fn new() -> Self {
         let board = Board::new().await;
-        let factory = crate::factory::Factory::open(board.dir.path())
-            .await
-            .unwrap();
+        let factory = crate::factory::Factory::open(&board.app).await.unwrap();
         Self { board, factory }
     }
 
@@ -105,62 +113,6 @@ fn outcome(ticket: &Value, report: &str) -> Value {
     request["status"] = json!("completed");
     request["result"] = json!(report);
     request
-}
-
-#[tokio::test]
-async fn plan_isolated_and_receipts_survive_restart() {
-    let mut b = Board::new().await;
-    assert!(Domain::open(b.dir.path()).await.is_err());
-    let tasks = json!([{"key":"build","text":"build the release","for":"alice"}]);
-    let published = b.create(tasks.clone()).await;
-    let id = &published[0]["id"];
-    let claim = json!({"taskId":id,"claimId":"first"});
-    let held = b.ok("BoardClaim", claim.clone()).await;
-    assert_eq!(held["actor"], "alice");
-    assert!(!held.to_string().contains("token"));
-    b = b.reopen().await;
-    assert_eq!(b.create(tasks).await[0]["id"], *id);
-    assert_eq!(
-        b.ok("BoardClaim", claim.clone()).await["epoch"],
-        held["epoch"]
-    );
-    let wrong = scope("secondary", claim);
-    assert!(b
-        .app
-        .call("BoardClaim", &wrong, "coordinator")
-        .await
-        .is_err());
-    let ticket = json!({"taskId":id,"claimId":"first","epoch":held["epoch"]});
-    let mut stale = ticket.clone();
-    stale["epoch"] = json!(0);
-    assert!(b.request("BoardRenew", stale).await.is_err());
-    b.ok("BoardRenew", ticket.clone()).await;
-    let settled = b.complete(&ticket, "artifact 1").await;
-    b = b.reopen().await;
-    assert_eq!(settled, b.complete(&ticket, "artifact 1").await);
-    assert!(b
-        .request("BoardResult", outcome(&ticket, "different"))
-        .await
-        .is_err());
-    let thread = b
-        .ok("BoardStatus", json!({"view":"thread","taskId":id}))
-        .await;
-    assert_eq!(thread["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(thread["messages"][0]["actor"], "alice");
-    assert_eq!(thread["messages"][0]["labels"]["run"], "run-1");
-    let summary = b.ok("BoardStatus", json!({})).await;
-    assert_eq!(summary["counts"]["completed"], 1);
-    assert!(b
-        .request("BoardControl", json!({"action":"reopen","taskId":id}))
-        .await
-        .is_err());
-    assert!(b
-        .request(
-            "BoardPlan",
-            json!({"requestId":"r1","tasks":[{"key":"build","text":"changed"}]})
-        )
-        .await
-        .is_err());
 }
 
 #[tokio::test]
@@ -211,6 +163,13 @@ async fn review_rejection_never_unblocks_integration() {
     let review = b.claim(&tasks[0]).await;
     let rejected = b.complete(&review, "PASSABLE but incorrect").await;
     assert_eq!(rejected["state"], "blocked");
+    let mut changed = outcome(&review, "PASSABLE but incorrect");
+    changed["status"] = json!("blocked");
+    assert!(b.request("BoardResult", changed).await.is_err());
+    assert_eq!(
+        b.complete(&review, "PASSABLE but incorrect").await,
+        rejected
+    );
     assert_eq!(b.poll().await["tasks"], json!([]));
     let fix=b.ok("BoardPlan",json!({"requestId":"fix","tasks":[{"key":"fix","text":"fix","needs":[tasks[1]["id"]]}]})).await;
     let repair = &fix["tasks"][0];
@@ -512,64 +471,6 @@ async fn execute_all_206_tasks_and_deliver_once() {
 }
 
 #[tokio::test]
-async fn partial_plan_remains_unclaimable_until_replayed() {
-    use super::journal::{Journal, Pending, Plan};
-    let mut b = Board::new().await;
-    let rows: Vec<_> = (0..206)
-        .map(|n| {
-            json!({
-                "key":n.to_string(), "text":"survey", "for":null, "needs":[],
-                "labels":{"peri.key":n.to_string(), "plan":"r1", "peri.session":"primary",
-                          "kind":"research", "employment":"contractor"}
-            })
-        })
-        .collect();
-    let mut journal = Journal::default();
-    let id = super::key(&["primary", "r1"]);
-    journal.plans.insert(
-        id.clone(),
-        Plan {
-            digest: "test".to_owned(),
-            dispatch: Default::default(),
-            pending: Some(Pending {
-                channel: "work".to_owned(),
-                session: "primary".to_owned(),
-                request: "r1".to_owned(),
-                rows: rows.clone(),
-            }),
-        },
-    );
-    b.app.files.write(&journal).await.unwrap();
-    // Simulate a crash after a successful second commit, before the third.
-    let mut first = Value::Null;
-    for (index, batch) in rows.chunks(100).take(2).enumerate() {
-        let payload = json!({"channel":"work","id":format!("peri-{id}-{index}"),"tasks":batch});
-        let receipt = b
-            .app
-            .client("coordinator")
-            .send("/tasks/batch", payload)
-            .await
-            .unwrap();
-        if index == 0 {
-            first = receipt["tasks"][0]["id"].clone();
-        }
-    }
-    assert_eq!(b.ok("BoardStatus", json!({})).await["counts"]["total"], 0);
-    assert!(b
-        .request("BoardClaim", json!({"taskId":first,"claimId":"too-early"}))
-        .await
-        .is_err());
-    b = b.reopen().await;
-    let poll = b.poll().await;
-    assert_eq!(poll["tasks"].as_array().unwrap().len(), 206);
-    assert_eq!(poll["tasks"][0]["id"], first);
-    assert_eq!(b.ok("BoardStatus", json!({})).await["counts"]["total"], 206);
-    assert!(b.app.files.read().await.unwrap().plans[&id]
-        .pending
-        .is_none());
-}
-
-#[tokio::test]
 async fn only_non_review_employee_receives_project_history() {
     let b = Board::new().await;
     let rows = b
@@ -726,7 +627,7 @@ async fn expired_run_never_overwrites_a_replacement() {
         .await
         .is_err());
     b.ok("BoardRenew", ticket.clone()).await;
-    let mut journal = b.app.files.read().await.unwrap();
+    let mut journal = b.journal().await;
     let receipt = journal.claims.values_mut().next().unwrap();
     let _held = b
         .app
@@ -811,63 +712,6 @@ async fn cancel_plan_keeps_verified_artifacts_and_reports_stranded_branches() {
         )
         .await;
     assert_eq!(thread["messages"][0]["text"], "preserved evidence");
-}
-
-#[tokio::test]
-async fn interrupted_plan_cancellation_is_completed_on_restart() {
-    let b = Board::new().await;
-    let tasks = b
-        .create(json!([{"key":"first","text":"a"},{"key":"second","text":"b"}]))
-        .await;
-    let mut journal = b.app.files.read().await.unwrap();
-    journal.plans.values_mut().next().unwrap().dispatch =
-        super::journal::Dispatch::Canceling("stop".into());
-    b.app.files.write(&journal).await.unwrap();
-    b.app
-        .client("coordinator")
-        .cancel_task(tasks[0]["id"].as_str().unwrap(), "stop")
-        .await
-        .unwrap();
-    let b = b.reopen().await;
-    assert!(b
-        .request(
-            "BoardClaim",
-            json!({"taskId":tasks[1]["id"],"claimId":"denied"})
-        )
-        .await
-        .is_err());
-    let poll = b.poll().await;
-    assert_eq!(poll["active"], false);
-    assert_eq!(
-        b.ok("BoardStatus", json!({})).await["counts"]["canceled"],
-        2
-    );
-}
-
-#[tokio::test]
-async fn sdk_commit_survives_loss_of_the_final_private_ack() {
-    let b = Board::new().await;
-    let tasks = b.create(json!([{"key":"a","text":"write"}])).await;
-    let lease = b.claim(&tasks[0]).await;
-    let mut before = b.app.files.read().await.unwrap();
-    let expected = b.complete(&lease, "evidence").await;
-    let after = b.app.files.read().await.unwrap();
-    // Simulate a crash after SDK settlement and before the final journal write.
-    before.claims.values_mut().next().unwrap().settlement =
-        after.claims.values().next().unwrap().settlement.clone();
-    b.app.files.write(&before).await.unwrap();
-    let b = b.reopen().await;
-    assert_eq!(b.complete(&lease, "evidence").await, expected);
-    let thread = b
-        .ok(
-            "BoardStatus",
-            json!({"view":"thread","taskId":lease["taskId"]}),
-        )
-        .await;
-    assert_eq!(thread["messages"].as_array().unwrap().len(), 1);
-    let durable = b.app.files.read().await.unwrap();
-    let settled = durable.claims.values().next().unwrap();
-    assert!(settled.committed && settled.token.is_empty() && settled.proof.is_none());
 }
 
 #[tokio::test]
@@ -1003,30 +847,6 @@ async fn paused_plan_still_reports_completed_summary_once() {
 }
 
 #[tokio::test]
-async fn graph_cycle_across_batch_boundary_has_no_partial_side_effect() {
-    let b = Board::new().await;
-    let mut rows: Vec<_> = (0..101)
-        .map(|n| json!({"key":n.to_string(),"text":"migrate"}))
-        .collect();
-    rows[0]["needs"] = json!([{"key":"100"}]);
-    rows[100]["needs"] = json!([{"key":"0"}]);
-    let request = json!({"requestId":"r1","tasks":rows});
-    assert!(b.request("BoardPlan", request).await.is_err());
-    assert!(b.app.files.read().await.unwrap().plans.is_empty());
-    assert!(b
-        .app
-        .client("coordinator")
-        .tasks("work")
-        .await
-        .unwrap()
-        .tasks
-        .is_empty());
-    rows[0]["needs"] = json!([]);
-    let tasks = b.create(json!(rows)).await;
-    assert_eq!(tasks[100]["needs"], json!([tasks[0]["id"]]));
-}
-
-#[tokio::test]
 async fn project_capacity_is_shared_while_sessions_keep_own_task_permissions() {
     let b = Board::new().await;
     let tasks = b.create(json!([{"key":"a","text":"edit"}])).await;
@@ -1039,6 +859,17 @@ async fn project_capacity_is_shared_while_sessions_keep_own_task_permissions() {
         .call("BoardPlan", &reader, "coordinator")
         .await
         .unwrap();
+    let view = json!({"view":"tasks","planId":"r1"});
+    let first = b.ok("BoardStatus", view.clone()).await;
+    assert_eq!(first["counts"]["total"], 1);
+    assert_eq!(first["tasks"][0]["id"], tasks[0]["id"]);
+    let second = b
+        .app
+        .call("BoardStatus", &scope("second", view), "coordinator")
+        .await
+        .unwrap();
+    assert_eq!(second["counts"]["total"], 1);
+    assert_eq!(second["tasks"][0]["id"], another["tasks"][0]["id"]);
     let claim = scope(
         "second",
         json!({"taskId":another["tasks"][0]["id"],"claimId":"second-claim"}),

@@ -42,6 +42,18 @@ fn raw_output_skips_excluded_and_blank_messages() {
 }
 
 #[test]
+fn raw_output_preserves_surrounding_whitespace() {
+    let session = session_with(vec![
+        BaseMessage::ai("  first \r\n"),
+        BaseMessage::ai(" \t\n"),
+    ]);
+    assert_eq!(
+        extract_output_for(&session, OutputMode::Raw),
+        "  first \r\n"
+    );
+}
+
+#[test]
 fn raw_and_envelope_share_the_ancestor_boundary() {
     let session = Session::new(Arc::from("/unused"), FrozenContext::builder().build(), None);
     {

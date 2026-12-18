@@ -1,6 +1,6 @@
 //! Read projections for Coordinator and the inline panel.
 use super::{invalid, label, meta, profile_of, required, Operation, Result, DEFAULT_CHANNEL, PLAN};
-use rs_board::{Message, TaskQuery, TaskState, TaskSummary};
+use rs_board::{Message, TaskState, TaskSummary};
 use serde_json::{json, Value};
 
 const PAGE: usize = 500;
@@ -63,28 +63,31 @@ impl Operation<'_> {
         Ok(item)
     }
 
-    pub(super) async fn list(&self, query: TaskQuery) -> Result<Vec<TaskSummary>> {
+    pub(super) fn list(&self, channel: Option<&str>) -> Result<Vec<TaskSummary>> {
         let mut all = Vec::new();
-        let mut query = query.all_states().limit(PAGE);
+        let mut after = String::new();
         loop {
-            let page = self.client.tasks_with(query.clone()).await?;
+            let page = self.client.tasks(channel, &after, PAGE)?;
             let count = page.tasks.len();
             all.extend(page.tasks);
             if count < PAGE {
                 return Ok(all);
             }
-            query = query.after(page.cursor);
+            if page.cursor.is_empty() || page.cursor == after {
+                return Err(invalid("task page cursor did not advance"));
+            }
+            after = page.cursor;
         }
     }
 
-    pub(super) async fn status(&self) -> Result<Value> {
+    pub(super) fn status(&self) -> Result<Value> {
         let view = self.args["view"].as_str().unwrap_or("summary");
         let cursor = self.args["cursor"].as_str().unwrap_or("");
         let limit = self.args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
         if view == "thread" {
             let id = required(self.args, "taskId")?;
             let after = if cursor.is_empty() { id } else { cursor };
-            let thread = self.client.thread_after(id, after, limit + 1).await?;
+            let thread = self.client.thread_after(id, after, limit + 1)?;
             if thread.message.id != id || !self.journal.published(&thread.message) {
                 return Err(invalid("thread not in a published plan"));
             }
@@ -119,11 +122,13 @@ impl Operation<'_> {
             None
         };
         let channel = self.args["channel"].as_str().filter(|c| !c.is_empty());
-        let query = channel.map(TaskQuery::new).unwrap_or_default();
-        let mut entries = self.list(query).await?;
+        let mut entries = self.list(channel)?;
         entries.retain(|row| self.journal.published(&row.message));
         if let Some(plan_id) = plan_id {
-            entries.retain(|row| label(&row.message, PLAN) == plan_id);
+            entries.retain(|row| {
+                label(&row.message, super::SESSION) == self.session
+                    && label(&row.message, PLAN) == plan_id
+            });
         }
         let mut counts = json!({"total":entries.len(),"failed":0,"blocked":0,"claimed":0,"ready":0,"waiting":0,"completed":0,"canceled":0});
         for row in &entries {

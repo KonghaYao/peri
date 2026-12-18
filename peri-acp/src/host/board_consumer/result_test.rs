@@ -10,6 +10,9 @@ async fn board_submit_forwards_oversized_result_to_board_result() {
     );
     let outcome = run_claim(&f, "implementation", "claim-submit-long").await;
     assert!(outcome.is_ok(), "{outcome:?}");
+    let prompt = f.model.params.lock()[0].prompt.clone();
+    assert!(prompt.contains("stores the full text for the owning Coordinator"));
+    assert!(!prompt.contains("full result to a file"));
     let results = f.wire.arguments("BoardResult");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["status"], "completed");
@@ -21,7 +24,7 @@ async fn board_submit_forwards_oversized_result_to_board_result() {
 
 #[tokio::test]
 async fn fallback_text_forwards_oversized_result_without_blocking() {
-    let result = format!("{}a", "😀".repeat(500));
+    let result = format!(" {}\r\n", "😀".repeat(499));
     assert_eq!(result.encode_utf16().count(), 1001);
     let f = Fixture::new(json!(result.clone()));
     let outcome = run_claim(&f, "implementation", "claim-text-long").await;
@@ -34,7 +37,7 @@ async fn fallback_text_forwards_oversized_result_without_blocking() {
 
 #[tokio::test]
 async fn oversized_review_pass_is_forwarded_for_board_persistence() {
-    let result = format!("PASS {}", "😀".repeat(500));
+    let result = format!("  PASS {}\n", "😀".repeat(500));
     assert!(result.encode_utf16().count() > 1000);
     let f = Fixture::new(json!({"status":"completed","result": result.clone()}));
     let outcome = run_claim(&f, "review", "claim-review-long").await;
