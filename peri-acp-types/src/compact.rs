@@ -235,77 +235,71 @@ pub struct SkillRecoverySections {
 /// A heading starts a section; the next heading at the same or a higher level
 /// ends it, so a `## Next steps` list after `## Recovery resources` is not an
 /// active skill. Only canonical entries inside the section count. Summaries
-/// without any recovery heading keep the legacy `SkillTool("...")` form (and
-/// an explicit non-negated `reload <name>`) as active.
+/// may also carry explicit legacy reload directives or `SkillTool("...")`
+/// entries before the first heading.
 pub fn parse_skill_recovery_sections(text: &str) -> SkillRecoverySections {
-    let mut sections = SkillRecoverySections::default();
-    let mut legacy = Vec::new();
+    parse_skill_recovery_for_append(text).sections
+}
+
+/// Extra context for completing a model draft. Only positive entries are
+/// carried to later summaries. A withdrawal applies to this draft alone.
+#[derive(Default)]
+pub struct SkillRecoveryDraft<'a> {
+    pub sections: SkillRecoverySections,
+    pub withdrawn: Vec<String>,
+    /// Close truncated Markdown before appending a hard guarantee.
+    pub open_fence: Option<&'a str>,
+}
+
+/// Parse the model draft and recover its append position.
+pub fn parse_skill_recovery_for_append(text: &str) -> SkillRecoveryDraft<'_> {
+    let mut draft = SkillRecoveryDraft::default();
     let mut current: Option<(RecoverySection, usize)> = None;
-    let mut saw_section = false;
+    let mut preamble = true;
+    let mut fence: Option<&str> = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        // The continuation hint itself mentions "Recovery resources" and
-        // "reload fails"; it is not part of the model summary.
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) && trimmed.bytes().all(|b| b == open.as_bytes()[0]) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let width = trimmed
+                .bytes()
+                .take_while(|b| *b == trimmed.as_bytes()[0])
+                .count();
+            fence = Some(&trimmed[..width]);
+            continue;
+        }
         if is_continuation_hint(trimmed) {
             continue;
         }
         if let Some(level) = heading_level(trimmed) {
+            preamble = false;
             let lowered = trimmed.to_ascii_lowercase();
             if lowered.contains("recovery resources") {
                 current = Some((RecoverySection::Active, level));
-                saw_section = true;
             } else if lowered.contains("historical skills") {
                 current = Some((RecoverySection::Historical, level));
-                saw_section = true;
             } else if current.is_some_and(|(_, current_level)| level <= current_level) {
                 current = None;
             }
             continue;
         }
-        let tool_names = skill_tool_names_in_line(trimmed);
-        let bullet = if tool_names.is_empty() {
-            bullet_name(trimmed)
-        } else {
-            None
-        };
-        match current {
-            Some((RecoverySection::Active, _)) => {
-                for name in tool_names {
-                    push_unique(&mut sections.active, &name);
-                }
-                if let Some(name) = bullet {
-                    push_unique(&mut sections.active, &name);
-                }
-                for name in reload_names(trimmed) {
-                    push_unique(&mut sections.active, &name);
-                }
-            }
-            Some((RecoverySection::Historical, _)) => {
-                for name in tool_names {
-                    push_unique(&mut sections.historical, &name);
-                }
-                if let Some(name) = bullet {
-                    push_unique(&mut sections.historical, &name);
-                }
-            }
-            None => {
-                for name in tool_names {
-                    push_unique(&mut legacy, &name);
-                }
-                for name in reload_names(trimmed) {
-                    push_unique(&mut legacy, &name);
-                }
-            }
+        if current.is_some() || preamble {
+            // A later generated heading must not erase a legacy directive.
+            let section = current.map(|(section, _)| section);
+            collect_recovery_entries(trimmed, section, &mut draft);
         }
     }
-    if !saw_section {
-        for name in legacy {
-            push_unique(&mut sections.active, &name);
-        }
-    }
-    let active = sections.active.clone();
-    sections.historical.retain(|name| !active.contains(name));
+    let sections = &mut draft.sections;
     sections
+        .historical
+        .retain(|name| !sections.active.contains(name));
+    draft.open_fence = fence;
+    draft
 }
 
 /// Parse the recovery sections of earlier continuation summaries.
@@ -321,7 +315,9 @@ pub fn extract_skill_recovery_sections<'a>(
         if !is_continuation_hint(&content) {
             continue;
         }
-        let sections = parse_skill_recovery_sections(&content);
+        let draft = parse_skill_recovery_for_append(&content);
+        merged.active.retain(|name| !draft.withdrawn.contains(name));
+        let sections = draft.sections;
         for name in sections.active {
             push_unique(&mut merged.active, &name);
         }
@@ -345,58 +341,109 @@ fn heading_level(line: &str) -> Option<usize> {
     (hashes > 0 && line[hashes..].starts_with(' ')).then_some(hashes)
 }
 
-fn skill_tool_names_in_line(line: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut rest = line;
-    while let Some(start) = rest.find("SkillTool(\"") {
-        let after = &rest[start + "SkillTool(\"".len()..];
-        let Some(end) = after.find('"') else {
-            break;
-        };
-        push_unique(&mut names, &after[..end]);
-        rest = &after[end + 1..];
-    }
-    names
-}
-
-fn bullet_name(line: &str) -> Option<String> {
-    let item = line
-        .trim()
-        .strip_prefix("- ")
-        .or_else(|| line.trim().strip_prefix("* "))?;
-    let item = item.trim().trim_start_matches('`');
-    let head = item.split_whitespace().next()?;
-    let name = head.trim_end_matches('`').trim_end_matches(':');
-    (!name.is_empty()).then(|| name.to_owned())
-}
-
-fn reload_names(line: &str) -> Vec<String> {
-    let lowered = line.to_ascii_lowercase();
-    if ["do not reload", "don't reload", "not reload"]
-        .iter()
-        .any(|phrase| lowered.contains(phrase))
-    {
-        return Vec::new();
-    }
-    let mut names = Vec::new();
-    for prefix in ["reload `", "reload "] {
-        let mut rest = line;
-        while let Some(pos) = rest.find(prefix) {
-            let after = &rest[pos + prefix.len()..];
-            let end = after
-                .find(|c: char| c.is_whitespace() || c == '`' || c == ',' || c == '.' || c == ';')
-                .unwrap_or(after.len());
-            let name = after[..end].trim();
-            if !name.is_empty() {
-                push_unique(&mut names, name);
-            }
-            if end >= after.len() {
-                break;
-            }
-            rest = &after[end..];
+impl SkillRecoveryDraft<'_> {
+    // Preserve order: an explicit exit cancels earlier activations and a
+    // later activation restores the obligation. Inventory alone does neither.
+    fn record(&mut self, section: Option<RecoverySection>, name: &str, withdrawn: bool) {
+        let name = name.trim();
+        if withdrawn {
+            self.sections.active.retain(|active| active != name);
+            push_unique(&mut self.withdrawn, name);
+            push_unique(&mut self.sections.historical, name);
+        } else if section == Some(RecoverySection::Historical) {
+            push_unique(&mut self.sections.historical, name);
+        } else {
+            self.withdrawn.retain(|prior| prior != name);
+            push_unique(&mut self.sections.active, name);
         }
     }
-    names
+}
+
+// Recovery resources also contains paths, task state and contracts. A bullet
+// or a mention in prose is not evidence of activation. Match the entry forms
+// emitted by the summary prompt and hard guarantee, plus explicit legacy forms.
+fn collect_recovery_entries(
+    line: &str,
+    section: Option<RecoverySection>,
+    draft: &mut SkillRecoveryDraft<'_>,
+) {
+    let ordinal = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let bullet = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| {
+            if ordinal == line {
+                return None;
+            }
+            ordinal
+                .strip_prefix(". ")
+                .or_else(|| ordinal.strip_prefix(") "))
+        });
+    let item = bullet.unwrap_or(line).trim_start();
+    let mut rest = item;
+    while let Some(call) = rest
+        .trim_start_matches(['`', '*'])
+        .strip_prefix("SkillTool(\"")
+    {
+        let Some((name, tail)) = call.split_once("\")") else {
+            return;
+        };
+        if name.contains('"') {
+            return;
+        }
+        let tail = tail.trim_start_matches(['`', '*']).trim_start();
+        let next = tail
+            .strip_prefix([',', '，', ';', '；', '、', '/'])
+            .or_else(|| tail.strip_prefix("and "))
+            .or_else(|| tail.strip_prefix("与 "));
+        let withdrawn = next.is_none() && section.is_some() && explicitly_withdrawn(tail);
+        draft.record(section, name, withdrawn);
+        let Some(next) = next else { return };
+        rest = next.trim_start();
+    }
+    // The old inventory uses a bare quoted name. In the active section
+    // require a positive marker so quoted file names are never promoted.
+    if let Some((name, tail)) = item.strip_prefix('`').and_then(|s| s.split_once('`')) {
+        if bullet.is_some() {
+            match (section, tail.trim()) {
+                (Some(RecoverySection::Historical), "")
+                | (Some(RecoverySection::Active), "— active" | "— active in this session") => {
+                    draft.record(section, name, false)
+                }
+                (Some(_), status) if explicitly_withdrawn(status) => {
+                    draft.record(section, name, true)
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+    if section == Some(RecoverySection::Historical) {
+        return;
+    }
+    let directive = item.strip_prefix("Recovery: reload ");
+    if let Some(rest) = directive.or_else(|| item.strip_prefix("reload ")) {
+        if let Some(quoted) = rest.strip_prefix('`') {
+            if let Some((name, _)) = quoted.split_once('`') {
+                draft.record(section, name, false);
+            }
+        } else if let Some(name) = directive.and_then(|s| s.split_whitespace().next()) {
+            draft.record(section, name.trim_end_matches([',', '.', ';']), false);
+        }
+    }
+}
+
+// An ended mode can be mentioned alongside its original invocation. Do not
+// turn that same mention back into a reload order when completing the draft.
+fn explicitly_withdrawn(status: &str) -> bool {
+    let status = status.trim_end_matches('.').to_ascii_lowercase();
+    (status.contains("explicitly retracted")
+        && !status.contains("not explicitly retracted")
+        && status.ends_with("not an active obligation"))
+        || matches!(
+            status.trim_start_matches(['—', '-', ' ']),
+            "explicitly ended" | "explicitly ended; do not reload"
+        )
 }
 
 fn push_unique(skills: &mut Vec<String>, name: &str) {
@@ -670,3 +717,7 @@ impl CompactConfig {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "compact_recovery_test.rs"]
+mod recovery_tests;
