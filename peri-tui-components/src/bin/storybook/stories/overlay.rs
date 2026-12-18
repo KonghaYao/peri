@@ -6,17 +6,14 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 use ratatui_kit::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-use peri_theme::theme::ThemeDefinition;
 use peri_tui_components::overlay::{OverlayActions, OverlayFrame, OverlayHit, actions, hit};
 
-use super::{
-    ACCENT, FG, MUTED, StoryState, Variant, WHEEL_ROWS, accent_style, muted_style, rect_contains,
-};
+use super::{Ink, StoryState, Variant, WHEEL_ROWS, accent_style, muted_style, rect_contains};
 
 /// 背景消息行数——弹窗外的滚轮滚动这些行（宿主消息区）。
 const BACKGROUND_ROWS: usize = 24;
@@ -24,7 +21,7 @@ const BACKGROUND_ROWS: usize = 24;
 pub(crate) struct OverlayFixture {
     title: &'static str,
     /// 外框正文：(文本, 颜色)。
-    body: &'static [(&'static str, Color)],
+    body: &'static [(&'static str, Ink)],
     width: u16,
     height: u16,
     /// 外框内点击是否执行确认（下载弹窗没有确认动作）。
@@ -35,9 +32,9 @@ pub(crate) struct OverlayFixture {
 const CONFIRM: OverlayFixture = OverlayFixture {
     title: "确认操作",
     body: &[
-        ("  切换到线程「重构 TUI 组件」？", FG),
-        ("  当前未提交的输入会保留。", MUTED),
-        ("", FG),
+        ("  切换到线程「重构 TUI 组件」？", Ink::Text),
+        ("  当前未提交的输入会保留。", Ink::Muted),
+        ("", Ink::Text),
     ],
     width: 46,
     height: 11,
@@ -48,13 +45,13 @@ const CONFIRM: OverlayFixture = OverlayFixture {
 const DOWNLOAD: OverlayFixture = OverlayFixture {
     title: "下载主题 3/5",
     body: &[
-        ("  ✓ base.toml", Color::Green),
-        ("  ✓ syntax.toml", Color::Green),
-        ("  ✓ markdown.toml", Color::Green),
-        ("  → statusline.toml", Color::Yellow),
-        ("  · popup.toml", MUTED),
-        ("", FG),
-        ("  下载中… Esc 隐藏进度，后台继续", MUTED),
+        ("  ✓ base.toml", Ink::Success),
+        ("  ✓ syntax.toml", Ink::Success),
+        ("  ✓ markdown.toml", Ink::Success),
+        ("  → statusline.toml", Ink::Warning),
+        ("  · popup.toml", Ink::Muted),
+        ("", Ink::Text),
+        ("  下载中… 正在获取主题文件", Ink::Muted),
     ],
     width: 46,
     height: 13,
@@ -105,8 +102,12 @@ pub(crate) const VARIANTS: &[Variant] = &[
 
 fn frame_for(fixture: &OverlayFixture) -> OverlayFrame<'static> {
     OverlayFrame::new(Line::from(fixture.title))
-        .border(Style::new().fg(MUTED))
-        .title_style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
+        .border(Style::new().fg(super::theme().component.popup.border))
+        .title_style(
+            Style::new()
+                .fg(super::theme().component.panel.title)
+                .add_modifier(Modifier::BOLD),
+        )
 }
 
 /// 弹窗矩形——绘制与命中共用一次计算。状态行保留在预览最后一行。
@@ -134,14 +135,9 @@ fn background_line(index: usize) -> Line<'static> {
     ))
 }
 
-fn story_theme() -> &'static ThemeDefinition {
-    static THEME: std::sync::OnceLock<ThemeDefinition> = std::sync::OnceLock::new();
-    THEME.get_or_init(peri_theme::builtin::dark_theme)
-}
-
 /// 确认/返回动作行——与真实 ConfirmPopup 共用 `overlay::actions`。
 fn action_row() -> OverlayActions {
-    actions("确认", "返回", story_theme())
+    actions("确认", "返回", super::theme())
 }
 
 /// 动作行的绝对行号与按钮列区间（相对弹窗内区左上角）。
@@ -177,7 +173,7 @@ fn body_lines(state: &OverlayState) -> Vec<Line<'static>> {
         .fixture
         .body
         .iter()
-        .map(|(text, color)| Line::from(Span::styled(*text, Style::new().fg(*color))))
+        .map(|(text, color)| Line::from(Span::styled(*text, color.style())))
         .collect();
     if state.fixture.click_confirms {
         lines.push(action_row().line);

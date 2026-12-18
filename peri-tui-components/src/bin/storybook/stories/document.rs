@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use peri_theme::{bridge::ThemeDefinitionExt, builtin::dark_theme};
+use peri_theme::bridge::ThemeDefinitionExt;
 use peri_tui_components::button::hit_test;
 use peri_tui_components::genui;
 use peri_tui_components::h_viewport::HorizontalViewport;
@@ -15,8 +15,7 @@ use ratatui::widgets::{Paragraph, ScrollbarState, StatefulWidget, Widget};
 use ratatui_kit::{ComponentTheme, components::TableTheme};
 
 use super::{
-    MUTED, WHEEL_COLS, WHEEL_ROWS, mermaid, mermaid_compare, mermaid_matrix, muted_style,
-    rect_contains,
+    WHEEL_COLS, WHEEL_ROWS, mermaid, mermaid_compare, mermaid_matrix, muted_style, rect_contains,
 };
 
 #[derive(Clone, Copy)]
@@ -218,7 +217,7 @@ impl DocumentLayout {
 
 /// 在同一次 segment 遍历里收集正文和文档坐标；Card 的列偏移已包含在渲染结果中。
 fn layout_lines(source: &str, width: usize) -> (Vec<Line<'static>>, Vec<DocumentButton>) {
-    let theme = dark_theme();
+    let theme = super::theme();
     let palette = theme.to_palette();
     let segments = parse_markdown(source, width, palette, theme.component.markdown.text);
     let mut lines = Vec::new();
@@ -251,7 +250,7 @@ fn layout_lines(source: &str, width: usize) -> (Vec<Line<'static>>, Vec<Document
             MarkdownSegment::Image(image) => lines.extend(image.lines.iter().cloned()),
             MarkdownSegment::Mermaid(segment) => lines.extend(segment.lines.iter().cloned()),
             MarkdownSegment::GenUi(segment) => {
-                let rendered = genui::render(segment, width, &theme, None);
+                let rendered = genui::render(segment, width, theme, None);
                 let offset = lines.len();
                 buttons.extend(rendered.buttons.into_iter().map(|button| DocumentButton {
                     rows: offset + button.line_start..offset + button.line_end,
@@ -347,7 +346,7 @@ impl DocumentView<'_> {
         let content_area = cached.content_area(area);
         let mut lines = cached.lines[*scroll..].to_vec();
         if let Some(button) = (*pressed_button).and_then(|index| cached.buttons.get(index)) {
-            let theme = dark_theme();
+            let theme = super::theme();
             let rect = button.screen_rect(content_area, *scroll);
             for row in rect.top()..rect.bottom() {
                 // 水平偏移后 span 的屏幕列整体左移；Markdown 文档不横向滚动。
@@ -357,7 +356,7 @@ impl DocumentView<'_> {
                         && span.style.add_modifier.contains(Modifier::REVERSED)
                         && let Some(fg) = span.style.fg
                     {
-                        span.style = genui::render::pressed_button_style(fg, &theme);
+                        span.style = genui::render::pressed_button_style(fg, theme);
                     }
                     col = col.saturating_add(span.width().min(u16::MAX as usize) as u16);
                 }
@@ -372,7 +371,7 @@ impl DocumentView<'_> {
                 .viewport_content_length(cached.content_height);
             StatefulWidget::render(
                 vertical_scrollbar(
-                    Style::new().fg(MUTED).bg(MUTED),
+                    super::thumb_style(super::theme().component.scrollbar.thumb),
                     muted_style().add_modifier(Modifier::BOLD),
                 ),
                 cached.vertical_bar_area(area),
@@ -384,7 +383,7 @@ impl DocumentView<'_> {
             horizontal_scrollbar(
                 rect,
                 buf,
-                Style::new().fg(MUTED).bg(MUTED),
+                super::thumb_style(super::theme().component.scrollbar.thumb),
                 muted_style().add_modifier(Modifier::BOLD),
                 &bar,
             );

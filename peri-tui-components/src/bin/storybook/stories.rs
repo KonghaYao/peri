@@ -13,6 +13,8 @@
 
 use std::time::Instant;
 
+mod activity;
+mod catalog;
 mod document;
 mod image;
 mod list_items;
@@ -22,10 +24,13 @@ mod mermaid;
 pub(crate) use self::mermaid::story_policy;
 mod mermaid_compare;
 mod mermaid_matrix;
+mod openui;
 pub(crate) mod overlay;
+mod review;
 pub(crate) mod spinner;
 pub(crate) mod streaming;
 
+pub(crate) use self::catalog::STORIES;
 pub(crate) use self::document::DocumentContent;
 use self::document::DocumentLayout;
 #[cfg(test)]
@@ -52,9 +57,12 @@ use unicode_width::UnicodeWidthChar;
 
 pub(crate) const ACCENT: Color = Color::Cyan;
 pub(crate) const BG: Color = Color::Black;
-pub(crate) const FG: Color = Color::Gray;
-pub(crate) const MUTED: Color = Color::DarkGray;
-pub(crate) const BORDER: Style = Style::new().fg(Color::DarkGray);
+/// All previews share one read-only fixture, independent of the host's atoms.
+pub(crate) fn theme() -> &'static peri_theme::theme::ThemeDefinition {
+    static THEME: std::sync::OnceLock<peri_theme::theme::ThemeDefinition> =
+        std::sync::OnceLock::new();
+    THEME.get_or_init(peri_theme::builtin::dark_theme)
+}
 
 /// Rows a single wheel notch scrolls; the host uses `SCROLL_LINES` (3 rows).
 pub(crate) const WHEEL_ROWS: usize = 3;
@@ -71,15 +79,23 @@ pub(crate) fn selected_style() -> Style {
 }
 
 pub(crate) fn normal_style() -> Style {
-    Style::new().fg(FG)
+    Style::new().fg(theme().semantic.text.primary)
 }
 
 pub(crate) fn accent_style() -> Style {
-    Style::new().fg(ACCENT)
+    Style::new().fg(theme().semantic.accent)
 }
 
 pub(crate) fn muted_style() -> Style {
-    Style::new().fg(MUTED)
+    Style::new().fg(theme().semantic.text.muted)
+}
+
+// A blank thumb still needs contrast after stripping the frame's colours.
+fn thumb_style(color: Color) -> Style {
+    Style::new()
+        .fg(color)
+        .bg(color)
+        .add_modifier(Modifier::REVERSED)
 }
 
 pub(crate) fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
@@ -133,13 +149,17 @@ pub(crate) enum StoryState {
     /// 流式文档：只渲染已到达的前缀；进度由拖拽条或 `[ auto ]` 的 3 秒播放决定。
     Streaming(StreamingDocument),
     /// A non-animated tui-chart gallery frame; `demo` indexes `charts::DEMOS`.
-    Chart { demo: usize },
+    Chart {
+        demo: usize,
+    },
     /// 确认 / 下载弹窗：共享外框，确认与滚轮路由留在宿主。
     Overlay(overlay::OverlayState),
     /// 无状态活动指示器：帧序号与帧集由宿主提供。
     Spinner(spinner::SpinnerState),
     /// 纯值图片组件：RGBA 渐变按半块采样，无文件、无终端探测。
     Image(image::ImageState),
+    Activity(activity::ActivityState),
+    Review(review::ReviewState),
 }
 
 pub(crate) struct Variant {
@@ -200,11 +220,11 @@ fn scrollbar_state(position: usize, total: usize) -> StoryState {
 }
 
 fn textarea_placeholder_initial() -> StoryState {
-    textarea_state("", "Type a message…  (Enter to send)", false, None)
+    textarea_state("", "Ask Peri…", false, None)
 }
 
 fn textarea_focused_initial() -> StoryState {
-    textarea_state("", "Cursor is visible while focused", true, None)
+    textarea_state("", "Write a follow-up…", true, None)
 }
 
 fn textarea_cjk_initial() -> StoryState {
@@ -265,30 +285,45 @@ fn scrollbar_bottom_initial() -> StoryState {
     scrollbar_state(99, 100)
 }
 
-// ---------------------------------------------------------------------------
-// Completion fixtures (inline height mirrors the host's theme `inline_height`)
-// ---------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+pub(crate) enum Ink {
+    Text,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+}
 
-const COMPLETION_HEIGHT: u16 = 10;
+impl Ink {
+    fn style(self) -> Style {
+        match self {
+            Self::Text => normal_style(),
+            Self::Muted => muted_style(),
+            Self::Accent => accent_style(),
+            Self::Success => Style::new().fg(theme().semantic.status.success),
+            Self::Warning => Style::new().fg(theme().semantic.status.warning),
+        }
+    }
+}
 
 pub(crate) struct CompletionFixture {
     pub(crate) title: &'static str,
     pub(crate) empty_text: &'static str,
-    pub(crate) rows: &'static [(&'static str, &'static str, Color)],
+    pub(crate) rows: &'static [(&'static str, &'static str, Ink)],
 }
 
 const COMPLETION_MENTION: CompletionFixture = CompletionFixture {
     title: " @ src/ ",
     empty_text: "No matches",
     rows: &[
-        ("src/main.rs", "", FG),
-        ("src/lib.rs", "", FG),
-        ("src/kit/mod.rs", "", FG),
-        ("src/kit/input_area.rs", "", FG),
-        ("src/kit/slash_completion.rs", "", FG),
-        ("src/kit/mention_popup.rs", "", FG),
-        ("Cargo.toml", "", FG),
-        ("README.md", "", FG),
+        ("src/main.rs", "", Ink::Text),
+        ("src/lib.rs", "", Ink::Text),
+        ("src/kit/mod.rs", "", Ink::Text),
+        ("src/kit/input_area.rs", "", Ink::Text),
+        ("src/kit/slash_completion.rs", "", Ink::Text),
+        ("src/kit/mention_popup.rs", "", Ink::Text),
+        ("Cargo.toml", "", Ink::Text),
+        ("README.md", "", Ink::Text),
     ],
 };
 
@@ -296,12 +331,12 @@ const COMPLETION_SLASH: CompletionFixture = CompletionFixture {
     title: " / ",
     empty_text: "No matches",
     rows: &[
-        ("/help", "Show help and shortcuts", ACCENT),
-        ("/clear", "Clear the transcript", FG),
-        ("/compact", "Compact the conversation", FG),
-        ("/model", "Switch model profile", FG),
-        ("/plugin", "Open the plugin panel", ACCENT),
-        ("/skill:review", "Run a packaged skill", Color::Yellow),
+        ("/help", "Show help and shortcuts", Ink::Accent),
+        ("/clear", "Clear the transcript", Ink::Text),
+        ("/compact", "Compact the conversation", Ink::Text),
+        ("/model", "Switch model profile", Ink::Text),
+        ("/plugin", "Open the plugin panel", Ink::Accent),
+        ("/skill:review", "Run a packaged skill", Ink::Warning),
     ],
 };
 
@@ -309,18 +344,18 @@ const COMPLETION_SCROLLED: CompletionFixture = CompletionFixture {
     title: " /model ",
     empty_text: "No matches",
     rows: &[
-        ("/model:default", "Active profile", ACCENT),
-        ("/model:review", "Review profile", FG),
-        ("/model:fast", "Low latency profile", FG),
-        ("/model:deep", "Reasoning profile", FG),
-        ("/model:local", "Local provider", FG),
-        ("/model:vision", "Image input profile", FG),
-        ("/model:plan", "Planning profile", FG),
-        ("/model:long", "Large context profile", FG),
-        ("/model:cheap", "Budget profile", FG),
-        ("/model:staging", "Staging profile", FG),
-        ("/model:prod", "Production profile", FG),
-        ("/model:experimental", "Opt-in profile", Color::Yellow),
+        ("/model:default", "Active profile", Ink::Accent),
+        ("/model:review", "Review profile", Ink::Text),
+        ("/model:fast", "Low latency profile", Ink::Text),
+        ("/model:deep", "Reasoning profile", Ink::Text),
+        ("/model:local", "Local provider", Ink::Text),
+        ("/model:vision", "Image input profile", Ink::Text),
+        ("/model:plan", "Planning profile", Ink::Text),
+        ("/model:long", "Large context profile", Ink::Text),
+        ("/model:cheap", "Budget profile", Ink::Text),
+        ("/model:staging", "Staging profile", Ink::Text),
+        ("/model:prod", "Production profile", Ink::Text),
+        ("/model:experimental", "Opt-in profile", Ink::Warning),
     ],
 };
 
@@ -361,554 +396,6 @@ fn document_state(source: &'static str, scroll: usize) -> StoryState {
         layout: None,
     }
 }
-
-// ---------------------------------------------------------------------------
-// OpenUI fixtures
-// ---------------------------------------------------------------------------
-
-const OPENUI_STACK_COLUMN: &str = r#"```gen-ui
-root = Stack([
-  Text("第一行：column 布局"),
-  Text("第二行：子组件按顺序堆叠"),
-  Text("第三行：宽度自适应")
-], "column")
-```
-"#;
-
-const OPENUI_STACK_ROW: &str = r#"```gen-ui
-root = Stack([
-  Text("左"),
-  Text("中"),
-  Text("右")
-], "row")
-```
-"#;
-
-const OPENUI_CARD: &str = r#"```gen-ui
-root = Card([
-  Heading("任务概览", 2),
-  Text("Card 以边框包裹子组件", "muted"),
-  Divider(),
-  Text("边框占用宽度时会自动降级")
-], "卡片标题")
-```
-"#;
-
-const OPENUI_TEXT: &str = r#"```gen-ui
-root = Stack([
-  Text("默认正文 Text"),
-  Text("弱化文本", "muted"),
-  Text("标题语义", "heading"),
-  Text("等宽代码语义", "code")
-], "column")
-```
-"#;
-
-const OPENUI_HEADING: &str = r#"```gen-ui
-root = Stack([
-  Heading("一级标题", 1),
-  Heading("二级标题", 2),
-  Heading("三级标题", 3)
-], "column")
-```
-"#;
-
-const OPENUI_LIST: &str = r#"```gen-ui
-root = Stack([
-  List(["无序甲", "无序乙"]),
-  List(["第一步", "第二步", "第三步"], true)
-], "column")
-```
-"#;
-
-const OPENUI_TABLE: &str = r#"```gen-ui
-root = Table(["名称", "状态"], [["Markdown", "完成"], ["OpenUI", "完成"], ["Storybook", "交互"]], "组件矩阵")
-```
-"#;
-
-const OPENUI_KEY_VALUE: &str = r#"```gen-ui
-root = KeyValue([{key: "语言", value: "Rust"}, {key: "渲染", value: "ratatui"}, {key: "宽度", value: 80}], "详情")
-```
-"#;
-
-const OPENUI_PROGRESS: &str = r#"```gen-ui
-root = Stack([
-  Progress("解析", 70, 100),
-  Progress("渲染", 40, 100),
-  Progress("完成", 100, 100)
-], "column")
-```
-"#;
-
-const OPENUI_DIVIDER: &str = r#"```gen-ui
-root = Stack([
-  Text("分段一"),
-  Divider(),
-  Text("分段二")
-], "column")
-```
-"#;
-
-const OPENUI_BUTTON: &str = r#"```gen-ui
-root = Stack([
-  Button("继续", @ToAssistant("继续处理"), "primary"),
-  Button("查看文档", @OpenUrl("https://example.com"), "secondary")
-], "column")
-```
-"#;
-
-const OPENUI_BAR_CHART: &str = r#"```gen-ui
-root = BarChart([{label: "Markdown", value: 42}, {label: "OpenUI", value: 28}, {label: "交互", value: 15}], "每周渲染")
-```
-"#;
-
-const OPENUI_SPARKLINE: &str = r#"```gen-ui
-root = Sparkline([1, 3, 2, 5, 4, 7, 6, 9, 8, 11], "延迟抖动")
-```
-"#;
-
-fn openui_stack_column_initial() -> StoryState {
-    document_state(OPENUI_STACK_COLUMN, 0)
-}
-
-fn openui_stack_row_initial() -> StoryState {
-    document_state(OPENUI_STACK_ROW, 0)
-}
-
-fn openui_card_initial() -> StoryState {
-    document_state(OPENUI_CARD, 0)
-}
-
-fn openui_text_initial() -> StoryState {
-    document_state(OPENUI_TEXT, 0)
-}
-
-fn openui_heading_initial() -> StoryState {
-    document_state(OPENUI_HEADING, 0)
-}
-
-fn openui_list_initial() -> StoryState {
-    document_state(OPENUI_LIST, 0)
-}
-
-fn openui_table_initial() -> StoryState {
-    document_state(OPENUI_TABLE, 0)
-}
-
-fn openui_key_value_initial() -> StoryState {
-    document_state(OPENUI_KEY_VALUE, 0)
-}
-
-fn openui_progress_initial() -> StoryState {
-    document_state(OPENUI_PROGRESS, 0)
-}
-
-fn openui_divider_initial() -> StoryState {
-    document_state(OPENUI_DIVIDER, 0)
-}
-
-fn openui_button_initial() -> StoryState {
-    document_state(OPENUI_BUTTON, 0)
-}
-
-fn openui_bar_chart_initial() -> StoryState {
-    document_state(OPENUI_BAR_CHART, 0)
-}
-
-fn openui_sparkline_initial() -> StoryState {
-    document_state(OPENUI_SPARKLINE, 0)
-}
-
-// ---------------------------------------------------------------------------
-// Story registry
-// ---------------------------------------------------------------------------
-
-const TEXTAREA_VARIANTS: &[Variant] = &[
-    Variant {
-        key: "placeholder",
-        note: "Empty and unfocused; click places the caret at the clicked row/column.",
-        initial: textarea_placeholder_initial,
-    },
-    Variant {
-        key: "focused",
-        note: "Focused input; clicking anywhere places the caret.",
-        initial: textarea_focused_initial,
-    },
-    Variant {
-        key: "cjk",
-        note: "CJK text; click mapping uses display width, not byte offsets.",
-        initial: textarea_cjk_initial,
-    },
-    Variant {
-        key: "wrapped",
-        note: "Soft wrapping; clicking a wrapped row maps back to the source character.",
-        initial: textarea_wrapped_initial,
-    },
-    Variant {
-        key: "narrow",
-        note: "14-column viewport with the same click-to-caret mapping.",
-        initial: textarea_narrow_initial,
-    },
-];
-
-const LIST_VARIANTS: &[Variant] = &[
-    Variant {
-        key: "first",
-        note: "Click a row to select it (click as enter); the scrollbar column is excluded.",
-        initial: list_first_initial,
-    },
-    Variant {
-        key: "middle",
-        note: "Click as enter; the wheel scrolls the view, not the selection.",
-        initial: list_middle_initial,
-    },
-    Variant {
-        key: "last",
-        note: "Click as enter at the end; each wheel notch scrolls three rows.",
-        initial: list_last_initial,
-    },
-    Variant {
-        key: "plain",
-        note: "No header/footer; every content row is clickable.",
-        initial: list_plain_initial,
-    },
-];
-
-const SCROLLBAR_VARIANTS: &[Variant] = &[
-    Variant {
-        key: "top",
-        note: "Wheel down moves the position; clicking the bar itself is ignored.",
-        initial: scrollbar_top_initial,
-    },
-    Variant {
-        key: "middle",
-        note: "Wheel changes the position, mirroring ScrollView scrolling.",
-        initial: scrollbar_middle_initial,
-    },
-    Variant {
-        key: "bottom",
-        note: "Wheel up moves the position; the bar has no click handler.",
-        initial: scrollbar_bottom_initial,
-    },
-];
-
-const COMPLETION_VARIANTS: &[Variant] = &[
-    Variant {
-        key: "mention",
-        note: "Click a row to select it; @ rows have no description column.",
-        initial: completion_mention_initial,
-    },
-    Variant {
-        key: "slash",
-        note: "Label and description columns; tier colours are written by the host.",
-        initial: completion_slash_initial,
-    },
-    Variant {
-        key: "scrolled",
-        note: "Eight-row window; clicks map painted rows back to full-list indexes.",
-        initial: completion_scrolled_initial,
-    },
-    Variant {
-        key: "empty",
-        note: "No candidates: empty text is painted and no row is clickable.",
-        initial: completion_empty_initial,
-    },
-];
-
-const MERMAID_VARIANTS: &[Variant] = &[
-    Variant {
-        key: "flowchart",
-        note: "官方 CI/CD 流程：三个 subgraph 与判定分支。",
-        initial: mermaid::flowchart_initial,
-    },
-    Variant {
-        key: "sequence",
-        note: "官方支付流程：autonumber、activate 与 alt 分支。",
-        initial: mermaid::sequence_initial,
-    },
-    Variant {
-        key: "state",
-        note: "官方基础状态机：起点、终态与转移边。",
-        initial: mermaid::state_initial,
-    },
-    Variant {
-        key: "class",
-        note: "官方电商类图：属性、方法、组合与依赖。",
-        initial: mermaid::class_initial,
-    },
-    Variant {
-        key: "er",
-        note: "官方基础 ER 图：四实体、属性与基数关系。",
-        initial: mermaid::er_initial,
-    },
-    Variant {
-        key: "pie",
-        note: "官方饼图：标题、分片标签与占比。",
-        initial: mermaid::pie_initial,
-    },
-    Variant {
-        key: "journey",
-        note: "官方用户旅程：分组任务与满意度评分。",
-        initial: mermaid::journey_initial,
-    },
-    Variant {
-        key: "gantt",
-        note: "官方甘特图：日期轴、分组任务与持续时长。",
-        initial: mermaid::gantt_initial,
-    },
-    Variant {
-        key: "timeline",
-        note: "官方时间线：时间段与多事件。",
-        initial: mermaid::timeline_initial,
-    },
-    Variant {
-        key: "gitgraph",
-        note: "官方 Git 图：分支、合并与 tag。",
-        initial: mermaid::gitgraph_initial,
-    },
-    Variant {
-        key: "mindmap",
-        note: "官方思维导图：根节点与多层子树。",
-        initial: mermaid::mindmap_initial,
-    },
-    Variant {
-        key: "quadrant",
-        note: "官方象限图：坐标轴、四个象限与散点。",
-        initial: mermaid::quadrant_initial,
-    },
-    Variant {
-        key: "requirement",
-        note: "官方需求图：六类需求、元素与全部关系。",
-        initial: mermaid::requirement_initial,
-    },
-    Variant {
-        key: "sankey",
-        note: "官方桑基图：来源、去向与流量宽度。",
-        initial: mermaid::sankey_initial,
-    },
-    Variant {
-        key: "xychart",
-        note: "官方 XY 图：柱状与折线叠加。",
-        initial: mermaid::xychart_initial,
-    },
-    Variant {
-        key: "architecture",
-        note: "官方架构图：分组、服务与连线。",
-        initial: mermaid::architecture_initial,
-    },
-    Variant {
-        key: "packet",
-        note: "官方报文图：位区间与字段标签。",
-        initial: mermaid::packet_initial,
-    },
-    Variant {
-        key: "streaming",
-        note: "拖动进度条或自动播放；只把已确认的语句绘成字符图。",
-        initial: mermaid::streaming_initial,
-    },
-];
-
-const OPENUI_VARIANTS: &[Variant] = &[
-    Variant {
-        key: "stack-column",
-        note: "Stack(column) stacks children vertically with block spacing.",
-        initial: openui_stack_column_initial,
-    },
-    Variant {
-        key: "stack-row",
-        note: "Stack(row) places children side by side when width allows.",
-        initial: openui_stack_row_initial,
-    },
-    Variant {
-        key: "card",
-        note: "Card frames children with a titled border and inner padding.",
-        initial: openui_card_initial,
-    },
-    Variant {
-        key: "text",
-        note: "Text variants: body, muted, heading and code.",
-        initial: openui_text_initial,
-    },
-    Variant {
-        key: "heading",
-        note: "Heading levels 1-3 use accent styling and bold fallbacks.",
-        initial: openui_heading_initial,
-    },
-    Variant {
-        key: "list",
-        note: "List renders bullets and ordered numbering.",
-        initial: openui_list_initial,
-    },
-    Variant {
-        key: "table",
-        note: "Table shares the Markdown unicode grid renderer.",
-        initial: openui_table_initial,
-    },
-    Variant {
-        key: "key-value",
-        note: "KeyValue prints `key: value` rows under an optional title.",
-        initial: openui_key_value_initial,
-    },
-    Variant {
-        key: "progress",
-        note: "Progress shows a filled bar with the value/max percentage.",
-        initial: openui_progress_initial,
-    },
-    Variant {
-        key: "divider",
-        note: "Divider spans the available width with a dim rule.",
-        initial: openui_divider_initial,
-    },
-    Variant {
-        key: "button",
-        note: "Buttons keep their action descriptors while rendering labels.",
-        initial: openui_button_initial,
-    },
-    Variant {
-        key: "bar-chart",
-        note: "BarChart renders with tui-chart horizontal bars (axis + values).",
-        initial: openui_bar_chart_initial,
-    },
-    Variant {
-        key: "sparkline",
-        note: "Sparkline renders with tui-chart glyphs beside the value.",
-        initial: openui_sparkline_initial,
-    },
-    Variant {
-        key: "streaming",
-        note: "逐字符到达的 GenUI 围栏：闭合前按文本降级，闭合后渲染组件。",
-        initial: streaming::openui_streaming_initial,
-    },
-];
-
-/// Chart variants are generated from the gallery's demo table so keys and
-/// notes keep a single source of truth.
-macro_rules! chart_variants {
-    ($($demo:literal => $initial:ident),+ $(,)?) => {
-        $(fn $initial() -> StoryState {
-            StoryState::Chart { demo: $demo }
-        })+
-
-        pub(crate) const CHART_VARIANTS: &[Variant] = &[
-            $(Variant {
-                key: crate::charts::DEMOS[$demo].key,
-                note: crate::charts::DEMOS[$demo].note,
-                initial: $initial,
-            }),+
-        ];
-    };
-}
-
-chart_variants!(
-    0 => chart_bars,
-    1 => chart_boxplot,
-    2 => chart_bubble,
-    3 => chart_bullet,
-    4 => chart_calendar,
-    5 => chart_candlestick,
-    6 => chart_chartstack,
-    7 => chart_depth,
-    8 => chart_funnel,
-    9 => chart_gantt,
-    10 => chart_gauge,
-    11 => chart_heatmap,
-    12 => chart_histogram,
-    13 => chart_line,
-    14 => chart_lollipop,
-    15 => chart_paired_bars,
-    16 => chart_pie,
-    17 => chart_radar,
-    18 => chart_radial,
-    19 => chart_renko,
-    20 => chart_rose,
-    21 => chart_sankey,
-    22 => chart_slope,
-    23 => chart_sparkline,
-    24 => chart_stacked_area,
-    25 => chart_stream,
-    26 => chart_treemap,
-    27 => chart_violin,
-    28 => chart_waterfall,
-    29 => chart_instruments,
-    30 => chart_cyber,
-    31 => chart_themes,
-    32 => chart_showcase,
-    33 => chart_interactive,
-    34 => chart_bench,
-);
-
-pub(crate) const STORIES: &[Story] = &[
-    Story {
-        key: "textarea",
-        title: "TextArea",
-        variants: TEXTAREA_VARIANTS,
-    },
-    Story {
-        key: "list",
-        title: "List",
-        variants: LIST_VARIANTS,
-    },
-    Story {
-        key: "scrollbar",
-        title: "Scrollbar",
-        variants: SCROLLBAR_VARIANTS,
-    },
-    Story {
-        key: "completion",
-        title: "Completion",
-        variants: COMPLETION_VARIANTS,
-    },
-    Story {
-        key: "markdown",
-        title: "Markdown",
-        variants: MARKDOWN_VARIANTS,
-    },
-    Story {
-        key: "openui",
-        title: "OpenUI",
-        variants: OPENUI_VARIANTS,
-    },
-    Story {
-        key: "mermaid",
-        title: "Mermaid",
-        variants: MERMAID_VARIANTS,
-    },
-    Story {
-        key: "mermaid-compare",
-        title: "Mermaid · limu",
-        variants: mermaid_compare::VARIANTS,
-    },
-    Story {
-        key: "mermaid-matrix",
-        title: "Mermaid · Matrix",
-        variants: mermaid_matrix::LIMU_VARIANTS,
-    },
-    Story {
-        key: "mermaid-unsupported",
-        title: "Mermaid · Unsupported",
-        variants: mermaid_matrix::UNSUPPORTED_VARIANTS,
-    },
-    Story {
-        key: "overlay",
-        title: "Overlay",
-        variants: overlay::VARIANTS,
-    },
-    Story {
-        key: "spinner",
-        title: "Spinner",
-        variants: spinner::VARIANTS,
-    },
-    Story {
-        key: "image",
-        title: "Image",
-        variants: image::VARIANTS,
-    },
-    Story {
-        key: "charts",
-        title: "tui-chart",
-        variants: CHART_VARIANTS,
-    },
-];
 
 // ---------------------------------------------------------------------------
 // Rendering
@@ -956,6 +443,8 @@ pub(crate) fn render_story(state: &mut StoryState, area: Rect, buf: &mut Buffer)
         StoryState::Overlay(overlay) => overlay::render(overlay, area, buf),
         StoryState::Spinner(spinner) => spinner::render(spinner, area, buf),
         StoryState::Image(image) => image::render(image, area, buf),
+        StoryState::Activity(state) => activity::render(state, area, buf),
+        StoryState::Review(state) => review::render(state, area, buf),
     }
 }
 
@@ -978,11 +467,16 @@ fn render_textarea(
     }
     let target = textarea_target_area(area, width);
     let widget = TextArea::new(
-        Style::new().fg(BG).bg(ACCENT),
-        Style::new().fg(Color::White).bg(Color::DarkGray),
+        // Reverse video keeps the empty cursor cell visible after NO_COLOR.
+        normal_style()
+            .bg(theme().semantic.surface.popup)
+            .add_modifier(Modifier::REVERSED),
+        normal_style()
+            .bg(theme().semantic.surface.selection)
+            .add_modifier(Modifier::UNDERLINED),
     )
     .show_cursor(focused)
-    .base_style(Style::new().fg(FG).bg(BG))
+    .base_style(normal_style().bg(theme().semantic.surface.raised))
     .placeholder_style(muted_style());
     widget.render_ref(target, buf, editor);
 
@@ -1069,7 +563,11 @@ fn render_list(
             break;
         }
         let style = if index == selected {
-            selected_style()
+            let style = normal_style()
+                .bg(theme().semantic.surface.raised)
+                .add_modifier(Modifier::BOLD);
+            buf.set_style(Rect::new(area.x, y, content_width, 1), style);
+            style
         } else {
             normal_style()
         };
@@ -1079,7 +577,14 @@ fn render_list(
             muted_style()
         };
         Line::from(vec![
-            Span::styled(format!(" {:>3} ", index + 1), index_style),
+            Span::styled(
+                format!(
+                    "{}{:>3} ",
+                    if index == selected { "▸" } else { " " },
+                    index + 1
+                ),
+                index_style,
+            ),
             Span::styled(*item, style),
         ])
         .render(Rect::new(area.x, y, content_width, 1), buf);
@@ -1088,7 +593,7 @@ fn render_list(
     if footer {
         let y = area.bottom().saturating_sub(1);
         Line::from(Span::styled(
-            format!(" {count} files · selected #{selected}"),
+            format!(" File {} of {count}", selected + 1),
             muted_style(),
         ))
         .render(Rect::new(area.x, y, content_width, 1), buf);
@@ -1098,7 +603,7 @@ fn render_list(
         let bar_area = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
         // Raw offset and viewport; the same bar paints and hit-tests in the host.
         if let Some(bar) = VerticalBar::new(area.height, visible, count, scroll) {
-            bar.paint(bar_area, buf, Style::new().bg(ACCENT), muted_style());
+            bar.paint(bar_area, buf, thumb_style(ACCENT), muted_style());
         }
     }
 }
@@ -1112,7 +617,7 @@ fn render_scrollbar(area: Rect, buf: &mut Buffer, offset: usize, total: usize, h
     }
     let bar_area = Rect::new(area.x, area.y, 1, height);
     if let Some(bar) = VerticalBar::new(height, SCROLLBAR_VIEWPORT, total, offset) {
-        bar.paint(bar_area, buf, Style::new().bg(ACCENT), muted_style());
+        bar.paint(bar_area, buf, thumb_style(ACCENT), muted_style());
     }
     let text_x = area.x.saturating_add(3);
     if text_x < area.right() {
@@ -1157,7 +662,7 @@ fn completion_popup(
         .map(|(label, detail, color)| {
             let label = CompletionRow::new(Line::from(Span::styled(
                 (*label).to_string(),
-                Style::new().fg(*color),
+                color.style(),
             )));
             if detail.is_empty() {
                 label
@@ -1179,21 +684,23 @@ fn completion_popup(
         )),
         empty_text: Line::from(Span::styled(fixture.empty_text, muted_style())),
         styles: CompletionStyles {
-            border: MUTED,
-            selected_label: Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-            selected_detail: Style::new().fg(ACCENT),
+            border: theme().component.panel.border,
+            selected_label: Style::new()
+                .fg(theme().component.panel.row_selected)
+                .add_modifier(Modifier::BOLD),
+            selected_detail: Style::new().fg(theme().component.panel.row_selected),
             empty: muted_style(),
         },
     }
 }
 
-/// 弹窗占据预览区顶部 `COMPLETION_HEIGHT` 行——与宿主的内联高度一致。
+/// 绘制和命中使用同一内联高度。
 fn completion_target(area: Rect) -> Rect {
     Rect::new(
         area.x,
         area.y,
         area.width,
-        COMPLETION_HEIGHT.min(area.height),
+        theme().component.popup.inline_height.min(area.height),
     )
 }
 
@@ -1233,18 +740,18 @@ pub(crate) fn is_animating(state: &StoryState) -> bool {
     match state {
         StoryState::Streaming(_) => streaming::is_animating(state),
         StoryState::Spinner(spinner) => spinner::is_animating(spinner),
+        StoryState::Activity(state) => activity::is_animating(state),
         _ => false,
     }
 }
 
 /// 按 wall clock 推进当前故事的动画；无动画的故事无副作用。
 pub(crate) fn tick_at(state: &mut StoryState, now: Instant) {
-    if matches!(state, StoryState::Streaming(_)) {
-        streaming::tick_at(state, now);
-        return;
-    }
-    if let StoryState::Spinner(spinner) = state {
-        spinner::tick_at(spinner, now);
+    match state {
+        StoryState::Streaming(_) => streaming::tick_at(state, now),
+        StoryState::Spinner(spinner) => spinner::tick_at(spinner, now),
+        StoryState::Activity(state) => activity::tick_at(state, now),
+        _ => {}
     }
 }
 
@@ -1393,6 +900,8 @@ pub(crate) fn handle_story_mouse(state: &mut StoryState, mouse: &MouseEvent, are
         StoryState::Chart { .. } => matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)),
         StoryState::Overlay(overlay) => overlay::handle_mouse(overlay, mouse, area),
         StoryState::Spinner(spinner) => spinner::handle_mouse(spinner, mouse, area),
+        StoryState::Activity(state) => activity::mouse(state, mouse, area),
+        StoryState::Review(state) => review::mouse(state, mouse, area),
         // Static image frames consume clicks like chart frames.
         StoryState::Image(_) => matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)),
     }

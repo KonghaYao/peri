@@ -301,7 +301,7 @@ fn render_progress(state: &StreamingDocument, row: Rect, buf: &mut Buffer) {
         let style = if state.auto_pressed {
             selected_style()
         } else {
-            accent_style()
+            ratatui::style::Style::new().fg(super::ACCENT).bg(super::BG)
         };
         buf.set_string(auto.x, auto.y, auto_text(), style);
     }
@@ -426,6 +426,8 @@ fn handle_document(state: &mut StreamingDocument, mouse: &MouseEvent, area: Rect
 impl StreamingDocument {
     /// 终端 resize 后按钮热区已重建：清掉按下态，播放进度与滚动位置保留。
     pub(crate) fn cancel_press(&mut self) {
+        self.dragging = false;
+        self.h_drag = None;
         self.pressed_button = None;
         self.auto_pressed = false;
         self.auto_hold = false;

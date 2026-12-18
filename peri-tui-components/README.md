@@ -63,6 +63,18 @@ resize and hit-layout agreement. Full terminal E2E remains in `KonghaYao/peri-e2
 Run `./dev-tui.sh` from the repository root for the interactive storybook. Mouse
 is the primary input and mirrors the real TUI:
 
+- click `[expand]` in the top bar to give the preview the full terminal width.
+  Click `[split]` to restore the sidebar. The current draft, selected variant and
+  fold state stay in place. The interactive shell uses the built-in Peri dark
+  theme and strips colours when `NO_COLOR` is set or `TERM=dumb`;
+- the draft editor sits beneath a sample conversation when there is room.
+  Only the editor accepts text. Enter inserts a newline locally;
+- `activity` shows a running tool group, a completed check and a failed check.
+  Click the group title to fold or expand. Retry replays a two-second animation
+  without running a shell command;
+- `review` parses unified diffs with the default preview budget. Click the file
+  header to fold, scroll a short preview or expand for line numbers at 60
+  preview columns. Counts include changes outside the visible hunk;
 - clicking a story or variant row switches views in one click, matching the
   panel "click as enter" rule;
 - clicking inside a `TextArea` focuses it and places the caret with the app's
@@ -104,15 +116,17 @@ is the primary input and mirrors the real TUI:
   position. Markdown prose still wraps at the column width, so only unwrapped
   diagrams show the bar.
 
-Eleven stories cover `textarea`, `list`, `scrollbar`, `completion` (`@` rows,
+The gallery covers `textarea`, `list`, `scrollbar`, `completion` (`@` rows,
 `/` label+description columns, a scrolled window and the empty state),
+`activity` (running, passed, retry), `review` (edit, new-file, multi-hunk),
 `markdown` (rich text, headings, lists, code, table, image, gen-ui fence,
 streaming), `openui` (stack column/row, card, text, heading, list, table, key-value, progress, divider,
 button, bar chart, sparkline, streaming), `overlay` (confirm and download),
 `spinner` (idle, active, tool and shimmer frames), `image` (half-block RGBA gradient),
 `mermaid` (flowchart, sequence,
 state, class, ER, pie, journey, gantt, timeline, gitGraph, mindmap, quadrant,
-requirement, sankey, xychart, architecture, packet and streaming) and `charts`
+requirement, sankey, xychart, architecture, packet and streaming), `mermaid-compare`, `mermaid-matrix`,
+`mermaid-unsupported` and `charts`
 — one static frame per
 `tui-chart` 0.6.6 example (MIT,
 Copyright (c) 2025 Sorin Albu-Irimies), themed with the storybook palette. The
@@ -136,6 +150,13 @@ shows the diagram for the confirmed prefix, the unfinished source and any
 preview notice; at 100% it validates and renders the final diagram. Large
 flowcharts in the host fall back to the component's semantic overview; the
 storybook keeps that path in unit tests instead of a static variant.
+Try the interactive failure case or inspect a deterministic code review.
+
+```sh
+./dev-tui.sh --story activity --variant retry
+./dev-tui.sh --story review --variant edit --dump --width 100 --height 25
+```
+
 Dumps accept `--width`/`--height` (default `100x32`) so wide documents and narrow
 layouts can be inspected without a TTY.
 
@@ -148,12 +169,12 @@ keys edit its text instead of leaving the storybook (only `Esc`/`Ctrl-C` still
 quit there). Without a TTY, use
 `./dev-tui.sh --list` for story keys and
 `./dev-tui.sh --dump` (optionally `--story <key> --variant <key>`) or
-`./dev-tui.sh --dump-all` for deterministic `TestBackend` snapshots. Stories and
-their fixtures live in `src/bin/storybook/{main,app,stories}.rs` and the chart
+`./dev-tui.sh --dump-all` for deterministic `TestBackend` snapshots. The registry is in
+`src/bin/storybook/stories/catalog.rs`, with the fixtures next to it and the chart
 gallery in `src/bin/storybook/charts/`; each story is a
 `Story` of static `Variant` initial states and render functions, so adding a case
 means appending a variant, not changing the widget under test. Hit testing is
-covered by `src/bin/storybook/app_test.rs`.
+covered by `src/bin/storybook/app_test.rs`, `layout_test.rs` and the individual story tests.
 
 ## Text input composition
 
