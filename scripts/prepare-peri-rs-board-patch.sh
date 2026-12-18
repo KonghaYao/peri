@@ -15,6 +15,21 @@ patch_file="$repo_root/patches/rs-board-v0.91.0-free-length-results.patch"
 cache_dir="$repo_root/target/peri-rs-board-patches"
 checkout="$cache_dir/$patch_id"
 
+# Windows checkouts with core.autocrlf may leave the patch file CRLF while the
+# fetched repository checks out LF (rs-board pins eol=lf). Normalize a copy so
+# git apply matches on every platform.
+normalized_patch="$(mktemp "${TMPDIR:-/tmp}/peri-rs-board-patch.XXXXXXXX")"
+staging=""
+cleanup() {
+    if [[ -n "$staging" ]]; then
+        rm -rf -- "$staging"
+    fi
+    rm -f -- "$normalized_patch"
+}
+trap cleanup EXIT
+tr -d '\r' < "$patch_file" > "$normalized_patch"
+patch_file="$normalized_patch"
+
 # rust-cache restores the whole target/ directory and can leave $checkout behind
 # without a stamp (or with the stamp of an older patch). Only a stamp matching
 # the current patch id makes the directory trustworthy.
@@ -31,7 +46,6 @@ checkout_usable() {
 build_and_publish() {
     mkdir -p "$cache_dir"
     staging="$(mktemp -d "$cache_dir/staging.XXXXXXXX")"
-    trap 'rm -rf "$staging"' EXIT
     git -C "$staging" init -q
     git -C "$staging" fetch -q --depth 1 https://github.com/KonghaYao/rs-board "$revision"
     git -C "$staging" checkout -q --detach FETCH_HEAD
@@ -48,7 +62,6 @@ import sys
 
 os.rename(sys.argv[1], sys.argv[2])
 PY
-    trap - EXIT
 }
 
 if ! have_current_stamp; then
@@ -59,7 +72,7 @@ if ! have_current_stamp; then
         # A parallel builder may have won the rename. Reuse its directory only
         # when it is actually valid; otherwise drop it and rebuild once.
         rm -rf -- "${staging:-}" 2>/dev/null || true
-        trap - EXIT
+        staging=""
         if checkout_usable; then
             break
         fi
