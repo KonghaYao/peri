@@ -19,7 +19,11 @@ use peri_workflow::runtime::{SettleOutcome, WorkflowTaskState};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::WorkflowTaskConsumer;
+use super::{
+    execute_and_backfill_with, invoke_tool_and_backfill_with, release_departure, TaskKey,
+    WorkflowTaskConsumer,
+};
+use crate::host::task_consumer::jobs::Scheduler;
 
 type CallRecord = (String, String, Value, Option<Value>);
 
@@ -227,14 +231,20 @@ fn agent_params(run_id: &str, agent_id: u64) -> AgentRunParams {
 }
 
 fn runtime_with(executor: Arc<dyn AgentExecutor>) -> Arc<WorkflowRuntime> {
+    runtime_at(executor, "/tmp")
+}
+
+fn runtime_at(executor: Arc<dyn AgentExecutor>, cwd: &str) -> Arc<WorkflowRuntime> {
     let (notification_tx, _rx) =
         tokio::sync::broadcast::channel::<peri_acp_types::workflow::WorkflowTaskResult>(8);
-    Arc::new(WorkflowRuntime::new(
-        executor,
-        "/tmp",
-        notification_tx,
-        None,
-    ))
+    Arc::new(WorkflowRuntime::new(executor, cwd, notification_tx, None))
+}
+
+/// tool 终态会追加写入 run 的 tools.jsonl；测试初始化等价于 run 目录已建立的空文件。
+fn init_tool_journal(dir: &tempfile::TempDir, run_id: &str) {
+    let journal_dir = dir.path().join(".claude/workflow-runs").join(run_id);
+    std::fs::create_dir_all(&journal_dir).expect("create workflow run dir");
+    std::fs::write(journal_dir.join("tools.jsonl"), b"").expect("init tools journal");
 }
 
 async fn wait_until<F>(timeout: Duration, mut condition: F) -> bool
@@ -420,4 +430,349 @@ async fn tick_scan_failure_keeps_in_flight_task_and_recovers_next_scan() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     consumer.stop().await;
+}
+
+/// 不可执行任何任务的执行器：用于证明缺 payload 的早退路径不进入执行。
+struct UnusedExecutor;
+
+#[async_trait]
+impl AgentExecutor for UnusedExecutor {
+    async fn execute(&self, _params: AgentRunParams) -> AgentRunResult {
+        panic!("executor must not run when agent payload is missing")
+    }
+}
+
+struct StaticExecutor;
+
+#[async_trait]
+impl AgentExecutor for StaticExecutor {
+    async fn execute(&self, _params: AgentRunParams) -> AgentRunResult {
+        ok_result("done")
+    }
+}
+
+struct UnusedInvoker;
+
+#[async_trait]
+impl WorkflowToolInvoker for UnusedInvoker {
+    async fn invoke_tool(&self, call: WorkflowToolCall) -> WorkflowToolOutcome {
+        panic!(
+            "invoker must not run when tool payload is missing: {}",
+            call.tool_name
+        )
+    }
+}
+
+struct StaticInvoker {
+    outcome: WorkflowToolOutcome,
+}
+
+#[async_trait]
+impl WorkflowToolInvoker for StaticInvoker {
+    async fn invoke_tool(&self, _call: WorkflowToolCall) -> WorkflowToolOutcome {
+        self.outcome.clone()
+    }
+}
+
+fn claim_agent(runtime: &WorkflowRuntime, run_id: &str, task_id: &str) {
+    let _ = runtime
+        .tasks()
+        .publish(task_id.to_string(), agent_params(run_id, 1));
+    assert!(
+        runtime
+            .tasks()
+            .claim_for_consumer(run_id, task_id, "test-claim", None)
+            .is_some(),
+        "agent task must be claimable"
+    );
+}
+
+fn claim_tool(runtime: &WorkflowRuntime, run_id: &str, task_id: &str) {
+    let _ = runtime.tasks().publish_tool(
+        task_id.to_string(),
+        run_id,
+        "Read".to_string(),
+        serde_json::from_value(json!({"file_path": "/tmp/x"})).expect("tool arguments object"),
+        0,
+        0,
+    );
+    assert!(
+        runtime
+            .tasks()
+            .claim_for_consumer(run_id, task_id, "test-claim", None)
+            .is_some(),
+        "tool task must be claimable"
+    );
+}
+
+async fn await_departure(
+    scheduler: &mut Scheduler<TaskKey, ()>,
+) -> crate::host::task_consumer::jobs::Departure<TaskKey> {
+    tokio::time::timeout(Duration::from_secs(2), scheduler.join_next())
+        .await
+        .expect("task drain timed out")
+        .expect("task departure expected")
+}
+
+/// 发现 5：agent 任务缺 payload 时必须回填明确的失败终态，并释放本地 running/claim。
+#[tokio::test]
+async fn missing_agent_payload_settles_failed_and_releases_scheduler() {
+    let executor: Arc<dyn AgentExecutor> = Arc::new(UnusedExecutor);
+    let runtime = runtime_with(Arc::clone(&executor));
+    let pool = Arc::new(TestPool::new(Arc::clone(&runtime)));
+    let token = runtime.bind_consumer_token();
+    claim_agent(&runtime, "run-missing-agent", "t-missing-agent");
+
+    let mut scheduler: Scheduler<TaskKey, ()> = Scheduler::new(CancellationToken::new(), None);
+    let key: TaskKey = ("run-missing-agent".into(), "t-missing-agent".into());
+    assert!(!scheduler.claim_id(&key).is_empty());
+    let pool_job: Arc<dyn McpPoolPort> = Arc::clone(&pool) as Arc<dyn McpPoolPort>;
+    let run_id = key.0.clone();
+    let task_id = key.1.clone();
+    assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
+        execute_and_backfill_with(
+            pool_job,
+            executor,
+            token,
+            run_id,
+            task_id,
+            None,
+            cancel,
+            |result| serde_json::to_value(result).map_err(|error| error.to_string()),
+        )
+        .await;
+        Ok::<(), String>(())
+    }));
+    let departure = await_departure(&mut scheduler).await;
+    release_departure(&mut scheduler, departure, "test-missing-agent");
+
+    assert!(!scheduler.is_running(&key), "running key must be released");
+    assert_eq!(
+        scheduler.forget_claim(&key),
+        None,
+        "claim id must be released on departure"
+    );
+    let record = runtime
+        .tasks()
+        .get("run-missing-agent", "t-missing-agent")
+        .expect("task record exists");
+    assert_eq!(record.state, WorkflowTaskState::Failed);
+    assert!(
+        matches!(
+            record.result,
+            Some(AgentRunResult::Dead {
+                reason: Some(ref reason),
+                ..
+            }) if reason == "missing-agent-payload"
+        ),
+        "server must receive an explicit failed terminal: {:?}",
+        record.result
+    );
+    assert_eq!(pool.calls_to("WorkflowAgentResult"), 1);
+}
+
+/// 发现 5：agent 结果不可序列化时必须回填显式失败终态，并释放本地 running/claim。
+#[tokio::test]
+async fn unserializable_agent_result_settles_failed_and_releases_scheduler() {
+    let executor: Arc<dyn AgentExecutor> = Arc::new(StaticExecutor);
+    let runtime = runtime_with(Arc::clone(&executor));
+    let pool = Arc::new(TestPool::new(Arc::clone(&runtime)));
+    let token = runtime.bind_consumer_token();
+    claim_agent(
+        &runtime,
+        "run-unserializable-agent",
+        "t-unserializable-agent",
+    );
+
+    let mut scheduler: Scheduler<TaskKey, ()> = Scheduler::new(CancellationToken::new(), None);
+    let key: TaskKey = (
+        "run-unserializable-agent".into(),
+        "t-unserializable-agent".into(),
+    );
+    assert!(!scheduler.claim_id(&key).is_empty());
+    let pool_job: Arc<dyn McpPoolPort> = Arc::clone(&pool) as Arc<dyn McpPoolPort>;
+    let run_id = key.0.clone();
+    let task_id = key.1.clone();
+    assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
+        execute_and_backfill_with(
+            pool_job,
+            executor,
+            token,
+            run_id,
+            task_id,
+            Some(agent_params("run-unserializable-agent", 1)),
+            cancel,
+            |_: &AgentRunResult| Err::<Value, String>("simulated serialization failure".into()),
+        )
+        .await;
+        Ok::<(), String>(())
+    }));
+    let departure = await_departure(&mut scheduler).await;
+    release_departure(&mut scheduler, departure, "test-unserializable-agent");
+
+    assert!(!scheduler.is_running(&key), "running key must be released");
+    assert_eq!(
+        scheduler.forget_claim(&key),
+        None,
+        "claim id must be released on departure"
+    );
+    let record = runtime
+        .tasks()
+        .get("run-unserializable-agent", "t-unserializable-agent")
+        .expect("task record exists");
+    assert_eq!(record.state, WorkflowTaskState::Failed);
+    assert!(
+        matches!(
+            record.result,
+            Some(AgentRunResult::Dead {
+                reason: Some(ref reason),
+                ..
+            }) if reason == "result-not-serializable"
+        ),
+        "server must receive an explicit failed terminal: {:?}",
+        record.result
+    );
+    assert_eq!(pool.calls_to("WorkflowAgentResult"), 1);
+}
+
+/// 发现 5：tool 任务缺 payload 时同样回填失败终态并释放本地 running/claim。
+#[tokio::test]
+async fn missing_tool_payload_settles_failed_and_releases_scheduler() {
+    let executor: Arc<dyn AgentExecutor> = Arc::new(UnusedExecutor);
+    let journal_dir = tempfile::tempdir().expect("temp cwd");
+    let runtime = runtime_at(
+        Arc::clone(&executor),
+        journal_dir.path().to_str().expect("utf8 temp path"),
+    );
+    init_tool_journal(&journal_dir, "run-missing-tool");
+    let pool = Arc::new(TestPool::new(Arc::clone(&runtime)));
+    let token = runtime.bind_consumer_token();
+    claim_tool(&runtime, "run-missing-tool", "t-missing-tool");
+
+    let invoker: Arc<dyn WorkflowToolInvoker> = Arc::new(UnusedInvoker);
+    let mut scheduler: Scheduler<TaskKey, ()> = Scheduler::new(CancellationToken::new(), None);
+    let key: TaskKey = ("run-missing-tool".into(), "t-missing-tool".into());
+    assert!(!scheduler.claim_id(&key).is_empty());
+    let pool_job: Arc<dyn McpPoolPort> = Arc::clone(&pool) as Arc<dyn McpPoolPort>;
+    let run_id = key.0.clone();
+    let task_id = key.1.clone();
+    assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
+        invoke_tool_and_backfill_with(
+            pool_job,
+            invoker,
+            token,
+            run_id,
+            task_id,
+            None,
+            cancel,
+            |outcome| serde_json::to_value(outcome).map_err(|error| error.to_string()),
+        )
+        .await;
+        Ok::<(), String>(())
+    }));
+    let departure = await_departure(&mut scheduler).await;
+    release_departure(&mut scheduler, departure, "test-missing-tool");
+
+    assert!(!scheduler.is_running(&key), "running key must be released");
+    assert_eq!(
+        scheduler.forget_claim(&key),
+        None,
+        "claim id must be released on departure"
+    );
+    let record = runtime
+        .tasks()
+        .get("run-missing-tool", "t-missing-tool")
+        .expect("task record exists");
+    assert_eq!(record.state, WorkflowTaskState::Failed);
+    assert!(
+        matches!(
+            record.tool_outcome,
+            Some(WorkflowToolOutcome::Error {
+                code: WorkflowToolErrorCode::InvalidArguments,
+                ref tool,
+                ..
+            }) if tool == "<unknown>"
+        ),
+        "server must receive an explicit failed tool terminal: {:?}",
+        record.tool_outcome
+    );
+    assert_eq!(pool.calls_to("WorkflowToolResult"), 1);
+}
+
+/// 发现 5：tool 结果不可序列化时必须回填显式失败终态并释放本地 running/claim。
+#[tokio::test]
+async fn unserializable_tool_outcome_settles_failed_and_releases_scheduler() {
+    let executor: Arc<dyn AgentExecutor> = Arc::new(UnusedExecutor);
+    let journal_dir = tempfile::tempdir().expect("temp cwd");
+    let runtime = runtime_at(
+        Arc::clone(&executor),
+        journal_dir.path().to_str().expect("utf8 temp path"),
+    );
+    init_tool_journal(&journal_dir, "run-unserializable-tool");
+    let pool = Arc::new(TestPool::new(Arc::clone(&runtime)));
+    let token = runtime.bind_consumer_token();
+    claim_tool(&runtime, "run-unserializable-tool", "t-unserializable-tool");
+
+    let invoker: Arc<dyn WorkflowToolInvoker> = Arc::new(StaticInvoker {
+        outcome: WorkflowToolOutcome::Ok {
+            structured_content: Some(json!({"ok": true})),
+            content: "file body".into(),
+        },
+    });
+    let mut scheduler: Scheduler<TaskKey, ()> = Scheduler::new(CancellationToken::new(), None);
+    let key: TaskKey = (
+        "run-unserializable-tool".into(),
+        "t-unserializable-tool".into(),
+    );
+    assert!(!scheduler.claim_id(&key).is_empty());
+    let pool_job: Arc<dyn McpPoolPort> = Arc::clone(&pool) as Arc<dyn McpPoolPort>;
+    let run_id = key.0.clone();
+    let task_id = key.1.clone();
+    assert!(scheduler.spawn(key.clone(), (), move |cancel| async move {
+        invoke_tool_and_backfill_with(
+            pool_job,
+            invoker,
+            token,
+            run_id,
+            task_id,
+            Some((
+                "Read".to_string(),
+                serde_json::from_value(json!({"file_path": "/tmp/x"}))
+                    .expect("tool arguments object"),
+            )),
+            cancel,
+            |_: &WorkflowToolOutcome| {
+                Err::<Value, String>("simulated serialization failure".into())
+            },
+        )
+        .await;
+        Ok::<(), String>(())
+    }));
+    let departure = await_departure(&mut scheduler).await;
+    release_departure(&mut scheduler, departure, "test-unserializable-tool");
+
+    assert!(!scheduler.is_running(&key), "running key must be released");
+    assert_eq!(
+        scheduler.forget_claim(&key),
+        None,
+        "claim id must be released on departure"
+    );
+    let record = runtime
+        .tasks()
+        .get("run-unserializable-tool", "t-unserializable-tool")
+        .expect("task record exists");
+    assert_eq!(record.state, WorkflowTaskState::Failed);
+    assert!(
+        matches!(
+            record.tool_outcome,
+            Some(WorkflowToolOutcome::Error {
+                code: WorkflowToolErrorCode::ToolError,
+                ref message,
+                ..
+            }) if message.contains("could not be serialized")
+        ),
+        "server must receive an explicit failed tool terminal: {:?}",
+        record.tool_outcome
+    );
+    assert_eq!(pool.calls_to("WorkflowToolResult"), 1);
 }
