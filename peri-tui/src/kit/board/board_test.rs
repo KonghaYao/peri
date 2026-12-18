@@ -181,6 +181,85 @@ fn task_detail_is_rendered_without_reply_controls() {
 }
 
 #[test]
+#[serial]
+fn activity_log_summarizes_long_bodies_into_single_lines() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    let task = &mut view.tasks.tasks[0];
+    task.created_at = Some("2026-12-17T09:48:00+08:00".into());
+    task.text = format!("长任务说明起点{}终点标记", "很长说明".repeat(60));
+    task.reason = Some(format!("阻塞原因起点{}原因终点", "阻塞原因".repeat(60)));
+    task.result = Some(format!("结果起点{}结果终点", "结果内容".repeat(60)));
+    view.change(Action::Toggle);
+    let frame = draw(&view, 100, 24);
+    let lines: Vec<String> = frame.lines.iter().map(ToString::to_string).collect();
+    let text = lines.join("\n");
+    let time = render::local_time("2026-12-17T09:48:00+08:00").unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains(&time) && line.contains("失败") && line.contains("alice")),
+        "{lines:#?}"
+    );
+    let detail = lines
+        .iter()
+        .position(|line| line.contains("活动日志"))
+        .map(|title| &lines[title + 1..])
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    for (needle, tail) in [
+        ("长任务说明起点", "终点标记"),
+        ("阻塞原因起点", "原因终点"),
+        ("结果起点", "结果终点"),
+    ] {
+        let matches: Vec<_> = detail.iter().filter(|line| line.contains(needle)).collect();
+        assert_eq!(matches.len(), 1, "{needle}: {lines:#?}");
+        assert!(matches[0].trim_end().ends_with('…'), "{needle}: {lines:#?}");
+        assert!(!text.contains(tail), "{tail}: {lines:#?}");
+    }
+}
+
+#[test]
+#[serial]
+fn activity_log_title_is_separated_and_collapsed_bar_has_no_blank_rows() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    let collapsed = draw(&view, 106, 2);
+    assert_eq!(collapsed.lines.len(), 2);
+    assert!(
+        collapsed
+            .lines
+            .iter()
+            .all(|line| !line.to_string().trim().is_empty())
+    );
+    view.change(Action::Toggle);
+    let frame = draw(&view, 106, 18);
+    let lines: Vec<String> = frame.lines.iter().map(ToString::to_string).collect();
+    let title = lines
+        .iter()
+        .position(|line| line.contains("活动日志"))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(title >= 2, "{lines:#?}");
+    assert!(lines[title - 1].trim().is_empty(), "{lines:#?}");
+    assert!(lines[title - 2].contains('#'), "{lines:#?}");
+    assert_eq!(
+        lines.iter().filter(|line| line.trim().is_empty()).count(),
+        1,
+        "{lines:#?}"
+    );
+    view.selected = None;
+    let plain = draw(&view, 106, 18);
+    let plain: Vec<String> = plain.lines.iter().map(ToString::to_string).collect();
+    assert!(
+        plain.iter().all(|line| !line.contains("活动日志")),
+        "{plain:#?}"
+    );
+    assert!(
+        plain.iter().all(|line| !line.trim().is_empty()),
+        "{plain:#?}"
+    );
+}
+
+#[test]
 fn navigation_preserves_identity_and_selection() {
     let mut view = fixture();
     view.change(Action::Toggle);

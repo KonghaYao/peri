@@ -527,6 +527,19 @@ fn append_body(rows: &mut Vec<Row>, row: &mut Row, text: &str, w: usize, c: Sema
     row.text(&chunk, c.text.primary);
 }
 
+/// One-line activity-log summary for task bodies. `Row::text` truncates with an
+/// ellipsis at the remaining display width instead of wrapping into more rows.
+fn summary_row(text: &str, w: usize, c: SemanticTokens) -> Option<Row> {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    let mut row = Row::new(w);
+    row.text("  ", c.text.secondary);
+    row.text(&compact, c.text.primary);
+    Some(row)
+}
+
 fn window(frame: &mut Frame, rows: Vec<Row>, count: usize, offset: usize, detail: bool) {
     let start = frame.lines.len();
     let max = rows.len().saturating_sub(count);
@@ -608,6 +621,11 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
     if available == 0 {
         return;
     }
+    // Keep the activity log visually separated from the task list above.
+    let separator = usize::from(available >= 2);
+    if separator > 0 {
+        frame.lines.push(Line::default());
+    }
     let mut row = Row::new(w);
     row.text(&format!(" ▾ #{id} "), c.accent);
     row.text(&tr("board-history"), c.text.primary);
@@ -639,19 +657,17 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
             row.text(actor, c.accents.user);
         }
         rows.push(row);
-        let mut row = Row::new(w);
-        row.text("  ", c.text.secondary);
-        append_body(&mut rows, &mut row, &task.text, w, c);
-        rows.push(row);
-        for text in [task.reason.as_deref(), task.result.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter(|t| !t.is_empty())
+        for text in [
+            Some(task.text.as_str()),
+            task.reason.as_deref(),
+            task.result.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
         {
-            let mut line = Row::new(w);
-            line.text("  ", c.text.secondary);
-            append_body(&mut rows, &mut line, text, w, c);
-            rows.push(line);
+            if let Some(row) = summary_row(text, w, c) {
+                rows.push(row);
+            }
         }
         if !task.needs.is_empty() {
             let mut row = Row::new(w);
@@ -681,7 +697,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
     window(
         frame,
         rows,
-        available.saturating_sub(1),
+        available.saturating_sub(1 + separator),
         view.detail_page.offset,
         true,
     );
@@ -734,7 +750,8 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
             }
             let left = count - columns;
             let details = if left >= 5 && view.selected.is_some() {
-                (left / 3).clamp(2, 6)
+                // Reserve the separator row so the activity log keeps its body budget.
+                (left / 3).clamp(2, 6) + 1
             } else {
                 0
             };
