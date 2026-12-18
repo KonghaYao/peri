@@ -12,7 +12,7 @@ use peri_acp_types::session_resources::SessionResources;
 use peri_acp_types::thread::{AgentStatus, ThreadMeta, WorkState};
 use peri_acp_types::workflow::{AgentExecutor, AgentRunParams, AgentRunResult};
 
-use crate::agent::profile::ExecutionProfile;
+use crate::agent::profile::{ChildAdmit, ExecutionProfile};
 use crate::agent::workflow::agent::WorkflowAgentContext;
 
 pub(super) const PARENT: &str = "workflow-parent";
@@ -704,6 +704,31 @@ async fn board_registration_failure_publishes_started_and_error_stop() {
             } if agent_name == "Board #7 · inspector"
         ),
         "Stopped must be the last event and report the failure: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn profile_board_admit_runs_without_run_id_prefix() {
+    let resources = crate::session::test_resources::mock::MockSessionResources::new();
+    resources.register_bound_session(PARENT, CWD);
+    let mut ctx = workflow_context(
+        CWD.into(),
+        resources as Arc<dyn SessionResources>,
+        Arc::new(DoneModel),
+    );
+    ctx.profile.child.admit = ChildAdmit::Board;
+
+    let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
+        .execute(params())
+        .await;
+    let AgentRunResult::Dead { detail, .. } = &result else {
+        panic!("expected Dead, got {result:?}");
+    };
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|text| text.contains("local MCP pool")),
+        "profile admit must select Board child registration: {result:?}"
     );
 }
 
