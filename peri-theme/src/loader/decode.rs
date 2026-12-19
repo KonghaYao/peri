@@ -26,24 +26,19 @@ pub(super) fn decode_flat(
     build_theme_from_flat(&name, mode, &resolve::resolve_refs(&flat, 0)?)
 }
 
-/// 解析会话标题底色板。逐项读取 `component.input.session_title_palette.{i}`，
-/// 缺省或非法时回退到内置 dark 主题的默认色板——保证旧版用户主题
-/// （无该字段）也能加载，且缺失项不阻断整个主题。
+/// 旧主题允许缺少会话标题底色板。沿用同一模式的默认值，只覆盖有效的色块。
 fn build_session_title_palette(
     flat: &HashMap<String, String>,
-) -> Result<[Color; 8], ThemeLoadError> {
-    let defaults = crate::builtin::dark_theme()
-        .component
-        .input
-        .session_title_palette;
-    let mut palette = [Color::Rgb(0, 0, 0); 8];
-    for i in 0..8 {
-        palette[i] = match flat.get(&format!("component.input.session_title_palette.{i}")) {
-            Some(val) => resolve::parse_hex_color(val).unwrap_or(defaults[i]),
-            None => defaults[i],
-        };
+    mut palette: [Color; 8],
+) -> [Color; 8] {
+    for (i, slot) in palette.iter_mut().enumerate() {
+        if let Some(value) = flat.get(&format!("component.input.session_title_palette.{i}"))
+            && let Ok(color) = resolve::parse_hex_color(value)
+        {
+            *slot = color;
+        }
     }
-    Ok(palette)
+    palette
 }
 
 /// 从展开的扁平 map 构建 ThemeDefinition。
@@ -78,9 +73,13 @@ fn build_theme_from_flat(
             None => Ok(None),
         }
     };
-    let model_accent_default = Color::Rgb(162, 169, 228); // #A2A9E4
-    let effort_default = Color::Rgb(229, 164, 107); // #E5A46B
-    let token_context_default = Color::Rgb(127, 181, 217); // #7FB5D9
+    // 旧的浅色主题缺少可选键时，不能在浅色正文旁拼出暗色代码块或反差极低的文字。
+    // 高对比模式没有独立的内置定义，保留原有的深色回退。
+    let fallback = match mode {
+        ThemeMode::Light => crate::builtin::light_theme(),
+        ThemeMode::Dark | ThemeMode::HighContrast => crate::builtin::dark_theme(),
+    };
+    let defaults = fallback.semantic;
 
     let palette = palette::Palette {
         base: palette::BasePalette {
@@ -122,25 +121,21 @@ fn build_theme_from_flat(
         },
     };
 
+    let accent = get_color("semantic.accent")?;
     let semantic = semantic::SemanticTokens {
-        accent: get_color("semantic.accent")?,
-        accents: {
-            // 旧版用户主题可能缺消息流新语义键，缺失时回退内置 dark 默认值
-            let defaults = crate::builtin::dark_theme().semantic.accents;
-            semantic::AccentTokens {
-                primary: get_color_opt("semantic.accents.primary")?.unwrap_or(defaults.primary),
-                user: get_color_opt("semantic.accents.user")?.unwrap_or(defaults.user),
-                assistant: get_color_opt("semantic.accents.assistant")?
-                    .unwrap_or(defaults.assistant),
-                reasoning: get_color_opt("semantic.accents.reasoning")?
-                    .unwrap_or(defaults.reasoning),
-                tool: get_color_opt("semantic.accents.tool")?.unwrap_or(defaults.tool),
-            }
+        accent,
+        accents: semantic::AccentTokens {
+            primary: get_color_opt("semantic.accents.primary")?.unwrap_or(accent),
+            user: get_color_opt("semantic.accents.user")?.unwrap_or(defaults.accents.user),
+            assistant: get_color_opt("semantic.accents.assistant")?
+                .unwrap_or(defaults.accents.assistant),
+            reasoning: get_color_opt("semantic.accents.reasoning")?
+                .unwrap_or(defaults.accents.reasoning),
+            tool: get_color_opt("semantic.accents.tool")?.unwrap_or(defaults.accents.tool),
         },
         text: semantic::TextTokens {
             primary: get_color("semantic.text.primary")?,
-            secondary: get_color_opt("semantic.text.secondary")?
-                .unwrap_or(crate::builtin::dark_theme().semantic.text.secondary),
+            secondary: get_color_opt("semantic.text.secondary")?.unwrap_or(defaults.text.secondary),
             muted: get_color("semantic.text.muted")?,
             dim: get_color("semantic.text.dim")?,
         },
@@ -157,10 +152,8 @@ fn build_theme_from_flat(
         },
         surface: semantic::SurfaceTokens {
             default: get_color("semantic.surface.default")?,
-            raised: get_color_opt("semantic.surface.raised")?
-                .unwrap_or(crate::builtin::dark_theme().semantic.surface.raised),
-            sunken: get_color_opt("semantic.surface.sunken")?
-                .unwrap_or(crate::builtin::dark_theme().semantic.surface.sunken),
+            raised: get_color_opt("semantic.surface.raised")?.unwrap_or(defaults.surface.raised),
+            sunken: get_color_opt("semantic.surface.sunken")?.unwrap_or(defaults.surface.sunken),
             user: get_color("semantic.surface.user")?,
             popup: get_color("semantic.surface.popup")?,
             selection: get_color("semantic.surface.selection")?,
@@ -176,17 +169,15 @@ fn build_theme_from_flat(
             remove_word_bg: get_color("semantic.diff.remove_word_bg")?,
         },
         syntax: semantic::SyntaxTokens {
-            command: get_color_opt("semantic.syntax.command")?
-                .unwrap_or(crate::builtin::dark_theme().semantic.syntax.command),
-            path: get_color_opt("semantic.syntax.path")?
-                .unwrap_or(crate::builtin::dark_theme().semantic.syntax.path),
+            command: get_color_opt("semantic.syntax.command")?.unwrap_or(defaults.syntax.command),
+            path: get_color_opt("semantic.syntax.path")?.unwrap_or(defaults.syntax.path),
         },
         loading: get_color("semantic.loading")?,
         thinking: get_color("semantic.thinking")?,
         model_info: get_color("semantic.model_info")?,
-        model_accent: get_color_opt("semantic.model_accent")?.unwrap_or(model_accent_default),
-        effort: get_color_opt("semantic.effort")?.unwrap_or(effort_default),
-        token_context: get_color_opt("semantic.token_context")?.unwrap_or(token_context_default),
+        model_accent: get_color_opt("semantic.model_accent")?.unwrap_or(defaults.model_accent),
+        effort: get_color_opt("semantic.effort")?.unwrap_or(defaults.effort),
+        token_context: get_color_opt("semantic.token_context")?.unwrap_or(defaults.token_context),
         bash_border: get_color("semantic.bash_border")?,
         selected_fg: get_color("semantic.selected_fg")?,
     };
@@ -207,7 +198,10 @@ fn build_theme_from_flat(
             prompt_loading: get_color("component.input.prompt_loading")?,
             continuation: get_color("component.input.continuation")?,
             placeholder: get_color("component.input.placeholder")?,
-            session_title_palette: build_session_title_palette(flat)?,
+            session_title_palette: build_session_title_palette(
+                flat,
+                fallback.component.input.session_title_palette,
+            ),
         },
         panel: component::PanelTokens {
             border: get_color("component.panel.border")?,

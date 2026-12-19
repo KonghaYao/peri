@@ -25,7 +25,7 @@
 | 修改引用规则 | `peri-theme/src/loader/resolve.rs` | `resolve_refs`、`resolve_ref_value` | 每个根独立活动链；先精确键查找再不区分大小写匹配；最多 10 条引用边，未解析键返回错误 |
 | 修改颜色格式 | `peri-theme/src/loader/resolve.rs` | `parse_hex_color` | trim 后仅接受 ASCII #RGB/#RRGGBB；先验证字节再切片，Unicode 非法输入返回错误 |
 | 添加或调整 token 解码 | `peri-theme/src/loader/decode.rs` | `decode_flat`、`build_theme_from_flat` | 提取元数据、解析全部引用后构造 Palette/SemanticTokens/ComponentTokens，必填项缺失报错 |
-| 兼容旧版用户主题字段 | `peri-theme/src/loader/decode.rs` | `build_session_title_palette`、`build_theme_from_flat` | 新语义键和会话标题色板保留既有默认值；色板逐项允许缺省或非法值回退 |
+| 兼容旧版用户主题字段 | `peri-theme/src/loader/decode.rs` | `build_session_title_palette`、`build_theme_from_flat` | 缺少扩展语义键时按模式补全，Light 使用浅色默认值，Dark 和 HighContrast 使用深色默认值。会话标题色板逐项回退，有效覆盖优先 |
 | 修改默认主题 | `peri-theme/src/builtin.rs`、`peri-theme/themes/dark.json`、`peri-theme/themes/light.json` | `dark_theme`、`light_theme` | Rust 默认与内置 JSON 的整个 ThemeDefinition 由相等测试约束，light 主文字为 #1E1E1E |
 | 将主题映射到 ratatui-kit | `peri-theme/src/bridge/theme_definition_ext.rs` | `ThemeDefinitionExt`、`to_palette` | 映射到 kit 的 Palette，保持上游类型边界 |
 | 将主题映射到 Peri 颜色 | `peri-theme/src/bridge/theme_definition_ext.rs` | `to_peri_colors`、`default_peri_colors` | 从语义 token 派生 PeriColors，默认构造使用 dark |

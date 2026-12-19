@@ -39,7 +39,6 @@ const LOADING: Color = Color::Rgb(147, 165, 255); // #93A5FF
 const USER_BG: Color = Color::Rgb(55, 55, 55); // #373737
 const SELECTION_BG: Color = Color::Rgb(38, 79, 120); // #264F78
 const SELECTED_FG: Color = Color::Rgb(178, 185, 249); // #B2B9F9
-const TOOL_NAME: Color = SAGE;
 
 // ── 特殊语义 ─────────────────────────────────────────────────────────────────
 const MODEL_INFO: Color = Color::Rgb(160, 130, 95); // #A0825F
@@ -67,6 +66,12 @@ const SYNTAX_COMMAND: Color = Color::Rgb(224, 175, 104); // #E0AF68 shell comman
 const SYNTAX_PATH: Color = Color::Rgb(255, 158, 100); // #FF9E64 文件路径
 
 // ── 消息流语义（light 可读等值：同色相加深，保证浅底可读）────────────────
+const LIGHT_SELECTED_FG: Color = Color::Rgb(69, 77, 153); // #454D99
+const LIGHT_ACCENT: Color = Color::Rgb(171, 73, 41); // #AB4929
+const LIGHT_SAGE: Color = Color::Rgb(25, 109, 49); // #196D31
+const LIGHT_WARNING: Color = Color::Rgb(134, 97, 3); // #866103
+const LIGHT_ERROR: Color = Color::Rgb(181, 40, 67); // #B52843
+const LIGHT_THINKING: Color = Color::Rgb(82, 92, 164); // #525CA4
 const LIGHT_RUNNING: Color = Color::Rgb(30, 136, 200); // #1E88C8
 const LIGHT_ACCENT_USER: Color = Color::Rgb(46, 125, 224); // #2E7DE0
 const LIGHT_ACCENT_ASSISTANT: Color = Color::Rgb(122, 93, 199); // #7A5DC7
@@ -172,7 +177,7 @@ pub fn dark_theme() -> ThemeDefinition {
             message: MessageTokens {
                 user_bg: USER_BG,
                 ai_prefix: TEXT,
-                tool_indicator: TOOL_NAME,
+                tool_indicator: SAGE,
                 reasoning: THINKING,
             },
             input: InputTokens {
@@ -184,7 +189,7 @@ pub fn dark_theme() -> ThemeDefinition {
                 prompt_loading: MUTED,
                 continuation: DIM,
                 placeholder: MUTED,
-                // 深色底色板：配白色前景（可读性由 readable_fg 按亮度决定）
+                // 深色底色板，标签前景由 badge_style 按主题对比度选择
                 session_title_palette: [
                     Color::Rgb(18, 52, 26),  // 深绿
                     Color::Rgb(55, 20, 18),  // 深红
@@ -259,22 +264,34 @@ pub fn light_theme() -> ThemeDefinition {
                 bg: light_bg,
                 fg: light_text,
             },
-            brand: StatePalette { primary: ACCENT },
+            brand: StatePalette {
+                primary: LIGHT_ACCENT,
+            },
             gray: GrayPalette {
                 bright: light_text,
                 muted: light_muted,
                 dim: light_dim,
                 dark: light_border_dim,
             },
-            accent: StatePalette { primary: ACCENT },
-            success: StatePalette { primary: SAGE },
-            warning: StatePalette { primary: WARNING },
-            danger: StatePalette { primary: ERROR },
-            info: StatePalette { primary: THINKING },
+            accent: StatePalette {
+                primary: LIGHT_ACCENT,
+            },
+            success: StatePalette {
+                primary: LIGHT_SAGE,
+            },
+            warning: StatePalette {
+                primary: LIGHT_WARNING,
+            },
+            danger: StatePalette {
+                primary: LIGHT_ERROR,
+            },
+            info: StatePalette {
+                primary: LIGHT_THINKING,
+            },
             diff: DiffPalette {
-                add: SAGE,
-                remove: ERROR,
-                hunk: THINKING,
+                add: LIGHT_SAGE,
+                remove: LIGHT_ERROR,
+                hunk: LIGHT_THINKING,
                 add_bg: Color::Rgb(220, 245, 220),
                 remove_bg: Color::Rgb(245, 220, 220),
                 add_word_bg: Color::Rgb(200, 235, 200),
@@ -283,7 +300,7 @@ pub fn light_theme() -> ThemeDefinition {
         },
         semantic: SemanticTokens {
             accents: AccentTokens {
-                primary: ACCENT,
+                primary: LIGHT_ACCENT,
                 user: LIGHT_ACCENT_USER,
                 assistant: LIGHT_ACCENT_ASSISTANT,
                 reasoning: LIGHT_ACCENT_REASONING,
@@ -297,14 +314,14 @@ pub fn light_theme() -> ThemeDefinition {
             },
             border: BorderTokens {
                 default: light_border,
-                active: ACCENT,
+                active: LIGHT_ACCENT,
                 dim: light_border_dim,
             },
             status: StatusTokens {
                 running: LIGHT_RUNNING,
-                success: SAGE,
-                warning: WARNING,
-                error: ERROR,
+                success: LIGHT_SAGE,
+                warning: LIGHT_WARNING,
+                error: LIGHT_ERROR,
             },
             surface: SurfaceTokens {
                 default: light_surface,
@@ -316,9 +333,9 @@ pub fn light_theme() -> ThemeDefinition {
                 cursor: light_cursor,
             },
             diff: DiffTokens {
-                add: SAGE,
-                remove: ERROR,
-                hunk: THINKING,
+                add: LIGHT_SAGE,
+                remove: LIGHT_ERROR,
+                hunk: LIGHT_THINKING,
                 add_bg: Color::Rgb(220, 245, 220),
                 remove_bg: Color::Rgb(245, 220, 220),
                 add_word_bg: Color::Rgb(200, 235, 200),
@@ -329,21 +346,21 @@ pub fn light_theme() -> ThemeDefinition {
                 path: LIGHT_SYNTAX_PATH,
             },
             loading: LOADING,
-            thinking: THINKING,
-            accent: ACCENT,
+            thinking: LIGHT_THINKING,
+            accent: LIGHT_ACCENT,
             model_info: MODEL_INFO,
             model_accent: LIGHT_MODEL_ACCENT,
             effort: LIGHT_EFFORT,
             token_context: LIGHT_TOKEN_CONTEXT,
             bash_border: BASH_BORDER,
-            selected_fg: SELECTED_FG,
+            selected_fg: LIGHT_SELECTED_FG,
         },
         component: ComponentTokens {
             message: MessageTokens {
                 user_bg: light_user_bg,
                 ai_prefix: light_text,
-                tool_indicator: TOOL_NAME,
-                reasoning: THINKING,
+                tool_indicator: LIGHT_SAGE,
+                reasoning: LIGHT_THINKING,
             },
             input: InputTokens {
                 border: light_muted,
@@ -354,7 +371,7 @@ pub fn light_theme() -> ThemeDefinition {
                 prompt_loading: light_muted,
                 continuation: light_dim,
                 placeholder: light_muted,
-                // 浅色底色板：配黑色前景（可读性由 readable_fg 按亮度决定）
+                // 浅色底色板，标签前景由 badge_style 按主题对比度选择
                 session_title_palette: [
                     Color::Rgb(210, 230, 215), // 浅绿
                     Color::Rgb(235, 210, 210), // 浅红
@@ -367,17 +384,17 @@ pub fn light_theme() -> ThemeDefinition {
                 ],
             },
             panel: PanelTokens {
-                border: ACCENT,
+                border: LIGHT_ACCENT,
                 title: light_text,
-                row_selected: SELECTED_FG,
+                row_selected: LIGHT_SELECTED_FG,
                 min_height: 8,
                 max_height: 28,
             },
             popup: PopupTokens {
                 bg: light_bg,
-                border: THINKING,
-                action_primary: ACCENT,
-                selected_fg: SELECTED_FG,
+                border: LIGHT_THINKING,
+                action_primary: LIGHT_ACCENT,
+                selected_fg: LIGHT_SELECTED_FG,
                 modal_max_width: 90,
                 modal_max_height: 28,
                 inline_height: 10,
@@ -386,16 +403,16 @@ pub fn light_theme() -> ThemeDefinition {
                 text: light_text,
                 muted: light_muted,
                 dim: light_dim,
-                mode_accept_edit: THINKING,
-                mode_auto: WARNING,
-                mode_bypass: ERROR,
-                resource_good: SAGE,
-                resource_warn: WARNING,
-                resource_bad: ERROR,
+                mode_accept_edit: LIGHT_THINKING,
+                mode_auto: LIGHT_WARNING,
+                mode_bypass: LIGHT_ERROR,
+                resource_good: LIGHT_SAGE,
+                resource_warn: LIGHT_WARNING,
+                resource_bad: LIGHT_ERROR,
             },
             markdown: MarkdownTokens {
                 text: light_text,
-                code: WARNING,
+                code: LIGHT_WARNING,
                 quote: light_muted,
             },
             scrollbar: ScrollbarTokens {
