@@ -177,10 +177,15 @@ fn table_renderer(doctor: &DoctorState, theme: &ThemeDefinition) -> RenderTableR
             (String::new(), String::new())
         };
         vec![
-            TableCell::new(Line::from(vec![
-                Span::styled(visual.marker(), visual.label),
-                Span::styled(status_cell(row.status, row.blocking), status_style),
-            ]))
+            // Table flattens a cell to its first span's style, even when it fits.
+            TableCell::new(Line::from(Span::styled(
+                format!(
+                    "{}{}",
+                    visual.marker(),
+                    status_cell(row.status, row.blocking)
+                ),
+                status_style,
+            )))
             .alignment(TableCellAlignment::Center),
             TableCell::new(Line::from(Span::styled(instance, visual.label))),
             TableCell::new(Line::from(Span::styled(scope, muted))),
@@ -326,6 +331,31 @@ mod tests {
             i18n::tr("panel-mcp-doctor-scope-project")
         );
         assert_eq!(scope_label(None), "");
+    }
+
+    #[test]
+    fn selected_failure_keeps_its_status_color_and_selection_marker() {
+        let theme = peri_theme::builtin::light_theme();
+        let failed = VisibleRow {
+            status: DiagnosticStatus::Fail,
+            blocking: true,
+            ..row(0, Some("alpha"), "unavailable")
+        };
+        let doctor = DoctorState {
+            visible: vec![failed.clone()],
+            ..Default::default()
+        };
+        let cells = table_renderer(&doctor, &theme)(&failed, false);
+        let status = &cells[0].line;
+        assert_eq!(
+            status.to_string(),
+            format!(">{}", status_cell(DiagnosticStatus::Fail, true))
+        );
+        assert_eq!(status.spans[0].style.fg, Some(theme.semantic.status.error));
+        assert_eq!(
+            cells[1].line.spans[0].style.fg,
+            Some(theme.component.panel.row_selected)
+        );
     }
 
     #[test]

@@ -51,6 +51,17 @@ fn compact_start_reveals_the_story_without_stealing_the_next_scroll() {
 }
 
 #[test]
+fn compact_variant_heading_keeps_the_count_after_a_long_title() {
+    let matrix = STORIES
+        .iter()
+        .position(|s| s.key == "mermaid-matrix")
+        .unwrap();
+    let mut app = App::start(matrix, 1);
+    let screen = dump_screen(&mut app, 40, 10);
+    assert!(screen.contains(&format!("… · {}│", app.current().variants.len())));
+}
+
+#[test]
 fn expanding_preserves_the_draft_and_invalidates_hidden_mouse_targets() {
     let mut app = App::start(0, 0);
     dump_buffer(&mut app, 100, 32);

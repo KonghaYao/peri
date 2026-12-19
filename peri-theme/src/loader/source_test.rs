@@ -229,3 +229,57 @@ fn user_sources_retain_dotfiles_symlinks_for_root_and_parent() {
         crate::theme::ThemeMode::Light
     );
 }
+
+#[test]
+fn legacy_reverse_links_keep_the_inherited_color_without_freezing_other_links() {
+    let directory = tempfile::tempdir().unwrap();
+    let sources = ThemeSources::new(Some(directory.path().to_path_buf()));
+    write_theme(
+        directory.path(),
+        "child",
+        serde_json::json!({
+            "extends": "light",
+            "semantic.text.primary": "$palette.base.fg",
+            "semantic.text.muted": "#123456"
+        }),
+    );
+    let light = sources.load("child").unwrap();
+    assert_eq!(
+        light.semantic.text.primary,
+        crate::builtin::light_theme().palette.base.fg
+    );
+    assert_eq!(light.component.scrollbar.thumb, Color::Rgb(18, 52, 86));
+    let dark = sources
+        .parse_document(
+            r#"{"extends":"dark","semantic.status.success":"$component.message.tool_indicator"}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        dark.semantic.status.success,
+        crate::builtin::dark_theme()
+            .component
+            .message
+            .tool_indicator
+    );
+    let explicit = sources
+        .parse_document(r##"{"extends":"child","palette.base.fg":"#abcdef"}"##)
+        .unwrap();
+    assert_eq!(explicit.semantic.text.primary, Color::Rgb(171, 205, 239));
+}
+
+#[test]
+fn explicit_aliases_still_form_a_cycle_across_user_themes() {
+    let directory = tempfile::tempdir().unwrap();
+    write_theme(
+        directory.path(),
+        "parent",
+        serde_json::json!({
+            "extends": "light",
+            "palette.base.fg": "$semantic.text.primary"
+        }),
+    );
+    let sources = ThemeSources::new(Some(directory.path().to_path_buf()));
+    let result = sources
+        .parse_document(r#"{"extends":"parent","semantic.text.primary":"$palette.base.fg"}"#);
+    assert!(matches!(result, Err(ThemeLoadError::CircularRef(_))));
+}

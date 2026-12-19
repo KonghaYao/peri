@@ -132,7 +132,13 @@ pub fn SetupWizard(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // 渲染内容
     let styles = FormStyles::from_theme(&theme.read());
-    let width = usize::from(area.map_or(term_width, |rect| rect.width));
+    // The wizard fills the terminal and has no side borders. The tracked area
+    // belongs to the previous frame, so only fall back to it without a TTY.
+    let width = usize::from(if term_width == 0 {
+        area.map_or(0, |rect| rect.width)
+    } else {
+        term_width
+    });
     let (title, lines) = match state.step {
         SetupStep::Language => render::render_language_step(&state, &styles),
         SetupStep::Choose => render::render_choose_step(&state, &styles),

@@ -255,19 +255,15 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     if first <= nav.variant_title && nav.variant_title < last {
         let y = inner.y + (nav.variant_title - first) as u16;
         // 变体在窄屏上可能将当前 story 滚出视口，标题保留来源。
+        let width = usize::from(inner.width);
         let title = if app.story < first {
-            format!(
-                " {} · {}",
-                app.current().title,
-                app.current().variants.len()
-            )
+            let count = format!(" · {}", app.current().variants.len());
+            let budget = width.saturating_sub(1 + count.width());
+            format!(" {}{count}", truncate_to_width(app.current().title, budget))
         } else {
-            " Variants".to_owned()
+            truncate_to_width(" Variants", width)
         };
-        let heading = Span::styled(
-            truncate_to_width(&title, usize::from(inner.width)),
-            normal_style().add_modifier(Modifier::BOLD),
-        );
+        let heading = Span::styled(title, normal_style().add_modifier(Modifier::BOLD));
         Line::from(heading).render(Rect::new(inner.x, y, inner.width, 1), buf);
     }
 

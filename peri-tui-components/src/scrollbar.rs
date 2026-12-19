@@ -27,7 +27,8 @@ impl ScrollbarStyles {
                 .fg(colors.thumb)
                 .bg(colors.thumb)
                 .add_modifier(Modifier::REVERSED),
-            arrow: Style::new().fg(colors.track).add_modifier(Modifier::BOLD),
+            // Arrows are controls. A low-contrast track color can disappear on light surfaces.
+            arrow: Style::new().fg(colors.thumb).add_modifier(Modifier::BOLD),
         }
     }
 }
@@ -391,6 +392,15 @@ mod tests {
         HorizontalBar, Throttle, VerticalBar, VerticalPress, bounded_offset, horizontal_scrollbar,
         horizontal_scrollbar_line,
     };
+
+    #[test]
+    fn arrows_follow_the_visible_thumb_instead_of_the_faint_track() {
+        let mut theme = peri_theme::builtin::light_theme();
+        theme.component.scrollbar.track = theme.semantic.surface.default;
+        let styles = super::ScrollbarStyles::from_theme(&theme);
+        assert_eq!(styles.arrow.fg, Some(theme.component.scrollbar.thumb));
+        assert_ne!(styles.arrow.fg, Some(theme.component.scrollbar.track));
+    }
 
     fn scroll_bar(offset: usize) -> HorizontalBar {
         // 20 visible columns out of 100 content columns on a 32-cell row:

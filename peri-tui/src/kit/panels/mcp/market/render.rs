@@ -179,7 +179,6 @@ fn market_renderer(
     market: &MarketState,
     theme: &ThemeDefinition,
 ) -> RenderTableRow<(usize, MarketListItem)> {
-    let primary = Style::new().fg(theme.semantic.text.primary);
     let rows = ListRowStyles::panel(theme);
     let muted = Style::new().fg(theme.semantic.text.muted);
     let dim = Style::new().fg(theme.semantic.text.dim);
@@ -203,10 +202,10 @@ fn market_renderer(
             .replace('\n', " ");
         vec![
             TableCell::new(Line::from(Span::styled(number.to_string(), row.detail))),
-            TableCell::new(Line::from(vec![
-                Span::styled(installed_mark, primary),
-                Span::styled(display, row.label),
-            ])),
+            TableCell::new(Line::from(Span::styled(
+                format!("{installed_mark}{display}"),
+                row.label,
+            ))),
             TableCell::new(Line::from(Span::styled(
                 format!("v{}", item.version),
                 muted,

@@ -160,3 +160,33 @@ fn editing_long_key_masks_every_character_and_tracks_cursor_motion() {
     };
     assert_eq!(caret_column(len) - caret_column(len - 6), 6);
 }
+
+#[test]
+fn endpoint_action_and_key_hints_are_distinct_in_both_locales() {
+    use crate::app::setup_wizard::{FormField, FormMode};
+    use crate::i18n;
+    use peri_tui_components::button::ButtonTone;
+
+    let styles = FormStyles::from_theme(&peri_theme::builtin::light_theme());
+    let state = SetupWizardState {
+        form_mode: FormMode::Edit,
+        form_focus: FormField::TestConnectivity,
+        ..Default::default()
+    };
+    for lang in ["en", "zh-CN"] {
+        i18n::with_language(lang, || {
+            let (_, lines) = super::render_form_step(&state, &styles, 80);
+            let action = i18n::tr("setup-test-connectivity");
+            assert!(lines.iter().any(|line| line.spans.iter().any(|span| {
+                span.content.trim() == action
+                    && span.style == styles.button(ButtonTone::Secondary, true)
+            })));
+            assert!(!lines.iter().any(|line| line.to_string().contains(": :")));
+            let (_, choices) = super::render_choose_step(&state, &styles);
+            let hints = choices.last().unwrap().to_string();
+            assert!(hints.ends_with(&format!("Esc {}", i18n::tr("setup-key-back"))));
+            assert!(!hints.contains(" :"));
+        })
+        .expect("bundled setup locale");
+    }
+}

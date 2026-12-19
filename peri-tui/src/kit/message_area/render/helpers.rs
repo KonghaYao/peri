@@ -306,8 +306,8 @@ pub(super) fn place_meta(
     }
 }
 
-/// 主时间线和子活动行共用同一套顺序，先在过程区内裁剪正文，再按真实宽度
-/// 放置时间。嵌套行的符号在正文内，需先扣掉它和可见时间占用的列数。
+/// 主时间线和子活动行都先给可见时长及其间距留位，再裁剪正文。
+/// 嵌套行的符号还会占用过程区的正文列。
 pub(super) fn tool_header_line(
     env: &RenderEnv,
     grid: &GridSpec,
@@ -317,16 +317,15 @@ pub(super) fn tool_header_line(
 ) -> Line<'static> {
     let sem = &env.theme.semantic;
     let duration = tool_duration(card, env);
+    let prefix = spans.iter().map(Span::width).sum::<usize>();
     let mut width = grid.process_content_width();
     if summary.level == ActivityLevel::Nested {
-        let prefix = spans.iter().map(Span::width).sum::<usize>();
         width = width.saturating_sub(prefix.saturating_sub(grid.process_prefix_width()));
-        if matches!(grid.bp, Breakpoint::Wide | Breakpoint::Standard)
-            && let Some(time) = &duration
-        {
-            width =
-                width.min(usize::from(grid.line_width()).saturating_sub(prefix + 2 + time.width()));
-        }
+    }
+    if matches!(grid.bp, Breakpoint::Wide | Breakpoint::Standard)
+        && let Some(time) = &duration
+    {
+        width = width.min(usize::from(grid.line_width()).saturating_sub(prefix + 2 + time.width()));
     }
     let failure = card.is_error.then(|| crate::i18n::tr("msg-status-failed"));
     summary.append_to(&mut spans, width, failure.as_deref(), sem);

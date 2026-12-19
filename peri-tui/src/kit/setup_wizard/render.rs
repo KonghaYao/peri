@@ -6,7 +6,7 @@ use crate::app::setup_wizard::PROVIDER_PRESETS;
 use crate::app::setup_wizard::SetupSource;
 use crate::app::setup_wizard::SetupWizardState;
 use crate::i18n;
-use peri_tui_components::button::ButtonTone;
+use peri_tui_components::button::{ButtonChrome, ButtonTone};
 use peri_tui_components::form::FormStyles;
 use peri_tui_components::panel_mouse::{ListLayout, hit_row};
 use peri_tui_components::text::truncate_to_width;
@@ -98,7 +98,7 @@ pub(super) fn render_choose_step(
     }
 
     lines.push(Line::from(""));
-    lines.push(navigation_hints(styles, "setup-key-quit"));
+    lines.push(navigation_hints(styles, "setup-key-back"));
 
     ("setup-welcome-title".to_string(), lines)
 }
@@ -374,7 +374,13 @@ fn render_edit(
         match &state.connectivity_result {
             Some((true, msg)) => (msg.clone(), styles.success),
             Some((false, msg)) => (msg.clone(), styles.error),
-            None => (i18n::tr("setup-key-check"), styles.dim),
+            None => (
+                ButtonChrome::Filled.text(&i18n::tr("setup-test-connectivity")),
+                styles.button(
+                    ButtonTone::Secondary,
+                    state.form_focus == FormField::TestConnectivity,
+                ),
+            ),
         }
     };
 

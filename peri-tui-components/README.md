@@ -87,7 +87,8 @@ Run `./dev-tui.sh` from the repository root to use the mouse controls.
 - the draft editor sits beneath a sample conversation when there is room.
   Only the editor accepts text. Enter inserts a newline locally;
 - `form` previews focus on a provider profile, a masked value and a narrow URL.
-  Click any field to move the caret without reading or changing a profile.
+  Click a field to focus it. Each field uses a preset caret position. The preview
+  never reads or changes a profile.
 - `activity` shows a running tool group, a completed check and a failed check.
   Click the group title to fold or expand. Retry replays a two-second animation
   without running a shell command;
