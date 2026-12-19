@@ -80,12 +80,12 @@ async fn constraint_exists(fixture: &TestSchema, name: &str) -> bool {
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn fresh_open_installs_v4_and_verify_only_does_not_change_schema() {
+async fn fresh_open_installs_v5_and_verify_only_does_not_change_schema() {
     let fixture = TestSchema::create_required().await;
     let store = fixture.store().await;
     assert_eq!(
         fixture.meta().await,
-        [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     assert!(column_exists(&fixture, "agent_id").await);
     assert!(column_exists(&fixture, "agent_json").await);
@@ -97,10 +97,10 @@ async fn fresh_open_installs_v4_and_verify_only_does_not_change_schema() {
     let before = fixture.relations().await;
     let current = SwarmStateStore::open_existing_current(&fixture.config())
         .await
-        .expect("verify-only open of v4");
+        .expect("verify-only open of v5");
     current.close().await.expect("close verify-only store");
     assert_eq!(fixture.relations().await, before);
-    assert_eq!(fixture.meta().await[0].0, 4);
+    assert_eq!(fixture.meta().await[0].0, 5);
     fixture.close().await;
 }
 
@@ -125,7 +125,7 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
 
         let store = SwarmStateStore::open(&fixture.config())
             .await
-            .expect("migrate to v4");
+            .expect("migrate to v5");
         let row = store
             .swarm_get_session("legacy")
             .await
@@ -169,7 +169,7 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
             "backfilled rows are visible"
         );
         store.close().await.expect("close");
-        assert_eq!(fixture.meta().await[0].0, 4);
+        assert_eq!(fixture.meta().await[0].0, 5);
         let pool = fixture.pool().await;
         let created: String = sqlx::query_scalar("SELECT created_at FROM swarm_meta")
             .fetch_one(&pool)
@@ -229,7 +229,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
         .fetch_all(&pool)
         .await
         .expect("update count");
-    assert_eq!(updates, [4], "3→4 advances the identity row once");
+    assert_eq!(updates, [5], "3→5 advances the identity row once");
     let nulls: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM swarm_sessions WHERE agent_id IS NULL OR agent_json IS NULL",
     )
@@ -239,7 +239,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
     assert_eq!(nulls, 0);
     assert_eq!(
         fixture.meta().await,
-        [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     a.close().await.expect("close A");
     b.close().await.expect("close B");
@@ -337,7 +337,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
             matches!(error, SwarmStateError::Schema(ref detail) if detail.contains(expected)),
             "{error:?} (expected {expected})"
         );
-        assert_eq!(fixture.meta().await[0].0, 4);
+        assert_eq!(fixture.meta().await[0].0, 5);
         fixture.close().await;
     }
 

@@ -166,12 +166,17 @@ pub(super) fn assemble_mini(
     config: &BootstrapConfig,
     stores: &Stores,
     vault_runtime: VaultRuntimeConfig,
+    artifacts: Option<Arc<crate::artifacts::ArtifactService>>,
+    internal_base_url: String,
     shutdown: CancellationToken,
     owner_lost: CancellationToken,
 ) -> Assembly {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
     let counters = LifecycleCounters::new();
-    let actor_config = config.actor_config(vault_runtime, DeploymentCapabilityProfile::MiniFull);
+    let mut actor_config =
+        config.actor_config(vault_runtime, DeploymentCapabilityProfile::MiniFull);
+    actor_config.artifacts = artifacts;
+    actor_config.internal_base_url = Some(internal_base_url);
     let channel_capacity = actor_config.channel_capacity;
     // The shared service owns list/metrics/environments; session commands go
     // through the keyed directory, one single-key executor per logicalId. The
@@ -259,12 +264,16 @@ pub(super) fn assemble_cluster(
     config: &BootstrapConfig,
     stores: &Stores,
     vault_runtime: VaultRuntimeConfig,
+    artifacts: Option<Arc<crate::artifacts::ArtifactService>>,
+    internal_base_url: String,
     rivet_token: String,
     shutdown: CancellationToken,
 ) -> Result<Assembly, BootstrapError> {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
-    let actor_config =
+    let mut actor_config =
         config.actor_config(vault_runtime, DeploymentCapabilityProfile::ClusterClosed);
+    actor_config.artifacts = artifacts;
+    actor_config.internal_base_url = Some(internal_base_url);
     let sandbox = actor_config.sandbox.clone();
     let channel_capacity = actor_config.channel_capacity;
     let deployment: Arc<dyn ActorDeployment> = StaticDeployment::new_with_session_resources(

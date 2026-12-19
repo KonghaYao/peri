@@ -110,6 +110,12 @@ else:
         assert env["PERI_SWARM_SESSION_STORE"].endswith("/peri_session")
         assert Path(env["PERI_SWARM_SETTINGS_PATH"]).is_file()
         assert "PERI_SWARM_BIND_ALLOW_NON_LOOPBACK" not in env
+        assert env["PERI_SWARM_ARTIFACT_BACKEND"] == "fs"
+        assert env["PERI_SWARM_ARTIFACT_ROOT"] == str(Path.home() / "state/artifacts")
+        assert env["PERI_SWARM_ARTIFACT_STAGING_DIR"] == str(Path.home() / "state/artifacts/.staging")
+        assert sorted(key for key in env if key.startswith("PERI_SWARM_ARTIFACT_")) == [
+            "PERI_SWARM_ARTIFACT_BACKEND", "PERI_SWARM_ARTIFACT_ROOT",
+            "PERI_SWARM_ARTIFACT_STAGING_DIR"]
         if args[0] == "check-config":
             record("probe" if "--probe" in args else "config")
             sys.exit(2 if env.get("FAILED") in args else 0)
@@ -354,6 +360,8 @@ except (mini.MiniError, OSError) as exc:
         password = self.password.read_text().strip()
         self.assertRegex(password, r"^[a-f0-9]{64}$")
         self.assertEqual(self.password.stat().st_mode & 0o777, 0o600)
+        for path in (self.root / "artifacts", self.root / "artifacts/.staging"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
         self.assertNotIn(password, (self.root / "supervisor.json").read_text())
         self.assertNotIn(password, (self.root / "pgboxdb.log").read_text())
         self.assertEqual(self.events.read_text().splitlines(),
@@ -549,6 +557,42 @@ except (mini.MiniError, OSError) as exc:
         (self.root / "env").touch()
         (self.root / "env").chmod(0o644)
         self.assertIn("chmod 600", self.cli("up", fail=True))
+
+    def test_gateway_artifact_env_is_pinned_and_inherited_values_are_stripped(self):
+        self.env.update(PERI_SWARM_ARTIFACT_BACKEND="s3",
+                        PERI_SWARM_ARTIFACT_S3_BUCKET="secret-bucket",
+                        PERI_SWARM_ARTIFACT_S3_ACCESS_KEY_ID_ENV="secret-access",
+                        PERI_SWARM_ARTIFACT_MAX_FILE_BYTES="12345")
+        process = self.up()
+        for path in (self.root / "artifacts", self.root / "artifacts/.staging"):
+            self.assertTrue(path.is_dir())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        self.cli("down")
+        process.communicate(timeout=10)
+        self.cli("reset", "--yes")
+        self.assertFalse(self.root.exists())
+
+    def test_artifacts_directory_must_be_private(self):
+        process = self.up()
+        self.cli("down")
+        process.communicate(timeout=10)
+        artifacts = self.root / "artifacts"
+        artifacts.chmod(0o755)
+        self.assertIn("chmod 700", self.cli("up", fail=True))
+        artifacts.chmod(0o700)
+        staging = artifacts / ".staging"
+        staging.chmod(0o755)
+        self.assertIn("chmod 700", self.cli("up", fail=True))
+        staging.chmod(0o700)
+        staging.rmdir()
+        artifacts.rmdir()
+        artifacts.write_text("not a directory")
+        self.assertIn("chmod 700", self.cli("up", fail=True))
+        artifacts.unlink()
+        artifacts.mkdir(mode=0o700)
+        process = self.up()
+        self.cli("down")
+        process.communicate(timeout=10)
 
     def test_secret_conflict_and_invalid_identity(self):
         self.env.update(PERI_SWARM_API_KEY="short")

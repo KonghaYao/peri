@@ -12,6 +12,7 @@
 //! actually consumes what the child sends.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::SwarmService;
 
 mod allowed_tools;
+mod artifacts;
 mod direct_tools;
 mod session_host;
 
@@ -306,6 +308,9 @@ impl Harness {
                 sandbox: None,
                 capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
                 vaults: Default::default(),
+                artifacts: None,
+                internal_base_url: None,
+                artifact_mcp_key: None,
             },
         ));
         let app_service: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
@@ -348,6 +353,11 @@ impl Harness {
     }
 
     async fn submit_turn(&self, logical_id: &str, text: &str) -> (StatusCode, Value) {
+        static NEXT_INPUT_ID: AtomicU64 = AtomicU64::new(1);
+        let input_id = format!(
+            "0192f0c5-0000-7000-8000-{:012x}",
+            NEXT_INPUT_ID.fetch_add(1, Ordering::Relaxed)
+        );
         let request = Request::builder()
             .method(Method::POST)
             .uri(format!("/v1/agents/sessions/{logical_id}/events"))
@@ -356,7 +366,7 @@ impl Harness {
             .header("openai-beta", "agents=v1")
             .body(axum::body::Body::from(
                 json!({
-                    "inputId": "0192f0c5-0000-7000-8000-000000000001",
+                    "inputId": input_id,
                     "text": text,
                 })
                 .to_string(),

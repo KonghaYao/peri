@@ -8,11 +8,13 @@
 
 mod agent_request;
 mod agents;
+mod artifacts;
 mod auth;
 mod automation_request;
 mod automations;
 mod error;
 mod handlers;
+mod internal_artifacts;
 pub mod openai;
 pub mod request;
 mod session_vaults;
@@ -31,6 +33,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 
+use crate::artifacts::ArtifactService;
 use crate::config::SwarmConfig;
 use crate::domain::SwarmError;
 use crate::service::SwarmService;
@@ -46,6 +49,7 @@ pub const OPENAI_BETA_HEADER: &str = "openai-beta";
 
 /// Request bodies are capped at the sandbox service's 8 MiB (`design §2.1`).
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub use internal_artifacts::MAX_MCP_BODY_BYTES;
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_INSTRUCTIONS_BYTES: usize = 64 * 1024;
 pub const MAX_MODEL_BYTES: usize = 256;
@@ -60,6 +64,9 @@ pub struct AppState {
     /// `None` keeps both routes at a stated `404 passthrough_disabled`.
     openai_passthrough: Option<Arc<openai::OpenAiPassthrough>>,
     vaults: Option<Arc<VaultService>>,
+    /// Session artifact service. `None` keeps the four artifact routes at
+    /// `503 storage_unavailable`.
+    artifacts: Option<Arc<ArtifactService>>,
     /// Saved Agents / environment templates / automations registry.
     ///
     /// `None` keeps every registry route at `503 registry_unavailable`: the
@@ -114,6 +121,7 @@ impl AppState {
             telemetry: None,
             openai_passthrough: None,
             vaults: None,
+            artifacts: None,
             registry: None,
         }
     }
@@ -132,6 +140,14 @@ impl AppState {
     #[must_use]
     pub fn with_openai_passthrough(mut self, passthrough: openai::OpenAiPassthrough) -> Self {
         self.openai_passthrough = Some(Arc::new(passthrough));
+        self
+    }
+
+    /// Attach the session artifact service. Without one every artifact route
+    /// answers `503 storage_unavailable`; the rest of the router is unchanged.
+    #[must_use]
+    pub fn with_artifacts(mut self, artifacts: Arc<ArtifactService>) -> Self {
+        self.artifacts = Some(artifacts);
         self
     }
 
@@ -182,6 +198,13 @@ impl AppState {
         self.openai_passthrough.as_deref()
     }
 
+    /// Session artifact service handle shared with the later MCP surface.
+    /// `None` means the deployment did not configure an artifact backend.
+    #[must_use]
+    pub fn artifacts(&self) -> Option<&Arc<ArtifactService>> {
+        self.artifacts.as_ref()
+    }
+
     /// `None` means the process did not attach a Vault service; all Vault routes
     /// report `503 vaults_disabled`.
     #[must_use]
@@ -207,6 +230,7 @@ impl std::fmt::Debug for AppState {
             .field("bind_addr", &self.config.bind_addr)
             .field("openai_passthrough", &self.openai_passthrough.is_some())
             .field("vaults", &self.vaults.is_some())
+            .field("artifacts", &self.artifacts.is_some())
             .field("registry", &self.registry.is_some())
             .finish_non_exhaustive()
     }
@@ -357,15 +381,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/agents/sessions/{logical_id}/artifacts",
-            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
+            get(artifacts::list_artifacts),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/artifacts/{artifact_id}",
-            get(handlers::unsupported_resource).delete(handlers::unsupported_resource),
+            get(artifacts::get_artifact).delete(artifacts::delete_artifact),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/artifacts/{artifact_id}/content",
-            get(handlers::unsupported_resource),
+            get(artifacts::get_artifact_content),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents",
@@ -403,12 +427,27 @@ pub fn build_router(state: AppState) -> Router {
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard));
+    // Internal artifact MCP surface: its own per-session token guard and 1 MiB
+    // body cap. Never mounted inside the deployment-guarded `sessions` subtree.
+    let internal_artifacts = Router::new()
+        .route(
+            internal_artifacts::ROUTE_PATH,
+            post(internal_artifacts::mcp),
+        )
+        .layer(DefaultBodyLimit::max(
+            internal_artifacts::MAX_MCP_BODY_BYTES,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            internal_artifacts::guard,
+        ));
     #[cfg(feature = "telemetry")]
     let layer_state = state.clone();
     let router = Router::new()
         .route("/healthz", get(handlers::healthz))
         .merge(sessions)
         .merge(openai_compat)
+        .merge(internal_artifacts)
         .fallback(error::unknown_route)
         .with_state(state);
     #[cfg(feature = "telemetry")]

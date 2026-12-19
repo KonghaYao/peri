@@ -48,9 +48,10 @@ pub use events::{
 pub use mcp::{resolve_tools, resolve_tools_value};
 pub use metadata::{resolve_metadata, resolve_prompt_cache_options};
 pub use pages::{
-    last_event_id, resolve_items_window, resolve_metrics_window, resolve_sessions_window,
-    resolve_subagents_window, resolve_turns_window, EnvironmentsQuery, EventsQuery, ItemsQuery,
-    MetricsQuery, SessionsQuery, SubagentsQuery, TurnsQuery,
+    last_event_id, resolve_artifacts_window, resolve_items_window, resolve_metrics_window,
+    resolve_sessions_window, resolve_subagents_window, resolve_turns_window, ArtifactsQuery,
+    EnvironmentsQuery, EventsQuery, ItemsQuery, MetricsQuery, SessionsQuery, SubagentsQuery,
+    TurnsQuery,
 };
 
 #[derive(Debug, Deserialize)]

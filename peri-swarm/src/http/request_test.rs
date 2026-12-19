@@ -1,7 +1,7 @@
 //! Metrics, environment files and immutable session attributes.
 use serde_json::{json, Value};
 
-use crate::domain::{ErrorCode, ErrorKind, ItemOrder};
+use crate::domain::{ArtifactsWindow, ErrorCode, ErrorKind, ItemOrder};
 
 fn field(error: &crate::domain::SwarmError) -> String {
     error.details()["field"]
@@ -326,4 +326,59 @@ fn unknown_agent_fields_still_fail_serde_with_unknown_field() {
     }))
     .expect_err("deny_unknown_fields");
     assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+// ── session artifact list window ────────────────────────────────────────────
+
+fn artifacts_query(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+#[test]
+fn artifact_list_window_defaults_to_twenty_desc_and_bounds_every_field() {
+    let window = super::resolve_artifacts_window(&artifacts_query(&[])).expect("default");
+    assert_eq!(window.limit, ArtifactsWindow::DEFAULT_LIMIT);
+    assert_eq!(window.limit, 20);
+    assert_eq!(window.order, ItemOrder::Desc);
+    assert_eq!(window.after, None);
+    assert_eq!(window.environment_id, None);
+
+    let explicit = super::resolve_artifacts_window(&artifacts_query(&[
+        ("limit", "100"),
+        ("order", "asc"),
+        ("after", "art_1"),
+        ("environment_id", "env-1"),
+    ]))
+    .expect("explicit window");
+    assert_eq!(explicit.limit, ArtifactsWindow::MAX_LIMIT);
+    assert_eq!(explicit.order, ItemOrder::Asc);
+    assert_eq!(explicit.after.as_deref(), Some("art_1"));
+    assert_eq!(explicit.environment_id.as_deref(), Some("env-1"));
+
+    let empty_environment =
+        super::resolve_artifacts_window(&artifacts_query(&[("environment_id", "")]))
+            .expect("an empty environment id is a valid filter");
+    assert_eq!(empty_environment.environment_id.as_deref(), Some(""));
+
+    for (pairs, expected_field) in [
+        (vec![("limit", "0")], Some("limit")),
+        (vec![("limit", "101")], Some("limit")),
+        (vec![("limit", "abc")], Some("limit")),
+        (vec![("order", "sideways")], None),
+        (vec![("metadata[k]", "v")], Some("metadata[k]")),
+        (vec![("after", "bad\nid")], Some("after")),
+        (vec![("environment_id", "bad\nid")], Some("environment_id")),
+    ] {
+        let error = super::resolve_artifacts_window(&artifacts_query(&pairs))
+            .expect_err("invalid artifact window");
+        assert_eq!(error.kind(), ErrorKind::BadRequest, "{pairs:?}");
+        assert_eq!(error.code(), ErrorCode::InvalidQuery, "{pairs:?}");
+        match expected_field {
+            Some(expected) => assert_eq!(field(&error), expected, "{pairs:?}"),
+            None => assert_eq!(error.details()["received"], json!("sideways")),
+        }
+    }
 }

@@ -184,6 +184,7 @@ async fn postgres_carries_peri_session_history_mq_and_separate_swarm_state() {
             instructions: Some("state store run".to_owned()),
             mcp_tools: Vec::new(),
             workspace: None,
+            artifacts_mcp: None,
             root_session_id: root_session_id.clone(),
             session_resources: None,
         },

@@ -108,6 +108,9 @@ impl Harness {
                 sandbox: sandbox.clone(),
                 capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
                 vaults: Default::default(),
+                artifacts: None,
+                internal_base_url: None,
+                artifact_mcp_key: None,
             },
         ));
         let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
@@ -434,33 +437,77 @@ async fn an_unknown_environment_id_is_diagnosable_and_never_reaches_the_service(
 }
 
 #[tokio::test]
-async fn a_caller_workspace_label_is_a_real_duplicate_conflict() {
+async fn caller_reserved_labels_are_rejected_before_reservation() {
     let root = tempfile::tempdir().expect("sandbox root");
     let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
     let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
 
-    let (status, value) = harness
-        .create_session(
-            "agent-duplicate",
-            json!({
-                "environment": { "type": "openai_hosted" },
-                "tools": [{
-                    "type": "mcp",
-                    "server_label": "workspace",
-                    "server_url": format!("{sandbox_url}/caller/mcp"),
-                }]
-            }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{value}");
-    assert_eq!(value["error"]["code"], json!("identity_conflict"));
-    assert_eq!(value["error"]["details"]["field"], json!("tools"));
-    assert_eq!(value["error"]["details"]["serverLabel"], json!("workspace"));
-    assert_eq!(
-        value["error"]["details"]["reason"],
-        json!("duplicate_server_label")
-    );
-    assert_eq!(stub.reserves.lock().len(), 0);
+    for (index, label) in [
+        "workspace",
+        "Workspace",
+        "WORKSPACE",
+        "peri",
+        "Peri",
+        "PERI",
+        "swarm_artifacts",
+        "Swarm_Artifacts",
+        "SWARM_ARTIFACTS",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let logical_id = format!("agent-reserved-hosted-{index}");
+        let (status, value) = harness
+            .create_session(
+                &logical_id,
+                json!({
+                    "environment": { "type": "openai_hosted" },
+                    "tools": [{
+                        "type": "mcp",
+                        "server_label": label,
+                        "server_url": format!("{sandbox_url}/caller/mcp"),
+                    }]
+                }),
+            )
+            .await;
+        assert!(
+            status.is_client_error(),
+            "{label} must be rejected as 4xx: {status} {value}"
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {value}");
+        assert_eq!(
+            value["error"]["code"],
+            json!("identity_conflict"),
+            "{label}: {value}"
+        );
+        assert_eq!(
+            value["error"]["details"]["field"],
+            json!("tools[0].server_label"),
+            "{label}: {value}"
+        );
+        assert_eq!(
+            value["error"]["details"]["serverLabel"],
+            json!(label),
+            "{label}: {value}"
+        );
+        assert_eq!(
+            value["error"]["details"]["reason"],
+            json!("reserved_server_label"),
+            "{label}: {value}"
+        );
+        assert!(
+            !value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("workspace"),
+            "the error must not name the internal workspace binding: {value}"
+        );
+        assert_eq!(
+            stub.reserves.lock().len(),
+            0,
+            "{label} must be rejected before the sandbox is reserved"
+        );
+    }
 }
 
 #[tokio::test]

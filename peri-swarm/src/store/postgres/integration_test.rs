@@ -189,17 +189,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 5").await;
+    fixture.execute("UPDATE swarm_meta SET version = 6").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 5 must not be accepted");
+        .expect_err("version 6 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 5,
-                expected: 4
+                found: 6,
+                expected: 5
             }
         ),
         "{error:?}"
@@ -211,7 +211,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            5,
+            6,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],

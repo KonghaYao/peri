@@ -88,9 +88,16 @@ impl McpClientPool {
             .get(name)
             .and_then(|config| serde_json::to_value(config).ok());
         let info = peer.peer_info().ok_or(ServiceError::TransportClosed)?;
+        // ACP 会话声明来源默认不做启动期静态 cache 准入：会话级 ACP 连接按
+        // 连接身份隔离（M7）。宿主以 `system_mcp = true` 注入的 ACP 声明 HTTP
+        // server（如 `swarm_artifacts`）不是会话级 ACP 连接，启动期必须完成
+        // live 发现与提交；其持久 cache 仍由 `config_allows_persistent_cache`
+        // （静态 header / query 凭据拒绝）与 `acp_cache_scope` 门控。
+        let acp_source = matches!(config.source, Some(crate::mcp::config::ConfigSource::Acp));
+        let host_system = config.system_mcp == Some(true);
         if admitted.as_ref() != Some(&configuration)
             || config.disabled == Some(true)
-            || matches!(config.source, Some(crate::mcp::config::ConfigSource::Acp))
+            || (acp_source && !host_system)
             || !matches!(self.acp_cache_scope(name), super::AcpCacheScope::NotAcp)
         {
             return Err(ServiceError::TransportClosed);

@@ -118,6 +118,9 @@ impl Harness {
                 sandbox: sandbox.clone(),
                 capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
                 vaults: Default::default(),
+                artifacts: None,
+                internal_base_url: None,
+                artifact_mcp_key: None,
             },
         ));
         let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(

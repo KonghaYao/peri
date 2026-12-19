@@ -32,6 +32,7 @@ fn config(
         instructions: None,
         mcp_tools: Vec::new(),
         workspace: None,
+        artifacts_mcp: None,
         root_session_id: "0192f0c4-0000-7000-8000-000000000002".to_owned(),
         session_resources,
     }
@@ -151,8 +152,8 @@ use crate::domain::{McpHeader, McpToolKind, McpToolSpec};
 use crate::sandbox::SandboxMcpBinding;
 
 use super::{
-    session_new_params, session_resume_params, SessionEntry, META_ALLOWED_TOOLS,
-    META_DEFER_LOADING, META_EXTRA, META_REQUIRE_APPROVAL,
+    session_new_params, session_resume_params, ArtifactsMcpBinding, SessionEntry,
+    META_ALLOWED_TOOLS, META_DEFER_LOADING, META_EXTRA, META_REQUIRE_APPROVAL,
 };
 
 fn declared_tools() -> Vec<McpToolSpec> {
@@ -186,6 +187,7 @@ fn declared_tools_become_http_servers_with_every_openai_field_in_meta() {
     let params = session_new_params(
         "/tmp/ws",
         json!({"peri.rootSessionId": "0192f0c4-0000-7000-8000-000000000002"}),
+        None,
         None,
         &declared_tools(),
     );
@@ -235,6 +237,7 @@ fn defer_loading_is_carried_explicitly_and_extra_stays_faithful() {
         "/tmp/ws",
         json!({"peri.rootSessionId": "0192f0c4-0000-7000-8000-000000000002"}),
         None,
+        None,
         &[
             tool_with_extra(json!({"defer_loading": false})),
             McpToolSpec::new("plain", "http://127.0.0.1:1/mcp"),
@@ -266,6 +269,7 @@ fn non_boolean_defer_loading_in_extra_is_not_forwarded_as_the_authority() {
         "/tmp/ws",
         json!({"peri.rootSessionId": "0192f0c4-0000-7000-8000-000000000002"}),
         None,
+        None,
         &[spec],
     );
     let entry = &params["mcpServers"][0];
@@ -286,6 +290,7 @@ fn no_declaration_keeps_session_new_without_the_mcp_servers_key() {
         "/tmp/ws",
         json!({"peri.rootSessionId": "0192f0c4-0000-7000-8000-000000000002"}),
         None,
+        None,
         &[],
     );
     assert_eq!(
@@ -303,7 +308,7 @@ fn no_declaration_keeps_session_new_without_the_mcp_servers_key() {
 fn params_for_one_tool(allowed_tools: Value) -> Value {
     let mut spec = McpToolSpec::new("alpha", "https://mcp.example.test/mcp");
     spec.allowed_tools = Some(allowed_tools);
-    session_new_params("/tmp/ws", json!({}), None, &[spec])
+    session_new_params("/tmp/ws", json!({}), None, None, &[spec])
 }
 
 #[test]
@@ -338,7 +343,7 @@ fn uninterpretable_stored_allowed_tools_fall_back_to_an_empty_list() {
         };
         // The row itself is never rewritten: only the forwarded value degrades.
         assert_eq!(tool.allowed_tools.as_ref(), Some(&declared));
-        let params = session_new_params("/tmp/ws", json!({}), None, &[tool]);
+        let params = session_new_params("/tmp/ws", json!({}), None, None, &[tool]);
         assert_eq!(
             params["mcpServers"][0]["_meta"][META_ALLOWED_TOOLS],
             json!([]),
@@ -362,6 +367,7 @@ fn workspace_binding_becomes_the_first_single_http_server() {
         "/tmp/ws",
         json!({"peri.rootSessionId": "0192f0c4-0000-7000-8000-000000000002"}),
         Some(&binding),
+        None,
         &declared_tools(),
     );
     let servers = params["mcpServers"].as_array().expect("mcpServers");
@@ -396,7 +402,7 @@ fn the_workspace_entry_addresses_the_configured_bridge_url_with_the_outer_bearer
         mcp_url: "http://peri-sandbox:8081/sandboxes/env_01/mcp".to_owned(),
         token: Some("outer-secret".to_owned()),
     };
-    let params = session_new_params("/srv/peri-swarm", json!({}), Some(&binding), &[]);
+    let params = session_new_params("/srv/peri-swarm", json!({}), Some(&binding), None, &[]);
 
     assert_eq!(
         params["mcpServers"],
@@ -437,7 +443,7 @@ fn a_workspace_binding_without_outer_token_omits_authorization() {
         mcp_url: "http://127.0.0.1:8081/sandboxes/env_02/mcp".to_owned(),
         token: None,
     };
-    let params = session_new_params("/tmp/ws", json!({}), Some(&binding), &[]);
+    let params = session_new_params("/tmp/ws", json!({}), Some(&binding), None, &[]);
     assert_eq!(
         params["mcpServers"],
         json!([{
@@ -451,6 +457,81 @@ fn a_workspace_binding_without_outer_token_omits_authorization() {
             },
         }])
     );
+}
+
+// ── internal `swarm_artifacts` MCP injection ────────────────────────────────
+
+fn artifacts_binding() -> (ArtifactsMcpBinding, String) {
+    let key = crate::artifacts::ArtifactMcpKey::derive_from_secret(b"runtime-test-secret");
+    let logical_id = crate::domain::LogicalId::parse("agent-runtime").expect("logical id");
+    let token = key.mint(&logical_id);
+    let rendered = token.as_str().to_owned();
+    (
+        ArtifactsMcpBinding {
+            url: "http://127.0.0.1:44001/v1/internal/artifacts/mcp".to_owned(),
+            token,
+        },
+        rendered,
+    )
+}
+
+#[test]
+fn artifacts_binding_is_injected_after_the_workspace_and_before_caller_tools() {
+    let (binding, token) = artifacts_binding();
+    let workspace = SandboxMcpBinding {
+        logical_env_id: "env_04".to_owned(),
+        sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
+        workspace_path: PathBuf::from(
+            "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+        ),
+        mcp_url: "http://127.0.0.1:8081/sandboxes/env_04/mcp".to_owned(),
+        token: None,
+    };
+    let params = session_new_params(
+        "/tmp/ws",
+        json!({}),
+        Some(&workspace),
+        Some(&binding),
+        &declared_tools(),
+    );
+    let servers = params["mcpServers"].as_array().expect("mcpServers");
+    assert_eq!(servers.len(), 4);
+    assert_eq!(servers[0]["name"], json!("workspace"));
+    assert_eq!(
+        servers[1],
+        json!({
+            "type": "http",
+            "name": "swarm_artifacts",
+            "url": "http://127.0.0.1:44001/v1/internal/artifacts/mcp",
+            "headers": [{"name": "Authorization", "value": format!("Bearer {token}")}],
+        })
+    );
+    assert_eq!(servers[2]["name"], json!("deepwiki"));
+    assert_eq!(servers[3]["name"], json!("plain"));
+}
+
+#[test]
+fn session_resume_rebuilds_the_artifacts_server_with_the_current_binding() {
+    let (binding, token) = artifacts_binding();
+    for entry in [SessionEntry::Resume, SessionEntry::Interrupted] {
+        let params = session_resume_params(
+            entry,
+            "/tmp/ws",
+            "0192f0c4-0000-7000-8000-000000000002",
+            None,
+            Some(&binding),
+            &[],
+        );
+        assert_eq!(
+            params["mcpServers"],
+            json!([{
+                "type": "http",
+                "name": "swarm_artifacts",
+                "url": "http://127.0.0.1:44001/v1/internal/artifacts/mcp",
+                "headers": [{"name": "Authorization", "value": format!("Bearer {token}")}],
+            }])
+        );
+    }
 }
 
 // ── S9a4b: `session/resume` reattach wire shape ───────────────────────────────
@@ -471,6 +552,7 @@ fn reattach_resumes_the_persisted_id_with_the_same_servers_and_no_new_meta() {
         "/tmp/ws",
         "0192f0c4-0000-7000-8000-000000000002",
         Some(&binding),
+        None,
         &declared_tools(),
     );
 
@@ -508,6 +590,7 @@ fn interrupted_turn_resumes_without_historical_replay() {
         "/tmp/ws",
         "0192f0c4-0000-7000-8000-000000000002",
         None,
+        None,
         &[],
     );
     assert_eq!(
@@ -532,11 +615,15 @@ fn child_config_debug_reports_presence_without_exposing_configuration() {
         value: "sensitive-token".to_owned(),
     });
     cfg.mcp_tools.push(tool);
+    let (binding, token) = artifacts_binding();
+    cfg.artifacts_mcp = Some(binding);
     let debug = format!("{cfg:?}");
     assert!(!debug.contains("sensitive"));
+    assert!(!debug.contains(&token));
     assert!(debug.contains("mcp_tool_count: 1"));
     assert!(debug.contains("has_settings_json: true"));
     assert!(debug.contains("has_instructions: true"));
+    assert!(debug.contains("has_artifacts_mcp: true"));
 }
 
 /// Exercise real ACP initialization against a local store. No prompt is submitted:
