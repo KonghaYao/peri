@@ -66,6 +66,7 @@ fn print_help() {
          OPTIONS:\n\
          \x20   --story <key>   start on a story\n\
          \x20   --variant <key> start on a variant\n\
+         \x20   --theme <mode>  dark (default) or light\n\
          \x20   --list          list story/variant keys\n\
          \x20   --dump          render one screen to stdout (default 100x32)\n\
          \x20   --dump-all      render every story and variant to stdout\n\
@@ -95,6 +96,18 @@ fn main() -> io::Result<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return Ok(());
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--theme") {
+        match args.get(index + 1).map(String::as_str) {
+            Some("dark") => (),
+            Some("light") => stories::init_light_theme(),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--theme expects dark or light",
+                ));
+            }
+        }
     }
     let width = size_arg(&args, "--width").unwrap_or(100);
     let height = size_arg(&args, "--height").unwrap_or(32);

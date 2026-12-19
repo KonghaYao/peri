@@ -10,7 +10,7 @@ use ratatui::widgets::{Paragraph, Widget};
 
 use peri_tui_components::image::{ImageData, fit, halfblock_lines};
 
-use super::{BG, StoryState, Variant};
+use super::{StoryState, Variant, theme};
 
 const IMAGE_WIDTH: u32 = 96;
 const IMAGE_HEIGHT: u32 = 64;
@@ -67,6 +67,10 @@ pub(crate) fn render(state: &ImageState, area: Rect, buf: &mut Buffer) {
         width,
         height,
     );
-    let lines = halfblock_lines(&state.image, (width, height), Style::new().bg(BG));
+    let lines = halfblock_lines(
+        &state.image,
+        (width, height),
+        Style::new().bg(theme().semantic.surface.default),
+    );
     Paragraph::new(lines).render(target, buf);
 }

@@ -318,3 +318,27 @@ fn spinner_tool_rotates_with_the_host_clock() {
     crate::stories::tick_at(&mut app.state, base + Duration::from_millis(200));
     assert_eq!(spinner_state(&app).frame, 6);
 }
+
+#[test]
+fn narrow_form_keeps_mouse_focus_inside_the_preview() {
+    let mut app = story_app("form", "narrow");
+    let _ = dump_screen(&mut app, 100, 30);
+    let area = app.metrics.story_area;
+    let click = |x| mouse(MouseEventKind::Down(MouseButton::Left), x, area.y + 2);
+    assert!(!handle_story_mouse(
+        &mut app.state,
+        &click(area.x + 26),
+        area
+    ));
+    assert!(handle_story_mouse(
+        &mut app.state,
+        &click(area.x + 25),
+        area
+    ));
+    let mut buf = dump_buffer(&mut app, 100, 30);
+    peri_tui_components::style::strip_buffer_colors(&mut buf);
+    assert_eq!(buf[(area.x, area.y + 2)].symbol(), "❯");
+    assert!(
+        (area.x..area.x + 26).any(|x| buf[(x, area.y + 2)].modifier.contains(Modifier::REVERSED))
+    );
+}

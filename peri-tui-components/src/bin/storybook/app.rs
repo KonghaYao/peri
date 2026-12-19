@@ -176,7 +176,7 @@ fn draw_header(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     toggle.render(buf, rect, theme());
 }
 
-/// Stories 面板的虚拟行布局：story 行 → 空行 → `Variants` 标题 → variant 行。
+/// Stories 面板的虚拟行布局：story 行 → `Variants` 标题 → variant 行。
 struct NavLayout {
     story_count: usize,
     variant_title: usize,
@@ -186,8 +186,8 @@ struct NavLayout {
 
 fn nav_layout(app: &App) -> NavLayout {
     let story_count = STORIES.len();
-    let variant_title = story_count + 1;
-    let variant_first = story_count + 2;
+    let variant_title = story_count;
+    let variant_first = variant_title + 1;
     NavLayout {
         story_count,
         variant_title,
@@ -254,11 +254,21 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
 
     if first <= nav.variant_title && nav.variant_title < last {
         let y = inner.y + (nav.variant_title - first) as u16;
-        Line::from(Span::styled(
-            " Variants",
+        // 变体在窄屏上可能将当前 story 滚出视口，标题保留来源。
+        let title = if app.story < first {
+            format!(
+                " {} · {}",
+                app.current().title,
+                app.current().variants.len()
+            )
+        } else {
+            " Variants".to_owned()
+        };
+        let heading = Span::styled(
+            truncate_to_width(&title, usize::from(inner.width)),
             normal_style().add_modifier(Modifier::BOLD),
-        ))
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
+        );
+        Line::from(heading).render(Rect::new(inner.x, y, inner.width, 1), buf);
     }
 
     let variant_start = first.max(nav.variant_first);
@@ -286,25 +296,18 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
 }
 
 fn nav_row(buf: &mut Buffer, row: Rect, selected: bool, label: &str, count: &str) {
-    let sem = theme().semantic;
-    let style = if selected {
-        let style = normal_style()
-            .bg(sem.surface.raised)
-            .add_modifier(Modifier::BOLD);
-        buf.set_style(row, style);
-        style
-    } else {
-        Style::new().fg(sem.text.secondary)
-    };
+    let entry = peri_tui_components::list::ListRowStyles::filled(theme()).row(selected);
+    if selected {
+        buf.set_style(row, entry.label);
+    }
     let width = usize::from(row.width).saturating_sub(3 + count.width());
     let label = truncate_to_width(label, width);
     let gap = width.saturating_sub(label.width());
-    let marker = if selected { " ▸ " } else { "   " };
     Line::from(vec![
-        Span::styled(marker, Style::new().fg(sem.accent)),
-        Span::styled(label, style),
+        entry.prefix(),
+        Span::styled(label, entry.label),
         Span::raw(" ".repeat(gap)),
-        Span::styled(count, muted_style()),
+        Span::styled(count, entry.detail),
     ])
     .render(row, buf);
 }

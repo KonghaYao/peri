@@ -15,13 +15,18 @@ terminal text safety (`markdown::safety`) and pure value image sampling
 
 | Primitive | Caller supplies | Component owns |
 | --- | --- | --- |
+| `form::FormStyles` | theme, display-safe values, character offsets, available columns | field focus, caret window, hints and buttons for login and setup |
+| `activity::{ActivityRow, ActivitySummary, group_heading}` | semantic tokens, status, labels, width, animation phase | background and scheduled task rows, tool summaries and group headings |
+| `list::ListRowStyles`, `tabs::TabStyles` | theme, selected flag | fixed-width markers, label and detail styles, filled rows and active tabs |
+| `textarea::TextAreaStyles::from_theme` | theme | cursor, selection and placeholder shared by the composer, forms and question editor |
+| `scrollbar::ScrollbarStyles::from_theme` | theme | thumb and arrow styles for both axes |
 | `textarea::TextArea` | text state, cursor/selection/placeholder styles, focus | rendering and wrapping |
 | `textarea::TextAreaState` | editing commands | text, undo history, cursor and selection |
 | `list::ListViewport` | measured content rows, row metrics, item count, selection | visible range and matching hit layout |
-| `completion::CompletionPopup` | pre-styled label/detail rows, selected index, inline height, title, empty text, styles | selected marker, visible window (`ListViewport::window`) and the matching `hit_layout()`; `hit()` returns the full-list index |
+| `completion::CompletionPopup::themed` | theme, label/detail rows, selected index, title and empty text | selected marker, visible window (`ListViewport::window`) and the matching `hit_layout()`; `hit()` returns the full-list index |
 | `list_nav` | key events and selection | navigation intent and bounds |
 | `pagination` | area, page state (`page`, `page_count`, `has_more`), previous/next labels, theme | one-row control layout (previous, page numbers with ellipsis gaps, next) with a label-exact rect per control and a compact fallback on narrow rows |
-| `overlay::OverlayFrame` | title line, border/title styles, area | top/bottom borders, centred title, `inner()` region and `hit()` (inside/border/outside); never clears |
+| `overlay::OverlayFrame::{themed, warning}` | theme, title line, area | top/bottom borders, centred title, `inner()` region and `hit()` (inside/border/outside); never clears |
 | `spinner::Spinner` | frame set, external frame index, icon style, pre-formatted text line | frame selection (`frame % len`) and `icon + space + text` composition |
 | `shimmer::shimmer_spans` | text, external phase in milliseconds, base/highlight colors, truecolor and reduced-motion flags | per-character cosine band styling (`2s` sweep); no clock, terminal caps or theme atoms |
 | `panel_mouse` | last drawn rectangle, row metrics, mouse event | hit testing and local area tracking |
@@ -60,15 +65,29 @@ output at four sizes, focused/unfocused states and empty/CJK/wrapped input.
 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-tui-components` exercises editing, selection, undo, navigation,
 resize and hit-layout agreement. Full terminal E2E remains in `KonghaYao/peri-e2e`.
 
-Run `./dev-tui.sh` from the repository root for the interactive storybook. Mouse
-is the primary input and mirrors the real TUI:
+### Checking theme changes
+
+Use `./dev-tui.sh --theme light --story list` or
+`./dev-tui.sh --theme dark --story activity` for an interactive preview.
+The default is dark. Set `NO_COLOR=1` to check the cursor, row markers and
+scrollbar without color. Text dumps omit color information.
+
+Pass the host's current theme to each component. Keep explicit style overrides
+for content such as syntax highlighting. Components never subscribe to atoms.
+For a text field, mask secrets before passing the displayed string to
+`FormStyles::editable_value`. The cursor is a character offset into that
+string and the width budget is in terminal cells.
+
+Run `./dev-tui.sh` from the repository root to use the mouse controls.
 
 - click `[expand]` in the top bar to give the preview the full terminal width.
   Click `[split]` to restore the sidebar. The current draft, selected variant and
-  fold state stay in place. The interactive shell uses the built-in Peri dark
-  theme and strips colours when `NO_COLOR` is set or `TERM=dumb`;
+  fold state stay in place. The shell strips colours when `NO_COLOR` is set
+  or `TERM=dumb`.
 - the draft editor sits beneath a sample conversation when there is room.
   Only the editor accepts text. Enter inserts a newline locally;
+- `form` previews focus on a provider profile, a masked value and a narrow URL.
+  Click any field to move the caret without reading or changing a profile.
 - `activity` shows a running tool group, a completed check and a failed check.
   Click the group title to fold or expand. Retry replays a two-second animation
   without running a shell command;
@@ -174,7 +193,7 @@ quit there). Without a TTY, use
 gallery in `src/bin/storybook/charts/`; each story is a
 `Story` of static `Variant` initial states and render functions, so adding a case
 means appending a variant, not changing the widget under test. Hit testing is
-covered by `src/bin/storybook/app_test.rs`, `layout_test.rs` and the individual story tests.
+covered by `src/bin/storybook/app_test.rs`, its suites in `app_test/`, and individual story tests.
 
 ## Text input composition
 

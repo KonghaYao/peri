@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use super::{App, dump_buffer, dump_screen, handle_mouse};
 use crate::stories::{
-    ACCENT, BG, DocumentContent, STORIES, StoryState, document_h_scroll_max, document_line_count,
-    document_lines, document_max_scroll, handle_story_mouse, place_caret,
+    DocumentContent, STORIES, StoryState, document_h_scroll_max, document_line_count,
+    document_lines, document_max_scroll, handle_story_mouse, place_caret, theme,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -201,7 +201,7 @@ fn list_scrollbar_thumb_reaches_the_track_end_only_at_max_scroll() {
         let buffer = dump_buffer(app, 100, 32);
         (area.y..area.bottom())
             .rev()
-            .find(|&y| buffer[(bar_x, y)].bg == ACCENT)
+            .find(|&y| buffer[(bar_x, y)].bg == theme().component.scrollbar.thumb)
             .expect("滚动条 thumb 可见")
     };
 

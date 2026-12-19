@@ -22,7 +22,7 @@ fn toggle(app: &mut App) {
 fn compact_start_reveals_the_story_without_stealing_the_next_scroll() {
     let mut app = App::start(0, 0);
     let screen = dump_screen(&mut app, 40, 10);
-    assert!(screen.contains("▸ TextArea"));
+    assert!(screen.contains("> TextArea"));
     assert!(screen.contains("[expand]"));
     let charts = STORIES.iter().position(|s| s.key == "charts").unwrap();
     let mut app = App::start(charts, 0);
@@ -34,6 +34,14 @@ fn compact_start_reveals_the_story_without_stealing_the_next_scroll() {
     app.nav_scroll = 0;
     dump_buffer(&mut app, 40, 10);
     assert_eq!(app.metrics.story_first, 0);
+    let mut app = App::start(0, 1);
+    let screen = dump_screen(&mut app, 40, 10);
+    assert!(screen.contains(&format!(
+        "{} · {}",
+        app.current().title,
+        app.current().variants.len()
+    )));
+    assert!(screen.contains("> focused"));
     let mut app = App::start(charts, 30);
     dump_buffer(&mut app, 40, 10);
     assert_eq!(
@@ -74,14 +82,16 @@ fn expanding_preserves_the_draft_and_invalidates_hidden_mouse_targets() {
 #[test]
 fn monochrome_keeps_editor_cursor_selection_marker_and_scrollbar() {
     let mut app = App::start(0, 1);
-    let mut buffer = dump_buffer(&mut app, 80, 24);
+    // 预留故事列表、变体标题、两个变体和外框，以免新增示例后首行滚出视口。
+    let height = STORIES.len() as u16 + 7;
+    let mut buffer = dump_buffer(&mut app, 80, height);
     let editor = app.metrics.story_area;
     strip_buffer_colors(&mut buffer);
     let cursor = &buffer[(editor.x, editor.y)];
     assert!(cursor.modifier.contains(Modifier::REVERSED));
     assert_eq!(
         buffer[(app.metrics.story_rows.x + 1, app.metrics.story_rows.y)].symbol(),
-        "▸"
+        ">"
     );
     let mut app = App::start(1, 0);
     let mut buffer = dump_buffer(&mut app, 80, 24);

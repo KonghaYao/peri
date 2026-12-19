@@ -552,8 +552,12 @@ fn auto_button_presses_with_selected_style_and_restores_on_up() {
         .collect();
     assert_eq!(label, "[ auto ]", "按钮文本来自 ButtonChrome");
     let normal = before[(auto.x, auto.y)].clone();
-    assert_eq!(normal.fg, ACCENT, "未按下用 accent 前景");
-    assert_eq!(normal.bg, BG);
+    assert_eq!(
+        normal.fg,
+        theme().semantic.text.primary,
+        "未按下与普通主按钮一致"
+    );
+    assert_eq!(normal.bg, theme().semantic.surface.default);
     assert!(!normal.modifier.contains(Modifier::BOLD));
 
     let (cursor, _) = streaming_cursor(&app);
@@ -578,8 +582,12 @@ fn auto_button_presses_with_selected_style_and_restores_on_up() {
     let held = dump_buffer(&mut app, 100, 32);
     let pressed = &held[(auto.x, auto.y)];
     assert_eq!(pressed.symbol(), "[");
-    assert_eq!(pressed.fg, BG, "按下用反色前景");
-    assert_eq!(pressed.bg, ACCENT, "按下用反色背景");
+    assert_eq!(
+        pressed.fg,
+        theme().semantic.surface.default,
+        "按下用反色前景"
+    );
+    assert_eq!(pressed.bg, theme().semantic.accent, "按下用反色背景");
     assert!(pressed.modifier.contains(Modifier::BOLD));
 
     // 拖出按钮即恢复未按下态。
@@ -606,7 +614,7 @@ fn auto_button_presses_with_selected_style_and_restores_on_up() {
     assert_eq!(streaming_cursor(&app).0, cursor, "拖出再拖回不 seek");
     assert_eq!(
         dump_buffer(&mut app, 100, 32)[(auto.x, auto.y)].bg,
-        ACCENT,
+        theme().semantic.accent,
         "拖回后仍是按下样式"
     );
 

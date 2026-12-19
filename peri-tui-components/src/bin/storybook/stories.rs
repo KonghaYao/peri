@@ -16,6 +16,7 @@ use std::time::Instant;
 mod activity;
 mod catalog;
 mod document;
+mod form;
 mod image;
 mod list_items;
 mod markdown;
@@ -41,27 +42,32 @@ use self::list_items::LIST_ITEMS;
 use self::markdown::MARKDOWN_VARIANTS;
 use self::streaming::StreamingDocument;
 
-use peri_tui_components::completion::{CompletionPopup, CompletionRow, CompletionStyles};
-use peri_tui_components::list::ListMetrics;
+use peri_tui_components::completion::{CompletionPopup, CompletionRow};
+use peri_tui_components::list::{ListMetrics, ListRowStyles};
 use peri_tui_components::list_nav::scroll_start_for_selected;
 use peri_tui_components::panel_mouse::is_scrollbar_column;
-use peri_tui_components::scrollbar::{VerticalBar, VerticalPress, bounded_offset};
-use peri_tui_components::textarea::{TextArea, TextAreaState, viewport_window, wrap_text};
+use peri_tui_components::scrollbar::{ScrollbarStyles, VerticalBar, VerticalPress, bounded_offset};
+use peri_tui_components::textarea::{
+    TextArea, TextAreaState, TextAreaStyles, viewport_window, wrap_text,
+};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, StatefulWidgetRef, Widget};
 use unicode_width::UnicodeWidthChar;
 
-pub(crate) const ACCENT: Color = Color::Cyan;
-pub(crate) const BG: Color = Color::Black;
-/// All previews share one read-only fixture, independent of the host's atoms.
+/// A single immutable palette per storybook run. The library itself never
+/// reads global state. All renderers take explicit styles or a theme reference.
+static THEME: std::sync::OnceLock<peri_theme::theme::ThemeDefinition> = std::sync::OnceLock::new();
+
 pub(crate) fn theme() -> &'static peri_theme::theme::ThemeDefinition {
-    static THEME: std::sync::OnceLock<peri_theme::theme::ThemeDefinition> =
-        std::sync::OnceLock::new();
     THEME.get_or_init(peri_theme::builtin::dark_theme)
+}
+
+pub(crate) fn init_light_theme() {
+    THEME.get_or_init(peri_theme::builtin::light_theme);
 }
 
 /// Rows a single wheel notch scrolls; the host uses `SCROLL_LINES` (3 rows).
@@ -74,10 +80,6 @@ pub(crate) use peri_tui_components::h_viewport::WHEEL_COLS;
 /// offset against the real preview height.
 const LIST_INITIAL_VIEWPORT: usize = 12;
 
-pub(crate) fn selected_style() -> Style {
-    Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)
-}
-
 pub(crate) fn normal_style() -> Style {
     Style::new().fg(theme().semantic.text.primary)
 }
@@ -88,14 +90,6 @@ pub(crate) fn accent_style() -> Style {
 
 pub(crate) fn muted_style() -> Style {
     Style::new().fg(theme().semantic.text.muted)
-}
-
-// A blank thumb still needs contrast after stripping the frame's colours.
-fn thumb_style(color: Color) -> Style {
-    Style::new()
-        .fg(color)
-        .bg(color)
-        .add_modifier(Modifier::REVERSED)
 }
 
 pub(crate) fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
@@ -160,6 +154,7 @@ pub(crate) enum StoryState {
     Image(image::ImageState),
     Activity(activity::ActivityState),
     Review(review::ReviewState),
+    Form(form::Preview),
 }
 
 pub(crate) struct Variant {
@@ -445,6 +440,7 @@ pub(crate) fn render_story(state: &mut StoryState, area: Rect, buf: &mut Buffer)
         StoryState::Image(image) => image::render(image, area, buf),
         StoryState::Activity(state) => activity::render(state, area, buf),
         StoryState::Review(state) => review::render(state, area, buf),
+        StoryState::Form(state) => state.render(area, buf),
     }
 }
 
@@ -466,18 +462,9 @@ fn render_textarea(
         return;
     }
     let target = textarea_target_area(area, width);
-    let widget = TextArea::new(
-        // Reverse video keeps the empty cursor cell visible after NO_COLOR.
-        normal_style()
-            .bg(theme().semantic.surface.popup)
-            .add_modifier(Modifier::REVERSED),
-        normal_style()
-            .bg(theme().semantic.surface.selection)
-            .add_modifier(Modifier::UNDERLINED),
-    )
-    .show_cursor(focused)
-    .base_style(normal_style().bg(theme().semantic.surface.raised))
-    .placeholder_style(muted_style());
+    let widget = TextArea::with_styles(TextAreaStyles::from_theme(theme()))
+        .show_cursor(focused)
+        .base_style(normal_style().bg(theme().semantic.surface.raised));
     widget.render_ref(target, buf, editor);
 
     if width.is_some() {
@@ -556,36 +543,23 @@ fn render_list(
     }
 
     let content_top = area.y + metrics.header_rows;
+    let row_styles = ListRowStyles::filled(theme());
     let window = LIST_ITEMS.iter().enumerate().skip(scroll).take(visible);
     for (row, (index, item)) in window.enumerate() {
         let y = content_top + row as u16;
         if y >= area.bottom() {
             break;
         }
-        let style = if index == selected {
-            let style = normal_style()
-                .bg(theme().semantic.surface.raised)
-                .add_modifier(Modifier::BOLD);
-            buf.set_style(Rect::new(area.x, y, content_width, 1), style);
-            style
-        } else {
-            normal_style()
-        };
-        let index_style = if index == selected {
-            style
-        } else {
-            muted_style()
-        };
+        let item_row = row_styles.row(index == selected);
+        if index == selected {
+            buf.set_style(Rect::new(area.x, y, content_width, 1), item_row.label);
+        }
         Line::from(vec![
             Span::styled(
-                format!(
-                    "{}{:>3} ",
-                    if index == selected { "▸" } else { " " },
-                    index + 1
-                ),
-                index_style,
+                format!("{}{:>3} ", item_row.marker(), index + 1),
+                item_row.detail,
             ),
-            Span::styled(*item, style),
+            Span::styled(*item, item_row.label),
         ])
         .render(Rect::new(area.x, y, content_width, 1), buf);
     }
@@ -603,7 +577,8 @@ fn render_list(
         let bar_area = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
         // Raw offset and viewport; the same bar paints and hit-tests in the host.
         if let Some(bar) = VerticalBar::new(area.height, visible, count, scroll) {
-            bar.paint(bar_area, buf, thumb_style(ACCENT), muted_style());
+            let styles = ScrollbarStyles::from_theme(theme());
+            bar.paint(bar_area, buf, styles.thumb, styles.arrow);
         }
     }
 }
@@ -617,7 +592,8 @@ fn render_scrollbar(area: Rect, buf: &mut Buffer, offset: usize, total: usize, h
     }
     let bar_area = Rect::new(area.x, area.y, 1, height);
     if let Some(bar) = VerticalBar::new(height, SCROLLBAR_VIEWPORT, total, offset) {
-        bar.paint(bar_area, buf, thumb_style(ACCENT), muted_style());
+        let styles = ScrollbarStyles::from_theme(theme());
+        bar.paint(bar_area, buf, styles.thumb, styles.arrow);
     }
     let text_x = area.x.saturating_add(3);
     if text_x < area.right() {
@@ -674,24 +650,10 @@ fn completion_popup(
             }
         })
         .collect();
-    CompletionPopup {
-        rows,
-        selected,
-        height,
-        title: Line::from(Span::styled(
-            fixture.title,
-            accent_style().add_modifier(Modifier::BOLD),
-        )),
-        empty_text: Line::from(Span::styled(fixture.empty_text, muted_style())),
-        styles: CompletionStyles {
-            border: theme().component.panel.border,
-            selected_label: Style::new()
-                .fg(theme().component.panel.row_selected)
-                .add_modifier(Modifier::BOLD),
-            selected_detail: Style::new().fg(theme().component.panel.row_selected),
-            empty: muted_style(),
-        },
-    }
+    let mut popup =
+        CompletionPopup::themed(theme(), fixture.title, fixture.empty_text, rows, selected);
+    popup.height = height;
+    popup
 }
 
 /// 绘制和命中使用同一内联高度。
@@ -902,6 +864,7 @@ pub(crate) fn handle_story_mouse(state: &mut StoryState, mouse: &MouseEvent, are
         StoryState::Spinner(spinner) => spinner::handle_mouse(spinner, mouse, area),
         StoryState::Activity(state) => activity::mouse(state, mouse, area),
         StoryState::Review(state) => review::mouse(state, mouse, area),
+        StoryState::Form(state) => state.click(mouse, area),
         // Static image frames consume clicks like chart frames.
         StoryState::Image(_) => matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)),
     }
