@@ -286,7 +286,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         width: Constraint::Fill(1),
                         height: Constraint::Fill(1),
                     ) {
-                        SessionColumn(plan: plan, bottom_rows: bottom_rows, term_h: term_h)
+                        SessionColumn(plan: plan, bottom_rows: bottom_rows, term_h: term_h, grid: grid)
                         CenterBand(grid: grid) {
                             StatusBar(
                                 hide_hints: matches!(plan.status_bar, crate::kit::layout::StatusBarMode::Row1Only),

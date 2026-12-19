@@ -10,6 +10,7 @@ mod attachment;
 mod attachment_preview;
 mod hooks;
 mod image;
+mod mouse;
 mod paste;
 mod popup;
 mod render;

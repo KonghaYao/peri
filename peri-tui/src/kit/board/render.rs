@@ -11,7 +11,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Targets {
     pub generation: u64,
     clicks: Vec<(usize, Range<usize>, Action)>,

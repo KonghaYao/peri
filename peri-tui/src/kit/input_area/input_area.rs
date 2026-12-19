@@ -12,7 +12,7 @@
 // clippy 触发 needless_update 警告。该警告来自宏展开而非用户代码，模块级抑制。
 #![allow(clippy::needless_update)]
 
-use super::{attachment, attachment_preview, hooks, paste, popup, render, submit};
+use super::{attachment, attachment_preview, hooks, mouse, paste, popup, render, submit};
 
 use attachment::AttachmentEdge;
 use hooks::CjkGhostFix;
@@ -26,8 +26,6 @@ use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
 use ratatui_kit::crossterm::event::KeyModifiers;
-use ratatui_kit::crossterm::event::MouseButton;
-use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
@@ -39,10 +37,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::i18n;
 
+use crate::kit::board::BoardPanel;
 use crate::kit::memory_pressure::{MemoryPressure, memory_pressure};
 use crate::kit::mention_popup::MentionPopup;
 use crate::kit::message_area::grid::GridSpec;
-use crate::kit::mouse_router;
 use crate::kit::slash_completion::{SlashCompletion, SlashCompletionItem};
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
@@ -81,38 +79,15 @@ pub struct InputAreaProps {
     /// §3.1/§10 水平网格（SessionColumn 传入）——composer prompt 前缀按
     /// gap 对齐 transcript content 起点；标题/footer 行按断点降级。
     pub grid: GridSpec,
+    /// Board 区域高度预算（0 = 不渲染）；位于待发送区下方、composer 上方。
+    pub board_rows: u16,
+    /// Board 本帧实际占用行数（≤ board_rows），用于总高度与命中偏移。
+    pub board_height: u16,
 }
 
-/// 点击的视觉行 → 文本视觉行：与渲染共用 [`viewport_window`]。
-///
-/// composer 只渲染以光标为中心的窗口（高度 = 可见编辑行数）；点击行必须加上同一
-/// 窗口起点。填充行（窗口外）返回 `None`。
-#[must_use]
-pub(crate) fn clicked_visual_row(
-    wrap: &peri_tui_components::textarea::WrapResult,
-    click_visual_row: usize,
-    viewport_height: usize,
-) -> Option<usize> {
-    let (start, end) = peri_tui_components::textarea::viewport_window(
-        wrap.total_visual_rows,
-        wrap.cursor_visual_row,
-        viewport_height,
-    );
-    let row = start.checked_add(click_visual_row)?;
-    (row < end).then_some(row)
-}
-
-/// composer 编辑行数上限：降级上限与底部任务区剩余空间取更小者。
-///
-/// `hard_cap == None` 表示没有额外限制；结果至少为 1 行（composer 至少显示一行）。
-#[must_use]
-pub(crate) fn effective_max_editor_rows(max_lines: Option<u16>, hard_cap: Option<u16>) -> u16 {
-    let rows = max_lines.unwrap_or(10);
-    match hard_cap {
-        Some(cap) => rows.min(cap).max(1),
-        None => rows.max(1),
-    }
-}
+#[cfg(test)]
+pub(crate) use super::mouse::clicked_visual_row;
+pub(crate) use super::mouse::effective_max_editor_rows;
 
 #[component]
 pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -486,95 +461,15 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         },
     );
     // ── 鼠标点击光标定位（Global scope，确保点击事件能到达）──
-    {
-        let state_cl = state;
-        let overlay_height_cl = overlay_height.clone();
-        // [Slice 3a] §3.1/§10 对齐：正文起点 = prompt 前缀宽度（outer1+accent1+gap），
-        // 随 grid gap 变化（gap=1 → 3，gap=2 → 4）。
-        let grid_cl = props.grid;
-        // 点击映射按当帧文本重新推导可见行数（底部区域收紧后的值）。
-        let max_lines_cl = props.max_lines;
-        let max_editor_rows_cl = props.max_editor_rows;
-        hooks.use_event_handler(
-            ratatui_kit::prelude::EventScope::Global,
-            ratatui_kit::prelude::EventPriority::High,
-            move |event| {
-                if let Event::Mouse(mouse) = event {
-                    // 弹窗或面板激活时不处理鼠标——放行给前景 handler（如模型快速切换弹窗
-                    // 锚定在状态栏上方、覆盖输入区时，点击弹窗行必须由弹窗消费）。
-                    if mouse_router::is_occluded() {
-                        return EventResult::Ignored;
-                    }
-                    if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-                        return EventResult::Ignored;
-                    }
-                    if let Some(outer) = composer_area {
-                        let ov_h = *overlay_height_cl.lock();
-                        let composer_top = outer.y.saturating_add(ov_h).saturating_add(1);
-                        let text_x = outer.x.saturating_add(2 + grid_cl.gap);
-                        // [FIX] 必须加上界：composer 下方是状态栏/通知行，行号同样 >= composer_top。
-                        // 长文本（wrap > 10 行，editor_rows clamp 到 10）时 composer_height 不再
-                        // 随文本增长，click_visual_row 可能落入 total_visual_rows 范围 → 误把
-                        // 状态栏点击当作 composer 点击消费，status_bar 模型切换弹窗收不到事件。
-                        if mouse.row >= composer_top
-                            && mouse.row < outer.y.saturating_add(outer.height)
-                            && mouse.column >= text_x
-                        {
-                            // [S2 单一事实源] 点击输入框 = 焦点回到输入态：事件
-                            // 边界同步清除消息区 entry 导航焦点（消息区仲裁与
-                            // 渲染同读 FOCUSED_ENTRY，无需 effect 收敛）——
-                            // 否则点击展开后 Enter 仍被消息区消费为折叠切换，
-                            // 输入框无法提交。
-                            // [已知限制] Down handler 闭包不可注入测试（ratatui-kit
-                            // dispatch pub(crate)）；本行迁移正确性由全库 grep 旧
-                            // atom 名零残留 + focus_router_test 的
-                            // focused=false → Enter 放行语义覆盖（S3 review M1）。
-                            *FOCUSED_ENTRY.state().write() = None;
-                            let click_visual_row = mouse.row.saturating_sub(composer_top) as usize;
-                            let click_display_col = mouse.column.saturating_sub(text_x) as usize;
-                            let s = state_cl.read();
-                            if !s.text.is_empty() {
-                                let tw = outer
-                                    .width
-                                    .saturating_sub(render::prompt_and_border_width(grid_cl))
-                                    .max(1) as usize;
-                                let wr =
-                                    peri_tui_components::textarea::wrap_text(&s.text, s.cursor, tw);
-                                let viewport_rows =
-                                    effective_max_editor_rows(max_lines_cl, max_editor_rows_cl)
-                                        as usize;
-                                if let Some(visual_row) =
-                                    clicked_visual_row(&wr, click_visual_row, viewport_rows)
-                                {
-                                    let vl = &wr.visual_lines[visual_row];
-                                    let mut col = 0usize;
-                                    let mut target_char = vl.char_range.0;
-                                    for (i, ch) in vl.text.char_indices() {
-                                        let cw =
-                                            unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                                        if col + cw > click_display_col {
-                                            break;
-                                        }
-                                        col += cw;
-                                        target_char = vl.char_range.0
-                                            + vl.text[..i + ch.len_utf8()].chars().count();
-                                    }
-                                    drop(s);
-                                    state_cl.write().desired_col = None;
-                                    state_cl.write().cursor = target_char;
-                                    // 点击在 composer 内，消费事件，阻止 message_area 误处理
-                                    return EventResult::Consumed;
-                                }
-                            }
-                            drop(s);
-                        }
-                    }
-                }
-                // 点击不在 composer 内，不消费
-                EventResult::Ignored
-            },
-        );
-    }
+    mouse::mount(
+        &mut hooks,
+        state,
+        composer_area,
+        overlay_height.clone(),
+        props.grid,
+        props.max_lines,
+        props.max_editor_rows,
+    );
     let editor = state.read().clone();
     let hidden = props.hidden;
     let text = editor.text.clone();
@@ -769,9 +664,10 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     } else {
         legacy_queue_height
     };
-    // 点击映射的 composer 顶部：弹出层 + 队列 + 预览（三者都在 composer 之上）。
+    // 点击映射的 composer 顶部：弹出层 + 队列 + Board + 预览（都在 composer 之上）。
     *overlay_height.lock() = ov_height
         .saturating_add(queue_height)
+        .saturating_add(props.board_height)
         .saturating_add(preview.height);
     let restore_epoch = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
     let restore_pending = steers.read().pending_recovery_ids(&steer_session_id);
@@ -816,11 +712,13 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let total_height = if hidden {
         0
     } else {
-        composer_height + ov_height + queue_height + preview.height
+        composer_height + ov_height + queue_height + props.board_height + preview.height
     };
 
     // 预览几何：每帧写（钩子只读；编码请求由 use_preview 的 effect 调度）。
-    let preview_y = ov_height.saturating_add(queue_height);
+    let preview_y = ov_height
+        .saturating_add(queue_height)
+        .saturating_add(props.board_height);
     attachment_preview::write_frame(preview_frame, &preview, preview_y);
 
     let composer_lines = render::build_composer_lines(lines, loading, props.grid);
@@ -990,6 +888,16 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
                         Text(text: Paragraph::new(queue_lines))
                     }
                 ).into_any()
+            } else {
+                element!(View(height: Constraint::Length(0), width: Constraint::Length(0))).into_any()
+            } }
+            // Board 位于待发送队列下方、附件预览/composer 上方——与待发送区互换
+            // 上下位置；收起/展开高度仍由 SessionColumn 的 board_rows 单点预算。
+            { if !hidden {
+                element!(BoardPanel(
+                    rows: props.board_rows,
+                    columns: props.grid.band_width,
+                )).into_any()
             } else {
                 element!(View(height: Constraint::Length(0), width: Constraint::Length(0))).into_any()
             } }

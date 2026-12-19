@@ -4,11 +4,12 @@
 #![allow(clippy::needless_update)]
 
 use crate::kit::atoms;
-use crate::kit::board::{self, BoardPanel};
+use crate::kit::board;
 use crate::kit::input_area::InputArea;
 use crate::kit::message_area::MessageArea;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::panel_overlay::PanelOverlay;
+use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
@@ -176,6 +177,11 @@ pub struct SessionColumnProps {
     /// 一次终端尺寸会让无头渲染与真实终端各算一份，测试也无法确定性地覆盖
     /// 「底部变高 + 多行 composer」的组合。
     pub term_h: u16,
+    /// Transcript 水平网格（AppShell 按同一帧终端宽度计算）。
+    ///
+    /// [Why 作为 prop] 与 `term_h` 同理：组件内再读一次宿主终端宽度时，无 TTY
+    /// 的离屏/CI 进程会拿到 `(0, 0)`，网格带宽退化为 0，Board 与输入区随之消失。
+    pub grid: GridSpec,
 }
 
 /// 输入区高度预算：终端高度扣掉状态栏、transcript 下限与底部区域预算。
@@ -201,14 +207,14 @@ pub fn SessionColumn(
 
     let coordinator = hooks.use_atom(&atoms::COORDINATOR_ACTIVE);
     let board_view = hooks.use_atom(&board::BOARD);
+    let theme = hooks.use_atom(&THEME_ATOM);
     let loading = acp.read().is_loading;
     let panel_open = active_panel.read().is_some();
 
-    // [Slice 3] Transcript 统一水平网格（§3.1）——按终端宽度计算 content 列宽
-    // （content = min(term_w - 6, 100)）与居中带；content 触顶后余量左右均分
-    // （grid.left_pad），替代旧的 width-4 内边距 hack。
-    let (term_w, _term_h) = hooks.use_terminal_size();
-    let grid = GridSpec::grid_for(term_w);
+    // [Slice 3] Transcript 统一水平网格（§3.1）——由 AppShell 按同帧终端宽度计算
+    // 后传入（content = min(term_w - 6, 100)，content 触顶后余量左右均分），
+    // 避免组件内再次查询宿主终端尺寸。
+    let grid = props.grid;
     // hook 占位——ratatui-kit 要求 hook 数量恒定不可增减
     let _last_width = hooks.use_state(|| 0u16);
 
@@ -230,6 +236,14 @@ pub fn SessionColumn(
     } else {
         0
     };
+    // Board 位于待发送区与输入区之间（待发送在上）。它仍按预算占用 shared，
+    // 未使用的预算留给 transcript；但输入区总高度必须只扣实际渲染行数。
+    let board_height = if board_rows > 0 {
+        let semantic = theme.read().semantic;
+        board::rendered_height(&board_view.read(), grid.band_width, board_rows, semantic)
+    } else {
+        0
+    };
     let input_max_height = shared.saturating_sub(board_rows);
 
     element!(
@@ -246,9 +260,6 @@ pub fn SessionColumn(
 
             // 面板位于消息流之上、输入区之上；参与主布局，不再是根级浮动覆盖。
             // SubAgent transcript 使用同一居中带；设置等独立面板仍使用各自的宽度。
-            CenterBand(grid: grid) {
-                BoardPanel(rows: board_rows, columns: grid.band_width)
-            }
             PanelOverlay()
 
             // 面板打开时隐藏输入区，避免输入框抢占用户注意力；关闭面板后自动恢复。
@@ -263,6 +274,8 @@ pub fn SessionColumn(
                     session_title_visible: props.plan.session_title_visible,
                     grid: grid,
                     max_total_height: Some(input_max_height),
+                    board_rows: board_rows,
+                    board_height: board_height,
                 )
             }
         }

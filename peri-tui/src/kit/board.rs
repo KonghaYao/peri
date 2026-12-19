@@ -1,6 +1,9 @@
 //! Project Board. Its view is confined to the bound session, independent of the
 //! transcript, the command palette and the composer.
 mod data;
+#[cfg(test)]
+#[path = "board/layout_test.rs"]
+mod layout_tests;
 mod panel;
 mod render;
 #[cfg(test)]
@@ -8,6 +11,7 @@ mod render;
 mod tests;
 
 use peri_acp_types::board::{Members, Messages, SUMMARY_TASK_LIMIT, Summary, Tasks};
+use peri_theme::semantic::SemanticTokens;
 use ratatui_kit::prelude::Atom;
 
 pub(crate) use data::{refresh, reset};
@@ -234,7 +238,9 @@ impl View {
 
 /// Collapsed height is header plus bounded exception rows, capped by the
 /// available budget. Short terminals (<14 rows) and empty/finished boards keep
-/// only the header so the transcript and composer keep their reserved rows.
+/// only the header when the budget allows it; if `available` cannot fit even
+/// the header the height is 0, yielding space to the transcript and composer
+/// reserved rows.
 pub(crate) fn height(view: &View, term: u16, available: u16) -> u16 {
     if view.expanded {
         available.min((term.saturating_mul(3) / 5).max(3)).min(26)
@@ -246,4 +252,16 @@ pub(crate) fn height(view: &View, term: u16, available: u16) -> u16 {
         };
         available.min(1 + rows)
     }
+}
+
+/// 本帧实际渲染的行数：预算 `rows` 是上限，展开态内容不足或空列表时会更少。
+/// 布局把 Board 放进输入区总高度后需要精确高度，避免为未使用预算留下空白行；
+/// 与 `BoardPanel` 使用同一份 `render::frame`，命中坐标仍由组件自身区域推导。
+pub(crate) fn rendered_height(view: &View, columns: u16, rows: u16, c: SemanticTokens) -> u16 {
+    if rows == 0 || columns == 0 {
+        return 0;
+    }
+    render::frame(view, usize::from(columns), usize::from(rows), c)
+        .lines
+        .len() as u16
 }
