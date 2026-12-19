@@ -4,6 +4,7 @@ use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 
 use peri_tui_components::button::{Button, ButtonChrome, ButtonState, ButtonTone};
+use peri_tui_components::scrollbar::{ScrollbarStyles, VerticalBar};
 use peri_tui_components::text::truncate_to_width;
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -40,6 +41,15 @@ struct LayoutMetrics {
     /// 最近一次绘制时 Stories 面板内容区高度与最大滚动行数。
     nav_height: u16,
     nav_max_scroll: usize,
+    /// 最近一次绘制时侧栏是否显示溢出滚动条。
+    nav_scrollbar: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NavFocus {
+    Stories,
+    #[default]
+    Variants,
 }
 
 struct App {
@@ -48,8 +58,10 @@ struct App {
     state: StoryState,
     metrics: LayoutMetrics,
     expanded: bool,
-    /// Stories 面板内容的滚动行数：面板放不下全部 story + variant 时由滚轮移动。
+    /// Stories 面板内容的滚动行数：面板放不下全部 story + variant 时由滚轮或键盘移动。
     nav_scroll: usize,
+    /// 方向键与翻页键作用于 story 列表还是当前 story 的 variant 列表。
+    nav_focus: NavFocus,
     /// 首帧揭示选中的组件，切换后揭示变体。之后的滚轮位置由用户决定。
     pending_reveal: Option<usize>,
 }
@@ -64,6 +76,7 @@ impl App {
             metrics: LayoutMetrics::default(),
             expanded: false,
             nav_scroll: 0,
+            nav_focus: NavFocus::Variants,
             pending_reveal: Some(story),
         }
     }
@@ -94,6 +107,7 @@ impl App {
         }
         self.story = index;
         self.variant = 0;
+        self.nav_focus = NavFocus::Stories;
         self.pending_reveal = Some(nav_layout(self).variant_first + self.variant);
         self.reset_state();
     }
@@ -103,9 +117,48 @@ impl App {
             return;
         }
         self.variant = index;
+        self.nav_focus = NavFocus::Variants;
         self.pending_reveal = Some(nav_layout(self).variant_first + self.variant);
         self.reset_state();
     }
+
+    /// 移动当前键盘焦点所在的侧栏列表；story 列表逐项切换时保持选中行可见。
+    fn move_focus_selection(&mut self, delta: isize) {
+        match self.nav_focus {
+            NavFocus::Stories => {
+                let next = shifted_index(self.story, delta, STORIES.len());
+                if next != self.story {
+                    self.select_story(next);
+                }
+                self.pending_reveal = Some(self.story);
+            }
+            NavFocus::Variants => {
+                let count = self.current().variants.len();
+                let next = shifted_index(self.variant, delta, count);
+                if next != self.variant {
+                    self.select_variant(next);
+                }
+            }
+        }
+    }
+
+    fn toggle_nav_focus(&mut self) {
+        self.nav_focus = match self.nav_focus {
+            NavFocus::Stories => NavFocus::Variants,
+            NavFocus::Variants => NavFocus::Stories,
+        };
+        self.pending_reveal = Some(match self.nav_focus {
+            NavFocus::Stories => self.story,
+            NavFocus::Variants => nav_layout(self).variant_first + self.variant,
+        });
+    }
+}
+
+fn shifted_index(index: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (index as isize + delta).clamp(0, len as isize - 1) as usize
 }
 
 fn draw(frame: &mut ratatui::Frame, app: &mut App) {
@@ -225,6 +278,7 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     app.metrics.nav_area = area;
     app.metrics.nav_height = inner.height;
     app.metrics.nav_max_scroll = max_scroll;
+    app.metrics.nav_scrollbar = false;
     app.metrics.story_rows = Rect::new(0, 0, 0, 0);
     app.metrics.variant_rows = Rect::new(0, 0, 0, 0);
     if inner.width == 0 || height == 0 {
@@ -235,6 +289,18 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     }
     app.nav_scroll = app.nav_scroll.min(max_scroll);
 
+    // 侧栏放不下全部条目时在右侧内列复用 VerticalBar：▲/▼ 常显，
+    // 滚动位置用反色 thumb 标出；文字区让出一列，不越过边框。
+    let scrollbar = if max_scroll > 0 && inner.width >= 2 {
+        VerticalBar::new(inner.height, height, nav.total, app.nav_scroll)
+    } else {
+        None
+    };
+    app.metrics.nav_scrollbar = scrollbar.is_some();
+    let content_width = inner
+        .width
+        .saturating_sub(u16::from(app.metrics.nav_scrollbar));
+
     let buf = frame.buffer_mut();
     let first = app.nav_scroll;
     let last = (first + height).min(nav.total);
@@ -242,11 +308,11 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let story_end = last.min(nav.story_count);
     if first < story_end {
         app.metrics.story_rows =
-            Rect::new(inner.x, inner.y, inner.width, (story_end - first) as u16);
+            Rect::new(inner.x, inner.y, content_width, (story_end - first) as u16);
         app.metrics.story_first = first;
         for (index, story) in STORIES.iter().enumerate().take(story_end).skip(first) {
             let selected = index == app.story;
-            let row = Rect::new(inner.x, inner.y + (index - first) as u16, inner.width, 1);
+            let row = Rect::new(inner.x, inner.y + (index - first) as u16, content_width, 1);
             let count = format!(" {:>2} ", story.variants.len());
             nav_row(buf, row, selected, story.title, &count);
         }
@@ -255,7 +321,7 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     if first <= nav.variant_title && nav.variant_title < last {
         let y = inner.y + (nav.variant_title - first) as u16;
         // 变体在窄屏上可能将当前 story 滚出视口，标题保留来源。
-        let width = usize::from(inner.width);
+        let width = usize::from(content_width);
         let title = if app.story < first {
             let count = format!(" · {}", app.current().variants.len());
             let budget = width.saturating_sub(1 + count.width());
@@ -264,7 +330,7 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
             truncate_to_width(" Variants", width)
         };
         let heading = Span::styled(title, normal_style().add_modifier(Modifier::BOLD));
-        Line::from(heading).render(Rect::new(inner.x, y, inner.width, 1), buf);
+        Line::from(heading).render(Rect::new(inner.x, y, content_width, 1), buf);
     }
 
     let variant_start = first.max(nav.variant_first);
@@ -273,7 +339,7 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
         app.metrics.variant_rows = Rect::new(
             inner.x,
             inner.y + (variant_start - first) as u16,
-            inner.width,
+            content_width,
             (last - variant_start) as u16,
         );
         app.metrics.variant_first = variant_start - nav.variant_first;
@@ -283,11 +349,17 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
             let row = Rect::new(
                 inner.x,
                 inner.y + (virtual_row - first) as u16,
-                inner.width,
+                content_width,
                 1,
             );
             nav_row(buf, row, selected, variants[index].key, "");
         }
+    }
+
+    if let Some(bar) = scrollbar {
+        let bar_area = Rect::new(inner.right() - 1, inner.y, 1, inner.height);
+        let styles = ScrollbarStyles::from_theme(theme());
+        bar.paint(bar_area, buf, styles.thumb, styles.arrow);
     }
 }
 
@@ -349,12 +421,12 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let position = format!(" {}/{} ", app.variant + 1, app.current().variants.len());
     let hint = match &app.state {
         StoryState::TextArea { focused: true, .. } => "Ctrl-Z undo · Esc quit ",
-        StoryState::TextArea { .. } => "click to edit · q quit ",
-        StoryState::Review(_) | StoryState::Activity(_) => "click title to toggle · q quit ",
+        StoryState::TextArea { .. } => "↑↓ PgDn Tab · click to edit · q quit ",
+        StoryState::Review(_) | StoryState::Activity(_) => "↑↓ PgDn · click title · q quit ",
         StoryState::Spinner(_) | StoryState::Overlay(_) => "q quit ",
-        StoryState::Streaming(_) => "drag to seek · q quit ",
-        StoryState::Chart { .. } | StoryState::Image(_) => "q quit ",
-        _ => "wheel to scroll · q quit ",
+        StoryState::Streaming(_) => "↑↓ PgDn · drag to seek · q quit ",
+        StoryState::Chart { .. } | StoryState::Image(_) => "↑↓ PgDn · q quit ",
+        _ => "↑↓ PgUp/PgDn Tab · wheel · q quit ",
     };
     let hint = if area.width < 60 && hint.ends_with("q quit ") {
         "q quit "
@@ -435,8 +507,8 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     handle_story_mouse(&mut app.state, &mouse, app.metrics.story_area);
 }
 
-/// Storybook navigation is mouse-only; keys either exit or edit the focused
-/// text area, mirroring the host TUI's input behaviour.
+/// Global quit keys and focused TextArea editing. Kept independent of the App
+/// so input ownership is testable without sidebar state.
 fn handle_key(state: &mut StoryState, key: KeyEvent) -> bool {
     if key.kind != KeyEventKind::Press {
         return false;
@@ -452,6 +524,37 @@ fn handle_key(state: &mut StoryState, key: KeyEvent) -> bool {
         return false;
     }
     key.code == KeyCode::Char('q')
+}
+
+/// Sidebar keyboard navigation: Up/Down move the selected story or variant,
+/// PageUp/PageDown move by one viewport, and Tab switches focus between the
+/// two sections. Focused TextArea editing, overlays and the expanded preview
+/// keep their own key handling.
+fn handle_app_key(app: &mut App, key: KeyEvent) -> bool {
+    if handle_key(&mut app.state, key) {
+        return true;
+    }
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    if matches!(app.state, StoryState::TextArea { focused: true, .. })
+        || matches!(app.state, StoryState::Overlay(_))
+        || app.expanded
+    {
+        return false;
+    }
+    let plain = key.modifiers == KeyModifiers::NONE;
+    let page = (app.metrics.nav_height as isize).max(1);
+    match key.code {
+        KeyCode::Up if plain => app.move_focus_selection(-1),
+        KeyCode::Down if plain => app.move_focus_selection(1),
+        KeyCode::PageUp if plain => app.move_focus_selection(-page),
+        KeyCode::PageDown if plain => app.move_focus_selection(page),
+        KeyCode::Tab if plain => app.toggle_nav_focus(),
+        KeyCode::BackTab if plain || key.modifiers == KeyModifiers::SHIFT => app.toggle_nav_focus(),
+        _ => {}
+    }
+    false
 }
 
 /// 终端尺寸变化后布局已重建：清掉按钮按下态，但保留选中 variant 与滚动位置。
@@ -558,7 +661,7 @@ pub(crate) fn run(start_story: usize, start_variant: usize) -> io::Result<()> {
         }
         match event::read()? {
             Event::Key(key) => {
-                if handle_key(&mut app.state, key) {
+                if handle_app_key(&mut app, key) {
                     break;
                 }
             }

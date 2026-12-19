@@ -52,13 +52,21 @@ fn compact_start_reveals_the_story_without_stealing_the_next_scroll() {
 
 #[test]
 fn compact_variant_heading_keeps_the_count_after_a_long_title() {
-    let matrix = STORIES
-        .iter()
-        .position(|s| s.key == "mermaid-matrix")
-        .unwrap();
-    let mut app = App::start(matrix, 1);
-    let screen = dump_screen(&mut app, 40, 10);
-    assert!(screen.contains(&format!("… · {}│", app.current().variants.len())));
+    // The unified Mermaid story has a short title. Exercise both the
+    // truncated form heading and Mermaid's full title with a two-digit count.
+    for (key, heading) in [("form", "Provider fo… · 3"), ("mermaid", "Mermaid · 33")] {
+        let story = STORIES.iter().position(|s| s.key == key).unwrap();
+        let mut app = App::start(story, 1);
+        let buffer = dump_buffer(&mut app, 40, 10);
+        let rows = app.metrics.variant_rows;
+        let y = rows.y - 1;
+        let text: String = (rows.x..rows.right())
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        assert_eq!(text.trim(), heading, "{key} variant heading");
+        assert!(app.metrics.nav_scrollbar);
+        assert_eq!(buffer[(rows.right() + 1, y)].symbol(), "│");
+    }
 }
 
 #[test]

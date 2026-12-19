@@ -611,7 +611,12 @@ fn composed_layout_keeps_three_transcript_rows_with_a_multiline_composer() {
                     width: Constraint::Fill(1),
                     height: Constraint::Fill(1),
                 ) {
-                    SessionColumn(plan: plan, bottom_rows: bottom_rows, term_h: term_h)
+                    SessionColumn(
+                        plan: plan,
+                        bottom_rows: bottom_rows,
+                        term_h: term_h,
+                        grid: crate::kit::message_area::grid::GridSpec::grid_for(80),
+                    )
                     View(height: Constraint::Length(status_rows)) {
                         Text(text: Paragraph::new(Line::from("status")))
                     }

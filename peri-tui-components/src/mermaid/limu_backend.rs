@@ -1,9 +1,9 @@
 //! limu 后端：`limu` 解析与布局，`limu-ascii` 把场景画成字符图。
 //!
 //! 与 [`super::frame`] 的 mermaid-text 路径并列的**第二后端**，只负责单张整图的
-//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有。limu-ascii 能画的
-//! 25 类是默认后端，8 类被拒绝的图型仍走 mermaid-text；按图型环境变量可回退，
-//! 分派见 [`super::engine`]。
+//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有。limu-ascii 0.2.2 可画
+//! 的 33 类图型都是默认后端（含原被拒绝的 pie/gantt/xychart/gitGraph/sankey/packet/
+//! radar/treeView）；parse/绘制失败仍按策略回退 mermaid-text，分派见 [`super::engine`]。
 //!
 //! `limu` 的 `layout::Options::max_width` 以布局单位（像素）计，终端列宽先按
 //! [`limu_ascii::Cells`] 的单元格宽度换算；`limu-ascii` 要求布局与绘制用同一组
@@ -69,10 +69,9 @@ impl Default for LimuBudget {
 
 /// `limu-ascii` 后端当前能绘制的图型。
 ///
-/// 与 `Cargo.toml` 的 feature 保持一致：编译 limu-ascii 能画的 25 类解析器。
-/// 其余图型必须继续走 mermaid-text（pie/gantt/xychart/gitGraph/sankey/packet
-/// 及 limu-ascii 拒绝的 radar/treeView），不能按覆盖值误派到 limu（否则会在
-/// parse 阶段报 `unsupported-diagram`）。
+/// 与 `Cargo.toml` 的 feature 保持一致：编译全部 33 类解析器，limu-ascii 0.2.2
+/// 全部可画。`Unknown`/`SourceOnly` 与未编译图型不在此表，不能按覆盖值误派到
+/// limu（否则会在 parse 阶段报 `unsupported-diagram`）。
 #[must_use]
 pub fn supported(mode: DiagramMode) -> bool {
     matches!(
@@ -102,6 +101,14 @@ pub fn supported(mode: DiagramMode) -> bool {
             | DiagramMode::UseCase
             | DiagramMode::Venn
             | DiagramMode::Wardley
+            | DiagramMode::Pie
+            | DiagramMode::Gantt
+            | DiagramMode::GitGraph
+            | DiagramMode::Sankey
+            | DiagramMode::XyChart
+            | DiagramMode::Packet
+            | DiagramMode::Radar
+            | DiagramMode::TreeView
     )
 }
 
@@ -159,11 +166,11 @@ pub enum LimuRenderError {
         /// 出错的列，从 1 开始，按 UTF-16 码元计；0 表示没有位置。
         column: usize,
     },
-    /// 图型能排版，但 limu-ascii 不画它：字符输出会误导。
+    /// 图型能排版，但 limu-ascii 不画它，或 limu 明确报告未支持图型。
     ///
-    /// limu-ascii 拒绝 pie/gantt/xychart/gitGraph/sankey/packet/radar/treeView；
-    /// 这里编译的 25 类之外的类型在 limu 解析阶段就以 `unsupported-diagram`
-    /// 拒绝，同样归到这里；文本没有识别出图型（`diagram` 为空）仍算 [`Self::Source`]。
+    /// limu-ascii 0.2.2 已可画全部 33 类，这里保留类型化边界：解析阶段识别到但
+    /// 未编译/未支持的图型，以及上游未来可能重新加入的字符图拒绝，继续归到这里；
+    /// 文本没有识别出图型（`diagram` 为空）仍算 [`Self::Source`]。
     Unsupported {
         /// 图型名：limu-ascii 的场景名，或 limu 识别出的 Mermaid 类型名。
         diagram: String,

@@ -3,7 +3,8 @@
 //! Run with `./dev-tui.sh` from the repository root; the script pins the
 //! patched dependency graph and `--locked`, so it never rewrites `Cargo.lock`.
 //!
-//! Mouse is the primary input; `q`, `Esc` and `Ctrl-C` quit.
+//! Mouse is the primary input; sidebar navigation also accepts Up/Down,
+//! PageUp/PageDown and Tab; `q`, `Esc` and `Ctrl-C` quit.
 
 mod app;
 mod charts;
@@ -14,11 +15,18 @@ use std::io;
 
 use crate::stories::STORIES;
 
+fn list_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
+    STORIES.iter().flat_map(|story| {
+        story
+            .variants
+            .iter()
+            .map(move |variant| (story.key, variant.key))
+    })
+}
+
 fn list_stories() {
-    for story in STORIES {
-        for variant in story.variants {
-            println!("{}\t{}", story.key, variant.key);
-        }
+    for (story, variant) in list_entries() {
+        println!("{story}\t{variant}");
     }
 }
 
@@ -81,9 +89,14 @@ fn print_help() {
          \x20   wheel over preview      scroll list / scrollbar / document\n\
          \x20   drag bottom bar         pan wide Mermaid diagrams\n\n\
          KEYS:\n\
-         \x20   q/Esc/Ctrl-C   quit (other keys edit the focused TextArea)\n\
+         \x20   Up / Down               move the selected story or variant\n\
+         \x20   PageUp / PageDown       page through the story/variant list\n\
+         \x20   Tab / Shift-Tab         switch between stories and variants\n\
+         \x20   q / Esc / Ctrl-C        quit (other keys edit a focused TextArea)\n\
          \n\
-         Navigation is mouse-only, like the host TUI."
+         An overflowing Stories panel shows a scrollbar with ▲/▼ arrows.\n\
+         While a TextArea variant is focused, editing keys keep priority;\n\
+         Esc and Ctrl-C still quit."
     );
 }
 

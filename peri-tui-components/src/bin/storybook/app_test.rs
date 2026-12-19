@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use super::{App, dump_buffer, dump_screen, handle_mouse};
 use crate::stories::{
-    DocumentContent, STORIES, StoryState, document_h_scroll_max, document_line_count,
-    document_lines, document_max_scroll, handle_story_mouse, place_caret, theme,
+    DocumentContent, STORIES, StoryState, document_h_scroll_max, document_lines,
+    document_max_scroll, handle_story_mouse, place_caret, theme,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -11,12 +11,12 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
-use crate::stories::story_policy;
-
 #[path = "app_test/controls_test.rs"]
 mod controls;
 #[path = "app_test/document_test.rs"]
 mod document;
+#[path = "app_test/navigation_test.rs"]
+mod navigation;
 #[path = "app_test/streaming_test.rs"]
 mod streaming;
 
@@ -606,13 +606,6 @@ fn streaming_progress(app: &App) -> (usize, &'static str, usize, Option<usize>) 
         document.scroll(),
         document.pressed_button(),
     )
-}
-
-fn streaming_h_scroll(app: &App) -> usize {
-    let StoryState::Streaming(document) = &app.state else {
-        panic!("expected streaming state");
-    };
-    document.h_scroll()
 }
 
 /// 点击映射必须使用渲染器同一套视口窗口：文本超出高度时，屏幕首行不是源码首行。

@@ -19,7 +19,7 @@ fn frame_text(output: &crate::mermaid::frame::RenderOutput) -> String {
     output.lines().join("\n")
 }
 
-/// 生产默认策略：limu-ascii 能画的 25 类走 limu。
+/// 生产默认策略：limu-ascii 可画的 33 类走 limu。
 fn limu_policy() -> EnginePolicy {
     EnginePolicy::defaults()
 }
@@ -28,7 +28,7 @@ fn text_policy() -> EnginePolicy {
     EnginePolicy::mermaid_text_only()
 }
 
-const LIMU_MODES: [DiagramMode; 25] = [
+const LIMU_MODES: [DiagramMode; 33] = [
     DiagramMode::Flowchart,
     DiagramMode::Sequence,
     DiagramMode::State,
@@ -54,6 +54,14 @@ const LIMU_MODES: [DiagramMode; 25] = [
     DiagramMode::UseCase,
     DiagramMode::Venn,
     DiagramMode::Wardley,
+    DiagramMode::Pie,
+    DiagramMode::Gantt,
+    DiagramMode::GitGraph,
+    DiagramMode::Sankey,
+    DiagramMode::XyChart,
+    DiagramMode::Packet,
+    DiagramMode::Radar,
+    DiagramMode::TreeView,
 ];
 
 #[test]
@@ -66,16 +74,7 @@ fn the_default_table_follows_the_limu_ascii_capability_table() {
             "{mode:?} 属于 limu-ascii 可画图型，默认必须走 limu"
         );
     }
-    for mode in [
-        DiagramMode::Unknown,
-        DiagramMode::Pie,
-        DiagramMode::Gantt,
-        DiagramMode::XyChart,
-        DiagramMode::GitGraph,
-        DiagramMode::Sankey,
-        DiagramMode::Packet,
-        DiagramMode::SourceOnly,
-    ] {
+    for mode in [DiagramMode::Unknown, DiagramMode::SourceOnly] {
         assert_eq!(
             policy.engine_for(mode),
             RenderEngine::MermaidText,
@@ -163,15 +162,25 @@ fn full_surface_output_gate_maps_to_a_short_budget_reason() {
 
 #[test]
 fn limu_only_env_rollbacks_fall_back_to_the_source_view() {
-    // 13 类 limu-only 图型与 block 同口径：按图型回退 mermaid-text 时只展示源码，
-    // 不排队、不报能力错误。key 与首行一起核对，避免变量名与实际图型脱节。
-    const CASES: [(DiagramMode, &str, &str); 13] = [
+    // 13 类 limu-only 图型与 radar/treeView、block 同口径：按图型回退 mermaid-text
+    // 时只展示源码，不排队、不报能力错误。key 与首行一起核对，避免变量名与实际图型脱节。
+    const CASES: [(DiagramMode, &str, &str); 15] = [
         (
             DiagramMode::Kanban,
             "PERI_MERMAID_ENGINE_KANBAN",
             "kanban\n",
         ),
         (DiagramMode::C4, "PERI_MERMAID_ENGINE_C4", "C4Context\n"),
+        (
+            DiagramMode::Radar,
+            "PERI_MERMAID_ENGINE_RADAR",
+            "radar-beta\n",
+        ),
+        (
+            DiagramMode::TreeView,
+            "PERI_MERMAID_ENGINE_TREEVIEW",
+            "treeView-beta\n",
+        ),
         (
             DiagramMode::AgentFlow,
             "PERI_MERMAID_ENGINE_AGENTFLOW",
@@ -286,8 +295,8 @@ fn global_and_per_type_overrides_can_roll_back_to_mermaid_text() {
     );
     assert_eq!(
         all_limu.engine_for(DiagramMode::Gantt),
-        RenderEngine::MermaidText,
-        "limu 不支持的图型不能被全局覆盖误派"
+        RenderEngine::Limu,
+        "8 类新图型已进入 limu 能力表"
     );
     assert_eq!(
         all_limu.engine_for(DiagramMode::SourceOnly),
@@ -309,8 +318,15 @@ fn global_and_per_type_overrides_can_roll_back_to_mermaid_text() {
         EnginePolicy::defaults()
             .with_override(DiagramMode::Pie, RenderEngine::Limu)
             .engine_for(DiagramMode::Pie),
+        RenderEngine::Limu,
+        "8 类新图型可显式按图型选择 limu"
+    );
+    assert_eq!(
+        EnginePolicy::defaults()
+            .with_override(DiagramMode::SourceOnly, RenderEngine::Limu)
+            .engine_for(DiagramMode::SourceOnly),
         RenderEngine::MermaidText,
-        "不支持的图型即使显式覆盖也不派给 limu"
+        "未支持的占位图型即使显式覆盖也不派给 limu"
     );
 }
 
@@ -367,6 +383,11 @@ fn env_switches_are_parsed_with_per_type_priority() {
     );
     assert_eq!(
         all_limu.engine_for(DiagramMode::Gantt),
+        RenderEngine::Limu,
+        "8 类新图型已进入 limu 能力表"
+    );
+    assert_eq!(
+        all_limu.engine_for(DiagramMode::SourceOnly),
         RenderEngine::MermaidText
     );
 }
@@ -437,24 +458,42 @@ fn dense_inline_uses_the_semantic_overview_and_full_keeps_the_graph() {
 
 #[test]
 fn limu_unsupported_falls_back_to_mermaid_text_once() {
-    // 用 pie 源码显式请求 limu：limu 在 parse 阶段报 unsupported-diagram，
-    // 分派层应透明回退 mermaid-text，而不是把错误抛给预览。
-    let output = render_with(
+    // 新契约：0.2.2 起 pie 由 limu 直接绘制，不再在 parse 阶段报 Unsupported。
+    let pie = render_with(
         RenderEngine::Limu,
         PIE,
+        DiagramMode::Pie,
+        80,
+        Surface::Inline,
+    )
+    .expect("pie renders with limu");
+    assert_eq!(pie.engine(), RenderEngine::Limu);
+    let text = frame_text(&pie);
+    assert!(!text.trim().is_empty(), "pie 输出为空");
+    for label in ["Dogs", "Cats", "Rats"] {
+        assert!(text.contains(label), "{label} 丢失:\n{text}");
+    }
+
+    // 回退机制仍在：limu detector 大小写敏感，大写 `FLOWCHART` 触发 Unsupported，
+    // 分派层必须透明回退 mermaid-text 一次并报告实际生产者。
+    let source = "FLOWCHART LR\nA-->B\n";
+    let fallback = render_with(
+        RenderEngine::Limu,
+        source,
         DiagramMode::Flowchart,
         80,
         Surface::Inline,
     )
     .expect("fallback renders");
-    let expected = render_source(PIE, 80).expect("mermaid-text renders pie");
-    assert_eq!(output.lines(), expected.lines());
+    let expected = render_source(source, 80).expect("mermaid-text renders uppercase flowchart");
+    assert_eq!(fallback.lines(), expected.lines());
+    assert_eq!(fallback.engine(), RenderEngine::MermaidText);
 }
 
 #[test]
 fn unsupported_source_errors_enable_the_text_fallback() {
     // 原有 20 类仍按 main 的宽松首词匹配（`SEQUENCEDIAGRAM`、`GRAPH`），但
-    // limu 0.2.1 detector 大小写敏感。parse 阶段报 Unsupported 时必须回退
+    // limu 0.2.2 detector 大小写敏感。parse 阶段报 Unsupported 时必须回退
     // mermaid-text，而不是变成 Syntax 直接展示给用户。
     for (source, mode) in [
         ("SEQUENCEDIAGRAM\nA->>B: hi\n", DiagramMode::Sequence),

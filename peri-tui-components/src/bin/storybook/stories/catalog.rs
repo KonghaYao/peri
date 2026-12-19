@@ -97,99 +97,6 @@ const COMPLETION_VARIANTS: &[Variant] = &[
     },
 ];
 
-const MERMAID_VARIANTS: &[Variant] = &[
-    Variant {
-        key: "flowchart",
-        note: "官方 CI/CD 流程：三个 subgraph 与判定分支。",
-        initial: mermaid::flowchart_initial,
-    },
-    Variant {
-        key: "sequence",
-        note: "官方支付流程：autonumber、activate 与 alt 分支。",
-        initial: mermaid::sequence_initial,
-    },
-    Variant {
-        key: "state",
-        note: "官方基础状态机：起点、终态与转移边。",
-        initial: mermaid::state_initial,
-    },
-    Variant {
-        key: "class",
-        note: "官方电商类图：属性、方法、组合与依赖。",
-        initial: mermaid::class_initial,
-    },
-    Variant {
-        key: "er",
-        note: "官方基础 ER 图：四实体、属性与基数关系。",
-        initial: mermaid::er_initial,
-    },
-    Variant {
-        key: "pie",
-        note: "官方饼图：标题、分片标签与占比。",
-        initial: mermaid::pie_initial,
-    },
-    Variant {
-        key: "journey",
-        note: "官方用户旅程：分组任务与满意度评分。",
-        initial: mermaid::journey_initial,
-    },
-    Variant {
-        key: "gantt",
-        note: "官方甘特图：日期轴、分组任务与持续时长。",
-        initial: mermaid::gantt_initial,
-    },
-    Variant {
-        key: "timeline",
-        note: "官方时间线：时间段与多事件。",
-        initial: mermaid::timeline_initial,
-    },
-    Variant {
-        key: "gitgraph",
-        note: "官方 Git 图：分支、合并与 tag。",
-        initial: mermaid::gitgraph_initial,
-    },
-    Variant {
-        key: "mindmap",
-        note: "官方思维导图：根节点与多层子树。",
-        initial: mermaid::mindmap_initial,
-    },
-    Variant {
-        key: "quadrant",
-        note: "官方象限图：坐标轴、四个象限与散点。",
-        initial: mermaid::quadrant_initial,
-    },
-    Variant {
-        key: "requirement",
-        note: "官方需求图：六类需求、元素与全部关系。",
-        initial: mermaid::requirement_initial,
-    },
-    Variant {
-        key: "sankey",
-        note: "官方桑基图：来源、去向与流量宽度。",
-        initial: mermaid::sankey_initial,
-    },
-    Variant {
-        key: "xychart",
-        note: "官方 XY 图：柱状与折线叠加。",
-        initial: mermaid::xychart_initial,
-    },
-    Variant {
-        key: "architecture",
-        note: "官方架构图：分组、服务与连线。",
-        initial: mermaid::architecture_initial,
-    },
-    Variant {
-        key: "packet",
-        note: "官方报文图：位区间与字段标签。",
-        initial: mermaid::packet_initial,
-    },
-    Variant {
-        key: "streaming",
-        note: "拖动进度条或自动播放；只把已确认的语句绘成字符图。",
-        initial: mermaid::streaming_initial,
-    },
-];
-
 /// Chart variants are generated from the gallery's demo table so keys and
 /// notes keep a single source of truth.
 macro_rules! chart_variants {
@@ -295,22 +202,7 @@ pub(crate) const STORIES: &[Story] = &[
     Story {
         key: "mermaid",
         title: "Mermaid",
-        variants: MERMAID_VARIANTS,
-    },
-    Story {
-        key: "mermaid-compare",
-        title: "Mermaid · limu",
-        variants: mermaid_compare::VARIANTS,
-    },
-    Story {
-        key: "mermaid-matrix",
-        title: "Mermaid · Matrix",
         variants: mermaid_matrix::LIMU_VARIANTS,
-    },
-    Story {
-        key: "mermaid-unsupported",
-        title: "Mermaid · Unsupported",
-        variants: mermaid_matrix::UNSUPPORTED_VARIANTS,
     },
     Story {
         key: "overlay",

@@ -143,10 +143,7 @@ The gallery covers `textarea`, `list`, `scrollbar`, `completion` (`@` rows,
 streaming), `openui` (stack column/row, card, text, heading, list, table, key-value, progress, divider,
 button, bar chart, sparkline, streaming), `overlay` (confirm and download),
 `spinner` (idle, active, tool and shimmer frames), `image` (half-block RGBA gradient),
-`mermaid` (flowchart, sequence,
-state, class, ER, pie, journey, gantt, timeline, gitGraph, mindmap, quadrant,
-requirement, sankey, xychart, architecture, packet and streaming), `mermaid-compare`, `mermaid-matrix`,
-`mermaid-unsupported` and `charts`
+`mermaid` (all 33 limu diagram types at fixed 80/40 columns) and `charts`
 — one static frame per
 `tui-chart` 0.6.6 example (MIT,
 Copyright (c) 2025 Sorin Albu-Irimies), themed with the storybook palette. The
@@ -161,32 +158,34 @@ plays from the current cursor to 100% in three seconds; at 100% it first rewinds
 and replays the whole document. Dragging the bar during playback cancels it immediately.
 Markdown shows complete blocks followed by a growing code block, and the OpenUI
 fence renders its finished components while the unfinished argument degrades to
-a visible `gen-ui:` error until the fence closes. Mermaid loads its `.mmd`
-fixtures at compile time. The static variants cover every diagram type the
-component closes and renders — the seventeen `mermaid-text` kinds except
-`block-beta`, whose label parsing is lossy in 0.58.0 — so unsupported types
-keep their source and never appear as a story. The streaming variant
-shows the diagram for the confirmed prefix, the unfinished source and any
-preview notice; at 100% it validates and renders the final diagram. Large
-flowcharts in the host fall back to the component's semantic overview; the
-storybook keeps that path in unit tests instead of a static variant.
+a visible `gen-ui:` error until the fence closes. The single `mermaid` story
+loads its `.mmd` fixtures at compile time and renders all 33 limu-ascii 0.2.2
+diagram types through the same inline engine entry point, at fixed 80- and
+40-column layouts; the page header notes that `mermaid-text` remains only as
+the fallback engine, and the former separate mermaid-text, comparison and
+unsupported pages are merged into this story. Large flowcharts in the host fall
+back to the component's semantic overview; the storybook keeps that path in
+unit tests instead of a static variant.
 Try the interactive failure case or inspect a deterministic code review.
 
 ```sh
 ./dev-tui.sh --story activity --variant retry
 ./dev-tui.sh --story review --variant edit --dump --width 100 --height 25
+./dev-tui.sh --story mermaid --variant gitGraph
 ```
 
 Dumps accept `--width`/`--height` (default `100x32`) so wide documents and narrow
 layouts can be inspected without a TTY.
 
-Navigation is mouse-only, matching the host TUI: there are no story or variant
-keys. The wheel over the Stories panel scrolls the story/variant list when the
-panel cannot show every entry, so the full chart gallery stays reachable at the
-default `100x32` and at the `40x10` minimum. `q`, `Esc` or `Ctrl-C` quit, and
-while a `TextArea` variant is focused
+Navigation works with the mouse and keyboard. The wheel over the Stories panel
+scrolls the story/variant list when the panel cannot show every entry; an
+overflowing panel always shows a vertical scrollbar with `▲`/`▼` ends, so the
+full chart gallery stays reachable at the default `100x32` and at the `40x10`
+minimum. `Up`/`Down` move the selected story or variant, `PageUp`/`PageDown`
+move by one viewport, and `Tab` switches focus between the stories and variants
+sections. `q`, `Esc` or `Ctrl-C` quit, and while a `TextArea` variant is focused
 keys edit its text instead of leaving the storybook (only `Esc`/`Ctrl-C` still
-quit there). Without a TTY, use
+quit there; `Up`/`Down` move the editor caret). Without a TTY, use
 `./dev-tui.sh --list` for story keys and
 `./dev-tui.sh --dump` (optionally `--story <key> --variant <key>`) or
 `./dev-tui.sh --dump-all` for deterministic `TestBackend` snapshots. The registry is in

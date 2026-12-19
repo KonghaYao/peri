@@ -20,10 +20,6 @@ mod form;
 mod image;
 mod list_items;
 mod markdown;
-mod mermaid;
-#[cfg(test)]
-pub(crate) use self::mermaid::story_policy;
-mod mermaid_compare;
 mod mermaid_matrix;
 mod openui;
 pub(crate) mod overlay;
@@ -35,9 +31,7 @@ pub(crate) use self::catalog::STORIES;
 pub(crate) use self::document::DocumentContent;
 use self::document::DocumentLayout;
 #[cfg(test)]
-pub(crate) use self::document::{
-    document_h_scroll_max, document_line_count, document_lines, document_max_scroll,
-};
+pub(crate) use self::document::{document_h_scroll_max, document_lines, document_max_scroll};
 use self::list_items::LIST_ITEMS;
 use self::markdown::MARKDOWN_VARIANTS;
 use self::streaming::StreamingDocument;
