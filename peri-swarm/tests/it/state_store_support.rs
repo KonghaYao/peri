@@ -308,8 +308,9 @@ pub(crate) async fn close(resources: Resources) {
 // ── PostgreSQL schema probes ────────────────────────────────────────────────
 
 /// Tables the Swarm state database owns (`peri-swarm/src/store/postgres/schema.rs`).
-pub(crate) const SWARM_TABLES: [&str; 13] = [
+pub(crate) const SWARM_TABLES: [&str; 14] = [
     "swarm_agents",
+    "swarm_artifacts",
     "swarm_automation_invocations",
     "swarm_automations",
     "swarm_bindings",
@@ -418,7 +419,7 @@ pub(crate) async fn assert_swarm_schema(pool: &PgPool) -> Vec<(String, String)> 
     let expected: Vec<String> = SWARM_TABLES.iter().map(|name| (*name).to_owned()).collect();
     assert_eq!(
         tables, expected,
-        "状态库只拥有十三张 Swarm 表（含 swarm_meta）"
+        "状态库只拥有十四张 Swarm 表（含 swarm_meta）"
     );
 
     let indexes: Vec<String> = relations(pool, &schema)
@@ -428,6 +429,9 @@ pub(crate) async fn assert_swarm_schema(pool: &PgPool) -> Vec<(String, String)> 
         .map(|(_, name)| name)
         .collect();
     for index in [
+        "swarm_artifacts_by_idempotency",
+        "swarm_artifacts_by_session",
+        "swarm_artifacts_by_sha256",
         "swarm_automation_invocations_occurrence",
         "swarm_automation_invocations_queue",
         "swarm_automations_by_target_agent",

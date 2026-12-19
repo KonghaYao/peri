@@ -79,8 +79,10 @@ const CHECK_CONSTRAINTS: [(&str, &[&str]); 7] = [
         &["char_length(source) >= 1", "char_length(source) <= 64"],
     ),
     ("swarm_artifacts_created_at_check", &["created_at >= 0"]),
+    // `expires_at` compares with `created_at`, so PostgreSQL promotes this
+    // column CHECK to a table constraint named `<table>_check`.
     (
-        "swarm_artifacts_expires_at_check",
+        "swarm_artifacts_check",
         &["expires_at IS NULL", "expires_at >= created_at"],
     ),
     (
@@ -133,7 +135,7 @@ pub(super) async fn refuse_existing_names(
                    'swarm_artifacts_pkey', 'swarm_artifacts_logical_id_fkey',
                    'swarm_artifacts_name_check', 'swarm_artifacts_sha256_check',
                    'swarm_artifacts_metadata_json_check', 'swarm_artifacts_source_check',
-                   'swarm_artifacts_created_at_check', 'swarm_artifacts_expires_at_check',
+                   'swarm_artifacts_created_at_check', 'swarm_artifacts_check',
                    'swarm_artifacts_idempotency_key_check'
                )
         )",
@@ -208,13 +210,16 @@ pub(super) async fn verify_columns(
             .map_err(|error| SwarmStateError::Schema(format!("v5 column collation: {error}")))?;
         let correct = match name.as_str() {
             "artifact_id" => is_text && not_null && !has_default && collation == "C",
+            // Unqualified TEXT columns report the catalog's `default` collation
+            // (attcollation = 100), while non-collatable jsonb/int8 columns
+            // report none.
             "logical_id" | "name" | "sha256" | "source" => {
-                is_text && not_null && !has_default && collation.is_empty()
+                is_text && not_null && !has_default && collation == "default"
             }
             "metadata_json" => is_jsonb && not_null && has_default && collation.is_empty(),
             "created_at" => is_bigint && not_null && !has_default && collation.is_empty(),
             "expires_at" => is_bigint && !not_null && !has_default && collation.is_empty(),
-            "idempotency_key" => is_text && !not_null && !has_default && collation.is_empty(),
+            "idempotency_key" => is_text && !not_null && !has_default && collation == "default",
             _ => false,
         };
         if !correct {
@@ -281,8 +286,8 @@ pub(super) async fn verify_constraints(
     if column != "logical_id"
         || target != "swarm_sessions"
         || delete_action != "c"
-        || !definition.contains("REFERENCES swarm_sessions(logical_id)")
-        || !definition.contains("ON DELETE CASCADE")
+        || !definition.contains(&compact("REFERENCES swarm_sessions(logical_id)"))
+        || !definition.contains(&compact("ON DELETE CASCADE"))
     {
         return Err(SwarmStateError::Schema(
             "missing or invalid v5 foreign key on swarm_artifacts".into(),

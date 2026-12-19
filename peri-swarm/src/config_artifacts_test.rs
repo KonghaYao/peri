@@ -21,6 +21,24 @@ fn fs_env(root: &str) -> HashMap<String, String> {
     env(&[(BACKEND_ENV, "fs"), (ROOT_ENV, root)])
 }
 
+/// Platform-absolute directory under the OS temp root. Tests only parse the
+/// path; they never touch the filesystem. Windows rejects `/`-rooted paths as
+/// relative, so fixtures cannot hardcode POSIX absolute paths.
+fn absolute_test_path(parts: &[&str]) -> PathBuf {
+    let mut path = std::env::temp_dir();
+    for part in parts {
+        path.push(part);
+    }
+    path
+}
+
+fn absolute_test_path_string(parts: &[&str]) -> String {
+    absolute_test_path(parts)
+        .to_str()
+        .expect("temp paths must be valid UTF-8")
+        .to_owned()
+}
+
 #[test]
 fn unset_backend_without_settings_disables_artifacts() {
     let parsed = parse(&HashMap::new()).expect("empty environment");
@@ -89,18 +107,16 @@ fn mini_data_environment_never_configures_artifacts() {
 
 #[test]
 fn fs_backend_requires_a_dedicated_absolute_root_and_defaults_staging() {
-    let parsed = parse(&fs_env("/var/lib/peri/artifacts"))
+    let root = absolute_test_path_string(&["peri", "artifacts", "root"]);
+    let parsed = parse(&fs_env(&root))
         .expect("valid fs config")
         .expect("configured");
     match &parsed.backend {
-        ArtifactsBackend::Fs(fs) => assert_eq!(fs.root, PathBuf::from("/var/lib/peri/artifacts")),
+        ArtifactsBackend::Fs(fs) => assert_eq!(fs.root, PathBuf::from(&root)),
         other => panic!("expected fs backend: {other:?}"),
     }
     assert_eq!(parsed.backend.name(), "fs");
-    assert_eq!(
-        parsed.staging_dir,
-        PathBuf::from("/var/lib/peri/artifacts/.staging")
-    );
+    assert_eq!(parsed.staging_dir, PathBuf::from(&root).join(".staging"));
     assert_eq!(parsed.max_file_bytes, DEFAULT_MAX_FILE_BYTES);
     assert_eq!(parsed.read_concurrency, DEFAULT_READ_CONCURRENCY);
     assert_eq!(
@@ -108,17 +124,18 @@ fn fs_backend_requires_a_dedicated_absolute_root_and_defaults_staging() {
         Duration::from_millis(DEFAULT_IO_TIMEOUT_MS)
     );
 
+    let staging = absolute_test_path_string(&["peri", "artifacts", "staging"]);
     let custom = parse(&env(&[
         (BACKEND_ENV, "fs"),
-        (ROOT_ENV, "/var/lib/peri/artifacts"),
-        (STAGING_DIR_ENV, "/var/tmp/peri-staging"),
+        (ROOT_ENV, root.as_str()),
+        (STAGING_DIR_ENV, staging.as_str()),
         (MAX_FILE_BYTES_ENV, "65536"),
         (READ_CONCURRENCY_ENV, "3"),
         (IO_TIMEOUT_MS_ENV, "2500"),
     ]))
     .expect("explicit bounds")
     .expect("configured");
-    assert_eq!(custom.staging_dir, PathBuf::from("/var/tmp/peri-staging"));
+    assert_eq!(custom.staging_dir, PathBuf::from(&staging));
     assert_eq!(custom.max_file_bytes, 65_536);
     assert_eq!(custom.read_concurrency, 3);
     assert_eq!(custom.io_timeout, Duration::from_millis(2_500));
@@ -132,13 +149,19 @@ fn fs_backend_rejects_missing_relative_root_and_parent_traversal() {
         ConfigError::MissingEnv(ROOT_ENV)
     ));
 
+    let root = absolute_test_path_string(&["peri", "artifacts", "root"]);
+    let escape_root = absolute_test_path_string(&["peri", "artifacts", "..", "escape"]);
+    let nul_root = format!("{root}\0b");
+    let padded_root = format!(" {root} ");
+    // `/` is the filesystem root on Unix; on Windows it is drive-relative and
+    // is rejected before the dedicated-directory check.
     for root in [
         "",
         "relative/path",
         "/",
-        "/var/lib/../escape",
-        "/tmp/a\0b",
-        " /tmp/space ",
+        escape_root.as_str(),
+        nul_root.as_str(),
+        padded_root.as_str(),
     ] {
         let error = parse(&fs_env(root)).expect_err(root);
         assert!(
@@ -153,14 +176,16 @@ fn fs_backend_rejects_missing_relative_root_and_parent_traversal() {
         );
     }
 
+    let escape_staging = absolute_test_path_string(&["peri", "artifacts", "..", "staging"]);
+    let nul_staging = format!("{root}\0b");
     for staging in [
         "",
         "relative/staging",
         "/",
-        "/var/lib/../staging",
-        "/tmp/a\0b",
+        escape_staging.as_str(),
+        nul_staging.as_str(),
     ] {
-        let mut values = fs_env("/var/lib/peri/artifacts");
+        let mut values = fs_env(&root);
         values.insert(STAGING_DIR_ENV.to_owned(), staging.to_owned());
         let error = parse(&values).expect_err(staging);
         assert!(
@@ -178,7 +203,8 @@ fn fs_backend_rejects_missing_relative_root_and_parent_traversal() {
 
 #[test]
 fn fs_backend_accepts_the_exact_bounds_and_rejects_out_of_range_values() {
-    let mut boundary = fs_env("/var/lib/peri/artifacts");
+    let root = absolute_test_path_string(&["peri", "artifacts", "root"]);
+    let mut boundary = fs_env(&root);
     boundary.insert(
         MAX_FILE_BYTES_ENV.to_owned(),
         MAX_MAX_FILE_BYTES.to_string(),
@@ -193,7 +219,7 @@ fn fs_backend_accepts_the_exact_bounds_and_rejects_out_of_range_values() {
     assert_eq!(parsed.read_concurrency, MAX_READ_CONCURRENCY);
     assert_eq!(parsed.io_timeout, Duration::from_millis(MAX_IO_TIMEOUT_MS));
 
-    let mut minimum = fs_env("/var/lib/peri/artifacts");
+    let mut minimum = fs_env(&root);
     minimum.insert(MAX_FILE_BYTES_ENV.to_owned(), "1".to_owned());
     minimum.insert(READ_CONCURRENCY_ENV.to_owned(), "1".to_owned());
     minimum.insert(IO_TIMEOUT_MS_ENV.to_owned(), "1".to_owned());
@@ -222,7 +248,7 @@ fn fs_backend_accepts_the_exact_bounds_and_rejects_out_of_range_values() {
         ),
         (IO_TIMEOUT_MS_ENV, "slow"),
     ] {
-        let mut values = fs_env("/var/lib/peri/artifacts");
+        let mut values = fs_env(&root);
         values.insert(variable.to_owned(), value.to_owned());
         let error = parse(&values).expect_err(value);
         assert!(
@@ -240,9 +266,10 @@ fn fs_backend_accepts_the_exact_bounds_and_rejects_out_of_range_values() {
 
 #[test]
 fn fs_backend_ignores_s3_only_settings() {
+    let root = absolute_test_path_string(&["peri", "artifacts", "root"]);
     let values = env(&[
         (BACKEND_ENV, "fs"),
-        (ROOT_ENV, "/var/lib/peri/artifacts"),
+        (ROOT_ENV, root.as_str()),
         (S3_BUCKET_ENV, "bucket"),
         (S3_REGION_ENV, "us-east-1"),
         (S3_ACCESS_KEY_ENV, "not a variable name"),
@@ -268,9 +295,10 @@ fn unknown_backend_is_rejected() {
 #[cfg(not(feature = "artifacts-s3"))]
 #[test]
 fn s3_requires_the_feature_in_this_build() {
+    let staging = absolute_test_path_string(&["peri", "artifacts", "s3-staging"]);
     let values = env(&[
         (BACKEND_ENV, "s3"),
-        (STAGING_DIR_ENV, "/var/tmp/staging"),
+        (STAGING_DIR_ENV, staging.as_str()),
         (S3_BUCKET_ENV, "bucket"),
         (S3_REGION_ENV, "us-east-1"),
         ("AWS_ACCESS_KEY_ID", "access"),
@@ -287,10 +315,16 @@ fn s3_requires_the_feature_in_this_build() {
 }
 
 #[cfg(feature = "artifacts-s3")]
+fn s3_staging_path() -> String {
+    absolute_test_path_string(&["peri", "artifacts", "s3-staging"])
+}
+
+#[cfg(feature = "artifacts-s3")]
 fn s3_env() -> HashMap<String, String> {
+    let staging = s3_staging_path();
     env(&[
         (BACKEND_ENV, "s3"),
-        (STAGING_DIR_ENV, "/var/tmp/peri-staging"),
+        (STAGING_DIR_ENV, staging.as_str()),
         (S3_BUCKET_ENV, "artifacts-bucket"),
         (S3_REGION_ENV, "eu-west-1"),
         (S3_ENDPOINT_ENV, "https://s3.example.test"),
@@ -321,7 +355,7 @@ fn s3_backend_parses_defaults_and_redacts_credentials() {
     assert_eq!(s3.access_key_id.as_str(), "ACCESS-VALUE");
     assert_eq!(s3.secret_access_key.as_str(), "SECRET-VALUE");
     assert!(s3.session_token.is_none());
-    assert_eq!(parsed.staging_dir, PathBuf::from("/var/tmp/peri-staging"));
+    assert_eq!(parsed.staging_dir, PathBuf::from(s3_staging_path()));
 
     let rendered = format!("{parsed:?}");
     for secret in ["ACCESS-VALUE", "SECRET-VALUE", "TOKEN-VALUE"] {
@@ -333,9 +367,10 @@ fn s3_backend_parses_defaults_and_redacts_credentials() {
     assert!(rendered.contains("artifacts-bucket"));
     assert!(rendered.contains("credentials_configured"));
 
+    let staging = s3_staging_path();
     let defaults = env(&[
         (BACKEND_ENV, "s3"),
-        (STAGING_DIR_ENV, "/var/tmp/peri-staging"),
+        (STAGING_DIR_ENV, staging.as_str()),
         (S3_BUCKET_ENV, "bucket"),
         (S3_REGION_ENV, "us-east-1"),
         ("AWS_ACCESS_KEY_ID", "access"),
@@ -355,9 +390,10 @@ fn s3_backend_parses_defaults_and_redacts_credentials() {
 #[cfg(feature = "artifacts-s3")]
 #[test]
 fn s3_backend_reads_only_the_selected_credential_variables() {
+    let staging = s3_staging_path();
     let mut values = env(&[
         (BACKEND_ENV, "s3"),
-        (STAGING_DIR_ENV, "/var/tmp/peri-staging"),
+        (STAGING_DIR_ENV, staging.as_str()),
         (S3_BUCKET_ENV, "bucket"),
         (S3_REGION_ENV, "us-east-1"),
         (S3_ACCESS_KEY_ENV, "APP_ACCESS_KEY_ID"),

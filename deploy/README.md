@@ -524,9 +524,9 @@ docker compose exec --index=1 peri-swarm sh -c \
 
 容器内命令里的 `127.0.0.1:8080` 是容器自己的监听，不能改。
 
-`\dt` 应看到 13 张 `swarm_*` 表（含 `swarm_meta`）。`\di` 会同时列出 9 个显式
+`\dt` 应看到 14 张 `swarm_*` 表（含 `swarm_meta`）。`\di` 会同时列出 12 个显式
 `CREATE INDEX` 的 `swarm_*` 索引和各表主键/`UNIQUE` 约束自动生成的索引（如
-`swarm_sessions_pkey`、`swarm_sessions_root_session_id_key`）；9 个只数显式索引，
+`swarm_sessions_pkey`、`swarm_sessions_root_session_id_key`）；12 个只数显式索引，
 不把约束自动索引算进去。节点列表应看到 **2 个** `connected: true` 的 node。两个副本
 应读到同一个 machine-id：
 

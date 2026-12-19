@@ -246,6 +246,24 @@ fn legacy_ddl_is_idempotent_but_new_ddl_does_not_adopt_objects() {
 }
 
 #[test]
+fn only_the_v5_artifact_key_uses_explicit_c_collation() {
+    let collated: Vec<&str> = swarm_v5_schema::DDL
+        .lines()
+        .filter(|line| line.contains("COLLATE"))
+        .collect();
+    assert_eq!(
+        collated.len(),
+        1,
+        "ordinary TEXT columns must keep the server default collation: {collated:?}"
+    );
+    assert!(
+        collated[0].contains("artifact_id") && collated[0].contains("COLLATE \"C\""),
+        "only the artifact_id key cursor is pinned to C: {:?}",
+        collated[0]
+    );
+}
+
+#[test]
 fn the_v4_backfill_literal_is_the_rust_default_attributes() {
     let parsed: crate::domain::SessionAgentAttributes =
         serde_json::from_str(swarm_v4_schema::BACKFILL_JSON).expect("backfill json");
@@ -685,7 +703,7 @@ mod migration {
             let error = SwarmStateStore::open(&fixture.config()).await.expect_err("权威对象或索引定义不符，拒绝启动");
             assert!(matches!(error, SwarmStateError::Schema(detail) if detail.contains(expected_error)));
             assert_eq!(fixture.relations().await, before, "校验失败不应修复或建新对象");
-            assert_eq!(fixture.meta().await[0].0, 4);
+            assert_eq!(fixture.meta().await[0].0, 5);
             fixture.execute(restore).await;
         }
         fixture.close().await;
@@ -739,7 +757,7 @@ mod migration {
                 "{error:?}"
             );
             assert_eq!(fixture.relations().await, before, "校验失败不应修复或建新对象");
-            assert_eq!(fixture.meta().await[0].0, 4);
+            assert_eq!(fixture.meta().await[0].0, 5);
             fixture.execute(restore).await;
         }
         fixture.close().await;

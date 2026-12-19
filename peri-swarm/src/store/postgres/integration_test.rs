@@ -35,6 +35,7 @@ async fn first_open_creates_the_owned_schema() {
         tables,
         vec![
             "swarm_agents",
+            "swarm_artifacts",
             "swarm_automation_invocations",
             "swarm_automations",
             "swarm_bindings",
@@ -48,7 +49,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_vault_credentials",
             "swarm_vaults",
         ],
-        "状态库只拥有十三张 Swarm 表"
+        "状态库只拥有十四张 Swarm 表"
     );
 
     let pool = fixture.pool().await;
@@ -67,6 +68,9 @@ async fn first_open_creates_the_owned_schema() {
     assert_eq!(
         indexes,
         [
+            "swarm_artifacts_by_idempotency",
+            "swarm_artifacts_by_session",
+            "swarm_artifacts_by_sha256",
             "swarm_automation_invocations_occurrence",
             "swarm_automation_invocations_queue",
             "swarm_automations_by_target_agent",
