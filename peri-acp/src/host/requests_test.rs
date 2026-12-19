@@ -687,6 +687,9 @@ mod cron_tests;
 #[path = "requests/board_endpoint_test.rs"]
 mod board_endpoint_tests;
 
+#[path = "requests/publication_cleanup_test.rs"]
+mod publication_cleanup_tests;
+
 fn seed_plugin_ecc(home: &Path) {
     let claude_dir = home.join(".claude");
     let plugin_dir = claude_dir.join("plugins").join("ecc");
