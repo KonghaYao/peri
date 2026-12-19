@@ -1,17 +1,19 @@
 //! 面板组件集合 —— ratatui-kit `#[component]` 版本。
 macro_rules! panel_shell {
     ($kind:expr, { $($children:tt)* }) => {{
+        let theme = peri_theme::atoms::THEME_ATOM.state();
+        let panel = theme.read().component.panel;
         ratatui_kit::element!(
             Border(
                 flex_direction: ratatui_kit::ratatui::layout::Direction::Vertical,
                 border_style: ratatui_kit::ratatui::style::Style::new()
-                    .fg(peri_theme::atoms::THEME_ATOM.state().read().component.panel.border),
+                    .fg(panel.border),
                 borders: ratatui_kit::ratatui::widgets::Borders::TOP
                     | ratatui_kit::ratatui::widgets::Borders::BOTTOM,
                 top_title: ratatui_kit::ratatui::text::Line::from(
                     crate::kit::panel_registry::panel_title($kind),
                 )
-                .fg(peri_theme::atoms::THEME_ATOM.state().read().component.panel.title)
+                .fg(panel.title)
                 .bold()
                 .centered(),
                 bottom_title: ratatui_kit::ratatui::text::Line::from(

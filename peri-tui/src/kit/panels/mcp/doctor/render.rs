@@ -2,6 +2,7 @@
 
 use peri_middlewares::mcp::{DiagnosticScope, DiagnosticStatus};
 use peri_theme::theme::ThemeDefinition;
+use peri_tui_components::list::ListRowStyles;
 use ratatui_kit::AnyElement;
 use ratatui_kit::components::table::{
     HighlightSpacing, RenderTableRow, Table, TableBorderMode, TableCell, TableCellAlignment,
@@ -133,8 +134,7 @@ fn scope_label(scope: Option<DiagnosticScope>) -> String {
 
 /// 表格行渲染：第一列光标 + 状态 emoji，第二列树缩进 + 名称。
 fn table_renderer(doctor: &DoctorState, theme: &ThemeDefinition) -> RenderTableRow<VisibleRow> {
-    let primary = Style::new().fg(theme.semantic.text.primary);
-    let title = Style::new().fg(theme.component.panel.title).bold();
+    let rows = ListRowStyles::panel(theme);
     let success = Style::new().fg(theme.semantic.status.success);
     let warning = Style::new().fg(theme.semantic.status.warning);
     let error = Style::new().fg(theme.semantic.status.error);
@@ -150,15 +150,13 @@ fn table_renderer(doctor: &DoctorState, theme: &ThemeDefinition) -> RenderTableR
         .map(|row| (row.id.clone(), doctor.is_expanded(row)))
         .collect();
     Arc::new(move |row: &VisibleRow, _: bool| {
-        let selected = selected_id.as_deref() == Some(row.id.as_str());
-        let cursor = if selected { ">" } else { " " };
+        let visual = rows.row(selected_id.as_deref() == Some(row.id.as_str()));
         let status_style = match row.status {
             DiagnosticStatus::Pass => success,
             DiagnosticStatus::Warn => warning,
             DiagnosticStatus::Fail => error,
             DiagnosticStatus::Unknown | DiagnosticStatus::Skip => muted,
         };
-        let name_style = if selected { title } else { primary };
         let indent = "  ".repeat(row.depth);
         let marker = if row.has_children {
             if expanded.get(&row.id).copied().unwrap_or(false) {
@@ -179,17 +177,17 @@ fn table_renderer(doctor: &DoctorState, theme: &ThemeDefinition) -> RenderTableR
             (String::new(), String::new())
         };
         vec![
-            TableCell::new(Line::from(Span::styled(
-                format!("{cursor}{}", status_cell(row.status, row.blocking)),
-                status_style,
-            )))
+            TableCell::new(Line::from(vec![
+                Span::styled(visual.marker(), visual.label),
+                Span::styled(status_cell(row.status, row.blocking), status_style),
+            ]))
             .alignment(TableCellAlignment::Center),
-            TableCell::new(Line::from(Span::styled(instance, name_style))),
+            TableCell::new(Line::from(Span::styled(instance, visual.label))),
             TableCell::new(Line::from(Span::styled(scope, muted))),
             TableCell::new(Line::from(Span::styled(transport, muted))),
             TableCell::new(Line::from(Span::styled(
                 format!("{indent}{marker} {}", row.message),
-                name_style,
+                visual.label,
             ))),
         ]
     })

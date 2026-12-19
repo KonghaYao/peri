@@ -4,6 +4,7 @@
 //! service_snapshot 从 plugin_data.all_hooks 派生）。只读面板——hooks 在
 //! 插件 hooks/<event>.json 中声明，UI 不修改。
 
+use peri_tui_components::list::ListRowStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -116,23 +117,14 @@ pub fn HooksPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         )]));
     } else {
         // matcher 缺失时占位空行，保证每项固定 3 行（视口计算依赖）。
+        let rows = ListRowStyles::panel(&theme_def.read());
         for (i, entry) in viewport.window(&hook_list) {
-            let is_selected = i == sel;
-            let cursor = if is_selected { ">" } else { " " };
-            let name_style = if is_selected {
-                Style::new()
-                    .fg(theme_def.read().component.panel.title)
-                    .bold()
-            } else {
-                Style::new().fg(theme_def.read().semantic.text.primary)
-            };
+            let row = rows.row(i == sel);
             let desc = event_description(&entry.event);
 
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} {}. {} ", cursor, i + 1, entry.event),
-                    name_style,
-                ),
+                row.prefix(),
+                Span::styled(format!("{}. {} ", i + 1, entry.event), row.label),
                 Span::styled(
                     format!("  via {}", entry.plugin_name),
                     Style::new().fg(theme_def.read().semantic.border.active),
@@ -153,16 +145,7 @@ pub fn HooksPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 lines.push(Line::from(""));
             }
 
-            let cmd_summary: String = entry
-                .command
-                .chars()
-                .take(70)
-                .chain(if entry.command.chars().count() > 70 {
-                    Some('…')
-                } else {
-                    None
-                })
-                .collect();
+            let cmd_summary = peri_tui_components::text::truncate_to_width(&entry.command, 70);
             lines.push(Line::from(vec![Span::styled(
                 format!("     {}", cmd_summary),
                 Style::new().fg(theme_def.read().semantic.text.primary),

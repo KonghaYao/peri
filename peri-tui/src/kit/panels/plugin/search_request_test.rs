@@ -8,7 +8,6 @@ use crate::acp_client::AcpTuiClient;
 use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::AcpError;
 use peri_acp::transport::types::IncomingMessage;
-use ratatui_kit::ratatui::style::{Color, Style};
 use serde_json::json;
 use serial_test::serial;
 use std::sync::Arc;
@@ -51,14 +50,7 @@ fn discover_text(state: &DiscoverState) -> String {
         0,
         0,
         5,
-        Style::default(),
-        Style::default(),
-        Style::default(),
-        Style::default(),
-        Style::default(),
-        Color::Reset,
-        Color::Reset,
-        Style::default(),
+        &render::Styles::new(&peri_theme::prelude::dark_theme()),
     );
     lines
         .iter()

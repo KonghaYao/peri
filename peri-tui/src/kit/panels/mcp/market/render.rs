@@ -1,6 +1,7 @@
 //! Market 页签渲染。
 
 use peri_theme::theme::ThemeDefinition;
+use peri_tui_components::list::ListRowStyles;
 use ratatui_kit::AnyElement;
 use ratatui_kit::components::table::{
     HighlightSpacing, RenderTableRow, Table, TableBorderMode, TableCell, TableColumn, TableWrapMode,
@@ -179,7 +180,7 @@ fn market_renderer(
     theme: &ThemeDefinition,
 ) -> RenderTableRow<(usize, MarketListItem)> {
     let primary = Style::new().fg(theme.semantic.text.primary);
-    let title = Style::new().fg(theme.component.panel.title).bold();
+    let rows = ListRowStyles::panel(theme);
     let muted = Style::new().fg(theme.semantic.text.muted);
     let dim = Style::new().fg(theme.semantic.text.dim);
     let selected_name = market
@@ -187,9 +188,7 @@ fn market_renderer(
         .get(market.selected)
         .map(|item| item.name.clone());
     Arc::new(move |(number, item): &(usize, MarketListItem), _: bool| {
-        let selected = selected_name.as_deref() == Some(item.name.as_str());
-        let number_style = if selected { title } else { muted };
-        let name_style = if selected { title } else { primary };
+        let row = rows.row(selected_name.as_deref() == Some(item.name.as_str()));
         let display = item.title.clone().unwrap_or_else(|| item.name.clone());
         let installed_mark = if item.installed_local.is_some() {
             "✅ "
@@ -203,10 +202,10 @@ fn market_renderer(
             .unwrap_or_default()
             .replace('\n', " ");
         vec![
-            TableCell::new(Line::from(Span::styled(number.to_string(), number_style))),
+            TableCell::new(Line::from(Span::styled(number.to_string(), row.detail))),
             TableCell::new(Line::from(vec![
                 Span::styled(installed_mark, primary),
-                Span::styled(display, name_style),
+                Span::styled(display, row.label),
             ])),
             TableCell::new(Line::from(Span::styled(
                 format!("v{}", item.version),
@@ -366,10 +365,9 @@ fn render_detail(
     }
 
     lines.push(Line::from(""));
+    let rows = ListRowStyles::panel(theme);
     for (i, action) in MarketDetailAction::ALL.iter().enumerate() {
-        let selected = i == detail.action;
-        let cursor = if selected { ">" } else { " " };
-        let style = if selected { title } else { primary };
+        let row = rows.row(i == detail.action);
         let disabled = matches!(action, MarketDetailAction::Install)
             && (detail.plan.is_err()
                 || detail.not_installable.is_some()
@@ -380,9 +378,9 @@ fn render_detail(
         } else {
             action.label()
         };
-        let style = if disabled { muted } else { style };
+        let style = if disabled { muted } else { row.label };
         lines.push(Line::from(vec![
-            Span::styled(format!("{cursor} "), title),
+            row.compact_prefix(),
             Span::styled(label, style),
         ]));
     }

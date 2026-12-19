@@ -17,6 +17,7 @@ use crate::i18n;
 
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::list::ListMetrics;
+use peri_tui_components::list::ListRowStyles;
 use peri_tui_components::list::ListViewport;
 use peri_tui_components::panel_mouse::AreaTracker;
 use ratatui_kit::prelude::*;
@@ -197,6 +198,7 @@ pub fn ModelPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     )]);
 
     // ── 左侧：Profile 卡片（窗口与鼠标命中共用组件里的同一视口）──
+    let rows = ListRowStyles::panel(&theme);
     let mut left_lines: Vec<Line<'static>> = Vec::new();
     for (i, key) in viewport.window(&PROFILE_KEYS) {
         let key = *key;
@@ -240,15 +242,15 @@ pub fn ModelPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         };
         let is_active = key == active_alias;
         let mark = if is_active { "●" } else { "○" };
-        let selection = if i == selected_idx { "❯" } else { " " };
+        let is_selected = i == selected_idx;
+        let row = rows.row(is_selected);
+        let selection = if is_selected { "❯" } else { " " };
         left_lines.push(Line::from(vec![Span::styled(
             format!(" {mark}{selection} {key} · {provider_label}"),
-            if i == selected_idx {
-                Style::new().fg(theme.component.panel.title).bold()
-            } else if is_active {
+            if is_active && !is_selected {
                 Style::new().fg(theme.semantic.status.success).bold()
             } else {
-                Style::new().fg(theme.semantic.text.primary)
+                row.label
             },
         )]));
         // 模型名行：含 effort 后缀（如 "gpt-5.6-luna high"）时后缀用 model accent 色
@@ -346,14 +348,7 @@ pub fn ModelPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // key 宽度 + 填充 + 值宽度 = align，值右边缘对齐到同一列
             let pad = align.saturating_sub(key_len + value_len);
             let spans = vec![
-                Span::styled(
-                    key_span,
-                    if is_focus {
-                        Style::new().fg(theme.component.panel.title).bold()
-                    } else {
-                        Style::new().fg(theme.semantic.text.muted)
-                    },
-                ),
+                Span::styled(key_span, rows.row(is_focus).detail),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(
                     if fi == FIELD_CONTEXT_WINDOW && window_edit.read().is_some() {
