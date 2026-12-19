@@ -1,6 +1,7 @@
 //! Adapter-level failure surface: documented error codes and the host failure
 //! mapping applied per request context.
 
+use peri_acp_types::session::SESSION_INPUT_CLOSING_REASON;
 use serde_json::json;
 
 use super::harness::{expect_error, Harness, CWD};
@@ -375,4 +376,59 @@ async fn unsupported_methods_and_object_cancels_use_the_documented_codes() {
         super::errors::normalize(AcpError::new(-32603, "x")).code,
         -32603
     );
+}
+
+#[tokio::test]
+async fn negotiated_queue_errors_keep_the_closing_marker_and_unknown_semantics() {
+    let mut sdk = Harness::start();
+    sdk.negotiate_with(json!({"_meta":{"peri.extensions":true}}))
+        .await;
+    sdk.open("A").await;
+    let closing = crate::host::requests::session_io::closing_error("session/input/enqueue");
+    assert_eq!(closing.code, -32010);
+    assert_eq!(closing.message, "Session is closing");
+    assert_eq!(
+        closing.data,
+        Some(json!({"reason": SESSION_INPUT_CLOSING_REASON}))
+    );
+    for (offset, (method, error)) in [
+        ("session/input/enqueue", closing.clone()),
+        ("session/input/dispatch", closing.clone()),
+        ("session/input/takeback", closing.clone()),
+        // Unmarked conflicts and parameter/internal errors pass through unchanged:
+        // the client keeps treating them as unknown receipt/validation failures.
+        (
+            "session/input/enqueue",
+            AcpError::new(-32010, "Session is closing"),
+        ),
+        (
+            "session/input/enqueue",
+            AcpError::new(-32602, "session not found").with_data(json!({"rejected":true})),
+        ),
+        (
+            "session/input/enqueue",
+            AcpError::new(-32603, "lost receipt"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = RequestId::Number(2600 + offset as i64);
+        let params = json!({"sessionId":"A"});
+        sdk.request(id.clone(), method, params.clone()).await;
+        let forwarded = sdk.expect_forwarded().await;
+        assert_eq!(forwarded.method, method);
+        assert_eq!(forwarded.params, params);
+        sdk.respond(forwarded.id, Err(error.clone())).await;
+        let (answered, result) = sdk.expect_out().await.response();
+        assert_eq!(answered, id);
+        let received = result.expect_err("queue failure must pass through");
+        assert_eq!(received.code, error.code, "{method}");
+        assert_eq!(received.message, error.message, "{method}");
+        assert_eq!(
+            received.data, error.data,
+            "{method} 的扩展响应必须原样保留宿主错误数据"
+        );
+    }
+    sdk.expect_quiet().await;
 }

@@ -121,6 +121,7 @@ fn incremental_child_matches_cold_chat_across_group_growth_and_stop() {
         im::vector![TuiRenderUnit::TuiSystemReminder(reminder)],
         false,
         EntryStatus::Running,
+        false,
         None,
     );
     let mut projection = super::DetailProjection::default();

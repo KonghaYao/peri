@@ -48,7 +48,7 @@ pub(super) fn render_subagent_group_lines(
         // 续行前缀，组头/工具行/原因行同列；入口台阶因此不落在工具行上。
         recent
             .iter()
-            .map(|t| subagent_tool_line(env, t, grid))
+            .map(|t| subagent_tool_line(env, t, grid, data.is_background))
             .collect()
     };
     // 失败原因行（§6.7 failed 显示错误原因），优先级：canonical error_reason
@@ -63,8 +63,12 @@ pub(super) fn render_subagent_group_lines(
 
 fn subagent_entry_line(env: &RenderEnv, data: &TuiSubAgentGroup, grid: &GridSpec) -> Line<'static> {
     let sem = env.theme.semantic;
-    let (symbol, color) =
-        super::helpers::status_symbol_and_color(env, data.is_running, data.is_error);
+    let (symbol, color) = super::helpers::status_symbol_and_color(
+        env,
+        data.is_running,
+        data.is_error,
+        data.is_background,
+    );
     let mut spans =
         super::helpers::process_first_prefix(env, grid, &symbol, Style::default().fg(color));
     let name = if data.agent_name.trim().is_empty() {
@@ -82,22 +86,32 @@ fn subagent_entry_line(env: &RenderEnv, data: &TuiSubAgentGroup, grid: &GridSpec
 }
 
 /// §6.7 单个子工具调用行（设计文档 §3 形态规格）：
-/// `[outer 空][indent 留空][│][gap]{⠋|✓|×} {Verb}  {summary}  {duration}`——嵌套
+/// `[outer 空][indent 留空][│][gap]{⠋|◐|✓|×} {Verb}  {summary}  {duration}`——嵌套
 /// 从属弱化形态：过程区续行前缀 + 无 bold label + dim 符号，与主时间线 tool
 /// activity row（bold label + 状态色符号）差异化（P2）；error 符号与错误词
-/// 不弱化（P3 错误不弱化）。全部行（含首行）走过程区续行风格——工具行永远
+/// 不弱化（P3 错误不弱化）。后台子运行的 running 符号为静态 `◐`（ASCII `*`），
+/// 不走 loading 动画。全部行（含首行）走过程区续行风格——工具行永远
 /// 不是独立 entry 首行，结构上即从属；缩进由过程区前缀承担（与组头同列）。
-fn subagent_tool_line(env: &RenderEnv, card: &TuiToolCard, grid: &GridSpec) -> Line<'static> {
+fn subagent_tool_line(
+    env: &RenderEnv,
+    card: &TuiToolCard,
+    grid: &GridSpec,
+    is_background: bool,
+) -> Line<'static> {
     let sem = env.theme.semantic;
     let content = grid.process_content_width();
     let mut spans = super::helpers::process_cont_prefix(grid, sem.text.dim);
     // Narrow 断点：符号位省略（设计文档 §6 断点表——极端窄屏接受状态字符
     // 丢失，错误信号由错误词与原因行兜底；§11 与主时间线 accent 退化同哲学）。
     if !grid.is_narrow() || card.is_error {
-        // 符号复用状态三元组（running braille 帧 / ✓ / ×）；颜色就地决定：
+        // 符号复用状态三元组（前台 running braille 帧、后台 ◐ / ✓ / ×）；颜色就地决定：
         // running/success 低显著 text.dim（P2），error 升级 status.error（P3）。
-        let (symbol, _) =
-            super::helpers::status_symbol_and_color(env, card.is_running, card.is_error);
+        let (symbol, _) = super::helpers::status_symbol_and_color(
+            env,
+            card.is_running,
+            card.is_error,
+            is_background,
+        );
         let symbol_color = if card.is_error {
             sem.status.error
         } else {

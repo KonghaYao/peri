@@ -9,11 +9,14 @@
 //! `data.sessionId` (`SessionNotFoundErrorData`), and `state_update.error`
 //! reports execution failure as `-32603`.
 //!
-//! `-32010` is the host's overloaded conflict code. The only v2 outbound path
-//! allowed to keep it is the close-incomplete settlement of `session/close`
-//! (and the shared close/delete gate behind it); every other host `-32010` is
-//! normalized by [`host_failure`]. A setup refused because the session's
-//! previous close has not finished is `-32603` with
+//! `-32010` is the host's overloaded conflict code. Negotiated extension
+//! requests (`peri.extensions`), including the input queue, forward host errors
+//! unchanged so stable markers reach the client; the input queue closing
+//! refusal carries `data.reason = "session_input_closing"`. The setup, prompt,
+//! list and close surfaces normalize host `-32010` through [`host_failure`],
+//! except the close-incomplete settlement of `session/close` (and the shared
+//! close/delete gate behind it), which keeps `-32010`. A setup refused because
+//! the session's previous close has not finished is `-32603` with
 //! `data.reason = "session_cleanup_incomplete"`: the request was valid and only
 //! the explicit close can drain the session.
 
@@ -34,17 +37,19 @@ pub(super) const INVALID_REQUEST: i64 = -32600;
 pub(crate) const SESSION_NOT_FOUND: i64 = -32002;
 /// Request cancelled (prompt withdrawn before insertion, close settlement).
 pub(super) const CANCELLED: i64 = -32800;
-/// The host's `-32010` conflict code: the setup gates and the
-/// close/cleanup passthrough. A v2 setup never forwards the host's busy
-/// rejection under this code; it answers `session_busy` (`-32020`) instead.
+/// The host's `-32010` conflict code: setup gates, close/cleanup pass-through
+/// and negotiated extension responses forwarded unchanged. A v2 setup never
+/// forwards the host's busy rejection under this code; it answers
+/// `session_busy` (`-32020`) instead.
 pub(super) const SESSION_SWITCH: i64 = -32010;
 
 /// The host's transient per-session refusals: the prompt lock is held by the
 /// running turn, or the session is being closed. The message, not the code,
 /// decides whether a host `-32010` is such a retryable conflict.
 const HOST_TRANSIENT_REFUSALS: [&str; 2] = ["Session is executing", "Session is closing"];
-/// The host's close/delete gate timeout. This is the only `-32010` the v2
-/// outbound surface forwards.
+/// The host's close/delete gate timeout. This is the only `-32010` the
+/// normalized `host_failure` paths forward; negotiated extension requests pass
+/// host errors through unchanged.
 const HOST_CLOSE_INCOMPLETE: &str = "Session close incomplete";
 
 pub(super) fn unknown_method(method: &str) -> AcpError {
@@ -188,8 +193,9 @@ fn cleanup_incomplete_internal(error: AcpError, fallback_session: Option<&str>) 
 /// is remapped to `-32020` with the original `reason` preserved when there is
 /// one.
 ///
-/// The host's `-32010` is only forwarded by the close-incomplete settlement,
-/// which does not call this function. Every other context is translated:
+/// The host's `-32010` is forwarded by the close-incomplete settlement, which
+/// does not call this function; negotiated extension responses also keep the
+/// host error unchanged. Every other context is translated:
 ///
 /// - the host's transient per-session refusals ("Session is executing",
 ///   "Session is closing") become `session_busy` (`-32020` + `reason`) when the

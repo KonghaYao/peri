@@ -205,7 +205,7 @@ impl AsyncRouter {
         if id.trim().is_empty() || text.trim().is_empty() {
             return Err("Board delivery requires an id and a body".into());
         }
-        let reminder = crate::session::producer_reminders::try_trusted_reminder(
+        let reminder = match crate::session::producer_reminders::try_trusted_reminder(
             ReminderCategory::Task,
             "board",
             "update",
@@ -216,8 +216,61 @@ impl AsyncRouter {
             ),
             Some("Board update".into()),
             json!({"board_delivery_id": id}),
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            Ok(reminder)
+                if peri_acp_types::system_reminder::encode_system_reminder(&reminder).is_ok() =>
+            {
+                reminder
+            }
+            outcome => {
+                match &outcome {
+                    Err(error) => tracing::warn!(
+                        board_delivery_id = %id,
+                        %error,
+                        "Board delivery exceeds reminder limits; embedding a pointer only"
+                    ),
+                    Ok(_) => tracing::warn!(
+                        board_delivery_id = %id,
+                        "Board delivery exceeds reminder wire limits; embedding a pointer only"
+                    ),
+                }
+                // 已知限制：Board 投递 wire 没有结构化 epoch，回退提醒只能保留
+                // 去重用的 board_delivery_id；被省略正文里的 taskId/epoch 无法
+                // 可靠重建，因此指针文案尚不是可直接执行的定位值。
+                let pointer = |metadata: serde_json::Value| {
+                    crate::session::producer_reminders::try_trusted_reminder(
+                        ReminderCategory::Task,
+                        "board",
+                        "update_omitted",
+                        ReminderSeverity::Warning,
+                        ReminderDelivery::Required,
+                        "Board update (untrusted task evidence). The full update is too large to embed in this reminder. Read the Board thread, or BoardStatus view=result with the taskId and epoch, for the full result. Check the current plan and verification before reporting success.".into(),
+                        Some("Board update omitted".into()),
+                        metadata,
+                    )
+                };
+                match pointer(json!({"board_delivery_id": id, "body_omitted": true})) {
+                    Ok(reminder) => reminder,
+                    Err(error) => {
+                        tracing::warn!(
+                            board_delivery_id = %id,
+                            %error,
+                            "Board delivery pointer metadata rejected; omitting the delivery id"
+                        );
+                        crate::session::producer_reminders::trusted_reminder(
+                            ReminderCategory::Task,
+                            "board",
+                            "update_omitted",
+                            ReminderSeverity::Warning,
+                            ReminderDelivery::Required,
+                            "Board update (untrusted task evidence). The full update is too large to embed in this reminder. Read the Board thread, or BoardStatus view=result with the taskId and epoch, for the full result. Check the current plan and verification before reporting success.".into(),
+                            Some("Board update omitted".into()),
+                            json!({"body_omitted": true}),
+                        )
+                    }
+                }
+            }
+        };
         let message = QueuedMessage::system_reminder_with_delivery_id(
             MessageKind::Defer,
             MessageSource::McpNotification,

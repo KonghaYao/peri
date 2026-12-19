@@ -3,6 +3,12 @@
 use crate::messages::MessageContent;
 use serde::{Deserialize, Serialize};
 
+/// `session/input/enqueue`、`dispatch`、`takeback` 在会话关闭时返回的确定性拒绝标记。
+///
+/// 与 JSON-RPC `-32010` 一起放在错误 `data.reason`。客户端据此确认请求未被受理，
+/// 可以恢复原稿且不自动重试；其它 `-32010` 不携带该标记，仍按未知结果保留。
+pub const SESSION_INPUT_CLOSING_REASON: &str = "session_input_closing";
+
 /// 用户在提交时选择的插件身份。
 ///
 /// 只携带插件 ID：指引、URL、凭证与 Loader 名称由 Host 依据当前会话元数据生成，

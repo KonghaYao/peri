@@ -54,7 +54,7 @@ pub use user_input::{
     DispatchUserInputsRequest, EnqueueUserInputRequest, PluginSelection, TakeBackUserInputRequest,
     UserInput, UserInputItemResult, UserInputQueueItem, UserInputQueueReceipt,
     UserInputQueueSnapshot, UserInputQueueSnapshotRequest, UserInputQueueTerminalItem,
-    UserInputState,
+    UserInputState, SESSION_INPUT_CLOSING_REASON,
 };
 
 mod turn_id;

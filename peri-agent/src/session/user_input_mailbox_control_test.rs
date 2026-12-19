@@ -494,10 +494,25 @@ fn test_mailbox_generation_and_command_conflicts_are_rejected() {
         "旧会话实例必须拒绝"
     );
     mailbox.invalidate();
+    let replayed = mailbox
+        .enqueue_sync(&input)
+        .expect("关闭后同命令重试应回放既有回执");
     assert_eq!(
-        mailbox.enqueue_sync(&input).unwrap_err(),
+        replayed.results[0].input_id, input.input_id,
+        "回执必须对应此前已受理的输入"
+    );
+    let mut changed_payload = input.clone();
+    changed_payload.content = MessageContent::text("关闭后换载荷");
+    assert_eq!(
+        mailbox.enqueue_sync(&changed_payload).unwrap_err(),
+        UserInputQueueError::IdentityConflict,
+        "关闭后回放仍须核对命令指纹"
+    );
+    let fresh = crate::session::user_input_mailbox::tests::make_input(&mailbox, "关闭后的新输入");
+    assert_eq!(
+        mailbox.enqueue_sync(&fresh).unwrap_err(),
         UserInputQueueError::Closed,
-        "已关闭 owner 不接受旧回执重试"
+        "已关闭 owner 不接受新命令"
     );
 }
 

@@ -89,6 +89,15 @@ fn command(method: &str, params: &Value) -> Result<(&'static str, Value), AcpErr
             .map(str::to_owned)
             .ok_or_else(invalid)
     };
+    // Board replies have no fixed length cap; reject only empty or NUL text
+    // so human answers follow the same free-length rule as Board results.
+    let reply_text = || {
+        params["text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            .map(str::to_owned)
+            .ok_or_else(invalid)
+    };
     let allowed: &[&str] = match method {
         "board/reply" => &["taskId", "requestId", "text"],
         "board/unblock" | "board/reopen" => &["taskId"],
@@ -110,7 +119,7 @@ fn command(method: &str, params: &Value) -> Result<(&'static str, Value), AcpErr
             "BoardMessage",
             json!({
                 "taskId":require("taskId",128)?,
-                "text":require("text",16_384)?,
+                "text":reply_text()?,
                 "requestId":require("requestId",128)?,
             }),
         ));

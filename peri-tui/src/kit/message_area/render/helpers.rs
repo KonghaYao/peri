@@ -98,18 +98,27 @@ pub(super) fn tool_duration(
     }
 }
 
-/// 状态符号 + 状态色：running/success/error 三元组。
-/// running 符号为动态 braille 动画帧（§8.2），返回 String。
+/// 状态符号 + 状态色：running/success/error 三元组的单一裁决点。
+///
+/// 错误符号优先。running 时，前台运行使用动态 braille 动画帧（§8.2）；后台异步
+/// 运行使用静态 `running` 符号（Unicode `◐`、ASCII `*`），绝不播放 loading 动画。
+/// 运行语义色保持不变。
 pub(crate) fn status_symbol_and_color(
     env: &RenderEnv,
     is_running: bool,
     is_error: bool,
+    is_background: bool,
 ) -> (String, Color) {
     let sem = env.theme.semantic;
     if is_error {
         (sym(env).error.to_string(), sem.status.error)
     } else if is_running {
-        (running_symbol(env), sem.status.running)
+        let symbol = if is_background {
+            sym(env).running.to_string()
+        } else {
+            running_symbol(env)
+        };
+        (symbol, sem.status.running)
     } else {
         (sym(env).success.to_string(), sem.status.success)
     }

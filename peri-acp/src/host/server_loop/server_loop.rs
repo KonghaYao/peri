@@ -463,7 +463,7 @@ impl ServerLoop<'_> {
         let mut result = if requests::session_io::handles(&method) {
             let prepared = {
                 let sessions = sessions.lock().await;
-                requests::session_io::prepare(&method, &params, &sessions)
+                requests::session_io::prepare(&method, &params, cfg, &sessions)
             };
             match prepared {
                 Ok(prepared) => {

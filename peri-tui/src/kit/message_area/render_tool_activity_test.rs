@@ -707,6 +707,7 @@ fn test_subagent_completed_shows_tool_lines_only() {
         collapsed: false,
         preview_omitted: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         fold: FoldState::Collapsed,

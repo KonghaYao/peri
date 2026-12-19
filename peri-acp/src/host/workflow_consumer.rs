@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use peri_acp_types::ports::{McpPoolPort, McpResourceSubscription};
 use peri_acp_types::workflow::{
-    AgentExecutor, WorkflowToolCall, WorkflowToolErrorCode, WorkflowToolInvoker,
-    WorkflowToolOutcome,
+    AgentExecutor, AgentRunParams, AgentRunResult, WorkflowToolCall, WorkflowToolErrorCode,
+    WorkflowToolInvoker, WorkflowToolOutcome,
 };
 use peri_mcp_workflow::{
     WorkflowTaskKind, WorkflowTaskRecord, TASKS_URI, WORKFLOW_CONSUMER_META_KEY,
@@ -38,9 +38,9 @@ use peri_mcp_workflow::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
-use super::task_consumer::jobs::{select_cancel, Scheduler};
+use super::task_consumer::jobs::{select_cancel, Departure, Scheduler};
 use super::task_consumer::retry::{until_cancelled, RetryPolicy};
 use super::task_consumer::runner::{self, Backend, ReconnectPolicy, DRAIN_TIMEOUT};
 
@@ -55,8 +55,8 @@ const TOOL_RESULT_TOOL: &str = "WorkflowToolResult";
 static WORKFLOW_TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 回填投递的初始退避（线性增长，上界见 `BACKFILL_MAX_BACKOFF`）。
 const BACKFILL_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
-/// 回填投递的退避上界。结果在服务器接受前一直保留：通道恢复后继续重投，
-/// 不重新执行工具。
+/// 回填投递的退避上界。瞬时故障下结果在服务器接受前一直保留：通道恢复后继续
+/// 重投，不重新执行工具；稳定永久拒绝则停止重试并交由任务离场释放本地登记。
 const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// `workflow://tasks` 正文的最小消费视图。
@@ -153,10 +153,13 @@ impl Drop for WorkflowTaskConsumer {
     }
 }
 
+/// 任务在会话内的逻辑键：`(runId, taskId)`（`taskId` 作用域 = 单次 run）。
+type TaskKey = (String, String);
+
 /// 当前订阅会话的在飞执行集合；订阅结束/关闭时整体取消并有界收口。
 struct ActiveWorkflowSession {
     cancel: CancellationToken,
-    scheduler: Scheduler<(String, String), ()>,
+    scheduler: Scheduler<TaskKey, ()>,
 }
 
 /// Workflow 消费者适配：MCP 资源订阅 + 基线/增量扫描 + 按种类分派执行与回填。
@@ -173,7 +176,7 @@ struct WorkflowBackend {
 enum DriveEvent {
     Wake(Option<String>),
     Tick,
-    Departure(Option<tokio::task::JoinError>),
+    Departure(Option<Departure<TaskKey>>),
 }
 
 impl WorkflowBackend {
@@ -226,7 +229,7 @@ impl Backend for WorkflowBackend {
                     wake = subscription.next() => DriveEvent::Wake(wake),
                     _ = poll.tick() => DriveEvent::Tick,
                     departure = active.scheduler.join_next(), if active.scheduler.has_jobs() => {
-                        DriveEvent::Departure(departure.and_then(|departure| departure.outcome.err()))
+                        DriveEvent::Departure(departure)
                     },
                 }
             };
@@ -246,19 +249,26 @@ impl Backend for WorkflowBackend {
                 DriveEvent::Wake(None) => break,
                 DriveEvent::Tick => {
                     if let Err(error) = self.scan_active().await {
-                        warn!(%error, "workflow task reconciliation failed");
-                        break;
+                        // 周期对账与通知唤醒同属尽力扫描：瞬时读取/认领失败不能
+                        // 结束订阅会话，否则 runner 会按重连策略取消在飞任务并撤销
+                        // 就绪；保留现有执行，等下一次 tick / 唤醒重试。
+                        warn!(
+                            target: "workflow.consumer",
+                            session_id = %self.session_id,
+                            error = %error,
+                            "workflow task reconciliation failed; next tick retries"
+                        );
                     }
                 }
-                DriveEvent::Departure(Some(error)) => {
-                    warn!(
-                        target: "workflow.consumer",
-                        session_id = %self.session_id,
-                        error = %error,
-                        "workflow task execution panicked"
-                    );
+                DriveEvent::Departure(departure) => {
+                    let Some(departure) = departure else {
+                        continue;
+                    };
+                    let Some(active) = self.active.as_mut() else {
+                        continue;
+                    };
+                    release_departure(&mut active.scheduler, departure, &self.session_id);
                 }
-                DriveEvent::Departure(None) => {}
             }
         }
     }
@@ -285,13 +295,44 @@ impl Backend for WorkflowBackend {
     }
 }
 
+/// 处理一个任务离场：记录执行错误并释放本地登记与 claim。
+///
+/// 所有退出路径（正常完成、取消、错误、panic、早退）最终都汇入这里，保证
+/// 调度器的 running 键与稳定 claimId 不会残留。服务器上的任务终态由回填（或
+/// run 终止路径）收敛；本地释放后不会继续占住该任务键。
+fn release_departure(
+    scheduler: &mut Scheduler<TaskKey, ()>,
+    departure: Departure<TaskKey>,
+    session_id: &str,
+) {
+    match &departure.outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(
+            target: "workflow.consumer",
+            session_id,
+            error = %error,
+            "workflow task execution failed"
+        ),
+        Err(error) => warn!(
+            target: "workflow.consumer",
+            session_id,
+            error = %error,
+            "workflow task execution panicked"
+        ),
+    }
+    if let Some(key) = departure.key {
+        scheduler.remove(&key);
+        scheduler.forget_claim(&key);
+    }
+}
+
 /// 读取任务基线并对可 claim 的任务登记执行（幂等：重复扫描由唯一 claim 吸收）。
 async fn scan(
     pool: &Arc<dyn McpPoolPort>,
     executor: &Arc<dyn AgentExecutor>,
     tool_invoker: &Arc<dyn WorkflowToolInvoker>,
     token: &str,
-    scheduler: &mut Scheduler<(String, String), ()>,
+    scheduler: &mut Scheduler<TaskKey, ()>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let payload = pool
@@ -326,21 +367,49 @@ async fn scan(
         let record: Option<WorkflowTaskRecord> = serde_json::from_str(&payload)
             .map_err(|error| format!("invalid workflow claim: {error}"))?;
         if let Some(record) = record {
+            let run_id = record.run_id.clone();
+            let task_id = record.task_id.clone();
+            let agent_params = record.params.agent_params().cloned();
+            let tool_payload = record
+                .params
+                .tool_call()
+                .map(|(tool_name, arguments)| (tool_name.to_string(), arguments.clone()));
+            let kind = record.kind();
             let pool = Arc::clone(pool);
             let executor = Arc::clone(executor);
             let tool_invoker = Arc::clone(tool_invoker);
             let token = token.to_string();
             // 按任务种类分派：agent 走引擎执行器，tool 走会话 canonical 调用管线。
-            // 两条路径共用同一 claim / 终态回填 / 取消语义。
-            let spawned = match record.kind() {
+            // 两条路径共用同一 claim / 终态回填 / 取消语义。执行上限事实由 run 级
+            // 清理（WorkflowRunner 结束）回收，任务离场不调用 forget_run，避免在
+            // 异步 journal/append 读取前清掉 limits。
+            let spawned = match kind {
                 WorkflowTaskKind::Agent => {
                     scheduler.spawn(key, (), move |task_cancel| async move {
-                        execute_and_backfill(pool, executor, token, record, task_cancel).await;
+                        execute_and_backfill(
+                            pool,
+                            executor,
+                            token,
+                            run_id,
+                            task_id,
+                            agent_params,
+                            task_cancel,
+                        )
+                        .await;
                         Ok::<(), String>(())
                     })
                 }
                 WorkflowTaskKind::Tool => scheduler.spawn(key, (), move |task_cancel| async move {
-                    invoke_tool_and_backfill(pool, tool_invoker, token, record, task_cancel).await;
+                    invoke_tool_and_backfill(
+                        pool,
+                        tool_invoker,
+                        token,
+                        run_id,
+                        task_id,
+                        tool_payload,
+                        task_cancel,
+                    )
+                    .await;
                     Ok::<(), String>(())
                 }),
             };
@@ -355,35 +424,95 @@ async fn execute_and_backfill(
     pool: Arc<dyn McpPoolPort>,
     executor: Arc<dyn AgentExecutor>,
     token: String,
-    record: WorkflowTaskRecord,
+    run_id: String,
+    task_id: String,
+    params: Option<AgentRunParams>,
     task_cancel: CancellationToken,
 ) {
-    let run_id = record.run_id.clone();
-    let task_id = record.task_id.clone();
-    let Some(params) = record.params.agent_params().cloned() else {
-        warn!(
-            target: "workflow.consumer",
-            run_id = %run_id,
-            task_id = %task_id,
-            "agent task has no agent payload; task remains executing"
-        );
-        return;
-    };
-    let result = match select_cancel(&task_cancel, executor.execute(params)).await {
-        Some(result) => result,
+    execute_and_backfill_with(
+        pool,
+        executor,
+        token,
+        run_id,
+        task_id,
+        params,
+        task_cancel,
+        |result| serde_json::to_value(result).map_err(|error| error.to_string()),
+    )
+    .await;
+}
+
+/// 与 [`execute_and_backfill`] 相同，但注入结果序列化器（测试可模拟不可序列化结果）。
+#[allow(clippy::too_many_arguments)]
+async fn execute_and_backfill_with<F>(
+    pool: Arc<dyn McpPoolPort>,
+    executor: Arc<dyn AgentExecutor>,
+    token: String,
+    run_id: String,
+    task_id: String,
+    params: Option<AgentRunParams>,
+    task_cancel: CancellationToken,
+    serialize: F,
+) where
+    F: FnOnce(&AgentRunResult) -> Result<Value, String>,
+{
+    let result = match params {
+        Some(params) => match select_cancel(&task_cancel, executor.execute(params)).await {
+            Some(result) => result,
+            None => {
+                // kill / 会话关闭：任务表已由取消路径提交 `cancelled` 终态（唯一提交点），
+                // 执行侧只负责停止，不重复结算（迟到回填由任务表幂等吸收）。
+                debug!(
+                    target: "workflow.consumer",
+                    run_id = %run_id,
+                    task_id = %task_id,
+                    "workflow task cancelled before completion"
+                );
+                return;
+            }
+        },
         None => {
-            // kill / 会话关闭：任务表已由取消路径提交 `cancelled` 终态（唯一提交点），
-            // 执行侧只负责停止，不重复结算（迟到回填由任务表幂等吸收）。
-            debug!(
+            warn!(
                 target: "workflow.consumer",
                 run_id = %run_id,
                 task_id = %task_id,
-                "workflow task cancelled before completion"
+                "agent task has no agent payload; backfilling explicit failed terminal"
             );
-            return;
+            AgentRunResult::Dead {
+                scope_close_incomplete: false,
+                reason: Some("missing-agent-payload".to_string()),
+                detail: Some("agent task has no agent payload".to_string()),
+                duration_ms: None,
+                token_count: None,
+            }
         }
     };
-    let result_value = match serde_json::to_value(&result) {
+    backfill_agent_result(
+        &pool,
+        token,
+        &run_id,
+        &task_id,
+        &result,
+        &task_cancel,
+        serialize,
+    )
+    .await;
+}
+
+/// 序列化并回填 agent 结果；序列化失败时收敛为明确的失败终态而不是留白。
+#[allow(clippy::too_many_arguments)]
+async fn backfill_agent_result<F>(
+    pool: &Arc<dyn McpPoolPort>,
+    token: String,
+    run_id: &str,
+    task_id: &str,
+    result: &AgentRunResult,
+    task_cancel: &CancellationToken,
+    serialize: F,
+) where
+    F: FnOnce(&AgentRunResult) -> Result<Value, String>,
+{
+    let result_value = match serialize(result) {
         Ok(value) => value,
         Err(error) => {
             warn!(
@@ -391,20 +520,42 @@ async fn execute_and_backfill(
                 run_id = %run_id,
                 task_id = %task_id,
                 error = %error,
-                "workflow task result is not serializable; result not delivered"
+                "workflow task result is not serializable; backfilling explicit failed terminal"
             );
-            return;
+            let fallback = AgentRunResult::Dead {
+                scope_close_incomplete: false,
+                reason: Some("result-not-serializable".to_string()),
+                detail: Some(format!(
+                    "workflow task result could not be serialized: {error}"
+                )),
+                duration_ms: None,
+                token_count: None,
+            };
+            match serde_json::to_value(&fallback) {
+                Ok(value) => value,
+                Err(fallback_error) => {
+                    warn!(
+                        target: "workflow.consumer",
+                        run_id = %run_id,
+                        task_id = %task_id,
+                        error = %fallback_error,
+                        "workflow task failed terminal fallback is not serializable; \
+                         releasing task without backfill"
+                    );
+                    return;
+                }
+            }
         }
     };
     let arguments = json!({ "runId": run_id, "taskId": task_id, "result": result_value });
     backfill_task(
-        pool,
+        Arc::clone(pool),
         token,
         AGENT_RESULT_TOOL,
         arguments,
-        &run_id,
-        &task_id,
-        &task_cancel,
+        run_id,
+        task_id,
+        task_cancel,
     )
     .await;
 }
@@ -414,65 +565,216 @@ async fn execute_and_backfill(
 /// 取消令牌只作为 canonical 调用的**准入前**放弃信号（随 `WorkflowToolCall` 传入）：
 /// 已 dispatch 的 MCP 调用不因 run kill 被强行中断（既有不变量）；调用结束后仍按
 /// 单次终态提交回填（任务表已取消时幂等返回首次终态）。
+#[allow(clippy::too_many_arguments)]
 async fn invoke_tool_and_backfill(
     pool: Arc<dyn McpPoolPort>,
     invoker: Arc<dyn WorkflowToolInvoker>,
     token: String,
-    record: WorkflowTaskRecord,
+    run_id: String,
+    task_id: String,
+    payload: Option<(String, Map<String, Value>)>,
     task_cancel: CancellationToken,
 ) {
-    let run_id = record.run_id.clone();
-    let task_id = record.task_id.clone();
-    let Some((tool_name, arguments)) = record.params.tool_call() else {
-        warn!(
-            target: "workflow.consumer",
-            run_id = %run_id,
-            task_id = %task_id,
-            "tool task has no tool payload; task remains executing"
-        );
-        return;
+    invoke_tool_and_backfill_with(
+        pool,
+        invoker,
+        token,
+        run_id,
+        task_id,
+        payload,
+        task_cancel,
+        |outcome| serde_json::to_value(outcome).map_err(|error| error.to_string()),
+    )
+    .await;
+}
+
+/// 与 [`invoke_tool_and_backfill`] 相同，但注入结果序列化器（测试可模拟不可序列化结果）。
+#[allow(clippy::too_many_arguments)]
+async fn invoke_tool_and_backfill_with<F>(
+    pool: Arc<dyn McpPoolPort>,
+    invoker: Arc<dyn WorkflowToolInvoker>,
+    token: String,
+    run_id: String,
+    task_id: String,
+    payload: Option<(String, Map<String, Value>)>,
+    task_cancel: CancellationToken,
+    serialize: F,
+) where
+    F: FnOnce(&WorkflowToolOutcome) -> Result<Value, String>,
+{
+    let (outcome, tool_name) = match payload {
+        Some((tool_name, arguments)) => {
+            let call = WorkflowToolCall {
+                run_id: run_id.clone(),
+                task_id: task_id.clone(),
+                // 同一 namespace 的调用序号由本进程单调签发（不参与安全裁决）。
+                seq: WORKFLOW_TOOL_SEQ.fetch_add(1, Ordering::Relaxed),
+                tool_name: tool_name.clone(),
+                arguments,
+                cancel: task_cancel.clone(),
+            };
+            (invoker.invoke_tool(call).await, tool_name)
+        }
+        None => {
+            warn!(
+                target: "workflow.consumer",
+                run_id = %run_id,
+                task_id = %task_id,
+                "tool task has no tool payload; backfilling explicit failed terminal"
+            );
+            (
+                WorkflowToolOutcome::error(
+                    WorkflowToolErrorCode::InvalidArguments,
+                    "<unknown>",
+                    "tool task has no tool payload",
+                ),
+                "<unknown>".to_string(),
+            )
+        }
     };
-    let call = WorkflowToolCall {
-        run_id: run_id.clone(),
-        task_id: task_id.clone(),
-        // 同一 namespace 的调用序号由本进程单调签发（不参与安全裁决）。
-        seq: WORKFLOW_TOOL_SEQ.fetch_add(1, Ordering::Relaxed),
-        tool_name: tool_name.to_string(),
-        arguments: arguments.clone(),
-        cancel: task_cancel.clone(),
-    };
-    let outcome = invoker.invoke_tool(call).await;
-    let outcome_value = match serde_json::to_value(&outcome) {
+    backfill_tool_outcome(
+        &pool,
+        token,
+        &run_id,
+        &task_id,
+        &outcome,
+        &tool_name,
+        &task_cancel,
+        serialize,
+    )
+    .await;
+}
+
+/// 序列化并回填 tool 结果；序列化失败时收敛为明确的失败终态而不是留白。
+#[allow(clippy::too_many_arguments)]
+async fn backfill_tool_outcome<F>(
+    pool: &Arc<dyn McpPoolPort>,
+    token: String,
+    run_id: &str,
+    task_id: &str,
+    outcome: &WorkflowToolOutcome,
+    tool_name: &str,
+    task_cancel: &CancellationToken,
+    serialize: F,
+) where
+    F: FnOnce(&WorkflowToolOutcome) -> Result<Value, String>,
+{
+    let outcome_value = match serialize(outcome) {
         Ok(value) => value,
         Err(error) => {
             warn!(
                 target: "workflow.consumer",
                 run_id = %run_id,
                 task_id = %task_id,
+                tool = tool_name,
                 error = %error,
-                "workflow tool outcome is not serializable; result not delivered"
+                "workflow tool outcome is not serializable; backfilling explicit failed terminal"
             );
-            return;
+            let fallback = WorkflowToolOutcome::error(
+                WorkflowToolErrorCode::ToolError,
+                tool_name,
+                format!("workflow tool outcome could not be serialized: {error}"),
+            );
+            match serde_json::to_value(&fallback) {
+                Ok(value) => value,
+                Err(fallback_error) => {
+                    warn!(
+                        target: "workflow.consumer",
+                        run_id = %run_id,
+                        task_id = %task_id,
+                        tool = tool_name,
+                        error = %fallback_error,
+                        "workflow tool failed terminal fallback is not serializable; \
+                         releasing task without backfill"
+                    );
+                    return;
+                }
+            }
         }
     };
     let arguments = json!({ "runId": run_id, "taskId": task_id, "outcome": outcome_value });
     backfill_task(
-        pool,
+        Arc::clone(pool),
         token,
         TOOL_RESULT_TOOL,
         arguments,
-        &run_id,
-        &task_id,
-        &task_cancel,
+        run_id,
+        task_id,
+        task_cancel,
     )
     .await;
 }
 
+/// 判断回填投递错误是否为永久拒绝（参数非法、冲突终态、权限/关闭、服务端不变量
+/// 等稳定错误码/类别）。未知错误按瞬时故障处理，优先保留结果继续重投。
+///
+/// 宿主消费面把 MCP 协议错误折叠为字符串，这里按 JSON-RPC 错误码、rmcp 类别名与
+/// 服务端稳定错误文本分类；工具级待提交重试（`terminal commit pending`）保持瞬时。
+fn is_permanent_backfill_rejection(error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    const STABLE_CODES: &[&str] = &[
+        "-32600", // invalid request
+        "-32601", // method not found
+        "-32602", // invalid params
+        "-32603", // internal error
+        "-32700", // parse error
+        "invalid_params",
+        "invalid_request",
+        "internal_error",
+        "parse_error",
+        "method_not_found",
+    ];
+    const STABLE_MESSAGES: &[&str] = &[
+        "invalid request",
+        "invalid params",
+        "invalid argument",
+        "missing argument",
+        "missing 'result' argument",
+        "invalid 'result' argument",
+        "missing 'outcome' argument",
+        "invalid 'outcome' argument",
+        "missing 'runid'",
+        "missing 'taskid'",
+        "invalid 'runid'",
+        "invalid 'taskid'",
+        "request metadata",
+        "workflow consumer is not bound",
+        "invalid workflow consumer token",
+        "results are only accepted from the consumer",
+        "not 'executing'",
+        "not executing",
+        "non-terminal state",
+        "terminal state",
+        "already terminal",
+        "already settled",
+        "terminal conflict",
+        "state conflict",
+        "refused to settle",
+        "unknown workflow task",
+        "unknown workflow tool",
+        "unknown consumer command",
+        "claimid must be nonempty",
+        "workflow instance is closed",
+        "permission",
+        "denied",
+        "unauthorized",
+        "forbidden",
+        "not allowed",
+        "not permitted",
+        "unsupported",
+    ];
+    STABLE_CODES
+        .iter()
+        .chain(STABLE_MESSAGES.iter())
+        .any(|pattern| lowered.contains(pattern))
+}
+
 /// 可重试回填一次任务终态（先提交任务表由实例完成；本函数只负责投递与退避）。
 ///
-/// 投递失败时**保留已计算的 outcome**并持续重投（退避有上界），直到服务器接受或
-/// 任务被取消：`await tool(...)` 不会因一次通道故障永久悬挂，重投也不会重新执行
-/// 工具。任务在投递成功前保持 executing；run 终止路径仍会取消并结算未回填任务。
+/// 瞬时故障（通道/超时等）保留已计算的 outcome 并持续重投（退避有上界），直到
+/// 服务器接受或任务被取消：重投不会重新执行工具，也不会改变 outcome。稳定永久
+/// 拒绝记录错误日志后停止重试，由任务离场释放本地 running 与 claim；任务在结果
+/// 被接受前保持 executing，run 终止路径仍会取消并结算未回填任务。
 #[allow(clippy::too_many_arguments)]
 async fn backfill_task(
     pool: Arc<dyn McpPoolPort>,
@@ -515,6 +817,21 @@ async fn backfill_task(
                         attempt,
                         "workflow task result delivered"
                     );
+                    Ok(())
+                }
+                Err(error) if is_permanent_backfill_rejection(&error) => {
+                    error!(
+                        target: "workflow.consumer",
+                        run_id = %run_id_ref,
+                        task_id = %task_id_ref,
+                        backfill_tool = backfill_tool_ref,
+                        attempt,
+                        error = %error,
+                        "workflow task result permanently rejected; stopping retries and \
+                         releasing the task"
+                    );
+                    // 永久拒绝无法通过重投修复：返回 Ok 让 until_cancelled 停止，
+                    // 不更改已计算 outcome，也不触发重新执行。
                     Ok(())
                 }
                 Err(error) => {
@@ -561,3 +878,15 @@ async fn set_ready(pool: &Arc<dyn McpPoolPort>, token: &str, ready: bool) -> Res
     .await
     .map(|_| ())
 }
+
+#[cfg(test)]
+#[path = "workflow_consumer_resilience_test.rs"]
+mod resilience_tests;
+
+#[cfg(test)]
+#[path = "workflow_consumer_delivery_test.rs"]
+mod delivery_tests;
+
+#[cfg(test)]
+#[path = "workflow_consumer_limits_test.rs"]
+mod limits_tests;

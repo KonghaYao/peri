@@ -43,6 +43,7 @@ fn group(children: Vec<TuiRenderUnit>, reason: Option<&str>) -> TuiRenderUnit {
         collapsed: false,
         preview_omitted: false,
         is_running: false,
+        is_background: false,
         is_error: true,
         error_reason: reason.map(str::to_owned),
         fold: FoldState::Expanded,

@@ -83,38 +83,42 @@ fn blocked(reason: &str) -> Report {
     }
 }
 
-const MAX_RESULT_UTF16: usize = 1000;
+fn renewal_rejected(reply: &Value, receipt: &Value) -> Option<&'static str> {
+    match reply.get("active") {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => return Some("lease inactive"),
+        Some(_) => return Some("invalid active field"),
+        None => return Some("missing active field"),
+    }
+    if reply.get("taskId") != receipt.get("taskId") {
+        return Some("taskId mismatch");
+    }
+    if reply.get("epoch") != receipt.get("epoch") {
+        return Some("epoch mismatch");
+    }
+    None
+}
+
 const FAILURE_RETRY_HINT: &str =
     "Coordinator: check the workspace for uncommitted changes or existing commits before retrying.";
 
-fn truncate_utf16(text: &str, max_units: usize) -> &str {
-    let mut used = 0;
-    for (index, character) in text.char_indices() {
-        let next = used + character.len_utf16();
-        if next > max_units {
-            return &text[..index];
-        }
-        used = next;
-    }
-    text
-}
-
 fn failure_evidence(reason: Option<String>, detail: Option<String>) -> String {
-    let reason = reason
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    let detail = detail
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+    // BoardResult rejects NUL, but the Dead arm settles without that validator;
+    // replace NUL so a failed attempt still reaches settlement.
+    let clean = |value: Option<String>| {
+        value
+            .map(|value| value.replace('\0', "\u{fffd}").trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let reason = clean(reason);
+    let detail = clean(detail);
     let summary = match (reason, detail) {
         (Some(reason), Some(detail)) if detail != reason => format!("{reason}: {detail}"),
         (Some(reason), _) => reason,
         (None, Some(detail)) => detail,
         (None, None) => "Agent execution failed".to_owned(),
     };
-    // Keep the retry hint visible even when the failure detail is oversized.
-    let budget = MAX_RESULT_UTF16.saturating_sub(FAILURE_RETRY_HINT.encode_utf16().count() + 1);
-    format!("{}\n{FAILURE_RETRY_HINT}", truncate_utf16(&summary, budget))
+    format!("{summary}\n{FAILURE_RETRY_HINT}")
 }
 
 fn classify(result: AgentRunResult, grant: &Assignment) -> Report {
@@ -208,7 +212,7 @@ fn assignment_params(grant: &Assignment, run_id: &str) -> AgentRunParams {
         "Give concrete evidence (artifacts, checks, limitations). Missing inputs or permissions mean blocked. Do not report another task as your own."
     };
     let prompt = format!(
-        "Board assignment #{} · {} · {} · {}. Work only on this assignment.\n{}\n\n{}\nWhen finished, call the BoardSubmit tool once with {{\"status\":\"completed\",\"result\":\"evidence\"}}. Allowed status: completed, blocked, failed. You may include followUps. Lead with key evidence. For results over 1000 UTF-16 units, Board shows a summary and stores the full text for the owning Coordinator. BoardSubmit records the result, settles this task, and ends this run. If BoardSubmit is unavailable, output exactly one JSON object with the same structure, no Markdown.",
+        "Board assignment #{} · {} · {} · {}. Work only on this assignment.\n{}\n\n{}\nWhen finished, call the BoardSubmit tool once with {{\"status\":\"completed\",\"result\":\"evidence\"}}. Allowed status: completed, blocked, failed. You may include followUps. Lead with key evidence. Results and reasons are stored in full without truncation, and BoardSubmit accepts any length. The owning Coordinator can later read a long result with BoardStatus view=result, which pages the stored text for reading. BoardSubmit records the result, settles this task, and ends this run. If BoardSubmit is unavailable, output exactly one JSON object with the same structure, no Markdown.",
         grant.task_id, grant.actor, grant.employment, grant.kind, grant.prompt, mandate
     );
     AgentRunParams {
@@ -303,29 +307,24 @@ impl Execution {
             }
             // Failing closed also handles an expired or revoked grant. Do not
             // wait for the old agent to finish before revoking its authority.
-            match self.client.call("BoardRenew", receipt.clone()).await {
-                Ok(reply) if reply["active"] != false => {}
-                Ok(_) => {
-                    if submission.finished() {
-                        return None;
-                    }
-                    return None;
-                }
+            let unconfirmed = match self.client.call("BoardRenew", receipt.clone()).await {
+                Ok(reply) => renewal_rejected(&reply, receipt).map(str::to_owned),
                 Err(err) if err.contains("claim_lost") => {
                     if submission.finished() {
                         return None;
                     }
                     return None;
                 }
-                Err(err) => {
-                    warn!(error = %err, task_id = %grant.task_id, "Board lease renewal unconfirmed");
-                    if submission.finished() {
-                        return None;
-                    }
-                    return Some(blocked(
-                        "Lease renewal unconfirmed. Check partial changes before retrying.",
-                    ));
+                Err(err) => Some(err),
+            };
+            if let Some(reason) = unconfirmed {
+                warn!(error = %reason, task_id = %grant.task_id, "Board lease renewal unconfirmed");
+                if submission.finished() {
+                    return None;
                 }
+                return Some(blocked(
+                    "Lease renewal unconfirmed. Check partial changes before retrying.",
+                ));
             }
         }
     }
@@ -368,7 +367,7 @@ impl Execution {
                 run_id: run_id.clone(),
                 agent_id: 1,
                 prompt: format!(
-                    "You are {actor}. Answer this project question read-only. Cite evidence and limitations. Do not execute new work. Return plain text within 1000 UTF-16 units.\n{}",
+                    "You are {actor}. Answer this project question read-only. Cite evidence and limitations. Do not execute new work. Return plain text.\n{}",
                     item.text
                 ),
                 schema: None,
@@ -386,10 +385,7 @@ impl Execution {
                 Some(AgentRunResult::Ok {
                     output: Value::String(text),
                     ..
-                }) if !text.trim().is_empty()
-                    && !text.contains('\0')
-                    && text.encode_utf16().count() <= 1000 =>
-                {
+                }) if !text.trim().is_empty() && !text.contains('\0') => {
                     ack["reply"] = json!(text);
                 }
                 None => return Ok(()),

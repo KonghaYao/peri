@@ -9,6 +9,20 @@ use super::{
 
 pub(super) const START_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Clears a run's execution limits when the runner exits (normal, error,
+/// cancellation, or panic). The runner owns this cleanup: tasks leave before
+/// Node's asynchronous `journal/append` reads the limits.
+struct ForgetRunLimits {
+    executor: Arc<dyn AgentExecutor>,
+    run_id: String,
+}
+
+impl Drop for ForgetRunLimits {
+    fn drop(&mut self) {
+        self.executor.forget_run(&self.run_id);
+    }
+}
+
 /// Outcome of asking the engine to cancel one pending agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentKillOutcome {
@@ -422,6 +436,10 @@ impl WorkflowRunner {
         done_tx: watch::Sender<Option<WorkflowResult>>,
         mut kill_rx: oneshot::Receiver<()>,
     ) -> Result<(), WorkflowError> {
+        let _forget_limits = ForgetRunLimits {
+            executor: Arc::clone(&self.agent_executor),
+            run_id: run_id.clone(),
+        };
         let started_at_iso = peri_time::now_utc_rfc3339();
 
         // 1. Persist script
@@ -727,8 +745,8 @@ impl WorkflowRunner {
 
         // Cleanup: drop per-run limit state (计数随 run 结束)
         self.run_limit_states.remove(&run_id);
-        // 执行器持有的每次执行上限事实同样随 run 回收，避免跨 run 残留。
-        self.agent_executor.forget_run(&run_id);
+        // 执行器持有的每次执行上限事实由 `_forget_limits` 在 run 退出时回收；
+        // 任务离场不清除，保证异步 journal/append 仍能读到本次执行事实。
 
         // Cleanup old runs from journal
         drop(run_lease);

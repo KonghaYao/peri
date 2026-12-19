@@ -35,6 +35,7 @@ fn make_subagent(id: &str, name: &str) -> TuiSubAgentGroup {
         view_models: im::Vector::new(),
         collapsed: false,
         is_running: false,
+        is_background: false,
         is_error: false,
         error_reason: None,
         preview_omitted: false,
@@ -124,10 +125,18 @@ fn detail_header_status_symbol_matches_shared_group_head_mapping() {
         0,
     );
     let (grid, width) = measured_detail(80);
-    for (running, error) in [(true, false), (false, false), (false, true)] {
+    for (running, error, is_background) in [
+        (true, false, false),
+        (true, false, true),
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+    ] {
         let mut group = make_subagent("alpha", "Alpha");
         group.is_running = running;
         group.is_error = error;
+        group.is_background = is_background;
         let lines = super::detail_header_lines(&group, &grid, width, &env, None);
         let text = lines_text(&lines);
         assert!(text.contains("Alpha"), "身份头含名称，实际 {text:?}");
@@ -135,25 +144,87 @@ fn detail_header_status_symbol_matches_shared_group_head_mapping() {
 
         let symbol_span = &lines[0].spans[0];
         let (expected_symbol, expected_color) =
-            crate::kit::message_area::render::status_symbol_and_color(&env, running, error);
+            crate::kit::message_area::render::status_symbol_and_color(
+                &env,
+                running,
+                error,
+                is_background,
+            );
         assert_eq!(
             symbol_span.style.fg,
             Some(expected_color),
-            "符号色取共享映射（running={running}, error={error}）"
+            "符号色取共享映射（running={running}, error={error}, bg={is_background}）"
         );
-        if running {
+        if running && !is_background {
             assert!(
                 is_running_frame(&symbol_span.content),
-                "running 使用动画符号，实际 {:?}",
+                "前台 running 使用动画符号，实际 {:?}",
+                symbol_span.content
+            );
+        } else if running {
+            assert_eq!(
+                symbol_span.content.trim_end(),
+                crate::kit::terminal_caps::symbols(&env.caps).running,
+                "后台 running 使用静态 running 符号"
+            );
+            assert!(
+                !symbol_span.content.chars().any(|c| {
+                    crate::components::spinner::animation::BRAILLE_LOADING_FRAMES.contains(&c)
+                }),
+                "后台 running 不得播放 braille 动画，实际 {:?}",
                 symbol_span.content
             );
         } else {
             assert_eq!(
                 symbol_span.content.trim_end(),
                 expected_symbol,
-                "completed/failed 符号取共享映射（error={error}）"
+                "completed/failed 符号取共享映射（error={error}, bg={is_background}）"
             );
         }
+    }
+}
+
+/// 后台 live 详情的身份头同样使用静态 running 符号；界面时钟更新耗时，
+/// 但不切换 braille 帧。
+#[test]
+fn detail_header_background_running_uses_static_marker() {
+    let mut env = crate::kit::entry_render_cache::RenderEnv::capture(
+        std::sync::Arc::new(peri_theme::builtin::dark_theme()),
+        0,
+    );
+    let (grid, width) = measured_detail(80);
+    let detail = crate::kit::atoms::BgLiveDetail {
+        status: crate::kit::atoms::BgLiveStatus::Running,
+        ..live_detail_for("bg-agent", "subagent-live", "running body")
+    };
+    let live = std::collections::HashMap::from([("task-live".to_string(), detail)]);
+    let group =
+        super::find_live_detail_subagent(&live, &[], Some("task-live")).expect("live detail group");
+    assert!(group.is_background, "live 后台详情必须标记为后台运行");
+    assert!(group.is_running);
+
+    for frame in [0, 7] {
+        env.frame = frame;
+        let lines = super::detail_header_lines(&group, &grid, width, &env, Some("3s"));
+        let symbol = &lines[0].spans[0];
+        assert_eq!(
+            symbol.content.trim_end(),
+            crate::kit::terminal_caps::symbols(&env.caps).running,
+            "frame={frame} 后台详情使用静态 running 符号，实际 {:?}",
+            symbol.content
+        );
+        assert!(
+            !symbol.content.chars().any(|c| {
+                crate::components::spinner::animation::BRAILLE_LOADING_FRAMES.contains(&c)
+            }),
+            "frame={frame} 后台详情不得播放 braille 动画，实际 {:?}",
+            symbol.content
+        );
+        assert_eq!(
+            symbol.style.fg,
+            Some(env.theme.semantic.status.running),
+            "后台 running 保持 running 语义色"
+        );
     }
 }
 

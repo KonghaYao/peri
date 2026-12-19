@@ -4,6 +4,12 @@ use crate::session::user_input::EnqueueUserInputRequest;
 use crate::session::user_input::PluginSelection;
 use crate::session::user_input::UserInputQueueReceipt;
 use crate::session::user_input::UserInputQueueSnapshotRequest;
+use crate::session::SESSION_INPUT_CLOSING_REASON;
+
+#[test]
+fn test_session_input_closing_reason_is_a_stable_wire_marker() {
+    assert_eq!(SESSION_INPUT_CLOSING_REASON, "session_input_closing");
+}
 
 #[test]
 fn test_user_input_enqueue_roundtrip_preserves_draft_and_content() {

@@ -20,7 +20,7 @@
 
 ## 协议与不确定结果
 
-ACP 协商 `peri.userInputQueue` 后，使用 `session/input/enqueue`、`session/input/dispatch`、`session/input/takeback` 和 `session/input/snapshot`。变更绑定会话、generation、command ID 和输入身份；回复和事件按 revision 合并。低于当前 revision 的旧快照不能覆盖新状态，同版本须与已知投影一致。会话准备失败且请求确定未发出时恢复原稿；已经发出但缺回执时保留原内容与 input ID 并对账。容量满时拒绝新输入并保留当前草稿。[请求与状态类型](../../peri-acp-types/src/session/user_input.rs)
+ACP 协商 `peri.userInputQueue` 后，使用 `session/input/enqueue`、`session/input/dispatch`、`session/input/takeback` 和 `session/input/snapshot`。变更绑定会话、generation、command ID 和输入身份；回复和事件按 revision 合并。低于当前 revision 的旧快照不能覆盖新状态，同版本须与已知投影一致。会话准备失败且请求确定未发出时恢复原稿；已经发出但缺回执时保留原内容与 input ID 并对账。容量满时拒绝新输入并保留当前草稿。会话关闭时 enqueue、dispatch、takeback 以 `-32010` 和 `data.reason = "session_input_closing"` 明确拒绝，客户端按确定未受理处理：复述原因、恢复原稿一次并停止自动重试；`session/input/snapshot` 仍可读取。未携带该标记的 `-32010`（如重载、过载）仍按未知回执保留与对账。[请求与状态类型](../../peri-acp-types/src/session/user_input.rs)
 
 Queued 表示已持久接纳。选择提交后可进入 Dispatching，Receive 领取后进入 Claimed，写入历史后才发布 Delivered。取回与 Receive 的竞争只有一种终态。客户端依照稳定 input ID 去重，由可靠的交付事件生成气泡；终态快照只清理提交反馈。事件重试按至少一次投递处理，重试耗尽报告执行失败，不能以普通完成掩盖缺失。重启后从 MQ 恢复尚未移交的草稿，旧选择与运行票据留在原进程。[Thread MQ](14-thread-mq.md) · [幂等性测试](../../peri-agent/src/session/user_input_mailbox_idempotency_test.rs)
 

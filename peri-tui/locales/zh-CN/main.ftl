@@ -1574,6 +1574,7 @@ reminder-compact-summary = 压缩摘要
 # 待发送队列
 steer-queue-title = 待发送 { $count }
 steer-input-rejected = 输入未被接收，原稿已保留。
+steer-input-rejected-reason = 输入未被接收：{ $error }。原稿已保留。
 steer-input-uncertain = 暂未收到输入回执，正在核对并重试。
 steer-session-unavailable = 会话未能建立：{ $error }。原稿已保留。
 steer-fatal-not-sent = 执行失败，{ $count } 条尚未发出的输入已恢复到输入框。
