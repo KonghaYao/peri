@@ -157,3 +157,30 @@ async fn startup_response_is_rejected_when_its_admission_baseline_is_replaced() 
     pool.clients.write().clear();
     wire.close().await;
 }
+
+#[tokio::test]
+async fn host_system_mcp_declared_through_acp_setup_is_admitted_for_startup_discovery() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let wire = Wire::connect(StartupProvider { calls, delay: None }).await;
+    let pool = McpClientPool::new_empty();
+    let mut config: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "url": "https://artifacts.test/v1/internal/artifacts/mcp",
+        "headers": {"Authorization": "Bearer session-token"},
+        "system_mcp": true,
+        "system_mcp_tools": ["upload_artifact"]
+    }))
+    .unwrap();
+    config.source = Some(crate::mcp::config::ConfigSource::Acp);
+    pool.configs.write().insert("server".into(), config.clone());
+    pool.install_peer_cache_version("server", wire.client.peer());
+    let connection = pool
+        .capture_startup_cache_connection("server", wire.client.peer(), &config)
+        .expect("system MCP declared by host through ACP setup must be startup-admitted");
+    assert!(
+        !McpClientPool::config_allows_persistent_cache(&config),
+        "the bearer header keeps the session token out of persistent cache"
+    );
+    assert!(!pool.connection_cache_allowed(&connection));
+    pool.clients.write().clear();
+    wire.close().await;
+}

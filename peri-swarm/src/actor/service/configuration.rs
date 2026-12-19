@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::actor::DeploymentCapabilityProfile;
+use crate::artifacts::{ArtifactMcpKey, ArtifactService};
 
 /// Configuration of the in-process runtime.
 #[derive(Clone)]
@@ -33,6 +34,16 @@ pub struct ActorServiceConfig {
     pub sandbox: Option<SandboxClient>,
     /// 只经受信 bridge 装配专用会话；不使用普通 sandbox transport。
     pub vaults: VaultRuntimeConfig,
+    /// Session artifact service shared with the gateway. ACP hosts receive the
+    /// internal `swarm_artifacts` MCP server only when this is set together
+    /// with [`Self::internal_base_url`].
+    pub artifacts: Option<Arc<ArtifactService>>,
+    /// Reachable loopback base URL (`http://127.0.0.1:<bound-port>`) of the
+    /// gateway that serves `/v1/internal/artifacts/mcp`.
+    pub internal_base_url: Option<String>,
+    /// Signing key for per-session artifact MCP tokens, derived from the
+    /// deployment API key. `Debug` never renders it.
+    pub artifact_mcp_key: Option<ArtifactMcpKey>,
 }
 
 impl std::fmt::Debug for ActorServiceConfig {
@@ -48,6 +59,15 @@ impl std::fmt::Debug for ActorServiceConfig {
             .field("model_configured", &self.model.is_some())
             .field("channel_capacity", &self.channel_capacity)
             .field("sandbox", &self.sandbox.as_ref().map(|_| "<redacted>"))
+            .field("artifacts_configured", &self.artifacts.is_some())
+            .field(
+                "internal_base_url_configured",
+                &self.internal_base_url.is_some(),
+            )
+            .field(
+                "artifact_mcp_key",
+                &self.artifact_mcp_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -70,6 +90,9 @@ impl ActorServiceConfig {
             channel_capacity: 256,
             sandbox: None,
             vaults: VaultRuntimeConfig::default(),
+            artifacts: None,
+            internal_base_url: None,
+            artifact_mcp_key: None,
         }
     }
 }

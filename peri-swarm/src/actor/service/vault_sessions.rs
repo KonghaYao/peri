@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::activity::ActivityKind;
 use super::{
-    store_failure, AcpSwarmService, ItemLog, LogicalId, SessionRuntime, SwarmError,
+    store_failure, AcpSwarmService, ChildSpec, ItemLog, LogicalId, SessionRuntime, SwarmError,
     SwarmSessionPatch, SwarmSessionRow,
 };
 use crate::actor::vault_host::VaultHostOpening;
@@ -190,14 +190,16 @@ impl AcpSwarmService {
             hub.sender(),
             hub.tail(),
         ));
-        let config = self.child_config(
-            PathBuf::from(&row.cwd),
+        let logical_id = LogicalId::parse(&row.logical_id)?;
+        let config = self.child_config(ChildSpec {
+            logical_id: &logical_id,
+            cwd: PathBuf::from(&row.cwd),
             model,
-            row.instructions.clone(),
-            Vec::new(),
-            None,
-            row.root_session_id.clone(),
-        );
+            instructions: row.instructions.clone(),
+            mcp_tools: Vec::new(),
+            workspace: None,
+            root_session_id: row.root_session_id.clone(),
+        });
         let vaults = self.vaults();
         let (live, opening) = match vaults.start(row).await {
             Ok(opened) => opened,

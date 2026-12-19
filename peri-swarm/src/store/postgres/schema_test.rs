@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     adopt_refusal, expected_columns, missing_columns, missing_tables, require_supported_meta,
-    swarm_v3_schema, swarm_v4_schema, vault_schema, MetaRow, SchemaEpoch, CREATE_INDEX_SQL,
-    CREATE_META_TABLE_SQL, CREATE_TABLE_SQL, SWARM_STATE_CONTRACT, SWARM_STATE_ENGINE,
-    SWARM_STATE_SCHEMA_VERSION,
+    swarm_v3_schema, swarm_v4_schema, swarm_v5_schema, vault_schema, MetaRow, SchemaEpoch,
+    CREATE_INDEX_SQL, CREATE_META_TABLE_SQL, CREATE_TABLE_SQL, SWARM_STATE_CONTRACT,
+    SWARM_STATE_ENGINE, SWARM_STATE_SCHEMA_VERSION,
 };
 use crate::store::SwarmStateError;
 
@@ -30,12 +30,12 @@ fn current() -> MetaRow {
 }
 
 #[test]
-fn the_owned_identity_is_version_four_on_postgres() {
-    assert_eq!(SWARM_STATE_SCHEMA_VERSION, 4);
+fn the_owned_identity_is_version_five_on_postgres() {
+    assert_eq!(SWARM_STATE_SCHEMA_VERSION, 5);
     assert_eq!(SWARM_STATE_ENGINE, "postgres");
     assert_eq!(SWARM_STATE_CONTRACT, "peri.swarm.postgres/v1");
     require_supported_meta(&current()).expect("this build's identity is supported");
-    for legacy in [1, 2, 3] {
+    for legacy in [1, 2, 3, 4] {
         require_supported_meta(&meta(legacy, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT))
             .expect("已登记的旧版本可迁移");
     }
@@ -43,22 +43,22 @@ fn the_owned_identity_is_version_four_on_postgres() {
 
 #[test]
 fn a_newer_version_fails_closed_with_a_repair_hint() {
-    let error = require_supported_meta(&meta(5, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT))
-        .expect_err("version 5 is not this build's");
+    let error = require_supported_meta(&meta(6, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT))
+        .expect_err("version 6 is not this build's");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 5,
-                expected: 4
+                found: 6,
+                expected: 5
             }
         ),
         "{error:?}"
     );
     let message = error.to_string();
     for hint in [
-        "version 5",
-        "expected 4",
+        "version 6",
+        "expected 5",
         "PERI_SWARM_STATE_STORE",
         "README",
     ] {
@@ -75,7 +75,7 @@ fn an_older_version_fails_closed_too() {
             error,
             SwarmStateError::SchemaVersion {
                 found: 0,
-                expected: 4
+                expected: 5
             }
         ),
         "{error:?}"
@@ -129,7 +129,7 @@ fn a_long_relation_list_is_truncated() {
 #[test]
 fn the_shape_check_reports_every_missing_column() {
     let mut actual: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (table, columns) in expected_columns(SchemaEpoch::V4) {
+    for (table, columns) in expected_columns(SchemaEpoch::V5) {
         actual
             .entry(table.to_owned())
             .or_default()
@@ -140,6 +140,7 @@ fn the_shape_check_reports_every_missing_column() {
         SchemaEpoch::V2,
         SchemaEpoch::V3,
         SchemaEpoch::V4,
+        SchemaEpoch::V5,
     ] {
         assert!(missing_columns(&actual, epoch).is_empty());
     }
@@ -163,6 +164,7 @@ fn the_shape_check_reports_every_missing_column() {
     ];
     assert_eq!(missing_columns(&actual, SchemaEpoch::V1), expected);
     assert_eq!(missing_columns(&actual, SchemaEpoch::V4), expected);
+    assert_eq!(missing_columns(&actual, SchemaEpoch::V5), expected);
 }
 
 #[test]
@@ -171,6 +173,7 @@ fn the_expected_shape_extends_six_tables_then_three_then_four() {
     assert_eq!(expected_columns(SchemaEpoch::V2).count(), 9);
     assert_eq!(expected_columns(SchemaEpoch::V3).count(), 13);
     assert_eq!(expected_columns(SchemaEpoch::V4).count(), 14);
+    assert_eq!(expected_columns(SchemaEpoch::V5).count(), 15);
     assert_eq!(CREATE_TABLE_SQL.len(), 5);
     assert_eq!(CREATE_INDEX_SQL.len(), 2);
     assert_eq!(vault_schema::DDL.matches("CREATE TABLE ").count(), 3);
@@ -184,10 +187,33 @@ fn the_expected_shape_extends_six_tables_then_three_then_four() {
     assert_eq!(swarm_v3_schema::INDEXES.len(), 5);
     assert_eq!(swarm_v4_schema::DDL.matches("ALTER TABLE ").count(), 2);
     assert_eq!(swarm_v4_schema::DDL.matches("CREATE INDEX ").count(), 1);
+    assert_eq!(swarm_v5_schema::DDL.matches("CREATE TABLE ").count(), 1);
+    assert_eq!(swarm_v5_schema::DDL.matches("CREATE INDEX ").count(), 2);
     assert_eq!(
-        CREATE_INDEX_SQL.len() + 1 + swarm_v3_schema::INDEXES.len() + 1,
-        9,
-        "the v4 build owns nine explicit indexes across three epochs"
+        swarm_v5_schema::DDL.matches("CREATE UNIQUE INDEX ").count(),
+        1
+    );
+    assert_eq!(swarm_v5_schema::INDEXES.len(), 3);
+    assert_eq!(
+        CREATE_INDEX_SQL.len() + 1 + swarm_v3_schema::INDEXES.len() + 1 + 3,
+        12,
+        "the v5 build owns twelve explicit indexes across four epochs"
+    );
+    assert_eq!(swarm_v5_schema::EXPECTED_COLUMNS.len(), 1);
+    assert_eq!(swarm_v5_schema::EXPECTED_COLUMNS[0].0, "swarm_artifacts");
+    assert_eq!(
+        swarm_v5_schema::EXPECTED_COLUMNS[0].1,
+        [
+            "artifact_id",
+            "logical_id",
+            "name",
+            "sha256",
+            "metadata_json",
+            "source",
+            "created_at",
+            "expires_at",
+            "idempotency_key",
+        ]
     );
     assert_eq!(swarm_v4_schema::EXPECTED_COLUMNS.len(), 1);
     assert_eq!(
@@ -215,6 +241,26 @@ fn legacy_ddl_is_idempotent_but_new_ddl_does_not_adopt_objects() {
     assert!(!swarm_v4_schema::DDL.contains("IF NOT EXISTS"));
     assert!(!swarm_v4_schema::DDL.contains("CONCURRENTLY"));
     assert!(!swarm_v4_schema::DDL.contains("DEFAULT 'root'"));
+    assert!(!swarm_v5_schema::DDL.contains("IF NOT EXISTS"));
+    assert!(!swarm_v5_schema::DDL.contains("CONCURRENTLY"));
+}
+
+#[test]
+fn only_the_v5_artifact_key_uses_explicit_c_collation() {
+    let collated: Vec<&str> = swarm_v5_schema::DDL
+        .lines()
+        .filter(|line| line.contains("COLLATE"))
+        .collect();
+    assert_eq!(
+        collated.len(),
+        1,
+        "ordinary TEXT columns must keep the server default collation: {collated:?}"
+    );
+    assert!(
+        collated[0].contains("artifact_id") && collated[0].contains("COLLATE \"C\""),
+        "only the artifact_id key cursor is pinned to C: {:?}",
+        collated[0]
+    );
 }
 
 #[test]
@@ -302,6 +348,16 @@ fn a_missing_authoritative_table_is_reported_not_repaired() {
         .collect();
     assert!(missing_tables(&v3, SchemaEpoch::V3).is_empty());
     assert!(missing_tables(&v3, SchemaEpoch::V4).is_empty());
+    assert_eq!(missing_tables(&v3, SchemaEpoch::V5), ["swarm_artifacts"]);
+    let v4: Vec<String> = expected_columns(SchemaEpoch::V4)
+        .map(|(table, _)| table.to_owned())
+        .collect();
+    assert!(missing_tables(&v4, SchemaEpoch::V4).is_empty());
+    assert_eq!(missing_tables(&v4, SchemaEpoch::V5), ["swarm_artifacts"]);
+    let v5: Vec<String> = expected_columns(SchemaEpoch::V5)
+        .map(|(table, _)| table.to_owned())
+        .collect();
+    assert!(missing_tables(&v5, SchemaEpoch::V5).is_empty());
 }
 
 mod migration {
@@ -450,7 +506,7 @@ mod migration {
             .fetch_all(&pool)
             .await
             .expect("迁移次数");
-        assert_eq!(updates, [4], "1→4 is one UPDATE of the identity row");
+        assert_eq!(updates, [5], "1→5 is one UPDATE of the identity row");
         let created: String = sqlx::query_scalar("SELECT created_at FROM swarm_meta")
             .fetch_one(&pool)
             .await
@@ -458,7 +514,7 @@ mod migration {
         assert_eq!(created, LEGACY_CREATED_AT);
         assert_eq!(
             fixture.meta().await,
-            [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+            [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
         );
         a.close().await.expect("关闭副本 A");
         b.close().await.expect("关闭副本 B");
@@ -480,7 +536,7 @@ mod migration {
         pool.close().await;
 
         let before = fixture.relations().await;
-        let store = SwarmStateStore::open(&config).await.expect("v2 → v4");
+        let store = SwarmStateStore::open(&config).await.expect("v2 → v5");
         assert_eq!(
             store.swarm_get_session("legacy").await.expect("会话读回"),
             Some(expected_session),
@@ -492,6 +548,7 @@ mod migration {
             "swarm_environment_templates",
             "swarm_automations",
             "swarm_automation_invocations",
+            "swarm_artifacts",
         ] {
             assert!(
                 after
@@ -513,7 +570,7 @@ mod migration {
         );
         assert_eq!(
             fixture.meta().await,
-            [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+            [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
         );
         store.close().await.expect("close");
         fixture.close().await;
@@ -646,7 +703,7 @@ mod migration {
             let error = SwarmStateStore::open(&fixture.config()).await.expect_err("权威对象或索引定义不符，拒绝启动");
             assert!(matches!(error, SwarmStateError::Schema(detail) if detail.contains(expected_error)));
             assert_eq!(fixture.relations().await, before, "校验失败不应修复或建新对象");
-            assert_eq!(fixture.meta().await[0].0, 4);
+            assert_eq!(fixture.meta().await[0].0, 5);
             fixture.execute(restore).await;
         }
         fixture.close().await;
@@ -700,7 +757,7 @@ mod migration {
                 "{error:?}"
             );
             assert_eq!(fixture.relations().await, before, "校验失败不应修复或建新对象");
-            assert_eq!(fixture.meta().await[0].0, 4);
+            assert_eq!(fixture.meta().await[0].0, 5);
             fixture.execute(restore).await;
         }
         fixture.close().await;

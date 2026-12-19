@@ -47,6 +47,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::reader::{ItemLog, PermissionStart};
+use crate::artifacts::mcp::ArtifactMcpToken;
 use crate::domain::{ApprovalDecision, McpToolSpec};
 use crate::sandbox::SandboxMcpBinding;
 
@@ -88,6 +89,26 @@ const META_SWARM_SANDBOX: &str = "peri.swarmSandbox";
 /// actually run in. It is never a gateway host path.
 const META_WORKSPACE_PATH: &str = "peri.workspacePath";
 
+/// Internal `swarm_artifacts` MCP binding for one host attach. The token is
+/// minted per `session/new` / `session/resume` and never rendered by `Debug`.
+#[derive(Clone)]
+pub struct ArtifactsMcpBinding {
+    /// Absolute internal endpoint (`<base>/v1/internal/artifacts/mcp`).
+    pub url: String,
+    /// Per-session bearer token verified by the internal route.
+    pub token: ArtifactMcpToken,
+}
+
+impl std::fmt::Debug for ArtifactsMcpBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ArtifactsMcpBinding")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Everything one child needs that the service already validated.
 #[derive(Clone)]
 pub struct ChildConfig {
@@ -116,6 +137,9 @@ pub struct ChildConfig {
     /// single `workspace` entry and a caller entry with the same name is
     /// rejected before assembly.
     pub workspace: Option<SandboxMcpBinding>,
+    /// Internal session-artifact MCP binding. When present it becomes the
+    /// `swarm_artifacts` HTTP entry on every `session/new` and `session/resume`.
+    pub artifacts_mcp: Option<ArtifactsMcpBinding>,
     /// Reserved root session id (UUIDv7) handed to `session/new`.
     pub root_session_id: String,
     /// Deployment-owned session-store business handle.
@@ -138,6 +162,7 @@ impl std::fmt::Debug for ChildConfig {
             .field("has_instructions", &self.instructions.is_some())
             .field("mcp_tool_count", &self.mcp_tools.len())
             .field("has_workspace", &self.workspace.is_some())
+            .field("has_artifacts_mcp", &self.artifacts_mcp.is_some())
             .field(
                 "shared_session_resources",
                 &self.session_resources.is_some(),
@@ -295,20 +320,37 @@ fn workspace_mcp_entry(binding: &SandboxMcpBinding) -> Value {
     entry
 }
 
+/// One ACP `mcpServers` entry for the internal session-artifact MCP route.
+///
+/// The URL is this process's internal endpoint; the `Authorization` value is a
+/// fresh per-session bearer token and is only assembled in memory.
+fn artifacts_mcp_entry(binding: &ArtifactsMcpBinding) -> Value {
+    json!({
+        "type": "http",
+        "name": crate::artifacts::mcp::SERVER_CONFIG_NAME,
+        "url": binding.url,
+        "headers": [{
+            "name": "Authorization",
+            "value": format!("Bearer {}", binding.token.as_str()),
+        }],
+    })
+}
+
 /// `session/new` parameters for one child.
 ///
-/// The internal workspace entry (if any) comes first, then the caller's
-/// declarations in their normalized order. No declaration and no workspace
-/// keeps the request byte-identical to S4: the key is omitted rather than sent
-/// as an empty array.
+/// The internal workspace and artifact entries (if any) come first, then the
+/// caller's declarations in their normalized order. No declaration and no
+/// internal binding keeps the request byte-identical to S4: the key is omitted
+/// rather than sent as an empty array.
 fn session_new_params(
     cwd: &str,
     meta: Value,
     workspace: Option<&SandboxMcpBinding>,
+    artifacts: Option<&ArtifactsMcpBinding>,
     tools: &[McpToolSpec],
 ) -> Value {
     let mut params = json!({ "cwd": cwd, "_meta": meta });
-    let servers = mcp_servers(workspace, tools);
+    let servers = mcp_servers(workspace, artifacts, tools);
     if !servers.is_empty() {
         params["mcpServers"] = Value::Array(servers);
     }
@@ -324,24 +366,33 @@ fn session_resume_params(
     cwd: &str,
     root_session_id: &str,
     workspace: Option<&SandboxMcpBinding>,
+    artifacts: Option<&ArtifactsMcpBinding>,
     tools: &[McpToolSpec],
 ) -> Value {
     let mut params = json!({ "sessionId": root_session_id, "cwd": cwd });
     if entry != SessionEntry::Interrupted {
         params["replayFrom"] = json!({"type":"start"});
     }
-    let servers = mcp_servers(workspace, tools);
+    let servers = mcp_servers(workspace, artifacts, tools);
     if !servers.is_empty() {
         params["mcpServers"] = Value::Array(servers);
     }
     params
 }
 
-fn mcp_servers(workspace: Option<&SandboxMcpBinding>, tools: &[McpToolSpec]) -> Vec<Value> {
-    let mut servers: Vec<Value> =
-        Vec::with_capacity(tools.len() + usize::from(workspace.is_some()));
+fn mcp_servers(
+    workspace: Option<&SandboxMcpBinding>,
+    artifacts: Option<&ArtifactsMcpBinding>,
+    tools: &[McpToolSpec],
+) -> Vec<Value> {
+    let mut servers: Vec<Value> = Vec::with_capacity(
+        tools.len() + usize::from(workspace.is_some()) + usize::from(artifacts.is_some()),
+    );
     if let Some(binding) = workspace {
         servers.push(workspace_mcp_entry(binding));
+    }
+    if let Some(binding) = artifacts {
+        servers.push(artifacts_mcp_entry(binding));
     }
     servers.extend(tools.iter().map(mcp_server_entry));
     servers

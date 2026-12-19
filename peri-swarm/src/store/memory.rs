@@ -14,6 +14,8 @@ use super::{
     SwarmTurnUsageRow, TurnClaim, TurnReservation, MAX_BINDING_PAGE,
 };
 
+#[path = "memory_artifacts.rs"]
+mod artifacts;
 #[cfg(test)]
 #[path = "memory_faults.rs"]
 mod faults;
@@ -76,6 +78,9 @@ pub struct MemorySwarmStore {
     /// Test-only: report the Agents port as not assembled.
     #[cfg(test)]
     agents_port_missing: std::sync::atomic::AtomicBool,
+    /// Test-only: report the session artifacts port as not assembled.
+    #[cfg(test)]
+    artifacts_port_missing: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -87,12 +92,14 @@ struct MemoryState {
     /// `(created_at, turn_id)` is the stable total order used by `turns.list`.
     turns: BTreeMap<String, BTreeMap<(i64, String), SwarmTurnRow>>,
     vaults: vaults::MemoryVaults,
+    artifacts: artifacts::MemoryArtifacts,
     v3: v3::MemoryV3,
 }
 
 fn delete_session_rows(state: &mut MemoryState, logical_id: &str) {
     state.sessions.remove(logical_id);
     state.vaults.remove_mount(logical_id);
+    state.artifacts.remove_session(logical_id);
     state.items.remove(logical_id);
     state.turns.remove(logical_id);
     state.inputs.retain(|(session, _), _| session != logical_id);
@@ -157,6 +164,17 @@ impl MemorySwarmStore {
 #[async_trait]
 impl SwarmStore for MemorySwarmStore {
     fn swarm_vaults(&self) -> Result<&dyn super::VaultStore, crate::vaults::VaultError> {
+        Ok(self)
+    }
+
+    fn swarm_artifacts(&self) -> Result<&dyn super::ArtifactStore, StoreError> {
+        #[cfg(test)]
+        if self
+            .artifacts_port_missing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unsupported("session artifacts".to_owned()));
+        }
         Ok(self)
     }
 

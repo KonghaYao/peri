@@ -44,7 +44,7 @@ mise -E mini run mini down
 
 ### 构建与配置预检
 
-`peri-swarm` 的 feature 决定编入哪些能力：`rivet` 是 Cluster 的 actor 宿主，`telemetry` 是 OTLP/HTTP 导出，`full = ["rivet", "telemetry"]` 是默认值。Mini 只需要网关，因此精简构建固定 `--no-default-features`；要在 Mini 里启用 OTLP，用 `--no-default-features --features telemetry`，它与完整构建的 `--mini` 走同一个初始化。没有 `telemetry` feature 时，如果设置了任一 `OTEL_EXPORTER_OTLP_*_ENDPOINT`（且 `OTEL_SDK_DISABLED` 不是 `true`），进程会启动失败并只报变量名，不会静默无遥测。
+`peri-swarm` 的 feature 决定编入哪些能力：`rivet` 是 Cluster 的 actor 宿主并启用 `artifacts-s3`（S3 兼容对象存储后端），`telemetry` 是 OTLP/HTTP 导出，`full = ["rivet", "telemetry"]` 是默认值。`fs` artifacts 后端始终编译，`s3` 后端与 HTTP 传输依赖只在 `artifacts-s3` 下启用。Mini 只需要网关，因此精简构建固定 `--no-default-features`（不启用 `rivet`/`artifacts-s3`，仅编入 `fs` artifacts 后端；`scripts/mini.py` 启动时也固定 `PERI_SWARM_ARTIFACT_BACKEND=fs`，根目录指向数据目录下的 `artifacts`）；要在 Mini 里启用 OTLP，用 `--no-default-features --features telemetry`，它与完整构建的 `--mini` 走同一个初始化。没有 `telemetry` feature 时，如果设置了任一 `OTEL_EXPORTER_OTLP_*_ENDPOINT`（且 `OTEL_SDK_DISABLED` 不是 `true`），进程会启动失败并只报变量名，不会静默无遥测。
 
 启动前可先用同一份环境跑只读预检。`check-config` 不会启动网关、建库、迁移或建会话；默认只做结构校验，`--probe` 才连接依赖：
 
@@ -156,7 +156,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 网关容器显式设置 `PERI_SWARM_BIND=0.0.0.0:8080` 和 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK=1`，
 宿主只发布 `127.0.0.1:${PERI_SWARM_PORT:-8080}`。数据库仅监听网关容器回环地址，
 Sandbox 的 8081 仅供容器内网访问。二者都不发布到宿主。网关先执行 `check-config --mini`，
-首次迁移后等待 `/healthz`，再运行 `check-config --mini --probe`，核对状态库 schema v4、
+首次迁移后等待 `/healthz`，再运行 `check-config --mini --probe`，核对状态库 schema v5、
 会话库连接和 Sandbox。全部通过后容器才变为健康。后续健康检查持续访问 `/healthz`。
 排障可用 `docker compose logs --tail=100 peri-swarm-mini`。不要公开原始日志。
 客户端使用网关地址和独立的 API key，示例见[接入指南](../../docs/reference/swarm-agent-integration.md)。

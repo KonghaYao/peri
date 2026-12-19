@@ -4,11 +4,14 @@ use std::time::Duration;
 
 use url::Url;
 
+#[path = "config_artifacts.rs"]
+pub mod artifacts;
 #[path = "config_automations.rs"]
 mod automations;
 mod profile_slots;
 #[path = "config_vaults.rs"]
 mod vaults;
+pub use artifacts::{ArtifactsBackend, ArtifactsConfig, FsArtifactsConfig, S3ArtifactsConfig};
 pub use automations::AutomationsConfig;
 pub(crate) use profile_slots::parse_settings_profiles;
 pub(crate) use vaults::load_rekey_keys;
@@ -97,6 +100,16 @@ impl DeploymentApiKey {
             ));
         }
         Ok(Self(value))
+    }
+
+    /// Derive the MAC key for internal artifact MCP session tokens.
+    ///
+    /// The derivation is domain-separated from the deployment bearer, so the
+    /// API key itself never verifies as an artifact token. The raw secret is
+    /// not exposed.
+    #[must_use]
+    pub fn artifact_mcp_key(&self) -> crate::artifacts::ArtifactMcpKey {
+        crate::artifacts::ArtifactMcpKey::derive_from_secret(self.0.as_bytes())
     }
 
     /// Constant-time comparison for the `Authorization: Bearer` value.
@@ -225,6 +238,9 @@ pub struct SwarmConfig {
     /// (`PERI_SWARM_AUTOMATIONS_ENABLED` and the `PERI_SWARM_AUTOMATION_*`
     /// bounds).
     pub automations: AutomationsConfig,
+    /// Session artifact blob storage (`PERI_SWARM_ARTIFACT_*`). `None` keeps
+    /// every artifact route at `503 storage_unavailable`.
+    pub artifacts: Option<ArtifactsConfig>,
 }
 
 impl SwarmConfig {
@@ -280,6 +296,7 @@ impl SwarmConfig {
             model,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
             automations: AutomationsConfig::from_env_map(&lookup)?,
+            artifacts: ArtifactsConfig::from_env_map(&lookup)?,
         })
     }
 

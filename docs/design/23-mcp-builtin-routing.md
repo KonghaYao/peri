@@ -20,6 +20,8 @@ v5 能力表固定七项。`board` 依赖 `workspace`，关闭集由 `closed_cap
 
 部署 `PERI_MCP_BUILTIN` 缺省使用 v5，`legacy` / `v4` 选择旧实例，`off` / `0` 零注入。兼容表由 v5 声明导出；旧逐实例配置与 middleware 策略键显式映射，旧 transcript 名可展示、过滤，v5 执行不接受旧 builtin 前缀。退出兼容期须确认旧配置可解释、仍需冷恢复的会话能读取、外部 MCP 不受影响。部署开关只影响新会话装配，已有会话不热切换；冷恢复按会话冻结的装配模式解释。Standalone `peri mcp-start peri` 的显式 `--capability` 优先于工作区扩展 `mcpServers.peri.x-peri.capabilities`。
 
+会话 artifacts 的 `swarm_artifacts` server 不属于 `peri` 出口或七项 builtin 能力：配置了 artifact 后端时，网关在 `mcpServers` 额外注入按会话令牌认证的内部 HTTP MCP（保留名，调用方不能声明），只暴露裸工具 `upload_artifact`，不经过 `peri` 内置出口的装配与关闭逻辑。见[外部 Agent 接入指南](../reference/swarm-agent-integration.md) §8.6。
+
 关闭 workspace 时，技能、Agent 定义、项目指令及 MetaHarness 的工作区段落覆盖也按来源一起撤下。宿主不能改读本地磁盘找回已关闭资源；缺少可选段落覆盖时保留内置段落并给出诊断。同名外部 MCP 不受 builtin 能力关闭影响。
 
 ## Workspace 与 Sandbox

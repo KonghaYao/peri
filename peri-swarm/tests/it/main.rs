@@ -10,6 +10,7 @@ mod http_contract_test;
 mod http_route_precedence_test;
 mod http_templates_test;
 mod http_vaults_test;
+mod internal_artifacts_mcp_test;
 mod items_pagination_test;
 mod mcp_injection_test;
 mod openai_compat_test;

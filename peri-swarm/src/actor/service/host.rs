@@ -406,28 +406,19 @@ impl AcpSwarmService {
         &self,
         command: &CreateSessionCommand,
     ) -> Result<(EnvironmentRef, Option<(SandboxMcpBinding, SwarmBindingRow)>), SwarmError> {
-        if command.environment == EnvironmentKind::None {
-            return Ok((EnvironmentRef::none(), None));
+        // Reserved labels belong to the gateway/host on every environment path,
+        // including `none` which never touches the sandbox. Validate before the
+        // early return and before any reservation so a caller cannot claim an
+        // internal server name or leak a binding.
+        for (index, tool) in command.mcp_tools.iter().enumerate() {
+            crate::service::agents::ensure_mcp_server_label_available(
+                &tool.server_label,
+                &format!("tools[{index}].server_label"),
+            )?;
         }
 
-        // The injected entry owns the ACP `workspace` name. A caller using the
-        // same label is a real duplicate, not a policy refusal; fail before
-        // touching the bridge so no reservation is leaked.
-        if let Some(tool) = command
-            .mcp_tools
-            .iter()
-            .find(|tool| tool.server_label == WORKSPACE_MCP_SERVER_NAME)
-        {
-            return Err(SwarmError::new(
-                ErrorKind::Conflict,
-                ErrorCode::IdentityConflict,
-                "server_label \"workspace\" is already bound to the session workspace",
-            )
-            .with_details(json!({
-                "field": "tools",
-                "serverLabel": tool.server_label,
-                "reason": "duplicate_server_label",
-            })));
+        if command.environment == EnvironmentKind::None {
+            return Ok((EnvironmentRef::none(), None));
         }
 
         let client = self.config.sandbox.as_ref().ok_or_else(|| {
@@ -536,14 +527,15 @@ impl AcpSwarmService {
             .with_approval_declarations(request.mcp_tools),
         );
         let root_session_id = request.root_session_id;
-        let config = self.child_config(
-            request.cwd.to_path_buf(),
-            request.model,
-            request.instructions,
-            request.mcp_tools.to_vec(),
-            request.workspace.cloned(),
-            root_session_id.clone(),
-        );
+        let config = self.child_config(ChildSpec {
+            logical_id: request.logical_id,
+            cwd: request.cwd.to_path_buf(),
+            model: request.model,
+            instructions: request.instructions,
+            mcp_tools: request.mcp_tools.to_vec(),
+            workspace: request.workspace.cloned(),
+            root_session_id: root_session_id.clone(),
+        });
         let child = AcpChild::open_session(config, Arc::clone(&log), request.entry)
             .await
             .map_err(|error| {

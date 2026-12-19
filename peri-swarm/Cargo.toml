@@ -14,7 +14,7 @@ test = false
 [features]
 default = ["full"]
 # Cluster 的 Rivet actor 与 gateway 适配器。没有它时二进制只有 Mini 模式。
-rivet = ["dep:rivetkit"]
+rivet = ["dep:rivetkit", "artifacts-s3"]
 # Mini 与 Cluster 共用的 OTLP/HTTP 导出（traces、metrics、logs）。
 telemetry = [
     "dep:opentelemetry",
@@ -23,6 +23,8 @@ telemetry = [
     "dep:opentelemetry-http",
     "dep:tracing-opentelemetry",
 ]
+# 对象存储 S3 适配器：仅在 Cluster/完整构建启用，Mini 的默认 fs 适配器不拉入 S3/TLS 依赖。
+artifacts-s3 = ["opendal/services-s3", "opendal/http-transport-reqwest", "dep:opendal-http-transport-reqwest"]
 # 兼容默认值：完整构建 = 两种能力都在。四种组合见 scripts/check-swarm-features.sh。
 full = ["rivet", "telemetry"]
 
@@ -91,6 +93,12 @@ rivetkit = { version = "=3.1.1", optional = true }
 # the workspace pins 0.13 for other crates, so the actor transport names its own.
 reqwest = { version = "=0.12.28", default-features = false, features = ["stream"] }
 bytes = "=1.12.1"
+# Artifact blob CAS 存储。S3 服务与 HTTP 传输由 `artifacts-s3` 特性单独启用；
+# Mini 只编译 fs 服务，不引入 S3/TLS 传输依赖。
+opendal = { version = "=0.59.5", default-features = false, features = ["services-fs", "executors-tokio"] }
+# The S3 adapter installs a per-operator reqwest transport, so it names the
+# transport crate directly instead of mutating OpenDAL's process-wide default.
+opendal-http-transport-reqwest = { version = "=0.59.5", default-features = false, optional = true }
 rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }
 serde.workspace = true

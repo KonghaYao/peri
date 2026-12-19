@@ -81,6 +81,11 @@ pub enum ErrorCode {
     RegistryUnavailable,
     InvalidCronExpression,
     InvalidTimezone,
+    // Session artifacts (schema v5).
+    UnknownArtifact,
+    ArtifactConflict,
+    StorageUnavailable,
+    InvalidRange,
 }
 
 impl ErrorCode {
@@ -159,6 +164,10 @@ impl ErrorCode {
             Self::RegistryUnavailable => "registry_unavailable",
             Self::InvalidCronExpression => "invalid_cron_expression",
             Self::InvalidTimezone => "invalid_timezone",
+            Self::UnknownArtifact => "unknown_artifact",
+            Self::ArtifactConflict => "artifact_conflict",
+            Self::StorageUnavailable => "storage_unavailable",
+            Self::InvalidRange => "invalid_range",
         }
     }
 }

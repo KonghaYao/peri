@@ -137,20 +137,37 @@ where
         None => None,
     };
     let stores = stores::Stores::open(&config).await?;
+    let artifact_store: Arc<dyn SwarmStore> = stores.state.clone();
+    let artifacts = match build_artifacts(&config, artifact_store) {
+        Ok(artifacts) => artifacts,
+        Err(error) => return stores.close(Err(error)).await,
+    };
     let shutdown = CancellationToken::new();
+    // The host must reach the route it actually bound; `bind_addr` may carry
+    // port 0, so derive the loopback origin from the resolved listener address.
+    let internal_base_url = format!("http://127.0.0.1:{}", bound.port());
 
     let assembly = match mode {
         LaunchMode::Mini => modes::assemble_mini(
             &config,
             &stores,
             vault_runtime,
+            artifacts.clone(),
+            internal_base_url,
             shutdown.clone(),
             lock_failed.clone(),
         ),
         #[cfg(feature = "rivet")]
         LaunchMode::Cluster { token } => {
-            match modes::assemble_cluster(&config, &stores, vault_runtime, token, shutdown.clone())
-            {
+            match modes::assemble_cluster(
+                &config,
+                &stores,
+                vault_runtime,
+                artifacts.clone(),
+                internal_base_url,
+                token,
+                shutdown.clone(),
+            ) {
                 Ok(assembly) => assembly,
                 Err(error) => return stores.close(Err(error)).await,
             }
@@ -221,6 +238,9 @@ where
             Arc::clone(&store),
             config.vaults.key().cloned(),
         )));
+    if let Some(artifacts) = artifacts {
+        state = state.with_artifacts(artifacts);
+    }
     if let Some(passthrough) = config.openai_passthrough.clone() {
         state = state.with_openai_passthrough(passthrough);
     }
@@ -307,6 +327,26 @@ where
     outcome = outcome.and(tasks.drain_all().await);
 
     stores.close(outcome).await
+}
+
+/// Build the artifact service once at startup. `None` is the explicit
+/// "artifacts not configured" state that keeps the four routes at
+/// `503 storage_unavailable`; a configured backend that fails to initialize
+/// fails startup instead of serving a half-built store.
+fn build_artifacts(
+    config: &BootstrapConfig,
+    store: Arc<dyn SwarmStore>,
+) -> Result<Option<Arc<crate::artifacts::ArtifactService>>, BootstrapError> {
+    let Some(artifact_config) = config.artifacts.as_ref() else {
+        return Ok(None);
+    };
+    let blobs = crate::artifacts::OpenDalBlobs::from_config(artifact_config)
+        .map_err(|error| BootstrapError::Artifacts(error.to_string()))?;
+    Ok(Some(Arc::new(crate::artifacts::ArtifactService::new(
+        store,
+        Arc::new(blobs),
+        crate::artifacts::ArtifactOptions::from_config(artifact_config),
+    ))))
 }
 
 /// The shared bind warning: without a Vault key, a non-loopback gateway has no

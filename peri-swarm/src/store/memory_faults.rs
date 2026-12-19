@@ -17,6 +17,11 @@ fn consume(counter: &AtomicUsize, reason: &'static str) -> Result<(), StoreError
 }
 
 impl MemorySwarmStore {
+    /// Test-only: report the session artifacts port as not assembled.
+    pub(crate) fn detach_artifacts_port(&self) {
+        self.artifacts_port_missing.store(true, Ordering::SeqCst);
+    }
+
     /// Test-only: make the next `count` approval settlement appends fail.
     pub(crate) fn fail_next_settlement_appends(&self, count: usize) {
         self.settlement_failures.store(count, Ordering::SeqCst);

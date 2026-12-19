@@ -22,6 +22,10 @@ impl SwarmStore for SwarmStateStore {
         Ok(self)
     }
 
+    fn swarm_artifacts(&self) -> Result<&dyn crate::store::ArtifactStore, StoreError> {
+        Ok(self)
+    }
+
     fn swarm_agents(&self) -> Result<&dyn crate::store::AgentStore, StoreError> {
         Ok(self)
     }

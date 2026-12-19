@@ -360,6 +360,9 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             sandbox: None,
             capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
+            artifacts: None,
+            internal_base_url: None,
+            artifact_mcp_key: None,
         },
     ));
     let store: Arc<dyn SwarmStore> = deployment.store();
