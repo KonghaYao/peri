@@ -20,7 +20,10 @@ use crate::markdown::{GenUiSegment, buffer_to_lines};
 use super::{GenUiAction, GenUiButton, GenUiButtonInfo};
 
 mod answer;
+mod heatmap;
 mod table;
+mod timeline;
+mod trends;
 
 #[derive(Debug, Default)]
 pub struct GenUiRender {
@@ -98,7 +101,7 @@ pub fn render(
         .unwrap_or_default();
     // The parser auto-closes incomplete expressions. A missing field may be
     // the next token. Keep the completed rows and defer diagnostics until close.
-    if segment.partial && segment.parsed.incomplete {
+    if segment.partial && (segment.parsed.incomplete || !segment.parsed.unresolved.is_empty()) {
         output.append(plain(
             "…",
             width,
@@ -159,7 +162,11 @@ fn element(
             let column_width =
                 inner.saturating_sub(children.len().saturating_sub(1) * 2) / children.len().max(1);
             // 按钮保持纵向布局，避免窄视口折行后热区跨列重叠。
-            let horizontal = row && column_width >= 8 && !contains_button(value, 0);
+            // Leave 20 content columns inside a framed card. Short text-only
+            // rows can still sit side by side in a smaller pane.
+            let framed_child = children.iter().any(|child| child["typeName"] == "Card");
+            let min_column = if framed_child { 24 } else { 8 };
+            let horizontal = row && column_width >= min_column && !contains_button(value, 0);
             let mut content = GenUiRender::default();
             let mut columns = Vec::new();
             for child in children {
@@ -245,6 +252,9 @@ fn element(
             }
             output
         }
+        "Timeline" => timeline::render(props, width, theme, partial),
+        "Heatmap" => heatmap::render(props, width, theme, partial),
+        "Trends" => trends::render(props, width, theme, partial),
         "Table" => table::render(props, width, theme, partial),
         "Changes" => answer::changes(props, width, theme, partial),
         "Callout" => answer::callout(
@@ -430,6 +440,9 @@ fn progress(
     let value = raw.as_f64().unwrap_or(f64::NAN);
     let default_max = Value::from(100);
     let total = props.get("max").unwrap_or(&default_max);
+    if partial && total.is_null() {
+        return GenUiRender::default();
+    }
     let max = total.as_f64().unwrap_or(f64::NAN);
     if !max.is_finite() || max <= 0.0 || !(0.0..=max).contains(&value) {
         return muted_error("invalid progress range", width, theme);
@@ -450,7 +463,19 @@ fn progress(
         sanitize(label).replace('\n', " ")
     );
     let body = Style::default().fg(theme.component.markdown.text);
-    let mut output = plain(summary.trim_start(), width, body);
+    let fraction = format!("{raw}/{total}");
+    let mut output = if summary.trim_start().width() > width && fraction.width() <= width {
+        let prefix = summary
+            .trim_start()
+            .strip_suffix(&fraction)
+            .unwrap_or_default()
+            .trim_end();
+        let mut lines = plain(prefix, width, body);
+        lines.append(plain(&fraction, width, body));
+        lines
+    } else {
+        plain(summary.trim_start(), width, body)
+    };
     // Omit decoration before sacrificing the exact numerator and denominator.
     let cells = width.saturating_sub(summary.width() + 2).min(24);
     if cells >= 6 {

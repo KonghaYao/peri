@@ -63,7 +63,13 @@ fn changes_align_on_display_columns_and_keep_units_in_a_narrow_card() {
 fn progress_keeps_the_fraction_even_if_the_bar_does_not_fit() {
     for width in [1, 2, 8, 18, 40, 120] {
         let shown = text(&draw(r#"root = Progress("验收", 999, 1000)"#, width, false));
-        assert!(shown.replace('\n', "").contains("99%  999/1000"), "{shown}");
+        assert!(
+            shown
+                .split_whitespace()
+                .collect::<String>()
+                .contains("99%999/1000"),
+            "{shown}"
+        );
         assert_eq!(shown.contains('━'), width >= 40);
         if width >= 40 {
             assert!(shown.ends_with('─'));
@@ -118,4 +124,34 @@ fn callouts_use_terminal_safe_text_and_bound_large_content() {
 fn measurements_move_to_the_next_line_intact() {
     let output = draw(r#"root = Text("同一批 200 请求")"#, 8, false);
     assert_eq!(text(&output), "同一批 \n200 请求");
+}
+
+#[test]
+fn a_fraction_fitting_on_one_line_never_breaks_at_the_slash() {
+    for width in 5..=18 {
+        let shown = text(&draw(r#"root = Progress("", 36, 48)"#, width, false));
+        assert!(shown.contains("36/48"), "width={width}: {shown}");
+    }
+}
+
+#[test]
+fn paired_cards_stack_before_their_content_becomes_cramped() {
+    let source = r#"root = Stack([
+        Card([Text("本地沙盒")], "dev"),
+        Card([Text("需要人工审批")], "prod")
+    ], "row")"#;
+    for (width, together) in [(40, false), (49, false), (50, true), (80, true)] {
+        let shown = text(&draw(source, width, false));
+        assert!(
+            shown.contains("本地沙盒") && shown.contains("需要人工审批"),
+            "{shown}"
+        );
+        assert_eq!(
+            shown
+                .lines()
+                .any(|l| l.contains("dev") && l.contains("prod")),
+            together,
+            "{shown}"
+        );
+    }
 }

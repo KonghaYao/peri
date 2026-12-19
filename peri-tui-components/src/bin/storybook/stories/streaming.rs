@@ -8,14 +8,14 @@
 
 use std::time::Instant;
 
-use peri_tui_components::button::ButtonChrome;
+use peri_tui_components::button::{Button, ButtonChrome, ButtonState, ButtonTone};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use super::StoryState;
 use super::document::{self, DocumentContent, DocumentLayout};
-use super::{accent_style, muted_style, rect_contains, selected_style};
+use super::{accent_style, muted_style, rect_contains, theme};
 
 /// 进度条占用的预览区行数；高度不足两行时整块都留给文档。
 const PROGRESS_ROWS: u16 = 1;
@@ -23,7 +23,7 @@ const PROGRESS_ROWS: u16 = 1;
 const LABEL_WIDTH: u16 = 5;
 /// `[ auto ]` 从当前位置播到末尾的 wall clock 时长。
 const AUTO_SECONDS: f64 = 3.0;
-/// `[ auto ]` 的显示宽度，与 [`auto_text`] 的输出一致。
+/// `[ auto ]` 的显示宽度，与 [`auto_button`] 的输出一致。
 const AUTO_WIDTH: u16 = 8;
 /// 按钮 + 1 列间隔 + 百分比 + 至少 4 列轨道才三者齐全。
 const FULL_MIN_WIDTH: u16 = AUTO_WIDTH + 1 + LABEL_WIDTH + 4;
@@ -68,7 +68,7 @@ fn stream(chunk: &str) -> String {
 围栏闭合后继续推进，直到整篇文档抵达末尾。
 "#;
 
-/// GenUI 程序逐字符增长：围栏未闭合时按文本降级，闭合后渲染成真实组件。
+/// GenUI 程序逐字符增长。只显示已到达的数据，等待进度调用闭合。
 const OPENUI_STREAMING: &str = r#"## 流式 GenUI
 
 已完成的内容先显示，进度等到分母确定后再出现。
@@ -208,8 +208,17 @@ fn progress_layout(row: Rect) -> ProgressLayout {
 }
 
 /// 按钮原语给出的 `[ auto ]` 文本；宽度必须等于 `AUTO_WIDTH`。
-fn auto_text() -> String {
-    ButtonChrome::Bracketed { padded: true }.text("auto")
+fn auto_button(pressed: bool) -> Button<'static> {
+    Button::new(
+        "auto",
+        ButtonChrome::Bracketed { padded: true },
+        ButtonTone::Primary,
+        if pressed {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Normal
+        },
+    )
 }
 
 /// 测试用：直接从预览区推轨迹几何，避免测试重复推算行/列偏移。
@@ -298,12 +307,7 @@ pub(super) fn render(state: &mut StreamingDocument, area: Rect, buf: &mut Buffer
 fn render_progress(state: &StreamingDocument, row: Rect, buf: &mut Buffer) {
     let layout = progress_layout(row);
     if let Some(auto) = layout.auto {
-        let style = if state.auto_pressed {
-            selected_style()
-        } else {
-            ratatui::style::Style::new().fg(super::ACCENT).bg(super::BG)
-        };
-        buf.set_string(auto.x, auto.y, auto_text(), style);
+        auto_button(state.auto_pressed).render(buf, auto, theme());
     }
     let source = state.source.text();
     if layout.bar.width > 0 {

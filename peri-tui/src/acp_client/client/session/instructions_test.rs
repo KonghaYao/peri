@@ -197,19 +197,19 @@ fn tui_genui_prompt_examples_render_and_toggle_at_terminal_widths() {
                     continue;
                 };
                 toggles += 1;
-                assert!(text.contains("180 ms") && text.contains("112 ms"), "{text}");
-                assert!(!text.contains("Requests"));
+                assert!(text.contains("0–12") && text.contains("4–9"), "{text}");
+                assert!(!text.contains("Workers"));
                 for expanded in [true, false] {
                     let value = context.evaluate_expression(&segment.parsed, expr).unwrap();
                     context.state.insert(name.clone(), value);
                     let (buttons, changed) = draw(&context);
-                    assert_eq!(changed.contains("Requests: 500"), expanded, "{changed}");
+                    assert_eq!(changed.contains("Workers: 4"), expanded, "{changed}");
                     assert_eq!(
                         buttons[0].label,
                         if expanded {
-                            "Hide sample"
+                            "Hide details"
                         } else {
-                            "Show sample"
+                            "Show details"
                         }
                     );
                     if !expanded {
@@ -224,4 +224,19 @@ fn tui_genui_prompt_examples_render_and_toggle_at_terminal_widths() {
         toggles > 0,
         "the local disclosure example must be executable"
     );
+}
+
+#[test]
+fn exact_comparisons_keep_the_native_markdown_path() {
+    use peri_tui_components::markdown::{MarkdownSegment, parse_markdown};
+    use ratatui::style::Color;
+    use ratatui_kit::prelude::Palette;
+    let prompt = crate::acp_client::TUI_SESSION_INSTRUCTIONS;
+    assert!(prompt.contains("native Markdown pipe table"));
+    assert!(!prompt.contains("Table("));
+    let table = "| 方案 | p95 ms | MiB |\n| --- | ---: | ---: |\n| 基线 | 156 | 312 |\n| 缓存 | 103 | 338 |";
+    for width in [24, 40, 80, 120] {
+        let parts = parse_markdown(table, width, Palette::default(), Color::Reset);
+        assert!(matches!(parts.as_slice(), [MarkdownSegment::Table(_)]));
+    }
 }

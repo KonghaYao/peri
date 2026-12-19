@@ -238,3 +238,28 @@ fn action_buttons_reuse_the_general_button_tones() {
         "返回按钮与通用 Button 的次按钮样式同源"
     );
 }
+
+#[test]
+fn themed_frames_share_geometry_and_respect_warning_titles() {
+    let mut theme = peri_theme::builtin::light_theme();
+    theme.component.popup.bg = Color::Indexed(31);
+    theme.component.popup.border = Color::Indexed(32);
+    let bounds = Rect::new(0, 0, 11, 4);
+    for (frame, ink) in [
+        (
+            OverlayFrame::themed("!", &theme),
+            theme.component.popup.action_primary,
+        ),
+        (
+            OverlayFrame::warning("!", &theme),
+            theme.semantic.status.warning,
+        ),
+    ] {
+        let mut buf = Buffer::empty(bounds);
+        frame.render(bounds, &mut buf);
+        assert_eq!(frame.inner(bounds), Rect::new(0, 1, 11, 2));
+        assert_eq!(buf[(0, 0)].fg, theme.component.popup.border);
+        assert_eq!(buf[(5, 0)].fg, ink);
+        assert_eq!(buf[(5, 1)].bg, theme.component.popup.bg);
+    }
+}

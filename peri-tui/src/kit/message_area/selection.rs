@@ -8,7 +8,8 @@ use std::time::Duration;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::text_selection::{SelectionAnchor, TextSelection};
 use peri_tui_components::selection::{
-    SelectionPoint, line_byte_range, line_plain_text, wrap_row_byte_starts,
+    SelectionPoint, highlight_range, highlight_style, line_byte_range, line_plain_text,
+    wrap_row_byte_starts,
 };
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
@@ -456,7 +457,7 @@ impl SelectionPaint {
         Self {
             bounds,
             width,
-            style: selection_style(background, !color),
+            style: highlight_style(background, color),
         }
     }
 
@@ -501,17 +502,6 @@ pub(super) fn finish_drag(
     text
 }
 
-pub(super) fn selection_style(
-    background: ratatui_kit::ratatui::style::Color,
-    no_color: bool,
-) -> Style {
-    if no_color {
-        Style::default().add_modifier(ratatui_kit::ratatui::style::Modifier::REVERSED)
-    } else {
-        Style::default().bg(background)
-    }
-}
-
 /// 根据选区高亮单条逻辑行（字符级精度）。
 ///
 /// 调用方已经确保该逻辑行 `li` 在选区 `[first_logical, last_logical]` 内，
@@ -552,62 +542,7 @@ pub(super) fn highlight_line_in_selection(
     ) else {
         return line.clone();
     };
-    split_line_spans_by_byte_range(line, range.start, range.end, sel_style)
-}
-
-/// 按字节范围 `[b_start, b_end)` 拆分 line 的 spans，对落在范围内的字符追加 `sel_style`。
-///
-/// 该函数处理三种情况：
-/// - span 完全在范围外：原样保留
-/// - span 完全在范围内：整个 span 应用 sel_style
-/// - span 部分重叠：拆成前/中/后三段，仅中间段应用 sel_style
-fn split_line_spans_by_byte_range(
-    line: &Line<'static>,
-    b_start: usize,
-    b_end: usize,
-    sel_style: Style,
-) -> Line<'static> {
-    use ratatui_kit::ratatui::text::Span;
-
-    let mut cur = 0usize;
-    let spans: Vec<Span<'static>> = line
-        .spans
-        .iter()
-        .flat_map(|s| {
-            let len = s.content.len();
-            let end = cur + len;
-            let overlap_start = cur.max(b_start);
-            let overlap_end = end.min(b_end);
-            let base = cur;
-            cur = end;
-
-            if overlap_start >= overlap_end {
-                vec![Span::styled(s.content.clone(), s.style)]
-            } else if overlap_start == base && overlap_end == end {
-                vec![Span::styled(s.content.clone(), s.style.patch(sel_style))]
-            } else {
-                let mut parts: Vec<Span<'static>> = Vec::new();
-                let raw: &str = s.content.as_ref();
-                if overlap_start > base {
-                    parts.push(Span::styled(
-                        raw[..overlap_start - base].to_string(),
-                        s.style,
-                    ));
-                }
-                let mid_start = overlap_start - base;
-                let mid_end = overlap_end - base;
-                parts.push(Span::styled(
-                    raw[mid_start..mid_end].to_string(),
-                    s.style.patch(sel_style),
-                ));
-                if overlap_end < end {
-                    parts.push(Span::styled(raw[mid_end..].to_string(), s.style));
-                }
-                parts
-            }
-        })
-        .collect();
-    Line::from(spans)
+    highlight_range(line, range, sel_style)
 }
 
 // ── 剪贴板复制 ────────────────────────────────────────────────────────────

@@ -324,8 +324,13 @@ fn frame_lines(
 
 /// 帧底部的横向滚动条行；轨道与滑块由组件 `HorizontalBar` 决定，绘制与命中同源。
 fn horizontal_bar_row(bar: HorizontalBar, width: usize, env: &RenderEnv) -> Line<'static> {
-    let (thumb, arrow) = crate::kit::scrollbar_chrome::styles(&env.theme.semantic, env.caps.color);
-    horizontal_scrollbar_line(u16::try_from(width).unwrap_or(u16::MAX), &bar, thumb, arrow)
+    let styles = peri_tui_components::scrollbar::ScrollbarStyles::from_theme(&env.theme);
+    horizontal_scrollbar_line(
+        u16::try_from(width).unwrap_or(u16::MAX),
+        &bar,
+        styles.thumb,
+        styles.arrow,
+    )
 }
 
 fn open_action_line(foreground: Color, selected: bool) -> Line<'static> {

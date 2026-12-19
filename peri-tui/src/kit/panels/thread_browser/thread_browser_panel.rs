@@ -13,8 +13,10 @@ use crate::app::panel_types::PanelKind;
 use crate::i18n;
 
 use peri_theme::atoms::THEME_ATOM;
+use peri_tui_components::list::ListRowStyles;
 use peri_tui_components::panel_mouse::AreaTracker;
 use peri_tui_components::panel_mouse::ListLayout;
+use peri_tui_components::tabs::TabStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -408,15 +410,8 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let header_style = Style::new().fg(semantic.text.primary).bold();
     let muted_style = Style::new().fg(semantic.text.muted).italic();
     let item_meta_style = Style::new().fg(semantic.text.muted);
-    // 激活 chip 与选中行共用「填充块」样式：底色取 selection 表面，与消息区
-    // 「当前项」高亮同源。不用 `component.panel.title` 作填充——dracula 等主题里
-    // 它等于 `text.primary`，会渲染成白底白字。
-    let selection_fill_style = Style::new()
-        .fg(semantic.text.primary)
-        .bg(semantic.surface.selection)
-        .bold();
-    let chip_active_style = selection_fill_style;
-    let chip_idle_style = item_meta_style;
+    let rows = ListRowStyles::filled(&guard);
+    let tabs = TabStyles::panel(&guard);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
 
@@ -452,38 +447,22 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 键位不变（Tab 切作用域、r 切归档视图），这里只表达当前状态。
     lines.push(Line::from(vec![
         Span::styled(i18n::tr("thread-browser-filter-label"), item_meta_style),
-        chip_span(
-            i18n::tr("thread-browser-project"),
+        tabs.chip(
+            &i18n::tr("thread-browser-project"),
             scope == ThreadBrowserScope::Project,
-            chip_active_style,
-            chip_idle_style,
         ),
-        chip_span(
-            i18n::tr("thread-browser-workspace"),
+        tabs.chip(
+            &i18n::tr("thread-browser-workspace"),
             scope == ThreadBrowserScope::Workspace,
-            chip_active_style,
-            chip_idle_style,
         ),
-        chip_span(
-            i18n::tr("thread-browser-all"),
+        tabs.chip(
+            &i18n::tr("thread-browser-all"),
             scope == ThreadBrowserScope::All,
-            chip_active_style,
-            chip_idle_style,
         ),
         Span::styled(" ", item_meta_style),
         Span::styled(i18n::tr("thread-browser-status-label"), item_meta_style),
-        chip_span(
-            i18n::tr("thread-browser-status-active"),
-            !archived_view,
-            chip_active_style,
-            chip_idle_style,
-        ),
-        chip_span(
-            i18n::tr("thread-browser-archived"),
-            archived_view,
-            chip_active_style,
-            chip_idle_style,
-        ),
+        tabs.chip(&i18n::tr("thread-browser-status-active"), !archived_view),
+        tabs.chip(&i18n::tr("thread-browser-archived"), archived_view),
     ]));
     if let Some(error) = &list_error {
         lines.push(Line::styled(
@@ -506,20 +485,8 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         {
             let iteration_items = threads.iter().enumerate();
             for (i, entry) in iteration_items {
-                let is_selected = i == sel;
-                let cursor_mark = if is_selected { ">" } else { " " };
-                // 选中行的时间列、补白与右侧元信息共用同一底色，形成贯通全宽的选中条。
-                let row_style = if is_selected {
-                    selection_fill_style
-                } else {
-                    Style::new().fg(semantic.text.primary)
-                };
-                let row_meta_style = if is_selected {
-                    selection_fill_style
-                } else {
-                    item_meta_style
-                };
-
+                let row = rows.row(i == sel);
+                let cursor_mark = row.marker();
                 let title = entry
                     .title
                     .clone()
@@ -544,15 +511,15 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 let title_width = title.width();
                 let prefix_width = prefix.width();
                 lines.push(Line::from(vec![
-                    Span::styled(prefix, row_meta_style),
-                    Span::styled(title, row_style),
+                    Span::styled(prefix, row.detail),
+                    Span::styled(title, row.label),
                     Span::styled(
                         " ".repeat(
                             width.saturating_sub(prefix_width + title_width + metadata_width),
                         ),
-                        row_style,
+                        row.label,
                     ),
-                    Span::styled(metadata, row_meta_style),
+                    Span::styled(metadata, row.detail),
                 ]));
 
                 // 消息数留在行尾；相对时间在行首；路径与 ID 只出现在下方固定详情区。
@@ -900,19 +867,6 @@ pub(super) fn truncate_text(text: &str, width: usize) -> String {
 }
 
 // ── 过滤器 chip 与相对时间列 ─────────────────────────────────────────────
-
-/// 过滤器 chip：两侧各留一个空格，使选中态底色成为一个可见的块。
-pub(super) fn chip_span(
-    label: String,
-    active: bool,
-    active_style: Style,
-    idle_style: Style,
-) -> Span<'static> {
-    Span::styled(
-        format!(" {label} "),
-        if active { active_style } else { idle_style },
-    )
-}
 
 /// 相对时间列宽——本帧列表中时间文本的最大显示宽度，下限 6。
 ///

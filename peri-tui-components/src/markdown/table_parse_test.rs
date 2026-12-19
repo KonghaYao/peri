@@ -360,3 +360,32 @@ fn test_narrow_cells_with_cjk_clear_row_buffer_4_cols_width_17() {
         ]
     );
 }
+
+#[test]
+fn narrow_headers_keep_parenthesized_units_whole() {
+    use ratatui_kit::components::TableTheme;
+
+    for (p95, memory) in [("（ms）", "（MiB）"), ("(ms)", "(MiB)")] {
+        let md = format!(
+            "| 方案 | **p95**{p95} | 峰值内存 {memory} |\n|---|---:|---:|\n| 缓存 | 103 | 338 |\n"
+        );
+        for width in [28, 34, 80] {
+            let segments = super::parse_markdown(&md, width, Palette::default(), TEST_BASE_FG);
+            let MarkdownSegment::Table(data) = &segments[0] else {
+                panic!("missing table")
+            };
+            let theme = TableTheme::from_palette(&Palette::default());
+            let lines = super::table_data_to_lines(data, &theme, width);
+            let rows: Vec<_> = lines.iter().map(ToString::to_string).collect();
+            assert!(rows.iter().any(|s| s.contains(p95)), "{rows:?}");
+            assert!(rows.iter().any(|s| s.contains(memory)), "{rows:?}");
+            assert!(
+                rows.iter().any(|s| s.contains("103") && s.contains("338")),
+                "{rows:?}"
+            );
+            if width == 80 {
+                assert!(rows[1].contains(p95) && rows[1].contains(memory));
+            }
+        }
+    }
+}

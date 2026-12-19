@@ -1,4 +1,4 @@
-//! Tab hit geometry.
+//! Themed tab labels and hit geometry.
 //!
 //! The dashboard draws tabs with `ratatui::widgets::Tabs` and registers one hit
 //! region per drawn label. This module reproduces the default `Tabs` layout so
@@ -8,8 +8,41 @@
 //!
 //! The selected index never affects geometry; the host resolves it for styling.
 
+use std::borrow::Cow;
+
+use peri_theme::theme::ThemeDefinition;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::Span;
+
+/// Shared emphasis for panel tabs and filter chips. The caller supplies the
+/// complete label including padding so switching state cannot move hit targets.
+#[derive(Clone, Copy, Debug)]
+pub struct TabStyles {
+    pub active: Style,
+    pub inactive: Style,
+}
+
+impl TabStyles {
+    #[must_use]
+    pub fn panel(theme: &ThemeDefinition) -> Self {
+        Self {
+            active: crate::list::selection_fill(theme),
+            inactive: Style::new().fg(theme.semantic.text.muted),
+        }
+    }
+
+    #[must_use]
+    pub fn span<'a>(self, label: impl Into<Cow<'a, str>>, active: bool) -> Span<'a> {
+        Span::styled(label, if active { self.active } else { self.inactive })
+    }
+
+    /// One space on each side makes a compact filter control.
+    #[must_use]
+    pub fn chip(self, label: &str, active: bool) -> Span<'static> {
+        self.span(format!(" {label} "), active)
+    }
+}
 
 /// One rectangle per tab title, clipped to the drawn area.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

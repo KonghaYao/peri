@@ -24,7 +24,7 @@ fn natural_width_keeps_short_numbers_aligned_and_long_names_whole() {
 }
 
 #[test]
-fn narrow_record_views_keep_each_value_with_its_header_and_move_the_button() {
+fn markdown_wraps_the_grid_before_using_the_last_resort_text_fallback() {
     let segment = GenUiSegment::parse(SOURCE.into(), false, library::library().unwrap());
     let theme = peri_theme::builtin::light_theme();
     for width in [80, 29, 12, 2, 80] {
@@ -35,7 +35,7 @@ fn narrow_record_views_keep_each_value_with_its_header_and_move_the_button() {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        if width < 30 {
+        if width < 29 {
             assert!(
                 rows.concat().starts_with(
                     "延迟方案: directp95 ms: 72状态: 正常方案: backgroundp95 ms: 108状态: 观察"
@@ -43,7 +43,12 @@ fn narrow_record_views_keep_each_value_with_its_header_and_move_the_button() {
                 "{rows:?}"
             );
         } else {
-            assert!(rows[1].starts_with('┌'));
+            assert!(rows[1].starts_with('┌'), "{rows:?}");
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("background") && r.contains("108")),
+                "{rows:?}"
+            );
         }
         if width >= 12 {
             let [button] = output.buttons.as_slice() else {
@@ -109,5 +114,21 @@ fn partial_tail_row_preserves_complete_records_without_inventing_cells() {
         );
         let closed = format!("{prefix}]])])");
         assert!(lines(&closed, width).concat().contains("preview"));
+    }
+}
+
+#[test]
+fn completed_short_rows_stay_visible_before_the_fence_closes() {
+    let source = r#"root = Table(["a","b"], [["first",1],["second"]])"#;
+    let segment = GenUiSegment::parse(source.into(), true, library::library().unwrap());
+    for width in [10, 40, 80] {
+        let output = render(&segment, width, &peri_theme::builtin::dark_theme(), None);
+        let values = output
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(values.concat().contains("second"), "{values:?}");
+        assert_eq!(values, lines(source, width));
     }
 }

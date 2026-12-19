@@ -116,14 +116,88 @@ root = Stack([
 ```
 "#;
 
-const CHECKS: &str = r#"两个用例失败，尚未验证其余 12 项。
+const CHECKS: &str = r#"34 项通过，2 项失败，12 项待跑。
 
 ```gen-ui
 root = Stack([
-  Progress("回归用例", 36, 48),
-  Table(["失败用例", "观察结果"], [["resume_after_resize", "阅读位置偏移"], ["copy_cjk", "末尾少一个汉字"]]),
-  Button("复查失败用例", @ToAssistant("请复查这两个失败用例。"))
+  Progress("回归执行进度", 36, 48),
+  Callout("回归风险", "可能丢失阅读位置，或在复制时漏掉末尾汉字。", "warning"),
+  Button($more ? "收起失败明细" : "展开失败明细", @Set($more, !$more)),
+  $more ? KeyValue([{key: "resize", value: "可能丢失阅读位置"}, {key: "copy", value: "可能漏掉末尾汉字"}]) : null
 ])
+$more = false
+```
+"#;
+
+const NATIVE_TABLE: &str = r#"| 方案 | p95（ms） | 峰值内存（MiB） |
+| --- | ---: | ---: |
+| 基线 | 156 | 312 |
+| 缓存 | 103 | 338 |
+"#;
+
+const TIMELINE: &str = r#"CI 总耗时 **27 秒**。
+
+```gen-ui
+root = Timeline([
+  {label: "编译", start: 0, end: 12},
+  {label: "静态检查", start: 4, end: 9},
+  {label: "测试", start: 12, end: 24},
+  {label: "打包", start: 20, end: 27}
+], "CI 时间线（0–27 秒）")
+```
+"#;
+
+const HEATMAP: &str = r#"今天 15 点的重试最集中，三个服务共 17 次，其中网关占 12 次，是最大的热点。
+
+```gen-ui
+root = Heatmap(["09:00", "12:00", "15:00", "18:00"], [
+  {label: "网关", values: [0, 3, 12, 2]},
+  {label: "搜索", values: [1, 7, 4, 0]},
+  {label: "支付", values: [0, 2, 1, 5]}
+], "今天 09–18 点重试次数")
+```
+"#;
+
+const TRENDS: &str = r#"新版 p95 从周一到周日持续下降，旧版则上下波动。到周日，新版比旧版低 45 毫秒。
+
+```gen-ui
+root = Trends([
+  {label: "旧版", values: [160, 152, 167, 154, 149, 151, 153]},
+  {label: "新版", values: [159, 143, 122, 117, 115, 109, 108]}
+], "周一至周日 p95（毫秒）")
+```
+"#;
+
+const ENVIRONMENTS: &str = r#"### 各环境的使用限制
+
+```gen-ui
+root = Stack([
+  Card([KeyValue([
+    {key: "环境", value: "本地沙盒"},
+    {key: "审批", value: "无需审批"},
+    {key: "操作", value: "可重置"}
+  ])], "dev"),
+  Card([KeyValue([
+    {key: "环境", value: "线上环境"},
+    {key: "审批", value: "必须人工审批"},
+    {key: "操作", value: "只读"}
+  ])], "prod")
+], "row")
+```
+"#;
+
+const DETAILS: &str = r#"迁移检查已完成，仍需人工决定是否发布。
+
+```gen-ui
+root = Card([
+  Heading("发布准备"),
+  Text("只读检查 · 预发布环境", "muted"),
+  Divider(),
+  $more ? List(["确认维护窗口", "确认回滚负责人"], true) : null,
+  $more ? Button("收起清单", @Reset($more)) : Button("查看清单", @Set($more, true)),
+  Button("起草复查问题", @ToAssistant("请说明回滚前还需要复查哪些条件。"))
+], "迁移")
+$more = false
 ```
 "#;
 
@@ -212,7 +286,7 @@ pub(super) const VARIANTS: &[Variant] = &[
     },
     Variant {
         key: "table",
-        note: "Table switches from a grid to labeled records in tight spaces.",
+        note: "Legacy Table uses Markdown grid sizing and word wrapping.",
         initial: openui_table_initial,
     },
     Variant {
@@ -247,7 +321,7 @@ pub(super) const VARIANTS: &[Variant] = &[
     },
     Variant {
         key: "streaming",
-        note: "逐字符到达的 GenUI 围栏：闭合前按文本降级，闭合后渲染组件。",
+        note: "先画已完成的行，等到进度参数闭合再显示分数。",
         initial: streaming::openui_streaming_initial,
     },
     Variant {
@@ -257,7 +331,37 @@ pub(super) const VARIANTS: &[Variant] = &[
     },
     Variant {
         key: "checks",
-        note: "An exact count, failing checks and a follow-up draft. Preview only.",
+        note: "Keep risk visible before revealing optional detail. Preview only.",
         initial: || document_state(CHECKS, 0),
+    },
+    Variant {
+        key: "native-table",
+        note: "Use Markdown for exact comparisons, including on a narrow screen.",
+        initial: || document_state(NATIVE_TABLE, 0),
+    },
+    Variant {
+        key: "timeline",
+        note: "Aligned intervals expose parallel work and preserve exact endpoints.",
+        initial: || document_state(TIMELINE, 0),
+    },
+    Variant {
+        key: "heatmap",
+        note: "Use both density and values to locate hotspots, even without color.",
+        initial: || document_state(HEATMAP, 0),
+    },
+    Variant {
+        key: "trends",
+        note: "Two series share a scale and show their exact final samples.",
+        initial: || document_state(TRENDS, 0),
+    },
+    Variant {
+        key: "environments",
+        note: "Independent summaries share a row when each card has room.",
+        initial: || document_state(ENVIRONMENTS, 0),
+    },
+    Variant {
+        key: "details",
+        note: "Local details and an editable follow-up. Storybook previews the initial state.",
+        initial: || document_state(DETAILS, 0),
     },
 ];

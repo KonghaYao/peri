@@ -33,7 +33,6 @@ use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Position;
 use ratatui_kit::ratatui::layout::Rect;
-use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
@@ -202,10 +201,7 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     });
 
     // ── 渲染段（只读；状态写入都在上面的 effect / 事件边界，TUI-RENDER-001）──
-    let semantic = theme_def.read().semantic;
-    let dim = semantic.text.dim;
-    let text_color = semantic.text.primary;
-    let focus_color = semantic.status.success;
+    let colors = render::LoginRenderColors::from_theme(&theme_def.read());
 
     let mut lines: Vec<Line<'_>> = Vec::new();
 
@@ -214,15 +210,6 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // 三段式：计数行 Length(1) + 列表体 ScrollView Fill(1) + 提示行 Length(1)。
             // 底部路径仍由 `panel_shell!` 的 border bottom_title 固定在面板底边。
             // 提示行使用 Enter::select · Esc::close。
-            let colors = browse_render::BrowseRenderColors {
-                marker: theme_def.read().component.panel.title,
-                text: text_color,
-                dim,
-                muted: semantic.text.muted,
-                success: semantic.status.success,
-                error: semantic.status.error,
-                accent: focus_color,
-            };
             let header = browse_render::header_line(count, &colors);
             let body = ratatui::text::Text::from(browse_render::body_lines(
                 browse_viewport,
@@ -258,7 +245,7 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         &auth.read(),
                         *edit_focus.read(),
                         *edit_cursor.read(),
-                        &render::LoginRenderColors::from_theme(&theme_def.read()),
+                        &colors,
                         panel_width(area),
                     )
                     .lines,
@@ -266,47 +253,35 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 // 状态异常：effect 边界已在渲染前回退到 Browse；此处仅为保持 match 穷尽
                 None => lines.push(Line::from(vec![Span::styled(
                     "  Internal error: invalid edit state",
-                    Style::new().fg(semantic.status.error),
+                    colors.error,
                 )])),
             }
         }
         LoginPanelMode::AuthDetail => {
-            let layout = auth_render::build_auth_detail_layout(
-                &auth.read(),
-                panel_width(area),
-                &render::LoginRenderColors::from_theme(&theme_def.read()),
-            );
+            let layout =
+                auth_render::build_auth_detail_layout(&auth.read(), panel_width(area), &colors);
             lines.extend(layout.lines);
         }
         LoginPanelMode::ConfirmLogout => {
             let auth_guard = auth.read();
             match auth_guard.logout_confirm() {
                 Some(confirm) => {
-                    let layout = auth_render::build_logout_layout(
-                        confirm,
-                        &render::LoginRenderColors::from_theme(&theme_def.read()),
-                    );
+                    let layout = auth_render::build_logout_layout(confirm, &colors);
                     lines.extend(layout.lines);
                 }
                 None => lines.push(Line::from(vec![Span::styled(
                     "  Internal error: missing logout target",
-                    Style::new().fg(semantic.status.error),
+                    colors.error,
                 )])),
             }
         }
         LoginPanelMode::ConfirmTypeChange => {
             let es_opt = edit_state.read();
             match es_opt.as_ref() {
-                Some(es) => lines.extend(
-                    render::build_type_change_layout(
-                        es,
-                        &render::LoginRenderColors::from_theme(&theme_def.read()),
-                    )
-                    .lines,
-                ),
+                Some(es) => lines.extend(render::build_type_change_layout(es, &colors).lines),
                 None => lines.push(Line::from(vec![Span::styled(
                     "  Internal error: invalid edit state",
-                    Style::new().fg(semantic.status.error),
+                    colors.error,
                 )])),
             }
         }
@@ -321,26 +296,22 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
             lines.push(Line::from(vec![Span::styled(
                 format!("  {}", i18n::tr("login-panel-title-confirm-delete")),
-                Style::new().fg(semantic.status.error).bold(),
+                colors.error.bold(),
             )]));
             lines.push(Line::from(""));
             lines.push(Line::from(vec![Span::styled(
                 format!("  Provider: {}", provider_name),
-                Style::new().fg(text_color),
+                colors.text,
             )]));
             lines.push(Line::from(vec![Span::styled(
                 i18n::tr("login-confirm-delete-warning"),
-                Style::new().fg(semantic.status.warning),
+                colors.warning,
             )]));
             lines.push(Line::from(""));
-            lines.push(self::render::make_hint_line_for_login(
-                vec![
-                    ("Enter".to_string(), i18n::tr("login-confirm-delete")),
-                    ("Esc".to_string(), i18n::tr("hint-login-back")),
-                ],
-                dim,
-                focus_color,
-            ));
+            lines.push(colors.hints([
+                ("Enter", i18n::tr("login-confirm-delete")),
+                ("Esc", i18n::tr("hint-login-back")),
+            ]));
         }
     }
 

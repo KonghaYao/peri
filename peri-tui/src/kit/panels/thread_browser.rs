@@ -20,7 +20,7 @@ mod ui_test;
 use crate::i18n;
 
 #[cfg(test)]
-use ratatui_kit::ratatui::style::Style;
+use peri_tui_components::tabs::TabStyles;
 #[cfg(test)]
 use std::time::Duration;
 

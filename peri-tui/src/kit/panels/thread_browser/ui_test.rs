@@ -10,7 +10,6 @@ use super::BRIDGE_RESET_COUNTER;
 use super::Duration;
 use super::NOTIFICATION;
 use super::Notification;
-use super::Style;
 use super::THREAD_BROWSER_ARCHIVED;
 use super::THREAD_BROWSER_SCOPE;
 use super::THREAD_LIST;
@@ -526,17 +525,13 @@ fn time_column_pads_by_display_width_not_char_count() {
 /// chip 两侧留白成块，选中态带底色、未选中态无底色。
 #[test]
 fn chip_span_marks_selection_with_background() {
-    let active = Style::new().bg(ratatui_kit::ratatui::style::Color::Red);
-    let idle = Style::new();
-
-    let selected = super::chip_span("项目".to_owned(), true, active, idle);
+    let theme = peri_theme::prelude::light_theme();
+    let styles = super::TabStyles::panel(&theme);
+    let selected = styles.chip("项目", true);
     assert_eq!(selected.content.as_ref(), " 项目 ");
-    assert_eq!(
-        selected.style.bg,
-        Some(ratatui_kit::ratatui::style::Color::Red)
-    );
+    assert_eq!(selected.style.bg, Some(theme.semantic.surface.selection));
 
-    let unselected = super::chip_span("全部".to_owned(), false, active, idle);
+    let unselected = styles.chip("全部", false);
     assert_eq!(unselected.content.as_ref(), " 全部 ");
     assert_eq!(unselected.style.bg, None);
 }

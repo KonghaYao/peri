@@ -182,13 +182,10 @@ fn test_resolve_refs_max_depth() {
 
 // ── 消息流语义键（spec §4 表）：缺省兼容 + 默认值 ─────────────────────────
 
-/// 从内置 dark.json 删除消息流新语义键，模拟旧版主题 JSON。
-fn dark_json_without_new_keys() -> String {
-    let json_str = include_str!("../themes/dark.json");
-    let mut value: serde_json::Value = serde_json::from_str(json_str).expect("dark.json valid");
-    let semantic = value["semantic"]
-        .as_object_mut()
-        .expect("dark.json semantic is object");
+/// 从内置 JSON 删除消息流新语义键，模拟旧版主题。
+fn json_without_new_keys(json: &str) -> serde_json::Value {
+    let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+    let semantic = value["semantic"].as_object_mut().unwrap();
     semantic.remove("accents");
     semantic.remove("syntax");
     semantic["text"]
@@ -203,14 +200,14 @@ fn dark_json_without_new_keys() -> String {
         .as_object_mut()
         .expect("semantic.surface is object")
         .remove("sunken");
-    serde_json::to_string_pretty(&value).expect("serialize back")
+    value
 }
 
 #[test]
 fn test_old_theme_json_without_new_keys_still_loads() {
     // 旧版用户主题（无 accents/syntax/secondary/raised/sunken 键）必须可加载，
     // 新字段回退内置 dark 默认值，旧字段值不受影响。
-    let old_json = dark_json_without_new_keys();
+    let old_json = json_without_new_keys(include_str!("../themes/dark.json")).to_string();
     let theme = parse_theme_json(&old_json).expect("旧 JSON 无新键仍应可加载");
 
     let s = theme.semantic;
@@ -337,4 +334,99 @@ fn test_peri_colors_default_all_reset() {
     assert_eq!(pc.syntax_path, Color::Reset);
     assert_eq!(pc.surface_raised, Color::Reset);
     assert_eq!(pc.surface_sunken, Color::Reset);
+}
+
+#[test]
+fn old_light_theme_uses_light_defaults_and_keeps_explicit_values() {
+    let mut json = json_without_new_keys(include_str!("../themes/light.json"));
+    let semantic = json["semantic"].as_object_mut().unwrap();
+    for key in ["model_accent", "effort", "token_context"] {
+        semantic.remove(key);
+    }
+    json["semantic"]["accent"] = serde_json::json!("#102030");
+    json["component"]["input"]["session_title_palette"] = serde_json::json!(["#abc", "invalid"]);
+
+    let actual = parse_theme_json(&json.to_string()).unwrap();
+    let expected = crate::builtin::light_theme();
+    let s = actual.semantic;
+    assert_eq!(s.accents.primary, Color::Rgb(16, 32, 48));
+    assert_eq!(s.accents.user, expected.semantic.accents.user);
+    assert_eq!(s.text.secondary, expected.semantic.text.secondary);
+    assert_eq!(s.surface, expected.semantic.surface);
+    assert_eq!(s.syntax, expected.semantic.syntax);
+    assert_eq!(s.model_accent, expected.semantic.model_accent);
+    assert_eq!(s.effort, expected.semantic.effort);
+    assert_eq!(s.token_context, expected.semantic.token_context);
+    let mut palette = expected.component.input.session_title_palette;
+    palette[0] = Color::Rgb(170, 187, 204);
+    assert_eq!(actual.component.input.session_title_palette, palette);
+}
+
+#[test]
+fn both_builtin_parents_propagate_semantic_overrides_unless_a_component_opts_out() {
+    for base in ["dark", "light"] {
+        let json = serde_json::json!({
+            "extends": base,
+            "semantic.text.primary": "#123456",
+            "semantic.text.muted": "#654321",
+            "semantic.accent": "#456789",
+            "semantic.selected_fg": "#abcdef",
+            "semantic.status.success": "#223344",
+            "semantic.surface.popup": "#334455",
+            "component.popup.selected_fg": "#556677"
+        });
+        let theme = parse_theme_json(&json.to_string()).unwrap();
+        let s = theme.semantic;
+        let c = theme.component;
+        assert_eq!(c.panel.title, s.text.primary);
+        assert_eq!(c.panel.row_selected, Color::Rgb(171, 205, 239));
+        assert_eq!(c.popup.selected_fg, Color::Rgb(85, 102, 119));
+        assert_eq!(c.popup.action_primary, s.accent);
+        assert_eq!(c.popup.bg, s.surface.popup);
+        assert_eq!(c.input.cursor_bg, s.text.primary);
+        assert_eq!(c.input.placeholder, s.text.muted);
+        assert_eq!(c.scrollbar.thumb, s.text.muted);
+        assert_eq!(c.message.tool_indicator, s.status.success);
+        assert_eq!(c.statusbar.resource_good, s.status.success);
+    }
+}
+
+// 验证最终前景/底色组合，不能仅靠断言两个 RGB 值不相等。
+fn luminance(color: Color) -> f64 {
+    let Color::Rgb(r, g, b) = color else {
+        panic!("expected an RGB token, got {color:?}");
+    };
+    let linear = |channel| {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+#[test]
+fn builtin_selection_and_action_labels_have_readable_contrast() {
+    for theme in [crate::builtin::dark_theme(), crate::builtin::light_theme()] {
+        let s = theme.semantic;
+        let c = theme.component;
+        assert_eq!(s.selected_fg, c.panel.row_selected);
+        assert_eq!(s.selected_fg, c.popup.selected_fg);
+        for (fg, bg) in [
+            (c.panel.row_selected, s.surface.default),
+            (c.popup.selected_fg, c.popup.bg),
+            (s.selected_fg, s.surface.selection),
+            (c.popup.action_primary, c.popup.bg),
+            (s.accent, s.surface.default),
+            (s.status.success, s.surface.default),
+            (s.status.warning, s.surface.default),
+            (s.status.error, s.surface.default),
+        ] {
+            let (a, b) = (luminance(fg), luminance(bg));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 4.5, "{} {fg:?} on {bg:?}: {ratio}", theme.name);
+        }
+    }
 }

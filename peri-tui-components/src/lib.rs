@@ -1,9 +1,11 @@
 //! Composable terminal primitives. No application state, persistence or agent dependencies.
 //! Callers own data, focus routing, theme resolution and action execution.
+pub mod activity;
 pub mod button;
 pub mod charts;
 pub mod completion;
 pub mod diff;
+pub mod form;
 pub mod genui;
 pub mod h_viewport;
 pub mod history;

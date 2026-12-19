@@ -6,7 +6,8 @@ use crate::kit::tui_render_unit::{
     TuiTodoPresentation, TuiToolCard, TuiToolPresentation,
 };
 
-use ratatui_kit::ratatui::style::{Modifier, Style};
+use peri_tui_components::activity::{ActivityLevel, ActivitySummary};
+use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -182,62 +183,19 @@ fn render_tool_plan(
             Style::default().fg(symbol_color),
         );
     }
-    let label =
-        crate::truncate::truncate_to_width(&plan.label, grid.process_content_width().max(1));
-    let label_width = label.width();
-    spans.push(Span::styled(
-        label,
-        Style::default()
-            .fg(sem.text.muted)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    let error_word =
-        if data.is_error && grid.process_content_width() > label_width.saturating_add(2) {
-            format!(" \u{2014} {}", i18n::tr("msg-status-failed"))
-        } else {
-            String::new()
-        };
-    let fixed_width = error_word.width() + plan.suffix.width() + 2;
-    let used_width = label_width;
-    let budget = grid
-        .process_content_width()
-        .saturating_sub(used_width + fixed_width)
-        .max(1);
-    let summary = crate::truncate::truncate_to_width(&plan.summary, budget);
-    if !summary.is_empty() {
-        spans.push(Span::styled(
-            format!(" {summary}"),
-            Style::default().fg(sem.text.muted),
-        ));
-    }
-    if !plan.suffix.is_empty() {
-        spans.push(Span::styled(
-            plan.suffix,
-            Style::default().fg(sem.text.muted),
-        ));
-    }
-    if !error_word.is_empty() {
-        spans.push(Span::styled(
-            error_word,
-            Style::default()
-                .fg(sem.status.error)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    let duration_text = super::helpers::tool_duration(data, env);
-    // 正文裁剪先于 gutter 放置（helpers `fit_summary_to_content` 的调用约定）：
-    // 裁剪会改变行宽，`used` 必须在裁剪后重算，duration 才落在带右缘。
-    super::helpers::fit_summary_to_content(&mut spans, grid);
-    let used: usize = spans.iter().map(|span| span.content.width()).sum();
-    if let Some(meta) = duration_text.as_deref().and_then(|duration| {
-        super::helpers::place_meta(grid, used, duration, Style::default().fg(sem.text.muted))
-    }) {
-        spans.extend(meta);
-    }
-
-    let mut lines = vec![Line::from(spans)];
+    let header = super::helpers::tool_header_line(
+        env,
+        grid,
+        data,
+        spans,
+        ActivitySummary {
+            level: ActivityLevel::Primary,
+            label: &plan.label,
+            summary: &plan.summary,
+            suffix: &plan.suffix,
+        },
+    );
+    let mut lines = vec![header];
     for detail in plan.always_visible_details {
         let mut spans = super::helpers::process_cont_prefix(grid, sem.accents.tool);
         spans.extend(detail.spans);

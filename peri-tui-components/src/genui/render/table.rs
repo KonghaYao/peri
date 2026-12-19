@@ -1,5 +1,5 @@
-//! Keep a comparison on one shared grid when every cell fits. In a split pane,
-//! preserve the field names and values together, one record at a time.
+//! Use the Markdown table layout, including its word-aware column sizing.
+//! Keep a text fallback for panes unable to fit even the minimum grid.
 use peri_theme::{bridge::ThemeDefinitionExt, theme::ThemeDefinition};
 use pulldown_cmark_012::Alignment;
 use ratatui::{
@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{GenUiRender, display_value, field_row, muted_error, plain};
-use crate::markdown::{TableData, table_data_to_lines};
+use crate::markdown::{TableData, compute_table_col_widths, table_data_to_lines};
 
 const MAX_BYTES: usize = 16_384;
 const MAX_LINES: usize = 4096;
@@ -53,16 +53,13 @@ pub(super) fn render(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let mut bytes = title.len();
-    let mut widths = vec![1; columns.len()];
     let mut grid = true;
     let mut cells = |row: &[Value]| {
         row.iter()
-            .enumerate()
-            .map(|(index, value)| {
+            .map(|value| {
                 let cell = display_value(value);
                 bytes = bytes.saturating_add(cell.len());
                 let width = cell.width();
-                widths[index] = widths[index].max(width);
                 grid &= grid_safe(&cell, width);
                 cell
             })
@@ -70,15 +67,12 @@ pub(super) fn render(
     };
     let headers = cells(columns);
     let mut records = Vec::with_capacity(rows.len());
-    for (index, row) in rows.iter().enumerate() {
+    for row in rows {
         let Some(row) = row.as_array().filter(|r| r.len() <= columns.len()) else {
             return muted_error("table row exceeds the column count", width, theme);
         };
-        // Do not replace the whole comparison with an error as a row arrives.
-        // A completed ragged table keeps the original empty-cell convention.
-        if partial && index + 1 == rows.len() && row.len() < columns.len() {
-            break;
-        }
+        // The preview parser withholds an unfinished literal. A delimited
+        // short row is real data, including while the fence is still open.
         let mut record = cells(row);
         record.resize_with(columns.len(), String::new);
         records.push(record);
@@ -97,23 +91,54 @@ pub(super) fn render(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    // A framed table has two pads and one separator per column plus its left edge.
-    let grid_width = widths.iter().sum::<usize>() + 3 * columns.len() + 1;
     let body = Style::default().fg(theme.component.markdown.text);
     let line_limit = MAX_LINES.min(MAX_CELLS / width.max(1));
+    let spans = |row: &[String]| {
+        row.iter()
+            .map(|s| vec![Span::raw(s.clone())])
+            .collect::<Vec<_>>()
+    };
+    let header_cells = spans(&headers);
+    let row_cells: Vec<_> = records.iter().map(|row| spans(row)).collect();
+    let mut widths = compute_table_col_widths(&header_cells, &row_cells, columns.len(), width);
+    for col in &mut widths {
+        *col = (*col).max(1);
+    }
+    let grid_width = widths.iter().sum::<usize>() + 3 * columns.len() + 1;
     if grid && grid_width <= width {
-        // Every cell fits on a single line. Include the header and the separators.
-        if output.lines.len() + records.len() * 2 + 4 > line_limit {
+        // The shared renderer wraps long fields. Bound each row by its
+        // longest cell in characters if not all cells fit on a single line.
+        let row_bound = |row: &[String]| {
+            row.iter()
+                .zip(&widths)
+                .map(|(s, w)| {
+                    if s.width() <= *w {
+                        1
+                    } else {
+                        s.chars().count()
+                    }
+                })
+                .max()
+                .unwrap_or(1)
+        };
+        let height = output.lines.len()
+            + row_bound(&headers)
+            + records.iter().map(|row| row_bound(row)).sum::<usize>()
+            + records.len()
+            + 3;
+        if height > line_limit {
             return muted_error("table buffer exceeds rendering limit", width, theme);
         }
-        let rows = &rows[..records.len()];
-        let spans = |row: Vec<String>| row.into_iter().map(|s| vec![Span::raw(s)]).collect();
         let data = TableData {
-            headers: spans(headers),
-            rows: records.into_iter().map(spans).collect(),
+            headers: header_cells,
+            rows: row_cells,
             alignments: (0..columns.len())
                 .map(|i| {
-                    if !rows.is_empty() && rows.iter().all(|row| row[i].is_number()) {
+                    if !rows.is_empty()
+                        && rows
+                            .iter()
+                            .all(|row| row.get(i).is_some_and(Value::is_number))
+                    {
                         Alignment::Right
                     } else {
                         Alignment::Left

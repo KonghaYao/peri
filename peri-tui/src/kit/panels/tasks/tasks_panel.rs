@@ -29,6 +29,7 @@ use crate::kit::tui_render_unit::{TuiRenderUnit, TuiSubAgentGroup};
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
 use peri_theme::theme::ThemeDefinition;
+use peri_tui_components::list::ListRowStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -569,16 +570,11 @@ pub(super) fn background_task_line(
             pid_str
         )
     };
+    let row = ListRowStyles::panel(theme).row(selected);
     Line::from(vec![
-        Span::styled(
-            cursor_marker(selected),
-            Style::new().fg(theme.component.panel.title),
-        ),
+        row.prefix(),
         Span::styled(kind_str, Style::new().fg(theme.semantic.text.dim)),
-        Span::styled(
-            format!(" {} ", task.task_id),
-            row_name_style(selected, theme),
-        ),
+        Span::styled(format!(" {} ", task.task_id), row.label),
         Span::styled(
             format!("[{}] ", status.label()),
             Style::new().fg(bg_task_status_color(status, theme)),
@@ -627,17 +623,15 @@ pub(super) fn cron_job_line(
         .unwrap_or_else(|| i18n::tr("common-na"));
     // 按终端显示宽度截断（CJK 双宽按 2 列计），避免字符数截断导致行溢出
     let prompt_preview: String = crate::truncate::truncate_to_width(&job.prompt, 50);
+    let row = ListRowStyles::panel(theme).row(selected);
     Line::from(vec![
-        Span::styled(
-            cursor_marker(selected),
-            Style::new().fg(theme.component.panel.title),
-        ),
+        row.prefix(),
         Span::styled(status_icon, Style::new().fg(status_color)),
         Span::styled(
             format!(" {} ", job.expression),
             Style::new().fg(theme.semantic.text.dim),
         ),
-        Span::styled(prompt_preview, row_name_style(selected, theme)),
+        Span::styled(prompt_preview, row.label),
         Span::styled(
             format!("  @{}", next_str),
             Style::new().fg(theme.semantic.text.muted),
@@ -662,12 +656,10 @@ pub(super) fn subagent_line(
             Style::new().fg(theme.semantic.status.success),
         )
     };
+    let row = ListRowStyles::panel(theme).row(selected);
     Line::from(vec![
-        Span::styled(
-            cursor_marker(selected),
-            Style::new().fg(theme.component.panel.title),
-        ),
-        Span::styled(sa.agent_name.clone(), row_name_style(selected, theme)),
+        row.prefix(),
+        Span::styled(sa.agent_name.clone(), row.label),
         Span::styled(
             format!("  [{}]", sa.agent_id),
             Style::new().fg(theme.semantic.text.dim),
@@ -684,21 +676,6 @@ pub(super) fn subagent_line(
             Style::new().fg(theme.semantic.text.muted),
         ),
     ])
-}
-
-/// 行首选中光标（选中行才显示 `>`）。
-pub(super) fn cursor_marker(selected: bool) -> String {
-    let cursor = if selected { ">" } else { " " };
-    format!(" {} ", cursor)
-}
-
-/// 行名样式：选中行高亮加粗。
-pub(super) fn row_name_style(selected: bool, theme: &ThemeDefinition) -> Style {
-    if selected {
-        Style::new().fg(theme.component.panel.title).bold()
-    } else {
-        Style::new().fg(theme.semantic.text.primary)
-    }
 }
 
 /// 空态引导行。

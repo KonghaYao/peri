@@ -116,8 +116,8 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     let _ = hooks.use_atom(&LANG_VERSION);
 
-    let popup_tokens = &theme_def.read().component.popup;
     let guard = theme_def.read();
+    let popup_tokens = &guard.component.popup;
     let semantic = &guard.semantic;
     let mut lines: Vec<Line<'_>> = Vec::new();
 
@@ -222,7 +222,8 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
     }
 
-    popup_text_shell!(i18n::tr("popup-hitl-title"), semantic.status.warning, lines)
+    let frame = super::OverlayFrame::warning(i18n::tr("popup-hitl-title"), &guard);
+    super::popup_text_shell(frame, lines)
 }
 
 use crate::kit::atoms::HITL_PENDING;

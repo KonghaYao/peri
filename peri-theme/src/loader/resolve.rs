@@ -67,6 +67,34 @@ pub(super) fn resolve_refs(
         .collect()
 }
 
+/// Follow at most the inherited edge plus the normal user reference budget.
+/// A separate user cycle does not return to this alias and must still fail.
+pub(super) fn reference_returns_to(flat: &HashMap<String, String>, origin: &str) -> bool {
+    let mut key = origin;
+    for _ in 0..=MAX_DEPTH {
+        let Some((next, _)) = flat
+            .get(key)
+            .and_then(|value| value.strip_prefix('$'))
+            .and_then(|path| lookup(flat, path))
+        else {
+            return false;
+        };
+        if next == origin {
+            return true;
+        }
+        key = next;
+    }
+    false
+}
+
+fn lookup<'a>(flat: &'a HashMap<String, String>, path: &str) -> Option<(&'a String, &'a String)> {
+    flat.get_key_value(path).or_else(|| {
+        let lower_path = path.to_lowercase();
+        flat.iter()
+            .find(|(key, _)| key.to_lowercase() == lower_path)
+    })
+}
+
 fn resolve_ref_value<'a>(
     path: &str,
     flat: &'a HashMap<String, String>,
@@ -78,14 +106,8 @@ fn resolve_ref_value<'a>(
             "max reference depth exceeded resolving: {path}"
         )));
     }
-    let (key, value) = flat
-        .get_key_value(path)
-        .or_else(|| {
-            let lower_path = path.to_lowercase();
-            flat.iter()
-                .find(|(key, _)| key.to_lowercase() == lower_path)
-        })
-        .ok_or_else(|| ThemeLoadError::UnresolvedRef(path.to_string()))?;
+    let (key, value) =
+        lookup(flat, path).ok_or_else(|| ThemeLoadError::UnresolvedRef(path.to_string()))?;
     // 用实际键而非引用拼写检测循环，兼容既有不区分大小写的查找。
     if !active.insert(key.as_str()) {
         return Err(ThemeLoadError::CircularRef(format!(

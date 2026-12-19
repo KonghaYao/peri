@@ -295,6 +295,21 @@ fn test_tool_duration_three_tiers() {
     }
 }
 
+#[test]
+fn primary_header_reserves_duration_before_clipping_a_long_summary() {
+    let mut card = super::tool_card("Read", &"x".repeat(100), false, false);
+    card.output_summary.clear();
+    let card = TuiRenderUnit::TuiToolCard(card);
+    for term in [80, 110] {
+        let grid = GridSpec::grid_for(term);
+        let lines = render::vm_to_lines(&card, &grid);
+        let header = super::line_text(&lines[0]);
+        assert!(header.contains("Read x"), "term={term}: {header:?}");
+        assert!(header.ends_with("  0.4s"), "term={term}: {header:?}");
+        assert_eq!(lines[0].width(), usize::from(grid.line_width()));
+    }
+}
+
 /// 时长格式档位（§6.4）：一位小数秒，UI 不出现 `ms`；四舍五入后即 `0.0s`
 /// 的（< 50ms）不显示（`None`）；≥1min 回落「Nmin Ms」。
 #[test]
