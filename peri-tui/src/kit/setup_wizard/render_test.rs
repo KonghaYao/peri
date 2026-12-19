@@ -1,18 +1,11 @@
 //! Setup wizard provider 列表渲染回归：模型别名截断必须落在字符边界上。
 
 use crate::app::setup_wizard::SetupWizardState;
-use ratatui_kit::ratatui::style::Color;
+use peri_tui_components::form::FormStyles;
 
 fn render_alias_rows(state: &SetupWizardState) -> Vec<String> {
-    let (_, lines) = super::render_form_step(
-        state,
-        Color::DarkGray,
-        Color::Cyan,
-        Color::Yellow,
-        Color::White,
-        Color::Blue,
-        Color::Red,
-    );
+    let styles = FormStyles::from_theme(&peri_theme::builtin::dark_theme());
+    let (_, lines) = super::render_form_step(state, &styles, 100);
     lines
         .iter()
         .map(|line| {
@@ -89,4 +82,81 @@ fn short_alias_is_displayed_verbatim() {
         alias_row.ends_with(alias),
         "短别名应原样显示: {alias_row:?}"
     );
+}
+
+#[test]
+fn narrow_edit_keeps_the_caret_and_mouse_target_on_the_same_masked_field() {
+    use crate::app::setup_wizard::{FormField, FormMode};
+    use peri_tui_components::textarea::TextAreaStyles;
+    use ratatui_kit::ratatui::layout::Rect;
+
+    let mut state = SetupWizardState {
+        form_mode: FormMode::Edit,
+        form_focus: FormField::ApiKey,
+        ..Default::default()
+    };
+    state.providers[0].api_key = "abcd-hidden-text-wxyz".into();
+    state.edit_cursor_pos = state.providers[0].api_key.chars().count();
+
+    for theme in [
+        peri_theme::builtin::dark_theme(),
+        peri_theme::builtin::light_theme(),
+    ] {
+        let styles = FormStyles::from_theme(&theme);
+        let cursor = TextAreaStyles::from_theme(&theme).cursor;
+        for width in [10, 24, 80] {
+            let area = Rect::new(0, 2, width, 20);
+            let (_, lines) = super::render_form_step(&state, &styles, usize::from(width));
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.to_string().contains("hidden"))
+            );
+            let field = &lines[5];
+            assert!(field.width() <= usize::from(width));
+            assert!(field.spans.iter().any(|span| span.style == cursor));
+            assert_eq!(
+                super::edit_field_at(area.y + 6, area),
+                Some(FormField::ApiKey)
+            );
+            assert_eq!(super::edit_field_at(area.y + 8, area), None);
+            assert_eq!(
+                super::edit_field_at(area.y + 13, area),
+                Some(FormField::Confirm)
+            );
+        }
+    }
+}
+
+#[test]
+fn editing_long_key_masks_every_character_and_tracks_cursor_motion() {
+    use crate::app::setup_wizard::{FormField, FormMode};
+    let mut state = SetupWizardState {
+        form_mode: FormMode::Edit,
+        form_focus: FormField::ApiKey,
+        ..Default::default()
+    };
+    state.providers[0].api_key = "abcd-hidden-密钥-text-wxyz".into();
+    let len = state.providers[0].api_key.chars().count();
+    let theme = peri_theme::builtin::light_theme();
+    let styles = FormStyles::from_theme(&theme);
+    let cursor = peri_tui_components::textarea::TextAreaStyles::from_theme(&theme).cursor;
+    let mut caret_column = |pos| {
+        state.edit_cursor_pos = pos;
+        let (_, lines) = super::render_form_step(&state, &styles, 80);
+        let field = &lines[5];
+        assert_eq!(
+            field
+                .to_string()
+                .matches(peri_tui_components::input::MASK)
+                .count(),
+            len
+        );
+        let index = field.spans.iter().position(|s| s.style == cursor).unwrap();
+        field.spans[..index]
+            .iter()
+            .map(|s| s.width())
+            .sum::<usize>()
+    };
+    assert_eq!(caret_column(len) - caret_column(len - 6), 6);
 }

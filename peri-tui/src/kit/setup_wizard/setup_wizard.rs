@@ -17,6 +17,7 @@ use crate::kit::atoms::SETUP_WIZARD;
 use crate::i18n;
 
 use peri_theme::atoms::THEME_ATOM;
+use peri_tui_components::form::FormStyles;
 use peri_tui_components::panel_mouse::AreaTracker;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::MouseButton;
@@ -24,8 +25,6 @@ use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
-use ratatui_kit::ratatui::style::Modifier;
-use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
 use ratatui_kit::ratatui::widgets::Borders;
@@ -35,7 +34,8 @@ use ratatui_kit::ratatui::widgets::Paragraph;
 
 #[component]
 pub fn SetupWizard(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let semantic = THEME_ATOM.state().read().semantic;
+    let theme = hooks.use_atom(&THEME_ATOM);
+    let (term_width, _) = hooks.use_terminal_size();
     let _lang_ver = hooks.use_atom(&LANG_VERSION);
 
     // 订阅 wizard 状态
@@ -92,14 +92,6 @@ pub fn SetupWizard(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         (saving,),
     );
 
-    let step = state.step;
-    let cursor_color = semantic.status.warning;
-    let accent = semantic.status.warning;
-    let dim = semantic.text.dim;
-    let text_color = semantic.text.primary;
-    let focus_color = semantic.status.success;
-    let error_color = semantic.status.error;
-
     // 面板绘制区域（上一帧）——鼠标点击行号反推
     let area;
     {
@@ -139,44 +131,16 @@ pub fn SetupWizard(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     }
 
     // 渲染内容
-    let (title, lines) = match step {
-        SetupStep::Language => {
-            self::render::render_language_step(&state, dim, accent, cursor_color, text_color)
-        }
-        SetupStep::Choose => self::render::render_choose_step(
-            &state,
-            dim,
-            accent,
-            cursor_color,
-            text_color,
-            error_color,
-        ),
-        SetupStep::ChatGpt => {
-            self::render::render_chatgpt_step(&state, dim, accent, cursor_color, text_color)
-        }
-        SetupStep::Preset => {
-            self::render::render_preset_step(&state, dim, accent, cursor_color, text_color)
-        }
-        SetupStep::Form => self::render::render_form_step(
-            &state,
-            dim,
-            accent,
-            cursor_color,
-            text_color,
-            focus_color,
-            error_color,
-        ),
-        SetupStep::Done => self::render::render_done_step(
-            &state,
-            dim,
-            accent,
-            cursor_color,
-            text_color,
-            error_color,
-        ),
+    let styles = FormStyles::from_theme(&theme.read());
+    let width = usize::from(area.map_or(term_width, |rect| rect.width));
+    let (title, lines) = match state.step {
+        SetupStep::Language => render::render_language_step(&state, &styles),
+        SetupStep::Choose => render::render_choose_step(&state, &styles),
+        SetupStep::ChatGpt => render::render_chatgpt_step(&state, &styles),
+        SetupStep::Preset => render::render_preset_step(&state, &styles),
+        SetupStep::Form => render::render_form_step(&state, &styles, width),
+        SetupStep::Done => render::render_done_step(&state, &styles, width),
     };
-
-    let title_style = Style::default().fg(accent).add_modifier(Modifier::BOLD);
 
     element! {
         View(
@@ -187,9 +151,9 @@ pub fn SetupWizard(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             View(width: Constraint::Fill(1), height: Constraint::Fill(1)) {
                 Border(
                     flex_direction: Direction::Vertical,
-                    border_style: Style::default().fg(accent),
+                    border_style: styles.border,
                     borders: Borders::TOP | Borders::BOTTOM,
-                    top_title: Line::from(Span::styled(i18n::tr(&title), title_style)).centered(),
+                    top_title: Line::from(Span::styled(i18n::tr(&title), styles.title)).centered(),
                     width: Constraint::Fill(1),
                 ) {
                     Text(text: Paragraph::new(lines))

@@ -10,7 +10,6 @@
 
 use fluent_bundle::FluentValue;
 use peri_tui_components::button::ButtonTone;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -25,7 +24,7 @@ use crate::kit::panels::login::auth_policy;
 
 use crate::kit::panels::login::edit_state::{LoginEditState, LoginField};
 use crate::kit::panels::login::edit_view::{self, EditViewMetrics, StatusEntry, StatusTone};
-use crate::kit::panels::login::render::{self, EditLayout, LoginRenderColors};
+use crate::kit::panels::login::render::{EditLayout, LoginRenderColors};
 
 /// Authorization sub-view geometry.
 pub(super) struct AuthDetailLayout {
@@ -311,9 +310,7 @@ pub(super) fn build_auth_detail_layout(
 
     lines.push(Line::from(vec![Span::styled(
         format!("  {}", i18n::tr("login-auth-title")),
-        Style::default()
-            .fg(colors.focus)
-            .add_modifier(Modifier::BOLD),
+        colors.title,
     )]));
     lines.push(Line::from(""));
 
@@ -321,7 +318,7 @@ pub(super) fn build_auth_detail_layout(
         Some(url) => {
             lines.push(Line::from(vec![Span::styled(
                 format!("  {}", i18n::tr("login-auth-url-label")),
-                colors.label(),
+                colors.dim,
             )]));
             let content_width = (width.saturating_sub(4) as usize).max(16);
             for chunk in crate::truncate::wrap_by_width(
@@ -330,7 +327,7 @@ pub(super) fn build_auth_detail_layout(
             ) {
                 lines.push(Line::from(vec![Span::styled(
                     format!("    {chunk}"),
-                    Style::default().fg(colors.text),
+                    colors.text,
                 )]));
             }
             lines.push(Line::from(""));
@@ -338,7 +335,7 @@ pub(super) fn build_auth_detail_layout(
         None => {
             lines.push(Line::from(vec![Span::styled(
                 format!("  {}", detail_status_text(view)),
-                Style::default().fg(colors.focus),
+                colors.accent,
             )]));
             lines.push(Line::from(""));
         }
@@ -353,34 +350,29 @@ pub(super) fn build_auth_detail_layout(
             .saturating_sub(2 + label.width() + 2)
             .max(1);
         lines.push(Line::from(vec![
-            Span::styled(format!("  {label}: "), Style::default().fg(colors.dim)),
+            Span::styled(format!("  {label}: "), colors.dim),
             Span::styled(
                 crate::truncate::middle_truncate_by_width(&path, budget),
-                Style::default().fg(colors.dim),
+                colors.dim,
             ),
         ]));
     }
     lines.push(Line::from(vec![Span::styled(
         format!("  {}", i18n::tr("login-auth-loopback-local-hint")),
-        colors.label(),
+        colors.dim,
     )]));
     lines.push(Line::from(""));
 
     for action in auth.detail_actions() {
         let focused = auth.detail_focus() == action;
-        let marker = if focused { "❯ " } else { "  " };
-        let style = colors.button(detail_tone(action), focused);
         buttons.push((lines.len(), action));
-        lines.push(Line::from(vec![
-            Span::styled(marker, Style::default().fg(colors.cursor)),
-            Span::styled(render::button_text(&i18n::tr(action.i18n_key())), style),
-        ]));
+        lines.push(colors.action(&i18n::tr(action.i18n_key()), detail_tone(action), focused));
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         format!("  {}", i18n::tr("login-auth-detail-hint")),
-        colors.label(),
+        colors.dim,
     )]));
 
     AuthDetailLayout { lines, buttons }
@@ -394,9 +386,7 @@ pub(super) fn build_logout_layout(
     let mut buttons = Vec::new();
     lines.push(Line::from(vec![Span::styled(
         i18n::tr("login-auth-logout-title"),
-        Style::default()
-            .fg(colors.focus)
-            .add_modifier(Modifier::BOLD),
+        colors.title,
     )]));
     lines.push(Line::from(""));
     // 注销确认不再展示账号引用：只列共享凭据位置的 provider。
@@ -411,11 +401,11 @@ pub(super) fn build_logout_layout(
                 )],
             )
         ),
-        Style::default().fg(colors.warning),
+        colors.warning,
     )]));
     lines.push(Line::from(vec![Span::styled(
         format!("  {}", i18n::tr("login-auth-logout-scope-note")),
-        colors.label(),
+        colors.dim,
     )]));
     lines.push(Line::from(""));
 
@@ -423,25 +413,18 @@ pub(super) fn build_logout_layout(
         (LogoutFocus::Cancel, "login-auth-cancel-logout"),
         (LogoutFocus::Confirm, "login-auth-confirm-logout"),
     ] {
-        let marker = if confirm.focus == focus { "❯ " } else { "  " };
         let tone = if focus == LogoutFocus::Confirm {
             ButtonTone::Danger
         } else {
             ButtonTone::Secondary
         };
         buttons.push((lines.len(), focus));
-        lines.push(Line::from(vec![
-            Span::styled(marker, Style::default().fg(colors.cursor)),
-            Span::styled(
-                render::button_text(&i18n::tr(key)),
-                colors.button(tone, confirm.focus == focus),
-            ),
-        ]));
+        lines.push(colors.action(&i18n::tr(key), tone, confirm.focus == focus));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         format!("  {}", i18n::tr("login-auth-logout-hint")),
-        colors.label(),
+        colors.dim,
     )]));
     LogoutLayout { lines, buttons }
 }

@@ -17,20 +17,7 @@ use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui_kit::prelude::EventResult;
 
 fn get_raw_field_value(state: &SetupWizardState) -> String {
-    let mp = match state.active_provider_ref() {
-        Some(mp) => mp,
-        None => return String::new(),
-    };
-    match state.form_focus {
-        FormField::ProviderId => mp.provider_id.clone(),
-        FormField::BaseUrl => mp.base_url.clone(),
-        FormField::ApiKey => mp.api_key.clone(),
-        FormField::FableModel => mp.aliases[0].clone(),
-        FormField::OpusModel => mp.aliases[1].clone(),
-        FormField::SonnetModel => mp.aliases[2].clone(),
-        FormField::HaikuModel => mp.aliases[3].clone(),
-        _ => String::new(),
-    }
+    state.active_field_value().unwrap_or_default()
 }
 
 // ── 事件处理 ──────────────────────────────────────────────────────────────────
@@ -157,52 +144,8 @@ pub(super) fn wizard_click(
                 }
             }
             FormMode::Edit => {
-                // 布局：空行（header 1）+ ProviderType..ApiKey 各 1 行；
-                // 空行 + model 标题（header 8）+ FableModel..Confirm 各 1 行
-                const FIELDS1: [FormField; 5] = [
-                    FormField::ProviderType,
-                    FormField::ProviderId,
-                    FormField::BaseUrl,
-                    FormField::TestConnectivity,
-                    FormField::ApiKey,
-                ];
-                if let Some(idx) = peri_tui_components::panel_mouse::hit_row(
-                    mouse.row,
-                    area,
-                    ListLayout {
-                        header_rows: 1,
-                        item_rows: 1,
-                        footer_rows: 0,
-                        visible_items: FIELDS1.len() as u16,
-                        scroll_start: 0,
-                        item_count: FIELDS1.len(),
-                    },
-                ) {
-                    state.form_focus = FIELDS1[idx];
-                    state.edit_cursor_pos = get_raw_field_value(state).chars().count();
-                    handle_edit_keys(state, enter);
-                    return true;
-                }
-                const FIELDS2: [FormField; 5] = [
-                    FormField::FableModel,
-                    FormField::OpusModel,
-                    FormField::SonnetModel,
-                    FormField::HaikuModel,
-                    FormField::Confirm,
-                ];
-                if let Some(idx) = peri_tui_components::panel_mouse::hit_row(
-                    mouse.row,
-                    area,
-                    ListLayout {
-                        header_rows: 8,
-                        item_rows: 1,
-                        footer_rows: 0,
-                        visible_items: FIELDS2.len() as u16,
-                        scroll_start: 0,
-                        item_count: FIELDS2.len(),
-                    },
-                ) {
-                    state.form_focus = FIELDS2[idx];
+                if let Some(field) = super::render::edit_field_at(mouse.row, area) {
+                    state.form_focus = field;
                     state.edit_cursor_pos = get_raw_field_value(state).chars().count();
                     handle_edit_keys(state, enter);
                     return true;

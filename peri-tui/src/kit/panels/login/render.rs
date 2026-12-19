@@ -5,10 +5,8 @@ use super::auth::{AuthAction, AuthController};
 use super::auth_render;
 use super::edit_state::{LoginEditState, LoginField, ProviderKind};
 use super::edit_view::{self, EditViewMetrics};
-use peri_tui_components::button::{ButtonChrome, ButtonState, ButtonTone, button_style};
-use ratatui_kit::ratatui::style::Color;
-use ratatui_kit::ratatui::style::Modifier;
-use ratatui_kit::ratatui::style::Style;
+use peri_tui_components::button::{ButtonChrome, ButtonTone};
+pub(super) use peri_tui_components::form::FormStyles as LoginRenderColors;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
 
@@ -173,89 +171,6 @@ impl EditLayout {
 }
 
 // ── 渲染辅助函数 ──────────────────────────────────────────────────────────────
-
-/// Edit 视图配色（由调用方从当前主题派生；渲染辅助函数不读全局状态）。
-pub(super) struct LoginRenderColors {
-    pub(super) cursor: Color,
-    pub(super) dim: Color,
-    pub(super) text: Color,
-    pub(super) focus: Color,
-    pub(super) muted: Color,
-    pub(super) warning: Color,
-    pub(super) error: Color,
-    /// 动作按钮样式：通用 Button 的 Filled 外观，按 tone 预计算。
-    pub(super) button_primary: Style,
-    pub(super) button_secondary: Style,
-    pub(super) button_danger: Style,
-    /// 选中/聚焦态（`ButtonState::Focused`：反色 + BOLD，与 tone 无关）。
-    pub(super) button_focused: Style,
-}
-
-impl LoginRenderColors {
-    /// 从主题派生；分区标题/警告/错误各自有独立角色，按钮样式直接取通用 Button。
-    #[must_use]
-    pub(super) fn from_theme(theme: &peri_theme::theme::ThemeDefinition) -> Self {
-        let filled = |tone| button_style(ButtonChrome::Filled, tone, ButtonState::Normal, theme);
-        Self {
-            cursor: theme.semantic.status.warning,
-            dim: theme.semantic.text.dim,
-            text: theme.semantic.text.primary,
-            focus: theme.semantic.status.success,
-            muted: theme.semantic.text.muted,
-            warning: theme.semantic.status.warning,
-            error: theme.semantic.status.error,
-            button_primary: filled(ButtonTone::Primary),
-            button_secondary: filled(ButtonTone::Secondary),
-            button_danger: filled(ButtonTone::Danger),
-            button_focused: button_style(
-                ButtonChrome::Filled,
-                ButtonTone::Primary,
-                ButtonState::Focused,
-                theme,
-            ),
-        }
-    }
-
-    /// 命中/行数推导只关心几何，颜色不参与。
-    #[must_use]
-    pub(super) fn reset() -> Self {
-        Self {
-            cursor: Color::Reset,
-            dim: Color::Reset,
-            text: Color::Reset,
-            focus: Color::Reset,
-            muted: Color::Reset,
-            warning: Color::Reset,
-            error: Color::Reset,
-            button_primary: Style::default(),
-            button_secondary: Style::default(),
-            button_danger: Style::default(),
-            button_focused: Style::default(),
-        }
-    }
-
-    /// 动作按钮样式：聚焦/选中 → `Focused`，否则按 tone 取 Filled 普通态。
-    #[must_use]
-    pub(super) fn button(&self, tone: ButtonTone, focused: bool) -> Style {
-        if focused {
-            return self.button_focused;
-        }
-        match tone {
-            ButtonTone::Primary => self.button_primary,
-            ButtonTone::Secondary => self.button_secondary,
-            ButtonTone::Danger => self.button_danger,
-        }
-    }
-
-    pub(super) fn focused_label(&self) -> Style {
-        Style::default().fg(self.focus).add_modifier(Modifier::BOLD)
-    }
-
-    #[must_use]
-    pub(super) fn label(&self) -> Style {
-        Style::default().fg(self.dim)
-    }
-}
 
 /// 动作按钮的渲染文本：通用 Button 的 Filled 外观（` label `，无方括号）。
 ///
@@ -479,23 +394,13 @@ pub(super) fn build_edit_layout(
     );
 
     out.push(edit_view::blank_line());
-    out.push(make_hint_line_for_login(
-        vec![
-            (
-                "\u{2191}/\u{2193}/Tab".to_string(),
-                i18n::tr("hint-login-field"),
-            ),
-            (
-                "\u{2190}/\u{2192}/Space".to_string(),
-                i18n::tr("hint-login-toggle"),
-            ),
-            ("Enter".to_string(), i18n::tr("hint-login-confirm")),
-            ("Ctrl+S".to_string(), i18n::tr("login-confirm")),
-            ("Esc".to_string(), i18n::tr("hint-login-back")),
-        ],
-        colors.dim,
-        colors.focus,
-    ));
+    out.push(colors.hints([
+        ("\u{2191}/\u{2193}/Tab", i18n::tr("hint-login-field")),
+        ("\u{2190}/\u{2192}/Space", i18n::tr("hint-login-toggle")),
+        ("Enter", i18n::tr("hint-login-confirm")),
+        ("Ctrl+S", i18n::tr("login-confirm")),
+        ("Esc", i18n::tr("hint-login-back")),
+    ]));
 
     out
 }
@@ -577,23 +482,18 @@ pub(super) fn build_type_change_layout(
     let mut out = EditLayout::new();
     out.push(Line::from(vec![Span::styled(
         i18n::tr("login-type-change-title"),
-        Style::default().fg(colors.focus).bold(),
+        colors.title,
     )]));
     out.push(Line::from(""));
     out.push(Line::from(vec![
-        Span::styled(
-            format!("  {}: ", i18n::tr("login-field-type")),
-            colors.label(),
-        ),
-        Span::styled(
-            format!("[{}]", i18n::tr(current.label_key())),
-            Style::default().fg(colors.text),
-        ),
+        Span::styled(format!("  {}: ", i18n::tr("login-field-type")), colors.dim),
+        Span::styled(format!("[{}]", i18n::tr(current.label_key())), colors.text),
     ]));
     out.push(Line::from(""));
     out.push_hit(
         Line::from(vec![
-            Span::styled("  ❯ ", Style::default().fg(colors.cursor)),
+            Span::raw("  "),
+            colors.marker(true),
             Span::styled(
                 button_text(&i18n::tr(candidate.label_key())),
                 colors.button(ButtonTone::Primary, true),
@@ -610,40 +510,17 @@ pub(super) fn build_type_change_layout(
                 &[("profiles".to_string(), FluentValue::from(profiles.as_str()))],
             )
         ),
-        Style::default().fg(colors.focus),
+        colors.accent,
     )]));
     out.push(Line::from(""));
     out.push_hit(
         Line::from(vec![Span::styled(
             format!("  {}", i18n::tr("login-type-change-confirm")),
-            colors.label(),
+            colors.dim,
         )]),
         EditHit::TypeChangeConfirm,
     );
     out
-}
-
-/// 构建 Login 面板的底部提示行（风格与 setup_wizard 的 make_hint_line 一致）。
-pub(super) fn make_hint_line_for_login(
-    items: Vec<(String, String)>,
-    dim: ratatui::style::Color,
-    accent: ratatui::style::Color,
-) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    {
-        let iteration_items = items.into_iter().enumerate();
-        for (i, (key, desc)) in iteration_items {
-            if i > 0 {
-                spans.push(Span::styled("  ", Style::default()));
-            }
-            spans.push(Span::styled(
-                key,
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(format!(" {}", desc), Style::default().fg(dim)));
-        }
-    }
-    Line::from(spans)
 }
 
 /// Provider 类型显示：三态使用本地化标签，未知原值不猜测。

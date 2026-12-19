@@ -13,9 +13,9 @@
 //! 本模块不读全局状态；默认 store 的判断在 `LoginEditState`，不在这里。
 
 use peri_tui_components::button::ButtonTone;
-use ratatui_kit::ratatui::style::{Color, Modifier, Style};
+use ratatui_kit::ratatui::style::{Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::i18n;
 
@@ -107,9 +107,7 @@ pub(super) fn title_line(
         Span::raw(" ".repeat(SECTION_INDENT)),
         Span::styled(
             fit_value(text, metrics.content_width.saturating_sub(SECTION_INDENT)),
-            Style::default()
-                .fg(colors.focus)
-                .add_modifier(Modifier::BOLD),
+            colors.title,
         ),
     ])
 }
@@ -126,9 +124,7 @@ pub(super) fn section_line(
         Span::raw(" ".repeat(SECTION_INDENT)),
         Span::styled(
             fit_value(title, budget),
-            Style::default()
-                .fg(colors.muted)
-                .add_modifier(Modifier::BOLD),
+            colors.muted.add_modifier(Modifier::BOLD),
         ),
     ];
     if let Some(suffix) = suffix {
@@ -137,7 +133,7 @@ pub(super) fn section_line(
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 fit_value(&suffix, budget.saturating_sub(used)),
-                colors.label(),
+                colors.dim,
             ));
         }
     }
@@ -153,7 +149,7 @@ pub(super) fn summary_line(
     let budget = metrics.content_width.saturating_sub(SECTION_INDENT);
     Line::from(vec![
         Span::raw(" ".repeat(SECTION_INDENT)),
-        Span::styled(fit_value(&text, budget), colors.label()),
+        Span::styled(fit_value(&text, budget), colors.dim),
     ])
 }
 
@@ -200,15 +196,12 @@ pub(super) fn choice_field_lines(
 ) -> Vec<Line<'static>> {
     if metrics.narrow() {
         let budget = metrics.content_width.saturating_sub(ACTION_INDENT).max(1);
-        let mut spans = vec![Span::styled(
-            fit_value(&value, budget),
-            Style::default().fg(colors.text),
-        )];
+        let mut spans = vec![Span::styled(fit_value(&value, budget), colors.text)];
         if let Some(hint) = hint
             && value.width() + 2 + hint.width() <= budget
         {
             spans.push(Span::raw("  "));
-            spans.push(Span::styled(hint, colors.label()));
+            spans.push(Span::styled(hint, colors.dim));
         }
         return vec![
             narrow_label_line(label, focused, colors),
@@ -218,13 +211,13 @@ pub(super) fn choice_field_lines(
     let mut spans = field_prefix_spans(metrics, focused, label, colors);
     spans.push(Span::styled(
         fit_value(&value, metrics.value_budget),
-        Style::default().fg(colors.text),
+        colors.text,
     ));
     if let Some(hint) = hint
         && value.width() + 2 + hint.width() <= metrics.value_budget
     {
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(hint, colors.label()));
+        spans.push(Span::styled(hint, colors.dim));
     }
     vec![Line::from(spans)]
 }
@@ -252,16 +245,13 @@ pub(super) fn readonly_kv_lines(
     };
     spans.push(Span::styled(
         crate::truncate::middle_truncate_by_width(value, budget),
-        Style::default().fg(colors.dim),
+        colors.dim,
     ));
     let mut suffix_line = None;
     if let Some(suffix) = suffix {
         if value.width() + 2 + suffix.width() <= budget {
             spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                format!("({suffix})"),
-                Style::default().fg(colors.dim),
-            ));
+            spans.push(Span::styled(format!("({suffix})"), colors.dim));
         } else {
             suffix_line = Some(continuation_line(metrics, suffix, colors));
         }
@@ -293,7 +283,7 @@ pub(super) fn continuation_line(
     };
     Line::from(prefix_spans(
         indent,
-        vec![Span::styled(fit_value(text, budget), colors.label())],
+        vec![Span::styled(fit_value(text, budget), colors.dim)],
     ))
 }
 
@@ -421,9 +411,7 @@ pub(super) fn action_group_line(
         INDENT,
         vec![Span::styled(
             fit_value(label, metrics.content_width.saturating_sub(INDENT)),
-            Style::default()
-                .fg(colors.muted)
-                .add_modifier(Modifier::BOLD),
+            colors.muted.add_modifier(Modifier::BOLD),
         )],
     ))
 }
@@ -483,7 +471,7 @@ pub(super) fn action_row(
     let mut column = ACTION_INDENT;
     let has_left = visible.first().copied().unwrap_or(0) > 0;
     if has_left {
-        spans.push(Span::styled("‹", colors.label()));
+        spans.push(Span::styled("‹", colors.dim));
         column += 1;
     }
     let has_right = visible.last().is_some_and(|index| index + 1 < labels.len());
@@ -495,19 +483,11 @@ pub(super) fn action_row(
                 spans.push(Span::raw(" ".repeat(gap)));
                 column += gap;
             }
-            let marker = if selected == Some(index) {
-                if focused { "❯ " } else { "» " }
+            spans.push(if !focused && selected == Some(index) {
+                Span::styled("» ", colors.dim)
             } else {
-                "  "
-            };
-            spans.push(Span::styled(
-                marker,
-                Style::default().fg(if focused && selected == Some(index) {
-                    colors.cursor
-                } else {
-                    colors.dim
-                }),
-            ));
+                colors.marker(focused && selected == Some(index))
+            });
             column += ACTION_MARKER;
             // 单标签也放不下时截断；右侧指示符保留 1 列。
             let reserve = usize::from(has_right);
@@ -531,7 +511,7 @@ pub(super) fn action_row(
         }
     }
     if has_right {
-        spans.push(Span::styled("›", colors.label()));
+        spans.push(Span::styled("›", colors.dim));
     }
     (Line::from(spans), ranges)
 }
@@ -573,13 +553,12 @@ pub(super) fn button_line(
     focused: bool,
     colors: &LoginRenderColors,
 ) -> Line<'static> {
-    let marker = if focused { "❯ " } else { "  " };
     let style = colors.button(ButtonTone::Primary, focused);
     let budget = metrics.content_width.saturating_sub(INDENT + MARKER).max(1);
     let (text, _) = button_text_and_width(label);
     Line::from(vec![
         Span::raw(" ".repeat(INDENT)),
-        Span::styled(marker, Style::default().fg(colors.cursor)),
+        colors.marker(focused),
         Span::styled(fit_value(&text, budget), style),
     ])
 }
@@ -602,9 +581,8 @@ pub(super) fn error_lines(
     marker_lines(metrics, text, colors.error)
 }
 
-fn marker_lines(metrics: &EditViewMetrics, text: &str, color: Color) -> Vec<Line<'static>> {
+fn marker_lines(metrics: &EditViewMetrics, text: &str, style: Style) -> Vec<Line<'static>> {
     let budget = metrics.content_width.saturating_sub(ACTION_INDENT).max(1);
-    let style = Style::default().fg(color);
     crate::truncate::wrap_by_width(text, budget)
         .into_iter()
         .enumerate()
@@ -634,12 +612,7 @@ pub(super) fn note_lines(
     let budget = metrics.content_width.saturating_sub(INDENT).max(1);
     crate::truncate::wrap_by_width(text, budget)
         .into_iter()
-        .map(|chunk| {
-            Line::from(prefix_spans(
-                INDENT,
-                vec![Span::styled(chunk, colors.label())],
-            ))
-        })
+        .map(|chunk| Line::from(prefix_spans(INDENT, vec![Span::styled(chunk, colors.dim)])))
         .collect()
 }
 
@@ -647,86 +620,6 @@ pub(super) fn note_lines(
 #[must_use]
 pub(super) fn blank_line() -> Line<'static> {
     Line::from("")
-}
-
-/// 聚焦值的水平窗口：`start..end` 为可见字符区间，光标保证在窗口内。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CursorWindow {
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) cursor: usize,
-    pub(super) show_left: bool,
-    pub(super) show_right: bool,
-}
-
-/// 计算围绕光标的一行窗口（按显示宽度，CJK/emoji 不切半字）。
-pub(super) fn cursor_window(value: &str, cursor: usize, budget: usize) -> CursorWindow {
-    let chars: Vec<char> = value.chars().collect();
-    let widths: Vec<usize> = chars
-        .iter()
-        .map(|ch| ch.width().unwrap_or(0).max(usize::from(!ch.is_control())))
-        .collect();
-    let len = chars.len();
-    let cursor = cursor.min(len);
-    let budget = budget.max(1);
-    let total: usize = widths.iter().sum();
-    let cursor_cell = if cursor >= len {
-        1
-    } else {
-        widths[cursor].max(1)
-    };
-    if total + usize::from(cursor >= len) <= budget {
-        return CursorWindow {
-            start: 0,
-            end: len,
-            cursor,
-            show_left: false,
-            show_right: false,
-        };
-    }
-    if budget < 4 {
-        // 只放得下光标附近的一个字符；标记占列会把内容挤没。
-        let start = cursor.min(len.saturating_sub(1));
-        return CursorWindow {
-            start,
-            end: (start + 1).min(len),
-            cursor,
-            show_left: false,
-            show_right: false,
-        };
-    }
-    // 从光标向左扩展，右侧预留 2 列（右标记 + 1 列上下文），保证光标可见。
-    let mut start = cursor;
-    while start > 0 {
-        let candidate = start - 1;
-        let left_marker = usize::from(candidate > 0);
-        let used: usize = widths[candidate..cursor].iter().sum();
-        let right_reserve = if cursor < len { 2 } else { 1 };
-        if used + cursor_cell + left_marker + right_reserve <= budget {
-            start = candidate;
-        } else {
-            break;
-        }
-    }
-    let left_marker = usize::from(start > 0);
-    let mut end = start;
-    let mut used = 0usize;
-    while end < len {
-        let width = widths[end];
-        let right_marker = usize::from(end + 1 < len);
-        if left_marker + used + width + right_marker > budget {
-            break;
-        }
-        used += width;
-        end += 1;
-    }
-    CursorWindow {
-        start,
-        end,
-        cursor,
-        show_left: start > 0,
-        show_right: end < len,
-    }
 }
 
 /// 字段值：聚焦时输出光标窗口，否则尾部截断/占位。
@@ -741,53 +634,17 @@ fn value_spans(
         if value.is_empty() {
             return vec![Span::styled(
                 fit_value(&i18n::tr("login-no-model"), budget),
-                colors.label(),
+                colors.dim,
             )];
         }
-        return vec![Span::styled(
-            fit_value(value, budget),
-            Style::default().fg(colors.text),
-        )];
+        return vec![Span::styled(fit_value(value, budget), colors.text)];
     }
-    let window = cursor_window(value, cursor, budget);
-    let chars: Vec<char> = value.chars().collect();
-    let mut spans = Vec::new();
-    if window.show_left {
-        spans.push(Span::styled("‹", colors.label()));
-    }
-    for index in window.start..window.end {
-        let ch = chars[index];
-        let style = if index == window.cursor {
-            Style::default()
-                .fg(colors.text)
-                .bg(colors.cursor)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(colors.text)
-        };
-        spans.push(Span::styled(ch.to_string(), style));
-    }
-    if window.cursor >= chars.len() && window.end >= chars.len() {
-        spans.push(Span::styled(" ", Style::default().bg(colors.cursor)));
-    }
-    if window.show_right {
-        spans.push(Span::styled("›", colors.label()));
-    }
-    spans
+    colors.editable_value(value, cursor, budget)
 }
 
 fn narrow_label_line(label: &str, focused: bool, colors: &LoginRenderColors) -> Line<'static> {
-    let marker = if focused { "❯ " } else { "  " };
-    let label_style = if focused {
-        colors.focused_label()
-    } else {
-        colors.label()
-    };
-    Line::from(vec![
-        Span::raw(" ".repeat(INDENT)),
-        Span::styled(marker, Style::default().fg(colors.cursor)),
-        Span::styled(label.to_string(), label_style),
-    ])
+    let [marker, label] = colors.field_prefix(label.to_owned(), focused);
+    Line::from(vec![Span::raw(" ".repeat(INDENT)), marker, label])
 }
 
 fn field_prefix_spans(
@@ -796,16 +653,11 @@ fn field_prefix_spans(
     label: &str,
     colors: &LoginRenderColors,
 ) -> Vec<Span<'static>> {
-    let marker = if focused { "❯ " } else { "  " };
-    let label_style = if focused {
-        colors.focused_label()
-    } else {
-        colors.label()
-    };
+    let [marker, label] = colors.field_prefix(pad_label(label, metrics.label_col), focused);
     vec![
         Span::raw(" ".repeat(INDENT)),
-        Span::styled(marker, Style::default().fg(colors.cursor)),
-        Span::styled(pad_label(label, metrics.label_col), label_style),
+        marker,
+        label,
         Span::raw(" ".repeat(LABEL_GAP)),
     ]
 }
@@ -818,7 +670,7 @@ fn readonly_prefix_spans(
 ) -> Vec<Span<'static>> {
     vec![
         Span::raw(" ".repeat(INDENT + MARKER)),
-        Span::styled(pad_label(label, metrics.label_col), colors.label()),
+        Span::styled(pad_label(label, metrics.label_col), colors.dim),
         Span::raw(" ".repeat(LABEL_GAP)),
     ]
 }
@@ -860,20 +712,19 @@ fn wrap_limited(text: &str, budget: usize, max_lines: Option<usize>) -> Vec<Stri
 }
 
 fn dot_style(tone: StatusTone, colors: &LoginRenderColors) -> Style {
-    let color = match tone {
-        StatusTone::Success => colors.focus,
+    match tone {
+        StatusTone::Success => colors.success,
         StatusTone::Info | StatusTone::Muted => colors.dim,
         StatusTone::Warning => colors.warning,
         StatusTone::Error => colors.error,
-    };
-    Style::default().fg(color)
+    }
 }
 
 fn body_style(tone: StatusTone, colors: &LoginRenderColors) -> Style {
     match tone {
-        StatusTone::Warning => Style::default().fg(colors.warning),
-        StatusTone::Error => Style::default().fg(colors.error),
-        _ => Style::default().fg(colors.text),
+        StatusTone::Warning => colors.warning,
+        StatusTone::Error => colors.error,
+        _ => colors.text,
     }
 }
 
