@@ -4,11 +4,12 @@
 #![allow(clippy::needless_update)]
 
 use crate::kit::atoms;
-use crate::kit::board::{self, BoardPanel};
+use crate::kit::board;
 use crate::kit::input_area::InputArea;
 use crate::kit::message_area::MessageArea;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::panel_overlay::PanelOverlay;
+use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
@@ -201,6 +202,7 @@ pub fn SessionColumn(
 
     let coordinator = hooks.use_atom(&atoms::COORDINATOR_ACTIVE);
     let board_view = hooks.use_atom(&board::BOARD);
+    let theme = hooks.use_atom(&THEME_ATOM);
     let loading = acp.read().is_loading;
     let panel_open = active_panel.read().is_some();
 
@@ -230,6 +232,14 @@ pub fn SessionColumn(
     } else {
         0
     };
+    // Board 位于待发送区与输入区之间（待发送在上）。它仍按预算占用 shared，
+    // 未使用的预算留给 transcript；但输入区总高度必须只扣实际渲染行数。
+    let board_height = if board_rows > 0 {
+        let semantic = theme.read().semantic;
+        board::rendered_height(&board_view.read(), grid.band_width, board_rows, semantic)
+    } else {
+        0
+    };
     let input_max_height = shared.saturating_sub(board_rows);
 
     element!(
@@ -246,9 +256,6 @@ pub fn SessionColumn(
 
             // 面板位于消息流之上、输入区之上；参与主布局，不再是根级浮动覆盖。
             // SubAgent transcript 使用同一居中带；设置等独立面板仍使用各自的宽度。
-            CenterBand(grid: grid) {
-                BoardPanel(rows: board_rows, columns: grid.band_width)
-            }
             PanelOverlay()
 
             // 面板打开时隐藏输入区，避免输入框抢占用户注意力；关闭面板后自动恢复。
@@ -263,6 +270,8 @@ pub fn SessionColumn(
                     session_title_visible: props.plan.session_title_visible,
                     grid: grid,
                     max_total_height: Some(input_max_height),
+                    board_rows: board_rows,
+                    board_height: board_height,
                 )
             }
         }
