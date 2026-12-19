@@ -1,17 +1,14 @@
-//! limu 全图型矩阵：25 类可画图型的两档固定列宽目检页，以及 8 类被拒绝图型的
-//! 「为什么不行」页。
+//! 单一 Mermaid story：33 类可画图型的两档固定列宽目检页。
 //!
-//! 25 类统一走消息区的内联入口 —— [`stream::detect_mode`] 识图后交给
+//! 33 类统一走消息区的内联入口 —— [`stream::detect_mode`] 识图后交给
 //! [`engine::render_inline_with`] 并显式指定 limu 后端，因此共享消息区的概览
 //! 门控与 21 行裁剪口径；80/40 两档同时渲染，实际行数、列数与裁剪总数直接写在
 //! 页面上。显式后端也保证人工目检不受进程级 `PERI_MERMAID_ENGINE*` 影响。
 //!
-//! 8 类被 limu-ascii 的 `UNSUPPORTED` 能力表拒绝（0.2.1 固定为 gantt/gitGraph/
-//! packet/pie/radar/sankey/treeView/xychart）：pie/gantt/xychart/gitGraph/
-//! sankey/packet 在 Peri 里按图型回退 mermaid-text，这里展示该后端的真实输出；
-//! radar/treeView 没有 Peri 识图映射，是 [`DiagramMode::SourceOnly`]，只展示源码。
-//! 页面不生成任何 limu 输出，原因行由 limu-ascii 的 [`limu_ascii::Unsupported`]
-//! 展示文本与 `supports()` 能力表推导。
+//! limu-ascii 0.2.2 已可绘制全部 33 类；原被拒绝的 8 类（pie/gantt/xychart/
+//! gitGraph/sankey/packet/radar/treeView）已并入本矩阵，旧 `mermaid` 页、
+//! `mermaid-compare` 与 `mermaid-unsupported` 的说明也合并进本页页头：
+//! 生产默认走 limu，`mermaid-text` 仅作为旧路径回退引擎。
 
 use peri_tui_components::mermaid::engine::{self, RenderEngine};
 use peri_tui_components::mermaid::stream::{self, DiagramMode};
@@ -29,10 +26,6 @@ pub(super) const LIMU_WIDTHS: [usize; 2] = [80, 40];
 pub(crate) enum MatrixRoute {
     /// limu-ascii 可画：显式 limu 后端的两档输出。
     Limu,
-    /// limu-ascii 拒绝，Peri 按图型回退 mermaid-text。
-    MermaidTextFallback { diagram: &'static str },
-    /// limu-ascii 拒绝且 Peri 无识图映射：消息区只展示源码。
-    SourceOnly { diagram: &'static str },
 }
 
 /// 一条矩阵页面的静态元数据；源码另由 [`DocumentContent::MermaidMatrix`] 持有。
@@ -106,48 +99,20 @@ limu_variants!(
     limu_usecase => "usecase", "usecase", "用例图：参与者与用例。",
     limu_venn => "venn", "venn", "维恩图：集合与交集。",
     limu_wardley => "wardley", "wardley", "Wardley 地图：演进与可见性。",
+    limu_pie => "pie", "pie", "饼图：标题与分片占比（0.2.2 起由 limu 绘制）。",
+    limu_gantt => "gantt", "gantt", "甘特图：日期轴、分组任务与持续时长。",
+    limu_xychart => "xychart", "xychart", "柱线图：分类轴与数值轴。",
+    limu_gitgraph => "gitGraph", "gitgraph", "gitGraph：分支、提交与合并。",
+    limu_sankey => "sankey", "sankey", "桑基图：节点与流量。",
+    limu_packet => "packet", "packet", "报文图：位域字段。",
+    limu_radar => "radar", "radar", "雷达图：轴与曲线。",
+    limu_treeview => "treeView", "treeview", "treeView：层级条目。",
 );
 
-macro_rules! unsupported_variants {
-    ($( $initial:ident => ($key:literal, $stem:literal, $diagram:literal, $route:ident, $note:literal) ),+ $(,)?) => {
-        $(fn $initial() -> StoryState {
-            matrix_story(
-                include_str!(concat!("../../../mermaid/testdata/", $stem, ".mmd")),
-                MatrixMeta {
-                    kind: $key,
-                    sample: concat!("testdata/", $stem, ".mmd"),
-                    route: MatrixRoute::$route { diagram: $diagram },
-                },
-            )
-        })+
-
-        pub(super) const UNSUPPORTED_VARIANTS: &[super::Variant] = &[
-            $(super::Variant {
-                key: $key,
-                note: $note,
-                initial: $initial,
-            }),+
-        ];
-    };
-}
-
-unsupported_variants!(
-    unsupported_pie => ("pie", "pie", "pie", MermaidTextFallback, "饼图按面积表意，字符格会误导；Peri 回退 mermaid-text。"),
-    unsupported_gantt => ("gantt", "gantt", "gantt", MermaidTextFallback, "甘特图按时间条表意；Peri 回退 mermaid-text。"),
-    unsupported_xychart => ("xychart", "xychart", "xychart", MermaidTextFallback, "柱线图按高度表意；Peri 回退 mermaid-text。"),
-    unsupported_gitgraph => ("gitGraph", "gitgraph", "gitGraph", MermaidTextFallback, "分支线在字符格中不可辨；Peri 回退 mermaid-text。"),
-    unsupported_sankey => ("sankey", "sankey", "sankey", MermaidTextFallback, "桑基图按流宽表意；Peri 回退 mermaid-text。"),
-    unsupported_packet => ("packet", "packet", "packet", MermaidTextFallback, "报文图按位域宽度表意；Peri 回退 mermaid-text。"),
-    unsupported_radar => ("radar", "radar", "radar", SourceOnly, "limu-ascii 拒绝雷达图；Peri 只展示源码（SourceOnly）。"),
-    unsupported_treeview => ("treeView", "treeview", "treeView", SourceOnly, "limu-ascii 拒绝 treeView；Peri 只展示源码（SourceOnly）。"),
-);
-
-/// 文档行：按元数据选择两档 limu 输出、mermaid-text 回退或源码页。
+/// 文档行：两档 limu 输出。
 pub(crate) fn lines(source: &str, meta: MatrixMeta, _terminal_width: usize) -> Vec<Line<'static>> {
     match meta.route {
         MatrixRoute::Limu => limu_page(source, meta),
-        MatrixRoute::MermaidTextFallback { diagram } => fallback_page(source, meta, diagram),
-        MatrixRoute::SourceOnly { diagram } => source_only_page(source, meta, diagram),
     }
 }
 
@@ -213,6 +178,10 @@ fn limu_page(source: &str, meta: MatrixMeta) -> Vec<Line<'static>> {
             ),
             muted_style(),
         ),
+        Line::styled(
+            "说明：33 类均由 limu 支持；mermaid-text 仅作为回退引擎。",
+            muted_style(),
+        ),
     ];
     for width in LIMU_WIDTHS {
         rows.push(Line::styled(
@@ -225,75 +194,6 @@ fn limu_page(source: &str, meta: MatrixMeta) -> Vec<Line<'static>> {
         ));
     }
     rows
-}
-
-fn fallback_page(source: &str, meta: MatrixMeta, diagram: &'static str) -> Vec<Line<'static>> {
-    let mode = stream::detect_mode(source, true);
-    let mut rows = vec![
-        title_line(meta, "limu-ascii 拒绝", source),
-        Line::styled(format!("原因：{}", refusal_reason(diagram)), accent_style()),
-        Line::styled(
-            format!(
-                "上游能力表：limu_ascii::supports({diagram:?}) = {}",
-                limu_ascii::supports(diagram)
-            ),
-            muted_style(),
-        ),
-        Line::styled(
-            format!("Peri 路径：limu_backend::supported({mode:?}) = false"),
-            muted_style(),
-        ),
-        Line::styled("后端：mermaid-text（按图型回退）", muted_style()),
-    ];
-    for width in LIMU_WIDTHS {
-        rows.push(Line::styled(
-            format!("── mermaid-text @ {width} 列（真实回退结果）──"),
-            accent_style(),
-        ));
-        rows.extend(section_rows(
-            inline_section(RenderEngine::MermaidText, source, mode, width),
-            source,
-        ));
-    }
-    rows
-}
-
-fn source_only_page(source: &str, meta: MatrixMeta, diagram: &'static str) -> Vec<Line<'static>> {
-    let mode = stream::detect_mode(source, true);
-    let mut rows = vec![
-        title_line(meta, "limu-ascii 拒绝", source),
-        Line::styled(format!("原因：{}", refusal_reason(diagram)), accent_style()),
-        Line::styled(
-            format!(
-                "上游能力表：limu_ascii::supports({diagram:?}) = {}",
-                limu_ascii::supports(diagram)
-            ),
-            muted_style(),
-        ),
-        Line::styled(
-            format!("Peri 路径：stream::detect_mode = {mode:?}"),
-            muted_style(),
-        ),
-        Line::styled(
-            "后端：源码视图（不进入 limu / mermaid-text 排版）",
-            muted_style(),
-        ),
-        Line::styled("── 源码（SourceOnly 不绘制）──", accent_style()),
-    ];
-    rows.extend(
-        source
-            .lines()
-            .map(|line| Line::styled(line.to_owned(), muted_style())),
-    );
-    rows
-}
-
-/// limu-ascii 0.2.1 拒绝某图型时的展示文本；`supports()` 以同一 `diagram` 名判表。
-fn refusal_reason(diagram: &str) -> String {
-    limu_ascii::Unsupported {
-        diagram: diagram.to_owned(),
-    }
-    .to_string()
 }
 
 fn section_rows(section: Result<Section, String>, source: &str) -> Vec<Line<'static>> {
@@ -374,65 +274,21 @@ mod tests {
         ("usecase", DiagramMode::UseCase),
         ("venn", DiagramMode::Venn),
         ("wardley", DiagramMode::Wardley),
-    ];
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum ExpectedRoute {
-        Fallback,
-        SourceOnly,
-    }
-
-    const EXPECTED_UNSUPPORTED: &[(&str, DiagramMode, &str, ExpectedRoute)] = &[
-        ("pie", DiagramMode::Pie, "pie", ExpectedRoute::Fallback),
-        (
-            "gantt",
-            DiagramMode::Gantt,
-            "gantt",
-            ExpectedRoute::Fallback,
-        ),
-        (
-            "xychart",
-            DiagramMode::XyChart,
-            "xychart",
-            ExpectedRoute::Fallback,
-        ),
-        (
-            "gitGraph",
-            DiagramMode::GitGraph,
-            "gitGraph",
-            ExpectedRoute::Fallback,
-        ),
-        (
-            "sankey",
-            DiagramMode::Sankey,
-            "sankey",
-            ExpectedRoute::Fallback,
-        ),
-        (
-            "packet",
-            DiagramMode::Packet,
-            "packet",
-            ExpectedRoute::Fallback,
-        ),
-        (
-            "radar",
-            DiagramMode::SourceOnly,
-            "radar",
-            ExpectedRoute::SourceOnly,
-        ),
-        (
-            "treeView",
-            DiagramMode::SourceOnly,
-            "treeView",
-            ExpectedRoute::SourceOnly,
-        ),
+        ("pie", DiagramMode::Pie),
+        ("gantt", DiagramMode::Gantt),
+        ("xychart", DiagramMode::XyChart),
+        ("gitGraph", DiagramMode::GitGraph),
+        ("sankey", DiagramMode::Sankey),
+        ("packet", DiagramMode::Packet),
+        ("radar", DiagramMode::Radar),
+        ("treeView", DiagramMode::TreeView),
     ];
 
     fn story(key: &str) -> &'static crate::stories::Story {
         STORIES
             .iter()
             .find(|story| story.key == key)
-            .expect("矩阵 story 已注册")
+            .expect("Mermaid story 已注册")
     }
 
     fn matrix_content(initial: fn() -> StoryState) -> (&'static str, MatrixMeta) {
@@ -469,8 +325,9 @@ mod tests {
     #[test]
     fn limu_matrix_registers_every_drawable_diagram() {
         assert_eq!(LIMU_WIDTHS, [80, 40], "两档固定列宽");
-        let story = story("mermaid-matrix");
-        assert_eq!(story.variants.len(), EXPECTED_LIMU.len(), "25 类可画图型");
+        let story = story("mermaid");
+        assert_eq!(story.title, "Mermaid");
+        assert_eq!(story.variants.len(), EXPECTED_LIMU.len(), "33 类可画图型");
         let mut actual: Vec<&str> = story.variants.iter().map(|variant| variant.key).collect();
         actual.sort_unstable();
         let mut expected: Vec<&str> = EXPECTED_LIMU.iter().map(|(key, _)| *key).collect();
@@ -480,7 +337,7 @@ mod tests {
 
     #[test]
     fn limu_matrix_renders_through_limu_at_both_widths() {
-        let story = story("mermaid-matrix");
+        let story = story("mermaid");
         let mut sections = 0;
         for (key, expected_mode) in EXPECTED_LIMU {
             let (source, meta) = matrix_content(variant(story, key).initial);
@@ -530,108 +387,34 @@ mod tests {
                 !page.contains("· mermaid-text"),
                 "{key} 页面混入了 mermaid-text 结果"
             );
+            assert!(
+                page.contains("33 类均由 limu 支持")
+                    && page.contains("mermaid-text 仅作为回退引擎"),
+                "{key} 页面页头缺少全量可画与回退引擎说明"
+            );
         }
-        assert_eq!(sections, 50, "25 类 × 80/40 两档");
+        assert_eq!(sections, 66, "33 类 × 80/40 两档");
     }
 
     #[test]
-    fn unsupported_matrix_registers_every_refused_diagram() {
-        let story = story("mermaid-unsupported");
-        assert_eq!(
-            story.variants.len(),
-            EXPECTED_UNSUPPORTED.len(),
-            "8 类拒绝图型"
-        );
-        let mut actual: Vec<&str> = story.variants.iter().map(|variant| variant.key).collect();
-        actual.sort_unstable();
-        let mut expected: Vec<&str> = EXPECTED_UNSUPPORTED.iter().map(|(key, ..)| *key).collect();
-        expected.sort_unstable();
-        assert_eq!(actual, expected, "拒绝页键必须与能力表一一对应");
-    }
-
-    #[test]
-    fn unsupported_matrix_shows_real_fallback_or_reason_page() {
-        let story = story("mermaid-unsupported");
-        for (key, expected_mode, diagram, expected_route) in EXPECTED_UNSUPPORTED {
-            let (source, meta) = matrix_content(variant(story, key).initial);
-            assert_eq!(meta.kind, *key);
-            let mode = stream::detect_mode(source, true);
-            assert_eq!(mode, *expected_mode, "{key} 识图错误");
+    fn legacy_mermaid_stories_are_merged_into_one_entry() {
+        let mermaid_stories: Vec<&str> = STORIES
+            .iter()
+            .filter(|story| story.key.contains("mermaid"))
+            .map(|story| story.key)
+            .collect();
+        assert_eq!(mermaid_stories, ["mermaid"], "只保留一个 Mermaid story");
+        for removed in ["mermaid-matrix", "mermaid-unsupported", "mermaid-compare"] {
             assert!(
-                !limu_backend::supported(mode),
-                "{key} 不应出现在 limu 能力表"
+                STORIES.iter().all(|story| story.key != removed),
+                "{removed} 必须已移除"
             );
-            assert!(!limu_ascii::supports(diagram), "{key} 的 supports 依据失效");
-            let page = page_text(source, meta);
-            assert!(
-                page.contains(&refusal_reason(diagram)),
-                "{key} 页面缺少 limu-ascii 拒绝原因"
-            );
-            assert!(
-                page.contains("上游能力表：limu_ascii::supports"),
-                "{key} 页面缺少 supports() 依据"
-            );
-            match expected_route {
-                ExpectedRoute::Fallback => {
-                    assert_eq!(
-                        meta.route,
-                        MatrixRoute::MermaidTextFallback { diagram },
-                        "{key} 应为 mermaid-text 回退页"
-                    );
-                    for width in LIMU_WIDTHS {
-                        let section =
-                            inline_section(RenderEngine::MermaidText, source, mode, width)
-                                .unwrap_or_else(|error| {
-                                    panic!("{key} @ {width} 列回退失败：{error}")
-                                });
-                        assert_eq!(section.engine, RenderEngine::MermaidText);
-                        assert_eq!(section.requested_width, width);
-                        assert!(!section.lines.is_empty(), "{key} 回退输出为空");
-                        assert!(
-                            page.contains(&format!("mermaid-text @ {width} 列")),
-                            "{key} 页面缺少 {width} 列回退段"
-                        );
-                        assert!(
-                            page.contains(&format!(
-                                "结果：{} 行 × {} 列",
-                                section.lines.len(),
-                                section.cols
-                            )),
-                            "{key} 页面未展示 {width} 列回退行列数"
-                        );
-                    }
-                    assert!(page.contains("后端：mermaid-text（按图型回退）"));
-                    assert_eq!(
-                        page.matches("· mermaid-text").count(),
-                        2,
-                        "{key} 页面必须展示两档真实回退结果"
-                    );
-                    assert!(!page.contains("limu @"), "{key} 不能伪造 limu 输出");
-                }
-                ExpectedRoute::SourceOnly => {
-                    assert_eq!(
-                        meta.route,
-                        MatrixRoute::SourceOnly { diagram },
-                        "{key} 应为 SourceOnly 页"
-                    );
-                    assert_eq!(mode, DiagramMode::SourceOnly);
-                    assert!(page.contains("源码视图"));
-                    for line in source.lines() {
-                        assert!(page.contains(line), "{key} SourceOnly 页缺少源码行");
-                    }
-                    assert!(!page.contains("limu @"), "{key} 不能伪造 limu 输出");
-                    assert!(
-                        !page.contains("mermaid-text @"),
-                        "{key} SourceOnly 不应回退渲染"
-                    );
-                }
-            }
         }
     }
 
     #[test]
     fn matrix_renders_80_and_40_columns_as_two_real_layouts() {
-        let story = story("mermaid-matrix");
+        let story = story("mermaid");
         let (source, meta) = matrix_content(variant(story, "sequence").initial);
         let mode = stream::detect_mode(source, true);
         let wide =

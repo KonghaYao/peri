@@ -93,6 +93,8 @@ const SAMPLES: &[Sample] = &[
     sample!("usecase.mmd", &["Customer", "PlaceOrder"]),
     sample!("venn.mmd", &["前端", "后端", "全栈"]),
     sample!("wardley.mmd", &["组件演进", "user", "app", "db"]),
+    sample!("radar.mmd", &["能力雷达", "速度", "力量", "技巧", "模型"]),
+    sample!("treeview.mmd", &["Root", "Child A", "Child B"]),
 ];
 
 fn columns(output: &RenderOutput) -> usize {
@@ -205,7 +207,7 @@ fn all_samples_render_at_all_widths_with_their_labels() {
 
 #[test]
 #[ignore = "release acceptance; run with --release -- --ignored --nocapture"]
-fn fallback_diagrams_stay_byte_identical_and_never_route_to_limu() {
+fn previously_rejected_diagrams_route_to_limu_and_unsupported_sources_fall_back() {
     let policy = EnginePolicy::defaults();
     for (name, source, mode) in [
         (
@@ -238,30 +240,78 @@ fn fallback_diagrams_stay_byte_identical_and_never_route_to_limu() {
             include_str!("../src/mermaid/testdata/packet.mmd"),
             DiagramMode::Packet,
         ),
+        (
+            "radar",
+            include_str!("../src/mermaid/testdata/radar.mmd"),
+            DiagramMode::Radar,
+        ),
+        (
+            "treeView",
+            include_str!("../src/mermaid/testdata/treeview.mmd"),
+            DiagramMode::TreeView,
+        ),
     ] {
-        assert_eq!(policy.engine_for(mode), RenderEngine::MermaidText);
         assert_eq!(
-            policy.render_inline(source, mode, 80),
-            EnginePolicy::mermaid_text_only().render_inline(source, mode, 80),
+            policy.engine_for(mode),
+            RenderEngine::Limu,
+            "{name} 默认由 limu 绘制"
+        );
+        assert_eq!(
+            policy.detect_mode(source, true),
+            mode,
+            "{name} 识图不得退回 SourceOnly"
+        );
+        let inline = policy
+            .render_inline(source, mode, 80)
+            .unwrap_or_else(|error| panic!("{name} limu @80 渲染失败: {error}"));
+        assert_eq!(inline.engine(), RenderEngine::Limu);
+        assert!(!inline.lines().is_empty(), "{name} limu 输出为空");
+        let rollback = EnginePolicy::defaults().with_override(mode, RenderEngine::MermaidText);
+        assert_eq!(rollback.engine_for(mode), RenderEngine::MermaidText);
+        // radar/treeView 是 limu-only 图型，回退到 mermaid-text 时按契约只展示源码；
+        // 其余 6 类仍保留原图型并走 mermaid-text 的旧路径。
+        let expected_rollback_mode = if matches!(mode, DiagramMode::Radar | DiagramMode::TreeView) {
+            DiagramMode::SourceOnly
+        } else {
+            mode
+        };
+        assert_eq!(
+            rollback.detect_mode(source, true),
+            expected_rollback_mode,
+            "{name} 显式回退时的识图结果"
+        );
+    }
+    // 真正未支持场景：limu detector 大小写敏感导致 parse 报 Unsupported，分派层
+    // 回退一次 mermaid-text；输出必须与全 mermaid-text 基线逐字节相同。
+    let text_only = EnginePolicy::mermaid_text_only();
+    for (name, source, mode) in [
+        (
+            "uppercase-flowchart",
+            "FLOWCHART LR\nA-->B\n",
+            DiagramMode::Flowchart,
+        ),
+        (
+            "uppercase-sequence",
+            "SEQUENCEDIAGRAM\nA->>B: hi\n",
+            DiagramMode::Sequence,
+        ),
+    ] {
+        assert_eq!(policy.engine_for(mode), RenderEngine::Limu);
+        assert_eq!(
+            policy
+                .render_inline(source, mode, 80)
+                .unwrap_or_else(|error| panic!("{name} 回退失败: {error}")),
+            text_only
+                .render_inline(source, mode, 80)
+                .unwrap_or_else(|error| panic!("{name} 基线失败: {error}")),
             "{name} 的回退输出必须与基线逐字节相同"
         );
     }
-    let text_only = EnginePolicy::mermaid_text_only();
-    for (name, header) in [
-        ("radar", "radar-beta\n  title \"能力雷达\"\n"),
-        ("treeView", "treeView-beta\n  Root\n    Child\n"),
-    ] {
-        assert_eq!(
-            policy.detect_mode(header, true),
-            DiagramMode::SourceOnly,
-            "{name} 维持源码展示"
-        );
-        assert_eq!(
-            text_only.detect_mode(header, true),
-            DiagramMode::SourceOnly,
-            "{name} 的基线行为不得改变"
-        );
-    }
+    assert_eq!(
+        policy.engine_for(DiagramMode::SourceOnly),
+        RenderEngine::MermaidText,
+        "未知图型仍由 mermaid-text 兜底"
+    );
 }
 
 #[test]

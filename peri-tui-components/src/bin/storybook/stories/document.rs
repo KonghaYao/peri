@@ -14,22 +14,12 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, ScrollbarState, StatefulWidget, Widget};
 use ratatui_kit::{ComponentTheme, components::TableTheme};
 
-use super::{
-    WHEEL_COLS, WHEEL_ROWS, mermaid, mermaid_compare, mermaid_matrix, muted_style, rect_contains,
-};
+use super::{WHEEL_COLS, WHEEL_ROWS, mermaid_matrix, muted_style, rect_contains};
 
 #[derive(Clone, Copy)]
 pub(crate) enum DocumentContent<'a> {
     Markdown(&'a str),
-    Mermaid {
-        source: &'a str,
-        terminal: bool,
-    },
-    /// 整份 Mermaid 源码交给 limu 第二后端排版，不走 mermaid-text。
-    MermaidLimu {
-        source: &'a str,
-    },
-    /// 全图型矩阵：limu 可画类型按固定 80/40 列排版，被拒绝类型展示真实回退。
+    /// 全图型矩阵：limu 可画的 33 类按固定 80/40 列排版。
     MermaidMatrix {
         source: &'a str,
         meta: mermaid_matrix::MatrixMeta,
@@ -39,23 +29,13 @@ pub(crate) enum DocumentContent<'a> {
 impl<'a> DocumentContent<'a> {
     pub(super) fn text(self) -> &'a str {
         match self {
-            Self::Markdown(source)
-            | Self::Mermaid { source, .. }
-            | Self::MermaidLimu { source }
-            | Self::MermaidMatrix { source, .. } => source,
+            Self::Markdown(source) | Self::MermaidMatrix { source, .. } => source,
         }
     }
 
     pub(super) fn prefix(self, cursor: usize) -> Self {
         match self {
             Self::Markdown(source) => Self::Markdown(&source[..cursor]),
-            Self::Mermaid { source, terminal } => Self::Mermaid {
-                source: &source[..cursor],
-                terminal: terminal && cursor == source.len(),
-            },
-            Self::MermaidLimu { source } => Self::MermaidLimu {
-                source: &source[..cursor],
-            },
             Self::MermaidMatrix { source, meta } => Self::MermaidMatrix {
                 source: &source[..cursor],
                 meta,
@@ -109,12 +89,6 @@ impl DocumentLayout {
     fn new(content: DocumentContent<'_>, width: usize, height: usize) -> Self {
         let layout = |width| match content {
             DocumentContent::Markdown(source) => layout_lines(source, width),
-            DocumentContent::Mermaid { source, terminal } => {
-                (mermaid::lines(source, terminal, width), Vec::new())
-            }
-            DocumentContent::MermaidLimu { source } => {
-                (mermaid_compare::lines(source, width), Vec::new())
-            }
             DocumentContent::MermaidMatrix { source, meta } => {
                 (mermaid_matrix::lines(source, meta, width), Vec::new())
             }
@@ -273,17 +247,6 @@ pub(crate) fn document_lines(source: &str, width: usize) -> Vec<Line<'static>> {
 #[cfg(test)]
 pub(crate) fn document_max_scroll(source: &str, width: usize, height: usize) -> usize {
     DocumentLayout::new(DocumentContent::Markdown(source), width, height).max_scroll
-}
-
-#[cfg(test)]
-pub(crate) fn document_line_count(
-    content: DocumentContent<'_>,
-    width: usize,
-    height: usize,
-) -> usize {
-    DocumentLayout::new(content, width.max(1), height.max(1))
-        .lines
-        .len()
 }
 
 #[cfg(test)]

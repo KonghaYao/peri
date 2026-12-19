@@ -53,6 +53,27 @@ class ComponentBoundaryTests(unittest.TestCase):
                 workspace = {"workspace": {"dependencies": {"ratatui": dependency}}}
                 self.assertTrue(guard.dependency_errors(manifest, workspace))
 
+    def test_reviewed_git_dependency_requires_the_pinned_fork_revision(self):
+        for package in ("limu", "limu-ascii"):
+            with self.subTest(package=package):
+                manifest = {"dependencies": {package: {
+                    "git": "https://github.com/KonghaYao/limu-rs",
+                    "rev": "b9f4c784c8939736dfef2a0471ce9a2d291108df",
+                }}}
+                self.assertEqual(guard.dependency_errors(manifest, {}), [])
+                for wrong in (
+                    {"git": "https://github.com/KonghaYao/limu-rs", "rev": "0" * 40},
+                    {
+                        "git": "https://example.invalid/limu-rs",
+                        "rev": "b9f4c784c8939736dfef2a0471ce9a2d291108df",
+                    },
+                    {"git": "https://github.com/KonghaYao/limu-rs"},
+                ):
+                    with self.subTest(wrong=wrong):
+                        self.assertTrue(guard.dependency_errors(
+                            {"dependencies": {package: wrong}}, {}
+                        ))
+
     def test_local_source_cannot_masquerade_as_allowed_package(self):
         manifest = {"dependencies": {"ratatui": {"path": "../peri-resources"}}}
         self.assertTrue(guard.dependency_errors(manifest, {}))

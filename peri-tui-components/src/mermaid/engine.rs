@@ -1,16 +1,15 @@
 //! 引擎分派：UI 与预览状态机唯一的渲染入口。
 //!
 //! 两个后端保持纯函数、互不调用：
-//! - mermaid-text（[`super::frame`]）：limu-ascii 拒绝的图型与语义概览的来源；
-//! - limu（[`super::limu_backend`]）：limu-ascii 能画的 25 类，默认参与绘制。
+//! - mermaid-text（[`super::frame`]）：flowchart 语义概览与显式回退的来源；
+//! - limu（[`super::limu_backend`]）：limu-ascii 0.2.2 可画的全部 33 类，默认参与绘制。
 //!
-//! 选择规则只在 [`EnginePolicy`] 一处实现。**默认表按图型分流**：limu-ascii 能画
-//! 的 25 类走 limu，8 类被拒绝的图型（pie/gantt/xychart/gitGraph/sankey/packet 与
-//! Peri 未接入的 radar/treeView）仍是 mermaid-text / 源码。`PERI_MERMAID_ENGINE`
-//! 与按图型覆盖变量可在进程启动时整体回退；limu 未编译的图型即使被覆盖也按
-//! mermaid-text 处理，避免在 parse 阶段报 `unsupported-diagram`。
+//! 选择规则只在 [`EnginePolicy`] 一处实现。**默认表按图型分流**：全部 33 类走 limu，
+//! `Unknown`/`SourceOnly` 保持 mermaid-text。`PERI_MERMAID_ENGINE` 与按图型覆盖变量
+//! 可在进程启动时整体回退；limu 未编译的图型即使被覆盖也按 mermaid-text 处理，
+//! 避免在 parse 阶段报 `unsupported-diagram`。
 //!
-//! `block` / `block-beta` 与 13 类 limu-only 图型没有等价的 mermaid-text 渲染器：
+//! `block`、radar/treeView 与 13 类 limu-only 图型没有等价的 mermaid-text 渲染器：
 //! block 的嵌套分组还会被 mermaid-text 跳过，共享边框无法表达归属。它们只由 limu
 //! 绘制；按图型回退 mermaid-text 时按未知图型处理（只展示源码、不画图、不报错）。
 
@@ -50,8 +49,16 @@ pub const TREEMAP_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_TREEMAP";
 pub const USECASE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_USECASE";
 pub const VENN_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_VENN";
 pub const WARDLEY_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_WARDLEY";
+pub const PIE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_PIE";
+pub const GANTT_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_GANTT";
+pub const XYCHART_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_XYCHART";
+pub const GITGRAPH_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_GITGRAPH";
+pub const SANKEY_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_SANKEY";
+pub const PACKET_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_PACKET";
+pub const RADAR_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_RADAR";
+pub const TREEVIEW_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_TREEVIEW";
 
-/// 图型对应的按图型覆盖变量；不支持绘制与未知类型没有开关。
+/// 图型对应的按图型覆盖变量；未知类型没有开关。
 #[must_use]
 pub fn engine_env(mode: DiagramMode) -> Option<&'static str> {
     match mode {
@@ -80,14 +87,15 @@ pub fn engine_env(mode: DiagramMode) -> Option<&'static str> {
         DiagramMode::UseCase => Some(USECASE_ENGINE_ENV),
         DiagramMode::Venn => Some(VENN_ENGINE_ENV),
         DiagramMode::Wardley => Some(WARDLEY_ENGINE_ENV),
-        DiagramMode::Unknown
-        | DiagramMode::Pie
-        | DiagramMode::Gantt
-        | DiagramMode::XyChart
-        | DiagramMode::GitGraph
-        | DiagramMode::Sankey
-        | DiagramMode::Packet
-        | DiagramMode::SourceOnly => None,
+        DiagramMode::Pie => Some(PIE_ENGINE_ENV),
+        DiagramMode::Gantt => Some(GANTT_ENGINE_ENV),
+        DiagramMode::XyChart => Some(XYCHART_ENGINE_ENV),
+        DiagramMode::GitGraph => Some(GITGRAPH_ENGINE_ENV),
+        DiagramMode::Sankey => Some(SANKEY_ENGINE_ENV),
+        DiagramMode::Packet => Some(PACKET_ENGINE_ENV),
+        DiagramMode::Radar => Some(RADAR_ENGINE_ENV),
+        DiagramMode::TreeView => Some(TREEVIEW_ENGINE_ENV),
+        DiagramMode::Unknown | DiagramMode::SourceOnly => None,
     }
 }
 
@@ -117,8 +125,8 @@ impl RenderEngine {
 
 /// 默认表 + 全局覆盖 + 按图型覆盖。`Copy`，可在测试里构造后直接传给渲染函数。
 ///
-/// 三层优先级：按图型覆盖 > 全局覆盖 > 默认表。默认表让 limu-ascii 能画的
-/// 25 类走 limu，其余图型保持 mermaid-text；环境变量可整体回退。
+/// 三层优先级：按图型覆盖 > 全局覆盖 > 默认表。默认表让 limu-ascii 可画的
+/// 33 类走 limu，其余图型（Unknown/SourceOnly）保持 mermaid-text；环境变量可整体回退。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnginePolicy {
     defaults: [RenderEngine; DiagramMode::COUNT],
@@ -133,7 +141,7 @@ impl Default for EnginePolicy {
 }
 
 impl EnginePolicy {
-    /// 生产默认表：limu-ascii 能画的 25 类走 limu，其余 mermaid-text。
+    /// 生产默认表：limu-ascii 可画的 33 类走 limu，其余 mermaid-text。
     #[must_use]
     pub fn defaults() -> Self {
         let mut defaults = [RenderEngine::MermaidText; DiagramMode::COUNT];
@@ -197,9 +205,9 @@ impl EnginePolicy {
 
     /// 策略边界上的图型识别。
     ///
-    /// `block` 与 13 类 limu-only 图型只在选中 limu 时保留自身模式；按图型回退
-    /// mermaid-text 时与 main 一致地落到 [`DiagramMode::SourceOnly`]：消息区只展示
-    /// 源码，不排队、不报能力错误。判决只依赖策略与首行，可确定性测试。
+    /// `block`、radar/treeView 与 13 类 limu-only 图型只在选中 limu 时保留自身模式；
+    /// 按图型回退 mermaid-text 时与 main 一致地落到 [`DiagramMode::SourceOnly`]：
+    /// 消息区只展示源码，不排队、不报能力错误。判决只依赖策略与首行，可确定性测试。
     #[must_use]
     pub fn detect_mode(&self, source: &str, terminal: bool) -> DiagramMode {
         let mode = super::stream::detect_mode(source, terminal);
@@ -438,7 +446,7 @@ fn render_limu(
         return Ok(overview);
     }
     let width = u16::try_from(layout_width).unwrap_or(u16::MAX);
-    // limu 0.2.1 在畸形嵌套/极窄列上仍有 panic 面；渲染调用是唯一需要兜底的位置。
+    // limu 在畸形嵌套/极窄列上仍有 panic 面；渲染调用是唯一需要兜底的位置。
     // 预览线程只有一条，panic 必须记录并转成失败，否则整条渲染链停止。
     let rendered = match catch_unwind(AssertUnwindSafe(|| {
         limu_backend::render_limu(source, width)
@@ -458,8 +466,8 @@ fn render_limu(
     let rendered = match rendered {
         Ok(rendered) => rendered,
         Err(failure) => {
-            // limu-ascii 拒绝某张它声称支持的图：按策略回退 mermaid-text 一次。
-            // 回退是同步的，不存在重试循环；limu-only 图型没有 mermaid-text 后端。
+            // limu 对该图型报 Unsupported（如 detector 不识别的大小写变体）时，
+            // 按策略回退 mermaid-text 一次；limu-only 图型没有 mermaid-text 后端。
             if failure.kind() == FailureKind::Unsupported && !mode.limu_only() {
                 return render_mermaid_text(source, mode, layout_width, surface);
             }

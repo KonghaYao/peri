@@ -60,12 +60,22 @@ fn a_job_from_another_policy_cannot_publish() {
     );
 }
 
-/// limu 在 parse 阶段拒绝的图型透明回退 mermaid-text：帧必须报告实际生产者。
+/// pie 由 limu 直接绘制；真正 unsupported 时透明回退 mermaid-text，帧必须报告实际生产者。
 #[test]
 fn limu_fallback_frames_report_mermaid_text() {
-    let output = engine::render_inline_with(RenderEngine::Limu, PIE, DiagramMode::Flowchart, 80)
-        .expect("pie falls back to mermaid-text");
+    let pie = engine::render_inline_with(RenderEngine::Limu, PIE, DiagramMode::Pie, 80)
+        .expect("pie renders with limu");
+    assert_eq!(pie.engine(), RenderEngine::Limu);
+    let pie_text = pie.lines().join("\n");
+    assert!(pie_text.contains("Dogs"), "{pie_text}");
+
+    // 真正未支持场景：limu detector 大小写敏感，大写 `FLOWCHART` 报 Unsupported，
+    // 分派层透明回退 mermaid-text 一次，帧报告实际生产者。
+    let source = "FLOWCHART LR\nA-->B\n";
+    let output = engine::render_inline_with(RenderEngine::Limu, source, DiagramMode::Flowchart, 80)
+        .expect("uppercase flowchart falls back to mermaid-text");
     assert_eq!(output.engine(), RenderEngine::MermaidText);
+    assert!(!output.lines().is_empty());
 }
 
 /// 发布路径以帧的实际生产者为准确认后端：横滚策略与诊断都按它走。

@@ -142,7 +142,7 @@ fn first_frame_p95_stays_under_150ms() {
     }
 }
 
-/// 全部 25 个默认 limu 图型各采样 30 次闭合终稿首帧；门槛同为 150ms。
+/// 全部 33 个默认 limu 图型各采样 30 次闭合终稿首帧；门槛同为 150ms。
 ///
 /// 与 [`first_frame_p95_stays_under_150ms`] 的区别：这里逐类覆盖默认表，任何
 /// 一类在状态机里退回 mermaid-text 或渲染失败都会暴露。
@@ -263,8 +263,48 @@ fn every_default_limu_diagram_first_frame_p95_stays_under_150ms() {
             include_str!("../src/mermaid/testdata/wardley.mmd"),
             DiagramMode::Wardley,
         ),
+        (
+            "pie",
+            include_str!("../src/mermaid/testdata/pie.mmd"),
+            DiagramMode::Pie,
+        ),
+        (
+            "gantt",
+            include_str!("../src/mermaid/testdata/gantt.mmd"),
+            DiagramMode::Gantt,
+        ),
+        (
+            "xychart",
+            include_str!("../src/mermaid/testdata/xychart.mmd"),
+            DiagramMode::XyChart,
+        ),
+        (
+            "gitgraph",
+            include_str!("../src/mermaid/testdata/gitgraph.mmd"),
+            DiagramMode::GitGraph,
+        ),
+        (
+            "sankey",
+            include_str!("../src/mermaid/testdata/sankey.mmd"),
+            DiagramMode::Sankey,
+        ),
+        (
+            "packet",
+            include_str!("../src/mermaid/testdata/packet.mmd"),
+            DiagramMode::Packet,
+        ),
+        (
+            "radar",
+            include_str!("../src/mermaid/testdata/radar.mmd"),
+            DiagramMode::Radar,
+        ),
+        (
+            "treeview",
+            include_str!("../src/mermaid/testdata/treeview.mmd"),
+            DiagramMode::TreeView,
+        ),
     ];
-    assert_eq!(TYPES.len(), 25, "limu-ascii 可画的 25 类逐类采样");
+    assert_eq!(TYPES.len(), 33, "limu-ascii 可画的 33 类逐类采样");
     for (name, source, mode) in TYPES {
         assert_eq!(
             limu_policy().engine_for(*mode),
@@ -407,7 +447,7 @@ fn rollback_env_child() {
     }
 }
 
-/// 25 个 limu 图型逐个回退：每个子进程只设置一个按图型变量，断言该类回退、
+/// 33 个 limu 图型逐个回退：每个子进程只设置一个按图型变量，断言该类回退、
 /// 另一个 limu 图型保持默认。
 #[test]
 #[ignore = "manual per-type env check; run with -- --ignored --nocapture"]
@@ -435,7 +475,7 @@ fn per_type_env_rollback_covers_every_limu_diagram() {
         println!("{key}=mermaid-text -> {mode:?} 回退成功");
         checked += 1;
     }
-    assert_eq!(checked, 25, "25 类 limu 图型都要有按图型回退开关");
+    assert_eq!(checked, 33, "33 类 limu 图型都要有按图型回退开关");
 }
 
 /// 子进程用例：只断言被点名的图型回退，另一个 limu 图型仍走默认。

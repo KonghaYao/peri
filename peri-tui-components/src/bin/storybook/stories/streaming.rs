@@ -493,10 +493,6 @@ impl StreamingDocument {
         self.scroll
     }
 
-    pub(crate) fn h_scroll(&self) -> usize {
-        self.h_scroll
-    }
-
     pub(crate) fn pressed_button(&self) -> Option<usize> {
         self.pressed_button
     }
