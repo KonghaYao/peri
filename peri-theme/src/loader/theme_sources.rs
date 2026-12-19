@@ -23,16 +23,10 @@ impl ThemeLeaves {
         // A child may reference a formerly literal built-in color in reverse,
         // e.g. primary -> base.fg, where base.fg now follows primary. Keep the
         // original color only on that loop. All other links stay live.
-        let values = &self.values;
-        self.builtin_aliases.retain(|alias, _| {
-            values
-                .get(alias)
-                .and_then(|value| value.strip_prefix('$'))
-                .and_then(|target| values.get(target))
-                .and_then(|value| value.strip_prefix('$'))
-                .and_then(|path| resolve::lookup(values, path))
-                .is_some_and(|(key, _)| key == alias)
-        });
+        // Decide against one snapshot. A chain can include several built-in
+        // aliases, and resolving one must not change the others' eligibility.
+        self.builtin_aliases
+            .retain(|alias, _| resolve::reference_returns_to(&self.values, alias));
         self.values.extend(self.builtin_aliases);
         decode::decode_flat(self.values)
     }

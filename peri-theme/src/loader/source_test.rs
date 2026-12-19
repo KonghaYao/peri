@@ -283,3 +283,48 @@ fn explicit_aliases_still_form_a_cycle_across_user_themes() {
         .parse_document(r#"{"extends":"parent","semantic.text.primary":"$palette.base.fg"}"#);
     assert!(matches!(result, Err(ThemeLoadError::CircularRef(_))));
 }
+
+#[test]
+fn legacy_links_through_intermediate_aliases_keep_the_inherited_color() {
+    let sources = ThemeSources::new(None);
+    let light = sources
+        .parse_document(
+            r#"{
+            "extends": "light",
+            "semantic.text.primary": "$semantic.text.secondary",
+            "semantic.text.secondary": "$Palette.Base.Fg"
+        }"#,
+        )
+        .unwrap();
+    let inherited = crate::builtin::light_theme().palette.base.fg;
+    assert_eq!(light.semantic.text.primary, inherited);
+    assert_eq!(light.semantic.text.secondary, inherited);
+    assert_eq!(light.component.panel.title, inherited);
+
+    // A user-defined loop downstream from a built-in link is still an error.
+    let cycle = sources.parse_document(
+        r#"{
+        "extends": "light",
+        "semantic.text.primary": "$semantic.text.secondary",
+        "semantic.text.secondary": "$semantic.text.primary"
+    }"#,
+    );
+    assert!(matches!(cycle, Err(ThemeLoadError::CircularRef(_))));
+}
+
+#[test]
+fn a_cycle_with_two_builtin_aliases_preserves_both_original_colors() {
+    let sources = ThemeSources::new(None);
+    let light = sources
+        .parse_document(
+            r#"{
+            "extends": "light",
+            "semantic.text.primary": "$palette.gray.muted",
+            "semantic.text.muted": "$palette.base.fg"
+        }"#,
+        )
+        .unwrap();
+    let palette = crate::builtin::light_theme().palette;
+    assert_eq!(light.semantic.text.primary, palette.gray.muted);
+    assert_eq!(light.semantic.text.muted, palette.base.fg);
+}

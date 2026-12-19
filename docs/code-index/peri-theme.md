@@ -11,7 +11,7 @@
 
 `themes/{dark,light}.json` 是常规加载的内置定义；`builtin.rs` 提供同步 Rust 默认构造，
 供 atom 初始化及旧主题缺省字段使用。完整主题相等测试约束这两份定义保持一致。
-子主题直接反向引用内置别名时（如浅色主题的 `semantic.text.primary` 引用 `$palette.base.fg`），
+子主题直接或通过中间色反向引用内置别名时（如浅色主题的 `semantic.text.primary` 引用 `$palette.base.fg`），
 未被显式覆盖的内置别名沿用原色值。用户显式定义的循环引用仍报错。
 `src/lib.rs::prelude` 只 re-export 各模块的公共类型和入口，不另设主题状态。
 

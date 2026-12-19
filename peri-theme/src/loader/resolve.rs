@@ -67,10 +67,27 @@ pub(super) fn resolve_refs(
         .collect()
 }
 
-pub(super) fn lookup<'a>(
-    flat: &'a HashMap<String, String>,
-    path: &str,
-) -> Option<(&'a String, &'a String)> {
+/// Follow at most the inherited edge plus the normal user reference budget.
+/// A separate user cycle does not return to this alias and must still fail.
+pub(super) fn reference_returns_to(flat: &HashMap<String, String>, origin: &str) -> bool {
+    let mut key = origin;
+    for _ in 0..=MAX_DEPTH {
+        let Some((next, _)) = flat
+            .get(key)
+            .and_then(|value| value.strip_prefix('$'))
+            .and_then(|path| lookup(flat, path))
+        else {
+            return false;
+        };
+        if next == origin {
+            return true;
+        }
+        key = next;
+    }
+    false
+}
+
+fn lookup<'a>(flat: &'a HashMap<String, String>, path: &str) -> Option<(&'a String, &'a String)> {
     flat.get_key_value(path).or_else(|| {
         let lower_path = path.to_lowercase();
         flat.iter()
