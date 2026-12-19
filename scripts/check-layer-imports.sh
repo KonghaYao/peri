@@ -84,6 +84,8 @@ done < "$CONF"
 echo ""
 echo "§0 依赖门：共 $rules 条规则，违规边 $fail"
 if [ "$fail" -eq 0 ]; then
+    # 保证 Lean 声明图和当前 workspace 一致。完整证明单独运行 mise run check:formal。
+    python3 formal/scripts/workspace.py || exit 1
     echo "✅ 全边依赖门通过（Seam 3 完整版）"
     exit 0
 fi
