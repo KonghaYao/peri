@@ -227,3 +227,23 @@ fn wheel_is_not_a_hit() {
     };
     assert_eq!(popup.hit(&wheel, area(5)), None);
 }
+
+#[test]
+fn themed_completion_uses_popup_overrides_and_keeps_hits_in_sync() {
+    let mut theme = peri_theme::builtin::light_theme();
+    theme.component.popup.selected_fg = Color::Indexed(31);
+    theme.component.popup.inline_height = 4;
+    theme.component.popup.action_primary = Color::Indexed(28);
+    let p = CompletionPopup::themed(&theme, "Title", "None", rows(6, true), 5);
+    let height = p.height;
+    assert_eq!(height, 4);
+    let mut buf = render(&p, height);
+    assert_eq!(buf[(0, TOP)].fg, theme.component.popup.action_primary);
+    assert_eq!(buf[(WIDTH - 1, TOP)].fg, theme.component.popup.border);
+    assert_eq!(buf[(2, TOP + 2)].fg, theme.component.popup.selected_fg);
+    assert_eq!(buf[(12, TOP + 2)].fg, theme.component.popup.selected_fg);
+    assert_eq!(p.hit(&click(2), area(height)), Some(5));
+    crate::style::strip_buffer_colors(&mut buf);
+    assert_eq!(buf[(0, TOP + 2)].symbol(), ">");
+    assert!(buf[(2, TOP + 2)].modifier.contains(Modifier::BOLD));
+}

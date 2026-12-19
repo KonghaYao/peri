@@ -5,8 +5,9 @@
 //! 不同窗口。这里以 [`ListViewport`] 为唯一来源：`window()` 产生绘制行，
 //! `hit_layout()` 产生命中布局，两者共用同一次视口计算。
 
+use peri_theme::theme::ThemeDefinition;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui_kit::crossterm::event::MouseEvent;
@@ -17,8 +18,8 @@ use crate::panel_mouse::{ListLayout, hit_item};
 /// `@` 提及的候选上限。搜索与排序留在宿主；弹窗只窗口化宿主给出的行。
 pub const MAX_CANDIDATES: usize = 20;
 
-/// 弹窗上下边框占用的行数（内联补全列表只有 TOP/BOTTOM）。
-const BORDER_ROWS: u16 = 2;
+use crate::overlay::BORDER_ROWS;
+
 const METRICS: ListMetrics = ListMetrics::new(0, 1, 0);
 
 /// 补全列表的一行。`label` 由调用方格式化（含 `/` 前缀与列宽填充），
@@ -66,6 +67,33 @@ pub struct CompletionPopup<'a> {
 }
 
 impl<'a> CompletionPopup<'a> {
+    /// Theme a list without overwriting the host's label / detail colors on
+    /// ordinary rows. A constrained host may reduce `height` before hit testing.
+    #[must_use]
+    pub fn themed(
+        theme: &ThemeDefinition,
+        title: impl Into<Line<'a>>,
+        empty_text: impl Into<Line<'a>>,
+        rows: Vec<CompletionRow<'a>>,
+        selected: usize,
+    ) -> Self {
+        let popup = &theme.component.popup;
+        let selected_detail = Style::new().fg(popup.selected_fg);
+        Self {
+            rows,
+            selected,
+            height: popup.inline_height,
+            title: title.into().patch_style(crate::overlay::title_style(theme)),
+            empty_text: empty_text.into(),
+            styles: CompletionStyles {
+                border: popup.border,
+                selected_label: selected_detail.add_modifier(Modifier::BOLD),
+                selected_detail,
+                empty: Style::new().fg(theme.semantic.text.muted),
+            },
+        }
+    }
+
     /// 与 `widget()` 同源的命中布局。
     #[must_use]
     pub fn hit_layout(&self) -> ListLayout {
@@ -114,11 +142,6 @@ impl<'a> CompletionPopup<'a> {
 
     fn row_line(&self, index: usize, row: &CompletionRow<'a>, selected: usize) -> Line<'a> {
         let is_selected = index == selected;
-        let marker_style = if is_selected {
-            self.styles.selected_label
-        } else {
-            Style::default()
-        };
         let label_patch = if is_selected {
             self.styles.selected_label
         } else {
@@ -127,7 +150,7 @@ impl<'a> CompletionPopup<'a> {
         let mut spans = Vec::with_capacity(row.label.spans.len() + 2);
         spans.push(Span::styled(
             if is_selected { "> " } else { "  " },
-            marker_style,
+            label_patch,
         ));
         spans.extend(
             row.label

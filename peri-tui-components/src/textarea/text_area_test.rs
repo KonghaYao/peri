@@ -77,3 +77,34 @@ fn width_reserve_larger_than_area_keeps_a_one_cell_viewport() {
     assert_eq!(buffer[(0, 1)].symbol(), "b");
     assert_eq!(buffer[(0, 2)].symbol(), "c");
 }
+
+#[test]
+fn theme_keeps_cursor_and_selection_distinct_without_colors() {
+    use ratatui::style::Modifier;
+    let area = Rect::new(0, 0, 8, 1);
+    for mut theme in [
+        peri_theme::builtin::dark_theme(),
+        peri_theme::builtin::light_theme(),
+    ] {
+        theme.component.input.cursor_bg = Color::Indexed(31);
+        theme.component.input.cursor_fg = Color::Indexed(15);
+        let styles = TextAreaStyles::from_theme(&theme);
+        assert_eq!(
+            styles.placeholder.fg,
+            Some(theme.component.input.placeholder)
+        );
+        let mut editor = TextAreaState::default();
+        editor.insert_str("中a");
+        editor.selection_start = Some(0);
+        let mut buf = Buffer::empty(area);
+        TextArea::with_styles(styles).render_ref(area, &mut buf, &mut editor);
+        assert_eq!(buf[(0, 0)].bg, theme.semantic.surface.selection);
+        // The REVERSED cell displays the token pair in the opposite order.
+        assert_eq!(buf[(3, 0)].fg, theme.component.input.cursor_bg);
+        assert_eq!(buf[(3, 0)].bg, theme.component.input.cursor_fg);
+        crate::style::strip_buffer_colors(&mut buf);
+        assert!(buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert!(buf[(3, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(4, 0)].modifier.contains(Modifier::REVERSED));
+    }
+}

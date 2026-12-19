@@ -8,12 +8,20 @@
 use peri_theme::theme::ThemeDefinition;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
 use ratatui_kit::crossterm::event::MouseEvent;
 
 use crate::button::{ButtonChrome, ButtonSpec, ButtonState, ButtonTone, button_visual};
+
+/// Shared emphasis for modal and inline titles, independent of alignment.
+#[must_use]
+pub(crate) fn title_style(theme: &ThemeDefinition) -> Style {
+    Style::new()
+        .fg(theme.component.popup.action_primary)
+        .add_modifier(Modifier::BOLD)
+}
 
 /// 上下边框占用的行数。
 pub const BORDER_ROWS: u16 = 2;
@@ -34,6 +42,7 @@ pub struct OverlayFrame<'a> {
     title: Line<'a>,
     border: Style,
     title_style: Style,
+    surface: Style,
 }
 
 impl<'a> OverlayFrame<'a> {
@@ -43,7 +52,27 @@ impl<'a> OverlayFrame<'a> {
             title: title.into(),
             border: Style::default(),
             title_style: Style::default(),
+            surface: Style::default(),
         }
+    }
+
+    /// Standard popup surface. Warning dialogs can override the title while
+    /// keeping the same background, borders, and hit geometry.
+    #[must_use]
+    pub fn themed(title: impl Into<Line<'a>>, theme: &ThemeDefinition) -> Self {
+        let popup = &theme.component.popup;
+        Self {
+            title: title.into(),
+            border: Style::new().fg(popup.border),
+            title_style: title_style(theme),
+            surface: Style::new().fg(theme.semantic.text.primary).bg(popup.bg),
+        }
+    }
+
+    /// Draw attention to a consequential action without changing the layout.
+    #[must_use]
+    pub fn warning(title: impl Into<Line<'a>>, theme: &ThemeDefinition) -> Self {
+        Self::themed(title, theme).title_style(title_style(theme).fg(theme.semantic.status.warning))
     }
 
     #[must_use]
@@ -73,6 +102,7 @@ impl<'a> OverlayFrame<'a> {
     #[must_use]
     pub fn widget(&self) -> Block<'a> {
         Block::default()
+            .style(self.surface)
             .borders(Borders::TOP | Borders::BOTTOM)
             .border_style(self.border)
             .title_top(self.title.clone().patch_style(self.title_style).centered())
