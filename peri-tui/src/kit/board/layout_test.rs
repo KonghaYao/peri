@@ -165,6 +165,7 @@ fn render_column_with(
             plan: plan,
             bottom_rows: 0u16,
             term_h: term_h,
+            grid: crate::kit::message_area::grid::GridSpec::grid_for(term_w),
         )),
         term_w,
         term_h,

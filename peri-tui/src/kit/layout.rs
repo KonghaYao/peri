@@ -177,6 +177,11 @@ pub struct SessionColumnProps {
     /// 一次终端尺寸会让无头渲染与真实终端各算一份，测试也无法确定性地覆盖
     /// 「底部变高 + 多行 composer」的组合。
     pub term_h: u16,
+    /// Transcript 水平网格（AppShell 按同一帧终端宽度计算）。
+    ///
+    /// [Why 作为 prop] 与 `term_h` 同理：组件内再读一次宿主终端宽度时，无 TTY
+    /// 的离屏/CI 进程会拿到 `(0, 0)`，网格带宽退化为 0，Board 与输入区随之消失。
+    pub grid: GridSpec,
 }
 
 /// 输入区高度预算：终端高度扣掉状态栏、transcript 下限与底部区域预算。
@@ -206,11 +211,10 @@ pub fn SessionColumn(
     let loading = acp.read().is_loading;
     let panel_open = active_panel.read().is_some();
 
-    // [Slice 3] Transcript 统一水平网格（§3.1）——按终端宽度计算 content 列宽
-    // （content = min(term_w - 6, 100)）与居中带；content 触顶后余量左右均分
-    // （grid.left_pad），替代旧的 width-4 内边距 hack。
-    let (term_w, _term_h) = hooks.use_terminal_size();
-    let grid = GridSpec::grid_for(term_w);
+    // [Slice 3] Transcript 统一水平网格（§3.1）——由 AppShell 按同帧终端宽度计算
+    // 后传入（content = min(term_w - 6, 100)，content 触顶后余量左右均分），
+    // 避免组件内再次查询宿主终端尺寸。
+    let grid = props.grid;
     // hook 占位——ratatui-kit 要求 hook 数量恒定不可增减
     let _last_width = hooks.use_state(|| 0u16);
 
