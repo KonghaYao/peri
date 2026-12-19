@@ -6,7 +6,6 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 use ratatui_kit::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -101,13 +100,7 @@ pub(crate) const VARIANTS: &[Variant] = &[
 ];
 
 fn frame_for(fixture: &OverlayFixture) -> OverlayFrame<'static> {
-    OverlayFrame::new(Line::from(fixture.title))
-        .border(Style::new().fg(super::theme().component.popup.border))
-        .title_style(
-            Style::new()
-                .fg(super::theme().component.panel.title)
-                .add_modifier(Modifier::BOLD),
-        )
+    OverlayFrame::themed(fixture.title, super::theme())
 }
 
 /// 弹窗矩形——绘制与命中共用一次计算。状态行保留在预览最后一行。

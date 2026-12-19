@@ -293,14 +293,10 @@ fn fields_bar(fields: &ScrollbarFields, area: Rect) -> VerticalBar {
     .expect("应有溢出")
 }
 
-/// Buffer 中实际涂成拖块的轨道行（thumb 样式 = 主题 dim 前景+背景）。
+/// 按滚动条主题色从实际 Buffer 提取拖块的轨道行。
 fn painted_thumb_rows(buf: &ratatui::buffer::Buffer, area: Rect) -> Vec<u16> {
-    let thumb = peri_theme::atoms::THEME_ATOM
-        .state()
-        .read()
-        .semantic
-        .text
-        .dim;
+    let theme = peri_theme::atoms::THEME_ATOM.state();
+    let thumb = theme.read().component.scrollbar.thumb;
     (area.y + 1..area.y + area.height - 1)
         .filter(|&row| buf[(area.x, row)].bg == thumb)
         .collect()

@@ -14,6 +14,8 @@ use super::download;
 use std::collections::HashMap;
 
 use fluent_bundle::FluentValue;
+use peri_tui_components::list::ListRowStyles;
+use peri_tui_components::tabs::TabStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -418,31 +420,24 @@ pub fn ThemePanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let header_style = Style::new().fg(semantic.text.primary).bold();
     let muted_style = Style::new().fg(semantic.text.muted).italic();
     let dim_style = Style::new().fg(semantic.text.dim);
-    let selected_style = Style::new().fg(guard.component.panel.title).bold();
+    let rows = ListRowStyles::panel(&guard);
     let separator_style = Style::new().fg(semantic.border.dim);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
 
     // ── Tab 切换栏 ──
-    let tab_reverse_fg = semantic.surface.default; // 反色前景 = 背景色
-    let tab_active_style = Style::new().fg(tab_reverse_fg).bg(semantic.accent);
-    let tab_inactive_style = Style::new().fg(semantic.text.muted);
-    let (dark_style, light_style) = if current_tab == 0 {
-        (tab_active_style, tab_inactive_style)
-    } else {
-        (tab_inactive_style, tab_active_style)
-    };
+    let tab_styles = TabStyles::panel(&guard);
     let dark_count = tabs.dark.len();
     let light_count = tabs.light.len();
     lines.push(Line::from(vec![
-        Span::styled(
+        tab_styles.span(
             format!(" {} ({}) ", i18n::tr("panel-theme-tab-dark"), dark_count),
-            dark_style,
+            current_tab == 0,
         ),
-        Span::styled("  ", Style::new()),
-        Span::styled(
+        Span::raw("  "),
+        tab_styles.span(
             format!(" {} ({}) ", i18n::tr("panel-theme-tab-light"), light_count),
-            light_style,
+            current_tab == 1,
         ),
     ]));
     lines.push(Line::from(vec![Span::styled(
@@ -495,23 +490,21 @@ pub fn ThemePanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             for (i, name) in iteration_items {
                 let is_persisted = *name == persisted_name;
                 let is_selected = i == sel;
-                let cursor = if is_selected { ">" } else { " " };
+                let row = rows.row(is_selected);
                 let active_mark = if is_persisted {
                     i18n::tr("panel-theme-active-mark")
                 } else {
                     String::new()
                 };
-                let display = format!(" {} {}{}", cursor, name, active_mark);
-
-                let style = if is_selected {
-                    selected_style
-                } else if is_persisted {
+                let style = if is_persisted && !is_selected {
                     Style::new().fg(semantic.status.success)
                 } else {
-                    Style::new().fg(semantic.text.primary)
+                    row.label
                 };
-
-                lines.push(Line::from(Span::styled(display, style)));
+                lines.push(Line::from(vec![
+                    row.prefix(),
+                    Span::styled(format!("{name}{active_mark}"), style),
+                ]));
             }
         }
     }

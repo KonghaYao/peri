@@ -25,6 +25,7 @@ use crate::kit::slash_projection::SlashCommandEntry;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::panel_mouse::AreaTracker;
+use peri_tui_components::tabs::TabStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -245,19 +246,10 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // ── tab bar ──
     {
-        let active_tab_style = Style::new()
-            .fg(theme_def.read().semantic.text.primary)
-            .bg(theme_def.read().semantic.surface.selection)
-            .bold();
-        let inactive_tab_style = Style::new().fg(theme_def.read().semantic.text.muted);
+        let styles = TabStyles::panel(&theme_def.read());
         let mut tab_spans = Vec::new();
         for (tab, label) in tabs::tab_labels() {
-            let style = if tab == current_tab {
-                active_tab_style
-            } else {
-                inactive_tab_style
-            };
-            tab_spans.push(Span::styled(format!("  {label}  "), style));
+            tab_spans.push(styles.span(format!("  {label}  "), tab == current_tab));
         }
         header.push(Line::from(tab_spans));
     }

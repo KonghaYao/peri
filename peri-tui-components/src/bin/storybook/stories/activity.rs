@@ -2,17 +2,18 @@
 
 use std::time::Instant;
 
+use peri_tui_components::activity::{
+    ActivityLevel, ActivityStatus, ActivitySummary, group_heading, process_body_color,
+};
 use peri_tui_components::button::{Button, ButtonChrome, ButtonState, ButtonTone};
-use peri_tui_components::shimmer::{ShimmerStyle, shimmer_spans};
 use peri_tui_components::spinner::Spinner;
 use peri_tui_components::text::truncate_to_width;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
-use unicode_width::UnicodeWidthStr;
 
 use super::spinner::{self, SpinnerCase, SpinnerState, TOOL_FRAMES};
 use super::{StoryState, Variant, rect_contains, theme};
@@ -100,70 +101,64 @@ fn heading(state: &ActivityState, width: usize) -> Line<'static> {
         Phase::Failed => " · 1 failed",
         _ => "",
     };
-    let title = truncate_to_width(
-        "Read · Edit · Shell",
-        width.saturating_sub(2 + failed.width()),
-    );
     let mut spans = vec![Span::styled(
         if state.expanded { "▾ " } else { "▸ " },
         Style::new().fg(sem.text.dim),
     )];
-    // 与消息区一致，扫光只改变字重，失败计数不参与动画。
-    let shimmer = ShimmerStyle {
-        base: sem.text.muted,
-        highlight: sem.text.muted,
-        truecolor: false,
-        animated: is_animating(state),
-    };
-    for mut span in shimmer_spans(&title, state.clock.frame.saturating_mul(100), shimmer) {
-        span.style = span.style.remove_modifier(Modifier::DIM);
-        spans.push(span);
-    }
-    spans.push(Span::styled(failed, Style::new().fg(sem.status.error)));
+    spans.extend(group_heading(
+        "Read · Edit · Shell",
+        failed,
+        width.saturating_sub(2),
+        is_animating(state).then(|| state.clock.frame.saturating_mul(100)),
+        &sem,
+    ));
     Line::from(spans)
 }
 
 fn tools(state: &ActivityState, width: usize) -> ([Line<'static>; 3], &'static str) {
     let sem = theme().semantic;
-    let muted = Style::new().fg(sem.text.muted);
-    let (icon, color, result) = match state.phase {
+    let (icon, status, result) = match state.phase {
         Phase::Running | Phase::Retrying => (
             Spinner::new(TOOL_FRAMES, state.clock.frame)
                 .glyph()
                 .unwrap_or('*'),
-            sem.status.running,
+            ActivityStatus::Running,
             if state.phase == Phase::Retrying {
                 "Retrying…"
             } else {
                 "Running tests…"
             },
         ),
-        Phase::Passed => ('✓', sem.status.success, "12 passed · 0 failed"),
+        Phase::Passed => ('✓', ActivityStatus::Success, "12 passed · 0 failed"),
         Phase::Failed => (
             '×',
-            sem.status.error,
+            ActivityStatus::Error,
             "Timed out waiting for the build lock",
         ),
     };
     let lines = [
-        ('✓', sem.status.success, "Read", "tests/wrap.rs"),
-        ('✓', sem.status.success, "Edit", "src/text.rs"),
-        (icon, color, "Shell", "cargo test"),
+        ('✓', ActivityStatus::Success, "Read", "tests/wrap.rs"),
+        ('✓', ActivityStatus::Success, "Edit", "src/text.rs"),
+        (icon, status, "Shell", "cargo test"),
     ]
-    .map(|(symbol, tone, name, summary)| {
-        let error = if symbol == '×' { " — Failed" } else { "" };
-        let budget = width.saturating_sub(3 + name.width() + error.width());
-        let detail = if budget == 0 {
-            String::new()
-        } else {
-            format!(" {}", truncate_to_width(summary, budget))
-        };
-        Line::from(vec![
-            Span::styled(format!("{symbol} "), Style::new().fg(tone)),
-            Span::styled(name, muted.add_modifier(Modifier::BOLD)),
-            Span::styled(detail, muted),
-            Span::styled(error, Style::new().fg(sem.status.error)),
-        ])
+    .map(|(symbol, status, label, summary)| {
+        let mut spans = vec![Span::styled(
+            format!("{symbol} "),
+            Style::new().fg(status.color(&sem)),
+        )];
+        ActivitySummary {
+            level: ActivityLevel::Primary,
+            label,
+            summary,
+            suffix: "",
+        }
+        .append_to(
+            &mut spans,
+            width.saturating_sub(2),
+            (status == ActivityStatus::Error).then_some("Failed"),
+            &sem,
+        );
+        Line::from(spans)
     });
     (lines, result)
 }
@@ -211,7 +206,7 @@ pub(super) fn render(state: &mut ActivityState, area: Rect, buf: &mut Buffer) {
         let available = rows.size_hint().0.saturating_sub(reserve);
         let details = [
             ("$ cargo test --test wrap", sem.syntax.command),
-            (result, sem.text.secondary),
+            (result, process_body_color(&sem.text)),
         ];
         for (text, tone) in details
             .into_iter()

@@ -20,13 +20,18 @@ pub struct TextArea {
 impl TextArea {
     #[must_use]
     pub fn new(cursor_style: Style, selection_style: Style) -> Self {
+        Self::with_styles(TextAreaStyles {
+            cursor: cursor_style,
+            selection: selection_style,
+            base: Style::new().bg(Color::Reset),
+            ..TextAreaStyles::default()
+        })
+    }
+
+    #[must_use]
+    pub fn with_styles(styles: TextAreaStyles) -> Self {
         Self {
-            styles: TextAreaStyles {
-                cursor: cursor_style,
-                selection: selection_style,
-                placeholder: Style::default(),
-                base: Style::default().bg(Color::Black),
-            },
+            styles,
             width_reserve: 2,
             show_cursor: true,
         }
@@ -43,7 +48,7 @@ impl TextArea {
     }
 
     /// Override the fallback style for cursor-line text and explicit row padding.
-    /// The default black background preserves the existing widget appearance.
+    /// The default follows the terminal background.
     pub fn base_style(mut self, style: Style) -> Self {
         self.styles.base = style;
         self

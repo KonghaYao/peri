@@ -41,18 +41,4 @@ pub(crate) use self::reasoning::render_running_reasoning_header;
 pub(crate) use self::semantic::{is_genui_line, semantic_line_text};
 pub(crate) use self::user::{parse_image_line, render_image_hover_line};
 
-/// Accent-free body color one step closer to normal text than process metadata.
-pub(super) fn process_body_color(
-    text: &peri_theme::semantic::TextTokens,
-) -> ratatui_kit::ratatui::style::Color {
-    use ratatui_kit::ratatui::style::Color;
-    let luma =
-        |r: u8, g: u8, b: u8| (u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19) / 256;
-    if let (Color::Rgb(mr, mg, mb), Color::Rgb(pr, pg, pb)) = (text.muted, text.primary) {
-        // Moving toward primary raises contrast on both dark and light backgrounds.
-        let gray = ((luma(mr, mg, mb) * 3 + luma(pr, pg, pb) + 2) / 4) as u8;
-        Color::Rgb(gray, gray, gray)
-    } else {
-        text.secondary
-    }
-}
+pub(super) use peri_tui_components::activity::process_body_color;

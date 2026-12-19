@@ -1,6 +1,7 @@
+use peri_theme::theme::ThemeDefinition;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Paragraph, Widget};
@@ -179,6 +180,28 @@ pub struct TextAreaStyles {
     pub placeholder: Style,
     /// Fallback style for cursor-line text and explicit row padding.
     pub base: Style,
+}
+
+impl TextAreaStyles {
+    /// Shared editor defaults. The terminal reverses the exchanged color pair
+    /// back to cursor_fg on cursor_bg. After NO_COLOR, reverse video still
+    /// marks the blank cell at end of line, distinct from an underlined range.
+    #[must_use]
+    pub fn from_theme(theme: &ThemeDefinition) -> Self {
+        let input = &theme.component.input;
+        Self {
+            cursor: Style::new()
+                .fg(input.cursor_bg)
+                .bg(input.cursor_fg)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            selection: Style::new()
+                .fg(theme.semantic.text.primary)
+                .bg(theme.semantic.surface.selection)
+                .add_modifier(Modifier::UNDERLINED),
+            placeholder: Style::new().fg(input.placeholder),
+            base: Style::new().bg(Color::Reset),
+        }
+    }
 }
 
 /// One render request. Width and height describe the text viewport in terminal cells.

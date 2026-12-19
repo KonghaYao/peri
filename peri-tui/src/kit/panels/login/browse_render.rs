@@ -12,35 +12,21 @@
 //!
 //! Edit/Auth 表单仍按行语义布局，不接入本模块。
 
-use ratatui_kit::ratatui::style::Color;
+use peri_tui_components::form::FormStyles;
 use ratatui_kit::ratatui::style::Modifier;
-use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
 
 use crate::i18n;
 
 use peri_tui_components::list::{ListMetrics, ListViewport};
+use peri_tui_components::text::truncate_to_width;
 
 /// Browse 列表内容的固定行度量：计数行 1 行、每项 4 行、提示行 1 行。
 pub(super) const BROWSE_METRICS: ListMetrics = ListMetrics::new(1, 4, 1);
 
-/// Base URL 的最大展示字符数；超出部分由列表宽度裁剪（不换行，保持固定行高）。
-const MAX_BASE_URL_CHARS: usize = 70;
-
-/// Browse 渲染配色（由调用方从当前主题派生；本模块不读全局状态）。
-#[derive(Debug, Clone, Copy)]
-pub(super) struct BrowseRenderColors {
-    /// 选中标记与选中行（面板标题色）
-    pub(super) marker: Color,
-    pub(super) text: Color,
-    pub(super) dim: Color,
-    pub(super) muted: Color,
-    pub(super) success: Color,
-    pub(super) error: Color,
-    /// 提示行按键强调色
-    pub(super) accent: Color,
-}
+/// Base URL 的最大展示列数；超出部分由列表宽度裁剪（不换行，保持固定行高）。
+const MAX_BASE_URL_WIDTH: usize = 70;
 
 /// 唯一视口推导入口：内容区行数 → 可见项数 / 滚动起点 / 绘制窗口 / 命中布局。
 pub(super) fn viewport(content_rows: u16, item_count: usize, selected: usize) -> ListViewport {
@@ -49,10 +35,10 @@ pub(super) fn viewport(content_rows: u16, item_count: usize, selected: usize) ->
 
 /// 计数行（内容区第 1 行）。
 #[must_use]
-pub(super) fn header_line(count: usize, colors: &BrowseRenderColors) -> Line<'static> {
+pub(super) fn header_line(count: usize, colors: &FormStyles) -> Line<'static> {
     Line::from(vec![Span::styled(
         format!("  {} providers configured", count),
-        Style::new().fg(colors.text).add_modifier(Modifier::BOLD),
+        colors.text.add_modifier(Modifier::BOLD),
     )])
 }
 
@@ -61,12 +47,12 @@ pub(super) fn body_lines(
     viewport: ListViewport,
     providers: &[ProviderSummary],
     selected: usize,
-    colors: &BrowseRenderColors,
+    colors: &FormStyles,
 ) -> Vec<Line<'static>> {
     if providers.is_empty() {
         return vec![Line::from(vec![Span::styled(
             format!("  {}", i18n::tr("login-empty-hint")),
-            Style::new().fg(colors.muted),
+            colors.muted,
         )])];
     }
 
@@ -81,14 +67,9 @@ pub(super) fn body_lines(
 fn item_lines(
     is_cursor: bool,
     provider: &ProviderSummary,
-    colors: &BrowseRenderColors,
+    colors: &FormStyles,
 ) -> [Line<'static>; 4] {
-    let cursor_mark = if is_cursor { ">" } else { " " };
-    let row_style = if is_cursor {
-        Style::new().fg(colors.marker).add_modifier(Modifier::BOLD)
-    } else {
-        Style::new().fg(colors.text)
-    };
+    let row = colors.rows.row(is_cursor);
 
     let (key_marker, key_color) = if provider.has_chatgpt_plan {
         (i18n::tr("login-browse-plan-unchecked"), colors.muted)
@@ -100,23 +81,20 @@ fn item_lines(
 
     [
         Line::from(vec![
-            Span::styled(format!(" {} ", cursor_mark), Style::new().fg(colors.marker)),
+            row.prefix(),
             Span::styled(
                 format!(
                     "{}  ({})",
                     provider.id,
                     super::render::provider_type_display(&provider.provider_type)
                 ),
-                row_style,
+                row.label,
             ),
         ]),
-        Line::from(vec![Span::styled(
-            format!("   {}", key_marker),
-            Style::new().fg(key_color),
-        )]),
+        Line::from(vec![Span::styled(format!("   {}", key_marker), key_color)]),
         Line::from(vec![Span::styled(
             format!("   base url: {}", base_url_display(provider)),
-            Style::new().fg(colors.dim),
+            colors.dim,
         )]),
         Line::from(""),
     ]
@@ -127,26 +105,19 @@ fn base_url_display(provider: &ProviderSummary) -> String {
     provider
         .base_url
         .as_deref()
-        .map(|url| url.chars().take(MAX_BASE_URL_CHARS).collect())
+        .map(|url| truncate_to_width(url, MAX_BASE_URL_WIDTH))
         .unwrap_or_else(|| "—".to_string())
 }
 
 /// 操作提示行（内容区最后一行）；文案与按键与既有 Browse 一致。
-pub(super) fn hint_line(colors: &BrowseRenderColors) -> Line<'static> {
-    super::render::make_hint_line_for_login(
-        vec![
-            (
-                "\u{2191}/\u{2193}".to_string(),
-                i18n::tr("hint-login-browse"),
-            ),
-            ("Enter".to_string(), i18n::tr("hint-login-edit")),
-            ("Ctrl+N".to_string(), i18n::tr("hint-login-new")),
-            ("Ctrl+D".to_string(), i18n::tr("hint-login-delete")),
-            ("Esc".to_string(), i18n::tr("hint-login-close")),
-        ],
-        colors.dim,
-        colors.accent,
-    )
+pub(super) fn hint_line(colors: &FormStyles) -> Line<'static> {
+    colors.hints([
+        ("\u{2191}/\u{2193}", i18n::tr("hint-login-browse")),
+        ("Enter", i18n::tr("hint-login-edit")),
+        ("Ctrl+N", i18n::tr("hint-login-new")),
+        ("Ctrl+D", i18n::tr("hint-login-delete")),
+        ("Esc", i18n::tr("hint-login-close")),
+    ])
 }
 
 use crate::kit::atoms::ProviderSummary;

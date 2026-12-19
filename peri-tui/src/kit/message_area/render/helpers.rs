@@ -1,8 +1,9 @@
 use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::{Breakpoint, GridSpec, TextLineSource};
 use crate::kit::terminal_caps::SymbolSet;
-use crate::kit::tui_render_unit::TuiDiffBlock;
+use crate::kit::tui_render_unit::{TuiDiffBlock, TuiToolCard};
 
+use peri_tui_components::activity::{ActivityLevel, ActivityStatus, ActivitySummary};
 use peri_tui_components::spinner::Spinner;
 use ratatui_kit::ratatui::style::{Color, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
@@ -86,10 +87,7 @@ pub(super) fn sym(env: &RenderEnv) -> SymbolSet {
 }
 
 /// Duration uses the same frame clock for full cards and compact child rows.
-pub(super) fn tool_duration(
-    card: &crate::kit::tui_render_unit::TuiToolCard,
-    env: &RenderEnv,
-) -> Option<String> {
+pub(super) fn tool_duration(card: &TuiToolCard, env: &RenderEnv) -> Option<String> {
     if card.is_running {
         env.running_tool_ms(card).map(format_running_duration)
     } else {
@@ -109,19 +107,19 @@ pub(crate) fn status_symbol_and_color(
     is_error: bool,
     is_background: bool,
 ) -> (String, Color) {
-    let sem = env.theme.semantic;
-    if is_error {
-        (sym(env).error.to_string(), sem.status.error)
+    let (symbol, status) = if is_error {
+        (sym(env).error.to_string(), ActivityStatus::Error)
     } else if is_running {
         let symbol = if is_background {
             sym(env).running.to_string()
         } else {
             running_symbol(env)
         };
-        (symbol, sem.status.running)
+        (symbol, ActivityStatus::Running)
     } else {
-        (sym(env).success.to_string(), sem.status.success)
-    }
+        (sym(env).success.to_string(), ActivityStatus::Success)
+    };
+    (symbol, status.color(&env.theme.semantic))
 }
 
 /// running 状态符号：unicode 终端用单字符宽的 braille 方块动画帧，
@@ -308,51 +306,35 @@ pub(super) fn place_meta(
     }
 }
 
-/// 用 `truncate_to_width` 截断超宽行内最后一个可变 span（summary），
-/// 保证正文（含前缀）宽度 ≤ 前缀宽 + 正文预算（避免 Paragraph 在视口宽度处
-/// 二次折行破坏 wrap_map）。
-///
-/// 只统计非空白 span 的真实内容宽度——Wide/Standard 断点的右对齐定位填充
-/// （`place_meta` 生成的前导空格）不是内容，不参与超宽判定。
-///
-/// [Why] 上限按行所属区域取：过程区行的前缀比文本区宽 `indent`（§3/§4）且
-/// 正文预算同步收窄为 `process_content_width()`（§8 右缘不动），故上限 =
-/// `process_prefix_width() + process_content_width()`；Compact/Narrow
-/// （`indent == 0`）前缀回退基准形态，保持改动前口径（§9）。
-///
-/// [Call order] 须在 `place_meta` 追加 gutter 元数据**之前**调用：否则右对齐的
-/// duration/计数会成为「最后一个非空白 span」被截成存根（`0.4s` → `0`）——
-/// gutter 在正文预算之外，不参与正文裁剪。裁剪后重算 `used` 再放置元数据，
-/// 右缘仍落在 `line_width()`。
-pub(super) fn fit_summary_to_content(spans: &mut Vec<Span<'static>>, grid: &GridSpec) {
-    let content = if grid.indent == 0 {
-        grid.content_width()
-    } else {
-        grid.process_prefix_width() + grid.process_content_width()
-    };
-    let content_total: usize = spans
-        .iter()
-        .filter(|s| !s.content.trim().is_empty())
-        .map(|s| s.content.width())
-        .sum();
-    if content_total <= content {
-        return;
+/// 主时间线和子活动行都先给可见时长及其间距留位，再裁剪正文。
+/// 嵌套行的符号还会占用过程区的正文列。
+pub(super) fn tool_header_line(
+    env: &RenderEnv,
+    grid: &GridSpec,
+    card: &TuiToolCard,
+    mut spans: Vec<Span<'static>>,
+    summary: ActivitySummary<'_>,
+) -> Line<'static> {
+    let sem = &env.theme.semantic;
+    let duration = tool_duration(card, env);
+    let prefix = spans.iter().map(Span::width).sum::<usize>();
+    let mut width = grid.process_content_width();
+    if summary.level == ActivityLevel::Nested {
+        width = width.saturating_sub(prefix.saturating_sub(grid.process_prefix_width()));
     }
-    let overflow = content_total - content;
+    if matches!(grid.bp, Breakpoint::Wide | Breakpoint::Standard)
+        && let Some(time) = &duration
     {
-        let iteration_items = spans.iter_mut().rev();
-        for span in iteration_items {
-            if span.content.trim().is_empty() {
-                continue;
-            }
-            let w = span.content.width();
-            if w > 0 {
-                let keep = w.saturating_sub(overflow);
-                if keep > 0 {
-                    span.content = crate::truncate::truncate_to_width(&span.content, keep).into();
-                }
-                return;
-            }
-        }
+        width = width.min(usize::from(grid.line_width()).saturating_sub(prefix + 2 + time.width()));
     }
+    let failure = card.is_error.then(|| crate::i18n::tr("msg-status-failed"));
+    summary.append_to(&mut spans, width, failure.as_deref(), sem);
+    let used = spans.iter().map(Span::width).sum();
+    if let Some(meta) = duration
+        .as_deref()
+        .and_then(|time| place_meta(grid, used, time, Style::new().fg(sem.text.muted)))
+    {
+        spans.extend(meta);
+    }
+    Line::from(spans)
 }

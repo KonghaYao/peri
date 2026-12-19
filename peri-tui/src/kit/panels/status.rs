@@ -8,6 +8,7 @@
 //! `return` 一律排在其后——某条分支少调一个 hook，框架就会按下标取到错位的 hook
 //! 而 panic（ratatui-kit `Hooks::use_hook`）。
 
+use peri_tui_components::tabs::TabStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -70,31 +71,10 @@ pub fn StatusPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let tab = *active_tab.read();
 
     // ── Tab bar ──────────────────────────────────────────────────────
-    // 激活 tab 是填充块：底色取 selection 表面（与消息区「当前项」同源）。
-    // `component.panel.title` 是前景 token，dark / dracula 下等于 `text.primary`，
-    // 用作底色会白底白字。
-    let active_tab_style = Style::new()
-        .fg(theme_def.read().semantic.text.primary)
-        .bg(theme_def.read().semantic.surface.selection)
-        .bold();
-    let inactive_tab_style = Style::new().fg(theme_def.read().semantic.text.muted);
+    let tabs = TabStyles::panel(&theme_def.read());
     let tab_bar = Paragraph::new(Line::from(vec![
-        Span::styled(
-            i18n::tr("status-tab-service"),
-            if tab == TAB_SERVICE {
-                active_tab_style
-            } else {
-                inactive_tab_style
-            },
-        ),
-        Span::styled(
-            i18n::tr("status-tab-context"),
-            if tab == TAB_CONTEXT {
-                active_tab_style
-            } else {
-                inactive_tab_style
-            },
-        ),
+        tabs.span(i18n::tr("status-tab-service"), tab == TAB_SERVICE),
+        tabs.span(i18n::tr("status-tab-context"), tab == TAB_CONTEXT),
     ]));
 
     // ── Content ──────────────────────────────────────────────────────

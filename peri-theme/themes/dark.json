@@ -99,15 +99,15 @@
   },
   "component": {
     "message": {
-      "user_bg": "#373737",
+      "user_bg": "$semantic.surface.user",
       "ai_prefix": "$semantic.text.primary",
-      "tool_indicator": "#4EBA65",
+      "tool_indicator": "$semantic.status.success",
       "reasoning": "$semantic.thinking"
     },
     "input": {
       "border": "$semantic.text.muted",
       "border_loading": "$semantic.text.muted",
-      "cursor_fg": "#000000",
+      "cursor_fg": "$palette.base.bg",
       "cursor_bg": "$semantic.text.primary",
       "prompt": "$semantic.text.muted",
       "prompt_loading": "$semantic.text.muted",
@@ -123,7 +123,7 @@
       "max_height": "28"
     },
     "popup": {
-      "bg": "#000000",
+      "bg": "$semantic.surface.popup",
       "border": "$semantic.thinking",
       "action_primary": "$semantic.accent",
       "selected_fg": "$semantic.selected_fg",
@@ -136,11 +136,11 @@
       "muted": "$semantic.text.muted",
       "dim": "$semantic.text.dim",
       "mode_accept_edit": "$semantic.thinking",
-      "mode_auto": "#FFC107",
-      "mode_bypass": "#FF6B80",
-      "resource_good": "#4EBA65",
-      "resource_warn": "#FFC107",
-      "resource_bad": "#FF6B80"
+      "mode_auto": "$semantic.status.warning",
+      "mode_bypass": "$semantic.status.error",
+      "resource_good": "$semantic.status.success",
+      "resource_warn": "$semantic.status.warning",
+      "resource_bad": "$semantic.status.error"
     },
     "markdown": {
       "text": "$semantic.text.primary",

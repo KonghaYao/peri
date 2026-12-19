@@ -13,6 +13,8 @@ use crate::kit::focus_router::popup_owns_foreground;
 use crate::kit::workflow_snapshot::TuiRunProgress;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
+use peri_tui_components::list::ListRowStyles;
+use peri_tui_components::tabs::TabStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -215,6 +217,8 @@ pub fn WorkflowPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // ── Tab bar ──────────────────────────────────────────────────────────
     let theme = theme_def.read();
+    let tabs = TabStyles::panel(&theme);
+    let rows = ListRowStyles::panel(&theme);
     let tab_bar_spans: Vec<Span<'_>> = runs
         .iter()
         .enumerate()
@@ -228,17 +232,7 @@ pub fn WorkflowPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             let name = &run.workflow_name;
             let warning = if run.unknown_side_effects { " ⚠" } else { "" };
             let text = format!(" {emoji} {name}{warning} ");
-            if is_selected {
-                Span::styled(
-                    text,
-                    Style::new()
-                        .fg(theme.component.panel.title)
-                        .bg(theme.semantic.status.running)
-                        .bold(),
-                )
-            } else {
-                Span::styled(text, Style::new().fg(theme.semantic.text.muted))
-            }
+            tabs.span(text, is_selected)
         })
         .collect();
     let tab_bar = Paragraph::new(Line::from(tab_bar_spans));
@@ -248,20 +242,13 @@ pub fn WorkflowPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     {
         let iteration_items = current_run.phases.iter().enumerate();
         for (pi, phase) in iteration_items {
-            let is_sel = focus && pi == sel_phase;
-            let arrow = if is_sel { ">" } else { " " };
-            let arrow_style = Style::new().fg(theme.component.panel.title).bold();
+            let row = rows.row(focus && pi == sel_phase);
             let emoji: String = if phase.status == "active" {
                 super::table_layout::running_indicator()
             } else {
                 super::table_layout::status_emoji_for_phase(&phase.status).to_string()
             };
             let emoji_color = super::table_layout::phase_status_color(&phase.status, &theme);
-            let name_style = if is_sel {
-                Style::new().fg(theme.component.panel.title).bold()
-            } else {
-                Style::new().fg(theme.semantic.text.primary)
-            };
             let agent_count = current_run
                 .agents
                 .iter()
@@ -280,9 +267,9 @@ pub fn WorkflowPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             let name = super::table_layout::truncate_to_width(&phase.title, name_width);
 
             phase_lines.push(Line::from(vec![
-                Span::styled(arrow, arrow_style),
+                Span::styled(row.marker(), row.label),
                 Span::styled(format!(" {emoji} "), emoji_color),
-                Span::styled(name, name_style),
+                Span::styled(name, row.label),
                 Span::styled(agent_tag, tag_style),
             ]));
         }
@@ -311,9 +298,7 @@ pub fn WorkflowPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     {
         let iteration_items = filtered_agents.iter().enumerate();
         for (ai, agent) in iteration_items {
-            let is_sel = !focus && ai == sel_agent;
-            let arrow = if is_sel { ">" } else { " " };
-            let arrow_style = Style::new().fg(theme.component.panel.title).bold();
+            let row = rows.row(!focus && ai == sel_agent);
             let emoji: String = if agent.status == "running" {
                 super::table_layout::running_indicator()
             } else {
@@ -328,17 +313,12 @@ pub fn WorkflowPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             );
             let name_display_width = UnicodeWidthStr::width(name.as_str());
             let name_pad = " ".repeat(table_columns.name.saturating_sub(name_display_width));
-            let name_style = if is_sel {
-                Style::new().fg(theme.component.panel.title).bold()
-            } else {
-                Style::new().fg(theme.semantic.text.primary)
-            };
             let dim_style = Style::new().fg(theme.semantic.text.dim);
 
             let mut spans: Vec<Span<'_>> = vec![
-                Span::styled(arrow, arrow_style),
+                Span::styled(row.marker(), row.label),
                 Span::styled(format!(" {emoji} "), emoji_color),
-                Span::styled(format!("{name}{name_pad}"), name_style),
+                Span::styled(format!("{name}{name_pad}"), row.label),
             ];
             if let Some(model_width) = table_columns.model {
                 spans.push(Span::styled(

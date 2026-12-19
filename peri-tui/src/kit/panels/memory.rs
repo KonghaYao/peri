@@ -12,6 +12,7 @@ use crate::i18n;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::list::ListMetrics;
+use peri_tui_components::list::ListRowStyles;
 use peri_tui_components::list::ListViewport;
 use peri_tui_components::panel_mouse::AreaTracker;
 use ratatui_kit::crossterm::event::Event;
@@ -114,16 +115,9 @@ pub fn MemoryPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             Style::new().fg(theme_def.read().semantic.text.muted),
         )]));
     } else {
+        let rows = ListRowStyles::panel(&theme_def.read());
         for (i, entry) in viewport.window(&entries) {
-            let is_selected = i == sel;
-            let cursor = if is_selected { ">" } else { " " };
-            let name_style = if is_selected {
-                Style::new()
-                    .fg(theme_def.read().component.panel.title)
-                    .bold()
-            } else {
-                Style::new().fg(theme_def.read().semantic.text.primary)
-            };
+            let row = rows.row(i == sel);
 
             // size 人类可读
             let size_str = format_size(entry.size_bytes);
@@ -134,11 +128,8 @@ pub fn MemoryPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 .unwrap_or_else(|| i18n::tr("common-na"));
 
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} ", cursor),
-                    Style::new().fg(theme_def.read().component.panel.title),
-                ),
-                Span::styled(entry.path.clone(), name_style),
+                row.prefix(),
+                Span::styled(entry.path.clone(), row.label),
                 Span::styled(
                     format!("   {}  {}", size_str, time_str),
                     Style::new().fg(theme_def.read().semantic.text.dim),

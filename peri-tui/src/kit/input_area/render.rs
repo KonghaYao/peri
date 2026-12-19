@@ -221,14 +221,13 @@ pub(super) fn prompt_and_border_width(grid: GridSpec) -> u16 {
 /// 同一标题经确定性 hash 后始终命中同一底色，不同标题大概率不同色；
 /// 底色来自主题 `input.session_title_palette`，遵循"主题不硬编码颜色"约束。
 pub(super) fn build_session_title_line(title: &str) -> Line<'static> {
-    let palette = input_tokens().session_title_palette;
+    let theme = THEME_ATOM.state();
+    let guard = theme.read();
+    let palette = guard.component.input.session_title_palette;
     let bg = palette[stable_hash(title) as usize % palette.len()];
     Line::from(Span::styled(
         format!(" {} ", truncate_title_to_width(title, 32)),
-        Style::default()
-            .bg(bg)
-            .fg(readable_fg(bg))
-            .add_modifier(Modifier::BOLD),
+        peri_tui_components::style::badge_style(bg, &guard),
     ))
 }
 
@@ -249,22 +248,6 @@ pub(super) fn stable_hash(s: &str) -> u64 {
 /// 计算，标题实际列宽不能多出 1 列。
 pub(super) fn truncate_title_to_width(s: &str, max_width: usize) -> String {
     crate::truncate::truncate_to_width(s, max_width)
-}
-
-/// 根据底色亮度选择黑白对比前景（保证可读性的"反色"效果）。
-#[must_use]
-pub(super) fn readable_fg(bg: Color) -> Color {
-    match bg {
-        Color::Rgb(r, g, b) => {
-            let luminance = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
-            if luminance > 140.0 {
-                Color::Black
-            } else {
-                Color::White
-            }
-        }
-        _ => Color::White,
-    }
 }
 
 /// §10/§3.1 对齐：prompt 前缀宽度 = outer(1) + accent(1) + gap ——与 transcript
@@ -330,28 +313,14 @@ pub(super) fn render_multiline_with_cursor_for_themed(
     viewport_height: usize,
     show_cursor: bool,
 ) -> Vec<ratatui::text::Line<'static>> {
-    let tokens = input_tokens();
-    let cursor_style = Style::default()
-        .fg(tokens.cursor_fg)
-        .bg(tokens.cursor_bg)
-        .add_modifier(Modifier::BOLD);
-    let selection_style = Style::default()
-        .fg(tokens.cursor_fg)
-        .bg(tokens.cursor_bg)
-        .add_modifier(Modifier::DIM);
-    let placeholder_style = Style::default().fg(tokens.placeholder);
-    let default_style = Style::default().bg(Color::Reset);
+    let theme = THEME_ATOM.state();
+    let styles = TextAreaStyles::from_theme(&theme.read());
     peri_tui_components::textarea::render_multiline_with_cursor(TextAreaRenderOptions {
         text,
         cursor,
         selection_range,
         placeholder,
-        styles: TextAreaStyles {
-            cursor: cursor_style,
-            selection: selection_style,
-            placeholder: placeholder_style,
-            base: default_style,
-        },
+        styles,
         max_width,
         viewport_height,
         show_cursor,

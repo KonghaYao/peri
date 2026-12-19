@@ -9,7 +9,105 @@
 //! 渲染用 `window()` 取行，事件用 `hit_layout()` 命中，二者来自同一
 //! `ListViewport`，不再可能出现绘制与命中不一致。
 
+use peri_theme::theme::ThemeDefinition;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
+
 use crate::panel_mouse::ListLayout;
+
+/// 一帧内共享的列表样式。只保存样式值，表格的行渲染闭包无需持有主题读锁。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListRowStyles {
+    primary: Style,
+    muted: Style,
+    selected: Style,
+}
+
+impl ListRowStyles {
+    /// 普通列表只强调光标和标签，状态图标等业务文本保留各自的样式。
+    #[must_use]
+    pub fn panel(theme: &ThemeDefinition) -> Self {
+        Self {
+            primary: Style::new().fg(theme.semantic.text.primary),
+            muted: Style::new().fg(theme.semantic.text.muted),
+            selected: Style::new()
+                .fg(theme.component.panel.row_selected)
+                .add_modifier(Modifier::BOLD),
+        }
+    }
+
+    /// 整行填充的列表。标签和元信息共用底色，包括它们之间的补白。
+    #[must_use]
+    pub fn filled(theme: &ThemeDefinition) -> Self {
+        Self {
+            selected: selection_fill(theme),
+            ..Self::panel(theme)
+        }
+    }
+
+    /// A checked option stays emphasized while keyboard focus moves.
+    /// Underlining keeps the focus distinct even between two checked options
+    /// after colors are stripped, without changing label wrapping or hit rows.
+    #[must_use]
+    pub fn choice(self, checked: bool, focused: bool) -> Style {
+        let label = self.row(checked || focused).label;
+        if focused {
+            label.add_modifier(Modifier::UNDERLINED)
+        } else {
+            label
+        }
+    }
+
+    #[must_use]
+    pub fn row(self, selected: bool) -> ListRow {
+        ListRow {
+            selected,
+            label: if selected {
+                self.selected
+            } else {
+                self.primary
+            },
+            detail: if selected { self.selected } else { self.muted },
+        }
+    }
+}
+
+/// 填充块的底色必须取表面令牌。部分主题的面板标题色与正文色相同。
+pub(crate) fn selection_fill(theme: &ThemeDefinition) -> Style {
+    Style::new()
+        .fg(theme.semantic.text.primary)
+        .bg(theme.semantic.surface.selection)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// 选中状态指键盘光标，区别于「已启用」等业务状态。前缀保留等宽空位，
+/// 即使宿主剥离颜色也能识别选中行。
+#[derive(Debug, Clone, Copy)]
+pub struct ListRow {
+    selected: bool,
+    pub label: Style,
+    pub detail: Style,
+}
+
+impl ListRow {
+    /// 表格、树等自行测量列宽时使用的单列光标。
+    #[must_use]
+    pub fn marker(self) -> &'static str {
+        if self.selected { ">" } else { " " }
+    }
+
+    /// 标准列表的三列前缀。
+    #[must_use]
+    pub fn prefix(self) -> Span<'static> {
+        Span::styled(if self.selected { " > " } else { "   " }, self.label)
+    }
+
+    /// 靠左对齐的两列前缀。
+    #[must_use]
+    pub fn compact_prefix(self) -> Span<'static> {
+        Span::styled(if self.selected { "> " } else { "  " }, self.label)
+    }
+}
 
 /// 列表内容的固定行度量。
 ///

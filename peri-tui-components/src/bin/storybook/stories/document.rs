@@ -5,7 +5,9 @@ use peri_tui_components::button::hit_test;
 use peri_tui_components::genui;
 use peri_tui_components::h_viewport::HorizontalViewport;
 use peri_tui_components::markdown::{MarkdownSegment, parse_markdown, table_data_to_lines};
-use peri_tui_components::scrollbar::{HorizontalBar, horizontal_scrollbar, vertical_scrollbar};
+use peri_tui_components::scrollbar::{
+    HorizontalBar, ScrollbarStyles, horizontal_scrollbar, vertical_scrollbar,
+};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -14,7 +16,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, ScrollbarState, StatefulWidget, Widget};
 use ratatui_kit::{ComponentTheme, components::TableTheme};
 
-use super::{WHEEL_COLS, WHEEL_ROWS, mermaid_matrix, muted_style, rect_contains};
+use super::{WHEEL_COLS, WHEEL_ROWS, mermaid_matrix, rect_contains};
 
 #[derive(Clone, Copy)]
 pub(crate) enum DocumentContent<'a> {
@@ -328,28 +330,20 @@ impl DocumentView<'_> {
         Paragraph::new(lines)
             .scroll((0, h_offset))
             .render(content_area, buf);
+        let ScrollbarStyles { thumb, arrow } = ScrollbarStyles::from_theme(super::theme());
         if cached.max_scroll > 0 {
             let mut state = ScrollbarState::new(cached.lines.len())
                 .position(*scroll)
                 .viewport_content_length(cached.content_height);
             StatefulWidget::render(
-                vertical_scrollbar(
-                    super::thumb_style(super::theme().component.scrollbar.thumb),
-                    muted_style().add_modifier(Modifier::BOLD),
-                ),
+                vertical_scrollbar(thumb, arrow),
                 cached.vertical_bar_area(area),
                 buf,
                 &mut state,
             );
         }
         if let Some((rect, bar)) = cached.horizontal_bar(area, *h_scroll) {
-            horizontal_scrollbar(
-                rect,
-                buf,
-                super::thumb_style(super::theme().component.scrollbar.thumb),
-                muted_style().add_modifier(Modifier::BOLD),
-                &bar,
-            );
+            horizontal_scrollbar(rect, buf, thumb, arrow, &bar);
         }
     }
 

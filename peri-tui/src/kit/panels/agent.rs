@@ -19,6 +19,7 @@ use crate::i18n;
 use crate::kit::tui_render_unit::{TuiSubAgentGroup, visit_subagents};
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
+use peri_tui_components::list::ListRowStyles;
 use peri_tui_components::panel_mouse::AreaTracker;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
@@ -182,35 +183,20 @@ pub fn AgentPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         ),
     ];
 
+    let rows = ListRowStyles::panel(&theme_def.read());
     {
         let iteration_items = meta_rows.iter().enumerate();
         for (i, (label, value)) in iteration_items {
-            let is_selected = i == sel;
-            let cursor_mark = if is_selected { ">" } else { " " };
-            let label_style = if is_selected {
-                Style::new()
-                    .fg(theme_def.read().component.panel.title)
-                    .bold()
-            } else {
-                Style::new().fg(theme_def.read().semantic.text.muted)
-            };
-            let value_style = if is_selected {
-                Style::new()
-                    .fg(theme_def.read().semantic.text.primary)
-                    .bold()
-            } else {
-                Style::new().fg(theme_def.read().semantic.text.primary)
-            };
-
+            let row = rows.row(i == sel);
             body.push_item(
                 i,
                 Line::from(vec![
+                    row.prefix(),
+                    Span::styled(format!("{:<18}", format!("{}:", label)), row.detail),
                     Span::styled(
-                        format!(" {} ", cursor_mark),
-                        Style::new().fg(theme_def.read().component.panel.title),
+                        peri_tui_components::text::truncate_to_width(value, 60),
+                        row.label,
                     ),
-                    Span::styled(format!("{:<18}", format!("{}:", label)), label_style),
-                    Span::styled(value.chars().take(60).collect::<String>(), value_style),
                 ]),
             );
         }
@@ -242,15 +228,7 @@ pub fn AgentPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         {
             let iteration_items = subagents.iter().enumerate();
             for (i, sa) in iteration_items {
-                let is_selected = META_ROWS + i == sel;
-                let cursor_mark = if is_selected { ">" } else { " " };
-                let name_style = if is_selected {
-                    Style::new()
-                        .fg(theme_def.read().component.panel.title)
-                        .bold()
-                } else {
-                    Style::new().fg(theme_def.read().semantic.text.primary)
-                };
+                let row = rows.row(META_ROWS + i == sel);
                 let status_marker = if sa.collapsed {
                     Span::styled(
                         i18n::tr("agent-collapsed"),
@@ -265,11 +243,8 @@ pub fn AgentPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 body.push_item(
                     META_ROWS + i,
                     Line::from(vec![
-                        Span::styled(
-                            format!(" {} ", cursor_mark),
-                            Style::new().fg(theme_def.read().component.panel.title),
-                        ),
-                        Span::styled(sa.agent_name.clone(), name_style),
+                        row.prefix(),
+                        Span::styled(sa.agent_name.clone(), row.label),
                         Span::styled(
                             format!("  [{}]", sa.agent_id),
                             Style::new().fg(theme_def.read().semantic.text.dim),

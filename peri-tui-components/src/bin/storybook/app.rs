@@ -4,7 +4,7 @@ use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 
 use peri_tui_components::button::{Button, ButtonChrome, ButtonState, ButtonTone};
-use peri_tui_components::scrollbar::VerticalBar;
+use peri_tui_components::scrollbar::{ScrollbarStyles, VerticalBar};
 use peri_tui_components::text::truncate_to_width;
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -23,8 +23,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use crate::stories::{
-    ACCENT, STORIES, StoryState, handle_story_mouse, muted_style, normal_style, render_story,
-    theme, thumb_style,
+    STORIES, StoryState, handle_story_mouse, muted_style, normal_style, render_story, theme,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -230,7 +229,7 @@ fn draw_header(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     toggle.render(buf, rect, theme());
 }
 
-/// Stories 面板的虚拟行布局：story 行 → 空行 → `Variants` 标题 → variant 行。
+/// Stories 面板的虚拟行布局：story 行 → `Variants` 标题 → variant 行。
 struct NavLayout {
     story_count: usize,
     variant_title: usize,
@@ -240,8 +239,8 @@ struct NavLayout {
 
 fn nav_layout(app: &App) -> NavLayout {
     let story_count = STORIES.len();
-    let variant_title = story_count + 1;
-    let variant_first = story_count + 2;
+    let variant_title = story_count;
+    let variant_first = variant_title + 1;
     NavLayout {
         story_count,
         variant_title,
@@ -321,11 +320,17 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
 
     if first <= nav.variant_title && nav.variant_title < last {
         let y = inner.y + (nav.variant_title - first) as u16;
-        Line::from(Span::styled(
-            " Variants",
-            normal_style().add_modifier(Modifier::BOLD),
-        ))
-        .render(Rect::new(inner.x, y, content_width, 1), buf);
+        // 变体在窄屏上可能将当前 story 滚出视口，标题保留来源。
+        let width = usize::from(content_width);
+        let title = if app.story < first {
+            let count = format!(" · {}", app.current().variants.len());
+            let budget = width.saturating_sub(1 + count.width());
+            format!(" {}{count}", truncate_to_width(app.current().title, budget))
+        } else {
+            truncate_to_width(" Variants", width)
+        };
+        let heading = Span::styled(title, normal_style().add_modifier(Modifier::BOLD));
+        Line::from(heading).render(Rect::new(inner.x, y, content_width, 1), buf);
     }
 
     let variant_start = first.max(nav.variant_first);
@@ -353,30 +358,24 @@ fn draw_stories(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
 
     if let Some(bar) = scrollbar {
         let bar_area = Rect::new(inner.right() - 1, inner.y, 1, inner.height);
-        bar.paint(bar_area, buf, thumb_style(ACCENT), muted_style());
+        let styles = ScrollbarStyles::from_theme(theme());
+        bar.paint(bar_area, buf, styles.thumb, styles.arrow);
     }
 }
 
 fn nav_row(buf: &mut Buffer, row: Rect, selected: bool, label: &str, count: &str) {
-    let sem = theme().semantic;
-    let style = if selected {
-        let style = normal_style()
-            .bg(sem.surface.raised)
-            .add_modifier(Modifier::BOLD);
-        buf.set_style(row, style);
-        style
-    } else {
-        Style::new().fg(sem.text.secondary)
-    };
+    let entry = peri_tui_components::list::ListRowStyles::filled(theme()).row(selected);
+    if selected {
+        buf.set_style(row, entry.label);
+    }
     let width = usize::from(row.width).saturating_sub(3 + count.width());
     let label = truncate_to_width(label, width);
     let gap = width.saturating_sub(label.width());
-    let marker = if selected { " ▸ " } else { "   " };
     Line::from(vec![
-        Span::styled(marker, Style::new().fg(sem.accent)),
-        Span::styled(label, style),
+        entry.prefix(),
+        Span::styled(label, entry.label),
         Span::raw(" ".repeat(gap)),
-        Span::styled(count, muted_style()),
+        Span::styled(count, entry.detail),
     ])
     .render(row, buf);
 }

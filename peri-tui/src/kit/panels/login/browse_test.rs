@@ -21,8 +21,6 @@ use super::Rect;
 use super::TEST_AREA;
 use super::serial;
 
-use ratatui_kit::ratatui::style::Color;
-
 /// 删除确认门绑定确认时的身份：确认期间列表刷新（每 tick 重派生）不改变待删目标。
 ///
 /// 旧实现只存下标，`delete_provider(*cursor.read())` 会在刷新后删到另一个 provider。
@@ -290,16 +288,8 @@ fn provider_with_url(id: &str, url: &str) -> ProviderSummary {
 }
 
 #[must_use]
-fn browse_colors() -> browse_render::BrowseRenderColors {
-    browse_render::BrowseRenderColors {
-        marker: Color::Reset,
-        text: Color::Reset,
-        dim: Color::Reset,
-        muted: Color::Reset,
-        success: Color::Reset,
-        error: Color::Reset,
-        accent: Color::Reset,
-    }
+fn browse_colors() -> peri_tui_components::form::FormStyles {
+    peri_tui_components::form::FormStyles::reset()
 }
 
 fn line_text(line: &ratatui_kit::ratatui::text::Line<'_>) -> String {

@@ -1,5 +1,6 @@
 //! 主题来源与继承装配；继承使用主题名，根加载保留路径兼容性。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -8,6 +9,28 @@ use super::decode;
 use super::resolve;
 use super::resolve::MAX_DEPTH;
 use crate::theme::ThemeDefinition;
+
+#[derive(Default)]
+struct ThemeLeaves {
+    values: HashMap<String, String>,
+    // Only untouched built-in aliases carry a fallback. User-defined edges
+    // must still participate in normal cycle detection, even across files.
+    builtin_aliases: HashMap<String, String>,
+}
+
+impl ThemeLeaves {
+    fn decode(mut self) -> Result<ThemeDefinition, ThemeLoadError> {
+        // A child may reference a formerly literal built-in color in reverse,
+        // e.g. primary -> base.fg, where base.fg now follows primary. Keep the
+        // original color only on that loop. All other links stay live.
+        // Decide against one snapshot. A chain can include several built-in
+        // aliases, and resolving one must not change the others' eligibility.
+        self.builtin_aliases
+            .retain(|alias, _| resolve::reference_returns_to(&self.values, alias));
+        self.values.extend(self.builtin_aliases);
+        decode::decode_flat(self.values)
+    }
+}
 
 pub(super) struct ThemeSources {
     user_dir: Option<PathBuf>,
@@ -23,14 +46,14 @@ impl ThemeSources {
     }
 
     pub(super) fn load(&self, name: &str) -> Result<ThemeDefinition, ThemeLoadError> {
-        decode::decode_flat(self.load_flat(name, &mut Vec::new())?)
+        self.load_flat(name, &mut Vec::new())?.decode()
     }
 
     fn load_flat(
         &self,
         name: &str,
         active: &mut Vec<String>,
-    ) -> Result<HashMap<String, String>, ThemeLoadError> {
+    ) -> Result<ThemeLeaves, ThemeLoadError> {
         if active.iter().any(|parent| parent == name) || active.len() > MAX_DEPTH {
             return Err(ThemeLoadError::CircularRef(format!(
                 "theme inheritance: {} → {name}",
@@ -41,21 +64,32 @@ impl ThemeSources {
         active.push(name.to_string());
         let result = self.merge_document(&json, active);
         active.pop();
-        result
+        let mut leaves = result?;
+        if matches!(json, Cow::Borrowed(_)) {
+            for (key, value) in &leaves.values {
+                if let Some(target) = value.strip_prefix('$')
+                    && let Some(color) = leaves.values.get(target)
+                    && color.starts_with('#')
+                {
+                    leaves.builtin_aliases.insert(key.clone(), color.clone());
+                }
+            }
+        }
+        Ok(leaves)
     }
 
     fn merge_document(
         &self,
         json: &str,
         active: &mut Vec<String>,
-    ) -> Result<HashMap<String, String>, ThemeLoadError> {
+    ) -> Result<ThemeLeaves, ThemeLoadError> {
         let raw: serde_json::Value = serde_json::from_str(json)
             .map_err(|error| ThemeLoadError::ParseError(error.to_string()))?;
         let object = raw
             .as_object()
             .ok_or_else(|| ThemeLoadError::ParseError("theme must be a JSON object".to_string()))?;
         let mut merged = match object.get("extends") {
-            None => HashMap::new(),
+            None => ThemeLeaves::default(),
             Some(serde_json::Value::String(parent)) => {
                 validate_name(parent)?;
                 self.load_flat(parent, active)?
@@ -73,21 +107,25 @@ impl ThemeSources {
         child
             .entry("name".to_string())
             .or_insert_with(|| "unnamed".to_string());
-        merged.extend(child);
+        merged
+            .builtin_aliases
+            .retain(|key, _| !child.contains_key(key));
+        merged.values.extend(child);
         Ok(merged)
     }
 
-    fn read(&self, name: &str) -> Result<String, ThemeLoadError> {
+    fn read(&self, name: &str) -> Result<Cow<'static, str>, ThemeLoadError> {
         if let Some(directory) = &self.user_dir {
             let path = directory.join(format!("{name}.json"));
             if path.exists() {
                 return std::fs::read_to_string(path)
+                    .map(Cow::Owned)
                     .map_err(|error| ThemeLoadError::ParseError(error.to_string()));
             }
         }
         match name {
-            "peri-dark" | "dark" => Ok(include_str!("../../themes/dark.json").to_string()),
-            "peri-light" | "light" => Ok(include_str!("../../themes/light.json").to_string()),
+            "peri-dark" | "dark" => Ok(Cow::Borrowed(include_str!("../../themes/dark.json"))),
+            "peri-light" | "light" => Ok(Cow::Borrowed(include_str!("../../themes/light.json"))),
             _ => Err(ThemeLoadError::ThemeNotFound(name.to_string())),
         }
     }
@@ -116,7 +154,7 @@ impl ThemeSources {
 
     #[cfg(test)]
     pub(super) fn parse_document(&self, json: &str) -> Result<ThemeDefinition, ThemeLoadError> {
-        decode::decode_flat(self.merge_document(json, &mut Vec::new())?)
+        self.merge_document(json, &mut Vec::new())?.decode()
     }
 }
 

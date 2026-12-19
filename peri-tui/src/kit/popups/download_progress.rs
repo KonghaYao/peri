@@ -12,7 +12,6 @@ use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
-use ratatui_kit::ratatui::widgets::Paragraph;
 
 use crate::i18n;
 
@@ -65,7 +64,6 @@ pub fn DownloadProgressPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
     let error_style = Style::new().fg(guard.semantic.status.error);
     let active_style = Style::new().fg(guard.semantic.accent);
     let dim_style = Style::new().fg(guard.semantic.text.dim);
-    drop(guard);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
 
@@ -144,25 +142,8 @@ pub fn DownloadProgressPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
         )]));
     }
 
-    let content = Paragraph::new(ratatui::text::Text::from(lines));
-
-    // 弹窗外壳：上下边框 + 标题（与确认弹窗共用 OverlayFrame）
-    let popup_border_fg = theme_def.read().component.popup.border;
-    let popup_title_fg = theme_def.read().component.popup.action_primary;
-    let frame = OverlayFrame::new(Line::from(title_text))
-        .border(Style::new().fg(popup_border_fg))
-        .title_style(Style::new().fg(popup_title_fg));
-    let text_render = content.block(frame.widget());
-
-    element!(
-        View(
-            flex_direction: ratatui_kit::ratatui::layout::Direction::Vertical,
-            width: ratatui_kit::ratatui::layout::Constraint::Fill(1),
-            height: ratatui_kit::ratatui::layout::Constraint::Fill(1),
-        ) {
-            Text(text: text_render)
-        }
-    )
+    let frame = OverlayFrame::themed(title_text, &guard);
+    super::popup_text_shell(frame, lines)
 }
 
 use crate::kit::atoms::DOWNLOAD_PROGRESS;

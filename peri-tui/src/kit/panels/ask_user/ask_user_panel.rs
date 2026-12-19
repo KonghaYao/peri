@@ -19,9 +19,7 @@ use ratatui_kit::crossterm::event::MouseButton;
 use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
-use ratatui_kit::ratatui::style::Color;
 use ratatui_kit::ratatui::style::Modifier;
-use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
 
@@ -288,8 +286,8 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // ── 渲染 ────────────────────────────────────────────────────────────────
     let form_read = form.read();
-    let popup_tokens = &theme_def.read().component.popup;
     let guard = theme_def.read();
+    let popup_tokens = &guard.component.popup;
     let semantic = &guard.semantic;
     let mut lines: Vec<Line<'_>> = Vec::new();
 
@@ -360,8 +358,9 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
             }
 
-            // Tab 行：反色高亮当前 tab（accent 底色 + surface 字色），禁用 [ ]
+            // 与其他面板共用选中底色，已回答标记仍由表单提供。
             lines.push(Line::from(""));
+            let tabs = peri_tui_components::tabs::TabStyles::panel(&guard);
             let tab_spans: Vec<ratatui::text::Span> = au
                 .questions
                 .iter()
@@ -379,20 +378,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         String::new()
                     };
                     let tab_key = format!("{}{}", q.header, mark);
-                    let styled = if i == focused_idx {
-                        ratatui::text::Span::styled(
-                            format!(" {} ", tab_key),
-                            Style::new()
-                                .fg(semantic.surface.default)
-                                .bg(popup_tokens.action_primary)
-                                .add_modifier(Modifier::BOLD),
-                        )
-                    } else {
-                        ratatui::text::Span::styled(
-                            format!(" {} ", tab_key),
-                            Style::new().fg(semantic.text.dim),
-                        )
-                    };
+                    let styled = tabs.chip(&tab_key, i == focused_idx);
                     vec![styled, ratatui::text::Span::from(" ")]
                 })
                 .collect();
@@ -420,6 +406,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 // 预设选项列表
                 let selected_indices = answers_read.get(focused_idx).cloned().unwrap_or_default();
                 let fopt = form_read.focused_option;
+                let options = peri_tui_components::list::ListRowStyles::panel(&guard);
 
                 // Typing 模式下隐藏预设选项的选中状态
                 {
@@ -439,16 +426,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             "○"
                         };
 
-                        let style = if is_selected {
-                            Style::new().fg(popup_tokens.action_primary).bold()
-                        } else if is_focused_opt {
-                            Style::new()
-                                .fg(popup_tokens.action_primary)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::new().fg(semantic.text.primary)
-                        };
-
+                        let style = options.choice(is_selected, is_focused_opt);
                         let label_line = format!("  {} {}", mark, opt.label);
                         for wrapped in wrap_text(&label_line, wrap_width) {
                             lines.push(Line::from(wrapped).style(style));
@@ -478,13 +456,6 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         let total_rows = wrap.total_visual_rows.max(1);
                         let viewport = total_rows.min(TYPING_VIEWPORT_ROWS);
 
-                        let cursor_style = Style::default()
-                            .fg(Color::Reset)
-                            .bg(popup_tokens.action_primary)
-                            .add_modifier(Modifier::BOLD);
-                        let placeholder_style = Style::default().fg(semantic.text.dim);
-                        let default_style = Style::default().bg(Color::Reset);
-
                         let typed_lines =
                             peri_tui_components::textarea::render_multiline_with_cursor(
                                 TextAreaRenderOptions {
@@ -492,12 +463,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     cursor: st_read.cursor,
                                     selection_range: None,
                                     placeholder: Some(&i18n::tr("ask-user-placeholder")),
-                                    styles: TextAreaStyles {
-                                        cursor: cursor_style,
-                                        selection: cursor_style,
-                                        placeholder: placeholder_style,
-                                        base: default_style,
-                                    },
+                                    styles: TextAreaStyles::from_theme(&guard),
                                     max_width: wrap_width,
                                     viewport_height: viewport,
                                     show_cursor: true,
@@ -519,7 +485,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             .flatten()
                             .unwrap_or_default();
                         let mark = if q.multi_select { "☑" } else { "●" };
-                        let custom_style = Style::new().fg(popup_tokens.action_primary).bold();
+                        let custom_style = options.choice(true, is_custom_focused);
                         for wrapped in wrap_text(&existing, wrap_width.saturating_sub(4)) {
                             lines.push(
                                 Line::from(format!("    {} {}", mark, wrapped)).style(custom_style),
@@ -528,11 +494,9 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     } else {
                         // 未输入：显示占位提示
                         let custom_style = if is_custom_focused {
-                            Style::new()
-                                .fg(popup_tokens.action_primary)
-                                .add_modifier(Modifier::BOLD)
+                            options.choice(false, true)
                         } else {
-                            Style::new().fg(semantic.text.dim)
+                            options.row(false).detail
                         };
                         lines.push(
                             Line::from(format!("    {}", i18n::tr("ask-user-placeholder")))

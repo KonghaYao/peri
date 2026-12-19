@@ -4,6 +4,7 @@
 
 use super::actions;
 
+use peri_tui_components::list::ListRowStyles;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
 use ratatui_kit::crossterm::event::KeyEventKind;
@@ -249,16 +250,9 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             )]));
         }
     } else {
+        let rows = ListRowStyles::panel(&theme_def.read());
         for (i, entry) in viewport.window(&jobs) {
-            let is_selected = i == sel;
-            let cursor = if is_selected { ">" } else { " " };
-            let name_style = if is_selected {
-                Style::new()
-                    .fg(theme_def.read().component.panel.title)
-                    .bold()
-            } else {
-                Style::new().fg(theme_def.read().semantic.text.primary)
-            };
+            let row = rows.row(i == sel);
             let enabled_label = if entry.enabled {
                 i18n::tr("panel-cron-status-on")
             } else {
@@ -272,10 +266,8 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
             // Label line: cursor + num + schedule + [ON/OFF]
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} {}. {} ", cursor, i + 1, entry.expression),
-                    name_style,
-                ),
+                row.prefix(),
+                Span::styled(format!("{}. {} ", i + 1, entry.expression), row.label),
                 Span::styled(
                     i18n::tr_args(
                         "panel-cron-status-format",
@@ -286,16 +278,7 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             ]));
 
             // Detail line: prompt summary (indented)
-            let prompt_summary: String = entry
-                .prompt
-                .chars()
-                .take(50)
-                .chain(if entry.prompt.chars().count() > 50 {
-                    Some('…')
-                } else {
-                    None
-                })
-                .collect();
+            let prompt_summary = peri_tui_components::text::truncate_to_width(&entry.prompt, 50);
             lines.push(Line::from(vec![Span::styled(
                 format!("     {}", prompt_summary),
                 Style::new().fg(theme_def.read().semantic.text.primary),

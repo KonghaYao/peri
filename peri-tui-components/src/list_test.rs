@@ -137,3 +137,71 @@ fn large_list_indices_survive_hit_testing_without_terminal_coordinate_truncation
         );
     }
 }
+
+#[test]
+fn selection_uses_the_row_token_and_preserves_cursor_width_without_color() {
+    use ratatui::style::Modifier;
+    use ratatui::text::{Line, Span};
+
+    let mut theme = peri_theme::prelude::dark_theme();
+    theme.component.panel.row_selected = theme.semantic.status.warning;
+    let rows = super::ListRowStyles::panel(&theme);
+    let selected = rows.row(true);
+    let idle = rows.row(false);
+    assert_eq!(selected.label.fg, Some(theme.component.panel.row_selected));
+    assert_eq!(selected.label.bg, None);
+    assert_eq!(idle.label.fg, Some(theme.semantic.text.primary));
+    assert_eq!(idle.detail.fg, Some(theme.semantic.text.muted));
+    for (row, marker) in [(selected, ">"), (idle, " ")] {
+        assert_eq!(row.marker(), marker);
+        assert_eq!(row.prefix().content, format!(" {marker} "));
+        assert_eq!(row.compact_prefix().content, format!("{marker} "));
+        let line = Line::from(vec![row.prefix(), Span::styled("任务", row.label)]);
+        let plain = crate::style::strip_line_colors(&line);
+        assert_eq!(plain.width(), 7);
+        assert_eq!(plain.spans[0].content, row.prefix().content);
+        assert!(plain.spans.iter().all(|span| span.style.fg.is_none()));
+        assert_eq!(
+            plain.spans[1].style.add_modifier.contains(Modifier::BOLD),
+            marker == ">"
+        );
+    }
+}
+
+#[test]
+fn filled_rows_and_tabs_share_the_selection_surface_without_moving_text() {
+    use peri_theme::prelude::{dark_theme, light_theme};
+    use ratatui::style::Modifier;
+
+    for mut theme in [dark_theme(), light_theme()] {
+        theme.component.panel.title = theme.semantic.text.primary;
+        theme.component.panel.row_selected = theme.semantic.text.primary;
+        let rows = super::ListRowStyles::filled(&theme);
+        let selected = rows.row(true);
+        let tabs = crate::tabs::TabStyles::panel(&theme);
+        let active = tabs.span(" 项目 ", true);
+        let inactive = tabs.span(" 项目 ", false);
+        assert_eq!(active.style, selected.label);
+        assert_eq!(selected.label, selected.detail);
+        assert_eq!(selected.label.fg, Some(theme.semantic.text.primary));
+        assert_eq!(selected.label.bg, Some(theme.semantic.surface.selection));
+        assert_ne!(selected.label.fg, selected.label.bg);
+        assert!(active.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(inactive.style, rows.row(false).detail);
+        assert_eq!(inactive.style.bg, None);
+        assert_eq!(active.width(), inactive.width());
+    }
+}
+
+#[test]
+fn checked_options_keep_a_distinct_keyboard_focus_in_monochrome() {
+    use ratatui::style::Modifier;
+    let options = super::ListRowStyles::panel(&peri_theme::builtin::dark_theme());
+    for checked in [false, true] {
+        let focused = crate::style::strip_style_color(options.choice(checked, true));
+        let unfocused = crate::style::strip_style_color(options.choice(checked, false));
+        assert!(focused.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!unfocused.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(unfocused.add_modifier.contains(Modifier::BOLD), checked);
+    }
+}

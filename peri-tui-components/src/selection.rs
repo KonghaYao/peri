@@ -7,7 +7,8 @@
 
 use std::ops::Range;
 
-use ratatui::text::Line;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -316,6 +317,56 @@ fn wrap_row_byte_starts_large(plain: &str, width: usize) -> Vec<usize> {
     starts
 }
 
+/// Highlight text without losing syntax colors. Reverse video replaces the
+/// surface in monochrome terminals, where a color-only selection would vanish.
+#[must_use]
+pub fn highlight_style(background: Color, color: bool) -> Style {
+    if color {
+        Style::new().bg(background)
+    } else {
+        Style::new().add_modifier(Modifier::REVERSED)
+    }
+}
+
+/// Patch only the selected bytes of a styled line. Both wrapped and unwrapped
+/// hosts compute the range with the same column mapping used for copying.
+/// Reject a cut through a UTF-8 code point instead of rendering a partial line.
+#[must_use]
+pub fn highlight_range<'a>(line: &Line<'a>, range: Range<usize>, style: Style) -> Line<'a> {
+    if range.is_empty() {
+        return line.clone();
+    }
+    let mut spans = Vec::with_capacity(line.spans.len() + 2);
+    let mut offset = 0;
+    for span in &line.spans {
+        let text = span.content.as_ref();
+        let start = range.start.saturating_sub(offset).min(text.len());
+        let end = range.end.saturating_sub(offset).min(text.len());
+        offset += text.len();
+        if start == end {
+            spans.push(span.clone());
+        } else if start == 0 && end == text.len() {
+            spans.push(span.clone().patch_style(style));
+        } else {
+            let Some(selected) = text.get(start..end) else {
+                return line.clone();
+            };
+            if start > 0 {
+                spans.push(Span::styled(text[..start].to_owned(), span.style));
+            }
+            spans.push(Span::styled(selected.to_owned(), span.style.patch(style)));
+            if end < text.len() {
+                spans.push(Span::styled(text[end..].to_owned(), span.style));
+            }
+        }
+    }
+    Line {
+        spans,
+        style: line.style,
+        alignment: line.alignment,
+    }
+}
+
 /// Byte range selected on one logical line.
 ///
 /// `line_rows` is the line's visual row span; `start`/`end` are ordered points.
@@ -392,6 +443,31 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn highlight_preserves_line_and_syntax_styles_across_spans() {
+        use ratatui::style::{Color, Modifier, Style};
+        use ratatui::text::Span;
+
+        let line = Line::from(vec![
+            Span::styled("a中", Style::new().fg(Color::Green)),
+            Span::raw("文b"),
+        ])
+        .centered()
+        .style(Style::new().add_modifier(Modifier::ITALIC));
+        for color in [true, false] {
+            let style = super::highlight_style(Color::Indexed(31), color);
+            let result = super::highlight_range(&line, 1..7, style);
+            assert_eq!(result.alignment, line.alignment);
+            assert_eq!(result.style, line.style);
+            assert_eq!(line_plain_text(&result), "a中文b");
+            assert_eq!(result.spans[1].style, line.spans[0].style.patch(style));
+            assert_eq!(result.spans[2].style, style);
+            assert_eq!(result.spans[3].style, line.spans[1].style);
+            assert_eq!(style.add_modifier.contains(Modifier::REVERSED), !color);
+            assert_eq!(super::highlight_range(&line, 2..7, style), line);
+        }
     }
 
     #[test]

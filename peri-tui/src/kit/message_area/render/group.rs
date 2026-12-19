@@ -6,7 +6,8 @@ use crate::kit::tui_render_unit::{
 };
 
 use fluent_bundle::FluentValue;
-use ratatui_kit::ratatui::style::{Modifier, Style};
+use peri_tui_components::activity::{ActivityLevel, ActivitySummary, group_heading};
+use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -76,12 +77,13 @@ fn subagent_entry_line(env: &RenderEnv, data: &TuiSubAgentGroup, grid: &GridSpec
     } else {
         &data.agent_name
     };
-    spans.push(Span::styled(
-        crate::truncate::truncate_to_width(name, grid.process_content_width().max(1)),
-        Style::default()
-            .fg(sem.text.muted)
-            .add_modifier(Modifier::BOLD),
-    ));
+    ActivitySummary {
+        level: ActivityLevel::Primary,
+        label: name,
+        summary: "",
+        suffix: "",
+    }
+    .append_to(&mut spans, grid.process_content_width(), None, &sem);
     Line::from(spans)
 }
 
@@ -99,77 +101,37 @@ fn subagent_tool_line(
     is_background: bool,
 ) -> Line<'static> {
     let sem = env.theme.semantic;
-    let content = grid.process_content_width();
     let mut spans = super::helpers::process_cont_prefix(grid, sem.text.dim);
     // Narrow 断点：符号位省略（设计文档 §6 断点表——极端窄屏接受状态字符
     // 丢失，错误信号由错误词与原因行兜底；§11 与主时间线 accent 退化同哲学）。
     if !grid.is_narrow() || card.is_error {
         // 符号复用状态三元组（前台 running braille 帧、后台 ◐ / ✓ / ×）；颜色就地决定：
         // running/success 低显著 text.dim（P2），error 升级 status.error（P3）。
-        let (symbol, _) = super::helpers::status_symbol_and_color(
+        let (symbol, color) = super::helpers::status_symbol_and_color(
             env,
             card.is_running,
             card.is_error,
             is_background,
         );
-        let symbol_color = if card.is_error {
-            sem.status.error
-        } else {
-            sem.text.dim
-        };
+        let symbol_color = if card.is_error { color } else { sem.text.dim };
         spans.push(Span::styled(
             format!("{symbol} "),
             Style::default().fg(symbol_color),
         ));
     }
-    // label 去 bold（P2 权重弱化——bold + 状态色是主时间线工具的专属锚点）。
     let name = crate::kit::tool_display::format_tool_name(&card.tool_name);
-    spans.push(Span::styled(
-        name.clone(),
-        Style::default().fg(sem.text.muted),
-    ));
-    // duration：running 秒 / completed 冻结值（与工具卡片同一口径；亚秒极快
-    // 无值可显示时不占位）。
-    let duration_text = super::helpers::tool_duration(card, env);
-    // error 错误词 ` — Failed`（§6.4 主时间线同款，P3 错误不弱化）。
-    let error_word = if card.is_error {
-        format!(" \u{2014} {}", i18n::tr("msg-status-failed"))
-    } else {
-        String::new()
-    };
-    // summary 预算：预留符号位、label、错误词与 duration 列，避免截断后无处可放。
-    let dur_w = duration_text.as_deref().map(|d| d.width()).unwrap_or(0);
-    let budget = content
-        .saturating_sub(name.width() + error_word.width() + dur_w + 6)
-        .max(1);
-    if !card.input_summary.is_empty() {
-        let summary = crate::truncate::truncate_to_width(&card.input_summary, budget);
-        if !summary.is_empty() {
-            spans.push(Span::styled(
-                format!("  {summary}"),
-                Style::default().fg(sem.text.muted),
-            ));
-        }
-    }
-    // 错误词：summary 之后、duration 之前（§6.4 同序），参与 used 计算。
-    if !error_word.is_empty() {
-        spans.push(Span::styled(
-            error_word,
-            Style::default()
-                .fg(sem.status.error)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    // 正文裁剪先于 gutter 放置（helpers `fit_summary_to_content` 的调用约定）：
-    // duration 是右缘元数据，不做正文裁剪的目标；`used` 在裁剪后重算。
-    super::helpers::fit_summary_to_content(&mut spans, grid);
-    let used: usize = spans.iter().map(|s| s.content.width()).sum();
-    if let Some(meta) = duration_text.as_deref().and_then(|d| {
-        super::helpers::place_meta(grid, used, d, Style::default().fg(sem.text.muted))
-    }) {
-        spans.extend(meta);
-    }
-    Line::from(spans)
+    super::helpers::tool_header_line(
+        env,
+        grid,
+        card,
+        spans,
+        ActivitySummary {
+            level: ActivityLevel::Nested,
+            label: &name,
+            summary: &card.input_summary,
+            suffix: "",
+        },
+    )
 }
 
 /// 子 agent 失败原因行（§6.7：failed 自动显示错误原因；正文保持可读，不整块染红）。
@@ -252,7 +214,6 @@ pub(super) fn render_collapsed_group_lines(
     };
     let mut spans =
         super::helpers::process_first_prefix(env, grid, symbol, Style::default().fg(sem.text.dim));
-    // 宽度预算：失败后缀先扣（§15「error 永不隐藏」），再截标题（至少 1 列）。
     let failed_suffix = if data.failed_count > 0 {
         format!(
             " \u{b7} {}",
@@ -264,40 +225,18 @@ pub(super) fn render_collapsed_group_lines(
     } else {
         String::new()
     };
-    let content_width = grid.process_content_width();
-    let keep = content_width.saturating_sub(failed_suffix.width()).max(1);
-    let title_trunc = crate::truncate::truncate_to_width(&data.title, keep);
-    // 尾部工作组以字重表示活动，前景仍然为统一的过程灰。
-    if data.is_working
-        && let Some(frame) = frame
-    {
-        let title = peri_tui_components::shimmer::shimmer_spans(
-            &title_trunc,
-            frame.saturating_mul(100),
-            peri_tui_components::shimmer::ShimmerStyle {
-                base: sem.text.muted,
-                highlight: sem.text.muted,
-                // 只变化字重，不引入更亮或更暗的字色。
-                truecolor: false,
-                animated: !env.reduced_motion,
-            },
-        );
-        spans.extend(title.into_iter().map(|mut span| {
-            span.style = span.style.remove_modifier(Modifier::DIM);
-            span
-        }));
-    } else {
-        spans.push(Span::styled(
-            title_trunc,
-            Style::default().fg(sem.text.muted),
-        ));
-    }
-    if !failed_suffix.is_empty() {
-        spans.push(Span::styled(
-            failed_suffix,
-            Style::default().fg(sem.status.error),
-        ));
-    }
+    let phase = frame
+        .filter(|_| data.is_working && !env.reduced_motion)
+        .map(|frame| frame.saturating_mul(100));
+    // 极窄屏仍保留一个标题字位和完整失败计数，供滚动与语义复制使用。
+    let width = grid.process_content_width().max(failed_suffix.width() + 1);
+    spans.extend(group_heading(
+        &data.title,
+        &failed_suffix,
+        width,
+        phase,
+        &sem,
+    ));
     let mut lines = vec![Line::from(spans)];
     let mut fold_hits: Vec<(usize, FoldKey)> = Vec::new();
     if expanded {

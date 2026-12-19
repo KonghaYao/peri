@@ -240,9 +240,9 @@ pub fn RewindPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     );
 
     let guard = theme_def.read();
-    let semantic = &guard.semantic;
 
-    popup_text_shell!(i18n::tr("rewind-title"), semantic.status.warning, lines)
+    let frame = super::OverlayFrame::warning(i18n::tr("rewind-title"), &guard);
+    super::popup_text_shell(frame, lines)
 }
 
 /// 构造弹窗内容行（纯函数，测试友好）。

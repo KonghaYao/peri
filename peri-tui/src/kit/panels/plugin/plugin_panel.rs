@@ -14,8 +14,8 @@ use peri_tui_components::textarea::TextAreaState;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::panel_mouse::AreaTracker;
+use peri_tui_components::tabs::TabStyles;
 use ratatui_kit::prelude::*;
-use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
@@ -303,78 +303,28 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         *cursor_visible.read()
     };
 
-    let guard = theme_def.read();
-    let title_style = Style::new().fg(guard.component.panel.title).bold();
-    let primary_style = Style::new().fg(guard.semantic.text.primary);
-    let bold_style = Style::new().fg(guard.semantic.text.primary).bold();
-    let muted_style = Style::new().fg(guard.semantic.text.muted);
-    let dim_style = Style::new().fg(guard.semantic.text.dim);
-    let error_style = Style::new().fg(guard.semantic.status.error);
-    let warning_color = guard.semantic.status.warning;
-    let success_color = guard.semantic.status.success;
-    let title_color = guard.component.panel.title;
-    // 激活 tab 是填充块：底色取 selection 表面，不用前景 token（dark / dracula
-    // 下 `panel.title` 等于 `text.primary`，会白底白字）。
-    let active_tab_style = Style::new()
-        .fg(guard.semantic.text.primary)
-        .bg(guard.semantic.surface.selection)
-        .bold();
-    let inactive_tab_style = muted_style;
-
+    let (styles, tabs) = {
+        let theme = theme_def.read();
+        (render::Styles::new(&theme), TabStyles::panel(&theme))
+    };
     let mut lines: Vec<Line<'_>> = Vec::new();
 
     // ── tab bar ──
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("  {}  ", i18n::tr("panel-plugin-tab-installed")),
-            if current_tab == PluginViewTab::Installed {
-                active_tab_style
-            } else {
-                inactive_tab_style
-            },
-        ),
-        Span::styled(
-            format!("  {}  ", i18n::tr("panel-plugin-tab-discover")),
-            if current_tab == PluginViewTab::Discover {
-                active_tab_style
-            } else {
-                inactive_tab_style
-            },
-        ),
-        Span::styled(
-            format!("  {}  ", i18n::tr("panel-plugin-tab-marketplaces")),
-            if current_tab == PluginViewTab::Marketplaces {
-                active_tab_style
-            } else {
-                inactive_tab_style
-            },
-        ),
-        Span::styled(
-            format!("  {}  ", i18n::tr("panel-plugin-tab-errors")),
-            if current_tab == PluginViewTab::Errors {
-                active_tab_style
-            } else {
-                inactive_tab_style
-            },
-        ),
-    ]));
+    let labels = [
+        (PluginViewTab::Installed, "panel-plugin-tab-installed"),
+        (PluginViewTab::Discover, "panel-plugin-tab-discover"),
+        (PluginViewTab::Marketplaces, "panel-plugin-tab-marketplaces"),
+        (PluginViewTab::Errors, "panel-plugin-tab-errors"),
+    ];
+    lines.push(Line::from_iter(labels.into_iter().map(|(tab, key)| {
+        tabs.span(format!("  {}  ", i18n::tr(key)), current_tab == tab)
+    })));
 
     // ── Content ──
     // 检查 discover detail 模式
     let discover_read = discover.read();
     if let Some(dp) = discover_read.detail.as_ref() {
-        self::render::render_discover_detail(
-            &mut lines,
-            dp,
-            discover_read.detail_action,
-            bold_style,
-            muted_style,
-            dim_style,
-            primary_style,
-            success_color,
-            title_color,
-            title_style,
-        );
+        self::render::render_discover_detail(&mut lines, dp, discover_read.detail_action, &styles);
     } else if let Some(identity) = marketplace_detail.read().as_ref() {
         if let Some(entry) = identity.resolve(&catalog, &current_scope()) {
             let ma = *marketplace_detail_action.read();
@@ -384,7 +334,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     "panel-plugin-detail-title",
                     &[("name".into(), FluentValue::from(entry.name.clone()))],
                 ),
-                bold_style,
+                styles.heading,
             )]));
             lines.push(Line::from(""));
             // Source
@@ -395,15 +345,15 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         "    {}: ",
                         i18n::tr("panel-plugin-discover-field-marketplace")
                     ),
-                    muted_style,
+                    styles.muted,
                 ),
-                Span::styled(source_display, dim_style),
+                Span::styled(source_display, styles.dim),
             ]));
             lines.push(Line::from(""));
             // Actions
             lines.push(Line::from(vec![Span::styled(
                 format!("  {}", i18n::tr("panel-plugin-detail-actions")),
-                bold_style,
+                styles.heading,
             )]));
             lines.push(Line::from(""));
             let actions: [String; 2] = [
@@ -413,16 +363,10 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             {
                 let iteration_items = actions.iter().enumerate();
                 for (i, action_label) in iteration_items {
-                    let is_selected = i == ma;
-                    let cursor = if is_selected { ">" } else { " " };
-                    let style = if is_selected {
-                        title_style
-                    } else {
-                        primary_style
-                    };
+                    let row = styles.rows.row(i == ma);
                     lines.push(Line::from(vec![
-                        Span::styled(format!("{} ", cursor), Style::new().fg(title_color)),
-                        Span::styled(format!("    {}", action_label), style),
+                        row.compact_prefix(),
+                        Span::styled(format!("    {}", action_label), row.label),
                     ]));
                 }
             }
@@ -430,21 +374,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     } else if let Some(identity) = detail_identity.as_ref() {
         if let Some(p) = identity.resolve(&plugins, &current_scope()) {
             let confirm_text = confirm_action.read().clone();
-            self::render::render_detail(
-                &mut lines,
-                p,
-                ai,
-                bold_style,
-                muted_style,
-                dim_style,
-                primary_style,
-                error_style,
-                success_color,
-                title_color,
-                title_style,
-                confirm_text.as_deref(),
-                warning_color,
-            );
+            self::render::render_detail(&mut lines, p, ai, &styles, confirm_text.as_deref());
         }
     } else {
         match current_tab {
@@ -455,14 +385,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 scroll_start,
                 VISIBLE_ITEMS,
                 count,
-                bold_style,
-                muted_style,
-                dim_style,
-                primary_style,
-                title_style,
-                error_style,
-                success_color,
-                title_color,
+                &styles,
             ),
             PluginViewTab::Discover => {
                 let local = self::data::get_discover_cache();
@@ -481,24 +404,13 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     discover_read.selected,
                     scroll,
                     VISIBLE_ITEMS,
-                    bold_style,
-                    muted_style,
-                    dim_style,
-                    primary_style,
-                    error_style,
-                    success_color,
-                    title_color,
-                    title_style,
+                    &styles,
                 )
             }
             PluginViewTab::Marketplaces => self::render::render_marketplaces(
                 &mut lines,
                 sel,
-                bold_style,
-                muted_style,
-                success_color,
-                warning_color,
-                error_style,
+                &styles,
                 operation.read().pending_action() == Some("refresh_marketplace"),
                 *add_marketplace_active.read(),
                 add_marketplace_input.read().text.as_str(),
@@ -508,14 +420,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     .as_ref()
                     .map(|key| key.name.as_str()),
             ),
-            PluginViewTab::Errors => self::render::render_errors(
-                &mut lines,
-                &plugins,
-                bold_style,
-                muted_style,
-                dim_style,
-                error_style,
-            ),
+            PluginViewTab::Errors => self::render::render_errors(&mut lines, &plugins, &styles),
         }
     }
 
@@ -560,9 +465,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
         }
     };
-    lines.push(Line::from(vec![Span::styled(footer_text, muted_style)]));
-
-    drop(guard);
+    lines.push(Line::from(vec![Span::styled(footer_text, styles.muted)]));
 
     let content = Paragraph::new(ratatui::text::Text::from(lines));
 

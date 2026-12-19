@@ -185,6 +185,11 @@ pub(crate) const STORIES: &[Story] = &[
         variants: review::VARIANTS,
     },
     Story {
+        key: "form",
+        title: "Provider form",
+        variants: form::VARIANTS,
+    },
+    Story {
         key: "markdown",
         title: "Markdown",
         variants: MARKDOWN_VARIANTS,

@@ -233,32 +233,27 @@ fn long_readonly_path_is_middle_truncated() {
 #[test]
 #[serial]
 fn cursor_window_keeps_the_cursor_inside_for_ascii_and_cjk() {
-    let color = colors();
+    let theme = peri_theme::builtin::dark_theme();
+    let color = LoginRenderColors::from_theme(&theme);
+    let cursor_style = peri_tui_components::textarea::TextAreaStyles::from_theme(&theme).cursor;
     let budget = 20;
     for value in ["p".repeat(300), "长".repeat(150)] {
-        {
-            let iteration_items = [0, 1, 150, value.chars().count()];
-            for cursor in iteration_items {
-                let window = super::cursor_window(&value, cursor, budget);
-                assert!(window.start <= window.cursor, "start 必须不晚于光标");
-                assert!(
-                    window.cursor < window.end
-                        || (window.cursor == value.chars().count()
-                            && window.end == value.chars().count()),
-                    "cursor={cursor} window={window:?}"
-                );
-                let spans = super::value_spans(&value, cursor, budget, true, &color);
-                let width: usize = spans.iter().map(|span| span.content.width()).sum();
-                assert!(width <= budget, "窗口宽度 {width} 超过 {budget}");
-                let visible: String = spans.iter().map(|span| span.content.as_ref()).collect();
-                assert!(
-                    visible.contains('‹') || window.start == 0,
-                    "左侧被裁时必须显示 ‹: {visible}"
-                );
-                assert!(
-                    visible.contains('›') || window.end == value.chars().count(),
-                    "右侧被裁时必须显示 ›: {visible}"
-                );
+        for cursor in [0, 1, 150, value.chars().count()] {
+            let spans = super::value_spans(&value, cursor, budget, true, &color);
+            let width: usize = spans.iter().map(|span| span.content.width()).sum();
+            assert!(width <= budget, "窗口宽度 {width} 超过 {budget}");
+            let caret = spans
+                .iter()
+                .find(|span| span.style == cursor_style)
+                .expect("窗口必须渲染光标");
+            let expected = value.chars().nth(cursor).unwrap_or(' ').to_string();
+            assert_eq!(caret.content.as_ref(), expected);
+            let visible: String = spans.iter().map(|span| span.content.as_ref()).collect();
+            if cursor >= budget {
+                assert!(visible.starts_with('‹'), "左侧被裁时必须显示 ‹: {visible}");
+            }
+            if cursor + budget < value.chars().count() {
+                assert!(visible.ends_with('›'), "右侧被裁时必须显示 ›: {visible}");
             }
         }
     }
