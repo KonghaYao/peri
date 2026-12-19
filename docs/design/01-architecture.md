@@ -32,6 +32,8 @@
 
 修改跨层行为时，从 [架构契约](../standards/architecture-contracts.md) 定位不变量，从 [功能目录](../reference/feature-catalog.md) 和 [验收映射](../verification/feature-acceptance.md) 查用户可见的验收边界。其他主题按 [设计目录](README.md) 阅读。
 
+[Lean 架构验证](../verification/lean-architecture.md)分别检查工作区依赖图和运行期交接，列出上下文、工具绑定及资源回收的证明范围。
+
 ## 本章专题
 
 - [02 配置来源与生效边界](02-configuration-authority.md)

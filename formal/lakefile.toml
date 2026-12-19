@@ -1,0 +1,8 @@
+name = "peri-architecture"
+defaultTargets = ["Peri"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Peri"

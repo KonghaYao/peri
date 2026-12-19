@@ -478,6 +478,8 @@ worldDrift 压到 0。通用 re-anchor 脚本已被 ref + source-anchored 取代
 
 ### 8.3 Submodule 与独立项目
 
+- `formal/` 使用独立的 Lean 工程。在仓库根目录运行 `mise run check:formal` 核对 Cargo 声明图并构建证明。[验证范围和工具链](../verification/lean-architecture.md)
+
 - `.gitmodules` 当前只声明 `peri-cool/`；它不是根 Cargo workspace crate。先初始化 submodule，再进入其目录读取 manifest/README 并运行本地命令。E2E 套件已迁至 `KonghaYao/peri-e2e`，不再以 submodule 形式存在。
 - `peri-nsh` 已迁至独立仓库 [KonghaYao/peri-nsh](https://github.com/KonghaYao/peri-nsh)。客户端检查与验收在该仓库按[工作台说明](https://github.com/KonghaYao/peri-nsh/blob/main/README.md)执行 `mise run check`、`mise run test`、`mise run build` 与 `mise run verify`；改变交互或 Mini 接入时执行 `mise -E mini exec -- npm run dogfood`，保留截图和实际覆盖范围。
 - `side-projects/` 下项目有各自的 `Cargo.toml` 或 `package.json`，不由 `cargo test --workspace` 覆盖。只在任务涉及对应项目时进入目录，按其 manifest scripts 或 README 执行。
