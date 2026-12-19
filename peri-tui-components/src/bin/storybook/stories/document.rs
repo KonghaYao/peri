@@ -232,6 +232,21 @@ fn layout_lines(source: &str, width: usize) -> (Vec<Line<'static>>, Vec<Document
                     x_end: button.x_end,
                 }));
                 lines.extend(rendered.lines);
+                // Keep the developer preview inspectable while the chat view defers
+                // transient required-field diagnostics until the expression closes.
+                if segment.partial && segment.parsed.incomplete {
+                    for error in &segment.parsed.errors {
+                        let text = format!(
+                            "gen-ui: {}",
+                            peri_tui_components::markdown::sanitize_for_terminal(&error.message)
+                        );
+                        lines.extend(
+                            peri_tui_components::text::wrap_by_width(&text, width)
+                                .into_iter()
+                                .map(|line| Line::styled(line, muted_style())),
+                        );
+                    }
+                }
             }
         }
         prev = Some(segment);

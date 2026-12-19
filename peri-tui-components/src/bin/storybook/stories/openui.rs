@@ -102,6 +102,31 @@ root = Sparkline([1, 3, 2, 5, 4, 7, 6, 9, 8, 11], "延迟抖动")
 ```
 "#;
 
+const RELEASE: &str = r#"**暂缓上线。** 峰值内存超过 320 MiB 上限。
+
+```gen-ui
+root = Stack([
+  Changes([
+    {label: "冷启动", before: "940 ms", after: "620 ms"},
+    {label: "p95 延迟", before: "156 ms", after: "103 ms"},
+    {label: "峰值内存", before: "312 MiB", after: "338 MiB"}
+  ], "同机回放 · 200 次请求"),
+  Callout("上线前", "排查新增分配，再用同一批请求复测。", "warning")
+])
+```
+"#;
+
+const CHECKS: &str = r#"两个用例失败，尚未验证其余 12 项。
+
+```gen-ui
+root = Stack([
+  Progress("回归用例", 36, 48),
+  Table(["失败用例", "观察结果"], [["resume_after_resize", "阅读位置偏移"], ["copy_cjk", "末尾少一个汉字"]]),
+  Button("复查失败用例", @ToAssistant("请复查这两个失败用例。"))
+])
+```
+"#;
+
 fn openui_stack_column_initial() -> StoryState {
     document_state(OPENUI_STACK_COLUMN, 0)
 }
@@ -187,7 +212,7 @@ pub(super) const VARIANTS: &[Variant] = &[
     },
     Variant {
         key: "table",
-        note: "Table shares the Markdown unicode grid renderer.",
+        note: "Table switches from a grid to labeled records in tight spaces.",
         initial: openui_table_initial,
     },
     Variant {
@@ -197,7 +222,7 @@ pub(super) const VARIANTS: &[Variant] = &[
     },
     Variant {
         key: "progress",
-        note: "Progress shows a filled bar with the value/max percentage.",
+        note: "Progress keeps the fraction and drops the track on narrow screens.",
         initial: openui_progress_initial,
     },
     Variant {
@@ -224,5 +249,15 @@ pub(super) const VARIANTS: &[Variant] = &[
         key: "streaming",
         note: "逐字符到达的 GenUI 围栏：闭合前按文本降级，闭合后渲染组件。",
         initial: streaming::openui_streaming_initial,
+    },
+    Variant {
+        key: "release",
+        note: "Before and after values share one scale of comparison. Resize to stack them.",
+        initial: || document_state(RELEASE, 0),
+    },
+    Variant {
+        key: "checks",
+        note: "An exact count, failing checks and a follow-up draft. Preview only.",
+        initial: || document_state(CHECKS, 0),
     },
 ];

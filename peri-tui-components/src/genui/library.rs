@@ -9,7 +9,7 @@ const SCHEMA: &str = r##"{
     "properties": {
       "Stack": {}, "Card": {}, "Text": {}, "Heading": {}, "List": {},
       "Table": {}, "KeyValue": {}, "Progress": {}, "Divider": {}, "Button": {},
-      "BarChart": {}, "Sparkline": {}
+      "BarChart": {}, "Sparkline": {}, "Changes": {}, "Callout": {}
     },
     "$defs": {
       "Stack": {"properties": {
@@ -19,7 +19,8 @@ const SCHEMA: &str = r##"{
           {"$ref": "#/$defs/List"}, {"$ref": "#/$defs/Table"},
           {"$ref": "#/$defs/KeyValue"}, {"$ref": "#/$defs/Progress"},
           {"$ref": "#/$defs/Divider"}, {"$ref": "#/$defs/Button"},
-          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"}
+          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"},
+          {"$ref": "#/$defs/Changes"}, {"$ref": "#/$defs/Callout"}
         ]}},
         "direction": {"type": "string", "enum": ["column", "row"]}
       }, "required": ["children"]},
@@ -30,7 +31,8 @@ const SCHEMA: &str = r##"{
           {"$ref": "#/$defs/List"}, {"$ref": "#/$defs/Table"},
           {"$ref": "#/$defs/KeyValue"}, {"$ref": "#/$defs/Progress"},
           {"$ref": "#/$defs/Divider"}, {"$ref": "#/$defs/Button"},
-          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"}
+          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"},
+          {"$ref": "#/$defs/Changes"}, {"$ref": "#/$defs/Callout"}
         ]}},
         "title": {"type": "string"}
       }, "required": ["children"]},
@@ -55,6 +57,16 @@ const SCHEMA: &str = r##"{
         }, "required": ["key", "value"]}},
         "title": {"type": "string"}
       }, "required": ["items"]},
+      "Changes": {"properties": {
+        "items": {"type": "array", "items": {"type": "object", "properties": {
+          "label": {"type": "string"}, "before": {"type": "string"}, "after": {"type": "string"}
+        }, "required": ["label", "before", "after"]}},
+        "title": {"type": "string"}
+      }, "required": ["items"]},
+      "Callout": {"properties": {
+        "title": {"type": "string"}, "body": {"type": "string"},
+        "tone": {"type": "string", "enum": ["note", "warning"]}
+      }, "required": ["title", "body"]},
       "Progress": {"properties": {
         "label": {"type": "string"}, "value": {"type": "number"},
         "max": {"type": "number"}

@@ -14,6 +14,34 @@ use ratatui::layout::Rect;
 use ratatui_kit::prelude::element;
 
 #[test]
+fn shortcut_hints_keep_whole_translated_segments_in_order() {
+    use super::fit_shortcut_hints;
+    let main = "/: 命令 | Shift+Enter: 换行 | Shift+Tab: 模式";
+    assert_eq!(fit_shortcut_hints(main, 40), "/: 命令 | Shift+Enter: 换行");
+    assert_eq!(fit_shortcut_hints(main, 7), "/: 命令");
+    assert_eq!(fit_shortcut_hints(main, 6), "");
+    let menu = "Esc: close | Tab: navigate | Enter: select";
+    assert_eq!(fit_shortcut_hints(menu, 40), "Esc: close | Tab: navigate");
+    assert_eq!(fit_shortcut_hints(menu, 26), "Esc: close | Tab: navigate");
+    assert_eq!(fit_shortcut_hints(menu, 25), "Esc: close");
+    let popup = "Esc: close | Enter: confirm";
+    assert_eq!(fit_shortcut_hints(popup, 27), popup);
+    assert_eq!(fit_shortcut_hints(popup, 0), "");
+}
+
+#[test]
+fn shortcut_hints_right_align_in_the_current_draw_area() {
+    use ratatui::widgets::Widget;
+    let hints = super::ShortcutHints {
+        text: "Esc: close | Enter: confirm".into(),
+        style: Style::default(),
+    };
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 1));
+    hints.render(Rect::new(4, 0, 15, 1), &mut buffer);
+    assert_eq!(buffer_rows(&buffer)[0].trim_end(), "         Esc: close");
+}
+
+#[test]
 fn test_permission_mode_display() {
     assert_eq!(super::permission_mode_display(""), "Initializing…");
     assert_eq!(super::permission_mode_display("default"), "Don't Ask");

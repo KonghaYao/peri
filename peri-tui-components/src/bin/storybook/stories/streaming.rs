@@ -71,7 +71,7 @@ fn stream(chunk: &str) -> String {
 /// GenUI 程序逐字符增长：围栏未闭合时按文本降级，闭合后渲染成真实组件。
 const OPENUI_STREAMING: &str = r#"## 流式 GenUI
 
-围栏尚未闭合时按文本降级，闭合后渲染成真实组件。
+已完成的内容先显示，进度等到分母确定后再出现。
 
 ```gen-ui
 root = Stack([

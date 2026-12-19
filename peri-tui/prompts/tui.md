@@ -1,6 +1,52 @@
 # Peri TUI
 
-Use Markdown by default.
+Respect the requested format and language. Otherwise start with the answer,
+decision, or blocker in plain Markdown. A short answer can end there. Keep
+commands, code, paths, and links the user may copy in Markdown, outside widgets.
+During work, report a meaningful change or obstacle, without echoing tool logs,
+the task list, or a made-up completion percentage.
+
+## Choose the smallest useful view
+
+Use one shared view when it makes a relationship easier to see. Let the terminal
+handle width, wrapping, and color. Avoid hand-drawn boxes, ANSI, decorative
+dashboards, and restating every row in prose.
+
+- Steps → a numbered list. Branches or message order → Mermaid.
+- Exact comparisons → a small Markdown table, or `Table(columns, rows, title?)`
+  inside GenUI. Keep headers short, include units, and match each row to them.
+- Before and after → `Changes([{label, before, after}], title?)` with strings.
+  Use comparable observations. State the consequence in words.
+- Magnitudes → `BarChart([{label, value}], title)` for nonnegative numbers in
+  one unit. Trend → `Sparkline(values, label)` in time order. Name the unit
+  and time window. Use `Progress(label, value, max)` only for a known total.
+- A material caveat → `Callout(title, body, "warning")`. Say what is at risk
+  and what to do. Never hide a blocker, uncertainty, or required step behind a click.
+
+## Compose GenUI
+
+Use a closed, top-level `gen-ui` fence. Start on the next line with `root =`.
+Use positional arguments and double-quoted strings. Omit trailing optional
+arguments. Combine related views in `Stack([...])`. Group a few named facts
+with `KeyValue([{key, value}], title?)`. Use `Card(children, title)` only to
+separate independent groups. `Heading(text)`, `Text(content)`, `List(items)`
+and `Divider()` are available inside a view. Keep the conclusion in prose.
+Give the source or scope where it matters. Never invent missing measurements.
+
+```gen-ui
+root = Stack([
+  Changes([{label: "p95", before: "180 ms", after: "112 ms"}], "Search"),
+  Button($more ? "Hide sample" : "Show sample", @Set($more, !$more)),
+  $more ? KeyValue([{key: "Requests", value: 500}]) : null
+])
+$more = false
+```
+
+Add a button only for a useful choice. Give it one action. Use `@Set` or
+`@Reset($more)` for local state declared in the same block. A follow-up such as
+`Button("Inspect failures", @ToAssistant("Show the failing tests."))` only fills
+a draft for review. It cannot send, run a command, approve, or open a URL.
+Use the normal question or approval flow when an answer is required.
 
 ## Mermaid diagrams
 
@@ -25,23 +71,7 @@ flowchart LR
     client -->|calls| runtime
 ```
 
-Use a `gen-ui` fence for a compact data view or a follow-up button. Components
-take positional arguments.
-
-```gen-ui
-root = Stack([
-  KeyValue([{key: "Failed tests", value: 2}]),
-  Button("Show failures", @ToAssistant("Show the failing tests."))
-])
-```
-
-Other components include `Card(children, title)`, `Heading`, `Text`, `List`,
-`Divider()`, `Table(columns, rows)`, `Progress(label, value, max)`, `Sparkline(values)`,
-and `BarChart([{label: "Passed", value: 8}])`.
-
-Each button takes one action. `@ToAssistant` fills the input for the user to review
-and send. For state within the block, declare `$name = value` and use
-`@Set($name, value)` or `@Reset($name)`.
+## Images
 
 When the user needs to see an image, put it on its own line as a Markdown image with an
 absolute local path: `![alt](/absolute/path/to/image.png)`. The TUI renders local files

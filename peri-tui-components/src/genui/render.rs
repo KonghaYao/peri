@@ -1,5 +1,5 @@
 use peri_genui::EvalContext;
-use peri_theme::{bridge::ThemeDefinitionExt, theme::ThemeDefinition};
+use peri_theme::theme::ThemeDefinition;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -7,7 +7,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::Widget,
 };
-use ratatui_kit::{ComponentTheme, components::TableTheme};
 use serde_json::Value;
 use tui_chart::{BarChart, BarGroup, BarOrientation, Sparkline};
 use unicode_width::UnicodeWidthStr;
@@ -16,9 +15,12 @@ use crate::button::{
     ButtonChrome, ButtonSpec, ButtonState, ButtonTone, button_style, button_visual,
 };
 use crate::charts::theme_for;
-use crate::markdown::{GenUiSegment, TableData, buffer_to_lines, table_data_to_lines};
+use crate::markdown::{GenUiSegment, buffer_to_lines};
 
 use super::{GenUiAction, GenUiButton, GenUiButtonInfo};
+
+mod answer;
+mod table;
 
 #[derive(Debug, Default)]
 pub struct GenUiRender {
@@ -92,10 +94,20 @@ pub fn render(
     let mut output = segment
         .root
         .as_ref()
-        .map(|root| element(root, width, theme, 0, &mut remaining))
+        .map(|root| element(root, width, theme, segment.partial, 0, &mut remaining))
         .unwrap_or_default();
-    for error in &segment.errors {
-        output.append(muted_error(error, width, theme));
+    // The parser auto-closes incomplete expressions. A missing field may be
+    // the next token. Keep the completed rows and defer diagnostics until close.
+    if segment.partial && segment.parsed.incomplete {
+        output.append(plain(
+            "…",
+            width,
+            Style::default().fg(theme.semantic.text.muted),
+        ));
+    } else {
+        for error in &segment.errors {
+            output.append(muted_error(error, width, theme));
+        }
     }
     trim_blank_edges(&mut output);
     for button in &mut output.buttons {
@@ -111,6 +123,7 @@ fn element(
     value: &Value,
     width: usize,
     theme: &ThemeDefinition,
+    partial: bool,
     depth: usize,
     remaining: &mut usize,
 ) -> GenUiRender {
@@ -154,6 +167,7 @@ fn element(
                     child,
                     if horizontal { column_width } else { inner },
                     theme,
+                    partial,
                     depth + 1,
                     remaining,
                 );
@@ -231,7 +245,16 @@ fn element(
             }
             output
         }
-        "Table" => table(props, width, theme),
+        "Table" => table::render(props, width, theme, partial),
+        "Changes" => answer::changes(props, width, theme, partial),
+        "Callout" => answer::callout(
+            text("title"),
+            text("body"),
+            text("tone"),
+            width,
+            theme,
+            partial,
+        ),
         "KeyValue" => {
             let mut output = GenUiRender::default();
             if !text("title").is_empty() {
@@ -241,14 +264,14 @@ fn element(
                 for item in items {
                     let key = item.get("key").and_then(Value::as_str).unwrap_or_default();
                     let value = item.get("value").map(display_value).unwrap_or_default();
-                    output.append(plain(&format!("{key}: {value}"), width, body));
+                    output.append(field_row(key, &value, width, body, theme));
                 }
             }
             output
         }
-        "Progress" => progress(props, width, theme),
-        "BarChart" => bar_chart(props, width, theme),
-        "Sparkline" => sparkline(props, width, theme),
+        "Progress" => progress(props, width, theme, partial),
+        "BarChart" => bar_chart(props, width, theme, partial),
+        "Sparkline" => sparkline(props, width, theme, partial),
         "Divider" => GenUiRender {
             lines: vec![Line::from(Span::styled(
                 "─".repeat(width),
@@ -256,7 +279,7 @@ fn element(
             ))],
             buttons: vec![],
         },
-        "Button" => button(props, width, theme),
+        "Button" => button(props, width, theme, partial),
         _ => muted_error(&format!("unsupported component: {name}"), width, theme),
     }
 }
@@ -335,16 +358,18 @@ fn button(
     props: &serde_json::Map<String, Value>,
     width: usize,
     theme: &ThemeDefinition,
+    partial: bool,
 ) -> GenUiRender {
     let descriptor = GenUiButton::from_props(props);
     let action = match descriptor.action {
         Ok(action) => action,
+        Err(_) if partial => return GenUiRender::default(),
         Err(error) => return muted_error(&error, width, theme),
     };
     if width < 4 {
         return muted_error("button needs at least four columns", width, theme);
     }
-    let label = fit(
+    let label = crate::text::truncate_to_width(
         &sanitize(&descriptor.label).replace('\n', " "),
         width.saturating_sub(2),
     );
@@ -393,56 +418,92 @@ fn progress(
     props: &serde_json::Map<String, Value>,
     width: usize,
     theme: &ThemeDefinition,
+    partial: bool,
 ) -> GenUiRender {
-    let value = props.get("value").and_then(Value::as_f64).unwrap_or(0.0);
-    let max = props.get("max").and_then(Value::as_f64).unwrap_or(100.0);
-    if !value.is_finite() || !max.is_finite() || max <= 0.0 {
+    let Some(raw) = props.get("value").filter(|n| n.is_number()) else {
+        return if partial {
+            GenUiRender::default()
+        } else {
+            muted_error("progress needs a number", width, theme)
+        };
+    };
+    let value = raw.as_f64().unwrap_or(f64::NAN);
+    let default_max = Value::from(100);
+    let total = props.get("max").unwrap_or(&default_max);
+    let max = total.as_f64().unwrap_or(f64::NAN);
+    if !max.is_finite() || max <= 0.0 || !(0.0..=max).contains(&value) {
         return muted_error("invalid progress range", width, theme);
     }
-    let ratio = (value / max).clamp(0.0, 1.0);
+    let ratio = value / max;
     let label = props
         .get("label")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mut output = plain(
-        &format!("{label} {:.0}%", ratio * 100.0),
-        width,
-        Style::default().fg(theme.component.markdown.text),
+    // A rounded 100% or a fully filled track would imply finished work.
+    let percent = if value == max {
+        100
+    } else {
+        ((ratio * 100.0).round() as usize).min(99)
+    };
+    let summary = format!(
+        "{} {percent}%  {raw}/{total}",
+        sanitize(label).replace('\n', " ")
     );
-    if width >= 4 {
-        let filled = ((width - 2) as f64 * ratio).round() as usize;
-        output.lines.push(Line::from(vec![
-            Span::styled("[", Style::default().fg(theme.semantic.border.default)),
+    let body = Style::default().fg(theme.component.markdown.text);
+    let mut output = plain(summary.trim_start(), width, body);
+    // Omit decoration before sacrificing the exact numerator and denominator.
+    let cells = width.saturating_sub(summary.width() + 2).min(24);
+    if cells >= 6 {
+        let filled = if value == max {
+            cells
+        } else {
+            ((cells as f64 * ratio).round() as usize).min(cells - 1)
+        };
+        output.lines[0].spans.extend([
+            Span::raw("  "),
             Span::styled(
                 "━".repeat(filled),
                 Style::default().fg(theme.semantic.accent),
             ),
             Span::styled(
-                "─".repeat(width - 2 - filled),
+                "─".repeat(cells - filled),
                 Style::default().fg(theme.semantic.border.dim),
             ),
-            Span::styled("]", Style::default().fg(theme.semantic.border.default)),
-        ]));
+        ]);
     }
     output
 }
+
+const MAX_CHART_LABEL_BYTES: usize = 16_384;
 
 fn bar_chart(
     props: &serde_json::Map<String, Value>,
     width: usize,
     theme: &ThemeDefinition,
+    partial: bool,
 ) -> GenUiRender {
     let Some(items) = props.get("items").and_then(Value::as_array) else {
+        if partial {
+            return GenUiRender::default();
+        }
         return muted_error("bar chart needs an items array", width, theme);
     };
-    if items.is_empty() {
-        return muted_error("bar chart needs at least one item", width, theme);
-    }
     if items.len() > 64 {
         return muted_error("bar chart supports at most 64 items", width, theme);
     }
     let mut entries = Vec::with_capacity(items.len());
+    let title = props
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut label_bytes = title.len();
     for item in items {
+        if partial
+            && (item.get("label").is_none_or(Value::is_null)
+                || item.get("value").is_none_or(Value::is_null))
+        {
+            break;
+        }
         let label = item
             .get("label")
             .and_then(Value::as_str)
@@ -460,20 +521,32 @@ fn bar_chart(
                 theme,
             );
         }
-        // tui-chart 的 y 轴 gutter 上限 16 列；先按显示宽度截断，避免 CJK 标签
-        // 按字符截断后溢出绘图区。
+        // 标签由我们绘制，不受 tui-chart 内部 16 列限制。限制折行前的总量，
+        // 不截掉可区分两个条目的尾部。
+        label_bytes += label.len();
+        if label_bytes > MAX_CHART_LABEL_BYTES {
+            return muted_error("bar chart labels exceed rendering limit", width, theme);
+        }
         entries.push((
-            fit(&sanitize(label).replace('\n', " "), 16),
+            sanitize(label).replace('\n', " "),
             value,
             display_value(raw),
         ));
     }
-    let max = match props.get("max") {
-        None => entries
-            .iter()
-            .map(|(_, value, _)| *value)
-            .fold(0.0, f64::max)
-            .max(1.0),
+    if entries.is_empty() {
+        return if partial {
+            GenUiRender::default()
+        } else {
+            muted_error("bar chart needs at least one item", width, theme)
+        };
+    }
+    let peak = entries
+        .iter()
+        .map(|(_, value, _)| *value)
+        .fold(0.0, f64::max);
+    let max = match props.get("max").filter(|v| !partial || !v.is_null()) {
+        None if peak > 0.0 => peak,
+        None => 1.0,
         Some(raw) => match raw.as_f64() {
             Some(max) if max.is_finite() && max > 0.0 => max,
             _ => return muted_error("bar chart max must be a positive number", width, theme),
@@ -494,8 +567,36 @@ fn bar_chart(
         .unwrap_or(1)
         .max(1);
     let chart_width = width.saturating_sub(value_width + 1);
-    if chart_width < gutter + 3 {
-        return muted_error("bar chart needs more width", width, theme);
+    let heading = Style::default()
+        .fg(theme.semantic.accent)
+        .add_modifier(Modifier::BOLD);
+    let mut output = GenUiRender::default();
+    if !title.is_empty() {
+        output.append(plain(title, width, heading));
+    }
+    let label_style = Style::default().fg(theme.component.markdown.text);
+    let as_values = |mut output: GenUiRender| {
+        let value_style = label_style.add_modifier(Modifier::BOLD);
+        // 没有坐标轴时仍对齐数值。放不下整行时优先让完整数字另起一行。
+        let row_width = (gutter + 1 + value_width).min(width);
+        for (label, _, text) in &entries {
+            let gap = row_width.saturating_sub(label.width() + text.width());
+            if gap > 0 {
+                output.lines.push(Line::from(vec![
+                    Span::styled(label.clone(), label_style),
+                    Span::raw(" ".repeat(gap)),
+                    Span::styled(text.clone(), value_style),
+                ]));
+            } else {
+                output.append(plain(label, width, label_style));
+                output.append(plain(text, width, value_style));
+            }
+        }
+        output
+    };
+    // 轴以外至少留四列。给定上界不足时也保留数值，避免多个长条被截成等长。
+    if chart_width < gutter + 5 || peak > max {
+        return as_values(output);
     }
     // 1 行 x 轴 + 1 行刻度 + 至少 2 行绘图区；该高度下每条 bar 正好 1 行。
     let height = (entries.len() + 2).max(4);
@@ -520,7 +621,6 @@ fn bar_chart(
         .max(max)
         .theme(theme_for(theme))
         .render(chart_area, &mut buffer);
-    let label_style = Style::default().fg(theme.component.markdown.text);
     for (row, (label, _, text)) in entries.iter().enumerate() {
         // y 标签右对齐到轴列，数值列右对齐，与旧渲染器的空格补齐行为一致。
         buffer.set_string(
@@ -535,16 +635,7 @@ fn bar_chart(
     if (gutter..chart_width)
         .all(|x| (0..height).all(|y| buffer[(x as u16, y as u16)].symbol() == " "))
     {
-        return muted_error("bar chart needs more width", width, theme);
-    }
-    let heading = Style::default()
-        .fg(theme.semantic.accent)
-        .add_modifier(Modifier::BOLD);
-    let mut output = GenUiRender::default();
-    if let Some(title) = props.get("title").and_then(Value::as_str)
-        && !title.is_empty()
-    {
-        output.append(plain(title, width, heading));
+        return as_values(output);
     }
     output.lines.extend(buffer_to_lines(&buffer, area));
     output
@@ -554,18 +645,22 @@ fn sparkline(
     props: &serde_json::Map<String, Value>,
     width: usize,
     theme: &ThemeDefinition,
+    partial: bool,
 ) -> GenUiRender {
     let Some(values) = props.get("values").and_then(Value::as_array) else {
+        if partial {
+            return GenUiRender::default();
+        }
         return muted_error("sparkline needs a values array", width, theme);
     };
-    if values.is_empty() {
-        return muted_error("sparkline needs at least one value", width, theme);
-    }
     if values.len() > 4096 {
         return muted_error("sparkline supports at most 4096 values", width, theme);
     }
     let mut numbers = Vec::with_capacity(values.len());
     for value in values {
+        if partial && value.is_null() {
+            break;
+        }
         let Some(number) = value.as_f64() else {
             return muted_error("sparkline values must be numbers", width, theme);
         };
@@ -574,157 +669,75 @@ fn sparkline(
         }
         numbers.push(number);
     }
+    let Some(last) = values[..numbers.len()].last() else {
+        return if partial {
+            GenUiRender::default()
+        } else {
+            muted_error("sparkline needs at least one value", width, theme)
+        };
+    };
     let label = props
         .get("label")
         .and_then(Value::as_str)
         .map(|label| sanitize(label).replace('\n', " "))
         .unwrap_or_default();
-    let prefix = if label.is_empty() {
-        String::new()
-    } else {
-        format!("{label}  ")
-    };
-    let last = values.last().map(display_value).unwrap_or_default();
-    let suffix = format!("  {last}");
-    let available = width.saturating_sub(prefix.width() + suffix.width());
-    if available < 2 {
-        return muted_error("sparkline needs more width", width, theme);
+    if label.len() > MAX_CHART_LABEL_BYTES {
+        return muted_error("sparkline label exceeds rendering limit", width, theme);
     }
-    let visible = &numbers[numbers.len().saturating_sub(available)..];
-    // tui-chart 每个数据点占一列；按点数给宽度，末值才会紧跟图形而不是被推到行尾。
-    let area = Rect::new(0, 0, visible.len() as u16, 1);
+    let last = display_value(last);
+    let suffix = format!("  {last}");
+    // tui-chart 会按区域宽度取最后 N 点再定标。先画全序列，再按终端列切行，
+    // 让早期峰值和各行的比例在缩放后仍与完整图一致。
+    let area = Rect::new(0, 0, numbers.len() as u16, 1);
     let mut buffer = Buffer::empty(area);
-    Sparkline::new(visible.iter().copied())
+    Sparkline::new(numbers)
         .theme(theme_for(theme))
         .render(area, &mut buffer);
-    let mut spans = vec![Span::styled(
-        prefix,
-        Style::default().fg(theme.component.markdown.text),
-    )];
-    if let Some(line) = buffer_to_lines(&buffer, area).into_iter().next() {
-        spans.extend(line.spans);
+    let body = Style::default().fg(theme.component.markdown.text);
+    let value_style = Style::default().fg(theme.semantic.text.muted);
+    let mut output = GenUiRender::default();
+    let inline = label.width() + 2 + buffer.content.len() + suffix.width() <= width;
+    if !label.is_empty() && !inline {
+        output.append(plain(&label, width, body));
     }
-    spans.push(Span::styled(
-        suffix,
-        Style::default().fg(theme.semantic.text.muted),
-    ));
-    GenUiRender {
-        lines: vec![Line::from(spans)],
-        buttons: vec![],
+    // 默认 Bar 样式的每个点占一格，整条序列使用同一主题色。
+    for row in buffer.content.chunks(width) {
+        let glyphs: String = row.iter().map(|cell| cell.symbol()).collect();
+        let mut line = Line::from(Span::styled(glyphs, row[0].style()));
+        if !label.is_empty() && inline {
+            line.spans
+                .insert(0, Span::styled(format!("{label}  "), body));
+        }
+        output.lines.push(line);
     }
+    if let Some(line) = output.lines.last_mut()
+        && line.width() + suffix.width() <= width
+    {
+        line.spans.push(Span::styled(suffix, value_style));
+    } else {
+        output.append(plain(&last, width, value_style));
+    }
+    output
 }
 
-fn table(
-    props: &serde_json::Map<String, Value>,
+fn field_row(
+    key: &str,
+    value: &str,
     width: usize,
+    style: Style,
     theme: &ThemeDefinition,
 ) -> GenUiRender {
-    let columns = props
-        .get("columns")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let rows = props
-        .get("rows")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    // 既有表格适配器内部使用 u16 几何，先限制模型输入，避免缓冲区面积及高度溢出。
-    if columns.is_empty()
-        || columns.len() > 32
-        || columns.len() > width.saturating_sub(1) / 4
-        || rows.len() > 256
-    {
-        return muted_error(
-            "table dimensions exceed available rendering space",
-            width,
-            theme,
-        );
+    let key = format!("{}: ", sanitize(key));
+    if key.width() + value.width() > width || key.contains('\n') || value.contains('\n') {
+        return plain(&format!("{key}{value}"), width, style);
     }
-    let mut bytes = 0usize;
-    let headers: Vec<_> = columns
-        .iter()
-        .map(|value| {
-            let text = display_value(value);
-            bytes = bytes.saturating_add(text.len());
-            vec![Span::raw(text)]
-        })
-        .collect();
-    let rows: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            (0..columns.len())
-                .map(|column| {
-                    let text = row
-                        .as_array()
-                        .and_then(|row| row.get(column))
-                        .map(display_value)
-                        .unwrap_or_default();
-                    bytes = bytes.saturating_add(text.len());
-                    vec![Span::raw(text)]
-                })
-                .collect()
-        })
-        .collect();
-    if bytes > 16_384 {
-        return muted_error("table contents exceed rendering limit", width, theme);
+    GenUiRender {
+        lines: vec![Line::from(vec![
+            Span::styled(key, Style::default().fg(theme.semantic.text.muted)),
+            Span::styled(value.to_owned(), style),
+        ])],
+        buttons: vec![],
     }
-    let budget = width.saturating_sub(columns.len() * 3 + 1);
-    let per_column = (budget / columns.len()).max(1);
-    let data = TableData {
-        col_widths: (0..columns.len())
-            .map(|column| {
-                headers[column][0]
-                    .content
-                    .width()
-                    .max(
-                        rows.iter()
-                            .map(|row: &Vec<Vec<Span<'static>>>| row[column][0].content.width())
-                            .max()
-                            .unwrap_or(0),
-                    )
-                    .max(1)
-                    .min(per_column)
-            })
-            .collect(),
-        headers,
-        rows,
-        alignments: vec![pulldown_cmark_012::Alignment::Left; columns.len()],
-    };
-    let row_height = |row: &[Vec<Span<'static>>]| {
-        row.iter()
-            .map(|cell| {
-                cell.iter()
-                    .map(|span| span.content.chars().count())
-                    .sum::<usize>()
-                    .max(1)
-            })
-            .max()
-            .unwrap_or(1)
-    };
-    let height = row_height(&data.headers)
-        .saturating_add(data.rows.iter().map(|row| row_height(row)).sum::<usize>())
-        .saturating_add(data.rows.len())
-        .saturating_add(3);
-    if height > 4096 || width.saturating_mul(height) > 262_144 {
-        return muted_error("table buffer exceeds rendering limit", width, theme);
-    }
-    let mut table_theme = TableTheme::from_palette(&theme.to_palette());
-    table_theme.row_style = Style::default().fg(theme.component.markdown.text);
-    let mut output = GenUiRender::default();
-    if let Some(title) = props.get("title").and_then(Value::as_str) {
-        output.append(plain(
-            title,
-            width,
-            Style::default()
-                .fg(theme.semantic.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    output
-        .lines
-        .extend(table_data_to_lines(&data, &table_theme, width));
-    output
 }
 
 fn display_value(value: &Value) -> String {
@@ -737,32 +750,55 @@ fn display_value(value: &Value) -> String {
 }
 
 fn sanitize(text: &str) -> String {
-    text.chars()
-        .filter(|character| !character.is_control() || *character == '\n')
-        .collect()
+    crate::markdown::safety::sanitize_for_terminal(text).replace('\t', " ")
+}
+
+// Avoid splitting a measurement like "200" across two rows when it fits on
+// the next line. Only oversized words need grapheme-by-grapheme wrapping.
+fn wrap_field(line: &str, width: usize) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    if line.width() <= width {
+        return vec![line.to_owned()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0;
+    for word in line.split_word_bounds() {
+        let size = word.width();
+        if used + size > width && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        if size > width {
+            let mut parts = crate::text::wrap_by_width(word, width);
+            current = parts.pop().unwrap_or_default();
+            lines.extend(parts);
+            used = current.width();
+        } else {
+            current.push_str(word);
+            used += size;
+        }
+    }
+    lines.push(current);
+    lines
 }
 
 fn plain(text: &str, width: usize, style: Style) -> GenUiRender {
     let lines = sanitize(text)
         .split('\n')
-        .flat_map(|line| crate::text::wrap_by_width(line, width.max(1)))
-        .map(|line| Line::from(Span::styled(fit(&line, width), style)))
+        .flat_map(|line| wrap_field(line, width))
+        // A single grapheme can exceed a one-cell pane. Mark the omission.
+        .map(|line| {
+            Line::from(Span::styled(
+                crate::text::truncate_to_width(&line, width),
+                style,
+            ))
+        })
         .collect();
     GenUiRender {
         lines,
         buttons: vec![],
     }
-}
-
-fn fit(text: &str, width: usize) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut used = 0usize;
-    text.graphemes(true)
-        .take_while(|grapheme| {
-            used = used.saturating_add(grapheme.width());
-            used <= width
-        })
-        .collect()
 }
 
 fn muted_error(error: &str, width: usize, theme: &ThemeDefinition) -> GenUiRender {

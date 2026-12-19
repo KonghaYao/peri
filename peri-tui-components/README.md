@@ -121,7 +121,7 @@ The gallery covers `textarea`, `list`, `scrollbar`, `completion` (`@` rows,
 `activity` (running, passed, retry), `review` (edit, new-file, multi-hunk),
 `markdown` (rich text, headings, lists, code, table, image, gen-ui fence,
 streaming), `openui` (stack column/row, card, text, heading, list, table, key-value, progress, divider,
-button, bar chart, sparkline, streaming), `overlay` (confirm and download),
+button, bar chart, sparkline, streaming, release and checks), `overlay` (confirm and download),
 `spinner` (idle, active, tool and shimmer frames), `image` (half-block RGBA gradient),
 `mermaid` (all 33 limu diagram types at fixed 80/40 columns) and `charts`
 — one static frame per
@@ -137,8 +137,11 @@ draggable progress bar — click or drag to seek — prefixed by an `[ auto ]` b
 plays from the current cursor to 100% in three seconds; at 100% it first rewinds to 0
 and replays the whole document. Dragging the bar during playback cancels it immediately.
 Markdown shows complete blocks followed by a growing code block, and the OpenUI
-fence renders its finished components while the unfinished argument degrades to
-a visible `gen-ui:` error until the fence closes. The single `mermaid` story
+fence renders its finished components. The developer preview also shows pending
+parser diagnostics while chat defers those for incomplete expressions. Try
+`./dev-tui.sh --story openui --variant release` for aligned `Changes` and a
+`Callout`, or `--variant checks` for a measured fraction, a responsive table
+and a draft action. Storybook shows the control without sending a message. The single `mermaid` story
 loads its `.mmd` fixtures at compile time and renders all 33 limu-ascii 0.2.2
 diagram types through the same inline engine entry point, at fixed 80- and
 40-column layouts; the page header notes that `mermaid-text` remains only as
