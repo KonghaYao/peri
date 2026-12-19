@@ -30,7 +30,7 @@ use popup::{apply_slash_selection, build_slash_items, detect_slash_token};
 #[cfg(test)]
 use ratatui_kit::ratatui::text::Line;
 #[cfg(test)]
-use render::{build_session_title_line, readable_fg, stable_hash, truncate_title_to_width};
+use render::{build_session_title_line, stable_hash, truncate_title_to_width};
 
 #[cfg(test)]
 use crate::kit::message_area::grid::GridSpec;

@@ -3,7 +3,8 @@
 //! 移植自旧 v1 架构 `peri-tui/src/app/text_selection.rs`，简化为仅消息区用。
 //! 新 kit 架构无 wrap_map，直接基于已换行的 `Line<'static>` 做字符级文本提取。
 
-use ratatui::text::{Line, Span};
+use peri_tui_components::selection::{SelectionPoint, highlight_range, highlight_style};
+use ratatui::text::Line;
 
 /// 选区起点的稳定身份：渲染单元 token + 单元内视觉行偏移 + 列。
 ///
@@ -172,14 +173,7 @@ pub fn extract_selected_text(
 
 // ── 选区高亮 ─────────────────────────────────────────────────────────────
 
-/// 选区高亮背景色。
-const SELECTION_BG: ratatui::style::Color = ratatui::style::Color::Rgb(38, 79, 120);
-
-/// 为选区内的行做字符级高亮——首/末行仅 highlight 被选中的列范围，中间行全行。
-///
-/// 返回新的 `Vec<Line>`，对每个字符 span 按选区位置决定是否追加背景色。
-/// 行坐标用 usize（与 `TextSelection` 的视觉行类型一致，内容可超 65535 视觉行），
-/// 列保持 u16（≤ 终端宽度）。当前无生产调用者，仅保持同模块类型对齐。
+/// 在已经换行的内容中高亮选区。保留原行的语法高亮、对齐和修饰符。
 pub fn highlight_selected_lines(
     lines: &[Line<'static>],
     start_row: usize,
@@ -187,83 +181,33 @@ pub fn highlight_selected_lines(
     end_row: usize,
     end_col: u16,
 ) -> Vec<Line<'static>> {
-    let ((sr, sc), (er, ec)) = if (start_row, start_col) <= (end_row, end_col) {
-        ((start_row, start_col), (end_row, end_col))
-    } else {
-        ((end_row, end_col), (start_row, start_col))
-    };
-
-    let er = er.min(lines.len().saturating_sub(1));
-
+    let (start, end) = SelectionPoint::ordered(
+        SelectionPoint::new(start_row, start_col),
+        SelectionPoint::new(end_row, end_col),
+    );
+    let last = end.row.min(lines.len().saturating_sub(1));
+    let theme = peri_theme::atoms::THEME_ATOM.state();
+    let background = theme.read().semantic.surface.selection;
+    let style = highlight_style(background, crate::kit::atoms::TERMINAL_CAPS.get().color);
     lines
         .iter()
         .enumerate()
-        .map(|(i, line)| {
-            if i < sr || i > er {
+        .map(|(row, line)| {
+            if !(start.row..=last).contains(&row) {
                 return line.clone();
             }
             let text = line_to_plain_text(line);
-            // 计算该行被选中的字符范围 [highlight_start_byte, highlight_end_byte)
-            let (h_byte_start, h_byte_end) = if sr == er {
-                // 同行：仅 [sc, ec) 范围
-                let b0 = visual_col_to_byte_offset(&text, sc);
-                let b1 = visual_col_to_byte_offset(&text, ec);
-                (b0, b1)
-            } else if i == sr {
-                // 首行：从 sc 到行尾
-                let b0 = visual_col_to_byte_offset(&text, sc);
-                (b0, text.len())
-            } else if i == er {
-                // 末行：从行首到 ec
-                let b1 = visual_col_to_byte_offset(&text, ec);
-                (0, b1)
+            let begin = if row == start.row {
+                visual_col_to_byte_offset(&text, start.column)
             } else {
-                // 中间行：整行
-                (0, text.len())
+                0
             };
-            // 按 span 重建，对落在 [h_byte_start, h_byte_end) 内的部分追加背景色
-            let mut cur = 0usize;
-            let spans: Vec<Span<'static>> = line
-                .spans
-                .iter()
-                .flat_map(|s| {
-                    let len = s.content.len();
-                    let end = cur + len;
-                    let overlap_start = cur.max(h_byte_start);
-                    let overlap_end = end.min(h_byte_end);
-                    cur = end;
-
-                    if overlap_start >= overlap_end {
-                        // 该 span 完全在选区外
-                        vec![Span::styled(s.content.clone(), s.style)]
-                    } else if overlap_start == cur.saturating_sub(len) && overlap_end == end {
-                        // 该 span 完全在选区内
-                        vec![Span::styled(s.content.clone(), s.style.bg(SELECTION_BG))]
-                    } else {
-                        // 部分重叠：拆成三段（前/中/后），只用选中的中间段加背景色
-                        let mut parts: Vec<Span<'static>> = Vec::new();
-                        let raw: &str = s.content.as_ref();
-                        let base = cur - len;
-                        if overlap_start > base {
-                            parts.push(Span::styled(
-                                raw[..overlap_start - base].to_string(),
-                                s.style,
-                            ));
-                        }
-                        let mid_start = overlap_start - base;
-                        let mid_end = overlap_end - base;
-                        parts.push(Span::styled(
-                            raw[mid_start..mid_end].to_string(),
-                            s.style.bg(SELECTION_BG),
-                        ));
-                        if overlap_end < end {
-                            parts.push(Span::styled(raw[mid_end..].to_string(), s.style));
-                        }
-                        parts
-                    }
-                })
-                .collect();
-            Line::from(spans)
+            let finish = if row == last {
+                visual_col_to_byte_offset(&text, end.column)
+            } else {
+                text.len()
+            };
+            highlight_range(line, begin..finish, style)
         })
         .collect()
 }

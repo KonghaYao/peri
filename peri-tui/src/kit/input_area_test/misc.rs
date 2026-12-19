@@ -81,13 +81,19 @@ fn test_truncate_title_to_width_handles_cjk() {
 }
 
 #[test]
-fn test_readable_fg_contrast() {
+fn session_badge_uses_the_theme_for_both_polarities() {
+    use peri_tui_components::style::badge_style;
     use ratatui::style::Color;
-    // 深底 → 白字；浅底 → 黑字
-    assert_eq!(super::readable_fg(Color::Rgb(18, 52, 26)), Color::White);
-    assert_eq!(super::readable_fg(Color::Rgb(240, 215, 205)), Color::Black);
-    // 非 RGB（如 Reset）fallback 白字
-    assert_eq!(super::readable_fg(Color::Reset), Color::White);
+    for theme in [
+        peri_theme::builtin::dark_theme(),
+        peri_theme::builtin::light_theme(),
+    ] {
+        let text = theme.semantic.text.primary;
+        let surface = theme.semantic.surface.popup;
+        assert_eq!(badge_style(surface, &theme).fg, Some(text));
+        assert_eq!(badge_style(text, &theme).fg, Some(surface));
+        assert_eq!(badge_style(Color::Reset, &theme).fg, Some(text));
+    }
 }
 
 /// 点击 chat entry 展开后直接键入：清除 FOCUSED_ENTRY，Enter 才能回到提交语义。

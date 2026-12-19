@@ -26,7 +26,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{
     apply_slash_selection, build_session_title_line, build_slash_items, clicked_visual_row,
     confirm_outcome, detect_slash_token, effective_max_editor_rows, exit_entry_focus_on_edit,
-    readable_fg, reset_submit_side_effect_state, stable_hash, submit_text, truncate_title_to_width,
+    reset_submit_side_effect_state, stable_hash, submit_text, truncate_title_to_width,
 };
 
 mod chrome_render;

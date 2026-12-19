@@ -831,3 +831,24 @@ fn mouse_click_chain_locates_the_plan_in_the_cron_panel() {
 
     *CRON_LOCATE_JOB_ID.state().write() = previous_locate;
 }
+
+#[test]
+fn execution_rows_follow_the_injected_theme_and_error_has_priority() {
+    let mut entry = display_entry("task", "shell");
+    let mut sem = peri_theme::builtin::light_theme().semantic;
+    sem.status.running = ratatui::style::Color::Indexed(245);
+    for (active, tool, failed, symbol, color) in [
+        (true, None, false, "◎", sem.status.warning),
+        (true, Some("Read"), false, "●", sem.status.running),
+        (false, Some("Read"), false, "✔", sem.status.success),
+        (true, Some("Read"), true, "✗", sem.status.error),
+    ] {
+        entry.is_active = active;
+        entry.current_tool = tool.map(str::to_owned);
+        entry.is_error = failed;
+        let line = super::render_entry_line(&entry, entry.created_at, 40, &sem);
+        assert_eq!(line.spans[0].content, symbol);
+        assert_eq!(line.spans[0].style.fg, Some(color));
+        assert_eq!(line.spans.last().unwrap().style.fg, Some(sem.text.muted));
+    }
+}

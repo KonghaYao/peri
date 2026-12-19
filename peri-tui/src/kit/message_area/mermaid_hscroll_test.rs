@@ -308,10 +308,10 @@ fn painted_bar_matches_hit_geometry_and_drags_to_both_ends() {
     );
 
     // 绘制与命中同源：每个轨道格的 thumb 背景必须与 HorizontalBar 一致。
-    let dim = THEME_ATOM.state().read().semantic.text.dim;
+    let thumb = harness.context.env.theme.component.scrollbar.thumb;
     for cell in 0..bar.track {
         let column = hit.x_start + 1 + cell as u16;
-        let painted = buffer[(column, bar_row)].bg == dim;
+        let painted = buffer[(column, bar_row)].bg == thumb;
         let expected = (bar.thumb_start..bar.thumb_start + bar.thumb_len).contains(&cell);
         assert_eq!(painted, expected, "track cell {cell}");
     }

@@ -17,7 +17,6 @@ use ratatui_kit::crossterm::event::MouseEvent;
 use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Rect;
-use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
 
@@ -269,23 +268,8 @@ pub fn ConfirmPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
     }
 
-    let frame = OverlayFrame::new(Line::from(i18n::tr("popup-confirm-title")))
-        .border(Style::new().fg(popup_tokens.border))
-        .title_style(Style::new().fg(popup_tokens.action_primary).bold());
-    let text_render = ratatui_kit::ratatui::widgets::Paragraph::new(
-        ratatui_kit::ratatui::text::Text::from(lines),
-    )
-    .block(frame.widget());
-
-    element!(
-        View(
-            flex_direction: ratatui_kit::ratatui::layout::Direction::Vertical,
-            width: ratatui_kit::ratatui::layout::Constraint::Fill(1),
-            height: ratatui_kit::ratatui::layout::Constraint::Fill(1),
-        ) {
-            Text(text: text_render)
-        }
-    )
+    let frame = OverlayFrame::themed(i18n::tr("popup-confirm-title"), &guard);
+    super::popup_text_shell(frame, lines)
 }
 pub(crate) fn execute_confirm_action(
     action: &ConfirmAction,

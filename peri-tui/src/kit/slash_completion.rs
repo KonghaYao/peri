@@ -15,9 +15,7 @@ use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
-use ratatui_kit::ratatui::style::Modifier;
 use ratatui_kit::ratatui::style::Style;
-use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
 
@@ -27,7 +25,7 @@ use crate::kit::inline_nav::InlineNavAction;
 use crate::kit::slash_projection::ArgsSchema;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
-use peri_tui_components::completion::{CompletionPopup, CompletionRow, CompletionStyles};
+use peri_tui_components::completion::{CompletionPopup, CompletionRow};
 use peri_tui_components::panel_mouse::AreaTracker;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +200,7 @@ pub fn SlashCompletion(
     props: &SlashCompletionProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_atom(&THEME_ATOM);
     let selection = hooks.use_atom(&SLASH_SELECTED_INDEX);
 
     let filtered = filter_slash_items(&props.items, &props.prefix);
@@ -221,29 +220,17 @@ pub fn SlashCompletion(
 
     // 绘制与命中共用同一次视口计算（候选变化/缩放后由下一帧整体重建）。
     let popup = {
-        let state = THEME_ATOM.state();
-        let guard = state.read();
-        let popup_tokens = &guard.component.popup;
-        CompletionPopup {
-            rows: slash_rows(&filtered, &guard.semantic),
-            selected: *selection.read(),
-            height: popup_tokens.inline_height,
-            title: Line::from(i18n::tr_args(
+        let guard = theme.read();
+        CompletionPopup::themed(
+            &guard,
+            i18n::tr_args(
                 "slash-completion-title",
                 &[("name".to_string(), FluentValue::from(props.prefix.as_str()))],
-            ))
-            .fg(popup_tokens.action_primary)
-            .bold(),
-            empty_text: Line::from(i18n::tr("common-no-matches")),
-            styles: CompletionStyles {
-                border: popup_tokens.border,
-                selected_label: Style::default()
-                    .fg(popup_tokens.selected_fg)
-                    .add_modifier(Modifier::BOLD),
-                selected_detail: Style::default().fg(popup_tokens.selected_fg),
-                empty: Style::default().fg(guard.semantic.text.muted),
-            },
-        }
+            ),
+            i18n::tr("common-no-matches"),
+            slash_rows(&filtered, &guard.semantic),
+            *selection.read(),
+        )
     };
     let popup_h = popup.height;
     let hit_layout = popup.hit_layout();
@@ -365,6 +352,8 @@ mod tests {
     fn semantic() -> peri_theme::semantic::SemanticTokens {
         dark_theme().semantic
     }
+
+    use peri_tui_components::completion::CompletionStyles;
 
     fn test_styles() -> CompletionStyles {
         CompletionStyles {

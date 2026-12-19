@@ -399,8 +399,8 @@ pub fn OAuthPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         },
     );
 
-    let popup_tokens = &theme_def.read().component.popup;
     let guard = theme_def.read();
+    let popup_tokens = &guard.component.popup;
     let semantic = &guard.semantic;
     let sel_bg = semantic.surface.selection;
     // 绘制与 `content_rows`（鼠标命中）共用同一宽度；首帧未测量时用兜底值。
@@ -491,7 +491,8 @@ pub fn OAuthPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         None => " OAuth Authorization ".to_string(),
     };
 
-    popup_text_shell!(title, popup_tokens.action_primary, lines)
+    let frame = super::OverlayFrame::themed(title, &guard);
+    super::popup_text_shell(frame, lines)
 }
 
 /// I20-D：用系统命令打开 auth_url——best-effort。

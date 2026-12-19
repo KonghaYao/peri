@@ -16,7 +16,7 @@ use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
 use ratatui_kit::ratatui::style::Color;
-use ratatui_kit::ratatui::style::Modifier;
+#[cfg(test)]
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
@@ -26,9 +26,7 @@ use crate::i18n;
 use crate::kit::inline_nav::InlineNavAction;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
-use peri_tui_components::completion::{
-    CompletionPopup, CompletionRow, CompletionStyles, MAX_CANDIDATES,
-};
+use peri_tui_components::completion::{CompletionPopup, CompletionRow, MAX_CANDIDATES};
 use peri_tui_components::panel_mouse::AreaTracker;
 
 #[derive(Default, Props)]
@@ -108,6 +106,7 @@ fn run_confirm<T: Clone>(
 
 #[component]
 pub fn MentionPopup(props: &MentionPopupProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_atom(&THEME_ATOM);
     let selection = hooks.use_atom(&MENTION_SELECTED_INDEX);
 
     let filtered = mention_candidates(&props.items, &props.prefix);
@@ -123,41 +122,20 @@ pub fn MentionPopup(props: &MentionPopupProps, mut hooks: Hooks) -> impl Into<An
         area = tracker.rect;
     }
 
-    let (popup_h, title_style, styles, label_color) = {
-        let state = THEME_ATOM.state();
-        let guard = state.read();
-        let popup_tokens = &guard.component.popup;
-        (
-            popup_tokens.inline_height,
-            Style::default()
-                .fg(popup_tokens.action_primary)
-                .add_modifier(Modifier::BOLD),
-            CompletionStyles {
-                border: popup_tokens.border,
-                selected_label: Style::default()
-                    .fg(popup_tokens.selected_fg)
-                    .add_modifier(Modifier::BOLD),
-                selected_detail: Style::default().fg(popup_tokens.selected_fg),
-                empty: Style::default().fg(guard.semantic.text.muted),
-            },
-            guard.semantic.text.primary,
+    let popup = {
+        let guard = theme.read();
+        CompletionPopup::themed(
+            &guard,
+            i18n::tr_args(
+                "mention-popup-title",
+                &[("name".to_string(), FluentValue::from(props.prefix.as_str()))],
+            ),
+            i18n::tr("common-no-matches"),
+            mention_rows(&filtered, guard.semantic.text.primary),
+            *selection.read(),
         )
     };
-
-    let rows = mention_rows(&filtered, label_color);
-    let popup = CompletionPopup {
-        rows,
-        selected: *selection.read(),
-        height: popup_h,
-        title: Line::from(i18n::tr_args(
-            "mention-popup-title",
-            &[("name".to_string(), FluentValue::from(props.prefix.as_str()))],
-        ))
-        .patch_style(title_style),
-        empty_text: Line::from(i18n::tr("common-no-matches")),
-        styles,
-    };
-    // 绘制与命中共用同一次视口计算（候选变化/缩放后由下一帧整体重建）。
+    let popup_h = popup.height;
     let hit_layout = popup.hit_layout();
 
     hooks.use_event_handler_with_options(
@@ -261,6 +239,8 @@ mod tests {
     fn items(count: usize) -> Vec<String> {
         (0..count).map(|i| format!("src/file-{i:02}.rs")).collect()
     }
+
+    use peri_tui_components::completion::CompletionStyles;
 
     fn test_styles() -> CompletionStyles {
         CompletionStyles {
