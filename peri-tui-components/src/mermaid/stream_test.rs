@@ -305,12 +305,15 @@ fn mode_detection_requires_a_complete_header_line() {
     );
     assert_eq!(detect_mode("packet-beta\n", false), DiagramMode::Packet);
     assert_eq!(detect_mode("block-beta\n", false), DiagramMode::Block);
-    assert_eq!(detect_mode("radar-beta\n", false), DiagramMode::SourceOnly);
+    assert_eq!(detect_mode("radar-beta\n", false), DiagramMode::Radar);
+    assert_eq!(detect_mode("treeView-beta\n", false), DiagramMode::TreeView);
     for mode in [
         DiagramMode::State,
         DiagramMode::Pie,
         DiagramMode::GitGraph,
         DiagramMode::Packet,
+        DiagramMode::Radar,
+        DiagramMode::TreeView,
     ] {
         assert!(mode.renders_when_closed(), "{mode:?} 闭合后应交由渲染器");
         assert!(!mode.streams(), "{mode:?} 不支持边生成边预览");
@@ -459,7 +462,7 @@ fn block_and_block_beta_are_recognized_without_streaming() {
     );
 }
 
-/// 13 类新增 limu 图型：关键字按 limu 0.2.1 detect 实际接受的首行。
+/// 13 类新增 limu 图型：关键字按 limu 0.2.2 detect 实际接受的首行。
 #[test]
 fn limu_only_diagrams_are_recognized_by_their_keywords() {
     for (header, expected) in [
@@ -486,15 +489,11 @@ fn limu_only_diagrams_are_recognized_by_their_keywords() {
         ("usecase-beta\n", DiagramMode::UseCase),
         ("venn-beta\n", DiagramMode::Venn),
         ("wardley-beta\n", DiagramMode::Wardley),
+        ("radar-beta\n", DiagramMode::Radar),
+        ("treeView-beta\n", DiagramMode::TreeView),
     ] {
         assert_eq!(detect_mode(header, false), expected, "header {header:?}");
     }
-    // limu-ascii 拒绝、Peri 又不接入的图型保持源码。
-    assert_eq!(detect_mode("radar-beta\n", false), DiagramMode::SourceOnly);
-    assert_eq!(
-        detect_mode("treeView-beta\n", false),
-        DiagramMode::SourceOnly
-    );
     // limu 只接受带 -beta 的 agentflow；裸关键字不能误判为可绘制。
     assert_eq!(detect_mode("agentflow\n", false), DiagramMode::SourceOnly);
     assert_eq!(detect_mode("treemaps\n", false), DiagramMode::SourceOnly);
@@ -502,7 +501,7 @@ fn limu_only_diagrams_are_recognized_by_their_keywords() {
 
 #[test]
 fn limu_only_keywords_keep_their_source_only_case_variants() {
-    // limu 0.2.1 的 detector 大小写敏感；这些输入在识别改宽之前只展示源码。
+    // limu 0.2.2 的 detector 大小写敏感；这些输入在识别改宽之前只展示源码。
     for header in [
         "KANBAN\n",
         "c4context\n",
@@ -517,6 +516,8 @@ fn limu_only_keywords_keep_their_source_only_case_variants() {
         "UseCase-Beta\n",
         "Venn-Beta\n",
         "Wardley-Beta\n",
+        "RADAR-BETA\n",
+        "TreeView-Beta\n",
     ] {
         assert_eq!(
             detect_mode(header, false),
@@ -551,6 +552,8 @@ fn new_limu_diagrams_render_only_after_closure() {
         DiagramMode::UseCase,
         DiagramMode::Venn,
         DiagramMode::Wardley,
+        DiagramMode::Radar,
+        DiagramMode::TreeView,
     ] {
         assert!(!mode.streams(), "{mode:?} 不做流式预览");
         assert!(mode.renders_when_closed(), "{mode:?} 闭合后应排终稿");

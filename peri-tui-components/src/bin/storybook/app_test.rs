@@ -2,16 +2,14 @@ use std::time::{Duration, Instant};
 
 use super::{App, dump_buffer, dump_screen, handle_mouse};
 use crate::stories::{
-    ACCENT, BG, DocumentContent, STORIES, StoryState, document_h_scroll_max, document_line_count,
-    document_lines, document_max_scroll, handle_story_mouse, place_caret,
+    ACCENT, BG, DocumentContent, STORIES, StoryState, document_h_scroll_max, document_lines,
+    document_max_scroll, handle_story_mouse, place_caret,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
-
-use crate::stories::story_policy;
 
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
     MouseEvent {
@@ -908,127 +906,98 @@ fn streaming_auto_plays_to_the_complete_document() {
 }
 
 #[test]
-fn mermaid_static_variants_render_diagrams() {
+fn mermaid_story_is_the_only_mermaid_entry_with_33_limu_variants() {
+    let mermaid_stories: Vec<&str> = STORIES
+        .iter()
+        .filter(|story| story.key.contains("mermaid"))
+        .map(|story| story.key)
+        .collect();
+    assert_eq!(mermaid_stories, ["mermaid"], "只保留一个 Mermaid story");
+    for removed in ["mermaid-matrix", "mermaid-unsupported", "mermaid-compare"] {
+        assert!(
+            STORIES.iter().all(|story| story.key != removed),
+            "{removed} 旧 story 必须移除"
+        );
+    }
     let story = story_index("mermaid");
-    let mut static_variants = 0;
+    assert_eq!(STORIES[story].title, "Mermaid");
+    assert_eq!(STORIES[story].variants.len(), 33, "33 类 limu 图型");
     for (index, variant) in STORIES[story].variants.iter().enumerate() {
         let mut app = App::new(story);
         app.select_variant(index);
-        let source = match &app.state {
-            StoryState::Document {
-                content: DocumentContent::Mermaid { source, .. },
-                ..
-            } => *source,
-            _ => {
-                assert_eq!(
-                    variant.key, "streaming",
-                    "{} 不是 Mermaid 文档",
-                    variant.key
-                );
-                continue;
-            }
-        };
-        static_variants += 1;
-        // 每个静态变体都必须画出字符图：既不能退回源码，也不能走大图概览。
-        let policy = story_policy();
-        let mode = policy.detect_mode(source, true);
         assert!(
-            mode.renders_when_closed(),
-            "{} 的图型 {mode:?} 不可渲染",
+            matches!(
+                &app.state,
+                StoryState::Document {
+                    content: DocumentContent::MermaidMatrix { .. },
+                    ..
+                }
+            ),
+            "{} 必须是 80/40 两档 limu 矩阵文档",
             variant.key
         );
-        let lines = policy
-            .render_inline(source, mode, 200)
-            .unwrap_or_else(|error| panic!("{}: {error}", variant.key))
-            .into_lines();
-        assert!(
-            lines.iter().any(|line| {
-                line.contains('┌')
-                    || line.contains('╭')
-                    || line.contains('├')
-                    || line.contains('└')
-                    || line.contains('●')
-                    || line.contains('█')
-                    || line.contains('│')
-            }),
-            "{} 没有画出字符图:\n{}",
-            variant.key,
-            lines.join("\n")
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("节点")),
-            "{} 退回了概览:\n{}",
-            variant.key,
-            lines.join("\n")
-        );
     }
-    assert_eq!(static_variants, 17, "静态图型覆盖");
 }
 
 #[test]
-fn mermaid_compare_story_renders_limu_frames() {
-    let story = story_index("mermaid-compare");
-    assert_eq!(STORIES[story].variants.len(), 6, "limu 首批与大图变体覆盖");
-    for (index, variant) in STORIES[story].variants.iter().enumerate() {
+fn mermaid_story_renders_real_limu_output_at_both_widths() {
+    let story = story_index("mermaid");
+    for (key, output) in [
+        ("gitGraph", "current branch: main"),
+        ("pie", "Dogs  386  79%"),
+    ] {
+        let variant = variant_index(story, key);
         let mut app = App::new(story);
-        app.select_variant(index);
-        let StoryState::Document {
-            content: DocumentContent::MermaidLimu { source },
-            ..
-        } = &app.state
-        else {
-            panic!("{} 不是 limu 文档", variant.key);
-        };
-        // limu 帧不能退化成源码：这些片段只存在于源码，绘图与说明文案都不会出现。
-        let header = match variant.key {
-            "flowchart" => "subgraph dev[Development]",
-            "sequence" => "participant Shop as Web Shop",
-            "block" => "columns 3",
-            "dense" => "subgraph G01[",
-            "long-workflow" => "N1[\"发现问题\"]",
-            "sequence-long" => "participant UI",
-            other => panic!("未知变体 {other}"),
-        };
-        assert!(!source.is_empty(), "{} 没有源码", variant.key);
-        // dense 的 179 列宽图有较宽左边距，窄屏左端是空白；用宽屏核对帧内容。
-        let width = if variant.key == "dense" { 240 } else { 100 };
-        let screen = dump_screen(&mut app, width, 40);
-        // 与消息区同一内联口径：flowchart 大图走语义概览，非 flowchart 长图
-        // 保留前 20 行并给出「已截断」提示。
-        let expected: &[&str] = match variant.key {
-            "dense" => &["12 组", "144 节点", "175 边"],
-            "long-workflow" => &["72 节点", "71 边"],
-            "sequence-long" => &["已截断", "╭"],
-            _ => &["╭"],
-        };
-        for needle in expected {
-            assert!(
-                screen.contains(needle),
-                "{} 缺少 {needle:?}（内联引擎输出未生效）:\n{screen}",
-                variant.key
-            );
+        app.select_variant(variant);
+        let screen = dump_screen(&mut app, 100, 120);
+        for needle in [
+            &format!("{key} · limu 可画"),
+            "limu @ 80 列",
+            "limu @ 40 列",
+            "结果：",
+            "· limu",
+            "33 类均由 limu 支持",
+            "mermaid-text 仅作为回退引擎",
+            output,
+        ] {
+            assert!(screen.contains(needle), "{key} 缺少 {needle:?}:\n{screen}");
         }
-        assert!(
-            !screen.contains(header),
-            "{} 退回了源码（{header}）:\n{screen}",
-            variant.key
-        );
     }
 }
 
-/// 从已完成文档里取 Mermaid 原文。
-fn mermaid_source(state: &StoryState) -> &'static str {
-    match state {
-        StoryState::Document {
-            content:
-                DocumentContent::Mermaid {
-                    source,
-                    terminal: true,
-                },
-            ..
-        } => source,
-        _ => panic!("expected a finished Mermaid document"),
+#[test]
+fn cli_list_has_single_mermaid_story_and_no_legacy_keys() {
+    let entries: Vec<(&str, &str)> = crate::list_entries().collect();
+    let mermaid_entries: Vec<(&str, &str)> = entries
+        .iter()
+        .copied()
+        .filter(|(story, _)| story.contains("mermaid"))
+        .collect();
+    assert_eq!(mermaid_entries.len(), 33, "--list 中 mermaid 变体数");
+    assert!(mermaid_entries.iter().all(|(story, _)| *story == "mermaid"));
+    for removed in ["mermaid-matrix", "mermaid-unsupported", "mermaid-compare"] {
+        assert!(
+            entries.iter().all(|(story, _)| *story != removed),
+            "--list 不得出现旧 story {removed}"
+        );
     }
+    let mut stories: Vec<&str> = entries.iter().map(|(story, _)| *story).collect();
+    stories.sort_unstable();
+    stories.dedup();
+    assert_eq!(
+        stories
+            .iter()
+            .filter(|story| story.contains("mermaid"))
+            .count(),
+        1,
+        "--list 只出现一个 mermaid story"
+    );
+    assert_eq!(stories.len(), STORIES.len(), "--list 与注册表一致");
+    let mut keys: Vec<&str> = STORIES.iter().map(|story| story.key).collect();
+    keys.sort_unstable();
+    let len = keys.len();
+    keys.dedup();
+    assert_eq!(keys.len(), len, "story key 不得重复");
 }
 
 fn h_scroll(state: &StoryState) -> usize {
@@ -1042,48 +1011,6 @@ fn row_text(buf: &ratatui::buffer::Buffer, area: Rect, row: u16) -> String {
     (area.left()..area.right())
         .map(|x| buf[(x, row)].symbol())
         .collect()
-}
-
-#[test]
-fn mermaid_diagrams_keep_their_rendered_width_instead_of_wrapping() {
-    let story = story_index("mermaid");
-    for (index, variant) in STORIES[story].variants.iter().enumerate() {
-        if variant.key == "streaming" {
-            continue;
-        }
-        let mut app = App::new(story);
-        app.select_variant(index);
-        let source = mermaid_source(&app.state);
-        let content = DocumentContent::Mermaid {
-            source,
-            terminal: true,
-        };
-        // 足够高，纵向滚动条不会参与；行数只能来自渲染器本身。
-        let (width, height) = (80, 200);
-        let policy = story_policy();
-        let mode = policy.detect_mode(source, true);
-        let frame = policy
-            .render_final(source, mode, width)
-            .unwrap_or_else(|error| panic!("{}: {error}", variant.key));
-        assert_eq!(
-            document_line_count(content, width, height),
-            frame.lines().len(),
-            "{} 的字符图不能折行",
-            variant.key
-        );
-        let widest = frame
-            .lines()
-            .iter()
-            .map(|line| ratatui::text::Line::from(line.as_str()).width())
-            .max()
-            .unwrap_or(0);
-        assert_eq!(
-            document_h_scroll_max(content, width, height),
-            widest.saturating_sub(width),
-            "{} 的横向溢出量应等于最宽行与列宽之差",
-            variant.key
-        );
-    }
 }
 
 #[test]
@@ -1248,96 +1175,6 @@ fn markdown_documents_stay_wrapped_without_a_horizontal_bar() {
     crate::stories::render_story(&mut app.state, area, &mut buf);
     let bottom = row_text(&buf, area, area.bottom() - 1);
     assert!(!bottom.contains('◄'), "Markdown 不应出现横向滚动条");
-}
-
-#[test]
-fn mermaid_streaming_shows_tail_and_uses_shared_mouse_playback() {
-    use crate::stories::streaming::{autoplay, is_animating, test_progress_layout, tick_at};
-
-    let mut app = streaming_app("mermaid");
-    let initial = dump_screen(&mut app, 100, 32);
-    assert_eq!(initial, dump_screen(&mut streaming_app("mermaid"), 100, 32));
-    assert!(initial.contains("客户端"), "已确认的边应显示字符图");
-    assert!(initial.contains("未确认源码"));
-    assert!(initial.contains("Gateway --> Worker[工作线程]"));
-    assert!(initial.contains("未闭合"));
-
-    let area = app.metrics.story_area;
-    let (auto, bar, _) = test_progress_layout(area);
-    let auto = auto.expect("默认宽度显示 auto 按钮");
-    let click = mouse(MouseEventKind::Down(MouseButton::Left), auto.x, auto.y);
-    handle_mouse(&mut app, click);
-    let play = autoplay(&app.state).expect("点击后开始播放");
-    tick_at(&mut app.state, play.start + Duration::from_secs(3));
-    let (cursor, source) = streaming_cursor(&app);
-    assert_eq!(cursor, source.len());
-    assert!(!is_animating(&app.state));
-    let final_screen = dump_screen(&mut app, 100, 32);
-    assert!(final_screen.contains("100%"));
-    assert!(final_screen.contains("字符图"));
-    assert!(!final_screen.contains("未确认源码"));
-
-    handle_mouse(&mut app, click);
-    assert!(is_animating(&app.state));
-    handle_mouse(
-        &mut app,
-        mouse(MouseEventKind::Down(MouseButton::Left), bar.x, bar.y),
-    );
-    assert!(!is_animating(&app.state), "轨道按下立即取消播放");
-    handle_mouse(
-        &mut app,
-        mouse(
-            MouseEventKind::Drag(MouseButton::Left),
-            bar.right() - 1,
-            bar.y,
-        ),
-    );
-    handle_mouse(
-        &mut app,
-        mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            bar.right() - 1,
-            bar.y,
-        ),
-    );
-    assert_eq!(streaming_cursor(&app).0, source.len());
-    assert_eq!(dump_screen(&mut app, 100, 32), final_screen);
-}
-
-#[test]
-fn streaming_mermaid_horizontal_thumb_drags_without_touching_progress() {
-    let mut app = streaming_app("mermaid");
-    // 首帧渲染填充 story_area；60 列窗口的预览区只有 28 列，
-    // 中途字符图会溢出，底部出现横向滚动条。
-    let _ = dump_screen(&mut app, 60, 32);
-    let area = app.metrics.story_area;
-    let (cursor_before, source, ..) = streaming_cursor(&app);
-
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut buf);
-    let bar_row = (area.top()..area.bottom())
-        .find(|&row| row_text(&buf, area, row).contains('◄'))
-        .expect("流式字符图应有横向滚动条");
-    assert_eq!(streaming_h_scroll(&app), 0);
-
-    // 按在轨道右端：thumb 跳到最右；拖回左端必须真的改变横向偏移。
-    let press = mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        area.right() - 3,
-        bar_row,
-    );
-    handle_mouse(&mut app, press);
-    let grabbed = streaming_h_scroll(&app);
-    assert!(grabbed > 0, "按在轨道右端应跳到最右");
-    let drag = mouse(MouseEventKind::Drag(MouseButton::Left), area.x + 1, bar_row);
-    handle_mouse(&mut app, drag);
-    assert!(streaming_h_scroll(&app) < grabbed, "拖回左端应减小横向偏移");
-    handle_mouse(
-        &mut app,
-        mouse(MouseEventKind::Up(MouseButton::Left), area.x + 1, bar_row),
-    );
-    // 横向拖拽不掺和进度：光标一动不动。
-    assert_eq!(streaming_cursor(&app), (cursor_before, source));
 }
 
 #[test]
@@ -1514,13 +1351,6 @@ fn streaming_progress(app: &App) -> (usize, &'static str, usize, Option<usize>) 
         document.scroll(),
         document.pressed_button(),
     )
-}
-
-fn streaming_h_scroll(app: &App) -> usize {
-    let StoryState::Streaming(document) = &app.state else {
-        panic!("expected streaming state");
-    };
-    document.h_scroll()
 }
 
 fn progress_label(cursor: usize, source: &str) -> String {
@@ -2170,6 +2000,228 @@ fn selecting_a_variant_scrolls_it_into_view() {
     let rows = app.metrics.variant_rows;
     assert!(30 >= app.metrics.variant_first);
     assert!(30 < app.metrics.variant_first + rows.height as usize);
+}
+
+/// 默认 100x32 下 mermaid 侧栏溢出：必须有滚动指示，滚轮能到达并选中 gitGraph。
+#[test]
+fn mermaid_matrix_sidebar_indicates_overflow_and_wheel_selects_git_graph() {
+    let story = story_index("mermaid");
+    let git = variant_index(story, "gitGraph");
+    let mut app = App::new(story);
+    let _ = dump_screen(&mut app, 100, 32);
+    assert!(
+        app.metrics.nav_max_scroll > 0,
+        "长变体列表应溢出 100x32 侧栏"
+    );
+    assert!(app.metrics.nav_scrollbar, "溢出时必须显示滚动指示");
+
+    let nav = app.metrics.nav_area;
+    let buffer = dump_buffer(&mut app, 100, 32);
+    let scroll_x = nav.right() - 2;
+    assert_eq!(buffer[(scroll_x, nav.y + 1)].symbol(), "▲");
+    assert_eq!(buffer[(scroll_x, nav.bottom() - 2)].symbol(), "▼");
+    // 文字区让出的滚动列不得覆盖右边框与 variant 计数。
+    assert_eq!(buffer[(nav.right() - 1, nav.y + 1)].symbol(), "│");
+
+    assert!(
+        git >= app.metrics.variant_first + usize::from(app.metrics.variant_rows.height),
+        "gitGraph 初始应在首屏之外"
+    );
+    let mut wheel_steps = 0;
+    while !(git >= app.metrics.variant_first
+        && git < app.metrics.variant_first + usize::from(app.metrics.variant_rows.height))
+    {
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::ScrollDown, nav.x + 1, nav.y + 1),
+        );
+        let _ = dump_buffer(&mut app, 100, 32);
+        wheel_steps += 1;
+        assert!(
+            wheel_steps <= app.current().variants.len(),
+            "滚轮应能滚动到 gitGraph"
+        );
+    }
+    assert!(wheel_steps > 0);
+    assert!(dump_screen(&mut app, 100, 32).contains("gitGraph"));
+
+    let rows = app.metrics.variant_rows;
+    let y = rows.y + (git - app.metrics.variant_first) as u16;
+    handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), rows.x + 1, y),
+    );
+    assert_eq!(app.variant, git);
+    let selected = dump_screen(&mut app, 100, 32);
+    assert!(selected.contains("▸ gitGraph"), "{selected}");
+}
+
+/// 侧栏能容纳全部条目时不显示滚动指示。
+#[test]
+fn tall_sidebar_hides_scroll_indicator() {
+    let story = story_index("mermaid");
+    let mut app = App::new(story);
+    let _ = dump_screen(&mut app, 100, 80);
+    assert_eq!(app.metrics.nav_max_scroll, 0);
+    assert!(!app.metrics.nav_scrollbar);
+
+    let buffer = dump_buffer(&mut app, 100, 80);
+    let nav = app.metrics.nav_area;
+    let scroll_x = nav.right() - 2;
+    for y in (nav.y + 1)..(nav.bottom() - 1) {
+        let symbol = buffer[(scroll_x, y)].symbol();
+        assert!(
+            symbol != "▲" && symbol != "▼",
+            "无溢出时不得绘制滚动箭头 (y={y}, symbol={symbol:?})"
+        );
+    }
+}
+
+fn assert_variant_visible(app: &App, variant: usize) {
+    let rows = app.metrics.variant_rows;
+    assert!(
+        variant >= app.metrics.variant_first
+            && variant < app.metrics.variant_first + usize::from(rows.height),
+        "variant {variant} 不在可见范围 {}..{}",
+        app.metrics.variant_first,
+        app.metrics.variant_first + usize::from(rows.height)
+    );
+}
+
+/// Down 逐项移动、PageDown 按视口翻页，都能把 gitGraph 滚入视口并选中。
+#[test]
+fn keyboard_navigation_reaches_git_graph() {
+    let story = story_index("mermaid");
+    let git = variant_index(story, "gitGraph");
+
+    let mut app = App::new(story);
+    let _ = dump_screen(&mut app, 100, 32);
+    for _ in 0..app.current().variants.len() {
+        if app.variant == git {
+            break;
+        }
+        assert!(!super::handle_app_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+        ));
+        let _ = dump_screen(&mut app, 100, 32);
+    }
+    assert_eq!(app.variant, git, "Down 应能到达 gitGraph");
+    assert_variant_visible(&app, git);
+    assert!(dump_screen(&mut app, 100, 32).contains("▸ gitGraph"));
+
+    let mut app = App::new(story);
+    let _ = dump_screen(&mut app, 100, 32);
+    assert!(!super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)
+    ));
+    let _ = dump_screen(&mut app, 100, 32);
+    assert!(app.variant > 0, "PageDown 必须翻过首屏");
+    for _ in 0..app.current().variants.len() {
+        if app.variant == git {
+            break;
+        }
+        let code = if app.variant < git {
+            KeyCode::Down
+        } else {
+            KeyCode::Up
+        };
+        assert!(!super::handle_app_key(
+            &mut app,
+            KeyEvent::new(code, KeyModifiers::NONE)
+        ));
+        let _ = dump_screen(&mut app, 100, 32);
+    }
+    assert_eq!(app.variant, git, "PageDown 后应能到达 gitGraph");
+    assert_variant_visible(&app, git);
+}
+
+/// Tab 在 story 列表与当前 story 的 variant 列表之间切换方向键焦点。
+#[test]
+fn tab_switches_focus_between_stories_and_variants() {
+    let list = story_index("list");
+    let mut app = App::new(list);
+    let _ = dump_screen(&mut app, 100, 32);
+    assert!(!super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+    ));
+    assert_eq!(
+        (app.story, app.variant),
+        (list, 1),
+        "默认焦点在 variant 列表"
+    );
+
+    assert!(!super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+    ));
+    assert!(!super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+    ));
+    let _ = dump_screen(&mut app, 100, 32);
+    assert_eq!(
+        (app.story, app.variant),
+        (list + 1, 0),
+        "story 焦点下 Down 切换 story"
+    );
+
+    assert!(!super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+    ));
+    assert!(!super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+    ));
+    assert_eq!((app.story, app.variant), (list + 1, 1));
+}
+
+/// TextArea 聚焦时方向键、翻页键与 Tab 都归编辑器，不移动侧栏或切换视图。
+#[test]
+fn focused_textarea_keeps_editing_keys_over_sidebar_navigation() {
+    let mut app = App::start(0, 1);
+    let _ = dump_buffer(&mut app, 100, 32);
+    let before = (app.story, app.variant, app.nav_scroll);
+    for key in [
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+    ] {
+        assert!(
+            !super::handle_app_key(&mut app, key),
+            "{key:?} 在聚焦 TextArea 中不得退出或切换侧栏"
+        );
+    }
+    assert_eq!(
+        (app.story, app.variant, app.nav_scroll),
+        before,
+        "聚焦 TextArea 时侧栏状态不得变化"
+    );
+    let StoryState::TextArea {
+        editor, focused, ..
+    } = &app.state
+    else {
+        panic!("expected textarea state");
+    };
+    assert!(*focused);
+    assert_eq!(editor.text, "a\nb    q");
+
+    assert!(super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+    ));
+    assert!(super::handle_app_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    ));
 }
 
 /// 侧栏滚轮被消费前必须先转发给文档清除按下态，否则按钮会停在按下样式。

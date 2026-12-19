@@ -177,13 +177,53 @@ fn block_beta_source_renders() {
 
 #[test]
 fn unsupported_diagram_reports_its_kind() {
-    let error = render_limu(PIE, 80).unwrap_err();
-    assert_eq!(
-        error,
-        LimuRenderError::Unsupported {
-            diagram: "pie".to_owned()
+    // 新契约：0.2.2 的 limu-ascii 支持全部 33 类。旧版本拒绝的 8 类都应产出
+    // 可读字符帧，不再在 parse/draw 阶段返回 Unsupported。
+    for (name, source, labels) in [
+        ("pie", PIE, &["Dogs", "Cats", "Rats"][..]),
+        (
+            "gantt",
+            include_str!("testdata/gantt.mmd"),
+            &["A Gantt Diagram", "Section A"],
+        ),
+        (
+            "xychart",
+            include_str!("testdata/xychart.mmd"),
+            &["Sales Revenue"],
+        ),
+        (
+            "gitgraph",
+            include_str!("testdata/gitgraph.mmd"),
+            &["initial"],
+        ),
+        ("sankey", include_str!("testdata/sankey.mmd"), &["Budget"]),
+        (
+            "packet",
+            include_str!("testdata/packet.mmd"),
+            &["Source Port"],
+        ),
+        (
+            "radar",
+            include_str!("testdata/radar.mmd"),
+            &["能力雷达", "速度", "力量", "技巧", "模型"],
+        ),
+        (
+            "treeview",
+            include_str!("testdata/treeview.mmd"),
+            &["Root", "Child A", "Child B"],
+        ),
+    ] {
+        let frame = render_limu(source, 80)
+            .unwrap_or_else(|error| panic!("{name} 现在应由 limu 绘制: {error}"));
+        assert!(!frame.trim().is_empty(), "{name} 输出为空");
+        for label in labels {
+            assert!(frame.contains(label), "{name} 缺少标签 {label}:\n{frame}");
         }
-    );
+    }
+    // `Unsupported` 的展示仍保留图型名（外部/未来未支持图型使用同一类型化边界）。
+    let error = LimuRenderError::Unsupported {
+        diagram: "pie".to_owned(),
+    };
     assert!(error.to_string().contains("pie"), "{error}");
 }
 

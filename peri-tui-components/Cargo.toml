@@ -9,10 +9,9 @@ description = "Business-independent terminal primitives and Mermaid layout pipel
 # Mermaid 字符图布局；组件只接收已确认源码，流式识别由同一模块持有。
 mermaid-text = "=0.58.0"
 # 第二后端：limu 解析/布局 + limu-ascii 字符绘制；分派规则见 mermaid/engine.rs。
-# 编译 limu-ascii 能画的 25 类解析器；8 类被 limu-ascii 拒绝的图型
-# （pie/gantt/xychart/gitGraph/sankey/packet/radar/treeView）不在此列，
-# 继续由 mermaid-text 或源码回退处理。
-limu = { version = "=0.2.1", default-features = false, features = [
+# 编译全部 33 类图型解析器（limu-ascii 0.2.2 全部可画）；依赖固定到 KonghaYao
+# fork 的提交，避免上游 0.2.1 仅 25 类 capable 的限制。
+limu = { git = "https://github.com/KonghaYao/limu-rs", rev = "b9f4c784c8939736dfef2a0471ce9a2d291108df", default-features = false, features = [
     "agentflow",
     "architecture",
     "block",
@@ -22,24 +21,32 @@ limu = { version = "=0.2.1", default-features = false, features = [
     "er",
     "eventmodeling",
     "flowchart",
+    "gantt",
+    "gitgraph",
     "info",
     "ishikawa",
     "journey",
     "kanban",
     "mindmap",
+    "packet",
+    "pie",
     "quadrant",
+    "radar",
     "railroad",
     "requirement",
+    "sankey",
     "sequence",
     "state",
     "swimlane",
     "timeline",
     "treemap",
+    "treeview",
     "usecase",
     "venn",
     "wardley",
+    "xychart",
 ] }
-limu-ascii = "=0.2.1"
+limu-ascii = { git = "https://github.com/KonghaYao/limu-rs", rev = "b9f4c784c8939736dfef2a0471ce9a2d291108df" }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info", "unstable-widget-ref"] }
 ratatui-kit = { version = "0.12.0", default-features = false }
 ratatui-kit-markdown = { version = "0.3.0", features = ["markdown-highlight"] }

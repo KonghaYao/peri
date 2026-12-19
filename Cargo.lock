@@ -3131,18 +3131,16 @@ dependencies = [
 
 [[package]]
 name = "limu"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d772f75c00ace019ab37de5b2957fede57f4108050d64e27551246bcdb8ef06e"
+version = "0.2.2"
+source = "git+https://github.com/KonghaYao/limu-rs?rev=b9f4c784c8939736dfef2a0471ce9a2d291108df#b9f4c784c8939736dfef2a0471ce9a2d291108df"
 dependencies = [
  "limu-scene",
 ]
 
 [[package]]
 name = "limu-ascii"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19d0b83d6cb0df7654108c0f0551011e2b28a26235582d896214a4e7a853e50d"
+version = "0.2.2"
+source = "git+https://github.com/KonghaYao/limu-rs?rev=b9f4c784c8939736dfef2a0471ce9a2d291108df#b9f4c784c8939736dfef2a0471ce9a2d291108df"
 dependencies = [
  "limu-scene",
  "unicode-width 0.2.2",
@@ -3150,9 +3148,8 @@ dependencies = [
 
 [[package]]
 name = "limu-scene"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0ef98422626b58004c49b1175cf428a2a99842a56f7687a8b15e51c55b7456c"
+version = "0.2.2"
+source = "git+https://github.com/KonghaYao/limu-rs?rev=b9f4c784c8939736dfef2a0471ce9a2d291108df#b9f4c784c8939736dfef2a0471ce9a2d291108df"
 
 [[package]]
 name = "line-clipping"

@@ -29,6 +29,10 @@ pub enum DiagramMode {
     XyChart,
     Architecture,
     Packet,
+    /// `radar-beta`：limu-ascii 0.2.2 起可画。
+    Radar,
+    /// `treeView-beta`：limu-ascii 0.2.2 起可画。
+    TreeView,
     /// `block` / `block-beta`：由 limu 后端绘制，闭合后才排终稿。
     ///
     /// 只有 `EnginePolicy` 选中 limu 时才出现；按图型回退 mermaid-text 时按
@@ -66,7 +70,7 @@ pub enum DiagramMode {
 
 impl DiagramMode {
     /// 变体数量；引擎策略用定长数组存放按图型覆盖。
-    pub(crate) const COUNT: usize = 33;
+    pub(crate) const COUNT: usize = 35;
 
     /// 全部图型，按声明顺序；默认表、env 覆盖与逐类断言共用。
     pub const ALL: [Self; Self::COUNT] = [
@@ -88,6 +92,8 @@ impl DiagramMode {
         Self::XyChart,
         Self::Architecture,
         Self::Packet,
+        Self::Radar,
+        Self::TreeView,
         Self::Block,
         Self::Kanban,
         Self::C4,
@@ -114,7 +120,7 @@ impl DiagramMode {
         matches!(self, Self::Flowchart | Self::Sequence)
     }
 
-    /// 只有 limu 后端能画的图型：`block` 与 13 类 limu-only 图型。
+    /// 只有 limu 后端能画的图型：`block`、radar/treeView 与 13 类 limu-only 图型。
     ///
     /// 这些图型没有等价的 mermaid-text 渲染器；按图型回退时只展示源码，
     /// 不排队排版，也不产生能力错误。
@@ -123,6 +129,8 @@ impl DiagramMode {
         matches!(
             self,
             Self::Block
+                | Self::Radar
+                | Self::TreeView
                 | Self::Kanban
                 | Self::C4
                 | Self::AgentFlow
@@ -160,6 +168,8 @@ impl DiagramMode {
                 | Self::XyChart
                 | Self::Architecture
                 | Self::Packet
+                | Self::Radar
+                | Self::TreeView
                 | Self::Block
                 | Self::Kanban
                 | Self::C4
@@ -245,10 +255,13 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
         {
             DiagramMode::Block
         }
-        // 13 类 limu-only 图型只按原始首词大小写敏感匹配：limu 0.2.1 的 detector
+        // limu 0.2.2 的 detector 对 radar/treeView 要求 `-beta` 且大小写敏感。
+        "radar-beta" => DiagramMode::Radar,
+        "treeView-beta" => DiagramMode::TreeView,
+        // 13 类 limu-only 图型只按原始首词大小写敏感匹配：limu 0.2.2 的 detector
         // 只接受这些原样写法，大小写变体（`KANBAN`、`c4context`）在改动前一直是
         // 源码视图；若先小写再匹配，它们会进入 limu 并得到 `Unsupported`。
-        // 别名逐条对照 0.2.1 的 detector 与 parser：parser 实际接受的首行写法
+        // 别名逐条对照 0.2.2 的 detector 与 parser：parser 实际接受的首行写法
         // （含全部 `*-beta`）。注意 ishikawa/railroad/wardley 的 parser 自身折叠
         // 大小写，但 detector 不折叠；Peri 跟随 detector，保持改动前的回退口径。
         "kanban" => DiagramMode::Kanban,

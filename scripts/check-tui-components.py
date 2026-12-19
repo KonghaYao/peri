@@ -42,6 +42,19 @@ ALLOWED_PACKAGES = {
 }
 # Workspace crates that are themselves business-independent presentation layers.
 APPROVED_PATH_PACKAGES = {"peri-genui", "peri-theme"}
+# Mermaid backends pinned to an immutable KonghaYao fork revision (limu-ascii
+# 0.2.2 renders all 33 diagram types). Only this exact repository/revision pair
+# is reviewed; any other git source needs a new boundary review.
+APPROVED_GIT_PACKAGES = {
+    "limu": (
+        "https://github.com/KonghaYao/limu-rs",
+        "b9f4c784c8939736dfef2a0471ce9a2d291108df",
+    ),
+    "limu-ascii": (
+        "https://github.com/KonghaYao/limu-rs",
+        "b9f4c784c8939736dfef2a0471ce9a2d291108df",
+    ),
+}
 DEPENDENCY_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
 BUSINESS_IMPORT = re.compile(r"\bperi_(?:agent|acp|resources|config|tui|middlewares)\b")
 MUTABLE_GLOBAL = re.compile(r"\bstatic\s+mut\b|\b(?:lazy_static|atom)!")
@@ -93,7 +106,10 @@ def dependency_errors(manifest: dict, workspace: dict) -> list[str]:
                 if package not in ALLOWED_PACKAGES:
                     errors.append(f"{location}: package {package!r} is not approved")
                 # A renamed local crate can otherwise masquerade as an allowed package.
-                if "path" in spec or "git" in spec:
+                if "git" in spec:
+                    if APPROVED_GIT_PACKAGES.get(package) != (spec.get("git"), spec.get("rev")):
+                        errors.append(f"{location}: path/git sources require boundary review")
+                elif "path" in spec:
                     if package not in APPROVED_PATH_PACKAGES:
                         errors.append(f"{location}: path/git sources require boundary review")
                     elif spec.get("path") != f"../{package}":
