@@ -9,7 +9,8 @@ const SCHEMA: &str = r##"{
     "properties": {
       "Stack": {}, "Card": {}, "Text": {}, "Heading": {}, "List": {},
       "Table": {}, "KeyValue": {}, "Progress": {}, "Divider": {}, "Button": {},
-      "BarChart": {}, "Sparkline": {}
+      "BarChart": {}, "Sparkline": {}, "Changes": {}, "Callout": {},
+      "Timeline": {}, "Heatmap": {}, "Trends": {}
     },
     "$defs": {
       "Stack": {"properties": {
@@ -19,7 +20,9 @@ const SCHEMA: &str = r##"{
           {"$ref": "#/$defs/List"}, {"$ref": "#/$defs/Table"},
           {"$ref": "#/$defs/KeyValue"}, {"$ref": "#/$defs/Progress"},
           {"$ref": "#/$defs/Divider"}, {"$ref": "#/$defs/Button"},
-          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"}
+          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"},
+          {"$ref": "#/$defs/Changes"}, {"$ref": "#/$defs/Callout"},
+          {"$ref": "#/$defs/Timeline"}, {"$ref": "#/$defs/Heatmap"}, {"$ref": "#/$defs/Trends"}
         ]}},
         "direction": {"type": "string", "enum": ["column", "row"]}
       }, "required": ["children"]},
@@ -30,7 +33,9 @@ const SCHEMA: &str = r##"{
           {"$ref": "#/$defs/List"}, {"$ref": "#/$defs/Table"},
           {"$ref": "#/$defs/KeyValue"}, {"$ref": "#/$defs/Progress"},
           {"$ref": "#/$defs/Divider"}, {"$ref": "#/$defs/Button"},
-          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"}
+          {"$ref": "#/$defs/BarChart"}, {"$ref": "#/$defs/Sparkline"},
+          {"$ref": "#/$defs/Changes"}, {"$ref": "#/$defs/Callout"},
+          {"$ref": "#/$defs/Timeline"}, {"$ref": "#/$defs/Heatmap"}, {"$ref": "#/$defs/Trends"}
         ]}},
         "title": {"type": "string"}
       }, "required": ["children"]},
@@ -55,6 +60,35 @@ const SCHEMA: &str = r##"{
         }, "required": ["key", "value"]}},
         "title": {"type": "string"}
       }, "required": ["items"]},
+      "Timeline": {"properties": {
+        "items": {"type": "array", "items": {"type": "object", "properties": {
+          "label": {"type": "string"}, "start": {"type": "number"}, "end": {"type": "number"}
+        }, "required": ["label", "start", "end"]}},
+        "title": {"type": "string"}
+      }, "required": ["items"]},
+      "Heatmap": {"properties": {
+        "columns": {"type": "array", "items": {"type": "string"}},
+        "rows": {"type": "array", "items": {"type": "object", "properties": {
+          "label": {"type": "string"}, "values": {"type": "array", "items": {"type": "number"}}
+        }, "required": ["label", "values"]}},
+        "title": {"type": "string"}
+      }, "required": ["columns", "rows"]},
+      "Trends": {"properties": {
+        "series": {"type": "array", "items": {"type": "object", "properties": {
+          "label": {"type": "string"}, "values": {"type": "array", "items": {"type": "number"}}
+        }, "required": ["label", "values"]}},
+        "title": {"type": "string"}
+      }, "required": ["series"]},
+      "Changes": {"properties": {
+        "items": {"type": "array", "items": {"type": "object", "properties": {
+          "label": {"type": "string"}, "before": {"type": "string"}, "after": {"type": "string"}
+        }, "required": ["label", "before", "after"]}},
+        "title": {"type": "string"}
+      }, "required": ["items"]},
+      "Callout": {"properties": {
+        "title": {"type": "string"}, "body": {"type": "string"},
+        "tone": {"type": "string", "enum": ["note", "warning"]}
+      }, "required": ["title", "body"]},
       "Progress": {"properties": {
         "label": {"type": "string"}, "value": {"type": "number"},
         "max": {"type": "number"}

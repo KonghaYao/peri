@@ -436,23 +436,154 @@ fn trimmed_heading_blanks_keep_button_hit_rows() {
 }
 
 #[test]
-fn charts_report_narrow_widths() {
+fn charts_keep_labels_and_values_when_bars_cannot_fit() {
     let theme = peri_theme::builtin::dark_theme();
     let segment = GenUiSegment::parse(
-        r#"root = Stack([BarChart([{label: "API", value: 3}, {label: "Web", value: 1}])])"#.into(),
+        r#"root = BarChart([{label: "API", value: 3}, {label: "Web", value: 0}], "ms")"#.into(),
         false,
         library::library().unwrap(),
     );
     assert!(segment.errors.is_empty(), "{:?}", segment.errors);
-    // gutter = 3 ("API"), so anything below 6 columns cannot host axis + bars.
-    let rendered = render(&segment, 5, &theme, None);
-    // The error is wrapped to the narrow width; rejoin the rows before matching.
-    let text = rendered
+    for width in 1..=5 {
+        let rendered = render(&segment, width, &theme, None);
+        assert!(rendered.lines.iter().all(|line| line.width() <= width));
+        let text = rendered
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert_eq!(text.replace(' ', ""), "msAPI3Web0");
+    }
+}
+
+#[test]
+fn charts_wrap_labels_before_splitting_a_number() {
+    let segment = GenUiSegment::parse(
+        r#"root = BarChart([{label: "delta", value: 1234}, {label: "next", value: 7}])"#.into(),
+        false,
+        library::library().unwrap(),
+    );
+    let rendered = render(&segment, 8, &peri_theme::builtin::dark_theme(), None);
+    let lines = rendered
         .lines
         .iter()
         .map(ToString::to_string)
-        .collect::<String>();
-    assert!(text.contains("bar chart needs more width"), "{text}");
+        .collect::<Vec<_>>();
+    assert_eq!(lines, ["delta", "1234", "next   7"]);
+}
+
+#[test]
+fn charts_keep_distinct_label_suffixes_on_resize() {
+    let theme = peri_theme::builtin::light_theme();
+    let segment = GenUiSegment::parse(
+        r#"root = BarChart([{label: "相同前缀相同前缀甲", value: 0.02}, {label: "相同前缀相同前缀乙", value: 0.01}])"#.into(),
+        false,
+        library::library().unwrap(),
+    );
+    assert!(segment.errors.is_empty(), "{:?}", segment.errors);
+    for width in [80, 9, 2, 80] {
+        let rendered = render(&segment, width, &theme, None);
+        assert!(rendered.lines.iter().all(|line| line.width() <= width));
+        let text = rendered
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        for expected in ["相同前缀相同前缀甲", "相同前缀相同前缀乙", "0.02", "0.01"]
+        {
+            assert!(text.contains(expected), "{text}");
+        }
+        if width == 80 {
+            assert!(text.contains("████"), "fractional range: {text}");
+        }
+    }
+}
+
+#[test]
+fn charts_avoid_clipping_values_above_the_supplied_maximum() {
+    let segment = GenUiSegment::parse(
+        r#"root = BarChart([{label: "A", value: 6}, {label: "B", value: 9}], "ms", 5)"#.into(),
+        false,
+        library::library().unwrap(),
+    );
+    let rendered = render(&segment, 40, &peri_theme::builtin::dark_theme(), None);
+    let lines = rendered
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(lines, ["ms", "A 6", "B 9"]);
+}
+
+#[test]
+fn charts_reflow_the_entire_sparkline_at_one_scale() {
+    let theme = peri_theme::builtin::dark_theme();
+    let segment = GenUiSegment::parse(
+        r#"root = Sparkline([100, 0, 1, 2, 3, 4, 5, 6, 17], "延迟 ms")"#.into(),
+        false,
+        library::library().unwrap(),
+    );
+    assert!(segment.errors.is_empty(), "{:?}", segment.errors);
+    for width in [80, 16, 9, 7, 3, 2] {
+        let rendered = render(&segment, width, &theme, None);
+        assert!(rendered.lines.iter().all(|line| line.width() <= width));
+        let text = rendered
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert_eq!(text.replace(' ', ""), "延迟ms█▁▁▁▁▁▁▁▁17", "width={width}");
+        for span in rendered.lines.iter().flat_map(|line| &line.spans) {
+            if span.content.contains(['█', '▁']) {
+                assert_eq!(span.style.fg, Some(theme.semantic.accent));
+            }
+        }
+    }
+}
+
+#[test]
+fn charts_show_completed_values_while_the_next_item_is_streaming() {
+    let theme = peri_theme::builtin::dark_theme();
+    for (source, expected) in [
+        (r#"root = Stack([Text("ready"), BarChart(["#, "ready"),
+        (r#"root = Stack([Text("ready"), Sparkline(["#, "ready"),
+        (
+            r#"root = BarChart([{label: "API", value: 8}, {label: "Web", value:"#,
+            "API",
+        ),
+        ("root = Sparkline([7, 8,", "8"),
+    ] {
+        let segment = GenUiSegment::parse(source.into(), true, library::library().unwrap());
+        let rendered = render(&segment, 40, &theme, None);
+        let text = rendered
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert!(
+            text.contains(expected) && !text.contains("gen-ui:"),
+            "{source}: {text}"
+        );
+    }
+}
+
+#[test]
+fn charts_bound_wrapped_label_content() {
+    let label = "x".repeat(16_385);
+    for source in [
+        format!(r#"root = BarChart([{{label: "{label}", value: 1}}])"#),
+        format!(r#"root = Sparkline([1], "{label}")"#),
+    ] {
+        let segment = GenUiSegment::parse(source, false, library::library().unwrap());
+        let rendered = render(&segment, 8, &peri_theme::builtin::dark_theme(), None);
+        let text = rendered
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert!(text.contains("rendering limit"), "{text}");
+        assert!(rendered.lines.len() < 10);
+    }
 }
 
 #[test]

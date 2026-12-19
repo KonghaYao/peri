@@ -533,8 +533,30 @@ pub(super) fn wrap_styled_line(line: &Line<'static>, max_width: usize) -> Vec<Li
         for g in span.content.graphemes(true) {
             let w = g.width();
             if !cur.is_empty() && cur_width + w > max_width {
-                rows.push(std::mem::take(&mut cur));
-                cur_width = 0;
+                // Keep short counts together, and avoid a lone CJK stop at the
+                // start of a row. Move styled graphemes, never slice UTF-8.
+                let carry = if g.len() == 1 && g.as_bytes()[0].is_ascii_digit() {
+                    cur.iter()
+                        .rev()
+                        .take_while(|(s, _)| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+                        .count()
+                } else if "。，、！？；：）】》」』".contains(g) {
+                    cur.iter()
+                        .rev()
+                        .take(2.min(max_width.saturating_sub(w) / 2))
+                        .take_while(|(s, _)| s.width() == 2)
+                        .count()
+                } else {
+                    0
+                };
+                if carry > 0 && carry < cur.len() && carry < max_width {
+                    let tail = cur.split_off(cur.len() - carry);
+                    rows.push(std::mem::replace(&mut cur, tail));
+                    cur_width = cur.iter().map(|(s, _)| s.width()).sum();
+                } else {
+                    rows.push(std::mem::take(&mut cur));
+                    cur_width = 0;
+                }
             }
             // 单个 grapheme 即超宽（罕见）：独占一行也不丢内容
             if w > max_width && cur.is_empty() {
