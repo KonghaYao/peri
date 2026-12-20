@@ -233,23 +233,12 @@ pub(crate) async fn new_session_from_prepared(
     let thread_id = session_id.clone();
     // 创建后的同一次准入复核：与草稿事务写入的绑定比对已记录证据。
     if let Err(error) = resources.validate_session(&session_id, workspace).await {
-        initialization
-            .clone()
-            .abandon()
-            .await
-            .map_err(super::super::super::workspace::resource_error)?;
-        return Err(super::super::super::workspace::resource_error(error));
+        let error = super::super::super::workspace::resource_error(error);
+        return Err(drain_and_abandon(None, &initialization, error).await);
     }
     let identity = match restore::response_identity(cfg, &session_id).await {
         Ok(identity) => identity,
-        Err(error) => {
-            initialization
-                .clone()
-                .abandon()
-                .await
-                .map_err(super::super::super::workspace::resource_error)?;
-            return Err(error);
-        }
+        Err(error) => return Err(drain_and_abandon(None, &initialization, error).await),
     };
     // ── P2：装配（MCP pool 挂起；frozen 消费准备产物，不重建）──
     // 装配失败时环境尚未建立（没有对外资源需要排空），撤销未发布的创建即可。
@@ -263,12 +252,7 @@ pub(crate) async fn new_session_from_prepared(
         {
             Ok(environment) => environment,
             Err(error) => {
-                initialization
-                    .clone()
-                    .abandon()
-                    .await
-                    .map_err(super::super::super::workspace::resource_error)?;
-                return Err(error);
+                return Err(drain_and_abandon(None, &initialization, error).await);
             }
         };
     // ── P3：activate（资源准入开始）──
@@ -292,8 +276,9 @@ pub(crate) async fn new_session_from_prepared(
             match env.read_meta_docs(&enabled_sections).await {
                 Ok(docs) => docs,
                 Err(error) => {
-                    drain_and_abandon(environment.as_ref(), &initialization).await?;
-                    return Err(error);
+                    return Err(
+                        drain_and_abandon(environment.as_ref(), &initialization, error).await,
+                    );
                 }
             }
         }
@@ -307,8 +292,7 @@ pub(crate) async fn new_session_from_prepared(
         Some(env) => match env.read_skill_catalog().await {
             Ok(catalog) => catalog,
             Err(error) => {
-                drain_and_abandon(environment.as_ref(), &initialization).await?;
-                return Err(error);
+                return Err(drain_and_abandon(environment.as_ref(), &initialization, error).await);
             }
         },
         None => Vec::new(),
@@ -319,8 +303,7 @@ pub(crate) async fn new_session_from_prepared(
         Some(env) => match env.read_workspace_instructions().await {
             Ok(instructions) => instructions,
             Err(error) => {
-                drain_and_abandon(environment.as_ref(), &initialization).await?;
-                return Err(error);
+                return Err(drain_and_abandon(environment.as_ref(), &initialization, error).await);
             }
         },
         None => Default::default(),
@@ -328,8 +311,7 @@ pub(crate) async fn new_session_from_prepared(
     if let Err(error) =
         prepared.build_frozen_after_activation(cfg, docs, &skill_catalog, &instructions)
     {
-        drain_and_abandon(environment.as_ref(), &initialization).await?;
-        return Err(error);
+        return Err(drain_and_abandon(environment.as_ref(), &initialization, error).await);
     }
     let frozen_data = prepared
         .frozen
@@ -353,23 +335,23 @@ pub(crate) async fn new_session_from_prepared(
                 );
             }
             Ok(false) => {
-                drain_and_abandon(environment.as_ref(), &initialization).await?;
-                return Err(super::super::super::workspace::resource_error(error));
+                let error = super::super::super::workspace::resource_error(error);
+                return Err(drain_and_abandon(environment.as_ref(), &initialization, error).await);
             }
             Err(criterion) => {
                 // 判据不可得：不得删除。环境仍按「未发布」排空（尽力），草稿连同
                 // 未结清的执行代际留给显式恢复。
-                if let Some(environment) = &environment {
-                    let _ = environment.shutdown().await;
-                }
-                return Err(AcpError::new(
+                let error = AcpError::new(
                     -32603,
                     format!(
                         "frozen commit failed and its outcome cannot be proven ({}); \
                          the unpublished session was kept for explicit recovery",
                         criterion.message
                     ),
-                ));
+                );
+                let _ =
+                    drain_environment_preserving(environment.as_ref(), &session_id, &error).await;
+                return Err(error);
             }
         }
     }
@@ -394,7 +376,9 @@ pub(crate) async fn new_session_from_prepared(
     )
     .await
     {
-        drain_and_abandon(environment.as_ref(), &initialization).await?;
+        // P5 已提交 frozen：只排空环境，不再调用必返回 typed Conflict 的撤销；
+        // 清理失败不覆盖原始错误，已提交草稿原样保留。
+        let _ = drain_environment_preserving(environment.as_ref(), &session_id, &error).await;
         return Err(error);
     }
 
@@ -476,27 +460,99 @@ pub(super) async fn committed_frozen_state(
     }
 }
 
+/// 尽力排空环境（不撤销）：shutdown 未确认只记录，由调用方保留原始错误与草稿。
+async fn drain_environment_preserving(
+    environment: Option<&Arc<super::super::super::workspace::SessionEnvironment>>,
+    session_id: &str,
+    original_error: &AcpError,
+) -> bool {
+    let Some(environment) = environment else {
+        return true;
+    };
+    if environment.shutdown().await {
+        return true;
+    }
+    let cleanup = AcpError::new(
+        -32603,
+        "session resources did not confirm shutdown; the unpublished session was kept",
+    );
+    warn!(
+        session_id = %session_id,
+        original = %original_error,
+        cleanup = %cleanup,
+        "session publication cleanup failed; preserving the original error"
+    );
+    false
+}
+
 /// 发布前失败的补偿：环境先排空，**排空确认之后**才撤销未发布的创建。
 ///
 /// 顺序不变量（§5.1）：`abandon` 必须在环境 drain 完成之后——否则资源持有的是已删除
 /// 会话的资源句柄；排空未确认时不撤销（草稿与未决持久化保留）。
+///
+/// 清理失败一律不覆盖 `original_error`：保留原始错误码与消息，记录 session_id、
+/// 原始错误与清理错误。撤销返回 typed Conflict（典型为已提交 frozen 草稿不可撤销）
+/// 时仅记录并保留草稿，不删除。
 pub(in super::super) async fn drain_and_abandon(
     environment: Option<&Arc<super::super::super::workspace::SessionEnvironment>>,
     initialization: &Arc<dyn SessionInitialization>,
-) -> Result<(), AcpError> {
-    if let Some(environment) = environment {
-        if !environment.shutdown().await {
-            return Err(AcpError::new(
-                -32603,
-                "session resources did not confirm shutdown; the unpublished session was kept",
-            ));
+    original_error: AcpError,
+) -> AcpError {
+    let session_id = initialization.thread_id().clone();
+    if !drain_environment_preserving(environment, &session_id, &original_error).await {
+        return original_error;
+    }
+    if let Err(cleanup) = initialization.clone().abandon().await {
+        let conflict = matches!(
+            cleanup.kind(),
+            peri_acp_types::session_resources::SessionResourceErrorKind::Conflict { .. }
+        );
+        let cleanup_error = super::super::super::workspace::resource_error(cleanup);
+        if conflict {
+            warn!(
+                session_id = %session_id,
+                original = %original_error,
+                cleanup = %cleanup_error,
+                "unpublished session cleanup returned a conflict; keeping the draft and preserving the original error"
+            );
+        } else {
+            warn!(
+                session_id = %session_id,
+                original = %original_error,
+                cleanup = %cleanup_error,
+                "unpublished session cleanup failed; preserving the original error"
+            );
         }
     }
-    initialization
-        .clone()
-        .abandon()
+    original_error
+}
+
+/// fork 未发布目标的补偿：清理失败一律保留原始错误（含并发 live 冲突的 retry 错误）。
+///
+/// 环境存在时先确认 shutdown；未确认则保留目标行、不撤销。确认后经
+/// `abandon_initialization` 删除目标行（fork 目标无「未提交 frozen」判据）。
+pub(super) async fn abandon_fork_target_preserving(
+    resources: &Arc<dyn peri_acp_types::session_resources::SessionResources>,
+    thread_id: &str,
+    environment: Option<&Arc<super::super::super::workspace::SessionEnvironment>>,
+    original_error: AcpError,
+) -> AcpError {
+    if !drain_environment_preserving(environment, thread_id, &original_error).await {
+        return original_error;
+    }
+    if let Err(cleanup) = resources
+        .abandon_initialization(&thread_id.to_owned())
         .await
-        .map_err(super::super::super::workspace::resource_error)
+    {
+        let cleanup_error = super::super::super::workspace::resource_error(cleanup);
+        warn!(
+            session_id = %thread_id,
+            original = %original_error,
+            cleanup = %cleanup_error,
+            "unpublished fork target cleanup failed; preserving the original error"
+        );
+    }
+    original_error
 }
 
 /// `session/new` response 成功写入 transport 后执行的初始化通知。///
@@ -703,11 +759,13 @@ pub(crate) async fn handle_fork(
         Ok(identity) => identity,
         Err(error) => {
             // identity 装配失败：环境尚未建立，撤销本次未发布的创建即可。
-            cfg.session_resources
-                .abandon_initialization(&new_thread_id)
-                .await
-                .map_err(super::super::super::workspace::resource_error)?;
-            return Err(error);
+            return Err(abandon_fork_target_preserving(
+                &cfg.session_resources,
+                &new_thread_id,
+                None,
+                error,
+            )
+            .await);
         }
     };
     let environment = match super::super::super::workspace::SessionEnvironment::assemble_prepared(
@@ -720,11 +778,13 @@ pub(crate) async fn handle_fork(
         Ok(environment) => environment,
         Err(error) => {
             // 装配失败时环境尚未建立（没有对外资源需要排空）：撤销未发布的创建。
-            cfg.session_resources
-                .abandon_initialization(&new_thread_id)
-                .await
-                .map_err(super::super::super::workspace::resource_error)?;
-            return Err(error);
+            return Err(abandon_fork_target_preserving(
+                &cfg.session_resources,
+                &new_thread_id,
+                None,
+                error,
+            )
+            .await);
         }
     };
     let cfg = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
@@ -747,20 +807,13 @@ pub(crate) async fn handle_fork(
     )
     .await
     {
-        if let Some(environment) = &environment {
-            if !environment.shutdown().await {
-                return Err(AcpError::new(
-                    -32603,
-                    "consumer startup failed and the unpublished fork environment \
-                         did not confirm shutdown",
-                ));
-            }
-        }
-        cfg.session_resources
-            .abandon_initialization(&new_thread_id)
-            .await
-            .map_err(super::super::super::workspace::resource_error)?;
-        return Err(error);
+        return Err(abandon_fork_target_preserving(
+            &cfg.session_resources,
+            &new_thread_id,
+            environment.as_ref(),
+            error,
+        )
+        .await);
     }
 
     sessions.insert(
