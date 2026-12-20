@@ -108,12 +108,29 @@ fn concurrent_first_bind_initializes_one_database_and_preserves_host_only_writes
         .query_row(
             "SELECT count(*) FROM boards JOIN board_state USING(board_id)
          JOIN peri_feed USING(board_id)
-         WHERE owner_id IS NULL AND revision=0 AND peri_feed.generation=10",
+         WHERE revision=0 AND peri_feed.generation=10",
             [],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(count, 8);
+    let app: i32 = db
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .unwrap();
+    let version: i32 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((app, version), (0x5045_5242, 2));
+    super::database::validate(&db, false).unwrap();
+    let columns: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('boards') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(columns, ["board_id"]);
+    assert!(!super::database::backup_location(&path).exists());
 }
 
 #[test]
@@ -149,15 +166,23 @@ fn project_connections_share_one_board_without_owner_leases() {
         })
         .unwrap();
     let db = Connection::open(&path).unwrap();
-    let (owner, generation): (Option<String>, u64) = db
+    let board_id: String = db
         .query_row(
-            "SELECT owner_id,generation FROM boards WHERE board_id='one'",
+            "SELECT board_id FROM boards WHERE board_id='one'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .unwrap();
-    assert!(owner.is_none());
-    assert_eq!(generation, 0);
+    assert_eq!(board_id, "one");
+    let generation: u64 = db
+        .query_row(
+            "SELECT generation FROM peri_feed WHERE board_id='one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(generation, 1);
+    super::database::validate(&db, false).unwrap();
 }
 
 #[test]

@@ -1143,3 +1143,6 @@ mod result_tests;
 
 #[path = "delivery_test.rs"]
 mod delivery_tests;
+
+#[path = "rescan_test.rs"]
+mod rescan_tests;

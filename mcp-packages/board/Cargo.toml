@@ -7,7 +7,7 @@ license = "Apache-2.0"
 
 [dependencies]
 rs-board.workspace = true
-rusqlite = { version = "0.32.1", features = ["bundled", "blob"] }
+rusqlite = { version = "0.32.1", features = ["bundled", "blob", "backup"] }
 tracing.workspace = true
 base64 = "0.22"
 hex = "0.4"

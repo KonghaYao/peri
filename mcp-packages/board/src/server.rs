@@ -278,3 +278,7 @@ impl ServerHandler for BoardMcpServer {
 #[cfg(test)]
 #[path = "board_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "server_process_test.rs"]
+mod process_tests;

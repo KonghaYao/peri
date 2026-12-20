@@ -271,11 +271,8 @@ async fn failed_commit_rolls_back_full_result_evidence_and_settlement() {
     request["runId"] = json!("run-1");
     let error = b.request("BoardResult", request.clone()).await.unwrap_err();
     assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
-    let b = b.reopen().await;
-    let before = b.thread(&ticket).await;
-    assert_eq!(before["tasks"][0]["state"], "claimed");
-    assert_eq!(before["messages"], json!([]));
-    assert_eq!(b.saved_count().await, 0);
+    // The rejection table is main-schema test scaffolding; remove it before
+    // reopening so the persisted database keeps the validated v2 shape.
     b.app
         .transact(|_, tx| {
             tx.db
@@ -284,6 +281,11 @@ async fn failed_commit_rolls_back_full_result_evidence_and_settlement() {
         })
         .await
         .unwrap();
+    let b = b.reopen().await;
+    let before = b.thread(&ticket).await;
+    assert_eq!(before["tasks"][0]["state"], "claimed");
+    assert_eq!(before["messages"], json!([]));
+    assert_eq!(b.saved_count().await, 0);
     let ack = b.ok("BoardResult", request.clone()).await;
     assert_eq!(b.ok("BoardResult", request.clone()).await, ack);
     request["result"] = json!(format!("{text}different suffix"));
