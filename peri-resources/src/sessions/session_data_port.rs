@@ -48,6 +48,10 @@ pub struct ChildResumeRecord {
 #[allow(clippy::too_many_arguments)] // 历史窗口参数为跨层固定契约，逐项显式传递，不包结构体
 #[async_trait]
 pub(crate) trait SessionDataPort: Send + Sync {
+    fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
+        None
+    }
+
     async fn finish_close(&self, id: &ThreadId) -> SessionResourceResult<()>;
     async fn close_settlement(
         &self,

@@ -94,6 +94,12 @@ pub enum PersistOp {
     Shutdown,
 }
 
+enum Publication {
+    Ordinary,
+    Reserve,
+    Activate(BaseMessage),
+}
+
 // ─── MessageTranscript ────────────────────────────────────────────────────────
 
 /// 会话消息权威存储（v2）
@@ -133,6 +139,8 @@ pub struct MessageTranscript {
     pub(super) view_instance: u64,
     /// 内容修订号（见 [`TranscriptRevision`]）
     pub(super) view_revision: u64,
+    /// Only destructive edits invalidate a reserved prefix. Appends still invalidate the view.
+    pub(super) prefix_generation: u64,
 }
 
 impl Debug for MessageTranscript {
@@ -180,6 +188,7 @@ impl MessageTranscript {
             budget: None,
             view_instance: view::next_instance_id(),
             view_revision: 0,
+            prefix_generation: 0,
         }
     }
 
@@ -192,7 +201,7 @@ impl MessageTranscript {
         };
         self.id_index.insert(entry.id(), self.entries.len());
         self.entries.push(entry);
-        self.bump_view_revision();
+        self.bump_append_revision();
     }
 
     /// 装载主 Agent 已持久化的历史，保持为可压缩的自有消息。
@@ -318,7 +327,7 @@ impl MessageTranscript {
         self.id_index.insert(id, idx);
         self.entries
             .push(TranscriptEntry::Reminder { id, reminder });
-        self.bump_view_revision();
+        self.bump_append_revision();
         self.persist_appended_entry(self.entries[idx].clone());
         id
     }
@@ -338,7 +347,7 @@ impl MessageTranscript {
         self.id_index.insert(id, idx);
         self.entries
             .push(TranscriptEntry::Reminder { id, reminder });
-        self.bump_view_revision();
+        self.bump_append_revision();
         true
     }
 
@@ -430,7 +439,7 @@ impl MessageTranscript {
         let idx = self.entries.len();
         self.id_index.insert(id, idx);
         self.entries.push(TranscriptEntry::Message(message));
-        self.bump_view_revision();
+        self.bump_append_revision();
         // 异步持久化（先同步预留额度；无法预留时只留 sticky 失败，不假装已保存）
         self.persist_appended_entry(self.entries[idx].clone());
         id
@@ -448,7 +457,7 @@ impl MessageTranscript {
             self.persist_appended_entry(self.entries[idx].clone());
         }
         if !ids.is_empty() {
-            self.bump_view_revision();
+            self.bump_append_revision();
         }
         ids
     }
@@ -512,7 +521,7 @@ impl MessageTranscript {
             self.entries.push(TranscriptEntry::Message(tool_result));
             self.persist_appended_entry(self.entries[idx].clone());
         }
-        self.bump_view_revision();
+        self.bump_append_revision();
     }
 
     /// 丢弃暂存数据（Cancel/Error 时调用）
@@ -610,6 +619,44 @@ impl MessageTranscript {
         &mut self,
         lifecycle: crate::thread::CompactionChange,
     ) -> anyhow::Result<()> {
+        self.publish_compaction(lifecycle, Publication::Ordinary).await
+    }
+
+    pub(crate) fn supports_compact_slots(&self) -> bool {
+        self.session_resources
+            .as_ref()
+            .is_some_and(|store| store.compact_slots().is_some())
+    }
+
+    pub(crate) async fn reserve_compact_slot(&mut self, id: MessageId) -> anyhow::Result<()> {
+        anyhow::ensure!(self.supports_compact_slots(), "compact slots unavailable");
+        let change = crate::thread::CompactionChange {
+            appended_messages: vec![BaseMessage::human("").with_message_id(id)],
+            flag_updates: vec![(id, peri_acp_types::session_resources::compact_slot_flags())],
+        };
+        self.publish_compaction(change, Publication::Reserve).await
+    }
+
+    pub(crate) async fn activate_compact_slot(
+        &mut self,
+        summary: BaseMessage,
+        change: crate::thread::CompactionChange,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.supports_compact_slots()
+                && self.can_update_own_flags(summary.id())
+                && self.flags(summary.id()) == peri_acp_types::session_resources::compact_slot_flags(),
+            "invalid compact reservation"
+        );
+        self.publish_compaction(change, Publication::Activate(summary))
+            .await
+    }
+
+    async fn publish_compaction(
+        &mut self,
+        lifecycle: crate::thread::CompactionChange,
+        publication: Publication,
+    ) -> anyhow::Result<()> {
         if self.compaction_commit_state.is_uncertain() {
             return Err(anyhow!(
                 "compact persistence outcome is unknown; reload the session"
@@ -659,14 +706,32 @@ impl MessageTranscript {
         let previous_state = self.compaction_commit_state.0.load(Ordering::SeqCst);
         self.compaction_commit_state.mark_pending();
         self.flush_persistence().await?;
-        if let Err(error) = store.apply_compaction(&thread_id, &lifecycle).await {
+        let result = match &publication {
+            Publication::Activate(summary) => {
+                store
+                    .compact_slots()
+                    .ok_or_else(|| anyhow!("compact slot support disappeared"))?
+                    .activate(&thread_id, summary, &lifecycle)
+                    .await
+            }
+            _ => store.apply_compaction(&thread_id, &lifecycle).await,
+        };
+        if let Err(error) = result {
             if error.effect() == peri_acp_types::session_resources::MutationOutcome::NotApplied {
                 self.compaction_commit_state.restore(previous_state);
             }
             tracing::error!(%error, uncertain = self.compaction_commit_state.is_uncertain(), "compact commit failed");
             return Err(error.into());
         }
+        if let Publication::Activate(ref summary) = publication {
+            self.replace_by_id(summary.clone());
+        }
         self.apply_compaction_lifecycle_memory(&lifecycle);
+        if matches!(publication, Publication::Reserve) {
+            // Reservation does not change either audience's view or count as an applied Full.
+            self.compaction_commit_state.restore(previous_state);
+            return Ok(());
+        }
         // 收缩夹在「内存标记已应用」与 `mark_committed` 之间：上一行的 store 调用已是
         // 本次 compaction 的 durable commit 点（失败在前直接返回），此刻释放被排除条目
         // 的原文不会让内存领先于磁盘事实；反过来先释放再提交则相反——提交失败时原文
@@ -798,6 +863,7 @@ impl MessageTranscript {
             view_instance: self.view_instance,
             // 重建整体替换内容：修订号必须前进（旧视图一律失效）
             view_revision: self.view_revision.wrapping_add(1),
+            prefix_generation: self.prefix_generation.wrapping_add(1),
         }
     }
 }

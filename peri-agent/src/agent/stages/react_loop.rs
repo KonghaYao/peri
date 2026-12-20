@@ -309,6 +309,7 @@ pub(crate) fn settlement_due(context: &StageContext) -> bool {
 }
 
 pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> LoopResult {
+    let _compact_guard = context.compact.pending_compact.turn_guard();
     let mut loop_state = LoopState::default();
     let mut semantic_iterations = 0usize;
     // A deferred request keeps its iteration and tool results while Receive

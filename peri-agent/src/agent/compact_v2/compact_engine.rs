@@ -56,7 +56,7 @@ impl CompactResult {
 }
 
 /// 未进入自动压缩区间（或自动关闭、shadow 降级）时的无变更结果。
-pub(super) fn skipped_result(before_visible_len: usize) -> CompactResult {
+pub(crate) fn skipped_result(before_visible_len: usize) -> CompactResult {
     CompactResult {
         strategy: CompactStrategy::Skip,
         affected_count: 0,

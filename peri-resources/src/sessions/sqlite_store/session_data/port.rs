@@ -20,6 +20,10 @@ use crate::sessions::sqlite_store::row_mapping::THREAD_META_COLUMNS;
 
 #[async_trait]
 impl SessionDataPort for SqliteSessionData {
+    fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
+        Some(self)
+    }
+
     fn oauth_credentials_for_workspace(
         self: Arc<Self>,
         workspace_id: peri_acp_types::workspace::WorkspaceId,
@@ -740,14 +744,7 @@ impl SessionDataPort for SqliteSessionData {
         id: &ThreadId,
         change: &CompactionChange,
     ) -> SessionResourceResult<()> {
-        self.writable()?;
-        let mut tx = self
-            .database
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| super::map_sqlx(&e))?;
-        self.require_session(&mut tx, id).await?;
+        let mut tx = self.begin_compaction(id).await?;
         compaction::commit_compaction_lifecycle_on(&mut tx, id, change)
             .await
             .map_err(super::write_failure)?;

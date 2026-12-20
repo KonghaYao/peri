@@ -78,6 +78,9 @@ impl BaseTool for WorkTool {
 }
 
 struct SummaryModel {
+    paused: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
     failures: usize,
     calls: AtomicUsize,
     order: Arc<parking_lot::Mutex<Vec<&'static str>>>,
@@ -105,6 +108,10 @@ impl peri_model::Model for SummaryModel {
         self.order.lock().push("summary");
         self.requests.lock().push(request);
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        if self.paused.load(Ordering::SeqCst) {
+            self.release.notified().await;
+        }
         if let Some(cancel) = &self.cancel {
             if call == 1 {
                 cancel.cancel();
@@ -143,6 +150,9 @@ async fn make_scenario(
     });
     let turn = session.start_turn();
     let summary = Arc::new(SummaryModel {
+        paused: Default::default(),
+        entered: Default::default(),
+        release: Default::default(),
         failures,
         calls: AtomicUsize::new(0),
         order: order.clone(),
@@ -337,4 +347,194 @@ async fn test_compact_retry_existing_failure_limit_is_terminal() {
     );
     assert_eq!(summary.calls.load(Ordering::SeqCst), 0);
     assert!(model.requests.lock().is_empty());
+}
+
+fn soft_pressure(ctx: &mut StageContext, enabled: bool) {
+    ctx.compact.compact_config = Some(CompactConfig {
+        async_compact_enabled: enabled,
+        ..Default::default()
+    });
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old instruction"));
+    let usage = peri_model::TokenUsage {
+        input_tokens: 80_000,
+        output_tokens: 0,
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: None,
+    };
+    ctx.compact.token_tracker.write().accumulate(&usage);
+}
+
+async fn compact_step(ctx: &StageContext) -> bool {
+    super::run_compact(crate::agent::stages::CompactInput {
+        context: ctx.clone(),
+        has_tool_calls: false,
+    })
+    .await
+    .expect("compact boundary")
+    .compacted
+}
+
+#[tokio::test]
+async fn async_compact_slot_keeps_reason_live_and_preserves_tail_on_reload() {
+    let (bound, mut ctx, model, summary, mut events) = make_scenario(0, false).await;
+    soft_pressure(&mut ctx, true);
+    summary.paused.store(true, Ordering::SeqCst);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert!(!compact_step(&ctx).await);
+        summary.entered.notified().await;
+        assert!(!compact_step(&ctx).await);
+        assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
+        let pending = bound
+            .resources
+            .load_session_snapshot(&bound.thread_id)
+            .await
+            .expect("read persisted snapshot");
+        assert_eq!(pending.payloads.len(), 2);
+        let slot = pending.payloads[1].id();
+        assert!(pending.flags[&slot].excluded);
+        assert!(pending.payloads[1].as_message().is_some_and(|m| m.content().is_empty()));
+        let before = bound
+            .resources
+            .load_active_snapshot(&bound.thread_id)
+            .await
+            .expect("read persisted snapshot");
+        assert_eq!(before.payloads.len(), 1);
+        let reason = || crate::agent::stages::reason::run_reason(crate::agent::stages::ReasonInput {
+            context: ctx.clone(),
+            has_tool_calls: false,
+        });
+        let _ = reason().await.expect("Reason must not wait for a speculative summary");
+        assert!(model.requests.lock()[0].iter().all(|m| m.id() != slot));
+        let tail = ctx.session.transcript.write().append(BaseMessage::human("do not commit"));
+        summary.release.notify_one();
+        while !compact_step(&ctx).await {
+            tokio::task::yield_now().await;
+        }
+        let _ = reason().await.expect("Reason after activation");
+        let active = bound
+            .resources
+            .load_active_snapshot(&bound.thread_id)
+            .await
+            .expect("read persisted snapshot");
+        let ids: Vec<_> = active.payloads.iter().map(|p| p.id()).collect();
+        assert_eq!(ids, [slot, tail]);
+        assert!(active.payloads[0].as_message().is_some_and(|m| m.content().contains("RECOVERED")));
+        let requests = model.requests.lock();
+        let after = &requests[1];
+        assert_eq!(after.iter().filter(|m| m.id() == slot).count(), 1);
+        assert_eq!(after.iter().filter(|m| m.id() == tail).count(), 1);
+        assert!(after.iter().position(|m| m.id() == slot) < after.iter().position(|m| m.id() == tail));
+        assert!(!after.iter().any(|m| m.content().contains("old instruction")));
+        assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::iter::from_fn(|| events.try_observe())
+                .filter(|event| matches!(event, ObserveEvent::MessagesCompacted { .. }))
+                .count(),
+            1
+        );
+    })
+    .await
+    .expect("background work must not block the foreground");
+}
+
+#[tokio::test]
+async fn async_compact_off_and_shadow_do_not_reserve() {
+    for enabled in [false, true] {
+        let (bound, mut ctx, _, summary, _) = make_scenario(0, false).await;
+        soft_pressure(&mut ctx, enabled);
+        ctx.compact
+            .compact_config
+            .as_mut()
+            .expect("config")
+            .shadow_mode_enabled = enabled;
+        assert!(!compact_step(&ctx).await);
+        let transcript = std::mem::take(&mut *ctx.session.transcript.write());
+        transcript.flush_persistence().await.expect("flush history");
+        let snapshot = bound
+        .resources
+        .load_session_snapshot(&bound.thread_id)
+        .await
+        .expect("read persisted snapshot");
+        assert_eq!(snapshot.payloads.len(), 1);
+        assert_eq!(summary.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn async_compact_rejects_an_edited_prefix() {
+    let (_bound, mut ctx, _, summary, _) = make_scenario(0, false).await;
+    soft_pressure(&mut ctx, true);
+    summary.paused.store(true, Ordering::SeqCst);
+    assert!(!compact_step(&ctx).await);
+    let first = ctx.session.transcript.read().entries()[0].id();
+    ctx.session.transcript.write().replace_by_id(
+        BaseMessage::human("new instruction").with_message_id(first),
+    );
+    summary.release.notify_one();
+    assert!(!compact_step(&ctx).await);
+    let transcript = ctx.session.transcript.read();
+    assert_eq!(transcript.visible_messages()[0].content(), "new instruction");
+    assert!(!transcript.full_compaction_committed());
+}
+
+#[tokio::test]
+async fn async_compact_slot_transaction_rolls_back_and_rejects_replay() {
+    use crate::messages::MessageId;
+    use crate::thread::CompactionChange;
+    use peri_acp_types::store::MessageFlags;
+
+    let bound = TestSession::open().await;
+    let mut transcript = crate::session::MessageTranscript::new()
+        .with_persistence(bound.resources(), bound.thread_id());
+    let slot = MessageId::new();
+    transcript.reserve_compact_slot(slot).await.expect("reserve slot");
+    let summary = BaseMessage::human("ready").with_message_id(slot);
+    let mut change = CompactionChange {
+        appended_messages: Vec::new(),
+        flag_updates: vec![(slot, MessageFlags::default()), (MessageId::new(), MessageFlags::default())],
+    };
+    let writer = bound.resources.compact_slots().expect("SQLite slots");
+    assert!(writer.activate(&bound.thread_id, &summary, &change).await.is_err());
+    let old = bound
+        .resources
+        .load_session_snapshot(&bound.thread_id)
+        .await
+        .expect("read persisted snapshot");
+    assert!(old.flags[&slot].excluded);
+    assert!(old.payloads[0].as_message().is_some_and(|m| m.content().is_empty()));
+    change.flag_updates.pop();
+    writer
+        .activate(&bound.thread_id, &summary, &change)
+        .await
+        .expect("activate exactly once");
+    assert!(writer.activate(&bound.thread_id, &summary, &change).await.is_err());
+}
+
+#[tokio::test]
+async fn async_compact_turn_exit_leaves_original_history_active() {
+    let (bound, mut ctx, _, summary, _) = make_scenario(0, false).await;
+    soft_pressure(&mut ctx, true);
+    summary.paused.store(true, Ordering::SeqCst);
+    let guard = ctx.compact.pending_compact.turn_guard();
+    assert!(!compact_step(&ctx).await);
+    tokio::time::timeout(std::time::Duration::from_secs(5), summary.entered.notified())
+        .await
+        .expect("started background summary");
+    drop(guard);
+    summary.release.notify_one();
+    tokio::task::yield_now().await;
+    assert!(!compact_step(&ctx).await);
+    let active = bound
+        .resources
+        .load_active_snapshot(&bound.thread_id)
+        .await
+        .expect("reload after cancellation");
+    assert_eq!(active.payloads.len(), 1);
+    assert_eq!(
+        active.payloads[0].as_message().expect("original").content(),
+        "old instruction"
+    );
 }
