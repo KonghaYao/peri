@@ -31,11 +31,9 @@ impl SessionEnvironment {
         }
     }
 
-    pub(crate) fn board_consumer_ready(&self) -> bool {
-        self.board_consumer
-            .lock()
-            .as_ref()
-            .is_some_and(BoardTaskConsumer::ready)
+    #[cfg(test)]
+    pub(crate) fn board_consumer_attached(&self) -> bool {
+        self.board_consumer.lock().is_some()
     }
 
     pub(crate) async fn start_board_consumer(

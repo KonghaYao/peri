@@ -91,20 +91,15 @@ impl Client {
         Ok(result)
     }
 
-    pub async fn ready(&self, ready: bool) -> Result<(), String> {
-        self.call("BoardConsumerReady", json!({ "ready":ready }))
-            .await?;
-        Ok(())
-    }
-
     pub async fn connect(&self) -> Result<(McpResourceSubscription, Page), String> {
         let stream = self
             .pool
             .subscribe_instance_resource("board", CHANGES)
             .await?;
         // Subscribe first. The snapshot closes the gap before subscription.
-        // The shared runner publishes readiness after this handshake and before
-        // baseline reconcile, because BoardClaim requires ready ownership.
+        // `board://changes` signals local writes and other-process commits
+        // (the board crate polls `PRAGMA data_version`); every signal wakes a
+        // fresh `BoardPoll`, and the runner's 5s RESCAN bounds missed signals.
         let page = self.poll().await?;
         Ok((stream, page))
     }

@@ -342,12 +342,6 @@ pub(super) const BOARD_CAPABILITY_TOOLS: &[CapabilityTool] = &[
         ContextRetention::SideEffectReceipt,
         true
     ),
-    host_only!(
-        "board",
-        "BoardConsumerReady",
-        ContextRetention::PreviewOnly,
-        false
-    ),
     host_only!("board", "BoardPoll", ContextRetention::PreviewOnly, false),
     host_only!("board", "BoardClaim", ContextRetention::PreviewOnly, false),
     host_only!("board", "BoardRenew", ContextRetention::PreviewOnly, false),

@@ -374,7 +374,6 @@ fn host_injection_and_resources_are_frozen() {
     );
     for op in [
         "BoardPoll",
-        "BoardConsumerReady",
         "BoardClaim",
         "BoardRenew",
         "BoardRelease",

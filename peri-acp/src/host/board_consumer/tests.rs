@@ -17,6 +17,9 @@ use tokio_util::sync::CancellationToken;
 use super::execution::Execution;
 use super::protocol::{Assignment, Client};
 use super::BoardTaskConsumer;
+use crate::host::interaction_router::SessionInteractionRouter;
+use crate::transport::types::{AcpError, IncomingMessage, RequestId};
+use crate::transport::AcpTransport;
 
 #[derive(Default)]
 struct Wire {
@@ -30,8 +33,9 @@ struct Wire {
     lose_result: AtomicBool,
     lose_ack: AtomicBool,
     fail_listen: AtomicBool,
-    ready: AtomicBool,
-    rejected_claim: AtomicBool,
+    hold_poll: AtomicBool,
+    poll_entered: tokio::sync::Notify,
+    poll_release: tokio::sync::Notify,
     result_error: Mutex<Option<String>>,
     renew_reply: Mutex<Option<Value>>,
 }
@@ -111,22 +115,18 @@ impl McpPoolPort for Wire {
         assert!(!args.to_string().contains("secret"));
         self.calls.lock().push((tool.to_owned(), args.clone()));
         let result = match tool {
-            "BoardConsumerReady" => {
-                let ready = args["ready"].as_bool().expect("ready flag");
-                self.ready.store(ready, Ordering::SeqCst);
-                json!({"ready":ready})
-            }
-            "BoardClose" => {
-                self.ready.store(false, Ordering::SeqCst);
-                json!({})
-            }
-            "BoardPoll" => self.page.lock().clone(),
-            "BoardClaim" => {
-                // Mirror the real Board server ownership gate (server.rs:99-100).
-                if !self.ready.load(Ordering::SeqCst) {
-                    self.rejected_claim.store(true, Ordering::SeqCst);
-                    return Err("board consumer is not ready; no work started".into());
+            "BoardClose" => json!({}),
+            "BoardPoll" => {
+                let page = self.page.lock().clone();
+                if self.hold_poll.swap(false, Ordering::SeqCst) {
+                    self.poll_entered.notify_one();
+                    self.poll_release.notified().await;
                 }
+                page
+            }
+            "BoardClaim" => {
+                // Connected session views claim without a readiness or
+                // generation handshake; scope checks live in the board crate.
                 let task_id = args["taskId"].as_str().expect("task id").to_owned();
                 let grant = if task_id == "7" {
                     self.grant.lock().clone()
@@ -290,6 +290,13 @@ impl Fixture {
     }
 
     async fn start(&self) -> Result<BoardTaskConsumer, String> {
+        self.start_with_ui(Weak::new()).await
+    }
+
+    async fn start_with_ui(
+        &self,
+        ui: Weak<SessionInteractionRouter>,
+    ) -> Result<BoardTaskConsumer, String> {
         BoardTaskConsumer::start(
             self.wire.clone(),
             "secret".to_owned(),
@@ -297,9 +304,38 @@ impl Fixture {
             SessionInbox::new(self.queue.clone()).handle(),
             self.mode.clone(),
             "session".into(),
-            Weak::new(),
+            ui,
         )
         .await
+    }
+}
+
+#[derive(Default)]
+struct RecordingTransport {
+    notifications: Mutex<Vec<(String, Value)>>,
+}
+
+#[async_trait]
+impl AcpTransport for RecordingTransport {
+    async fn send_request(&self, _method: &str, _params: Value) -> Result<Value, AcpError> {
+        Ok(Value::Null)
+    }
+
+    async fn send_notification(&self, method: &str, params: Value) -> Result<(), AcpError> {
+        self.notifications.lock().push((method.to_owned(), params));
+        Ok(())
+    }
+
+    async fn recv(&self) -> Option<IncomingMessage> {
+        None
+    }
+
+    async fn send_response(
+        &self,
+        _id: RequestId,
+        _result: Result<Value, AcpError>,
+    ) -> Result<(), AcpError> {
+        Ok(())
     }
 }
 
@@ -318,65 +354,52 @@ async fn failed_subscribe_never_admits_work() {
     let f = Fixture::new(json!("ignored"));
     f.wire.fail_listen.store(true, Ordering::SeqCst);
     assert!(f.start().await.is_err());
+    {
+        let calls = f.wire.calls.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "subscribe");
+    }
     assert!(f.wire.arguments("BoardConsumerReady").is_empty());
     assert!(f.model.params.lock().is_empty());
 }
 
 #[tokio::test]
-async fn wire_fixture_rejects_claim_before_ready_and_accepts_after() {
+async fn claim_needs_no_ready_handshake_or_generation_ownership() {
     let f = Fixture::new(json!("ignored"));
     let args = json!({"taskId":"7","claimId":"gate"});
     let meta = Some(json!({"peri/boardConsumer":"secret"}));
-    let error = f
-        .wire
-        .call_instance_tool("board", "BoardClaim", args.clone(), meta.clone())
-        .await
-        .expect_err("BoardClaim must be gated by server ownership");
-    assert!(error.contains("not ready"), "{error}");
-    assert!(f
-        .wire
-        .call_instance_tool(
-            "board",
-            "BoardConsumerReady",
-            json!({"ready":true}),
-            meta.clone(),
-        )
-        .await
-        .is_ok());
-    assert!(f
+    let grant = f
         .wire
         .call_instance_tool("board", "BoardClaim", args, meta)
         .await
-        .is_ok());
+        .expect("connected view claims without BoardConsumerReady");
+    let grant: Value = serde_json::from_str(&grant).expect("JSON grant");
+    assert_eq!(grant["taskId"], "7");
+    assert!(f.wire.arguments("BoardConsumerReady").is_empty());
 }
 
 #[tokio::test]
-async fn baseline_claim_succeeds_after_ready_gate() {
+async fn baseline_claim_succeeds_without_ready_handshake() {
     let f = Fixture::new(json!("done"));
     let consumer = f.start().await.unwrap();
-    assert!(
-        !consumer.ready(),
-        "local readiness must wait for BoardConsumerReady(true)"
-    );
     eventually(|| f.model.params.lock().len() == 1).await;
     {
         let calls = f.wire.calls.lock();
         assert_eq!(calls[0].0, "subscribe");
         assert_eq!(calls[1].0, "BoardPoll");
-        let ready = calls
-            .iter()
-            .position(|(name, args)| name == "BoardConsumerReady" && args["ready"] == true)
-            .expect("consumer ready must be published");
+        assert!(
+            calls.iter().all(|(name, _)| name != "BoardConsumerReady"),
+            "readiness handshake is removed: {calls:?}"
+        );
         let claim = calls
             .iter()
             .position(|(name, _)| name == "BoardClaim")
             .expect("baseline task must be claimed");
         assert!(
-            ready < claim,
-            "baseline BoardClaim must run under server ready ownership: {calls:?}"
+            claim > 1,
+            "baseline claim follows the initial snapshot: {calls:?}"
         );
     }
-    assert!(!f.wire.rejected_claim.load(Ordering::SeqCst));
     consumer.stop().await;
 }
 
@@ -636,19 +659,15 @@ async fn one_claim_and_one_mq_entry_even_when_both_receipts_are_lost() {
     let calls = f.wire.calls.lock();
     assert_eq!(calls[0].0, "subscribe");
     assert_eq!(calls[1].0, "BoardPoll");
-    let ready = calls
-        .iter()
-        .position(|(name, args)| name == "BoardConsumerReady" && args["ready"] == true)
-        .expect("consumer ready must be published");
     let claim = calls
         .iter()
         .position(|(name, _)| name == "BoardClaim")
         .expect("baseline reconcile must claim the task");
+    assert!(claim > 1);
     assert!(
-        ready < claim,
-        "BoardClaim requires ready ownership from BoardConsumerReady(true)"
+        calls.iter().all(|(name, _)| name != "BoardConsumerReady"),
+        "readiness handshake is removed: {calls:?}"
     );
-    assert!(!f.wire.rejected_claim.load(Ordering::SeqCst));
     assert_eq!(calls.last().unwrap().0, "BoardClose");
 }
 
@@ -821,19 +840,158 @@ async fn reconnect_does_not_restart_live_claim_and_shutdown_settles_it() {
     eventually(|| f.model.params.lock().len() == 1).await;
     assert!(f.mode.board_pending());
     f.wire.updates.lock().take();
-    eventually(|| !consumer.ready()).await;
-    eventually(|| f.wire.arguments("BoardConsumerReady").len() >= 3).await;
-    eventually(|| consumer.ready()).await;
+    eventually(|| f.wire.arguments("subscribe").len() == 2).await;
+    eventually(|| f.wire.arguments("BoardPoll").len() >= 3).await;
     assert_eq!(f.model.params.lock().len(), 1);
-    assert_eq!(f.wire.arguments("BoardConsumerReady")[1]["ready"], false);
-    drop(consumer.stop());
-    assert!(!consumer.ready());
+    assert!(f.wire.arguments("BoardConsumerReady").is_empty());
+    let draining = consumer.stop();
+    drop(draining);
     // A caller which lost its connection cannot cancel the shutdown itself.
     tokio::join!(consumer.stop(), consumer.stop());
     consumer.stop().await;
     assert_eq!(f.wire.arguments("BoardResult")[0]["status"], "blocked");
     assert_eq!(f.wire.arguments("BoardClose").len(), 1);
     assert!(!f.mode.board_pending());
+}
+
+#[tokio::test]
+async fn reconnect_baseline_claims_queued_task_without_readiness_gate() {
+    let f = Fixture::new(json!("ignored"));
+    f.model.wait.store(true, Ordering::SeqCst);
+    let consumer = f.start().await.unwrap();
+    eventually(|| f.model.params.lock().len() == 1).await;
+    // Another session/process queued task 8 while this subscription was lost.
+    *f.wire.page.lock() = json!({
+        "active":true,
+        "tasks":[{"id":"8","kind":"implementation","actor":"contractor/8/1"}],
+        "deliveries":[],
+        "leases":[{"taskId":"7","epoch":3}]
+    });
+    f.wire.grants.lock().insert(
+        "8".into(),
+        json!({
+            "taskId":"8","epoch":5,"actor":"contractor/8/1","employment":"contractor",
+            "kind":"implementation","prompt":"queued work","leaseSeconds":120
+        }),
+    );
+    f.wire.updates.lock().take();
+    eventually(|| f.model.params.lock().len() == 2).await;
+    assert_eq!(f.wire.arguments("subscribe").len(), 2);
+    assert!(f.wire.arguments("BoardConsumerReady").is_empty());
+    let claims = f.wire.arguments("BoardClaim");
+    assert!(claims.iter().any(|args| args["taskId"] == "8"));
+    assert_eq!(
+        claims.iter().filter(|args| args["taskId"] == "7").count(),
+        1,
+        "live claim must not be restarted across reconnect"
+    );
+    assert!(f.mode.board_pending());
+    consumer.stop().await;
+    assert_eq!(f.wire.arguments("BoardClose").len(), 1);
+}
+
+#[tokio::test]
+async fn remote_change_notification_repolls_claims_and_notifies_ui() {
+    let f = Fixture::new(json!("done"));
+    *f.wire.page.lock() = json!({
+        "active":false,"tasks":[],"deliveries":[],"leases":[]
+    });
+    let transport = Arc::new(RecordingTransport::default());
+    let router = Arc::new(SessionInteractionRouter::new(
+        "session",
+        Arc::new(tokio::sync::Mutex::new(())),
+    ));
+    router
+        .register_connection("conn-1", Arc::clone(&transport) as Arc<dyn AcpTransport>)
+        .expect("endpoint registration");
+    let consumer = f.start_with_ui(Arc::downgrade(&router)).await.unwrap();
+    eventually(|| f.wire.arguments("BoardPoll").len() >= 2).await;
+    transport.notifications.lock().clear();
+    let polls_before = f.wire.arguments("BoardPoll").len();
+    // Another process commits task 8 to the shared board. The board crate
+    // turns its data_version poll into `board://changes`; the consumer must
+    // mark dirty, re-poll, claim, and notify the ACP/TUI view.
+    *f.wire.page.lock() = json!({
+        "active":true,
+        "tasks":[{"id":"8","kind":"review","actor":"reviewer"}],
+        "deliveries":[],
+        "leases":[]
+    });
+    f.wire.grants.lock().insert(
+        "8".into(),
+        json!({
+            "taskId":"8","epoch":5,"actor":"reviewer","employment":"employee",
+            "kind":"review","prompt":"verify external work","leaseSeconds":120
+        }),
+    );
+    let notified_at = tokio::time::Instant::now();
+    f.wire.signal();
+    eventually(|| f.model.params.lock().len() == 1).await;
+    assert!(
+        notified_at.elapsed() < Duration::from_secs(1),
+        "cross-process signal latency must stay bounded: {:?}",
+        notified_at.elapsed()
+    );
+    assert!(f.wire.arguments("BoardPoll").len() > polls_before);
+    assert!(f
+        .wire
+        .arguments("BoardClaim")
+        .iter()
+        .any(|args| args["taskId"] == "8"));
+    eventually(|| {
+        transport
+            .notifications
+            .lock()
+            .iter()
+            .any(|(method, params)| method == "board/changed" && params["sessionId"] == "session")
+    })
+    .await;
+    assert!(f.wire.arguments("BoardConsumerReady").is_empty());
+    consumer.stop().await;
+}
+
+#[tokio::test]
+async fn change_signal_during_inflight_stale_poll_is_not_lost() {
+    let f = Fixture::new(json!("done"));
+    *f.wire.page.lock() = json!({
+        "active":false,"tasks":[],"deliveries":[],"leases":[]
+    });
+    let consumer = f.start().await.unwrap();
+    eventually(|| f.wire.arguments("BoardPoll").len() >= 2).await;
+    // Hold the next poll after it snapshots the old empty page.
+    f.wire.hold_poll.store(true, Ordering::SeqCst);
+    f.wire.signal();
+    tokio::time::timeout(Duration::from_secs(1), f.wire.poll_entered.notified())
+        .await
+        .expect("consumer entered the held poll");
+    // Commit while the poll is in flight: its stale snapshot misses task 8.
+    *f.wire.page.lock() = json!({
+        "active":true,
+        "tasks":[{"id":"8","kind":"implementation","actor":"contractor/8/1"}],
+        "deliveries":[],
+        "leases":[]
+    });
+    f.wire.grants.lock().insert(
+        "8".into(),
+        json!({
+            "taskId":"8","epoch":5,"actor":"contractor/8/1","employment":"contractor",
+            "kind":"implementation","prompt":"work","leaseSeconds":120
+        }),
+    );
+    f.wire.signal();
+    let polls_before_release = f.wire.arguments("BoardPoll").len();
+    f.wire.poll_release.notify_one();
+    eventually(|| f.model.params.lock().len() == 1).await;
+    assert!(
+        f.wire.arguments("BoardPoll").len() > polls_before_release,
+        "buffered change signal must trigger a fresh poll after the stale one"
+    );
+    assert!(f
+        .wire
+        .arguments("BoardClaim")
+        .iter()
+        .any(|args| args["taskId"] == "8"));
+    consumer.stop().await;
 }
 
 fn grant(kind: &str) -> Assignment {

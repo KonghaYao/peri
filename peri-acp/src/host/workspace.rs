@@ -73,7 +73,7 @@ pub(crate) async fn attach_consumers(
         }
         return Err(error);
     }
-    // Do not activate Coordinator until both the builtin and its consumer are ready.
+    // Do not activate Coordinator until both consumers are attached.
     cfg.session_manager
         .set_coordinator_beta_enabled(session_id, board_enabled);
     Ok(())

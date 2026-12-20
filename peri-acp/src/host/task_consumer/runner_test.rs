@@ -1,4 +1,4 @@
-//! 共享 runner 生命周期：就绪顺序、重连 Keep/Cancel、drain 与超时 abort。
+//! 共享 runner 生命周期：基线→就绪→驱动顺序、重连 Keep/Cancel、drain 与超时 abort。
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,6 @@ struct LifecycleBackend {
     fail_refreshes: usize,
     drives: usize,
     sessions_before_cancel: usize,
-    ready_before_baseline: bool,
 }
 
 impl LifecycleBackend {
@@ -43,7 +42,6 @@ impl LifecycleBackend {
             fail_refreshes: 0,
             drives: 0,
             sessions_before_cancel: 1,
-            ready_before_baseline: false,
         }
     }
 
@@ -80,10 +78,6 @@ impl Backend for LifecycleBackend {
         Ok(())
     }
 
-    fn ready_before_baseline(&self) -> bool {
-        self.ready_before_baseline
-    }
-
     async fn drive(&mut self, _session: ()) {
         self.record("drive");
         self.drives += 1;
@@ -108,6 +102,10 @@ impl Backend for LifecycleBackend {
 }
 
 async fn run_lifecycle(backend: &mut LifecycleBackend, cancel: &CancellationToken) {
+    run_lifecycle_events(backend, cancel).await;
+}
+
+async fn run_lifecycle_events<B: Backend + Send>(backend: &mut B, cancel: &CancellationToken) {
     tokio::time::timeout(Duration::from_secs(1), run(backend, cancel))
         .await
         .expect("runner must finish promptly");
@@ -143,28 +141,60 @@ async fn run_orders_connect_baseline_before_ready_and_withdraws_after_drive() {
 }
 
 #[tokio::test]
-async fn run_ready_before_baseline_orders_ready_then_refresh() {
+async fn run_without_readiness_protocol_orders_baseline_before_drive() {
+    struct NoReadyBackend {
+        cancel: CancellationToken,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Backend for NoReadyBackend {
+        type Session = ();
+
+        fn name(&self) -> &'static str {
+            "no-ready-fake"
+        }
+
+        async fn connect(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("connect".into());
+            Ok(())
+        }
+
+        async fn refresh(&mut self, _session: &mut ()) -> Result<(), String> {
+            self.events.lock().unwrap().push("refresh:ok".into());
+            Ok(())
+        }
+
+        async fn drive(&mut self, _session: ()) {
+            self.events.lock().unwrap().push("drive".into());
+            self.cancel.cancel();
+        }
+
+        async fn on_shutdown(&mut self, timeout: Duration) -> usize {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("shutdown:{}", timeout.as_millis()));
+            0
+        }
+
+        fn reconnect_policy(&self) -> ReconnectPolicy {
+            ReconnectPolicy::keep()
+        }
+    }
+
     let cancel = CancellationToken::new();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let mut backend = LifecycleBackend::new(
-        cancel.clone(),
-        events.clone(),
-        quick_policy(Reconnect::Keep),
-    );
-    backend.ready_before_baseline = true;
+    let mut backend = NoReadyBackend {
+        cancel: cancel.clone(),
+        events: events.clone(),
+    };
 
-    run_lifecycle(&mut backend, &cancel).await;
+    run_lifecycle_events(&mut backend, &cancel).await;
 
     assert_eq!(
         recorded_events(&events),
-        [
-            "connect",
-            "ready:true",
-            "refresh:ok",
-            "drive",
-            "shutdown:5000",
-            "ready:false",
-        ]
+        ["connect", "refresh:ok", "drive", "shutdown:5000"]
     );
 }
 

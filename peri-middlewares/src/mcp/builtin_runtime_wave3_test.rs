@@ -375,18 +375,13 @@ async fn v5_board_scopes_model_calls_and_delivers_change_signals() {
         .as_ref()
         .unwrap()
         .consumer_token();
-    pool.call_instance_tool("board", "BoardConsumerReady", json!({"ready":true}), None)
+    pool.call_instance_tool("board", "BoardPoll", json!({}), None)
         .await
         .expect_err("the host channel must require its binding");
     let consumer = json!({"peri/boardConsumer": token});
-    pool.call_instance_tool(
-        "board",
-        "BoardConsumerReady",
-        json!({"ready":true}),
-        Some(consumer.clone()),
-    )
-    .await
-    .expect("authenticated host");
+    pool.call_instance_tool("board", "BoardPoll", json!({}), Some(consumer.clone()))
+        .await
+        .expect("authenticated host");
     let mut subscription = pool
         .subscribe_instance_resource("board", "board://changes")
         .await

@@ -1,11 +1,12 @@
-//! 任务消费者共享 runner：订阅 → 基线 reconcile → 就绪 → 事件循环 → 撤就绪/
-//! 200ms→5s 重连 → 5s drain abort。
+//! 任务消费者共享 runner：订阅 → 基线 reconcile → 就绪（如适配器有就绪协议）→
+//! 事件循环 → 撤就绪/200ms→5s 重连 → 5s drain abort。
 //!
 //! 两个消费者共享同一生命周期抓手，adapter 只通过 [`Backend`] 注入协议差异：
-//! - Board 事件循环保留 live claim 跨订阅继续执行（[`Reconnect::Keep`]），且服务端
-//!   `BoardClaim` 以 ready 建立的 `state.owns` 为前提，因此先置就绪再执行基线认领；
-//! - Workflow 订阅中断即取消并收口当前会话执行（[`Reconnect::Cancel`]），基线扫描
-//!   只要求消费者令牌，保持 `subscribe → 基线 reconcile → ready`。
+//! - Board 没有本地 readiness 位，服务端 `BoardPlan`/`BoardClaim` 只依赖已连接视图与
+//!   会话数据作用域：`set_ready` 走默认 no-op，基线扫描直接认领 queued 任务；事件循环
+//!   保留 live claim 跨订阅继续执行（[`Reconnect::Keep`]），重连后再次经基线扫描认领。
+//! - Workflow 订阅中断即取消并收口当前会话执行（[`Reconnect::Cancel`]），保留
+//!   `WorkflowConsumerReady` 就绪位与 `connect → 基线 reconcile → ready → drive` 顺序。
 //!
 //! 重连退避复用共享 [`RetryPolicy`]，在飞任务的收口复用共享
 //! [`Scheduler::drain`](super::jobs::Scheduler::drain)（超时强制中止并回收）。
@@ -77,25 +78,19 @@ pub(crate) trait Backend {
     /// 建立订阅并读取建立基线所需的数据；失败进入重连退避。
     async fn connect(&mut self) -> Result<Self::Session, String>;
 
-    /// 基线 reconcile：成功后才允许置就绪；失败不置就绪并按会话中断重连。
+    /// 基线 reconcile：成功后才允许置就绪；失败按会话中断重连。
     async fn refresh(&mut self, session: &mut Self::Session) -> Result<(), String>;
-
-    /// 基线 reconcile 与就绪的先后顺序。
-    ///
-    /// 默认按 #1214 的 `connect → refresh → ready(true)`：Workflow 的
-    /// `WorkflowAgentClaim` 只要求消费者令牌，就绪只约束新启动。返回 `true` 时
-    /// runner 改为 `connect → ready(true) → refresh`：Board 服务端 `BoardClaim`
-    /// 要求 `BoardConsumerReady(true)` 建立的 `state.owns`；`connect` 已完成订阅与
-    /// 初始快照读取，因此基线快照仍早于就绪，只有认领在就绪后执行。
-    fn ready_before_baseline(&self) -> bool {
-        false
-    }
 
     /// 单条订阅的事件循环；返回即订阅终止/需要重连。
     async fn drive(&mut self, session: Self::Session);
 
-    /// 置/撤消费者就绪位。
-    async fn set_ready(&mut self, ready: bool) -> Result<(), String>;
+    /// 置/撤消费者就绪位（仅实现服务端就绪协议的 adapter 覆盖）。
+    ///
+    /// 默认 no-op：Board 没有本地 readiness/服务端就绪位；Workflow 覆盖为
+    /// `WorkflowConsumerReady`，保持既有就绪门与 `connect → refresh → ready → drive` 顺序。
+    async fn set_ready(&mut self, _ready: bool) -> Result<(), String> {
+        Ok(())
+    }
 
     /// 取消并收口在飞任务；`timeout` 内未结束的任务必须中止并返回未收口数量。
     async fn on_shutdown(&mut self, timeout: Duration) -> usize;
@@ -122,36 +117,26 @@ async fn awaited<F: std::future::Future>(
     }
 }
 
-/// 按 adapter 声明的顺序完成基线 reconcile 与就绪；取消优先于进行中的步骤。
-async fn establish<B: Backend>(
+/// 按 adapter 完成基线 reconcile 与就绪；取消优先于进行中的步骤。
+async fn establish<B: Backend + Send>(
     backend: &mut B,
     session: &mut B::Session,
     cancel: &CancellationToken,
-    ready_first: bool,
 ) -> SessionStart {
-    if ready_first {
-        match awaited(cancel, backend.set_ready(true)).await {
-            None => return SessionStart::Cancelled,
-            Some(Err(error)) => return SessionStart::ReadyFailed(error),
-            Some(Ok(())) => {}
-        }
-    }
     match awaited(cancel, backend.refresh(session)).await {
         None => return SessionStart::Cancelled,
         Some(Err(error)) => return SessionStart::BaselineFailed(error),
         Some(Ok(())) => {}
     }
-    if !ready_first {
-        match awaited(cancel, backend.set_ready(true)).await {
-            None => return SessionStart::Cancelled,
-            Some(Err(error)) => return SessionStart::ReadyFailed(error),
-            Some(Ok(())) => {}
-        }
+    match awaited(cancel, backend.set_ready(true)).await {
+        None => return SessionStart::Cancelled,
+        Some(Err(error)) => return SessionStart::ReadyFailed(error),
+        Some(Ok(())) => {}
     }
     SessionStart::Ready
 }
 
-async fn withdraw_ready<B: Backend>(backend: &mut B) {
+async fn withdraw_ready<B: Backend + Send>(backend: &mut B) {
     if let Err(error) = backend.set_ready(false).await {
         warn!(
             target: "task.consumer",
@@ -176,14 +161,13 @@ async fn drain_jobs<B: Backend>(backend: &mut B) {
 
 /// 共享消费循环。
 ///
-/// 单条会话顺序为 connect →（按 [`Backend::ready_before_baseline`] 决定）基线
-/// refresh / ready(true) → drive。订阅中断或基线失败进入清理：需要取消的会话先
-/// 收口本地任务，再撤就绪并按 200ms→5s 指数退避重建；只有完整会话（基线 reconcile
+/// 单条会话顺序为 connect → 基线 refresh → ready(true) → drive（无就绪协议的
+/// adapter 使 ready 为 no-op）。订阅中断或基线失败进入清理：需要取消的会话先收口
+/// 本地任务，再撤就绪并按 200ms→5s 指数退避重建；只有完整会话（基线 reconcile
 /// 与就绪都成功）建立后才重置退避计数。runner 退出时同样先取消/收口在飞任务，再
 /// 撤就绪。
-pub(crate) async fn run<B: Backend>(backend: &mut B, cancel: &CancellationToken) {
+pub(crate) async fn run<B: Backend + Send>(backend: &mut B, cancel: &CancellationToken) {
     let policy = backend.reconnect_policy();
-    let ready_first = backend.ready_before_baseline();
     let mut failures: u32 = 0;
     let mut announced = false;
 
@@ -224,7 +208,7 @@ pub(crate) async fn run<B: Backend>(backend: &mut B, cancel: &CancellationToken)
             }
         };
 
-        match establish(backend, &mut session, cancel, ready_first).await {
+        match establish(backend, &mut session, cancel).await {
             SessionStart::Cancelled => break,
             SessionStart::BaselineFailed(error) => {
                 warn!(

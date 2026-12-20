@@ -5,7 +5,6 @@ mod execution;
 mod protocol;
 mod submit;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -32,8 +31,6 @@ const RESCAN: Duration = Duration::from_secs(5);
 pub(crate) struct BoardTaskConsumer {
     stop: CancellationToken,
     finished: CancellationToken,
-    pool: Arc<dyn McpPoolPort>,
-    connected: Arc<AtomicBool>,
 }
 
 struct Driver {
@@ -42,7 +39,6 @@ struct Driver {
     ui: Weak<SessionInteractionRouter>,
     session: String,
     stop: CancellationToken,
-    connected: Arc<AtomicBool>,
     scheduler: Scheduler<JobKey, Job>,
     initial: Option<(McpResourceSubscription, Page)>,
 }
@@ -88,14 +84,12 @@ impl BoardTaskConsumer {
         ui: Weak<SessionInteractionRouter>,
     ) -> Result<Self, String> {
         let client = Client { pool, token };
-        // In particular, do not expose a working BoardPlan tool until the
-        // resources/listen stream and initial snapshot have both succeeded.
+        // Session admission awaits this handshake: a failed subscription or
+        // initial snapshot fails startup instead of running a half-built view.
         let baseline = tokio::time::timeout(Duration::from_secs(20), client.connect())
             .await
             .map_err(|_| "Board consumer initialization timed out".to_owned())??;
         let stop = CancellationToken::new();
-        // Truthful local readiness: only set after BoardConsumerReady(true) succeeds.
-        let connected = Arc::new(AtomicBool::new(false));
         let driver = Driver {
             work: Execution {
                 client: client.clone(),
@@ -107,7 +101,6 @@ impl BoardTaskConsumer {
             ui,
             session,
             stop: stop.clone(),
-            connected: connected.clone(),
             scheduler: Scheduler::new(stop.clone(), Some(MAX_RUNNING)),
             initial: Some(baseline),
         };
@@ -118,7 +111,6 @@ impl BoardTaskConsumer {
         });
         // The owner of shutdown outlives any one session/close request. A
         // caller that disconnects mid-drain cannot prevent BoardClose.
-        let pool = client.pool.clone();
         let finished = CancellationToken::new();
         let signal = finished.clone().drop_guard();
         let shutdown = stop.clone();
@@ -146,18 +138,7 @@ impl BoardTaskConsumer {
                 warn!(%error, "Board view closure unconfirmed");
             }
         });
-        Ok(Self {
-            stop,
-            finished,
-            pool,
-            connected,
-        })
-    }
-
-    pub(super) fn ready(&self) -> bool {
-        !self.stop.is_cancelled()
-            && self.connected.load(Ordering::Acquire)
-            && self.pool.has_instance("board")
+        Ok(Self { stop, finished })
     }
 
     pub(crate) fn stop(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
@@ -184,6 +165,9 @@ impl Driver {
         loop {
             tokio::select! {
                 item = stream.next() => {
+                    // `board://changes` wakes on local mutations and on commits
+                    // from other processes; always re-poll instead of trusting
+                    // the last snapshot. A dropped signal is covered by RESCAN.
                     if item.is_none() {
                         return;
                     }
@@ -392,29 +376,8 @@ impl Backend for Driver {
         Ok(())
     }
 
-    fn ready_before_baseline(&self) -> bool {
-        // Board server rejects BoardClaim until BoardConsumerReady(true) sets
-        // state.owns; the connect snapshot is still read before readiness.
-        true
-    }
-
     async fn drive(&mut self, session: BoardSession) {
         self.consume(session.stream).await;
-    }
-
-    async fn set_ready(&mut self, ready: bool) -> Result<(), String> {
-        if ready {
-            self.work.client.ready(true).await?;
-            self.connected.store(true, Ordering::Release);
-        } else {
-            self.connected.store(false, Ordering::Release);
-            // Shutdown during an active session is closed by BoardClose; keep
-            // the prior behavior of not blocking on readiness withdrawal.
-            if !self.stop.is_cancelled() {
-                self.work.client.ready(false).await?;
-            }
-        }
-        Ok(())
     }
 
     async fn on_shutdown(&mut self, timeout: Duration) -> usize {
