@@ -14,6 +14,7 @@
 //! invented. If the service is unreachable the whole list fails with `503`,
 //! never with a fabricated state.
 
+use futures::TryStreamExt as _;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -26,6 +27,8 @@ use crate::sandbox::{
     SandboxBridgeState, SandboxClient, SandboxClientError, SandboxFileEntry, SandboxObservation,
 };
 use crate::store::{store_failure, SwarmBindingRow, SwarmStore, MAX_BINDING_PAGE};
+
+use super::EnvironmentFileStream;
 
 /// Reserve one standalone environment without starting the sandbox.
 pub async fn create(
@@ -265,6 +268,40 @@ pub async fn list_files(
     })
 }
 
+/// Read one hosted environment workspace file as a stream for `upload_artifact`.
+///
+/// The persisted binding chooses the sandbox identity; the caller cleans the
+/// workspace-relative path and the sandbox service enforces it again. Error
+/// mapping follows the file surface: unreachable bridge is `503`, a lost
+/// sandbox is `404 unknown_environment`, a missing/rejected path is `400
+/// invalid_input`, and an oversized file is `413 request_too_large`.
+pub async fn download_file(
+    store: &dyn SwarmStore,
+    client: Option<&SandboxClient>,
+    environment_id: &str,
+    path: &str,
+) -> Result<EnvironmentFileStream, SwarmError> {
+    const OPERATION: &str = "download_environment_file";
+    let binding = store
+        .swarm_get_binding(environment_id)
+        .await
+        .map_err(|error| store_failure("get_binding", error))?;
+    let Some(binding) = binding else {
+        return Err(SwarmError::unknown_environment(environment_id));
+    };
+    let client = require_client(client, OPERATION)?;
+    let stream = client
+        .open_file_in_sandbox(&binding.sandbox_id, path)
+        .await
+        .map_err(|error| download_bridge_error(OPERATION, environment_id, error))?;
+    let logged_environment = environment_id.to_owned();
+    let stream: EnvironmentFileStream = Box::pin(stream.map_err(move |error| {
+        error.warn(OPERATION, Some(&logged_environment));
+        std::io::Error::other("environment file stream failed")
+    }));
+    Ok(stream)
+}
+
 /// `environment_id` 必须是已知绑定；否则与 retrieve 同一个 `404`。
 async fn require_binding(store: &dyn SwarmStore, environment_id: &str) -> Result<(), SwarmError> {
     let known = store
@@ -280,6 +317,50 @@ async fn require_binding(store: &dyn SwarmStore, environment_id: &str) -> Result
 fn official_file(environment_id: &str, entry: SandboxFileEntry) -> OfficialEnvironmentFile {
     // 桥只返回逻辑路径；`environment_id` 由 service 填，桥不知道也不会编造。
     OfficialEnvironmentFile::new(environment_id, entry.path, entry.size_bytes)
+}
+
+/// 文件读取面的桥错误映射（`upload_artifact` hosted 路径）。
+fn download_bridge_error(
+    operation: &str,
+    environment_id: &str,
+    error: SandboxClientError,
+) -> SwarmError {
+    if !matches!(error, SandboxClientError::NotFound) {
+        error.warn(operation, Some(environment_id));
+    }
+    match error {
+        SandboxClientError::Unavailable(_) => SwarmError::sandbox_bridge_unavailable(operation)
+            .with_details(json!({ "operation": operation, "reason": "unreachable" })),
+        SandboxClientError::NotFound => SwarmError::environment_files_missing(environment_id),
+        SandboxClientError::Rejected { status: 404, .. } => {
+            SwarmError::invalid_input("file not found in the session workspace")
+        }
+        SandboxClientError::Rejected { status: 413, .. } => SwarmError::environment_file_too_large(
+            "path",
+            crate::domain::MAX_ENVIRONMENT_FILE_BYTES,
+        ),
+        SandboxClientError::Rejected {
+            status: 400 | 409,
+            code,
+            message: _,
+        } => SwarmError::invalid_input("the sandbox bridge rejected the file path")
+            .with_details(json!({ "field": "path", "reason": code })),
+        SandboxClientError::Rejected {
+            status,
+            code,
+            message: _,
+        } => SwarmError::sandbox_bridge_unavailable(operation).with_details(json!({
+            "operation": operation,
+            "reason": "rejected",
+            "upstreamStatus": status,
+            "upstreamCode": code,
+        })),
+        SandboxClientError::Invalid(_) => SwarmError::sandbox_bridge_unavailable(operation)
+            .with_details(json!({
+                "operation": operation,
+                "reason": "invalid_response",
+            })),
+    }
 }
 
 /// 文件面的桥错误映射。
@@ -601,5 +682,64 @@ mod tests {
             Some("sandbox_failed")
         );
         assert!(environment.files.is_empty());
+    }
+
+    #[test]
+    fn download_error_mapping_separates_missing_sandbox_file_and_bridge_failures() {
+        let operation = "download_environment_file";
+
+        let unavailable = download_bridge_error(
+            operation,
+            "env_test",
+            SandboxClientError::Unavailable("down".to_owned()),
+        );
+        assert_eq!(unavailable.code(), ErrorCode::SandboxBridgeUnavailable);
+        assert_eq!(unavailable.details()["reason"], json!("unreachable"));
+
+        let lost = download_bridge_error(operation, "env_test", SandboxClientError::NotFound);
+        assert_eq!(lost.code(), ErrorCode::UnknownEnvironment);
+        assert_eq!(lost.details()["reason"], json!("sandbox_not_found"));
+
+        let rejected = |status, code: &str| SandboxClientError::Rejected {
+            status,
+            code: code.to_owned(),
+            message: "upstream".to_owned(),
+        };
+        let missing = download_bridge_error(operation, "env_test", rejected(404, "file-not-found"));
+        assert_eq!(missing.code(), ErrorCode::InvalidInput);
+        assert_eq!(missing.message(), "file not found in the session workspace");
+
+        let too_large =
+            download_bridge_error(operation, "env_test", rejected(413, "file-too-large"));
+        assert_eq!(too_large.code(), ErrorCode::RequestTooLarge);
+        assert_eq!(too_large.details()["field"], json!("path"));
+        assert_eq!(
+            too_large.details()["maxBytes"],
+            json!(crate::domain::MAX_ENVIRONMENT_FILE_BYTES)
+        );
+
+        let rejected_path =
+            download_bridge_error(operation, "env_test", rejected(400, "invalid_file_path"));
+        assert_eq!(rejected_path.code(), ErrorCode::InvalidInput);
+        assert_eq!(
+            rejected_path.details()["reason"],
+            json!("invalid_file_path")
+        );
+
+        let conflict = download_bridge_error(operation, "env_test", rejected(409, "file_conflict"));
+        assert_eq!(conflict.code(), ErrorCode::InvalidInput);
+
+        let upstream = download_bridge_error(operation, "env_test", rejected(503, "unavailable"));
+        assert_eq!(upstream.code(), ErrorCode::SandboxBridgeUnavailable);
+        assert_eq!(upstream.details()["upstreamStatus"], json!(503));
+        assert_eq!(upstream.details()["upstreamCode"], json!("unavailable"));
+
+        let invalid = download_bridge_error(
+            operation,
+            "env_test",
+            SandboxClientError::Invalid("bad".to_owned()),
+        );
+        assert_eq!(invalid.code(), ErrorCode::SandboxBridgeUnavailable);
+        assert_eq!(invalid.details()["reason"], json!("invalid_response"));
     }
 }

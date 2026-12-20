@@ -742,6 +742,126 @@ fn malformed_allowed_tools_report_their_nested_field_path() {
 }
 
 #[test]
+fn reserved_server_labels_are_rejected_case_insensitively() {
+    for label in [
+        "workspace",
+        "Workspace",
+        "WORKSPACE",
+        "peri",
+        "Peri",
+        "PERI",
+        "swarm_artifacts",
+        "Swarm_Artifacts",
+        "SWARM_ARTIFACTS",
+    ] {
+        for (payload, expected_field) in [
+            (
+                json!({
+                    "logicalId": "agent-01",
+                    "tools": [{
+                        "type": "mcp",
+                        "server_label": label,
+                        "server_url": "https://mcp.example.test/mcp"
+                    }]
+                }),
+                "tools[0].server_label",
+            ),
+            (
+                json!({
+                    "logicalId": "agent-01",
+                    "agent": {"tools": [{
+                        "type": "mcp",
+                        "server_label": label,
+                        "server_url": "https://mcp.example.test/mcp"
+                    }]}
+                }),
+                "agent.tools[0].server_label",
+            ),
+        ] {
+            let error = resolve_tools(&body(payload)).expect_err("reserved server label");
+            assert_eq!(error.kind(), ErrorKind::Conflict, "{label}");
+            assert_eq!(error.code(), ErrorCode::IdentityConflict, "{label}");
+            assert_eq!(field(&error), expected_field, "{label}");
+            assert_eq!(error.details()["serverLabel"], json!(label), "{label}");
+            assert_eq!(
+                error.details()["reason"],
+                json!("reserved_server_label"),
+                "{label}"
+            );
+            assert!(
+                !error.message().contains("workspace"),
+                "error message must not leak internal binding details: {label}"
+            );
+        }
+    }
+
+    // The session-update entry point shares the same gate.
+    let error = resolve_tools_value(
+        &json!([{
+            "type": "mcp",
+            "server_label": "Swarm_Artifacts",
+            "server_url": "https://mcp.example.test/mcp"
+        }]),
+        "agent.tools",
+    )
+    .expect_err("reserved label on update");
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert_eq!(error.code(), ErrorCode::IdentityConflict);
+    assert_eq!(field(&error), "agent.tools[0].server_label");
+    assert_eq!(error.details()["serverLabel"], json!("Swarm_Artifacts"));
+}
+
+#[test]
+fn reserved_server_label_error_names_the_offending_index() {
+    let error = resolve_tools(&body(json!({
+        "logicalId": "agent-01",
+        "tools": [
+            {"type": "mcp", "server_label": "alpha", "server_url": "https://a.test/mcp"},
+            {"type": "mcp", "server_label": "Peri", "server_url": "https://b.test/mcp"}
+        ]
+    })))
+    .expect_err("reserved second label");
+    assert_eq!(field(&error), "tools[1].server_label");
+    assert_eq!(error.details()["serverLabel"], json!("Peri"));
+}
+
+#[test]
+fn labels_that_only_resemble_reserved_names_remain_available() {
+    for label in [
+        "workspace-companion",
+        "workspace_tools",
+        "peri-tools",
+        "periscope",
+        "swarm-artifacts",
+        "swarm_artifacts_backup",
+        "deepwiki",
+    ] {
+        for payload in [
+            json!({
+                "logicalId": "agent-01",
+                "tools": [{
+                    "type": "mcp",
+                    "server_label": label,
+                    "server_url": "https://mcp.example.test/mcp"
+                }]
+            }),
+            json!({
+                "logicalId": "agent-01",
+                "agent": {"tools": [{
+                    "type": "mcp",
+                    "server_label": label,
+                    "server_url": "https://mcp.example.test/mcp"
+                }]}
+            }),
+        ] {
+            let tools = resolve_tools(&body(payload)).expect("legal label");
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].server_label, label);
+        }
+    }
+}
+
+#[test]
 fn duplicate_server_labels_are_rejected_with_their_index() {
     let duplicate = json!({
         "logicalId": "agent-01",

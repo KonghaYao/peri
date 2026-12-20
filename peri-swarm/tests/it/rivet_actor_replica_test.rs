@@ -59,6 +59,9 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
             sandbox: None,
             capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
+            artifacts: None,
+            internal_base_url: None,
+            artifact_mcp_key: None,
         },
     ));
     let store: Arc<dyn SwarmStore> = deployment.store();

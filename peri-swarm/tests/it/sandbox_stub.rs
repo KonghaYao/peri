@@ -30,6 +30,9 @@ use sha2::{Digest, Sha256};
 
 const WORKSPACE_HEADER: &str = "x-peri-sandbox-workspace";
 
+/// sandbox id → (official path, content bytes)
+type StubFileMap = HashMap<String, Vec<(String, Vec<u8>)>>;
+
 #[derive(Clone, Debug)]
 pub struct ReserveCall {
     pub path: String,
@@ -65,6 +68,13 @@ pub struct FileListCall {
     pub authorization: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct FileReadCall {
+    pub sandbox_id: String,
+    pub path: String,
+    pub authorization: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Sandbox {
     state: String,
@@ -95,10 +105,13 @@ pub struct SandboxStub {
     pub close_error: Mutex<Option<StatusCode>>,
     pub observation_error: Mutex<Option<StatusCode>>,
     pub mcp: Mutex<Vec<McpCall>>,
-    /// sandbox id → (official path, size in bytes)
-    pub files: Mutex<HashMap<String, Vec<(String, u64)>>>,
+    /// sandbox id → (official path, content bytes)
+    pub files: Mutex<StubFileMap>,
     pub file_writes: Mutex<Vec<FileWriteCall>>,
     pub file_lists: Mutex<Vec<FileListCall>>,
+    pub file_reads: Mutex<Vec<FileReadCall>>,
+    /// Non-success status for `GET .../file` used by the error-mapping cases.
+    pub file_download_error: Mutex<Option<StatusCode>>,
 }
 
 impl SandboxStub {
@@ -158,6 +171,22 @@ impl SandboxStub {
         let id = Self::sandbox_id_for(logical_env_id);
         self.missing.lock().insert(id.clone());
         self.sandboxes.lock().remove(&id);
+    }
+
+    /// Register one sandbox and seed a workspace file for download cases.
+    pub fn seed_file(&self, logical_env_id: &str, path: &str, content: &[u8]) {
+        let id = Self::sandbox_id_for(logical_env_id);
+        self.register(&id);
+        let official = format!("/workspace/{path}");
+        let mut files = self.files.lock();
+        let entries = files.entry(id).or_default();
+        match entries
+            .iter_mut()
+            .find(|(existing, _)| *existing == official)
+        {
+            Some(entry) => entry.1 = content.to_vec(),
+            None => entries.push((official, content.to_vec())),
+        }
     }
 
     pub fn set_override(&self, logical_env_id: &str, value: Override) {
@@ -389,10 +418,69 @@ async fn upload(
         .iter_mut()
         .find(|(existing, _)| *existing == official)
     {
-        Some(entry) => entry.1 = size,
-        None => entries.push((official, size)),
+        Some(entry) => entry.1 = body.to_vec(),
+        None => entries.push((official, body.to_vec())),
     }
     Json(json!({ "path": path, "size_bytes": size })).into_response()
+}
+
+fn valid_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+async fn download(
+    State(stub): State<Arc<SandboxStub>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let path = query.get("path").cloned().unwrap_or_default();
+    stub.file_reads.lock().push(FileReadCall {
+        sandbox_id: id.clone(),
+        path: path.clone(),
+        authorization: authorization(&headers),
+    });
+    if let Some(response) = stub.unavailable(&id) {
+        return response;
+    }
+    if let Some(status) = *stub.file_download_error.lock() {
+        return SandboxStub::problem(status, "download-failed", "download failed");
+    }
+    if !valid_relative_path(&path) {
+        return SandboxStub::problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-request",
+            "expected a workspace-relative path",
+        );
+    }
+    let official = format!("/workspace/{path}");
+    let content = stub.files.lock().get(&id).and_then(|entries| {
+        entries
+            .iter()
+            .find(|(existing, _)| *existing == official)
+            .map(|(_, content)| content.clone())
+    });
+    match content {
+        Some(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        None => SandboxStub::problem(
+            StatusCode::NOT_FOUND,
+            "file-not-found",
+            "workspace file does not exist",
+        ),
+    }
 }
 
 async fn list(
@@ -436,12 +524,12 @@ async fn list(
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(official, size)| {
+        .filter_map(|(official, content)| {
             let relative = official.strip_prefix("/workspace/")?.to_owned();
             let in_prefix = prefix.is_empty()
                 || relative == prefix
                 || relative.starts_with(&format!("{prefix}/"));
-            in_prefix.then_some((relative, size))
+            in_prefix.then_some((relative, content.len() as u64))
         })
         .collect();
     entries.sort_by(|left, right| left.0.cmp(&right.0));
@@ -593,6 +681,8 @@ impl SandboxStub {
             files: Mutex::new(HashMap::new()),
             file_writes: Mutex::new(Vec::new()),
             file_lists: Mutex::new(Vec::new()),
+            file_reads: Mutex::new(Vec::new()),
+            file_download_error: Mutex::new(None),
         });
         let router = Router::new()
             .route(
@@ -602,7 +692,7 @@ impl SandboxStub {
             .route("/v1/sandboxes/{id}/start", post(start_handler))
             .route("/v1/sandboxes/{id}/stop", post(stop))
             .route("/v1/sandboxes/{id}/files", get(list))
-            .route("/v1/sandboxes/{id}/file", put(upload))
+            .route("/v1/sandboxes/{id}/file", get(download).put(upload))
             .route("/v1/sandboxes/{id}/mcp", post(mcp))
             .route("/caller/mcp", post(mcp))
             .with_state(Arc::clone(&stub));

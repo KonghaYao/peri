@@ -35,6 +35,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -742,6 +743,9 @@ pub(crate) async fn project_session_with_error(
     view
 }
 
+/// Streaming body of one hosted environment file read for `upload_artifact`.
+pub type EnvironmentFileStream = BoxStream<'static, Result<bytes::Bytes, std::io::Error>>;
+
 /// Typed port between HTTP and the session runtime (S4 actor / S3 fake).
 #[async_trait]
 pub trait SwarmService: Send + Sync {
@@ -932,6 +936,21 @@ pub trait SwarmService: Send + Sync {
     ) -> Result<EnvironmentFilePage, SwarmError> {
         Err(SwarmError::sandbox_bridge_unavailable(
             "list_environment_files",
+        ))
+    }
+
+    /// Stream one file from a hosted environment workspace for
+    /// `upload_artifact`.
+    ///
+    /// The default refuses with `503 sandbox_bridge_unavailable`: an offline
+    /// fake owns no sandbox service and must not invent file bytes.
+    async fn download_environment_file(
+        &self,
+        _environment_id: &str,
+        _path: &str,
+    ) -> Result<EnvironmentFileStream, SwarmError> {
+        Err(SwarmError::sandbox_bridge_unavailable(
+            "download_environment_file",
         ))
     }
 }

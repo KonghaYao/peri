@@ -1,6 +1,8 @@
 //! Sandbox v1 wire projection. The Swarm deployment retains the outer API.
 
 use base64::Engine;
+use bytes::Bytes;
+use futures::{Stream, StreamExt as _};
 use peri_sandbox_protocol::{is_sandbox_id, WORKSPACE_HEADER};
 use serde::Deserialize;
 
@@ -259,6 +261,22 @@ impl SandboxClient {
             path: path.to_owned(),
             size_bytes: entry.size_bytes,
         })
+    }
+
+    pub(super) async fn native_open_file(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+    ) -> Result<
+        impl Stream<Item = Result<Bytes, SandboxClientError>> + Send + 'static,
+        SandboxClientError,
+    > {
+        let mut url = self.native_url(sandbox_id, "/file")?;
+        url.query_pairs_mut().append_pair("path", path);
+        let response = self.send(self.http.get(url).timeout(FILE_TIMEOUT)).await?;
+        Ok(response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(SandboxClientError::transport)))
     }
 
     pub(super) async fn native_list_files(

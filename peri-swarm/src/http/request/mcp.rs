@@ -12,7 +12,10 @@ use serde_json::{json, Map, Value};
 
 use super::CreateSessionBody;
 use crate::domain::{McpConnectionOrigin, McpHeader, McpToolSpec, SwarmError, UpdateField};
-use crate::service::agents::{ensure_mcp_applicable, validate_allowed_tools, McpApplicability};
+use crate::service::agents::{
+    ensure_mcp_applicable, ensure_mcp_server_label_available, validate_allowed_tools,
+    McpApplicability,
+};
 
 /// One raw tool entry. Every known field is read as a [`Value`] so the
 /// normalizer can name the offending path; unknown fields are preserved in
@@ -163,10 +166,10 @@ fn normalize_tool(prefix: &str, index: usize, value: &Value) -> Result<McpToolSp
         Some(headers) => normalize_headers(Some(headers), &format!("{path}.transport.headers"))?,
         None => normalize_headers(body.headers.as_ref(), &format!("{path}.headers"))?,
     };
-    let mut spec = McpToolSpec::new(
-        required_tool_string(body.server_label.as_ref(), &format!("{path}.server_label"))?,
-        server_url,
-    );
+    let server_label =
+        required_tool_string(body.server_label.as_ref(), &format!("{path}.server_label"))?;
+    ensure_mcp_server_label_available(&server_label, &format!("{path}.server_label"))?;
+    let mut spec = McpToolSpec::new(server_label, server_url);
     if let Some(authorization) = transport.and_then(|transport| transport.authorization) {
         let has_authorization = headers
             .iter()
@@ -501,6 +504,10 @@ fn ensure_unique_server_labels(
 ) -> Result<Vec<McpToolSpec>, SwarmError> {
     let mut seen = BTreeMap::new();
     for (index, spec) in specs.iter().enumerate() {
+        ensure_mcp_server_label_available(
+            &spec.server_label,
+            &format!("{prefix}[{index}].server_label"),
+        )?;
         if seen.insert(spec.server_label.as_str(), index).is_some() {
             return Err(invalid_tool(
                 format!("{prefix}[{index}].server_label"),
@@ -523,4 +530,31 @@ pub fn resolve_tools_value(value: &Value, field: &str) -> Result<Vec<McpToolSpec
         .map(|(index, value)| normalize_tool(field, index, value))
         .collect::<Result<Vec<_>, _>>()
         .and_then(|specs| ensure_unique_server_labels(specs, field))
+}
+
+#[cfg(test)]
+mod server_label_tests {
+    use super::ensure_unique_server_labels;
+    use crate::domain::{ErrorCode, ErrorKind, McpToolSpec};
+
+    #[test]
+    fn uniqueness_gate_rejects_reserved_labels_with_their_index() {
+        for label in ["Workspace", "PERI", "swarm_artifacts"] {
+            let specs = vec![
+                McpToolSpec::new("alpha", "https://a.test/mcp"),
+                McpToolSpec::new(label, "https://b.test/mcp"),
+            ];
+            let error = ensure_unique_server_labels(specs, "agent.tools")
+                .expect_err("reserved label at the uniqueness gate");
+            assert_eq!(error.kind(), ErrorKind::Conflict);
+            assert_eq!(error.code(), ErrorCode::IdentityConflict);
+            assert_eq!(
+                error.details()["field"],
+                "agent.tools[1].server_label",
+                "{label}"
+            );
+            assert_eq!(error.details()["serverLabel"], label);
+            assert_eq!(error.details()["reason"], "reserved_server_label");
+        }
+    }
 }

@@ -36,7 +36,7 @@ RUNTIME = "supervisor.json"
 LOGS = ("pgboxdb", "sandbox", "gateway")
 PRIVATE = {RUNTIME, "env", "stop", MARKER, BINDING, pg.PASSWORD,
            *(name + ".log" for name in LOGS)}
-MANAGED = PRIVATE | {"machine-id", pg.HOME, "workspace", "sandboxes"}
+MANAGED = PRIVATE | {"machine-id", pg.HOME, "workspace", "sandboxes", "artifacts"}
 HINTS = {
     "pgboxdb": "Check pgboxdb.log, the PGBoxDB distribution and local Unix socket permissions",
     "sandbox": "See sandbox.log and run peri-sandbox doctor to check SRT dependencies",
@@ -76,6 +76,15 @@ def state_dir():
                 raise MiniError(f"Legacy database state found in {path}. Keep it intact and choose a new PERI_MINI_DATA")
             if item.is_symlink():
                 raise MiniError(f"Unexpected symlink in Mini data: {item}")
+            if item.name == "artifacts":
+                info = item.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise MiniError(f"Protect Mini artifact storage with chmod 700 {item}")
+                staging = item / ".staging"
+                if staging.exists() or staging.is_symlink():
+                    staging_info = staging.lstat()
+                    if not stat.S_ISDIR(staging_info.st_mode) or staging_info.st_uid != os.getuid() or staging_info.st_mode & 0o077:
+                        raise MiniError(f"Protect Mini artifact staging with chmod 700 {staging}")
             if item.name in PRIVATE or item.name == "machine-id":
                 info = item.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
@@ -531,6 +540,11 @@ class Supervisor:
         else:
             (root / "sandboxes").mkdir(exist_ok=True)
         (root / "workspace").mkdir(exist_ok=True)
+        artifacts = root / "artifacts"
+        staging = artifacts / ".staging"
+        for directory in (artifacts, staging):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            directory.chmod(0o700)
         auth = credentials(root, True)
         machine = identity(root, True)
         self.sensitive.extend(auth.values())
@@ -559,14 +573,18 @@ class Supervisor:
                                PERI_SWARM_IDLE_MS=os.getenv("PERI_SWARM_IDLE_MS", "1800000"))
             self.spawn("sandbox", [sandbox, "serve"], sandbox_env)
             self.wait("sandbox", HTTP_WAIT, lambda: healthy(SANDBOX))
-        gateway = {k: v for k, v in os.environ.items() if not k.startswith("PGBOXDB_") and k not in (
-            EXTERNAL, "PERI_SWARM_SANDBOX_BEARER_ENV", "PERI_SWARM_BIND_ALLOW_NON_LOOPBACK",
-            "PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK", "PERI_SWARM_SETTINGS_JSON")}
+        gateway = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("PGBOXDB_", "PERI_SWARM_ARTIFACT_")) and k not in (
+                       EXTERNAL, "PERI_SWARM_SANDBOX_BEARER_ENV", "PERI_SWARM_BIND_ALLOW_NON_LOOPBACK",
+                       "PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK", "PERI_SWARM_SETTINGS_JSON")}
         gateway.update(auth)
         gateway.update(stores)
         gateway.update(PERI_SWARM_BIND=f"{pg.HOST}:{GATEWAY}", PERI_SWARM_MACHINE_ID=machine,
                        PERI_SWARM_SANDBOX_BASE_URL=base, PERI_SWARM_SETTINGS_PATH=str(settings),
-                       PERI_SWARM_WORKSPACE_ROOT=str(root / "workspace"))
+                       PERI_SWARM_WORKSPACE_ROOT=str(root / "workspace"),
+                       PERI_SWARM_ARTIFACT_BACKEND="fs",
+                       PERI_SWARM_ARTIFACT_ROOT=str(root / "artifacts"),
+                       PERI_SWARM_ARTIFACT_STAGING_DIR=str(root / "artifacts" / ".staging"))
         self.check_config(swarm, gateway)
         self.spawn("gateway", [swarm, "--mini"], gateway)
         self.wait("gateway", HTTP_WAIT, lambda: healthy(GATEWAY))

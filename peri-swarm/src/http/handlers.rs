@@ -272,10 +272,6 @@ fn official_resource(path: &str) -> &'static str {
         path.contains("/subagents/") && (path.contains("/turns/") || path.ends_with("/turns"));
     if path.contains("/traces") {
         "sessions.traces"
-    } else if path.contains("/artifacts") && path.ends_with("/content") {
-        "sessions.artifacts.content"
-    } else if path.contains("/artifacts") {
-        "sessions.artifacts"
     } else if subagent_turns && path.ends_with("/items") {
         "sessions.subagents.turns.items"
     } else if subagent_turns {

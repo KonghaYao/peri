@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod approval;
+pub mod artifact;
 pub mod automation;
 pub mod cursor;
 pub mod elicitation;
@@ -38,6 +39,12 @@ pub use approval::{
     declared as declared_approvals, escalation_servers, required_action_json, requires_answer,
     ApprovalDecision, ApprovalPolicy, RequiredAction, ServerApproval, SettlementReason,
     APPROVAL_ID_PREFIX, MCP_APPROVAL_REQUEST, MCP_TOOL_CALL,
+};
+pub use artifact::{
+    ArtifactRow, ArtifactsWindow, OfficialArtifact, OfficialArtifactDeleted, OfficialArtifactList,
+    ARTIFACT_DELETED_OBJECT, ARTIFACT_ID_PREFIX, ARTIFACT_OBJECT, DEFAULT_ARTIFACT_SOURCE,
+    MAX_ARTIFACT_IDEMPOTENCY_KEY_CHARS, MAX_ARTIFACT_METADATA_BYTES, MAX_ARTIFACT_NAME_BYTES,
+    MAX_ARTIFACT_SOURCE_CHARS,
 };
 pub use automation::{
     AutomationAgentConfig, AutomationCreatedBy, AutomationDeleted, AutomationEnvironment,
