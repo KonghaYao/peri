@@ -74,7 +74,7 @@ pub(crate) struct SessionEnvironment {
     /// blob 的投影，而不是当轮配置/目录状态的投影（ARC-FROZEN-001）。
     #[cfg(test)]
     pub(super) builtin_closed: std::collections::BTreeSet<String>,
-    pub(super) board_input: Option<peri_mcp_board::BoardInstanceInput>,
+    pub(super) board_input: Option<peri_acp_types::plugin::BoardStdio>,
     pub(super) board_consumer:
         parking_lot::Mutex<Option<crate::host::board_consumer::BoardTaskConsumer>>,
     /// builtin `workflow` 实例的运行时槽位（会话就绪后绑定，见
@@ -374,10 +374,10 @@ impl SessionEnvironment {
         let workflow_input = peri_mcp_workflow::WorkflowInstanceInput::slot();
         let board_input = policy::board_input(
             workspace.root,
-            session_id,
-            local_workspace_enabled,
-            &builtin_closed,
-        )?;
+            local_workspace_enabled && capabilities.stdio_mcp,
+            &disabled_middlewares,
+        )
+        .await?;
         let input = assemble::HostAssemblyInput {
             provider: configuration.provider.clone(),
             peri_config: Arc::new(parking_lot::RwLock::new((*configuration.config).clone())),
@@ -749,9 +749,9 @@ impl SessionEnvironment {
         &self.builtin_closed
     }
 
-    /// `cfg(test)`：测试观察面——bootstrap 装配是否向内置 Board 注入根。
+    /// `cfg(test)`：测试观察面——bootstrap 装配是否启动受管 Board。
     #[cfg(test)]
-    pub(crate) fn board_input(&self) -> Option<&peri_mcp_board::BoardInstanceInput> {
+    pub(crate) fn board_input(&self) -> Option<&peri_acp_types::plugin::BoardStdio> {
         self.board_input.as_ref()
     }
 

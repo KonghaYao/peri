@@ -95,7 +95,7 @@ fn dispatch_factory_covers_implemented_instances_only() {
         "保留名表必须与已实现实例表一致（未接线集合为空），实际仍缺 handler 的保留名：{unwired:?}"
     );
     // 同一事实的正面表述（遍历注册表派生）：最小上下文里**只有**「需要实例输入」的实例
-    // 可以没有 handler——cron / workflow / board 的缺输入由 seam 在工厂之前收口
+    // 可以没有 handler——cron / workflow 的缺输入由 seam 在工厂之前收口
     // `InstanceInputMissing`，其余每一个已实现实例（含无输入的 workspace）都必须拿到
     // handler。`workspace` 若被写成条件构造，本断言即红。
     let none_with_minimal_ctx: Vec<&str> = BUILTIN_MCP_INSTANCES
@@ -105,8 +105,8 @@ fn dispatch_factory_covers_implemented_instances_only() {
         .collect();
     assert_eq!(
         none_with_minimal_ctx,
-        vec!["cron", "workflow", "board"],
-        "最小上下文里没有 handler 的已实现实例必须恰为「需要实例输入」的 cron、workflow 和 board\
+        vec!["cron", "workflow"],
+        "最小上下文里没有 handler 的已实现实例必须恰为「需要实例输入」的 cron、workflow\
          （缺输入归 seam 前置判定，不是未接线）；workspace 属可见但退化，必须仍有 handler"
     );
 
@@ -239,7 +239,6 @@ fn all_registered_instances_have_handler() {
             BuiltinServerHandler::Web(_) => "web",
             BuiltinServerHandler::Artifact(_) => "artifact",
             BuiltinServerHandler::Cron(_) => "cron",
-            BuiltinServerHandler::Board(_) => "board",
             BuiltinServerHandler::Monitor(_) => "monitor",
             BuiltinServerHandler::Workspace(_) => "workspace",
             BuiltinServerHandler::Workflow(_) => "workflow",

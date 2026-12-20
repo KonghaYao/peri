@@ -320,7 +320,7 @@ pub(super) async fn discover_server(
     match pool.commit_acp_connection(
         &spec.session_id,
         &spec.server_id,
-        &spec.name,
+        &preferred_name(&spec),
         Arc::new(client),
         service,
     ) {
@@ -345,10 +345,15 @@ pub(super) async fn discover_server(
 /// 池内名：client 声明名为空时退回 `serverId`（工具命名要求非空前缀）。
 pub(super) fn preferred_name(spec: &AcpMcpServerSpec) -> String {
     let name = spec.name.trim();
-    if name.is_empty() {
-        spec.server_id.clone()
+    let preferred = if name.is_empty() {
+        &spec.server_id
     } else {
-        name.to_string()
+        name
+    };
+    if crate::mcp::board::reserved(preferred) {
+        "acp-board".to_owned()
+    } else {
+        preferred.to_owned()
     }
 }
 

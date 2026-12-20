@@ -28,8 +28,10 @@ pub mod state_builders;
 // AsyncRouter（L5：物理迁入 peri-agent，仅依赖契约层；本处 re-export 桥保兼容）。
 pub use peri_agent::session::async_router::AsyncRouter;
 
+#[cfg(test)]
+pub(crate) use frozen::board_capability_enabled;
 pub(crate) use frozen::{
-    apply_board_flag_policy_to_disabled, board_capability_enabled, build_collected_sections,
+    apply_board_flag_policy_to_disabled, build_collected_sections,
     build_collected_sections_for_plan, coordinator_beta_enabled, derived_prompt_template,
     policy_from_settings, prepare_derived_environment, restored_child_context, BOARD_CAPABILITY,
 };

@@ -425,15 +425,11 @@ async fn subscription_filter_routes_only_enabled_resources_to_their_owner() {
     let temp = tempfile::tempdir().expect("temp dir");
     let env = std::collections::HashMap::from([(
         peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES_ENV.to_owned(),
-        "workspace,cron,board".to_owned(),
+        "workspace,cron".to_owned(),
     )]);
     let context = crate::mcp::builtin::context::BuiltinInstanceContext::new(
         temp.path().to_string_lossy().into_owned(),
-    )
-    .with_board(peri_mcp_board::BoardInstanceInput::new(
-        temp.path().to_owned(),
-        "root".to_string(),
-    ));
+    );
     let (router, _) = super::build_host_router(&context, &env).expect("router builds");
     let empty = SubscriptionFilter::default();
     let (owner, filter) = router
@@ -452,15 +448,8 @@ async fn subscription_filter_routes_only_enabled_resources_to_their_owner() {
             .and_then(|filter| filter.resource_subscriptions),
         Some(vec!["workspace://git/ref".to_owned()])
     );
-    assert_eq!(
-        accepted(&router, &["board://changes"]).and_then(|filter| filter.resource_subscriptions),
-        Some(vec!["board://changes".to_owned()])
-    );
-    assert!(accepted(&router, &["board://changes", "workspace://git/ref"]).is_none());
     assert!(accepted(&router, &["workspace://unknown"]).is_none());
-    let closed = context.with_closed(std::collections::BTreeSet::from(["board".to_string()]));
-    let (router, _) = super::build_host_router(&closed, &env).expect("workspace remains");
-    assert!(accepted(&router, &["board://changes"]).is_none());
+    assert!(accepted(&router, &["unknown://changes"]).is_none());
 }
 
 #[test]
@@ -659,19 +648,16 @@ async fn degraded_capability_is_rejected_as_unavailable() {
     );
 }
 
-/// 依赖传递闭包：workspace 关闭时 board 同步消失，router 仍 ready
+/// workspace 关闭时 router 仍 ready
 /// （不能因 `DependencyDisabled` 整体失败）。
 #[tokio::test]
-async fn workspace_closure_removes_board_and_router_stays_ready() {
+async fn workspace_closure_leaves_router_ready() {
     use std::collections::{BTreeSet, HashMap, HashSet};
 
     let temp = tempfile::tempdir().expect("temp dir");
     let disabled = HashSet::from(["workspace".to_string()]);
     let closed = crate::mcp::builtin::closed_instances(&disabled);
-    assert_eq!(
-        closed,
-        BTreeSet::from(["board".to_string(), "workspace".to_string()])
-    );
+    assert_eq!(closed, BTreeSet::from(["workspace".to_string()]));
     let env: HashMap<String, String> = HashMap::from([(
         peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES_ENV.to_string(),
         peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES
@@ -683,65 +669,13 @@ async fn workspace_closure_removes_board_and_router_stays_ready() {
     let context = crate::mcp::builtin::context::BuiltinInstanceContext::new(
         temp.path().to_string_lossy().into_owned(),
     )
-    .with_board(peri_mcp_board::BoardInstanceInput::new(
-        temp.path().to_owned(),
-        "root".to_owned(),
-    ))
     .with_closed(closed);
     let (router, _) = super::build_host_router(&context, &env).expect("router must stay ready");
     let client = serve_router(router).await;
     let names = tool_names(&client.peer().list_tools(None).await.expect("tools/list"));
-    assert!(!names.contains(&"BoardPlan".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Bash".to_owned()), "{names:?}");
     assert!(
         names.contains(&"artifact".to_owned()),
         "未关闭能力必须仍可用: {names:?}"
     );
-}
-
-/// 绑定 Board 的宿主只在能力启用时发布 BoardPlan。
-#[tokio::test]
-async fn board_presence_follows_capability_closure() {
-    use std::collections::HashMap;
-
-    let temp = tempfile::tempdir().expect("temp dir");
-    let env: HashMap<String, String> = HashMap::from([(
-        peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES_ENV.to_string(),
-        peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES
-            .iter()
-            .map(|capability| capability.name)
-            .collect::<Vec<_>>()
-            .join(","),
-    )]);
-    let context = crate::mcp::builtin::context::BuiltinInstanceContext::new(
-        temp.path().to_string_lossy().into_owned(),
-    )
-    .with_board(peri_mcp_board::BoardInstanceInput::new(
-        temp.path().to_owned(),
-        "root".to_string(),
-    ));
-    let (router, _) = super::build_host_router(&context, &env).expect("router builds");
-    let client = serve_router(router).await;
-    let names = tool_names(&client.peer().list_tools(None).await.expect("tools/list"));
-    assert_eq!(
-        names.iter().filter(|name| *name == "BoardPlan").count(),
-        1,
-        "beta on：恰好一个 BoardPlan: {names:?}"
-    );
-
-    let closed_context = crate::mcp::builtin::context::BuiltinInstanceContext::new(
-        temp.path().to_string_lossy().into_owned(),
-    )
-    .with_board(peri_mcp_board::BoardInstanceInput::new(
-        temp.path().to_owned(),
-        "root".to_string(),
-    ))
-    .with_closed(std::collections::BTreeSet::from(["board".to_string()]));
-    let (router, _) = super::build_host_router(&closed_context, &env).expect("router stays ready");
-    let client = serve_router(router).await;
-    let names = tool_names(&client.peer().list_tools(None).await.expect("tools/list"));
-    assert!(
-        !names.contains(&"BoardPlan".to_owned()),
-        "beta off：router 不得暴露 BoardPlan: {names:?}"
-    );
-    assert!(names.contains(&"artifact".to_owned()), "{names:?}");
 }

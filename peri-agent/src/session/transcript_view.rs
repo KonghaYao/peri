@@ -56,8 +56,18 @@ impl MessageTranscript {
     /// Staging（`stage_ai_message` / `stage_tool_result`）不进入模型视图，
     /// 提交（[`Self::commit_staged`]）时才递增。
     pub(super) fn bump_view_revision(&mut self) {
+        self.prefix_generation = self.prefix_generation.wrapping_add(1);
+        self.bump_append_revision();
+    }
+
+    pub(crate) fn compact_prefix(&self) -> (u64, u64) {
+        (self.view_instance, self.prefix_generation)
+    }
+
+    pub(super) fn bump_append_revision(&mut self) {
         self.view_revision = self.view_revision.wrapping_add(1);
     }
+
     /// 获取所有**可见**消息的 owned Arc 快照（跳过 excluded 标记的消息）
     ///
     /// 用于在事件边界（如 `RenderEvent::TurnCompleted`）向 TUI/ACP 消费方传递

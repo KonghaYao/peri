@@ -26,7 +26,7 @@ fn remote_workspace_suppresses_only_local_workspace_and_dependents() {
     let expected = builtin_mcp::BUILTIN_V5_CAPABILITIES
         .iter()
         .map(|entry| entry.name)
-        .filter(|name| !matches!(*name, "workspace" | "board"))
+        .filter(|name| !matches!(*name, "workspace"))
         .collect::<Vec<_>>();
     assert_eq!(enabled, expected);
     assert_eq!(

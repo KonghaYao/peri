@@ -478,6 +478,7 @@ pub fn scope_from_source(source: Option<&ConfigSource>) -> DiagnosticScope {
         Some(ConfigSource::Project(_)) => DiagnosticScope::Project,
         Some(ConfigSource::Plugin) => DiagnosticScope::Plugin,
         Some(ConfigSource::Builtin { .. }) => DiagnosticScope::Builtin,
+        Some(ConfigSource::BoardStdio) => DiagnosticScope::Global,
         Some(ConfigSource::Acp) => DiagnosticScope::Acp,
         Some(ConfigSource::WorkspaceRemote) => DiagnosticScope::WorkspaceRemote,
         None => DiagnosticScope::Unknown,

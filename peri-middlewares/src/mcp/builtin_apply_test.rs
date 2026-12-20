@@ -825,7 +825,7 @@ fn system_mcp_tools_equals_declared_direct_set_for_every_instance() {
                 "{} 的 direct 集合为空 ⇒ 该实例注入后不产生任何 direct 工具",
                 instance.name
             ),
-            "cron" | "monitor" | "workflow" | "board" => {
+            "cron" | "monitor" | "workflow" => {
                 assert!(tools.is_empty(), "{} 的工具一律 deferred", instance.name)
             }
             // 除与声明逐项比对外，独立锁住 workspace 已发布工具均为 direct。

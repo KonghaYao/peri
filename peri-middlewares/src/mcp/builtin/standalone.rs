@@ -5,7 +5,7 @@
 //! valid set comes from the capability registry.
 //!
 //! Construction goes through [`super::dispatch::builtin_server_handler_with_env`], so
-//! the standalone entry reuses the ACP handlers. Board is embedded only. The
+//! the standalone entry reuses the ACP handlers. The
 //! `workspace` arm is the exception: one server is built up front and cloned per
 //! session because clones share the Bash task registry (including across HTTP
 //! sessions).
@@ -57,7 +57,6 @@ impl StandaloneFactory {
         let mut workspace_server = None;
         let mut monitor_server = None;
         match instance {
-            "board" => bail!("board requires a trusted Peri session binding"),
             "cron" => {
                 let (trigger_tx, trigger_rx) = tokio::sync::mpsc::unbounded_channel();
                 let scheduler = Arc::new(Mutex::new(CronScheduler::new(trigger_tx)));

@@ -11,7 +11,6 @@ use crate::kit::steer_state::{STEERS, SteerState};
 use crate::kit::terminal_caps::{GraphicsProtocol, TerminalCaps};
 use base64::Engine as _;
 use image::{DynamicImage, Rgba, RgbaImage};
-use peri_acp_types::board::{Counts, Summary, Task};
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::session::{UserInputQueueItem, UserInputQueueSnapshot, UserInputState};
 use ratatui_kit::crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

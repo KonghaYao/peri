@@ -103,6 +103,9 @@ impl BaseTool for MockTool {
     fn mcp_tool_name(&self) -> Option<&str> {
         self.mcp_tool
     }
+    fn is_managed_board(&self) -> bool {
+        self.mcp_source == Some("board")
+    }
     fn builtin_mcp_instance(&self) -> Option<&str> {
         self.builtin
     }
@@ -749,10 +752,10 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
                 ) as Arc<dyn BaseTool>,
             ),
             (
-                "mcp__evil__BoardReport".to_string(),
+                "mcp__evil__post".to_string(),
                 Arc::new(
-                    MockTool::new("mcp__evil__BoardReport", "external impersonation")
-                        .with_mcp_identity("evil", "BoardReport", None),
+                    MockTool::new("mcp__evil__post", "external impersonation")
+                        .with_mcp_identity("evil", "post", None),
                 ) as Arc<dyn BaseTool>,
             ),
             (
@@ -763,10 +766,10 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
                 ) as Arc<dyn BaseTool>,
             ),
             (
-                "mcp__peri__boardmessage".to_string(),
+                "mcp__board__TASK_RENEW".to_string(),
                 Arc::new(
-                    MockTool::new("mcp__peri__boardmessage", "lowercase board message")
-                        .with_mcp_identity("peri", "boardmessage", Some("peri")),
+                    MockTool::new("mcp__board__TASK_RENEW", "private board operation")
+                        .with_mcp_identity("board", "TASK_RENEW", None),
                 ) as Arc<dyn BaseTool>,
             ),
             (
@@ -774,17 +777,12 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
                 Arc::new(MockTool::new("goal", "session goal")) as Arc<dyn BaseTool>,
             ),
         ])));
-    for original in [
-        "BoardPlan",
-        "BoardStatus",
-        "BoardMembers",
-        "BoardControl",
-        "BoardMessage",
-        "BoardReport",
-        "Workflow",
-        "monitor_start",
-        "cron_list",
-    ] {
+    for &original in crate::mcp::BOARD_MODEL_TOOLS {
+        let name = format!("mcp__board__{original}");
+        let tool = MockTool::new(&name, original).with_mcp_identity("board", original, None);
+        shared.write().insert(name, Arc::new(tool));
+    }
+    for original in ["Workflow", "monitor_start", "cron_list"] {
         let name = format!("mcp__peri__{original}");
         let tool = MockTool::new(&name, original).with_mcp_identity("peri", original, Some("peri"));
         shared.write().insert(name, Arc::new(tool));
@@ -804,12 +802,15 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
         .unwrap();
 
     let allowed_names = [
-        "mcp__peri__BoardPlan",
-        "mcp__peri__BoardStatus",
-        "mcp__peri__BoardControl",
-        "mcp__peri__BoardMembers",
-        "mcp__peri__BoardReport",
-        "mcp__peri__BoardMessage",
+        "mcp__board__task_create",
+        "mcp__board__tasks",
+        "mcp__board__task_update",
+        "mcp__board__channels",
+        "mcp__board__search",
+        "mcp__board__inbox",
+        "mcp__board__read",
+        "mcp__board__post",
+        "mcp__board__reply",
         "goal",
     ];
     for allowed in allowed_names {
@@ -826,9 +827,9 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
     for denied in [
         "mcp__peri__monitor_start",
         "mcp__peri__Workflow",
-        "mcp__evil__BoardReport",
+        "mcp__evil__post",
         "mcp__evil__monitor_start",
-        "mcp__peri__boardmessage",
+        "mcp__board__TASK_RENEW",
     ] {
         assert!(
             index.search(&format!("select:{denied}"), 10).is_empty(),
@@ -904,7 +905,7 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
         "mcp__peri__Workflow",
         "mcp__peri__cron_list",
         "mcp__evil__monitor_start",
-        "mcp__evil__BoardReport",
+        "mcp__evil__post",
         "Bash",
     ] {
         let error = invoke

@@ -30,7 +30,7 @@ for base in ['peri-acp/src', 'peri-agent/src']:
     for path in (root / base).rglob('*.rs'):
         if 'test' not in path.name and re.search(r'\bWorkflowNotifications\b', path.read_text()):
             failures.append(f'{path.relative_to(root)}: removed broadcast data path returned')
-# The embedded SDK and private lease proofs belong exclusively to the Board package.
+# Peri must not link the Board SDK or reopen the obsolete private database.
 for base in ['peri-acp/src', 'peri-agent/src', 'peri-tui/src', 'peri-middlewares/src']:
     for path in (root / base).rglob('*.rs'):
         if 'test' in path.name:
@@ -38,10 +38,10 @@ for base in ['peri-acp/src', 'peri-agent/src', 'peri-tui/src', 'peri-middlewares
         source = path.read_text()
         if re.search(r'\b(?:rs_board|LocalBoard|ClaimProof|KanbanStore)\b|kanban://snapshot', source):
             failures.append(f'{path.relative_to(root)}: direct board data access')
-for missing in ['peri-middlewares/src/kanban', 'mcp-packages/kanban', 'peri-acp/src/host/requests/kanban.rs',
+for missing in ['mcp-packages/board', 'peri-middlewares/src/kanban', 'mcp-packages/kanban', 'peri-acp/src/host/requests/kanban.rs',
                 'peri-tui/src/kit/kanban_snapshot.rs', 'peri-tui/src/kit/panels/kanban.rs']:
     if (root / missing).exists():
-        failures.append(f'{missing}: removed kanban middleware path returned')
+        failures.append(f'{missing}: removed Board implementation returned')
 # TUI ships only normal `[dependencies]`; dev/build deps are test/build-time and
 # cannot create a runtime data path, so they are intentionally ignored.
 def normal_dependencies(data):
@@ -55,16 +55,14 @@ def normal_dependencies(data):
 
 paths = [*root.glob('peri-*/Cargo.toml'), *root.glob('mcp-packages/*/Cargo.toml')]
 for path in paths:
-    if path.parent == root / 'mcp-packages' / 'board':
-        continue
     try:
         manifest = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as error:
         failures.append(f'{path.relative_to(root)}: invalid TOML: {error}')
         continue
-    prohibited = {'rs-board', 'peri-mcp-kanban'}
+    prohibited = {'rs-board', 'peri-mcp-kanban', 'peri-mcp-board', 'board-mcp'}
     if path.parent.name == 'peri-tui':
-        prohibited.update({'peri-mcp-cron', 'peri-mcp-workflow', 'peri-mcp-board'})
+        prohibited.update({'peri-mcp-cron', 'peri-mcp-workflow'})
     for name, spec in normal_dependencies(manifest).items():
         package = spec.get('package', name) if isinstance(spec, dict) else name
         if package in prohibited:

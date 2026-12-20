@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use peri_acp_types::builtin_mcp;
 use thiserror::Error;
 
-use peri_mcp_board::BoardInstanceInput;
+use peri_acp_types::plugin::BoardStdio;
 use peri_mcp_cron::CronScheduler;
 use peri_mcp_workflow::WorkflowInstanceInput;
 use peri_mcp_workspace::{WorkspaceInstanceInput, WorkspaceResourcesInput};
@@ -72,10 +72,10 @@ pub struct BuiltinInstanceContext {
     /// host 单 cwd：`artifact` 实例的相对路径解析根。不支持多 cwd。
     pub cwd: String,
     /// The trusted host binding is the only source of project and caller identity.
-    pub board: Option<BoardInstanceInput>,
+    pub board: Option<BoardStdio>,
     /// Restrictions follow the issuing pool, including across Workspace reconnection.
     pub board_children: builtin_mcp::BoardChildren,
-    /// 本会话绑定远端 / Vault 执行环境：board 不装配（`instance_input_ready=false`）。
+    /// 本会话绑定远端 / Vault 执行环境，禁止启动本地 Board。
     pub workspace_remote: bool,
     /// `cron` 实例输入；`None` = 未提供（`cron` 实例不可装配，见 [`Self::instance_input_ready`]）。
     pub cron: Option<CronInstanceInput>,
@@ -150,9 +150,18 @@ impl BuiltinInstanceContext {
 
     /// Bind one view of a host-managed project. A cwd alone never grants access.
     #[must_use]
-    pub fn with_board(mut self, input: BoardInstanceInput) -> Self {
+    pub fn with_board(mut self, input: BoardStdio) -> Self {
         self.board = Some(input);
         self
+    }
+
+    /// Only a host-selected local workspace can run the sidecar.
+    pub(crate) fn board_stdio(&self) -> Option<&BoardStdio> {
+        self.board.as_ref().filter(|_| {
+            !self.workspace_remote
+                && !self.closed.contains("board")
+                && !super::capability_closed("workspace", &self.closed)
+        })
     }
 
     /// 标记本会话绑定远端 / Vault 执行环境；board 不可装配。
@@ -213,7 +222,7 @@ impl BuiltinInstanceContext {
     /// 实例装配共同使用，避免各自硬编码实例名。
     ///
     /// 按注册表中的实例名判断。`cron` 需要 [`Self::cron`]，`workflow` 需要
-    /// [`Self::workflow`]，`board` 需要本地宿主提供的 [`Self::board`]。
+    /// [`Self::workflow`]。
     /// `web` 和 `artifact` 不需要额外输入。
     ///
     /// `workspace` **不在本判定内**（AW3-11 明文）：它落 `Some(_) => true` 分支——
@@ -233,8 +242,6 @@ impl BuiltinInstanceContext {
         match builtin_mcp::find(instance).map(|registered| registered.name) {
             Some("cron") => self.cron.is_some(),
             Some("workflow") => self.workflow.is_some(),
-            // 远端 / Vault 没有宿主本地 board root；board 不装配。
-            Some("board") => !self.workspace_remote && self.board.is_some(),
             Some(_) => true,
             None => false,
         }

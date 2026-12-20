@@ -98,7 +98,7 @@ mod tests {
         assert!(!effective.cron);
         assert!(effective.builtin_mcp);
         let closed = closed_capability_names(disabled.iter().map(String::as_str));
-        assert_eq!(closed, ["workspace", "board", "cron"].into_iter().collect());
+        assert_eq!(closed, ["workspace", "cron"].into_iter().collect());
         let all = HostCapabilities {
             builtin_mcp: false,
             ..caps

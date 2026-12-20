@@ -1,5 +1,7 @@
 //! MCP CLI 业务操作：薄封装 config / registry / doctor。
 
+mod list;
+
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -26,6 +28,7 @@ use peri_middlewares::mcp::registry::{
 use serde_json::json;
 use uuid::Uuid;
 
+use self::list::{cmd_list, scope_label};
 use super::commands::{McpCommand, RegistryCommand};
 use super::context::{McpCliContext, open_authority};
 use super::redact::{redact_json_value, redact_server_config};
@@ -138,65 +141,6 @@ pub async fn run_with_runtime(command: McpCommand, runtime: &dyn SessionRuntime)
             let code = cmd_doctor(local.as_deref(), deep, json).await?;
             Ok(code as i32)
         }
-    }
-}
-
-fn cmd_list() -> Result<()> {
-    let ctx = open_authority()?;
-    let servers = &ctx.snapshot.mcp().mcp_servers;
-    if servers.is_empty() {
-        println!("No MCP instances in effective configuration.");
-        println!("global: {}", ctx.global_path().display());
-        return Ok(());
-    }
-    println!("{:<24} {:<10} {:<12} DETAIL", "NAME", "SCOPE", "SOURCE");
-    println!("{}", "-".repeat(72));
-    let mut names: Vec<_> = servers.keys().collect();
-    names.sort();
-    for name in names {
-        let cfg = &servers[name];
-        let scope = scope_label(cfg.source.as_ref());
-        let (source, detail) = match &cfg.x_registry {
-            Some(p) => (
-                "registry",
-                format!("{}@{} ({})", p.name, p.version, short_install(&p.install)),
-            ),
-            None => {
-                let detail = if let Some(cmd) = &cfg.command {
-                    format!("command={cmd}")
-                } else if let Some(url) = &cfg.url {
-                    format!("url={url}")
-                } else {
-                    "unknown".into()
-                };
-                ("manual", detail)
-            }
-        };
-        println!("{name:<24} {scope:<10} {source:<12} {detail}");
-    }
-    Ok(())
-}
-
-fn scope_label(source: Option<&ConfigSource>) -> &'static str {
-    match source {
-        Some(ConfigSource::Global(_)) => "global",
-        Some(ConfigSource::Project(_)) => "project",
-        Some(ConfigSource::Plugin) => "plugin",
-        Some(ConfigSource::Builtin { .. }) => "builtin",
-        Some(ConfigSource::Acp) => "acp",
-        Some(ConfigSource::WorkspaceRemote) => "remote",
-        None => "unknown",
-    }
-}
-
-fn short_install(install: &McpRegistryInstallRef) -> String {
-    match install {
-        McpRegistryInstallRef::Npm {
-            identifier,
-            version,
-            ..
-        } => format!("npm:{identifier}@{version}"),
-        McpRegistryInstallRef::StreamableHttp { url } => format!("http:{url}"),
     }
 }
 

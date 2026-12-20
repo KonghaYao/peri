@@ -1,108 +1,41 @@
-# Coordinator 与内嵌 Board
+# Coordinator 与 rs-board
 
-> 状态为本地工作区的现行设计。验收范围见[验证记录](../verification/board-dogfood.md)。
+在本地工作区开启 `coordinator-v1`，创建新会话。Peri 启动独立的 `vb mcp --stdio` 子进程，通过标准 MCP 工具发现与调用对接 [rs-board](https://github.com/KonghaYao/rs-board)。不监听端口。任务、依赖、租约、消息、事件和 SQLite 数据都由 rs-board 管理。Peri 管理 Agent 执行、审批、会话唤醒与界面。普通会话不需要安装 Board。
 
-主 Agent 负责理解要求、派工、处理分歧和最终交付。Board 保存项目成员、工作、依赖与讨论。ACP 宿主负责在可用的执行环境里启动 Agent、续租和回传结果。三者沿同一条 builtin MCP 链路协作。
+## 从哪里取得 vb
 
-## 从一次用户请求开始
+[发布打包脚本](../../scripts/bundle-board.py)从 rs-board 的固定标签 v0.92.0 获取对应平台的 ZIP，核对该 Release 的 SHA256SUMS，提取 vb、许可证和来源记录。Linux x86_64、Linux ARM64、macOS ARM64 和 Windows x86_64 的正式 Peri 归档携带 `peri-resources/board/vb`，Windows 文件名为 `vb.exe`。发布时先准备上游 Release，缺包或校验失败时中止该平台打包。没有向用户机器上的 PATH 静默回退。
 
-例如用户要求根据现有技能编写 `.claude/README.md`，并独立核对每条说明。
+开发版、独立安装、Intel Mac 与 RISC-V 上，通过宿主环境变量 `PERI_BOARD_BIN` 指定兼容可执行文件的绝对路径。进程在会话准入时验证工具目录。缺少二进制或协议不完整会阻止 Board 会话执行，关闭开关后可启动普通会话。
 
-1. Coordinator 确认交付物、允许写入的路径和验收标准。可以直接答复的问题无需派工。需要调查时先看 `BoardStatus`，避免重复派发已有工作。
-2. 需要长期负责人时用 `BoardMembers` 注册员工。提交带稳定 `requestId` 的 `BoardPlan`，将调查、写入、只读验收分别列为有依赖的任务。发布回执中的 ID 可供追问和调整。
-3. 包内先检查完整依赖图，再发布计划。宿主消费已发布的就绪任务，取得租约后才启动执行。Coordinator 可以结束本轮推理，宿主按事件推进。等待中的 Board 工作会抑制 Goal 的自动续跑。
-4. 执行者回报证据。独立验收的输入必须是待交付的实际版本。若有误，保持验收阻塞，新增修复任务，更新验收的**完整**前置集合，再解阻重验。下游集成依赖验收任务。
-5. 阻塞、失败、取消或计划全部完成时，宿主向负责会话投递摘要。Coordinator 根据最新用户要求复查产物、证据和未覆盖项，再交付或补派任务。缺少直接验收的产物会出现在汇总中。
-
-### 计划示例
-
-先向 `BoardMembers` 发送 `{"action":"add","profile":"alice"}`。以下是一次 `BoardPlan` 的参数，工具发现使用 `mcp__peri__BoardPlan`。
-
-```json
-{
-  "channel": "work/skills",
-  "requestId": "skills-readme-v1",
-  "tasks": [
-    {
-      "key": "inventory",
-      "text": "只读盘点 .claude/skills/ 的有效技能和触发条件。回报目录与原文引用。",
-      "labels": {"kind": "research"}
-    },
-    {
-      "key": "write",
-      "for": "alice",
-      "needs": [{"key": "inventory"}],
-      "text": "只改 .claude/README.md。逐项说明职责和协作顺序，附变更依据。"
-    },
-    {
-      "key": "check",
-      "needs": [{"key": "write"}],
-      "text": "独立逐项比对 README 和技能定义。全部准确才通过，否则指明错漏及出处。",
-      "labels": {"kind": "review"}
-    }
-  ]
-}
+```sh
+export PERI_BOARD_BIN=/opt/rs-board/vb
+peri
 ```
 
-`{"key":"write"}` 引用本次计划的局部键。字符串依赖引用已发布任务的真实 ID。每项最多 20 个直接依赖。相同会话下重试使用相同请求号、频道与任务内容，更改内容须换请求号。
+只在可信项目启用。持有该项目目录写权限的其他本地进程可向工作队列派发任务，执行使用当前会话的审批策略。profile 是协作署名。不要把用户可控路径设为受信可执行文件。
 
-## 边界与准入
+## 连接和数据归属
 
-`coordinator-v1` 默认关闭。通过 `/config` 开启后新建本地会话。装配按[冻结策略](05-beta-flags.md)选择 Coordinator 并停用 TodoWrite。普通会话保留独立 Agent、Workflow 与原有工具策略。Goal 记录会话继续意图，后台任务记录执行，Board 管理项目工作。
+- 每个活跃的本地 Coordinator 会话使用自己的 MCP 连接。宿主根据已验证工作区根的 SHA-256（无填充、URL 安全的 Base64）选择 `~/.peri/boards/<project>/`。同一项目的多个会话共享原生 Board。会话不会向工具调用者公开凭据。
+- [宿主装配](../../peri-acp/src/host/workspace/session_environment/policy.rs)先检查冻结策略。缺少工作区、禁用 stdio、远端、Vault、bare 和关闭 Coordinator 的会话都不注入。项目配置不能替换受管的 `board` 服务。
+- [标准 MCP 客户端](../../peri-middlewares/src/mcp/board.rs)负责连接、发现、工具白名单、重连与关闭。协议和帮助见 [rs-board MCP](https://github.com/KonghaYao/rs-board/blob/main/docs/mcp.md)。Peri 不链接 Board SDK，不对原生数据库做查询或迁移。旧的 `board.sqlite` 留在原处，旧 Coordinator 快照仅供回看。
 
-| 层 | 职责和约束 |
+## 一次派工
+
+1. 主 Agent 用 `mcp__board__tasks` 查询 `work`，用 `task_create` 创建任务。指定 `assignee: "peri"` 或留空。需要独立验证时，先记录实现任务的 `task.id`，再把该字符串放入第二个任务的 `needs` 数组。将 `labels.kind` 设为 `review` 或 `verification` 时，Worker 只读执行，成功答复须以 `PASS` 加空格开头，并附具体证据。写入重试复用同一 `id` 和正文。每次工具调用独立提交。
+2. 宿主按 `peri` 身份调用 `task_claim_ready`。rs-board 决定任务能否执行。每个消费会话同时运行一个 Worker，其他会话可以并行认领。同一会话的多个窗口通过操作系统文件锁选出唯一执行者，观察窗口只刷新界面并等待接管。退出时先停止派工、排空执行，再释放锁。
+3. [执行器](../../peri-acp/src/host/board_consumer/execution.rs)把任务交给受限子 Agent。Worker 可以读取和回复当前线程。普通完成返回纯文本，阻塞或失败以 `BLOCKED:` 或 `FAILED:` 开头。长证据分条写入线程，最终结果指向对应的尝试编号。单条证据和结算分开提交，故障时检查线程中是否已有部分证据。
+4. 认领凭据只在宿主手中。租期 120 秒，正常每 40 秒续租。重连沿用原凭据，任务编号或 epoch 不符、租约丢失时停止旧执行。进程整体退出后凭据不持久化，未结算任务受原生租约约束。重新认领前需核对可能已经发生的外部副作用。
+5. [消费者](../../peri-acp/src/host/board_consumer.rs)先取当前事件游标并扫描就绪队列，再有界等待增量事件。断流重连沿用游标，失效时重新建立基线。终态仅唤醒当前进程跟踪该任务的发起会话，另有按任务 ID 的有限补查。新会话可以继续看板工作，旧会话的内存通知清单不会自动迁移。
+
+## 工具与界面
+
+| 调用者 | 可用操作 |
 | --- | --- |
-| [中间件](../../peri-middlewares/src/coordinator/mod.rs) | 在最终工具面、发现索引和调用目标使用同一过滤规则。主 Agent 保留澄清、上下文、技能与工具代理，只能通过本地 Goal 和受信 Board 进行目标管理与派工。禁止直接委派 Agent、Workflow、监控和同名外部 MCP。 |
-| [声明与路由](23-mcp-builtin-routing.md) | builtin `peri` 的 `board` 依赖 `workspace`。Child 和 Workflow 均不继承。服务端核对发起会话，人类请求和消费者各由宿主绑定独立的元数据，工具参数无权选择身份。 |
-| [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行，并用[固定补丁](../../patches/README.md)解除结果、原因与线程回复的长度限制（不改表结构或 wire 格式，任务说明仍限 10k UTF-16 单位、取消原因仍限 1000）。宿主给出已确认的本地根和会话，对人类经 ACP `board/reply` 提交的回复正文不另设长度上限，只校验非空与无 NUL。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。 |
-| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes` 并读取初始快照，先声明就绪（`BoardConsumerReady(true)`），再执行基线复核与认领。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
-| [TUI](../../peri-tui/src/kit/board) | 只消费 ACP 视图和受限操作。数据和密钥留在包与宿主边界内。 |
+| Coordinator | channels、read、post、reply、inbox、search、tasks、task_create、task_update |
+| Worker | 当前任务的 read、reply |
+| 宿主 | task_claim、task_claim_ready、task_renew、task_complete、task_fail、task_block、task_release、events、wait |
+| ACP 客户端 | board/tasks、board/thread、board/inbox、board/reply、board/reopen、board/unblock |
 
-项目协作能力延续 F-EXT-017，原来的双层卡片文件、快照端点与独立面板退役。已有文件保留在原处，系统不导入、改写或继续调度这些记录。旧协调模式快照缺少匹配的协议绑定，恢复时只查看历史，执行需新建会话。无冻结快照的旧会话按普通会话恢复，不因当前 `coordinator-v1` 开关启用 Coordinator/Board；新会话仍按当前配置。启用新模式前请核实旧任务的实际执行和交付情况。
-
-## 单机存储与并发
-
-[存储适配器](../../mcp-packages/board/src/storage.rs) 实现 rs-board 的 `Backend` 和 `BoardTx`，将快照、事件、计划、认领凭证、成员、订阅游标、投递回执与长结果保存在一个 SQLite 主文件。运行时 SQLite 会管理 `-wal`、`-shm` 辅助文件。旧的分项目目录不扫描、不导入、不删除。无法识别的新库格式直接报错。
-
-工作区根路径规范化后取 SHA-256 作为 `board_id`。该值由宿主确定，所有持久化主键和外键都包含项目范围。进程内同一数据库路径与项目共用一个工作实例。不同项目可以并行执行，SQLite 写事务串行，模型和外部工具在事务外运行。
-
-同一项目只允许一个调度进程。宿主每 10 秒续约项目租约，租期 45 秒；任务认领租期为 120 秒，宿主按租期的 1/3 续租。续租回复须显式 `active=true` 且 taskId、epoch 与本次认领一致；`active=false`、缺失或类型不符、字段不匹配都按续租未确认停止执行，未结算的尝试回填阻塞。`claim_lost` 或租约从快照消失即围栏本次尝试，不再结算结果。接管过期项目时递增代次，每次写入在获取写锁后及提交前校验持有者、代次和期限。会话执行权与任务的 epoch 分开校验。正常关闭最后一个视图时，等正在执行的操作和后台任务结束后释放租约。异常退出后，新宿主仍须核实已发生的文件修改。
-
-命令通过 `EmbeddedBoard::transact` 与项目私表共用事务。认领与凭证一起写入。结算时，完整结果、线程证据、任务状态、获准的后续调研和回执一起提交。提交失败不发布缓存或成功通知。丢失响应时，按原请求与认领标识重试，相同输入返回原回执，冲突输入拒绝。订阅匹配先与游标和待投递引用一起保存，再向 SDK 确认。员工的原生答复与投递确认一起提交。
-
-## 主 Agent 的六个工具
-
-用 `ToolSearch` 检索 `mcp__peri__` 前缀的名称，按返回的 schema 经 `ToolInvoke` 调用。只读查看走 `BoardStatus`。其余五个工具按默认敏感操作规则走权限检查。
-
-| Wire 名 | 操作 |
-| --- | --- |
-| `BoardPlan` | 发布任务、依赖、分配对象和标签。计划回执只确认发布。 |
-| `BoardStatus` | 读取 `summary`、`tasks`、`thread`、`members`、`inbox`、`result`。`summary` 返回各状态完整计数与最多 6 条活动异常任务（按 failed、blocked、claimed 排序），完整列表使用 `tasks`。任务结果与线程证据按自由长度完整保存，不截断。`tasks` 的 `planId` 筛选限定在当前会话。讨论需要 `taskId`。仅所属 Coordinator 可凭 `taskId` 和 `epoch` 分页读取已结算尝试的存储原文；分页只是传输与读取方式。 |
-| `BoardControl` | `assign`、`block`、`unblock`、`reopen`、`cancel`、`needs` 调整任务。`pause` 和 `resume` 控制所属计划的新派工；暂停只阻止新派工，异常与完成通知仍会投递。`cancelPlan` 取消所属计划的未完成任务，保留已完成项并停止后续派工。 |
-| `BoardMembers` | `add`、`remove`、`list` 管理持久员工。移除前移交未完工作和问题。 |
-| `BoardMessage` | 向指定任务回复，可提及登记员工。重试沿用 requestId。回复正文按自由长度保存，仅拒绝空白与 NUL。 |
-| `BoardReport` | 在指定任务留下证据。追加证据不改变租约结算。 |
-
-## 同一执行器的两种协作方式
-
-**Swarm** 按任务并行处理可独立交付的工作。未指派的任务默认使用外包，身份绑定任务与本次尝试。外包没有下一单入口。重新执行须由宿主取得新的授权。**Factory** 保留员工和项目讨论。员工可被指定，也可从标注 `employment=employee` 的工作中选取。空闲员工无需常驻推理。人类或 Coordinator 在任务讨论中显式提及员工，可以在完工后触发答复。引用证据、机器回报不会递归唤醒团队。
-
-当前跨任务连续性依靠员工身份、讨论与交付记录。宿主为执行创建独立上下文，追问携带任务、结果与相关历史。会话历史不能作为启动旧外包的凭据。子执行不持有 Board 管理工具；宿主为每个 worker run 动态注入 BoardSubmit 协议工具，只用于提交本次结果。主 Agent 可在非验收员工任务中显式设置 `labels.delegate=research`。员工结算完成时可经 BoardSubmit（或兼容的 JSON 最终消息）附加 `"followUps":[{"target":"self","text":"核对引用"},{"target":"contractor","text":"核对版本"}]`。宿主与 Board 对目标、数量和权限分别复核，最多 4 项，每项限 500 个字符。原任务完成后，包按原计划、原频道和同一尝试的幂等标识批量创建只读任务。指定本人时保留指派关系，仍需通过正常容量检查与认领。调研任务不继承再次派工权。其他工作经主 Agent 决策。
-
-员工在 `BoardMembers` 注册后，可通过 `{"action":"watch","profile":"alice","channel":"work/skills"}` 订阅一个精确频道的非定向讨论，`unwatch` 取消。事件游标、成员收件箱和主体 Watcher 分别补读，同一条消息按目标去重。接纳持久化后才确认匹配。主 Agent 可用 `BoardMessage` 向指定任务中的现有员工发送一次定时提及，`delaySeconds` 在 1 到 604800 之间。项目需有活动的本地会话才能处理到期事件。历史答疑占用对应员工的执行名额，不阻断其他员工的并行工作。
-
-派工使用 rs-board 的指派、任务池、标签、依赖、事件与按 ID 认领。包在认领时复核发布状态、所属会话、成员、资源和租约。优先已指派工作，未指派工作按策略选取成员。`kind` 只决定执行类型与工具面，不参与读写并发判定：`investigation`、`research`、`review`、`verification` 使用只读工具面，`implementation` 及其他未识别的 `kind` 使用完整工具集。语言等说明标签供计划使用。一次 `BoardPlan` 发布的无依赖任务由宿主在同一轮扫描中依次认领并并发执行；同一员工一次处理一项领取工作，非空同名 `resource` 互斥，项目最多 16 个外包，宿主本地上限 16 个运行中任务。
-
-## 结算、恢复与规模
-
-- **批量发布**。按依赖拓扑排序，每批最多 100 项。100 个模块分 5 组，每组有 20 项实施、20 项独立验证和 1 项组内汇总。最后的总验收依赖 5 个汇总，共 206 项，实际写为 100、100、6 三批。每批有幂等标识，跨批改用真实 ID。所有批次和计划回执同事务提交。任一批次失败则整份回滚，中断后可以原请求重试。
-- **执行与权限**。宿主独占认领、续租、释放和结果回填，绑定 taskId、claimId 与 epoch。只读 `kind`（`investigation`、`research`、`review`、`verification`）使用 Read、Glob、Grep，不再作为读者参与并发调度。实现任务（`implementation` 及未识别的 `kind`）继承普通 subagent 的完整工具集（含 Edit、Write 与 Bash），可按会话权限与 MetaHarness 运行测试和提交，不再额外收窄工具白名单。子执行仍不持有 Board 管理工具或二次委派能力；宿主为每次 worker run 注入的 BoardSubmit 是执行协议工具，不属于 Board 管理工具，在只读 `kind` 下同样可用。
-- **结果**。宿主为每个 worker run 注入 BoardSubmit 协议工具。模型调用时只提供 `status`、`result` 与可选 `followUps`，宿主以当前认领回填 taskId、epoch、claimId 与 runId 调用 BoardResult；Board 校验租约、epoch 与幂等后结算并返回确认，确认后宿主结束本次 worker run。状态为 `completed`、`blocked` 或 `failed`。独立验收通过需回报 `PASS ` 加具体证据。不再仅因最终输出缺少结构化结果判阻塞：宿主兼容 JSON 最终消息，否则把最终文本作为 `completed` 证据（空文本按 `failed` 处理）。结果按自由长度保存，不截断，也不生成摘要标记。任务结果和线程证据记录去除首尾空白（`trim`）后的完整文本；原文超过 1000 个 UTF-16 单位时，另将未裁剪的原始 UTF-8 字节写入 `peri_result`，供长结果分页读取。若写入失败，本次结算整体回滚。所属 Coordinator 使用 `BoardStatus(view="result", taskId, epoch)` 读取首段，后续沿用相同参数并传回 `cursor`。每页重新验证会话与结算状态，按 UTF-8 字符边界返回最多 8192 字节的 `result`，空游标表示结束；分页只用于传输与读取，任务结果与线程证据始终保存完整文本。BoardSubmit 提交与最终文本回退都经 BoardResult 走同一规则。宿主投递提醒受 SystemReminder 消息体上限约束：结果或原因无法完整嵌入提醒时，提醒正文改用完整文本指针（失败为 `BoardStatus view=result taskId=... epoch=...`，其他状态为 `BoardStatus view=thread taskId=...`），不嵌入截断后的结果正文；短结果保持原提醒格式。负责实施的员工不能直接验收同一前置任务。
-- **不确定状态**。丢失租约的旧执行无权结算。认领过期、执行中断或写入结果未知时先核查已有副作用，必要时阻塞工作，再显式解阻。仅失败任务可重开。保留原始失败、修复任务与复验记录，避免直接重做有副作用的工作。
-- **投递**。宿主按投递 ID 确认，断流时依靠持久游标和回执对账。投递正文超过提醒消息体上限时，Board 与宿主只发送完整文本指针并在投递提醒中保持校验通过，不因超长正文反复重试；投递 ID 仍按完整内容计算。浏览收件箱不替员工读信。停止消费者时取消子执行并关闭该会话的绑定。事件重放和程序崩溃需分别验证。
-
-## 界面
-
-主对话、待发送队列、Board、输入框和状态栏依次排列（待发送队列为空时隐藏）。点击标题任意位置展开或收起，收起只请求摘要。标题行显示任务总数与非零状态计数，收起时优先保留阻塞与进行中；宽度不足时这两项改用与任务行一致的图标、数字和配色，不被其他计数挤掉；标题计数配色由任务状态映射同源派生。收起且终端高度足够（不少于 14 行）时，在标题下最多显示 6 条活动异常任务行，顺序同展开列表的状态排序（失败、阻塞、进行中）；可领取、等待、已完成与已取消只保留在计数中。收起行与展开任务行共用状态图标、状态名和语义配色，任务标题使用同源配色，点击任一行只定位该任务，不触发选中或依赖交互；高度由 `board::height` 单点计算并被布局与 BoardPanel 共用；输入区预算先扣除状态栏、底部区域与 transcript 最低 3 行，Board 预算再扣除 composer 最低 3 行，空间不足时 Board 高度为 0 并让位（如 40×8 不渲染标题行），仍有剩余预算的较矮终端（如 40×12）按可用高度截断，收起态只保留标题行与计数、展开态只显示标题与预算内内容行；空、全完成或请求失败时也不生成空行。展开后按需查看任务、成员与收件箱；任务列表点击列头切换按状态或编号排序，任务详情只展示活动日志，不展示讨论；活动日志中的任务说明、原因与结果压成单行摘要（超宽截断加省略号），标题与任务列表之间保留一行间隔，折叠时不占额外行；省略号只是界面宽度折叠，不改变已保存的完整文本。无独立命令或快捷键。界面通过 ACP 的 `board/summary`、`board/tasks`、`board/members`、`board/inbox` 提供查询，`board/changed` 提示刷新。界面人类操作限 `board/unblock`、`board/reopen`。切换会话或缩放后应使用新的数据与鼠标命中范围。
-
-[验收清单](../verification/board-dogfood.md) · [架构](01-architecture.md) · [设计目录](README.md)
+TUI 可查看任务、讨论和收件箱，支持重开任务和解除阻塞。文本回复可通过 ACP 客户端发送。任务计数仅对应当前页。点击标题展开面板，选择任务阅读线程。刷新信号为 `board/changed`。验收步骤见[真实进程检查](../verification/board-dogfood.md)。

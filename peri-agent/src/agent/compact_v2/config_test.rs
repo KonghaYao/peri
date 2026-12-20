@@ -217,3 +217,24 @@ fn test_auto_compact_threshold_default_is_valid() {
     assert!((config.auto_compact_threshold - 0.95).abs() < 0.001);
     assert!(config.auto_compact_threshold >= 0.0 && config.auto_compact_threshold <= 1.0);
 }
+
+#[test]
+fn async_compact_is_opt_in() {
+    assert!(!CompactConfig::default().async_compact_enabled);
+    let mut config: CompactConfig = serde_json::from_str(r#"{"async_compact_enabled":true}"#)
+        .expect("explicit async compact opt-in");
+    assert!(config.async_compact_enabled);
+    let _lock = ENV_LOCK.lock().expect("env lock");
+    let saved = env::var_os("PERI_ASYNC_COMPACT");
+    env::set_var("PERI_ASYNC_COMPACT", "0");
+    config.apply_env_overrides();
+    assert!(!config.async_compact_enabled);
+    env::set_var("PERI_ASYNC_COMPACT", "1");
+    config.apply_env_overrides();
+    if let Some(value) = saved {
+        env::set_var("PERI_ASYNC_COMPACT", value);
+    } else {
+        env::remove_var("PERI_ASYNC_COMPACT");
+    }
+    assert!(config.async_compact_enabled);
+}

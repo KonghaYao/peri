@@ -13,6 +13,7 @@ use crate::dispatch;
 
 use crate::host::notify;
 use crate::host::prepared::PreparedSessionInputs;
+use crate::host::requests::session_lifecycle::session_lifecycle_dispatch::abandon_fork_target_preserving;
 
 use crate::host::workspace::SessionEnvironment;
 use crate::host::AcpServerConfig;
@@ -119,22 +120,26 @@ pub(crate) async fn handle_fork_shared(
     let identity = match crate::host::requests::session_lifecycle::restore::session_restore_dispatch::response_identity(cfg, &new_thread_id).await {
         Ok(identity) => identity,
         Err(error) => {
-            cfg.session_resources
-                .abandon_initialization(&new_thread_id)
-                .await
-                .map_err(crate::host::workspace::resource_error)?;
-            return Err(error);
+            return Err(abandon_fork_target_preserving(
+                &cfg.session_resources,
+                &new_thread_id,
+                None,
+                error,
+            )
+            .await);
         }
     };
     let environment =
         match SessionEnvironment::assemble_prepared(cfg, &prepared, &new_thread_id).await {
             Ok(environment) => environment,
             Err(error) => {
-                cfg.session_resources
-                    .abandon_initialization(&new_thread_id)
-                    .await
-                    .map_err(crate::host::workspace::resource_error)?;
-                return Err(error);
+                return Err(abandon_fork_target_preserving(
+                    &cfg.session_resources,
+                    &new_thread_id,
+                    None,
+                    error,
+                )
+                .await);
             }
         };
     let cfg = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
@@ -157,20 +162,13 @@ pub(crate) async fn handle_fork_shared(
     )
     .await
     {
-        if let Some(environment) = &environment {
-            if !environment.shutdown().await {
-                return Err(AcpError::new(
-                    -32603,
-                    "consumer startup failed and the unpublished fork environment \
-                         did not confirm shutdown",
-                ));
-            }
-        }
-        cfg.session_resources
-            .abandon_initialization(&new_thread_id)
-            .await
-            .map_err(crate::host::workspace::resource_error)?;
-        return Err(error);
+        return Err(abandon_fork_target_preserving(
+            &cfg.session_resources,
+            &new_thread_id,
+            environment.as_ref(),
+            error,
+        )
+        .await);
     }
 
     let state = SessionState {
@@ -220,14 +218,16 @@ pub(crate) async fn handle_fork_shared(
             state.environment.take(),
         )
         .await;
-        cfg.session_resources
-            .abandon_initialization(&new_thread_id)
-            .await
-            .map_err(crate::host::workspace::resource_error)?;
-        return Err(AcpError::new(
-            -32010,
-            "fork target became live concurrently; retry the fork",
-        ));
+        return Err(abandon_fork_target_preserving(
+            &cfg.session_resources,
+            &new_thread_id,
+            None,
+            AcpError::new(
+                -32010,
+                "fork target became live concurrently; retry the fork",
+            ),
+        )
+        .await);
     }
 
     tracing::info!(source = %source_id, new = %new_session_id, "Session forked");

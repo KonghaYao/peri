@@ -52,6 +52,8 @@ mod async_task;
 mod blob_reader;
 #[path = "session_data/catalog.rs"]
 mod catalog;
+#[path = "session_data/compact_slot.rs"]
+mod compact_slot;
 #[path = "session_data/export.rs"]
 mod export;
 #[path = "session_data/history.rs"]

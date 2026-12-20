@@ -173,14 +173,15 @@ fn board_requires_a_local_workspace() {
         !local.instance_input_ready("board"),
         "cwd is not a trusted binding"
     );
-    let local = local.with_board(peri_mcp_board::BoardInstanceInput::new(
-        std::env::temp_dir(),
-        "main".to_string(),
-    ));
-    assert!(local.instance_input_ready("board"));
+    let local = local.with_board(peri_acp_types::plugin::BoardStdio {
+        binary: std::env::temp_dir().join("vb"),
+        dir: std::env::temp_dir(),
+        profile: "peri".into(),
+    });
+    assert!(local.board_stdio().is_some());
     let remote = local.with_workspace_remote(true);
     assert!(
-        !remote.instance_input_ready("board"),
+        remote.board_stdio().is_none(),
         "远端 / Vault 会话不得装配本地看板"
     );
     assert!(

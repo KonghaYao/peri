@@ -1,6 +1,7 @@
 //! Compact v2 — 标记代替删除的上下文压缩
 //!
-//! 触发与准入（唯一决策点见 [`decision`]）：
+//! 异步模式按软硬阈值分流，阶段负责后台任务，强制 Full 兜底。
+//! 默认模式触发与收益准入（见 [`decision`]）：
 //! - budget < micro_compact_threshold：跳过
 //! - force=true：直接 Full（不受最小收益门槛限制）
 //! - 自动关闭、驻留字节超限、C == 0 的独立路径保持原语义
@@ -55,6 +56,7 @@ pub use recovery_refresh::{
 };
 
 pub use compact_engine::CompactResult;
+pub(crate) use compact_engine::skipped_result;
 
 /// Compact 执行语义结果（事实源 peri-acp-types::compact）
 pub use peri_acp_types::compact::CompactOutcome;

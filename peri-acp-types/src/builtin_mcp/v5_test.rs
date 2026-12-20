@@ -138,7 +138,6 @@ fn capability_table_is_frozen_and_matches_v5_names() {
             "cron",
             "monitor",
             "workflow",
-            "board"
         ]
     );
 }
@@ -222,30 +221,26 @@ fn model_names_follow_single_exit_naming() {
 mod validation_tests;
 
 #[test]
-fn board_is_only_inherited_by_the_main_session() {
+fn builtins_support_child_and_workflow_inheritance() {
     use crate::meta_harness::ExecutionProfile;
 
     for capability in BUILTIN_V5_CAPABILITIES {
-        let inherit = capability.name != "board";
-        assert_eq!(capability.inheritance.subagent, inherit);
-        assert_eq!(capability.inheritance.workflow, inherit);
+        assert!(capability.inheritance.subagent);
+        assert!(capability.inheritance.workflow);
         assert!(capability.inherited_in(ExecutionProfile::Main));
-        assert_eq!(capability.inherited_in(ExecutionProfile::Child), inherit);
-        assert_eq!(
-            capability.inherited_in(ExecutionProfile::Workflow {
-                broker: true,
-                permission_mode: true,
-            }),
-            inherit
-        );
+        assert!(capability.inherited_in(ExecutionProfile::Child));
+        assert!(capability.inherited_in(ExecutionProfile::Workflow {
+            broker: true,
+            permission_mode: true,
+        }));
     }
 }
 
 #[test]
-fn closed_capability_names_close_dependents_transitively() {
+fn closed_capability_names_only_resolve_builtin_keys() {
     let closed = closed_capability_names(["workspace"]);
     assert!(closed.contains("workspace"));
-    assert!(closed.contains("board"), "board 依赖 workspace");
+    assert!(capability("board").is_none());
 
     // 旧关闭键与能力名映射到同一闭包。
     let legacy = closed_capability_names(["WorkspaceMiddleware"]);

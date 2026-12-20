@@ -142,9 +142,7 @@ impl Row {
 fn state_name(state: &str) -> String {
     match state {
         "waiting" | "claimed" | "ready" | "failed" | "completed" | "blocked" | "canceled"
-        | "all" | "idle" | "working" | "active" | "coordinator" | "employee" | "contractor" => {
-            tr(&format!("board-{state}"))
-        }
+        | "all" | "open" => tr(&format!("board-{state}")),
         _ => state.to_owned(),
     }
 }
@@ -260,9 +258,9 @@ fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
             row.text(&format!("/ {channel}  │ "), c.text.muted);
         }
         let total = if w >= 64 {
-            format!("{} {}", counts.total, tr("board-count"))
+            format!("{} {}", counts.total, tr("board-page"))
         } else {
-            format!("{}/{}", counts.completed, counts.total)
+            format!("{}{}", counts.total, tr("board-page-short"))
         };
         row.add(
             &total,
@@ -324,7 +322,7 @@ fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
     let tab_defs = [
         (Tab::Tasks, "board-tasks"),
-        (Tab::Members, "board-members"),
+        (Tab::Thread, "board-thread"),
         (Tab::Inbox, "board-inbox"),
     ];
     for (tab, key) in tab_defs {
@@ -355,7 +353,7 @@ fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
     }
     if view.tab == Tab::Tasks {
         let filter = if view.filter == 0 {
-            tr("board-filter")
+            format!("{} ▾", tr("board-open"))
         } else {
             state_name(STATES[view.filter])
         };
@@ -407,6 +405,15 @@ fn collapsed_task_row(task: &Task, w: usize, c: SemanticTokens) -> Row {
     row
 }
 
+// Native local actor IDs share a long account prefix. Put the profile
+// first in narrow columns; retain the full actor in the activity log.
+fn actor_label(actor: &str) -> &str {
+    actor
+        .strip_prefix("local:user:")
+        .map(|local| local.split_once('+').map_or(local, |(_, profile)| profile))
+        .unwrap_or(actor)
+}
+
 fn task_row(
     task: Option<&Task>,
     selected: bool,
@@ -439,8 +446,7 @@ fn task_row(
         0
     };
     let replies = if w >= 100 { 8 } else { 0 };
-    let elapsed = if w >= 100 { 9 } else { 0 };
-    let title = w.saturating_sub(status + id + actor + deps + replies + elapsed);
+    let title = w.saturating_sub(status + id + actor + deps + replies);
     if let Some(t) = task {
         row.all(Action::Select(t.id.clone()));
         let (icon, fg) = state_marker(&t.state, c);
@@ -452,6 +458,7 @@ fn task_row(
             let name = t
                 .actor
                 .as_deref()
+                .map(actor_label)
                 .filter(|actor| !actor.is_empty())
                 .unwrap_or("—");
             row.add(&format!(" {name}"), c.accents.user, actor, None);
@@ -462,20 +469,11 @@ fn task_row(
             if row.line.width() + display.width() > after_deps {
                 break;
             }
-            row.button(&display, c.syntax.path, Action::Jump(dep.clone()));
+            row.button(&display, c.syntax.path, Action::OpenThread(dep.clone()));
         }
         row.add("", fg, after_deps.saturating_sub(row.line.width()), None);
         if replies > 0 {
             row.add(&format!(" {}", t.replies), c.text.secondary, replies, None);
-        }
-        if elapsed > 0 {
-            let duration = match t.elapsed_ms.map(|ms| ms / 1000) {
-                None => " —".into(),
-                Some(s) if s < 60 => format!(" {s}s"),
-                Some(s) if s < 3600 => format!(" {}m{:02}s", s / 60, s % 60),
-                Some(s) => format!(" {}h{:02}m", s / 3600, (s / 60) % 60),
-            };
-            row.add(&duration, c.text.muted, elapsed, None);
         }
     } else {
         let cells = [
@@ -485,7 +483,6 @@ fn task_row(
             ("actor", actor, None),
             ("needs", deps, None),
             ("replies", replies, None),
-            ("elapsed", elapsed, None),
         ];
         for (label, n, action) in cells {
             if n == 0 {
@@ -516,11 +513,11 @@ pub(super) fn local_time(stamp: &str) -> Option<String> {
         })
 }
 
-fn message_rows(message: &Message, w: usize, c: SemanticTokens, inbox: bool) -> Vec<Row> {
+fn message_header(message: &Message, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
-    if let Some(id) = message.task_id.as_ref().filter(|_| inbox) {
+    if let Some(id) = message.thread_id.as_ref() {
         row.text(&format!(" #{id} "), c.syntax.path);
-        row.all(Action::Jump(id.clone()));
+        row.all(Action::OpenThread(id.clone()));
     }
     if let Some(time) = message
         .created_at
@@ -531,41 +528,88 @@ fn message_rows(message: &Message, w: usize, c: SemanticTokens, inbox: bool) -> 
         row.text(&format!(" {time} "), c.text.muted);
     }
     row.add(
-        &message.actor,
+        actor_label(&message.actor),
         c.accents.user,
         if w >= 64 { 17 } else { 9 },
         None,
     );
-    let mut rows = Vec::new();
-    if inbox {
-        row.add(&message.text, c.text.primary, row.remaining(), None);
-    } else {
-        append_body(&mut rows, &mut row, &message.text, w, c);
-    }
-    rows.push(row);
-    rows
+    row
 }
 
-fn append_body(rows: &mut Vec<Row>, row: &mut Row, text: &str, w: usize, c: SemanticTokens) {
-    // Limit materialization to the page. Wrap at grapheme boundaries and use a
-    // single span per line rather than one per character.
-    let mut chunk = String::new();
-    let mut left = row.remaining();
-    for g in text.graphemes(true) {
-        let newline = g.contains('\n');
-        if newline || g.width() > left {
-            row.text(&chunk, c.text.primary);
-            rows.push(std::mem::replace(row, Row::new(w)));
+fn thread_rows(message: &Message, w: usize, c: SemanticTokens) -> impl Iterator<Item = Row> + '_ {
+    let mut header = Some(message_header(message, w, c));
+    let mut graphemes = message.text.graphemes(true).peekable();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let first = header.is_some();
+        let mut row = header.take().unwrap_or_else(|| {
+            let mut row = Row::new(w);
             row.text("  ", c.text.muted);
-            chunk.clear();
-            left = row.remaining();
-        }
-        if !newline {
-            chunk.push_str(g);
+            row
+        });
+        let mut left = row.remaining();
+        let mut chunk = String::new();
+        loop {
+            let Some(g) = graphemes.peek() else {
+                done = true;
+                break;
+            };
+            if g.contains('\n') {
+                graphemes.next();
+                break;
+            }
+            // If even a continuation row is too narrow, consume one whole
+            // grapheme so a 1-column panel cannot loop on a wide character.
+            if g.width() > left && (first || !chunk.is_empty()) {
+                break;
+            }
             left = left.saturating_sub(g.width());
+            chunk.push_str(g);
+            graphemes.next();
         }
+        row.text(&chunk, c.text.primary);
+        Some(row)
+    })
+}
+
+fn thread_window(frame: &mut Frame, view: &View, w: usize, count: usize, c: SemanticTokens) {
+    if count == 0 {
+        return;
     }
-    row.text(&chunk, c.text.primary);
+    let step = count.min(2);
+    let offset = view.thread_page.offset;
+    let mut visible = std::collections::VecDeque::with_capacity(count + step);
+    let mut total = 0usize;
+    // Stop once one scroll step is known to be available. Keep a bounded
+    // trailing window so a resize can still clamp an old offset at the end.
+    for row in view
+        .thread
+        .messages
+        .iter()
+        .flat_map(|m| thread_rows(m, w, c))
+        .take(offset.saturating_add(count + step))
+    {
+        if visible.len() == count + step {
+            visible.pop_front();
+        }
+        visible.push_back(row);
+        total += 1;
+    }
+    let max = total.saturating_sub(count);
+    let start = frame.lines.len();
+    let skip = offset.min(max).saturating_sub(total - visible.len());
+    for row in visible.into_iter().skip(skip).take(count) {
+        row.push(frame);
+    }
+    if frame.lines.len() > start {
+        frame
+            .targets
+            .scroll
+            .push((start..frame.lines.len(), false, max, step));
+    }
 }
 
 /// One-line activity-log summary for task bodies. `Row::text` truncates with an
@@ -717,7 +761,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
                 row.button(
                     &format!(" #{need}"),
                     c.syntax.path,
-                    Action::Jump(need.clone()),
+                    Action::OpenThread(need.clone()),
                 );
             }
             rows.push(row);
@@ -800,27 +844,17 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
                 detail(view, w, left - visible, c, &mut frame)
             }
         }
-        Tab::Members => {
-            let mut rows = Vec::new();
-            for member in &view.members.members {
-                let mut row = Row::new(w);
-                row.add(&format!(" {}", member.actor), c.accents.user, w / 3, None);
-                row.add(&state_name(&member.employment), c.text.primary, w / 3, None);
-                row.text(&state_name(&member.state), c.text.muted);
-                if let Some(id) = &member.task_id {
-                    row.text(&format!(" #{id}"), c.syntax.path);
-                    row.all(Action::Jump(id.clone()));
-                }
-                rows.push(row)
-            }
-            window(&mut frame, rows, count, view.current_page().offset, false)
-        }
+        Tab::Thread => thread_window(&mut frame, view, w, count, c),
         Tab::Inbox => {
             let rows = view
                 .inbox
                 .messages
                 .iter()
-                .flat_map(|m| message_rows(m, w, c, true))
+                .map(|m| {
+                    let mut row = message_header(m, w, c);
+                    row.add(&m.text, c.text.primary, row.remaining(), None);
+                    row
+                })
                 .collect();
             window(&mut frame, rows, count, view.current_page().offset, false)
         }

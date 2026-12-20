@@ -219,6 +219,13 @@ impl CompactBudgetRecovery {
         self.resident_after_full = Some(snapshot);
     }
 
+    /// 前缀摘要没有覆盖占位之后的 Human/Tool 工作。下一次 usage 不能用来
+    /// 判定同一工作单元的 Full 恢复失败，驻留门控仍须使用提交后的真实快照。
+    pub(crate) fn record_prefix_with_tail(&mut self, snapshot: ResidentFullSnapshot) {
+        self.record_full_applied(true, snapshot);
+        self.pending_generation = None;
+    }
+
     /// 拷贝门控所需的 recovery 状态；调用方随后必须释放锁再读 transcript。
     pub(crate) fn resident_gate_state(&self) -> ResidentGateState {
         ResidentGateState {

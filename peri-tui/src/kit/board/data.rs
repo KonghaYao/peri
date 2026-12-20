@@ -1,10 +1,10 @@
 //! Coalesce invalidations and read only the current view. A receipt is applied
 //! only if session, attachment epoch and navigation still match.
-use super::{Action, BOARD, STATES, Tab, TaskSort, View};
+use super::{Action, BOARD, STATES, Summary, Tab, TaskSort, View};
 use crate::acp_client::AcpTuiClient;
 use crate::kit::atoms::{ACP_CLIENT_HANDLE, COORDINATOR_ACTIVE};
 use parking_lot::Mutex;
-use peri_acp_types::board::{Members, Messages, Summary, Tasks};
+use peri_acp_types::board::{Messages, Tasks};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -92,9 +92,8 @@ async fn request<T: DeserializeOwned>(
 
 #[derive(Default)]
 struct Refresh {
-    summary: Summary,
-    tasks: Option<Tasks>,
-    members: Option<Members>,
+    tasks: Tasks,
+    thread: Option<Messages>,
     inbox: Option<Messages>,
     selected: Option<String>,
 }
@@ -108,36 +107,39 @@ fn page(cursor: &str) -> Value {
 }
 
 async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Result<Refresh> {
+    let mut params = page(&view.page.cursor);
+    params["state"] = json!(STATES[view.filter]);
+    let mut tasks: Tasks = request(client, identity, "board/tasks", params).await?;
+    // Sort after paging. A sort never changes the server cursor.
+    if view.sort == TaskSort::State {
+        tasks
+            .tasks
+            .sort_by_key(|t| super::collapsed_rank(&t.state).unwrap_or(3));
+    } else {
+        tasks
+            .tasks
+            .sort_by_key(|t| t.id.parse::<u64>().unwrap_or(u64::MAX));
+    }
+    let mut selected = view.selected.clone();
+    if view.tab == Tab::Tasks && !tasks.tasks.iter().any(|t| Some(&t.id) == selected.as_ref()) {
+        selected = tasks.tasks.first().map(|t| t.id.clone());
+    }
     let mut update = Refresh {
-        summary: request(client, identity, "board/summary", json!({})).await?,
+        tasks,
+        selected,
         ..Default::default()
     };
     if !view.expanded {
         return Ok(update);
     }
     let mut params = page(&view.current_page().cursor);
-    update.selected = view.selected.clone();
     match view.tab {
-        Tab::Tasks => {
-            params["sort"] = json!(match view.sort {
-                TaskSort::Id => "id",
-                TaskSort::State => "state",
-            });
-            if view.filter > 0 {
-                params["state"] = json!(STATES[view.filter]);
+        Tab::Tasks => {}
+        Tab::Thread => {
+            if let Some(id) = &view.selected {
+                params["taskId"] = json!(id);
+                update.thread = Some(request(client, identity, "board/thread", params).await?);
             }
-            let tasks: Tasks = request(client, identity, "board/tasks", params).await?;
-            if !tasks
-                .tasks
-                .iter()
-                .any(|t| Some(&t.id) == view.selected.as_ref())
-            {
-                update.selected = tasks.tasks.first().map(|t| t.id.clone());
-            }
-            update.tasks = Some(tasks);
-        }
-        Tab::Members => {
-            update.members = Some(request(client, identity, "board/members", params).await?)
         }
         Tab::Inbox => update.inbox = Some(request(client, identity, "board/inbox", params).await?),
     }
@@ -157,26 +159,26 @@ fn publish(view: &mut View, old: &View, result: Result<Refresh>) {
         }
     };
     view.error = None;
-    view.summary = Some(update.summary);
+    view.summary = Some(Summary::from_page(&update.tasks));
     if !view.expanded {
         return;
     }
-    if let Some(tasks) = update.tasks {
-        view.page.next = tasks.cursor.clone().unwrap_or_default();
-        view.tasks = tasks;
-    }
+    view.page.next = update.tasks.cursor.clone().unwrap_or_default();
+    view.tasks = update.tasks;
     if let Some(inbox) = update.inbox {
         view.inbox_page.next = inbox.cursor.clone().unwrap_or_default();
         view.inbox = inbox;
     }
-    if let Some(members) = update.members {
-        view.member_page.next = members.cursor.clone().unwrap_or_default();
-        view.members = members;
+    if let Some(thread) = update.thread {
+        view.thread_page.next = thread.cursor.clone().unwrap_or_default();
+        view.thread = thread;
     }
     if let Some(id) = update.selected {
         view.choose(id)
     } else if view.tab == Tab::Tasks {
         view.selected = None;
+        view.thread = Default::default();
+        view.thread_page = Default::default();
         view.detail_page = Default::default();
     }
 }

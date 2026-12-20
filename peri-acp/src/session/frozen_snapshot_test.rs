@@ -459,7 +459,7 @@ fn board_off_keeps_coordinator_off_after_restore() {
 fn legacy_or_unknown_coordinator_backend_is_read_only() {
     let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
     for flag in ["coordinator-v1", "kanban-v1"] {
-        for protocol in [None, Some(2)] {
+        for protocol in [None, Some(1), Some(3)] {
             let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
             let data = &mut value["data"];
             data["beta_flags"]["overrides"] = serde_json::json!({

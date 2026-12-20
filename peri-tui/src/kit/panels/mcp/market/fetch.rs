@@ -325,6 +325,7 @@ fn preflight_market_install(name: &str) -> Result<(), String> {
             ConfigSource::Project(_) => "project",
             ConfigSource::Plugin => "plugin",
             ConfigSource::Builtin { .. } => "builtin",
+            ConfigSource::BoardStdio => "board_stdio",
             ConfigSource::Acp => "acp",
             ConfigSource::WorkspaceRemote => "remote",
         };

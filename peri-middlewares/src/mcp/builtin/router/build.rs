@@ -137,10 +137,6 @@ impl RouterTemplate {
     ) -> Result<Self, RouterBuildError> {
         // Standalone transports never receive a session binding or consumer credentials.
         let selected = selected_capabilities(enabled)?;
-        let selected: Vec<_> = selected
-            .into_iter()
-            .filter(|capability| capability.name != "board")
-            .collect();
         let requested: BTreeSet<&'static str> =
             selected.iter().map(|capability| capability.name).collect();
         let mut selections = Vec::with_capacity(selected.len());
@@ -278,10 +274,7 @@ pub(crate) fn build_host_router(
     ),
     RouterBuildError,
 > {
-    let mut enabled = RouterTemplate::host_capabilities(env, &context.closed);
-    if !context.instance_input_ready("board") {
-        enabled.retain(|name| name != "board");
-    }
+    let enabled = RouterTemplate::host_capabilities(env, &context.closed);
     let selected = selected_capabilities(&enabled)?;
     let requested: BTreeSet<&'static str> =
         selected.iter().map(|capability| capability.name).collect();

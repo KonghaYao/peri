@@ -642,11 +642,7 @@ impl StartupFixture {
                     scheduler,
                     tick_enabled: false,
                 })
-                .with_workflow(WorkflowInstanceInput::slot())
-                .with_board(peri_mcp_board::BoardInstanceInput::new(
-                    project.clone(),
-                    "root".to_string(),
-                )),
+                .with_workflow(WorkflowInstanceInput::slot()),
         ))
         .expect("夹具首次注入上下文必须成功");
         let (status_tx, _status_rx) = tokio::sync::watch::channel(McpInitStatus::Pending);

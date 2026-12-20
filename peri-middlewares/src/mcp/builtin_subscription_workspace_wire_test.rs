@@ -455,8 +455,8 @@ async fn t6_session_delivery_is_info_and_closure_skips_subscription() {
     ]));
     assert_eq!(
         closed,
-        std::collections::BTreeSet::from(["workspace".to_string(), "board".to_string()]),
-        "workspace 关闭必须传递关闭依赖它的 board"
+        std::collections::BTreeSet::from(["workspace".to_string()]),
+        "workspace 关闭不影响其他能力"
     );
     let closed_pool = Arc::new(McpClientPool::new_empty());
     closed_pool

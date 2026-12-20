@@ -1,4 +1,3 @@
-use peri_acp_types::builtin_mcp::{BOARD_CONSUMER_META_KEY, BOARD_HUMAN_META_KEY};
 use peri_acp_types::tools::ToolContext;
 use rmcp::model::RequestMetaObject;
 
@@ -15,14 +14,7 @@ pub(crate) fn request_meta(
     existing: Option<RequestMetaObject>,
 ) -> Result<RequestMetaObject, InvocationError> {
     let mut metadata = existing.unwrap_or_default();
-    if [
-        INVOCATION_META_KEY,
-        BOARD_CONSUMER_META_KEY,
-        BOARD_HUMAN_META_KEY,
-    ]
-    .iter()
-    .any(|key| metadata.0 .0.contains_key(*key))
-    {
+    if metadata.0 .0.contains_key(INVOCATION_META_KEY) {
         return Err(InvocationError::IdentityConflict);
     }
     metadata.0 .0.insert(

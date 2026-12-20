@@ -110,6 +110,59 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
     hard_memory: Option<&dyn HardMemorySource>,
 ) -> AgentResult<crate::agent::compact_v2::CompactResult> {
     let llm = llm.ok_or(crate::error::AgentError::CompactNoLlm)?;
+    let plan = capture_full(transcript, llm, protected)?;
+    if plan.skip {
+        let before_visible_len = plan.before_visible_len;
+        debug!(
+            protected = protected.items.len(),
+            "Full Compact: 仅 System 与受保护结果，跳过归档"
+        );
+        return Ok(crate::agent::compact_v2::CompactResult {
+            strategy: CompactStrategy::Full,
+            affected_count: 0,
+            estimated_tokens_saved: 0,
+            before_visible_len,
+            after_visible_len: transcript.visible_messages().len(),
+            summary: None,
+            full_escalation_reason: None,
+            outcome: CompactOutcome::Skipped,
+            failure: None,
+            changed_messages: 0,
+            changed_fields: 0,
+            no_op_candidates: 0,
+            deferral: None,
+        });
+    }
+    let ready = plan.generate(llm, config).await?;
+    ready.publish(transcript, hard_memory, false).await
+}
+
+/// The worker owns only the already rendered prefix, never the live transcript or store.
+pub(crate) struct FullPlan {
+    pub(crate) summary_id: MessageId,
+    pub(crate) has_history: bool,
+    skip: bool,
+    before_visible_len: usize,
+    visible: Vec<BaseMessage>,
+    active: Vec<String>,
+    historical: Vec<String>,
+    affected_count: usize,
+    flag_updates: Vec<(MessageId, MessageFlags)>,
+}
+
+pub(crate) struct PreparedFull {
+    summary: String,
+    summary_id: MessageId,
+    before_visible_len: usize,
+    affected_count: usize,
+    flag_updates: Vec<(MessageId, MessageFlags)>,
+}
+
+pub(crate) fn capture_full(
+    transcript: &MessageTranscript,
+    llm: &dyn peri_model::Model,
+    protected: &crate::session::async_result_mailbox::ProtectedResults,
+) -> AgentResult<FullPlan> {
     // Full 和 Reason 读取同一已提交视图。按摘要 provider 的协议保护 reasoning；恢复器只接受
     // 与工具输入/思考独立的 ToolResult 投影，不为摘要另做有损预览。
     //
@@ -206,44 +259,11 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
             .any(|message| !matches!(message, BaseMessage::System { .. }));
     // 只剩 System 与受保护结果时，没有可归档历史：不调用摘要模型、不追加摘要、
     // 不写任何 flags。处理责任仍在 mailbox，下一次请求继续附带。
-    if !protected.is_empty()
+    let skip = !protected.is_empty()
         && flag_updates.is_empty()
         && !visible
             .iter()
-            .any(|message| !matches!(message, BaseMessage::System { .. }))
-    {
-        debug!(
-            protected = protected.items.len(),
-            "Full Compact: 仅 System 与受保护结果，跳过归档"
-        );
-        return Ok(crate::agent::compact_v2::CompactResult {
-            strategy: CompactStrategy::Full,
-            affected_count: 0,
-            estimated_tokens_saved: 0,
-            before_visible_len,
-            after_visible_len: transcript.visible_messages().len(),
-            summary: None,
-            full_escalation_reason: None,
-            outcome: CompactOutcome::Skipped,
-            failure: None,
-            changed_messages: 0,
-            changed_fields: 0,
-            no_op_candidates: 0,
-            deferral: None,
-        });
-    }
-    let summary = if has_history {
-        let budget = SummaryBudget::resolve(llm, config)?;
-        // 保留历史的角色、工具配对和完整正文；摘要指令只追加到派生请求，
-        // 不回写原 transcript，也不提供可执行工具。
-        let mut messages = vec![ModelMessage::system_text(SUMMARY_SYSTEM_PROMPT)];
-        messages.extend(AgentModelBridge::convert_messages(&visible)?);
-        let conversation = RecoveryConversation::default();
-        complete_summary(llm, messages, &visible, budget, conversation).await?
-    } else {
-        // 全 System / 空历史仍保持命令输出 Human-first 的既有契约。
-        "No conversation history to compact.".to_owned()
-    };
+            .any(|message| !matches!(message, BaseMessage::System { .. }));
     // 硬保证：摘要提示词要求 Recovery resources，但模型可能漏写某个 skill。
     // active 来自当前可见上下文（激活标记 + SkillTool 调用），作为重载义务；
     // historical 来自整条 transcript 与上一份 continuation 摘要，只作为清单，
@@ -284,7 +304,6 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
         .into_iter()
         .filter(|name| !active.contains(name))
         .collect();
-    let summary = super::summary::ensure_skill_recovery(summary, &active, &historical);
 
     if !archive_roots.is_empty() {
         flag_updates.push((
@@ -309,68 +328,137 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
             )?;
         }
     }
-    // 硬记忆在软摘要生成之后读取：摘要请求期间的终态变化必须反映在第二条消息里。
-    // 空快照不追加消息，无任务/无 goal 的会话保持既有 compact 输出。
-    //
-    // 采样事实随消息的投影 JSON 一起提交：首个 Reason 的工具目录可能在本轮准备阶段
-    // 变化（手动 `/compact` 采样时甚至没有目录），届时按最终目录重算可执行入口。
-    let hard_memory = hard_memory
-        .map(HardMemorySource::snapshot)
-        .and_then(|snapshot| {
-            snapshot
-                .render()
-                .map(|body| (body, snapshot.to_projection()))
-        });
-    let hard_memory_id = MessageId::new();
-    let mut appended_messages = vec![build_summary_message(&summary, summary_id)];
-    if let Some((body, projection)) = hard_memory {
-        flag_updates.push((
-            hard_memory_id,
-            MessageFlags {
-                projection: Some(MessageProjectionDirective {
-                    policy_version: PROJECTION_POLICY_VERSION,
-                    recovery_memory: Some(Box::new(projection)),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        ));
-        appended_messages.push(build_hard_memory_message(&body, hard_memory_id));
+    Ok(FullPlan {
+        summary_id,
+        has_history,
+        skip,
+        before_visible_len,
+        visible,
+        active,
+        historical,
+        affected_count,
+        flag_updates,
+    })
+}
+
+impl FullPlan {
+    pub(crate) async fn generate(
+        self,
+        llm: &dyn peri_model::Model,
+        config: &CompactConfig,
+    ) -> AgentResult<PreparedFull> {
+        let summary = if self.has_history {
+            let budget = SummaryBudget::resolve(llm, config)?;
+            let mut messages = vec![ModelMessage::system_text(SUMMARY_SYSTEM_PROMPT)];
+            messages.extend(AgentModelBridge::convert_messages(&self.visible)?);
+            let history_tokens = crate::agent::token::estimate_request_tokens(&self.visible, &[]);
+            drop(self.visible);
+            let conversation = RecoveryConversation::default();
+            complete_summary(llm, messages, history_tokens, budget, conversation).await?
+        } else {
+            "No conversation history to compact.".to_owned()
+        };
+        Ok(PreparedFull {
+            summary: super::summary::ensure_skill_recovery(summary, &self.active, &self.historical),
+            summary_id: self.summary_id,
+            before_visible_len: self.before_visible_len,
+            affected_count: self.affected_count,
+            flag_updates: self.flag_updates,
+        })
     }
-    transcript
-        .commit_compaction_lifecycle(CompactionChange {
+}
+
+impl PreparedFull {
+    pub(crate) async fn publish(
+        self,
+        transcript: &mut MessageTranscript,
+        hard_memory: Option<&dyn HardMemorySource>,
+        reserved: bool,
+    ) -> AgentResult<crate::agent::compact_v2::CompactResult> {
+        let Self {
+            summary,
+            summary_id,
+            before_visible_len,
+            affected_count,
+            mut flag_updates,
+        } = self;
+        let before_visible_len = if reserved {
+            validate_provider_replay_boundary(transcript, &flag_updates)?;
+            if !flag_updates.iter().any(|(id, _)| *id == summary_id) {
+                flag_updates.push((summary_id, MessageFlags::default()));
+            }
+            transcript.visible_messages().len()
+        } else {
+            before_visible_len
+        };
+        // 硬记忆在软摘要生成之后读取：摘要请求期间的终态变化必须反映在第二条消息里。
+        // 空快照不追加消息，无任务/无 goal 的会话保持既有 compact 输出。
+        //
+        // 采样事实随消息的投影 JSON 一起提交：首个 Reason 的工具目录可能在本轮准备阶段
+        // 变化（手动 `/compact` 采样时甚至没有目录），届时按最终目录重算可执行入口。
+        let hard_memory = hard_memory
+            .map(HardMemorySource::snapshot)
+            .and_then(|snapshot| {
+                snapshot
+                    .render()
+                    .map(|body| (body, snapshot.to_projection()))
+            });
+        let hard_memory_id = MessageId::new();
+        let message = build_summary_message(&summary, summary_id);
+        let mut appended_messages = Vec::new();
+        if let Some((body, projection)) = hard_memory {
+            flag_updates.push((
+                hard_memory_id,
+                MessageFlags {
+                    projection: Some(MessageProjectionDirective {
+                        policy_version: PROJECTION_POLICY_VERSION,
+                        recovery_memory: Some(Box::new(projection)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ));
+            appended_messages.push(build_hard_memory_message(&body, hard_memory_id));
+        }
+        let mut change = CompactionChange {
             flag_updates,
             appended_messages,
+        };
+        if reserved {
+            transcript.activate_compact_slot(message, change).await?;
+        } else {
+            change.appended_messages.insert(0, message);
+            transcript.commit_compaction_lifecycle(change).await?;
+        }
+        transcript.mark_full_compaction_committed();
+
+        let after_visible = transcript
+            .entries()
+            .iter()
+            .filter(|entry| !transcript.flags(entry.id()).excluded)
+            .count();
+
+        debug!(
+            before_visible_len,
+            after_visible, "Full Compact: excluded 旧消息 + 追加摘要"
+        );
+
+        Ok(crate::agent::compact_v2::CompactResult {
+            strategy: CompactStrategy::Full,
+            affected_count,
+            estimated_tokens_saved: 0,
+            before_visible_len,
+            after_visible_len: after_visible,
+            summary: Some(summary),
+            full_escalation_reason: None,
+            outcome: CompactOutcome::FullApplied,
+            failure: None,
+            changed_messages: 0,
+            changed_fields: 0,
+            no_op_candidates: 0,
+            deferral: None,
         })
-        .await?;
-    transcript.mark_full_compaction_committed();
-
-    let after_visible = transcript
-        .entries()
-        .iter()
-        .filter(|entry| !transcript.flags(entry.id()).excluded)
-        .count();
-
-    debug!(
-        before_visible_len,
-        after_visible, "Full Compact: excluded 旧消息 + 追加摘要"
-    );
-
-    Ok(crate::agent::compact_v2::CompactResult {
-        strategy: CompactStrategy::Full,
-        affected_count,
-        estimated_tokens_saved: 0,
-        before_visible_len,
-        after_visible_len: after_visible,
-        summary: Some(summary),
-        full_escalation_reason: None,
-        outcome: CompactOutcome::FullApplied,
-        failure: None,
-        changed_messages: 0,
-        changed_fields: 0,
-        no_op_candidates: 0,
-        deferral: None,
-    })
+    }
 }
 
 /// Full may replace complete replay units with a new summary, but may not keep
@@ -559,12 +647,11 @@ impl RecoveryConversation {
 pub(super) async fn complete_summary(
     llm: &dyn peri_model::Model,
     prefix: Vec<ModelMessage>,
-    visible: &[BaseMessage],
+    history_tokens: u64,
     budget: SummaryBudget,
     mut conversation: RecoveryConversation,
 ) -> AgentResult<String> {
     // 历史长度沿用 Reason 侧的同一 chars/4 估算；恢复片段与提示逐次计入。
-    let history_tokens = crate::agent::token::estimate_request_tokens(visible, &[]);
     let mut request_index = 0u32;
     let mut empty_regeneration_used = false;
     let mut last_reason: Option<SummaryRecoveryReason> = None;

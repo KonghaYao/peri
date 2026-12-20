@@ -336,7 +336,7 @@ async fn cold_load_derives_builtin_closed_set_from_persisted_frozen() {
 /// 补偿顺序（J2 §5.1）：`abandon` 只在环境排空**确认之后**发生。
 ///
 /// 排空未确认时草稿必须原样保留（否则资源持有的是已删除会话的 lease/handle），
-/// 重试排空成功后才撤销。
+/// 清理失败也不得覆盖原始错误；重试排空成功后才撤销。
 #[tokio::test]
 async fn unpublished_draft_is_abandoned_only_after_confirmed_drain() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -374,12 +374,16 @@ async fn unpublished_draft_is_abandoned_only_after_confirmed_drain() {
     });
     Arc::get_mut(&mut environment).unwrap().cfg.mcp_pool = Some(pool.clone());
 
-    // 排空未确认：不撤销（草稿与执行代际保持原样）。
-    let error =
-        super::super::session_lifecycle::drain_and_abandon(Some(&environment), &initialization)
-            .await
-            .unwrap_err();
-    assert!(error.message.contains("did not confirm shutdown"));
+    // 排空未确认：不撤销（草稿与执行代际保持原样），原始错误不被清理错误覆盖。
+    let original = crate::transport::types::AcpError::new(-32603, "injected: publication failed");
+    let returned = super::super::session_lifecycle::drain_and_abandon(
+        Some(&environment),
+        &initialization,
+        original,
+    )
+    .await;
+    assert_eq!(returned.code, -32603);
+    assert_eq!(returned.message, "injected: publication failed");
     assert!(pool.called.load(Ordering::Acquire), "必须真的尝试过排空");
     let snapshot = cfg
         .session_resources
@@ -392,11 +396,15 @@ async fn unpublished_draft_is_abandoned_only_after_confirmed_drain() {
         "未提交的草稿仍是 frozen 空"
     );
 
-    // 排空确认之后才撤销。
+    // 排空确认之后才撤销，返回的仍是原始错误。
     pool.settled.store(true, Ordering::Release);
-    super::super::session_lifecycle::drain_and_abandon(Some(&environment), &initialization)
-        .await
-        .unwrap();
+    let returned = super::super::session_lifecycle::drain_and_abandon(
+        Some(&environment),
+        &initialization,
+        crate::transport::types::AcpError::new(-32603, "injected: publication failed"),
+    )
+    .await;
+    assert_eq!(returned.message, "injected: publication failed");
     assert!(
         cfg.session_resources
             .load_session_snapshot(&id)
@@ -404,6 +412,79 @@ async fn unpublished_draft_is_abandoned_only_after_confirmed_drain() {
             .is_err(),
         "撤销之后草稿行必须消失"
     );
+}
+
+/// 已提交 frozen 的草稿不可撤销：清理遇到 typed Conflict 不得覆盖原始错误，
+/// 草稿（thread/binding 行与 frozen）保持原样，不做任何删除。
+#[tokio::test]
+async fn committed_frozen_cleanup_conflict_preserves_original_error_and_draft() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let config = crate::host::requests::tests::make_peri_config_with_provider(
+        crate::host::requests::tests::make_provider_config("test", "openai", "key", "model"),
+    );
+    let provider = LlmProvider::from_config(&config).unwrap();
+    let mut cfg = crate::host::requests::tests::make_server_config(config, provider, &tmp).await;
+    let cwd = tmp.path().canonicalize().unwrap();
+    cfg.workspace_assembly = Some(crate::host::assemble::WorkspaceAssembly {
+        startup_cwd: cwd.to_str().unwrap().to_owned(),
+        bare: true,
+        drive_cron_tick: false,
+        mcp_profile: peri_middlewares::mcp::apps::McpCapabilityProfile::disabled(),
+        capabilities: Default::default(),
+    });
+    let workspace = cfg.session_resources.resolve_workspace(&cwd).await.unwrap();
+    let id = crate::host::requests::tests::new_session_id();
+    let draft = bound_draft(&id, &workspace);
+    let initialization = cfg
+        .session_resources
+        .begin_initialization(&draft)
+        .await
+        .unwrap();
+    let frozen = peri_acp_types::session_resources::FrozenSnapshotBytes::new(
+        r#"{"v":1,"id":"committed-cleanup"}"#,
+    );
+    initialization.commit_frozen(&frozen).await.unwrap();
+
+    let returned = super::super::session_lifecycle::drain_and_abandon(
+        None,
+        &initialization,
+        crate::transport::types::AcpError::new(-32603, "injected: publication failed"),
+    )
+    .await;
+    assert_eq!(returned.code, -32603);
+    assert_eq!(returned.message, "injected: publication failed");
+    assert!(!returned.message.contains("committed frozen snapshot"));
+
+    let snapshot = cfg
+        .session_resources
+        .load_session_snapshot(&id)
+        .await
+        .expect("已提交草稿必须保留");
+    assert_eq!(
+        snapshot.frozen,
+        peri_acp_types::session_resources::FrozenState::Present(frozen)
+    );
+    let mut connection = {
+        use sqlx::Connection as _;
+        sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(tmp.path().join("threads.db")),
+        )
+        .await
+        .unwrap()
+    };
+    let threads: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM threads WHERE id = ?1")
+        .bind(&id)
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    let bindings: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM session_bindings WHERE thread_id = ?1")
+            .bind(&id)
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+    assert_eq!(threads.0, 1, "已提交草稿的 thread 行不得删除");
+    assert_eq!(bindings.0, 1, "已提交草稿的 binding 行不得删除");
 }
 
 /// 未发布创建（J2 第一阶段）的输入。

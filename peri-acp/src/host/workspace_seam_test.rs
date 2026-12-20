@@ -424,7 +424,10 @@ async fn board_wiring_uses_board_profile_and_session_broker() {
     let profile = wiring.profile;
     assert_eq!(profile.child.admit, ChildAdmit::Board);
     assert_eq!(profile.output, OutputMode::Raw);
-    assert_eq!(profile.protocol_tools, ProtocolTools::board_submit());
+    assert_eq!(
+        profile.protocol_tools.terminating,
+        TerminatingTools::Named(vec![])
+    );
     assert!(profile.cancel.is_none());
     assert!(!profile.cancel_token().is_cancelled());
 

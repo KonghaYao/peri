@@ -19,14 +19,14 @@ fn make_context() -> StageContext {
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
-fn make_context_with_observe() -> (StageContext, EventHandles) {
+pub(super) fn make_context_with_observe() -> (StageContext, EventHandles) {
     let mut ctx = make_context();
     let (event_bus, handles) = EventBus::new(EventBusConfig::default());
     ctx.runtime.event_bus = Arc::new(event_bus);
     (ctx, handles)
 }
 
-fn append_compactable_history(ctx: &StageContext) {
+pub(super) fn append_compactable_history(ctx: &StageContext) {
     // 8 轮 × 24k 字符 ≈ 48k token 的可回收正文：足以跨过 200k 窗口的 20k 净收益门槛，
     // 同时仍低于 45% 尽力目标，便于观察“确实提交一次 Micro”的路径。
     let long_output = "x".repeat(24_000);
@@ -97,7 +97,7 @@ impl crate::tools::BaseTool for CompactFixtureTool {
     }
 }
 
-async fn confirm_fixture_exposure(
+pub(super) async fn confirm_fixture_exposure(
     ctx: &StageContext,
 ) -> crate::session::test_resources::TestSession {
     use crate::agent::compact_v2::exposure::RequestExposure;

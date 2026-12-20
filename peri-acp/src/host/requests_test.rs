@@ -115,6 +115,59 @@ impl crate::transport::AcpTransport for MockTransport {
     }
 }
 
+/// Real `ServerLoop` plus an in-memory transport; the sessions map is shared so
+/// the test can observe lock scope while requests are in flight.
+async fn start_session_server_loop(
+    cfg: AcpServerConfig,
+    states: HashMap<String, SessionState>,
+) -> (
+    Arc<crate::transport::mpsc::MpscClientTransport>,
+    tokio::task::JoinHandle<()>,
+) {
+    use crate::transport::AcpTransport;
+    let cfg = Arc::new(cfg);
+    let (client, server) = crate::transport::mpsc::mpsc_transport_pair();
+    let client = Arc::new(client);
+    let server: Arc<dyn crate::transport::AcpTransport> = Arc::new(server);
+    let sessions = Arc::new(tokio::sync::Mutex::new(states));
+    let prompt_locks = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let (cont_tx, cont_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cont_tx = Arc::new(cont_tx);
+    let connection = Arc::new(tokio::sync::Mutex::new(
+        crate::host::connection::ConnectionContext::new(false),
+    ));
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let recovery = crate::host::requests::tests::recovery_for(&cfg, &sessions, &cont_tx);
+    let task = tokio::spawn(async move {
+        let _cont_rx = cont_rx;
+        crate::host::server_loop::ServerLoop {
+            transport: &server,
+            cfg: &cfg,
+            sessions: &sessions,
+            prompt_locks: &prompt_locks,
+            cont_tx: &cont_tx,
+            connection: &connection,
+            connection_cancellation: &cancellation,
+            recovery: &recovery,
+        }
+        .run()
+        .await;
+    });
+    let initialized = client
+        .send_request(
+            "initialize",
+            json!({
+                "protocolVersion": 2,
+                "info": {"name": "session-request-tests", "version": "1"},
+                "capabilities": {"_meta": {"peri.extensions": true, "peri.userInputQueue": true}}
+            }),
+        )
+        .await
+        .expect("task control requires a successful ACP v2 handshake");
+    assert_eq!(initialized["protocolVersion"], 2);
+    (client, task)
+}
+
 // ── 辅助函数 ──────────────────────────────────────────────────────────────────
 
 fn make_provider_config(
@@ -686,6 +739,9 @@ mod cron_tests;
 
 #[path = "requests/board_endpoint_test.rs"]
 mod board_endpoint_tests;
+
+#[path = "requests/publication_cleanup_test.rs"]
+mod publication_cleanup_tests;
 
 fn seed_plugin_ecc(home: &Path) {
     let claude_dir = home.join(".claude");

@@ -25,8 +25,9 @@
 | `DISABLE_COMPACT` | **存在即生效**：关闭自动 compact，且把 micro compact 阈值设为 `1.0`；`0` 也会触发。 | `peri-acp-types/src/compact.rs` |
 | `DISABLE_AUTO_COMPACT` | **存在即生效**：关闭自动 compact；`0` 也会触发。 | `peri-acp-types/src/compact.rs` |
 | `COMPACT_THRESHOLD` | 覆盖自动 compact 阈值；只接受 `0.0` 到 `1.0` 的有限可解析数字，非法值保留配置值。 | `peri-acp-types/src/compact.rs` |
+| `PERI_ASYNC_COMPACT` | 实验性异步压缩，跳过 Micro，达到硬阈值时由 Full 兜底。覆盖 `compact.async_compact_enabled`，默认关闭。`1`、`true` 开启，`0`、`false` 关闭，其他值保留配置。仍遵守自动压缩总开关与 shadow 模式。 | `peri-acp-types/src/compact.rs` |
 
-Compact 的三项环境变量在宿主装配时覆盖 `config.compact`；Agent 执行链只消费装配结果。
+Compact 的环境变量在宿主装配时覆盖 `config.compact`；Agent 执行链只消费装配结果。
 
 ## 启动与首次配置
 

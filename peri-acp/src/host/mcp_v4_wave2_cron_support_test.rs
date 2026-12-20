@@ -165,7 +165,6 @@ impl AssembledHostFixture {
         peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES
             .iter()
             .map(|instance| instance.name)
-            .filter(|name| *name != "board")
     }
 
     pub(super) async fn start(dirs: FixtureDirs, drive_cron_tick: bool) -> Self {

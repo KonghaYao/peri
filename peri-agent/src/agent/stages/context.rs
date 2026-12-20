@@ -74,6 +74,7 @@ pub struct CompactContext {
     /// Compact 连续失败计数（run_compact 内部递增/重置，仅用于 Compact 降级跳过决策）
     pub compact_consecutive_failures: Arc<AtomicU32>,
     pub(crate) model_operations: Arc<AtomicU32>,
+    pub(crate) pending_compact: Arc<super::compact::pending::PendingCompact>,
     pub(crate) exposure:
         Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
     pub(crate) budget_recovery: Arc<parking_lot::Mutex<compact_progress::CompactBudgetRecovery>>,
@@ -194,6 +195,7 @@ impl StageContext {
                 consecutive_failures: tool_fail,
                 compact_consecutive_failures: compact_fail,
                 model_operations: Arc::new(AtomicU32::new(0)),
+                pending_compact: Arc::default(),
                 exposure: Arc::default(),
                 budget_recovery: Arc::new(parking_lot::Mutex::new(Default::default())),
             },
@@ -259,6 +261,7 @@ impl StageContext {
                 consecutive_failures: Arc::new(AtomicU32::new(0)),
                 compact_consecutive_failures: Arc::new(AtomicU32::new(0)),
                 model_operations: Arc::new(AtomicU32::new(0)),
+                pending_compact: Arc::default(),
                 exposure: Arc::default(),
                 budget_recovery: Arc::new(parking_lot::Mutex::new(Default::default())),
             },

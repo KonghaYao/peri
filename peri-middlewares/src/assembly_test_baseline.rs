@@ -67,7 +67,7 @@ fn blueprint_sequence_is_canonical() {
             "ToolSearch",
             // 第七组：Goal（Goal 在链最后）
             "Goal",
-            // 第八组：Coordinator（必须在链末过滤工具视图；Board 由 builtin 能力）
+            // 第八组：Coordinator（必须在链末过滤工具视图；Board 由外部 MCP 提供）
             "Coordinator",
         ]
     );
@@ -148,7 +148,7 @@ fn board_flag_enabled_keeps_coordinator_at_chain_end() {
 
     let tools = super::assemble_tool_names(&ctx);
     assert!(
-        !tools.iter().any(|name| name == "mcp__peri__BoardPlan"),
+        !tools.iter().any(|name| name == "mcp__board__task_create"),
         "Board 只能经 MCP bridge 提供: {tools:?}"
     );
     assert!(

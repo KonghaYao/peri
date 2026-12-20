@@ -202,7 +202,7 @@ impl McpResourceTool {
 
 /// RFC 3986 scheme 规范化：拒绝空白/控制字符与畸形 scheme，返回 ASCII 小写值。
 ///
-/// 资源能力门按 scheme 判定；`BOARD://`、`board:changes` 与 `board://`
+/// 资源能力门按 scheme 判定；`CRON://`、`cron:jobs` 与 `cron://`
 /// 都归一到同一 scheme。百分号编码、无 `:`、非 alpha 开头等畸形值显式拒绝，
 /// 不落入放行分支。
 fn canonical_uri_scheme(uri: &str) -> Result<String, ()> {

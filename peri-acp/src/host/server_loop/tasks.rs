@@ -59,6 +59,13 @@ impl ServerLoop<'_> {
             task_scope::HostTaskKind::SessionRequest,
             async move {
                 let request = async {
+                    if requests::board::handles(&method) {
+                        let prepared = {
+                            let sessions = sessions.lock().await;
+                            requests::board::prepare(&params, &sessions)?
+                        };
+                        return requests::board::execute(&method, &params, prepared).await;
+                    }
                     let prepared = {
                         let sessions = sessions.lock().await;
                         requests::session_io::prepare(&method, &params, &cfg, &sessions)?
