@@ -95,9 +95,10 @@ impl Wave3Fixture {
                     tick_enabled: spec.tick_enabled,
                 })
                 .with_workflow(WorkflowInstanceInput::slot())
-                .with_board(peri_mcp_board::BoardInstanceInput::new(
+                .with_board(peri_mcp_board::BoardInstanceInput::with_storage(
                     project.clone(),
                     "root".to_string(),
+                    Some(home.join(".peri")),
                 ))
                 .with_closed(
                     spec.closed_instances

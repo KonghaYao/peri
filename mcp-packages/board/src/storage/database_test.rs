@@ -501,6 +501,42 @@ fn backup_failure_leaves_v1_database_byte_for_byte_untouched() {
 }
 
 #[test]
+fn private_file_rejects_directories_and_links_before_creation() {
+    let dir = tempdir().unwrap();
+    let occupied = dir.path().join("occupied.sqlite");
+    fs::create_dir(&occupied).unwrap();
+    let error = open_error(&occupied, "project");
+    assert!(error.to_string().contains("regular file"), "{error}");
+    assert!(occupied.is_dir());
+
+    let storage = dir.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let path = storage.join("board.sqlite");
+    fs::create_dir(&path).unwrap();
+    let error = private_file(&path).unwrap_err();
+    assert!(error.to_string().contains("regular file"), "{error}");
+    assert!(path.is_dir());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target = dir.path().join("target.sqlite");
+        fs::write(&target, b"unrelated").unwrap();
+        let link = dir.path().join("link.sqlite");
+        symlink(&target, &link).unwrap();
+        let error = private_file(&link).unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+
+        let dangling = dir.path().join("dangling.sqlite");
+        symlink(dir.path().join("missing.sqlite"), &dangling).unwrap();
+        let error = private_file(&dangling).unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error}");
+        assert!(!dir.path().join("missing.sqlite").exists());
+    }
+}
+
+#[test]
 fn rejects_shape_or_format_mismatches_without_migration_writes() {
     let dir = tempdir().unwrap();
 

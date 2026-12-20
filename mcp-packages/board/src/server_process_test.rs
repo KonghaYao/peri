@@ -23,6 +23,10 @@ fn workspace_dir() -> PathBuf {
     base_dir().join("workspace")
 }
 
+fn storage_dir(base: &Path) -> PathBuf {
+    base.join("home").join(".peri")
+}
+
 fn write_state(name: &str, value: &Value) {
     fs::write(
         state_dir().join(name),
@@ -40,7 +44,11 @@ fn read_state(name: &str) -> Value {
 }
 
 fn view(session: &str) -> BoardMcpServer {
-    BoardMcpServer::new(BoardInstanceInput::new(workspace_dir(), session.to_owned()))
+    BoardMcpServer::new(BoardInstanceInput::with_storage(
+        workspace_dir(),
+        session.to_owned(),
+        Some(storage_dir(&base_dir())),
+    ))
 }
 
 fn caller(name: &str) -> Caller {
@@ -406,8 +414,6 @@ fn spawn_child(
     command.args(["--exact", test, "--nocapture"]);
     command.env(ROOT_ENV, base);
     command.env(PHASE_ENV, phase);
-    command.env("HOME", base.join("home"));
-    command.env_remove("PERI_HOME");
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -450,13 +456,14 @@ fn wait_for_files(paths: &[PathBuf]) {
 }
 
 fn assert_v2_database(base: &Path) -> Connection {
-    let path = base.join("home/.peri/board.sqlite");
+    let storage = storage_dir(base);
+    let path = storage.join("board.sqlite");
     assert!(
         path.is_file(),
         "missing shared board database {}",
         path.display()
     );
-    assert!(!base.join("home/.peri/board.sqlite.v1.bak").exists());
+    assert!(!storage.join("board.sqlite.v1.bak").exists());
     let db = Connection::open(&path).expect("open board database");
     let application: i32 = db
         .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -648,7 +655,7 @@ async fn multi_process_lease_expiry_requires_reconciliation() {
 
     let output = run_child_output(&test, &base, "expire-claim");
     assert_phase(&output, "expire-claim");
-    let db_path = base.join("home/.peri/board.sqlite");
+    let db_path = storage_dir(&base).join("board.sqlite");
     let (board_id, actor, proof): (String, String, Vec<u8>) = {
         let db = Connection::open(&db_path).unwrap();
         let board_id = db

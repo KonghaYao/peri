@@ -275,22 +275,7 @@ fn foreign_key_check(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn private_file(path: &Path) -> Result<()> {
-    // Create with private permissions from the first byte, including on hosts
-    // with permissive umasks. Never follow links or chmod an unrelated file.
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    let metadata = fs::symlink_metadata(path)?;
+fn verify_private_file(metadata: &fs::Metadata) -> Result<()> {
     if !metadata.is_file() {
         return Err(invalid("Board database must be a regular file, not a link"));
     }
@@ -304,6 +289,40 @@ fn private_file(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn private_file(path: &Path) -> Result<()> {
+    // Inspect existing paths before create_new. Windows reports an existing
+    // directory as PermissionDenied instead of AlreadyExists, which would hide
+    // the non-regular-file diagnosis and skip the symlink check.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => return verify_private_file(&metadata),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Create with private permissions from the first byte, including on hosts
+    // with permissive umasks. Never follow links or chmod an unrelated file.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            // A directory placed at the path between the metadata check and
+            // create_new also surfaces as PermissionDenied on Windows.
+            if let Ok(metadata) = fs::symlink_metadata(path) {
+                return verify_private_file(&metadata);
+            }
+            return Err(e.into());
+        }
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    verify_private_file(&metadata)
 }
 
 fn backup_path(path: &Path) -> PathBuf {

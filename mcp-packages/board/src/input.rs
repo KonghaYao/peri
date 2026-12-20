@@ -114,7 +114,13 @@ impl BoardInstanceInput {
         Self::with_storage(root, session_id, dirs::home_dir().map(|p| p.join(".peri")))
     }
 
-    pub(crate) fn with_storage(root: PathBuf, session: String, storage: Option<PathBuf>) -> Self {
+    /// Bind a view to an explicit private storage directory.
+    ///
+    /// Hosts normally share [`Self::new`]'s `~/.peri` database; tests and
+    /// embedders use this to keep storage in a temporary directory on every
+    /// platform.
+    #[must_use]
+    pub fn with_storage(root: PathBuf, session: String, storage: Option<PathBuf>) -> Self {
         Self(Arc::new(Binding {
             root,
             storage,
