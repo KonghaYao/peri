@@ -43,6 +43,43 @@ pub fn is_keepgoing(content: &peri_acp_types::messages::MessageContent) -> bool 
     content.is_empty()
 }
 
+/// 把命令注入文本合并进原用户消息：只替换文本块，非文本块保持原位置与顺序。
+///
+/// 无任何非文本块时保持既有 `MessageContent::Text` 形态；有非文本块时，在
+/// 原第一个文本块位置写入注入文本（空注入文本不产出空 text 块），其余文本
+/// 块丢弃；若原消息没有文本块且注入文本非空，则把注入文本放在最前。
+pub(super) fn injected_message_content(
+    original: &MessageContent,
+    injected_text: String,
+) -> MessageContent {
+    let blocks = original.content_blocks();
+    let has_non_text = blocks
+        .iter()
+        .any(|block| !matches!(block, ContentBlock::Text { .. }));
+    if !has_non_text {
+        return MessageContent::text(injected_text);
+    }
+
+    let mut first_text_replaced = false;
+    let mut merged = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if matches!(block, ContentBlock::Text { .. }) {
+            if !first_text_replaced {
+                first_text_replaced = true;
+                if !injected_text.is_empty() {
+                    merged.push(ContentBlock::text(injected_text.clone()));
+                }
+            }
+        } else {
+            merged.push(block);
+        }
+    }
+    if !first_text_replaced && !injected_text.is_empty() {
+        merged.insert(0, ContentBlock::text(injected_text));
+    }
+    MessageContent::blocks(merged)
+}
+
 /// 把本轮 `bg_results` 注入 MQ；任一失败都必须回到调用方（一次性投递）。
 pub(super) async fn inject_bg_results(
     router: &AsyncRouter,
@@ -318,7 +355,10 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
     .await
     {
         InterceptOutcome::Handled(result) => return *result,
-        InterceptOutcome::Inject(payload) => (MessageContent::text(payload.text), payload.plugin),
+        InterceptOutcome::Inject(payload) => (
+            injected_message_content(&content, payload.text),
+            payload.plugin,
+        ),
         InterceptOutcome::PassThrough => (content, None),
     };
 

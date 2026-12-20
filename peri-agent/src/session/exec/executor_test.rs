@@ -793,9 +793,15 @@ async fn test_run_session_loop_intercept_inject_enters_agent_pipeline() {
     let mock_sink = Arc::new(MockEventSink::new());
     let mut ctx = make_session_context("test-session");
     ctx.command_lookup = lookup;
+    let first_image = ContentBlock::image_base64("image/png", "iVBORw0KGgo=");
+    let second_image = ContentBlock::image_base64("image/png", "AAAA");
     let mut turn = make_turn_input(
         Arc::clone(&mock_sink) as Arc<dyn EventSink>,
-        MessageContent::text("/inject"),
+        MessageContent::blocks(vec![
+            ContentBlock::text("/inject"),
+            first_image.clone(),
+            second_image.clone(),
+        ]),
         false,
         vec![BaseMessage::human("hello")],
     );
@@ -826,6 +832,21 @@ async fn test_run_session_loop_intercept_inject_enters_agent_pipeline() {
         matches!(injected, Some(q) if q.source == V2MessageSource::UserInput),
         "注入消息来源应为 UserInput"
     );
+    assert!(
+        matches!(
+            injected,
+            Some(q)
+                if q.message()
+                    .expect("the fixture entry must contain a message payload")
+                    .content_blocks()
+                    == vec![
+                        ContentBlock::text("/skill tdd"),
+                        first_image.clone(),
+                        second_image.clone(),
+                    ]
+        ),
+        "Inject 只替换文本：注入文本后的消息仍须携带原消息的非文本块（保持原顺序）"
+    );
     // 管线以 Interrupted(Cancelled) 收尾（哨兵 turn 已取消）；pump 正常收尾
     // 恰好一次 push_done（agent pump 负责，拦截层不 push）。
     assert!(!result.ok, "Interrupted 应 ok=false");
@@ -834,6 +855,46 @@ async fn test_run_session_loop_intercept_inject_enters_agent_pipeline() {
         mock_sink.push_done_count(),
         1,
         "Inject 分发不 push_done 于拦截层，pump 收尾恰好一次（TRAP 守护）"
+    );
+}
+
+#[test]
+fn test_injected_message_content_preserves_non_text_blocks() {
+    let first_image = ContentBlock::image_base64("image/png", "AAAA");
+    let second_image = ContentBlock::image_base64("image/png", "BBBB");
+    let original = MessageContent::blocks(vec![
+        first_image.clone(),
+        ContentBlock::text("/fix-bug 看下这张图"),
+        second_image.clone(),
+    ]);
+    assert_eq!(
+        super::session_executor::injected_message_content(
+            &original,
+            "<goal-message>Loop: 看下这张图</goal-message>".to_string()
+        ),
+        MessageContent::blocks(vec![
+            first_image.clone(),
+            ContentBlock::text("<goal-message>Loop: 看下这张图</goal-message>"),
+            second_image.clone(),
+        ])
+    );
+    assert_eq!(
+        super::session_executor::injected_message_content(
+            &MessageContent::text("/fix-bug"),
+            "/skill tdd".to_string()
+        ),
+        MessageContent::text("/skill tdd")
+    );
+    assert_eq!(
+        super::session_executor::injected_message_content(
+            &MessageContent::blocks(vec![
+                first_image.clone(),
+                ContentBlock::text("/fix-bug"),
+                second_image.clone(),
+            ]),
+            String::new()
+        ),
+        MessageContent::blocks(vec![first_image.clone(), second_image.clone()])
     );
 }
 
