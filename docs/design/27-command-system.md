@@ -19,7 +19,7 @@
 
 - 会话把可用条目投影为 `available_commands_update`，保留 kind、等级和可选参数信息；客户端按投影渲染。发现技能和禁用技能都会影响命令可见面。系统技能关闭时也须关闭相应 slash token 自动预载。
 - 正常 prompt 提交遇到已注册的即时命令，由执行器拦截。未解析的 slash 文本继续送入 Agent，因此绝对路径也能作为消息开头。当前 Host 没有注册独立的 `session/execute-command` 方法。外部客户端通过 `session/prompt` 提交 slash 文本；仓库中的同名 dispatch helper 不构成可调用的 wire 方法。[Host 路由](../../peri-acp/src/host/requests/request_dispatch.rs)
-- `CommandHandler` 用 `Done` 返回结果、`Inject` 把文本交回 Agent 管线、`Delegate` 交给相应执行者。例如 `/loop <prompt>` 注入目标；清理、压缩、回退走各自的执行体。默认反馈通道为 `UiOnly`，只有显式选择 `Session` 才写入会话反馈。
+- `CommandHandler` 用 `Done` 返回结果、`Inject` 把文本交回 Agent 管线、`Delegate` 交给相应执行者；`Inject` 只替换用户消息的文本块，原消息中的非文本块（如附件图片）保持原位置与顺序。例如 `/loop <prompt>` 注入目标；清理、压缩、回退走各自的执行体。默认反馈通道为 `UiOnly`，只有显式选择 `Session` 才写入会话反馈。
 
 Coordinator 模式不提供 slash 命令：`coordinator-v1` 开启的会话在发布时默认激活，关闭时不激活。模式与工具收缩见 [35](35-coordinator-board.md)。
 
