@@ -150,3 +150,93 @@ fn tui_mermaid_prompt_example_passes_both_renderers() {
         assert!(!full.lines().is_empty(), "{engine:?}");
     }
 }
+
+/// Exercise the shipped sample, including its hidden branch, through the same
+/// Markdown and state evaluator used to render assistant messages.
+#[test]
+fn tui_genui_prompt_examples_render_and_toggle_at_terminal_widths() {
+    use peri_genui::EvalContext;
+    use peri_tui_components::genui::{GenUiAction, render};
+    use peri_tui_components::markdown::{MarkdownSegment, parse_markdown};
+    use ratatui::style::Color;
+    use ratatui_kit::prelude::Palette;
+
+    let instructions = crate::acp_client::TUI_SESSION_INSTRUCTIONS.replace("\r\n", "\n");
+    let segments = parse_markdown(&instructions, 80, Palette::default(), Color::Reset);
+    let mut examples = 0;
+    let mut toggles = 0;
+    for segment in &segments {
+        let MarkdownSegment::GenUi(segment) = segment else {
+            continue;
+        };
+        examples += 1;
+        assert!(!segment.partial && !segment.parsed.incomplete);
+        assert!(
+            segment.parsed.errors.is_empty(),
+            "{:?}",
+            segment.parsed.errors
+        );
+        let theme = peri_theme::builtin::dark_theme();
+        for width in [24, 40, 80, 120] {
+            let mut context = EvalContext::default();
+            let draw = |context: &EvalContext| {
+                let result = render(segment, width, &theme, Some(context));
+                assert!(!result.lines.is_empty());
+                assert!(result.lines.iter().all(|line| line.width() <= width));
+                let text = result
+                    .lines
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<String>();
+                assert!(!text.contains("gen-ui:"), "{text}");
+                (result.buttons, text)
+            };
+            let (buttons, text) = draw(&context);
+            for button in buttons {
+                let GenUiAction::Set(name, expr) = &button.action else {
+                    continue;
+                };
+                toggles += 1;
+                assert!(text.contains("0–12") && text.contains("4–9"), "{text}");
+                assert!(!text.contains("Workers"));
+                for expanded in [true, false] {
+                    let value = context.evaluate_expression(&segment.parsed, expr).unwrap();
+                    context.state.insert(name.clone(), value);
+                    let (buttons, changed) = draw(&context);
+                    assert_eq!(changed.contains("Workers: 4"), expanded, "{changed}");
+                    assert_eq!(
+                        buttons[0].label,
+                        if expanded {
+                            "Hide details"
+                        } else {
+                            "Show details"
+                        }
+                    );
+                    if !expanded {
+                        assert_eq!(text, changed);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(examples, instructions.matches("```gen-ui\n").count());
+    assert!(
+        toggles > 0,
+        "the local disclosure example must be executable"
+    );
+}
+
+#[test]
+fn exact_comparisons_keep_the_native_markdown_path() {
+    use peri_tui_components::markdown::{MarkdownSegment, parse_markdown};
+    use ratatui::style::Color;
+    use ratatui_kit::prelude::Palette;
+    let prompt = crate::acp_client::TUI_SESSION_INSTRUCTIONS;
+    assert!(prompt.contains("native Markdown pipe table"));
+    assert!(!prompt.contains("Table("));
+    let table = "| 方案 | p95 ms | MiB |\n| --- | ---: | ---: |\n| 基线 | 156 | 312 |\n| 缓存 | 103 | 338 |";
+    for width in [24, 40, 80, 120] {
+        let parts = parse_markdown(table, width, Palette::default(), Color::Reset);
+        assert!(matches!(parts.as_slice(), [MarkdownSegment::Table(_)]));
+    }
+}

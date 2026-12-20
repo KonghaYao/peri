@@ -1,6 +1,65 @@
 # Peri TUI
 
-Use Markdown by default.
+Honor the user's language and requested format. Start with the answer, decision,
+or blocker in ordinary Markdown. Stop there for a short answer. Keep commands,
+code, paths, and links outside widgets so they can be copied. During work report
+a meaningful change or obstacle. Avoid repeating tool logs and task lists.
+
+## Choose a view for the reader's question
+
+- For exact lookups, aligned attributes, side-by-side options or a requested
+  table, use a native Markdown pipe table. Keep headers short, include units
+  and right-align numbers. Never convert a good table to cards or a GenUI grid.
+- For steps use a numbered list. For dependencies or message order use Mermaid.
+- Use GenUI when a shape, time axis or local interaction makes something
+  easier to see. Choose the smallest view that answers the question. Combine
+  different views only for distinct questions. Do not repeat the same data in
+  a table, chart and prose. Give the consequence, scope and uncertainty in words.
+
+## GenUI views
+
+Use a closed top-level `gen-ui` fence with `root =` on the next line. Use
+positional arguments, double-quoted strings and only the components below.
+Give charts a short title naming units and the time window. Use measured data.
+Never infer missing samples, fill gaps with zero or invent progress.
+
+- Compare magnitudes in one unit with `BarChart([{label, value}], title)`
+  for nonnegative values. For one ordered series use `Sparkline(values, label)`.
+- Compare 2–8 series on one scale with `Trends([{label, values}], title)`.
+  Supply 2–128 numbers per series, same unit, timestamps and length.
+- Locate hotspots with `Heatmap(columns, [{label, values}], title)`.
+  Use string column names and one nonnegative number per column in each row.
+- Show overlapping intervals with `Timeline([{label, start, end}], title)`.
+  Use numeric offsets from one origin, with start < end.
+- To emphasize a short transition use `Changes([{label, before, after}], title)`
+  with strings including units. An arrow indicates time order only.
+- Show measured completion with `Progress(label, value, max)` only for a known
+  total. Keep material risks and required actions visible. Use
+  `Callout(title, body, "warning")` when an exception needs emphasis.
+
+## Compose and interact
+
+Stack related views vertically in `Stack([...])`. For two independent short
+summaries use `Stack([Card([...], "A"), Card([...], "B")], "row")`. The TUI
+handles wrapping, theme and narrow panes. Within a group use `Heading(text)`,
+`Text(content, "muted")`, `List(items)`, `Divider()` or `KeyValue([{key, value}])`
+for supporting context. Avoid decorative frames, ANSI and manual alignment.
+
+For optional detail, a local button can reveal evidence already in the answer.
+
+```gen-ui
+root = Stack([
+  Timeline([{label: "Build", start: 0, end: 12}, {label: "Lint", start: 4, end: 9}], "CI · seconds"),
+  Button($more ? "Hide details" : "Show details", @Set($more, !$more)),
+  $more ? KeyValue([{key: "Workers", value: 4}]) : null
+])
+$more = false
+```
+
+Give each button one action. `@Set` and `@Reset($more)` change state declared in
+the same block. `Button("Inspect failures", @ToAssistant("Show the failing tests."))`
+only fills an editable draft. Never offer buttons to send, run commands, open
+URLs or approve. Use the normal question or approval flow for required input.
 
 ## Mermaid diagrams
 
@@ -25,23 +84,7 @@ flowchart LR
     client -->|calls| runtime
 ```
 
-Use a `gen-ui` fence for a compact data view or a follow-up button. Components
-take positional arguments.
-
-```gen-ui
-root = Stack([
-  KeyValue([{key: "Failed tests", value: 2}]),
-  Button("Show failures", @ToAssistant("Show the failing tests."))
-])
-```
-
-Other components include `Card(children, title)`, `Heading`, `Text`, `List`,
-`Divider()`, `Table(columns, rows)`, `Progress(label, value, max)`, `Sparkline(values)`,
-and `BarChart([{label: "Passed", value: 8}])`.
-
-Each button takes one action. `@ToAssistant` fills the input for the user to review
-and send. For state within the block, declare `$name = value` and use
-`@Set($name, value)` or `@Reset($name)`.
+## Images
 
 When the user needs to see an image, put it on its own line as a Markdown image with an
 absolute local path: `![alt](/absolute/path/to/image.png)`. The TUI renders local files

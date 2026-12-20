@@ -34,7 +34,7 @@ mod simple;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::widgets::Block;
+use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 
 /// Smallest rectangle a demo attempts to draw into.
 const MIN_WIDTH: u16 = 12;
@@ -107,7 +107,7 @@ pub(crate) const DEMOS: &[Demo] = &[
     },
     Demo {
         key: "heatmap",
-        note: "Seven days by 24 hours on the Viridis ramp.",
+        note: "7 × 24h · ░ low → █ high",
         draw: simple::heatmap,
     },
     Demo {
@@ -237,6 +237,40 @@ pub(crate) fn render_demo(demo: usize, area: Rect, buf: &mut Buffer) {
         return;
     }
     (demo.draw)(area, buf);
+    if !has_plot_content(area, buf) {
+        Clear.render(area, buf);
+        let style =
+            crate::stories::normal_style().bg(crate::stories::theme().semantic.surface.default);
+        buf.set_style(area, style);
+        let message = if area.width >= 15 {
+            "Resize terminal"
+        } else {
+            "Resize"
+        };
+        Paragraph::new(message).centered().render(
+            Rect::new(area.x, area.y + area.height / 2, area.width, 1),
+            buf,
+        );
+    }
+}
+
+// A widget may draw its titled frame before discovering the plot won't fit.
+// Count text (e.g. funnel values) as well as marks, but ignore every panel's title.
+fn has_plot_content(area: Rect, buf: &Buffer) -> bool {
+    for y in area.y..area.bottom() {
+        let mut title = false;
+        for x in area.x..area.right() {
+            match buf[(x, y)].symbol() {
+                "┌" | "╭" | "┏" => title = true,
+                "┐" | "╮" | "┓" => title = false,
+                s if !title && s.chars().any(|c| !matches!(c, ' ' | '⠀' | '─'..='╿')) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn block(title: &'static str) -> Block<'static> {
@@ -298,6 +332,91 @@ mod tests {
     #[test]
     fn every_demo_renders_in_a_small_buffer() {
         assert_all_render(40, 10);
+    }
+
+    #[test]
+    fn compact_gallery_replaces_empty_panels_but_keeps_data() {
+        // The 40 × 10 storybook viewport leaves an 18 × 5 chart area.
+        for (key, expected) in [
+            ("bars", "Resize terminal"),
+            ("chartstack", "Resize terminal"),
+            ("showcase", "Resize terminal"),
+            ("bench", "Resize terminal"),
+            ("heatmap", "Resize terminal"),
+            ("gauge", "55%"),
+            ("funnel", "Visitors 12k"),
+        ] {
+            let index = DEMOS
+                .iter()
+                .position(|demo| demo.key == key)
+                .expect("registered gallery demo");
+            let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
+            render_demo(index, Rect::new(21, 3, 18, 5), &mut buf);
+            let output: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(output.contains(expected), "{key}: {output}");
+        }
+    }
+
+    #[test]
+    fn compact_heatmap_keeps_every_hour_and_both_axis_endpoints() {
+        // A framed 30 × 12 heatmap has one screen cell per sample.
+        let mut reference = Buffer::empty(Rect::new(0, 0, 30, 12));
+        simple::heatmap(reference.area, &mut reference);
+        for (width, height, plot_height) in [(26, 10, 7), (27, 13, 8), (28, 15, 10)] {
+            // 28 × 15 is the chart pane in a 60 × 20 storybook.
+            let area = Rect::new(31, 3, width, height);
+            let mut buf = Buffer::empty(area);
+            simple::heatmap(area, &mut buf);
+            for day in 0..7 {
+                let y = area.y + 1 + day * plot_height / 7;
+                for hour in 0..24 {
+                    let actual = &buf[(area.right() - 24 + hour, y)];
+                    let expected = &reference[(5 + hour, 1 + day)];
+                    assert_eq!(actual.bg, expected.bg, "{width}x{height} day {day} h{hour}");
+                    assert_eq!(actual.symbol(), expected.symbol());
+                }
+            }
+            let labels: String = (area.x..area.right())
+                .map(|x| buf[(x, area.y + 2 + plot_height)].symbol())
+                .collect();
+            assert_eq!(
+                labels.split_whitespace().collect::<Vec<_>>(),
+                ["00", "04", "08", "12", "16", "20", "23"]
+            );
+        }
+    }
+
+    #[test]
+    fn heatmap_labels_the_last_hour_at_intermediate_widths() {
+        for width in 26..=140 {
+            let area = Rect::new(0, 0, width, 15);
+            let mut buf = Buffer::empty(area);
+            simple::heatmap(area, &mut buf);
+            let labels: String = (0..width).map(|x| buf[(x, 12)].symbol()).collect();
+            assert!(
+                labels.contains("00") && labels.trim_end_matches([' ', '│']).ends_with("23"),
+                "{width}: {labels}"
+            );
+        }
+    }
+
+    #[test]
+    fn heatmap_keeps_viridis_fill_and_encodes_values_when_colors_are_stripped() {
+        let area = Rect::new(0, 0, 30, 12);
+        let mut buf = Buffer::empty(area);
+        simple::heatmap(area, &mut buf);
+        // One cell per hour and day at this size. The peak and trough are
+        // Monday at 05:00 and Saturday at 14:00.
+        for point in [(10, 1), (19, 6)] {
+            assert_eq!(buf[point].fg, buf[point].bg);
+        }
+        assert_ne!(buf[(10, 1)].bg, buf[(19, 6)].bg);
+        peri_tui_components::style::strip_buffer_colors(&mut buf);
+        assert_eq!(buf[(10, 1)].symbol(), "█");
+        assert_eq!(buf[(19, 6)].symbol(), "░");
+        for density in ["░", "▒", "▓", "█"] {
+            assert!(buf.content().iter().any(|cell| cell.symbol() == density));
+        }
     }
 
     #[test]

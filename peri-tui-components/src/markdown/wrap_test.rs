@@ -84,3 +84,35 @@ fn test_wrap_styled_line_single_wide_grapheme() {
     assert_eq!(rows.len(), 1, "超宽 grapheme 独占一行");
     assert_eq!(line_text(&rows[0]), "汉");
 }
+
+#[test]
+fn keep_cjk_stops_and_short_counts_with_their_context() {
+    use ratatui::text::Span;
+    let line = Line::from(vec![
+        Span::raw("改善是否"),
+        Span::styled("保留", ratatui::style::Style::default().fg(Color::Red)),
+        Span::raw("。"),
+    ]);
+    let rows = super::convert::wrap_styled_line(&line, 12);
+    assert_eq!(
+        rows.iter().map(line_text).collect::<Vec<_>>(),
+        ["改善是否", "保留。"]
+    );
+    assert_eq!(rows[1].spans[0].style.fg, Some(Color::Red));
+    let count = Line::from("还有 12 项。");
+    let rows = super::convert::wrap_styled_line(&count, 6);
+    assert_eq!(line_text(&rows[0]), "还有 ");
+    assert!(line_text(&rows[1]).starts_with("12"));
+    for width in 2..16 {
+        for sample in [
+            "改善是否保留。",
+            "还有 12 项。",
+            "123456789012",
+            "试验，试验！",
+        ] {
+            let rows = super::convert::wrap_styled_line(&Line::from(sample), width);
+            assert!(rows.iter().all(|row| row.width() <= width));
+            assert_eq!(rows.iter().map(line_text).collect::<String>(), sample);
+        }
+    }
+}

@@ -66,7 +66,8 @@ pub(crate) fn compute_table_col_widths(
                 }
                 let text = span_plain(cell);
                 for (s, e) in cell_words(&text) {
-                    min_col_widths[i] = min_col_widths[i].max(text[s..e].width());
+                    // A space before a unit disappears at the line break.
+                    min_col_widths[i] = min_col_widths[i].max(text[s..e].trim_end().width());
                 }
             }
         }
@@ -83,6 +84,19 @@ pub(crate) fn compute_table_col_widths(
                     }
                 }
             }
+        }
+
+        // Give a trailing header unit room as a whole only if every column
+        // can still fit its longest word. Never widen the table for a unit.
+        let mut with_units = min_col_widths.clone();
+        for (cell, min) in headers.iter().zip(&mut with_units) {
+            let text = span_plain(cell);
+            if let Some(start) = unit_start(&text) {
+                *min = (*min).max(text[start..].width());
+            }
+        }
+        if with_units.iter().sum::<usize>() <= content_budget {
+            min_col_widths = with_units;
         }
 
         // 所有列先取最小宽度，再把剩余预算按「想要超出最小值的量」比例分配
@@ -379,10 +393,34 @@ fn slice_spans(spans: &[Span<'static>], start: usize, end: usize) -> Vec<Span<'s
     out
 }
 
+// A short parenthesized unit belongs on one line. Split at its opening
+// bracket only when the header actually wraps and the suffix fits.
+fn unit_start(text: &str) -> Option<usize> {
+    let open = match text.chars().last()? {
+        ')' => '(',
+        '）' => '（',
+        _ => return None,
+    };
+    let start = text.rfind(open)?;
+    (!text[..start].trim().is_empty()).then_some(start)
+}
+
+fn header_ranges(text: &str, width: usize) -> Option<Vec<(usize, usize)>> {
+    let start = unit_start(text)?;
+    let label = text[..start].trim_end();
+    if text[start..].width() > width {
+        return None;
+    }
+    let mut ranges = wrap_text_ranges(label, width);
+    ranges.push((start, text.len()));
+    Some(ranges)
+}
+
 fn wrap_cell_line(
     line: Line<'static>,
     max_width: usize,
     alignment: RAlignment,
+    header: bool,
 ) -> Vec<Line<'static>> {
     if max_width == 0 {
         return vec![Line::default()];
@@ -395,7 +433,12 @@ fn wrap_cell_line(
         return vec![align_line(line, max_width, alignment)];
     }
 
-    let ranges = wrap_text_ranges(&full_text, max_width);
+    let ranges = if header {
+        header_ranges(&full_text, max_width)
+            .unwrap_or_else(|| wrap_text_ranges(&full_text, max_width))
+    } else {
+        wrap_text_ranges(&full_text, max_width)
+    };
     let mut lines = Vec::with_capacity(ranges.len());
     for (s, e) in ranges {
         let mut spans = slice_spans(&line.spans, s, e);
@@ -663,12 +706,12 @@ pub fn table_data_to_lines(
         Some(Alignment::Right) => RAlignment::Right,
         _ => RAlignment::Left,
     };
-    let wrap_row = |cells: &[Vec<Span<'static>>]| -> Vec<RenderedCell> {
+    let wrap_row = |cells: &[Vec<Span<'static>>], header: bool| -> Vec<RenderedCell> {
         (0..n)
             .map(|i| {
                 let spans = cells.get(i).cloned().unwrap_or_default();
                 RenderedCell {
-                    lines: wrap_cell_line(Line::from(spans), wa_usize[i], ha(i)),
+                    lines: wrap_cell_line(Line::from(spans), wa_usize[i], ha(i), header),
                 }
             })
             .collect()
@@ -702,7 +745,7 @@ pub fn table_data_to_lines(
 
     if !data.headers.is_empty() {
         let row = RenderedRow {
-            cells: wrap_row(&data.headers),
+            cells: wrap_row(&data.headers, true),
             style: theme.header_style,
         };
         for li in 0..row.height() {
@@ -725,7 +768,7 @@ pub fn table_data_to_lines(
 
     for (i, source) in data.rows.iter().enumerate() {
         let row = RenderedRow {
-            cells: wrap_row(source),
+            cells: wrap_row(source, false),
             style: theme.row_style,
         };
         for li in 0..row.height() {

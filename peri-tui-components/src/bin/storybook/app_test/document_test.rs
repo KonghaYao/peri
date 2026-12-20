@@ -588,3 +588,37 @@ fn markdown_documents_stay_wrapped_without_a_horizontal_bar() {
     let bottom = row_text(&buf, area, area.bottom() - 1);
     assert!(!bottom.contains('◄'), "Markdown 不应出现横向滚动条");
 }
+
+#[test]
+fn answer_examples_render_their_evidence_in_the_document_pane() {
+    let story = story_index("openui");
+    for (key, tokens) in [
+        ("native-table", ["方案", "156", "338", "┬"]),
+        ("timeline", ["编译", "4–9", "20–27", "━"]),
+        ("heatmap", ["网关", "15:00", "█", "12"]),
+        ("trends", ["旧版", "153", "108", "▁"]),
+        ("environments", ["dev", "prod", "可重置", "必须人工审批"]),
+        ("release", ["峰值内存", "338 MiB", "→", "上线前"]),
+        ("checks", ["36/48", "回归风险", "阅读位置", "展开失败明细"]),
+        (
+            "details",
+            ["发布准备", "只读检查", "查看清单", "起草复查问题"],
+        ),
+    ] {
+        let mut app = App::new(story);
+        app.select_variant(variant_index(story, key));
+        let screen = dump_screen(&mut app, 100, 32);
+        let area = app.metrics.story_area;
+        let body = screen
+            .lines()
+            .skip(usize::from(area.y))
+            .take(usize::from(area.height))
+            .filter_map(|line| line.split_once("││").map(|(_, pane)| pane))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!body.contains("gen-ui:"), "{key}: {body}");
+        for token in tokens {
+            assert!(body.contains(token), "{key}: missing {token} in {body}");
+        }
+    }
+}

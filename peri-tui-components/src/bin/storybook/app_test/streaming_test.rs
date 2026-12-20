@@ -7,10 +7,7 @@ fn streaming_variants_dump_the_same_mid_stream_frame() {
             "markdown",
             "逐块到达的 Markdown 渐进渲染；dump 固定在中段。",
         ),
-        (
-            "openui",
-            "逐字符到达的 GenUI 围栏：闭合前按文本降级，闭合后渲染组件。",
-        ),
+        ("openui", "先画已完成的行，等到进度参数闭合再显示分数。"),
     ] {
         let story = story_index(story_key);
         let variant = variant_index(story, "streaming");
@@ -38,7 +35,10 @@ fn streaming_variants_dump_the_same_mid_stream_frame() {
             assert!(mid.contains("fn s"), "正在增长的代码块应可见");
         } else {
             assert!(mid.contains("流式卡片"), "半截围栏应解析出已到达的组件");
-            assert!(mid.contains("gen-ui:"), "未闭合参数应按文本降级");
+            assert!(
+                !mid.contains("gen-ui:") && mid.contains('…'),
+                "等待参数时不出现临时报错"
+            );
         }
     }
 }
