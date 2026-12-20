@@ -204,7 +204,7 @@
 | F-EXT-013 | L3 | Goal 提醒；目标提示不另建执行控制面 | [契约](../design/08-system-reminder.md) |
 | F-EXT-014 | L3 | Todo 管理；任务清单不成为执行调度器 | [契约](../design/20-tool-system.md) |
 | F-EXT-015 | L3 | 图像输入；媒体转换遵循模型协议边界 | [契约](../design/06-model-adapters.md) |
-| F-EXT-017 | L2 | 内嵌 Board 组织项目成员、任务依赖、消息和租约，TUI 点击标题展开或收起 | [契约](../design/35-coordinator-board.md) |
+| F-EXT-017 | L2 | 内嵌 Board 组织项目成员、任务依赖、消息和任务租约，TUI 点击标题展开或收起 | [契约](../design/35-coordinator-board.md) |
 | F-CLI-001 | L3 | 非交互输出；print 模式复用 Agent 执行链 | [契约](../design/01-architecture.md) |
 | F-CLI-002 | L3 | 身份登录；认证结果供模型连接使用 | [契约](../design/02-configuration-authority.md) |
 | F-CLI-003 | L4 | 版本更新；升级检查与运行会话分离 | [契约](../design/01-architecture.md) |

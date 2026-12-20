@@ -55,20 +55,22 @@
 | [中间件](../../peri-middlewares/src/coordinator/mod.rs) | 在最终工具面、发现索引和调用目标使用同一过滤规则。主 Agent 保留澄清、上下文、技能与工具代理，只能通过本地 Goal 和受信 Board 进行目标管理与派工。禁止直接委派 Agent、Workflow、监控和同名外部 MCP。 |
 | [声明与路由](23-mcp-builtin-routing.md) | builtin `peri` 的 `board` 依赖 `workspace`。Child 和 Workflow 均不继承。服务端核对发起会话，人类请求和消费者各由宿主绑定独立的元数据，工具参数无权选择身份。 |
 | [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行，并用[固定补丁](../../patches/README.md)解除结果、原因与线程回复的长度限制（不改表结构或 wire 格式，任务说明仍限 10k UTF-16 单位、取消原因仍限 1000）。宿主给出已确认的本地根和会话，对人类经 ACP `board/reply` 提交的回复正文不另设长度上限，只校验非空与无 NUL。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。 |
-| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes` 并读取初始快照，先声明就绪（`BoardConsumerReady(true)`），再执行基线复核与认领。通知触发重查，定期复核避免漏事件。断流重连重建基线，未就绪时拒绝新计划与认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
+| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes` 并读取初始快照，直接以基线快照扫描认领；没有本地 readiness、`BoardConsumerReady` 握手或就绪门，已连接视图即可规划与认领（服务端保留会话数据作用域）。`board://changes` 是失效信号（本进程写入与其它进程提交都触发），每次收到即重查 `BoardPoll`；5 秒 RESCAN 兜底漏信号，断流重连重建基线且不重启在飞认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
 | [TUI](../../peri-tui/src/kit/board) | 只消费 ACP 视图和受限操作。数据和密钥留在包与宿主边界内。 |
 
 项目协作能力延续 F-EXT-017，原来的双层卡片文件、快照端点与独立面板退役。已有文件保留在原处，系统不导入、改写或继续调度这些记录。旧协调模式快照缺少匹配的协议绑定，恢复时只查看历史，执行需新建会话。无冻结快照的旧会话按普通会话恢复，不因当前 `coordinator-v1` 开关启用 Coordinator/Board；新会话仍按当前配置。启用新模式前请核实旧任务的实际执行和交付情况。
 
 ## 单机存储与并发
 
-[存储适配器](../../mcp-packages/board/src/storage.rs) 实现 rs-board 的 `Backend` 和 `BoardTx`，将快照、事件、计划、认领凭证、成员、订阅游标、投递回执与长结果保存在一个 SQLite 主文件。运行时 SQLite 会管理 `-wal`、`-shm` 辅助文件。旧的分项目目录不扫描、不导入、不删除。无法识别的新库格式直接报错。
+[存储适配器](../../mcp-packages/board/src/storage.rs) 实现 rs-board 的 `Backend` 和 `BoardTx`，将快照、事件、计划、认领凭证、成员、订阅游标、投递回执与长结果保存在一个 SQLite 主文件。库格式为 v2：`application_id = 0x5045_5242`（`PERB`）、`user_version = 2`，`boards` 精确为 `boards(board_id TEXT PRIMARY KEY) STRICT`，无 owner 列或过渡对象；其余 8 张表与既有索引形状不变（含 `peri_live_attempt` 唯一部分索引）。运行时 SQLite 管理 `-wal`、`-shm` 辅助文件；数据库要求私有常规文件、`synchronous=FULL`、`foreign_keys=ON` 与 WAL。打开 v1 文件时先校验精确旧形状，再用 SQLite Backup API 生成私有可恢复备份 `board.sqlite.v1.bak`（切到 DELETE 日志模式），在单个 IMMEDIATE 写事务中以 `foreign_keys=OFF` 重建 `boards`，校验 v2 形状、9 表行数、事件一致性、外键与 `integrity_check` 后写入 `user_version=2` 提交；失败回滚并保留 v1 与备份（备份失败不写原库），并发打开者只触发一次迁移。旧二进制只识别 `(PERB, 1)`，对 v2 明确报 `unsupported Peri Board database format`。旧的分项目目录不扫描、不导入、不删除；无法识别或形状不完整的库拒绝打开。
 
-工作区根路径规范化后取 SHA-256 作为 `board_id`。该值由宿主确定，所有持久化主键和外键都包含项目范围。进程内同一数据库路径与项目共用一个工作实例。不同项目可以并行执行，SQLite 写事务串行，模型和外部工具在事务外运行。
+工作区根路径规范化后取 SHA-256 作为 `board_id`。该值由宿主确定，所有持久化主键和外键都包含项目范围。同一台机器上的每个 Peri 进程直接共享 `~/.peri/board.sqlite`；进程内同一数据库路径与项目共用一个工作实例，没有项目级 owner 租约、独占调度进程或本地 readiness 门，多个进程和会话可以同时连接同一项目。不同项目可以并行执行，SQLite 写事务串行，模型和外部工具在事务外运行。
 
-同一项目只允许一个调度进程。宿主每 10 秒续约项目租约，租期 45 秒；任务认领租期为 120 秒，宿主按租期的 1/3 续租。续租回复须显式 `active=true` 且 taskId、epoch 与本次认领一致；`active=false`、缺失或类型不符、字段不匹配都按续租未确认停止执行，未结算的尝试回填阻塞。`claim_lost` 或租约从快照消失即围栏本次尝试，不再结算结果。接管过期项目时递增代次，每次写入在获取写锁后及提交前校验持有者、代次和期限。会话执行权与任务的 epoch 分开校验。正常关闭最后一个视图时，等正在执行的操作和后台任务结束后释放租约。异常退出后，新宿主仍须核实已发生的文件修改。
+任务认领租期为 120 秒，宿主按租期的 1/3 续租。每次认领写入 `peri_attempt`，`peri_live_attempt` 唯一部分索引保证同一 `(board_id, task_id)` 至多存在一个未结束尝试；并发竞争只有一个 epoch 获胜，失败方按 `claim_lost` 退出且不产生第二个 live attempt。续租回复须显式 `active=true` 且 taskId、epoch 与本次认领一致；`active=false`、缺失或类型不符、字段不匹配都按续租未确认停止执行，未结算的尝试回填阻塞。`claim_lost` 或租约从快照消失即围栏本次尝试，不再结算结果。过期租约由轮询对账把匹配的未结算尝试记为 `canceled` 并阻塞任务，须核实已发生的副作用并显式解阻后，才能以新 epoch 认领。会话执行权与任务的 epoch 分开校验。进程正常关闭只关闭自身视图，异常退出不留下项目租约；未结算的任务租约仍受续租、快照与 reconcile 约束，新进程可直接规划或认领其它任务，但不能绕过既有尝试的租约或阻塞状态。
 
-命令通过 `EmbeddedBoard::transact` 与项目私表共用事务。认领与凭证一起写入。结算时，完整结果、线程证据、任务状态、获准的后续调研和回执一起提交。提交失败不发布缓存或成功通知。丢失响应时，按原请求与认领标识重试，相同输入返回原回执，冲突输入拒绝。订阅匹配先与游标和待投递引用一起保存，再向 SDK 确认。员工的原生答复与投递确认一起提交。
+命令通过 `EmbeddedBoard::transact` 与项目私表共用事务。写事务只在获取 `BEGIN IMMEDIATE` 阶段对 `SQLITE_BUSY`/`SQLITE_LOCKED` 做有界退避重试（最多 3 次），耗尽返回独立 `board_busy` 错误；回调一旦开始以及提交失败都不盲目重放，调用方须按原请求、认领或投递 ID 重试。认领与凭证一起写入。结算时，完整结果、线程证据、任务状态、获准的后续调研和回执一起提交。提交失败不发布缓存或成功通知。丢失响应时，按原请求与认领标识重试，相同输入返回原回执，冲突输入拒绝。订阅匹配先与游标和待投递引用一起保存，再向 SDK 确认。员工的原生答复与投递确认一起提交。
+
+外部投递是至少一次（at-least-once）：确认丢失会以同一投递 ID 重投，投递表以 `(board_id, session_id, delivery_id)` 去重，员工答复使用固定消息 ID `answer:<delivery_id>`，非所属会话的确认被拒绝，已确认投递不会重放答复。多个进程共享数据库时，同一任务或投递可能被多个进程重复观察与轮询；任务执行唯一性只由任务认领租约、epoch 与 `peri_live_attempt` 裁决，投递答复以持久回执与固定消息 ID 保持幂等。`board://changes` 与进程内 `board_pending`/答复预留、`board/changed` 都是本进程或会话的失效与外层提示，不跨进程共享、不构成排他消费；跨进程提交由各进程自身 `PRAGMA data_version` 短轮询发现并转为本地更新信号，`data_version` 仅作失效信号，不替代 revision/CAS、租约或游标。
 
 ## 主 Agent 的六个工具
 
@@ -99,7 +101,7 @@
 - **执行与权限**。宿主独占认领、续租、释放和结果回填，绑定 taskId、claimId 与 epoch。只读 `kind`（`investigation`、`research`、`review`、`verification`）使用 Read、Glob、Grep，不再作为读者参与并发调度。实现任务（`implementation` 及未识别的 `kind`）继承普通 subagent 的完整工具集（含 Edit、Write 与 Bash），可按会话权限与 MetaHarness 运行测试和提交，不再额外收窄工具白名单。子执行仍不持有 Board 管理工具或二次委派能力；宿主为每次 worker run 注入的 BoardSubmit 是执行协议工具，不属于 Board 管理工具，在只读 `kind` 下同样可用。
 - **结果**。宿主为每个 worker run 注入 BoardSubmit 协议工具。模型调用时只提供 `status`、`result` 与可选 `followUps`，宿主以当前认领回填 taskId、epoch、claimId 与 runId 调用 BoardResult；Board 校验租约、epoch 与幂等后结算并返回确认，确认后宿主结束本次 worker run。状态为 `completed`、`blocked` 或 `failed`。独立验收通过需回报 `PASS ` 加具体证据。不再仅因最终输出缺少结构化结果判阻塞：宿主兼容 JSON 最终消息，否则把最终文本作为 `completed` 证据（空文本按 `failed` 处理）。结果按自由长度保存，不截断，也不生成摘要标记。任务结果和线程证据记录去除首尾空白（`trim`）后的完整文本；原文超过 1000 个 UTF-16 单位时，另将未裁剪的原始 UTF-8 字节写入 `peri_result`，供长结果分页读取。若写入失败，本次结算整体回滚。所属 Coordinator 使用 `BoardStatus(view="result", taskId, epoch)` 读取首段，后续沿用相同参数并传回 `cursor`。每页重新验证会话与结算状态，按 UTF-8 字符边界返回最多 8192 字节的 `result`，空游标表示结束；分页只用于传输与读取，任务结果与线程证据始终保存完整文本。BoardSubmit 提交与最终文本回退都经 BoardResult 走同一规则。宿主投递提醒受 SystemReminder 消息体上限约束：结果或原因无法完整嵌入提醒时，提醒正文改用完整文本指针（失败为 `BoardStatus view=result taskId=... epoch=...`，其他状态为 `BoardStatus view=thread taskId=...`），不嵌入截断后的结果正文；短结果保持原提醒格式。负责实施的员工不能直接验收同一前置任务。
 - **不确定状态**。丢失租约的旧执行无权结算。认领过期、执行中断或写入结果未知时先核查已有副作用，必要时阻塞工作，再显式解阻。仅失败任务可重开。保留原始失败、修复任务与复验记录，避免直接重做有副作用的工作。
-- **投递**。宿主按投递 ID 确认，断流时依靠持久游标和回执对账。投递正文超过提醒消息体上限时，Board 与宿主只发送完整文本指针并在投递提醒中保持校验通过，不因超长正文反复重试；投递 ID 仍按完整内容计算。浏览收件箱不替员工读信。停止消费者时取消子执行并关闭该会话的绑定。事件重放和程序崩溃需分别验证。
+- **投递**。外部投递为至少一次（at-least-once），宿主按投递 ID 确认并按 ID 去重，断流时依靠持久游标和回执对账；跨进程重复轮询或丢失确认不会重复派工，已确认投递不会重放答复。投递正文超过提醒消息体上限时，Board 与宿主只发送完整文本指针并在投递提醒中保持校验通过，不因超长正文反复重试；投递 ID 仍按完整内容计算。浏览收件箱不替员工读信。停止消费者时取消子执行并关闭该会话的绑定。事件重放和程序崩溃需分别验证。
 
 ## 界面
 
