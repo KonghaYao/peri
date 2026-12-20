@@ -10,6 +10,8 @@ use rmcp::model::ProtocolVersion;
 use rmcp::model::ServerNotification;
 use rmcp::model::SubscriptionFilter;
 use rmcp::model::TaskStatus;
+use rmcp::model::{ClientRequest, SubscriptionsListenRequest, SubscriptionsListenRequestParams};
+use rmcp::service::PeerRequestOptions;
 use rmcp::ClientLifecycleMode;
 
 use crate::workspace::WorkspaceMcpServer;
@@ -688,6 +690,78 @@ async fn background_invalid_timeout_is_rejected_before_spawn() {
             .expect("process cleanup deadline"),
         Some(peri_acp_types::tasks::TaskShutdownReport::Complete)
     );
+}
+
+#[tokio::test]
+async fn task_listen_requires_client_capability() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let server = WorkspaceMcpServer::standalone(dir.path().to_string_lossy());
+    let (client, server_task) = connect(server.clone(), ClientCapabilities::default()).await;
+    let error = client
+        .listen(SubscriptionFilter::builder().task_id("shell-any").build())
+        .await
+        .expect_err("task listen needs capability");
+    assert!(format!("{error}").contains("capability"), "{error}");
+    client.cancel().await.expect("close client");
+    server_task.await.expect("join server");
+    assert_eq!(
+        server.shutdown_shell_tasks().await,
+        Some(peri_acp_types::tasks::TaskShutdownReport::Complete)
+    );
+}
+
+#[tokio::test]
+async fn task_listen_is_owner_scoped_before_acknowledgment() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let server = WorkspaceMcpServer::standalone(dir.path().to_string_lossy());
+    let (client, server_task) = connect(
+        server.clone(),
+        ClientCapabilities::builder().enable_tasks().build(),
+    )
+    .await;
+    let mut call = CallToolRequestParams::new("Bash").with_arguments(
+        serde_json::json!({"command": "sleep 30", "run_in_background": true})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call.meta = Some(owner_meta("session-a"));
+    let CallToolResponse::Task(created) = client
+        .peer()
+        .call_tool_once(call)
+        .await
+        .expect("background task")
+    else {
+        panic!("expected task handle")
+    };
+    let task_id = created.task.task_id;
+    let params = SubscriptionsListenRequestParams::new(
+        SubscriptionFilter::builder().task_id(&task_id).build(),
+    )
+    .with_meta(owner_meta("session-b"));
+    let handle = client
+        .peer()
+        .send_request_with_option(
+            ClientRequest::SubscriptionsListenRequest(SubscriptionsListenRequest::new(params)),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .expect("send listen");
+    let response = tokio::time::timeout(Duration::from_secs(2), handle.await_response())
+        .await
+        .expect("pre-ack rejection deadline");
+    let error = response.expect_err("foreign owner listen must be rejected before ack");
+    assert!(format!("{error}").contains("unknown task"), "{error}");
+    let mut cancel = CancelTaskParams::new(&task_id);
+    cancel.meta = Some(owner_meta("session-a"));
+    client
+        .peer()
+        .cancel_task(cancel)
+        .await
+        .expect("owner cancel");
+    client.cancel().await.expect("close client");
+    server_task.await.expect("join server");
+    let _ = server.shutdown_shell_tasks().await;
 }
 
 include!("workspace_tasks_wire_test/task_owner_listing.rs");
