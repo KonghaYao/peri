@@ -5,6 +5,7 @@
 pub mod action;
 mod block;
 pub mod library;
+mod preview;
 pub mod render;
 
 pub use action::{GenUiAction, GenUiButton, GenUiButtonInfo};
@@ -20,7 +21,12 @@ use crate::markdown::GenUiSegment;
 
 impl GenUiSegment {
     pub fn parse(source: String, partial: bool, library: &Library) -> Self {
-        let parsed = Arc::new(parse(&source, library));
+        let input = if partial {
+            preview::stable_prefix(&source)
+        } else {
+            &source
+        };
+        let parsed = Arc::new(parse(input, library));
         Self::from_parsed(source, partial, parsed, &EvalContext::default())
     }
 

@@ -173,7 +173,7 @@
 | F-TUI-018 | L4 | Markdown 渲染；流式增量保持文本语义 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-019 | L4 | 鼠标交互；命中范围与绘制范围一致 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-020 | L4 | 输入编辑；Unicode、光标与滚动正确 | [契约](../design/50-tui-data-flow.md) |
-| F-TUI-021 | L4 | GenUI 展示；结构化内容按协议投影 | [契约](../design/50-tui-data-flow.md) |
+| F-TUI-021 | L4 | GenUI 展示。按信息关系选择视图，保留窄屏数据和交互边界 | [契约](../design/53-tui-streaming-markdown.md) |
 | F-TUI-022 | L5 | 滚动条样式；纯展示细节不单设 E2E | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-023 | L5 | 提示文案；不承担权限与状态判定 | [契约](../design/50-tui-data-flow.md) |
 | F-SDK-001 | L2 | ChatManager；管理 Chat 句柄与生命周期 | [契约](../design/44-sdk-chat.md) |

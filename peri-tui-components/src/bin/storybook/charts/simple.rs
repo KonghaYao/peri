@@ -7,7 +7,7 @@ use peri_tui_components::charts::preview_theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::Color;
-use ratatui::widgets::{Block, Widget};
+use ratatui::widgets::{Block, Borders, Widget};
 use tui_chart::piechart::Resolution;
 use tui_chart::{
     Annotation, AreaLayer, Axis, BarChart, BarGroup, BarMode, BarOrientation, BoxOrientation,
@@ -299,6 +299,41 @@ pub(super) fn gauge(area: Rect, buf: &mut Buffer) {
 }
 
 pub(super) fn heatmap(area: Rect, buf: &mut Buffer) {
+    // Stretch only works when all 24 columns and 7 rows fit. Otherwise
+    // tui-chart silently clips samples. Leave the resize hint to render_demo.
+    if area.width < 26 || area.height < 10 {
+        return;
+    }
+    let days = match area.width {
+        26 => ["M", "T", "W", "T", "F", "S", "S"],
+        27 => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+        _ => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+    };
+    let mut borders = Borders::TOP;
+    if area.width >= 30 {
+        borders |= Borders::LEFT | Borders::RIGHT;
+    }
+    if area.height >= 11 {
+        borders |= Borders::BOTTOM;
+    }
+    let frame = block(" Heatmap · Viridis ").borders(borders);
+    let plot_width = frame.inner(area).width as usize - days[0].len() - 1;
+    // Space the hour labels so the widget never elides the last tick.
+    let step = match plot_width {
+        ..48 => 4,
+        48..72 => 2,
+        _ => 1,
+    };
+    let hours = (0..24).map(|hour| {
+        // The tick renderer needs one blank column between labels.
+        // Reserve the rightmost tick before placing the penultimate one.
+        let near_end = hour == 22 && plot_width < 73;
+        if hour == 23 || (hour % step == 0 && !near_end) {
+            format!("{hour:02}")
+        } else {
+            String::new()
+        }
+    });
     let theme = preview_theme();
     let grid: Vec<Vec<f64>> = (0..7)
         .map(|row| {
@@ -311,16 +346,32 @@ pub(super) fn heatmap(area: Rect, buf: &mut Buffer) {
                 .collect()
         })
         .collect();
-    let hours: Vec<String> = (0..24).map(|hour| format!("{hour:02}")).collect();
-    Heatmap::new(grid)
-        .row_labels(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])
+    let chart = Heatmap::new(grid.clone())
+        .row_labels(days)
         .col_labels(hours)
+        .legend(area.height >= 12)
         .stretch(true)
         .gradient(Gradient::Viridis)
         .show_values(false)
         .theme(&theme)
-        .block(block(" Heatmap · Viridis "))
-        .render(area, buf);
+        .block(frame);
+    let (low, high) = chart.scale();
+    // Use the widget's actual clipped/stretched cells. Matching foreground
+    // and background preserves solid Viridis fills until the host strips
+    // colors, when the same samples become visible as density glyphs.
+    let hits = tui_chart::HitMap::capture(chart, area, buf);
+    for hit in hits.hits() {
+        let value = grid[hit.series][hit.index];
+        let fraction = (value - low) / (high - low);
+        let density = ['░', '▒', '▓', '█'][((fraction * 4.0) as usize).min(3)];
+        for y in hit.rect.y..hit.rect.bottom() {
+            for x in hit.rect.x..hit.rect.right() {
+                let cell = &mut buf[(x, y)];
+                cell.set_char(density);
+                cell.fg = cell.bg;
+            }
+        }
+    }
 }
 
 pub(super) fn histogram(area: Rect, buf: &mut Buffer) {

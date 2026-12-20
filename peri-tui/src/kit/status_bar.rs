@@ -17,7 +17,7 @@ use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::MouseButton;
 use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
-use ratatui_kit::ratatui::layout::Alignment;
+use ratatui_kit::ratatui::buffer::Buffer;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
 use ratatui_kit::ratatui::layout::Flex;
@@ -28,6 +28,7 @@ use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
 use ratatui_kit::ratatui::widgets::Paragraph;
+use ratatui_kit::ratatui::widgets::Widget;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -255,6 +256,7 @@ fn StatusBarRow2(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let copy_until = hooks.use_atom(&atoms::COPY_MESSAGE_UNTIL);
     let copy_count = hooks.use_atom(&atoms::COPY_CHAR_COUNT);
     let quit_pending = hooks.use_atom(&atoms::QUIT_PENDING_SINCE);
+    let theme = hooks.use_atom(&THEME_ATOM);
 
     let is_popup = popup_kind.read().is_some();
     let is_at = *at_active.read();
@@ -305,12 +307,16 @@ fn StatusBarRow2(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         );
     }
 
-    let hints = if is_popup {
-        Line::from(i18n::tr("statusbar-hint-popup")).fg(statusbar().muted)
+    let key = if is_popup {
+        "statusbar-hint-popup"
     } else if is_at || is_slash {
-        Line::from(i18n::tr("statusbar-hint-menu")).fg(statusbar().muted)
+        "statusbar-hint-menu"
     } else {
-        Line::from(i18n::tr("statusbar-hint-main")).fg(statusbar().muted)
+        "statusbar-hint-main"
+    };
+    let hints = ShortcutHints {
+        text: i18n::tr(key),
+        style: Style::default().fg(theme.read().component.statusbar.muted),
     };
 
     element!(
@@ -320,9 +326,35 @@ fn StatusBarRow2(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             height: Constraint::Length(1),
             justify_content: Flex::End,
         ) {
-            Text(text: Paragraph::new(hints), alignment: Alignment::Right)
+            widget(hints)
         }
     )
+}
+
+/// 用当帧绘制区域选取完整的快捷键和说明，首帧及窗口缩放时不依赖上一帧宽度。
+#[derive(Clone)]
+struct ShortcutHints {
+    text: String,
+    style: Style,
+}
+
+impl Widget for ShortcutHints {
+    fn render(self, area: Rect, buffer: &mut Buffer) {
+        let text = fit_shortcut_hints(&self.text, area.width);
+        Paragraph::new(Line::styled(text, self.style))
+            .right_aligned()
+            .render(area, buffer);
+    }
+}
+
+fn fit_shortcut_hints(mut hints: &str, width: u16) -> &str {
+    while hints.width() > usize::from(width) {
+        let Some((prefix, _)) = hints.rsplit_once(" | ") else {
+            return "";
+        };
+        hints = prefix;
+    }
+    hints
 }
 
 /// 通知行：固定高度 1，位于状态栏第 3 行（原视觉缓冲空行位置）。

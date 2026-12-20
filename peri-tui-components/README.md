@@ -141,7 +141,8 @@ The gallery covers `textarea`, `list`, `scrollbar`, `completion` (`@` rows,
 `activity` (running, passed, retry), `review` (edit, new-file, multi-hunk),
 `markdown` (rich text, headings, lists, code, table, image, gen-ui fence,
 streaming), `openui` (stack column/row, card, text, heading, list, table, key-value, progress, divider,
-button, bar chart, sparkline, streaming), `overlay` (confirm and download),
+button, bar chart, sparkline, streaming, release, checks, native-table, timeline,
+heatmap, trends, environments and details), `overlay` (confirm and download),
 `spinner` (idle, active, tool and shimmer frames), `image` (half-block RGBA gradient),
 `mermaid` (all 33 limu diagram types at fixed 80/40 columns) and `charts`
 — one static frame per
@@ -157,8 +158,19 @@ draggable progress bar — click or drag to seek — prefixed by an `[ auto ]` b
 plays from the current cursor to 100% in three seconds; at 100% it first rewinds to 0
 and replays the whole document. Dragging the bar during playback cancels it immediately.
 Markdown shows complete blocks followed by a growing code block, and the OpenUI
-fence renders its finished components while the unfinished argument degrades to
-a visible `gen-ui:` error until the fence closes. The single `mermaid` story
+fence renders completed items while waiting for the next data boundary. Both
+chat and Storybook defer incomplete-expression diagnostics. Try
+`./dev-tui.sh --story openui --variant native-table` for exact Markdown lookups.
+Use `--variant timeline` for overlapping jobs, `heatmap` for retry hotspots,
+`trends` for two series at one scale and `environments` for responsive cards.
+The `release` example uses `Changes` with a visible warning. The `checks`
+and `details` examples preview controls. Test their local state and editable
+drafts in a chat session. The chart gallery is a separate collection of 35
+demos. To inspect its monochrome fallback, run
+`NO_COLOR=1 ./dev-tui.sh --story charts --variant heatmap`. The Storybook
+prompts for a larger viewport if a chart would only render its frame.
+
+The single `mermaid` story
 loads its `.mmd` fixtures at compile time and renders all 33 limu-ascii 0.2.2
 diagram types through the same inline engine entry point, at fixed 80- and
 40-column layouts; the page header notes that `mermaid-text` remains only as

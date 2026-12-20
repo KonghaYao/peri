@@ -390,6 +390,8 @@ TUI 生产时间入口统一经 `peri-time`：`kit/entry.rs` 的每日主题以�
 
 并发子 Agent 展示归属遵守 `ARC-SUBAGENT-IDENTITY-001`：启动事件 `parent_tool_call_id` 必须是模型工具调用 ID，而非持久化 invocation UUID；TUI 不转换执行身份。三组同名、六种启动顺序与父卡片先到/后到的发布快照回归见 `acp_events_test/subagent_identity_test.rs::three_same_named_subagents_keep_distinct_owners_across_arrival_orders`。
 
+回答组件的选择和降级见[展示契约](../design/53-tui-streaming-markdown.md)。[组件签名](../../peri-tui-components/src/genui/library.rs)由终端注册，[变化与提醒](../../peri-tui-components/src/genui/render/answer.rs)、[时间线](../../peri-tui-components/src/genui/render/timeline.rs)、[热图](../../peri-tui-components/src/genui/render/heatmap.rs)、[多序列趋势](../../peri-tui-components/src/genui/render/trends.rs)和[旧表格兼容](../../peri-tui-components/src/genui/render/table.rs)在展示层排版。用 `./dev-tui.sh --story openui --variant native-table` 查看查数时优先使用的原生 Markdown 表格。
+
 交互式 TUI 会话指令：正文 `prompts/tui.md`（crate 根）由 `src/acp_client/mod.rs::TUI_SESSION_INSTRUCTIONS` 经 `include_str!` 编入二进制；唯一注入点是 `src/acp_client/client/session/transition.rs::new_session_under_gate`，仅 `ClientProjectionMode::Interactive` 时写 `session/new` 的 `_meta["peri.instructions"]`。Headless（`-p/--print`）与 `session/resume` 都不写，恢复会话沿用服务端已冻结的旧值；重试路径复用同一函数，因此每次都携带。准入与冻结语义见 [system-prompt](../design/07-system-prompt.md)。回归见 `src/acp_client/client/session/instructions_test.rs`、`src/acp_client/client_reverse_test.rs`、`src/acp_client/client/recovery_test.rs` 与 `src/kit/submit_consumer_test/commands.rs`。
 
 ## 内嵌 Board
