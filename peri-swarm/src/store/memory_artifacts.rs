@@ -36,11 +36,14 @@ impl ArtifactStore for MemorySwarmStore {
         root_session_id: &str,
     ) -> Result<Box<dyn Send>, StoreError> {
         let mut state = self.lock();
-        if state
-            .sessions
-            .get(logical_id)
-            .is_none_or(|row| row.root_session_id != root_session_id)
-        {
+        if state.sessions.get(logical_id).is_none_or(|row| {
+            row.root_session_id != root_session_id
+                || matches!(
+                    row.state,
+                    crate::domain::SessionState::VaultMutating
+                        | crate::domain::SessionState::VaultStopUnconfirmed
+                )
+        }) {
             return Err(StoreError::NotFound(format!("session {logical_id}")));
         }
         let entry = state

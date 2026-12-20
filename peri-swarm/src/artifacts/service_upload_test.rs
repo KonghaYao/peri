@@ -330,3 +330,31 @@ async fn cancelling_an_upload_releases_the_workspace_and_staging_file() {
     assert_eq!(fixture.staged_files(), 0);
     fixture.store.swarm_delete_session("agent-a").await.unwrap();
 }
+
+#[tokio::test]
+async fn vault_delete_can_retry_after_workspace_readers_leave() {
+    use crate::domain::SessionState::{Idle, VaultMutating};
+    use crate::store::{ArtifactStore, SwarmStore, VaultStore};
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let row = session_row("agent-a", hosted("env-vault"));
+    store.swarm_upsert_session(row.clone()).await.unwrap();
+    let read = || store.lock_artifact_session(&row.logical_id, &row.root_session_id);
+    let guard = read().await.unwrap();
+    assert!(!store
+        .transition_vault_state(&row, &[Idle], VaultMutating)
+        .await
+        .unwrap());
+    drop(guard);
+    assert!(store
+        .transition_vault_state(&row, &[Idle], VaultMutating)
+        .await
+        .unwrap());
+    assert!(read().await.is_err());
+    store.delete_mounted_session(&row).await.unwrap();
+    assert!(store
+        .swarm_get_session(&row.logical_id)
+        .await
+        .unwrap()
+        .is_none());
+}

@@ -328,13 +328,20 @@ pub(super) async fn transition_state(
     from: &[SessionState],
     to: SessionState,
 ) -> Result<bool, VaultError> {
+    // A non-key UPDATE alone is compatible with workspace readers' KEY SHARE.
+    // Take the conflicting lock before entering VaultMutating, while a busy
+    // session can still retry without stopping the host or latching a fence.
     let states: Vec<_> = from.iter().map(|state| state.as_str()).collect();
     let changed = peri_time::timeout(
         REQUEST_BUDGET,
         sqlx::query(
             "UPDATE swarm_sessions SET state = $4 WHERE logical_id = $1 AND root_session_id = $2
          AND environment_json::jsonb ->> 'type' = 'openai_hosted'
-         AND environment_json::jsonb ->> 'id' = $3 AND state = ANY($5)",
+         AND environment_json::jsonb ->> 'id' = $3 AND state = ANY($5)
+         AND ($4 <> 'vault_mutating' OR EXISTS (
+             SELECT 1 FROM swarm_sessions WHERE logical_id = $1 AND root_session_id = $2
+             FOR UPDATE SKIP LOCKED
+         ))",
         )
         .bind(&row.logical_id)
         .bind(&row.root_session_id)

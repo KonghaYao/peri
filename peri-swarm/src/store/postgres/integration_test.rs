@@ -873,3 +873,49 @@ async fn artifact_writes_and_replays_are_bound_to_the_same_root() {
     store.close().await.unwrap();
     fixture.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn vault_mutation_and_workspace_read_are_mutually_exclusive() {
+    use crate::domain::{
+        EnvironmentKind, EnvironmentRef,
+        SessionState::{Idle, VaultMutating},
+    };
+    use crate::store::{ArtifactStore, VaultStore};
+    let fixture = TestSchema::create_required().await;
+    let store = fixture.store().await;
+    let mut row = session("logical-1", "/workspace/a");
+    row.environment = EnvironmentRef {
+        kind: EnvironmentKind::OpenAiHosted,
+        id: Some("env-vault".to_owned()),
+    };
+    store.swarm_upsert_session(row.clone()).await.unwrap();
+    let read = || store.lock_artifact_session(&row.logical_id, &row.root_session_id);
+    let guard = read().await.unwrap();
+    assert!(!store
+        .transition_vault_state(&row, &[Idle], VaultMutating)
+        .await
+        .unwrap());
+    drop(guard);
+    // SQLx starts rollback on drop. Wait for that connection to return
+    // before checking that the same transition is now admissible.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !store
+            .transition_vault_state(&row, &[Idle], VaultMutating)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mutation after reader released");
+    assert!(read().await.is_err());
+    assert!(store
+        .transition_vault_state(&row, &[VaultMutating], Idle)
+        .await
+        .unwrap());
+    drop(read().await.unwrap());
+    store.close().await.unwrap();
+    fixture.close().await;
+}

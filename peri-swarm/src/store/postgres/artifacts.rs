@@ -130,9 +130,17 @@ impl ArtifactStore for SwarmStateStore {
         root_session_id: &str,
     ) -> Result<Box<dyn Send>, StoreError> {
         let mut tx = within_budget("lock_artifact_session", self.pool().begin()).await?;
-        let row = within_budget("lock_artifact_session", sqlx::query(
-            "SELECT 1 FROM swarm_sessions WHERE logical_id = $1 AND root_session_id = $2 FOR KEY SHARE"
-        ).bind(logical_id).bind(root_session_id).fetch_optional(&mut *tx)).await?;
+        let row = within_budget(
+            "lock_artifact_session",
+            sqlx::query(
+                "SELECT 1 FROM swarm_sessions WHERE logical_id = $1 AND root_session_id = $2
+             AND state NOT IN ('vault_mutating', 'vault_stop_unconfirmed') FOR KEY SHARE",
+            )
+            .bind(logical_id)
+            .bind(root_session_id)
+            .fetch_optional(&mut *tx),
+        )
+        .await?;
         if row.is_none() {
             return Err(StoreError::NotFound(format!("session {logical_id}")));
         }
