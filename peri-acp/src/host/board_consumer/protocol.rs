@@ -91,15 +91,21 @@ impl Client {
         Ok(result)
     }
 
-    pub async fn connect(&self) -> Result<(McpResourceSubscription, Page), String> {
-        let stream = self
-            .pool
+    /// Subscribe to `board://changes`. Observers stop here: they never perform
+    /// a baseline or periodic `BoardPoll` while they do not own wake ownership.
+    pub async fn subscribe(&self) -> Result<McpResourceSubscription, String> {
+        self.pool
             .subscribe_instance_resource("board", CHANGES)
-            .await?;
-        // Subscribe first. The snapshot closes the gap before subscription.
-        // `board://changes` signals local writes and other-process commits
-        // (the board crate polls `PRAGMA data_version`); every signal wakes a
-        // fresh `BoardPoll`, and the runner's 5s RESCAN bounds missed signals.
+            .await
+    }
+
+    /// Owner (and explicit legacy fallback) handshake: subscribe first, then
+    /// take the baseline snapshot before interpreting change signals.
+    /// `board://changes` signals local writes and other-process commits (the
+    /// board crate polls `PRAGMA data_version`); every signal wakes a fresh
+    /// `BoardPoll`, and the runner's 5s RESCAN bounds missed signals.
+    pub async fn connect(&self) -> Result<(McpResourceSubscription, Page), String> {
+        let stream = self.subscribe().await?;
         let page = self.poll().await?;
         Ok((stream, page))
     }

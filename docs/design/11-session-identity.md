@@ -10,6 +10,7 @@
 | Project ID | 同一本地仓库的关联 worktree 可聚合为项目。独立 clone 即使 remote 相同，也不会自动获得相同身份 |
 | Workspace ID | 机器与规范绝对根路径确定的一份工作树；不同 linked worktree 各有工作区 |
 | Thread ID | 一个会话的持久身份。父子用 `parent_thread_id` 关联；cwd、分支和连接地址都是定位或展示信息 |
+| Window Instance | 窗口进程的运行期身份（`WindowIdentity`，UUIDv7），配合同机 Board 诊断槽位与 `(board, session)` 唤醒锁使用。仅在该进程存活期间有效，不持久化，不替代 Thread/Session ID |
 
 显式接纳另一机器身份前需结束原执行，核对当前和目标身份；更改身份文件在重启后生效，不批量搬移历史。复制身份文件或复用 override 会让两个部署共享机器身份。[机器身份实现](../../peri-resources/src/sessions/machine.rs)
 
@@ -32,6 +33,6 @@
 - 按 ID 和只读历史接口查看异地会话时，不授予该目录文件访问。真正进入会话再按绑定装配；中断工作能否续跑由[恢复设计](17-session-durability.md)决定。
 - 已有不可变绑定不能就地改指新路径。工作树搬迁后可在新位置创建会话或按目标归属派生 fork，旧历史仍按原 ID 可查。
 - 无绑定的旧根会话有独立接纳路径。使用已保存的绝对 cwd 发现当前环境，原子登记绑定并在必要时补兼容冻结快照；保存目录缺失或无法验证时保留只读历史。重复接纳沿用已提交结果。
-- 项目、工作区、机器或精确目录筛选是列表操作。跨进程唯一执行由部署负责；SQLite 事务、项目归组和读到 Session ID 都不会给另一实例发放执行租约。[数据归属和迁移](12-session-storage.md)
+- 项目、工作区、机器或精确目录筛选是列表操作。跨进程唯一执行由部署负责；SQLite 事务、项目归组和读到 Session ID 都不会给另一实例发放执行租约。同机 Board 窗口唤醒锁只减少同一会话的重复轮询与唤醒，不构成跨机执行租约。[数据归属和迁移](12-session-storage.md)
 
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

@@ -75,6 +75,11 @@ pub(crate) struct SessionEnvironment {
     #[cfg(test)]
     pub(super) builtin_closed: std::collections::BTreeSet<String>,
     pub(super) board_input: Option<peri_mcp_board::BoardInstanceInput>,
+    /// 宿主/窗口级 Board 窗口身份持有者（由 host SessionManager 共享克隆而来）。
+    pub(super) board_window: peri_mcp_board::WindowInstance,
+    /// 本会话 `(board, session)` 唤醒所有权租约：start 时先取得并交给 consumer，
+    /// stop 等 consumer 排空后再释放。
+    pub(super) board_wake: parking_lot::Mutex<Option<peri_mcp_board::BoardWake>>,
     pub(super) board_consumer:
         parking_lot::Mutex<Option<crate::host::board_consumer::BoardTaskConsumer>>,
     /// builtin `workflow` 实例的运行时槽位（会话就绪后绑定，见
@@ -635,6 +640,8 @@ impl SessionEnvironment {
             #[cfg(test)]
             builtin_closed: closed_for_test,
             board_input,
+            board_window: host.session_manager.board_window().clone(),
+            board_wake: parking_lot::Mutex::new(None),
             board_consumer: parking_lot::Mutex::new(None),
             workflow_input: Some(workflow_input),
             workflow_consumer: parking_lot::Mutex::new(None),

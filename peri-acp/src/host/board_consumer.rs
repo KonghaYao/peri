@@ -13,6 +13,7 @@ use peri_acp_types::ports::{McpPoolPort, McpResourceSubscription};
 use peri_acp_types::session::InboxHandle;
 use peri_acp_types::workflow::AgentExecutor;
 use peri_agent::session::async_router::AsyncRouter;
+use peri_mcp_board::{BoardWake, WakeRole};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -31,6 +32,8 @@ const RESCAN: Duration = Duration::from_secs(5);
 pub(crate) struct BoardTaskConsumer {
     stop: CancellationToken,
     finished: CancellationToken,
+    #[cfg(test)]
+    wake: Option<BoardWake>,
 }
 
 struct Driver {
@@ -40,7 +43,8 @@ struct Driver {
     session: String,
     stop: CancellationToken,
     scheduler: Scheduler<JobKey, Job>,
-    initial: Option<(McpResourceSubscription, Page)>,
+    wake: Option<BoardWake>,
+    initial: Option<(McpResourceSubscription, Option<Page>)>,
 }
 
 struct BoardSession {
@@ -74,6 +78,10 @@ impl Job {
 }
 
 impl BoardTaskConsumer {
+    /// Legacy test entry point without an explicit window wake lease. It keeps
+    /// the full-wake behavior and is compiled only for tests; production hosts
+    /// must use [`Self::start_with_wake`].
+    #[cfg(test)]
     pub(crate) async fn start(
         pool: Arc<dyn McpPoolPort>,
         token: String,
@@ -83,12 +91,56 @@ impl BoardTaskConsumer {
         session: String,
         ui: Weak<SessionInteractionRouter>,
     ) -> Result<Self, String> {
+        Self::start_inner(pool, token, executor, inbox, mode, session, ui, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)] // 构造参数与既有 start 同源，仅追加显式唤醒租约。
+    pub(crate) async fn start_with_wake(
+        pool: Arc<dyn McpPoolPort>,
+        token: String,
+        executor: Arc<dyn AgentExecutor>,
+        inbox: InboxHandle,
+        mode: Arc<CoordinatorMode>,
+        session: String,
+        ui: Weak<SessionInteractionRouter>,
+        wake: BoardWake,
+    ) -> Result<Self, String> {
+        Self::start_inner(pool, token, executor, inbox, mode, session, ui, Some(wake)).await
+    }
+
+    #[allow(clippy::too_many_arguments)] // 与 start/start_with_wake 共享内部接线。
+    async fn start_inner(
+        pool: Arc<dyn McpPoolPort>,
+        token: String,
+        executor: Arc<dyn AgentExecutor>,
+        inbox: InboxHandle,
+        mode: Arc<CoordinatorMode>,
+        session: String,
+        ui: Weak<SessionInteractionRouter>,
+        wake: Option<BoardWake>,
+    ) -> Result<Self, String> {
         let client = Client { pool, token };
-        // Session admission awaits this handshake: a failed subscription or
-        // initial snapshot fails startup instead of running a half-built view.
-        let baseline = tokio::time::timeout(Duration::from_secs(20), client.connect())
-            .await
-            .map_err(|_| "Board consumer initialization timed out".to_owned())??;
+        let role = wake
+            .as_ref()
+            .map_or(WakeRole::LegacyWakeAll, BoardWake::role);
+        // Session admission awaits this handshake: owners and explicit legacy
+        // fallbacks build a baseline snapshot; observers only subscribe and
+        // never poll for wake ownership.
+        let initial = match role {
+            WakeRole::Observer => {
+                let stream = tokio::time::timeout(Duration::from_secs(20), client.subscribe())
+                    .await
+                    .map_err(|_| "Board consumer initialization timed out".to_owned())??;
+                (stream, None)
+            }
+            WakeRole::Owner | WakeRole::LegacyWakeAll => {
+                let (stream, page) =
+                    tokio::time::timeout(Duration::from_secs(20), client.connect())
+                        .await
+                        .map_err(|_| "Board consumer initialization timed out".to_owned())??;
+                (stream, Some(page))
+            }
+        };
         let stop = CancellationToken::new();
         let driver = Driver {
             work: Execution {
@@ -102,7 +154,8 @@ impl BoardTaskConsumer {
             session,
             stop: stop.clone(),
             scheduler: Scheduler::new(stop.clone(), Some(MAX_RUNNING)),
-            initial: Some(baseline),
+            wake: wake.clone(),
+            initial: Some(initial),
         };
         let mut handle = tokio::spawn(async move {
             let mut driver = driver;
@@ -138,12 +191,24 @@ impl BoardTaskConsumer {
                 warn!(%error, "Board view closure unconfirmed");
             }
         });
-        Ok(Self { stop, finished })
+        Ok(Self {
+            stop,
+            finished,
+            #[cfg(test)]
+            wake,
+        })
     }
 
     pub(crate) fn stop(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.stop.cancel();
         self.finished.clone().cancelled_owned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_role(&self) -> WakeRole {
+        self.wake
+            .as_ref()
+            .map_or(WakeRole::LegacyWakeAll, BoardWake::role)
     }
 }
 
@@ -154,6 +219,12 @@ impl Drop for BoardTaskConsumer {
 }
 
 impl Driver {
+    fn role(&self) -> WakeRole {
+        self.wake
+            .as_ref()
+            .map_or(WakeRole::LegacyWakeAll, BoardWake::role)
+    }
+
     async fn consume(&mut self, mut stream: McpResourceSubscription) {
         let mut refresh = tokio::time::interval(RESCAN);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -166,8 +237,8 @@ impl Driver {
             tokio::select! {
                 item = stream.next() => {
                     // `board://changes` wakes on local mutations and on commits
-                    // from other processes; always re-poll instead of trusting
-                    // the last snapshot. A dropped signal is covered by RESCAN.
+                    // from other processes; owners always re-poll. Observers
+                    // still refresh their window UI and retry the wake lock.
                     if item.is_none() {
                         return;
                     }
@@ -185,6 +256,14 @@ impl Driver {
             if dirty {
                 self.notify_ui().await;
                 dirty = false;
+            }
+            if self.role() == WakeRole::Observer {
+                let upgraded = self.wake.as_ref().map(BoardWake::try_upgrade);
+                if upgraded.is_none() || upgraded == Some(WakeRole::Observer) {
+                    continue;
+                }
+                // Taking ownership (or degrading explicitly to full wake)
+                // falls through to a full baseline poll + scan immediately.
             }
             let before_poll = self.mode.board_wait_updates();
             match self.work.client.poll().await {
@@ -359,10 +438,16 @@ impl Backend for Driver {
     }
 
     async fn connect(&mut self) -> Result<BoardSession, String> {
-        let (stream, page) = match self.initial.take() {
-            Some(initial) => initial,
-            None => self.work.client.connect().await?,
-        };
+        if let Some((stream, baseline)) = self.initial.take() {
+            return Ok(BoardSession { stream, baseline });
+        }
+        if self.role() == WakeRole::Observer {
+            return Ok(BoardSession {
+                stream: self.work.client.subscribe().await?,
+                baseline: None,
+            });
+        }
+        let (stream, page) = self.work.client.connect().await?;
         Ok(BoardSession {
             stream,
             baseline: Some(page),
@@ -400,3 +485,7 @@ impl Backend for Driver {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "board_consumer/window_test.rs"]
+mod window_tests;

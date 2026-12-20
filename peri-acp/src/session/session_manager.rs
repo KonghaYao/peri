@@ -155,6 +155,9 @@ pub(super) struct SessionManagerInner {
     pub task_manager_factory: Option<TaskManagerFactory>,
     /// 恢复动作冷装配的子实例登记（按 child session id）。
     pub(super) recovered_children: Arc<DashMap<String, RecoveredChild>>,
+    /// 宿主/窗口运行期身份与 Board 槽位持有者：同窗口跨会话/恢复复用，
+    /// 只作诊断与同机唤醒所有权文件名之外的元数据，不写入任务/消息/DB。
+    pub(super) board_window: peri_mcp_board::WindowInstance,
 }
 
 /// Session-scoped registry and configuration shared across ACP requests.
@@ -390,8 +393,14 @@ impl SessionManager {
                 plugin_command_entries,
                 task_manager_factory,
                 recovered_children: Arc::new(DashMap::new()),
+                board_window: peri_mcp_board::WindowInstance::new(),
             }),
         }
+    }
+
+    /// 本宿主/窗口的 Board 窗口运行时身份（同窗口会话共享）。
+    pub(crate) fn board_window(&self) -> &peri_mcp_board::WindowInstance {
+        &self.inner.board_window
     }
 
     pub(crate) fn share_registry_with(&mut self, host: &SessionManager) {
@@ -399,6 +408,7 @@ impl SessionManager {
         inner.sessions = Arc::clone(&host.inner.sessions);
         inner.caps_registry = Arc::clone(&host.inner.caps_registry);
         inner.recovered_children = Arc::clone(&host.inner.recovered_children);
+        inner.board_window = host.inner.board_window.clone();
         *inner.pending_caps.lock() = host.inner.pending_caps.lock().clone();
         *inner.cron_continuation_tx.lock() = host.inner.cron_continuation_tx.lock().clone();
         // The bridge keeps this environment's scheduler: sharing the host scheduler

@@ -570,11 +570,16 @@ async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebind
         )
         .await;
         assert!(environment.board_consumer_attached());
+        assert_eq!(
+            environment.board_wake_role(),
+            Some(peri_mcp_board::WakeRole::Owner)
+        );
         states.get_mut(&id).unwrap().cancel_token = None;
         crate::host::requests::session_lifecycle::handle_close(&request, &harness.cfg, &mut states)
             .await
             .unwrap();
         assert!(!environment.board_consumer_attached());
+        assert_eq!(environment.board_wake_role(), None);
         assert!(!states.contains_key(&id));
     }
     harness.load_session(&id).await;
@@ -592,6 +597,10 @@ async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebind
     .await;
     let mut states = harness.sessions.lock().await;
     assert!(environment.board_consumer_attached());
+    assert_eq!(
+        environment.board_wake_role(),
+        Some(peri_mcp_board::WakeRole::Owner)
+    );
     assert!(harness
         .cfg
         .session_manager
@@ -601,6 +610,7 @@ async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebind
     crate::host::requests::session_lifecycle::handle_close(&request, &harness.cfg, &mut states)
         .await
         .unwrap();
+    assert_eq!(environment.board_wake_role(), None);
 }
 
 #[tokio::test]

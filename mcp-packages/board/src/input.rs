@@ -47,6 +47,15 @@ pub(crate) struct Project {
     pub state: Mutex<State>,
 }
 
+/// Single computation point for the Board's canonical workspace root, private
+/// data directory and stable board id. Project opening and window/wake lock
+/// paths must both derive from this value.
+pub(crate) struct BoardScope {
+    pub(crate) data: PathBuf,
+    pub(crate) board_id: String,
+    pub(crate) session: String,
+}
+
 pub(crate) struct State {
     pub factory: Factory,
     // Historical questions have no task lease. Keep them in the same
@@ -114,7 +123,10 @@ impl BoardInstanceInput {
         Self::with_storage(root, session_id, dirs::home_dir().map(|p| p.join(".peri")))
     }
 
-    pub(crate) fn with_storage(root: PathBuf, session: String, storage: Option<PathBuf>) -> Self {
+    /// Host/test entry point with an explicit private Board data directory.
+    /// Production hosts use [`Self::new`]; tests isolate storage under a temp dir.
+    #[must_use]
+    pub fn with_storage(root: PathBuf, session: String, storage: Option<PathBuf>) -> Self {
         Self(Arc::new(Binding {
             root,
             storage,
@@ -130,12 +142,7 @@ impl BoardInstanceInput {
         self.0.token.clone()
     }
 
-    pub(crate) async fn project(&self) -> Result<Arc<Project>> {
-        let mut view = self.0.view.lock().await;
-        self.0.ensure_open()?;
-        if let Some(project) = view.as_ref() {
-            return Ok(project.clone());
-        }
+    pub(crate) async fn scope(&self) -> Result<BoardScope> {
         let data = self
             .0
             .storage
@@ -160,7 +167,21 @@ impl BoardInstanceInput {
             ));
         }
         let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
-        let key = (data.join("board.sqlite"), hex::encode(digest));
+        Ok(BoardScope {
+            data,
+            board_id: hex::encode(digest),
+            session: self.0.session.clone(),
+        })
+    }
+
+    pub(crate) async fn project(&self) -> Result<Arc<Project>> {
+        let mut view = self.0.view.lock().await;
+        self.0.ensure_open()?;
+        if let Some(project) = view.as_ref() {
+            return Ok(project.clone());
+        }
+        let scope = self.scope().await?;
+        let key = (scope.data.join("board.sqlite"), scope.board_id);
         // Keep SQLite waits and worker shutdown outside the global map lock.
         let slot = {
             let mut projects = PROJECTS.lock().await;
@@ -210,7 +231,7 @@ impl BoardInstanceInput {
     }
 }
 
-async fn prepare_private_dir(dir: &Path) -> Result<()> {
+pub(crate) async fn prepare_private_dir(dir: &Path) -> Result<()> {
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -218,6 +239,25 @@ async fn prepare_private_dir(dir: &Path) -> Result<()> {
     builder.create(dir).await?;
     if tokio::fs::symlink_metadata(dir).await?.is_symlink() {
         return Err(invalid("board data directory must not be a symbolic link"));
+    }
+    Ok(())
+}
+
+/// Synchronous twin used by non-blocking window lock allocation.
+pub(crate) fn prepare_private_dir_sync(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    if std::fs::symlink_metadata(dir)?.is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "board data directory must not be a symbolic link",
+        ));
     }
     Ok(())
 }

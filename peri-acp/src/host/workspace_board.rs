@@ -36,6 +36,15 @@ impl SessionEnvironment {
         self.board_consumer.lock().is_some()
     }
 
+    /// `cfg(test)`：当前持有的 Board 唤醒角色（未启动 consumer 时为 `None`）。
+    #[cfg(test)]
+    pub(crate) fn board_wake_role(&self) -> Option<peri_mcp_board::WakeRole> {
+        self.board_wake
+            .lock()
+            .as_ref()
+            .map(peri_mcp_board::BoardWake::role)
+    }
+
     pub(crate) async fn start_board_consumer(
         &self,
         executor: Arc<dyn AgentExecutor>,
@@ -69,7 +78,11 @@ impl SessionEnvironment {
             }
         }
         executor.bind_execution_manager(self.task_manager())?;
-        let consumer = BoardTaskConsumer::start(
+        // The window slot is diagnostic; the `(board, session)` wake lease is
+        // requested before any consumer subscription or baseline BoardPoll.
+        let identity = self.board_window.bind(input).await;
+        let wake = peri_mcp_board::BoardWake::prepare(input, &identity).await;
+        let consumer = match BoardTaskConsumer::start_with_wake(
             pool,
             input.consumer_token(),
             executor,
@@ -77,8 +90,17 @@ impl SessionEnvironment {
             mode,
             self.session_id.clone(),
             Arc::downgrade(&self.interaction_router),
+            wake.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(consumer) => consumer,
+            Err(error) => {
+                wake.release();
+                return Err(error);
+            }
+        };
+        *self.board_wake.lock() = Some(wake);
         *self.board_consumer.lock() = Some(consumer);
         Ok(true)
     }
@@ -92,6 +114,9 @@ impl SessionEnvironment {
         if let Some(draining) = draining {
             draining.await;
             self.board_consumer.lock().take();
+        }
+        if let Some(wake) = self.board_wake.lock().take() {
+            wake.release();
         }
     }
 }

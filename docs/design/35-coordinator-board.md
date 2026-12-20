@@ -54,8 +54,8 @@
 | --- | --- |
 | [中间件](../../peri-middlewares/src/coordinator/mod.rs) | 在最终工具面、发现索引和调用目标使用同一过滤规则。主 Agent 保留澄清、上下文、技能与工具代理，只能通过本地 Goal 和受信 Board 进行目标管理与派工。禁止直接委派 Agent、Workflow、监控和同名外部 MCP。 |
 | [声明与路由](23-mcp-builtin-routing.md) | builtin `peri` 的 `board` 依赖 `workspace`。Child 和 Workflow 均不继承。服务端核对发起会话，人类请求和消费者各由宿主绑定独立的元数据，工具参数无权选择身份。 |
-| [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行，并用[固定补丁](../../patches/README.md)解除结果、原因与线程回复的长度限制（不改表结构或 wire 格式，任务说明仍限 10k UTF-16 单位、取消原因仍限 1000）。宿主给出已确认的本地根和会话，对人类经 ACP `board/reply` 提交的回复正文不另设长度上限，只校验非空与无 NUL。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。 |
-| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 订阅 `board://changes` 并读取初始快照，直接以基线快照扫描认领；没有本地 readiness、`BoardConsumerReady` 握手或就绪门，已连接视图即可规划与认领（服务端保留会话数据作用域）。`board://changes` 是失效信号（本进程写入与其它进程提交都触发），每次收到即重查 `BoardPoll`；5 秒 RESCAN 兜底漏信号，断流重连重建基线且不重启在飞认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
+| [Board 包](../../mcp-packages/board/src) | `peri-mcp-board` 通过 Cargo Git tag [rs-board v0.91.0](https://github.com/KonghaYao/rs-board/tree/v0.91.0) 的 `local` 功能内嵌运行，并用[固定补丁](../../patches/README.md)解除结果、原因与线程回复的长度限制（不改表结构或 wire 格式，任务说明仍限 10k UTF-16 单位、取消原因仍限 1000）。宿主给出已确认的本地根和会话，对人类经 ACP `board/reply` 提交的回复正文不另设长度上限，只校验非空与无 NUL。同一台机器上同一系统用户的所有工作区共用 `~/.peri/board.sqlite`，由宿主按规范化根路径绑定逻辑 Board。执行按计划所属会话投递。包内 `window.rs` 提供同机窗口诊断槽位与 `(board, session)` 唤醒文件锁原语。 |
+| [ACP 消费者](../../peri-acp/src/host/board_consumer.rs) | 同会话窗口按唤醒所有权分为 Owner、Observer 或显式降级 `LegacyWakeAll`：Owner 订阅 `board://changes` 并读取初始快照，直接以基线快照扫描认领；Observer 只订阅并刷新 `board/changed`，不轮询、认领、投递、续租或启动模型执行，收到失效信号与 5 秒 RESCAN 时重试接管。没有本地 readiness、`BoardConsumerReady` 握手或就绪门，已连接视图即可规划与认领（服务端保留会话数据作用域）。`board://changes` 是失效信号（本进程写入与其它进程提交都触发），每次收到即重查 `BoardPoll`；5 秒 RESCAN 兜底漏信号，断流重连重建基线且不重启在飞认领。Board contractor 作为父会话后台子运行（`SubagentStarted`/`SubagentStopped` 与 child origin）出现在主 Agent 任务面板。 |
 | [TUI](../../peri-tui/src/kit/board) | 只消费 ACP 视图和受限操作。数据和密钥留在包与宿主边界内。 |
 
 项目协作能力延续 F-EXT-017，原来的双层卡片文件、快照端点与独立面板退役。已有文件保留在原处，系统不导入、改写或继续调度这些记录。旧协调模式快照缺少匹配的协议绑定，恢复时只查看历史，执行需新建会话。无冻结快照的旧会话按普通会话恢复，不因当前 `coordinator-v1` 开关启用 Coordinator/Board；新会话仍按当前配置。启用新模式前请核实旧任务的实际执行和交付情况。
@@ -71,6 +71,16 @@
 命令通过 `EmbeddedBoard::transact` 与项目私表共用事务。写事务只在获取 `BEGIN IMMEDIATE` 阶段对 `SQLITE_BUSY`/`SQLITE_LOCKED` 做有界退避重试（最多 3 次），耗尽返回独立 `board_busy` 错误；回调一旦开始以及提交失败都不盲目重放，调用方须按原请求、认领或投递 ID 重试。认领与凭证一起写入。结算时，完整结果、线程证据、任务状态、获准的后续调研和回执一起提交。提交失败不发布缓存或成功通知。丢失响应时，按原请求与认领标识重试，相同输入返回原回执，冲突输入拒绝。订阅匹配先与游标和待投递引用一起保存，再向 SDK 确认。员工的原生答复与投递确认一起提交。
 
 外部投递是至少一次（at-least-once）：确认丢失会以同一投递 ID 重投，投递表以 `(board_id, session_id, delivery_id)` 去重，员工答复使用固定消息 ID `answer:<delivery_id>`，非所属会话的确认被拒绝，已确认投递不会重放答复。多个进程共享数据库时，同一任务或投递可能被多个进程重复观察与轮询；任务执行唯一性只由任务认领租约、epoch 与 `peri_live_attempt` 裁决，投递答复以持久回执与固定消息 ID 保持幂等。`board://changes` 与进程内 `board_pending`/答复预留、`board/changed` 都是本进程或会话的失效与外层提示，不跨进程共享、不构成排他消费；跨进程提交由各进程自身 `PRAGMA data_version` 短轮询发现并转为本地更新信号，`data_version` 仅作失效信号，不替代 revision/CAS、租约或游标。
+
+### 同机多窗口与唤醒所有权
+
+同一会话可能在同机多个窗口或进程中打开。每个宿主窗口持有一个运行期窗口身份（UUIDv7 `WindowIdentity`），按 `(data dir, board_id)` 获取诊断槽位 `1..=64` 的非阻塞文件锁 `<data>/board-windows/<safe board_id>/slot-<n>.lock`；锁元数据（`kind`、`instanceId`、`slot`、`pid`、`startedAt`）只作诊断，不作为所有权依据。槽位获取失败或耗尽时显式告警并退回槽位 0，不阻塞会话准入。
+
+同一 `(data dir, board_id, session)` 的唤醒归属由独立非阻塞独占 OS 文件锁 `<data>/board-wake/<safe board_id>/<safe session>.lock` 裁决：首次锁定成功为唯一 Owner；锁被占用（`WouldBlock`）为 Observer。锁文件保留不删，不按文件是否存在判断归属；进程正常退出或崩溃后由内核释放锁。不同会话互不影响。宿主正常停止时先取消并等待 consumer 排空（含在飞任务与交付确认），再释放唤醒锁；consumer 启动失败也释放锁。
+
+Observer 只建立 `board://changes` 订阅并刷新界面 `board/changed`：不发起 `BoardPoll`、`BoardClaim`、`BoardDeliveryAck`、`BoardRenew`、`BoardResult` 或 `BoardRelease`，不启动模型轮次。每次界面失效信号与 5 秒 RESCAN tick 都会重试唤醒锁；取得 Owner 后立即执行一次完整基线 `BoardPoll` 与扫描，接管上界为 RESCAN 加调度余量。断流重连保持 `Reconnect::Keep`：Owner 重建基线且不重启在飞认领，Observer 只重新订阅。既有持久投递仍按至少一次语义，以投递 ID 去重与固定消息 ID `answer:<delivery_id>` 保持幂等。
+
+锁目录、权限或 I/O 失败时显式告警并进入 `LegacyWakeAll`（保留旧版每窗口完整轮询与认领行为），状态可由 `BoardWake::role()` 与 `is_degraded()` 观测，不阻塞准入。旧版本窗口不参与该文件锁；与新窗口并行时仍按旧语义各自轮询，任务执行唯一性继续由既有任务租约、epoch 与投递幂等约束。该机制依赖同机本地文件系统的 OS 文件锁，不提供跨机器或网络文件系统协调；数据库 schema v2、`BoardPoll`/`BoardClaim`/`BoardDeliveryAck`/`BoardRenew`/`board://changes` wire 字段与 TUI 展示不变。路径中的 `board_id` 与 `session` 经安全组件编码（仅保留 ASCII 字母数字、`-`、`_`，其余百分号编码，空值 `%00`，超长截断加 SHA-256 后缀），私有锁目录拒绝符号链接。
 
 ## 主 Agent 的六个工具
 
