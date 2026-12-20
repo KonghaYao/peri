@@ -117,11 +117,11 @@ fn tools_are_non_empty_and_unique_per_instance() {
             // wave 2：cron 冻结 `None`（A4：声明段零变化）。
             // monitor：六个工具同样无 `BaseTool::prompt_declaration()` 文本。
             // wave 5：workflow 四项同形（无 `BaseTool::prompt_declaration()` 文本）。
-            "cron" | "monitor" | "workflow" | "board" => {
+            "cron" | "monitor" | "workflow" => {
                 for tool in instance.tools {
                     assert!(
                         tool.prompt_declaration.is_none(),
-                        "实例 {} 的工具 {} 必须无声明模板（cron / monitor / workflow / board）",
+                        "实例 {} 的工具 {} 必须无声明模板（cron / monitor / workflow）",
                         instance.name,
                         tool.original_name
                     );
@@ -212,7 +212,6 @@ fn reserved_names_superset_of_implemented_instances() {
         "monitor",
         "workspace",
         "workflow",
-        "board",
     ] {
         assert!(
             BUILTIN_RESERVED_INSTANCE_NAMES.contains(&reserved),
@@ -254,7 +253,6 @@ fn legacy_policy_keys_are_unique_and_frozen_for_migration() {
         "MonitorMiddleware",
         "WorkspaceMiddleware",
         "WorkflowMiddleware",
-        "BoardMiddleware",
     ]
     .into_iter()
     .collect();
@@ -294,29 +292,6 @@ fn find_hits_only_implemented_instances() {
         monitor.tools.iter().all(|tool| !tool.direct),
         "monitor 工具全部 deferred"
     );
-    let board = find("board").expect("board 是已实现实例");
-    assert_eq!(board.name, "board");
-    let public = board
-        .tools
-        .iter()
-        .filter(|t| t.model_visible)
-        .map(|t| t.original_name)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        public,
-        [
-            "BoardPlan",
-            "BoardStatus",
-            "BoardControl",
-            "BoardMembers",
-            "BoardMessage",
-            "BoardReport"
-        ]
-    );
-    assert!(board
-        .tools
-        .iter()
-        .all(|t| !t.direct && t.advertised == t.model_visible));
     let workspace = find("workspace").expect("workspace 是已实现实例（AW3-06）");
     assert_eq!(workspace.name, "workspace");
     // 工具面成员冻结为迁移前的 7 个本地工具（AW3-03：成员集合零变化）。
@@ -528,7 +503,7 @@ fn wave1_tools_are_all_declared_direct() {
                     instance.name, tool.original_name
                 ),
                 // wave 5：workflow 四项一律 deferred（模型面 `mcp__workflow__*`）。
-                "workflow" | "board" => assert!(
+                "workflow" => assert!(
                     !tool.direct,
                     "实例 {} 的工具 {} 必须声明 direct: false（模型面 deferred）",
                     instance.name, tool.original_name

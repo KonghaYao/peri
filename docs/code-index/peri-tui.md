@@ -394,7 +394,8 @@ TUI 生产时间入口统一经 `peri-time`：`kit/entry.rs` 的每日主题以�
 
 交互式 TUI 会话指令：正文 `prompts/tui.md`（crate 根）由 `src/acp_client/mod.rs::TUI_SESSION_INSTRUCTIONS` 经 `include_str!` 编入二进制；唯一注入点是 `src/acp_client/client/session/transition.rs::new_session_under_gate`，仅 `ClientProjectionMode::Interactive` 时写 `session/new` 的 `_meta["peri.instructions"]`。Headless（`-p/--print`）与 `session/resume` 都不写，恢复会话沿用服务端已冻结的旧值；重试路径复用同一函数，因此每次都携带。准入与冻结语义见 [system-prompt](../design/07-system-prompt.md)。回归见 `src/acp_client/client/session/instructions_test.rs`、`src/acp_client/client_reverse_test.rs`、`src/acp_client/client/recovery_test.rs` 与 `src/kit/submit_consumer_test/commands.rs`。
 
-## 内嵌 Board
+## rs-board 协作面板
 
+- TUI 通过 ACP 的 `board/tasks`、`board/thread`、`board/inbox` 读取数据。宿主通过独立的 `vb mcp --stdio` 获取原生任务和消息。默认显示 `work` 频道的待处理任务，每页至多 32 项。点击「待处理」可按状态（含失败与已完成）或全部任务翻页，标题计数与列排序都以当前页为准。点击任务后打开「讨论」查看完整主题和回复。点击收件箱的消息或前置任务编号也会打开对应讨论。失败和阻塞任务仍可通过「更多操作」重新打开或解除阻塞。
 - `src/kit/board/` 负责 ACP 数据投影、布局和鼠标命中，主消息区与输入框分别保留滚动与草稿。标题整行点击切换，收起时优先保留阻塞与进行中计数，窄宽回退到展开任务行同源的图标与配色，界面不依赖 MCP 包。高度不少于 14 行时，收起栏在标题下最多显示 6 条失败、阻塞、进行中任务行，顺序与展开列表状态排序一致；每行复用展开任务行的 `state_marker`/状态名与标题语义配色，点击仅执行 `Action::Jump`，不触发选中或依赖交互。`board::height` 单点计算折叠高度并被布局与 `BoardPanel` 共用，`board::rendered_height` 用同一帧计算实际占用行数并计入输入区总高度；待发送队列位于 Board 上方、Board 位于 composer 上方；输入区预算由终端高度扣除状态栏、transcript 最低 3 行与底部区域，Board 预算再扣 composer 最低 3 行——40×8 时预算为 0、Board 高度为 0 且不渲染标题行（让位），有剩余预算的较矮终端（如 40×12）按可用高度截断，收起态只保留标题行与计数、展开态只显示标题与预算内内容行；空或全完成状态只保留标题行且不产生空行。任务详情（活动日志）由 `render::detail` 渲染，任务说明、原因与结果经 `render::summary_row` 压成单行摘要并按显示宽度截断加省略号；详情标题前保留一行分隔，详情滚动仍使用 `detail_page`，折叠栏不增加空行。
 - `cargo test -p peri-tui --lib board` 覆盖组件回归。真实鼠标、缩放与跨会话检查见 [P1-27](../verification/tui-integration-cases/13-panel-display.md)。

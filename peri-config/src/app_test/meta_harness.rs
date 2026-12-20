@@ -119,6 +119,13 @@ fn middleware_true_is_valid() {
 }
 
 #[test]
+fn board_can_be_disabled_independently_of_builtin_mcp() {
+    let mut cfg: AppConfig = serde_json::from_str(r#"{"meta_harness":{"board":false}}"#).unwrap();
+    cfg.validate_meta_harness();
+    assert_eq!(cfg.meta_harness.unwrap().get("board"), Some(&false));
+}
+
+#[test]
 fn behavior_policy_keys_are_known_and_retain_both_values() {
     use peri_acp_types::meta_harness::{PREDICTION_KEY, SESSION_TITLE_KEY};
 

@@ -2,8 +2,7 @@
 //! 200ms→5s 重连 → 5s drain abort。
 //!
 //! 两个消费者共享同一生命周期抓手，adapter 只通过 [`Backend`] 注入协议差异：
-//! - Board 事件循环保留 live claim 跨订阅继续执行（[`Reconnect::Keep`]），且服务端
-//!   `BoardClaim` 以 ready 建立的 `state.owns` 为前提，因此先置就绪再执行基线认领；
+//! - Board 通过事件游标恢复，保留独立续租的在飞工作（[`Reconnect::Keep`]）；
 //! - Workflow 订阅中断即取消并收口当前会话执行（[`Reconnect::Cancel`]），基线扫描
 //!   只要求消费者令牌，保持 `subscribe → 基线 reconcile → ready`。
 //!
@@ -82,11 +81,7 @@ pub(crate) trait Backend {
 
     /// 基线 reconcile 与就绪的先后顺序。
     ///
-    /// 默认按 #1214 的 `connect → refresh → ready(true)`：Workflow 的
-    /// `WorkflowAgentClaim` 只要求消费者令牌，就绪只约束新启动。返回 `true` 时
-    /// runner 改为 `connect → ready(true) → refresh`：Board 服务端 `BoardClaim`
-    /// 要求 `BoardConsumerReady(true)` 建立的 `state.owns`；`connect` 已完成订阅与
-    /// 初始快照读取，因此基线快照仍早于就绪，只有认领在就绪后执行。
+    /// 默认在基线就绪后发布。需要提前发布的消费者可先宣告连接可用。
     fn ready_before_baseline(&self) -> bool {
         false
     }

@@ -17,11 +17,19 @@ use crate::command::command_route::RouteEntry;
 use crate::hooks::{HooksConfig, RegisteredHook};
 use crate::skills::SkillRoot;
 
-// ─── MCP 服务器配置（mcp/config.rs 迁入）────────────────────
+/// Host-selected command and profile for the external rs-board server.
+#[derive(Debug, Clone)]
+pub struct BoardStdio {
+    pub binary: PathBuf,
+    pub dir: PathBuf,
+    pub profile: String,
+}
 
 /// MCP 服务器配置来源
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSource {
+    /// Managed external stdio server, injected only by the local session host.
+    BoardStdio,
     /// 项目级配置（{cwd}/.mcp.json）
     Project(PathBuf),
     /// 全局配置（~/.peri/settings.json）
@@ -141,16 +149,8 @@ pub struct McpServerConfig {
     /// 用于渲染 agent 可见的环境块；不是网关宿主路径，也不改变会话执行目录。
     #[serde(skip)]
     pub workspace_path: Option<String>,
-    /// **会话声明**的 per-server 工具白名单（运行时标记，不参与配置 wire）。
-    ///
-    /// 只由 ACP `_meta["peri.openai.allowed_tools"]` 填充（见
-    /// `peri_acp::host::requests::session_mcp_setup`），`.mcp.json` / 插件配置的
-    /// wire **不提供**该能力：字段 `#[serde(skip)]`，手写 `Deserialize` 恒为 `None`。
-    ///
-    /// `None` = 无策略（全部工具可见）；`Some(policy)` = 只在 `policy.admits()`
-    /// 为真的原始工具名上建 bridge（`peri-middlewares` 的 `build_bridges`），
-    /// 并在 `McpToolBridge::invoke_output` 复核。语义只收窄：与部署关闭集、
-    /// agent 级 `tools:` 取交集。
+    /// Runtime tool policy, admitted by ACP or a host-managed stdio binding.
+    /// Enforced at both catalog projection and invocation.
     #[serde(skip)]
     pub allowed_tools: Option<Arc<crate::mcp_tool_policy::ToolAllowlist>>,
     /// Registry 安装来源追踪（本地扩展；仅由 Peri 写入，不参与握手或工具描述）。

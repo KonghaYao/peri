@@ -42,6 +42,16 @@ impl StubFaceTool {
         }
     }
 
+    fn board() -> Self {
+        Self {
+            name: "mcp__board__task_create",
+            direct: false,
+            mcp_server: Some("board"),
+            mcp_tool: Some("task_create"),
+            builtin: None,
+        }
+    }
+
     fn deferred(name: &'static str) -> Self {
         Self {
             name,
@@ -83,6 +93,10 @@ impl BaseTool for StubFaceTool {
         self.mcp_tool
     }
 
+    fn is_managed_board(&self) -> bool {
+        self.mcp_server == Some("board")
+    }
+
     fn builtin_mcp_instance(&self) -> Option<&str> {
         self.builtin
     }
@@ -102,7 +116,7 @@ fn face_assembly_tools() -> Vec<Arc<dyn BaseTool>> {
         Arc::new(StubFaceTool::direct("ToolInvoke")),
         Arc::new(StubFaceTool::direct("Agent")),
         Arc::new(StubFaceTool::direct("Read")),
-        Arc::new(StubFaceTool::builtin("mcp__peri__BoardPlan", "BoardPlan")),
+        Arc::new(StubFaceTool::board()),
         Arc::new(StubFaceTool::builtin("mcp__peri__cron_list", "cron_list")),
         Arc::new(StubFaceTool::deferred("goal")),
     ]
@@ -173,7 +187,7 @@ async fn coordinator_active_assembly_injects_tool_search_face() {
     };
 
     assert_eq!(
-        search_count(&search, "select:mcp__peri__BoardPlan").await,
+        search_count(&search, "select:mcp__board__task_create").await,
         1
     );
     assert_eq!(search_count(&search, "select:goal").await, 1);
@@ -234,7 +248,7 @@ async fn coordinator_inactive_assembly_leaves_tool_search_face_open() {
         1
     );
     assert_eq!(
-        search_count(&search, "select:mcp__peri__BoardPlan").await,
+        search_count(&search, "select:mcp__board__task_create").await,
         1
     );
     assert!(

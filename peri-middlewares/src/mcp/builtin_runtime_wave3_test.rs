@@ -95,10 +95,6 @@ impl Wave3Fixture {
                     tick_enabled: spec.tick_enabled,
                 })
                 .with_workflow(WorkflowInstanceInput::slot())
-                .with_board(peri_mcp_board::BoardInstanceInput::new(
-                    project.clone(),
-                    "root".to_string(),
-                ))
                 .with_closed(
                     spec.closed_instances
                         .iter()
@@ -285,12 +281,7 @@ async fn v5_default_injects_single_exit_and_aggregates_capabilities() {
         .into_iter()
         .map(|resource| resource.uri.to_string())
         .collect();
-    for uri in [
-        "workspace://git/ref",
-        "cron://jobs",
-        "workflow://runs",
-        "board://changes",
-    ] {
+    for uri in ["workspace://git/ref", "cron://jobs", "workflow://runs"] {
         assert!(resources.contains(uri), "资源 {uri} 必须由单出口聚合");
     }
 
@@ -325,124 +316,6 @@ async fn v5_default_injects_single_exit_and_aggregates_capabilities() {
     assert!(!cron.is_direct(), "deferred 工具不得提升为 direct");
 
     fixture.shutdown().await;
-}
-
-/// 真宿主 + 单出口。模型调用只携带当前会话，宿主消费者走独立的私有凭据。
-#[tokio::test]
-async fn v5_board_scopes_model_calls_and_delivers_change_signals() {
-    use peri_agent::tools::ToolContext;
-    use serde_json::{json, Value};
-
-    // The subscription pump must be owned for the lifetime of the pool.
-    let (mut owner, spawner) = crate::mcp::task_scope::McpTaskOwner::new();
-    let fixture = Wave3Fixture::start_with_pool(
-        Wave3Spec {
-            builtin_env: Some("v5"),
-            ..Wave3Spec::default()
-        },
-        Arc::new(McpClientPool::new_pending_with_spawner(spawner)),
-    )
-    .await;
-    let pool = &fixture.pool;
-    let manager: Arc<dyn peri_acp_types::tasks::TaskManager> =
-        Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
-    for session in ["root", "unbound-child"] {
-        pool.bind_session_task_manager(session, &manager);
-    }
-    let main = fixture.projections(&[]);
-    let plan = main
-        .iter()
-        .find(|tool| tool.name() == "mcp__peri__BoardPlan")
-        .expect("BoardPlan must be discoverable");
-    assert!(!plan.is_direct());
-    assert!(!main
-        .iter()
-        .any(|tool| tool.name().ends_with("__BoardClaim")));
-    assert!(!pool
-        .tools_for_server("peri")
-        .iter()
-        .any(|t| t.name == "BoardClaim"));
-    let workflow = super::default_workflow_middleware_factory_with_pool(Some(Arc::clone(pool)));
-    assert!(!workflow
-        .build_tools(".", &HashSet::new(), None, None)
-        .iter()
-        .any(|t| t.name().starts_with("mcp__peri__Board")));
-
-    let token = pool
-        .builtin_instance_context()
-        .unwrap()
-        .board
-        .as_ref()
-        .unwrap()
-        .consumer_token();
-    pool.call_instance_tool("board", "BoardConsumerReady", json!({"ready":true}), None)
-        .await
-        .expect_err("the host channel must require its binding");
-    let consumer = json!({"peri/boardConsumer": token});
-    pool.call_instance_tool(
-        "board",
-        "BoardConsumerReady",
-        json!({"ready":true}),
-        Some(consumer.clone()),
-    )
-    .await
-    .expect("authenticated host");
-    let mut subscription = pool
-        .subscribe_instance_resource("board", "board://changes")
-        .await
-        .expect("subscribe through the shared router");
-    pool.read_instance_resource("board", "board://changes")
-        .await
-        .expect("read through the shared router");
-
-    let context = |session: &str| {
-        let mut ctx = ToolContext::new(&[], ".")
-            .with_session_identity(session, "turn")
-            .with_tool_call_id(format!("call-{session}"));
-        ctx.invocation_id = Some(format!("invocation-{session}").into());
-        ctx
-    };
-    let mut input = json!({
-        "requestId":"wire-plan",
-        "tasks":[{"key":"check","text":"Verify the generated documentation"}]
-    });
-    let denied = plan
-        .invoke_output(input.clone(), context("unbound-child"))
-        .await
-        .expect_err("unbound child must be denied");
-    assert!(
-        denied.to_string().contains("unauthorized board invocation"),
-        "{denied}"
-    );
-    input["_meta"] =
-        json!({"peri.invocation":{"initiatorSessionId":"root"}, "peri/boardHuman":"root"});
-    let forged = plan
-        .invoke_output(input.clone(), context("unbound-child"))
-        .await
-        .expect_err("a tool argument must not change the caller");
-    assert!(
-        forged.to_string().contains("unauthorized board invocation"),
-        "{forged}"
-    );
-    input.as_object_mut().unwrap().remove("_meta");
-    let result = plan
-        .invoke_output(input, context("root"))
-        .await
-        .expect("MCP call");
-    assert_eq!(result.is_error(), Some(false), "{}", result.text);
-    let text = &result.raw().expect("Board MCP result").content()[0]["text"];
-    let created: Value = serde_json::from_str(text.as_str().expect("JSON text")).unwrap();
-    assert!(created["tasks"][0]["id"].is_string(), "{created}");
-    let uri = tokio::time::timeout(MW_BOUND, subscription.next())
-        .await
-        .expect("signal delivered");
-    assert_eq!(uri.as_deref(), Some("board://changes"));
-    subscription.cancel();
-    pool.call_instance_tool("board", "BoardClose", json!({}), Some(consumer))
-        .await
-        .expect("close");
-    fixture.shutdown().await;
-    let _ = owner.shutdown().await;
 }
 
 /// 文件隔离跟随已登记的 Board 会话。普通会话仍沿用既有策略，迟到请求仍受限。
@@ -516,7 +389,7 @@ async fn v5_board_workers_keep_workspace_limits_after_release() {
 
 /// 名字匹配不足以将宿主凭据交给一个连接。
 #[tokio::test]
-async fn board_host_rejects_an_untrusted_connection_named_peri() {
+async fn board_host_rejects_an_untrusted_connection_named_board() {
     let fixture = Wave3Fixture::start(Wave3Spec {
         builtin_env: Some("v5"),
         ..Wave3Spec::default()
@@ -526,16 +399,17 @@ async fn board_host_rejects_an_untrusted_connection_named_peri() {
     let original = pool.client("peri").unwrap();
     let mut impostor = (*original).clone();
     impostor.source = None;
+    impostor.name = "board".to_owned();
     pool.clients
         .write()
-        .insert("peri".to_owned(), Arc::new(impostor));
-    assert!(!pool.capability_available("board"));
+        .insert("board".to_owned(), Arc::new(impostor));
+    assert!(!pool.board_ready());
     let err = pool
-        .call_instance_tool("board", "BoardPoll", super::json!({}), None)
+        .board_request("task_renew", super::json!({"proof":"never sent"}))
         .await
         .expect_err("untrusted instance must be rejected before sending");
-    assert!(err.contains("trusted builtin connection"), "{err}");
-    pool.clients.write().insert("peri".to_owned(), original);
+    assert!(err.contains("trusted rs-board stdio connection"), "{err}");
+    pool.clients.write().remove("board");
     fixture.shutdown().await;
 }
 

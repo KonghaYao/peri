@@ -361,11 +361,16 @@ async fn coordinator_restore_and_fork_never_downgrade_to_an_ordinary_lead() {
         .coordinator_mode_for(provisional)
         .is_none());
 
-    for (snapshot, closed_builtin) in [
-        (&legacy, &[][..]),
-        (&board, &["board"][..]),
-        (&board, &["workspace"][..]),
+    for (snapshot, closed_builtin, stdio) in [
+        (&legacy, &[][..], true),
+        (&board, &[][..], false),
+        (&board, &["workspace"][..], true),
     ] {
+        host.workspace_assembly
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .stdio_mcp = stdio;
         host.workspace_assembly
             .as_mut()
             .unwrap()

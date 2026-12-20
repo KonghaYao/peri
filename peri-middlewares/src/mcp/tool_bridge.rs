@@ -177,8 +177,9 @@ impl McpToolBridge {
             bounded_tool_description(server_name, tool.description.as_ref().map(|d| d.as_ref()));
         let input_schema = serde_json::to_value(&*tool.input_schema)
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-        let model_visible =
-            super::apps::tool_visibility(tool).model && !declared_model_hidden(&client, &tool_name);
+        let model_visible = super::apps::tool_visibility(tool).model
+            && !declared_model_hidden(&client, &tool_name)
+            && super::board::model_permitted(&client, server_name, &tool_name);
         Self {
             server_name: server_name.to_string(),
             tool_name,
@@ -335,6 +336,10 @@ impl BaseTool for McpToolBridge {
         self.model_visible
     }
 
+    fn is_managed_board(&self) -> bool {
+        self.server_name == "board" && super::board::trusted(&self.client)
+    }
+
     fn is_direct(&self) -> bool {
         self.direct
     }
@@ -363,15 +368,16 @@ impl BaseTool for McpToolBridge {
         input: serde_json::Value,
         ctx: peri_agent::tools::ToolContext<'_>,
     ) -> Result<peri_agent::tools::ToolOutput, Box<dyn std::error::Error + Send + Sync>> {
-        // 0. 会话白名单复核（**早于** call_gate permit / peer 检查 / 任务登记）：
-        //    被排除的工具不应消耗许可，也不应把「策略拒绝」误报成「未连接」。
-        if let Some(policy) = &self.policy {
-            if !policy.admits(&self.tool_name) {
-                return Err(Box::new(ToolCallError::PolicyDenied {
-                    server: self.server_name.clone(),
-                    tool: self.tool_name.clone(),
-                }));
-            }
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.admits(&self.tool_name))
+            || !super::board::model_permitted(&self.client, &self.server_name, &self.tool_name)
+        {
+            return Err(Box::new(ToolCallError::PolicyDenied {
+                server: self.server_name.clone(),
+                tool: self.tool_name.clone(),
+            }));
         }
         let _permit = match &self.admission {
             Some(gate) => Some(gate.try_acquire().map_err(|_| {
@@ -821,23 +827,19 @@ fn build_bridges(
     clients.sort_by(|left, right| left.name.cmp(&right.name));
     for client in clients {
         let generation = pool.handle_generation(&client);
-        // 调用方声明的 `defer_loading: false`：server 级 opt-in，全部工具 direct，但保留
-        // `mcp__{server}__{tool}` 模型可见名（见 `with_declared_direct`）。读 `pool.configs`
-        // 而不是 client 上的第二个 side-set：`initialize.rs` 把合并后的 `mcp_servers`
-        // （含会话声明）一次写进这里，是唯一合并事实。
         let declared_direct = apply_declared_direct
             && pool
                 .configs
                 .read()
                 .get(&client.name)
                 .is_some_and(|config| config.defer_loading == Some(false));
-        // 会话声明的 per-server 白名单：**在建 bridge 之前**生效，因此被排除的
-        // 工具不占用名字（目录冲突裁决只看到 admitted 候选）、不入索引、
-        // 也无法经 Host/App invoke 直达（`session_visible_bridges` 走同一原语）。
-        //
-        // 不在此处复用 catalog `ToolFilter`：它按 effective 名做大小写不敏感
-        // 归一，且不进入 `session_visible_bridges`，无法阻止 Host/App invoke。
+        // A server name alone must never grant the managed Board tool face.
         let allowlist = pool.server_tool_allowlist(&client.name);
+        if super::board::reserved(&client.name)
+            && (allowlist.is_none() || !super::board::trusted(&client))
+        {
+            continue;
+        }
         let mut admitted = 0usize;
         let mut excluded_names: Vec<String> = Vec::new();
         for tool in &client.tools {

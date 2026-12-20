@@ -284,8 +284,8 @@ pub(crate) fn apply_board_flag_policy_to_disabled(
     }
 }
 
-/// v5 能力键；与 builtin 能力表 `name: "board"` 同一身份。
-pub(crate) const BOARD_CAPABILITY: &str = "board";
+/// 受管 stdio 服务的冻结关闭键，独立于 builtin 注册表。
+pub(crate) use peri_config::app::BOARD_CAPABILITY;
 
 fn board_closed(disabled: &std::collections::HashSet<String>) -> bool {
     use peri_acp_types::meta_harness::ChainSlot;
@@ -293,8 +293,9 @@ fn board_closed(disabled: &std::collections::HashSet<String>) -> bool {
     // All Board tools are deferred and need ToolSearch to be reachable.
     disabled.contains(ChainSlot::Mcp.name())
         || disabled.contains(ChainSlot::ToolSearch.name())
+        || disabled.contains(BOARD_CAPABILITY)
         || peri_acp_types::builtin_mcp::closed_capability_names(disabled.iter().map(String::as_str))
-            .contains(BOARD_CAPABILITY)
+            .contains("workspace")
 }
 
 /// 命令面与 handler 可用的单一判定：board 能力启用（flag 开启且未被能力关闭集关闭）。
@@ -408,7 +409,8 @@ pub(crate) fn policy_from_settings(
                 tracing::warn!(owner = capability.name, alias = %key,
                     "duplicate builtin switch; either spelling set to false closes the capability");
             }
-        } else if MIDDLEWARE_NAMES.contains(&key.as_str()) && !*enabled {
+        } else if !*enabled && (key == BOARD_CAPABILITY || MIDDLEWARE_NAMES.contains(&key.as_str()))
+        {
             state.disabled_middlewares.insert(key.clone());
         }
     }

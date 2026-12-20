@@ -140,7 +140,7 @@ async fn execute_with_tools_keeps_injected_protocol_tool_after_filters() {
     let mut params = params();
     params.allowed_tools = Some(vec!["Read".into()]);
     let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
-        .execute_with_tools(params, vec![Box::new(NamedTool("BoardSubmit"))])
+        .execute_with_tools(params, vec![Box::new(NamedTool("SubmitReport"))])
         .await;
     assert!(matches!(result, AgentRunResult::Ok { .. }), "{result:?}");
     let names = captured
@@ -149,7 +149,7 @@ async fn execute_with_tools_keeps_injected_protocol_tool_after_filters() {
         .expect("self names mutex must remain unpoisoned throughout the test")
         .clone();
     assert!(names.contains(&"Read".to_string()), "{names:?}");
-    assert!(names.contains(&"BoardSubmit".to_string()), "{names:?}");
+    assert!(names.contains(&"SubmitReport".to_string()), "{names:?}");
     assert!(!names.contains(&"Write".to_string()), "{names:?}");
 }
 
@@ -165,7 +165,7 @@ async fn execute_with_tools_stops_after_successful_protocol_tool_call() {
     #[async_trait::async_trait]
     impl BaseTool for CountingTool {
         fn name(&self) -> &str {
-            "BoardSubmit"
+            "SubmitReport"
         }
         fn description(&self) -> &str {
             "fixture protocol tool"
@@ -262,7 +262,7 @@ async fn execute_with_tools_stops_after_successful_protocol_tool_call() {
                         Vec::new(),
                         vec![peri_model::ToolCall::new(
                             "call-1",
-                            "BoardSubmit",
+                            "SubmitReport",
                             peri_model::JsonObject::from_value(serde_json::json!({
                                 "status": "completed",
                                 "result": "evidence"
@@ -315,7 +315,7 @@ async fn execute_with_tools_stops_after_successful_protocol_tool_call() {
     assert!(
         seen_tools
             .first()
-            .is_some_and(|tools| tools.iter().any(|name| name == "BoardSubmit")),
-        "BoardSubmit must reach the model tool list: {seen_tools:?}"
+            .is_some_and(|tools| tools.iter().any(|name| name == "SubmitReport")),
+        "SubmitReport must reach the model tool list: {seen_tools:?}"
     );
 }

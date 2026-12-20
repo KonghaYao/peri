@@ -39,7 +39,7 @@ impl MiddlewareState for TestState {
 
 fn middleware() -> StopAfterToolMiddleware {
     StopAfterToolMiddleware::new(
-        HashSet::from(["BoardSubmit".to_string()]),
+        HashSet::from(["SubmitReport".to_string()]),
         StopReminder::default(),
     )
 }
@@ -62,7 +62,7 @@ async fn successful_protocol_tool_enqueues_stop_intent() {
         messages: Vec::new(),
     };
     middleware()
-        .after_tools_batch(&mut state, &batch("BoardSubmit", false))
+        .after_tools_batch(&mut state, &batch("SubmitReport", false))
         .await
         .expect("hook must succeed");
     let messages = queue.snapshot_sync();
@@ -74,14 +74,14 @@ async fn successful_protocol_tool_enqueues_stop_intent() {
     };
     let reminder = trusted.as_reminder();
     assert_eq!(reminder.category, ReminderCategory::Lifecycle);
-    assert_eq!(reminder.source.0, "board");
-    assert_eq!(reminder.kind, "board_submit_stop");
-    assert_eq!(reminder.body, "Board result submitted; ending this run.");
+    assert_eq!(reminder.source.0, "workflow");
+    assert_eq!(reminder.kind, "report_submitted");
+    assert_eq!(reminder.body, "Report submitted. Ending this run.");
 }
 
 #[tokio::test]
 async fn failed_or_unrelated_tool_does_not_stop() {
-    for results in [batch("BoardSubmit", true), batch("Read", false)] {
+    for results in [batch("SubmitReport", true), batch("Read", false)] {
         let queue = MessageQueue::new();
         let mut state = TestState {
             queue: queue.clone(),

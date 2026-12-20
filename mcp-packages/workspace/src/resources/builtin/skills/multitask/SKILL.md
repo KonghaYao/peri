@@ -8,9 +8,10 @@ description: >-
 
 # Multitask Mode
 
-In Coordinator mode, record each contract in a Board task. Inspect `BoardStatus`, then
-use `BoardPlan` for independent outputs and separate read-only review tasks linked
-with `needs`. Use `BoardControl` for corrective action. Wait for host delivery and check
+In Coordinator mode, record each contract in a Board task. Inspect `mcp__board__tasks`, then
+use `mcp__board__task_create` in channel `work` for independent outputs and review tasks (`labels.kind=review`) linked
+with `needs`. Ask reviewers to start successful answers with `PASS ` followed by concrete evidence.
+Use `mcp__board__task_update` for corrective action. Wait for host delivery and check
 evidence before accepting results. The TodoWrite, Agent and Workflow routes below
 apply only outside Coordinator mode.
 

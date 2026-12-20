@@ -276,7 +276,7 @@ async fn standalone_lead_delegates_brief_and_collects_worker_evidence() {
         assert!(!call
             .tools
             .iter()
-            .any(|tool| tool.starts_with("mcp__peri__Board")));
+            .any(|tool| tool.starts_with("mcp__board__")));
         assert!(call.tools.iter().any(|tool| tool == "Read"));
         assert_eq!(call.tools.iter().any(|tool| tool == "Agent"), call.lead);
         assert!(!call.messages.contains(FILE_MARKER));

@@ -332,7 +332,7 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 }
                 // ── 第八组：Coordinator（链末过滤） ──
                 // Coordinator 必须最后装配，才能看到 ToolSearch / SubAgent 等上游
-                // 完成后的最终工具视图。Board 由 builtin MCP 提供。
+                // 完成后的最终工具视图。Board 由托管的 stdio MCP 提供。
                 ChainSlot::Coordinator => {
                     chain.add(Box::new(CoordinatorMiddleware::new(Arc::clone(
                         &ctx.coordinator_mode,
@@ -371,6 +371,9 @@ pub(crate) fn open_builtin_bridges(
     crate::mcp::tool_bridge::build_typed_tool_bridges(pool)
         .into_iter()
         .filter(|bridge| {
+            if bridge.is_managed_board() {
+                return false;
+            }
             let Some(instance) = bridge.builtin_mcp_instance() else {
                 return true;
             };

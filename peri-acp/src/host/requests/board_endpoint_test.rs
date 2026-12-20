@@ -6,9 +6,10 @@ use std::sync::Arc;
 use serde_json::json;
 use serial_test::serial;
 
-use crate::host::requests::tests::{HomeDirGuard, MockTransport};
+use crate::host::requests::tests::{start_session_server_loop, HomeDirGuard, MockTransport};
 use crate::host::AcpServerConfig;
 use crate::host::SessionState;
+use crate::transport::AcpTransport;
 
 type Transport = Arc<dyn crate::transport::AcpTransport>;
 
@@ -77,27 +78,24 @@ async fn session_fixture(
 
 #[tokio::test]
 #[serial]
-async fn board_summary_flag_off_returns_board_disabled() {
+async fn board_tasks_flag_off_returns_board_disabled() {
     let tmp = tempfile::tempdir().unwrap();
     let _home = HomeDirGuard::set(tmp.path());
-    let (cfg, mut sessions, id, transport) = session_fixture(&tmp, false).await;
-
-    let error = crate::host::requests::handle_request(
-        "board/summary",
-        &json!({"sessionId": id}),
-        &cfg,
-        &mut sessions,
-        &transport,
-    )
-    .await
-    .expect_err("flag off must not expose the board");
+    let (cfg, sessions, id, _) = session_fixture(&tmp, false).await;
+    let (client, task) = start_session_server_loop(cfg, sessions).await;
+    let error = client
+        .send_request("board/tasks", json!({"sessionId": id}))
+        .await
+        .expect_err("flag off must not expose the board");
     assert_eq!(error.code, -32601);
     assert_eq!(error.message, "board_disabled");
+    client.close();
+    task.await.unwrap();
 }
 
 #[tokio::test]
 #[serial]
-async fn board_summary_missing_session_is_rejected() {
+async fn board_tasks_missing_session_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let _home = HomeDirGuard::set(tmp.path());
     let cfg = server_config(
@@ -109,7 +107,7 @@ async fn board_summary_missing_session_is_rejected() {
     let mut sessions = HashMap::new();
 
     let error = crate::host::requests::handle_request(
-        "board/summary",
+        "board/tasks",
         &json!({"sessionId": "missing-session"}),
         &cfg,
         &mut sessions,
@@ -123,24 +121,14 @@ async fn board_summary_missing_session_is_rejected() {
 
 #[tokio::test]
 #[serial]
-async fn board_summary_uses_session_pool_and_checks_closing() {
+#[ignore = "requires the external rs-board binary at PERI_BOARD_BIN"]
+async fn board_tasks_uses_session_pool_and_checks_closing() {
     let tmp = tempfile::tempdir().unwrap();
     let _home = HomeDirGuard::set(tmp.path());
     let (cfg, mut sessions, id, transport) = session_fixture(&tmp, true).await;
     let params = json!({"sessionId":id});
-    let result = crate::host::requests::handle_request(
-        "board/summary",
-        &params,
-        &cfg,
-        &mut sessions,
-        &transport,
-    )
-    .await
-    .expect("verified coordinator session reads embedded Board");
-    assert_eq!(result["counts"]["total"], 0);
-    assert_eq!(result["tasks"], json!([]));
-    sessions.get_mut(&id).unwrap().closing = true;
-    let err = crate::host::requests::handle_request(
+    sessions.get_mut(&id).unwrap().close_in_flight = 1;
+    let error = crate::host::requests::handle_request(
         "board/reply",
         &params,
         &cfg,
@@ -148,6 +136,79 @@ async fn board_summary_uses_session_pool_and_checks_closing() {
         &transport,
     )
     .await
-    .expect_err("must reject writes to closing sessions");
-    assert_eq!(err.message, "session is closing");
+    .expect_err("reject new requests while close waits for a turn");
+    assert_eq!(error.message, "session is closing");
+    sessions.get_mut(&id).unwrap().close_in_flight = 0;
+    // Assign to a different profile so the background consumer cannot race
+    // this read/reply/control scenario into a model turn.
+    let pool = sessions[&id]
+        .environment
+        .as_ref()
+        .unwrap()
+        .cfg
+        .mcp_pool
+        .clone()
+        .unwrap();
+    let (client, task) = start_session_server_loop(cfg, sessions).await;
+    let result = client
+        .send_request("board/tasks", params)
+        .await
+        .expect("verified coordinator session reads native tasks over stdio MCP");
+    assert_eq!(result["tasks"], json!([]));
+    let created = pool
+        .call_board_tool(
+            "task_create",
+            json!({
+                "channel":"work","text":"Inspect the release","assignee":"inspector"
+            }),
+        )
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let root = created["task"]["id"].as_str().unwrap();
+    pool.call_board_tool(
+        "task_update",
+        json!({"id":root,"action":"block","reason":"waiting"}),
+    )
+    .await
+    .unwrap();
+
+    let tasks = client
+        .send_request("board/tasks", json!({"sessionId":id,"state":"open"}))
+        .await
+        .unwrap();
+    assert_eq!(tasks["tasks"][0]["id"], root);
+    assert_eq!(tasks["tasks"][0]["reason"], "waiting");
+    assert!(tasks["tasks"][0].get("proof").is_none());
+    let write =
+        json!({"sessionId":id,"taskId":root,"text":"Review complete","requestId":"human-1"});
+    for _ in 0..2 {
+        let reply = client
+            .send_request("board/reply", write.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply, json!({"accepted":true}));
+    }
+    let thread_params = json!({"sessionId":id,"taskId":root});
+    let thread = client
+        .send_request("board/thread", thread_params.clone())
+        .await
+        .unwrap();
+    assert_eq!(thread["messages"][0]["id"], root);
+    assert_eq!(
+        thread["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["text"] == "Review complete")
+            .count(),
+        1
+    );
+    let ack = client
+        .send_request("board/unblock", thread_params)
+        .await
+        .unwrap();
+    assert_eq!(ack, json!({"accepted":true}));
+    client.close();
+    task.await.unwrap();
 }

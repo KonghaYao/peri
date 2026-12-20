@@ -46,10 +46,6 @@ pub const TASK_OWNER_META_KEY: &str = "peri/taskOwner";
 /// 宿主注入的 thread 归属键；恢复查询与任务过滤共用。
 pub const THREAD_OWNER_META_KEY: &str = "peri/threadOwner";
 
-/// Board 消费者令牌和用户界面发起会话，仅由受信宿主写入 MCP _meta。
-pub const BOARD_CONSUMER_META_KEY: &str = "peri/boardConsumer";
-pub const BOARD_HUMAN_META_KEY: &str = "peri/boardHuman";
-
 /// 宿主消费者令牌键；仅 workflow 回填通道接收。
 pub const WORKFLOW_CONSUMER_META_KEY: &str = "peri/workflowConsumer";
 
@@ -91,8 +87,6 @@ pub enum CapabilityStateRoot {
     WorkflowRuntime,
     /// Sandbox 工作区根，由 Sandbox Actor 持有（workspace）。
     SandboxWorkspace,
-    /// 项目内嵌 Board，绑定范围由会话宿主提供。
-    WorkspaceBoard,
 }
 
 /// 凭据与状态根声明。
@@ -263,9 +257,8 @@ pub enum CapabilityNameError {
 mod tools;
 
 use tools::{
-    ARTIFACT_CAPABILITY_TOOLS, BOARD_CAPABILITY_TOOLS, CRON_CAPABILITY_TOOLS,
-    MONITOR_CAPABILITY_TOOLS, WEB_CAPABILITY_TOOLS, WORKFLOW_CAPABILITY_TOOLS,
-    WORKSPACE_CAPABILITY_TOOLS,
+    ARTIFACT_CAPABILITY_TOOLS, CRON_CAPABILITY_TOOLS, MONITOR_CAPABILITY_TOOLS,
+    WEB_CAPABILITY_TOOLS, WORKFLOW_CAPABILITY_TOOLS, WORKSPACE_CAPABILITY_TOOLS,
 };
 
 const NO_RESOURCES: CapabilityResourceSurface = CapabilityResourceSurface {
@@ -509,33 +502,7 @@ declare_builtin_registry! {
             workflow: true,
         },
     },
-    Board {
-        name: "board",
-        legacy_instance: "board",
-        legacy_policy_key: "BoardMiddleware",
-        dependencies: &["workspace"],
-        tools: BOARD_CAPABILITY_TOOLS,
-        resources: CapabilityResourceSurface {
-            uri_prefixes: &["board://"],
-            static_resources: &["board://changes"],
-            resource_templates: &[],
-            default_subscriptions: &[],
-        },
-        host_injection: CapabilityHostInjection {
-            consumer_meta_key: Some(BOARD_CONSUMER_META_KEY),
-            ..NO_HOST_INJECTION
-        },
-        execution: in_process("host://board"),
-        state: CapabilityState {
-            credential_namespace: None,
-            credential_keys: &[],
-            state_root: CapabilityStateRoot::WorkspaceBoard,
-        },
-        inheritance: CapabilityInheritance {
-            subagent: false,
-            workflow: false,
-        },
-    },
+
 }
 
 /// 按能力名解析声明；未登记返回 `None`。
@@ -593,8 +560,7 @@ pub fn legacy_policy_keys() -> impl Iterator<Item = &'static str> + Clone {
 /// 关闭集的能力身份（依赖传递闭包）。
 ///
 /// 输入接受 v5 能力名与迁移期旧关闭键；被依赖能力关闭时，依赖它的能力也进入
-/// 关闭集，直到不动点。这样 `workspace` 关闭时 `board` 不会以“依赖缺失”
-/// 让整个 router 启动失败。
+/// 关闭集，直到不动点。
 pub fn closed_capability_names<'a>(
     switches: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<&'static str> {
@@ -695,16 +661,26 @@ pub fn validate_user_server_name(name: &str) -> Result<(), CapabilityRegistryErr
     Ok(())
 }
 
-/// server 名是否为 builtin 保留名（v5 出口 `peri` + 迁移期六实例名）。
+/// Board has a separate, host-managed stdio connection. Reserve its name
+/// through the same validators as the builtin servers without registering a
+/// builtin capability or migration alias.
+pub fn is_managed_board_server_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("board")
+}
+
+/// Server names that cannot be assigned by configuration or ACP.
 pub fn is_reserved_server_name(name: &str) -> bool {
-    BUILTIN_V5_RESERVED_SERVER_NAMES.contains(&name) || super::is_reserved_instance_name(name)
+    is_managed_board_server_name(name)
+        || BUILTIN_V5_RESERVED_SERVER_NAMES.contains(&name)
+        || super::is_reserved_instance_name(name)
 }
 
 /// 大小写不敏感版本：ACP 注册名历史上按 ASCII 大小写不敏感拒绝。
 pub fn is_reserved_server_name_ignore_ascii_case(name: &str) -> bool {
-    BUILTIN_V5_RESERVED_SERVER_NAMES
-        .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    is_managed_board_server_name(name)
+        || BUILTIN_V5_RESERVED_SERVER_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
         || BUILTIN_V5_CAPABILITIES
             .iter()
             .any(|capability| capability.legacy_instance.eq_ignore_ascii_case(name))

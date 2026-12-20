@@ -327,9 +327,9 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 | Workflow 后台目录与终态 | `src/host/workflow_projection.rs` | `workflow://background-tasks` → Host 外部任务目录；异步投递 await 真实会话提交后才 `WorkflowCompletionAck`；取消经 `WorkflowKill`；关闭经 `WorkflowClose` 并确认最终投影 |
 | Cron 触发客户端 | `peri-agent/src/session/cron_events.rs` | Session 与 print 共用 MCP 消费者；失败保留、确认重试不重复本地交付 |
 
-## 内嵌 Board
+## 外部 rs-board
 
 - `src/session/frozen.rs` 的 `apply_board_flag_policy` 合并 `coordinator-v1`、能力关闭集与 Coordinator 槽位策略。`host/workspace/session_environment/policy.rs` 处理部署环境。
-- `src/host/workspace_board.rs` 为本地会话提供受信实例输入，并经 `board_wiring` 构建 Board 执行器装配输入（子会话注册 Board、父会话事件发布、Raw 输出、BoardSubmit 终止、会话审批 broker）。`src/host/requests/board.rs` 将界面请求转为会话内的 builtin MCP 调用；人类 `board/reply` 正文按 Board 自由长度规则只校验非空与无 NUL，保留 taskId/requestId 等服务端参数上限，不做宿主侧 16 KiB 拒绝。
-- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol,submit}.rs` 管理派工、续租、结算和交付；一次扫描按本地上限依次认领多个无依赖任务并并发运行，同演员冲突复用 `peri_mcp_board::actors_conflict`，不按 kind 区分读写并发；续租仅在回复显式 `active=true` 且 taskId/epoch 与回执一致时继续，其余按续租未确认阻塞；`submit.rs` 是宿主注入的 BoardSubmit 协议工具，以当前认领回填 BoardResult 并复用包内结算，结果与失败证据按自由长度转发，不做宿主侧截断。执行与关闭检查见 `cargo test -p peri-acp --lib board`。
-- `src/host/task_consumer/{jobs,runner,retry}.rs` 是 Board 与 Workflow 消费者共享的调度与重试原语：`jobs.rs` 的 `Scheduler` 管理 `JoinSet`、并发上限、按逻辑键复用的稳定 claimId、取消与有界 `drain`；`runner.rs` 统一 connect → 就绪/基线顺序 → `drive`、200ms→5s 指数退避重连、撤就绪与 5s `DRAIN_TIMEOUT` 收口（`Backend::ready_before_baseline` 使 Board 先 `BoardConsumerReady(true)` 再基线认领）；`retry.rs` 提供可取消的线性/指数退避、`until_cancelled` 与 `bounded`。回归见 `task_consumer/{jobs,runner,retry}_test.rs`。
+- `src/host/workspace_board.rs` 装配受管 stdio 服务的执行器、审批和会话生命周期。`src/host/requests/board.rs` 将 TUI 的 ACP 请求转换为受限的 rs-board 调用。
+- `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol,ownership,worker_tools}.rs` 处理认领、续租、线程工具、结算、会话唤醒锁和增量事件。宿主保管凭据，模型只获得任务内容。
+- `src/host/task_consumer/{jobs,runner,retry}.rs` 提供并发限制、取消、重连与排空。Workflow 与 Board 各自实现服务协议。

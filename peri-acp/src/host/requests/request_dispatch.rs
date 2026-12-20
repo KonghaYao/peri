@@ -172,9 +172,9 @@ pub(crate) async fn handle_request_for_connection(
                 .is_some_and(|env| env.mcp_control_enabled),
         ),
         "cron/list" | "cron/toggle" | "cron/remove" => cron::handle(method, params, sessions).await,
-        "board/summary" | "board/tasks" | "board/thread" | "board/members" | "board/inbox"
-        | "board/reply" | "board/reopen" | "board/unblock" => {
-            board::handle(method, params, cfg, sessions).await
+        method if board::handles(method) => {
+            let prepared = board::prepare(params, sessions)?;
+            board::execute(method, params, prepared).await
         }
         "mcp/oauth_start" => mcp_oauth::handle_oauth_start(params, cfg, &connection),
         "mcp/oauth_callback" => mcp_oauth::handle_oauth_callback(params, cfg, &connection),

@@ -42,7 +42,7 @@ AskUser 和权限请求的面板、弹窗与消息行共享同一个 owner。回
 
 支持 Program Resume 的终端可通过 OSC 7577 记住当前会话。TUI 启动时取走令牌，stdout 为 TTY 时按活动会话上报恢复命令；显式正常退出清除记录。终端恢复命令仍需经过通常的会话进入检查。[终端上报实现](../../peri-tui/src/kit/program_resume.rs)
 
-Coordinator 模式由 ACP 宿主发布，TUI 在主对话之后、待发送队列与输入框之间为 Board 独立分配空间（待发送在上、Board 在下）。收起时仅需摘要，点击标题行展开后按页签读取数据。切换会话要清理旧投影，收起和刷新需保留输入框草稿。状态栏显示 Coordinator，界面不直接访问工作区存储。交互与验收见 [35](35-coordinator-board.md)。
+Coordinator 模式由 ACP 宿主发布。Board 面板位于待发送队列和输入框之间，通过 ACP 获取任务、线程与收件箱。任务默认显示开放工作，计数与排序作用于当前页。点击标题收起或展开，选择任务后可查看线程并发送回复。收到 `board/changed` 后刷新，丢弃来自旧会话或已过期页面的响应。
 
 ## 本章专题
 
@@ -50,6 +50,6 @@ Coordinator 模式由 ACP 宿主发布，TUI 在主对话之后、待发送队�
 - [52 面板与交互](52-tui-panels.md)
 - [53 流式 Markdown](53-tui-streaming-markdown.md)
 - [54 子 Agent 活动](54-tui-subagent-activity.md)
-- [35 Coordinator 与内嵌 Board](35-coordinator-board.md)
+- [35 Coordinator 与外部 rs-board](35-coordinator-board.md)
 
 [返回设计目录](README.md)

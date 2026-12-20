@@ -136,7 +136,19 @@ impl ToolFilterPolicy {
         let closed = peri_acp_types::builtin_mcp::closed_capability_names(
             disabled.iter().map(String::as_str),
         );
+        let board_closed = disabled.contains("board") || closed.contains("workspace");
         Arc::new(move |tool| {
+            // Ordinary children never inherit the project Board. The host binds
+            // thread-only read/reply tools separately for a claimed worker.
+            if tool.is_managed_board()
+                && (board_closed
+                    || !matches!(
+                        profile,
+                        peri_acp_types::meta_harness::ExecutionProfile::Main
+                    ))
+            {
+                return false;
+            }
             if tool.mcp_server_name().is_some()
                 && (!plan.contains(ChainSlot::Mcp)
                     || tool.builtin_mcp_instance().is_some_and(|instance| {

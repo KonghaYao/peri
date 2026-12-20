@@ -86,23 +86,45 @@ impl peri_acp_types::ports::McpPoolPort for McpClientPool {
     }
 
     fn has_instance(&self, instance: &str) -> bool {
-        if instance == "board"
-            || (self.v5_single_exit_configured()
-                && peri_acp_types::builtin_mcp::capability(instance).is_some())
+        if instance == "board" {
+            return self.board_ready();
+        }
+        if self.v5_single_exit_configured()
+            && peri_acp_types::builtin_mcp::capability(instance).is_some()
         {
             return self.capability_available(instance);
         }
         McpClientPool::client(self, instance).is_some()
     }
 
+    async fn call_board_tool(&self, name: &str, args: serde_json::Value) -> Result<String, String> {
+        self.board_request(name, args).await
+    }
+
+    async fn reconnect_board(self: Arc<Self>) -> Result<(), String> {
+        if !self.configs.read().get("board").is_some_and(|server| {
+            matches!(
+                server.source,
+                Some(peri_acp_types::plugin::ConfigSource::BoardStdio)
+            )
+        }) {
+            return Err("No managed Board stdio binding".into());
+        }
+        self.reconnect("board", None)
+            .await
+            .map_err(|err| err.to_string())?;
+        self.board_ready()
+            .then_some(())
+            .ok_or_else(|| "Board connection unavailable".into())
+    }
+
     fn register_board_child(&self, session_id: &str) -> Result<(), String> {
         let context = self
             .builtin_instance_context()
-            .filter(|ctx| ctx.instance_input_ready("board"))
-            .filter(|ctx| !crate::mcp::builtin::capability_closed("board", &ctx.closed))
-            .ok_or_else(|| "Board worker isolation requires a local Board binding".to_owned())?;
-        if !self.capability_available("board") {
-            return Err("Board worker isolation requires a trusted builtin connection".to_owned());
+            .filter(|ctx| !ctx.workspace_remote)
+            .ok_or_else(|| "Board worker isolation requires a local workspace".to_owned())?;
+        if !self.capability_available("workspace") {
+            return Err("Board worker isolation requires an active workspace".to_owned());
         }
         context.board_children.register(session_id)
     }

@@ -69,7 +69,6 @@ peri-process = { path = "../peri-process" }
 peri-mcp-cron.workspace = true
 peri-mcp-workspace.workspace = true
 peri-mcp-workflow.workspace = true
-peri-mcp-board.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

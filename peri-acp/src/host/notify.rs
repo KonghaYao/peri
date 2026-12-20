@@ -122,7 +122,7 @@ pub(crate) async fn handle_notification(
                 };
                 token.cancel();
                 // Ctrl+C stops only this answer. Board grants belong to the session
-                // consumer and plan changes require an explicit BoardControl operation.
+                // consumer and task changes require an explicit task_update call.
                 // Its deliveries use the durable inbox, never the legacy Agent callback.
                 if state
                     .frozen

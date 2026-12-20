@@ -1,5 +1,5 @@
 use super::*;
-use peri_acp_types::board::{Counts, Summary, Task};
+use peri_acp_types::board::Task;
 #[test]
 fn missing_cursor_reloads_first_page_and_preserves_filter() {
     let mut view = View {
@@ -50,25 +50,25 @@ fn collapsed_summary_refresh_is_kept_and_bounded() {
             ..Default::default()
         })
         .collect();
-    let summary = Summary {
-        channel: "work".into(),
-        counts: Counts {
-            total: 10,
-            ..Default::default()
-        },
-        tasks,
-    };
     publish(
         &mut view,
         &old,
         Ok(Refresh {
-            summary,
+            tasks: Tasks {
+                tasks,
+                cursor: None,
+            },
             ..Default::default()
         }),
     );
     assert!(!view.expanded);
     assert!(!view.loading);
-    assert_eq!(view.summary.as_ref().unwrap().tasks.len(), 10);
+    let summary = view.summary.as_ref().unwrap();
+    assert_eq!(summary.tasks.len(), 6);
+    assert_eq!(summary.counts.total, 10);
+    assert_eq!(summary.counts.ready, 2);
+    assert_eq!(summary.counts.failed, 2);
+    assert_eq!(summary.counts.claimed, 3);
     let collapsed = view.collapsed_tasks();
     assert_eq!(collapsed.len(), 6);
     assert_eq!(
