@@ -2,7 +2,7 @@
 //!
 //! 两条时序都走真实 HTTP + SSE 握手：一条在工具执行中由 GET 接管，另一条在旧 POST
 //! 流完成后只凭 priming cursor 续读；两者都必须命中 rmcp 的 completed cache，
-//! 断线重连也不得重复执行工具。completed cache 由 rmcp 3.12.0
+//! 断线重连也不得重复执行工具。completed cache 由 rmcp 3.16.0
 //! 上游在 `session/local.rs` 实现（仓库补丁不再包含该段改动）；本用例继续锁定
 //! 升级后的跨版本行为，回归时 resume 命中 `ChannelClosed`、得到 200 空流即失败。
 

@@ -357,7 +357,7 @@ stateDiagram-v2
 2. **先确认、后推送**：`acknowledged` 必须先于该订阅的其他通知，不限制其他订阅消息的顺序。
 3. **订阅 ID 多路复用**：订阅消息的 `_meta["io.modelcontextprotocol/subscriptionId"]` 等于对应 `subscriptions/listen` 请求的 JSON-RPC id；stdio 单通道据此关联。要在断线后继续接收通知，应新建订阅，不能依赖旧流重放。
 
-**Tasks 任务通知**（SEP-2663，`capabilities.extensions["io.modelcontextprotocol/tasks"]`）：过滤器增加 `taskIds` 后，server 推送 `notifications/tasks`，载荷是完整 `DetailedTask`（含 `status` 与 `lastUpdatedAt`）。server 在 ack 前逐个校验被订阅的 task id，因此 Peri 为每个任务单独建立一条流，避免共享流中一个过期 id 使整条 listen 失败。该通知只是加速信号：`tasks/get` 始终是权威状态来源，客户端对非终态通知立即补一次读取；终态通知可直接使用其快照。`input_required` 的答复走 `tasks/update`（`inputResponses`），与 MRTR 的 `tools/call` 多轮输入共用宿主交互面。
+**Tasks 任务通知**（SEP-2663，`capabilities.extensions["io.modelcontextprotocol/tasks"]`）：过滤器增加 `taskIds` 后，server 推送 `notifications/tasks`，载荷是完整 `DetailedTask`（含 `status` 与 `lastUpdatedAt`）。server 在 ack 前逐个校验被订阅的 task id：client 未声明 tasks capability 或任一 task id 未通过 `tasks/get` 鉴权即返回 JSON-RPC 错误；本地 `rmcp-3.16.0-task-subscriptions.patch` 补齐这一校验，因此 Peri 为每个任务单独建立一条流，避免共享流中一个过期 id 使整条 listen 失败。该通知只是加速信号：`tasks/get` 始终是权威状态来源，客户端对非终态通知立即补一次读取；终态通知可直接使用其快照。`input_required` 的答复走 `tasks/update`（`inputResponses`），与 MRTR 的 `tools/call` 多轮输入共用宿主交互面。
 
 ### 5.2 2025-11-25：`resources/subscribe` 单点订阅
 
@@ -462,11 +462,11 @@ webhook 不实现的原因：Peri 没有入站 HTTPS 回调端点、`whsec_` 签
 v1 的其他明确边界：
 
 - **仅 stdio / builtin 传输**：Streamable HTTP 上规范要求 `events/*` 携带 `Mcp-Name`
-  （以及 inputSchema `x-mcp-header` 对应的 `Mcp-Param-*`），vendored rmcp 只在
+  （以及 inputSchema `x-mcp-header` 对应的 `Mcp-Param-*`），rmcp 3.16.0（本地补丁不改请求头逻辑）只在
   tools/prompts/resources 方法上发该头，且无 per-request header 注入点。HTTP server 即使
   声明了 Events 也直接跳过并记诊断（不做半支持）。
 - **不订阅 `eventsListChanged`**：动态类型刷新需要在 rmcp 的 `SubscriptionFilter` 增加
-  字段（第三方 patch 变更），v1 只做连接建立时的一次 `events/list`。收到
+  字段（本地补丁变更；当前补丁只增加 `taskIds`），v1 只做连接建立时的一次 `events/list`。收到
   `notifications/events/list_changed` 只记 debug。
 - **代理不转发**：`upstream_proxy` 的 `forwarded_capabilities` 不声明 Events，也不转发
   `events/*` 与事件通知，避免下游误以为可以订阅。
