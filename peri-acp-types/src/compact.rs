@@ -561,7 +561,7 @@ where
 pub struct CompactConfig {
     #[serde(default = "default_true")]
     pub auto_compact_enabled: bool,
-    /// 实验性后台摘要。仅在存储支持原位填充、自动压缩已启用时生效。
+    /// 异步模式跳过 Micro，软阈值尝试预留摘要，硬阈值由 Full 兜底。
     #[serde(default)]
     pub async_compact_enabled: bool,
     /// Full Compact 自动触发阈值（百分比，0.0–1.0）。

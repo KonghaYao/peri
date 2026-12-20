@@ -2,6 +2,7 @@
 //! Compact is the only stage that can activate the reserved, invisible message.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +11,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::compact_v2::full::{capture_full, PreparedFull};
 use crate::agent::compact_v2::{
-    skipped_result, CompactConfig, CompactOutcome, CompactResult, HardMemorySource,
-    ProviderCapabilities,
+    skipped_result, CompactConfig, CompactOutcome, CompactResult, ProviderCapabilities,
 };
 use crate::agent::events::CompactStrategy;
 use crate::agent::model_call::ScopedModel;
@@ -22,7 +22,11 @@ use crate::session::async_result_mailbox::ProtectedResults;
 use crate::session::MessageTranscript;
 
 #[derive(Default)]
-pub(crate) struct PendingCompact(Mutex<Option<Job>>);
+pub(crate) struct PendingCompact {
+    job: Mutex<Option<Job>>,
+    // A failing provider must not be retried on every new usage sample.
+    failed_this_turn: AtomicBool,
+}
 
 pub(super) enum Poll {
     Continue,
@@ -51,12 +55,24 @@ pub(crate) struct TurnGuard(Arc<PendingCompact>);
 impl Drop for TurnGuard {
     fn drop(&mut self) {
         self.0.cancel();
+        self.0.failed_this_turn.store(false, Ordering::Relaxed);
     }
 }
 
 impl PendingCompact {
+    pub(super) fn failed(&self, before: usize, error: AgentError) -> CompactResult {
+        self.failed_this_turn.store(true, Ordering::Relaxed);
+        tracing::warn!(%error, "background compact failed");
+        CompactResult {
+            strategy: CompactStrategy::Full,
+            outcome: CompactOutcome::FullFailed,
+            failure: Some(error),
+            ..skipped_result(before)
+        }
+    }
+
     pub(super) fn cancel(&self) {
-        self.0.lock().take();
+        self.job.lock().take();
     }
 
     pub(crate) fn turn_guard(self: &Arc<Self>) -> TurnGuard {
@@ -70,7 +86,7 @@ impl PendingCompact {
         resident: bool,
         due: bool,
     ) -> Poll {
-        let Some(job) = self.0.lock().take() else {
+        let Some(job) = self.job.lock().take() else {
             return Poll::Continue;
         };
         if resident
@@ -89,45 +105,33 @@ impl PendingCompact {
         if due || job.task.is_finished() {
             return Poll::Publish(job);
         }
-        *self.0.lock() = Some(job);
+        *self.job.lock() = Some(job);
         Poll::Running
     }
 }
 
 impl Job {
-    pub(super) async fn publish(
+    pub(super) fn retained_work(&self, transcript: &MessageTranscript) -> bool {
+        crate::agent::stages::compact_progress::CompactBudgetRecovery::has_new_work_after(
+            Some(self.slot),
+            transcript,
+            true,
+        )
+    }
+
+    /// Only generation failures are eligible for foreground fallback. A failed
+    /// publication may already have reached durable storage.
+    pub(super) async fn finish(
         mut self,
-        transcript: &mut MessageTranscript,
-        memory: &dyn HardMemorySource,
-        failures: &mut u32,
-    ) -> CompactResult {
-        let result = async {
-            let ready = (&mut self.task)
-                .await
-                .map_err(|error| AgentError::LlmError(format!("compact worker: {error}")))??;
-            if transcript.compact_prefix() != self.prefix || transcript.has_staged() {
-                return Err(AgentError::LlmError("compact prefix changed".into()));
-            }
-            ready.publish(transcript, Some(memory), true).await
+        transcript: &MessageTranscript,
+    ) -> AgentResult<PreparedFull> {
+        let ready = (&mut self.task)
+            .await
+            .map_err(|error| AgentError::LlmError(format!("compact worker: {error}")))??;
+        if transcript.compact_prefix() != self.prefix || transcript.has_staged() {
+            return Err(AgentError::LlmError("compact prefix changed".into()));
         }
-        .await;
-        match result {
-            Ok(applied) => {
-                *failures = 0;
-                tracing::info!(slot = ?self.slot, "activated background compact");
-                applied
-            }
-            Err(error) => {
-                *failures = failures.saturating_add(1);
-                tracing::warn!(slot = ?self.slot, %error, "background compact failed");
-                CompactResult {
-                    strategy: CompactStrategy::Full,
-                    outcome: CompactOutcome::FullFailed,
-                    failure: Some(error),
-                    ..skipped_result(transcript.visible_messages().len())
-                }
-            }
-        }
+        Ok(ready)
     }
 }
 
@@ -145,7 +149,8 @@ pub(super) async fn start(
     if !transcript.supports_compact_slots()
         || transcript.has_staged()
         || !protected.is_empty()
-        || pending.0.lock().is_some()
+        || pending.failed_this_turn.load(Ordering::Relaxed)
+        || pending.job.lock().is_some()
         || ctx.session.turn.cancel_token.is_cancelled()
         || !closed_prefix(transcript)
     {
@@ -173,7 +178,7 @@ pub(super) async fn start(
             ) => result.map_err(|_| AgentError::LlmError("background compact timed out".into()))?,
         }
     });
-    *pending.0.lock() = Some(Job {
+    *pending.job.lock() = Some(Job {
         slot,
         prefix: transcript.compact_prefix(),
         capabilities: ctx.runtime.llm.provider_capabilities(),

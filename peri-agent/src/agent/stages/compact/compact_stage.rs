@@ -1,6 +1,7 @@
 //! Implementation leaf for `crate::agent::stages::compact`.
 
 use super::context_pressure;
+use crate::agent::compact_v2::CompactAction;
 pub(super) use crate::agent::compact_v2::config::CompactConfig;
 pub(super) use crate::agent::compact_v2::planner::{
     ContextPressure, FullEscalationReason, ResidentHistoryPressure,
@@ -137,14 +138,13 @@ pub(super) async fn compact_core(
             0.0
         };
 
+        let compact_action = crate::agent::compact_v2::determine_compact_action(pct, config);
+        let hard_limit = pressure.context_window > 0 && compact_action == CompactAction::Full;
+
         // Poll before token sample deduplication. A completed reservation is itself new
         // work even when usage has not changed. Only hard pressure may wait for generation.
-        let pending = match ctx.compact.pending_compact.poll(
-            ctx,
-            config,
-            resident_exceeded,
-            pct >= config.auto_compact_threshold,
-        ) {
+        let worker = &ctx.compact.pending_compact;
+        let pending = match worker.poll(ctx, config, resident_exceeded, hard_limit) {
             super::pending::Poll::Continue => None,
             super::pending::Poll::Running => {
                 break 'compact_core Ok(CompactOutput { compacted: false });
@@ -152,17 +152,10 @@ pub(super) async fn compact_core(
             super::pending::Poll::Publish(job) => Some(job),
         };
 
-        // 在 emit CompactStarted 前估算策略
-        // determine_compact_action 判定 Skip/Micro/Smart；Full 由 run_compact 内部动态决策。
-        // Skip 时不 emit CompactStarted——避免成对事件不对称（Start emit 了但 End 因
-        // affected_count==0 不触发，导致 Langfuse compact span 始终缺失）。
-        let compact_action = crate::agent::compact_v2::determine_compact_action(pct, config);
         if pending.is_none()
             && !resident_exceeded
-            && matches!(
-                compact_action,
-                crate::agent::compact_v2::CompactAction::Skip
-            )
+            && (compact_action == CompactAction::Skip
+                || (config.async_compact_enabled && pressure.context_window == 0))
         {
             break 'compact_core Ok(CompactOutput { compacted: false });
         }
@@ -187,13 +180,12 @@ pub(super) async fn compact_core(
             crate::agent::events::CompactStrategy::Full
         } else {
             match compact_action {
-                crate::agent::compact_v2::CompactAction::Smart => {
-                    crate::agent::events::CompactStrategy::Smart
+                CompactAction::Async | CompactAction::Full => {
+                    crate::agent::events::CompactStrategy::Full
                 }
-                crate::agent::compact_v2::CompactAction::Micro => {
-                    crate::agent::events::CompactStrategy::Micro
-                }
-                crate::agent::compact_v2::CompactAction::Skip => {
+                CompactAction::Smart => crate::agent::events::CompactStrategy::Smart,
+                CompactAction::Micro => crate::agent::events::CompactStrategy::Micro,
+                CompactAction::Skip => {
                     unreachable!("Skip 已在上方 break，不会进入此分支")
                 }
             }
@@ -274,6 +266,7 @@ pub(super) async fn compact_core(
 
         // 包在 select! biased 中：cancel 优先，避免 Full Compact 的长 LLM 调用阻塞中断。
         // 注：run_compact 内部不感知 turn cancel_token，必须在此层显式 select。
+        let mut retained_work = false;
         let mut result = tokio::select! {
             biased;
             _ = ctx.session.turn.cancel_token.cancelled() => {
@@ -351,11 +344,52 @@ pub(super) async fn compact_core(
                 .with_scope(ctx.project_session_id());
                 if let Some(job) = pending {
                     ctx.model_view.release();
-                    return job.publish(&mut transcript_owned, &hard_memory, &mut consecutive).await;
+                    let has_tail = job.retained_work(&transcript_owned);
+                    match job.finish(&transcript_owned).await {
+                        Ok(ready) => {
+                            match ready.publish(&mut transcript_owned, Some(&hard_memory), true).await {
+                                Ok(applied) => {
+                                    consecutive = 0;
+                                    retained_work = has_tail;
+                                    return applied;
+                                }
+                                Err(error) => return worker.failed(before_visible_len, error),
+                            }
+                        }
+                        Err(error) if hard_limit
+                            && !matches!(error, crate::error::AgentError::Interrupted)
+                            && !ctx.session.turn.cancel_token.is_cancelled() => {
+                            tracing::warn!(%error, "background summary unavailable, running foreground Full");
+                        }
+                        Err(error) => return worker.failed(before_visible_len, error),
+                    }
                 }
-                // 驻留超限路径不构建 Micro facts：该探测可能访问远程 Store，失败不应
-                // 阻断与 token 压力无关的驻留 Full；此路径也不会消费 facts。
-                let facts = if resident_exceeded {
+                // Decide before probing archive recovery or rendering Micro candidates.
+                // Unavailable slots leave history intact until the independent Full gate.
+                if compact_action == CompactAction::Async
+                    && !resident_exceeded
+                    && !config.shadow_mode_enabled
+                {
+                    if consecutive == 0 && config.max_consecutive_failures > 0 {
+                        if let Err(error) = super::pending::start(
+                            ctx,
+                            &mut transcript_owned,
+                            &protected,
+                            &config_clone,
+                            ctx.model_call_context("compact", format!("compact:{step}:{operation}")),
+                        )
+                        .await
+                        {
+                            return worker.failed(before_visible_len, error);
+                        }
+                    }
+                    // Reservation is not a committed summary. Pair the start event
+                    // without reporting a successful compaction or resetting usage.
+                    let mut result = crate::agent::compact_v2::skipped_result(before_visible_len);
+                    result.strategy = compact_strategy;
+                    return result;
+                }
+                let facts = if resident_exceeded || config.async_compact_enabled {
                     crate::agent::compact_v2::planner::MicroPlanningFacts::default()
                 } else {
                     // Recovery probing may use a remote Store. It shares the commit path's
@@ -370,7 +404,7 @@ pub(super) async fn compact_core(
                         }
                     }
                 };
-                let result = crate::agent::compact_v2::run_compact_with_facts_and_resident(
+                crate::agent::compact_v2::run_compact_with_facts_and_resident(
                     &mut transcript_owned,
                     compact_llm_ref,
                     &config_clone,
@@ -385,28 +419,7 @@ pub(super) async fn compact_core(
                     &resident_gate,
                     Some(&hard_memory),
                 )
-                .await;
-                if result.outcome().is_deferred()
-                    && config.async_compact_enabled
-                    && !config.shadow_mode_enabled
-                    && pressure.context_window > 0
-                    && pct < config.auto_compact_threshold
-                    && consecutive == 0
-                    && config.max_consecutive_failures > 0
-                {
-                    if let Err(error) = super::pending::start(
-                        ctx,
-                        &mut transcript_owned,
-                        &protected,
-                        &config_clone,
-                        ctx.model_call_context("compact", format!("compact:{step}:{operation}")),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "background compact preparation failed");
-                    }
-                }
-                result
+                .await
             } => r,
         };
 
@@ -431,6 +444,7 @@ pub(super) async fn compact_core(
                     record_applied_full(
                         ctx,
                         new_work_before_full,
+                        retained_work,
                         config.max_resident_history_bytes,
                         &protected_ids,
                     );
@@ -542,6 +556,7 @@ pub(super) async fn compact_core(
                 record_applied_full(
                     ctx,
                     new_work_before_full,
+                    retained_work,
                     config.max_resident_history_bytes,
                     &protected_ids,
                 );
@@ -639,6 +654,7 @@ pub(in crate::agent::stages) fn resident_gate(
 pub(super) fn record_applied_full(
     ctx: &crate::agent::stages::context::StageContext,
     new_work_before_full: bool,
+    retained_work: bool,
     resident_limit_bytes: u64,
     protected_ids: &std::collections::HashSet<crate::messages::MessageId>,
 ) {
@@ -651,10 +667,12 @@ pub(super) fn record_applied_full(
         );
         crate::agent::stages::compact_progress::ResidentFullSnapshot::capture(&transcript, pressure)
     };
-    ctx.compact
-        .budget_recovery
-        .lock()
-        .record_full_applied(new_work_before_full, snapshot);
+    let mut recovery = ctx.compact.budget_recovery.lock();
+    if retained_work {
+        recovery.record_prefix_with_tail(snapshot);
+    } else {
+        recovery.record_full_applied(new_work_before_full, snapshot);
+    }
 }
 
 // An unacknowledged durable commit must stop the loop before Reason can consume the

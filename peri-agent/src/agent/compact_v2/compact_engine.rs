@@ -91,6 +91,10 @@ pub type FullSummaryNotice<'notice> = &'notice (dyn Fn() + Send + Sync);
 pub enum CompactAction {
     /// 跳过 compact（预算充足）
     Skip,
+    /// 由持有 turn 生命周期的 Compact 阶段启动后台摘要。
+    Async,
+    /// 后台摘要不可用且已达强制阈值时的前台兜底。
+    Full,
     /// 执行 Micro Compact
     Micro,
     /// 执行 Smart Compact（已废弃；与 Micro 共用收益准入）
@@ -99,13 +103,18 @@ pub enum CompactAction {
 
 /// 根据 budget 和配置决定是否进入自动压缩区间。
 ///
-/// 返回 `Skip` 表示预算未到 `micro_compact_threshold`。
-/// 返回 `Smart` 表示启用 Smart Compact 且预算已过阈值（仍走同一收益准入）。
-/// 返回 `Micro` 表示未启用 Smart Compact 且预算已过阈值。
-///
-/// 最终提交哪种策略由 [`decision::decide_auto_compact`] 决定；本函数不提交。
+/// 异步模式直接按阈值调度，强制阈值优先。默认模式仍由收益决策决定最终策略。
 #[must_use]
 pub fn determine_compact_action(budget: f64, config: &CompactConfig) -> CompactAction {
+    if config.async_compact_enabled {
+        return if budget >= config.auto_compact_threshold {
+            CompactAction::Full
+        } else if budget >= config.micro_compact_threshold {
+            CompactAction::Async
+        } else {
+            CompactAction::Skip
+        };
+    }
     if budget >= config.micro_compact_threshold {
         if config.smart_compact_enabled {
             CompactAction::Smart
@@ -123,7 +132,8 @@ pub fn determine_compact_action(budget: f64, config: &CompactConfig) -> CompactA
 /// - 自动关闭：跳过自动压缩（手动 force 独立）
 /// - force=true：直接 Full
 /// - 驻留字节超限：独立 Full 路径
-/// - 计算 budget_pct：未达 Micro 阈值直接 Skip
+/// - 异步模式不运行 Micro。后台任务由阶段管理，本层只处理强制阈值兜底
+/// - 默认模式计算 budget_pct：未达 Micro 阈值直接 Skip
 /// - 计划只规划一次；`estimated_tokens_saved` 是最终完整渲染后的净收益 G
 /// - 由 [`decision::decide_auto_compact`] 给出 Skip / Deferred / Micro / Full
 /// - 先决定策略，再执行一次提交；Full 路径不再先应用本轮 Micro
@@ -325,6 +335,35 @@ pub async fn run_compact_with_facts_and_resident(
     let compact_action = determine_compact_action(budget_pct, config);
     if compact_action == CompactAction::Skip {
         return skipped_result(before_visible_len);
+    }
+
+    // The standalone engine owns no turn or worker. Soft pressure is handled by
+    // the stage. Never let the legacy planner substitute Micro for a required Full.
+    if config.async_compact_enabled {
+        let mut result = skipped_result(before_visible_len);
+        if pressure.context_window == 0 {
+            return result;
+        }
+        if config.shadow_mode_enabled {
+            result.outcome = CompactOutcome::Shadowed;
+            return result;
+        }
+        if compact_action == CompactAction::Full {
+            return run_full_or_degrade(
+                transcript,
+                llm,
+                config,
+                pressure,
+                consecutive_failures,
+                cwd,
+                FullEscalationReason::ForceThresholdExceeded,
+                before_full_summary,
+                protected,
+                hard_memory,
+            )
+            .await;
+        }
+        return result;
     }
 
     // Smart 已废弃：保留 strategy 兼容值，但复用同一收益准入，禁止先写后判。

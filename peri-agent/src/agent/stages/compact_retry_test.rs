@@ -77,6 +77,7 @@ impl BaseTool for WorkTool {
     }
 }
 
+#[derive(Default)]
 struct SummaryModel {
     paused: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
@@ -150,14 +151,10 @@ async fn make_scenario(
     });
     let turn = session.start_turn();
     let summary = Arc::new(SummaryModel {
-        paused: Default::default(),
-        entered: Default::default(),
-        release: Default::default(),
         failures,
-        calls: AtomicUsize::new(0),
         order: order.clone(),
         cancel: cancel_retry.then(|| turn.cancel_token.clone()),
-        requests: Default::default(),
+        ..Default::default()
     });
     let (bus, handles) = EventBus::new(Default::default());
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
@@ -358,13 +355,7 @@ fn soft_pressure(ctx: &mut StageContext, enabled: bool) {
         .transcript
         .write()
         .append(BaseMessage::human("old instruction"));
-    let usage = peri_model::TokenUsage {
-        input_tokens: 80_000,
-        output_tokens: 0,
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: None,
-    };
-    ctx.compact.token_tracker.write().accumulate(&usage);
+    report_pressure(ctx, 80_000);
 }
 
 async fn compact_step(ctx: &StageContext) -> bool {
@@ -413,6 +404,14 @@ async fn async_compact_slot_keeps_reason_live_and_preserves_tail_on_reload() {
         while !compact_step(&ctx).await {
             tokio::task::yield_now().await;
         }
+        // The post-slot instruction was not covered by this summary. Its next
+        // request must not spend the same-work Full recovery allowance.
+        assert!(ctx
+            .compact
+            .budget_recovery
+            .lock()
+            .begin_request(false, Some(tail))
+            .is_none());
         let _ = reason().await.expect("Reason after activation");
         let active = bound
             .resources
@@ -454,10 +453,10 @@ async fn async_compact_off_and_shadow_do_not_reserve() {
         let transcript = std::mem::take(&mut *ctx.session.transcript.write());
         transcript.flush_persistence().await.expect("flush history");
         let snapshot = bound
-        .resources
-        .load_session_snapshot(&bound.thread_id)
-        .await
-        .expect("read persisted snapshot");
+            .resources
+            .load_session_snapshot(&bound.thread_id)
+            .await
+            .expect("read persisted snapshot");
         assert_eq!(snapshot.payloads.len(), 1);
         assert_eq!(summary.calls.load(Ordering::SeqCst), 0);
     }
@@ -537,4 +536,112 @@ async fn async_compact_turn_exit_leaves_original_history_active() {
         active.payloads[0].as_message().expect("original").content(),
         "old instruction"
     );
+}
+
+fn report_pressure(ctx: &StageContext, input_tokens: u32) {
+    let usage = peri_model::TokenUsage {
+        input_tokens,
+        output_tokens: 0,
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: None,
+    };
+    ctx.compact.token_tracker.write().accumulate(&usage);
+}
+
+#[tokio::test]
+async fn async_compact_bypasses_profitable_micro_at_both_thresholds() {
+    use crate::agent::events::CompactStrategy;
+
+    // Same closed, exposed and recomputable fixture as the positive Micro test.
+    for hard in [false, true] {
+        let (mut ctx, mut events) = super::tests::make_context_with_observe();
+        super::tests::append_compactable_history(&ctx);
+        let _bound = super::tests::confirm_fixture_exposure(&ctx).await;
+        let summary = Arc::new(SummaryModel::default());
+        summary.paused.store(!hard, Ordering::SeqCst);
+        ctx.compact.compact_llm = Some(summary.clone());
+        ctx.compact.context_budget = Some(ContextBudget::new(200_000));
+        ctx.compact.compact_config = Some(CompactConfig {
+            async_compact_enabled: true,
+            micro_compact_stale_steps: 1,
+            ..Default::default()
+        });
+        report_pressure(&ctx, 149_999);
+        assert!(!compact_step(&ctx).await);
+        assert_eq!(ctx.session.transcript.read().entries().len(), 24);
+        report_pressure(&ctx, if hard { 190_000 } else { 150_000 });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            assert_eq!(compact_step(&ctx).await, hard);
+            summary.entered.notified().await;
+        })
+        .await
+        .expect("soft pressure starts a worker, hard pressure runs Full");
+        assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
+        let transcript = ctx.session.transcript.read();
+        assert_eq!(transcript.visible_messages().len(), if hard { 1 } else { 24 });
+        assert_eq!(transcript.full_compaction_committed(), hard);
+        assert!(transcript
+            .entries()
+            .iter()
+            .all(|entry| !transcript.flags(entry.id()).truncated));
+        let starts: Vec<_> = std::iter::from_fn(|| events.try_observe())
+            .filter_map(|event| match event {
+                ObserveEvent::CompactStarted { strategy, .. } => Some(strategy),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [CompactStrategy::Full]);
+        summary.release.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn async_compact_failure_preserves_the_only_foreground_attempt() {
+    use crate::agent::compact_v2::CompactOutcome;
+
+    for consume_below_limit in [true, false] {
+        let (_bound, mut ctx, _, summary, mut events) = make_scenario(2, false).await;
+        soft_pressure(&mut ctx, true);
+        let config = ctx.compact.compact_config.as_mut().expect("config");
+        config.max_consecutive_failures = 1;
+        assert!(!compact_step(&ctx).await);
+        if consume_below_limit {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    tokio::task::yield_now().await;
+                    assert!(!compact_step(&ctx).await);
+                    if std::iter::from_fn(|| events.try_observe()).any(|event| {
+                        matches!(
+                            event,
+                            ObserveEvent::CompactEnded {
+                                outcome: CompactOutcome::FullFailed,
+                                ..
+                            }
+                        )
+                    }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("observe optional worker failure");
+            assert_eq!(
+                ctx.compact
+                    .compact_consecutive_failures
+                    .load(Ordering::Relaxed),
+                0
+            );
+            report_pressure(&ctx, 87_000);
+            assert!(!compact_step(&ctx).await);
+            assert_eq!(ctx.session.transcript.read().entries().len(), 2);
+        }
+        report_pressure(&ctx, 95_000);
+        assert!(compact_step(&ctx).await);
+        assert_eq!(summary.calls.load(Ordering::SeqCst), 3);
+        let transcript = ctx.session.transcript.read();
+        assert_eq!(transcript.visible_messages().len(), 1);
+        assert!(transcript.visible_messages()[0]
+            .content()
+            .contains("RECOVERED"));
+    }
 }
