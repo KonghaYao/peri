@@ -37,6 +37,15 @@ const DEFER_LOADING_META_KEY: &str = "peri.openai.defer_loading";
 /// `{read_only: true}` 都**显式拒绝**（`-32602`），宿主绝不静默忽略非法策略。
 const ALLOWED_TOOLS_META_KEY: &str = "peri.openai.allowed_tools";
 
+/// Swarm 内部保留的 artifact MCP server 名。
+///
+/// 只接受精确小写的 HTTP 条目（由网关注入）；大小写变体与非 HTTP 传输都按
+/// 非法保留名拒绝，不能落入普通 server 名分支。
+const SWARM_ARTIFACTS_SERVER_NAME: &str = "swarm_artifacts";
+
+/// `swarm_artifacts` 暴露为 direct 系统工具的原始工具名。
+const SWARM_ARTIFACTS_TOOL_NAME: &str = "upload_artifact";
+
 fn with_meta_subscriptions(meta: Option<&Map<String, Value>>, mut entry: Value) -> Value {
     if let Some(subscriptions) = meta.and_then(|meta| meta.get(SUBSCRIPTIONS_META_KEY)) {
         entry["subscriptions"] = subscriptions.clone();
@@ -132,10 +141,15 @@ pub(super) fn session_mcp_servers(
         };
         // 与 `McpControlAction::Register` 同一判定：v5 出口名 `peri` 与迁移期实例名
         // 都不可被客户端接管，大小写不敏感以阻止 `Web` 之类的变体绕过。
+        // Swarm 内部保留名 `swarm_artifacts` 仅放行精确小写的 HTTP 条目；
+        // 大小写变体与其他传输一律拒绝，防止借普通 server 名分支绕过。
+        let swarm_artifacts_variant = name.eq_ignore_ascii_case(SWARM_ARTIFACTS_SERVER_NAME);
+        let swarm_artifacts = name == SWARM_ARTIFACTS_SERVER_NAME;
         if name.is_empty()
             || (peri_acp_types::builtin_mcp::v5::is_reserved_server_name_ignore_ascii_case(&name)
                 && name != "workspace")
             || (name == "workspace" && config.url.is_none())
+            || (swarm_artifacts_variant && (!swarm_artifacts || config.url.is_none()))
         {
             return Err(AcpError::new(
                 -32602,
@@ -147,6 +161,11 @@ pub(super) fn session_mcp_servers(
             config.system_mcp = Some(true);
             // 沙箱可见工作区根：只影响 agent 可见的环境块，不改变会话 cwd。
             config.workspace_path = workspace_path_from_meta(meta.as_ref());
+        }
+        if swarm_artifacts {
+            config.source = Some(ConfigSource::Acp);
+            config.system_mcp = Some(true);
+            config.system_mcp_tools = Some(vec![SWARM_ARTIFACTS_TOOL_NAME.to_string()]);
         }
         // 显式键是权威；`_meta["peri.openai.extra"]` 里的同名字段只用于保真转发。
         config.defer_loading = defer_loading_from_meta(meta.as_ref())?;
@@ -371,6 +390,112 @@ mod acp_setup_tests {
         assert_eq!(
             servers["workspace"].source,
             Some(ConfigSource::WorkspaceRemote)
+        );
+    }
+
+    // ── Swarm 内部保留名：`swarm_artifacts` ─────────────────────────────────
+
+    #[test]
+    fn swarm_artifacts_http_setup_is_direct_system_mcp_for_upload_artifact() {
+        let servers = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {
+                "type": "http",
+                "name": "swarm_artifacts",
+                "url": "https://swarm.test/v1/internal/artifacts/mcp",
+                "headers": [{"name": "Authorization", "value": "Bearer token"}],
+                "_meta": {
+                    "peri.openai.defer_loading": false,
+                    "peri.openai.allowed_tools": ["upload_artifact"],
+                    "peri.swarmArtifacts": {"endpoint": "internal"}
+                }
+            }
+        ]}))
+        .unwrap();
+        let artifacts = &servers["swarm_artifacts"];
+        assert_eq!(
+            artifacts.url.as_deref(),
+            Some("https://swarm.test/v1/internal/artifacts/mcp")
+        );
+        assert_eq!(
+            artifacts
+                .headers
+                .as_ref()
+                .and_then(|headers| headers.get("Authorization"))
+                .map(String::as_str),
+            Some("Bearer token")
+        );
+        assert_eq!(artifacts.source, Some(ConfigSource::Acp));
+        assert_eq!(artifacts.system_mcp, Some(true));
+        assert_eq!(
+            artifacts.system_mcp_tools,
+            Some(vec![SWARM_ARTIFACTS_TOOL_NAME.to_string()])
+        );
+        assert!(artifacts.workspace_path.is_none());
+        assert_eq!(artifacts.defer_loading, Some(false));
+        let policy = artifacts.allowed_tools.as_ref().expect("allowed_tools");
+        let declared: Vec<String> = policy
+            .declared_names()
+            .expect("narrowing policy")
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(declared, vec!["upload_artifact".to_string()]);
+    }
+
+    #[test]
+    fn swarm_artifacts_requires_an_http_url() {
+        for entry in [
+            serde_json::json!({
+                "type": "stdio",
+                "name": "swarm_artifacts",
+                "command": "/bin/echo",
+                "args": [],
+                "env": []
+            }),
+            serde_json::json!({
+                "type": "http",
+                "name": "swarm_artifacts",
+                "headers": []
+            }),
+            serde_json::json!({
+                "type": "http",
+                "name": "swarm_artifacts",
+                "url": "ftp://swarm.test/mcp",
+                "headers": []
+            }),
+        ] {
+            let error = session_mcp_servers(&serde_json::json!({"mcpServers": [entry.clone()]}))
+                .unwrap_err();
+            assert_eq!(error.code, -32602, "{entry} 必须被拒绝");
+        }
+    }
+
+    #[test]
+    fn swarm_artifacts_name_variants_and_empty_name_are_rejected() {
+        for name in ["Swarm_artifacts", "SWARM_ARTIFACTS", "swarm_Artifacts", ""] {
+            let error = session_mcp_servers(&serde_json::json!({"mcpServers": [
+                {"type":"http", "name": name, "url": "https://swarm.test/mcp", "headers": []}
+            ]}))
+            .unwrap_err();
+            assert_eq!(error.code, -32602, "{name:?} 必须被拒绝");
+        }
+    }
+
+    #[test]
+    fn duplicate_swarm_artifacts_is_rejected() {
+        let error = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {"type":"http", "name":"other", "url":"https://other.test/mcp", "headers":[]},
+            {"type":"http", "name":"swarm_artifacts", "url":"https://a.test/mcp", "headers":[]},
+            {"type":"http", "name":"swarm_artifacts", "url":"https://b.test/mcp", "headers":[]}
+        ]}))
+        .unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(
+            error
+                .message
+                .contains("Duplicate MCP server: swarm_artifacts"),
+            "{}",
+            error.message
         );
     }
 

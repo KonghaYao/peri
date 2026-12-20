@@ -34,6 +34,7 @@ use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::SwarmService;
 
 mod allowed_tools;
+mod artifacts;
 mod direct_tools;
 mod session_host;
 
