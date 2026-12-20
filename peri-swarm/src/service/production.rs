@@ -23,8 +23,8 @@ use crate::service::{environments, usage};
 use crate::store::{store_failure, SwarmStore};
 
 use super::{
-    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    SessionUpdateCommand, SwarmService,
+    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EnvironmentFileStream,
+    EventSubscription, SessionUpdateCommand, SwarmService,
 };
 use crate::dispatch::SessionCommands;
 
@@ -322,6 +322,20 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
             self.sandbox.as_ref(),
             environment_id,
             &window,
+        )
+        .await
+    }
+
+    async fn download_environment_file(
+        &self,
+        environment_id: &str,
+        path: &str,
+    ) -> Result<EnvironmentFileStream, SwarmError> {
+        environments::download_file(
+            self.store.as_ref(),
+            self.sandbox.as_ref(),
+            environment_id,
+            path,
         )
         .await
     }

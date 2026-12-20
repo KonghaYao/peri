@@ -17,7 +17,7 @@ use super::maintenance::{self, Maintenance, MaintenanceOptions};
 use super::modes::{self, Assembly, SessionHostStop, StartupCheck};
 use super::supervise::{signal_outcome, NamedTask, TaskRole, TaskSet};
 use super::{bind_listener, signal, stores, vaults, BootstrapConfig, BootstrapError};
-use crate::http::{build_router, AppState};
+use crate::http::{artifact_router, gateway_router, AppState};
 use crate::store::process_lock::{self, ProcessLock};
 use crate::store::{SwarmStateStoreConfig, SwarmStore};
 
@@ -137,20 +137,44 @@ where
         None => None,
     };
     let stores = stores::Stores::open(&config).await?;
+    let artifact_store: Arc<dyn SwarmStore> = stores.state.clone();
+    let artifacts = match build_artifacts(&config, artifact_store) {
+        Ok(artifacts) => artifacts,
+        Err(error) => return stores.close(Err(error)).await,
+    };
     let shutdown = CancellationToken::new();
+    // The ACP client always uses HTTP loopback, even when the public
+    // gateway uses Vault TLS, IPv6 or a specific non-loopback interface.
+    let (artifact_listener, internal_base_url) = if artifacts.is_some() {
+        match bind_listener(([127, 0, 0, 1], 0).into()).await {
+            Ok((tcp, addr)) => (Some(tcp), Some(format!("http://{addr}"))),
+            Err(error) => return stores.close(Err(error)).await,
+        }
+    } else {
+        (None, None)
+    };
 
     let assembly = match mode {
         LaunchMode::Mini => modes::assemble_mini(
             &config,
             &stores,
             vault_runtime,
+            artifacts.clone(),
+            internal_base_url,
             shutdown.clone(),
             lock_failed.clone(),
         ),
         #[cfg(feature = "rivet")]
         LaunchMode::Cluster { token } => {
-            match modes::assemble_cluster(&config, &stores, vault_runtime, token, shutdown.clone())
-            {
+            match modes::assemble_cluster(
+                &config,
+                &stores,
+                vault_runtime,
+                artifacts.clone(),
+                internal_base_url,
+                token,
+                shutdown.clone(),
+            ) {
                 Ok(assembly) => assembly,
                 Err(error) => return stores.close(Err(error)).await,
             }
@@ -221,12 +245,23 @@ where
             Arc::clone(&store),
             config.vaults.key().cloned(),
         )));
+    if let Some(artifacts) = artifacts {
+        state = state.with_artifacts(artifacts);
+    }
     if let Some(passthrough) = config.openai_passthrough.clone() {
         state = state.with_openai_passthrough(passthrough);
     }
     #[cfg(feature = "telemetry")]
     let state = state.with_optional_telemetry(env.telemetry);
-    let router = super::ingress::with_drain(build_router(state), shutdown.clone());
+    if let Some(tcp) = artifact_listener {
+        let internal = super::ingress::with_drain(artifact_router(state.clone()), shutdown.clone());
+        tasks.spawn(
+            "artifact MCP loopback",
+            TaskRole::Required(BootstrapError::Gateway),
+            vaults::serve_gateway(tcp, internal, None, shutdown.clone()),
+        );
+    }
+    let router = super::ingress::with_drain(gateway_router(state), shutdown.clone());
 
     let gateway_component = if mini {
         "swarm mini gateway"
@@ -307,6 +342,26 @@ where
     outcome = outcome.and(tasks.drain_all().await);
 
     stores.close(outcome).await
+}
+
+/// Build the artifact service once at startup. `None` is the explicit
+/// "artifacts not configured" state that keeps the four routes at
+/// `503 storage_unavailable`; a configured backend that fails to initialize
+/// fails startup instead of serving a half-built store.
+fn build_artifacts(
+    config: &BootstrapConfig,
+    store: Arc<dyn SwarmStore>,
+) -> Result<Option<Arc<crate::artifacts::ArtifactService>>, BootstrapError> {
+    let Some(artifact_config) = config.artifacts.as_ref() else {
+        return Ok(None);
+    };
+    let blobs = crate::artifacts::OpenDalBlobs::from_config(artifact_config)
+        .map_err(|error| BootstrapError::Artifacts(error.to_string()))?;
+    Ok(Some(Arc::new(crate::artifacts::ArtifactService::new(
+        store,
+        Arc::new(blobs),
+        crate::artifacts::ArtifactOptions::from_config(artifact_config),
+    ))))
 }
 
 /// The shared bind warning: without a Vault key, a non-loopback gateway has no

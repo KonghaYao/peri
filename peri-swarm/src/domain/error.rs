@@ -21,6 +21,24 @@ pub enum ErrorKind {
     Unavailable,
     BadGateway,
     TooManyRequests,
+    RangeNotSatisfiable,
+}
+
+// Internal Debug and source chains retain the backend error. Public responses
+// use only the controlled message, error code and details.
+#[derive(Clone, Debug)]
+struct Diagnostic(std::sync::Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for Diagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 /// One Swarm failure. Messages are repository-controlled and never echo credentials.
@@ -31,6 +49,8 @@ pub struct SwarmError {
     code: ErrorCode,
     message: String,
     details: Value,
+    #[source]
+    diagnostic: Option<Diagnostic>,
 }
 
 impl SwarmError {
@@ -41,7 +61,16 @@ impl SwarmError {
             code,
             message: message.into(),
             details: Value::Null,
+            diagnostic: None,
         }
+    }
+
+    pub(crate) fn with_source(
+        mut self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        self.diagnostic = Some(Diagnostic(std::sync::Arc::new(source)));
+        self
     }
 
     #[must_use]
@@ -780,6 +809,58 @@ impl SwarmError {
             "param": format!("target.environment.{field}"),
             "supported": false,
         }))
+    }
+
+    /// Session artifact row does not exist in the addressed session.
+    #[must_use]
+    pub fn unknown_artifact() -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::UnknownArtifact,
+            "artifact not found",
+        )
+    }
+
+    /// An idempotency key was reused with a different artifact definition.
+    #[must_use]
+    pub fn artifact_conflict() -> Self {
+        Self::new(
+            ErrorKind::Conflict,
+            ErrorCode::ArtifactConflict,
+            "artifact conflicts with an existing artifact",
+        )
+    }
+
+    /// The blob store could not answer. Internal details stay in logs; the
+    /// response never names a path, bucket or credential.
+    #[must_use]
+    pub fn storage_unavailable(operation: &'static str) -> Self {
+        tracing::warn!(operation, "artifact blob storage is unavailable");
+        Self::new(
+            ErrorKind::Unavailable,
+            ErrorCode::StorageUnavailable,
+            "artifact storage is unavailable",
+        )
+    }
+
+    /// A `Range` header could not be satisfied for the stored blob.
+    #[must_use]
+    pub fn invalid_range() -> Self {
+        Self::new(
+            ErrorKind::RangeNotSatisfiable,
+            ErrorCode::InvalidRange,
+            "requested range is not satisfiable",
+        )
+    }
+
+    /// An uploaded artifact exceeded the configured size limit.
+    #[must_use]
+    pub fn artifact_too_large(limit: u64) -> Self {
+        Self::new(
+            ErrorKind::PayloadTooLarge,
+            ErrorCode::RequestTooLarge,
+            format!("artifact body exceeds {limit} bytes"),
+        )
     }
 
     /// The Agents registry (Agents/templates/automations) is not usable.

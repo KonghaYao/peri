@@ -11,6 +11,7 @@
 //! session connection. There is one production implementation now.
 
 mod agents;
+mod artifacts;
 mod automations;
 mod memory;
 mod postgres;
@@ -18,6 +19,7 @@ mod templates;
 mod vaults;
 
 pub use agents::AgentStore;
+pub use artifacts::ArtifactStore;
 pub use automations::{AutomationStore, DeliveryBinding};
 pub use templates::TemplateStore;
 pub use vaults::VaultStore;
@@ -430,12 +432,18 @@ pub struct SwarmBindingRow {
 /// Session writes are scoped by `logical_id`. Deployment-level Vaults,
 /// reusable Agents, environment templates and Automations use narrow views
 /// ([`VaultStore`], [`AgentStore`], [`TemplateStore`], [`AutomationStore`])
+/// over the same state and transactions. Session artifacts use [`ArtifactStore`]
 /// over the same state and transactions. Implementations must surface conflicts
 /// instead of silently overwriting rows.
 #[async_trait]
 pub trait SwarmStore: Send + Sync {
     fn swarm_vaults(&self) -> Result<&dyn VaultStore, crate::vaults::VaultError> {
         Err(crate::vaults::VaultError::Unavailable)
+    }
+
+    /// Session artifact metadata over the same state and transactions.
+    fn swarm_artifacts(&self) -> Result<&dyn ArtifactStore, StoreError> {
+        Err(StoreError::Unsupported("session artifacts".to_owned()))
     }
 
     /// Reusable Agents over the same state and transactions.

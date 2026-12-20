@@ -25,6 +25,9 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
                 sandbox: None,
                 capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
                 vaults: Default::default(),
+                artifacts: None,
+                internal_base_url: None,
+                artifact_mcp_key: None,
             },
         )
         .defer_turn_execution(),
@@ -500,6 +503,7 @@ async fn idle_mq_dispatch_produces_a_turn() {
             instructions: None,
             mcp_tools: Vec::new(),
             workspace: None,
+            artifacts_mcp: None,
             root_session_id: uuid(40),
             session_resources: None,
         },
@@ -565,6 +569,9 @@ async fn model_unavailable_is_a_diagnosable_error() {
             sandbox: None,
             capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
+            artifacts: None,
+            internal_base_url: None,
+            artifact_mcp_key: None,
         },
     )
     .defer_turn_execution();

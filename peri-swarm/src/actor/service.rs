@@ -84,8 +84,8 @@ use super::reader::{
     ApprovalClaim, ApprovalCompletion, ApprovalReceipt, ItemLog, SteerReservation, TurnOutcome,
 };
 use super::runtime::{
-    local_session_store, records_from, AcpChild, ChildConfig, ChildError, ChildShutdown,
-    SessionStoreDeployment, SubagentReader, WORKSPACE_MCP_SERVER_NAME,
+    local_session_store, records_from, AcpChild, ArtifactsMcpBinding, ChildConfig, ChildError,
+    ChildShutdown, SessionStoreDeployment, SubagentReader,
 };
 use super::vault_mount::{
     is_vault_session, stop_unconfirmed, VaultHold, VaultHostEntry, VaultLive, VaultRuntimeConfig,
@@ -164,6 +164,21 @@ struct SpawnRequest<'a> {
     instructions: Option<String>,
     mcp_tools: &'a [McpToolSpec],
     workspace: Option<&'a SandboxMcpBinding>,
+    root_session_id: String,
+}
+
+/// Per-child inputs shared by the create and reattach paths.
+///
+/// The create path fills it from the validated request; reattach fills it from
+/// the persisted row. Service-owned fields are layered on in
+/// [`AcpSwarmService::child_config`].
+struct ChildSpec<'a> {
+    logical_id: &'a LogicalId,
+    cwd: PathBuf,
+    model: Option<String>,
+    instructions: Option<String>,
+    mcp_tools: Vec<McpToolSpec>,
+    workspace: Option<SandboxMcpBinding>,
     root_session_id: String,
 }
 
@@ -663,30 +678,50 @@ impl AcpSwarmService {
     /// Keeping one constructor is what makes the shared session-store handle
     /// reach both paths; a second literal could silently fall back to opening a
     /// per-child store.
-    fn child_config(
-        &self,
-        cwd: PathBuf,
-        model: Option<String>,
-        instructions: Option<String>,
-        mcp_tools: Vec<McpToolSpec>,
-        workspace: Option<SandboxMcpBinding>,
-        root_session_id: String,
-    ) -> ChildConfig {
+    fn child_config(&self, spec: ChildSpec<'_>) -> ChildConfig {
         let session_store = self.session_store();
         ChildConfig {
             capability_profile: self.config.capability_profile,
-            cwd,
+            cwd: spec.cwd,
             session_store,
             machine_id: self.config.machine_id,
             workspace_root: self.config.workspace_root.clone(),
             settings_json: self.config.settings_json.clone(),
-            model,
-            instructions,
-            mcp_tools,
-            workspace,
-            root_session_id,
+            model: spec.model,
+            instructions: spec.instructions,
+            mcp_tools: spec.mcp_tools,
+            workspace: spec.workspace,
+            artifacts_mcp: self.artifacts_mcp(spec.logical_id, &spec.root_session_id),
+            root_session_id: spec.root_session_id,
             session_resources: self.session_resources.as_ref().map(Arc::clone),
         }
+    }
+
+    /// Mint a fresh per-session artifact token for one host attach. Injection
+    /// requires an artifact backend, the gateway's reachable internal base URL
+    /// and the deployment-derived signing key.
+    fn artifacts_mcp(
+        &self,
+        logical_id: &LogicalId,
+        root_session_id: &str,
+    ) -> Option<ArtifactsMcpBinding> {
+        self.config.artifacts.as_ref()?;
+        let base = self.config.internal_base_url.as_deref()?;
+        let Some(key) = self.config.artifact_mcp_key.as_ref() else {
+            tracing::warn!(
+                logical_id = logical_id.as_str(),
+                "artifacts are configured without an artifact MCP signing key; skipping injection"
+            );
+            return None;
+        };
+        Some(ArtifactsMcpBinding {
+            url: format!(
+                "{}{}",
+                base.trim_end_matches('/'),
+                crate::artifacts::mcp::ROUTE_PATH
+            ),
+            token: key.mint(logical_id, root_session_id),
+        })
     }
 
     /// Attach the persisted identity on an explicit interaction. A lost
@@ -857,6 +892,12 @@ impl AcpSwarmService {
 #[cfg(test)]
 #[path = "service/activity_test.rs"]
 mod activity_test;
+#[cfg(test)]
+#[path = "service/artifacts_mcp_test.rs"]
+mod artifacts_mcp_test;
+#[cfg(test)]
+#[path = "service/reserved_labels_test.rs"]
+mod reserved_labels_test;
 #[cfg(test)]
 #[path = "service/retirement_test.rs"]
 mod retirement_test;

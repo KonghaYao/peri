@@ -1,13 +1,14 @@
 //! Sandbox service client checks. Pure checks plus local HTTP fixtures; the
 //! end-to-end actor path is exercised by `tests/it/openai_environments_test.rs`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use peri_sandbox_protocol::WORKSPACE_HEADER;
@@ -67,6 +68,13 @@ fn debug_never_renders_the_outer_token() {
     assert!(rendered.contains("SandboxClientConfig"));
 }
 
+#[derive(Clone)]
+struct FileReply {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
 #[derive(Default)]
 struct Stub {
     status: u16,
@@ -77,6 +85,7 @@ struct Stub {
     /// Fail this many stop requests before answering with `status`.
     stop_failures: Mutex<u32>,
     seen: Mutex<Vec<(String, Option<String>)>>,
+    file: Option<FileReply>,
 }
 
 impl Stub {
@@ -182,6 +191,25 @@ async fn delete(
     stub.response(&id)
 }
 
+async fn file(
+    State(stub): State<Arc<Stub>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let path = query.get("path").cloned().unwrap_or_default();
+    stub.record(format!("GET /v1/sandboxes/{id}/file?path={path}"), &headers);
+    let Some(reply) = &stub.file else {
+        return stub.response(&id);
+    };
+    (
+        StatusCode::from_u16(reply.status).unwrap_or(StatusCode::OK),
+        [(header::CONTENT_TYPE, reply.content_type)],
+        reply.body.clone(),
+    )
+        .into_response()
+}
+
 async fn start_stub(stub: Arc<Stub>) -> String {
     let router = Router::new()
         .route(
@@ -189,6 +217,7 @@ async fn start_stub(stub: Arc<Stub>) -> String {
             put(create).get(describe).delete(delete),
         )
         .route("/v1/sandboxes/{id}/stop", post(stop))
+        .route("/v1/sandboxes/{id}/file", get(file))
         .with_state(stub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -511,4 +540,85 @@ async fn close_with_retry_treats_a_lost_sandbox_as_released() {
         .await
         .expect("an environment the service lost has no running sandbox");
     assert_eq!(stop_calls(&stub), 1);
+}
+
+#[tokio::test]
+async fn open_file_streams_raw_bytes_with_the_relative_path_and_outer_bearer() {
+    let body = b"streamed file bytes".to_vec();
+    let stub = Arc::new(Stub {
+        file: Some(FileReply {
+            status: 200,
+            content_type: "application/octet-stream",
+            body: body.clone(),
+        }),
+        ..Stub::default()
+    });
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = SandboxClient::new(config(&base_url));
+
+    let mut stream = client
+        .open_file(ENV, "sub/report.txt")
+        .await
+        .expect("open file");
+    let mut received = Vec::new();
+    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+        received.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(received, body);
+
+    let seen = stub.seen.lock().expect("stub lock").clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].0,
+        format!("GET /v1/sandboxes/{}/file?path=sub/report.txt", id())
+    );
+    assert_eq!(seen[0].1, Some(format!("Bearer {OUTER_TOKEN}")));
+}
+
+#[tokio::test]
+async fn open_file_keeps_sandbox_404_distinct_from_file_404_and_rejection_statuses() {
+    let sandbox_missing = "urn:peri:sandbox:problem:sandbox-not-found";
+    let cases = [
+        (404, json!({"type": sandbox_missing}), None),
+        (
+            404,
+            json!({"type": "urn:peri:sandbox:problem:file-not-found"}),
+            Some((404, "file-not-found")),
+        ),
+        (
+            413,
+            json!({"type": "urn:peri:sandbox:problem:file-too-large"}),
+            Some((413, "file-too-large")),
+        ),
+    ];
+    for (status, body, expected) in cases {
+        let stub = Arc::new(Stub {
+            status,
+            body,
+            ..Stub::default()
+        });
+        let base_url = start_stub(stub).await;
+        let client = SandboxClient::new(config(&base_url));
+        let error = match client.open_file(ENV, "missing.txt").await {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error,
+        };
+        match expected {
+            None => assert!(matches!(error, SandboxClientError::NotFound), "{error:?}"),
+            Some((status, expected_code)) => assert!(
+                matches!(
+                    error,
+                    SandboxClientError::Rejected { status: actual, ref code, .. }
+                        if actual == status && code.as_str() == expected_code
+                ),
+                "{error:?}"
+            ),
+        }
+    }
+
+    let client = SandboxClient::new(config("http://127.0.0.1:9"));
+    assert!(matches!(
+        client.open_file_in_sandbox("not-a-sandbox", "a.txt").await,
+        Err(SandboxClientError::Invalid(_))
+    ));
 }

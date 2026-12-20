@@ -32,6 +32,62 @@ async fn install_v3(fixture: &TestSchema) {
     pool.close().await;
 }
 
+async fn install_v4(fixture: &TestSchema) {
+    let pool = fixture.pool().await;
+    let mut tx = pool.begin().await.expect("v4 transaction");
+    create_v1_schema(&mut tx).await.expect("v1 DDL");
+    vault_schema::create(&mut tx).await.expect("Vault DDL");
+    swarm_v3_schema::create(&mut tx).await.expect("v3 DDL");
+    swarm_v4_schema::create(&mut tx).await.expect("v4 DDL");
+    sqlx::query(PIN_VERSION_SQL)
+        .bind(4)
+        .bind(SWARM_STATE_ENGINE)
+        .bind(SWARM_STATE_CONTRACT)
+        .bind(LEGACY_CREATED_AT)
+        .execute(&mut *tx)
+        .await
+        .expect("登记 v4");
+    tx.commit().await.expect("提交 v4 fixture");
+    pool.close().await;
+}
+
+/// The v5 verifier compares against these exact catalog collation names:
+/// unqualified TEXT columns carry the server `default` collation
+/// (attcollation = 100), only `artifact_id` is pinned to `C`, and jsonb/int8
+/// columns have no collation at all.
+async fn assert_v5_catalog_collations(fixture: &TestSchema) {
+    let pool = fixture.pool().await;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.attname::text, COALESCE(c.collname, '') AS collation
+         FROM pg_catalog.pg_attribute a
+         JOIN pg_catalog.pg_class t ON t.oid = a.attrelid
+         LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation
+         WHERE t.relnamespace = pg_catalog.current_schema()::regnamespace
+           AND t.relname = 'swarm_artifacts'
+           AND a.attnum > 0 AND NOT a.attisdropped
+         ORDER BY a.attnum",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("v5 column collations");
+    pool.close().await;
+    let expected: Vec<(String, String)> = [
+        ("artifact_id", "C"),
+        ("logical_id", "default"),
+        ("name", "default"),
+        ("sha256", "default"),
+        ("metadata_json", ""),
+        ("source", "default"),
+        ("created_at", ""),
+        ("expires_at", ""),
+        ("idempotency_key", "default"),
+    ]
+    .into_iter()
+    .map(|(name, collation)| (name.to_owned(), collation.to_owned()))
+    .collect();
+    assert_eq!(rows, expected);
+}
+
 async fn column_exists(fixture: &TestSchema, column: &str) -> bool {
     let pool = fixture.pool().await;
     let exists: bool = sqlx::query_scalar(
@@ -80,27 +136,52 @@ async fn constraint_exists(fixture: &TestSchema, name: &str) -> bool {
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn fresh_open_installs_v4_and_verify_only_does_not_change_schema() {
+async fn fresh_open_installs_v5_and_verify_only_does_not_change_schema() {
     let fixture = TestSchema::create_required().await;
     let store = fixture.store().await;
     assert_eq!(
         fixture.meta().await,
-        [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     assert!(column_exists(&fixture, "agent_id").await);
     assert!(column_exists(&fixture, "agent_json").await);
     assert!(index_exists(&fixture).await);
     assert!(constraint_exists(&fixture, swarm_v4_schema::AGENT_ID_CHECK).await);
     assert!(constraint_exists(&fixture, swarm_v4_schema::AGENT_JSON_CHECK).await);
+    assert_v5_catalog_collations(&fixture).await;
     store.close().await.expect("close current store");
 
     let before = fixture.relations().await;
     let current = SwarmStateStore::open_existing_current(&fixture.config())
         .await
-        .expect("verify-only open of v4");
+        .expect("verify-only open of v5");
     current.close().await.expect("close verify-only store");
     assert_eq!(fixture.relations().await, before);
+    assert_eq!(fixture.meta().await[0].0, 5);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn v4_open_installs_v5_artifacts_with_default_text_collations() {
+    let fixture = TestSchema::create_required().await;
+    install_v4(&fixture).await;
     assert_eq!(fixture.meta().await[0].0, 4);
+    let store = fixture.store().await;
+    assert_eq!(
+        fixture.meta().await,
+        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+    );
+    assert!(
+        fixture
+            .relations()
+            .await
+            .iter()
+            .any(|(kind, name)| kind == "r" && name == "swarm_artifacts"),
+        "v4 → v5 must install swarm_artifacts"
+    );
+    assert_v5_catalog_collations(&fixture).await;
+    store.close().await.expect("close");
     fixture.close().await;
 }
 
@@ -125,7 +206,7 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
 
         let store = SwarmStateStore::open(&fixture.config())
             .await
-            .expect("migrate to v4");
+            .expect("migrate to v5");
         let row = store
             .swarm_get_session("legacy")
             .await
@@ -169,7 +250,8 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
             "backfilled rows are visible"
         );
         store.close().await.expect("close");
-        assert_eq!(fixture.meta().await[0].0, 4);
+        assert_eq!(fixture.meta().await[0].0, 5);
+        assert_v5_catalog_collations(&fixture).await;
         let pool = fixture.pool().await;
         let created: String = sqlx::query_scalar("SELECT created_at FROM swarm_meta")
             .fetch_one(&pool)
@@ -229,7 +311,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
         .fetch_all(&pool)
         .await
         .expect("update count");
-    assert_eq!(updates, [4], "3→4 advances the identity row once");
+    assert_eq!(updates, [5], "3→5 advances the identity row once");
     let nulls: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM swarm_sessions WHERE agent_id IS NULL OR agent_json IS NULL",
     )
@@ -239,7 +321,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
     assert_eq!(nulls, 0);
     assert_eq!(
         fixture.meta().await,
-        [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     a.close().await.expect("close A");
     b.close().await.expect("close B");
@@ -337,7 +419,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
             matches!(error, SwarmStateError::Schema(ref detail) if detail.contains(expected)),
             "{error:?} (expected {expected})"
         );
-        assert_eq!(fixture.meta().await[0].0, 4);
+        assert_eq!(fixture.meta().await[0].0, 5);
         fixture.close().await;
     }
 
@@ -417,5 +499,27 @@ async fn v4_snapshot_round_trips_typed_attributes_and_rejects_bad_json() {
     let read = store.swarm_get_session("saved").await;
     assert!(read.is_err(), "an unknown enum value must fail closed");
     store.close().await.expect("close");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn v5_rejects_weakened_artifact_name_check() {
+    let fixture = TestSchema::create_required().await;
+    fixture.store().await.close().await.expect("close v5");
+    fixture
+        .execute(
+            "ALTER TABLE swarm_artifacts DROP CONSTRAINT swarm_artifacts_name_check, \
+         ADD CONSTRAINT swarm_artifacts_name_check CHECK \
+         (octet_length(name) >= 1 OR octet_length(name) <= 255)",
+        )
+        .await;
+    let error = SwarmStateStore::open_existing_current(&fixture.config())
+        .await
+        .expect_err("weakened CHECK must fail verification");
+    assert!(
+        error.to_string().contains("swarm_artifacts_name_check"),
+        "{error}"
+    );
     fixture.close().await;
 }

@@ -258,6 +258,7 @@ impl AcpChild {
                 cwd,
                 root,
                 config.workspace.as_ref(),
+                config.artifacts_mcp.as_ref(),
                 &config.mcp_tools,
             );
             let result = self.client.send_request("session/resume", params).await;
@@ -304,7 +305,13 @@ impl AcpChild {
         self.client
             .send_request(
                 "session/new",
-                session_new_params(cwd, meta, config.workspace.as_ref(), &config.mcp_tools),
+                session_new_params(
+                    cwd,
+                    meta,
+                    config.workspace.as_ref(),
+                    config.artifacts_mcp.as_ref(),
+                    &config.mcp_tools,
+                ),
             )
             .await
             .map_err(ChildError::rpc)

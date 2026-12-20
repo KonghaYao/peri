@@ -214,6 +214,8 @@ async fn mini_rechecks_cron_even_when_pending_tasks_is_zero() {
         for answer in [
             Ok(json!({ "active": true })),
             Err(AcpError::new(-32603, "resource unavailable")),
+            Ok(json!({ "active": true })),
+            Err(AcpError::new(-32603, "resource unavailable")),
             Ok(json!({})),
             Ok(json!({ "active": false })),
         ] {
@@ -228,7 +230,20 @@ async fn mini_rechecks_cron_even_when_pending_tasks_is_zero() {
         }
     });
 
-    assert_eq!(fixture.runtime.pending_background(), 0);
+    let mut runtime =
+        SessionRuntime::new(Arc::clone(&fixture.runtime.child), Arc::clone(&fixture.log));
+    runtime.artifact_expires_at = Some(1);
+    let runtime = Arc::new(runtime);
+    fixture.service.publish_runtime(Arc::clone(&runtime));
+    // Renewal cannot replace a host with active or unconfirmed cron.
+    for _ in 0..2 {
+        assert!(fixture.service.ensure_live(&logical_id()).await.unwrap());
+        assert!(Arc::ptr_eq(
+            &runtime,
+            &fixture.service.slot_for(&logical_id()).unwrap()
+        ));
+    }
+    assert_eq!(runtime.pending_background(), 0);
     let blockers = expect_blocked(idle(&fixture.service).await);
     assert!(blockers.active_cron);
     assert_eq!(blockers.describe()["activeCron"], true);
@@ -738,4 +753,34 @@ impl AcpSwarmService {
         )));
         log
     }
+}
+
+#[tokio::test]
+async fn expired_artifact_binding_replaces_only_idle_confirmed_hosts() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    let service = &fixture.service;
+    let id = logical_id();
+    assert!(!fixture.runtime.artifact_refresh_due());
+    let mut runtime =
+        SessionRuntime::new(Arc::clone(&fixture.runtime.child), Arc::clone(&fixture.log));
+    runtime.artifact_expires_at = Some(crate::domain::official::unix_now() + 7200);
+    assert!(!runtime.artifact_refresh_due());
+    runtime.artifact_expires_at = Some(crate::domain::official::unix_now() + 60);
+    assert!(runtime.artifact_refresh_due());
+    runtime.artifact_expires_at = Some(1);
+    let runtime = Arc::new(runtime);
+    service.publish_runtime(Arc::clone(&runtime));
+    let (background, worker) = answer_background_probes(Arc::clone(&fixture.server));
+    background.set(1);
+    runtime.set_pending_background(1);
+    assert!(service.ensure_live(&id).await.unwrap());
+    assert!(service.is_live(&id));
+    background.set(0);
+    let error = service
+        .ensure_live(&id)
+        .await
+        .expect_err("cannot replace unconfirmed host");
+    assert_eq!(error.details()["reason"], "stop_unconfirmed");
+    assert!(!service.is_live(&id));
+    worker.abort();
 }

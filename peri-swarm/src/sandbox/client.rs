@@ -21,6 +21,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bytes::Bytes;
+use futures::Stream;
 use serde::Deserialize;
 use url::Url;
 
@@ -429,6 +431,35 @@ impl SandboxClient {
         window: &EnvironmentFilesWindow,
     ) -> Result<SandboxFilePage, SandboxClientError> {
         self.native_list_files(logical_env_id, window).await
+    }
+
+    /// 流式读取环境工作区内的一个文件。
+    ///
+    /// 线协议：`GET /v1/sandboxes/{id}/file?path=`，`path` 是工作区相对路径
+    /// （空或以 `/` 开头由服务拒绝）；响应体是原始字节
+    /// （`application/octet-stream`），这里不整体缓冲。
+    pub async fn open_file(
+        &self,
+        logical_env_id: &str,
+        path: &str,
+    ) -> Result<
+        impl Stream<Item = Result<Bytes, SandboxClientError>> + Send + 'static,
+        SandboxClientError,
+    > {
+        self.native_open_file(&native::sandbox_id(logical_env_id), path)
+            .await
+    }
+
+    /// 用持久绑定中的 `sandbox_id` 打开文件流；调用方已校验环境绑定。
+    pub(crate) async fn open_file_in_sandbox(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+    ) -> Result<
+        impl Stream<Item = Result<Bytes, SandboxClientError>> + Send + 'static,
+        SandboxClientError,
+    > {
+        self.native_open_file(sandbox_id, path).await
     }
 
     /// 发送已配置认证的请求；仅将服务的资源缺失错误映射为 `NotFound`。

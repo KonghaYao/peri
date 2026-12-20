@@ -138,7 +138,96 @@ async fn a_session_without_tools_starts_no_mcp_traffic() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_caller_label_workspace_is_injected_instead_of_rejected() {
+async fn caller_reserved_labels_are_rejected_on_a_none_environment() {
+    clear_telemetry_env();
+    let (url, stub) = start_mcp_stub(false).await;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let harness = Harness::new(store_path(&workspace));
+
+    for (index, label) in [
+        "workspace",
+        "Workspace",
+        "WORKSPACE",
+        "peri",
+        "Peri",
+        "PERI",
+        "swarm_artifacts",
+        "Swarm_Artifacts",
+        "SWARM_ARTIFACTS",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let logical_id = format!("agent-reserved-none-{index}");
+        let (status, body) = harness
+            .create_session(
+                &logical_id,
+                json!({
+                    "environment": { "type": "none" },
+                    "tools": [mcp_tool(label, &url, "Bearer caller-token")]
+                }),
+            )
+            .await;
+        assert!(
+            status.is_client_error(),
+            "{label} must be rejected as 4xx: {status} {body}"
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!("identity_conflict"),
+            "{label}: {body}"
+        );
+        assert_eq!(
+            body["error"]["details"]["field"],
+            json!("tools[0].server_label"),
+            "{label}: {body}"
+        );
+        assert_eq!(
+            body["error"]["details"]["serverLabel"],
+            json!(label),
+            "{label}: {body}"
+        );
+        assert_eq!(
+            body["error"]["details"]["reason"],
+            json!("reserved_server_label"),
+            "{label}: {body}"
+        );
+        assert!(
+            !body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("workspace"),
+            "the error must not name the internal workspace binding: {body}"
+        );
+    }
+
+    // `agent.tools` goes through the same reserved-name gate with its own path.
+    let (status, body) = harness
+        .create_session(
+            "agent-reserved-none-nested",
+            json!({
+                "environment": { "type": "none" },
+                "agent": {"tools": [mcp_tool("Peri", &url, "Bearer caller-token")]}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"]["details"]["field"],
+        json!("agent.tools[0].server_label"),
+        "{body}"
+    );
+    assert_eq!(
+        stub.request_count(),
+        0,
+        "rejected labels never reach an MCP server: {:?}",
+        stub.methods()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_label_near_a_reserved_name_is_still_injected() {
     clear_telemetry_env();
     let (url, stub) = start_mcp_stub(false).await;
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -146,31 +235,27 @@ async fn a_caller_label_workspace_is_injected_instead_of_rejected() {
 
     let (status, body) = harness
         .create_session(
-            "agent-s8a2-workspace-label",
-            json!({"agent": {"tools": [mcp_tool("workspace", &url, "Bearer caller-workspace")]}}),
+            "agent-s8a2-workspace-companion",
+            json!({"agent": {"tools": [mcp_tool("workspace-companion", &url, "Bearer caller-workspace")]}}),
         )
         .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "`workspace` is a caller label, not an API-level error: {body}"
-    );
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
     assert_eq!(body["created"], json!(true), "{body}");
     assert!(
         wait_for_handshake(&stub, Duration::from_secs(30))
             .await
             .is_some(),
-        "the declared workspace server was never initialized: {:?}",
+        "the declared server was never initialized: {:?}",
         stub.methods()
     );
     assert!(
         wait_for_method(&stub, "tools/list", Duration::from_secs(30)).await,
-        "the declared workspace server was never discovered: {:?}",
+        "the declared server was never discovered: {:?}",
         stub.methods()
     );
     let handshake = wait_for_handshake(&stub, Duration::from_secs(1))
         .await
-        .expect("workspace handshake");
+        .expect("workspace-companion handshake");
     assert_eq!(
         handshake.header("authorization"),
         Some("Bearer caller-workspace")

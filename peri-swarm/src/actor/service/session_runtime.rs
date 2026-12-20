@@ -13,6 +13,7 @@ pub(crate) struct SessionRuntime {
     pub(super) child: Arc<AcpChild>,
     pub(super) log: Arc<ItemLog>,
     pub(super) vault: Option<VaultLive>,
+    pub(super) artifact_expires_at: Option<i64>,
     /// The host's last reported `pendingTasks` snapshot (subagents and other
     /// work that only this host can finish). `0` after a new turn starts; a new
     /// host starts at `0` because it owns no background work yet.
@@ -53,12 +54,43 @@ impl SessionRuntime {
             child,
             log,
             vault: None,
+            artifact_expires_at: None,
             pending_background: AtomicU64::new(0),
             #[cfg(test)]
             vault_marker: false,
             gate,
             #[cfg(test)]
             steer_waiting: tokio::sync::Notify::new(),
+        }
+    }
+
+    // ACP headers are fixed at attach. Refresh an idle generation before
+    // admitting new work in the last hour, including hosts with no idle TTL.
+    pub(super) fn artifact_refresh_due(&self) -> bool {
+        self.artifact_expires_at.is_some_and(|expiry| {
+            expiry <= crate::domain::official::unix_now().saturating_add(3600)
+        })
+    }
+
+    pub(super) async fn can_refresh_artifacts(&self, id: &LogicalId) -> bool {
+        if !self.artifact_refresh_due()
+            || super::mutation_blocked(self, id).is_some()
+            || !self.log.required_actions().is_empty()
+        {
+            return false;
+        }
+        if self.pending_background() == 0 {
+            return true;
+        }
+        match peri_time::timeout(Duration::from_secs(2), self.refresh_pending_background()).await {
+            Ok(Ok(pending)) => pending == 0,
+            _ => {
+                tracing::warn!(
+                    logical_id = id.as_str(),
+                    "delaying artifact token renewal until background work is confirmed idle"
+                );
+                false
+            }
         }
     }
 

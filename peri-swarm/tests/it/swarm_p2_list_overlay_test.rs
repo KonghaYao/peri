@@ -403,6 +403,9 @@ async fn cluster_overlay_reads_the_live_actor_without_creating_one() {
             sandbox: None,
             capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
+            artifacts: None,
+            internal_base_url: None,
+            artifact_mcp_key: None,
         },
     ));
     let store = deployment.store();

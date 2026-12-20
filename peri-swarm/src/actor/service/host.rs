@@ -25,7 +25,7 @@ impl AcpSwarmService {
         // A live ordinary host is its own proof: no task, no gate, no admission.
         if self
             .slot_for(logical_id)
-            .is_some_and(|runtime| runtime.vault.is_none())
+            .is_some_and(|runtime| runtime.vault.is_none() && !runtime.artifact_refresh_due())
         {
             self.reconcile_ownerless_turns(logical_id).await?;
             return Ok(true);
@@ -90,6 +90,17 @@ impl AcpSwarmService {
         }
     }
 
+    // The Mini cron clock belongs to the current host, including Vault hosts.
+    pub(super) async fn can_refresh_artifacts(
+        &self,
+        runtime: &SessionRuntime,
+        id: &LogicalId,
+    ) -> bool {
+        runtime.can_refresh_artifacts(id).await
+            && (!self.config.capability_profile.drive_cron_tick()
+                || runtime.cron_activity(id).await == Some(false))
+    }
+
     async fn ensure_live_body(
         &self,
         logical_id: &LogicalId,
@@ -101,16 +112,25 @@ impl AcpSwarmService {
         }
         self.confirm_pending_stop(logical_id).await?;
         let current = self.slot_for(logical_id);
-        if current
-            .as_ref()
-            .is_some_and(|runtime| runtime.vault.is_none())
-        {
-            // #732: a live runtime can still own a persistent open turn whose
-            // terminal write failed. The slot and the in-memory turn are the
-            // ownership proof; both empty means this host cannot be executing
-            // it, so settle it before a new turn is admitted.
+        if let Some(runtime) = current.as_ref().filter(|runtime| runtime.vault.is_none()) {
             self.reconcile_ownerless_turns(logical_id).await?;
-            return Ok(true);
+            if !runtime.artifact_refresh_due() {
+                return Ok(true);
+            }
+            // Serialize replacement with turn admission. A running turn or
+            // pending approval must retain its original host and token.
+            let _admission = runtime.gate.admission().lock().await;
+            if !self.can_refresh_artifacts(runtime, logical_id).await {
+                return Ok(true);
+            }
+            self.require_current_runtime(logical_id, runtime)?;
+            if let Some(report) = self.shutdown_for_replacement(logical_id).await {
+                if let Some(reason) = super::retirement::first_incomplete_report(&[report]) {
+                    return Err(super::retirement::stop_unconfirmed_error(
+                        logical_id, None, reason,
+                    ));
+                }
+            }
         }
         if self.config.vaults.stops.get(logical_id.as_str()).is_some() {
             return Err(stop_unconfirmed());
@@ -141,6 +161,10 @@ impl AcpSwarmService {
         } else {
             SessionEntry::Resume
         };
+        // A legacy caller declaration must never be promoted to a trusted
+        // internal MCP, even on deployments with artifacts disabled.
+        let mut tools = row.mcp_tools;
+        Self::filter_legacy_artifacts(logical_id, &mut tools);
         let runtime = self
             .spawn_runtime(SpawnRequest {
                 entry,
@@ -148,7 +172,7 @@ impl AcpSwarmService {
                 cwd: Path::new(&row.cwd),
                 model,
                 instructions: row.instructions,
-                mcp_tools: &row.mcp_tools,
+                mcp_tools: &tools,
                 workspace: workspace.as_ref(),
                 root_session_id: row.root_session_id.clone(),
             })
@@ -160,6 +184,21 @@ impl AcpSwarmService {
             "swarm reattached the persisted session"
         );
         Ok(true)
+    }
+
+    pub(super) fn filter_legacy_artifacts(id: &LogicalId, tools: &mut Vec<McpToolSpec>) {
+        tools.retain(|tool| {
+            let reserved = tool
+                .server_label
+                .eq_ignore_ascii_case(crate::artifacts::mcp::SERVER_CONFIG_NAME);
+            if reserved {
+                tracing::warn!(
+                    logical_id = id.as_str(),
+                    "skipping saved caller declaration with reserved swarm_artifacts label"
+                );
+            }
+            !reserved
+        });
     }
 
     /// 重新核对原 workspace 绑定，不启动 worker，也不为旧会话重新登记沙箱。
@@ -406,28 +445,19 @@ impl AcpSwarmService {
         &self,
         command: &CreateSessionCommand,
     ) -> Result<(EnvironmentRef, Option<(SandboxMcpBinding, SwarmBindingRow)>), SwarmError> {
-        if command.environment == EnvironmentKind::None {
-            return Ok((EnvironmentRef::none(), None));
+        // Reserved labels belong to the gateway/host on every environment path,
+        // including `none` which never touches the sandbox. Validate before the
+        // early return and before any reservation so a caller cannot claim an
+        // internal server name or leak a binding.
+        for (index, tool) in command.mcp_tools.iter().enumerate() {
+            crate::service::agents::ensure_mcp_server_label_available(
+                &tool.server_label,
+                &format!("tools[{index}].server_label"),
+            )?;
         }
 
-        // The injected entry owns the ACP `workspace` name. A caller using the
-        // same label is a real duplicate, not a policy refusal; fail before
-        // touching the bridge so no reservation is leaked.
-        if let Some(tool) = command
-            .mcp_tools
-            .iter()
-            .find(|tool| tool.server_label == WORKSPACE_MCP_SERVER_NAME)
-        {
-            return Err(SwarmError::new(
-                ErrorKind::Conflict,
-                ErrorCode::IdentityConflict,
-                "server_label \"workspace\" is already bound to the session workspace",
-            )
-            .with_details(json!({
-                "field": "tools",
-                "serverLabel": tool.server_label,
-                "reason": "duplicate_server_label",
-            })));
+        if command.environment == EnvironmentKind::None {
+            return Ok((EnvironmentRef::none(), None));
         }
 
         let client = self.config.sandbox.as_ref().ok_or_else(|| {
@@ -536,14 +566,19 @@ impl AcpSwarmService {
             .with_approval_declarations(request.mcp_tools),
         );
         let root_session_id = request.root_session_id;
-        let config = self.child_config(
-            request.cwd.to_path_buf(),
-            request.model,
-            request.instructions,
-            request.mcp_tools.to_vec(),
-            request.workspace.cloned(),
-            root_session_id.clone(),
-        );
+        let config = self.child_config(ChildSpec {
+            logical_id: request.logical_id,
+            cwd: request.cwd.to_path_buf(),
+            model: request.model,
+            instructions: request.instructions,
+            mcp_tools: request.mcp_tools.to_vec(),
+            workspace: request.workspace.cloned(),
+            root_session_id: root_session_id.clone(),
+        });
+        let artifact_expires_at = config
+            .artifacts_mcp
+            .as_ref()
+            .map(|binding| binding.token.expires_at());
         let child = AcpChild::open_session(config, Arc::clone(&log), request.entry)
             .await
             .map_err(|error| {
@@ -554,11 +589,9 @@ impl AcpSwarmService {
                 );
                 child_error(error)
             })?;
-        let runtime = Arc::new(SessionRuntime::new_counted(
-            Arc::new(child),
-            log,
-            self.counters.clone(),
-        ));
+        let mut runtime = SessionRuntime::new_counted(Arc::new(child), log, self.counters.clone());
+        runtime.artifact_expires_at = artifact_expires_at;
+        let runtime = Arc::new(runtime);
         let error = if runtime.child.session_id() != root_session_id {
             Some(SwarmError::upstream_unavailable("session_id_mismatch"))
         } else if self.is_retired() {

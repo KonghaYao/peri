@@ -18,6 +18,8 @@ ADAPTERS = {
     "peri_acp": ("actor/runtime",),
     "peri_acp_types": ("actor", "bootstrap/stores", "mcp_policy"),
     "axum": ("http", "bootstrap/ingress", "bootstrap_vaults/tls", "telemetry"),
+    "opendal": ("artifacts/blob",),
+    "opendal_http_transport_reqwest": ("artifacts/blob",),
 }
 # These modules cannot name a concrete scheduling backend or wire handler.
 RESTRICTED = {

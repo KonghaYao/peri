@@ -63,6 +63,7 @@
 | 单段 `text` / 附件文本 | 1 MiB | `peri-swarm/src/http/mod.rs` 的 `MAX_TEXT_BYTES` |
 | `instructions` | 64 KiB | `peri-swarm/src/http/mod.rs` 的 `MAX_INSTRUCTIONS_BYTES` |
 | `model` | 256 字节 | `peri-swarm/src/http/mod.rs` 的 `MAX_MODEL_BYTES` |
+| 内部 artifacts MCP 请求体 | 1 MiB | `peri-swarm/src/http/internal_artifacts.rs` 的 `MAX_MCP_BODY_BYTES` |
 
 超限的 `code` 与状态码按**发生位置**区分，不能混用：
 
@@ -73,6 +74,7 @@
 | 官方资源字段的形状/长度校验（`required_string` / `optional_string`，含保存 Agent、自动化等） | 400 | `invalid_input`，`details` **只有** `field`；长度范围写在 `message`，不带 `maxBytes` / `actualBytes` | `peri-swarm/src/http/agent_request.rs` 的 `required_string` / `optional_string` |
 | Vault 路由 body 超过 256 KiB | 413 | `body_too_large`（Vault 信封，`type: "invalid_request_error"`、`param: null`） | `peri-swarm/src/http/error.rs` 的 `VaultApiError::body_too_large` 与 `from_vault_body_rejection`；契约测试 `tests/it/http_vaults_test.rs` 的 `methods_media_types_and_request_limits_fail_with_fixed_envelopes` |
 | Vault 请求目标超过 16 KiB | 414 | `query_too_large`（Vault 信封） | `peri-swarm/src/http/auth.rs` 的 `check_target` |
+| 内部 artifacts MCP body 超过 1 MiB | 413 | `request_too_large`（`error` 内只有 `type` / `code` / `message`，`message` 为 `request body exceeds 1 MiB`） | `peri-swarm/src/http/internal_artifacts.rs` 的 `body_rejection_response` |
 
 ### 1.6 错误信封
 
@@ -117,13 +119,14 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 | --- | --- |
 | `…/turns/{turn_id}/items` | `sessions.turns.items` |
 | `…/traces` | `sessions.traces` |
-| `…/artifacts`、`…/artifacts/{id}`、`…/artifacts/{id}/content` | `sessions.artifacts` / `sessions.artifacts.content` |
 | `…/subagents/{id}/items` | `sessions.subagents.items` |
 | `…/subagents/{id}/turns`、`…/subagents/{id}/turns/{turn_id}`、`…/subagents/{id}/turns/{turn_id}/items` | `sessions.subagents.turns` / `sessions.subagents.turns.items` |
 
 这些路径是**明确的 404**，不是权限错误，也不代表「稍后可用」；不要用重试掩盖
 （`peri-swarm/src/http/handlers.rs` 的 `unsupported_resource`、`peri-swarm/src/domain/error.rs`
 的 `SwarmError::unsupported_resource`）。
+
+会话 artifacts 已实现（§2.7）；上表只列仍未映射的官方资源。
 
 ### 2.3 Peri 扩展
 
@@ -150,9 +153,11 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 | `GET` | `/v1/agents/automations/{automation_id}/invocations/{invocation_id}` |
 
 `/v1/agents/metrics`、`/v1/agents/sessions`、`/v1/agents/environments…` 是静态段，不会被当作
-`{agent_id}`。保存 Agent、模板、自动化与 Vault 路由对未注册方法返回固定 JSON 信封
-（`code: method_not_allowed`）；sessions / environments 路由的未注册方法由 axum 返回 `405`，
-没有 JSON 信封（`peri-swarm/src/http/mod.rs` 中只有注册表子树设置 fallback）。
+`{agent_id}`。所有经过门禁的数据路由（sessions / environments / artifacts、保存 Agent、
+模板、自动化与 Vault）对未注册方法返回固定 JSON 信封（HTTP `405`，
+`code: method_not_allowed`，`peri-swarm/src/http/error.rs` 的 `method_not_allowed`）；
+artifacts 列表只注册了 `GET`，`POST` 不创建任何内容。内部 artifacts MCP 路由例外：非 `POST`
+由 axum 直接返回无信封的 `405`（§2.7.2）。
 
 ### 2.5 Vault 与可选直通
 
@@ -180,9 +185,9 @@ items 在末页把 `nextCursor` 置为 `null`（字段仍在）；保存 Agent�
 `nextCursor == null` 当停条件，否则末页后会多发一次空页请求。items 的 `nextCursor` 是页尾
 条目的最大 `seq`，`after` 也接受十进制 `seq` 或 `itim_` item id。
 
-environments 是官方 `CursorPage` 形状：`{object:"list", data, first_id, last_id, has_more}`，
-**没有** `nextCursor`/`hasMore`；下一页仍用 `after=<last_id>`。环境文件列表用
-`{data, has_more, next}`，`next` 是下一次请求的 `page`（末页 `null`）。
+environments 与 artifacts 是官方 `CursorPage` 形状：`{object:"list", data, first_id, last_id, has_more}`，
+**没有** `nextCursor`/`hasMore`；下一页仍用 `after=<last_id>`；空页 `first_id`/`last_id` 为 `null`。
+环境文件列表用 `{data, has_more, next}`，`next` 是下一次请求的 `page`（末页 `null`）。
 
 | 资源 | 默认 `limit` | 上限 | 依据 |
 | --- | --- | --- | --- |
@@ -190,6 +195,7 @@ environments 是官方 `CursorPage` 形状：`{object:"list", data, first_id, la
 | items | 200 | 500 | `domain::item` 的 `ItemsWindow` |
 | saved agents | 20 | 20 | `domain::page` 的 `MAX_AGENT_LIMIT` |
 | environments / templates / automations / invocations | 20 | 100 | `domain::environment` 的 `EnvironmentsWindow`、`domain::page` 的 `MAX_RESOURCE_LIMIT` |
+| artifacts | 20 | 100 | `domain::artifact` 的 `ArtifactsWindow` |
 | metrics sessions | 50 | 500 | `domain::usage` 的 `MetricsWindow` |
 
 `limit=0` 或超过该资源上限一律 `400 invalid_query`。重复 query 参数**没有统一规则**：
@@ -198,9 +204,170 @@ environments 是官方 `CursorPage` 形状：`{object:"list", data, first_id, la
 （`peri-swarm/src/http/automation_request.rs`），两者都对重复参数显式 `400 invalid_query`
 （`details.field`）；items / turns / subagents / metrics 的结构体 query 由 serde 提取，重复或未知字段
 在提取阶段失败，同样映射为 `400 invalid_query`（`peri-swarm/src/http/request/pages.rs` 的
-`resolve_*_window`）；invocations 列表才走 `resource_window`
+`resolve_*_window`）；artifacts 列表走 `query_fields` 与 `resolve_artifacts_window`（§2.7），
+重复、未知参数与 NUL 都显式 `400 invalid_query`（`details.field`）；invocations 列表才走 `resource_window`
 （`peri-swarm/src/http/automation_request.rs` 的 `invocations_window` →
 `peri-swarm/src/http/agent_request.rs` 的 `resource_window`）。
+
+### 2.7 会话 artifacts（官方 4 路由 + Peri 内容扩展）
+
+会话 artifacts 由**显式上传**产生。官方 artifacts API 只定义元数据资源，没有 upload 路由；
+本网关的 `POST /v1/agents/sessions/{logical_id}/artifacts` 已移除（返回
+`405 method_not_allowed` JSON 信封，不创建任何内容）。上传只能由模型调用网关注入的内部工具
+`upload_artifact` 完成（§2.7.2）；数据存于状态库 `swarm_artifacts`（schema v5）与 OpenDAL
+blob 后端（本地 `fs` 或 S3，由 `PERI_SWARM_ARTIFACT_*` 配置，见
+[环境变量标准](../standards/environment-variables.md#swarm-启动与部署) 与
+[peri-swarm 运维说明](../../peri-swarm/README.md#环境变量网关)）。未配置 artifact 后端时，
+下面四条 REST 路由一律 `503 storage_unavailable`，也不注入 `swarm_artifacts` MCP。
+
+#### 2.7.1 REST 路由与投影
+
+四条路由都在部署 Bearer 门禁内（§1.2），使用普通 8 MiB body 上限与响应契约头；
+Bearer 校验先于一切，未带/错误 → `401 unauthorized`。路径参数 `{logical_id}` / `{artifact_id}`
+含控制字符 → `400 invalid_input`。
+
+| 方法 | 路径 | 语义 |
+| --- | --- | --- |
+| `GET` | `/v1/agents/sessions/{logical_id}/artifacts` | `sessions.artifacts.list`：`after` / `limit` / `order` / `environment_id`；响应 `CursorPage` 形状 `{object:"list", data, first_id, last_id, has_more}` |
+| `GET` | `/v1/agents/sessions/{logical_id}/artifacts/{artifact_id}` | 单个 artifact 投影 |
+| `DELETE` | `/v1/agents/sessions/{logical_id}/artifacts/{artifact_id}` | 删除元数据行 → `{id, object:"agent.session.artifact.deleted", deleted:true}` |
+| `GET` | `/v1/agents/sessions/{logical_id}/artifacts/{artifact_id}/content` | **Peri 扩展**：流式字节读取，支持单区间 `Range`、`ETag` 与 `If-None-Match` |
+
+- 列表 query 只接受：`after`（本会话已有 artifact id，排他；不存在或含控制字符 →
+  `400 invalid_query`，`details.field="after"`）、`limit`（`1..=100`，默认 `20`；非整数或越界
+  → `400 invalid_query`，`details.field="limit"` 并带 `received`）、`order`（`asc`/`desc`，
+  默认 `desc`；非法 → `400 invalid_query`，`details.received`，`param:null`）、
+  `environment_id`（与所属会话**当前投影**的环境 id 比较，不是行字段：不同值返回 `200` 空页，
+  会话无 hosted 环境时投影为 `""`；含控制字符 → `400 invalid_query`，`details.field="environment_id"`）。
+  未知参数、重复参数与 NUL → `400 invalid_query`（`details.field` 为参数名）。
+- 排序键为 `(created_at, artifact_id)`；读取 `limit+1` 行作为 `has_more` 探针。空页
+  `first_id`/`last_id` 为 `null`；响应没有 `nextCursor`/`hasMore`（同 §2.6 的 `CursorPage`）。
+- 投影字段（官方 `additionalProperties:false` 形状）：
+  `{id, object:"agent.session.artifact", session_id, environment_id, turn_id, path, size_bytes, created_at}`。
+  `id` 形如 `art_<uuid>`；`session_id` 是 `logical_id`；`turn_id` 恒为 `""`；`path` 是上传时的
+  artifact `name`；`environment_id` 是所属会话的环境 id（无 hosted 环境时为 `""`）；
+  `size_bytes` 每次读取时从 blob 后端实时 `stat`（PostgreSQL 只存九列元数据，不保存
+  size/content-type/ETag）。列表页按 `PERI_SWARM_ARTIFACT_READ_CONCURRENCY` 并发 stat；任一
+  blob 缺失、存储失败或超时都会使整页或该次读取 `503 storage_unavailable`。
+- 会话不存在 → `404 unknown_agent`（`details.logicalId`）。会话内找不到的 artifact（不存在、
+  已删除或属于其他会话）→ `404 unknown_artifact`（`artifact not found`，不区分原因）。
+- 未配置 artifacts 时，get / delete / content 在会话校验前直接 `503 storage_unavailable`；
+  列表在 query 校验后返回同一 `503`。`storage_unavailable` 消息固定为
+  `artifact storage is unavailable`，`details:null`，不泄露路径、桶或凭据。
+- `DELETE` 只删除元数据行，**不删除 blob**：blob 按 SHA-256 内容寻址（CAS 键
+  `aa/bb/<sha256 余 60 位十六进制>`），可能被其他 artifact 行复用；没有 GC 或 TTL，`expires_at`
+  当前恒为 `null`。删除后 get / delete / content 都是 `404 unknown_artifact`，列表不再包含。
+- content 响应：完整读取 `200`，带 `content-type: application/octet-stream`、
+  `accept-ranges: bytes`、`etag: "<sha256>"` 与 `content-length`。若带 `If-Range`，只有单个
+  强 ETag 与当前值完全一致时才解析区间。弱标签、日期、重复值或不匹配时返回完整内容。单区间
+  `Range: bytes=a-b` / `bytes=a-` / `bytes=-n` → `206`，带 `content-range: bytes a-b/size`；
+  越界、反向、非 `bytes` 单位、重复 `Range` 头或多区间 → `416 invalid_range`（普通 JSON 错误
+  信封）。`If-None-Match` 是 Peri 扩展：`*`、精确强 ETag、`W/` 弱 ETag 或逗号列表命中当前
+  SHA-256 → `304`（带 `etag` 与 `accept-ranges: bytes`、空 body；先于 `Range` 判断）；不命中时
+  忽略条件按普通读取。响应体开始后流失败会中止连接并记录日志，不会伪装成完整传输。
+
+#### 2.7.2 内部 MCP 端点与 `upload_artifact`
+
+网关为 `POST /v1/internal/artifacts/mcp` 单独监听 `127.0.0.1` 的动态端口，仅向本进程的
+ACP 宿主提供地址。主监听器无此路由，启用 Vault TLS 时内部回环仍走 HTTP。内部路由单独校验
+会话 token，body 上限 1 MiB（§1.5）。嵌入式调用者若使用 `build_router` 合并了两组路由，
+须限制该监听器的访问范围。
+非 `POST` 由 axum 返回无 JSON 信封的 `405`；其它未注册的 `/v1/internal/...` 路径落到根
+fallback 返回 `404`。默认部署的 nginx 对 `/v1/internal/` 一律拒绝
+（`deploy/config/nginx/default.conf`）。
+
+- 鉴权：必须恰好一个 `Authorization: Bearer <token>`；缺失、重复、`Basic` 或 token 含空白
+  → `401` JSON `{error:{type:"authentication_error", code:"unauthorized", message:"missing or invalid artifact token"}}`
+  并附 `WWW-Authenticate: Bearer`。Token 形如 `v1.<b64url payload>.<b64url signature>`，
+  payload 为 `{v, sid, root, iat, exp, scope:"artifact:write"}`，HMAC-SHA256 密钥由部署 API key
+  经域标签 `peri-swarm/artifact-mcp-secret/v1` 派生：部署 API key 本身不能通过校验，其他部署
+  签发的 token 也不行。TTL 为 7 天（`604800` 秒）；过期、篡改、畸形与 `iat` 超前 300 秒以上
+  都返回同一个 `401`。会话身份只取自 token claims，JSON-RPC 参数不能选择会话。
+  `sid` 是逻辑会话 ID，`root` 是签发时的根会话 ID。缺少 `root` 的旧令牌无效。
+  打开工作区前锁定匹配的根会话，读取到暂存文件后释放锁。写入和幂等重试也按根会话校验。
+  删除后复用同一逻辑 ID 时，
+  旧令牌无法读取新工作区，调用上传工具会返回 `unknown_agent`。
+- 协议：无状态 Streamable HTTP JSON-RPC 2.0，纯 JSON（`content-type: application/json`），
+  没有 SSE 与 `Mcp-Session-Id`。有 `id`（`null`/字符串/数字）的消息返回 `200` JSON；无 `id`
+  的通知（含 `notifications/initialized` 与未知通知）返回 `202` 空 body。`jsonrpc` 必须为
+  `"2.0"`；解析失败 `-32700`、非法请求 `-32600`、未知方法 `-32601`、非法参数/未知工具/未知
+  工具参数 `-32602`（JSON-RPC 错误信封，HTTP 仍 `200`）。
+
+| 方法 | 结果 |
+| --- | --- |
+| `server/discover` | `{resultType:"complete", supportedVersions:["2026-07-28"], capabilities:{tools:{}}, ttlMs:0, cacheScope:"private", _meta:{"io.modelcontextprotocol/serverInfo":{name:"swarm-artifacts", version:"1.0.0"}}}` |
+| `initialize` | `{protocolVersion, capabilities:{tools:{}}, serverInfo:{name:"swarm-artifacts", version:"1.0.0"}}`；`protocolVersion` 省略回显默认 `2026-07-28`，非字符串 `-32602` |
+| `notifications/initialized` | `{}`（作为通知时返回 `202` 空 body） |
+| `ping` | `{}` |
+| `resources/list` | `{"resources":[]}` |
+| `tools/list` | 只含一个工具 `upload_artifact`（无 `nextCursor`） |
+| `tools/call` | 仅接受 `name:"upload_artifact"` 与对象 `arguments` |
+
+`upload_artifact` 的 `inputSchema` 是 `additionalProperties:false` 的对象，唯一必填参数
+`path`，可选项 `name`、`source`、`metadata`、`idempotency_key`；不接受 `session_id`、
+`logical_id`、`content` 等参数（未知参数 → `-32602`）。参数语义：
+
+- `path`：会话工作区相对路径，非空且 ≤4096 字节；不得以 `/` 开头、不得含 `\` 或控制字符，
+  按 `/` 分段不能有空段、`.` 或 `..`。
+- `name`：artifact 名，1..=255 字节且不含控制字符；缺省为 `path` 的文件 basename。
+- `source`：1..=64 字符且不含控制字符，缺省 `upload`。
+- `metadata`：JSON 对象，键和字符串值均不得含 U+0000，序列化后 ≤8 KiB（8192 字节）；非对象 → `-32602`。
+- `idempotency_key`：1..=128 字符且不含控制字符。
+
+参数形状错误（缺 `path`、字段类型不对、未知参数）由 JSON-RPC `-32602` 拒绝；取值非法
+（路径越界或含 symlink、名称/来源/键超限、metadata 过大）→ 工具错误 `invalid_input`。
+
+读取来源按会话环境类型区分：
+
+- `type=none`：读取会话 `cwd` 下的宿主文件。网关逐段打开路径并从已验证的文件句柄读取，任一路径分量是
+  symlink、目标不是普通文件、越出 `cwd`、缺失或不可访问 → 工具错误 `invalid_input`。
+- `openai_hosted`：只把清理后的工作区相对路径交给绑定沙箱的文件桥（经
+  `download_environment_file`），**不在宿主解析 `cwd`**。未绑定环境 → `invalid_input`；
+  绑定未知或沙箱丢失 → `unknown_environment`。沙箱 400、404、409 → `invalid_input`，
+  413 → `request_too_large`。沙箱不可达、其他 5xx 或无效响应 → `sandbox_bridge_unavailable`。
+  工具错误的 `structuredContent.error` 仅含 `code` 与 `message`。流式读取不受内联创建文件的
+  4 MiB 限制。
+
+上传把字节流写入 `PERI_SWARM_ARTIFACT_STAGING_DIR` 的暂存文件并计算 SHA-256，超过
+`PERI_SWARM_ARTIFACT_MAX_FILE_BYTES` 立即 `request_too_large`（`artifact body exceeds {limit} bytes`），
+暂存文件在错误或结束时删除；完成后若 CAS blob 不存在则写入 blob，再插入 `swarm_artifacts`
+行。同一会话内：
+
+- 带 `idempotency_key` 且定义（`name`/`source`/`metadata`）与 SHA-256 都相同 → 重放原
+  artifact，`structuredContent.replayed=true`，不新建行；
+- 同键但定义或内容不同 → `artifact_conflict`；并发创建冲突会复检后重放或冲突；
+- 不带键 → 每次新建 artifact（新 `art_<uuid>`）。
+
+成功结果是
+`{"resultType":"complete","isError":false,"content":[{"type":"text","text":"<structuredContent 的 JSON>"}],"structuredContent":{...}}`，
+其中 `structuredContent` 是官方 artifact 字段外加 `replayed` 布尔值。工具级失败（输入、
+会话、冲突、大小、沙箱与存储错误）以 HTTP `200` 的
+`{"resultType":"complete","isError":true,"content":[{"type":"text","text":"<code>: <message>"}],"structuredContent":{"error":{"code","message"}}}` 返回，
+可用 `code`：`invalid_input`、`unknown_agent`、`artifact_conflict`、`request_too_large`、
+`unknown_environment`、`sandbox_bridge_unavailable`、`storage_unavailable`。
+
+#### 2.7.3 存储、配置与 schema
+
+状态库 schema v5 新增 `swarm_artifacts`（9 列：`artifact_id`、
+`logical_id`、`name`、`sha256`、`metadata_json`、`source`、`created_at`、`expires_at`、
+`idempotency_key`；`logical_id` 外键指向 `swarm_sessions`、`ON DELETE CASCADE`；唯一索引
+`(logical_id, idempotency_key) WHERE idempotency_key IS NOT NULL` 与按会话、按 sha256 的索引）。
+blob 字节在 OpenDAL 后端：`fs` 根目录或 S3 兼容桶，CAS 键为
+`aa/bb/<sha256 余 60 位十六进制>`；size、content-type、ETag 不写 PostgreSQL。
+
+开关与取值见 [环境变量标准](../standards/environment-variables.md#swarm-启动与部署)：
+`PERI_SWARM_ARTIFACT_BACKEND` 取 `fs` 或 `s3`；未设置且没有其他 `PERI_SWARM_ARTIFACT_*`
+时 artifacts 关闭（路由 `503 storage_unavailable`、不注入 MCP）；只设其它 `PERI_SWARM_ARTIFACT_*`
+而不设 BACKEND 是启动配置错误。`fs` 需要绝对专用的 `PERI_SWARM_ARTIFACT_ROOT`（可选
+`PERI_SWARM_ARTIFACT_STAGING_DIR`，默认 `<root>/.staging`）；`s3` 需要构建 feature
+`artifacts-s3` 与 `PERI_SWARM_ARTIFACT_S3_BUCKET` / `PERI_SWARM_ARTIFACT_S3_REGION` /
+`PERI_SWARM_ARTIFACT_STAGING_DIR` 等。自定义 S3 端点只允许 HTTPS，凭据通过变量名选择器读取，不进入日志或错误。
+`PERI_SWARM_ARTIFACT_MAX_FILE_BYTES` 默认 100 MiB（`1..=1 GiB`），
+`PERI_SWARM_ARTIFACT_READ_CONCURRENCY` 默认 8（`1..=64`），`PERI_SWARM_ARTIFACT_IO_TIMEOUT_MS`
+默认 10000（`1..=120000`）。该超时也限制单次打开工作区文件到暂存完成的总时长。
+每个服务实例最多同时暂存 4 个上传，为其他状态查询预留数据库连接。网关注入 `swarm_artifacts` 还要求 internal base URL（监听实际
+端口）与由部署 API key 派生的签名密钥；`scripts/mini.py` 固定 `fs` 后端到 `<数据目录>/artifacts`
+（见 [本机启动](swarm-mini.md)）。
 
 ## 3. 创建会话
 
@@ -845,9 +1012,10 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
   `environment.network` 不在会话读模型中；`transport` 只回显去掉 userinfo、query 与
   fragment 的 `server_url`。
 - **`state` 不是存活或生效证明**：它只是持久会话状态（§7.1）。
-- **可构造性证明**：`agent.tools: []`（或省略）且 `environment.type: none` 时，会话没有
-  workspace MCP，也没有任何调用方声明的 server；`session/new` 的 `mcpServers` 键被整体省略。
-  再叠加部署闭包，可执行工具集为**空**。`allowed_tools: []` 是 server 级 deny-all：server
+- **可构造性证明**：`agent.tools: []`（或省略）、`environment.type: none` 且部署未配置
+  artifact 后端时，会话没有 workspace MCP、没有调用方声明的 server，也不注入
+  `swarm_artifacts`；`session/new` 的 `mcpServers` 键被整体省略。再叠加部署闭包，可执行
+  工具集为**空**。配置了 artifact 后端时网关仍只注入内部 `swarm_artifacts`（工具可见性见 §8.6）。`allowed_tools: []` 是 server 级 deny-all：server
   仍连接、仍发现，但没有可执行工具（§8.4）。
 - **拒绝原因只在写路径可见**：部署不支持的官方字段（`multi_agent.enabled`、
   `reasoning`、`service_tier`、`text`、`compaction.async`、`experimental.time_awareness`）
@@ -855,6 +1023,30 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
   `{param, supported:false, reason}`（`peri-swarm/src/domain/error.rs` 的
   `unsupported_contract_field`、`peri-swarm/src/service/agents.rs` 的
   `ensure_agent_config_applicable`）。读取侧不会重放这些原因。
+
+### 8.6 内部保留 MCP：`swarm_artifacts`
+
+- 只有在部署配置了 artifact 后端（`PERI_SWARM_ARTIFACT_BACKEND`）、能取到网关自身的
+  internal base URL 与由部署 API key 派生的签名密钥时，网关才在每次 `session/new` 与
+  `session/resume` 注入内部 server `swarm_artifacts`（HTTP，`/v1/internal/artifacts/mcp`，
+  `Authorization: Bearer <按会话 token>`，§2.7.2）。它排在内部 workspace 之后、调用方声明
+  之前。未配置 artifacts 时不注入；配置了 artifacts 但缺少签名密钥时记录 warn 并跳过注入。
+- 它不是 `peri` 内置 capability（见[内置 MCP 路由](../design/23-mcp-builtin-routing.md)），
+  也不能由调用方声明。`tools[].server_label` / `agent.tools[].server_label` 的保留名为
+  `workspace`、`peri`、`swarm_artifacts`（ASCII 大小写不敏感）：命中任一返回
+  `409 identity_conflict`，`details` 为 `{field:"<声明路径>.server_label", serverLabel,
+  reason:"reserved_server_label"}`；仅相似名（如 `swarm_artifacts_backup`）可用
+  （`peri-swarm/src/service/agents.rs`、`peri-swarm/src/http/request/mcp.rs`）。
+- 当前 Swarm 发送普通 HTTP 条目。仅识别 `workspace` 的 ACP 会将其作为普通延迟加载的 MCP，
+  工具名为 `mcp__swarm_artifacts__upload_artifact`。要直接调用裸名 `upload_artifact`，
+  应配套部署支持该 system MCP 的 ACP（[PR #808](https://github.com/KonghaYao/peri/pull/808)）。
+- 恢复时跳过旧会话中与 `swarm_artifacts` 同名的调用方声明（含大小写变体），记录告警，
+  保留数据库原值及其他声明。需要继续使用该外部服务时，请换名后更新会话工具配置。
+- 令牌剩余有效期不足一小时或已到期时，下次交互会尝试重建空闲宿主并重新签发。
+  已运行的 turn、审批及后台任务会推迟替换。Mini 的定时任务活跃或状态无法确认时也会推迟。
+  已在到期前通过认证的上传可以继续。延期期间使用过期令牌发起的新请求会收到 `401`，
+  包括在途任务和新轮次发起的请求，直到宿主重新挂载。
+  Vault 宿主换代需要先确认旧宿主和沙箱停止，无法确认时会阻止本次交互。
 
 ## 9. 错误与重试
 
@@ -873,7 +1065,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `items_scan_limit` | 422 | items 扫描预算耗尽 | 缩小 `limit` 或换 `after` |
 | `unsupported_tool` | 422 | 非 MCP 工具或非 `http` transport | 改为 HTTP MCP |
 | `invalid_input` / `invalid_query` / `unknown_field` | 400 | 字段形状、字段级超限或未知键 | 按 `details.field` 修正 |
-| `request_too_large` | 413 | **普通路由**整个 body 超过 8 MiB | 拆分请求 |
+| `request_too_large` | 413 | **普通路由**整个 body 超过 8 MiB；内部 artifacts MCP body 超过 1 MiB；artifacts 上传超过上限（`upload_artifact` 工具错误时 HTTP 仍为 `200`，见 §2.7.2） | 拆分请求或调整上限 |
 | `body_too_large` | 413 | **Vault 路由** body 超过 256 KiB（Vault 信封） | 拆分请求 |
 | `query_too_large` | 414 | Vault 请求目标超过 16 KiB（Vault 信封） | 缩短 path + query |
 | `unknown_required_action` | 404 | 审批 `request_id` 不是本会话当前可答复的动作 | 重新 `sessions.retrieve` 取当前 `required_actions` |
@@ -886,6 +1078,10 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `cancel_redelivery_failed` | 503 | 同键重放已受理的取消，但这次重投仍未送达宿主。收据已存在（`details.receipt=accepted`），取消可能已生效、turn 可能仍在运行 | 原键重试（重投成功返回 `202 existing`）；换键会另起一条取消输入，不会复用已写的收据 |
 | `required_action_settlement_failed` | 503 | 审批结算写库失败 | 原键重试 |
 | `sandbox_bridge_unavailable` | 503 | 沙箱服务缺失/不可达 | 先核环境状态再重试 |
+| `unknown_artifact` | 404 | 本会话不存在该 artifact（含已删除、属于其他会话） | 不要重试；核对会话与 artifact id |
+| `artifact_conflict` | 409 | 同一会话的 `idempotency_key` 被不同定义或内容复用（仅 `upload_artifact` 工具错误） | 换新键，或保持定义与内容一致 |
+| `storage_unavailable` | 503 | artifacts 未配置，或 blob 缺失/存储失败/超时（四条 REST 路由与 `upload_artifact`） | 检查 artifact 后端与 blob；不要靠重试掩盖缺失 blob |
+| `invalid_range` | 416 | `GET .../content` 的 `Range` 不满足（越界、反向、多区间、重复头、非 `bytes`） | 改为单个合法字节区间或不带 `Range` |
 
 重试要点：
 
@@ -937,9 +1133,9 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 
 Cluster 的 Rivet engine 是 3.x、filesystem 存储、单节点，外部 engine 通过
 `PERI_SWARM_RIVET_ENDPOINT` 接入且 `PERI_SWARM_RIVET_ENGINE_SPAWN=never`。状态库 schema 当前为
-`SWARM_STATE_SCHEMA_VERSION=4`（`peri-swarm/src/store/postgres/schema.rs` 的
-`SWARM_STATE_SCHEMA_VERSION`）；同一 PostgreSQL
-实例可承载两库，但 DSN 必须指向**不同数据库**。
+`SWARM_STATE_SCHEMA_VERSION=5`（`peri-swarm/src/store/postgres/schema.rs` 的
+`SWARM_STATE_SCHEMA_VERSION`）：v5 在 v4 之上新增 `swarm_artifacts` 表与索引，已有 v1–v4 库
+在事务内校验并迁移到 v5；同一 PostgreSQL 实例可承载两库，但 DSN 必须指向**不同数据库**。
 
 `check-config` 是部署前预检，不是新的 HTTP/存活端点：它复用启动解析，报告
 `report_version: 1`（`contract`、`build.features`、`capabilities`、`checks[]`、`unverified[]`），
@@ -948,8 +1144,11 @@ Rivet/OTLP TCP 与 Vault 握手。`--compare` 只比较 check id/status 与 capa
 消失才算 regression。字段、退出码与 Mini/Cluster 差异见
 [peri-swarm 配置预检](../../peri-swarm/README.md#配置预检check-config)。
 
-构建 feature：`rivet` 决定是否有 Cluster，`telemetry` 决定是否有 OTLP，默认
-`full = ["rivet", "telemetry"]`。`--mini` 在任何构建中都选 Mini 且不解析/探测 engine。
+构建 feature：`rivet` 决定是否有 Cluster，`telemetry` 决定是否有 OTLP，`artifacts-s3` 决定是否
+编入 S3 兼容的 artifact blob 后端；默认 `full = ["rivet", "telemetry"]`，其中 `rivet` 依赖
+`artifacts-s3`，因此默认构建含 S3 后端。`--no-default-features` 的精简 Mini 构建仍编入 `fs`
+artifact 后端，但配置 `PERI_SWARM_ARTIFACT_BACKEND=s3` 会在启动配置解析时拒绝。
+`--mini` 在任何构建中都选 Mini 且不解析/探测 engine。
 没有 `telemetry` 却设置了任一 `OTEL_EXPORTER_OTLP_*_ENDPOINT`（`OTEL_SDK_DISABLED` 不为
 `true`）时进程拒绝启动，错误只列变量名。
 
@@ -1041,7 +1240,14 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - **速率限制、配额、多租户隔离**：未实现；部署级 Bearer 即全部权限。
 - **版本端点**：没有 `/version`；版本只有响应头 `x-peri-swarm-contract`。
 - **`/usage` 路由**：不存在；用量按 §6 读取。
-- **`traces` / `artifacts` / `turns/{id}/items`**：未映射（§2.2）。
+- **`traces` / `turns/{id}/items`**：未映射（§2.2）。
+- **artifacts 上传 REST 路由**：官方 artifacts API 没有定义 upload；`POST .../artifacts`
+  返回 `405 method_not_allowed`，不创建内容。上传只经模型侧注入的工具 `upload_artifact`
+  完成（§2.7）。未配置 artifact 后端时四条 REST 路由 `503 storage_unavailable`，也不注入
+  `swarm_artifacts`。
+- **artifacts 的 TTL/GC 与内容编辑**：没有过期清理或 blob GC；`expires_at` 保留为列但恒为
+  `null`，`DELETE` 只删元数据行，CAS blob 保留（可能被其他行共享）。删除会话按外键级联
+  删除其元数据行，blob 不删除。
 - **缺 17 种官方事件**：官方 `AgentSessionEvent` 共 33 种，本网关发 16 种；缺环境生命周期
   8 种、工具输出增量、subagent 3 种、`turn.cancelled` 与 reasoning 4 种。取消在实时流折叠为
   `turn.completed(status="cancelled")`；持久行同为 `TurnStatus::Cancelled`，回放按持久状态
@@ -1079,6 +1285,30 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - hosted 会话 `retrieve` 观察沙箱服务单次上限 1500 ms；`sessions.list` 不探测沙箱。
 - `environment.files` 只支持 inline create/list，没有下载、删除或 Files API。
 - `sessions.list` 的 `usage` 恒为 `null`；会话聚合只在 `retrieve`。
+- artifacts 是**显式上传**，不是 hosted turn 的发布产物：投影的 `turn_id` 恒为 `""`，`path`
+  等于上传时的 `name`（默认文件 basename），`size_bytes` 每次读取时从 blob 后端实时 `stat`；
+  列表页并发 `stat`（`PERI_SWARM_ARTIFACT_READ_CONCURRENCY`），任一行 blob 缺失或超时都会
+  使整页/单项 `503 storage_unavailable`。`environment_id` 过滤只比较所属会话当前投影的环境
+  id（会话无环境时为 `""`），不是行字段；`path` 不参与过滤。
+- `GET .../content` 的 `Range`、`ETag`（存储的 SHA-256）、`Accept-Ranges` 与 `If-None-Match`
+  （`304`）是 Peri 扩展，官方 artifacts 资源未定义内容读取；只支持单区间，多区间/越界/重复
+  `Range` 头 → `416 invalid_range`。`If-None-Match` 先于 `Range` 评估，匹配时忽略 `Range`。
+- `upload_artifact` 成功结果的 `structuredContent` 在官方 artifact 字段之外多一个 `replayed`
+  布尔值；工具级失败以 HTTP `200` + `isError:true` 返回（`structuredContent.error` 带
+  `code`/`message`），不改为 JSON-RPC error。`idempotency_key` 只保证同会话内同定义同内容
+  重放；无键的每次上传都会生成新 artifact。
+- 内部 MCP 端点 `POST /v1/internal/artifacts/mcp` 不经过部署 Bearer，改用按会话 token
+  （`v1.<payload>.<signature>`，HMAC 密钥由部署 API key 派生，TTL 7 天，`scope:"artifact:write"`）；
+  部署 API key 本身不能通过校验。Token 以秒为粒度签发，同一秒内重复 attach/resume 得到相同
+  token 字符串；会话删除后 token 在过期前仍能通过签名校验，但会话行不存在时工具返回
+  `unknown_agent`。默认部署 nginx 对 `/v1/internal/` 一律拒绝
+  （`deploy/config/nginx/default.conf`），自建反代需要同样拒绝该路径。
+- hosted 会话经沙箱文件桥流式读取，和 `type=none` 一样受 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES`
+  限制（默认 100 MiB）。`type=none` 只读会话 `cwd` 下的普通文件并拒绝路径中的 symlink。
+  上传与 REST 都不会解析宿主 `cwd` 来读取 hosted 工作区；hosted 路径的沙箱侧规则（如保留
+  目录）由沙箱服务判定。
+- `check-config` 会解析并拒绝非法的 `PERI_SWARM_ARTIFACT_*` 配置，但报告字段没有 artifacts
+  能力项，`--probe` 不探测 blob 后端连通性（§10）。
 
 ## 实现定位
 
@@ -1102,4 +1332,10 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - 事件订阅与 Rivet 转发：[`peri-swarm/src/actor/service/subscription.rs`](../../peri-swarm/src/actor/service/subscription.rs)、
   [`peri-swarm/src/dispatch/cluster/client.rs`](../../peri-swarm/src/dispatch/cluster/client.rs)、
   [`peri-swarm/src/stream.rs`](../../peri-swarm/src/stream.rs)。
+- 会话 artifacts：[`peri-swarm/src/artifacts/mod.rs`](../../peri-swarm/src/artifacts/mod.rs)、
+  [`peri-swarm/src/artifacts/mcp.rs`](../../peri-swarm/src/artifacts/mcp.rs)、
+  [`peri-swarm/src/http/artifacts.rs`](../../peri-swarm/src/http/artifacts.rs)、
+  [`peri-swarm/src/http/internal_artifacts.rs`](../../peri-swarm/src/http/internal_artifacts.rs)、
+  [`peri-swarm/src/domain/artifact.rs`](../../peri-swarm/src/domain/artifact.rs)、
+  [`peri-swarm/src/config_artifacts.rs`](../../peri-swarm/src/config_artifacts.rs)。
 - 逐文件入口与测试套件：**[peri-swarm 代码索引](../code-index/peri-swarm.md)**。

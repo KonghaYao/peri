@@ -331,20 +331,9 @@ impl AcpSwarmService {
             // slot_for cloned the runtime, so no actor lock spans the RPC.
             if self.config.capability_profile.drive_cron_tick() && blockers.all_clear() {
                 if let Some(runtime) = runtime {
-                    match peri_time::timeout(
-                        BACKGROUND_PROBE_TIMEOUT,
-                        runtime.child.has_active_cron(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(active)) => blockers.active_cron = active,
-                        Ok(Err(_)) | Err(_) => {
-                            blockers.cron_unconfirmed = true;
-                            tracing::warn!(
-                                logical_id = logical_id.as_str(),
-                                "could not confirm cron inactivity; keeping the host"
-                            );
-                        }
+                    match runtime.cron_activity(logical_id).await {
+                        Some(active) => blockers.active_cron = active,
+                        None => blockers.cron_unconfirmed = true,
                     }
                 }
             }
@@ -733,6 +722,23 @@ impl AcpSwarmService {
             RetirementOutcome::Retired { reports }
         } else {
             RetirementOutcome::StopUnconfirmed { reports, blockers }
+        }
+    }
+}
+
+impl SessionRuntime {
+    // Both idle retirement and token renewal must preserve a Mini host if
+    // its cron state is active or cannot be confirmed.
+    pub(super) async fn cron_activity(&self, logical_id: &LogicalId) -> Option<bool> {
+        match peri_time::timeout(BACKGROUND_PROBE_TIMEOUT, self.child.has_active_cron()).await {
+            Ok(Ok(active)) => Some(active),
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    "could not confirm cron inactivity; keeping the host"
+                );
+                None
+            }
         }
     }
 }

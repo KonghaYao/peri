@@ -51,6 +51,7 @@
 //! `swarm_items_by_id` is a plain index.
 
 mod agents;
+mod artifacts;
 mod automations;
 mod budget;
 mod codec;

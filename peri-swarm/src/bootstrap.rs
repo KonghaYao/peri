@@ -37,6 +37,8 @@
 //! | `PERI_SWARM_SESSION_STORE` | Peri session store PostgreSQL DSN (required) |
 //! | `PERI_SWARM_STATE_STORE` | Swarm state store PostgreSQL DSN (required, different database) |
 //! | Vaults | 开关与主密钥变量名见 `docs/standards/environment-variables.md` |
+//! | `PERI_SWARM_ARTIFACT_BACKEND` | session artifact blob backend: `fs` or `s3`; unset leaves artifact routes at `503 storage_unavailable` |
+//! | `PERI_SWARM_ARTIFACT_*` | fs root / s3 bucket + credential selectors and bounds; see `docs/standards/environment-variables.md` |
 //! | `PERI_SWARM_STORE_ENGINE` | remote engine name, default `postgres` |
 //! | `PERI_SWARM_MACHINE_ID` | stable machine UUID (required) |
 //! | `PERI_SWARM_WORKSPACE_ROOT` | absolute, normalized virtual workspace root |
@@ -314,6 +316,11 @@ pub enum BootstrapError {
     StoreClose(String),
     #[error("cannot close the swarm state store: {0}")]
     StateStoreClose(String),
+    /// Artifact blob backend construction failed (invalid root, staging dir or
+    /// backend configuration). Startup fails instead of serving a half-built
+    /// artifact store.
+    #[error("cannot initialize artifact storage: {0}")]
+    Artifacts(String),
 }
 
 /// Validated process configuration. Every remote field is mandatory: a
@@ -350,6 +357,9 @@ pub struct BootstrapConfig {
     /// Automations switch and scheduler tuning; parsed once with the rest of
     /// the process configuration so a typo fails startup.
     pub automations: crate::config::AutomationsConfig,
+    /// Session artifact blob storage. `None` keeps every artifact route at
+    /// `503 storage_unavailable`.
+    pub artifacts: Option<crate::config::ArtifactsConfig>,
 }
 
 // Provider settings may carry tokens and complete request templates. Keep
@@ -364,6 +374,7 @@ impl std::fmt::Debug for BootstrapConfig {
             .field("sandbox_configured", &self.sandbox.is_some())
             .field("vaults", &self.vaults)
             .field("automations", &self.automations)
+            .field("artifacts", &self.artifacts)
             .field("session_idle", &self.session_idle)
             .field("stats_interval", &self.stats_interval)
             .finish_non_exhaustive()
@@ -463,6 +474,7 @@ impl BootstrapConfig {
 
         let model = optional_non_empty(lookup(MODEL_ENV), MODEL_ENV)?;
         let automations = crate::config::AutomationsConfig::from_env_map(&lookup)?;
+        let artifacts = crate::config::ArtifactsConfig::from_env_map(&lookup)?;
 
         let settings_json = match lookup(SETTINGS_JSON_ENV) {
             Some(value) => {
@@ -562,6 +574,7 @@ impl BootstrapConfig {
             sandbox,
             vaults,
             automations,
+            artifacts,
         })
     }
 
@@ -591,6 +604,12 @@ impl BootstrapConfig {
             channel_capacity: ACTOR_CHANNEL_CAPACITY,
             vaults,
             sandbox: self.sandbox.clone().map(crate::sandbox::SandboxClient::new),
+            artifacts: None,
+            internal_base_url: None,
+            artifact_mcp_key: self
+                .artifacts
+                .as_ref()
+                .map(|_| self.api_key.artifact_mcp_key()),
         }
     }
 
@@ -611,6 +630,7 @@ impl BootstrapConfig {
             },
             sse_heartbeat: self.sse_heartbeat,
             automations: self.automations,
+            artifacts: self.artifacts.clone(),
         }
     }
 }

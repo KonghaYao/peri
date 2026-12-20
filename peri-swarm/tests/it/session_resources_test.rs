@@ -543,6 +543,8 @@ async fn session_list_query_and_create_validation_are_explicit() {
     }
 }
 
+#[path = "session_resources_test/artifacts.rs"]
+mod artifacts;
 #[path = "session_resources_test/flow.rs"]
 mod flow;
 #[path = "session_resources_test/update.rs"]

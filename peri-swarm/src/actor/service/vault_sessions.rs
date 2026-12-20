@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::activity::ActivityKind;
 use super::{
-    store_failure, AcpSwarmService, ItemLog, LogicalId, SessionRuntime, SwarmError,
+    store_failure, AcpSwarmService, ChildSpec, ItemLog, LogicalId, SessionRuntime, SwarmError,
     SwarmSessionPatch, SwarmSessionRow,
 };
 use crate::actor::vault_host::VaultHostOpening;
@@ -85,7 +85,15 @@ impl AcpSwarmService {
             .store()?
             .transition_vault_state(row, &[from], to)
             .await
-            .map_err(session_error)?
+            .map_err(|error| match error {
+                VaultError::Conflict if to == SessionState::VaultMutating => SwarmError::new(
+                    crate::domain::ErrorKind::Unavailable,
+                    crate::domain::ErrorCode::VaultRuntimeUnavailable,
+                    "the Vault session is busy, retry the operation shortly",
+                )
+                .with_source(error),
+                other => session_error(other),
+            })?
         {
             return Ok(());
         }
@@ -107,6 +115,7 @@ impl AcpSwarmService {
                 .ok_or_else(stop_unconfirmed)?
                 .is_ready()
                 .await?
+                && !self.can_refresh_artifacts(runtime, logical_id).await
             {
                 return Ok(true);
             }
@@ -190,14 +199,20 @@ impl AcpSwarmService {
             hub.sender(),
             hub.tail(),
         ));
-        let config = self.child_config(
-            PathBuf::from(&row.cwd),
+        let logical_id = LogicalId::parse(&row.logical_id)?;
+        let config = self.child_config(ChildSpec {
+            logical_id: &logical_id,
+            cwd: PathBuf::from(&row.cwd),
             model,
-            row.instructions.clone(),
-            Vec::new(),
-            None,
-            row.root_session_id.clone(),
-        );
+            instructions: row.instructions.clone(),
+            mcp_tools: Vec::new(),
+            workspace: None,
+            root_session_id: row.root_session_id.clone(),
+        });
+        let artifact_expires_at = config
+            .artifacts_mcp
+            .as_ref()
+            .map(|binding| binding.token.expires_at());
         let vaults = self.vaults();
         let (live, opening) = match vaults.start(row).await {
             Ok(opened) => opened,
@@ -236,6 +251,7 @@ impl AcpSwarmService {
                     let mut runtime =
                         SessionRuntime::new_counted(child, log, self.counters.clone());
                     runtime.vault = Some(live);
+                    runtime.artifact_expires_at = artifact_expires_at;
                     return Ok((Arc::new(runtime), opening));
                 }
                 runtime_unavailable()

@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use crate::domain::input_id::input_id_for_key;
 use crate::domain::{
-    Cursor, ItemOrder, ItemsWindow, LogicalId, MetricsWindow, SessionsWindow, SubagentsWindow,
-    SwarmError, TurnsWindow, MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS, MAX_METADATA_VALUE_CHARS,
+    ArtifactsWindow, Cursor, ItemOrder, ItemsWindow, LogicalId, MetricsWindow, SessionsWindow,
+    SubagentsWindow, SwarmError, TurnsWindow, MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS,
+    MAX_METADATA_VALUE_CHARS,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -81,6 +82,9 @@ pub type SessionsQuery = HashMap<String, String>;
 
 /// Raw `environments.list` query.
 pub type EnvironmentsQuery = HashMap<String, String>;
+
+/// Raw `GET .../artifacts` query.
+pub type ArtifactsQuery = HashMap<String, String>;
 
 /// Form decoding a HashMap would silently accept the last repeated key, even
 /// for an id cursor or metadata filter. Check the decoded keys before merging.
@@ -271,6 +275,62 @@ pub fn resolve_subagents_window(query: &SubagentsQuery) -> Result<SubagentsWindo
         order,
         after: query.after.clone(),
         limit,
+    })
+}
+
+/// `GET /v1/agents/sessions/{id}/artifacts` query. The official default order is
+/// `desc`; `environment_id` filters against the owning session's environment and
+/// an empty value selects sessions without a hosted environment id.
+pub fn resolve_artifacts_window(query: &ArtifactsQuery) -> Result<ArtifactsWindow, SwarmError> {
+    let mut after = None;
+    let mut limit = None;
+    let mut order = None;
+    let mut environment_id = None;
+    for (name, value) in query {
+        match name.as_str() {
+            "after" => after = Some(value.clone()),
+            "limit" => {
+                limit = Some(value.parse::<u32>().map_err(|_| {
+                    SwarmError::invalid_query("limit must be a positive integer")
+                        .with_details(json!({ "field": "limit", "received": value }))
+                })?);
+            }
+            "order" => order = Some(value.clone()),
+            "environment_id" => environment_id = Some(value.clone()),
+            other => {
+                return Err(SwarmError::invalid_query(format!(
+                    "unknown query parameter `{other}`"
+                ))
+                .with_details(json!({ "field": other })));
+            }
+        }
+    }
+    validate_after(after.as_deref())?;
+    if let Some(value) = environment_id.as_deref() {
+        if value.chars().any(char::is_control) {
+            return Err(SwarmError::invalid_query(
+                "environment_id must not contain control characters",
+            )
+            .with_details(json!({ "field": "environment_id" })));
+        }
+    }
+    let limit = limit.unwrap_or(ArtifactsWindow::DEFAULT_LIMIT);
+    if limit == 0 || limit > ArtifactsWindow::MAX_LIMIT {
+        return Err(SwarmError::invalid_query(format!(
+            "limit must be within 1..={}",
+            ArtifactsWindow::MAX_LIMIT
+        ))
+        .with_details(json!({ "field": "limit", "received": limit })));
+    }
+    let order = match order.as_deref() {
+        Some(value) => ItemOrder::parse(value)?,
+        None => ItemOrder::Desc,
+    };
+    Ok(ArtifactsWindow {
+        order,
+        after,
+        limit,
+        environment_id,
     })
 }
 

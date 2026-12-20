@@ -1,6 +1,6 @@
 # peri-swarm 代码索引
 
-更新于 2026-12-12
+更新：2026-12-17
 
 `peri-swarm` 是 HTTP 网关 + 进程内 ACP 宿主。会话与事件路由依赖 `SwarmService` 端口，
 替换执行实现不改变这些路径的 HTTP 契约；注册表路由（保存 Agent、模板、自动化）还依赖
@@ -21,13 +21,14 @@
 | 网关、Engine、必要任务监督、进程锁监控、信号与排空 | [`peri-swarm/src/bootstrap/ingress.rs`](../../peri-swarm/src/bootstrap/ingress.rs)、[`peri-swarm/src/bootstrap/engine.rs`](../../peri-swarm/src/bootstrap/engine.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/signal.rs`](../../peri-swarm/src/bootstrap/signal.rs) |
 | `peri-swarm/src/config_check/`（只读预检：`CheckReport` 稳定 schema、文本/JSON、baseline 对比、`--probe` 只读探测；解析失败输出最小 `config.parse` 报告） | [`peri-swarm/src/config_check/mod.rs`](../../peri-swarm/src/config_check/mod.rs)、[`peri-swarm/src/config_check/report.rs`](../../peri-swarm/src/config_check/report.rs)、[`peri-swarm/src/config_check/probe.rs`](../../peri-swarm/src/config_check/probe.rs) |
 | `peri-swarm/src/config.rs`（`SwarmConfig::from_env`、bind/鉴权/SSE 心跳/沙箱开关；Mini 空闲秒数 `PERI_SWARM_SESSION_IDLE_SECS`，默认 300，`0` 关闭） | [`peri-swarm/src/config.rs`](../../peri-swarm/src/config.rs)、[`peri-swarm/src/config_vaults.rs`](../../peri-swarm/src/config_vaults.rs)、[`peri-swarm/src/config_automations.rs`](../../peri-swarm/src/config_automations.rs) |
+| `peri-swarm/src/config_artifacts.rs`（artifacts 后端配置：`PERI_SWARM_ARTIFACT_*`、`fs`/`s3` 解析、凭据变量间接读取；未设置 `BACKEND` 时 artifacts 关闭） | [`peri-swarm/src/config_artifacts.rs`](../../peri-swarm/src/config_artifacts.rs) |
 | `peri-swarm/src/bootstrap_vaults.rs`（Vault 维护子命令与网关 TLS 包装） | [`peri-swarm/src/bootstrap_vaults/tls.rs`](../../peri-swarm/src/bootstrap_vaults/tls.rs) |
 | `peri-swarm/src/lib.rs`（公共重导出与 feature 边界） | [`peri-swarm/src/lib.rs`](../../peri-swarm/src/lib.rs) |
 
 ## Feature 组合
 
-`full = ["rivet", "telemetry"]` 是默认值。`rivet` 控制 Cluster 调度器与 Engine 装配，
-`telemetry` 只控制 OTLP。四种组合都由 [`scripts/check-swarm-features.sh`](../../scripts/check-swarm-features.sh)
+`full = ["rivet", "telemetry"]` 是默认值。`rivet` 控制 Cluster 调度器与 Engine 装配并启用
+`artifacts-s3`（S3 兼容 blob 后端），`telemetry` 只控制 OTLP。四种组合都由 [`scripts/check-swarm-features.sh`](../../scripts/check-swarm-features.sh)
 编译 `--all-targets` 并断言正常依赖图。
 
 | 组合 | 默认模式 | Cluster 调度 | OTLP |
@@ -81,6 +82,8 @@ Mini 且不探测 Engine。无 `telemetry` 构建由
 | 列表窗口、游标、`Idempotency-Key`、`Last-Event-ID` | [`peri-swarm/src/http/request/pages.rs`](../../peri-swarm/src/http/request/pages.rs) |
 | `metadata` / `prompt_cache_options` 解析 | [`peri-swarm/src/http/request/metadata.rs`](../../peri-swarm/src/http/request/metadata.rs) |
 | environments / files / workspace 路径解析 | [`peri-swarm/src/http/request/environments.rs`](../../peri-swarm/src/http/request/environments.rs) |
+| 会话 artifacts REST 路由（`list_artifacts` / `get_artifact` / `delete_artifact` / `get_artifact_content`；无 upload 路由） | [`peri-swarm/src/http/artifacts.rs`](../../peri-swarm/src/http/artifacts.rs) |
+| 内部 artifacts MCP 端点（`POST /v1/internal/artifacts/mcp`、按会话 token 门禁、`upload_artifact` 参数校验与错误输出） | [`peri-swarm/src/http/internal_artifacts.rs`](../../peri-swarm/src/http/internal_artifacts.rs) |
 | 会话的 Vault 挂载意图与网络限制 | [`peri-swarm/src/http/session_vaults.rs`](../../peri-swarm/src/http/session_vaults.rs) |
 | 保存的 Agent 路由与 `method_not_allowed` | [`peri-swarm/src/http/agents.rs`](../../peri-swarm/src/http/agents.rs)、[`peri-swarm/src/http/agent_request.rs`](../../peri-swarm/src/http/agent_request.rs) |
 | 环境模板路由与严格解析 | [`peri-swarm/src/http/templates.rs`](../../peri-swarm/src/http/templates.rs)、[`peri-swarm/src/http/template_request.rs`](../../peri-swarm/src/http/template_request.rs) |
@@ -106,6 +109,7 @@ Mini 且不探测 Engine。无 `telemetry` 构建由
 | `domain::session_agent`（保存 Agent 快照与公开投影） | [`peri-swarm/src/domain/session_agent.rs`](../../peri-swarm/src/domain/session_agent.rs) |
 | `domain::subagent`（子线程投影与分页） | [`peri-swarm/src/domain/subagent.rs`](../../peri-swarm/src/domain/subagent.rs) |
 | `domain::environment`（环境/文件资源与窗口） | [`peri-swarm/src/domain/environment.rs`](../../peri-swarm/src/domain/environment.rs) |
+| `domain::artifact`（`OfficialArtifact`、`ArtifactRow`、`ArtifactsWindow`；上传名称/来源/元数据与幂等键边界） | [`peri-swarm/src/domain/artifact.rs`](../../peri-swarm/src/domain/artifact.rs) |
 | `domain::agents` / `environment_template` / `automation`（注册表资源） | [`peri-swarm/src/domain/agents.rs`](../../peri-swarm/src/domain/agents.rs)、[`peri-swarm/src/domain/environment_template.rs`](../../peri-swarm/src/domain/environment_template.rs)、[`peri-swarm/src/domain/automation.rs`](../../peri-swarm/src/domain/automation.rs) |
 | 通用分页、资源 id、workspace 路径、patch 三态 | [`peri-swarm/src/domain/page.rs`](../../peri-swarm/src/domain/page.rs)、[`peri-swarm/src/domain/resource_id.rs`](../../peri-swarm/src/domain/resource_id.rs)、[`peri-swarm/src/domain/workspace.rs`](../../peri-swarm/src/domain/workspace.rs)、[`peri-swarm/src/domain/patch.rs`](../../peri-swarm/src/domain/patch.rs) |
 | `domain::event` / `session_resource`（流事件与官方资源壳） | [`peri-swarm/src/domain/event.rs`](../../peri-swarm/src/domain/event.rs)、[`peri-swarm/src/domain/session_resource.rs`](../../peri-swarm/src/domain/session_resource.rs) |
@@ -177,12 +181,26 @@ Automation 的定时触发与投递租约由 `scheduler/` 独立负责。
 | environments / files / templates / automations / subagents | [`peri-swarm/src/service/environments.rs`](../../peri-swarm/src/service/environments.rs)、[`peri-swarm/src/service/templates.rs`](../../peri-swarm/src/service/templates.rs)、[`peri-swarm/src/service/automations.rs`](../../peri-swarm/src/service/automations.rs)、[`peri-swarm/src/service/automation_agent.rs`](../../peri-swarm/src/service/automation_agent.rs)、[`peri-swarm/src/service/subagents.rs`](../../peri-swarm/src/service/subagents.rs) |
 | 会话 Vault 绑定 | [`peri-swarm/src/service/session_vaults.rs`](../../peri-swarm/src/service/session_vaults.rs) |
 
+## 会话 artifacts
+
+显式上传由内部 MCP 工具 `upload_artifact`（`POST /v1/internal/artifacts/mcp`）完成；公开 REST
+只有列表、读取、删除与内容读取四条路由，`POST .../artifacts` 返回 `405`。状态库存九列元数据
+（`swarm_artifacts`），字节流存 OpenDAL（`fs` 或 `s3` 内容寻址 CAS）。
+
+| 入口 | 实现文件 |
+| --- | --- |
+| `artifacts::ArtifactService`（`upload` / `list` / `get` / `delete` / `content_head` / `open_content`；SHA-256 CAS、幂等重放与冲突、实时 size stat） | [`peri-swarm/src/artifacts/mod.rs`](../../peri-swarm/src/artifacts/mod.rs) |
+| `artifacts::blob`（`ArtifactBlobStore`、`OpenDalBlobs`、`cas_key`、`parse_range`；`s3` 适配受 `artifacts-s3` feature 控制） | [`peri-swarm/src/artifacts/blob/mod.rs`](../../peri-swarm/src/artifacts/blob/mod.rs)、[`peri-swarm/src/artifacts/blob/opendal.rs`](../../peri-swarm/src/artifacts/blob/opendal.rs) |
+| `artifacts::mcp`（`TOOL_NAME`、`ROUTE_PATH`、`ArtifactMcpKey` / `ArtifactMcpToken` 按会话 HMAC token） | [`peri-swarm/src/artifacts/mcp.rs`](../../peri-swarm/src/artifacts/mcp.rs) |
+| 文件流读取入口（`upload_artifact` 的 hosted 来源）：`SandboxClient::open_file` / `open_file_in_sandbox`、`download_file` 与桥错误映射 | [`peri-swarm/src/sandbox/client.rs`](../../peri-swarm/src/sandbox/client.rs)、[`peri-swarm/src/service/environments.rs`](../../peri-swarm/src/service/environments.rs) |
+| `ArtifactStore` 端口与内存/PostgreSQL 实现（幂等键查询、列表排序与删除） | [`peri-swarm/src/store/artifacts.rs`](../../peri-swarm/src/store/artifacts.rs)、[`peri-swarm/src/store/memory_artifacts.rs`](../../peri-swarm/src/store/memory_artifacts.rs)、[`peri-swarm/src/store/postgres/artifacts.rs`](../../peri-swarm/src/store/postgres/artifacts.rs) |
+
 ## 持久化（store）
 
 | 入口 | 实现文件 |
 | --- | --- |
 | `store::SwarmStore` / `SwarmStateStore` 端口、页与错误映射 | [`peri-swarm/src/store/mod.rs`](../../peri-swarm/src/store/mod.rs) |
-| PostgreSQL 状态库（schema v4、迁移、advisory lock） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs)、[`peri-swarm/src/store/postgres/schema.rs`](../../peri-swarm/src/store/postgres/schema.rs) |
+| PostgreSQL 状态库（schema v5、迁移、advisory lock；v5 新增 `swarm_artifacts` 表与索引） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs)、[`peri-swarm/src/store/postgres/schema.rs`](../../peri-swarm/src/store/postgres/schema.rs)、[`peri-swarm/src/store/postgres/swarm_v5_schema.rs`](../../peri-swarm/src/store/postgres/swarm_v5_schema.rs) |
 | Mini 进程锁（专用连接、`pg_try_advisory_lock`、失联退出） | [`peri-swarm/src/store/postgres/process_lock.rs`](../../peri-swarm/src/store/postgres/process_lock.rs) |
 | 会话行、turn、item 读写 | [`peri-swarm/src/store/postgres/session.rs`](../../peri-swarm/src/store/postgres/session.rs)、[`peri-swarm/src/store/postgres/turn.rs`](../../peri-swarm/src/store/postgres/turn.rs)、[`peri-swarm/src/store/postgres/item.rs`](../../peri-swarm/src/store/postgres/item.rs) |
 | 注册表（Agent / 模板 / 自动化） | [`peri-swarm/src/store/postgres/agents.rs`](../../peri-swarm/src/store/postgres/agents.rs)、[`peri-swarm/src/store/postgres/templates.rs`](../../peri-swarm/src/store/postgres/templates.rs)、[`peri-swarm/src/store/postgres/automations.rs`](../../peri-swarm/src/store/postgres/automations.rs) |
@@ -258,6 +276,9 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 | `openai_compat_test.rs` | Chat Completions 直通：别名、鉴权改写、SSE 字节转发、开关 |
 | `telemetry_test.rs`（`telemetry` feature） | OTLP/HTTP 导出到本地 stub collector；死接收端不阻塞请求与关闭、503 每批只尝试一次、小队列不影响请求、指标标签不含会话/请求 id |
 | `sandbox_stub.rs` | 沙箱服务替身（非测试套件） |
+| `internal_artifacts_mcp_test.rs`（+ `internal_artifacts_mcp_test/upload.rs`、`internal_artifacts_mcp_test/hosted.rs`） | 内部 artifacts MCP 发现/鉴权/body 上限；`upload_artifact` 工作区上传、参数边界、幂等重放与冲突、hosted 沙箱流与错误映射 |
+| `session_resources_test/artifacts.rs` | artifacts 四条 REST 路由（`POST` 405、未配置 503、列表分页与过滤、内容 Range/ETag/条件读取） |
+| lib `artifacts/service_test.rs`、`artifacts/service_upload_test.rs`、`artifacts/service_failure_test.rs`、`artifacts/mcp_test.rs`、`config_artifacts_test.rs`、`http/internal_artifacts_test.rs`、`actor/service/artifacts_mcp_test.rs` | artifacts 服务上传/分页/删除/失败映射、上传参数边界与幂等、内部 MCP token 与配置脱敏、`PERI_SWARM_ARTIFACT_*` 解析与 feature 门禁、MCP 注入条件与 token 绑定 |
 
 外部依赖缺失时相关用例 `#[ignore]` 或显式失败。`PERI_TEST_POSTGRES_URL` 在 peri-swarm 内
 只用于每个用例独立 schema 的 store（`store/postgres`）契约测试；`state_store_*` 两库部署

@@ -10,6 +10,7 @@
 //! 内存实现供契约测试使用，生产路径始终使用两个不同的 PostgreSQL 库。
 
 pub mod actor;
+pub mod artifacts;
 pub mod bootstrap;
 pub mod config;
 pub mod dispatch;

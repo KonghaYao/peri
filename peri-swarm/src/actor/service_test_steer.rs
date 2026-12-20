@@ -2,6 +2,7 @@
 //!
 //! Child module of `service_test.rs`; shares its fixtures and helpers.
 
+use super::super::ChildSpec;
 use super::*;
 
 #[tokio::test]
@@ -646,23 +647,25 @@ async fn child_config_propagates_the_shared_handle_to_both_child_paths() {
     );
 
     // `spawn_runtime` shape: reserved root id, no persisted model/instructions.
-    let created = service.child_config(
-        std::path::PathBuf::from("/tmp/create"),
-        None,
-        None,
-        Vec::new(),
-        None,
-        "0192f0c5-0000-7000-8000-000000000010".to_owned(),
-    );
+    let created = service.child_config(ChildSpec {
+        logical_id: &LogicalId::parse("agent-create").expect("logical id"),
+        cwd: std::path::PathBuf::from("/tmp/create"),
+        model: None,
+        instructions: None,
+        mcp_tools: Vec::new(),
+        workspace: None,
+        root_session_id: "0192f0c5-0000-7000-8000-000000000010".to_owned(),
+    });
     // `ensure_live` shape: values read back from the persisted row.
-    let reattached = service.child_config(
-        std::path::PathBuf::from("/tmp/reattach"),
-        Some("deployment-model".to_owned()),
-        Some("persisted instructions".to_owned()),
-        vec![tool("server-a", json!("always"))],
-        None,
-        "0192f0c5-0000-7000-8000-000000000011".to_owned(),
-    );
+    let reattached = service.child_config(ChildSpec {
+        logical_id: &LogicalId::parse("agent-reattach").expect("logical id"),
+        cwd: std::path::PathBuf::from("/tmp/reattach"),
+        model: Some("deployment-model".to_owned()),
+        instructions: Some("persisted instructions".to_owned()),
+        mcp_tools: vec![tool("server-a", json!("always"))],
+        workspace: None,
+        root_session_id: "0192f0c5-0000-7000-8000-000000000011".to_owned(),
+    });
 
     for config in [created, reattached] {
         let propagated = config

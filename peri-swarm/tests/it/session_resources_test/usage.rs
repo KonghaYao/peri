@@ -316,31 +316,6 @@ async fn unmappable_official_resources_return_gateway_json_404() {
         ),
         (
             Method::GET,
-            "/v1/agents/sessions/agent-x/artifacts",
-            "sessions.artifacts",
-        ),
-        (
-            Method::POST,
-            "/v1/agents/sessions/agent-x/artifacts",
-            "sessions.artifacts",
-        ),
-        (
-            Method::GET,
-            "/v1/agents/sessions/agent-x/artifacts/art_1",
-            "sessions.artifacts",
-        ),
-        (
-            Method::DELETE,
-            "/v1/agents/sessions/agent-x/artifacts/art_1",
-            "sessions.artifacts",
-        ),
-        (
-            Method::GET,
-            "/v1/agents/sessions/agent-x/artifacts/art_1/content",
-            "sessions.artifacts.content",
-        ),
-        (
-            Method::GET,
             "/v1/agents/sessions/agent-x/subagents/sub_1/items",
             "sessions.subagents.items",
         ),

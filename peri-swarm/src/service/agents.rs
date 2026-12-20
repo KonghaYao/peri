@@ -10,8 +10,9 @@
 
 use crate::domain::official::unix_now;
 use crate::domain::{
-    issue_id, AgentDefinition, AgentDeleted, AgentPatch, AgentRow, AgentsPage, ItemOrder,
-    McpTransport, PersistedAgentTool, ResourceWindow, ServiceTier, SwarmError, AGENT_ID_PREFIX,
+    issue_id, AgentDefinition, AgentDeleted, AgentPatch, AgentRow, AgentsPage, ErrorCode,
+    ErrorKind, ItemOrder, McpTransport, PersistedAgentTool, ResourceWindow, ServiceTier,
+    SwarmError, AGENT_ID_PREFIX,
 };
 use crate::store::{AgentStore, StoreError};
 
@@ -181,6 +182,42 @@ pub(crate) fn validate_allowed_tools(
     Ok(Some(value.clone()))
 }
 
+/// MCP server labels owned by the gateway, the ACP host, or the runtime.
+///
+/// Matched ASCII case-insensitively: ACP and the host resolve server names
+/// case-insensitively for reserved-name checks, so a variant such as
+/// `Workspace` would otherwise bypass this boundary and collide later.
+pub(crate) const RESERVED_MCP_SERVER_LABELS: [&str; 3] = ["workspace", "peri", "swarm_artifacts"];
+
+pub(crate) fn is_reserved_mcp_server_label(label: &str) -> bool {
+    RESERVED_MCP_SERVER_LABELS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(label))
+}
+
+/// Reject a caller-declared server label reserved for an internal server.
+///
+/// The response is a typed `409 identity_conflict` without naming which
+/// internal binding owns the label.
+pub(crate) fn ensure_mcp_server_label_available(
+    label: &str,
+    field: &str,
+) -> Result<(), SwarmError> {
+    if !is_reserved_mcp_server_label(label) {
+        return Ok(());
+    }
+    Err(SwarmError::new(
+        ErrorKind::Conflict,
+        ErrorCode::IdentityConflict,
+        "server_label is reserved",
+    )
+    .with_details(serde_json::json!({
+        "field": field,
+        "serverLabel": label,
+        "reason": "reserved_server_label",
+    })))
+}
+
 /// Official MCP fields whose non-default values this deployment cannot execute.
 pub(crate) struct McpApplicability<'a> {
     pub credential_id: Option<&'a str>,
@@ -248,6 +285,7 @@ pub fn ensure_agent_applicable(definition: &AgentDefinition, path: &str) -> Resu
                 &format!("{base}.type"),
             ));
         };
+        ensure_mcp_server_label_available(&mcp.server_label, &format!("{base}.server_label"))?;
         if let McpTransport::Stdio { .. } = mcp.transport {
             return Err(SwarmError::unsupported_mcp_transport(
                 "stdio",
@@ -286,8 +324,8 @@ pub fn agent_window(order: ItemOrder, after: Option<String>, limit: Option<u32>)
 mod tests {
     use super::ensure_agent_applicable;
     use crate::domain::{
-        AgentDefinition, McpAgentTool, McpConnectionOrigin, McpTransport, MultiAgent,
-        PersistedAgentTool, ReasoningEffort, ServiceTier, TextFormat, TextVerbosity,
+        AgentDefinition, ErrorCode, ErrorKind, McpAgentTool, McpConnectionOrigin, McpTransport,
+        MultiAgent, PersistedAgentTool, ReasoningEffort, ServiceTier, TextFormat, TextVerbosity,
     };
 
     fn mcp() -> PersistedAgentTool {
@@ -312,6 +350,65 @@ mod tests {
         let mut definition = AgentDefinition::new("gpt-5");
         definition.tools.push(mcp());
         ensure_agent_applicable(&definition, "target.agent").expect("http mcp is applicable");
+    }
+
+    #[test]
+    fn reserved_server_labels_are_rejected_case_insensitively() {
+        for label in [
+            "workspace",
+            "Workspace",
+            "WORKSPACE",
+            "peri",
+            "Peri",
+            "PERI",
+            "swarm_artifacts",
+            "Swarm_Artifacts",
+            "SWARM_ARTIFACTS",
+        ] {
+            let mut definition = AgentDefinition::new("gpt-5");
+            let PersistedAgentTool::Mcp(mut tool) = mcp() else {
+                unreachable!()
+            };
+            tool.server_label = label.to_owned();
+            definition.tools.push(PersistedAgentTool::Mcp(tool));
+            let error = ensure_agent_applicable(&definition, "target.agent")
+                .expect_err("reserved server label");
+            assert_eq!(error.kind(), ErrorKind::Conflict, "{label}");
+            assert_eq!(error.code(), ErrorCode::IdentityConflict, "{label}");
+            assert_eq!(
+                error.details()["field"],
+                "target.agent.tools[0].server_label",
+                "{label}"
+            );
+            assert_eq!(error.details()["serverLabel"], label, "{label}");
+            assert_eq!(
+                error.details()["reason"],
+                "reserved_server_label",
+                "{label}"
+            );
+            assert!(
+                !error.message().contains("workspace"),
+                "error message must not leak internal binding details: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn labels_that_only_resemble_reserved_names_remain_applicable() {
+        for label in [
+            "workspace-companion",
+            "peri-tools",
+            "swarm_artifacts_backup",
+        ] {
+            let mut definition = AgentDefinition::new("gpt-5");
+            let PersistedAgentTool::Mcp(mut tool) = mcp() else {
+                unreachable!()
+            };
+            tool.server_label = label.to_owned();
+            definition.tools.push(PersistedAgentTool::Mcp(tool));
+            ensure_agent_applicable(&definition, "target.agent")
+                .unwrap_or_else(|error| panic!("{label} must remain applicable: {error:?}"));
+        }
     }
 
     #[test]

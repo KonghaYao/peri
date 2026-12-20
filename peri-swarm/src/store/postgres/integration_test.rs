@@ -35,6 +35,7 @@ async fn first_open_creates_the_owned_schema() {
         tables,
         vec![
             "swarm_agents",
+            "swarm_artifacts",
             "swarm_automation_invocations",
             "swarm_automations",
             "swarm_bindings",
@@ -48,7 +49,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_vault_credentials",
             "swarm_vaults",
         ],
-        "状态库只拥有十三张 Swarm 表"
+        "状态库只拥有十四张 Swarm 表"
     );
 
     let pool = fixture.pool().await;
@@ -67,6 +68,9 @@ async fn first_open_creates_the_owned_schema() {
     assert_eq!(
         indexes,
         [
+            "swarm_artifacts_by_idempotency",
+            "swarm_artifacts_by_session",
+            "swarm_artifacts_by_sha256",
             "swarm_automation_invocations_occurrence",
             "swarm_automation_invocations_queue",
             "swarm_automations_by_target_agent",
@@ -189,17 +193,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 5").await;
+    fixture.execute("UPDATE swarm_meta SET version = 6").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 5 must not be accepted");
+        .expect_err("version 6 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 5,
-                expected: 4
+                found: 6,
+                expected: 5
             }
         ),
         "{error:?}"
@@ -211,7 +215,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            5,
+            6,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],
@@ -803,5 +807,125 @@ async fn a_write_that_never_reaches_commit_is_rolled_back() {
 
     pool.close().await;
     store.close().await.expect("close");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn artifact_writes_and_replays_are_bound_to_the_same_root() {
+    use crate::store::ArtifactStore;
+    let fixture = TestSchema::create_required().await;
+    let store = fixture.store().await;
+    let session = session("logical-1", "/workspace/a");
+    store.swarm_upsert_session(session.clone()).await.unwrap();
+    assert!(matches!(
+        store.lock_artifact_session("logical-1", "old").await,
+        Err(StoreError::NotFound(_))
+    ));
+    let guard = store
+        .lock_artifact_session("logical-1", &session.root_session_id)
+        .await
+        .unwrap();
+    let locked = sqlx::query(
+        "SELECT 1 FROM swarm_sessions WHERE logical_id = 'logical-1' FOR UPDATE NOWAIT",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect_err("workspace read blocks deletion");
+    assert_eq!(
+        locked
+            .as_database_error()
+            .and_then(|err| err.code())
+            .as_deref(),
+        Some("55P03")
+    );
+    drop(guard);
+    let row = crate::domain::ArtifactRow {
+        artifact_id: "art_guard".into(),
+        logical_id: session.logical_id.clone(),
+        name: "test".into(),
+        sha256: "a".repeat(64),
+        metadata: Default::default(),
+        source: "upload".into(),
+        created_at: 1,
+        expires_at: None,
+        idempotency_key: Some("key".into()),
+    };
+    assert!(matches!(
+        store.create_artifact("old", row.clone()).await,
+        Err(StoreError::NotFound(_))
+    ));
+    store
+        .create_artifact(&session.root_session_id, row)
+        .await
+        .unwrap();
+    assert!(store
+        .get_artifact_by_idempotency("logical-1", "old", "key")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_artifact_by_idempotency("logical-1", &session.root_session_id, "key")
+        .await
+        .unwrap()
+        .is_some());
+    store.swarm_delete_session("logical-1").await.unwrap();
+    store.close().await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn vault_mutation_and_workspace_read_are_mutually_exclusive() {
+    use crate::domain::{
+        EnvironmentKind, EnvironmentRef,
+        SessionState::{Idle, VaultMutating},
+    };
+    use crate::store::{ArtifactStore, VaultStore};
+    let fixture = TestSchema::create_required().await;
+    let store = fixture.store().await;
+    let mut row = session("logical-1", "/workspace/a");
+    row.environment = EnvironmentRef {
+        kind: EnvironmentKind::OpenAiHosted,
+        id: Some("env-vault".to_owned()),
+    };
+    store.swarm_upsert_session(row.clone()).await.unwrap();
+    let read = || store.lock_artifact_session(&row.logical_id, &row.root_session_id);
+    let guard = read().await.unwrap();
+    assert_eq!(
+        store
+            .transition_vault_state(&row, &[Idle], VaultMutating)
+            .await,
+        Err(crate::vaults::VaultError::Conflict)
+    );
+    drop(guard);
+    // SQLx starts rollback on drop. Wait for that connection to return
+    // before checking that the same transition is now admissible.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match store
+                .transition_vault_state(&row, &[Idle], VaultMutating)
+                .await
+            {
+                Ok(true) => break,
+                Err(crate::vaults::VaultError::Conflict) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                other => panic!("unexpected transition result: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("mutation after reader released");
+    assert!(matches!(
+        read().await,
+        Err(crate::store::StoreError::NotFound(_))
+    ));
+    assert!(store
+        .transition_vault_state(&row, &[VaultMutating], Idle)
+        .await
+        .unwrap());
+    drop(read().await.unwrap());
+    store.close().await.unwrap();
     fixture.close().await;
 }
