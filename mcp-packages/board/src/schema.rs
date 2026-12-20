@@ -20,8 +20,8 @@ fn tool(
     )
 }
 
-/// Consumer actions are routable but absent from tools/list. The package
-/// checks the consumer capability even on calls that skipped discovery.
+/// Host-only consumer actions are routable but absent from tools/list. The
+/// package checks the consumer capability even on calls that skipped discovery.
 pub(crate) fn tools() -> Vec<Tool> {
     let id = json!({"type":"string","minLength":1});
     let message = json!({"taskId":id,"requestId":id,"text":id});

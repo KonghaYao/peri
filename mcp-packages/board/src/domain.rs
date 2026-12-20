@@ -9,7 +9,7 @@ mod query;
 mod results;
 mod routing;
 
-use crate::storage::{Owner, PeriSqliteBackend, PeriTx, RENEW_INTERVAL};
+use crate::storage::{PeriSqliteBackend, PeriTx};
 use commands::TxClient;
 use journal::Journal;
 pub(crate) use journal::SCHEMA;
@@ -18,9 +18,9 @@ pub use routing::{actors_conflict, is_read_only_kind};
 use rs_board::{BoardError, Client, Commands, EmbeddedBoard, Message, Task, Worker};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, path::Path, sync::Arc};
+use std::{cell::RefCell, path::Path, sync::Arc, time::Duration};
 use tokio::{
-    sync::{oneshot, Mutex},
+    sync::{oneshot, watch, Mutex},
     task::{spawn_blocking, JoinHandle},
 };
 
@@ -33,6 +33,11 @@ const DEFAULT_CHANNEL: &str = "work";
 /// agent-side header wraps it. Longer result or reason bodies become a
 /// BoardStatus pointer instead of embedding an oversized body.
 pub(crate) const MAX_DELIVERY_TEXT_BYTES: usize = 60 * 1024;
+/// Short poll on the project's own connection. `PRAGMA data_version` changes
+/// only when another connection commits, so it wakes local listeners without
+/// writing or broadcasting when nothing changed. It is an invalidation signal
+/// only; revisions and cursor/CAS checks remain authoritative.
+const CHANGE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DomainError {
@@ -104,6 +109,7 @@ fn label<'a>(message: &'a Message, name: &str) -> &'a str {
 
 pub(crate) struct Domain {
     board: EmbeddedBoard<PeriSqliteBackend>,
+    updates: watch::Sender<u64>,
     gate: Arc<Mutex<Option<Background>>>,
 }
 
@@ -112,51 +118,47 @@ struct Background {
     task: JoinHandle<Result<()>>,
 }
 
-// A different workspace can temporarily hold SQLite's single writer slot.
-// Never replay a host command. Renewal is a fenced, idempotent SQL update.
-async fn renew(owner: &Owner) -> Result<()> {
-    let mut retries = 3;
+/// Keeps the Board worker alive and watches other connections' commits on the
+/// project's own connection. Stopping or shutdown always waits for the worker
+/// to drain, and the watcher exits with the same task, so no polling task leaks.
+async fn supervise(
+    worker: Worker,
+    backend: PeriSqliteBackend,
+    updates: watch::Sender<u64>,
+    mut last: i64,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut outcome = Ok(());
     loop {
-        let lease = owner.clone();
-        let result = spawn_blocking(move || lease.renew()).await?;
-        match result {
-            Err(DomainError::Database(ref error))
-                if retries > 0
-                    && matches!(
-                        error.sqlite_error_code(),
-                        Some(
-                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                        )
-                    ) =>
-            {
-                retries -= 1;
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-            other => return other,
-        }
-    }
-}
-
-// Dropping the last view closes the stop channel even if BoardClose never arrived.
-// The worker holds the backend alive until any in-flight operation has drained.
-async fn supervise(worker: Worker, owner: Owner, mut stop: oneshot::Receiver<()>) -> Result<()> {
-    let result = loop {
         tokio::select! {
             biased;
-            _ = &mut stop => break Ok(()),
-            _ = tokio::time::sleep(RENEW_INTERVAL) => {
-                if let Err(error) = renew(&owner).await {
-                    tracing::error!(%error, "Board owner renewal failed, stopping the project worker");
-                    break Err(error);
+            _ = &mut stop => break,
+            _ = tokio::time::sleep(CHANGE_POLL_INTERVAL) => {
+                let probe = backend.clone();
+                let version = match spawn_blocking(move || probe.data_version()).await {
+                    Ok(version) => version,
+                    Err(error) => {
+                        outcome = Err(error.into());
+                        break;
+                    }
+                };
+                match version {
+                    Ok(version) if version != last => {
+                        last = version;
+                        updates.send_modify(|value| *value = value.wrapping_add(1));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
                 }
             }
         }
-    };
+    }
     let stopped = worker.shutdown().await;
-    let released = spawn_blocking(move || owner.release()).await?;
     stopped?;
-    released?;
-    result
+    outcome
 }
 
 impl Domain {
@@ -169,13 +171,30 @@ impl Domain {
         let path = path.to_owned();
         let id = board_id.to_owned();
         let backend = spawn_blocking(move || PeriSqliteBackend::open(&path, &id)).await??;
-        let owner = backend.owner();
+        let watcher = backend.clone();
+        let probe = watcher.clone();
+        let baseline = spawn_blocking(move || probe.data_version()).await??;
         let board = EmbeddedBoard::new(backend);
+        let (updates, _) = watch::channel(0);
         let worker = board.local().start_background();
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(supervise(worker, owner, stopped));
+        let task = tokio::spawn(supervise(
+            worker,
+            watcher,
+            updates.clone(),
+            baseline,
+            stopped,
+        ));
         let gate = Arc::new(Mutex::new(Some(Background { stop, task })));
-        Ok(Self { board, gate })
+        Ok(Self {
+            board,
+            updates,
+            gate,
+        })
+    }
+
+    pub(crate) fn updates(&self) -> watch::Sender<u64> {
+        self.updates.clone()
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -209,7 +228,7 @@ impl Domain {
     ) -> Result<T> {
         let gate = Arc::clone(&self.gate).lock_owned().await;
         if gate.as_ref().is_none_or(|bg| bg.task.is_finished()) {
-            return Err(invalid("board is closed or its project lease was lost"));
+            return Err(invalid("board is closed"));
         }
         let board = self.board.clone();
         // Once admitted the transaction owns the gate, including when an MCP
@@ -320,37 +339,3 @@ mod tests;
 #[cfg(test)]
 #[path = "domain_result_test.rs"]
 mod result_tests;
-
-#[cfg(test)]
-mod owner_tests {
-    use super::*;
-    use rs_board::Backend;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn renewal_retries_a_transient_writer_lock_but_rejects_a_stale_owner() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("board.sqlite");
-        let mut backend = PeriSqliteBackend::open(&path, "test").unwrap();
-        let owner = backend.owner();
-        backend
-            .transaction(|_, tx| {
-                tx.db.busy_timeout(Duration::ZERO).unwrap();
-                Ok(())
-            })
-            .unwrap();
-        let other = rusqlite::Connection::open(&path).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        // First renewal fails immediately. Drop the writer during the backoff.
-        assert!(matches!(owner.renew(), Err(DomainError::Database(_))));
-        let (result, ()) = tokio::join!(renew(&owner), async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            other.execute_batch("COMMIT").unwrap();
-        });
-        result.unwrap();
-        other
-            .execute("UPDATE boards SET generation=generation+1", [])
-            .unwrap();
-        assert!(matches!(renew(&owner).await, Err(DomainError::Board(_))));
-    }
-}

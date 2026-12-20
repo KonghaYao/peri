@@ -1,4 +1,4 @@
-//! A session gets a view. The project owns a database scope, lease and deadline worker.
+//! A session gets a view. The project owns a database scope and background worker.
 use crate::domain::{Domain, DomainError};
 use crate::factory::Factory;
 use sha2::{Digest, Sha256};
@@ -49,9 +49,6 @@ pub(crate) struct Project {
 
 pub(crate) struct State {
     pub factory: Factory,
-    // Multiple ACP sessions share one project. Exclusive ownership is keyed by
-    // session so reconnecting one plan cannot steal another plan's executor.
-    owners: HashMap<String, Weak<Binding>>,
     // Historical questions have no task lease. Keep them in the same
     // employee budget as normal assignments without serializing by task kind.
     answers: HashMap<String, (String, Weak<Binding>)>,
@@ -79,38 +76,22 @@ impl State {
             !owner.ptr_eq(&Arc::downgrade(view)) || id.is_some_and(|v| message != v)
         });
     }
+}
 
-    pub fn owns(&self, binding: &Arc<Binding>) -> bool {
-        self.owners
-            .get(&binding.session)
-            .and_then(Weak::upgrade)
-            .is_some_and(|owner| Arc::ptr_eq(&owner, binding))
-    }
-
-    // Before baseline and while disconnected, permit renewal/settlement but
-    // never let an obsolete connection act after a replacement took ownership.
-    pub fn check_generation(&self, binding: &Arc<Binding>) -> Result<()> {
-        if self
-            .owners
-            .get(&binding.session)
-            .and_then(Weak::upgrade)
-            .is_some_and(|owner| !Arc::ptr_eq(&owner, binding))
-        {
-            return Err(invalid("board consumer generation conflict"));
-        }
-        Ok(())
-    }
-
-    pub fn ready(&mut self, binding: &Arc<Binding>, ready: bool) -> Result<()> {
-        self.owners.retain(|_, owner| owner.strong_count() != 0);
-        self.check_generation(binding)?;
-        let key = &binding.session;
-        if ready {
-            self.owners.insert(key.clone(), Arc::downgrade(binding));
-        } else {
-            self.owners.remove(key);
-        }
-        Ok(())
+impl Project {
+    async fn open(slot: Arc<ProjectSlot>, path: &Path, board_id: &str) -> Result<Arc<Self>> {
+        let domain = Domain::bind(path, board_id).await?;
+        let factory = Factory::open(&domain).await?;
+        let updates = domain.updates();
+        Ok(Arc::new(Project {
+            slot,
+            domain,
+            updates,
+            state: Mutex::new(State {
+                factory,
+                answers: HashMap::new(),
+            }),
+        }))
     }
 }
 
@@ -195,18 +176,7 @@ impl BoardInstanceInput {
         let project = match current.upgrade() {
             Some(project) if project.domain.running() => project,
             _ => {
-                let domain = Domain::bind(&key.0, &key.1).await?;
-                let factory = Factory::open(&domain).await?;
-                let project = Arc::new(Project {
-                    slot: slot.clone(),
-                    domain,
-                    updates: watch::channel(0).0,
-                    state: Mutex::new(State {
-                        factory,
-                        owners: HashMap::new(),
-                        answers: HashMap::new(),
-                    }),
-                });
+                let project = Project::open(slot.clone(), &key.0, &key.1).await?;
                 *current = Arc::downgrade(&project);
                 project
             }
@@ -227,9 +197,6 @@ impl BoardInstanceInput {
         if let Some(project) = view.take() {
             let mut state = project.state.lock().await;
             state.release_answer(&self.0, None);
-            if state.owns(&self.0) {
-                state.ready(&self.0, false)?;
-            }
             drop(state);
             let mut current = project.slot.lock().await;
             if Arc::strong_count(&project) == 1 {

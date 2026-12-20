@@ -40,6 +40,7 @@ fn advertised_operations_do_not_grant_execution_authority() {
             .map(|t| t.original_name)
             .collect::<Vec<_>>()
     );
+    assert!(!names.iter().any(|name| name == "BoardConsumerReady"));
     let mut meta = RequestMetaObject::new();
     assert!(s.authorize("BoardPoll", &meta).is_err());
     meta.0 .0.insert(
@@ -62,38 +63,12 @@ fn advertised_operations_do_not_grant_execution_authority() {
 }
 
 #[tokio::test]
-async fn two_bound_views_share_data_not_consumer_rights() {
+async fn bound_session_views_share_data_and_any_connected_view_can_plan_and_claim() {
     let tmp = TempDir::new().unwrap();
     let a = server(&tmp, "a");
     let b = server(&tmp, "b");
     let other = server(&tmp, "a");
     let plan = json!({"requestId":"p","tasks":[{"key":"one","text":"first task"}]});
-    assert!(a
-        .invoke("BoardPlan", plan.clone(), Caller::Coordinator)
-        .await
-        .is_err());
-    call(&a, "BoardConsumerReady", json!({"ready":true})).await;
-    assert!(other
-        .invoke(
-            "BoardConsumerReady",
-            json!({"ready":true}),
-            Caller::Consumer
-        )
-        .await
-        .is_err());
-    for op in [
-        "BoardPoll",
-        "BoardDeliveryAck",
-        "BoardRenew",
-        "BoardResult",
-        "BoardRelease",
-    ] {
-        let err = other
-            .invoke(op, json!({}), Caller::Consumer)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("generation conflict"));
-    }
     call(&a, "BoardPlan", plan.clone()).await;
     call(&a, "BoardPlan", plan).await;
     assert_eq!(
@@ -101,31 +76,120 @@ async fn two_bound_views_share_data_not_consumer_rights() {
         1
     );
     assert_eq!(call(&b, "BoardPoll", json!({})).await["tasks"], json!([]));
+    // Another connected view of session "a" polls and claims without a
+    // readiness handshake or generation ownership.
+    let page = call(&other, "BoardPoll", json!({})).await;
+    let task = page["tasks"][0]["id"].clone();
+    let grant = call(
+        &other,
+        "BoardClaim",
+        json!({"taskId":task,"claimId":"claim-a"}),
+    )
+    .await;
+    assert_eq!(grant["taskId"], task);
+    // A different session has its own data scope and freely plans and claims.
+    call(
+        &b,
+        "BoardPlan",
+        json!({"requestId":"pb","tasks":[{"key":"two","text":"second task"}]}),
+    )
+    .await;
+    let page_b = call(&b, "BoardPoll", json!({})).await;
+    let task_b = page_b["tasks"][0]["id"].clone();
+    assert_ne!(task_b, task);
+    let grant_b = call(
+        &b,
+        "BoardClaim",
+        json!({"taskId":task_b,"claimId":"claim-b"}),
+    )
+    .await;
+    assert_eq!(grant_b["taskId"], task_b);
+    // Cross-session access is rejected by the session data scope, not by an
+    // owner or generation check.
+    let error = b
+        .invoke(
+            "BoardClaim",
+            json!({"taskId":task,"claimId":"steal"}),
+            Caller::Consumer,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("another session"), "{error}");
     assert!(b
         .invoke("BoardPoll", json!({"_session":"a"}), Caller::Consumer)
         .await
         .is_err());
+    // Closing one view does not disturb the project shared by the other views.
     call(&b, "BoardClose", json!({})).await;
-    assert_eq!(
-        call(&a, "BoardPoll", json!({})).await["tasks"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    call(&a, "BoardClose", json!({})).await;
-    assert!(a
+    assert!(b
         .invoke("BoardStatus", json!({}), Caller::Coordinator)
         .await
         .is_err());
-    call(&other, "BoardConsumerReady", json!({"ready":true})).await;
     assert_eq!(
-        call(&other, "BoardPoll", json!({})).await["tasks"]
-            .as_array()
-            .unwrap()
-            .len(),
+        call(&a, "BoardStatus", json!({})).await["counts"]["claimed"],
+        2
+    );
+    call(&a, "BoardClose", json!({})).await;
+    call(&other, "BoardClose", json!({})).await;
+    // Reconnecting after close returns the durable state.
+    let reopened = server(&tmp, "a");
+    assert_eq!(
+        call(&reopened, "BoardStatus", json!({})).await["counts"]["claimed"],
+        2
+    );
+    call(&reopened, "BoardClose", json!({})).await;
+}
+
+#[tokio::test]
+async fn consumer_ready_protocol_is_removed_and_connected_views_operate() {
+    let tmp = TempDir::new().unwrap();
+    let s = server(&tmp, "s");
+    let error = s
+        .invoke(
+            "BoardConsumerReady",
+            json!({"ready":true}),
+            Caller::Consumer,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported board operation"),
+        "{error}"
+    );
+    let plan = json!({"requestId":"p","tasks":[{"key":"one","text":"task"}]});
+    call(&s, "BoardPlan", plan).await;
+    let page = call(&s, "BoardPoll", json!({})).await;
+    let task = page["tasks"][0]["id"].clone();
+    let grant = call(&s, "BoardClaim", json!({"taskId":task,"claimId":"claim"})).await;
+    assert_eq!(grant["taskId"], task);
+    // A second connected view of the same session polls, renews and releases
+    // the shared claim without a readiness handshake.
+    let other = server(&tmp, "s");
+    assert_eq!(
+        call(&other, "BoardPoll", json!({})).await["tasks"],
+        json!([])
+    );
+    assert_eq!(
+        call(&other, "BoardStatus", json!({})).await["counts"]["claimed"],
         1
     );
+    call(
+        &other,
+        "BoardRenew",
+        json!({"taskId":task,"claimId":"claim","epoch":grant["epoch"]}),
+    )
+    .await;
+    call(
+        &other,
+        "BoardRelease",
+        json!({"taskId":task,"claimId":"claim","epoch":grant["epoch"]}),
+    )
+    .await;
+    assert_eq!(
+        call(&other, "BoardStatus", json!({})).await["counts"]["ready"],
+        1
+    );
+    call(&s, "BoardClose", json!({})).await;
     call(&other, "BoardClose", json!({})).await;
 }
 
@@ -133,7 +197,6 @@ async fn two_bound_views_share_data_not_consumer_rights() {
 async fn factory_recovers_followups_and_acks_without_reopening_the_original_job() {
     let tmp = TempDir::new().unwrap();
     let a = server(&tmp, "a");
-    call(&a, "BoardConsumerReady", json!({"ready":true})).await;
     call(
         &a,
         "BoardMembers",
@@ -204,7 +267,6 @@ async fn factory_recovers_followups_and_acks_without_reopening_the_original_job(
 async fn followup_question_delivery_omits_a_result_that_exceeds_the_reminder_limit() {
     let tmp = TempDir::new().unwrap();
     let a = server(&tmp, "a");
-    call(&a, "BoardConsumerReady", json!({"ready":true})).await;
     call(
         &a,
         "BoardMembers",
@@ -279,7 +341,6 @@ async fn interactive_views_decode_and_member_removal_respects_open_assignments()
 
     let tmp = TempDir::new().unwrap();
     let s = server(&tmp, "a");
-    call(&s, "BoardConsumerReady", json!({"ready":true})).await;
     call(
         &s,
         "BoardMembers",
@@ -354,9 +415,6 @@ async fn historical_answers_occupy_only_their_employee_without_kind_serializatio
     let tmp = TempDir::new().unwrap();
     let a = server(&tmp, "first");
     let b = server(&tmp, "second");
-    for current in [&a, &b] {
-        call(current, "BoardConsumerReady", json!({"ready":true})).await;
-    }
     call(
         &a,
         "BoardMembers",
@@ -426,7 +484,6 @@ async fn historical_answers_occupy_only_their_employee_without_kind_serializatio
 async fn same_employee_runs_one_task_while_other_actors_run_concurrently() {
     let tmp = TempDir::new().unwrap();
     let s = server(&tmp, "s");
-    call(&s, "BoardConsumerReady", json!({"ready":true})).await;
     for profile in ["alice", "bob"] {
         call(
             &s,
@@ -486,7 +543,6 @@ async fn same_employee_runs_one_task_while_other_actors_run_concurrently() {
 async fn only_the_owning_coordinator_can_read_full_result_pages() {
     let tmp = TempDir::new().unwrap();
     let owner = server(&tmp, "primary");
-    call(&owner, "BoardConsumerReady", json!({"ready":true})).await;
     let plan = call(
         &owner,
         "BoardPlan",
@@ -531,7 +587,6 @@ async fn only_the_owning_coordinator_can_read_full_result_pages() {
 async fn human_reply_keeps_over_16k_text_without_truncation() {
     let tmp = TempDir::new().unwrap();
     let s = server(&tmp, "a");
-    call(&s, "BoardConsumerReady", json!({"ready":true})).await;
     let plan = call(
         &s,
         "BoardPlan",

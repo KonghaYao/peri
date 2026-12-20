@@ -1,7 +1,7 @@
 use super::*;
 use crate::factory::COORDINATOR;
 use serde_json::{json, Value};
-use std::fs;
+use std::{fs, time::Duration};
 use tempfile::TempDir;
 
 fn bind(temp: &TempDir, name: &str) -> BoardInstanceInput {
@@ -122,14 +122,13 @@ async fn machine_database_isolates_two_workspaces_across_close_and_reopen() {
 }
 
 #[tokio::test]
-async fn losing_a_close_response_cannot_strand_consumer_or_answer_reservations() {
+async fn losing_a_close_response_cannot_strand_answer_reservations_or_reconnect() {
     let temp = TempDir::new().unwrap();
     let old = bind(&temp, "workspace");
     let fresh = bind(&temp, "workspace");
     let project = old.project().await.unwrap();
     assert!(Arc::ptr_eq(&project, &fresh.project().await.unwrap()));
     let mut state = project.state.lock().await;
-    state.ready(&old.0, true).unwrap();
     assert!(state.reserve_answer("alice", "already-acked", &old.0));
     // The ACK was durable but its caller did not get a chance to unreserve.
     assert!(state.answering().is_empty());
@@ -144,17 +143,21 @@ async fn losing_a_close_response_cannot_strand_consumer_or_answer_reservations()
     drop(state);
     // The close task holds the view lock until it finishes cleanup.
     assert!(old.project().await.is_err());
-    let mut state = project.state.lock().await;
-    assert!(!state.owns(&old.0));
+    let state = project.state.lock().await;
     assert!(state.answers.is_empty());
-    state.ready(&fresh.0, true).unwrap();
     drop(state);
     drop(project);
     fresh.close().await.unwrap();
+    // Reconnecting after close opens the same workspace project again.
+    let reconnected = bind(&temp, "workspace");
+    let project = reconnected.project().await.unwrap();
+    assert!(project.domain.transact(|_, _| Ok(())).await.is_ok());
+    drop(project);
+    reconnected.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn a_fresh_view_replaces_a_stopped_owner_without_reviving_the_old_one() {
+async fn a_fresh_view_replaces_a_stopped_project_without_reviving_the_old_one() {
     let temp = TempDir::new().unwrap();
     let old = bind(&temp, "workspace");
     let fresh = bind(&temp, "workspace");
@@ -162,10 +165,118 @@ async fn a_fresh_view_replaces_a_stopped_owner_without_reviving_the_old_one() {
     stopped.domain.shutdown().await.unwrap();
     let active = fresh.project().await.unwrap();
     assert!(!Arc::ptr_eq(&stopped, &active));
-    assert!(stopped.domain.transact(|_, _| Ok(())).await.is_err());
+    let error = stopped.domain.transact(|_, _| Ok(())).await.unwrap_err();
+    assert!(error.to_string().contains("board is closed"), "{error}");
     drop(stopped);
     old.close().await.unwrap();
     assert!(active.domain.transact(|_, _| Ok(())).await.is_ok());
     drop(active);
     fresh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_blocked_transaction_drains_on_close_and_allows_reconnect() {
+    let temp = TempDir::new().unwrap();
+    let input = bind(&temp, "workspace");
+    let project = input.project().await.unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(40),
+        project.domain.transact(move |_, _| {
+            let _ = started_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| crate::domain::invalid("release timeout"))?;
+            Ok(())
+        }),
+    )
+    .await;
+    assert!(dropped.is_err());
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(project);
+    let closing = input.clone();
+    let close_task = tokio::spawn(async move { closing.close().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !close_task.is_finished(),
+        "close must wait for the admitted transaction to drain"
+    );
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), close_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(input.project().await.is_err());
+    let fresh = bind(&temp, "workspace");
+    let next = fresh.project().await.unwrap();
+    assert!(next.domain.transact(|_, _| Ok(())).await.is_ok());
+    drop(next);
+    fresh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn another_project_connection_commit_wakes_local_updates_without_duplicates() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("board.sqlite");
+    let first = Project::open(Arc::new(ProjectSlot::default()), &path, "shared")
+        .await
+        .unwrap();
+    let second = Project::open(Arc::new(ProjectSlot::default()), &path, "shared")
+        .await
+        .unwrap();
+    // Let initialization commits from either connection settle first.
+    loop {
+        let before = *first.updates.borrow();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if *first.updates.borrow() == before {
+            break;
+        }
+    }
+    let mut changes = first.updates.subscribe();
+    let before = *changes.borrow();
+    call(
+        &second,
+        "BoardPlan",
+        json!({"requestId":"cross","tasks":[{"key":"one","text":"shared across connections"}]}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *changes.borrow() <= before {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("cross-connection commit must wake local updates");
+    let after = *changes.borrow();
+    assert!(after > before);
+    let status = call(&first, "BoardStatus", json!({})).await;
+    assert_eq!(status["counts"]["total"], 1);
+    let revision: u64 = first
+        .domain
+        .transact(|_, tx| {
+            Ok(tx.db.query_row(
+                "SELECT revision FROM board_state WHERE board_id=?1",
+                ["shared"],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(revision > 0);
+    // No further external commits: no local write and no extra broadcast.
+    let mut quiet = first.updates.subscribe();
+    let stable = *quiet.borrow();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), quiet.changed())
+            .await
+            .is_err()
+    );
+    assert_eq!(*first.updates.borrow(), stable);
+    first.domain.shutdown().await.unwrap();
+    second.domain.shutdown().await.unwrap();
 }

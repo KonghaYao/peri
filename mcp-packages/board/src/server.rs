@@ -98,12 +98,6 @@ impl BoardMcpServer {
         if matches!(name, "BoardPoll" | "BoardClaim") {
             args["_answering"] = json!(state.answering());
         }
-        if caller == Caller::Consumer {
-            state.check_generation(binding)?;
-        }
-        if matches!(name, "BoardPlan" | "BoardClaim") && !state.owns(binding) {
-            return Err(invalid("board consumer is not ready; no work started"));
-        }
         if caller == Caller::Human
             && name == "BoardControl"
             && !matches!(args["action"].as_str(), Some("unblock" | "reopen"))
@@ -111,17 +105,6 @@ impl BoardMcpServer {
             return Err(invalid("unsupported interactive control"));
         }
         let result = match name {
-            "BoardConsumerReady" => {
-                let ready = args["ready"]
-                    .as_bool()
-                    .ok_or_else(|| invalid("missing ready flag"))?;
-                if ready {
-                    // A replaced owner cannot advertise itself as ready.
-                    domain.transact(|_, _| Ok(())).await?;
-                }
-                state.ready(binding, ready)?;
-                return Ok(json!({"ready":ready}));
-            }
             "BoardStatus" if args["view"] == "inbox" => state.factory.inbox(domain, &args).await?,
             "BoardStatus" if args["view"] == "members" => {
                 state.factory.members(domain, &json!({})).await?

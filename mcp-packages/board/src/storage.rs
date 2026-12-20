@@ -1,19 +1,18 @@
 //! One connection per active project in the user's shared SQLite database.
-//! SDK writes, host-only commits and background work all pass the same fence.
+//! SDK writes, host-only commits and background work all pass the same connection lock.
 mod database;
 
 use crate::domain::{invalid, Result};
 use rs_board::{core::Result as BoardResult, Backend, BoardError, BoardTx, ChangeSet, StoredBoard};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use std::{
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use uuid::Uuid;
 
-pub(crate) const RENEW_INTERVAL: Duration = Duration::from_secs(10);
-const LEASE_MS: i64 = 45_000;
+const BUSY_RETRIES: u32 = 3;
+const BUSY_BACKOFF: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy)]
 pub(crate) struct PeriTx<'a> {
@@ -24,34 +23,35 @@ pub(crate) struct PeriTx<'a> {
 struct BoardRows<'a>(PeriTx<'a>);
 
 struct Binding {
-    db: Mutex<Option<Connection>>,
+    db: Mutex<Connection>,
     board_id: String,
-    owner_id: String,
-    generation: u64,
 }
 
-pub(crate) struct PeriSqliteBackend(Arc<Binding>);
-
-/// A renewal loop cannot keep the project or its database connection alive.
 #[derive(Clone)]
-pub(crate) struct Owner(Weak<Binding>);
-
-fn lost() -> BoardError {
-    BoardError::new(
-        409,
-        "board_owner_lost",
-        "project Board ownership expired or was replaced",
-    )
-}
+pub(crate) struct PeriSqliteBackend(Arc<Binding>);
 
 fn sql(error: rusqlite::Error) -> BoardError {
     BoardError::new(500, "board_storage", error.to_string())
 }
 
+fn busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn busy_error() -> BoardError {
+    BoardError::new(
+        503,
+        "board_busy",
+        "Board database is busy; retry with the same request, claim or delivery ID",
+    )
+}
+
 impl PeriSqliteBackend {
     pub(crate) fn open(path: &Path, board_id: &str) -> Result<Self> {
         let mut db = database::open(path)?;
-        let owner_id = Uuid::new_v4().to_string();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let fresh = tx.execute(
             "INSERT INTO boards(board_id) VALUES(?1) ON CONFLICT(board_id) DO NOTHING",
@@ -71,117 +71,23 @@ impl PeriSqliteBackend {
                 |_| Ok(()),
             )?;
         }
-        // Read the clock *after* obtaining the SQLite write lock. Reusing a
-        // timestamp sampled before waiting would let an expired owner renew.
-        let generation = tx
-            .query_row(
-                "UPDATE boards SET owner_id=?2, generation=generation+1,
-                    expires_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+?3
-             WHERE board_id=?1 AND (owner_id IS NULL OR expires_ms<=unixepoch('subsec')*1000)
-             RETURNING generation",
-                params![board_id, owner_id, LEASE_MS],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| invalid("project Board has an active owner in another host"))?;
         tx.commit()?;
         Ok(Self(Arc::new(Binding {
-            db: Mutex::new(Some(db)),
+            db: Mutex::new(db),
             board_id: board_id.to_owned(),
-            owner_id,
-            generation,
         })))
     }
 
-    pub(crate) fn owner(&self) -> Owner {
-        Owner(Arc::downgrade(&self.0))
-    }
-}
-
-impl Binding {
-    fn check(&self, db: &Connection) -> BoardResult<()> {
-        db.query_row(
-            "SELECT 1 FROM boards WHERE board_id=?1 AND owner_id=?2 AND generation=?3
-             AND expires_ms>unixepoch('subsec')*1000",
-            params![self.board_id, self.owner_id, self.generation],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(sql)?
-        .ok_or_else(lost)
-    }
-
-    fn release(&self) -> Result<()> {
-        let mut guard = self
+    /// SQLite's per-connection change counter. It changes only when another
+    /// connection commits, so it is safe to use as an invalidation signal and
+    /// never as a replacement for board revisions or CAS checks.
+    pub(crate) fn data_version(&self) -> Result<i64> {
+        let db = self
+            .0
             .db
             .lock()
             .map_err(|_| invalid("Board connection poisoned"))?;
-        if let Some(db) = guard.as_ref() {
-            // If takeover already happened this deliberately affects zero rows.
-            db.execute(
-                "UPDATE boards SET owner_id=NULL, expires_ms=NULL
-                 WHERE board_id=?1 AND owner_id=?2 AND generation=?3",
-                params![self.board_id, self.owner_id, self.generation],
-            )?;
-            *guard = None;
-        }
-        Ok(())
-    }
-}
-
-impl Owner {
-    pub(crate) fn renew(&self) -> Result<()> {
-        let binding = self.0.upgrade().ok_or_else(lost)?;
-        let mut guard = binding
-            .db
-            .lock()
-            .map_err(|_| invalid("Board connection poisoned"))?;
-        let db = guard.as_mut().ok_or_else(lost)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
-            "UPDATE boards SET expires_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+?4
-             WHERE board_id=?1 AND owner_id=?2 AND generation=?3
-               AND expires_ms>unixepoch('subsec')*1000",
-            params![
-                binding.board_id,
-                binding.owner_id,
-                binding.generation,
-                LEASE_MS
-            ],
-        )?;
-        if changed != 1 {
-            return Err(lost().into());
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn release(&self) -> Result<()> {
-        if let Some(binding) = self.0.upgrade() {
-            binding.release()?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PeriSqliteBackend {
-    fn drop(&mut self) {
-        // Normal shutdown has already closed the connection. Abandoned handles
-        // get best-effort release; even a crashed process loses the lease.
-        if self.0.db.try_lock().is_ok_and(|db| db.is_none()) {
-            return;
-        }
-        let binding = Arc::clone(&self.0);
-        let release = move || {
-            if let Err(error) = binding.release() {
-                tracing::warn!(%error, board_id = %binding.board_id, "failed to release Board owner");
-            }
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(release);
-        } else {
-            release();
-        }
+        Ok(db.pragma_query_value(None, "data_version", |row| row.get(0))?)
     }
 }
 
@@ -197,20 +103,35 @@ impl Backend for PeriSqliteBackend {
             .db
             .lock()
             .map_err(|_| BoardError::new(500, "board_storage", "Board connection poisoned"))?;
-        let db = guard.as_mut().ok_or_else(lost)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        binding.check(&tx)?;
+        let db = &mut *guard;
+        // Only acquiring the write transaction is retried. Once the callback
+        // runs, a busy or failed commit is never replayed because it may have
+        // crossed work with side effects; callers retry by their request,
+        // claim or delivery ID after reading durable state.
+        let mut retries = 0;
+        let tx = loop {
+            match db.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => break tx,
+                Err(error) if busy(&error) && retries < BUSY_RETRIES => {
+                    retries += 1;
+                    std::thread::sleep(BUSY_BACKOFF * retries);
+                }
+                Err(error) if busy(&error) => return Err(busy_error()),
+                Err(error) => return Err(sql(error)),
+            }
+        };
         let host = PeriTx {
             db: &tx,
             board_id: &binding.board_id,
         };
         let result = run(&mut BoardRows(host), host)?;
-        // Also fence a handler paused past expiry while holding the write lock.
-        binding.check(&tx)?;
-        tx.commit()
-            .map_err(|e| BoardError::new(500, "commit_failed", e.to_string()))?;
+        tx.commit().map_err(|error| {
+            if busy(&error) {
+                busy_error()
+            } else {
+                BoardError::new(500, "commit_failed", error.to_string())
+            }
+        })?;
         Ok(result)
     }
 }

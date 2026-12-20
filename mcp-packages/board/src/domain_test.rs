@@ -430,7 +430,7 @@ async fn sixteen_contractor_slots_cap_parallel_implementations() {
 }
 
 #[tokio::test]
-#[ignore = "real SQLite write and renewal soak across 206 tasks"]
+#[ignore = "real SQLite write soak across 206 tasks"]
 async fn execute_all_206_tasks_and_deliver_once() {
     let mut b = Board::new().await;
     let all = b.create(large_plan()).await;

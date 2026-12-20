@@ -5,7 +5,9 @@ use serde_json::json;
 #[tokio::test]
 async fn plan_isolated_and_receipts_survive_restart() {
     let mut b = Board::new().await;
-    assert!(Domain::open(b.dir.path()).await.is_err());
+    // Sharing the project database no longer requires exclusive ownership.
+    let other = Domain::open(b.dir.path()).await.unwrap();
+    other.shutdown().await.unwrap();
     let tasks = json!([{"key":"build","text":"build the release","for":"alice"}]);
     let published = b.create(tasks.clone()).await;
     let id = &published[0]["id"];
@@ -117,6 +119,48 @@ async fn reject_commit(b: &Board, name: &str, args: serde_json::Value, after: us
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_or_closing_admitted_transaction_does_not_leak_the_gate() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    let b = Board::new().await;
+    let started = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicBool::new(false));
+    let start = started.clone();
+    let run = active.clone();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(40),
+        b.app.transact(move |_, _| {
+            start.store(true, Ordering::SeqCst);
+            run.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            run.store(false, Ordering::SeqCst);
+            Ok(())
+        }),
+    )
+    .await;
+    assert!(dropped.is_err());
+    // Dropping the caller does not release a gate held by an admitted blocking
+    // transaction; the next caller waits for it to drain instead of overlapping.
+    let next = tokio::time::timeout(Duration::from_secs(2), b.app.transact(|_, _| Ok(42)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next, 42);
+    assert!(started.load(Ordering::SeqCst));
+    assert!(!active.load(Ordering::SeqCst));
+    // Shutdown waits for the gate, is idempotent, and rejects further work.
+    b.app.shutdown().await.unwrap();
+    b.app.shutdown().await.unwrap();
+    let error = b.app.transact(|_, _| Ok(())).await.unwrap_err();
+    assert!(error.to_string().contains("board is closed"), "{error}");
 }
 
 #[tokio::test]
