@@ -87,6 +87,8 @@ pub trait VaultStore: Send + Sync {
         permit: &RunAdmission,
         state: SessionState,
     ) -> Result<(), VaultError>;
+    /// A conditional mismatch is Ok(false). A busy session preventing entry
+    /// into VaultMutating is Err(VaultError::Conflict), before host shutdown.
     async fn transition_vault_state(
         &self,
         row: &SwarmSessionRow,

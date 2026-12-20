@@ -85,7 +85,15 @@ impl AcpSwarmService {
             .store()?
             .transition_vault_state(row, &[from], to)
             .await
-            .map_err(session_error)?
+            .map_err(|error| match error {
+                VaultError::Conflict if to == SessionState::VaultMutating => SwarmError::new(
+                    crate::domain::ErrorKind::Unavailable,
+                    crate::domain::ErrorCode::VaultRuntimeUnavailable,
+                    "the Vault session is busy, retry the operation shortly",
+                )
+                .with_source(error),
+                other => session_error(other),
+            })?
         {
             return Ok(());
         }

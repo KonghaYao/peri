@@ -341,16 +341,21 @@ async fn vault_delete_can_retry_after_workspace_readers_leave() {
     store.swarm_upsert_session(row.clone()).await.unwrap();
     let read = || store.lock_artifact_session(&row.logical_id, &row.root_session_id);
     let guard = read().await.unwrap();
-    assert!(!store
-        .transition_vault_state(&row, &[Idle], VaultMutating)
-        .await
-        .unwrap());
+    assert_eq!(
+        store
+            .transition_vault_state(&row, &[Idle], VaultMutating)
+            .await,
+        Err(crate::vaults::VaultError::Conflict)
+    );
     drop(guard);
     assert!(store
         .transition_vault_state(&row, &[Idle], VaultMutating)
         .await
         .unwrap());
-    assert!(read().await.is_err());
+    assert!(matches!(
+        read().await,
+        Err(crate::store::StoreError::NotFound(_))
+    ));
     store.delete_mounted_session(&row).await.unwrap();
     assert!(store
         .swarm_get_session(&row.logical_id)

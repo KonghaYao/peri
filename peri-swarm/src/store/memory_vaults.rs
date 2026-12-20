@@ -478,7 +478,7 @@ impl VaultStore for MemorySwarmStore {
         // Refuse contention before the caller stops the host. Once mutating,
         // no new artifact reader can enter until the transition completes.
         if to == SessionState::VaultMutating && state.artifacts.reading(&row.logical_id) {
-            return Ok(false);
+            return Err(VaultError::Conflict);
         }
         let Some(current) = state.sessions.get_mut(&row.logical_id) else {
             return Ok(false);

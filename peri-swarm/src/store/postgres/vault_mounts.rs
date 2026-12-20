@@ -340,7 +340,7 @@ pub(super) async fn transition_state(
          AND environment_json::jsonb ->> 'id' = $3 AND state = ANY($5)
          AND ($4 <> 'vault_mutating' OR EXISTS (
              SELECT 1 FROM swarm_sessions WHERE logical_id = $1 AND root_session_id = $2
-             FOR UPDATE SKIP LOCKED
+             FOR UPDATE NOWAIT
          ))",
         )
         .bind(&row.logical_id)
@@ -352,7 +352,20 @@ pub(super) async fn transition_state(
     )
     .await
     .map_err(|_| VaultError::Unavailable)?
-    .map_err(db_error)?
+    .map_err(|error| {
+        // NOWAIT distinguishes transient lock contention from stale identity.
+        if to == SessionState::VaultMutating
+            && error
+                .as_database_error()
+                .and_then(|err| err.code())
+                .as_deref()
+                == Some("55P03")
+        {
+            VaultError::Conflict
+        } else {
+            db_error(error)
+        }
+    })?
     .rows_affected();
     Ok(changed == 1)
 }

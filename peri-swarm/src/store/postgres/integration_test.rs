@@ -892,25 +892,35 @@ async fn vault_mutation_and_workspace_read_are_mutually_exclusive() {
     store.swarm_upsert_session(row.clone()).await.unwrap();
     let read = || store.lock_artifact_session(&row.logical_id, &row.root_session_id);
     let guard = read().await.unwrap();
-    assert!(!store
-        .transition_vault_state(&row, &[Idle], VaultMutating)
-        .await
-        .unwrap());
+    assert_eq!(
+        store
+            .transition_vault_state(&row, &[Idle], VaultMutating)
+            .await,
+        Err(crate::vaults::VaultError::Conflict)
+    );
     drop(guard);
     // SQLx starts rollback on drop. Wait for that connection to return
     // before checking that the same transition is now admissible.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !store
-            .transition_vault_state(&row, &[Idle], VaultMutating)
-            .await
-            .unwrap()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        loop {
+            match store
+                .transition_vault_state(&row, &[Idle], VaultMutating)
+                .await
+            {
+                Ok(true) => break,
+                Err(crate::vaults::VaultError::Conflict) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                other => panic!("unexpected transition result: {other:?}"),
+            }
         }
     })
     .await
     .expect("mutation after reader released");
-    assert!(read().await.is_err());
+    assert!(matches!(
+        read().await,
+        Err(crate::store::StoreError::NotFound(_))
+    ));
     assert!(store
         .transition_vault_state(&row, &[VaultMutating], Idle)
         .await
