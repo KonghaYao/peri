@@ -818,6 +818,28 @@ async fn artifact_writes_and_replays_are_bound_to_the_same_root() {
     let store = fixture.store().await;
     let session = session("logical-1", "/workspace/a");
     store.swarm_upsert_session(session.clone()).await.unwrap();
+    assert!(matches!(
+        store.lock_artifact_session("logical-1", "old").await,
+        Err(StoreError::NotFound(_))
+    ));
+    let guard = store
+        .lock_artifact_session("logical-1", &session.root_session_id)
+        .await
+        .unwrap();
+    let locked = sqlx::query(
+        "SELECT 1 FROM swarm_sessions WHERE logical_id = 'logical-1' FOR UPDATE NOWAIT",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect_err("workspace read blocks deletion");
+    assert_eq!(
+        locked
+            .as_database_error()
+            .and_then(|err| err.code())
+            .as_deref(),
+        Some("55P03")
+    );
+    drop(guard);
     let row = crate::domain::ArtifactRow {
         artifact_id: "art_guard".into(),
         logical_id: session.logical_id.clone(),
@@ -847,6 +869,7 @@ async fn artifact_writes_and_replays_are_bound_to_the_same_root() {
         .await
         .unwrap()
         .is_some());
+    store.swarm_delete_session("logical-1").await.unwrap();
     store.close().await.unwrap();
     fixture.close().await;
 }

@@ -419,6 +419,11 @@ impl SwarmStore for MemorySwarmStore {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let mut state = self.lock();
+        if state.artifacts.reading(logical_id) {
+            return Err(StoreError::Conflict(format!(
+                "workspace in use: {logical_id}"
+            )));
+        }
         delete_session_rows(&mut state, logical_id);
         #[cfg(test)]
         if let Some((row, binding)) = replacement {

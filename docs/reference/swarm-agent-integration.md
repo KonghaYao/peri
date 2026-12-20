@@ -284,7 +284,8 @@ fallback 返回 `404`。默认部署的 nginx 对 `/v1/internal/` 一律拒绝
   签发的 token 也不行。TTL 为 7 天（`604800` 秒）；过期、篡改、畸形与 `iat` 超前 300 秒以上
   都返回同一个 `401`。会话身份只取自 token claims，JSON-RPC 参数不能选择会话。
   `sid` 是逻辑会话 ID，`root` 是签发时的根会话 ID。缺少 `root` 的旧令牌无效。
-  上传前核对根会话，写入和幂等重试也按根会话校验。删除后复用同一逻辑 ID 时，
+  打开工作区前锁定匹配的根会话，读取到暂存文件后释放锁。写入和幂等重试也按根会话校验。
+  删除后复用同一逻辑 ID 时，
   旧令牌无法读取新工作区，调用上传工具会返回 `unknown_agent`。
 - 协议：无状态 Streamable HTTP JSON-RPC 2.0，纯 JSON（`content-type: application/json`），
   没有 SSE 与 `Mcp-Session-Id`。有 `id`（`null`/字符串/数字）的消息返回 `200` JSON；无 `id`
@@ -363,7 +364,8 @@ blob 字节在 OpenDAL 后端：`fs` 根目录或 S3 兼容桶，CAS 键为
 `PERI_SWARM_ARTIFACT_STAGING_DIR` 等。自定义 S3 端点只允许 HTTPS，凭据通过变量名选择器读取，不进入日志或错误。
 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES` 默认 100 MiB（`1..=1 GiB`），
 `PERI_SWARM_ARTIFACT_READ_CONCURRENCY` 默认 8（`1..=64`），`PERI_SWARM_ARTIFACT_IO_TIMEOUT_MS`
-默认 10000（`1..=120000`）。网关注入 `swarm_artifacts` 还要求 internal base URL（监听实际
+默认 10000（`1..=120000`）。该超时也限制单次打开工作区文件到暂存完成的总时长。
+每个服务实例最多同时暂存 4 个上传，为其他状态查询预留数据库连接。网关注入 `swarm_artifacts` 还要求 internal base URL（监听实际
 端口）与由部署 API key 派生的签名密钥；`scripts/mini.py` 固定 `fs` 后端到 `<数据目录>/artifacts`
 （见 [本机启动](swarm-mini.md)）。
 
@@ -1042,7 +1044,8 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
   保留数据库原值及其他声明。需要继续使用该外部服务时，请换名后更新会话工具配置。
 - 令牌剩余有效期不足一小时或已到期时，下次交互会尝试重建空闲宿主并重新签发。
   已运行的 turn、审批及后台任务会推迟替换。Mini 的定时任务活跃或状态无法确认时也会推迟。
-  跨过期时间的在途任务可能遇到 `401`。
+  延期期间一旦令牌过期，在途任务和新轮次的上传都会收到 `401`，直到宿主重新挂载。
+  Vault 宿主换代需要先确认旧宿主和沙箱停止，无法确认时会阻止本次交互。
 
 ## 9. 错误与重试
 

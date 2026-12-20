@@ -90,6 +90,17 @@ impl AcpSwarmService {
         }
     }
 
+    // The Mini cron clock belongs to the current host, including Vault hosts.
+    pub(super) async fn can_refresh_artifacts(
+        &self,
+        runtime: &SessionRuntime,
+        id: &LogicalId,
+    ) -> bool {
+        runtime.can_refresh_artifacts(id).await
+            && (!self.config.capability_profile.drive_cron_tick()
+                || runtime.cron_activity(id).await == Some(false))
+    }
+
     async fn ensure_live_body(
         &self,
         logical_id: &LogicalId,
@@ -109,10 +120,7 @@ impl AcpSwarmService {
             // Serialize replacement with turn admission. A running turn or
             // pending approval must retain its original host and token.
             let _admission = runtime.gate.admission().lock().await;
-            if !runtime.can_refresh_artifacts(logical_id).await
-                || (self.config.capability_profile.drive_cron_tick()
-                    && runtime.cron_activity(logical_id).await != Some(false))
-            {
+            if !self.can_refresh_artifacts(runtime, logical_id).await {
                 return Ok(true);
             }
             self.require_current_runtime(logical_id, runtime)?;

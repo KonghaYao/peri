@@ -16,6 +16,14 @@ use super::StoreError;
 /// [`StoreError::NotFound`]. The owning session's delete cascades to artifacts.
 #[async_trait]
 pub trait ArtifactStore: Send + Sync {
+    /// Pin this root against deletion for the workspace read. The opaque
+    /// guard releases the lock on drop, including request cancellation.
+    async fn lock_artifact_session(
+        &self,
+        logical_id: &str,
+        root_session_id: &str,
+    ) -> Result<Box<dyn Send>, StoreError>;
+
     async fn create_artifact(
         &self,
         root_session_id: &str,

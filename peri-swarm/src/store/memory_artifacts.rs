@@ -1,6 +1,7 @@
 //! In-memory half of [`ArtifactStore`].
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 
@@ -10,17 +11,48 @@ use crate::store::{ArtifactStore, StoreError};
 
 #[derive(Debug, Default)]
 pub(super) struct MemoryArtifacts {
+    readers: BTreeMap<String, Weak<()>>,
     rows: BTreeMap<(String, String), ArtifactRow>,
 }
 
 impl MemoryArtifacts {
+    pub(super) fn reading(&self, logical_id: &str) -> bool {
+        self.readers
+            .get(logical_id)
+            .is_some_and(|guard| guard.strong_count() > 0)
+    }
+
     pub(super) fn remove_session(&mut self, logical_id: &str) {
+        self.readers.remove(logical_id);
         self.rows.retain(|(session, _), _| session != logical_id);
     }
 }
 
 #[async_trait]
 impl ArtifactStore for MemorySwarmStore {
+    async fn lock_artifact_session(
+        &self,
+        logical_id: &str,
+        root_session_id: &str,
+    ) -> Result<Box<dyn Send>, StoreError> {
+        let mut state = self.lock();
+        if state
+            .sessions
+            .get(logical_id)
+            .is_none_or(|row| row.root_session_id != root_session_id)
+        {
+            return Err(StoreError::NotFound(format!("session {logical_id}")));
+        }
+        let entry = state
+            .artifacts
+            .readers
+            .entry(logical_id.to_owned())
+            .or_default();
+        let guard = entry.upgrade().unwrap_or_default();
+        *entry = Arc::downgrade(&guard);
+        Ok(Box::new(guard))
+    }
+
     async fn create_artifact(
         &self,
         root_session_id: &str,

@@ -442,6 +442,9 @@ impl VaultStore for MemorySwarmStore {
         }) {
             return Err(VaultError::SnapshotUnavailable);
         }
+        if state.artifacts.reading(&row.logical_id) {
+            return Err(VaultError::SnapshotUnavailable);
+        }
         delete_session_rows(&mut state, &row.logical_id);
         Ok(())
     }

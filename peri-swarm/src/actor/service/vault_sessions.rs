@@ -107,7 +107,7 @@ impl AcpSwarmService {
                 .ok_or_else(stop_unconfirmed)?
                 .is_ready()
                 .await?
-                && !runtime.can_refresh_artifacts(logical_id).await
+                && !self.can_refresh_artifacts(runtime, logical_id).await
             {
                 return Ok(true);
             }

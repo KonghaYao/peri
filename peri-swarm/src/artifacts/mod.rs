@@ -191,6 +191,9 @@ pub struct ArtifactService {
     staging_dir: PathBuf,
     max_file_bytes: u64,
     read_concurrency: usize,
+    // Leave room in the eight-connection state pool for hosted binding
+    // lookups and other requests while workspace reads hold row locks.
+    workspace_reads: tokio::sync::Semaphore,
     io_timeout: Duration,
 }
 
@@ -221,6 +224,7 @@ impl ArtifactService {
             read_concurrency: usize::try_from(options.read_concurrency)
                 .unwrap_or(usize::MAX)
                 .max(1),
+            workspace_reads: tokio::sync::Semaphore::new(4),
             io_timeout: options.io_timeout,
         }
     }
@@ -455,48 +459,77 @@ impl ArtifactService {
         upload.validate()?;
         let session = self.require_session(logical_id, "upload_artifact").await?;
 
-        self.upload_for_session(logical_id, &session, upload, chunks)
+        self.upload_for_session(logical_id, &session, upload, async { Ok(chunks) })
             .await
     }
 
-    // The MCP path already validated the input and bound the file to this
-    // row. Carry that exact root through replay checks and the atomic insert.
-    pub(crate) async fn upload_for_session(
+    async fn replay_candidate(
+        &self,
+        session: &SwarmSessionRow,
+        upload: &ArtifactUpload,
+    ) -> Result<Option<ArtifactRow>, SwarmError> {
+        let Some(key) = upload.idempotency_key.as_deref() else {
+            return Ok(None);
+        };
+        let row = self
+            .artifact_store("get_artifact_by_idempotency")?
+            .get_artifact_by_idempotency(&session.logical_id, &session.root_session_id, key)
+            .await
+            .map_err(|error| store_error("get_artifact_by_idempotency", error))?;
+        if row
+            .as_ref()
+            .is_some_and(|row| !upload.definition_matches(row))
+        {
+            return Err(SwarmError::artifact_conflict());
+        }
+        Ok(row)
+    }
+
+    // Delay opening the workspace until the store has pinned the exact root.
+    // Do not hold a database connection while writing to blob storage.
+    pub(crate) async fn upload_for_session<S>(
         &self,
         logical_id: &LogicalId,
         session: &SwarmSessionRow,
         upload: &ArtifactUpload,
-        chunks: impl Stream<Item = Result<Bytes, std::io::Error>> + Send,
-    ) -> Result<UploadOutcome, SwarmError> {
-        // A colliding idempotency key with a different name/source/metadata is
-        // rejected before reading the body. The hash is compared after staging.
-        let existing = match upload.idempotency_key.as_deref() {
-            Some(key) => {
-                let found = self
-                    .artifact_store("get_artifact_by_idempotency")?
-                    .get_artifact_by_idempotency(logical_id.as_str(), &session.root_session_id, key)
-                    .await
-                    .map_err(|error| store_error("get_artifact_by_idempotency", error))?;
-                if let Some(row) = &found {
-                    if !upload.definition_matches(row) {
-                        return Err(SwarmError::artifact_conflict());
-                    }
-                }
-                found
-            }
-            None => None,
+        open: impl std::future::Future<Output = Result<S, SwarmError>> + Send,
+    ) -> Result<UploadOutcome, SwarmError>
+    where
+        S: Stream<Item = Result<Bytes, std::io::Error>> + Send,
+    {
+        let replay = self.replay_candidate(session, upload).await?.is_some();
+        let staged = {
+            let _permit = self.workspace_reads.acquire().await.map_err(|error| {
+                SwarmError::storage_unavailable("workspace_read").with_source(error)
+            })?;
+            let _guard = self
+                .artifact_store("lock_artifact_session")?
+                .lock_artifact_session(logical_id.as_str(), &session.root_session_id)
+                .await
+                .map_err(|error| match error {
+                    StoreError::NotFound(_) => SwarmError::unknown_agent(logical_id.as_str()),
+                    other => store_error("lock_artifact_session", other),
+                })?;
+            tokio::time::timeout(self.io_timeout, async {
+                self.stage_body(open.await?).await
+            })
+            .await
+            .map_err(|error| {
+                SwarmError::storage_unavailable("workspace_read").with_source(error)
+            })??
         };
-
-        let staged = self.stage_body(chunks).await?;
-        if let Some(row) = existing {
-            if row.sha256 != staged.sha256 {
-                return Err(SwarmError::artifact_conflict());
+        // Deletion or replacement of an idempotency key can race staging.
+        if replay {
+            if let Some(row) = self.replay_candidate(session, upload).await? {
+                if row.sha256 != staged.sha256 {
+                    return Err(SwarmError::artifact_conflict());
+                }
+                let size = self.blob_size(&row.sha256, "stat_artifact").await?;
+                return Ok(UploadOutcome {
+                    artifact: project(session, row, size)?,
+                    replayed: true,
+                });
             }
-            let size = self.blob_size(&row.sha256, "stat_artifact").await?;
-            return Ok(UploadOutcome {
-                artifact: project(session, row, size)?,
-                replayed: true,
-            });
         }
 
         let key = cas_key(&staged.sha256).ok_or_else(|| {
@@ -531,27 +564,15 @@ impl ArtifactService {
             Err(StoreError::Conflict(reason)) => {
                 // A concurrent upload with the same idempotency key may have
                 // won the race; replay it when the definition and hash agree.
-                if let Some(key) = upload.idempotency_key.as_deref() {
-                    if let Some(existing) = self
-                        .artifact_store("get_artifact_by_idempotency")?
-                        .get_artifact_by_idempotency(
-                            logical_id.as_str(),
-                            &session.root_session_id,
-                            key,
-                        )
-                        .await
-                        .map_err(|error| store_error("get_artifact_by_idempotency", error))?
-                    {
-                        if upload.definition_matches(&existing) && existing.sha256 == staged.sha256
-                        {
-                            let size = self.blob_size(&existing.sha256, "stat_artifact").await?;
-                            return Ok(UploadOutcome {
-                                artifact: project(session, existing, size)?,
-                                replayed: true,
-                            });
-                        }
+                if let Some(existing) = self.replay_candidate(session, upload).await? {
+                    if existing.sha256 != staged.sha256 {
                         return Err(SwarmError::artifact_conflict());
                     }
+                    let size = self.blob_size(&existing.sha256, "stat_artifact").await?;
+                    return Ok(UploadOutcome {
+                        artifact: project(session, existing, size)?,
+                        replayed: true,
+                    });
                 }
                 tracing::warn!(error = %reason, "artifact metadata insert conflicted");
                 return Err(SwarmError::artifact_conflict());
@@ -587,15 +608,27 @@ impl ArtifactService {
         let path = self
             .staging_dir
             .join(format!("upload-{}.part", Uuid::new_v4().simple()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&path).await.map_err(|error| {
+        // Cancellation cannot stop an in-flight filesystem operation. Create
+        // the cleanup guard in that very task, before handing ownership back.
+        let (file, mut staged) = tokio::task::spawn_blocking(move || {
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(&path)
+                .map(|file| (file, StagedUpload::new(path)))
+        })
+        .await
+        .map_err(|error| SwarmError::storage_unavailable("stage_artifact").with_source(error))?
+        .map_err(|error| {
             tracing::warn!(error = %error, "cannot create artifact staging file");
             SwarmError::storage_unavailable("stage_artifact").with_source(error)
         })?;
-        let mut staged = StagedUpload::new(path);
+        let mut file = tokio::fs::File::from_std(file);
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
         let mut chunks = Box::pin(chunks);

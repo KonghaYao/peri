@@ -277,3 +277,56 @@ async fn staging_is_private_before_publication() {
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
     }
 }
+
+#[tokio::test]
+async fn upload_pins_the_session_and_rechecks_a_replay_deleted_while_staging() {
+    use crate::store::{StoreError, SwarmStore};
+    let fixture = Fixture::new();
+    fixture.session("agent-a", EnvironmentRef::none()).await;
+    let id = logical("agent-a");
+    let definition = ArtifactUpload::new("file".into(), None, Map::new(), Some("key".into()));
+    let first = run_upload(&fixture.service, "agent-a", &definition, b"data")
+        .await
+        .unwrap();
+    let chunks = stream::once(async {
+        assert!(matches!(
+            fixture.store.swarm_delete_session("agent-a").await,
+            Err(StoreError::Conflict(_))
+        ));
+        fixture
+            .service
+            .delete(&id, &first.artifact.id)
+            .await
+            .unwrap();
+        Ok(Bytes::from_static(b"data"))
+    });
+    let next = fixture
+        .service
+        .upload(&id, &definition, chunks)
+        .await
+        .unwrap();
+    assert!(!next.replayed);
+    assert_ne!(next.artifact.id, first.artifact.id);
+    assert_eq!(fixture.staged_files(), 0);
+    fixture.store.swarm_delete_session("agent-a").await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_an_upload_releases_the_workspace_and_staging_file() {
+    use crate::store::SwarmStore;
+    let fixture = Fixture::new();
+    fixture.session("agent-a", EnvironmentRef::none()).await;
+    let id = logical("agent-a");
+    let definition = upload("file");
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let chunks = stream::once(async move {
+        ready.send(()).unwrap();
+        std::future::pending().await
+    });
+    tokio::select! {
+        result = fixture.service.upload(&id, &definition, chunks) => panic!("unexpected upload: {result:?}"),
+        result = wait => result.unwrap(),
+    }
+    assert_eq!(fixture.staged_files(), 0);
+    fixture.store.swarm_delete_session("agent-a").await.unwrap();
+}

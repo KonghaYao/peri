@@ -124,6 +124,22 @@ impl SwarmStateStore {
 
 #[async_trait]
 impl ArtifactStore for SwarmStateStore {
+    async fn lock_artifact_session(
+        &self,
+        logical_id: &str,
+        root_session_id: &str,
+    ) -> Result<Box<dyn Send>, StoreError> {
+        let mut tx = within_budget("lock_artifact_session", self.pool().begin()).await?;
+        let row = within_budget("lock_artifact_session", sqlx::query(
+            "SELECT 1 FROM swarm_sessions WHERE logical_id = $1 AND root_session_id = $2 FOR KEY SHARE"
+        ).bind(logical_id).bind(root_session_id).fetch_optional(&mut *tx)).await?;
+        if row.is_none() {
+            return Err(StoreError::NotFound(format!("session {logical_id}")));
+        }
+        // Read-only. SQLx rolls the transaction back when the guard drops.
+        Ok(Box::new(tx))
+    }
+
     async fn create_artifact(
         &self,
         root_session_id: &str,

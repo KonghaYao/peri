@@ -438,34 +438,38 @@ async fn upload_tool(
     if session.root_session_id != claims.root_session_id {
         return Err(SwarmError::unknown_agent(claims.logical_id.as_str()));
     }
-    let chunks: BoxStream<'static, Result<Bytes, std::io::Error>> = match session.environment.kind {
-        EnvironmentKind::None => {
-            let cwd = session.cwd.clone();
-            let file = tokio::task::spawn_blocking(move || open_workspace_file(&cwd, &path))
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "workspace file task failed");
-                    SwarmError::storage_unavailable("open_workspace_file")
-                })?
-                .map_err(map_fs_error)?;
-            let file = tokio::fs::File::from_std(file);
-            file_chunks(file)
-        }
-        EnvironmentKind::OpenAiHosted => {
-            let environment_id = session.environment.id.as_deref().ok_or_else(|| {
-                SwarmError::invalid_input("hosted session has no environment binding")
-            })?;
-            // Only the cleaned workspace-relative path crosses into the
-            // sandbox; host path resolution never runs for hosted sessions.
-            let relative = segments.join("/");
-            state
-                .service()
-                .download_environment_file(environment_id, &relative)
-                .await?
-        }
+    let open = async {
+        let chunks: BoxStream<'static, Result<Bytes, std::io::Error>> =
+            match session.environment.kind {
+                EnvironmentKind::None => {
+                    let cwd = session.cwd.clone();
+                    let file =
+                        tokio::task::spawn_blocking(move || open_workspace_file(&cwd, &path))
+                            .await
+                            .map_err(|error| {
+                                tracing::warn!(%error, "workspace file task failed");
+                                SwarmError::storage_unavailable("open_workspace_file")
+                            })?
+                            .map_err(map_fs_error)?;
+                    let file = tokio::fs::File::from_std(file);
+                    file_chunks(file)
+                }
+                EnvironmentKind::OpenAiHosted => {
+                    let environment_id = session.environment.id.as_deref().ok_or_else(|| {
+                        SwarmError::invalid_input("hosted session has no environment binding")
+                    })?;
+                    // Only the cleaned workspace-relative path crosses into the
+                    // sandbox; host path resolution never runs for hosted sessions.
+                    state
+                        .service()
+                        .download_environment_file(environment_id, &path)
+                        .await?
+                }
+            };
+        Ok(chunks)
     };
     let outcome = service
-        .upload_for_session(&claims.logical_id, &session, &upload, chunks)
+        .upload_for_session(&claims.logical_id, &session, &upload, open)
         .await?;
     let mut structured = serde_json::to_value(&outcome.artifact)
         .map_err(|_| SwarmError::storage_unavailable("upload_artifact"))?;
