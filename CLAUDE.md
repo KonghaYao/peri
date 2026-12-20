@@ -7,7 +7,7 @@ Peri 是终端 AI 编程助手。用户交付任务，Agent 推进工作，过�
 - **单机执行。** 本地 Agent、会话与工具的基本闭环已落地。TUI → ACP Host → Agent 走同一条 Receive、Compact、Reason、Act 循环。MetaHarness 冻结能力和提示词，Middleware 按策略装配。工具视图按轮取得，不另建平行控制链。[架构](docs/design/01-architecture.md) · [执行](docs/design/10-agent-loop.md) · [工具](docs/design/20-tool-system.md)
 - **分布式服务化。** Managed Agents HTTP 经 Swarm 进入进程内 ACP Host。Mini 使用本地调度，Cluster 经 Rivet 按逻辑会话寻址，两者共用会话执行者。会话与 Swarm 状态使用不同的 PostgreSQL 协议数据库；Sandbox 是独立服务。注册表不是额外 actor，后台委派也不是独立的跨机调度器。[宿主](docs/design/60-swarm-host.md) · [会话调度](docs/design/65-swarm-session-scheduling.md) · [执行环境](docs/design/63-swarm-environments.md)
 - **不能推断的结论。** 持久历史可读不等于在途 turn 可接管。空会话建连不等于千个 Agent 同时推理；本地部署不等于生产多租户验收。长程资源回收、提示词效率和跨机接管分别需要实证。[资源生命周期](docs/design/19-resource-lifetimes.md) · [验收映射](docs/verification/feature-acceptance.md)
-- **社区层是规划。** 未来通信、委派和共享认知应组合 Managed Agents、Thread/MQ 与注册表，不覆盖 Session 所有权，不另建历史事实源。现行 [Coordinator 与内嵌 Board](docs/design/35-coordinator-board.md) 是工作区协作，不是已上线的社区服务。
+- **社区层是规划。** 未来通信、委派和共享认知应组合 Managed Agents、Thread/MQ 与注册表，不覆盖 Session 所有权，不另建历史事实源。现行 [Coordinator 与外部 rs-board](docs/design/35-coordinator-board.md) 是工作区协作，不是已上线的社区服务。
 - **内部依赖走 MCP，外部出口走 ACP。** 以能力消费方向划边界，不强求每个 MCP 独占进程。按信任与生命周期决定部署隔离。减少上层文件系统依赖，优先经 provider 消费资源，不将文件访问逻辑向上扩散。
 
 ## 核心工程原则 v1.7

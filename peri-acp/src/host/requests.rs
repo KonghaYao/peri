@@ -16,7 +16,7 @@ use super::{AcpServerConfig, SessionState};
 use crate::host::connection::ConnectionFacts;
 
 pub(crate) mod acp_mcp;
-mod board;
+pub(super) mod board;
 pub(crate) mod config_options;
 mod cron;
 pub(crate) mod mcp_control;

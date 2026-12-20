@@ -44,12 +44,12 @@ fn full_face_tools() -> peri_agent::agent::stages::SharedToolMap {
             ),
         ),
         (
-            "mcp__peri__BoardPlan",
+            "mcp__board__task_create",
             Arc::new(
-                MockTool::new("mcp__peri__BoardPlan", "publish tasks").with_mcp_identity(
-                    "peri",
-                    "BoardPlan",
-                    Some("peri"),
+                MockTool::new("mcp__board__task_create", "publish tasks").with_mcp_identity(
+                    "board",
+                    "task_create",
+                    None,
                 ),
             ),
         ),
@@ -143,7 +143,7 @@ async fn shared_host_index_does_not_leak_across_faces() {
     );
     assert!(!search_b.description().contains("cron"));
     assert_eq!(
-        search_result_count(&search_b, "select:mcp__peri__BoardPlan").await,
+        search_result_count(&search_b, "select:mcp__board__task_create").await,
         1
     );
     assert_eq!(

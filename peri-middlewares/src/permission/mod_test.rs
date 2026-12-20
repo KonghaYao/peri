@@ -156,22 +156,12 @@ fn test_default_requires_approval() {
         "mcp__peri__WorkflowStatus"
     ));
     assert!(!super::default_requires_approval("mcp__peri__WorkflowKill"));
-    for tool in [
-        "BoardPlan",
-        "BoardControl",
-        "BoardMembers",
-        "BoardMessage",
-        "BoardReport",
-    ] {
-        assert!(super::default_requires_approval(tool));
+    for tool in crate::mcp::BOARD_MODEL_TOOLS {
         assert!(super::default_requires_approval(&format!(
-            "mcp__peri__{tool}"
+            "mcp__board__{tool}"
         )));
     }
-    assert!(!super::default_requires_approval("mcp__peri__BoardStatus"));
-    assert!(super::default_requires_approval(
-        "mcp__external__BoardStatus"
-    ));
+    assert!(super::default_requires_approval("mcp__external__tasks"));
     // monitor_start 可执行任意 shell，需审批；只读/停止类不拦截。
     assert!(super::default_requires_approval("monitor_start"));
     assert!(super::default_requires_approval("mcp__peri__monitor_start"));

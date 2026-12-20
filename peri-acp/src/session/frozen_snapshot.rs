@@ -11,7 +11,7 @@ use peri_agent::session::exec::executor::FrozenSessionData;
 use serde::{Deserialize, Serialize};
 
 const FROZEN_SNAPSHOT_VERSION: u64 = 4;
-const BOARD_PROTOCOL: u8 = 1;
+const BOARD_PROTOCOL: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FrozenSnapshotError {

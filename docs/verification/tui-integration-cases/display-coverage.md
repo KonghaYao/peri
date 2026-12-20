@@ -69,7 +69,7 @@
 | --- | --- |
 | `AppShell`、`SessionColumn`、`Welcome`、`SetupWizard` | P0-01、P0-31、P1-08 |
 | `MessageArea`、`InputArea`、`StatusBar`、`BgTaskArea` | P0-45～P0-57、P1-20～P1-22、P1-26 |
-| `SessionColumn` 内嵌 Board | P1-27 |
+| `SessionColumn` 外部 rs-board | P1-27 |
 | `SteerQueue`、`SlashCompletion`、`MentionPopup` | P0-56、P1-10、P2-01 |
 | `ImageOverlay`、`PanelOverlay`、`PopupOverlay` | P0-30、P1-19、P0-62～P0-65 |
 

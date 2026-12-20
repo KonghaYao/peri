@@ -68,12 +68,6 @@ where
         self.by_key.contains_key(key)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &M, &CancellationToken)> {
-        self.running
-            .values()
-            .map(|entry| (&entry.key, &entry.meta, &entry.cancel))
-    }
-
     /// 为任务创建根令牌的子令牌并加入 JoinSet；重复键或超限时拒绝。
     pub(crate) fn spawn<F, Fut>(&mut self, key: K, meta: M, job: F) -> bool
     where

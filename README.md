@@ -163,7 +163,7 @@ peri update                     # Update a script-managed installation
 
 Choose the entry point that fits your work:
 
-- **Coordinate local tasks in the TUI.** Enable `coordinator-v1` (off by default) under `/config` and start a **new local session**. The Coordinator posts a plan to the embedded Board. Click anywhere on its header above the composer to inspect tasks, discussions, members and inbox. Click again to collapse it. In a task discussion, click **Reply**, type `@alice` followed by a question for Alice, then click **Send**. Use the exact employee name from **Members**. Plain text goes to the thread without addressing that employee. `/tasks` and `/workflows` show separate background tasks and workflow runs. [Coordinator scope and verification](docs/design/35-coordinator-board.md)
+- **Coordinate tasks with rs-board.** Enable `coordinator-v1` under `/config` and open a new local session. The host launches the bundled `vb mcp --stdio` or the absolute executable specified by `PERI_BOARD_BIN`. Use the Board header above the composer to view work, open a thread, reply or read your inbox. [Installation, scope and verification](docs/design/35-coordinator-board.md)
 - **Use a local gateway or desktop/web UI.** Follow the [Swarm Mini guide](docs/reference/swarm-mini.md) or [NSH setup](https://github.com/KonghaYao/peri-nsh/blob/main/README.md). NSH uses Mini, not the CLI's stdio server.
 - **Rehearse a Cluster deployment.** The [single-host Compose stack](deploy/README.md) runs Swarm replicas behind nginx with PostgreSQL, OpenObserve, a sandbox service, and an LLM gateway.
 

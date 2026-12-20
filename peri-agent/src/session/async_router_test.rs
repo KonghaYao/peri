@@ -555,8 +555,8 @@ async fn route_board_delivery_keeps_short_updates_and_bounds_oversized_ones() {
     let encoded = serde_json::to_string(reminder).unwrap();
     assert!(encoded.len() < 2_048, "pointer reminder must stay bounded");
     assert!(!encoded.contains("界") && !encoded.contains("😀"));
-    assert!(reminder.body.contains("BoardStatus view=result"));
-    assert!(reminder.body.contains("taskId and epoch"));
+    assert!(reminder.body.contains("mcp__board__read"));
+    assert!(reminder.body.contains("mcp__board__tasks"));
 }
 
 #[tokio::test]
@@ -578,5 +578,5 @@ async fn route_board_delivery_omits_text_that_only_exceeds_wire_after_escaping()
     assert_eq!(reminder.metadata["body_omitted"], true);
     let encoded = peri_acp_types::system_reminder::encode_system_reminder(trusted).unwrap();
     assert!(encoded.len() < 2_048, "pointer reminder must stay bounded");
-    assert!(reminder.body.contains("BoardStatus view=result"));
+    assert!(reminder.body.contains("mcp__board__read"));
 }

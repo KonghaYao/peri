@@ -15,6 +15,10 @@ pub(super) const MAX_RESULTS_CAP: usize = 20;
 // The fallback diagnostic snapshot can outlive the catalog. Apply the same
 // inheritance rule there, including when a child has a parent's discovery tool.
 fn discoverable_tool(source: Option<&ConfigSource>, name: &str, profile: ExecutionProfile) -> bool {
+    if matches!(source, Some(ConfigSource::BoardStdio)) {
+        return matches!(profile, ExecutionProfile::Main)
+            && crate::mcp::BOARD_MODEL_TOOLS.contains(&name);
+    }
     let Some(ConfigSource::Builtin { instance }) = source else {
         return true;
     };
@@ -486,6 +490,7 @@ pub(super) fn config_source_str(source: &ConfigSource) -> &'static str {
         ConfigSource::Global(_) => "global",
         ConfigSource::Plugin => "plugin",
         ConfigSource::WorkspaceRemote => "workspace_remote",
+        ConfigSource::BoardStdio => "board_stdio",
         ConfigSource::Acp => "acp",
         ConfigSource::Builtin { .. } => "builtin",
     }

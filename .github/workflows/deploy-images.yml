@@ -9,7 +9,6 @@ on:
             - 'peri-swarm/**'
             - 'langfuse-client/**'
             - 'mcp-packages/artifact/**'
-            - 'mcp-packages/board/**'
             - 'mcp-packages/common/**'
             - 'mcp-packages/config/**'
             - 'mcp-packages/credentials/**'

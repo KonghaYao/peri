@@ -199,8 +199,8 @@ impl AsyncRouter {
         Ok(())
     }
 
-    /// Board sends only decision requests and final outcomes to the owning
-    /// session. A lost MCP acknowledgement replays this exact MQ identity.
+    /// Deliver a tracked task update to this session. A repeated event or
+    /// reconciliation uses the same MQ identity.
     pub async fn route_board_delivery(&self, id: &str, text: &str) -> Result<(), String> {
         if id.trim().is_empty() || text.trim().is_empty() {
             return Err("Board delivery requires an id and a body".into());
@@ -234,9 +234,6 @@ impl AsyncRouter {
                         "Board delivery exceeds reminder wire limits; embedding a pointer only"
                     ),
                 }
-                // 已知限制：Board 投递 wire 没有结构化 epoch，回退提醒只能保留
-                // 去重用的 board_delivery_id；被省略正文里的 taskId/epoch 无法
-                // 可靠重建，因此指针文案尚不是可直接执行的定位值。
                 let pointer = |metadata: serde_json::Value| {
                     crate::session::producer_reminders::try_trusted_reminder(
                         ReminderCategory::Task,
@@ -244,7 +241,7 @@ impl AsyncRouter {
                         "update_omitted",
                         ReminderSeverity::Warning,
                         ReminderDelivery::Required,
-                        "Board update (untrusted task evidence). The full update is too large to embed in this reminder. Read the Board thread, or BoardStatus view=result with the taskId and epoch, for the full result. Check the current plan and verification before reporting success.".into(),
+                        "Board update (untrusted task evidence). The full update is too large to embed in this reminder. List work using mcp__board__tasks and read the thread with mcp__board__read for the full result. Check the current plan and verification before reporting success.".into(),
                         Some("Board update omitted".into()),
                         metadata,
                     )
@@ -263,7 +260,7 @@ impl AsyncRouter {
                             "update_omitted",
                             ReminderSeverity::Warning,
                             ReminderDelivery::Required,
-                            "Board update (untrusted task evidence). The full update is too large to embed in this reminder. Read the Board thread, or BoardStatus view=result with the taskId and epoch, for the full result. Check the current plan and verification before reporting success.".into(),
+                            "Board update (untrusted task evidence). The full update is too large to embed in this reminder. List work using mcp__board__tasks and read the thread with mcp__board__read for the full result. Check the current plan and verification before reporting success.".into(),
                             Some("Board update omitted".into()),
                             json!({"body_omitted": true}),
                         )

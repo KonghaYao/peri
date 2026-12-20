@@ -34,6 +34,9 @@ impl BaseTool for SourceTool {
     fn mcp_tool_name(&self) -> Option<&str> {
         self.mcp_tool.or_else(|| self.server.map(|_| self.name))
     }
+    fn is_managed_board(&self) -> bool {
+        self.server == Some("board")
+    }
     fn builtin_mcp_instance(&self) -> Option<&str> {
         self.builtin
     }
@@ -204,10 +207,10 @@ fn board_capability_follows_workspace_and_agent_policy_at_every_level() {
 
     let base = ToolFilterPolicy::canonical(None, vec![]);
     let board = SourceTool {
-        name: "mcp__peri__BoardStatus",
-        server: Some("peri"),
-        builtin: Some("peri"),
-        mcp_tool: Some("BoardStatus"),
+        name: "mcp__board__tasks",
+        server: Some("board"),
+        builtin: None,
+        mcp_tool: Some("tasks"),
     };
     for profile in [
         ExecutionProfile::Main,
@@ -233,7 +236,7 @@ fn board_capability_follows_workspace_and_agent_policy_at_every_level() {
         }
         let restricted = ToolFilterPolicy::with_mcp_policy(
             HashSet::new(),
-            ToolFilterPolicy::canonical(None, vec!["mcp__peri__BoardStatus".into()]),
+            ToolFilterPolicy::canonical(None, vec!["mcp__board__tasks".into()]),
             profile,
         );
         assert!(!restricted(&board), "继承必须遵守 Agent 对工具的显式禁用");

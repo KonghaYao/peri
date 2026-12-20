@@ -1,5 +1,4 @@
-//! The MCP board view belongs to this session. Project storage and the
-//! background clock are shared inside the package and outlive this consumer.
+//! Session lifecycle and executor admission for the local vb MCP child.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +7,11 @@ use crate::host::board_consumer::BoardTaskConsumer;
 use crate::host::workflow_agent::{workflow_publish_hook, Wiring};
 use peri_acp_types::workflow::AgentExecutor;
 use peri_agent::agent::profile::{
-    ChildAdmit, ChildProfile, ExecutionProfile, OutputMode, ProtocolTools,
+    ChildAdmit, ChildProfile, ExecutionProfile, OutputMode, ProtocolTools, TerminatingTools,
 };
 
 impl SessionEnvironment {
-    /// Board 侧执行器装配输入：注册 Board child、向父会话发布子运行事件、
-    /// 原始文本输出、仅 `BoardSubmit` 成功终止；审批沿用本会话交互 router。
+    /// Workers may read and reply without ending the run. Only the host settles claims.
     pub(crate) fn board_wiring(&self) -> Wiring {
         Wiring {
             progress: None,
@@ -25,7 +23,10 @@ impl SessionEnvironment {
                     admit: ChildAdmit::Board,
                 },
                 output: OutputMode::Raw,
-                protocol_tools: ProtocolTools::board_submit(),
+                protocol_tools: ProtocolTools {
+                    terminating: TerminatingTools::Named(Vec::new()),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         }
@@ -59,21 +60,24 @@ impl SessionEnvironment {
             .session_manager
             .session_inbox_for(&self.session_id)
             .ok_or("Board session inbox unavailable")?;
+        // A queued claim can arrive immediately. Child isolation also requires
+        // the local workspace, whose tools may settle after the stdio child.
+        let ready = || pool.has_instance("board") && pool.has_instance("workspace");
         let deadline = peri_time::monotonic_now() + Duration::from_secs(10);
-        while !pool.has_instance("board") {
+        while !ready() {
             let snapshot = pool.snapshot();
             match snapshot["systemPhase"].as_str() {
-                Some("settled") if pool.has_instance("board") => break,
+                Some("settled") if ready() => break,
                 Some("pending") if peri_time::monotonic_now() < deadline => {
                     peri_time::sleep(Duration::from_millis(10)).await;
                 }
-                _ => return Err("Board consumer could not bind the builtin board instance".into()),
+                _ => return Err("Board requires the vb stdio server and local workspace".into()),
             }
         }
         executor.bind_execution_manager(self.task_manager())?;
         let consumer = BoardTaskConsumer::start(
             pool,
-            input.consumer_token(),
+            input.dir.clone(),
             executor,
             inbox.handle(),
             mode,

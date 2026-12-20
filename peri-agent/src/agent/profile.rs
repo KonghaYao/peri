@@ -138,36 +138,17 @@ pub struct StopReminder {
     pub metadata: serde_json::Value,
 }
 
-impl StopReminder {
-    /// 现行 Board 提交成功后的 stop 提醒（共享执行器既有默认值）。
-    #[must_use]
-    pub fn board_submit() -> Self {
-        Self {
-            category: ReminderCategory::Lifecycle,
-            source: "board".into(),
-            kind: "board_submit_stop".into(),
-            severity: ReminderSeverity::Info,
-            delivery: ReminderDelivery::Configurable,
-            body: "Board result submitted; ending this run.".into(),
-            summary: Some("Board result submitted".into()),
-            metadata: serde_json::json!({"continue": false}),
-        }
-    }
-}
-
 impl Default for StopReminder {
     fn default() -> Self {
-        Self::board_submit()
-    }
-}
-
-impl ProtocolTools {
-    /// Board worker 协议工具策略：只有 `BoardSubmit` 终止，并使用 Board stop 提醒。
-    #[must_use]
-    pub fn board_submit() -> Self {
         Self {
-            terminating: TerminatingTools::Named(vec!["BoardSubmit".into()]),
-            stop_reminder: StopReminder::board_submit(),
+            category: ReminderCategory::Lifecycle,
+            source: "workflow".into(),
+            kind: "report_submitted".into(),
+            severity: ReminderSeverity::Info,
+            delivery: ReminderDelivery::Configurable,
+            body: "Report submitted. Ending this run.".into(),
+            summary: Some("Report submitted".into()),
+            metadata: serde_json::json!({"continue": false}),
         }
     }
 }

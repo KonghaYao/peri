@@ -467,11 +467,11 @@ fn subagent(id: &str) -> TuiRenderUnit {
     })
 }
 
-/// Board contractor 的任务面板数据层：collect_subagents 必须按 label 收集
+/// Board worker 的任务面板数据层：collect_subagents 必须按 label 收集
 /// 主会话 VIEW_MODELS 中的分组，并保留运行/失败终态。
 #[test]
 #[serial]
-fn collect_subagents_includes_board_contractor_label_and_status() {
+fn collect_subagents_includes_board_worker_label_and_status() {
     fn board_subagent(id: &str, label: &str, running: bool, is_error: bool) -> TuiRenderUnit {
         let mut unit = subagent(id);
         if let TuiRenderUnit::TuiSubAgentGroup(ref mut group) = unit {

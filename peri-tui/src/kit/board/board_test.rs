@@ -1,5 +1,4 @@
 use super::*;
-use peri_acp_types::board::{Counts, Task};
 use ratatui_kit::ratatui::layout::Rect;
 use serial_test::serial;
 
@@ -101,9 +100,9 @@ fn centered_pointer_hit_boxes_and_independent_scroll_regions() {
             .collect::<Vec<_>>()
     };
     assert!(hit(3).contains(&Action::Select("42".into())));
-    assert!(hit(3).contains(&Action::Jump("41".into())));
+    assert!(hit(3).contains(&Action::OpenThread("41".into())));
     assert!(hit(13).contains(&Action::More));
-    for tab in [Tab::Tasks, Tab::Members, Tab::Inbox] {
+    for tab in [Tab::Tasks, Tab::Thread, Tab::Inbox] {
         assert!(hit(1).contains(&Action::Tab(tab)));
     }
     frame.targets.scroll(&mut view, 3, true);
@@ -124,10 +123,9 @@ fn task_header_click_sorts_without_top_right_sort_control() {
     let frame = draw(&view, 106, 14);
     let tabs = frame.lines[1].to_string();
     assert!(tabs.contains("任务"));
-    assert!(tabs.contains("成员"));
+    assert!(tabs.contains("讨论"));
     assert!(tabs.contains("收件箱"));
-    assert!(tabs.contains("筛选"));
-    assert!(!tabs.contains("讨论"));
+    assert!(tabs.contains("待处理"));
     assert!(!tabs.contains("按状态排序"));
     assert!(!tabs.contains("按编号排序"));
     assert!(frame.lines[2].to_string().contains("状态 ▾"));
@@ -140,7 +138,7 @@ fn task_header_click_sorts_without_top_right_sort_control() {
     assert_eq!(frame.targets.click(25, 2), None);
     assert!(view.change(Action::Sort(TaskSort::Id)));
     assert_eq!(view.sort, TaskSort::Id);
-    assert!(view.selected.is_none());
+    assert_eq!(view.selected.as_deref(), Some("42"));
     assert!(view.page.cursor.is_empty());
     assert!(!view.change(Action::Sort(TaskSort::Id)));
     assert!(view.change(Action::Sort(TaskSort::State)));
@@ -171,7 +169,7 @@ fn single_row_detail_viewport_scrolls_one_row_at_a_time() {
 
 #[test]
 #[serial]
-fn task_detail_shows_activity_log_without_discussion_section() {
+fn task_detail_keeps_activity_log_separate_from_thread_tab() {
     crate::i18n::init(Some("zh-CN"));
     let mut view = fixture();
     view.change(Action::Toggle);
@@ -182,7 +180,7 @@ fn task_detail_shows_activity_log_without_discussion_section() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!text.contains("讨论"), "{text}");
+    assert_eq!(text.matches("讨论").count(), 1, "{text}");
     assert!(text.contains("活动日志"), "{text}");
     assert!(text.contains("核验 CLI · README 🌐"), "{text}");
     assert!(text.contains("Missing CLI instructions"), "{text}");
@@ -196,7 +194,7 @@ fn task_detail_is_rendered_without_reply_controls() {
     view.change(Action::Toggle);
     let frame = draw(&view, 106, 18);
     let tabs = frame.lines[1].to_string();
-    assert!(!tabs.contains("Discussion"));
+    assert!(tabs.contains("Thread"));
     let footer = frame.lines[17].to_string();
     assert!(!footer.contains("Reply"));
     assert!(!footer.contains("Full thread"));
@@ -311,8 +309,8 @@ fn jump_focuses_task_in_tasks_tab() {
     view.change(Action::Jump("41".into()));
     assert!(view.expanded);
     assert_eq!(view.tab, Tab::Tasks);
-    assert_eq!(view.filter, 0);
-    assert!(view.page.cursor.is_empty());
+    assert_eq!(view.filter, 1);
+    assert_eq!(view.page.cursor, "cursor-A");
     assert_eq!(view.selected.as_deref(), Some("41"));
 }
 
@@ -362,7 +360,7 @@ fn returning_from_other_tabs_restores_filtered_page_and_task() {
     view.selected = Some("44".into());
     view.page.cursor = "cursor-A".into();
     view.page.offset = 3;
-    view.change(Action::Tab(Tab::Members));
+    view.change(Action::Tab(Tab::Thread));
     assert_eq!(view.current_page(), &Page::default());
     view.change(Action::Tab(Tab::Inbox));
     view.current_page_mut().next = "inbox-next".into();
@@ -801,4 +799,71 @@ fn display_timestamps_use_local_time_and_ignore_invalid_input() {
     assert_eq!(utc, render::local_time("2026-12-17T10:45:00+08:00"));
     assert_eq!(utc, render::local_time("2026-12-16T18:45:00-08:00"));
     assert_eq!(render::local_time("not a time"), None);
+}
+
+#[test]
+#[serial]
+fn thread_tab_resets_on_new_root_and_inbox_opens_native_threads() {
+    crate::i18n::init(Some("en"));
+    let mut view = fixture();
+    view.change(Action::Toggle);
+    view.change(Action::Tab(Tab::Inbox));
+    view.inbox.messages.push(peri_acp_types::board::Message {
+        thread_id: Some("701".into()),
+        actor: "alice".into(),
+        text: "mention".into(),
+        ..Default::default()
+    });
+    let frame = draw(&view, 60, 12);
+    assert_eq!(
+        frame.targets.click(8, 2),
+        Some(Action::OpenThread("701".into()))
+    );
+    view.change(frame.targets.click(8, 2).unwrap());
+    assert_eq!(view.tab, Tab::Thread);
+    assert_eq!(view.selected.as_deref(), Some("701"));
+    view.thread_page.next = "27".into();
+    view.thread.messages.push(peri_acp_types::board::Message {
+        actor: "local:user:long-account+reviewer".into(),
+        text: "progress 🌐".into(),
+        ..Default::default()
+    });
+    let frame = draw(&view, 60, 12);
+    let reply = frame
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .find(|line| line.contains("progress 🌐"))
+        .expect("visible reply");
+    assert!(reply.contains("reviewer"));
+    view.change(Action::Tab(Tab::Tasks));
+    assert_eq!(view.selected.as_deref(), Some("42"));
+    assert!(view.thread_page.next.is_empty());
+    assert!(view.thread.messages.is_empty());
+}
+
+#[test]
+#[serial]
+fn thread_scroll_is_bounded_for_dense_line_breaks_and_clamps_after_resize() {
+    crate::i18n::init(Some("en"));
+    let mut view = fixture();
+    view.change(Action::Toggle);
+    view.change(Action::Tab(Tab::Thread));
+    view.thread.messages.push(peri_acp_types::board::Message {
+        actor: "runner".into(),
+        text: format!("🌐\n{}tail", "\n".repeat(9990)),
+        ..Default::default()
+    });
+    for width in [1, 2, 12, 52] {
+        view.thread_page.offset = 0;
+        let first = draw(&view, width, 10);
+        first.targets.scroll(&mut view, 2, true);
+        assert_eq!(view.thread_page.offset, 2);
+    }
+    view.thread.messages[0].text = "start\n🌐\ntail".into();
+    view.thread_page.offset = 9990;
+    let resized = draw(&view, 60, 10);
+    assert!(resized.lines.iter().any(|l| l.to_string().contains("tail")));
+    resized.targets.scroll(&mut view, 2, false);
+    assert_eq!(view.thread_page.offset, 0);
 }

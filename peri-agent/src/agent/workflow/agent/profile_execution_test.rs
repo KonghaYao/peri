@@ -165,8 +165,8 @@ impl peri_model::Model for SubmitThenReplyModel {
                         "call-1",
                         self.tool_name,
                         peri_model::JsonObject::from_value(serde_json::json!({
-                            "status": "completed",
-                            "result": "evidence"
+                            "id": "status-1",
+                            "text": "evidence"
                         }))?,
                     )],
                 ),
@@ -235,24 +235,27 @@ async fn raw_profile_ignores_non_board_run_id() {
 }
 
 #[tokio::test]
-async fn board_protocol_profile_stops_on_successful_board_submit() {
+async fn named_protocol_tool_stops_on_successful_submit() {
     let resources = crate::session::test_resources::mock::MockSessionResources::new();
     resources.register_bound_session(PARENT, CWD);
-    let model = Arc::new(SubmitThenReplyModel::new("BoardSubmit"));
+    let model = Arc::new(SubmitThenReplyModel::new("SubmitReport"));
     let mut ctx = workflow_context(
         CWD.into(),
         resources as Arc<dyn SessionResources>,
         Arc::clone(&model) as Arc<dyn peri_model::Model>,
     );
     ctx.profile.output = OutputMode::Raw;
-    ctx.profile.protocol_tools = ProtocolTools::board_submit();
+    ctx.profile.protocol_tools = ProtocolTools {
+        terminating: crate::agent::profile::TerminatingTools::Named(vec!["SubmitReport".into()]),
+        ..Default::default()
+    };
     let calls = Arc::new(AtomicUsize::new(0));
 
     let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
         .execute_with_tools(
             params(),
             vec![Box::new(ProtocolTool {
-                name: "BoardSubmit",
+                name: "SubmitReport",
                 fail: false,
                 calls: Arc::clone(&calls),
             })],
@@ -267,37 +270,40 @@ async fn board_protocol_profile_stops_on_successful_board_submit() {
             .expect("self requests mutex must remain unpoisoned throughout the test")
             .len(),
         1,
-        "successful BoardSubmit must stop before another Reason"
+        "successful SubmitReport must stop before another Reason"
     );
     assert_eq!(first_user_text(&model.requests), "task");
 }
 
 #[tokio::test]
-async fn failed_board_submit_keeps_running() {
+async fn failed_report_submission_keeps_running() {
     let resources = crate::session::test_resources::mock::MockSessionResources::new();
     resources.register_bound_session(PARENT, CWD);
-    let model = Arc::new(SubmitThenReplyModel::new("BoardSubmit"));
+    let model = Arc::new(SubmitThenReplyModel::new("SubmitReport"));
     let mut ctx = workflow_context(
         CWD.into(),
         resources as Arc<dyn SessionResources>,
         Arc::clone(&model) as Arc<dyn peri_model::Model>,
     );
     ctx.profile.output = OutputMode::Raw;
-    ctx.profile.protocol_tools = ProtocolTools::board_submit();
+    ctx.profile.protocol_tools = ProtocolTools {
+        terminating: crate::agent::profile::TerminatingTools::Named(vec!["SubmitReport".into()]),
+        ..Default::default()
+    };
     let calls = Arc::new(AtomicUsize::new(0));
 
     let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
         .execute_with_tools(
             params(),
             vec![Box::new(ProtocolTool {
-                name: "BoardSubmit",
+                name: "SubmitReport",
                 fail: true,
                 calls: Arc::clone(&calls),
             })],
         )
         .await;
     let AgentRunResult::Ok { output, .. } = result else {
-        panic!("failed BoardSubmit must let the run finish: {result:?}");
+        panic!("failed SubmitReport must let the run finish: {result:?}");
     };
     assert_eq!(output, json!("raw final answer"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -308,6 +314,37 @@ async fn failed_board_submit_keeps_running() {
             .expect("self requests mutex must remain unpoisoned throughout the test")
             .len(),
         2,
-        "failed BoardSubmit must not stop the run"
+        "failed SubmitReport must not stop the run"
     );
+}
+
+#[tokio::test]
+async fn board_thread_reply_does_not_replace_the_raw_final_answer() {
+    let resources = crate::session::test_resources::mock::MockSessionResources::new();
+    resources.register_bound_session(PARENT, CWD);
+    let model = Arc::new(SubmitThenReplyModel::new("mcp__board__reply"));
+    let mut ctx = workflow_context(
+        CWD.into(),
+        resources as Arc<dyn SessionResources>,
+        Arc::clone(&model) as Arc<dyn peri_model::Model>,
+    );
+    ctx.profile.output = OutputMode::Raw;
+    ctx.profile.protocol_tools.terminating =
+        crate::agent::profile::TerminatingTools::Named(Vec::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
+        .execute_with_tools(
+            params(),
+            vec![Box::new(ProtocolTool {
+                name: "mcp__board__reply",
+                fail: false,
+                calls: Arc::clone(&calls),
+            })],
+        )
+        .await;
+    let AgentRunResult::Ok { output, .. } = result else {
+        panic!("reply interrupted the worker: {result:?}");
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(output, json!("raw final answer"));
 }

@@ -412,27 +412,15 @@ fn test_capability_whitelist_write_disallowed_is_readonly() {
 }
 
 #[test]
-fn board_actions_have_effective_mutation_boundaries() {
-    for action in [
-        "BoardPlan",
-        "BoardMembers",
-        "BoardControl",
-        "BoardMessage",
-        "BoardReport",
-    ] {
-        for tool in [action.to_owned(), format!("mcp__peri__{action}")] {
-            let definition = format!("name: a\ndescription: d\ntools: [Read, {tool}]\n");
-            assert!(capability_from_yaml(&definition).can_mutate, "{tool}");
-            assert!(
-                !capability_from_yaml(&format!("{definition}disallowedTools: [{tool}]\n"))
-                    .can_mutate
-            );
-        }
+fn external_board_permissions_are_conservative() {
+    for action in crate::mcp::BOARD_MODEL_TOOLS {
+        let tool = format!("mcp__board__{action}");
+        let definition = format!("name: a\ndescription: d\ntools: [Read, {tool}]\n");
+        assert!(capability_from_yaml(&definition).can_mutate, "{tool}");
+        assert!(
+            !capability_from_yaml(&format!("{definition}disallowedTools: [{tool}]\n")).can_mutate
+        );
     }
-    assert!(
-        !capability_from_yaml("name: a\ndescription: d\ntools: [Read, mcp__peri__BoardStatus]\n")
-            .can_mutate
-    );
 }
 
 /// mcp__* 前缀工具无法静态证明只读 → 白名单含 mcp__ 工具按 writes 保守处理。

@@ -10,7 +10,7 @@ mod render;
 #[path = "board/board_test.rs"]
 mod tests;
 
-use peri_acp_types::board::{Members, Messages, SUMMARY_TASK_LIMIT, Summary, Tasks};
+use peri_acp_types::board::{Messages, Task, Tasks};
 use peri_theme::semantic::SemanticTokens;
 use ratatui_kit::prelude::Atom;
 
@@ -23,7 +23,7 @@ pub(crate) static BOARD: Atom<View> = Atom::new(View::default);
 enum Tab {
     #[default]
     Tasks,
-    Members,
+    Thread,
     Inbox,
 }
 
@@ -34,8 +34,8 @@ enum TaskSort {
     Id,
 }
 
-const STATES: [&str; 8] = [
-    "all",
+const STATES: [&str; 9] = [
+    "open",
     "failed",
     "blocked",
     "claimed",
@@ -43,7 +43,66 @@ const STATES: [&str; 8] = [
     "waiting",
     "completed",
     "canceled",
+    "all",
 ];
+
+const SUMMARY_TASK_LIMIT: usize = 6;
+
+// Counts are always scoped to the bounded work page currently displayed.
+#[derive(Clone, Default)]
+struct Counts {
+    total: u64,
+    waiting: u64,
+    ready: u64,
+    claimed: u64,
+    blocked: u64,
+    completed: u64,
+    failed: u64,
+    canceled: u64,
+}
+
+#[derive(Clone, Default)]
+struct Summary {
+    channel: String,
+    counts: Counts,
+    tasks: Vec<Task>,
+}
+
+impl Summary {
+    fn from_page(page: &Tasks) -> Self {
+        let mut counts = Counts {
+            total: page.tasks.len() as u64,
+            ..Default::default()
+        };
+        for task in &page.tasks {
+            match task.state.as_str() {
+                "waiting" => counts.waiting += 1,
+                "ready" => counts.ready += 1,
+                "claimed" => counts.claimed += 1,
+                "blocked" => counts.blocked += 1,
+                "completed" => counts.completed += 1,
+                "failed" => counts.failed += 1,
+                "canceled" => counts.canceled += 1,
+                _ => {}
+            }
+        }
+        let mut tasks: Vec<_> = page
+            .tasks
+            .iter()
+            .filter(|t| collapsed_rank(&t.state).is_some())
+            .collect();
+        tasks.sort_by_key(|t| collapsed_rank(&t.state));
+        Self {
+            channel: peri_acp_types::board::CHANNEL.to_owned(),
+            counts,
+            tasks: tasks
+                .into_iter()
+                .take(SUMMARY_TASK_LIMIT)
+                .cloned()
+                .collect(),
+        }
+    }
+}
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct Page {
@@ -82,12 +141,12 @@ pub(crate) struct View {
     filter: usize,
     page: Page,
     detail_page: Page,
-    member_page: Page,
+    thread_page: Page,
     inbox_page: Page,
     task_selection: Option<String>,
     summary: Option<Summary>,
     tasks: Tasks,
-    members: Members,
+    thread: Messages,
     inbox: Messages,
     loading: bool,
     error: Option<&'static str>,
@@ -103,6 +162,7 @@ enum Action {
     Toggle,
     Select(String),
     Jump(String),
+    OpenThread(String),
     Tab(Tab),
     Sort(TaskSort),
     Filter,
@@ -113,7 +173,7 @@ enum Action {
 }
 
 fn collapsed_rank(state: &str) -> Option<u8> {
-    // Mirrors the server's state sort for the states shown while collapsed.
+    // Keep the same severity order in the page and the collapsed header.
     match state {
         "failed" => Some(0),
         "blocked" => Some(1),
@@ -126,7 +186,7 @@ impl View {
     fn current_page(&self) -> &Page {
         match self.tab {
             Tab::Tasks => &self.page,
-            Tab::Members => &self.member_page,
+            Tab::Thread => &self.thread_page,
             Tab::Inbox => &self.inbox_page,
         }
     }
@@ -134,7 +194,7 @@ impl View {
     fn current_page_mut(&mut self) -> &mut Page {
         match self.tab {
             Tab::Tasks => &mut self.page,
-            Tab::Members => &mut self.member_page,
+            Tab::Thread => &mut self.thread_page,
             Tab::Inbox => &mut self.inbox_page,
         }
     }
@@ -157,6 +217,8 @@ impl View {
     fn choose(&mut self, id: String) {
         if self.selected.as_ref() != Some(&id) {
             self.detail_page = Page::default();
+            self.thread_page = Page::default();
+            self.thread = Messages::default();
             self.selected = Some(id);
             self.more = false;
         }
@@ -169,12 +231,14 @@ impl View {
         match action {
             Action::Toggle => self.expanded = !self.expanded,
             Action::Select(id) => self.choose(id),
+            Action::OpenThread(id) => {
+                self.change_tab(Tab::Thread);
+                self.choose(id);
+            }
             Action::Jump(id) => {
                 self.expanded = true;
                 self.change_tab(Tab::Tasks);
-                self.filter = 0;
-                self.page = Page::default();
-                self.tasks = Tasks::default();
+                self.page.offset = 0;
                 self.detail_page = Page::default();
                 self.choose(id);
             }
@@ -184,16 +248,15 @@ impl View {
                     return false;
                 }
                 self.sort = order;
-                self.page = Page::default();
-                self.tasks = Tasks::default();
-                self.selected = None;
-                self.detail_page = Page::default();
+                self.page.offset = 0;
             }
             Action::Filter => {
                 self.filter = (self.filter + 1) % STATES.len();
                 self.page = Page::default();
                 self.tasks = Tasks::default();
                 self.selected = None;
+                self.thread_page = Page::default();
+                self.thread = Messages::default();
                 self.detail_page = Page::default();
             }
             Action::Next(forward) => {
@@ -201,9 +264,15 @@ impl View {
                 if !page.change(forward) {
                     return false;
                 }
-                if self.tab == Tab::Tasks {
+                if self.tab == Tab::Inbox {
+                    self.inbox = Messages::default();
+                } else if self.tab == Tab::Thread {
+                    self.thread = Messages::default();
+                } else {
                     self.tasks = Tasks::default();
                     self.selected = None;
+                    self.thread_page = Page::default();
+                    self.thread = Messages::default();
                     self.detail_page = Page::default();
                 }
             }
@@ -220,7 +289,7 @@ impl View {
     }
 
     /// Exception rows shown while collapsed: failed, blocked and claimed only,
-    /// ordered like the server state sort and bounded by [`SUMMARY_TASK_LIMIT`].
+    /// ordered like the task page and bounded by [`SUMMARY_TASK_LIMIT`].
     fn collapsed_tasks(&self) -> Vec<&peri_acp_types::board::Task> {
         let Some(summary) = &self.summary else {
             return Vec::new();

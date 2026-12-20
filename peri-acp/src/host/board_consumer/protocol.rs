@@ -1,142 +1,162 @@
-//! Consumer-only Board wire protocol. No row, runtime pointer or lease secret
-//! crosses this boundary. Unknown payloads fail closed before launching work.
-
+//! Host-only MCP operations. Never include proof-bearing payloads in errors or model input.
 use std::sync::Arc;
 use std::time::Duration;
 
-use peri_acp_types::builtin_mcp::BOARD_CONSUMER_META_KEY;
-use peri_acp_types::ports::{McpPoolPort, McpResourceSubscription};
+use peri_acp_types::ports::McpPoolPort;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub(super) const CHANGES: &str = "board://changes";
-pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) use peri_acp_types::board::CHANNEL;
+pub(super) const LEASE: u64 = 120;
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
-pub(super) struct Client {
-    pub pool: Arc<dyn McpPoolPort>,
-    pub token: String,
-}
+pub(super) struct Client(pub Arc<dyn McpPoolPort>);
 
 #[derive(Deserialize)]
 pub(super) struct Page {
-    pub active: bool,
-    pub tasks: Vec<Candidate>,
-    pub leases: Vec<Lease>,
-    pub deliveries: Vec<Delivery>,
+    pub cursor: String,
+    pub events: Vec<Value>,
 }
 
-#[derive(Deserialize)]
-pub(super) struct Candidate {
-    pub id: String,
-    pub actor: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Lease {
-    pub task_id: String,
-    pub epoch: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Delivery {
-    pub id: String,
-    pub text: String,
-    pub actor: Option<String>,
-    pub task_id: Option<String>,
-}
-
-impl Delivery {
-    pub fn employee(&self) -> Option<&str> {
-        self.actor.as_deref().filter(|name| *name != "coordinator")
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct Assignment {
-    pub task_id: String,
+    pub id: String,
     pub epoch: u64,
-    pub actor: String,
     pub prompt: String,
-    pub kind: String,
-    pub employment: String,
-    #[serde(default)]
-    pub can_delegate: bool,
-    pub lease_seconds: u64,
-    pub model: Option<String>,
-    pub agent: Option<String>,
+    pub read_only: bool,
+    pub review: bool,
+    pub proof: String,
+}
+
+impl Assignment {
+    fn parse(value: &Value) -> Result<Self, String> {
+        let message = &value["task"];
+        let task = &message["task"];
+        let part = |field: &Value| {
+            field
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "incomplete Board grant".to_owned())
+        };
+        let until = chrono::DateTime::parse_from_rfc3339(&part(&task["claim"]["until"])?)
+            .map_err(|_| "invalid Board deadline")?;
+        let actor = part(&task["claim"]["actor"])?;
+        if message["channel"] != CHANNEL
+            || task["state"] != "claimed"
+            || !actor.ends_with("+peri")
+            || std::time::SystemTime::from(until)
+                <= peri_time::now_wall() + Duration::from_secs(LEASE * 3 / 4)
+        {
+            return Err("invalid or expiring Board grant".into());
+        }
+        Ok(Self {
+            id: part(&message["id"])?,
+            epoch: task["epoch"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("missing Board epoch")?,
+            prompt: message["text"]
+                .as_str()
+                .ok_or("missing task text")?
+                .to_owned(),
+            review: matches!(
+                message["labels"]["kind"].as_str(),
+                Some("review" | "verification")
+            ),
+            read_only: matches!(
+                message["labels"]["kind"].as_str(),
+                Some("review" | "verification" | "investigation" | "research")
+            ),
+            proof: part(&value["proof"])?,
+        })
+    }
 }
 
 impl Client {
     pub async fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
-        let raw = tokio::time::timeout(
-            CALL_TIMEOUT,
-            self.pool.call_instance_tool(
-                "board",
-                tool,
-                args,
-                Some(json!({ BOARD_CONSUMER_META_KEY: self.token })),
-            ),
-        )
-        .await
-        .map_err(|_| format!("{tool} timed out"))??;
-        let result: Value =
-            serde_json::from_str(&raw).map_err(|err| format!("invalid {tool} response: {err}"))?;
-        if result.get("accepted") == Some(&Value::Bool(false)) {
-            return Err(format!("{tool} not accepted"));
+        let raw = peri_time::timeout(CALL_TIMEOUT, self.0.call_board_tool(tool, args))
+            .await
+            .map_err(|_| format!("{tool} transport timeout"))?
+            .map_err(|error| {
+                // Do not echo an MCP peer's text: it may include request arguments.
+                if let Ok(body) = serde_json::from_str::<Value>(&error) {
+                    let code = body["code"]
+                        .as_str()
+                        .filter(|code| {
+                            code.len() <= 48
+                                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                        })
+                        .unwrap_or("invalid_error");
+                    format!("{tool} rejected: {code}")
+                } else if error.contains("claim_lost") {
+                    format!("{tool} rejected: claim_lost")
+                } else {
+                    format!("{tool} transport unavailable")
+                }
+            })?;
+        serde_json::from_str(&raw).map_err(|_| format!("invalid {tool} response"))
+    }
+
+    pub async fn cursor(&self) -> Result<String, String> {
+        let result = self.call("channels", json!({"limit":1})).await?;
+        result["cursor"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "missing Board event cursor".into())
+    }
+
+    pub async fn events(&self, after: &str) -> Result<Page, String> {
+        let value = self
+            .call("events", json!({"after":after, "limit":32, "waitMs":3000}))
+            .await?;
+        let page: Page = serde_json::from_value(value).map_err(|_| "invalid Board events")?;
+        if page.cursor.is_empty() || (!page.events.is_empty() && page.cursor == after) {
+            return Err("invalid Board cursor progression".into());
         }
-        Ok(result)
+        Ok(page)
     }
 
-    pub async fn ready(&self, ready: bool) -> Result<(), String> {
-        self.call("BoardConsumerReady", json!({ "ready":ready }))
+    pub async fn claim(&self) -> Result<Option<Assignment>, String> {
+        let value = self
+            .call(
+                "task_claim_ready",
+                json!({"channel":CHANNEL,"leaseSeconds":LEASE}),
+            )
             .await?;
-        Ok(())
-    }
-
-    pub async fn connect(&self) -> Result<(McpResourceSubscription, Page), String> {
-        let stream = self
-            .pool
-            .subscribe_instance_resource("board", CHANGES)
-            .await?;
-        // Subscribe first. The snapshot closes the gap before subscription.
-        // The shared runner publishes readiness after this handshake and before
-        // baseline reconcile, because BoardClaim requires ready ownership.
-        let page = self.poll().await?;
-        Ok((stream, page))
-    }
-
-    pub async fn poll(&self) -> Result<Page, String> {
-        serde_json::from_value(self.call("BoardPoll", json!({})).await?)
-            .map_err(|err| format!("invalid BoardPoll response: {err}"))
-    }
-
-    pub async fn claim(&self, task_id: &str, claim_id: &str) -> Result<Option<Assignment>, String> {
-        let args = json!({"taskId": task_id, "claimId": claim_id});
-        // A dropped reply can leave a committed lease. Resume the very same
-        // grant once, never replace the original id with a fresh intent.
-        let value = match self.call("BoardClaim", args.clone()).await {
-            Ok(value) => value,
-            Err(error) if error.contains("claim_lost") => return Ok(None),
-            Err(_) => self.call("BoardClaim", args).await?,
-        };
-        if value.is_null() {
+        if value.get("task") == Some(&Value::Null) {
             return Ok(None);
         }
-        let claim: Assignment = serde_json::from_value(value)
-            .map_err(|err| format!("invalid BoardClaim response: {err}"))?;
-        if claim.task_id != task_id
-            || claim.epoch == 0
-            || !(30..=3600).contains(&claim.lease_seconds)
-            || claim.prompt.trim().is_empty()
-            || claim.actor.trim().is_empty()
-            || !matches!(claim.employment.as_str(), "employee" | "contractor")
-        {
-            return Err("invalid Board execution grant".into());
+        Assignment::parse(&value).map(Some)
+    }
+
+    pub async fn renew(&self, held: &mut Assignment) -> Result<(), String> {
+        // Pause the worker while the event loop reconnects. The same proof can
+        // resume the lease in a new vb process. Even three timeouts fit within
+        // the remaining lease. Never retry a rejected or malformed grant.
+        let mut retries = 0;
+        let value = loop {
+            match self
+                .call(
+                    "task_renew",
+                    json!({"proof":held.proof,"leaseSeconds":LEASE}),
+                )
+                .await
+            {
+                Ok(value) => break value,
+                Err(error) if error.contains(" transport ") && retries < 2 => {
+                    retries += 1;
+                    peri_time::sleep(Duration::from_secs(retries)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let next = Assignment::parse(&value)?;
+        if held.id != next.id || held.epoch != next.epoch {
+            return Err("Board lease identity changed".into());
         }
-        Ok(Some(claim))
+        held.proof = next.proof;
+        Ok(())
     }
 }

@@ -27,7 +27,7 @@
 | 术语 | 不能混淆的边界 |
 | --- | --- |
 | Coordinator | 会话创建时冻结的协调模式。普通 Agent 也可以按提示委派 lead，存在子线程不能证明该模式已启用。[开关](../design/05-beta-flags.md) |
-| Board | 由 `peri-mcp-board` 内嵌 rs-board 的项目协作能力。Task 保存工作与依赖，Thread 保存讨论与证据，租约限定一次执行的结算资格。[设计](../design/35-coordinator-board.md) |
+| Board | 独立的 rs-board 二进制提供项目消息、任务、依赖与租约。Peri 通过标准 stdio MCP 访问。[设计](../design/35-coordinator-board.md) |
 | 回执 / 终态 / 验收 | 任务 ID 能定位派发；执行终态说明这次运行如何结束；验收需要另行核对产物。Automation 的 Invocation completed 也只代表目标已受理。[异步任务](../design/16-session-async-tasks.md) · [自动化](../design/62-swarm-registry.md) |
 | Mini / Cluster | Mini 在本地调度，Cluster 通过 Rivet 定位会话；两者复用进程内 ACP Host。NSH 是接入 Mini 的客户端。[调度](../design/65-swarm-session-scheduling.md) · [NSH](https://github.com/KonghaYao/peri-nsh/blob/main/README.md) |
 | ACP v2 / History V2 | 前者是连接协议；后者是独立协商的历史加载能力。握手成功不代表已启用 History V2。[协议](../design/40-acp-protocol.md) |

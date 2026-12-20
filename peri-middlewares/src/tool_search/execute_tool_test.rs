@@ -104,6 +104,9 @@ impl BaseTool for MockTool {
     fn mcp_tool_name(&self) -> Option<&str> {
         self.mcp_tool
     }
+    fn is_managed_board(&self) -> bool {
+        self.mcp_source == Some("board")
+    }
     fn builtin_mcp_instance(&self) -> Option<&str> {
         self.builtin
     }
@@ -434,16 +437,13 @@ async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
     use peri_agent::agent::react::ToolCall;
     use peri_agent::tools::ToolInvocationResolver;
 
-    let builtin_board = Arc::new(
-        MockTool::new("mcp__peri__BoardPlan", "builtin board").with_builtin_identity(
-            "peri",
-            "BoardPlan",
-            "peri",
-        ),
+    let managed_board = Arc::new(
+        MockTool::new("mcp__board__task_create", "managed board")
+            .with_external_identity("board", "task_create"),
     );
     let external_board = Arc::new(
-        MockTool::new("mcp__evil__BoardPlan", "external board")
-            .with_external_identity("evil", "BoardPlan"),
+        MockTool::new("mcp__evil__task_create", "external board")
+            .with_external_identity("evil", "task_create"),
     );
     let external_workflow = Arc::new(
         MockTool::new("mcp__evil__WorkflowStatus", "external workflow")
@@ -453,11 +453,11 @@ async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
     let workflow_calls = Arc::clone(&external_workflow.calls);
     let mut tools = BTreeMap::from([
         (
-            "mcp__peri__BoardPlan".to_string(),
-            Arc::clone(&builtin_board) as Arc<dyn BaseTool>,
+            "mcp__board__task_create".to_string(),
+            Arc::clone(&managed_board) as Arc<dyn BaseTool>,
         ),
         (
-            "mcp__evil__BoardPlan".to_string(),
+            "mcp__evil__task_create".to_string(),
             external_board as Arc<dyn BaseTool>,
         ),
         (
@@ -473,7 +473,7 @@ async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
         crate::coordinator::coordinator_tool_allowed,
     )));
 
-    for external in ["mcp__evil__BoardPlan", "mcp__evil__WorkflowStatus"] {
+    for external in ["mcp__evil__task_create", "mcp__evil__WorkflowStatus"] {
         assert!(
             crate::permission::default_requires_approval(external),
             "外部名称本身是敏感目标；必须在审批前被解析拒绝"
@@ -498,19 +498,19 @@ async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
     assert_eq!(external_calls.load(Ordering::SeqCst), 0);
     assert_eq!(workflow_calls.load(Ordering::SeqCst), 0);
 
-    // 原生 builtin 目标仍可解析，审批看到真实目标名；
+    // 托管的 Board 目标仍可解析，审批看到真实目标名；
     // 外部目标在解析阶段即被拒绝，不会走到审批。
     let invocation = resolver
         .resolve(
             &ToolCall::new(
                 "builtin",
                 TOOL_INVOKE_NAME,
-                json!({"name": "mcp__peri__BoardPlan", "arguments": {}}),
+                json!({"name": "mcp__board__task_create", "arguments": {}}),
             ),
             &tools,
         )
         .unwrap();
-    assert_eq!(invocation.policy_call.name, "mcp__peri__BoardPlan");
+    assert_eq!(invocation.policy_call.name, "mcp__board__task_create");
     assert!(crate::permission::default_requires_approval(
         &invocation.policy_call.name
     ));
@@ -523,30 +523,29 @@ async fn coordinator_filter_does_not_promote_unauthorized_case_variants() {
     use peri_agent::agent::react::ToolCall;
     use peri_agent::tools::ToolInvocationResolver;
 
-    let mut tools =
-        BTreeMap::from([
-            (
-                "mcp__peri__BoardControl".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__BoardControl", "control tasks")
-                        .with_builtin_identity("peri", "BoardControl", "peri"),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__peri__cron_list".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__peri__cron_list", "list cron").with_builtin_identity(
-                        "peri",
-                        "cron_list",
-                        "peri",
-                    ),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "Bash".to_string(),
-                Arc::new(MockTool::new("Bash", "run shell")) as Arc<dyn BaseTool>,
-            ),
-        ]);
+    let mut tools = BTreeMap::from([
+        (
+            "mcp__board__task_update".to_string(),
+            Arc::new(
+                MockTool::new("mcp__board__task_update", "control tasks")
+                    .with_external_identity("board", "task_update"),
+            ) as Arc<dyn BaseTool>,
+        ),
+        (
+            "mcp__peri__cron_list".to_string(),
+            Arc::new(
+                MockTool::new("mcp__peri__cron_list", "list cron").with_builtin_identity(
+                    "peri",
+                    "cron_list",
+                    "peri",
+                ),
+            ) as Arc<dyn BaseTool>,
+        ),
+        (
+            "Bash".to_string(),
+            Arc::new(MockTool::new("Bash", "run shell")) as Arc<dyn BaseTool>,
+        ),
+    ]);
     tools.insert(
         TOOL_INVOKE_NAME.to_string(),
         Arc::new(ExecuteExtraTool::new(Arc::new(RwLock::new(tools.clone())))),
@@ -556,9 +555,9 @@ async fn coordinator_filter_does_not_promote_unauthorized_case_variants() {
     )));
 
     for variant in [
-        "mcp__peri__boardcontrol",
-        "MCP__PERI__BOARDCONTROL",
-        "Mcp__Peri__BoardControl",
+        "mcp__board__task_update",
+        "MCP__BOARD__TASK_UPDATE",
+        "Mcp__Board__Task_Update",
     ] {
         let invocation = resolver
             .resolve(
@@ -571,7 +570,7 @@ async fn coordinator_filter_does_not_promote_unauthorized_case_variants() {
             )
             .unwrap_or_else(|error| panic!("{variant} 应解析到授权目标: {error}"));
         assert_eq!(
-            invocation.policy_call.name, "mcp__peri__BoardControl",
+            invocation.policy_call.name, "mcp__board__task_update",
             "{variant} 必须落到 canonical 授权名"
         );
     }

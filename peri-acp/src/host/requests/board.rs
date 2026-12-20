@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use super::super::SessionState;
-use crate::host::AcpServerConfig;
+use crate::host::workspace::SessionEnvironment;
 use crate::transport::types::AcpError;
+use std::{sync::Arc, time::Duration};
 
 /// ACP error code for methods the session may not use.
 const METHOD_NOT_AVAILABLE: i64 = -32601;
@@ -14,12 +15,30 @@ const INVALID_PARAMS: i64 = -32602;
 /// ACP error code for board read failures after admission.
 const INTERNAL_ERROR: i64 = -32603;
 
-pub(super) async fn handle(
-    method: &str,
+pub(in crate::host) fn handles(method: &str) -> bool {
+    matches!(
+        method,
+        "board/tasks"
+            | "board/thread"
+            | "board/inbox"
+            | "board/reply"
+            | "board/reopen"
+            | "board/unblock"
+    )
+}
+
+pub(in crate::host) struct Prepared {
+    session_id: String,
+    cwd: String,
+    environment: Arc<SessionEnvironment>,
+}
+
+// Only capture admission facts under the sessions lock. Both workspace
+// validation and the external MCP round trip run on the session request task.
+pub(in crate::host) fn prepare(
     params: &Value,
-    cfg: &AcpServerConfig,
     sessions: &HashMap<String, SessionState>,
-) -> Result<Value, AcpError> {
+) -> Result<Prepared, AcpError> {
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -28,13 +47,13 @@ pub(super) async fn handle(
     let session = sessions
         .get(session_id)
         .ok_or_else(|| AcpError::new(INVALID_PARAMS, "session not found"))?;
-    if session.closing {
+    if session.closing || session.close_in_flight != 0 {
         return Err(AcpError::new(INVALID_PARAMS, "session is closing"));
     }
     let beta_enabled = session
         .frozen
         .as_ref()
-        .is_some_and(crate::session::board_capability_enabled);
+        .is_some_and(crate::session::coordinator_beta_enabled);
     if !beta_enabled {
         return Err(AcpError::new(METHOD_NOT_AVAILABLE, "board_disabled"));
     }
@@ -42,41 +61,53 @@ pub(super) async fn handle(
         .environment
         .as_ref()
         .ok_or_else(|| AcpError::new(INTERNAL_ERROR, "session environment unavailable"))?;
-    // Admission check only: the board lives in the session's verified workspace.
-    crate::host::workspace::validate_expected(cfg, session_id, Some(&session.cwd)).await?;
+    Ok(Prepared {
+        session_id: session_id.to_owned(),
+        cwd: session.cwd.clone(),
+        environment: Arc::clone(environment),
+    })
+}
+
+pub(in crate::host) async fn execute(
+    method: &str,
+    params: &Value,
+    prepared: Prepared,
+) -> Result<Value, AcpError> {
+    let Prepared {
+        session_id,
+        cwd,
+        environment,
+    } = prepared;
+    let (name, args) = command(method, params)?;
+    crate::host::workspace::validate_expected(&environment.cfg, &session_id, Some(&cwd)).await?;
     let pool = environment
         .cfg
         .mcp_pool
         .as_ref()
         .ok_or_else(|| AcpError::new(INTERNAL_ERROR, "session MCP pool unavailable"))?;
-    let (name, args) = command(method, params)?;
-    let text = pool
-        .call_instance_tool(
-            "board",
-            name,
-            args,
-            Some(json!({"peri/boardHuman":session_id})),
-        )
-        .await
-        .map_err(|error| {
-            tracing::debug!(%session_id, name, "Board request unsuccessful");
-            let (code, detail) = if error.contains("forbidden")
-                || error.contains("permission")
-                || error.contains("unauthorized")
-            {
-                (-32003, "board_forbidden")
-            } else if error.contains("stale page cursor") {
-                (-32005, "board_stale")
-            } else if error.contains("not_found")
-                || error.contains("thread not in a published plan")
-            {
-                (-32004, "board_not_found")
-            } else {
-                (INTERNAL_ERROR, "board_unavailable")
-            };
-            AcpError::new(code, detail)
-        })?;
-    project(method, &text)
+    let text = peri_time::timeout(
+        Duration::from_secs(10),
+        pool.call_board_tool(name, args.clone()),
+    )
+    .await
+    .map_err(|_| AcpError::new(INTERNAL_ERROR, "board_unavailable"))?
+    .map_err(|error| {
+        tracing::debug!(%session_id, name, "Board request unsuccessful");
+        let (code, detail) = if error.contains("forbidden")
+            || error.contains("permission")
+            || error.contains("unauthorized")
+        {
+            (-32003, "board_forbidden")
+        } else if error.contains("invalid_cursor") {
+            (-32005, "board_stale")
+        } else if error.contains("not_found") {
+            (-32004, "board_not_found")
+        } else {
+            (INTERNAL_ERROR, "board_unavailable")
+        };
+        AcpError::new(code, detail)
+    })?;
+    project(name, &args, &text)
 }
 
 fn command(method: &str, params: &Value) -> Result<(&'static str, Value), AcpError> {
@@ -85,26 +116,17 @@ fn command(method: &str, params: &Value) -> Result<(&'static str, Value), AcpErr
     let require = |key: &str, max: usize| {
         params[key]
             .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= max)
-            .map(str::to_owned)
-            .ok_or_else(invalid)
-    };
-    // Board replies have no fixed length cap; reject only empty or NUL text
-    // so human answers follow the same free-length rule as Board results.
-    let reply_text = || {
-        params["text"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
-            .map(str::to_owned)
+            .filter(|s| {
+                !s.trim().is_empty() && !s.contains('\0') && s.encode_utf16().count() <= max
+            })
             .ok_or_else(invalid)
     };
     let allowed: &[&str] = match method {
         "board/reply" => &["taskId", "requestId", "text"],
         "board/unblock" | "board/reopen" => &["taskId"],
-        "board/tasks" => &["state", "sort", "cursor", "limit"],
+        "board/tasks" => &["state", "cursor", "limit"],
         "board/thread" => &["taskId", "cursor", "limit"],
-        "board/inbox" | "board/members" => &["cursor", "limit"],
-        "board/summary" => &[],
+        "board/inbox" => &["cursor", "limit"],
         _ => return Err(invalid()),
     };
     if fields
@@ -113,59 +135,238 @@ fn command(method: &str, params: &Value) -> Result<(&'static str, Value), AcpErr
     {
         return Err(invalid());
     }
-    let action = &method["board/".len()..];
-    if action == "reply" {
-        return Ok((
-            "BoardMessage",
-            json!({
-                "taskId":require("taskId",128)?,
-                "text":reply_text()?,
-                "requestId":require("requestId",128)?,
-            }),
-        ));
-    }
-    if matches!(action, "unblock" | "reopen") {
-        return Ok((
-            "BoardControl",
-            json!({"taskId":require("taskId",128)?,"action":action}),
-        ));
-    }
-
-    let mut args = json!({"view":action});
-    if action == "thread" {
-        args["taskId"] = require("taskId", 128)?.into();
-    }
-    if let Some(limit) = fields.get("limit") {
-        args["limit"] = limit
-            .as_u64()
-            .filter(|n| (1..=100).contains(n))
-            .ok_or_else(invalid)?
-            .into();
-    }
-    for field in ["sort", "state", "cursor"] {
-        if fields.contains_key(field) {
-            args[field] = require(field, 256)?.into();
+    let page = || {
+        fields
+            .get("limit")
+            .map_or(Some(32), Value::as_u64)
+            .filter(|n| (1..=99).contains(n))
+            .ok_or_else(invalid)
+    };
+    let after = || {
+        fields
+            .get("cursor")
+            .map(|_| require("cursor", 128))
+            .transpose()
+    };
+    let task_id = || {
+        let id = require("taskId", 16)?;
+        if !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
         }
+        Ok(id)
+    };
+    match method {
+        "board/reply" => Ok((
+            "reply",
+            json!({
+                "re":task_id()?, "text":require("text", 10_000)?, "id":require("requestId", 200)?
+            }),
+        )),
+        "board/unblock" | "board/reopen" => Ok((
+            "task_update",
+            json!({"id":task_id()?, "action":&method["board/".len()..]}),
+        )),
+        "board/inbox" => {
+            let mut args = json!({"limit":page()?});
+            if let Some(before) = after()? {
+                args["before"] = json!(before);
+            }
+            Ok(("inbox", args))
+        }
+        // Native cursors can be high-water marks even on the last page. Ask for
+        // one extra row and resume after the last *displayed* root or reply.
+        "board/tasks" => {
+            let state = fields
+                .get("state")
+                .map(|_| require("state", 16))
+                .transpose()?
+                .unwrap_or("open");
+            if !matches!(
+                state,
+                "open"
+                    | "all"
+                    | "claimed"
+                    | "ready"
+                    | "waiting"
+                    | "failed"
+                    | "blocked"
+                    | "canceled"
+                    | "completed"
+            ) {
+                return Err(invalid());
+            }
+            let mut args =
+                json!({"channel":peri_acp_types::board::CHANNEL,"state":state,"limit":page()? + 1});
+            if let Some(cursor) = after()? {
+                args["after"] = json!(cursor);
+            }
+            Ok(("tasks", args))
+        }
+        "board/thread" => {
+            let id = task_id()?;
+            Ok((
+                "read",
+                json!({"id":id, "after":after()?.unwrap_or(id), "limit":page()? + 1}),
+            ))
+        }
+        _ => Err(invalid()),
     }
-    Ok(("BoardStatus", args))
 }
 
-fn project(method: &str, text: &str) -> Result<Value, AcpError> {
-    use peri_acp_types::board::{Members, Messages, Summary, Tasks};
-    fn typed<T: serde::de::DeserializeOwned + serde::Serialize>(
-        text: &str,
-    ) -> Result<Value, serde_json::Error> {
-        serde_json::to_value(serde_json::from_str::<T>(text)?)
+#[derive(serde::Deserialize)]
+struct Actor {
+    actor: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Block {
+    reason: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Details {
+    state: String,
+    #[serde(rename = "for")]
+    assignee: Option<String>,
+    claim: Option<Actor>,
+    blocked: Option<Block>,
+    reason: Option<String>,
+    result: Option<String>,
+    needs: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    id: String,
+    text: String,
+    by: Actor,
+    created_at: String,
+    task: Option<Details>,
+}
+
+impl Entry {
+    fn message(self, thread_id: Option<String>) -> peri_acp_types::board::Message {
+        peri_acp_types::board::Message {
+            id: self.id,
+            text: self.text,
+            actor: self.by.actor,
+            created_at: Some(self.created_at),
+            thread_id,
+        }
     }
-    match method {
-        "board/summary" => typed::<Summary>(text),
-        "board/tasks" => typed::<Tasks>(text),
-        "board/inbox" | "board/thread" => typed::<Messages>(text),
-        "board/members" => typed::<Members>(text),
-        _ => serde_json::from_str::<serde_json::Map<String, Value>>(text)
-            .map(|_| json!({"accepted":true})),
-    }
-    .map_err(|_| AcpError::new(INTERNAL_ERROR, "invalid board response"))
+}
+
+fn project(name: &str, args: &Value, text: &str) -> Result<Value, AcpError> {
+    use peri_acp_types::board::{Messages, Task, Tasks};
+
+    let invalid = || AcpError::new(INTERNAL_ERROR, "invalid board response");
+    let page = || {
+        args["limit"]
+            .as_u64()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(invalid)
+            .map(|n| n as usize)
+    };
+    let value = match name {
+        "tasks" => {
+            #[derive(serde::Deserialize)]
+            struct Item {
+                message: Entry,
+                replies: u64,
+            }
+            #[derive(serde::Deserialize)]
+            struct Listing {
+                tasks: Vec<Item>,
+            }
+            let Listing { tasks } = serde_json::from_str(text).map_err(|_| invalid())?;
+            let limit = page()?;
+            let more = tasks.len() > limit;
+            let tasks = tasks
+                .into_iter()
+                .take(limit)
+                .map(|item| {
+                    let entry = item.message;
+                    let t = entry.task.ok_or_else(invalid)?;
+                    Ok(Task {
+                        id: entry.id,
+                        text: entry.text,
+                        created_at: Some(entry.created_at),
+                        state: t.state,
+                        actor: t.claim.map(|c| c.actor).or(t.assignee),
+                        reason: t.blocked.map(|b| b.reason).or(t.reason),
+                        result: t.result,
+                        needs: t.needs,
+                        replies: item.replies,
+                    })
+                })
+                .collect::<Result<Vec<_>, AcpError>>()?;
+            let cursor = tasks.last().filter(|_| more).map(|t| t.id.clone());
+            serde_json::to_value(Tasks { tasks, cursor })
+        }
+        "read" => {
+            #[derive(serde::Deserialize)]
+            struct Thread {
+                message: Entry,
+                replies: Vec<Entry>,
+            }
+            let Thread { message, replies } = serde_json::from_str(text).map_err(|_| invalid())?;
+            if args["id"] != message.id {
+                return Err(invalid());
+            }
+            let limit = page()?;
+            let more = replies.len() > limit;
+            let mut messages = Vec::with_capacity(limit + 1);
+            if args["after"] == message.id {
+                messages.push(message.message(None));
+            }
+            messages.extend(replies.into_iter().take(limit).map(|r| r.message(None)));
+            let cursor = messages.last().filter(|_| more).map(|m| m.id.clone());
+            serde_json::to_value(Messages {
+                messages,
+                cursor,
+                unread: None,
+            })
+        }
+        "inbox" => {
+            #[derive(serde::Deserialize)]
+            struct Item {
+                thread: String,
+                last: Entry,
+            }
+            #[derive(serde::Deserialize)]
+            struct Inbox {
+                items: Vec<Item>,
+                unread: u64,
+                older: Option<String>,
+            }
+            let inbox: Inbox = serde_json::from_str(text).map_err(|_| invalid())?;
+            let messages = inbox
+                .items
+                .into_iter()
+                .map(|i| i.last.message(Some(i.thread)))
+                .collect();
+            serde_json::to_value(Messages {
+                messages,
+                cursor: inbox.older,
+                unread: Some(inbox.unread),
+            })
+        }
+        "reply" | "task_update" => {
+            let data: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+            let accepted = if name == "reply" {
+                data["message"]["re"] == args["re"] && data["message"]["id"].is_string()
+            } else {
+                data["task"]["id"] == args["id"] && data["task"]["task"]["state"].is_string()
+            };
+            if !accepted {
+                return Err(invalid());
+            }
+            return Ok(json!({"accepted":true}));
+        }
+        _ => return Err(invalid()),
+    };
+    value.map_err(|_| invalid())
 }
 
 #[cfg(test)]

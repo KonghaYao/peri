@@ -31,6 +31,6 @@ TUI 的本地历史开关由 [配置投影](../../peri-config/src/betas.rs) 识�
 
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs) 和 [来源投影测试](../../peri-config/src/betas_test.rs)。
 
-`coordinator-v1` 决定新会话是否激活 [Coordinator 与内嵌 Board](35-coordinator-board.md)。开启且能力可用时，Board 替换 TodoWrite，普通子 Agent 派发工具和提示一并撤下。显式关闭 Coordinator 槽位、`ToolSearch`、`board`、`workspace`、`McpMiddleware` 或部署的 `builtin_mcp` 都会使该模式不可用。远端、Vault 与 bare 会话也关闭 Board。上述情形下保留普通工具策略和 Todo 的原有开关。修改设置后创建新会话核验。
+`coordinator-v1` 决定新会话是否激活 [Coordinator 与外部 rs-board](35-coordinator-board.md)。开启且能力可用时，Board 替换 TodoWrite，普通子 Agent 派发工具和提示一并撤下。显式关闭 Coordinator 槽位、`ToolSearch`、`board`、`workspace`、`McpMiddleware` 或部署的 `stdio_mcp` 或 `builtin_mcp` 都会使该模式不可用。远端、Vault 与 bare 会话也关闭 Board。上述情形下保留普通工具策略和 Todo 的原有开关。修改设置后创建新会话核验。
 
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)

@@ -6,14 +6,14 @@ use peri_agent::tools::BaseTool as _;
 use rmcp::RoleClient;
 use std::sync::Arc;
 
-/// 仅主会话可读 Board 通知。关闭能力或依赖后，资源和工具遵守同一策略。
+/// 关闭能力或依赖后，资源和工具遵守同一策略。
 #[tokio::test]
 async fn resource_reads_follow_capability_inheritance() {
     let (client_io, server_io) = tokio::io::duplex(8192);
     tokio::spawn(resource_server(
         server_io,
         vec![
-            ("board://changes", "{\"ok\":true}"),
+            ("workflow://changes", "{\"ok\":true}"),
             ("skill://demo/SKILL.md", "# Demo\n"),
         ],
     ));
@@ -46,18 +46,11 @@ async fn resource_reads_follow_capability_inheritance() {
     ] {
         let open =
             crate::mcp::builtin::denied_resource_prefixes(std::iter::empty::<&str>(), profile);
-        let output = read(open, "board://changes").await;
-        if !matches!(profile, ExecutionProfile::Main) {
-            assert!(output
-                .unwrap_err()
-                .to_string()
-                .contains("未对当前 Agent 开启"));
-        } else {
-            assert!(output.expect("Board notification signal").contains("ok"));
-        }
-        for key in ["board", "BoardMiddleware", "workspace"] {
+        let output = read(open, "workflow://changes").await;
+        assert!(output.expect("workflow resource").contains("ok"));
+        for key in ["workflow", "WorkflowMiddleware"] {
             let closed = crate::mcp::builtin::denied_resource_prefixes([key], profile);
-            for uri in ["board://changes", "board://other"] {
+            for uri in ["workflow://changes", "workflow://other"] {
                 let error = read(closed.clone(), uri)
                     .await
                     .expect_err("关闭后各层都必须拒绝读取");
@@ -68,12 +61,12 @@ async fn resource_reads_follow_capability_inheritance() {
             }
         }
 
-        let prefixes = crate::mcp::builtin::denied_resource_prefixes(["board"], profile);
+        let prefixes = crate::mcp::builtin::denied_resource_prefixes(["workflow"], profile);
         for uri in [
-            "BOARD://changes",
-            "BOARD:/changes",
-            "board:changes",
-            "board:/changes",
+            "WORKFLOW://changes",
+            "WORKFLOW:/changes",
+            "workflow:changes",
+            "workflow:/changes",
         ] {
             let error = read(prefixes.clone(), uri)
                 .await
@@ -84,10 +77,10 @@ async fn resource_reads_follow_capability_inheritance() {
             );
         }
         for uri in [
-            " board://changes",
-            "\tboard://changes",
-            "board://changes ",
-            "board%3A//changes",
+            " workflow://changes",
+            "\tworkflow://changes",
+            "workflow://changes ",
+            "workflow%3A//changes",
         ] {
             let error = read(prefixes.clone(), uri)
                 .await
@@ -97,7 +90,7 @@ async fn resource_reads_follow_capability_inheritance() {
 
         let skill = read(prefixes, "skill://demo/SKILL.md")
             .await
-            .expect("关闭看板不得影响其他资源");
+            .expect("关闭工作流不得影响其他资源");
         assert!(skill.contains("Demo"), "实际: {skill:?}");
     }
 }

@@ -16,7 +16,7 @@ fn default_profile_preserves_workflow_execution_contract() {
     );
     assert_eq!(
         profile.protocol_tools.stop_reminder,
-        StopReminder::board_submit()
+        StopReminder::default()
     );
     assert!(profile.cancel.is_none());
     assert!(!profile.cancel_token().is_cancelled());
@@ -33,11 +33,11 @@ fn envelope_wraps_prompt_and_raw_preserves_it() {
 
 #[test]
 fn terminating_tools_select_from_injected_protocol_tools() {
-    let injected = HashSet::from(["BoardSubmit".to_string(), "Other".to_string()]);
+    let injected = HashSet::from(["SubmitReport".to_string(), "Other".to_string()]);
     assert_eq!(TerminatingTools::AllInjected.select(&injected), injected);
     assert_eq!(
-        TerminatingTools::Named(vec!["BoardSubmit".into(), "Missing".into()]).select(&injected),
-        HashSet::from(["BoardSubmit".to_string()])
+        TerminatingTools::Named(vec!["SubmitReport".into(), "Missing".into()]).select(&injected),
+        HashSet::from(["SubmitReport".to_string()])
     );
     assert!(TerminatingTools::Named(vec!["Missing".into()])
         .select(&injected)
@@ -45,21 +45,16 @@ fn terminating_tools_select_from_injected_protocol_tools() {
 }
 
 #[test]
-fn board_protocol_profile_terminates_only_board_submit() {
-    let tools = ProtocolTools::board_submit();
-    assert_eq!(
-        tools.terminating,
-        TerminatingTools::Named(vec!["BoardSubmit".into()])
-    );
-    assert_eq!(tools.stop_reminder, StopReminder::board_submit());
+fn protocol_tools_report_generic_submission() {
+    let tools = ProtocolTools::default();
     let reminder = &tools.stop_reminder;
     assert_eq!(reminder.category, ReminderCategory::Lifecycle);
-    assert_eq!(reminder.source, "board");
-    assert_eq!(reminder.kind, "board_submit_stop");
+    assert_eq!(reminder.source, "workflow");
+    assert_eq!(reminder.kind, "report_submitted");
     assert_eq!(reminder.severity, ReminderSeverity::Info);
     assert_eq!(reminder.delivery, ReminderDelivery::Configurable);
-    assert_eq!(reminder.body, "Board result submitted; ending this run.");
-    assert_eq!(reminder.summary.as_deref(), Some("Board result submitted"));
+    assert_eq!(reminder.body, "Report submitted. Ending this run.");
+    assert_eq!(reminder.summary.as_deref(), Some("Report submitted"));
     assert_eq!(reminder.metadata, serde_json::json!({"continue": false}));
 }
 

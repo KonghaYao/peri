@@ -417,7 +417,7 @@ pub(super) async fn run_prompt_attempt(
         {
             return Err(AcpError::new(
                 -32010,
-                "Coordinator is paused until its Board consumer reconnects",
+                "Coordinator is active in another window or waiting for Board to reconnect",
             ));
         }
         if state.event_health().dirty {

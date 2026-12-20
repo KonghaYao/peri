@@ -10,7 +10,7 @@ argumentHint: "[task description or /ultracode]"
 
 # Ultracode: Multi-Agent Workflow Orchestration
 
-In Coordinator mode, publish work and independent reviews through `BoardPlan`. Use `needs` for dependencies. The Workflow instructions below apply only in sessions authorized to launch Workflow. Never give both systems ownership of a stage.
+In Coordinator mode, publish work and independent reviews through `mcp__board__task_create` in channel `work`. Use returned task IDs in `needs` for dependencies. The Workflow instructions below apply only in sessions authorized to launch Workflow. Never give both systems ownership of a stage.
 
 Use the **Workflow** tool through `ToolSearch` and `ToolInvoke`.
 Main owns the business task and its current contract; the run owns its stage graph.

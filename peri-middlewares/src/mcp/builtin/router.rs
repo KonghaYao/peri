@@ -99,7 +99,7 @@ impl RouterEntry {
     }
 
     /// Only the handler owning a resource can accept a subscription to it.
-    /// Dynamic resources (workflow runs) and explicit signals (board changes)
+    /// Dynamic resources such as workflow runs
     /// are independent of the resources automatically subscribed at startup.
     fn subscribe_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
         let candidate = self.handler.accepted_subscription_filter(requested)?;

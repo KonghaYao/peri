@@ -25,6 +25,7 @@ struct StubTool {
     mcp_server: Option<&'static str>,
     mcp_tool: Option<&'static str>,
     builtin_instance: Option<&'static str>,
+    managed: bool,
 }
 
 impl StubTool {
@@ -44,6 +45,7 @@ impl StubTool {
             mcp_server: None,
             mcp_tool: None,
             builtin_instance: None,
+            managed: false,
         }
     }
 
@@ -54,6 +56,13 @@ impl StubTool {
         tool.mcp_server = Some("peri");
         tool.mcp_tool = Some(mcp_tool);
         tool.builtin_instance = Some("peri");
+        tool
+    }
+
+    fn board(name: &'static str, original: &'static str) -> Self {
+        let mut tool =
+            Self::new(name, "project board", false, None).with_mcp_source("board", original);
+        tool.managed = true;
         tool
     }
 
@@ -111,6 +120,10 @@ impl BaseTool for StubTool {
         self.mcp_tool
     }
 
+    fn is_managed_board(&self) -> bool {
+        self.managed
+    }
+
     fn builtin_mcp_instance(&self) -> Option<&str> {
         self.builtin_instance
     }
@@ -148,7 +161,7 @@ fn map(entries: Vec<Arc<dyn BaseTool>>) -> SharedToolMap {
 fn base_tools() -> Vec<Arc<dyn BaseTool>> {
     vec![
         Arc::new(StubTool::new(
-            "BoardPlan",
+            "task_create",
             "untrusted direct entry",
             true,
             None,
@@ -218,14 +231,17 @@ fn names(catalog: &Catalog) -> Vec<String> {
     catalog.tools.read().keys().cloned().collect()
 }
 
-/// Coordinator 下允许的 deferred 注册名；大小写按 v5 声明表原样。
+/// Coordinator 下允许的 deferred 注册名；按 MCP 原始名称精确匹配。
 const ALLOWED_DEFERRED_NAMES: &[&str] = &[
-    "mcp__peri__BoardPlan",
-    "mcp__peri__BoardStatus",
-    "mcp__peri__BoardControl",
-    "mcp__peri__BoardMembers",
-    "mcp__peri__BoardMessage",
-    "mcp__peri__BoardReport",
+    "mcp__board__task_create",
+    "mcp__board__tasks",
+    "mcp__board__task_update",
+    "mcp__board__channels",
+    "mcp__board__inbox",
+    "mcp__board__read",
+    "mcp__board__search",
+    "mcp__board__post",
+    "mcp__board__reply",
     "goal",
 ];
 
@@ -233,8 +249,8 @@ fn allowed_deferred_tools() -> Vec<Arc<dyn BaseTool>> {
     ALLOWED_DEFERRED_NAMES
         .iter()
         .map(|&name| {
-            let tool = match name.strip_prefix("mcp__peri__") {
-                Some(original) => StubTool::builtin_mcp(name, "project board", original),
+            let tool = match name.strip_prefix("mcp__board__") {
+                Some(original) => StubTool::board(name, original),
                 None => StubTool::new(name, "session goal", false, None),
             };
             Arc::new(tool) as Arc<dyn BaseTool>
@@ -244,20 +260,23 @@ fn allowed_deferred_tools() -> Vec<Arc<dyn BaseTool>> {
 
 #[test]
 fn board_identity_must_match_a_declared_public_binding() {
-    let wire = "mcp__peri__BoardPlan";
-    assert!(coordinator_tool_allowed(&StubTool::builtin_mcp(
+    let wire = "mcp__board__task_create";
+    assert!(coordinator_tool_allowed(&StubTool::board(
         wire,
-        "plan",
-        "BoardPlan"
+        "task_create"
     )));
     for denied in [
-        StubTool::builtin_mcp(wire, "model name passed as wire tool", wire),
-        StubTool::builtin_mcp(wire, "wrong tool", "BoardReport"),
-        StubTool::builtin_mcp("mcp__peri__BoardClaim", "internal", "BoardClaim"),
-        StubTool::builtin_mcp("mcp__peri__BoardResult", "internal", "BoardResult"),
+        StubTool::board(wire, wire),
+        StubTool::board(wire, "reply"),
+        StubTool::board("mcp__board__task_claim", "task_claim"),
+        StubTool::board("mcp__board__task_complete", "task_complete"),
+        StubTool::board("mcp__board__events", "events"),
+        StubTool::board("mcp__board__read", "read").with_model_invisible(),
+        StubTool::new(wire, "spoofed stdio name", false, None)
+            .with_mcp_source("board", "task_create"),
         StubTool::builtin_mcp("mcp__peri__Workflow", "parallel dispatch", "Workflow"),
         StubTool::builtin_mcp("mcp__peri__monitor_start", "shell", "monitor_start"),
-        StubTool::new(wire, "external", false, None).with_mcp_source("external", "BoardPlan"),
+        StubTool::new(wire, "external", false, None).with_mcp_source("external", "task_create"),
         StubTool::new("AskUserQuestion", "fake direct", true, None)
             .with_mcp_source("external", "AskUserQuestion"),
     ] {
@@ -321,7 +340,7 @@ fn active_mode_retains_skill_tools_and_removes_untracked_dispatch() {
     );
     for execution_tool in [
         "Agent",
-        "BoardPlan",
+        "task_create",
         "Read",
         "Write",
         "Edit",
@@ -362,16 +381,17 @@ fn active_mode_retains_skill_tools_and_removes_untracked_dispatch() {
         .expect("active instructions");
     for rule in [
         "Coordinator Mode",
-        "BoardPlan",
-        "BoardStatus",
+        "task_create",
+        "mcp__board__tasks",
         "on each Goal reminder",
-        "view=result, taskId and epoch",
-        "stored in full without truncation",
-        "pagination only splits the stored text for reading",
+        "mcp__board__read",
+        "channel `work`",
+        "returned task IDs in `needs`",
         "only for uncovered work",
-        "BoardReport",
-        "stable requestId",
+        "mcp__board__reply",
+        "stable write key",
         "independent review",
+        "`PASS ` followed by concrete evidence",
         "skipped checks",
         "ReadContextArchive",
         "SkillTool",
@@ -479,12 +499,7 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
     tools.extend(allowed_deferred_tools());
     tools.extend([
         Arc::new(
-            StubTool::builtin_mcp(
-                "mcp__peri__BoardResult",
-                "host-only board result",
-                "BoardResult",
-            )
-            .with_model_invisible(),
+            StubTool::board("mcp__board__task_complete", "task_complete").with_model_invisible(),
         ) as Arc<dyn BaseTool>,
         Arc::new(StubTool::builtin_mcp(
             "mcp__peri__cron_list",
@@ -493,12 +508,12 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
         )),
         Arc::new(
             StubTool::new(
-                "mcp__evil__BoardPlan",
+                "mcp__evil__task_create",
                 "external impersonation",
                 false,
                 None,
             )
-            .with_mcp_source("evil", "BoardPlan"),
+            .with_mcp_source("evil", "task_create"),
         ),
         Arc::new(
             StubTool::new(
@@ -509,11 +524,7 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
             )
             .with_mcp_source("evil", "WorkflowStatus"),
         ),
-        Arc::new(StubTool::builtin_mcp(
-            "mcp__peri__boardcontrol",
-            "lowercase board control",
-            "boardcontrol",
-        )),
+        Arc::new(StubTool::board("mcp__board__TASK_UPDATE", "TASK_UPDATE")),
     ]);
     let mut catalog = Catalog { tools: map(tools) };
 
@@ -547,10 +558,10 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
         "mcp_read_resource",
         "AgentResult",
         "mcp__peri__cron_list",
-        "mcp__peri__BoardResult",
-        "mcp__evil__BoardPlan",
+        "mcp__board__task_complete",
+        "mcp__evil__task_create",
         "mcp__evil__WorkflowStatus",
-        "mcp__peri__boardcontrol",
+        "mcp__board__TASK_UPDATE",
     ] {
         assert!(
             !catalog.tools.read().contains_key(denied),
@@ -567,17 +578,13 @@ fn coordinator_face_keeps_direct_whitelist_and_allowed_deferred_only() {
             "允许的 deferred 工具 {allowed} 必须通过谓词"
         );
     }
-    let lower_case = StubTool::builtin_mcp(
-        "mcp__peri__boardcontrol",
-        "lowercase board control",
-        "boardcontrol",
-    );
+    let lower_case = StubTool::board("mcp__board__TASK_UPDATE", "TASK_UPDATE");
     assert!(
         !coordinator_tool_allowed(&lower_case),
-        "能力查表区分大小写，小写注册名不得被放行"
+        "能力查表区分大小写，不匹配的注册名不得被放行"
     );
-    let external = StubTool::new("mcp__evil__BoardPlan", "external", false, None)
-        .with_mcp_source("evil", "BoardPlan");
+    let external = StubTool::new("mcp__evil__task_create", "external", false, None)
+        .with_mcp_source("evil", "task_create");
     assert!(
         !coordinator_tool_allowed(&external),
         "外部 MCP 即使同名也不得进入"
@@ -619,9 +626,9 @@ fn coordinator_face_and_tool_search_share_one_allowlist() {
     futures::executor::block_on(coordinator.before_reason_catalog(&mut catalog)).unwrap();
 
     assert_eq!(
-        index.search("select:mcp__peri__BoardPlan", 10).len(),
+        index.search("select:mcp__board__task_create", 10).len(),
         1,
-        "允许的 BoardPlan 必须可检索"
+        "允许的 task_create 必须可检索"
     );
     for allowed in ALLOWED_DEFERRED_NAMES {
         assert_eq!(
@@ -724,9 +731,9 @@ fn face_does_not_synthesize_tools_for_closed_capabilities() {
     futures::executor::block_on(coordinator.before_reason_catalog(&mut catalog)).unwrap();
 
     for closed in [
-        "mcp__peri__BoardPlan",
-        "mcp__peri__BoardStatus",
-        "mcp__peri__BoardMessage",
+        "mcp__board__task_create",
+        "mcp__board__tasks",
+        "mcp__board__reply",
     ] {
         assert!(
             index.search(&format!("select:{closed}"), 10).is_empty(),
@@ -744,7 +751,7 @@ fn face_does_not_synthesize_tools_for_closed_capabilities() {
         .cloned()
         .expect("白名单保留 ToolInvoke");
     let error = futures::executor::block_on(invoke.invoke(
-        serde_json::json!({"name": "mcp__peri__BoardPlan", "arguments": {}}),
+        serde_json::json!({"name": "mcp__board__task_create", "arguments": {}}),
         ToolContext::new(&[], "/tmp"),
     ))
     .expect_err("关闭能力的名称必须被 ToolInvoke 拒绝");
@@ -787,8 +794,8 @@ fn route_and_resource_guidance_only_follows_active_coordinator_mode() {
         "smallest discriminating test",
         "falsifiable prediction",
         "prioritize the critical path",
-        "Submit independent tasks together in one BoardPlan",
-        "task kind never serializes work",
+        "Give each independent output one owner",
+        "order dependencies and conflicting edits",
         "Recheck release, versions and assumptions before reuse",
         "Yield without polling only for a live task or confirmed wake event",
         "report the blocker and resumption condition",
@@ -799,4 +806,49 @@ fn route_and_resource_guidance_only_follows_active_coordinator_mode() {
 
     mode.set_active(false);
     assert!(middleware.prompt_contribution().is_none());
+}
+
+#[test]
+fn wake_interest_requires_native_task_receipts_for_this_queue() {
+    use peri_agent::agent::react::{ToolCall, ToolResult};
+    use serde_json::json;
+    let receipt = |channel: &str| {
+        ToolResult::success(
+            "call",
+            "ToolInvoke",
+            json!({"task":{"id":"71","version":7,"channel":channel,"task":{"state":"ready"}}})
+                .to_string(),
+        )
+    };
+    let create = ToolCall::new(
+        "call",
+        "ToolInvoke",
+        json!({"name":"mcp__board__task_create","arguments":{"channel":"work"}}),
+    );
+    assert_eq!(
+        super::published_task(&create, &receipt("work")),
+        Some(("71".to_owned(), 7))
+    );
+    assert_eq!(super::published_task(&create, &receipt("other")), None);
+    let mut failure = receipt("work");
+    failure.is_error = true;
+    assert_eq!(super::published_task(&create, &failure), None);
+    for (name, action, expected) in [
+        (
+            "mcp__board__task_update",
+            "unblock",
+            Some(("71".to_owned(), 7)),
+        ),
+        (
+            "mcp__board__task_update",
+            "reopen",
+            Some(("71".to_owned(), 7)),
+        ),
+        ("mcp__board__task_update", "cancel", None),
+        ("mcp__evil__task_create", "", None),
+        ("mcp__board__reply", "", None),
+    ] {
+        let call = ToolCall::new("call", name, json!({"action":action}));
+        assert_eq!(super::published_task(&call, &receipt("work")), expected);
+    }
 }

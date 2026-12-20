@@ -96,6 +96,7 @@ impl HostCapabilities {
         }
         if !self.stdio_mcp {
             closed.insert(STDIO_MCP_UNAVAILABLE.to_owned());
+            closed.insert(crate::session::BOARD_CAPABILITY.to_owned());
         }
         if !self.settings_hooks {
             closed.insert(SETTINGS_HOOKS_UNAVAILABLE.to_owned());
@@ -224,7 +225,7 @@ pub struct HostAssemblyInput {
     /// 跳过 settings hooks / 插件（print --bare 语义）
     pub bare: bool,
     /// 可信项目与当前会话的 Board 视图。仅本地执行环境可注入。
-    pub board_input: Option<peri_mcp_board::BoardInstanceInput>,
+    pub board_input: Option<peri_acp_types::plugin::BoardStdio>,
     /// 本会话是否绑定远端 / Vault 执行环境；`true` 时不装配 board（防御）。
     pub workspace_remote: bool,
     /// 宿主显式声明本会话的远端 workspace 是 **lazy**（cold 代理，启动期只有

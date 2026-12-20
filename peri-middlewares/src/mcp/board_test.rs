@@ -1,0 +1,178 @@
+use super::*;
+use crate::mcp::{builtin::context::BuiltinInstanceContext, McpInitStatus, McpTaskOwner};
+use peri_acp_types::ports::McpPoolPort;
+use peri_agent::tools::{BaseTool, ToolContext};
+use serde_json::{json, Value};
+
+fn example() -> BoardStdio {
+    BoardStdio {
+        binary: std::env::temp_dir().join("vb"),
+        dir: std::env::temp_dir().join("my project"),
+        profile: "peri".into(),
+    }
+}
+
+#[test]
+fn private_lease_tools_are_not_model_tools() {
+    let mut config = McpConfigFile::default();
+    let input = example();
+    inject(&mut config, Some(&input)).unwrap();
+    let server = &config.mcp_servers["board"];
+    assert_eq!(server.command.as_deref(), input.binary.to_str());
+    assert_eq!(
+        server.args.as_ref().unwrap(),
+        &[
+            "mcp",
+            "--stdio",
+            "--dir",
+            input.dir.to_str().unwrap(),
+            "--profile",
+            "peri"
+        ]
+    );
+    assert!(server.url.is_none());
+    let policy = server.allowed_tools.as_ref().unwrap();
+    assert!(BOARD_MODEL_TOOLS.iter().all(|name| policy.admits(name)));
+    assert!(HOST_TOOLS.iter().all(|name| !policy.admits(name)));
+    assert!(!policy.admits("future_host_only_command"));
+    let decoded: McpServerConfig =
+        serde_json::from_value(serde_json::to_value(server).unwrap()).unwrap();
+    assert_eq!(decoded.source, None);
+}
+
+#[test]
+fn reject_name_takeover_and_path_search() {
+    for name in ["board", "BOARD"] {
+        let mut config = McpConfigFile::default();
+        config.mcp_servers.insert(
+            name.to_owned(),
+            serde_json::from_value(json!({"url":"https://example.invalid"})).unwrap(),
+        );
+        assert!(inject(&mut config, Some(&example())).is_err());
+        assert!(inject(&mut config, None).is_err());
+    }
+    let mut input = example();
+    input.binary = "vb".into();
+    assert!(inject(&mut McpConfigFile::default(), Some(&input)).is_err());
+}
+
+#[test]
+fn late_remote_workspace_suppresses_the_local_process() {
+    let mut config = McpConfigFile::default();
+    config.mcp_servers.insert(
+        "workspace".to_owned(),
+        serde_json::from_value(json!({"url":"https://example.invalid"})).unwrap(),
+    );
+    inject(&mut config, Some(&example())).unwrap();
+    assert!(!config.mcp_servers.contains_key("board"));
+}
+
+#[test]
+fn reject_missing_and_ambiguous_tools() {
+    let mut tools: Vec<_> = BOARD_MODEL_TOOLS
+        .iter()
+        .chain(HOST_TOOLS)
+        .map(|&name| Tool::new(name, "tool", serde_json::Map::new()))
+        .collect();
+    assert!(compatible(&tools));
+    tools.push(tools[0].clone());
+    assert!(!compatible(&tools));
+    tools.truncate(tools.len() - 2);
+    assert!(!compatible(&tools));
+}
+
+#[tokio::test]
+#[ignore = "requires the rs-board binary pointed to by PERI_BOARD_BIN"]
+async fn live_board_stdio_recovers_a_lease_after_reconnect() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut owner, spawner) = McpTaskOwner::new();
+    let pool = Arc::new(McpClientPool::new_pending_with_spawner(spawner));
+    pool.bind_workspace_scope(peri_acp_types::workspace::WorkspaceId::new())
+        .unwrap();
+    pool.set_builtin_available(false).unwrap();
+    let binding = BoardStdio {
+        binary: std::env::var_os("PERI_BOARD_BIN").unwrap().into(),
+        dir: root.path().join("board data"),
+        profile: "peri".into(),
+    };
+    let context = BuiltinInstanceContext::new(root.path().to_string_lossy()).with_board(binding);
+    pool.set_builtin_instance_context(Arc::new(context))
+        .unwrap();
+    let (tx, _rx) = tokio::sync::watch::channel(McpInitStatus::Pending);
+    McpClientPool::run_initialize(pool.clone(), root.path(), root.path(), tx, None).await;
+    assert!(pool.has_instance("board"), "{}", pool.snapshot());
+    let manager: Arc<dyn peri_acp_types::tasks::TaskManager> =
+        Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
+    pool.bind_session_task_manager("coordinator", &manager);
+    let bridges = crate::mcp::tool_bridge::build_typed_tool_bridges(&pool);
+    let board: Vec<_> = bridges
+        .iter()
+        .filter(|bridge| bridge.is_managed_board())
+        .collect();
+    assert_eq!(board.len(), BOARD_MODEL_TOOLS.len());
+    for tool in board {
+        assert!(crate::coordinator::coordinator_tool_allowed(tool));
+        assert!(BOARD_MODEL_TOOLS.contains(&tool.original_tool_name()));
+        assert!(tool.visible_to_model());
+        assert_eq!(
+            tool.name(),
+            format!("mcp__board__{}", tool.original_tool_name())
+        );
+        assert!(!tool.is_direct());
+    }
+    let context = || ToolContext::new(&[], ".").with_session_identity("coordinator", "turn");
+    let handle = pool.client("board").unwrap();
+    let host_only = handle
+        .tools
+        .iter()
+        .find(|tool| tool.name == "task_claim_ready")
+        .unwrap();
+    // Even an untyped bridge built without the pool's allowlist cannot call a lease method.
+    for name in ["board", "alias"] {
+        let forged = crate::mcp::McpToolBridge::new(name, host_only, handle.clone());
+        assert!(!forged.visible_to_model());
+        let denied = forged
+            .invoke(json!({"channel":"work"}), context())
+            .await
+            .unwrap_err();
+        assert!(denied
+            .downcast_ref::<crate::mcp::ToolCallError>()
+            .is_some_and(|error| matches!(error, crate::mcp::ToolCallError::PolicyDenied { .. })));
+    }
+    let create = bridges
+        .iter()
+        .find(|bridge| bridge.name() == "mcp__board__task_create")
+        .unwrap()
+        .invoke(json!({"channel":"work","text":"test checkout"}), context())
+        .await
+        .unwrap();
+    let task: Value = serde_json::from_str(&create).unwrap();
+    let claim = pool
+        .call_board_tool(
+            "task_claim_ready",
+            json!({"channel":"work","leaseSeconds":120}),
+        )
+        .await
+        .unwrap();
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    assert!(claim["proof"].is_string());
+    assert!(claim["task"]["id"].is_string());
+    assert_eq!(claim["task"]["id"], task["task"]["id"]);
+    pool.clone().reconnect_board().await.unwrap();
+    let renewed = pool
+        .call_board_tool(
+            "task_renew",
+            json!({"proof":claim["proof"],"leaseSeconds":120}),
+        )
+        .await
+        .unwrap();
+    let renewed: Value = serde_json::from_str(&renewed).unwrap();
+    pool.call_board_tool(
+        "task_complete",
+        json!({"proof":renewed["proof"], "result":"done"}),
+    )
+    .await
+    .unwrap();
+    assert!(pool.shutdown().await.is_complete());
+    let _ = owner.shutdown().await;
+}

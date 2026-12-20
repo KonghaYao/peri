@@ -28,58 +28,6 @@ fn external_cancel_registration(
     }
 }
 
-/// Real `ServerLoop` plus an in-memory transport; the sessions map is shared so
-/// the test can observe lock scope while requests are in flight.
-async fn start_cancel_server_loop(
-    cfg: AcpServerConfig,
-    states: HashMap<String, SessionState>,
-) -> (
-    Arc<crate::transport::mpsc::MpscClientTransport>,
-    tokio::task::JoinHandle<()>,
-) {
-    let cfg = Arc::new(cfg);
-    let (client, server) = crate::transport::mpsc::mpsc_transport_pair();
-    let client = Arc::new(client);
-    let server: Arc<dyn crate::transport::AcpTransport> = Arc::new(server);
-    let sessions = Arc::new(tokio::sync::Mutex::new(states));
-    let prompt_locks = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let (cont_tx, cont_rx) = tokio::sync::mpsc::unbounded_channel();
-    let cont_tx = Arc::new(cont_tx);
-    let connection = Arc::new(tokio::sync::Mutex::new(
-        crate::host::connection::ConnectionContext::new(false),
-    ));
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    let recovery = crate::host::requests::tests::recovery_for(&cfg, &sessions, &cont_tx);
-    let task = tokio::spawn(async move {
-        let _cont_rx = cont_rx;
-        crate::host::server_loop::ServerLoop {
-            transport: &server,
-            cfg: &cfg,
-            sessions: &sessions,
-            prompt_locks: &prompt_locks,
-            cont_tx: &cont_tx,
-            connection: &connection,
-            connection_cancellation: &cancellation,
-            recovery: &recovery,
-        }
-        .run()
-        .await;
-    });
-    let initialized = client
-        .send_request(
-            "initialize",
-            json!({
-                "protocolVersion": 2,
-                "info": {"name": "task-cancel-tests", "version": "1"},
-                "capabilities": {"_meta": {"peri.extensions": true, "peri.userInputQueue": true}}
-            }),
-        )
-        .await
-        .expect("task control requires a successful ACP v2 handshake");
-    assert_eq!(initialized["protocolVersion"], 2);
-    (client, task)
-}
-
 async fn new_cancel_fixture() -> (
     tempfile::TempDir,
     AcpServerConfig,
@@ -130,7 +78,8 @@ async fn cancel_bg_task_timeout_returns_error_and_keeps_task_unsettled() {
         ))
         .unwrap();
     let task_id = ticket.task_id().to_owned();
-    let (client, loop_task) = start_cancel_server_loop(cfg, states).await;
+    let (client, loop_task) =
+        crate::host::requests::tests::start_session_server_loop(cfg, states).await;
     // The fixture opens SQLite before the clock is paused; auto-advance then
     // reaches the ACP cancel deadline without a real 10-second wait.
     tokio::time::pause();
@@ -205,7 +154,8 @@ async fn pending_cancel_does_not_block_control_requests() {
         ))
         .unwrap();
     let task_id = ticket.task_id().to_owned();
-    let (client, loop_task) = start_cancel_server_loop(cfg, states).await;
+    let (client, loop_task) =
+        crate::host::requests::tests::start_session_server_loop(cfg, states).await;
 
     let cancel_request = tokio::spawn({
         let client = Arc::clone(&client);
