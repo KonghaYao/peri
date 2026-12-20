@@ -1,0 +1,21 @@
+# OpenCode 与 Aider 的循环和压缩依据
+
+2026-12-20 核对上游默认分支。下列链接固定到所读提交。比较时须区分摘要消耗的总工作量与下一次请求为摘要等待的时间。
+
+## OpenCode
+
+[循环入口](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/runner/llm.ts#L264-L272)按是否需要继续决定下一步。[每次模型请求前](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/runner/llm.ts#L331-L356)先检查自动压缩，完成后重新装载上下文再判断。未触发时可以预计算，[回合结束时](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/runner/llm.ts#L459-L467)也有准备机会。[默认配置](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L301-L312)同时开启自动压缩和后台预计算。
+
+- **到期条件**。令 `W` 为输入上限与上下文上限中较小的正值，只有一个已知就用该值。无显式 buffer 时，[阈值](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L1354-L1382)为 `T = W − max(⌊0.15W⌋, 若 W ≥ 32000 则 16000 否则 0)`。两个上限都未知时不按用量触发。普通文本路径在[请求估算量达到 T](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L596-L605)时压缩，刚完成压缩的消息不立即重复触发。
+- **提前准备**。记 `C` 为本周期首个可测响应的提示 token 数，缺失取零。达到 [`T − min(60000, (T − C) / 2)`](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L435-L451) 即可尝试后台摘要。还须有[匹配模型的锚点和剩余缓存寿命](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L486-L536)。只摘要锚点之前的前缀，主循环继续使用原上下文。
+- **换入与成本**。到期时[检验前缀与尾部](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L559-L594)。尾部最多为[摘要预算的 40%](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L195-L203)，可用时等待尚未完成的摘要，保留锚点起的内容。失效或失败则[回到普通压缩](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/packages/core/src/session/compaction.ts#L394-L420)。[官方说明](https://github.com/anomalyco/opencode/blob/9b1e3876ef7aba315d991f0df1d9017c995a3c91/services/site/src/docs/content/compaction.mdx#L146-L166)明确未用的预摘要也会产生成本。普通摘要路径默认约 15,000 token 的近期文本目标与后台尾部上限不同。
+
+## Aider
+
+基础 `Coder` [逐次生成与反思](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/base_coder.py#L924-L944)，[默认最多反思三次](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/base_coder.py#L98-L103)。[应用编辑后](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/base_coder.py#L1585-L1624)可因检查反馈继续。这个上界只约束外层反思，不约束网络重试或摘要调用数。
+
+- **计量范围**。[历史预算](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/models.py#L355-L358)默认 `H = min(max(max_input_tokens / 16, 1024), 8192)`，可通过[命令行选项](https://aider.chat/docs/config/options.html#--max-chat-history-tokens-value)调整。比较的是 [`done_messages` 逐条计数之和严格大于 H](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/history.py#L15-L25)。当前对话、仓库地图和文件内容各自组装，不能把 H 当作整个请求的窗口。
+- **生命周期**。[正常编辑路径](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/base_coder.py#L1002-L1046)先将 `cur_messages` 并入 `done_messages`，再检查是否启动摘要线程，随后可能追加提交说明并清空当前消息。[恢复历史](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/base_coder.py#L519-L523)也会检查。[组装下一次请求](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/base_coder.py#L1276-L1284)时等待线程结束，只有工作线程快照仍等于当前历史时才替换。快照变化可使已付出的工作失效。
+- **摘要成本**。[切分逻辑](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/history.py#L33-L96)先取小于半份预算的近期后缀，再移动边界使前缀结束于助手消息。短历史或前缀过短时整段摘要。摘要与后缀合计仍达到预算会递归，深度超过 3 时整段收尾。一次成功路径最多 5 次 `summarize_all`，每次按[弱模型、主模型](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/main.py#L949-L952)顺序[尝试并可重试](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/history.py#L98-L123)。
+
+这些证据限定在 OpenCode 的文本摘要和 Aider 基础编辑循环。原生压缩、插件、模型切换、空闲策略和供应商重试可能改变结果。后台执行只隐藏可重叠的等待，源码不能单独确定实际缓存命中、账单或摘要保真度。
