@@ -2,7 +2,7 @@
 //! same channel with their own inbox. Receipt IDs span all three event feeds.
 use super::*;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Feeds {
     pub(super) generation: u64,
     pub(super) joined: BTreeMap<String, u64>,
@@ -98,9 +98,67 @@ impl Feeds {
 }
 
 impl Factory {
-    pub(super) async fn take_inboxes(
-        domain: &Domain,
+    fn local_read(
+        client: &rs_board::Client,
+        method: &str,
+        path: &str,
+        query: Value,
+        commands: &mut rs_board::Commands<'_>,
+    ) -> Result<Value> {
+        let mut request = client.local_request(method, path)?;
+        request.query = query;
+        Ok(commands.execute(&request)?)
+    }
+
+    /// Read the project event log through the transaction-local command
+    /// executor and stage discovered mentions on the fresh receipt baseline.
+    pub(super) fn stage_events(
+        principal: &rs_board::Client,
         next: &mut Receipts,
+        commands: &mut rs_board::Commands<'_>,
+    ) -> Result<()> {
+        // Bound a single scan so a busy board cannot starve heartbeats.
+        let mut cursor = if next.cursor.is_empty() {
+            "0".to_owned()
+        } else {
+            next.cursor.clone()
+        };
+        let mut messages = Vec::new();
+        let events = principal.as_profile(COORDINATOR);
+        for _ in 0..8 {
+            let page = Self::local_read(
+                &events,
+                "GET",
+                "/events",
+                json!({"after": cursor, "wait": "0"}),
+                commands,
+            )?;
+            let page: rs_board::EventPage = serde_json::from_value(page)?;
+            if cursor == page.cursor {
+                break;
+            }
+            for event in page.events {
+                if event.kind == EventKind::MessagePosted {
+                    if let Some(message) = event.message {
+                        messages.push(message);
+                    }
+                }
+            }
+            cursor = page.cursor;
+        }
+        for message in &messages {
+            Self::stage(next, message);
+        }
+        next.cursor = receipts::max_cursor(&next.cursor, &cursor);
+        Ok(())
+    }
+
+    /// Drain at most one bounded batch from the durable round-robin queue,
+    /// reading each employee's private inbox inside the same transaction.
+    pub(super) fn stage_inboxes(
+        principal: &rs_board::Client,
+        next: &mut Receipts,
+        commands: &mut rs_board::Commands<'_>,
         changed: bool,
     ) -> Result<bool> {
         if changed {
@@ -116,10 +174,13 @@ impl Factory {
             .collect();
         for actor in &batch {
             let after = next.feeds.inboxes.get(actor).copied().unwrap_or(0);
-            let page = domain
-                .client(actor)
-                .get(&format!("/me/inbox/events?after={after}&wait=0"))
-                .await?;
+            let page = Self::local_read(
+                &principal.as_profile(actor),
+                "GET",
+                "/me/inbox/events",
+                json!({"after": after.to_string(), "wait": "0"}),
+                commands,
+            )?;
             let cursor = field(&page, "cursor")?
                 .parse::<u64>()
                 .map_err(|_| invalid("invalid employee inbox cursor"))?;
@@ -135,6 +196,7 @@ impl Factory {
                 }
             }
             // Even an empty visible page may have advanced its private cursor.
+            let cursor = after.max(cursor);
             next.feeds.inboxes.insert(actor.clone(), cursor);
             if cursor != after {
                 next.feeds.scan.push_back(actor.clone());
@@ -143,40 +205,51 @@ impl Factory {
         Ok(!batch.is_empty())
     }
 
-    pub(super) async fn take_matches(
-        &mut self,
-        domain: &Domain,
-        mut next: Receipts,
-        dirty: bool,
-    ) -> Result<()> {
-        let hub = domain.principal();
-        let matches = if next.feeds.watches.is_empty() {
-            Vec::new()
-        } else {
-            let mut page = hub.get("/watchers/matches?limit=16&wait=0").await?;
-            page["matches"]
-                .as_array_mut()
-                .map(std::mem::take)
-                .ok_or_else(|| invalid("invalid watcher page"))?
-        };
+    /// Pull native watcher matches into the fresh receipts and return the
+    /// leases to acknowledge only after the transaction commits.
+    pub(super) fn stage_matches(
+        principal: &rs_board::Client,
+        next: &mut Receipts,
+        commands: &mut rs_board::Commands<'_>,
+    ) -> Result<Vec<(String, Value)>> {
+        if next.feeds.watches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut page = Self::local_read(
+            principal,
+            "GET",
+            "/watchers/matches",
+            json!({"limit": "16", "wait": "0"}),
+            commands,
+        )?;
+        let matches = page["matches"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .ok_or_else(|| invalid("invalid watcher page"))?;
+        let mut leases = Vec::with_capacity(matches.len());
         for item in &matches {
             let actor = field(item, "watcher")?;
             if next.feeds.watches.contains_key(actor) && item["event"]["type"] == "message.posted" {
-                let m: Message = serde_json::from_value(item["event"]["message"].clone())?;
-                Self::stage(&mut next, &m);
+                let message: Message = serde_json::from_value(item["event"]["message"].clone())?;
+                Self::stage(next, &message);
             }
+            leases.push((field(item, "id")?.to_owned(), item["lease"].clone()));
         }
-        if dirty || !matches.is_empty() {
-            self.save(domain, next).await?;
-        }
+        Ok(leases)
+    }
+
+    pub(super) async fn acknowledge_matches(
+        domain: &Domain,
+        leases: Vec<(String, Value)>,
+    ) -> Result<()> {
+        let hub = domain.principal();
         // The lease stays local. Losing this ACK redelivers the same message
         // ID, which is deduplicated against pending and settled deliveries.
-        for item in matches {
-            let id = field(&item, "id")?;
+        for (id, lease) in leases {
             if let Err(error) = hub
                 .send(
                     &format!("/watchers/matches/{id}/ack"),
-                    json!({"lease":item["lease"]}),
+                    json!({"lease": lease}),
                 )
                 .await
             {
@@ -186,5 +259,23 @@ impl Factory {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn take_inboxes(&mut self, domain: &Domain, changed: bool) -> Result<bool> {
+        self.mutate(domain, move |principal, _loaded, next, commands, _tx| {
+            Self::stage_inboxes(principal, next, commands, changed)
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn take_matches(&mut self, domain: &Domain) -> Result<()> {
+        let leases = self
+            .mutate(domain, |principal, _loaded, next, commands, _tx| {
+                Self::stage_matches(principal, next, commands)
+            })
+            .await?;
+        Self::acknowledge_matches(domain, leases).await
     }
 }

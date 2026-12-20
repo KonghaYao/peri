@@ -50,6 +50,8 @@ pub(crate) enum DomainError {
     Storage(#[from] std::io::Error),
     #[error("board operation: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error("board receipts changed concurrently")]
+    ReceiptsChanged,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, DomainError>;

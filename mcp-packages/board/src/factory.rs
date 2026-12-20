@@ -7,16 +7,16 @@ pub(crate) use receipts::SCHEMA;
 #[cfg(test)]
 mod tests;
 use crate::{
-    domain::{is_paged, Domain, MAX_DELIVERY_TEXT_BYTES},
+    domain::{is_paged, Domain, DomainError, MAX_DELIVERY_TEXT_BYTES},
     input::{invalid, Result},
 };
 use rs_board::{EventKind, Message, Post, TaskQuery, TaskState};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
 };
 
 pub(crate) const COORDINATOR: &str = "coordinator";
@@ -29,7 +29,7 @@ pub(crate) fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("missing or empty {name}")))
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 struct Receipts {
     employees: BTreeSet<String>,
     feeds: feeds::Feeds,
@@ -39,7 +39,7 @@ struct Receipts {
     confirmed: Arc<BTreeMap<String, BTreeSet<String>>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct FollowUp {
     session: String,
     task: String,
@@ -74,59 +74,70 @@ impl Factory {
             {
                 return Err(invalid("use a canonical, non-reserved employee profile"));
             }
-            let mut next = self.receipts.clone();
-            match action {
-                "add" => {
-                    if next.employees.insert(profile.to_owned()) {
-                        next.feeds.generation += 1;
-                        next.feeds
-                            .joined
-                            .insert(profile.into(), next.feeds.generation);
-                    }
-                }
-                "watch" | "unwatch" => {
-                    if !next.employees.contains(profile) {
-                        return Err(invalid("only active employees may watch a channel"));
-                    }
-                    let channel = if action == "watch" {
-                        Some(field(args, "channel")?)
-                    } else {
-                        None
-                    };
-                    next.feeds.watch(profile, channel)?;
-                }
-                "remove" => {
-                    let client = domain.client(COORDINATOR);
-                    let actor = format!("{}+{profile}", crate::domain::PRINCIPAL);
-                    let assigned = client
-                        .tasks_with(TaskQuery::default().assigned_to(&actor).limit(1))
-                        .await?;
-                    let claimed = client
-                        .tasks_with(TaskQuery::default().state(TaskState::Claimed).limit(500))
-                        .await?;
-                    if !assigned.tasks.is_empty()
-                        || claimed.tasks.iter().any(|t| {
-                            t.message
-                                .task
-                                .as_ref()
-                                .and_then(|t| t.claim.as_ref())
-                                .is_some_and(|c| c.actor == actor)
-                        })
-                        || next.pending.values().any(|p| p.actor == profile)
-                    {
-                        return Err(invalid(
-                            "hand off this employee's open work and questions before removal",
-                        ));
-                    }
-                    next.feeds.watch(profile, None)?;
-                    next.employees.remove(profile);
-                    next.feeds.joined.remove(profile);
-                    next.feeds.inboxes.remove(profile);
-                    next.feeds.scan.retain(|actor| actor != profile);
-                }
-                _ => return Err(invalid("expected add, remove, watch, unwatch or list")),
+            if !matches!(action, "add" | "watch" | "unwatch" | "remove") {
+                return Err(invalid("expected add, remove, watch, unwatch or list"));
             }
-            self.save(domain, next).await?;
+            let action = action.to_owned();
+            let profile = profile.to_owned();
+            let args = args.clone();
+            self.mutate(domain, move |principal, _loaded, next, commands, _tx| {
+                match action.as_str() {
+                    "add" => {
+                        if next.employees.insert(profile.clone()) {
+                            next.feeds.generation += 1;
+                            let generation = next.feeds.generation;
+                            next.feeds.joined.insert(profile.clone(), generation);
+                        }
+                    }
+                    "watch" | "unwatch" => {
+                        if !next.employees.contains(&profile) {
+                            return Err(invalid("only active employees may watch a channel"));
+                        }
+                        let channel = if action == "watch" {
+                            Some(field(&args, "channel")?.to_owned())
+                        } else {
+                            None
+                        };
+                        next.feeds.watch(&profile, channel.as_deref())?;
+                    }
+                    "remove" => {
+                        let actor = format!("{}+{profile}", crate::domain::PRINCIPAL);
+                        let client = principal.as_profile(COORDINATOR);
+                        let mut assigned_request = client.local_request("GET", "/tasks")?;
+                        assigned_request.query = json!({"for": actor, "limit": "1"});
+                        let assigned: rs_board::TaskPage =
+                            serde_json::from_value(commands.execute(&assigned_request)?)?;
+                        let mut claimed_request = client.local_request("GET", "/tasks")?;
+                        claimed_request.query = json!({"state": "claimed", "limit": "500"});
+                        let claimed: rs_board::TaskPage =
+                            serde_json::from_value(commands.execute(&claimed_request)?)?;
+                        if !assigned.tasks.is_empty()
+                            || claimed.tasks.iter().any(|t| {
+                                t.message
+                                    .task
+                                    .as_ref()
+                                    .and_then(|t| t.claim.as_ref())
+                                    .is_some_and(|c| c.actor == actor)
+                            })
+                            || next.pending.values().any(|p| p.actor == profile)
+                        {
+                            return Err(invalid(
+                                "hand off this employee's open work and questions before removal",
+                            ));
+                        }
+                        next.feeds.watch(&profile, None)?;
+                        next.employees.remove(&profile);
+                        next.feeds.joined.remove(&profile);
+                        next.feeds.inboxes.remove(&profile);
+                        next.feeds.scan.retain(|actor| actor != &profile);
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .await?;
+        } else {
+            self.reload(domain).await?;
         }
         let mut members =
             vec![json!({"actor":COORDINATOR,"employment":"coordinator","state":"active"})];
@@ -166,44 +177,63 @@ impl Factory {
     }
 
     pub async fn post(
-        &self,
+        &mut self,
         domain: &Domain,
         args: &Value,
         profile: &str,
         report: bool,
     ) -> Result<Value> {
-        let id = field(args, "taskId")?;
-        let text = field(args, "text")?;
-        let request = field(args, "requestId")?;
-        let session = field(args, "_session")?;
+        let id = field(args, "taskId")?.to_owned();
+        let text = field(args, "text")?.to_owned();
+        let request = field(args, "requestId")?.to_owned();
+        let session = field(args, "_session")?.to_owned();
         if !id.bytes().all(|c| c.is_ascii_digit()) || request.len() > 160 {
             return Err(invalid("invalid taskId or requestId"));
         }
-        let client = domain.client(profile);
-        let task = client.thread_after(id, id, 1).await?.message;
-        if task.id != id || task.task.is_none() || task.deleted {
-            return Err(invalid("post to a task root"));
-        }
+        let profile = profile.to_owned();
         let key = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            profile, session, id, request,
+            profile.as_str(),
+            session.as_str(),
+            id.as_str(),
+            request.as_str(),
         ))?));
-        if args.get("delaySeconds").is_some() {
-            if report || profile != COORDINATOR {
-                return Err(invalid(
-                    "only a Coordinator message may schedule a reminder",
-                ));
+        let args = args.clone();
+        self.mutate(domain, move |principal, _loaded, next, commands, _tx| {
+            let client = principal.as_profile(&profile);
+            let mut read = client.local_request("GET", &format!("/messages/{id}"))?;
+            read.query = json!({"after": id, "limit": "1"});
+            let thread: rs_board::Thread = serde_json::from_value(commands.execute(&read)?)?;
+            if thread.message.id != id || thread.message.task.is_none() || thread.message.deleted {
+                return Err(invalid("post to a task root"));
             }
-            return self.reminder(&client, args, &key).await;
-        }
-        let mut reply = Post::reply(text)
-            .id(key)
-            .label("peri.source", session)
-            .label("peri.roster", self.receipts.feeds.generation.to_string());
-        if report {
-            reply = reply.label("kind", "evidence");
-        }
-        let message = client.reply_with(id, reply).await?;
-        Ok(json!({"id":message.id,"taskId":id,"actor":profile,"text":message.text}))
+            if args.get("delaySeconds").is_some() {
+                if report || profile.as_str() != COORDINATOR {
+                    return Err(invalid(
+                        "only a Coordinator message may schedule a reminder",
+                    ));
+                }
+                return Self::reminder_in_tx(&client, next, commands, &args, &key);
+            }
+            let mut reply = Post::reply(text.as_str())
+                .id(key.clone())
+                .label("peri.source", session.clone())
+                .label("peri.roster", next.feeds.generation.to_string());
+            if report {
+                reply = reply.label("kind", "evidence");
+            }
+            let mut body = serde_json::to_value(reply)?;
+            body["re"] = json!(id.clone());
+            let write = client.local_request("POST", "/messages")?.with_body(body);
+            let mut response = commands.execute(&write)?;
+            let message = response["message"].take();
+            Ok(json!({
+                "id": message["id"],
+                "taskId": id,
+                "actor": profile,
+                "text": message["text"],
+            }))
+        })
+        .await
     }
 
     /// Browsing does not acknowledge an employee's private inbox.
@@ -311,44 +341,26 @@ impl Factory {
             {
                 continue;
             }
-            next.pending.insert(
-                id,
-                FollowUp {
-                    session: session.clone(),
-                    task: m.root_id().to_owned(),
-                    actor,
-                    message: m.id.clone(),
-                },
-            );
+            next.pending.entry(id).or_insert(FollowUp {
+                session: session.clone(),
+                task: m.root_id().to_owned(),
+                actor,
+                message: m.id.clone(),
+            });
         }
     }
 
     async fn catch_up(&mut self, domain: &Domain) -> Result<()> {
-        let client = domain.client(COORDINATOR);
-        let mut next = self.receipts.clone();
-        // Bound a single scan so a busy board cannot starve heartbeats.
-        for _ in 0..8 {
-            let cursor = if next.cursor.is_empty() {
-                "0"
-            } else {
-                &next.cursor
-            };
-            let page = client.events(cursor, Duration::ZERO).await?;
-            if cursor == page.cursor {
-                break;
-            }
-            for event in page.events {
-                if event.kind == EventKind::MessagePosted {
-                    if let Some(m) = event.message {
-                        Self::stage(&mut next, &m);
-                    }
-                }
-            }
-            next.cursor = page.cursor;
-        }
-        let changed = next.cursor != self.receipts.cursor;
-        let advanced = Self::take_inboxes(domain, &mut next, changed).await?;
-        self.take_matches(domain, next, changed || advanced).await
+        let leases = self
+            .mutate(domain, |principal, _loaded, next, commands, _tx| {
+                let before = next.cursor.clone();
+                Self::stage_events(principal, next, commands)?;
+                let changed = next.cursor != before;
+                Self::stage_inboxes(principal, next, commands, changed)?;
+                Self::stage_matches(principal, next, commands)
+            })
+            .await?;
+        Self::acknowledge_matches(domain, leases).await
     }
 
     pub async fn poll(
@@ -358,6 +370,9 @@ impl Factory {
         response: &mut Value,
     ) -> Result<()> {
         self.catch_up(domain).await?;
+        // Decisions about pending and acknowledged deliveries use the latest
+        // durable rows, not a pre-ack in-memory snapshot.
+        self.reload(domain).await?;
         let acked = self.receipts.confirmed.get(session);
         let deliveries = response["deliveries"]
             .as_array_mut()
@@ -443,31 +458,77 @@ impl Factory {
     }
 
     pub async fn ack(&mut self, domain: &Domain, session: &str, args: &Value) -> Result<Value> {
-        let id = field(args, "id")?;
+        let id = field(args, "id")?.to_owned();
         if id.len() > 512 {
             return Err(invalid("invalid delivery ID"));
         }
-        let mut answer = None;
-        if let Some(p) = self.receipts.pending.get(id) {
-            if p.session != session {
-                return Err(invalid("foreign delivery"));
+        let session = session.to_owned();
+        let args = args.clone();
+        self.mutate(domain, move |principal, _loaded, next, commands, tx| {
+            let pending: Option<(String, String, String)> = tx
+                .db
+                .query_row(
+                    "SELECT session_id,actor,task_id FROM peri_delivery
+                     WHERE board_id=?1 AND delivery_id=?2 AND state='pending'",
+                    rusqlite::params![tx.board_id, id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((owner, actor, task)) = pending {
+                if owner != session {
+                    return Err(invalid("foreign delivery"));
+                }
+                if actor != COORDINATOR {
+                    let reply = if let Some(error) = args["error"].as_str() {
+                        format!("Could not answer: {error}")
+                    } else {
+                        field(&args, "reply")?.to_owned()
+                    };
+                    let request = principal
+                        .as_profile(&actor)
+                        .local_request("POST", "/messages")?;
+                    // A fixed client key makes retries idempotent even if a
+                    // transport replays the answer outside the transaction.
+                    let request = request.with_body(json!({
+                        "id":format!("answer:{id}"), "re":task, "text":reply
+                    }));
+                    commands.execute(&request)?;
+                }
+                let count = tx.db.execute(
+                    "UPDATE peri_delivery
+                     SET state='acked',actor=NULL,task_id=NULL,message_id=NULL
+                     WHERE board_id=?1 AND session_id=?2
+                     AND delivery_id=?3 AND state='pending'",
+                    rusqlite::params![tx.board_id, session, id],
+                )?;
+                if count != 1 {
+                    return Err(DomainError::ReceiptsChanged);
+                }
+                next.pending.remove(&id);
+                Arc::make_mut(&mut next.confirmed)
+                    .entry(session.clone())
+                    .or_default()
+                    .insert(id.clone());
+            } else if id.starts_with("message:") {
+                // Unknown or already settled IDs must not silence future
+                // questions and must not replay a reply.
+            } else {
+                // Task notifications are computed when polling. Only their
+                // explicit acknowledgement needs a durable row.
+                tx.db.execute(
+                    "INSERT INTO peri_delivery (board_id,session_id,delivery_id,state)
+                     VALUES (?1,?2,?3,'acked')
+                     ON CONFLICT(board_id,session_id,delivery_id) DO NOTHING",
+                    rusqlite::params![tx.board_id, session, id],
+                )?;
+                next.pending.remove(&id);
+                Arc::make_mut(&mut next.confirmed)
+                    .entry(session.clone())
+                    .or_default()
+                    .insert(id.clone());
             }
-            if p.actor != COORDINATOR {
-                let reply = if let Some(error) = args["error"].as_str() {
-                    format!("Could not answer: {error}")
-                } else {
-                    field(args, "reply")?.to_owned()
-                };
-                let request = domain.client(&p.actor).local_request("POST", "/messages")?;
-                answer = Some(request.with_body(json!({
-                    "id":format!("answer:{id}"), "re":p.task, "text":reply
-                })));
-            }
-        } else if id.starts_with("message:") {
-            // Unknown IDs must not silence future questions.
-            return Ok(json!({"accepted":true}));
-        }
-        self.confirm(domain, session, id, answer).await?;
-        Ok(json!({"accepted":true}))
+            Ok(json!({"accepted":true}))
+        })
+        .await
     }
 }
