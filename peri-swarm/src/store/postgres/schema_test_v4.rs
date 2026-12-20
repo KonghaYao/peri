@@ -501,3 +501,25 @@ async fn v4_snapshot_round_trips_typed_attributes_and_rejects_bad_json() {
     store.close().await.expect("close");
     fixture.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn v5_rejects_weakened_artifact_name_check() {
+    let fixture = TestSchema::create_required().await;
+    fixture.store().await.close().await.expect("close v5");
+    fixture
+        .execute(
+            "ALTER TABLE swarm_artifacts DROP CONSTRAINT swarm_artifacts_name_check, \
+         ADD CONSTRAINT swarm_artifacts_name_check CHECK \
+         (octet_length(name) >= 1 OR octet_length(name) <= 255)",
+        )
+        .await;
+    let error = SwarmStateStore::open_existing_current(&fixture.config())
+        .await
+        .expect_err("weakened CHECK must fail verification");
+    assert!(
+        error.to_string().contains("swarm_artifacts_name_check"),
+        "{error}"
+    );
+    fixture.close().await;
+}

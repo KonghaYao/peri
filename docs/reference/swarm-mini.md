@@ -61,15 +61,16 @@ mise -E mini run mini up
 
 模式由启动入口选定。HTTP 请求不能切换部署策略。会话冻结时关闭的能力不会因迁到 Mini 自动放开。恢复到权限更窄的宿主时取两者交集。共享同一 Git 顶层目录的会话启用看板后可能共享看板。网页搜索、制品、工作流等仍需相应的服务、凭据或运行环境。Cron 需要宿主在线，不能靠计划唤醒已停止的网关。Linux 原生 Vault 有独立的运行和验收要求，Mini Compose 不提供 Vault。
 
-会话 artifacts 在 Mini 默认启用。启动器剥离继承的 `PERI_SWARM_ARTIFACT_*`，固定
+`scripts/mini.py` 默认启用会话 artifacts。Mini Compose 使用独立入口，默认没有后端，
+四条 REST 路由返回 `503 storage_unavailable`，也不注入上传工具。Python 启动器剥离继承的 `PERI_SWARM_ARTIFACT_*`，固定
 `PERI_SWARM_ARTIFACT_BACKEND=fs`、`PERI_SWARM_ARTIFACT_ROOT=<数据目录>/artifacts` 与
 `PERI_SWARM_ARTIFACT_STAGING_DIR=<数据目录>/artifacts/.staging`，并在启动时以 `0700` 创建
 `artifacts/` 与 `artifacts/.staging/`；两者须由运行账号独占，组或其他用户有权限时启动器拒绝
 继续（`chmod 700`）。配置了后端后，会话在 `session/new`/`session/resume` 注入内部
-`swarm_artifacts` system MCP，模型可调用裸工具 `upload_artifact` 显式上传；四条会话 artifacts
+`swarm_artifacts`。直接调用裸名 `upload_artifact` 需配套 ACP 支持（§8.6）。四条会话 artifacts
 REST 路由可用，但没有 REST 上传路由。blob 落在本地内容寻址目录，删除只删元数据行、blob 不回收，
 没有 TTL/GC；单文件上限 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES`（默认 100 MiB），
-`openai_hosted` 经沙箱文件桥读取时受桥的 4 MiB 上限约束。详见[集成参考](swarm-agent-integration.md)
+`openai_hosted` 经沙箱文件桥流式读取时适用相同上限。详见[集成参考](swarm-agent-integration.md)
 §2.7 与 §8.6。
 
 ## 离线预置与常见故障

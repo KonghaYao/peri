@@ -24,6 +24,29 @@ pub enum ErrorKind {
     RangeNotSatisfiable,
 }
 
+// Retain the source for internal callers while keeping request logging and
+// public response formatting independent of backend paths and credentials.
+#[derive(Clone)]
+struct Diagnostic(std::sync::Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Debug for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for Diagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 /// One Swarm failure. Messages are repository-controlled and never echo credentials.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{message}")]
@@ -32,6 +55,8 @@ pub struct SwarmError {
     code: ErrorCode,
     message: String,
     details: Value,
+    #[source]
+    diagnostic: Option<Diagnostic>,
 }
 
 impl SwarmError {
@@ -42,7 +67,16 @@ impl SwarmError {
             code,
             message: message.into(),
             details: Value::Null,
+            diagnostic: None,
         }
+    }
+
+    pub(crate) fn with_source(
+        mut self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        self.diagnostic = Some(Diagnostic(std::sync::Arc::new(source)));
+        self
     }
 
     #[must_use]

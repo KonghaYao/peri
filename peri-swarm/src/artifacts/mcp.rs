@@ -77,7 +77,7 @@ impl ArtifactMcpKey {
             exp: now.saturating_add(TOKEN_TTL_SECS),
             scope: TOKEN_SCOPE.to_owned(),
         };
-        ArtifactMcpToken(self.seal(&payload))
+        ArtifactMcpToken(self.seal(&payload), payload.exp)
     }
 
     fn seal(&self, payload: &TokenPayload) -> String {
@@ -170,9 +170,13 @@ struct TokenPayload {
 
 /// One minted token. `Debug` never prints the token text.
 #[derive(Clone, Eq, PartialEq)]
-pub struct ArtifactMcpToken(String);
+pub struct ArtifactMcpToken(String, i64);
 
 impl ArtifactMcpToken {
+    pub(crate) fn expires_at(&self) -> i64 {
+        self.1
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0

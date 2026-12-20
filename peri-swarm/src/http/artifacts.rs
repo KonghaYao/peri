@@ -9,7 +9,8 @@
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE,
+    RANGE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -85,7 +86,13 @@ pub async fn get_artifact_content(
             .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(response);
     }
-    let range = requested_range(&headers, head.size)?;
+    // No Last-Modified validator is available. Accept only a single strong
+    // matching ETag and ignore even malformed ranges when it does not match.
+    let mut validators = headers.get_all(IF_RANGE).iter();
+    let range = match validators.next() {
+        Some(value) if value.as_bytes() != etag.as_bytes() || validators.next().is_some() => None,
+        _ => requested_range(&headers, head.size)?,
+    };
     let stream = artifacts
         .open_content(&logical_id, &artifact_id, range)
         .await?;

@@ -338,10 +338,10 @@ fn parse_s3(lookup: &impl Fn(&str) -> Option<String>) -> Result<S3ArtifactsConfi
 fn validate_endpoint(value: &str) -> Result<String, ConfigError> {
     let url = url::Url::parse(value)
         .map_err(|_| ConfigError::invalid(S3_ENDPOINT_ENV, "expected a URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+    if url.scheme() != "https" || !url.has_host() {
         return Err(ConfigError::invalid(
             S3_ENDPOINT_ENV,
-            "expected an http or https URL with a host",
+            "expected an HTTPS URL with a host",
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {

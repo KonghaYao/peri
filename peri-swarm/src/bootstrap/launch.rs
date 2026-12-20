@@ -17,7 +17,7 @@ use super::maintenance::{self, Maintenance, MaintenanceOptions};
 use super::modes::{self, Assembly, SessionHostStop, StartupCheck};
 use super::supervise::{signal_outcome, NamedTask, TaskRole, TaskSet};
 use super::{bind_listener, signal, stores, vaults, BootstrapConfig, BootstrapError};
-use crate::http::{build_router, AppState};
+use crate::http::{artifact_router, gateway_router, AppState};
 use crate::store::process_lock::{self, ProcessLock};
 use crate::store::{SwarmStateStoreConfig, SwarmStore};
 
@@ -143,9 +143,16 @@ where
         Err(error) => return stores.close(Err(error)).await,
     };
     let shutdown = CancellationToken::new();
-    // The host must reach the route it actually bound; `bind_addr` may carry
-    // port 0, so derive the loopback origin from the resolved listener address.
-    let internal_base_url = format!("http://127.0.0.1:{}", bound.port());
+    // The ACP client always uses HTTP loopback, even when the public
+    // gateway uses Vault TLS, IPv6 or a specific non-loopback interface.
+    let (artifact_listener, internal_base_url) = if artifacts.is_some() {
+        match bind_listener(([127, 0, 0, 1], 0).into()).await {
+            Ok((tcp, addr)) => (Some(tcp), Some(format!("http://{addr}"))),
+            Err(error) => return stores.close(Err(error)).await,
+        }
+    } else {
+        (None, None)
+    };
 
     let assembly = match mode {
         LaunchMode::Mini => modes::assemble_mini(
@@ -246,7 +253,15 @@ where
     }
     #[cfg(feature = "telemetry")]
     let state = state.with_optional_telemetry(env.telemetry);
-    let router = super::ingress::with_drain(build_router(state), shutdown.clone());
+    if let Some(tcp) = artifact_listener {
+        let internal = super::ingress::with_drain(artifact_router(state.clone()), shutdown.clone());
+        tasks.spawn(
+            "artifact MCP loopback",
+            TaskRole::Required(BootstrapError::Gateway),
+            vaults::serve_gateway(tcp, internal, None, shutdown.clone()),
+        );
+    }
+    let router = super::ingress::with_drain(gateway_router(state), shutdown.clone());
 
     let gateway_component = if mini {
         "swarm mini gateway"

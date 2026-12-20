@@ -739,3 +739,33 @@ impl AcpSwarmService {
         log
     }
 }
+
+#[tokio::test]
+async fn expired_artifact_binding_replaces_only_idle_confirmed_hosts() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    let service = &fixture.service;
+    let id = logical_id();
+    assert!(!fixture.runtime.artifact_refresh_due());
+    let mut runtime =
+        SessionRuntime::new(Arc::clone(&fixture.runtime.child), Arc::clone(&fixture.log));
+    runtime.artifact_expires_at = Some(crate::domain::official::unix_now() + 7200);
+    assert!(!runtime.artifact_refresh_due());
+    runtime.artifact_expires_at = Some(crate::domain::official::unix_now() + 60);
+    assert!(runtime.artifact_refresh_due());
+    runtime.artifact_expires_at = Some(1);
+    let runtime = Arc::new(runtime);
+    service.publish_runtime(Arc::clone(&runtime));
+    let (background, worker) = answer_background_probes(Arc::clone(&fixture.server));
+    background.set(1);
+    runtime.set_pending_background(1);
+    assert!(service.ensure_live(&id).await.unwrap());
+    assert!(service.is_live(&id));
+    background.set(0);
+    let error = service
+        .ensure_live(&id)
+        .await
+        .expect_err("cannot replace unconfirmed host");
+    assert_eq!(error.details()["reason"], "stop_unconfirmed");
+    assert!(!service.is_live(&id));
+    worker.abort();
+}

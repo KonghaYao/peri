@@ -242,6 +242,27 @@ impl std::fmt::Debug for AppState {
 /// must be able to probe the listener without a deployment secret, and the
 /// response is a constant that contains no session fact (S6b).
 pub fn build_router(state: AppState) -> Router {
+    // Embedders may serve both surfaces on a trusted listener.
+    gateway_router(state.clone()).merge(artifact_router(state))
+}
+
+pub(crate) fn artifact_router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            internal_artifacts::ROUTE_PATH,
+            post(internal_artifacts::mcp),
+        )
+        .layer(DefaultBodyLimit::max(
+            internal_artifacts::MAX_MCP_BODY_BYTES,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            internal_artifacts::guard,
+        ))
+        .with_state(state)
+}
+
+pub(crate) fn gateway_router(state: AppState) -> Router {
     // Vault REST 子树：十个官方操作。体上限更小（256 KiB）；未支持方法也返回
     // 固定 JSON 信封。子树在 `auth::guard` 覆盖范围内，门禁先于提取发生。
     let vault_routes: Router<AppState> = Router::new()
@@ -427,27 +448,12 @@ pub fn build_router(state: AppState) -> Router {
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard));
-    // Internal artifact MCP surface: its own per-session token guard and 1 MiB
-    // body cap. Never mounted inside the deployment-guarded `sessions` subtree.
-    let internal_artifacts = Router::new()
-        .route(
-            internal_artifacts::ROUTE_PATH,
-            post(internal_artifacts::mcp),
-        )
-        .layer(DefaultBodyLimit::max(
-            internal_artifacts::MAX_MCP_BODY_BYTES,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            internal_artifacts::guard,
-        ));
     #[cfg(feature = "telemetry")]
     let layer_state = state.clone();
     let router = Router::new()
         .route("/healthz", get(handlers::healthz))
         .merge(sessions)
         .merge(openai_compat)
-        .merge(internal_artifacts)
         .fallback(error::unknown_route)
         .with_state(state);
     #[cfg(feature = "telemetry")]

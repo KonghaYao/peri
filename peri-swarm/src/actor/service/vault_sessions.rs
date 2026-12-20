@@ -107,6 +107,7 @@ impl AcpSwarmService {
                 .ok_or_else(stop_unconfirmed)?
                 .is_ready()
                 .await?
+                && !runtime.can_refresh_artifacts(logical_id).await
             {
                 return Ok(true);
             }
@@ -200,6 +201,10 @@ impl AcpSwarmService {
             workspace: None,
             root_session_id: row.root_session_id.clone(),
         });
+        let artifact_expires_at = config
+            .artifacts_mcp
+            .as_ref()
+            .map(|binding| binding.token.expires_at());
         let vaults = self.vaults();
         let (live, opening) = match vaults.start(row).await {
             Ok(opened) => opened,
@@ -238,6 +243,7 @@ impl AcpSwarmService {
                     let mut runtime =
                         SessionRuntime::new_counted(child, log, self.counters.clone());
                     runtime.vault = Some(live);
+                    runtime.artifact_expires_at = artifact_expires_at;
                     return Ok((Arc::new(runtime), opening));
                 }
                 runtime_unavailable()

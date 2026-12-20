@@ -218,3 +218,22 @@ fn fs_root_must_be_valid_utf8() {
     let error = OpenDalBlobs::from_config(&config).expect_err("non utf-8 root");
     assert!(error.to_string().contains("not valid UTF-8"), "{error}");
 }
+
+#[tokio::test]
+async fn aborted_writes_never_publish_partial_cas_objects() {
+    let root = TempDir::new().unwrap();
+    let blobs = OpenDalBlobs::from_config(&fs_config(root.path())).unwrap();
+    let key = cas_key_for(b"complete");
+    let mut writer = blobs.operator.writer(&key).await.unwrap();
+    writer.write("partial").await.unwrap();
+    assert!(matches!(blobs.stat(&key).await, Err(BlobError::NotFound)));
+    writer.abort().await.unwrap();
+    assert!(matches!(blobs.stat(&key).await, Err(BlobError::NotFound)));
+    let path = root.path().join("retry");
+    std::fs::write(&path, b"complete").unwrap();
+    blobs.write_file(&key, &path).await.unwrap();
+    assert_eq!(
+        collect(blobs.open(&key, None).await.unwrap()).await,
+        b"complete"
+    );
+}

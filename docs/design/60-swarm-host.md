@@ -22,7 +22,7 @@
 
 **Mini 只适用于单一可信操作者。** 网关和 Sandbox 的宿主端口应只发布到回环地址。宿主使用 `Bypass`，声明了审批要求的 MCP 仍走审批通道。本机命令、插件和 hooks 可使用网关进程的系统权限。持有网关密钥的人可能读取或修改本机文件。即使启用 hosted 工作区，宿主侧插件和 hooks 仍需信任。
 
-上表决定内置 MCP 与本地工具的可用范围。配置了 artifact 后端的部署在两种模式下都为会话注入内部 system MCP `swarm_artifacts`（唯一工具 `upload_artifact`），不受上表内置能力关闭集合影响；未配置时不注入。路由、令牌与配置边界见[外部 Agent 接入指南](../reference/swarm-agent-integration.md) §2.7 与 §8.6。
+上表决定内置 MCP 与本地工具的可用范围。配置了 artifact 后端的部署在两种模式下都为会话注入内部 HTTP MCP `swarm_artifacts`（裸名 `upload_artifact` 依赖 ACP 的 system MCP 支持），不受上表内置能力关闭集合影响；未配置时不注入。路由、令牌与配置边界见[外部 Agent 接入指南](../reference/swarm-agent-integration.md) §2.7 与 §8.6。
 
 ## 一次请求的归属
 

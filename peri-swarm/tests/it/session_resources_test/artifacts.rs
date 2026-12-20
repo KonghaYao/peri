@@ -648,6 +648,34 @@ async fn content_streams_binary_with_ranges_etags_and_conditional_reads() {
     assert_eq!(header(&range, "etag"), etag);
     assert_eq!(range.body, b"hello");
 
+    let matched = raw(
+        &h.router,
+        Method::GET,
+        uri,
+        &[("range", "bytes=1-5"), ("if-range", &etag)],
+    )
+    .await;
+    assert_eq!(matched.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(matched.body, b"hello");
+    for validator in [
+        "\"different\"",
+        &format!("W/{etag}"),
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+    ] {
+        for range in ["bytes=0-0", "bytes=999-"] {
+            let result = raw(
+                &h.router,
+                Method::GET,
+                uri,
+                &[("range", range), ("if-range", validator)],
+            )
+            .await;
+            assert_eq!(result.status, StatusCode::OK);
+            assert_eq!(result.body, content);
+            assert!(result.headers.get("content-range").is_none());
+        }
+    }
+
     let suffix = raw(&h.router, Method::GET, uri, &[("range", "bytes=-6")]).await;
     assert_eq!(suffix.status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(

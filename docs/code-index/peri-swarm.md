@@ -277,7 +277,7 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 | `telemetry_test.rs`（`telemetry` feature） | OTLP/HTTP 导出到本地 stub collector；死接收端不阻塞请求与关闭、503 每批只尝试一次、小队列不影响请求、指标标签不含会话/请求 id |
 | `sandbox_stub.rs` | 沙箱服务替身（非测试套件） |
 | `internal_artifacts_mcp_test.rs`（+ `internal_artifacts_mcp_test/upload.rs`、`internal_artifacts_mcp_test/hosted.rs`） | 内部 artifacts MCP 发现/鉴权/body 上限；`upload_artifact` 工作区上传、参数边界、幂等重放与冲突、hosted 沙箱流与错误映射 |
-| `session_resources_test/artifacts.rs`、`mcp_injection_test/artifacts.rs` | artifacts 四条 REST 路由（`POST` 405、未配置 503、列表分页与过滤、内容 Range/ETag/条件读取）；`session/new`/`session/resume` 注入 `swarm_artifacts` 并经内部路由上传 |
+| `session_resources_test/artifacts.rs` | artifacts 四条 REST 路由（`POST` 405、未配置 503、列表分页与过滤、内容 Range/ETag/条件读取） |
 | lib `artifacts/service_test.rs`、`artifacts/service_upload_test.rs`、`artifacts/service_failure_test.rs`、`artifacts/mcp_test.rs`、`config_artifacts_test.rs`、`http/internal_artifacts_test.rs`、`actor/service/artifacts_mcp_test.rs` | artifacts 服务上传/分页/删除/失败映射、上传参数边界与幂等、内部 MCP token 与配置脱敏、`PERI_SWARM_ARTIFACT_*` 解析与 feature 门禁、MCP 注入条件与 token 绑定 |
 
 外部依赖缺失时相关用例 `#[ignore]` 或显式失败。`PERI_TEST_POSTGRES_URL` 在 peri-swarm 内

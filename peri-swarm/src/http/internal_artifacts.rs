@@ -11,8 +11,6 @@
 //! host file under `cwd`; hosted sessions stream a workspace-relative file from
 //! the sandbox bound to the session environment without resolving host paths.
 
-use std::path::PathBuf;
-
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Extension, Request, State};
@@ -437,11 +435,15 @@ async fn upload_tool(
     let session = service.session_row(&claims.logical_id).await?;
     let chunks: BoxStream<'static, Result<Bytes, std::io::Error>> = match session.environment.kind {
         EnvironmentKind::None => {
-            let file_path = resolve_workspace_file(&session.cwd, &segments).await?;
-            let file = tokio::fs::File::open(&file_path).await.map_err(|error| {
-                tracing::warn!(error = %error, "cannot open workspace file for artifact upload");
-                SwarmError::invalid_input("file could not be opened in the session workspace")
-            })?;
+            let cwd = session.cwd.clone();
+            let file = tokio::task::spawn_blocking(move || open_workspace_file(&cwd, &path))
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "workspace file task failed");
+                    SwarmError::storage_unavailable("open_workspace_file")
+                })?
+                .map_err(map_fs_error)?;
+            let file = tokio::fs::File::from_std(file);
             file_chunks(file)
         }
         EnvironmentKind::OpenAiHosted => {
@@ -489,51 +491,83 @@ fn validate_relative_path(path: &str) -> Result<Vec<&str>, SwarmError> {
     Ok(segments)
 }
 
-async fn resolve_workspace_file(cwd: &str, segments: &[&str]) -> Result<PathBuf, SwarmError> {
-    let root = tokio::fs::canonicalize(cwd).await.map_err(|error| {
-        tracing::warn!(error = %error, "session workspace root is not accessible");
-        SwarmError::invalid_input("session workspace is not accessible")
-    })?;
-    let root_meta = tokio::fs::metadata(&root).await.map_err(|error| {
-        tracing::warn!(error = %error, "session workspace root is not accessible");
-        SwarmError::invalid_input("session workspace is not accessible")
-    })?;
-    if !root_meta.is_dir() {
-        return Err(SwarmError::invalid_input(
-            "session workspace is not a directory",
-        ));
-    }
-    let mut current = root.clone();
-    let mut final_meta = None;
-    for segment in segments {
-        current.push(segment);
-        let meta = tokio::fs::symlink_metadata(&current)
-            .await
-            .map_err(map_fs_error)?;
-        if meta.file_type().is_symlink() {
-            return Err(SwarmError::invalid_input(
-                "artifact path must not contain symlinks",
-            ));
+// The caller has already rejected absolute paths, empty components, "." and
+// "..". Keep the opened object through validation and streaming. Never reopen
+// an inspected pathname, even when the final component is a regular file.
+#[cfg(unix)]
+fn open_workspace_file(cwd: &str, relative: &str) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let directory = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let mut current = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(directory)
+        .open(cwd)?;
+    let mut components = relative.split('/').peekable();
+    while let Some(component) = components.next() {
+        let name = CString::new(component)?;
+        let mut flags =
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+        if components.peek().is_some() {
+            flags |= directory;
         }
-        final_meta = Some(meta);
+        // SAFETY: current and the NUL-terminated single component stay live
+        // through openat. No creation flag is set, so no mode is needed.
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh descriptor; ownership moves once.
+        current = unsafe { std::fs::File::from_raw_fd(fd) };
     }
-    let Some(meta) = final_meta else {
-        return Err(SwarmError::invalid_input("artifact path must name a file"));
-    };
-    if !meta.file_type().is_file() {
-        return Err(SwarmError::invalid_input(
-            "artifact path must name a regular file",
-        ));
+    regular_file(current)
+}
+
+#[cfg(windows)]
+fn open_workspace_file(cwd: &str, relative: &str) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    // Disallow delete sharing to pin every directory until the leaf opens.
+    // Open reparse points themselves and reject them, including junctions.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const REPARSE_POINT: u32 = 0x400;
+    let mut path = std::path::PathBuf::from(cwd);
+    let mut parents = Vec::new();
+    let mut parts = relative.split('/');
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let Some(part) = parts.next() else {
+            return regular_file(file);
+        };
+        if !meta.is_dir() || part.contains(':') || part.ends_with(['.', ' ']) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        parents.push(file);
+        path.push(part);
     }
-    let canonical = tokio::fs::canonicalize(&current)
-        .await
-        .map_err(map_fs_error)?;
-    if !canonical.starts_with(&root) {
-        return Err(SwarmError::invalid_input(
-            "artifact path escapes the session workspace",
-        ));
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_workspace_file(_: &str, _: &str) -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(unix, windows))]
+fn regular_file(file: std::fs::File) -> std::io::Result<std::fs::File> {
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    Ok(canonical)
+    Ok(file)
 }
 
 fn map_fs_error(error: std::io::Error) -> SwarmError {

@@ -24,7 +24,17 @@ async fn upload_validates_arguments_bounds_and_body_errors() {
         "blob".to_owned(),
         Value::String("x".repeat(MAX_ARTIFACT_METADATA_BYTES)),
     );
+    let mut nul_key = upload("key");
+    nul_key
+        .metadata
+        .insert("nested".into(), json!([{"bad\0key": 1}]));
+    let mut nul_value = upload("value");
+    nul_value
+        .metadata
+        .insert("nested".into(), json!([{"value": "a\0b"}]));
     let cases = [
+        (nul_key, "metadata"),
+        (nul_value, "metadata"),
         (upload(""), "name"),
         (upload(&"n".repeat(MAX_ARTIFACT_NAME_BYTES + 1)), "name"),
         (upload("bad\nname"), "name"),
@@ -230,4 +240,40 @@ async fn upload_idempotency_replays_and_conflicts_without_deleting_blobs() {
             .size,
         0
     );
+}
+
+#[tokio::test]
+async fn artifact_ids_are_unique_across_sessions() {
+    use crate::store::{ArtifactStore, StoreError};
+    let fixture = Fixture::new();
+    for id in ["agent-a", "agent-b"] {
+        fixture.session(id, EnvironmentRef::none()).await;
+    }
+    let sha = seed_blob(&fixture, b"body");
+    fixture
+        .artifact(row("agent-a", "art_shared", "a", &sha, 10))
+        .await;
+    let result = fixture
+        .store
+        .create_artifact(row("agent-b", "art_shared", "b", &sha, 11))
+        .await;
+    assert!(matches!(result, Err(StoreError::Conflict(_))));
+    assert!(fixture.stored("agent-b", "art_shared").await.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staging_is_private_before_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::new();
+    let dir = fixture.staging.path().join("new");
+    fixture.service.staging_dir = dir.clone();
+    let staged = fixture
+        .service
+        .stage_body(stream::iter([Ok(Bytes::from_static(b"private"))]))
+        .await
+        .expect("stage");
+    for path in [&dir, &staged.path] {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
 }

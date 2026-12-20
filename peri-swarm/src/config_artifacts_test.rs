@@ -526,3 +526,11 @@ fn s3_backend_accepts_a_blank_prefix_as_none() {
     };
     assert!(s3.prefix.is_none());
 }
+
+#[test]
+fn artifact_endpoints_require_https() {
+    for endpoint in ["http://storage.example:9000", "http://127.0.0.1:9000"] {
+        assert!(super::validate_endpoint(endpoint).is_err());
+    }
+    assert!(super::validate_endpoint("https://storage.example:9000").is_ok());
+}

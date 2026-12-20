@@ -134,6 +134,12 @@ impl ArtifactUpload {
                 .with_details(serde_json::json!({ "field": "idempotency_key" })));
             }
         }
+        if metadata_has_nul(&self.metadata) {
+            return Err(
+                SwarmError::invalid_input("artifact metadata must not contain NUL")
+                    .with_details(serde_json::json!({ "field": "metadata" })),
+            );
+        }
         let metadata_bytes = serde_json::to_vec(&self.metadata)
             .map_err(|_| SwarmError::invalid_input("artifact metadata must be valid JSON"))?;
         if metadata_bytes.len() > MAX_ARTIFACT_METADATA_BYTES {
@@ -148,6 +154,20 @@ impl ArtifactUpload {
     fn definition_matches(&self, row: &ArtifactRow) -> bool {
         row.name == self.name && row.source == self.source && row.metadata == self.metadata
     }
+}
+
+// PostgreSQL JSONB cannot represent U+0000, including in nested keys.
+fn metadata_has_nul(map: &Map<String, Value>) -> bool {
+    fn contains_nul(value: &Value) -> bool {
+        match value {
+            Value::String(s) => s.contains('\0'),
+            Value::Array(values) => values.iter().any(contains_nul),
+            Value::Object(map) => metadata_has_nul(map),
+            _ => false,
+        }
+    }
+    map.iter()
+        .any(|(key, value)| key.contains('\0') || contains_nul(value))
 }
 
 /// Output of one upload: the public projection plus whether this call replayed
@@ -208,7 +228,7 @@ impl ArtifactService {
     fn artifact_store(&self, operation: &'static str) -> Result<&dyn ArtifactStore, SwarmError> {
         self.store.swarm_artifacts().map_err(|error| {
             tracing::warn!(operation, error = %error, "artifact metadata store port is unavailable");
-            SwarmError::storage_unavailable(operation)
+            SwarmError::storage_unavailable(operation).with_source(error)
         })
     }
 
@@ -539,24 +559,25 @@ impl ArtifactService {
         &self,
         chunks: impl Stream<Item = Result<Bytes, std::io::Error>> + Send,
     ) -> Result<StagedUpload, SwarmError> {
-        tokio::fs::create_dir_all(&self.staging_dir)
-            .await
-            .map_err(|error| {
-                tracing::warn!(error = %error, "cannot create artifact staging directory");
-                SwarmError::storage_unavailable("stage_artifact")
-            })?;
+        let mut directory = tokio::fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        directory.mode(0o700);
+        directory.create(&self.staging_dir).await.map_err(|error| {
+            tracing::warn!(error = %error, "cannot create artifact staging directory");
+            SwarmError::storage_unavailable("stage_artifact").with_source(error)
+        })?;
         let path = self
             .staging_dir
             .join(format!("upload-{}.part", Uuid::new_v4().simple()));
-        let mut file = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .await
-            .map_err(|error| {
-                tracing::warn!(error = %error, "cannot create artifact staging file");
-                SwarmError::storage_unavailable("stage_artifact")
-            })?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&path).await.map_err(|error| {
+            tracing::warn!(error = %error, "cannot create artifact staging file");
+            SwarmError::storage_unavailable("stage_artifact").with_source(error)
+        })?;
         let mut staged = StagedUpload::new(path);
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
@@ -564,7 +585,7 @@ impl ArtifactService {
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk.map_err(|error| {
                 tracing::warn!(error = %error, "artifact upload body could not be read");
-                SwarmError::invalid_input("cannot read artifact body")
+                SwarmError::invalid_input("cannot read artifact body").with_source(error)
             })?;
             if chunk.is_empty() {
                 continue;
@@ -576,13 +597,13 @@ impl ArtifactService {
             hasher.update(&chunk);
             file.write_all(&chunk).await.map_err(|error| {
                 tracing::warn!(error = %error, "cannot write artifact staging file");
-                SwarmError::storage_unavailable("stage_artifact")
+                SwarmError::storage_unavailable("stage_artifact").with_source(error)
             })?;
             size = next;
         }
         file.flush().await.map_err(|error| {
             tracing::warn!(error = %error, "cannot flush artifact staging file");
-            SwarmError::storage_unavailable("stage_artifact")
+            SwarmError::storage_unavailable("stage_artifact").with_source(error)
         })?;
         drop(file);
         staged.sha256 = hex(&hasher.finalize());
@@ -652,19 +673,15 @@ fn project(
 
 fn store_error(operation: &'static str, error: StoreError) -> SwarmError {
     tracing::warn!(operation, error = %error, "artifact metadata store operation failed");
-    SwarmError::storage_unavailable(operation)
+    SwarmError::storage_unavailable(operation).with_source(error)
 }
 
 fn blob_error(operation: &'static str, error: BlobError) -> SwarmError {
     match error {
         BlobError::RangeNotSatisfied => SwarmError::invalid_range(),
-        BlobError::NotFound => {
-            tracing::warn!(operation, "artifact blob is missing for a stored row");
-            SwarmError::storage_unavailable(operation)
-        }
-        BlobError::Unavailable(reason) => {
-            tracing::warn!(operation, reason = %reason, "artifact blob store operation failed");
-            SwarmError::storage_unavailable(operation)
+        BlobError::NotFound | BlobError::Unavailable(_) => {
+            tracing::warn!(operation, %error, "artifact blob store operation failed");
+            SwarmError::storage_unavailable(operation).with_source(error)
         }
     }
 }

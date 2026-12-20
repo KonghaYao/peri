@@ -54,7 +54,15 @@ fn build_fs(config: &FsArtifactsConfig) -> Result<Operator, BlobInitError> {
         .root
         .to_str()
         .ok_or_else(|| BlobInitError("artifact root is not valid UTF-8".to_owned()))?;
-    let builder = opendal::services::Fs::default().root(root);
+    // Keep the temporary object on the destination filesystem. Only close()
+    // may publish the CAS key, so a cancelled writer cannot poison retries.
+    let atomic = config.root.join(".atomic");
+    let atomic = atomic
+        .to_str()
+        .ok_or_else(|| BlobInitError("invalid atomic write path".to_owned()))?;
+    let builder = opendal::services::Fs::default()
+        .root(root)
+        .atomic_write_dir(atomic);
     Operator::new(builder)
         .map_err(|error| BlobInitError(format!("fs backend: {}", error.message())))
 }

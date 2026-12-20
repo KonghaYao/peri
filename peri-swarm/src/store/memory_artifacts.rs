@@ -27,7 +27,12 @@ impl ArtifactStore for MemorySwarmStore {
             return Err(StoreError::NotFound(format!("session {}", row.logical_id)));
         }
         let key = (row.logical_id.clone(), row.artifact_id.clone());
-        if state.artifacts.rows.contains_key(&key) {
+        if state
+            .artifacts
+            .rows
+            .keys()
+            .any(|(_, id)| id == &row.artifact_id)
+        {
             return Err(StoreError::Conflict(format!(
                 "artifact {} already exists",
                 row.artifact_id

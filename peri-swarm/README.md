@@ -76,7 +76,7 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_ARTIFACT_ROOT`、`PERI_SWARM_ARTIFACT_STAGING_DIR` | 视后端 | 同上 | `fs` 必填 `ROOT`（绝对专用目录，不能含 `..`/NUL，不能是文件系统根）；`STAGING_DIR` 在 `fs` 缺省 `<root>/.staging`、在 `s3` 必填；路径规则同上 |
 | `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES`、`PERI_SWARM_ARTIFACT_READ_CONCURRENCY`、`PERI_SWARM_ARTIFACT_IO_TIMEOUT_MS` | 否 | 同上 | 单次上传上限默认 100 MiB（`1..=1073741824`）；列表页 live `stat` 并发默认 8（`1..=64`）；单次 blob 操作超时毫秒默认 10000（`1..=120000`）；逐键非法或越界拒绝启动 |
 | `PERI_SWARM_ARTIFACT_S3_BUCKET`、`PERI_SWARM_ARTIFACT_S3_REGION` | `s3` 必填 | 同上 | 非空、无空白或控制字符；bucket ≤255 字符、region ≤64 字符 |
-| `PERI_SWARM_ARTIFACT_S3_ENDPOINT`、`PERI_SWARM_ARTIFACT_S3_PREFIX`、`PERI_SWARM_ARTIFACT_S3_FORCE_PATH_STYLE` | 否 | 同上 | ENDPOINT 为 http/https、带 host、无 userinfo/query/fragment；PREFIX 去掉首尾 `/` 后各段不能为空/`.`/`..`；FORCE_PATH_STYLE 缺省 `true`，接受 `1/true/yes/on` 与 `0/false/no/off` |
+| `PERI_SWARM_ARTIFACT_S3_ENDPOINT`、`PERI_SWARM_ARTIFACT_S3_PREFIX`、`PERI_SWARM_ARTIFACT_S3_FORCE_PATH_STYLE` | 否 | 同上 | ENDPOINT 仅限 HTTPS、带 host、无 userinfo/query/fragment；PREFIX 去掉首尾 `/` 后各段不能为空/`.`/`..`；FORCE_PATH_STYLE 缺省 `true`，接受 `1/true/yes/on` 与 `0/false/no/off` |
 | `PERI_SWARM_ARTIFACT_S3_ACCESS_KEY_ID_ENV`、`PERI_SWARM_ARTIFACT_S3_SECRET_ACCESS_KEY_ENV`、`PERI_SWARM_ARTIFACT_S3_SESSION_TOKEN_ENV` | 否 | 同上 | 凭据**变量名**选择器，前两项缺省 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`（必须不同），token 选择器可选；选择器须是合法环境变量名、不能指向上述任一 `PERI_SWARM_ARTIFACT_*` 配置，目标值必填（token 可选）、非空且无空白/控制字符；选择器与值不进入 `Debug` 或错误文本 |
 | `PERI_SWARM_SSE_HEARTBEAT_MS` | 否 | `src/config.rs::parse_sse_heartbeat`（bootstrap 调用）→ `src/http/handlers.rs` / `src/http/sse.rs` | `1..=600000`，默认 `15000`；非法值启动失败 |
 | `PERI_SWARM_SESSION_IDLE_SECS` | 否 | `src/config.rs::parse_session_idle` → `src/bootstrap/modes.rs::LocalOptions` | Mini 空闲退役秒数，默认 `300`；`0` 关闭；非负整数，非法值启动失败；Cluster 忽略（Rivet 负责 actor sleep） |
@@ -298,7 +298,9 @@ export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
 
 ### PostgreSQL v1/v2/v3/v4 → v5
 
-停写、排空并停下所有旧版 gateway/actor 与专用 runs，先演练会话库、状态库及工作区的一致备份；如已有 Vault 密文，主密钥另行受控保管。新版首次打开独立状态库时，在持有 advisory lock 的同一事务内完成结构迁移和版本更新：v1–v4 逐代核对后升级到 v5，旧会话按[默认 root 属性](src/store/postgres/swarm_v4_schema.sql)回填 `agent_id` 和 `agent_json`，v5 再按 [v5 schema](src/store/postgres/swarm_v5_schema.sql) 建立 `swarm_artifacts` 表与索引。确认 `swarm_meta.version=5` 后再启动其他同版进程，不允许混用旧版二进制。
+停写、排空并停下所有旧版 gateway/actor 与专用 runs，先演练会话库、状态库、工作区及已配置的 artifact blob 存储的一致备份；如已有 Vault 密文，主密钥另行受控保管。新版首次打开独立状态库时，在持有 advisory lock 的同一事务内完成结构迁移和版本更新：v1–v4 逐代核对后升级到 v5，旧会话按[默认 root 属性](src/store/postgres/swarm_v4_schema.sql)回填 `agent_id` 和 `agent_json`，v5 再按 [v5 schema](src/store/postgres/swarm_v5_schema.sql) 建立 `swarm_artifacts` 表与索引。确认 `swarm_meta.version=5` 后再启动其他同版进程，不允许混用旧版二进制。
+
+v5 备份和恢复须将状态库元数据与同一时间点的 `PERI_SWARM_ARTIFACT_ROOT` 或 S3 桶及对应前缀配对。恢复后先核对列表、下载内容和 SHA-256，再开放写入。缺少 blob 会导致读取及相关列表页返回 `503`。
 
 迁移未提交，完整旧库可由旧版继续使用。v5 已提交则优先同版修复；回旧版只能在获批后恢复配对的备份和旧二进制，会丢失备份点之后的提交。不要删除新表或手改版本号降级。
 
@@ -329,7 +331,7 @@ export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
 
 首版 credential `auth.type` 只接受 `environment_variable`；`static_bearer` 与 `mcp_oauth` 固定 `422 unsupported_credential_auth`，没有 MCP 刷新或共享/环境级 Vault 装配。没有归档实体，`status=archived` 是空页。挂载快照持久化后不随 credential 更新热轮换；删除 Vault 不删除既有会话快照，删除会话才级联快照。
 
-备份/回退：状态库、会话库、沙箱工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v5 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-v1v2v3v4--v5)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
+备份/回退：状态库、会话库、沙箱工作区、artifact blob 与主密钥配套备份；密文备份不能脱离对应密钥恢复。v5 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-v1v2v3v4--v5)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
 
 ### Vault 部署 overlay 与 TLS（候选，未部署）
 
@@ -673,11 +675,11 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 | `GET` | `/v1/agents/sessions/{logicalId}/artifacts` | 列表：`after`（本会话已有 artifact id，排他）、`order`（`asc`/`desc`，默认 `desc`）、`limit`（1..=100，默认 20）、`environment_id`（与所属会话当前投影的环境 id 比较；不同值返回 `200` 空页，无 hosted 环境时投影为 `""`）；响应 `{object:"list",data,first_id,last_id,has_more}`，按 `(created_at, artifact_id)` 排序；未知/重复 query 或 NUL → `400 invalid_query`；`POST` → `405 method_not_allowed`（不创建内容） |
 | `GET` | `/v1/agents/sessions/{logicalId}/artifacts/{artifactId}` | 单个 artifact 投影；未知会话 → `404 unknown_agent`，未知/已删除/属于其他会话 → `404 unknown_artifact` |
 | `DELETE` | `/v1/agents/sessions/{logicalId}/artifacts/{artifactId}` | 只删除元数据行 → `{id,object:"agent.session.artifact.deleted",deleted:true}`；内容寻址 blob 保留且无 TTL/GC（`expires_at` 恒为 `null`），删除会话级联删除元数据行 |
-| `GET` | `/v1/agents/sessions/{logicalId}/artifacts/{artifactId}/content` | Peri 扩展：`application/octet-stream` 字节流，带 `etag`（内容 SHA-256）、`accept-ranges: bytes`；单区间 `Range`（`bytes=a-b`/`a-`/`-n`）→ `206` + `content-range`，多区间/不可满足 → `416 invalid_range`；`If-None-Match` 命中 → `304` |
+| `GET` | `/v1/agents/sessions/{logicalId}/artifacts/{artifactId}/content` | Peri 扩展：`application/octet-stream` 字节流，带 `etag`（内容 SHA-256）、`accept-ranges: bytes`；单区间 `Range`（`bytes=a-b`/`a-`/`-n`）→ `206` + `content-range`，多区间/不可满足 → `416 invalid_range`；`If-None-Match` 命中 → `304`，`If-Range` 与强 ETag 不匹配时忽略区间 |
 
 - 投影字段（官方 `additionalProperties:false`）：`{id,object:"agent.session.artifact",session_id,environment_id,turn_id,path,size_bytes,created_at}`。`id` 形如 `art_<uuid>`，`session_id` 是 `logicalId`，`turn_id` 恒为 `""`，`path` 是上传时的 `name`，`environment_id` 取所属会话的环境 id；`size_bytes` 每次读取时从 blob 后端实时 `stat`（列表按 `PERI_SWARM_ARTIFACT_READ_CONCURRENCY` 并发），任一行 blob 缺失/失败/超时 → 整页或该次读取 `503 storage_unavailable`。
-- 未配置 artifact 后端时四条路由 `503 storage_unavailable`，也不注入 `swarm_artifacts` MCP。上传没有 REST 路由：配置了后端（且有签名密钥）的会话在 `session/new` 和 `session/resume` 注入内部 system MCP `swarm_artifacts`（HTTP，`POST /v1/internal/artifacts/mcp`，按会话 Bearer 令牌，JSON body ≤1 MiB，只暴露裸工具 `upload_artifact`）；调用方不得声明保留名 `workspace`、`peri`、`swarm_artifacts`（ASCII 大小写不敏感 → `409 identity_conflict`，仅相似名可用）。
-- `upload_artifact` 支持 `type=none`（读会话工作区，拒绝路径中任何 symlink）和 `openai_hosted`（经沙箱文件桥流式读取，受桥的 4 MiB 文件上限约束）；单文件上限 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES`（默认 100 MiB），超限 `413 request_too_large`（工具错误 HTTP 200 + `isError:true`）。可选 `idempotency_key` 在会话内唯一，重放返回 `replayed:true`；`metadata` 是 ≤8 KiB 的 JSON 对象；落库前写入 `PERI_SWARM_ARTIFACT_STAGING_DIR` 暂存并计算 SHA-256。内部端点不在部署 Bearer 门禁内，入口层须像其它 `/v1/internal/` 路径一样拒绝公网访问。
+- 未配置 artifact 后端时四条路由 `503 storage_unavailable`，也不注入 `swarm_artifacts` MCP。上传没有 REST 路由：配置了后端（且有签名密钥）的会话在 `session/new` 和 `session/resume` 注入内部 HTTP MCP `swarm_artifacts`（HTTP，`POST /v1/internal/artifacts/mcp`，按会话 Bearer 令牌，JSON body ≤1 MiB，独立回环端口）。当前 ACP 默认延迟加载 `mcp__swarm_artifacts__upload_artifact`（直接使用裸名需配套 [#808](https://github.com/KonghaYao/peri/pull/808)）；调用方不得声明保留名 `workspace`、`peri`、`swarm_artifacts`（ASCII 大小写不敏感 → `409 identity_conflict`，仅相似名可用）。
+- `upload_artifact` 支持 `type=none`（读会话工作区，拒绝路径中任何 symlink）和 `openai_hosted`（经沙箱文件桥流式读取）；单文件上限 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES`（默认 100 MiB），超限 `request_too_large`（工具错误 HTTP 200 + `isError:true`）。可选 `idempotency_key` 在会话内唯一，重放返回 `replayed:true`；`metadata` 是 ≤8 KiB 的 JSON 对象；落库前写入 `PERI_SWARM_ARTIFACT_STAGING_DIR` 暂存并计算 SHA-256。内部端点不在部署 Bearer 门禁内，入口层须像其它 `/v1/internal/` 路径一样拒绝公网访问。
 - 存储：状态库 schema v5 的 `swarm_artifacts`（9 列）存元数据与 `sha256`；blob 写入 `fs` 根目录或 S3 的 CAS 键 `aa/bb/<sha256 余 60 位>`。详细路由、查询参数、错误码与 MCP 方法见[集成参考](../docs/reference/swarm-agent-integration.md) §2.7 与 §8.6。
 
 ### environments
@@ -935,7 +937,7 @@ stateDiagram-v2
   `logical-env-state-*` 遗留绑定由运营分别核实无会话引用、且服务返回 `404 sandbox_not_found`
   后，再用新 DELETE 清理；本变更不直接修改部署数据。
 - 会话 artifacts 没有 REST 上传路由：只有配置了 artifact 后端（且网关能取到内部端点与
-  签名密钥）的会话才注入内部 system MCP `swarm_artifacts`，其唯一工具 `upload_artifact`
+  签名密钥）的会话才注入内部 HTTP MCP `swarm_artifacts`，其唯一工具 `upload_artifact`
   是唯一写入口；未配置时四条 REST 路由 `503 storage_unavailable`。内部 MCP 端点
   `POST /v1/internal/artifacts/mcp` 不在部署 Bearer 门禁内，部署入口（nginx 等）须拒绝
   `/v1/internal/` 公网访问；按会话令牌由部署 API key 派生，有效期内同一秒签发的令牌相同
@@ -947,8 +949,7 @@ stateDiagram-v2
   `environment_id` 取会话当前投影（过滤不同值返回 `200` 空页）；`/content` 的 `Range`/
   `ETag`/`If-None-Match` 是 Peri 扩展。`upload_artifact` 失败在 JSON-RPC 内以 HTTP `200`
   + `isError:true` 返回；成功 `structuredContent` 在官方字段外多一个 `replayed`。对
-  `openai_hosted` 经沙箱文件桥读取时受桥的 4 MiB 文件上限约束（`413 request_too_large`、
-  `maxBytes=4194304`），低于 artifacts 的 `max_file_bytes` 默认值；`type=none` 拒绝路径中任何
+  `openai_hosted` 的流式读取同样遵守 artifacts 单文件上限。`type=none` 拒绝路径中任何
   symlink。
 - `check-config` 会解析并拒绝非法的 `PERI_SWARM_ARTIFACT_*` 配置，但报告没有 artifacts
   能力字段，`--probe` 也不探测 blob 后端。

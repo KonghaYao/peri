@@ -61,38 +61,16 @@ pub(super) const INDEXES: [IndexSpec; 3] = [
     },
 ];
 
-const CHECK_CONSTRAINTS: [(&str, &[&str]); 7] = [
-    (
-        "swarm_artifacts_name_check",
-        &["octet_length(name) >= 1", "octet_length(name) <= 255"],
-    ),
-    (
-        "swarm_artifacts_sha256_check",
-        &["sha256 ~ '^[0-9a-f]{64}$'"],
-    ),
-    (
-        "swarm_artifacts_metadata_json_check",
-        &["jsonb_typeof(metadata_json) = 'object'"],
-    ),
-    (
-        "swarm_artifacts_source_check",
-        &["char_length(source) >= 1", "char_length(source) <= 64"],
-    ),
-    ("swarm_artifacts_created_at_check", &["created_at >= 0"]),
-    // `expires_at` compares with `created_at`, so PostgreSQL promotes this
-    // column CHECK to a table constraint named `<table>_check`.
-    (
-        "swarm_artifacts_check",
-        &["expires_at IS NULL", "expires_at >= created_at"],
-    ),
-    (
-        "swarm_artifacts_idempotency_key_check",
-        &[
-            "idempotency_key IS NULL",
-            "char_length(idempotency_key) >= 1",
-            "char_length(idempotency_key) <= 128",
-        ],
-    ),
+// Compare the complete pg_get_constraintdef output, including grouping,
+// operators and casts. The same fragments joined by OR can be a tautology.
+const CHECK_CONSTRAINTS: [(&str, &str); 7] = [
+    ("swarm_artifacts_name_check", "CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 255)))"),
+    ("swarm_artifacts_sha256_check", "CHECK ((sha256 ~ '^[0-9a-f]{64}$'::text))"),
+    ("swarm_artifacts_metadata_json_check", "CHECK ((jsonb_typeof(metadata_json) = 'object'::text))"),
+    ("swarm_artifacts_source_check", "CHECK (((char_length(source) >= 1) AND (char_length(source) <= 64)))"),
+    ("swarm_artifacts_created_at_check", "CHECK ((created_at >= 0))"),
+    ("swarm_artifacts_check", "CHECK (((expires_at IS NULL) OR (expires_at >= created_at)))"),
+    ("swarm_artifacts_idempotency_key_check", "CHECK (((idempotency_key IS NULL) OR ((char_length(idempotency_key) >= 1) AND (char_length(idempotency_key) <= 128))))"),
 ];
 
 /// Ignore whitespace outside SQL string literals. Literal content is
@@ -314,16 +292,13 @@ pub(super) async fn verify_constraints(
             "missing or invalid v5 constraints on swarm_artifacts".into(),
         ));
     }
-    for (name, fragments) in CHECK_CONSTRAINTS {
+    for (name, expected) in CHECK_CONSTRAINTS {
         let Some((_, definition)) = actual.iter().find(|(found, _)| found == name) else {
             return Err(SwarmStateError::Schema(format!(
                 "missing or invalid v5 constraint: {name}"
             )));
         };
-        if !fragments
-            .iter()
-            .all(|fragment| definition.contains(&compact(fragment)))
-        {
+        if definition != &compact(expected) {
             return Err(SwarmStateError::Schema(format!(
                 "missing or invalid v5 constraint: {name}"
             )));

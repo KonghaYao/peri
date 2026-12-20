@@ -150,3 +150,67 @@ async fn a_missing_stop_report_is_not_success_if_the_generation_remains() {
         .expect_err("a retained generation is not closed");
     assert!(error.to_string().contains("1 resident"));
 }
+
+#[tokio::test]
+async fn artifact_listener_is_loopback_only_and_separate_from_gateway_routes() {
+    use crate::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
+    use crate::service::{InMemorySwarmService, ServiceConfig};
+    use crate::store::MemorySwarmStore;
+    use std::sync::Arc;
+    let workspace = tempfile::tempdir().unwrap();
+    let config = SwarmConfig::from_env_map(|name| match name {
+        API_KEY_ENV => Some("internal-test-key".to_owned()),
+        WORKSPACE_ROOT_ENV => Some(workspace.path().to_string_lossy().into_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let service =
+        InMemorySwarmService::new(Arc::new(MemorySwarmStore::new()), ServiceConfig::default());
+    let state = super::AppState::new(Arc::new(service), Arc::new(config));
+    let (tcp, addr) = super::bind_listener(([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    assert!(addr.ip().is_loopback());
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(super::vaults::serve_gateway(
+        tcp,
+        super::artifact_router(state.clone()),
+        None,
+        shutdown.clone(),
+    ));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let path = crate::artifacts::mcp::ROUTE_PATH;
+    assert_eq!(
+        client
+            .post(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+
+    use tower::ServiceExt;
+    let request = axum::http::Request::post(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(
+        super::gateway_router(state)
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}

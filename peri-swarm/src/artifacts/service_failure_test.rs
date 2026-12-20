@@ -74,6 +74,11 @@ async fn blob_and_store_failures_map_to_storage_unavailable() {
         assert_storage_unavailable(&error);
     }
 
+    fixture
+        .service
+        .delete(&logical("agent-a"), "art_corrupt")
+        .await
+        .expect("remove corrupt row");
     // Any failing stat fails the whole page, including the valid row.
     let error = fixture
         .service
@@ -85,6 +90,15 @@ async fn blob_and_store_failures_map_to_storage_unavailable() {
         .expect_err("list with missing blob");
     assert_storage_unavailable(&error);
 
+    seed_blob(&fixture, b"missing blob");
+    fixture
+        .service
+        .list(
+            &logical("agent-a"),
+            &window(ItemOrder::Desc, None, 20, None),
+        )
+        .await
+        .expect("healthy page before isolated stat outage");
     // An unavailable blob store is also a 503, never a partial page.
     fixture.blobs.stat_unavailable.store(true, Ordering::SeqCst);
     let error = fixture
@@ -228,4 +242,15 @@ async fn store_read_failures_map_to_storage_unavailable() {
     ] {
         assert_storage_unavailable(&error);
     }
+}
+
+#[test]
+fn storage_source_is_retained_outside_the_public_error() {
+    use std::error::Error;
+    let error = super::store_error(
+        "create_artifact",
+        crate::store::StoreError::Unavailable("backend down".into()),
+    );
+    assert_storage_unavailable(&error);
+    assert!(error.source().unwrap().to_string().contains("backend down"));
 }

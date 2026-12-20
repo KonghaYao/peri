@@ -258,7 +258,8 @@ Bearer 校验先于一切，未带/错误 → `401 unauthorized`。路径参数 
   `aa/bb/<sha256 余 60 位十六进制>`），可能被其他 artifact 行复用；没有 GC 或 TTL，`expires_at`
   当前恒为 `null`。删除后 get / delete / content 都是 `404 unknown_artifact`，列表不再包含。
 - content 响应：完整读取 `200`，带 `content-type: application/octet-stream`、
-  `accept-ranges: bytes`、`etag: "<sha256>"` 与 `content-length`。单区间
+  `accept-ranges: bytes`、`etag: "<sha256>"` 与 `content-length`。若带 `If-Range`，只有单个
+  强 ETag 与当前值完全一致时才解析区间。弱标签、日期、重复值或不匹配时返回完整内容。单区间
   `Range: bytes=a-b` / `bytes=a-` / `bytes=-n` → `206`，带 `content-range: bytes a-b/size`；
   越界、反向、非 `bytes` 单位、重复 `Range` 头或多区间 → `416 invalid_range`（普通 JSON 错误
   信封）。`If-None-Match` 是 Peri 扩展：`*`、精确强 ETag、`W/` 弱 ETag 或逗号列表命中当前
@@ -267,8 +268,10 @@ Bearer 校验先于一切，未带/错误 → `401 unauthorized`。路径参数 
 
 #### 2.7.2 内部 MCP 端点与 `upload_artifact`
 
-路由是 `POST /v1/internal/artifacts/mcp`，挂在根
-router（不属于部署 Bearer 门禁），由独立中间件校验按会话 token，body 上限 1 MiB（§1.5）。
+网关为 `POST /v1/internal/artifacts/mcp` 单独监听 `127.0.0.1` 的动态端口，仅向本进程的
+ACP 宿主提供地址。主监听器无此路由，启用 Vault TLS 时内部回环仍走 HTTP。内部路由单独校验
+会话 token，body 上限 1 MiB（§1.5）。嵌入式调用者若使用 `build_router` 合并了两组路由，
+须限制该监听器的访问范围。
 非 `POST` 由 axum 返回无 JSON 信封的 `405`；其它未注册的 `/v1/internal/...` 路径落到根
 fallback 返回 `404`。默认部署的 nginx 对 `/v1/internal/` 一律拒绝
 （`deploy/config/nginx/default.conf`）。
@@ -304,7 +307,7 @@ fallback 返回 `404`。默认部署的 nginx 对 `/v1/internal/` 一律拒绝
   按 `/` 分段不能有空段、`.` 或 `..`。
 - `name`：artifact 名，1..=255 字节且不含控制字符；缺省为 `path` 的文件 basename。
 - `source`：1..=64 字符且不含控制字符，缺省 `upload`。
-- `metadata`：JSON 对象，序列化后 ≤8 KiB（8192 字节）；非对象 → `-32602`。
+- `metadata`：JSON 对象，键和字符串值均不得含 U+0000，序列化后 ≤8 KiB（8192 字节）；非对象 → `-32602`。
 - `idempotency_key`：1..=128 字符且不含控制字符。
 
 参数形状错误（缺 `path`、字段类型不对、未知参数）由 JSON-RPC `-32602` 拒绝；取值非法
@@ -312,15 +315,14 @@ fallback 返回 `404`。默认部署的 nginx 对 `/v1/internal/` 一律拒绝
 
 读取来源按会话环境类型区分：
 
-- `type=none`：读取会话 `cwd` 下的宿主文件。网关规范化 `cwd` 并逐段检查，任一路径分量是
+- `type=none`：读取会话 `cwd` 下的宿主文件。网关逐段打开路径并从已验证的文件句柄读取，任一路径分量是
   symlink、目标不是普通文件、越出 `cwd`、缺失或不可访问 → 工具错误 `invalid_input`。
 - `openai_hosted`：只把清理后的工作区相对路径交给绑定沙箱的文件桥（经
   `download_environment_file`），**不在宿主解析 `cwd`**。未绑定环境 → `invalid_input`；
-  绑定未知或沙箱丢失 → `unknown_environment`（沙箱丢失时 `details.reason="sandbox_not_found"`）；
-  沙箱不可达 → `sandbox_bridge_unavailable`；沙箱返回 404 → `invalid_input`（文件不存在）；
-  沙箱返回 413（沙箱内联文件上限 4 MiB，`MAX_ENVIRONMENT_FILE_BYTES`）→ `request_too_large`
-  （`details={field:"path", maxBytes:4194304}`）；沙箱 400/409 → `invalid_input`（`details.reason`
-  保留上游码）；其他 5xx 或无效响应 → `sandbox_bridge_unavailable`。
+  绑定未知或沙箱丢失 → `unknown_environment`。沙箱 400、404、409 → `invalid_input`，
+  413 → `request_too_large`。沙箱不可达、其他 5xx 或无效响应 → `sandbox_bridge_unavailable`。
+  工具错误的 `structuredContent.error` 仅含 `code` 与 `message`。流式读取不受内联创建文件的
+  4 MiB 限制。
 
 上传把字节流写入 `PERI_SWARM_ARTIFACT_STAGING_DIR` 的暂存文件并计算 SHA-256，超过
 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES` 立即 `request_too_large`（`artifact body exceeds {limit} bytes`），
@@ -355,11 +357,11 @@ blob 字节在 OpenDAL 后端：`fs` 根目录或 S3 兼容桶，CAS 键为
 而不设 BACKEND 是启动配置错误。`fs` 需要绝对专用的 `PERI_SWARM_ARTIFACT_ROOT`（可选
 `PERI_SWARM_ARTIFACT_STAGING_DIR`，默认 `<root>/.staging`）；`s3` 需要构建 feature
 `artifacts-s3` 与 `PERI_SWARM_ARTIFACT_S3_BUCKET` / `PERI_SWARM_ARTIFACT_S3_REGION` /
-`PERI_SWARM_ARTIFACT_STAGING_DIR` 等，凭据通过变量名选择器读取，不进入日志或错误。
+`PERI_SWARM_ARTIFACT_STAGING_DIR` 等。自定义 S3 端点只允许 HTTPS，凭据通过变量名选择器读取，不进入日志或错误。
 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES` 默认 100 MiB（`1..=1 GiB`），
 `PERI_SWARM_ARTIFACT_READ_CONCURRENCY` 默认 8（`1..=64`），`PERI_SWARM_ARTIFACT_IO_TIMEOUT_MS`
 默认 10000（`1..=120000`）。网关注入 `swarm_artifacts` 还要求 internal base URL（监听实际
-端口）与由部署 API key 派生的签名密钥；Mini 启动器固定 `fs` 后端到 `<数据目录>/artifacts`
+端口）与由部署 API key 派生的签名密钥；`scripts/mini.py` 固定 `fs` 后端到 `<数据目录>/artifacts`
 （见 [本机启动](swarm-mini.md)）。
 
 ## 3. 创建会话
@@ -1008,8 +1010,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 - **可构造性证明**：`agent.tools: []`（或省略）、`environment.type: none` 且部署未配置
   artifact 后端时，会话没有 workspace MCP、没有调用方声明的 server，也不注入
   `swarm_artifacts`；`session/new` 的 `mcpServers` 键被整体省略。再叠加部署闭包，可执行
-  工具集为**空**。配置了 artifact 后端时网关仍只注入内部 `swarm_artifacts`（暴露裸工具名
-  `upload_artifact`，§2.7.2、§8.6）。`allowed_tools: []` 是 server 级 deny-all：server
+  工具集为**空**。配置了 artifact 后端时网关仍只注入内部 `swarm_artifacts`（工具可见性见 §8.6）。`allowed_tools: []` 是 server 级 deny-all：server
   仍连接、仍发现，但没有可执行工具（§8.4）。
 - **拒绝原因只在写路径可见**：部署不支持的官方字段（`multi_agent.enabled`、
   `reasoning`、`service_tier`、`text`、`compaction.async`、`experimental.time_awareness`）
@@ -1031,10 +1032,13 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
   `409 identity_conflict`，`details` 为 `{field:"<声明路径>.server_label", serverLabel,
   reason:"reserved_server_label"}`；仅相似名（如 `swarm_artifacts_backup`）可用
   （`peri-swarm/src/service/agents.rs`、`peri-swarm/src/http/request/mcp.rs`）。
-- ACP 侧只放行**精确小写** `swarm_artifacts` 的 HTTP 条目，并把它注册为 system MCP，只暴露
-  direct 裸工具名 `upload_artifact`（无 `mcp__` 前缀，§8.4）；大小写变体、非 HTTP、空名与
-  重复名均以 `-32602` 拒绝。内部 workspace 条目仍叫 `workspace`；`swarm_artifacts` 条目不
-  携带 `allowed_tools` / `require_approval`。
+- 当前 Swarm 发送普通 HTTP 条目。仅识别 `workspace` 的 ACP 会将其作为普通延迟加载的 MCP，
+  工具名为 `mcp__swarm_artifacts__upload_artifact`。要直接调用裸名 `upload_artifact`，
+  应配套部署支持该 system MCP 的 ACP（[PR #808](https://github.com/KonghaYao/peri/pull/808)）。
+- 恢复时跳过旧会话中与 `swarm_artifacts` 同名的调用方声明（含大小写变体），记录告警，
+  保留数据库原值及其他声明。需要继续使用该外部服务时，请换名后更新会话工具配置。
+- 令牌剩余有效期不足一小时或已到期时，下次交互会尝试重建空闲宿主并重新签发。
+  已运行的 turn、审批及后台任务会推迟替换。跨过期时间的在途任务可能遇到 `401`。
 
 ## 9. 错误与重试
 
@@ -1291,9 +1295,8 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
   token 字符串；会话删除后 token 在过期前仍能通过签名校验，但会话行不存在时工具返回
   `unknown_agent`。默认部署 nginx 对 `/v1/internal/` 一律拒绝
   （`deploy/config/nginx/default.conf`），自建反代需要同样拒绝该路径。
-- hosted 会话的 `upload_artifact` 经沙箱文件桥流式读取工作区相对路径，受沙箱内联文件的
-  4 MiB 上限约束（`details.maxBytes=4194304`；与 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES` 默认
-  100 MiB 分别独立）；`type=none` 只读会话 `cwd` 下的普通文件并拒绝任何路径分量是 symlink。
+- hosted 会话经沙箱文件桥流式读取，和 `type=none` 一样受 `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES`
+  限制（默认 100 MiB）。`type=none` 只读会话 `cwd` 下的普通文件并拒绝路径中的 symlink。
   上传与 REST 都不会解析宿主 `cwd` 来读取 hosted 工作区；hosted 路径的沙箱侧规则（如保留
   目录）由沙箱服务判定。
 - `check-config` 会解析并拒绝非法的 `PERI_SWARM_ARTIFACT_*` 配置，但报告字段没有 artifacts

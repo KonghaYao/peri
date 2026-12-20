@@ -131,3 +131,25 @@ fn configuration_debug_redacts_the_artifact_mcp_key_and_base_url() {
     assert!(debug.contains("internal_base_url_configured: true"));
     assert!(debug.contains("artifact_mcp_key: Some(\"<redacted>\")"));
 }
+
+#[test]
+fn legacy_artifact_labels_are_excluded_before_approval_and_acp_setup() {
+    use crate::domain::McpToolSpec;
+    let mut tools: Vec<_> = [
+        "first",
+        "swarm_artifacts",
+        "Swarm_Artifacts",
+        "swarm_artifacts_backup",
+    ]
+    .into_iter()
+    .map(|name| McpToolSpec::new(name, "https://example.test/mcp"))
+    .collect();
+    AcpSwarmService::filter_legacy_artifacts(&logical_id(), &mut tools);
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.server_label.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "swarm_artifacts_backup"]
+    );
+}

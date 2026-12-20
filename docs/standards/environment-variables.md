@@ -186,7 +186,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_ARTIFACT_ROOT`、`PERI_SWARM_ARTIFACT_STAGING_DIR` | `fs` 必填 `ROOT`：绝对、专用目录，不能含 NUL 或 `..`，不能是文件系统根。`STAGING_DIR` 在 `fs` 缺省 `<root>/.staging`，在 `s3` 必填；路径校验规则同 `ROOT`。 | 同上 |
 | `PERI_SWARM_ARTIFACT_MAX_FILE_BYTES`、`PERI_SWARM_ARTIFACT_READ_CONCURRENCY`、`PERI_SWARM_ARTIFACT_IO_TIMEOUT_MS` | 单次上传上限，默认 100 MiB（`104857600`），有效 `1..=1073741824`；artifact 列表页实时 `stat` 并发，默认 `8`，`1..=64`；单次 blob 操作超时毫秒，默认 `10000`，`1..=120000`。非整数、零或越界拒绝启动。 | 同上 |
 | `PERI_SWARM_ARTIFACT_S3_BUCKET`、`PERI_SWARM_ARTIFACT_S3_REGION` | `s3` 后端必填。取值必须非空且不含空白或控制字符；bucket ≤255 字符，region ≤64 字符。 | 同上 |
-| `PERI_SWARM_ARTIFACT_S3_ENDPOINT`、`PERI_SWARM_ARTIFACT_S3_PREFIX`、`PERI_SWARM_ARTIFACT_S3_FORCE_PATH_STYLE` | 可选。ENDPOINT 须是带 host 的 `http`/`https` URL，不允许内嵌凭据、query 或 fragment；PREFIX 去除首尾 `/` 后各段不能为空、`.` 或 `..`（空串等于未设置）；FORCE_PATH_STYLE 默认 `true`，接受 `1/true/yes/on` 与 `0/false/no/off`，非法值拒绝启动。 | 同上 |
+| `PERI_SWARM_ARTIFACT_S3_ENDPOINT`、`PERI_SWARM_ARTIFACT_S3_PREFIX`、`PERI_SWARM_ARTIFACT_S3_FORCE_PATH_STYLE` | 可选。ENDPOINT 须是带 host 的 `https` URL，不允许内嵌凭据、query 或 fragment；PREFIX 去除首尾 `/` 后各段不能为空、`.` 或 `..`（空串等于未设置）；FORCE_PATH_STYLE 默认 `true`，接受 `1/true/yes/on` 与 `0/false/no/off`，非法值拒绝启动。 | 同上 |
 | `PERI_SWARM_ARTIFACT_S3_ACCESS_KEY_ID_ENV`、`PERI_SWARM_ARTIFACT_S3_SECRET_ACCESS_KEY_ENV`、`PERI_SWARM_ARTIFACT_S3_SESSION_TOKEN_ENV` | 凭据**变量名**选择器而非凭据值。缺省分别指向 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`（两者必须不同），session token 选择器可选。选择器须是合法环境变量名（`[A-Za-z_][A-Za-z0-9_]*`），不能指向上述任一 `PERI_SWARM_ARTIFACT_*` 配置变量；目标变量必填（token 可选），取值必须非空且不含空白或控制字符。选择器与取值不写入 `Debug` 或错误文本。 | 同上 |
 
 ## Swarm 网关维护
