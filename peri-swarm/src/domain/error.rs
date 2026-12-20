@@ -24,16 +24,10 @@ pub enum ErrorKind {
     RangeNotSatisfiable,
 }
 
-// Retain the source for internal callers while keeping request logging and
-// public response formatting independent of backend paths and credentials.
-#[derive(Clone)]
+// Internal Debug and source chains retain the backend error. Public responses
+// use only the controlled message, error code and details.
+#[derive(Clone, Debug)]
 struct Diagnostic(std::sync::Arc<dyn std::error::Error + Send + Sync>);
-
-impl std::fmt::Debug for Diagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
 
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

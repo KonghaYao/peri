@@ -809,3 +809,44 @@ async fn a_write_that_never_reaches_commit_is_rolled_back() {
     store.close().await.expect("close");
     fixture.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn artifact_writes_and_replays_are_bound_to_the_same_root() {
+    use crate::store::ArtifactStore;
+    let fixture = TestSchema::create_required().await;
+    let store = fixture.store().await;
+    let session = session("logical-1", "/workspace/a");
+    store.swarm_upsert_session(session.clone()).await.unwrap();
+    let row = crate::domain::ArtifactRow {
+        artifact_id: "art_guard".into(),
+        logical_id: session.logical_id.clone(),
+        name: "test".into(),
+        sha256: "a".repeat(64),
+        metadata: Default::default(),
+        source: "upload".into(),
+        created_at: 1,
+        expires_at: None,
+        idempotency_key: Some("key".into()),
+    };
+    assert!(matches!(
+        store.create_artifact("old", row.clone()).await,
+        Err(StoreError::NotFound(_))
+    ));
+    store
+        .create_artifact(&session.root_session_id, row)
+        .await
+        .unwrap();
+    assert!(store
+        .get_artifact_by_idempotency("logical-1", "old", "key")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_artifact_by_idempotency("logical-1", &session.root_session_id, "key")
+        .await
+        .unwrap()
+        .is_some());
+    store.close().await.unwrap();
+    fixture.close().await;
+}

@@ -691,7 +691,7 @@ impl AcpSwarmService {
             instructions: spec.instructions,
             mcp_tools: spec.mcp_tools,
             workspace: spec.workspace,
-            artifacts_mcp: self.artifacts_mcp(spec.logical_id),
+            artifacts_mcp: self.artifacts_mcp(spec.logical_id, &spec.root_session_id),
             root_session_id: spec.root_session_id,
             session_resources: self.session_resources.as_ref().map(Arc::clone),
         }
@@ -700,7 +700,11 @@ impl AcpSwarmService {
     /// Mint a fresh per-session artifact token for one host attach. Injection
     /// requires an artifact backend, the gateway's reachable internal base URL
     /// and the deployment-derived signing key.
-    fn artifacts_mcp(&self, logical_id: &LogicalId) -> Option<ArtifactsMcpBinding> {
+    fn artifacts_mcp(
+        &self,
+        logical_id: &LogicalId,
+        root_session_id: &str,
+    ) -> Option<ArtifactsMcpBinding> {
         self.config.artifacts.as_ref()?;
         let base = self.config.internal_base_url.as_deref()?;
         let Some(key) = self.config.artifact_mcp_key.as_ref() else {
@@ -716,7 +720,7 @@ impl AcpSwarmService {
                 base.trim_end_matches('/'),
                 crate::artifacts::mcp::ROUTE_PATH
             ),
-            token: key.mint(logical_id),
+            token: key.mint(logical_id, root_session_id),
         })
     }
 

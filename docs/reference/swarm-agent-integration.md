@@ -279,10 +279,13 @@ fallback 返回 `404`。默认部署的 nginx 对 `/v1/internal/` 一律拒绝
 - 鉴权：必须恰好一个 `Authorization: Bearer <token>`；缺失、重复、`Basic` 或 token 含空白
   → `401` JSON `{error:{type:"authentication_error", code:"unauthorized", message:"missing or invalid artifact token"}}`
   并附 `WWW-Authenticate: Bearer`。Token 形如 `v1.<b64url payload>.<b64url signature>`，
-  payload 为 `{v, sid, iat, exp, scope:"artifact:write"}`，HMAC-SHA256 密钥由部署 API key
+  payload 为 `{v, sid, root, iat, exp, scope:"artifact:write"}`，HMAC-SHA256 密钥由部署 API key
   经域标签 `peri-swarm/artifact-mcp-secret/v1` 派生：部署 API key 本身不能通过校验，其他部署
   签发的 token 也不行。TTL 为 7 天（`604800` 秒）；过期、篡改、畸形与 `iat` 超前 300 秒以上
   都返回同一个 `401`。会话身份只取自 token claims，JSON-RPC 参数不能选择会话。
+  `sid` 是逻辑会话 ID，`root` 是签发时的根会话 ID。缺少 `root` 的旧令牌无效。
+  上传前核对根会话，写入和幂等重试也按根会话校验。删除后复用同一逻辑 ID 时，
+  旧令牌无法读取新工作区，调用上传工具会返回 `unknown_agent`。
 - 协议：无状态 Streamable HTTP JSON-RPC 2.0，纯 JSON（`content-type: application/json`），
   没有 SSE 与 `Mcp-Session-Id`。有 `id`（`null`/字符串/数字）的消息返回 `200` JSON；无 `id`
   的通知（含 `notifications/initialized` 与未知通知）返回 `202` 空 body。`jsonrpc` 必须为
@@ -1038,7 +1041,8 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 - 恢复时跳过旧会话中与 `swarm_artifacts` 同名的调用方声明（含大小写变体），记录告警，
   保留数据库原值及其他声明。需要继续使用该外部服务时，请换名后更新会话工具配置。
 - 令牌剩余有效期不足一小时或已到期时，下次交互会尝试重建空闲宿主并重新签发。
-  已运行的 turn、审批及后台任务会推迟替换。跨过期时间的在途任务可能遇到 `401`。
+  已运行的 turn、审批及后台任务会推迟替换。Mini 的定时任务活跃或状态无法确认时也会推迟。
+  跨过期时间的在途任务可能遇到 `401`。
 
 ## 9. 错误与重试
 

@@ -160,6 +160,29 @@ fn timed_stream(stream: opendal::FuturesBytesStream, io_timeout: Duration) -> Bl
     ))
 }
 
+// OpenDAL needs an explicit abort to remove an unpublished file or cancel
+// multipart uploads. Dropping the request can interrupt any await below.
+struct PendingWrite {
+    writer: Option<opendal::Writer>,
+    timeout: Duration,
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        let Some(mut writer) = self.writer.take() else {
+            return;
+        };
+        let timeout = self.timeout;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = timed(timeout, "abort", writer.abort()).await {
+                    tracing::warn!(?error, "could not abort unfinished artifact write");
+                }
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl ArtifactBlobStore for OpenDalBlobs {
     async fn stat(&self, key: &str) -> Result<BlobStat, BlobError> {
@@ -186,7 +209,12 @@ impl ArtifactBlobStore for OpenDalBlobs {
         let mut file = tokio::fs::File::open(path)
             .await
             .map_err(|error| BlobError::Unavailable(format!("open staging file: {error}")))?;
-        let mut writer = timed(self.io_timeout, "writer_with", self.operator.writer(key)).await?;
+        let writer = timed(self.io_timeout, "writer_with", self.operator.writer(key)).await?;
+        let mut pending = PendingWrite {
+            writer: Some(writer),
+            timeout: self.io_timeout,
+        };
+        let writer = pending.writer.as_mut().expect("writer pending until close");
         let mut buffer = vec![0_u8; CHUNK_BYTES];
         loop {
             let read = tokio::time::timeout(self.io_timeout, file.read(&mut buffer))
@@ -197,26 +225,11 @@ impl ArtifactBlobStore for OpenDalBlobs {
                 break;
             }
             let chunk = Bytes::copy_from_slice(&buffer[..read]);
-            match tokio::time::timeout(self.io_timeout, writer.write(chunk)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    let _ = writer.abort().await;
-                    return Err(classify(error));
-                }
-                Err(_) => {
-                    let _ = writer.abort().await;
-                    return Err(BlobError::Unavailable("blob write timed out".to_owned()));
-                }
-            }
+            timed(self.io_timeout, "write", writer.write(chunk)).await?;
         }
-        match tokio::time::timeout(self.io_timeout, writer.close()).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(classify(error)),
-            Err(_) => {
-                let _ = writer.abort().await;
-                Err(BlobError::Unavailable("blob close timed out".to_owned()))
-            }
-        }
+        timed(self.io_timeout, "close", writer.close()).await?;
+        pending.writer = None;
+        Ok(())
     }
 
     async fn open(&self, key: &str, range: Option<BlobRange>) -> Result<BlobStream, BlobError> {

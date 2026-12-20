@@ -253,4 +253,5 @@ fn storage_source_is_retained_outside_the_public_error() {
     );
     assert_storage_unavailable(&error);
     assert!(error.source().unwrap().to_string().contains("backend down"));
+    assert!(format!("{error:?}").contains("backend down"));
 }

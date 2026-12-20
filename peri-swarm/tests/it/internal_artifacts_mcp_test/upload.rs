@@ -389,3 +389,22 @@ async fn artifact_too_large_maps_to_a_tool_error() {
     assert_eq!(ok["size_bytes"], json!(4));
     assert_eq!(ok["path"], json!("ok.bin"));
 }
+
+#[tokio::test]
+async fn reused_logical_id_rejects_the_deleted_roots_token() {
+    let h = harness();
+    let cwd = seed_none_session(&h, "agent-a").await;
+    let old = token_for(&h, "agent-a");
+    h.store.swarm_delete_session("agent-a").await.unwrap();
+    let mut successor = session_row("agent-a", cwd.to_str().unwrap(), EnvironmentRef::none());
+    successor.root_session_id = "replacement".into();
+    h.store.swarm_upsert_session(successor).await.unwrap();
+    write_file(&cwd, "report", b"new session");
+    let args = json!({"path":"report"});
+    let rejected = tool_call(&h, old.as_str(), args.clone()).await;
+    assert_tool_error(&rejected, "unknown_agent");
+    assert!(artifact_list(&h, "agent-a").await.is_empty());
+    let current = h.key.mint(&logical_id("agent-a"), "replacement");
+    let result = tool_call(&h, current.as_str(), args).await;
+    assert_eq!(success_result(&result)["size_bytes"], 11);
+}

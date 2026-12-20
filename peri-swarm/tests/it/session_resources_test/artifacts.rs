@@ -127,17 +127,20 @@ async fn seed_row(
     h.store
         .swarm_artifacts()
         .expect("artifacts port")
-        .create_artifact(ArtifactRow {
-            artifact_id: artifact_id.to_owned(),
-            logical_id: logical_id.to_owned(),
-            name: name.to_owned(),
-            sha256: sha256.to_owned(),
-            metadata: serde_json::Map::new(),
-            source: "upload".to_owned(),
-            created_at,
-            expires_at: None,
-            idempotency_key: None,
-        })
+        .create_artifact(
+            &format!("root-{logical_id}"),
+            ArtifactRow {
+                artifact_id: artifact_id.to_owned(),
+                logical_id: logical_id.to_owned(),
+                name: name.to_owned(),
+                sha256: sha256.to_owned(),
+                metadata: serde_json::Map::new(),
+                source: "upload".to_owned(),
+                created_at,
+                expires_at: None,
+                idempotency_key: None,
+            },
+        )
         .await
         .expect("seed artifact row");
 }

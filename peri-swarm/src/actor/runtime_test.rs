@@ -464,7 +464,7 @@ fn a_workspace_binding_without_outer_token_omits_authorization() {
 fn artifacts_binding() -> (ArtifactsMcpBinding, String) {
     let key = crate::artifacts::ArtifactMcpKey::derive_from_secret(b"runtime-test-secret");
     let logical_id = crate::domain::LogicalId::parse("agent-runtime").expect("logical id");
-    let token = key.mint(&logical_id);
+    let token = key.mint(&logical_id, "root-a");
     let rendered = token.as_str().to_owned();
     (
         ArtifactsMcpBinding {

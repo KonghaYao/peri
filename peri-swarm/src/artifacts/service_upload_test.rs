@@ -255,7 +255,7 @@ async fn artifact_ids_are_unique_across_sessions() {
         .await;
     let result = fixture
         .store
-        .create_artifact(row("agent-b", "art_shared", "b", &sha, 11))
+        .create_artifact("root-agent-b", row("agent-b", "art_shared", "b", &sha, 11))
         .await;
     assert!(matches!(result, Err(StoreError::Conflict(_))));
     assert!(fixture.stored("agent-b", "art_shared").await.is_none());

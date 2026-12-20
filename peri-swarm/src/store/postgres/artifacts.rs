@@ -24,7 +24,8 @@ use crate::store::{ArtifactStore, StoreError};
 const INSERT_ARTIFACT_SQL: &str = "INSERT INTO swarm_artifacts (
     artifact_id, logical_id, name, sha256, metadata_json, source, created_at,
     expires_at, idempotency_key)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
+SELECT $1, logical_id, $3, $4, $5, $6, $7, $8, $9 FROM swarm_sessions
+WHERE logical_id = $2 AND root_session_id = $10 FOR KEY SHARE";
 
 const SELECT_ARTIFACT_SQL: &str = "SELECT artifact_id, logical_id, name, sha256, metadata_json,
         source, created_at, expires_at, idempotency_key
@@ -33,7 +34,8 @@ const SELECT_ARTIFACT_SQL: &str = "SELECT artifact_id, logical_id, name, sha256,
 const SELECT_ARTIFACT_BY_IDEMPOTENCY_SQL: &str =
     "SELECT artifact_id, logical_id, name, sha256, metadata_json, source, created_at, expires_at,
         idempotency_key
-     FROM swarm_artifacts WHERE logical_id = $1 AND idempotency_key = $2";
+     FROM swarm_artifacts WHERE logical_id = $1 AND idempotency_key = $2
+       AND EXISTS (SELECT 1 FROM swarm_sessions WHERE logical_id = $1 AND root_session_id = $3)";
 
 const DELETE_ARTIFACT_SQL: &str =
     "DELETE FROM swarm_artifacts WHERE logical_id = $1 AND artifact_id = $2";
@@ -122,7 +124,11 @@ impl SwarmStateStore {
 
 #[async_trait]
 impl ArtifactStore for SwarmStateStore {
-    async fn create_artifact(&self, row: ArtifactRow) -> Result<(), StoreError> {
+    async fn create_artifact(
+        &self,
+        root_session_id: &str,
+        row: ArtifactRow,
+    ) -> Result<(), StoreError> {
         let metadata = Value::Object(row.metadata.clone());
         let affected = within_budget_mapped(
             "create_artifact",
@@ -136,6 +142,7 @@ impl ArtifactStore for SwarmStateStore {
                 .bind(row.created_at)
                 .bind(row.expires_at)
                 .bind(row.idempotency_key.as_deref())
+                .bind(root_session_id)
                 .execute(self.pool()),
             |error| {
                 is_foreign_key_violation(error)
@@ -146,6 +153,7 @@ impl ArtifactStore for SwarmStateStore {
         .rows_affected();
         match affected {
             1 => Ok(()),
+            0 => Err(StoreError::NotFound(format!("session {}", row.logical_id))),
             other => Err(unexplained("create_artifact", other)),
         }
     }
@@ -161,6 +169,7 @@ impl ArtifactStore for SwarmStateStore {
     async fn get_artifact_by_idempotency(
         &self,
         logical_id: &str,
+        root_session_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<ArtifactRow>, StoreError> {
         let rows = within_budget(
@@ -168,6 +177,7 @@ impl ArtifactStore for SwarmStateStore {
             sqlx::query(SELECT_ARTIFACT_BY_IDEMPOTENCY_SQL)
                 .bind(logical_id.to_owned())
                 .bind(idempotency_key.to_owned())
+                .bind(root_session_id)
                 .fetch_all(self.pool()),
         )
         .await?;

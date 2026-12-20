@@ -455,13 +455,26 @@ impl ArtifactService {
         upload.validate()?;
         let session = self.require_session(logical_id, "upload_artifact").await?;
 
+        self.upload_for_session(logical_id, &session, upload, chunks)
+            .await
+    }
+
+    // The MCP path already validated the input and bound the file to this
+    // row. Carry that exact root through replay checks and the atomic insert.
+    pub(crate) async fn upload_for_session(
+        &self,
+        logical_id: &LogicalId,
+        session: &SwarmSessionRow,
+        upload: &ArtifactUpload,
+        chunks: impl Stream<Item = Result<Bytes, std::io::Error>> + Send,
+    ) -> Result<UploadOutcome, SwarmError> {
         // A colliding idempotency key with a different name/source/metadata is
         // rejected before reading the body. The hash is compared after staging.
         let existing = match upload.idempotency_key.as_deref() {
             Some(key) => {
                 let found = self
                     .artifact_store("get_artifact_by_idempotency")?
-                    .get_artifact_by_idempotency(logical_id.as_str(), key)
+                    .get_artifact_by_idempotency(logical_id.as_str(), &session.root_session_id, key)
                     .await
                     .map_err(|error| store_error("get_artifact_by_idempotency", error))?;
                 if let Some(row) = &found {
@@ -481,7 +494,7 @@ impl ArtifactService {
             }
             let size = self.blob_size(&row.sha256, "stat_artifact").await?;
             return Ok(UploadOutcome {
-                artifact: project(&session, row, size)?,
+                artifact: project(session, row, size)?,
                 replayed: true,
             });
         }
@@ -511,7 +524,7 @@ impl ArtifactService {
         };
         match self
             .artifact_store("create_artifact")?
-            .create_artifact(row.clone())
+            .create_artifact(&session.root_session_id, row.clone())
             .await
         {
             Ok(()) => {}
@@ -521,7 +534,11 @@ impl ArtifactService {
                 if let Some(key) = upload.idempotency_key.as_deref() {
                     if let Some(existing) = self
                         .artifact_store("get_artifact_by_idempotency")?
-                        .get_artifact_by_idempotency(logical_id.as_str(), key)
+                        .get_artifact_by_idempotency(
+                            logical_id.as_str(),
+                            &session.root_session_id,
+                            key,
+                        )
                         .await
                         .map_err(|error| store_error("get_artifact_by_idempotency", error))?
                     {
@@ -529,7 +546,7 @@ impl ArtifactService {
                         {
                             let size = self.blob_size(&existing.sha256, "stat_artifact").await?;
                             return Ok(UploadOutcome {
-                                artifact: project(&session, existing, size)?,
+                                artifact: project(session, existing, size)?,
                                 replayed: true,
                             });
                         }
@@ -546,7 +563,7 @@ impl ArtifactService {
         }
 
         let size = self.blob_size(&row.sha256, "stat_artifact").await?;
-        let artifact = project(&session, row, size)?;
+        let artifact = project(session, row, size)?;
         Ok(UploadOutcome {
             artifact,
             replayed: false,

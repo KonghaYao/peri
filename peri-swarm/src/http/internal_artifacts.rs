@@ -433,6 +433,11 @@ async fn upload_tool(
         .artifacts()
         .ok_or_else(|| SwarmError::storage_unavailable("upload_artifact"))?;
     let session = service.session_row(&claims.logical_id).await?;
+    // Logical IDs can be reused after deletion. Never open the successor's
+    // workspace (local or hosted) on authority of a prior root.
+    if session.root_session_id != claims.root_session_id {
+        return Err(SwarmError::unknown_agent(claims.logical_id.as_str()));
+    }
     let chunks: BoxStream<'static, Result<Bytes, std::io::Error>> = match session.environment.kind {
         EnvironmentKind::None => {
             let cwd = session.cwd.clone();
@@ -459,7 +464,9 @@ async fn upload_tool(
                 .await?
         }
     };
-    let outcome = service.upload(&claims.logical_id, &upload, chunks).await?;
+    let outcome = service
+        .upload_for_session(&claims.logical_id, &session, &upload, chunks)
+        .await?;
     let mut structured = serde_json::to_value(&outcome.artifact)
         .map_err(|_| SwarmError::storage_unavailable("upload_artifact"))?;
     if let Value::Object(map) = &mut structured {

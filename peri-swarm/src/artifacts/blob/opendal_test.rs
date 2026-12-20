@@ -237,3 +237,31 @@ async fn aborted_writes_never_publish_partial_cas_objects() {
         b"complete"
     );
 }
+
+#[tokio::test]
+async fn dropping_an_unfinished_upload_cleans_the_atomic_file() {
+    let root = TempDir::new().unwrap();
+    let blobs = OpenDalBlobs::from_config(&fs_config(root.path())).unwrap();
+    let key = cas_key_for(b"complete");
+    let mut writer = blobs.operator.writer(&key).await.unwrap();
+    writer.write("partial").await.unwrap();
+    let has_temp = || {
+        std::fs::read_dir(root.path().join(".atomic"))
+            .unwrap()
+            .next()
+            .is_some()
+    };
+    assert!(has_temp());
+    drop(super::PendingWrite {
+        writer: Some(writer),
+        timeout: blobs.io_timeout,
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while has_temp() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("abort removes the unpublished file");
+    assert!(matches!(blobs.stat(&key).await, Err(BlobError::NotFound)));
+}

@@ -23,7 +23,7 @@ fn id(value: &str) -> LogicalId {
 #[test]
 fn minted_token_round_trips_and_carries_the_session_id() {
     let key = mcp_key(SECRET);
-    let token = key.mint_at(&id("agent-a"), NOW);
+    let token = key.mint_at(&id("agent-a"), "root-a", NOW);
     let parts: Vec<&str> = token.as_str().split('.').collect();
     assert_eq!(parts.len(), 3);
     assert_eq!(parts[0], "v1");
@@ -33,7 +33,7 @@ fn minted_token_round_trips_and_carries_the_session_id() {
         payload,
         serde_json::json!({
             "v": 1,
-            "sid": "agent-a",
+            "sid": "agent-a", "root": "root-a",
             "iat": NOW,
             "exp": NOW + TOKEN_TTL_SECS,
             "scope": "artifact:write",
@@ -41,6 +41,7 @@ fn minted_token_round_trips_and_carries_the_session_id() {
     );
     let claims = key.verify_at(token.as_str(), NOW + 1).expect("verify");
     assert_eq!(claims.logical_id, id("agent-a"));
+    assert_eq!(claims.root_session_id, "root-a");
     assert_eq!(claims.issued_at, NOW);
     assert_eq!(claims.expires_at, NOW + TOKEN_TTL_SECS);
     assert_eq!(TOKEN_TTL_SECS, 604_800);
@@ -49,7 +50,7 @@ fn minted_token_round_trips_and_carries_the_session_id() {
 #[test]
 fn tokens_for_other_sessions_or_deployments_do_not_verify() {
     let key = mcp_key(SECRET);
-    let token = key.mint_at(&id("agent-a"), NOW);
+    let token = key.mint_at(&id("agent-a"), "root-a", NOW);
     assert_eq!(
         key.verify_at(token.as_str(), NOW)
             .expect("same key verifies")
@@ -62,22 +63,24 @@ fn tokens_for_other_sessions_or_deployments_do_not_verify() {
         Err(ArtifactTokenError::InvalidSignature)
     );
     // A token signed by another key for the same session is still rejected.
-    let forged = other.mint_at(&id("agent-a"), NOW);
+    let forged = other.mint_at(&id("agent-a"), "root-a", NOW);
     assert_eq!(
         key.verify_at(forged.as_str(), NOW),
         Err(ArtifactTokenError::InvalidSignature)
     );
     // Determinism: the same deployment key and session reuse the MAC key.
     assert_eq!(
-        key.mint_at(&id("agent-a"), NOW).as_str(),
-        mcp_key(SECRET).mint_at(&id("agent-a"), NOW).as_str()
+        key.mint_at(&id("agent-a"), "root-a", NOW).as_str(),
+        mcp_key(SECRET)
+            .mint_at(&id("agent-a"), "root-a", NOW)
+            .as_str()
     );
 }
 
 #[test]
 fn tampering_with_any_segment_is_rejected() {
     let key = mcp_key(SECRET);
-    let token = key.mint_at(&id("agent-a"), NOW);
+    let token = key.mint_at(&id("agent-a"), "root-a", NOW);
     let parts: Vec<&str> = token.as_str().split('.').collect();
 
     // Version segment.
@@ -92,6 +95,7 @@ fn tampering_with_any_segment_is_rejected() {
         serde_json::to_vec(&TokenPayload {
             v: 1,
             sid: "agent-b".to_owned(),
+            root: "root-a".to_owned(),
             iat: NOW,
             exp: NOW + TOKEN_TTL_SECS,
             scope: TOKEN_SCOPE.to_owned(),
@@ -167,8 +171,16 @@ fn tampered_payload_with_valid_mac_still_needs_the_expected_shape() {
         format!("v1.{payload_b64}.{signature}")
     };
 
+    let unbound = signed(serde_json::json!({
+        "v": 1, "sid": "agent-a", "iat": NOW, "exp": NOW + TOKEN_TTL_SECS, "scope": TOKEN_SCOPE,
+    }));
+    assert_eq!(
+        key.verify_at(&unbound, NOW),
+        Err(ArtifactTokenError::Malformed)
+    );
+
     let wrong_version = signed(serde_json::json!({
-        "v": 2, "sid": "agent-a", "iat": NOW, "exp": NOW + TOKEN_TTL_SECS, "scope": TOKEN_SCOPE,
+        "v": 2, "sid": "agent-a", "root": "root-a", "iat": NOW, "exp": NOW + TOKEN_TTL_SECS, "scope": TOKEN_SCOPE,
     }));
     assert_eq!(
         key.verify_at(&wrong_version, NOW),
@@ -176,7 +188,7 @@ fn tampered_payload_with_valid_mac_still_needs_the_expected_shape() {
     );
 
     let wrong_scope = signed(serde_json::json!({
-        "v": 1, "sid": "agent-a", "iat": NOW, "exp": NOW + TOKEN_TTL_SECS, "scope": "artifact:read",
+        "v": 1, "sid": "agent-a", "root": "root-a", "iat": NOW, "exp": NOW + TOKEN_TTL_SECS, "scope": "artifact:read",
     }));
     assert_eq!(
         key.verify_at(&wrong_scope, NOW),
@@ -184,7 +196,7 @@ fn tampered_payload_with_valid_mac_still_needs_the_expected_shape() {
     );
 
     let bad_sid = signed(serde_json::json!({
-        "v": 1, "sid": "../escape", "iat": NOW, "exp": NOW + TOKEN_TTL_SECS, "scope": TOKEN_SCOPE,
+        "v": 1, "sid": "../escape", "root": "root-a", "iat": NOW, "exp": NOW + TOKEN_TTL_SECS, "scope": TOKEN_SCOPE,
     }));
     assert_eq!(
         key.verify_at(&bad_sid, NOW),
@@ -194,7 +206,7 @@ fn tampered_payload_with_valid_mac_still_needs_the_expected_shape() {
     // Unknown fields are refused even with a valid MAC.
     let unknown_field = signed(serde_json::json!({
         "v": 1,
-        "sid": "agent-a",
+        "sid": "agent-a", "root": "root-a",
         "iat": NOW,
         "exp": NOW + TOKEN_TTL_SECS,
         "scope": TOKEN_SCOPE,
@@ -210,27 +222,27 @@ fn tampered_payload_with_valid_mac_still_needs_the_expected_shape() {
 fn expiry_and_future_issue_times_are_enforced() {
     let key = mcp_key(SECRET);
 
-    let expired = key.mint_at(&id("agent-a"), NOW - TOKEN_TTL_SECS);
+    let expired = key.mint_at(&id("agent-a"), "root-a", NOW - TOKEN_TTL_SECS);
     assert_eq!(
         key.verify_at(expired.as_str(), NOW),
         Err(ArtifactTokenError::Expired)
     );
-    let still_valid = key.mint_at(&id("agent-a"), NOW - TOKEN_TTL_SECS + 1);
+    let still_valid = key.mint_at(&id("agent-a"), "root-a", NOW - TOKEN_TTL_SECS + 1);
     assert!(key.verify_at(still_valid.as_str(), NOW).is_ok());
 
-    let future = key.mint_at(&id("agent-a"), NOW + CLOCK_SKEW_SECS + 1);
+    let future = key.mint_at(&id("agent-a"), "root-a", NOW + CLOCK_SKEW_SECS + 1);
     assert_eq!(
         key.verify_at(future.as_str(), NOW),
         Err(ArtifactTokenError::NotYetValid)
     );
-    let within_skew = key.mint_at(&id("agent-a"), NOW + CLOCK_SKEW_SECS);
+    let within_skew = key.mint_at(&id("agent-a"), "root-a", NOW + CLOCK_SKEW_SECS);
     assert!(key.verify_at(within_skew.as_str(), NOW).is_ok());
 }
 
 #[test]
 fn debug_output_never_prints_keys_or_tokens() {
     let key = mcp_key(SECRET);
-    let token = key.mint_at(&id("agent-a"), NOW);
+    let token = key.mint_at(&id("agent-a"), "root-a", NOW);
     let key_debug = format!("{key:?}");
     let token_debug = format!("{token:?}");
     assert_eq!(key_debug, "ArtifactMcpKey(<redacted>)");

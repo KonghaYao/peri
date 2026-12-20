@@ -63,16 +63,22 @@ impl ArtifactMcpKey {
 
     /// Mint a token for `logical_id`, valid for seven days from now.
     #[must_use]
-    pub fn mint(&self, logical_id: &LogicalId) -> ArtifactMcpToken {
-        self.mint_at(logical_id, unix_now())
+    pub fn mint(&self, logical_id: &LogicalId, root_session_id: &str) -> ArtifactMcpToken {
+        self.mint_at(logical_id, root_session_id, unix_now())
     }
 
     /// Mint a token at an explicit Unix second (for tests).
     #[must_use]
-    pub fn mint_at(&self, logical_id: &LogicalId, now: i64) -> ArtifactMcpToken {
+    pub fn mint_at(
+        &self,
+        logical_id: &LogicalId,
+        root_session_id: &str,
+        now: i64,
+    ) -> ArtifactMcpToken {
         let payload = TokenPayload {
             v: TOKEN_PAYLOAD_VERSION,
             sid: logical_id.as_str().to_owned(),
+            root: root_session_id.to_owned(),
             iat: now,
             exp: now.saturating_add(TOKEN_TTL_SECS),
             scope: TOKEN_SCOPE.to_owned(),
@@ -133,7 +139,10 @@ impl ArtifactMcpKey {
         }
         let payload: TokenPayload =
             serde_json::from_slice(&payload_json).map_err(|_| ArtifactTokenError::Malformed)?;
-        if payload.v != TOKEN_PAYLOAD_VERSION || payload.scope != TOKEN_SCOPE {
+        if payload.root.is_empty()
+            || payload.v != TOKEN_PAYLOAD_VERSION
+            || payload.scope != TOKEN_SCOPE
+        {
             return Err(ArtifactTokenError::Malformed);
         }
         let logical_id =
@@ -146,6 +155,7 @@ impl ArtifactMcpKey {
         }
         Ok(ArtifactMcpClaims {
             logical_id,
+            root_session_id: payload.root,
             issued_at: payload.iat,
             expires_at: payload.exp,
         })
@@ -163,6 +173,7 @@ impl fmt::Debug for ArtifactMcpKey {
 struct TokenPayload {
     v: u8,
     sid: String,
+    root: String,
     iat: i64,
     exp: i64,
     scope: String,
@@ -199,6 +210,7 @@ impl fmt::Debug for ArtifactMcpToken {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactMcpClaims {
     pub logical_id: LogicalId,
+    pub root_session_id: String,
     pub issued_at: i64,
     pub expires_at: i64,
 }

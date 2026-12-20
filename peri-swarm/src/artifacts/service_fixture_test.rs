@@ -190,7 +190,7 @@ impl Fixture {
         self.store
             .swarm_artifacts()
             .expect("artifacts port")
-            .create_artifact(row)
+            .create_artifact(&format!("root-{}", row.logical_id), row)
             .await
             .expect("seed artifact");
     }
@@ -323,7 +323,7 @@ pub(crate) fn assert_storage_unavailable(error: &SwarmError) {
     assert_eq!(error.code(), ErrorCode::StorageUnavailable, "{error:?}");
     assert_eq!(error.message(), "artifact storage is unavailable");
     assert!(error.details().is_null(), "{error:?}");
-    let rendered = format!("{error:?}");
+    let rendered = format!("{error} {}", error.details());
     for leaked in ["/secret", "bucket", "backend down", "staging"] {
         assert!(!rendered.contains(leaked), "leaked `{leaked}`: {rendered}");
     }

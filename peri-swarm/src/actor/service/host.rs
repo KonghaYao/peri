@@ -109,7 +109,10 @@ impl AcpSwarmService {
             // Serialize replacement with turn admission. A running turn or
             // pending approval must retain its original host and token.
             let _admission = runtime.gate.admission().lock().await;
-            if !runtime.can_refresh_artifacts(logical_id).await {
+            if !runtime.can_refresh_artifacts(logical_id).await
+                || (self.config.capability_profile.drive_cron_tick()
+                    && runtime.cron_activity(logical_id).await != Some(false))
+            {
                 return Ok(true);
             }
             self.require_current_runtime(logical_id, runtime)?;

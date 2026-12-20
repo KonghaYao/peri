@@ -137,7 +137,7 @@ fn logical_id(value: &str) -> LogicalId {
 }
 
 fn token_for(h: &Harness, session: &str) -> ArtifactMcpToken {
-    h.key.mint(&logical_id(session))
+    h.key.mint(&logical_id(session), &format!("root-{session}"))
 }
 
 struct Raw {
@@ -555,9 +555,11 @@ async fn authorization_requires_one_valid_session_token() {
     assert_eq!(deployment.status, StatusCode::UNAUTHORIZED);
     assert_no_leak(&deployment, &h, None);
 
-    let expired = h
-        .key
-        .mint_at(&logical_id("agent-a"), unix_now() - TOKEN_TTL_SECS - 1);
+    let expired = h.key.mint_at(
+        &logical_id("agent-a"),
+        "root-agent-a",
+        unix_now() - TOKEN_TTL_SECS - 1,
+    );
     let expired_response = post_mcp(&h, Some(expired.as_str()), &message).await;
     assert_eq!(expired_response.status, StatusCode::UNAUTHORIZED);
     assert_no_leak(&expired_response, &h, Some(expired.as_str()));

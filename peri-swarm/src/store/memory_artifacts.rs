@@ -21,9 +21,17 @@ impl MemoryArtifacts {
 
 #[async_trait]
 impl ArtifactStore for MemorySwarmStore {
-    async fn create_artifact(&self, row: ArtifactRow) -> Result<(), StoreError> {
+    async fn create_artifact(
+        &self,
+        root_session_id: &str,
+        row: ArtifactRow,
+    ) -> Result<(), StoreError> {
         let mut state = self.lock();
-        if !state.sessions.contains_key(&row.logical_id) {
+        if state
+            .sessions
+            .get(&row.logical_id)
+            .is_none_or(|s| s.root_session_id != root_session_id)
+        {
             return Err(StoreError::NotFound(format!("session {}", row.logical_id)));
         }
         let key = (row.logical_id.clone(), row.artifact_id.clone());
@@ -70,9 +78,17 @@ impl ArtifactStore for MemorySwarmStore {
     async fn get_artifact_by_idempotency(
         &self,
         logical_id: &str,
+        root_session_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<ArtifactRow>, StoreError> {
         let state = self.lock();
+        if state
+            .sessions
+            .get(logical_id)
+            .is_none_or(|s| s.root_session_id != root_session_id)
+        {
+            return Ok(None);
+        }
         Ok(state
             .artifacts
             .rows

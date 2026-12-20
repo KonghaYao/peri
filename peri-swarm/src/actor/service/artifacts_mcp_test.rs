@@ -72,7 +72,9 @@ fn artifacts_mcp_is_skipped_without_an_artifact_service() {
         artifact_mcp_key: Some(signing_key()),
         ..ActorServiceConfig::cluster_closed()
     };
-    assert!(service(config).artifacts_mcp(&logical_id()).is_none());
+    assert!(service(config)
+        .artifacts_mcp(&logical_id(), "root-a")
+        .is_none());
 }
 
 #[test]
@@ -82,7 +84,9 @@ fn artifacts_mcp_is_skipped_without_an_internal_base_url() {
         artifact_mcp_key: Some(signing_key()),
         ..ActorServiceConfig::cluster_closed()
     };
-    assert!(service(config).artifacts_mcp(&logical_id()).is_none());
+    assert!(service(config)
+        .artifacts_mcp(&logical_id(), "root-a")
+        .is_none());
 }
 
 #[test]
@@ -92,7 +96,9 @@ fn artifacts_mcp_is_skipped_without_the_signing_key() {
         internal_base_url: Some("http://127.0.0.1:44001".to_owned()),
         ..ActorServiceConfig::cluster_closed()
     };
-    assert!(service(config).artifacts_mcp(&logical_id()).is_none());
+    assert!(service(config)
+        .artifacts_mcp(&logical_id(), "root-a")
+        .is_none());
 }
 
 #[test]
@@ -105,7 +111,7 @@ fn artifacts_mcp_binds_the_internal_route_with_a_verifiable_session_token() {
         ..ActorServiceConfig::cluster_closed()
     };
     let binding = service(config)
-        .artifacts_mcp(&logical_id())
+        .artifacts_mcp(&logical_id(), "root-a")
         .expect("all three injection inputs are configured");
     assert_eq!(
         binding.url,
@@ -113,6 +119,7 @@ fn artifacts_mcp_binds_the_internal_route_with_a_verifiable_session_token() {
     );
     let claims = key.verify(binding.token.as_str()).expect("fresh token");
     assert_eq!(claims.logical_id, logical_id());
+    assert_eq!(claims.root_session_id, "root-a");
 }
 
 #[test]

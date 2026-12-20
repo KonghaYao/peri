@@ -6,6 +6,8 @@ use super::StoreError;
 
 /// Persistence of session artifact metadata (`swarm_artifacts`, schema v5).
 ///
+/// Writes and idempotency lookups are scoped to a specific root, including
+/// when a deleted logical ID has since been reused.
 /// The table stores only artifact identity and metadata; blob bytes, size,
 /// content type and ETag stay in the blob store and are read live. IDs and
 /// timestamps are minted by the service layer. A duplicate
@@ -14,7 +16,11 @@ use super::StoreError;
 /// [`StoreError::NotFound`]. The owning session's delete cascades to artifacts.
 #[async_trait]
 pub trait ArtifactStore: Send + Sync {
-    async fn create_artifact(&self, row: ArtifactRow) -> Result<(), StoreError>;
+    async fn create_artifact(
+        &self,
+        root_session_id: &str,
+        row: ArtifactRow,
+    ) -> Result<(), StoreError>;
     async fn get_artifact(
         &self,
         logical_id: &str,
@@ -23,6 +29,7 @@ pub trait ArtifactStore: Send + Sync {
     async fn get_artifact_by_idempotency(
         &self,
         logical_id: &str,
+        root_session_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<ArtifactRow>, StoreError>;
     /// `(created_at, artifact_id)` keyset page; returns at most
