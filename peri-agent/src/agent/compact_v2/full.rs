@@ -16,6 +16,7 @@
 //! 通过校验的非空摘要才经现有原子提交替换历史。
 
 mod full_compact;
+pub(crate) use full_compact::{capture_full, PreparedFull};
 
 #[path = "summary.rs"]
 mod summary;

@@ -17,6 +17,9 @@
 //! 只读入口（`AccessMode::ReadOnly`）不得靠创建一个临时未绑定会话绕过执行授权。
 //! 旧 `ThreadStore`（[`crate::store::ThreadStore`]）是迁移桥，见其模块文档。
 
+mod compact_slot_writer;
+pub use compact_slot_writer::{compact_slot_flags, CompactSlotWriter};
+
 pub mod history;
 
 pub mod history_window;

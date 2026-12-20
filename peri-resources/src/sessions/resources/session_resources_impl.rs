@@ -91,6 +91,11 @@ impl SessionResourcesImpl {
 
 #[async_trait]
 impl SessionResources for SessionResourcesImpl {
+    fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
+        self.gate.data().compact_slots()?;
+        Some(self)
+    }
+
     fn oauth_credentials_for_workspace(
         &self,
         workspace_id: peri_acp_types::workspace::WorkspaceId,

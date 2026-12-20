@@ -41,6 +41,9 @@ use super::{
 #[allow(clippy::too_many_arguments)] // 历史窗口读取参数为跨层固定契约，逐项显式传递，不包结构体
 #[async_trait]
 pub trait SessionResources: Send + Sync {
+    fn compact_slots(&self) -> Option<&dyn super::CompactSlotWriter> {
+        None
+    }
     fn oauth_credentials(
         &self,
     ) -> Option<std::sync::Arc<dyn crate::oauth_credentials::OAuthCredentialPort>> {
