@@ -128,6 +128,20 @@ async fn per_server_adapter_load_save_and_clear_are_isolated() {
     );
 }
 
+#[tokio::test]
+async fn per_server_adapter_preserves_recorded_issuer() {
+    let client = memory_client();
+    let store = PerServerCredentialStore::new(client, "issuer-server".into());
+    let credentials = StoredCredentials::new("issuer-client".into(), None, vec![], None)
+        .with_issuer(Some("https://issuer.example".into()));
+    store.save(credentials).await.unwrap();
+    let loaded = store.load().await.unwrap().expect("stored credentials");
+    assert_eq!(loaded.client_id, "issuer-client");
+    assert_eq!(loaded.issuer.as_deref(), Some("https://issuer.example"));
+    store.clear().await.unwrap();
+    assert!(store.load().await.unwrap().is_none());
+}
+
 #[test]
 fn static_credential_identity_binds_server_endpoint_and_oauth_config() {
     let oauth = OAuthConfig::default();

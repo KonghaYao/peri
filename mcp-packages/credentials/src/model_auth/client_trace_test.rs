@@ -172,6 +172,10 @@ fn check_mcp_logs(level: LevelFilter) {
     assert!(logs.contains("response error"));
     assert!(logs.contains("Invalid auth operation"));
     if level == LevelFilter::TRACE {
+        assert!(
+            logs.contains("response message payload"),
+            "successful response payload marker was not logged at TRACE"
+        );
         assert!(logs.contains("direction=\"incoming\""));
         assert!(logs.contains("direction=\"outgoing\""));
     }

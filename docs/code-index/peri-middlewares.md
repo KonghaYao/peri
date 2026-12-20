@@ -44,7 +44,7 @@ MCP Tasks 的执行适配在 `src/mcp/tool_bridge/task_start.rs`（`tools/call` 
 `client/subscription_task_binding.rs` 封装任务登记、取消及终态投递：提醒经发起会话的
 `TaskTerminalDelivery` 原子提交到其 canonical transcript（稳定投递 ID，幂等、可重投），当前任务投递使用可信 session 归属；通用 MCP 任务不在加载历史或进程启动时发现、接管旧调用。
 Workspace Shell 是显式例外：会话任务绑定后由 `client/workspace_watch.rs` 按 owner 查询 live Shell 并建立当前 `tasks/get` 订阅；它不恢复旧连接、旧进程或旧调用，adopted 任务没有交互归属，`input_required` 只告警不代答。
-`tasks/get` 是权威状态来源；`notifications/tasks` 只是加速信号：非终态通知（含 `input_required`）触发一次即时读取，非 monitor 的终态通知直接投递，monitor 终态仍需读取以合取告警计数。状态读取处于错误退避期间，非终态通知不抢占退避期限（`task_notifications::coalesce`）。每个任务单独一条 listen 流（服务端 ack 前逐个鉴权 id），未知 id 通知忽略；建流超时与传输失败按可重试的不可用处理，服务端显式拒绝（不支持或未授权）才降级纯轮询，流多次结束同样降级，重连后重建，资源订阅不受影响。`input_required` 的作答在任务侧并发运行（同一任务最多一个 in-flight prompt），观察循环继续轮询与接收通知；终态快照到达时经 broker 的 cancellation token 撤回 prompt 并直接结算，撤销后的作答不再上传。任务提问经 `UserInteractionBroker::request_task` 携带任务身份：创建轮次结束后按同 session 唯一在线 endpoint 投递，零/多 endpoint 或身份不符仍不投递。持久 invocation/owner 恢复已撤销，当前 task subscription/通知、cancel 与结果投递保留。
+`tasks/get` 是权威状态来源；`notifications/tasks` 只是加速信号：非终态通知（含 `input_required`）触发一次即时读取，非 monitor 的终态通知直接投递，monitor 终态仍需读取以合取告警计数。状态读取处于错误退避期间，非终态通知不抢占退避期限（`task_notifications::coalesce`）。每个任务单独一条 listen 流（服务端 ack 前由本地补丁逐个经 `tasks/get` 鉴权 id，缺 tasks capability 直接拒绝），未知 id 通知忽略；建流超时与传输失败按可重试的不可用处理，服务端显式拒绝（不支持或未授权）才降级纯轮询，流多次结束同样降级，重连后重建，资源订阅不受影响。`input_required` 的作答在任务侧并发运行（同一任务最多一个 in-flight prompt），观察循环继续轮询与接收通知；终态快照到达时经 broker 的 cancellation token 撤回 prompt 并直接结算，撤销后的作答不再上传。任务提问经 `UserInteractionBroker::request_task` 携带任务身份：创建轮次结束后按同 session 唯一在线 endpoint 投递，零/多 endpoint 或身份不符仍不投递。持久 invocation/owner 恢复已撤销，当前 task subscription/通知、cancel 与结果投递保留。
 MCP Apps 的**记录是纯数据**（`McpAppRecord`：`incarnation`/`qualification`
 （`Interactive` 有界白名单或 `DisplayOnly` 零 callback 资格）/`effective_input`/
 `initial_result: Arc<RawToolResult>`（多 View 共享不复制）/`model: ModelAssociation`/
@@ -94,10 +94,11 @@ Builtin Workspace Bash 提醒只带退出信息与输出文件引用；提醒 me
 ### OAuth 凭证接入
 
 - `src/mcp/auth_store/per_server_credential_store.rs` 接入 `peri_mcp_credentials::OAuthCredentialClient`；独立服务与客户端入口为 `mcp-packages/credentials/src/lib.rs`、`mcp-packages/credentials/src/server/oauth_credential_mcp_server.rs`、`mcp-packages/credentials/src/client/oauth_credential_client.rs`，host 装配入口为 `peri-acp/src/host/assemble.rs`，pool 注入端口为 `src/mcp/client/oauth.rs`。
-- SDK 原始凭据载荷日志隔离位于 `mcp-packages/credentials/src/client/oauth_credential_client.rs`：原生 credentials 独立 worker runtime 的每次 poll 均在 `NoSubscriber` 作用域内执行，避免 rmcp service debug 打印 `CustomRequest`/Result；production main runtime 日志不受影响。
+- SDK 原始凭据载荷日志隔离位于 `mcp-packages/credentials/src/client/oauth_credential_client.rs`：原生 credentials 独立 worker runtime 的每次 poll 均在 `NoSubscriber` 作用域内执行，避免 rmcp service 日志打印 `CustomRequest`/Result 载荷；rmcp 3.16.0 将请求/响应 payload 日志降到 TRACE，本地 `rmcp-3.16.0-task-subscriptions.patch` 同时移除成功 response payload 的 `?result`，DEBUG/TRACE 均不得出现合成成功 token；production main runtime 日志不受影响。
 - 已落地数据流由部署注入 Resources provider，经 `mcp-packages/credentials/` 受信 bootstrap MCP `CustomRequest` 消费；host assembly 把 `credentialsClient` 注入 OAuth pool，独立于尚未授权的 tool pool。契约归 `peri-acp-types/src/oauth_credentials.rs`，数据库 provider 与 scope 规则见 [Resources 索引](peri-resources.md)。
 - 凭证不落文件：不提供 `FileCredentialStore`、JSON/文件 fallback、兼容层或迁移；不新增私有 DB、HOME 路径、额外开库或锁；复用已配置 DB 与缓存 machine ID，`mcp_oauth_credentials` 不增加 schema version。MCP cache/plugins 不变，诊断内容与访问边界遵守 ARC-SECRET-001。
 - principal `local` + machine ID 是逻辑 scope，不是用户认证；server key 须绑定 endpoint/授权配置，动态连接还绑定 incarnation。bootstrap 授权、共享库暴露与 refresh 风险仍需验收，不宣称安全多租户或 CAS refresh。
+- rmcp 3.16.0 `initialize_from_store` 只恢复记录过当前 authorization server `issuer`（或 token endpoint）的凭据；缺失或不匹配的旧凭据会被清空并回到重新授权（HTTPS CIMD client id 保留），`PerServerCredentialStore` 原样持久化 `issuer`。
 
 项目/local settings 与插件 hooks 由 `assembly/hooks.rs` 直接装配，不使用 hook-trust 文件或 CLI；`SettingsHooksPort` 与 `PluginScope` 仍承载配置来源与插件范围。
 

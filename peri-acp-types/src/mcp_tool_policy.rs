@@ -9,7 +9,7 @@
 //! `(server_label, 原始 wire 工具名)` 的**字节相等**（区分大小写）：
 //! effective 名经过有损净化，禁止反拆或大小写折叠。
 //!
-//! 已核实的事实（rmcp 3.12.0 `model/tool.rs` 文档）：工具注解（`readOnlyHint`）
+//! 已核实的事实（rmcp 3.16.0 `model/tool.rs` 文档）：工具注解（`readOnlyHint`）
 //! 明确不可作为客户端的使用决策依据。因此 `{"read_only": true}` 不受理
 //! （[`TOOL_ALLOWLIST_REASON_READ_ONLY_UNAVAILABLE`]），也不存在“server 自称只读
 //! 就放行”的路径。
