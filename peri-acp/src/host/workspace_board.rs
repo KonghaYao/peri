@@ -43,6 +43,13 @@ impl SessionEnvironment {
         &self,
         executor: Arc<dyn AgentExecutor>,
     ) -> Result<bool, String> {
+        #[cfg(test)]
+        if let Some(outcome) = board_consumer_test_hook::take_outcome() {
+            return match outcome {
+                Ok(()) => Ok(true),
+                Err(message) => Err(message),
+            };
+        }
         let Some(input) = self.board_input.as_ref() else {
             return Ok(false);
         };
@@ -99,5 +106,61 @@ impl SessionEnvironment {
             draining.await;
             self.board_consumer.lock().take();
         }
+    }
+}
+
+/// 仅测试：在进入真实 MCP pool / vb 子进程之前控制 Board consumer 启动结果。
+#[cfg(test)]
+pub(crate) mod board_consumer_test_hook {
+    use std::sync::{LazyLock, Mutex};
+
+    #[derive(Default)]
+    struct State {
+        active: bool,
+        failure: Option<String>,
+    }
+
+    static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+    pub(crate) struct Guard;
+
+    impl Guard {
+        /// 让下一次 `start_board_consumer` 以该消息失败（-32603 由 start_consumers 包装）。
+        pub(crate) fn fail_next(&self, message: &str) {
+            STATE.lock().unwrap().failure = Some(message.to_owned());
+        }
+    }
+
+    /// 启用桩：Board consumer 启动不触碰真实 pool/vb，默认返回成功。
+    pub(crate) fn install() -> Guard {
+        let mut state = STATE.lock().unwrap();
+        assert!(!state.active, "board consumer test stub already installed");
+        state.active = true;
+        state.failure = None;
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut state = STATE.lock().unwrap();
+            state.active = false;
+            state.failure = None;
+        }
+    }
+
+    pub(crate) fn active() -> bool {
+        STATE.lock().unwrap().active
+    }
+
+    /// None = 未启用桩（走生产路径）；Some(Ok) = 桩成功；Some(Err) = 注入失败。
+    pub(super) fn take_outcome() -> Option<Result<(), String>> {
+        let mut state = STATE.lock().unwrap();
+        if !state.active {
+            return None;
+        }
+        Some(match state.failure.take() {
+            Some(message) => Err(message),
+            None => Ok(()),
+        })
     }
 }

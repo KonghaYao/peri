@@ -105,6 +105,11 @@ pub(super) async fn board_input(
     local_workspace_enabled: bool,
     closed: &HashSet<String>,
 ) -> Result<Option<peri_acp_types::plugin::BoardStdio>, super::AcpError> {
+    #[cfg(test)]
+    if crate::host::workspace::board_consumer_test_hook::active() {
+        // 测试桩：不要求真实 vb，也不向 MCP 配置注入 Board stdio 子进程。
+        return Ok(None);
+    }
     if !local_workspace_enabled || closed.contains(crate::session::BOARD_CAPABILITY) {
         return Ok(None);
     }

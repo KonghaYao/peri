@@ -39,6 +39,7 @@ use serde_json::json;
 use serial_test::serial;
 
 use crate::host::requests::tests::{HomeDirGuard, MockTransport};
+use crate::host::workspace::board_consumer_test_hook;
 use crate::host::AcpServerConfig;
 use crate::host::SessionState;
 use crate::provider::LlmProvider;
@@ -47,15 +48,17 @@ use crate::transport::AcpTransport;
 type Transport = Arc<dyn AcpTransport>;
 type SharedSessionStates = Mutex<Option<Weak<tokio::sync::Mutex<HashMap<String, SessionState>>>>>;
 
-/// 人为注入的通用启动失败：Board 私有数据目录必须位于项目根之外。
+/// 人为注入的通用 Board consumer 启动失败（test-only seam）。
 ///
-/// 把 HOME 指向项目根使 `~/.peri` 落在工作区内；P5 之后的 consumer 挂载会返回
-/// 该明确错误。它不依赖多 client 或租约语义，只用来制造可断言的原始启动失败。
-const INJECTED_CONSUMER_FAILURE: &str =
-    "choose a workspace separate from the private Board directory";
+/// 测试桩激活时 `start_board_consumer` 直接返回该错误，由 `start_consumers`
+/// 包装为 -32603；不依赖真实 vb、Board 私有目录校验或租约语义，只用来制造
+/// 可断言的原始启动失败。
+const INJECTED_CONSUMER_FAILURE: &str = "injected: Board consumer startup failed";
 
-fn inject_consumer_startup_failure(target: &Path) -> HomeDirGuard {
-    HomeDirGuard::set(target)
+fn hermetic_home(tmp: &tempfile::TempDir) -> HomeDirGuard {
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    HomeDirGuard::set(&home)
 }
 
 fn write_settings(target: &Path) {
@@ -358,7 +361,9 @@ async fn session_new_consumer_startup_failure_preserves_error_and_committed_draf
     const RESERVED: &str = "0192f0c4-1c2a-7a5b-8f00-000000000101";
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    let _home = inject_consumer_startup_failure(&target);
+    let _home = hermetic_home(&tmp);
+    let stub = board_consumer_test_hook::install();
+    stub.fail_next(INJECTED_CONSUMER_FAILURE);
 
     let mut cfg = base_config(&tmp, &startup).await;
     cfg.reserved_root_session_id = true;
@@ -407,7 +412,9 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
     write_hanging_session_end_hook(&target);
-    let _home = inject_consumer_startup_failure(&target);
+    let _home = hermetic_home(&tmp);
+    let stub = board_consumer_test_hook::install();
+    stub.fail_next(INJECTED_CONSUMER_FAILURE);
 
     let mut cfg = base_config(&tmp, &startup).await;
     cfg.reserved_root_session_id = true;
@@ -461,9 +468,10 @@ async fn handle_fork_shutdown_unconfirmed_preserves_original_error() {
     let _home_a = HomeDirGuard::set(&home_a);
     let faults = ForkFaults::new();
     let cfg = fork_config(&tmp, &startup, faults.clone()).await;
+    let stub = board_consumer_test_hook::install();
     let (mut sessions, source, transport) = create_source(&cfg, &target).await;
 
-    let _injected_home = inject_consumer_startup_failure(&target);
+    stub.fail_next(INJECTED_CONSUMER_FAILURE);
     let result = crate::host::requests::handle_request(
         "session/fork",
         &json!({"sessionId": source}),
@@ -514,9 +522,10 @@ async fn handle_fork_abandon_failure_preserves_original_error() {
     let faults = ForkFaults::new();
     faults.fail_abandon.store(true, Ordering::Release);
     let cfg = fork_config(&tmp, &startup, faults.clone()).await;
+    let stub = board_consumer_test_hook::install();
     let (mut sessions, source, transport) = create_source(&cfg, &target).await;
 
-    let _injected_home = inject_consumer_startup_failure(&target);
+    stub.fail_next(INJECTED_CONSUMER_FAILURE);
     let error = crate::host::requests::handle_request(
         "session/fork",
         &json!({"sessionId": source}),
@@ -559,11 +568,12 @@ async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
     let _home_a = HomeDirGuard::set(&home_a);
     let faults = ForkFaults::new();
     let cfg = fork_config(&tmp, &startup, faults.clone()).await;
+    let stub = board_consumer_test_hook::install();
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let _injected_home = inject_consumer_startup_failure(&target);
+    stub.fail_next(INJECTED_CONSUMER_FAILURE);
     let result = crate::host::requests::session_lifecycle::handle_fork_shared(
         &json!({"sessionId": source}),
         &cfg,
@@ -613,11 +623,12 @@ async fn handle_fork_shared_abandon_failure_preserves_original_error() {
     let faults = ForkFaults::new();
     faults.fail_abandon.store(true, Ordering::Release);
     let cfg = fork_config(&tmp, &startup, faults.clone()).await;
+    let stub = board_consumer_test_hook::install();
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let _injected_home = inject_consumer_startup_failure(&target);
+    stub.fail_next(INJECTED_CONSUMER_FAILURE);
     let error = crate::host::requests::session_lifecycle::handle_fork_shared(
         &json!({"sessionId": source}),
         &cfg,
@@ -659,11 +670,12 @@ async fn handle_fork_shared_attach_failure_deletes_fork_target_row() {
     let _home_a = HomeDirGuard::set(&home_a);
     let faults = ForkFaults::new();
     let cfg = fork_config(&tmp, &startup, faults.clone()).await;
+    let stub = board_consumer_test_hook::install();
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let _injected_home = inject_consumer_startup_failure(&target);
+    stub.fail_next(INJECTED_CONSUMER_FAILURE);
     let error = crate::host::requests::session_lifecycle::handle_fork_shared(
         &json!({"sessionId": source}),
         &cfg,
@@ -706,6 +718,7 @@ async fn handle_fork_shared_live_conflict_preserves_retry_error_when_abandon_fai
     faults.fail_abandon.store(true, Ordering::Release);
     faults.inject_live_target.store(true, Ordering::Release);
     let cfg = fork_config(&tmp, &startup, faults.clone()).await;
+    let _stub = board_consumer_test_hook::install();
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
