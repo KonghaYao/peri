@@ -1,6 +1,7 @@
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
 import H07
+import H26
 
 open Lean Elab Command
 
@@ -9,16 +10,20 @@ open Lean Elab Command
 set_option maxHeartbeats 0 in
 run_cmd do
   let header := (← getEnv).header
-  let root := `H07
-  Lean.forEachModuleInDir root.toString fun sub => do
-    unless header.moduleNames.contains (root ++ sub) do
-      throwError "Missing import: {root ++ sub}"
+  let roots := [`H07, `H26]
+  for root in roots do
+    Lean.forEachModuleInDir root.toString fun sub => do
+      unless header.moduleNames.contains (root ++ sub) do
+        throwError "Missing import: {root ++ sub}"
   let allowed := [`propext, `Classical.choice, `Quot.sound]
   let mut checked := 0
   let mut printed := 0
   let mut modules := 0
   for mod in header.moduleNames, data in header.moduleData do
-    if root.isPrefixOf mod then
+    if let some root := roots.find? (fun r => r.isPrefixOf mod) then
+      for dep in data.imports do
+        if roots.any (fun r => r != root && r.isPrefixOf dep.module) then
+          throwError "Cross-topic import: {mod} imports {dep.module}"
       modules := modules + 1
       for decl in data.constants do
         -- Compiler-generated specializations appear as unsafe internal axioms
