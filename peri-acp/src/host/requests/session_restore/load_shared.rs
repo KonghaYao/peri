@@ -497,7 +497,7 @@ async fn ensure_view_only_state(
     };
     // A view-only fallback must not publish a private Board child into
     // the ordinary session table or enable generic replay.
-    if !crate::host::history_window::child::generic_history_allowed(
+    if !crate::host::history_window::child::restore_history_allowed(
         cfg.session_resources.as_ref(),
         &meta,
     )

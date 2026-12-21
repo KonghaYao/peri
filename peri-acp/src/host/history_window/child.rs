@@ -159,9 +159,22 @@ async fn authorize(cfg: &AcpServerConfig, owner: &OwnerStamp, child: &str) -> Re
     check_lineage(
         cfg.session_resources.as_ref(),
         child,
-        Some(&owner.parent_thread_id),
+        Lineage::ChildWindow(&owner.parent_thread_id),
     )
     .await
+}
+
+enum Lineage<'a> {
+    ChildWindow(&'a str),
+    Export,
+    Restore,
+}
+
+pub(in crate::host) async fn restore_history_allowed(
+    resources: &dyn SessionResources,
+    meta: &ThreadMeta,
+) -> bool {
+    history_allowed(resources, meta, Lineage::Restore).await
 }
 
 /// Generic whole-session reads include inherited data. A child window only
@@ -169,6 +182,14 @@ async fn authorize(cfg: &AcpServerConfig, owner: &OwnerStamp, child: &str) -> Re
 pub(in crate::host) async fn generic_history_allowed(
     resources: &dyn SessionResources,
     meta: &ThreadMeta,
+) -> bool {
+    history_allowed(resources, meta, Lineage::Export).await
+}
+
+async fn history_allowed(
+    resources: &dyn SessionResources,
+    meta: &ThreadMeta,
+    purpose: Lineage<'_>,
 ) -> bool {
     // A visible fork owns its frozen inherited prefix independently of
     // the source, which may already have been removed.
@@ -180,17 +201,21 @@ pub(in crate::host) async fn generic_history_allowed(
     }
     match &meta.parent_thread_id {
         None => true,
-        Some(parent) => check_lineage(resources, parent, None).await.is_ok(),
+        Some(parent) => check_lineage(resources, parent, purpose).await.is_ok(),
     }
 }
 
 async fn check_lineage(
     resources: &dyn SessionResources,
     child: &str,
-    owner: Option<&str>,
+    purpose: Lineage<'_>,
 ) -> Result<(), AcpError> {
     // Nested Started events retain their own child identity. Walk only canonical
     // ownership metadata, with a fixed work/memory bound; never load a runtime.
+    let owner = match purpose {
+        Lineage::ChildWindow(id) => Some(id),
+        Lineage::Export | Lineage::Restore => None,
+    };
     let mut current = child.to_owned();
     let mut visited = std::collections::HashSet::new();
     for _ in 0..MAX_ANCESTOR_HOPS {
@@ -201,10 +226,24 @@ async fn check_lineage(
                 ),
             );
         }
-        let meta = resources
-            .load_session_meta(&current)
-            .await
-            .map_err(history_window_coordinator::resource_window_error)?;
+        let meta = match resources.load_session_meta(&current).await {
+            Ok(meta) => meta,
+            // Let recovery present an ordinary orphan as corrupt and block
+            // execution. Only a missing immediate parent qualifies. Board
+            // workers were rejected before traversal. Never relax export,
+            // child tickets, cycles or unavailable storage.
+            Err(error)
+                if matches!(purpose, Lineage::Restore)
+                    && current == child
+                    && matches!(
+                        error.kind(),
+                        peri_acp_types::session_resources::SessionResourceErrorKind::NotFound
+                    ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(history_window_coordinator::resource_window_error(error)),
+        };
         if meta.id != current {
             return Err(
                 crate::host::history_window::history_window_coordinator::ticket_invalid(

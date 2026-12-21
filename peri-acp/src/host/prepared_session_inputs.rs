@@ -245,7 +245,7 @@ impl PreparedSessionInputs {
             .load_session_meta(&id.to_owned())
             .await
             .map_err(workspace::resource_error)?;
-        if !super::history_window::child::generic_history_allowed(
+        if !super::history_window::child::restore_history_allowed(
             host.session_resources.as_ref(),
             &meta,
         )
