@@ -7,8 +7,10 @@
 | H07.1　循环与接收 | [循环不变量](H07/report.md) · [单页前缀](H07/Receive.md) | [Control](H07/Control.lean) · [Receive](H07/Receive.lean) |
 | H07.2　外部投递 | [MQ、历史与冷重启](H07/MQ.md) · [回执与保护集](H07/Mailbox.md) | [MQ](H07/MQ.lean) · [Delivery](H07/Delivery.lean) · [Mailbox](H07/Mailbox.lean) · [Replay](H07/Replay.lean) |
 | H07.3　工具准入 | [固定本轮调用目录](H07/Dispatch.md) | [Dispatch](H07/Dispatch.lean) |
-| H07.5.1、.2、.4　恢复资格、唯一性与 Stop | [准入与覆盖窗口](H07/Durable/Admission.md) | [Admission](H07/Durable/Admission.lean) |
+| H07.5.1　恢复资格 | [准入与原始反例](H07/Durable/Admission.md) | [Admission](H07/Durable/Admission.lean) |
+| H07.5.2　恢复唯一性 | [本机互斥与接管](H07/Durable/Host.md) | [Host](H07/Durable/Host.lean) |
 | H07.5.3、.7　工作责任与幂等性 | [守恒与重复请求上界](H07/Durable/Work.md) | [Work](H07/Durable/Work.lean) |
+| H07.5.4　Stop 优先 | [停止保护与重新授权](H07/Durable/Stop.md) | [Stop](H07/Durable/Stop.lean) |
 | H07.5.5　外部写入 | [缺失回执与业务去重](H07/Durable/Effects.md) | [Effects](H07/Durable/Effects.lean) |
 | H07.5.6　父子恢复 | [结算地址和等待关系](H07/Durable/Routing.md) | [Routing](H07/Durable/Routing.lean) |
 | H07.5.8　恢复上下文 | [快照、标记和投影](H07/Durable/Context.md) | [Context](H07/Durable/Context.lean) |
@@ -32,10 +34,13 @@ lake build
 python3 scripts/mq_recovery.py
 ```
 
-[终端与 ACP 实验](H07/Durable/Experiments.md)需要 Linux、Python、SQLite 和 Peri 发行程序。分别验证终端挂断、重复进入、双宿主、提交前故障和父子路由。参见[一轮运行记录](H07/Durable/observations.txt)。这些实验需启动进程和受控工具，单独运行。
+[Peri 5.9.1 终端与 ACP 实验](H07/Durable/Experiments.md)需要 Linux、Python、SQLite 和 Peri 发行程序。分别验证终端挂断、重复进入、双宿主、提交前故障和父子路由。参见[一轮运行记录](H07/Durable/observations.txt)。这些实验需启动进程和受控工具，单独运行。
+
+[H07.5.2 与 H07.5.4 修复对照](H07/Durable/Fixes.md)列出源码、进程强杀步骤与[三平台日志摘录](H07/Durable/ci-826.txt)。[双进程 SQL 对照](scripts/durable_stop_sql.py)可独立运行，见[本次输出](H07/Durable/stop-sql.txt)。本地缺少修复提交时先执行 `git fetch origin refs/pull/826/head`，随后在本目录运行 `python3 -B scripts/durable_stop_sql.py`。
 
 ## 基线
 
-- Rust 依据为 [main 的 15b6600](https://github.com/KonghaYao/peri/tree/15b6600ab4dbd7c9c8647494e3257447e51156ea)。源码位置按此版本核对，MQ 文件实验直接读取当前工作树的 SQL。H07.5 进程实验使用 Peri 5.9.1，差异与校验值见实验记录。
+- 循环和原准入研究基于 [main 的 15b6600](https://github.com/KonghaYao/peri/tree/15b6600ab4dbd7c9c8647494e3257447e51156ea)。MQ 文件实验直接读取当前工作树的 SQL。H07.5 首轮进程实验使用 Peri 5.9.1，差异与校验值见实验记录。
+- [#826 的 9ca8745](https://github.com/KonghaYao/peri/commit/9ca8745a7e8d775beed063aba878216aac25eb9d)提供修复版 Rust 和两份新增证明。Host、Stop 的源文件与该提交逐字节一致，生产代码由 #826 单独交付。
 - [#801](https://github.com/KonghaYao/peri/pull/801) 提供了请求目录、回执与保护集的建模起点。本工程按课题重写，没有引入旧模块树。
 - [Lean 4 工作流程](../../.claude/skills/lean4/SKILL.md)沿用 [#822](https://github.com/KonghaYao/peri/pull/822) 的基础，补入从上下游共同证明前提、区分持久与热态、检验边界见证和审核导入覆盖等步骤。

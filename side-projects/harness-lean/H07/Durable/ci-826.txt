@@ -1,0 +1,87 @@
+# Peri #826, GitHub Actions CI, selected log lines
+# UTC preserved. ANSI codes, CR and trailing whitespace removed. Lines are non-contiguous.
+# The SHA identifies the PR head for each workflow. CI tests the PR merge ref.
+
+# Linux  0a0549050a488a75e23a0f36baf4543aec81c6cc
+# https://github.com/KonghaYao/peri/actions/runs/50730304116/job/156542563670
+2026-12-21T04:45:58.7577696Z 0f5a88801b76d443c5e43c12a9804c0665727746
+2026-12-21T04:56:18.1561538Z         PASS [   0.347s] ( 1008/15986) peri-acp host::requests::tests::activation_tests::steer_activation_tests::steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input
+2026-12-21T04:56:35.0648511Z         FAIL [   0.141s] ( 1302/15986) peri-acp host::requests::tests::recovery_tests::durability_tests::durable_stop_survives_late_continuation_and_process_death
+2026-12-21T04:56:35.0658904Z     Stop committed, cold work_state=Working, recovered=1, report=RecoveryReport { root_thread_id: "01a296f5-67a1-7ed2-9184-803d9cd9c19b", entered_thread_id: "01a296f5-67a1-7ed2-9184-803d9cd9c19b", reused: [], recovered: ["01a296f5-67a1-7ed2-9184-803d9cd9c19b"], skipped: [], failures: [], peripheral_tasks: Unknown { detail: "session MCP pool is not live in this process" } }
+2026-12-21T04:56:43.4637174Z         PASS [   0.090s] ( 1443/15986) peri-acp host::requests::tests::user_input_tests::test_user_input_stop_revokes_ticket_before_cancel_token_registration
+2026-12-21T04:59:59.6159511Z         FAIL [   1.486s] (13905/15986) peri-tui::session_recovery_process recovery_is_exclusive_across_processes_and_released_on_crash
+2026-12-21T04:59:59.6280541Z     同一 thread 01a296f8-8187-76f1-9b21-6f7b97d29e76 同时有 2 个在途恢复模型请求，杀掉竞争宿主后仍有 1 个
+2026-12-21T05:00:41.5474844Z      Summary [ 289.797s] 15986 tests run: 15984 passed, 2 failed, 257 skipped
+2026-12-21T05:00:41.5476761Z         FAIL [   0.141s] ( 1302/15986) peri-acp host::requests::tests::recovery_tests::durability_tests::durable_stop_survives_late_continuation_and_process_death
+2026-12-21T05:00:41.5478886Z         FAIL [   1.486s] (13905/15986) peri-tui::session_recovery_process recovery_is_exclusive_across_processes_and_released_on_crash
+
+# Linux  1c56846ae67ecb38a671894dd6f160cd049d3a18
+# https://github.com/KonghaYao/peri/actions/runs/50732120295/job/156548595059
+2026-12-21T05:02:44.2569015Z 9538e48b3e054c34c4c2979817111b9748ee26ba
+2026-12-21T05:11:22.4311724Z         FAIL [   0.231s] ( 1014/16001) peri-acp host::requests::tests::activation_tests::steer_activation_tests::steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input
+2026-12-21T05:11:22.4333176Z       left: Null
+2026-12-21T05:11:22.4333462Z      right: "end_turn"
+2026-12-21T05:11:37.1173740Z         PASS [   0.146s] ( 1307/16001) peri-acp host::requests::tests::recovery_tests::durability_tests::busy_after_prepare_allows_explicit_reentry_with_the_same_reminder
+2026-12-21T05:11:37.4100002Z         PASS [   0.115s] ( 1309/16001) peri-acp host::requests::tests::recovery_tests::durability_tests::durable_stop_survives_late_continuation_and_process_death
+2026-12-21T05:11:38.9111031Z         PASS [   0.238s] ( 1334/16001) peri-acp host::requests::tests::recovery_tests::prompt_admission_tests::cancelled_user_never_reopens_stopped_but_fresh_input_can
+2026-12-21T05:11:42.7326213Z         PASS [   0.064s] ( 1451/16001) peri-acp host::requests::tests::user_input_tests::test_user_input_stop_revokes_ticket_before_cancel_token_registration
+2026-12-21T05:14:16.1295064Z         PASS [   4.245s] (14067/16001) peri-tui::session_recovery_process recovery_is_exclusive_across_processes_and_released_on_crash
+2026-12-21T05:14:59.9811913Z      Summary [ 239.399s] 16001 tests run: 16000 passed, 1 failed, 259 skipped
+2026-12-21T05:14:59.9812885Z         FAIL [   0.231s] ( 1014/16001) peri-acp host::requests::tests::activation_tests::steer_activation_tests::steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input
+
+# Linux  9ca8745a7e8d775beed063aba878216aac25eb9d
+# https://github.com/KonghaYao/peri/actions/runs/50734266059/job/156555288094
+2026-12-21T05:20:02.1830320Z c29a7aa615ae08e5090cb64afca717155d5e174d
+2026-12-21T05:28:09.5641855Z         PASS [   0.007s] (  566/16001) peri-acp host::dispatch_lock::tests::database_names_with_distinct_non_utf8_bytes_have_distinct_locks
+2026-12-21T05:28:09.5714194Z         PASS [   0.007s] (  567/16001) peri-acp host::dispatch_lock::tests::invalid_or_unopenable_lock_is_an_error
+2026-12-21T05:28:09.5748518Z         PASS [   0.014s] (  568/16001) peri-acp host::dispatch_lock::tests::independent_handles_contend_and_can_take_over_after_drop
+2026-12-21T05:28:09.5856100Z         PASS [   0.014s] (  569/16001) peri-acp host::dispatch_lock::tests::read_only_resources_do_not_create_a_lock_file
+2026-12-21T05:28:09.5929229Z         PASS [   0.018s] (  570/16001) peri-acp host::dispatch_lock::tests::separate_databases_and_threads_do_not_serialize_each_other
+2026-12-21T05:28:09.5943030Z         PASS [   0.009s] (  571/16001) peri-acp host::dispatch_lock::tests::unusual_thread_ids_never_become_path_components
+2026-12-21T05:28:10.5769328Z         PASS [   0.139s] (  594/16001) peri-acp host::executor_flow_tests::compact_history_tests::ownership_recovery_tests::a06_full_commit_then_flush_failure_preserves_archive_and_restores_only_active
+2026-12-21T05:28:23.5184182Z         PASS [   0.237s] ( 1014/16001) peri-acp host::requests::tests::activation_tests::steer_activation_tests::steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input
+2026-12-21T05:28:35.3022266Z         PASS [   0.043s] ( 1294/16001) peri-acp host::requests::tests::recovery_tests::behavior_tests::generation_change_rolls_back_admission
+2026-12-21T05:28:36.1365347Z         PASS [   0.136s] ( 1307/16001) peri-acp host::requests::tests::recovery_tests::durability_tests::busy_after_prepare_allows_explicit_reentry_with_the_same_reminder
+2026-12-21T05:28:36.3969132Z         PASS [   0.099s] ( 1309/16001) peri-acp host::requests::tests::recovery_tests::durability_tests::durable_stop_survives_late_continuation_and_process_death
+2026-12-21T05:28:37.5608636Z         PASS [   0.434s] ( 1313/16001) peri-acp host::requests::tests::recovery_tests::legacy_store_tests::schema_v13_read_only_entry_serves_history_with_execution_block
+2026-12-21T05:28:39.0929541Z         PASS [   0.159s] ( 1326/16001) peri-acp host::requests::tests::recovery_tests::prompt_admission_tests::cancelled_user_never_reopens_stopped_but_fresh_input_can
+2026-12-21T05:28:40.5147426Z         PASS [   0.086s] ( 1354/16001) peri-acp host::requests::tests::recovery_tests::recovery_child::target_change_during_assembly_rolls_back_the_assembled_child
+2026-12-21T05:28:40.5380721Z         PASS [   0.070s] ( 1355/16001) peri-acp host::requests::tests::recovery_tests::recovery_child::target_outside_the_root_tree_fails_without_assembly
+2026-12-21T05:28:40.6552472Z         PASS [   0.066s] ( 1358/16001) peri-acp host::requests::tests::recovery_tests::recovery_child::terminal_root_with_residual_working_is_not_recovered
+2026-12-21T05:28:40.7140872Z         PASS [   0.199s] ( 1360/16001) peri-acp host::requests::tests::recovery_tests::recovery_child::terminal_child_with_residual_working_is_not_recovered
+2026-12-21T05:28:43.0663077Z         PASS [   0.065s] ( 1451/16001) peri-acp host::requests::tests::user_input_tests::test_user_input_stop_revokes_ticket_before_cancel_token_registration
+2026-12-21T05:29:30.6280561Z         PASS [   0.004s] ( 6563/16001) peri-resources sessions::remote::session_work_state_tests::automatic_work_requires_exactly_one_confirmed_effect_even_on_replay
+2026-12-21T05:29:34.3522188Z         PASS [   0.030s] ( 6776/16001) peri-resources sessions::resources::tests::recovery_scope::legacy_read_only_database_yields_zero_candidates_without_writing
+2026-12-21T05:29:34.4489921Z         PASS [   0.029s] ( 6781/16001) peri-resources sessions::resources::tests::work_state::automatic_work_cannot_bypass_an_unresolved_write
+2026-12-21T05:29:34.4512643Z         PASS [   0.031s] ( 6782/16001) peri-resources sessions::resources::tests::work_state::automatic_work_cannot_restart_a_settled_child
+2026-12-21T05:29:34.4792175Z         PASS [   0.028s] ( 6783/16001) peri-resources sessions::resources::tests::work_state::automatic_work_does_not_overwrite_unknown_work_state
+2026-12-21T05:29:34.4814605Z         PASS [   0.032s] ( 6784/16001) peri-resources sessions::resources::tests::work_state::automatic_work_does_not_claim_success_on_rejected_or_ignored_updates
+2026-12-21T05:29:34.5198039Z         PASS [   0.041s] ( 6786/16001) peri-resources sessions::resources::tests::work_state::automatic_work_respects_a_stop_committed_by_another_host
+2026-12-21T05:31:05.2671937Z         PASS [   4.150s] (13917/16001) peri-tui::session_recovery_process recovery_is_exclusive_across_processes_and_released_on_crash
+2026-12-21T05:31:49.9933828Z      Summary [ 226.685s] 16001 tests run: 16001 passed, 259 skipped
+2026-12-21T05:41:46.0771337Z test sessions::remote::session_mq_tests::settlement_tests::remote_finalize_is_idempotent_once_landed ... ok
+2026-12-21T05:41:46.2961058Z test sessions::remote::session_mq_tests::settlement_tests::remote_finalize_unknown_reply_is_retryable ... ok
+2026-12-21T05:41:46.9351165Z test sessions::remote::session_work_state_tests::automatic_work_lost_reply_does_not_admit_execution ... ok
+2026-12-21T05:41:46.9716429Z test sessions::remote::session_work_state_tests::automatic_work_preserves_stopped_and_distinguishes_a_missing_session ... ok
+2026-12-21T05:41:47.1013759Z test result: ok. 109 passed; 0 failed; 0 ignored; 0 measured; 650 filtered out; finished in 4.06s
+
+# macOS  9ca8745a7e8d775beed063aba878216aac25eb9d
+# https://github.com/KonghaYao/peri/actions/runs/50734266059/job/156555288078
+2026-12-21T05:20:00.8468760Z c29a7aa615ae08e5090cb64afca717155d5e174d
+2026-12-21T05:37:09.7867990Z         PASS [   0.213s] ( 1015/16007) peri-acp host::requests::tests::activation_tests::steer_activation_tests::steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input
+2026-12-21T05:37:34.8763450Z         PASS [   0.145s] ( 1310/16007) peri-acp host::requests::tests::recovery_tests::durability_tests::busy_after_prepare_allows_explicit_reentry_with_the_same_reminder
+2026-12-21T05:37:35.0668790Z         PASS [   0.219s] ( 1312/16007) peri-acp host::requests::tests::recovery_tests::durability_tests::durable_stop_survives_late_continuation_and_process_death
+2026-12-21T05:37:36.0382280Z         PASS [   0.135s] ( 1330/16007) peri-acp host::requests::tests::recovery_tests::prompt_admission_tests::cancelled_user_never_reopens_stopped_but_fresh_input_can
+2026-12-21T05:37:41.8519110Z         PASS [   0.087s] ( 1452/16007) peri-acp host::requests::tests::user_input_tests::test_user_input_stop_revokes_ticket_before_cancel_token_registration
+2026-12-21T05:42:43.1754720Z         PASS [   3.875s] (14998/16007) peri-tui::session_recovery_process recovery_is_exclusive_across_processes_and_released_on_crash
+2026-12-21T05:42:56.2686680Z      Summary [ 389.569s] 16007 tests run: 16007 passed, 260 skipped
+
+# Windows  9ca8745a7e8d775beed063aba878216aac25eb9d
+# https://github.com/KonghaYao/peri/actions/runs/50734266059/job/156555288107
+2026-12-21T05:20:04.4908614Z c29a7aa615ae08e5090cb64afca717155d5e174d
+2026-12-21T05:33:27.5898556Z         PASS [   0.617s] (  944/15486) peri-acp host::requests::tests::activation_tests::steer_activation_tests::steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input
+2026-12-21T05:33:53.2489527Z         PASS [   0.411s] ( 1231/15486) peri-acp host::requests::tests::recovery_tests::durability_tests::busy_after_prepare_allows_explicit_reentry_with_the_same_reminder
+2026-12-21T05:33:53.6158030Z         PASS [   0.521s] ( 1233/15486) peri-acp host::requests::tests::recovery_tests::durability_tests::durable_stop_survives_late_continuation_and_process_death
+2026-12-21T05:33:55.6743969Z         PASS [   0.338s] ( 1251/15486) peri-acp host::requests::tests::recovery_tests::prompt_admission_tests::cancelled_user_never_reopens_stopped_but_fresh_input_can
+2026-12-21T05:34:08.3589483Z         PASS [   0.254s] ( 1372/15486) peri-acp host::requests::tests::user_input_tests::test_user_input_stop_revokes_ticket_before_cancel_token_registration
+2026-12-21T05:39:47.6321642Z      Summary [ 405.420s] 15486 tests run: 15486 passed, 252 skipped
