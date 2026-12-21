@@ -1,41 +1,17 @@
 # Peri Harness 研究索引
 
-第一批研究一次 Agent 循环能保证什么，以及这些保证怎样与 Rust 执行对应。先看[总报告](report.md)的七条结论与数据缺口。下表的数学稿可以独立阅读，无需 Lean 环境。
+当前课题 H07 研究 Agent 循环在任意观察时刻必须保持的安全性质。先读[结论与数据缺口](report.md)，再看[组合证明](H07/report.md)。数学稿可以脱离 Lean 阅读。
 
-| 课题 | 人读报告与专项证明 | 形式化入口 |
+| 编号 | 人读证明 | 机器核验 |
 |---|---|---|
-| H07　Agent 循环的安全与终止 | [控制、组合和终止](H07/report.md) · [Receive 单页切分](H07/Receive.md) · [投递确认与 Full](H07/Mailbox.md) · [工具准入](H07/Dispatch.md) | [H07.lean](H07.lean) |
-| H25　Rust 分支与规范的对应 | [映射与结论](H25/report.md) · [分支模拟证明](H25/Simulation.md) · [初态与分支差分](H25/Gates.md) · [工具与回执差分](H25/Probe.md) | [H25.lean](H25.lean) |
-
-## 依赖关系
-
-实线表示数学依赖，虚线表示有限输入上的对照。局部测试不能替代模拟证明。
-
-```mermaid
-flowchart TD
-    C["H07 控制规则"] --> B["预算与终止界"]
-    C --> J["同轮回答与行动"]
-    M["收件箱"] --> J
-    T["工具准入"] --> J
-    C --> S["H25 初态与分支模拟"]
-    S --> P["分支预算安全性"]
-    B --> P
-    R["Rust 生产片段"] -.-> S
-    R -.-> D["局部差分"]
-    F["Receive 切分"] --> D
-    M --> D
-    T --> D
-```
-
-## 版本与范围
-
-- Rust 基线为 [main 的 15b6600](https://github.com/KonghaYao/peri/tree/15b6600ab4dbd7c9c8647494e3257447e51156ea)。文中的行号按这一版核对。运行测试时从当前工作树读取代码。
-- [#801](https://github.com/KonghaYao/peri/pull/801) 的[原型](https://github.com/KonghaYao/peri/tree/5c67af16cb8944261456564a328275e6740b79b4/side-projects/harness-lean/Peri/Harness)提供了请求目录固定、回执与保护集等建模起点。本批按课题重写，加入预算、分支、整批校验、轨迹守恒和实现对照。基线没有已合入的 Lean 文件。新树不包含旧 `Peri.lean` 或 `Peri/` 模块，也没有把旧比较实验算作本批成果。
-- [#822](https://github.com/KonghaYao/peri/pull/822) 的 [Lean 4 工作流程](../../.claude/skills/lean4/SKILL.md)在这批研究中补入分层见证、非空性、实现对照、变异测试和导入审计。新课题沿用 `H编号/` 目录，将人读结论、假设、反例、源码和复验方法一同索引。
+| H07.1　循环与接收 | [循环不变量](H07/report.md) · [单页前缀](H07/Receive.md) | [Control](H07/Control.lean) · [Receive](H07/Receive.lean) |
+| H07.2　外部投递 | [MQ、历史与冷重启](H07/MQ.md) · [回执与保护集](H07/Mailbox.md) | [MQ](H07/MQ.lean) · [Delivery](H07/Delivery.lean) · [Mailbox](H07/Mailbox.lean) · [Replay](H07/Replay.lean) |
+| H07.3　工具准入 | [固定本轮调用目录](H07/Dispatch.md) | [Dispatch](H07/Dispatch.lean) |
+| 同一执行轨迹 | [三条性质怎样组合](H07/report.md) | [Joint](H07/Joint.lean) |
 
 ## 复验
 
-在完整 Peri 工作树中运行。使用 [Lean 4.19.0](lean-toolchain) 自带的 Lake，无外部 Lean 包。差分实验需要 [Rust 1.99.0](../../rust-toolchain.toml)、Python 3.12 和系统链接器。首次使用工具链管理器时需先取得对应版本。
+在 Peri 完整工作树中使用 [Lean 4.19.0](lean-toolchain) 自带的 Lake 和 Python 3.12。无外部 Lean 包。
 
 ```sh
 cd side-projects/harness-lean
@@ -43,6 +19,16 @@ lake build
 ./check.sh
 ```
 
-[检查入口](check.sh)重建两个根模块，核对课题目录中每个源文件是否进入导入图，审计安全声明的公理依赖，并逐一检查定理的 `#print axioms` 输出。允许依赖 `propext`、`Classical.choice`、`Quot.sound`。如需查看每条记录，运行 `python3 scripts/audit.py --verbose`。输出包含编译器生成的辅助定理，不能当成研究命题数。
+[检查入口](check.sh)重建 [H07 根模块](H07.lean)，核对课题目录下所有源文件都在导入图内，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)隔离验证漏导入、未用公理、不安全公理、占位证明和私有原生判定依赖均会被拦截。
 
-[审计自测](scripts/test_audit.py)在隔离目录注入漏导入、未用公理、不安全公理、占位证明及私有原生判定依赖。随后 [compare.py](H25/compare.py)、[gates.py](H25/gates.py) 和 [receive.py](H25/receive.py) 在临时目录编译选取的 Rust 代码与变异副本。源码提取不唯一、编译失败、结果缺行、基线差异或变异未检出都会使检查失败。检查不调用模型服务，不连接真实数据库。
+在 POSIX 及 SQLite 3.37 以上环境，可单独复跑[本地持久化实验](scripts/mq_recovery.py)。它只在临时目录创建测试库和写进程，测试 7 个进程中断点及排除、物理删除的区别。
+
+```sh
+python3 scripts/mq_recovery.py
+```
+
+## 基线
+
+- Rust 依据为 [main 的 15b6600](https://github.com/KonghaYao/peri/tree/15b6600ab4dbd7c9c8647494e3257447e51156ea)。源码位置按此版本核对，实验直接读取当前工作树的 SQL。
+- [#801](https://github.com/KonghaYao/peri/pull/801) 提供了请求目录、回执与保护集的建模起点。本工程按课题重写，没有引入旧模块树。
+- [Lean 4 工作流程](../../.claude/skills/lean4/SKILL.md)沿用 [#822](https://github.com/KonghaYao/peri/pull/822) 的基础，补入从上下游共同证明前提、区分持久与热态、检验边界见证和审核导入覆盖等步骤。

@@ -1,8 +1,8 @@
 import Init
 
 /-! H07.2. A single mailbox, after canonical delivery. A receipt is checked as
-a batch. Ordinary deliveries retain a tombstone. Retired monitor alerts rely
-on the upstream MQ for deduplication. See Mailbox.md for the abstraction. -/
+a batch. Ordinary deliveries retain a tombstone. For retired monitor alerts,
+H07.Delivery derives the bound from the upstream MQ and durable history. See Mailbox.md for the abstraction. -/
 
 namespace H07.Mailbox
 
@@ -180,7 +180,7 @@ theorem balance (retire : Nat → Bool) (s : State) (events : List Event) (d : N
     have rest := ih (step retire s e)
     omega
 
-/-- This hypothesis can be discharged by a durable MQ deduplication theorem.
+/-- H07.Delivery derives the upstream bound from the queue and history.
 It allows repeated arrival messages that do not recreate a responsibility. -/
 theorem single_admission (retire : Nat → Bool) (events : List Event) (d : Nat)
     (once : admissions retire empty events d ≤ 1) :

@@ -55,4 +55,33 @@ theorem preserve {b : Nat} {s t : State} {e : Event} (h : Inv b s)
   rcases s with ⟨pc, used, acts⟩
   cases pc <;> cases e <;> simp [step] at ok <;>
     (try obtain ⟨_, rfl⟩ := ok) <;> (try subst t) <;> simp_all [Inv, credit] <;> omega
+
+def run (b : Nat) (s : State) : List Event → Option State
+  | [] => some s
+  | e :: es => (step b s e).bind fun t => run b t es
+
+theorem invariant {b : Nat} {s t : State} {es : List Event}
+    (inv : Inv b s) (ok : run b s es = some t) : Inv b t := by
+  induction es generalizing s with
+  | nil =>
+    simp [run] at ok
+    exact ok ▸ inv
+  | cons e es ih =>
+    simp only [run, Option.bind_eq_some] at ok
+    obtain ⟨mid, h, rest⟩ := ok
+    exact ih (preserve inv h) rest
+
+theorem acts_bounded {b : Nat} {t : State} {es : List Event}
+    (ok : run b start es = some t) : t.acts ≤ t.used ∧ t.used ≤ b := by
+  obtain ⟨le, paid, _⟩ := invariant (initial b) ok
+  omega
+
+/-- A loop may run forever. Safety at any observation needs only its prefix. -/
+theorem running_safe {b : Nat} {states : Nat → State} {events : Nat → Event}
+    (first : states 0 = start) (legal : ∀ i, step b (states i) (events i) = some (states (i+1)))
+    (n : Nat) : Inv b (states n) := by
+  induction n with
+  | zero => rw [first]; exact initial b
+  | succ n ih => exact preserve ih (legal n)
+
 end H07.Control

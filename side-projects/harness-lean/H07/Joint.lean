@@ -1,6 +1,6 @@
-import H07.Progress
+import H07.Control
 import H07.Dispatch
-import H07.Mailbox
+import H07.Delivery
 
 /-! Synchronized observations of one RCRA execution. A completed Act
 consumes the *same* receipt and catalog as its corresponding Reason.
@@ -22,7 +22,7 @@ def bind (s : Mailbox.State) (a : Answer) : Packet :=
 
 abbrev Row := Dispatch.Batch × List Dispatch.Grant
 
-def record (ms : List Mailbox.Event) : Control.Event → List Mailbox.Event
+def record (ms : List Delivery.Event) : Control.Event → List Delivery.Event
   | .hookStop => ms ++ [.suspend]
   | .limit => ms ++ [.block]
   | _ => ms
@@ -30,30 +30,40 @@ def record (ms : List Mailbox.Event) : Control.Event → List Mailbox.Event
 inductive Exit where
   | cancelled | error | settlementDue | unhandledError
 
-def Exit.cleanup (ms : List Mailbox.Event) : Exit → List Mailbox.Event
+def Exit.cleanup (ms : List Delivery.Event) : Exit → List Delivery.Event
   | .cancelled => ms ++ [.suspend]
   | .error => ms ++ [.block]
   | .settlementDue | .unhandledError => ms
 
+structure Session where
+  owner : Nat
+  store : Delivery.Store
+  mailbox : Mailbox.State
+
+def Session.visible (base : Session) := Delivery.log base.owner base.store
+
+def Session.current (base : Session) (retire : Nat → Bool) (ms : List Delivery.Event) :=
+  (base.visible ms).foldl (Mailbox.step retire) base.mailbox
+
 /-- The lists are observations in chronological order. The witness is indexed
 by control state and pending packet, not by the properties we want to prove. -/
-inductive Trace (b : Nat) (retire : Nat → Bool) (base : Mailbox.State) :
-    Control.State → Option Packet → List Mailbox.Event → List Row → Prop where
+inductive Trace (b : Nat) (retire : Nat → Bool) (base : Session) :
+    Control.State → Option Packet → List Delivery.Event → List Row → Prop where
   | start : Trace b retire base Control.start none [] []
   | advance {s t ms rows e} (prev : Trace b retire base s none ms rows)
       (ordinary : e ≠ .answered) (notAct : e ≠ .acted) (normal : e ≠ .abort)
       (ok : Control.step b s e = some t) :
       Trace b retire base t none (record ms e) rows
-  | handoff {s ms rows} (prev : Trace b retire base s none ms rows)
-      (atReceive : s.pc = .receive ∨ s.pc = .steer) (id : Nat) :
-      Trace b retire base s none (ms ++ [.receive id]) rows
+  | transaction {s ms rows} (prev : Trace b retire base s none ms rows)
+      (atReceive : s.pc = .receive ∨ s.pc = .steer) (id : Nat) (op : MQ.Op) (hot : Bool) :
+      Trace b retire base s none (ms ++ [.tx id op hot]) rows
   | full {s ms rows} (prev : Trace b retire base s none ms rows)
       (preparing : s.pc = .compact ∨ s.pc = .reason) :
       Trace b retire base s none (ms ++ [.full]) rows
   | answer {s t ms rows} (prev : Trace b retire base s none ms rows)
       (ok : Control.step b s .answered = some t) (a : Answer) :
-      Trace b retire base t (some (bind (ms.foldl (Mailbox.step retire) base) a))
-        (ms ++ [.capture (bind (ms.foldl (Mailbox.step retire) base) a).receipt]) rows
+      Trace b retire base t (some (bind (base.current retire ms) a))
+        (ms ++ [.capture (bind (base.current retire ms) a).receipt]) rows
   | applied {s t ms rows p} (prev : Trace b retire base s (some p) ms rows)
       (ok : Control.step b s .acted = some t) (committed : Bool) :
       Trace b retire base t none (ms ++ [.act p.receipt committed])
@@ -77,7 +87,7 @@ theorem composed {b retire base s p ms rows}
     rcases s with ⟨ph, used, acts⟩
     cases ph <;> cases e <;> simp [Control.step] at ok <;>
       (try obtain ⟨_, rfl⟩ := ok) <;> (try subst t) <;> simp_all
-  | handoff _ _ _ ih | full _ _ ih => exact ih
+  | transaction _ _ _ _ _ ih | full _ _ ih => exact ih
   | @answer s t ms rows _ ok a ih =>
     refine ⟨Control.preserve ih.1 ok, ?_⟩
     rcases s with ⟨ph, used, acts⟩
@@ -102,27 +112,48 @@ theorem composed {b retire base s p ms rows}
     cases ph <;> simp [Control.step] at ok <;> subst t <;>
       exact ⟨ih.2.1, ih.2.2.1, by simp⟩
 
+/-- A running loop has no operation that physically erases durable history. -/
+theorem no_erase {b retire base s p ms rows}
+    (tr : Trace b retire base s p ms rows) (d : Nat) :
+    Delivery.erases d ms = 0 := by
+  induction tr with
+  | start => rfl
+  | @advance _ _ _ _ e _ _ _ _ _ ih =>
+    cases e <;> simp_all only [record, Delivery.erases, List.filterMap_append,
+      List.filterMap_cons, List.filterMap_nil, List.append_nil]
+  | @interrupted _ _ _ _ _ _ why _ ih =>
+    cases why <;> simp_all only [Exit.cleanup, Delivery.erases, List.filterMap_append,
+      List.filterMap_cons, List.filterMap_nil, List.append_nil]
+  | transaction _ _ _ _ _ ih | full _ _ ih | answer _ _ _ ih | applied _ _ _ ih =>
+    simpa [Delivery.erases, List.filterMap_append] using ih
+
 theorem end_to_end {b retire base s p ms rows}
-    (tr : Trace b retire base s p ms rows) (d : Nat) (keep : retire d = false) :
+    (tr : Trace b retire base s p ms rows) (d : Nat)
+    (initial : (base.mailbox d).phase.live.toNat ≤ Delivery.hist base.store d) :
     rows.length ≤ b ∧ Checked rows ∧
-    Mailbox.confirmations retire base ms d ≤ 1 ∧
-    Mailbox.confirmations retire base ms d +
-       (ms.foldl (Mailbox.step retire) base d).phase.live.toNat =
-       (base d).phase.live.toNat + Mailbox.admissions retire base ms d := by
+    Mailbox.confirmations retire base.mailbox (base.visible ms) d ≤ 1 ∧
+    Mailbox.confirmations retire base.mailbox (base.visible ms) d +
+       (base.current retire ms d).phase.live.toNat =
+       (base.mailbox d).phase.live.toNat +
+       Mailbox.admissions retire base.mailbox (base.visible ms) d := by
   obtain ⟨⟨le, paid, _⟩, count, granted, _⟩ := composed tr
-  exact ⟨by omega, granted, Mailbox.retained_at_most_once _ _ _ _ keep, Mailbox.balance _ _ _ _⟩
+  exact ⟨by omega, granted,
+    Delivery.at_most_once base.owner d base.store ms retire base.mailbox initial (no_erase tr d),
+    Mailbox.balance _ _ _ _⟩
 
 /-- One real admission and one confirmation, even after a Full. A trace
 witness rules out the degenerate implementation that never takes a step. -/
 theorem can_act :
-    ∃ ms rows, Trace 1 (fun _ => false) Mailbox.empty ⟨.stopped, 1, 1⟩ none ms rows ∧
-      Mailbox.confirmations (fun _ => false) Mailbox.empty ms 7 = 1 ∧
+    ∃ ms rows, Trace 1 (fun _ => true) ⟨4, Delivery.empty, Mailbox.empty⟩ ⟨.stopped, 1, 1⟩ none ms rows ∧
+      Mailbox.confirmations (fun _ => true) Mailbox.empty (Delivery.log 4 Delivery.empty ms) 7 = 1 ∧
       ∃ row ∈ rows, row.2 ≠ [] := by
   let c : Dispatch.Call := ⟨"u", "Read", "x"⟩
   let b : Dispatch.Batch := ⟨fun _ => some ⟨"builtin", "Read"⟩, [c], fun raw _ => some raw⟩
   let a : Answer := ⟨b, 3, [7], [7]⟩
-  have h0 := Trace.start (b := 1) (retire := fun _ => false) (base := Mailbox.empty)
-  have h1 := Trace.handoff h0 (.inl rfl) 7
+  have h0 := Trace.start (b := 1) (retire := fun _ => true)
+    (base := ⟨4, Delivery.empty, Mailbox.empty⟩)
+  have queued := Trace.transaction h0 (.inl rfl) 7 (.enqueue ⟨4, 88, 0, .terminal⟩ 1) false
+  have h1 := Trace.transaction queued (.inl rfl) 7 (.receive 4 1 false) true
   have h2 := Trace.advance (t := ⟨.compact, 1, 0⟩) (e := .admit) h1 (by decide) (by decide) (by decide) rfl
   have h3 := Trace.full h2 (.inl rfl)
   have h4 := Trace.advance (t := ⟨.reason, 1, 0⟩) (e := .prepared) h3 (by decide) (by decide) (by decide) rfl
@@ -136,17 +167,8 @@ theorem can_act :
 /-- A Hook stop and an exhausted budget must not leave Ready work behind. -/
 theorem stopped_cleanup (s : Mailbox.State) (d : Nat) (ready : (s d).phase = .ready)
     (retire : Nat → Bool) :
-    ((record [] .hookStop).foldl (Mailbox.step retire) s d).phase = .suspended ∧
-    ((record [] .limit).foldl (Mailbox.step retire) s d).phase = .blocked := by
-  simp [record, Mailbox.step, ready, Mailbox.Phase.live]
-
-/-- The control bound does not bound the number of mailbox operations. -/
-theorem handoff_unbounded (n : Nat) :
-    ∃ ms, Trace 0 (fun _ => false) Mailbox.empty Control.start none ms [] ∧ ms.length = n := by
-  induction n with
-  | zero => exact ⟨_, .start, rfl⟩
-  | succ n ih =>
-    obtain ⟨ms,h,count⟩ := ih
-    exact ⟨_, Trace.handoff h (.inl rfl) n, by simp [count]⟩
+    ((Delivery.log 4 Delivery.empty (record [] .hookStop)).foldl (Mailbox.step retire) s d).phase = .suspended ∧
+    ((Delivery.log 4 Delivery.empty (record [] .limit)).foldl (Mailbox.step retire) s d).phase = .blocked := by
+  simp [record, Delivery.log, Delivery.observe, Mailbox.step, ready, Mailbox.Phase.live]
 
 end H07.Joint
