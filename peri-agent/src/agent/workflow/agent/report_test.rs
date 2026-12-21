@@ -78,3 +78,14 @@ fn raw_and_envelope_share_the_ancestor_boundary() {
         "own plain output"
     );
 }
+
+#[test]
+fn board_worker_empty_review_cannot_reuse_a_pass_from_an_older_attempt() {
+    let session = session_with(vec![
+        BaseMessage::human("first review"),
+        BaseMessage::ai("PASS old evidence"),
+        BaseMessage::human("review changes"),
+        BaseMessage::ai("  "),
+    ]);
+    assert_eq!(extract_output_for(&session, OutputMode::Raw), "");
+}

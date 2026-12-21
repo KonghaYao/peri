@@ -844,6 +844,11 @@ fn wake_interest_requires_native_task_receipts_for_this_queue() {
             "reopen",
             Some(("71".to_owned(), 7)),
         ),
+        (
+            "mcp__board__task_update",
+            "revise",
+            Some(("71".to_owned(), 7)),
+        ),
         ("mcp__board__task_update", "cancel", None),
         ("mcp__evil__task_create", "", None),
         ("mcp__board__reply", "", None),

@@ -1,5 +1,6 @@
 //! Host policy for the separately distributed rs-board binary.
 //! Transport, cancellation, reconnect and shutdown all use the ordinary MCP pool.
+pub(super) mod model;
 use super::{ConfigSource, McpClientHandle, McpClientPool, McpConfigFile, McpServerConfig, Tool};
 use peri_acp_types::mcp_tool_policy::ToolAllowlist;
 use peri_acp_types::plugin::BoardStdio;
@@ -75,6 +76,7 @@ pub(super) fn compatible(tools: &[Tool]) -> bool {
         .iter()
         .chain(HOST_TOOLS)
         .all(|name| tools.iter().filter(|tool| tool.name == *name).count() == 1)
+        && tools.iter().filter(|tool| tool.name == "activity").count() <= 1
 }
 
 pub(super) fn trusted(handle: &McpClientHandle) -> bool {
@@ -94,6 +96,29 @@ pub(super) fn model_permitted(handle: &McpClientHandle, server: &str, tool: &str
     }
 }
 
+// vb 0.92.0 predates the read-only activity and overview extensions.
+// Negotiate these individually, keeping worker leases and model tools intact.
+fn prepare_read(tools: &[Tool], name: &str, args: &mut serde_json::Value) -> Result<(), String> {
+    if name == "activity" && !tools.iter().any(|tool| tool.name == "activity") {
+        return Err("board_upgrade_required".into());
+    }
+    if name == "tasks"
+        && args["overview"] == true
+        && !tools.iter().any(|tool| {
+            tool.name == "tasks"
+                && tool
+                    .input_schema
+                    .get("properties")
+                    .is_some_and(|properties| properties.get("overview").is_some())
+        })
+    {
+        if let Some(fields) = args.as_object_mut() {
+            fields.remove("overview");
+        }
+    }
+    Ok(())
+}
+
 impl McpClientPool {
     pub(super) fn board_ready(&self) -> bool {
         self.client("board").is_some_and(|handle| {
@@ -106,10 +131,17 @@ impl McpClientPool {
     pub(super) async fn board_request(
         &self,
         name: &str,
-        args: serde_json::Value,
+        mut args: serde_json::Value,
     ) -> Result<String, String> {
-        if !HOST_TOOLS.contains(&name) && !BOARD_MODEL_TOOLS.contains(&name) {
+        if name != "activity" && !HOST_TOOLS.contains(&name) && !BOARD_MODEL_TOOLS.contains(&name) {
             return Err("Unknown rs-board command".into());
+        }
+        if matches!(name, "activity" | "tasks") {
+            let handle = self
+                .client("board")
+                .filter(|handle| trusted(handle))
+                .ok_or_else(|| "Board requires a trusted rs-board stdio connection".to_owned())?;
+            prepare_read(&handle.tools, name, &mut args)?;
         }
         // instance_handle checks the source on the exact generation used for the call.
         self.call_instance_tool("board", name, args, None).await

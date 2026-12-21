@@ -17,7 +17,7 @@ use super::BoardTaskConsumer;
 
 fn grant() -> Value {
     json!({
-        "task":{"channel":"work","text":"check files","id":"7","version":6,"labels":{"kind":"research"},
+        "task":{"channel":"work","text":"check files","id":"7","version":6,"createdAt":"2026-12-20T00:00:00Z","labels":{"kind":"research"},
             "task":{"epoch":1,"state":"claimed","claim":{"actor":"local:user:test+peri","until":"2099-01-01T00:00:00Z"}}},
         "proof":"private-proof"
     })
@@ -185,6 +185,9 @@ impl Fixture {
             client: Client(self.wire.clone()),
             executor: self.agent.clone(),
             shutdown: CancellationToken::new(),
+            dir: self.dir.path().to_owned(),
+            parent: "owner".into(),
+            progress: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -405,4 +408,159 @@ async fn attachment_only_native_claim_is_blocked_without_invoking_an_agent() {
     work.run(held, CancellationToken::new()).await.unwrap();
     assert_eq!(f.wire.args("task_block").len(), 1);
     assert!(f.agent.calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn task_binding_survives_drain_handoff_and_stale_claims() {
+    use super::continuity::{lookup, prepare};
+    let f = Fixture::new();
+    let dir = f.dir.path();
+    let mut held = f.execution().client.claim().await.unwrap().unwrap();
+    let first = prepare(dir, "first", &held, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let thread = first.thread_id.clone();
+    assert!(!first.resume);
+    let drain = first.guard.clone();
+    drop(first);
+    held.epoch += 1;
+    assert!(prepare(dir, "second", &held, Arc::new(|_| {}))
+        .await
+        .is_err());
+    drop(drain);
+    let retry = prepare(dir, "second", &held, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(retry.thread_id, thread);
+    assert!(!retry.resume);
+    (retry.on_created)("second").unwrap();
+    assert!((retry.on_created)("first").is_err());
+    drop(retry);
+    let record = lookup(dir, &held.id).unwrap();
+    assert!(record.initialized && record.finished_at.is_some());
+    assert_eq!(record.parent_id, "second");
+    assert!(prepare(dir, "third", &held, Arc::new(|_| {}))
+        .await
+        .is_err());
+    held.epoch += 1;
+    let revision = prepare(dir, "third", &held, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert!(revision.resume);
+    assert_eq!(revision.thread_id, thread);
+    assert_eq!(revision.original_parent_id, "second");
+    held.id = "8".into();
+    let review = prepare(dir, "second", &held, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_ne!(review.thread_id, thread);
+}
+
+#[tokio::test]
+async fn recycled_identity_and_broken_bindings_never_silently_fork_a_session() {
+    use super::continuity::prepare;
+    let f = Fixture::new();
+    let dir = f.dir.path();
+    let mut held = f.execution().client.claim().await.unwrap().unwrap();
+    drop(
+        prepare(dir, "first", &held, Arc::new(|_| {}))
+            .await
+            .unwrap(),
+    );
+    held.epoch += 1;
+    held.created_at.push('x');
+    assert!(prepare(dir, "first", &held, Arc::new(|_| {}))
+        .await
+        .is_err());
+    held.created_at.pop();
+    std::fs::write(dir.join("workers/7.json"), b"broken").unwrap();
+    assert!(prepare(dir, "first", &held, Arc::new(|_| {}))
+        .await
+        .is_err());
+    held.id = "../7".into();
+    assert!(prepare(dir, "first", &held, Arc::new(|_| {}))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn assignment_excerpts_are_bounded_and_only_include_public_text_from_this_attempt() {
+    let f = Fixture::new();
+    let held = f.execution().client.claim().await.unwrap().unwrap();
+    let mut thread = json!({"message":grant()["task"], "replies":[
+        {"re":"7","channel":"work","text":"keep","proof":"secret"},
+        {"re":"8","channel":"work","text":"unrelated"},
+        {"re":"7","channel":"work","text":"hidden","deleted":true},
+        {"re":"7","channel":"work","text":"📝".repeat(1300)}
+    ]});
+    let mut prompt = String::new();
+    super::execution::append_notes(&mut prompt, &held, &thread);
+    assert!(prompt.contains("keep") && prompt.contains('…'));
+    assert_eq!(prompt.matches('📝').count(), 1200);
+    for private in ["secret", "unrelated", "hidden", "private-proof"] {
+        assert!(!prompt.contains(private));
+    }
+    thread["message"]["task"]["epoch"] = json!(22);
+    let mut changed = String::new();
+    super::execution::append_notes(&mut changed, &held, &thread);
+    assert!(changed.is_empty());
+}
+
+#[tokio::test]
+async fn board_resource_serializes_different_tasks_and_releases_on_cancellation() {
+    let f = Fixture::new();
+    let work = f.execution();
+    let mut first = work.client.claim().await.unwrap().unwrap();
+    first.resource = Some("checkout".into());
+    let live = CancellationToken::new();
+    let lock = work
+        .resource_lock(&mut first, &live)
+        .await
+        .unwrap()
+        .unwrap();
+    first.id = "8".into();
+    let canceled = CancellationToken::new();
+    {
+        let waiter = work.resource_lock(&mut first, &canceled);
+        tokio::pin!(waiter);
+        tokio::select! {
+            _= &mut waiter=>panic!("second task ran concurrently"),
+            _=tokio::time::sleep(Duration::from_millis(60))=>canceled.cancel(),
+        }
+        assert!(waiter.await.unwrap().is_none());
+    }
+    first.resource = Some("other".into());
+    assert!(work
+        .resource_lock(&mut first, &live)
+        .await
+        .unwrap()
+        .is_some());
+    drop(lock);
+    first.resource = Some("checkout".into());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(2),
+        work.resource_lock(&mut first, &live)
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .is_some());
+}
+
+#[tokio::test]
+async fn board_wrong_dependency_cannot_be_substituted_and_never_starts_agent() {
+    let f = Fixture::new();
+    let work = f.execution();
+    let mut held = work.client.claim().await.unwrap().unwrap();
+    // The fixture's read returns #7, not prerequisite #32.
+    held.needs = vec!["32".into()];
+    work.run(held, CancellationToken::new()).await.unwrap();
+    assert!(f.agent.calls.lock().is_empty());
+    let blocked = f.wire.args("task_block");
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0]["reason"].as_str().unwrap().contains("#32"));
+    assert!(!blocked[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("private-proof"));
 }

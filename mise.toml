@@ -12,7 +12,7 @@ lefthook = "2.2.4"
 cargo-nextest = "0.9.148" # prebuilt runner used by CI
 node = "24.22.3"
 bun = "1.4.5" # changing Bun can change the workflow sidecar digest
-"github:KonghaYao/rs-board" = "0.92.0" # vb for local Coordinator sessions
+"github:KonghaYao/rs-board" = "0.93.0" # vb for local Coordinator sessions
 
 # Host build prerequisites on Debian/Ubuntu. Apply explicitly with
 # mise bootstrap packages apply. Other hosts use their native compiler/SDK.

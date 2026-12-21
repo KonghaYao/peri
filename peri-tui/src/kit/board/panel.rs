@@ -22,6 +22,7 @@ struct LiveArea(Rc<Cell<Option<Rect>>>);
 impl Hook for LiveArea {
     fn pre_component_draw(&mut self, drawer: &mut ComponentDrawer) {
         self.0.set(Some(drawer.area));
+        mouse_router::register_board(&self.0);
     }
 }
 

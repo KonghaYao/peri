@@ -22,7 +22,12 @@ pub(super) struct Page {
 pub(super) struct Assignment {
     pub id: String,
     pub epoch: u64,
+    pub created_at: String,
+    pub revision_reason: Option<String>,
+    pub retry_reason: Option<String>,
     pub prompt: String,
+    pub needs: Vec<String>,
+    pub resource: Option<String>,
     pub read_only: bool,
     pub review: bool,
     pub proof: String,
@@ -50,8 +55,41 @@ impl Assignment {
         {
             return Err("invalid or expiring Board grant".into());
         }
+        let id = part(&message["id"])?;
+        let created_at = part(&message["createdAt"])?;
+        if id.len() > 16
+            || !id.bytes().all(|b| b.is_ascii_digit())
+            || chrono::DateTime::parse_from_rfc3339(&created_at).is_err()
+        {
+            return Err("invalid Board task identity".into());
+        }
+        let needs: Vec<String> = task
+            .get("needs")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| "invalid Board prerequisites")?
+            .unwrap_or_default();
+        if needs.len() > 20
+            || needs.iter().any(|key| {
+                key.is_empty()
+                    || key == &id
+                    || key.len() > 16
+                    || !key.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return Err("invalid Board prerequisites".into());
+        }
         Ok(Self {
-            id: part(&message["id"])?,
+            needs,
+            resource: message["labels"]["resource"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            id,
+            created_at,
+            revision_reason: task["revisionReason"].as_str().map(str::to_owned),
+            retry_reason: task["retryReason"].as_str().map(str::to_owned),
             epoch: task["epoch"]
                 .as_u64()
                 .filter(|n| *n > 0)
@@ -153,7 +191,14 @@ impl Client {
             }
         };
         let next = Assignment::parse(&value)?;
-        if held.id != next.id || held.epoch != next.epoch {
+        if held.id != next.id
+            || held.epoch != next.epoch
+            || held.created_at != next.created_at
+            || held.read_only != next.read_only
+            || held.review != next.review
+            || held.resource != next.resource
+            || held.needs != next.needs
+        {
             return Err("Board lease identity changed".into());
         }
         held.proof = next.proof;

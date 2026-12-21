@@ -89,9 +89,12 @@ fn extract_plain_output(session: &Arc<Session>) -> String {
     let transcript = transcript.read();
     transcript.entries()[transcript.ancestor_len()..]
         .iter()
+        .rev()
+        // A restored worker may have returned PASS in an earlier attempt.
+        // A blank new answer must never authorize a task using that verdict.
+        .take_while(|entry| !matches!(entry.as_message(), Some(BaseMessage::Human { .. })))
         .filter(|entry| !transcript.flags(entry.id()).excluded)
         .filter_map(|entry| entry.as_message())
-        .rev()
         .filter(|message| matches!(message, BaseMessage::Ai { .. }))
         .map(|message| message.content())
         .find(|text| !text.trim().is_empty())

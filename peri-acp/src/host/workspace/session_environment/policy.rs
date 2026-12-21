@@ -158,7 +158,7 @@ fn board_binary(
         .find(|bin| executable(bin))
         .ok_or_else(|| super::AcpError::new(
             -32010,
-            "Board requires vb on PATH. Install rs-board with `mise use -g github:KonghaYao/rs-board@0.92.0` or disable coordinator-v1.",
+            "Board requires vb on PATH. Install rs-board with `mise use -g github:KonghaYao/rs-board@0.93.0` or disable coordinator-v1.",
         ))
 }
 

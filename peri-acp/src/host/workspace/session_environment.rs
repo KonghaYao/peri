@@ -749,8 +749,7 @@ impl SessionEnvironment {
         &self.builtin_closed
     }
 
-    /// `cfg(test)`：测试观察面——bootstrap 装配是否启动受管 Board。
-    #[cfg(test)]
+    /// The managed Board selected at assembly. Never accept a Board path from a viewer.
     pub(crate) fn board_input(&self) -> Option<&peri_acp_types::plugin::BoardStdio> {
         self.board_input.as_ref()
     }

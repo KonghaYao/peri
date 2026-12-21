@@ -83,12 +83,14 @@ async fn board_tasks_flag_off_returns_board_disabled() {
     let _home = HomeDirGuard::set(tmp.path());
     let (cfg, sessions, id, _) = session_fixture(&tmp, false).await;
     let (client, task) = start_session_server_loop(cfg, sessions).await;
-    let error = client
-        .send_request("board/tasks", json!({"sessionId": id}))
-        .await
-        .expect_err("flag off must not expose the board");
-    assert_eq!(error.code, -32601);
-    assert_eq!(error.message, "board_disabled");
+    for method in ["board/tasks", "board/activity", "board/history"] {
+        let error = client
+            .send_request(method, json!({"sessionId": id}))
+            .await
+            .expect_err("flag off must not expose the board");
+        assert_eq!(error.code, -32601);
+        assert_eq!(error.message, "board_disabled");
+    }
     client.close();
     task.await.unwrap();
 }
@@ -180,6 +182,30 @@ async fn board_tasks_uses_session_pool_and_checks_closing() {
     assert_eq!(tasks["tasks"][0]["id"], root);
     assert_eq!(tasks["tasks"][0]["reason"], "waiting");
     assert!(tasks["tasks"][0].get("proof").is_none());
+    let thread_params = json!({"sessionId":id,"taskId":root});
+    let activity = client
+        .send_request("board/activity", thread_params.clone())
+        .await;
+    if tasks["overview"].is_object() {
+        let filtered = client
+            .send_request("board/tasks", json!({"sessionId":id,"state":"completed"}))
+            .await
+            .unwrap();
+        assert_eq!(filtered["tasks"], json!([]));
+        assert_eq!(filtered["overview"]["counts"]["blocked"], 1);
+        assert_eq!(filtered["overview"]["attention"][0]["id"], root);
+        let activity = activity.unwrap();
+        assert_eq!(activity["events"][0]["taskId"], root);
+        assert_eq!(activity["events"][0]["kind"], "task.blocked");
+        assert_eq!(activity["events"][0]["text"], "waiting");
+    } else {
+        assert_eq!(activity.unwrap_err().message, "board_upgrade_required");
+    }
+    let absent = client
+        .send_request("board/history", thread_params.clone())
+        .await
+        .expect_err("viewing a task must not initialize a worker session");
+    assert_eq!(absent.message, "board_not_found");
     let write =
         json!({"sessionId":id,"taskId":root,"text":"Review complete","requestId":"human-1"});
     for _ in 0..2 {
@@ -189,12 +215,13 @@ async fn board_tasks_uses_session_pool_and_checks_closing() {
             .unwrap();
         assert_eq!(reply, json!({"accepted":true}));
     }
-    let thread_params = json!({"sessionId":id,"taskId":root});
     let thread = client
         .send_request("board/thread", thread_params.clone())
         .await
         .unwrap();
     assert_eq!(thread["messages"][0]["id"], root);
+    assert_eq!(thread["task"]["id"], root);
+    assert_eq!(thread["task"]["reason"], "waiting");
     assert_eq!(
         thread["messages"]
             .as_array()
@@ -209,6 +236,104 @@ async fn board_tasks_uses_session_pool_and_checks_closing() {
         .await
         .unwrap();
     assert_eq!(ack, json!({"accepted":true}));
+    client.close();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
+#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
+async fn board_history_pages_a_cold_sqlite_child_and_rechecks_ownership() {
+    use peri_acp_types::messages::BaseMessage;
+    use peri_acp_types::session_resources::ChildSnapshot;
+    use peri_acp_types::store::{InheritedContext, PersistedPayload};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = HomeDirGuard::set(tmp.path());
+    let (cfg, sessions, id, _) = session_fixture(&tmp, true).await;
+    let env = Arc::clone(sessions[&id].environment.as_ref().unwrap());
+    let created = env
+        .cfg
+        .mcp_pool
+        .as_ref()
+        .unwrap()
+        .call_board_tool(
+            "task_create",
+            json!({"channel":"work","text":"Check result","assignee":"inspector"}),
+        )
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let root = created["task"]["id"].as_str().unwrap();
+    let directory = env.board_input().unwrap().dir.join("workers");
+    let child = super::new_session_id();
+    let resources = &env.cfg.session_resources;
+    let workspace = resources
+        .resolve_workspace(&tmp.path().join("target"))
+        .await
+        .unwrap();
+    let frozen = super::frozen_snapshot_bytes(&env.cfg, &id).await.unwrap();
+    let mut target = super::bound_input(&child, &workspace, frozen);
+    target.meta.parent_thread_id = Some(id.clone());
+    target.meta.hidden = true;
+    target.meta.title = Some(format!("workflow:board:task:{root}"));
+    resources
+        .save_child(&ChildSnapshot {
+            target,
+            parent_id: id.clone(),
+            root_id: id.clone(),
+            inherited: InheritedContext::default(),
+        })
+        .await
+        .unwrap();
+    resources
+        .append_history(
+            &child,
+            &[
+                PersistedPayload::Message(BaseMessage::human("first")),
+                PersistedPayload::Message(BaseMessage::ai("second")),
+                PersistedPayload::Message(BaseMessage::tool_result("tool", "private result")),
+                PersistedPayload::Message(BaseMessage::ai("latest")),
+            ],
+        )
+        .await
+        .unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    let bind = |owner: &str| {
+        let binding = json!({
+            "thread_id":child, "task_id":root, "epoch":1, "initialized":true,
+            "parent_id":owner, "created_at":created["task"]["createdAt"],
+            "started_at":"2026-12-20T01:02:03Z","finished_at":"2026-12-20T01:02:04Z"
+        });
+        std::fs::write(directory.join(format!("{root}.json")), binding.to_string()).unwrap();
+    };
+    bind(&id);
+    assert!(!sessions.contains_key(&child));
+    let (client, task) = start_session_server_loop(cfg, sessions).await;
+    let mut request = json!({"sessionId":id,"taskId":root,"limit":2});
+    let opened = client
+        .send_request("board/history", request.clone())
+        .await
+        .unwrap();
+    assert_eq!(opened["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(opened["messages"][0]["text"], "latest");
+    assert!(!opened.to_string().contains("private result"));
+    request["cursor"] = opened["cursor"].clone();
+    assert!(request["cursor"].is_string());
+    super::append_human_message(&env.cfg, &child, "after open").await;
+    let page = client
+        .send_request("board/history", request.clone())
+        .await
+        .unwrap();
+    assert_eq!(page["messages"][0]["text"], "first");
+    assert_eq!(page["messages"][1]["text"], "second");
+    assert!(page["cursor"].is_null());
+    bind("foreign");
+    let denied = client
+        .send_request("board/history", request)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.message, "board_forbidden");
     client.close();
     task.await.unwrap();
 }

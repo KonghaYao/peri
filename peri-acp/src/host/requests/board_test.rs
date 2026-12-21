@@ -166,3 +166,153 @@ fn replies_use_native_deduplication_key_and_text_bound() {
         .is_err());
     }
 }
+
+#[test]
+fn oversized_read_preserves_the_cursor_and_never_replays_a_write() {
+    let too_large = r#"{"code":"page_too_large"}"#;
+    let mut wire = json!({"after":"42","limit":3});
+    for name in ["task_update", "reply", "history"] {
+        assert!(!shrink_page(name, &mut wire, too_large));
+    }
+    assert!(!shrink_page("read", &mut wire, "timeout"));
+    assert!(shrink_page("read", &mut wire, too_large));
+    assert_eq!(wire, json!({"after":"42","limit":2}));
+    assert!(!shrink_page("read", &mut wire, too_large));
+    assert!(shrink_page("activity", &mut wire, too_large));
+    assert_eq!(wire["limit"], 1);
+    assert!(!shrink_page("activity", &mut wire, too_large));
+}
+
+#[test]
+fn task_overview_is_global_and_distinguishes_worker_and_owner_roles() {
+    let mut item = message("7");
+    item["labels"] = json!({"kind":"review","other":"private"});
+    item["channel"] = json!("work");
+    item["task"] = json!({
+        "state":"claimed","by":"creator","owner":"owner","claim":{"actor":"worker","proof":"private"},
+        "for":"assigned","needs":["4"],"epoch":4,"revisionReason":"Fix missing test",
+        "proof":"private","result":"public output"
+    });
+    let attention = json!({"message":item,"replies":51});
+    let counts = json!({"total":40,"waiting":0,"ready":0,"claimed":1,"blocked":0,"completed":38,"failed":1,"canceled":0});
+    let (name, args) = command("board/tasks", &json!({"state":"failed","limit":1})).unwrap();
+    let page = project(
+        name,
+        &args,
+        &json!({"tasks":[],"counts":counts,"attention":[attention]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(page["tasks"], json!([]));
+    assert_eq!(page["overview"]["counts"]["completed"], 38);
+    let task = &page["overview"]["attention"][0];
+    assert_eq!(task["creator"], "creator");
+    assert_eq!(task["owner"], "owner");
+    assert_eq!(task["assignee"], "assigned");
+    assert_eq!(task["claimant"], "worker");
+    assert_eq!(task["kind"], "review");
+    assert_eq!(task["revisionReason"], "Fix missing test");
+    assert_eq!(task["epoch"], 4);
+    assert_eq!(task["replies"], 51);
+    assert!(!page.to_string().contains("private"));
+
+    let legacy = project(name, &args, r#"{"tasks":[]}"#).unwrap();
+    assert!(legacy["overview"].is_null());
+    assert!(project(
+        name,
+        &args,
+        &json!({"tasks":[],"counts":counts}).to_string()
+    )
+    .is_err());
+    let (name, args) = command("board/thread", &json!({"taskId":"7","cursor":"8"})).unwrap();
+    let thread = project(
+        name,
+        &args,
+        &json!({"message":item,"replies":[message("9")]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(thread["task"]["result"], "public output");
+    assert_eq!(thread["task"]["id"], "7");
+    assert_eq!(thread["messages"][0]["id"], "9");
+    assert!(!thread.to_string().contains("private"));
+}
+
+#[test]
+fn activity_preserves_historical_evidence_without_private_mcp_fields() {
+    let (name, args) = command(
+        "board/activity",
+        &json!({"taskId":"42","limit":2,"cursor":"80"}),
+    )
+    .unwrap();
+    assert_eq!(name, "activity");
+    assert_eq!(
+        args,
+        json!({"channel":"work","id":"42","limit":2,"before":"80"})
+    );
+    let wire = json!({
+        "events":[
+            {"cursor":"79","type":"message.posted","at":"2026-12-21T00:00:00Z","by":{"actor":"alice","principal":"private"},
+             "payload":{"id":"79","thread":"42","token":"private"},"message":{"text":"Review this","origin":"private"}},
+            {"cursor":"61","type":"task.completed","at":"2026-12-20T00:00:00Z","by":null,
+             "payload":{"id":"42","thread":"42","epoch":2,"result":"previous result","proof":"private"},
+             "message":{"text":"original task","task":{"epoch":3,"claim":{"proof":"private"}}}}
+        ],"older":"61"
+    });
+    let page = project(name, &args, &wire.to_string()).unwrap();
+    assert_eq!(page["cursor"], "61");
+    assert_eq!(page["events"][0]["id"], "79");
+    assert_eq!(page["events"][0]["taskId"], "42");
+    assert_eq!(page["events"][0]["actor"], "alice");
+    assert_eq!(page["events"][1]["text"], "previous result");
+    assert_eq!(page["events"][1]["epoch"], 2);
+    assert!(!page.to_string().contains("private"));
+    assert!(project(name, &json!({"id":"12"}), &wire.to_string()).is_err());
+    assert_eq!(public_error("board_upgrade_required").code, -32006);
+}
+
+#[test]
+fn board_history_accepts_only_current_visible_work_task_and_never_a_child_thread_id() {
+    for method in ["board/activity", "board/history"] {
+        assert!(handles(method));
+        for field in [
+            "threadId",
+            "workerId",
+            "workerSessionId",
+            "child",
+            "channel",
+            "epoch",
+            "proof",
+            "action",
+        ] {
+            let mut p = json!({"taskId":"9","sessionId":"coordinator"});
+            p[field] = json!("forged");
+            assert!(command(method, &p).is_err(), "{field}");
+        }
+        assert!(command(method, &json!({"taskId":"../9"})).is_err());
+        assert!(command(method, &json!({"taskId":"9","limit":100})).is_err());
+    }
+    assert!(command("board/history", &json!({})).is_err());
+    let (name, args) = command(
+        "board/history",
+        &json!({"taskId":"9","cursor":"4","limit":8}),
+    )
+    .unwrap();
+    assert_eq!(name, "history");
+    assert_eq!(args, json!({"id":"9","cursor":"4","limit":8}));
+    let root = json!({"id":"9","channel":"work","task":{"state":"completed"},"createdAt":"2026-12-21T00:00:00Z"});
+    let read = |m: Value| history_target(&args, &json!({"message":m}).to_string());
+    assert_eq!(
+        read(root.clone()).unwrap(),
+        ("9".into(), "2026-12-21T00:00:00Z".into())
+    );
+    for (key, value) in [
+        ("id", json!("10")),
+        ("channel", json!("elsewhere")),
+        ("task", Value::Null),
+        ("deleted", json!(true)),
+        ("createdAt", json!("")),
+    ] {
+        let mut bad = root.clone();
+        bad[key] = value;
+        assert!(read(bad).is_err(), "{key}");
+    }
+}

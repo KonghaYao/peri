@@ -12,7 +12,10 @@ use thiserror::Error;
 use super::client::output_store;
 use super::client::{McpClientHandle, McpClientPool};
 
+mod policy_log;
 mod task_start;
+use super::board::model as board_model;
+use policy_log::{log_tool_policy, TOOL_POLICY_LOG_NAME_LIMIT};
 
 /// MCP 工具调用错误
 #[derive(Debug, Error)]
@@ -173,10 +176,17 @@ impl McpToolBridge {
     pub fn new(server_name: &str, tool: &Tool, client: Arc<McpClientHandle>) -> Self {
         let tool_name = tool.name.to_string();
         let full_name = effective_mcp_tool_name(server_name, &tool_name);
-        let description =
+        let mut description =
             bounded_tool_description(server_name, tool.description.as_ref().map(|d| d.as_ref()));
-        let input_schema = serde_json::to_value(&*tool.input_schema)
+        let mut input_schema = serde_json::to_value(&*tool.input_schema)
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+        if server_name == "board" && super::board::trusted(&client) {
+            board_model::schema(&tool_name, &mut input_schema, &mut description);
+            description = peri_agent::agent::async_tasks::truncate_bytes(
+                &description,
+                MAX_TOOL_DESCRIPTION_BYTES,
+            );
+        }
         let model_visible = super::apps::tool_visibility(tool).model
             && !declared_model_hidden(&client, &tool_name)
             && super::board::model_permitted(&client, server_name, &tool_name);
@@ -412,19 +422,26 @@ impl BaseTool for McpToolBridge {
                     reason: "session MCP task owner unavailable".into(),
                 }) as Box<dyn std::error::Error + Send + Sync>
             })?;
-        let mut execution_guard = pool
-            .begin_external_task_execution(session_id, &self.server_name)
-            .map_err(|reason| {
-                Box::new(ToolCallError::CallFailed {
-                    server: self.server_name.clone(),
-                    tool: self.tool_name.clone(),
-                    reason,
-                }) as Box<dyn std::error::Error + Send + Sync>
-            })?;
-
         let delivery = ctx.task_terminal_delivery.clone();
         // 2. 构建 rmcp 请求参数
-        let arguments = input.as_object().cloned().unwrap_or_default();
+        // Keep the model arguments intact for audit. Only the managed
+        // Board translates aliases, never external servers with similar tools.
+        let arguments = if self.is_managed_board() {
+            let current = pool.client("board");
+            if current
+                .as_ref()
+                .is_none_or(|live| !Arc::ptr_eq(live, &self.client))
+            {
+                return Err("Board connection changed. Refresh tools before retrying.".into());
+            }
+            board_model::prepare(&pool, &self.tool_name, &input)
+                .await?
+                .as_object()
+                .cloned()
+                .ok_or("expected Board arguments object")?
+        } else {
+            input.as_object().cloned().unwrap_or_default()
+        };
         let mut request = rmcp::model::CallToolRequestParams::new(self.tool_name.clone())
             .with_arguments(arguments);
         // per-call 会话身份（`peri/taskOwner`）随源接线：Workspace（含
@@ -479,6 +496,18 @@ impl BaseTool for McpToolBridge {
         let request_capabilities = interaction
             .as_ref()
             .map(|_| super::client::client_capabilities_for_call(&self.capability_profile));
+        // Reject stale handles and invalid arguments before reserving execution.
+        // Dropping an unconfirmed guard would leave the session non-idle.
+        let mut execution_guard = pool
+            .begin_external_task_execution(session_id, &self.server_name)
+            .map_err(|reason| {
+                Box::new(ToolCallError::CallFailed {
+                    server: self.server_name.clone(),
+                    tool: self.tool_name.clone(),
+                    reason,
+                }) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+
         let response = match super::tool_request::call_tool(
             peer,
             request,
@@ -692,7 +721,10 @@ impl BaseTool for McpToolBridge {
         //    图片是**双重投影**：文本里保留 `[image: mime]`（模型面不变），同时
         //    `raw`（第 4 步）逐块保留结构化 image content——展示面（ACP
         //    `ToolCallUpdateFields.content` / TUI 工具卡）只消费结构化块，不解析文本。
-        let formatted = format_contents(&result.content);
+        let mut formatted = format_contents(&result.content);
+        if self.is_managed_board() && !raw.is_error() {
+            formatted = board_model::project(&pool, &self.tool_name, &input, formatted).await;
+        }
         let pool = self.output_pool.as_ref().and_then(std::sync::Weak::upgrade);
         let session_id = self
             .output_session_id
@@ -893,70 +925,6 @@ fn build_bridges(
         }
     }
     bridges
-}
-
-/// 结构化日志里列出的被排除工具名上限（避免策略噪音无限膨胀）。
-const TOOL_POLICY_LOG_NAME_LIMIT: usize = 32;
-
-/// 每个带策略的 server 在准入时输出一次 `mcp.tool_policy` 事实。
-///
-/// 只有“确实收窄了”或“声明的名字本次未命中”才用 `info`，否则 `debug`，
-/// 避免 per-reason 目录重建刷屏。**不输出 headers / 凭据**：这里只有工具名。
-fn log_tool_policy(
-    session_id: Option<&str>,
-    server: &str,
-    policy: &ToolAllowlist,
-    discovered_tools: &[Tool],
-    admitted: usize,
-    excluded: &[String],
-) {
-    use std::collections::BTreeSet;
-
-    let declared = match policy.declared_names() {
-        None => "unrestricted".to_string(),
-        Some(names) if names.is_empty() => "deny_all".to_string(),
-        Some(names) => format!("names={}", names.len()),
-    };
-    let discovered_names: BTreeSet<&str> = discovered_tools
-        .iter()
-        .map(|tool| tool.name.as_ref())
-        .collect();
-    let unmatched: Vec<&str> = policy
-        .declared_names()
-        .map(|names| {
-            names
-                .iter()
-                .map(String::as_str)
-                .filter(|name| !discovered_names.contains(name))
-                .take(TOOL_POLICY_LOG_NAME_LIMIT)
-                .collect()
-        })
-        .unwrap_or_default();
-    let discovered = discovered_tools.len();
-    let narrowed = admitted != discovered || !unmatched.is_empty();
-    if narrowed {
-        tracing::info!(
-            target: "mcp.tool_policy",
-            session_id = session_id.unwrap_or_default(),
-            server = %server,
-            declared = %declared,
-            discovered,
-            admitted,
-            excluded = ?excluded,
-            unmatched_declared = ?unmatched,
-            "session mcp allowed_tools is enforced at bridge construction"
-        );
-    } else {
-        tracing::debug!(
-            target: "mcp.tool_policy",
-            session_id = session_id.unwrap_or_default(),
-            server = %server,
-            declared = %declared,
-            discovered,
-            admitted,
-            "session mcp allowed_tools admits every discovered tool"
-        );
-    }
 }
 
 /// 从 McpClientPool 的所有已连接客户端中批量创建 McpToolBridge

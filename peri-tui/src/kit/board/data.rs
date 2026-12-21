@@ -4,7 +4,7 @@ use super::{Action, BOARD, STATES, Summary, Tab, TaskSort, View};
 use crate::acp_client::AcpTuiClient;
 use crate::kit::atoms::{ACP_CLIENT_HANDLE, COORDINATOR_ACTIVE};
 use parking_lot::Mutex;
-use peri_acp_types::board::{Messages, Tasks};
+use peri_acp_types::board::{Activity, Messages, Tasks};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -84,6 +84,7 @@ async fn request<T: DeserializeOwned>(
             -32003 => "board-denied",
             -32004 => "board-missing",
             -32005 => "board-stale",
+            -32006 => "board-upgrade",
             -32602 => "board-invalid",
             _ => "board-offline",
         })?;
@@ -95,6 +96,10 @@ struct Refresh {
     tasks: Tasks,
     thread: Option<Messages>,
     inbox: Option<Messages>,
+    inbox_error: Option<&'static str>,
+    history: Option<Messages>,
+    activity: Option<Activity>,
+    tab_error: Option<&'static str>,
     selected: Option<String>,
 }
 
@@ -106,10 +111,47 @@ fn page(cursor: &str) -> Value {
     params
 }
 
+// vb's open filter excludes failed tasks. Keep those alerts visible when
+// expanding the default list, even if no unfinished work remains. Never
+// change a cursor, a subsequent page or an explicit status filter.
+fn include_failures(tasks: &mut Tasks, view: &View) {
+    if view.filter != 0 || !view.page.cursor.is_empty() {
+        return;
+    }
+    let Some(summary) = &tasks.overview else {
+        return;
+    };
+    for task in summary.attention.iter().take(super::SUMMARY_TASK_LIMIT) {
+        if task.state == "failed" && !tasks.tasks.iter().any(|row| row.id == task.id) {
+            tasks.tasks.push(task.clone());
+        }
+    }
+}
+
 async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Result<Refresh> {
-    let mut params = page(&view.page.cursor);
+    // Do not reuse an inactive task cursor for another tab. When folded
+    // only refresh the overview and the inbox badge.
+    let task_page = view.expanded && view.tab == Tab::Tasks;
+    let mut params = page(if task_page { &view.page.cursor } else { "" });
     params["state"] = json!(STATES[view.filter]);
-    let mut tasks: Tasks = request(client, identity, "board/tasks", params).await?;
+    if !task_page && view.summary.as_ref().is_some_and(|summary| summary.global) {
+        // The overview is independent of the page. Avoid transferring and
+        // resolving workers for 32 invisible task bodies on each live tick.
+        params["limit"] = json!(1);
+    }
+    let inbox_params = if view.expanded && view.tab == Tab::Inbox {
+        page(&view.inbox_page.cursor)
+    } else {
+        json!({"limit":1})
+    };
+    let (tasks, inbox) = tokio::join!(
+        request::<Tasks>(client, identity, "board/tasks", params),
+        request::<Messages>(client, identity, "board/inbox", inbox_params),
+    );
+    let mut tasks = tasks?;
+    if task_page {
+        include_failures(&mut tasks, view);
+    }
     // Sort after paging. A sort never changes the server cursor.
     if view.sort == TaskSort::State {
         tasks
@@ -121,7 +163,13 @@ async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Resul
             .sort_by_key(|t| t.id.parse::<u64>().unwrap_or(u64::MAX));
     }
     let mut selected = view.selected.clone();
-    if view.tab == Tab::Tasks && !tasks.tasks.iter().any(|t| Some(&t.id) == selected.as_ref()) {
+    if task_page
+        && !tasks
+            .tasks
+            .iter()
+            .chain(tasks.overview.iter().flat_map(|o| &o.attention))
+            .any(|t| Some(&t.id) == selected.as_ref())
+    {
         selected = tasks.tasks.first().map(|t| t.id.clone());
     }
     let mut update = Refresh {
@@ -129,19 +177,37 @@ async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Resul
         selected,
         ..Default::default()
     };
+    match inbox {
+        Ok(inbox) => update.inbox = Some(inbox),
+        Err(error) => update.inbox_error = Some(error),
+    }
     if !view.expanded {
         return Ok(update);
     }
     let mut params = page(&view.current_page().cursor);
     match view.tab {
         Tab::Tasks => {}
-        Tab::Thread => {
+        Tab::Thread | Tab::History => {
             if let Some(id) = &view.selected {
                 params["taskId"] = json!(id);
-                update.thread = Some(request(client, identity, "board/thread", params).await?);
+                let history = view.tab == Tab::History;
+                let method = if history {
+                    "board/history"
+                } else {
+                    "board/thread"
+                };
+                match request(client, identity, method, params).await {
+                    Ok(messages) if history => update.history = Some(messages),
+                    Ok(messages) => update.thread = Some(messages),
+                    Err(error) => update.tab_error = Some(error),
+                }
             }
         }
-        Tab::Inbox => update.inbox = Some(request(client, identity, "board/inbox", params).await?),
+        Tab::Activity => match request(client, identity, "board/activity", params).await {
+            Ok(activity) => update.activity = Some(activity),
+            Err(error) => update.tab_error = Some(error),
+        },
+        Tab::Inbox => update.tab_error = update.inbox_error,
     }
     Ok(update)
 }
@@ -154,18 +220,53 @@ fn publish(view: &mut View, old: &View, result: Result<Refresh>) {
     let update = match result {
         Ok(update) => update,
         Err(error) => {
+            if matches!(error, "board-disabled" | "board-denied" | "board-missing") {
+                // Drop every cached surface when the workspace itself stops
+                // being readable, including any outstanding button targets.
+                *view = View {
+                    expanded: view.expanded,
+                    generation: view.generation.wrapping_add(1),
+                    ..Default::default()
+                };
+            }
             view.error = Some(error);
+            view.history = Messages::default();
             return;
         }
     };
-    view.error = None;
+    view.error = update.tab_error;
+    view.inbox_error = update.inbox_error;
+    if update.inbox_error.is_some() {
+        view.inbox = Messages::default();
+    }
+    if update.tab_error.is_some() {
+        match view.tab {
+            Tab::History => view.history = Messages::default(),
+            Tab::Activity => view.activity = Activity::default(),
+            Tab::Thread => view.thread = Messages::default(),
+            Tab::Tasks | Tab::Inbox => {}
+        }
+    }
     view.summary = Some(Summary::from_page(&update.tasks));
+    view.inbox.unread = update.inbox.as_ref().and_then(|data| data.unread);
     if !view.expanded {
         return;
     }
-    view.page.next = update.tasks.cursor.clone().unwrap_or_default();
-    view.tasks = update.tasks;
-    if let Some(inbox) = update.inbox {
+    if view.tab == Tab::Tasks {
+        view.page.next = update.tasks.cursor.clone().unwrap_or_default();
+        view.tasks = update.tasks;
+    }
+    if let Some(activity) = update.activity {
+        view.activity_page.next = activity.cursor.clone().unwrap_or_default();
+        view.activity = activity;
+    }
+    if let Some(history) = update.history {
+        view.history_page.next = history.cursor.clone().unwrap_or_default();
+        view.history = history;
+    }
+    if view.tab == Tab::Inbox
+        && let Some(inbox) = update.inbox
+    {
         view.inbox_page.next = inbox.cursor.clone().unwrap_or_default();
         view.inbox = inbox;
     }
@@ -176,10 +277,7 @@ fn publish(view: &mut View, old: &View, result: Result<Refresh>) {
     if let Some(id) = update.selected {
         view.choose(id)
     } else if view.tab == Tab::Tasks {
-        view.selected = None;
-        view.thread = Default::default();
-        view.thread_page = Default::default();
-        view.detail_page = Default::default();
+        view.clear_selection();
     }
 }
 
@@ -200,11 +298,20 @@ fn recover_missing_page(view: &mut View, old: &View) -> bool {
 
 async fn consume(client: &AcpTuiClient, reader: &Reader) {
     loop {
-        // Slow reconciliation recovers a dropped final notification. Normal updates
-        // use the session-scoped invalidation stream rather than full snapshots.
+        // Worker tool progress and elapsed time can change between Board events.
+        // Stop the short reconciliation interval as soon as no worker is active.
+        let seconds = {
+            let state = BOARD.state();
+            let view = state.read();
+            if view.error.is_none() && view.summary.as_ref().is_some_and(|s| s.counts.claimed > 0) {
+                3
+            } else {
+                60
+            }
+        };
         tokio::select! {
             _=reader.changed.notified()=>{},
-            _=peri_time::sleep(Duration::from_secs(60))=>{},
+            _=peri_time::sleep(Duration::from_secs(seconds))=>{},
         }
         peri_time::sleep(Duration::from_millis(60)).await;
         let Some(identity) = client.stable_session_identity() else {
@@ -219,8 +326,8 @@ async fn consume(client: &AcpTuiClient, reader: &Reader) {
         {
             let state = BOARD.state();
             let mut view = state.write();
-            let stale = matches!(result, Err("board-stale"));
             publish(&mut view, &old, result);
+            let stale = view.error == Some("board-stale");
             if stale && recover_missing_page(&mut view, &old) {
                 reader.changed.notify_one();
             }
@@ -256,7 +363,14 @@ pub(super) fn dispatch(action: Action) {
         let Action::Write(method, id) = action else {
             return;
         };
-        if view.selected.as_ref() != Some(&id) {
+        if view.tab != Tab::Tasks
+            || !view.more
+            || view.selected.as_ref() != Some(&id)
+            || !matches!(
+                (method, view.task(&id).map(|task| task.state.as_str())),
+                ("board/reopen", Some("failed")) | ("board/unblock", Some("blocked"))
+            )
+        {
             return;
         }
         let args = json!({"taskId":id});

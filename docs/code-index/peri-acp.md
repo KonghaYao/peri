@@ -330,6 +330,7 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 ## 外部 rs-board
 
 - `src/session/frozen.rs` 的 `apply_board_flag_policy` 合并 `coordinator-v1`、能力关闭集与 Coordinator 槽位策略。`host/workspace/session_environment/policy.rs` 处理部署环境。
-- `src/host/workspace_board.rs` 装配受管 stdio 服务的执行器、审批和会话生命周期。`src/host/requests/board.rs` 将 TUI 的 ACP 请求转换为受限的 rs-board 调用。
+- `src/host/workspace_board.rs` 装配受管 stdio 服务的执行器、审批和会话生命周期。`src/host/requests/board.rs` 负责 ACP 请求准入、受限的 rs-board 调用及公开字段投影，契约见 [ACP 只读接口](../design/35-coordinator-board.md#acp-只读接口) 与 `peri-acp-types/src/board.rs`。`peri-middlewares/src/mcp/board.rs` 根据 MCP 工具目录协商全局统计和活动读取。
+- `src/host/board_consumer/continuity.rs` 保存任务与冷子会话的绑定。`board_consumer/visibility.rs` 为任务附加本地执行进度，校验原父会话和工作区后分页读取 Worker 历史。
 - `src/host/board_consumer.rs` 与 `board_consumer/{execution,protocol,ownership,worker_tools}.rs` 处理认领、续租、线程工具、结算、会话唤醒锁和增量事件。宿主保管凭据，模型只获得任务内容。
 - `src/host/task_consumer/{jobs,runner,retry}.rs` 提供并发限制、取消、重连与排空。Workflow 与 Board 各自实现服务协议。

@@ -163,6 +163,30 @@ impl HistoryV2BackendAdapter {
         DEFAULT_CHUNK_BYTES.min(self.max_body_chunk_bytes).max(1)
     }
 
+    // History V2 can open a cold thread directly by ID. Check canonical
+    // ownership before reading any rows, including old snapshots and bodies.
+    async fn readable_thread(&self, session_id: &str) -> Result<ThreadId, HistoryBackendError> {
+        if session_id.is_empty() {
+            return Err(HistoryBackendError::NotFound);
+        }
+        let id = session_id.to_owned();
+        let meta = self
+            .resources
+            .load_session_meta(&id)
+            .await
+            .map_err(|error| map_resource_error(&error))?;
+        if meta.id != id
+            || !super::history_window::child::generic_history_allowed(
+                self.resources.as_ref(),
+                &meta,
+            )
+            .await
+        {
+            return Err(HistoryBackendError::PermissionDenied);
+        }
+        Ok(id)
+    }
+
     async fn load_rows(
         &self,
         id: &ThreadId,
@@ -294,7 +318,7 @@ impl HistoryV2Backend for HistoryV2BackendAdapter {
         after: u32,
         target_bytes: u64,
     ) -> Result<HistoryOpenedSnapshot, HistoryBackendError> {
-        let thread_id = parse_thread(session_id)?;
+        let thread_id = self.readable_thread(session_id).await?;
         let target_bytes =
             usize::try_from(target_bytes).map_err(|_| HistoryBackendError::BudgetExceeded)?;
         match anchor {
@@ -316,7 +340,7 @@ impl HistoryV2Backend for HistoryV2BackendAdapter {
         direction: HistoryDirection,
         limit: u32,
     ) -> Result<HistoryPageData, HistoryBackendError> {
-        let thread_id = parse_thread(&snapshot.session_id)?;
+        let thread_id = self.readable_thread(&snapshot.session_id).await?;
         match refs::parse_entry_ref(raw_cursor).ok_or(HistoryBackendError::InvalidCursor)? {
             EntryRef::Own(anchor) => {
                 self.page_own(&thread_id, snapshot, anchor, direction, limit)
@@ -336,7 +360,7 @@ impl HistoryV2Backend for HistoryV2BackendAdapter {
         before: u32,
         after: u32,
     ) -> Result<HistoryPageData, HistoryBackendError> {
-        let thread_id = parse_thread(&snapshot.session_id)?;
+        let thread_id = self.readable_thread(&snapshot.session_id).await?;
         match &anchor.source {
             V2Source::Own => {
                 self.seek_own(&thread_id, snapshot, anchor, before, after)
@@ -358,7 +382,7 @@ impl HistoryV2Backend for HistoryV2BackendAdapter {
         offset: u64,
         max_bytes: u64,
     ) -> Result<HistoryBodySlice, HistoryBackendError> {
-        let thread_id = parse_thread(&snapshot.session_id)?;
+        let thread_id = self.readable_thread(&snapshot.session_id).await?;
         match refs::parse_entry_ref(body_ref).ok_or(HistoryBackendError::NotFound)? {
             EntryRef::Own(entry_id) => {
                 let tail = snapshot_tail(snapshot, &thread_id)?
@@ -469,13 +493,6 @@ fn inherited_entry_bytes(entry: &InheritedHistoryEntry) -> usize {
             usize::try_from(*total_bytes).unwrap_or(usize::MAX)
         }
     }
-}
-
-fn parse_thread(session_id: &str) -> Result<ThreadId, HistoryBackendError> {
-    if session_id.is_empty() {
-        return Err(HistoryBackendError::NotFound);
-    }
-    Ok(session_id.to_owned())
 }
 
 fn parse_message_id(raw: &str) -> Option<MessageId> {
