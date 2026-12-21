@@ -152,11 +152,24 @@ impl SqliteSessionDatabase {
                 .with_context(|| format!("创建目录失败: {}", parent.display()))?;
         }
         let _schema_lock = lock_schema_open(&db_path, SCHEMA_OPEN_LOCK_TIMEOUT).await?;
+        // 新库先由 SQLite 按原有权限创建空文件。建池前后必须指向同一个文件，
+        // 不能把建池期间换入的库登记为本池的 WAL 收尾目标。
+        if !tokio::fs::try_exists(&db_path).await? {
+            sqlx::SqliteConnection::connect_with(
+                &SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await?
+            .close()
+            .await?;
+        }
+        let db_path = tokio::fs::canonicalize(&db_path).await?;
+        let metadata = tokio::fs::symlink_metadata(&db_path).await?;
+        anyhow::ensure!(metadata.is_file(), "session database is not a regular file");
+        let identity = file_identity(&metadata);
         // 在 WAL/DDL 写入前识别未知 schema；已知旧库交给事务升级。
-        if tokio::fs::metadata(&db_path)
-            .await
-            .is_ok_and(|meta| meta.len() > 0)
-        {
+        if metadata.len() > 0 {
             let mut probe = sqlx::SqliteConnection::connect_with(
                 &SqliteConnectOptions::new()
                     .filename(&db_path)
@@ -167,10 +180,13 @@ impl SqliteSessionDatabase {
             let schema = super::schema::inspect(&mut probe).await;
             probe.close().await?;
             schema?;
+            if let Some(identity) = identity {
+                Self::check_writer_path(&db_path, identity).await?;
+            }
         }
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
-            .create_if_missing(true)
+            .create_if_missing(false)
             .pragma("journal_mode", "WAL")
             .pragma("synchronous", "NORMAL")
             .pragma("foreign_keys", "ON");
@@ -178,13 +194,26 @@ impl SqliteSessionDatabase {
             .max_connections(5)
             .connect_with(options)
             .await?;
-        let db_path = tokio::fs::canonicalize(&db_path).await?;
-        let mut database = Self::new(pool, false, db_path);
-        database.writer_identity =
-            file_identity(&tokio::fs::symlink_metadata(&database.db_path).await?);
+        let database = Self::bind_writer(pool, db_path, identity).await?;
         if let Err(error) = database.init_schema().await {
             database.close().await;
             return Err(error);
+        }
+        Ok(database)
+    }
+
+    async fn bind_writer(
+        pool: sqlx::SqlitePool,
+        path: PathBuf,
+        identity: Option<FileIdentity>,
+    ) -> Result<Self> {
+        let mut database = Self::new(pool, false, path);
+        if let Some(identity) = identity {
+            if let Err(error) = Self::check_writer_path(&database.db_path, identity).await {
+                database.pool.close().await;
+                return Err(error);
+            }
+            database.writer_identity = Some(identity);
         }
         Ok(database)
     }
@@ -220,7 +249,7 @@ impl SqliteSessionDatabase {
         if !tokio::fs::try_exists(&wal).await? {
             return Ok(());
         }
-        self.check_writer_path(identity).await?;
+        Self::check_writer_path(&self.db_path, identity).await?;
         let mut last = sqlx::SqliteConnection::connect_with(
             &SqliteConnectOptions::new()
                 .filename(&self.db_path)
@@ -230,7 +259,7 @@ impl SqliteSessionDatabase {
         .await?;
         let read = async {
             // 异步建连期间路径可能改变。读取页头前再核对一次，任何失败都显式关连接。
-            self.check_writer_path(identity).await?;
+            Self::check_writer_path(&self.db_path, identity).await?;
             sqlx::query("PRAGMA user_version")
                 .fetch_one(&mut last)
                 .await?;
@@ -241,10 +270,10 @@ impl SqliteSessionDatabase {
         read
     }
 
-    async fn check_writer_path(&self, identity: FileIdentity) -> Result<()> {
-        let metadata = tokio::fs::symlink_metadata(&self.db_path).await?;
+    async fn check_writer_path(path: &Path, identity: FileIdentity) -> Result<()> {
+        let metadata = tokio::fs::symlink_metadata(path).await?;
         if file_identity(&metadata) != Some(identity) {
-            anyhow::bail!("session database replaced before WAL cleanup");
+            anyhow::bail!("session database file identity changed");
         }
         Ok(())
     }

@@ -178,6 +178,31 @@ async fn close_does_not_recreate_a_removed_database() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn writer_rejects_directory_replaced_during_pool_creation() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("sessions");
+    std::fs::create_dir(&original).unwrap();
+    let path = original.join("threads.db");
+    std::fs::File::create(&path).unwrap();
+    let identity = super::file_identity(&std::fs::metadata(&path).unwrap());
+    let pool = super::SqlitePoolOptions::new()
+        .connect_with(SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    std::fs::rename(&original, directory.path().join("moved")).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    let replacement = pending_wal(&path).await;
+    let result =
+        super::SqliteSessionDatabase::bind_writer(pool.clone(), path.clone(), identity).await;
+    assert!(result.is_err());
+    assert!(pool.is_closed());
+    assert!(path.with_extension("db-wal").exists());
+    replacement.close().await;
+    assert!(!path.with_extension("db-wal").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn close_does_not_checkpoint_a_replacement_database() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("replaced.db");
