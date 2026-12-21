@@ -137,9 +137,6 @@ jobs:
             # 文件名暴露命令名，不剥离平台后缀。逐资产校验和按 <asset>.sha256 命名发布。
             # 归档同时携带随包 workflow sidecar（`peri-resources/workflow/<内容身份>/`）：
             # Rust 侧不嵌入 JS 产物，按该布局消费（peri-workflow/src/runner/artifact.rs）。
-            - name: Bundle versioned rs-board stdio executable
-              run: python scripts/bundle-board.py "${{ matrix.platform }}" sidecar/peri-resources
-
             - name: Package binaries (Unix)
               if: matrix.ext == ''
               env:

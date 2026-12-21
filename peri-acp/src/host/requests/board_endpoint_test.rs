@@ -123,7 +123,7 @@ async fn board_tasks_missing_session_is_rejected() {
 
 #[tokio::test]
 #[serial]
-#[ignore = "requires the external rs-board binary at PERI_BOARD_BIN"]
+#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
 async fn board_tasks_uses_session_pool_and_checks_closing() {
     let tmp = tempfile::tempdir().unwrap();
     let _home = HomeDirGuard::set(tmp.path());
@@ -242,7 +242,7 @@ async fn board_tasks_uses_session_pool_and_checks_closing() {
 
 #[tokio::test]
 #[serial]
-#[ignore = "requires the external rs-board binary at PERI_BOARD_BIN"]
+#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
 async fn board_history_pages_a_cold_sqlite_child_and_rechecks_ownership() {
     use peri_acp_types::messages::BaseMessage;
     use peri_acp_types::session_resources::ChildSnapshot;

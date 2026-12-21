@@ -5,7 +5,7 @@ use std::time::Duration;
 
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "requires PERI_BOARD_BIN pointing to an MCP-capable vb binary"]
+#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
 async fn board_stdio_runs_one_worker_and_reports_its_result() {
     let workspace = tempfile::tempdir().unwrap();
     let _home = crate::host::requests::tests::HomeDirGuard::set(workspace.path());
