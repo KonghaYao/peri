@@ -1,6 +1,10 @@
 # Peri Harness 研究索引
 
-当前课题 H07 研究 Agent 循环在任意观察时刻必须保持的安全性质。先读[结论与数据缺口](report.md)，再看[循环组合证明](H07/report.md)或[终端中断后的八项结论](H07/Durable/report.md)。数学稿可以脱离 Lean 阅读。
+先读[结论与数据缺口](report.md)。下列两个课题独立构建。每份数学稿都可以脱离 Lean 阅读。
+
+## H07　单 Agent、多工具的稳定性与恢复
+
+[阶段结论](H07/Core.md)汇总五项保证与反例。[终端中断后的八项结论](H07/Durable/report.md)保留既有恢复专题，父子交接只研究中断后的结果一致性。
 
 | 编号 | 人读证明 | 机器核验 |
 |---|---|---|
@@ -15,6 +19,21 @@
 | H07.5.6　父子恢复 | [结算地址](H07/Durable/Routing.md) · [强杀实测](H07/Durable/Family.md) · [首次结算与迟到回调](H07/Durable/FamilyRepair.md) | [Routing](H07/Durable/Routing.lean) · [Family](H07/Durable/Family.lean) · [取值](H07/Durable/FamilyResult.lean) · [重试](H07/Durable/FamilyRetry.lean) · [组合](H07/Durable/FamilyRepair.lean) · [唤醒](H07/Durable/FamilyWake.lean) |
 | H07.5.8　恢复上下文 | [快照、标记和投影](H07/Durable/Context.md) | [Context](H07/Durable/Context.lean) |
 | H07.1 至 H07.3 同一执行轨迹 | [三条性质怎样组合](H07/report.md) | [Joint](H07/Joint.lean) |
+| 全阶段　单 Agent、多工具 | [阶段结论与组合证明](H07/Core.md) | [Core](H07/Core.lean) |
+| 任意长历史 | [分段续读与跨页状态](H07/LongContext.md) | [LongContext](H07/LongContext.lean) |
+| 前缀稳定性 | [有效历史、规范请求和缓存标记](H07/Prefix.md) | [Prefix](H07/Prefix.lean) |
+
+## H26　信息保真、成本与任务效果
+
+[研究结论与验证顺序](H26/report.md)给出五个子题的数学边界和所需观测。H26.1 与 H26.5 共享视图与目标定义。
+
+| 编号 | 人读证明 | 机器核验 |
+|---|---|---|
+| H26.1　Compact 信息损失 | [精确恢复的充要条件](H26/Information.md) | [Information](H26/Information.lean) |
+| H26.2　Token 与缓存成本 | [净节省与回本次数](H26/Cost.md) | [Cost](H26/Cost.lean) |
+| H26.3　提示词与架构解耦 | [授权上限与替换条件](H26/Prompt.md) | [Prompt](H26/Prompt.lean) |
+| H26.4　多 Agent 协作效率 | [最短交付时间与总工作量](H26/Team.md) | [Team](H26/Team.lean) |
+| H26.5　推理与完成质量 | [过程义务、终答与误判下界](H26/Information.md) | [Information](H26/Information.lean) |
 
 ## 复验
 
@@ -22,17 +41,21 @@
 
 ```sh
 cd side-projects/harness-lean
-lake build
+lake build H07
+lake build H26
 ./check.sh
 ```
 
-[检查入口](check.sh)重建 [H07 根模块](H07.lean)，核对课题目录下所有源文件都在导入图内，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)隔离验证顶层及嵌套目录漏导入、未用公理、不安全公理、占位证明和私有原生判定依赖均会被拦截。
+[检查入口](check.sh)重建 [H07](H07.lean) 和 [H26](H26.lean)，核对课题目录下所有源文件都在导入图内，阻止课题之间直接导入，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)隔离验证两个课题漏导入、双向跨课题导入、嵌套目录漏导入、未用公理、不安全公理、占位证明和私有原生判定依赖均会被拦截。
 
-在 POSIX 及 SQLite 3.37 以上环境，可单独复跑[本地持久化实验](scripts/mq_recovery.py)。它只在临时目录创建测试库和写进程，测试 7 个进程中断点及排除、物理删除的区别。
+在 POSIX 及 SQLite 3.37 以上环境，可单独复跑[本地持久化实验](scripts/mq_recovery.py)。它只在临时目录创建测试库和写进程，测试 7 个进程中断点及排除、物理删除的区别。[分段历史实验](scripts/long_context.py)另在内存库中核对 101 个续读锚点和尾位置复用，运行前先构建 H07。
 
 ```sh
-python3 scripts/mq_recovery.py
+python3 -B scripts/mq_recovery.py
+python3 -B scripts/long_context.py
 ```
+
+[前缀位置对照](scripts/prefix.py)另需 rustc。构建 H07 后执行 `python3 -B scripts/prefix.py`，检查 Anthropic 目标位置选择片段与 Lean 结果，以及一个故意选择错误下标的负对照。
 
 [Peri 5.9.1 终端与 ACP 实验](H07/Durable/Experiments.md)需要 Linux、Python、SQLite 和 Peri 发行程序。分别验证终端挂断、重复进入、双宿主、提交前故障和父子路由。参见[一轮运行记录](H07/Durable/observations.txt)。这些实验需启动进程和受控工具，单独运行。
 
