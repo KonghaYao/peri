@@ -1,5 +1,6 @@
 //! Host policy for the separately distributed rs-board binary.
 //! Transport, cancellation, reconnect and shutdown all use the ordinary MCP pool.
+pub(super) mod model;
 use super::{ConfigSource, McpClientHandle, McpClientPool, McpConfigFile, McpServerConfig, Tool};
 use peri_acp_types::mcp_tool_policy::ToolAllowlist;
 use peri_acp_types::plugin::BoardStdio;

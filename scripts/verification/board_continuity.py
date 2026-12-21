@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 CLIENT = {"name": "board-continuity", "version": "1"}
@@ -40,14 +40,14 @@ class Model:
         self.empty = "empty=" + uuid.uuid4().hex
         self.omitted = "outside-excerpt-" + uuid.uuid4().hex
         self.failure = "FAILED: missing fixture " + uuid.uuid4().hex
-        self.defect = "BLOCKED: missing empty Notes case " + uuid.uuid4().hex
+        self.defect = "FAIL missing empty Notes case " + uuid.uuid4().hex
         self.evidence = self.note + "\n" + self.empty + "\n" + "笔记📝" * 2600 + " END"
         self.turns = [
             (WORK, self.failure),
             (WORK, self.note),
-            (REVIEW, self.defect),
+            (REVIEW, self.defect + " details" * 200),
             (WORK, self.evidence),
-            (REVIEW, "PASS empty Notes case verified."),
+            (REVIEW, "PASS empty Notes case verified." + " details" * 200),
         ]
         self.markers = [uuid.uuid4().hex for _ in self.turns]
         self.calls = ["call_" + uuid.uuid4().hex for _ in self.turns]
@@ -68,6 +68,10 @@ class Model:
             assert self.failure in latest, "retry prompt lost failure reason"
             assert self.note in latest, "retry prompt lost new thread reply"
             assert self.omitted not in latest, "thread excerpt exceeded reply or length bound"
+        if task == REVIEW:
+            assert "Completed prerequisites" in latest and self.note in latest
+            if turn == 4:
+                assert " END" in latest, "reviewer lost the last evidence chunk"
         if turn == 3:
             assert self.defect in latest, "revision prompt lost review feedback"
         if turn in (3, 4):
@@ -87,8 +91,18 @@ class Model:
             body = json.dumps(result, ensure_ascii=False)
             expected = task if self.board_read else "Notes fixtures"
             assert result["role"] == "tool" and expected in body, body[:500]
-            assert (self.note in body) == (turn > 0), "missing or stale Notes fixture"
-            assert (self.empty in body) == (turn >= 3), "missing or stale empty Notes case"
+            if task == REVIEW and self.board_read:
+                assert self.note not in body, "review thread should not contain a copied draft"
+            else:
+                # On revision the original note is outside the latest Board page.
+                # It must still be available from this worker's own prior read.
+                if self.board_read and turn == 3:
+                    assert self.note not in body
+                    assert any(m["role"] == "tool" and self.note in json.dumps(m)
+                               for m in messages[:-1]), "cold worker lost the original note"
+                else:
+                    assert (self.note in body) == (turn > 0), "missing or stale Notes fixture"
+                assert (self.empty in body) == (turn >= 3), "missing or stale empty Notes case"
             return {"content": answer}
         name = READ if self.board_read else "Read"
         arguments = {} if self.board_read else {"file_path": str(self.fixture)}
@@ -126,7 +140,7 @@ def endpoint(model):
                 self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
 
-    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -265,12 +279,12 @@ def run(root, peri, vb, model):
         retried, provisional = settle(tool, model, project, work, 2, "completed")
         body = provisional["message"]["task"]["result"]
         assert retried == worker and body == model.note
-        review = tool("task_create", channel="work", text=REVIEW + "\n" + body, assignee="peri",
+        review = tool("task_create", channel="work", text=REVIEW, assignee="peri",
                       labels={"kind": "review"}, needs=[work])["task"]["id"]
         reviewer, blocked = settle(tool, model, project, review, 1, "blocked")
         assert reviewer != worker
         reason = blocked["message"]["task"]["blocked"]["reason"]
-        assert reason == model.defect
+        assert reason.startswith(model.defect) and "sha256:" in reason
 
     # A fresh coordinator accepts the review. A stale rejection must be inert.
     with host(root, peri, vb, model.board_read) as new_owner, board(root, vb, project) as tool:
@@ -278,6 +292,9 @@ def run(root, peri, vb, model):
         tool("task_update", id=work, action="revise", epoch=1, reason="stale review",
              expected_error="stale_epoch")
         model.fixture.write_text(f"Notes fixtures\n{model.note}\n{model.empty}\n")
+        # This is longer than a full bounded scan (32 x 8) from the root.
+        for index in range(260):
+            tool("reply", re=work, text=f"Old note {index}", id=f"archive-{index}")
         tool("reply", re=work, text=model.empty, id="empty")
         tool("task_update", id=work, action="revise", epoch=2, reason=reason)
         revised, evidence = settle(tool, model, project, work, 3, "completed")
@@ -285,10 +302,11 @@ def run(root, peri, vb, model):
         parts = [r["text"].split("\n", 1)[1] for r in evidence["replies"]
                  if r["text"].startswith("Attempt 3 · part ")]
         assert len(parts) == 2 and "".join(parts) == model.evidence
-        tool("reply", re=review, text="\n".join(parts[0].splitlines()[:2]), id="revision")
+        # No relay of implementation evidence. Review receives only the needs edge.
         tool("task_update", id=review, action="unblock")
         checked, passed = settle(tool, model, project, review, 2, "completed")
         assert checked == reviewer and passed["message"]["task"]["result"].startswith("PASS ")
+        assert "sha256:" in passed["message"]["task"]["result"]
     assert model.requests == 2 * len(model.turns) and not model.error
     db = (root / "sessions.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(db, uri=True)) as conn:
@@ -301,13 +319,112 @@ def run(root, peri, vb, model):
     print("PASS two cold restarts, private assistant context, independent review and evidence")
 
 
+def check_resources(root, peri, vb, model):
+    """Hold one model request open while other ACP processes claim work."""
+    names = ("FIRST-WRITER", "SECOND-WRITER", "OTHER-RESOURCE")
+    entered = {name: threading.Event() for name in names}
+    release = threading.Event()
+
+    def answer(payload):
+        latest = next(m for m in reversed(payload["messages"]) if m["role"] == "user")
+        name, = [n for n in names if n in json.dumps(latest)]
+        entered[name].set()
+        if name == names[0]:
+            assert release.wait(45), "first worker timed out"
+        if name == names[1]:
+            assert release.is_set(), "concurrent writers"
+        return {"content": "done " + name}
+
+    model.answer = answer
+    with ExitStack() as stack:
+        for _ in names:
+            stack.enter_context(host(root, peri, vb, False))
+        project, = (root / "home/.peri/boards").iterdir()
+        tool = stack.enter_context(board(root, vb, project))
+        ids = []
+        try:
+            for name, resource in zip(names, ("repo", "repo", "other")):
+                result = tool("task_create", channel="work", text=name, assignee="peri",
+                              labels={"resource": resource})
+                ids.append(result["task"]["id"])
+                if name != names[1]:
+                    assert entered[name].wait(15), (name, model.error)
+            settle(tool, model, project, ids[2], 1, "completed")
+            # Prove the two writers were both scheduled by distinct hosts.
+            for task_id in ids[:2]:
+                assert tool("read", id=task_id)["message"]["task"]["state"] == "claimed"
+            assert not entered[names[1]].wait(0.5), "second worker entered too early"
+        finally:
+            release.set()
+        for task_id in ids[:2]:
+            settle(tool, model, project, task_id, 1, "completed")
+        assert entered[names[1]].is_set()
+    print("PASS shared resource serialized across hosts, other resource completed independently")
+
+
+def check_invalid_evidence(root, peri, vb, model):
+    """Seed native settlements while no host is consuming tasks."""
+    def never(_):
+        raise AssertionError("invalid dependency reached the model")
+
+    model.answer = never
+    with host(root, peri, vb, False):
+        project, = (root / "home/.peri/boards").iterdir()
+
+    def pointer(parts, epoch=1):
+        return f"Full evidence in {parts} thread replies for attempt {epoch}."
+
+    forged = f"preview…\n{pointer(1)}\nsha256:" + "0" * 64
+    cases = [
+        ("review", "FAIL rejected", [], "no usable result"),
+        ("review", "PASS ", [], "no usable result"),
+        ("impl", pointer(2), [(1, "partial")], "incomplete evidence"),
+        ("impl", pointer(1, 2), [(1, "past")], "wrong attempt"),
+        ("impl", forged, [(1, "tampered")], "digest mismatch"),
+        ("impl", pointer(2), [(2, "last"), (1, "first")], "modified evidence"),
+        ("impl", pointer(11), [(i, "x" * 9700) for i in range(1, 12)], "96 KiB"),
+    ]
+    with board(root, vb, project) as tool:
+        pending = []
+        for i, (kind, result, replies, expected) in enumerate(cases):
+            work = tool("task_create", channel="work", text=f"external result {i}",
+                        labels={"kind": kind})["task"]["id"]
+            held = tool("task_claim", id=work, leaseSeconds=120)
+            for part, text in replies:
+                tool("reply", re=work, text=f"Attempt 1 · part {part}\n{text}")
+            tool("task_complete", proof=held["proof"], result=result)
+            dependent = tool("task_create", channel="work", text=REVIEW, assignee="peri",
+                             labels={"kind": "review"}, needs=[work])["task"]["id"]
+            pending.append((dependent, expected))
+
+        with host(root, peri, vb, False):
+            deadline = time.monotonic() + 50
+            for task_id, expected in pending:
+                while True:
+                    task = tool("read", id=task_id)["message"]["task"]
+                    if model.error:
+                        raise model.error
+                    if task["state"] == "blocked":
+                        assert expected in task["blocked"]["reason"], task
+                        assert not (project / "workers" / f"{task_id}.json").exists()
+                        print(f"PASS dependency rejected before dispatch: {expected}")
+                        break
+                    assert time.monotonic() < deadline, task
+                    time.sleep(0.1)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run without -O so assertions are enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("peri", type=Path)
     parser.add_argument("vb", type=Path)
-    parser.add_argument("--board-read", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check-resources", action="store_true",
+                       help="test concurrent claims from three ACP processes")
+    modes.add_argument("--check-invalid-evidence", action="store_true",
+                       help="check rejection of invalid or oversized dependencies")
+    modes.add_argument("--board-read", action="store_true",
                         help="enable session bypass only inside the isolated Board read fixture")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
@@ -323,7 +440,12 @@ def main():
                 "providers": [{"id": "stub", "type": "openai", "apiKey": "fixture", "baseUrl": url}],
                 "profiles": {"sonnet": {"provider": "stub", "model": "stub-model"}},
             }}))
-            run(root, args.peri.resolve(), args.vb.resolve(), model)
+            scenario = run
+            if args.check_resources:
+                scenario = check_resources
+            if args.check_invalid_evidence:
+                scenario = check_invalid_evidence
+            scenario(root, args.peri.resolve(), args.vb.resolve(), model)
 
 
 if __name__ == "__main__":

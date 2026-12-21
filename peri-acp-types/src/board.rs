@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 /// Project task channel read by both the consumer and the session view.
+pub mod evidence;
+
 pub const CHANNEL: &str = "work";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,8 @@ pub struct Task {
     pub assignee: Option<String>,
     pub claimant: Option<String>,
     pub kind: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<String>,
     #[serde(default)]
     pub epoch: u64,
     pub revision_reason: Option<String>,

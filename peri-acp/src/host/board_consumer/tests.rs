@@ -505,3 +505,62 @@ async fn assignment_excerpts_are_bounded_and_only_include_public_text_from_this_
     super::execution::append_notes(&mut changed, &held, &thread);
     assert!(changed.is_empty());
 }
+
+#[tokio::test]
+async fn board_resource_serializes_different_tasks_and_releases_on_cancellation() {
+    let f = Fixture::new();
+    let work = f.execution();
+    let mut first = work.client.claim().await.unwrap().unwrap();
+    first.resource = Some("checkout".into());
+    let live = CancellationToken::new();
+    let lock = work
+        .resource_lock(&mut first, &live)
+        .await
+        .unwrap()
+        .unwrap();
+    first.id = "8".into();
+    let canceled = CancellationToken::new();
+    {
+        let waiter = work.resource_lock(&mut first, &canceled);
+        tokio::pin!(waiter);
+        tokio::select! {
+            _= &mut waiter=>panic!("second task ran concurrently"),
+            _=tokio::time::sleep(Duration::from_millis(60))=>canceled.cancel(),
+        }
+        assert!(waiter.await.unwrap().is_none());
+    }
+    first.resource = Some("other".into());
+    assert!(work
+        .resource_lock(&mut first, &live)
+        .await
+        .unwrap()
+        .is_some());
+    drop(lock);
+    first.resource = Some("checkout".into());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(2),
+        work.resource_lock(&mut first, &live)
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .is_some());
+}
+
+#[tokio::test]
+async fn board_wrong_dependency_cannot_be_substituted_and_never_starts_agent() {
+    let f = Fixture::new();
+    let work = f.execution();
+    let mut held = work.client.claim().await.unwrap().unwrap();
+    // The fixture's read returns #7, not prerequisite #32.
+    held.needs = vec!["32".into()];
+    work.run(held, CancellationToken::new()).await.unwrap();
+    assert!(f.agent.calls.lock().is_empty());
+    let blocked = f.wire.args("task_block");
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0]["reason"].as_str().unwrap().contains("#32"));
+    assert!(!blocked[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("private-proof"));
+}

@@ -400,6 +400,12 @@ impl Entry {
         let t = self.task.take()?;
         let claimant = t.claim.map(|c| c.actor);
         Some(Task {
+            verdict: peri_acp_types::board::evidence::verdict(
+                self.labels.get("kind").map(String::as_str),
+                &t.state,
+                t.result.as_deref(),
+            )
+            .map(str::to_owned),
             id: self.id.clone(),
             text: self.text.clone(),
             created_at: Some(self.created_at.clone()),
