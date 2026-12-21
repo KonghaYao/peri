@@ -79,6 +79,143 @@ async fn concurrent_cold_opens_initialize_wal_and_schema_repeatedly() {
     }
 }
 
+/// 让归还任务在关闸后才开始，迫使 SQLx 同时关闭多个持有 WAL 读锁的连接。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_fully_checked_out_pool_settles_wal_before_both_callers_return() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("held.db");
+    for iteration in 1..=16 {
+        let store = SqliteThreadStore::try_new(&path).await.unwrap();
+        let pool = &store.database.pool;
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            let mut connection = pool.acquire().await.unwrap();
+            let (version,): (i64,) = sqlx::query_as("PRAGMA user_version")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(version, CURRENT_SCHEMA_VERSION);
+            held.push(connection);
+        }
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "PRAGMA application_id = {iteration}"
+        )))
+        .execute(&mut *held[0])
+        .await
+        .unwrap();
+        assert!(path.with_extension("db-wal").exists());
+        let close = || async {
+            store.close().await;
+            assert_eq!(pool.size(), 0);
+            assert!(!path.with_extension("db-wal").exists(), "round {iteration}");
+            assert!(!path.with_extension("db-shm").exists(), "round {iteration}");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(close(), close(), async {
+                pool.close_event().await;
+                drop(held);
+            });
+        })
+        .await
+        .expect("closing must not acquire another pool permit");
+        let reader = SqliteThreadStore::open_existing_read_only(&path)
+            .await
+            .unwrap();
+        let (saved,): (i64,) = sqlx::query_as("PRAGMA application_id")
+            .fetch_one(&reader.database.pool)
+            .await
+            .unwrap();
+        assert_eq!(saved, iteration);
+        reader.close().await;
+    }
+}
+
+/// 只读连接最后退出不能代写 checkpoint，因此可以确定性构造有已提交内容的残余 WAL。
+async fn pending_wal(path: &Path) -> SqliteThreadStore {
+    let store = SqliteThreadStore::try_new(path).await.unwrap();
+    let reader = SqliteThreadStore::open_existing_read_only(path)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA application_id = 701")
+        .execute(&store.database.pool)
+        .await
+        .unwrap();
+    store.database.pool.close().await;
+    reader.close().await;
+    assert!(path.with_extension("db-wal").exists());
+    store
+}
+
+#[tokio::test]
+async fn writable_close_recovers_committed_wal_left_by_read_only_holder() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pending.db");
+    let writer = pending_wal(&path).await;
+    writer.close().await;
+    assert!(!path.with_extension("db-wal").exists());
+    assert!(!path.with_extension("db-shm").exists());
+    let reader = SqliteThreadStore::open_existing_read_only(&path)
+        .await
+        .unwrap();
+    let (id,): (i64,) = sqlx::query_as("PRAGMA application_id")
+        .fetch_one(&reader.database.pool)
+        .await
+        .unwrap();
+    assert_eq!(id, 701);
+    reader.close().await;
+}
+
+#[tokio::test]
+async fn close_does_not_recreate_a_removed_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("removed.db");
+    let writer = pending_wal(&path).await;
+    std::fs::rename(&path, directory.path().join("moved.db")).unwrap();
+    writer.close().await;
+    assert!(!path.exists());
+    assert!(path.with_extension("db-wal").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn close_does_not_checkpoint_a_replacement_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("replaced.db");
+    let first = SqliteThreadStore::try_new(&path).await.unwrap();
+    first.database.pool.close().await;
+    std::fs::rename(&path, directory.path().join("original.db")).unwrap();
+    let replacement = pending_wal(&path).await;
+    first.close().await;
+    assert!(path.with_extension("db-wal").exists());
+    replacement.close().await;
+    assert!(!path.with_extension("db-wal").exists());
+}
+
+#[tokio::test]
+async fn close_does_not_disrupt_another_writer_or_its_wal() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("busy.db");
+    let first = SqliteThreadStore::try_new(&path).await.unwrap();
+    let second = SqliteThreadStore::try_new(&path).await.unwrap();
+    let mut transaction = second.database.pool.begin().await.unwrap();
+    sqlx::query("PRAGMA application_id = 702")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), first.close())
+        .await
+        .expect("close must not wait for the other writer");
+    assert!(path.with_extension("db-wal").exists());
+    transaction.commit().await.unwrap();
+    let (saved,): (i64,) = sqlx::query_as("PRAGMA application_id")
+        .fetch_one(&second.database.pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, 702);
+    second.close().await;
+    assert!(!path.with_extension("db-wal").exists());
+}
+
 async fn registration_upgrade_fixture(path: &Path) {
     let mut connection = sqlx::SqliteConnection::connect_with(
         &SqliteConnectOptions::new()

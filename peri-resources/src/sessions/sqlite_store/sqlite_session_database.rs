@@ -23,6 +23,8 @@ use super::row_mapping::{
 pub(in crate::sessions) struct SqliteSessionDatabase {
     pub(super) pool: SqlitePool,
     pub(super) read_only: bool,
+    pub(super) closed: tokio::sync::OnceCell<()>,
+    pub(super) writer_identity: Option<super::connection::FileIdentity>,
     /// metadata 投影：只读打开可能停在 v14 之前，旧库没有两列工作快照。
     pub(super) meta_columns: &'static str,
     /// 旧代际形状位：工作快照两列不存在，所有读它们的投影必须一起退化。
@@ -36,6 +38,8 @@ impl SqliteSessionDatabase {
         Self {
             pool,
             read_only,
+            closed: tokio::sync::OnceCell::new(),
+            writer_identity: None,
             meta_columns: THREAD_META_COLUMNS,
             legacy_meta: false,
             db_path,
