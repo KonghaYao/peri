@@ -422,16 +422,6 @@ impl BaseTool for McpToolBridge {
                     reason: "session MCP task owner unavailable".into(),
                 }) as Box<dyn std::error::Error + Send + Sync>
             })?;
-        let mut execution_guard = pool
-            .begin_external_task_execution(session_id, &self.server_name)
-            .map_err(|reason| {
-                Box::new(ToolCallError::CallFailed {
-                    server: self.server_name.clone(),
-                    tool: self.tool_name.clone(),
-                    reason,
-                }) as Box<dyn std::error::Error + Send + Sync>
-            })?;
-
         let delivery = ctx.task_terminal_delivery.clone();
         // 2. 构建 rmcp 请求参数
         // Keep the model arguments intact for audit. Only the managed
@@ -506,6 +496,18 @@ impl BaseTool for McpToolBridge {
         let request_capabilities = interaction
             .as_ref()
             .map(|_| super::client::client_capabilities_for_call(&self.capability_profile));
+        // Reject stale handles and invalid arguments before reserving execution.
+        // Dropping an unconfirmed guard would leave the session non-idle.
+        let mut execution_guard = pool
+            .begin_external_task_execution(session_id, &self.server_name)
+            .map_err(|reason| {
+                Box::new(ToolCallError::CallFailed {
+                    server: self.server_name.clone(),
+                    tool: self.tool_name.clone(),
+                    reason,
+                }) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+
         let response = match super::tool_request::call_tool(
             peer,
             request,

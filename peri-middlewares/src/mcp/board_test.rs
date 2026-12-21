@@ -82,6 +82,41 @@ fn reject_missing_and_ambiguous_tools() {
 }
 
 #[tokio::test]
+async fn board_preflight_errors_leave_session_idle() {
+    // Borrow a connected peer. Both errors must occur before any wire call.
+    let root = tempfile::tempdir().unwrap();
+    let fixture = crate::mcp::agent_face_fixture::AgentFaceFixture::connect(root.path()).await;
+    let pool = &fixture.pool;
+    let mut handle = (*pool.client("workspace").unwrap()).clone();
+    handle.name = "board".into();
+    handle.source = Some(ConfigSource::BoardStdio);
+    handle.tools = BOARD_MODEL_TOOLS
+        .iter()
+        .chain(HOST_TOOLS)
+        .map(|&name| Tool::new(name, "tool", serde_json::Map::new()))
+        .collect();
+    let handle = Arc::new(handle);
+    let tasks = handle.tools.iter().find(|t| t.name == "tasks").unwrap();
+    let bridge = crate::mcp::McpToolBridge::new("board", tasks, handle.clone())
+        .with_output_store(pool, None);
+    let manager: Arc<dyn peri_acp_types::tasks::TaskManager> =
+        Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
+    pool.bind_session_task_manager("coordinator", &manager);
+    let context = || ToolContext::new(&[], ".").with_session_identity("coordinator", "turn");
+    let stale = bridge.invoke(json!({}), context()).await.unwrap_err();
+    assert!(stale.to_string().contains("Board connection changed"));
+    assert!(manager.is_execution_idle());
+
+    pool.clients.write().insert("board".into(), handle);
+    let invalid = bridge
+        .invoke(json!({"compact":"yes"}), context())
+        .await
+        .unwrap_err();
+    assert!(invalid.to_string().contains("compact must be boolean"));
+    assert!(manager.is_execution_idle());
+}
+
+#[tokio::test]
 #[ignore = "requires the rs-board binary pointed to by PERI_BOARD_BIN"]
 async fn live_board_stdio_recovers_a_lease_after_reconnect() {
     let root = tempfile::tempdir().unwrap();
