@@ -43,6 +43,24 @@ $$
 
 第二条轨迹在第一次切断时已有 $L_1=1$，以后只用同一 ID 重投无法重建该责任。若责任仅在**当前**段尚未结清，同一进程仍可继续确认。见证给两次回答路径都提供了含 ID 7 的快照与投影，这两份输入由模型外部给定。此反例针对只从新移交建立热态责任的模型。若实现会从历史重新登记，需另行描述恢复动作。真实链路应同时观察 [邮箱登记、捕获请求与提交后确认](../../../peri-agent/src/session/async_result_mailbox.rs) 以及历史事务，不能仅凭数据库行数判断。
 
+## 单条后台结果什么时候恰好确认一次
+
+[单行证明](Pages.lean)采用[普通轮构造](../AgentKernel/Round.lean)。从空热态邮箱开始，本页只选中一项，尚有预算，未触发停止，宿主允许继续，期间没有延期、中断或其他投递。记 $K$ 为[新移交与登记的五项条件](../AgentKernel/Intake.md)，$S$ 为请求快照 ID 集合，$P$ 为实际投影 ID 集合，$B$ 表示提交成功。对本行 ID $d$，
+
+$$
+C_d=1 \iff K \land d\in S \land d\in P \land B.
+$$
+
+**证明。** 选中行经存储复核后，给热态邮箱的信号只有两种可能。未登记时初始邮箱仍为空，不能确认。若登记成功，责任变为就绪。捕获回执时必须同时命中快照和实际投影。此次 Act 恰好消费该回执，提交成功才完成一次确认。反过来，任何缺失项都会在对应一步截断确认。两种情况的就绪工具仍由同一批次的准入规则决定。
+
+| 对同一批 Read、Grep、Write 的变动 | 就绪 ID | 有效确认次数 |
+|---|---|---:|
+| 正常覆盖，或投影重复包含同一 ID | a、b | 1 |
+| 从投影删去该 ID、登记失败或提交屏障失败 | a、b | 0 |
+| 选中有效停止意图 | 不进入本轮 Reason | 不构造普通轮 |
+
+表中是模型见证。若在前述切点冷重启，lost_at_cut 还证明了任意合法后续段都无法只靠原 ID 补确认。该结论取决于热态责任只从新移交建立。
+
 ## 从任意分页到相同的请求前缀
 
 固定快照 $S$。$V_P(S)$ 表示按分段策略 $P$ 读回自有行、加一次继承区，再按对应标记取有效内容。$O(S)$ 是相同快照任意次冷读或复用所得视图。若分段输入是同一份完整、有序、成功解码的载荷，且有效自有 ID 与继承区 ID 及标记隔离，则 $V_P(S)=O(S)$。
@@ -57,7 +75,7 @@ $$
 
 ## 复验与适用范围
 
-[组合证明](Core.lean)中的 exact_batches、safe_segment、many_rounds 和 stream_prefix 对应多工具归纳与构造。conservation、stable、every_prefix、no_late_ack 和 interrupted_pair 对应跨重启守恒及反例。paged_reopen 和 paged_prefix 连接分段读回、重开和请求前缀。两组证明分别使用事件轨迹和持久快照，尚未证明每个 Rust 事件都会生成模型指定的快照。
+[内核证明](../AgentKernel/Core.lean)与[本课题见证](Core.lean)中的 exact_batches、safe_segment、many_rounds 和 stream_prefix 对应多工具归纳与构造。conservation、stable、every_prefix、no_late_ack 和 interrupted_pair 对应跨重启守恒及反例。paged_reopen 和 paged_prefix 连接分段读回、重开和请求前缀。两组证明分别使用事件轨迹和持久快照，尚未证明每个 Rust 事件都会生成模型指定的快照。
 
 从[研究目录](../Index.md)运行以下命令可复核模型、两项 SQLite 实验与 Rust 缓存标记选位对照。最后一项需要 rustc。
 
