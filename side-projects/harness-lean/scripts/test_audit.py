@@ -17,6 +17,7 @@ class AuditTest(unittest.TestCase):
             for file in ["lakefile.toml", "lean-toolchain", "scripts/Audit.lean", "scripts/audit.py"]:
                 shutil.copy(source / file, work / file)
             (work / "H07").mkdir()
+            (work / "H07/Durable").mkdir()
             (work / "H07.lean").write_text("import H07.Model\n", encoding="utf-8")
             (work / "H07/Model.lean").write_text(
                 "private theorem testH07 : 1 = 1 := rfl\n", encoding="utf-8",
@@ -33,6 +34,8 @@ class AuditTest(unittest.TestCase):
             check("Audit passed")
             for filename, mutant, expected in [
                 ("H07/Omitted.lean", "theorem orphan : True := trivial", "Missing import: H07.Omitted"),
+                ("H07/Durable/Omitted.lean", "theorem nested : True := trivial",
+                 "Missing import: H07.Durable.Omitted"),
                 ("H07.lean", "axiom unused : False", "Unexpected axiom: unused"),
                 ("H07/Model.lean", "unsafe axiom unchecked : False", "Unexpected axiom: unchecked"),
                 ("H07.lean", "theorem incomplete : False := by sorry", "uses 'sorry'"),
