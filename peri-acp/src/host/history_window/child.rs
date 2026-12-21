@@ -35,6 +35,8 @@ use peri_acp_types::session_resources::HistoryWindowPagePlan;
 use peri_acp_types::session_resources::HistoryWindowReadIntent;
 use peri_acp_types::session_resources::HistoryWindowRows;
 use peri_acp_types::session_resources::HistoryWindowTailExpectation;
+use peri_acp_types::session_resources::SessionResources;
+use peri_acp_types::thread::ThreadMeta;
 use peri_acp_types::PeriCaps;
 use serde_json::json;
 use serde_json::Value;
@@ -154,6 +156,39 @@ fn owner_stamp(
 }
 
 async fn authorize(cfg: &AcpServerConfig, owner: &OwnerStamp, child: &str) -> Result<(), AcpError> {
+    check_lineage(
+        cfg.session_resources.as_ref(),
+        child,
+        Some(&owner.parent_thread_id),
+    )
+    .await
+}
+
+/// Generic whole-session reads include inherited data. A child window only
+/// reads its own rows under a live owner.
+pub(in crate::host) async fn generic_history_allowed(
+    resources: &dyn SessionResources,
+    meta: &ThreadMeta,
+) -> bool {
+    // A visible fork owns its frozen inherited prefix independently of
+    // the source, which may already have been removed.
+    if !meta.hidden {
+        return true;
+    }
+    if crate::host::prepared::board_managed_child(meta) {
+        return false;
+    }
+    match &meta.parent_thread_id {
+        None => true,
+        Some(parent) => check_lineage(resources, parent, None).await.is_ok(),
+    }
+}
+
+async fn check_lineage(
+    resources: &dyn SessionResources,
+    child: &str,
+    owner: Option<&str>,
+) -> Result<(), AcpError> {
     // Nested Started events retain their own child identity. Walk only canonical
     // ownership metadata, with a fixed work/memory bound; never load a runtime.
     let mut current = child.to_owned();
@@ -166,8 +201,7 @@ async fn authorize(cfg: &AcpServerConfig, owner: &OwnerStamp, child: &str) -> Re
                 ),
             );
         }
-        let meta = cfg
-            .session_resources
+        let meta = resources
             .load_session_meta(&current)
             .await
             .map_err(history_window_coordinator::resource_window_error)?;
@@ -178,8 +212,17 @@ async fn authorize(cfg: &AcpServerConfig, owner: &OwnerStamp, child: &str) -> Re
                 ),
             );
         }
+        // Board's read model verifies the current task and strips tool data
+        // and reasoning. A generic child ticket must not bypass it, even by
+        // opening a nested child or reusing a previously issued body ticket.
+        if crate::host::prepared::board_managed_child(&meta) {
+            return Err(history_window_coordinator::ticket_invalid(
+                "requested thread is outside the parent tree",
+            ));
+        }
         match meta.parent_thread_id {
-            Some(parent) if parent == owner.parent_thread_id => return Ok(()),
+            Some(parent) if Some(parent.as_str()) == owner => return Ok(()),
+            None if owner.is_none() => return Ok(()),
             Some(parent) => current = parent,
             None => {
                 return Err(

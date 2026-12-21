@@ -495,6 +495,16 @@ async fn ensure_view_only_state(
         // 连元数据都读不到：保持原始装配错误，不伪装成可浏览历史。
         Err(_) => return Err(error.clone()),
     };
+    // A view-only fallback must not publish a private Board child into
+    // the ordinary session table or enable generic replay.
+    if !crate::host::history_window::child::generic_history_allowed(
+        cfg.session_resources.as_ref(),
+        &meta,
+    )
+    .await
+    {
+        return Err(error.clone());
+    }
     let publication = {
         let mut states = sessions.lock().await;
         if let Some(state) = states.get(&session_id) {

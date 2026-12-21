@@ -245,7 +245,12 @@ impl PreparedSessionInputs {
             .load_session_meta(&id.to_owned())
             .await
             .map_err(workspace::resource_error)?;
-        if board_managed_child(&meta) {
+        if !super::history_window::child::generic_history_allowed(
+            host.session_resources.as_ref(),
+            &meta,
+        )
+        .await
+        {
             return Err(AcpError::new(
                 -32010,
                 "Board-managed work must be continued through the Board",

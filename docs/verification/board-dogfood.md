@@ -18,3 +18,23 @@ python3 scripts/test-bundle-board.py
 5. 在 TUI 检查任务筛选、当前页计数、线程与回复、收件箱、阻塞与解阻。关闭会话后检查子进程回收。旧数据库应保持原样。
 
 正式发布前在四个打包平台分别验证已解压的 Peri 和 vb。上面的本机检查不证明跨平台、跨机器或网络文件系统上的并发行为。
+
+## 冷启动、失败重试和 Review 打回
+
+准备带有 `task_update.revise`、`tasks.overview` 和 `activity` 的 vb，以及本分支编译的 peri。以下脚本会创建临时项目、独立的 Peri 数据目录和本地 HTTP 模型端点，无需模型密钥。
+
+```sh
+python3 scripts/verification/board_continuity.py /absolute/path/to/peri /absolute/path/to/vb
+```
+
+脚本通过真实 ACP 启动宿主，通过另一个 vb stdio 客户端执行 Coordinator 动作。模型响应由本地脚本控制。默认保留原审批策略，每轮先发出带随机标记的助手消息，读取工作区的 Notes.txt，核对宿主附加的线程摘录，再根据真实工具结果提交证据。可另加 `--board-read`，仅在隔离测试会话内使用 bypass 模式改测 Worker 主动调用 Board 读取工具。检查每次模型请求中标记所属的消息角色，防止误把任务正文、公开回复或其他 Worker 的历史当成私有会话继承。
+
+| 轮次 | 预期 |
+| --- | --- |
+| 实现 A 第 1 次 | 缺少 Notes 输入，失败 |
+| 宿主重启后重开 A | 原会话带回上次的标记与失败原因，处理非空笔记 |
+| 依赖 A 的 Review B | 独立只读会话，指出遗漏空笔记 |
+| 换 Coordinator，原 A 修订 | 旧 epoch 被拒绝，正确版本带回打回原因及 A 的历史，长 Unicode 证据可完整拼回 |
+| 解除 B 的阻塞 | B 只恢复自己的审查历史，验证修订并 PASS |
+
+最终从本地 SQLite 只读核对隐藏子会话的数量、身份、父会话和工作状态。此用例覆盖真实持久化、进程重启和请求组装，无法评估模型自主决定何时打回与重试的能力。

@@ -506,6 +506,19 @@ pub(crate) async fn handle_metadata(
             .map(|profile| profile.provider.clone()));
     }
     if history {
+        // The generic offline export includes tool bodies and inherited
+        // context. A Board task must go through the scoped read projection.
+        if !host::history_window::child::generic_history_allowed(
+            cfg.session_resources.as_ref(),
+            &meta,
+        )
+        .await
+        {
+            return Err(AcpError::new(
+                -32010,
+                "Child history unavailable for export",
+            ));
+        }
         let payloads = cfg
             .controller
             .sessions()

@@ -644,3 +644,21 @@ async fn committed_claim_with_unknown_ack_stays_unknown_and_active() {
         .is_active());
     assert!(!manager.is_execution_idle());
 }
+
+#[tokio::test]
+async fn board_worker_cannot_be_claimed_via_generic_agent_resume() {
+    let store = ClaimResources::new();
+    let mut meta = ThreadMeta::new_at("/workspace", peri_time::now_wall());
+    meta.id = CHILD.into();
+    meta.hidden = true;
+    meta.parent_thread_id = Some("owner".into());
+    meta.title = Some("workflow:board:task:42".into());
+    meta.agent_status = AgentStatus::Done;
+    store.inner.create_thread(meta).await.expect("Board child");
+    let error = ResumeClaim::acquire(store.clone(), CHILD.into(), "owner".into(), None)
+        .await
+        .err()
+        .expect("only the Board consumer may resume its worker");
+    assert!(error.to_string().contains("Board workers"));
+    assert_eq!(store.claims.load(Ordering::SeqCst), 0);
+}

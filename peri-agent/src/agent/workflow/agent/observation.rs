@@ -6,8 +6,8 @@ use parking_lot::Mutex;
 use peri_acp_types::event::AgentEventHandler;
 use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::event::FnEventHandler;
-use peri_acp_types::workflow::AgentRunParams;
 use peri_acp_types::workflow::ProgressEvent;
+use peri_acp_types::workflow::{AgentRunParams, BoardWorker};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
@@ -58,6 +58,37 @@ impl WorkflowObservation {
     pub fn handler(self: &Arc<Self>) -> Arc<dyn AgentEventHandler> {
         let observation = self.clone();
         Arc::new(FnEventHandler(move |event| observation.on_event(event)))
+    }
+
+    pub fn handler_for(
+        self: &Arc<Self>,
+        worker: Option<&BoardWorker>,
+    ) -> Arc<dyn AgentEventHandler> {
+        let handler = self.handler();
+        let Some(worker) = worker else { return handler };
+        let report = Arc::clone(&worker.progress);
+        Arc::new(FnEventHandler(move |event: ExecutorEvent| {
+            // Only expose short tool identifiers and lifecycle states, never
+            // arguments, results, provider diagnostics or model text.
+            match &event {
+                ExecutorEvent::ToolStart { name, .. } => {
+                    if !name.is_empty()
+                        && name.len() <= 64
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    {
+                        report(name);
+                    } else {
+                        report("tool");
+                    }
+                }
+                ExecutorEvent::ToolEnd { .. } => report("running"),
+                ExecutorEvent::LlmRetrying { .. } => report("retrying"),
+                _ => {}
+            }
+            handler.on_event(event);
+        }))
     }
 
     #[must_use]

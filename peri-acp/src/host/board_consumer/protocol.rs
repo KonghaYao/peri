@@ -22,6 +22,9 @@ pub(super) struct Page {
 pub(super) struct Assignment {
     pub id: String,
     pub epoch: u64,
+    pub created_at: String,
+    pub revision_reason: Option<String>,
+    pub retry_reason: Option<String>,
     pub prompt: String,
     pub read_only: bool,
     pub review: bool,
@@ -50,8 +53,19 @@ impl Assignment {
         {
             return Err("invalid or expiring Board grant".into());
         }
+        let id = part(&message["id"])?;
+        let created_at = part(&message["createdAt"])?;
+        if id.len() > 16
+            || !id.bytes().all(|b| b.is_ascii_digit())
+            || chrono::DateTime::parse_from_rfc3339(&created_at).is_err()
+        {
+            return Err("invalid Board task identity".into());
+        }
         Ok(Self {
-            id: part(&message["id"])?,
+            id,
+            created_at,
+            revision_reason: task["revisionReason"].as_str().map(str::to_owned),
+            retry_reason: task["retryReason"].as_str().map(str::to_owned),
             epoch: task["epoch"]
                 .as_u64()
                 .filter(|n| *n > 0)
@@ -153,7 +167,12 @@ impl Client {
             }
         };
         let next = Assignment::parse(&value)?;
-        if held.id != next.id || held.epoch != next.epoch {
+        if held.id != next.id
+            || held.epoch != next.epoch
+            || held.created_at != next.created_at
+            || held.read_only != next.read_only
+            || held.review != next.review
+        {
             return Err("Board lease identity changed".into());
         }
         held.proof = next.proof;

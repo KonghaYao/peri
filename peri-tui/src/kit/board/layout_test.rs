@@ -37,6 +37,7 @@ fn fixture(expanded: bool) -> View {
     let mut view = View {
         expanded,
         summary: Some(Summary {
+            global: false,
             channel: "work/layout".into(),
             counts: Counts {
                 total: 3,
@@ -183,7 +184,19 @@ fn render_column_buffer(
 
 fn buffer_lines(buf: &Buffer, w: u16, h: u16) -> Vec<String> {
     (0..h)
-        .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .map(|y| {
+            use unicode_width::UnicodeWidthStr;
+            // A terminal skips the continuation cells of a wide glyph.
+            // Their old symbols may still be present after a layout shift.
+            let mut x = 0;
+            let mut line = String::new();
+            while x < w {
+                let symbol = buf[(x, y)].symbol();
+                line.push_str(symbol);
+                x = x.saturating_add(symbol.width().max(1) as u16);
+            }
+            line
+        })
         .collect()
 }
 
@@ -724,6 +737,11 @@ fn mounted_board_click_and_wheel_use_live_area_after_queue() {
         composer_row - 1,
         "展开态 LiveArea 下沿必须紧贴 composer 顶边框：{lines:#?}"
     );
+    assert!(crate::kit::mouse_router::over_board(area.x + 2, area.y + 5));
+    assert!(!crate::kit::mouse_router::over_board(
+        area.x + 2,
+        area.bottom()
+    ));
     let before = BOARD.state().read().page.offset;
     let scroll = Event::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
@@ -757,4 +775,64 @@ fn mounted_board_click_and_wheel_use_live_area_after_queue() {
         after,
         "标题行滚轮不在列表滚动区间内，不得改变偏移"
     );
+}
+
+#[test]
+#[serial]
+fn mounted_activity_click_routes_to_thread_without_replacing_primary_session() {
+    use peri_acp_types::board::{ActivityEvent, Message};
+    let _guard = LayoutAtomsGuard::install();
+    crate::i18n::init(Some("zh-CN"));
+    let probe = BoardProbeGuard::install();
+    let mut board = fixture(true);
+    board.tab = Tab::Activity;
+    board.activity.events.push(ActivityEvent {
+        kind: "task.revised".into(),
+        task_id: "831".into(),
+        actor: Some("local:user:1+reviewer".into()),
+        text: "证据缺失".into(),
+        ..Default::default()
+    });
+    let buffer = render_column_with(TERM_W, TERM_H, board, vec![queued_item(0)]);
+    let lines = buffer_lines(&buffer, TERM_W, TERM_H);
+    let row = row_of(&compact_lines(&lines), &lines, "#831 已打回 reviewer");
+    let area = probe.area().unwrap();
+    let targets = probe.targets().unwrap();
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: area.x + 4,
+        row: row as u16,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        panel::handle_event(Some(area), &targets, click),
+        EventResult::Consumed
+    );
+    let mut thread = BOARD.state().read().clone();
+    assert_eq!(thread.tab, Tab::Thread);
+    assert_eq!(thread.selected.as_deref(), Some("831"));
+    thread.loading = false;
+    thread.error = None;
+    thread.thread.task = Some(Task {
+        id: "831".into(),
+        result: Some("新增两条测试".into()),
+        ..Default::default()
+    });
+    thread.thread.messages.push(Message {
+        actor: "worker".into(),
+        text: "evidence.log".into(),
+        ..Default::default()
+    });
+    let buffer = render_column_with(TERM_W, TERM_H, thread, vec![queued_item(0)]);
+    let lines = buffer_lines(&buffer, TERM_W, TERM_H);
+    let screen = compact_lines(&lines).join("\n");
+    assert!(
+        screen.contains("结果·新增两条测试") && screen.contains("evidence.log"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("排队消息-0") && screen.contains('❯'),
+        "{screen}"
+    );
+    assert_eq!(*ACTIVE_SESSION_ID.state().read(), SESSION);
 }
