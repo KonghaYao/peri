@@ -1,6 +1,6 @@
 # Peri Harness 研究索引
 
-先读[结论与数据缺口](report.md)。五个课题共享一个模型，可分别构建，互不导入。每份数学稿都可以脱离 Lean 阅读。
+先读[结论与数据缺口](report.md)。六个课题共享一个模型，可分别构建，互不导入。每份数学稿都可以脱离 Lean 阅读。
 
 ## AgentKernel　RCRA 与 MQ 公共基础
 
@@ -75,6 +75,29 @@
 | H31.2 | [保留重试语义的候选容量限制](H31/report.md) | [Admission](H31/Admission.lean) |
 | H31.3 | [积压充要条件、峰值和平均值反例](H31/Backlog.md) | [Backlog](H31/Backlog.lean) |
 
+## H32　单文件多写、回读与定位效率
+
+[场景最优报告](H32/Optimal.md)汇总哪类编辑在什么条件下最省。[阶段报告](H32/report.md)比较 Hashline、Claude Code Edit、Codex apply_patch 和 Peri。[协议与实现对照](H32/Methods.md)区分接口证据和代价假设，另有[Hashline 行漂移](H32/Hashline.md)和[Codex 多段补丁](H32/Codex.md)的实际代码实验。
+
+| 编号 | 人读证明 | 机器核验 |
+|---|---|---|
+| H32.1 | [精确旧串、首处匹配与两种标签](H32/Locator.md) | [Locator](H32/Locator.lean) |
+| H32.2 | [独立多写与累计位移](H32/Splice.md) | [Splice](H32/Splice.lean) |
+| H32.3 | [增量视图、回读下界与版本检查](H32/Readback.md) | [Readback](H32/Readback.lean) |
+| H32.4 | [Peri 非重叠匹配与文件流量](H32/Peri.md) | [Peri](H32/Peri.lean) |
+| H32.5 | [一般成本界](H32/Cost.md) · [编码实验](H32/Matrix.md) | [Cost](H32/Cost.lean) · [Matrix](H32/Matrix.lean) |
+| H32.6 | [固定候选集的跨写最优性](H32/Schedule.md) | [Schedule](H32/Schedule.lean) |
+| H32.7 | [新增 token、累计输入、重试与回执](H32/Tokens.md) | [Tokens](H32/Tokens.lean) |
+| H32.8 | [任意非负代价下的比较](H32/Meter.md) | [Meter](H32/Meter.lean) |
+| H32.9 | [合批、逐写与回读的 token 分界](H32/Protocols.md) | [Protocols](H32/Protocols.lean) |
+| H32.10 | [前写制造歧义、失败与重试](H32/Impact.md) | [Impact](H32/Impact.lean) |
+| H32.11 | [14 种编辑的字段分解与整数分界](H32/Fields.md) | [Fields](H32/Fields.lean) · [Thresholds](H32/Thresholds.lean) |
+| H32.12 | [前写改变定位后五条路径的费用](H32/Reprice.md) | [Reprice](H32/Reprice.lean) |
+| H32.13 | [字段相加与完整消息的误差界](H32/Residual.md) | [Residual](H32/Residual.lean) |
+| H32.14 | [14 种方式的合格候选、并列与空集](H32/Optimal.md) | [Optimal](H32/Optimal.lean) |
+| H32.15 | [独立多写、顺次写和逐次回读的最优区域](H32/Optimal.md) | [Envelope](H32/Envelope.lean) |
+| H32.16 | [首次写入改变后续匹配时的最优路径](H32/Optimal.md) | [PostChoice](H32/PostChoice.lean) |
+
 ## 复验
 
 在 Peri 完整工作树中使用 [Lean 4.19.0](lean-toolchain) 自带的 Lake 和 Python 3.12。无外部 Lean 包。
@@ -84,11 +107,11 @@ cd side-projects/harness-lean
 lake build AgentKernel
 lake build H07
 lake build H26
-lake build H27 H30 H31
+lake build H27 H30 H31 H32
 ./check.sh
 ```
 
-[检查入口](check.sh)重建 [AgentKernel](AgentKernel.lean)、[H07](H07.lean)、[H26](H26.lean)、[H27](H27.lean)、[H30](H30.lean) 和 [H31](H31.lean)，按根分别检查文件覆盖与传递依赖，禁止公共库反向引用和课题间互相引用，检查五个课题都实际调用了公共定理，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)用 23 个负对照检验漏导入、经中间层绕行、只导入不调用、伪造同名命名空间、未用公理、不安全公理、占位证明和私有原生判定依赖。
+[检查入口](check.sh)重建 [AgentKernel](AgentKernel.lean)、[H07](H07.lean)、[H26](H26.lean)、[H27](H27.lean)、[H30](H30.lean)、[H31](H31.lean) 和 [H32](H32.lean)，按根分别检查文件覆盖与传递依赖，禁止公共库反向引用和课题间互相引用，检查六个课题都实际调用了公共定理，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)用 26 个负对照检验漏导入、经中间层绕行、只导入不调用、伪造同名命名空间、未用公理、不安全公理、占位证明和私有原生判定依赖。
 
 在 POSIX 及 SQLite 3.37 以上环境，可单独复跑[本地持久化实验](scripts/mq_recovery.py)。它只在临时目录创建测试库和写进程，测试 7 个进程中断点及排除、物理删除的区别。[分段历史实验](scripts/long_context.py)另在内存库中核对 101 个续读锚点和尾位置复用，运行前先构建 H07。
 
@@ -114,3 +137,5 @@ python3 -B scripts/long_context.py
 - [Lean 4 工作流程](../../.claude/skills/lean4/SKILL.md)沿用 [#822](https://github.com/KonghaYao/peri/pull/822) 的基础，补入从上下游共同证明前提、区分持久与热态、检验边界见证和审核导入覆盖等步骤。
 
 [队列实验](scripts/queue_safety.py)也需要 rustc。在完整工作树构建 AgentKernel 后运行 `python3 -B scripts/queue_safety.py`，检查 Rust 选择片段、SQLite 事务和 14 项 Lean 输出，含错误准入与同水位复用的反例。
+
+构建 H32 后运行 [python3 -B scripts/edit_matrix.py --details](scripts/edit_matrix.py) 和 [python3 -B scripts/edit_peri.py](scripts/edit_peri.py)。第一项需要 Python 3.10 以上，第二项还需 rustc。[Codex 对照](scripts/edit_codex.py)可使用独立 apply_patch 或[指定的上游目录](H32/Codex.md)。[Hashline 对照](scripts/edit_hashline.py)另需[两个固定版本文件](H32/Hashline.md)。外部版本仅用于可选实证，Lean 构建不依赖外部源码。

@@ -11,7 +11,7 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="show each theorem and its axioms")
     args = parser.parse_args()
     # Building here also covers standalone invocations after the source changed.
-    build = subprocess.run(["lake", "build", "AgentKernel", "H07", "H26", "H27", "H30", "H31"])
+    build = subprocess.run(["lake", "build", "AgentKernel", "H07", "H26", "H27", "H30", "H31", "H32"])
     if build.returncode:
         return build.returncode
     result = subprocess.run(

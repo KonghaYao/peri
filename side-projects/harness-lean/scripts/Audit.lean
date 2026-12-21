@@ -6,6 +6,7 @@ import H26
 import H27
 import H30
 import H31
+import H32
 
 open Lean Elab Command
 
@@ -42,7 +43,7 @@ set_option maxHeartbeats 0 in
 run_cmd do
   let env ← getEnv
   let header := env.header
-  let topics := [`H07, `H26, `H27, `H30, `H31]
+  let topics := [`H07, `H26, `H27, `H30, `H31, `H32]
   let roots := `AgentKernel :: topics
   for root in roots do
     let seen := reachable env root
