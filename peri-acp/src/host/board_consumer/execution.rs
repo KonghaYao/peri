@@ -191,11 +191,22 @@ impl Execution {
                 )
                 .await;
         }
+        let lock = self.resource_lock(&mut held, &stop).await?;
+        if stop.is_cancelled() {
+            if self.shutdown.is_cancelled() {
+                self.client
+                    .call("task_release", json!({"proof":held.proof}))
+                    .await?;
+            }
+            return Ok(());
+        }
         let run = RunGuard {
             executor: self.executor.as_ref(),
             run_id: format!("board:{}", uuid::Uuid::new_v4()),
         };
-        let outcome = self.execute(&mut held, &run.run_id, &stop).await?;
+        let outcome = self
+            .execute(&mut held, &run.run_id, &stop, lock.clone())
+            .await?;
         drop(run);
         if let Some(result) = outcome {
             self.settle(&mut held, result, &stop).await?;
@@ -208,7 +219,17 @@ impl Execution {
         held: &mut Assignment,
         run_id: &str,
         stop: &CancellationToken,
+        resource: Option<Arc<std::fs::File>>,
     ) -> Result<Option<Outcome>, String> {
+        let evidence = tokio::select! {
+            biased;
+            _=stop.cancelled()=>return Ok(None),
+            result=peri_time::timeout(Duration::from_secs(20),self.dependencies(held))=>match result {
+                Ok(Ok(notes))=>notes,
+                Ok(Err(error))=>return Ok(Some(Outcome::Blocked(error))),
+                Err(_)=>return Ok(Some(Outcome::Blocked("Reading prerequisite evidence timed out. Check the Board.".into()))),
+            }
+        };
         let signal = self.progress.clone();
         let activity = super::visibility::register(
             &self.dir,
@@ -216,7 +237,7 @@ impl Execution {
             held.epoch,
             Arc::new(move || signal.notify_one()),
         );
-        let worker = match super::continuity::prepare(
+        let mut worker = match super::continuity::prepare(
             &self.dir,
             &self.parent,
             held,
@@ -230,12 +251,15 @@ impl Execution {
                 return Ok(Some(Outcome::Blocked("Worker session unavailable. Check the previous attempt and the local task binding before resuming.".into())));
             }
         };
+        // Keep the resource locked through asynchronous cancellation cleanup.
+        worker.guard = Arc::new((worker.guard, resource));
         let agent_id = uuid::Uuid::parse_str(&worker.thread_id)
             .map_err(|_| "invalid worker identity")?
             .as_u64_pair()
             .1;
         let tools = worker_tools(self.client.0.clone(), &held.id, held.epoch);
         let mut assignment = params(held, run_id, agent_id);
+        assignment.prompt.push_str(&evidence);
         let notes = tokio::select! {
             biased;
             _ = stop.cancelled() => None,
@@ -278,6 +302,16 @@ impl Execution {
             Outcome::Failed(text) => ("task_fail", "reason", text),
         };
         if text.encode_utf16().count() > 1000 {
+            // Start just before this settlement, even on a years-old task.
+            // Reading one reply is independent of the number of prior attempts.
+            let page = self
+                .client
+                .call("read", json!({"id":held.id,"limit":1}))
+                .await?;
+            let anchor = page["replies"]
+                .as_array()
+                .and_then(|rows| rows.last())
+                .and_then(|r| r["id"].as_str());
             let mut rest = text.as_str();
             let mut part = 0usize;
             while !rest.is_empty() {
@@ -293,9 +327,12 @@ impl Execution {
                     .await?;
                 rest = next;
             }
-            text = format!(
-                "Full evidence in {part} thread replies for attempt {}.",
-                held.epoch
+            text = peri_acp_types::board::evidence::summary(
+                &text,
+                held.epoch,
+                part,
+                held.review && tool != "task_complete",
+                anchor,
             );
         }
         let receipt = self

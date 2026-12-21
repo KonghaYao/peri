@@ -38,3 +38,16 @@ python3 scripts/verification/board_continuity.py /absolute/path/to/peri /absolut
 | 解除 B 的阻塞 | B 只恢复自己的审查历史，验证修订并 PASS |
 
 最终从本地 SQLite 只读核对隐藏子会话的数量、身份、父会话和工作状态。此用例覆盖真实持久化、进程重启和请求组装，无法评估模型自主决定何时打回与重试的能力。
+
+## 前置证据回归
+
+上述脚本创建 Review 时只传 needs 和独立审查指令。首轮检查实现结果是否自动出现，复审前先写入 260 条历史回复，再检查第二段证据的结束标记，验证本轮读取不依赖从头翻页。脚本不会把实现结论手动抄送给审查者。长 FAIL 和 PASS 必须分别保留在 blocked.reason 和 result 开头，分段证据附有摘要。另运行带 PERI_BOARD_BIN 的 peri-middlewares Board 测试，覆盖实际托管桥接、重连后 key 解析、紧凑列表、线程 ID 和完整证据读取。
+
+
+单独验证并发时运行以下命令。三个 ACP 进程共用同一测试 Board。两个写任务都已领取，首个任务的模型请求保持未完成，使用不同资源的第三个任务应先完成。释放首个请求后，第二个写任务才可调用模型。
+
+```sh
+python3 scripts/verification/board_continuity.py /path/to/peri /path/to/vb --check-resources
+```
+
+使用同一条命令把最后一个参数换成 `--check-invalid-evidence`。脚本通过原生 MCP 写入非 PASS、空 PASS、缺段、错轮次、摘要不符、乱序和超预算的结果。下游任务必须在创建 Worker 会话及调用模型前进入 blocked。

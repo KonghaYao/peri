@@ -26,6 +26,8 @@ pub(super) struct Assignment {
     pub revision_reason: Option<String>,
     pub retry_reason: Option<String>,
     pub prompt: String,
+    pub needs: Vec<String>,
+    pub resource: Option<String>,
     pub read_only: bool,
     pub review: bool,
     pub proof: String,
@@ -61,7 +63,29 @@ impl Assignment {
         {
             return Err("invalid Board task identity".into());
         }
+        let needs: Vec<String> = task
+            .get("needs")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| "invalid Board prerequisites")?
+            .unwrap_or_default();
+        if needs.len() > 20
+            || needs.iter().any(|key| {
+                key.is_empty()
+                    || key == &id
+                    || key.len() > 16
+                    || !key.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return Err("invalid Board prerequisites".into());
+        }
         Ok(Self {
+            needs,
+            resource: message["labels"]["resource"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             id,
             created_at,
             revision_reason: task["revisionReason"].as_str().map(str::to_owned),
@@ -172,6 +196,8 @@ impl Client {
             || held.created_at != next.created_at
             || held.read_only != next.read_only
             || held.review != next.review
+            || held.resource != next.resource
+            || held.needs != next.needs
         {
             return Err("Board lease identity changed".into());
         }

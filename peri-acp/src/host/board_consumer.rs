@@ -2,6 +2,7 @@
 //! Delivery uses event cursors plus a bounded repair read for locally published tasks.
 
 mod continuity;
+mod dependencies;
 mod execution;
 mod visibility;
 pub(super) use visibility::{history, worker_view};
