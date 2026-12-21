@@ -636,3 +636,103 @@ async fn child_history_corrupt_large_reminder_is_rejected_before_descriptor_and_
     pool.close().await;
     task.abort();
 }
+
+#[tokio::test]
+#[serial]
+async fn board_worker_history_rejects_generic_child_tickets_and_nested_access() {
+    use peri_acp_types::history_v2::{
+        HistoryAnchor, HistoryBackendError, HistoryDirection, HistorySnapshotRef, HistoryV2Backend,
+    };
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture = PageFixture::new(&tmp).await;
+    let child = create_child(&fixture, &tmp, &fixture.sid).await;
+    let descendant = create_child_of(&fixture, &tmp, &child, &fixture.sid).await;
+    let (client, _, task) = crate::host::requests::tests::history_page_wire_tests::spawn_loop(
+        Arc::clone(&fixture.cfg),
+        Arc::clone(&fixture.sessions),
+        Some(PeriCaps {
+            session_workspace_v1: true,
+            ..child_caps()
+        }),
+    )
+    .await;
+    let open = json!({"kind":"open","direction":"before","limit":1,"byteBudget":1});
+    let opened = child_request(&client, &fixture.sid, &child, open.clone())
+        .await
+        .unwrap();
+    let body = json!({
+        "parentSessionId":fixture.sid,"childThreadId":child,
+        "entryId":opened["items"][0]["entryId"],
+        "snapshotToken":opened["snapshotToken"],"readTicket":opened["readTicket"],
+        "offset":0,"maxBytes":64
+    });
+    client
+        .send_request("session/history/child/body", body.clone())
+        .await
+        .unwrap();
+    let backend = crate::host::history_v2_adapter::HistoryV2BackendAdapter::new(
+        Arc::clone(&fixture.cfg.session_resources),
+        PeriCaps::default(),
+    );
+    let initial = backend
+        .open(&child, &HistoryAnchor::Latest, 1, 0, 65536)
+        .await
+        .unwrap();
+    let snapshot = HistorySnapshotRef {
+        session_id: child.clone(),
+        committed_tail: initial.committed_tail,
+        history_revision: initial.history_revision,
+        projection_version: initial.projection_version,
+        target_bytes: 65536,
+    };
+    // Simulate an already-issued ticket when the canonical marker changes.
+    client
+        .send_request("peri/session_history", json!({"sessionId":child}))
+        .await
+        .unwrap();
+    fixture
+        .cfg
+        .session_resources
+        .update_session_meta(
+            &child,
+            &peri_acp_types::session_resources::SessionMetaPatch {
+                title: Some(Some("workflow:board:task:12".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(client
+        .send_request("session/history/child/body", body)
+        .await
+        .is_err());
+    assert!(child_page(&client, &fixture.sid, &child, &opened)
+        .await
+        .is_err());
+    let before = initial.page.before_cursor.as_deref().unwrap();
+    assert_eq!(
+        backend
+            .page(&snapshot, before, HistoryDirection::Before, 1)
+            .await
+            .unwrap_err(),
+        HistoryBackendError::PermissionDenied
+    );
+    for target in [child, descendant] {
+        assert_eq!(
+            backend
+                .open(&target, &HistoryAnchor::Latest, 1, 0, 65536)
+                .await
+                .unwrap_err(),
+            HistoryBackendError::PermissionDenied
+        );
+        let export = client
+            .send_request("peri/session_history", json!({"sessionId":target}))
+            .await
+            .unwrap_err();
+        assert_eq!(export.code, -32010);
+        assert!(child_request(&client, &fixture.sid, &target, open.clone())
+            .await
+            .is_err());
+    }
+    task.abort();
+}

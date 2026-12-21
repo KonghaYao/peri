@@ -402,10 +402,19 @@ impl MockSessionResources {
     /// 生产前置条件是「父会话有绑定与已持久化 frozen」，而 `create_thread` 登记的是无绑定
     /// 会话（legacy 语义）；需要 bound 语义的用例显式调用本方法，不靠替身默认值。
     pub(crate) fn register_bound_session(&self, id: &str, cwd: &str) {
+        self.register_session_with_binding(id, cwd, fixture_binding(cwd));
+    }
+
+    pub(crate) fn register_session_with_binding(
+        &self,
+        id: &str,
+        cwd: &str,
+        binding: SessionBinding,
+    ) {
         let mut meta = ThreadMeta::new_at(cwd, peri_time::now_wall());
         meta.id = id.to_owned();
         self.with_region(&id.to_owned(), |region| {
-            region.binding = Some(fixture_binding(cwd));
+            region.binding = Some(binding);
             region.frozen = Some(fixture_frozen());
             region.meta = Some(meta);
         });

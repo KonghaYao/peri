@@ -176,3 +176,38 @@ async fn live_board_stdio_recovers_a_lease_after_reconnect() {
     assert!(pool.shutdown().await.is_complete());
     let _ = owner.shutdown().await;
 }
+
+#[test]
+fn activity_and_global_counts_are_negotiated_without_weakening_host_access() {
+    let mut tools: Vec<_> = BOARD_MODEL_TOOLS
+        .iter()
+        .chain(HOST_TOOLS)
+        .map(|&name| Tool::new(name, "tool", serde_json::Map::new()))
+        .collect();
+    let request = json!({"channel":"work","overview":true,"limit":1});
+    let mut legacy = request.clone();
+    prepare_read(&tools, "tasks", &mut legacy).unwrap();
+    assert_eq!(legacy, json!({"channel":"work","limit":1}));
+    assert_eq!(
+        prepare_read(&tools, "activity", &mut json!({})).unwrap_err(),
+        "board_upgrade_required"
+    );
+    let task_tool = tools.iter_mut().find(|tool| tool.name == "tasks").unwrap();
+    *task_tool = Tool::new(
+        "tasks",
+        "tasks",
+        json!({"properties":{"overview":{"type":"boolean"}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    tools.push(Tool::new("activity", "activity", serde_json::Map::new()));
+    assert!(compatible(&tools));
+    assert!(!BOARD_MODEL_TOOLS.contains(&"activity"));
+    let mut modern = request.clone();
+    prepare_read(&tools, "tasks", &mut modern).unwrap();
+    assert_eq!(modern, request);
+    assert!(prepare_read(&tools, "activity", &mut json!({})).is_ok());
+    tools.push(tools.last().unwrap().clone());
+    assert!(!compatible(&tools));
+}

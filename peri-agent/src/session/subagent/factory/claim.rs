@@ -320,6 +320,20 @@ async fn validate_thread(
         }
         Err(error) => return Err(error.into()),
     };
+    // Only the Board executor holds the task lock, assignment and fresh
+    // per-attempt protocol tools. Generic Agent(resume) must not bypass it.
+    if meta.hidden
+        && meta
+            .title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("workflow:board:"))
+    {
+        return Err(EffectiveToolError::new(
+            EffectiveToolErrorCode::InvalidInput,
+            "resume_subagent: Board workers can only resume through their task".to_owned(),
+        )
+        .into());
+    }
     if meta.agent_status.is_active() {
         return Err(EffectiveToolError::new(
             EffectiveToolErrorCode::ApplicationFailed,

@@ -14,6 +14,7 @@ fn fixture() -> View {
     };
     let mut view = View {
         summary: Some(Summary {
+            global: false,
             channel: "work/skills".into(),
             counts: Counts {
                 total: 11,
@@ -169,7 +170,7 @@ fn single_row_detail_viewport_scrolls_one_row_at_a_time() {
 
 #[test]
 #[serial]
-fn task_detail_keeps_activity_log_separate_from_thread_tab() {
+fn task_detail_stays_separate_from_thread_tab() {
     crate::i18n::init(Some("zh-CN"));
     let mut view = fixture();
     view.change(Action::Toggle);
@@ -181,7 +182,7 @@ fn task_detail_keeps_activity_log_separate_from_thread_tab() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(text.matches("讨论").count(), 1, "{text}");
-    assert!(text.contains("活动日志"), "{text}");
+    assert!(text.contains("任务详情"), "{text}");
     assert!(text.contains("核验 CLI · README 🌐"), "{text}");
     assert!(text.contains("Missing CLI instructions"), "{text}");
 }
@@ -203,7 +204,7 @@ fn task_detail_is_rendered_without_reply_controls() {
 
 #[test]
 #[serial]
-fn activity_log_summarizes_long_bodies_into_single_lines() {
+fn task_detail_summarizes_long_bodies_into_single_lines() {
     crate::i18n::init(Some("zh-CN"));
     let mut view = fixture();
     let task = &mut view.tasks.tasks[0];
@@ -224,7 +225,7 @@ fn activity_log_summarizes_long_bodies_into_single_lines() {
     );
     let detail = lines
         .iter()
-        .position(|line| line.contains("活动日志"))
+        .position(|line| line.contains("任务详情"))
         .map(|title| &lines[title + 1..])
         .unwrap_or_else(|| panic!("{lines:#?}"));
     for (needle, tail) in [
@@ -241,7 +242,7 @@ fn activity_log_summarizes_long_bodies_into_single_lines() {
 
 #[test]
 #[serial]
-fn activity_log_title_is_separated_and_collapsed_bar_has_no_blank_rows() {
+fn task_detail_title_is_separated_and_collapsed_bar_has_no_blank_rows() {
     crate::i18n::init(Some("zh-CN"));
     let mut view = fixture();
     let collapsed = draw(&view, 106, 2);
@@ -257,7 +258,7 @@ fn activity_log_title_is_separated_and_collapsed_bar_has_no_blank_rows() {
     let lines: Vec<String> = frame.lines.iter().map(ToString::to_string).collect();
     let title = lines
         .iter()
-        .position(|line| line.contains("活动日志"))
+        .position(|line| line.contains("任务详情"))
         .unwrap_or_else(|| panic!("{lines:#?}"));
     assert!(title >= 2, "{lines:#?}");
     assert!(lines[title - 1].trim().is_empty(), "{lines:#?}");
@@ -271,7 +272,7 @@ fn activity_log_title_is_separated_and_collapsed_bar_has_no_blank_rows() {
     let plain = draw(&view, 106, 18);
     let plain: Vec<String> = plain.lines.iter().map(ToString::to_string).collect();
     assert!(
-        plain.iter().all(|line| !line.contains("活动日志")),
+        plain.iter().all(|line| !line.contains("任务详情")),
         "{plain:#?}"
     );
     assert!(
@@ -867,3 +868,6 @@ fn thread_scroll_is_bounded_for_dense_line_breaks_and_clamps_after_resize() {
     resized.targets.scroll(&mut view, 2, false);
     assert_eq!(view.thread_page.offset, 0);
 }
+
+#[path = "observation_test.rs"]
+mod observation;

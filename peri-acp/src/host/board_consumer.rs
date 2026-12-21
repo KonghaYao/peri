@@ -1,7 +1,10 @@
 //! The session owns an execution loop. rs-board owns queue selection and durable claims.
 //! Delivery uses event cursors plus a bounded repair read for locally published tasks.
 
+mod continuity;
 mod execution;
+mod visibility;
+pub(super) use visibility::{history, worker_view};
 mod ownership;
 mod protocol;
 mod worker_tools;
@@ -72,6 +75,9 @@ impl BoardTaskConsumer {
                 client,
                 executor,
                 shutdown: stop.clone(),
+                dir: dir.clone(),
+                parent: session.clone(),
+                progress: Arc::new(tokio::sync::Notify::new()),
             },
             router: AsyncRouter::new(inbox),
             mode,
@@ -232,6 +238,7 @@ impl Driver {
                             self.scheduler.remove(&id);
                         }
                     }
+                    _ = self.work.progress.notified() => self.notify_ui().await,
                     result = &mut events => break result,
                 }
             };

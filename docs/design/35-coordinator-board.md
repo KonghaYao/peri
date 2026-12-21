@@ -29,13 +29,44 @@ peri
 4. 认领凭据只在宿主手中。租期 120 秒，正常每 40 秒续租。重连沿用原凭据，任务编号或 epoch 不符、租约丢失时停止旧执行。进程整体退出后凭据不持久化，未结算任务受原生租约约束。重新认领前需核对可能已经发生的外部副作用。
 5. [消费者](../../peri-acp/src/host/board_consumer.rs)先取当前事件游标并扫描就绪队列，再有界等待增量事件。断流重连沿用游标，失效时重新建立基线。终态仅唤醒当前进程跟踪该任务的发起会话，另有按任务 ID 的有限补查。新会话可以继续看板工作，旧会话的内存通知清单不会自动迁移。
 
+## 同一任务的冷会话
+
+同一个本地 Board 内，任务编号与创建时间共同标识一项工作。宿主在 `workers/<任务编号>.json` 原子保存隐藏子会话的 ID、原始父会话、初始化状态和最近一次执行的 epoch 与时间。模型对话存在 Peri 会话库中。任务可以无限期休眠，宿主在每轮结束时释放运行资源，保留会话和绑定。下次认领时重新加载历史，沿用 Agent ID，重新分配 run ID、租约、工具和权限。休眠期间不为它保留执行线程或定时唤醒模型。
+
+| 事件 | Coordinator 动作 | 下一次执行 |
+| --- | --- | --- |
+| 实现失败 | 核对副作用，补充信息后 `reopen` | 原 Worker 读取失败原因和之前的历史 |
+| 外部条件已满足 | `unblock` | 原 Worker 按最新依赖继续 |
+| 独立 Review 指出缺陷 | 核对审查版本，向原实现任务提交 `task_update {id, action: "revise", epoch, reason}`，再对阻塞的 Review 执行 `unblock` | 实现与 Review 各自恢复自己的会话。Review 等待修订完成 |
+| 已完成的下游任务受到影响 | 核对新依赖状态 | 已完成的审查或验证重新排队。有副作用的任务保持阻塞，检查后才可解除 |
+
+宿主派工时附带本任务公开讨论中最近五条回复的文本摘录，每条最多 1200 个字符。模型主动调用 MCP 仍按现有策略审批。
+
+宿主使用操作系统文件锁防止旧执行尚未清理时重入。同项目新 Coordinator 接手时要通过工作区及执行绑定校验。原始父会话仍是私有历史的读取者。任务 ID 被复用、绑定损坏、已初始化的子会话丢失或授权不匹配时停止恢复，先检查本地数据。无绑定的旧任务首次执行会建立新关联。备份、迁移或清理时应同时考虑 Board 目录和 Peri 会话库。仅同步公开 Board 不会同步私有模型历史。长会话沿用 Peri 的上下文窗口和压缩策略。
+
 ## 工具与界面
 
 | 调用者 | 可用操作 |
 | --- | --- |
 | Coordinator | channels、read、post、reply、inbox、search、tasks、task_create、task_update |
 | Worker | 当前任务的 read、reply |
-| 宿主 | task_claim、task_claim_ready、task_renew、task_complete、task_fail、task_block、task_release、events、wait |
-| ACP 客户端 | board/tasks、board/thread、board/inbox、board/reply、board/reopen、board/unblock |
+| 宿主 | task_claim、task_claim_ready、task_renew、task_complete、task_fail、task_block、task_release、events、wait、activity（需新版 vb） |
+| ACP 客户端 | board/tasks、board/thread、board/inbox、board/activity、board/history、board/reply、board/reopen、board/unblock |
 
-TUI 可查看任务、讨论和收件箱，支持重开任务和解除阻塞。文本回复可通过 ACP 客户端发送。任务计数仅对应当前页。点击标题展开面板，选择任务阅读线程。刷新信号为 `board/changed`。验收步骤见[真实进程检查](../verification/board-dogfood.md)。
+TUI 默认展示进度和需要关注的任务。点击标题展开面板，可以查看讨论、活动、收件箱和有权限访问的 Worker 会话。重开和解除阻塞收在任务的更多操作中。文本回复可通过 ACP 客户端发送。收到 `board/changed` 后重新读取当前视图。验收步骤见[真实进程检查](../verification/board-dogfood.md)。
+
+### ACP 只读接口
+
+所有请求都带当前 Coordinator 的 `sessionId`。每页默认 32 条，`limit` 范围为 1 至 99。下一页原样传回该接口返回的 `cursor`，值为 `null` 时已到末页。切换筛选条件或任务时从第一页重新读取。
+
+| 方法 | 额外参数 | 读取内容 |
+| --- | --- | --- |
+| `board/tasks` | 可选 `state`，默认 `open` | `work` 的任务页和 `overview`。其中 `counts` 汇总全频道可读任务，`attention` 列出最多六个失败、阻塞或执行中的任务。两者都独立于筛选和翻页。 |
+| `board/thread` | `taskId` | 首屏包含主题，随后按时间顺序读取回复。对于 `work` 任务，根对象 `task` 包含完整结果和打回原因。 |
+| `board/inbox` | 无 | 收件箱未读数与各线程最新消息。 |
+| `board/activity` | 可选 `taskId` | 按事件游标倒序读取 `work` 活动，可限定到单个线程。回复通过根任务编号打开讨论。 |
+| `board/history` | `taskId` | 只读查看已落盘的 Worker 对话，从最近一页向前翻。提供用户和助手文本、工具名，省略系统消息、工具参数和工具返回内容。 |
+
+`board/history` 先复核任务可见性、创建时间、原父会话与工作区绑定。客户端只传任务编号，宿主解析关联的子会话，读取时不会唤醒 Agent。其他 Coordinator 仍可查看 Board 公开结果，无法通过此接口读取原父会话的 Worker 历史。`worker.active` 仅表示本进程观察到匹配当前认领轮次的执行，任务是否已认领以 Board 为准。
+
+宿主通过 MCP 工具目录协商能力。使用 vb v0.92.0 时，`overview` 为 `null`，TUI 只标注本页计数，`board/activity` 返回 `-32006 board_upgrade_required`。需要全频道统计和活动时，可通过 `PERI_BOARD_BIN` 指向支持 `tasks.overview` 与 `activity` 的新版 vb，再启动 Peri。
