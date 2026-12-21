@@ -49,10 +49,7 @@ pub(super) use super::claim::ChildResumeClaimHandle;
 pub(super) use super::gate::MutationGate;
 pub(super) use super::lifecycle::{Lifecycle, LifecycleState};
 
-/// 排空与关闭的有界等待。
-///
-/// 本机写入是短事务（单条 SQL 或一个 `BEGIN IMMEDIATE`），超过这个预算说明有写入卡住；
-/// 此时报告未结清，而不是无限期等待一个外部 future。
+/// 排空与关闭超出短事务等待预算时报告未结清。
 pub(super) const SETTLE_WAIT: Duration = Duration::from_secs(10);
 
 /// 会话数据存放位置，用于选择工作区证据校验规则。
@@ -71,8 +68,7 @@ pub struct SessionResourcesImpl {
     /// 关闭生命周期与 [`MutationGate`] 共享：`Closing` 起停止新写入，只有真实检查全部
     /// 结清并关闭数据面之后才确认 `Closed`（见 [`Self::close`]）。
     pub(super) lifecycle: Lifecycle,
-    /// 串行化关闭确认：并发关闭必须依次看到真实结论，不能两个都「从头开始」而重复关闭
-    /// 同一个连接，也不能把另一个调用的未确认状态当成成功。
+    /// 串行化关闭确认，避免重复关闭或误报成功。
     pub(super) close_confirm: tokio::sync::Mutex<()>,
     pub(super) credential_operations: Arc<tokio::sync::RwLock<()>>,
     /// 会话数据的存放位置：决定 `create_session` 是几次提交（见 [`SessionDataHome`]）。
@@ -87,10 +83,12 @@ impl SessionResourcesImpl {
     }
 }
 
-// ─── 门面实现 ─────────────────────────────────────────────────────────────────
-
 #[async_trait]
 impl SessionResources for SessionResourcesImpl {
+    fn local_dispatch_namespace(&self) -> Option<&Path> {
+        self.gate.data().local_dispatch_namespace()
+    }
+
     fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
         self.gate.data().compact_slots()?;
         Some(self)
@@ -780,6 +778,12 @@ impl SessionResources for SessionResourcesImpl {
     async fn set_work_state(&self, id: &ThreadId, state: WorkState) -> SessionResourceResult<()> {
         self.gate
             .with_mutation(id, || self.gate.data().set_work_state(id, state))
+            .await
+    }
+
+    async fn try_begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {
+        self.gate
+            .with_mutation(id, || self.gate.data().try_begin_automatic_work(id))
             .await
     }
 

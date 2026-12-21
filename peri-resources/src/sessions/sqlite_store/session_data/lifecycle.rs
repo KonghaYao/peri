@@ -3,6 +3,7 @@
 use super::{
     session_rows, CloseSettlement, Ordering, SessionMetaPatch, SessionResourceError,
     SessionResourceErrorKind, SessionResourceResult, SqliteConnection, SqliteSessionData, ThreadId,
+    WorkState,
 };
 use crate::sessions::sqlite_store::session_data::thread_exists_on;
 use crate::sessions::sqlite_store::session_data::thread_tree_on;
@@ -156,6 +157,51 @@ impl SqliteSessionData {
             .await
             .map_err(|_| super::commit_failure(Some(id.clone())))?;
         Ok(())
+    }
+
+    pub(super) async fn begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {
+        self.writable()?;
+        let mut tx = self
+            .database
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| super::map_sqlx(&error))?;
+        let result = sqlx::query(crate::sessions::canonical::BEGIN_AUTOMATIC_WORK_SQL)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| super::map_sqlx(&error))?;
+        let admitted = match result.rows_affected() {
+            1 => true,
+            0 => {
+                // 只在未命中时读取原因。缺失、损坏和触发器跳过更新都不能冒充停止。
+                let (state, status): (String, String) =
+                    sqlx::query_as("SELECT work_state, agent_status FROM threads WHERE id = ?1")
+                        .bind(id.as_str())
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|error| super::map_sqlx(&error))?
+                        .ok_or_else(super::not_found)?;
+                let state = state
+                    .parse::<WorkState>()
+                    .map_err(|_| super::corrupt("invalid stored work state"))?;
+                let status = status
+                    .parse::<super::AgentStatus>()
+                    .map_err(|_| super::corrupt("invalid stored agent status"))?;
+                if state != WorkState::Stopped && !status.is_terminal() {
+                    return Err(SessionResourceError::conflict(
+                        "automatic work update skipped",
+                    ));
+                }
+                false
+            }
+            _ => return Err(super::corrupt("automatic work matched multiple threads")),
+        };
+        tx.commit()
+            .await
+            .map_err(|_| super::commit_failure(Some(id.clone())))?;
+        Ok(admitted)
     }
 
     pub(super) async fn name_unnamed_session(

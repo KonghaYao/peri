@@ -337,7 +337,16 @@ async fn legacy_read_only_database_yields_zero_candidates_without_writing() {
             scope.candidates
         );
     }
-    // 只读句柄不能写：范围读取本身也不提写。
+    // 只读旧库不暴露派发锁路径，自动准入须在访问缺失列之前明确拒绝。
+    assert!(read_only.local_dispatch_namespace().is_none());
+    let error = read_only
+        .try_begin_automatic_work(&"A".to_owned())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        SessionResourceErrorKind::ReadOnlyStore
+    ));
     assert!(
         read_only
             .set_work_state(&"A".to_owned(), WorkState::Working)

@@ -42,6 +42,16 @@ pub(super) async fn settle_interrupted_children(
         if live_in_this_process(manager, sessions, thread).await {
             continue;
         }
+        // 不把另一宿主尚未收尾的 ACP turn 当成无人持有的中断遗留。
+        let _dispatch = match super::super::dispatch_lock::acquire(resources.as_ref(), thread).await
+        {
+            Ok(Some(guard)) => guard,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(thread_id = %thread, %error, "recovery: child dispatch lock unavailable");
+                continue;
+            }
+        };
         match resources.close_settlement(thread).await {
             Ok(CloseSettlement::Finished) => {}
             // close 未结清（或无法证明已结清）：由 close 自己的结算负责，不抢先写终态。

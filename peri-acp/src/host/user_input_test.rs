@@ -256,13 +256,42 @@ async fn test_user_input_stop_revokes_ticket_before_cancel_token_registration() 
     .unwrap();
     let mailbox = cfg.session_manager.user_input_mailbox_for(&sid).unwrap();
     let ticket = mailbox.reserve_run().unwrap();
-    let _ = crate::host::notify::handle_notification(
+    let outcome = crate::host::notify::handle_notification(
         "session/cancel",
         &json!({"sessionId":sid}),
         &mut sessions,
         &cfg,
     )
     .await;
+    crate::host::notify::persist_notification_effects(
+        "session/cancel",
+        &cfg,
+        outcome.stop_targets,
+        outcome.context_usage_invalidations,
+    )
+    .await;
+    let thread = sessions[&sid].thread_id.clone();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let stale = crate::host::prompt_dispatch::dispatch_prompt_turn_with_input(
+        json!({"sessionId": sid, "requestId": ticket.id, "message": {"role": "user", "content": []}}),
+        crate::host::PromptOrigin::QueuedUser,
+        None,
+        &Arc::new(tokio::sync::Mutex::new(sessions)),
+        &Default::default(),
+        &transport,
+        &cfg,
+        &sender,
+        Some(crate::host::user_input::UserInputRun::new(ticket.clone())),
+    ).await.unwrap();
+    assert_eq!(stale, Value::Null);
+    assert_eq!(
+        cfg.session_resources
+            .load_session_meta(&thread)
+            .await
+            .unwrap()
+            .work_state,
+        peri_acp_types::thread::WorkState::Stopped,
+    );
     assert!(
         !mailbox
             .attach_attempt(&ticket, tokio_util::sync::CancellationToken::new())

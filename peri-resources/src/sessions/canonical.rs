@@ -485,6 +485,10 @@ pub(in crate::sessions) fn role_of(msg: &BaseMessage) -> &'static str {
     }
 }
 
+/// 自动准入的唯一写入点。显式列举合法前态，stopped 和损坏值均不得被覆盖。
+pub(super) const BEGIN_AUTOMATIC_WORK_SQL: &str =
+    "UPDATE threads SET work_state = 'working' WHERE id = $1 AND agent_status = 'active' AND work_state IN ('idle', 'working')";
+
 /// A generated title cannot replace a manual, inherited or previously generated name.
 pub(super) const SET_TITLE_IF_ABSENT_SQL: &str =
     "UPDATE threads SET title = $1 WHERE id = $2 AND title IS NULL";

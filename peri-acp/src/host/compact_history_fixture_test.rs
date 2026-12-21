@@ -380,6 +380,14 @@ impl SessionResources for CompactStore {
         self.inner.set_work_state(id, state).await
     }
 
+    fn local_dispatch_namespace(&self) -> Option<&std::path::Path> {
+        self.inner.local_dispatch_namespace()
+    }
+
+    async fn try_begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {
+        self.inner.try_begin_automatic_work(id).await
+    }
+
     async fn settle_work_state_after_turn(&self, id: &ThreadId) -> SessionResourceResult<bool> {
         self.inner.settle_work_state_after_turn(id).await
     }

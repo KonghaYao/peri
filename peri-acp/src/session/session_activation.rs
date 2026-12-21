@@ -6,6 +6,8 @@ use peri_agent::session::async_result_mailbox::AsyncResultMailbox;
 
 #[derive(Default)]
 pub(crate) struct SessionActivation {
+    /// 同宿主的 listener 可能被准备阶段的入队唤醒。等准备结束后再竞争文件锁。
+    pub(crate) preparation: tokio::sync::Mutex<()>,
     pub(crate) listener_started: AtomicBool,
     allowed: AtomicBool,
     /// 进程内显式 Stop 意图：`suppress()` 置位、`allow()` 清除。

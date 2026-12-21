@@ -4,7 +4,7 @@
 //! 改写会话排序时间。断言以读回的可观察事实为准。
 
 use super::Fixture;
-use peri_acp_types::session_resources::SessionResources;
+use peri_acp_types::session_resources::{SessionResourceErrorKind, SessionResources};
 use peri_acp_types::thread::ThreadId;
 use peri_acp_types::thread::WorkState;
 
@@ -53,6 +53,174 @@ async fn work_state_writes_round_trip_without_touching_updated_at() {
 }
 
 #[tokio::test]
+async fn automatic_work_respects_a_stop_committed_by_another_host() {
+    let fixture = Fixture::new().await;
+    let id = "automatic".to_owned();
+    fixture.create(&id).await;
+    let other = fixture.second_host().await;
+    let before = freeze_updated_at(&fixture, &id).await;
+    assert_eq!(before.work_state, WorkState::Idle);
+    assert!(fixture.facade.try_begin_automatic_work(&id).await.unwrap());
+    assert!(other.try_begin_automatic_work(&id).await.unwrap());
+
+    // 甲已看到 working，乙在甲真正准入之前提交停止。
+    let stale = fixture.facade.load_session_meta(&id).await.unwrap();
+    assert_eq!(stale.work_state, WorkState::Working);
+    other.set_work_state(&id, WorkState::Stopped).await.unwrap();
+    for _ in 0..3 {
+        assert!(!fixture.facade.try_begin_automatic_work(&id).await.unwrap());
+    }
+    let after = other.load_session_meta(&id).await.unwrap();
+    assert_eq!(after.work_state, WorkState::Stopped);
+    assert_eq!(after.updated_at, before.updated_at);
+
+    // 显式操作仍能恢复。
+    other.set_work_state(&id, WorkState::Working).await.unwrap();
+    assert!(fixture.facade.try_begin_automatic_work(&id).await.unwrap());
+}
+
+#[tokio::test]
+async fn automatic_work_cannot_restart_a_settled_child() {
+    let fixture = Fixture::new().await;
+    let id = "finished".to_owned();
+    fixture.create(&id).await;
+    for (status, state) in [
+        ("done", "working"),
+        ("cancelled", "idle"),
+        ("error", "idle"),
+    ] {
+        sqlx::query("UPDATE threads SET agent_status = ?1, work_state = ?2 WHERE id = ?3")
+            .bind(status)
+            .bind(state)
+            .bind(&id)
+            .execute(fixture.facade.local_pool())
+            .await
+            .unwrap();
+        assert!(!fixture.facade.try_begin_automatic_work(&id).await.unwrap());
+        let meta = fixture.facade.load_session_meta(&id).await.unwrap();
+        assert_eq!(meta.agent_status.as_str(), status);
+        assert_eq!(meta.work_state, state.parse::<WorkState>().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn automatic_work_does_not_claim_success_on_rejected_or_ignored_updates() {
+    let fixture = Fixture::new().await;
+    let id = "automatic-trigger".to_owned();
+    fixture.create(&id).await;
+    fixture
+        .facade
+        .set_work_state(&id, WorkState::Working)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject_automatic BEFORE UPDATE OF work_state ON threads
+         WHEN OLD.work_state = 'working' BEGIN SELECT RAISE(ABORT, 'rejected'); END;
+         CREATE TRIGGER skip_automatic BEFORE UPDATE OF work_state ON threads
+         WHEN OLD.work_state = 'idle' BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .execute(fixture.facade.local_pool())
+    .await
+    .unwrap();
+    assert!(fixture.facade.try_begin_automatic_work(&id).await.is_err());
+    sqlx::query("DROP TRIGGER reject_automatic")
+        .execute(fixture.facade.local_pool())
+        .await
+        .unwrap();
+    fixture
+        .facade
+        .set_work_state(&id, WorkState::Idle)
+        .await
+        .unwrap();
+    let error = fixture
+        .facade
+        .try_begin_automatic_work(&id)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
+    assert_eq!(
+        fixture
+            .facade
+            .load_session_meta(&id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::Idle
+    );
+}
+
+#[tokio::test]
+async fn automatic_work_does_not_overwrite_unknown_work_state() {
+    let fixture = Fixture::new().await;
+    let id = "automatic-corrupt".to_owned();
+    fixture.create(&id).await;
+    sqlx::raw_sql(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE threads SET work_state = 'unknown' WHERE id = 'automatic-corrupt';
+         PRAGMA ignore_check_constraints = OFF;",
+    )
+    .execute(fixture.facade.local_pool())
+    .await
+    .unwrap();
+
+    let error = fixture
+        .facade
+        .try_begin_automatic_work(&id)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        SessionResourceErrorKind::Corrupt { .. }
+    ));
+    let state: String = sqlx::query_scalar("SELECT work_state FROM threads WHERE id = ?1")
+        .bind(&id)
+        .fetch_one(fixture.facade.local_pool())
+        .await
+        .unwrap();
+    assert_eq!(state, "unknown");
+}
+
+#[tokio::test]
+async fn automatic_work_cannot_bypass_an_unresolved_write() {
+    let fixture = Fixture::new().await;
+    let id = "automatic-uncertain".to_owned();
+    fixture.create(&id).await;
+    fixture.facade.gate.mark_pending_uncertain(&id);
+    let error = fixture
+        .facade
+        .try_begin_automatic_work(&id)
+        .await
+        .unwrap_err();
+    assert!(error.is_persistence_uncertain());
+    assert_eq!(
+        fixture
+            .facade
+            .load_session_meta(&id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::Idle
+    );
+}
+
+#[tokio::test]
+async fn writable_handles_share_the_canonical_dispatch_namespace() {
+    let fixture = Fixture::new().await;
+    let second = fixture.second_host().await;
+    let path = tokio::fs::canonicalize(fixture._db.path().join("threads.db"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.facade.local_dispatch_namespace(),
+        Some(path.as_path())
+    );
+    assert_eq!(second.local_dispatch_namespace(), Some(path.as_path()));
+}
+
+#[tokio::test]
 async fn context_usage_writes_round_trip_without_touching_updated_at() {
     let fixture = Fixture::new().await;
     fixture.create("session").await;
@@ -83,6 +251,13 @@ async fn context_usage_writes_round_trip_without_touching_updated_at() {
 async fn work_state_write_to_missing_thread_is_not_found() {
     let fixture = Fixture::new().await;
     let missing = ThreadId::from("missing".to_owned());
+    let error = fixture
+        .facade
+        .try_begin_automatic_work(&missing)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.kind(), SessionResourceErrorKind::NotFound));
+
     let error = fixture
         .facade
         .set_work_state(&missing, WorkState::Working)

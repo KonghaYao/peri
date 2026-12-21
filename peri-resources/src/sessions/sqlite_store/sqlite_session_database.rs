@@ -1,4 +1,4 @@
-//! 会话库的私有所有权：连接池、访问模式与访问模式。
+//! 会话库的私有所有权：连接池、访问模式与数据库路径。
 //!
 //! 数据面（[`super::session_data::SqliteSessionData`]）与执行/登记面
 //! （[`super::SqliteThreadStore`]）共用本结构，因此同一个库只有一条连接真相：
@@ -27,19 +27,18 @@ pub(in crate::sessions) struct SqliteSessionDatabase {
     pub(super) meta_columns: &'static str,
     /// 旧代际形状位：工作快照两列不存在，所有读它们的投影必须一起退化。
     pub(super) legacy_meta: bool,
-    #[cfg(test)]
+    /// 可写打开时已规范化，供本机派发锁按库区分。
     pub(super) db_path: PathBuf,
 }
 
 impl SqliteSessionDatabase {
-    pub(super) fn new(pool: SqlitePool, read_only: bool, _db_path: PathBuf) -> Self {
+    pub(super) fn new(pool: SqlitePool, read_only: bool, db_path: PathBuf) -> Self {
         Self {
             pool,
             read_only,
             meta_columns: THREAD_META_COLUMNS,
             legacy_meta: false,
-            #[cfg(test)]
-            db_path: _db_path,
+            db_path,
         }
     }
 

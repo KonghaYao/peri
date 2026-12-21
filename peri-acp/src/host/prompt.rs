@@ -77,7 +77,17 @@ pub(crate) use prompt_turn::run_prompt;
 pub(super) use effective_context::ensure_resident_context;
 
 #[cfg(test)]
-pub(super) use prompt_turn::finish_prompt_turn;
+pub(super) async fn finish_prompt_turn(
+    sessions: &SharedSessions,
+    session_id: &str,
+    continuation: bool,
+    result: executor::PromptResult,
+    resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
+) -> Result<Value, AcpError> {
+    // 直接构造 PromptResult 的收尾夹具没有在途用户输入。
+    prompt_turn::finish_prompt_turn(sessions, session_id, continuation, false, result, resources)
+        .await
+}
 
 #[cfg(test)]
 #[path = "prompt_test.rs"]

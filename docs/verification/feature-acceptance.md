@@ -445,7 +445,7 @@ p95 精确性均未验证；`openobserve-init` 不轮换密码、默认保留策
 
 | 场景 | 可直接沿用的证据，及仍需独立验证的部分 |
 | --- | --- |
-| 中断与重新进入 | 历史 SQL 样例缺少可重跑日志。真实进程退出、SQLite 提交边界、远端 MQ 短时查询失败、显式 Stop 与 child 迟到结果需分别核对接纳、归属和去重。[恢复设计](../design/17-session-durability.md) |
+| 中断与重新进入 | [同库多宿主与强杀接管](../../peri-tui/tests/session_recovery_process.rs)验证同时在途请求数。[Stop 迟写后杀进程与重开](../../peri-acp/src/host/recovery_durability_test.rs)核对持久状态、恢复报告与待发提醒。跨机器调度、远端 MQ 短时查询失败、child 迟到结果与外部副作用仍需分别验证。[恢复设计](../design/17-session-durability.md) |
 | 真正的异步与取消 | 核对真实 MCP producer、背压与无响应连接下取消的耗时及 wire 通知；并发关闭根与 child 后，区分工具停止、结果入库和父会话收到结果。Monitor 离线通知、强制 abort 后的 unknown 状态、事件缺口重同步仍依赖相应场景。[异步任务](../design/16-session-async-tasks.md) · [Monitor](../design/26-monitor-mcp.md) |
 | 长会话资源与回读 | 限制容器资源后反复恢复、并发委派、取消和滚动，核对 RSS/heap、对象和任务能否释放；已确认正文仍可回读。成功/失败绑定读取、继承段 rewind、未确保持久化工具卡与不同 child 的历史区间须分别核对。[已有恢复记录](history-restore-scroll.md) · [#447](https://github.com/KonghaYao/peri/issues/447) |
 | 模型与上下文 | 核对超长输入准入、真实模型首次委派及 Compact 后能否回查原工具输出。默认日志应能把 provider/工具/child/workflow 的失败关联到特定执行；缺失证据仍显示未知。[模型协议](../design/06-model-adapters.md) · [Compact](../design/18-context-compaction.md) |
