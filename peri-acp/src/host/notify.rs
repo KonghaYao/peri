@@ -281,6 +281,8 @@ pub(crate) async fn persist_notification_effects(
     context_usage_invalidations: Vec<ThreadId>,
 ) {
     for thread_id in stop_targets {
+        // 同宿主的旧主动请求必须先于这次 Stop 完成工作意图提交，或看见取消。
+        let _write = super::work_state::intent_writer(&thread_id).lock().await;
         if let Err(error) = cfg
             .session_manager
             .session_resources()

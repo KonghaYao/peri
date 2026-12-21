@@ -373,3 +373,106 @@ async fn durable_stop_survives_late_continuation_and_process_death() {
     assert!(report.failures.is_empty());
     assert_eq!(cold.recovery_rows(&id).await.len(), 1, "停止不撤销待发提醒");
 }
+
+/// 准备完成后另一宿主先取得执行权。已发出的恢复请求必须重查互斥，
+/// 并让下次显式进入能重用原提醒，不能被本机 Launched 占位永久挡住。
+#[tokio::test]
+async fn busy_after_prepare_allows_explicit_reentry_with_the_same_reminder() {
+    use crate::host::{continuation, dispatch_lock, dispatch_prompt_turn, PromptOrigin};
+
+    let mut host = RecoveryHarness::new().await;
+    let id = host.thread_id.clone();
+    host.set_working(&id).await;
+    let recovery = host.recovery();
+    let first = recovery.enter(&id).await.unwrap();
+    assert_eq!(first.recovered, vec![id.clone()]);
+    let original = host.recovery_rows(&id).await;
+    assert_eq!(original.len(), 1);
+
+    let other = super::open_facade(&host.db_path).await;
+    let held = dispatch_lock::acquire(other.as_ref(), &id)
+        .await
+        .unwrap()
+        .expect("准备完成必须释放锁");
+    assert!(held.is_local());
+    recovery.launch(&first).await;
+    assert!(recovery.has_launched_admission(&id));
+
+    // 第一次手动接住启动门实际发出的请求，以观察调度器通常只记录到日志的错误。
+    // listener 也可能发出普通唤醒，不能用它替代带 recovery 标记的请求。
+    let request = loop {
+        let request = host
+            .receiver
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .expect("缺少恢复请求");
+        if request.recovery {
+            break request;
+        }
+    };
+    assert_eq!(request.session_id, id);
+    assert!(request.mq_steering && !request.pending_result);
+    let epoch = continuation::take_continuation_for_request(
+        host.sessions.lock().await.get_mut(&id).unwrap(),
+        &request,
+    )
+    .expect("首次恢复应获得调度资格");
+    let error = tokio::time::timeout(
+        super::WAIT_TIMEOUT,
+        dispatch_prompt_turn(
+            serde_json::json!({"sessionId": id, "message": {"role": "user", "content": []}}),
+            PromptOrigin::Continuation {
+                mq_steering: request.mq_steering,
+                pending_result: request.pending_result,
+                recovery: request.recovery,
+            },
+            Some(epoch),
+            &host.sessions,
+            &host.locks,
+            &host.transport,
+            &host.cfg,
+            &host.sender,
+        ),
+    )
+    .await
+    .expect("锁忙不得等持有者退出")
+    .expect_err("准备阶段的资格不能绕过派发互斥");
+    assert_eq!(error.code, -32020);
+    assert_eq!(error.data.unwrap()["reason"], "session_busy");
+    assert!(!host._mock.matched());
+    {
+        let states = host.sessions.lock().await;
+        assert!(!states[&id].continuation_in_flight && states[&id].cancel_token.is_none());
+    }
+    let pending = host.recovery_rows(&id).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].watermark(), original[0].watermark());
+    assert!(host
+        .cfg
+        .session_manager
+        .get_session(&id)
+        .unwrap()
+        .recovery_launch_failed());
+
+    drop(held);
+    let retry = recovery.enter(&id).await.unwrap();
+    assert_eq!(retry.recovered, vec![id.clone()]);
+    let adopted = host.recovery_rows(&id).await;
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0].watermark(), original[0].watermark());
+    recovery.launch(&retry).await;
+    assert!(recovery.has_launched_admission(&id));
+    host.spawn_continuation_scheduler();
+    super::wait_for("重进后仅执行一次并移交原提醒", || async {
+        host._mock.matched()
+            && host.recovery_rows(&id).await.is_empty()
+            && !host.sessions.lock().await[&id].continuation_in_flight
+    })
+    .await;
+    assert_eq!(
+        other.load_session_meta(&id).await.unwrap().work_state,
+        super::WorkState::Idle
+    );
+    host._mock.assert_async().await;
+}

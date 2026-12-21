@@ -244,3 +244,95 @@ async fn assert_stop_around_work_intent(pause_point: &str) {
         "准入回滚必须清除本次发布的令牌"
     );
 }
+
+/// 若只在收尾回写 stopped，工作意图落库后立刻崩溃仍会让旧请求复活。
+/// 同一会话的下一条显式输入则必须能解除 Stop，完成一轮实际推理。
+#[tokio::test]
+async fn cancelled_user_never_reopens_stopped_but_fresh_input_can() {
+    use crate::host::prompt_dispatch::admission_gate;
+
+    let harness = RecoveryHarness::new().await;
+    let id = &harness.thread_id;
+    let send = |text: &str| {
+        host::dispatch_prompt_turn(
+            json!({"sessionId": id, "message": {"role": "user", "content": text}}),
+            PromptOrigin::User,
+            None,
+            &harness.sessions,
+            &harness.locks,
+            &harness.transport,
+            &harness.cfg,
+            &harness.sender,
+        )
+    };
+    let state = || async {
+        harness
+            .cfg
+            .session_resources
+            .load_session_meta(id)
+            .await
+            .unwrap()
+            .work_state
+    };
+
+    let before = admission_gate::install(&format!("{id}:before_work_intent"));
+    let after = admission_gate::install(&format!("{id}:after_work_intent"));
+    let stop = async {
+        before.entered.notified().await;
+        let outcome = {
+            let mut sessions = harness.sessions.lock().await;
+            host::notify::handle_notification(
+                "session/cancel",
+                &json!({"sessionId": id}),
+                &mut sessions,
+                &harness.cfg,
+            )
+            .await
+        };
+        host::notify::persist_notification_effects(
+            "session/cancel",
+            &harness.cfg,
+            outcome.stop_targets,
+            outcome.context_usage_invalidations,
+        )
+        .await;
+        assert_eq!(state().await, WorkState::Stopped);
+        before.release.notify_one();
+        after.entered.notified().await;
+        assert_eq!(
+            state().await,
+            WorkState::Stopped,
+            "旧请求短暂覆盖了已提交的 Stop"
+        );
+        after.release.notify_one();
+    };
+    let (old, ()) = tokio::time::timeout(super::WAIT_TIMEOUT, async {
+        tokio::join!(send("cancel me"), stop)
+    })
+    .await
+    .expect("旧请求必须经过准入判定并退出");
+    assert_eq!(old.unwrap(), Value::Null);
+    assert!(!harness._mock.matched());
+    assert_eq!(state().await, WorkState::Stopped);
+
+    let fresh = admission_gate::install(&format!("{id}:after_work_intent"));
+    let observe = async {
+        fresh.entered.notified().await;
+        assert_eq!(state().await, WorkState::Working);
+        fresh.release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(super::WAIT_TIMEOUT, async {
+        tokio::join!(send("new explicit input"), observe)
+    })
+    .await
+    .expect("新输入必须解除 Stop 并完成本轮");
+    assert_eq!(result.unwrap()["stopReason"], "end_turn");
+    assert!(harness
+        .recorded
+        .notifications()
+        .iter()
+        .any(|(method, params)| {
+            method == "session/update" && params["update"]["sessionUpdate"] == "agent_message_chunk"
+        }));
+    assert_eq!(state().await, WorkState::Idle);
+}

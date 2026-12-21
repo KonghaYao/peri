@@ -578,6 +578,22 @@ impl SessionDataPort for RemoteSessionData {
         self.write_work_state(id, state).await
     }
 
+    async fn try_begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {
+        let statement = StatementSpec::new(
+            crate::sessions::canonical::BEGIN_AUTOMATIC_WORK_SQL,
+            vec![Value::Text(id.clone())],
+        );
+        let counts = self
+            .commit_effects(
+                "try_begin_automatic_work",
+                std::slice::from_ref(id),
+                vec![statement],
+                id,
+            )
+            .await?;
+        self.automatic_work_result(id, &counts).await
+    }
+
     async fn settle_work_state_after_turn(&self, id: &ThreadId) -> SessionResourceResult<bool> {
         self.settle_work_state_after_turn_mq(id).await
     }

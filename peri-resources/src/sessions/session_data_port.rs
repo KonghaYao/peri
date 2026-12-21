@@ -48,6 +48,11 @@ pub struct ChildResumeRecord {
 #[allow(clippy::too_many_arguments)] // 历史窗口参数为跨层固定契约，逐项显式传递，不包结构体
 #[async_trait]
 pub(crate) trait SessionDataPort: Send + Sync {
+    /// 仅可写本机库提供派发锁的命名空间。
+    fn local_dispatch_namespace(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
         None
     }
@@ -667,6 +672,11 @@ pub(crate) trait SessionDataPort: Send + Sync {
     ///
     /// 默认实现返回 `Unsupported`：工作意图要么如实持久化，要么显式拒绝。
     async fn set_work_state(&self, _id: &ThreadId, _state: WorkState) -> SessionResourceResult<()> {
+        Err(super::failure::unsupported())
+    }
+
+    /// 自动准入必须在同一次存储操作中排除 stopped，禁止以先读后写替代。
+    async fn try_begin_automatic_work(&self, _id: &ThreadId) -> SessionResourceResult<bool> {
         Err(super::failure::unsupported())
     }
 

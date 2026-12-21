@@ -425,6 +425,31 @@ impl RemoteSessionData {
         .await
     }
 
+    /// 只有本次条件更新命中一行才能准入。账本重放只有收据，没有命中行数。
+    pub(super) async fn automatic_work_result(
+        &self,
+        id: &ThreadId,
+        counts: &[u64],
+    ) -> SessionResourceResult<bool> {
+        match counts {
+            [1] => Ok(true),
+            [0] => {
+                // 读回仅诊断拒绝原因。即使期间有显式恢复，也不能据此放行旧请求。
+                let meta = self.read_meta(id).await?;
+                if meta.work_state == WorkState::Stopped || meta.agent_status.is_terminal() {
+                    Ok(false)
+                } else {
+                    Err(SessionResourceError::conflict(
+                        "automatic work update skipped",
+                    ))
+                }
+            }
+            _ => Err(SessionResourceError::persistence_uncertain(Some(
+                id.clone(),
+            ))),
+        }
+    }
+
     /// 写入上下文占用快照：单列更新，`None` 写 NULL，不碰 `updated_at`。
     pub(super) async fn write_context_usage(
         &self,

@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use super::continuation;
-use super::work_state::{set_work_state_with_retry, settle_work_state_with_retry};
+use super::work_state::settle_work_state_with_retry;
 use crate::dispatch::prompt;
 use peri_acp_types::messages::BaseMessage;
-use peri_acp_types::thread::{ThreadId, WorkState};
+use peri_acp_types::thread::ThreadId;
 use serde_json::Value;
 
 use super::AcpServerConfig;
@@ -14,6 +14,11 @@ use super::PromptLocks;
 use super::SharedSessions;
 use crate::transport::types::AcpError;
 
+mod admission;
+use admission::{
+    post_commit_cancellation, rollback_turn_admission, withdraw_unstarted_work_intent,
+    PostCommitCancellation,
+};
 mod title_ingress;
 use title_ingress::observe_suspended_title;
 
@@ -191,6 +196,32 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     // turn sees the adopted effective history (or ReloadRequired) instead of a HandedOff
     // empty container.
     let _guard = prompt_lock.lock().await;
+    // 任何发起方式（包括 listener）都必须先独占同一线程，再重查 MQ 与发布令牌。
+    let (thread, dispatch_guard) = admission::protect_dispatch(
+        cfg,
+        sessions,
+        &prompt_session_id,
+        origin,
+        continuation_epoch,
+    )
+    .await?;
+    if recovery_origin && dispatch_guard.is_local() {
+        // 先前的准备可能已经过期。锁内复读工作意图与终态，后面再查 MQ。
+        let resources = cfg.session_manager.session_resources();
+        match resources.load_session_meta(&thread).await {
+            Ok(meta)
+                if !meta.agent_status.is_terminal()
+                    && meta.work_state == peri_acp_types::thread::WorkState::Working => {}
+            Ok(_) => {
+                mark_recovery_launch_failed(cfg, &prompt_session_id);
+                return Ok(Value::Null);
+            }
+            Err(error) => {
+                mark_recovery_launch_failed(cfg, &prompt_session_id);
+                return Err(work_intent_error(Some(&thread), error.to_string()));
+            }
+        }
+    }
     // 本次准入发布的令牌。未移交执行器就返回（错误、取消、attach 失败等）时只撤销
     // 这一个；后续轮次的令牌可能已被替换，按身份比较避免误清（#196 P2 复审）。
     let mut admitted_cancel: Option<tokio_util::sync::CancellationToken> = None;
@@ -199,6 +230,12 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         let state = sessions
             .get_mut(&prompt_session_id)
             .ok_or_else(|| AcpError::new(-32602, "session not found"))?;
+        if state.thread_id != thread {
+            return Err(AcpError::new(
+                -32010,
+                "Session thread changed during dispatch",
+            ));
+        }
         if state.closing || state.close_in_flight > 0 {
             return Err(AcpError::new(-32010, "Session is closing"));
         }
@@ -214,6 +251,17 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         // （#196 P2）。epoch 入口（续跑 / 定时）在下方提交段原子发布令牌；
         // 用户 prompt 与队列输入在这里发布。
         if continuation_epoch.is_none() {
+            // Stop 也会撤销还在等锁的排队输入。与令牌发布同锁检查预约，
+            // 防止旧 ticket 冒充新用户授权，直到 attach 时才被发现。
+            if matches!(origin, PromptOrigin::QueuedUser)
+                && !input_ticket.as_ref().is_some_and(|run| {
+                    cfg.session_manager
+                        .user_input_mailbox_for(&prompt_session_id)
+                        .is_some_and(|mailbox| mailbox.is_active_ticket(&run.ticket))
+                })
+            {
+                return Ok(Value::Null);
+            }
             let token = tokio_util::sync::CancellationToken::new();
             state.cancel_token = Some(token.clone());
             admitted_cancel = Some(token);
@@ -515,13 +563,12 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     // 准入已通过、执行尚未开始：先提交 durable 工作意图。进程若在这一刻退出，
     // 下次进入仍能看出这一轮需要继续；提交失败必须拒绝本轮，不能在没有续跑意图
     // 证据的情况下放行模型调用。
-    let thread_id = {
-        let sessions = sessions.lock().await;
-        sessions
-            .get(&prompt_session_id)
-            .map(|state| state.thread_id.clone())
-    };
-    let Some(thread_id) = thread_id else {
+    let still_bound = sessions
+        .lock()
+        .await
+        .get(&prompt_session_id)
+        .is_some_and(|state| state.thread_id == thread);
+    let Some(token) = admitted_cancel.as_ref().filter(|_| still_bound) else {
         rollback_turn_admission(
             sessions,
             &prompt_session_id,
@@ -531,10 +578,9 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         .await;
         return Err(work_intent_error(
             None,
-            "session thread identity is missing".to_owned(),
+            "session thread or admission is missing".to_owned(),
         ));
     };
-    let thread = ThreadId::from(thread_id.clone());
     // 恢复 child 的父级运行登记必须发生在准入之后、模型调用之前：只有真正获得
     // 本次 turn 资格的 child 才进入父任务投影。恢复提醒可能先被激活监听拉起
     // （`recovery_origin=false`），因此按投递事实而不是启动来源判定；登记失败
@@ -562,12 +608,16 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             return Ok(serde_json::Value::Null);
         }
     }
-    if let Err(error) = cfg
-        .session_manager
-        .session_resources()
-        .set_work_state(&thread, WorkState::Working)
-        .await
-    {
+    let intent = super::work_state::begin_work(
+        cfg.session_manager.session_resources().as_ref(),
+        &thread,
+        origin,
+        token,
+    )
+    .await;
+    #[cfg(test)]
+    admission_gate::wait(&format!("{prompt_session_id}:after_work_intent")).await;
+    if !matches!(intent, Ok(true)) {
         rollback_turn_admission(
             sessions,
             &prompt_session_id,
@@ -580,18 +630,19 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         if recovery_origin {
             mark_recovery_launch_failed(cfg, &prompt_session_id);
         }
+        let Err(error) = intent else {
+            // Stop 已赢得这次竞争。未移交 MQ，不撤回别人的工作意图，也不重试。
+            return Ok(Value::Null);
+        };
         tracing::error!(
             session_id = %prompt_session_id,
             %error,
             "work state write before prompt failed; prompt rejected"
         );
-        return Err(work_intent_error(Some(&thread_id), error.to_string()));
+        return Err(work_intent_error(Some(&thread), error.to_string()));
     }
-    #[cfg(test)]
-    admission_gate::wait(&format!("{prompt_session_id}:after_work_intent")).await;
-    // Stop 可能在上面的准入复查之后、本次写入之前落库：直接进入执行会把 `stopped`
-    // 覆盖成 `working`，让已停止的 thread 仍被当作可恢复工作。用户 prompt 与队列输入
-    // 在这里按提交后的取消事实撤回；续跑的取消由执行器反映为取消轮次，不提前返回。
+    // 主动写入成功后仍可能到达取消。尚未启动的用户请求在这里撤回；
+    // 续跑在执行器中按取消轮次收尾。
     if continuation_epoch.is_none() {
         let post_commit = post_commit_cancellation(sessions, &prompt_session_id).await;
         if !matches!(post_commit, PostCommitCancellation::Open) {
@@ -858,6 +909,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     completion
         .publish(transport.as_ref(), result.is_err())
         .await;
+    drop(dispatch_guard);
     drop(_guard);
     result
 }
@@ -908,91 +960,6 @@ fn abort_continuation_query_error(
         mark_recovery_launch_failed(cfg, session_id);
     }
     Value::Null
-}
-
-/// `working` 提交后、模型调用前的最终取消事实。
-enum PostCommitCancellation {
-    /// 没有取消事实，可以进入执行器。
-    Open,
-    /// Stop 已生效：durable 工作意图必须回到 `stopped`。
-    Stop,
-    /// 会话关闭/失效：本轮从未开始，只撤回本次写入的 `working`。
-    Aborted,
-}
-
-/// 读取提交工作意图之后的取消事实；会话已移除按失效处理。
-async fn post_commit_cancellation(
-    sessions: &SharedSessions,
-    session_id: &str,
-) -> PostCommitCancellation {
-    let sessions = sessions.lock().await;
-    match sessions.get(session_id) {
-        Some(state) if state.closing || state.close_in_flight > 0 => {
-            PostCommitCancellation::Aborted
-        }
-        Some(state)
-            if state
-                .cancel_token
-                .as_ref()
-                .is_some_and(|token| token.is_cancelled()) =>
-        {
-            PostCommitCancellation::Stop
-        }
-        Some(_) => PostCommitCancellation::Open,
-        None => PostCommitCancellation::Aborted,
-    }
-}
-
-/// 撤回本轮已提交但从未执行的工作意图。
-///
-/// Stop 已生效时回到 `stopped`；其他取消只把仍为 `working` 的状态结算为 `idle`，
-/// 不覆盖并发 Stop 已落库的 `stopped`。
-async fn withdraw_unstarted_work_intent(
-    cfg: &AcpServerConfig,
-    session_id: &str,
-    thread: &ThreadId,
-    stopped: bool,
-) {
-    let resources = cfg.session_manager.session_resources();
-    let result = if stopped {
-        set_work_state_with_retry(resources, thread, WorkState::Stopped).await
-    } else {
-        settle_work_state_with_retry(resources, thread)
-            .await
-            .map(|_| ())
-    };
-    if let Err(error) = result {
-        tracing::error!(
-            session_id,
-            thread_id = %thread,
-            %error,
-            "work state withdrawal before prompt failed"
-        );
-    }
-}
-
-/// 回滚本轮在准入段发布的内存标记。
-///
-/// 用户 prompt 与队列输入在准入段发布 `cancel_token`（与关闭闸门同锁），续跑
-/// 入口额外持有 `continuation_in_flight`。任何在 `run_prompt` 之前的确定性失败
-/// 都必须在释放 prompt lock 前撤销，否则关闭/恢复会把从未开跑的轮次误判为在飞。
-/// 只撤销 `admitted_cancel` 指定的令牌：令牌可能已被后续轮次替换，按身份比较
-/// 避免误清（#196 P2 复审）。
-async fn rollback_turn_admission(
-    sessions: &SharedSessions,
-    session_id: &str,
-    is_continuation: bool,
-    admitted_cancel: Option<&tokio_util::sync::CancellationToken>,
-) {
-    let mut sessions = sessions.lock().await;
-    if let Some(state) = sessions.get_mut(session_id) {
-        if admitted_cancel.is_some_and(|token| state.cancel_token.as_ref() == Some(token)) {
-            state.cancel_token = None;
-        }
-        if is_continuation {
-            state.continuation_in_flight = false;
-        }
-    }
 }
 
 #[cfg(test)]
