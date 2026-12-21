@@ -1,0 +1,3 @@
+.lake/
+!scripts/*.py
+!H25/*.py
