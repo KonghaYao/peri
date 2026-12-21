@@ -31,6 +31,11 @@ class AuditTest(unittest.TestCase):
                 "H26/Model.lean": "import AgentKernel.Model\ntheorem testH26 : 1 = 1 := fromKernel\n",
                 "Shim.lean": "import H07.Model\n",
             }
+            for topic in ("H27", "H30", "H31"):
+                files[f"{topic}.lean"] = f"import {topic}.Model\n"
+                files[f"{topic}/Model.lean"] = (
+                    f"import AgentKernel.Model\ntheorem test{topic} : 1 = 1 := fromKernel\n"
+                )
             for filename, content in files.items():
                 file = work / filename
                 file.parent.mkdir(exist_ok=True)
@@ -49,7 +54,14 @@ class AuditTest(unittest.TestCase):
             for filename, mutant, expected in [
                 ("AgentKernel/Omitted.lean", "theorem orphanK : True := trivial",
                  "Missing import: AgentKernel.Omitted"),
-                # Both topics import Model. The kernel root must also reach it.
+                ("H27/Omitted.lean", "theorem orphan27 : True := trivial", "Missing import: H27.Omitted"),
+                ("H30.lean", files["H30.lean"] + "import H31.Model",
+                 "Cross-topic import: H30 imports H31.Model"),
+                ("H31/Model.lean", "import AgentKernel.Model\ntheorem testH31 : 1 = 1 := rfl",
+                 "No proof in H31 uses an AgentKernel theorem"),
+                ("AgentKernel.lean", files["AgentKernel.lean"] + "import H27.Model",
+                 "Cross-topic import: AgentKernel imports H27.Model"),
+                # All topics import Model. The kernel root must also reach it.
                 ("AgentKernel.lean", "import Init", "Missing import: AgentKernel.Model"),
                 ("AgentKernel.lean", "import AgentKernel.Model\nimport H07.Model",
                  "Cross-topic import: AgentKernel imports H07.Model"),
