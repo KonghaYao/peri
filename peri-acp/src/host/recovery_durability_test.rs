@@ -263,3 +263,113 @@ async fn reentry_in_a_third_host_does_not_repeat_the_recovered_turn() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!again._mock.matched(), "重复进入不得启动第二个 turn");
 }
+
+/// Stop 落库后放行已经获准的续跑。它尝试写工作意图后，在任何撤回、模型调用或
+/// 收尾前杀掉整个进程，让新宿主只根据 SQLite 判断是否还有资格恢复。
+#[tokio::test]
+async fn durable_stop_survives_late_continuation_and_process_death() {
+    use peri_acp_types::thread::WorkState;
+    const ROOT: &str = "PERI_TEST_DURABLE_STOP_CHILD";
+    const READY: &str = "intent-checked";
+
+    if let Some(root) = std::env::var_os(ROOT) {
+        use crate::host::prompt_dispatch::admission_gate;
+        let root = std::path::PathBuf::from(root);
+        let mut host = RecoveryHarness::durable(&root).await;
+        host.create_session().await;
+        let id = host.thread_id.clone();
+        host.set_working(&id).await;
+        host.spawn_continuation_scheduler();
+        let recovery = host.recovery();
+        let report = recovery.enter(&id).await.unwrap();
+        assert_eq!(report.recovered, vec![id.clone()]);
+        let before = admission_gate::install(&format!("{id}:before_work_intent"));
+        let after = admission_gate::install(&format!("{id}:after_work_intent"));
+        recovery.launch(&report).await;
+        tokio::time::timeout(super::WAIT_TIMEOUT, before.entered.notified())
+            .await
+            .expect("续跑未到达工作意图写入前");
+        let outcome = {
+            let mut states = host.sessions.lock().await;
+            assert!(states[&id].continuation_in_flight);
+            crate::host::notify::handle_notification(
+                "session/cancel",
+                &serde_json::json!({"sessionId": id}),
+                &mut states,
+                &host.cfg,
+            )
+            .await
+        };
+        crate::host::notify::persist_notification_effects(
+            "session/cancel",
+            &host.cfg,
+            outcome.stop_targets,
+            outcome.context_usage_invalidations,
+        )
+        .await;
+        let resources = &host.cfg.session_resources;
+        assert_eq!(
+            resources.load_session_meta(&id).await.unwrap().work_state,
+            WorkState::Stopped
+        );
+        before.release.notify_one();
+        tokio::time::timeout(super::WAIT_TIMEOUT, after.entered.notified())
+            .await
+            .expect("续跑未到达工作意图写入后");
+        assert!(!host._mock.matched());
+        assert_eq!(host.recovery_rows(&id).await.len(), 1);
+        std::fs::write(root.join("ready.tmp"), &id).unwrap();
+        std::fs::rename(root.join("ready.tmp"), root.join(READY)).unwrap();
+        tokio::time::sleep(super::WAIT_TIMEOUT).await;
+        panic!("父进程没有在收尾前中断续跑");
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::durable_stop_survives_late_continuation_and_process_death");
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(ROOT, root)
+        .env("TMPDIR", root)
+        .env("TEMP", root)
+        .env("TMP", root)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(super::WAIT_TIMEOUT, async {
+        while !root.join(READY).exists() {
+            assert!(child.try_wait().unwrap().is_none(), "子进程提前退出");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("续跑没有到达写入后暂停点");
+    child.kill().await.unwrap();
+    let status = child.wait().await.unwrap();
+    assert!(!status.success());
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9)
+    );
+
+    let id = std::fs::read_to_string(root.join(READY)).unwrap();
+    let mut cold = RecoveryHarness::durable(root).await;
+    let state = cold
+        .cfg
+        .session_resources
+        .load_session_meta(&id)
+        .await
+        .unwrap()
+        .work_state;
+    cold.load_session(&id).await;
+    let report = cold.recovery().enter(&id).await.unwrap();
+    assert!(
+        state == WorkState::Stopped && report.recovered.is_empty(),
+        "Stop committed, cold work_state={state:?}, recovered={}, report={report:?}",
+        report.recovered.len()
+    );
+    assert!(report.failures.is_empty());
+    assert_eq!(cold.recovery_rows(&id).await.len(), 1, "停止不撤销待发提醒");
+}
