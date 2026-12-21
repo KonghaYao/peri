@@ -32,7 +32,7 @@ $$
 
 **计数。** 将原序列求和拆成两个不相交的位置区间，得 $N(C)+N(D)=N(X)$。若 $D$ 非空，其首项对和式贡献 1，故 $N(D)>0$。反之空序列的和是 0。被动通知可以在 $D$ 内，但不增加计数。
 
-| 结论 | [Receive.lean](Receive.lean) |
+| 结论 | [Receive.lean](../AgentKernel/Receive.lean) |
 |---|---|
 | 停止优先、缺失水位、切点充要条件与首项 | `stop_iff`、`no_cut`、`cut_iff`、`deferred_head` |
 | 拼接完整、前缀无触发且最长 | `rejoin`、`consumed_clear`、`maximal` |

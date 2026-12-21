@@ -56,8 +56,8 @@ Reason 完成时将目录、调用、审批输入和投递回执封存为一份�
 
 ## 证明范围与复核入口
 
-- [Control.lean](Control.lean) 的 `preserve`、`invariant`、`running_safe` 证明每个前缀的控制不变量。模型保留[现有迭代预算规则](../../../peri-agent/src/agent/stages/react_loop.rs#L656-L676)，不改变运行时配置。
-- [Joint.lean](Joint.lean) 的 `composed`、`no_erase`、`end_to_end`、`can_act` 处理同轮组合。`no_erase` 是普通循环的操作范围，不能排除外部并发回退。独立的 [Delivery.lean](Delivery.lean) 允许外部重投与物理删除。
+- [Control.lean](../AgentKernel/Control.lean) 的 `preserve`、`invariant`、`running_safe` 证明每个前缀的控制不变量。模型保留[现有迭代预算规则](../../../peri-agent/src/agent/stages/react_loop.rs#L656-L676)，不改变运行时配置。
+- [Joint.lean](../AgentKernel/Joint.lean) 的 `composed`、`no_erase`、`end_to_end`、`can_act` 处理同轮组合。`no_erase` 是普通循环的操作范围，不能排除外部并发回退。独立的 [Delivery.lean](../AgentKernel/Delivery.lean) 允许外部重投与物理删除。
 - [Hook 停止](../../../peri-agent/src/agent/stages/react_loop.rs#L371-L389)及用户取消挂起责任。超限与[经失败处理的错误](../../../peri-agent/src/agent/stages/react_loop.rs#L207-L233)阻塞就绪和在途责任。清算到期、[Receive 直接返回](../../../peri-agent/src/agent/stages/react_loop.rs#L363-L369)与[交接写入错误](../../../peri-agent/src/agent/stages/react_loop.rs#L644-L650)在出口不追加清理。Full 可在 Compact 或 [Reason 准备](../../../peri-agent/src/agent/stages/reason.rs#L72-L123)期间发生。
 
 [返回索引](../Index.md) · [结论与数据缺口](../report.md)

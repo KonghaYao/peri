@@ -1,8 +1,11 @@
 name = "peri-harness"
-defaultTargets = ["H07", "H26"]
+defaultTargets = ["AgentKernel", "H07", "H26"]
 
 [leanOptions]
 warningAsError = true
+
+[[lean_lib]]
+name = "AgentKernel"
 
 [[lean_lib]]
 name = "H07"

@@ -47,4 +47,4 @@ $$
 
 验证持久路径时，应在写历史前后、响应刷盘前后和移除责任前后注入进程中断，按收件会话、投递 ID、尝试与请求关联 MQ 处置、保护快照、实际请求 ID 集合、屏障结果及实际移除计数。额外覆盖同 ID 不同正文、混合过期回执和监控告警重投。运行样本可以暴露分歧，不能独立证明所有后端都满足前提。
 
-[形式证据](Mailbox.lean)中，命题一对应 `balance`、`retained_at_most_once`、`unique_handoff` 和 `retirement_requires_dedup`。命题二对应 `valid_iff`、`stale_rejects_all`、`requires_projection`、`fresh_commit` 与 `survives`。
+[形式证据](../AgentKernel/Mailbox.lean)中，命题一对应 `balance`、`retained_at_most_once`、`unique_handoff` 和 `retirement_requires_dedup`。命题二对应 `valid_iff`、`stale_rejects_all`、`requires_projection`、`fresh_commit` 与 `survives`。

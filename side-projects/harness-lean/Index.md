@@ -1,6 +1,16 @@
 # Peri Harness 研究索引
 
-先读[结论与数据缺口](report.md)。下列两个课题独立构建。每份数学稿都可以脱离 Lean 阅读。
+先读[结论与数据缺口](report.md)。H07 与 H26 共享一个模型，可分别构建，互不导入。每份数学稿都可以脱离 Lean 阅读。
+
+## AgentKernel　RCRA 与 MQ 公共基础
+
+从[公共模型与复用示例](AgentKernel/report.md)开始。使用[独立入口](AgentKernel.lean)可以直接取得阶段、事务、回执和批次定义。原 H07 模块保留对迁移声明的兼容导出。
+
+| 建模对象 | 入口 |
+|---|---|
+| 选页、单 ID 事务、移交与确认 | [Receive](AgentKernel/Receive.lean) · [MQ](AgentKernel/MQ.lean) · [接收页证明](AgentKernel/Intake.md) · [Delivery](AgentKernel/Delivery.lean) · [Mailbox](AgentKernel/Mailbox.lean) |
+| RCRA 阶段与多工具批次 | [Control](AgentKernel/Control.lean) · [Dispatch](AgentKernel/Dispatch.lean) · [Joint](AgentKernel/Joint.lean) |
+| 从单轮构造到多段重启 | [Round](AgentKernel/Round.lean) · [Core](AgentKernel/Core.lean) |
 
 ## H07　单 Agent、多工具的稳定性与恢复
 
@@ -8,9 +18,9 @@
 
 | 编号 | 人读证明 | 机器核验 |
 |---|---|---|
-| H07.1　循环与接收 | [循环不变量](H07/report.md) · [单页前缀](H07/Receive.md) | [Control](H07/Control.lean) · [Receive](H07/Receive.lean) |
-| H07.2　外部投递 | [MQ、历史与冷重启](H07/MQ.md) · [回执与保护集](H07/Mailbox.md) | [MQ](H07/MQ.lean) · [Delivery](H07/Delivery.lean) · [Mailbox](H07/Mailbox.lean) · [Replay](H07/Replay.lean) |
-| H07.3　工具准入 | [固定本轮调用目录](H07/Dispatch.md) | [Dispatch](H07/Dispatch.lean) |
+| H07.1　循环与接收 | [循环不变量](H07/report.md) · [单页前缀](H07/Receive.md) | [Control](AgentKernel/Control.lean) · [Receive](AgentKernel/Receive.lean) |
+| H07.2　外部投递 | [MQ、历史与冷重启](H07/MQ.md) · [回执与保护集](H07/Mailbox.md) | [MQ](AgentKernel/MQ.lean) · [Delivery](AgentKernel/Delivery.lean) · [Mailbox](AgentKernel/Mailbox.lean) · [Replay](H07/Replay.lean) |
+| H07.3　工具准入 | [固定本轮调用目录](H07/Dispatch.md) | [Dispatch](AgentKernel/Dispatch.lean) |
 | H07.5.1　恢复资格 | [准入与原始反例](H07/Durable/Admission.md) | [Admission](H07/Durable/Admission.lean) |
 | H07.5.2　恢复唯一性 | [本机互斥与接管](H07/Durable/Host.md) · [异机恢复资格](H07/Durable/Remote.md) | [Host](H07/Durable/Host.lean) · [Remote](H07/Durable/Remote.lean) |
 | H07.5.3、.7　工作责任与幂等性 | [守恒与重复请求上界](H07/Durable/Work.md) | [Work](H07/Durable/Work.lean) |
@@ -18,14 +28,14 @@
 | H07.5.5　外部写入 | [缺失回执与业务去重](H07/Durable/Effects.md) | [Effects](H07/Durable/Effects.lean) |
 | H07.5.6　父子恢复 | [结算地址](H07/Durable/Routing.md) · [强杀实测](H07/Durable/Family.md) · [首次结算与迟到回调](H07/Durable/FamilyRepair.md) | [Routing](H07/Durable/Routing.lean) · [Family](H07/Durable/Family.lean) · [取值](H07/Durable/FamilyResult.lean) · [重试](H07/Durable/FamilyRetry.lean) · [组合](H07/Durable/FamilyRepair.lean) · [唤醒](H07/Durable/FamilyWake.lean) |
 | H07.5.8　恢复上下文 | [快照、标记和投影](H07/Durable/Context.md) | [Context](H07/Durable/Context.lean) |
-| H07.1 至 H07.3 同一执行轨迹 | [三条性质怎样组合](H07/report.md) | [Joint](H07/Joint.lean) |
-| 全阶段　单 Agent、多工具 | [阶段结论与组合证明](H07/Core.md) | [Core](H07/Core.lean) |
+| H07.1 至 H07.3 同一执行轨迹 | [三条性质怎样组合](H07/report.md) | [Joint](AgentKernel/Joint.lean) |
+| 全阶段　单 Agent、多工具 | [阶段结论与组合证明](H07/Core.md) | [Core](H07/Core.lean) · [接收与确认](H07/Pages.lean) |
 | 任意长历史 | [分段续读与跨页状态](H07/LongContext.md) | [LongContext](H07/LongContext.lean) |
 | 前缀稳定性 | [有效历史、规范请求和缓存标记](H07/Prefix.md) | [Prefix](H07/Prefix.lean) |
 
 ## H26　信息保真、成本与任务效果
 
-[研究结论与验证顺序](H26/report.md)给出五个子题的数学边界和所需观测。H26.1 与 H26.5 共享视图与目标定义。
+[研究结论与验证顺序](H26/report.md)给出五个子题的数学边界和所需观测。H26.1 与 H26.5 共享视图与目标定义。从公共轨迹推导的结论分别见[请求、信息与费用](H26/Requests.md)、[批量审批](H26/Tools.md)、[移交与协作时间](H26/Results.md)。
 
 | 编号 | 人读证明 | 机器核验 |
 |---|---|---|
@@ -41,12 +51,13 @@
 
 ```sh
 cd side-projects/harness-lean
+lake build AgentKernel
 lake build H07
 lake build H26
 ./check.sh
 ```
 
-[检查入口](check.sh)重建 [H07](H07.lean) 和 [H26](H26.lean)，核对课题目录下所有源文件都在导入图内，阻止课题之间直接导入，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)隔离验证两个课题漏导入、双向跨课题导入、嵌套目录漏导入、未用公理、不安全公理、占位证明和私有原生判定依赖均会被拦截。
+[检查入口](check.sh)重建 [AgentKernel](AgentKernel.lean)、[H07](H07.lean) 和 [H26](H26.lean)，按根分别检查文件覆盖与传递依赖，禁止公共库反向引用和两个课题互相引用，检查两个课题都实际调用了公共定理，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)用 19 个负对照检验漏导入、经中间层绕行、只导入不调用、伪造同名命名空间、未用公理、不安全公理、占位证明和私有原生判定依赖。
 
 在 POSIX 及 SQLite 3.37 以上环境，可单独复跑[本地持久化实验](scripts/mq_recovery.py)。它只在临时目录创建测试库和写进程，测试 7 个进程中断点及排除、物理删除的区别。[分段历史实验](scripts/long_context.py)另在内存库中核对 101 个续读锚点和尾位置复用，运行前先构建 H07。
 
@@ -55,7 +66,7 @@ python3 -B scripts/mq_recovery.py
 python3 -B scripts/long_context.py
 ```
 
-[前缀位置对照](scripts/prefix.py)另需 rustc。构建 H07 后执行 `python3 -B scripts/prefix.py`，检查 Anthropic 目标位置选择片段与 Lean 结果，以及一个故意选择错误下标的负对照。
+[接收页决策对照](scripts/intake.py)和[前缀位置对照](scripts/prefix.py)另需 rustc。构建 AgentKernel 后运行 `python3 -B scripts/intake.py`，比较 625 组 Rust 与 Lean 决策。构建 H07 后执行 `python3 -B scripts/prefix.py`，检查 Anthropic 目标位置选择片段与 Lean 结果，以及一个故意选择错误下标的负对照。
 
 [Peri 5.9.1 终端与 ACP 实验](H07/Durable/Experiments.md)需要 Linux、Python、SQLite 和 Peri 发行程序。分别验证终端挂断、重复进入、双宿主、提交前故障和父子路由。参见[一轮运行记录](H07/Durable/observations.txt)。这些实验需启动进程和受控工具，单独运行。
 

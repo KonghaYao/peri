@@ -1,4 +1,4 @@
-"""Rebuild H07 and H26, audit both import trees, and verify #print axioms output."""
+"""Rebuild AgentKernel, H07 and H26, audit their import trees, and verify #print axioms output."""
 
 import argparse
 import re
@@ -11,7 +11,7 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="show each theorem and its axioms")
     args = parser.parse_args()
     # Building here also covers standalone invocations after the source changed.
-    build = subprocess.run(["lake", "build", "H07", "H26"])
+    build = subprocess.run(["lake", "build", "AgentKernel", "H07", "H26"])
     if build.returncode:
         return build.returncode
     result = subprocess.run(

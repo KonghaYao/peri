@@ -105,9 +105,9 @@ $$
 
 | 内容 | 证据 |
 |---|---|
-| 单 ID 存储转换 | [MQ.lean](MQ.lean) 的 `retry`、`committed_from`、`committed`、`persists`、`insert_commit_replay`、`stamp_reuse` |
-| 任意 ID 交错与组合上界 | [Delivery.lean](Delivery.lean) 的 `ledger`、`accounting`、`at_most_once`、`cold_replay`、`cold_totals_bound` |
-| 正例与反例 | [Replay.lean](Replay.lean) 的六组可执行见证及 [Joint.lean](Joint.lean) 的 `no_erase`、`end_to_end`、`can_act` |
+| 单 ID 存储转换 | [MQ.lean](../AgentKernel/MQ.lean) 的 `retry`、`committed_from`、`committed`、`persists`、`insert_commit_replay`、`stamp_reuse` |
+| 任意 ID 交错与组合上界 | [Delivery.lean](../AgentKernel/Delivery.lean) 的 `ledger`、`accounting`、`at_most_once`、`cold_replay`、`cold_totals_bound` |
+| 正例与反例 | [Replay.lean](Replay.lean) 的六组可执行见证及 [Joint.lean](../AgentKernel/Joint.lean) 的 `no_erase`、`end_to_end`、`can_act` |
 | 持久路径 | [实验脚本](../scripts/mq_recovery.py) · [Rust 监控告警回归用例](../../../peri-agent/src/agent/stages/receive_test.rs#L62-L131) · [队列设计](../../../docs/design/14-thread-mq.md) |
 
 适用域为合法、可解码的存储行和按提交结果串行观察的事务。一个成功批次按其行顺序展开，回滚批次没有可见的部分提交。用户输入限定为 Prompt。内存后端的历史只在存储实例存活时有效。独立进程复制旧快照、发送方放弃重试、跨存储迁移与外部副作用是否发生均未纳入定理。

@@ -68,7 +68,7 @@ $$
 
 ## 在线唤醒的投递 ID 边界
 
-[冷结算代码](https://github.com/KonghaYao/peri/blob/8513566dbe1b022fef4f3f20586178a15979a9a5/peri-acp/src/host/recovery/parent_notice.rs)在终态操作返回成功后，可能通过在线父会话的普通入队来唤醒它。因此还要检查第二步。沿用 [MQ 的逐 ID 模型](../MQ.lean)，假定子已终态、父存在、输入有效、没有删除、回滚历史、抑制或独立写入。
+[冷结算代码](https://github.com/KonghaYao/peri/blob/8513566dbe1b022fef4f3f20586178a15979a9a5/peri-acp/src/host/recovery/parent_notice.rs)在终态操作返回成功后，可能通过在线父会话的普通入队来唤醒它。因此还要检查第二步。沿用 [MQ 的逐 ID 模型](../../AgentKernel/MQ.lean)，假定子已终态、父存在、输入有效、没有删除、回滚历史、抑制或独立写入。
 
 | 后到的调用 | SQLite 和远端的持久结果 |
 |---|---|
