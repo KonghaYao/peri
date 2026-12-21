@@ -45,6 +45,18 @@ pub(crate) use open::{AccessIntent, LocatorError, ResolvedLocator, SessionStoreO
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// 写打开已无法确认原文件，不能再把同一路径交给自动只读回退。
+#[derive(Debug)]
+pub(crate) struct DatabaseIdentityChanged;
+
+impl std::fmt::Display for DatabaseIdentityChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session database file identity changed or could not be verified")
+    }
+}
+
+impl std::error::Error for DatabaseIdentityChanged {}
+
 /// 只解析默认数据库位置；不创建目录、数据库或连接。
 fn default_database_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".peri").join("threads").join("threads.db"))

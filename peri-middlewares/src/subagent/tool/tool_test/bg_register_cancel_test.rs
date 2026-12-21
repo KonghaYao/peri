@@ -33,8 +33,7 @@ fn make_registered_bg_task(id: &str) -> peri_agent::agent::async_tasks::Backgrou
     }
 }
 
-/// 有界汇合点：`parties` 个调用都到达后一起放行；任一调用缺席时最多等 10s 就继续，
-/// 让用例以断言失败收场，而不是只能等 CI 的超时看门狗强杀整个测试进程。
+/// 同步工厂只在所有调用都到达后放行。等待不依赖 Tokio 的计时器。
 struct BoundedGate {
     arrived: std::sync::Mutex<usize>,
     released: std::sync::Condvar,
@@ -59,18 +58,13 @@ impl BoundedGate {
             self.released.notify_all();
             return;
         }
-        let deadline = std::time::Instant::now() + self.timeout;
-        while *arrived < self.parties {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
-            arrived = self
-                .released
-                .wait_timeout(arrived, remaining)
-                .expect("gate condvar poisoned")
-                .0;
-        }
+        let (arrived, _) = self
+            .released
+            .wait_timeout_while(arrived, self.timeout, |count| *count < self.parties)
+            .expect("gate condvar poisoned");
+        let count = *arrived;
+        drop(arrived);
+        assert_eq!(count, self.parties, "llm_factory 汇合超时");
     }
 }
 
@@ -95,6 +89,16 @@ impl BoundedGate {
 /// shutdown 竞态窗口内可达，不再有确定性触发点。
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_bg_register_failure_does_not_execute_task() {
+    assert_closed_scope_rejects_concurrent_tasks().await;
+}
+
+// 单 worker 下，任何一次同步等待占住调度线程都会阻止其余调用和 MCP 读响应推进。
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_bg_register_failure_does_not_starve_mcp() {
+    assert_closed_scope_rejects_concurrent_tasks().await;
+}
+
+async fn assert_closed_scope_rejects_concurrent_tasks() {
     use peri_agent::agent::events::ExecutorEvent;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
@@ -116,9 +120,8 @@ async fn test_bg_register_failure_does_not_execute_task() {
     );
     assert_eq!(registry.active_count(), 0);
 
-    // 有界汇合：4 个 invoke 全部到达 llm_factory 后放行（确定性并发窗口），
-    // 若有调用没能走到这里，10s 后继续并以断言失败暴露，而不是无限等待。
-    let gate = Arc::new(BoundedGate::new(4));
+    const PARTIES: usize = 4;
+    let gate = Arc::new(BoundedGate::new(PARTIES));
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let llm_calls_clone = Arc::clone(&llm_calls);
     let gate_clone = Arc::clone(&gate);
@@ -147,8 +150,8 @@ async fn test_bg_register_failure_does_not_execute_task() {
 
     let llm_factory: Arc<dyn Fn(Option<&str>) -> SubagentLlmSource + Send + Sync> =
         Arc::new(move |_: Option<&str>| {
-            // 4 个 invoke 在此同步汇合（全部进入装配窗口后才放行）
-            gate_clone.wait();
+            // 同步工厂等待时把 worker 交还调度器，保证同一运行时内的 MCP 读响应能继续。
+            tokio::task::block_in_place(|| gate_clone.wait());
             crate::subagent::test_support::fixture_source(
                 std::sync::Arc::new(GateLLM {
                     calls: Arc::clone(&llm_calls_clone),
@@ -198,12 +201,10 @@ async fn test_bg_register_failure_does_not_execute_task() {
     .with_deregister_runtime(deregister_cb);
     let tool = host.bind(super::with_agent_face(tool, dir.path()).await);
 
-    // 4 个并发 invoke——必须各自 tokio::spawn（llm_factory 内的 BoundedGate::wait()
-    // 会同步阻塞：若在 join_all 单任务内逐个 poll，第一个 future 会卡死当前 worker，
-    // 其余 3 个永远不被 poll，汇合点凑不齐 4 个参与者而只能等超时）。
+    // 每次 invoke 都要独立调度。block_in_place 无法让同一个任务里的其他 future 推进。
     let tool = Arc::new(tool);
     let mut handles = Vec::new();
-    for index in 0..4 {
+    for index in 0..PARTIES {
         let invocation = host.fresh_tool_call_id(&format!("register-failure-{index}"));
         let tool = Arc::clone(&tool);
         let cwd = dir.path().to_str().unwrap().to_string();
@@ -233,7 +234,7 @@ async fn test_bg_register_failure_does_not_execute_task() {
     let oks = results.iter().filter(|r| r.is_ok()).count();
     let errs = results.iter().filter(|r| r.is_err()).count();
     assert_eq!(oks, 0, "scope 关闭后不得有任务启动成功，实际 {}", oks);
-    assert_eq!(errs, 4, "4 个并发任务必须全部如实报错，实际 {}", errs);
+    assert_eq!(errs, PARTIES, "并发任务必须全部如实报错，实际 {}", errs);
     for r in &results {
         if let Err(e) = r {
             assert!(
@@ -243,6 +244,12 @@ async fn test_bg_register_failure_does_not_execute_task() {
             );
         }
     }
+
+    assert_eq!(
+        *gate.arrived.lock().unwrap(),
+        PARTIES,
+        "每次装配都应到达门控"
+    );
 
     // 失败任务零事件：等待小窗口后断言无 Started / Stopped / 完成事件
     let mut started = 0usize;
