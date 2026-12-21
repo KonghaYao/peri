@@ -69,7 +69,7 @@ $$
 L_i+\Delta A_i=L_{i+1}+\Delta B_i.
 $$
 
-拿锁时还没开始执行，校验通过才增加 $A$。已运行的持锁者释放时增加 $B$，其他持锁者结束准备只释放锁。初始空闲，求和得到 $0\le A(x)-B(x)\le1$。此式对任意前缀成立，即使上层重试多次也成立。先执行、释放、再执行时 $A=2$；两个独立进程各使用本地锁时可同时出现 $A-B=2$。[共享锁模型](Host.md)按同一数据库和同一持久线程定义键，覆盖协作的本机 ACP 宿主。跨机执行权仍需另证。
+拿锁时还没开始执行，校验通过才增加 $A$。已运行的持锁者释放时增加 $B$，其他持锁者结束准备只释放锁。初始空闲，求和得到 $0\le A(x)-B(x)\le1$。此式对任意前缀成立，即使上层重试多次也成立。先执行、释放、再执行时 $A=2$；两个独立进程各使用本地锁时可同时出现 $A-B=2$。[共享锁模型](Host.md)按同一数据库和同一持久线程定义键，覆盖协作的本机 ACP 宿主。异机能否取得执行资格见[独立 ACP 的机器归属检查](Remote.md)。
 
 机器核验见 `account`、`window_bound`、`single_flight`、`coalesced`、`stale_discard`、`failed_retry_adopts`、`independent_coordinators` 和 `Dispatch` 下的 `intervals`、`active_unique`、`cumulative_not_unique`、`independent_locks`。对照[根锁与重读第 595–680 行](../../../../peri-acp/src/host/recovery/coordinator/host_session_recovery.rs)、[待消费查询第 139–171 行](../../../../peri-acp/src/host/recovery/reminder.rs)、[提醒准入第 36–219 行](../../../../peri-acp/src/host/recovery/coordinator/admission.rs)、[启动认领第 18–122 行](../../../../peri-acp/src/host/recovery/coordinator/launch.rs)、[共享对象创建第 439–502 行](../../../../peri-acp/src/host/acp_server_config.rs)和[执行锁与最终准入第 182–193、429–462 行](../../../../peri-acp/src/host/prompt_dispatch.rs)。
 
@@ -100,11 +100,13 @@ $$
 
 机器核验见 `stop_wins`、`stopped_gate`、`stopped_claim`、`Dispatch.stale_epoch` 和 `DurableStop` 下的 `authorized_iff`、`stop_prefix`、`cold_stop`、`overwrite_window`、`unguarded_stop_false`、`guarded_stop`。对照[激活锁第 26–66 行](../../../../peri-acp/src/session/session_activation.rs)、[Stop 通知第 104–118、277–296 行](../../../../peri-acp/src/host/notify.rs)、[准入与写入第 433–455、565–618 行](../../../../peri-acp/src/host/prompt_dispatch.rs)、[SQLite 单列写入第 158–169 行](../../../../peri-resources/src/sessions/sqlite_store/session_rows.rs)和[被动入队与收尾第 145–203 行](../../../../peri-resources/src/sessions/sqlite_store/session_data/mq.rs)。
 
-## 实证缺口与复验
+## 证据边界与复验
 
 [5.9.1 实验](Experiments.md)通过人工执行单列 SQL 检查覆盖后的冷启动。[#826 对照](Fixes.md)通过真实调度和测试暂停点检验同一风险。两者的故障注入方式与观测终点不同。
 
-| 仍需验证 | 需要记录的事实 |
+下表保留未由原模型推出的条件。本轮在这些边界中只实测[独立 ACP 的跨机恢复](Remote.md)。
+
+| 证明边界 | 对应的观测点 |
 |---|---|
 | 恢复资格的最后复核 | 对齐 Vault 运行边界、scope、工作意图、终态、会话代次、登记和派发时刻。在最终检查附近换代或停止，检查旧资格能否被误用 |
 | 不同宿主看到不同的锁对象 | 记录库与文件身份、线程、旧宿主是否还能提交。独立进程、跨机和数据库替换分开验证 |

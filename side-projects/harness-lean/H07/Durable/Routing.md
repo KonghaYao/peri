@@ -102,4 +102,4 @@ python3 scripts/durable_child.py /absolute/path/to/peri
 
 [机器证明](Routing.lean)中，`direct_iff`、`direct_unique`、`choose_iff`、`settle_iff` 对应第一节，`nested`、`blocks_iff`、`waiting_iff`、`chain_increases`、`no_wait_cycle` 对应第二节。非空与反例见 `nested_witness`、`change_window`、`not_every_recipient_waits`、`not_guaranteed`、`not_cycle_free_without_reads`。[进程实验](../../scripts/durable_child.py) 没有直接读取 Rust 内部槽、三次配置快照和端口回复，故不能代替从生产执行到模型的证明。
 
-**尚缺的证据。** 需要用同一会话代次、投递种子和结果 ID 关联三次读数、登记与取出、存储写入和消费。重点补测登记后改投、并发替换、真实跨根目标、旧提醒复用、读取失败及远端不确定提交。如果同一投递记录未被覆盖，最终调用地址却与登记地址不同，便直接推翻这里的实现对应关系。若调用正确而行写到了另一线程，应先核查存储实现。
+**本轮只验证进程重启前后是否等价。** [父子对照](Family.md)按同一个子任务核对父子关系、通知归属、子结果正文和父终答。即使收件人完全正确，恢复通知仍可能只带子线程的引用。登记后改投、跨根和故障迁移等情形留作证明边界，不列入本轮验证。

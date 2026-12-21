@@ -59,6 +59,7 @@
 2026-12-21T05:29:34.5198039Z         PASS [   0.041s] ( 6786/16001) peri-resources sessions::resources::tests::work_state::automatic_work_respects_a_stop_committed_by_another_host
 2026-12-21T05:31:05.2671937Z         PASS [   4.150s] (13917/16001) peri-tui::session_recovery_process recovery_is_exclusive_across_processes_and_released_on_crash
 2026-12-21T05:31:49.9933828Z      Summary [ 226.685s] 16001 tests run: 16001 passed, 259 skipped
+2026-12-21T05:41:44.2932753Z test sessions::remote::full_remote_tests::remote_only_cold_recovery_uses_saved_evidence_and_old_distinct_registration ... ok
 2026-12-21T05:41:46.0771337Z test sessions::remote::session_mq_tests::settlement_tests::remote_finalize_is_idempotent_once_landed ... ok
 2026-12-21T05:41:46.2961058Z test sessions::remote::session_mq_tests::settlement_tests::remote_finalize_unknown_reply_is_retryable ... ok
 2026-12-21T05:41:46.9351165Z test sessions::remote::session_work_state_tests::automatic_work_lost_reply_does_not_admit_execution ... ok
