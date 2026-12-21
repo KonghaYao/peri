@@ -11,6 +11,9 @@
 
 #![cfg(unix)]
 
+#[path = "session_recovery_process/family.rs"]
+mod family;
+
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -29,8 +32,12 @@ const QUIET_WINDOW: Duration = Duration::from_millis(1500);
 
 /// 读一条完整的 HTTP 请求（只在测试内使用，请求体是 ACP 侧发出的模型调用）。
 async fn read_request(socket: &mut TcpStream) -> Value {
+    read_session_request(socket).await.1
+}
+
+async fn read_session_request(socket: &mut TcpStream) -> (Option<String>, Value) {
     let mut bytes = Vec::new();
-    let (body_start, body_len) = loop {
+    let (body_start, body_len, session) = loop {
         let mut chunk = [0; 4096];
         let count = socket
             .read(&mut chunk)
@@ -54,7 +61,12 @@ async fn read_request(socket: &mut TcpStream) -> Value {
                 .trim()
                 .parse::<usize>()
                 .expect("read request: fixture must contain the searched item");
-            break (end + 4, length);
+            let session = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-session-id"))
+                .map(|(_, id)| id.trim().to_owned());
+            break (end + 4, length, session);
         }
     };
     while bytes.len() < body_start + body_len {
@@ -66,12 +78,23 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         assert_ne!(count, 0, "模型请求 body 不应被截断");
         bytes.extend_from_slice(&chunk[..count]);
     }
-    serde_json::from_slice(&bytes[body_start..body_start + body_len])
-        .expect("read request: fixture JSON must match the expected schema")
+    let body = serde_json::from_slice(&bytes[body_start..body_start + body_len])
+        .expect("read request: fixture JSON must match the expected schema");
+    (session, body)
 }
 
 /// anthropic 流式响应：一段文本后正常收尾。
 async fn respond_text(socket: &mut TcpStream, text: &str) {
+    respond_block(
+        socket,
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":text}),
+        "end_turn",
+    )
+    .await;
+}
+
+async fn respond_block(socket: &mut TcpStream, block: Value, delta: Value, stop: &str) {
     let events = [
         (
             "message_start",
@@ -79,16 +102,13 @@ async fn respond_text(socket: &mut TcpStream, text: &str) {
         ),
         (
             "content_block_start",
-            json!({"index":0, "content_block":{"type":"text","text":""}}),
+            json!({"index":0, "content_block":block}),
         ),
-        (
-            "content_block_delta",
-            json!({"index":0, "delta":{"type":"text_delta","text":text}}),
-        ),
+        ("content_block_delta", json!({"index":0, "delta":delta})),
         ("content_block_stop", json!({"index":0})),
         (
             "message_delta",
-            json!({"delta":{"stop_reason":"end_turn"}, "usage":{"input_tokens":100,"output_tokens":7}}),
+            json!({"delta":{"stop_reason":stop}, "usage":{"input_tokens":100,"output_tokens":7}}),
         ),
         ("message_stop", json!({})),
     ];

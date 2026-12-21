@@ -51,7 +51,9 @@ pub use types::{
     SubagentFailure, SubagentHost, SubagentLifecycleStart, SubagentLifecycleStop,
     SubagentLlmSource, SubagentResumeConfig, SubagentSpawnConfig, SubagentSpawned,
 };
-pub use util::{count_tool_calls_from_session, extract_last_ai_text, format_subagent_result};
+pub use util::{
+    count_tool_calls_from_session, extract_last_ai_text, format_subagent_result, ChildRunReplies,
+};
 pub use v2_bridge::{
     agent_id_from_child_thread, build_v2_subagent_context, DefaultSubagentV2ContextBuilder,
     SubagentV2ContextBuilder, V2SubagentContext,
