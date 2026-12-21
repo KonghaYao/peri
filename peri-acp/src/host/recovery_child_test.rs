@@ -545,7 +545,7 @@ async fn coordinator_harness(workspace: &tempfile::TempDir) -> RecoveryHarness {
 
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "requires PERI_BOARD_BIN pointing to an MCP-capable vb binary"]
+#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
 async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebinds() {
     let workspace = tempfile::tempdir().unwrap();
     let _home = crate::host::requests::tests::HomeDirGuard::set(workspace.path());
@@ -608,7 +608,7 @@ async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebind
 
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "requires PERI_BOARD_BIN pointing to an MCP-capable vb binary"]
+#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
 async fn board_worker_is_never_recovered_as_a_regular_child_or_renamed_offline() {
     let workspace = tempfile::tempdir().unwrap();
     let _home = crate::host::requests::tests::HomeDirGuard::set(workspace.path());
@@ -661,7 +661,7 @@ async fn board_worker_is_never_recovered_as_a_regular_child_or_renamed_offline()
 
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "requires PERI_BOARD_BIN pointing to an MCP-capable vb binary"]
+#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
 async fn coordinator_hidden_child_recovery_cannot_grant_project_board_or_delegation() {
     use peri_acp_types::meta_harness::ChainSlot;
 

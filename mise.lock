@@ -132,6 +132,35 @@ checksum_source = "mise-versions"
 url = "https://github.com/Kitware/CMake/releases/download/v3.31.12/cmake-3.31.12-windows-x86_64.zip"
 url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/400961027"
 
+[[tools."github:KonghaYao/rs-board"]]
+version = "0.92.0"
+backend = "github:KonghaYao/rs-board"
+specifiers = ["0.92.0"]
+
+[tools."github:KonghaYao/rs-board"."platforms.linux-arm64"]
+checksum = "sha256:3a759bb9163076ca7d286fced72a55ba4136999c3446ac90b4c09ffa4e56d9cf"
+checksum_source = "mise-versions"
+url = "https://github.com/KonghaYao/rs-board/releases/download/v0.92.0/rs-board-linux-arm64.zip"
+url_api = "https://api.github.com/repos/KonghaYao/rs-board/releases/assets/910909271"
+
+[tools."github:KonghaYao/rs-board"."platforms.linux-x64"]
+checksum = "sha256:f0967dc8615b4a847792d50cae3f5c2df385417bd35eacc9a04ce47cdd780b4d"
+checksum_source = "mise-versions"
+url = "https://github.com/KonghaYao/rs-board/releases/download/v0.92.0/rs-board-linux-amd64.zip"
+url_api = "https://api.github.com/repos/KonghaYao/rs-board/releases/assets/910909274"
+
+[tools."github:KonghaYao/rs-board"."platforms.macos-arm64"]
+checksum = "sha256:f9441882802585a941678ab115e250732abaf3b0179f8f55693719140bec938f"
+checksum_source = "mise-versions"
+url = "https://github.com/KonghaYao/rs-board/releases/download/v0.92.0/rs-board-macos-arm64.zip"
+url_api = "https://api.github.com/repos/KonghaYao/rs-board/releases/assets/910909269"
+
+[tools."github:KonghaYao/rs-board"."platforms.windows-x64"]
+checksum = "sha256:c4b1b43f5ec94af69329396651440df73cb3c2865da0c8ac61b35728994fbad3"
+checksum_source = "mise-versions"
+url = "https://github.com/KonghaYao/rs-board/releases/download/v0.92.0/rs-board-windows-amd64.zip"
+url_api = "https://api.github.com/repos/KonghaYao/rs-board/releases/assets/910909270"
+
 [[tools.lefthook]]
 version = "2.2.4"
 backend = "aqua:evilmartians/lefthook"

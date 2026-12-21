@@ -160,8 +160,6 @@ claude-blog
 claude-blog-cn
 
 *.py
-!scripts/bundle-board.py
-!scripts/test-bundle-board.py
 !scripts/ci_test_inventory.py
 !scripts/test-ci-test-inventory.py
 !scripts/test-mise-dev.py

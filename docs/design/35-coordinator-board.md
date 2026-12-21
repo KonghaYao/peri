@@ -4,14 +4,16 @@
 
 ## 从哪里取得 vb
 
-[发布打包脚本](../../scripts/bundle-board.py)从 rs-board 的固定标签 v0.92.0 获取对应平台的 ZIP，核对该 Release 的 SHA256SUMS，提取 vb、许可证和来源记录。Linux x86_64、Linux ARM64、macOS ARM64 和 Windows x86_64 的正式 Peri 归档携带 `peri-resources/board/vb`，Windows 文件名为 `vb.exe`。发布时先准备上游 Release，缺包或校验失败时中止该平台打包。没有向用户机器上的 PATH 静默回退。
-
-开发版、独立安装、Intel Mac 与 RISC-V 上，通过宿主环境变量 `PERI_BOARD_BIN` 指定兼容可执行文件的绝对路径。进程在会话准入时验证工具目录。缺少二进制或协议不完整会阻止 Board 会话执行，关闭开关后可启动普通会话。
+开发版和正式版都从宿主 `PATH` 按顺序查找可执行的 `vb`（Windows 为 `vb.exe`），只搜索绝对目录。Peri 发布包不再携带 vb。已有兼容版本时可直接启动 Peri。需要全局安装时，在已启用 mise 的终端执行：
 
 ```sh
-export PERI_BOARD_BIN=/opt/rs-board/vb
-peri
+mise use -g github:KonghaYao/rs-board@0.92.0
+vb --version
 ```
+
+在 Peri 源码目录执行 `mise install --locked`，再用 `mise run dev` 启动，项目环境会提供锁定的 vb。上游预编译包覆盖 Linux x86_64、Linux ARM64、macOS ARM64 和 Windows x86_64。其他平台可自行构建兼容的 vb 并加入 PATH。
+
+仅需指定其他版本时才设置 `PERI_BOARD_BIN`。它优先于 PATH，必须指向可执行文件的绝对路径。设置无效时会报错，移除该变量即可恢复自动查找。宿主在会话准入时验证 MCP 工具目录，缺少二进制或协议不完整会阻止 Board 会话执行，关闭开关后可启动普通会话。
 
 只在可信项目启用。持有该项目目录写权限的其他本地进程可向工作队列派发任务，执行使用当前会话的审批策略。profile 是协作署名。不要把用户可控路径设为受信可执行文件。
 

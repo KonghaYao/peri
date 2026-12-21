@@ -163,7 +163,7 @@ peri update                     # Update a script-managed installation
 
 Choose the entry point that fits your work:
 
-- **Coordinate tasks with rs-board.** Enable `coordinator-v1` under `/config` and open a new local session. The host launches the bundled `vb mcp --stdio` or the absolute executable specified by `PERI_BOARD_BIN`. Use the Board header above the composer to view work, open a thread, reply or read your inbox. [Installation, scope and verification](docs/design/35-coordinator-board.md)
+- **Coordinate tasks with rs-board.** Enable `coordinator-v1` under `/config` and open a new local session. Peri runs `vb mcp --stdio` from your PATH. Install it globally with `mise use -g github:KonghaYao/rs-board@0.92.0` or use the repository’s `mise install --locked` for development. Set `PERI_BOARD_BIN` only to override the executable with an absolute path. Use the Board header above the composer to view work, open a thread, reply or read your inbox. [Installation, scope and verification](docs/design/35-coordinator-board.md)
 - **Use a local gateway or desktop/web UI.** Follow the [Swarm Mini guide](docs/reference/swarm-mini.md) or [NSH setup](https://github.com/KonghaYao/peri-nsh/blob/main/README.md). NSH uses Mini, not the CLI's stdio server.
 - **Rehearse a Cluster deployment.** The [single-host Compose stack](deploy/README.md) runs Swarm replicas behind nginx with PostgreSQL, OpenObserve, a sandbox service, and an LLM gateway.
 
