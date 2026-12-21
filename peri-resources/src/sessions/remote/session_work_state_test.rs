@@ -139,11 +139,13 @@ async fn automatic_work_requires_exactly_one_confirmed_effect_even_on_replay() {
     let data = RemoteSessionData::closed_for_test(StoreId::mint());
     let id = SESSION.to_owned();
     assert!(data.local_dispatch_namespace().is_none());
-    for counts in [&[][..], &[2][..], &[1, 1][..]] {
+    for counts in [&[][..], &[1][..], &[0, 2][..], &[1, 1][..]] {
         let error = data.automatic_work_result(&id, counts).await.unwrap_err();
         assert!(error.is_persistence_uncertain());
     }
-    assert!(data.automatic_work_result(&id, &[1]).await.unwrap());
+    // 用已关闭的连接验证拒绝和准入都只看原事务证据。
+    assert!(data.automatic_work_result(&id, &[0, 1]).await.unwrap());
+    assert!(!data.automatic_work_result(&id, &[1, 0]).await.unwrap());
 }
 
 #[tokio::test]
@@ -163,6 +165,17 @@ async fn automatic_work_preserves_stopped_and_distinguishes_a_missing_session() 
     assert_eq!(
         data.load_meta(&id).await.unwrap().work_state,
         WorkState::Stopped
+    );
+    data.set_work_state(&id, WorkState::Idle).await.unwrap();
+    sqlx::query("UPDATE threads SET agent_status = 'done' WHERE id = $1")
+        .bind(&id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(!data.try_begin_automatic_work(&id).await.unwrap());
+    assert_eq!(
+        data.load_meta(&id).await.unwrap().work_state,
+        WorkState::Idle
     );
     let error = data
         .try_begin_automatic_work(&"missing".to_owned())

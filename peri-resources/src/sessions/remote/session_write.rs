@@ -431,18 +431,16 @@ impl RemoteSessionData {
         id: &ThreadId,
         counts: &[u64],
     ) -> SessionResourceResult<bool> {
+        // 依次为受保护前态的 SELECT 行数与条件 UPDATE 行数。
         match counts {
-            [1] => Ok(true),
-            [0] => {
-                // 读回仅诊断拒绝原因。即使期间有显式恢复，也不能据此放行旧请求。
-                let meta = self.read_meta(id).await?;
-                if meta.work_state == WorkState::Stopped || meta.agent_status.is_terminal() {
-                    Ok(false)
-                } else {
-                    Err(SessionResourceError::conflict(
-                        "automatic work update skipped",
-                    ))
-                }
+            [0, 1] => Ok(true),
+            [1, 0] => Ok(false),
+            [0, 0] => {
+                // 只在异常路径诊断缺失或损坏；批外状态不能改判为正常拒绝或成功。
+                self.read_meta(id).await?;
+                Err(SessionResourceError::conflict(
+                    "automatic work update skipped",
+                ))
             }
             _ => Err(SessionResourceError::persistence_uncertain(Some(
                 id.clone(),

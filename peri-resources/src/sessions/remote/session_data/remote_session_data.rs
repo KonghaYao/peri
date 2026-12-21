@@ -579,6 +579,15 @@ impl SessionDataPort for RemoteSessionData {
     }
 
     async fn try_begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {
+        // 同一托管批持有 store 事务锁。在批内区分正常拒绝与异常零行，
+        // 避免提交后恰好出现新授权，改变旧请求的判定。
+        let blocked = StatementSpec::new(
+            "SELECT 1 FROM threads WHERE id = $1
+               AND work_state IN ('idle', 'working', 'stopped')
+               AND agent_status IN ('active', 'done', 'cancelled', 'error')
+               AND (work_state = 'stopped' OR agent_status <> 'active') FOR UPDATE",
+            vec![Value::Text(id.clone())],
+        );
         let statement = StatementSpec::new(
             crate::sessions::canonical::BEGIN_AUTOMATIC_WORK_SQL,
             vec![Value::Text(id.clone())],
@@ -587,7 +596,7 @@ impl SessionDataPort for RemoteSessionData {
             .commit_effects(
                 "try_begin_automatic_work",
                 std::slice::from_ref(id),
-                vec![statement],
+                vec![blocked, statement],
                 id,
             )
             .await?;

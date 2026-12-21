@@ -63,6 +63,7 @@ child 终态、工作意图、原目标 MQ 的结果和适用的接收方意图�
 
 - 恢复、定时和其他被动续跑通过 [try_begin_automatic_work](../../peri-acp-types/src/session_resources/session_resources.rs) 原子检查并更新工作意图。只允许活动线程的 idle 或 working 写为 working。即使此前已通过准入，迟到写入遇到 stopped 也必须拒绝，不能依赖取消收尾再修正。
 - 新的显式用户输入可以解除停止。同一宿主在短临界区内复核本次取消令牌并提交工作意图，Stop 的持久写入与之串行。Stop 已撤销的排队输入在发布令牌前复核预约。持久保护适用于本次已取消的令牌与已撤销的预约，尚未准入的独立用户请求仍按新输入处理。此临界区不覆盖模型调用。
+- [在生成中发送新输入](../../peri-acp/src/host/steer_activation_test.rs)也会使旧轮返回 cancelled。宿主在清理邮箱尝试前读取中断原因。若是新输入打断，按普通收尾检查待处理消息，保留 working。并发 Stop 已提交的 stopped 仍不能被收尾解除。
 - 保留[独立子任务结果的一次性续跑资格](../../peri-acp/src/host/continuation.rs)。取消前台执行时，若策略授予该资格且同代次仍有待处理的子任务结果，可续跑一次。取消这次续跑不会再次授权。
 
 ### 5.5 历史 sync 中断

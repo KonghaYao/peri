@@ -415,6 +415,21 @@ async fn steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input() {
     assert_eq!(response["stopReason"], "cancelled");
     let _ = hold_release_tx.send(());
 
+    let durable_intent = || async {
+        harness
+            .cfg
+            .session_resources
+            .load_session_meta(&harness.session_id)
+            .await
+            .unwrap()
+            .work_state
+    };
+    assert_eq!(
+        durable_intent().await,
+        peri_acp_types::thread::WorkState::Working,
+        "新输入已放行，steer 不能把这次中断持久化为用户停止"
+    );
+
     // 缺陷点：steer 取消曾把 activation 永久压成 suppress，收尾后无人再放开。
     assert!(
         crate::host::activation::mq_allowed(&harness.cfg, &harness.session_id).await,
@@ -466,6 +481,12 @@ async fn steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input() {
     .unwrap();
     assert_eq!(continuation["stopReason"], "end_turn");
     assert!(queue.is_empty().await.expect("test MQ len"));
+
+    assert_eq!(
+        durable_intent().await,
+        peri_acp_types::thread::WorkState::Idle,
+        "移交完成后应正常结清"
+    );
 
     let history = harness
         .cfg
