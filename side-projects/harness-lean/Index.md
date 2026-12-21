@@ -12,7 +12,7 @@
 | H07.5.3、.7　工作责任与幂等性 | [守恒与重复请求上界](H07/Durable/Work.md) | [Work](H07/Durable/Work.lean) |
 | H07.5.4　Stop 优先 | [停止保护与重新授权](H07/Durable/Stop.md) | [Stop](H07/Durable/Stop.lean) |
 | H07.5.5　外部写入 | [缺失回执与业务去重](H07/Durable/Effects.md) | [Effects](H07/Durable/Effects.lean) |
-| H07.5.6　父子恢复 | [结算地址](H07/Durable/Routing.md) · [强杀前后的父子等价性](H07/Durable/Family.md) | [Routing](H07/Durable/Routing.lean) · [Family](H07/Durable/Family.lean) |
+| H07.5.6　父子恢复 | [结算地址](H07/Durable/Routing.md) · [强杀实测](H07/Durable/Family.md) · [首次结算与迟到回调](H07/Durable/FamilyRepair.md) | [Routing](H07/Durable/Routing.lean) · [Family](H07/Durable/Family.lean) · [取值](H07/Durable/FamilyResult.lean) · [重试](H07/Durable/FamilyRetry.lean) · [组合](H07/Durable/FamilyRepair.lean) · [唤醒](H07/Durable/FamilyWake.lean) |
 | H07.5.8　恢复上下文 | [快照、标记和投影](H07/Durable/Context.md) | [Context](H07/Durable/Context.lean) |
 | H07.1 至 H07.3 同一执行轨迹 | [三条性质怎样组合](H07/report.md) | [Joint](H07/Joint.lean) |
 
@@ -44,5 +44,6 @@ python3 scripts/mq_recovery.py
 
 - 循环和原准入研究基于 [main 的 15b6600](https://github.com/KonghaYao/peri/tree/15b6600ab4dbd7c9c8647494e3257447e51156ea)。MQ 文件实验直接读取当前工作树的 SQL。H07.5 首轮进程实验使用 Peri 5.9.1，差异与校验值见实验记录。
 - [#826 的 9ca8745](https://github.com/KonghaYao/peri/commit/9ca8745a7e8d775beed063aba878216aac25eb9d)提供修复版 Rust 和两份新增证明。Host、Stop 的源文件与该提交逐字节一致，生产代码由 #826 单独交付。
+- [#827 的 8513566](https://github.com/KonghaYao/peri/commit/8513566dbe1b022fef4f3f20586178a15979a9a5)提供父子冷恢复的 Rust 修复。FamilyResult 与该提交的 Result 逐字节一致。研究分支另证每次提议正文可变时的首次结算、请求次数和在线唤醒边界。
 - [#801](https://github.com/KonghaYao/peri/pull/801) 提供了请求目录、回执与保护集的建模起点。本工程按课题重写，没有引入旧模块树。
 - [Lean 4 工作流程](../../.claude/skills/lean4/SKILL.md)沿用 [#822](https://github.com/KonghaYao/peri/pull/822) 的基础，补入从上下游共同证明前提、区分持久与热态、检验边界见证和审核导入覆盖等步骤。
