@@ -1,0 +1,8 @@
+name = "peri-harness"
+defaultTargets = ["H07"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "H07"

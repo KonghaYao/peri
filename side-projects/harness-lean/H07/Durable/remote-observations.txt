@@ -1,0 +1,68 @@
+# Trial 1. Two QEMU 10.0.13 guests (TCG), one PostgreSQL 17.12 server.
+# Separate serial consoles, grouped by guest. CR and final reboot line omitted.
+vm=owner kernel=6.12.117+deb13-cloud-amd64 boot_id=ff2fd7d1-a9e0-462f-8f01-e401f699c47a
+python=Python 3.13.5
+psql (PostgreSQL) 17.12 (Debian 17.12-0+deb13u1)
+peri 5.9.1
+binary sha256=3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239
+owner owner=e216be5b-1922-5843-b8ba-31ed1d00823f observer=fca7b541-934c-5fa3-9bef-c86e90014cad quiet=2.0s
+waiting for observer ready
+initial sid=01a2974f-604d-7bc3-b9cb-a7e4b175d173 main=1 live=1 entries=0
+pid=178 resumes=1 recovered=1 busy=0 ok_without_report=0
+live sid=01a2974f-604d-7bc3-b9cb-a7e4b175d173 main=2 live=1 entries=1
+waiting for observer live
+waiting for observer killed
+pid=193 resumes=1 recovered=1 busy=0 ok_without_report=0
+control sid=01a2974f-604d-7bc3-b9cb-a7e4b175d173 main=3 live=1 entries=2
+waiting for observer seen
+waiting for observer seen to disconnect
+owner complete main=3
+probe_exit=0
+vm=observer kernel=6.12.117+deb13-cloud-amd64 boot_id=2a93950b-a910-4a58-b1a9-69cdbfe8b9a8
+python=Python 3.13.5
+psql (PostgreSQL) 17.12 (Debian 17.12-0+deb13u1)
+peri 5.9.1
+binary sha256=3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239
+observer owner=e216be5b-1922-5843-b8ba-31ed1d00823f observer=fca7b541-934c-5fa3-9bef-c86e90014cad quiet=2.0s
+waiting for owner live
+live sid=01a2974f-604d-7bc3-b9cb-a7e4b175d173 replay=true executionBlocked=true WorkspaceUnavailable main=0 titles=0
+waiting for owner killed
+killed sid=01a2974f-604d-7bc3-b9cb-a7e4b175d173 replay=true executionBlocked=true WorkspaceUnavailable main=0 titles=0
+waiting for owner control
+waiting for owner done
+observer complete main=0
+probe_exit=0
+# Trial 2. Two QEMU 10.0.13 guests (TCG), one PostgreSQL 17.12 server.
+# Separate serial consoles, grouped by guest. CR and final reboot line omitted.
+vm=owner kernel=6.12.117+deb13-cloud-amd64 boot_id=e3ec6383-02d4-4747-a777-be457b9ca2e3
+python=Python 3.13.5
+psql (PostgreSQL) 17.12 (Debian 17.12-0+deb13u1)
+peri 5.9.1
+binary sha256=3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239
+owner owner=f79737a5-678c-56c2-ba03-c6a0b7506f4b observer=8a67e83e-70cd-5617-b852-277b1174f931 quiet=2.0s
+waiting for observer ready
+initial sid=01a2974f-f4d4-7530-a370-fa54bcf33194 main=1 live=1 entries=0
+pid=180 resumes=1 recovered=1 busy=0 ok_without_report=0
+live sid=01a2974f-f4d4-7530-a370-fa54bcf33194 main=2 live=1 entries=1
+waiting for observer live
+waiting for observer killed
+pid=194 resumes=1 recovered=1 busy=0 ok_without_report=0
+control sid=01a2974f-f4d4-7530-a370-fa54bcf33194 main=3 live=1 entries=2
+waiting for observer seen
+waiting for observer seen to disconnect
+owner complete main=3
+probe_exit=0
+vm=observer kernel=6.12.117+deb13-cloud-amd64 boot_id=e39b25a6-ab41-4516-9085-0a59519e2d66
+python=Python 3.13.5
+psql (PostgreSQL) 17.12 (Debian 17.12-0+deb13u1)
+peri 5.9.1
+binary sha256=3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239
+observer owner=f79737a5-678c-56c2-ba03-c6a0b7506f4b observer=8a67e83e-70cd-5617-b852-277b1174f931 quiet=2.0s
+waiting for owner live
+live sid=01a2974f-f4d4-7530-a370-fa54bcf33194 replay=true executionBlocked=true WorkspaceUnavailable main=0 titles=0
+waiting for owner killed
+killed sid=01a2974f-f4d4-7530-a370-fa54bcf33194 replay=true executionBlocked=true WorkspaceUnavailable main=0 titles=0
+waiting for owner control
+waiting for owner done
+observer complete main=0
+probe_exit=0

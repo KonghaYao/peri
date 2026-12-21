@@ -1,0 +1,6 @@
+source=9ca8745a7e8d775beed063aba878216aac25eb9d sqlite=3.55.0 WAL
+active/stopped matched old=32/32 guarded=0/32
+done/working matched old=32/32 guarded=0/32
+cancelled/idle matched old=32/32 guarded=0/32
+error/idle matched old=32/32 guarded=0/32
+verified 256 committed rows, updated_at unchanged at 2000-01-01T00:00:00Z

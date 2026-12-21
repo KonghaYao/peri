@@ -1,0 +1,66 @@
+=== durable_pty ===
+peri SHA256 3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239
+pid=8 session=01a296c9-2770-7b63-8325-e78a9089a697 state=working rows=2 recovery_entries=0 mq=0
+pid=30 session=01a296c9-2770-7b63-8325-e78a9089a697 state=working rows=3 recovery_entries=1 mq=0
+pid=53 session=01a296c9-2770-7b63-8325-e78a9089a697 state=working rows=4 recovery_entries=2 mq=0
+pid=76 session=01a296c9-2770-7b63-8325-e78a9089a697 state=working rows=5 recovery_entries=3 mq=0
+PASS: 3 SIGHUPs, 3 resumes, 1 final answer, idle reopen quiet 2.0s
+pid=116 session=01a296c9-3d68-79f0-be5c-c2f4bfc7ca13 state=working rows=2 recovery_entries=0 mq=0
+pid=116 session=01a296c9-3d68-79f0-be5c-c2f4bfc7ca13 state=working rows=4 recovery_entries=0 mq=0
+pid=141 session=01a296c9-3d68-79f0-be5c-c2f4bfc7ca13 state=working rows=5 recovery_entries=1 mq=0
+PASS: committed Write, SIGHUP, tool exchange preserved, one line
+pid=164 session=01a296c9-4a35-7092-8659-12a3c2a08ac0 state=working rows=2 recovery_entries=0 mq=0
+pid=187 session=01a296c9-4a35-7092-8659-12a3c2a08ac0 state=working rows=3 recovery_entries=1 mq=0
+PASS: unacknowledged append, SIGHUP, explicit new call=False, lines=1
+pid=211 session=01a296c9-5700-7e83-aa82-4955bfdbb0b0 state=working rows=2 recovery_entries=0 mq=0
+pid=235 session=01a296c9-5700-7e83-aa82-4955bfdbb0b0 state=working rows=3 recovery_entries=1 mq=0
+pid=235 session=01a296c9-5700-7e83-aa82-4955bfdbb0b0 state=working rows=5 recovery_entries=1 mq=0
+PASS: unacknowledged append, SIGHUP, explicit new call=True, lines=2
+=== durable_acp ===
+peri 5.9.1 sha256=3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239 quiet=2.0s
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=working mq=0 entries=[] main=1 live=1 live_calls=[0] titles=1
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=working mq=0 entries=[] main=1 live=0 live_calls=[] titles=1
+pid=282 resumes=6 recovered=1 busy=4 ok_without_report=1
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=working mq=0 entries=['01a296c9-6613-7123-9dbc-133359c69179'] main=2 live=1 live_calls=[1] titles=1
+pid=282 resumes=4 recovered=0 busy=4 ok_without_report=0
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=working mq=0 entries=['01a296c9-6613-7123-9dbc-133359c69179'] main=2 live=1 live_calls=[1] titles=1
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=stopped mq=0 entries=['01a296c9-6613-7123-9dbc-133359c69179'] main=2 live=0 live_calls=[] titles=1
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=stopped mq=0 entries=['01a296c9-6613-7123-9dbc-133359c69179'] main=2 live=0 live_calls=[] titles=1
+pid=301 resumes=3 recovered=0 busy=0 ok_without_report=3
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=stopped mq=0 entries=['01a296c9-6613-7123-9dbc-133359c69179'] main=2 live=0 live_calls=[] titles=1
+Single host: one recovery. Cold reopen after Stop: no new calls in 2.0s
+SYNTHETIC: applied the repository's Working SQL offline after durable Stop
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=working mq=0 entries=['01a296c9-6613-7123-9dbc-133359c69179'] main=2 live=0 live_calls=[] titles=1
+pid=317 resumes=1 recovered=1 busy=0 ok_without_report=0
+session=01a296c9-6559-7a41-8ec6-68aec35138b2 state=working mq=0 entries=['01a296c9-6613-7123-9dbc-133359c69179', '01a296c9-7683-72e0-9c2f-4c5dbd5a5c1b'] main=3 live=1 live_calls=[2] titles=1
+session=01a296c9-76c9-7ba3-81fc-421b131da561 state=working mq=0 entries=[] main=1 live=1 live_calls=[0] titles=1
+session=01a296c9-76c9-7ba3-81fc-421b131da561 state=working mq=0 entries=[] main=1 live=0 live_calls=[] titles=1
+pid=353 resumes=1 recovered=1 busy=0 ok_without_report=0
+session=01a296c9-76c9-7ba3-81fc-421b131da561 state=working mq=0 entries=['01a296c9-7777-7483-ab2e-66268eab9b40'] main=2 live=1 live_calls=[1] titles=1
+pid=371 resumes=1 recovered=1 busy=0 ok_without_report=0
+session=01a296c9-76c9-7ba3-81fc-421b131da561 state=working mq=0 entries=['01a296c9-7777-7483-ab2e-66268eab9b40', '01a296c9-77d3-7321-ae9f-584554658fc1'] main=3 live=2 live_calls=[1, 2] titles=1
+session=01a296c9-76c9-7ba3-81fc-421b131da561 state=working mq=0 entries=['01a296c9-7777-7483-ab2e-66268eab9b40', '01a296c9-77d3-7321-ae9f-584554658fc1'] main=3 live=1 live_calls=[1] titles=1
+COUNTEREXAMPLE: two live recovery requests for the same root across hosts
+=== durable_pending ===
+peri 5.9.1 sha256=3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239 quiet=2.0s
+session=01a296c9-8933-7090-a3b9-0ade259b9b05 initial=working original_request=1 mq=0
+pid=410 resumes=1 recovered=1 busy=0 ok_without_report=0
+blocked=1 acp=idle/error db=working mq_id=01a296c9-8a03-7352-9682-aedcba3fee9f new_history=0 recovery_calls=0
+pid=428 resumes=1 recovered=1 busy=0 ok_without_report=0
+blocked=2 acp=idle/error db=working mq_id=01a296c9-8a03-7352-9682-aedcba3fee9f new_history=0 recovery_calls=0
+pid=445 resumes=1 recovered=1 busy=0 ok_without_report=0
+blocked=3 acp=idle/error db=working mq_id=01a296c9-8a03-7352-9682-aedcba3fee9f new_history=0 recovery_calls=0
+pid=461 resumes=1 recovered=1 busy=0 ok_without_report=0
+unblocked db=working mq=0 history_id=01a296c9-8a03-7352-9682-aedcba3fee9f new_history=1 recovery_calls=1 quiet=2.0s
+=== durable_child ===
+peri SHA256 3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239
+natural: root=01a296c9-93bd-7983-a5d7-47b6fbc3bdc0, child=01a296c9-9bb8-7602-a9da-5ce19efa80c2, historical=01a296c9-93bd-7983-a5d7-47b6fbc3bdc0, target=01a296c9-93bd-7983-a5d7-47b6fbc3bdc0
+PASS natural: entries=2, observed MQ ids=1, history results=1, failures=0
+redirect: root=01a296c9-a3d8-7c93-827f-77e5f0d7796d, child=01a296c9-ac24-7052-8af5-65474dbbf782, historical=01a296c9-a3d8-7c93-827f-77e5f0d7796d, target=01a296c9-abef-7cc2-9794-336c157a7e2d
+PASS redirect: entries=3, observed MQ ids=2, history results=2, failures=0
+nested: root=01a296c9-b4fe-7272-8370-d2e20924b430, child=01a296c9-bd43-76e1-8acd-b01e2c07d9b9, historical=01a296c9-bd0c-7a01-9831-3ecf779d49dd, target=01a296c9-bd0c-7a01-9831-3ecf779d49dd
+PASS nested: entries=3, observed MQ ids=1, history results=2, failures=0
+missing: root=01a296c9-c5fe-7002-bcd9-6d964583c106, child=01a296c9-cdd0-7fb2-93ec-fb55c0a5fe29, historical=01a296c9-c5fe-7002-bcd9-6d964583c106, target=None
+PASS missing: entries=1, observed MQ ids=0, history results=0, failures=1
+outside: root=01a296c9-d46a-7f60-ba5d-ae5dcd1249f9, child=01a296c9-dc8d-7b43-8454-14a7e81b4209, historical=01a296c9-d46a-7f60-ba5d-ae5dcd1249f9, target=absent-target
+PASS outside: entries=1, observed MQ ids=0, history results=0, failures=1
