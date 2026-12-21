@@ -1,6 +1,7 @@
 //! SQLite 连接、只读 schema 探测、单库升级与安全错误分类。
 
 use super::database::SqliteSessionDatabase;
+use crate::sessions::DatabaseIdentityChanged;
 use anyhow::{Context, Result};
 use peri_acp_types::workspace::WorkspaceError;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -166,7 +167,7 @@ impl SqliteSessionDatabase {
         }
         let db_path = tokio::fs::canonicalize(&db_path).await?;
         let metadata = tokio::fs::symlink_metadata(&db_path).await?;
-        anyhow::ensure!(metadata.is_file(), "session database is not a regular file");
+        anyhow::ensure!(metadata.is_file(), DatabaseIdentityChanged);
         let identity = file_identity(&metadata);
         // 在 WAL/DDL 写入前识别未知 schema；已知旧库交给事务升级。
         if metadata.len() > 0 {
@@ -271,10 +272,13 @@ impl SqliteSessionDatabase {
     }
 
     async fn check_writer_path(path: &Path, identity: FileIdentity) -> Result<()> {
-        let metadata = tokio::fs::symlink_metadata(path).await?;
-        if file_identity(&metadata) != Some(identity) {
-            anyhow::bail!("session database file identity changed");
-        }
+        let metadata = tokio::fs::symlink_metadata(path)
+            .await
+            .context(DatabaseIdentityChanged)?;
+        anyhow::ensure!(
+            file_identity(&metadata) == Some(identity),
+            DatabaseIdentityChanged
+        );
         Ok(())
     }
 

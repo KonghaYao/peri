@@ -89,16 +89,34 @@ impl Resources {
 
 /// 写打开失败是否允许降级为只读打开。
 ///
-/// 这个过滤只在写打开走到版本判定（`schema::inspect`）时生效：不认识的 schema 不是
-/// 可恢复的占用，按类型化错误保持原样失败。写打开在版本判定之前就失败时（schema 锁
+/// 文件身份失配时不可按路径重试，避免读到替换库。不认识的 schema 也不是
+/// 可恢复的占用，按类型化错误保持原样失败。写打开在版本判定之前因占用失败时（schema 锁
 /// 被占、库文件或 WAL 侧车文件不可写），只读打开仅按读取兼容的列形状把关
 /// （`probe_load_meta_shape`），不再复查 `user_version`——由更新构建写入、列形状兼容
 /// 的库因此可能被只读读取；该读取不迁移也不写入，写入仍按 `ReadOnlyStore` 拒绝。
 /// 其余失败都只影响写入，历史仍可读。
 fn degradable_open_failure(error: &anyhow::Error) -> bool {
+    if error.is::<crate::sessions::DatabaseIdentityChanged>() {
+        return false;
+    }
     !matches!(
         error.downcast_ref::<WorkspaceError>(),
         Some(WorkspaceError::UnsupportedSchemaVersion { .. })
             | Some(WorkspaceError::UnsupportedDatabaseSchema)
     )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn identity_refusal_never_falls_back_to_a_readable_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("replacement.db");
+    let store = crate::sessions::SqliteThreadStore::try_new(&path)
+        .await
+        .unwrap();
+    store.close().await;
+    let error = anyhow::Error::new(crate::sessions::DatabaseIdentityChanged)
+        .context("opening session database");
+    assert!(Resources::open_read_only(&path, &error).await.is_none());
+    Resources::open_local_read_only(Some(path)).await.unwrap();
 }

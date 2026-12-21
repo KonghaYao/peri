@@ -194,7 +194,7 @@ async fn writer_rejects_directory_replaced_during_pool_creation() {
     let replacement = pending_wal(&path).await;
     let result =
         super::SqliteSessionDatabase::bind_writer(pool.clone(), path.clone(), identity).await;
-    assert!(result.is_err());
+    assert!(result.is_err_and(|error| error.is::<crate::sessions::DatabaseIdentityChanged>()));
     assert!(pool.is_closed());
     assert!(path.with_extension("db-wal").exists());
     replacement.close().await;
