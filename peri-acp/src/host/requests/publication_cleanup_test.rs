@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ use serde_json::json;
 use serial_test::serial;
 
 use crate::host::requests::tests::{HomeDirGuard, MockTransport};
-use crate::host::workspace::board_consumer_test_hook;
+use crate::host::workspace::board_consumer_test_hook::with_board_startup;
 use crate::host::AcpServerConfig;
 use crate::host::SessionState;
 use crate::provider::LlmProvider;
@@ -73,15 +73,8 @@ fn write_settings(target: &Path) {
 fn write_hanging_session_end_hook(target: &Path) {
     let claude = target.join(".claude");
     std::fs::create_dir_all(&claude).unwrap();
-    // 先留下启动标记，测试据此断言 SessionEnd 真的在飞、shutdown 走的是 5s 超时
-    // 未确认分支，而不是因为 hook 未启动而偶然通过。
-    let marker = target.join("session-end-started");
-    let release = target.join("release");
-    let command = format!(
-        "touch '{}'; while [ ! -f '{}' ]; do sleep 0.02; done",
-        marker.display(),
-        release.display()
-    );
+    // 记录真正进入 SessionEnd 的会话。使用 hook 的工作目录，避免将临时路径拼进 shell。
+    let command = "cat > session-end.json && while [ ! -f release ]; do sleep 0.02; done && touch session-end-finished";
     let settings = json!({
         "hooks": {
             "SessionEnd": [{
@@ -89,28 +82,12 @@ fn write_hanging_session_end_hook(target: &Path) {
                     "type": "command",
                     "command": command,
                     "async": true,
-                    "timeout": 10
+                    "timeout": 30
                 }]
             }]
         }
     });
     std::fs::write(claude.join("settings.json"), settings.to_string()).unwrap();
-}
-
-async fn base_config(tmp: &tempfile::TempDir, startup: &Path) -> AcpServerConfig {
-    let config = crate::host::requests::tests::make_peri_config_with_provider(
-        crate::host::requests::tests::make_provider_config("test", "openai", "key", "model"),
-    );
-    let provider = LlmProvider::from_config(&config).unwrap();
-    let mut cfg = crate::host::requests::tests::make_server_config(config, provider, tmp).await;
-    cfg.workspace_assembly = Some(crate::host::assemble::WorkspaceAssembly {
-        startup_cwd: startup.to_string_lossy().into_owned(),
-        bare: false,
-        drive_cron_tick: false,
-        mcp_profile: peri_middlewares::mcp::apps::McpCapabilityProfile::disabled(),
-        capabilities: Default::default(),
-    });
-    cfg
 }
 
 fn create_target(tmp: &tempfile::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -124,22 +101,24 @@ fn create_target(tmp: &tempfile::TempDir) -> (std::path::PathBuf, std::path::Pat
     (startup, target)
 }
 
-/// 真实 SQLite 门面 + 可控 fork 故障注入：捕获目标身份并在需要时让补偿失败/插入并发态。
-struct ForkFaults {
+/// 使用真实 SQLite 门面，记录初始化与 fork 的撤销，在需要时注入补偿失败或并发发布。
+struct PublicationFaults {
     target_id: Mutex<Option<ThreadId>>,
     abandoned: Mutex<Vec<ThreadId>>,
     fail_abandon: AtomicBool,
     inject_live_target: AtomicBool,
+    live_generation: OnceLock<u64>,
     shared: SharedSessionStates,
 }
 
-impl ForkFaults {
+impl PublicationFaults {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             target_id: Mutex::new(None),
             abandoned: Mutex::new(Vec::new()),
             fail_abandon: AtomicBool::new(false),
             inject_live_target: AtomicBool::new(false),
+            live_generation: OnceLock::new(),
             shared: Mutex::new(None),
         })
     }
@@ -159,10 +138,36 @@ impl ForkFaults {
 
 struct FaultResources {
     inner: Arc<dyn SessionResources>,
-    faults: Arc<ForkFaults>,
+    faults: Arc<PublicationFaults>,
 }
 
-macro_rules! forward_session_resources_except_fork {
+// 提交后误调 abandon 也会因 Conflict 而留下原稿。直接记录调用，避免快照断言漏报。
+struct ObservedInitialization {
+    inner: Arc<dyn SessionInitialization>,
+    faults: Arc<PublicationFaults>,
+}
+
+#[async_trait]
+impl SessionInitialization for ObservedInitialization {
+    fn thread_id(&self) -> &ThreadId {
+        self.inner.thread_id()
+    }
+
+    async fn commit_frozen(&self, frozen: &FrozenSnapshotBytes) -> SessionResourceResult<()> {
+        self.inner.commit_frozen(frozen).await
+    }
+
+    async fn abandon(self: Arc<Self>) -> SessionResourceResult<()> {
+        self.faults
+            .abandoned
+            .lock()
+            .unwrap()
+            .push(self.thread_id().clone());
+        self.inner.clone().abandon().await
+    }
+}
+
+macro_rules! forward_session_resources {
     ($( $method:ident ( $( $argument:ident : $kind:ty ),* ) -> $output:ty; )*) => {
         #[async_trait]
         impl SessionResources for FaultResources {
@@ -191,6 +196,16 @@ macro_rules! forward_session_resources_except_fork {
                 self.inner.$method($( $argument ),*).await
             })*
 
+            async fn begin_initialization(
+                &self,
+                draft: &NewSessionDraft,
+            ) -> SessionResourceResult<Arc<dyn SessionInitialization>> {
+                Ok(Arc::new(ObservedInitialization {
+                    inner: self.inner.begin_initialization(draft).await?,
+                    faults: self.faults.clone(),
+                }))
+            }
+
             async fn abandon_initialization(&self, id: &ThreadId) -> SessionResourceResult<()> {
                 self.faults.abandoned.lock().unwrap().push(id.clone());
                 if self.faults.fail_abandon.load(Ordering::Acquire) {
@@ -211,18 +226,16 @@ macro_rules! forward_session_resources_except_fork {
                     .unwrap()
                     .replace(fork.target.thread_id.clone());
                 if self.faults.inject_live_target.load(Ordering::Acquire) {
-                    let shared = self.faults.shared.lock().unwrap().clone();
-                    if let Some(sessions) = shared.and_then(|weak| weak.upgrade()) {
-                        let mut states = sessions.lock().await;
-                        states.insert(
-                            fork.target.thread_id.clone(),
-                            SessionState::view_only(
-                                fork.target.thread_id.clone(),
-                                fork.target.thread_id.clone(),
-                                fork.target.meta.cwd.clone(),
-                            ),
-                        );
-                    }
+                    let sessions = self.faults.shared.lock().unwrap().as_ref()
+                        .and_then(Weak::upgrade).expect("shared sessions must be live");
+                    let mut states = sessions.try_lock().expect("fork must not hold the live map while saving");
+                    let live = SessionState::view_only(
+                        fork.target.thread_id.clone(),
+                        fork.target.thread_id.clone(),
+                        fork.target.meta.cwd.clone(),
+                    );
+                    self.faults.live_generation.set(live.session_generation).unwrap();
+                    assert!(states.insert(fork.target.thread_id.clone(), live).is_none());
                 }
                 Ok(())
             }
@@ -230,14 +243,13 @@ macro_rules! forward_session_resources_except_fork {
     };
 }
 
-forward_session_resources_except_fork! {
+forward_session_resources! {
     inspect_availability(session: Option<&ThreadId>) -> SessionAvailability;
     resolve_workspace(cwd: &std::path::Path) -> ResolvedWorkspace;
     validate_session(id: &ThreadId, workspace: &ResolvedWorkspace) -> ();
     finish_close(id: &ThreadId) -> ();
     close_settlement(id: &ThreadId) -> CloseSettlement;
     create_session(input: &NewSession) -> ();
-    begin_initialization(draft: &NewSessionDraft) -> Arc<dyn SessionInitialization>;
     discard_incomplete_initialization(id: &ThreadId) -> ();
     adopt_legacy_session(id: &ThreadId, saved_cwd: &str, workspace: &ResolvedWorkspace, frozen: &FrozenSnapshotBytes) -> ();
     relink_unbound_session(id: &ThreadId) -> ResolvedWorkspace;
@@ -303,10 +315,10 @@ forward_session_resources_except_fork! {
     settle_retained_mq(thread_id: &ThreadId, reminders: &[peri_acp_types::session::RetainedReminder], rows: &[MqEntry]) -> ();
 }
 
-async fn fork_config(
+async fn publication_config(
     tmp: &tempfile::TempDir,
     startup: &Path,
-    faults: Arc<ForkFaults>,
+    faults: Arc<PublicationFaults>,
 ) -> AcpServerConfig {
     let config = crate::host::requests::tests::make_peri_config_with_provider(
         crate::host::requests::tests::make_provider_config("test", "openai", "key", "model"),
@@ -335,12 +347,15 @@ async fn create_source(
 ) -> (HashMap<String, SessionState>, String, Transport) {
     let transport: Transport = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
-    let created = crate::host::requests::handle_request(
-        "session/new",
-        &json!({"cwd": target.to_string_lossy()}),
-        cfg,
-        &mut sessions,
-        &transport,
+    let created = with_board_startup(
+        Ok(()),
+        crate::host::requests::handle_request(
+            "session/new",
+            &json!({"cwd": target.to_string_lossy()}),
+            cfg,
+            &mut sessions,
+            &transport,
+        ),
     )
     .await
     .expect("coordinator source session/new must succeed");
@@ -351,8 +366,47 @@ async fn create_source(
     (sessions, id, transport)
 }
 
-fn release_hook(target: &Path) {
+async fn release_hook(target: &Path, expected_id: &str) {
+    // 先取证再放行。迟到或属于源会话的 hook 都不能证明目标关闭时仍在飞。
+    let started = std::fs::read(target.join("session-end.json"));
+    let finished = target.join("session-end-finished");
+    let already_finished = finished.exists();
     std::fs::write(target.join("release"), "go").unwrap();
+    let input: serde_json::Value =
+        serde_json::from_slice(&started.expect("SessionEnd must start before the request returns"))
+            .unwrap();
+    assert_eq!(input["session_id"], expected_id);
+    assert!(!already_finished);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !finished.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("SessionEnd must exit after release");
+}
+
+fn assert_unregistered(cfg: &AcpServerConfig, id: &str) {
+    assert!(
+        cfg.session_manager.get_session(id).is_none(),
+        "leaked session {id}"
+    );
+    assert!(
+        !cfg.session_manager.caps_registry().contains_key(id),
+        "leaked caps for {id}"
+    );
+}
+
+fn assert_only_source(
+    cfg: &AcpServerConfig,
+    states: &HashMap<String, SessionState>,
+    source: &str,
+    target: &str,
+) {
+    assert!(states.contains_key(source));
+    assert!(cfg.session_manager.get_session(source).is_some());
+    assert!(!states.contains_key(target), "failed fork must not go live");
+    assert_unregistered(cfg, target);
 }
 
 #[tokio::test]
@@ -362,22 +416,24 @@ async fn session_new_consumer_startup_failure_preserves_error_and_committed_draf
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
     let _home = hermetic_home(&tmp);
-    let stub = board_consumer_test_hook::install();
-    stub.fail_next(INJECTED_CONSUMER_FAILURE);
 
-    let mut cfg = base_config(&tmp, &startup).await;
+    let faults = PublicationFaults::new();
+    let mut cfg = publication_config(&tmp, &startup, faults.clone()).await;
     cfg.reserved_root_session_id = true;
     let transport: Transport = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
-    let error = crate::host::requests::handle_request(
-        "session/new",
-        &json!({
-            "cwd": target.to_string_lossy(),
-            "_meta": {"peri.rootSessionId": RESERVED}
-        }),
-        &cfg,
-        &mut sessions,
-        &transport,
+    let error = with_board_startup(
+        Err(INJECTED_CONSUMER_FAILURE),
+        crate::host::requests::handle_request(
+            "session/new",
+            &json!({
+                "cwd": target.to_string_lossy(),
+                "_meta": {"peri.rootSessionId": RESERVED}
+            }),
+            &cfg,
+            &mut sessions,
+            &transport,
+        ),
     )
     .await
     .expect_err("session/new must fail on the injected consumer startup failure");
@@ -393,6 +449,11 @@ async fn session_new_consumer_startup_failure_preserves_error_and_committed_draf
     );
     assert_ne!(error.code, -32010, "must not report the cleanup conflict");
     assert!(sessions.is_empty(), "failed publication must not go live");
+    assert_unregistered(&cfg, RESERVED);
+    assert!(
+        faults.abandoned().is_empty(),
+        "must not abandon a committed draft"
+    );
     let snapshot = cfg
         .session_resources
         .load_session_snapshot(&RESERVED.to_owned())
@@ -413,30 +474,27 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
     let (startup, target) = create_target(&tmp);
     write_hanging_session_end_hook(&target);
     let _home = hermetic_home(&tmp);
-    let stub = board_consumer_test_hook::install();
-    stub.fail_next(INJECTED_CONSUMER_FAILURE);
 
-    let mut cfg = base_config(&tmp, &startup).await;
+    let faults = PublicationFaults::new();
+    let mut cfg = publication_config(&tmp, &startup, faults.clone()).await;
     cfg.reserved_root_session_id = true;
     let transport: Transport = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
-    let result = crate::host::requests::handle_request(
-        "session/new",
-        &json!({
-            "cwd": target.to_string_lossy(),
-            "_meta": {"peri.rootSessionId": RESERVED}
-        }),
-        &cfg,
-        &mut sessions,
-        &transport,
+    let result = with_board_startup(
+        Err(INJECTED_CONSUMER_FAILURE),
+        crate::host::requests::handle_request(
+            "session/new",
+            &json!({
+                "cwd": target.to_string_lossy(),
+                "_meta": {"peri.rootSessionId": RESERVED}
+            }),
+            &cfg,
+            &mut sessions,
+            &transport,
+        ),
     )
     .await;
-    release_hook(&target);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        target.join("session-end-started").exists(),
-        "SessionEnd hook must have started so shutdown times out unconfirmed"
-    );
+    release_hook(&target, RESERVED).await;
     let error = result.expect_err("session/new must fail on the injected consumer startup failure");
 
     assert_eq!(error.code, -32603, "{error:?}");
@@ -449,6 +507,11 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
         "shutdown failure must not mask the original error: {error:?}"
     );
     assert!(sessions.is_empty());
+    assert_unregistered(&cfg, RESERVED);
+    assert!(
+        faults.abandoned().is_empty(),
+        "must not abandon a committed draft"
+    );
     let snapshot = cfg
         .session_resources
         .load_session_snapshot(&RESERVED.to_owned())
@@ -463,29 +526,23 @@ async fn handle_fork_shutdown_unconfirmed_preserves_original_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
     write_hanging_session_end_hook(&target);
-    let home_a = tmp.path().join("home-a");
-    std::fs::create_dir(&home_a).unwrap();
-    let _home_a = HomeDirGuard::set(&home_a);
-    let faults = ForkFaults::new();
-    let cfg = fork_config(&tmp, &startup, faults.clone()).await;
-    let stub = board_consumer_test_hook::install();
+    let _home = hermetic_home(&tmp);
+    let faults = PublicationFaults::new();
+    let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (mut sessions, source, transport) = create_source(&cfg, &target).await;
 
-    stub.fail_next(INJECTED_CONSUMER_FAILURE);
-    let result = crate::host::requests::handle_request(
-        "session/fork",
-        &json!({"sessionId": source}),
-        &cfg,
-        &mut sessions,
-        &transport,
+    let result = with_board_startup(
+        Err(INJECTED_CONSUMER_FAILURE),
+        crate::host::requests::handle_request(
+            "session/fork",
+            &json!({"sessionId": source}),
+            &cfg,
+            &mut sessions,
+            &transport,
+        ),
     )
     .await;
-    release_hook(&target);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        target.join("session-end-started").exists(),
-        "SessionEnd hook must have started so shutdown times out unconfirmed"
-    );
+    release_hook(&target, &faults.target_id()).await;
     let error = result.expect_err("fork must fail on the injected consumer startup failure");
 
     assert_eq!(error.code, -32603, "{error:?}");
@@ -497,12 +554,12 @@ async fn handle_fork_shutdown_unconfirmed_preserves_original_error() {
         !error.message.contains("did not confirm shutdown"),
         "shutdown failure must not mask the original error: {error:?}"
     );
-    assert!(sessions.contains_key(&source));
     assert!(
         faults.abandoned().is_empty(),
         "unconfirmed drain must skip abandon"
     );
     let target_id = faults.target_id();
+    assert_only_source(&cfg, &sessions, &source, &target_id);
     let snapshot = cfg
         .session_resources
         .load_session_snapshot(&target_id)
@@ -516,22 +573,21 @@ async fn handle_fork_shutdown_unconfirmed_preserves_original_error() {
 async fn handle_fork_abandon_failure_preserves_original_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    let home_a = tmp.path().join("home-a");
-    std::fs::create_dir(&home_a).unwrap();
-    let _home_a = HomeDirGuard::set(&home_a);
-    let faults = ForkFaults::new();
+    let _home = hermetic_home(&tmp);
+    let faults = PublicationFaults::new();
     faults.fail_abandon.store(true, Ordering::Release);
-    let cfg = fork_config(&tmp, &startup, faults.clone()).await;
-    let stub = board_consumer_test_hook::install();
+    let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (mut sessions, source, transport) = create_source(&cfg, &target).await;
 
-    stub.fail_next(INJECTED_CONSUMER_FAILURE);
-    let error = crate::host::requests::handle_request(
-        "session/fork",
-        &json!({"sessionId": source}),
-        &cfg,
-        &mut sessions,
-        &transport,
+    let error = with_board_startup(
+        Err(INJECTED_CONSUMER_FAILURE),
+        crate::host::requests::handle_request(
+            "session/fork",
+            &json!({"sessionId": source}),
+            &cfg,
+            &mut sessions,
+            &transport,
+        ),
     )
     .await
     .expect_err("fork must fail on the injected consumer startup failure");
@@ -546,15 +602,14 @@ async fn handle_fork_abandon_failure_preserves_original_error() {
         "abandon failure must not mask the original error: {error:?}"
     );
     let target_id = faults.target_id();
+    assert_only_source(&cfg, &sessions, &source, &target_id);
     assert_eq!(faults.abandoned(), vec![target_id.clone()]);
-    assert!(sessions.contains_key(&source));
-    assert!(
-        cfg.session_resources
-            .load_session_snapshot(&target_id)
-            .await
-            .is_ok(),
-        "failed abandon leaves the target row for explicit recovery"
-    );
+    let snapshot = cfg
+        .session_resources
+        .load_session_snapshot(&target_id)
+        .await
+        .expect("failed abandon must leave the target recoverable");
+    assert!(matches!(snapshot.frozen, FrozenState::Present(_)));
 }
 
 #[tokio::test]
@@ -563,30 +618,24 @@ async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
     write_hanging_session_end_hook(&target);
-    let home_a = tmp.path().join("home-a");
-    std::fs::create_dir(&home_a).unwrap();
-    let _home_a = HomeDirGuard::set(&home_a);
-    let faults = ForkFaults::new();
-    let cfg = fork_config(&tmp, &startup, faults.clone()).await;
-    let stub = board_consumer_test_hook::install();
+    let _home = hermetic_home(&tmp);
+    let faults = PublicationFaults::new();
+    let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    stub.fail_next(INJECTED_CONSUMER_FAILURE);
-    let result = crate::host::requests::session_lifecycle::handle_fork_shared(
-        &json!({"sessionId": source}),
-        &cfg,
-        &sessions,
-        &transport,
+    let result = with_board_startup(
+        Err(INJECTED_CONSUMER_FAILURE),
+        crate::host::requests::session_lifecycle::handle_fork_shared(
+            &json!({"sessionId": source}),
+            &cfg,
+            &sessions,
+            &transport,
+        ),
     )
     .await;
-    release_hook(&target);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        target.join("session-end-started").exists(),
-        "SessionEnd hook must have started so shutdown times out unconfirmed"
-    );
+    release_hook(&target, &faults.target_id()).await;
     let error = result.expect_err("shared fork must fail on the injected consumer startup failure");
 
     assert_eq!(error.code, -32603, "{error:?}");
@@ -598,12 +647,12 @@ async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
         !error.message.contains("did not confirm shutdown"),
         "shutdown failure must not mask the original error: {error:?}"
     );
-    assert!(sessions.lock().await.contains_key(&source));
     assert!(
         faults.abandoned().is_empty(),
         "unconfirmed drain must skip abandon"
     );
     let target_id = faults.target_id();
+    assert_only_source(&cfg, &*sessions.lock().await, &source, &target_id);
     let snapshot = cfg
         .session_resources
         .load_session_snapshot(&target_id)
@@ -617,23 +666,22 @@ async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
 async fn handle_fork_shared_abandon_failure_preserves_original_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    let home_a = tmp.path().join("home-a");
-    std::fs::create_dir(&home_a).unwrap();
-    let _home_a = HomeDirGuard::set(&home_a);
-    let faults = ForkFaults::new();
+    let _home = hermetic_home(&tmp);
+    let faults = PublicationFaults::new();
     faults.fail_abandon.store(true, Ordering::Release);
-    let cfg = fork_config(&tmp, &startup, faults.clone()).await;
-    let stub = board_consumer_test_hook::install();
+    let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    stub.fail_next(INJECTED_CONSUMER_FAILURE);
-    let error = crate::host::requests::session_lifecycle::handle_fork_shared(
-        &json!({"sessionId": source}),
-        &cfg,
-        &sessions,
-        &transport,
+    let error = with_board_startup(
+        Err(INJECTED_CONSUMER_FAILURE),
+        crate::host::requests::session_lifecycle::handle_fork_shared(
+            &json!({"sessionId": source}),
+            &cfg,
+            &sessions,
+            &transport,
+        ),
     )
     .await
     .expect_err("shared fork must fail on the injected consumer startup failure");
@@ -648,15 +696,14 @@ async fn handle_fork_shared_abandon_failure_preserves_original_error() {
         "abandon failure must not mask the original error: {error:?}"
     );
     let target_id = faults.target_id();
+    assert_only_source(&cfg, &*sessions.lock().await, &source, &target_id);
     assert_eq!(faults.abandoned(), vec![target_id.clone()]);
-    assert!(sessions.lock().await.contains_key(&source));
-    assert!(
-        cfg.session_resources
-            .load_session_snapshot(&target_id)
-            .await
-            .is_ok(),
-        "failed abandon leaves the target row for explicit recovery"
-    );
+    let snapshot = cfg
+        .session_resources
+        .load_session_snapshot(&target_id)
+        .await
+        .expect("failed abandon must leave the target recoverable");
+    assert!(matches!(snapshot.frozen, FrozenState::Present(_)));
 }
 
 /// fork 补偿使用 `abandon_initialization`（整条删除目标行），不会落入 committed-frozen Conflict。
@@ -665,22 +712,21 @@ async fn handle_fork_shared_abandon_failure_preserves_original_error() {
 async fn handle_fork_shared_attach_failure_deletes_fork_target_row() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    let home_a = tmp.path().join("home-a");
-    std::fs::create_dir(&home_a).unwrap();
-    let _home_a = HomeDirGuard::set(&home_a);
-    let faults = ForkFaults::new();
-    let cfg = fork_config(&tmp, &startup, faults.clone()).await;
-    let stub = board_consumer_test_hook::install();
+    let _home = hermetic_home(&tmp);
+    let faults = PublicationFaults::new();
+    let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    stub.fail_next(INJECTED_CONSUMER_FAILURE);
-    let error = crate::host::requests::session_lifecycle::handle_fork_shared(
-        &json!({"sessionId": source}),
-        &cfg,
-        &sessions,
-        &transport,
+    let error = with_board_startup(
+        Err(INJECTED_CONSUMER_FAILURE),
+        crate::host::requests::session_lifecycle::handle_fork_shared(
+            &json!({"sessionId": source}),
+            &cfg,
+            &sessions,
+            &transport,
+        ),
     )
     .await
     .expect_err("shared fork must fail on the injected consumer startup failure");
@@ -695,15 +741,19 @@ async fn handle_fork_shared_attach_failure_deletes_fork_target_row() {
         "{error:?}"
     );
     let target_id = faults.target_id();
+    assert_only_source(&cfg, &*sessions.lock().await, &source, &target_id);
     assert_eq!(faults.abandoned(), vec![target_id.clone()]);
+    let Err(missing) = cfg
+        .session_resources
+        .load_session_snapshot(&target_id)
+        .await
+    else {
+        panic!("successful fork compensation must delete the target row");
+    };
     assert!(
-        cfg.session_resources
-            .load_session_snapshot(&target_id)
-            .await
-            .is_err(),
-        "successful fork compensation must delete the target row"
+        matches!(missing.kind(), SessionResourceErrorKind::NotFound),
+        "{missing:?}"
     );
-    assert!(sessions.lock().await.contains_key(&source));
 }
 
 #[tokio::test]
@@ -711,23 +761,23 @@ async fn handle_fork_shared_attach_failure_deletes_fork_target_row() {
 async fn handle_fork_shared_live_conflict_preserves_retry_error_when_abandon_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    let home_a = tmp.path().join("home-a");
-    std::fs::create_dir(&home_a).unwrap();
-    let _home_a = HomeDirGuard::set(&home_a);
-    let faults = ForkFaults::new();
+    let _home = hermetic_home(&tmp);
+    let faults = PublicationFaults::new();
     faults.fail_abandon.store(true, Ordering::Release);
     faults.inject_live_target.store(true, Ordering::Release);
-    let cfg = fork_config(&tmp, &startup, faults.clone()).await;
-    let _stub = board_consumer_test_hook::install();
+    let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (sessions, source, transport) = create_source(&cfg, &target).await;
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let error = crate::host::requests::session_lifecycle::handle_fork_shared(
-        &json!({"sessionId": source}),
-        &cfg,
-        &sessions,
-        &transport,
+    let error = with_board_startup(
+        Ok(()),
+        crate::host::requests::session_lifecycle::handle_fork_shared(
+            &json!({"sessionId": source}),
+            &cfg,
+            &sessions,
+            &transport,
+        ),
     )
     .await
     .expect_err("concurrently live target must reject the fork");
@@ -741,10 +791,12 @@ async fn handle_fork_shared_live_conflict_preserves_retry_error_when_abandon_fai
     );
     let target_id = faults.target_id();
     assert_eq!(faults.abandoned(), vec![target_id.clone()]);
+    assert_unregistered(&cfg, &target_id);
     let states = sessions.lock().await;
     assert!(states.contains_key(&source));
-    assert!(
-        states.contains_key(&target_id),
-        "cleanup must not remove the concurrently published live target"
-    );
+    let live = states
+        .get(&target_id)
+        .expect("concurrently published target must survive");
+    assert!(live.is_view_only());
+    assert_eq!(Some(&live.session_generation), faults.live_generation.get());
 }
