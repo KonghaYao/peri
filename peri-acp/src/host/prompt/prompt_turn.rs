@@ -300,11 +300,7 @@ pub(super) async fn run_prompt_attempt(
                 .attach_attempt(&run.ticket, cancel.clone())
                 .await
             {
-                return Ok(outcome::PromptOutcome {
-                    response: Value::Null,
-                    unstarted: true,
-                    execution_binding: None,
-                });
+                return Ok(outcome::PromptOutcome::unstarted(Value::Null));
             }
             run.ticket.clone()
         }
@@ -367,11 +363,11 @@ pub(super) async fn run_prompt_attempt(
             )
             .await;
         input_attempt_guard.disarm();
-        return Ok(outcome::PromptOutcome {
-            response: prompt_wire_response(None, executor::PromptStopReason::Cancelled, 0)?,
-            unstarted: true,
-            execution_binding: None,
-        });
+        return Ok(outcome::PromptOutcome::unstarted(prompt_wire_response(
+            None,
+            executor::PromptStopReason::Cancelled,
+            0,
+        )?));
     };
     // activation 监听器必须在移交正文**之前**建立：它是可失败的启动步骤，
     // 失败时 Host 仍持有有效上下文，下一次使用不受影响。
@@ -387,6 +383,7 @@ pub(super) async fn run_prompt_attempt(
     let (
         cwd,
         history_payloads,
+        recovering_child,
         _handoff_guard,
         thread_id,
         frozen,
@@ -447,6 +444,7 @@ pub(super) async fn run_prompt_attempt(
         (
             state.cwd.clone(),
             history_payloads,
+            state.recovery_settlement_pending,
             handoff_guard,
             state.thread_id.clone(),
             state.frozen.clone(),
@@ -471,6 +469,8 @@ pub(super) async fn run_prompt_attempt(
     // 不再预构整段 `BaseMessage` 投影：执行器只在 keepgoing 短路或命中
     // slash 命令时按需派生（S2 命令识别前置）。
     let is_empty = history_payloads.is_empty();
+    let replies = recovering_child
+        .then(|| peri_agent::session::subagent::ChildRunReplies::capture_active(&history_payloads));
     // 交互 endpoint：session 级路由按**本轮正在使用的 transport** 发布当前轮
     // endpoint（guard 在轮末 / 提前返回时清除）；没有 session 环境（无工作区
     // 装配的退化会话）时才回落到本轮固定 broker。
@@ -779,6 +779,7 @@ pub(super) async fn run_prompt_attempt(
     let compact_committed =
         result.history_replaced_by_compaction && !result.persistence_inconsistent;
     let execution_binding = result.execution_binding.clone();
+    let child_output = outcome::recovered_child_output(replies, &result);
     let response = finish_prompt_turn(
         sessions,
         &session_id,
@@ -795,6 +796,7 @@ pub(super) async fn run_prompt_attempt(
         response,
         unstarted: false,
         execution_binding,
+        child_output,
     })
 }
 

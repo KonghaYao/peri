@@ -631,10 +631,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         }
     }
 
-    // Extract AgentPool from session, wrap in Arc<Mutex> for
-    // in-place modification inside executor.
-    //
-    // 取出必须在 prompt lock 之内：continuation 与用户 prompt 共用同一把
+    // 取出 AgentPool 必须在 prompt lock 之内：continuation 与用户 prompt 共用同一把
     // per-session 锁，若在锁外取出，并发的用户 prompt 会取走被 `mem::replace`
     // 换出的空池并先行归还，导致两轮共享同一缓存的两个池实例互相覆盖、
     // 缓存丢失（跨轮次热缓存是本池的核心价值）。归还仍在锁内（函数末尾）。
@@ -660,13 +657,14 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         Some(completion.clone()),
     )
     .await;
-    let (result, prediction_execution, unstarted) = match outcome {
+    let (result, prediction_execution, unstarted, child_output) = match outcome {
         Ok(outcome) => (
             Ok(outcome.response),
             outcome.execution_binding,
             outcome.unstarted,
+            outcome.child_output,
         ),
-        Err(error) => (Err(error), None, false),
+        Err(error) => (Err(error), None, false, None),
     };
 
     // Attachment was superseded or the user stopped a deferred read before handoff.
@@ -802,7 +800,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 sessions,
                 &prompt_session_id,
                 &delivery,
-                super::recovery::turn_outcome(&result),
+                super::recovery::turn_outcome(&result, child_output.as_deref()),
             )
             .await;
         }

@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use peri_acp_types::store::PersistedPayload;
+
 use crate::agent::react::AgentOutput;
 use crate::messages::{BaseMessage, MessageId};
 use crate::session::{MessageTranscript, Session, TranscriptEntry};
@@ -32,14 +34,24 @@ fn own_messages(transcript: &MessageTranscript) -> impl DoubleEndedIterator<Item
 }
 
 /// Stable IDs distinguish previous executions even when compaction removes or reorders entries.
-pub(super) struct ChildRunReplies {
+pub struct ChildRunReplies {
     prior_ai: HashSet<MessageId>,
 }
 
 impl ChildRunReplies {
     pub(super) fn capture(transcript: &MessageTranscript) -> Self {
+        Self::capture_messages(own_messages(transcript))
+    }
+
+    /// 冷恢复的有效快照包含冻结的祖先区和本线程历史。两者的旧 AI 都不能成为本轮结果。
+    #[must_use]
+    pub fn capture_active(payloads: &[PersistedPayload]) -> Self {
+        Self::capture_messages(payloads.iter().filter_map(PersistedPayload::as_message))
+    }
+
+    fn capture_messages<'a>(messages: impl Iterator<Item = &'a BaseMessage>) -> Self {
         Self {
-            prior_ai: own_messages(transcript)
+            prior_ai: messages
                 .filter(|message| matches!(message, BaseMessage::Ai { .. }))
                 .map(BaseMessage::id)
                 .collect(),
@@ -47,9 +59,22 @@ impl ChildRunReplies {
     }
 
     pub(super) fn latest_text(&self, transcript: &MessageTranscript) -> String {
-        last_ai_text(own_messages(transcript).filter(|message| {
-            !self.prior_ai.contains(&message.id()) && !transcript.flags(message.id()).excluded
-        }))
+        self.latest_new_text(
+            own_messages(transcript).filter(|message| !transcript.flags(message.id()).excluded),
+        )
+    }
+
+    /// 仅接受持久化屏障后的有效快照，已排除条目不会出现在其中。
+    #[must_use]
+    pub fn latest_active_text(&self, payloads: &[PersistedPayload]) -> String {
+        self.latest_new_text(payloads.iter().filter_map(PersistedPayload::as_message))
+    }
+
+    fn latest_new_text<'a>(
+        &self,
+        messages: impl DoubleEndedIterator<Item = &'a BaseMessage>,
+    ) -> String {
+        last_ai_text(messages.filter(|message| !self.prior_ai.contains(&message.id())))
     }
 }
 

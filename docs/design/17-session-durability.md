@@ -50,6 +50,10 @@
 
 child 终态、工作意图、原目标 MQ 的结果和适用的接收方意图由后端原子结算。重复或迟到回调以稳定身份核对，已经写下的终态优先。没有结果的终态使用单独的原子端口；无法确定提交结果时保留不确定性。[资源端口](../../peri-acp-types/src/session_resources/session_resources.rs) · [嵌套恢复测试](../../peri-acp/src/host/recovery_parent_binding_test.rs)
 
+冷恢复的 child 成功结束且持久化一致时，结果通知在 `result` 中携带本轮最后一条非空 AI 正文。执行前记下有效历史中已有的 AI 消息 ID（含冻结的继承区），执行后在已提交的有效历史中倒序查找新增 ID，只拼接文本块并去除首尾空白。这样即使 Compact 移除了前缀，也不会把保留下来的旧回复当成本轮结果。收件人仍取已核验的 `completion_target`。
+
+取消、失败、达到上限或无新正文时，保留终止事实和子线程引用。完整结果超过提醒正文、持久化 JSON 或模型编码的限制时，通知标记 `result_omitted: too_large`，供父级按原线程回查。此时不能保证父模型直接读到子结果。重复恢复可触发多次模型请求，验收比较的是同一份持久结果和父级对它的使用。[通知边界测试](../../peri-acp/src/host/recovery_result_test.rs) · [父子进程中断测试](../../peri-tui/tests/session_recovery_process/family.rs)
+
 ### 5.4 Stop
 
 显式 Stop 与准入共用协调；取消范围按已登记的父子取消策略计算。停止不撤销已提交历史，尚未移交的 MQ 消息留待显式继续。

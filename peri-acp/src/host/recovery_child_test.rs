@@ -271,6 +271,10 @@ async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
     );
     let body = crate::host::requests::tests::recovery_tests::reminder_body(&notices[0]);
     assert!(body.contains("child-b"), "通知必须指明来源 thread：{body}");
+    assert!(
+        body.contains("\nresult:\nrecovered\n"),
+        "父级须直接读到本轮模型回复，不能只收到回查指针：{body}"
+    );
     // child 的收尾是 durable 的：正常结束后不再有自动续跑意图。
     let meta = settled_meta(&harness, "child-b").await;
     assert_eq!(

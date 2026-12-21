@@ -98,6 +98,10 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
         .find(|task| task["task_id"] == "child-b")
         .expect("父 session/bg-tasks 必须包含恢复 child");
     assert_ne!(task["status"], "running", "投影不得停留在 running");
+    assert_eq!(
+        task["output_preview"], "recovered",
+        "父任务预览取本轮子回复"
+    );
 }
 
 /// 同一恢复投递重复登记是 no-op：父任务与 Started 事件都只有一个。
