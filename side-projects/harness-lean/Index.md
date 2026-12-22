@@ -88,6 +88,7 @@
 | 27、28 | 最小唯一字面替换与双向上下文 | [Literal](H32/Literal.lean) |
 | 29、30、31 | 调度、窗口合并、全替换与等长单调路径最优性 | [Literal](H32/Literal.lean) · [Duel](H32/Duel.lean) |
 | 33 | 按需锚点、组内校验、两种独立策略的[13 个场景](H32/report.md)和[费用](H32/Optimal.md) | [Duel](H32/Duel.lean) |
+| 34 | [批量失效、整段平移与 13 个场景复核](H32/report.md) | [旧锚点](H32/AnchorShift.lean) · [整段](H32/BlockShift.lean) · [恢复费用](H32/Shift.lean) |
 | 1、2、4 | 精确定位、分段替换、Peri 的匹配与文件流量 | [Model](H32/Model.lean) |
 | 3、10、12、16 | 写后读取、前写影响与下一笔最小代价 | [History](H32/History.lean) |
 | 5–9、13 | 跨写调度、计量、累计输入与误差 | [Cost](H32/Cost.lean) · [Tokens](H32/Tokens.lean) |
@@ -135,4 +136,4 @@ python3 -B scripts/long_context.py
 
 [队列实验](scripts/queue_safety.py)也需要 rustc。在完整工作树构建 AgentKernel 后运行 `python3 -B scripts/queue_safety.py`，检查 Rust 选择片段、SQLite 事务和 14 项 Lean 输出，含错误准入与同水位复用的反例。
 
-先用 `lake build H32.Flow` 单独构建编辑方法与读写流程，用 [python3 -B scripts/edit_methods.py](scripts/edit_methods.py) 核对跨轮状态和回执。构建 H32 后，用 [python3 -B scripts/edit_batch.py](scripts/edit_batch.py) 核对严格和部分成功两种语义，用 [python3 -B scripts/edit_matrix.py](scripts/edit_matrix.py) 核对定位和计量。运行 [python3 -B scripts/edit_duel.py](scripts/edit_duel.py) 独立验证字面请求、顺序、观察点和标签费用。另见[可选的 Rust 与其他编辑协议对照](H32/Experiments.md)。
+先用 `lake build H32.Flow` 单独构建编辑方法与读写流程，用 [python3 -B scripts/edit_methods.py](scripts/edit_methods.py) 核对跨轮状态和回执。构建 H32 后，用 [python3 -B scripts/edit_batch.py](scripts/edit_batch.py) 核对严格和部分成功两种语义，用 [python3 -B scripts/edit_matrix.py](scripts/edit_matrix.py) 核对定位和计量。运行 [python3 -B scripts/edit_duel.py](scripts/edit_duel.py) 独立验证字面请求、顺序、观察点和标签费用。用 [python3 -B scripts/edit_shift.py](scripts/edit_shift.py) 对照前写后的对象、坐标、整段匹配与分段计价。另见[可选的 Rust 与其他编辑协议对照](H32/Experiments.md)。
