@@ -1,6 +1,6 @@
 # H32　从实际发送的字段推导 token 分界
 
-[14 种方案总表](report.md)比较新增 token。独立多写与写后再读采用同一组字段，但付固定开销的次数不同。[Fields.lean](Fields.lean)按字段出现次数构造交换，[Thresholds.lean](Thresholds.lean)在这些交换上证明交叉点。公式是编码模型的结论，不预设厂商模型的分词方式。
+[15 种方案总表](report.md)比较新增 token。独立多写与写后再读采用同一组字段，但付固定开销的次数不同。[Fields.lean](Fields.lean)按字段出现次数构造交换，[Thresholds.lean](Thresholds.lean)在这些交换上证明交叉点。公式是编码模型的结论，不预设厂商模型的分词方式。
 
 ## 从字段到交换
 
@@ -19,6 +19,14 @@ U_C=R+n(f_C+o+v+2u).
 $$
 
 `separate_sum` 与 `baseline` 从逐次交换求和得到这一等式。下文用 $K=f_C+2u$，$J=K+o$。定位时上下文与行内未改正文可以在不同方案中覆盖同一段文字。在同一个方案中没有对同一份已发出的文字重复收费。
+
+**Batch Exact。** 同一初稿保留每项的旧文和新文，固定头由全部请求项共用。若每项发送单份定位上下文 $u_B$ 两次，另付操作标记 $a_B$，则
+
+$$
+U_B=R+d_B+f_B+n(o+v+2u_B+a_B).
+$$
+
+$d_B$ 计读到版本凭据的额外长度，$f_B$ 计含版本的固定写头与成功回执。字段展开见 [BatchFields.lean](BatchFields.lean)。[对照表](BatchCompare.md)还给出整批失败重传、按版本分轮及单方免读时的分界。
 
 ## 旧文与新文何时消去
 

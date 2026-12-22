@@ -91,12 +91,17 @@
 | H32.8 | [任意非负代价下的比较](H32/Meter.md) | [Meter](H32/Meter.lean) |
 | H32.9 | [合批、逐写与回读的 token 分界](H32/Protocols.md) | [Protocols](H32/Protocols.lean) |
 | H32.10 | [前写制造歧义、失败与重试](H32/Impact.md) | [Impact](H32/Impact.lean) |
-| H32.11 | [14 种编辑的字段分解与整数分界](H32/Fields.md) | [Fields](H32/Fields.lean) · [Thresholds](H32/Thresholds.lean) |
+| H32.11 | [基础编码的字段分解与整数分界](H32/Fields.md) | [Fields](H32/Fields.lean) · [Thresholds](H32/Thresholds.lean) |
 | H32.12 | [前写改变定位后五条路径的费用](H32/Reprice.md) | [Reprice](H32/Reprice.lean) |
 | H32.13 | [字段相加与完整消息的误差界](H32/Residual.md) | [Residual](H32/Residual.lean) |
-| H32.14 | [14 种方式的合格候选、并列与空集](H32/Optimal.md) | [Optimal](H32/Optimal.lean) |
+| H32.14 | [15 种方式的合格候选、并列与空集](H32/Optimal.md) | [Optimal](H32/Optimal.lean) |
 | H32.15 | [独立多写、顺次写和逐次回读的最优区域](H32/Optimal.md) | [Envelope](H32/Envelope.lean) |
 | H32.16 | [首次写入改变后续匹配时的最优路径](H32/Optimal.md) | [PostChoice](H32/PostChoice.lean) |
+| H32.17 | [同快照唯一匹配与完整原文分区](H32/Batch.md) | [BatchResolve](H32/BatchResolve.lean) |
+| H32.18 | [单文件原子发布、并发重放与丢失回执](H32/Batch.md) | [BatchCommit](H32/BatchCommit.lean) · [BatchExecution](H32/BatchExecution.lean) |
+| H32.19 | [15 类编辑的三场景执行和逐项费用分界](H32/BatchCompare.md) | [BatchCases](H32/BatchCases.lean) · [BatchFields](H32/BatchFields.lean) |
+| H32.20 | [四方最优区域与首写后最低价](H32/Optimal.md) | [BatchEnvelope](H32/BatchEnvelope.lean) · [BatchPost](H32/BatchPost.lean) |
+| H32.21 | [整批失败重传与首次失优次数](H32/BatchCompare.md) | [BatchRetry](H32/BatchRetry.lean) |
 
 ## 复验
 
@@ -138,4 +143,6 @@ python3 -B scripts/long_context.py
 
 [队列实验](scripts/queue_safety.py)也需要 rustc。在完整工作树构建 AgentKernel 后运行 `python3 -B scripts/queue_safety.py`，检查 Rust 选择片段、SQLite 事务和 14 项 Lean 输出，含错误准入与同水位复用的反例。
 
-构建 H32 后运行 [python3 -B scripts/edit_matrix.py --details](scripts/edit_matrix.py) 和 [python3 -B scripts/edit_peri.py](scripts/edit_peri.py)。第一项需要 Python 3.10 以上，第二项还需 rustc。[Codex 对照](scripts/edit_codex.py)可使用独立 apply_patch 或[指定的上游目录](H32/Codex.md)。[Hashline 对照](scripts/edit_hashline.py)另需[两个固定版本文件](H32/Hashline.md)。外部版本仅用于可选实证，Lean 构建不依赖外部源码。
+构建 H32 后运行 [python3 -B scripts/edit_batch.py --peri](scripts/edit_batch.py)，核对批次定位、提交前后中断、竞争、重放与现行逐项 Edit。省略 `--peri` 可单独运行 Lean 与 Python 对照。详见[样本、反例及适用边界](H32/Batch.md)。
+
+另可运行 [python3 -B scripts/edit_matrix.py --details](scripts/edit_matrix.py) 和 [python3 -B scripts/edit_peri.py](scripts/edit_peri.py)。第一项需要 Python 3.10 以上，第二项还需 rustc。[Codex 对照](scripts/edit_codex.py)可使用独立 apply_patch 或[指定的上游目录](H32/Codex.md)。[Hashline 对照](scripts/edit_hashline.py)另需[两个固定版本文件](H32/Hashline.md)。外部版本仅用于可选实证，Lean 构建不依赖外部源码。

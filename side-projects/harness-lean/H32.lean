@@ -16,3 +16,11 @@ import H32.Residual
 import H32.Optimal
 import H32.Envelope
 import H32.PostChoice
+import H32.BatchResolve
+import H32.BatchCommit
+import H32.BatchFields
+import H32.BatchExecution
+import H32.BatchEnvelope
+import H32.BatchPost
+import H32.BatchCases
+import H32.BatchRetry

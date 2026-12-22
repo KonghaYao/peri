@@ -10,12 +10,12 @@ open Fields Tokens
 
 inductive Method where
   | claude | peri | replaceAll | span | codex | row | snapshot
-  | aider | git | lsp | whole | regex | ast | sloppy
+  | aider | git | lsp | whole | regex | ast | sloppy | batchExact
   deriving Repr, DecidableEq
 
 def methods : List Method :=
   [.claude, .peri, .replaceAll, .span, .codex, .row, .snapshot,
-   .aider, .git, .lsp, .whole, .regex, .ast, .sloppy]
+   .aider, .git, .lsp, .whole, .regex, .ast, .sloppy, .batchExact]
 
 theorem covered (m : Method) : m ∈ methods := by cases m <;> decide
 
@@ -55,6 +55,7 @@ def encode (b : Batch) (m : Method) : List Turn :=
   | .whole => Fields.whole s x.frame b.unchanged k
   | .regex | .ast => rule s x.frame x.mark.1 x.context x.captured
   | .sloppy => paired s x.frame x.mark x.retained x.context k
+  | .batchExact => batch s x.frame x.labels k [] (literal s x.mark x.context)
 
 /-- Observations at exactly the required boundaries, in order. None denotes
 an unavailable, rejected or otherwise inadmissible execution. For retries,
@@ -66,13 +67,15 @@ structure Run where
   observed : Option Images
   trace : List Turn
 
-def trial (b : Batch) (out : Method → Option Images) (m : Method) : Run :=
+def valid (b : Batch) (m : Method) : Bool :=
   let x := b.format m
-  let ok := match m with
-    | .regex | .ast => decide (x.captured ≤ b.task.old ∧ x.captured ≤ b.task.new)
-    | .sloppy => decide (x.retained ≤ b.task.edge)
-    | _ => true
-  ⟨m, if ok then out m else none, encode b m⟩
+  match m with
+  | .regex | .ast => decide (x.captured ≤ b.task.old ∧ x.captured ≤ b.task.new)
+  | .sloppy => decide (x.retained ≤ b.task.edge)
+  | _ => true
+
+def trial (b : Batch) (out : Method → Option Images) (m : Method) : Run :=
+  ⟨m, if valid b m then out m else none, encode b m⟩
 
 def candidates (b : Batch) (out : Method → Option Images) :=
   methods.map (trial b out)
