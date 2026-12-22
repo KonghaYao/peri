@@ -1,14 +1,16 @@
-"""After lake build H32.Methods, run python3 -B scripts/edit_methods.py.
+"""After lake build H32.FileChange.Edit, run python3 -B scripts/file_change_edit.py.
 
 Replay seeded synthetic command streams, retaining the last Read across writes.
-Compare every Lean state and reply against independent byte operations. These
-are coverage counts, not failure probabilities or production measurements.
+The mixed command streams stress the file interpreter only. They do not
+represent an allowed project strategy. Compare every state, reply and block
+replacement against independent byte operations.
 """
 
 import json
 import random
 import subprocess
 from collections import Counter
+from itertools import product
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +28,7 @@ CONTROLS = {
 # Each packet is a command header followed by zero or more payload lists.
 # Only a Read packet refreshes evidence. Lean receives no expected outcomes.
 LEAN = """
-import H32.Methods
+import H32.FileChange.Edit
 import Lean.Data.Json
 open H32.Edit H32.BatchCommit
 
@@ -63,6 +65,11 @@ def main : IO Unit := do
         live := after live q
         IO.println [[seen.rev, live.rev, ack.wrote.toNat, ack.toolError.toNat, ack.mixed.toNat],
           live.doc, ack.items.map Bool.toNat]
+  let blocks : List Packet ← IO.ofExcept (Lean.Json.parse "BLOCKS" >>= Lean.fromJson?)
+  for block in blocks do
+    let [src,old,new] := block | throw (IO.userError "invalid block")
+    for replaceAll in [false, true] do
+      IO.println (Lean.toJson (H32.Frontier.apply src (old,new) replaceAll)).compress
 """
 
 
@@ -187,26 +194,53 @@ def cases():
     return traces, expected, counts
 
 
-def compare(traces, expected):
+def blocks():
+    # Ordinary replacement counts overlapping starts. Replace-all consumes
+    # disjoint matches left to right and never rescans inserted text.
+    def words(limit):
+        return [bytes(xs) for n in range(limit + 1) for xs in product((1, 2), repeat=n)]
+
+    probes, expected = [], []
+    overlaps = first_only = 0
+    for src, old, new in product(words(5), words(3), (b"", b"\x03", b"\x01\x02", b"\x02\x02\x01")):
+        probes.append([list(src), list(old), list(new)])
+        found = bool(old) and old in src
+        unique = found and src.find(old) == src.rfind(old)
+        replaced = src.replace(old, new) if found else None
+        expected.extend([list(replaced) if unique else None, list(replaced) if found else None])
+        overlaps += found and not unique and src.count(old) == 1
+        first_only += found and src.replace(old, new, 1) != replaced
+    if not overlaps or not first_only:
+        raise ValueError("undetected block control")
+    return probes, expected, overlaps, first_only
+
+
+def compare(traces, expected, probes, literals):
     program = LEAN.replace("DATA", json.dumps(traces, separators=(",", ":")))
+    program = program.replace("BLOCKS", json.dumps(probes, separators=(",", ":")))
     result = subprocess.run(
         ["lake", "env", "lean", "-DwarningAsError=true", "--stdin", "--run", "-"],
         cwd=ROOT, input=program, text=True, capture_output=True, timeout=180,
     )
     if result.returncode:
         raise RuntimeError((result.stderr[-1200:], result.stdout[-1200:]))
-    rows = result.stdout.splitlines()
+    lines = result.stdout.splitlines()
+    rows, blocks_out = lines[:len(expected)], lines[len(expected):]
     if len(rows) != len(expected) or len(rows) != TRACES * STEPS:
         raise ValueError(("missing or extra steps", len(rows), len(expected)))
     for i, (row, want) in enumerate(zip(rows, expected, strict=True)):
         actual = json.loads(row)
         if actual != want:
             raise ValueError(("trace and step", divmod(i, STEPS), actual, want))
+    for i, (row, want) in enumerate(zip(blocks_out, literals, strict=True)):
+        if json.loads(row) != want:
+            raise ValueError(("block, replace_all", probes[i // 2], i % 2, row, want))
 
 
 def main():
     traces, expected, counts = cases()
-    compare(traces, expected)
+    probes, literals, overlaps, first_only = blocks()
+    compare(traces, expected, probes, literals)
     for op, stats in counts.items():
         if not 0 < stats["writes"] < stats["calls"] or not stats["old_rejected"]:
             raise ValueError(("insufficient coverage", op, stats))
@@ -219,7 +253,9 @@ def main():
     print(f"{TRACES} traces x {STEPS} edits matched. {reads} reads including initial views.")
     print(f"{total['writes']} writes including {total['mixed']} partial publications, "
           f"{len(expected) - total['writes']} rejected calls, {total['old']} stale views.")
-    print("One-step negative controls (divergences against the same live input):")
+    print(f"{len(literals)} block calls matched. Negative control divergences:")
+    print(f"  ignore overlapping matches: {overlaps}")
+    print(f"  replace first only: {first_only}")
     for op, name in CONTROLS.items():
         print(f"  {name}: {counts[op]['divergent']}")
 

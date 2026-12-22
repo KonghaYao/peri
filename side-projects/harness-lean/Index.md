@@ -75,26 +75,18 @@
 | H31.2 | [保留重试语义的候选容量限制](H31/report.md) | [Admission](H31/Admission.lean) |
 | H31.3 | [积压充要条件、峰值和平均值反例](H31/Backlog.md) | [Backlog](H31/Backlog.lean) |
 
-## H32　编辑方法、长流程回读与代价
+## H32　File Change Task · 项目文件修改
 
-[方法与长流程结论](H32/report.md) · [15 种编辑的最优分界](H32/Optimal.md) · [公共证明](H32/Proofs.md) · [协议与对照实验](H32/Experiments.md)
+[任务契约、11 个场景与证明](H32/report.md) · [Lean 入口](H32.lean) · [任务执行器](H32/FileChange.lean)
 
-| H32 编号 | 问题 | Lean 模块 |
+研究单位为一次项目文件修改。先指定可读写范围、终稿、中间约束、检查点与最终验证。对每套工具和读取策略执行同一任务，只在验收合格的候选中比较总传输与时间。
+
+| 场景 | 要判断的问题 | 核心模块 |
 |---|---|---|
-| 23 | 六种请求的定位、提交、回执与拒绝条件 | [Methods](H32/Methods.lean) |
-| 24 | 缓存与真实文件分离，任意长回读、工具错误与免读判据 | [Flow](H32/Flow.lean) · [场景见证](H32/Scenarios.lean) |
-| 25 | 四类方法的免读条件、错写反例、重读及重试费用 | [Flow](H32/Flow.lean) · [LongRun](H32/LongRun.lean) |
-| 26 | [Hashline 的 13 个场景](H32/report.md)，含区间删除扩展、错写传播与费用分界 | [Hashline](H32/Hashline.lean) |
-| 27、28 | 最小唯一字面替换与双向上下文 | [Literal](H32/Literal.lean) |
-| 29、30、31 | 调度、窗口合并、全替换与等长单调路径最优性 | [Literal](H32/Literal.lean) · [Duel](H32/Duel.lean) |
-| 33 | 按需锚点、组内校验、两种独立策略的[13 个场景](H32/report.md)和[费用](H32/Optimal.md) | [Duel](H32/Duel.lean) |
-| 34 | [批量失效、整段平移与 13 个场景复核](H32/report.md) | [旧锚点](H32/AnchorShift.lean) · [整段](H32/BlockShift.lean) · [恢复费用](H32/Shift.lean) |
-| 1、2、4 | 精确定位、分段替换、Peri 的匹配与文件流量 | [Model](H32/Model.lean) |
-| 3、10、12、16 | 写后读取、前写影响与下一笔最小代价 | [History](H32/History.lean) |
-| 5–9、13 | 跨写调度、计量、累计输入与误差 | [Cost](H32/Cost.lean) · [Tokens](H32/Tokens.lean) |
-| 11、14、15 | 字段分解、可行候选与最优区间 | [Optimal](H32/Optimal.lean) |
-| 17–21 | 严格批次、发布、重传与三场景对照 | [Batch](H32/Batch.lean) · [BatchCost](H32/BatchCost.lean) · [Scenarios](H32/Scenarios.lean) |
-| 22 | 逐项拒绝、成功子集发布、补写条件与成本 | [Partial](H32/Partial.lean) · [BatchCost](H32/BatchCost.lean) |
+| F01–F04 多文件 | 共享读、写依赖、独立发布和原子发布 | [作业](H32/FileChange/Project.lean) · [并发](H32/FileChange/Parallel.lean) |
+| F05–F07 单文件 | 一稿多处、部分成功、前写影响与连续修改 | [批次](H32/FileChange/Batch.lean) · [编辑](H32/FileChange/Edit.lean) · [回放](H32/FileChange/Replay.lean) |
+| F08–F09 工具与证据 | 规则生成、整段定位、局部读和静默错写 | [执行方式](H32/FileChange/ChangeTool.lean) · [读取](H32/FileChange/Observation.lean) |
+| F10–F11 生命周期与恢复 | 复制、移动、版本冲突、重读重试与验收 | [实例与反例](H32/FileChange/Scenarios.lean) · [费用](H32/FileChange/TaskCost.lean) |
 
 ## 复验
 
@@ -126,6 +118,8 @@ python3 -B scripts/long_context.py
 
 本轮追加的两项实证按恢复场景独立运行。[父子 Agent 对照](H07/Durable/Family.md)比较五条轨迹，[双机实验](H07/Durable/Remote.md)使用两个独立的原生 ACP 宿主和同一个专用 PostgreSQL 会话库。外部资源以 MCP 为界，服务内部状态恢复由服务自行定义。
 
+构建 H32 后运行 [项目轨迹与脚本对照](scripts/file_change.py)和[编辑命令对照](scripts/file_change_edit.py)。输入范围、命令和证据边界见 [H32 报告](H32/report.md)。
+
 ## 基线
 
 - 循环和原准入研究基于 [main 的 15b6600](https://github.com/KonghaYao/peri/tree/15b6600ab4dbd7c9c8647494e3257447e51156ea)。MQ 文件实验直接读取当前工作树的 SQL。H07.5 首轮进程实验使用 Peri 5.9.1，差异与校验值见实验记录。
@@ -135,5 +129,3 @@ python3 -B scripts/long_context.py
 - [Lean 4 工作流程](../../.claude/skills/lean4/SKILL.md)沿用 [#822](https://github.com/KonghaYao/peri/pull/822) 的基础，补入从上下游共同证明前提、区分持久与热态、检验边界见证和审核导入覆盖等步骤。
 
 [队列实验](scripts/queue_safety.py)也需要 rustc。在完整工作树构建 AgentKernel 后运行 `python3 -B scripts/queue_safety.py`，检查 Rust 选择片段、SQLite 事务和 14 项 Lean 输出，含错误准入与同水位复用的反例。
-
-先用 `lake build H32.Flow` 单独构建编辑方法与读写流程，用 [python3 -B scripts/edit_methods.py](scripts/edit_methods.py) 核对跨轮状态和回执。构建 H32 后，用 [python3 -B scripts/edit_batch.py](scripts/edit_batch.py) 核对严格和部分成功两种语义，用 [python3 -B scripts/edit_matrix.py](scripts/edit_matrix.py) 核对定位和计量。运行 [python3 -B scripts/edit_duel.py](scripts/edit_duel.py) 独立验证字面请求、顺序、观察点和标签费用。用 [python3 -B scripts/edit_shift.py](scripts/edit_shift.py) 对照前写后的对象、坐标、整段匹配与分段计价。另见[可选的 Rust 与其他编辑协议对照](H32/Experiments.md)。

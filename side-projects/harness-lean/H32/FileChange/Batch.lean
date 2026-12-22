@@ -1,39 +1,240 @@
-import H32.Batch
+import Init
+
+/-! Private batch preparation for one file. Every request is interpreted on
+one snapshot. Positions are zero-based. An atom stands for an entire line.
+The project layer alone decides whether a prepared result becomes visible. -/
+namespace H32.Locator
+
+abbrev Doc := List Nat
+
+end H32.Locator
+
+namespace H32.BatchResolve
+
+open Locator (Doc)
+
+abbrev Request := List (Doc × Doc)
+
+/-- A source partition records all unchanged gaps and the terminal suffix.
+The same partition renders either the initial image or the requested one. -/
+structure Piece where
+  gap : Doc
+  old : Doc
+  put : Doc
+  deriving DecidableEq, Repr
+
+def render (pick : Piece → Doc) (tail : Doc) : List Piece → Doc
+  | [] => tail
+  | x :: xs => x.gap ++ pick x ++ render pick tail xs
+
+def pair (p : Piece) := (p.old, p.put)
+
+def Unique (doc old : Doc) : Prop :=
+  old ≠ [] ∧ (∃ i, (doc.drop i).take old.length = old) ∧
+    ∀ i j, (doc.drop i).take old.length = old →
+    (doc.drop j).take old.length = old → i = j
+
+def hits (doc old : Doc) : List Nat :=
+  (List.range doc.length).filter fun i =>
+    decide (old ≠ [] ∧ (doc.drop i).take old.length = old)
+
+theorem hit_iff (doc old : Doc) (i : Nat) :
+    i ∈ hits doc old ↔ old ≠ [] ∧ (doc.drop i).take old.length = old := by
+  simp only [hits, List.mem_filter, List.mem_range, decide_eq_true_eq]
+  refine ⟨And.right, fun h => ⟨?_, h⟩⟩
+  have pos := List.length_pos_iff.mpr h.1
+  have len := congrArg List.length h.2
+  rw [List.length_take, List.length_drop] at len
+  omega
+
+theorem singleton_iff (doc old : Doc) (i : Nat) :
+    hits doc old = [i] ↔ (doc.drop i).take old.length = old ∧ Unique doc old := by
+  constructor
+  · intro eq
+    obtain ⟨ne, hit⟩ := (hit_iff doc old i).mp (by simp [eq])
+    refine ⟨hit, ne, ⟨i, hit⟩, fun j k hj hk => ?_⟩
+    have a := (hit_iff doc old j).mpr ⟨ne, hj⟩
+    have b := (hit_iff doc old k).mpr ⟨ne, hk⟩
+    simp only [eq, List.mem_singleton] at a b
+    exact a.trans b.symm
+  · rintro ⟨hi, ne, _, single⟩
+    have mem := (hit_iff doc old i).mpr ⟨ne, hi⟩
+    have same : ∀ j ∈ hits doc old, j = i :=
+      fun j hj => single j i ((hit_iff ..).mp hj).2 hi
+    have order : (hits doc old).Pairwise (· < ·) := List.pairwise_lt_range.filter _
+    generalize hits doc old = xs at *
+    rcases xs with _ | ⟨a, _ | ⟨b, bs⟩⟩
+    · contradiction
+    · simp at mem
+      rw [mem]
+    · have lt : a < b := (List.pairwise_cons.mp order).1 _ (by simp)
+      have ha := same a (by simp)
+      have hb := same b (by simp)
+      omega
+
+/-- The cursor bounds only the *accepted* start. Restricting the search
+itself to the unprocessed suffix would miss earlier duplicate matches. -/
+def resolve (doc : Doc) (cursor : Nat) : Request → Option (List Piece × Doc)
+  | [] => some ([], doc.drop cursor)
+  | (old, put) :: rest =>
+    match hits doc old with
+    | [i] =>
+      if cursor ≤ i then
+        let gap := (doc.drop cursor).take (i - cursor)
+        (resolve doc (i + old.length) rest).map fun (ps, tail) =>
+          (⟨gap, old, put⟩ :: ps, tail)
+      else none
+    | _ => none
+
+def prepare (doc : Doc) (req : Request) : Option Doc :=
+  if req = [] then none
+  else (resolve doc 0 req).map fun (ps, tail) => render Piece.put tail ps
+
+theorem split_at (doc old : Doc) (cursor i : Nat) (ge : cursor ≤ i)
+    (hit : (doc.drop i).take old.length = old) :
+    doc.drop cursor = (doc.drop cursor).take (i - cursor) ++ old ++
+      doc.drop (i + old.length) := by
+  have before := List.take_append_drop (i - cursor) (doc.drop cursor)
+  rw [List.drop_drop, Nat.add_sub_of_le ge] at before
+  have after := List.take_append_drop old.length (doc.drop i)
+  rw [hit, List.drop_drop] at after
+  rw [List.append_assoc, after, before]
+
+/-- Every resolved plan is a partition of the unprocessed suffix, with
+unique targets in the original even if the replacements create duplicates. -/
+theorem sound (doc : Doc) (cursor : Nat) (req : Request) (ps : List Piece) (tail : Doc)
+    (ok : resolve doc cursor req = some (ps, tail)) :
+    req = ps.map pair ∧ doc.drop cursor = render Piece.old tail ps ∧
+      ∀ p ∈ ps, Unique doc p.old := by
+  induction req generalizing cursor ps tail with
+  | nil =>
+    simp only [resolve, Option.some.injEq, Prod.mk.injEq] at ok
+    obtain ⟨rfl, rfl⟩ := ok
+    simp [render]
+  | cons x rest ih =>
+    obtain ⟨old, put⟩ := x
+    simp only [resolve] at ok
+    split at ok
+    · next i single =>
+      split at ok
+      · next ge =>
+        obtain ⟨⟨qs, last⟩, h, eq⟩ := Option.map_eq_some.mp ok
+        simp only [Prod.mk.injEq] at eq
+        obtain ⟨rfl, rfl⟩ := eq
+        obtain ⟨reqEq, suffixEq, uniq⟩ := ih _ _ _ h
+        obtain ⟨hit, one⟩ := (singleton_iff ..).mp single
+        refine ⟨by simp [pair, reqEq], ?_, List.forall_mem_cons.mpr ⟨one, uniq⟩⟩
+        simp only [render, ← suffixEq]
+        exact split_at _ _ _ _ ge hit
+      · contradiction
+    · contradiction
+
+/-- Conversely, an ordered disjoint partition whose targets are globally
+unique resolves to exactly the given pieces, including the untouched gaps. -/
+theorem complete (doc : Doc) (cursor : Nat) (ps : List Piece) (tail : Doc)
+    (src : doc.drop cursor = render Piece.old tail ps)
+    (uniq : ∀ p ∈ ps, Unique doc p.old) :
+    resolve doc cursor (ps.map pair) = some (ps, tail) := by
+  induction ps generalizing cursor with
+  | nil => simp [resolve, src, render]
+  | cons p ps ih =>
+    obtain ⟨one, rest⟩ := List.forall_mem_cons.mp uniq
+    simp only [render, List.append_assoc] at src
+    have afterGap : doc.drop (cursor + p.gap.length) = p.old ++ render Piece.old tail ps := by
+      rw [← List.drop_drop, src, List.drop_left]
+    have afterOld : doc.drop (cursor + p.gap.length + p.old.length) =
+        render Piece.old tail ps := by
+      rw [← List.drop_drop, afterGap, List.drop_left]
+    have single : hits doc p.old = [cursor + p.gap.length] :=
+      (singleton_iff ..).mpr ⟨by rw [afterGap, List.take_left], one⟩
+    simp only [List.map_cons, pair, resolve, single, if_pos (Nat.le_add_right _ _),
+      Nat.add_sub_cancel_left, ih _ afterOld rest, src, List.take_left]
+    rfl
+
+/-- The strict request is nonempty. Its nonempty old fragments are globally
+unique (including overlapping matches) and appear in order without overlap.
+Every other atom survives in the same gap, even after length changes. -/
+theorem prepare_iff (doc : Doc) (req : Request) (out : Doc) :
+    prepare doc req = some out ↔ req ≠ [] ∧ ∃ (ps : List Piece) (tail : Doc),
+      req = ps.map pair ∧ doc = render Piece.old tail ps ∧
+      (∀ p ∈ ps, Unique doc p.old) ∧ out = render Piece.put tail ps := by
+  by_cases empty : req = []
+  · simp [prepare, empty]
+  simp only [prepare, if_neg empty, empty, ne_eq, not_false_eq_true, true_and]
+  constructor
+  · intro ok
+    obtain ⟨⟨ps, tail⟩, resolved, applied⟩ := Option.map_eq_some.mp ok
+    obtain ⟨pairs, src, unique⟩ := sound _ _ _ _ _ resolved
+    rw [List.drop_zero] at src
+    exact ⟨ps, tail, pairs, src, unique, applied.symm⟩
+  · rintro ⟨ps, tail, rfl, src, unique, rfl⟩
+    exact Option.map_eq_some.mpr ⟨(ps, tail), complete _ _ _ _ (by simpa) unique, rfl⟩
+
+end H32.BatchResolve
+
+namespace H32.BatchCommit
+
+open Locator (Doc)
+
+structure Snapshot where
+  rev : Nat
+  doc : Doc
+  deriving DecidableEq, Repr
+
+/-- A proposal requires the same content and revision, even after a rewrite
+that reinstates the previous content. The new revision is still private. -/
+def publish (base live : Snapshot) (prepared : Option Doc) : Option Snapshot :=
+  if live = base then prepared.map fun doc => ⟨live.rev + 1, doc⟩ else none
+
+theorem publish_iff (base live : Snapshot) (prepared : Option Doc) (s : Snapshot) :
+    publish base live prepared = some s ↔
+      live = base ∧ prepared = some s.doc ∧ s.rev = base.rev + 1 := by
+  cases s
+  by_cases h : live = base
+  · cases prepared <;> simp [publish, h, eq_comm, and_comm]
+  · simp [publish, h]
+
+theorem commit_ready (base : Snapshot) (doc : Doc) :
+    publish base base (some doc) = some ⟨base.rev + 1, doc⟩ := by
+  simp [publish]
+
+end H32.BatchCommit
 
 /-! Partial admission on the same snapshot, in request order. A mask
 describes private preparation only. All surviving edits share one publish. -/
 namespace H32.Partial
 
-open BatchResolve Splice
+open BatchResolve
+open Locator (Doc)
 open BatchCommit (Snapshot)
 
-def next? (doc : Text) (cursor : Nat) (old : Text) : Option Nat :=
+def next? (doc : Doc) (cursor : Nat) (old : Doc) : Option Nat :=
   match hits doc old with
   | [i] => if cursor ≤ i then some (i + old.length) else none
   | _ => none
 
-def mask (doc : Text) (cursor : Nat) : Request → List Bool
+def mask (doc : Doc) (cursor : Nat) : Request → List Bool
   | [] => []
   | op :: rest =>
     let t := next? doc cursor op.1
     t.isSome :: mask doc (t.getD cursor) rest
 
-def keep (doc : Text) (cursor : Nat) (req : Request) : Request :=
+def keep (doc : Doc) (cursor : Nat) (req : Request) : Request :=
   (req.zip (mask doc cursor req)).filterMap fun (op, ok) => if ok then some op else none
 
-def accepted (doc : Text) (req : Request) := keep doc 0 req
+def accepted (doc : Doc) (req : Request) := keep doc 0 req
 
 def publish (base live : Snapshot) (req : Request) : Option Snapshot :=
   BatchCommit.publish base live (prepare base.doc (accepted base.doc req))
 
-theorem keep_cons (doc : Text) (c : Nat) (op : Text × Text) (xs : Request) :
+theorem keep_cons (doc : Doc) (c : Nat) (op : Doc × Doc) (xs : Request) :
     keep doc c (op :: xs) =
       match next? doc c op.1 with
       | some t => op :: keep doc t xs
       | none => keep doc c xs := by
   cases h : next? doc c op.1 <;> simp [keep, mask, h]
 
-theorem counts (doc : Text) (c : Nat) (xs : Request) :
+theorem counts (doc : Doc) (c : Nat) (xs : Request) :
     (mask doc c xs).length = xs.length ∧
     (keep doc c xs).length = (mask doc c xs).count true ∧
     (keep doc c xs).length + (mask doc c xs).count false = xs.length := by
@@ -52,7 +253,7 @@ theorem counts (doc : Text) (c : Nat) (xs : Request) :
 
 /-- Removing any rejected item preserves every other decision and
 the entire accepted subrequest, even after an arbitrary prefix. -/
-theorem isolate (doc : Text) (c : Nat) (xs : Request) (i : Nat)
+theorem isolate (doc : Doc) (c : Nat) (xs : Request) (i : Nat)
     (bad : (mask doc c xs)[i]? = some false) :
     mask doc c (xs.eraseIdx i) = (mask doc c xs).eraseIdx i ∧
     keep doc c (xs.eraseIdx i) = keep doc c xs := by
@@ -68,7 +269,7 @@ theorem isolate (doc : Text) (c : Nat) (xs : Request) (i : Nat)
       simp only [List.eraseIdx_cons_succ, mask, hm, keep_cons]
       cases h : next? doc c x.1 <;> simp [h] at hk ⊢ <;> exact hk
 
-theorem step (doc : Text) (c : Nat) (op : Text × Text) (xs : Request) :
+theorem step (doc : Doc) (c : Nat) (op : Doc × Doc) (xs : Request) :
     (resolve doc c (op :: xs)).isSome =
       ((next? doc c op.1).isSome && (resolve doc ((next? doc c op.1).getD c) xs).isSome) := by
   obtain ⟨old, put⟩ := op
@@ -77,7 +278,7 @@ theorem step (doc : Text) (c : Nat) (op : Text × Text) (xs : Request) :
 
 /-- The retained subsequence always passes the independent strict parser.
 The original passes that parser exactly when the mask has no failures. -/
-theorem resolved (doc : Text) (c : Nat) (xs : Request) :
+theorem resolved (doc : Doc) (c : Nat) (xs : Request) :
     (resolve doc c (keep doc c xs)).isSome = true ∧
     ((resolve doc c xs).isSome = true ↔ false ∉ mask doc c xs) ∧
     (false ∉ mask doc c xs → keep doc c xs = xs) := by
@@ -91,8 +292,8 @@ theorem resolved (doc : Text) (c : Nat) (xs : Request) :
       exact (ih t).2.2
 
 /-- The selected items admit an actual source partition. When nonempty
-they yield the entire new image under the strict reverse-splice semantics. -/
-theorem prepared (doc : Text) (xs : Request) :
+they yield the same image as a strict request for the accepted subsequence. -/
+theorem prepared (doc : Doc) (xs : Request) :
     (prepare doc (accepted doc xs)).isSome = true ↔ true ∈ mask doc 0 xs := by
   obtain ⟨⟨ps,tail⟩,ok⟩ := Option.isSome_iff_exists.mp (resolved doc 0 xs).1
   obtain ⟨pairs,src,uniq⟩ := sound _ _ _ _ _ ok
@@ -110,8 +311,8 @@ theorem publish_iff (base live : Snapshot) (xs : Request) :
   rw [← prepared, publish, BatchCommit.publish]
   by_cases h : live = base <;> simp [h]
 
-/-- For a delivered reply, report only applied items. No reply at all
-is still ambiguous as in BatchCommit.ambiguous_ack. -/
+/-- A delivered reply reports applied items only. A stale snapshot or
+a wholly rejected request yields an all-false receipt. -/
 def receipt (base live : Snapshot) (xs : Request) : List Bool :=
   if (publish base live xs).isSome then mask base.doc 0 xs else List.replicate xs.length false
 
@@ -137,7 +338,7 @@ theorem strict (base live : Snapshot) (xs : Request)
 
 /-- Exactly one local rejection if the other items form a valid nonempty
 batch. The resulting snapshot is exactly that batch's strict result. -/
-theorem single_failure (b : Snapshot) (xs : Request) (i : Nat) (out : Text)
+theorem single_failure (b : Snapshot) (xs : Request) (i : Nat) (out : Doc)
     (bad : (mask b.doc 0 xs)[i]? = some false)
     (ok : prepare b.doc (xs.eraseIdx i) = some out) :
     publish b b xs = some ⟨b.rev+1,out⟩ ∧ (receipt b b xs).count false = 1 := by
@@ -155,7 +356,7 @@ theorem single_failure (b : Snapshot) (xs : Request) (i : Nat) (out : Text)
 
 /-- Even a nonempty suffix is unaffected by inserting any intrinsically
 invalid edit. This applies to empty, absent and ambiguous old fragments. -/
-theorem insert_invalid (base live : Snapshot) (pre post : Request) (op : Text × Text)
+theorem insert_invalid (base live : Snapshot) (pre post : Request) (op : Doc × Doc)
     (bad : ¬ Unique base.doc op.1) :
     (mask base.doc 0 (pre ++ op :: post))[pre.length]? = some false ∧
     publish base live (pre ++ op :: post) = publish base live (pre ++ post) := by
@@ -175,25 +376,11 @@ theorem insert_invalid (base live : Snapshot) (pre post : Request) (op : Text ×
     List.eraseIdx_cons_zero] at eq
   exact ⟨miss 0, by rw [publish, publish, accepted, accepted, eq]⟩
 
-/-- A fresh snapshot publishes surviving items on either side of a miss.
-The same private mask cannot authorize any write after an intervening change. -/
-theorem middle :
-    let b : Snapshot := ⟨0, [1,2,3]⟩
-    let q : Request := [([1],[7,8]), ([4],[9]), ([3],[])]
-    mask b.doc 0 q = [true,false,true] ∧ prepare b.doc q = none ∧
-    publish b b q = some ⟨1,[7,8,2]⟩ ∧ publish b ⟨1,b.doc⟩ q = none := by decide
-
-/-- First eligible window wins. It need not maximize the number admitted. -/
-theorem greedy :
-    let q : Request := [([1],[7]), ([2],[8])]
-    mask [1,2] 0 (([1,2],[9]) :: q) = [true,false,false] ∧
-    mask [1,2] 0 q = [true,true] := by decide
-
 /-- Keep only the chosen windows. Each skipped window becomes part of
 the following gap, or of the tail. This works even after lengths change. -/
-private theorem regroup (take : Piece → Bool) (src dst : Piece → Text)
+private theorem regroup (take : Piece → Bool) (src dst : Piece → Doc)
     (law : ∀ p, if take p then src p = p.old ∧ dst p = p.put else src p = dst p)
-    (ps : List Piece) (tail left : Text) :
+    (ps : List Piece) (tail left : Doc) :
     ∃ qs rest, (ps.filter take).map pair = qs.map pair ∧
       left ++ render src tail ps = render Piece.old rest qs ∧
       left ++ render dst tail ps = render Piece.put rest qs := by
@@ -208,9 +395,9 @@ private theorem regroup (take : Piece → Bool) (src dst : Piece → Text)
       refine ⟨{p with gap := left ++ p.gap} :: qs,t,?_,?_,?_⟩ <;>
         simp [render,pair,b,h.1,h.2,eq,← old,← put,List.append_assoc]
 
-private theorem chosen (take : Piece → Bool) (src dst : Piece → Text)
+private theorem chosen (take : Piece → Bool) (src dst : Piece → Doc)
     (law : ∀ p, if take p then src p = p.old ∧ dst p = p.put else src p = dst p)
-    (ps : List Piece) (tail : Text) (ne : ps.filter take ≠ []) :
+    (ps : List Piece) (tail : Doc) (ne : ps.filter take ≠ []) :
     prepare (render src tail ps) ((ps.filter take).map pair) = some (render dst tail ps) ↔
       ∀ p ∈ ps.filter take, Unique (render src tail ps) p.old := by
   rw [prepare_iff]
@@ -233,7 +420,7 @@ private theorem chosen (take : Piece → Bool) (src dst : Piece → Text)
 first request and the remaining repairs. With a fresh second base and no
 interference, replaying exactly those remaining windows as one strict batch
 reaches the full target iff each is still unique in the intermediate image. -/
-theorem repair_iff (ps : List Piece) (tail : Text) (rev : Nat) (req : Request)
+theorem repair_iff (ps : List Piece) (tail : Doc) (rev : Nat) (req : Request)
     (done : Piece → Bool) (someDone : ps.filter done ≠ [])
     (someLeft : ps.filter (fun p => !done p) ≠ [])
     (matchesPlan : accepted (render Piece.old tail ps) req = (ps.filter done).map pair) :
@@ -266,26 +453,5 @@ theorem repair_iff (ps : List Piece) (tail : Text) (rev : Nat) (req : Request)
     exact (show q.old = p.old from congrArg Prod.fst eq) ▸ uniq q hq
   rw [and_iff_right ok, BatchCommit.publish_iff, and_iff_right rfl, and_iff_left rfl]
   exact second
-
-/-- A bad middle item can be repaired on the new version. But a survivor
-can also make the corrected literal ambiguous. Resetting the revision
-alone may even redirect an initially missing literal to new text. -/
-theorem repair_examples :
-    let a : Snapshot := ⟨0,[1,2,3]⟩
-    let b : Snapshot := ⟨0,[1,2]⟩
-    let t : Snapshot := ⟨1,[2,2]⟩
-    let w : Snapshot := ⟨1,[4,2]⟩
-    publish a a [([1],[7,8]),([4],[9]),([3],[])] = some ⟨1,[7,8,2]⟩ ∧
-    prepare [7,8,2] [([2],[9])] = some [7,8,9] ∧
-    prepare a.doc [([1],[7,8]),([2],[9]),([3],[])] = some [7,8,9] ∧
-    publish b b [([1],[2]),([4],[9])] = some t ∧
-    prepare b.doc [([1],[2]),([2],[9])] = some [2,9] ∧
-    prepare t.doc [([2],[9])] = none ∧ prepare t.doc [([2,2],[2,9])] = some [2,9] ∧
-    publish b b [([1],[4]),([4],[9])] = some w ∧
-    publish w w [([4],[9])] = some ⟨2,[9,2]⟩ ∧
-    (let c : Snapshot := ⟨0,[1,2,1]⟩
-     let q : Request := [([1,2],[3,2]),([1],[9])]
-     mask c.doc 0 q = [true,false] ∧ prepare c.doc q = none ∧
-     publish c c q = some ⟨1,[3,2,1]⟩ ∧ prepare [3,2,1] q.tail = some [3,2,9]) := by decide
 
 end H32.Partial
