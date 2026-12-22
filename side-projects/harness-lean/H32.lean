@@ -1,2 +1,2 @@
 import H32.Scenarios
-import H32.Hashline
+import H32.Duel
