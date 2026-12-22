@@ -26,10 +26,10 @@ vb --version
 ## 一次派工
 
 1. 主 Agent 用 `mcp__board__tasks` 查询 `work`，用 `task_create` 创建任务。指定 `assignee: "peri"` 或留空。需要独立验证时，先记录实现任务的 `task.id`，再把该字符串放入第二个任务的 `needs` 数组。将 `labels.kind` 设为 `review` 或 `verification` 时，Worker 只读执行，成功答复须以 `PASS` 加空格开头，并附具体证据。写入重试复用同一 `id` 和正文。每次工具调用独立提交。
-2. 宿主按 `peri` 身份调用 `task_claim_ready`。rs-board 决定任务能否执行。每个消费会话同时运行一个 Worker，其他会话可以并行认领。同一会话的多个窗口通过操作系统文件锁选出唯一执行者，观察窗口只刷新界面并等待接管。退出时先停止派工、排空执行，再释放锁。
+2. 宿主按 `peri` 身份调用 `task_claim_ready`。rs-board 决定任务能否执行。每个消费会话反复认领就绪任务，最多同时运行 16 个 Worker；彼此独立的任务并行执行，同一项目 Board 目录下非空同名 `resource` 任务通过文件锁串行。同一会话的多个窗口通过操作系统文件锁选出唯一执行者，观察窗口只刷新界面并等待接管。退出时先停止派工、排空所有在飞执行，再释放锁。
 3. [执行器](../../peri-acp/src/host/board_consumer/execution.rs)把任务交给受限子 Agent。Worker 可以读取和回复当前线程。普通完成返回纯文本，阻塞或失败以 `BLOCKED:` 或 `FAILED:` 开头。长证据分条写入线程，最终结果指向对应的尝试编号。单条证据和结算分开提交，故障时检查线程中是否已有部分证据。
-4. 认领凭据只在宿主手中。租期 120 秒，正常每 40 秒续租。重连沿用原凭据，任务编号或 epoch 不符、租约丢失时停止旧执行。进程整体退出后凭据不持久化，未结算任务受原生租约约束。重新认领前需核对可能已经发生的外部副作用。
-5. [消费者](../../peri-acp/src/host/board_consumer.rs)先取当前事件游标并扫描就绪队列，再有界等待增量事件。断流重连沿用游标，失效时重新建立基线。终态仅唤醒当前进程跟踪该任务的发起会话，另有按任务 ID 的有限补查。新会话可以继续看板工作，旧会话的内存通知清单不会自动迁移。
+4. 每个在飞任务的认领凭据只在宿主手中。租期 120 秒，正常每 40 秒续租。重连沿用原凭据，任务编号或 epoch 不符、租约丢失时停止旧执行。进程整体退出后凭据不持久化，未结算任务受原生租约约束。重新认领前需核对可能已经发生的外部副作用。
+5. [消费者](../../peri-acp/src/host/board_consumer.rs)先取当前事件游标，反复认领就绪任务直到本地上限，再有界等待增量事件；任务离开后立即补位。断流重连沿用游标，失效时重新建立基线。终态仅唤醒当前进程跟踪该任务的发起会话，另有按任务 ID 的有限补查。新会话可以继续看板工作，旧会话的内存通知清单不会自动迁移。
 
 ## 同一任务的冷会话
 
@@ -55,7 +55,7 @@ vb --version
 | 宿主 | task_claim、task_claim_ready、task_renew、task_complete、task_fail、task_block、task_release、events、wait、activity（需新版 vb） |
 | ACP 客户端 | board/tasks、board/thread、board/inbox、board/activity、board/history、board/reply、board/reopen、board/unblock |
 
-TUI 默认展示进度和需要关注的任务。点击标题展开面板，可以查看讨论、活动、收件箱和有权限访问的 Worker 会话。重开和解除阻塞收在任务的更多操作中。文本回复可通过 ACP 客户端发送。收到 `board/changed` 后重新读取当前视图。验收步骤见[真实进程检查](../verification/board-dogfood.md)。
+TUI 默认展示进度和需要关注的任务。点击标题展开面板，可查看任务表格、任务详情和有权限访问的只读 Worker 会话；Board 面板不渲染活动、讨论或收件箱视图，也不显示未读徽标、升级提示或文本回复入口。重开和解除阻塞收在任务的更多操作中；文本回复仍通过 ACP 客户端或 MCP 工具处理，不在 Board 面板内发送。收到 `board/changed` 后重新读取当前视图。验收步骤见[真实进程检查](../verification/board-dogfood.md)。
 
 ### ACP 只读接口
 
@@ -101,7 +101,7 @@ select:mcp__board__post,mcp__board__reply,mcp__board__search,mcp__board__inbox
 ```
 
 - 为每份计划使用唯一前缀。key 保存到 labels.key，未传 id 时也用作写入幂等键。重试复用原请求。后续 needs、read.id、reply.re、task_update.id 支持数字 ID、work 任务 key 和任务线程 UUID。别名按可读 work 任务解析，重名、缺失或超出有界扫描时改用数字 ID。发布按项提交，断线先核对已发布任务。
-- resource 保存到 labels.resource。同一项目 Board 目录下的 Peri 进程按精确名称互斥执行，等待时续租，取消清理后释放。跨机器或其他原生客户端不受本机锁约束。先后顺序与审批门仍由 needs 表达。
+- resource 保存到 labels.resource。同一项目 Board 目录下的 Peri 宿主按精确名称互斥执行，等待时续租，取消清理后释放；同一会话内的并发 Worker 与不同会话进程共用这把锁。跨机器或其他原生客户端不受本机锁约束。先后顺序与审批门仍由 needs 表达。外部 rs-board 只提供一个本地 `peri` profile，认领凭据的 actor 相同，因此不按 actor 排除，避免把本会话任务串行化；需要互斥的写入任务使用同一 resource。
 - tasks 默认只保留任务摘要，每个长文本字段显示前 160 字符，compact=false 返回原生详情及判定。默认查询未关闭任务，state=all 可包含历史。分页用 cursor 作为下一次 after。
 - read 指定任务时默认取最近回复。要从头查看，传 after="0"，之后传最后一条回复的数字 ID。省略 after 时，Peri 尝试按任务和轮次重组完整证据到 message.task.fullEvidence。普通短结果仍在 result 或 blocked.reason 中。若有 evidenceError，先核对原始线程。
 - 原生结算字段最多 1000 个 UTF-16 单元。超长时保留开头、轮次、分段数和摘要校验值。已有历史回复时记录本轮起始游标，跳过旧轮次。Peri 的模型与 ACP 视图额外提供 verdict。只有 review 或 verification 处于 completed 且有带证据的 PASS 前缀时才给出 pass。失败或阻塞为 fail。旧分片没有校验值，按轮次和顺序兼容读取。

@@ -31,6 +31,10 @@ use super::interaction_router::SessionInteractionRouter;
 use super::task_consumer::jobs::{Departure, Scheduler};
 use super::task_consumer::runner::{self, Backend, ReconnectPolicy};
 
+// Local per-session backpressure. rs-board owns shared queue eligibility,
+// dependencies and leases; same-resource tasks serialize on the host lock.
+const MAX_RUNNING: usize = 16;
+
 pub(crate) struct BoardTaskConsumer {
     stop: CancellationToken,
     finished: CancellationToken,
@@ -85,8 +89,7 @@ impl BoardTaskConsumer {
             ui,
             session,
             connected: connected.clone(),
-            // One local worker per session. Other sessions and clients may compete normally.
-            scheduler: Scheduler::new(stop.clone(), Some(1)),
+            scheduler: Scheduler::new(stop.clone(), Some(MAX_RUNNING)),
             dir,
             owner,
             cursor,
@@ -151,18 +154,33 @@ impl Driver {
             self.notify_terminal(&id).await?;
             self.repair_after = Some(id);
         }
-        if !self.scheduler.can_spawn() || self.work.shutdown.is_cancelled() {
-            return Ok(());
-        }
-        if let Some(held) = self.work.client.claim().await? {
+        while self.scheduler.can_spawn() && !self.work.shutdown.is_cancelled() {
+            let Some(held) = self.work.client.claim().await? else {
+                break;
+            };
             let work = self.work.clone();
             let id = held.id.clone();
+            let epoch = held.epoch;
+            let proof = held.proof.clone();
             let spawned = self
                 .scheduler
-                .spawn(id, held.epoch, move |cancel| async move {
+                .spawn(id.clone(), epoch, move |cancel| async move {
                     work.run(held, cancel).await
                 });
-            debug_assert!(spawned, "capacity checked before atomic claim");
+            if !spawned {
+                // Never leave a claimed lease without a worker when the local
+                // scheduler rejects an unexpected duplicate or full capacity.
+                warn!(task_id = %id, "Board task was not scheduled");
+                if let Err(error) = self
+                    .work
+                    .client
+                    .call("task_release", json!({"proof":proof}))
+                    .await
+                {
+                    warn!(%error, task_id = %id, "Board task release failed");
+                }
+                break;
+            }
         }
         Ok(())
     }
@@ -238,6 +256,9 @@ impl Driver {
                         if let Some(id) = departure.key {
                             self.scheduler.remove(&id);
                         }
+                        // A freed slot may immediately claim the next ready task
+                        // without dropping the pending event request.
+                        self.reconcile().await?;
                     }
                     _ = self.work.progress.notified() => self.notify_ui().await,
                     result = &mut events => break result,
@@ -352,3 +373,7 @@ impl Backend for Driver {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "board_consumer/concurrency_test.rs"]
+mod concurrency_tests;

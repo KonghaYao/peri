@@ -1,7 +1,7 @@
 //! Read-only projections. The ACP host controls session access. Board contents
 //! never become composer text and only the public task id is sent back.
 use super::*;
-use peri_acp_types::board::{ActivityEvent, Worker};
+use peri_acp_types::board::Worker;
 
 fn elapsed(ms: u64) -> String {
     let secs = ms / 1000;
@@ -166,9 +166,7 @@ pub(super) fn metadata(rows: &mut Vec<Row>, task: &Task, w: usize, c: SemanticTo
 
 pub(super) fn links(row: &mut Row, view: &View, task: Option<&Task>, c: SemanticTokens) {
     let Some(task) = task else { return };
-    let reserve = if view.tab == Tab::Thread {
-        tr("board-refresh").width() + 2
-    } else if matches!(task.state.as_str(), "failed" | "blocked") {
+    let reserve = if matches!(task.state.as_str(), "failed" | "blocked") {
         if view.more { 16 } else { 5 }
     } else {
         0
@@ -183,126 +181,17 @@ pub(super) fn links(row: &mut Row, view: &View, task: Option<&Task>, c: Semantic
             row.button(&text, c.syntax.path, Action::Tab(Tab::History));
         }
     }
-    if view.tab == Tab::Tasks
-        && (task.result.is_some()
-            || task.reason.is_some()
-            || task.revision_reason.is_some()
-            || task.replies > 0)
-    {
-        let text = format!(" {} › ", tr("board-evidence"));
-        if row.remaining() >= text.width() + reserve {
-            row.button(&text, c.syntax.path, Action::OpenThread(task.id.clone()));
-        }
-    }
-}
-
-fn event_label(event: &ActivityEvent) -> String {
-    match event.kind.as_str() {
-        "task.created" | "task.assigned" | "task.needs_changed" | "task.ready" | "task.claimed"
-        | "task.released" | "task.expired" | "task.completed" | "task.failed" | "task.blocked"
-        | "task.unblocked" | "task.canceled" | "task.reopened" | "task.revised"
-        | "task.invalidated" | "message.posted" | "message.edited" | "message.deleted" => tr(
-            &format!("board-event-{}", event.kind.replace(['.', '_'], "-")),
-        ),
-        other => other.to_owned(),
-    }
-}
-
-fn event_rows(
-    event: &ActivityEvent,
-    w: usize,
-    c: SemanticTokens,
-) -> impl Iterator<Item = Row> + '_ {
-    let mut row = Row::new(w);
-    if let Some(time) = local_time(&event.created_at) {
-        row.text(&format!(" {time} "), c.text.muted);
-    }
-    row.text(&format!("#{} ", event.task_id), c.syntax.path);
-    let color = match event.kind.as_str() {
-        "task.failed" | "task.expired" => c.status.error,
-        "task.blocked" | "task.invalidated" => c.status.warning,
-        "task.completed" => c.status.success,
-        _ => c.accent,
-    };
-    row.text(&event_label(event), color);
-    if let Some(epoch) = event.epoch.filter(|n| *n > 0) {
-        row.text(&format!(" ×{epoch}"), c.text.muted);
-    }
-    if let Some(actor) = &event.actor {
-        row.text(&format!(" {}", actor_label(actor)), c.accents.user);
-    }
-    if !event.text.is_empty() {
-        row.text(" · ", c.text.muted);
-    }
-    // A multi-page result must not bury the rest of the timeline. Open its
-    // thread to read the full text, including evidence split across replies.
-    let mut rows = wrapped(row, &event.text, w, c);
-    let first = rows.next();
-    let mut second = rows.next();
-    if let Some(row) = &mut second
-        && rows.next().is_some()
-        && let Some(span) = row.line.spans.last_mut()
-    {
-        let width = w.saturating_sub(2);
-        span.content = fit(&format!("{}…", span.content), width).into();
-    }
-    first.into_iter().chain(second).map(move |mut row| {
-        if !event.task_id.is_empty() {
-            row.all(Action::OpenThread(event.task_id.clone()));
-        }
-        row
-    })
-}
-
-fn result_rows(task: &Task, w: usize, c: SemanticTokens) -> impl Iterator<Item = Row> + '_ {
-    [
-        ("board-revision", task.revision_reason.as_deref()),
-        ("board-reason", task.reason.as_deref()),
-        ("board-result", task.result.as_deref()),
-    ]
-    .into_iter()
-    .filter_map(|(label, text)| text.map(|text| (label, text)))
-    .flat_map(move |(label, text)| {
-        let mut row = Row::new(w);
-        row.text(&format!(" {} · ", tr(label)), c.accent);
-        wrapped(row, text, w, c)
-    })
 }
 
 pub(super) fn reading(frame: &mut Frame, view: &View, w: usize, count: usize, c: SemanticTokens) {
     let offset = view.current_page().offset;
-    match view.tab {
-        Tab::Activity => text_window(
-            frame,
-            offset,
-            count,
-            view.activity
-                .events
-                .iter()
-                .flat_map(|e| event_rows(e, w, c)),
-        ),
-        Tab::History => text_window(
-            frame,
-            offset,
-            count,
-            view.history
-                .messages
-                .iter()
-                .flat_map(|m| thread_rows(m, w, c)),
-        ),
-        Tab::Thread => {
-            let evidence = view
-                .thread
-                .task
-                .iter()
-                .filter(|_| view.thread_page.cursor.is_empty())
-                .flat_map(|task| result_rows(task, w, c));
-            let mut messages = view.thread.messages.iter().peekable();
-            let root = messages.next_if(|message| Some(&message.id) == view.selected.as_ref());
-            let root = root.into_iter().flat_map(|m| thread_rows(m, w, c));
-            let replies = messages.flat_map(|m| thread_rows(m, w, c));
-            text_window(frame, offset, count, root.chain(evidence).chain(replies));
-        }
-        _ => {}
-    }
+    text_window(
+        frame,
+        offset,
+        count,
+        view.history
+            .messages
+            .iter()
+            .flat_map(|m| thread_rows(m, w, c)),
+    );
 }
