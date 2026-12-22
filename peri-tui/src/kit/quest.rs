@@ -1,0 +1,162 @@
+//! Quest is an opt-in projection of the existing thread. These envelopes are
+//! the only wire convention. No secondary transcript or execution queue.
+use crate::kit::atoms;
+use ratatui_kit::prelude::Atom;
+use std::sync::LazyLock;
+
+pub(crate) mod marks;
+
+pub(crate) fn enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("PERI_QUEST_MODE")
+            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    });
+    *ENABLED
+}
+
+// Use the random suffix. A window of recent history cannot supply a safe
+// monotonic counter, particularly after re-opening a thread or a rewind.
+pub(crate) fn new_prompt(text: &str) -> String {
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    format!("[Q{}] {text}", &id[16..])
+}
+
+fn valid_id(id: &str) -> bool {
+    id.strip_prefix('Q').is_some_and(|suffix| {
+        (1..=32).contains(&suffix.len()) && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+// Read only the beginning of each logical bubble, even for large streaming
+// messages. A partial prefix never produces a visible row.
+fn header<'a>(text: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let rest = text.strip_prefix(prefix)?;
+    let n = rest.as_bytes().iter().take(34).position(|c| *c == b']')?;
+    let id = &rest[..n];
+    valid_id(id).then(|| (id, &rest[n + 1..]))
+}
+
+pub(crate) fn parse_agent(text: &str) -> Option<(&str, &str)> {
+    let (id, body) = header(text, "[replay:")?;
+    let body = body.strip_prefix(' ').unwrap_or(body);
+    (!body.trim().is_empty()).then_some((id, body))
+}
+
+pub(crate) fn parse_user(text: &str) -> Option<(&str, &str)> {
+    let (id, tail) = header(text, "[")?;
+    if let Some(body) = tail.strip_prefix(' ') {
+        return Some((id, body));
+    }
+    let (_, body) = quoted(tail)?;
+    Some((id, body))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Quote {
+    pub(crate) id: String,
+    pub(crate) original: String,
+    pub(crate) answer: Option<String>,
+}
+
+fn excerpt(text: &str, limit: usize) -> String {
+    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut out: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+impl Quote {
+    pub(crate) fn new(id: &str, original: &str, latest_answer: Option<&str>) -> Self {
+        Self {
+            id: id.to_string(),
+            original: excerpt(original, 200),
+            answer: latest_answer.map(|s| excerpt(s, 480)),
+        }
+    }
+
+    // A newline directly after ']' distinguishes our own quoted envelope
+    // from user-authored Markdown quotes inside a normal prompt.
+    pub(crate) fn wire(&self, draft: &str) -> String {
+        let mut text = format!("[{}]\n> Quest: {}", self.id, self.original);
+        if let Some(answer) = &self.answer {
+            text.push_str("\n> Peri: ");
+            text.push_str(answer);
+        }
+        format!("{text}\n\n{draft}")
+    }
+}
+
+type Reference<'a> = (&'a str, Option<&'a str>);
+fn quoted(tail: &str) -> Option<(Reference<'_>, &str)> {
+    let (quote, body) = tail.strip_prefix("\n> Quest: ")?.split_once("\n\n")?;
+    let fields = quote
+        .split_once("\n> Peri: ")
+        .map_or((quote, None), |(p, a)| (p, Some(a)));
+    Some((fields, body))
+}
+
+pub(crate) static NEW_PROMPT: Atom<u64> = Atom::new(|| 0);
+pub(crate) fn show_new_prompt() {
+    NEW_PROMPT.set(NEW_PROMPT.get().wrapping_add(1));
+}
+
+pub(crate) static EDITING: Atom<bool> = Atom::new(|| false);
+#[derive(Default)]
+pub(crate) struct Recovery {
+    pub(crate) revision: u64,
+    pub(crate) drafts: Vec<(Quote, String)>,
+}
+
+pub(crate) static RECOVERED: Atom<Recovery> = Atom::new(Recovery::default);
+
+pub(crate) fn referenced_original(text: &str) -> Option<&str> {
+    let (_, tail) = header(text, "[")?;
+    let ((original, _), _) = quoted(tail)?;
+    Some(original)
+}
+
+pub(crate) fn is_reply(wire: &str) -> bool {
+    referenced_original(wire).is_some()
+}
+
+pub(crate) fn restore_reply(wire: &str, draft: &str) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some((id, tail)) = header(wire, "[") else {
+        return false;
+    };
+    let Some(((original, answer), _)) = quoted(tail) else {
+        return false;
+    };
+    let quote = Quote {
+        id: id.to_owned(),
+        original: original.to_owned(),
+        answer: answer.map(str::to_owned),
+    };
+    let recovered = RECOVERED.state();
+    let mut pending = recovered.write();
+    pending.revision = pending.revision.wrapping_add(1);
+    pending.drafts.push((quote, draft.to_owned()));
+    true
+}
+
+pub(crate) fn reset() {
+    if enabled() {
+        EDITING.set(false);
+        RECOVERED.set(Recovery::default());
+    }
+}
+
+pub(crate) fn notify(key: &str, reason: &str) {
+    atoms::NOTIFICATION.set(Some(atoms::Notification {
+        message: format!("{} {reason}", crate::i18n::tr(key)),
+        until: peri_time::monotonic_now() + std::time::Duration::from_secs(6),
+    }));
+}
+
+#[cfg(test)]
+#[path = "quest_test.rs"]
+mod tests;

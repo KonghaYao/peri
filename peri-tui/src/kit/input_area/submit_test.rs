@@ -382,7 +382,7 @@ impl Component for CommitInputProbe {
 }
 
 /// 在真实 `commit_input` 落点上执行一次探针，返回阻断后的编辑区文本。
-fn probe_commit_input(draft: &str) -> String {
+pub(super) fn probe_commit_input(draft: &str) -> String {
     COMMIT_INPUT_DRAFT.with(|slot| *slot.borrow_mut() = draft.to_owned());
     let observed = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
     let sink = observed.clone();

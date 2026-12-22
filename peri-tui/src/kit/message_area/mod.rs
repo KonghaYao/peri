@@ -19,6 +19,8 @@ mod inline_image_draw;
 mod inline_image_hit;
 mod mermaid_scroll;
 mod props;
+mod quest;
+pub(crate) use quest::QuestArea;
 pub(crate) mod render;
 pub(crate) mod scroll;
 pub(crate) mod selection;

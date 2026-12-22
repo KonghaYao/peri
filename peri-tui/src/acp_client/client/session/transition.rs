@@ -9,6 +9,16 @@ use crate::acp_client::interaction_lifecycle::{TransitionKind, TransitionOperati
 
 use super::guards::{PreparingSessionGuard, SessionProjectionGuard};
 
+pub(super) fn interactive_instructions(quest: bool) -> std::borrow::Cow<'static, str> {
+    let base = crate::acp_client::TUI_SESSION_INSTRUCTIONS;
+    if quest {
+        let extra = include_str!("../../../../prompts/quest.md");
+        format!("{base}\n{extra}").into()
+    } else {
+        base.into()
+    }
+}
+
 /// 冷 load 清理未完成时服务端已把连接绑定到该 owner，客户端必须显式 close。
 fn cleanup_incomplete_owner(error: &AcpError) -> Option<&str> {
     if error.code != -32010 {
@@ -185,7 +195,7 @@ impl AcpTuiClient {
         // 重试路径同样走本函数，因此每次 `session/new` 都带同一份指令。
         if self.projection_mode == ClientProjectionMode::Interactive {
             params["_meta"] = json!({
-                "peri.instructions": crate::acp_client::TUI_SESSION_INSTRUCTIONS,
+                "peri.instructions": interactive_instructions(crate::kit::quest::enabled()),
             });
         }
         let result = match self.transport.send_request("session/new", params).await {

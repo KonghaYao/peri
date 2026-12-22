@@ -60,6 +60,7 @@ pub(crate) use popup::get_cached_slash_items;
 pub(crate) use popup::refresh_slash_items;
 pub(crate) use submit::is_remote_command;
 pub(crate) use submit::send_local_user_bubble;
+pub(crate) use submit::submit_quest_reply;
 
 #[cfg(test)]
 use crate::kit::atoms::ACTIVE_PANEL;

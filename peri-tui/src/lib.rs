@@ -28,3 +28,5 @@ pub mod update;
 
 #[cfg(test)]
 mod terminal_acceptance_test;
+#[cfg(test)]
+mod terminal_quest_test;

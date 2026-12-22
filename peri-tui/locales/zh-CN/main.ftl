@@ -1757,3 +1757,27 @@ board-event-message-posted = 已发布
 board-event-message-edited = 已编辑
 board-event-message-deleted = 已删除
 board-view-task = 查看任务
+
+# Quest 视图
+quest-all = 全部
+quest-starred = 已星标
+quest-archived = 已归档
+quest-star = 星标
+quest-archive = 归档
+quest-restore = 还原
+quest-you = 我
+quest-reply = 回复
+quest-resume = 继续回复
+quest-draft = 输入回复…
+quest-send = 发送
+quest-cancel = 取消
+quest-unread = { $count } 条新回复
+quest-empty = 在下方输入，发起第一个 Quest。
+quest-no-text = 暂无可显示的文字
+quest-no-stars = 暂无星标 Quest。
+quest-no-archive = 暂无已归档的 Quest。
+quest-new-hint = 新建 Quest
+quest-storage-error = 无法读写 Quest 偏好设置
+quest-send-error = 回复发送失败
+quest-read-only = 会话暂不可执行，回复已保留。
+quest-queue-full = 待发送队列已满，草稿已保留。

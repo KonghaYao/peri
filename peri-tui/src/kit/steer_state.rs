@@ -14,6 +14,10 @@ use super::steer_queue::{SteerItemState, SteerQueueAction, SteerQueueItem};
 pub(crate) use super::steer_report::FatalSubmissionReport;
 use super::tui_render_unit::UserAttachment;
 
+fn inline_reply(content: &MessageContent) -> bool {
+    super::quest::enabled() && super::quest::is_reply(&content.text_content())
+}
+
 pub(crate) static STEERS: Atom<SteerState> = Atom::new(SteerState::default);
 pub(crate) static STEER_TX: OnceLock<UnboundedSender<SteerCommand>> = OnceLock::new();
 
@@ -608,6 +612,14 @@ impl SteerState {
             .get_mut(session_id)
             .filter(|session| session.epoch == epoch)?;
         if !draft_is_empty {
+            // 追问有自己独立的编辑器。底部存在新任务草稿也能安全取回。
+            if let Some(index) = session
+                .recovered
+                .iter()
+                .position(|entry| entry.epoch == epoch && inline_reply(&entry.input.content))
+            {
+                return Some(session.recovered.remove(index).input);
+            }
             // 撤回只在空输入框恢复，不能在用户清空新稿后再次自动填入。
             // 明确提交失败的原稿仍保留，避免将撤回规则应用到未发送失败。
             session
@@ -764,10 +776,12 @@ impl SteerState {
                             )
                     }) =>
             {
-                Some(SteerCommandKind::TakeBack {
-                    id,
-                    restore_draft: draft_is_empty,
-                })
+                let restore_draft = draft_is_empty
+                    || snapshot
+                        .items
+                        .iter()
+                        .any(|item| item.input_id == id && inline_reply(&item.content));
+                Some(SteerCommandKind::TakeBack { id, restore_draft })
             }
             _ => None,
         }
@@ -814,12 +828,18 @@ pub(crate) fn enqueue(
     original_draft: String,
     attachments: Vec<PendingAttachment>,
     plugin_selections: Vec<peri_acp_types::session::PluginSelection>,
+    wire_text: Option<&str>,
+    target: Option<(&str, u64)>,
 ) -> Result<(), String> {
     let session_id = atoms::ACTIVE_SESSION_ID.state().read().clone();
     let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+    if target.is_some_and(|scope| scope != (session_id.as_str(), epoch)) {
+        return Err(crate::i18n::tr("quest-read-only"));
+    }
     let input = UserInput {
         input_id: uuid::Uuid::now_v7().to_string(),
-        content: content_with_attachments(&original_draft, &attachments),
+        // Quest 标记与引用只进入交付正文。待发预览、撤回和拒收均保留用户原稿。
+        content: content_with_attachments(wire_text.unwrap_or(&original_draft), &attachments),
         original_draft,
         plugin_selections,
     };

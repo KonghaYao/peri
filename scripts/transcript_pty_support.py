@@ -67,6 +67,7 @@ class Session:
         process=False,
         image=False,
         image_origin="assistant",
+        test=TEST,
     ):
         self.detail = detail
         self.directory = Path(directory)
@@ -122,7 +123,7 @@ class Session:
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         self.proc = subprocess.Popen(
-            [binary, "--ignored", "--exact", TEST, "--nocapture"],
+            [binary, "--ignored", "--exact", test, "--nocapture"],
             stdin=slave,
             stdout=slave,
             stderr=slave,
