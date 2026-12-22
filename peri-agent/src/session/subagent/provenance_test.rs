@@ -164,6 +164,7 @@ async fn compact(session: &Arc<Session>, cwd: &str) {
         &mut owned,
         Some(&SummaryModel),
         &CompactConfig::default(),
+        false,
         &pressure,
         true,
         &mut 0,

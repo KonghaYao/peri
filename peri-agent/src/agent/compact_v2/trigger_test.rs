@@ -138,7 +138,7 @@ fn assert_planned_once() {
 fn test_determine_compact_action_below_threshold() {
     let config = CompactConfig::default();
     assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.50, &config),
+        crate::agent::compact_v2::determine_compact_action(0.50, &config, false),
         CompactAction::Skip
     );
 }
@@ -148,7 +148,7 @@ fn test_determine_compact_action_above_threshold() {
     let config = CompactConfig::default();
     // 默认 smart_compact_enabled = false → 应返回 Micro
     assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.80, &config),
+        crate::agent::compact_v2::determine_compact_action(0.80, &config, false),
         CompactAction::Micro
     );
 }
@@ -160,8 +160,25 @@ fn test_determine_compact_action_smart_enabled() {
         ..Default::default()
     };
     assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.80, &config),
+        crate::agent::compact_v2::determine_compact_action(0.80, &config, false),
         CompactAction::Smart
+    );
+}
+
+#[test]
+fn test_determine_compact_action_async_flag_thresholds() {
+    let config = CompactConfig::default();
+    assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(0.50, &config, true),
+        CompactAction::Skip
+    );
+    assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(0.75, &config, true),
+        CompactAction::Async
+    );
+    assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(0.95, &config, true),
+        CompactAction::Full
     );
 }
 
@@ -188,6 +205,7 @@ async fn test_micro_effective_no_full_overlay() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         false,
         &mut failures,
@@ -229,6 +247,7 @@ async fn test_micro_below_gain_gate_defers_without_writes() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         false,
         &mut failures,
@@ -289,6 +308,7 @@ async fn test_full_condition_does_not_commit_micro_before_full() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         false,
         &mut failures,
@@ -338,6 +358,7 @@ async fn test_micro_then_full_success_does_not_double_count_affected_messages() 
         &mut t,
         Some(&MockSummaryModel),
         &CompactConfig::default(),
+        false,
         &pressure_from_budget(0.98),
         false,
         &mut failures,
@@ -403,6 +424,7 @@ async fn test_force_full_failure_preserves_persistent_excluded_flags_after_prior
         &mut transcript,
         None,
         &config,
+        false,
         &pressure_from_budget(0.50),
         true,
         &mut consecutive_failures,
@@ -441,6 +463,7 @@ async fn test_force_triggers_full_directly() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         true,
         &mut failures,
@@ -480,6 +503,7 @@ async fn test_full_without_llm_fails_no_panic() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         false,
         &mut failures,
@@ -523,6 +547,7 @@ async fn test_full_failure_before_commit_leaves_no_hidden_micro_commit() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         false,
         &mut failures,
@@ -586,6 +611,7 @@ async fn test_estimated_tokens_saved_reflected_in_result() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         false,
         &mut failures,
@@ -641,6 +667,7 @@ async fn test_estimated_tokens_saved_increases_with_more_rounds() {
             &mut t,
             None,
             &config,
+            false,
             &pressure,
             false,
             &mut failures,
@@ -689,6 +716,7 @@ async fn test_run_compact_smart_uses_same_admission_and_never_precommits() {
         &mut t,
         None,
         &config,
+        false,
         &pressure_from_budget(0.98),
         false,
         &mut failures,
@@ -752,6 +780,7 @@ async fn test_smart_full_success_has_no_precommitted_micro_metrics() {
         &mut t,
         Some(&MockSummaryModel),
         &config,
+        false,
         &pressure_from_budget(0.98),
         false,
         &mut failures,
@@ -788,6 +817,7 @@ async fn test_run_compact_failure_limit_returns_explicit_full_failure() {
         &mut t,
         None,
         &config,
+        false,
         &pressure_from_budget(0.98),
         false,
         &mut failures,
@@ -844,6 +874,7 @@ async fn test_run_compact_micro_shadow_mode_returns_shadowed_without_changes() {
         &mut t,
         None,
         &config,
+        false,
         &pressure_from_budget(0.80),
         false,
         &mut failures,
@@ -894,6 +925,7 @@ async fn test_run_compact_smart_shadow_mode_returns_shadowed_without_changes() {
         &mut t,
         None,
         &config,
+        false,
         &pressure_from_budget(0.80),
         false,
         &mut failures,
@@ -950,6 +982,7 @@ async fn test_micro_satisfied_reclaim_applies_once_from_dry_run_plan() {
         &mut t,
         None,
         &config,
+        false,
         &pressure,
         false,
         &mut failures,

@@ -54,6 +54,14 @@ fn coordinator_id_is_explicit_and_off_by_default() {
     assert!(crate::beta_flags::find("kanban-v1").is_none());
 }
 
+#[test]
+fn async_compact_id_is_registered_and_off_by_default() {
+    let id = crate::beta_flags::ASYNC_COMPACT_V1;
+    assert_eq!(id, "async-compact-v1");
+    assert_eq!(crate::beta_flags::find(id).unwrap().id, id);
+    assert!(!BetaFlags::default().is_enabled(id));
+}
+
 /// 查找未命中。
 #[test]
 fn test_find_miss() {

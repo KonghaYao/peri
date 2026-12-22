@@ -105,8 +105,12 @@ pub enum CompactAction {
 ///
 /// 异步模式直接按阈值调度，强制阈值优先。默认模式仍由收益决策决定最终策略。
 #[must_use]
-pub fn determine_compact_action(budget: f64, config: &CompactConfig) -> CompactAction {
-    if config.async_compact_enabled {
+pub fn determine_compact_action(
+    budget: f64,
+    config: &CompactConfig,
+    async_compact: bool,
+) -> CompactAction {
+    if async_compact {
         return if budget >= config.auto_compact_threshold {
             CompactAction::Full
         } else if budget >= config.micro_compact_threshold {
@@ -144,6 +148,7 @@ pub async fn run_compact(
     transcript: &mut MessageTranscript,
     llm: Option<&dyn peri_model::Model>,
     config: &CompactConfig,
+    async_compact: bool,
     pressure: &ContextPressure,
     force: bool,
     consecutive_failures: &mut u32,
@@ -154,6 +159,7 @@ pub async fn run_compact(
         transcript,
         llm,
         config,
+        async_compact,
         pressure,
         force,
         consecutive_failures,
@@ -173,6 +179,7 @@ pub async fn run_compact_with_protected(
     transcript: &mut MessageTranscript,
     llm: Option<&dyn peri_model::Model>,
     config: &CompactConfig,
+    async_compact: bool,
     pressure: &ContextPressure,
     force: bool,
     consecutive_failures: &mut u32,
@@ -184,6 +191,7 @@ pub async fn run_compact_with_protected(
         transcript,
         llm,
         config,
+        async_compact,
         pressure,
         force,
         consecutive_failures,
@@ -201,6 +209,7 @@ pub async fn run_compact_with_facts(
     transcript: &mut MessageTranscript,
     llm: Option<&dyn peri_model::Model>,
     config: &CompactConfig,
+    async_compact: bool,
     pressure: &ContextPressure,
     force: bool,
     consecutive_failures: &mut u32,
@@ -214,6 +223,7 @@ pub async fn run_compact_with_facts(
         transcript,
         llm,
         config,
+        async_compact,
         pressure,
         force,
         consecutive_failures,
@@ -237,6 +247,7 @@ pub async fn run_compact_with_hard_memory(
     transcript: &mut MessageTranscript,
     llm: Option<&dyn peri_model::Model>,
     config: &CompactConfig,
+    async_compact: bool,
     pressure: &ContextPressure,
     force: bool,
     consecutive_failures: &mut u32,
@@ -249,6 +260,7 @@ pub async fn run_compact_with_hard_memory(
         transcript,
         llm,
         config,
+        async_compact,
         pressure,
         force,
         consecutive_failures,
@@ -273,6 +285,7 @@ pub async fn run_compact_with_facts_and_resident(
     transcript: &mut MessageTranscript,
     llm: Option<&dyn peri_model::Model>,
     config: &CompactConfig,
+    async_compact: bool,
     pressure: &ContextPressure,
     force: bool,
     consecutive_failures: &mut u32,
@@ -332,14 +345,14 @@ pub async fn run_compact_with_facts_and_resident(
         0.0
     };
 
-    let compact_action = determine_compact_action(budget_pct, config);
+    let compact_action = determine_compact_action(budget_pct, config, async_compact);
     if compact_action == CompactAction::Skip {
         return skipped_result(before_visible_len);
     }
 
     // The standalone engine owns no turn or worker. Soft pressure is handled by
     // the stage. Never let the legacy planner substitute Micro for a required Full.
-    if config.async_compact_enabled {
+    if async_compact {
         let mut result = skipped_result(before_visible_len);
         if pressure.context_window == 0 {
             return result;

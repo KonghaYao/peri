@@ -64,6 +64,8 @@ pub struct RuntimeServices {
 pub struct CompactContext {
     pub context_budget: Option<ContextBudget>,
     pub compact_config: Option<CompactConfig>,
+    /// 冻结的 `async-compact-v1` beta flag 投影；仅装配期从会话冻结值读取一次。
+    pub async_compact: bool,
     pub compact_llm: Option<Arc<dyn peri_model::Model>>,
     pub compact_pre_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub compact_post_hook: Option<Arc<dyn Fn(bool, usize) + Send + Sync>>,
@@ -188,6 +190,7 @@ impl StageContext {
             compact: CompactContext {
                 context_budget: None,
                 compact_config: None,
+                async_compact: false,
                 compact_llm: None,
                 compact_pre_hook: None,
                 compact_post_hook: None,
@@ -252,6 +255,7 @@ impl StageContext {
             compact: CompactContext {
                 context_budget: None,
                 compact_config: None,
+                async_compact: false,
                 compact_llm: None,
                 compact_pre_hook: None,
                 compact_post_hook: None,
@@ -352,6 +356,7 @@ impl Debug for CompactContext {
             .debug_struct("CompactContext")
             .field("context_budget_present", &self.context_budget.is_some())
             .field("compact_config_present", &self.compact_config.is_some())
+            .field("async_compact", &self.async_compact)
             .field("compact_llm_present", &self.compact_llm.is_some())
             .field("compact_pre_hook_present", &self.compact_pre_hook.is_some())
             .field(

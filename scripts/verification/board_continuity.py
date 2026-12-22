@@ -362,6 +362,56 @@ def check_resources(root, peri, vb, model):
     print("PASS shared resource serialized across hosts, other resource completed independently")
 
 
+def check_session_concurrency(root, peri, vb, model):
+    """One ACP session claims several tasks and runs independent ones together."""
+    names = ("REPO-FIRST", "REPO-SECOND", "OTHER-RESOURCE")
+    entered = {name: threading.Event() for name in names}
+    any_repo = threading.Event()
+    second_repo = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    repo_order = []
+
+    def answer(payload):
+        latest = next(m for m in reversed(payload["messages"]) if m["role"] == "user")
+        name, = [n for n in names if n in json.dumps(latest)]
+        entered[name].set()
+        if name == "OTHER-RESOURCE":
+            assert release.wait(45), "independent task timed out"
+        else:
+            with lock:
+                repo_order.append(name)
+                order = len(repo_order)
+            if order == 1:
+                any_repo.set()
+                assert release.wait(45), "first resource task timed out"
+            else:
+                second_repo.set()
+        return {"content": "done " + name}
+
+    model.answer = answer
+    with ExitStack() as stack:
+        stack.enter_context(host(root, peri, vb, False))
+        project, = (root / "home/.peri/boards").iterdir()
+        tool = stack.enter_context(board(root, vb, project))
+        ids = []
+        try:
+            for name, resource in zip(names, ("repo-session", "repo-session", "other-session")):
+                ids.append(tool("task_create", channel="work", text=name, assignee="peri",
+                                labels={"resource": resource})["task"]["id"])
+            assert any_repo.wait(15), "no resource task started"
+            assert entered["OTHER-RESOURCE"].wait(15), "independent task did not run concurrently"
+            assert not second_repo.wait(0.5), "same-resource tasks overlapped"
+            for task_id in ids:
+                assert tool("read", id=task_id)["message"]["task"]["state"] == "claimed"
+        finally:
+            release.set()
+        assert second_repo.wait(15), "second resource task did not start after release"
+        for task_id in ids:
+            settle(tool, model, project, task_id, 1, "completed")
+    print("PASS one session ran independent tasks together and serialized shared resource")
+
+
 def check_invalid_evidence(root, peri, vb, model):
     """Seed native settlements while no host is consuming tasks."""
     def never(_):
@@ -422,6 +472,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-resources", action="store_true",
                        help="test concurrent claims from three ACP processes")
+    modes.add_argument("--check-session-concurrency", action="store_true",
+                       help="test concurrent claims and execution within one ACP session")
     modes.add_argument("--check-invalid-evidence", action="store_true",
                        help="check rejection of invalid or oversized dependencies")
     modes.add_argument("--board-read", action="store_true",
@@ -443,6 +495,8 @@ def main():
             scenario = run
             if args.check_resources:
                 scenario = check_resources
+            if args.check_session_concurrency:
+                scenario = check_session_concurrency
             if args.check_invalid_evidence:
                 scenario = check_invalid_evidence
             scenario(root, args.peri.resolve(), args.vb.resolve(), model)

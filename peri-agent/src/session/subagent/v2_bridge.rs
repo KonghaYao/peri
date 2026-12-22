@@ -271,6 +271,11 @@ pub fn build_v2_subagent_context(
     let turn = session.start_turn();
     let transcript = session.transcript();
     let queue_clone = session.queue().clone();
+    let async_compact = session
+        .store()
+        .frozen
+        .beta_flags
+        .is_enabled(peri_acp_types::beta_flags::ASYNC_COMPACT_V1);
 
     // 独立构造入口也以 Session 的冻结关闭集为准，不能依赖 factory 的预过滤。
     let disabled = session
@@ -382,6 +387,7 @@ pub fn build_v2_subagent_context(
     if let Some(cc) = compact_config {
         builder = builder.with_compact_config(cc);
     }
+    builder = builder.with_async_compact(async_compact);
     if let Some(llm) = compact_llm {
         builder = builder.with_compact_llm(llm);
     }

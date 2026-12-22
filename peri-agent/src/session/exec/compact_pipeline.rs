@@ -474,7 +474,7 @@ async fn run_v2_compact_with_cancel(
         r = compact_v2::run_compact_with_hard_memory(
             transcript,
             Some(model),
-            config,
+            config, false,
             &compact_v2::ContextPressure {
                 estimated_tokens: 0,
                 context_window: u32::MAX,

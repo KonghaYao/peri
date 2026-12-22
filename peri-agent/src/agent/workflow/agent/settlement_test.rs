@@ -171,6 +171,7 @@ pub(super) fn workflow_context(
         session_id: Some(PARENT.into()),
         session_resources: Some(resources),
         compact_config: None,
+        beta_flags: Default::default(),
         profile: ExecutionProfile::default(),
         system_prompt: Some("workflow system".into()),
         external_instructions: None,

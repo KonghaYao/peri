@@ -779,23 +779,23 @@ fn mounted_board_click_and_wheel_use_live_area_after_queue() {
 
 #[test]
 #[serial]
-fn mounted_activity_click_routes_to_thread_without_replacing_primary_session() {
-    use peri_acp_types::board::{ActivityEvent, Message};
+fn mounted_board_hides_removed_views_and_keeps_task_selection() {
     let _guard = LayoutAtomsGuard::install();
     crate::i18n::init(Some("zh-CN"));
     let probe = BoardProbeGuard::install();
     let mut board = fixture(true);
-    board.tab = Tab::Activity;
-    board.activity.events.push(ActivityEvent {
-        kind: "task.revised".into(),
-        task_id: "831".into(),
-        actor: Some("local:user:1+reviewer".into()),
-        text: "证据缺失".into(),
-        ..Default::default()
-    });
+    board.selected = None;
     let buffer = render_column_with(TERM_W, TERM_H, board, vec![queued_item(0)]);
     let lines = buffer_lines(&buffer, TERM_W, TERM_H);
-    let row = row_of(&compact_lines(&lines), &lines, "#831 已打回 reviewer");
+    let compact = compact_lines(&lines);
+    let screen = compact.join("\n");
+    for removed in ["活动", "讨论", "收件箱", "✉"] {
+        assert!(!screen.contains(removed), "{removed}: {screen}");
+    }
+    for visible in ["任务", "待处理", "核验布局", "#43"] {
+        assert!(screen.contains(visible), "{visible}: {screen}");
+    }
+    let row = row_of(&compact, &lines, "#43");
     let area = probe.area().unwrap();
     let targets = probe.targets().unwrap();
     let click = Event::Mouse(MouseEvent {
@@ -808,28 +808,8 @@ fn mounted_activity_click_routes_to_thread_without_replacing_primary_session() {
         panel::handle_event(Some(area), &targets, click),
         EventResult::Consumed
     );
-    let mut thread = BOARD.state().read().clone();
-    assert_eq!(thread.tab, Tab::Thread);
-    assert_eq!(thread.selected.as_deref(), Some("831"));
-    thread.loading = false;
-    thread.error = None;
-    thread.thread.task = Some(Task {
-        id: "831".into(),
-        result: Some("新增两条测试".into()),
-        ..Default::default()
-    });
-    thread.thread.messages.push(Message {
-        actor: "worker".into(),
-        text: "evidence.log".into(),
-        ..Default::default()
-    });
-    let buffer = render_column_with(TERM_W, TERM_H, thread, vec![queued_item(0)]);
-    let lines = buffer_lines(&buffer, TERM_W, TERM_H);
-    let screen = compact_lines(&lines).join("\n");
-    assert!(
-        screen.contains("结果·新增两条测试") && screen.contains("evidence.log"),
-        "{screen}"
-    );
+    let selected = BOARD.state().read().clone();
+    assert_eq!(selected.selected.as_deref(), Some("43"));
     assert!(
         screen.contains("排队消息-0") && screen.contains('❯'),
         "{screen}"

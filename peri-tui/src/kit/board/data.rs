@@ -4,7 +4,7 @@ use super::{Action, BOARD, STATES, Summary, Tab, TaskSort, View};
 use crate::acp_client::AcpTuiClient;
 use crate::kit::atoms::{ACP_CLIENT_HANDLE, COORDINATOR_ACTIVE};
 use parking_lot::Mutex;
-use peri_acp_types::board::{Activity, Messages, Tasks};
+use peri_acp_types::board::{Messages, Tasks};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -84,7 +84,6 @@ async fn request<T: DeserializeOwned>(
             -32003 => "board-denied",
             -32004 => "board-missing",
             -32005 => "board-stale",
-            -32006 => "board-upgrade",
             -32602 => "board-invalid",
             _ => "board-offline",
         })?;
@@ -94,11 +93,7 @@ async fn request<T: DeserializeOwned>(
 #[derive(Default)]
 struct Refresh {
     tasks: Tasks,
-    thread: Option<Messages>,
-    inbox: Option<Messages>,
-    inbox_error: Option<&'static str>,
     history: Option<Messages>,
-    activity: Option<Activity>,
     tab_error: Option<&'static str>,
     selected: Option<String>,
 }
@@ -130,7 +125,7 @@ fn include_failures(tasks: &mut Tasks, view: &View) {
 
 async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Result<Refresh> {
     // Do not reuse an inactive task cursor for another tab. When folded
-    // only refresh the overview and the inbox badge.
+    // only refresh the overview.
     let task_page = view.expanded && view.tab == Tab::Tasks;
     let mut params = page(if task_page { &view.page.cursor } else { "" });
     params["state"] = json!(STATES[view.filter]);
@@ -139,16 +134,7 @@ async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Resul
         // resolving workers for 32 invisible task bodies on each live tick.
         params["limit"] = json!(1);
     }
-    let inbox_params = if view.expanded && view.tab == Tab::Inbox {
-        page(&view.inbox_page.cursor)
-    } else {
-        json!({"limit":1})
-    };
-    let (tasks, inbox) = tokio::join!(
-        request::<Tasks>(client, identity, "board/tasks", params),
-        request::<Messages>(client, identity, "board/inbox", inbox_params),
-    );
-    let mut tasks = tasks?;
+    let mut tasks = request::<Tasks>(client, identity, "board/tasks", params).await?;
     if task_page {
         include_failures(&mut tasks, view);
     }
@@ -177,37 +163,21 @@ async fn fetch(client: &AcpTuiClient, identity: &Identity, view: &View) -> Resul
         selected,
         ..Default::default()
     };
-    match inbox {
-        Ok(inbox) => update.inbox = Some(inbox),
-        Err(error) => update.inbox_error = Some(error),
-    }
     if !view.expanded {
         return Ok(update);
     }
     let mut params = page(&view.current_page().cursor);
     match view.tab {
         Tab::Tasks => {}
-        Tab::Thread | Tab::History => {
+        Tab::History => {
             if let Some(id) = &view.selected {
                 params["taskId"] = json!(id);
-                let history = view.tab == Tab::History;
-                let method = if history {
-                    "board/history"
-                } else {
-                    "board/thread"
-                };
-                match request(client, identity, method, params).await {
-                    Ok(messages) if history => update.history = Some(messages),
-                    Ok(messages) => update.thread = Some(messages),
+                match request(client, identity, "board/history", params).await {
+                    Ok(messages) => update.history = Some(messages),
                     Err(error) => update.tab_error = Some(error),
                 }
             }
         }
-        Tab::Activity => match request(client, identity, "board/activity", params).await {
-            Ok(activity) => update.activity = Some(activity),
-            Err(error) => update.tab_error = Some(error),
-        },
-        Tab::Inbox => update.tab_error = update.inbox_error,
     }
     Ok(update)
 }
@@ -235,20 +205,13 @@ fn publish(view: &mut View, old: &View, result: Result<Refresh>) {
         }
     };
     view.error = update.tab_error;
-    view.inbox_error = update.inbox_error;
-    if update.inbox_error.is_some() {
-        view.inbox = Messages::default();
-    }
     if update.tab_error.is_some() {
         match view.tab {
             Tab::History => view.history = Messages::default(),
-            Tab::Activity => view.activity = Activity::default(),
-            Tab::Thread => view.thread = Messages::default(),
-            Tab::Tasks | Tab::Inbox => {}
+            Tab::Tasks => {}
         }
     }
     view.summary = Some(Summary::from_page(&update.tasks));
-    view.inbox.unread = update.inbox.as_ref().and_then(|data| data.unread);
     if !view.expanded {
         return;
     }
@@ -256,23 +219,9 @@ fn publish(view: &mut View, old: &View, result: Result<Refresh>) {
         view.page.next = update.tasks.cursor.clone().unwrap_or_default();
         view.tasks = update.tasks;
     }
-    if let Some(activity) = update.activity {
-        view.activity_page.next = activity.cursor.clone().unwrap_or_default();
-        view.activity = activity;
-    }
     if let Some(history) = update.history {
         view.history_page.next = history.cursor.clone().unwrap_or_default();
         view.history = history;
-    }
-    if view.tab == Tab::Inbox
-        && let Some(inbox) = update.inbox
-    {
-        view.inbox_page.next = inbox.cursor.clone().unwrap_or_default();
-        view.inbox = inbox;
-    }
-    if let Some(thread) = update.thread {
-        view.thread_page.next = thread.cursor.clone().unwrap_or_default();
-        view.thread = thread;
     }
     if let Some(id) = update.selected {
         view.choose(id)

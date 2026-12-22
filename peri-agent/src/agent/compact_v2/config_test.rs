@@ -219,16 +219,20 @@ fn test_auto_compact_threshold_default_is_valid() {
 }
 
 #[test]
-fn async_compact_is_opt_in() {
-    assert!(!CompactConfig::default().async_compact_enabled);
+fn async_compact_switch_is_removed_and_beta_flag_decides() {
+    use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, ASYNC_COMPACT_V1};
+
+    let default_json = serde_json::to_string(&CompactConfig::default())
+        .expect("default compact config must serialize");
+    assert!(
+        !default_json.contains("async_compact"),
+        "compact settings must not expose an async switch: {default_json}"
+    );
+
     let mut config: CompactConfig = serde_json::from_str(r#"{"async_compact_enabled":true}"#)
-        .expect("explicit async compact opt-in");
-    assert!(config.async_compact_enabled);
+        .expect("removed field must be ignored by serde");
     let _lock = ENV_LOCK.lock().expect("env lock");
     let saved = env::var_os("PERI_ASYNC_COMPACT");
-    env::set_var("PERI_ASYNC_COMPACT", "0");
-    config.apply_env_overrides();
-    assert!(!config.async_compact_enabled);
     env::set_var("PERI_ASYNC_COMPACT", "1");
     config.apply_env_overrides();
     if let Some(value) = saved {
@@ -236,5 +240,37 @@ fn async_compact_is_opt_in() {
     } else {
         env::remove_var("PERI_ASYNC_COMPACT");
     }
-    assert!(config.async_compact_enabled);
+    let serialized = serde_json::to_string(&config).expect("compact config must serialize");
+    assert!(
+        !serialized.contains("async_compact"),
+        "legacy config/env must not reintroduce an async switch: {serialized}"
+    );
+
+    let off = BetaFlags::default();
+    assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(
+            0.80,
+            &config,
+            off.is_enabled(ASYNC_COMPACT_V1)
+        ),
+        crate::agent::compact_v2::CompactAction::Micro,
+        "beta flag off keeps the default Micro path even with legacy config/env present"
+    );
+
+    let on = BetaFlags::from_values([(
+        ASYNC_COMPACT_V1.to_string(),
+        BetaFlagValue {
+            enabled: true,
+            origin: BetaFlagOrigin::Workspace,
+        },
+    )]);
+    let async_compact = on.is_enabled(ASYNC_COMPACT_V1);
+    assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(0.80, &config, async_compact),
+        crate::agent::compact_v2::CompactAction::Async
+    );
+    assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(0.95, &config, async_compact),
+        crate::agent::compact_v2::CompactAction::Full
+    );
 }
