@@ -85,31 +85,6 @@ fn collapsed_summary_refresh_is_kept_and_bounded() {
 }
 
 #[test]
-fn folded_badge_does_not_overwrite_paged_inbox() {
-    let mut view = View::default();
-    view.inbox_page.cursor = "next".into();
-    view.inbox.messages.push(peri_acp_types::board::Message {
-        id: "old".into(),
-        ..Default::default()
-    });
-    let old = view.clone();
-    publish(
-        &mut view,
-        &old,
-        Ok(Refresh {
-            inbox: Some(Messages {
-                unread: Some(6),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-    );
-    assert_eq!(view.inbox.unread, Some(6));
-    assert_eq!(view.inbox.messages[0].id, "old");
-    assert_eq!(view.inbox_page.cursor, "next");
-}
-
-#[test]
 fn denied_or_late_history_never_leaves_private_text_in_view() {
     let mut view = View {
         expanded: true,
@@ -135,7 +110,7 @@ fn denied_or_late_history_never_leaves_private_text_in_view() {
         }),
     );
     assert!(view.history.messages.is_empty());
-    view.change(Action::Tab(Tab::Thread));
+    view.change(Action::Tab(Tab::Tasks));
     publish(
         &mut view,
         &old,
@@ -156,20 +131,17 @@ fn losing_workspace_access_forgets_offscreen_tabs_and_click_targets() {
         ..Default::default()
     };
     view.tasks.tasks.push(Task::default());
-    view.thread
+    view.history
         .messages
         .push(peri_acp_types::board::Message::default());
-    view.inbox = view.thread.clone();
-    view.activity
-        .events
-        .push(peri_acp_types::board::ActivityEvent::default());
+    view.history_page.cursor = "private".into();
     let old = view.clone();
     publish(&mut view, &old, Err("board-denied"));
     assert_ne!(old.generation, view.generation);
     assert_eq!(view.error, Some("board-denied"));
     assert!(view.selected.is_none() && view.summary.is_none());
-    assert!(view.tasks.tasks.is_empty() && view.thread.messages.is_empty());
-    assert!(view.inbox.messages.is_empty() && view.activity.events.is_empty());
+    assert!(view.tasks.tasks.is_empty() && view.history.messages.is_empty());
+    assert!(view.history_page.cursor.is_empty());
 }
 
 #[test]

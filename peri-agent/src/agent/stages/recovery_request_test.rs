@@ -702,6 +702,7 @@ async fn archived_skill_body_is_absent_and_the_first_request_requires_reload() {
         &mut transcript,
         Some(&FixedSummaryModel),
         &crate::agent::compact_v2::CompactConfig::default(),
+        false,
         &crate::agent::compact_v2::ContextPressure {
             estimated_tokens: 0,
             context_window: u32::MAX,

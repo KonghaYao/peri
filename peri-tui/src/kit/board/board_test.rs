@@ -101,11 +101,24 @@ fn centered_pointer_hit_boxes_and_independent_scroll_regions() {
             .collect::<Vec<_>>()
     };
     assert!(hit(3).contains(&Action::Select("42".into())));
-    assert!(hit(3).contains(&Action::OpenThread("41".into())));
+    assert!(hit(3).contains(&Action::Jump("41".into())));
     assert!(hit(13).contains(&Action::More));
-    for tab in [Tab::Tasks, Tab::Thread, Tab::Inbox] {
-        assert!(hit(1).contains(&Action::Tab(tab)));
-    }
+    let tab_hits = hit(1)
+        .into_iter()
+        .filter(|action| matches!(action, Action::Tab(_)))
+        .collect::<Vec<_>>();
+    assert!(!tab_hits.is_empty());
+    assert!(
+        tab_hits
+            .iter()
+            .all(|action| *action == Action::Tab(Tab::Tasks))
+    );
+    assert!(
+        frame.lines[1]
+            .to_string()
+            .split_whitespace()
+            .all(|word| !matches!(word, "Activity" | "Thread" | "Inbox"))
+    );
     frame.targets.scroll(&mut view, 3, true);
     assert_eq!((view.page.offset, view.detail_page.offset), (2, 0));
     frame.targets.scroll(&mut view, 12, true);
@@ -124,8 +137,9 @@ fn task_header_click_sorts_without_top_right_sort_control() {
     let frame = draw(&view, 106, 14);
     let tabs = frame.lines[1].to_string();
     assert!(tabs.contains("任务"));
-    assert!(tabs.contains("讨论"));
-    assert!(tabs.contains("收件箱"));
+    assert!(!tabs.contains("活动"));
+    assert!(!tabs.contains("讨论"));
+    assert!(!tabs.contains("收件箱"));
     assert!(tabs.contains("待处理"));
     assert!(!tabs.contains("按状态排序"));
     assert!(!tabs.contains("按编号排序"));
@@ -170,7 +184,7 @@ fn single_row_detail_viewport_scrolls_one_row_at_a_time() {
 
 #[test]
 #[serial]
-fn task_detail_stays_separate_from_thread_tab() {
+fn task_detail_renders_without_removed_surfaces() {
     crate::i18n::init(Some("zh-CN"));
     let mut view = fixture();
     view.change(Action::Toggle);
@@ -181,7 +195,9 @@ fn task_detail_stays_separate_from_thread_tab() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(text.matches("讨论").count(), 1, "{text}");
+    for removed in ["活动", "讨论", "收件箱", "结果与证据", "✉"] {
+        assert!(!text.contains(removed), "{removed}: {text}");
+    }
     assert!(text.contains("任务详情"), "{text}");
     assert!(text.contains("核验 CLI · README 🌐"), "{text}");
     assert!(text.contains("Missing CLI instructions"), "{text}");
@@ -195,10 +211,14 @@ fn task_detail_is_rendered_without_reply_controls() {
     view.change(Action::Toggle);
     let frame = draw(&view, 106, 18);
     let tabs = frame.lines[1].to_string();
-    assert!(tabs.contains("Thread"));
+    assert!(tabs.contains("Tasks"));
+    for removed in ["Activity", "Thread", "Inbox"] {
+        assert!(!tabs.contains(removed), "{tabs}");
+    }
     let footer = frame.lines[17].to_string();
     assert!(!footer.contains("Reply"));
     assert!(!footer.contains("Full thread"));
+    assert!(!footer.contains("Evidence"));
     assert!(footer.contains("More"));
 }
 
@@ -355,24 +375,24 @@ fn mounted_board_resizes_without_consuming_the_composer() {
 }
 
 #[test]
-fn returning_from_other_tabs_restores_filtered_page_and_task() {
+fn returning_from_history_restores_filtered_page_and_task() {
     let mut view = fixture();
     view.filter = 1;
     view.selected = Some("44".into());
     view.page.cursor = "cursor-A".into();
     view.page.offset = 3;
-    view.change(Action::Tab(Tab::Thread));
+    view.change(Action::Tab(Tab::History));
     assert_eq!(view.current_page(), &Page::default());
-    view.change(Action::Tab(Tab::Inbox));
-    view.current_page_mut().next = "inbox-next".into();
+    view.current_page_mut().next = "history-next".into();
     assert!(view.change(Action::Next(true)));
+    assert_eq!(view.current_page().cursor, "history-next");
     view.change(Action::Tab(Tab::Tasks));
     assert_eq!(view.current_page().cursor, "cursor-A");
     assert_eq!(view.current_page().offset, 3);
     assert_eq!(view.selected.as_deref(), Some("44"));
     assert_eq!(STATES[view.filter], "failed");
-    view.change(Action::Tab(Tab::Inbox));
-    assert_eq!(view.current_page().cursor, "inbox-next");
+    view.change(Action::Tab(Tab::History));
+    assert_eq!(view.current_page(), &Page::default());
 }
 
 #[test]
@@ -524,7 +544,11 @@ fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
             .find(|span| span.content.contains(icon))
             .unwrap_or_else(|| panic!("missing icon {icon}: {row}"));
         assert_eq!(label_span.style.fg, Some(color), "{id}: {row}");
-        assert!(label_span.content.contains(label), "{id}: {row}");
+        if label == "进行中" {
+            assert!(!label_span.content.contains(label), "{id}: {row}");
+        } else {
+            assert!(label_span.content.contains(label), "{id}: {row}");
+        }
         let id_span = line
             .spans
             .iter()
@@ -537,7 +561,7 @@ fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
             .find(|span| span.content.contains(title))
             .unwrap_or_else(|| panic!("missing title {title}: {row}"));
         assert_eq!(title_span.style.fg, Some(sem.text.primary), "{id}: {row}");
-        assert!(row.contains("查看任务"), "{row}");
+        assert!(!row.contains("查看任务"), "{row}");
     }
     assert!(frame.lines[1].to_string().contains("Missing CLI"));
     assert!(frame.lines[2].to_string().contains("等待输入"));
@@ -590,6 +614,101 @@ fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
             .unwrap_or_else(|| panic!("missing expanded title {title}: {row}"));
         assert_eq!(title_span.style.fg, Some(sem.text.primary), "{id}: {row}");
     }
+}
+
+#[test]
+#[serial]
+fn collapsed_row_omits_tool_and_attempt_but_keeps_worker_id_and_elapsed() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    let mut running = exception_task("192", "claimed", "Independent review of the G…", None);
+    running.epoch = 1;
+    running.worker = Some(peri_acp_types::board::Worker {
+        agent_id: "11626180469".into(),
+        attempt: 1,
+        active: true,
+        elapsed_ms: 61_000,
+        activity: Some("Bash".into()),
+        ..Default::default()
+    });
+    view.summary.as_mut().unwrap().tasks = vec![
+        running,
+        exception_task("54", "blocked", "阻塞任务", Some("等待输入")),
+        exception_task("55", "failed", "失败任务", Some("Missing CLI")),
+    ];
+    let frame = draw(&view, 106, 4);
+    let lines: Vec<String> = frame.lines.iter().map(ToString::to_string).collect();
+    let row = lines
+        .iter()
+        .find(|line| line.contains("#192"))
+        .unwrap_or_else(|| panic!("missing row #192: {lines:#?}"));
+    assert!(row.contains("◐ #192"), "{row}");
+    assert!(row.contains("Independent review"), "{row}");
+    assert!(!row.contains("进行中"), "{row}");
+    assert!(!row.contains("查看任务"), "{row}");
+    assert!(!row.contains('›'), "{row}");
+    assert!(!row.contains("11626180469"), "{row}");
+    assert!(!row.contains("Bash"), "{row}");
+    assert!(!row.contains("尝试"), "{row}");
+    assert!(row.contains("…6180469 · 01:01"), "{row}");
+    assert!(row.trim_end().ends_with("01:01"), "{row}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("× 失败") && line.contains("失败任务")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("! 阻塞") && line.contains("阻塞任务")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains("查看任务")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+#[serial]
+fn expanded_task_table_and_detail_omit_tool_and_attempt_but_keep_live_progress() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut running = exception_task("192", "claimed", "Independent review", None);
+    running.epoch = 1;
+    running.worker = Some(peri_acp_types::board::Worker {
+        agent_id: "11626180469".into(),
+        attempt: 1,
+        active: true,
+        elapsed_ms: 61_000,
+        activity: Some("Bash".into()),
+        ..Default::default()
+    });
+    let mut view = fixture();
+    view.expanded = true;
+    view.tab = Tab::Tasks;
+    view.selected = Some("192".into());
+    view.tasks.tasks = vec![running];
+    let frame = draw(&view, 106, 18);
+    let lines: Vec<String> = frame.lines.iter().map(ToString::to_string).collect();
+    let table = lines
+        .iter()
+        .find(|line| line.contains("#192") && line.contains("Independent review"))
+        .unwrap_or_else(|| panic!("missing #192 table row: {lines:#?}"));
+    assert!(table.contains("进行中"), "{table}");
+    assert!(table.contains("01:01"), "{table}");
+    assert!(!table.contains("Bash"), "{table}");
+    assert!(!table.contains("尝试"), "{table}");
+    assert!(!table.contains("×1"), "{table}");
+    let detail = lines
+        .iter()
+        .position(|line| line.contains("任务详情"))
+        .map(|title| lines[title + 1..].join("\n"))
+        .unwrap_or_else(|| panic!("missing task detail: {lines:#?}"));
+    assert!(detail.contains("…6180469 · 01:01"), "{detail}");
+    assert!(detail.contains("Agent 11626180469"), "{detail}");
+    assert!(!detail.contains("Bash"), "{detail}");
+    assert!(!detail.contains("尝试"), "{detail}");
 }
 
 #[test]
@@ -770,8 +889,12 @@ fn mounted_collapsed_board_renders_bounded_exception_rows() {
         screen[2].contains("!阻塞#54阻塞任务") && screen[2].contains("等待"),
         "{screen:#?}"
     );
-    assert!(screen[3].contains("◐进行中#51进行中任务"), "{screen:#?}");
-    assert!(screen[4].contains("◐进行中#52进行中任务二"), "{screen:#?}");
+    assert!(screen[3].contains("◐#51进行中任务"), "{screen:#?}");
+    assert!(screen[4].contains("◐#52进行中任务二"), "{screen:#?}");
+    assert!(
+        screen.iter().all(|line| !line.contains("查看任务")),
+        "{screen:#?}"
+    );
     assert!(
         screen.iter().all(|line| !line.trim().is_empty()),
         "{screen:#?}"
@@ -804,69 +927,74 @@ fn display_timestamps_use_local_time_and_ignore_invalid_input() {
 
 #[test]
 #[serial]
-fn thread_tab_resets_on_new_root_and_inbox_opens_native_threads() {
-    crate::i18n::init(Some("en"));
-    let mut view = fixture();
-    view.change(Action::Toggle);
-    view.change(Action::Tab(Tab::Inbox));
-    view.inbox.messages.push(peri_acp_types::board::Message {
-        thread_id: Some("701".into()),
-        actor: "alice".into(),
-        text: "mention".into(),
-        ..Default::default()
-    });
-    let frame = draw(&view, 60, 12);
-    assert_eq!(
-        frame.targets.click(8, 2),
-        Some(Action::OpenThread("701".into()))
-    );
-    view.change(frame.targets.click(8, 2).unwrap());
-    assert_eq!(view.tab, Tab::Thread);
-    assert_eq!(view.selected.as_deref(), Some("701"));
-    view.thread_page.next = "27".into();
-    view.thread.messages.push(peri_acp_types::board::Message {
-        actor: "local:user:long-account+reviewer".into(),
-        text: "progress 🌐".into(),
-        ..Default::default()
-    });
-    let frame = draw(&view, 60, 12);
-    let reply = frame
-        .lines
-        .iter()
-        .map(ToString::to_string)
-        .find(|line| line.contains("progress 🌐"))
-        .expect("visible reply");
-    assert!(reply.contains("reviewer"));
-    view.change(Action::Tab(Tab::Tasks));
-    assert_eq!(view.selected.as_deref(), Some("42"));
-    assert!(view.thread_page.next.is_empty());
-    assert!(view.thread.messages.is_empty());
+fn removed_board_surfaces_are_not_rendered_or_navigable() {
+    for (locale, removed) in [
+        ("zh-CN", ["活动", "讨论", "收件箱", "结果与证据"]),
+        ("en", ["Activity", "Thread", "Inbox", "Evidence"]),
+    ] {
+        crate::i18n::init(Some(locale));
+        let mut view = fixture();
+        let collapsed = draw(&view, 106, 2);
+        let collapsed_text = collapsed.lines[0].to_string();
+        for label in removed {
+            assert!(
+                !collapsed_text.contains(label),
+                "{locale}: {label}: {collapsed_text}"
+            );
+        }
+        assert!(!collapsed_text.contains('✉'), "{locale}: {collapsed_text}");
+        view.change(Action::Toggle);
+        for width in [40, 60, 80, 106] {
+            let frame = draw(&view, width, 18);
+            let text = frame
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            for label in removed {
+                assert!(!text.contains(label), "{locale} w={width}: {label}: {text}");
+            }
+            assert!(!text.contains('✉'), "{locale} w={width}: {text}");
+            let tab_hits = (0..width)
+                .filter_map(|x| frame.targets.click(x, 1))
+                .filter(|action| matches!(action, Action::Tab(_)))
+                .collect::<Vec<_>>();
+            assert!(
+                !tab_hits.is_empty()
+                    && tab_hits
+                        .iter()
+                        .all(|action| *action == Action::Tab(Tab::Tasks)),
+                "{locale} w={width}: {tab_hits:?}"
+            );
+        }
+    }
 }
 
 #[test]
 #[serial]
-fn thread_scroll_is_bounded_for_dense_line_breaks_and_clamps_after_resize() {
+fn history_scroll_is_bounded_for_dense_line_breaks_and_clamps_after_resize() {
     crate::i18n::init(Some("en"));
     let mut view = fixture();
     view.change(Action::Toggle);
-    view.change(Action::Tab(Tab::Thread));
-    view.thread.messages.push(peri_acp_types::board::Message {
+    view.change(Action::Tab(Tab::History));
+    view.history.messages.push(peri_acp_types::board::Message {
         actor: "runner".into(),
         text: format!("🌐\n{}tail", "\n".repeat(9990)),
         ..Default::default()
     });
     for width in [1, 2, 12, 52] {
-        view.thread_page.offset = 0;
+        view.history_page.offset = 0;
         let first = draw(&view, width, 10);
         first.targets.scroll(&mut view, 2, true);
-        assert_eq!(view.thread_page.offset, 2);
+        assert_eq!(view.history_page.offset, 2);
     }
-    view.thread.messages[0].text = "start\n🌐\ntail".into();
-    view.thread_page.offset = 9990;
+    view.history.messages[0].text = "start\n🌐\ntail".into();
+    view.history_page.offset = 9990;
     let resized = draw(&view, 60, 10);
     assert!(resized.lines.iter().any(|l| l.to_string().contains("tail")));
     resized.targets.scroll(&mut view, 2, false);
-    assert_eq!(view.thread_page.offset, 0);
+    assert_eq!(view.history_page.offset, 0);
 }
 
 #[path = "observation_test.rs"]

@@ -73,6 +73,13 @@ impl StageContextBuilder {
         self
     }
 
+    /// 注入装配期从冻结 beta flag 投影的异步压缩开关。
+    #[must_use]
+    pub fn with_async_compact(mut self, enabled: bool) -> Self {
+        self.compact.async_compact = enabled;
+        self
+    }
+
     #[must_use]
     pub fn with_compact_llm(mut self, llm: Arc<dyn peri_model::Model>) -> Self {
         self.compact.compact_llm = Some(llm);

@@ -272,6 +272,11 @@ pub fn build_stage_context(
     let compact_llm_for_v2 = auxiliary_model
         .clone()
         .or_else(|| cached_llm.map(|c| c.auxiliary_model.clone()));
+    // 异步压缩只由冻结的 beta flag 开启；装配期读取一次，执行路径不重读配置。
+    let async_compact = frozen_session
+        .v2_frozen()
+        .beta_flags
+        .is_enabled(peri_acp_types::beta_flags::ASYNC_COMPACT_V1);
 
     // 提取 cron_scheduler（端口直接 subscribe；无 SessionManager 的 print 路径）
     let cron_scheduler = input.cron_scheduler.clone();
@@ -488,6 +493,7 @@ pub fn build_stage_context(
             context_budget,
             compact_config,
             compact_llm_for_v2,
+            async_compact,
             idle_inbox,
             idle_should_wait,
             has_active_background_tasks,

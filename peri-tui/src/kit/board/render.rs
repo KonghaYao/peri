@@ -245,7 +245,7 @@ fn task_row(
             if row.line.width() + display.width() > after_deps {
                 break;
             }
-            row.button(&display, c.syntax.path, Action::OpenThread(dep.clone()));
+            row.button(&display, c.syntax.path, Action::Jump(dep.clone()));
         }
         row.add("", fg, after_deps.saturating_sub(row.line.width()), None);
         if replies > 0 {
@@ -293,7 +293,6 @@ fn message_header(message: &Message, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
     if let Some(id) = message.thread_id.as_ref() {
         row.text(&format!(" #{id} "), c.syntax.path);
-        row.all(Action::OpenThread(id.clone()));
     }
     if let Some(time) = message
         .created_at
@@ -466,14 +465,7 @@ fn actions(view: &View, w: usize, c: SemanticTokens) -> Row {
             }
         }
     } else {
-        if view.tab == Tab::Thread {
-            insight::links(&mut row, view, view.thread.task.as_ref(), c);
-        } else if view.tab == Tab::History {
-            row.button(
-                &format!(" ‹ {} ", tr("board-thread")),
-                c.syntax.path,
-                Action::Tab(Tab::Thread),
-            );
+        if view.tab == Tab::History {
             row.text(
                 &format!(
                     " #{} · {} ",
@@ -554,7 +546,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
                 row.button(
                     &format!(" #{need}"),
                     c.syntax.path,
-                    Action::OpenThread(need.clone()),
+                    Action::Jump(need.clone()),
                 );
             }
             rows.push(row);
@@ -637,22 +629,7 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
                 detail(view, w, left - visible, c, &mut frame)
             }
         }
-        Tab::Thread | Tab::Activity | Tab::History => {
-            insight::reading(&mut frame, view, w, count, c)
-        }
-        Tab::Inbox => {
-            let rows = view
-                .inbox
-                .messages
-                .iter()
-                .map(|m| {
-                    let mut row = message_header(m, w, c);
-                    row.add(&m.text, c.text.primary, row.remaining(), None);
-                    row
-                })
-                .collect();
-            window(&mut frame, rows, count, view.current_page().offset, false)
-        }
+        Tab::History => insight::reading(&mut frame, view, w, count, c),
     }
     if count > 0 && frame.lines.len() == content_start {
         let mut row = Row::new(w);

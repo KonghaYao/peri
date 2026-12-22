@@ -55,8 +55,8 @@ pub use recovery_refresh::{
     STALE_RECOVERY_HINT_CORRECTION,
 };
 
-pub use compact_engine::CompactResult;
 pub(crate) use compact_engine::skipped_result;
+pub use compact_engine::CompactResult;
 
 /// Compact 执行语义结果（事实源 peri-acp-types::compact）
 pub use peri_acp_types::compact::CompactOutcome;

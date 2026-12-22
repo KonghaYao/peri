@@ -556,14 +556,12 @@ where
 /// Compact 系统配置（纯数据契约；配置来源为外部配置文件）。
 ///
 /// 反序列化时自动 clamp 阈值到 [0.0, 1.0] 并 warn，防止配置错误导致
-/// budget 检查被静默绕过。
+/// budget 检查被静默绕过。实验性异步压缩由 beta flag `async-compact-v1`
+/// 开启，不在此配置中重复设开关。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactConfig {
     #[serde(default = "default_true")]
     pub auto_compact_enabled: bool,
-    /// 异步模式跳过 Micro，软阈值尝试预留摘要，硬阈值由 Full 兜底。
-    #[serde(default)]
-    pub async_compact_enabled: bool,
     /// Full Compact 自动触发阈值（百分比，0.0–1.0）。
     #[serde(
         default = "default_threshold_095",
@@ -657,7 +655,6 @@ impl Default for CompactConfig {
     fn default() -> Self {
         Self {
             auto_compact_enabled: default_true(),
-            async_compact_enabled: false,
             auto_compact_threshold: default_threshold_095(),
             micro_compact_threshold: default_threshold_075(),
             micro_compact_stale_steps: default_stale_steps(),
@@ -705,13 +702,6 @@ impl CompactConfig {
 
     /// 在已有配置基础上应用环境变量覆盖
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(value) = std::env::var("PERI_ASYNC_COMPACT") {
-            match value.as_str() {
-                "1" | "true" => self.async_compact_enabled = true,
-                "0" | "false" => self.async_compact_enabled = false,
-                _ => tracing::warn!("invalid PERI_ASYNC_COMPACT override"),
-            }
-        }
         if std::env::var("DISABLE_COMPACT").is_ok() {
             self.auto_compact_enabled = false;
             self.micro_compact_threshold = 1.0;
