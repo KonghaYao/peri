@@ -1,5 +1,21 @@
 import Init
 
+/-! The method vocabulary is independent of pricing. Keep its original namespace. -/
+namespace H32.Optimal
+
+inductive Method where
+  | claude | peri | replaceAll | span | codex | row | snapshot
+  | aider | git | lsp | whole | regex | ast | sloppy | batchExact
+  deriving Repr, DecidableEq
+
+def methods : List Method :=
+  [.claude, .peri, .replaceAll, .span, .codex, .row, .snapshot,
+   .aider, .git, .lsp, .whole, .regex, .ast, .sloppy, .batchExact]
+
+theorem covered (m : Method) : m ∈ methods := by cases m <;> decide
+
+end H32.Optimal
+
 /-! Common one-row replacement language. Atoms denote equal complete
 lines, not stable node IDs. Only the exact tier of a context patch. -/
 namespace H32.Locator

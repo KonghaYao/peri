@@ -384,17 +384,6 @@ namespace H32.Optimal
 
 open Fields Tokens
 
-inductive Method where
-  | claude | peri | replaceAll | span | codex | row | snapshot
-  | aider | git | lsp | whole | regex | ast | sloppy | batchExact
-  deriving Repr, DecidableEq
-
-def methods : List Method :=
-  [.claude, .peri, .replaceAll, .span, .codex, .row, .snapshot,
-   .aider, .git, .lsp, .whole, .regex, .ast, .sloppy, .batchExact]
-
-theorem covered (m : Method) : m ∈ methods := by cases m <;> decide
-
 /-- Fixed frames and per-site markers each separate arguments from receipts.
 For a rule the marker's argument is the template syntax. Its receipt, if any,
 is included once in the frame. Capture sizes are checked before ranking. -/

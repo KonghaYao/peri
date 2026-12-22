@@ -1,4 +1,5 @@
 import H32.Optimal
+import H32.Partial
 
 /-! Batch Exact uses one version-bearing read and one framed atomic write.
 The marker includes the fields and receipt repeated for each pair. Every
@@ -434,3 +435,99 @@ theorem serial (r : Turn) (v m : Nat) (pos : 0 < m) :
     omega
 
 end H32.BatchEnvelope
+
+/-! Two executions reaching the same goal after one mixed first attempt
+and one successful repair. No claim that the repair is still applicable.
+The first request is shared. Its complete receipt includes any status
+vector and acknowledgements of items already committed. -/
+namespace H32.PartialCost
+
+open Tokens Fields
+
+structure Repair where
+  feedback : Nat
+  reads : List Turn
+  frame : Turn
+  context : Nat
+
+/-- One initially valid site that strict retry must resend, with its
+success acknowledgement in the return half of the per-site marker. -/
+structure Item where
+  mark : Turn
+  old : Nat
+  new : Nat
+  context : Nat
+
+def item (x : Item) := emit x.mark [x.old, x.context, x.new, x.context]
+def weight (x : Item) := size x.mark + x.old + x.new + 2*x.context
+def extra (p : Repair) := p.feedback + fresh p.reads + size p.frame + 2*p.context
+
+/-- Common corrected fields for failed sites exclude the distinguishing
+context charged twice via Repair.context. The groups may be interleaved
+on the wire: grouping changes no sums in this additive metric. -/
+def path (request : Nat) (p : Repair) (resend : List Item) (fixed : List Turn) :=
+  (request, p.feedback) :: (p.reads ++
+    [merge (emit p.frame [p.context, p.context]) (resend.map item ++ fixed)])
+
+private theorem merged (f : Turn) (xs : List Turn) :
+    size (merge f xs) = size f + fresh xs := by
+  induction xs with
+  | nil => simp [size, merge, fresh]
+  | cons x xs ih =>
+    simp only [size, merge, fresh, List.map_cons, List.sum_cons] at ih ⊢
+    omega
+
+theorem total (r : Nat) (p : Repair) (xs : List Item) (ys : List Turn) :
+    fresh (path r p xs ys) = r + fresh ys + extra p + (xs.map weight).sum := by
+  have h (x : Item) : size (item x) = weight x := by
+    simp [item, emit, size, weight]
+    omega
+  have paid : fresh (xs.map item) = (xs.map weight).sum := by
+    simp [fresh, List.map_map, Function.comp_def, h]
+  have one (x : Turn) : fresh [x] = size x := by simp [fresh]
+  have step (x : Turn) (t : List Turn) : fresh (x::t) = size x + fresh t := rfl
+  rw [path, step, fresh_append, one, merged, fresh_append, paid]
+  simp only [emit, size, extra, List.sum_cons, List.sum_nil]
+  omega
+
+theorem cheaper (r : Nat) (p a : Repair) (xs : List Item) (ys : List Turn) :
+    fresh (path r p [] ys) < fresh (path r a xs ys) ↔
+      extra p < extra a + (xs.map weight).sum := by
+  rw [total, total, List.map_nil, List.sum_nil]
+  omega
+
+/-- Exactly one rejection on a published batch. The number of equal-size
+items resent by a full retry comes from the actual mask. -/
+theorem one_failed (b live : BatchCommit.Snapshot) (req : BatchResolve.Request)
+    (ok : (Partial.publish b live req).isSome)
+    (one : (Partial.receipt b live req).count false = 1)
+    (r : Nat) (p a : Repair) (x : Item) (y : Turn) :
+    let k := (Partial.accepted b.doc req).length
+    k + 1 = req.length ∧ (
+      fresh (path r p [] [y]) < fresh (path r a (List.replicate k x) [y]) ↔
+        extra p < extra a + k*(size x.mark + x.old + x.new + 2*x.context)) := by
+  intro k
+  simp only [Partial.receipt, if_pos ok] at one
+  refine ⟨?_, ?_⟩
+  · rw [← one]
+    exact (Partial.counts b.doc 0 req).2.2
+  rw [cheaper, List.map_replicate, List.sum_replicate_nat]
+  rfl
+
+/-- When no retry is needed only the extra status tokens
+remain, assuming identical requests and otherwise identical replies. -/
+theorem all_ok (t : Turn) (status : Nat) :
+    fresh [(t.1, t.2 + status)] = fresh [t] + status := by
+  simp [fresh, size, Nat.add_assoc]
+
+/-- One survivor, one repair. An extra read can flip the ranking. -/
+theorem flip :
+    let a : Repair := ⟨2, [], (3,1), 0⟩
+    let p : Repair := ⟨5, [], (3,1), 0⟩
+    let x : Item := ⟨(1,1), 3, 4, 0⟩
+    let bill := fun q xs => fresh (path 21 q xs [(7,1)])
+    bill a [x] = 44 ∧ bill p [] = 38 ∧
+      bill {p with reads := [(1,5)]} [] = 44 ∧
+      bill {p with reads := [(1,6)]} [] = 45 := by decide
+
+end H32.PartialCost

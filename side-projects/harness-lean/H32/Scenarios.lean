@@ -1,6 +1,6 @@
 import H32.BatchCost
 import H32.History
-import H32.Batch
+import H32.Flow
 
 /-! Connect exact text resolution, the single publication boundary, mandatory
 observations and the field catalog. Other methods supply their own evidence.
@@ -16,12 +16,12 @@ def Target (doc : Text) (req : Request) (out : Text) : Prop :=
     (∀ p ∈ ps, Unique doc p.old) ∧ out = render Piece.put tail ps
 
 def execute (base live : Snapshot) (req : Request) : Option Snapshot :=
-  publish base live (prepare base.doc req)
+  Edit.execute live (.strict base req)
 
 theorem execute_iff (base live next : Snapshot) (req : Request) :
     execute base live req = some next ↔
     live = base ∧ Target base.doc req next.doc ∧ next.rev = base.rev + 1 := by
-  rw [execute, publish_iff, prepare_iff]
+  rw [execute, Edit.execute, publish_iff, prepare_iff]
   rfl
 
 /-- Any cut, including a lost reply, leaves either the entire incoming
@@ -198,6 +198,11 @@ structure Site where
 
 def Site.pair (s : Site) := (s.ctx ++ [s.old], s.ctx ++ [s.new])
 
+def Site.hunk (s : Site) : Edit.Hunk := ⟨s.ctx, s.old, s.new⟩
+
+def invoke (rev : Nat) (x : Doc) (q : Edit.Command) : Option Doc :=
+  (Edit.execute ⟨rev,x⟩ q).map BatchCommit.Snapshot.doc
+
 def checked (rev : Nat) (x : Doc) (req : BatchResolve.Request) : Option Doc :=
   let s : BatchCommit.Snapshot := ⟨rev,x⟩
   (execute s s req).map BatchCommit.Snapshot.doc
@@ -219,6 +224,10 @@ the supplied row always exists. Whole rewrites materialize all rows. -/
 def one (m : Method) (rev : Nat) (x : Doc) (s : Site) : Option Doc :=
   match m with
   | .batchExact => checked rev x [s.pair]
+  | .claude => invoke rev x (.claude s.hunk)
+  | .codex => invoke rev x (.codex [s.hunk])
+  | .row => invoke rev x (.row s.i s.old s.new)
+  | .snapshot => invoke rev x (.snapshot x s.i s.new)
   | .whole => some (x.set s.i s.new)
   | .replaceAll | .regex | .ast => some (x.map fun a => if a = s.old then s.new else a)
   | _ => put x (locate m x s) s.new
@@ -232,6 +241,7 @@ def independent (m : Method) : Option Images :=
   let b : Site := ⟨4,2,9,[3]⟩
   let edited : Option Doc := match m with
     | .batchExact => checked 0 x [a.pair,b.pair]
+    | .codex => invoke 0 x (.codex [a.hunk, b.hunk])
     | .span => BatchResolve.prepare x [([2,0,3,2],[9,0,3,9])]
     | .replaceAll | .regex | .ast => one m 0 x a
     | .whole => some ((x.set a.i a.new).set b.i b.new)
@@ -507,3 +517,155 @@ theorem receipt_iff (p : Reprice.Fields) (b : Extra) (premium : Nat) :
   omega
 
 end H32.BatchPost
+
+namespace H32.Information
+
+open Locator
+
+/-- Acknowledged replacement of 1 by 2. A hidden formatter may then turn
+2 into 3. For exact old-row → 9, only the affected row needs new evidence.
+The shared action on the other row produces two different valid files. -/
+theorem hidden_write :
+    let post := fun b : Bool => [if b then 3 else 2, 4]
+    let ok := fun i b old => put (post b) (unique (post b) [] old) 9 = some ((post b).set i 9)
+    let all := fun _ : Bool => True
+    let ack := fun _ : Bool => true
+    put [1,4] (unique [1,4] [] 1) 2 = some (post false) ∧
+    put (post false) (unique (post false) [] 2) 3 = some (post true) ∧
+    ¬ Sufficient all (ok 0) ack ∧
+    Sufficient all (ok 0) (fun b => (post b).headD 0) ∧
+    Sufficient all (ok 1) ack ∧ (post false).set 1 9 ≠ (post true).set 1 9 := by
+  intro post ok all ack
+  refine ⟨rfl, rfl, ?_, ⟨id, ?_⟩, ⟨fun _ => 4, ?_⟩, by decide⟩
+  · apply conflict all (ok 0) ack (a := false) (b := true) trivial trivial rfl
+    intro q h₁ h₂
+    have need (b : Bool) (h : ok 0 b q) : (post b)[0]? = some q := by
+      have pos := (correct_iff (x := post b) (i := 0)
+        (old := if b then 3 else 2) rfl (by cases b <;> decide) _).mp h
+      exact ((candidate_iff ..).mp ((unique_iff ..).mp pos).1).2.2
+    have same := (need false h₁).trans (need true h₂).symm
+    exact (by decide : (2 : Nat) ≠ 3) (Option.some.inj same)
+  · intro b _; cases b <;> rfl
+  · intro b _; cases b <;> rfl
+
+end H32.Information
+
+namespace H32.Series
+
+open Flow Edit
+open BatchCommit (Snapshot)
+
+/-- One-row snapshot protocol, with no hidden changes. Each call asks
+to increment the value in the caller's view. -/
+def state (k : Nat) : Snapshot := ⟨k,[k]⟩
+def inc : Plan := fun v _ => .snapshot v.doc 0 (v.doc.headD 0 + 1)
+def stages (n : Nat) := List.replicate n (quiet inc)
+
+/-- Calls, reads including the initial one, errors, and the entire final snapshot. -/
+def counts (t : Trace) := (t.log.length, t.reads.length, t.errors, t.final)
+
+private def add (r e : Nat) (s : Nat × Nat × Nat × Snapshot) :=
+  (s.1 + 1, s.2.1 + r, s.2.2.1 + e, s.2.2.2)
+
+private theorem fresh (p : Policy) (k n : Nat) (a : Option Reply) :
+    counts (run p (state k) none a (stages (n+1))) =
+    add 1 0 (counts (run p (state (k+1))
+      (p (state k) (.snapshot [k] 0 (k+1)) ⟨true,[]⟩) (some ⟨true,[]⟩) (stages n))) := by
+  simp [stages, List.replicate_succ, run, counts, Trace.errors, add, List.countP_cons,
+    Event.result, Event.ack, quiet, state, inc, after, reply, execute, write, Locator.put,
+    Locator.snapshot, Locator.position, Reply.toolError]
+
+private theorem stale (p : Policy) (k n : Nat) (a : Option Reply) :
+    counts (run p (state (k+1)) (some (state k)) a (stages (n+1))) =
+    add 0 1 (counts (run p (state (k+1))
+      (p (state k) (.snapshot [k] 0 (k+1)) ⟨false,[]⟩) (some ⟨false,[]⟩) (stages n))) := by
+  simp [stages, List.replicate_succ, run, counts, Trace.errors, add, List.countP_cons,
+    Event.result, Event.ack, quiet, state, inc, after, reply, execute, write, Locator.put,
+    Locator.snapshot, Locator.position, Reply.toolError]
+
+private theorem rates (k n : Nat) (a : Option Reply) :
+    counts (run always (state k) none a (stages n)) = (n,n,0,state (k+n)) ∧
+    counts (run keep (state (k+1)) (some (state k)) a (stages n)) = (n,0,n,state (k+1)) ∧
+    counts (run onError (state k) none a (stages (2*n+1))) =
+      (2*n+1,n+1,n,state (k+n+1)) := by
+  induction n generalizing k a with
+  | zero => rw [fresh]; exact ⟨rfl,rfl,rfl⟩
+  | succ n ih =>
+    rw [Nat.mul_succ, show 2*n+2+1 = (2*n+1)+1+1 from rfl, fresh, stale, fresh]
+    simp only [always, keep, onError, Reply.toolError, Bool.not_true, Bool.false_eq_true,
+      ↓reduceIte, stale, Bool.not_false, (ih (k+1) (some ⟨true,[]⟩)).1,
+      (ih k (some ⟨false,[]⟩)).2.1, (ih (k+1) (some ⟨false,[]⟩)).2.2]
+    simp [add, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
+
+theorem increments (n : Nat) :
+    counts (start always (state 0) (stages (n+1))) = (n+1,n+1,0,state (n+1)) ∧
+    counts (start replay (state 0) (stages (n+1))) = (n+1,1,0,state (n+1)) ∧
+    counts (start onError (state 0) (stages (2*n+1))) = (2*n+1,n+1,n,state (n+1)) ∧
+    counts (start keep (state 0) (stages (n+1))) = (n+1,1,n,state 1) := by
+  have full := (rates 0 (n+1) none).1
+  have retry := (rates 0 n none).2.2
+  simp only [Nat.zero_add] at full retry
+  refine ⟨full, ?_, retry, ?_⟩
+  · have eq := equivalent (state 0) (List.replicate (n+1) inc)
+    simp only [List.map_replicate, List.isEmpty_replicate, Nat.succ_ne_zero,
+      decide_false, Bool.false_eq_true, ↓reduceIte] at eq
+    rw [stages, eq]
+    simp only [start, counts, Trace.errors, Prod.mk.injEq] at full ⊢
+    exact ⟨full.1, rfl, full.2.2⟩
+  · rw [start, fresh]
+    simp only [keep, (rates 0 n (some ⟨true,[]⟩)).2.1]
+    rfl
+
+end H32.Series
+
+/-! Cross-checks use the same methods as the unbounded laws above. -/
+namespace H32.Series
+
+open Flow Edit
+open BatchCommit (Snapshot)
+
+/-- Only the accepted edit changes the local image. The next request depends
+on the actual mask. A policy triggered only by total rejection misses that
+a mixed publication already advanced the base. -/
+theorem mixed_then_retry :
+    let s : Snapshot := ⟨0,[1,2]⟩
+    let a : Plan := fun v _ => .batch v [([1],[7,8]),([4],[9])]
+    let b : Plan := fun v prev =>
+      if prev.map Reply.items = some [true,false] then .batch v [([2],[9])] else .batch v []
+    let fs := [quiet a,quiet b]
+    let r := start replay s fs
+    let k := start onError s fs
+    counts r = (2,1,0,⟨2,[7,8,9]⟩) ∧ r.mixed = 1 ∧
+      counts k = (2,1,1,⟨1,[7,8,2]⟩) ∧ k.mixed = 1 ∧
+      (start always s fs).log = r.log := by decide
+
+/-- After 1→2 the target is the original second row. All callers have read
+the current [2,2]. Rebuilding the evidence and simply repeating the request
+are distinct actions. -/
+theorem refreshed :
+    let s := after ⟨0,[1,2]⟩ (.claude ⟨[],1,2⟩)
+    let test := fun q => judge [2,9] ⟨s,q⟩
+    test (.claude ⟨[],2,9⟩) = .rejected ∧
+    test (.batch s [([2],[9])]) = .rejected ∧
+    test (.codex [⟨[],2,9⟩]) = .wrong ∧
+    test (.row 1 2 9) = .correct ∧ test (.snapshot s.doc 1 9) = .correct ∧
+    test (.claude ⟨[2],2,9⟩) = .correct ∧
+    test (.codex [⟨[2],2,9⟩]) = .correct ∧
+    test (.batch s [([2,2],[2,9])]) = .correct := by decide
+
+/-- An outside writer creates a duplicate at the start. A later row update
+still succeeds and returns the predicted receipt. A stale caller therefore
+omits the context needed by the last hunk. Even the *entire* reply history
+agrees with the always-read history; no error signal warns of the wrong edit. -/
+theorem silent_drift :
+    let s : Snapshot := ⟨0,[1,2,3]⟩
+    let fs : List Round := [
+      quiet (fun _ _ => .row 0 1 4),
+      ⟨fun _ _ => .row 1 2 6, fun v => ⟨v.rev+1,v.doc.set 0 3⟩⟩,
+      quiet (fun v _ => .codex [⟨if v.doc.head? = some 3 then [6] else [],3,7⟩])]
+    let a := start always s fs
+    let r := start replay s fs
+    a.log.map Event.ack = r.log.map Event.ack ∧
+      counts a = (3,3,0,⟨4,[3,6,7]⟩) ∧ counts r = (3,1,0,⟨4,[7,6,3]⟩) := by decide
+
+end H32.Series

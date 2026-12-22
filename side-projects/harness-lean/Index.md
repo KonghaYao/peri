@@ -75,18 +75,20 @@
 | H31.2 | [保留重试语义的候选容量限制](H31/report.md) | [Admission](H31/Admission.lean) |
 | H31.3 | [积压充要条件、峰值和平均值反例](H31/Backlog.md) | [Backlog](H31/Backlog.lean) |
 
-## H32　单文件多写、回读与定位效率
+## H32　编辑方法、长流程回读与代价
 
-[研究结论与部分成功](H32/report.md) · [15 种编辑的最优分界](H32/Optimal.md) · [公共证明](H32/Proofs.md) · [协议与对照实验](H32/Experiments.md)
+[方法与长流程结论](H32/report.md) · [15 种编辑的最优分界](H32/Optimal.md) · [公共证明](H32/Proofs.md) · [协议与对照实验](H32/Experiments.md)
 
 | H32 编号 | 问题 | Lean 模块 |
 |---|---|---|
+| 23 | 六种请求的定位、提交、回执与拒绝条件 | [Methods](H32/Methods.lean) |
+| 24 | 缓存与真实文件分离，任意长回读、工具错误与免读判据 | [Flow](H32/Flow.lean) · [场景见证](H32/Scenarios.lean) |
 | 1、2、4 | 精确定位、分段替换、Peri 的匹配与文件流量 | [Model](H32/Model.lean) |
 | 3、10、12、16 | 写后读取、前写影响与下一笔最小代价 | [History](H32/History.lean) |
 | 5–9、13 | 跨写调度、计量、累计输入与误差 | [Cost](H32/Cost.lean) · [Tokens](H32/Tokens.lean) |
 | 11、14、15 | 字段分解、可行候选与最优区间 | [Optimal](H32/Optimal.lean) |
 | 17–21 | 严格批次、发布、重传与三场景对照 | [Batch](H32/Batch.lean) · [BatchCost](H32/BatchCost.lean) · [Scenarios](H32/Scenarios.lean) |
-| 22 | 逐项拒绝、成功子集发布、补写条件与成本 | [Partial](H32/Partial.lean) |
+| 22 | 逐项拒绝、成功子集发布、补写条件与成本 | [Partial](H32/Partial.lean) · [BatchCost](H32/BatchCost.lean) |
 
 ## 复验
 
@@ -128,4 +130,4 @@ python3 -B scripts/long_context.py
 
 [队列实验](scripts/queue_safety.py)也需要 rustc。在完整工作树构建 AgentKernel 后运行 `python3 -B scripts/queue_safety.py`，检查 Rust 选择片段、SQLite 事务和 14 项 Lean 输出，含错误准入与同水位复用的反例。
 
-构建 H32 后，用 [python3 -B scripts/edit_batch.py](scripts/edit_batch.py) 核对严格和部分成功两种语义，用 [python3 -B scripts/edit_matrix.py](scripts/edit_matrix.py) 核对定位和计量。另见[可选的 Rust 与其他编辑协议对照](H32/Experiments.md)。
+先用 `lake build H32.Flow` 单独构建编辑方法与读写流程，用 [python3 -B scripts/edit_methods.py](scripts/edit_methods.py) 核对跨轮状态和回执。构建 H32 后，用 [python3 -B scripts/edit_batch.py](scripts/edit_batch.py) 核对严格和部分成功两种语义，用 [python3 -B scripts/edit_matrix.py](scripts/edit_matrix.py) 核对定位和计量。另见[可选的 Rust 与其他编辑协议对照](H32/Experiments.md)。
