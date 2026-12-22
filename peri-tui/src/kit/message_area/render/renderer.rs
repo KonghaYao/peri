@@ -1,8 +1,4 @@
-//! vm_to_lines + 各变体渲染函数 + 辅助函数。
-//!
-//! [Slice 3] 统一水平网格（§3.1）：所有 entry 共享 `outer + accent + gap + content`
-//! 前缀结构——块首行 `[outer 空][accent 符号][gap]`，续行 `[outer 空][dim 竖线][gap]`；
-//! Narrow 断点 accent 符号退化为 bullet（§11）。正文全部从 content 列起点对齐。
+//! Shared entry rendering for Chat, Quest and nested transcripts.
 
 use super::{error, group, helpers, interaction, reasoning, system, tool_card, user};
 use crate::kit::entry_render_cache::RenderEnv;
@@ -280,21 +276,6 @@ fn mermaid_block(
     (rendered.lines, span)
 }
 
-/// 将单个 TuiRenderUnit 变体转换为渲染行。
-/// 使用 kit::markdown 进行 markdown 解析（无缓存，每次全量）。
-///
-/// Standalone text fixture; both production timelines call [`render_entry`].
-#[cfg(test)]
-pub(crate) fn vm_to_lines(vm: &TuiRenderUnit, grid: &GridSpec) -> Vec<Line<'static>> {
-    vm_to_lines_cached(
-        vm,
-        grid,
-        &mut crate::kit::markdown::MarkdownRenderCache::default(),
-        false,
-    )
-    .0
-}
-
 /// Standalone renderer fixtures can inspect action rows without mounting a timeline.
 #[cfg(test)]
 pub(crate) fn vm_to_lines_cached(
@@ -565,6 +546,10 @@ fn render_localized_entry(
                                     {
                                         lines.push(body_line(Line::default()));
                                     }
+                                    if options.source_blocks {
+                                        lines.extend(segment.lines.iter().cloned().map(&body_line));
+                                        continue;
+                                    }
                                     let start = lines.len();
                                     let (mermaid_lines, span) = mermaid_block(
                                         segment,
@@ -613,6 +598,23 @@ fn render_localized_entry(
                             lines.push(body_line(Line::default()));
                         }
                         match seg {
+                            crate::kit::markdown::MarkdownSegment::Mermaid(segment)
+                                if options.source_blocks =>
+                            {
+                                lines.extend(segment.lines.iter().cloned().map(&body_line));
+                            }
+                            crate::kit::markdown::MarkdownSegment::GenUi(segment)
+                                if options.source_blocks =>
+                            {
+                                for raw in segment.source.lines() {
+                                    lines.extend(
+                                        crate::truncate::wrap_by_width(raw, body_width)
+                                            .into_iter()
+                                            .map(Line::from)
+                                            .map(&body_line),
+                                    );
+                                }
+                            }
                             crate::kit::markdown::MarkdownSegment::Text(seg_lines) => {
                                 for line in seg_lines {
                                     lines.push(body_line(line.clone()));

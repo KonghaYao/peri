@@ -27,6 +27,11 @@ struct Draft {
     input: TextAreaState,
 }
 
+struct Reader {
+    id: String,
+    list: viewport::Position,
+}
+
 #[derive(Default)]
 struct StateData {
     session: String,
@@ -38,6 +43,7 @@ struct StateData {
     editing: Option<String>,
     pending: VecDeque<Draft>,
     scroll: viewport::Position,
+    reading: Option<Reader>,
 }
 
 impl StateData {
@@ -64,6 +70,13 @@ impl StateData {
             && self.drafts.get(&id).is_some_and(|d| d.input.is_empty())
         {
             self.sent(&id);
+        }
+    }
+
+    fn back_to_list(&mut self) {
+        if let Some(reader) = self.reading.take() {
+            self.close();
+            self.scroll = reader.list;
         }
     }
 
@@ -120,6 +133,9 @@ impl StateData {
         if (archive || self.filter == Filter::Starred) && self.editing.as_ref() == Some(&id) {
             self.close();
         }
+        if archive || (self.filter == Filter::Starred && !mark.starred) {
+            self.back_to_list();
+        }
         if mark == marks::Mark::default() {
             self.marks.remove(&id);
         } else {
@@ -129,14 +145,28 @@ impl StateData {
 
     fn action(&mut self, action: Action) {
         match action {
+            Action::Read(id) => {
+                self.close();
+                self.scroll.stop_following();
+                self.reading = Some(Reader {
+                    id,
+                    list: std::mem::replace(&mut self.scroll, viewport::Position::top()),
+                });
+            }
+            Action::Back => self.back_to_list(),
             Action::Filter(filter) => {
                 self.close();
                 self.filter = filter;
                 self.scroll = viewport::Position::top();
             }
-            Action::Archive(id) => self.mark(id, true),
+            Action::Archive(id) => {
+                self.scroll.stop_following();
+                self.mark(id, true);
+            }
             Action::Star(id) => self.mark(id, false),
             Action::Fold(id, answers) => {
+                self.back_to_list();
+                self.scroll.stop_following();
                 if self.editing.as_ref() == Some(&id) {
                     self.close();
                 }
@@ -154,6 +184,7 @@ impl StateData {
                     draft.input.desired_col = None;
                 }
             }
+            Action::Copy(answer) => super::selection::copy_to_clipboard(answer.text.clone()),
             Action::Cancel => self.close(),
             Action::Send => {
                 let Some(id) = self.editing.clone() else {
@@ -171,7 +202,10 @@ impl StateData {
                     draft.quote.wire(text),
                     text.to_owned(),
                 ) {
-                    Ok(()) => self.sent(&id),
+                    Ok(()) => {
+                        self.sent(&id);
+                        self.scroll.follow_quest(&id);
+                    }
                     Err(error) => quest::notify("quest-send-error", &error),
                 }
             }
@@ -242,6 +276,7 @@ pub(crate) fn QuestArea(
             if new_prompt != 0 {
                 let mut data = state.write();
                 data.close();
+                data.reading = None;
                 data.filter = Filter::All;
                 data.scroll = viewport::Position::default();
                 quest::EDITING.set(false);
@@ -253,30 +288,38 @@ pub(crate) fn QuestArea(
         .map_or(grid.line_width(), |a| a.width.saturating_sub(1))
         .max(1);
     let height = area.map_or(0, |a| a.height);
-    let mut rows = view::draw(
+    let mut rows = view::draw_grid(
         &snapshot,
         &state.read(),
-        width,
-        &theme.read(),
+        if grid.line_width() == width {
+            grid
+        } else {
+            super::grid::GridSpec::grid_for(width.saturating_add(1))
+        },
+        std::sync::Arc::clone(&theme.read()),
         &mut cache.write_no_update(),
     );
     if restoring && snapshot.items.is_empty() {
         rows.truncate(1);
         rows.push(view::Row {
-            line: Line::from(crate::i18n::tr("session-restoring")),
+            line: Line::from(crate::i18n::tr("session-restoring")).into(),
             ..Default::default()
         });
     }
-    // Rewinds and window replacement can retire the active reply target.
-    let lost = state
-        .read()
-        .editing
-        .as_ref()
-        .is_some_and(|id| !rows.iter().any(|r| r.owner.as_ref() == Some(id)));
+    // Rewinds and window replacement can retire the active reply or reader.
+    let lost = {
+        let data = state.read();
+        data.editing
+            .as_ref()
+            .or_else(|| data.reading.as_ref().map(|r| &r.id))
+            .is_some_and(|id| !rows.iter().any(|r| r.owner.as_ref() == Some(id)))
+    };
     hooks.use_effect(
         || {
             if lost {
-                state.write().close();
+                let mut data = state.write();
+                data.close();
+                data.back_to_list();
                 quest::EDITING.set(false);
             }
         },

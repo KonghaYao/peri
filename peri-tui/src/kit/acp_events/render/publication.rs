@@ -417,7 +417,7 @@ fn decorated_history(
 /// This projection depends only on transcript order, so completion and replay
 /// cannot remove a rule that was already visible. Keep `committed` free of
 /// presentation rows, since cancellation and replay address its real messages.
-pub(super) fn insert_turn_dividers(
+pub(crate) fn insert_turn_dividers(
     items: &mut im::Vector<TuiRenderUnit>,
     start: usize,
     mut seen_prompt: bool,

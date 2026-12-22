@@ -51,19 +51,17 @@ fn interleaved_replies_remain_under_their_prompt_in_creation_order() {
         user(&quote.wire("second one")),
         answer("[replay:Q1] JSONL example"),
     ]);
-    let rows = render(&data, &StateData::default());
+    let mut state = StateData::default();
+    let rows = render(&data, &state);
     let body = text(&rows);
-    let order = [
-        "export",
-        "Markdown or JSONL",
-        "second one",
-        "JSONL example",
-        "startup",
-        "timer",
-    ];
+    let order = ["export", "second one", "JSONL example", "startup", "timer"];
     let positions = order.map(|s| body.find(s).unwrap());
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
-    assert_eq!(body.matches("Markdown or JSONL").count(), 1);
+    state.action(Action::Read("Q1".into()));
+    let full = text(&render(&data, &state));
+    assert_eq!(full.matches("Markdown or JSONL").count(), 1);
+    assert!(full.find("Markdown or JSONL").unwrap() < full.find("second one").unwrap());
+    assert!(!full.contains("startup"));
     assert!(!body.contains("[replay:"));
     assert!(
         actions(&rows)
@@ -236,6 +234,7 @@ fn resumed_draft_still_quotes_its_original_answer_after_another_arrives() {
     let rows = render(&data, &state);
     assert!(actions(&rows).any(|a| a == &Action::Reply(quote.clone())));
     assert!(text(&rows).contains(&tr("quest-resume")));
+    state.action(Action::Read("Q1".into()));
     state.editing = Some("Q1".into());
     let rows = render(&data, &state);
     assert_eq!(rows.iter().filter(|r| r.cursor).count(), 1);
@@ -303,4 +302,254 @@ fn markdown_is_reparsed_on_resize_and_released_when_the_quest_disappears() {
     assert!(narrow.len() > wide.len());
     draw(&snapshot(vec![]), &state, 20, &dark_theme(), &mut cache);
     assert!(cache.finished.is_empty());
+}
+
+#[test]
+fn body_is_the_actual_chat_rendering_on_both_sides_of_the_brief_threshold() {
+    let mut state = StateData::default();
+    state.action(Action::Read("Q1".into()));
+    let theme = Arc::new(dark_theme());
+    let env = RenderEnv::capture(theme.clone(), crate::kit::atoms::LANG_VERSION.get());
+    let mut cache = Cache::default();
+    for cols in [39, 40, 59, 60, 99, 100, 140] {
+        let grid = GridSpec::grid_for(cols);
+        for body in [
+            "段".repeat(119),
+            "段".repeat(120),
+            format!(
+                "## 短标题\n\n{}\n\n```rust\nlet divider = \"│\";\n```",
+                "甲乙。".repeat(90)
+            ),
+        ] {
+            let original = snapshot(vec![user("ask"), answer(&body)]);
+            let expected = render::render_entry(
+                &env,
+                &original.items[1],
+                &grid,
+                &mut MarkdownRenderCache::default(),
+                None,
+                EntryRenderOptions::timeline(zone_transition(&original.items, 1), None),
+            )
+            .lines;
+            let tagged = snapshot(vec![
+                user("[Q1] ask"),
+                answer(&format!("[replay:Q1] {body}")),
+            ]);
+            let rows = draw_grid(&tagged, &state, grid, theme.clone(), &mut cache);
+            let actual: Vec<_> = rows[2..rows.len() - 1]
+                .iter()
+                .map(|row| row.line.as_ref())
+                .collect();
+            assert_eq!(
+                actual,
+                expected.iter().collect::<Vec<_>>(),
+                "{cols} cols, {} chars",
+                body.chars().count()
+            );
+        }
+    }
+}
+
+#[test]
+fn many_replies_have_no_role_or_id_columns_and_copy_the_untagged_markdown() {
+    let mut items = vec![user("[Q1] title")];
+    let paragraph = "**hello** 你好，读到这里。".repeat(45);
+    for i in 0..12 {
+        if i % 2 == 1 {
+            items.push(user(&format!("[Q1] follow {i}")));
+        }
+        items.push(answer(&format!("[replay:Q1] {i}. {paragraph}")));
+    }
+    let data = snapshot(items);
+    let mut cache = Cache::default();
+    let mut state = StateData::default();
+    state.action(Action::Read("Q1".into()));
+    let theme = Arc::new(dark_theme());
+    let grid = GridSpec::grid_for(88);
+    let rows = draw_grid(&data, &state, grid, theme.clone(), &mut cache);
+    let frame = text(&rows);
+    for forbidden in ["Peri", "You ", "我   ", "Q1", "[replay:"] {
+        assert!(!frame.contains(forbidden), "{forbidden}");
+    }
+    let copied = actions(&rows)
+        .filter_map(|a| match a {
+            Action::Copy(b) => Some(b.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(copied.len(), 12);
+    for (i, raw) in copied.iter().enumerate() {
+        assert_eq!(*raw, format!("{i}. {paragraph}"));
+    }
+    let second = draw_grid(&data, &state, grid, theme, &mut cache);
+    assert!(Arc::ptr_eq(&rows[2].line, &second[2].line));
+}
+
+#[test]
+fn identical_markdown_repainted_when_elapsed_time_changes() {
+    let mut cache = Cache::default();
+    let mut painted = Vec::new();
+    for ms in [100, 900] {
+        let mut msg = answer("[replay:Q1] done");
+        if let TuiRenderUnit::TuiAssistantBubble(b) = &mut msg {
+            Arc::make_mut(b).duration_ms = Some(ms);
+        }
+        let data = snapshot(vec![user("[Q1] ask"), msg]);
+        painted.push(text(&draw(
+            &data,
+            &StateData::default(),
+            90,
+            &dark_theme(),
+            &mut cache,
+        )));
+    }
+    assert_ne!(painted[0], painted[1]);
+}
+
+#[test]
+fn user_surface_covers_the_full_header_but_not_replies_or_follow_ups() {
+    let data = snapshot(vec![
+        user("[Q1] 问题\ncontinued"),
+        answer("[replay:Q1] body"),
+        user("[Q1] again"),
+        answer("[replay:Q1] next"),
+        user("[Q2] folded"),
+    ]);
+    let mut state = StateData::default();
+    state.marks.entry("Q1".into()).or_default().starred = true;
+    state.folded.insert("Q2".into(), 0);
+    for theme in [dark_theme(), light_theme()] {
+        for width in [20, 54, 96] {
+            let rows = draw(&data, &state, width, &theme, &mut Cache::default());
+            let surface = Some(theme.semantic.surface.user);
+            for row in &rows {
+                let header = row.line.to_string().contains("continued")
+                    || row.hits.iter().any(|(_, _, action)| {
+                        matches!(
+                            action,
+                            Action::Fold(..) | Action::Star(_) | Action::Archive(_)
+                        )
+                    });
+                if header {
+                    assert_eq!(row.line.width(), usize::from(width));
+                }
+                for cell in row.line.styled_graphemes(Style::default()) {
+                    assert_eq!(cell.style.bg == surface, header, "{:?}", row.line);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prompt_preview_uses_two_lines_and_keeps_the_complete_original_in_the_reader() {
+    let data = snapshot(vec![user("[Q1] 问题\n预览\n完整原问")]);
+    let theme = dark_theme();
+    for (width, height) in [(20, 3), (54, 2), (96, 2)] {
+        let mut state = StateData::default();
+        let mut cache = Cache::default();
+        let rows = draw(&data, &state, width, &theme, &mut cache);
+        let title = rows
+            .iter()
+            .filter(|row| row.line.style.bg == Some(theme.semantic.surface.user))
+            .collect::<Vec<_>>();
+        assert_eq!(title.len(), height);
+        assert!(title[0].line.to_string().contains("问题"));
+        assert!(title[1].line.to_string().contains("预览…"));
+        assert!(!text(&rows).contains("完整原问"));
+        for action in [
+            Action::Star("Q1".into()),
+            Action::Archive("Q1".into()),
+            Action::Read("Q1".into()),
+        ] {
+            assert!(actions(&rows).any(|a| a == &action), "{action:?}");
+        }
+        state.action(Action::Read("Q1".into()));
+        let full = draw(&data, &state, width, &theme, &mut cache);
+        assert!(text(&full).contains("完整原问"));
+        assert!(!text(&full).contains("预览…"));
+    }
+}
+
+#[test]
+fn second_line_only_signals_truncation_when_content_is_hidden() {
+    assert_eq!(header_tail("预览", 4, true), (vec!["预览".into()], false));
+    assert_eq!(header_tail("预览完", 4, true), (vec!["预…".into()], true));
+    assert_eq!(header_tail("abcde", 4, true), (vec!["abc…".into()], true));
+}
+
+#[test]
+fn list_caps_each_quest_including_its_controls_and_keeps_the_latest_turn() {
+    let mut items = vec![];
+    for i in 1..=5 {
+        items.extend([
+            user(&format!("[Q{i}] topic {i}")),
+            answer(&format!("[replay:Q{i}] {}", "content ".repeat(200))),
+            user(&format!("[Q{i}] follow {i}")),
+            answer(&format!(
+                "[replay:Q{i}] answer {i} {}",
+                "more text ".repeat(99)
+            )),
+        ]);
+    }
+    let data = snapshot(items);
+    let mut state = StateData::default();
+    let rows = render(&data, &state);
+    for i in 1..=5 {
+        let id = format!("Q{i}");
+        let visible = rows
+            .iter()
+            .filter(|r| r.owner.as_ref() == Some(&id))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(visible.len(), LIST_ROWS);
+        let lines = text(&visible);
+        for prefix in ["topic", "follow", "answer"] {
+            assert!(lines.contains(&format!("{prefix} {i}")));
+        }
+        assert!(actions(&visible).any(|a| *a == Action::Read(id.clone())));
+        assert!(actions(&visible).any(|a| matches!(a, Action::Reply(q) if q.id == id)));
+    }
+    state.scroll.jump(9, 30, true);
+    let before = state.scroll.frame(rows, 16);
+    state.action(Action::Read("Q3".into()));
+    let full = render(&data, &state);
+    assert!(text(&full).contains("content"));
+    assert!(actions(&full).any(|a| *a == Action::Back));
+    assert_eq!(state.scroll.frame(full, 16).fields.offset, 0);
+    state.action(Action::Back);
+    let rows = render(&data, &state);
+    let after = state.scroll.frame(rows, 16);
+    assert_eq!(before.lines, after.lines);
+    assert_eq!(before.hits, after.hits);
+}
+
+#[test]
+fn archived_preview_has_a_reader_but_no_reply_and_a_long_draft_stays_editable() {
+    let data = snapshot(vec![
+        user("[Q1] long question\nsecond line\nthird line"),
+        answer(&format!("[replay:Q1] {}", "x".repeat(1500))),
+    ]);
+    let mut state = StateData::default();
+    let mut cache = Cache::default();
+    state.open(Quote::new("Q1", "long question", None));
+    state
+        .drafts
+        .get_mut("Q1")
+        .unwrap()
+        .input
+        .insert_str(&"draft\n".repeat(10));
+    for width in [20, 54, 100] {
+        let rows = draw(&data, &state, width, &dark_theme(), &mut cache);
+        assert!(rows.len() <= LIST_ROWS + 1);
+        assert!(rows.iter().any(|r| r.cursor));
+        assert!(actions(&rows).any(|a| *a == Action::Send));
+    }
+    state.close();
+    state.filter = Filter::Archived;
+    state.marks.entry("Q1".into()).or_default().archived = true;
+    let rows = render(&data, &state);
+    assert!(rows.len() <= LIST_ROWS + 1);
+    assert!(actions(&rows).any(|a| *a == Action::Read("Q1".into())));
+    assert!(!actions(&rows).any(|a| matches!(a, Action::Reply(_))));
 }

@@ -28,13 +28,13 @@ fn draft_and_rejected_earlier_reply_do_not_override_each_other() {
 fn late_reply_keeps_browsing_anchor_and_toolbar() {
     fn rows(n: usize) -> Vec<view::Row> {
         let mut rows = vec![view::Row {
-            line: Line::from("toolbar"),
+            line: Line::from("toolbar").into(),
             ..Default::default()
         }];
         for (quest, count) in [("Q1", n), ("Q2", 8)] {
             rows.extend((0..count).map(|index| view::Row {
                 owner: Some(quest.to_owned()),
-                line: Line::from(format!("{quest}.{index}")),
+                line: Line::from(format!("{quest}.{index}")).into(),
                 ..Default::default()
             }));
         }

@@ -3,7 +3,9 @@
 use super::ScrollbarFields;
 use super::view::{Action, Row};
 use crate::kit::message_area::viewport_policy::{clamp_top, max_scroll};
+use peri_tui_components::scrollbar::SCROLL_LINES;
 use ratatui_kit::ratatui::text::Line;
+use std::sync::Arc;
 
 pub(super) type Hits = Vec<Vec<(u16, u16, Action)>>;
 
@@ -18,8 +20,70 @@ pub(super) struct Position {
     pub offset: usize,
     pub reveal: bool,
     pub grab: Option<u16>,
-    anchor: Option<(String, usize)>,
+    anchor: Option<Anchor>,
     browsing: bool,
+    following: Option<String>,
+}
+
+struct Anchor {
+    id: String,
+    // First actual reading row, excluding the pinned title.
+    within: usize,
+    pinned: bool,
+}
+
+impl Anchor {
+    fn resolve(&self, rows: &[Row], viewport: usize) -> Option<usize> {
+        let first = rows
+            .iter()
+            .position(|r| r.owner.as_ref() == Some(&self.id))?;
+        let reading = first + self.within;
+        if rows.get(reading).and_then(|r| r.owner.as_ref()) != Some(&self.id) {
+            // Folding can remove the reading row, leaving just a title and,
+            // on narrow screens, a separate line of buttons. Show the title.
+            return Some(first);
+        }
+        // A resize can add or remove the pinned slot. Keep the same first
+        // reading row even when a taller window starts showing the title.
+        let reserve = self.within > 0
+            && (self.pinned
+                || rows.get(reading + 1).and_then(|r| r.owner.as_ref()) == Some(&self.id))
+            && can_pin(&rows[first], viewport);
+        Some(reading - usize::from(reserve))
+    }
+}
+
+fn can_pin(first: &Row, viewport: usize) -> bool {
+    // Keep at least one wheel step of text visible below the title.
+    viewport > usize::from(SCROLL_LINES)
+        && first
+            .hits
+            .iter()
+            .any(|(_, _, action)| matches!(action, Action::Fold(..)))
+}
+
+fn pin_and_anchor(rows: &mut [Row], top: usize, viewport: usize) -> Option<Anchor> {
+    let id = rows.get(top)?.owner.clone()?;
+    let within = rows[..top]
+        .iter()
+        .rev()
+        .take_while(|r| r.owner.as_ref() == Some(&id))
+        .count();
+    let first = top - within;
+    // Let a lone final row push the title away instead of hiding it.
+    let pinned = within > 0
+        && rows.get(top + 1).and_then(|r| r.owner.as_ref()) == Some(&id)
+        && can_pin(&rows[first], viewport);
+    if pinned {
+        // Overlay one already scrolled row, keeping both text and hit ranges
+        // together. The content extent, bottom and scrollbar stay unchanged.
+        rows.swap(first, top);
+    }
+    Some(Anchor {
+        id,
+        within: within + usize::from(pinned),
+        pinned,
+    })
 }
 
 impl Position {
@@ -31,56 +95,89 @@ impl Position {
     }
 
     pub fn jump(&mut self, offset: usize, max: usize, earlier: bool) {
+        self.stop_following();
         self.anchor = None;
         self.reveal = false;
         self.offset = offset.min(max);
         self.browsing = self.offset < max || earlier;
     }
 
-    pub fn frame(&mut self, mut rows: Vec<Row>, height: u16) -> Visible {
-        let pinned = rows.drain(..1).next().unwrap_or_default();
+    pub fn follow_quest(&mut self, id: &str) {
+        self.following = Some(id.to_owned());
+        self.browsing = true;
+        self.reveal = false;
+    }
+
+    pub fn stop_following(&mut self) {
+        self.following = None;
+    }
+
+    fn follow_top(&mut self, rows: &[Row], top: usize, viewport: usize) -> usize {
+        let Some(id) = &self.following else {
+            return top;
+        };
+        let Some(last) = rows.iter().rposition(|r| r.owner.as_ref() == Some(id)) else {
+            self.stop_following();
+            return top;
+        };
+        // A folded Quest ends in the title or its separate controls line.
+        if rows[last].hits.iter().any(|(_, _, action)| {
+            matches!(
+                action,
+                Action::Fold(..) | Action::Star(_) | Action::Archive(_)
+            )
+        }) {
+            self.stop_following();
+            return top;
+        }
+        // A later Quest can keep growing independently. Only scroll when
+        // our own tail leaves the current window.
+        if viewport > 0 && !(top..top.saturating_add(viewport)).contains(&last) {
+            (last + 1).saturating_sub(viewport)
+        } else {
+            top
+        }
+    }
+
+    pub fn frame(&mut self, rows: Vec<Row>, height: u16) -> Visible {
+        let mut rows = rows.into_iter();
+        let toolbar = rows
+            .next()
+            .filter(|_| height > 1 || rows.as_slice().is_empty());
         let n = rows.len();
-        let viewport = usize::from(height.saturating_sub(1));
+        let viewport = usize::from(height).saturating_sub(usize::from(toolbar.is_some()));
         let max = max_scroll(n, viewport);
         let mut top = if self.browsing {
             self.anchor
                 .as_ref()
-                .and_then(|(id, within)| {
-                    let start = rows.iter().position(|row| row.owner.as_ref() == Some(id))?;
-                    let size = rows[start..]
-                        .iter()
-                        .take_while(|r| r.owner.as_ref() == Some(id))
-                        .count();
-                    Some(start + (*within).min(size.saturating_sub(1)))
-                })
+                .and_then(|anchor| anchor.resolve(rows.as_slice(), viewport))
                 .unwrap_or(self.offset)
         } else {
             max
         };
+        if self.reveal {
+            self.stop_following();
+        } else {
+            top = self.follow_top(rows.as_slice(), top, viewport);
+        }
         if self.reveal && viewport > 0 {
-            if let Some(index) = rows.iter().position(|r| r.cursor) {
+            if let Some(index) = rows.as_slice().iter().position(|r| r.cursor) {
                 let pad = usize::from(viewport > 2);
+                let below = usize::from(viewport > 1);
                 top = top
                     .min(index.saturating_sub(pad))
-                    .max((index + 1 + pad).saturating_sub(viewport));
+                    .max((index + 1 + below).saturating_sub(viewport));
                 self.browsing = true;
             }
             self.reveal = false;
         }
         self.offset = clamp_top(top, n, viewport);
-        self.anchor = rows.get(self.offset).and_then(|row| {
-            let id = row.owner.as_ref()?;
-            let before = rows[..self.offset]
-                .iter()
-                .rev()
-                .take_while(|r| r.owner.as_ref() == Some(id))
-                .count();
-            Some((id.clone(), before))
-        });
-        let (lines, hits) = std::iter::once(pinned)
-            .chain(rows.into_iter().skip(self.offset))
+        self.anchor = pin_and_anchor(rows.as_mut_slice(), self.offset, viewport);
+        let (lines, hits) = toolbar
+            .into_iter()
+            .chain(rows.skip(self.offset))
             .take(usize::from(height))
-            .map(|row| (row.line, row.hits))
+            .map(|row| (Arc::unwrap_or_clone(row.line), row.hits))
             .unzip();
         Visible {
             lines,
@@ -94,3 +191,7 @@ impl Position {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "viewport_test.rs"]
+mod tests;

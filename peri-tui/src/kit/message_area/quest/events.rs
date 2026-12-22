@@ -180,7 +180,8 @@ impl Frame {
             .fields
             .content_length
             .saturating_sub(self.fields.viewport_length);
-        let delta = i32::from(SCROLL_LINES) * if earlier { -1 } else { 1 };
+        let step = self.fields.viewport_length.min(usize::from(SCROLL_LINES));
+        let delta = step as i32 * if earlier { -1 } else { 1 };
         self.jump(
             data,
             bounded_offset(data.scroll.offset, delta, max),

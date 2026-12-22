@@ -47,6 +47,17 @@ def stable_body(text):
 
 
 class TerminalScreen(pyte.Screen):
+    def draw(self, data):
+        super().draw(data)
+        # pyte 0.8.2 leaves a stale continuation cell behind when a write
+        # replaces only the left half of a wide glyph. A terminal clears
+        # the displaced half with the current erase background.
+        x = self.cursor.x
+        line = self.buffer[self.cursor.y]
+        if (0 < x < self.columns and line[x].data == ""
+                and wcswidth(line[x - 1].data) != 2):
+            line[x] = self.cursor.attrs._replace(data=" ")
+
     # pyte has no alternate-screen storage. Each fixture enters fullscreen once;
     # clear that screen on entry, as xterm does, to avoid libtest header residue.
     def set_mode(self, *modes, **kwargs):

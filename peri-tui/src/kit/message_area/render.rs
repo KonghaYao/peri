@@ -26,8 +26,6 @@ pub(crate) use renderer::is_step_row;
 pub(crate) use renderer::render_entry;
 pub(crate) use renderer::running_header_index;
 #[cfg(test)]
-pub(crate) use renderer::vm_to_lines;
-#[cfg(test)]
 pub(crate) use renderer::vm_to_lines_cached;
 #[cfg(test)]
 pub(crate) use renderer::vm_to_lines_with_options;
@@ -42,3 +40,18 @@ pub(crate) use self::semantic::{is_genui_line, semantic_line_text};
 pub(crate) use self::user::{parse_image_line, render_image_hover_line};
 
 pub(super) use peri_tui_components::activity::process_body_color;
+
+/// Standalone text fixture; both production timelines call [`render_entry`].
+#[cfg(test)]
+pub(crate) fn vm_to_lines(
+    vm: &crate::kit::tui_render_unit::TuiRenderUnit,
+    grid: &super::grid::GridSpec,
+) -> Vec<ratatui_kit::ratatui::text::Line<'static>> {
+    vm_to_lines_cached(
+        vm,
+        grid,
+        &mut crate::kit::markdown::MarkdownRenderCache::default(),
+        false,
+    )
+    .0
+}
