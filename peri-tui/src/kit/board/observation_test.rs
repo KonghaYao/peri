@@ -83,6 +83,13 @@ fn aggregate_and_off_page_attention_survive_filter_and_jump() {
     for field in ["Check CLI", "ac13cafe", "Attempt 3", "bash", "1:01:05"] {
         assert!(worker.contains(field), "{worker}");
     }
+    assert!(!worker.contains("Running"), "{worker}");
+    let attempt = worker
+        .find("Attempt 3")
+        .unwrap_or_else(|| panic!("{worker}"));
+    let duration = worker.find("1:01:05").unwrap_or_else(|| panic!("{worker}"));
+    assert!(attempt < duration, "{worker}");
+    assert!(worker.trim_end().ends_with("1:01:05"), "{worker}");
     let action = frame.targets.click(9, 2).unwrap();
     assert!(view.change(action));
     assert_eq!(view.selected.as_deref(), Some("91"));

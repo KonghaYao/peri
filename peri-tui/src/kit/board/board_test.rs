@@ -524,7 +524,11 @@ fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
             .find(|span| span.content.contains(icon))
             .unwrap_or_else(|| panic!("missing icon {icon}: {row}"));
         assert_eq!(label_span.style.fg, Some(color), "{id}: {row}");
-        assert!(label_span.content.contains(label), "{id}: {row}");
+        if label == "进行中" {
+            assert!(!label_span.content.contains(label), "{id}: {row}");
+        } else {
+            assert!(label_span.content.contains(label), "{id}: {row}");
+        }
         let id_span = line
             .spans
             .iter()
@@ -537,7 +541,7 @@ fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
             .find(|span| span.content.contains(title))
             .unwrap_or_else(|| panic!("missing title {title}: {row}"));
         assert_eq!(title_span.style.fg, Some(sem.text.primary), "{id}: {row}");
-        assert!(row.contains("查看任务"), "{row}");
+        assert!(!row.contains("查看任务"), "{row}");
     }
     assert!(frame.lines[1].to_string().contains("Missing CLI"));
     assert!(frame.lines[2].to_string().contains("等待输入"));
@@ -590,6 +594,59 @@ fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
             .unwrap_or_else(|| panic!("missing expanded title {title}: {row}"));
         assert_eq!(title_span.style.fg, Some(sem.text.primary), "{id}: {row}");
     }
+}
+
+#[test]
+#[serial]
+fn collapsed_row_compacts_executor_omits_status_and_places_elapsed_last() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut view = fixture();
+    let mut running = exception_task("192", "claimed", "Independent review of the G…", None);
+    running.epoch = 1;
+    running.worker = Some(peri_acp_types::board::Worker {
+        agent_id: "11626180469".into(),
+        attempt: 1,
+        active: true,
+        elapsed_ms: 61_000,
+        ..Default::default()
+    });
+    view.summary.as_mut().unwrap().tasks = vec![
+        running,
+        exception_task("54", "blocked", "阻塞任务", Some("等待输入")),
+        exception_task("55", "failed", "失败任务", Some("Missing CLI")),
+    ];
+    let frame = draw(&view, 106, 4);
+    let lines: Vec<String> = frame.lines.iter().map(ToString::to_string).collect();
+    let row = lines
+        .iter()
+        .find(|line| line.contains("#192"))
+        .unwrap_or_else(|| panic!("missing row #192: {lines:#?}"));
+    assert!(row.contains("◐ #192"), "{row}");
+    assert!(!row.contains("进行中"), "{row}");
+    assert!(!row.contains("查看任务"), "{row}");
+    assert!(!row.contains('›'), "{row}");
+    assert!(!row.contains("11626180469"), "{row}");
+    assert!(row.contains("…6180469"), "{row}");
+    let attempt = row.find("尝试 1").unwrap_or_else(|| panic!("{row}"));
+    let time = row.find("01:01").unwrap_or_else(|| panic!("{row}"));
+    assert!(attempt < time, "{row}");
+    assert!(row.trim_end().ends_with("01:01"), "{row}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("× 失败") && line.contains("失败任务")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("! 阻塞") && line.contains("阻塞任务")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains("查看任务")),
+        "{lines:#?}"
+    );
 }
 
 #[test]
@@ -770,8 +827,12 @@ fn mounted_collapsed_board_renders_bounded_exception_rows() {
         screen[2].contains("!阻塞#54阻塞任务") && screen[2].contains("等待"),
         "{screen:#?}"
     );
-    assert!(screen[3].contains("◐进行中#51进行中任务"), "{screen:#?}");
-    assert!(screen[4].contains("◐进行中#52进行中任务二"), "{screen:#?}");
+    assert!(screen[3].contains("◐#51进行中任务"), "{screen:#?}");
+    assert!(screen[4].contains("◐#52进行中任务二"), "{screen:#?}");
+    assert!(
+        screen.iter().all(|line| !line.contains("查看任务")),
+        "{screen:#?}"
+    );
     assert!(
         screen.iter().all(|line| !line.trim().is_empty()),
         "{screen:#?}"

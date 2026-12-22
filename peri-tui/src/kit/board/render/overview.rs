@@ -241,14 +241,13 @@ pub(super) fn collapsed_task_row(task: &Task, w: usize, c: SemanticTokens) -> Ro
     let (icon, fg) = state_marker(&task.state, c);
     row.all(Action::Jump(task.id.clone()));
     row.text(" └ ", fg);
-    row.text(&state_label(&task.state, icon, w >= 50), fg);
+    // In-progress rows lead with the live marker; its state word is redundant.
+    row.text(
+        &state_label(&task.state, icon, w >= 50 && task.state != "claimed"),
+        fg,
+    );
     row.text(&format!(" #{} ", task.id), fg);
-    let action = if w >= 50 {
-        format!(" {} › ", tr("board-view-task"))
-    } else {
-        " › ".to_owned()
-    };
-    let budget = row.remaining().saturating_sub(action.width());
+    let budget = row.remaining();
     let live = if task.state == "claimed" {
         worker_label(task)
     } else {
@@ -272,9 +271,8 @@ pub(super) fn collapsed_task_row(task: &Task, w: usize, c: SemanticTokens) -> Ro
     row.add(
         &text,
         task_title_color(&task.state, c),
-        row.remaining().saturating_sub(action.width()),
+        row.remaining(),
         None,
     );
-    row.right(&action, c.syntax.path, Action::Jump(task.id.clone()));
     row
 }

@@ -50,6 +50,21 @@ pub(super) fn actor(task: &Task) -> Option<&str> {
         .or(task.actor.as_deref())
 }
 
+const WORKER_ID_WIDTH: usize = 8;
+
+/// Worker ids are raw UUID suffixes. Keep a short tail so rows stay compact;
+/// task details still show the full id.
+fn short_worker_id(id: &str) -> String {
+    let clean = id.replace(char::is_control, " ");
+    if clean.width() <= WORKER_ID_WIDTH {
+        return clean;
+    }
+    format!(
+        "…{}",
+        peri_tui_components::text::suffix_by_width(&clean, WORKER_ID_WIDTH - 1)
+    )
+}
+
 pub(super) fn worker_label(task: &Task) -> Option<String> {
     if remote_claim(task) {
         if task.epoch == 0 && task.worker.is_none() {
@@ -64,14 +79,14 @@ pub(super) fn worker_label(task: &Task) -> Option<String> {
         ));
     }
     let worker = task.worker.as_ref()?;
-    Some(format!(
-        "{} · {} · {} · {} {}",
-        fit(&worker.agent_id, 12),
-        activity(task, worker),
-        elapsed(worker.elapsed_ms),
-        tr("board-attempt"),
-        attempt(task)
-    ))
+    let mut parts = vec![short_worker_id(&worker.agent_id)];
+    let status = activity(task, worker);
+    if status != tr("board-claimed") {
+        parts.push(status);
+    }
+    parts.push(format!("{} {}", tr("board-attempt"), attempt(task)));
+    parts.push(elapsed(worker.elapsed_ms));
+    Some(parts.join(" · "))
 }
 
 fn kind(name: &str) -> String {
