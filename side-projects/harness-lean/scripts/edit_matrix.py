@@ -190,7 +190,7 @@ def locator_probes():
 
 def validate(results):
     probes = list(locator_probes())
-    lines = ["import H32.Locator", "import H32.Matrix", "open H32.Locator H32.Cost",
+    lines = ["import H32.Cost", "open H32.Locator H32.Cost",
              "def asInt : Option Nat → Int | none => -1 | some n => Int.ofNat n"]
     expected = []
     for expr, value in probes:

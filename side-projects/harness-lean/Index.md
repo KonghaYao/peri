@@ -77,31 +77,16 @@
 
 ## H32　单文件多写、回读与定位效率
 
-[场景最优报告](H32/Optimal.md)汇总哪类编辑在什么条件下最省。[阶段报告](H32/report.md)比较 Hashline、Claude Code Edit、Codex apply_patch 和 Peri。[协议与实现对照](H32/Methods.md)区分接口证据和代价假设，另有[Hashline 行漂移](H32/Hashline.md)和[Codex 多段补丁](H32/Codex.md)的实际代码实验。
+[研究结论与部分成功](H32/report.md) · [15 种编辑的最优分界](H32/Optimal.md) · [公共证明](H32/Proofs.md) · [协议与对照实验](H32/Experiments.md)
 
-| 编号 | 人读证明 | 机器核验 |
+| H32 编号 | 问题 | Lean 模块 |
 |---|---|---|
-| H32.1 | [精确旧串、首处匹配与两种标签](H32/Locator.md) | [Locator](H32/Locator.lean) |
-| H32.2 | [独立多写与累计位移](H32/Splice.md) | [Splice](H32/Splice.lean) |
-| H32.3 | [增量视图、回读下界与版本检查](H32/Readback.md) | [Readback](H32/Readback.lean) |
-| H32.4 | [Peri 非重叠匹配与文件流量](H32/Peri.md) | [Peri](H32/Peri.lean) |
-| H32.5 | [一般成本界](H32/Cost.md) · [编码实验](H32/Matrix.md) | [Cost](H32/Cost.lean) · [Matrix](H32/Matrix.lean) |
-| H32.6 | [固定候选集的跨写最优性](H32/Schedule.md) | [Schedule](H32/Schedule.lean) |
-| H32.7 | [新增 token、累计输入、重试与回执](H32/Tokens.md) | [Tokens](H32/Tokens.lean) |
-| H32.8 | [任意非负代价下的比较](H32/Meter.md) | [Meter](H32/Meter.lean) |
-| H32.9 | [合批、逐写与回读的 token 分界](H32/Protocols.md) | [Protocols](H32/Protocols.lean) |
-| H32.10 | [前写制造歧义、失败与重试](H32/Impact.md) | [Impact](H32/Impact.lean) |
-| H32.11 | [基础编码的字段分解与整数分界](H32/Fields.md) | [Fields](H32/Fields.lean) · [Thresholds](H32/Thresholds.lean) |
-| H32.12 | [前写改变定位后五条路径的费用](H32/Reprice.md) | [Reprice](H32/Reprice.lean) |
-| H32.13 | [字段相加与完整消息的误差界](H32/Residual.md) | [Residual](H32/Residual.lean) |
-| H32.14 | [15 种方式的合格候选、并列与空集](H32/Optimal.md) | [Optimal](H32/Optimal.lean) |
-| H32.15 | [独立多写、顺次写和逐次回读的最优区域](H32/Optimal.md) | [Envelope](H32/Envelope.lean) |
-| H32.16 | [首次写入改变后续匹配时的最优路径](H32/Optimal.md) | [PostChoice](H32/PostChoice.lean) |
-| H32.17 | [同快照唯一匹配与完整原文分区](H32/Batch.md) | [BatchResolve](H32/BatchResolve.lean) |
-| H32.18 | [单文件原子发布、并发重放与丢失回执](H32/Batch.md) | [BatchCommit](H32/BatchCommit.lean) · [BatchExecution](H32/BatchExecution.lean) |
-| H32.19 | [15 类编辑的三场景执行和逐项费用分界](H32/BatchCompare.md) | [BatchCases](H32/BatchCases.lean) · [BatchFields](H32/BatchFields.lean) |
-| H32.20 | [四方最优区域与首写后最低价](H32/Optimal.md) | [BatchEnvelope](H32/BatchEnvelope.lean) · [BatchPost](H32/BatchPost.lean) |
-| H32.21 | [整批失败重传与首次失优次数](H32/BatchCompare.md) | [BatchRetry](H32/BatchRetry.lean) |
+| 1、2、4 | 精确定位、分段替换、Peri 的匹配与文件流量 | [Model](H32/Model.lean) |
+| 3、10、12、16 | 写后读取、前写影响与下一笔最小代价 | [History](H32/History.lean) |
+| 5–9、13 | 跨写调度、计量、累计输入与误差 | [Cost](H32/Cost.lean) · [Tokens](H32/Tokens.lean) |
+| 11、14、15 | 字段分解、可行候选与最优区间 | [Optimal](H32/Optimal.lean) |
+| 17–21 | 严格批次、发布、重传与三场景对照 | [Batch](H32/Batch.lean) · [BatchCost](H32/BatchCost.lean) · [Scenarios](H32/Scenarios.lean) |
+| 22 | 逐项拒绝、成功子集发布、补写条件与成本 | [Partial](H32/Partial.lean) |
 
 ## 复验
 
@@ -143,6 +128,4 @@ python3 -B scripts/long_context.py
 
 [队列实验](scripts/queue_safety.py)也需要 rustc。在完整工作树构建 AgentKernel 后运行 `python3 -B scripts/queue_safety.py`，检查 Rust 选择片段、SQLite 事务和 14 项 Lean 输出，含错误准入与同水位复用的反例。
 
-构建 H32 后运行 [python3 -B scripts/edit_batch.py --peri](scripts/edit_batch.py)，核对批次定位、提交前后中断、竞争、重放与现行逐项 Edit。省略 `--peri` 可单独运行 Lean 与 Python 对照。详见[样本、反例及适用边界](H32/Batch.md)。
-
-另可运行 [python3 -B scripts/edit_matrix.py --details](scripts/edit_matrix.py) 和 [python3 -B scripts/edit_peri.py](scripts/edit_peri.py)。第一项需要 Python 3.10 以上，第二项还需 rustc。[Codex 对照](scripts/edit_codex.py)可使用独立 apply_patch 或[指定的上游目录](H32/Codex.md)。[Hashline 对照](scripts/edit_hashline.py)另需[两个固定版本文件](H32/Hashline.md)。外部版本仅用于可选实证，Lean 构建不依赖外部源码。
+构建 H32 后，用 [python3 -B scripts/edit_batch.py](scripts/edit_batch.py) 核对严格和部分成功两种语义，用 [python3 -B scripts/edit_matrix.py](scripts/edit_matrix.py) 核对定位和计量。另见[可选的 Rust 与其他编辑协议对照](H32/Experiments.md)。

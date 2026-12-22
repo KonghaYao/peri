@@ -1,6 +1,6 @@
-"""Rust Edit vs H32.Peri, run after lake build H32.Peri with Python 3.10+ and rustc.
+"""Rust Edit vs H32.Peri, run after lake build H32.Model with Python 3.10+ and rustc.
 
-Only temporary UTF-8 files in one process. See H32/Peri.md for the test boundary.
+Only temporary UTF-8 files in one process. See H32/Experiments.md for the test boundary.
 """
 
 import itertools
@@ -137,7 +137,7 @@ fn main() {
 """
 
 LEAN = """
-import H32.Peri
+import H32.Model
 open H32.Peri
 def code : Result → Nat
   | .empty => 0

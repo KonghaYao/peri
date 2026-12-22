@@ -1,4 +1,4 @@
-"""Cross-check BatchResolve, BatchCommit and Peri.run against independent byte operations.
+"""Check strict and partial batches and Peri.run against independent byte operations.
 
 Run with Python 3.10+ after lake build H32. Optional --peri reuses edit_peri
 to run existing Rust snippets on temporary files. No new Rust batch tool.
@@ -15,10 +15,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 LEAN = """
-import H32.BatchResolve
-import H32.BatchCommit
-import H32.Peri
+import H32.Partial
 open H32 H32.Splice H32.BatchResolve H32.BatchCommit
+
+-- A missing middle item must not stop the scan or shift the last lookup.
+#guard Partial.mask [1,2,3] 0 [([1],[8,8]),([9],[0]),([3],[7])] == [true,false,true]
+#guard Partial.publish ⟨7,[1,2,3]⟩ ⟨7,[1,2,3]⟩ [([1],[8,8]),([9],[0]),([3],[7])] ==
+  some ⟨8,[8,8,2,7]⟩
 
 def image : Option Snapshot → List Nat
   | none => []
@@ -48,13 +51,30 @@ def probe (i : Nat) (doc : Text) (req : Request) : IO Unit := do
   let ignoreRev := publish {base with rev := aba.rev} aba p
   let ignoreDoc := publish {base with doc := malformed.doc} malformed p
   let unsafePrefix := publish base base (p <|> prepare doc (req.take 1))
+  -- The partial control re-searches each intermediate image.
+  let rescan := req.foldl (fun x e => (prepare x [e]).getD x) doc
+  let partialAt := fun live => image (Partial.publish base live req)
+  let receiptAt := fun live => (Partial.receipt base live req).map Bool.toNat
   IO.println [[i], image (p.map (Snapshot.mk 0)), image (publish base base p),
               obs base before, obs base after, obs base reply,
               obs (advance base before) reply, obs (advance base after) reply,
               obs other reply, obs aba reply, obs malformed reply,
-              serial.commits :: serial.file, image ignoreRev, image ignoreDoc, image unsafePrefix]
+              serial.commits :: serial.file, image ignoreRev, image ignoreDoc, image unsafePrefix,
+              (Partial.mask doc 0 req).map Bool.toNat, partialAt base, partialAt other,
+              partialAt aba, partialAt malformed, receiptAt base, receiptAt other, rescan]
 
 def main : IO Unit := do
+  -- All pass/fail patterns on eight independent windows, including several
+  -- misses in one batch and length changes before subsequent windows.
+  let base : Snapshot := ⟨7, List.range 8⟩
+  for bits in [:256] do
+    let pass := fun i => bits.testBit i
+    let req := base.doc.map fun i => ([if pass i then i else 9], [8,i])
+    let out := base.doc.flatMap fun i => if pass i then [8,i] else [i]
+    let target := if bits == 0 then none else some (Snapshot.mk 8 out)
+    unless Partial.receipt base base req == base.doc.map pass &&
+        Partial.publish base base req == target do
+      throw (IO.userError s!"incorrect subset for {bits}")
   let docs : List Text := DOCS
   let ops : Request := OPS
   let mut i := 0
@@ -97,18 +117,18 @@ def cases():
 
 def oracle(doc, req):
     """First/last search sees overlapping hits. Emit unchanged gaps left to right."""
-    if not req:
-        return None
+    mask = []
     pos = 0
     output = bytearray()
     for old, new in req:
         start = doc.find(old)
-        if not old or start < pos or start != doc.rfind(old):
-            return None
+        mask.append(int(bool(old) and start >= pos and start == doc.rfind(old)))
+        if not mask[-1]:
+            continue
         output.extend(doc[pos:start])
         output.extend(new)
         pos = start + len(old)
-    return bytes(output) + doc[pos:]
+    return mask, bytes(output) + doc[pos:]
 
 
 def steps(doc, req):
@@ -146,18 +166,22 @@ def rust_check(inputs):
 
 
 def expected(i, doc, req):
-    result = oracle(doc, req)
-    ok = result is not None
+    mask, result = oracle(doc, req)
+    ok = bool(mask) and all(mask)
     live = [8, *result] if ok else [7, *doc]
     reply = [2 if ok else 1, *live]
-    fallback = result if ok else oracle(doc, req[:1])
+    fallback = result if ok else oracle(doc, req[:1])[1]
+    rescan = doc
+    for op in req:
+        rescan = oracle(rescan, [op])[1]
     return [
         [i], [0, *result] if ok else [], live if ok else [],
         [0, 7, *doc], [0, *live], reply, reply, [1, *live],
         [1, 8, 33, *doc], [1, 9, *doc], [1, 7, 33, *doc],
         serial(doc, req),
         [10, *result] if ok else [], [8, *result] if ok else [],
-        [8, *fallback] if fallback is not None else [],
+        [8, *fallback] if mask and mask[0] else [],
+        mask, [8, *result] if any(mask) else [], [], [], [], mask, [0] * len(req), list(rescan),
     ]
 
 
@@ -174,6 +198,7 @@ def main():
     if len(rows) != len(inputs):
         raise ValueError(("missing or extra rows", len(rows), len(inputs)))
     accepted = overlaps = serial_only = 0
+    mixed = resumed = rescanned = 0
     same = missed = missed_same = different = 0
     mutants = [0, 0, 0]
     changed = [0, 0, 0]
@@ -183,6 +208,11 @@ def main():
         if actual != want:
             raise ValueError((doc, req, actual, want))
         prepared, committed, sequential = actual[1], actual[2], actual[11]
+        mask, partial, *_, rescan = actual[15:]
+        if partial and not committed:
+            mixed += 1
+            resumed += 1 in mask[mask.index(0) + 1:]
+        rescanned += rescan != (partial[1:] if partial else list(doc))
         accepted += bool(prepared)
         if len(req) > 1:
             if prepared and all(a != b for a, b in req):
@@ -199,11 +229,11 @@ def main():
                 same += 1
         if len(req) == 1 and not prepared and sequential[0] == 1:
             overlaps += 1
-        for j, control in enumerate(actual[12:]):
+        for j, control in enumerate(actual[12:15]):
             # Both ordinary stale attempts refused. The prefix control
             # compares to an actual uncontended publication (possibly none).
             mutants[j] += control != ([] if j < 2 else committed)
-    if not all([same, missed, different, serial_only, overlaps, *mutants]):
+    if not all([same, missed, different, serial_only, overlaps, *mutants, resumed, rescanned]):
         raise ValueError("missing witness for an adversarial case")
     print(f"{len(inputs)} cases matched. Accepted {accepted}, "
           f"including {same + missed + different} multi-edit batches.")
@@ -215,6 +245,8 @@ def main():
           f"{serial_only} multi-edit requests.")
     print("All pairs change text (same, missing, committed but different):", *changed)
     print("Mutant divergences (ignore revision, ignore image, publish prefix):", *mutants)
+    print(f"Partial publication: {mixed} mixed batches, {resumed} with a pass after a failure. "
+          f"Re-searching intermediate images changed {rescanned} final images across all cases.")
     if args.peri:
         rust_check(inputs)
 
