@@ -1,6 +1,6 @@
 import H32.BatchCost
 import H32.History
-import H32.Flow
+import H32.LongRun
 
 /-! Connect exact text resolution, the single publication boundary, mandatory
 observations and the field catalog. Other methods supply their own evidence.
@@ -564,57 +564,12 @@ def stages (n : Nat) := List.replicate n (quiet inc)
 /-- Calls, reads including the initial one, errors, and the entire final snapshot. -/
 def counts (t : Trace) := (t.log.length, t.reads.length, t.errors, t.final)
 
-private def add (r e : Nat) (s : Nat × Nat × Nat × Snapshot) :=
-  (s.1 + 1, s.2.1 + r, s.2.2.1 + e, s.2.2.2)
-
-private theorem fresh (p : Policy) (k n : Nat) (a : Option Reply) :
-    counts (run p (state k) none a (stages (n+1))) =
-    add 1 0 (counts (run p (state (k+1))
-      (p (state k) (.snapshot [k] 0 (k+1)) ⟨true,[]⟩) (some ⟨true,[]⟩) (stages n))) := by
-  simp [stages, List.replicate_succ, run, counts, Trace.errors, add, List.countP_cons,
-    Event.result, Event.ack, quiet, state, inc, after, reply, execute, write, Locator.put,
-    Locator.snapshot, Locator.position, Reply.toolError]
-
-private theorem stale (p : Policy) (k n : Nat) (a : Option Reply) :
-    counts (run p (state (k+1)) (some (state k)) a (stages (n+1))) =
-    add 0 1 (counts (run p (state (k+1))
-      (p (state k) (.snapshot [k] 0 (k+1)) ⟨false,[]⟩) (some ⟨false,[]⟩) (stages n))) := by
-  simp [stages, List.replicate_succ, run, counts, Trace.errors, add, List.countP_cons,
-    Event.result, Event.ack, quiet, state, inc, after, reply, execute, write, Locator.put,
-    Locator.snapshot, Locator.position, Reply.toolError]
-
-private theorem rates (k n : Nat) (a : Option Reply) :
-    counts (run always (state k) none a (stages n)) = (n,n,0,state (k+n)) ∧
-    counts (run keep (state (k+1)) (some (state k)) a (stages n)) = (n,0,n,state (k+1)) ∧
-    counts (run onError (state k) none a (stages (2*n+1))) =
-      (2*n+1,n+1,n,state (k+n+1)) := by
-  induction n generalizing k a with
-  | zero => rw [fresh]; exact ⟨rfl,rfl,rfl⟩
-  | succ n ih =>
-    rw [Nat.mul_succ, show 2*n+2+1 = (2*n+1)+1+1 from rfl, fresh, stale, fresh]
-    simp only [always, keep, onError, Reply.toolError, Bool.not_true, Bool.false_eq_true,
-      ↓reduceIte, stale, Bool.not_false, (ih (k+1) (some ⟨true,[]⟩)).1,
-      (ih k (some ⟨false,[]⟩)).2.1, (ih (k+1) (some ⟨false,[]⟩)).2.2]
-    simp [add, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
-
 theorem increments (n : Nat) :
     counts (start always (state 0) (stages (n+1))) = (n+1,n+1,0,state (n+1)) ∧
     counts (start replay (state 0) (stages (n+1))) = (n+1,1,0,state (n+1)) ∧
     counts (start onError (state 0) (stages (2*n+1))) = (2*n+1,n+1,n,state (n+1)) ∧
-    counts (start keep (state 0) (stages (n+1))) = (n+1,1,n,state 1) := by
-  have full := (rates 0 (n+1) none).1
-  have retry := (rates 0 n none).2.2
-  simp only [Nat.zero_add] at full retry
-  refine ⟨full, ?_, retry, ?_⟩
-  · have eq := equivalent (state 0) (List.replicate (n+1) inc)
-    simp only [List.map_replicate, List.isEmpty_replicate, Nat.succ_ne_zero,
-      decide_false, Bool.false_eq_true, ↓reduceIte] at eq
-    rw [stages, eq]
-    simp only [start, counts, Trace.errors, Prod.mk.injEq] at full ⊢
-    exact ⟨full.1, rfl, full.2.2⟩
-  · rw [start, fresh]
-    simp only [keep, (rates 0 n (some ⟨true,[]⟩)).2.1]
-    rfl
+    counts (start keep (state 0) (stages (n+1))) = (n+1,1,n,state 1) :=
+  LongLoop.increments .snapshot n
 
 end H32.Series
 
@@ -628,16 +583,11 @@ open BatchCommit (Snapshot)
 on the actual mask. A policy triggered only by total rejection misses that
 a mixed publication already advanced the base. -/
 theorem mixed_then_retry :
-    let s : Snapshot := ⟨0,[1,2]⟩
-    let a : Plan := fun v _ => .batch v [([1],[7,8]),([4],[9])]
-    let b : Plan := fun v prev =>
-      if prev.map Reply.items = some [true,false] then .batch v [([2],[9])] else .batch v []
-    let fs := [quiet a,quiet b]
-    let r := start replay s fs
-    let k := start onError s fs
+    let r := LongPrice.partialPath replay false
+    let k := LongPrice.partialPath onError false
     counts r = (2,1,0,⟨2,[7,8,9]⟩) ∧ r.mixed = 1 ∧
       counts k = (2,1,1,⟨1,[7,8,2]⟩) ∧ k.mixed = 1 ∧
-      (start always s fs).log = r.log := by decide
+      (LongPrice.partialPath always false).log = r.log := by decide
 
 /-- After 1→2 the target is the original second row. All callers have read
 the current [2,2]. Rebuilding the evidence and simply repeating the request

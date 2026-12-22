@@ -12,6 +12,23 @@
 
 [长流程见证](Scenarios.lean)单独检查 3 个边界。首批 `A→XY、D→Z` 在 `AB` 上只通过第一项，若沿用首次快照补 `B→Z` 会被拒绝。按实际位图更新后无需重读即可得到 `XYZ`。首写生成重复旧文时，即使读了也可能仍需消歧。若外部写者在第二次调用前把 `DBC` 改为 `CBC`，中间一行随后改为 `F`，重放者仍以为首行是 `D`，末次裸改 `C→G` 会产生 `GFC`，重读者加前文则得到目标 `CFG`。两条路径的三份回执完全相同。
 
+### 复算长链账单
+
+[LongRun.lean](LongRun.lean) 逐项执行四种方法（Hashline 分两种）并核对计数、终稿和各项费用。以下在课题根目录运行，输出每个方法的尝试数、读取数、拒绝数、终稿与新增 token。列顺序为逐次读、重放、报错后读、始终沿用首次视图。最后一列未完成目标。输入费率见[费用表](Optimal.md)。
+
+```sh
+lake build H32.LongRun
+lake env lean --stdin <<'LEAN'
+import H32.LongRun
+open H32 H32.LongLoop H32.LongPrice H32.Flow
+#eval LongRisk.kinds.map (fun m =>
+  let inspect := fun p n =>
+    let t := start p (state 0) (stages m n)
+    (t.log.length, t.reads.length, t.errors, t.final.doc, sampleCost m t)
+  (m, [inspect always 100, inspect replay 100, inspect onError 199, inspect keep 100]))
+LEAN
+```
+
 ## Peri 的查找与文件流量
 
 基线 [8f4ed58](https://github.com/KonghaYao/peri/tree/8f4ed5826af9350b0551cff81c0975054fa98680) 的 [Edit](../../../mcp-packages/workspace/src/filesystem/edit/edit_file_tool.rs) 在读前拒绝空旧串。持[进程内目标锁](../../../mcp-packages/workspace/src/filesystem/transaction.rs)读完整文件，成功时写临时文件再重命名。每次调用独立提交。锁只约束参与同一进程内锁协议的写者。
