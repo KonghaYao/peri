@@ -386,20 +386,30 @@ async fn async_compact_slot_keeps_reason_live_and_preserves_tail_on_reload() {
         assert_eq!(pending.payloads.len(), 2);
         let slot = pending.payloads[1].id();
         assert!(pending.flags[&slot].excluded);
-        assert!(pending.payloads[1].as_message().is_some_and(|m| m.content().is_empty()));
+        assert!(pending.payloads[1]
+            .as_message()
+            .is_some_and(|m| m.content().is_empty()));
         let before = bound
             .resources
             .load_active_snapshot(&bound.thread_id)
             .await
             .expect("read persisted snapshot");
         assert_eq!(before.payloads.len(), 1);
-        let reason = || crate::agent::stages::reason::run_reason(crate::agent::stages::ReasonInput {
-            context: ctx.clone(),
-            has_tool_calls: false,
-        });
-        let _ = reason().await.expect("Reason must not wait for a speculative summary");
+        let reason = || {
+            crate::agent::stages::reason::run_reason(crate::agent::stages::ReasonInput {
+                context: ctx.clone(),
+                has_tool_calls: false,
+            })
+        };
+        let _ = reason()
+            .await
+            .expect("Reason must not wait for a speculative summary");
         assert!(model.requests.lock()[0].iter().all(|m| m.id() != slot));
-        let tail = ctx.session.transcript.write().append(BaseMessage::human("do not commit"));
+        let tail = ctx
+            .session
+            .transcript
+            .write()
+            .append(BaseMessage::human("do not commit"));
         summary.release.notify_one();
         while !compact_step(&ctx).await {
             tokio::task::yield_now().await;
@@ -420,13 +430,19 @@ async fn async_compact_slot_keeps_reason_live_and_preserves_tail_on_reload() {
             .expect("read persisted snapshot");
         let ids: Vec<_> = active.payloads.iter().map(|p| p.id()).collect();
         assert_eq!(ids, [slot, tail]);
-        assert!(active.payloads[0].as_message().is_some_and(|m| m.content().contains("RECOVERED")));
+        assert!(active.payloads[0]
+            .as_message()
+            .is_some_and(|m| m.content().contains("RECOVERED")));
         let requests = model.requests.lock();
         let after = &requests[1];
         assert_eq!(after.iter().filter(|m| m.id() == slot).count(), 1);
         assert_eq!(after.iter().filter(|m| m.id() == tail).count(), 1);
-        assert!(after.iter().position(|m| m.id() == slot) < after.iter().position(|m| m.id() == tail));
-        assert!(!after.iter().any(|m| m.content().contains("old instruction")));
+        assert!(
+            after.iter().position(|m| m.id() == slot) < after.iter().position(|m| m.id() == tail)
+        );
+        assert!(!after
+            .iter()
+            .any(|m| m.content().contains("old instruction")));
         assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             std::iter::from_fn(|| events.try_observe())
@@ -469,13 +485,17 @@ async fn async_compact_rejects_an_edited_prefix() {
     summary.paused.store(true, Ordering::SeqCst);
     assert!(!compact_step(&ctx).await);
     let first = ctx.session.transcript.read().entries()[0].id();
-    ctx.session.transcript.write().replace_by_id(
-        BaseMessage::human("new instruction").with_message_id(first),
-    );
+    ctx.session
+        .transcript
+        .write()
+        .replace_by_id(BaseMessage::human("new instruction").with_message_id(first));
     summary.release.notify_one();
     assert!(!compact_step(&ctx).await);
     let transcript = ctx.session.transcript.read();
-    assert_eq!(transcript.visible_messages()[0].content(), "new instruction");
+    assert_eq!(
+        transcript.visible_messages()[0].content(),
+        "new instruction"
+    );
     assert!(!transcript.full_compaction_committed());
 }
 
@@ -489,27 +509,41 @@ async fn async_compact_slot_transaction_rolls_back_and_rejects_replay() {
     let mut transcript = crate::session::MessageTranscript::new()
         .with_persistence(bound.resources(), bound.thread_id());
     let slot = MessageId::new();
-    transcript.reserve_compact_slot(slot).await.expect("reserve slot");
+    transcript
+        .reserve_compact_slot(slot)
+        .await
+        .expect("reserve slot");
     let summary = BaseMessage::human("ready").with_message_id(slot);
     let mut change = CompactionChange {
         appended_messages: Vec::new(),
-        flag_updates: vec![(slot, MessageFlags::default()), (MessageId::new(), MessageFlags::default())],
+        flag_updates: vec![
+            (slot, MessageFlags::default()),
+            (MessageId::new(), MessageFlags::default()),
+        ],
     };
     let writer = bound.resources.compact_slots().expect("SQLite slots");
-    assert!(writer.activate(&bound.thread_id, &summary, &change).await.is_err());
+    assert!(writer
+        .activate(&bound.thread_id, &summary, &change)
+        .await
+        .is_err());
     let old = bound
         .resources
         .load_session_snapshot(&bound.thread_id)
         .await
         .expect("read persisted snapshot");
     assert!(old.flags[&slot].excluded);
-    assert!(old.payloads[0].as_message().is_some_and(|m| m.content().is_empty()));
+    assert!(old.payloads[0]
+        .as_message()
+        .is_some_and(|m| m.content().is_empty()));
     change.flag_updates.pop();
     writer
         .activate(&bound.thread_id, &summary, &change)
         .await
         .expect("activate exactly once");
-    assert!(writer.activate(&bound.thread_id, &summary, &change).await.is_err());
+    assert!(writer
+        .activate(&bound.thread_id, &summary, &change)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -519,9 +553,12 @@ async fn async_compact_turn_exit_leaves_original_history_active() {
     summary.paused.store(true, Ordering::SeqCst);
     let guard = ctx.compact.pending_compact.turn_guard();
     assert!(!compact_step(&ctx).await);
-    tokio::time::timeout(std::time::Duration::from_secs(5), summary.entered.notified())
-        .await
-        .expect("started background summary");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        summary.entered.notified(),
+    )
+    .await
+    .expect("started background summary");
     drop(guard);
     summary.release.notify_one();
     tokio::task::yield_now().await;
@@ -578,7 +615,10 @@ async fn async_compact_bypasses_profitable_micro_at_both_thresholds() {
         .expect("soft pressure starts a worker, hard pressure runs Full");
         assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
         let transcript = ctx.session.transcript.read();
-        assert_eq!(transcript.visible_messages().len(), if hard { 1 } else { 24 });
+        assert_eq!(
+            transcript.visible_messages().len(),
+            if hard { 1 } else { 24 }
+        );
         assert_eq!(transcript.full_compaction_committed(), hard);
         assert!(transcript
             .entries()

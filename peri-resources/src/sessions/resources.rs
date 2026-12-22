@@ -2,9 +2,9 @@
 //! 执行所有权由 peri-sdk 维护，本模块不登记或认领执行者。
 
 mod admission;
-mod compact_slot;
 mod assembly;
 mod child_resume_claim_handle;
+mod compact_slot;
 mod draft_initialization;
 mod session_resources_impl;
 use child_resume_claim_handle as claim;

@@ -1,11 +1,11 @@
 //! Implementation leaf for `crate::agent::stages::compact`.
 
 use super::context_pressure;
-use crate::agent::compact_v2::CompactAction;
 pub(super) use crate::agent::compact_v2::config::CompactConfig;
 pub(super) use crate::agent::compact_v2::planner::{
     ContextPressure, FullEscalationReason, ResidentHistoryPressure,
 };
+use crate::agent::compact_v2::CompactAction;
 pub(super) use crate::agent::stages::CompactInput;
 pub(super) use crate::agent::stages::CompactOutput;
 

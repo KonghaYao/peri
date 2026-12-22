@@ -94,6 +94,8 @@ pub enum PersistOp {
     Shutdown,
 }
 
+// 文件私有枚举：`Activate(BaseMessage)` 仅在低频 full-compact 提交时使用，保持按值传递以避免额外的堆分配。
+#[allow(clippy::large_enum_variant)]
 enum Publication {
     Ordinary,
     Reserve,
@@ -619,7 +621,8 @@ impl MessageTranscript {
         &mut self,
         lifecycle: crate::thread::CompactionChange,
     ) -> anyhow::Result<()> {
-        self.publish_compaction(lifecycle, Publication::Ordinary).await
+        self.publish_compaction(lifecycle, Publication::Ordinary)
+            .await
     }
 
     pub(crate) fn supports_compact_slots(&self) -> bool {
@@ -645,7 +648,8 @@ impl MessageTranscript {
         anyhow::ensure!(
             self.supports_compact_slots()
                 && self.can_update_own_flags(summary.id())
-                && self.flags(summary.id()) == peri_acp_types::session_resources::compact_slot_flags(),
+                && self.flags(summary.id())
+                    == peri_acp_types::session_resources::compact_slot_flags(),
             "invalid compact reservation"
         );
         self.publish_compaction(change, Publication::Activate(summary))
