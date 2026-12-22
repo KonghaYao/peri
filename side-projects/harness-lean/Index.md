@@ -1,6 +1,6 @@
 # Peri Harness 研究索引
 
-先读[结论与数据缺口](report.md)。五个课题共享一个模型，可分别构建，互不导入。每份数学稿都可以脱离 Lean 阅读。
+先读[结论与数据缺口](report.md)。五个基础课题共享一个模型，可分别构建，互不导入。独立的[复核层 H33](H33/report.md) 直接引用 H07。每份数学稿都可以脱离 Lean 阅读。
 
 ## AgentKernel　RCRA 与 MQ 公共基础
 
@@ -75,6 +75,10 @@
 | H31.2 | [保留重试语义的候选容量限制](H31/report.md) | [Admission](H31/Admission.lean) |
 | H31.3 | [积压充要条件、峰值和平均值反例](H31/Backlog.md) | [Backlog](H31/Backlog.lean) |
 
+## H33　实现与模型的一致性
+
+[H07 复核总表](H33/report.md)逐项标出控制路径、收件箱、远端回包、缓存标记与父子恢复的差异。原始定义保留，细化与见证归 [H33](H33.lean)。[一键复验](scripts/h33.py)从内核审计跑到源码差分，另可指定 PostgreSQL 工具及本机发行程序。
+
 ## 复验
 
 在 Peri 完整工作树中使用 [Lean 4.19.0](lean-toolchain) 自带的 Lake 和 Python 3.12。无外部 Lean 包。
@@ -88,7 +92,7 @@ lake build H27 H30 H31
 ./check.sh
 ```
 
-[检查入口](check.sh)重建 [AgentKernel](AgentKernel.lean)、[H07](H07.lean)、[H26](H26.lean)、[H27](H27.lean)、[H30](H30.lean) 和 [H31](H31.lean)，按根分别检查文件覆盖与传递依赖，禁止公共库反向引用和课题间互相引用，检查五个课题都实际调用了公共定理，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)用 23 个负对照检验漏导入、经中间层绕行、只导入不调用、伪造同名命名空间、未用公理、不安全公理、占位证明和私有原生判定依赖。
+[检查入口](check.sh)重建 [AgentKernel](AgentKernel.lean)、[H07](H07.lean)、[H26](H26.lean)、[H27](H27.lean)、[H30](H30.lean)、[H31](H31.lean) 和 [H33](H33.lean)，按根分别检查文件覆盖与传递依赖，禁止公共库反向引用和基础课题间互相引用，检查五个基础课题都实际调用了公共定理。只有 H33 可单向引用 H07，且须实际使用 H07 的证明。另审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)用 27 个负对照检验漏导入、经中间层绕行、只导入不调用、伪造同名命名空间、未用公理、不安全公理、占位证明和私有原生判定依赖。
 
 在 POSIX 及 SQLite 3.37 以上环境，可单独复跑[本地持久化实验](scripts/mq_recovery.py)。它只在临时目录创建测试库和写进程，测试 7 个进程中断点及排除、物理删除的区别。[分段历史实验](scripts/long_context.py)另在内存库中核对 101 个续读锚点和尾位置复用，运行前先构建 H07。
 

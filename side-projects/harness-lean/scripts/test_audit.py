@@ -26,9 +26,11 @@ class AuditTest(unittest.TestCase):
                     "theorem fromKernel : 1 = 1 := kernelIdentity.eq_1 1\n"
                 ),
                 "H07.lean": "import H07.Model\n",
-                "H07/Model.lean": "import AgentKernel.Model\nprivate theorem testH07 : 1 = 1 := fromKernel\n",
+                "H07/Model.lean": "import AgentKernel.Model\ntheorem testH07 : 1 = 1 := fromKernel\n",
                 "H26.lean": "import H26.Model\n",
                 "H26/Model.lean": "import AgentKernel.Model\ntheorem testH26 : 1 = 1 := fromKernel\n",
+                "H33.lean": "import H33.Model\n",
+                "H33/Model.lean": "import H07.Model\nprivate theorem testH33 : 1 = 1 := testH07\n",
                 "Shim.lean": "import H07.Model\n",
             }
             for topic in ("H27", "H30", "H31"):
@@ -52,6 +54,11 @@ class AuditTest(unittest.TestCase):
 
             check("Audit passed")
             for filename, mutant, expected in [
+                ("H33/Omitted.lean", "theorem orphan33 : True := trivial", "Missing import: H33.Omitted"),
+                ("H33.lean", files["H33.lean"] + "import H26.Model", "Cross-topic import: H33 imports H26.Model"),
+                ("H26.lean", files["H26.lean"] + "import H33.Model", "Cross-topic import: H26 imports H33.Model"),
+                ("H33/Model.lean", "import H07.Model\ntheorem testH33 : 1 = 1 := fromKernel",
+                 "No proof in H33 uses an H07 theorem"),
                 ("AgentKernel/Omitted.lean", "theorem orphanK : True := trivial",
                  "Missing import: AgentKernel.Omitted"),
                 ("H27/Omitted.lean", "theorem orphan27 : True := trivial", "Missing import: H27.Omitted"),
