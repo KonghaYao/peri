@@ -84,6 +84,7 @@
 | 23 | 六种请求的定位、提交、回执与拒绝条件 | [Methods](H32/Methods.lean) |
 | 24 | 缓存与真实文件分离，任意长回读、工具错误与免读判据 | [Flow](H32/Flow.lean) · [场景见证](H32/Scenarios.lean) |
 | 25 | 四类方法的免读条件、错写反例、重读及重试费用 | [Flow](H32/Flow.lean) · [LongRun](H32/LongRun.lean) |
+| 26 | [Hashline 的 13 个场景](H32/report.md)，含区间删除扩展、错写传播与费用分界 | [Hashline](H32/Hashline.lean) |
 | 1、2、4 | 精确定位、分段替换、Peri 的匹配与文件流量 | [Model](H32/Model.lean) |
 | 3、10、12、16 | 写后读取、前写影响与下一笔最小代价 | [History](H32/History.lean) |
 | 5–9、13 | 跨写调度、计量、累计输入与误差 | [Cost](H32/Cost.lean) · [Tokens](H32/Tokens.lean) |
