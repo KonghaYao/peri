@@ -10,7 +10,7 @@ mod render;
 #[path = "board/board_test.rs"]
 mod tests;
 
-use peri_acp_types::board::{Activity, Counts, Messages, Task, Tasks};
+use peri_acp_types::board::{Counts, Messages, Task, Tasks};
 use peri_theme::semantic::SemanticTokens;
 use ratatui_kit::prelude::Atom;
 
@@ -23,9 +23,6 @@ pub(crate) static BOARD: Atom<View> = Atom::new(View::default);
 enum Tab {
     #[default]
     Tasks,
-    Activity,
-    Thread,
-    Inbox,
     History,
 }
 
@@ -146,18 +143,11 @@ pub(crate) struct View {
     filter: usize,
     page: Page,
     detail_page: Page,
-    thread_page: Page,
-    inbox_page: Page,
-    activity_page: Page,
     history_page: Page,
     task_selection: Option<String>,
     summary: Option<Summary>,
     tasks: Tasks,
-    thread: Messages,
-    inbox: Messages,
-    activity: Activity,
     history: Messages,
-    inbox_error: Option<&'static str>,
     loading: bool,
     error: Option<&'static str>,
     write_error: Option<&'static str>,
@@ -172,7 +162,6 @@ enum Action {
     Toggle,
     Select(String),
     Jump(String),
-    OpenThread(String),
     Tab(Tab),
     Sort(TaskSort),
     Filter,
@@ -196,9 +185,6 @@ impl View {
     fn current_page(&self) -> &Page {
         match self.tab {
             Tab::Tasks => &self.page,
-            Tab::Thread => &self.thread_page,
-            Tab::Inbox => &self.inbox_page,
-            Tab::Activity => &self.activity_page,
             Tab::History => &self.history_page,
         }
     }
@@ -206,9 +192,6 @@ impl View {
     fn current_page_mut(&mut self) -> &mut Page {
         match self.tab {
             Tab::Tasks => &mut self.page,
-            Tab::Thread => &mut self.thread_page,
-            Tab::Inbox => &mut self.inbox_page,
-            Tab::Activity => &mut self.activity_page,
             Tab::History => &mut self.history_page,
         }
     }
@@ -249,8 +232,6 @@ impl View {
     fn clear_selection(&mut self) {
         self.selected = None;
         self.detail_page = Page::default();
-        self.thread_page = Page::default();
-        self.thread = Messages::default();
         self.history_page = Page::default();
         self.history = Messages::default();
         self.more = false;
@@ -275,10 +256,6 @@ impl View {
                 }
             }
             Action::Select(id) => self.choose(id),
-            Action::OpenThread(id) => {
-                self.change_tab(Tab::Thread);
-                self.choose(id);
-            }
             Action::Jump(id) => {
                 self.expanded = true;
                 self.change_tab(Tab::Tasks);
@@ -305,10 +282,7 @@ impl View {
                     return false;
                 }
                 match self.tab {
-                    Tab::Activity => self.activity = Activity::default(),
                     Tab::History => self.history = Messages::default(),
-                    Tab::Inbox => self.inbox = Messages::default(),
-                    Tab::Thread => self.thread = Messages::default(),
                     Tab::Tasks => {
                         self.tasks = Tasks::default();
                         self.clear_selection();

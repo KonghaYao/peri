@@ -1,4 +1,4 @@
-//! Scoped counts, progress, unread status and the folded attention list.
+//! Scoped counts, progress and the folded attention list.
 use super::insight::worker_label;
 use super::*;
 
@@ -107,19 +107,6 @@ pub(super) fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
             total.width().min(available(&row)),
             None,
         );
-        let badge = if view.inbox_error.is_some() {
-            Some((" ✉ !".to_owned(), c.status.warning))
-        } else {
-            view.inbox
-                .unread
-                .filter(|n| *n > 0)
-                .map(|n| (format!(" ✉ {n}"), c.accent))
-        };
-        if let Some((badge, color)) = badge
-            && available(&row) >= badge.width()
-        {
-            row.text(&badge, color);
-        }
         let cells = [
             (counts.completed, "completed"),
             (counts.claimed, "claimed"),
@@ -172,43 +159,23 @@ pub(super) fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
 
 pub(super) fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
-    let tab_defs = [
-        (Tab::Tasks, "board-tasks"),
-        (Tab::Activity, "board-activity"),
-        (Tab::Thread, "board-thread"),
-        (Tab::Inbox, "board-inbox"),
-    ];
-    for (tab, key) in tab_defs {
-        if tab == Tab::Inbox && w >= 64 {
-            row.text("│", c.text.muted);
-        }
-        let mut label = format!(" {} ", tr(key));
-        if tab == Tab::Inbox
-            && let Some(n) = view.inbox.unread
-            && n > 0
-            && w >= 64
-        {
-            label.push_str(&n.to_string())
-        }
-        let active = view.tab == tab || (tab == Tab::Thread && view.tab == Tab::History);
-        let color = if active { c.accent } else { c.text.secondary };
-        row.button(&label, color, Action::Tab(tab));
-        if active && let Some(span) = row.line.spans.last_mut() {
-            span.style = span
-                .style
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-        }
-        if w >= 80 {
-            row.text("  ", c.text.muted)
-        }
+    let tab = Tab::Tasks;
+    let active = view.tab == tab;
+    let color = if active { c.accent } else { c.text.secondary };
+    row.button(&format!(" {} ", tr("board-tasks")), color, Action::Tab(tab));
+    if active && let Some(span) = row.line.spans.last_mut() {
+        span.style = span
+            .style
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     }
-    if matches!(view.tab, Tab::History | Tab::Thread)
+    if w >= 80 {
+        row.text("  ", c.text.muted)
+    }
+    if view.tab == Tab::History
         && let Some(id) = &view.selected
     {
         row.text(&format!(" #{id} "), c.syntax.path);
-        if view.tab == Tab::History {
-            row.text(&tr("board-readonly"), c.accent);
-        }
+        row.text(&tr("board-readonly"), c.accent);
     }
     if view.tab == Tab::Tasks {
         let filter = if view.filter == 0 {
@@ -241,14 +208,13 @@ pub(super) fn collapsed_task_row(task: &Task, w: usize, c: SemanticTokens) -> Ro
     let (icon, fg) = state_marker(&task.state, c);
     row.all(Action::Jump(task.id.clone()));
     row.text(" └ ", fg);
-    row.text(&state_label(&task.state, icon, w >= 50), fg);
+    // In-progress rows lead with the live marker; its state word is redundant.
+    row.text(
+        &state_label(&task.state, icon, w >= 50 && task.state != "claimed"),
+        fg,
+    );
     row.text(&format!(" #{} ", task.id), fg);
-    let action = if w >= 50 {
-        format!(" {} › ", tr("board-view-task"))
-    } else {
-        " › ".to_owned()
-    };
-    let budget = row.remaining().saturating_sub(action.width());
+    let budget = row.remaining();
     let live = if task.state == "claimed" {
         worker_label(task)
     } else {
@@ -272,9 +238,8 @@ pub(super) fn collapsed_task_row(task: &Task, w: usize, c: SemanticTokens) -> Ro
     row.add(
         &text,
         task_title_color(&task.state, c),
-        row.remaining().saturating_sub(action.width()),
+        row.remaining(),
         None,
     );
-    row.right(&action, c.syntax.path, Action::Jump(task.id.clone()));
     row
 }

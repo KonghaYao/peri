@@ -14,10 +14,10 @@ bash scripts/check-mcp-data-boundary.sh
 ```
 
 1. 关闭开关启动普通会话，检查工具目录、TUI 和后台进程都没有 Board。启用开关后新建本地会话，确认仅出现一个受管 `vb mcp --stdio`。覆盖不存在的二进制、伪造同名服务器和缺失工具目录。
-2. 用 `task_create` 在 work 创建 A 与依赖 A 的 B。观察 A 先被认领，完成后 B 才被认领。审查模型上下文与 UI，均不得出现 proof。模拟重复提交同一写入键、旧认领结算和超长结果。
+2. 用 `task_create` 在 work 创建独立任务 A、C 与依赖 A 的 B。观察 A 与 C 在同一会话被并发认领并同时运行；B 在 A 完成后才被认领。共享同一非空 `resource` 的独立任务可先被认领，但须串行进入模型。审查模型上下文与 UI，均不得出现 proof。模拟重复提交同一写入键、旧认领结算和超长结果。
 3. 同项目开另一会话观察变更，另一个项目应看不到这些任务。在两个窗口打开相同会话，只允许持锁者发起工作。关闭持锁窗口后观察接管。
 4. Worker 运行时终止 vb，核对进程重连、原凭据恢复与事件补读。租约失效时禁止继续旧执行。再次打开会话不回放整段历史。
-5. 在 TUI 检查任务筛选、全频道计数、活动、线程与回复、收件箱、阻塞与解阻。关闭会话后检查子进程回收。旧数据库应保持原样。
+5. 在 TUI 检查任务筛选、全频道计数、任务表格/详情与只读「会话」查看，确认不显示活动、讨论、收件箱标签、未读徽标、升级提示或文本回复入口；重开与解除阻塞仍在任务的更多操作中。关闭会话后检查子进程回收。旧数据库应保持原样。
 
 正式发布前在四个提供 vb 的平台分别验证已解压的 Peri 能通过 PATH 启动独立安装的 vb。上面的本机检查不证明跨平台、跨机器或网络文件系统上的并发行为。
 
@@ -50,6 +50,14 @@ python3 scripts/verification/board_continuity.py /absolute/path/to/peri /absolut
 
 ```sh
 python3 scripts/verification/board_continuity.py /path/to/peri /path/to/vb --check-resources
+```
+
+单会话并发认领、16 个本地上限、同 resource 串行、依赖、租约/取消结算和观察者接管由 `peri-acp` 的 `board_consumer` 回归测试覆盖，运行 `mise exec -- ./scripts/cargo-rmcp-patched.sh test --locked -p peri-acp --lib -- board_consumer --test-threads=1`。
+
+真实 ACP 单会话并发可用同一脚本验证：同一会话认领两个共享 `resource` 的任务和一个不同资源的任务；不同资源任务先并行进入模型，共享资源任务在前者释放后串行进入。
+
+```sh
+python3 scripts/verification/board_continuity.py /path/to/peri /path/to/vb --check-session-concurrency
 ```
 
 使用同一条命令把最后一个参数换成 `--check-invalid-evidence`。脚本通过原生 MCP 写入非 PASS、空 PASS、缺段、错轮次、摘要不符、乱序和超预算的结果。下游任务必须在创建 Worker 会话及调用模型前进入 blocked。

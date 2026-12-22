@@ -12,6 +12,7 @@ pub(super) struct StageDependencies {
     pub(super) context_budget: Option<ContextBudget>,
     pub(super) compact_config: Option<CompactConfig>,
     pub(super) compact_llm_for_v2: Option<Arc<dyn peri_model::Model>>,
+    pub(super) async_compact: bool,
     pub(super) idle_inbox: Option<Arc<SessionInbox>>,
     pub(super) idle_should_wait: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// 完成提醒可见的后台活动事实；与 `idle_should_wait` 分开，避免 coordinator
@@ -29,6 +30,7 @@ pub(super) fn configure_stage(
         context_budget,
         compact_config,
         compact_llm_for_v2,
+        async_compact,
         idle_inbox,
         idle_should_wait,
         has_active_background_tasks,
@@ -45,6 +47,7 @@ pub(super) fn configure_stage(
     if let Some(llm) = compact_llm_for_v2 {
         builder = builder.with_compact_llm(llm);
     }
+    builder = builder.with_async_compact(async_compact);
     if idle_inbox.is_some() {
         builder = builder.with_idle_waiting();
     }

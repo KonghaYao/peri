@@ -51,7 +51,9 @@ async fn fill(
     anyhow::ensure!(
         matches!(summary, BaseMessage::Human { .. })
             && !summary.content().trim().is_empty()
-            && updates.next().is_some_and(|(_, flags)| !flags.excluded && !flags.is_recovery_only())
+            && updates
+                .next()
+                .is_some_and(|(_, flags)| !flags.excluded && !flags.is_recovery_only())
             && updates.next().is_none(),
         "invalid compact slot activation"
     );

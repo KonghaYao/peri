@@ -815,6 +815,7 @@ async fn test_manual_force_still_applies_full_when_shadow_enabled() {
             .compact_config
             .as_ref()
             .expect("the as ref fixture result is required for this assertion"),
+        false,
         &peri_agent::agent::compact_v2::ContextPressure {
             estimated_tokens: 109_000,
             context_window: 100_000,
@@ -885,6 +886,7 @@ async fn test_force_with_zero_retry_budget_reports_exhaustion_without_model_call
             .compact_config
             .as_ref()
             .expect("the as ref fixture result is required for this assertion"),
+        false,
         &peri_agent::agent::compact_v2::ContextPressure {
             estimated_tokens: 0,
             context_window: u32::MAX,
@@ -931,6 +933,7 @@ async fn test_exhausted_full_budget_does_not_fail_low_pressure_disabled_or_shado
             &mut transcript,
             Some(summary.as_ref()),
             &config,
+            false,
             &peri_agent::agent::compact_v2::ContextPressure {
                 estimated_tokens: tokens,
                 context_window: 100_000,
