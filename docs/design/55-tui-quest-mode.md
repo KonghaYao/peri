@@ -6,7 +6,7 @@
 PERI_QUEST_MODE=1 mise run dev
 ```
 
-关闭后用 `mise run dev` 重新启动即可回到 Chat。会话创建时会冻结指令，恢复旧 Chat 会话不会补发 Quest 指令。用 Chat 查看 Quest 会话会看到原始标记。两个模式各用一个新会话进行对照。
+点击顶部「Chat」可查看同一会话的原始消息、标记和工具记录。点击「Quest」切回任务列表或阅读位置。切换仅影响消息区，保留草稿与筛选，底部提交仍创建 Quest。要关闭 Quest 标记，退出后用 `mise run dev` 新建普通 Chat 会话。指令在会话创建时冻结，恢复旧会话不会更新提示词。
 
 ## 使用
 
@@ -24,7 +24,8 @@ PERI_QUEST_MODE=1 mise run dev
 
 - `SessionColumn` 在消息区选择 `QuestArea` 或 `MessageArea`。两者消费同一个 ACP 快照，保留原有输入队列、底部任务区、权限弹窗和 AskUser 面板。
 - 普通用户输入由客户端写入 `[Q…] 正文`，每次新建都分配独立的 Quest ID。同一 Quest 内每条追问复用该 ID，附带单行原问和可选的 Peri 答复引用。原始草稿、附件和投递用的 input ID 保持独立。
-- 一条主 Agent 正文只能以 `[replay:Q…]` 路由到一条已知 Quest。只读消息开头，前缀不完整、无标记、未知 ID、空回复都不显示。前缀齐全即按现有流式节奏显示正文。正文中的其他标记只作普通文本。
+- 运行中提交沿用 Chat 的 steer，队列显示「等待中」。任务交付后由已有用户消息生成 Quest。
+- 主 Agent 消息必须以 `[replay:Q…]` 开头。一次输出可以包含多条回答，后续回答的标记须在行首。行内标记和围栏代码块中的示例保留为正文。前缀不完整、无标记、未知 ID、空回复都不显示。前缀齐全即按现有流式节奏显示正文。
 - Star 和 Archive 均为本地视图操作。不会向模型发消息、停止运行、修改会话历史或创建新 Thread。模型仍共享各项任务的上下文，若模型输出了另一个已存在的 ID，视图会按该 ID 分组。
 - 首版行内追问支持文本。附件、插件和命令从底部输入区使用。图片附件显示数量，富文本中的图表和 GenUI 暂以只读形式展示。需要完整工具记录时可回到 Chat。
 
@@ -44,11 +45,14 @@ Linux 下先安装 `pyte==0.8.2`。保存 PNG 还需要 Pillow、DejaVu 和 Noto
 ```bash
 mise run cargo -- test --locked -p peri-tui --lib --no-run
 python3 scripts/test-quest-pty.py "target/debug/deps/peri_tui-<hash>" target/quest-pty
+python3 scripts/test-quest-pty.py --queue "target/debug/deps/peri_tui-<hash>" target/quest-queue-pty
 python3 scripts/test-quest-pty.py --long "target/debug/deps/peri_tui-<hash>" target/quest-long-pty
 python3 scripts/test-quest-pty.py --stack "target/debug/deps/peri_tui-<hash>" target/quest-stack-pty
 ```
 
-脚本在临时 HOME 中启动完整 AppShell，向 Linux 伪终端发送按键和鼠标事件。测试替身接收真实提交，检查追问的 ID 和引用，并向 ACP 事件处理器输入固定分片。脚本检查终端画面并保留 ANSI 原始输出、文本和逐格样式。该测试不连接模型，也不验证模型遵循标记的概率。
+脚本在临时 HOME 中启动完整 AppShell，向 Linux 伪终端发送按键和鼠标事件。默认用例中，测试替身接收真实提交，检查追问的 ID 和引用，并向 ACP 事件处理器输入固定分片。脚本检查终端画面并保留 ANSI 原始输出、文本和逐格样式。该测试不连接模型，也不验证模型遵循标记的概率。
+
+`--queue` 使用 Python 3.11 以上版本，在临时工作目录中启动真实 ACP Host 和仅监听本机的模拟模型。空闲用例从追问和「阅读全文」继续提交第二项。运行中用例通过真实 Glob 调用触发 steer，分片返回两项回答，检查等待、归组和 Chat 往返。脚本只验证输入投递与渲染，无法衡量线上模型遵循标记的概率。
 
 `--long` 分别在 Chat 和 Quest 中载入同一段对话，含四次追问和六条回答，其中两条回答连续出现。脚本在「阅读全文」中对比长段落、表格和代码块的正文单元格与样式，再发送第五次追问，不按跳转键检查第七条回答是否自动进入视口。还会检查 Quest 的标题、星标和折叠，并在两种模式下将窗口从 96 列缩到 54 列。截图按相同序号存入 `chat/` 和 `quest/`。最后一帧 `10-full` 将终端调到 96 列、116 行，直接截取全部七条回答。
 

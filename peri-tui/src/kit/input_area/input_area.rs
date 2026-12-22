@@ -817,6 +817,9 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     );
     let shown_session_title = if direct_submitting {
         submitting_title.as_str()
+    } else if props.session_title_visible && quest::enabled() {
+        // The provisional title is the first user message, including its routing ID.
+        quest::parse_user(&session_title).map_or(session_title.as_str(), |(_, body)| body)
     } else if props.session_title_visible {
         session_title.as_str()
     } else {

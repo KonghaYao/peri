@@ -461,3 +461,17 @@ async fn stacked_quests_pty() {
     assert!(quest::enabled());
     run_seeded(TASKS).await;
 }
+
+/// Launch the normal interactive ACP host with the isolated test home and
+/// loopback model configured by the PTY driver. No injected transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+#[ignore = "interactive Linux terminal with a loopback provider"]
+async fn queue_pty() {
+    assert!(quest::enabled());
+    assert_eq!(std::env::var("PERI_QUEST_PTY_LOCAL").as_deref(), Ok("1"));
+    let notify = crate::kit::panic::init_panic_notify();
+    crate::kit::entry::run_kit_fullscreen(crate::launch::TuiLaunchOptions::default(), notify)
+        .await
+        .expect("fullscreen ACP session");
+}

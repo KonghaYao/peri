@@ -11,7 +11,7 @@ fn new_quest_preserves_arbitrary_input_and_does_not_reuse_ids() {
 }
 
 #[test]
-fn partial_prefix_hidden_and_only_first_tag_is_routing() {
+fn single_reply_parser_requires_a_complete_leading_marker() {
     let head = "[replay:Q1]";
     for n in 0..=head.len() {
         assert!(parse_agent(&head[..n]).is_none());
@@ -51,4 +51,27 @@ fn roundtrip_reply_hides_injected_quote_and_keeps_literal_markdown() {
     let q = Quote::new("Q2", &huge, Some(&huge));
     assert_eq!(q.original.chars().count(), 201);
     assert_eq!(q.answer.unwrap().chars().count(), 481);
+}
+
+#[test]
+fn split_only_at_labelled_reply_lines_outside_code_blocks() {
+    for fence in ["~~~", "```"] {
+        let first = format!(
+            "{fence}text\n[replay:Q2] sample\n{fence}\n> [replay:Q2] quote\ninline [replay:Q2] mention"
+        );
+        let text = format!("[replay:Q1] start\n[replay:Q2] {first}\n[replay:Q3] answer");
+        assert_eq!(
+            replies(&text, true).collect::<Vec<_>>(),
+            [("Q1", "start"), ("Q2", first.as_str()), ("Q3", "answer")]
+        );
+    }
+    assert!(
+        replies("no marker\n[replay:Q1] example", false)
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        replies("[replay:Q1] first\n[replay:Q2", false).collect::<Vec<_>>(),
+        [("Q1", "first")]
+    );
 }

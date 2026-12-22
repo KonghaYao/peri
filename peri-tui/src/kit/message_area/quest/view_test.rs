@@ -273,7 +273,8 @@ fn widths_and_hit_intervals_follow_the_drawn_cells_in_both_locales() {
                     }
                 }
                 if width >= 20 {
-                    assert_eq!(rows[0].hits.len(), 3);
+                    assert_eq!(rows[0].hits.len(), 4);
+                    assert!(matches!(rows[0].hits[0].2, Action::ShowChat(true)));
                     assert!(actions(&rows).any(|a| a == &Action::Star("Q123456789abcdef0".into())));
                     assert!(
                         actions(&rows).any(|a| a == &Action::Archive("Q123456789abcdef0".into()))
@@ -552,4 +553,49 @@ fn archived_preview_has_a_reader_but_no_reply_and_a_long_draft_stays_editable() 
     assert!(rows.len() <= LIST_ROWS + 1);
     assert!(actions(&rows).any(|a| *a == Action::Read("Q1".into())));
     assert!(!actions(&rows).any(|a| matches!(a, Action::Reply(_))));
+}
+
+#[test]
+fn one_stream_can_answer_two_delivered_quests_without_leaking_a_partial_marker() {
+    let mut cache = Cache::default();
+    let theme = dark_theme();
+    let second = "[replay:Q2] ";
+    for tail in (0..=second.len())
+        .map(|end| &second[..end])
+        .chain(["[replay:Q2] next", "[replay:Q2] next answer"])
+    {
+        let mut item = answer(&format!("[replay:Q1] first\n\n{tail}"));
+        let done = tail.ends_with("answer");
+        if !done && let TuiRenderUnit::TuiAssistantBubble(b) = &mut item {
+            Arc::make_mut(b).started_at = Some(peri_time::monotonic_now());
+        }
+        let data = snapshot(vec![user("[Q1] one"), user("[Q2] two"), item]);
+        let rows = draw(&data, &StateData::default(), 80, &theme, &mut cache);
+        let body = text(&rows);
+        assert!(!body.contains('['), "{body}");
+        assert_eq!(body.matches("first").count(), 1);
+        assert_eq!(
+            body.matches("next").count(),
+            usize::from(tail.contains("next"))
+        );
+        for row in rows
+            .iter()
+            .filter(|row| row.line.to_string().contains("next"))
+        {
+            assert_eq!(row.owner.as_deref(), Some("Q2"));
+        }
+        if tail.ends_with("next") {
+            assert_eq!(cache.finished.len(), 1);
+        }
+        if done {
+            assert_eq!(cache.finished.len(), 2);
+            assert!(
+                actions(&rows).any(|a| a == &Action::Reply(Quote::new("Q1", "one", Some("first"))))
+            );
+            assert!(
+                actions(&rows)
+                    .any(|a| a == &Action::Reply(Quote::new("Q2", "two", Some("next answer"))))
+            );
+        }
+    }
 }

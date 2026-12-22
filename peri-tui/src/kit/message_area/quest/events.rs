@@ -12,6 +12,7 @@ use ratatui_kit::prelude::{EventResult, State};
 use ratatui_kit::ratatui::layout::Rect;
 
 pub(super) struct Frame {
+    pub chat: bool,
     pub area: Option<Rect>,
     pub outer: Option<Rect>,
     pub width: u16,
@@ -34,14 +35,28 @@ impl Frame {
         }
         {
             let data = state.read();
-            if self.epoch != data.epoch || self.session != data.session || !data.current() {
+            if self.chat != data.chat
+                || self.epoch != data.epoch
+                || self.session != data.session
+                || !data.current()
+            {
                 return EventResult::Ignored;
             }
+        }
+        // Chat owns every input except the click on the Quest tab. In
+        // particular a hidden inline editor must never receive a key or paste.
+        if self.chat
+            && !matches!(event, Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && self.area.is_some_and(|area| area.y == mouse.row
+                    && area.contains((mouse.column, mouse.row).into())))
+        {
+            return EventResult::Ignored;
         }
         // Unhandled mouse motion and ordinary composer input must not schedule
         // a redraw. Update the wakeable handle only on an actual interaction.
         let mut data = state.write_no_update();
-        let before = data.editing.is_some();
+        let before = data.editor_focused();
         let consumed = match event {
             Event::Mouse(mouse) => self.mouse(mouse, &mut data),
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key, &mut data),
@@ -56,7 +71,7 @@ impl Frame {
             }
             _ => false,
         };
-        let after = data.editing.is_some();
+        let after = data.editor_focused();
         drop(data);
         if before != after {
             quest::EDITING.set(after);

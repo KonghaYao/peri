@@ -328,7 +328,164 @@ def stacked_quests(binary, output):
             session.close()
 
 
+def queue_pty(binary, output, running):
+    """Exercise the real composer, in-process Host and delivery notifications."""
+    import json
+    import re
+    import threading
+    from contextlib import chdir
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+    from unittest.mock import patch
+
+    first, follow, second = "书房刷什么颜色？", "需要刷几遍？", "周末去哪里散步？"
+    books, lamp = "书架目录里有哪些书？", "阅读灯怎么选？"
+    answers = {
+        first: "先在窗边试一小块浅灰蓝。",
+        follow: "底漆一遍，面漆两遍。",
+        second: "沿河走到旧书店，下午四点出发。",
+        books: "书架里有一本《小王子》。",
+        lamp: "选亮度可调、没有明显频闪的台灯。",
+    }
+    received = []
+    started, release, finish = (threading.Event() for _ in range(3))
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = request["messages"]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def send(delta, reason=None):
+                choice = dict(index=0, delta=delta, finish_reason=reason)
+                chunk = dict(id=f"chatcmpl-{id(self)}", model=request["model"],
+                             object="chat.completion.chunk", created=int(time.time()), choices=[choice])
+                self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                self.wfile.flush()
+
+            send({"role": "assistant"})
+            reason = "stop"
+            if "## Quest mode" not in messages[0]["content"]:
+                send({"content": "书房布置"})  # Session title, never a task.
+            else:
+                tasks = [m["content"] for m in messages if m["role"] == "user"
+                         and re.match(r"^\[Q\w+\]", m["content"])]
+                wire = tasks[-1]
+                marker, body = wire.split("]", 1)
+                qid = marker[1:]
+                question = body.split("\n\n")[-1].strip()
+                received.append((qid, question, wire))
+                if question == books:
+                    started.set()
+                    assert release.wait(15)
+                    # A real, read-only tool boundary lets the Host deliver the steer.
+                    call = dict(index=0, id="call_books", type="function",
+                                function=dict(name="Glob", arguments='{"pattern":"*.md"}'))
+                    send({"tool_calls": [call]})
+                    reason = "tool_calls"
+                elif question == lamp:
+                    assert any(m["role"] == "tool" and "小王子" in m["content"] for m in messages)
+                    send({"content": f"[replay:{received[0][0]}] {answers[books]}\n\n[rep"})
+                    assert finish.wait(15)
+                    send({"content": f"lay:{qid}] {answers[lamp]}"})
+                else:
+                    send({"content": f"[replay:{qid}] {answers[question]}"})
+            send({}, reason)
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    binary, output = Path(binary).resolve(), Path(output).resolve()
+    with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as srv:
+        # Never inherit user credentials, a remote provider or a real project.
+        root = Path(home)
+        (root / ".peri").mkdir()
+        (root / "work").mkdir()
+        (root / "work" / "小王子.md").touch()
+        provider = dict(id="local", type="openai", apiKey="test-only",
+                        baseUrl=f"http://127.0.0.1:{srv.server_port}/v1")
+        profiles = {k: dict(provider="local", model="quest-pty") for k in ("sonnet", "haiku", "opus")}
+        config = dict(language="zh-CN", active_alias="sonnet", providers=[provider], profiles=profiles)
+        (root / ".peri" / "settings.json").write_text(json.dumps(dict(config=config)))
+        env = dict(HOME=home, USERPROFILE=home, PATH=os.environ["PATH"], TMPDIR=home,
+                   PERI_QUEST_MODE="1", PERI_QUEST_PTY_LOCAL="1")
+        with chdir(root / "work"), patch.dict(os.environ, env, clear=True):
+            session = Session(binary, output, width=96, test="terminal_quest_test::queue_pty")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def submit(text):
+            session.send(b"\x1b[200~" + text.encode() + b"\x1b[201~")
+            session.send(b"\r")
+
+        def click(label):
+            wait_for_text(session, label)
+            session.click(*session.locate(label, scoped=False))
+
+        try:
+            session.resize(96, 28)
+            wait_for_text(session, "新建 Quest")
+            if running:
+                submit(books)
+                assert started.wait(5)
+                submit(lamp)
+                wait_for_text(session, "等待中")
+                waiting = session.snapshot("03-waiting")
+                assert waiting.count(lamp) == 1 and len(received) == 1, waiting
+                release.set()
+                wait_for_text(session, answers[books])
+                partial = session.snapshot("04-stream")
+                assert "[rep" not in partial and answers[lamp] not in partial, partial
+                finish.set()
+                wait_for_text(session, answers[lamp])
+                expected = [books, lamp]
+                order = [books, answers[books], lamp, answers[lamp]]
+                name = "05-steer"
+            else:
+                submit(first)
+                wait_for_text(session, answers[first])
+                click("↩ 回复")
+                submit(follow)
+                wait_for_text(session, answers[follow])
+                click("阅读全文")
+                wait_for_text(session, "返回列表")
+                submit(second)
+                wait_for_text(session, answers[second])
+                expected = [first, follow, second]
+                assert received[0][0] == received[1][0]
+                assert f"> Quest: {first}\n> Peri: {answers[first]}" in received[1][2]
+                order = [first, follow, answers[follow], second, answers[second]]
+                name = "01-idle"
+            assert [m[1] for m in received] == expected, received
+            assert received[0][0] != received[-1][0]
+            session.pump(0.45)
+            frame = session.snapshot(name)
+            assert "[rep" not in frame and "等待中" not in frame and "[Q" not in frame, frame
+            # The composer's provisional title may repeat the first question.
+            body = session.body()
+            rows = [body.index(part) for part in order]
+            assert rows == sorted(rows) and all(body.count(part) == 1 for part in order), frame
+            click("Chat")
+            last = received[-1][0]
+            wait_for_text(session, f"[replay:{last}]")
+            raw = session.snapshot("06-chat" if running else "02-chat")
+            assert f"[{last}] {expected[-1]}" in raw and answers[expected[-1]] in raw, raw
+            click("Quest")
+            wait_for_text(session, "已星标")
+            back = session.snapshot(name + "-back")
+            assert "[rep" not in back and all(part in session.body() for part in order), back
+        finally:
+            release.set()
+            finish.set()
+            session.close()
+            srv.shutdown()
+
+
 def main():
+    if sys.argv[1:2] == ["--queue"]:
+        for running in (False, True):
+            queue_pty(sys.argv[2], os.path.join(sys.argv[3], "steer" if running else "idle"), running)
+        print("PASS: ACP delivery, quoted follow-up, idle, native tool-boundary steer, Chat switch")
+        return
     if sys.argv[1:2] == ["--stack"]:
         return stacked_quests(*sys.argv[2:])
     if sys.argv[1:2] == ["--long"]:

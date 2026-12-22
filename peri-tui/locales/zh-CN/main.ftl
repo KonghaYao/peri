@@ -1732,6 +1732,7 @@ board-session = 会话
 board-view-task = 查看任务
 
 # Quest 视图
+quest-waiting = 等待中 { $count }
 quest-all = 全部
 quest-starred = 已星标
 quest-archived = 已归档

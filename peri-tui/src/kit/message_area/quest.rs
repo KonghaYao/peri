@@ -4,12 +4,14 @@ mod events;
 mod view;
 mod viewport;
 
+use super::MessageArea;
 use super::props::{MessageAreaProps, MsgAreaTracker, ScrollbarFields, ScrollbarHook};
 use crate::kit::atoms;
 use crate::kit::quest::{self, Quote, marks};
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::textarea::TextAreaState;
 use ratatui_kit::prelude::*;
+use ratatui_kit::ratatui::layout::{Constraint, Direction};
 use ratatui_kit::ratatui::text::Line;
 use std::collections::{HashMap, VecDeque};
 use view::Action;
@@ -36,6 +38,8 @@ struct Reader {
 struct StateData {
     session: String,
     epoch: u64,
+    // Local projection only. Both views share the same thread and protocol.
+    chat: bool,
     filter: Filter,
     marks: marks::Marks,
     folded: HashMap<String, usize>,
@@ -71,6 +75,10 @@ impl StateData {
         {
             self.sent(&id);
         }
+    }
+
+    fn editor_focused(&self) -> bool {
+        !self.chat && self.editing.is_some()
     }
 
     fn back_to_list(&mut self) {
@@ -145,6 +153,10 @@ impl StateData {
 
     fn action(&mut self, action: Action) {
         match action {
+            Action::ShowChat(chat) => {
+                self.chat = chat;
+                self.scroll.grab = None;
+            }
             Action::Read(id) => {
                 self.close();
                 self.scroll.stop_following();
@@ -288,18 +300,25 @@ pub(crate) fn QuestArea(
         .map_or(grid.line_width(), |a| a.width.saturating_sub(1))
         .max(1);
     let height = area.map_or(0, |a| a.height);
-    let mut rows = view::draw_grid(
-        &snapshot,
-        &state.read(),
-        if grid.line_width() == width {
-            grid
-        } else {
-            super::grid::GridSpec::grid_for(width.saturating_add(1))
-        },
-        std::sync::Arc::clone(&theme.read()),
-        &mut cache.write_no_update(),
-    );
-    if restoring && snapshot.items.is_empty() {
+    let chat = state.read().chat;
+    // Keep the parent mounted to preserve the list, reader and draft. While
+    // Chat owns the body, do not render or advance the hidden Quest viewport.
+    let mut rows = if chat {
+        Vec::new()
+    } else {
+        view::draw_grid(
+            &snapshot,
+            &state.read(),
+            if grid.line_width() == width {
+                grid
+            } else {
+                super::grid::GridSpec::grid_for(width.saturating_add(1))
+            },
+            std::sync::Arc::clone(&theme.read()),
+            &mut cache.write_no_update(),
+        )
+    };
+    if !chat && restoring && snapshot.items.is_empty() {
         rows.truncate(1);
         rows.push(view::Row {
             line: Line::from(crate::i18n::tr("session-restoring")).into(),
@@ -307,7 +326,7 @@ pub(crate) fn QuestArea(
         });
     }
     // Rewinds and window replacement can retire the active reply or reader.
-    let lost = {
+    let lost = !chat && {
         let data = state.read();
         data.editing
             .as_ref()
@@ -326,21 +345,45 @@ pub(crate) fn QuestArea(
         (lost, epoch),
     );
 
-    let visible = state.write_no_update().scroll.frame(rows, height);
-    *fields.write_no_update() = visible.fields;
+    let (surface, hits, scroll_fields) = if chat {
+        let bar = view::toolbar(&state.read(), usize::from(width), &theme.read());
+        let line = std::sync::Arc::unwrap_or_clone(bar.line);
+        // element! constructs MessageAreaProps with a default update.
+        #[allow(clippy::needless_update)]
+        let surface = element!(
+            View(
+                flex_direction: Direction::Vertical,
+                width: Constraint::Fill(1),
+                height: Constraint::Fill(1),
+            ) {
+                View(height: Constraint::Length(1)) {
+                    Text(text: line)
+                }
+                MessageArea(grid: grid)
+            }
+        )
+        .into_any();
+        (surface, vec![bar.hits], ScrollbarFields::default())
+    } else {
+        let visible = state.write_no_update().scroll.frame(rows, height);
+        let surface = super::message_area::render_viewport(visible.lines, 0, None);
+        (surface, visible.hits, visible.fields)
+    };
+    *fields.write_no_update() = scroll_fields;
     let events = events::Frame {
+        chat,
         area,
         outer,
         width,
-        hits: visible.hits,
-        fields: visible.fields,
+        hits,
+        fields: scroll_fields,
         epoch,
         session,
     };
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         events.handle(event, state)
     });
-    super::message_area::render_viewport(visible.lines, 0, None)
+    surface
 }
 
 #[cfg(test)]

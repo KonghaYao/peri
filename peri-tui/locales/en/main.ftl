@@ -1737,6 +1737,7 @@ board-session = Session
 board-view-task = View task
 
 # Quest view
+quest-waiting = Waiting { $count }
 quest-all = All
 quest-starred = Starred
 quest-archived = Archived

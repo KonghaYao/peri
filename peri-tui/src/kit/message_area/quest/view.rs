@@ -9,7 +9,7 @@ use crate::kit::message_area::{
     render,
     transcript::zone_transition,
 };
-use crate::kit::quest::{Quote, parse_agent, parse_user, referenced_original};
+use crate::kit::quest::{Quote, parse_user, referenced_original, replies};
 use crate::kit::retained_bytes::retained_lines_bytes;
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit, TuiUserBubble};
 use peri_theme::theme::ThemeDefinition;
@@ -31,6 +31,7 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Action {
+    ShowChat(bool),
     Read(String),
     Back,
     Filter(Filter),
@@ -93,6 +94,7 @@ enum Post<'a> {
         slot: usize,
         body: &'a str,
         source: &'a TuiAssistantBubble,
+        tail: bool,
     },
 }
 
@@ -116,7 +118,8 @@ fn user_text(text: &str, attachments: usize) -> Cow<'_, str> {
 fn group(snapshot: &ViewModelsSnapshot) -> Vec<Quest<'_>> {
     let mut quests: Vec<Quest<'_>> = Vec::new();
     let mut by_id = HashMap::new();
-    for (slot, unit) in snapshot.items.iter().enumerate() {
+    let mut slot = 0;
+    for unit in &snapshot.items {
         match unit {
             TuiRenderUnit::TuiUserBubble(user) => {
                 let Some((id, text)) = parse_user(&user.text) else {
@@ -144,21 +147,23 @@ fn group(snapshot: &ViewModelsSnapshot) -> Vec<Quest<'_>> {
                 }
             }
             TuiRenderUnit::TuiAssistantBubble(reply) => {
-                let Some((id, body)) = parse_agent(&reply.text) else {
-                    continue;
-                };
-                // An orphan stays invisible even if a later prompt happens to introduce that ID.
-                let Some(&index) = by_id.get(id) else {
-                    continue;
-                };
-                let quest = &mut quests[index];
-                quest.posts.push(Post::Answer {
-                    slot,
-                    body,
-                    source: reply,
-                });
-                quest.answers += 1;
-                quest.latest = Some(body);
+                let mut parts = replies(&reply.text, reply.started_at.is_some()).peekable();
+                while let Some((id, body)) = parts.next() {
+                    // Never bind an orphan to a later prompt, even while streaming.
+                    let Some(&index) = by_id.get(id) else {
+                        continue;
+                    };
+                    let quest = &mut quests[index];
+                    quest.posts.push(Post::Answer {
+                        slot,
+                        body,
+                        source: reply,
+                        tail: parts.peek().is_none(),
+                    });
+                    slot += 1;
+                    quest.answers += 1;
+                    quest.latest = Some(body);
+                }
             }
             _ => {}
         }
@@ -166,7 +171,7 @@ fn group(snapshot: &ViewModelsSnapshot) -> Vec<Quest<'_>> {
     quests
 }
 
-// Cache the actual styled Chat rows. Key by the source slot, verifying exact
+// Cache the actual styled Chat rows. Key by projected reply ordinal, verifying
 // content and timing before reuse after paging, a rewind or an in-place edit.
 const MAX_LAYOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 128;
@@ -271,9 +276,28 @@ fn button(label: &str, primary: bool, theme: &ThemeDefinition) -> Span<'static> 
     Span::styled(visual.text, visual.style)
 }
 
-fn toolbar(state: &StateData, width: usize, theme: &ThemeDefinition) -> Row {
+pub(super) fn toolbar(state: &StateData, width: usize, theme: &ThemeDefinition) -> Row {
+    let mut row = Row::default();
+    let styles = TabStyles::panel(theme);
+    // Both tabs keep the same hit geometry in the list, reader and raw Chat.
+    // Reserve room for the three filter icons even in a narrow terminal.
+    let compact = width < 22;
+    for (chat, label, icon) in [(false, "Quest", "Q"), (true, "Chat", "C")] {
+        let active = state.chat == chat;
+        let span = if width < 9 {
+            styles.span(icon, active)
+        } else {
+            styles.chip(if compact { icon } else { label }, active)
+        };
+        row.add(span, width, (!active).then_some(Action::ShowChat(chat)));
+    }
+    if state.chat {
+        return row;
+    }
+    if width >= row.line.width() + 12 {
+        row.add(styles.span(" │ ", false), width, None);
+    }
     if state.reading.is_some() {
-        let mut row = Row::default();
         row.add(
             button(&format!(" ‹ {} ", tr("quest-back")), false, theme),
             width,
@@ -287,27 +311,18 @@ fn toolbar(state: &StateData, width: usize, theme: &ThemeDefinition) -> Row {
         (Filter::Starred, tr("quest-starred"), "★"),
         (Filter::Archived, tr("quest-archived"), "▣"),
     ];
-    let mut row = Row::default();
-    let styles = TabStyles::panel(theme);
+    let remaining = width.saturating_sub(row.line.width());
     let full = tabs
         .iter()
         .map(|(_, name, _)| name.width() + 2)
         .sum::<usize>();
-    if width >= full + 10 {
-        row.add(
-            Span::styled(
-                " Quest   ",
-                Style::new()
-                    .fg(theme.semantic.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            width,
-            None,
-        );
-    }
     for (tab, name, icon) in tabs {
-        let label = if width >= full { name.as_str() } else { icon };
-        let span = if width >= 9 {
+        let label = if remaining >= full {
+            name.as_str()
+        } else {
+            icon
+        };
+        let span = if remaining >= 9 {
             styles.chip(label, tab == filter)
         } else {
             styles.span(icon, tab == filter)
@@ -468,13 +483,22 @@ impl Layout<'_> {
                     user.reminder = None;
                     TuiRenderUnit::TuiUserBubble(user)
                 }
-                Post::Answer { slot, body, source } => {
+                Post::Answer {
+                    slot,
+                    body,
+                    source,
+                    tail,
+                } => {
+                    // Only the tail can grow. Reuse earlier parts while it streams
+                    // and show the shared elapsed time just once.
+                    let started_at = if *tail { source.started_at } else { None };
+                    let duration_ms = if *tail { source.duration_ms } else { None };
                     slots.push(*slot);
                     let cached = self.previous.get(slot).filter(|old| {
-                        source.started_at.is_none()
+                        started_at.is_none()
                             && old.answer.text == *body
                             && old.answer.message_id == source.message_id
-                            && old.answer.duration_ms == source.duration_ms
+                            && old.answer.duration_ms == duration_ms
                     });
                     let answer = if let Some(entry) = cached {
                         entry.answer.clone()
@@ -484,8 +508,8 @@ impl Layout<'_> {
                             text: sanitize_for_terminal(body).into_owned(),
                             reasoning: None,
                             message_id: source.message_id.clone(),
-                            started_at: source.started_at,
-                            duration_ms: source.duration_ms,
+                            started_at,
+                            duration_ms,
                             content_hash: 0,
                         };
                         answer.recompute_hash();

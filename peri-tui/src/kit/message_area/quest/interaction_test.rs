@@ -6,6 +6,32 @@ use crate::kit::stream_data::TuiTextChunk;
 use serial_test::serial;
 
 #[test]
+fn chat_round_trip_preserves_reader_and_list_scroll_and_exposes_both_tabs() {
+    let mut state = StateData::default();
+    state.scroll.jump(11, 50, true);
+    state.action(Action::Read("Q2".into()));
+    state.scroll.jump(20, 40, true);
+    let theme = peri_theme::builtin::dark_theme();
+    for width in [8, 20, 54, 96] {
+        for chat in [true, false] {
+            let bar = view::toolbar(&state, width, &theme);
+            assert!(bar.line.width() <= width);
+            let (start, end, _) = bar
+                .hits
+                .iter()
+                .find(|(_, _, a)| *a == Action::ShowChat(chat))
+                .unwrap();
+            assert!(start < end && usize::from(*end) <= bar.line.width());
+            state.action(Action::ShowChat(chat));
+        }
+    }
+    assert_eq!(state.reading.as_ref().unwrap().id, "Q2");
+    assert_eq!(state.scroll.offset, 20);
+    state.action(Action::Back);
+    assert_eq!(state.scroll.offset, 11);
+}
+
+#[test]
 fn draft_and_rejected_earlier_reply_do_not_override_each_other() {
     let mut data = StateData::default();
     let q = Quote::new("Q1", "original", Some("first"));
@@ -187,6 +213,7 @@ impl Component for MouseProbe {
             );
             let frame = local.write_no_update().scroll.frame(rows, 17);
             events::Frame {
+                chat: local.read().chat,
                 area: Some(Rect::new(5, 2, 78, 17)),
                 outer: None,
                 width: 77,
@@ -238,6 +265,38 @@ impl Component for MouseProbe {
         let msg = "跟进第二个";
         frame().handle(Event::Paste(msg.to_owned()), local);
         click(Action::Cursor(2));
+        let stale = frame();
+        assert!(matches!(
+            click(Action::ShowChat(true)),
+            EventResult::Consumed
+        ));
+        assert!(!quest::EDITING.get());
+        assert!(local.read().chat);
+        for f in [stale, frame()] {
+            assert!(matches!(
+                f.handle(Event::Paste("not a reply".to_string()), local),
+                EventResult::Ignored
+            ));
+            assert!(matches!(
+                f.handle(
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::ScrollDown,
+                        column: 10,
+                        row: 6,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    local
+                ),
+                EventResult::Ignored
+            ));
+        }
+        assert!(matches!(
+            click(Action::ShowChat(false)),
+            EventResult::Consumed
+        ));
+        assert!(quest::EDITING.get());
+        assert_eq!(local.read().filter, Filter::Starred);
+        assert_eq!(local.read().drafts["Q1"].input.text, msg);
         assert_eq!(local.read().drafts["Q1"].input.cursor, 2);
         click(Action::Send);
         assert!(!quest::EDITING.get());

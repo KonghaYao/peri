@@ -36,10 +36,62 @@ fn header<'a>(text: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
     valid_id(id).then(|| (id, &rest[n + 1..]))
 }
 
-pub(crate) fn parse_agent(text: &str) -> Option<(&str, &str)> {
+fn parse_agent(text: &str) -> Option<(&str, &str)> {
     let (id, body) = header(text, "[replay:")?;
     let body = body.strip_prefix(' ').unwrap_or(body);
     (!body.trim().is_empty()).then_some((id, body))
+}
+
+// A steer can arrive at a tool boundary. Several labelled replies may
+// then share one assistant bubble. Only the Quest projection splits them.
+pub(crate) fn replies(mut text: &str, live: bool) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        loop {
+            let (id, body) = parse_agent(text)?;
+            let Some(index) = next_reply(body, live) else {
+                text = "";
+                return Some((id, body));
+            };
+            text = &body[index..];
+            let answer = body[..index].trim_end_matches(['\r', '\n']);
+            if !answer.trim().is_empty() {
+                return Some((id, answer));
+            }
+        }
+    })
+}
+
+fn next_reply(body: &str, live: bool) -> Option<usize> {
+    use pulldown_cmark_012::{Event, Parser, Tag};
+
+    // Parse each reply's Markdown after stripping its own marker. A fence
+    // can open on that very line. Ordinary single replies need no parser.
+    let mut code = None;
+    for (newline, _) in body.match_indices("\n[") {
+        let index = newline + 1;
+        let tail = &body[index..];
+        let partial = (live && "[replay:Q".starts_with(tail))
+            || tail.strip_prefix("[replay:").is_some_and(valid_id);
+        if !partial && header(tail, "[replay:").is_none() {
+            continue;
+        }
+        if !body[..index].contains(['`', '~']) {
+            return Some(index);
+        }
+        let ranges = code.get_or_insert_with(|| {
+            Parser::new(body)
+                .into_offset_iter()
+                .filter_map(|(event, range)| {
+                    matches!(event, Event::Start(Tag::CodeBlock(_))).then_some(range)
+                })
+                .peekable()
+        });
+        while ranges.next_if(|range| range.end <= index).is_some() {}
+        if !ranges.peek().is_some_and(|range| range.contains(&index)) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_user(text: &str) -> Option<(&str, &str)> {
