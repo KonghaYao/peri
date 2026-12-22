@@ -80,22 +80,27 @@ fn aggregate_and_off_page_attention_survive_filter_and_jump() {
     assert!(!header.contains("this page"));
     assert!(frame.lines[1].to_string().contains("Missing API key"));
     let worker = frame.lines[2].to_string();
-    for field in ["Check CLI", "ac13cafe", "Attempt 3", "bash", "1:01:05"] {
+    for field in ["Check CLI", "ac13cafe", "1:01:05"] {
         assert!(worker.contains(field), "{worker}");
     }
+    for hidden in ["Attempt", "Attempt 3", "bash", "Bash", "×3"] {
+        assert!(!worker.contains(hidden), "{worker}");
+    }
     assert!(!worker.contains("Running"), "{worker}");
-    let attempt = worker
-        .find("Attempt 3")
-        .unwrap_or_else(|| panic!("{worker}"));
-    let duration = worker.find("1:01:05").unwrap_or_else(|| panic!("{worker}"));
-    assert!(attempt < duration, "{worker}");
+    assert!(worker.contains("ac13cafe · 1:01:05"), "{worker}");
     assert!(worker.trim_end().ends_with("1:01:05"), "{worker}");
     let action = frame.targets.click(9, 2).unwrap();
     assert!(view.change(action));
     assert_eq!(view.selected.as_deref(), Some("91"));
     assert_eq!(view.filter, 1);
     let expanded = draw(&view, 120, 26);
-    assert!(rendered(&expanded).contains("Check CLI"));
+    let expanded_text = rendered(&expanded);
+    assert!(expanded_text.contains("Check CLI"), "{expanded_text}");
+    assert!(expanded_text.contains("ac13cafe"), "{expanded_text}");
+    assert!(expanded_text.contains("1:01:05"), "{expanded_text}");
+    for hidden in ["Attempt", "Attempt 3", "bash", "Bash", "×3", "尝试"] {
+        assert!(!expanded_text.contains(hidden), "{expanded_text}");
+    }
     assert!(hits(&expanded).contains(&Action::Tab(Tab::History)));
 }
 
@@ -234,6 +239,9 @@ fn observation_views_fit_tiny_panels_and_do_not_report_stale_tools() {
         assert!(all.contains(label), "{all}");
     }
     assert!(!all.contains("bash"));
+    assert!(!all.contains("Bash"));
+    assert!(!all.contains("尝试"));
+    assert!(!all.contains("Attempt"));
     task.result = Some("👩‍💻问题\n".repeat(2000));
     view.thread.task = Some(task);
     view.history.messages.push(Message {
@@ -262,10 +270,17 @@ fn newer_claim_does_not_borrow_the_previous_workers_tool_or_duration() {
     let mut view = fixture();
     view.summary.as_mut().unwrap().tasks = vec![task];
     let screen = rendered(&draw(&view, 124, 5));
-    for expected in ["remote-user", "Attempt 4", "Progress unknown"] {
+    for expected in ["Check CLI", "remote-user", "Progress unknown"] {
         assert!(screen.contains(expected), "{screen}");
     }
-    for stale in ["ac13cafe", "bash", "1:01:05", "Idle"] {
+    for stale in [
+        "ac13cafe",
+        "bash",
+        "1:01:05",
+        "Idle",
+        "Attempt 4",
+        "Attempt",
+    ] {
         assert!(!screen.contains(stale), "{screen}");
     }
 }

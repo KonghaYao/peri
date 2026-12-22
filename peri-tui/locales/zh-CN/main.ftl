@@ -1721,7 +1721,6 @@ board-readonly = 只读
 board-idle = 空闲
 board-agent = Agent
 board-unknown-activity = 进度未知
-board-attempt = 尝试
 board-start = 开始
 board-kind = 类型
 board-kind-review = 评审

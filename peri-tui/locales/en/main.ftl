@@ -1726,7 +1726,6 @@ board-readonly = Read only
 board-idle = Idle
 board-agent = Agent
 board-unknown-activity = Progress unknown
-board-attempt = Attempt
 board-start = Started
 board-kind = Type
 board-kind-review = Review

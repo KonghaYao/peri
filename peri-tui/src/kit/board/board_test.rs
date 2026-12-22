@@ -598,7 +598,7 @@ fn collapsed_lists_ordered_exception_rows_with_expanded_style() {
 
 #[test]
 #[serial]
-fn collapsed_row_compacts_executor_omits_status_and_places_elapsed_last() {
+fn collapsed_row_omits_tool_and_attempt_but_keeps_worker_id_and_elapsed() {
     crate::i18n::init(Some("zh-CN"));
     let mut view = fixture();
     let mut running = exception_task("192", "claimed", "Independent review of the G…", None);
@@ -608,6 +608,7 @@ fn collapsed_row_compacts_executor_omits_status_and_places_elapsed_last() {
         attempt: 1,
         active: true,
         elapsed_ms: 61_000,
+        activity: Some("Bash".into()),
         ..Default::default()
     });
     view.summary.as_mut().unwrap().tasks = vec![
@@ -622,14 +623,14 @@ fn collapsed_row_compacts_executor_omits_status_and_places_elapsed_last() {
         .find(|line| line.contains("#192"))
         .unwrap_or_else(|| panic!("missing row #192: {lines:#?}"));
     assert!(row.contains("◐ #192"), "{row}");
+    assert!(row.contains("Independent review"), "{row}");
     assert!(!row.contains("进行中"), "{row}");
     assert!(!row.contains("查看任务"), "{row}");
     assert!(!row.contains('›'), "{row}");
     assert!(!row.contains("11626180469"), "{row}");
-    assert!(row.contains("…6180469"), "{row}");
-    let attempt = row.find("尝试 1").unwrap_or_else(|| panic!("{row}"));
-    let time = row.find("01:01").unwrap_or_else(|| panic!("{row}"));
-    assert!(attempt < time, "{row}");
+    assert!(!row.contains("Bash"), "{row}");
+    assert!(!row.contains("尝试"), "{row}");
+    assert!(row.contains("…6180469 · 01:01"), "{row}");
     assert!(row.trim_end().ends_with("01:01"), "{row}");
     assert!(
         lines
@@ -647,6 +648,47 @@ fn collapsed_row_compacts_executor_omits_status_and_places_elapsed_last() {
         lines.iter().all(|line| !line.contains("查看任务")),
         "{lines:#?}"
     );
+}
+
+#[test]
+#[serial]
+fn expanded_task_table_and_detail_omit_tool_and_attempt_but_keep_live_progress() {
+    crate::i18n::init(Some("zh-CN"));
+    let mut running = exception_task("192", "claimed", "Independent review", None);
+    running.epoch = 1;
+    running.worker = Some(peri_acp_types::board::Worker {
+        agent_id: "11626180469".into(),
+        attempt: 1,
+        active: true,
+        elapsed_ms: 61_000,
+        activity: Some("Bash".into()),
+        ..Default::default()
+    });
+    let mut view = fixture();
+    view.expanded = true;
+    view.tab = Tab::Tasks;
+    view.selected = Some("192".into());
+    view.tasks.tasks = vec![running];
+    let frame = draw(&view, 106, 18);
+    let lines: Vec<String> = frame.lines.iter().map(ToString::to_string).collect();
+    let table = lines
+        .iter()
+        .find(|line| line.contains("#192") && line.contains("Independent review"))
+        .unwrap_or_else(|| panic!("missing #192 table row: {lines:#?}"));
+    assert!(table.contains("进行中"), "{table}");
+    assert!(table.contains("01:01"), "{table}");
+    assert!(!table.contains("Bash"), "{table}");
+    assert!(!table.contains("尝试"), "{table}");
+    assert!(!table.contains("×1"), "{table}");
+    let detail = lines
+        .iter()
+        .position(|line| line.contains("任务详情"))
+        .map(|title| lines[title + 1..].join("\n"))
+        .unwrap_or_else(|| panic!("missing task detail: {lines:#?}"));
+    assert!(detail.contains("…6180469 · 01:01"), "{detail}");
+    assert!(detail.contains("Agent 11626180469"), "{detail}");
+    assert!(!detail.contains("Bash"), "{detail}");
+    assert!(!detail.contains("尝试"), "{detail}");
 }
 
 #[test]

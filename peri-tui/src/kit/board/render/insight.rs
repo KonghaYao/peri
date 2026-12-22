@@ -12,21 +12,15 @@ fn elapsed(ms: u64) -> String {
     }
 }
 
-fn activity(task: &Task, worker: &Worker) -> String {
+fn status(task: &Task, worker: &Worker) -> Option<String> {
     if task.state != "claimed" || !worker.active {
-        return tr("board-idle");
+        return Some(tr("board-idle"));
     }
     match worker.activity.as_deref() {
-        Some("loading") => tr("board-loading"),
-        None | Some("running" | "") => tr("board-claimed"),
-        Some(name) => name.to_owned(),
+        Some("loading") => Some(tr("board-loading")),
+        // Tool names stay hidden from task rows and tables; only elapsed time is shown.
+        _ => None,
     }
-}
-
-fn attempt(task: &Task) -> u64 {
-    task.worker
-        .as_ref()
-        .map_or(task.epoch, |w| task.epoch.max(w.attempt))
 }
 
 // A durable binding can outlive a lease. Never attribute a new remote claim
@@ -71,20 +65,16 @@ pub(super) fn worker_label(task: &Task) -> Option<String> {
             return None;
         }
         return Some(format!(
-            "{} · {} {} · {}",
+            "{} · {}",
             actor_label(actor(task).unwrap_or("—")),
-            tr("board-attempt"),
-            attempt(task),
             tr("board-unknown-activity")
         ));
     }
     let worker = task.worker.as_ref()?;
     let mut parts = vec![short_worker_id(&worker.agent_id)];
-    let status = activity(task, worker);
-    if status != tr("board-claimed") {
+    if let Some(status) = status(task, worker) {
         parts.push(status);
     }
-    parts.push(format!("{} {}", tr("board-attempt"), attempt(task)));
     parts.push(elapsed(worker.elapsed_ms));
     Some(parts.join(" · "))
 }
@@ -99,19 +89,17 @@ fn kind(name: &str) -> String {
 }
 
 pub(super) fn task_label(task: &Task, width: usize) -> String {
-    // Keep the assignment recognizable even when the worker changes tools.
+    // Keep the assignment recognizable while showing live elapsed progress.
     if let Some(worker) = task
         .worker
         .as_ref()
         .filter(|_| task.state == "claimed" && !remote_claim(task))
         && width >= 18
     {
-        let live = format!(
-            "{} · {} · ×{}",
-            activity(task, worker),
-            elapsed(worker.elapsed_ms),
-            attempt(task)
-        );
+        let elapsed = elapsed(worker.elapsed_ms);
+        let live = status(task, worker)
+            .map(|status| format!("{status} · {elapsed}"))
+            .unwrap_or(elapsed);
         let budget = width.saturating_sub(live.width() + 3).max(6);
         return format!("{} · {live}", fit(&task.text, budget));
     }
@@ -136,13 +124,6 @@ pub(super) fn metadata(rows: &mut Vec<Row>, task: &Task, w: usize, c: SemanticTo
                 c.text.secondary,
             );
         }
-        rows.push(row);
-    } else if task.epoch > 0 {
-        let mut row = Row::new(w);
-        row.text(
-            &format!("  {} {}", tr("board-attempt"), task.epoch),
-            c.accent,
-        );
         rows.push(row);
     }
     if let Some(label) = task.kind.as_deref() {
