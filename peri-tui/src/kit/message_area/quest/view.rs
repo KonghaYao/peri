@@ -7,7 +7,7 @@ use crate::kit::entry_render_cache::{EntryRenderOptions, RenderEnv};
 use crate::kit::message_area::{
     grid::{GridSpec, ZoneTransition},
     render,
-    transcript::zone_transition,
+    transcript::zone_transition_quest,
 };
 use crate::kit::quest::{Quote, parse_user, referenced_original, replies};
 use crate::kit::retained_bytes::retained_lines_bytes;
@@ -466,12 +466,13 @@ impl Layout<'_> {
                 }
             });
         }
-        // Chat adds a rule before each later prompt. Do this after grouping so
-        // a reply arriving from a different Quest never splits this one.
-        crate::kit::acp_events::render::insert_turn_dividers(&mut items, 0, false);
+        // Shared projection: one rule between every pair of adjacent rendered posts
+        // (the synthetic title prompt at slot 0 is not a post, so no leading rule).
+        // Do this after grouping so a reply arriving from a different Quest never splits this one.
+        crate::kit::acp_events::render::insert_quest_dividers(&mut items, 1);
         let mut slots = slots.into_iter();
         for (index, unit) in items.iter().enumerate().skip(1) {
-            let transition = zone_transition(&items, index);
+            let transition = zone_transition_quest(&items, index);
             let options = EntryRenderOptions {
                 source_blocks: true,
                 inline_images: false,

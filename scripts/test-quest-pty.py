@@ -211,8 +211,14 @@ def long_thread(session, quest):
     else:
         assert full.index("灯下十页") < offsets[0], full
     records["10-full"] = body_rows(landmarks[1], landmarks[-1])
-    assert len(records["10-full"]) == 94, full
+    # Quest adds one rule after each follow-up; Q2 has five follow-ups here.
+    assert len(records["10-full"]) == (100 if quest else 95), full
     return records
+
+
+def unlabeled_reply_divider(cells):
+    glyphs = "".join(cell.data for cell in cells if cell is not None)
+    return bool(glyphs) and glyphs[0] == "├" and set(glyphs) <= {"├", "─"}
 
 
 def compare_long_threads(binary, output):
@@ -226,13 +232,29 @@ def compare_long_threads(binary, output):
                 results[mode] = long_thread(session, quest)
             finally:
                 session.close()
+    expected_quest_dividers = {"02-prose": 0, "03-table": 0, "04-code": 1, "10-full": 5}
     for key, rows in results["chat"].items():
         other = results["quest"][key]
-        assert len(other) == len(rows), (key, len(rows), len(other))
-        for i, (chat, quest) in enumerate(zip(rows, other)):
-            assert chat == quest, (key, i, [x for x, (a, b) in enumerate(zip(chat, quest)) if a != b])
-        print(f"{key}: {len(rows)} matching rows")
-    print("PASS: Chat/Quest rows match, follow-up, fold, narrow resize, all seven replies in one frame")
+        i = j = extra_dividers = 0
+        while i < len(rows) and j < len(other):
+            if rows[i] == other[j]:
+                i += 1
+                j += 1
+            elif unlabeled_reply_divider(other[j]):
+                extra_dividers += 1
+                j += 1
+            else:
+                raise AssertionError(
+                    (key, i, j, [x for x, (a, b) in enumerate(zip(rows[i], other[j])) if a != b])
+                )
+        assert i == len(rows), (key, i, len(rows))
+        while j < len(other) and unlabeled_reply_divider(other[j]):
+            extra_dividers += 1
+            j += 1
+        assert j == len(other), (key, j, len(other))
+        assert extra_dividers == expected_quest_dividers[key], (key, extra_dividers)
+        print(f"{key}: {len(rows)} matching Chat rows + {extra_dividers} Quest reply dividers")
+    print("PASS: Chat rows match Quest except reply dividers, follow-up, fold, narrow resize, all seven replies in one frame")
 
 
 def stacked_quests(binary, output):

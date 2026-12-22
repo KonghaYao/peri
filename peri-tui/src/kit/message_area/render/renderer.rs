@@ -885,7 +885,12 @@ fn render_localized_entry(
             (lines, None, None, Vec::new(), Vec::new(), Vec::new())
         }
         TuiRenderUnit::TuiDivider(data) => (
-            self::system::render_divider_lines(env, data, grid),
+            self::system::render_divider_lines(
+                env,
+                data,
+                grid,
+                options.transition.divider_indent(grid),
+            ),
             None,
             None,
             Vec::new(),
@@ -929,7 +934,7 @@ fn render_localized_entry(
                 STEP_EXIT,
                 self::helpers::text_line_color(env, source),
             )),
-            ZoneTransition::None => None,
+            ZoneTransition::None | ZoneTransition::DividerProcessTrack => None,
         };
         if let Some(step) = step {
             lines.insert(0, step);

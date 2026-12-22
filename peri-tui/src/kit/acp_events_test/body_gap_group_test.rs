@@ -239,14 +239,18 @@ fn test_member_fold_override_survives_rebuild_without_touching_group() {
     );
 }
 
-/// 相邻正文之间没有过程单元 → 不产生组。
+/// 相邻正文之间没有过程单元 → 只插入一条回复分隔线，不产生组。
 #[test]
 #[serial]
 fn test_adjacent_paragraphs_without_process_units_have_no_group() {
     let mut state = prompt_state();
     dispatch_all(&mut state, &[text("第一段", "m1"), text("第二段", "m2")]);
     let snapshot = current_snapshot();
-    assert_eq!(snapshot.items.len(), 2);
+    assert_eq!(snapshot.items.len(), 3);
+    assert!(matches!(
+        &snapshot.items[1],
+        TuiRenderUnit::TuiDivider(divider) if divider.label.is_none() && divider.content_hash == 0
+    ));
     assert!(
         snapshot
             .items

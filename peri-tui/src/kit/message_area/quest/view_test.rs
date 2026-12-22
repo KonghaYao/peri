@@ -1,5 +1,6 @@
 use super::*;
-use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiUserBubble};
+use crate::kit::message_area::transcript::zone_transition;
+use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiDivider, TuiUserBubble};
 use peri_theme::builtin::{dark_theme, light_theme};
 
 fn user(text: &str) -> TuiRenderUnit {
@@ -555,5 +556,1244 @@ fn one_stream_can_answer_two_delivered_quests_without_leaking_a_partial_marker()
                     .any(|a| a == &Action::Reply(Quote::new("Q2", "two", Some("next answer"))))
             );
         }
+    }
+}
+
+fn is_divider_row(row: &Row) -> bool {
+    let line = row.line.to_string();
+    line.contains('\u{251c}')
+        && line
+            .chars()
+            .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}'))
+}
+
+fn divider_rows(rows: &[Row]) -> Vec<&Row> {
+    rows.iter().filter(|row| is_divider_row(row)).collect()
+}
+
+fn assert_unlabeled_divider(row: &Row, owner: &str, theme: &ThemeDefinition) {
+    assert_eq!(row.owner.as_deref(), Some(owner));
+    assert!(row.hits.is_empty(), "{:?}", row.hits);
+    let line = row.line.to_string();
+    assert!(line.starts_with(" \u{251c}\u{2500}\u{2500}"), "{line:?}");
+    assert!(
+        line.chars()
+            .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+        "{line:?}"
+    );
+    let surface = Some(theme.semantic.surface.user);
+    for cell in row.line.styled_graphemes(Style::default()) {
+        assert_ne!(cell.style.bg, surface, "{:?}", row.line);
+        assert!(
+            !cell.style.add_modifier.contains(Modifier::BOLD),
+            "{:?}",
+            row.line
+        );
+    }
+}
+
+fn row_of<'a>(rows: &'a [Row], needle: &str) -> &'a Row {
+    rows.iter()
+        .find(|row| row.line.to_string().contains(needle))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing row {needle:?}: {:?}",
+                rows.iter().map(|r| r.line.to_string()).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn row_index(rows: &[Row], needle: &str) -> usize {
+    rows.iter()
+        .position(|row| row.line.to_string().contains(needle))
+        .unwrap_or_else(|| panic!("missing row {needle:?}"))
+}
+
+#[test]
+fn adjacent_answers_get_one_shared_divider_and_reuse_answer_cache() {
+    let data = snapshot(vec![
+        user("[Q1] ask"),
+        answer(&format!("[replay:Q1] {}", vec!["alpha"; 100].join(" "))),
+        answer(&format!("[replay:Q1] {}", vec!["beta"; 100].join(" "))),
+    ]);
+    let state = StateData::default();
+    let theme = Arc::new(dark_theme());
+    let grid = GridSpec::grid_for(88);
+    let mut cache = Cache::default();
+    let rows = draw_grid(&data, &state, grid, theme.clone(), &mut cache);
+    let dividers = divider_rows(&rows);
+    assert_eq!(dividers.len(), 1);
+    let divider = dividers[0];
+    assert_eq!(divider.owner.as_deref(), Some("Q1"));
+    assert!(divider.hits.is_empty());
+    let line = divider.line.to_string();
+    assert!(line.starts_with(" \u{251c}\u{2500}\u{2500}"), "{line:?}");
+    assert!(
+        line.chars()
+            .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+        "{line:?}"
+    );
+    let surface = Some(theme.semantic.surface.user);
+    for cell in divider.line.styled_graphemes(Style::default()) {
+        assert_ne!(cell.style.bg, surface, "{:?}", divider.line);
+    }
+    let env = RenderEnv::capture(theme.clone(), crate::kit::atoms::LANG_VERSION.get());
+    let expected = render::render_entry(
+        &env,
+        &TuiRenderUnit::TuiDivider(TuiDivider {
+            label: None,
+            content_hash: 0,
+        }),
+        &grid,
+        &mut MarkdownRenderCache::default(),
+        None,
+        EntryRenderOptions {
+            source_blocks: true,
+            inline_images: false,
+            ..EntryRenderOptions::timeline(ZoneTransition::None, None)
+        },
+    )
+    .lines;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(divider.line.as_ref(), &expected[0]);
+    assert_eq!(cache.finished.len(), 2);
+    assert!(cache.finished.contains_key(&0) && cache.finished.contains_key(&1));
+    assert_eq!(
+        actions(&rows)
+            .filter(|a| matches!(a, Action::Copy(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        actions(&rows)
+            .filter(|a| matches!(a, Action::Reply(_)))
+            .count(),
+        1
+    );
+
+    let first = rows
+        .iter()
+        .find(|r| r.line.to_string().contains("alpha"))
+        .unwrap();
+    let second = rows
+        .iter()
+        .find(|r| r.line.to_string().contains("beta"))
+        .unwrap();
+    let repainted = draw_grid(&data, &state, grid, theme, &mut cache);
+    assert_eq!(divider_rows(&repainted).len(), 1);
+    let first_again = repainted
+        .iter()
+        .find(|r| r.line.to_string().contains("alpha"))
+        .unwrap();
+    let second_again = repainted
+        .iter()
+        .find(|r| r.line.to_string().contains("beta"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&first.line, &first_again.line));
+    assert!(Arc::ptr_eq(&second.line, &second_again.line));
+    assert_eq!(cache.finished.len(), 2);
+
+    let mut folded = StateData::default();
+    folded.action(Action::Fold("Q1".into()));
+    let collapsed = draw_grid(
+        &data,
+        &folded,
+        grid,
+        Arc::new(dark_theme()),
+        &mut Cache::default(),
+    );
+    assert!(divider_rows(&collapsed).is_empty());
+    assert!(!text(&collapsed).contains("alpha"));
+    assert!(!text(&collapsed).contains("beta"));
+}
+
+#[test]
+fn single_post_and_follow_up_as_first_post_have_no_leading_divider() {
+    let state = StateData::default();
+    let theme = dark_theme();
+    let single = snapshot(vec![
+        user("[Q1] only question"),
+        answer("[replay:Q1] only answer"),
+    ]);
+    let rows = render(&single, &state);
+    assert!(
+        row_of(&rows, "only question")
+            .line
+            .to_string()
+            .contains("only question")
+    );
+    assert!(divider_rows(&rows).is_empty(), "{:?}", text(&rows));
+    let only_answer = row_index(&rows, "only answer");
+    assert!(rows[..only_answer].iter().all(|row| !is_divider_row(row)));
+
+    let quote = Quote::new("Q1", "excerpt", Some("earlier response"));
+    let follow_up = user(&quote.wire("also test this"));
+    let only_follow_up = snapshot(vec![follow_up.clone()]);
+    let rows = render(&only_follow_up, &state);
+    assert!(
+        row_of(&rows, "excerpt")
+            .line
+            .to_string()
+            .contains("excerpt")
+    );
+    assert!(text(&rows).contains("also test this"));
+    assert!(divider_rows(&rows).is_empty(), "{:?}", text(&rows));
+
+    let quoted_then_answer = snapshot(vec![follow_up, answer("[replay:Q1] answer after quote")]);
+    let rows = render(&quoted_then_answer, &state);
+    let dividers = divider_rows(&rows);
+    assert_eq!(dividers.len(), 1, "{:?}", text(&rows));
+    assert_unlabeled_divider(dividers[0], "Q1", &theme);
+    let divider_index = rows.iter().position(is_divider_row).unwrap();
+    let follow_index = row_index(&rows, "also test this");
+    let answer_index = row_index(&rows, "answer after quote");
+    assert!(follow_index < divider_index && divider_index < answer_index);
+    assert!(
+        rows[..follow_index].iter().all(|row| !is_divider_row(row)),
+        "标题与首个 FollowUp 之间不得有前导横线"
+    );
+    assert!(
+        rows[answer_index + 1..]
+            .iter()
+            .all(|row| !is_divider_row(row))
+    );
+}
+
+#[test]
+fn single_answer_and_follow_up_keep_one_divider_per_reply_boundary() {
+    let state = StateData::default();
+    let theme = Arc::new(dark_theme());
+    let grid = GridSpec::grid_for(88);
+    let mut cache = Cache::default();
+    let single = snapshot(vec![
+        user("[Q1] only question"),
+        answer("[replay:Q1] only answer"),
+    ]);
+    let rows = draw_grid(&single, &state, grid, theme.clone(), &mut cache);
+    assert!(divider_rows(&rows).is_empty());
+    assert_eq!(cache.finished.len(), 1);
+    assert_eq!(
+        actions(&rows)
+            .filter(|a| matches!(a, Action::Reply(_)))
+            .count(),
+        1
+    );
+
+    let thread = snapshot(vec![
+        user("[Q1] question"),
+        answer(&format!("[replay:Q1] {}", "first reply ".repeat(80))),
+        user("[Q1] follow up"),
+        answer(&format!("[replay:Q1] {}", "second reply ".repeat(80))),
+    ]);
+    let mut cache = Cache::default();
+    let rows = draw_grid(&thread, &state, grid, theme, &mut cache);
+    let dividers = divider_rows(&rows);
+    assert_eq!(dividers.len(), 2, "{:?}", text(&rows));
+    for divider in &dividers {
+        assert_eq!(divider.owner.as_deref(), Some("Q1"));
+        assert!(divider.hits.is_empty());
+    }
+    let divider_indices: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| is_divider_row(row).then_some(index))
+        .collect();
+    let first_answer = row_index(&rows, "first reply");
+    let follow_up = row_index(&rows, "follow up");
+    let second_answer = row_index(&rows, "second reply");
+    assert!(first_answer < divider_indices[0] && divider_indices[0] < follow_up);
+    assert!(follow_up < divider_indices[1] && divider_indices[1] < second_answer);
+    assert!(rows[..first_answer].iter().all(|row| !is_divider_row(row)));
+    assert_eq!(cache.finished.len(), 2);
+    assert_eq!(
+        actions(&rows)
+            .filter(|a| matches!(a, Action::Copy(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        actions(&rows)
+            .filter(|a| matches!(a, Action::Reply(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn reply_boundaries_separate_each_adjacent_post_once() {
+    let state = StateData::default();
+    let theme = dark_theme();
+    let data = snapshot(vec![
+        user("[Q1] question"),
+        answer(&format!("[replay:Q1] {}", "alpha reply ".repeat(40))),
+        user("[Q1] follow up"),
+        answer(&format!("[replay:Q1] {}", "beta reply ".repeat(40))),
+        answer(&format!("[replay:Q1] {}", "gamma reply ".repeat(40))),
+    ]);
+    let rows = render(&data, &state);
+    let dividers = divider_rows(&rows);
+    assert_eq!(dividers.len(), 3, "{:?}", text(&rows));
+    for divider in &dividers {
+        assert_unlabeled_divider(divider, "Q1", &theme);
+    }
+    let divider_indices: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| is_divider_row(row).then_some(index))
+        .collect();
+    let alpha = row_index(&rows, "alpha reply");
+    let follow_up = row_index(&rows, "follow up");
+    let beta = row_index(&rows, "beta reply");
+    let gamma = row_index(&rows, "gamma reply");
+    let count_between = |start: usize, end: usize| {
+        divider_indices
+            .iter()
+            .filter(|&&index| start < index && index < end)
+            .count()
+    };
+    assert_eq!(count_between(alpha, follow_up), 1);
+    assert_eq!(count_between(follow_up, beta), 1);
+    assert_eq!(count_between(beta, gamma), 1);
+    assert!(rows[..alpha].iter().all(|row| !is_divider_row(row)));
+    assert!(rows[gamma + 1..].iter().all(|row| !is_divider_row(row)));
+    assert_eq!(
+        actions(&rows)
+            .filter(|a| matches!(a, Action::Copy(_)))
+            .count(),
+        3
+    );
+    assert_eq!(
+        actions(&rows)
+            .filter(|a| matches!(a, Action::Reply(_)))
+            .count(),
+        1
+    );
+
+    let consecutive_follow_ups = snapshot(vec![
+        user("[Q1] q"),
+        answer(&format!("[replay:Q1] {}", "first body ".repeat(30))),
+        user("[Q1] follow one"),
+        user("[Q1] follow two"),
+        answer(&format!("[replay:Q1] {}", "last body ".repeat(30))),
+    ]);
+    let rows = render(&consecutive_follow_ups, &state);
+    assert_eq!(divider_rows(&rows).len(), 3, "{:?}", text(&rows));
+    assert!(row_index(&rows, "first body") < row_index(&rows, "follow one"));
+    assert!(row_index(&rows, "follow one") < row_index(&rows, "follow two"));
+    assert!(row_index(&rows, "follow two") < row_index(&rows, "last body"));
+}
+
+#[test]
+fn follow_up_boundaries_reuse_answer_cache_and_disappear_when_folded() {
+    let data = snapshot(vec![
+        user("[Q1] ask"),
+        answer(&format!("[replay:Q1] {}", vec!["alpha"; 100].join(" "))),
+        user("[Q1] follow up"),
+        answer(&format!("[replay:Q1] {}", vec!["beta"; 100].join(" "))),
+    ]);
+    let state = StateData::default();
+    let theme = Arc::new(dark_theme());
+    let grid = GridSpec::grid_for(88);
+    let mut cache = Cache::default();
+    let rows = draw_grid(&data, &state, grid, theme.clone(), &mut cache);
+    assert_eq!(divider_rows(&rows).len(), 2);
+    assert_eq!(cache.finished.len(), 2);
+    assert!(cache.finished.contains_key(&0) && cache.finished.contains_key(&1));
+    let first = rows
+        .iter()
+        .find(|row| row.line.to_string().contains("alpha"))
+        .unwrap();
+    let second = rows
+        .iter()
+        .find(|row| row.line.to_string().contains("beta"))
+        .unwrap();
+    let repainted = draw_grid(&data, &state, grid, theme, &mut cache);
+    assert_eq!(divider_rows(&repainted).len(), 2);
+    let first_again = repainted
+        .iter()
+        .find(|row| row.line.to_string().contains("alpha"))
+        .unwrap();
+    let second_again = repainted
+        .iter()
+        .find(|row| row.line.to_string().contains("beta"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&first.line, &first_again.line));
+    assert!(Arc::ptr_eq(&second.line, &second_again.line));
+    assert_eq!(cache.finished.len(), 2);
+
+    let mut folded = StateData::default();
+    folded.action(Action::Fold("Q1".into()));
+    let collapsed = draw_grid(
+        &data,
+        &folded,
+        grid,
+        Arc::new(dark_theme()),
+        &mut Cache::default(),
+    );
+    assert!(divider_rows(&collapsed).is_empty());
+    assert!(!text(&collapsed).contains("alpha"));
+    assert!(!text(&collapsed).contains("beta"));
+    assert!(!text(&collapsed).contains("follow up"));
+}
+
+#[test]
+fn adjacent_answer_divider_stays_one_row_without_hits_at_narrow_widths() {
+    let data = snapshot(vec![
+        user("[Q1] narrow"),
+        answer(&format!("[replay:Q1] {}", vec!["first"; 40].join(" "))),
+        answer(&format!("[replay:Q1] {}", vec!["second"; 40].join(" "))),
+    ]);
+    let state = StateData::default();
+    for width in [0, 1, 2, 3, 4, 5, 6, 7, 8, 20, 32, 38, 40, 52, 54, 80, 110] {
+        for theme in [dark_theme(), light_theme()] {
+            let rows = draw(&data, &state, width, &theme, &mut Cache::default());
+            for row in &rows {
+                assert!(
+                    row.line.width() <= usize::from(width),
+                    "{width}: {:?}",
+                    row.line
+                );
+            }
+            if width == 0 {
+                assert_eq!(rows.len(), 1);
+                continue;
+            }
+            let dividers = divider_rows(&rows);
+            assert_eq!(dividers.len(), 1, "{width}: {:?}", text(&rows));
+            let divider = dividers[0];
+            assert_eq!(divider.owner.as_deref(), Some("Q1"));
+            assert!(divider.hits.is_empty(), "{width}: {:?}", divider.hits);
+            let line = divider.line.to_string();
+            assert!(line.contains('\u{251c}'), "{width}: {line:?}");
+            assert!(
+                line.chars()
+                    .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+                "{width}: {line:?}"
+            );
+            if width == 1 {
+                assert_eq!(line, "\u{251c}");
+            }
+            if width >= 4 {
+                assert!(
+                    line.starts_with(" \u{251c}\u{2500}\u{2500}"),
+                    "{width}: {line:?}"
+                );
+            }
+            let surface = Some(theme.semantic.surface.user);
+            for cell in divider.line.styled_graphemes(Style::default()) {
+                assert_ne!(cell.style.bg, surface, "{width}: {:?}", divider.line);
+            }
+            let index = rows.iter().position(is_divider_row).unwrap();
+            assert!(index > 0 && index + 1 < rows.len());
+            if width >= 60 {
+                assert!(!rows[index - 1].line.to_string().trim().is_empty());
+                assert!(!rows[index + 1].line.to_string().trim().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn follow_up_reply_divider_stays_one_row_without_hits_at_narrow_widths() {
+    let data = snapshot(vec![
+        user("[Q1] narrow"),
+        answer(&format!(
+            "[replay:Q1] ALPHA {}",
+            vec!["first"; 40].join(" ")
+        )),
+        user("[Q1] follow"),
+        answer(&format!(
+            "[replay:Q1] BETA {}",
+            vec!["second"; 40].join(" ")
+        )),
+    ]);
+    let state = StateData::default();
+    for width in [0, 1, 2, 3, 4, 5, 6, 7, 8, 20, 32, 38, 40, 52, 54, 80, 110] {
+        for theme in [dark_theme(), light_theme()] {
+            let rows = draw(&data, &state, width, &theme, &mut Cache::default());
+            for row in &rows {
+                assert!(
+                    row.line.width() <= usize::from(width),
+                    "{width}: {:?}",
+                    row.line
+                );
+            }
+            if width == 0 {
+                assert_eq!(rows.len(), 1);
+                continue;
+            }
+            let dividers = divider_rows(&rows);
+            assert_eq!(dividers.len(), 2, "{width}: {:?}", text(&rows));
+            assert!(
+                rows.iter().all(|row| !render::is_step_row(&row.line)),
+                "{width}: {:?}",
+                text(&rows)
+            );
+            for divider in &dividers {
+                assert_eq!(divider.owner.as_deref(), Some("Q1"));
+                assert!(divider.hits.is_empty(), "{width}: {:?}", divider.hits);
+                let line = divider.line.to_string();
+                assert!(line.contains('\u{251c}'), "{width}: {line:?}");
+                assert!(
+                    line.chars()
+                        .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+                    "{width}: {line:?}"
+                );
+                if width == 1 {
+                    assert_eq!(line, "\u{251c}");
+                }
+                if width >= 4 {
+                    assert!(
+                        line.starts_with(" \u{251c}\u{2500}\u{2500}"),
+                        "{width}: {line:?}"
+                    );
+                }
+                let surface = Some(theme.semantic.surface.user);
+                for cell in divider.line.styled_graphemes(Style::default()) {
+                    assert_ne!(cell.style.bg, surface, "{width}: {:?}", divider.line);
+                }
+            }
+            let divider_indices: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| is_divider_row(row).then_some(index))
+                .collect();
+            for &index in &divider_indices {
+                assert!(index > 0 && index + 1 < rows.len(), "{width}: {index}");
+                if width >= 60 {
+                    assert!(!rows[index - 1].line.to_string().trim().is_empty());
+                    assert!(!rows[index + 1].line.to_string().trim().is_empty());
+                }
+            }
+            if width >= 20 {
+                let alpha = rows
+                    .iter()
+                    .position(|row| row.line.to_string().contains("ALPHA"))
+                    .unwrap();
+                let follow = rows
+                    .iter()
+                    .position(|row| row.line.to_string().contains("follow"))
+                    .unwrap();
+                let beta = rows
+                    .iter()
+                    .position(|row| row.line.to_string().contains("BETA"))
+                    .unwrap();
+                assert!(
+                    alpha < divider_indices[0]
+                        && divider_indices[0] < follow
+                        && follow < divider_indices[1]
+                        && divider_indices[1] < beta,
+                    "{width}: {:?}",
+                    text(&rows)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn brief_adjacent_answers_keep_the_divider_a_single_non_step_row() {
+    let data = snapshot(vec![
+        user("[Q1] ask"),
+        answer("[replay:Q1] first"),
+        answer("[replay:Q1] second"),
+    ]);
+    let state = StateData::default();
+    for width in [80, 96] {
+        let grid = GridSpec::grid_for(width + 1);
+        let rows = draw_grid(
+            &data,
+            &state,
+            grid,
+            Arc::new(dark_theme()),
+            &mut Cache::default(),
+        );
+        let dividers = divider_rows(&rows);
+        assert_eq!(dividers.len(), 1, "{width}: {:?}", text(&rows));
+        let index = rows.iter().position(is_divider_row).unwrap();
+        assert!(!render::is_step_row(&rows[index].line));
+        assert!(!render::is_step_row(&rows[index - 1].line));
+        assert!(!render::is_step_row(&rows[index + 1].line));
+        let line = rows[index].line.to_string();
+        assert!(!line.contains('\u{256d}') && !line.contains('\u{2570}'));
+        let process_col = usize::from(grid.process_marker_col());
+        assert_eq!(connector_col(&rows[index]), Some(process_col), "{line:?}");
+        assert_eq!(
+            char_at_col(&rows[index - 1], process_col),
+            Some('\u{2502}'),
+            "{width}: {:?}",
+            rows[index - 1].line
+        );
+        assert_eq!(
+            char_at_col(&rows[index + 1], process_col),
+            Some('\u{2502}'),
+            "{width}: {:?}",
+            rows[index + 1].line
+        );
+        assert_eq!(
+            body_pipe_col(&rows, "first"),
+            process_col,
+            "{width}: first reply"
+        );
+        assert_eq!(
+            body_pipe_col(&rows, "second"),
+            process_col,
+            "{width}: second reply"
+        );
+    }
+}
+
+#[test]
+fn archived_expanded_quest_keeps_the_reply_divider() {
+    let mut state = StateData::default();
+    state.marks.entry("Q1".into()).or_default().archived = true;
+    state.filter = Filter::Archived;
+    let data = snapshot(vec![
+        user("[Q1] ask"),
+        answer("[replay:Q1] archived first"),
+        answer("[replay:Q1] archived second"),
+    ]);
+    let rows = draw(&data, &state, 88, &dark_theme(), &mut Cache::default());
+    assert_eq!(divider_rows(&rows).len(), 1);
+    let body = text(&rows);
+    assert!(body.contains("archived first") && body.contains("archived second"));
+
+    let follow_up = snapshot(vec![
+        user("[Q1] archived question"),
+        answer("[replay:Q1] archived alpha"),
+        user("[Q1] archived follow up"),
+        answer("[replay:Q1] archived beta"),
+    ]);
+    let rows = draw(&follow_up, &state, 88, &dark_theme(), &mut Cache::default());
+    assert_eq!(divider_rows(&rows).len(), 2);
+    let body = text(&rows);
+    assert!(
+        body.contains("archived alpha")
+            && body.contains("archived follow up")
+            && body.contains("archived beta")
+    );
+}
+
+fn char_at_col(row: &Row, col: usize) -> Option<char> {
+    row.line.to_string().chars().nth(col)
+}
+
+fn connector_col(row: &Row) -> Option<usize> {
+    row.line.to_string().chars().position(|c| c == '\u{251c}')
+}
+
+fn first_pipe_col(row: &Row) -> Option<usize> {
+    row.line.to_string().chars().position(|c| c == '\u{2502}')
+}
+
+fn body_pipe_col(rows: &[Row], needle: &str) -> usize {
+    let row = row_of(rows, needle);
+    first_pipe_col(row).unwrap_or_else(|| panic!("missing reply vertical in {:?}", row.line))
+}
+
+fn assert_divider_shape(row: &Row, expected_col: usize, width: u16, theme: &ThemeDefinition) {
+    if width >= 4 {
+        assert_eq!(connector_col(row), Some(expected_col), "{:?}", row.line);
+    }
+    let line = row.line.to_string();
+    assert!(
+        line.chars()
+            .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+        "{width}: {line:?}"
+    );
+    assert!(row.line.width() <= usize::from(width), "{width}: {line:?}");
+    if width >= 4 {
+        let prefix = format!("{}\u{251c}\u{2500}\u{2500}", " ".repeat(expected_col));
+        assert!(line.starts_with(&prefix), "{width}: {line:?}");
+    }
+    assert_eq!(row.owner.as_deref(), Some("Q1"));
+    assert!(row.hits.is_empty(), "{width}: {:?}", row.hits);
+    let surface = Some(theme.semantic.surface.user);
+    for cell in row.line.styled_graphemes(Style::default()) {
+        assert_ne!(cell.style.bg, surface, "{width}: {:?}", row.line);
+        assert!(
+            !cell.style.add_modifier.contains(Modifier::BOLD),
+            "{width}: {:?}",
+            row.line
+        );
+    }
+}
+
+fn assert_divider_joins_track(rows: &[Row], index: usize, grid: &GridSpec) {
+    let divider = &rows[index];
+    let line = divider.line.to_string();
+    let col = connector_col(divider).unwrap_or_else(|| panic!("missing connector: {line:?}"));
+    let text_col = usize::from(grid.outer);
+    let process_col = usize::from(grid.process_marker_col());
+    let above = char_at_col(&rows[index - 1], col);
+    let below = char_at_col(&rows[index + 1], col);
+    let above_connected = above == Some('\u{2502}')
+        || (grid.indent > 0 && col == text_col && above == Some('\u{256d}'));
+    let below_connected = below == Some('\u{2502}')
+        || (grid.indent > 0 && col == text_col && below == Some('\u{2570}'))
+        || (grid.indent > 0 && col == process_col && below == Some('\u{256f}'));
+    assert!(
+        above_connected && below_connected,
+        "divider col {col} not joined: above={above:?} below={below:?}\n{}",
+        text(rows)
+    );
+}
+
+#[test]
+fn consecutive_short_answers_align_dividers_with_the_process_track() {
+    let data = snapshot(vec![
+        user("[Q1] ask"),
+        answer("[replay:Q1] ALPHA short"),
+        answer("[replay:Q1] BETA short"),
+        answer("[replay:Q1] GAMMA short"),
+    ]);
+    for width in [
+        0u16, 1, 2, 3, 4, 5, 6, 7, 8, 20, 32, 38, 40, 52, 54, 80, 110,
+    ] {
+        let grid = GridSpec::grid_for(width.saturating_add(1));
+        let theme = Arc::new(dark_theme());
+        let rows = draw_grid(
+            &data,
+            &StateData::default(),
+            grid,
+            theme.clone(),
+            &mut Cache::default(),
+        );
+        for row in &rows {
+            assert!(
+                row.line.width() <= usize::from(width),
+                "{width}: {:?}",
+                row.line
+            );
+        }
+        if width == 0 {
+            assert_eq!(rows.len(), 1);
+            continue;
+        }
+        let dividers: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| is_divider_row(row).then_some(index))
+            .collect();
+        assert_eq!(dividers.len(), 2, "{width}: {:?}", text(&rows));
+        let process_col = usize::from(grid.process_marker_col());
+        if width >= 20 {
+            for marker in ["ALPHA", "BETA", "GAMMA"] {
+                assert_eq!(
+                    body_pipe_col(&rows, marker),
+                    process_col,
+                    "{width}: {marker}"
+                );
+            }
+        }
+        for index in dividers {
+            assert!(!render::is_step_row(&rows[index].line));
+            assert_divider_shape(&rows[index], process_col, width, &theme);
+            if width >= 20 {
+                assert_divider_joins_track(&rows, index, &grid);
+                for adjacent in [index - 1, index + 1] {
+                    assert_eq!(
+                        char_at_col(&rows[adjacent], process_col),
+                        Some('\u{2502}'),
+                        "{width}: adjacent reply must share the divider column: {:?}",
+                        rows[adjacent].line
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_length_and_follow_up_boundaries_join_the_visible_reply_track() {
+    let long = |tag: &str| {
+        answer(&format!(
+            "[replay:Q1] LONG {tag} {}",
+            vec!["alpha"; 40].join(" ")
+        ))
+    };
+    let short = |tag: &str| answer(&format!("[replay:Q1] SHORT {tag}"));
+    let follow = |tag: &str| user(&format!("[Q1] follow {tag}"));
+    let cases: Vec<(&str, Vec<TuiRenderUnit>, Vec<bool>)> = vec![
+        (
+            "long-long",
+            vec![user("[Q1] ask"), long("A"), long("B")],
+            vec![false],
+        ),
+        (
+            "short-short",
+            vec![user("[Q1] ask"), short("A"), short("B")],
+            vec![true],
+        ),
+        (
+            "long-short",
+            vec![user("[Q1] ask"), long("A"), short("B")],
+            vec![false],
+        ),
+        (
+            "short-long",
+            vec![user("[Q1] ask"), short("A"), long("B")],
+            vec![true],
+        ),
+        (
+            "long-short-long",
+            vec![user("[Q1] ask"), long("A"), short("B"), long("C")],
+            vec![false, true],
+        ),
+        (
+            "short-long-short",
+            vec![user("[Q1] ask"), short("A"), long("B"), short("C")],
+            vec![true, false],
+        ),
+        (
+            "short-followup-short",
+            vec![user("[Q1] ask"), short("A"), follow("A"), short("B")],
+            vec![true, false],
+        ),
+        (
+            "long-followup-short",
+            vec![user("[Q1] ask"), long("A"), follow("A"), short("B")],
+            vec![false, false],
+        ),
+        (
+            "short-followup-long",
+            vec![user("[Q1] ask"), short("A"), follow("A"), long("B")],
+            vec![true, false],
+        ),
+        (
+            "followup-short",
+            vec![user("[Q1] ask"), follow("A"), short("B")],
+            vec![false],
+        ),
+        (
+            "followup-long",
+            vec![user("[Q1] ask"), follow("A"), long("B")],
+            vec![false],
+        ),
+        (
+            "long-followup-long",
+            vec![user("[Q1] ask"), long("A"), follow("A"), long("B")],
+            vec![false, false],
+        ),
+    ];
+    for width in [
+        0u16, 1, 2, 3, 4, 5, 6, 7, 8, 20, 32, 38, 40, 52, 54, 59, 60, 80, 100, 110,
+    ] {
+        for (name, items, expected_tracks) in &cases {
+            let grid = GridSpec::grid_for(width.saturating_add(1));
+            let theme = Arc::new(dark_theme());
+            let rows = draw_grid(
+                &snapshot(items.clone()),
+                &StateData::default(),
+                grid,
+                theme.clone(),
+                &mut Cache::default(),
+            );
+            for row in &rows {
+                assert!(
+                    row.line.width() <= usize::from(width),
+                    "{name} {width}: {:?}",
+                    row.line
+                );
+            }
+            if width == 0 {
+                assert_eq!(rows.len(), 1);
+                continue;
+            }
+            let dividers: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| is_divider_row(row).then_some(index))
+                .collect();
+            assert_eq!(
+                dividers.len(),
+                expected_tracks.len(),
+                "{name} {width}: {:?}",
+                text(&rows)
+            );
+            for (index, process) in dividers.iter().zip(expected_tracks) {
+                assert!(*index > 0 && index + 1 < rows.len());
+                let expected_col = usize::from(if *process {
+                    grid.process_marker_col()
+                } else {
+                    grid.outer
+                });
+                assert_divider_shape(&rows[*index], expected_col, width, &theme);
+                if width >= 20 {
+                    assert_divider_joins_track(&rows, *index, &grid);
+                }
+            }
+            if width >= 20 {
+                for row in &rows {
+                    let line = row.line.to_string();
+                    if line.contains("SHORT") {
+                        assert_eq!(
+                            first_pipe_col(row),
+                            Some(usize::from(grid.process_marker_col())),
+                            "{name} {width}: {line:?}"
+                        );
+                    } else if line.contains("LONG") || line.contains("follow") {
+                        assert_eq!(
+                            first_pipe_col(row),
+                            Some(usize::from(grid.outer)),
+                            "{name} {width}: {line:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn streaming_reply_threshold_switches_divider_track_without_disconnecting() {
+    let state = StateData {
+        expansion: Expansion::Selected("Q1".into()),
+        ..StateData::default()
+    };
+    let theme = dark_theme();
+    let mut cache = Cache::default();
+    let width = 80;
+    let grid = GridSpec::grid_for(width + 1);
+    let process_col = usize::from(grid.process_marker_col());
+    let text_col = usize::from(grid.outer);
+    let second = answer("[replay:Q1] SECOND");
+    for (step, body, is_brief) in [
+        ("119", "a".repeat(119), true),
+        ("120", "a".repeat(120), false),
+        ("119-again", "a".repeat(119), true),
+    ] {
+        let mut live = TuiAssistantBubble {
+            text: format!("[replay:Q1] {body}"),
+            reasoning: None,
+            message_id: Some("m-live".into()),
+            started_at: Some(peri_time::monotonic_now()),
+            duration_ms: None,
+            content_hash: 0,
+        };
+        live.recompute_hash();
+        let data = snapshot(vec![
+            user("[Q1] ask"),
+            TuiRenderUnit::TuiAssistantBubble(Arc::new(live)),
+            second.clone(),
+        ]);
+        let rows = draw(&data, &state, width, &theme, &mut cache);
+        let dividers = divider_rows(&rows);
+        assert_eq!(dividers.len(), 1, "{step}: {:?}", text(&rows));
+        let index = rows.iter().position(is_divider_row).unwrap();
+        let expected_col = if is_brief { process_col } else { text_col };
+        assert_eq!(
+            connector_col(&rows[index]),
+            Some(expected_col),
+            "{step}: 流式回复跨越阈值后分隔线应接续上一帖轨道\n{}",
+            text(&rows)
+        );
+        assert_eq!(
+            char_at_col(&rows[index - 1], expected_col),
+            Some('\u{2502}'),
+            "{step}: 上方流式回复竖线应与分隔线同列"
+        );
+        assert!(!render::is_step_row(&rows[index].line), "{step}");
+        if is_brief {
+            assert!(
+                !render::is_step_row(&rows[index + 1].line),
+                "{step}: 短回复后无台阶\n{}",
+                text(&rows)
+            );
+            assert_eq!(
+                first_pipe_col(&rows[index + 1]),
+                Some(process_col),
+                "{step}: 下方短回复直接接住过程区分隔线"
+            );
+        } else {
+            assert!(
+                render::is_step_row(&rows[index + 1].line),
+                "{step}: 跨越到长回复后由进入台阶接住分隔线\n{}",
+                text(&rows)
+            );
+            assert_eq!(
+                char_at_col(&rows[index + 1], text_col),
+                Some('\u{2570}'),
+                "{step}: 进入台阶在文本区列接住分隔线"
+            );
+            assert_eq!(
+                char_at_col(&rows[index + 1], process_col),
+                Some('\u{256e}'),
+                "{step}: 进入台阶落到过程区列"
+            );
+        }
+        assert_eq!(
+            first_pipe_col(row_of(&rows, "SECOND")),
+            Some(process_col),
+            "{step}: 后续短回复仍在过程区轨道"
+        );
+    }
+}
+
+#[test]
+fn reply_dividers_fill_rule_glyphs_at_four_to_seven_columns() {
+    let data = snapshot(vec![
+        user("[Q1] ask"),
+        answer("[replay:Q1] first"),
+        answer("[replay:Q1] second"),
+    ]);
+    let state = StateData::default();
+    for width in 4..=7u16 {
+        for theme in [dark_theme(), light_theme()] {
+            let rows = draw(&data, &state, width, &theme, &mut Cache::default());
+            for row in &rows {
+                assert!(
+                    row.line.width() <= usize::from(width),
+                    "{width}: {:?}",
+                    row.line
+                );
+            }
+            let dividers = divider_rows(&rows);
+            assert_eq!(dividers.len(), 1, "{width}: {:?}", text(&rows));
+            let divider = dividers[0];
+            let line = divider.line.to_string();
+            assert!(
+                !line.contains('\u{2026}'),
+                "{width}: 无标签横线不得截断成省略号：{line:?}"
+            );
+            assert!(
+                line.starts_with(" \u{251c}\u{2500}\u{2500}"),
+                "{width}: {line:?}"
+            );
+            assert!(
+                line.chars()
+                    .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+                "{width}: {line:?}"
+            );
+            let grid = GridSpec::grid_for(width + 1);
+            assert_eq!(
+                connector_col(divider),
+                Some(usize::from(grid.outer)),
+                "{width}"
+            );
+            assert_eq!(divider.owner.as_deref(), Some("Q1"));
+            assert!(divider.hits.is_empty(), "{width}: {:?}", divider.hits);
+            let surface = Some(theme.semantic.surface.user);
+            for cell in divider.line.styled_graphemes(Style::default()) {
+                assert_ne!(cell.style.bg, surface, "{width}: {:?}", divider.line);
+            }
+        }
+    }
+}
+
+#[test]
+fn reply_dividers_match_adjacent_reply_columns_from_eight_to_wide_columns() {
+    struct DividerCase<'a> {
+        name: &'a str,
+        items: Vec<TuiRenderUnit>,
+        tracks: Vec<bool>,
+        markers: Vec<(&'a str, bool)>,
+    }
+
+    let long = |tag: &str| answer(&format!("[replay:Q1] {tag} {}", vec!["long"; 40].join(" ")));
+    let short = |tag: &str| answer(&format!("[replay:Q1] {tag}"));
+    let cases = vec![
+        DividerCase {
+            name: "long-long",
+            items: vec![user("[Q1] ask"), long("X"), long("Y")],
+            tracks: vec![false],
+            markers: vec![("X", false), ("Y", false)],
+        },
+        DividerCase {
+            name: "short-short",
+            items: vec![user("[Q1] ask"), short("X"), short("Y")],
+            tracks: vec![true],
+            markers: vec![("X", true), ("Y", true)],
+        },
+        DividerCase {
+            name: "short-long",
+            items: vec![user("[Q1] ask"), short("X"), long("Y")],
+            tracks: vec![true],
+            markers: vec![("X", true), ("Y", false)],
+        },
+        DividerCase {
+            name: "long-short",
+            items: vec![user("[Q1] ask"), long("X"), short("Y")],
+            tracks: vec![false],
+            markers: vec![("X", false), ("Y", true)],
+        },
+        DividerCase {
+            name: "short-followup-short",
+            items: vec![
+                user("[Q1] ask"),
+                short("X"),
+                user("[Q1] follow"),
+                short("Y"),
+            ],
+            tracks: vec![true, false],
+            markers: vec![("X", true), ("Y", true)],
+        },
+        DividerCase {
+            name: "followup-short",
+            items: vec![user("[Q1] ask"), user("[Q1] follow"), short("X")],
+            tracks: vec![false],
+            markers: vec![("X", true)],
+        },
+        DividerCase {
+            name: "short-followup-long",
+            items: vec![user("[Q1] ask"), short("X"), user("[Q1] follow"), long("Y")],
+            tracks: vec![true, false],
+            markers: vec![("X", true), ("Y", false)],
+        },
+    ];
+    for width in [
+        8u16, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 40, 54, 59, 60, 80,
+    ] {
+        let grid = GridSpec::grid_for(width + 1);
+        if width >= 60 {
+            assert!(grid.indent > 0, "{width}: 宽断点应有过程区缩进");
+        } else if width <= 54 {
+            assert_eq!(grid.indent, 0, "{width}: 中间宽度无过程区缩进");
+        }
+        let outer_col = usize::from(grid.outer);
+        let process_col = usize::from(grid.process_marker_col());
+        for case in &cases {
+            let DividerCase {
+                name,
+                items,
+                tracks,
+                markers,
+            } = case;
+            let theme = Arc::new(dark_theme());
+            let rows = draw_grid(
+                &snapshot(items.clone()),
+                &StateData::default(),
+                grid,
+                theme.clone(),
+                &mut Cache::default(),
+            );
+            for row in &rows {
+                assert!(
+                    row.line.width() <= usize::from(width),
+                    "{name} {width}: {:?}",
+                    row.line
+                );
+            }
+            let dividers: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| is_divider_row(row).then_some(index))
+                .collect();
+            assert_eq!(
+                dividers.len(),
+                tracks.len(),
+                "{name} {width}: {:?}",
+                text(&rows)
+            );
+            for (&index, &process) in dividers.iter().zip(tracks) {
+                assert!(index > 0 && index + 1 < rows.len());
+                let expected_col = if process { process_col } else { outer_col };
+                assert_divider_shape(&rows[index], expected_col, width, &theme);
+                let line = rows[index].line.to_string();
+                assert!(!line.contains('\u{2026}'), "{name} {width}: {line:?}");
+                assert!(!render::is_step_row(&rows[index].line), "{name} {width}");
+                assert_eq!(
+                    connector_col(&rows[index]),
+                    Some(expected_col),
+                    "{name} {width}: 分隔线连接列\n{}",
+                    text(&rows)
+                );
+                assert_eq!(
+                    first_pipe_col(&rows[index - 1]),
+                    Some(expected_col),
+                    "{name} {width}: 上方回复竖线应与分隔线同列\n{}",
+                    text(&rows)
+                );
+                let below = char_at_col(&rows[index + 1], expected_col);
+                let below_connected = below == Some('\u{2502}')
+                    || (grid.indent > 0
+                        && ((expected_col == process_col && below == Some('\u{256f}'))
+                            || (expected_col == outer_col && below == Some('\u{2570}'))));
+                assert!(
+                    below_connected,
+                    "{name} {width}: 下方 reply/台阶应与分隔线同列（col {expected_col}）：{below:?}\n{}",
+                    text(&rows)
+                );
+            }
+            for &(marker, process) in markers {
+                let expected_col = if process { process_col } else { outer_col };
+                assert_eq!(
+                    body_pipe_col(&rows, marker),
+                    expected_col,
+                    "{name} {width}: {marker} 回复正文竖线应与所属轨道同列\n{}",
+                    text(&rows)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn short_answer_before_follow_up_joins_process_track_before_step() {
+    let data = snapshot(vec![
+        user("[Q1] ask"),
+        answer("[replay:Q1] first"),
+        user("[Q1] follow"),
+        answer("[replay:Q1] second"),
+    ]);
+    for width in [60u16, 80, 110] {
+        let grid = GridSpec::grid_for(width + 1);
+        let rows = draw_grid(
+            &data,
+            &StateData::default(),
+            grid,
+            Arc::new(dark_theme()),
+            &mut Cache::default(),
+        );
+        let dividers: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| is_divider_row(row).then_some(index))
+            .collect();
+        assert_eq!(dividers.len(), 2, "{width}: {:?}", text(&rows));
+        let answer_to_follow = dividers[0];
+        let text_col = usize::from(grid.outer);
+        let process_col = usize::from(grid.process_marker_col());
+        assert_eq!(
+            connector_col(&rows[answer_to_follow]),
+            Some(process_col),
+            "{width}: 上一帖短回复结束在过程区，Answer → FollowUp 分隔线接续过程轨道\n{}",
+            text(&rows)
+        );
+        assert!(
+            !render::is_step_row(&rows[answer_to_follow].line),
+            "{width}: 分隔线自身不是台阶行"
+        );
+        assert_eq!(
+            char_at_col(&rows[answer_to_follow - 1], process_col),
+            Some('\u{2502}'),
+            "{width}: 上方短回复竖线应与分隔线同列"
+        );
+        assert!(
+            render::is_step_row(&rows[answer_to_follow + 1].line),
+            "{width}: 退出台阶移到分隔线之后，由 FollowUp 承担\n{}",
+            text(&rows)
+        );
+        assert_eq!(
+            char_at_col(&rows[answer_to_follow + 1], process_col),
+            Some('\u{256f}'),
+            "{width}: 退出台阶在过程区列接住分隔线"
+        );
+        assert_eq!(
+            char_at_col(&rows[answer_to_follow + 1], text_col),
+            Some('\u{256d}'),
+            "{width}: 退出台阶落到文本区列"
+        );
+        let follow_line = row_of(&rows, "follow");
+        assert_eq!(
+            first_pipe_col(follow_line),
+            Some(text_col),
+            "{width}: FollowUp 正文在文本区轨道"
+        );
+        assert_eq!(
+            connector_col(&rows[dividers[1]]),
+            Some(text_col),
+            "{width}: 上一帖 FollowUp 在文本区，其后的分隔线留在文本区基准列"
+        );
     }
 }

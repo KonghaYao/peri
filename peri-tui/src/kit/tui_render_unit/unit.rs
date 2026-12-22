@@ -66,6 +66,22 @@ impl TuiRenderUnit {
         }
     }
 
+    pub(crate) fn unlabeled_divider() -> Self {
+        Self::TuiDivider(TuiDivider {
+            label: None,
+            content_hash: 0,
+        })
+    }
+
+    /// 是否含实际助手正文；纯 reasoning / 零行占位气泡不算回复正文。
+    pub(crate) fn has_assistant_text(&self) -> bool {
+        matches!(self, Self::TuiAssistantBubble(bubble) if !bubble.text.is_empty())
+    }
+
+    pub(crate) fn is_unlabeled_divider(&self) -> bool {
+        matches!(self, Self::TuiDivider(divider) if divider.label.is_none())
+    }
+
     /// 该 VM 是否需要运行中刷新：工具与子 agent 按 braille 帧刷新，
     /// reasoning 仅刷新秒级时长；具体节拍由 animation_period_frames 决定。
     #[must_use]

@@ -71,9 +71,13 @@ fn test_two_turn_done_accumulates_committed() {
     let snapshot = VIEW_MODELS.state().read().clone();
     assert_eq!(
         snapshot.items.len(),
-        2,
-        "two TurnDones: committed should have 2 VMs"
+        3,
+        "two TurnDones: committed has 2 VMs plus one reply separator"
     );
+    assert!(matches!(
+        &snapshot.items[1],
+        TuiRenderUnit::TuiDivider(divider) if divider.label.is_none() && divider.content_hash == 0
+    ));
 }
 
 /// TurnDone 归档 assistant VM 到 committed，不再代为搬运 buffered_text。

@@ -91,6 +91,10 @@ mod viewport_policy_tests;
 mod follow_anchor_tests;
 
 #[cfg(test)]
+#[path = "reply_divider_replay_test.rs"]
+mod reply_divider_replay_tests;
+
+#[cfg(test)]
 #[path = "mermaid_hscroll_test.rs"]
 mod mermaid_hscroll_tests;
 

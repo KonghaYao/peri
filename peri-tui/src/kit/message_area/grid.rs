@@ -68,6 +68,21 @@ pub enum ZoneTransition {
     /// 过程区 → 文本区：entry 入口画退出台阶 ` ╭─╯`（镜像）；来源指下方文本
     /// entry（即承担本台阶的当前 entry，`╭` 接它的竖线）。
     ExitProcess(TextLineSource),
+    /// 无标签回复分隔线接续过程区：不画台阶行，分隔线 `├` 落在过程区基准列
+    /// [`GridSpec::process_marker_col`]，与上下回复竖线同列。仅透明回复分隔线
+    /// 且上一帖结束在过程区时返回；Chat 与 Quest 共用这一判定。
+    DividerProcessTrack,
+}
+
+impl ZoneTransition {
+    /// 分隔线连接符相对文本区基准列的缩进；其余转场保持文本区基准列。
+    #[must_use]
+    pub fn divider_indent(self, grid: &GridSpec) -> u16 {
+        match self {
+            Self::DividerProcessTrack => grid.indent,
+            Self::None | Self::EnterProcess(_) | Self::ExitProcess(_) => 0,
+        }
+    }
 }
 
 /// 网格规格——渲染层所有行渲染器统一消费。
