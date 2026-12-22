@@ -1737,6 +1737,8 @@ board-session = Session
 board-view-task = View task
 
 # Quest view
+quest-tools = Tools · last { $count }
+quest-tools-other = Other
 quest-waiting = Waiting { $count }
 quest-all = All
 quest-starred = Starred
@@ -1746,11 +1748,8 @@ quest-archive = Archive
 quest-restore = Restore
 quest-replies = { $count } replies
 quest-reply = Reply
-quest-read = Read more
-quest-back = Back to list
 quest-resume = Continue reply
 quest-draft = Write a reply…
-quest-send = Send
 quest-cancel = Cancel
 quest-unread = { $count } new
 quest-empty = Type below to start a Quest.

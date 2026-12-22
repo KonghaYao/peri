@@ -1,19 +1,18 @@
 //! Alternative message surface. The composer, pending queue, panels and
 //! background tasks remain siblings in SessionColumn.
 mod events;
+mod tools;
 mod view;
 mod viewport;
 
 use super::MessageArea;
 use super::props::{MessageAreaProps, MsgAreaTracker, ScrollbarFields, ScrollbarHook};
 use crate::kit::atoms;
-use crate::kit::quest::{self, Quote, marks};
+use crate::kit::quest::{self, marks};
 use peri_theme::atoms::THEME_ATOM;
-use peri_tui_components::textarea::TextAreaState;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::{Constraint, Direction};
 use ratatui_kit::ratatui::text::Line;
-use std::collections::{HashMap, VecDeque};
 use view::Action;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,14 +23,12 @@ enum Filter {
     Archived,
 }
 
-struct Draft {
-    quote: Quote,
-    input: TextAreaState,
-}
-
-struct Reader {
-    id: String,
-    list: viewport::Position,
+#[derive(Default, Debug, PartialEq, Eq)]
+enum Expansion {
+    #[default]
+    Latest,
+    Selected(String),
+    Closed,
 }
 
 #[derive(Default)]
@@ -42,12 +39,8 @@ struct StateData {
     chat: bool,
     filter: Filter,
     marks: marks::Marks,
-    folded: HashMap<String, usize>,
-    drafts: HashMap<String, Draft>,
-    editing: Option<String>,
-    pending: VecDeque<Draft>,
+    expansion: Expansion,
     scroll: viewport::Position,
-    reading: Option<Reader>,
 }
 
 impl StateData {
@@ -69,61 +62,6 @@ impl StateData {
         }
     }
 
-    fn close(&mut self) {
-        if let Some(id) = self.editing.take()
-            && self.drafts.get(&id).is_some_and(|d| d.input.is_empty())
-        {
-            self.sent(&id);
-        }
-    }
-
-    fn editor_focused(&self) -> bool {
-        !self.chat && self.editing.is_some()
-    }
-
-    fn back_to_list(&mut self) {
-        if let Some(reader) = self.reading.take() {
-            self.close();
-            self.scroll = reader.list;
-        }
-    }
-
-    fn open(&mut self, quote: Quote) {
-        self.close();
-        let id = quote.id.clone();
-        self.folded.remove(&id);
-        self.drafts.entry(id.clone()).or_insert_with(|| Draft {
-            quote,
-            input: TextAreaState::default(),
-        });
-        self.editing = Some(id);
-        self.scroll.reveal = true;
-    }
-
-    fn recover(&mut self, quote: Quote, text: String) {
-        let mut input = TextAreaState::default();
-        input.replace_all_no_undo(text);
-        let id = quote.id.clone();
-        let draft = Draft { quote, input };
-        // Retries may race typing a second follow-up. Never overwrite the
-        // current draft or silently splice separate instructions together.
-        if self.drafts.get(&id).is_some_and(|d| !d.input.is_empty()) {
-            self.pending.push_back(draft);
-        } else {
-            self.drafts.insert(id, draft);
-        }
-    }
-
-    fn sent(&mut self, id: &str) {
-        self.drafts.remove(id);
-        self.editing = None;
-        if let Some(i) = self.pending.iter().position(|d| d.quote.id == id)
-            && let Some(next) = self.pending.remove(i)
-        {
-            self.drafts.insert(id.to_owned(), next);
-        }
-    }
-
     fn mark(&mut self, id: String, archive: bool) {
         let old = self.marks.get(&id).copied().unwrap_or_default();
         let (field, value) = if archive {
@@ -138,11 +76,11 @@ impl StateData {
                 return;
             }
         };
-        if (archive || self.filter == Filter::Starred) && self.editing.as_ref() == Some(&id) {
-            self.close();
-        }
         if archive || (self.filter == Filter::Starred && !mark.starred) {
-            self.back_to_list();
+            self.cancel_if_target(&id);
+            if matches!(&self.expansion, Expansion::Selected(selected) if *selected == id) {
+                self.expansion = Expansion::Latest;
+            }
         }
         if mark == marks::Mark::default() {
             self.marks.remove(&id);
@@ -151,24 +89,28 @@ impl StateData {
         }
     }
 
+    fn cancel_if_target(&self, id: &str) {
+        if quest::REPLY
+            .state()
+            .read()
+            .as_ref()
+            .is_some_and(|r| r.quote.id == id)
+        {
+            quest::cancel_reply();
+        }
+    }
+
     fn action(&mut self, action: Action) {
         match action {
             Action::ShowChat(chat) => {
+                quest::cancel_reply();
                 self.chat = chat;
                 self.scroll.grab = None;
             }
-            Action::Read(id) => {
-                self.close();
-                self.scroll.stop_following();
-                self.reading = Some(Reader {
-                    id,
-                    list: std::mem::replace(&mut self.scroll, viewport::Position::top()),
-                });
-            }
-            Action::Back => self.back_to_list(),
             Action::Filter(filter) => {
-                self.close();
+                quest::cancel_reply();
                 self.filter = filter;
+                self.expansion = Expansion::Latest;
                 self.scroll = viewport::Position::top();
             }
             Action::Archive(id) => {
@@ -176,51 +118,20 @@ impl StateData {
                 self.mark(id, true);
             }
             Action::Star(id) => self.mark(id, false),
-            Action::Fold(id, answers) => {
-                self.back_to_list();
-                self.scroll.stop_following();
-                if self.editing.as_ref() == Some(&id) {
-                    self.close();
-                }
-                if self.folded.remove(&id).is_none() {
-                    self.folded.insert(id, answers);
-                }
+            Action::Fold(id) => {
+                self.cancel_if_target(&id);
+                self.expansion = Expansion::Closed;
+                self.scroll = viewport::Position::at_title(&id);
             }
-            Action::Reply(quote) => self.open(quote),
-            Action::Cursor(pos) => {
-                if let Some(id) = &self.editing
-                    && let Some(draft) = self.drafts.get_mut(id)
-                {
-                    draft.input.cursor = pos.min(draft.input.len());
-                    draft.input.selection_start = None;
-                    draft.input.desired_col = None;
-                }
+            Action::Expand(id) => {
+                quest::cancel_reply();
+                self.scroll = viewport::Position::at_title(&id);
+                self.expansion = Expansion::Selected(id);
+            }
+            Action::Reply(quote) => {
+                quest::select_reply(&self.session, self.epoch, quote);
             }
             Action::Copy(answer) => super::selection::copy_to_clipboard(answer.text.clone()),
-            Action::Cancel => self.close(),
-            Action::Send => {
-                let Some(id) = self.editing.clone() else {
-                    return;
-                };
-                let Some(draft) = self.drafts.get(&id) else {
-                    return;
-                };
-                let text = draft.input.text.as_str();
-                if text.trim().is_empty() {
-                    return;
-                }
-                match crate::kit::input_area::submit_quest_reply(
-                    (&self.session, self.epoch),
-                    draft.quote.wire(text),
-                    text.to_owned(),
-                ) {
-                    Ok(()) => {
-                        self.sent(&id);
-                        self.scroll.follow_quest(&id);
-                    }
-                    Err(error) => quest::notify("quest-send-error", &error),
-                }
-            }
         }
     }
 }
@@ -237,7 +148,9 @@ pub(crate) fn QuestArea(
     let epoch = *hooks.use_atom(&atoms::BRIDGE_RESET_COUNTER).read();
     let restoring = *hooks.use_atom(&atoms::SESSION_RESTORING).read();
     let new_prompt = *hooks.use_atom(&quest::NEW_PROMPT).read();
-    let recoveries = hooks.use_atom(&quest::RECOVERED).read().revision;
+    hooks.use_atom(&quest::DRAFTS);
+    let sent = hooks.use_atom(&quest::REPLY_SENT).read().clone();
+    let reply = hooks.use_atom(&quest::REPLY);
     let (snapshot, _) = super::vm_cache::read_render_snapshot();
     let state = hooks.use_state(StateData::default);
     let cache = hooks.use_state(view::Cache::default);
@@ -259,20 +172,18 @@ pub(crate) fn QuestArea(
         || {
             *state.write() = StateData::bind(session.clone(), epoch);
             *cache.write() = view::Cache::default();
-            quest::EDITING.set(false);
         },
         (session.clone(), epoch),
     );
     hooks.use_effect(
         || {
-            if recoveries > 0 && state.read().current() {
-                let mut local = state.write();
-                for (quote, text) in std::mem::take(&mut quest::RECOVERED.state().write().drafts) {
-                    local.recover(quote, text);
-                }
+            if sent.0 != 0 {
+                let mut data = state.write();
+                data.expansion = Expansion::Selected(sent.1.clone());
+                data.scroll.follow_quest(&sent.1);
             }
         },
-        (recoveries, epoch),
+        sent.0,
     );
     hooks.use_effect(
         || {
@@ -287,11 +198,9 @@ pub(crate) fn QuestArea(
         || {
             if new_prompt != 0 {
                 let mut data = state.write();
-                data.close();
-                data.reading = None;
+                data.expansion = Expansion::Latest;
                 data.filter = Filter::All;
                 data.scroll = viewport::Position::default();
-                quest::EDITING.set(false);
             }
         },
         new_prompt,
@@ -301,7 +210,7 @@ pub(crate) fn QuestArea(
         .max(1);
     let height = area.map_or(0, |a| a.height);
     let chat = state.read().chat;
-    // Keep the parent mounted to preserve the list, reader and draft. While
+    // Keep the parent mounted to preserve the open task and reading position. While
     // Chat owns the body, do not render or advance the hidden Quest viewport.
     let mut rows = if chat {
         Vec::new()
@@ -325,21 +234,19 @@ pub(crate) fn QuestArea(
             ..Default::default()
         });
     }
-    // Rewinds and window replacement can retire the active reply or reader.
-    let lost = !chat && {
-        let data = state.read();
-        data.editing
-            .as_ref()
-            .or_else(|| data.reading.as_ref().map(|r| &r.id))
-            .is_some_and(|id| !rows.iter().any(|r| r.owner.as_ref() == Some(id)))
-    };
+    // A rewind can remove the task while its reply is being edited.
+    let lost = !chat
+        && reply.read().as_ref().is_some_and(|target| {
+            target.session == session
+                && target.epoch == epoch
+                && !rows
+                    .iter()
+                    .any(|row| row.owner.as_deref() == Some(&target.quote.id))
+        });
     hooks.use_effect(
         || {
             if lost {
-                let mut data = state.write();
-                data.close();
-                data.back_to_list();
-                quest::EDITING.set(false);
+                quest::cancel_reply();
             }
         },
         (lost, epoch),
@@ -365,7 +272,21 @@ pub(crate) fn QuestArea(
         .into_any();
         (surface, vec![bar.hits], ScrollbarFields::default())
     } else {
-        let visible = state.write_no_update().scroll.frame(rows, height);
+        let tools = if height > 2 {
+            tools::summary(&snapshot, usize::from(width), &theme.read())
+        } else {
+            None
+        };
+        let mut visible = state
+            .write_no_update()
+            .scroll
+            .frame(rows, height - u16::from(tools.is_some()));
+        if let Some(line) = tools {
+            // Pin the summary immediately below the tabs. Offset the mouse
+            // map in the same place, outside the scrolling task rows.
+            visible.lines.insert(1, line);
+            visible.hits.insert(1, Vec::new());
+        }
         let surface = super::message_area::render_viewport(visible.lines, 0, None);
         (surface, visible.hits, visible.fields)
     };
@@ -374,7 +295,6 @@ pub(crate) fn QuestArea(
         chat,
         area,
         outer,
-        width,
         hits,
         fields: scroll_fields,
         epoch,

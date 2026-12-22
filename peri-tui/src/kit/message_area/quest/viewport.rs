@@ -18,7 +18,6 @@ pub(super) struct Visible {
 #[derive(Default)]
 pub(super) struct Position {
     pub offset: usize,
-    pub reveal: bool,
     pub grab: Option<u16>,
     anchor: Option<Anchor>,
     browsing: bool,
@@ -94,10 +93,20 @@ impl Position {
         }
     }
 
+    pub fn at_title(id: &str) -> Self {
+        Self {
+            anchor: Some(Anchor {
+                id: id.to_owned(),
+                within: 0,
+                pinned: false,
+            }),
+            ..Self::top()
+        }
+    }
+
     pub fn jump(&mut self, offset: usize, max: usize, earlier: bool) {
         self.stop_following();
         self.anchor = None;
-        self.reveal = false;
         self.offset = offset.min(max);
         self.browsing = self.offset < max || earlier;
     }
@@ -105,7 +114,6 @@ impl Position {
     pub fn follow_quest(&mut self, id: &str) {
         self.following = Some(id.to_owned());
         self.browsing = true;
-        self.reveal = false;
     }
 
     pub fn stop_following(&mut self) {
@@ -155,22 +163,7 @@ impl Position {
         } else {
             max
         };
-        if self.reveal {
-            self.stop_following();
-        } else {
-            top = self.follow_top(rows.as_slice(), top, viewport);
-        }
-        if self.reveal && viewport > 0 {
-            if let Some(index) = rows.as_slice().iter().position(|r| r.cursor) {
-                let pad = usize::from(viewport > 2);
-                let below = usize::from(viewport > 1);
-                top = top
-                    .min(index.saturating_sub(pad))
-                    .max((index + 1 + below).saturating_sub(viewport));
-                self.browsing = true;
-            }
-            self.reveal = false;
-        }
+        top = self.follow_top(rows.as_slice(), top, viewport);
         self.offset = clamp_top(top, n, viewport);
         self.anchor = pin_and_anchor(rows.as_mut_slice(), self.offset, viewport);
         let (lines, hits) = toolbar

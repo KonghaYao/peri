@@ -1732,6 +1732,8 @@ board-session = 会话
 board-view-task = 查看任务
 
 # Quest 视图
+quest-tools = 工具 · 最近 { $count } 次
+quest-tools-other = 其他
 quest-waiting = 等待中 { $count }
 quest-all = 全部
 quest-starred = 已星标
@@ -1741,11 +1743,8 @@ quest-archive = 归档
 quest-restore = 还原
 quest-replies = { $count } 条回复
 quest-reply = 回复
-quest-read = 阅读全文
-quest-back = 返回列表
 quest-resume = 继续回复
 quest-draft = 输入回复…
-quest-send = 发送
 quest-cancel = 取消
 quest-unread = { $count } 条新回复
 quest-empty = 在下方输入，发起第一个 Quest。

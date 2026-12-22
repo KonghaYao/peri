@@ -65,20 +65,30 @@ pub(super) fn submit_text(submitted: String) {
 
     let is_loading = ACP_STATE.state().read().is_loading;
     let mut sent = true;
-    let created = dispatch_submit_request(request, is_loading, |request| {
+    let action = dispatch_submit_request(request, is_loading, |request| {
         sent = SUBMIT_TX.get().is_some_and(|tx| tx.send(request).is_ok());
     });
-    if created && sent {
-        quest::show_new_prompt();
+    if sent {
+        match action {
+            QuestAction::New => quest::show_new_prompt(),
+            QuestAction::Reply(id) => quest::reply_sent(&id),
+            QuestAction::None => {}
+        }
     }
 }
 
-/// 返回 true 表示底部新任务已走入队或提交路径。交付气泡仍以已有事件为准。
-pub(super) fn dispatch_submit_request<F>(
+/// 只在提交被接收后切换编辑目标。消息本身仍由原来的交付事件生成。
+enum QuestAction {
+    None,
+    New,
+    Reply(String),
+}
+
+fn dispatch_submit_request<F>(
     request: SubmitRequest,
     is_loading: bool,
     mut send_request: F,
-) -> bool
+) -> QuestAction
 where
     F: FnMut(SubmitRequest),
 {
@@ -95,18 +105,35 @@ where
             crate::kit::input_history::push_history(&text);
             crate::kit::input_history::reset_history_cursor();
             let remote = is_remote_command(&text);
-            let wire = (quest::enabled() && !remote).then(|| quest::new_prompt(&text));
-            let new_quest = wire.is_some();
+            // 普通输入和追问共享解析、历史、附件与队列，仅交付正文的任务头不同。
+            let reply = if quest::enabled() && !remote {
+                quest::REPLY.state().read().clone()
+            } else {
+                None
+            };
+            let wire = (quest::enabled() && !remote).then(|| match &reply {
+                Some(target) => target.quote.wire(&text),
+                None => quest::new_prompt(&text),
+            });
+            let target = reply.as_ref().map(|r| (r.session.as_str(), r.epoch));
+            let action = match &reply {
+                Some(r) => QuestAction::Reply(r.quote.id.clone()),
+                None if wire.is_some() => QuestAction::New,
+                None => QuestAction::None,
+            };
             let input = BufferedInput::with_attachments(text, attachments)
                 .with_plugin_selections(plugin_selections);
-            if let Err(error) = route_text(input, wire, remote, is_loading, None, |request| {
+            if let Err(error) = route_text(input, wire, remote, is_loading, target, |request| {
                 send_request(request);
                 Ok(())
             }) {
                 tracing::warn!(error = %error, "user input queue submission rejected locally");
-                return false;
+                if reply.is_some() {
+                    quest::notify("quest-send-error", &error);
+                }
+                return QuestAction::None;
             }
-            return new_quest;
+            return action;
         }
         request @ (SubmitRequest::SessionControl(_)
         | SubmitRequest::ViewAction(_)
@@ -118,55 +145,7 @@ where
             }
         }
     }
-    false
-}
-
-/// 行内追问已带目标与引用。原稿里的斜杠只是文本，不经过底部命令解析，
-/// 也不消费底部草稿、输入历史、待提交附件或插件。
-pub(crate) fn submit_quest_reply(
-    target: (&str, u64),
-    wire: String,
-    draft: String,
-) -> Result<(), String> {
-    if !quest::enabled()
-        || draft.trim().is_empty()
-        || !quest::is_reply(&wire)
-        || quest::parse_user(&wire).map(|(_, body)| body) != Some(draft.as_str())
-    {
-        return Err(i18n::tr("steer-input-rejected"));
-    }
-    if target.0.is_empty()
-        || atoms::ACTIVE_SESSION_ID.state().read().as_str() != target.0
-        || atoms::BRIDGE_RESET_COUNTER.get() != target.1
-        || atoms::ACTIVE_EXECUTION_CWD.state().read().is_none()
-    {
-        return Err(i18n::tr("quest-read-only"));
-    }
-    let is_loading = ACP_STATE.state().read().is_loading;
-    if quest_buffer_full(is_loading) {
-        return Err(i18n::tr("quest-queue-full"));
-    }
-    let unavailable = if steer_state::is_enabled() {
-        steer_state::STEER_TX.get().is_none_or(|tx| tx.is_closed())
-    } else {
-        SUBMIT_TX.get().is_none_or(|tx| tx.is_closed())
-    };
-    if unavailable {
-        return Err(i18n::tr("steer-input-rejected"));
-    }
-    route_text(
-        BufferedInput::text(draft),
-        Some(wire),
-        false,
-        is_loading,
-        Some(target),
-        |request| {
-            SUBMIT_TX
-                .get()
-                .and_then(|tx| tx.send(request).ok())
-                .ok_or_else(|| i18n::tr("steer-input-rejected"))
-        },
-    )
+    QuestAction::None
 }
 
 const BUFFER_LIMIT: usize = 32;
@@ -245,7 +224,7 @@ fn route_text(
 /// 同路，否则两条提交路径会各自漂移（附件消费、steer 阻断、历史记录任一处
 /// 不一致都会变成静默行为差异）。
 pub(super) fn commit_input(state: State<TextAreaState>) {
-    if quest::EDITING.get() {
+    if quest::enabled() && quest::reply_switching() {
         return;
     }
     super::exit_entry_focus_on_edit();
@@ -269,6 +248,8 @@ pub(super) enum CommitBlock {
     RemoteCommand,
     PluginSelectionUnavailable,
     QuestBufferFull,
+    QuestReadOnly,
+    QuestUnavailable,
 }
 
 /// 本次 Enter 是否作为 AgentText 下发（含图片-only 提交）。
@@ -301,6 +282,28 @@ pub(super) fn commit_block_reason(text: &str) -> Option<CommitBlock> {
     ) {
         return None;
     }
+    // 追问必须仍指向当前可执行会话。切换、断连时保留整份输入，
+    // 不允许把过期目标静默降为新任务。命令仍按 Chat 自己的规则提交。
+    if quest::enabled()
+        && !is_remote_command(text)
+        && let Some(target) = quest::REPLY.state().read().as_ref()
+    {
+        if target.session.is_empty()
+            || atoms::ACTIVE_SESSION_ID.state().read().as_str() != target.session
+            || atoms::BRIDGE_RESET_COUNTER.get() != target.epoch
+            || atoms::ACTIVE_EXECUTION_CWD.state().read().is_none()
+        {
+            return Some(CommitBlock::QuestReadOnly);
+        }
+        let unavailable = if steer_state::is_enabled() {
+            steer_state::STEER_TX.get().is_none_or(|tx| tx.is_closed())
+        } else {
+            SUBMIT_TX.get().is_none_or(|tx| tx.is_closed())
+        };
+        if unavailable {
+            return Some(CommitBlock::QuestUnavailable);
+        }
+    }
     // 满载时在 take_text 和附件转移之前阻断，不能挤掉先前已排队的追问。
     if quest_buffer_full(ACP_STATE.state().read().is_loading) {
         return Some(CommitBlock::QuestBufferFull);
@@ -331,6 +334,8 @@ pub(super) fn handle_commit_block(blocked: CommitBlock, text: &str) {
             notify_block("submit-plugin-selection-unavailable")
         }
         CommitBlock::QuestBufferFull => notify_block("quest-queue-full"),
+        CommitBlock::QuestReadOnly => notify_block("quest-read-only"),
+        CommitBlock::QuestUnavailable => notify_block("steer-input-rejected"),
     }
 }
 

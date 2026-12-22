@@ -4,7 +4,12 @@ use crate::kit::atoms;
 use ratatui_kit::prelude::Atom;
 use std::sync::LazyLock;
 
+pub(crate) mod composer;
 pub(crate) mod marks;
+pub(crate) use composer::{
+    DRAFTS, REPLY, REPLY_SENT, ReplyTarget, cancel_reply, reply_sent, reply_switching, reset,
+    select_reply,
+};
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: LazyLock<bool> = LazyLock::new(|| {
@@ -154,15 +159,6 @@ pub(crate) fn show_new_prompt() {
     NEW_PROMPT.set(NEW_PROMPT.get().wrapping_add(1));
 }
 
-pub(crate) static EDITING: Atom<bool> = Atom::new(|| false);
-#[derive(Default)]
-pub(crate) struct Recovery {
-    pub(crate) revision: u64,
-    pub(crate) drafts: Vec<(Quote, String)>,
-}
-
-pub(crate) static RECOVERED: Atom<Recovery> = Atom::new(Recovery::default);
-
 pub(crate) fn referenced_original(text: &str) -> Option<&str> {
     let (_, tail) = header(text, "[")?;
     let ((original, _), _) = quoted(tail)?;
@@ -173,33 +169,14 @@ pub(crate) fn is_reply(wire: &str) -> bool {
     referenced_original(wire).is_some()
 }
 
-pub(crate) fn restore_reply(wire: &str, draft: &str) -> bool {
-    if !enabled() {
-        return false;
-    }
-    let Some((id, tail)) = header(wire, "[") else {
-        return false;
-    };
-    let Some(((original, answer), _)) = quoted(tail) else {
-        return false;
-    };
-    let quote = Quote {
+pub(crate) fn reply_quote(wire: &str) -> Option<Quote> {
+    let (id, tail) = header(wire, "[")?;
+    let ((original, answer), _) = quoted(tail)?;
+    Some(Quote {
         id: id.to_owned(),
         original: original.to_owned(),
         answer: answer.map(str::to_owned),
-    };
-    let recovered = RECOVERED.state();
-    let mut pending = recovered.write();
-    pending.revision = pending.revision.wrapping_add(1);
-    pending.drafts.push((quote, draft.to_owned()));
-    true
-}
-
-pub(crate) fn reset() {
-    if enabled() {
-        EDITING.set(false);
-        RECOVERED.set(Recovery::default());
-    }
+    })
 }
 
 pub(crate) fn notify(key: &str, reason: &str) {

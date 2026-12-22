@@ -1,6 +1,6 @@
 //! One cell layout for Quest text and mouse actions. The underlying thread is never reordered.
 
-use super::{Filter, StateData};
+use super::{Expansion, Filter, StateData};
 use crate::i18n::{tr, tr_args};
 use crate::kit::atoms::ViewModelsSnapshot;
 use crate::kit::entry_render_cache::{EntryRenderOptions, RenderEnv};
@@ -19,9 +19,6 @@ use peri_tui_components::button::{
 use peri_tui_components::markdown::{MarkdownRenderCache, sanitize_for_terminal, wrap_styled_line};
 use peri_tui_components::tabs::TabStyles;
 use peri_tui_components::text::{truncate_to_width, wrap_by_width};
-use peri_tui_components::textarea::{
-    TextAreaRenderOptions, TextAreaStyles, render_multiline_with_cursor,
-};
 use ratatui_kit::ratatui::style::{Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 use std::borrow::Cow;
@@ -32,17 +29,13 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Action {
     ShowChat(bool),
-    Read(String),
-    Back,
+    Expand(String),
     Filter(Filter),
     Star(String),
     Archive(String),
-    Fold(String, usize),
+    Fold(String),
     Reply(Quote),
     Copy(Arc<TuiAssistantBubble>),
-    Cursor(usize),
-    Send,
-    Cancel,
 }
 
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -50,7 +43,6 @@ pub(super) struct Row {
     pub line: Arc<Line<'static>>,
     pub hits: Vec<(u16, u16, Action)>,
     pub owner: Option<String>,
-    pub cursor: bool,
 }
 
 impl Row {
@@ -188,6 +180,7 @@ struct CachedAnswer {
 pub(super) struct Cache {
     layout: Option<(GridSpec, RenderEnv)>,
     finished: HashMap<usize, CachedAnswer>,
+    seen: HashMap<String, usize>,
     streaming: MarkdownRenderCache,
     stream_key: Option<(usize, Option<String>, bool)>,
 }
@@ -201,35 +194,11 @@ impl Cache {
         {
             *self = Self {
                 layout: Some((grid, env.clone())),
+                seen: std::mem::take(&mut self.seen),
                 ..Default::default()
             };
         }
     }
-}
-
-// The list has room for one additional prompt line. Only wrap the whole
-// original in the reader, where the user can scroll through it.
-fn header_tail(tail: &str, width: usize, preview: bool) -> (Vec<String>, bool) {
-    if !preview {
-        return (
-            tail.split('\n')
-                .flat_map(|part| wrap_by_width(part, width))
-                .collect(),
-            false,
-        );
-    }
-    let tail = tail.trim_matches('\n');
-    if tail.is_empty() {
-        return (Vec::new(), false);
-    }
-    let first = tail.split('\n').next().unwrap_or_default();
-    let mut line = peri_tui_components::text::prefix_by_width(first, width);
-    let truncated = line.len() < tail.len();
-    if truncated && width > 0 {
-        line = peri_tui_components::text::prefix_by_width(&line, width - 1);
-        line.push('…');
-    }
-    (vec![line], truncated)
 }
 
 struct Layout<'a> {
@@ -244,31 +213,12 @@ struct Layout<'a> {
     live: bool,
 }
 
-// The cap includes the question, the preview and its controls. The separate
-// reader keeps the native timeline intact and owns its own scroll position.
-const LIST_ROWS: usize = 8;
-
-#[derive(Default)]
-struct Posts {
-    follow_up: Option<usize>,
-    answer: Option<usize>,
-    indent: u16,
-}
-
-fn button(label: &str, primary: bool, theme: &ThemeDefinition) -> Span<'static> {
+fn button(label: &str, theme: &ThemeDefinition) -> Span<'static> {
     let visual = button_visual(
         ButtonSpec {
             label,
-            chrome: if primary {
-                ButtonChrome::Filled
-            } else {
-                ButtonChrome::Plain
-            },
-            tone: if primary {
-                ButtonTone::Primary
-            } else {
-                ButtonTone::Secondary
-            },
+            chrome: ButtonChrome::Plain,
+            tone: ButtonTone::Secondary,
             state: ButtonState::Normal,
         },
         theme,
@@ -279,7 +229,7 @@ fn button(label: &str, primary: bool, theme: &ThemeDefinition) -> Span<'static> 
 pub(super) fn toolbar(state: &StateData, width: usize, theme: &ThemeDefinition) -> Row {
     let mut row = Row::default();
     let styles = TabStyles::panel(theme);
-    // Both tabs keep the same hit geometry in the list, reader and raw Chat.
+    // Both tabs keep the same hit geometry in the accordion and raw Chat.
     // Reserve room for the three filter icons even in a narrow terminal.
     let compact = width < 22;
     for (chat, label, icon) in [(false, "Quest", "Q"), (true, "Chat", "C")] {
@@ -296,14 +246,6 @@ pub(super) fn toolbar(state: &StateData, width: usize, theme: &ThemeDefinition) 
     }
     if width >= row.line.width() + 12 {
         row.add(styles.span(" │ ", false), width, None);
-    }
-    if state.reading.is_some() {
-        row.add(
-            button(&format!(" ‹ {} ", tr("quest-back")), false, theme),
-            width,
-            Some(Action::Back),
-        );
-        return row;
     }
     let filter = state.filter;
     let tabs = [
@@ -333,20 +275,24 @@ pub(super) fn toolbar(state: &StateData, width: usize, theme: &ThemeDefinition) 
 }
 
 impl Layout<'_> {
-    fn header(&mut self, q: &Quest<'_>, state: &StateData) -> bool {
+    fn header(&mut self, q: &Quest<'_>, state: &StateData, expanded: bool) {
         let start = self.rows.len();
         let width = self.width;
         let colors = self.theme.semantic;
         let mark = state.marks.get(q.id).copied().unwrap_or_default();
-        let folded = state.folded.get(q.id);
-        let arrow = if folded.is_some() { "▸" } else { "▾" };
+        let arrow = if expanded { "▾" } else { "▸" };
+        let toggle = if expanded {
+            Action::Fold(q.id.into())
+        } else {
+            Action::Expand(q.id.into())
+        };
         let star = if mark.starred { "★" } else { "☆" };
         let star_label = if width < 60 {
             format!(" {star} ")
         } else {
             format!(" {star} {} ", tr("quest-star"))
         };
-        let mut star_button = button(&star_label, false, self.theme);
+        let mut star_button = button(&star_label, self.theme);
         if mark.starred {
             star_button.style = Style::new()
                 .fg(colors.status.warning)
@@ -357,9 +303,15 @@ impl Layout<'_> {
         } else {
             "quest-archive"
         });
-        let archive = button(&format!(" {archive_label} "), false, self.theme);
+        let archive = button(&format!(" {archive_label} "), self.theme);
         let controls = star_button.width() + archive.width();
-        let unread = folded.map_or(0, |old| q.answers.saturating_sub(*old));
+        // Preserve unread counts across resizes. Both an automatic and a
+        // manual switch can close a task while its reply is streaming.
+        let seen = self.cache.seen.entry(q.id.into()).or_insert(q.answers);
+        if expanded || q.answers < *seen {
+            *seen = q.answers;
+        }
+        let unread = q.answers - *seen;
         let badge = if unread > 0 {
             format!(
                 " · {}",
@@ -372,7 +324,7 @@ impl Layout<'_> {
             String::new()
         };
         let prefix = format!(" {arrow}{}", " ".repeat(self.grid.gap.into()));
-        let count = if q.answers > 1 {
+        let count = if unread == 0 && (q.answers > 1 || (!expanded && q.answers == 1)) {
             tr_args(
                 "quest-replies",
                 &[("count".into(), q.answers.to_string().into())],
@@ -396,7 +348,7 @@ impl Layout<'_> {
         let remaining = limit.saturating_sub(row.line.width() + badge.width());
         let prompt = sanitize_for_terminal(&q.prompt).replace('\t', "    ");
         let first = prompt.split('\n').next().unwrap_or_default();
-        let visible = if folded.is_some() {
+        let visible = if !expanded {
             truncate_to_width(first, remaining)
         } else {
             peri_tui_components::text::prefix_by_width(first, remaining)
@@ -404,12 +356,9 @@ impl Layout<'_> {
         let consumed = visible.len();
         row.add(Span::styled(visible, title_style), limit, None);
         row.add(Span::styled(badge, accent), limit, None);
-        if width > 0 {
-            row.hits.push((
-                0,
-                row.line.width() as u16,
-                Action::Fold(q.id.to_owned(), q.answers),
-            ));
+        let title_end = if inline { limit } else { width };
+        if title_end > 0 {
+            row.hits.push((0, title_end as u16, toggle.clone()));
         }
         if !inline {
             self.rows.push(row);
@@ -430,24 +379,24 @@ impl Layout<'_> {
         row.add(star_button, width, Some(Action::Star(q.id.to_owned())));
         row.add(archive, width, Some(Action::Archive(q.id.to_owned())));
         self.rows.push(row);
-        let mut truncated = false;
-        if folded.is_none()
+        if expanded
             && let Some(tail) = prompt.get(consumed..)
             && !tail.is_empty()
         {
             let tail = tail.strip_prefix('\n').unwrap_or(tail);
             let indent = self.grid.cont_prefix_width();
-            let (lines, clipped) =
-                header_tail(tail, self.grid.content_width(), state.reading.is_none());
-            truncated = clipped;
-            for line in lines {
+            for line in tail
+                .split('\n')
+                .flat_map(|part| wrap_by_width(part, self.grid.content_width()))
+            {
                 let mut row = Row::for_quest(q.id);
                 row.add(Span::raw(" ".repeat(indent)), width, None);
                 row.add(Span::styled(line, title_style), width, None);
+                row.hits.push((0, width as u16, toggle.clone()));
                 self.rows.push(row);
             }
             if !inline {
-                // Keep the prompt together when actions need their own row.
+                // Keep the question together when actions need their own row.
                 self.rows[start + 1..].rotate_left(1);
             }
         }
@@ -461,13 +410,11 @@ impl Layout<'_> {
                 line.spans.push(Span::raw(" ".repeat(padding)));
             }
         }
-        truncated
     }
 
     // A Quest owns ordering and controls. Chat still determines typography,
     // Markdown, elapsed times, column widths and transitions between messages.
-    fn posts(&mut self, q: &Quest<'_>) -> Posts {
-        let mut posts = Posts::default();
+    fn posts(&mut self, q: &Quest<'_>) -> u16 {
         let mut items = im::Vector::new();
         items.push_back(TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(
             q.prompt.to_string(),
@@ -531,7 +478,6 @@ impl Layout<'_> {
                 ..EntryRenderOptions::timeline(transition, None)
             };
             if let TuiRenderUnit::TuiAssistantBubble(answer) = unit {
-                posts.answer = Some(self.rows.len());
                 let slot = slots.next().expect("one source per projected answer");
                 let entry = self
                     .previous
@@ -582,10 +528,6 @@ impl Layout<'_> {
                     self.cache.finished.insert(slot, entry);
                 }
             } else {
-                if matches!(unit, TuiRenderUnit::TuiUserBubble(_)) {
-                    posts.follow_up = Some(self.rows.len());
-                    posts.answer = None;
-                }
                 let result = render::render_entry(
                     self.env,
                     unit,
@@ -602,13 +544,12 @@ impl Layout<'_> {
                 }
             }
         }
-        posts.indent = match items.back() {
+        match items.back() {
             Some(TuiRenderUnit::TuiAssistantBubble(a)) if a.is_brief() => {
                 self.grid.process_marker_col()
             }
             _ => self.grid.outer,
-        };
-        posts
+        }
     }
 
     fn push_line(&mut self, row: Row) {
@@ -632,50 +573,7 @@ impl Layout<'_> {
         }
     }
 
-    fn preview(
-        &mut self,
-        q: &Quest<'_>,
-        start: usize,
-        body: usize,
-        posts: Posts,
-        footer: usize,
-        archived: bool,
-    ) {
-        let mut controls = self.rows.split_off(footer);
-        if archived {
-            controls.push(Row::for_quest(q.id));
-        }
-        let available = LIST_ROWS.saturating_sub(body - start + controls.len());
-        if footer - body > available {
-            // Keep the opening of the newest response and its own question,
-            // even when an older turn occupied hundreds of physical rows.
-            let from = posts.answer.or(posts.follow_up).unwrap_or(body);
-            let prompt = posts.follow_up.filter(|&i| i < from && available >= 2);
-            if let Some(i) = prompt {
-                self.rows.swap(i, body);
-            }
-            self.rows.drain(body + usize::from(prompt.is_some())..from);
-            self.rows.truncate(body + available);
-        }
-        // During editing, leave the cursor and send controls undisturbed.
-        if let [row] = &mut controls[..] {
-            let remaining = self.width.saturating_sub(row.line.width());
-            let label = tr("quest-read");
-            let label = if remaining >= label.width() + 3 {
-                format!("   {label}")
-            } else {
-                "…".to_owned()
-            };
-            row.add(
-                Span::styled(label, Style::new().fg(self.theme.semantic.accent)),
-                self.width,
-                Some(Action::Read(q.id.to_owned())),
-            );
-        }
-        self.rows.extend(controls);
-    }
-
-    fn reply(&mut self, q: &Quest<'_>, state: &StateData, indent: u16) {
+    fn reply(&mut self, q: &Quest<'_>, indent: u16) {
         let width = self.width;
         let muted = Style::new().fg(self.theme.semantic.text.muted);
         let mut row = Row::for_quest(q.id);
@@ -691,125 +589,18 @@ impl Layout<'_> {
             width,
             None,
         );
-        let draft = state.drafts.get(q.id);
-        if let Some(draft) = draft
-            && state.editing.as_deref() == Some(q.id)
-        {
-            let quote = draft
-                .quote
-                .answer
-                .as_deref()
-                .unwrap_or(&draft.quote.original);
-            let preview = sanitize_for_terminal(quote).replace(['\n', '\t'], " ");
-            // The wire keeps Markdown intact. A heading alone identifies a long
-            // answer more clearly than the start of the following paragraph.
-            let preview = preview
-                .split_once(' ')
-                .filter(|(prefix, _)| {
-                    draft.quote.answer.is_some()
-                        && (1..=6).contains(&prefix.len())
-                        && prefix.bytes().all(|b| b == b'#')
-                })
-                .map_or(preview.as_str(), |(_, rest)| {
-                    rest.split("  ").next().unwrap_or(rest)
-                });
-            row.add(Span::styled(format!("↪ {preview}"), muted), width, None);
-            self.rows.push(row);
-
-            let input = &draft.input;
-            let cols = editor_width(width as u16);
-            let styles = TextAreaStyles::from_theme(self.theme);
-            let placeholder = truncate_to_width(&tr("quest-draft"), cols.saturating_sub(1));
-            let editor_height = if state.reading.is_some() { 5 } else { 2 };
-            let lines = render_multiline_with_cursor(TextAreaRenderOptions {
-                text: &input.text,
-                cursor: input.cursor,
-                selection_range: input.selection_range(),
-                placeholder: Some(&placeholder),
-                styles,
-                max_width: cols,
-                viewport_height: editor_height,
-                show_cursor: true,
-            });
-            let wrapped = peri_tui_components::textarea::wrap_text(&input.text, input.cursor, cols);
-            let (start, _) = peri_tui_components::textarea::viewport_window(
-                wrapped.total_visual_rows,
-                wrapped.cursor_visual_row,
-                editor_height,
-            );
-            for (index, line) in lines.into_iter().enumerate() {
-                let mut editor = Row::for_quest(q.id);
-                editor.cursor = line.spans.iter().any(|s| s.style == styles.cursor);
-                editor.add(
-                    Span::styled("  › ", Style::new().fg(self.theme.semantic.accent)),
-                    width,
-                    None,
-                );
-                for span in line.spans {
-                    editor.add(span, width, None);
-                }
-                if let Some(source) = wrapped.visual_lines.get(start + index) {
-                    // The caret uses character offsets, the mouse uses terminal cells.
-                    let mut x = 4;
-                    for (index, ch) in source.text.chars().enumerate() {
-                        let end = (x + unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                            .min(width);
-                        if end > x {
-                            editor.hits.push((
-                                x as u16,
-                                end as u16,
-                                Action::Cursor(source.char_range.0 + index),
-                            ));
-                        }
-                        x = end;
-                    }
-                    if x < width {
-                        editor.hits.push((
-                            x as u16,
-                            width as u16,
-                            Action::Cursor(source.char_range.1),
-                        ));
-                    }
-                }
-                self.rows.push(editor);
-            }
-            let mut controls = Row::for_quest(q.id);
-            controls.add(Span::raw("    "), width, None);
-            controls.add(
-                button(&tr("quest-send"), true, self.theme),
-                width,
-                Some(Action::Send),
-            );
-            controls.add(Span::raw("  "), width, None);
-            controls.add(
-                button(&tr("quest-cancel"), false, self.theme),
-                width,
-                Some(Action::Cancel),
-            );
-            self.rows.push(controls);
+        let label = tr(if crate::kit::quest::DRAFTS.state().read().contains(q.id) {
+            "quest-resume"
         } else {
-            let saved = draft.filter(|d| !d.input.is_empty());
-            let label = tr(if saved.is_some() {
-                "quest-resume"
-            } else {
-                "quest-reply"
-            });
-            let quote = saved.map_or_else(
-                || Quote::new(q.id, &q.prompt, q.latest),
-                |d| d.quote.clone(),
-            );
-            row.add(
-                button(&format!("↩ {label}"), false, self.theme),
-                width,
-                Some(Action::Reply(quote)),
-            );
-            self.rows.push(row);
-        }
+            "quest-reply"
+        });
+        row.add(
+            button(&format!("↩ {label}"), self.theme),
+            width,
+            Some(Action::Reply(Quote::new(q.id, &q.prompt, q.latest))),
+        );
+        self.rows.push(row);
     }
-}
-
-pub(super) fn editor_width(width: u16) -> usize {
-    usize::from(width.saturating_sub(5).max(1))
 }
 
 #[cfg(test)]
@@ -861,32 +652,29 @@ pub(super) fn draw_grid(
         retained: 0,
         live: false,
     };
-    for q in group(snapshot) {
+    let mut quests = group(snapshot);
+    quests.retain(|q| {
         let mark = state.marks.get(q.id).copied().unwrap_or_default();
-        let visible = match state.filter {
+        match state.filter {
             Filter::All => !mark.archived,
             Filter::Starred => mark.starred && !mark.archived,
             Filter::Archived => mark.archived,
-        };
-        if !visible || state.reading.as_ref().is_some_and(|r| r.id != q.id) {
-            continue;
         }
-        if layout.rows.len() > 1 {
-            layout.rows.push(Row::default());
-        }
-        let start = layout.rows.len();
-        let clipped = layout.header(&q, state);
-        if state.folded.contains_key(q.id) {
-            continue;
-        }
-        let body = layout.rows.len();
-        let posts = layout.posts(&q);
-        let footer = layout.rows.len();
-        if !mark.archived {
-            layout.reply(&q, state, posts.indent);
-        }
-        if state.reading.is_none() && (clipped || layout.rows.len() - start > LIST_ROWS) {
-            layout.preview(&q, start, body, posts, footer, mark.archived);
+    });
+    let latest = quests.last().map(|q| q.id);
+    let active = match &state.expansion {
+        Expansion::Closed => None,
+        Expansion::Selected(id) if quests.iter().any(|q| q.id == id) => Some(id.as_str()),
+        _ => latest,
+    };
+    for q in quests {
+        let expanded = active == Some(q.id);
+        layout.header(&q, state, expanded);
+        if expanded {
+            let indent = layout.posts(&q);
+            if state.filter != Filter::Archived {
+                layout.reply(&q, indent);
+            }
         }
     }
     if layout.rows.len() == 1 {

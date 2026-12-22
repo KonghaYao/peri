@@ -12,7 +12,7 @@ fn row(id: &str, label: impl Into<String>) -> Row {
 fn title(id: &str) -> Row {
     Row {
         hits: vec![
-            (0, 4, Action::Fold(id.into(), 3)),
+            (0, 4, Action::Fold(id.into())),
             (5, 8, Action::Star(id.into())),
             (9, 16, Action::Archive(id.into())),
         ],
@@ -26,18 +26,10 @@ fn quest(id: &str, count: usize) -> Vec<Row> {
     rows
 }
 
-fn editing() -> Vec<Row> {
+fn expanded() -> Vec<Row> {
     let mut rows = vec![row("", "tabs")];
-    rows.extend(quest("Q1", 8));
-    rows.push(Row {
-        cursor: true,
-        hits: vec![(0, 5, Action::Cursor(0))],
-        ..row("Q1", "input")
-    });
-    rows.push(Row {
-        hits: vec![(0, 4, Action::Send)],
-        ..row("Q1", "send")
-    });
+    rows.extend(quest("Q1", 9));
+    rows.push(row("Q1", "reply"));
     rows
 }
 
@@ -55,22 +47,22 @@ fn labels(page: &Visible) -> Vec<String> {
 }
 
 #[test]
-fn title_and_its_hit_ranges_follow_the_body_to_the_last_send_button() {
+fn title_and_its_hit_ranges_follow_the_body_to_the_last_reply_button() {
     let mut pos = Position::top();
-    let page = pos.frame(editing(), 5);
+    let page = pos.frame(expanded(), 5);
     let title = "Q1   *   archive";
     assert_eq!(labels(&page), ["tabs", title, "Q1.1", "Q1.2", "Q1.3"]);
     let controls = page.hits[1].clone();
     let max = page.fields.content_length - page.fields.viewport_length;
     pos.jump(3, max, false);
-    let page = pos.frame(editing(), 5);
+    let page = pos.frame(expanded(), 5);
     assert_eq!(labels(&page), ["tabs", title, "Q1.4", "Q1.5", "Q1.6"]);
     assert_eq!(page.hits[1], controls);
     pos.jump(usize::MAX, max, false);
-    let page = pos.frame(editing(), 5);
-    assert_eq!(labels(&page), ["tabs", title, "Q1.8", "input", "send"]);
+    let page = pos.frame(expanded(), 5);
+    assert_eq!(labels(&page), ["tabs", title, "Q1.8", "Q1.9", "reply"]);
     assert_eq!(page.hits[1], controls);
-    assert_eq!(page.hits[4], [(0, 4, Action::Send)]);
+
     assert_eq!(page.fields.offset, max);
     assert_eq!(
         page.fields.offset + page.fields.viewport_length,
@@ -131,7 +123,7 @@ fn late_output_preserves_the_reading_row_and_a_fold_reveals_both_narrow_controls
     for earlier in [2, 34, 1] {
         let page = pos.frame(rows(earlier, false), 5);
         assert_eq!(page.fields.offset, earlier + 3);
-        assert_eq!(page.hits[1], [(0, 4, Action::Fold("Q2".into(), 3))]);
+        assert_eq!(page.hits[1], [(0, 4, Action::Fold("Q2".into()))]);
         assert_eq!(page.lines[2].to_string(), "Q2.1");
     }
     let page = pos.frame(rows(1, true), 5);
@@ -146,32 +138,26 @@ fn toggling_the_pinned_slot_on_resize_keeps_the_same_reading_row() {
     let mut pos = Position::top();
     pos.jump(3, 7, false);
     for height in [5, 4, 1, 6, 3, 5] {
-        let page = pos.frame(editing(), height);
+        let page = pos.frame(expanded(), height);
         let body = labels(&page).into_iter().find(|s| s.starts_with("Q1."));
         assert_eq!(body.as_deref(), Some("Q1.4"));
     }
 }
 
 #[test]
-fn tiny_windows_keep_the_cursor_and_make_room_for_send_before_pinning() {
+fn tiny_windows_keep_the_last_row_visible() {
     for height in 1..=6 {
-        let mut pos = Position::top();
-        pos.reveal = true;
-        assert!(pos.frame(editing(), 0).lines.is_empty());
-        let page = pos.frame(editing(), height);
-        let visible = labels(&page);
-        assert_eq!(visible.len(), usize::from(height));
-        assert!(visible.iter().any(|s| s == "input"));
-        if height >= 3 {
-            assert_eq!(visible.last().unwrap(), "send");
-        }
-        assert_eq!(visible.iter().any(|s| s.starts_with("Q1 ")), height >= 5);
+        let mut pos = Position::default();
+        assert!(pos.frame(expanded(), 0).lines.is_empty());
+        let page = pos.frame(expanded(), height);
+        assert_eq!(page.lines.len(), usize::from(height));
+        assert_eq!(page.lines.last().unwrap().to_string(), "reply");
     }
 }
 
 #[test]
 fn stepping_by_one_wheel_tick_leaves_no_holes_in_a_long_answer() {
-    let mut rows = editing();
+    let mut rows = expanded();
     rows.push(Row::default());
     rows.extend(quest("Q2", 23));
     for height in 1..=16 {
@@ -226,17 +212,13 @@ fn a_visible_reply_does_not_pull_readers_away_from_their_place() {
 }
 
 #[test]
-fn scrolling_editing_or_losing_the_target_releases_the_follow() {
-    for reason in ["scroll", "edit", "fold", "hidden", "stop"] {
+fn scrolling_or_losing_the_target_releases_the_follow() {
+    for reason in ["scroll", "fold", "hidden", "stop"] {
         let mut pos = Position::top();
         pos.follow_quest("Q1");
         pos.frame(growing(9, 20), 6);
         match reason {
             "scroll" => pos.jump(3, 26, true),
-            "edit" => {
-                pos.reveal = true;
-                pos.frame(editing(), 6);
-            }
             "fold" => {
                 let mut rows = vec![row("", "tabs"), title("Q1")];
                 rows.extend(quest("Q2", 20));

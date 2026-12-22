@@ -2,14 +2,14 @@ use super::*;
 use crate::kit::acp_events::{acp_events_test::make_fold_test_state, dispatch_and_notify};
 use crate::kit::acp_types::AcpEventData;
 use crate::kit::message_area::grid::GridSpec;
+use crate::kit::quest::Quote;
 use crate::kit::stream_data::TuiTextChunk;
 use serial_test::serial;
 
 #[test]
-fn chat_round_trip_preserves_reader_and_list_scroll_and_exposes_both_tabs() {
+fn chat_round_trip_preserves_expansion_and_list_scroll_and_exposes_both_tabs() {
     let mut state = StateData::default();
-    state.scroll.jump(11, 50, true);
-    state.action(Action::Read("Q2".into()));
+    state.action(Action::Expand("Q2".into()));
     state.scroll.jump(20, 40, true);
     let theme = peri_theme::builtin::dark_theme();
     for width in [8, 20, 54, 96] {
@@ -25,29 +25,8 @@ fn chat_round_trip_preserves_reader_and_list_scroll_and_exposes_both_tabs() {
             state.action(Action::ShowChat(chat));
         }
     }
-    assert_eq!(state.reading.as_ref().unwrap().id, "Q2");
+    assert_eq!(state.expansion, Expansion::Selected("Q2".into()));
     assert_eq!(state.scroll.offset, 20);
-    state.action(Action::Back);
-    assert_eq!(state.scroll.offset, 11);
-}
-
-#[test]
-fn draft_and_rejected_earlier_reply_do_not_override_each_other() {
-    let mut data = StateData::default();
-    let q = Quote::new("Q1", "original", Some("first"));
-    data.open(q.clone());
-    data.drafts.get_mut("Q1").unwrap().input.insert_str("one");
-    data.open(Quote::new("Q2", "other", None));
-    data.drafts.get_mut("Q2").unwrap().input.insert_str("two");
-    data.open(Quote::new("Q1", "original", Some("newer answer")));
-    data.recover(q.clone(), "rejected".to_string());
-    assert_eq!(data.drafts["Q1"].quote, q);
-    assert_eq!(data.drafts["Q1"].input.text, "one");
-    data.drafts.get_mut("Q1").unwrap().input.clear();
-    data.close();
-    assert_eq!(data.drafts["Q1"].input.text, "rejected");
-    assert_eq!(data.drafts["Q2"].input.text, "two");
-    assert_eq!(data.editing, None);
 }
 
 #[test]
@@ -78,8 +57,8 @@ fn late_reply_keeps_browsing_anchor_and_toolbar() {
 
 #[test]
 #[serial]
-fn mounted_quest_receives_split_earlier_reply_from_real_acp_bridge() {
-    const TEST: &str = "mounted_quest_receives_split_earlier_reply_from_real_acp_bridge";
+fn mounted_quest_receives_split_reply_from_real_acp_bridge() {
+    const TEST: &str = "mounted_quest_receives_split_reply_from_real_acp_bridge";
     if std::env::var_os("PERI_QUEST_MOUNT_TEST").is_none() {
         let home = tempfile::tempdir().unwrap();
         let test = format!("{}::{TEST}", module_path!().split_once("::").unwrap().1);
@@ -100,7 +79,7 @@ fn mounted_quest_receives_split_earlier_reply_from_real_acp_bridge() {
     crate::i18n::init(Some("en"));
     atoms::init_atoms();
     let mut bridge = make_fold_test_state();
-    for text in ["[Q1] export", "[Q2] startup"] {
+    for text in ["[Q2] startup", "[Q1] export"] {
         dispatch_and_notify(
             &mut bridge,
             &AcpEventData::LocalUserBubble {
@@ -152,7 +131,8 @@ fn mounted_quest_receives_split_earlier_reply_from_real_acp_bridge() {
         if let Some(body) = expected {
             let offset = screen.find(body).unwrap_or_else(|| panic!("{screen}"));
             assert!(
-                screen.find("export").unwrap() < offset && offset < screen.find("startup").unwrap(),
+                screen.find("startup").unwrap() < screen.find("export").unwrap()
+                    && screen.find("export").unwrap() < offset,
                 "{screen}"
             );
         } else {
@@ -193,16 +173,12 @@ impl Component for MouseProbe {
     }
 
     fn update(&mut self, _: &mut Self::Props<'_>, mut hooks: Hooks, _: &mut ComponentUpdater) {
-        use crate::kit::steer_state::{STEER_TX, STEERS, SteerCommandKind};
         use ratatui_kit::crossterm::event::{
             Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
         };
         use ratatui_kit::ratatui::layout::Rect;
         let epoch = atoms::BRIDGE_RESET_COUNTER.get();
         let local = hooks.use_state(move || StateData::bind("quest-mouse".into(), epoch));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        STEER_TX.set(tx).unwrap();
-        STEERS.state().write().enabled = true;
         let frame = || {
             let rows = view::draw(
                 &atoms::VIEW_MODELS.state().read(),
@@ -216,7 +192,6 @@ impl Component for MouseProbe {
                 chat: local.read().chat,
                 area: Some(Rect::new(5, 2, 78, 17)),
                 outer: None,
-                width: 77,
                 hits: frame.hits,
                 fields: frame.fields,
                 session: "quest-mouse".to_string(),
@@ -261,51 +236,23 @@ impl Component for MouseProbe {
         assert!(restored["Q1"].starred && !restored["Q1"].archived);
         let quote = Quote::new("Q1", "export", Some("Markdown"));
         click(Action::Reply(quote.clone()));
-        assert!(quest::EDITING.get());
-        let msg = "跟进第二个";
-        frame().handle(Event::Paste(msg.to_owned()), local);
-        click(Action::Cursor(2));
-        let stale = frame();
+        assert_eq!(quest::REPLY.state().read().as_ref().unwrap().quote, quote);
+        // Text, paste and Enter belong exclusively to the bottom InputArea.
         assert!(matches!(
-            click(Action::ShowChat(true)),
-            EventResult::Consumed
+            frame().handle(Event::Paste("draft".into()), local),
+            EventResult::Ignored
         ));
-        assert!(!quest::EDITING.get());
-        assert!(local.read().chat);
+        let stale = frame();
+        click(Action::ShowChat(true));
+        assert!(quest::REPLY.state().read().is_none());
         for f in [stale, frame()] {
             assert!(matches!(
-                f.handle(Event::Paste("not a reply".to_string()), local),
-                EventResult::Ignored
-            ));
-            assert!(matches!(
-                f.handle(
-                    Event::Mouse(MouseEvent {
-                        kind: MouseEventKind::ScrollDown,
-                        column: 10,
-                        row: 6,
-                        modifiers: KeyModifiers::NONE,
-                    }),
-                    local
-                ),
+                f.handle(Event::Paste("new task".into()), local),
                 EventResult::Ignored
             ));
         }
-        assert!(matches!(
-            click(Action::ShowChat(false)),
-            EventResult::Consumed
-        ));
-        assert!(quest::EDITING.get());
+        click(Action::ShowChat(false));
         assert_eq!(local.read().filter, Filter::Starred);
-        assert_eq!(local.read().drafts["Q1"].input.text, msg);
-        assert_eq!(local.read().drafts["Q1"].input.cursor, 2);
-        click(Action::Send);
-        assert!(!quest::EDITING.get());
-        let SteerCommandKind::Enqueue(input) = rx.try_recv().unwrap().kind else {
-            panic!("expected enqueue");
-        };
-        assert_eq!(input.content.text_content(), quote.wire(msg));
-        assert_eq!(input.original_draft, msg);
-        assert!(rx.try_recv().is_err());
         atoms::BRIDGE_RESET_COUNTER.set(epoch.wrapping_add(1));
         assert!(matches!(
             click(Action::Archive("Q1".into())),
