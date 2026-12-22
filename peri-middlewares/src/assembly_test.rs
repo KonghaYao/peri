@@ -535,6 +535,7 @@ fn workflow_context_with_disabled(disabled: &[&str]) -> WorkflowAgentContext {
         session_id: None,
         session_resources: None,
         compact_config: None,
+        beta_flags: Default::default(),
         profile: Default::default(),
         system_prompt: None,
         external_instructions: None,

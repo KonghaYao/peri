@@ -67,6 +67,8 @@ pub struct WorkflowAgentContext {
     pub session_resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
     /// Compact 配置（None = 不启用自动 compact）
     pub compact_config: Option<CompactConfig>,
+    /// 父会话冻结的 beta flag 投影；workflow 子会话继承同一份策略。
+    pub beta_flags: peri_acp_types::beta_flags::BetaFlags,
     /// 执行面差异配置（发布、子会话准入、输出协议、协议工具停止与取消）。
     pub profile: ExecutionProfile,
 
@@ -184,6 +186,7 @@ pub fn create_default_executor(
         session_id: None,
         session_resources: None,
         compact_config: None,
+        beta_flags: peri_acp_types::beta_flags::BetaFlags::default(),
         profile: ExecutionProfile::default(),
         system_prompt: None,
         external_instructions: None,
@@ -506,7 +509,9 @@ impl WorkflowAgentExecutor {
         let session_id = execution.session_id.clone();
         let session = crate::session::Session::new_with_cancel_and_queue(
             Arc::from(self.ctx.cwd.as_str()),
-            crate::session::FrozenContext::builder().build(),
+            crate::session::FrozenContext::builder()
+                .beta_flags(self.ctx.beta_flags.clone())
+                .build(),
             Some(session_id.clone()),
             Arc::new(cancel_token.clone()),
             // workflow agent 的待发事实同样落本 thread 的 `thread_mq`。

@@ -69,6 +69,7 @@ pub(super) async fn compact_core(
             tracing::trace!(step, "Compact 跳过：缺少 compact_config");
             break 'compact_core Ok(CompactOutput { compacted: false });
         };
+        let async_compact = ctx.compact.async_compact;
         // context_budget 缺失时 token 压力视为 0，但驻留字节门控与 token 独立，
         // 仍需在下方采集；驻留超限时继续执行 resident Full。
         let budget = ctx.compact.context_budget.as_ref();
@@ -138,7 +139,8 @@ pub(super) async fn compact_core(
             0.0
         };
 
-        let compact_action = crate::agent::compact_v2::determine_compact_action(pct, config);
+        let compact_action =
+            crate::agent::compact_v2::determine_compact_action(pct, config, async_compact);
         let hard_limit = pressure.context_window > 0 && compact_action == CompactAction::Full;
 
         // Poll before token sample deduplication. A completed reservation is itself new
@@ -155,7 +157,7 @@ pub(super) async fn compact_core(
         if pending.is_none()
             && !resident_exceeded
             && (compact_action == CompactAction::Skip
-                || (config.async_compact_enabled && pressure.context_window == 0))
+                || (async_compact && pressure.context_window == 0))
         {
             break 'compact_core Ok(CompactOutput { compacted: false });
         }
@@ -389,7 +391,7 @@ pub(super) async fn compact_core(
                     result.strategy = compact_strategy;
                     return result;
                 }
-                let facts = if resident_exceeded || config.async_compact_enabled {
+                let facts = if resident_exceeded || async_compact {
                     crate::agent::compact_v2::planner::MicroPlanningFacts::default()
                 } else {
                     // Recovery probing may use a remote Store. It shares the commit path's
@@ -408,6 +410,7 @@ pub(super) async fn compact_core(
                     &mut transcript_owned,
                     compact_llm_ref,
                     &config_clone,
+                    async_compact,
                     &pressure,
                     false, // force=false（自动触发）
                     &mut consecutive,

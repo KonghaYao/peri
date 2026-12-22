@@ -347,10 +347,8 @@ async fn test_compact_retry_existing_failure_limit_is_terminal() {
 }
 
 fn soft_pressure(ctx: &mut StageContext, enabled: bool) {
-    ctx.compact.compact_config = Some(CompactConfig {
-        async_compact_enabled: enabled,
-        ..Default::default()
-    });
+    ctx.compact.compact_config = Some(CompactConfig::default());
+    ctx.compact.async_compact = enabled;
     ctx.session
         .transcript
         .write()
@@ -598,8 +596,8 @@ async fn async_compact_bypasses_profitable_micro_at_both_thresholds() {
         summary.paused.store(!hard, Ordering::SeqCst);
         ctx.compact.compact_llm = Some(summary.clone());
         ctx.compact.context_budget = Some(ContextBudget::new(200_000));
+        ctx.compact.async_compact = true;
         ctx.compact.compact_config = Some(CompactConfig {
-            async_compact_enabled: true,
             micro_compact_stale_steps: 1,
             ..Default::default()
         });

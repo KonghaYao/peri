@@ -284,6 +284,7 @@ pub(crate) fn create_session_executor(
         session_id: Some(session_id.to_string()),
         session_resources: Some(Arc::clone(&cfg.session_resources)),
         compact_config: Some(compact_config),
+        beta_flags: frozen_data.v2_frozen().beta_flags.clone(),
         profile,
         // H2：按 workflow 能力投影重建的冻结 prompt（不再复制主冻结 prompt）。
         system_prompt: Some(workflow_system_prompt),

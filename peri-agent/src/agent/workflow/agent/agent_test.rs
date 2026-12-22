@@ -509,6 +509,7 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
             resources.clone() as Arc<dyn peri_acp_types::session_resources::SessionResources>
         ),
         compact_config: None,
+        beta_flags: Default::default(),
         profile: crate::agent::profile::ExecutionProfile {
             publication: Some(Arc::new(move |session_id, _source, event| {
                 captured_for_hook
