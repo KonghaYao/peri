@@ -70,6 +70,8 @@ impl Debug for CronInstanceInput {
 pub struct BuiltinInstanceContext {
     /// host 单 cwd：`artifact` 实例的相对路径解析根。不支持多 cwd。
     pub cwd: String,
+    /// Remote and Vault workspaces must not refresh instructions from the host filesystem.
+    pub workspace_remote: bool,
     /// `cron` 实例输入；`None` = 未提供（`cron` 实例不可装配，见 [`Self::instance_input_ready`]）。
     pub cron: Option<CronInstanceInput>,
     /// `workflow` 实例输入（会话装配注入的运行时槽位，见
@@ -114,6 +116,7 @@ impl Debug for BuiltinInstanceContext {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("BuiltinInstanceContext");
         debug.field("cwd", &self.cwd);
+        debug.field("workspace_remote", &self.workspace_remote);
         debug
             .field("skills_face_closed", &self.skills_face_closed)
             .finish_non_exhaustive()
@@ -127,6 +130,7 @@ impl BuiltinInstanceContext {
         let cwd = cwd.into();
         Self {
             cwd,
+            workspace_remote: false,
             cron: None,
             workflow: None,
             workspace: None,
@@ -134,6 +138,13 @@ impl BuiltinInstanceContext {
             closed: BTreeSet::new(),
             skills_face_closed: false,
         }
+    }
+
+    /// Bind the host-selected workspace location before admitting local-only refreshes.
+    #[must_use]
+    pub fn with_workspace_remote(mut self, remote: bool) -> Self {
+        self.workspace_remote = remote;
+        self
     }
 
     /// 提供 `cron` 实例输入。

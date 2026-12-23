@@ -223,6 +223,8 @@ pub struct HostAssemblyInput {
     pub cwd: String,
     /// 跳过 settings hooks / 插件（print --bare 语义）
     pub bare: bool,
+    /// Host-selected location of the effective workspace, including Vault.
+    pub workspace_remote: bool,
     /// 宿主显式声明本会话的远端 workspace 是 **lazy**（cold 代理，启动期只有
     /// 工具面）。默认 `false`。
     ///
@@ -440,6 +442,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         session_store_shutdown,
         cwd,
         bare,
+        workspace_remote,
         lazy_workspace,
         drive_cron_tick,
         builtin_assembly_mode,
@@ -594,7 +597,8 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         // 本层不包装、不派生；`None` = 可见但退化（handler 照常构造，只是 `Bash`
         // 失去后台任务那一路），不是「实例不可装配」——无 `instance_input_ready` arm。
         let mut builtin_context =
-            peri_middlewares::assembly::BuiltinInstanceContext::new(cwd.clone());
+            peri_middlewares::assembly::BuiltinInstanceContext::new(cwd.clone())
+                .with_workspace_remote(workspace_remote);
         if let Some(scheduler) = &cron_scheduler_concrete {
             builtin_context =
                 builtin_context.with_cron(peri_middlewares::assembly::CronInstanceInput {

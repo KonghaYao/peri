@@ -491,7 +491,7 @@ pub fn build_stage_context(
         builder
     };
 
-    let mut context = builder.build();
+    let context = builder.build();
     input
         .retry_events
         .set_context(&session_id, &context.session.turn);
