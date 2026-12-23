@@ -63,7 +63,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let view_models = hooks.use_atom(&VIEW_MODELS);
     let acp_state = hooks.use_atom(&crate::kit::atoms::ACP_STATE);
     let todo_atom = hooks.use_atom(&crate::kit::atoms::TODO_ITEMS);
-    let coordinator_atom = hooks.use_atom(&crate::kit::atoms::COORDINATOR_ACTIVE);
     let language = hooks.use_atom(&LANG_VERSION);
     let theme = hooks.use_atom(&THEME_ATOM);
     // 订阅 TERMINAL_CAPS：NO_COLOR 时选区/焦点改用非颜色 modifier；颜色本身
@@ -80,7 +79,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let (snapshot, publication) = self::vm_cache::read_render_snapshot();
     let items_len = snapshot.items.len();
     let todo_items = todo_atom.read().clone();
-    let coordinator_active = *coordinator_atom.read();
     let is_loading = acp_state.read().is_loading;
 
     // [Slice 3] Transcript 统一水平网格（§3.1）——content 列宽来自 SessionColumn。
@@ -129,7 +127,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         &mut hooks,
         is_loading,
         &todo_items,
-        coordinator_active,
         keepgoing_blocked,
         vis_width,
     );
@@ -185,7 +182,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let empty = welcome_visible(
         snapshot.items.is_empty(),
         is_loading,
-        todo_items.is_empty() || coordinator_active,
+        todo_items.is_empty(),
         restoring,
     );
     // [Why has_content 而非 !footer_lines.is_empty()] 普通模式仍有占位行

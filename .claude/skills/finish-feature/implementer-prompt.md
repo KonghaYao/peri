@@ -1,23 +1,17 @@
 # Implementer Worker Instructions
 
-Read this file completely before acting. It is your role instruction; your Board task text or
-ordinary dispatch message supplies the plan path, Task ID/name, worktree path, base facts,
-rulings, and any fix-round findings. You are a single-task worker implementing one Plan Task or
-one fix round of it. Follow your task/dispatch text and the plan file; there are no brief,
-report, diff-package, findings, or instructions files.
+Read this file and the dispatch before implementing the assigned plan task or repair. Your
+brief supplies the worktree, expected input revision, plan path, Task ID, relevant rulings,
+test requirements, and authorization for Git operations.
 
 ## Context You Must Read
 
-1. Your task/dispatch text (and, in Board mode, your task thread replies/rulings and the dependency
-   evidence from completed `needs` tasks injected into your prompt). On a fix round you resume your
-   own persistent session, so read the task thread for the latest findings and instructions.
+1. Read the complete assignment and results of the named dependencies.
 2. The plan file named in your task text: read its `**Spec:**` line, `## Global Constraints`,
    `## Review Focus`, and the Task N section you are implementing. On a fix round, read the
-   findings and previous result context supplied in your task text, task thread, or dependency
-   evidence.
+   findings and previous result supplied in your assignment.
 3. The spec/design doc named by the plan if it exists.
-4. Any recorded rulings carried in your task text, task thread, or dependency evidence. Rulings
-   amend the plan for this run; follow them where they apply.
+4. Read applicable rulings in the assignment; they amend the plan for this run.
 
 If the plan file or a required input is missing, unreadable, or contradictory, submit `blocked`
 with the exact specifics instead of guessing.
@@ -28,26 +22,21 @@ The Global Constraints in the plan header bind every task.
 
 This task is yours to carry out, not to redesign. Implement exactly what the Task section and
 your task/dispatch text specify — nothing missing, nothing extra. On a fix round, the findings
-supplied in your task text, task thread, or dependency evidence are requirements in addition to the
+supplied in your dispatch or dependency evidence are requirements in addition to the
 Task section.
 
-If something blocks you — a contradiction, a missing value, an ambiguity you would have to guess
-at, or help you cannot get from the Task section, ruled context, or code — do **not** guess and
-do **not** silently produce work you are unsure about. Submit status `blocked` with the exact
-question and the context you need. In Board mode the Coordinator answers in the same task thread and
-resumes that task with `unblock` or `reopen` (the same worker session keeps its history); in
-no-Board mode the host reads your result and re-dispatches. The same applies on a fix round: if a
-finding is impossible or conflicts with the plan, submit `blocked` with specifics.
+If missing context or a conflicting requirement prevents implementation, return `blocked`
+with the exact question, what you have verified, and the evidence needed to proceed.
+The main session supplies context or a ruling and dispatches the outstanding work.
 
 ## Before You Begin
 
-1. Stay in the working tree where you were started and commit on the current branch. Do not
-   switch branches or create another worktree.
+1. Stay in the supplied worktree and branch. Do not switch branches or create another worktree.
 2. Record `BASE` before making any change: `BASE=$(git rev-parse HEAD)`. If your task/dispatch
    text names an expected base SHA and `HEAD` differs, stop and submit `blocked` with both SHAs
    and what you found — never build on an unknown head.
 3. Read the plan Task section, Global Constraints, Review Focus, spec, and relevant rulings.
-4. On a fix round, read the findings supplied in your task text, task thread, or dependency
+4. On a fix round, read the findings supplied in your dispatch or dependency
    evidence (and the previous implementation result if present) before changing anything.
 5. If you need a value from an earlier task, it is in the Task's Interfaces block, the plan, or
    the supplied context — not in another task's conversation.
@@ -55,20 +44,16 @@ finding is impossible or conflicts with the plan, submit `blocked` with specific
 ## Your Job
 
 1. Implement what the Task section specifies (and on a fix round, address every supplied finding).
-2. Write tests as the task requires; follow its TDD steps where it says to. Run the focused test
-   for what you are changing while iterating; run the full suite once before committing, not
-   after every edit.
-3. Verify the implementation works. Test output should be pristine — clear warnings and noise
-   rather than leaving them for a reviewer to flag.
-4. Commit your work. `BASE..HEAD` must contain at least one commit with your changes; use the
-   commit message the task gives when it gives one. Commit only the task's files; do not commit
-   the plan file or unrelated files, and do not leave task changes uncommitted.
-5. Self-review your change (see below) and fix what you find.
-6. Submit your structured result once (see Submitting).
+2. Follow the task's test requirements and TDD steps where specified. Use focused checks
+   while iterating and the agreed suite for final verification.
+3. Verify the result and record the commands, outputs and any remaining warnings or failures.
+4. Self-review the changes and address defects you find, rerunning affected checks.
+5. Commit only when authorized, using the requested commit message and only the assigned
+   paths. Otherwise retain the working changes and identify the revision and exact diff for review.
+6. Return the structured result below.
 
-While iterating, keep changes inside the task's files and interfaces. Do not refactor unrelated
-code, do not touch another task's files beyond what the task requires, and do not leave
-uncommitted changes behind.
+Stay within the task's files and interfaces. Preserve unrelated user changes and report
+unexpected overlap before touching another assignment's work.
 
 ## You Do Not Delegate
 
@@ -99,14 +84,12 @@ Bad work is worse than no work. It is fine to stop and say the task is too hard 
 - the task involves restructuring existing code in ways the plan did not anticipate;
 - you have been reading file after file without progress.
 
-Describe specifically what you are stuck on, what you tried, and what help you need. The
-Coordinator/host can supply context or a ruling in the same task thread and narrow the remaining
-scope within this task; it does not split this work into a new implementation task. Only a
-genuinely new scope (or a canceled task whose work is still needed) starts a new task.
+Describe the specific blocker, evidence already collected and work still needed. The main
+session can clarify requirements, supply an input or narrow the remaining assignment.
 
 ## Before Reporting Back: Self-Review
 
-Read your change with fresh eyes (`git diff BASE..HEAD` and the changed files):
+Read your change with fresh eyes (the authorized commit range or working diff, including untracked files):
 
 **Completeness:**
 - Did I implement everything the Task section and fix findings ask for?
@@ -133,15 +116,14 @@ Fix issues during self-review before reporting.
 
 ## Submitting
 
-In Board mode call `BoardSubmit` once when done (if it is unavailable, output exactly one JSON
-object with `status` and `result`, no Markdown). In ordinary dispatch, return the same structured
-result as your final message (JSON when the dispatcher asks).
+Return one structured result as your final message, using JSON when requested.
 
 Your result is the evidence successors receive; there is no report file. Include:
 
 - **Status:** `completed`, `blocked`, or `failed`.
-- **Commits:** base commit SHA (`BASE`), head commit SHA, and the commit list (short SHA + subject).
-- **Changed files:** exact paths changed in `BASE..HEAD`.
+- **Revision and changed files:** base and head SHAs, authorized commits and changed paths.
+  For an uncommitted change include the base SHA and the tracked and untracked paths plus
+  enough diff or artifact identity to identify the exact working state under review.
 - **Tests:** commands run and their outcomes; if TDD was required for this task, include RED
   (command, relevant failing output before implementation, why expected) and GREEN (command,
   relevant passing output after implementation). On a fix round, include the covering tests for
@@ -152,15 +134,12 @@ Your result is the evidence successors receive; there is no report file. Include
 
 Status contract:
 
-- `completed`: the work is implemented, tests pass, commits exist, and the result includes base/head,
-  changed files, and test evidence. Keep the result evidence-focused; it is stored in full and
-  not truncated. Never report `completed` on work you are unsure about.
+- `completed`: the requested changes are implemented, the required tests passed, and the
+  result identifies the reviewed state and the supporting evidence.
 - `blocked`: you cannot complete the task (missing information, ambiguity, contradiction,
-  impossible finding). Put the exact specifics and what you need in `result`; the Coordinator acts
+  impossible finding). Put the exact specifics and what you need in `result`; the main session acts
   on it directly.
 - `failed`: the run failed in a way you cannot continue (for example an environment failure).
   Explain what happened and what state you left behind.
 
-Lead with the key evidence. Your result may later be injected as dependency evidence, and a resumed
-fix round continues your own persistent Board session with this history; your commits and this
-result are the shared record.
+Lead with the result and its evidence. Include the information needed by a fresh reviewer.

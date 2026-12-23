@@ -11,11 +11,7 @@ argumentHint: "[tool pipeline description or /codemode]"
 
 # Codemode: Deterministic Tool Pipelines
 
-Coordinator mode cannot launch a Workflow. If the request requires a script run,
-report that capability gap. For project tasks that can be performed on Board,
-use the available Board tools within the user's stated scope.
-
-In ordinary sessions, use the **Workflow** tool through `ToolSearch` and `ToolInvoke`. The run executes a
+Use the **Workflow** tool through `ToolSearch` and `ToolInvoke`. The run executes a
 JavaScript script; `tool(name, args)` calls a real MCP tool through the host, and
 `agent(prompt)` delegates judgment to an LLM agent. Prefer `tool()` for work a
 deterministic program can express: reads, greps, shell commands, web fetches, and

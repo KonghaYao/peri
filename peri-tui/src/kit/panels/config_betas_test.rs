@@ -3,8 +3,7 @@
 //! 渲染输出本身不测（testing.md「不测 TUI 渲染输出」）；这里锁行模型派生、
 //! 切换写入的候选快照与保存失败回滚。
 //!
-//! ACP 注册表当前包含 `coordinator-v1` 与 `async-compact-v1`，面板按注册表渲染
-//! beta 区块；切换机制仍用 TUI 本地 beta 键验证，保证新增 flag 时行模型与写入路径可用。
+//! 面板按 ACP 注册表渲染 beta 区块，切换机制用 TUI 本地键验证。
 
 use super::*;
 use crate::kit::atoms::{NOTIFICATION, PERI_CONFIG_HANDLE};

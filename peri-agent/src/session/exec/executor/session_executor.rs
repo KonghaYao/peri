@@ -493,8 +493,7 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
     let _ = stop_reason_tx.send((exec_outcome.stop_reason, telemetry_outcome));
 
     let pending_tasks =
-        crate::session::exec::executor_helpers::pending_task_count(pending_task_probe.as_ref())
-            .saturating_add(ctx.coordinator_mode.board_wait_count());
+        crate::session::exec::executor_helpers::pending_task_count(pending_task_probe.as_ref());
     let result = collect_result(CollectRequest {
         event_tx: &event_tx,
         pump_handle,

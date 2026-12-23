@@ -287,15 +287,6 @@ pub(in super::super) fn handle_command_feedback(state: &mut BridgeState, fb: &Tu
     }
 }
 
-pub(in super::super) fn handle_coordinator_mode(active: bool) {
-    crate::kit::atoms::COORDINATOR_ACTIVE.set(active);
-    if active {
-        crate::kit::board::refresh();
-    } else {
-        crate::kit::board::reset();
-    }
-}
-
 pub(in super::super) fn handle_prediction(p: &Prediction) {
     let mut summary = None;
     let mut text = p.text.clone();

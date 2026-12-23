@@ -119,9 +119,7 @@ impl ServerLoop<'_> {
                     }
                     "_peri/turn" => self.spawn_prompt(id, params).await,
                     "peri/mcp/control" => self.spawn_mcp_control(id, params).await,
-                    m if matches!(m, "session/input/snapshot" | "_peri/cron_activity")
-                        || requests::board::handles(m) =>
-                    {
+                    "session/input/snapshot" | "_peri/cron_activity" => {
                         self.spawn_session_io(id, method, params).await;
                     }
                     // 取消可能等待外部 owner 的 RPC。只做短锁存在性校验，执行放到

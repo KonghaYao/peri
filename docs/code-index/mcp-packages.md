@@ -84,9 +84,3 @@ cargo clippy -p peri-mcp-common -p peri-mcp-web -p peri-mcp-artifact -p peri-mcp
 ```
 
 Agent 定义与任务 scope 的规则及测试归 `peri-mcp-core`，`peri-mcp-common` 只 re-export；运行 `cargo test -p peri-mcp-core --lib`。`peri-mcp-common` 的 shell/输出契约测试仍运行 `cargo test -p peri-mcp-common --lib`。宿主 runtime/dispatch 回归用 `cargo test -p peri-middlewares --lib -- <module_filter>`；筛选器应指向宿主测试模块，不再指向已迁入 package 的 handler 或工具模块。当前模块名见 `peri-middlewares/src/mcp/mod.rs`。
-
-## Board 外部服务
-
-- [Coordinator 与 Board](../design/35-coordinator-board.md) 说明 rs-board 二进制的安装位置、工作区绑定与消费者生命周期。数据存储和租约状态机由 rs-board 管理。
-- `peri-middlewares/src/mcp/board.rs` 在会话池内配置 `vb mcp --stdio --dir <项目数据目录> --profile peri`，检查工具列表，给模型与宿主分别开放调用面。
-- 设置 `PERI_BOARD_BIN` 为支持 stdio MCP 的 `vb` 绝对路径后，运行 `cargo test -p peri-middlewares --lib -- mcp::board --include-ignored`，覆盖真实进程的工具发现、任务创建、认领、重连、续租与完成。

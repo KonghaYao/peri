@@ -129,7 +129,7 @@ impl Script {
                 peri_model::ModelMessage::User { content }
                     if content.iter().any(|block| matches!(block, peri_model::ContentBlock::Image { .. }))
             )),
-            "named lead and worker must not inherit the coordinator's image"
+            "named lead and worker must not inherit the parent's image"
         );
         let prompt = history
             .iter()
@@ -237,7 +237,7 @@ async fn standalone_lead_delegates_brief_and_collects_worker_evidence() {
     host.fixture
         .append_messages(&host.parent_id, &root_messages)
         .await
-        .expect("persist coordinator image");
+        .expect("persist parent image");
     let receipt = tool
         .invoke(
             json!({"subagent_type":"lead", "prompt":prompt}),
@@ -276,7 +276,7 @@ async fn standalone_lead_delegates_brief_and_collects_worker_evidence() {
         assert!(!call
             .tools
             .iter()
-            .any(|tool| tool.starts_with("mcp__board__")));
+            .any(|tool| tool.starts_with("mcp__project__")));
         assert!(call.tools.iter().any(|tool| tool == "Read"));
         assert_eq!(call.tools.iter().any(|tool| tool == "Agent"), call.lead);
         assert!(!call.messages.contains(FILE_MARKER));

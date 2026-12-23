@@ -17,19 +17,9 @@ use crate::command::command_route::RouteEntry;
 use crate::hooks::{HooksConfig, RegisteredHook};
 use crate::skills::SkillRoot;
 
-/// Host-selected command and profile for the external rs-board server.
-#[derive(Debug, Clone)]
-pub struct BoardStdio {
-    pub binary: PathBuf,
-    pub dir: PathBuf,
-    pub profile: String,
-}
-
 /// MCP 服务器配置来源
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSource {
-    /// Managed external stdio server, injected only by the local session host.
-    BoardStdio,
     /// 项目级配置（{cwd}/.mcp.json）
     Project(PathBuf),
     /// 全局配置（~/.peri/settings.json）

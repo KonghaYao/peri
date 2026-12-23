@@ -123,11 +123,9 @@ fn validation_rejects_empty_capability_and_tool_name() {
 }
 
 #[test]
-fn managed_and_builtin_server_names_are_reserved() {
+fn only_builtin_server_names_are_reserved() {
     for name in [
         "peri",
-        "board",
-        "BOARD",
         "workspace",
         "web",
         "artifact",
@@ -145,8 +143,11 @@ fn managed_and_builtin_server_names_are_reserved() {
             "{name} 不得被用户配置接管"
         );
     }
-    assert!(!is_reserved_server_name("my-server"));
-    assert_eq!(validate_user_server_name("my-server"), Ok(()));
+    for name in ["my-server", "board", "BOARD"] {
+        assert!(!is_reserved_server_name(name));
+        assert!(!is_reserved_server_name_ignore_ascii_case(name));
+        assert_eq!(validate_user_server_name(name), Ok(()));
+    }
     assert_eq!(
         validate_user_server_name(""),
         Err(CapabilityRegistryError::EmptyServerName)

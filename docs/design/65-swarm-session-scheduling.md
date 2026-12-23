@@ -60,7 +60,7 @@ flowchart TD
 
 [模式装配](../../peri-swarm/src/bootstrap/modes.rs)选定 [`DeploymentCapabilityProfile`](../../peri-swarm/src/actor/runtime/capabilities.rs)。`ActorServiceConfig` 必须显式指定配置，后续的创建、冷恢复和替换共用该值。[宿主装配](../../peri-swarm/src/actor/runtime/host_open.rs)同时提供 `HostCapabilities` 和 `drive_cron_tick`。两种模式均使用 `bare: false`。本机运行与 CLI 的 `--bare` 精简模式是两个独立概念。
 
-[ACP 装配策略](../../peri-acp/src/host/assemble/capability_policy.rs)对 `closed_builtin` 中的未知名称报错。部署显式关闭的内置能力与 `builtin_mcp`、`cron` 等总开关导致的关闭项合并，和会话冻结的限制一起生效。恢复时仅收紧运行中的能力，不重写已有冻结快照。技能面仍由会话策略派生，技能目录依赖 workspace 资源。`coordinator-v1` 默认关闭，启用时外部 rs-board 仅使用宿主确认的本地工作区。
+[ACP 装配策略](../../peri-acp/src/host/assemble/capability_policy.rs)对 `closed_builtin` 中的未知名称报错。部署显式关闭的内置能力与 `builtin_mcp`、`cron` 等总开关导致的关闭项合并，和会话冻结的限制一起生效。恢复时仅收紧运行中的能力，不重写已有冻结快照。技能面仍由会话策略派生，技能目录依赖 workspace 资源。
 
 ### 实现边界
 

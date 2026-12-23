@@ -45,7 +45,6 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let bg_display = hooks.use_atom(&atoms::BG_DISPLAY);
     let preparing = hooks.use_atom(&atoms::SESSION_PREPARING);
     let goal_store = hooks.use_atom(&atoms::GOAL_SNAPSHOT);
-    let coordinator_active = hooks.use_atom(&atoms::COORDINATOR_ACTIVE);
 
     let snap = snap.read().clone();
     let goal = goal_store.read().clone();
@@ -66,15 +65,6 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             style = style.add_modifier(Modifier::BOLD | Modifier::SLOW_BLINK);
         }
         spans.push(Span::styled(format!(" {}", mode_label), style));
-    }
-
-    // 2. Coordinator 模式：只读 atom，权限段后单标签；无背景、图标或动画。
-    if *coordinator_active.read() {
-        spans.push(separator());
-        spans.push(Span::styled(
-            i18n::tr("statusbar-coordinator"),
-            Style::default().fg(THEME_ATOM.state().read().semantic.accent),
-        ));
     }
 
     // 3. cwd basename

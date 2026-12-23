@@ -52,7 +52,6 @@ pub(super) const WORKFLOW_TOOL_NAME: &str = "Workflow";
 /// - `Edit`：文件编辑
 /// - `folder_operations`：目录操作
 /// - `Agent`：子 Agent 委派（子 Agent 不含 HITL，可传递绕过审批）
-/// - rs-board 的模型工具与其他外部 MCP 使用相同的审批规则。
 /// - `Workflow`：工作流启动（后台子链不含 HITL，等价于委派执行权）
 /// - `cron_register`：定时任务注册（可定时触发任意 prompt，等价于代理执行权）
 /// - `monitor_start`：启动监控命令（可执行任意 shell，等价于命令执行权）

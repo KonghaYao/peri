@@ -119,10 +119,10 @@ fn middleware_true_is_valid() {
 }
 
 #[test]
-fn board_can_be_disabled_independently_of_builtin_mcp() {
+fn obsolete_board_override_is_ignored() {
     let mut cfg: AppConfig = serde_json::from_str(r#"{"meta_harness":{"board":false}}"#).unwrap();
     cfg.validate_meta_harness();
-    assert_eq!(cfg.meta_harness.unwrap().get("board"), Some(&false));
+    assert!(!cfg.meta_harness.unwrap_or_default().contains_key("board"));
 }
 
 #[test]

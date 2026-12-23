@@ -51,7 +51,6 @@ impl LoaderIdentity {
             Some(ConfigSource::Global(path)) => format!("global:{}", path.display()),
             Some(ConfigSource::Plugin) => "plugin".to_string(),
             Some(ConfigSource::WorkspaceRemote) => "workspace_remote".to_string(),
-            Some(ConfigSource::BoardStdio) => "board_stdio".to_string(),
             Some(ConfigSource::Acp) => "acp".to_string(),
             Some(ConfigSource::Builtin { instance }) => format!("builtin:{instance}"),
             None => "unspecified".to_string(),

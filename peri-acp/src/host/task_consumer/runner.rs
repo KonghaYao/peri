@@ -1,13 +1,4 @@
-//! 任务消费者共享 runner：订阅 → 基线 reconcile → 就绪 → 事件循环 → 撤就绪/
-//! 200ms→5s 重连 → 5s drain abort。
-//!
-//! 两个消费者共享同一生命周期抓手，adapter 只通过 [`Backend`] 注入协议差异：
-//! - Board 通过事件游标恢复，保留独立续租的在飞工作（[`Reconnect::Keep`]）；
-//! - Workflow 订阅中断即取消并收口当前会话执行（[`Reconnect::Cancel`]），基线扫描
-//!   只要求消费者令牌，保持 `subscribe → 基线 reconcile → ready`。
-//!
-//! 重连退避复用共享 [`RetryPolicy`]，在飞任务的收口复用共享
-//! [`Scheduler::drain`](super::jobs::Scheduler::drain)（超时强制中止并回收）。
+//! Workflow task subscription, baseline, execution, and bounded shutdown.
 
 use std::time::Duration;
 
@@ -24,43 +15,21 @@ const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 /// 重连退避上界（实例初始化中 / 重连期间不空转）。
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// 订阅中断时对当前会话在飞任务的处置策略。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reconnect {
-    /// 保留在飞任务跨订阅继续执行（Board 的 live claim 独立续租）。
-    Keep,
-    /// 取消并收口当前会话的在飞任务后再重连（Workflow）。
-    Cancel,
-}
-
 /// 重连策略：共享指数退避与会话内任务处置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReconnectPolicy {
     backoff: RetryPolicy,
-    action: Reconnect,
 }
 
 impl ReconnectPolicy {
-    pub(crate) const fn keep() -> Self {
-        Self {
-            backoff: RetryPolicy::exponential(RECONNECT_INITIAL_BACKOFF, 2, RECONNECT_MAX_BACKOFF),
-            action: Reconnect::Keep,
-        }
-    }
-
     pub(crate) const fn cancel() -> Self {
         Self {
             backoff: RetryPolicy::exponential(RECONNECT_INITIAL_BACKOFF, 2, RECONNECT_MAX_BACKOFF),
-            action: Reconnect::Cancel,
         }
     }
 
     fn backoff(&self, failed_attempt: u32) -> Duration {
         self.backoff.backoff(failed_attempt)
-    }
-
-    fn action(&self) -> Reconnect {
-        self.action
     }
 }
 
@@ -79,13 +48,6 @@ pub(crate) trait Backend {
     /// 基线 reconcile：成功后才允许置就绪；失败不置就绪并按会话中断重连。
     async fn refresh(&mut self, session: &mut Self::Session) -> Result<(), String>;
 
-    /// 基线 reconcile 与就绪的先后顺序。
-    ///
-    /// 默认在基线就绪后发布。需要提前发布的消费者可先宣告连接可用。
-    fn ready_before_baseline(&self) -> bool {
-        false
-    }
-
     /// 单条订阅的事件循环；返回即订阅终止/需要重连。
     async fn drive(&mut self, session: Self::Session);
 
@@ -95,7 +57,7 @@ pub(crate) trait Backend {
     /// 取消并收口在飞任务；`timeout` 内未结束的任务必须中止并返回未收口数量。
     async fn on_shutdown(&mut self, timeout: Duration) -> usize;
 
-    /// 重连策略（退避节奏与 Keep/Cancel）。
+    /// 重连策略（退避节奏）。
     fn reconnect_policy(&self) -> ReconnectPolicy;
 }
 
@@ -117,33 +79,22 @@ async fn awaited<F: std::future::Future>(
     }
 }
 
-/// 按 adapter 声明的顺序完成基线 reconcile 与就绪；取消优先于进行中的步骤。
+/// 完成基线 reconcile 后发布就绪；取消优先于进行中的步骤。
 async fn establish<B: Backend>(
     backend: &mut B,
     session: &mut B::Session,
     cancel: &CancellationToken,
-    ready_first: bool,
 ) -> SessionStart {
-    if ready_first {
-        match awaited(cancel, backend.set_ready(true)).await {
-            None => return SessionStart::Cancelled,
-            Some(Err(error)) => return SessionStart::ReadyFailed(error),
-            Some(Ok(())) => {}
-        }
-    }
     match awaited(cancel, backend.refresh(session)).await {
         None => return SessionStart::Cancelled,
         Some(Err(error)) => return SessionStart::BaselineFailed(error),
         Some(Ok(())) => {}
     }
-    if !ready_first {
-        match awaited(cancel, backend.set_ready(true)).await {
-            None => return SessionStart::Cancelled,
-            Some(Err(error)) => return SessionStart::ReadyFailed(error),
-            Some(Ok(())) => {}
-        }
+    match awaited(cancel, backend.set_ready(true)).await {
+        None => SessionStart::Cancelled,
+        Some(Err(error)) => SessionStart::ReadyFailed(error),
+        Some(Ok(())) => SessionStart::Ready,
     }
-    SessionStart::Ready
 }
 
 async fn withdraw_ready<B: Backend>(backend: &mut B) {
@@ -171,14 +122,13 @@ async fn drain_jobs<B: Backend>(backend: &mut B) {
 
 /// 共享消费循环。
 ///
-/// 单条会话顺序为 connect →（按 [`Backend::ready_before_baseline`] 决定）基线
+/// 单条会话顺序为 connect →基线
 /// refresh / ready(true) → drive。订阅中断或基线失败进入清理：需要取消的会话先
 /// 收口本地任务，再撤就绪并按 200ms→5s 指数退避重建；只有完整会话（基线 reconcile
 /// 与就绪都成功）建立后才重置退避计数。runner 退出时同样先取消/收口在飞任务，再
 /// 撤就绪。
 pub(crate) async fn run<B: Backend>(backend: &mut B, cancel: &CancellationToken) {
     let policy = backend.reconnect_policy();
-    let ready_first = backend.ready_before_baseline();
     let mut failures: u32 = 0;
     let mut announced = false;
 
@@ -219,7 +169,7 @@ pub(crate) async fn run<B: Backend>(backend: &mut B, cancel: &CancellationToken)
             }
         };
 
-        match establish(backend, &mut session, cancel, ready_first).await {
+        match establish(backend, &mut session, cancel).await {
             SessionStart::Cancelled => break,
             SessionStart::BaselineFailed(error) => {
                 warn!(
@@ -260,9 +210,7 @@ pub(crate) async fn run<B: Backend>(backend: &mut B, cancel: &CancellationToken)
         if cancel.is_cancelled() {
             break;
         }
-        if policy.action() == Reconnect::Cancel {
-            drain_jobs(backend).await;
-        }
+        drain_jobs(backend).await;
         withdraw_ready(backend).await;
         failures = failures.saturating_add(1);
         if !sleep_backoff(cancel, policy.backoff(failures)).await {

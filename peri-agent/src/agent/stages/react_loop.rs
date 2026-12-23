@@ -327,7 +327,6 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
     // advances across idle retries. StageContext clones are short-lived stage
     // inputs and must not own the receive cursor.
     let mut idle_registry = context.async_ctx.idle_registry.clone();
-    let mut board_updates = context.async_ctx.board_updates.clone();
     const MAX_TRUNCATION_CONTINUATIONS: usize = 2;
 
     'receive_retry: loop {
@@ -436,9 +435,6 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                 // A lifecycle notification may have raced with the first
                 // active-count probe. Consume it before deciding to exit so a
                 // register/complete transition is re-evaluated at Receive.
-                if let Some(receiver) = board_updates.as_mut() {
-                    receiver.borrow_and_update();
-                }
                 if let Some(receiver) = idle_registry.as_mut() {
                     if receiver.has_changed().unwrap_or(false) {
                         receiver.borrow_and_update();
@@ -505,7 +501,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                         }
                     };
                     tokio::pin!(deadline_tick);
-                    let task_wait = async {
+                    let registry_wait = async {
                         if let Some(receiver) = idle_registry.as_mut() {
                             if receiver.changed().await.is_err() {
                                 // The TaskManager is normally retained by
@@ -516,16 +512,6 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                             }
                         } else {
                             std::future::pending::<()>().await;
-                        }
-                    };
-                    let registry_wait = async {
-                        if let Some(board) = board_updates.as_mut() {
-                            tokio::select! {
-                                _ = task_wait => {},
-                                _ = board.changed() => {}
-                            }
-                        } else {
-                            task_wait.await;
                         }
                     };
                     tokio::pin!(registry_wait);
@@ -615,12 +601,6 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                 // second queue check. A callback may enqueue and then commit
                 // terminal state in this narrow window; either observation
                 // must send us through Receive once more.
-                if board_updates
-                    .as_ref()
-                    .is_some_and(|rx| rx.has_changed().unwrap_or(false))
-                {
-                    continue;
-                }
                 if let Some(receiver) = idle_registry.as_mut() {
                     if receiver.has_changed().unwrap_or(false) {
                         receiver.borrow_and_update();

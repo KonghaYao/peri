@@ -208,19 +208,10 @@ pub enum AcpEventData {
         blocked_reason: Option<String>,
     },
 
-    /// 会话级 Coordinator 模式状态（会话发布或 attach 时到达）。
-    /// 激活后独立显示 Board；未激活时保持 todo 路径。
-    CoordinatorMode {
-        active: bool,
-    },
-
     /// `"command-feedback"` — 命令执行反馈（Phase 1 `CommandFeedback` 载荷，
     /// 经 peri/agent_event 通道送达，无标准 SessionUpdate；level/channel 为
     /// wire string 化 camelCase：`"info"|"warning"|"error"`、`"uiOnly"|"session"`）。
     CommandFeedback(TuiCommandFeedback),
-
-    /// A notification to re-read authorized views, never an inbox ACK.
-    BoardChanged,
 
     // -- §4.4 Input assist -------------------------------------------------
     /// `"prediction"` -- input prediction suggestion (grey placeholder).

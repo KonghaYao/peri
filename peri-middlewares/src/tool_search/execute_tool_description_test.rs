@@ -8,7 +8,6 @@ use crate::tool_search::ExecuteExtraTool;
 use super::build_test_registry;
 
 const PLAIN_NAME_EXAMPLE: &str = "Exact name, case variant, or declared alias of a registered tool in the current session catalog (for example mcp__peri__cron_list)";
-const NEUTRAL_NAME_EXAMPLE: &str = "Exact name, case variant, or declared alias of a registered tool in the current session catalog (for example the name returned by ToolSearch)";
 
 #[test]
 fn test_description_preserves_target_permissions_and_real_examples() {
@@ -27,23 +26,6 @@ fn test_description_preserves_target_permissions_and_real_examples() {
         params["properties"]["name"]["description"],
         json!(PLAIN_NAME_EXAMPLE)
     );
-}
-
-#[test]
-fn test_coordinator_face_uses_neutral_target_example() {
-    let tool =
-        ExecuteExtraTool::with_direct_tools_face(build_test_registry(), std::iter::empty(), true);
-    let params = tool.parameters();
-    assert_eq!(
-        params["properties"]["name"]["description"],
-        json!(NEUTRAL_NAME_EXAMPLE)
-    );
-    let example = params["properties"]["name"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(!example.contains("cron"));
-    assert!(!example.contains("CronCreate"));
-    assert!(!example.contains("Snip"));
 }
 
 #[test]

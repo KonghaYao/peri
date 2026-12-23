@@ -8,7 +8,7 @@
 //!
 //! 类型 [`BetaFlags`] 定义在契约 crate（`peri-acp-types`）：它同时是会话冻结载体
 //! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。ACP 注册表当前包含
-//! `coordinator-v1` 与 `async-compact-v1`。[`is_known`] 同时接受 TUI 本地键。
+//! `async-compact-v1`。[`is_known`] 同时接受 TUI 本地键。
 
 use crate::app::PeriConfig;
 

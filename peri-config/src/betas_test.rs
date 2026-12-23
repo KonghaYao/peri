@@ -1,10 +1,10 @@
 //! `betas` 投影测试：来源层标注与默认 false。
 
-use super::from_merged;
-use super::is_known;
 use super::BetaFlagOrigin;
 use super::HISTORY_V2;
 use super::HISTORY_WINDOW_V1;
+use super::from_merged;
+use super::is_known;
 use crate::app::PeriConfig;
 
 fn config_with(betas: &[(&str, bool)]) -> PeriConfig {
@@ -92,9 +92,7 @@ fn test_history_v2_beta_defaults_false_and_accepts_override() {
 
 #[test]
 fn from_merged_ignores_retired_keys() {
-    assert!(from_merged(&config_with(&[("kanban-v1", true)])).is_empty());
-    let merged = config_with(&[("kanban-v1", true), ("coordinator-v1", false)]);
+    let merged = config_with(&[("kanban-v1", true), ("coordinator-v1", true)]);
     let flags = from_merged(&merged);
-    assert!(!flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
-    assert_eq!(flags.overrides().count(), 1);
+    assert!(flags.is_empty());
 }

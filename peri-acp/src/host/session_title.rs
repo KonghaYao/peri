@@ -607,10 +607,10 @@ pub(super) async fn rename(
         .load_session_meta(&id)
         .await
         .map_err(super::workspace::resource_error)?;
-    if super::prepared::board_managed_child(&meta)
-        || (meta.hidden && name.starts_with("workflow:board:"))
+    if super::prepared::retired_private_worker(&meta)
+        || (meta.hidden && peri_acp_types::thread::is_retired_worker_title(name))
     {
-        return Err(AcpError::new(-32010, "Board worker titles are reserved"));
+        return Err(AcpError::new(-32010, "Private worker titles are reserved"));
     }
     cfg.session_resources
         .update_session_meta(

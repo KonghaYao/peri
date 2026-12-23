@@ -67,11 +67,9 @@ fn blueprint_sequence_is_canonical() {
             "ToolSearch",
             // 第七组：Goal（Goal 在链最后）
             "Goal",
-            // 第八组：Coordinator（必须在链末过滤工具视图；Board 由外部 MCP 提供）
-            "Coordinator",
         ]
     );
-    assert_eq!(slots.len(), 18, "蓝本槽位恰 18 个");
+    assert_eq!(slots.len(), 17, "蓝本槽位恰 17 个");
 }
 
 fn slot_name(slot: &ChainSlot) -> &'static str {
@@ -93,7 +91,6 @@ fn slot_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::Mcp => "Mcp",
         ChainSlot::ToolSearch => "ToolSearch",
         ChainSlot::Goal => "Goal",
-        ChainSlot::Coordinator => "Coordinator",
     }
 }
 
@@ -119,43 +116,6 @@ fn default_config_produces_canonical_chain() {
             "SubAgentMiddleware",
             "ToolSearch",
         ]
-    );
-}
-
-/// `coordinator-v1` 的冻结策略停用 Todo 和普通子 Agent，Board 由 MCP 提供。
-#[test]
-fn board_flag_enabled_keeps_coordinator_at_chain_end() {
-    let mut ctx = super::base_context();
-    ctx.meta_harness_disabled.remove("CoordinatorMiddleware");
-    for slot in [ChainSlot::Todo, ChainSlot::SubAgent] {
-        ctx.meta_harness_disabled.insert(slot.name().to_owned());
-    }
-
-    let names = super::assemble_names(&ctx);
-    assert!(
-        !names.iter().any(|name| name == "TodoMiddleware"),
-        "flag 开启时 Todo 必须下线: {names:?}"
-    );
-    assert_eq!(
-        names.last().map(String::as_str),
-        Some("CoordinatorMiddleware"),
-        "Coordinator 必须在链末: {names:?}"
-    );
-    assert!(
-        !names.iter().any(|name| name == "BoardMiddleware"),
-        "Board 由 MCP 能力提供: {names:?}"
-    );
-
-    let tools = super::assemble_tool_names(&ctx);
-    assert!(
-        !tools.iter().any(|name| name == "mcp__board__task_create"),
-        "Board 只能经 MCP bridge 提供: {tools:?}"
-    );
-    assert!(
-        !tools
-            .iter()
-            .any(|name| name == "Agent" || name == "AgentResult"),
-        "Coordinator 不保留普通 Agent 派发入口: {tools:?}"
     );
 }
 

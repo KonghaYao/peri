@@ -18,7 +18,6 @@ checks = {
     'peri-acp/src/host/workspace.rs': [r'set_bg_registry\(self\.task_manager\(\)\)'],
     'peri-acp/src/host/workspace/session_environment.rs': [r'set_bg_registry\(self\.task_manager\(\)\)'],
     'peri-acp/src/host/workspace_workflow.rs': [r'set_bg_registry\(self\.task_manager\(\)\)'],
-    'peri-acp/src/host/requests/board.rs': [r'\bstd\s*::\s*fs\b', r'\brs_board\b', r'\bLocalBoard\b'],
 }
 failures = []
 for name, patterns in checks.items():
@@ -38,7 +37,8 @@ for base in ['peri-acp/src', 'peri-agent/src', 'peri-tui/src', 'peri-middlewares
         source = path.read_text()
         if re.search(r'\b(?:rs_board|LocalBoard|ClaimProof|KanbanStore)\b|kanban://snapshot', source):
             failures.append(f'{path.relative_to(root)}: direct board data access')
-for missing in ['mcp-packages/board', 'peri-middlewares/src/kanban', 'mcp-packages/kanban', 'peri-acp/src/host/requests/kanban.rs',
+for missing in ['peri-acp/src/host/requests/board.rs', 'peri-acp/src/host/board_consumer.rs',
+                'peri-middlewares/src/mcp/board.rs', 'peri-tui/src/kit/board.rs', 'mcp-packages/board', 'peri-middlewares/src/kanban', 'mcp-packages/kanban', 'peri-acp/src/host/requests/kanban.rs',
                 'peri-tui/src/kit/kanban_snapshot.rs', 'peri-tui/src/kit/panels/kanban.rs']:
     if (root / missing).exists():
         failures.append(f'{missing}: removed Board implementation returned')

@@ -10,29 +10,34 @@ async fn pump_accepts_only_structured_agent_events() {
     let (client, tx, mut rx) = AcpTuiClient::new(transport);
     client.lifecycle.force_stable("s1", false);
     client.spawn_pump(tx);
-    let event = json!({"type": "coordinator_mode", "value": {"active": true}});
+    let failure = |message: &str| {
+        json!(AcpEvent::AgentExecutionFailed {
+            message: message.into()
+        })
+    };
+    let event = failure("first");
     for params in [
         json!({"event": event}),
         json!({"sessionId": "s1"}),
         json!({"sessionId": "s1", "event": event.to_string()}),
-        json!({"sessionId": "s1", "event": ["coordinator_mode", {"active": true}]}),
+        json!({"sessionId": "s1", "event": ["agent_execution_failed", {"message": "first"}]}),
         json!({"sessionId": "s1", "event": event}),
-        json!({"sessionId": "s1", "event": {"type": "coordinator_mode", "value": {"active": false}}}),
+        json!({"sessionId": "s1", "event": failure("next")}),
     ] {
         server
             .send_notification("peri/agent_event", params)
             .await
             .expect("send event fixture");
     }
-    for expected in [true, false] {
+    for expected in ["first", "next"] {
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
                 .await
                 .expect("receive structured event"),
             Some(AcpNotification::AgentEvent {
                 session_id,
-                event: AcpEvent::CoordinatorMode { active },
-            }) if session_id == "s1" && active == expected
+                event: AcpEvent::AgentExecutionFailed { message },
+            }) if session_id == "s1" && message == expected
         ));
     }
     client.close();

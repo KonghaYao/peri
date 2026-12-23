@@ -2,7 +2,6 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
 
 /// Node → Rust 请求（agent 回调）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,21 +372,6 @@ pub enum AgentStatus {
     Skipped,
 }
 
-pub type BoardSessionCreated = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-
-/// Host-only authority for a single cold Board turn. The durable thread
-/// survives turns, while the execution guard and credentials never do.
-#[derive(Clone)]
-pub struct BoardWorker {
-    pub original_parent_id: String,
-    pub thread_id: String,
-    pub task_id: String,
-    pub resume: bool,
-    pub guard: Arc<dyn Send + Sync>,
-    pub progress: Arc<dyn Fn(&str) + Send + Sync>,
-    pub on_created: BoardSessionCreated,
-}
-
 /// Agent 回调执行器 trait（由 peri-acp 实现）
 #[async_trait]
 pub trait AgentExecutor: Send + Sync {
@@ -410,17 +394,6 @@ pub trait AgentExecutor: Send + Sync {
         _tools: Vec<Box<dyn crate::tools::BaseTool>>,
     ) -> AgentRunResult {
         self.execute(params).await
-    }
-
-    /// Board implementations must recover the same persisted worker on retry.
-    /// Stateless test executors can use the existing tool-aware entry point.
-    async fn execute_board(
-        &self,
-        params: AgentRunParams,
-        tools: Vec<Box<dyn crate::tools::BaseTool>>,
-        _worker: BoardWorker,
-    ) -> AgentRunResult {
-        self.execute_with_tools(params, tools).await
     }
 
     /// 本次执行实际解析到的硬上限与用量（宿主结算路径读取）。

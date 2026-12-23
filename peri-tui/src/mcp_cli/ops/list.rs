@@ -46,7 +46,6 @@ pub(super) fn scope_label(source: Option<&ConfigSource>) -> &'static str {
         Some(ConfigSource::Project(_)) => "project",
         Some(ConfigSource::Plugin) => "plugin",
         Some(ConfigSource::Builtin { .. }) => "builtin",
-        Some(ConfigSource::BoardStdio) => "board_stdio",
         Some(ConfigSource::Acp) => "acp",
         Some(ConfigSource::WorkspaceRemote) => "remote",
         None => "unknown",

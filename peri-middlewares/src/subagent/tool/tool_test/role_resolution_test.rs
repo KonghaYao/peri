@@ -42,7 +42,7 @@ async fn build_teams_project_role_loads_with_built_in_agents_disabled() {
             "Glob",
             "Write",
             "Bash",
-            "mcp__board__task_create",
+            "mcp__project__publish",
             "Agent",
         ]
         .into_iter()

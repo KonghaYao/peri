@@ -467,12 +467,12 @@ fn subagent(id: &str) -> TuiRenderUnit {
     })
 }
 
-/// Board worker 的任务面板数据层：collect_subagents 必须按 label 收集
+/// 子 Agent 的任务面板数据层：collect_subagents 必须按 label 收集
 /// 主会话 VIEW_MODELS 中的分组，并保留运行/失败终态。
 #[test]
 #[serial]
-fn collect_subagents_includes_board_worker_label_and_status() {
-    fn board_subagent(id: &str, label: &str, running: bool, is_error: bool) -> TuiRenderUnit {
+fn collect_subagents_includes_assignment_label_and_status() {
+    fn subagent(id: &str, label: &str, running: bool, is_error: bool) -> TuiRenderUnit {
         let mut unit = subagent(id);
         if let TuiRenderUnit::TuiSubAgentGroup(ref mut group) = unit {
             group.agent_name = label.to_string();
@@ -486,17 +486,17 @@ fn collect_subagents_includes_board_worker_label_and_status() {
     }
 
     let _vm = ViewModelsGuard::install(vec![
-        board_subagent("board-child-7", "Board #7 · inspector", true, false),
-        board_subagent("board-child-4", "Board #4 · reviewer", false, true),
+        subagent("child-7", "inspector · parser", true, false),
+        subagent("child-4", "reviewer · parser", false, true),
     ]);
     let view_models = VIEW_MODELS.state();
     let snapshot = view_models.read();
     let subagents = super::collect_subagents(&snapshot);
 
     assert_eq!(subagents.len(), 2);
-    assert_eq!(subagents[0].agent_name, "Board #7 · inspector");
+    assert_eq!(subagents[0].agent_name, "inspector · parser");
     assert!(subagents[0].is_running);
-    assert_eq!(subagents[1].agent_name, "Board #4 · reviewer");
+    assert_eq!(subagents[1].agent_name, "reviewer · parser");
     assert!(!subagents[1].is_running, "Stopped 后不得保持运行态");
     assert!(subagents[1].is_error, "失败终态必须保留");
 }

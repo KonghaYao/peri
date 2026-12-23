@@ -292,12 +292,6 @@ pub(super) async fn forward_notification(
                 warn!(error = %error, "kit ACP notifier: bridge closed, dropping interaction terminal");
             }
         }
-        AcpNotification::BoardChanged { session_id } => {
-            let event = wrap_with_session(AcpEventData::BoardChanged, session_id);
-            if let Err(error) = sink.send(event).await {
-                warn!(%error, "kit ACP notifier: bridge closed during Board invalidation");
-            }
-        }
         AcpNotification::HistoryCommitted { session_id, params } => {
             match crate::kit::history_window::HistoryCommitInfo::decode(&params) {
                 Some(info) => {

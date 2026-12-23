@@ -3,8 +3,7 @@ use serial_test::serial;
 
 use super::grid::GridSpec;
 use crate::kit::atoms::{
-    ACP_STATE, ACTIVE_SESSION_ID, COORDINATOR_ACTIVE, SESSION_RESTORING, VIEW_MODELS,
-    ViewModelsSnapshot,
+    ACP_STATE, ACTIVE_SESSION_ID, SESSION_RESTORING, VIEW_MODELS, ViewModelsSnapshot,
 };
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
 
@@ -21,14 +20,12 @@ fn mounted_message_area_keeps_latest_output_and_status_in_follow_view() {
         session: String,
         vms: ViewModelsSnapshot,
         acp: crate::kit::atoms::AcpStateSnapshot,
-        coordinator: bool,
         restoring: bool,
     }
     let saved = SavedAtoms {
         session: ACTIVE_SESSION_ID.state().read().clone(),
         vms: VIEW_MODELS.state().read().clone(),
         acp: ACP_STATE.state().read().clone(),
-        coordinator: COORDINATOR_ACTIVE.get(),
         restoring: SESSION_RESTORING.get(),
     };
     struct RestoreOnDrop(SavedAtoms);
@@ -37,17 +34,15 @@ fn mounted_message_area_keeps_latest_output_and_status_in_follow_view() {
             *ACTIVE_SESSION_ID.state().write() = self.0.session.clone();
             *VIEW_MODELS.state().write() = self.0.vms.clone();
             *ACP_STATE.state().write() = self.0.acp.clone();
-            COORDINATOR_ACTIVE.set(self.0.coordinator);
             SESSION_RESTORING.set(self.0.restoring);
         }
     }
     let _restore = RestoreOnDrop(saved);
 
-    *ACTIVE_SESSION_ID.state().write() = "board-follow-test".to_string();
+    *ACTIVE_SESSION_ID.state().write() = "follow-test".to_string();
     let mut acp = ACP_STATE.state().read().clone();
     acp.is_loading = true;
     *ACP_STATE.state().write() = acp;
-    COORDINATOR_ACTIVE.set(true);
     SESSION_RESTORING.set(false);
 
     let mut text = String::from("```text\n");
@@ -61,7 +56,7 @@ fn mounted_message_area_keeps_latest_output_and_status_in_follow_view() {
             duration_ms: None,
             text,
             reasoning: None,
-            message_id: Some("board-follow-test".to_string()),
+            message_id: Some("follow-test".to_string()),
             content_hash: 13,
         }
         .into(),

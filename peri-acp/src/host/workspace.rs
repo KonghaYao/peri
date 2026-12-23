@@ -1,7 +1,8 @@
 //! A session owns one verified execution environment and its resource lifetime.
 
-#[path = "workspace_board.rs"]
-mod board;
+#[cfg(test)]
+#[path = "consumer_startup_test_hook.rs"]
+pub(crate) mod consumer_startup_test_hook;
 
 #[path = "workspace_workflow.rs"]
 mod workflow;
@@ -18,14 +19,12 @@ use peri_acp_types::workspace::ResolvedWorkspace;
 pub(crate) use session_environment::SessionEnvironment;
 
 #[cfg(test)]
-pub(crate) use board::board_consumer_test_hook;
-
-#[cfg(test)]
 pub(crate) use session_environment::take_shutdown_observations;
 
 pub(crate) use session_environment::frozen_runtime_env;
 
-pub(crate) use session_environment::{configured_remote_workspace, workspace_is_remote};
+#[cfg(test)]
+pub(crate) use session_environment::workspace_is_remote;
 
 pub(crate) use session_environment::resource_error;
 
@@ -44,7 +43,7 @@ pub(crate) fn workspace_error(error: impl Into<anyhow::Error>) -> AcpError {
     let acp = AcpError::new(-32010, error.to_string());
     if matches!(
         error.downcast_ref::<FrozenSnapshotError>(),
-        Some(FrozenSnapshotError::BoardBindingRequired)
+        Some(FrozenSnapshotError::RetiredExecutionMode)
     ) {
         return view_only_error("unavailable", acp);
     }
@@ -67,8 +66,7 @@ pub(crate) async fn attach_consumers(
     environment: Option<&Arc<SessionEnvironment>>,
     frozen: &crate::session::executor::FrozenSessionData,
 ) -> Result<(), AcpError> {
-    let board_enabled = crate::session::coordinator_beta_enabled(frozen);
-    if let Err(error) = start_consumers(environment, frozen, board_enabled).await {
+    if let Err(error) = start_consumers(environment, frozen).await {
         // Undo the provisional registration. The caller owns environment shutdown
         // and decides whether to abandon a new thread or preserve existing history.
         if let Err(cleanup) = cfg.session_manager.close_session(session_id).await {
@@ -76,35 +74,19 @@ pub(crate) async fn attach_consumers(
         }
         return Err(error);
     }
-    // Do not activate Coordinator until both the builtin and its consumer are ready.
-    cfg.session_manager
-        .set_coordinator_beta_enabled(session_id, board_enabled);
     Ok(())
 }
 
 async fn start_consumers(
     environment: Option<&Arc<SessionEnvironment>>,
     frozen: &crate::session::executor::FrozenSessionData,
-    board_enabled: bool,
 ) -> Result<(), AcpError> {
+    #[cfg(test)]
+    if let Some(outcome) = consumer_startup_test_hook::take_outcome() {
+        return outcome.map_err(|error| AcpError::new(-32603, error));
+    }
     let Some(env) = environment else {
-        return if board_enabled {
-            Err(AcpError::new(
-                -32010,
-                "Coordinator requires a local Board consumer",
-            ))
-        } else {
-            Ok(())
-        };
-    };
-    let build = |wiring| {
-        crate::host::workflow_agent::create_session_executor(
-            &env.cfg,
-            &env.cwd,
-            &env.session_id,
-            frozen,
-            wiring,
-        )
+        return Ok(());
     };
     if !peri_acp_types::builtin_mcp::closed_capability_names(
         frozen
@@ -116,7 +98,13 @@ async fn start_consumers(
     .contains("workflow")
     {
         let (wiring, events) = env.workflow_wiring();
-        let executor = build(wiring);
+        let executor = crate::host::workflow_agent::create_session_executor(
+            &env.cfg,
+            &env.cwd,
+            &env.session_id,
+            frozen,
+            wiring,
+        );
         let (notifications, _) = tokio::sync::broadcast::channel(32);
         let runtime = Arc::new(peri_mcp_workflow::WorkflowRuntime::new(
             Arc::clone(&executor),
@@ -136,20 +124,6 @@ async fn start_consumers(
         env.start_workflow_consumer(executor)
             .await
             .map_err(|error| AcpError::new(-32603, error))?;
-    }
-    if board_enabled {
-        // Board contractor 作为父会话后台子运行展示在任务面板：事件必须回发父会话控制面。
-        let executor = build(env.board_wiring());
-        let started = env
-            .start_board_consumer(executor)
-            .await
-            .map_err(|error| AcpError::new(-32603, error))?;
-        if !started {
-            return Err(AcpError::new(
-                -32010,
-                "Coordinator Board consumer is unavailable",
-            ));
-        }
     }
     Ok(())
 }

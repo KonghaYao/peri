@@ -207,7 +207,7 @@ pub(super) async fn prepare_existing_with_context(
             Some(adoption) => adoption.prepared,
             None => PreparedSessionInputs::prepare_restore(cfg, &cwd, &persisted)?,
         };
-        prepared.workspace_root = Some(workspace.root.clone());
+
         prepared.session_mcp_servers = effective_servers;
         prepared.restrict_restored_child(cfg, id).await?;
         let frozen = prepared
@@ -239,11 +239,6 @@ pub(super) async fn prepare_existing_with_context(
         if let Err(error) =
             workspace::attach_consumers(local, id, environment.as_ref(), &frozen).await
         {
-            let error = if crate::session::coordinator_beta_enabled(&frozen) {
-                view_only_error("unavailable", error)
-            } else {
-                error
-            };
             return Err(shutdown_bootstrapped_environment(environment, error).await);
         }
         Ok(RestoreOutcome::Publish {
@@ -507,7 +502,7 @@ pub(crate) async fn handle_metadata(
     }
     if history {
         // The generic offline export includes tool bodies and inherited
-        // context. A Board task must go through the scoped read projection.
+        // context. Retired private tasks cannot use the ordinary history view.
         if !host::history_window::child::generic_history_allowed(
             cfg.session_resources.as_ref(),
             &meta,
@@ -713,15 +708,7 @@ pub(crate) async fn handle_load(
     )
     .await;
     // 进程内/测试入口与生产 load 保持同一 attach 语义：宿主仍激活时补发模式。
-    if let Some(mode) = cfg.session_manager.coordinator_mode_for(req_session_id) {
-        notify::send_coordinator_mode_event(
-            transport,
-            req_session_id,
-            &session_caps,
-            mode.is_active(),
-        )
-        .await;
-    }
+
     // 与 session/new 同构（决策 B 扩展）：恢复会话同样预热 MCP skill
     // 发现——stdio 宿主 session/resume 后无需等首 turn before_agent
     // 装配即有 mcp 命令（广播首发无 mcp 条目属预期，发现完成经注册表
@@ -772,10 +759,7 @@ pub(crate) async fn handle_resume(
         cfg.stdio_command_filter,
     )
     .await;
-    if let Some(mode) = cfg.session_manager.coordinator_mode_for(req_session_id) {
-        notify::send_coordinator_mode_event(transport, req_session_id, &caps, mode.is_active())
-            .await;
-    }
+
     super::super::prewarm_session_mcp_discovery(cfg, req_session_id);
 
     let resp = super::resume_response(cfg);

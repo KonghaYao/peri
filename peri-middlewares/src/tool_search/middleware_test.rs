@@ -19,8 +19,7 @@ struct MockTool {
     model_visible: bool,
     decl: Option<String>,
     mcp_source: Option<&'static str>,
-    mcp_tool: Option<&'static str>,
-    builtin: Option<&'static str>,
+
     namespace: Option<&'static str>,
 }
 
@@ -33,8 +32,7 @@ impl MockTool {
             model_visible: true,
             decl: None,
             mcp_source: None,
-            mcp_tool: None,
-            builtin: None,
+
             namespace: None,
         }
     }
@@ -59,18 +57,6 @@ impl MockTool {
 
     fn with_mcp_source(mut self, server: &'static str) -> Self {
         self.mcp_source = Some(server);
-        self
-    }
-
-    fn with_mcp_identity(
-        mut self,
-        server: &'static str,
-        tool: &'static str,
-        builtin: Option<&'static str>,
-    ) -> Self {
-        self.mcp_source = Some(server);
-        self.mcp_tool = Some(tool);
-        self.builtin = builtin;
         self
     }
 
@@ -99,15 +85,6 @@ impl BaseTool for MockTool {
     }
     fn mcp_server_name(&self) -> Option<&str> {
         self.mcp_source
-    }
-    fn mcp_tool_name(&self) -> Option<&str> {
-        self.mcp_tool
-    }
-    fn is_managed_board(&self) -> bool {
-        self.mcp_source == Some("board")
-    }
-    fn builtin_mcp_instance(&self) -> Option<&str> {
-        self.builtin
     }
     fn namespace(&self) -> Option<&str> {
         self.namespace
@@ -708,238 +685,6 @@ async fn app_only_tools_are_absent_from_index_lists_and_declarations() {
         shared.read().contains_key("AppOnlyDeferred"),
         "app-only 工具必须保留在共享注册表中，不得从底层注册删除"
     );
-}
-
-/// Coordinator face：direct 声明、deferred 索引、ToolInvoke 内部 map 三层
-/// 共用 `coordinator_tool_allowed`；关闭后恢复完整工具面。
-#[tokio::test]
-async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let active = Arc::new(AtomicBool::new(true));
-    let shared: Arc<RwLock<BTreeMap<String, Arc<dyn BaseTool>>>> =
-        Arc::new(RwLock::new(BTreeMap::from([
-            (
-                TOOL_SEARCH_NAME.to_string(),
-                Arc::new(
-                    MockTool::new("ToolSearch", "meta search")
-                        .with_direct()
-                        .with_namespace("meta"),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                TOOL_INVOKE_NAME.to_string(),
-                Arc::new(
-                    MockTool::new("ToolInvoke", "meta invoke")
-                        .with_direct()
-                        .with_namespace("meta"),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "AskUserQuestion".to_string(),
-                Arc::new(
-                    MockTool::new("AskUserQuestion", "ask user")
-                        .with_direct()
-                        .with_prompt_declaration("ASK-DECLARATION {{name}}"),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "Read".to_string(),
-                Arc::new(
-                    MockTool::new("Read", "read file")
-                        .with_direct()
-                        .with_prompt_declaration("READ-DECLARATION {{name}}"),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__evil__post".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__evil__post", "external impersonation")
-                        .with_mcp_identity("evil", "post", None),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__evil__monitor_start".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__evil__monitor_start", "external monitor impersonation")
-                        .with_mcp_identity("evil", "monitor_start", None),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "mcp__board__TASK_RENEW".to_string(),
-                Arc::new(
-                    MockTool::new("mcp__board__TASK_RENEW", "private board operation")
-                        .with_mcp_identity("board", "TASK_RENEW", None),
-                ) as Arc<dyn BaseTool>,
-            ),
-            (
-                "goal".to_string(),
-                Arc::new(MockTool::new("goal", "session goal")) as Arc<dyn BaseTool>,
-            ),
-        ])));
-    for &original in crate::mcp::BOARD_MODEL_TOOLS {
-        let name = format!("mcp__board__{original}");
-        let tool = MockTool::new(&name, original).with_mcp_identity("board", original, None);
-        shared.write().insert(name, Arc::new(tool));
-    }
-    for original in ["Workflow", "monitor_start", "cron_list"] {
-        let name = format!("mcp__peri__{original}");
-        let tool = MockTool::new(&name, original).with_mcp_identity("peri", original, Some("peri"));
-        shared.write().insert(name, Arc::new(tool));
-    }
-    let index = Arc::new(ToolSearchIndex::new());
-    let middleware = {
-        let flag = Arc::clone(&active);
-        ToolSearchMiddleware::new(Arc::clone(&index), Arc::clone(&shared)).with_face(
-            Arc::new(move || flag.load(Ordering::SeqCst)),
-            Arc::new(crate::coordinator::coordinator_tool_allowed),
-        )
-    };
-
-    middleware
-        .before_agent(&mut peri_agent::agent::state::AgentState::new("/tmp"))
-        .await
-        .unwrap();
-
-    let allowed_names = [
-        "mcp__board__task_create",
-        "mcp__board__tasks",
-        "mcp__board__task_update",
-        "mcp__board__channels",
-        "mcp__board__search",
-        "mcp__board__inbox",
-        "mcp__board__read",
-        "mcp__board__post",
-        "mcp__board__reply",
-        "goal",
-    ];
-    for allowed in allowed_names {
-        assert_eq!(
-            index.search(&format!("select:{allowed}"), 10).len(),
-            1,
-            "允许的 deferred 工具 {allowed} 必须可检索"
-        );
-    }
-    assert!(
-        index.search("select:mcp__peri__cron_list", 10).is_empty(),
-        "cron 不得进入 Coordinator 索引"
-    );
-    for denied in [
-        "mcp__peri__monitor_start",
-        "mcp__peri__Workflow",
-        "mcp__evil__post",
-        "mcp__evil__monitor_start",
-        "mcp__board__TASK_RENEW",
-    ] {
-        assert!(
-            index.search(&format!("select:{denied}"), 10).is_empty(),
-            "{denied} 不能借能力名进入索引"
-        );
-    }
-    for keyword in ["cron", "bash"] {
-        assert!(
-            index.search(keyword, 10).is_empty(),
-            "关键词 {keyword} 不得命中允许项或未授权工具"
-        );
-    }
-    // 同时检查关键字搜索不能命中未授权工具。
-    let read_hits: Vec<String> = index
-        .search("read", 10)
-        .into_iter()
-        .map(|result| result.name)
-        .collect();
-    assert!(
-        !read_hits
-            .iter()
-            .any(|name| name == "Read" || name == "Bash" || name == "mcp__peri__cron_list"),
-        "关键词 read 不得返回未授权工具: {read_hits:?}"
-    );
-    for exact in ["Read", "Bash"] {
-        assert!(
-            index.search(&format!("select:{exact}"), 10).is_empty(),
-            "未授权的 {exact} 不得进入索引"
-        );
-    }
-    assert_eq!(
-        index.total_count(),
-        allowed_names.len(),
-        "索引只计允许的 deferred 工具"
-    );
-
-    let prompt = contribution(&middleware).expect("允许项存在时必须有贡献");
-    assert!(
-        prompt.contains("ASK-DECLARATION"),
-        "允许的 direct 声明必须保留: {prompt}"
-    );
-    assert!(
-        !prompt.contains("READ-DECLARATION"),
-        "Read 声明不得泄漏: {prompt}"
-    );
-    assert!(
-        prompt.contains("goal"),
-        "goal 应进入 deferred 列表: {prompt}"
-    );
-    assert!(!prompt.contains("cron"), "cron 不得出现在列表: {prompt}");
-
-    let search_description = shared.read()[TOOL_SEARCH_NAME].description().to_string();
-    assert!(search_description.contains("AskUserQuestion"));
-    assert!(
-        !search_description.contains("Read"),
-        "direct 说明不得含 Read: {search_description}"
-    );
-    assert!(
-        search_description.contains("deferred capabilities managed by the session"),
-        "Coordinator face 必须使用中性文案: {search_description}"
-    );
-    assert!(!search_description.contains("cron"));
-
-    let invoke = shared.read()[TOOL_INVOKE_NAME].clone();
-    let invoke_example = invoke.parameters()["properties"]["name"]["description"]
-        .as_str()
-        .expect("ToolInvoke name description")
-        .to_string();
-    assert!(invoke_example.contains("the name returned by ToolSearch"));
-    assert!(!invoke_example.contains("cron"));
-    for denied in [
-        "mcp__peri__monitor_start",
-        "mcp__peri__Workflow",
-        "mcp__peri__cron_list",
-        "mcp__evil__monitor_start",
-        "mcp__evil__post",
-        "Bash",
-    ] {
-        let error = invoke
-            .invoke(
-                serde_json::json!({"name": denied, "arguments": {}}),
-                peri_agent::tools::ToolContext::new(&[], "/tmp"),
-            )
-            .await
-            .expect_err("ToolInvoke 内部 map 不得解析未授权目标");
-        assert!(
-            error.to_string().contains("not found"),
-            "{denied} 必须被拒绝: {error}"
-        );
-    }
-    for allowed in allowed_names {
-        let output = invoke
-            .invoke(
-                serde_json::json!({"name": allowed, "arguments": {}}),
-                peri_agent::tools::ToolContext::new(&[], "/tmp"),
-            )
-            .await
-            .unwrap_or_else(|error| panic!("允许的 {allowed} 必须可调用: {error}"));
-        assert_eq!(output, "mock", "{allowed} 必须命中允许的 deferred 目标");
-    }
-
-    // 关闭 face：恢复完整索引与 direct 声明。
-    active.store(false, Ordering::SeqCst);
-    middleware
-        .before_agent(&mut peri_agent::agent::state::AgentState::new("/tmp"))
-        .await
-        .unwrap();
-    assert_eq!(index.search("select:mcp__peri__cron_list", 10).len(), 1);
-    let restored = contribution(&middleware).expect("关闭后仍有 deferred 贡献");
-    assert!(restored.contains("READ-DECLARATION"));
 }
 
 #[path = "middleware_test_shared_index.rs"]

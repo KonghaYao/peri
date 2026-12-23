@@ -25,7 +25,6 @@ use parking_lot::Mutex;
 use peri_acp_types::builtin_mcp;
 use thiserror::Error;
 
-use peri_acp_types::plugin::BoardStdio;
 use peri_mcp_cron::CronScheduler;
 use peri_mcp_workflow::WorkflowInstanceInput;
 use peri_mcp_workspace::{WorkspaceInstanceInput, WorkspaceResourcesInput};
@@ -71,12 +70,6 @@ impl Debug for CronInstanceInput {
 pub struct BuiltinInstanceContext {
     /// host 单 cwd：`artifact` 实例的相对路径解析根。不支持多 cwd。
     pub cwd: String,
-    /// The trusted host binding is the only source of project and caller identity.
-    pub board: Option<BoardStdio>,
-    /// Restrictions follow the issuing pool, including across Workspace reconnection.
-    pub board_children: builtin_mcp::BoardChildren,
-    /// 本会话绑定远端 / Vault 执行环境，禁止启动本地 Board。
-    pub workspace_remote: bool,
     /// `cron` 实例输入；`None` = 未提供（`cron` 实例不可装配，见 [`Self::instance_input_ready`]）。
     pub cron: Option<CronInstanceInput>,
     /// `workflow` 实例输入（会话装配注入的运行时槽位，见
@@ -121,8 +114,6 @@ impl Debug for BuiltinInstanceContext {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("BuiltinInstanceContext");
         debug.field("cwd", &self.cwd);
-        debug.field("board_bound", &self.board.is_some());
-        debug.field("workspace_remote", &self.workspace_remote);
         debug
             .field("skills_face_closed", &self.skills_face_closed)
             .finish_non_exhaustive()
@@ -135,10 +126,7 @@ impl BuiltinInstanceContext {
     pub fn new(cwd: impl Into<String>) -> Self {
         let cwd = cwd.into();
         Self {
-            board: None,
-            board_children: builtin_mcp::BoardChildren::default(),
             cwd,
-            workspace_remote: false,
             cron: None,
             workflow: None,
             workspace: None,
@@ -146,29 +134,6 @@ impl BuiltinInstanceContext {
             closed: BTreeSet::new(),
             skills_face_closed: false,
         }
-    }
-
-    /// Bind one view of a host-managed project. A cwd alone never grants access.
-    #[must_use]
-    pub fn with_board(mut self, input: BoardStdio) -> Self {
-        self.board = Some(input);
-        self
-    }
-
-    /// Only a host-selected local workspace can run the sidecar.
-    pub(crate) fn board_stdio(&self) -> Option<&BoardStdio> {
-        self.board.as_ref().filter(|_| {
-            !self.workspace_remote
-                && !self.closed.contains("board")
-                && !super::capability_closed("workspace", &self.closed)
-        })
-    }
-
-    /// 标记本会话绑定远端 / Vault 执行环境；board 不可装配。
-    #[must_use]
-    pub fn with_workspace_remote(mut self, remote: bool) -> Self {
-        self.workspace_remote = remote;
-        self
     }
 
     /// 提供 `cron` 实例输入。

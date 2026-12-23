@@ -350,11 +350,7 @@ pub(super) fn preferred_name(spec: &AcpMcpServerSpec) -> String {
     } else {
         name
     };
-    if crate::mcp::board::reserved(preferred) {
-        "acp-board".to_owned()
-    } else {
-        preferred.to_owned()
-    }
+    preferred.to_owned()
 }
 
 /// 注册入站路由；返回 false 表示会话已关闭或 `serverId` 已被占用

@@ -18,7 +18,6 @@ impl SessionEnvironment {
         (
             Wiring {
                 progress: Some(progress),
-                broker: None,
                 profile: ExecutionProfile::default(),
             },
             events,

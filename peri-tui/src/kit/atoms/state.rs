@@ -488,12 +488,6 @@ pub static MEMORY_LIST: AtomStatic<Vec<MemoryEntry>> = AtomStatic::new(Vec::new)
 pub static TODO_ITEMS: AtomStatic<Vec<crate::kit::message_area::TodoItem>> =
     AtomStatic::new(Vec::new);
 
-/// 当前会话是否开启 Coordinator 模式（由 `coordinator-v1` beta flag 决定）。
-///
-/// 由 `peri/agent_event` 的 CoordinatorMode 投影写入；会话边界重置为 false。
-/// 激活后在消息区与输入框之间展示 Board。
-pub static COORDINATOR_ACTIVE: AtomStatic<bool> = AtomStatic::new(|| false);
-
 pub static OPEN_PANELS: AtomStatic<Vec<PanelKind>> = AtomStatic::new(Vec::new);
 pub static ACTIVE_PANEL: AtomStatic<Option<PanelKind>> = AtomStatic::new(|| None);
 /// §6.7 subagent 详情 pane 的选中 agent id——焦点在 `TuiSubAgentGroup` 上按

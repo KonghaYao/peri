@@ -1,4 +1,4 @@
-//! 每个待测请求只允许一次 Board consumer 启动。并发请求和派生任务仍走原路径。
+//! 每个待测请求只允许一次 consumer 启动。并发请求和派生任务仍走原路径。
 
 use std::cell::Cell;
 use std::future::Future;
@@ -9,26 +9,26 @@ tokio::task_local! {
     static STARTUP: Cell<Option<Startup>>;
 }
 
-pub(crate) async fn with_board_startup<F: Future>(outcome: Startup, request: F) -> F::Output {
+pub(crate) async fn with_consumer_startup<F: Future>(outcome: Startup, request: F) -> F::Output {
     STARTUP
         .scope(Cell::new(Some(outcome)), async {
             let result = request.await;
             assert!(
                 STARTUP.with(Cell::take).is_none(),
-                "request never reached Board consumer startup"
+                "request never reached consumer startup"
             );
             result
         })
         .await
 }
 
-pub(crate) fn active() -> bool {
+fn active() -> bool {
     STARTUP.try_with(|_| ()).is_ok()
 }
 
 pub(super) fn take_outcome() -> Option<Startup> {
     STARTUP
-        .try_with(|slot| slot.take().expect("duplicate Board consumer startup"))
+        .try_with(|slot| slot.take().expect("duplicate consumer startup"))
         .ok()
 }
 
@@ -42,8 +42,8 @@ async fn concurrent_requests_cannot_consume_each_others_outcomes() {
         take_outcome()
     };
     let (failed, started, ordinary) = tokio::join!(
-        with_board_startup(Err("injected"), request()),
-        with_board_startup(Ok(()), request()),
+        with_consumer_startup(Err("injected"), request()),
+        with_consumer_startup(Ok(()), request()),
         async {
             barrier.wait().await;
             assert!(!active());
@@ -57,15 +57,15 @@ async fn concurrent_requests_cannot_consume_each_others_outcomes() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "request never reached Board consumer startup")]
+#[should_panic(expected = "request never reached consumer startup")]
 async fn skipped_startup_cannot_pass_as_injected_failure() {
-    with_board_startup(Err("injected"), async {}).await;
+    with_consumer_startup(Err("injected"), async {}).await;
 }
 
 #[tokio::test]
-#[should_panic(expected = "duplicate Board consumer startup")]
+#[should_panic(expected = "duplicate consumer startup")]
 async fn repeated_startup_cannot_fall_through_to_success() {
-    with_board_startup(Ok(()), async {
+    with_consumer_startup(Ok(()), async {
         assert_eq!(take_outcome(), Some(Ok(())));
         let _ = take_outcome();
     })
@@ -76,7 +76,7 @@ async fn repeated_startup_cannot_fall_through_to_success() {
 async fn cancelling_a_pending_request_drops_its_outcome() {
     tokio::select! {
         biased;
-        () = with_board_startup(Err("cancelled"), async {
+        () = with_consumer_startup(Err("cancelled"), async {
             assert!(active());
             std::future::pending::<()>().await;
         }) => unreachable!(),

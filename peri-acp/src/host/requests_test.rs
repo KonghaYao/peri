@@ -737,9 +737,6 @@ mod skill_resources;
 #[path = "requests_cron_test.rs"]
 mod cron_tests;
 
-#[path = "requests/board_endpoint_test.rs"]
-mod board_endpoint_tests;
-
 #[path = "requests/publication_cleanup_test.rs"]
 mod publication_cleanup_tests;
 

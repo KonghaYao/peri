@@ -83,9 +83,6 @@ impl McpClientPool {
             }
             .to_string()
         })?;
-        if instance == "board" && !crate::mcp::board::trusted(&handle) {
-            return Err("Board requires a trusted rs-board stdio connection".to_owned());
-        }
         if !matches!(handle.status, ClientStatus::Connected) || handle.peer.is_none() {
             let status = if matches!(handle.status, ClientStatus::Connected) {
                 ClientStatus::Disconnected

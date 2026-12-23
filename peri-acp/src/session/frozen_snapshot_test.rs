@@ -12,7 +12,6 @@ fn make_frozen() -> FrozenSessionData {
     section_overrides.insert("persona".to_string(), Arc::<str>::from("custom persona"));
     let mut disabled_middlewares = HashSet::new();
     disabled_middlewares.insert("web".to_string());
-    // 与构造期一致：coordinator-v1 = on 时默认下线 Todo，恢复重放策略才是幂等的。
     disabled_middlewares.insert("TodoMiddleware".to_string());
     disabled_middlewares.insert("SubAgentMiddleware".to_string());
     let context = peri_agent::session::FrozenContext {
@@ -33,22 +32,13 @@ fn make_frozen() -> FrozenSessionData {
             prediction_enabled: false,
         },
         // beta flag 冻结值：随快照持久化，恢复后不重读配置（用合成 id 锁往返语义）。
-        beta_flags: peri_acp_types::beta_flags::BetaFlags::from_values([
-            (
-                SNAPSHOT_FLAG.to_string(),
-                peri_acp_types::beta_flags::BetaFlagValue {
-                    enabled: true,
-                    origin: peri_acp_types::beta_flags::BetaFlagOrigin::Workspace,
-                },
-            ),
-            (
-                peri_acp_types::beta_flags::COORDINATOR_V1.to_string(),
-                peri_acp_types::beta_flags::BetaFlagValue {
-                    enabled: true,
-                    origin: peri_acp_types::beta_flags::BetaFlagOrigin::Global,
-                },
-            ),
-        ]),
+        beta_flags: peri_acp_types::beta_flags::BetaFlags::from_values([(
+            SNAPSHOT_FLAG.to_string(),
+            peri_acp_types::beta_flags::BetaFlagValue {
+                enabled: true,
+                origin: peri_acp_types::beta_flags::BetaFlagOrigin::Workspace,
+            },
+        )]),
         builtin_assembly_mode: peri_acp_types::builtin_mcp::BuiltinAssemblyMode::LegacyInstances,
         // H3：冻结运行环境随快照持久化。
         runtime_env: Some(peri_acp_types::frozen::FrozenRuntimeEnv {
@@ -212,12 +202,6 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
     // V1 旧 blob 缺 beta_flags 键 → 空投影（一切按 false），不按当前配置重建。
     assert!(restored.v2_frozen().beta_flags.is_empty());
     assert!(!restored.v2_frozen().beta_flags.is_enabled(SNAPSHOT_FLAG));
-    // 恢复必须按持久化的 flag（缺失 = off）重放 board 默认装配：旧快照没有
-    // 对应关闭项，若原样恢复会同时装配 Board 与 Todo。
-    let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("board"), "{disabled:?}");
-    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(!crate::session::coordinator_beta_enabled(&restored));
     // 旧 blob 缺行为策略键 → 两者按开关引入前的行为默认开启。
     assert!(
         restored.meta_harness().session_title_enabled,
@@ -227,79 +211,6 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
         restored.meta_harness().prediction_enabled,
         "旧冻结块缺键 = 预测开启"
     );
-}
-
-/// coordinator-v1 冻结值随快照恢复：flag-on 时重放 Todo 默认关闭，显式关闭仍然优先。
-#[test]
-fn restored_flag_on_snapshot_applies_board_policy_and_keeps_explicit_disables() {
-    let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
-    let restored = crate::session::frozen_snapshot::decode_frozen_snapshot(&raw).unwrap();
-    let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
-    assert!(!disabled.contains("board"), "{disabled:?}");
-    assert!(!disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(crate::session::coordinator_beta_enabled(&restored));
-
-    // MetaHarness 显式关闭优先：flag 开启也不得把 Coordinator 拉回链上。
-    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    value["data"]["meta_harness"]["disabled_middlewares"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!("CoordinatorMiddleware"));
-    let explicitly_closed =
-        crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()).unwrap();
-    let disabled = &explicitly_closed.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
-    assert!(!crate::session::coordinator_beta_enabled(
-        &explicitly_closed
-    ));
-}
-
-/// flag 缺失的旧快照：恢复按 off 处理，不得把 Board 重新拉回链上。
-#[test]
-fn restored_old_snapshot_without_board_flag_stays_off() {
-    let raw = r#"{"version":1,"data":{
-        "system_prompt":"system-v1",
-        "claude_md":"claude-v1",
-        "claude_local_md":null,
-        "skill_summary":"skills-v1",
-        "date":"2026-09-01",
-        "language":null,
-        "meta_harness":{"section_overrides":{},"disabled_middlewares":[],"built_in_subagents_enabled":true}
-    }}"#;
-    let restored =
-        crate::session::frozen_snapshot::decode_frozen_snapshot(raw).expect("旧 V1 blob 必须可读");
-    assert!(restored.v2_frozen().beta_flags.is_empty());
-    let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("board"), "{disabled:?}");
-    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(!crate::session::coordinator_beta_enabled(&restored));
-}
-
-/// 显式 off 的旧快照与缺键同样处理：恢复后仍是关闭态，不升级为 on。
-#[test]
-fn restored_old_snapshot_with_explicit_board_off_stays_off() {
-    let raw = r#"{"version":1,"data":{
-        "system_prompt":"system-v1",
-        "claude_md":"claude-v1",
-        "claude_local_md":null,
-        "skill_summary":"skills-v1",
-        "date":"2026-09-01",
-        "language":null,
-        "meta_harness":{"section_overrides":{},"disabled_middlewares":[],"built_in_subagents_enabled":true},
-        "beta_flags":{"overrides":{"coordinator-v1":{"enabled":false,"origin":"Global"}}}
-    }}"#;
-    let restored =
-        crate::session::frozen_snapshot::decode_frozen_snapshot(raw).expect("旧 V1 blob 必须可读");
-    assert!(!restored
-        .v2_frozen()
-        .beta_flags
-        .is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
-    let disabled = &restored.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("board"), "{disabled:?}");
-    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(!crate::session::coordinator_beta_enabled(&restored));
 }
 
 #[test]
@@ -445,35 +356,51 @@ fn frozen_assembly_mode_survives_restore_and_old_snapshots_keep_v4_identity() {
 }
 
 #[test]
-fn board_off_keeps_coordinator_off_after_restore() {
-    let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
-    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    value["data"]["meta_harness"]["disabled_middlewares"] = serde_json::json!(["board"]);
-    let restored =
-        crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()).unwrap();
-    assert!(!crate::session::board_capability_enabled(&restored));
-    assert!(!crate::session::coordinator_beta_enabled(&restored));
-}
-
-#[test]
-fn legacy_or_unknown_coordinator_backend_is_read_only() {
-    let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
-    for flag in ["coordinator-v1", "kanban-v1"] {
-        for protocol in [None, Some(1), Some(3)] {
-            let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-            let data = &mut value["data"];
-            data["beta_flags"]["overrides"] = serde_json::json!({
-                (flag): {"enabled":true,"origin":"Global"}
-            });
-            if let Some(version) = protocol {
-                data["board_protocol"] = serde_json::json!(version);
-            } else {
-                data.as_object_mut().unwrap().remove("board_protocol");
-            }
-            assert!(matches!(
-                crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()),
-                Err(FrozenSnapshotError::BoardBindingRequired)
-            ));
+fn retired_snapshots_use_the_frozen_effective_policy() {
+    let ordinary = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&ordinary).unwrap();
+    assert!(raw["data"].get("board_protocol").is_none());
+    for (flag, protocol, disabled, read_only) in [
+        ("kanban-v1", None, vec![], true),
+        ("coordinator-v1", None, vec![], true),
+        ("coordinator-v1", Some(1), vec!["board"], true),
+        ("coordinator-v1", Some(2), vec!["TodoMiddleware"], true),
+        (
+            "coordinator-v1",
+            Some(2),
+            vec!["CoordinatorMiddleware", "board", "SubAgentMiddleware"],
+            false,
+        ),
+        (
+            "coordinator-v1",
+            Some(2),
+            vec!["workspace", "TodoMiddleware"],
+            false,
+        ),
+    ] {
+        let mut old = raw.clone();
+        old["data"]["beta_flags"]["overrides"][flag] =
+            serde_json::json!({"enabled": true, "origin": "Global"});
+        old["data"]["board_protocol"] = serde_json::json!(protocol);
+        old["data"]["meta_harness"]["disabled_middlewares"] = serde_json::json!(disabled);
+        let decoded = crate::session::frozen_snapshot::decode_frozen_snapshot(&old.to_string());
+        if read_only {
+            assert!(
+                matches!(decoded, Err(FrozenSnapshotError::RetiredExecutionMode)),
+                "{flag} {protocol:?}"
+            );
+        } else {
+            let restored = decoded.unwrap();
+            let kept = &restored.meta_harness().disabled_middlewares;
+            assert_eq!(
+                kept.contains("TodoMiddleware"),
+                disabled.contains(&"TodoMiddleware")
+            );
+            assert_eq!(
+                kept.contains("SubAgentMiddleware"),
+                disabled.contains(&"SubAgentMiddleware")
+            );
+            assert!(!restored.v2_frozen().beta_flags.is_enabled(flag));
         }
     }
 }

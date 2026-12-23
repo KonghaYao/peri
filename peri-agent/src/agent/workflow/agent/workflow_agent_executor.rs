@@ -2,7 +2,6 @@
 
 use super::{execution, result};
 use peri_acp_types::skills::SkillToolAccess;
-use peri_acp_types::workflow::BoardWorker;
 pub(super) use std::fmt::{self, Debug, Formatter};
 pub(super) use std::sync::Arc;
 
@@ -19,7 +18,7 @@ pub(super) use peri_acp_types::workflow::AgentRunResult;
 pub(super) use peri_acp_types::workflow::ProgressEvent;
 pub(super) use tracing::{debug, warn};
 
-pub(super) use crate::agent::profile::{ChildAdmit, ExecutionProfile};
+pub(super) use crate::agent::profile::ExecutionProfile;
 pub(super) use crate::agent::token::ContextBudget;
 pub(super) use crate::agent::workflow::factory::{
     WorkflowAgentFactory, WorkflowAgentPromptBuilder, WorkflowModelFactory, WorkflowPublishHook,
@@ -251,7 +250,6 @@ impl WorkflowAgentExecutor {
         &self,
         params: AgentRunParams,
         extra_tools: Vec<Box<dyn crate::tools::BaseTool>>,
-        worker: Option<BoardWorker>,
     ) -> AgentRunResult {
         debug!(
             agent_id = params.agent_id,
@@ -318,7 +316,7 @@ impl WorkflowAgentExecutor {
             self.ctx.progress_tx.clone(),
             self.ctx.langfuse_event_handler.clone(),
         );
-        let event_handler = observation.handler_for(worker.as_ref());
+        let event_handler = observation.handler();
 
         // ── compact 配置 ──
         // 与主 agent builder 模式一致。必须在 model_factory 调用前构建 context_budget。
@@ -469,13 +467,7 @@ impl WorkflowAgentExecutor {
         // `combine_system_prompt_with_dynamic` 组合、分隔符与 reserved marker
         // 校验由收集器/组合边界负责，不再手工拼接；Skills 在 `before_agent`
         // 生成的贡献因此不再被提前收集漏掉。
-        let mut execution = match execution::WorkflowExecution::prepare(
-            &self.ctx,
-            &params,
-            worker.as_ref(),
-        )
-        .await
-        {
+        let execution = match execution::WorkflowExecution::prepare(&self.ctx, &params).await {
             Ok(execution) => execution,
             Err(detail) => {
                 return AgentRunResult::Dead {
@@ -528,62 +520,7 @@ impl WorkflowAgentExecutor {
         // The child exists durably. Arm settlement before any fallible
         // admission so cancellation cannot strand an active hidden child.
         let mut child_settlement = execution.settlement(Arc::clone(&session));
-        // Full subagent events include tool arguments, reasoning, and the
-        // private thread UUID. Board exposes only its filtered projections,
-        // including when another coordinator takes the next assignment.
-        let publish_hook = self
-            .ctx
-            .profile
-            .publication
-            .clone()
-            .filter(|_| worker.is_none());
-        if self.ctx.profile.child.admit == ChildAdmit::Board {
-            let registration = worker
-                .as_ref()
-                .filter(|worker| !worker.resume)
-                .map_or(Ok(()), |worker| (worker.on_created)(&execution.parent_id))
-                .and_then(|_| {
-                    mcp_pool
-                        .as_ref()
-                        .ok_or_else(|| "Board child requires a local MCP pool".to_owned())
-                })
-                .and_then(|pool| pool.register_board_child(&session_id));
-            if let Err(detail) = registration {
-                let closed = close_session_scope(&session, &session_id).await;
-                child_settlement.settle(AgentStatus::Error).await;
-                let result = AgentRunResult::Dead {
-                    scope_close_incomplete: !closed,
-                    reason: Some("execution-blocked".into()),
-                    detail: Some(detail),
-                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
-                    token_count: observation.snapshot().reported_output_tokens(),
-                };
-                // This run never reaches v2 context construction, so no turn
-                // exists yet; a fresh binding still gives the failure pair a
-                // consistent child origin for the task panel.
-                if let (Some(hook), Some(parent_session_id)) =
-                    (publish_hook, self.ctx.session_id.clone())
-                {
-                    let binding = session.start_turn().execution_binding();
-                    let mut events = ChildSubagentEvents::new(
-                        hook,
-                        parent_session_id,
-                        ChildEventStream::new(session_id.clone(), binding.clone()),
-                        UnstampedEvent::new(
-                            binding.turn_id.to_string(),
-                            session_id.clone(),
-                            None,
-                            EventDeliveryClass::Critical,
-                        ),
-                        subagent_agent_name(&params),
-                        session_id.clone(),
-                    );
-                    events.emit_started();
-                    events.finish(&result);
-                }
-                return result;
-            }
-        }
+        let publish_hook = self.ctx.profile.publication.clone();
         // 在线 admission + 订阅收件：本会话的工具任务由自己的 TaskManager 拥有，
         // 必须在首次 MCP 工具调用前按自身地址登记 Inbox/TaskManager（与子会话
         // `subagent/factory/context.rs` 同一步）。未登记时
@@ -721,9 +658,6 @@ impl WorkflowAgentExecutor {
                 return result;
             }
         };
-        if let Some(worker) = &worker {
-            (worker.progress)("running");
-        }
         // 7. 运行 v2 ReAct 循环
         let mut loop_result = crate::agent::stages::run_react_loop(context, max_iterations).await;
         if let Err(error) = crate::session::subagent::flush_session_history(&session).await {
@@ -809,7 +743,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
     }
 
     async fn execute(&self, params: AgentRunParams) -> AgentRunResult {
-        self.run_execution(params, Vec::new(), None).await
+        self.run_execution(params, Vec::new()).await
     }
 
     async fn execute_with_tools(
@@ -817,16 +751,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
         params: AgentRunParams,
         tools: Vec<Box<dyn crate::tools::BaseTool>>,
     ) -> AgentRunResult {
-        self.run_execution(params, tools, None).await
-    }
-
-    async fn execute_board(
-        &self,
-        params: AgentRunParams,
-        tools: Vec<Box<dyn crate::tools::BaseTool>>,
-        worker: BoardWorker,
-    ) -> AgentRunResult {
-        self.run_execution(params, tools, Some(worker)).await
+        self.run_execution(params, tools).await
     }
 
     fn execution_limits(

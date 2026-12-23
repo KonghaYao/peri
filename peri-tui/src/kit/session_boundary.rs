@@ -105,10 +105,7 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
     *atoms::REWIND_BUDGET_STATE.state().write() = atoms::RewindBudgetState::Idle;
     *atoms::REWIND_QUERY_ERROR.state().write() = None;
     *atoms::TODO_ITEMS.state().write() = Vec::new();
-    // 旧会话的任务视图、选择和回复不能带入新会话。
-    atoms::COORDINATOR_ACTIVE.set(false);
     *atoms::GOAL_SNAPSHOT.state().write() = None;
-    crate::kit::board::reset();
     // 占用展示属于会话：新会话的已保存值由 load 响应重新建立，不能沿用上一会话。
     *atoms::CONTEXT_USAGE.state().write() = None;
     panel_registry::close_panel(PanelKind::Goal);

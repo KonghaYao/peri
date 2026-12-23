@@ -179,17 +179,6 @@ pub(super) async fn shutdown_host(
         }
         ids
     };
-    // EOF ends all session views. Stop Board claim loops concurrently before draining
-    // their executors. Never hold the sessions mutex across a lease handoff.
-    let mut board_drains = tokio::task::JoinSet::new();
-    for environment in environments {
-        board_drains.spawn(async move { environment.stop_board_consumer().await });
-    }
-    while let Some(result) = board_drains.join_next().await {
-        if let Err(error) = result {
-            tracing::warn!(%error, "Board consumer shutdown task failed");
-        }
-    }
     let mut all_ids: BTreeSet<String> = local_ids.into_iter().collect();
     all_ids.extend(cfg.session_manager.session_ids());
     for session_id in &all_ids {

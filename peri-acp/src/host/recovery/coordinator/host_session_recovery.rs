@@ -190,12 +190,10 @@ impl HostSessionRecovery {
                 .list_session_tree(&root)
                 .await
                 .map_err(RecoveryError::from)?;
-            // Board owns the lease, result and retry path. A crashed worker's
-            // working intent must never become a second ordinary execution
-            // or add a child to the main session's recovery reminder.
+            // Retired private workers have no executable recovery route.
             let managed: std::collections::HashSet<_> = tree
                 .iter()
-                .filter(|meta| crate::host::prepared::board_managed_child(meta))
+                .filter(|meta| crate::host::prepared::retired_private_worker(meta))
                 .map(|meta| &meta.id)
                 .collect();
             partition

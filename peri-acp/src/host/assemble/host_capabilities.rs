@@ -96,7 +96,6 @@ impl HostCapabilities {
         }
         if !self.stdio_mcp {
             closed.insert(STDIO_MCP_UNAVAILABLE.to_owned());
-            closed.insert(crate::session::BOARD_CAPABILITY.to_owned());
         }
         if !self.settings_hooks {
             closed.insert(SETTINGS_HOOKS_UNAVAILABLE.to_owned());
@@ -224,10 +223,6 @@ pub struct HostAssemblyInput {
     pub cwd: String,
     /// 跳过 settings hooks / 插件（print --bare 语义）
     pub bare: bool,
-    /// 可信项目与当前会话的 Board 视图。仅本地执行环境可注入。
-    pub board_input: Option<peri_acp_types::plugin::BoardStdio>,
-    /// 本会话是否绑定远端 / Vault 执行环境；`true` 时不装配 board（防御）。
-    pub workspace_remote: bool,
     /// 宿主显式声明本会话的远端 workspace 是 **lazy**（cold 代理，启动期只有
     /// 工具面）。默认 `false`。
     ///
@@ -445,8 +440,6 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         session_store_shutdown,
         cwd,
         bare,
-        board_input,
-        workspace_remote,
         lazy_workspace,
         drive_cron_tick,
         builtin_assembly_mode,
@@ -602,10 +595,6 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         // 失去后台任务那一路），不是「实例不可装配」——无 `instance_input_ready` arm。
         let mut builtin_context =
             peri_middlewares::assembly::BuiltinInstanceContext::new(cwd.clone());
-        if let Some(input) = board_input {
-            builtin_context = builtin_context.with_board(input);
-        }
-        builtin_context = builtin_context.with_workspace_remote(workspace_remote);
         if let Some(scheduler) = &cron_scheduler_concrete {
             builtin_context =
                 builtin_context.with_cron(peri_middlewares::assembly::CronInstanceInput {
