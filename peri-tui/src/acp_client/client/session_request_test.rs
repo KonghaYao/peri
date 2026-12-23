@@ -462,13 +462,6 @@ async fn v1_host_completion_trails_replayed_updates_through_delayed_forwarder() 
                 .expect("replay notification must be delivered");
         }
         server
-            .send_notification(
-                peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION,
-                json!({"sessionId": session, "loadGeneration": generation}),
-            )
-            .await
-            .expect("host completion must be delivered");
-        server
             .send_response(id, Ok(json!({})))
             .await
             .expect("session/resume response must be delivered");
@@ -483,7 +476,9 @@ async fn v1_host_completion_trails_replayed_updates_through_delayed_forwarder() 
             "completion must not run before forwarded notifications"
         );
 
-        // 延迟启动 notifier/bridge：队列中已按回放→完成顺序排好。
+        // 先把已排队的回放通知交给 notifier/bridge；完成标记要等回放断言后再发，
+        // 否则桥接任务可能在测试断言前先处理完成事件，产生调度竞争。
+        // 延迟启动 notifier/bridge：队列中已按回放顺序排好。
         let (bridge_tx, bridge_rx) =
             tokio::sync::mpsc::channel(crate::kit::acp_bridge::BRIDGE_QUEUE_CAPACITY);
         let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -513,6 +508,13 @@ async fn v1_host_completion_trails_replayed_updates_through_delayed_forwarder() 
                 "round {round}: history must stay unready until completion event"
             );
         }
+        server
+            .send_notification(
+                peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION,
+                json!({"sessionId": session, "loadGeneration": generation}),
+            )
+            .await
+            .expect("host completion must be delivered");
         let observed = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
             .await
             .unwrap_or_else(|_| panic!("round {round}: completion event must reach the bridge"))
