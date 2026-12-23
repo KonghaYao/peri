@@ -7,12 +7,13 @@
 //! - 投影：由**合并后 settings** 派生；未覆盖与未知 id 一律 false。
 //!
 //! 类型 [`BetaFlags`] 定义在契约 crate（`peri-acp-types`）：它同时是会话冻结载体
-//! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。ACP 注册表当前包含
-//! `coordinator-v1` 与 `async-compact-v1`。[`is_known`] 同时接受 TUI 本地键。
+//! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。ACP 注册表包含
+//! `coordinator-v1`、`async-compact-v1` 与 `quest-mode`。[`is_known`] 另外接受 TUI
+//! 本地键（`history-window-v1`、`history-v2`）。
 
 use crate::app::PeriConfig;
 
-pub use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags};
+pub use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, QUEST_MODE};
 
 /// TUI 本地 beta：历史窗口 V1。`BetaFlags` 投影不改变「未覆盖 = false」的注册表语义；
 /// TUI 启动读取按发布启用绑定 S7 把**未配置视为开启**，只有显式 `false` 关闭。
@@ -24,17 +25,13 @@ pub const HISTORY_WINDOW_V1: &str = "history-window-v1";
 /// （fail-closed），不会静默回退；因此该键只控制「是否尝试协商」，不是能力事实。
 pub const HISTORY_V2: &str = "history-v2";
 
-/// TUI 本地 beta：Quest 模式（任务堆叠视图与新交互会话指令）。默认关闭；只有显式
-/// `true` 才在启动时启用，需重启客户端并新建会话生效。不进入 ACP 注册表与 ConfigPanel。
-pub const QUEST_MODE: &str = "quest-mode";
-
-/// beta 键是否被接受：ACP 注册表+ 本 crate 的 TUI 本地 beta。
+/// beta 键是否被接受：ACP 注册表 + 本 crate 的 TUI 本地 beta。
+///
+/// `quest-mode` 已登记 ACP 注册表（供 ConfigPanel 展示与切换），由注册表分支覆盖；
+/// 此处不再保留重复的本地字面量定义。
 #[must_use]
 pub fn is_known(id: &str) -> bool {
-    id == HISTORY_WINDOW_V1
-        || id == HISTORY_V2
-        || id == QUEST_MODE
-        || peri_acp_types::beta_flags::find(id).is_some()
+    id == HISTORY_WINDOW_V1 || id == HISTORY_V2 || peri_acp_types::beta_flags::find(id).is_some()
 }
 
 /// 由合并后 settings 派生有效值，并标注每个覆盖的**来源层**（诊断用）。

@@ -219,8 +219,10 @@ setup-preset-prompt =   选择供应商预设：
 # ---- Config Panel ----
 
 config-panel-title =  /config — 配置
-config-beta-section = Beta · 新会话生效
+config-beta-section = Beta · 新会话生效；标注项需重启
+beta-lifecycle-restart = 需重启
 # Beta flag 描述（key = beta-desc-<flag id>；缺失回退注册表 canonical 文本）
+beta-desc-quest-mode = Quest 任务视图与新会话指令
 config-field-autocompact = Autocompact
 config-field-compact-threshold = Compact 阈值
 config-field-language = 语言

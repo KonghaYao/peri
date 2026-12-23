@@ -494,7 +494,7 @@ pub static TODO_ITEMS: AtomStatic<Vec<crate::kit::message_area::TodoItem>> =
 /// 激活后在消息区与输入框之间展示 Board。
 pub static COORDINATOR_ACTIVE: AtomStatic<bool> = AtomStatic::new(|| false);
 
-/// TUI 本地 Quest 开关（beta `quest-mode`，默认关闭）。
+/// TUI 消费的 Quest 开关（beta `quest-mode`，默认关闭；启动时读取一次）。
 ///
 /// 启动时由 `kit::entry` 读取配置写入一次，无热重载；关闭时保持 Chat。
 pub static QUEST_MODE: AtomStatic<bool> = AtomStatic::new(|| false);

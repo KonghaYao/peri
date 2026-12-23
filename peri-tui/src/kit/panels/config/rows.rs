@@ -7,7 +7,7 @@
 
 use crate::i18n;
 
-use peri_acp_types::beta_flags::BETA_FLAGS;
+use peri_acp_types::beta_flags::{BETA_FLAGS, BetaFlagLifecycle};
 use peri_acp_types::permission::PermissionMode;
 use peri_theme::theme::ThemeDefinition;
 use peri_tui_components::button::{
@@ -68,7 +68,7 @@ pub(super) const CONFIG_ROWS: &[(&str, RowType)] = &[
 pub(super) enum ConfigRow {
     /// 基础行（`CONFIG_ROWS` 索引）。
     Base(usize),
-    /// beta 区块标题行：承载「新会话生效」标注，不可激活。
+    /// beta 区块标题行：承载生效时机说明，不可激活。
     BetaSection,
     /// 注册表条目（索引指向 `BETA_FLAGS`）：Toggle 行。
     BetaFlag(usize),
@@ -121,7 +121,7 @@ pub(super) fn build_row_line(
     };
 
     match row {
-        // beta 区块标题行：不可激活，只承载「新会话生效」标注。
+        // beta 区块标题行：不可激活，只承载生效时机说明。
         ConfigRow::BetaSection => Line::from(vec![
             Span::styled(cursor_mark, Style::new()),
             Span::styled(
@@ -129,11 +129,17 @@ pub(super) fn build_row_line(
                 Style::new().fg(theme.semantic.text.muted).italic(),
             ),
         ]),
-        // beta flag 行：注册表 id + 当前生效层覆盖值 + 描述（i18n 优先）。
+        // beta flag 行：注册表 id + 当前生效层覆盖值 + 生命周期标注 + 描述（i18n 优先）。
         ConfigRow::BetaFlag(flag_index) => {
             let flag = &BETA_FLAGS[flag_index];
             let val = read_beta_toggle(flag.id);
             let ((on_text, on_style), (off_text, off_style)) = toggle_units(val, theme);
+            let lifecycle = match flag.lifecycle {
+                BetaFlagLifecycle::NewSession => String::new(),
+                BetaFlagLifecycle::Restart => {
+                    format!("[{}] ", i18n::tr("beta-lifecycle-restart"))
+                }
+            };
             Line::from(vec![
                 Span::styled(cursor_mark, Style::new().fg(theme.component.panel.title)),
                 Span::styled(format!("{:<22}", flag.id), label_style),
@@ -141,7 +147,10 @@ pub(super) fn build_row_line(
                 Span::styled(" ", Style::new()),
                 Span::styled(off_text, off_style),
                 Span::styled(
-                    format!("  {}", beta_description(flag.id, flag.description)),
+                    format!(
+                        "  {lifecycle}{}",
+                        beta_description(flag.id, flag.description)
+                    ),
                     Style::new().fg(theme.semantic.text.dim),
                 ),
             ])

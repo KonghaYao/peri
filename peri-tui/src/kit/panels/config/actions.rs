@@ -276,7 +276,9 @@ fn activate_base_row_with(
 
 /// 切换 beta flag：候选副本上写当前生效层的 `config.betas[id]`，落盘成功才提交句柄。
 ///
-/// 已运行会话不受影响（值随装配冻结，新区块标注「新会话生效」）。
+/// 已运行会话不受影响：`NewSession` 项随下次会话装配冻结；`Restart` 项（如
+/// `quest-mode`）在客户端启动时读取一次，需重启客户端并新建会话。面板按注册表
+/// 的 `lifecycle` 标注实际生效时机。
 pub(super) fn toggle_beta_flag_with(
     handle: Option<&PeriHandle>,
     id: &str,

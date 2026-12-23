@@ -3,12 +3,13 @@
 //! 渲染输出本身不测（testing.md「不测 TUI 渲染输出」）；这里锁行模型派生、
 //! 切换写入的候选快照与保存失败回滚。
 //!
-//! ACP 注册表当前包含 `coordinator-v1` 与 `async-compact-v1`，面板按注册表渲染
-//! beta 区块；切换机制仍用 TUI 本地 beta 键验证，保证新增 flag 时行模型与写入路径可用。
+//! ACP 注册表当前包含 `coordinator-v1`、`async-compact-v1` 与 `quest-mode`，面板按
+//! 注册表渲染 beta 区块；切换机制用 TUI 本地 beta 键与注册表键分别验证，保证新增
+//! flag 时行模型、写入路径与生命周期标注可用。
 
 use super::*;
 use crate::kit::atoms::{NOTIFICATION, PERI_CONFIG_HANDLE};
-use peri_acp_types::beta_flags::BETA_FLAGS;
+use peri_acp_types::beta_flags::{BETA_FLAGS, QUEST_MODE};
 use peri_config::betas::HISTORY_WINDOW_V1;
 
 /// 确保配置句柄存在（OnceLock：其他用例可能已建立，此处只保证非空）。
@@ -152,5 +153,94 @@ fn test_toggle_beta_flag_save_failure_rolls_back_memory_view() {
     assert!(
         notification.contains("configuration revision conflict"),
         "提示必须携带失败原因：{notification}"
+    );
+}
+
+/// `quest-mode` 出现在注册表驱动行模型中，经真实行激活写入
+/// `config.betas["quest-mode"]` 并更新内存视图。
+#[test]
+#[serial_test::serial]
+fn quest_mode_row_switches_and_persists_registry_key() {
+    let handle = ensure_config_handle();
+    let previous = handle.read().config.betas.get(QUEST_MODE);
+    handle.write().config.betas.overrides.remove(QUEST_MODE);
+
+    let index = BETA_FLAGS
+        .iter()
+        .position(|flag| flag.id == QUEST_MODE)
+        .expect("quest-mode 必须登记在 BETA_FLAGS");
+    let row = CONFIG_ROWS.len() + 1 + index;
+    assert_eq!(
+        config_rows().get(row),
+        Some(&ConfigRow::BetaFlag(index)),
+        "quest-mode 行必须按注册表顺序出现在 ConfigPanel"
+    );
+
+    let saved = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let captured = std::sync::Arc::clone(&saved);
+    super::activate_row_with(PERI_CONFIG_HANDLE.get(), row, true, move |candidate| {
+        *captured.lock() = Some(candidate.config.betas.get(QUEST_MODE));
+        Ok(())
+    });
+
+    assert_eq!(
+        *saved.lock(),
+        Some(Some(true)),
+        "切换必须把 config.betas[quest-mode] 交给保存入口"
+    );
+    assert!(
+        super::read_beta_toggle(QUEST_MODE),
+        "保存成功后内存视图必须显示开启"
+    );
+
+    match previous {
+        Some(value) => handle.write().config.betas.set(QUEST_MODE, value),
+        None => {
+            handle.write().config.betas.overrides.remove(QUEST_MODE);
+        }
+    }
+}
+
+/// ConfigPanel 对 `quest-mode` 的切换经真实配置源落盘；重新加载后仍能识别该覆盖。
+#[test]
+#[serial_test::serial]
+fn quest_mode_toggle_persists_and_reloads_via_config_source() {
+    use crate::config::ConfigSource;
+
+    let handle = ensure_config_handle();
+    *handle.write() = crate::config::PeriConfig::default();
+
+    let directory = tempfile::tempdir().expect("临时配置目录");
+    let cwd = directory.path().join("workspace");
+    std::fs::create_dir_all(&cwd).expect("创建工作区目录");
+    let global = directory.path().join("settings.json");
+    let source = ConfigSource::load_at(&cwd, global.clone()).expect("加载配置源");
+    let revision = source.snapshot().expect("配置快照").revision();
+
+    super::toggle_beta_flag_with(PERI_CONFIG_HANDLE.get(), QUEST_MODE, move |candidate| {
+        source
+            .save(revision, candidate)
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    });
+    assert!(
+        super::read_beta_toggle(QUEST_MODE),
+        "落盘成功后句柄显示 quest-mode 已开启"
+    );
+
+    let document: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&global).expect("读取 settings"))
+            .expect("settings JSON");
+    assert_eq!(
+        document["config"]["betas"][QUEST_MODE],
+        serde_json::json!(true),
+        "持久化必须落在 config.betas[quest-mode]"
+    );
+
+    let reloaded = ConfigSource::load_at(&cwd, global).expect("重新加载配置源");
+    let flags = reloaded.snapshot().expect("重新读取快照").flags().clone();
+    assert!(
+        flags.is_enabled(QUEST_MODE),
+        "重新读取快照必须识别 quest-mode 覆盖"
     );
 }

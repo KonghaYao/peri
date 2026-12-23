@@ -313,6 +313,54 @@ fn short_panel_hit_matches_scrolled_window() {
     });
 }
 
+/// beta 行按注册表渲染：`quest-mode` 可见，并按 `lifecycle` 明确标注需重启生效。
+#[test]
+#[serial]
+fn beta_rows_render_quest_mode_with_restart_marker() {
+    let _atoms = PanelAtomsGuard::install();
+    let handle = super::beta_tests::ensure_config_handle();
+    let previous = handle
+        .read()
+        .config
+        .betas
+        .get(peri_acp_types::beta_flags::QUEST_MODE);
+    handle
+        .write()
+        .config
+        .betas
+        .overrides
+        .remove(peri_acp_types::beta_flags::QUEST_MODE);
+
+    let area = Rect::new(0, 0, 120, 24);
+    let buf = mount_panel_frames(area, 2, |_, _| {});
+    let text = buffer_text(&buf);
+    let line = rendered_line_of(&buf, peri_acp_types::beta_flags::QUEST_MODE).1;
+    assert!(
+        line.contains(&i18n::tr("beta-lifecycle-restart")),
+        "需重启的 beta 行必须明确标注：{line:?}"
+    );
+    assert!(
+        text.contains(&i18n::tr("config-beta-section")),
+        "beta 区块标题必须说明生效时机：{text}"
+    );
+
+    match previous {
+        Some(value) => handle
+            .write()
+            .config
+            .betas
+            .set(peri_acp_types::beta_flags::QUEST_MODE, value),
+        None => {
+            handle
+                .write()
+                .config
+                .betas
+                .overrides
+                .remove(peri_acp_types::beta_flags::QUEST_MODE);
+        }
+    }
+}
+
 /// 滚动仲裁注册区域与鼠标命中共用 `AreaTracker`：首帧未测量时 0 尺寸，
 /// 之后为实测面板区域（此前用 `use_previous_size()`，与命中区域不同源）。
 #[test]
