@@ -522,7 +522,7 @@ fn style_line(line: &Line<'static>, theme: &MarkdownTheme, base_style: Style) ->
 /// 度量口径与 §12 一致：按 grapheme cluster + display width（CJK 双宽 / emoji ZWJ /
 /// combining mark 不被从中间切开），同 [`crate::text::wrap_by_width`]；超宽单词
 /// 按宽度切分，**不丢内容**。`max_width == 0`（极端窄屏）时原样返回单行。
-pub(super) fn wrap_styled_line(line: &Line<'static>, max_width: usize) -> Vec<Line<'static>> {
+pub fn wrap_styled_line(line: &Line<'static>, max_width: usize) -> Vec<Line<'static>> {
     if max_width == 0 || line.width() <= max_width {
         return vec![line.clone()];
     }

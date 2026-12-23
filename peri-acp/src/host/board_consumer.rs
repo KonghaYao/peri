@@ -23,7 +23,7 @@ use peri_acp_types::workflow::AgentExecutor;
 use peri_agent::session::async_router::AsyncRouter;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use self::execution::Execution;
 use self::protocol::{Client, CHANNEL};
@@ -125,6 +125,38 @@ impl BoardTaskConsumer {
     }
 }
 
+/// Test-only handle for the isolated Board logger integration target.
+///
+/// The production consumer and its `Driver` stay private. This wrapper only
+/// forwards the existing start/stop entry points so the independent test
+/// binary can capture a process-global subscriber without changing the
+/// consumer API, and it is compiled out when `test-support` is off.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub struct BoardConsumerTestHandle(BoardTaskConsumer);
+
+#[cfg(feature = "test-support")]
+impl BoardConsumerTestHandle {
+    #[doc(hidden)]
+    pub async fn start(
+        pool: Arc<dyn McpPoolPort>,
+        dir: PathBuf,
+        executor: Arc<dyn AgentExecutor>,
+        inbox: InboxHandle,
+        mode: Arc<CoordinatorMode>,
+        session: String,
+    ) -> Result<Self, String> {
+        BoardTaskConsumer::start(pool, dir, executor, inbox, mode, session, Weak::new())
+            .await
+            .map(Self)
+    }
+
+    #[doc(hidden)]
+    pub async fn stop(&self) {
+        self.0.stop().await;
+    }
+}
+
 impl Drop for BoardTaskConsumer {
     fn drop(&mut self) {
         self.stop.cancel();
@@ -189,6 +221,11 @@ impl Driver {
     // root, and correlate the delivery with its native version.
     async fn notify_terminal(&self, id: &str) -> Result<(), String> {
         let Some(tracked_version) = self.mode.board_task_version(id) else {
+            debug!(
+                task_id = %id,
+                skip_reason = "untracked",
+                "Board terminal notification skipped"
+            );
             return Ok(());
         };
         let value = match self
@@ -199,25 +236,72 @@ impl Driver {
         {
             Ok(value) => value,
             Err(error) if error.contains("message_not_found") => {
-                self.router
+                let delivery = format!("work:{id}:missing");
+                if let Err(error) = self
+                    .router
                     .route_board_delivery(
-                        &format!("work:{id}:missing"),
+                        &delivery,
                         &format!("Board task #{id} is no longer available."),
                     )
-                    .await?;
+                    .await
+                {
+                    warn!(
+                        task_id = %id,
+                        tracked_version,
+                        root_state = "missing",
+                        delivery_id = %delivery,
+                        %error,
+                        "Board terminal notification delivery failed"
+                    );
+                    return Err(error);
+                }
                 self.mode.forget_board_task(id, tracked_version);
+                info!(
+                    task_id = %id,
+                    tracked_version,
+                    root_state = "missing",
+                    delivery_id = %delivery,
+                    tracking_cleared = !self.mode.has_board_task(id),
+                    "Board terminal notification delivered"
+                );
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                warn!(
+                    task_id = %id,
+                    tracked_version,
+                    %error,
+                    "Board terminal notification read failed"
+                );
+                return Err(error);
+            }
         };
         let root = &value["message"];
         if root["id"].as_str() != Some(id) {
+            warn!(
+                task_id = %id,
+                tracked_version,
+                root_id = ?root["id"],
+                "Board terminal notification rejected mismatched thread"
+            );
             return Err("mismatched Board thread".into());
         }
         let task = &root["task"];
-        let Some(state @ ("completed" | "blocked" | "failed" | "canceled")) =
-            task["state"].as_str()
-        else {
+        let root_state = task["state"].as_str();
+        let root_version = root["version"].as_u64();
+        let Some(state @ ("completed" | "blocked" | "failed" | "canceled")) = root_state else {
+            debug!(
+                task_id = %id,
+                tracked_version,
+                root_state = root_state.unwrap_or("missing"),
+                root_version,
+                skip_reason = if root_state.is_some() {
+                    "non_terminal"
+                } else {
+                    "unmatched_state"
+                },
+                "Board terminal notification skipped"
+            );
             return Ok(());
         };
         let epoch = task["epoch"].as_u64().ok_or("missing task epoch")?;
@@ -226,19 +310,62 @@ impl Driver {
             .or_else(|| task["reason"].as_str())
             .or_else(|| task["blocked"]["reason"].as_str())
             .unwrap_or("Inspect the Board thread.");
-        let version = root["version"].as_u64().ok_or("missing task version")?;
-        if self
-            .mode
-            .board_task_version(id)
-            .is_none_or(|latest| latest > version)
-        {
-            return Ok(());
+        let version = root_version.ok_or("missing task version")?;
+        match self.mode.board_task_version(id) {
+            Some(latest) if latest > version => {
+                debug!(
+                    task_id = %id,
+                    tracked_version,
+                    latest_version = latest,
+                    root_state = state,
+                    root_version = version,
+                    skip_reason = "stale_version",
+                    "Board terminal notification skipped"
+                );
+                return Ok(());
+            }
+            Some(_) => {}
+            None => {
+                debug!(
+                    task_id = %id,
+                    tracked_version,
+                    root_state = state,
+                    root_version = version,
+                    skip_reason = "untracked",
+                    "Board terminal notification skipped"
+                );
+                return Ok(());
+            }
         }
         let delivery = format!("work:{id}:{epoch}:{state}:{version}");
-        self.router
+        if let Err(error) = self
+            .router
             .route_board_delivery(&delivery, &format!("Board task #{id} {state}. {text}"))
-            .await?;
+            .await
+        {
+            warn!(
+                task_id = %id,
+                tracked_version,
+                epoch,
+                root_state = state,
+                root_version = version,
+                delivery_id = %delivery,
+                %error,
+                "Board terminal notification delivery failed"
+            );
+            return Err(error);
+        }
         self.mode.forget_board_task(id, version);
+        info!(
+            task_id = %id,
+            tracked_version,
+            epoch,
+            root_state = state,
+            root_version = version,
+            delivery_id = %delivery,
+            tracking_cleared = !self.mode.has_board_task(id),
+            "Board terminal notification delivered"
+        );
         Ok(())
     }
 

@@ -531,6 +531,11 @@ fn test_divider_lines() {
         text.starts_with(" \u{251c}\u{2500}\u{2500}"),
         "实际 {text:?}"
     );
+    assert_eq!(
+        text.chars().position(|c| c == '\u{251c}'),
+        Some(usize::from(grid.outer)),
+        "Chat 分隔线仍在文本区基准列"
+    );
     assert!(text.chars().skip(2).all(|c| c == '\u{2500}'));
     assert_eq!(plain[0].spans[1].style.fg, Some(sem.text.secondary));
     assert_eq!(
@@ -539,6 +544,52 @@ fn test_divider_lines() {
         "分隔线铺满文本区正文列"
     );
     assert_eq!(plain.len(), 1);
+
+    let indented = render::vm_to_lines_with_options(
+        &TuiRenderUnit::TuiDivider(TuiDivider {
+            label: None,
+            content_hash: 0,
+        }),
+        &grid,
+        &mut crate::kit::markdown::MarkdownRenderCache::default(),
+        None,
+        crate::kit::entry_render_cache::EntryRenderOptions::isolated(
+            crate::kit::message_area::grid::ZoneTransition::DividerProcessTrack,
+            false,
+        ),
+    )
+    .0;
+    let text = super::line_text(&indented[0]);
+    assert_eq!(
+        text.chars().position(|c| c == '\u{251c}'),
+        Some(usize::from(grid.process_marker_col())),
+        "过程区分隔线接在缩进后的回复竖线列：{text:?}"
+    );
+    assert_eq!(
+        indented[0].width(),
+        plain[0].width(),
+        "缩进只移动连接符，右缘宽度不变"
+    );
+    assert_eq!(indented[0].spans[1].style.fg, Some(sem.text.secondary));
+    assert_eq!(indented.len(), 1);
+    let labeled = render::vm_to_lines_with_options(
+        &TuiRenderUnit::TuiDivider(TuiDivider {
+            label: Some("Round 3".into()),
+            content_hash: 1,
+        }),
+        &grid,
+        &mut crate::kit::markdown::MarkdownRenderCache::default(),
+        None,
+        crate::kit::entry_render_cache::EntryRenderOptions::isolated(
+            crate::kit::message_area::grid::ZoneTransition::DividerProcessTrack,
+            false,
+        ),
+    )
+    .0;
+    assert!(
+        super::line_text(&labeled[0]).contains("Round 3"),
+        "过程区缩进后 label 仍可见"
+    );
 
     let labeled = render::vm_to_lines(
         &TuiRenderUnit::TuiDivider(TuiDivider {
@@ -567,6 +618,41 @@ fn test_divider_lines() {
     assert_eq!(rule.len(), 1, "窄屏横线只占一行");
     assert!(super::line_text(&prompt[0]).contains("next prompt"));
     assert_eq!(rule[0].spans[1].style.fg, prompt[0].spans[1].style.fg);
+
+    for width in 0..=8u16 {
+        let grid = GridSpec::grid_for(width + 1);
+        let lines = render::vm_to_lines(
+            &TuiRenderUnit::TuiDivider(TuiDivider {
+                label: None,
+                content_hash: 0,
+            }),
+            &grid,
+        );
+        assert_eq!(lines.len(), 1, "width={width} 只占一行");
+        let text = super::line_text(&lines[0]);
+        assert!(
+            !text.contains('\u{2026}'),
+            "width={width} 无标签横线不折叠成省略号：{text:?}"
+        );
+        assert!(
+            lines[0].width() <= usize::from(width),
+            "width={width} 不溢出：{text:?}"
+        );
+        assert!(
+            text.chars()
+                .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+            "width={width} 只含连接符/横线/前导空格：{text:?}"
+        );
+        if width >= 1 {
+            let expected_col =
+                usize::from(grid.outer).min(usize::from(grid.line_width()).saturating_sub(1));
+            assert_eq!(
+                text.chars().position(|c| c == '\u{251c}'),
+                Some(expected_col),
+                "width={width} 保留连接符：{text:?}"
+            );
+        }
+    }
 }
 
 /// TuiTodoSummary：`◼ {3/7 tasks · Running tests}`。

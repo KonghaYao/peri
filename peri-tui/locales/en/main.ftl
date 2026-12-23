@@ -1735,3 +1735,27 @@ board-assignee = Assigned to
 board-claimant = Claimed by
 board-session = Session
 board-view-task = View task
+
+# Quest view
+quest-waiting = Waiting { $count }
+quest-all = All
+quest-starred = Starred
+quest-archived = Archived
+quest-star = Star
+quest-archive = Archive
+quest-restore = Restore
+quest-replies = { $count } replies
+quest-reply = Reply
+quest-resume = Continue reply
+quest-draft = Write a reply…
+quest-cancel = Cancel
+quest-unread = { $count } new
+quest-empty = Type below to start a Quest.
+quest-no-text = No text available
+quest-no-stars = No starred Quests.
+quest-no-archive = No archived Quests.
+quest-new-hint = New Quest
+quest-storage-error = Could not access Quest preferences
+quest-send-error = Could not send reply
+quest-read-only = Session is not ready for execution. Your reply was kept.
+quest-queue-full = The pending queue is full. Your draft was kept.

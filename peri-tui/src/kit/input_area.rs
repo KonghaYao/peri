@@ -13,6 +13,7 @@ mod image;
 mod mouse;
 mod paste;
 mod popup;
+mod quest_composer;
 mod render;
 mod submit;
 

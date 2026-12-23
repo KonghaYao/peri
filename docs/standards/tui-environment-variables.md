@@ -20,6 +20,7 @@
 | `PERI_SCROLL_THROTTLE_MS` | 鼠标拖拽（滚动条 / 文本选区）节流毫秒数；滚轮滚动已逐事件落地，不受此值影响。有效整数至少按 1 ms 处理，`TuiConfig.scroll_fps` 优先；缺省 50 ms。 | `peri-tui/src/kit/message_area/scroll/throttle.rs` |
 | `PERI_PROGRAM_STATUS` | stdout 为 TTY 时默认发送 OSC 7501 状态；`0/off/false/no` 关闭，未知值保持开启。 | [状态上报](../../peri-tui/src/kit/program_status.rs) |
 | `PERI_PROGRAM_RESUME`、`OSC7577_TOKEN` | stdout 为 TTY 且终端注入令牌时才可发送 OSC 7577。开关默认开启，`0/off/false/no` 关闭。令牌初始化时从环境移除，不作为用户配置保存。 | [恢复上报](../../peri-tui/src/kit/program_resume.rs) |
+| `PERI_QUEST_MODE` | 实验性 Quest 消息区与新交互会话指令。进程首次读取时固定，`1`、`true` 或 `on` 开启，忽略首尾空白与大小写。未设置或其他值使用 Chat。见 [Quest Mode](../design/55-tui-quest-mode.md)。 | `peri-tui/src/kit/quest.rs` |
 | `PERI_RENDER_TIMING` | `1` 或 `true`（不区分大小写）时记录渲染阶段耗时；缺省关闭。 | `peri-tui/src/kit/message_area/vm_cache_slot.rs` |
 | `PERI_NO_HIGHLIGHT` | `1` 或 `true` 时关闭消息区选中文本高亮；缺省关闭此回退。 | `peri-tui/src/kit/message_area/mod.rs` |
 | `PERI_DISABLE_DRAG_SELECT` | `1` 或 `true` 时跳过消息区鼠标拖拽选中；缺省允许。 | `peri-tui/src/kit/message_area/scroll/event.rs` |

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -6,7 +7,9 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use peri_acp_types::coordinator::CoordinatorMode;
 use peri_acp_types::ports::{McpPoolPort, McpPoolShutdownReport};
-use peri_acp_types::session::{MessageQueue, SessionInbox};
+use peri_acp_types::session::{
+    MessageKind, MessageQueue, MessageSource, QueuedMessage, QueuedPayload, SessionInbox,
+};
 use peri_acp_types::workflow::{AgentExecutor, AgentRunParams, AgentRunResult, Usage};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -23,13 +26,31 @@ fn grant() -> Value {
     })
 }
 
+struct SettlementGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl SettlementGate {
+    fn new() -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Wire {
     calls: Mutex<Vec<(String, Value)>>,
     grant: Mutex<Option<Value>>,
     renewed: Mutex<Option<Value>>,
     renewal_error: Mutex<Option<String>>,
-    complete: AtomicBool,
+    root: Mutex<Option<Value>>,
+    queued_events: Mutex<VecDeque<Value>>,
+    next_cursor: AtomicUsize,
+    settlement_gate: Mutex<Option<Arc<SettlementGate>>>,
+    settled: AtomicBool,
     disconnected: AtomicBool,
     reconnects: AtomicUsize,
     canceled: AtomicBool,
@@ -43,6 +64,27 @@ impl Wire {
             .filter(|(tool, _)| tool == name)
             .map(|(_, a)| a.clone())
             .collect()
+    }
+
+    fn current_root(&self) -> Value {
+        self.root
+            .lock()
+            .clone()
+            .unwrap_or_else(|| grant()["task"].clone())
+    }
+
+    fn push_event(&self, event: Value) {
+        self.queued_events.lock().push_back(event);
+    }
+
+    fn pending_events(&self) -> usize {
+        self.queued_events.lock().len()
+    }
+
+    fn hold_task_block(&self) -> Arc<SettlementGate> {
+        let gate = Arc::new(SettlementGate::new());
+        *self.settlement_gate.lock() = Some(gate.clone());
+        gate
     }
 }
 
@@ -67,38 +109,76 @@ impl McpPoolPort for Wire {
 
     async fn call_board_tool(&self, tool: &str, args: Value) -> Result<String, String> {
         self.calls.lock().push((tool.to_owned(), args.clone()));
-        let mut task = grant()["task"].clone();
         let value = match tool {
             "channels" => json!({"cursor":"42"}),
             "task_claim_ready" => {
                 assert_eq!(args["channel"], "work");
-                self.grant
-                    .lock()
-                    .take()
-                    .unwrap_or_else(|| json!({"task":null}))
+                match self.grant.lock().take() {
+                    Some(grant) => {
+                        if !grant["task"].is_null() {
+                            *self.root.lock() = Some(grant["task"].clone());
+                        }
+                        grant
+                    }
+                    None => json!({"task":null}),
+                }
             }
             "events" => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 if self.disconnected.load(Ordering::SeqCst) {
                     return Err("transport".into());
                 }
-                if self.canceled.swap(false, Ordering::SeqCst) {
-                    task["task"]["state"] = json!("canceled");
-                    json!({"events":[{"type":"task.canceled","message":task}],"cursor":"44"})
-                } else {
-                    json!({"events":[],"cursor":"43"})
-                }
+                let event = self.queued_events.lock().pop_front().or_else(|| {
+                    self.canceled.swap(false, Ordering::SeqCst).then(|| {
+                        let mut root = self.current_root();
+                        root["task"]["state"] = json!("canceled");
+                        json!({"type":"task.canceled","message":root})
+                    })
+                });
+                let cursor = self.next_cursor.fetch_add(1, Ordering::SeqCst) + 43;
+                json!({
+                    "events": event.into_iter().collect::<Vec<_>>(),
+                    "cursor": cursor.to_string()
+                })
             }
-            "read" => {
-                if self.complete.load(Ordering::SeqCst) {
-                    task["task"]["state"] = json!("completed");
-                    task["task"]["result"] = json!("done");
-                }
-                json!({"message":task})
-            }
+            "read" => json!({"message": self.current_root()}),
             "task_complete" | "task_block" | "task_fail" | "task_release" => {
-                self.complete.store(true, Ordering::SeqCst);
-                json!({"task":task})
+                if tool == "task_block" {
+                    let gate = self.settlement_gate.lock().take();
+                    if let Some(gate) = gate {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                }
+                let mut root = self.current_root();
+                match tool {
+                    "task_complete" => {
+                        root["task"]["state"] = json!("completed");
+                        root["task"]["result"] = args["result"].clone();
+                        root["task"]["blocked"] = Value::Null;
+                    }
+                    "task_block" => {
+                        root["task"]["state"] = json!("blocked");
+                        root["task"]["result"] = Value::Null;
+                        root["task"]["blocked"] = json!({"reason": args["reason"].clone()});
+                    }
+                    "task_fail" => {
+                        root["task"]["state"] = json!("failed");
+                        root["task"]["result"] = Value::Null;
+                        root["task"]["reason"] = args["reason"].clone();
+                    }
+                    "task_release" => {
+                        root["task"]["state"] = json!("ready");
+                        root["task"]["claim"] = Value::Null;
+                    }
+                    _ => unreachable!(),
+                }
+                root["version"] = json!(root["version"].as_u64().unwrap_or(0) + 1);
+                *self.root.lock() = Some(root.clone());
+                if tool != "task_release" {
+                    self.settled.store(true, Ordering::SeqCst);
+                }
+                json!({"task": root})
             }
             "task_renew" => {
                 if let Some(error) = self.renewal_error.lock().take() {
@@ -141,6 +221,29 @@ impl AgentExecutor for Agent {
     fn forget_run(&self, _: &str) {
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+fn board_update(messages: &[QueuedMessage]) -> (String, String) {
+    assert_eq!(messages.len(), 1, "expected one Board update");
+    let message = &messages[0];
+    assert_eq!(message.kind, MessageKind::Defer);
+    assert_eq!(message.source, MessageSource::McpNotification);
+    assert!(message.delivery_id.is_some());
+    assert!(message.enqueued_at.is_some());
+    let QueuedPayload::SystemReminder(reminder) = &message.payload else {
+        panic!("expected a system reminder");
+    };
+    let reminder = reminder.as_reminder();
+    assert!(reminder.validate().is_ok());
+    assert_eq!(reminder.kind, "update");
+    assert_eq!(reminder.summary.as_deref(), Some("Board update"));
+    (
+        reminder.body.clone(),
+        reminder.metadata["board_delivery_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    )
 }
 
 struct Fixture {
@@ -206,7 +309,7 @@ async fn until(condition: impl Fn() -> bool) {
 async fn late_publication_ack_recovers_terminal_event_without_exposing_proof() {
     let f = Fixture::new();
     let consumer = f.start(f.wire.clone()).await;
-    until(|| f.wire.complete.load(Ordering::SeqCst)).await;
+    until(|| f.wire.settled.load(Ordering::SeqCst)).await;
     f.mode.track_board_task("7", 1);
     until(|| !f.mode.board_pending()).await;
     assert_eq!(f.queue.len().await.unwrap(), 1);
@@ -252,7 +355,7 @@ async fn reconnect_uses_saved_cursor_and_cancellation_fences_active_run() {
     assert_eq!(f.wire.args("channels").len(), 1);
     assert_eq!(f.wire.args("events")[1]["after"], "43");
     assert_eq!(f.agent.calls.lock().len(), 1);
-    assert!(!f.wire.complete.load(Ordering::SeqCst));
+    assert!(!f.wire.settled.load(Ordering::SeqCst));
 }
 
 #[tokio::test(start_paused = true)]
@@ -268,7 +371,7 @@ async fn changed_lease_epoch_stops_execution_without_settlement() {
     assert!(result.is_err());
     assert_eq!(f.wire.args("task_renew").len(), 1);
     assert_eq!(f.agent.forgotten.load(Ordering::SeqCst), 1);
-    assert!(!f.wire.complete.load(Ordering::SeqCst));
+    assert!(!f.wire.settled.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -350,7 +453,7 @@ async fn dropped_worker_forgets_run_without_publishing_success() {
     runner.abort();
     assert!(runner.await.unwrap_err().is_cancelled());
     assert_eq!(f.agent.forgotten.load(Ordering::SeqCst), 1);
-    assert!(!f.wire.complete.load(Ordering::SeqCst));
+    assert!(!f.wire.settled.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -375,9 +478,9 @@ async fn review_requires_an_affirmative_verdict_with_evidence_before_unlocking_d
 #[tokio::test]
 async fn stale_terminal_cannot_clear_a_newer_waiter() {
     let f = Fixture::new();
-    f.mode.track_board_task("7", 7);
+    f.mode.track_board_task("7", 8);
     let consumer = f.start(f.wire.clone()).await;
-    until(|| f.wire.complete.load(Ordering::SeqCst) && f.wire.args("read").len() > 2).await;
+    until(|| f.wire.settled.load(Ordering::SeqCst) && f.wire.args("read").len() > 2).await;
     consumer.stop().await;
     assert!(f.mode.has_board_task("7"));
     assert_eq!(f.queue.len().await.unwrap(), 0);
@@ -563,4 +666,131 @@ async fn board_wrong_dependency_cannot_be_substituted_and_never_starts_agent() {
         .as_str()
         .unwrap()
         .contains("private-proof"));
+}
+
+#[tokio::test]
+async fn blocked_terminal_notifies_once_with_reason_and_clears_tracking() {
+    let f = Fixture::new();
+    *f.agent.output.lock() = "BLOCKED: waiting for approval".into();
+    f.mode.track_board_task("7", 1);
+    let consumer = f.start(f.wire.clone()).await;
+    until(|| f.wire.settled.load(Ordering::SeqCst) && !f.mode.has_board_task("7")).await;
+
+    let root = f.wire.current_root();
+    assert_eq!(root["task"]["state"], "blocked");
+    assert_eq!(root["version"], 7);
+    assert_eq!(
+        root["task"]["blocked"]["reason"],
+        "BLOCKED: waiting for approval"
+    );
+    assert!(root["task"]["result"].is_null());
+    assert_eq!(
+        f.wire.args("task_block"),
+        vec![json!({
+            "proof": "private-proof",
+            "reason": "BLOCKED: waiting for approval"
+        })]
+    );
+    assert!(f.wire.args("task_complete").is_empty());
+
+    let messages = f.queue.snapshot().await.unwrap();
+    let (body, delivery_id) = board_update(&messages);
+    assert_eq!(delivery_id, "work:7:1:blocked:7");
+    assert!(body.contains("Board task #7 blocked. BLOCKED: waiting for approval"));
+    assert!(!body.contains("done"));
+    assert!(!body.contains("private-proof"));
+
+    let pages = f.wire.args("events").len();
+    f.wire
+        .push_event(json!({"type":"task.blocked","message":root.clone()}));
+    until(|| f.wire.pending_events() == 0 && f.wire.args("events").len() >= pages + 2).await;
+    assert_eq!(f.queue.len().await.unwrap(), 1);
+    assert!(!f.mode.has_board_task("7"));
+
+    f.mode.track_board_task("7", 1);
+    until(|| !f.mode.has_board_task("7")).await;
+    let messages = f.queue.snapshot().await.unwrap();
+    assert_eq!(board_update(&messages).0, body);
+    consumer.stop().await;
+    assert!(!f.mode.board_pending());
+}
+
+#[tokio::test]
+async fn stale_blocked_terminal_keeps_newer_tracking_without_notifying() {
+    let f = Fixture::new();
+    *f.agent.output.lock() = "BLOCKED: waiting".into();
+    let consumer = f.start(f.wire.clone()).await;
+    until(|| f.wire.settled.load(Ordering::SeqCst)).await;
+    f.mode.track_board_task("7", 8);
+    let reads = f.wire.args("read").len();
+    until(|| f.wire.args("read").len() > reads + 1).await;
+    assert_eq!(f.mode.board_task_version("7"), Some(8));
+    assert_eq!(f.queue.len().await.unwrap(), 0);
+    consumer.stop().await;
+    assert_eq!(f.mode.board_task_version("7"), Some(8));
+}
+
+#[tokio::test]
+async fn long_blocked_evidence_replies_precede_task_block_and_notify_after_state_write() {
+    let f = Fixture::new();
+    let output = format!("BLOCKED: {}{}", "a".repeat(9799), "😊".repeat(8000));
+    *f.agent.output.lock() = output.clone();
+    f.mode.track_board_task("7", 1);
+    let gate = f.wire.hold_task_block();
+    let consumer = f.start(f.wire.clone()).await;
+    gate.entered.notified().await;
+
+    let root = f.wire.current_root();
+    assert_eq!(root["task"]["state"], "claimed");
+    assert_eq!(root["version"], 6);
+    assert_eq!(f.queue.len().await.unwrap(), 0);
+    assert!(f.mode.has_board_task("7"));
+
+    let calls = f.wire.calls.lock().clone();
+    let mut reply_indices = Vec::new();
+    let mut actual = String::new();
+    for (index, (tool, args)) in calls.iter().enumerate() {
+        if tool != "reply" {
+            continue;
+        }
+        reply_indices.push(index);
+        let text = args["text"].as_str().unwrap();
+        assert!(text.encode_utf16().count() <= 10_000);
+        actual.push_str(text.split_once('\n').unwrap().1);
+    }
+    assert_eq!(reply_indices.len(), 3);
+    assert_eq!(actual, output);
+    let block_index = calls
+        .iter()
+        .position(|(tool, _)| tool == "task_block")
+        .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(tool, _)| tool == "task_block")
+            .count(),
+        1
+    );
+    assert!(reply_indices.iter().all(|index| *index < block_index));
+    assert_eq!(f.wire.args("task_block")[0]["proof"], "private-proof");
+
+    gate.release.notify_one();
+    until(|| f.wire.settled.load(Ordering::SeqCst) && !f.mode.has_board_task("7")).await;
+
+    let root = f.wire.current_root();
+    assert_eq!(root["task"]["state"], "blocked");
+    assert_eq!(root["version"], 7);
+    let reason = root["task"]["blocked"]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("BLOCKED:"));
+    assert!(reason.contains("Full evidence in 3 thread replies for attempt 1."));
+    assert!(reason.encode_utf16().count() <= 1000);
+    assert!(root["task"]["result"].is_null());
+
+    let messages = f.queue.snapshot().await.unwrap();
+    let (body, delivery_id) = board_update(&messages);
+    assert_eq!(delivery_id, "work:7:1:blocked:7");
+    assert!(body.contains(reason));
+    assert!(!body.contains("done"));
+    assert!(!body.contains("private-proof"));
+    consumer.stop().await;
 }

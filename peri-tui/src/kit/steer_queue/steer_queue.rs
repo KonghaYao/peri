@@ -227,7 +227,11 @@ pub fn SteerQueue(props: &SteerQueueProps, mut hooks: Hooks) -> impl Into<AnyEle
         semantic: theme.read().semantic,
         separator_style: Style::default().fg(theme.read().component.input.border),
         title: i18n::tr_args(
-            "steer-queue-title",
+            if crate::kit::quest::enabled() {
+                "quest-waiting"
+            } else {
+                "steer-queue-title"
+            },
             &[("count".to_owned(), FluentValue::from(props.items.len()))],
         ),
         frame: Arc::clone(&rendered.read()),

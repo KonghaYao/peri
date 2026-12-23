@@ -13,6 +13,7 @@ use crate::kit::entry_render_cache::EntrySurface;
 use crate::kit::tui_render_unit::{EntryStatus, FoldState, TuiToolCard};
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiReasoningBlock, TuiUserBubble};
 use peri_theme::atoms::THEME_ATOM;
+use ratatui_kit::ratatui::text::Line;
 
 fn context() -> EntryRenderContext {
     crate::kit::atoms::init_atoms();
@@ -1028,6 +1029,326 @@ fn first_process_entry_renders_without_dangling_step() {
         "区内接续不重复画台阶，实际 {next:?}"
     );
     assert!(next.contains("Grep"), "实际 {next:?}");
+}
+
+#[test]
+#[serial_test::serial]
+fn chat_reply_dividers_follow_adjacent_reply_columns_for_short_and_long_mixes() {
+    let context = context();
+    let long = |tag: &str| format!("{tag} {}", vec!["long"; 30].join(" "));
+    let cases = [
+        ("short-short", "short".to_owned(), "short".to_owned()),
+        ("short-long", "short".to_owned(), long("tail")),
+        ("long-short", long("head"), "short".to_owned()),
+        ("long-long", long("head"), long("tail")),
+    ];
+    for width in [80u16, 60, 59] {
+        let grid = GridSpec::grid_for(width);
+        if width >= 60 {
+            assert!(grid.indent > 0, "{width}: 宽断点应有过程区缩进");
+        } else {
+            assert_eq!(grid.indent, 0, "{width}: 中间宽度无过程区缩进");
+        }
+        let text_col = usize::from(grid.outer);
+        let process_col = usize::from(grid.process_marker_col());
+        for (name, first, second) in &cases {
+            let snapshot = chat_reply_snapshot(1, first, 1, second);
+            assert!(
+                matches!(snapshot.items.get(2), Some(TuiRenderUnit::TuiDivider(_))),
+                "{name} {width}: Chat 投影应保留相邻回复间分隔线"
+            );
+            let mut transcript = Transcript::default();
+            let mut caches = Vec::new();
+            transcript.prepare(
+                &snapshot,
+                &TranscriptPublication::default(),
+                &mut caches,
+                grid,
+                grid.line_width(),
+                context.clone(),
+                0,
+                0,
+                0,
+                200,
+                false,
+            );
+            assert_eq!(caches.len(), 4, "{name} {width}");
+            for slot in 0..caches.len() {
+                assert!(
+                    caches[slot].lines.is_some(),
+                    "{name} {width}: slot {slot} 已渲染"
+                );
+            }
+            let divider_lines = caches[2].entry.lines();
+            assert_eq!(divider_lines.len(), 1, "{name} {width}: 分隔线单行");
+            let divider = chat_line_text(&divider_lines[0]);
+            assert!(!divider.contains('\u{2026}'), "{name} {width}: {divider:?}");
+            assert!(
+                divider
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '\u{251c}' | '\u{2500}')),
+                "{name} {width}: {divider:?}"
+            );
+            let expected_col = if first.chars().count() < 120 {
+                process_col
+            } else {
+                text_col
+            };
+            let second_col = if second.chars().count() < 120 {
+                process_col
+            } else {
+                text_col
+            };
+            assert_eq!(
+                divider.chars().position(|c| c == '\u{251c}'),
+                Some(expected_col),
+                "{name} {width}: 分隔线必须接续上一帖结束轨道：{divider:?}"
+            );
+            assert!(
+                !crate::kit::message_area::render::is_step_row(&divider_lines[0]),
+                "{name} {width}: 分隔线自身不是台阶行"
+            );
+            let first_line = chat_line_with(
+                caches[1].entry.lines(),
+                if first.chars().count() < 120 {
+                    "short"
+                } else {
+                    "head"
+                },
+            );
+            let second_line = chat_line_with(
+                caches[3].entry.lines(),
+                if second.chars().count() < 120 {
+                    "short"
+                } else {
+                    "tail"
+                },
+            );
+            assert_eq!(
+                chat_first_pipe(first_line),
+                Some(if first.chars().count() < 120 {
+                    process_col
+                } else {
+                    text_col
+                }),
+                "{name} {width}: 首条回复正文落在自身轨道：{first_line:?}"
+            );
+            assert_eq!(
+                chat_first_pipe(second_line),
+                Some(second_col),
+                "{name} {width}: 次条回复正文落在自身轨道：{second_line:?}"
+            );
+            let above = chat_line_text(
+                caches[1]
+                    .entry
+                    .lines()
+                    .last()
+                    .expect("first reply has rendered lines"),
+            );
+            let below = chat_line_text(
+                caches[3]
+                    .entry
+                    .lines()
+                    .first()
+                    .expect("second reply has rendered lines"),
+            );
+            assert_eq!(
+                above.chars().nth(expected_col),
+                Some('\u{2502}'),
+                "{name} {width}: 上方回复竖线未接住分隔线：{above:?}"
+            );
+            let below_char = below.chars().nth(expected_col);
+            let below_connected = below_char == Some('\u{2502}')
+                || (grid.indent > 0
+                    && ((expected_col == process_col && below_char == Some('\u{256f}'))
+                        || (expected_col == text_col && below_char == Some('\u{2570}'))));
+            assert!(
+                below_connected,
+                "{name} {width}: 下方 entry 未接住分隔线（col {expected_col}）：{below:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn chat_reply_divider_retargets_when_streaming_crosses_the_brief_threshold() {
+    let context = context();
+    let grid = GridSpec::grid_for(80);
+    let process_col = usize::from(grid.process_marker_col());
+    let text_col = usize::from(grid.outer);
+    let second = "tail ".repeat(30);
+    let first_brief = "a".repeat(119);
+    let first_full = "a".repeat(120);
+    let brief_snapshot = chat_reply_snapshot(1, &first_brief, 1, &second);
+    let mut transcript = Transcript::default();
+    let mut caches = Vec::new();
+    transcript.prepare(
+        &brief_snapshot,
+        &TranscriptPublication::default(),
+        &mut caches,
+        grid,
+        grid.line_width(),
+        context.clone(),
+        0,
+        0,
+        0,
+        200,
+        false,
+    );
+    let brief_divider = chat_line_text(&caches[2].entry.lines()[0]);
+    assert_eq!(
+        brief_divider.chars().position(|c| c == '\u{251c}'),
+        Some(process_col),
+        "119 字短回复期间分隔线接过程区轨道：{brief_divider:?}"
+    );
+    assert!(
+        crate::kit::message_area::render::is_step_row(&caches[3].entry.lines()[0]),
+        "短回复 → 长回复由退出台阶连接"
+    );
+    let brief_above = chat_line_text(
+        caches[1]
+            .entry
+            .lines()
+            .last()
+            .expect("brief first reply has rendered lines"),
+    );
+    assert_eq!(brief_above.chars().nth(process_col), Some('\u{2502}'));
+
+    let full_snapshot = chat_reply_snapshot(2, &first_full, 2, &second);
+    let publication = TranscriptPublication {
+        generation: 2,
+        previous_generation: 1,
+        changed_from: 1,
+        ..Default::default()
+    };
+    transcript.prepare(
+        &full_snapshot,
+        &publication,
+        &mut caches,
+        grid,
+        grid.line_width(),
+        context.clone(),
+        0,
+        0,
+        0,
+        200,
+        false,
+    );
+    let full_divider = chat_line_text(&caches[2].entry.lines()[0]);
+    assert_eq!(
+        full_divider.chars().position(|c| c == '\u{251c}'),
+        Some(text_col),
+        "跨过 120 字阈值后分隔线回到文本区轨道：{full_divider:?}"
+    );
+    assert!(
+        !crate::kit::message_area::render::is_step_row(&caches[3].entry.lines()[0]),
+        "两侧都是长回复后不再保留退出台阶"
+    );
+    let above = chat_line_text(
+        caches[1]
+            .entry
+            .lines()
+            .last()
+            .expect("long first reply has rendered lines"),
+    );
+    let below = chat_line_text(
+        caches[3]
+            .entry
+            .lines()
+            .first()
+            .expect("long second reply has rendered lines"),
+    );
+    assert_eq!(above.chars().nth(text_col), Some('\u{2502}'));
+    assert_eq!(below.chars().nth(text_col), Some('\u{2502}'));
+
+    let brief_again_snapshot = chat_reply_snapshot(3, &first_brief, 3, &second);
+    let publication = TranscriptPublication {
+        generation: 3,
+        previous_generation: 2,
+        changed_from: 1,
+        ..Default::default()
+    };
+    transcript.prepare(
+        &brief_again_snapshot,
+        &publication,
+        &mut caches,
+        grid,
+        grid.line_width(),
+        context,
+        0,
+        0,
+        0,
+        200,
+        false,
+    );
+    let brief_again_divider = chat_line_text(&caches[2].entry.lines()[0]);
+    assert_eq!(
+        brief_again_divider.chars().position(|c| c == '\u{251c}'),
+        Some(process_col),
+        "再次跌回 120 字阈值以下时分隔线回到过程区轨道：{brief_again_divider:?}"
+    );
+    assert!(
+        crate::kit::message_area::render::is_step_row(&caches[3].entry.lines()[0]),
+        "短回复 → 长回复再次由退出台阶连接"
+    );
+    let above = chat_line_text(
+        caches[1]
+            .entry
+            .lines()
+            .last()
+            .expect("brief first reply has rendered lines"),
+    );
+    assert_eq!(above.chars().nth(process_col), Some('\u{2502}'));
+}
+
+fn assistant_entry(text: &str, content_hash: u64) -> TuiRenderUnit {
+    TuiRenderUnit::TuiAssistantBubble(Arc::new(TuiAssistantBubble {
+        text: text.to_owned(),
+        reasoning: None,
+        message_id: None,
+        started_at: None,
+        duration_ms: None,
+        content_hash,
+    }))
+}
+
+fn chat_reply_snapshot(
+    generation: u64,
+    first: &str,
+    first_hash: u64,
+    second: &str,
+) -> ViewModelsSnapshot {
+    let mut items = im::vector![
+        TuiRenderUnit::TuiUserBubble(TuiUserBubble::new("ask".into())),
+        assistant_entry(first, first_hash),
+        assistant_entry(second, 10),
+    ];
+    crate::kit::acp_events::render::insert_turn_dividers(&mut items, 0, false);
+    ViewModelsSnapshot { generation, items }
+}
+
+fn chat_line_text(line: &Line<'static>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn chat_line_with<'a>(lines: &'a [Line<'static>], needle: &str) -> &'a Line<'static> {
+    lines
+        .iter()
+        .find(|line| chat_line_text(line).contains(needle))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {needle:?} in {:?}",
+                lines.iter().map(chat_line_text).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn chat_first_pipe(line: &Line<'static>) -> Option<usize> {
+    chat_line_text(line).chars().position(|c| c == '\u{2502}')
 }
 
 #[path = "history_page_test.rs"]

@@ -273,6 +273,7 @@ pub fn reset_window_paging_state() {
     state.next_request_seq = next_request_seq;
     drop(state);
     atoms::HISTORY_WINDOW_GENERATION.set(0);
+    crate::kit::history_paging::reset_empty_view_fill_budget();
 }
 
 /// 桥接窗口 `begin_window` 后同步给 consumer；后续页请求使用这个代次。

@@ -385,7 +385,10 @@ fn begin_open(session_id: String, anchor: Option<HistoryEntryAnchor>) -> bool {
             anchor,
         })
     }) {
-        WindowEnqueue::Sent(_) => true,
+        WindowEnqueue::Sent(_) => {
+            crate::kit::history_paging::reset_empty_view_fill_budget();
+            true
+        }
         // 已分配 key 但队列关闭：回滚 claim，避免永久占用在途标记。
         WindowEnqueue::Closed(request_key) => {
             release_open_for(&session_id, request_key);

@@ -293,7 +293,21 @@ async fn handle_agent_text_submit(
     }
 
     if acp_client.supports_user_input_queue() && !crate::kit::input_area::is_remote_command(&text) {
-        if let Err(error) = crate::kit::steer_state::enqueue(text, attachments, plugin_selections) {
+        // 提交期间才协商到输入队列时沿用已确定的正文，不能再次分配 Quest ID。
+        let (draft, wire) = if crate::kit::quest::enabled()
+            && let Some((_, body)) = crate::kit::quest::parse_user(&text)
+        {
+            (body.to_owned(), Some(text))
+        } else {
+            (text, None)
+        };
+        if let Err(error) = crate::kit::steer_state::enqueue(
+            draft,
+            attachments,
+            plugin_selections,
+            wire.as_deref(),
+            None,
+        ) {
             warn!(error = %error, "user input enqueue failed; draft retained for recovery");
         }
         return Ok(());

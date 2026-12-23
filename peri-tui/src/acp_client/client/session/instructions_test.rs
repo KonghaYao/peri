@@ -11,6 +11,19 @@ use std::time::Duration;
 
 const INSTRUCTIONS_KEY: &str = "peri.instructions";
 
+#[test]
+fn test_quest_instructions_are_opt_in_and_fit_server_admission() {
+    let chat = super::transition::interactive_instructions(false);
+    let quest = super::transition::interactive_instructions(true);
+    assert_eq!(chat, crate::acp_client::TUI_SESSION_INSTRUCTIONS);
+    assert!(!chat.contains("[replay:"));
+    assert!(quest.starts_with(chat.as_ref()));
+    assert!(quest.contains("[replay:{id}]"));
+    assert!(quest.contains("[replay:Qabc123]"));
+    assert!(quest.len() <= 64 * 1024);
+    assert!(!quest.contains(peri_acp_types::model::SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+}
+
 fn interactive_client() -> (AcpTuiClient, MpscServerTransport) {
     let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (client, _, _) = AcpTuiClient::new_interactive(transport);

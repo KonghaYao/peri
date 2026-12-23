@@ -12,7 +12,9 @@
 // clippy 触发 needless_update 警告。该警告来自宏展开而非用户代码，模块级抑制。
 #![allow(clippy::needless_update)]
 
-use super::{attachment, attachment_preview, hooks, mouse, paste, popup, render, submit};
+use super::{
+    attachment, attachment_preview, hooks, mouse, paste, popup, quest_composer, render, submit,
+};
 
 use attachment::AttachmentEdge;
 use hooks::CjkGhostFix;
@@ -41,6 +43,7 @@ use crate::kit::board::BoardPanel;
 use crate::kit::memory_pressure::{MemoryPressure, memory_pressure};
 use crate::kit::mention_popup::MentionPopup;
 use crate::kit::message_area::grid::GridSpec;
+use crate::kit::quest;
 use crate::kit::slash_completion::{SlashCompletion, SlashCompletionItem};
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
@@ -98,6 +101,8 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let steer_height = hooks.use_state(|| 0u16);
     let steers = hooks.use_atom(&crate::kit::steer_state::STEERS);
     let steer_session = hooks.use_atom(&crate::kit::atoms::ACTIVE_SESSION_ID);
+    let drafts = quest_composer::mount(&mut hooks, state);
+    let reply = drafts.read().active.clone();
     // 终端窗口焦点：FocusGained/FocusLost 事件驱动，切换 tmux 窗格/终端标签时隐藏光标
     let term_focused = hooks.use_state(|| true);
     // i18n 语言切换订阅
@@ -154,6 +159,9 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         EventScope::Current,
         EventPriority::Normal,
         move |event| match event {
+            Event::Key(_) | Event::Paste(_) if quest::composer::SWITCHING.get() => {
+                EventResult::Ignored
+            }
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 if !crate::kit::focus_router::input_accepts_key(&key) {
                     return EventResult::Ignored;
@@ -504,7 +512,9 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
                     .and_then(|mu| mu.try_lock())
                     .and_then(|mut g| g.take())
                 {
-                    state_for_effect.write().replace_all_no_undo(text);
+                    drafts
+                        .write_no_update()
+                        .rollback(&mut state_for_effect.write(), &text);
                 }
             },
             hb_val,
@@ -515,8 +525,17 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let selection_range = editor.selection_range();
     // 占位符文本：优先使用 prediction（Tab 补全），其次使用 editor 设定的占位符
     let pred_text = hooks.use_atom(&PREDICTION).read().text.clone();
+    let new_quest = quest::enabled().then(|| {
+        i18n::tr(if reply.is_some() {
+            "quest-draft"
+        } else {
+            "quest-new-hint"
+        })
+    });
     let placeholder_str: Option<&str> = if !pred_text.is_empty() {
         Some(pred_text.as_str())
+    } else if new_quest.is_some() {
+        new_quest.as_deref()
     } else if !editor.placeholder.is_empty() {
         Some(editor.placeholder.as_str())
     } else {
@@ -629,7 +648,7 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         .read()
         .iter()
         .take(QUEUE_VISIBLE_MAX)
-        .map(|input| input.text.clone())
+        .map(|input| submit::legacy_draft(&input.text).to_owned())
         .collect();
     let queue_has_more = input_buffer_handle.read().len() > QUEUE_VISIBLE_MAX;
     let queue_lines = render::build_queue_lines(&queue_items, queue_has_more, text_width);
@@ -671,12 +690,15 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         .saturating_add(preview.height);
     let restore_epoch = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
     let restore_pending = steers.read().pending_recovery_ids(&steer_session_id);
-    let draft_empty = text.is_empty() && PENDING_ATTACHMENTS.state().read().is_empty();
+    let draft_empty = drafts
+        .read()
+        .normal_empty(text.is_empty() && PENDING_ATTACHMENTS.state().read().is_empty());
     let restore_deps = (
         steer_session_id.clone(),
         restore_epoch,
         restore_pending,
         draft_empty,
+        quest::reply_switching(),
     );
     hooks.use_effect(
         move || {
@@ -686,24 +708,20 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
             {
                 return;
             }
-            let draft_is_empty =
-                editor.text.is_empty() && PENDING_ATTACHMENTS.state().read().is_empty();
+            if quest::reply_switching() {
+                return;
+            }
+            // 同帧的回滚或后台粘贴可能已写入正文，取回前在编辑器锁内再确认一次。
+            let draft_empty = drafts
+                .read()
+                .normal_empty(editor.is_empty() && PENDING_ATTACHMENTS.state().read().is_empty());
             let recovered = crate::kit::steer_state::STEERS.state().write().recover(
                 &steer_session_id,
                 restore_epoch,
-                draft_is_empty,
+                draft_empty,
             );
             if let Some(input) = recovered {
-                editor.replace_all_no_undo(input.original_draft);
-                drop(editor);
-                let recovered = crate::kit::steer_state::attachments_from_content(&input.content);
-                crate::kit::steer_state::retain_attachment_uploads(&recovered);
-                PENDING_ATTACHMENTS.set(recovered);
-                // 撤回回执带回同一组插件选择；重新提交时不再读取“当前全局选择”。
-                PENDING_PLUGIN_SELECTIONS.set(input.plugin_selections);
-                crate::kit::input_history::reset_history_cursor();
-                popup::reset_mention_popup();
-                popup::reset_slash_popup();
+                drafts.write_no_update().recover_input(&mut editor, input);
             }
         },
         restore_deps,
@@ -798,6 +816,9 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     );
     let shown_session_title = if direct_submitting {
         submitting_title.as_str()
+    } else if props.session_title_visible && quest::enabled() {
+        // The provisional title is the first user message, including its routing ID.
+        quest::parse_user(&session_title).map_or(session_title.as_str(), |(_, body)| body)
     } else if props.session_title_visible {
         session_title.as_str()
     } else {
@@ -805,14 +826,21 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     };
 
     // 保持 Text 的主题与透明背景；边线重绘由 CjkGhostFix 处理。
-    let composer_paragraph = Paragraph::new(composer_lines).block(render::build_composer_block(
+    let composer_block = render::build_composer_block(
         loading,
         shown_session_title,
         composer_tags.as_deref(),
         footer_right,
-        props.session_title_visible || direct_submitting,
+        reply.is_none() && (props.session_title_visible || direct_submitting),
         props.max_lines.is_none(),
         composer_area.map(|a| a.width).unwrap_or(80),
+    );
+    let composer_paragraph = Paragraph::new(composer_lines).block(quest_composer::decorate(
+        &mut hooks,
+        composer_block,
+        composer_area.filter(|_| !hidden),
+        *overlay_height.lock(),
+        reply.as_ref(),
     ));
 
     element!(
@@ -873,7 +901,7 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
                     on_action: Arc::new(Mutex::new(Handler::from(move |action: crate::kit::steer_queue::SteerQueueAction| {
                         let draft_is_empty = state.read().text.is_empty()
                             && PENDING_ATTACHMENTS.state().read().is_empty();
-                        crate::kit::steer_state::act(action, draft_is_empty);
+                        crate::kit::steer_state::act(action, drafts.read().normal_empty(draft_is_empty));
                     }))),
                 )).into_any()
             } else if !hidden && !queue_lines.is_empty() {

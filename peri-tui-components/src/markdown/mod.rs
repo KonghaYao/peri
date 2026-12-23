@@ -94,6 +94,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 mod parser;
+pub use convert::wrap_styled_line;
 pub use parser::*;
 
 pub use fence::{

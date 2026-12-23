@@ -16,6 +16,8 @@
 
 相邻 chunk 增长同一语义段；新消息或交错的工具、推理、子任务保留各自身份与顺序。真实终态才归档或结束对应运行。暂停保留可见内容并停止 loading；失败留下诊断；reset、加载和 rewind 使旧代次的迟到通知与发布失效。[输入消费](../../peri-tui/src/kit/steer_consumer.rs) · [通知解码](../../peri-tui/src/kit/acp_notifier.rs) · [状态桥](../../peri-tui/src/kit/acp_bridge.rs)
 
+消息视图的轮次与回复分隔线共用 `kit/acp_events/render/publication.rs` 的分隔线投影：Chat 只在后续用户 prompt 与直接相邻的有正文回复之间加线，常规 User → Assistant 轮次不加；Quest 展开正文在每两个相邻回复（含追问后的回答）之间加线，标题下与末条后不加。分隔线只属于展示层。
+
 主聊天与子任务详情只为收到的推理内容显示思考行。纯正文在流式输出和归档后都直接显示。首个正文片段、下一段消息、工具启动或运行结束会冻结当前推理耗时，后续正文和工具用时独立计算。子任务预览按段分配本地折叠身份，ACP 消息标识缺失、迟到或复用时，用户展开的段仍可独立操作。
 
 ## 历史首屏、翻页和内存
@@ -28,7 +30,7 @@
 | `history-window-v1=false`，且 V2 关闭 | 使用既有历史分页/回放路径；窗口淘汰规则不适用。 |
 | `history-v2=true` | 只请求 V2，服务端未选中会显式失败。load 内嵌 initial；后续只读请求经 `_peri/history`。同视图代次分页替换历史前缀并保留 live 尾部，seek/reopen 换代时按新窗口重建。 |
 
-V1 页面在发送前预留解码与并页预算；返回时校验 session、generation、snapshot 与请求身份，迟到页整页丢弃并退还预留。条目正文由 committed 持有，窗口记录段身份、预算、边界游标、pins 与阅读锚点。只有确认持久化且可释放的段参与淘汰；保护视口邻近内容，留下可逆向回填的 gap。位于轮次分隔线时，用紧邻用户消息及其视觉偏移保持阅读位置。
+V1 页面在发送前预留解码与并页预算；返回时校验 session、generation、snapshot 与请求身份，迟到页整页丢弃并退还预留。条目正文由 committed 持有，窗口记录段身份、预算、边界游标、pins 与阅读锚点。只有确认持久化且可释放的段参与淘汰；保护视口邻近内容，留下可逆向回填的 gap。位于轮次或回复分隔线时，用紧邻用户消息或含正文的助手回复及其视觉偏移保持阅读位置。
 
 释放包含 committed、索引、折叠、选择与渲染缓存。bridge 发布结构代次，渲染器确认清除旧引用后才归还预算。TurnDone 或 CompactCompleted 自身不足以证明正文可淘汰。工具卡按真实消息身份归属，子任务预览另有上限。结构代次当前可能失效整个渲染缓存，因此单页预算不能推导出进程 RSS 上限。回归要检查旧强引用释放及阅读位置，而不仅是元素数。[窗口接纳](../../peri-tui/src/kit/acp_events/history_window/) · [V2 投影](../../peri-tui/src/kit/acp_events/history_v2.rs) · [恢复与滚动验证](../verification/history-restore-scroll.md)
 
