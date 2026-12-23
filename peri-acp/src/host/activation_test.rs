@@ -19,11 +19,15 @@ use tokio_util::sync::CancellationToken;
 
 /// 最小 tracing 捕获（与 `host/diagnostics_test.rs` 同形）：断言重查 warn 可观察。
 #[derive(Clone, Default)]
-struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+struct LogBuffer {
+    bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+    changed: Arc<std::sync::Condvar>,
+}
 
 impl std::io::Write for LogBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        self.bytes.lock().unwrap().extend_from_slice(bytes);
+        self.changed.notify_all();
         Ok(bytes.len())
     }
 
@@ -34,7 +38,22 @@ impl std::io::Write for LogBuffer {
 
 impl LogBuffer {
     fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+    }
+
+    fn wait_for(&self, message: &str) {
+        let (bytes, _) = self
+            .changed
+            .wait_timeout_while(
+                self.bytes.lock().unwrap(),
+                Duration::from_secs(5),
+                |bytes| !String::from_utf8_lossy(bytes).contains(message),
+            )
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(message),
+            "{message}"
+        );
     }
 
     fn warn_subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
