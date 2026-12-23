@@ -472,7 +472,7 @@ fn subagent(id: &str) -> TuiRenderUnit {
 #[test]
 #[serial]
 fn collect_subagents_includes_assignment_label_and_status() {
-    fn subagent(id: &str, label: &str, running: bool, is_error: bool) -> TuiRenderUnit {
+    fn labeled_subagent(id: &str, label: &str, running: bool, is_error: bool) -> TuiRenderUnit {
         let mut unit = subagent(id);
         if let TuiRenderUnit::TuiSubAgentGroup(ref mut group) = unit {
             group.agent_name = label.to_string();
@@ -486,8 +486,8 @@ fn collect_subagents_includes_assignment_label_and_status() {
     }
 
     let _vm = ViewModelsGuard::install(vec![
-        subagent("child-7", "inspector · parser", true, false),
-        subagent("child-4", "reviewer · parser", false, true),
+        labeled_subagent("child-7", "inspector · parser", true, false),
+        labeled_subagent("child-4", "reviewer · parser", false, true),
     ]);
     let view_models = VIEW_MODELS.state();
     let snapshot = view_models.read();
