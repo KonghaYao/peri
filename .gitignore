@@ -172,7 +172,6 @@ claude-blog-cn
 !scripts/swarm-mini-image-smoke.py
 !scripts/test-i386.py
 !scripts/test-loongarch64.py
-!scripts/test-install-beta.py
 !scripts/test-install.py
 !scripts/package-mini-native.py
 !scripts/test-mini-native.py
