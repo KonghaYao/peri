@@ -60,22 +60,18 @@ async fn dispatch_query_error_is_retried_within_budget_and_reminder_is_processed
     let fault = async {
         gate.entered.notified().await;
         rename_mq_table(&db_path, "thread_mq", "thread_mq_offline").await;
-        gate.release.notify_one();
-        // 等 dispatch 至少失败一次并进入退避后再恢复存储，不依赖固定睡眠竞态。
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if logs_for_fault
-                    .text()
-                    .contains("continuation dispatch query failed")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        // 只冻结本次重查的预算。阻塞任务存活期间，Tokio 不会在等待真实 SQLite I/O
+        // 时自动推进时钟；首个错误可见且表已恢复后，才让退避定时器继续走时。
+        let runtime = tokio::runtime::Handle::current();
+        tokio::time::pause();
+        tokio::task::spawn_blocking(move || {
+            gate.release.notify_one();
+            logs_for_fault.wait_for("continuation dispatch query failed");
+            runtime.block_on(rename_mq_table(&db_path, "thread_mq_offline", "thread_mq"));
         })
         .await
-        .expect("dispatch 必须进入查询重查");
-        rename_mq_table(&db_path, "thread_mq_offline", "thread_mq").await;
+        .unwrap();
+        tokio::time::resume();
     };
     let (response, ()) = tokio::join!(dispatch, fault);
     let response = response.unwrap();

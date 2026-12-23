@@ -752,7 +752,7 @@ async fn child_lifecycle_events_reach_agent_event_without_active_turn() {
     crate::host::user_input::ensure_mailbox(&sid, &cfg, &wire)
         .await
         .unwrap();
-    let child_id = "board-child-7";
+    let child_id = "child-7";
     let stream = peri_acp_types::event::ChildEventStream::new(
         child_id.into(),
         peri_acp_types::session::ExecutionBinding {
@@ -768,13 +768,13 @@ async fn child_lifecycle_events_reach_agent_event_without_active_turn() {
     );
     for event in [
         peri_acp_types::event::ExecutorEvent::SubagentStarted {
-            agent_name: "board-worker".into(),
+            agent_name: "worker".into(),
             instance_id: child_id.into(),
             is_background: true,
             parent_tool_call_id: None,
         },
         peri_acp_types::event::ExecutorEvent::SubagentStopped {
-            agent_name: "board-worker".into(),
+            agent_name: "worker".into(),
             instance_id: child_id.into(),
             result: "done".into(),
             is_error: false,

@@ -39,7 +39,7 @@ use serde_json::json;
 use serial_test::serial;
 
 use crate::host::requests::tests::{HomeDirGuard, MockTransport};
-use crate::host::workspace::board_consumer_test_hook::with_board_startup;
+use crate::host::workspace::consumer_startup_test_hook::with_consumer_startup;
 use crate::host::AcpServerConfig;
 use crate::host::SessionState;
 use crate::provider::LlmProvider;
@@ -48,12 +48,8 @@ use crate::transport::AcpTransport;
 type Transport = Arc<dyn AcpTransport>;
 type SharedSessionStates = Mutex<Option<Weak<tokio::sync::Mutex<HashMap<String, SessionState>>>>>;
 
-/// 人为注入的通用 Board consumer 启动失败（test-only seam）。
-///
-/// 测试桩激活时 `start_board_consumer` 直接返回该错误，由 `start_consumers`
-/// 包装为 -32603；不依赖真实 vb、Board 私有目录校验或租约语义，只用来制造
-/// 可断言的原始启动失败。
-const INJECTED_CONSUMER_FAILURE: &str = "injected: Board consumer startup failed";
+/// Session publication fails after provisional registration.
+const INJECTED_CONSUMER_FAILURE: &str = "injected: session consumer startup failed";
 
 fn hermetic_home(tmp: &tempfile::TempDir) -> HomeDirGuard {
     let home = tmp.path().join("home");
@@ -65,7 +61,7 @@ fn write_settings(target: &Path) {
     std::fs::create_dir_all(target.join(".peri")).unwrap();
     std::fs::write(
         target.join(".peri/settings.json"),
-        r#"{"config":{"active_alias":"sonnet","providers":[{"id":"test","type":"openai","apiKey":"key","models":{"sonnet":"model"}}],"betas":{"coordinator-v1":true}}}"#,
+        r#"{"config":{"active_alias":"sonnet","providers":[{"id":"test","type":"openai","apiKey":"key","models":{"sonnet":"model"}}]}}"#,
     )
     .unwrap();
 }
@@ -347,7 +343,7 @@ async fn create_source(
 ) -> (HashMap<String, SessionState>, String, Transport) {
     let transport: Transport = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
-    let created = with_board_startup(
+    let created = with_consumer_startup(
         Ok(()),
         crate::host::requests::handle_request(
             "session/new",
@@ -422,7 +418,7 @@ async fn session_new_consumer_startup_failure_preserves_error_and_committed_draf
     cfg.reserved_root_session_id = true;
     let transport: Transport = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
-    let error = with_board_startup(
+    let error = with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::handle_request(
             "session/new",
@@ -480,7 +476,7 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
     cfg.reserved_root_session_id = true;
     let transport: Transport = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
-    let result = with_board_startup(
+    let result = with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::handle_request(
             "session/new",
@@ -531,7 +527,7 @@ async fn handle_fork_shutdown_unconfirmed_preserves_original_error() {
     let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (mut sessions, source, transport) = create_source(&cfg, &target).await;
 
-    let result = with_board_startup(
+    let result = with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::handle_request(
             "session/fork",
@@ -579,7 +575,7 @@ async fn handle_fork_abandon_failure_preserves_original_error() {
     let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (mut sessions, source, transport) = create_source(&cfg, &target).await;
 
-    let error = with_board_startup(
+    let error = with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::handle_request(
             "session/fork",
@@ -625,7 +621,7 @@ async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let result = with_board_startup(
+    let result = with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::session_lifecycle::handle_fork_shared(
             &json!({"sessionId": source}),
@@ -674,7 +670,7 @@ async fn handle_fork_shared_abandon_failure_preserves_original_error() {
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let error = with_board_startup(
+    let error = with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::session_lifecycle::handle_fork_shared(
             &json!({"sessionId": source}),
@@ -719,7 +715,7 @@ async fn handle_fork_shared_attach_failure_deletes_fork_target_row() {
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let error = with_board_startup(
+    let error = with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::session_lifecycle::handle_fork_shared(
             &json!({"sessionId": source}),
@@ -770,7 +766,7 @@ async fn handle_fork_shared_live_conflict_preserves_retry_error_when_abandon_fai
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let error = with_board_startup(
+    let error = with_consumer_startup(
         Ok(()),
         crate::host::requests::session_lifecycle::handle_fork_shared(
             &json!({"sessionId": source}),

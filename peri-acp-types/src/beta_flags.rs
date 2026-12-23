@@ -2,8 +2,8 @@
 //!
 //! 设计单一事实源：`docs/design/05-beta-flags.md`。flag **存在性**的唯一权威是本模块
 //! 的 [`BETA_FLAGS`]（与 MetaHarness 常量表同址，集中声明）：settings 校验、装配方
-//! 与 TUI 都从本表取值，消费方**不写字符串字面量**。当前注册 `coordinator-v1`、
-//! `async-compact-v1` 与 `quest-mode`（均默认关闭）。新增 flag 仍按本契约接入。
+//! 与 TUI 都从本表取值，消费方不写字符串字面量。当前注册 `async-compact-v1` 与
+//! `quest-mode`（均默认关闭）。新增 flag 仍按本契约接入。
 //!
 //! 边界（设计 §定位）：
 //! - flag 不是通用配置：常态能力参数用各自领域的 typed 字段表达；
@@ -40,9 +40,6 @@ pub struct BetaFlag {
     pub lifecycle: BetaFlagLifecycle,
 }
 
-/// `coordinator-v1`：Coordinator（含 Board）开关。
-pub const COORDINATOR_V1: &str = "coordinator-v1";
-
 /// `async-compact-v1`：实验性异步压缩开关。
 pub const ASYNC_COMPACT_V1: &str = "async-compact-v1";
 
@@ -51,19 +48,12 @@ pub const QUEST_MODE: &str = "quest-mode";
 
 /// Beta flag 清单（顺序即 TUI 面板区块顺序，发布后保持稳定）。
 ///
-/// `coordinator-v1` 默认关闭：开启后 Board 替换 TodoWrite，并激活 coordinator 模式，
-/// 随新会话装配生效。
 /// `async-compact-v1` 默认关闭：开启后自动压缩在软阈值尝试后台摘要，硬阈值由 Full
 /// 兜底，随新会话装配生效。
 /// `quest-mode` 默认关闭：开启后 TUI 显示 Quest 任务视图与新会话指令；TUI 在客户端
 /// 启动时读取一次，修改后需重启客户端并新建会话。注册表只为 flag 提供身份与生效
 /// 时机；装配方按冻结值消费，不在此处解释能力语义。
 pub const BETA_FLAGS: &[BetaFlag] = &[
-    BetaFlag {
-        id: COORDINATOR_V1,
-        description: "Coordinate agents on an embedded project Board.",
-        lifecycle: BetaFlagLifecycle::NewSession,
-    },
     BetaFlag {
         id: ASYNC_COMPACT_V1,
         description: "Run automatic compaction asynchronously with background summaries.",

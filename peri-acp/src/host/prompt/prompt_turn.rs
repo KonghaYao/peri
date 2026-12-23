@@ -199,21 +199,6 @@ pub(crate) fn ensure_plugin_selections_negotiated(
     Ok(())
 }
 
-/// 构造 ToolInvoke 的最终目标 resolver：Coordinator 激活时按白名单过滤，
-/// 普通会话闭包恒真。与中间件链共用 `coordinator_tool_allowed`。
-fn build_tool_invocation_resolver(
-    coordinator_mode: &Arc<peri_acp_types::coordinator::CoordinatorMode>,
-) -> Arc<dyn peri_agent::tools::ToolInvocationResolver> {
-    let mode = Arc::clone(coordinator_mode);
-    Arc::new(
-        peri_middlewares::tool_search::ExecuteExtraToolResolver::with_target_filter(Some(
-            Arc::new(move |tool: &dyn peri_agent::tools::BaseTool| {
-                !mode.is_active() || peri_middlewares::coordinator::coordinator_tool_allowed(tool)
-            }),
-        )),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_prompt_attempt(
     params: Value,
@@ -234,6 +219,8 @@ pub(super) async fn run_prompt_attempt(
 ) -> Result<outcome::PromptOutcome, AcpError> {
     // Borrow deployment services; turn-owned callbacks clone only their existing handles.
     // Provider/config snapshots remain below, after the session snapshot is captured.
+    let tool_invocation_resolver: Arc<dyn peri_agent::tools::ToolInvocationResolver> =
+        Arc::new(peri_middlewares::tool_search::ExecuteExtraToolResolver::default());
     let provider = &deployment.provider;
     let peri_config = &deployment.peri_config;
     let permission_mode = &deployment.permission_mode;
@@ -400,21 +387,10 @@ pub(super) async fn run_prompt_attempt(
             .ok_or_else(|| AcpError::new(-32602, "session not found"))?;
         // 冻结输入是执行前置条件，必须在移交正文所有权**之前**验证：
         // 否则缺少 frozen 的会话会停在 Host 空手、执行器未启动的状态。
-        let Some(frozen) = state.frozen.as_ref() else {
+        if state.frozen.is_none() {
             return Err(AcpError::new(
                 -32603,
                 "Session has no frozen snapshot; refusing to rebuild it from the current state",
-            ));
-        };
-        if crate::session::coordinator_beta_enabled(frozen)
-            && !state
-                .environment
-                .as_ref()
-                .is_some_and(|env| env.board_consumer_ready())
-        {
-            return Err(AcpError::new(
-                -32010,
-                "Coordinator is active in another window or waiting for Board to reconnect",
             ));
         }
         if state.event_health().dirty {
@@ -595,12 +571,6 @@ pub(super) async fn run_prompt_attempt(
         let peri_config = Arc::clone(&peri_config_snapshot);
         Arc::new(move || crate::host::compact_config::load_compact_config(&peri_config))
     };
-    // 会话级模式句柄（与 stage 装配、TUI 模式事件共用同一 `Arc`）。
-    // 无会话记录（print/测试）时保守落一个关闭态实例，不伪造可用模式。
-    let coordinator_mode = session_manager
-        .coordinator_mode_for(&session_id)
-        .unwrap_or_else(|| Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)));
-    let tool_invocation_resolver = build_tool_invocation_resolver(&coordinator_mode);
 
     // 同源收口（§6.4）：宿主**不**注入 frozen 构建器。曾经的 `FrozenFallbackBuilder`
     // 会在 `turn.frozen=None` 时按当前目录/配置重冻一份，那是同源规则的第三入口；
@@ -631,7 +601,6 @@ pub(super) async fn run_prompt_attempt(
         cancel,
         broker,
         permission_mode: permission_mode.clone(),
-        coordinator_mode,
         session_access: Some(Arc::new(session_manager.clone())
             as Arc<dyn peri_acp_types::session::SessionAccessPort>),
         session_resources: Some(session_resources.clone()),
@@ -993,6 +962,3 @@ pub(super) fn take_recall_for_turn(
 pub(super) fn recall_overwrite_allowed(continuation: bool) -> bool {
     !continuation
 }
-#[cfg(test)]
-#[path = "prompt_turn/tool_resolver_test.rs"]
-mod tool_resolver_tests;

@@ -160,7 +160,7 @@ pub struct CapabilityTool {
 
 /// 能力在子 Agent / Workflow 执行面上的继承策略。
 ///
-/// 默认能力随子 Agent 与 Workflow 继承；主链独占能力（如 workspace 看板）必须
+/// 默认能力随子 Agent 与 Workflow 继承；主链独占能力必须
 /// 显式关闭两路，否则会越过 `ChainSlot` 原有的 main-only 限制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapabilityInheritance {
@@ -661,26 +661,16 @@ pub fn validate_user_server_name(name: &str) -> Result<(), CapabilityRegistryErr
     Ok(())
 }
 
-/// Board has a separate, host-managed stdio connection. Reserve its name
-/// through the same validators as the builtin servers without registering a
-/// builtin capability or migration alias.
-pub fn is_managed_board_server_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("board")
-}
-
 /// Server names that cannot be assigned by configuration or ACP.
 pub fn is_reserved_server_name(name: &str) -> bool {
-    is_managed_board_server_name(name)
-        || BUILTIN_V5_RESERVED_SERVER_NAMES.contains(&name)
-        || super::is_reserved_instance_name(name)
+    BUILTIN_V5_RESERVED_SERVER_NAMES.contains(&name) || super::is_reserved_instance_name(name)
 }
 
 /// 大小写不敏感版本：ACP 注册名历史上按 ASCII 大小写不敏感拒绝。
 pub fn is_reserved_server_name_ignore_ascii_case(name: &str) -> bool {
-    is_managed_board_server_name(name)
-        || BUILTIN_V5_RESERVED_SERVER_NAMES
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    BUILTIN_V5_RESERVED_SERVER_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
         || BUILTIN_V5_CAPABILITIES
             .iter()
             .any(|capability| capability.legacy_instance.eq_ignore_ascii_case(name))

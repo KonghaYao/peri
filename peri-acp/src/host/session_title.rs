@@ -59,12 +59,6 @@ enum Offer {
     Fallback(FailureClass),
 }
 
-enum GenerateOutcome {
-    Named,
-    Skipped,
-    Failed(FailureClass),
-}
-
 /// Only these bounded input excerpts live past delivery. Idle and named sessions have no task.
 #[derive(Default)]
 struct Attempts {
@@ -165,6 +159,7 @@ pub(crate) struct TitleSlot {
 
 #[cfg(test)]
 pub(super) struct TitleTestHooks {
+    pub(super) fallback_write_started: tokio::sync::Notify,
     /// Pauses after the fallback commit is recorded and before its update is sent.
     pub(super) fallback_committed: tokio::sync::Notify,
     pub(super) release_fallback: tokio::sync::Notify,
@@ -176,6 +171,7 @@ pub(super) struct TitleTestHooks {
 impl Default for TitleTestHooks {
     fn default() -> Self {
         Self {
+            fallback_write_started: tokio::sync::Notify::new(),
             fallback_committed: tokio::sync::Notify::new(),
             release_fallback: tokio::sync::Notify::new(),
             generate_started: tokio::sync::Notify::new(),
@@ -270,7 +266,7 @@ impl SessionTitle {
             HostTaskKind::SessionTitle,
             async move {
                 loop {
-                    let outcome = tokio::select! {
+                    let proposal = tokio::select! {
                         biased;
                         () = shutdown.cancelled() => {
                             let attempt = worker.slot.attempts.lock().used;
@@ -289,11 +285,16 @@ impl SessionTitle {
                                 .await;
                             return;
                         }
-                        outcome = worker.generate(&seed) => outcome,
+                        proposal = worker.generate(&seed) => proposal,
+                    };
+                    let outcome = match proposal {
+                        Ok(Some(name)) => worker.commit_generated(&shutdown, &name).await,
+                        Ok(None) => Ok(()),
+                        Err(class) => Err(class),
                     };
                     let named = match outcome {
-                        GenerateOutcome::Named | GenerateOutcome::Skipped => true,
-                        GenerateOutcome::Failed(class) => {
+                        Ok(()) => true,
+                        Err(class) => {
                             let attempt = worker.slot.attempts.lock().used;
                             tracing::warn!(
                                 session_id = %worker.session_id,
@@ -333,21 +334,7 @@ impl SessionTitle {
             HostTaskKind::SessionTitle,
             async move {
                 let _guard = FallbackGuard(Arc::clone(&worker.slot));
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => {
-                        tracing::info!(
-                            session_id = %worker.session_id,
-                            attempt,
-                            failure = FailureClass::Shutdown.as_str(),
-                            "session title task stopped during shutdown"
-                        );
-                    }
-                    () = worker.slot.stop.cancelled() => {
-                        worker.persist_fallback(&shutdown, reason, attempt).await;
-                    }
-                    () = worker.write_fallback(reason, attempt) => {}
-                }
+                worker.persist_fallback(&shutdown, reason, attempt).await;
             },
         );
         if result.is_err() {
@@ -361,40 +348,30 @@ impl SessionTitle {
         }
     }
 
-    /// Persists the deterministic fallback without letting a shutdown wait on it.
-    /// A manual `session/rename` holds `publication` across its write and cancellation,
-    /// so this writer observes the manual title and exits without writing once it
-    /// acquires the same lock.
+    /// A rename holds publication through its write. Recheck metadata under the same
+    /// lock, then settle any admitted write inside the bounded host task owner.
     async fn persist_fallback(
         &self,
         shutdown: &CancellationToken,
         reason: FailureClass,
         attempt: u8,
     ) {
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
-                tracing::info!(
-                    session_id = %self.session_id,
-                    attempt,
-                    failure = FailureClass::Shutdown.as_str(),
-                    "session title fallback skipped during shutdown"
-                );
-            }
-            () = self.write_fallback(reason, attempt) => {}
-        }
-    }
-
-    /// Commits the deterministic fallback, or republishes a fallback this slot already
-    /// committed if a cancellation interrupted its earlier notification.
-    async fn write_fallback(&self, reason: FailureClass, attempt: u8) {
         let Some(fallback) = self.slot.attempts.lock().fallback.clone() else {
             return;
         };
-        let _guard = self.slot.publication.lock().await;
-        let meta = match self.resources.load_session_meta(&self.session_id).await {
-            Ok(meta) => meta,
-            Err(_) => {
+        let Some(_guard) = shutdown
+            .run_until_cancelled(self.slot.publication.lock())
+            .await
+        else {
+            return;
+        };
+        let meta = match shutdown
+            .run_until_cancelled(self.resources.load_session_meta(&self.session_id))
+            .await
+        {
+            Some(Ok(meta)) => meta,
+            None => return,
+            Some(Err(_)) => {
                 tracing::warn!(
                     session_id = %self.session_id,
                     attempt,
@@ -404,7 +381,7 @@ impl SessionTitle {
                 return;
             }
         };
-        if meta.hidden {
+        if shutdown.is_cancelled() || meta.hidden {
             return;
         }
         if let Some(title) = meta.title.as_deref() {
@@ -415,12 +392,7 @@ impl SessionTitle {
             if already_handled {
                 return;
             }
-            let delivered = notify::send_session_info_update_with_title(
-                self.transport.as_ref(),
-                &self.session_id,
-                Some(title),
-            )
-            .await;
+            let delivered = self.publish_title(shutdown, title).await;
             if delivered {
                 self.slot.attempts.lock().fallback_notified = true;
             }
@@ -431,6 +403,10 @@ impl SessionTitle {
                 "session title fallback saved"
             );
             return;
+        }
+        #[cfg(test)]
+        if let Some(hooks) = self.slot.test_hooks() {
+            hooks.fallback_write_started.notify_one();
         }
         match self
             .resources
@@ -444,12 +420,7 @@ impl SessionTitle {
                     hooks.fallback_committed.notify_one();
                     hooks.release_fallback.notified().await;
                 }
-                let delivered = notify::send_session_info_update_with_title(
-                    self.transport.as_ref(),
-                    &self.session_id,
-                    Some(&fallback),
-                )
-                .await;
+                let delivered = self.publish_title(shutdown, &fallback).await;
                 if delivered {
                     self.slot.attempts.lock().fallback_notified = true;
                 }
@@ -472,7 +443,7 @@ impl SessionTitle {
         }
     }
 
-    async fn generate(&self, seed: &str) -> GenerateOutcome {
+    async fn generate(&self, seed: &str) -> Result<Option<String>, FailureClass> {
         #[cfg(test)]
         if let Some(hooks) = self.slot.test_hooks() {
             hooks.generate_started.notify_one();
@@ -484,16 +455,16 @@ impl SessionTitle {
             let _guard = self.slot.publication.lock().await;
             let meta = match self.resources.load_session_meta(&self.session_id).await {
                 Ok(meta) => meta,
-                Err(_) => return GenerateOutcome::Failed(FailureClass::MetadataUnavailable),
+                Err(_) => return Err(FailureClass::MetadataUnavailable),
             };
             if meta.hidden {
-                return GenerateOutcome::Skipped;
+                return Ok(None);
             }
             if let Some(title) = meta.title.as_deref() {
                 let replaceable =
                     self.slot.attempts.lock().fallback_written.as_deref() == Some(title);
                 if !replaceable {
-                    return GenerateOutcome::Skipped;
+                    return Ok(None);
                 }
             }
         }
@@ -534,23 +505,35 @@ impl SessionTitle {
             {
                 response.assistant_text()
             }
-            Ok(Ok(_)) => return GenerateOutcome::Failed(FailureClass::InvalidResponse),
+            Ok(Ok(_)) => return Err(FailureClass::InvalidResponse),
             Ok(Err(error)) if error.is_cancelled() => {
-                return GenerateOutcome::Failed(FailureClass::Cancelled);
+                return Err(FailureClass::Cancelled);
             }
-            Ok(Err(_)) => return GenerateOutcome::Failed(FailureClass::ModelError),
-            Err(_) => return GenerateOutcome::Failed(FailureClass::Timeout),
+            Ok(Err(_)) => return Err(FailureClass::ModelError),
+            Err(_) => return Err(FailureClass::Timeout),
         };
         let Some(name) = raw.as_deref().and_then(|s| title::parse(s, seed)) else {
-            return GenerateOutcome::Failed(FailureClass::ParseRejected);
+            return Err(FailureClass::ParseRejected);
         };
-        self.commit_generated(&name).await
+        Ok(Some(name))
     }
 
-    async fn commit_generated(&self, name: &str) -> GenerateOutcome {
-        let _guard = self.slot.publication.lock().await;
+    async fn commit_generated(
+        &self,
+        shutdown: &CancellationToken,
+        name: &str,
+    ) -> Result<(), FailureClass> {
+        let Some(_guard) = shutdown
+            .run_until_cancelled(self.slot.publication.lock())
+            .await
+        else {
+            return Ok(());
+        };
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         if self.slot.stop.is_cancelled() {
-            return GenerateOutcome::Failed(FailureClass::Cancelled);
+            return Err(FailureClass::Cancelled);
         }
         let fallback = self.slot.attempts.lock().fallback_written.clone();
         let result = match fallback.as_deref() {
@@ -567,17 +550,23 @@ impl SessionTitle {
         };
         match result {
             Ok(true) => {
-                let _ = notify::send_session_info_update_with_title(
-                    self.transport.as_ref(),
-                    &self.session_id,
-                    Some(name),
-                )
-                .await;
-                GenerateOutcome::Named
+                self.publish_title(shutdown, name).await;
+                Ok(())
             }
-            Ok(false) => GenerateOutcome::Skipped,
-            Err(_) => GenerateOutcome::Failed(FailureClass::Storage),
+            Ok(false) => Ok(()),
+            Err(_) => Err(FailureClass::Storage),
         }
+    }
+
+    async fn publish_title(&self, shutdown: &CancellationToken, title: &str) -> bool {
+        shutdown
+            .run_until_cancelled(notify::send_session_info_update_with_title(
+                self.transport.as_ref(),
+                &self.session_id,
+                Some(title),
+            ))
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -607,10 +596,10 @@ pub(super) async fn rename(
         .load_session_meta(&id)
         .await
         .map_err(super::workspace::resource_error)?;
-    if super::prepared::board_managed_child(&meta)
-        || (meta.hidden && name.starts_with("workflow:board:"))
+    if super::prepared::retired_private_worker(&meta)
+        || (meta.hidden && peri_acp_types::thread::is_retired_worker_title(name))
     {
-        return Err(AcpError::new(-32010, "Board worker titles are reserved"));
+        return Err(AcpError::new(-32010, "Private worker titles are reserved"));
     }
     cfg.session_resources
         .update_session_meta(

@@ -267,20 +267,6 @@ impl AcpTuiClient {
                                 );
                             }
                         }
-                    } else if method == "board/changed" {
-                        if child_origin.is_none()
-                            && let Some(session_id) = nonempty_string(params.get("sessionId"))
-                        {
-                            Self::deliver_ordinary(
-                                &lifecycle,
-                                &transport,
-                                &notification_tx,
-                                session_id.to_owned(),
-                                AcpNotification::BoardChanged {
-                                    session_id: session_id.to_owned(),
-                                },
-                            );
-                        }
                     } else if method == "peri/history_committed" {
                         let session_id = params
                             .get("sessionId")

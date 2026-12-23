@@ -233,29 +233,6 @@ fn session_boundary_clears_the_mermaid_detail_and_full_state() {
 
 #[test]
 #[serial]
-fn session_boundary_resets_coordinator_footer_mode_and_board() {
-    let old_active = atoms::ACTIVE_SESSION_ID.state().read().clone();
-    let old_coordinator = atoms::COORDINATOR_ACTIVE.get();
-    let old_board = crate::kit::board::BOARD.state().read().clone();
-
-    atoms::COORDINATOR_ACTIVE.set(true);
-    crate::kit::board::BOARD.state().write().expanded = true;
-
-    super::project_session_boundary(Some("next"));
-
-    assert!(
-        !atoms::COORDINATOR_ACTIVE.get(),
-        "新会话不得沿用上一会话的 coordinator footer"
-    );
-    assert!(!crate::kit::board::BOARD.state().read().expanded);
-
-    *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
-    atoms::COORDINATOR_ACTIVE.set(old_coordinator);
-    crate::kit::board::BOARD.set(old_board);
-}
-
-#[test]
-#[serial]
 fn session_boundary_withdraws_cron_plans_and_locate_requests() {
     let old_active = atoms::ACTIVE_SESSION_ID.state().read().clone();
     let old_reset = atoms::BRIDGE_RESET_COUNTER.get();

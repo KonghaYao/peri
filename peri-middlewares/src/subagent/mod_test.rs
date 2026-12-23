@@ -412,9 +412,8 @@ fn test_capability_whitelist_write_disallowed_is_readonly() {
 }
 
 #[test]
-fn external_board_permissions_are_conservative() {
-    for action in crate::mcp::BOARD_MODEL_TOOLS {
-        let tool = format!("mcp__board__{action}");
+fn external_mcp_permissions_are_conservative() {
+    for tool in ["mcp__widgets__list", "mcp__widgets__update"] {
         let definition = format!("name: a\ndescription: d\ntools: [Read, {tool}]\n");
         assert!(capability_from_yaml(&definition).can_mutate, "{tool}");
         assert!(

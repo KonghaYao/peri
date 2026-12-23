@@ -36,9 +36,6 @@ impl McpClientPool {
             unreachable!("reconcile_mcp only handles Reconcile");
         };
 
-        if crate::mcp::board::reserved(&name) {
-            return Err(McpControlError::unsupported());
-        }
         let fingerprint = target_fingerprint(&target);
         if let Some(previous) = self.previous_reconcile(&name, &operation_id, fingerprint)? {
             if previous.terminal_success {
@@ -468,7 +465,6 @@ fn source_label(source: &ConfigSource) -> String {
         ConfigSource::Plugin => "plugin".into(),
         ConfigSource::Builtin { .. } => "builtin".into(),
         ConfigSource::WorkspaceRemote => "workspace_remote".into(),
-        ConfigSource::BoardStdio => "board_stdio".into(),
         ConfigSource::Acp => "acp".into(),
     }
 }

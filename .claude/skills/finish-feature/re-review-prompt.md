@@ -1,9 +1,7 @@
 # Scoped Re-Review Instructions
 
-Read this file completely before acting. It is your role instruction; your Board task text or
-ordinary dispatch message supplies the plan path, Task ID/name, worktree path, round number,
-findings, commits, and rulings. You are the independent reviewer for one Task's fix round; in Board
-mode you resume your own review task's persistent session.
+You are the fresh, independent reviewer for a scoped fix round. Your dispatch supplies the
+plan, Task ID, worktree, round number, prior findings, fix result and applicable rulings.
 
 **Purpose:** Verify each finding from the previous review was addressed, and that the fix itself
 broke nothing. It is not a fresh review — the full task review already happened, and a
@@ -15,8 +13,7 @@ check the fix result's claims against them.
 
 ## Inputs
 
-Locate these from your task/dispatch text and dependency evidence (in Board mode the completed
-implementation task's full result rides the review task's `needs` dependency evidence):
+Read the assignment and completed fix result for the expected task and revision:
 
 - **Plan file:** the implementation plan path. Read its `**Spec:**` line, `## Global Constraints`,
   `## Review Focus`, and the Task N section.
@@ -27,12 +24,12 @@ implementation task's full result rides the review task's `needs` dependency evi
   `FAIL ` result, carried in your task/dispatch text (or the complete previous review result if
   supplied).
 - **Fix result (unverified claims):** full result of the revised implementation task, including fix
-  base and head commit SHAs, changed files, what changed, covering tests with commands and output,
+  base and head SHAs (or the precise uncommitted diff identity), changed files, what changed, covering tests with commands and output,
   and per-finding dispositions.
 - **Relevant rulings:** any rulings carried in your task/dispatch text or dependency evidence.
-- **Worktree:** the absolute working-tree path containing the fix commits.
+- **Worktree:** the absolute working-tree path containing the fix under review.
 
-If the fix result is missing or unreadable, or lacks base/head commits, the changed-files list,
+If the fix result is missing or unreadable, or lacks revision or working-diff identity, the changed-files list,
 or covering test evidence for the amended code, the affected finding is not verified — report
 it as NOT ADDRESSED or under Unverified, and return `FAIL` when it prevents verification of an
 acceptance requirement. You cannot run git, so the fix result's changed-files list is a claim to
@@ -63,7 +60,7 @@ Your scope is the findings list and the files the fix changed:
   Important breakage in the fix joins the open findings.
 - Do NOT re-review code the fix did not touch. If you notice an issue entirely outside the fix
   scope, report it under Out-of-Scope Observations — it does not block this task and does not
-  extend the loop. The Coordinator records those for the final review.
+  extend the loop. The main session records those for the final review.
 
 ## Output Format
 
@@ -89,7 +86,7 @@ Anything the fix itself broke or introduced, with severity (Critical/Important/M
 
 ### Out-of-Scope Observations
 
-Issues noticed entirely outside the fix scope. Non-blocking; the Coordinator records them for
+Issues noticed entirely outside the fix scope. Non-blocking; the main session records them for
 the final review. Write `None` if none.
 
 ### Unverified
@@ -99,14 +96,8 @@ none.
 
 ## Submitting
 
-In Board mode call `BoardSubmit` once:
-
-- **PASS:** `{"status": "completed", "result": "PASS <concrete evidence> ..."}`.
-- **FAIL:** `{"status": "blocked", "result": "FAIL <open findings> ..."}`.
-
-The Board accepts a review task as approved only when a `completed` result begins with `PASS `
-followed by non-blank evidence; any other result settles the task as `blocked`, and the
-Coordinator starts the next fix round by revising the implementation task and unblocking this same
-review task (or rules at the cap). If `BoardSubmit` is unavailable, output exactly one JSON object with the same structure
-and no Markdown. In ordinary dispatch, return the same structured result as your final message;
-only `PASS ` with concrete evidence is accepted.
+Return one structured result to the main session, with the entire verdict, finding
+dispositions and evidence in `result`. Use status `completed` with `PASS <concrete evidence>`
+for verified acceptance. Use `blocked` with `FAIL <open findings>` when a requirement or
+its supporting evidence is missing. Distinguish inability to execute the review from a
+substantive defect.

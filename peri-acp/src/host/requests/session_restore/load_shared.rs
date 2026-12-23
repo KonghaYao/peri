@@ -495,7 +495,7 @@ async fn ensure_view_only_state(
         // 连元数据都读不到：保持原始装配错误，不伪装成可浏览历史。
         Err(_) => return Err(error.clone()),
     };
-    // A view-only fallback must not publish a private Board child into
+    // A view-only fallback must not publish a retired private worker into
     // the ordinary session table or enable generic replay.
     if !crate::host::history_window::child::restore_history_allowed(
         cfg.session_resources.as_ref(),
@@ -656,15 +656,7 @@ async fn serve_view_only_resume(
         cfg.stdio_command_filter,
     )
     .await;
-    if let Some(mode) = cfg.session_manager.coordinator_mode_for(&session_id) {
-        crate::host::notify::send_coordinator_mode_event(
-            transport,
-            &session_id,
-            &caps,
-            mode.is_active(),
-        )
-        .await;
-    }
+
     crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(cfg, &session_id);
     let identity = super::response_identity(cfg, &session_id)
         .await
@@ -703,15 +695,7 @@ async fn finish_load_response(
     )
     .await;
     // TUI 在会话边界会清空 footer 开关；宿主仍激活时必须把当前模式重新通知。
-    if let Some(mode) = cfg.session_manager.coordinator_mode_for(session_id) {
-        crate::host::notify::send_coordinator_mode_event(
-            transport,
-            session_id,
-            &session_caps,
-            mode.is_active(),
-        )
-        .await;
-    }
+
     crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(cfg, session_id);
     let mut response = super::identity_response(
         serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, e.to_string()))?,
@@ -766,15 +750,7 @@ pub(crate) async fn handle_resume_shared(
             local.stdio_command_filter,
         )
         .await;
-        if let Some(mode) = local.session_manager.coordinator_mode_for(&prepared.id) {
-            crate::host::notify::send_coordinator_mode_event(
-                transport,
-                &prepared.id,
-                &caps,
-                mode.is_active(),
-            )
-            .await;
-        }
+
         crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(
             local,
             &prepared.id,
@@ -797,7 +773,3 @@ pub(crate) async fn handle_resume_shared(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "load_shared_coordinator_test.rs"]
-mod coordinator_tests;

@@ -334,25 +334,6 @@ pub trait McpPoolPort: Any + Send + Sync {
         Err("MCP OAuth flow unavailable".into())
     }
 
-    /// Call a validated rs-board stdio connection without exposing claim proofs to models.
-    async fn call_board_tool(
-        &self,
-        _name: &str,
-        _args: serde_json::Value,
-    ) -> Result<String, String> {
-        Err("Board stdio unavailable".into())
-    }
-
-    /// Reuse the original trusted executable and arguments after transport loss.
-    async fn reconnect_board(self: Arc<Self>) -> Result<(), String> {
-        Err("Board stdio unavailable".into())
-    }
-
-    /// Mark a Board worker for restricted workspace access before its first tool call.
-    fn register_board_child(&self, _session_id: &str) -> Result<(), String> {
-        Err("Board worker isolation is unavailable".into())
-    }
-
     fn bind_agent_session(
         &self,
         _session_id: &str,

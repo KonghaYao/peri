@@ -2,7 +2,6 @@
 //!
 //! 两个消费者需要不同的停止条件，但共享退避节奏与取消感知：
 //! - [`until_cancelled`]：工作流结果回填必须保留已计算的结果直到服务器接受，仅在取消时退出；
-//! - [`bounded`]：Board 结算回执有尝试上限，`claim_lost` 等不可重试错误立即终止。
 //!
 //! 尝试序号从 1 开始；退避等待可被取消打断，取消优先于计时器完成。
 
@@ -94,44 +93,6 @@ where
             Err(_) => {
                 if !sleep_backoff(cancel, policy.backoff(attempt_no)).await {
                     return None;
-                }
-            }
-        }
-    }
-}
-
-/// 有界重试：最多发起 `max_attempts` 次尝试。
-///
-/// 首次尝试不会被预先取消跳过（结算/确认仍有一次成功机会）；取消只打断退避等待，
-/// 并返回最后一次错误。每次失败先经 `should_retry(attempt, &error)` 判定，返回
-/// `false` 的错误（如 `claim_lost`）立即原样返回；达到上限时也返回最后一次错误。
-pub(crate) async fn bounded<T, E, F, Fut, P>(
-    max_attempts: u32,
-    policy: RetryPolicy,
-    cancel: &CancellationToken,
-    mut should_retry: P,
-    mut attempt: F,
-) -> Result<T, E>
-where
-    P: FnMut(u32, &E) -> bool,
-    F: FnMut(u32) -> Fut,
-    Fut: Future<Output = Result<T, E>>,
-{
-    debug_assert!(
-        max_attempts > 0,
-        "bounded retry requires at least one attempt"
-    );
-    let mut attempt_no: u32 = 0;
-    loop {
-        attempt_no = attempt_no.saturating_add(1);
-        match attempt(attempt_no).await {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                if attempt_no >= max_attempts || !should_retry(attempt_no, &error) {
-                    return Err(error);
-                }
-                if !sleep_backoff(cancel, policy.backoff(attempt_no)).await {
-                    return Err(error);
                 }
             }
         }

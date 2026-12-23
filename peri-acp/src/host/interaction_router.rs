@@ -439,18 +439,6 @@ impl SessionInteractionRouter {
         }
     }
 
-    /// Snapshot the endpoints attached to this session for an invalidation
-    /// signal. No transport is retained across scans or used for approvals.
-    pub(super) fn board_update_targets(&self) -> Vec<Arc<dyn AcpTransport>> {
-        self.state
-            .read()
-            .endpoints
-            .values()
-            .filter(|endpoint| endpoint.is_online())
-            .map(|endpoint| Arc::clone(endpoint.transport()))
-            .collect()
-    }
-
     /// 注册（或刷新）一条在线连接 endpoint。
     ///
     /// 幂等：同一 `connection_id` 重复注册保留**首次**纪元（重附着 / 纪元自增

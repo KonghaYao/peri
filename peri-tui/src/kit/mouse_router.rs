@@ -10,30 +10,6 @@
 //! `is_occluded` 全遮挡。
 
 use ratatui_kit::ratatui::layout::Rect;
-use std::{
-    cell::Cell,
-    rc::{Rc, Weak},
-};
-
-// Board and transcript handlers are both global. The transcript registers
-// first, so let it yield only over the actual mounted Board. Keep a weak
-// reference to the draw hook so unmounting cannot leave a stale hit region.
-thread_local! {
-    static BOARD_AREA: Cell<Weak<Cell<Option<Rect>>>> = const { Cell::new(Weak::new()) };
-}
-
-pub(super) fn register_board(area: &Rc<Cell<Option<Rect>>>) {
-    BOARD_AREA.set(Rc::downgrade(area));
-}
-
-pub(super) fn over_board(column: u16, row: u16) -> bool {
-    BOARD_AREA.with(|slot| {
-        let current = slot.take();
-        let rect = current.upgrade().and_then(|area| area.get());
-        slot.set(current);
-        rect.is_some_and(|r| r.contains((column, row).into()))
-    })
-}
 
 /// 任何前景模态层（弹窗/面板）激活时返回 true，背景组件应让路（返回 `EventResult::Ignored`）。
 ///

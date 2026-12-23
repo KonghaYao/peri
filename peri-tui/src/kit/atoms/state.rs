@@ -488,12 +488,6 @@ pub static MEMORY_LIST: AtomStatic<Vec<MemoryEntry>> = AtomStatic::new(Vec::new)
 pub static TODO_ITEMS: AtomStatic<Vec<crate::kit::message_area::TodoItem>> =
     AtomStatic::new(Vec::new);
 
-/// 当前会话是否开启 Coordinator 模式（由 `coordinator-v1` beta flag 决定）。
-///
-/// 由 `peri/agent_event` 的 CoordinatorMode 投影写入；会话边界重置为 false。
-/// 激活后在消息区与输入框之间展示 Board。
-pub static COORDINATOR_ACTIVE: AtomStatic<bool> = AtomStatic::new(|| false);
-
 /// TUI 消费的 Quest 开关（beta `quest-mode`，默认关闭；启动时读取一次）。
 ///
 /// 启动时由 `kit::entry` 读取配置写入一次，无热重载；关闭时保持 Chat。

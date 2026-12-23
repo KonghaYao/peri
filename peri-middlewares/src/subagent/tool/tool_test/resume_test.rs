@@ -369,7 +369,7 @@ async fn test_resume_invalid_identity_is_a_typed_preflight_rejection() {
 }
 
 #[tokio::test]
-async fn board_child_cannot_be_restarted_through_agent_even_by_its_parent() {
+async fn archived_worker_cannot_be_restarted_through_agent_even_by_its_parent() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionFixture::open_in(dir.path()).await;
     let cwd = store.workspace_cwd();
@@ -409,7 +409,7 @@ async fn board_child_cannot_be_restarted_through_agent_even_by_its_parent() {
         rejection.code,
         peri_agent::tools::EffectiveToolErrorCode::PermissionDenied
     );
-    assert!(rejection.message.contains("Board-managed"));
+    assert!(rejection.message.contains("read-only"));
 }
 
 /// 校验：thread 状态 active（未正常收尾）→ Err（R-M4 文本）。

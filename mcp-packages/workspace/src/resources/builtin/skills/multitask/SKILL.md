@@ -8,13 +8,6 @@ description: >-
 
 # Multitask Mode
 
-In Coordinator mode, record each contract in a Board task. Inspect `mcp__board__tasks`, then
-use `mcp__board__task_create` in channel `work` for independent outputs and review tasks (`labels.kind=review`) linked
-with `needs`. Ask reviewers to start successful answers with `PASS ` followed by concrete evidence.
-Use `mcp__board__task_update` for corrective action. Wait for host delivery and check
-evidence before accepting results. The TodoWrite, Agent and Workflow routes below
-apply only outside Coordinator mode.
-
 **Main coordinates only. Record the contract, dispatch the owner, then review evidence.**
 Apply this order on entry, follow-ups, retries and recovery. It overrides default
 shortcuts for small edits, quick lookups and direct fallback while this mode is active.

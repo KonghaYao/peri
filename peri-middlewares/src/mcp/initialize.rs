@@ -81,12 +81,6 @@ pub(super) async fn list_discovered_tools(
 ) -> Result<Vec<Tool>, ServiceError> {
     if config.system_mcp == Some(true) || config.dynamic {
         let tools = peer.list_all_tools().await?;
-        if matches!(config.source, Some(ConfigSource::BoardStdio))
-            && !super::board::compatible(&tools)
-        {
-            tracing::warn!("Incompatible rs-board tools/list, refusing to start the consumer");
-            return Err(ServiceError::UnexpectedResponse);
-        }
         Ok(tools)
     } else {
         pool.list_all_tools_cached_for_startup(server_name, peer, config)
@@ -390,13 +384,6 @@ impl McpClientPool {
             .is_some_and(|ctx| ctx.closed.contains("workflow"))
         {
             config.mcp_servers.remove("workflow");
-        }
-        if let Err(message) = super::board::inject(
-            &mut config,
-            context.as_ref().and_then(|ctx| ctx.board_stdio()),
-        ) {
-            publish_config_failure(&pool, &status_tx, message);
-            return;
         }
         // typed 配置（含手工构造）在任何 empty / disabled / ready 分支之前校验：
         // 非法组合必须暴露为 Failed，不能因为「空配置」或「全部 disabled」被跳过。

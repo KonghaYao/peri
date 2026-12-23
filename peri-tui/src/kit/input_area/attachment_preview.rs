@@ -65,11 +65,11 @@ pub(super) fn layout_height(budget: Option<u16>, reserved: u16, rows: u16) -> u1
 /// 预留区矩形。
 ///
 /// `area` 必须是**当帧**输入区矩形（`drawer.area`）。
-/// 输入区垂直顺序是 `BoardPanel → preview_spacer → composer`，预览紧贴 composer
-/// 上方：顶部 = 输入区顶 + 弹出层高度 + 队列高度 + Board 高度（`InputArea` 的
+/// 输入区垂直顺序是 `待发送队列 → preview_spacer → composer`，预览紧贴 composer
+/// 上方：顶部 = 输入区顶 + 弹出层高度 + 队列高度（`InputArea` 的
 /// `preview_y`）。composer 点击映射的顶部偏移另计入可见时的 `preview.height`，
 /// 并加 1 跳过 composer 顶边框（`composer_top = outer.y + ov_h + 1`，其中
-/// `ov_h = 弹出层 + 队列 + Board + preview.height`）。
+/// `ov_h = 弹出层 + 队列 + preview.height`）。
 /// 用上一帧几何会在输入区移动时错位，故不复用。
 pub(super) fn preview_rect(area: Rect, y_offset: u16, height: u16) -> Option<Rect> {
     if height == 0 {
@@ -174,7 +174,7 @@ pub(super) fn preview_spacer(height: u16) -> AnyElement<'static> {
 pub(super) struct PreviewFrame {
     /// 预留行数（0 = 无预览）。
     height: u16,
-    /// 预留区相对输入区顶部的行偏移（弹出层 + 队列 + Board 高度）。
+    /// 预留区相对输入区顶部的行偏移（弹出层 + 队列）。
     y_offset: u16,
     source: Option<UploadId>,
 }

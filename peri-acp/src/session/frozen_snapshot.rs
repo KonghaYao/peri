@@ -11,7 +11,7 @@ use peri_agent::session::exec::executor::FrozenSessionData;
 use serde::{Deserialize, Serialize};
 
 const FROZEN_SNAPSHOT_VERSION: u64 = 4;
-const BOARD_PROTOCOL: u8 = 2;
+const LAST_RETIRED_PROTOCOL: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FrozenSnapshotError {
@@ -19,8 +19,8 @@ pub(crate) enum FrozenSnapshotError {
     Invalid(#[from] serde_json::Error),
     #[error("unsupported frozen snapshot version: {0}")]
     UnsupportedVersion(u64),
-    #[error("This Coordinator session uses a different task backend. Open history read-only and start a new Board session.")]
-    BoardBindingRequired,
+    #[error("This session used a retired execution mode. Its history is read-only; start a new session to run work.")]
+    RetiredExecutionMode,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,9 +64,8 @@ struct FrozenSnapshotV1 {
     /// （ARC-FROZEN-001）。
     #[serde(default)]
     beta_flags: BetaFlagsSnapshotV1,
-    // The same beta flag previously enabled a different task backend. Never replay its
-    // prompt or unfinished work against Board, including on fork or cold child recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Read-only discriminator from historical snapshots. New snapshots omit it.
+    #[serde(default, skip_serializing)]
     board_protocol: Option<u8>,
     /// 冻结运行环境（H3）。V1 的可选加性字段：旧 blob 没有该键 → `None`
     /// （unavailable，不重探本地值冒充）；新 blob 写入结构化环境快照。
@@ -131,11 +130,7 @@ pub(crate) fn encode_frozen_snapshot(
             session_title_enabled: meta.session_title_enabled,
             prediction_enabled: meta.prediction_enabled,
         },
-        board_protocol: frozen
-            .v2_frozen()
-            .beta_flags
-            .is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1)
-            .then_some(BOARD_PROTOCOL),
+        board_protocol: None,
         beta_flags: BetaFlagsSnapshotV1 {
             overrides: frozen
                 .v2_frozen()
@@ -317,14 +312,28 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         prediction_enabled: data.meta_harness.prediction_enabled,
     };
     let mut flags = data.beta_flags.overrides;
-    if flags.remove("kanban-v1").is_some_and(|flag| flag.enabled)
-        || (flags
-            .get(peri_acp_types::beta_flags::COORDINATOR_V1)
-            .is_some_and(|flag| flag.enabled)
-            && data.board_protocol != Some(BOARD_PROTOCOL))
+    let legacy_mode = flags.remove("kanban-v1").is_some_and(|flag| flag.enabled);
+    let coordinator = flags
+        .remove("coordinator-v1")
+        .is_some_and(|flag| flag.enabled);
+    // The final writer recorded the protocol even when deployment or user policy
+    // had closed this mode. Earlier/unknown protocol revisions cannot be resumed.
+    let disabled = &mut meta_harness.disabled_middlewares;
+    let closed = disabled.contains("CoordinatorMiddleware")
+        || disabled.contains("board")
+        || disabled.contains(peri_acp_types::meta_harness::ChainSlot::Mcp.name())
+        || disabled.contains(peri_acp_types::meta_harness::ChainSlot::ToolSearch.name())
+        || peri_acp_types::builtin_mcp::closed_capability_names(
+            disabled.iter().map(String::as_str),
+        )
+        .contains("workspace");
+    if legacy_mode
+        || (coordinator && (data.board_protocol != Some(LAST_RETIRED_PROTOCOL) || !closed))
     {
-        return Err(FrozenSnapshotError::BoardBindingRequired);
+        return Err(FrozenSnapshotError::RetiredExecutionMode);
     }
+    disabled.remove("board");
+    disabled.remove("CoordinatorMiddleware");
     let beta_flags =
         peri_acp_types::beta_flags::BetaFlags::from_values(flags.into_iter().map(|(id, value)| {
             (
@@ -342,8 +351,6 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
                 },
             )
         }));
-    // Absent flags stay off. Never rebuild this decision from the current deployment.
-    super::frozen::apply_board_flag_policy(&mut meta_harness, &beta_flags);
     // D5：旧快照的覆盖总预算只诊断、不改写（返回值与正文逐字保持）。
     crate::prompt::section_validation::log_override_budget_audit(&meta_harness);
     let frozen = peri_agent::session::FrozenContext {

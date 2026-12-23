@@ -737,7 +737,6 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 | --- | --- |
 | 工具发现、调用与模型可见名 | [工具系统](../design/20-tool-system.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | System MCP 启动依赖与 builtin 实例 | [MCP 适配设计](../design/22-mcp-admission.md)、[MCP packages 索引](../code-index/mcp-packages.md) |
-| 受管 Board stdio 服务 | [Coordinator 与 rs-board](../design/35-coordinator-board.md) |
 | 会话 MCP 注册、重启与关闭 | [ACP MCP 运行控制](../design/42-acp-mcp-control.md) |
 | 标准 MCP Tasks、任务归属与取消 | [Session 异步任务入口](../design/16-session-async-tasks.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | 资源订阅与提醒送达 | [System Reminder](../design/08-system-reminder.md)、[Git Watch](../design/09-git-watch-middleware.md) |
@@ -762,7 +761,7 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 无效配置明确失败，不能降级为空配置；启动与工具注入契约由
 [MCP 适配设计](../design/22-mcp-admission.md)维护。
 
-宿主默认注入 `peri` 单出口。会话配置 `{"mcpServers":{"web":{"disabled":true}}}` 将旧条目映射为关闭 `peri` 内的 `web` 能力（不是关闭独立 server）。受管 stdio MCP `board` 使用独立前缀 `mcp__board__`，依赖 `workspace`，随 `workspace` 关闭传递关闭；它只对本地 workspace 提供，远端、Vault 与 bare 会话在冻结期关闭。不要同时声明 `system_mcp: true`，也不要用 `command` / `url` 接管 builtin 保留名。
+宿主默认注入 `peri` 单出口。会话配置 `{"mcpServers":{"web":{"disabled":true}}}` 将旧条目映射为关闭 `peri` 内的 `web` 能力（不是关闭独立 server）。不要同时声明 `system_mcp: true`，也不要用 `command` / `url` 接管 builtin 保留名。
 独立启动 `peri mcp-start peri` 时，`--capability` 优先于 `<workspace>/.mcp.json` 中的 `mcpServers.peri.x-peri.capabilities`（字符串数组，例如 `["workspace"]`）；此数组不是会话内建能力开关，也不是 MCP wire 字段。
 保留名、工具与策略关闭键见 [MCP packages 索引](../code-index/mcp-packages.md)；
 进程级 `PERI_MCP_BUILTIN` 的合法值与关闭边界见

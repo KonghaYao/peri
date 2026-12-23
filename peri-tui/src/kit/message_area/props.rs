@@ -57,7 +57,7 @@ pub(super) struct ScrollbarFields {
     /// 完整内容高度（含完整 footer 与滚动 padding）：滚动条长度与浏览态最大滚动范围。
     pub(super) content_length: usize,
     /// 吸底 follow 锚点高度：跟随态上限、follow/浏览边界与历史分页边界判定使用。
-    /// 与正文总高度一致，独立的 Board 不计入跟随范围。
+    /// 与正文总高度一致。
     pub(super) follow_length: usize,
     pub(super) offset: usize,
     pub(super) viewport_length: usize,

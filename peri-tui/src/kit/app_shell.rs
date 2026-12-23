@@ -201,16 +201,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // [Slice 1c] 高度断点（§11）：纯函数 layout_plan 按终端高度推导降级计划，
     // SessionColumn（session title / composer 钳制）与 StatusBar 消费结果。
     let (term_w, term_h) = hooks.use_terminal_size();
-    let coordinator = hooks.use_atom(&atoms::COORDINATOR_ACTIVE);
-    let board = hooks.use_atom(&crate::kit::board::BOARD);
-    let mut plan = crate::kit::layout::layout_plan(term_h);
-    if *coordinator.read() {
-        plan.status_bar = if term_h < 12 {
-            crate::kit::layout::StatusBarMode::Hidden
-        } else {
-            crate::kit::layout::StatusBarMode::Row1Only
-        };
-    }
+    let plan = crate::kit::layout::layout_plan(term_h);
     // [§3.1] 状态栏与后台任务栏同属 transcript 居中带——在 draw 期收窄，
     // 与 SessionColumn 内的消息区 / 输入区逐列对齐。
     let grid = GridSpec::grid_for(term_w);
@@ -225,15 +216,6 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let bridge_reset_rows = hooks.use_atom(&atoms::BRIDGE_RESET_COUNTER);
     let bottom_budget =
         crate::kit::bg_task_area::rows::bottom_area_budget(term_h, plan.status_bar.height());
-    let bottom_budget = if *coordinator.read() {
-        bottom_budget.saturating_sub(crate::kit::board::height(
-            &board.read(),
-            term_h,
-            bottom_budget,
-        ))
-    } else {
-        bottom_budget
-    };
     // 同一时刻同时交给预算与绘制组件：完成 3s 缓冲的判定不会各读一次时钟。
     let bottom_now = peri_time::monotonic_now();
     let bottom_rows = crate::kit::bg_task_area::planned_bottom_rows(

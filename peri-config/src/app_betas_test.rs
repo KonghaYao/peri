@@ -99,9 +99,9 @@ fn betas_extract_overrides_keeps_only_diff() {
 }
 
 #[test]
-fn obsolete_switch_cannot_enable_coordinator() {
-    let mut cfg: BetasConfig = serde_json::from_str(r#"{"kanban-v1":true}"#).unwrap();
-    assert_eq!(cfg.get("coordinator-v1"), None);
+fn retired_switches_are_ignored() {
+    let mut cfg: BetasConfig =
+        serde_json::from_str(r#"{"kanban-v1":true,"coordinator-v1":true}"#).unwrap();
     cfg.validate();
     assert!(cfg.is_default());
 }

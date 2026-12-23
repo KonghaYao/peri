@@ -160,7 +160,6 @@ pub(super) struct AssembledHostFixture {
 }
 
 impl AssembledHostFixture {
-    // assemble_host_with_tick 没有注入会话级 Board 绑定，其他实例都应装配。
     fn expected_instances() -> impl Iterator<Item = &'static str> {
         peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES
             .iter()
@@ -208,9 +207,8 @@ impl AssembledHostFixture {
         actual.sort_unstable();
         assert_eq!(
             actual, expected,
-            "未绑定 Board 的装配池必须恰含其余 builtin 实例: {snapshot}"
+            "装配池应与 builtin 实例清单一致: {snapshot}"
         );
-        assert!(pool.client("board").is_none(), "未绑定 Board 不得留下句柄");
         let expected_ready = expected.len();
         assert_eq!(
             infos.iter().filter(|info| info.status == ClientStatus::Connected).count(),

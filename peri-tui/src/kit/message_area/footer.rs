@@ -111,7 +111,6 @@ pub(super) struct KeepGoingLayout {
     pub(super) width: u16,
 }
 
-/// 协调模式的任务视图由独立区域负责。
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FooterBody<'a> {
     Todo(&'a [TodoItem]),
@@ -119,15 +118,12 @@ pub(super) enum FooterBody<'a> {
     Empty,
 }
 
-pub(super) fn footer_body<'a>(
-    coordinator_active: bool,
-    todo_items: &'a [TodoItem],
+pub(super) fn footer_body(
+    todo_items: &[TodoItem],
     is_loading: bool,
     has_summary: bool,
-) -> FooterBody<'a> {
-    if coordinator_active {
-        FooterBody::Empty
-    } else if !todo_items.is_empty() {
+) -> FooterBody<'_> {
+    if !todo_items.is_empty() {
         FooterBody::Todo(todo_items)
     } else if is_loading || has_summary {
         FooterBody::Empty
@@ -141,7 +137,6 @@ pub(super) fn build_footer_lines(
     hooks: &mut Hooks,
     is_loading: bool,
     todo_items: &[TodoItem],
-    coordinator_active: bool,
     keepgoing_blocked: bool,
     vis_width: u16,
 ) -> (Vec<Line<'static>>, Option<KeepGoingLayout>, bool) {
@@ -200,17 +195,15 @@ pub(super) fn build_footer_lines(
     }
 
     let has_summary = *summary_elapsed_ms.read() > 0;
-    let has_content = is_loading || has_summary || (!coordinator_active && !todo_items.is_empty());
+    let has_content = is_loading || has_summary || !todo_items.is_empty();
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut keepgoing_layout: Option<KeepGoingLayout> = None;
-    // 普通模式 footer 常驻：spinner 组件永远渲染在消息区下方（active 动画 / summary / idle 静止图标）。
+    // footer 常驻：spinner 组件永远渲染在消息区下方（active 动画 / summary / idle 静止图标）。
     // [Why] 无早退——恢复历史（rewind/session new）会清零 summary，若此时 idle 且无 todo，
     // 旧实现提前返回空导致 spinner 组件整体消失（hidden），违背 active/inactive 二态约定。
-    if !coordinator_active {
-        lines.push(Line::from(""));
-        lines.push(Line::from(""));
-    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(""));
     if is_loading {
         let token_count = crate::kit::atoms::SPINNER_TOKEN_COUNT.get();
         let summary = crate::kit::atoms::PREDICTION.state().read().summary.clone();
@@ -278,7 +271,7 @@ pub(super) fn build_footer_lines(
             lines.push(summary_line);
         }
     }
-    match footer_body(coordinator_active, todo_items, is_loading, has_summary) {
+    match footer_body(todo_items, is_loading, has_summary) {
         FooterBody::Todo(items) => lines.extend(render_todo_lines(items)),
         FooterBody::Idle => {
             // idle：静止图标 + 默认 verb 占位（inactive 态）。todo/summary 存在时本身即为占位内容。
@@ -289,9 +282,7 @@ pub(super) fn build_footer_lines(
         }
         FooterBody::Empty => {}
     }
-    if !coordinator_active {
-        lines.push(Line::from(""));
-    }
+    lines.push(Line::from(""));
     (lines, keepgoing_layout, has_content)
 }
 

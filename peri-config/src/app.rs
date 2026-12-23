@@ -9,9 +9,6 @@ use serde_json::{Map, Value};
 
 use crate::mcp_registries::McpRegistrySourceConfig;
 
-/// Explicit opt-out for the host-managed stdio server, independent of the builtin registry.
-pub const BOARD_CAPABILITY: &str = "board";
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PeriConfig {
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
@@ -500,7 +497,7 @@ impl AppConfig {
             .chain(BUILTIN_INSTANCE_POLICY_KEYS.iter())
             .copied()
             .chain(std::iter::once(BUILT_IN_SUBAGENTS_KEY))
-            .chain([SESSION_TITLE_KEY, PREDICTION_KEY, BOARD_CAPABILITY])
+            .chain([SESSION_TITLE_KEY, PREDICTION_KEY])
             // v5 能力名是 builtin 能力的开关身份；旧 `*Middleware` 键保留为
             // 确定性映射的兼容 adapter（#409 §8.6），M4 清理时删除。
             .chain(

@@ -24,6 +24,7 @@ pub(crate) struct Scheduler<K, M> {
 
 struct Running<K, M> {
     key: K,
+    #[allow(dead_code)] // 仅由 cancel_where 谓词读取（Board consumer 已移除，测试仍约束该语义）
     meta: M,
     cancel: CancellationToken,
 }
@@ -106,6 +107,7 @@ where
     }
 
     /// 取消满足条件的子令牌，保留 Running 登记。
+    #[allow(dead_code)] // Board consumer 移除后暂无生产调用方，测试仍约束调度器取消契约
     pub(crate) fn cancel_where(&mut self, mut predicate: impl FnMut(&K, &M) -> bool) -> usize {
         let mut cancelled = 0;
         for entry in self.running.values() {

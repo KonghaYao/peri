@@ -14,7 +14,6 @@ use super::client::{McpClientHandle, McpClientPool};
 
 mod policy_log;
 mod task_start;
-use super::board::model as board_model;
 use policy_log::{log_tool_policy, TOOL_POLICY_LOG_NAME_LIMIT};
 
 /// MCP 工具调用错误
@@ -176,20 +175,12 @@ impl McpToolBridge {
     pub fn new(server_name: &str, tool: &Tool, client: Arc<McpClientHandle>) -> Self {
         let tool_name = tool.name.to_string();
         let full_name = effective_mcp_tool_name(server_name, &tool_name);
-        let mut description =
+        let description =
             bounded_tool_description(server_name, tool.description.as_ref().map(|d| d.as_ref()));
-        let mut input_schema = serde_json::to_value(&*tool.input_schema)
+        let input_schema = serde_json::to_value(&*tool.input_schema)
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-        if server_name == "board" && super::board::trusted(&client) {
-            board_model::schema(&tool_name, &mut input_schema, &mut description);
-            description = peri_agent::agent::async_tasks::truncate_bytes(
-                &description,
-                MAX_TOOL_DESCRIPTION_BYTES,
-            );
-        }
-        let model_visible = super::apps::tool_visibility(tool).model
-            && !declared_model_hidden(&client, &tool_name)
-            && super::board::model_permitted(&client, server_name, &tool_name);
+        let model_visible =
+            super::apps::tool_visibility(tool).model && !declared_model_hidden(&client, &tool_name);
         Self {
             server_name: server_name.to_string(),
             tool_name,
@@ -346,10 +337,6 @@ impl BaseTool for McpToolBridge {
         self.model_visible
     }
 
-    fn is_managed_board(&self) -> bool {
-        self.server_name == "board" && super::board::trusted(&self.client)
-    }
-
     fn is_direct(&self) -> bool {
         self.direct
     }
@@ -382,7 +369,6 @@ impl BaseTool for McpToolBridge {
             .policy
             .as_ref()
             .is_some_and(|policy| !policy.admits(&self.tool_name))
-            || !super::board::model_permitted(&self.client, &self.server_name, &self.tool_name)
         {
             return Err(Box::new(ToolCallError::PolicyDenied {
                 server: self.server_name.clone(),
@@ -424,24 +410,7 @@ impl BaseTool for McpToolBridge {
             })?;
         let delivery = ctx.task_terminal_delivery.clone();
         // 2. 构建 rmcp 请求参数
-        // Keep the model arguments intact for audit. Only the managed
-        // Board translates aliases, never external servers with similar tools.
-        let arguments = if self.is_managed_board() {
-            let current = pool.client("board");
-            if current
-                .as_ref()
-                .is_none_or(|live| !Arc::ptr_eq(live, &self.client))
-            {
-                return Err("Board connection changed. Refresh tools before retrying.".into());
-            }
-            board_model::prepare(&pool, &self.tool_name, &input)
-                .await?
-                .as_object()
-                .cloned()
-                .ok_or("expected Board arguments object")?
-        } else {
-            input.as_object().cloned().unwrap_or_default()
-        };
+        let arguments = input.as_object().cloned().unwrap_or_default();
         let mut request = rmcp::model::CallToolRequestParams::new(self.tool_name.clone())
             .with_arguments(arguments);
         // per-call 会话身份（`peri/taskOwner`）随源接线：Workspace（含
@@ -721,10 +690,7 @@ impl BaseTool for McpToolBridge {
         //    图片是**双重投影**：文本里保留 `[image: mime]`（模型面不变），同时
         //    `raw`（第 4 步）逐块保留结构化 image content——展示面（ACP
         //    `ToolCallUpdateFields.content` / TUI 工具卡）只消费结构化块，不解析文本。
-        let mut formatted = format_contents(&result.content);
-        if self.is_managed_board() && !raw.is_error() {
-            formatted = board_model::project(&pool, &self.tool_name, &input, formatted).await;
-        }
+        let formatted = format_contents(&result.content);
         let pool = self.output_pool.as_ref().and_then(std::sync::Weak::upgrade);
         let session_id = self
             .output_session_id
@@ -865,13 +831,7 @@ fn build_bridges(
                 .read()
                 .get(&client.name)
                 .is_some_and(|config| config.defer_loading == Some(false));
-        // A server name alone must never grant the managed Board tool face.
         let allowlist = pool.server_tool_allowlist(&client.name);
-        if super::board::reserved(&client.name)
-            && (allowlist.is_none() || !super::board::trusted(&client))
-        {
-            continue;
-        }
         let mut admitted = 0usize;
         let mut excluded_names: Vec<String> = Vec::new();
         for tool in &client.tools {

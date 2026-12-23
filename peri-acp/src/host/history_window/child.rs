@@ -196,7 +196,7 @@ async fn history_allowed(
     if !meta.hidden {
         return true;
     }
-    if crate::host::prepared::board_managed_child(meta) {
+    if crate::host::prepared::retired_private_worker(meta) {
         return false;
     }
     match &meta.parent_thread_id {
@@ -229,7 +229,7 @@ async fn check_lineage(
         let meta = match resources.load_session_meta(&current).await {
             Ok(meta) => meta,
             // Let recovery present an ordinary orphan as corrupt and block
-            // execution. Only a missing immediate parent qualifies. Board
+            // execution. Only a missing immediate parent qualifies. Private
             // workers were rejected before traversal. Never relax export,
             // child tickets, cycles or unavailable storage.
             Err(error)
@@ -251,10 +251,10 @@ async fn check_lineage(
                 ),
             );
         }
-        // Board's read model verifies the current task and strips tool data
-        // and reasoning. A generic child ticket must not bypass it, even by
+        // Retired private workers have no generic read authorization
+        // for their original task. Preserve that boundary even when
         // opening a nested child or reusing a previously issued body ticket.
-        if crate::host::prepared::board_managed_child(&meta) {
+        if crate::host::prepared::retired_private_worker(&meta) {
             return Err(history_window_coordinator::ticket_invalid(
                 "requested thread is outside the parent tree",
             ));

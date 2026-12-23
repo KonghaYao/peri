@@ -119,7 +119,7 @@ struct FixtureDirs {
     claude_home: PathBuf,
 }
 
-/// v4 wave2 使用逐实例回滚路径，Board 随会话绑定装配。默认装配为 v5 单出口。
+/// v4 wave2 使用逐实例回滚路径。默认装配为 v5 单出口。
 struct BuiltinInjectionLegacy {
     previous: Option<OsString>,
     applied: bool,
@@ -367,7 +367,6 @@ async fn assemble_host_with_workspace_input(
             session_store_shutdown: None,
             cwd: dirs.workspace_str(),
             bare: false,
-            board_input: None,
             workspace_remote: false,
             lazy_workspace: false,
             drive_cron_tick,

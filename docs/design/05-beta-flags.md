@@ -6,7 +6,7 @@
 
 ## 定位
 
-ACP 开关的稳定 ID、描述、面板顺序与生效时机由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前注册表包含 `coordinator-v1`、`async-compact-v1` 与 `quest-mode`。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
+ACP 开关的稳定 ID、描述、面板顺序与生效时机由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表包含 `async-compact-v1` 与 `quest-mode`。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
 
 TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影](../../peri-config/src/betas.rs) 识别，只有客户端启动时消费。有效协议还取决于服务端在 initialize 中的选择。
 
@@ -14,7 +14,6 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 
 | 键 | 未配置时 | 显式设置与协商 | 生效时机 |
 | --- | --- | --- | --- |
-| `coordinator-v1` | 关闭 | `true` 激活 Coordinator（Board 替换 TodoWrite 等，见下）。 | 新会话 |
 | `async-compact-v1` | 关闭 | `true` 开启实验性异步自动压缩（见下）。 | 新会话 |
 | `history-window-v1` | 尝试 V1 历史窗口 | `false` 关闭。需服务端回显 `peri.historyWindowV1` 才走窗口，否则保留已有分页。 | 启动客户端 |
 | `history-v2` | 沿用 V1 路径 | `true` 请求 `peri.history`。V2 激活后使用独立的历史加载协议；请求 V2 却未被选中时显式失败。 | 启动客户端 |
@@ -31,7 +30,7 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 1. **注册表是唯一权威**：用户可见或 ACP 消费的 beta flag 必须登记在 `peri-acp-types/src/beta_flags.rs` 的 `BETA_FLAGS`，声明稳定 kebab-case id、canonical 描述与 `BetaFlagLifecycle`。ConfigPanel 只按注册表顺序渲染行并呈现生命周期，不得另写 flag 清单。键常量从 `peri_acp_types::beta_flags` 引用；`peri-config` 可以 re-export，不得再定义同名字符串常量。flag 转正或退出时删除注册项，残留设置按未知键忽略。
 2. **配置与投影**：beta flag 只通过 `config.betas` 稀疏布尔覆盖表持久化，并经合并设置/`BetaFlags` 投影消费（默认 `is_enabled`，需区分显式 `false` 时用 `value`）。未配置、未知 id 与缺失快照一律按关闭；注册表不得声明默认开启条目。global → workspace 逐 key 合并，workspace 显式 `false` 必须能关闭 global `true`。消费方不自行解析配置文本或另建旁路开关。
 3. **生效时机**：注册表用 `BetaFlagLifecycle` 声明实际生命周期，实现、UI 与文档必须一致：
-   - `NewSession`：随新会话装配冻结，保存后新建会话生效，已运行会话不受影响（如 `coordinator-v1`、`async-compact-v1`）。
+   - `NewSession`：随新会话装配冻结，保存后新建会话生效，已运行会话不受影响（如 `async-compact-v1`）。
    - `Restart`：客户端启动时读取一次并写入运行开关，修改后需重启客户端；若指令或布局随会话创建冻结，还需新建会话（如 `quest-mode`）。
    - 不做会话内热切换。ConfigPanel 的区块说明与行标注必须如实反映生命周期，不得把 `Restart` 项描述为「新会话生效」。
 4. **验证**：注册表约定测试覆盖唯一 id、kebab-case、非空描述、默认 false 与 lifecycle；投影测试覆盖默认关闭、显式 `true`/`false` 与 workspace `false` 覆盖 global `true`；ConfigPanel 测试覆盖注册表行渲染、切换写入 `config.betas[id]`、持久化与重读；消费入口测试验证只能由 beta 状态开启对应能力。
@@ -56,7 +55,6 @@ Quest 同样可经 `/config` 面板 Beta 区块开启，或写入 `{"config":{"b
 
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs)、[来源投影测试](../../peri-config/src/betas_test.rs) 与 [注册表测试](../../peri-acp-types/src/beta_flags_test.rs)；`cargo test -p peri-acp-types --lib -- beta_flags` 约束注册表约定。
 
-`coordinator-v1` 决定新会话是否激活 [Coordinator 与外部 rs-board](35-coordinator-board.md)。开启且能力可用时，Board 替换 TodoWrite，普通子 Agent 派发工具和提示一并撤下。显式关闭 Coordinator 槽位、`ToolSearch`、`board`、`workspace`、`McpMiddleware` 或部署的 `stdio_mcp` 或 `builtin_mcp` 都会使该模式不可用。远端、Vault 与 bare 会话也关闭 Board。上述情形下保留普通工具策略和 Todo 的原有开关。修改设置后创建新会话核验。
 
 `async-compact-v1` 决定新会话的自动压缩是否采用 [实验性异步压缩](18-context-compaction.md)。开启时 `build_stage_context` 将冻结值投影为 `CompactContext.async_compact`，子 Agent 沿用同一冻结值；关闭或未配置时保持同步 Micro/Smart/Full。自动压缩总开关、shadow、手动 Full 与驻留上限不受该开关影响。该能力没有独立环境变量或 `config.compact` 字段。修改设置后创建新会话核验。
 
