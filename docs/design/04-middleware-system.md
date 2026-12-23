@@ -15,7 +15,7 @@ Middleware 位于会话能力策略与 Agent 执行循环之间。MetaHarness �
 
 | 机制 | 安装后的作用 | 退出条件与效果 |
 | --- | --- | --- |
-| 技能与项目说明 | workspace 提供冻结的项目指令与技能资料。Skills 按有效绑定公布目录或加载入口。 | 来源缺失或持有者关闭时，依相应能力契约处理，宿主不自行读盘补正文。 |
+| 技能与项目说明 | workspace 提供冻结的项目指令与技能资料。Skills 按有效 `SkillToolAccess` 生成目录、摘要、`13_skills` 段落与 discovery 协议：Full 同时提 `DiscoverSkillsTool` 与 `SkillTool`，LoadOnly 只提 `SkillTool`，DiscoverOnly 只提 `DiscoverSkillsTool` 且不要求加载正文，None 不发摘要与引导；受限子链的摘要、段落、协议与工具描述只引用实际装配的工具名。目录摘要、工具描述与 `13_skills` 默认主动使用技能（按描述匹配、加载正文并遵守，不等待用户输入 `/skill-name`），`/skill-name` 是次要入口。 | 来源缺失或持有者关闭时，依相应能力契约处理，宿主不自行读盘补正文。 |
 | 审批、提问与 hooks | Permission 决定工具调用能否继续，HumanInTheLoop 通过 broker 提问。 | 各自关闭时只撤下对应入口。workflow 能否交互还受其 broker 与权限模式约束。 |
 | MCP 与工具检索 | MCP bridge 提供已绑定工具、资源与订阅。ToolSearch 负责发现 deferred 工具，ToolInvoke 按真实绑定调用。 | builtin 可以逐能力关闭；收窄目录、解析、调用、提示与继承必须一致。 |
 | 委派、Goal 与任务 | 主会话的 SubAgent 持有委派工具。Goal 可以在已装配控制器的前提下提供目标管理与后续指引。 | 建子链时按 profile 选择允许持有者，避免自动获得主会话权限。 |

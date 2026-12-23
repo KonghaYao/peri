@@ -456,6 +456,15 @@ pub enum AcpEventData {
         reason: String,
     },
 
+    /// 历史权威完成：本地 V2/窗口事件携带 `epoch`，host 标记携带 `load_generation`。
+    ///
+    /// host 标记必须排在回放通知 FIFO 尾部，由桥接在完整快照上确认完成。
+    HistoryLoadCompleted {
+        session_id: String,
+        epoch: Option<u64>,
+        load_generation: Option<String>,
+    },
+
     /// History V2 状态整体发布（本地事件，非 wire）。
     ///
     /// H5c 的全部 V2 触发（initial / page / seek / 失败恢复）都只经

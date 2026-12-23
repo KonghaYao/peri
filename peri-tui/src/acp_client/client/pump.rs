@@ -267,6 +267,30 @@ impl AcpTuiClient {
                                 );
                             }
                         }
+                    } else if method
+                        == peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION
+                    {
+                        let session_id =
+                            nonempty_string(params.get("sessionId")).map(str::to_owned);
+                        let load_generation =
+                            nonempty_string(params.get("loadGeneration")).map(str::to_owned);
+                        match (session_id, load_generation) {
+                            (Some(session_id), Some(load_generation)) => {
+                                Self::deliver_ordinary(
+                                    &lifecycle,
+                                    &transport,
+                                    &notification_tx,
+                                    session_id.clone(),
+                                    AcpNotification::HistoryLoadCompleted {
+                                        session_id,
+                                        load_generation,
+                                    },
+                                );
+                            }
+                            _ => warn!(
+                                "ACP client pump: history_load_completed is missing sessionId or loadGeneration"
+                            ),
+                        }
                     } else if method == "peri/history_committed" {
                         let session_id = params
                             .get("sessionId")

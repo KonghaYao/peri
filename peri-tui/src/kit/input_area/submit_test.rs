@@ -96,6 +96,11 @@ fn test_submit_text_compact_appends_bubble_and_history_and_sends_agent_text() {
             text: "/compact".to_string(),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: Some(crate::kit::quest::QuestRequestMode {
+                session: String::new(),
+                epoch: 0,
+                quest: false,
+            }),
         })
     );
 }
@@ -115,6 +120,11 @@ fn test_submit_text_unknown_slash_appends_bubble_and_history_and_sends_agent_tex
             text: "/foo".to_string(),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: Some(crate::kit::quest::QuestRequestMode {
+                session: String::new(),
+                epoch: 0,
+                quest: false,
+            }),
         })
     );
 }
@@ -178,6 +188,11 @@ fn test_submit_text_not_loading_sends_bubble_and_agent_text() {
             text: "/foo".to_string(),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: Some(crate::kit::quest::QuestRequestMode {
+                session: String::new(),
+                epoch: 0,
+                quest: false,
+            }),
         })
     );
     // 本地气泡经 LOCAL_EVENT_TX 异步发送（send_local_user_bubble），
@@ -232,6 +247,7 @@ fn test_submit_text_agent_text_carries_pending_attachments() {
             text: "/foo".to_string(),
             attachments,
             plugin_selections: Vec::new(),
+            quest: None,
         }
     };
     super::dispatch_submit_request(request, false, |request| recorder.lock().push(request));
@@ -565,6 +581,7 @@ fn test_submit_after_removal_sends_remaining_attachments_only() {
             text: "看一下".to_string(),
             attachments,
             plugin_selections: Vec::new(),
+            quest: None,
         },
         false,
         |request| recorder.lock().push(request),

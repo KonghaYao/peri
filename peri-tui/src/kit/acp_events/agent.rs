@@ -25,7 +25,7 @@ pub(super) fn handle_agent_execution_failed(state: &mut BridgeState, message: &s
     // failures independently of marked agent replies and preserve recovery notices.
     if let Some(notice) = report
         .notice()
-        .or_else(|| crate::kit::quest::enabled().then(|| text.clone()))
+        .or_else(|| crate::kit::quest::session_active().then(|| text.clone()))
     {
         atoms::NOTIFICATION.set(Some(atoms::Notification {
             message: notice,

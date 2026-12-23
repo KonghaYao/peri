@@ -306,6 +306,22 @@ pub(super) async fn forward_notification(
                 }
             }
         }
+        AcpNotification::HistoryLoadCompleted {
+            session_id,
+            load_generation,
+        } => {
+            let wrapped = wrap_with_session(
+                AcpEventData::HistoryLoadCompleted {
+                    session_id: session_id.clone(),
+                    epoch: None,
+                    load_generation: Some(load_generation),
+                },
+                session_id,
+            );
+            if let Err(e) = sink.send(wrapped).await {
+                warn!(error = %e, "kit ACP notifier: sink closed, dropping history completion");
+            }
+        }
         AcpNotification::Peri { .. } | AcpNotification::Other { .. } => {
             debug!("kit ACP notifier: notification variant not yet handled, dropping");
         }

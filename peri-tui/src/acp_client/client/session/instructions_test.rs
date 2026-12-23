@@ -18,8 +18,26 @@ fn test_quest_instructions_are_opt_in_and_fit_server_admission() {
     assert_eq!(chat, crate::acp_client::TUI_SESSION_INSTRUCTIONS);
     assert!(!chat.contains("[replay:"));
     assert!(quest.starts_with(chat.as_ref()));
+    assert!(quest.contains("## Quest mode"));
+    assert!(quest.contains("## Task handling"));
     assert!(quest.contains("[replay:{id}]"));
     assert!(quest.contains("[replay:Qabc123]"));
+    assert!(quest.contains("multitask"));
+    assert!(quest.contains("DiscoverSkillsTool"));
+    assert!(quest.contains("SkillTool"));
+    assert!(quest.contains("contract"));
+    assert!(quest.contains("dispatch"));
+    assert!(quest.contains("evidence"));
+    assert!(
+        quest
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("track each task by its Quest ID")
+    );
+    assert!(!chat.contains("## Task handling"));
+    assert!(!chat.contains("multitask"));
+    assert!(!chat.contains("DiscoverSkillsTool"));
     assert!(quest.len() <= 64 * 1024);
     assert!(!quest.contains(peri_acp_types::model::SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
 }

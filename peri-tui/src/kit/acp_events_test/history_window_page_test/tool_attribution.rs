@@ -59,6 +59,7 @@ fn open_page_binds_unattributed_tool_card_to_page_entry() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     let response = response(
@@ -169,6 +170,7 @@ fn open_page_backfill_keeps_trailing_text_slot_and_layout_order() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     let response = response(
@@ -521,6 +523,7 @@ fn bridge_event_attribution_then_budget_pressure_admits_page() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     let open_page = response(
@@ -605,6 +608,7 @@ fn bridge_event_attribution_then_budget_pressure_admits_page() {
         placement: WindowPagePlacement::Tail,
         is_open: false,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     let page = response(
@@ -690,6 +694,7 @@ fn open_page_does_not_extend_already_attributed_tool_card() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     let response = response(
@@ -824,6 +829,7 @@ fn open_removing_displayed_tool_card_forgets_live_link() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     super::dispatch_for_bridge(

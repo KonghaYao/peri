@@ -727,6 +727,20 @@ pub(crate) async fn handle_load(
     }
     // 成功接管后才撤销旧连接的实时投递绑定：失败的标准 load 不破坏既有交付。
     crate::host::live_delivery::detach_session_state(sessions, req_session_id);
+    let skip_replay = connection.history_window_v1
+        || params
+            .get("_meta")
+            .and_then(Value::as_object)
+            .is_some_and(|meta| meta.contains_key(peri_acp_types::history_v2::HISTORY_META_KEY));
+    super::load_shared::notify_history_load_completed(
+        transport,
+        params,
+        &connection,
+        skip_replay,
+        req_session_id,
+        &generation,
+    )
+    .await;
     Ok(response)
 }
 

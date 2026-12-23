@@ -27,6 +27,7 @@ fn open_context(
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     }
 }
@@ -830,6 +831,7 @@ fn reopen_with_inconsistent_ledger_degrades_without_mutation() {
         direction: crate::kit::history_paging::WindowDirection::Before,
         limit: 20,
         byte_budget: 1024,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
     };
     assert!(matches!(
         crate::kit::history_page_consumer::claim_window_request(&request),

@@ -54,6 +54,8 @@ pub struct WindowRequestContext {
     /// 请求发出时的本地展示代次（`VIEW_MODELS.generation`）。迟到 open 用它与
     /// 桥接当前代次比较：期间有新消息发布过，就不能整体清空 `committed`。
     pub display_generation: u64,
+    /// 请求受理时的 `BRIDGE_RESET_COUNTER`；跨会话边界后的响应/页不得被接纳。
+    pub epoch: u64,
     /// 该请求用于补哪个缺口；响应必须原位填回，不能追加到尾部。
     pub gap: Option<GapId>,
 }
@@ -66,6 +68,7 @@ pub enum WindowConsumerRequest {
         direction: WindowDirection,
         limit: u16,
         byte_budget: u32,
+        epoch: u64,
     },
     Page {
         context: WindowRequestContext,
@@ -198,9 +201,45 @@ pub struct WindowPagingState {
     pub next_request_seq: u64,
     /// after 页已到 durable 末尾；open/reset 清除。
     pub newer_exhausted: bool,
+    /// 最近一次结算的是尚无窗口身份的初始 open：空页已提前提交边界，拒页需回滚。
+    pub last_settled_was_initial_open: bool,
+    pub pending_history_completion: Option<(String, u64)>,
+    pending_initial_open_rollback: Option<InitialOpenRollback>,
+}
+
+/// 初始 open 空页提前 commit 的边界快照；桥接拒页时回滚到干净窗口以便重试。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InitialOpenRollback {
+    identity: Option<WindowIdentity>,
+    read_ticket: Option<String>,
+    before_cursor: Option<String>,
+    after_cursor: Option<String>,
+}
+
+impl InitialOpenRollback {
+    fn capture(state: &WindowPagingState) -> Self {
+        Self {
+            identity: state.identity.clone(),
+            read_ticket: state.read_ticket.clone(),
+            before_cursor: state.before_cursor.clone(),
+            after_cursor: state.after_cursor.clone(),
+        }
+    }
+
+    fn restore(self, state: &mut WindowPagingState) {
+        state.identity = self.identity;
+        state.read_ticket = self.read_ticket;
+        state.before_cursor = self.before_cursor;
+        state.after_cursor = self.after_cursor;
+    }
 }
 
 impl WindowPagingState {
+    #[cfg(test)]
+    pub(crate) fn has_pending_initial_open_rollback(&self) -> bool {
+        self.pending_initial_open_rollback.is_some()
+    }
+
     pub fn accepts_identity(&self, identity: &WindowIdentity) -> bool {
         self.identity.as_ref() == Some(identity)
     }
@@ -231,6 +270,11 @@ pub enum WindowClaim {
 pub enum WindowClaimRejection {
     Degraded {
         reason: String,
+    },
+    /// 请求发出时的桥接重置代次与当前不一致：请求属于已离开的会话边界。
+    EpochMismatch {
+        requested: u64,
+        current: u64,
     },
     /// 请求属于已经离开的窗口；入队后会话又切换时不得再占用新窗口的在途槽位。
     SessionMismatch {
@@ -295,6 +339,7 @@ pub fn build_window_open_request(direction: WindowDirection) -> WindowConsumerRe
         direction,
         limit: WINDOW_PAGE_LIMIT,
         byte_budget: WINDOW_DEFAULT_BYTE_BUDGET,
+        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
     }
 }
 
@@ -363,6 +408,7 @@ pub(super) fn build_page_request(
             placement,
             is_open: false,
             display_generation: current_display_generation(),
+            epoch: atoms::BRIDGE_RESET_COUNTER.get(),
             gap,
         },
         cursor,
@@ -406,6 +452,7 @@ pub fn build_window_seek_request_for_gap(
             placement: WindowPagePlacement::Tail,
             is_open: false,
             display_generation: current_display_generation(),
+            epoch: atoms::BRIDGE_RESET_COUNTER.get(),
             gap,
         },
         anchor,
@@ -434,6 +481,14 @@ pub(super) fn current_display_generation() -> u64 {
     atoms::VIEW_MODELS.state().read().generation
 }
 
+fn request_epoch(request: &WindowConsumerRequest) -> u64 {
+    match request {
+        WindowConsumerRequest::Open { epoch, .. } => *epoch,
+        WindowConsumerRequest::Page { context, .. }
+        | WindowConsumerRequest::Seek { context, .. } => context.epoch,
+    }
+}
+
 /// S5.6：锚点落在 gap 时先占位，再按 gap 游标/稳定身份生成重读请求。
 pub fn claim_window_request(request: &WindowConsumerRequest) -> WindowClaim {
     if !window_path_enabled() {
@@ -451,6 +506,14 @@ pub(super) fn claim_request(
         return WindowClaim::Rejected(WindowClaimRejection::SessionMismatch {
             requested: request.session_id().to_string(),
             current: state.session_id.clone(),
+        });
+    }
+    let current_epoch = atoms::BRIDGE_RESET_COUNTER.get();
+    let requested_epoch = request_epoch(request);
+    if requested_epoch != current_epoch {
+        return WindowClaim::Rejected(WindowClaimRejection::EpochMismatch {
+            requested: requested_epoch,
+            current: current_epoch,
         });
     }
     let is_open = matches!(request, WindowConsumerRequest::Open { .. });
@@ -485,6 +548,7 @@ pub(super) fn claim_request(
             session_id,
             direction,
             limit,
+            epoch,
             ..
         } => (
             WindowRequestContext {
@@ -500,6 +564,7 @@ pub(super) fn claim_request(
                 },
                 is_open: true,
                 display_generation: current_display_generation(),
+                epoch: *epoch,
                 gap: None,
             },
             WindowInFlightKind::Open {
@@ -563,6 +628,14 @@ pub fn settle_window_response(
     if current.context.request_id != in_flight.context.request_id {
         return WindowSettlement::Unmatched;
     }
+    let current_epoch = atoms::BRIDGE_RESET_COUNTER.get();
+    if current.context.epoch != current_epoch || in_flight.context.epoch != current_epoch {
+        state.in_flight = None;
+        state.reserved_bytes = state
+            .reserved_bytes
+            .saturating_sub(current.reservation.bytes);
+        return WindowSettlement::Stale;
+    }
     // 当前窗口身份是权威：会话边界之后迟到的响应即使仍能匹配请求槽位，
     // 也不得进入 `pending_merge`，更不能把旧会话的 open 身份写进新窗口。
     let window_session_id = state.session_id.clone();
@@ -608,17 +681,21 @@ pub fn settle_window_response(
             retry_at: Some(Instant::now() + retry_delay(1)),
             attempts: 1,
         };
-        let session_id = state.session_id.clone();
+        let session_id = current.context.session_id.clone();
+        let epoch = current.context.epoch;
         let reason = state
             .last_error
             .clone()
             .unwrap_or_else(|| "history window requires reopen".into());
         drop(state);
+        // 加载已开始但未接纳：置 partial 只允许首个受理请求临时 pin。
+        crate::kit::quest::mark_history_partial(&session_id, epoch);
         emit_window_degraded(&session_id, &reason);
         return WindowSettlement::ReopenRequired;
     }
     state.in_flight = None;
     let boundary = ReceivedPageBoundary::from_response(&state, &current, response);
+    let was_initial_open = is_open && state.identity.is_none() && state.read_ticket.is_none();
     if response.items.is_empty()
         && current.context.gap.is_none()
         && let WindowInFlightKind::Page {
@@ -639,12 +716,26 @@ pub fn settle_window_response(
         state.window_generation = state.window_generation.saturating_add(1);
     }
     if response.items.is_empty() {
+        if was_initial_open {
+            // 空页立刻提交身份/票据；桥接拒页时凭快照回滚后重试。
+            state.pending_initial_open_rollback = Some(InitialOpenRollback::capture(&state));
+            state.last_settled_was_initial_open = true;
+        } else {
+            state.last_settled_was_initial_open = false;
+            state.pending_initial_open_rollback = None;
+        }
         boundary.commit(&mut state);
         state.last_settled_request_id = Some(current.context.request_id.clone());
         state.reserved_bytes = state
             .reserved_bytes
             .saturating_sub(current.reservation.bytes);
         return WindowSettlement::AcceptedEmpty;
+    }
+    if was_initial_open {
+        state.last_settled_was_initial_open = true;
+    } else {
+        state.last_settled_was_initial_open = false;
+        state.pending_initial_open_rollback = None;
     }
     let accepted = Box::new(current.clone());
     current.received_boundary = Some(boundary);
@@ -692,6 +783,12 @@ pub fn finish_window_merge(request_id: &str) -> usize {
     let handle = atoms::HISTORY_WINDOW_PAGING.state();
     let mut state = handle.write();
     let Some(mut pending) = state.pending_merge.clone() else {
+        // 空页已提前提交边界且不进入 pending_merge：发布确认后清理回滚快照，
+        // 避免残留快照被后续拒绝路径误用来恢复旧身份。
+        if state.last_settled_request_id.as_deref() == Some(request_id) {
+            state.last_settled_was_initial_open = false;
+            state.pending_initial_open_rollback = None;
+        }
         return 0;
     };
     if pending.context.request_id != request_id {
@@ -703,6 +800,8 @@ pub fn finish_window_merge(request_id: &str) -> usize {
     state.scroll_before =
         super::triggers::published_before_cursor(&pending, state.before_cursor.as_ref());
     state.pending_merge = None;
+    state.last_settled_was_initial_open = false;
+    state.pending_initial_open_rollback = None;
     state.reserved_bytes = state
         .reserved_bytes
         .saturating_sub(pending.reservation.bytes);
@@ -740,6 +839,26 @@ pub(super) fn release_window_request(
     Some(released)
 }
 
+/// 桥接接纳并发布窗口页后登记待确认的历史完成（仍由发布后结算触发完成）。
+pub(crate) fn note_window_history_completion(session_id: &str, epoch: u64) -> bool {
+    if session_id.is_empty() || atoms::BRIDGE_RESET_COUNTER.get() != epoch {
+        return false;
+    }
+    let handle = atoms::HISTORY_WINDOW_PAGING.state();
+    let mut state = handle.write();
+    if state.session_id != session_id {
+        return false;
+    }
+    state.pending_history_completion = Some((session_id.to_owned(), epoch));
+    true
+}
+
+/// 发布结束后取出完成标记；会话边界重置会随之丢弃陈旧标记。
+pub(crate) fn take_window_history_completion() -> Option<(String, u64)> {
+    let handle = atoms::HISTORY_WINDOW_PAGING.state();
+    handle.write().pending_history_completion.take()
+}
+
 /// 桥接丢弃了某请求的页事件（例如会话已切换）：事件不会再进入合并路径，
 /// 必须归还预留，否则当前窗口的 open 会一直被 `PendingMerge` 拒绝。
 pub(crate) fn abandon_window_request(request_id: &str) -> usize {
@@ -758,12 +877,15 @@ pub fn fail_window_request(request_id: &str, message: impl Into<String>, invalid
     // 最近一个请求仍算命中——桥接可能随后拒绝该页并要求 open 重试。
     // An initial open has no usable page cursor until the bridge accepts it. Retry that
     // open on the existing backoff after either transport or admission rejects its payload.
-    let initial_open = state.read_ticket.is_none()
-        && state
-            .in_flight
-            .iter()
-            .chain(&state.pending_merge)
-            .any(|page| page.context.request_id == request_id && page.context.is_open);
+    let settled_initial_open = state.last_settled_was_initial_open
+        && state.last_settled_request_id.as_deref() == Some(request_id);
+    let initial_open = settled_initial_open
+        || (state.read_ticket.is_none()
+            && state
+                .in_flight
+                .iter()
+                .chain(&state.pending_merge)
+                .any(|page| page.context.request_id == request_id && page.context.is_open));
     let invalidates = invalidates || initial_open;
     let released = release_window_request(&mut state, request_id);
     let settled_here = state.last_settled_request_id.as_deref() == Some(request_id);
@@ -773,6 +895,12 @@ pub fn fail_window_request(request_id: &str, message: impl Into<String>, invalid
             "history_window_consumer: failure does not match any live request"
         );
         return;
+    }
+    if initial_open {
+        if let Some(rollback) = state.pending_initial_open_rollback.take() {
+            rollback.restore(&mut state);
+        }
+        state.last_settled_was_initial_open = false;
     }
     state.last_error = Some(message.clone());
     state.scroll_before = None;
@@ -930,22 +1058,32 @@ pub fn spawn_history_window_consumer(
                     };
                     match settle_window_response(&in_flight, &decoded) {
                         WindowSettlement::Accepted(_) | WindowSettlement::AcceptedEmpty => {
-                            if let Some(tx) = atoms::local_event_tx() {
-                                let _ = tx.send(AcpEventWithEpoch {
-                                    child_origin: None,
-                                    view_epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
-                                    event: AcpEventData::HistoryWindowPageLoaded {
-                                        context: Box::new(in_flight.context.clone()),
-                                        response: Box::new(decoded),
-                                    },
-                                    active_session_id: session_id,
-                                });
+                            let epoch = in_flight.context.epoch;
+                            let session_ok =
+                                crate::kit::atoms::ACTIVE_SESSION_ID.state().read().as_str()
+                                    == session_id.as_str();
+                            if session_ok && crate::kit::atoms::BRIDGE_RESET_COUNTER.get() == epoch
+                            {
+                                if let Some(tx) = atoms::local_event_tx() {
+                                    let _ = tx.send(AcpEventWithEpoch {
+                                        child_origin: None,
+                                        view_epoch: epoch,
+                                        event: AcpEventData::HistoryWindowPageLoaded {
+                                            context: Box::new(in_flight.context.clone()),
+                                            response: Box::new(decoded),
+                                        },
+                                        active_session_id: session_id.clone(),
+                                    });
+                                } else {
+                                    fail_window_request(
+                                        &in_flight.context.request_id,
+                                        "local bridge channel is unavailable",
+                                        false,
+                                    );
+                                }
                             } else {
-                                fail_window_request(
-                                    &in_flight.context.request_id,
-                                    "local bridge channel is unavailable",
-                                    false,
-                                );
+                                // 边界已在结算与发送之间推进：旧页不得进入新窗口，归还预留。
+                                abandon_window_request(&in_flight.context.request_id);
                             }
                         }
                         WindowSettlement::Stale | WindowSettlement::Unmatched => {

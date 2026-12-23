@@ -148,6 +148,7 @@ fn page_context(
         placement,
         is_open: false,
         display_generation: 0,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     }
 }

@@ -290,3 +290,247 @@ async fn reloading_same_session_retires_previous_request_identity() {
 }
 
 use peri_acp::transport::AcpTransport;
+
+#[tokio::test]
+#[serial]
+async fn v1_load_emits_history_completion_after_replayed_notifications() {
+    crate::kit::atoms::init_atoms();
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, notification_tx, mut notification_rx) = AcpTuiClient::new_interactive(transport);
+    client.spawn_pump(notification_tx);
+    let loader = client.clone();
+    let load = tokio::spawn(async move { loader.load_session("existing", "/tmp", None).await });
+
+    let (id, method, params) = next_request(&server).await;
+    assert_eq!(method, "session/resume");
+    let generation = params
+        .get("loadGeneration")
+        .and_then(Value::as_str)
+        .expect("V1 interactive load must carry loadGeneration")
+        .to_owned();
+    server
+        .send_notification(
+            "session/update",
+            json!({
+                "sessionId": "existing",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "old"},
+                    "_meta": {"periReplay": true},
+                },
+            }),
+        )
+        .await
+        .expect("replayed history notification must be delivered");
+    server
+        .send_notification(
+            peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION,
+            json!({"sessionId": "existing", "loadGeneration": generation}),
+        )
+        .await
+        .expect("host history completion must be delivered");
+    server
+        .send_response(id, Ok(json!({})))
+        .await
+        .expect("session/resume response must be delivered");
+    assert_eq!(
+        load.await
+            .expect("load session task must not panic")
+            .expect("load session must succeed"),
+        "existing"
+    );
+
+    let first = tokio::time::timeout(Duration::from_secs(2), notification_rx.recv())
+        .await
+        .expect("replayed notification must reach the queue")
+        .expect("notification channel must stay open");
+    assert!(
+        matches!(
+            first,
+            crate::acp_client::AcpNotification::SessionUpdate { ref session_id, .. }
+                if session_id == "existing"
+        ),
+        "replayed history must precede completion: {first:?}"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(2), notification_rx.recv())
+        .await
+        .expect("history completion must reach the queue")
+        .expect("notification channel must stay open");
+    match second {
+        crate::acp_client::AcpNotification::HistoryLoadCompleted {
+            session_id,
+            load_generation,
+        } => {
+            assert_eq!(session_id, "existing");
+            assert_eq!(load_generation, generation);
+        }
+        other => panic!("expected HistoryLoadCompleted after replay, got {other:?}"),
+    }
+    client.close();
+}
+
+#[tokio::test]
+#[serial]
+async fn v1_load_without_host_completion_does_not_synthesize_completion() {
+    crate::kit::atoms::init_atoms();
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, notification_tx, mut notification_rx) = AcpTuiClient::new_interactive(transport);
+    client.spawn_pump(notification_tx);
+    let loader = client.clone();
+    let load = tokio::spawn(async move { loader.load_session("no-marker", "/tmp", None).await });
+
+    let (id, method, params) = next_request(&server).await;
+    assert_eq!(method, "session/resume");
+    assert!(params.get("loadGeneration").is_some());
+    server
+        .send_notification(
+            "session/update",
+            json!({
+                "sessionId": "no-marker",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "old"},
+                    "_meta": {"periReplay": true},
+                },
+            }),
+        )
+        .await
+        .expect("replayed history notification must be delivered");
+    server
+        .send_response(id, Ok(json!({})))
+        .await
+        .expect("session/resume response must be delivered");
+    load.await
+        .expect("load session task must not panic")
+        .expect("load session must succeed");
+
+    let first = tokio::time::timeout(Duration::from_secs(2), notification_rx.recv())
+        .await
+        .expect("replayed notification must reach the queue")
+        .expect("notification channel must stay open");
+    assert!(matches!(
+        first,
+        crate::acp_client::AcpNotification::SessionUpdate { .. }
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), notification_rx.recv())
+            .await
+            .is_err(),
+        "missing host marker must not synthesize a local completion"
+    );
+    client.close();
+}
+
+/// 回放通知 + host 完成标记经 pump → notifier → bridge 时保持 FIFO：
+/// 完成事件必须在最后一条回放之后才被桥接消费，且仅在完成到达后置 ready。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn v1_host_completion_trails_replayed_updates_through_delayed_forwarder() {
+    for round in 0..4 {
+        crate::kit::atoms::init_atoms();
+        let session = format!("fifo-{round}");
+        crate::kit::session_boundary::project_session_boundary(Some(&session));
+        let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+        let (client, notification_tx, notification_rx) = AcpTuiClient::new_interactive(transport);
+        client.spawn_pump(notification_tx);
+        let loader = client.clone();
+        let load_session = session.clone();
+        let load =
+            tokio::spawn(async move { loader.load_session(&load_session, "/tmp", None).await });
+
+        let (id, method, params) = next_request(&server).await;
+        assert_eq!(method, "session/resume");
+        let generation = params
+            .get("loadGeneration")
+            .and_then(Value::as_str)
+            .expect("interactive V1 load must carry loadGeneration")
+            .to_owned();
+        for index in 0..3 {
+            server
+                .send_notification(
+                    "session/update",
+                    json!({
+                        "sessionId": session,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": format!("old-{index}")},
+                            "_meta": {"periReplay": true},
+                        },
+                    }),
+                )
+                .await
+                .expect("replay notification must be delivered");
+        }
+        server
+            .send_response(id, Ok(json!({})))
+            .await
+            .expect("session/resume response must be delivered");
+        load.await
+            .expect("load task must not panic")
+            .expect("load must succeed");
+        assert!(
+            !crate::kit::atoms::SESSION_QUEST_MODE
+                .state()
+                .read()
+                .history_ready,
+            "completion must not run before forwarded notifications"
+        );
+
+        // 先把已排队的回放通知交给 notifier/bridge；完成标记要等回放断言后再发，
+        // 否则桥接任务可能在测试断言前先处理完成事件，产生调度竞争。
+        // 延迟启动 notifier/bridge：队列中已按回放顺序排好。
+        let (bridge_tx, bridge_rx) =
+            tokio::sync::mpsc::channel(crate::kit::acp_bridge::BRIDGE_QUEUE_CAPACITY);
+        let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let bridge = crate::kit::acp_bridge::spawn_acp_bridge_observed(
+            bridge_rx,
+            shutdown.clone(),
+            observed_tx,
+        );
+        let notifier = crate::kit::acp_notifier::spawn_kit_notifier(
+            notification_rx,
+            crate::kit::acp_notifier::BridgeSink::direct(bridge_tx),
+            shutdown.clone(),
+        );
+
+        for index in 0..3 {
+            let observed = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: replay {index} must reach the bridge"))
+                .expect("observed channel must stay open");
+            assert!(observed, "round {round}: replay event must be accepted");
+            assert!(
+                !crate::kit::atoms::SESSION_QUEST_MODE
+                    .state()
+                    .read()
+                    .history_ready,
+                "round {round}: history must stay unready until completion event"
+            );
+        }
+        server
+            .send_notification(
+                peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION,
+                json!({"sessionId": session, "loadGeneration": generation}),
+            )
+            .await
+            .expect("host completion must be delivered");
+        let observed = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: completion event must reach the bridge"))
+            .expect("observed channel must stay open");
+        assert!(observed, "round {round}: completion event must be accepted");
+        assert!(
+            crate::kit::atoms::SESSION_QUEST_MODE
+                .state()
+                .read()
+                .history_ready,
+            "round {round}: host completion must mark history ready"
+        );
+
+        shutdown.cancel();
+        notifier.abort();
+        bridge.abort();
+        client.close();
+    }
+}

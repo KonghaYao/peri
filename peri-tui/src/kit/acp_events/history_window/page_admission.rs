@@ -162,7 +162,13 @@ pub(in super::super) fn handle_window_page_loaded(
     context: &WindowRequestContext,
     response: &WindowPageResponse,
 ) -> PublicationIntent {
+    if context.epoch != crate::kit::atoms::BRIDGE_RESET_COUNTER.get() {
+        // 陈旧 epoch 的页不允许进入当前窗口，也不触发完成。
+        history_page_consumer::abandon_window_request(&context.request_id);
+        return PublicationIntent::None;
+    }
     if !state.window.is_enabled() {
+        crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
         history_page_consumer::fail_window_request(
             &context.request_id,
             "history window is disabled",
@@ -179,6 +185,7 @@ pub(in super::super) fn handle_window_page_loaded(
         return PublicationIntent::None;
     }
     if response.reopen_required {
+        crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
         state.window.set_degraded("history window requires reopen");
         history_page_consumer::fail_window_request(
             &context.request_id,
@@ -198,6 +205,7 @@ pub(in super::super) fn handle_window_page_loaded(
                     committed_len = failure.committed_len,
                     "history_window: display ledger ranges inconsistent with committed; keeping prior window"
                 );
+                crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
                 state
                     .window
                     .set_degraded("history display ledger inconsistent on reopen");
@@ -212,6 +220,7 @@ pub(in super::super) fn handle_window_page_loaded(
     } else if state.window.identity() != Some(&response.identity)
         || state.window.generation() != context.window_generation
     {
+        crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
         history_page_consumer::fail_window_request(
             &context.request_id,
             "stale history window page dropped before admission",
@@ -226,6 +235,7 @@ pub(in super::super) fn handle_window_page_loaded(
         .is_some_and(|plan| !plan.allow_display_merge)
     {
         // 无法安全判定旧展示边界：不预留、不接纳，页面留待后续翻页重新获取。
+        crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
         history_page_consumer::fail_window_request(
             &context.request_id,
             "history window page cannot be merged safely",
@@ -234,6 +244,7 @@ pub(in super::super) fn handle_window_page_loaded(
         return PublicationIntent::None;
     }
     if state.window.is_degraded() {
+        crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
         history_page_consumer::fail_window_request(
             &context.request_id,
             "history window is degraded; waiting for open retry",
@@ -255,6 +266,7 @@ pub(in super::super) fn handle_window_page_loaded(
     {
         crate::kit::history_window::ReserveOutcome::Granted(_) => {}
         other => {
+            crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
             history_page_consumer::fail_window_request(
                 &context.request_id,
                 format!("history window page reservation rejected: {other:?}"),
@@ -459,6 +471,20 @@ pub(in super::super) fn handle_window_page_loaded(
                     });
             }
             merge_window_units(state, insert_slot, context, &views);
+            // 页已到但尚未发布完成：先记录 partial，让首个受理请求可临时 pin。
+            crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
+            let reaches_start = if context.is_open {
+                response.before_cursor.is_none()
+            } else {
+                context.placement == WindowPagePlacement::BeforeFirst
+                    && context.gap.is_none()
+                    && response.before_cursor.is_none()
+            };
+            let completion_recorded = reaches_start
+                && history_page_consumer::note_window_history_completion(
+                    &context.session_id,
+                    context.epoch,
+                );
             // 页正文与展示账本已落定：此时补登记「已归档但仍未归属」的工具卡，
             // 段的布局位置与槽位都按最终 `committed` 计算（不得先登记后被页插入
             // 右移），字节同时从 unattributed 移出。
@@ -508,12 +534,17 @@ pub(in super::super) fn handle_window_page_loaded(
             crate::kit::history_paging::publish_window_gap_request(&state.window);
             if state.window.pending_merge_request_id().is_none() {
                 history_page_consumer::finish_window_merge(&context.request_id);
-                PublicationIntent::None
+                if completion_recorded {
+                    PublicationIntent::Immediate
+                } else {
+                    PublicationIntent::None
+                }
             } else {
                 PublicationIntent::Deferred
             }
         }
         crate::kit::history_window::AdmissionDecision::Rejected(rejection) => {
+            crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
             history_page_consumer::fail_window_request(
                 &context.request_id,
                 format!("history page admission rejected: {:?}", rejection.reason),
@@ -522,6 +553,7 @@ pub(in super::super) fn handle_window_page_loaded(
             PublicationIntent::None
         }
         crate::kit::history_window::AdmissionDecision::Disabled => {
+            crate::kit::quest::mark_history_partial(&context.session_id, context.epoch);
             history_page_consumer::fail_window_request(
                 &context.request_id,
                 "history window admission is disabled",
@@ -570,13 +602,15 @@ pub(crate) fn insert_pending_tool_end_for_tests(
 
 /// 发布后结算待合并页：窗口账本与 consumer 预留同时归还。
 pub(in super::super) fn settle_after_publication(state: &mut BridgeState) {
-    let Some(request_id) = state.window.pending_merge_request_id() else {
-        return;
-    };
-    state.window.settle_pending_merge();
-    history_page_consumer::finish_window_merge(&request_id);
-    // The render publication sampled the budget before this reservation was returned.
-    crate::kit::atoms::HISTORY_WINDOW_STATS.set(state.window.diagnostics());
+    if let Some(request_id) = state.window.pending_merge_request_id() {
+        state.window.settle_pending_merge();
+        history_page_consumer::finish_window_merge(&request_id);
+        // The render publication sampled the budget before this reservation was returned.
+        crate::kit::atoms::HISTORY_WINDOW_STATS.set(state.window.diagnostics());
+    }
+    if let Some((session_id, epoch)) = history_page_consumer::take_window_history_completion() {
+        crate::kit::quest::complete_history_load(&session_id, epoch);
+    }
 }
 
 pub(super) fn projection_items(response: &WindowPageResponse) -> Vec<ProjectionItem> {

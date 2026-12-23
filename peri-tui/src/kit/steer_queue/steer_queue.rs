@@ -66,6 +66,7 @@ pub fn SteerQueue(props: &SteerQueueProps, mut hooks: Hooks) -> impl Into<AnyEle
     let theme = hooks.use_atom(&THEME_ATOM);
     let caps = hooks.use_atom(&TERMINAL_CAPS);
     let _language = hooks.use_atom(&LANG_VERSION);
+    let _session_quest_mode = hooks.use_atom(&crate::kit::atoms::SESSION_QUEST_MODE);
     let (_, terminal_height) = hooks.use_terminal_size();
     let state = hooks.use_state(ViewState::default);
     let rendered = hooks.use_state(|| Arc::new(Mutex::new(QueueFrame::default())));
@@ -227,7 +228,7 @@ pub fn SteerQueue(props: &SteerQueueProps, mut hooks: Hooks) -> impl Into<AnyEle
         semantic: theme.read().semantic,
         separator_style: Style::default().fg(theme.read().component.input.border),
         title: i18n::tr_args(
-            if crate::kit::quest::enabled() {
+            if crate::kit::quest::session_active() {
                 "quest-waiting"
             } else {
                 "steer-queue-title"

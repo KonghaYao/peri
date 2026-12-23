@@ -223,7 +223,7 @@ impl AcpTuiClient {
         #[cfg(test)]
         self.pause_before_transition_commit().await;
         if self.projection_mode == ClientProjectionMode::Interactive {
-            crate::kit::session_boundary::project_session_boundary(Some(&session_id));
+            crate::kit::session_boundary::project_session_boundary_new(Some(&session_id));
         }
         self.lifecycle
             .commit_stable(start.generation, session_id.clone());
@@ -362,6 +362,7 @@ impl AcpTuiClient {
                 crate::kit::session_boundary::project_session_boundary(Some(session_id));
             }
         }
+        let boundary_epoch = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
         self.settle_claims_owned(start.claims).await;
         // cleanup-incomplete owner 即使与本次目标同 ID 也必须先关闭：服务端仍把
         // 连接绑在 closing 会话上，直接重载只会再次收到 session_switch_requires_close。
@@ -396,6 +397,15 @@ impl AcpTuiClient {
 
         // initial 是窗口替换的候选：在接纳并发布前不撤销旧窗口状态/交付身份。
         let limits = self.history_v2_limits();
+        let window_history_v1 = crate::kit::atoms::HISTORY_WINDOW_V1.get()
+            && crate::kit::atoms::HISTORY_WINDOW_CAPABLE.get()
+            && !crate::kit::atoms::HISTORY_V2.get();
+        // V1 非窗口回放由 host 在同一条 FIFO 尾部回发完成通知，代次用于配对本次 load。
+        let v1_load_generation = (!history_v2
+            && !window_history_v1
+            && !crate::kit::atoms::HISTORY_V2.get()
+            && self.projection_mode == ClientProjectionMode::Interactive)
+            .then(|| uuid::Uuid::now_v7().to_string());
         if history_v2 && !retain_previous {
             // F2b：load 响应可能晚于服务端 flush 的 live 通知到达；先登记暂存。
             crate::kit::history_v2::live::begin_pending(session_id);
@@ -417,15 +427,23 @@ impl AcpTuiClient {
             })
         });
         let (request_key, loaded) = match v2_load {
-            None => (
-                None,
-                self.transport
-                    .send_request(
-                        "session/resume",
-                        json!({ "sessionId": session_id, "replayFrom":{"type":"start"}, "cwd": effective_cwd, "model": model }),
-                    )
-                    .await,
-            ),
+            None => {
+                let mut params = json!({ "sessionId": session_id, "replayFrom":{"type":"start"}, "cwd": effective_cwd, "model": model });
+                if let Some(generation) = v1_load_generation.as_deref() {
+                    if self.projection_mode == ClientProjectionMode::Interactive {
+                        crate::kit::quest::begin_history_load(
+                            session_id,
+                            boundary_epoch,
+                            generation,
+                        );
+                    }
+                    params["loadGeneration"] = json!(generation);
+                }
+                (
+                    None,
+                    self.transport.send_request("session/resume", params).await,
+                )
+            }
             Some(Ok((request_key, crate::kit::history_v2::outbound::Submit::Queued(receiver)))) => {
                 (
                     Some(request_key),
@@ -531,6 +549,10 @@ impl AcpTuiClient {
             // 并发布新首屏。
             crate::kit::history_v2::consumer::reset_consumer_state();
             crate::kit::history_v2::publish_initial(admitted);
+            if self.projection_mode == ClientProjectionMode::Interactive {
+                // 视图事件先入队，完成事件按其是否到达历史起点决定是否发出。
+                crate::kit::history_v2::consumer::emit_history_progress(&restore, boundary_epoch);
+            }
             // 新首屏发布后，旧窗口身份才进入关闭队列；Close 幂等。
             if let Some(previous) =
                 crate::kit::history_v2::consumer::HistoryV2WindowIdentity::from_state(&previous_v2)

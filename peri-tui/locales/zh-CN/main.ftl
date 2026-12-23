@@ -1702,3 +1702,6 @@ quest-storage-error = 无法读写 Quest 偏好设置
 quest-send-error = 回复发送失败
 quest-read-only = 会话暂不可执行，回复已保留。
 quest-queue-full = 待发送队列已满，草稿已保留。
+quest-loading-tools = 执行工具 · { $tool }
+quest-loading-answer = 正在生成回复…
+quest-loading-thinking = 思考中…

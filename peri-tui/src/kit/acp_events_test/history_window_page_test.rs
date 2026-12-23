@@ -180,6 +180,7 @@ fn context_at(
         placement,
         is_open: false,
         display_generation: 0,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     }
 }
@@ -311,6 +312,7 @@ fn open_page_begins_window_and_aligns_generation() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     let response = response(identity.clone(), vec![item("m1", Some(10), false)]);

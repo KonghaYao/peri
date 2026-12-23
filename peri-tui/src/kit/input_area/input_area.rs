@@ -96,6 +96,7 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let steer_height = hooks.use_state(|| 0u16);
     let steers = hooks.use_atom(&crate::kit::steer_state::STEERS);
     let steer_session = hooks.use_atom(&crate::kit::atoms::ACTIVE_SESSION_ID);
+    let _session_quest_mode = hooks.use_atom(&crate::kit::atoms::SESSION_QUEST_MODE);
     let drafts = quest_composer::mount(&mut hooks, state);
     let reply = drafts.read().active.clone();
     // 终端窗口焦点：FocusGained/FocusLost 事件驱动，切换 tmux 窗格/终端标签时隐藏光标
@@ -520,7 +521,7 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let selection_range = editor.selection_range();
     // 占位符文本：优先使用 prediction（Tab 补全），其次使用 editor 设定的占位符
     let pred_text = hooks.use_atom(&PREDICTION).read().text.clone();
-    let new_quest = quest::enabled().then(|| {
+    let new_quest = quest::session_active().then(|| {
         i18n::tr(if reply.is_some() {
             "quest-draft"
         } else {
@@ -808,7 +809,7 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     );
     let shown_session_title = if direct_submitting {
         submitting_title.as_str()
-    } else if props.session_title_visible && quest::enabled() {
+    } else if props.session_title_visible && quest::session_active() {
         // The provisional title is the first user message, including its routing ID.
         quest::parse_user(&session_title).map_or(session_title.as_str(), |(_, body)| body)
     } else if props.session_title_visible {

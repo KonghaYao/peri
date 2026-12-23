@@ -7,9 +7,15 @@ use std::borrow::Cow;
 
 pub(crate) mod composer;
 pub(crate) mod marks;
+pub(crate) mod session;
 pub(crate) use composer::{
     DRAFTS, REPLY, REPLY_SENT, ReplyTarget, bind_new_quest, cancel_reply, is_pending_new,
     observe_quest, reply_sent, reply_switching, reset, select_reply,
+};
+pub(crate) use session::{
+    QuestRequestMode, begin_history_load, complete_history_load, complete_history_load_generation,
+    install_session_boundary, mark_history_partial, mark_history_timeout, marker_for_boundary,
+    note_live_submission, record_request_mode, session_active, sync_session_mode,
 };
 
 /// Quest beta 键（`BETA_FLAGS` 登记；未配置或显式 false 时关闭）。

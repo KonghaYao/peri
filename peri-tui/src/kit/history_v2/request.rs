@@ -20,6 +20,8 @@ pub struct HistoryV2RequestContext {
     pub read_ticket: String,
     /// 发出请求时的导航代次；seek 会推进它。
     pub view_epoch: u64,
+    /// 请求构建时的桥接重置代次；用于绑定进度/完成事件的会话身份。
+    pub bridge_epoch: u64,
 }
 
 /// 失败结算的关联身份：只允许作用于发出它的会话/窗口/请求。

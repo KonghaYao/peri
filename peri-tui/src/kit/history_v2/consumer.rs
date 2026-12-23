@@ -56,6 +56,8 @@ struct OpenClaim {
     request_key: DecimalU64,
     /// 认领时的连接代次；reset/会话边界后旧 Open 的迟到响应必须丢弃。
     epoch: u64,
+    /// 认领时的桥接重置代次：Open 接纳后的历史进度/完成事件必须绑定同一会话代次。
+    bridge_epoch: u64,
 }
 
 static OPEN_IN_FLIGHT: Mutex<Option<OpenClaim>> = Mutex::new(None);
@@ -119,6 +121,7 @@ fn try_claim_open(session_id: &str, request_key: DecimalU64) -> Option<OpenClaim
         session_id: session_id.to_owned(),
         request_key,
         epoch: consumer_epoch(),
+        bridge_epoch: atoms::BRIDGE_RESET_COUNTER.get(),
     };
     *slot = Some(claim.clone());
     Some(claim)
@@ -158,6 +161,10 @@ fn open_claim_is_some() -> bool {
 }
 
 pub(crate) fn notify_view(state: &HistoryV2State) {
+    notify_view_at(state, atoms::BRIDGE_RESET_COUNTER.get());
+}
+
+pub(crate) fn notify_view_at(state: &HistoryV2State, bridge_epoch: u64) {
     #[cfg(test)]
     NOTIFY_COUNT.fetch_add(1, Ordering::Relaxed);
     let Some(tx) = atoms::local_event_tx() else {
@@ -165,12 +172,58 @@ pub(crate) fn notify_view(state: &HistoryV2State) {
     };
     let _ = tx.send(AcpEventWithEpoch {
         child_origin: None,
-        view_epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        view_epoch: bridge_epoch,
         event: AcpEventData::HistoryV2ViewChanged {
             state: Box::new(state.clone()),
             view_generation: atoms::HISTORY_V2_VIEW_GENERATION.get(),
         },
         active_session_id: state.session_id.clone().unwrap_or_default(),
+    });
+}
+
+/// 历史窗口是否已覆盖到起点且无空洞（非 seek 局部窗口）。
+pub(crate) fn history_window_reaches_start(window: &super::HistoryV2Window) -> bool {
+    window.before_cursor.is_none()
+        && window.gaps.is_empty()
+        && window
+            .paging
+            .home
+            .as_ref()
+            .is_none_or(|home| home.after_cursor.is_none())
+}
+
+/// 接纳历史页后记录进度：未完整只置 partial，完整才发出完成事件。
+pub(crate) fn emit_history_progress(state: &HistoryV2State, bridge_epoch: u64) {
+    if !state.is_ready() {
+        return;
+    }
+    let Some(session_id) = state
+        .session_id
+        .clone()
+        .filter(|session| !session.is_empty())
+    else {
+        return;
+    };
+    // 完成事件发布前允许受理请求临时 pin；完整确认会随后校正/提升它。
+    crate::kit::quest::mark_history_partial(&session_id, bridge_epoch);
+    let Some(window) = state.window.as_ref() else {
+        return;
+    };
+    if !history_window_reaches_start(window) {
+        return;
+    }
+    let Some(tx) = atoms::local_event_tx() else {
+        return;
+    };
+    let _ = tx.send(AcpEventWithEpoch {
+        child_origin: None,
+        view_epoch: bridge_epoch,
+        event: AcpEventData::HistoryLoadCompleted {
+            session_id: session_id.clone(),
+            epoch: Some(bridge_epoch),
+            load_generation: None,
+        },
+        active_session_id: session_id,
     });
 }
 
@@ -562,6 +615,7 @@ async fn handle_window_request(
 ) -> WindowRequestOutcome {
     let limits = current_limits();
     let identity = request.identity();
+    let request_bridge_epoch = request_bridge_epoch(&request);
     let params = request.params(&limits);
     let response = peri_time::timeout(FETCH_TIMEOUT, client.history_v2_request(params)).await;
     if matches!(&request, HistoryV2ConsumerRequest::Close { .. }) {
@@ -606,7 +660,7 @@ async fn handle_window_request(
                         }
                     };
                     if notify {
-                        notify_current_state();
+                        notify_current_state_at(request_bridge_epoch);
                     }
                     return WindowRequestOutcome {
                         retry_open: retry_open.then(|| identity.session_id.to_owned()),
@@ -616,7 +670,7 @@ async fn handle_window_request(
             };
             // 原子写锁内只修改状态；发布（notify_view）必须等锁释放后，否则
             // `Atom::set` 会再次申请同一把写锁而自我阻塞。
-            let (close_target, notify, replay_pending, opened) = {
+            let (close_target, notify, replay_pending, opened, notify_epoch, progress_epoch) = {
                 let handle = atoms::HISTORY_V2_STATE.state();
                 let mut state = handle.write();
                 match &request {
@@ -634,6 +688,7 @@ async fn handle_window_request(
                             );
                             return WindowRequestOutcome::default();
                         };
+                        let bridge_epoch = claim.bridge_epoch;
                         match apply_open(
                             &mut state,
                             session_id,
@@ -642,30 +697,55 @@ async fn handle_window_request(
                             &page,
                             &limits,
                         ) {
-                            OpenSettlement::Unchanged => (None, false, false, None),
-                            OpenSettlement::Changed { close, accepted } => {
-                                (close, true, accepted, accepted.then(|| session_id.clone()))
+                            OpenSettlement::Unchanged => {
+                                (None, false, false, None, bridge_epoch, None)
                             }
+                            OpenSettlement::Changed { close, accepted } => (
+                                close,
+                                true,
+                                accepted,
+                                accepted.then(|| session_id.clone()),
+                                bridge_epoch,
+                                accepted.then_some(bridge_epoch),
+                            ),
                         }
                     }
-                    HistoryV2ConsumerRequest::Page(page_request) => (
-                        None,
-                        apply_page(&mut state, page_request, &page, &limits),
-                        false,
-                        None,
-                    ),
+                    HistoryV2ConsumerRequest::Page(page_request) => {
+                        let accepted = apply_page(&mut state, page_request, &page, &limits);
+                        let progress = (accepted
+                            && page_request.direction == HistoryDirection::Before)
+                            .then_some(page_request.context.bridge_epoch);
+                        (
+                            None,
+                            accepted,
+                            false,
+                            None,
+                            page_request.context.bridge_epoch,
+                            progress,
+                        )
+                    }
                     HistoryV2ConsumerRequest::Seek(seek_request) => (
                         None,
                         apply_seek(&mut state, seek_request, &page, &limits),
                         false,
                         None,
+                        seek_request.context.bridge_epoch,
+                        None,
                     ),
                     // Close 已在解析页之前处理并返回。
-                    HistoryV2ConsumerRequest::Close { .. } => (None, false, false, None),
+                    HistoryV2ConsumerRequest::Close { .. } => (
+                        None,
+                        false,
+                        false,
+                        None,
+                        atoms::BRIDGE_RESET_COUNTER.get(),
+                        None,
+                    ),
                 }
             };
             if notify {
-                notify_current_state();
+                let state = atoms::HISTORY_V2_STATE.state().read().clone();
+                notify_view_at(&state, notify_epoch);
             }
             if replay_pending {
                 // open 接纳后与 initial 同样的顺序保证：视图事件先入队，随后按
@@ -678,6 +758,10 @@ async fn handle_window_request(
                 if let Some(replay) = replay {
                     replay.finish();
                 }
+            }
+            if let Some(bridge_epoch) = progress_epoch {
+                let state = atoms::HISTORY_V2_STATE.state().read().clone();
+                emit_history_progress(&state, bridge_epoch);
             }
             WindowRequestOutcome {
                 close: close_target,
@@ -711,7 +795,7 @@ async fn handle_window_request(
                 }
             };
             if notify {
-                notify_current_state();
+                notify_current_state_at(request_bridge_epoch);
             }
             WindowRequestOutcome {
                 retry_open: retry_open.then(|| identity.session_id.to_owned()),
@@ -741,7 +825,7 @@ async fn handle_window_request(
                 }
             };
             if notify {
-                notify_current_state();
+                notify_current_state_at(request_bridge_epoch);
             }
             WindowRequestOutcome {
                 retry_open: retry_open.then(|| identity.session_id.to_owned()),
@@ -751,10 +835,37 @@ async fn handle_window_request(
     }
 }
 
+fn request_bridge_epoch(request: &HistoryV2ConsumerRequest) -> u64 {
+    match request {
+        HistoryV2ConsumerRequest::Open {
+            session_id,
+            request_key,
+            ..
+        } => {
+            let slot = open_claim_slot();
+            slot.as_ref()
+                .filter(|claim| {
+                    claim.session_id == *session_id && claim.request_key == *request_key
+                })
+                .map_or_else(
+                    || atoms::BRIDGE_RESET_COUNTER.get(),
+                    |claim| claim.bridge_epoch,
+                )
+        }
+        HistoryV2ConsumerRequest::Page(request) => request.context.bridge_epoch,
+        HistoryV2ConsumerRequest::Seek(request) => request.context.bridge_epoch,
+        HistoryV2ConsumerRequest::Close { .. } => atoms::BRIDGE_RESET_COUNTER.get(),
+    }
+}
+
 /// 原子状态已经由写守卫更新；这里只把同一份事实送给桥接视图，不再写 atom。
 fn notify_current_state() {
+    notify_current_state_at(atoms::BRIDGE_RESET_COUNTER.get());
+}
+
+fn notify_current_state_at(bridge_epoch: u64) {
     let state = atoms::HISTORY_V2_STATE.state().read().clone();
-    notify_view(&state);
+    notify_view_at(&state, bridge_epoch);
 }
 
 #[cfg(test)]

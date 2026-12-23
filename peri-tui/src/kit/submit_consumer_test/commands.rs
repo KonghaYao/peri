@@ -142,6 +142,7 @@ async fn test_empty_agent_text_skipped() {
             text: "   \n\t ".to_string(),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: None,
         },
         None,
     )
@@ -166,6 +167,7 @@ async fn test_creates_session_when_missing() {
                 text: "hello".to_string(),
                 attachments: Vec::new(),
                 plugin_selections: Vec::new(),
+                quest: None,
             },
             None,
         ),

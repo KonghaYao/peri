@@ -82,6 +82,7 @@ fn open_with_live_region_does_not_clear_or_merge_display() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     super::dispatch_for_bridge(
@@ -123,6 +124,7 @@ fn open_without_live_region_adopts_window_page_and_clears_replay() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     super::dispatch_for_bridge(

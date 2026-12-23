@@ -1,5 +1,6 @@
 //! Alternative message surface. The composer, pending queue, panels and
 //! background tasks remain siblings in SessionColumn.
+mod activity;
 mod events;
 mod view;
 mod viewport;
@@ -139,7 +140,11 @@ pub(crate) fn QuestArea(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     hooks.use_atom(&atoms::VIEW_MODELS);
+    let acp_state = hooks.use_atom(&atoms::ACP_STATE);
+    let is_loading = acp_state.read().is_loading;
     hooks.use_atom(&atoms::LANG_VERSION);
+    let heartbeat = hooks.use_atom(&atoms::RENDER_HEARTBEAT);
+    let frame = *heartbeat.read();
     let theme = hooks.use_atom(&THEME_ATOM);
     let session = hooks.use_atom(&atoms::ACTIVE_SESSION_ID).read().clone();
     let epoch = *hooks.use_atom(&atoms::BRIDGE_RESET_COUNTER).read();
@@ -151,6 +156,7 @@ pub(crate) fn QuestArea(
     let (snapshot, _) = super::vm_cache::read_render_snapshot();
     let state = hooks.use_state(StateData::default);
     let cache = hooks.use_state(view::Cache::default);
+    let activity_cache = hooks.use_state(activity::Cache::default);
     let grid = props.grid;
     let area = hooks.use_hook(MsgAreaTracker::new).rect;
     let (term_width, _) = hooks.use_terminal_size();
@@ -169,6 +175,7 @@ pub(crate) fn QuestArea(
         || {
             *state.write() = StateData::bind(session.clone(), epoch);
             *cache.write() = view::Cache::default();
+            *activity_cache.write() = activity::Cache::default();
         },
         (session.clone(), epoch),
     );
@@ -303,9 +310,18 @@ pub(crate) fn QuestArea(
         .into_any();
         (surface, vec![bar.hits], ScrollbarFields::default())
     } else {
-        let visible =
-            viewport::frame_with_header_gap(&mut state.write_no_update().scroll, rows, height);
-        let surface = super::message_area::render_viewport(visible.lines, 0, None);
+        let loading = is_loading.then(|| {
+            let mut cache = activity_cache.write_no_update();
+            activity::loading_line(cache.activity(&snapshot), &theme.read(), frame, width)
+        });
+        let viewport_height = height.saturating_sub(u16::from(loading.is_some()));
+        let visible = viewport::frame_with_header_gap_and_footer(
+            &mut state.write_no_update().scroll,
+            rows,
+            viewport_height,
+            loading.is_some(),
+        );
+        let surface = super::message_area::render_viewport(visible.lines, 0, loading);
         (surface, visible.hits, visible.fields)
     };
     *fields.write_no_update() = scroll_fields;
@@ -383,3 +399,7 @@ mod interaction_tests;
 #[cfg(test)]
 #[path = "quest/resume_test.rs"]
 mod resume_tests;
+
+#[cfg(test)]
+#[path = "quest/loading_test.rs"]
+mod loading_tests;

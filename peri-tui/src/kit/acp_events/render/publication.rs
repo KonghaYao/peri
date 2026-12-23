@@ -131,6 +131,8 @@ pub(crate) fn push_view_models(state: &mut BridgeState) {
         invalidate_structural_caches();
         return;
     }
+    // 历史到达后由非渲染路径判定并固定会话模式；写入 atom 会驱动表面切换。
+    crate::kit::quest::sync_session_mode();
     tracing::trace!(target: "frozen_diag", "bridge: wrote VIEW_MODELS");
     super::super::history_window::settle_after_publication(state);
 }

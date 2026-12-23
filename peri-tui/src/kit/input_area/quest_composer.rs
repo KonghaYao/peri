@@ -152,7 +152,7 @@ impl Drafts {
 
     pub(super) fn recover_input(&mut self, editor: &mut TextAreaState, input: UserInput) {
         let wire = input.content.text_content();
-        let quote = if quest::enabled() {
+        let quote = if quest::session_active() {
             quest::reply_quote(&wire)
         } else {
             None
@@ -165,14 +165,14 @@ impl Drafts {
 
     pub(super) fn rollback(&mut self, editor: &mut TextAreaState, wire: &str) {
         let text = submit::legacy_draft(wire).to_owned();
-        if quest::enabled()
+        if quest::session_active()
             && let Some(quote) = quest::reply_quote(wire)
         {
             let mut draft = Draft::default();
             draft.editor.replace_all_no_undo(text);
             self.recover(editor, Some(quote), draft);
         } else {
-            if quest::enabled() {
+            if quest::session_active() {
                 self.release_new_quest_for(wire);
             }
             if self.active.is_some() {
@@ -202,15 +202,37 @@ impl Drafts {
 pub(super) fn mount(hooks: &mut Hooks, editor: State<TextAreaState>) -> State<Drafts> {
     let drafts = hooks.use_state(Drafts::default);
     let epoch = *hooks.use_atom(&atoms::BRIDGE_RESET_COUNTER).read();
+    let _session_quest_mode = hooks.use_atom(&atoms::SESSION_QUEST_MODE);
     let target = hooks.use_atom(&quest::REPLY).read().clone();
     let switching = *hooks.use_atom(&quest::composer::SWITCHING).read();
     let pasting = *hooks.use_atom(&quest::composer::PASTING).read();
+    let quest_mode = quest::session_active();
     hooks.use_effect(
         || {
-            if !quest::enabled() || pasting {
+            if pasting {
                 return;
             }
             let mut slots = drafts.write_no_update();
+            if !quest_mode {
+                let has_quest_state = slots.active.is_some()
+                    || !slots.parked.is_empty()
+                    || quest::REPLY.state().read().is_some()
+                    || !quest::DRAFTS.state().read().is_empty()
+                    || *quest::REPLY_SENT.state().read() != (0, String::new());
+                if slots.epoch != epoch || has_quest_state {
+                    if slots.active.is_some() {
+                        let mut draft = mem::take(&mut slots.normal);
+                        draft.exchange(&mut editor.write());
+                    }
+                    slots.active = None;
+                    slots.parked.clear();
+                    slots.epoch = epoch;
+                    slots.publish();
+                    quest::reset();
+                    quest::composer::SWITCHING.set(false);
+                }
+                return;
+            }
             if slots.epoch != epoch {
                 if slots.active.is_some() {
                     Draft::default().exchange(&mut editor.write());
@@ -225,7 +247,7 @@ pub(super) fn mount(hooks: &mut Hooks, editor: State<TextAreaState>) -> State<Dr
                 quest::composer::SWITCHING.set(false);
             }
         },
-        (epoch, target.clone(), switching, pasting),
+        (epoch, quest_mode, target.clone(), switching, pasting),
     );
     drafts
 }

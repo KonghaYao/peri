@@ -104,9 +104,7 @@ pub(crate) fn reply_sent(id: &str) {
 }
 
 pub(crate) fn reset() {
-    if super::enabled() {
-        cancel_reply();
-        DRAFTS.set(HashSet::new());
-        REPLY_SENT.set((0, String::new()));
-    }
+    cancel_reply();
+    DRAFTS.set(HashSet::new());
+    REPLY_SENT.set((0, String::new()));
 }
