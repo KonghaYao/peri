@@ -47,6 +47,15 @@ async fn publish(state: &mut BridgeState, request: &str, chunks: &[&str]) {
     );
 }
 
+/// Fixture PTY cases bypass `entry` startup; the driver selects Chat/Quest via
+/// this test-only switch, mirroring the settings beta read by the real entry.
+const PTY_FIXTURE_MODE: &str = "PERI_QUEST_PTY_FIXTURE";
+
+fn apply_fixture_quest_mode() {
+    let enabled = std::env::var(PTY_FIXTURE_MODE).is_ok_and(|mode| mode == "quest");
+    quest::apply_quest_mode_beta(enabled);
+}
+
 fn fixture(
     model_name: &str,
 ) -> (
@@ -77,6 +86,7 @@ fn fixture(
 #[serial_test::serial]
 #[ignore = "interactive real terminal; run scripts/test-quest-pty.py"]
 async fn quest_app_shell_pty() {
+    apply_fixture_quest_mode();
     assert!(quest::enabled());
     let (mut bridge, mut requests, mut bubbles) = fixture("模拟回复");
     let provider = async move {
@@ -449,15 +459,17 @@ async fn run_seeded(tasks: &[SampleTask]) {
 
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "interactive real terminal; compare PERI_QUEST_MODE=0 and 1 in separate processes"]
+#[ignore = "interactive real terminal; compare chat and quest fixture modes in separate processes"]
 async fn long_thread_pty() {
+    apply_fixture_quest_mode();
     run_seeded(&TASKS[..2]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "interactive real terminal; verify stacked tasks with PERI_QUEST_MODE=1"]
+#[ignore = "interactive real terminal; verify stacked tasks with the quest fixture mode"]
 async fn stacked_quests_pty() {
+    apply_fixture_quest_mode();
     assert!(quest::enabled());
     run_seeded(TASKS).await;
 }
@@ -468,7 +480,6 @@ async fn stacked_quests_pty() {
 #[serial_test::serial]
 #[ignore = "interactive Linux terminal with a loopback provider"]
 async fn queue_pty() {
-    assert!(quest::enabled());
     assert_eq!(std::env::var("PERI_QUEST_PTY_LOCAL").as_deref(), Ok("1"));
     let notify = crate::kit::panic::init_panic_notify();
     crate::kit::entry::run_kit_fullscreen(crate::launch::TuiLaunchOptions::default(), notify)

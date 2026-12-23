@@ -230,7 +230,7 @@ def compare_long_threads(binary, output):
     for mode in ["chat", "quest"]:
         with tempfile.TemporaryDirectory() as home:
             quest = mode == "quest"
-            os.environ.update(HOME=home, USERPROFILE=home, PERI_QUEST_MODE=str(int(quest)))
+            os.environ.update(HOME=home, USERPROFILE=home, PERI_QUEST_PTY_FIXTURE=mode)
             session = Session(binary, os.path.join(output, mode), width=96, test=LONG_TEST)
             try:
                 results[mode] = long_thread(session, quest)
@@ -266,7 +266,7 @@ def stacked_quests(binary, output):
     from wcwidth import wcswidth
 
     with tempfile.TemporaryDirectory() as home:
-        os.environ.update(HOME=home, USERPROFILE=home, PERI_QUEST_MODE="1")
+        os.environ.update(HOME=home, USERPROFILE=home, PERI_QUEST_PTY_FIXTURE="quest")
         session = Session(binary, output, width=96, test="terminal_quest_test::stacked_quests_pty")
         try:
             def capture(name):
@@ -489,10 +489,11 @@ def queue_pty(binary, output, running, *, tools=False):
         provider = dict(id="local", type="openai", apiKey="test-only",
                         baseUrl=f"http://127.0.0.1:{srv.server_port}/v1")
         profiles = {k: dict(provider="local", model="quest-pty") for k in ("sonnet", "haiku", "opus")}
-        config = dict(language="zh-CN", active_alias="sonnet", providers=[provider], profiles=profiles)
+        config = dict(language="zh-CN", active_alias="sonnet", providers=[provider],
+                      profiles=profiles, betas={"quest-mode": True})
         (root / ".peri" / "settings.json").write_text(json.dumps(dict(config=config)))
         env = dict(HOME=home, USERPROFILE=home, PATH=os.environ["PATH"], TMPDIR=home,
-                   PERI_QUEST_MODE="1", PERI_QUEST_PTY_LOCAL="1")
+                   PERI_QUEST_PTY_LOCAL="1")
         with chdir(root / "work"), patch.dict(os.environ, env, clear=True):
             session = Session(binary, output, width=96, test="terminal_quest_test::queue_pty")
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -669,7 +670,7 @@ def main():
         return compare_long_threads(*sys.argv[2:])
     binary, output = sys.argv[1:]
     with tempfile.TemporaryDirectory() as home:
-        os.environ.update(HOME=home, USERPROFILE=home, PERI_QUEST_MODE="1")
+        os.environ.update(HOME=home, USERPROFILE=home, PERI_QUEST_PTY_FIXTURE="quest")
         session = Session(binary, output, width=88, test=TEST)
         try:
             check(session)

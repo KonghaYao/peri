@@ -69,7 +69,6 @@ fn mounted_quest_receives_split_reply_from_real_acp_bridge() {
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("PERI_QUEST_MOUNT_TEST", "1")
-            .env("PERI_QUEST_MODE", "1")
             .output()
             .unwrap();
         assert!(
@@ -80,6 +79,7 @@ fn mounted_quest_receives_split_reply_from_real_acp_bridge() {
     }
     crate::i18n::init(Some("en"));
     atoms::init_atoms();
+    quest::apply_quest_mode_beta(true);
     let mut bridge = make_fold_test_state();
     for text in ["[Q2] startup", "[Q1] export"] {
         dispatch_and_notify(
@@ -224,7 +224,6 @@ fn browsing_actions_keep_reply_target_while_a_missing_quest_cancels_it() {
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("PERI_QUEST_BROWSE_TEST", "1")
-            .env("PERI_QUEST_MODE", "1")
             .output()
             .unwrap();
         assert!(
@@ -235,6 +234,7 @@ fn browsing_actions_keep_reply_target_while_a_missing_quest_cancels_it() {
     }
     crate::i18n::init(Some("en"));
     atoms::init_atoms();
+    quest::apply_quest_mode_beta(true);
     atoms::ACTIVE_SESSION_ID.set("s".to_owned());
     atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
     let quote = Quote::new("Q1", "question", Some("answer"));
@@ -292,7 +292,6 @@ fn newly_bound_quest_survives_until_its_row_is_observed_then_still_cancels_when_
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("PERI_QUEST_NEW_LOST_TEST", "1")
-            .env("PERI_QUEST_MODE", "1")
             .output()
             .unwrap();
         assert!(
@@ -303,6 +302,7 @@ fn newly_bound_quest_survives_until_its_row_is_observed_then_still_cancels_when_
     }
     crate::i18n::init(Some("en"));
     atoms::init_atoms();
+    quest::apply_quest_mode_beta(true);
     atoms::ACTIVE_SESSION_ID.set("s".to_owned());
     atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
     let epoch = atoms::BRIDGE_RESET_COUNTER.get();
@@ -372,7 +372,6 @@ fn new_quest_filter_reset_precedes_lost_detection_for_starred_and_archived() {
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("PERI_QUEST_FILTER_RESET_TEST", "1")
-            .env("PERI_QUEST_MODE", "1")
             .output()
             .unwrap();
         assert!(
@@ -383,6 +382,7 @@ fn new_quest_filter_reset_precedes_lost_detection_for_starred_and_archived() {
     }
     crate::i18n::init(Some("en"));
     atoms::init_atoms();
+    quest::apply_quest_mode_beta(true);
     atoms::ACTIVE_SESSION_ID.set("s".to_owned());
     atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
     let epoch = atoms::BRIDGE_RESET_COUNTER.get();

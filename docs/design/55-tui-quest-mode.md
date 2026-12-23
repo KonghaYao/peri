@@ -1,12 +1,12 @@
-# Quest Mode 实验分支
+# Quest Mode（beta）
 
-实验在 `experimental/quest-mode` 上进行。默认启动仍显示 Chat。在仓库根目录用以下命令开启 Quest，首次试用请新建会话。
+Quest 使用 TUI 本地 beta `quest-mode` 开启，默认关闭，启动仍显示 Chat。该键不在 ConfigPanel 中显示，需要手动编辑 settings（全局 `~/.peri/settings.json` 或工作区 `.peri/settings.json`）并重启客户端，首次使用请新建会话：
 
-```bash
-PERI_QUEST_MODE=1 mise run dev
+```json
+{"config":{"betas":{"quest-mode":true}}}
 ```
 
-点击顶部「Chat」可查看同一会话的原始消息、标记和工具记录。点击「Quest」切回任务列表或阅读位置。切到 Chat 会取消当前回复目标；筛选和阅读位置保留，未发出的追问作为该任务的暂存草稿保留，底部输入框恢复新任务草稿。在这个会话中，从 Chat 提交普通消息也会创建 Quest。要关闭 Quest 标记，退出后用 `mise run dev` 新建普通 Chat 会话。指令在会话创建时冻结，恢复旧会话不会更新提示词。
+工作区显式 `false` 可覆盖全局 `true`，未配置或 `false` 时保持 Chat。点击顶部「Chat」可查看同一会话的原始消息、标记和工具记录。点击「Quest」切回任务列表或阅读位置。切到 Chat 会取消当前回复目标；筛选和阅读位置保留，未发出的追问作为该任务的暂存草稿保留，底部输入框恢复新任务草稿。在这个会话中，从 Chat 提交普通消息也会创建 Quest。要关闭 Quest 标记，退出后将 `quest-mode` 删除或设为 `false`，重启客户端后用 `mise run dev` 新建普通 Chat 会话。指令在会话创建时冻结，恢复旧会话不会更新提示词。
 
 ## 使用
 
@@ -40,7 +40,7 @@ PERI_QUEST_MODE=1 mise run dev
 3. 星标第一项并归档。在「全部」与「已星标」中确认隐藏。重启并恢复原会话，从「已归档」恢复，确认星标仍在。
 4. 用默认 Chat 启动新会话，对照输入、流式回复和命令，确认不自动加前缀。
 
-本地定向回归可运行 `mise run cargo -- test --locked -p peri-tui --lib -- quest`。该分支不改变主线默认行为。
+本地定向回归可运行 `mise run cargo -- test --locked -p peri-tui --lib -- quest`。默认关闭时不改变 Chat 行为。
 
 ### 复现终端截图
 

@@ -4,7 +4,6 @@ use crate::i18n::{tr, tr_args};
 use crate::kit::atoms;
 use ratatui_kit::prelude::Atom;
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
 pub(crate) mod composer;
 pub(crate) mod marks;
@@ -13,12 +12,41 @@ pub(crate) use composer::{
     observe_quest, reply_sent, reply_switching, reset, select_reply,
 };
 
+/// TUI 本地 beta 键；未配置或显式 false 时关闭。
+pub const QUEST_MODE_BETA: &str = peri_config::betas::QUEST_MODE;
+
+/// 读取本地 beta 配置；未配置默认关闭，只有显式 `true` 才开启 Quest。
+#[must_use]
+pub fn quest_mode_beta_enabled(config: &crate::config::PeriConfig) -> bool {
+    config.config.betas.get(QUEST_MODE_BETA).unwrap_or(false)
+}
+
+/// 从合并快照的 beta 投影读取同一语义：只有显式 `true` 才开启。
+#[must_use]
+pub fn quest_mode_beta_enabled_from_flags(flags: &peri_config::betas::BetaFlags) -> bool {
+    flags
+        .value(QUEST_MODE_BETA)
+        .is_some_and(|value| value.enabled)
+}
+
+/// 启动读取：优先配置快照的 beta 投影，无快照时回退配置的有效 betas；缺省 false。
+#[must_use]
+pub fn quest_mode_beta_at_startup(
+    snapshot: Option<&crate::config::ConfigurationSnapshot>,
+    config: &crate::config::PeriConfig,
+) -> bool {
+    snapshot
+        .map(|snapshot| quest_mode_beta_enabled_from_flags(snapshot.flags()))
+        .unwrap_or_else(|| quest_mode_beta_enabled(config))
+}
+
+/// 启动时把 beta 配置写入运行开关（只写一次；无热重载）。
+pub fn apply_quest_mode_beta(enabled: bool) {
+    atoms::QUEST_MODE.set(enabled);
+}
+
 pub(crate) fn enabled() -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("PERI_QUEST_MODE")
-            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-    });
-    *ENABLED
+    atoms::QUEST_MODE.get()
 }
 
 // Use the random suffix. A window of recent history cannot supply a safe
