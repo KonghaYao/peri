@@ -15,8 +15,7 @@ pub(super) struct StageDependencies {
     pub(super) async_compact: bool,
     pub(super) idle_inbox: Option<Arc<SessionInbox>>,
     pub(super) idle_should_wait: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    /// 完成提醒可见的后台活动事实；与 `idle_should_wait` 分开，避免 coordinator
-    /// 的 turn 退出策略影响 Todo/Goal。
+    /// 完成提醒读取实际后台活动，即使本次 turn 的等待窗口已到期。
     pub(super) has_active_background_tasks: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 

@@ -139,11 +139,6 @@ pub(in crate::host::requests) async fn close_session(
             }
         }
     }
-    // Closing intent is durable. Stop admission and return grants while the session
-    // task manager, execution resources and the authenticated MCP pool are still live.
-    if let Some(environment) = &environment {
-        environment.stop_board_consumer().await;
-    }
     if let Some(state) = sessions.get_mut(session_id) {
         if local
             .session_manager
@@ -284,9 +279,6 @@ async fn reclaim_recovered_child(
         state.environment.clone()
     };
     let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
-    if let Some(environment) = &environment {
-        environment.stop_board_consumer().await;
-    }
     let manager_settled = match local.session_manager.close_session(session_id).await {
         Ok(()) => true,
         Err(error) => {

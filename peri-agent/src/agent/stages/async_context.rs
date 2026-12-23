@@ -17,8 +17,7 @@ pub struct AsyncContext {
     pub idle_should_wait: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// 完成提醒准入使用的后台活动事实。
     ///
-    /// 不复用 `idle_should_wait`：coordinator 的 turn 退出忽略 detach 的 Agent，
-    /// 但 Todo/Goal 仍须看到这些 Agent 在运行，不能在后台期间主动续跑。
+    /// 有界等待到期后 turn 可以退出，Todo/Goal 仍须看到未结算的后台任务。
     /// `None` 时回落 `idle_should_wait`，保持 child/测试的既有语义。
     pub background_activity: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// 有界等待到期且仍有未结算任务时返回交接快照（只返回一次）。
@@ -32,8 +31,6 @@ pub struct AsyncContext {
     /// Registry lifecycle signal. This is only a wake source; Receive re-checks
     /// the registry's active count after every notification.
     pub idle_registry: Option<tokio::sync::watch::Receiver<u64>>,
-    /// Only print sessions wait for their Board work and final MQ delivery.
-    pub board_updates: Option<tokio::sync::watch::Receiver<u32>>,
     /// 会话级 idle-suspended 标志（宿主 SessionAccessPort 注入的共享 Arc）。
     ///
     /// run_react_loop 在 await_wake 挂起期间置 true、醒来/取消时复位。

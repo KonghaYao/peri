@@ -6,7 +6,7 @@
 
 ## 定位
 
-ACP 开关的稳定 ID、描述、面板顺序由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表包含 `coordinator-v1` 与 `async-compact-v1`。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
+ACP 开关的稳定 ID、描述、面板顺序由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表包含 `async-compact-v1`。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
 
 TUI 的本地 beta 开关（`history-window-v1`、`history-v2`、`quest-mode`）由 [配置投影](../../peri-config/src/betas.rs) 识别，只有客户端启动时消费。有效协议还取决于服务端在 initialize 中的选择；`quest-mode` 不请求服务端协商。
 
@@ -34,7 +34,6 @@ Quest 同样通过本地键开启，例如 `{"config":{"betas":{"quest-mode":tru
 
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs) 和 [来源投影测试](../../peri-config/src/betas_test.rs)。
 
-`coordinator-v1` 决定新会话是否激活 [Coordinator 与外部 rs-board](35-coordinator-board.md)。开启且能力可用时，Board 替换 TodoWrite，普通子 Agent 派发工具和提示一并撤下。显式关闭 Coordinator 槽位、`ToolSearch`、`board`、`workspace`、`McpMiddleware` 或部署的 `stdio_mcp` 或 `builtin_mcp` 都会使该模式不可用。远端、Vault 与 bare 会话也关闭 Board。上述情形下保留普通工具策略和 Todo 的原有开关。修改设置后创建新会话核验。
 
 `async-compact-v1` 决定新会话的自动压缩是否采用 [实验性异步压缩](18-context-compaction.md)。开启时 `build_stage_context` 将冻结值投影为 `CompactContext.async_compact`，子 Agent 沿用同一冻结值；关闭或未配置时保持同步 Micro/Smart/Full。自动压缩总开关、shadow、手动 Full 与驻留上限不受该开关影响。该能力没有独立环境变量或 `config.compact` 字段。修改设置后创建新会话核验。
 

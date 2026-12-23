@@ -120,8 +120,7 @@ async fn test_after_agent_background_capability_keeps_completing_active() {
     assert!(!seen.load(Ordering::SeqCst), "同一适配器应读取实时终态");
 }
 
-/// [回归] coordinator 的 turn 退出探针忽略 detach 的 Agent，但完成提醒
-/// 必须继续看到同一活动；两个事实不得来自同一个 closure。
+/// [回归] turn 停止等待后，完成提醒仍须看到未结算的后台任务。
 #[tokio::test]
 async fn test_completion_activity_is_independent_of_turn_wait_probe() {
     let seen = Arc::new(AtomicBool::new(false));

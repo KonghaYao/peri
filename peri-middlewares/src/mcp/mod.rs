@@ -6,8 +6,6 @@ pub mod apps;
 pub mod apps_invoke;
 pub mod apps_relay;
 pub mod auth_store;
-mod board;
-pub(crate) use board::BOARD_MODEL_TOOLS;
 // builtin MCP 行为层（注册表解析 / 默认层 overlay / 关闭集 / 直连性声明）。
 pub(crate) mod builtin;
 pub mod callback_server;

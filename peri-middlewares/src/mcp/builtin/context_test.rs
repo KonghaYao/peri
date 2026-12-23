@@ -165,27 +165,3 @@ fn instance_input_ready_truth_table() {
         "关闭集只是投影面事实，不影响输入齐备判定（非物理关闭）"
     );
 }
-
-#[test]
-fn board_requires_a_local_workspace() {
-    let local = BuiltinInstanceContext::new("ctx-cwd");
-    assert!(
-        !local.instance_input_ready("board"),
-        "cwd is not a trusted binding"
-    );
-    let local = local.with_board(peri_acp_types::plugin::BoardStdio {
-        binary: std::env::temp_dir().join("vb"),
-        dir: std::env::temp_dir(),
-        profile: "peri".into(),
-    });
-    assert!(local.board_stdio().is_some());
-    let remote = local.with_workspace_remote(true);
-    assert!(
-        remote.board_stdio().is_none(),
-        "远端 / Vault 会话不得装配本地看板"
-    );
-    assert!(
-        remote.instance_input_ready("workspace"),
-        "远端 workspace 能力本身仍由上游代理装配"
-    );
-}

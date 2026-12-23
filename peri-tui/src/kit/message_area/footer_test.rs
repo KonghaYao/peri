@@ -4,35 +4,22 @@ use super::TodoItem;
 use super::TodoStatus;
 
 #[test]
-fn coordinator_active_hides_todo_body() {
-    let items = vec![TodoItem {
-        status: TodoStatus::Pending,
-        content: "旧 todo".into(),
-    }];
-
-    assert!(matches!(
-        super::footer_body(true, &items, false, false),
-        super::FooterBody::Empty
-    ));
-}
-
-#[test]
-fn inactive_coordinator_keeps_todo_body() {
+fn footer_prefers_todos_and_only_shows_idle_when_done() {
     let items = vec![TodoItem {
         status: TodoStatus::InProgress,
         content: "现有 todo".into(),
     }];
 
     assert!(matches!(
-        super::footer_body(false, &items, false, false),
+        super::footer_body(&items, false, false),
         super::FooterBody::Todo(_)
     ));
     assert!(matches!(
-        super::footer_body(false, &[], false, false),
+        super::footer_body(&[], false, false),
         super::FooterBody::Idle
     ));
     assert!(matches!(
-        super::footer_body(false, &[], true, false),
+        super::footer_body(&[], true, false),
         super::FooterBody::Empty
     ));
 }

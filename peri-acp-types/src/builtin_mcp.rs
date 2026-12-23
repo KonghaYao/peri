@@ -21,28 +21,6 @@ use serde::{Deserialize, Serialize};
 
 use v5::CapabilityTool;
 
-/// Session-local set of worker identities with restricted workspace access.
-/// Entries live until pool teardown, so even requests delivered after a child
-/// unbinds cannot fall back to the parent's file access.
-#[derive(Clone, Debug, Default)]
-pub struct BoardChildren(
-    std::sync::Arc<parking_lot::RwLock<std::collections::HashSet<uuid::Uuid>>>,
-);
-
-impl BoardChildren {
-    pub fn register(&self, session_id: &str) -> Result<(), String> {
-        let id = uuid::Uuid::parse_str(session_id)
-            .map_err(|_| "Board worker requires a valid session UUID".to_owned())?;
-        self.0.write().insert(id);
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn contains(&self, session_id: &str) -> bool {
-        uuid::Uuid::parse_str(session_id).is_ok_and(|id| self.0.read().contains(&id))
-    }
-}
-
 /// Session-frozen builtin assembly choice; independent of the live deployment environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

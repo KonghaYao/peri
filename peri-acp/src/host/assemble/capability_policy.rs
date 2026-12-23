@@ -56,10 +56,6 @@ impl HostCapabilities {
         }
         let mut context = frozen.v2_frozen().clone();
         context.meta_harness.disabled_middlewares.extend(closed);
-        crate::session::apply_board_flag_policy_to_disabled(
-            &mut context.meta_harness.disabled_middlewares,
-            &context.beta_flags,
-        );
         FrozenSessionData::from_frozen_parts(
             context,
             frozen.claude_local_md().map(std::sync::Arc::from),

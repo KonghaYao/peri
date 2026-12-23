@@ -47,12 +47,6 @@ pub(crate) fn handoff_max_wait() -> Duration {
 /// Canonical reminder kind for the bounded-wait handoff.
 const HANDOFF_REMINDER_KIND: &str = "pending_handoff";
 
-/// Canonical reminder kind for a coordinator turn that ends with detached agents.
-///
-/// This is a record, not a failure: the turn deliberately did not wait, and the
-/// completion notification still arrives through the continuation channel.
-pub(crate) const DETACHED_AGENT_REMINDER_KIND: &str = "detached_agent_handoff";
-
 /// Identity domain of the canonical pending-handoff record.
 ///
 /// v1 derived the delivery ID from the pending tasks while the canonical payload
@@ -62,31 +56,10 @@ pub(crate) const DETACHED_AGENT_REMINDER_KIND: &str = "detached_agent_handoff";
 /// payload contract free of per-attempt observations and separates itself from
 /// rows already written under the old contract. Bump this string whenever the
 /// persisted handoff contract changes: existing rows stay untouched, and a
-/// pending set gets at most one new-version record. Bounded and detached
-/// reminders share this domain; their kind is hashed separately.
+/// pending set gets at most one record for this version.
 const HANDOFF_DELIVERY_DOMAIN: &[u8] = b"bounded-wait-handoff-v2";
 
-/// Whether an active background set should keep the current turn open.
-///
-/// Coordinator sessions dispatch `Agent` tasks as detached background units:
-/// their completion returns through the continuation channel after the turn
-/// ends, so counting them here would make the turn wait for work it
-/// deliberately delegated. Every other kind — and every non-coordinator
-/// session — keeps the bounded-wait semantics.
-pub(crate) fn turn_waits_for_background(
-    manager: &crate::agent::async_tasks::TaskManager,
-    coordinator_active: bool,
-    mcp_busy: bool,
-) -> bool {
-    let active = if coordinator_active {
-        manager.active_count_excluding(BgTaskKind::Agent)
-    } else {
-        manager.active_count()
-    };
-    active > 0 || mcp_busy
-}
-
-/// 单次 child 执行的收尾窗口；启动后永不重置，不限制已准入迭代的 I/O。
+/// Shared deadline for settling a child execution and handing off its outstanding work.
 #[derive(Debug, Default)]
 pub struct ChildSettlementWindow {
     deadline: parking_lot::Mutex<Option<Instant>>,
@@ -127,48 +100,16 @@ pub struct PendingHandoffTask {
     pub owner_identity: Option<String>,
 }
 
-/// Why a pending set was handed off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HandoffReason {
-    /// The bounded wait expired while tasks were still running.
-    #[default]
-    BoundedWait,
-    /// A coordinator turn intentionally did not wait for its detached agents.
-    DetachedAgent,
-}
-
-impl HandoffReason {
-    pub(crate) fn kind(self) -> &'static str {
-        match self {
-            Self::BoundedWait => HANDOFF_REMINDER_KIND,
-            Self::DetachedAgent => DETACHED_AGENT_REMINDER_KIND,
-        }
-    }
-}
-
 /// Snapshot recorded when a turn stops waiting for its unsettled tasks.
 #[derive(Debug, Clone)]
 pub struct PendingHandoff {
     pub tasks: Vec<PendingHandoffTask>,
     pub waited: Duration,
-    pub reason: HandoffReason,
 }
 
 impl PendingHandoff {
     pub(crate) fn bounded_wait(tasks: Vec<PendingHandoffTask>, waited: Duration) -> Self {
-        Self {
-            tasks,
-            waited,
-            reason: HandoffReason::BoundedWait,
-        }
-    }
-
-    pub(crate) fn detached_agent(tasks: Vec<PendingHandoffTask>) -> Self {
-        Self {
-            tasks,
-            waited: Duration::ZERO,
-            reason: HandoffReason::DetachedAgent,
-        }
+        Self { tasks, waited }
     }
 }
 
@@ -264,11 +205,11 @@ pub(crate) async fn write_pending_handoff(
         tracing::error!("handoff canonical capability unavailable");
         return Err(HandoffCommitError::MissingCapability);
     };
-    let reminder = match handoff_reminder(&tasks, handoff.reason) {
+    let reminder = match handoff_reminder(&tasks) {
         Ok(reminder) => reminder,
         Err(error) => {
             tracing::error!(
-                kind = handoff.reason.kind(),
+                kind = HANDOFF_REMINDER_KIND,
                 %error,
                 "handoff reminder rejected"
             );
@@ -280,14 +221,14 @@ pub(crate) async fn write_pending_handoff(
         Err(error) => {
             tracing::error!(
                 %thread_id,
-                kind = handoff.reason.kind(),
+                kind = HANDOFF_REMINDER_KIND,
                 %error,
                 "handoff canonical payload rejected"
             );
             return Err(HandoffCommitError::Persistence(anyhow::anyhow!(error)));
         }
     };
-    let delivery_id = handoff_delivery_id(&thread_id, handoff.reason.kind(), &canonical);
+    let delivery_id = handoff_delivery_id(&thread_id, HANDOFF_REMINDER_KIND, &canonical);
     let payload_digest = sha256_hex(&canonical);
     let committed = async {
         if let Some(writer) = &writer {
@@ -326,7 +267,7 @@ pub(crate) async fn write_pending_handoff(
                 tracing::error!(
                     %thread_id,
                     delivery_id = %delivery_id.as_uuid(),
-                    kind = handoff.reason.kind(),
+                    kind = HANDOFF_REMINDER_KIND,
                     payload_digest = %payload_digest,
                     %error,
                     "handoff flag lookup failed"
@@ -338,7 +279,7 @@ pub(crate) async fn write_pending_handoff(
             tracing::error!(
                 %thread_id,
                 delivery_id = %delivery_id.as_uuid(),
-                kind = handoff.reason.kind(),
+                kind = HANDOFF_REMINDER_KIND,
                 payload_digest = %payload_digest,
                 %error,
                 "handoff persistence failed"
@@ -346,21 +287,13 @@ pub(crate) async fn write_pending_handoff(
             return Err(HandoffCommitError::Persistence(error));
         }
     }
-    match handoff.reason {
-        HandoffReason::DetachedAgent => tracing::info!(
-            %thread_id,
-            delivery_id = %delivery_id.as_uuid(),
-            pending = tasks.len(),
-            "coordinator detached-agent handoff recorded"
-        ),
-        HandoffReason::BoundedWait => tracing::warn!(
+    tracing::warn!(
             %thread_id,
             delivery_id = %delivery_id.as_uuid(),
             pending = tasks.len(),
             waited_ms = handoff.waited.as_millis() as u64,
             "bounded wait expired; pending task handoff recorded"
-        ),
-    }
+    );
     Ok(HandoffCommit::Committed(delivery_id))
 }
 
@@ -452,7 +385,6 @@ pub async fn commit_child_handoff(
 /// while the canonical payload must stay byte-identical for the same delivery ID.
 pub(crate) fn handoff_reminder(
     tasks: &[PendingHandoffTask],
-    reason: HandoffReason,
 ) -> Result<peri_acp_types::system_reminder::TrustedSystemReminder, String> {
     let task_list = tasks
         .iter()
@@ -469,32 +401,18 @@ pub(crate) fn handoff_reminder(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let (severity, body, summary) = match reason {
-        HandoffReason::BoundedWait => (
-            ReminderSeverity::Error,
-            format!(
-                "pending: {}. This session stopped waiting for its unsettled background tasks after \
+    let (severity, body, summary) = (
+        ReminderSeverity::Error,
+        format!(
+            "pending: {}. This session stopped waiting for its unsettled background tasks after \
                  the bounded wait. Unsettled tasks: {task_list}. Scope owner(s): {owners}. Their \
                  results are reconciled by the scope owner and delivered on resume; a missing \
                  notification here is not a failure of the task.",
-                tasks.len(),
-            ),
-            format!("bounded wait expired: pending {}", tasks.len()),
+            tasks.len(),
         ),
-        // detach 是 coordinator 的正常退出，不是失败：结果是稍后到达的完成通知。
-        HandoffReason::DetachedAgent => (
-            ReminderSeverity::Info,
-            format!(
-                "pending: {}. Coordinator-dispatched background agents are still running; the turn \
-                 ended without waiting for them. Results are delivered as completion notifications \
-                 when they finish. Unsettled tasks: {task_list}. Scope owner(s): {owners}. A \
-                 missing notification here is not a failure of the task.",
-                tasks.len(),
-            ),
-            format!("detached agents still running: pending {}", tasks.len()),
-        ),
-    };
-    let mut metadata = serde_json::json!({
+        format!("bounded wait expired: pending {}", tasks.len()),
+    );
+    let metadata = serde_json::json!({
         "pending": tasks.len(),
         "tasks": tasks.iter().map(|task| serde_json::json!({
             "task_id": task.task_id,
@@ -503,15 +421,12 @@ pub(crate) fn handoff_reminder(
             "owner_identity": task.owner_identity,
         })).collect::<Vec<_>>(),
     });
-    if reason == HandoffReason::DetachedAgent {
-        metadata["reason"] = serde_json::json!("coordinator_detached");
-    }
     TrustedSystemReminderFactory::for_producer()
         .construct(SystemReminder {
             version: SYSTEM_REMINDER_VERSION,
             category: ReminderCategory::Task,
             source: CanonicalReminderSource("handoff".into()),
-            kind: reason.kind().into(),
+            kind: HANDOFF_REMINDER_KIND.into(),
             severity,
             delivery: ReminderDelivery::Required,
             audiences: ReminderAudiences(vec![ReminderAudience::Model, ReminderAudience::Tui]),
@@ -557,8 +472,7 @@ fn canonical_handoff_payload(reminder: &TrustedSystemReminder) -> Result<Vec<u8>
 ///
 /// Hashes the domain/format, the owning thread, the reminder kind and the
 /// canonical payload. Every fact that changes what is persisted therefore
-/// changes the ID, so an equal ID can only ever carry equal content. Bounded
-/// and detached handoffs of the same set intentionally get different IDs.
+/// changes the ID, so an equal ID can only ever carry equal content.
 fn handoff_delivery_id(
     thread_id: &ThreadId,
     reminder_kind: &str,

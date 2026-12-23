@@ -324,10 +324,7 @@ pub(crate) fn builtin_server_handler_with_env(
             ctx.cwd.clone(),
         ))),
         "workspace" => {
-            // The MCP instance owns Bash tasks. Workspace receives a restriction
-            // registry, never the external Board transport.
-            let server = WorkspaceMcpServer::standalone(ctx.cwd.clone())
-                .with_confined_agents(ctx.board_children.clone());
+            let server = WorkspaceMcpServer::standalone(ctx.cwd.clone());
             // 资源面输入（装配期一次注入的槽位）：`None` = 资源面未接线（既有行为），
             // `Some` = 装载 provider（W4a：会话装配只装 meta 面，见
             // `peri-acp/src/host/workspace.rs` 的构造点）。本工厂不读配置、不派生根。

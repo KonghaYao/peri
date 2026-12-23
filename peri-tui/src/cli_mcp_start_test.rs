@@ -293,7 +293,7 @@ fn legacy_six_entries_map_to_caps_in_mcp_file() {
     .unwrap();
     let expected: Vec<String> = BUILTIN_CAPABILITY_NAMES
         .iter()
-        .filter(|name| matches!(**name, "monitor" | "board"))
+        .filter(|name| **name == "monitor")
         .map(|name| (*name).to_owned())
         .collect();
     assert_eq!(options.target, Target::Capabilities(expected));

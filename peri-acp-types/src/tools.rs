@@ -852,12 +852,6 @@ pub trait BaseTool: Send + Sync {
         None
     }
 
-    /// True only for the host-managed rs-board stdio connection. Project MCP
-    /// configurations and coincidentally named tools never confer this trust.
-    fn is_managed_board(&self) -> bool {
-        false
-    }
-
     /// Trusted builtin transport identity. Never inferred from a tool/server name.
     fn builtin_mcp_instance(&self) -> Option<&str> {
         None

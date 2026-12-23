@@ -34,8 +34,6 @@ pub struct StageBuildInput {
     pub broker: Arc<dyn UserInteractionBroker>,
     /// 权限模式（SharedPermissionMode）
     pub permission_mode: Arc<peri_acp_types::permission::SharedPermissionMode>,
-    /// 会话级 Coordinator 模式（装配器注入 ToolSearch 抑制门与 CoordinatorMiddleware）
-    pub coordinator_mode: Arc<peri_acp_types::coordinator::CoordinatorMode>,
     /// 插件技能根目录
     pub plugin_skill_roots: Vec<SkillRoot>,
     /// Agent 候选目录端口（W5）：链装配点用它绑定会话级 MCP Agent registry
@@ -292,18 +290,13 @@ pub fn build_stage_context(
     let bounded_wait = crate::agent::async_tasks::handoff::BoundedWait::new(
         crate::agent::async_tasks::handoff::handoff_max_wait(),
     );
-    // 后台活动事实与 turn 退出共用任务目录，但用途不同：完成提醒（Todo/Goal）
-    // 必须看到 coordinator 有意 detach 的 Agent；turn 是否挂起等待则单独判定。
+    // 完成提醒读取后台活动本身；turn 等待另受有界计时器约束。
     let has_active_background_tasks: Option<Arc<dyn Fn() -> bool + Send + Sync>> = {
         let manager = task_manager.clone();
         let mcp_pool = input.mcp_pool.clone();
         let session_id = session_id.clone();
-        // Board has its own durable claims and completion route. Suppress
-        // Goal auto-continuation, without creating a second PendingHandoff.
-        let coordinator = Arc::clone(&input.coordinator_mode);
         Some(Arc::new(move || {
-            (coordinator.is_active() && coordinator.board_pending())
-                || manager.active_count() > 0
+            manager.active_count() > 0
                 || mcp_pool
                     .as_ref()
                     .is_some_and(|pool| pool.has_active_tasks(&session_id))
@@ -314,17 +307,11 @@ pub fn build_stage_context(
         let mcp_pool = input.mcp_pool.clone();
         let session_id = session_id.clone();
         let bounded_wait = Arc::clone(&bounded_wait);
-        let coordinator_mode = Arc::clone(&input.coordinator_mode);
         Some(Arc::new(move || {
             let mcp_busy = mcp_pool
                 .as_ref()
                 .is_some_and(|pool| pool.has_active_tasks(&session_id));
-            let busy = crate::agent::async_tasks::handoff::turn_waits_for_background(
-                &manager,
-                coordinator_mode.is_active(),
-                mcp_busy,
-            );
-            bounded_wait.should_wait(busy || coordinator_mode.board_wait_count() > 0)
+            bounded_wait.should_wait(manager.active_count() > 0 || mcp_busy)
         }))
     };
     let handoff_deadline: Option<Arc<dyn Fn() -> Option<tokio::time::Instant> + Send + Sync>> = {
@@ -336,28 +323,20 @@ pub fn build_stage_context(
     > = {
         let manager = task_manager.clone();
         let bounded_wait = Arc::clone(&bounded_wait);
-        let coordinator_mode = Arc::clone(&input.coordinator_mode);
         Some(Arc::new(move || {
-            // Coordinator 的 Agent 不进入有界等待；退出时仍写同一份 canonical
-            // 交接，否则会话在 Agent 完成前关闭/崩溃后，resume 失去未结账本。
-            let due = bounded_wait.take_due();
-            let detached_agent = coordinator_mode.is_active()
-                && manager.count_by_kind(peri_acp_types::tasks::BgTaskKind::Agent) > 0;
-            if !due && !detached_agent {
+            if !bounded_wait.take_due() {
                 return None;
             }
             let tasks = manager.pending_handoff_tasks();
             if tasks.is_empty() {
                 return None;
             }
-            Some(if due {
+            Some(
                 crate::agent::async_tasks::handoff::PendingHandoff::bounded_wait(
                     tasks,
                     bounded_wait.waited(),
-                )
-            } else {
-                crate::agent::async_tasks::handoff::PendingHandoff::detached_agent(tasks)
-            })
+                ),
+            )
         }))
     };
     // Subscribe before the Receive loop can probe active_count. The watch
@@ -512,8 +491,7 @@ pub fn build_stage_context(
         builder
     };
 
-    let mut context = builder.build();
-    context.async_ctx.board_updates = input.coordinator_mode.board_wait_updates();
+    let context = builder.build();
     input
         .retry_events
         .set_context(&session_id, &context.session.turn);

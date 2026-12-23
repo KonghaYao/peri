@@ -47,11 +47,8 @@ fn test_removed_full_async_tools_is_not_registered() {
 }
 
 #[test]
-fn coordinator_id_is_explicit_and_off_by_default() {
-    let id = crate::beta_flags::COORDINATOR_V1;
-    assert_eq!(crate::beta_flags::find(id).unwrap().id, id);
-    assert!(!BetaFlags::default().is_enabled(id));
-    assert!(crate::beta_flags::find("kanban-v1").is_none());
+fn retired_coordinator_flag_is_not_registered() {
+    assert!(crate::beta_flags::find("coordinator-v1").is_none());
 }
 
 #[test]

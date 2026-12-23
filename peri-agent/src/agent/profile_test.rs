@@ -8,7 +8,6 @@ use super::*;
 fn default_profile_preserves_workflow_execution_contract() {
     let profile = ExecutionProfile::default();
     assert!(profile.publication.is_none());
-    assert_eq!(profile.child.admit, ChildAdmit::None);
     assert_eq!(profile.output, OutputMode::Envelope);
     assert_eq!(
         profile.protocol_tools.terminating,

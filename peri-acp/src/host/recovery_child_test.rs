@@ -341,7 +341,6 @@ async fn nested_idle_chain_recovers_only_the_working_leaf() {
         .frozen
         .clone()
         .unwrap();
-    assert!(!crate::session::board_capability_enabled(&frozen));
     assert!(!peri_acp_types::meta_harness::ChainSlot::SubAgent
         .enabled(&frozen.meta_harness().disabled_middlewares));
     assert_eq!(
@@ -520,103 +519,13 @@ async fn recovered_lead_does_not_wait_for_a_redirected_worker() {
     assert!(!recovery::waiting_for_child_results(&harness.cfg, "lead").await);
 }
 
-async fn coordinator_harness(workspace: &tempfile::TempDir) -> RecoveryHarness {
-    let mut harness = RecoveryHarness::durable(workspace.path()).await;
-    let settings = workspace.path().join(".peri");
-    std::fs::create_dir_all(&settings).unwrap();
-    std::fs::write(
-        settings.join("settings.json"),
-        r#"{"config":{"betas":{"coordinator-v1":true}}}"#,
-    )
-    .unwrap();
-    let source = crate::provider::ConfigSource::load_at(
-        workspace.path(),
-        workspace.path().join("empty-global.json"),
-    )
-    .unwrap();
-    let owner = Arc::get_mut(&mut harness.cfg).unwrap();
-    owner.config_source = Arc::new(source);
-    owner.workspace_assembly = Some(crate::host::assemble::WorkspaceAssembly {
-        startup_cwd: workspace.path().to_string_lossy().into_owned(),
-        bare: false,
-        drive_cron_tick: false,
-        mcp_profile: peri_middlewares::mcp::apps::McpCapabilityProfile::disabled(),
-        capabilities: Default::default(),
-    });
-    harness.create_session().await;
-    harness
-}
-
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
-async fn coordinator_interrupt_keeps_board_but_close_drains_it_and_resume_rebinds() {
-    let workspace = tempfile::tempdir().unwrap();
-    let _home = crate::host::requests::tests::HomeDirGuard::set(workspace.path());
-    let mut harness = coordinator_harness(&workspace).await;
-    let id = harness.thread_id.clone();
-    let request = serde_json::json!({"sessionId": id});
-    {
-        let mut states = harness.sessions.lock().await;
-        let environment = states[&id].environment.clone().unwrap();
-        let token = tokio_util::sync::CancellationToken::new();
-        states.get_mut(&id).unwrap().cancel_token = Some(token.clone());
-        let outcome = crate::host::notify::handle_notification(
-            "session/cancel",
-            &request,
-            &mut states,
-            &harness.cfg,
-        )
-        .await;
-        assert!(token.is_cancelled());
-        assert!(!states[&id].continuation_armed);
-        assert!(outcome.continuation.is_none());
-        crate::host::requests::tests::recovery_tests::wait_for(
-            "Board consumer becomes ready after session start",
-            || async { environment.board_consumer_ready() },
-        )
-        .await;
-        assert!(environment.board_consumer_ready());
-        states.get_mut(&id).unwrap().cancel_token = None;
-        crate::host::requests::session_lifecycle::handle_close(&request, &harness.cfg, &mut states)
-            .await
-            .unwrap();
-        assert!(!environment.board_consumer_ready());
-        assert!(!states.contains_key(&id));
-    }
-    harness.load_session(&id).await;
-    let environment = harness
-        .sessions
-        .lock()
-        .await
-        .get(&id)
-        .and_then(|state| state.environment.clone())
-        .expect("resumed session environment");
-    crate::host::requests::tests::recovery_tests::wait_for(
-        "resumed Board consumer becomes ready",
-        || async { environment.board_consumer_ready() },
-    )
-    .await;
-    let mut states = harness.sessions.lock().await;
-    assert!(environment.board_consumer_ready());
-    assert!(harness
-        .cfg
-        .session_manager
-        .coordinator_mode_for(&id)
-        .unwrap()
-        .is_active());
-    crate::host::requests::session_lifecycle::handle_close(&request, &harness.cfg, &mut states)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-#[serial_test::serial]
-#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
 async fn board_worker_is_never_recovered_as_a_regular_child_or_renamed_offline() {
     let workspace = tempfile::tempdir().unwrap();
     let _home = crate::host::requests::tests::HomeDirGuard::set(workspace.path());
-    let harness = coordinator_harness(&workspace).await;
+    let mut harness = RecoveryHarness::durable(workspace.path()).await;
+    harness.create_session().await;
     let root = harness.thread_id.clone();
     let worker = "board-child".to_owned();
     harness.add_child(&root, &worker, &root).await;
@@ -633,7 +542,7 @@ async fn board_worker_is_never_recovered_as_a_regular_child_or_renamed_offline()
         .await
         .unwrap();
     // Even a worker with a valid completion target must not re-enter the
-    // generic child loop after a crash. The Board decides whether to retry.
+    // generic child loop after a crash. Its original execution address is retired.
     harness.set_working(&worker).await;
     let report = harness.recovery().enter(&root).await.unwrap();
     assert!(report.recovered.is_empty() && report.failures.is_empty());
@@ -658,51 +567,9 @@ async fn board_worker_is_never_recovered_as_a_regular_child_or_renamed_offline()
         .await;
         let err = result.unwrap_err();
         assert_eq!(err.code, -32010);
-        assert!(err.message.contains("Board-managed"), "{err:?}");
+        assert!(err.message.contains("Private worker"), "{err:?}");
         assert!(!harness.sessions.lock().await.contains_key(&worker));
     }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-#[ignore = "requires MCP-capable vb on PATH or at PERI_BOARD_BIN"]
-async fn coordinator_hidden_child_recovery_cannot_grant_project_board_or_delegation() {
-    use peri_acp_types::meta_harness::ChainSlot;
-
-    let workspace = tempfile::tempdir().unwrap();
-    let _home = crate::host::requests::tests::HomeDirGuard::set(workspace.path());
-    let harness = coordinator_harness(&workspace).await;
-    let root = harness.thread_id.clone();
-    harness.add_child(&root, "lead", &root).await;
-    harness.add_child("lead", "worker", &root).await;
-    harness.set_working("worker").await;
-    let recovery = harness.recovery();
-    let report = recovery.enter(&root).await.unwrap();
-    assert_eq!(report.recovered, vec!["worker".to_owned()]);
-
-    let manager = &harness.cfg.session_manager;
-    assert!(manager.coordinator_mode_for(&root).unwrap().is_active());
-    assert!(!manager.coordinator_mode_for("worker").unwrap().is_active());
-    let frozen = harness.sessions.lock().await["worker"]
-        .frozen
-        .clone()
-        .unwrap();
-    assert!(!crate::session::board_capability_enabled(&frozen));
-    let disabled = &frozen.meta_harness().disabled_middlewares;
-    assert!(!ChainSlot::Coordinator.enabled(disabled));
-    assert!(!ChainSlot::SubAgent.enabled(disabled));
-    assert!(!ChainSlot::AskUser.enabled(disabled));
-    assert!(disabled.contains("workflow"));
-    assert!(ChainSlot::Permission.enabled(disabled));
-    let resources = &harness.cfg.session_resources;
-    assert_eq!(
-        resources.load_frozen_state(&root).await.unwrap(),
-        resources
-            .load_frozen_state(&"worker".to_owned())
-            .await
-            .unwrap(),
-        "工作线程的持久快照必须继续与根会话逐字节相同"
-    );
 }
 
 /// 3. 重复进入：提醒与 turn 都不成倍。
@@ -992,6 +859,3 @@ async fn target_change_during_assembly_rolls_back_the_assembled_child() {
 }
 
 include!("recovery_child_test_part2_test.rs");
-
-#[path = "board_consumer/stdio_test.rs"]
-mod board_stdio_tests;

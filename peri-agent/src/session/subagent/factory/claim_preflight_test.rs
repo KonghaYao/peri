@@ -658,7 +658,7 @@ async fn board_worker_cannot_be_claimed_via_generic_agent_resume() {
     let error = ResumeClaim::acquire(store.clone(), CHILD.into(), "owner".into(), None)
         .await
         .err()
-        .expect("only the Board consumer may resume its worker");
-    assert!(error.to_string().contains("Board workers"));
+        .expect("retired worker must be ineligible");
+    assert!(error.to_string().contains("retired worker"));
     assert_eq!(store.claims.load(Ordering::SeqCst), 0);
 }

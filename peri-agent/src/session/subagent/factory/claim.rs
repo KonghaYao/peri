@@ -320,17 +320,16 @@ async fn validate_thread(
         }
         Err(error) => return Err(error.into()),
     };
-    // Only the Board executor holds the task lock, assignment and fresh
-    // per-attempt protocol tools. Generic Agent(resume) must not bypass it.
+    // Private threads created under a retired execution owner remain ineligible for resume.
     if meta.hidden
         && meta
             .title
             .as_deref()
-            .is_some_and(|title| title.starts_with("workflow:board:"))
+            .is_some_and(peri_acp_types::thread::is_retired_worker_title)
     {
         return Err(EffectiveToolError::new(
             EffectiveToolErrorCode::InvalidInput,
-            "resume_subagent: Board workers can only resume through their task".to_owned(),
+            "resume_subagent: retired worker threads cannot be resumed".to_owned(),
         )
         .into());
     }

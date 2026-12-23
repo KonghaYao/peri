@@ -977,8 +977,5 @@ async fn restore_and_fork_take_the_plugin_decision_from_the_frozen_snapshot() {
         .contains("PluginMiddleware"));
 }
 
-#[path = "prepared_coordinator_test.rs"]
-mod coordinator_tests;
-
 #[path = "prepared_deployment_test.rs"]
 mod deployment;

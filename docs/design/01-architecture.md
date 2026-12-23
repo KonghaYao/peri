@@ -20,7 +20,7 @@
 - **活跃会话与进程。** Session 持有循环、运行期身份、异步任务句柄和工作中的状态。Subagent 是会话的内部异步委派，子 thread 保留持久父子关系。任务结果按收件人进入 MQ。[异步任务](16-session-async-tasks.md) · [会话 Cron 与后台任务](34-session-cron.md)
 - **跨进程。** Resources 提供会话数据端口，部署可选本地 SQLite 或远程 PostgreSQL。Transcript、冻结输入、待发 MQ 与工作意图有独立的持久语义。只读浏览不启动执行。显式进入有工作意图的会话时可建立新运行。[会话持久性](17-session-durability.md) · [Thread MQ](14-thread-mq.md)
 
-[Coordinator](35-coordinator-board.md) 通过标准 MCP 向外部 rs-board 提交带依赖的任务。ACP 宿主以受管 stdio 客户端认领并调度 Agent，TUI 通过 ACP 查看任务和讨论。
+主会话用 Agent 委派独立工作，用 [Workflow](30-workflow.md) 管理依赖、并发与阶段回报。TUI 按会话展示这些执行。
 
 ## 装配与依赖
 

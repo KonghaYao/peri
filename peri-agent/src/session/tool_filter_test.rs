@@ -34,9 +34,6 @@ impl BaseTool for SourceTool {
     fn mcp_tool_name(&self) -> Option<&str> {
         self.mcp_tool.or_else(|| self.server.map(|_| self.name))
     }
-    fn is_managed_board(&self) -> bool {
-        self.server == Some("board")
-    }
     fn builtin_mcp_instance(&self) -> Option<&str> {
         self.builtin
     }
@@ -192,17 +189,17 @@ fn monitor_and_workflow_capabilities_are_closed_by_disabled_keys() {
     );
     assert!(
         !closed(&monitor),
-        "monitor 关闭后工具必须在进入 Coordinator 视图前被筛掉"
+        "monitor 关闭后工具必须在进入模型视图前被筛掉"
     );
     assert!(
         !closed(&workflow),
-        "workflow 关闭后工具必须在进入 Coordinator 视图前被筛掉"
+        "workflow 关闭后工具必须在进入模型视图前被筛掉"
     );
     assert!(closed(&goal), "goal 不在 builtin 关闭集");
 }
 
 #[test]
-fn board_capability_follows_workspace_and_agent_policy_at_every_level() {
+fn external_server_name_follows_generic_mcp_and_agent_policy() {
     use peri_acp_types::meta_harness::{ChainSlot, ExecutionProfile};
 
     let base = ToolFilterPolicy::canonical(None, vec![]);
@@ -221,19 +218,14 @@ fn board_capability_follows_workspace_and_agent_policy_at_every_level() {
         },
     ] {
         let filter = ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), profile);
-        assert_eq!(
-            filter(&board),
-            matches!(profile, ExecutionProfile::Main),
-            "{profile:?}"
+        assert!(filter(&board), "{profile:?}");
+        let key = ChainSlot::Mcp.name();
+        let closed = ToolFilterPolicy::with_mcp_policy(
+            HashSet::from([key.to_owned()]),
+            base.clone(),
+            profile,
         );
-        for key in ["board", "workspace", ChainSlot::Mcp.name()] {
-            let closed = ToolFilterPolicy::with_mcp_policy(
-                HashSet::from([key.to_owned()]),
-                base.clone(),
-                profile,
-            );
-            assert!(!closed(&board), "{profile:?} 绕过 {key} 关闭");
-        }
+        assert!(!closed(&board), "{profile:?} 绕过 {key} 关闭");
         let restricted = ToolFilterPolicy::with_mcp_policy(
             HashSet::new(),
             ToolFilterPolicy::canonical(None, vec!["mcp__board__tasks".into()]),

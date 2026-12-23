@@ -451,8 +451,6 @@ pub(crate) fn dispatch_for_bridge(
         } => system::handle_system_reminder(state, reminder, source_agent_id.as_deref()),
         SystemReminderFallback { text, .. } => system::handle_system_reminder_fallback(state, text),
         CommandFeedback(fb) => system::handle_command_feedback(state, fb),
-        BoardChanged => crate::kit::board::refresh(),
-        CoordinatorMode { active } => system::handle_coordinator_mode(*active),
 
         // ── §4.4 Input assist ──
         GoalSnapshot {

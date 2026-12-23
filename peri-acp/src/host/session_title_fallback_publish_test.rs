@@ -195,3 +195,75 @@ async fn slot_cancel_after_fallback_commit_still_publishes_title() {
     );
     assert_eq!(stored_title_notifications(&h), vec![fallback.to_owned()]);
 }
+
+#[tokio::test]
+async fn host_shutdown_settles_an_admitted_fallback_write() {
+    use crate::host::task_scope::HostShutdownReport;
+    use sqlx::Connection;
+
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .create_async()
+        .await;
+    let url = server.url();
+    let mut h = ActivationHarness::assemble(&url, server, mock).await;
+    let mut owner = Arc::get_mut(&mut h.cfg)
+        .unwrap()
+        .host_task_owner
+        .take()
+        .unwrap();
+    let slot = title_slot(&h).await;
+    let hooks = slot.install_test_hooks();
+    hooks.release_fallback.notify_one();
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(h.db_path());
+    let mut blocker = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    let transaction = blocker.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    observe_with_slot(&h, &slot, MessageContent::text("hello"));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hooks.fallback_write_started.notified(),
+    )
+    .await
+    .expect("fallback must reach its storage write");
+    // The SQLite writer holds the transaction. A blocked persistence drain observes
+    // the title's admitted WriteScope before shutdown signals the worker.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::time::timeout(
+                Duration::from_millis(25),
+                h.cfg.session_resources.drain_persistence(&h.session_id),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("title write must hold the persistence barrier");
+
+    owner.begin_shutdown();
+    transaction.rollback().await.unwrap();
+    assert_eq!(owner.shutdown().await, HostShutdownReport::Complete);
+    h.cfg
+        .session_resources
+        .drain_persistence(&h.session_id)
+        .await
+        .expect("closing the owner must leave a known persistence outcome");
+    assert_eq!(
+        h.cfg
+            .session_resources
+            .load_session_meta(&h.session_id)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("hello")
+    );
+}

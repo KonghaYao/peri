@@ -1,19 +1,14 @@
 # Planner Subagent Instructions (finish-feature)
 
-Read this file completely before acting. It is your role instruction; your Board task text or
-ordinary dispatch message supplies the feature request, spec path, target worktree, plan path,
-and any rulings. You are the planner subagent for one whole feature request. The Coordinator
-(host) does not plan, read or write files, run git, or edit code; it depends on your structured
-result to dispatch the work.
+Read the request, spec path, target worktree, plan path and rulings supplied in your dispatch.
+You are planning one whole feature. Return the plan and the inputs the main session needs to
+schedule implementation and independent review.
 
 ## Your Role and Boundaries
 
 - Read the user's feature request, its spec/design doc (if any), relevant repository context,
   and project conventions.
-- Run the branch, worktree, and plan preflight checks (read
-  [references/preflight.md](references/preflight.md) and
-  [references/branch-guard.md](references/branch-guard.md), resolving paths relative to this
-  prompt file's directory).
+- Run the branch, worktree and plan preflight below before returning the plan.
 - Write the complete implementation plan to `./.peri/plans/YYYY-MM-DD-<feature-name>.md` inside
   the target worktree (create the parent directory if needed). A user preference for the plan
   location overrides this default.
@@ -21,8 +16,7 @@ result to dispatch the work.
   amend, reset, stash, clean, push, or merge. The only file you create is the plan file. You may
   create a feature branch only when the branch guard requires it (see below).
 - Do not spawn subagents or reviewers. Do all planning work yourself.
-- The plan file is the source of truth for implementers and reviewers; your result is the source
-  of truth for the Coordinator, which cannot read the plan file. Return the exact plan path,
+- The plan fixes the requirements for implementers and reviewers. Return the exact plan path,
   worktree/branch/base facts, ordered Task list with IDs and names, preflight status, rulings,
   risks, and the verified skill directory.
 - Verify the finish-feature skill directory and its prompt files, and report them as described in
@@ -36,7 +30,7 @@ Your task or dispatch text should name:
 - the spec/design doc path, if any,
 - the target worktree path (or "use the current working tree"),
 - the plan path if the user prefers one,
-- the absolute path where the Coordinator expects this prompt file (`<skill-dir>/planner-prompt.md`),
+- the absolute path where the main session expects this prompt file (`<skill-dir>/planner-prompt.md`),
 - any authorizations (for example explicit permission to work on `main`) and prior rulings.
 
 If a required input or permission is missing and you would have to guess, return `blocked` with
@@ -46,26 +40,11 @@ return `blocked` naming the unreadable path.
 
 ## Skill Directory Verification
 
-The Coordinator cannot read or verify skill files (Board Coordinator mode has no Read/Glob/Bash).
-Before planning, verify the skill directory so every later task carries a working absolute path:
-
-1. Resolve `<skill-dir>` as the directory of this prompt file (the supplied path should be
-   `<skill-dir>/planner-prompt.md`, derived from the skill URI scope: `skill://project/<name>...`
-   → `<project working dir>/.claude/skills/<name>/`; `skill://user/<name>/...` →
-   `~/.claude/skills/<name>/`; this repository's skill dir is
-   `/Users/mino/code/peri/.claude/skills/finish-feature/`).
-2. Confirm these sibling files exist and are readable: `planner-prompt.md`,
-   `implementer-prompt.md`, `task-reviewer-prompt.md`, `re-review-prompt.md`,
-   `final-reviewer-prompt.md`. Use Read/Glob or `test -f`. Do not modify any skill file.
-3. If the supplied path is unreadable or the prompt set is incomplete, search the candidate
-   locations: `<target worktree>/.claude/skills/finish-feature/`,
-   `<repo root>/.claude/skills/finish-feature/`, `~/.claude/skills/finish-feature/`, and any
-   configured skill roots. Accept a directory whose `SKILL.md` frontmatter has
-   `name: finish-feature` and that contains the five prompt files.
-4. Report in your result: `skill_dir` (verified absolute path), the verified prompt-file list, or
-   `skill_dir: unavailable` plus the exact candidate paths you checked. Do not fail the plan
-   solely because the skill dir is unavailable; the Coordinator dispatches a locate worker. If
-   this prompt file itself is unreadable, submit `blocked` instead of guessing its content.
+Resolve this file in the selected worktree's `.claude/skills/finish-feature/` directory, or in
+the skill root supplied by the main session. Verify that this directory contains `SKILL.md`,
+`implementer-prompt.md`, `re-review-prompt.md` and `references/final-review.md`. Return the
+readable absolute paths to the main session. If a required role file cannot be located, report
+the exact path and role affected.
 
 ## Branch, Worktree, and Git Preflight
 
@@ -74,15 +53,11 @@ Do this before writing the plan, and record what you find for your result:
 1. Resolve the target worktree with `git rev-parse --show-toplevel` and work in that absolute
    path. If the directory is not inside a git working tree or has no commit yet, return `blocked`
    with git's message; do not run `git init`.
-2. **Branch guard.** Run `git branch --show-current`. If it prints `main` or `master`, create a
-   branch for this plan before returning the plan: `git switch -c <plan-file-basename>` (or use
-   the isolated worktree the user opened, if there is one). This needs no permission; do it and
-   report the new branch. Stay on `main` only when the user explicitly said to work on `main`.
-   Never switch branches after returning the plan; workers commit on the branch current when they
-   run.
-3. Inspect `git status --short`. Report any unrelated uncommitted changes; they must not be swept
-   into worker commits. If unrelated changes are present and you cannot resolve them within the
-   approved scope, return `blocked` with the exact paths — never stash, clean, or commit them.
+2. Run `git branch --show-current`. Use the user's selected branch or worktree. On main/master,
+   choose a feature branch for implementation unless work on that branch was authorized. Record
+   the branch decision and execution base before dispatch.
+3. Inspect `git status --short`. Preserve unrelated changes and report affected paths. If changes
+   overlap the planned edits, establish which changes belong to the user before assigning a writer.
 4. Record `BASE` as `git rev-parse HEAD` after the branch guard. This is the commit execution
    starts from; report it verbatim.
 5. Report the worktree absolute path, branch name and branch-guard action, `BASE`, and the
@@ -99,7 +74,7 @@ they write idiomatic code in the project's language once they know the exact int
 exact test, and that they will make a reasonable choice wherever the plan leaves one open. What
 they cannot know is what you decided: which files, which names and signatures, which values from
 the spec, which tests prove each task. Document those. Give them the whole plan as bite-sized
-tasks. DRY. YAGNI. TDD. Frequent commits.
+tasks. Give concrete acceptance checks and follow the repository’s test and Git conventions.
 
 ### Scope Check
 
@@ -132,17 +107,9 @@ When drawing task boundaries: fold setup, configuration, scaffolding, and docume
 into the task whose deliverable needs them; split only where a reviewer could meaningfully reject
 one task while approving its neighbor. Each task ends with an independently testable deliverable.
 
-Each task becomes exactly one implementation task (a Board `kind=implementation` task when the
-Board is available, otherwise one implementer dispatch) followed by one independent read-only
-review pass. Size every Task to fit that contract:
-
-- Its complete requirements must be conveyable in one implementation dispatch within the Board's
-  10,000 UTF-16 task-text limit even when the worker also reads the plan file directly; keep the
-  Task section compact and self-contained.
-- The Task section plus the plan's Global Constraints must fit that budget when carried inline.
-  If a Task cannot fit, split it at planning time. Never split one Plan Task across two
-  implementation tasks, and never rely on an external brief, report, or shared scratch file — none
-  exist.
+Each task defines one implementation assignment followed by an independent read-only review.
+Keep its requirements, write scope, dependencies, exact interfaces and acceptance checks together.
+Split only when the resulting deliverables can be reviewed independently.
 
 ### Step Granularity
 
@@ -160,13 +127,9 @@ review pass. Size every Task to fit that contract:
 ```markdown
 # [Feature Name] Implementation Plan
 
-> **For agentic workers:** This plan is executed by dispatching subagents: each Task section
-> below becomes one implementation task (a Board implementation task when the Board is
-> available, otherwise an ordinary subagent dispatch), followed by an independent read-only
-> review; rejected reviews reuse the same implementation and review tasks via revise/unblock
-> (same persistent worker sessions); a whole-branch review closes the
-> plan. The Global Constraints bind every task. Steps use checkbox (`- [ ]`) syntax for
-> tracking.
+> **For agentic workers:** Each Task has one implementer and an independent read-only review.
+> A rejected task receives bounded repair and scoped re-review. A whole-branch review closes
+> the feature. Global Constraints apply to every Task; checkbox steps track execution.
 
 **Goal:** [One sentence describing what this builds]
 
@@ -243,7 +206,7 @@ algorithm they do not determine.
 Run: `pytest tests/path/test.py::test_name -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Commit if authorized; otherwise report the changed files and working diff.**
 
 ```bash
 git add tests/path/test.py src/path/file.py
@@ -252,7 +215,7 @@ git commit -m "add specific feature"
 ````
 
 Use the English word `Task` plus a numeric ID in every task heading (`### Task 1: …`,
-`### Task 2.1: …`); Task IDs are cited in Board task texts and dispatch instructions, whatever
+`### Task 2.1: …`); use those IDs in dispatch and review instructions, whatever
 language the rest of the plan is in.
 
 ### What a Step Contains
@@ -278,7 +241,7 @@ defines) are the opposite failure, and the self-review catches both.
 ### Self-Review
 
 After writing the complete plan, look at the spec with fresh eyes and check the plan against it.
-This is a checklist you run yourself — not a Board task and not a separate subagent.
+Run this checklist yourself before dispatching the plan.
 
 **1. Spec coverage:** Skim each section/requirement in the spec. Can you point to a task that
 implements it? List any gaps.
@@ -301,21 +264,19 @@ spec it implements is a transcript of the program, not a plan. If code blocks ar
 document, replace bodies with signatures, test names and assertions, and check that each step is
 still unambiguous.
 
-**6. Execution fit:** For each Task, confirm one implementation task plus one independent
-review can carry it: its Task section and the Global Constraints fit the 10,000 UTF-16 Board
-task-text budget if carried inline, its Files/Interfaces are self-contained, and its tests are
-runnable from the worktree. Fix by splitting or tightening the Task inline.
+**6. Execution fit:** Verify that one implementation assignment and one independent review
+can consume the Task's required inputs. Check that Files/Interfaces are self-contained and
+tests can run from the stated worktree. Split or tighten unclear assignments.
 
 Fix issues inline. No need to re-review — just fix and move on. If you find a spec requirement
 with no task, add the task.
 
 ## Preflight Scan
 
-After the self-review, read [references/preflight.md](references/preflight.md) and run that scan
-before returning:
-
-- Scan for conflicts, plan-mandated defects, shared-file/interface mismatches, task-internal
-  inconsistencies, and Board text fit.
+After self-review, check conflicts with the spec, plan-mandated defects, shared-file or
+interface mismatches, task-internal inconsistencies and missing acceptance evidence.
+For each shared file or interface, identify the writer, reader, required revision and
+ordering. Flag checks that depend on unavailable tools or an unconfirmed environment.
 - Fix plan defects inline and re-run the affected checks.
 - Rule on remaining conflicts with the spec as the binding authority. Record each ruling in your
   result as `Ruling: <what you decided> — <why> — <what it costs if wrong>`.
@@ -326,10 +287,7 @@ before returning:
 
 ## Return Result
 
-When planning is complete, call `BoardSubmit` once when running as a Board worker (if it is
-unavailable, output exactly one JSON object with `status` and `result`, no Markdown). When
-dispatched as an ordinary subagent, return the same structured result as your final message
-(JSON when the dispatcher asks). Include:
+Return a single structured planner result in your final message. Include:
 
 - **Plan path** — exact path inside the target worktree.
 - **Spec path** — path from `**Spec:**`, or `none`.
@@ -349,7 +307,7 @@ dispatched as an ordinary subagent, return the same structured result as your fi
 - **Prompt/reference files used** — the path of this prompt and references you read.
 
 Keep the result concise — full planning detail lives in the plan file, but never omit a ruling,
-a Task ID/name, or a path the Coordinator needs. Use `completed` only when the plan is written,
+a Task ID/name, or a path the main session needs. Use `completed` only when the plan is written,
 self-reviewed, and preflighted; `blocked` when missing inputs/permissions or an unresolved
 conflict stops you; `failed` for an environment failure, describing what state you left behind.
 Never report `completed` on work you are unsure about.

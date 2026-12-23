@@ -130,9 +130,7 @@ fn test_quest_mode_workspace_false_overrides_global_true() {
 
 #[test]
 fn from_merged_ignores_retired_keys() {
-    assert!(from_merged(&config_with(&[("kanban-v1", true)])).is_empty());
-    let merged = config_with(&[("kanban-v1", true), ("coordinator-v1", false)]);
+    let merged = config_with(&[("kanban-v1", true), ("coordinator-v1", true)]);
     let flags = from_merged(&merged);
-    assert!(!flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
-    assert_eq!(flags.overrides().count(), 1);
+    assert!(flags.is_empty());
 }

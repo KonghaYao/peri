@@ -57,9 +57,9 @@ mise -E mini run mini up
 | `openai_hosted` | 绑定的远端 workspace 提供文件与终端工具，本机同类工具退出 | 同样路由到已绑定的 Sandbox |
 | 插件、settings hooks、stdio MCP | 允许在宿主按会话配置装配 | 部署层关闭 |
 | Cron | 从宿主驱动 tick，启用且仍有下次触发时间的计划、待投递和在途触发都会阻止空闲退役 | 关闭会话 Cron |
-| 技能和看板 | 技能按会话配置与工作区派生。看板由 `coordinator-v1` 控制，默认关闭 | 仍受会话策略与部署关闭集约束 |
+| 技能 | 技能按会话配置与工作区派生 | 仍受会话策略与部署关闭集约束 |
 
-模式由启动入口选定。HTTP 请求不能切换部署策略。会话冻结时关闭的能力不会因迁到 Mini 自动放开。恢复到权限更窄的宿主时取两者交集。共享同一 Git 顶层目录的会话启用看板后可能共享看板。网页搜索、制品、工作流等仍需相应的服务、凭据或运行环境。Cron 需要宿主在线，不能靠计划唤醒已停止的网关。Linux 原生 Vault 有独立的运行和验收要求，Mini Compose 不提供 Vault。
+模式由启动入口选定。HTTP 请求不能切换部署策略。会话冻结时关闭的能力不会因迁到 Mini 自动放开。恢复到权限更窄的宿主时取两者交集。网页搜索、制品、工作流等仍需相应的服务、凭据或运行环境。Cron 需要宿主在线，不能靠计划唤醒已停止的网关。Linux 原生 Vault 有独立的运行和验收要求，Mini Compose 不提供 Vault。
 
 `scripts/mini.py` 默认启用会话 artifacts。Mini Compose 使用独立入口，默认没有后端，
 四条 REST 路由返回 `503 storage_unavailable`，也不注入上传工具。Python 启动器剥离继承的 `PERI_SWARM_ARTIFACT_*`，固定

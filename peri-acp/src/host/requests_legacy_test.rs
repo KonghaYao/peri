@@ -949,8 +949,5 @@ async fn legacy_child_session_inherits_the_verified_parent_binding() {
     assert!(sessions.contains_key(&parent), "父会话必须已发布");
 }
 
-#[path = "requests_legacy_coordinator_test.rs"]
-mod coordinator_tests;
-
 #[path = "requests_legacy_failure_test.rs"]
 mod failure_tests;

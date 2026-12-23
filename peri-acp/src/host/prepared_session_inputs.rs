@@ -10,10 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use peri_acp_types::beta_flags::BetaFlagOrigin;
-use peri_acp_types::beta_flags::BetaFlagValue;
 use peri_acp_types::beta_flags::BetaFlags;
-use peri_acp_types::beta_flags::COORDINATOR_V1;
 use peri_acp_types::plugin::PluginLoadResult;
 use peri_acp_types::skills::SkillRoot;
 
@@ -26,15 +23,14 @@ use super::assemble::{HostCapabilities, PreparedPlugins};
 use super::workspace;
 use super::AcpServerConfig;
 
-/// WorkflowExecution records a private run identity in the hidden child's
-/// title. Only the Board consumer may start another attempt under a new grant.
-pub(super) fn board_managed_child(meta: &peri_acp_types::thread::ThreadMeta) -> bool {
+/// Historical private workers stay outside ordinary recovery and history access.
+pub(super) fn retired_private_worker(meta: &peri_acp_types::thread::ThreadMeta) -> bool {
     meta.hidden
         && meta.parent_thread_id.is_some()
         && meta
             .title
             .as_deref()
-            .is_some_and(|title| title.starts_with("workflow:board:"))
+            .is_some_and(peri_acp_types::thread::is_retired_worker_title)
 }
 
 /// legacy 接纳输入：新建与 fork 没有这一项。
@@ -58,8 +54,6 @@ pub(crate) struct PreparedConfiguration {
     pub(crate) config: Arc<PeriConfig>,
     pub(crate) provider: LlmProvider,
     builtin_assembly_mode: peri_acp_types::builtin_mcp::BuiltinAssemblyMode,
-    /// 旧会话接纳路径的 beta 投影覆盖（强制关闭 `coordinator-v1`）；其他路径为 `None`。
-    beta_flags_override: Option<BetaFlags>,
 }
 
 impl PreparedConfiguration {
@@ -82,7 +76,6 @@ impl PreparedConfiguration {
             config,
             provider,
             builtin_assembly_mode,
-            beta_flags_override: None,
         }
     }
 
@@ -93,32 +86,7 @@ impl PreparedConfiguration {
     /// 本次准备的 beta 投影：旧会话接纳的显式覆盖优先，否则取本次配置来源快照。
     /// 冻结与 bootstrap 装配共用同一投影，避免装配期与冻结期各读一份配置。
     pub(crate) fn beta_flags(&self) -> BetaFlags {
-        self.beta_flags_override
-            .clone()
-            .unwrap_or_else(|| self.config_source.beta_flags())
-    }
-
-    /// 无冻结快照的旧会话按普通会话恢复：不因当前 `coordinator-v1` 开启而
-    /// 装配 Board 或激活 Coordinator；保留其它 flag 及其来源层元数据。
-    fn disable_coordinator_v1_for_legacy(&mut self) {
-        let mut entries: Vec<(String, BetaFlagValue)> = self
-            .config_source
-            .beta_flags()
-            .overrides()
-            .map(|(id, value)| (id.to_owned(), value))
-            .collect();
-        if let Some((_, value)) = entries.iter_mut().find(|(id, _)| id == COORDINATOR_V1) {
-            value.enabled = false;
-        } else {
-            entries.push((
-                COORDINATOR_V1.to_owned(),
-                BetaFlagValue {
-                    enabled: false,
-                    origin: BetaFlagOrigin::Global,
-                },
-            ));
-        }
-        self.beta_flags_override = Some(BetaFlags::from_values(entries));
+        self.config_source.beta_flags()
     }
 }
 
@@ -126,10 +94,7 @@ impl PreparedConfiguration {
 pub(crate) struct PreparedSessionInputs {
     /// 规范化后的执行目录。
     pub(crate) cwd: String,
-    /// 宿主解析的 workspace root（board 看板根）；由各准入路径在 resolve 后填入。
-    pub(crate) workspace_root: Option<PathBuf>,
-    /// 部署以 bare 语义启动：board 在冻结期关闭（会话 cfg 不携带
-    /// `workspace_assembly`，必须在准备输入定格）。
+    /// Use the deployment ceiling captured at preparation time.
     pub(crate) workspace_bare: bool,
     /// Frozen from the deployment host before P4 switches to the session-local cfg.
     deployment_capabilities: HostCapabilities,
@@ -199,7 +164,6 @@ impl PreparedSessionInputs {
         workspace_cwd: &str,
     ) -> Result<Self, AcpError> {
         let mut inputs = Self::prepare_scope(host, workspace_cwd, FrozenSource::Build)?;
-        inputs.configuration.disable_coordinator_v1_for_legacy();
         inputs.legacy = Some(LegacyAdoptionInputs {
             saved_cwd: PathBuf::from(saved_cwd),
         });
@@ -253,7 +217,7 @@ impl PreparedSessionInputs {
         {
             return Err(AcpError::new(
                 -32010,
-                "Board-managed work must be continued through the Board",
+                "Private worker history is unavailable for execution",
             ));
         }
         if !meta.hidden || meta.parent_thread_id.is_none() {
@@ -293,20 +257,9 @@ impl PreparedSessionInputs {
                     .and_then(|server| server.workspace_path.as_deref())
             })
             .unwrap_or(&self.cwd);
-        let mut deployment_closed = self
+        let deployment_closed = self
             .deployment_capabilities
             .session_closures(self.workspace_bare);
-        // 远端 / Vault / bare 没有宿主本地 workspace root：冻结期关闭 board，
-        // 与 MCP 装配期的同一判定一致，防止 beta 开启时暴露不可执行的看板。
-        if self.workspace_bare
-            || self.workspace_root.is_none()
-            || self.configuration.builtin_assembly_mode()
-                == peri_acp_types::builtin_mcp::BuiltinAssemblyMode::Disabled
-            || super::workspace::workspace_is_remote(host, &self.session_mcp_servers)
-            || super::workspace::configured_remote_workspace(&self.configuration.config_source)
-        {
-            deployment_closed.insert(crate::session::BOARD_CAPABILITY.to_string());
-        }
         // beta flag 投影：从本次选中的配置来源（快照）派生一次，随冻结载体传播
         // ——此后本会话（含 SubAgent）只消费该冻结值，执行路径不重读配置；生效项与
         // 来源层的装配诊断在会话环境装配点记录（`host/workspace.rs`）。
@@ -363,17 +316,10 @@ impl PreparedSessionInputs {
                     .map_err(workspace::workspace_error)?;
                 // Keep persisted bytes intact for fork/CAS. The effective policy may only
                 // narrow them when another deployment opens this store.
-                let requires_board = crate::session::coordinator_beta_enabled(&frozen);
                 let frozen = match &host.workspace_assembly {
                     Some(source) => source.capabilities.restrict_frozen(frozen, source.bare),
                     None => frozen,
                 };
-                if requires_board && !crate::session::coordinator_beta_enabled(&frozen) {
-                    return Err(workspace::view_only_error(
-                        "unavailable",
-                        AcpError::new(-32010, "Board is disabled in this deployment"),
-                    ));
-                }
                 (Some(frozen), Some(snapshot.to_owned()))
             }
         };
@@ -381,7 +327,6 @@ impl PreparedSessionInputs {
             Self::discover_plugins(host, cwd, frozen.as_ref(), configuration.config.as_ref())?;
         Ok(Self {
             cwd: cwd.to_owned(),
-            workspace_root: None,
             workspace_bare: host
                 .workspace_assembly
                 .as_ref()

@@ -522,7 +522,6 @@ impl McpClientPool {
         let reason = match source.as_ref() {
             Some(super::config::ConfigSource::Builtin { .. }) => Some("builtin"),
             Some(super::config::ConfigSource::WorkspaceRemote) => Some("workspace_remote"),
-            Some(super::config::ConfigSource::BoardStdio) => Some("board_stdio"),
             Some(super::config::ConfigSource::Acp) => Some("acp"),
             _ if config.is_some_and(|c| c.system_mcp == Some(true)) => Some("system_mcp"),
             _ if config.is_none() => Some("unavailable"),

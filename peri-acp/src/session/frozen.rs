@@ -127,7 +127,6 @@ impl SessionManager {
         meta_harness_state
             .disabled_middlewares
             .extend(deployment_closed.iter().cloned());
-        apply_board_flag_policy(&mut meta_harness_state, beta_flags);
 
         // 波 4 演进（C2）：收集结果 = 执行面能力事实驱动的段落集合
         // （`prompt_policy`）——基础段（01-06 / 07_runtime / persona）与
@@ -249,81 +248,6 @@ pub(crate) fn derived_prompt_template(
     crate::prompt::PromptTemplate::new(state, &sections)
 }
 
-/// `coordinator-v1` 只控制默认装配：开启时关闭 Todo；flag 关闭时下线 board 能力与
-/// Coordinator。flag 开启但 board 已被部署/远端/bare 关闭时，保留 Todo 并关闭
-/// Coordinator（不把不可用能力伪装成可用）。
-///
-/// MetaHarness 的显式关闭优先：flag 开启不得把用户显式关闭的 Board/Coordinator
-/// 重新拉回链上；`coordinator_beta_enabled` 会据此让会话发布点不激活模式。
-pub(crate) fn apply_board_flag_policy(
-    state: &mut peri_acp_types::meta_harness::MetaHarnessState,
-    beta_flags: &peri_acp_types::beta_flags::BetaFlags,
-) {
-    apply_board_flag_policy_to_disabled(&mut state.disabled_middlewares, beta_flags);
-}
-
-/// 在派生关闭集的入口处应用同一 beta 策略（新会话 MCP 环境早于 frozen 构建）。
-pub(crate) fn apply_board_flag_policy_to_disabled(
-    disabled: &mut std::collections::HashSet<String>,
-    beta_flags: &peri_acp_types::beta_flags::BetaFlags,
-) {
-    use peri_acp_types::meta_harness::ChainSlot;
-
-    // Both faces must be available before closing Todo. An explicitly disabled
-    // Coordinator must never expose Board management to an ordinary session.
-    if beta_flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1)
-        && !disabled.contains(ChainSlot::Coordinator.name())
-        && !board_closed(disabled)
-    {
-        // Neither the tool chain nor the static prompt should advertise direct delegation.
-        disabled.insert(ChainSlot::Todo.name().to_owned());
-        disabled.insert(ChainSlot::SubAgent.name().to_owned());
-    } else {
-        disabled.insert(BOARD_CAPABILITY.to_owned());
-        disabled.insert(ChainSlot::Coordinator.name().to_owned());
-    }
-}
-
-/// 受管 stdio 服务的冻结关闭键，独立于 builtin 注册表。
-pub(crate) use peri_config::app::BOARD_CAPABILITY;
-
-fn board_closed(disabled: &std::collections::HashSet<String>) -> bool {
-    use peri_acp_types::meta_harness::ChainSlot;
-
-    // All Board tools are deferred and need ToolSearch to be reachable.
-    disabled.contains(ChainSlot::Mcp.name())
-        || disabled.contains(ChainSlot::ToolSearch.name())
-        || disabled.contains(BOARD_CAPABILITY)
-        || peri_acp_types::builtin_mcp::closed_capability_names(disabled.iter().map(String::as_str))
-            .contains("workspace")
-}
-
-/// 命令面与 handler 可用的单一判定：board 能力启用（flag 开启且未被能力关闭集关闭）。
-///
-/// 只看冻结后的 `disabled_middlewares`，因此不会出现「命令可用但能力不在 router 上」。
-pub(crate) fn board_capability_enabled(
-    frozen: &crate::session::executor::FrozenSessionData,
-) -> bool {
-    frozen
-        .v2_frozen()
-        .beta_flags
-        .is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1)
-        && !board_closed(&frozen.meta_harness().disabled_middlewares)
-}
-
-/// Coordinator 模式可用：board 能力启用且 Coordinator 槽位未被显式关闭。
-pub(crate) fn coordinator_beta_enabled(
-    frozen: &crate::session::executor::FrozenSessionData,
-) -> bool {
-    use peri_acp_types::meta_harness::ChainSlot;
-
-    board_capability_enabled(frozen)
-        && !frozen
-            .meta_harness()
-            .disabled_middlewares
-            .contains(ChainSlot::Coordinator.name())
-}
-
 /// 隐藏子线程借用根快照时，仅对当前运行时投影子链能力。
 pub(crate) fn restored_child_context(
     frozen: &super::executor::FrozenSessionData,
@@ -332,20 +256,14 @@ pub(crate) fn restored_child_context(
 
     let mut context = frozen.v2_frozen().clone();
     context.meta_harness.disabled_middlewares.extend(
-        [
-            ChainSlot::Coordinator,
-            ChainSlot::SubAgent,
-            ChainSlot::AskUser,
-            ChainSlot::Goal,
-        ]
-        .into_iter()
-        .map(ChainSlot::name)
-        .chain(peri_middlewares::subagent::CHILD_ABSENT_BUILTIN_INSTANCES)
-        .chain([
-            BOARD_CAPABILITY,
-            peri_agent::session::factory::RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED,
-        ])
-        .map(str::to_owned),
+        [ChainSlot::SubAgent, ChainSlot::AskUser, ChainSlot::Goal]
+            .into_iter()
+            .map(ChainSlot::name)
+            .chain(peri_middlewares::subagent::CHILD_ABSENT_BUILTIN_INSTANCES)
+            .chain([
+                peri_agent::session::factory::RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED,
+            ])
+            .map(str::to_owned),
     );
     super::executor::FrozenSessionData::from_frozen_parts(
         context,
@@ -409,8 +327,7 @@ pub(crate) fn policy_from_settings(
                 tracing::warn!(owner = capability.name, alias = %key,
                     "duplicate builtin switch; either spelling set to false closes the capability");
             }
-        } else if !*enabled && (key == BOARD_CAPABILITY || MIDDLEWARE_NAMES.contains(&key.as_str()))
-        {
+        } else if !*enabled && MIDDLEWARE_NAMES.contains(&key.as_str()) {
             state.disabled_middlewares.insert(key.clone());
         }
     }

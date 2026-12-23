@@ -12,7 +12,7 @@ use peri_acp_types::session_resources::SessionResources;
 use peri_acp_types::thread::{AgentStatus, ThreadMeta, WorkState};
 use peri_acp_types::workflow::{AgentExecutor, AgentRunParams, AgentRunResult};
 
-use crate::agent::profile::{ChildAdmit, ExecutionProfile};
+use crate::agent::profile::ExecutionProfile;
 use crate::agent::workflow::agent::WorkflowAgentContext;
 
 pub(super) const PARENT: &str = "workflow-parent";
@@ -426,7 +426,7 @@ fn count_payload(
 }
 
 #[tokio::test]
-async fn board_child_run_publishes_started_stream_stopped_to_parent() {
+async fn workflow_child_run_publishes_started_stream_stopped_to_parent() {
     let resources = crate::session::test_resources::mock::MockSessionResources::new();
     resources.register_bound_session(PARENT, CWD);
     let captured: CapturedParentEvents = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -437,7 +437,7 @@ async fn board_child_run_publishes_started_stream_stopped_to_parent() {
         Arc::clone(&captured),
     );
     let mut run = params();
-    run.label = Some("Board #7 · inspector".into());
+    run.label = Some("Inspect build".into());
 
     let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
         .execute(run)
@@ -482,7 +482,7 @@ async fn board_child_run_publishes_started_stream_stopped_to_parent() {
     else {
         panic!("首个事件必须是 SubagentStarted: {started:?}");
     };
-    assert_eq!(agent_name, "Board #7 · inspector");
+    assert_eq!(agent_name, "Inspect build");
     assert!(*is_background);
     assert_eq!(*parent_tool_call_id, None);
     assert_eq!(origin.child_thread_id, *instance_id);
@@ -521,7 +521,7 @@ async fn board_child_run_publishes_started_stream_stopped_to_parent() {
             instance_id: stopped_id,
             subagent_failure,
         } => {
-            assert_eq!(stopped_name, "Board #7 · inspector");
+            assert_eq!(stopped_name, "Inspect build");
             assert_eq!(stopped_id, instance_id);
             assert!(!*is_error);
             assert!(summary.contains("done"), "summary 应来自输出: {summary}");
@@ -643,98 +643,6 @@ async fn failed_workflow_run_publishes_exactly_one_error_stop() {
         }
         other => panic!("末个事件必须是 SubagentStopped: {other:?}"),
     }
-}
-
-#[tokio::test]
-async fn board_registration_failure_publishes_started_and_error_stop() {
-    let resources = crate::session::test_resources::mock::MockSessionResources::new();
-    resources.register_bound_session(PARENT, CWD);
-    let captured: CapturedParentEvents = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut ctx = capturing_context(
-        resources.clone() as Arc<dyn SessionResources>,
-        Arc::new(DoneModel),
-        Some(PARENT),
-        Arc::clone(&captured),
-    );
-    ctx.profile.child.admit = ChildAdmit::Board;
-    let mut run = params();
-    run.label = Some("Board #7 · inspector".into());
-
-    let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
-        .execute(run)
-        .await;
-    let AgentRunResult::Dead { detail, .. } = &result else {
-        panic!("expected Dead, got {result:?}");
-    };
-    assert!(
-        detail
-            .as_deref()
-            .is_some_and(|text| text.contains("local MCP pool")),
-        "registration failure keeps its detail: {result:?}"
-    );
-
-    let events = captured
-        .lock()
-        .expect("self captured events mutex must remain unpoisoned throughout the test");
-    assert_eq!(
-        count_payload(&events, |event| matches!(
-            event,
-            ExecutorEvent::SubagentStarted { .. }
-        )),
-        1,
-        "registration failure must still publish Started once: {events:?}"
-    );
-    assert_eq!(
-        count_payload(&events, |event| matches!(
-            event,
-            ExecutorEvent::SubagentStopped { .. }
-        )),
-        1,
-        "registration failure must publish Stopped once: {events:?}"
-    );
-    let last = events
-        .last()
-        .expect("registration failure must publish Stopped");
-    assert!(
-        last.2.child_origin().is_some(),
-        "Stopped must carry the child origin: {events:?}"
-    );
-    assert!(
-        matches!(
-            last.2.payload(),
-            ExecutorEvent::SubagentStopped {
-                agent_name,
-                is_error: true,
-                ..
-            } if agent_name == "Board #7 · inspector"
-        ),
-        "Stopped must be the last event and report the failure: {events:?}"
-    );
-}
-
-#[tokio::test]
-async fn profile_board_admit_runs_without_run_id_prefix() {
-    let resources = crate::session::test_resources::mock::MockSessionResources::new();
-    resources.register_bound_session(PARENT, CWD);
-    let mut ctx = workflow_context(
-        CWD.into(),
-        resources as Arc<dyn SessionResources>,
-        Arc::new(DoneModel),
-    );
-    ctx.profile.child.admit = ChildAdmit::Board;
-
-    let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
-        .execute(params())
-        .await;
-    let AgentRunResult::Dead { detail, .. } = &result else {
-        panic!("expected Dead, got {result:?}");
-    };
-    assert!(
-        detail
-            .as_deref()
-            .is_some_and(|text| text.contains("local MCP pool")),
-        "profile admit must select Board child registration: {result:?}"
-    );
 }
 
 #[tokio::test]

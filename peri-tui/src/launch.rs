@@ -192,7 +192,6 @@ async fn attach_acp_with_transport_route(
                     session_store_shutdown: app.session_store_shutdown.take(),
                     cwd: app.services.cwd.clone(),
                     bare: false,
-                    board_input: None,
                     workspace_remote: false,
                     // TUI 不是 cold 代理宿主：远端 workspace 按既有语义启动期探测。
                     lazy_workspace: false,

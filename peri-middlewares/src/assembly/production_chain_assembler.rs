@@ -4,7 +4,7 @@ use peri_agent::session::factory::AssemblyError;
 use super::{
     default_requires_approval, hooks, mcp, preparation, prompt, AgentEventHandler, Arc,
     AssemblyContext, AtMentionMiddleware, BaseMessage, BaseTool, ChainAssembly, ChainSlot,
-    CoordinatorMiddleware, DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
+    DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
     HumanInTheLoopMiddleware, ImageMiddleware, LangMiddleware, MiddlewareChain,
     MiddlewareChainAssembler, PermissionMiddleware, PluginMiddleware, RwLock, SubAgentMiddleware,
     SubAgentMiddlewarePort, TodoMiddleware, ToolSearchMiddleware,
@@ -305,20 +305,14 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 }
                 // ToolSearch 中间件
                 ChainSlot::ToolSearch => {
-                    let mode_for_active = Arc::clone(&ctx.coordinator_mode);
-                    let allowed: Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync> =
-                        Arc::new(crate::coordinator::coordinator_tool_allowed);
-                    chain.add(Box::new(
-                        ToolSearchMiddleware::new(
-                            Arc::clone(
-                                tool_search_index_concrete
-                                    .as_ref()
-                                    .expect("selected ToolSearch slot resolved its index"),
-                            ),
-                            Arc::clone(shared_tools),
-                        )
-                        .with_face(Arc::new(move || mode_for_active.is_active()), allowed),
-                    ));
+                    chain.add(Box::new(ToolSearchMiddleware::new(
+                        Arc::clone(
+                            tool_search_index_concrete
+                                .as_ref()
+                                .expect("selected ToolSearch slot resolved its index"),
+                        ),
+                        Arc::clone(shared_tools),
+                    )));
                 }
                 // ── 第七组：Goal（辅助诊断） ──
                 // MetaHarness：Goal 关闭 → 即使运行条件满足也不构造。
@@ -329,14 +323,6 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                             GoalMiddleware::new(Arc::clone(controller), auxiliary_model.clone());
                         chain.add(Box::new(goal_mw));
                     }
-                }
-                // ── 第八组：Coordinator（链末过滤） ──
-                // Coordinator 必须最后装配，才能看到 ToolSearch / SubAgent 等上游
-                // 完成后的最终工具视图。Board 由托管的 stdio MCP 提供。
-                ChainSlot::Coordinator => {
-                    chain.add(Box::new(CoordinatorMiddleware::new(Arc::clone(
-                        &ctx.coordinator_mode,
-                    ))));
                 }
             }
         }
@@ -371,9 +357,6 @@ pub(crate) fn open_builtin_bridges(
     crate::mcp::tool_bridge::build_typed_tool_bridges(pool)
         .into_iter()
         .filter(|bridge| {
-            if bridge.is_managed_board() {
-                return false;
-            }
             let Some(instance) = bridge.builtin_mcp_instance() else {
                 return true;
             };

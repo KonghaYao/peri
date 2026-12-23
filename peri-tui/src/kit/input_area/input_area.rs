@@ -39,7 +39,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::i18n;
 
-use crate::kit::board::BoardPanel;
 use crate::kit::memory_pressure::{MemoryPressure, memory_pressure};
 use crate::kit::mention_popup::MentionPopup;
 use crate::kit::message_area::grid::GridSpec;
@@ -82,10 +81,6 @@ pub struct InputAreaProps {
     /// §3.1/§10 水平网格（SessionColumn 传入）——composer prompt 前缀按
     /// gap 对齐 transcript content 起点；标题/footer 行按断点降级。
     pub grid: GridSpec,
-    /// Board 区域高度预算（0 = 不渲染）；位于待发送区下方、composer 上方。
-    pub board_rows: u16,
-    /// Board 本帧实际占用行数（≤ board_rows），用于总高度与命中偏移。
-    pub board_height: u16,
 }
 
 #[cfg(test)]
@@ -683,10 +678,9 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     } else {
         legacy_queue_height
     };
-    // 点击映射的 composer 顶部：弹出层 + 队列 + Board + 预览（都在 composer 之上）。
+    // 点击映射的 composer 顶部：弹出层 + 队列 + 预览（都在 composer 之上）。
     *overlay_height.lock() = ov_height
         .saturating_add(queue_height)
-        .saturating_add(props.board_height)
         .saturating_add(preview.height);
     let restore_epoch = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
     let restore_pending = steers.read().pending_recovery_ids(&steer_session_id);
@@ -730,13 +724,11 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let total_height = if hidden {
         0
     } else {
-        composer_height + ov_height + queue_height + props.board_height + preview.height
+        composer_height + ov_height + queue_height + preview.height
     };
 
     // 预览几何：每帧写（钩子只读；编码请求由 use_preview 的 effect 调度）。
-    let preview_y = ov_height
-        .saturating_add(queue_height)
-        .saturating_add(props.board_height);
+    let preview_y = ov_height.saturating_add(queue_height);
     attachment_preview::write_frame(preview_frame, &preview, preview_y);
 
     let composer_lines = render::build_composer_lines(lines, loading, props.grid);
@@ -916,16 +908,6 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
                         Text(text: Paragraph::new(queue_lines))
                     }
                 ).into_any()
-            } else {
-                element!(View(height: Constraint::Length(0), width: Constraint::Length(0))).into_any()
-            } }
-            // Board 位于待发送队列下方、附件预览/composer 上方——与待发送区互换
-            // 上下位置；收起/展开高度仍由 SessionColumn 的 board_rows 单点预算。
-            { if !hidden {
-                element!(BoardPanel(
-                    rows: props.board_rows,
-                    columns: props.grid.band_width,
-                )).into_any()
             } else {
                 element!(View(height: Constraint::Length(0), width: Constraint::Length(0))).into_any()
             } }

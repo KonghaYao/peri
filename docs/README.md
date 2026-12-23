@@ -15,7 +15,7 @@
 
 | 工作 | 实现和约束 | 验证边界 |
 | --- | --- | --- |
-| 本地 CLI / TUI | [安装](../README.md) · [开关生效](design/05-beta-flags.md) · [协调与验收](design/35-coordinator-board.md) | [TUI 手工检查](reference/tui-manual-verification.md)与[场景](verification/tui-integration-cases/README.md) |
+| 本地 CLI / TUI | [安装](../README.md) · [开关生效](design/05-beta-flags.md) · [Workflow 编排](design/30-workflow.md) | [TUI 手工检查](reference/tui-manual-verification.md)与[场景](verification/tui-integration-cases/README.md) |
 | 外部客户端 | [ACP v2 stdio](design/41-acp-stdio.md) · [TypeScript SDK](../npm-packages/@peri-sdk/README.md) | [stdio](verification/acp-v2-stdio.md) 与 [History V2](verification/history-v2-acceptance.md) 分别验收 |
 | 本地托管 | [Mini](reference/swarm-mini.md) · [NSH](https://github.com/KonghaYao/peri-nsh/blob/main/README.md) | [PGX](verification/swarm-mini-pgx.md) · [客户端联调](https://github.com/KonghaYao/peri-nsh/blob/main/docs/verification/nsh-mini.md) |
 | 多副本与执行环境 | [Cluster](../deploy/README.md) · [HTTP 接入](reference/swarm-agent-integration.md) · [Sandbox API](design/peri-sandbox-v1.openapi.yaml) | [运行调度](design/65-swarm-session-scheduling.md) · [Sandbox](verification/peri-sandbox-native-v1.md) |

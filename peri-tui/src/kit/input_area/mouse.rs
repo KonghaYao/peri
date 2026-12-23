@@ -49,7 +49,7 @@ pub(crate) fn effective_max_editor_rows(max_lines: Option<u16>, hard_cap: Option
 
 /// 注册 composer 鼠标点击定位 handler（Global scope，确保点击事件能到达）。
 ///
-/// `overlay_height` 是 composer 上方占用行数（弹出层 + 队列 + Board + 预览）；
+/// `overlay_height` 是 composer 上方占用行数（弹出层 + 队列 + 预览）；
 /// 点击只在输入区矩形内、且行号位于 composer 顶边框之下时消费。
 pub(super) fn mount(
     hooks: &mut Hooks<'_, '_>,

@@ -51,8 +51,8 @@
 | `/login` | Login |
 | `/threads` | Threads |
 
-- [ ] 在本地工作区的 TUI 中，通过 `/config` 启用 `coordinator-v1`。原会话模式不热切换，新建会话应显示 Coordinator 与输入框上方的 Board。点击标题文字、空白列和右端操作区，分别核对展开和收起。
-- [ ] 区分 Board、`/tasks` 后台任务和 `/workflows` 运行记录。检查空板、加载失败、切换工作区、鼠标滚轮和窄屏下的折叠。操作期间保留草稿和主对话位置。详见 [Board 验收](../verification/board-dogfood.md)。
+- [ ] 在支持 Agent 和 Workflow 的会话分别启动后台子 Agent 与含依赖阶段的 `/ultracode` 工作。点击底部对应行，核对打开的子 Agent 或 Workflow run 与所点身份一致。
+- [ ] 保留输入草稿，打开并关闭详情后检查草稿、附件预览和会话身份；切换会话后核对新会话的任务。
 
 - [ ] 输入 `@` 弹出文件 mention
 - [ ] 模糊关键词能匹配非前缀命中的文件（如 `@ipua` → `input_area.rs`）

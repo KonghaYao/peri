@@ -18,9 +18,6 @@ use super::{
 };
 use base64::Engine as _;
 
-#[path = "confined_agents.rs"]
-mod confined_agents;
-
 /// `workspace` 实例的 `ServerConfig` 名字（`Implementation::name`）；实例名仍是注册表里的
 /// `"workspace"`（`Implementation::name` 与注册表 key 是两件事，不要合并）。
 pub(super) const WORKSPACE_SERVER_NAME: &str = "peri-workspace-mcp";
@@ -40,7 +37,6 @@ pub struct WorkspaceMcpServer {
     /// 工具面共享的 host cwd（文件工具相对路径解析 + Bash `current_dir`）。
     pub(super) cwd: String,
     confined: bool,
-    board: Option<confined_agents::BoardTools>,
     /// git ref 采样状态机（`workspace://git/ref` 资源正文 + 变化判定）。
     pub(super) git: Arc<GitWatchState>,
     /// 活跃订阅 sink 表（键 = `subscriptions/listen` 请求 id）。
@@ -106,7 +102,13 @@ impl WorkspaceMcpServer {
             }
         }
         let bash = Arc::new(bash);
-        let mut tools = confined_agents::file_tools(&cwd, confined);
+        let mut tools: Vec<Arc<dyn BaseTool>> = vec![
+            Arc::new(ReadFileTool::with_policy(&cwd, confined)),
+            Arc::new(WriteFileTool::with_policy(&cwd, confined)),
+            Arc::new(EditFileTool::with_policy(&cwd, confined)),
+            Arc::new(GlobFilesTool::with_policy(&cwd, confined)),
+            Arc::new(GrepTool::with_policy(&cwd, confined)),
+        ];
         tools.push(Arc::new(FolderOperationsTool::with_policy(
             cwd.as_str(),
             confined,
@@ -117,7 +119,6 @@ impl WorkspaceMcpServer {
             bash,
             cwd,
             confined,
-            board: None,
             git: Arc::new(GitWatchState::new()),
             sinks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             resources: None,
@@ -563,7 +564,7 @@ impl ServerHandler for WorkspaceMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CustomResult, McpError> {
         if request.method == crate::image::READ_IMAGE_METHOD {
-            let confined = self.confined || self.board_tools(&context.meta).is_some();
+            let confined = self.confined;
             return tokio::select! {
                 biased;
                 _ = context.ct.cancelled() => Err(McpError::internal_error("image read cancelled", None)),
@@ -743,8 +744,7 @@ impl ServerHandler for WorkspaceMcpServer {
         let thread_owner = self.thread_owner(&context)?;
         let owner = owner.as_deref();
         let thread_owner = thread_owner.as_deref();
-        let board_tools = self.board_tools(&context.meta);
-        let confined = self.confined || board_tools.is_some();
+        let confined = self.confined;
         // Rewind images come from the locked Write/Edit transaction itself, so a
         // concurrent writer can never leak into the recorded post image.
         let rewind_tool_call_id =
@@ -760,16 +760,6 @@ impl ServerHandler for WorkspaceMcpServer {
             biased;
             _ = context.ct.cancelled() => (Ok(CallToolResponse::Complete(rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text("Tool execution cancelled.")]))), None),
             captured = crate::filesystem::transaction::capture_committed_image(async {
-                if let Some(tools) = board_tools {
-                    // Board children keep the confined file tool table, while
-                    // Bash stays on the owner-scoped shell path below so
-                    // implementation assignments inherit the declared tool.
-                    // Read-only tasks are narrowed by allowed-tools at the
-                    // executor boundary, not by this table.
-                    if request.name.as_ref() != "Bash" {
-                        return peri_mcp_common::invoke_tool_call(tools, &self.cwd, &request).await;
-                    }
-                }
                 // Host-only query face (design §6): answered here instead of
                 // `tools/list` so the model-facing seven-tool surface stays put.
                 // Legacy instances without task state answer `unknown`, never an

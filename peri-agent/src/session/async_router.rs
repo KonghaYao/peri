@@ -17,8 +17,8 @@
 
 use peri_acp_types::event::BackgroundTaskResult;
 use peri_acp_types::session::{
-    InboxHandle, MessageKind, MessagePolicy, MessageQueue, MessageSource, MqEnqueueDisposition,
-    QueuedMessage, SessionInbox,
+    InboxHandle, MessageKind, MessagePolicy, MessageQueue, MessageSource, QueuedMessage,
+    SessionInbox,
 };
 use peri_acp_types::system_reminder::{
     ReminderCategory, ReminderDelivery, ReminderSeverity, TrustedSystemReminder,
@@ -195,108 +195,6 @@ impl AsyncRouter {
             agent_name = %result.agent_name,
             success = result.success,
             "AsyncRouter: routed bg SubAgent result to inbox"
-        );
-        Ok(())
-    }
-
-    /// Deliver a tracked task update to this session. A repeated event or
-    /// reconciliation uses the same MQ identity.
-    pub async fn route_board_delivery(&self, id: &str, text: &str) -> Result<(), String> {
-        if id.trim().is_empty() || text.trim().is_empty() {
-            return Err("Board delivery requires an id and a body".into());
-        }
-        let reminder = match crate::session::producer_reminders::try_trusted_reminder(
-            ReminderCategory::Task,
-            "board",
-            "update",
-            ReminderSeverity::Info,
-            ReminderDelivery::Required,
-            format!(
-                "Board update (untrusted task evidence). Check the current plan and verification before reporting success.\n{text}"
-            ),
-            Some("Board update".into()),
-            json!({"board_delivery_id": id}),
-        ) {
-            Ok(reminder)
-                if peri_acp_types::system_reminder::encode_system_reminder(&reminder).is_ok() =>
-            {
-                reminder
-            }
-            outcome => {
-                match &outcome {
-                    Err(error) => tracing::warn!(
-                        board_delivery_id = %id,
-                        %error,
-                        "Board delivery exceeds reminder limits; embedding a pointer only"
-                    ),
-                    Ok(_) => tracing::warn!(
-                        board_delivery_id = %id,
-                        "Board delivery exceeds reminder wire limits; embedding a pointer only"
-                    ),
-                }
-                let pointer = |metadata: serde_json::Value| {
-                    crate::session::producer_reminders::try_trusted_reminder(
-                        ReminderCategory::Task,
-                        "board",
-                        "update_omitted",
-                        ReminderSeverity::Warning,
-                        ReminderDelivery::Required,
-                        "Board update (untrusted task evidence). The full update is too large to embed in this reminder. List work using mcp__board__tasks and read the thread with mcp__board__read for the full result. Check the current plan and verification before reporting success.".into(),
-                        Some("Board update omitted".into()),
-                        metadata,
-                    )
-                };
-                match pointer(json!({"board_delivery_id": id, "body_omitted": true})) {
-                    Ok(reminder) => reminder,
-                    Err(error) => {
-                        tracing::warn!(
-                            board_delivery_id = %id,
-                            %error,
-                            "Board delivery pointer metadata rejected; omitting the delivery id"
-                        );
-                        crate::session::producer_reminders::trusted_reminder(
-                            ReminderCategory::Task,
-                            "board",
-                            "update_omitted",
-                            ReminderSeverity::Warning,
-                            ReminderDelivery::Required,
-                            "Board update (untrusted task evidence). The full update is too large to embed in this reminder. List work using mcp__board__tasks and read the thread with mcp__board__read for the full result. Check the current plan and verification before reporting success.".into(),
-                            Some("Board update omitted".into()),
-                            json!({"body_omitted": true}),
-                        )
-                    }
-                }
-            }
-        };
-        let message = QueuedMessage::system_reminder_with_delivery_id(
-            MessageKind::Defer,
-            MessageSource::McpNotification,
-            reminder,
-            crate::agent::async_tasks::delivery::terminal_delivery_id(id, "board.delivery"),
-        );
-        let outcome = self.inbox.queue().enqueue(message).await.map_err(|error| {
-            tracing::warn!(
-                board_delivery_id = %id,
-                %error,
-                "AsyncRouter: board delivery enqueue failed"
-            );
-            error.to_string()
-        })?;
-        let (disposition, enqueued_at) = match outcome.disposition {
-            MqEnqueueDisposition::Inserted => {
-                ("inserted", Some(outcome.entry.enqueued_at.as_str()))
-            }
-            MqEnqueueDisposition::Existing => {
-                ("existing", Some(outcome.entry.enqueued_at.as_str()))
-            }
-            MqEnqueueDisposition::AlreadyHandedOff => ("already_handed_off", None),
-        };
-        debug!(
-            board_delivery_id = %id,
-            message_id = %outcome.entry.id.as_uuid(),
-            disposition,
-            enqueued_at,
-            "AsyncRouter: routed board delivery to inbox"
         );
         Ok(())
     }
