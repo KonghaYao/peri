@@ -18,6 +18,7 @@ use peri_mcp_core::agent_definition::{ClaudeAgentFrontmatter, ToolsValue};
 
 mod agent_result;
 mod fork;
+mod routing;
 mod skill_preload;
 mod tool;
 

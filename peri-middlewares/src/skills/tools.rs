@@ -68,6 +68,25 @@ fn catalog_projection(
     Ok(skills)
 }
 
+/// Use the same resolution as SkillTool. Only a host-bound provider serving the
+/// bundled entry point may advertise the default workflow to Main.
+pub(crate) fn bundled_ultracode_available(registry: &McpSkillRegistry) -> bool {
+    let Ok(skills) = catalog_projection(registry) else {
+        return false;
+    };
+    let Ok(skill) = find_skill(&skills, "ultracode") else {
+        return false;
+    };
+    let Some(SkillOrigin::Mcp { server, uri }) = &skill.origin else {
+        return false;
+    };
+    registry.is_system_origin(server)
+        && uri == "skill://builtin/ultracode/SKILL.md"
+        && skill.resources.iter().any(|entry| {
+            entry.uri == *uri && entry.digest == peri_mcp_workspace::resources::ultracode_digest()
+        })
+}
+
 #[async_trait]
 impl BaseTool for SkillTool {
     fn name(&self) -> &str {

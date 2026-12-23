@@ -34,6 +34,7 @@ use thiserror::Error;
 
 pub(crate) mod agents;
 pub(crate) mod builtin;
+pub use builtin::ultracode_digest;
 pub(crate) mod instructions;
 pub(crate) mod meta;
 pub(crate) mod path;

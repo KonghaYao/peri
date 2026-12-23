@@ -448,7 +448,7 @@ fn dispatch_guidance_wires_real_tools_and_agent_resources() {
         .flat_map(|instance| instance.tools.iter().map(|tool| tool.original_name))
         .collect();
     let body = skill_body(ULTRACODE);
-    for tool in ["Bash", "Read", "Grep"] {
+    for tool in ["Workflow", "Bash", "Read", "Grep"] {
         assert!(
             registry.contains(&tool),
             "{tool} 必须仍是 builtin 注册表的工具名"
@@ -458,6 +458,8 @@ fn dispatch_guidance_wires_real_tools_and_agent_resources() {
             "能力预检必须点名 {tool}"
         );
     }
+    let workflow = peri_acp_types::builtin_mcp::capability_tool("workflow", "Workflow").unwrap();
+    assert!(body.contains(&format!(r#""name": "{}""#, workflow.model_name)));
     // 负向对照：注册表查找确实能拒绝不存在的工具名（否则上面的断言没有判别力）。
     assert!(
         !registry

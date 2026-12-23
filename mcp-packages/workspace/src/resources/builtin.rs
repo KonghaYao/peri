@@ -28,6 +28,8 @@ pub struct BuiltinSkill {
     pub content: &'static str,
 }
 
+const ULTRACODE: &str = include_str!("builtin/skills/ultracode/SKILL.md");
+
 /// 全部 builtin 技能（顺序不影响功能；与宿主侧注册表**同名单同顺序**）。
 pub static BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
@@ -44,7 +46,7 @@ pub static BUILTIN_SKILLS: &[BuiltinSkill] = &[
     },
     BuiltinSkill {
         name: "ultracode",
-        content: include_str!("builtin/skills/ultracode/SKILL.md"),
+        content: ULTRACODE,
     },
     BuiltinSkill {
         name: "codemode",
@@ -67,6 +69,13 @@ pub static BUILTIN_SKILLS: &[BuiltinSkill] = &[
         content: include_str!("builtin/skills/build-teams/SKILL.md"),
     },
 ];
+
+/// Digest of the bundled entry point used to identify the shipped orchestration policy.
+pub fn ultracode_digest() -> &'static str {
+    static DIGEST: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| workspace_resources::digest_bytes(ULTRACODE.as_bytes()));
+    &DIGEST
+}
 
 /// builtin 技能的原始字节（`SkillRecord::read_file` 的静态读取路径）。
 pub(crate) fn builtin_skill_bytes(index: usize) -> Option<&'static [u8]> {

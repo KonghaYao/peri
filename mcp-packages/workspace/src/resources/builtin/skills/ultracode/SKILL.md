@@ -3,24 +3,23 @@ name: ultracode
 description: >
   Execute one deliverable through a multi-agent workflow with explicit dependencies,
   parallel investigations, bounded repair, and a complete result handoff. Use when
-  requested by the user or selected by multitask for dependent stages within one task.
+  requested by the user or when Main needs dependent roles or joined evidence for one result.
 userInvocable: true
 argumentHint: "[task description or /ultracode]"
 ---
 
 # Ultracode: Multi-Agent Workflow Orchestration
 
-Use the **Workflow** tool through `ToolSearch` and `ToolInvoke`.
-Main owns the business task and its current contract; the run owns its stage graph.
-When multitask is active, a single-role task uses one fresh Agent and a task with
-ordered multi-agent stages uses one Workflow. Do not nest a coordinator agent or
-manually dispatch stages that the run already owns.
+Use the `Workflow` tool through `ToolSearch` and `ToolInvoke`.
+Main owns the deliverable and its acceptance criteria. Use one Workflow for dependent roles
+or for parallel branches whose evidence must be joined. The run owns every stage assigned
+to it, including the join. Do not launch an extra Agent for a stage in the run.
 
-An explicit workflow request takes precedence even for a small task. If the tool is
-unavailable, explain the concrete blocker before substituting another requested method.
-Without that requirement, a simple task does not need a workflow. Do not add planning,
-verification, or a summarizer just because those roles exist: use the task's actual
-risk, unresolved design, and explicit acceptance requirements.
+For a single-role assignment, use one Agent. An explicit Workflow request takes precedence
+even for a small task. If Workflow is unavailable or disabled, identify the missing
+capability. Keep a requested Workflow blocked until it is available. If approval is denied,
+honor that decision across routes. Add planning or independent verification when the task's
+risk, unresolved design, or requested acceptance requires it.
 
 ## Capability preflight
 
@@ -126,10 +125,13 @@ work may continue. Do not restart the fenced run until its outstanding resources
 
 ## Discover and launch
 
+Discover the builtin Workflow and pass its exact registered name to ToolInvoke.
+The example uses the unified Peri server.
+
 ```
-ToolSearch("workflow")
+ToolSearch({"query": "workflow"})
 ToolInvoke({
-  "name": "Workflow",
+  "name": "mcp__peri__Workflow",
   "arguments": {
     "script": "...workflow script...",
     "args": {},

@@ -224,6 +224,8 @@ pub struct SubAgentMiddleware {
     /// 会话级 MCP skill registry（W4b：子链的技能目录与正文来源；None = 未装配，
     /// 子链无技能面——不回退磁盘，J5）。
     pub(super) mcp_skill_registry: Option<Arc<peri_acp_types::mcp_skills::McpSkillRegistry>>,
+    /// Effective builtin Workflow for the latest Main reason request.
+    workflow_route: Arc<RwLock<Option<&'static str>>>,
     /// MCP Agent 激活使用的用户交互 broker。
     pub(super) broker: Option<Arc<dyn peri_agent::interaction::UserInteractionBroker>>,
     /// 父会话共享权限模式（含外部 MCP 审批范围）。
@@ -270,6 +272,7 @@ impl SubAgentMiddleware {
             parent_session: Arc::new(RwLock::new(None)),
             mcp_agent_registry: None,
             mcp_skill_registry: None,
+            workflow_route: Arc::default(),
             broker: None,
             permission_mode: None,
             task_manager_available: false,
@@ -549,6 +552,13 @@ impl Middleware for SubAgentMiddleware {
         Self::sections()
     }
 
+    fn prompt_contribution(&self) -> Option<String> {
+        let workflow = (*self.workflow_route.read())?;
+        let registry = self.mcp_skill_registry.as_deref()?;
+        crate::skills::tools::bundled_ultracode_available(registry)
+            .then(|| super::routing::guidance(workflow))
+    }
+
     fn collect_tools(&self, cwd: &str) -> Vec<Box<dyn BaseTool>> {
         let mut tools: Vec<Box<dyn BaseTool>> = vec![Box::new(self.build_tool(cwd))];
         if self.task_manager_available {
@@ -569,6 +579,7 @@ impl Middleware for SubAgentMiddleware {
         &self,
         state: &mut dyn hook_state::CatalogState,
     ) -> AgentResult<()> {
+        *self.workflow_route.write() = None;
         let Some(local_tools) = state.local_tools() else {
             return Ok(());
         };
@@ -581,6 +592,7 @@ impl Middleware for SubAgentMiddleware {
         }) {
             return Ok(());
         }
+        *self.workflow_route.write() = super::routing::available_workflow(&tools);
         let mut agent = self.build_tool(&parent.store().cwd);
         agent.parent_tools = Arc::new(
             self.parent_tools
