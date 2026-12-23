@@ -638,6 +638,10 @@ pub(crate) fn dispatch_for_bridge(
             state: v2,
             view_generation,
         } => history_v2::handle_view(state, v2.as_ref(), *view_generation),
+        HistoryLoadCompleted { .. } => {
+            // 先把此前累积的回放帧立刻发布，再由 bridge 在完整快照上判定会话模式。
+            state.publication_intent = PublicationIntent::Immediate;
+        }
         // 回放条目位置标记：只登记区间，不产生展示单元。
         ReplayEntryMarked { entry_id, position } => {
             crate::kit::history_paging::mark_own_entry(entry_id, *position)

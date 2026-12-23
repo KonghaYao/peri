@@ -107,13 +107,26 @@ fn pin_and_anchor(rows: &mut [Row], top: usize, viewport: usize) -> Option<Ancho
 
 /// Frame the pinned toolbar and task rows, keeping one blank header row below
 /// the tabs whenever the viewport has room for a task row as well.
+#[cfg(test)]
 pub(super) fn frame_with_header_gap(
     position: &mut Position,
     rows: Vec<Row>,
     height: u16,
 ) -> Visible {
+    frame_with_header_gap_and_footer(position, rows, height, false)
+}
+
+/// Render the task list above a footer row (the Quest loading status line).
+/// The footer shares the viewport budget, so even a one-row body keeps its
+/// toolbar instead of dropping filter and fold controls.
+pub(super) fn frame_with_header_gap_and_footer(
+    position: &mut Position,
+    rows: Vec<Row>,
+    height: u16,
+    footer: bool,
+) -> Visible {
     let gap = height > 2;
-    let mut visible = position.frame(rows, height - u16::from(gap));
+    let mut visible = position.frame_inner(rows, height - u16::from(gap), footer);
     if gap {
         visible.lines.insert(1, Line::default());
         visible.hits.insert(1, Vec::new());
@@ -184,11 +197,20 @@ impl Position {
         }
     }
 
+    #[cfg(test)]
     pub fn frame(&mut self, rows: Vec<Row>, height: u16) -> Visible {
+        self.frame_inner(rows, height, false)
+    }
+
+    fn frame_inner(&mut self, rows: Vec<Row>, height: u16, footer: bool) -> Visible {
         let mut rows = rows.into_iter();
+        // The first row is the pinned toolbar when `draw_grid` emits one.
+        // Keep it as long as there is a height slot: normally a 1-row body
+        // borrows that slot for the last content row, but a footer row means
+        // dropping it would hide the only controls without revealing content.
         let toolbar = rows
             .next()
-            .filter(|_| height > 1 || rows.as_slice().is_empty());
+            .filter(|_| height > 1 || footer || rows.as_slice().is_empty());
         let n = rows.len();
         let viewport = usize::from(height).saturating_sub(usize::from(toolbar.is_some()));
         let max = max_scroll(n, viewport);

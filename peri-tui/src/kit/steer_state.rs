@@ -15,7 +15,7 @@ pub(crate) use super::steer_report::FatalSubmissionReport;
 use super::tui_render_unit::UserAttachment;
 
 fn inline_reply(content: &MessageContent) -> bool {
-    super::quest::enabled() && super::quest::is_reply(&content.text_content())
+    super::quest::session_active() && super::quest::is_reply(&content.text_content())
 }
 
 pub(crate) static STEERS: Atom<SteerState> = Atom::new(SteerState::default);
@@ -164,6 +164,7 @@ pub(crate) struct SteerState {
     /// 服务端确认入队请求可携带 `pluginSelections`；旧 Host 为 false。
     pub(crate) plugin_selections: bool,
     sessions: HashMap<String, SessionSteers>,
+    quest_modes: HashMap<String, crate::kit::quest::QuestRequestMode>,
 }
 
 impl SteerState {
@@ -232,6 +233,21 @@ impl SteerState {
         session.snapshot = Some(snapshot);
         session.reconcile_direct_submissions();
         true
+    }
+
+    pub(crate) fn remember_quest_mode(
+        &mut self,
+        command_id: &str,
+        mode: crate::kit::quest::QuestRequestMode,
+    ) {
+        self.quest_modes.insert(command_id.to_owned(), mode);
+    }
+
+    pub(crate) fn take_quest_mode(
+        &mut self,
+        command_id: &str,
+    ) -> Option<crate::kit::quest::QuestRequestMode> {
+        self.quest_modes.remove(command_id)
     }
 
     pub(crate) fn begin(&mut self, command: SteerCommand) {
@@ -419,6 +435,13 @@ impl SteerState {
         let mut bound = command.clone();
         bound.session_id = session_id.to_owned();
         bound.epoch = epoch;
+        // 首会话由本次提交建立时，模式判定随实际绑定身份落定。
+        if let Some(mode) = self.quest_modes.get_mut(&command.command_id)
+            && mode.session.is_empty()
+        {
+            mode.session = session_id.to_owned();
+            mode.epoch = epoch;
+        }
         self.begin(bound);
         let session = self
             .sessions
@@ -435,6 +458,9 @@ impl SteerState {
     }
 
     pub(crate) fn reject(&mut self, command: &SteerCommand, definitely_rejected: bool) {
+        if definitely_rejected {
+            self.quest_modes.remove(&command.command_id);
+        }
         let session = self.sessions.entry(command.session_id.clone()).or_default();
         session.queued_at.remove(&command.command_id);
         let was_pending = session
@@ -830,16 +856,18 @@ pub(crate) fn enqueue(
     plugin_selections: Vec<peri_acp_types::session::PluginSelection>,
     wire_text: Option<&str>,
     target: Option<(&str, u64)>,
+    quest_mode: Option<crate::kit::quest::QuestRequestMode>,
 ) -> Result<(), String> {
     let session_id = atoms::ACTIVE_SESSION_ID.state().read().clone();
     let epoch = atoms::BRIDGE_RESET_COUNTER.get();
     if target.is_some_and(|scope| scope != (session_id.as_str(), epoch)) {
         return Err(crate::i18n::tr("quest-read-only"));
     }
+    let bubble_text = wire_text.unwrap_or(&original_draft).to_owned();
     let input = UserInput {
         input_id: uuid::Uuid::now_v7().to_string(),
         // Quest 标记与引用只进入交付正文。待发预览、撤回和拒收均保留用户原稿。
-        content: content_with_attachments(wire_text.unwrap_or(&original_draft), &attachments),
+        content: content_with_attachments(&bubble_text, &attachments),
         original_draft,
         plugin_selections,
     };
@@ -851,11 +879,19 @@ pub(crate) fn enqueue(
         auto_dispatch: false,
         kind: SteerCommandKind::Enqueue(input),
     };
-    STEERS.state().write().begin(command.clone());
+    {
+        let atom = STEERS.state();
+        let mut state = atom.write();
+        if let Some(mode) = quest_mode {
+            state.remember_quest_mode(&command.command_id, mode);
+        }
+        state.begin(command.clone());
+    }
     if let Err(error) = send(command.clone()) {
         STEERS.state().write().reject(&command, true);
         return Err(error);
     }
+    crate::kit::quest::note_live_submission(&bubble_text);
     Ok(())
 }
 

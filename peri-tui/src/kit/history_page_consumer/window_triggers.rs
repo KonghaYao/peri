@@ -289,6 +289,7 @@ pub fn retry_window_open_if_due(now: Instant) -> Option<WindowConsumerRequest> {
         direction: WindowDirection::Before,
         limit: WINDOW_PAGE_LIMIT,
         byte_budget: WINDOW_DEFAULT_BYTE_BUDGET,
+        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
     })
 }
 

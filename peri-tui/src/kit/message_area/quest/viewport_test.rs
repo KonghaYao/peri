@@ -303,3 +303,36 @@ fn scrolling_or_losing_the_target_releases_the_follow() {
         assert!(!labels(&page).iter().any(|s| s == "reply"), "{reason}");
     }
 }
+
+#[test]
+fn loading_footer_keeps_the_toolbar_in_tiny_viewports() {
+    let controls = vec![(0, 4, Action::Fold("Q1".into()))];
+    for (height, expected) in [
+        (1, vec!["tabs"]),
+        (2, vec!["tabs", "reply"]),
+        (3, vec!["tabs", "", "reply"]),
+    ] {
+        let mut rows = expanded();
+        rows[0].hits = controls.clone();
+        let mut pos = Position::default();
+        let page = frame_with_header_gap_and_footer(&mut pos, rows.clone(), height, true);
+        assert_eq!(labels(&page), expected, "height={height}");
+        assert_eq!(page.lines.len(), page.hits.len(), "height={height}");
+        assert_eq!(
+            page.fields.content_length,
+            rows.len() - 1,
+            "height={height}"
+        );
+        assert_eq!(
+            page.fields.viewport_length,
+            usize::from(height) - 1 - usize::from(height > 2),
+            "height={height}"
+        );
+        assert_eq!(page.hits[0], controls, "height={height}");
+    }
+
+    // Without a footer, a one-row viewport still shows the last content row.
+    let mut pos = Position::default();
+    let page = frame_with_header_gap_and_footer(&mut pos, expanded(), 1, false);
+    assert_eq!(labels(&page), ["reply"]);
+}

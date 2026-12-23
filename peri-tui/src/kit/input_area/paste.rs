@@ -96,7 +96,7 @@ pub(super) fn handle_clipboard_paste(state: State<TextAreaState>, gate: &PasteGa
     super::exit_entry_focus_on_edit();
     // Clipboard reads finish off-thread. Defer a requested target exchange
     // until both the editor and attachment slots are done receiving this paste.
-    let busy = crate::kit::quest::enabled().then(|| {
+    let busy = crate::kit::quest::session_active().then(|| {
         crate::kit::quest::composer::PASTING.set(true);
         QuestPaste
     });

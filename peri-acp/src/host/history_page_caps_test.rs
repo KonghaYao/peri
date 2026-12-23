@@ -621,3 +621,156 @@ async fn history_v2_initialize_negotiates_on_local_sqlite_and_legacy_still_works
         "未成功协商 V2 时不得提前宣告 peri.history: {reply}"
     );
 }
+
+fn replay_only_caps() -> PeriCaps {
+    PeriCaps {
+        replay: true,
+        ..PeriCaps::default()
+    }
+}
+
+/// V1 非窗口回放：host 完成通知必须位于全部 session/update 回放之后、响应之前。
+#[tokio::test]
+#[serial]
+async fn v1_replay_with_load_generation_emits_completion_after_replay_updates() {
+    use crate::transport::types::IncomingMessage;
+    use peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture = PageFixture::new(&tmp).await;
+    let (client, _sessions, task) = spawn_loop(
+        Arc::clone(&fixture.cfg),
+        Arc::clone(&fixture.sessions),
+        Some(replay_only_caps()),
+    )
+    .await;
+    let sid = fixture.sid.clone();
+    let requester = Arc::clone(&client);
+    let load = tokio::spawn(async move {
+        requester
+            .send_request(
+                "session/resume",
+                json!({
+                    "sessionId": sid,
+                    "replayFrom": {"type": "start"},
+                    "loadGeneration": "gen-v1-host",
+                }),
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut updates = 0usize;
+    let completion = loop {
+        let incoming = tokio::time::timeout_at(deadline, client.recv())
+            .await
+            .expect("completion notification must arrive")
+            .expect("client transport must stay open");
+        if let IncomingMessage::Notification { method, params } = incoming {
+            if method == "session/update" {
+                updates += 1;
+                continue;
+            }
+            if method == HISTORY_LOAD_COMPLETED_NOTIFICATION {
+                break params;
+            }
+        }
+    };
+    assert!(
+        updates > 0,
+        "replayed session/update must precede completion"
+    );
+    assert_eq!(completion["sessionId"], json!(fixture.sid));
+    assert_eq!(completion["loadGeneration"], json!("gen-v1-host"));
+
+    let reply = load
+        .await
+        .expect("load task must not panic")
+        .expect("V1 load with loadGeneration must succeed");
+    assert_eq!(reply["_meta"]["periLoadGeneration"], json!("gen-v1-host"));
+    while let Ok(Some(incoming)) =
+        tokio::time::timeout(std::time::Duration::from_millis(150), client.recv()).await
+    {
+        if let IncomingMessage::Notification { method, .. } = incoming {
+            assert_ne!(
+                method, HISTORY_LOAD_COMPLETED_NOTIFICATION,
+                "completion must be emitted once"
+            );
+            assert_ne!(
+                method, "session/update",
+                "all replay updates must precede completion"
+            );
+        }
+    }
+    task.abort();
+}
+
+/// 未提供 loadGeneration 或窗口连接跳过回放时，host 不发送完成标记。
+#[tokio::test]
+#[serial]
+async fn v1_replay_without_generation_or_skipped_replay_has_no_completion() {
+    use crate::transport::types::IncomingMessage;
+    use peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture = PageFixture::new(&tmp).await;
+    let (client, _sessions, task) = spawn_loop(
+        Arc::clone(&fixture.cfg),
+        Arc::clone(&fixture.sessions),
+        Some(replay_only_caps()),
+    )
+    .await;
+    client
+        .send_request(
+            "session/resume",
+            json!({"sessionId": fixture.sid, "replayFrom": {"type": "start"}}),
+        )
+        .await
+        .expect("V1 load without loadGeneration must succeed");
+    while let Ok(Some(incoming)) =
+        tokio::time::timeout(std::time::Duration::from_millis(150), client.recv()).await
+    {
+        if let IncomingMessage::Notification { method, .. } = incoming {
+            assert_ne!(
+                method, HISTORY_LOAD_COMPLETED_NOTIFICATION,
+                "missing loadGeneration must not produce completion"
+            );
+        }
+    }
+    task.abort();
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture = PageFixture::new(&tmp).await;
+    let (client, _sessions, task) = spawn_loop(
+        Arc::clone(&fixture.cfg),
+        Arc::clone(&fixture.sessions),
+        Some(PeriCaps {
+            replay: true,
+            history_window_v1: true,
+            ..PeriCaps::default()
+        }),
+    )
+    .await;
+    client
+        .send_request(
+            "session/resume",
+            json!({
+                "sessionId": fixture.sid,
+                "replayFrom": {"type": "start"},
+                "loadGeneration": "gen-window-skip",
+            }),
+        )
+        .await
+        .expect("window V1 load must succeed");
+    while let Ok(Some(incoming)) =
+        tokio::time::timeout(std::time::Duration::from_millis(150), client.recv()).await
+    {
+        if let IncomingMessage::Notification { method, .. } = incoming {
+            assert_ne!(
+                method, HISTORY_LOAD_COMPLETED_NOTIFICATION,
+                "window path must not emit V1 replay completion"
+            );
+        }
+    }
+    task.abort();
+}

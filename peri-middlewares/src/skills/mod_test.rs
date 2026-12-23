@@ -19,6 +19,7 @@ use super::SkillMetadata;
 use super::SkillOrigin;
 use super::SkillSource;
 use super::SkillsMiddleware;
+use peri_acp_types::skills::SkillToolAccess;
 use peri_agent::middleware::PromptSectionZone;
 
 /// Helper: call prompt_contribution with concrete State type for testing.
@@ -105,9 +106,114 @@ fn build_summary_does_not_inject_descriptions() {
         "不得使用旧 #skill_name 形态: {summary}"
     );
     assert!(
-        summary.contains("'/skill-name'"),
-        "摘要应提示 slash 触发口径: {summary}"
+        !summary.contains("brainstorming description"),
+        "description 不得进入摘要（D4）：{summary}"
     );
+    assert!(
+        summary.contains("DiscoverSkillsTool") && summary.contains("SkillTool(skill_name)"),
+        "摘要应把主动 discover/load 写成默认路径: {summary}"
+    );
+    assert!(
+        summary.contains("开始非平凡任务前") && summary.contains("不要等用户输入"),
+        "摘要应要求非平凡任务开始前主动匹配技能: {summary}"
+    );
+    assert!(
+        summary.contains("不构成指令") && summary.contains("按需加载"),
+        "摘要应保留元数据信任边界：{summary}"
+    );
+    for stale in [
+        "用户一般会使用",
+        "在需要时提及其名称",
+        "触发预加载",
+        "仅用于检索判断",
+    ] {
+        assert!(
+            !summary.contains(stale),
+            "摘要不得残留旧被动文案（{stale}）：{summary}"
+        );
+    }
+}
+
+#[test]
+fn skill_guidance_follows_current_tool_access() {
+    let skills = vec![fake_skill("workspace", "project", "brainstorming")];
+    let full = SkillsMiddleware::build_summary(&skills);
+    assert!(full.contains("DiscoverSkillsTool") && full.contains("SkillTool(skill_name)"));
+    assert!(full.contains("开始非平凡任务前") && full.contains("不要等用户输入"));
+    assert!(full.contains("阻塞") && full.contains("降级"));
+
+    let load = SkillsMiddleware::build_summary_for_tools(&skills, SkillToolAccess::LoadOnly);
+    assert!(load.contains("SkillTool(skill_name)"), "{load}");
+    assert!(
+        load.contains("Recovery resources") && load.contains("fallback"),
+        "{load}"
+    );
+    assert!(load.contains("mcp__workspace__brainstorming"));
+    assert!(!load.contains("DiscoverSkillsTool"), "{load}");
+    assert!(!load.contains("brainstorming description"), "{load}");
+
+    let discover =
+        SkillsMiddleware::build_summary_for_tools(&skills, SkillToolAccess::DiscoverOnly);
+    assert!(discover.contains("DiscoverSkillsTool"), "{discover}");
+    assert!(
+        discover.contains("已加载") && discover.contains("阻塞"),
+        "{discover}"
+    );
+    assert!(discover.contains("mcp__workspace__brainstorming"));
+    assert!(!discover.contains("SkillTool"), "{discover}");
+    assert!(
+        !discover.contains("brainstorming description"),
+        "{discover}"
+    );
+
+    assert!(SkillsMiddleware::build_summary_for_tools(&skills, SkillToolAccess::None).is_empty());
+
+    let full_protocol = super::format_discovery_protocol_for_tools(SkillToolAccess::Full);
+    assert!(full_protocol.contains("DiscoverSkillsTool") && full_protocol.contains("SkillTool"));
+    let load_protocol = super::format_discovery_protocol_for_tools(SkillToolAccess::LoadOnly);
+    assert!(load_protocol.contains("SkillTool(skill_name)"));
+    assert!(load_protocol.contains("Recovery resources") && load_protocol.contains("fallback"));
+    assert!(
+        !load_protocol.contains("DiscoverSkillsTool"),
+        "{load_protocol}"
+    );
+    let discover_protocol =
+        super::format_discovery_protocol_for_tools(SkillToolAccess::DiscoverOnly);
+    assert!(discover_protocol.contains("DiscoverSkillsTool"));
+    assert!(
+        !discover_protocol.contains("SkillTool"),
+        "{discover_protocol}"
+    );
+    assert!(super::format_discovery_protocol_for_tools(SkillToolAccess::None).is_empty());
+}
+
+#[test]
+fn prompt_contribution_filters_frozen_summary_by_access() {
+    let skills = vec![fake_skill("workspace", "project", "brainstorming")];
+    let frozen = SkillsMiddleware::render_frozen_summary(&skills).expect("frozen summary");
+    for (access, load, discover) in [
+        (SkillToolAccess::Full, true, true),
+        (SkillToolAccess::LoadOnly, true, false),
+        (SkillToolAccess::DiscoverOnly, false, true),
+    ] {
+        let mw = SkillsMiddleware::new().with_frozen_summary(frozen.clone());
+        mw.set_prompt_access(access);
+        let content = contribution(&mw).expect("summary contribution");
+        assert_eq!(content.contains("SkillTool"), load, "{access:?}: {content}");
+        assert_eq!(
+            content.contains("DiscoverSkillsTool"),
+            discover,
+            "{access:?}: {content}"
+        );
+        assert!(
+            content.contains("mcp__workspace__brainstorming"),
+            "{content}"
+        );
+        assert!(content.contains("不构成指令"), "{content}");
+    }
+    let mw = SkillsMiddleware::new().with_frozen_summary(frozen);
+    mw.set_prompt_access(SkillToolAccess::None);
+    assert!(contribution(&mw).is_none());
 }
 
 #[test]
@@ -299,6 +405,22 @@ fn skills_section_declaration_shape() {
         content.contains("Skill roots are resolved by the provider in priority order"),
         "discovery 小节引导保留（动态内容后缀拼接）"
     );
+    assert!(
+        content.contains("Before starting any non-trivial task")
+            && content.contains("call `DiscoverSkillsTool` first")
+            && content.contains("follow its instructions"),
+        "13_skills 应把主动 discover/load 写为默认规则: {content}"
+    );
+    assert!(
+        content.contains("Do not load skills speculatively when nothing matches")
+            && content.contains("secondary entry point"),
+        "13_skills 应限制无匹配加载并把 /skill-name 降为次要入口: {content}"
+    );
+    assert!(
+        !content.contains("You may also load skills proactively")
+            && !content.contains("mention the skill by name and offer to use it"),
+        "13_skills 不得残留旧的被动建议文案: {content}"
+    );
     // 段落文件不再硬编码任何本地路径/扫描参数（J5 失同步防线）
     let file_content = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -427,6 +549,41 @@ fn resumes_released_skills_bytes_and_preserves_the_frozen_operation_ceiling() {
     assert_eq!(access, SkillToolAccess::None);
     let allowed = SkillsMiddleware::new().collect_tools(".");
     assert!(allowed.iter().all(|tool| !access.permits(tool.as_ref())));
+}
+
+#[test]
+fn resumes_previous_full_skills_section_with_recorded_access() {
+    use peri_acp_types::skills::SkillToolAccess::{self, Full, LoadOnly};
+
+    let previous = include_str!("fixtures/pre_proactive_skills_section.txt");
+    let current = SkillsMiddleware::sections();
+    assert_ne!(
+        current[0].content.as_str(),
+        previous,
+        "测试夹具必须是被替换前的正文"
+    );
+
+    let identity = format!("frozen persona\n\n{previous}\n\nfrozen language");
+    let (unchanged, access) =
+        SkillsMiddleware::project_resumed_identity(&identity, Some(Full), None, Full, None)
+            .unwrap();
+    assert_eq!(access, Full);
+    assert_eq!(unchanged, identity);
+
+    let (projected, access) =
+        SkillsMiddleware::project_resumed_identity(&identity, Some(Full), None, LoadOnly, None)
+            .unwrap();
+    assert_eq!(access, LoadOnly);
+    assert!(projected.starts_with("frozen persona\n\n"));
+    assert!(projected.ends_with("\n\nfrozen language"));
+    assert!(projected.contains("`SkillTool("));
+    assert!(!projected.contains("DiscoverSkillsTool"));
+    assert!(!projected.contains(previous));
+
+    let (removed, access) =
+        SkillsMiddleware::project_resumed_identity(&identity, None, None, Full, None).unwrap();
+    assert_eq!(access, SkillToolAccess::None);
+    assert_eq!(removed, "frozen persona\n\nfrozen language");
 }
 
 #[test]

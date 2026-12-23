@@ -30,18 +30,20 @@ pub(super) fn submit_text(submitted: String) {
             text: submitted.clone(),
             attachments: take_pending_attachments(),
             plugin_selections: Vec::new(),
+            quest: None,
         })
     } else {
         crate::kit::submit_request::parse_submit_request(&submitted).map(|request| match request {
             SubmitRequest::AgentText { text, .. } => SubmitRequest::AgentText {
                 // 普通 Quest 可能粘贴缩进的代码，解析命令时的 trim 不能改变原稿。
-                text: if quest::enabled() && !is_remote_command(&text) {
+                text: if quest::session_active() && !is_remote_command(&text) {
                     submitted
                 } else {
                     text
                 },
                 attachments: take_pending_attachments(),
                 plugin_selections: Vec::new(),
+                quest: None,
             },
             other => other,
         })
@@ -52,13 +54,17 @@ pub(super) fn submit_text(submitted: String) {
     // AgentText 提交把待提交插件选择一并冻结；控制类请求保留选择给下一次任务。
     let request = match request {
         SubmitRequest::AgentText {
-            text, attachments, ..
+            text,
+            attachments,
+            plugin_selections: _,
+            quest,
         } => SubmitRequest::AgentText {
             text,
             attachments,
             plugin_selections: std::mem::take(
                 &mut *crate::kit::atoms::PENDING_PLUGIN_SELECTIONS.state().write(),
             ),
+            quest,
         },
         other => other,
     };
@@ -112,21 +118,23 @@ where
             text,
             attachments,
             plugin_selections,
+            ..
         } => {
             crate::kit::input_history::push_history(&text);
             crate::kit::input_history::reset_history_cursor();
             let remote = is_remote_command(&text);
+            let guarded = quest::session_active() && !remote;
             // 普通输入和追问共享解析、历史、附件与队列，仅交付正文的任务头不同。
-            let reply = if quest::enabled() && !remote {
+            let reply = if guarded {
                 quest::REPLY.state().read().clone()
             } else {
                 None
             };
-            let wire = (quest::enabled() && !remote).then(|| match &reply {
+            let wire = guarded.then(|| match &reply {
                 Some(target) => target.quote.wire(&text),
                 None => quest::new_prompt(&text),
             });
-            let new_quest = if quest::enabled() && !remote && reply.is_none() {
+            let new_quest = if guarded && reply.is_none() {
                 wire.as_deref().and_then(|encoded| {
                     let (id, _) = quest::parse_user(encoded)?;
                     let original = quest::user_text(&text, attachments.len());
@@ -135,20 +143,29 @@ where
             } else {
                 None
             };
+            let session = atoms::ACTIVE_SESSION_ID.state().read().clone();
+            let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+            // 以实际生成的 wire 判定模式；用户文本恰好以 [Q...] 开头不算 Quest。
+            let request_mode = (!remote).then(|| quest::QuestRequestMode {
+                session: session.clone(),
+                epoch,
+                quest: wire.is_some(),
+            });
             let target = reply.as_ref().map(|r| (r.session.as_str(), r.epoch));
             let action = match &reply {
                 Some(r) => QuestAction::Reply(r.quote.id.clone()),
                 None => match new_quest {
                     Some(quote) => QuestAction::New {
-                        session: atoms::ACTIVE_SESSION_ID.state().read().clone(),
-                        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+                        session,
+                        epoch,
                         quote,
                     },
                     None => QuestAction::None,
                 },
             };
             let input = BufferedInput::with_attachments(text, attachments)
-                .with_plugin_selections(plugin_selections);
+                .with_plugin_selections(plugin_selections)
+                .with_quest_mode(request_mode);
             if let Err(error) = route_text(input, wire, remote, is_loading, target, |request| {
                 send_request(request);
                 Ok(())
@@ -178,14 +195,14 @@ const BUFFER_LIMIT: usize = 32;
 
 fn quest_buffer_full(is_loading: bool) -> bool {
     is_loading
-        && quest::enabled()
+        && quest::session_active()
         && !steer_state::is_enabled()
         && INPUT_BUFFER.state().read().len() >= BUFFER_LIMIT
 }
 
 /// 旧 Host 没有独立 original_draft。排队预览和零产出回滚都要先脱去协议头。
 pub(super) fn legacy_draft(text: &str) -> &str {
-    if quest::enabled()
+    if quest::session_active()
         && let Some((_, body)) = quest::parse_user(text)
     {
         body
@@ -208,6 +225,7 @@ fn route_text(
         text,
         attachments,
         plugin_selections,
+        quest,
     } = input;
     if steer_state::is_enabled() && !remote {
         return steer_state::enqueue(
@@ -216,18 +234,20 @@ fn route_text(
             plugin_selections,
             wire.as_deref(),
             target,
+            quest,
         );
     }
     let text = wire.unwrap_or(text);
     if is_loading {
         let input_buffer = INPUT_BUFFER.state();
         let mut guard = input_buffer.write();
-        if quest::enabled() && guard.len() >= BUFFER_LIMIT {
+        if quest::session_active() && guard.len() >= BUFFER_LIMIT {
             return Err(i18n::tr("quest-queue-full"));
         }
         guard.push_back(
             BufferedInput::with_attachments(text, attachments)
-                .with_plugin_selections(plugin_selections),
+                .with_plugin_selections(plugin_selections)
+                .with_quest_mode(quest),
         );
         while guard.len() > BUFFER_LIMIT {
             guard.pop_front();
@@ -239,6 +259,7 @@ fn route_text(
         text,
         attachments,
         plugin_selections,
+        quest,
     })
 }
 
@@ -250,7 +271,7 @@ fn route_text(
 /// 同路，否则两条提交路径会各自漂移（附件消费、steer 阻断、历史记录任一处
 /// 不一致都会变成静默行为差异）。
 pub(super) fn commit_input(state: State<TextAreaState>) {
-    if quest::enabled() && quest::reply_switching() {
+    if quest::session_active() && quest::reply_switching() {
         return;
     }
     super::exit_entry_focus_on_edit();
@@ -310,7 +331,7 @@ pub(super) fn commit_block_reason(text: &str) -> Option<CommitBlock> {
     }
     // 追问必须仍指向当前可执行会话。切换、断连时保留整份输入，
     // 不允许把过期目标静默降为新任务。命令仍按 Chat 自己的规则提交。
-    if quest::enabled()
+    if quest::session_active()
         && !is_remote_command(text)
         && let Some(target) = quest::REPLY.state().read().as_ref()
     {
@@ -353,6 +374,7 @@ pub(super) fn handle_commit_block(blocked: CommitBlock, text: &str) {
                     text: text.to_owned(),
                     attachments: Vec::new(),
                     plugin_selections: Vec::new(),
+                    quest: None,
                 },
             );
         }
@@ -421,6 +443,8 @@ pub(crate) fn send_local_user_bubble(
     attachments: &[crate::kit::atoms::PendingAttachment],
 ) {
     use crate::kit::acp_types::AcpEventData;
+    // 未判定模式下的实时气泡不参与历史推断，避免首请求提前固定 beta。
+    crate::kit::quest::note_live_submission(text);
     // 气泡一旦出现，图片就应该能画：载荷在此刻登记进上传仓库（视图模型只留摘要）。
     crate::kit::steer_state::retain_attachment_uploads(attachments);
     if let Some(tx) = local_event_tx() {

@@ -683,14 +683,13 @@ pub async fn run_kit_fullscreen(
                             .load_startup_session(&id, &cwd_for_restore, None)
                             .await
                         {
-                            Ok(_) => {
-                                // 会话可能确实为空：留出充足的投影窗口（慢盘的大页也
-                                // 可能晚于 RPC 响应落地），仍未出现内容才回到欢迎页。
-                                tokio::spawn(async {
+                            Ok(restored_session) => {
+                                // 超时任务绑定创建时的 (session, epoch)：期间切换/重载后
+                                // 不得改写新会话，也不得清掉新会话的 SESSION_RESTORING。
+                                let restored_epoch = atoms::BRIDGE_RESET_COUNTER.get();
+                                tokio::spawn(async move {
                                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                                    if atoms::VIEW_MODELS.state().read().items.is_empty() {
-                                        atoms::SESSION_RESTORING.set(false);
-                                    }
+                                    apply_restore_timeout(&restored_session, restored_epoch);
                                 });
                             }
                             Err(e) => {
@@ -901,3 +900,15 @@ fn build_snapshot_source(
 #[cfg(test)]
 #[path = "entry_setup_test.rs"]
 mod setup_tests;
+
+/// 启动恢复 3 秒超时只对捕获的 `(session, epoch)` 生效；视图非空时保留等待。
+pub(crate) fn apply_restore_timeout(restored_session: &str, restored_epoch: u64) {
+    let current_session = atoms::ACTIVE_SESSION_ID.state().read().clone();
+    if current_session != restored_session || atoms::BRIDGE_RESET_COUNTER.get() != restored_epoch {
+        return;
+    }
+    if atoms::VIEW_MODELS.state().read().items.is_empty() {
+        atoms::SESSION_RESTORING.set(false);
+        crate::kit::quest::mark_history_timeout(restored_session, restored_epoch);
+    }
+}

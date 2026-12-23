@@ -600,6 +600,7 @@ impl HistoryV2Window {
             snapshot_token: self.snapshot_token.clone(),
             read_ticket: self.read_ticket.clone(),
             view_epoch: self.paging.view_epoch,
+            bridge_epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         }
     }
 

@@ -1707,3 +1707,6 @@ quest-storage-error = Could not access Quest preferences
 quest-send-error = Could not send reply
 quest-read-only = Session is not ready for execution. Your reply was kept.
 quest-queue-full = The pending queue is full. Your draft was kept.
+quest-loading-tools = Running tool · { $tool }
+quest-loading-answer = Generating reply…
+quest-loading-thinking = Thinking…

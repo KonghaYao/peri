@@ -327,6 +327,8 @@ pub struct BufferedInput {
     pub text: String,
     pub attachments: Vec<PendingAttachment>,
     pub plugin_selections: Vec<peri_acp_types::session::PluginSelection>,
+    /// 入队时冻结的 Quest 模式判定；沿缓冲重放交给 consumer 确认。
+    pub quest: Option<crate::kit::quest::QuestRequestMode>,
 }
 
 impl BufferedInput {
@@ -337,6 +339,7 @@ impl BufferedInput {
             text: text.into(),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: None,
         }
     }
 
@@ -347,6 +350,7 @@ impl BufferedInput {
             text: text.into(),
             attachments,
             plugin_selections: Vec::new(),
+            quest: None,
         }
     }
 
@@ -357,6 +361,13 @@ impl BufferedInput {
         plugin_selections: Vec<peri_acp_types::session::PluginSelection>,
     ) -> Self {
         self.plugin_selections = plugin_selections;
+        self
+    }
+
+    /// 冻结提交时的 Quest 模式判定，等待 consumer 确认受理后再固定。
+    #[must_use]
+    pub fn with_quest_mode(mut self, quest: Option<crate::kit::quest::QuestRequestMode>) -> Self {
+        self.quest = quest;
         self
     }
 }
@@ -491,7 +502,38 @@ pub static TODO_ITEMS: AtomStatic<Vec<crate::kit::message_area::TodoItem>> =
 /// TUI 消费的 Quest 开关（beta `quest-mode`，默认关闭；启动时读取一次）。
 ///
 /// 启动时由 `kit::entry` 读取配置写入一次，无热重载；关闭时保持 Chat。
+/// 它只作为新会话默认值；已有会话的模式见 [`SESSION_QUEST_MODE`]。
 pub static QUEST_MODE: AtomStatic<bool> = AtomStatic::new(|| false);
+
+/// 当前会话固定的 Quest 模式；`session + epoch` 不匹配时失效。
+///
+/// `mode=None` 表示本会话尚未判定，仍按启动 beta 临时显示，等待历史推断或
+/// 首个被接受的请求；`history_ready=false` 表示恢复会话的历史尚未权威完成，
+/// 此时不能用 beta 回退结果落盘或固定模式。`history_partial=true` 表示已接纳
+/// 部分历史页但尚未到达起点，只允许临时 pin。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionQuestMode {
+    pub session: String,
+    pub epoch: u64,
+    pub mode: Option<bool>,
+    /// 仅表示“由请求临时固定，仍可被真实历史证据覆盖”。
+    pub mode_provisional: bool,
+    /// 历史已权威完整（含确认空历史/无可见用户消息）。
+    pub history_ready: bool,
+    /// 历史页/加载已开始或已接纳部分页，但尚未完整；仅允许临时 pin。
+    pub history_partial: bool,
+    /// 启动恢复 3 秒等待超时；仅允许临时 pin，不代表历史为空。
+    pub history_timeout: bool,
+    /// 恢复历史未到达期间首个已受理请求的 wire 判定；历史确认为空时再固定。
+    pub pending_request: Option<bool>,
+    /// 未判定会话中已提交、但可能尚未被历史覆盖的本地用户文本；历史推断跳过它们。
+    pub pending_live: Vec<String>,
+    /// 客户端为一次 V1 回放发出的 loadGeneration；host 完成通知回显后比对。
+    pub pending_load_generation: Option<String>,
+}
+
+pub static SESSION_QUEST_MODE: AtomStatic<SessionQuestMode> =
+    AtomStatic::new(SessionQuestMode::default);
 
 pub static OPEN_PANELS: AtomStatic<Vec<PanelKind>> = AtomStatic::new(Vec::new);
 pub static ACTIVE_PANEL: AtomStatic<Option<PanelKind>> = AtomStatic::new(|| None);

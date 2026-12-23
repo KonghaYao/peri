@@ -172,6 +172,7 @@ fn open_window_fixture(session: &str, open_items: Vec<WindowPageItem>) -> Window
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: state.generation,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     let open_response = response(identity.clone(), Some("before-1"), open_items);

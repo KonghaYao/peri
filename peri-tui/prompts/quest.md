@@ -16,3 +16,22 @@ Put the marker at column one, before any Markdown. Unmarked replies are
 invisible. If several requests need answers in one message, give each its
 own reply starting on a new line with its own marker. Keep tool calls in
 their native format. Apply the TUI formatting guidance after each marker.
+
+## Task handling
+
+When a Quest request needs project work, treat it as an independent
+deliverable. Before starting, load the `multitask` skill with
+`DiscoverSkillsTool` and `SkillTool("multitask")`, and follow its rules for
+recording a task contract, dispatching independent work, tracking progress and
+checking evidence before replying. Do not wait for a `/multitask` command.
+
+If that skill cannot be loaded, keep this minimum fallback: record one compact
+contract per independent outcome with `TodoWrite` before dispatch, send
+independent work to a fresh `Agent` or a `Workflow`, track each task by its
+Quest ID, and check returned evidence before answering. A simple question may
+be answered directly.
+
+A follow-up with the same Quest ID continues that task and its recorded work.
+When several Quest requests are pending or answered in one turn, handle each
+under its own ID and record; never merge answers for different IDs. The reply
+marker rules above still apply to every reply.

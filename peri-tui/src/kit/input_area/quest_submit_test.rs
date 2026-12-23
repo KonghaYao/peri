@@ -43,6 +43,23 @@ fn target(quote: &quest::Quote) {
     }));
 }
 
+fn marker_quest(session: &str) -> Option<bool> {
+    let path = crate::kit::quest::session::mark_path(&dirs::home_dir()?, session);
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.contains("\"quest\":true"))
+}
+
+fn user_history(text: &str) -> crate::kit::atoms::ViewModelsSnapshot {
+    crate::kit::atoms::ViewModelsSnapshot {
+        items: im::Vector::from(vec![
+            crate::kit::tui_render_unit::TuiRenderUnit::TuiUserBubble(
+                crate::kit::tui_render_unit::TuiUserBubble::new(text.to_owned()),
+            ),
+        ]),
+        generation: 1,
+    }
+}
+
 fn buffer_text(buffer: &ratatui_kit::ratatui::buffer::Buffer) -> String {
     use unicode_width::UnicodeWidthStr;
     (0..buffer.area.height)
@@ -987,6 +1004,338 @@ fn same_input_area_switch_back_restores_unsent_reply_draft() {
                 .expect("应恢复 Q1 回复目标");
             assert_eq!(rebound.quote.id, "Q1");
             assert_eq!(rebound.quote.original, "第一个问题");
+        },
+    );
+}
+
+#[test]
+fn chat_session_skips_wire_even_when_beta_is_on() {
+    isolated("chat_session_skips_wire_even_when_beta_is_on", || {
+        let (tx, mut rx) = unbounded_channel();
+        atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+        let (local, mut bubbles) = unbounded_channel();
+        atoms::install_local_event_tx(local);
+        *atoms::VIEW_MODELS.state().write() = crate::kit::atoms::ViewModelsSnapshot {
+            items: im::Vector::from(vec![
+                crate::kit::tui_render_unit::TuiRenderUnit::TuiUserBubble(
+                    crate::kit::tui_render_unit::TuiUserBubble::new("旧聊天".into()),
+                ),
+            ]),
+            generation: 1,
+        };
+        assert!(quest::enabled());
+        assert!(!quest::session_active());
+        submit_text("你好".into());
+        let SubmitRequest::AgentText {
+            text, quest: mode, ..
+        } = rx.try_recv().expect("普通提交")
+        else {
+            panic!("应下发文本");
+        };
+        assert_eq!(text, "你好");
+        assert!(quest::parse_user(&text).is_none());
+        assert_eq!(
+            mode,
+            Some(quest::QuestRequestMode {
+                session: "s".to_owned(),
+                epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+                quest: false,
+            }),
+            "提交携带实际 wire 判定，等待 consumer 接受"
+        );
+        let AcpEventData::LocalUserBubble { text: visible, .. } =
+            bubbles.try_recv().expect("本地气泡").event
+        else {
+            panic!("不是本地气泡");
+        };
+        assert_eq!(visible, "你好");
+        assert_eq!(quest::NEW_PROMPT.get(), 0);
+        assert!(quest::REPLY.state().read().is_none());
+        assert_eq!(
+            atoms::SESSION_QUEST_MODE.state().read().mode,
+            None,
+            "提交本身不固定模式"
+        );
+        quest::record_request_mode(mode.as_ref().expect("模式判定"), "s");
+        assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, Some(false));
+    });
+}
+
+#[test]
+fn quest_session_keeps_wire_even_when_beta_is_off() {
+    isolated("quest_session_keeps_wire_even_when_beta_is_off", || {
+        quest::apply_quest_mode_beta(false);
+        assert!(!quest::enabled());
+        let (tx, mut rx) = unbounded_channel();
+        atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+        *atoms::VIEW_MODELS.state().write() = crate::kit::atoms::ViewModelsSnapshot {
+            items: im::Vector::from(vec![
+                crate::kit::tui_render_unit::TuiRenderUnit::TuiUserBubble(
+                    crate::kit::tui_render_unit::TuiUserBubble::new("[Q1] 旧任务".into()),
+                ),
+            ]),
+            generation: 1,
+        };
+        assert!(quest::session_active());
+        submit_text("新任务".into());
+        let SubmitRequest::AgentText {
+            text, quest: mode, ..
+        } = rx.try_recv().expect("应下发文本")
+        else {
+            panic!("应下发文本");
+        };
+        let (id, body) = quest::parse_user(&text).expect("Quest 会话仍带信封");
+        assert_ne!(id, "Q1");
+        assert_eq!(body, "新任务");
+        assert_eq!(quest::NEW_PROMPT.get(), 1);
+        assert_eq!(
+            atoms::SESSION_QUEST_MODE.state().read().mode,
+            None,
+            "提交本身不固定模式"
+        );
+        assert_eq!(mode.as_ref().map(|mode| mode.quest), Some(true));
+        quest::record_request_mode(mode.as_ref().expect("模式判定"), "s");
+        assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, Some(true));
+    });
+}
+
+#[test]
+fn remote_command_does_not_decide_session_mode() {
+    isolated("remote_command_does_not_decide_session_mode", || {
+        let (tx, mut rx) = unbounded_channel();
+        atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+        atoms::AVAILABLE_SLASH_COMMANDS.set(vec![SlashCommandEntry {
+            fullname: "compact".into(),
+            level: 1,
+            ..Default::default()
+        }]);
+        assert!(quest::session_active(), "新会话默认沿用启动 beta");
+        submit_text("/compact".into());
+        let SubmitRequest::AgentText {
+            text, quest: mode, ..
+        } = rx.try_recv().expect("命令下发")
+        else {
+            panic!("应下发文本");
+        };
+        assert_eq!(text, "/compact");
+        assert_eq!(mode, None, "远程命令不携带模式判定");
+        assert_eq!(
+            atoms::SESSION_QUEST_MODE.state().read().mode,
+            None,
+            "远程命令不决定会话模式"
+        );
+        quest::apply_quest_mode_beta(false);
+        assert!(!quest::session_active());
+    });
+}
+
+#[test]
+fn restoring_old_quest_session_waits_for_history_before_pinning() {
+    isolated(
+        "restoring_old_quest_session_waits_for_history_before_pinning",
+        || {
+            let (tx, mut rx) = unbounded_channel();
+            atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+            quest::apply_quest_mode_beta(false);
+            crate::kit::session_boundary::project_session_boundary(Some("restored-quest"));
+            assert!(
+                !quest::session_active(),
+                "历史未到、无标记时仅按 beta 临时显示"
+            );
+            submit_text("立即追问".into());
+            let SubmitRequest::AgentText { quest: mode, .. } = rx.try_recv().expect("提交")
+            else {
+                panic!("应下发文本");
+            };
+            let mode = mode.expect("提交携带模式判定");
+            assert!(!mode.quest);
+            assert_eq!(mode.session, "restored-quest");
+            quest::record_request_mode(&mode, "restored-quest");
+            assert_eq!(
+                atoms::SESSION_QUEST_MODE.state().read().mode,
+                None,
+                "历史到达前不得固定 beta 回退"
+            );
+            assert_eq!(marker_quest("restored-quest"), None);
+
+            *atoms::VIEW_MODELS.state().write() = user_history("[Qold] 旧任务");
+            quest::sync_session_mode();
+            assert!(quest::session_active(), "旧 Quest 会话应随历史纠正为 Quest");
+            assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, Some(true));
+            assert_eq!(marker_quest("restored-quest"), Some(true));
+        },
+    );
+}
+
+#[test]
+fn restoring_old_chat_session_beta_on_does_not_pin_provisional_quest() {
+    isolated(
+        "restoring_old_chat_session_beta_on_does_not_pin_provisional_quest",
+        || {
+            let (tx, mut rx) = unbounded_channel();
+            atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+            assert!(quest::enabled());
+            crate::kit::session_boundary::project_session_boundary(Some("restored-chat"));
+            assert!(
+                quest::session_active(),
+                "历史未到、无标记时临时沿用启动 beta"
+            );
+            submit_text("立即聊天".into());
+            let SubmitRequest::AgentText { quest: mode, .. } = rx.try_recv().expect("提交")
+            else {
+                panic!("应下发文本");
+            };
+            let mode = mode.expect("提交携带模式判定");
+            assert!(mode.quest, "实际 wire 仍是临时 Quest 信封");
+            quest::record_request_mode(&mode, "restored-chat");
+            assert_eq!(
+                atoms::SESSION_QUEST_MODE.state().read().mode,
+                None,
+                "历史到达前不得把 beta 回退固定"
+            );
+            assert_eq!(marker_quest("restored-chat"), None);
+
+            *atoms::VIEW_MODELS.state().write() = user_history("旧聊天");
+            quest::sync_session_mode();
+            assert!(!quest::session_active(), "旧 Chat 会话应随历史纠正为 Chat");
+            assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, Some(false));
+            assert_eq!(marker_quest("restored-chat"), Some(false));
+        },
+    );
+}
+
+#[test]
+fn new_session_first_accepted_request_pins_immediately() {
+    isolated(
+        "new_session_first_accepted_request_pins_immediately",
+        || {
+            let (tx, mut rx) = unbounded_channel();
+            atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+            crate::kit::session_boundary::project_session_boundary_new(Some("fresh-session"));
+            quest::apply_quest_mode_beta(false);
+            submit_text("新会话第一句".into());
+            let SubmitRequest::AgentText { quest: mode, .. } = rx.try_recv().expect("提交")
+            else {
+                panic!("应下发文本");
+            };
+            let mode = mode.expect("提交携带模式判定");
+            assert!(!mode.quest);
+            quest::record_request_mode(&mode, "fresh-session");
+            assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, Some(false));
+            assert_eq!(marker_quest("fresh-session"), Some(false));
+        },
+    );
+}
+
+#[test]
+fn chat_first_text_starting_with_quest_marker_is_not_forced_to_quest() {
+    isolated(
+        "chat_first_text_starting_with_quest_marker_is_not_forced_to_quest",
+        || {
+            let (tx, mut rx) = unbounded_channel();
+            atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+            *atoms::VIEW_MODELS.state().write() = user_history("旧聊天");
+            assert!(!quest::session_active());
+            let literal = "[Q1] 这是用户自己的开头";
+            submit_text(literal.into());
+            let SubmitRequest::AgentText {
+                text, quest: mode, ..
+            } = rx.try_recv().expect("提交")
+            else {
+                panic!("应下发文本");
+            };
+            assert_eq!(text, literal, "Chat 不得替用户生成 Quest 信封");
+            assert!(quest::parse_user(&text).is_some(), "文本恰好可被旧判定误认");
+            let mode = mode.expect("提交携带模式判定");
+            assert!(!mode.quest, "模式按实际 wire 是否生成判定");
+            quest::record_request_mode(&mode, "s");
+            assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, Some(false));
+            assert_eq!(marker_quest("s"), Some(false));
+            assert!(!quest::session_active());
+        },
+    );
+}
+
+#[test]
+fn rejected_submission_does_not_pin_or_write_marker() {
+    isolated("rejected_submission_does_not_pin_or_write_marker", || {
+        let (tx, rx) = unbounded_channel::<SubmitRequest>();
+        drop(rx);
+        atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+        submit_text("被本地拒绝".into());
+        assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, None);
+        assert_eq!(marker_quest("s"), None);
+
+        STEERS.state().write().enabled = true;
+        submit_text("没有入队通道".into());
+        assert_eq!(atoms::SESSION_QUEST_MODE.state().read().mode, None);
+        assert_eq!(marker_quest("s"), None);
+        STEERS.state().write().enabled = false;
+    });
+}
+
+#[test]
+fn mode_change_to_chat_clears_quest_composer_state() {
+    isolated("mode_change_to_chat_clears_quest_composer_state", || {
+        crate::i18n::init(Some("zh-CN"));
+        crate::kit::session_boundary::project_session_boundary_new(Some("s"));
+        let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+        let quote = quest::Quote::new("Q1", "旧问题", None);
+        let screen = render_scripted_input(
+            move |frame| match frame {
+                0 => quest::bind_new_quest("s", epoch, quote.clone()),
+                1 => {
+                    assert!(quest::REPLY.state().read().is_some());
+                    quest::DRAFTS.set(["Q2".to_owned()].into_iter().collect());
+                    *atoms::VIEW_MODELS.state().write() = user_history("旧聊天");
+                    quest::sync_session_mode();
+                    atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                }
+                _ => {}
+            },
+            5,
+        );
+        assert!(!quest::session_active());
+        assert!(quest::REPLY.state().read().is_none());
+        assert!(quest::DRAFTS.state().read().is_empty());
+        assert!(!screen.contains("回复 · "), "{screen}");
+    });
+}
+
+#[test]
+fn mode_change_to_quest_clears_stale_chat_state_and_preserves_draft() {
+    isolated(
+        "mode_change_to_quest_clears_stale_chat_state_and_preserves_draft",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            quest::apply_quest_mode_beta(false);
+            crate::kit::session_boundary::project_session_boundary(Some("s"));
+            quest::REPLY.set(Some(quest::ReplyTarget {
+                session: "s".to_owned(),
+                epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+                quote: quest::Quote::new("Q1", "旧问题", None),
+            }));
+            quest::DRAFTS.set(["Q1".to_owned()].into_iter().collect());
+            let screen = render_scripted_input(
+                move |frame| match frame {
+                    0 => {
+                        let restore = atoms::INPUT_RESTORE_TEXT.get_or_init(Default::default);
+                        *restore.lock() = Some("普通草稿".to_owned());
+                        atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                    }
+                    2 => {
+                        *atoms::VIEW_MODELS.state().write() = user_history("[Qold] 旧任务");
+                        quest::sync_session_mode();
+                        atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                    }
+                    _ => {}
+                },
+                6,
+            );
+            assert!(quest::session_active());
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(quest::DRAFTS.state().read().is_empty());
+            assert!(screen.contains("普通草稿"), "{screen}");
         },
     );
 }

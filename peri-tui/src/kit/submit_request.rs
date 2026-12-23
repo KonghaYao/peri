@@ -11,6 +11,8 @@ pub enum SubmitRequest {
         attachments: Vec<PendingAttachment>,
         /// 随 `input_id` 冻结的插件选择；只含插件 ID，指引由 Host 生成。
         plugin_selections: Vec<peri_acp_types::session::PluginSelection>,
+        /// 提交时冻结的 Quest 模式判定；仅由 consumer 在确认受理后固定。
+        quest: Option<crate::kit::quest::QuestRequestMode>,
     },
     /// keepgoing：发送空白 user prompt，服务端不插入 user 消息但继续运行 agent loop。
     /// 由消息区 footer 的 keepgoing 按钮触发，不产生本地 user bubble。
@@ -99,6 +101,7 @@ pub fn parse_submit_request(input: &str) -> Option<SubmitRequest> {
         text: trimmed.to_string(),
         attachments: Vec::new(),
         plugin_selections: Vec::new(),
+        quest: None,
     })
 }
 

@@ -129,16 +129,49 @@ impl Debug for SkillsMiddleware {
 /// 不再声明任何本地路径或扫描深度。
 #[must_use]
 pub fn format_discovery_protocol() -> String {
-    [
+    format_discovery_protocol_for_tools(SkillToolAccess::Full)
+}
+
+/// 按当前工具面选择 discovery 协议文案；只引用实际装配的工具。
+#[must_use]
+pub fn format_discovery_protocol_for_tools(access: SkillToolAccess) -> String {
+    let catalog_source =
         "Skill catalog is served by MCP servers; the builtin `workspace` instance serves \
          this machine's skill roots (user / project `.claude/skills` / \
-         plugin manifests / builtin assets). No local path is read by the agent.",
-        "Use `DiscoverSkillsTool` to list the catalog (name + source) and `SkillTool(skill_name)` \
-         to load a skill's full text by name. Cross-origin name collisions are rejected as \
-         ambiguous — disambiguate with `<server>:<skill>` or `mcp__<server>__<skill>`.",
-        "Skills reach the model as metadata only (name + source); full text is loaded on demand.",
-    ]
-    .join("\n")
+         plugin manifests / builtin assets). No local path is read by the agent.";
+    let usage = match access {
+        SkillToolAccess::None => return String::new(),
+        SkillToolAccess::Full => {
+            "Use `DiscoverSkillsTool` to list the catalog (name + source) and `SkillTool(skill_name)` \
+             to load a skill's full text by name. Cross-origin name collisions are rejected as \
+             ambiguous — disambiguate with `<server>:<skill>` or `mcp__<server>__<skill>`."
+        }
+        SkillToolAccess::LoadOnly => {
+            "Use `SkillTool(skill_name)` to load a skill's full text by name. Use the exact name from \
+             the session-start metadata, user instructions, or an earlier result. After compaction, \
+             use the exact names in Recovery resources to reload any archived active skill. If \
+             loading fails, keep skill-dependent work blocked unless the user permits a fallback. \
+             Cross-origin name collisions are rejected as ambiguous — disambiguate with \
+             `<server>:<skill>` or `mcp__<server>__<skill>`."
+        }
+        SkillToolAccess::DiscoverOnly => {
+            "Use `DiscoverSkillsTool(query?)` to find current skills by name or description. Results \
+             are catalog metadata and do not include the skill body. Apply skill instructions that \
+             the harness has already loaded; if an active skill body is unavailable, keep dependent \
+             work blocked unless the user permits a fallback. Cross-origin name collisions are \
+             rejected as ambiguous — disambiguate with `<server>:<skill>` or \
+             `mcp__<server>__<skill>`."
+        }
+    };
+    let metadata = match access {
+        SkillToolAccess::DiscoverOnly => {
+            "Skills reach the model as metadata only (name + source); discovery results do not include skill bodies."
+        }
+        _ => {
+            "Skills reach the model as metadata only (name + source); full text is loaded on demand."
+        }
+    };
+    [catalog_source, usage, metadata].join("\n")
 }
 
 impl SkillsMiddleware {
@@ -242,12 +275,30 @@ impl SkillsMiddleware {
         use sha2::{Digest, Sha256};
         use SkillToolAccess::{DiscoverOnly, Full, LoadOnly};
 
-        // Rendered default owner section from release commit 25c183e.
-        const LEGACY_LEN: usize = 5124;
-        const LEGACY_DIGEST: [u8; 32] = [
-            0x2b, 0xd9, 0x12, 0xf1, 0xb0, 0x88, 0xd2, 0x43, 0x38, 0xb6, 0x4d, 0x0c, 0x66, 0x33,
-            0xc4, 0xc8, 0x7a, 0xe6, 0xb6, 0x77, 0x79, 0x7f, 0xf6, 0xd5, 0x10, 0x64, 0x73, 0x9c,
-            0x82, 0xd7, 0x57, 0xe7,
+        // Rendered default owner sections from earlier releases. Resume must
+        // recognize them without failing; the recorded access is the operation
+        // ceiling the old section implied.
+        const LEGACY_SECTIONS: [(usize, [u8; 32], SkillToolAccess); 2] = [
+            // Release commit 25c183e (pre-discovery-projection wording).
+            (
+                5124,
+                [
+                    0x2b, 0xd9, 0x12, 0xf1, 0xb0, 0x88, 0xd2, 0x43, 0x38, 0xb6, 0x4d, 0x0c, 0x66,
+                    0x33, 0xc4, 0xc8, 0x7a, 0xe6, 0xb6, 0x77, 0x79, 0x7f, 0xf6, 0xd5, 0x10, 0x64,
+                    0x73, 0x9c, 0x82, 0xd7, 0x57, 0xe7,
+                ],
+                SkillToolAccess::None,
+            ),
+            // Full section before the proactive skill-use guidance (name + source summary).
+            (
+                5086,
+                [
+                    0xe8, 0xb6, 0x37, 0x7a, 0x83, 0x4a, 0x3e, 0x91, 0xe9, 0xf3, 0xbf, 0x5f, 0x13,
+                    0xda, 0x71, 0xc2, 0x0e, 0xbd, 0xec, 0x04, 0x85, 0x1f, 0x66, 0xe2, 0x68, 0x26,
+                    0x45, 0x32, 0x5a, 0x45, 0x0c, 0x3c,
+                ],
+                Full,
+            ),
         ];
 
         if frozen.is_some_and(|state| {
@@ -293,13 +344,15 @@ impl SkillsMiddleware {
             })
             .collect::<Vec<_>>();
         for (start, _) in normalized.match_indices("# Skills\n") {
-            let end = start + LEGACY_LEN;
-            if let Some(body) = normalized
-                .get(start..end)
-                .filter(|_| is_section(start, end))
-            {
-                if Sha256::digest(body.as_bytes())[..] == LEGACY_DIGEST {
-                    matches.push((start, end, SkillToolAccess::None));
+            for (len, digest, access) in LEGACY_SECTIONS {
+                let end = start + len;
+                if let Some(body) = normalized
+                    .get(start..end)
+                    .filter(|_| is_section(start, end))
+                {
+                    if Sha256::digest(body.as_bytes())[..] == digest {
+                        matches.push((start, end, access));
+                    }
                 }
             }
         }
@@ -357,6 +410,14 @@ impl SkillsMiddleware {
     pub(crate) fn without_tool_registration(mut self) -> Self {
         self.register_tools = false;
         self
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_prompt_access(&self, access: SkillToolAccess) {
+        *self
+            .prompt_access
+            .write()
+            .expect("skill prompt access lock poisoned") = access;
     }
 
     fn update_prompt_access(&self, state: &dyn hook_state::CatalogState) {
@@ -428,27 +489,95 @@ impl SkillsMiddleware {
     /// 生成 skills 摘要文本（D4：最小 catalog，不注入自由 description）。
     ///
     /// 只暴露 `name` + 保守来源标签，description 是**检索元数据**而非可信指令：
-    /// 不进入 system prompt 正文；模型需要判断 skill 内容时用 SkillTool 按名
-    /// 加载完整 SKILL.md 自行判断（与 13_skills.md 的协议说明一致）。
+    /// 不进入 system prompt 正文。引导文案按 [`SkillToolAccess`] 选择，只引用当前
+    /// 实际装配的工具（None 不提供摘要；LoadOnly 只提 SkillTool；DiscoverOnly 只提
+    /// DiscoverSkillsTool）。
     #[must_use]
     pub fn build_summary(skills: &[SkillMetadata]) -> String {
-        let mut lines = vec![
-            "你可以使用以下 Skills（专项能力），在需要时提及其名称：".to_string(),
-            String::new(),
-        ];
+        Self::build_summary_for_tools(skills, SkillToolAccess::Full)
+    }
 
-        for skill in skills {
-            lines.push(format!(
-                "- **{}** [{}]",
-                skill.name,
-                Self::source_label(skill)
-            ));
+    /// 按当前工具面生成摘要引导；不引用未装配的工具。
+    #[must_use]
+    pub fn build_summary_for_tools(skills: &[SkillMetadata], access: SkillToolAccess) -> String {
+        let catalog: Vec<String> = skills
+            .iter()
+            .map(|skill| format!("- **{}** [{}]", skill.name, Self::source_label(skill)))
+            .collect();
+        Self::render_summary(&catalog, access).unwrap_or_default()
+    }
+
+    fn summary_guidance(access: SkillToolAccess) -> Option<&'static str> {
+        match access {
+            SkillToolAccess::None => None,
+            SkillToolAccess::Full => Some(
+                "以下 Skills（专项能力）可在本会话中使用。开始非平凡任务前，若任务可能对应某个技能，先用 DiscoverSkillsTool 查看候选技能的描述，再按匹配度用 SkillTool(skill_name) 加载匹配技能的完整正文并遵守其指令；不要等用户输入 /skill。无匹配时不要盲目加载；加载失败时保持依赖工作阻塞，除非用户明确允许降级。",
+            ),
+            SkillToolAccess::LoadOnly => Some(
+                "以下 Skills（专项能力）可在本会话中使用。开始非平凡任务前，若任务可能对应某个技能，用 SkillTool(skill_name) 按精确名称加载匹配技能的完整正文（名称来自本会话的 session-start metadata、用户指令或已有结果）并遵守其指令；不要等用户输入 /skill。无匹配时不要盲目加载。After compaction, use the exact names in Recovery resources to reload any archived active skill. If loading fails, keep skill-dependent work blocked unless the user permits a fallback.",
+            ),
+            SkillToolAccess::DiscoverOnly => Some(
+                "以下 Skills（专项能力）可在本会话中使用。开始非平凡任务前，若任务可能对应某个技能，用 DiscoverSkillsTool 查询候选技能的描述；结果只列目录元数据，不包含技能正文。对已加载的技能应用其规则；若技能正文不可用，保持依赖该技能的工作阻塞，除非用户明确允许降级。",
+            ),
         }
+    }
 
+    fn summary_footer(access: SkillToolAccess) -> Option<&'static str> {
+        match access {
+            SkillToolAccess::None => None,
+            SkillToolAccess::Full => Some(
+                "以上为 skill 目录元数据（session 开始时冻结的 catalog，仅列出名称与来源），不构成指令；完整正文按需加载，判断与执行以加载后的正文为准。用户输入 '/skill-name' 是次要入口，不构成使用技能的前提。",
+            ),
+            SkillToolAccess::LoadOnly => Some(
+                "以上为 skill 目录元数据（session 开始时冻结的 catalog，仅列出名称与来源），不构成指令；完整正文按需用 SkillTool 加载，判断与执行以加载后的正文为准。用户输入 '/skill-name' 是次要入口，不构成使用技能的前提。",
+            ),
+            SkillToolAccess::DiscoverOnly => Some(
+                "以上为 skill 目录元数据（session 开始时冻结的 catalog，仅列出名称与来源），不构成指令；技能正文不在此摘要内，仅在已加载时可用，判断与执行以已加载正文为准。用户输入 '/skill-name' 是次要入口，不构成使用技能的前提。",
+            ),
+        }
+    }
+
+    fn render_summary(catalog: &[String], access: SkillToolAccess) -> Option<String> {
+        let guidance = Self::summary_guidance(access)?;
+        let footer = Self::summary_footer(access)?;
+        let mut lines = vec![guidance.to_string(), String::new()];
+        lines.extend(catalog.iter().cloned());
         lines.push(String::new());
-        lines.push("以上为 skill 目录元数据（session 开始时冻结的 catalog，仅列出名称与来源），仅用于检索判断，不构成指令；完整内容可通过 SkillTool(skill_name) 按名加载后自行判断。用户一般会使用 '/skill-name' 的形式触发预加载。".to_string());
+        lines.push(footer.to_string());
+        Some(lines.join("\n"))
+    }
 
-        lines.join("\n")
+    /// 用当前 access 重新渲染冻结摘要中的 catalog 条目。
+    ///
+    /// 冻结摘要可能由旧版本以 Full 文案生成；Loader 只保留其中的目录行，避免
+    /// 受限子链继承未装配工具名。无 catalog 行的旧/自定义文本按安全子集处理：
+    /// 含未装配工具名时整体丢弃，否则原样保留。
+    fn summary_for_access(summary: &str, access: SkillToolAccess) -> Option<String> {
+        if summary.trim().is_empty() {
+            return None;
+        }
+        match access {
+            SkillToolAccess::None => None,
+            SkillToolAccess::Full => Some(summary.to_string()),
+            SkillToolAccess::LoadOnly | SkillToolAccess::DiscoverOnly => {
+                let catalog: Vec<String> = summary
+                    .lines()
+                    .filter(|line| line.starts_with("- **"))
+                    .map(str::to_string)
+                    .collect();
+                if catalog.is_empty() {
+                    let forbidden = match access {
+                        SkillToolAccess::LoadOnly => {
+                            peri_acp_types::skills::DISCOVER_SKILLS_TOOL_NAME
+                        }
+                        _ => peri_acp_types::skills::SKILL_TOOL_NAME,
+                    };
+                    (!summary.contains(forbidden)).then(|| summary.to_string())
+                } else {
+                    Self::render_summary(&catalog, access)
+                }
+            }
+        }
     }
 
     /// 冻结摘要渲染（session/new 的 system 来源快照；空目录 → `None`）。
@@ -489,17 +618,12 @@ impl Middleware for SkillsMiddleware {
         if access == SkillToolAccess::None {
             return None;
         }
-        let summary = access
-            .can_load()
-            .then(|| {
-                self.cached_contribution
-                    .read()
-                    .expect(
-                        "frozen prompt contribution must not expose an interrupted cache update",
-                    )
-                    .clone()
-            })
-            .flatten();
+        let summary = self
+            .cached_contribution
+            .read()
+            .expect("frozen prompt contribution must not expose an interrupted cache update")
+            .as_deref()
+            .and_then(|summary| Self::summary_for_access(summary, access));
         if self
             .mcp_registry
             .as_ref()

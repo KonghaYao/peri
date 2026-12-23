@@ -72,6 +72,25 @@ fn skill_tool_metadata_is_stable() {
     assert!(tool
         .description()
         .contains("Load the full content of a skill"));
+    assert!(
+        tool.description().contains("non-trivial task")
+            && tool.description().contains("follow its instructions"),
+        "SkillTool 描述应给出匹配后加载并遵守的触发条件: {}",
+        tool.description()
+    );
+    assert!(
+        !tool
+            .description()
+            .contains("a skill mentioned in the system prompt"),
+        "SkillTool 触发条件不得限死在 system prompt mention: {}",
+        tool.description()
+    );
+    let declaration = tool.prompt_declaration().expect("prompt declaration");
+    assert!(declaration.contains("`{{name}}`") && declaration.contains("{{title}}"));
+    assert!(
+        declaration.contains("non-trivial task") && declaration.contains("matches a skill"),
+        "SkillTool 声明应包含触发时机: {declaration}"
+    );
     let params = tool.parameters();
     assert_eq!(params["required"], json!(["skill_name"]));
 }
@@ -82,7 +101,46 @@ fn discover_tool_metadata_is_stable() {
     assert_eq!(tool.name(), "DiscoverSkillsTool");
     assert!(tool.is_direct());
     assert_eq!(tool.namespace(), Some("skills"));
+    assert!(
+        tool.description().contains("non-trivial task")
+            && tool.description().contains("matching skill exists"),
+        "DiscoverSkillsTool 描述应给出任务前检查时机: {}",
+        tool.description()
+    );
+    let declaration = tool.prompt_declaration().expect("prompt declaration");
+    assert!(declaration.contains("`{{name}}`") && declaration.contains("{{title}}"));
+    assert!(
+        declaration.contains("non-trivial task") && declaration.contains("whether a skill matches"),
+        "DiscoverSkillsTool 声明应包含触发时机: {declaration}"
+    );
     assert!(tool.parameters()["required"] == json!([]));
+}
+
+#[test]
+fn skill_tool_descriptions_do_not_reference_each_other() {
+    let skill = SkillTool::new(None);
+    let skill_docs = [
+        skill.description().to_string(),
+        skill.prompt_declaration().expect("skill declaration"),
+    ];
+    for doc in skill_docs {
+        assert!(
+            !doc.contains("DiscoverSkillsTool"),
+            "SkillTool 文案不得引用未装配的 DiscoverSkillsTool: {doc}"
+        );
+    }
+
+    let discover = DiscoverSkillsTool::new(None);
+    let discover_docs = [
+        discover.description().to_string(),
+        discover.prompt_declaration().expect("discover declaration"),
+    ];
+    for doc in discover_docs {
+        assert!(
+            !doc.contains("SkillTool"),
+            "DiscoverSkillsTool 文案不得引用未装配的 SkillTool: {doc}"
+        );
+    }
 }
 
 // ─── 查找语义（调用时读取 registry 投影）────────────────────────────────────

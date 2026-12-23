@@ -202,6 +202,7 @@ pub fn SessionColumn(
 ) -> impl Into<AnyElement<'static>> {
     let acp = hooks.use_atom(&atoms::ACP_STATE);
     let active_panel = hooks.use_atom(&atoms::ACTIVE_PANEL);
+    let _session_quest_mode = hooks.use_atom(&atoms::SESSION_QUEST_MODE);
 
     let loading = acp.read().is_loading;
     let panel_open = active_panel.read().is_some();
@@ -232,7 +233,7 @@ pub fn SessionColumn(
             // [§3.1] 居中带在 draw 期收窄：组件自身 hooks（MsgAreaTracker /
             // AreaTracker）与渲染共用同一带矩形。
             CenterBand(grid: grid) {
-                { Some(if crate::kit::quest::enabled() {
+                { Some(if crate::kit::quest::session_active() {
                     element!(QuestArea(grid: grid)).into_any()
                 } else {
                     element!(MessageArea(grid: grid)).into_any()

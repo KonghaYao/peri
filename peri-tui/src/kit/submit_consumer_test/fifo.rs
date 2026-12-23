@@ -29,6 +29,7 @@ async fn test_drained_input_buffer_prompts_preserve_fifo() {
             text: format!("m{index}"),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: None,
         })
         .expect("drained input buffer prompts preserve fifo: fixture channel must deliver its expected message");
     }
@@ -68,6 +69,7 @@ async fn test_failed_prompt_does_not_block_following_prompts() {
             text: format!("m{index}"),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: None,
         })
         .expect("failed prompt does not block following prompts: fixture channel must deliver its expected message");
     }
@@ -113,6 +115,7 @@ async fn test_pending_prompt_blocks_same_session_successor() {
             text: format!("m{index}"),
             attachments: Vec::new(),
             plugin_selections: Vec::new(),
+            quest: None,
         })
         .expect("pending prompt blocks same session successor: fixture channel must deliver its expected message");
     }
@@ -153,6 +156,7 @@ async fn test_pending_prompt_does_not_block_another_session() {
         text: "a".to_string(),
         attachments: Vec::new(),
         plugin_selections: Vec::new(),
+        quest: None,
     })
     .expect("pending prompt does not block another session: fixture channel must deliver its expected message");
     let (first_id, first_session, first_text) = super::support::expect_prompt(&server).await;
@@ -165,6 +169,7 @@ async fn test_pending_prompt_does_not_block_another_session() {
         text: "b".to_string(),
         attachments: Vec::new(),
         plugin_selections: Vec::new(),
+        quest: None,
     })
     .expect("pending prompt does not block another session: fixture channel must deliver its expected message");
     let (second_id, second_session, second_text) = tokio::time::timeout(

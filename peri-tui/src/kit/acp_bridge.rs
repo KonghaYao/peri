@@ -640,6 +640,10 @@ fn spawn_acp_bridge_inner(
                                     crate::kit::history_page_consumer::abandon_window_request(
                                         &context.request_id,
                                     );
+                                    crate::kit::quest::mark_history_partial(
+                                        &context.session_id,
+                                        context.epoch,
+                                    );
                                 }
                                 tracing::debug!(
                                     event_sid = %epoch_event.active_session_id,
@@ -684,6 +688,14 @@ fn spawn_acp_bridge_inner(
                                 }
                             }
                             let event = epoch_event.event;
+                            let history_loaded = match &event {
+                                AcpEventData::HistoryLoadCompleted {
+                                    session_id,
+                                    epoch,
+                                    load_generation,
+                                } => Some((session_id.clone(), *epoch, load_generation.clone())),
+                                _ => None,
+                            };
 
                             let intent = acp_events::dispatch_trusted_structured_for_bridge(
                                 &mut state,
@@ -696,6 +708,20 @@ fn spawn_acp_bridge_inner(
                                 }
                             }
                             scheduler.accept(intent, &mut state);
+                            if let Some((session_id, epoch, load_generation)) = history_loaded {
+                                match (epoch, load_generation) {
+                                    (Some(epoch), _) => {
+                                        crate::kit::quest::complete_history_load(&session_id, epoch);
+                                    }
+                                    (None, Some(generation)) => {
+                                        crate::kit::quest::complete_history_load_generation(
+                                            &session_id,
+                                            &generation,
+                                        );
+                                    }
+                                    (None, None) => {}
+                                }
+                            }
 
                             if let Some(tx) = &observed {
                                 let _ = tx.send(true);
@@ -709,7 +735,7 @@ fn spawn_acp_bridge_inner(
 }
 
 #[cfg(test)]
-fn spawn_acp_bridge_observed(
+pub(crate) fn spawn_acp_bridge_observed(
     rx: mpsc::Receiver<AcpEventWithEpoch>,
     shutdown: CancellationToken,
     observed: mpsc::UnboundedSender<bool>,

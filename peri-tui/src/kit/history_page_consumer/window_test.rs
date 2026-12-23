@@ -325,6 +325,43 @@ fn empty_page_releases_reservation_without_pending_merge() {
 
 #[test]
 #[serial]
+fn accepted_empty_initial_open_clears_rollback_state_after_publish() {
+    let _guard = reset_atoms();
+    {
+        let handle = atoms::HISTORY_WINDOW_PAGING.state();
+        let mut state = handle.write();
+        state.identity = None;
+        state.read_ticket = None;
+        state.before_cursor = None;
+        state.after_cursor = None;
+    }
+    let request = super::build_window_open_request(WindowDirection::Before);
+    let in_flight = granted(&request);
+    let request_id = in_flight.context.request_id.clone();
+    let mut response = page_response("snap-1", 0);
+    response.before_cursor = None;
+    assert_eq!(
+        super::settle_window_response(&in_flight, &response),
+        WindowSettlement::AcceptedEmpty
+    );
+    {
+        let state = atoms::HISTORY_WINDOW_PAGING.state().read().clone();
+        assert!(state.last_settled_was_initial_open);
+        assert!(state.has_pending_initial_open_rollback());
+    }
+    // 空页不进入 pending_merge；发布确认仍需清掉回滚快照。
+    assert_eq!(super::finish_window_merge(&request_id), 0);
+    let state = atoms::HISTORY_WINDOW_PAGING.state().read().clone();
+    assert!(!state.last_settled_was_initial_open);
+    assert!(!state.has_pending_initial_open_rollback());
+    assert_eq!(
+        state.identity.as_ref().map(|i| i.snapshot_token.as_str()),
+        Some("snap-1")
+    );
+}
+
+#[test]
+#[serial]
 fn reopen_required_enters_degraded_and_retry_uses_open_not_full_load() {
     let _guard = reset_atoms();
     let request = page_request();
@@ -672,6 +709,7 @@ fn reservation_budget_rejects_before_request_dispatch() {
             placement: WindowPagePlacement::Tail,
             is_open: false,
             display_generation: 0,
+            epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
             gap: None,
         },
         cursor: crate::kit::history_paging::WindowPageCursor::Before("c".into()),

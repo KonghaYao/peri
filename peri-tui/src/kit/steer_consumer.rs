@@ -435,10 +435,22 @@ async fn admit(
     {
         return Err(AcpError::new(-32603, "user input session changed during receipt").into());
     }
-    STEERS.state().write().settle(command, receipt);
+    let quest_mode = {
+        let atom = STEERS.state();
+        let mut state = atom.write();
+        let mode = state.take_quest_mode(&command.command_id);
+        state.settle(command, receipt);
+        mode
+    };
+    if let Some(mode) = quest_mode {
+        crate::kit::quest::record_request_mode(&mode, &command.session_id);
+    }
     Ok(AdmitOutcome::Submitted)
 }
 
+#[cfg(test)]
+#[path = "steer_consumer_quest_test.rs"]
+mod quest_tests;
 #[cfg(test)]
 #[path = "steer_consumer_test.rs"]
 mod tests;

@@ -51,6 +51,7 @@ pub(crate) fn submit_body(
             snapshot_token: binding.snapshot_token.clone(),
             read_ticket: binding.read_ticket.clone(),
             view_epoch: 0,
+            bridge_epoch: atoms::BRIDGE_RESET_COUNTER.get(),
         },
         body_key: String::new(),
         body_ref: binding.body_ref.clone(),

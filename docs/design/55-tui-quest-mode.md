@@ -6,7 +6,11 @@ Quest 使用 beta `quest-mode` 开启，默认关闭，启动仍显示 Chat。�
 {"config":{"betas":{"quest-mode":true}}}
 ```
 
-该开关在客户端启动时读取一次：在 `/config` 切换或修改 settings 后，需重启客户端并新建会话生效，首次使用请新建会话。工作区显式 `false` 可覆盖全局 `true`，未配置或 `false` 时保持 Chat。点击顶部「Chat」可查看同一会话的原始消息、标记和工具记录。点击「Quest」切回任务列表或阅读位置。切到 Chat 会取消当前回复目标；筛选和阅读位置保留，未发出的追问作为该任务的暂存草稿保留，底部输入框恢复新任务草稿。在这个会话中，从 Chat 提交普通消息也会创建 Quest。要关闭 Quest 标记，可在 `/config` 关闭 `quest-mode` 或将其删除/设为 `false`，重启客户端后用 `mise run dev` 新建普通 Chat 会话。指令在会话创建时冻结，恢复旧会话不会更新提示词。
+该开关在客户端启动时读取一次，作为**新会话**的默认模式：在 `/config` 切换或修改 settings 后，需重启客户端并新建会话才会采用新的默认；首次使用请新建会话。工作区显式 `false` 可覆盖全局 `true`，未配置或 `false` 时新会话默认 Chat。会话模式由该会话首个经 consumer 确认受理的普通用户请求是否实际生成 Quest 信封固定（远程命令不参与判定；以实际生成的 `wire` 为准，不按输入文本是否以 `[Q…]` 开头粗判），并在进程内状态与本地标记 `~/.peri/quest-sessions/<会话 ID 的 SHA-256>.json`（仅含 `{"quest":true|false}`）中记录。固定与落盘发生在 consumer 确认受理之后（submit consumer 在 prompt RPC 成功后、steer consumer 在入队确认后）；本地拒绝、空 prompt、准入取消或 RPC 失败都不固定也不写标记。首个被受理请求前的新会话沿用启动 beta，`mode=None` 未判定时临时按启动 beta 显示。此后这个会话的消息区选择、输入信封、排队与错误提示都跟随会话模式，不再随 beta 变化；UI 与 composer 订阅会话模式，模式从临时 beta 变为历史推断值时会重渲染并清理/恢复对应草稿与 reply target。会话边界在发布新 session/epoch 前先预读本地标记并撤下旧历史与视图，避免旧会话历史参与新会话推断；`session_active()` 是纯读取，固定与落盘的写入只发生在非渲染同步路径（`sync_session_mode` 或 consumer 受理）。恢复旧会话先读本地标记，缺失且历史尚未权威到达（或 `SESSION_RESTORING`）时先沿用启动 beta，但不把该回退值固定或落盘；实时提交气泡记入 `pending_live`，历史推断跳过它们以免提前固定。V1 默认（非窗口）路径的历史由 host 在全部回放通知之后、`session/resume` 响应之前发送 `peri/history_load_completed`（携带 `sessionId` 与 `loadGeneration`），客户端按同一通知 FIFO 在回放之后消费并由桥接确认完成；V1 窗口路径只在 bridge 接纳并发布 `history.open`/分页之后确认完成，被拒绝的页不完成且只进入 partial，重试需等待后续滚动/fill 触发；V2 只有非 Seek/局部窗口到达历史起点（`beforeCursor=null`、`gaps` 为空且 `afterCursor=null`）才算完整，首屏有更早分页时只进入 partial 并允许可纠正的临时 pin，不能判定为无可见用户历史（空历史与无可见用户消息同理）：有判定时由非渲染同步路径按首个可见普通用户消息（普通用户消息为 Chat，`[Q…]` 或孤立 `[replay:…]` 为 Quest）推断并固定、补写标记；确无判定时解除等待：恢复期间已受理的首个请求在身份匹配当前 `(session, epoch)` 且会话未权威时先记入 `pending_request`，此时以其实测 wire 模式权威固定并补写标记；尚无已受理请求则保持未判定、沿用启动 beta，待首个经受理请求固定。若历史推断出可见用户消息模式，则历史优先并丢弃 `pending_request`；已有 provisional（超时/partial）仍按既有规则处理，不被 `pending_request` 覆盖。启动恢复的 3 秒超时只解除界面等待，不代表历史权威为空：迟到的历史仍会推断、固定、补写标记并触发界面重渲染；超时窗口内被受理的请求先按实际 wire 临时固定（可先写标记），迟到历史到达后以其推断结果纠正模式并重写标记，历史始终不到时该临时固定继续生效。临时 pin 会立即写 marker；若进程在迟到历史纠正前退出，该临时 marker 会在下次启动被当作权威读取（已知残余风险）。待到达期间首个请求的 wire 仍可能使用临时 beta，历史到达后会话模式会纠正，但已发请求的 wire 不改。因此切换 beta 后恢复旧 Chat 仍按 Chat 显示与发送，旧 Quest 仍保持 Quest 界面与信封。点击顶部「Chat」或「Quest」只是同一会话的视图切换，不改变会话模式。标记不跨设备同步；升级前创建的混合会话按首个可见用户消息归类。要得到新的普通 Chat 会话，可在 `/config` 关闭 `quest-mode` 或将其删除/设为 `false`，重启客户端后新建会话；已有 Quest 会话不受影响。
+
+服务端只在 `session/new` 接收并冻结 `_meta["peri.instructions"]`（按当时的启动 beta 在 `prompts/tui.md` 后追加 `prompts/quest.md`）；`session/resume` 不补注入，首次 prompt 也不能改写服务端指令。因此会话模式不在首次请求时改指令，而由客户端在请求被确认受理后按实际生成的信封固定并写入本地标记（恢复历史尚未权威到达时不固定也不落盘，仅保留 `pending_request` 待历史确认无用户消息后再固定；启动等待超时后可按实际 wire 临时固定，迟到历史到达时纠正并重写标记），再让 UI 与信封跟随该模式：恢复旧会话后提示词仍是创建时冻结的版本，修改 `prompts/quest.md` 也只影响之后新建的会话。
+
+点击顶部「Chat」可查看同一会话的原始消息、标记和工具记录。点击「Quest」切回任务列表或阅读位置。切到 Chat 会取消当前回复目标；筛选和阅读位置保留，未发出的追问作为该任务的暂存草稿保留，底部输入框恢复新任务草稿。在 Quest 会话中，从 Chat 提交普通消息也会创建 Quest。
 
 ## 使用
 
@@ -18,7 +22,7 @@ Quest 使用 beta `quest-mode` 开启，默认关闭，启动仍显示 Chat。�
 
 按 Esc（输入区有焦点时）或点击输入框上边框的「× 取消」会取消回复目标（包括新建任务后的自动绑定），保留未发的追问并恢复新任务草稿；新任务草稿为空时编辑区保持为空。取消后上边框恢复普通新任务状态，占位符回到「新建 Quest」，下一次 Enter 创建新 Quest 而不是追问。提交成功后仍可用同样方式取消；已发送的追问不会随草稿恢复，之后输入按新任务发送。切换任务后，点「继续回复」也能找回该任务的草稿，恢复时保留原引用；点击另一任务的「回复」会切换目标。折叠、展开、切换筛选等浏览操作不会清除仍可见的回复目标；切到 Chat、会话切换/新建/恢复等会话边界、归档目标、在「已星标」下取消目标星标，以及目标被 rewind/删除、被筛选排除或离开已加载历史窗口时，回复目标会被取消。各草稿单独保存编辑历史、光标、附件和插件选择，只在当前进程内保留，重启后自然清空。
 
-标签栏与任务列表之间保留一行空白间距。Quest 不显示工具汇总，完整工具记录可在 Chat 中查看。
+标签栏与任务列表之间保留一行空白间距。Quest 不显示工具汇总，完整工具记录可在 Chat 中查看。Quest tab 运行中在任务区底部（输入区上方）固定显示一行 loading 状态条，仅在 `ACP_STATE.is_loading` 为真时出现：从快照尾部向前扫描当前 turn（遇到最近一条用户消息即停，旧历史残留的 running 工具或子 Agent 不参与），当前 turn 内有运行中的工具卡（含折叠组与子 Agent 内；子 Agent 自身 running 且无嵌套工具时显示其名称）时显示 `执行工具 · <工具名>`，有流式回答段（含运行中的 reasoning）时显示 `正在生成回复…`，否则显示 `思考中…`；扫描结果按 `snapshot.generation` 缓存，spinner 随现有重绘节拍动画，窄屏按可用宽度截断。footer 与任务列表共享视口高度，极小窗口在显示 footer 时仍保留工具栏；`TurnDone`、`TurnInterrupted`、`TurnSuspended` 等结束 loading 后整行消失并恢复列表高度；不显示历史工具列表、工具汇总、耗时、总结或 idle 占位。排队输入不改变 loading，已排队任务仍显示「等待中」。切到 Chat tab 时仍由 Chat 的 MessageArea footer 显示完整状态与工具记录。
 
 点击星形标记重点任务，在顶部「已星标」筛选查看。点击「归档」会从「全部」与「已星标」隐藏，后续回复不会自动取消归档。进入「已归档」可浏览历史或恢复，恢复后保留原星标。归档只影响这一条 Quest 的展示，执行仍可继续。整个会话的归档仍由原来的会话浏览器管理。
 
@@ -26,12 +30,18 @@ Quest 使用 beta `quest-mode` 开启，默认关闭，启动仍显示 Chat。�
 
 ## 数据流
 
-- `SessionColumn` 在消息区选择 `QuestArea` 或 `MessageArea`。两者消费同一个 ACP 快照，保留原有输入队列、底部任务区、权限弹窗和 AskUser 面板。
+- `SessionColumn` 按当前会话模式（首个请求被消费者确认受理后固定，或恢复时从标记/历史推断）在 `QuestArea` 与 `MessageArea` 之间选择；`QUEST_MODE` 启动 beta 只是新会话默认值。两者消费同一个 ACP 快照，保留原有输入队列、底部任务区、权限弹窗和 AskUser 面板。
 - 普通用户输入由客户端写入 `[Q…] 正文`，每次新建都分配独立的 Quest ID。同一 Quest 内每条追问复用该 ID，附带单行原问和可选的 Peri 答复引用。原始草稿、附件和投递用的 input ID 保持独立。新建提交被接收后，输入框立即绑定到刚生成的同一 Quest ID（尚无回答时引用不带答复）；投递被本地拒绝、退回或回滚时释放该绑定并恢复新任务状态。
 - 运行中提交沿用 Chat 的 steer，队列显示「等待中」。任务交付后由已有用户消息生成 Quest。
 - 主 Agent 消息必须以 `[replay:Q…]` 开头。一次输出可以包含多条回答，后续回答的标记须在行首。行内标记和围栏代码块中的示例保留为正文。前缀不完整、无标记、未知 ID、空回复都不显示。前缀齐全即按现有流式节奏显示正文。
 - Star 和 Archive 均为本地视图操作。不会向模型发消息、停止运行、修改会话历史或创建新 Thread。模型仍共享各项任务的上下文，若模型输出了另一个已存在的 ID，视图会按该 ID 分组。
 - 新建和追问共用 InputArea 的编辑器和提交流程。新建成功后的目标绑定、Esc/「× 取消」回到新任务输入共用现有输入框状态与取消路径；新任务行到达前保持临时绑定，行被观察到后仍按原有规则在目标消失时硬取消。新建提交会先把「已星标/已归档」筛选切回「全部」并跟随最新项，再判定新任务行是否可见；重置后仍被归档等标记隐藏时立即取消。图片附件显示数量，纯图片新建的绑定引用与列表共用同一附件数量文案（追问的引用线也携带该文案），富文本中的图表和 GenUI 暂以只读形式展示。需要完整工具记录时可回到 Chat。
+
+## 默认指令与 multitask
+
+`session/new` 在交互模式下且启动 beta 开启时，把 `prompts/quest.md` 追加在 `prompts/tui.md` 后经 `_meta["peri.instructions"]` 发送并随会话冻结；`session/resume` 不补注入，因此修改 `quest.md` 只影响之后新建的会话。`quest.md` 保留 `## Quest mode` 标记协议，并追加 `## Task handling`：需要项目工作的 Quest 视为独立交付，开始前用 `DiscoverSkillsTool` 与 `SkillTool("multitask")` 加载并遵守 `multitask` skill，不等待 `/multitask` 命令；Skill 不可用时使用最小 fallback（先为每个独立结果用 `TodoWrite` 记录精简契约，派发给 `Agent` 或 `Workflow`，按 Quest ID 追踪并在回答前核对证据）；纯问答可直接回答，同一 Quest ID 的追问延续原任务，同一 turn 内多个 Quest 按各自 ID 与记录处理、不合并回答。Skill 加载失败不改变 `[replay:Q…]` 标记协议。
+
+对齐 `multitask` 的部分：独立结果先记录契约再派发；项目工作优先经 `Agent`/`Workflow` 派发并由 Main 协调、核对证据；按 Quest ID 维护各自记录与状态；证据不足时说明缺口而不是把启动或收到当作完成；只对需要项目工作的 Quest 要求执行这些步骤。刻意不对齐的部分：Quest 的 `[replay:Q…]` 前缀、列首与多回复格式优先，任何 skill 规则不得改变标记格式；Quest 是会话级模式，不采用「直到用户显式退出」的技能激活语义；不把所有问题都要求委派；不复制 `multitask/SKILL.md` 的长篇角色、资源与验证策略，正文仍以该 skill 为单一权威；不要求用户手动触发 `/multitask`。`13_skills`、技能目录摘要与工具描述同样默认要求主动使用技能：在非平凡任务前按描述匹配、再用 `SkillTool` 加载并遵守，不等待用户输入 `/skill-name`，`/skill-name` 是次要入口。`13_skills` 段落、摘要、discovery 协议与冻结摘要重渲染按有效 `SkillToolAccess` 选择并只引用实际装配的工具：Full 同时提 `DiscoverSkillsTool` 与 `SkillTool`，LoadOnly 只提 `SkillTool`，DiscoverOnly 只提 `DiscoverSkillsTool` 且不要求加载正文，None 不发摘要与引导；两个技能工具的 description / prompt_declaration 不互相点名。Quest 的 fallback 只在该 skill 不可用或加载失败时使用。
 
 ## 试用检查
 
@@ -39,8 +49,11 @@ Quest 使用 beta `quest-mode` 开启，默认关闭，启动仍显示 Chat。�
 2. 在底部留一份新任务草稿，分别在两项中输入追问后取消。逐项点击「继续回复」，检查三份草稿互不覆盖。折叠后接收新回复，检查未读数。
 3. 星标第一项并归档。在「全部」与「已星标」中确认隐藏。重启并恢复原会话，从「已归档」恢复，确认星标仍在。
 4. 用默认 Chat 启动新会话，对照输入、流式回复和命令，确认不自动加前缀。
+5. 在 Quest 会话发起需要工具的项目任务：思考与工具调用期间检查 Quest tab 底部出现单行 loading（`思考中…`、`执行工具 · <工具名>` 或 `正在生成回复…`），不出现工具汇总、最近工具列表或总结；turn 结束、中断或挂起后 loading 行消失且列表高度恢复。切到 Chat tab 确认仍显示完整 footer 与工具折叠记录。该行为由组件测试 `kit/message_area/quest/loading_test.rs` 覆盖，终端画面可人工观察；Linux PTY `--tools` 只检查无工具汇总，不依赖中途帧。
+6. 在同一 Quest 会话提交两个都需要项目工作的问题（或让一个 turn 交付两项）：核对模型先加载并遵守 `multitask`，每个独立结果先记录契约、经 `Agent`/`Workflow` 派发，最终按各自 Quest ID 分别回复 `[replay:…]`，不把两个 ID 的答案合并；证据不足时说明缺口。纯问答不强行派发。模型是否遵循提示词与 skill 可用性无法自动化，概率只能人工或线上观察，PTY 的模拟模型不能证明。
+7. 关闭 `quest-mode` 新建 Chat 会话并发送普通消息，再开启 beta 重启并恢复该会话：界面仍为 Chat，发送消息不带 `[Q…]`。开启 beta 新建 Quest 会话，再关闭 beta 重启恢复：仍显示 Quest 且发送带 `[Q…]`，但冻结的 `peri.instructions` 保持创建时内容。模式固定（consumer 确认受理后）、标记读写与表面选择由 `kit/quest/session_test.rs`、`kit/input_area/quest_submit_test.rs`、`kit/submit_consumer_test/quest_mode.rs` 与 `kit/steer_consumer_quest_test.rs` 覆盖，跨重启的完整恢复需人工观察或在 Linux PTY 环境验证。
 
-本地定向回归可运行 `mise run cargo -- test --locked -p peri-tui --lib -- quest`。默认关闭时不改变 Chat 行为。
+本地定向回归可运行 `mise run cargo -- test --locked -p peri-tui --lib -- quest`、`mise run cargo -- test --locked -p peri-tui --lib -- input_area`、`mise run cargo -- test --locked -p peri-tui --lib -- session_boundary` 与 `mise run cargo -- test --locked -p peri-tui --lib -- acp_client::client::session::instructions`。默认关闭时不改变 Chat 行为。
 
 ### 复现终端截图
 

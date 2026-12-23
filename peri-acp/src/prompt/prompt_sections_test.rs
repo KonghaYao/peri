@@ -305,6 +305,17 @@ fn test_skills_section_rendered_by_holder() {
         "discovery 协议应说明 MCP 来源"
     );
     assert!(
+        result.contains("Before starting any non-trivial task")
+            && result.contains("call `DiscoverSkillsTool` first")
+            && result.contains("follow its instructions"),
+        "13_skills 应默认要求任务开始前主动发现并遵守匹配技能"
+    );
+    assert!(
+        !result.contains("You may also load skills proactively")
+            && !result.contains("mention the skill by name and offer to use it"),
+        "13_skills 不得残留旧的被动建议文案"
+    );
+    assert!(
         !result.contains("~/.claude/skills")
             && !result.contains("scanned recursively")
             && !result.contains("levels deep"),

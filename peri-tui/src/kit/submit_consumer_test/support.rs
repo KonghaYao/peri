@@ -67,6 +67,7 @@ pub(super) fn agent_text(text: &str) -> SubmitRequest {
         text: text.to_string(),
         attachments: Vec::new(),
         plugin_selections: Vec::new(),
+        quest: None,
     }
 }
 

@@ -43,6 +43,7 @@ fn late_open_replaces_only_replay_prefix_and_keeps_appended_turn() {
         placement: WindowPagePlacement::Tail,
         is_open: true,
         display_generation: requested_display,
+        epoch: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
         gap: None,
     };
     super::dispatch_for_bridge(

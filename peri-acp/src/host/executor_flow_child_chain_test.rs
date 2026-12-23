@@ -283,7 +283,11 @@ mod captured {
                 assert_eq!(request.tools.iter().any(|tool| tool.name == name), expected);
                 assert_eq!(system.contains(name), expected, "{system}");
             }
-            assert_eq!(system.contains("FROZEN_SKILLS_SENTINEL"), load, "{system}");
+            assert_eq!(
+                system.contains("FROZEN_SKILLS_SENTINEL"),
+                load || discover,
+                "{system}"
+            );
         }
     }
 

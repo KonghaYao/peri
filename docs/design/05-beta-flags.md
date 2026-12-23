@@ -17,7 +17,7 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 | `async-compact-v1` | 关闭 | `true` 开启实验性异步自动压缩（见下）。 | 新会话 |
 | `history-window-v1` | 尝试 V1 历史窗口 | `false` 关闭。需服务端回显 `peri.historyWindowV1` 才走窗口，否则保留已有分页。 | 启动客户端 |
 | `history-v2` | 沿用 V1 路径 | `true` 请求 `peri.history`。V2 激活后使用独立的历史加载协议；请求 V2 却未被选中时显式失败。 | 启动客户端 |
-| `quest-mode` | 保持 Chat | `true` 启用 Quest 消息区与新交互会话指令；`false` 保持 Chat。已登记 ACP 注册表与 ConfigPanel，不请求服务端协商。 | 重启客户端并新建会话（指令在会话创建时冻结）。 |
+| `quest-mode` | 新会话默认保持 Chat | `true` 作为新会话默认启用 Quest 消息区与任务引导指令；`false` 作为新会话默认保持 Chat。已登记 ACP 注册表与 ConfigPanel，不请求服务端协商。 | 启动客户端读取一次作为新会话默认；重启客户端后新建会话采用新默认。已有会话按会话模式（首请求经 consumer 确认受理后按实际生成的信封固定，或恢复时读取标记/按历史推断；历史未到不固定不落盘；partial/超时下的临时 pin 只写可被迟到历史重写的 marker）显示 UI 与发送信封，不随 beta 改变；`session/new` 冻结指令。 |
 
 ## 配置面接入
 
@@ -45,19 +45,19 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 
 ## 消费契约
 
-会话开关在装配时传入，子 Agent 与派生执行消费冻结策略（`NewSession`）。TUI 本地开关与 `quest-mode` 在客户端启动时读取一次并写入运行开关（`Restart`）；`quest-mode` 还需新建会话冻结指令。ConfigPanel 按 ACP 注册表渲染行，空注册表不显示该区块；行内用 `BetaFlagLifecycle` 标注生效时机（`Restart` 项显示需重启）。切换写入当前生效层的 `config.betas[id]`，经配置版本检查与 CAS 保存后再提交内存句柄。除面板外仍可通过 settings 设置，例如：
+会话开关在装配时传入，子 Agent 与派生执行消费冻结策略（`NewSession`）。TUI 本地开关与 `quest-mode` 在客户端启动时读取一次并写入运行开关（`Restart`）；`quest-mode` 的值作为新会话默认，还需新建会话冻结指令，已有会话按自己的会话模式运行（首请求确认受理后固定，恢复时读标记或历史；历史未到不固定不落盘；partial/超时下的临时 pin 只写可被迟到历史重写的 marker）而不随 beta 改变。ConfigPanel 按 ACP 注册表渲染行，空注册表不显示该区块；行内用 `BetaFlagLifecycle` 标注生效时机（`Restart` 项显示需重启）。切换写入当前生效层的 `config.betas[id]`，经配置版本检查与 CAS 保存后再提交内存句柄。除面板外仍可通过 settings 设置，例如：
 
 ```json
 {"config":{"betas":{"history-v2":true}}}
 ```
 
-Quest 同样可经 `/config` 面板 Beta 区块开启，或写入 `{"config":{"betas":{"quest-mode":true}}}`；默认关闭，未配置或显式 `false` 保持 Chat。在面板或 settings 修改后需重启客户端并新建会话生效。
+Quest 同样可经 `/config` 面板 Beta 区块开启，或写入 `{"config":{"betas":{"quest-mode":true}}}`；默认关闭，未配置或显式 `false` 时新会话默认 Chat。在面板或 settings 修改后需重启客户端并新建会话采用新默认；已有会话的 UI 与 Quest 信封由会话模式决定：首个请求经 consumer 确认受理后按实际生成的信封固定，恢复时读取本地标记或按历史推断（历史未到达不固定也不落盘），不随 beta 漂移；服务端指令保持创建时冻结版本。
 
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs)、[来源投影测试](../../peri-config/src/betas_test.rs) 与 [注册表测试](../../peri-acp-types/src/beta_flags_test.rs)；`cargo test -p peri-acp-types --lib -- beta_flags` 约束注册表约定。
 
 
 `async-compact-v1` 决定新会话的自动压缩是否采用 [实验性异步压缩](18-context-compaction.md)。开启时 `build_stage_context` 将冻结值投影为 `CompactContext.async_compact`，子 Agent 沿用同一冻结值；关闭或未配置时保持同步 Micro/Smart/Full。自动压缩总开关、shadow、手动 Full 与驻留上限不受该开关影响。该能力没有独立环境变量或 `config.compact` 字段。修改设置后创建新会话核验。
 
-`quest-mode` 已登记注册表并由 TUI 启动时读取一次（`BetaFlagLifecycle::Restart`）。开启后显示 Quest 消息区与任务视图、新交互会话指令；不请求服务端协商，不改变服务端协议。修改设置后需重启客户端并创建新会话核验，详见 [Quest 模式](55-tui-quest-mode.md)。
+`quest-mode` 已登记注册表并由 TUI 启动时读取一次（`BetaFlagLifecycle::Restart`）。开启后作为新会话默认显示 Quest 消息区与任务视图、附加交互会话指令；不请求服务端协商，不改变服务端协议。修改设置后需重启客户端并创建新会话核验；已有会话按自己的会话模式（首请求确认受理后固定，恢复时读标记或历史）运行而不随 beta 改变，详见 [Quest 模式](55-tui-quest-mode.md)。
 
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)
