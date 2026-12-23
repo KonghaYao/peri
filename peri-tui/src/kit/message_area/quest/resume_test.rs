@@ -25,6 +25,8 @@ const SESSION: &str = "resume-quest";
 
 fn spawn_isolated(test_name: &str) -> bool {
     if std::env::var_os("PERI_QUEST_RESUME_TEST").is_some() {
+        atoms::init_atoms();
+        quest::apply_quest_mode_beta(true);
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -37,7 +39,6 @@ fn spawn_isolated(test_name: &str) -> bool {
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .env("PERI_QUEST_RESUME_TEST", "1")
-        .env("PERI_QUEST_MODE", "1")
         .output()
         .unwrap();
     assert!(

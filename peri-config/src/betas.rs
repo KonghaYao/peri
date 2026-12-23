@@ -24,10 +24,17 @@ pub const HISTORY_WINDOW_V1: &str = "history-window-v1";
 /// （fail-closed），不会静默回退；因此该键只控制「是否尝试协商」，不是能力事实。
 pub const HISTORY_V2: &str = "history-v2";
 
+/// TUI 本地 beta：Quest 模式（任务堆叠视图与新交互会话指令）。默认关闭；只有显式
+/// `true` 才在启动时启用，需重启客户端并新建会话生效。不进入 ACP 注册表与 ConfigPanel。
+pub const QUEST_MODE: &str = "quest-mode";
+
 /// beta 键是否被接受：ACP 注册表+ 本 crate 的 TUI 本地 beta。
 #[must_use]
 pub fn is_known(id: &str) -> bool {
-    id == HISTORY_WINDOW_V1 || id == HISTORY_V2 || peri_acp_types::beta_flags::find(id).is_some()
+    id == HISTORY_WINDOW_V1
+        || id == HISTORY_V2
+        || id == QUEST_MODE
+        || peri_acp_types::beta_flags::find(id).is_some()
 }
 
 /// 由合并后 settings 派生有效值，并标注每个覆盖的**来源层**（诊断用）。

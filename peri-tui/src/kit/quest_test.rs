@@ -75,3 +75,131 @@ fn split_only_at_labelled_reply_lines_outside_code_blocks() {
         [("Q1", "first")]
     );
 }
+
+#[test]
+fn quest_beta_defaults_off_and_accepts_explicit_true_and_false() {
+    use crate::config::PeriConfig;
+
+    let default = PeriConfig::default();
+    assert!(!quest_mode_beta_enabled(&default));
+    assert!(!quest_mode_beta_enabled_from_flags(
+        &peri_config::betas::from_merged(&default)
+    ));
+    assert!(peri_config::betas::is_known(QUEST_MODE_BETA));
+
+    let mut enabled = PeriConfig::default();
+    enabled.config.betas.set(QUEST_MODE_BETA, true);
+    assert!(quest_mode_beta_enabled(&enabled));
+    assert!(quest_mode_beta_enabled_from_flags(
+        &peri_config::betas::from_merged(&enabled)
+    ));
+
+    let mut disabled = PeriConfig::default();
+    disabled.config.betas.set(QUEST_MODE_BETA, false);
+    assert!(!quest_mode_beta_enabled(&disabled));
+    assert!(!quest_mode_beta_enabled_from_flags(
+        &peri_config::betas::from_merged(&disabled)
+    ));
+}
+
+fn snapshot(global: &str, workspace: &str) -> peri_config::ConfigurationSnapshot {
+    let directory = tempfile::tempdir().expect("临时配置目录");
+    let scope = peri_config::ConfigurationScope::try_new(
+        directory.path().join("project"),
+        directory.path().join("home/settings.json"),
+    )
+    .expect("绝对配置路径");
+    peri_config::ConfigurationSnapshot::resolve(
+        scope,
+        peri_config::ConfigurationInputs {
+            global: Some(global.to_owned()),
+            workspace: Some(workspace.to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("配置快照")
+}
+
+#[test]
+fn startup_quest_beta_prefers_snapshot_flags() {
+    use crate::config::PeriConfig;
+
+    let enabled = snapshot(r#"{"config":{"betas":{"quest-mode":true}}}"#, "{}");
+    assert!(quest_mode_beta_at_startup(
+        Some(&enabled),
+        &PeriConfig::default()
+    ));
+
+    let mut config = PeriConfig::default();
+    config.config.betas.set(QUEST_MODE_BETA, true);
+    let disabled = snapshot(
+        r#"{"config":{"betas":{"quest-mode":true}}}"#,
+        r#"{"config":{"betas":{"quest-mode":false}}}"#,
+    );
+    assert!(
+        !quest_mode_beta_at_startup(Some(&disabled), &config),
+        "workspace 显式 false 必须覆盖 global true 与回退配置"
+    );
+}
+
+#[test]
+fn startup_quest_beta_falls_back_to_config_and_defaults_off() {
+    use crate::config::PeriConfig;
+
+    assert!(!quest_mode_beta_at_startup(None, &PeriConfig::default()));
+
+    let mut config = PeriConfig::default();
+    config.config.betas.set(QUEST_MODE_BETA, true);
+    assert!(quest_mode_beta_at_startup(None, &config));
+}
+
+fn run_isolated_beta_child(test: &str, legacy_value: Option<&str>) {
+    const CASE: &str = "PERI_QUEST_BETA_TEST";
+    let home = tempfile::tempdir().expect("临时 HOME");
+    let (_, module) = module_path!().split_once("::").expect("测试模块路径");
+    let child_test = format!("{module}::{test}");
+    let legacy_key = ["PERI", "QUEST", "MODE"].join("_");
+    let mut command = std::process::Command::new(std::env::current_exe().expect("当前测试程序"));
+    command
+        .args(["--exact", &child_test, "--nocapture"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env(CASE, test)
+        .env_remove(&legacy_key);
+    if let Some(value) = legacy_value {
+        command.env(&legacy_key, value);
+    }
+    let output = command.output().expect("应运行独立子进程");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "未成功执行 {child_test}: {output:?}"
+    );
+}
+
+#[test]
+fn quest_enabled_reads_atom_and_defaults_off() {
+    const TEST: &str = "quest_enabled_reads_atom_and_defaults_off";
+    if std::env::var("PERI_QUEST_BETA_TEST").as_deref() == Ok(TEST) {
+        atoms::init_atoms();
+        assert!(!enabled(), "未配置 beta 时默认关闭 Quest");
+        apply_quest_mode_beta(true);
+        assert!(enabled(), "beta atom 为 true 时启用 Quest");
+        apply_quest_mode_beta(false);
+        assert!(!enabled(), "beta atom 为 false 时保持 Chat");
+        return;
+    }
+    run_isolated_beta_child(TEST, None);
+}
+
+#[test]
+fn quest_enabled_ignores_removed_env_switch() {
+    const TEST: &str = "quest_enabled_ignores_removed_env_switch";
+    if std::env::var("PERI_QUEST_BETA_TEST").as_deref() == Ok(TEST) {
+        atoms::init_atoms();
+        assert!(!enabled(), "已移除的旧环境开关即使设为 1 也不能开启 Quest");
+        apply_quest_mode_beta(true);
+        assert!(enabled(), "只有 beta atom 能开启 Quest");
+        return;
+    }
+    run_isolated_beta_child(TEST, Some("1"));
+}
