@@ -492,7 +492,8 @@ fn mounted_quest_loading_line_tracks_turn_stages_and_restores_height() {
     let rows: Vec<_> = screen.lines().collect();
     let bottom = rows.last().copied().unwrap_or_default();
     assert!(bottom.contains("Running tool"), "{screen}");
-    assert!(bottom.ends_with('…'), "{screen}");
+    // 无 TTY 时终端尺寸回退为 0，滚动条落到窗口最右列，`▼` 会紧跟在加载条后。
+    assert!(bottom.trim_end_matches('▼').ends_with('…'), "{screen}");
     assert!(!screen.contains(long_name), "{screen}");
     assert_eq!(screen.matches("Running tool").count(), 1, "{screen}");
     for row in rows {
