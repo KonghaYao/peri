@@ -11,8 +11,9 @@ use tokio::sync::mpsc::unbounded_channel;
 fn isolated(name: &str, scenario: fn()) {
     const CASE: &str = "PERI_QUEST_SUBMIT_CASE";
     if std::env::var(CASE).as_deref() == Ok(name) {
-        assert!(quest::enabled());
         atoms::init_atoms();
+        quest::apply_quest_mode_beta(true);
+        assert!(quest::enabled());
         atoms::ACTIVE_SESSION_ID.set("s".to_owned());
         atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
         scenario();
@@ -25,7 +26,6 @@ fn isolated(name: &str, scenario: fn()) {
         .args(["--exact", &test, "--nocapture"])
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
-        .env("PERI_QUEST_MODE", "1")
         .env(CASE, name)
         .output()
         .expect("应运行独立子进程");

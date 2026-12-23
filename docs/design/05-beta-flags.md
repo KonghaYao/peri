@@ -8,12 +8,13 @@
 
 ACP 开关的稳定 ID、描述、面板顺序由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表包含 `coordinator-v1` 与 `async-compact-v1`。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
 
-TUI 的本地历史开关由 [配置投影](../../peri-config/src/betas.rs) 识别，只有客户端启动时消费。有效协议还取决于服务端在 initialize 中的选择。
+TUI 的本地 beta 开关（`history-window-v1`、`history-v2`、`quest-mode`）由 [配置投影](../../peri-config/src/betas.rs) 识别，只有客户端启动时消费。有效协议还取决于服务端在 initialize 中的选择；`quest-mode` 不请求服务端协商。
 
 | 键 | 未配置时 | 显式设置与协商 |
 | --- | --- | --- |
 | `history-window-v1` | 尝试 V1 历史窗口 | `false` 关闭。需服务端回显 `peri.historyWindowV1` 才走窗口，否则保留已有分页。 |
 | `history-v2` | 沿用 V1 路径 | `true` 请求 `peri.history`。V2 激活后使用独立的历史加载协议；请求 V2 却未被选中时显式失败。 |
+| `quest-mode` | 保持 Chat | `true` 启用 Quest 消息区与新交互会话指令；`false` 保持 Chat。TUI 本地 beta，不进入 ACP 注册表与 ConfigPanel，不请求服务端协商；需重启客户端并新建会话（指令在会话创建时冻结）。 |
 
 ## 配置面接入
 
@@ -23,11 +24,13 @@ TUI 的本地历史开关由 [配置投影](../../peri-config/src/betas.rs) 识�
 
 ## 消费契约
 
-会话开关在装配时传入，子 Agent 与派生执行消费冻结策略。保存设置影响后续装配。TUI 本地开关需要重启客户端。ConfigPanel 只按 ACP 注册表渲染行，空注册表不显示该区块；本地键通过 settings 设置，例如：
+会话开关在装配时传入，子 Agent 与派生执行消费冻结策略。保存设置影响后续装配。TUI 本地开关需要重启客户端；Quest 还需新建会话。ConfigPanel 只按 ACP 注册表渲染行，空注册表不显示该区块；本地键通过 settings 设置，例如：
 
 ```json
 {"config":{"betas":{"history-v2":true}}}
 ```
+
+Quest 同样通过本地键开启，例如 `{"config":{"betas":{"quest-mode":true}}}`；默认关闭，未配置或显式 `false` 保持 Chat。
 
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs) 和 [来源投影测试](../../peri-config/src/betas_test.rs)。
 
