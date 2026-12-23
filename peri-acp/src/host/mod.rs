@@ -117,6 +117,7 @@ mod host_telemetry;
 mod prepared_tests;
 mod prompt;
 pub use prompt::TurnResult;
+mod dispatch_lock;
 mod prompt_dispatch;
 pub mod prompt_handle;
 /// 进入会话时的恢复（设计 §3/§4）：范围、实例判定、提醒接纳与延后启动。

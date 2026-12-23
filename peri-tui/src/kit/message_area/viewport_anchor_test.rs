@@ -544,6 +544,72 @@ fn divider_offsets_require_the_same_unambiguous_following_prompt_and_decoration(
         ViewportAnchor::capture(&index(vec![bubble("first"), divider()], &[4, 2]), 4, &[])
             .is_none()
     );
+    use crate::kit::tui_render_unit::{EntryStatus, TuiAssistantBubble, TuiReasoningBlock};
+    let reasoning_only = TuiRenderUnit::TuiAssistantBubble(
+        TuiAssistantBubble {
+            text: String::new(),
+            reasoning: Some(TuiReasoningBlock {
+                text: "thinking".into(),
+                fold: FoldState::Collapsed,
+                status: EntryStatus::Completed,
+                is_running: false,
+                started_at: None,
+                duration_ms: None,
+            }),
+            message_id: None,
+            started_at: None,
+            duration_ms: None,
+            content_hash: 0,
+        }
+        .into(),
+    );
+    assert!(
+        ViewportAnchor::capture(
+            &index(vec![bubble("first"), divider(), reasoning_only], &[4, 2, 1]),
+            4,
+            &[]
+        )
+        .is_none(),
+        "纯 reasoning 不是回复正文，分隔线不按回复分隔线绑定"
+    );
+}
+
+/// 回复分隔线与其后的助手回复绑定，前插历史后顶行仍停在同一条分隔线上。
+#[test]
+#[serial_test::serial]
+fn reply_divider_anchor_follows_its_assistant_and_relocates() {
+    use crate::kit::tui_render_unit::TuiAssistantBubble;
+    use std::sync::Arc;
+    let answer = |text: &str| {
+        TuiRenderUnit::TuiAssistantBubble(Arc::new(TuiAssistantBubble {
+            text: text.into(),
+            reasoning: None,
+            message_id: None,
+            started_at: None,
+            duration_ms: None,
+            content_hash: 0,
+        }))
+    };
+    let before = index(
+        vec![
+            answer("first"),
+            TuiRenderUnit::unlabeled_divider(),
+            answer("target"),
+        ],
+        &[3, 1, 2],
+    );
+    let after = index(
+        vec![
+            answer("older"),
+            TuiRenderUnit::unlabeled_divider(),
+            answer("first"),
+            TuiRenderUnit::unlabeled_divider(),
+            answer("target"),
+        ],
+        &[2, 1, 3, 1, 2],
+    );
+    let anchor = ViewportAnchor::capture(&before, 3, &[]).expect("分隔线锚点");
+    assert_eq!(anchor.relocate(&after, &[]), Some(6));
 }
 
 /// 历史前插与图片同帧长高：单元内图片语义锚点替代裸视觉行偏移，
@@ -642,4 +708,48 @@ fn viewport_anchor_keeps_image_row_inside_a_wrapped_line() {
 
     // 没有图片缓存时仍退回旧位移（不补偿也不误动）。
     assert_eq!(anchor.relocate(&after, &[]), Some(5));
+}
+
+/// Quest 回复分隔线落在追问/回答之间：前插历史后仍停在原分隔线行。
+#[test]
+#[serial_test::serial]
+fn quest_follow_up_boundary_divider_anchor_follows_next_post() {
+    use crate::kit::tui_render_unit::TuiAssistantBubble;
+    use std::sync::Arc;
+    let answer = |text: &str| {
+        TuiRenderUnit::TuiAssistantBubble(Arc::new(TuiAssistantBubble {
+            text: text.into(),
+            reasoning: None,
+            message_id: None,
+            started_at: None,
+            duration_ms: None,
+            content_hash: 0,
+        }))
+    };
+    let before = index(
+        vec![
+            answer("first"),
+            TuiRenderUnit::unlabeled_divider(),
+            bubble("follow up"),
+            TuiRenderUnit::unlabeled_divider(),
+            answer("target"),
+        ],
+        &[3, 1, 2, 1, 2],
+    );
+    let after = index(
+        vec![
+            answer("older"),
+            TuiRenderUnit::unlabeled_divider(),
+            answer("first"),
+            TuiRenderUnit::unlabeled_divider(),
+            bubble("follow up"),
+            TuiRenderUnit::unlabeled_divider(),
+            answer("target"),
+        ],
+        &[2, 1, 3, 1, 2, 1, 2],
+    );
+    let before_follow_up = ViewportAnchor::capture(&before, 3, &[]).expect("追问前分隔线锚点");
+    assert_eq!(before_follow_up.relocate(&after, &[]), Some(6));
+    let before_answer = ViewportAnchor::capture(&before, 6, &[]).expect("回答前分隔线锚点");
+    assert_eq!(before_answer.relocate(&after, &[]), Some(9));
 }

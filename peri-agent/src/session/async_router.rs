@@ -17,8 +17,8 @@
 
 use peri_acp_types::event::BackgroundTaskResult;
 use peri_acp_types::session::{
-    InboxHandle, MessageKind, MessagePolicy, MessageQueue, MessageSource, QueuedMessage,
-    SessionInbox,
+    InboxHandle, MessageKind, MessagePolicy, MessageQueue, MessageSource, MqEnqueueDisposition,
+    QueuedMessage, SessionInbox,
 };
 use peri_acp_types::system_reminder::{
     ReminderCategory, ReminderDelivery, ReminderSeverity, TrustedSystemReminder,
@@ -274,12 +274,31 @@ impl AsyncRouter {
             reminder,
             crate::agent::async_tasks::delivery::terminal_delivery_id(id, "board.delivery"),
         );
-        self.inbox
-            .queue()
-            .enqueue(message)
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let outcome = self.inbox.queue().enqueue(message).await.map_err(|error| {
+            tracing::warn!(
+                board_delivery_id = %id,
+                %error,
+                "AsyncRouter: board delivery enqueue failed"
+            );
+            error.to_string()
+        })?;
+        let (disposition, enqueued_at) = match outcome.disposition {
+            MqEnqueueDisposition::Inserted => {
+                ("inserted", Some(outcome.entry.enqueued_at.as_str()))
+            }
+            MqEnqueueDisposition::Existing => {
+                ("existing", Some(outcome.entry.enqueued_at.as_str()))
+            }
+            MqEnqueueDisposition::AlreadyHandedOff => ("already_handed_off", None),
+        };
+        debug!(
+            board_delivery_id = %id,
+            message_id = %outcome.entry.id.as_uuid(),
+            disposition,
+            enqueued_at,
+            "AsyncRouter: routed board delivery to inbox"
+        );
+        Ok(())
     }
 
     /// Route a workflow completion using the canonical [`WorkflowTaskResult::to_notification`].

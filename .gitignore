@@ -160,11 +160,10 @@ claude-blog
 claude-blog-cn
 
 *.py
-!scripts/bundle-board.py
-!scripts/test-bundle-board.py
 !scripts/ci_test_inventory.py
 !scripts/test-ci-test-inventory.py
 !scripts/test-mise-dev.py
+!scripts/test-quest-pty.py
 !scripts/mini.py
 !scripts/mini_pg.py
 !scripts/test-mini.py
@@ -173,7 +172,6 @@ claude-blog-cn
 !scripts/swarm-mini-image-smoke.py
 !scripts/test-i386.py
 !scripts/test-loongarch64.py
-!scripts/test-install-beta.py
 !scripts/test-install.py
 !scripts/package-mini-native.py
 !scripts/test-mini-native.py

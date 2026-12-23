@@ -20,6 +20,10 @@ use crate::sessions::sqlite_store::row_mapping::THREAD_META_COLUMNS;
 
 #[async_trait]
 impl SessionDataPort for SqliteSessionData {
+    fn local_dispatch_namespace(&self) -> Option<&std::path::Path> {
+        (!self.database.is_read_only()).then_some(self.database.db_path.as_path())
+    }
+
     fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
         Some(self)
     }
@@ -103,9 +107,7 @@ impl SessionDataPort for SqliteSessionData {
     }
 
     async fn load_snapshot(&self, id: &ThreadId) -> SessionResourceResult<SessionSnapshot> {
-        // 一次读取视图：同一连接上的延迟事务让 meta/binding/frozen/历史/继承区来自
-        // 同一个数据库状态，不让调用方拼多次跨时刻查询。meta 走轻量投影（不含
-        // 正文）：历史事实由 payloads 给出。
+        // 延迟事务固定整个快照的读取视图，meta 不含正文，历史由 payloads 给出。
         let mut connection = self
             .database
             .pool
@@ -156,9 +158,7 @@ impl SessionDataPort for SqliteSessionData {
         &self,
         id: &ThreadId,
     ) -> SessionResourceResult<ActiveSessionSnapshot> {
-        // 与 `load_snapshot` 同一次读取视图、同一套分类规则，差别只有范围：
-        // payload 与 flags 的读取条件都带 `excluded = 0`，已排除正文与已排除条目的
-        // 标记都不进入内存（不先全量再过滤）。
+        // 沿用 `load_snapshot` 的一致读取，仅查询 `excluded = 0` 的正文与标记。
         let mut connection = self
             .database
             .pool
@@ -846,6 +846,10 @@ impl SessionDataPort for SqliteSessionData {
         session_rows::write_work_state(&self.database.pool, id, state)
             .await
             .map_err(super::write_failure)
+    }
+
+    async fn try_begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {
+        self.begin_automatic_work(id).await
     }
 
     async fn settle_work_state_after_turn(&self, id: &ThreadId) -> SessionResourceResult<bool> {

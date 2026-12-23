@@ -6,8 +6,8 @@
 use crate::kit::atoms;
 use crate::kit::board;
 use crate::kit::input_area::InputArea;
-use crate::kit::message_area::MessageArea;
 use crate::kit::message_area::grid::GridSpec;
+use crate::kit::message_area::{MessageArea, QuestArea};
 use crate::kit::panel_overlay::PanelOverlay;
 use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::prelude::*;
@@ -255,7 +255,11 @@ pub fn SessionColumn(
             // [§3.1] 居中带在 draw 期收窄：组件自身 hooks（MsgAreaTracker /
             // AreaTracker）与渲染共用同一带矩形。
             CenterBand(grid: grid) {
-                MessageArea(grid: grid)
+                { Some(if crate::kit::quest::enabled() {
+                    element!(QuestArea(grid: grid)).into_any()
+                } else {
+                    element!(MessageArea(grid: grid)).into_any()
+                }) }
             }
 
             // 面板位于消息流之上、输入区之上；参与主布局，不再是根级浮动覆盖。

@@ -137,6 +137,8 @@ pub(crate) struct EntryRenderOptions {
     pub(crate) frame: Option<u64>,
     pub(crate) mermaid: MermaidMode,
     pub(crate) md_copy: bool,
+    /// Surfaces without diagram or GenUI actions display the underlying source.
+    pub(crate) source_blocks: bool,
     pub(crate) inline_images: bool,
     pub(crate) image_area_height: u16,
 }
@@ -148,6 +150,7 @@ impl EntryRenderOptions {
             frame,
             mermaid: MermaidMode::Peek,
             md_copy: true,
+            source_blocks: false,
             inline_images: true,
             image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
         }

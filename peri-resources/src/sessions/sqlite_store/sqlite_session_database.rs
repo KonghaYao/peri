@@ -1,4 +1,4 @@
-//! 会话库的私有所有权：连接池、访问模式与访问模式。
+//! 会话库的私有所有权：连接池、访问模式与数据库路径。
 //!
 //! 数据面（[`super::session_data::SqliteSessionData`]）与执行/登记面
 //! （[`super::SqliteThreadStore`]）共用本结构，因此同一个库只有一条连接真相：
@@ -23,23 +23,26 @@ use super::row_mapping::{
 pub(in crate::sessions) struct SqliteSessionDatabase {
     pub(super) pool: SqlitePool,
     pub(super) read_only: bool,
+    pub(super) closed: tokio::sync::OnceCell<()>,
+    pub(super) writer_identity: Option<super::connection::FileIdentity>,
     /// metadata 投影：只读打开可能停在 v14 之前，旧库没有两列工作快照。
     pub(super) meta_columns: &'static str,
     /// 旧代际形状位：工作快照两列不存在，所有读它们的投影必须一起退化。
     pub(super) legacy_meta: bool,
-    #[cfg(test)]
+    /// 可写打开时已规范化，供本机派发锁按库区分。
     pub(super) db_path: PathBuf,
 }
 
 impl SqliteSessionDatabase {
-    pub(super) fn new(pool: SqlitePool, read_only: bool, _db_path: PathBuf) -> Self {
+    pub(super) fn new(pool: SqlitePool, read_only: bool, db_path: PathBuf) -> Self {
         Self {
             pool,
             read_only,
+            closed: tokio::sync::OnceCell::new(),
+            writer_identity: None,
             meta_columns: THREAD_META_COLUMNS,
             legacy_meta: false,
-            #[cfg(test)]
-            db_path: _db_path,
+            db_path,
         }
     }
 

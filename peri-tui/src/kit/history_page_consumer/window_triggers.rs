@@ -24,6 +24,10 @@ enum OlderTrigger {
     Automatic,
     UpwardScroll,
     Prefetch,
+    /// A rendered view is empty and has no scroll gesture to retry loading. The caller
+    /// pages older history until it can render something; in-flight/pending guards still
+    /// serialize requests, and `before_cursor` still bounds the walk.
+    FillEmptyView,
 }
 
 pub fn request_window_older_page_if_due() -> bool {
@@ -32,6 +36,10 @@ pub fn request_window_older_page_if_due() -> bool {
 
 pub(crate) fn request_window_older_page_on_scroll() -> bool {
     request_window_older_page(OlderTrigger::UpwardScroll)
+}
+
+pub(crate) fn request_window_older_page_for_fill() -> bool {
+    request_window_older_page(OlderTrigger::FillEmptyView)
 }
 
 pub(crate) fn prefetch_window_older_page_if_due() -> bool {
@@ -82,7 +90,8 @@ fn request_window_older_page(trigger: OlderTrigger) -> bool {
         };
         let continued_scroll =
             trigger != OlderTrigger::Automatic && state.scroll_before.as_ref() == Some(cursor);
-        if !continued_scroll
+        if trigger != OlderTrigger::FillEmptyView
+            && !continued_scroll
             && state
                 .last_request_at
                 .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(250))

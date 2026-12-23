@@ -1,7 +1,11 @@
 //! The session owns an execution loop. rs-board owns queue selection and durable claims.
 //! Delivery uses event cursors plus a bounded repair read for locally published tasks.
 
+mod continuity;
+mod dependencies;
 mod execution;
+mod visibility;
+pub(super) use visibility::{history, worker_view};
 mod ownership;
 mod protocol;
 mod worker_tools;
@@ -19,13 +23,17 @@ use peri_acp_types::workflow::AgentExecutor;
 use peri_agent::session::async_router::AsyncRouter;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use self::execution::Execution;
 use self::protocol::{Client, CHANNEL};
 use super::interaction_router::SessionInteractionRouter;
 use super::task_consumer::jobs::{Departure, Scheduler};
 use super::task_consumer::runner::{self, Backend, ReconnectPolicy};
+
+// Local per-session backpressure. rs-board owns shared queue eligibility,
+// dependencies and leases; same-resource tasks serialize on the host lock.
+const MAX_RUNNING: usize = 16;
 
 pub(crate) struct BoardTaskConsumer {
     stop: CancellationToken,
@@ -72,14 +80,16 @@ impl BoardTaskConsumer {
                 client,
                 executor,
                 shutdown: stop.clone(),
+                dir: dir.clone(),
+                parent: session.clone(),
+                progress: Arc::new(tokio::sync::Notify::new()),
             },
             router: AsyncRouter::new(inbox),
             mode,
             ui,
             session,
             connected: connected.clone(),
-            // One local worker per session. Other sessions and clients may compete normally.
-            scheduler: Scheduler::new(stop.clone(), Some(1)),
+            scheduler: Scheduler::new(stop.clone(), Some(MAX_RUNNING)),
             dir,
             owner,
             cursor,
@@ -115,6 +125,38 @@ impl BoardTaskConsumer {
     }
 }
 
+/// Test-only handle for the isolated Board logger integration target.
+///
+/// The production consumer and its `Driver` stay private. This wrapper only
+/// forwards the existing start/stop entry points so the independent test
+/// binary can capture a process-global subscriber without changing the
+/// consumer API, and it is compiled out when `test-support` is off.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub struct BoardConsumerTestHandle(BoardTaskConsumer);
+
+#[cfg(feature = "test-support")]
+impl BoardConsumerTestHandle {
+    #[doc(hidden)]
+    pub async fn start(
+        pool: Arc<dyn McpPoolPort>,
+        dir: PathBuf,
+        executor: Arc<dyn AgentExecutor>,
+        inbox: InboxHandle,
+        mode: Arc<CoordinatorMode>,
+        session: String,
+    ) -> Result<Self, String> {
+        BoardTaskConsumer::start(pool, dir, executor, inbox, mode, session, Weak::new())
+            .await
+            .map(Self)
+    }
+
+    #[doc(hidden)]
+    pub async fn stop(&self) {
+        self.0.stop().await;
+    }
+}
+
 impl Drop for BoardTaskConsumer {
     fn drop(&mut self) {
         self.stop.cancel();
@@ -144,18 +186,33 @@ impl Driver {
             self.notify_terminal(&id).await?;
             self.repair_after = Some(id);
         }
-        if !self.scheduler.can_spawn() || self.work.shutdown.is_cancelled() {
-            return Ok(());
-        }
-        if let Some(held) = self.work.client.claim().await? {
+        while self.scheduler.can_spawn() && !self.work.shutdown.is_cancelled() {
+            let Some(held) = self.work.client.claim().await? else {
+                break;
+            };
             let work = self.work.clone();
             let id = held.id.clone();
+            let epoch = held.epoch;
+            let proof = held.proof.clone();
             let spawned = self
                 .scheduler
-                .spawn(id, held.epoch, move |cancel| async move {
+                .spawn(id.clone(), epoch, move |cancel| async move {
                     work.run(held, cancel).await
                 });
-            debug_assert!(spawned, "capacity checked before atomic claim");
+            if !spawned {
+                // Never leave a claimed lease without a worker when the local
+                // scheduler rejects an unexpected duplicate or full capacity.
+                warn!(task_id = %id, "Board task was not scheduled");
+                if let Err(error) = self
+                    .work
+                    .client
+                    .call("task_release", json!({"proof":proof}))
+                    .await
+                {
+                    warn!(%error, task_id = %id, "Board task release failed");
+                }
+                break;
+            }
         }
         Ok(())
     }
@@ -164,6 +221,11 @@ impl Driver {
     // root, and correlate the delivery with its native version.
     async fn notify_terminal(&self, id: &str) -> Result<(), String> {
         let Some(tracked_version) = self.mode.board_task_version(id) else {
+            debug!(
+                task_id = %id,
+                skip_reason = "untracked",
+                "Board terminal notification skipped"
+            );
             return Ok(());
         };
         let value = match self
@@ -174,25 +236,72 @@ impl Driver {
         {
             Ok(value) => value,
             Err(error) if error.contains("message_not_found") => {
-                self.router
+                let delivery = format!("work:{id}:missing");
+                if let Err(error) = self
+                    .router
                     .route_board_delivery(
-                        &format!("work:{id}:missing"),
+                        &delivery,
                         &format!("Board task #{id} is no longer available."),
                     )
-                    .await?;
+                    .await
+                {
+                    warn!(
+                        task_id = %id,
+                        tracked_version,
+                        root_state = "missing",
+                        delivery_id = %delivery,
+                        %error,
+                        "Board terminal notification delivery failed"
+                    );
+                    return Err(error);
+                }
                 self.mode.forget_board_task(id, tracked_version);
+                info!(
+                    task_id = %id,
+                    tracked_version,
+                    root_state = "missing",
+                    delivery_id = %delivery,
+                    tracking_cleared = !self.mode.has_board_task(id),
+                    "Board terminal notification delivered"
+                );
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                warn!(
+                    task_id = %id,
+                    tracked_version,
+                    %error,
+                    "Board terminal notification read failed"
+                );
+                return Err(error);
+            }
         };
         let root = &value["message"];
         if root["id"].as_str() != Some(id) {
+            warn!(
+                task_id = %id,
+                tracked_version,
+                root_id = ?root["id"],
+                "Board terminal notification rejected mismatched thread"
+            );
             return Err("mismatched Board thread".into());
         }
         let task = &root["task"];
-        let Some(state @ ("completed" | "blocked" | "failed" | "canceled")) =
-            task["state"].as_str()
-        else {
+        let root_state = task["state"].as_str();
+        let root_version = root["version"].as_u64();
+        let Some(state @ ("completed" | "blocked" | "failed" | "canceled")) = root_state else {
+            debug!(
+                task_id = %id,
+                tracked_version,
+                root_state = root_state.unwrap_or("missing"),
+                root_version,
+                skip_reason = if root_state.is_some() {
+                    "non_terminal"
+                } else {
+                    "unmatched_state"
+                },
+                "Board terminal notification skipped"
+            );
             return Ok(());
         };
         let epoch = task["epoch"].as_u64().ok_or("missing task epoch")?;
@@ -201,19 +310,62 @@ impl Driver {
             .or_else(|| task["reason"].as_str())
             .or_else(|| task["blocked"]["reason"].as_str())
             .unwrap_or("Inspect the Board thread.");
-        let version = root["version"].as_u64().ok_or("missing task version")?;
-        if self
-            .mode
-            .board_task_version(id)
-            .is_none_or(|latest| latest > version)
-        {
-            return Ok(());
+        let version = root_version.ok_or("missing task version")?;
+        match self.mode.board_task_version(id) {
+            Some(latest) if latest > version => {
+                debug!(
+                    task_id = %id,
+                    tracked_version,
+                    latest_version = latest,
+                    root_state = state,
+                    root_version = version,
+                    skip_reason = "stale_version",
+                    "Board terminal notification skipped"
+                );
+                return Ok(());
+            }
+            Some(_) => {}
+            None => {
+                debug!(
+                    task_id = %id,
+                    tracked_version,
+                    root_state = state,
+                    root_version = version,
+                    skip_reason = "untracked",
+                    "Board terminal notification skipped"
+                );
+                return Ok(());
+            }
         }
         let delivery = format!("work:{id}:{epoch}:{state}:{version}");
-        self.router
+        if let Err(error) = self
+            .router
             .route_board_delivery(&delivery, &format!("Board task #{id} {state}. {text}"))
-            .await?;
+            .await
+        {
+            warn!(
+                task_id = %id,
+                tracked_version,
+                epoch,
+                root_state = state,
+                root_version = version,
+                delivery_id = %delivery,
+                %error,
+                "Board terminal notification delivery failed"
+            );
+            return Err(error);
+        }
         self.mode.forget_board_task(id, version);
+        info!(
+            task_id = %id,
+            tracked_version,
+            epoch,
+            root_state = state,
+            root_version = version,
+            delivery_id = %delivery,
+            tracking_cleared = !self.mode.has_board_task(id),
+            "Board terminal notification delivered"
+        );
         Ok(())
     }
 
@@ -231,7 +383,11 @@ impl Driver {
                         if let Some(id) = departure.key {
                             self.scheduler.remove(&id);
                         }
+                        // A freed slot may immediately claim the next ready task
+                        // without dropping the pending event request.
+                        self.reconcile().await?;
                     }
+                    _ = self.work.progress.notified() => self.notify_ui().await,
                     result = &mut events => break result,
                 }
             };
@@ -344,3 +500,7 @@ impl Backend for Driver {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "board_consumer/concurrency_test.rs"]
+mod concurrency_tests;

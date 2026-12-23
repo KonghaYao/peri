@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use peri_agent::session::subagent::ChildRunReplies;
 use serde_json::Value;
 
 use crate::host;
@@ -13,6 +14,38 @@ pub(in crate::host) struct PromptOutcome {
     /// Withdraw the admitted work intent when no executor received this turn.
     pub unstarted: bool,
     pub execution_binding: Option<peri_acp_types::session::ExecutionBinding>,
+    /// Only the successful recovered child's own reply. Never serialized into an ACP response.
+    pub child_output: Option<String>,
+}
+
+impl PromptOutcome {
+    pub(super) fn unstarted(response: Value) -> Self {
+        Self {
+            response,
+            unstarted: true,
+            execution_binding: None,
+            child_output: None,
+        }
+    }
+}
+
+/// Read the executor's committed active snapshot before the host adopts it. A failed
+/// attempt can still contain partial text, and an unstarted one can report EndTurn.
+pub(super) fn recovered_child_output(
+    replies: Option<ChildRunReplies>,
+    result: &executor::PromptResult,
+) -> Option<String> {
+    let replies = replies?;
+    if !result.ok
+        || result.failure.is_some()
+        || result.persistence_inconsistent
+        || result.execution_binding.is_none()
+        || result.stop_reason != executor::PromptStopReason::EndTurn
+    {
+        return None;
+    }
+    let text = replies.latest_active_text(&result.persisted_payloads);
+    (!text.is_empty()).then_some(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,3 +98,7 @@ pub(in crate::host) async fn run_prompt_with_outcome(
     }
     result
 }
+
+#[cfg(test)]
+#[path = "prompt_outcome_test.rs"]
+mod tests;

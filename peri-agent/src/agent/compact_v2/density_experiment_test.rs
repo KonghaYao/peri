@@ -236,6 +236,7 @@ async fn measure(arm: &str, micro: bool, long: bool) -> usize {
             &mut t,
             None,
             &config,
+            false,
             &pressure,
             false,
             &mut failures,

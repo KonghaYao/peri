@@ -214,6 +214,7 @@ pub fn reset_state() {
     live::clear_all_pending();
     bump_view_generation();
     atoms::HISTORY_V2_STATE.set(HistoryV2State::default());
+    crate::kit::history_paging::reset_empty_view_fill_budget();
 }
 
 /// 候选 `session/resume` 的边界复位：清空本地窗口，但保留该会话的暂存登记。
@@ -224,6 +225,7 @@ pub(crate) fn reset_state_preserving_pending(session_id: &str) {
     live::retain_pending_only(session_id);
     bump_view_generation();
     atoms::HISTORY_V2_STATE.set(HistoryV2State::default());
+    crate::kit::history_paging::reset_empty_view_fill_budget();
 }
 
 /// rewind 专用复位：只作废窗口与投影，保留连接级投递事实。
@@ -234,6 +236,7 @@ pub(crate) fn reset_state_preserving_pending(session_id: &str) {
 pub fn reset_for_rewind() {
     live::clear_all_pending();
     bump_view_generation();
+    crate::kit::history_paging::reset_empty_view_fill_budget();
     let previous = atoms::HISTORY_V2_STATE.state().read().clone();
     let live_boundary = previous.live_boundary.map(|boundary| HistoryLiveBoundary {
         stream_id: boundary.stream_id,

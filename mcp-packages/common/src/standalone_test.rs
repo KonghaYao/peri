@@ -1,10 +1,12 @@
 //! standalone transport 的 SSE 续读回归（Issue #610）。
 //!
 //! 两条时序都走真实 HTTP + SSE 握手：一条在工具执行中由 GET 接管，另一条在旧 POST
-//! 流完成后只凭 priming cursor 续读；两者都必须命中 rmcp 的 completed cache，
-//! 断线重连也不得重复执行工具。completed cache 由 rmcp 3.12.0
-//! 上游在 `session/local.rs` 实现（仓库补丁不再包含该段改动）；本用例继续锁定
-//! 升级后的跨版本行为，回归时 resume 命中 `ChannelClosed`、得到 200 空流即失败。
+//! 流完成后只凭 priming cursor 续读；两者都依赖 rmcp 请求级通道的缓存与接管，
+//! 断线重连不得重复执行工具。rmcp 3.16.0 的 `Last-Event-ID` 是 exclusive replay：
+//! 从游标之后的下一个 index 开始重放，priming 事件（index 0）不再重放。
+//! 请求级通道缓存与 completed cache 由 rmcp 3.16.0 上游在 `session/local.rs`
+//! 实现（仓库补丁不再包含该段改动）；本用例继续锁定升级后的跨版本行为，回归时
+//! resume 命中 `ChannelClosed`、得到 200 空流或重复收到 priming 即失败。
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -324,6 +326,17 @@ fn last_reply(events: &[SseEvent]) -> anyhow::Result<(String, String)> {
     Ok((id, data))
 }
 
+/// 解析请求级通道事件 ID `<index>/<request_id>`，返回 `(index, request_id)`。
+fn parse_request_wise_event_id(event_id: &str) -> anyhow::Result<(usize, &str)> {
+    let (index, request_id) = event_id
+        .split_once('/')
+        .with_context(|| format!("请求级通道事件 ID 缺少 / 分隔符: {event_id}"))?;
+    let index = index
+        .parse()
+        .with_context(|| format!("请求级通道事件 ID index 非法: {event_id}"))?;
+    Ok((index, request_id))
+}
+
 /// 最终回复必须是对应写操作的成功结果；返回 `(SSE 事件 ID, 原始 data)`。
 fn assert_write_reply(events: &[SseEvent]) -> anyhow::Result<(String, String)> {
     let event = events
@@ -353,10 +366,10 @@ fn assert_write_reply(events: &[SseEvent]) -> anyhow::Result<(String, String)> {
     Ok((event_id, data))
 }
 
-/// 只持有 priming cursor：客户端未消费最终回复、旧 POST 流已 EOF，续读必须从缓存重放。
+/// 只持有 priming cursor：客户端未消费最终回复、旧 POST 流已 EOF，续读必须从缓存
+/// 重放最终回复；rmcp 3.16 exclusive replay 只返回游标之后的事件，不重复 priming。
 #[tokio::test]
-async fn late_resume_from_priming_cursor_replays_the_completed_reply_from_cache(
-) -> anyhow::Result<()> {
+async fn late_resume_from_priming_cursor_replays_only_the_completed_reply() -> anyhow::Result<()> {
     let gate = WriteGate::new();
     let server = RunningServer::start(Arc::clone(&gate)).await;
     let session_id = server.initialize().await?;
@@ -385,34 +398,29 @@ async fn late_resume_from_priming_cursor_replays_the_completed_reply_from_cache(
         .context("completed 通道 resume 未在时限内结束")??;
     assert_eq!(
         replayed.len(),
-        2,
-        "completed 通道应从 priming 起重放 priming 与最终回复，实际: {replayed:?}"
+        1,
+        "completed 通道按 exclusive replay 只应重放最终回复，不再重复 priming，实际: {replayed:?}"
     );
+    let (priming_index, priming_request) = parse_request_wise_event_id(&cursor)?;
+    assert_eq!(priming_index, 0, "priming 事件 index 应为 0: {cursor}");
+    let (reply_cursor, _) = assert_write_reply(&replayed)?;
+    let (reply_index, reply_request) = parse_request_wise_event_id(&reply_cursor)?;
     assert_eq!(
-        replayed[0].id.as_deref(),
-        Some(cursor.as_str()),
-        "重放必须先返回 priming 事件"
+        reply_index,
+        priming_index + 1,
+        "最终回复事件 ID 必须紧接 priming 递增，实际: {reply_cursor}"
     );
-    assert_eq!(
-        replayed[0].data, priming.data,
-        "重放的 priming 事件内容必须一致"
-    );
-    let (reply_cursor, reply) = assert_write_reply(&replayed)?;
-    assert_ne!(reply_cursor, cursor, "最终回复必须带新事件 ID");
-    assert_eq!(
-        replayed[1].data.as_deref(),
-        Some(reply.as_str()),
-        "续读必须返回缓存的最终回复"
-    );
+    assert_eq!(reply_request, priming_request, "续读应留在同一请求级通道");
     assert_eq!(gate.executions(), 1, "resume 只读缓存，不得重新执行写操作");
 
     server.shutdown().await;
     Ok(())
 }
 
-/// 执行中断线：工具执行中续读接管旧流，最终回复只出现一次，写操作不重复执行。
+/// 执行中断线：工具执行中续读接管旧流，按 exclusive replay 只送出最终回复，
+/// 不再重放 priming，写操作不重复执行。
 #[tokio::test]
-async fn resume_during_execution_delivers_the_reply_without_reexecuting_the_write(
+async fn resume_during_execution_replays_only_the_reply_without_reexecuting_the_write(
 ) -> anyhow::Result<()> {
     let gate = WriteGate::new();
     let server = RunningServer::start(Arc::clone(&gate)).await;
@@ -431,23 +439,39 @@ async fn resume_during_execution_delivers_the_reply_without_reexecuting_the_writ
     let mut resumed = server.resume(&session_id, &cursor).await?;
     // 旧 POST body 结束是可观测的“resume 已接管 sender”证据：固定等待证明不了
     // attach 生效，反而会在负载下重新引入竞态。
+    let mut stale_events = Vec::new();
     tokio::time::timeout(WAIT, async {
-        while reader.next_event(&mut response).await?.is_some() {}
+        while let Some(event) = reader.next_event(&mut response).await? {
+            stale_events.push(event);
+        }
         Ok::<(), anyhow::Error>(())
     })
     .await
     .context("resume 未在时限内接管旧 POST 流：旧 SSE body 仍未结束")??;
+    assert!(
+        stale_events.is_empty(),
+        "resume 接管后旧 POST 流不应再送出事件，实际: {stale_events:?}"
+    );
 
     gate.release();
     let events = tokio::time::timeout(WAIT, read_all(&mut resumed))
         .await
         .context("resumed SSE 未在时限内送出最终回复并结束")??;
     assert_eq!(
-        events.first().and_then(|event| event.id.as_deref()),
-        Some(cursor.as_str()),
-        "resume 应先重放 priming 事件，实际: {events:?}"
+        events.len(),
+        1,
+        "exclusive replay 只应送出最终回复，不再重放 priming，实际: {events:?}"
     );
+    let (priming_index, priming_request) = parse_request_wise_event_id(&cursor)?;
+    assert_eq!(priming_index, 0, "priming 事件 index 应为 0: {cursor}");
     let (reply_cursor, _) = assert_write_reply(&events)?;
+    let (reply_index, reply_request) = parse_request_wise_event_id(&reply_cursor)?;
+    assert_eq!(
+        reply_index,
+        priming_index + 1,
+        "最终回复事件 ID 必须紧接 priming 递增，实际: {reply_cursor}"
+    );
+    assert_eq!(reply_request, priming_request, "续读应留在同一请求级通道");
     assert_ne!(reply_cursor, cursor, "最终回复必须带新事件 ID");
     assert_eq!(gate.executions(), 1, "断线重连不得重复执行写操作");
 

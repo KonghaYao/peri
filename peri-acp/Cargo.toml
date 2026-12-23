@@ -70,6 +70,11 @@ peri-mcp-cron.workspace = true
 peri-mcp-workspace.workspace = true
 peri-mcp-workflow.workspace = true
 
+[[test]]
+name = "board_consumer_logs_test"
+path = "tests/board_consumer_logs_test.rs"
+required-features = ["test-support"]
+
 [dev-dependencies]
 futures.workspace = true
 tempfile.workspace = true

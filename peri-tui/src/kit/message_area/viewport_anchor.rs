@@ -11,9 +11,9 @@
 //! ## 语义
 //!
 //! 1. [`ViewportAnchor::capture`] 读取顶行单元的稳定身份和视觉行偏移。自动生成的
-//!    turn divider 绑定紧随其后的用户气泡，保存顶行在该气泡起点之前的行数。
-//! 2. [`ViewportAnchor::relocate`] 在新索引中定位同一单元。分隔行必须仍隶属该用户
-//!    气泡前的 divider；普通正文保持原来在单元内的视觉行偏移。
+//!    turn/reply divider 绑定紧随其后的用户气泡或助手回复，保存顶行在该单元起点之前的行数。
+//! 2. [`ViewportAnchor::relocate`] 在新索引中定位同一单元。分隔行必须仍隶属该单元
+//!    前的 divider；普通正文保持原来在单元内的视觉行偏移。
 //! 3. 应用点：`scroll::auto_follow::run_auto_follow` 的并入分支（**仅浏览态**；跟随态与
 //!    非浏览态语义不变），由 [`crate::kit::message_area::viewport_anchor::PrependRelocation`]
 //!    承载一次并入的换算结果，`Transcript::prepare` 产出、渲染 body 取走、effect 消费（一次性）。
@@ -127,14 +127,17 @@ impl ViewportAnchor {
         let slot = lookup.slot_index;
         let vm = items.get(slot)?;
         if is_turn_divider(vm) {
-            let prompt = slot + 1;
-            let user @ TuiRenderUnit::TuiUserBubble(_) = items.get(prompt)? else {
+            let target = slot + 1;
+            let unit = items.get(target)?;
+            let valid =
+                matches!(unit, TuiRenderUnit::TuiUserBubble(_)) || unit.has_assistant_text();
+            if !valid {
                 return None;
-            };
-            let distance = index.slot_visual_start(prompt)?.checked_sub(scroll_y)?;
+            }
+            let distance = index.slot_visual_start(target)?.checked_sub(scroll_y)?;
             return Some(Self {
-                identity: identity_of(user),
-                slot: prompt,
+                identity: identity_of(unit),
+                slot: target,
                 rows: AnchorRows::BeforePrompt(distance),
                 image: None,
             });

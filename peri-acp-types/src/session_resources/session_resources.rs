@@ -41,6 +41,10 @@ use super::{
 #[allow(clippy::too_many_arguments)] // 历史窗口读取参数为跨层固定契约，逐项显式传递，不包结构体
 #[async_trait]
 pub trait SessionResources: Send + Sync {
+    /// 可写本机库的规范路径，仅用于短期派发互斥命名，不授予库或会话所有权。
+    fn local_dispatch_namespace(&self) -> Option<&Path> {
+        None
+    }
     fn compact_slots(&self) -> Option<&dyn super::CompactSlotWriter> {
         None
     }
@@ -775,28 +779,24 @@ pub trait SessionResources: Send + Sync {
         Err(SessionResourceError::unsupported())
     }
 
-    /// 写入 durable 工作意图（`threads.work_state`）。
-    ///
-    /// 只写这一列：它表达中断后的续跑意图，不承担运行态与列表排序。默认实现返回
-    /// `Unsupported`——后端要么如实持久化停止/续跑意图，要么显式拒绝。
+    /// 只写 durable 工作意图，不改运行态或排序。可解除显式停止，自动准入不得调用。
     async fn set_work_state(&self, _id: &ThreadId, _state: WorkState) -> SessionResourceResult<()> {
         Err(SessionResourceError::unsupported())
     }
 
-    /// turn 收尾把工作意图收敛到 `idle`，但不得覆盖仍要求继续处理的新工作。
-    ///
-    /// 与消息接纳共用协调：存储操作内确认没有待处理的 `EnsureProcessing` 条目后
-    /// 才写 `idle`；`stopped` 不被收尾解除。返回是否真的写入了 `idle`。
-    ///
-    /// 默认实现退回 [`Self::set_work_state`]（无条件写 `idle`）：没有事务能力的
-    /// 后端只能保证「没有新工作时写 idle」，不能凭空判定待处理消息。
+    /// 自动准入原子地把活动线程的 idle 或 working 写为 working。仅命中并提交返回 true，
+    /// stopped 或终态不变并返回 false。会话缺失或无法确认命中时返回错误。
+    async fn try_begin_automatic_work(&self, _id: &ThreadId) -> SessionResourceResult<bool> {
+        Err(SessionResourceError::unsupported())
+    }
+
+    /// 收尾仅在无待处理 EnsureProcessing 时将 working 写为 idle，返回是否写入。
+    /// 生产实现与消息接纳原子协调。默认实现仅供无需协调的后端，无条件写 idle。
     async fn settle_work_state_after_turn(&self, id: &ThreadId) -> SessionResourceResult<bool> {
         super::defaults::settle_work_state_after_turn(self, id).await
     }
 
-    /// 写入最近一次有效上下文占用快照（`threads.context_usage_tokens`）。
-    ///
-    /// `None` 表示「未知」，写 NULL；不更新 `updated_at`。默认实现返回 `Unsupported`。
+    /// 写入上下文占用快照，`None` 写 NULL，不更新 `updated_at`。
     async fn set_context_usage(
         &self,
         _id: &ThreadId,

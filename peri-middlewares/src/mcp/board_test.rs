@@ -82,6 +82,41 @@ fn reject_missing_and_ambiguous_tools() {
 }
 
 #[tokio::test]
+async fn board_preflight_errors_leave_session_idle() {
+    // Borrow a connected peer. Both errors must occur before any wire call.
+    let root = tempfile::tempdir().unwrap();
+    let fixture = crate::mcp::agent_face_fixture::AgentFaceFixture::connect(root.path()).await;
+    let pool = &fixture.pool;
+    let mut handle = (*pool.client("workspace").unwrap()).clone();
+    handle.name = "board".into();
+    handle.source = Some(ConfigSource::BoardStdio);
+    handle.tools = BOARD_MODEL_TOOLS
+        .iter()
+        .chain(HOST_TOOLS)
+        .map(|&name| Tool::new(name, "tool", serde_json::Map::new()))
+        .collect();
+    let handle = Arc::new(handle);
+    let tasks = handle.tools.iter().find(|t| t.name == "tasks").unwrap();
+    let bridge = crate::mcp::McpToolBridge::new("board", tasks, handle.clone())
+        .with_output_store(pool, None);
+    let manager: Arc<dyn peri_acp_types::tasks::TaskManager> =
+        Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
+    pool.bind_session_task_manager("coordinator", &manager);
+    let context = || ToolContext::new(&[], ".").with_session_identity("coordinator", "turn");
+    let stale = bridge.invoke(json!({}), context()).await.unwrap_err();
+    assert!(stale.to_string().contains("Board connection changed"));
+    assert!(manager.is_execution_idle());
+
+    pool.clients.write().insert("board".into(), handle);
+    let invalid = bridge
+        .invoke(json!({"compact":"yes"}), context())
+        .await
+        .unwrap_err();
+    assert!(invalid.to_string().contains("compact must be boolean"));
+    assert!(manager.is_execution_idle());
+}
+
+#[tokio::test]
 #[ignore = "requires the rs-board binary pointed to by PERI_BOARD_BIN"]
 async fn live_board_stdio_recovers_a_lease_after_reconnect() {
     let root = tempfile::tempdir().unwrap();
@@ -143,7 +178,7 @@ async fn live_board_stdio_recovers_a_lease_after_reconnect() {
         .iter()
         .find(|bridge| bridge.name() == "mcp__board__task_create")
         .unwrap()
-        .invoke(json!({"channel":"work","text":"test checkout"}), context())
+        .invoke(json!({"channel":"work","text":"test checkout".repeat(100),"key":"impl-1","resource":"checkout"}), context())
         .await
         .unwrap();
     let task: Value = serde_json::from_str(&create).unwrap();
@@ -173,6 +208,122 @@ async fn live_board_stdio_recovers_a_lease_after_reconnect() {
     )
     .await
     .unwrap();
+    // Resolve aliases from the actual native task list after reconnect,
+    // not from a process-local cache or a coordinator's transcript.
+    let bridges = crate::mcp::tool_bridge::build_typed_tool_bridges(&pool);
+    let tool = |name: &str| {
+        bridges
+            .iter()
+            .find(|b| b.original_tool_name() == name && b.is_managed_board())
+            .unwrap()
+    };
+    assert!(tool("tasks").parameters()["properties"]["compact"].is_object());
+    let call = |name: &str, input: Value| {
+        let bridge = tool(name);
+        async move {
+            let raw = bridge
+                .invoke(
+                    input,
+                    ToolContext::new(&[], ".").with_session_identity("coordinator", "turn"),
+                )
+                .await
+                .unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
+        }
+    };
+    let created = call(
+        "task_create",
+        json!({
+            "channel":"work","key":"review-1","text":"review","needs":["impl-1"],
+            "labels":{"kind":"review"}
+        }),
+    )
+    .await;
+    assert_eq!(created["task"]["task"]["needs"][0], task["task"]["id"]);
+    let update = call(
+        "task_update",
+        json!({
+            "action":"needs","id":"review-1","needs":["impl-1"]
+        }),
+    )
+    .await;
+    assert_eq!(update["task"]["task"]["needs"][0], task["task"]["id"]);
+    let thread = call("read", json!({"id":"impl-1","after":"0"})).await;
+    assert_eq!(thread["message"]["labels"]["resource"], "checkout");
+    let by_thread = call("read", json!({"id":thread["message"]["thread"]})).await;
+    assert_eq!(by_thread["message"]["id"], task["task"]["id"]);
+    let compact = call("tasks", json!({"channel":"work","state":"all"})).await;
+    let full = call(
+        "tasks",
+        json!({"channel":"work","state":"all","compact":false}),
+    )
+    .await;
+    assert!(compact["tasks"][0]["message"]["text"]
+        .as_str()
+        .unwrap()
+        .ends_with('…'));
+    assert_eq!(
+        full["tasks"][0]["message"]["text"],
+        "test checkout".repeat(100)
+    );
+    let held = pool
+        .call_board_tool(
+            "task_claim_ready",
+            json!({"channel":"work","leaseSeconds":120}),
+        )
+        .await
+        .unwrap();
+    let held: Value = serde_json::from_str(&held).unwrap();
+    let completed = "PASS verified ".repeat(110);
+    let reply = format!("Attempt 1 · part 1\n{completed}");
+    pool.call_board_tool("reply", json!({"re":held["task"]["id"],"text":reply}))
+        .await
+        .unwrap();
+    let summary = peri_acp_types::board::evidence::summary(&completed, 1, 1, false, None);
+    pool.call_board_tool(
+        "task_complete",
+        json!({"proof":held["proof"],"result":summary}),
+    )
+    .await
+    .unwrap();
+    let read = call("read", json!({"id":"review-1"})).await;
+    assert_eq!(read["message"]["task"]["verdict"], "pass");
+    assert_eq!(read["message"]["task"]["fullEvidence"], completed);
     assert!(pool.shutdown().await.is_complete());
     let _ = owner.shutdown().await;
+}
+
+#[test]
+fn activity_and_global_counts_are_negotiated_without_weakening_host_access() {
+    let mut tools: Vec<_> = BOARD_MODEL_TOOLS
+        .iter()
+        .chain(HOST_TOOLS)
+        .map(|&name| Tool::new(name, "tool", serde_json::Map::new()))
+        .collect();
+    let request = json!({"channel":"work","overview":true,"limit":1});
+    let mut legacy = request.clone();
+    prepare_read(&tools, "tasks", &mut legacy).unwrap();
+    assert_eq!(legacy, json!({"channel":"work","limit":1}));
+    assert_eq!(
+        prepare_read(&tools, "activity", &mut json!({})).unwrap_err(),
+        "board_upgrade_required"
+    );
+    let task_tool = tools.iter_mut().find(|tool| tool.name == "tasks").unwrap();
+    *task_tool = Tool::new(
+        "tasks",
+        "tasks",
+        json!({"properties":{"overview":{"type":"boolean"}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    tools.push(Tool::new("activity", "activity", serde_json::Map::new()));
+    assert!(compatible(&tools));
+    assert!(!BOARD_MODEL_TOOLS.contains(&"activity"));
+    let mut modern = request.clone();
+    prepare_read(&tools, "tasks", &mut modern).unwrap();
+    assert_eq!(modern, request);
+    assert!(prepare_read(&tools, "activity", &mut json!({})).is_ok());
+    tools.push(tools.last().unwrap().clone());
+    assert!(!compatible(&tools));
 }

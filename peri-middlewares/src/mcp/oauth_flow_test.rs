@@ -1,11 +1,15 @@
 //! Tests for oauth_flow
 
+use super::OAuthConfig;
 use super::{
     oneshot, Arc, OAuthCallbackResult, OAuthFailureKind, OAuthFlowError, OAuthFlowEvent,
     OAuthFlowManager,
 };
 
+use crate::mcp::auth_store::static_credential_key;
 use peri_acp_types::oauth_credentials::{OAuthCredentialPort, OAuthCredentialResult};
+use rmcp::transport::auth::StoredCredentials;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Default)]
 struct MemoryOAuthCredentialPort {
@@ -124,4 +128,188 @@ async fn test_oauth_flow_manager_emit_event() {
         server_name: "test".to_string(),
     });
     assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+fn stored_credentials(client_id: &str, issuer: Option<&str>) -> StoredCredentials {
+    serde_json::from_value(serde_json::json!({
+        "client_id": client_id,
+        "token_response": {
+            "access_token": "synthetic-access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        },
+        "granted_scopes": [],
+        "token_received_at": 1,
+        "issuer": issuer
+    }))
+    .expect("stored credentials fixture")
+}
+
+async fn oauth_metadata_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let body = format!(
+        "{{\"issuer\":\"{issuer}\",\"authorization_endpoint\":\"{issuer}/authorize\",\"token_endpoint\":\"{issuer}/token\",\"registration_endpoint\":\"{issuer}/register\"}}"
+    );
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut request = [0_u8; 4096];
+            let read = socket.read(&mut request).await.unwrap_or(0);
+            let path = String::from_utf8_lossy(&request[..read])
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            let (status, payload) = if path == "/.well-known/oauth-authorization-server" {
+                ("200 OK", body.as_str())
+            } else {
+                ("404 Not Found", "")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    (issuer, task)
+}
+
+fn event_label(event: OAuthFlowEvent) -> &'static str {
+    match event {
+        OAuthFlowEvent::AuthorizationNeeded { .. } => "needed",
+        OAuthFlowEvent::AuthorizationCompleted { .. } => "completed",
+        OAuthFlowEvent::AuthorizationFailed { .. } => "failed",
+        OAuthFlowEvent::AuthorizationCancelled { .. } => "cancelled",
+        OAuthFlowEvent::AuthorizationRestored { .. } => "restored",
+    }
+}
+
+#[tokio::test]
+async fn stored_credentials_recorded_for_issuer_restore_without_browser() {
+    let oauth = OAuthConfig::default();
+    let (issuer, server_task) = oauth_metadata_server().await;
+    let url = format!("{issuer}/mcp");
+    let key = static_credential_key("server", &url, &oauth);
+    let store = memory_client();
+    store
+        .save_server(&key, stored_credentials("client", Some(issuer.as_str())))
+        .await
+        .unwrap();
+    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let mut manager = OAuthFlowManager::new(store.clone(), move |event| {
+        captured.lock().push(event_label(event));
+    });
+
+    manager
+        .restore_oauth_flow_with_id("flow", "server", &url, &oauth)
+        .await
+        .unwrap();
+
+    assert_eq!(events.lock().as_slice(), ["restored"]);
+    assert!(store.load_server(&key).await.unwrap().is_some());
+    assert!(manager.authorization_manager("server").is_some());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn stored_credentials_recorded_for_token_endpoint_restore_without_browser() {
+    let oauth = OAuthConfig::default();
+    let (issuer, server_task) = oauth_metadata_server().await;
+    let url = format!("{issuer}/mcp");
+    let key = static_credential_key("server", &url, &oauth);
+    let token_endpoint = format!("{issuer}/token");
+    let store = memory_client();
+    store
+        .save_server(
+            &key,
+            stored_credentials("client", Some(token_endpoint.as_str())),
+        )
+        .await
+        .unwrap();
+    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let mut manager = OAuthFlowManager::new(store.clone(), move |event| {
+        captured.lock().push(event_label(event));
+    });
+
+    manager
+        .restore_oauth_flow_with_id("flow", "server", &url, &oauth)
+        .await
+        .unwrap();
+
+    assert_eq!(events.lock().as_slice(), ["restored"]);
+    assert!(store.load_server(&key).await.unwrap().is_some());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn stored_credentials_without_recorded_issuer_are_cleared_and_report_authorization_required()
+{
+    let oauth = OAuthConfig::default();
+    let (issuer, server_task) = oauth_metadata_server().await;
+    let url = format!("{issuer}/mcp");
+    let key = static_credential_key("server", &url, &oauth);
+    let store = memory_client();
+    store
+        .save_server(&key, stored_credentials("client", None))
+        .await
+        .unwrap();
+    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let mut manager = OAuthFlowManager::new(store.clone(), move |event| {
+        captured.lock().push(event_label(event));
+    });
+
+    let error = manager
+        .restore_oauth_flow_with_id("flow", "server", &url, &oauth)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, OAuthFlowError::AuthorizationRequired));
+    assert!(events.lock().is_empty());
+    assert!(store.load_server(&key).await.unwrap().is_none());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn restore_propagates_metadata_discovery_failure() {
+    let oauth = OAuthConfig::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let fixture_task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            drop(socket);
+        }
+    });
+    let key = static_credential_key("server", &url, &oauth);
+    let store = memory_client();
+    store
+        .save_server(
+            &key,
+            stored_credentials("client", Some("http://recorded.example")),
+        )
+        .await
+        .unwrap();
+    let mut manager = OAuthFlowManager::new(store.clone(), |_| {});
+
+    let error = manager
+        .restore_oauth_flow_with_id("flow", "server", &url, &oauth)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, OAuthFlowError::AuthError(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(store.load_server(&key).await.unwrap().is_some());
+    fixture_task.abort();
 }

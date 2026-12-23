@@ -1,6 +1,9 @@
 //! Pure, cell-based layout. Truncation and click intervals use the same widths.
+mod insight;
+mod overview;
 use super::{Action, Page, STATES, Tab, TaskSort, View};
 use crate::i18n::tr;
+use overview::{collapsed_task_row, header, tabs};
 use peri_acp_types::board::{Message, Task};
 use peri_theme::semantic::SemanticTokens;
 use ratatui_kit::ratatui::{
@@ -179,234 +182,8 @@ fn task_title_color(state: &str, c: SemanticTokens) -> Color {
     }
 }
 
-fn count_entry(n: u64, key: &str) -> String {
-    format!(" · {n} {}", state_name(key))
-}
-
-fn push_count(row: &mut Row, n: u64, key: &str, color: Color, end_width: usize) {
-    let entry = count_entry(n, key);
-    if entry.width() <= row.remaining().saturating_sub(end_width) {
-        row.text(&entry, color);
-    }
-}
-
-/// Collapsed bar keeps blocked and claimed visible; narrow widths fall back to
-/// the same icons and colors as expanded task rows instead of dropping them.
-fn collapsed_counts(
-    row: &mut Row,
-    mut labels: Vec<(u64, &'static str, Color)>,
-    end_width: usize,
-    c: SemanticTokens,
-) {
-    labels.sort_by_key(|(_, key, _)| match *key {
-        "blocked" => 0,
-        "claimed" => 1,
-        _ => 2,
-    });
-    let live: Vec<_> = labels
-        .iter()
-        .filter(|(_, key, _)| matches!(*key, "blocked" | "claimed"))
-        .copied()
-        .collect();
-    let full: usize = live
-        .iter()
-        .map(|(n, key, _)| count_entry(*n, key).width())
-        .sum();
-    if full <= row.remaining().saturating_sub(end_width) {
-        for (n, key, color) in labels {
-            push_count(row, n, key, color, end_width);
-        }
-        return;
-    }
-    for (n, key, _) in live {
-        let (icon, color) = state_marker(key, c);
-        let entry = format!(" {icon} {n}");
-        if entry.width() <= row.remaining().saturating_sub(end_width) {
-            row.text(&entry, color);
-        }
-    }
-    for (n, key, color) in labels {
-        if !matches!(key, "blocked" | "claimed") {
-            push_count(row, n, key, color, end_width);
-        }
-    }
-}
-
-fn header(view: &View, w: usize, c: SemanticTokens) -> Row {
-    let mut row = Row::new(w);
-    row.line = row.line.style(Style::default().bg(c.surface.raised));
-    let action = if view.expanded {
-        "board-collapse"
-    } else {
-        "board-expand"
-    };
-    let end = format!(" {} ", tr(action));
-    let end_width = end.width();
-    row.text(
-        if view.expanded {
-            " ▾ Board "
-        } else {
-            " ▸ Board "
-        },
-        c.accent,
-    );
-    let available = |row: &Row| row.remaining().saturating_sub(end_width);
-    if let Some(data) = &view.summary {
-        let counts = &data.counts;
-        if w >= 80 && !data.channel.is_empty() {
-            let channel = fit(&data.channel, 16);
-            row.text(&format!("/ {channel}  │ "), c.text.muted);
-        }
-        let total = if w >= 64 {
-            format!("{} {}", counts.total, tr("board-page"))
-        } else {
-            format!("{}{}", counts.total, tr("board-page-short"))
-        };
-        row.add(
-            &total,
-            c.text.primary,
-            total.width().min(available(&row)),
-            None,
-        );
-        let cells = [
-            (counts.completed, "completed"),
-            (counts.claimed, "claimed"),
-            (counts.waiting, "waiting"),
-            (counts.ready, "ready"),
-            (counts.blocked, "blocked"),
-            (counts.failed, "failed"),
-            (counts.canceled, "canceled"),
-        ];
-        let mut labels: Vec<_> = cells
-            .into_iter()
-            .filter(|(n, state)| *n > 0 && (*state != "completed" || w >= 64))
-            .map(|(n, state)| (n, state, state_color(state, c)))
-            .collect();
-        if view.expanded {
-            let needed: usize = labels
-                .iter()
-                .map(|(n, key, _)| count_entry(*n, key).width())
-                .sum();
-            if needed > available(&row) {
-                labels.sort_by_key(|(_, key, _)| match *key {
-                    "failed" => 0,
-                    "blocked" => 1,
-                    "claimed" => 2,
-                    _ => 3,
-                });
-            }
-            for (n, key, color) in labels {
-                push_count(&mut row, n, key, color, end_width);
-            }
-        } else {
-            collapsed_counts(&mut row, labels, end_width, c);
-        }
-    }
-    if let Some(error) = view.error {
-        let label = format!(" {}", tr(error));
-        if available(&row) > 1 {
-            row.add(&label, c.status.error, available(&row), None)
-        }
-    } else if view.summary.is_none() || view.loading {
-        let label = format!(" {}", tr("board-loading"));
-        if label.width() <= available(&row) {
-            row.text(&label, c.text.muted)
-        }
-    }
-    row.right(&end, c.accent, Action::Toggle);
-    row.all(Action::Toggle);
-    row
-}
-
-fn tabs(view: &View, w: usize, c: SemanticTokens) -> Row {
-    let mut row = Row::new(w);
-    let tab_defs = [
-        (Tab::Tasks, "board-tasks"),
-        (Tab::Thread, "board-thread"),
-        (Tab::Inbox, "board-inbox"),
-    ];
-    for (tab, key) in tab_defs {
-        let mut label = format!(" {} ", tr(key));
-        if tab == Tab::Inbox
-            && let Some(n) = view.inbox.unread
-            && n > 0
-            && w >= 64
-        {
-            label.push_str(&n.to_string())
-        }
-        let color = if view.tab == tab {
-            c.accent
-        } else {
-            c.text.secondary
-        };
-        row.button(&label, color, Action::Tab(tab));
-        if tab == view.tab
-            && let Some(span) = row.line.spans.last_mut()
-        {
-            span.style = span
-                .style
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-        }
-        if w >= 80 {
-            row.text("  ", c.text.muted)
-        }
-    }
-    if view.tab == Tab::Tasks {
-        let filter = if view.filter == 0 {
-            format!("{} ▾", tr("board-open"))
-        } else {
-            state_name(STATES[view.filter])
-        };
-        let filter = if row.remaining() < filter.width() + 2 {
-            if view.filter == 0 {
-                "▽ ".to_owned()
-            } else {
-                "▼ ".to_owned()
-            }
-        } else {
-            format!("{filter} ")
-        };
-        row.add(
-            "",
-            c.text.muted,
-            row.remaining().saturating_sub(filter.width()),
-            None,
-        );
-        row.button(&filter, c.accent, Action::Filter);
-    }
-    row
-}
-
-fn collapsed_task_row(task: &Task, w: usize, c: SemanticTokens) -> Row {
-    let mut row = Row::new(w);
-    let (icon, fg) = state_marker(&task.state, c);
-    row.all(Action::Jump(task.id.clone()));
-    row.text(" └ ", fg);
-    row.text(&state_label(&task.state, icon, w >= 50), fg);
-    row.text(&format!(" #{} ", task.id), fg);
-    let reason = task.reason.as_deref().unwrap_or_default().trim();
-    let text = if reason.is_empty() {
-        task.text.clone()
-    } else {
-        format!("{}  ·  {}", task.text, reason)
-    };
-    let action = if w >= 50 {
-        format!(" {} › ", tr("board-view-task"))
-    } else {
-        " › ".to_owned()
-    };
-    row.add(
-        &text,
-        task_title_color(&task.state, c),
-        row.remaining().saturating_sub(action.width()),
-        None,
-    );
-    row.right(&action, c.syntax.path, Action::Jump(task.id.clone()));
-    row
-}
-
 // Native local actor IDs share a long account prefix. Put the profile
-// first in narrow columns; retain the full actor in the activity log.
+// first in narrow columns; retain the full actor in task details.
 fn actor_label(actor: &str) -> &str {
     actor
         .strip_prefix("local:user:")
@@ -453,11 +230,10 @@ fn task_row(
         let label = state_label(&t.state, icon, status != 3);
         row.add(&label, fg, status, None);
         row.add(&format!("#{}", t.id), fg, id, None);
-        row.add(&t.text, task_title_color(&t.state, c), title, None);
+        let label = insight::task_label(t, title);
+        row.add(&label, task_title_color(&t.state, c), title, None);
         if actor > 0 {
-            let name = t
-                .actor
-                .as_deref()
+            let name = insight::actor(t)
                 .map(actor_label)
                 .filter(|actor| !actor.is_empty())
                 .unwrap_or("—");
@@ -469,7 +245,7 @@ fn task_row(
             if row.line.width() + display.width() > after_deps {
                 break;
             }
-            row.button(&display, c.syntax.path, Action::OpenThread(dep.clone()));
+            row.button(&display, c.syntax.path, Action::Jump(dep.clone()));
         }
         row.add("", fg, after_deps.saturating_sub(row.line.width()), None);
         if replies > 0 {
@@ -517,7 +293,6 @@ fn message_header(message: &Message, w: usize, c: SemanticTokens) -> Row {
     let mut row = Row::new(w);
     if let Some(id) = message.thread_id.as_ref() {
         row.text(&format!(" #{id} "), c.syntax.path);
-        row.all(Action::OpenThread(id.clone()));
     }
     if let Some(time) = message
         .created_at
@@ -536,9 +311,9 @@ fn message_header(message: &Message, w: usize, c: SemanticTokens) -> Row {
     row
 }
 
-fn thread_rows(message: &Message, w: usize, c: SemanticTokens) -> impl Iterator<Item = Row> + '_ {
-    let mut header = Some(message_header(message, w, c));
-    let mut graphemes = message.text.graphemes(true).peekable();
+fn wrapped(header: Row, text: &str, w: usize, c: SemanticTokens) -> impl Iterator<Item = Row> + '_ {
+    let mut header = Some(header);
+    let mut graphemes = text.graphemes(true).peekable();
     let mut done = false;
     std::iter::from_fn(move || {
         if done {
@@ -575,23 +350,20 @@ fn thread_rows(message: &Message, w: usize, c: SemanticTokens) -> impl Iterator<
     })
 }
 
-fn thread_window(frame: &mut Frame, view: &View, w: usize, count: usize, c: SemanticTokens) {
+fn thread_rows(message: &Message, w: usize, c: SemanticTokens) -> impl Iterator<Item = Row> + '_ {
+    wrapped(message_header(message, w, c), &message.text, w, c)
+}
+
+fn text_window(frame: &mut Frame, offset: usize, count: usize, rows: impl Iterator<Item = Row>) {
     if count == 0 {
         return;
     }
     let step = count.min(2);
-    let offset = view.thread_page.offset;
     let mut visible = std::collections::VecDeque::with_capacity(count + step);
     let mut total = 0usize;
     // Stop once one scroll step is known to be available. Keep a bounded
     // trailing window so a resize can still clamp an old offset at the end.
-    for row in view
-        .thread
-        .messages
-        .iter()
-        .flat_map(|m| thread_rows(m, w, c))
-        .take(offset.saturating_add(count + step))
-    {
+    for row in rows.take(offset.saturating_add(count + step)) {
         if visible.len() == count + step {
             visible.pop_front();
         }
@@ -612,7 +384,7 @@ fn thread_window(frame: &mut Frame, view: &View, w: usize, count: usize, c: Sema
     }
 }
 
-/// One-line activity-log summary for task bodies. `Row::text` truncates with an
+/// One-line task preview for task bodies. `Row::text` truncates with an
 /// ellipsis at the remaining display width instead of wrapping into more rows.
 fn summary_row(text: &str, w: usize, c: SemanticTokens) -> Option<Row> {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -669,7 +441,8 @@ fn actions(view: &View, w: usize, c: SemanticTokens) -> Row {
     if view.tab == Tab::Tasks
         && let Some(id) = &view.selected
     {
-        let active = view.tasks.tasks.iter().find(|t| &t.id == id);
+        let active = view.task(id);
+        insight::links(&mut row, view, active, c);
         let op = active.and_then(|t| match t.state.as_str() {
             "failed" => Some(("board-reopen", "board/reopen")),
             "blocked" => Some(("board-unblock", "board/unblock")),
@@ -692,6 +465,16 @@ fn actions(view: &View, w: usize, c: SemanticTokens) -> Row {
             }
         }
     } else {
+        if view.tab == Tab::History {
+            row.text(
+                &format!(
+                    " #{} · {} ",
+                    view.selected.as_deref().unwrap_or_default(),
+                    tr("board-readonly")
+                ),
+                c.text.secondary,
+            );
+        }
         row.right(
             &format!(" {} ", tr("board-refresh")),
             c.syntax.path,
@@ -706,14 +489,14 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
     if available == 0 {
         return;
     }
-    // Keep the activity log visually separated from the task list above.
+    // Keep the detail preview visually separated from the task list above.
     let separator = usize::from(available >= 2);
     if separator > 0 {
         frame.lines.push(Line::default());
     }
     let mut row = Row::new(w);
     row.text(&format!(" ▾ #{id} "), c.accent);
-    row.text(&tr("board-history"), c.text.primary);
+    row.text(&tr("board-details"), c.text.primary);
     let deps: Vec<_> = view
         .tasks
         .tasks
@@ -732,7 +515,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
     }
     row.push(frame);
     let mut rows = Vec::new();
-    if let Some(task) = view.tasks.tasks.iter().find(|task| task.id == *id) {
+    if let Some(task) = view.task(id) {
         let mut row = Row::new(w);
         if let Some(time) = task.created_at.as_deref().and_then(local_time) {
             row.text(&format!(" {time} "), c.text.muted);
@@ -746,6 +529,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
             Some(task.text.as_str()),
             task.reason.as_deref(),
             task.result.as_deref(),
+            task.revision_reason.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -754,6 +538,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
                 rows.push(row);
             }
         }
+        insight::metadata(&mut rows, task, w, c);
         if !task.needs.is_empty() {
             let mut row = Row::new(w);
             row.text(&format!("  {} ", tr("board-needs")), c.text.muted);
@@ -761,7 +546,7 @@ fn detail(view: &View, w: usize, available: usize, c: SemanticTokens, frame: &mu
                 row.button(
                     &format!(" #{need}"),
                     c.syntax.path,
-                    Action::OpenThread(need.clone()),
+                    Action::Jump(need.clone()),
                 );
             }
             rows.push(row);
@@ -822,7 +607,7 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
             }
             let left = count - columns;
             let details = if left >= 5 && view.selected.is_some() {
-                // Reserve the separator row so the activity log keeps its body budget.
+                // Reserve the separator row so the task preview keeps its body budget.
                 (left / 3).clamp(2, 6) + 1
             } else {
                 0
@@ -844,20 +629,7 @@ pub(super) fn frame(view: &View, w: usize, height: usize, c: SemanticTokens) -> 
                 detail(view, w, left - visible, c, &mut frame)
             }
         }
-        Tab::Thread => thread_window(&mut frame, view, w, count, c),
-        Tab::Inbox => {
-            let rows = view
-                .inbox
-                .messages
-                .iter()
-                .map(|m| {
-                    let mut row = message_header(m, w, c);
-                    row.add(&m.text, c.text.primary, row.remaining(), None);
-                    row
-                })
-                .collect();
-            window(&mut frame, rows, count, view.current_page().offset, false)
-        }
+        Tab::History => insight::reading(&mut frame, view, w, count, c),
     }
     if count > 0 && frame.lines.len() == content_start {
         let mut row = Row::new(w);

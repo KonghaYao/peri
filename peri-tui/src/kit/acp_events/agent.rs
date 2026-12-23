@@ -16,17 +16,22 @@ pub(super) fn handle_agent_execution_failed(state: &mut BridgeState, message: &s
         .state()
         .write()
         .fail_session_submissions(&state.active_session_id);
+    let text = i18n::tr_args(
+        "app-note-agent-failed",
+        &[("message".into(), FluentValue::from(message))],
+    );
     // 失败结算必须说明输入去向：未发出的已恢复，结果未知的保留原文待对账。
-    if let Some(notice) = report.notice() {
+    // The Quest surface suppresses transcript notes. Surface actual execution
+    // failures independently of marked agent replies and preserve recovery notices.
+    if let Some(notice) = report
+        .notice()
+        .or_else(|| crate::kit::quest::enabled().then(|| text.clone()))
+    {
         atoms::NOTIFICATION.set(Some(atoms::Notification {
             message: notice,
             until: peri_time::monotonic_now() + crate::kit::steer_consumer::FAILURE_NOTICE_DURATION,
         }));
     }
-    let text = i18n::tr_args(
-        "app-note-agent-failed",
-        &[("message".into(), FluentValue::from(message))],
-    );
     let content_hash = crate::kit::tui_render_unit::tui_hash_str(&text);
     state
         .current_turn

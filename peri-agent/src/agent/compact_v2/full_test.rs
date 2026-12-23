@@ -318,6 +318,7 @@ async fn test_audit_excluded_savings_must_not_suppress_full() {
         &mut transcript,
         Some(&FullLifecycleModel),
         &CompactConfig::default(),
+        false,
         &pressure,
         false,
         &mut failures,

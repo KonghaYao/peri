@@ -289,6 +289,13 @@ pub(in crate::kit::message_area) fn handle_event(
         if matches!(mouse.kind, MouseEventKind::Moved) {
             return EventResult::Ignored;
         }
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) && mouse_router::over_board(mouse.column, mouse.row)
+        {
+            return EventResult::Ignored;
+        }
         if let Some(area) = area_rect {
             let in_area =
                 crate::kit::message_area::props::mouse_in_area(mouse.row, mouse.column, area);

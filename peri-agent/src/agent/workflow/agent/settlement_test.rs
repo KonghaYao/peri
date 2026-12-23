@@ -18,10 +18,14 @@ use crate::agent::workflow::agent::WorkflowAgentContext;
 pub(super) const PARENT: &str = "workflow-parent";
 pub(super) const CWD: &str = "/workflow-settle";
 
-struct NoopFactory;
+pub(super) struct NoopFactory(pub Option<Arc<dyn peri_acp_types::ports::McpPoolPort>>);
 
 #[async_trait::async_trait]
 impl crate::agent::workflow::WorkflowAgentFactory for NoopFactory {
+    fn mcp_pool(&self) -> Option<Arc<dyn peri_acp_types::ports::McpPoolPort>> {
+        self.0.clone()
+    }
+
     async fn resolve_agent_definition(
         &self,
         agent_type: &str,
@@ -106,9 +110,9 @@ impl peri_model::Model for FailingModel {
 }
 
 /// 在模型请求内停住，直到调用方 drop execute future。
-struct GatedModel {
-    entered: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
+pub(super) struct GatedModel {
+    pub(super) entered: Arc<tokio::sync::Notify>,
+    pub(super) release: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait::async_trait]
@@ -167,6 +171,7 @@ pub(super) fn workflow_context(
         session_id: Some(PARENT.into()),
         session_resources: Some(resources),
         compact_config: None,
+        beta_flags: Default::default(),
         profile: ExecutionProfile::default(),
         system_prompt: Some("workflow system".into()),
         external_instructions: None,
@@ -184,7 +189,7 @@ pub(super) fn workflow_context(
             model_name: "workflow-test".into(),
             tier: None,
         }),
-        middleware_factory: Arc::new(NoopFactory),
+        middleware_factory: Arc::new(NoopFactory(None)),
         system_prompt_fallback: Arc::new(|_, _, _, _| "fallback".into()),
         forwarder_launcher: Arc::new(|mut handles, _session_id, _on_event| {
             tokio::spawn(async move {

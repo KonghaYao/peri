@@ -18,6 +18,9 @@ use peri_acp_types::workspace::ResolvedWorkspace;
 pub(crate) use session_environment::SessionEnvironment;
 
 #[cfg(test)]
+pub(crate) use board::board_consumer_test_hook;
+
+#[cfg(test)]
 pub(crate) use session_environment::take_shutdown_observations;
 
 pub(crate) use session_environment::frozen_runtime_env;

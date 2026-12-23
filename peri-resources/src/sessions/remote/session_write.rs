@@ -425,6 +425,29 @@ impl RemoteSessionData {
         .await
     }
 
+    /// 只有本次条件更新命中一行才能准入。账本重放只有收据，没有命中行数。
+    pub(super) async fn automatic_work_result(
+        &self,
+        id: &ThreadId,
+        counts: &[u64],
+    ) -> SessionResourceResult<bool> {
+        // 依次为受保护前态的 SELECT 行数与条件 UPDATE 行数。
+        match counts {
+            [0, 1] => Ok(true),
+            [1, 0] => Ok(false),
+            [0, 0] => {
+                // 只在异常路径诊断缺失或损坏；批外状态不能改判为正常拒绝或成功。
+                self.read_meta(id).await?;
+                Err(SessionResourceError::conflict(
+                    "automatic work update skipped",
+                ))
+            }
+            _ => Err(SessionResourceError::persistence_uncertain(Some(
+                id.clone(),
+            ))),
+        }
+    }
+
     /// 写入上下文占用快照：单列更新，`None` 写 NULL，不碰 `updated_at`。
     pub(super) async fn write_context_usage(
         &self,

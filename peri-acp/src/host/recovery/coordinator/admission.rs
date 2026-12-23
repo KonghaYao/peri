@@ -59,6 +59,41 @@ impl HostSessionRecovery {
             return Ok(ThreadOutcome::Skipped(RecoverySkipReason::Stopped));
         }
 
+        // 在准备阶段独占“重读、采纳或入队、登记”。派发另行取锁并重查 MQ，
+        // 不让网络响应或未调用 launch 的客户端长期占住其他宿主的恢复机会。
+        let Ok(_preparing) = activation.preparation.try_lock() else {
+            return Ok(ThreadOutcome::Skipped(RecoverySkipReason::AlreadyRunning));
+        };
+        let preparation =
+            match crate::host::dispatch_lock::acquire(self.resources.as_ref(), thread).await {
+                Ok(Some(guard)) => guard,
+                Ok(None) => return Ok(ThreadOutcome::Skipped(RecoverySkipReason::AlreadyRunning)),
+                Err(detail) => return self.thread_failure(thread, detail, fatal),
+            };
+        if preparation.is_local() {
+            // 上轮可能在范围读取与加锁之间完成。不能靠陈旧的 working 重建提醒。
+            let current = match self.resources.load_session_meta(thread).await {
+                Ok(meta) => meta,
+                Err(error) => return self.thread_failure(thread, error.to_string(), fatal),
+            };
+            match super::host_session_recovery::effective_work_state(&current) {
+                super::WorkState::Idle => {
+                    return Ok(ThreadOutcome::Skipped(RecoverySkipReason::Idle))
+                }
+                super::WorkState::Stopped => {
+                    return Ok(ThreadOutcome::Skipped(RecoverySkipReason::Stopped))
+                }
+                super::WorkState::Working => {}
+            }
+            if parent.is_some() {
+                if let Err(failure) =
+                    super::host_session_recovery::child_target(thread, &current, parent.as_ref())
+                {
+                    return Ok(ThreadOutcome::Failed(failure));
+                }
+            }
+        }
+
         let queue = self.queue_for(thread);
         // 防重复的唯一进程内事实是 admitted；MQ 行只表示「有一条可复用的待消费提醒」。
         // 这样 `discard`、响应失败或进程内表项被清理后，下一次进入仍能采纳旧提醒，

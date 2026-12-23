@@ -105,7 +105,7 @@ async fn background_without_resources_fails_closed() {
 
 #[test]
 fn child_run_replies_omit_inherited_and_previous_execution_text() {
-    use crate::messages::BaseMessage;
+    use crate::messages::{BaseMessage, ContentBlock};
     use crate::session::subagent::util::ChildRunReplies;
     use crate::session::MessageTranscript;
     use peri_acp_types::store::PersistedPayload;
@@ -116,18 +116,39 @@ fn child_run_replies_omit_inherited_and_previous_execution_text() {
             "earlier child answer",
         ))]);
     let replies = ChildRunReplies::capture(&transcript);
+    let before = transcript.active_payloads();
+    let recovered = ChildRunReplies::capture_active(&before);
     assert!(replies.latest_text(&transcript).is_empty());
+    assert!(recovered.latest_active_text(&before).is_empty());
 
+    transcript.stage_ai_message(BaseMessage::ai_from_blocks(vec![
+        ContentBlock::text(" current "),
+        ContentBlock::reasoning("private reasoning"),
+        ContentBlock::tool_use(
+            "call",
+            "lookup",
+            serde_json::json!({"key":"private argument"}),
+        ),
+        ContentBlock::text("child answer "),
+    ]));
+    transcript.stage_tool_result(BaseMessage::tool_result("call", "private tool output"));
+    transcript.commit_staged();
     let hidden = BaseMessage::ai("excluded answer");
     let hidden_id = hidden.id();
-    for message in [
-        BaseMessage::ai(" current child answer "),
-        BaseMessage::ai("  "),
-        hidden,
-    ] {
+    for message in [BaseMessage::ai("  "), hidden] {
         transcript.stage_ai_message(message);
         transcript.commit_staged();
     }
     transcript.set_excluded(hidden_id, true);
     assert_eq!(replies.latest_text(&transcript), "current child answer");
+    let mut after = transcript.active_payloads();
+    assert_eq!(
+        recovered.latest_active_text(&after),
+        replies.latest_text(&transcript)
+    );
+
+    // Compact 后前缀消失、旧消息移到末尾，仍以消息身份区分本轮回复。
+    after.drain(..before.len());
+    after.push(before.last().expect("earlier child message").clone());
+    assert_eq!(recovered.latest_active_text(&after), "current child answer");
 }

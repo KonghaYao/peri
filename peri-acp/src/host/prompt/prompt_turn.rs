@@ -300,11 +300,7 @@ pub(super) async fn run_prompt_attempt(
                 .attach_attempt(&run.ticket, cancel.clone())
                 .await
             {
-                return Ok(outcome::PromptOutcome {
-                    response: Value::Null,
-                    unstarted: true,
-                    execution_binding: None,
-                });
+                return Ok(outcome::PromptOutcome::unstarted(Value::Null));
             }
             run.ticket.clone()
         }
@@ -367,11 +363,11 @@ pub(super) async fn run_prompt_attempt(
             )
             .await;
         input_attempt_guard.disarm();
-        return Ok(outcome::PromptOutcome {
-            response: prompt_wire_response(None, executor::PromptStopReason::Cancelled, 0)?,
-            unstarted: true,
-            execution_binding: None,
-        });
+        return Ok(outcome::PromptOutcome::unstarted(prompt_wire_response(
+            None,
+            executor::PromptStopReason::Cancelled,
+            0,
+        )?));
     };
     // activation 监听器必须在移交正文**之前**建立：它是可失败的启动步骤，
     // 失败时 Host 仍持有有效上下文，下一次使用不受影响。
@@ -387,6 +383,7 @@ pub(super) async fn run_prompt_attempt(
     let (
         cwd,
         history_payloads,
+        recovering_child,
         _handoff_guard,
         thread_id,
         frozen,
@@ -447,6 +444,7 @@ pub(super) async fn run_prompt_attempt(
         (
             state.cwd.clone(),
             history_payloads,
+            state.recovery_settlement_pending,
             handoff_guard,
             state.thread_id.clone(),
             state.frozen.clone(),
@@ -471,6 +469,8 @@ pub(super) async fn run_prompt_attempt(
     // 不再预构整段 `BaseMessage` 投影：执行器只在 keepgoing 短路或命中
     // slash 命令时按需派生（S2 命令识别前置）。
     let is_empty = history_payloads.is_empty();
+    let replies = recovering_child
+        .then(|| peri_agent::session::subagent::ChildRunReplies::capture_active(&history_payloads));
     // 交互 endpoint：session 级路由按**本轮正在使用的 transport** 发布当前轮
     // endpoint（guard 在轮末 / 提前返回时清除）；没有 session 环境（无工作区
     // 装配的退化会话）时才回落到本轮固定 broker。
@@ -726,10 +726,13 @@ pub(super) async fn run_prompt_attempt(
     }
     let result = handle.take_result();
     notifications.mark_terminal();
+    // finish_attempt 会移除 active。调度与持久收尾必须共用同一次原因快照。
+    let steered = result.stop_reason == executor::PromptStopReason::Cancelled
+        && user_input_mailbox.is_steer_interruption(&input_attempt);
     if !result.ok || result.failure.is_some() {
         if let Some((activation, watermark, result_watermark)) = attempt_activation {
             if result.stop_reason == executor::PromptStopReason::Cancelled {
-                if user_input_mailbox.is_steer_interruption(&input_attempt) {
+                if steered {
                     // 模型调用/流式期间的显式发送打断当前 turn：MQ 已放行输入，
                     // 收尾后必须继续调度。工具批次/空闲阶段的立即发送走软注入，
                     // 不会进入取消分支。
@@ -779,10 +782,12 @@ pub(super) async fn run_prompt_attempt(
     let compact_committed =
         result.history_replaced_by_compaction && !result.persistence_inconsistent;
     let execution_binding = result.execution_binding.clone();
+    let child_output = outcome::recovered_child_output(replies, &result);
     let response = finish_prompt_turn(
         sessions,
         &session_id,
         continuation && !managed_input,
+        steered,
         result,
         Some(deployment.session_resources.clone()),
     )
@@ -795,6 +800,7 @@ pub(super) async fn run_prompt_attempt(
         response,
         unstarted: false,
         execution_binding,
+        child_output,
     })
 }
 
@@ -802,6 +808,7 @@ pub(in super::super) async fn finish_prompt_turn(
     sessions: &SharedSessions,
     session_id: &str,
     continuation: bool,
+    steered: bool,
     result: executor::PromptResult,
     session_resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
 ) -> Result<Value, AcpError> {
@@ -907,13 +914,9 @@ pub(in super::super) async fn finish_prompt_turn(
             }
         }
     }
-    // durable 收尾：先落续跑意图，再落占用快照。取消分支写 `stopped`，此后再无 `idle`
-    // 写入覆盖它——这就是 Stop 意图不被收尾覆盖的顺序保证。提交结果不确定时不写，
-    // 保留最后一次已提交的事实。
-    //
-    // 正常收尾不是无条件写 `idle`：收尾与消息接纳共用协调，仍需处理的新消息
-    // （`EnsureProcessing`）留在 MQ 时保持 `working`，已显式停止的 thread 不被解除
-    // （设计 §5.1）。
+    // 用户 Stop 写 stopped。发送新输入打断旧请求时，wire 仍回 cancelled，
+    // 但工作意图按普通收尾裁决。MQ 中待处理的输入保持 working，并发 Stop
+    // 已写入的 stopped 也不会被解除。提交结果不确定时不写（设计 §5.1）。
     //
     // 冷 child 恢复的本轮跳过工作意图：终态与 `work_state` 由 prompt dispatch 的
     // `finalize_child_terminal` 与结果消息一次提交（设计 §5.3），这里只更新占用快照。
@@ -926,7 +929,7 @@ pub(in super::super) async fn finish_prompt_turn(
             let thread_id = ThreadId::from(thread_id.clone());
             if !recovery_settlement_pending {
                 let written = match work_state {
-                    WorkState::Stopped => {
+                    WorkState::Stopped if !steered => {
                         super::super::work_state::set_work_state_with_retry(
                             resources,
                             &thread_id,

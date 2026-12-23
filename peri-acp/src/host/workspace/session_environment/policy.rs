@@ -4,6 +4,8 @@
 //! 运行期只在本地 Board 开启后解析可执行文件，准备专用数据目录。
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use peri_acp_types::beta_flags::BetaFlags;
 use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
@@ -101,10 +103,15 @@ pub(crate) fn frozen_runtime_env(
 /// Only local, verified workspace roots can select a managed server. A project
 /// cannot provide an executable or redirect another project's database.
 pub(super) async fn board_input(
-    root: Option<&std::path::Path>,
+    root: Option<&Path>,
     local_workspace_enabled: bool,
     closed: &HashSet<String>,
 ) -> Result<Option<peri_acp_types::plugin::BoardStdio>, super::AcpError> {
+    #[cfg(test)]
+    if crate::host::workspace::board_consumer_test_hook::active() {
+        // 测试桩：不要求真实 vb，也不向 MCP 配置注入 Board stdio 子进程。
+        return Ok(None);
+    }
     if !local_workspace_enabled || closed.contains(crate::session::BOARD_CAPABILITY) {
         return Ok(None);
     }
@@ -114,38 +121,68 @@ pub(super) async fn board_input(
     let home = dirs::home_dir()
         .filter(|p| p.is_absolute())
         .ok_or_else(|| super::AcpError::new(-32010, "Board requires an absolute home directory"))?;
-    let binary = match std::env::var_os("PERI_BOARD_BIN") {
-        Some(path) => std::path::PathBuf::from(path),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|path| {
-                path.parent().map(|parent| {
-                    parent.join("peri-resources/board").join(if cfg!(windows) {
-                        "vb.exe"
-                    } else {
-                        "vb"
-                    })
-                })
-            })
-            .ok_or_else(|| super::AcpError::new(-32010, "Cannot locate bundled vb executable"))?,
-    };
     let root = root.to_owned();
-    tokio::task::spawn_blocking(move || binding(&root, &home, binary))
-        .await
-        .map_err(|_| super::AcpError::new(-32010, "Board directory preparation interrupted"))?
-        .map(Some)
+    tokio::task::spawn_blocking(move || {
+        let binary = board_binary(
+            std::env::var_os("PERI_BOARD_BIN").as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )?;
+        binding(&root, &home, binary)
+    })
+    .await
+    .map_err(|_| super::AcpError::new(-32010, "Board preparation interrupted"))?
+    .map(Some)
+}
+
+const VB: &str = if cfg!(windows) { "vb.exe" } else { "vb" };
+
+fn board_binary(
+    override_bin: Option<&OsStr>,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, super::AcpError> {
+    if let Some(bin) = override_bin {
+        let bin = Path::new(bin);
+        if bin.is_absolute() && executable(bin) {
+            return Ok(bin.to_owned());
+        }
+        return Err(super::AcpError::new(
+            -32010,
+            "PERI_BOARD_BIN must be an absolute path to an executable. Unset it to use vb on PATH.",
+        ));
+    }
+
+    // Resolve in the host before spawning. Empty or relative entries could select a workspace file.
+    std::env::split_paths(path.unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(VB))
+        .find(|bin| executable(bin))
+        .ok_or_else(|| super::AcpError::new(
+            -32010,
+            "Board requires vb on PATH. Install rs-board with `mise use -g github:KonghaYao/rs-board@0.93.0` or disable coordinator-v1.",
+        ))
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 fn binding(
-    root: &std::path::Path,
-    home: &std::path::Path,
-    binary: std::path::PathBuf,
+    root: &Path,
+    home: &Path,
+    binary: PathBuf,
 ) -> Result<peri_acp_types::plugin::BoardStdio, super::AcpError> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use sha2::{Digest, Sha256};
-    if !binary.is_absolute() || !binary.is_file() {
-        return Err(super::AcpError::new(-32010, "Board requires vb with stdio MCP support. Install the bundled binary or set PERI_BOARD_BIN to its absolute path."));
-    }
     let project = Sha256::digest(root.as_os_str().as_encoded_bytes());
     let parent = home.join(".peri/boards");
     let dir = parent.join(URL_SAFE_NO_PAD.encode(project));
@@ -164,7 +201,7 @@ fn binding(
     })
 }
 
-fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+fn private_dir(path: &Path) -> std::io::Result<()> {
     use std::fs::DirBuilder;
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -195,6 +232,66 @@ fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    fn stub_vb(path: &Path) {
+        std::fs::write(path, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn board_binary_prefers_explicit_path_and_never_falls_back_on_invalid_override() {
+        let binary = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = Some(dir.path().as_os_str());
+        let vb = dir.path().join(VB);
+        stub_vb(&vb);
+        assert_eq!(board_binary(None, path).unwrap(), vb);
+        assert_eq!(
+            board_binary(Some(binary.as_os_str()), path).unwrap(),
+            binary
+        );
+        for invalid in [
+            Path::new(""),
+            Path::new(VB),
+            dir.path(),
+            &dir.path().join("missing"),
+        ] {
+            assert!(board_binary(Some(invalid.as_os_str()), path).is_err());
+        }
+    }
+
+    #[test]
+    fn board_binary_searches_absolute_host_directories_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first bin");
+        let second = dir.path().join("second");
+        let path = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("bin"),
+            &first,
+            &second,
+        ])
+        .unwrap();
+        assert!(board_binary(None, None).is_err());
+        assert!(board_binary(None, Some(&path)).is_err());
+        for bin in [&second, &first] {
+            std::fs::create_dir(bin).unwrap();
+            let vb = bin.join(VB);
+            stub_vb(&vb);
+            assert_eq!(board_binary(None, Some(&path)).unwrap(), vb);
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(first.join(VB)).unwrap();
+            std::fs::write(first.join(VB), b"not executable").unwrap();
+            assert_eq!(board_binary(None, Some(&path)).unwrap(), second.join(VB));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn board_binding_refuses_redirected_data() {
@@ -209,16 +306,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn board_binding_is_stable_across_sessions_and_rejects_relative_executables() {
+    async fn board_binding_is_stable_across_sessions() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("workspace");
         let binary = std::env::current_exe().unwrap();
-        let bind = |path: &std::path::Path| binding(path, home.path(), binary.clone()).unwrap();
+        let bind = |path: &Path| binding(path, home.path(), binary.clone()).unwrap();
         let a = bind(&root);
         assert_eq!(bind(&root).dir, a.dir);
         assert_ne!(bind(&root.join("other")).dir, a.dir);
         assert!(a.dir.starts_with(home.path().join(".peri/boards")));
-        assert!(binding(&root, home.path(), "vb".into()).is_err());
         assert!(board_input(None, false, &HashSet::new())
             .await
             .unwrap()

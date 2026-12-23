@@ -1,0 +1,37 @@
+peri SHA256 3131878752f3332569f9920a132fe66c5ebf1b6659f679cfa7ed5b108f629239
+case control
+  parent=01a29748-9721-7050-a2e4-c469f8eee37f child=01a29748-9f71-7360-9b56-044780f8ebff
+  result=c276c6cd-76c0-493d-b260-1b54db50d812 destination=01a29748-9721-7050-a2e4-c469f8eee37f payload_has_code=True
+  body="后台任务结果\ntask_id: bg-01a29748-9f71-7360-9b56-045f41aa48a0\nagent: fork\nstate: succeeded\nexit_code: unknown\nstdout: unknown\nstderr: unknown\nresult:\nchild-code-73491\nchild_thread_id: 01a29748-9f71-7360-9b56-044780f8ebff (resume with Agent(resume_thread_id: 01a29748-9f71-7360-9b56-044780f8ebff))"
+  pids=[9] parent_calls=3 child_calls=1 saved_child=child-code-73491 result_history=1 result_requests=1 code_in_requests=[True] final=parent-read-73491 final_commits=1 child=done/idle parent=active/idle mq=0
+  MATCH child output visibility and final answer vs control
+case running
+  parent=01a29748-a671-79d3-bd97-44a896e5af2c child=01a29748-af1d-7c03-82d1-e260d397f0e8
+  SIGKILL pid=38 at=running pending=0 rows=6
+  result=c8d3c813-c005-4935-89e8-f80130b8a932 destination=01a29748-a671-79d3-bd97-44a896e5af2c payload_has_code=False
+  body="后台任务结果\ntask_id: 01a29748-af1d-7c03-82d1-e260d397f0e8\nagent: fork\nstate: completed\nstop_reason: end_turn\nchild_thread_id: 01a29748-af1d-7c03-82d1-e260d397f0e8 (resume with Agent(resume_thread_id: 01a29748-af1d-7c03-82d1-e260d397f0e8))\nnotice: 该子会话在进入会话的恢复中继续执行，本轮已结束；完整正文在其自身 thread 的历史中。"
+  pids=[38, 62] parent_calls=4 child_calls=2 saved_child=child-code-73491 result_history=1 result_requests=1 code_in_requests=[False] final=parent-result-unavailable final_commits=1 child=done/idle parent=active/idle mq=0
+  COUNTEREXAMPLE child output visibility and final answer vs control
+case queued
+  parent=01a29748-b63e-7d82-a184-67a1b4d67dd0 child=01a29748-be8c-7411-8346-7220651a36b2
+  result=4a7d69bf-4a77-489c-ae9d-eb0682eb95eb destination=01a29748-b63e-7d82-a184-67a1b4d67dd0 payload_has_code=True
+  body="后台任务结果\ntask_id: bg-01a29748-be8c-7411-8346-723134a409a6\nagent: fork\nstate: succeeded\nexit_code: unknown\nstdout: unknown\nstderr: unknown\nresult:\nchild-code-73491\nchild_thread_id: 01a29748-be8c-7411-8346-7220651a36b2 (resume with Agent(resume_thread_id: 01a29748-be8c-7411-8346-7220651a36b2))"
+  SIGKILL pid=92 at=queued pending=1 rows=7
+  pids=[92, 118] parent_calls=3 child_calls=1 saved_child=child-code-73491 result_history=1 result_requests=1 code_in_requests=[True] final=parent-read-73491 final_commits=1 child=done/idle parent=active/idle mq=0
+  MATCH child output visibility and final answer vs control
+case received
+  parent=01a29748-c59a-7291-a30c-1b6b8c835f2f child=01a29748-cde7-7a12-9fc7-85194001f56b
+  result=f01e8f35-9df4-4cc0-9b13-012f7bad1073 destination=01a29748-c59a-7291-a30c-1b6b8c835f2f payload_has_code=True
+  body="后台任务结果\ntask_id: bg-01a29748-cde7-7a12-9fc7-852be42123b2\nagent: fork\nstate: succeeded\nexit_code: unknown\nstdout: unknown\nstderr: unknown\nresult:\nchild-code-73491\nchild_thread_id: 01a29748-cde7-7a12-9fc7-85194001f56b (resume with Agent(resume_thread_id: 01a29748-cde7-7a12-9fc7-85194001f56b))"
+  SIGKILL pid=142 at=received pending=0 rows=9
+  pids=[142, 169] parent_calls=4 child_calls=1 saved_child=child-code-73491 result_history=1 result_requests=2 code_in_requests=[True, True] final=parent-read-73491 final_commits=1 child=done/idle parent=active/idle mq=0
+  MATCH child output visibility and final answer vs control
+case running+queued+received
+  parent=01a29748-d572-73f0-8535-0e368cc9af70 child=01a29748-dd79-7fb3-9f3d-eff43bca4584
+  SIGKILL pid=192 at=running pending=0 rows=6
+  result=7d3c4b86-9b11-4c06-9c08-1774d028ca3f destination=01a29748-d572-73f0-8535-0e368cc9af70 payload_has_code=False
+  body="后台任务结果\ntask_id: 01a29748-dd79-7fb3-9f3d-eff43bca4584\nagent: fork\nstate: completed\nstop_reason: end_turn\nchild_thread_id: 01a29748-dd79-7fb3-9f3d-eff43bca4584 (resume with Agent(resume_thread_id: 01a29748-dd79-7fb3-9f3d-eff43bca4584))\nnotice: 该子会话在进入会话的恢复中继续执行，本轮已结束；完整正文在其自身 thread 的历史中。"
+  SIGKILL pid=217 at=queued pending=1 rows=9
+  SIGKILL pid=244 at=received pending=0 rows=11
+  pids=[192, 217, 244, 266] parent_calls=5 child_calls=2 saved_child=child-code-73491 result_history=1 result_requests=2 code_in_requests=[False, False] final=parent-result-unavailable final_commits=1 child=done/idle parent=active/idle mq=0
+  COUNTEREXAMPLE child output visibility and final answer vs control

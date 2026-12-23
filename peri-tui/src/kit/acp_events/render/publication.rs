@@ -8,7 +8,6 @@ use crate::kit::atoms::{VIEW_MODELS, ViewModelsSnapshot};
 use crate::kit::tui_render_unit::FoldKey;
 use crate::kit::tui_render_unit::FoldState;
 use crate::kit::tui_render_unit::TuiCollapsedGroup;
-use crate::kit::tui_render_unit::TuiDivider;
 use crate::kit::tui_render_unit::TuiNoteLevel;
 use crate::kit::tui_render_unit::TuiRenderUnit;
 use crate::kit::tui_render_unit::TuiTodoSummary;
@@ -382,16 +381,16 @@ fn decorated_history(
         let mut incoming = history.clone();
         incoming.truncate(added);
         let earlier_prompt = insert_turn_dividers(&mut incoming, 0, false);
-        if earlier_prompt
-            && prefix.has_prompt
-            && let Some(first) = old.iter().position(is_visible_user_prompt)
+        let split = earlier_prompt && prefix.has_prompt;
+        if incoming.back().is_some_and(|vm| vm.has_assistant_text())
+            && old.front().is_some_and(|vm| vm.has_assistant_text())
         {
+            incoming.push_back(TuiRenderUnit::unlabeled_divider());
+        }
+        if split && let Some(first) = old.iter().position(is_visible_user_prompt) {
             let suffix = old.split_off(first);
             incoming.append(old);
-            incoming.push_back(TuiRenderUnit::TuiDivider(TuiDivider {
-                label: None,
-                content_hash: 0,
-            }));
+            incoming.push_back(TuiRenderUnit::unlabeled_divider());
             old = suffix;
         }
         (
@@ -413,35 +412,84 @@ fn decorated_history(
     (items, prefix)
 }
 
-/// Put the rule immediately before every user prompt after the first one.
-/// This projection depends only on transcript order, so completion and replay
-/// cannot remove a rule that was already visible. Keep `committed` free of
-/// presentation rows, since cancellation and replay address its real messages.
-pub(super) fn insert_turn_dividers(
+/// Rule before later prompts and between adjacent replies; `committed` stays free of presentation rows.
+pub(crate) fn insert_turn_dividers(
     items: &mut im::Vector<TuiRenderUnit>,
     start: usize,
-    mut seen_prompt: bool,
+    seen_prompt: bool,
 ) -> bool {
-    // Leave a stable prefix and the common streaming case (no new divider) entirely shared.
-    // On a cold publication, repeated inserts in the middle of an im::Vector would repeatedly
-    // split and rebalance the remaining suffix. Each new row is appended exactly once here.
-    let first = (start..items.len()).find(|&slot| {
-        if !is_visible_user_prompt(&items[slot]) {
-            return false;
-        }
-        std::mem::replace(&mut seen_prompt, true)
-    });
-    if let Some(first) = first {
-        let tail = items.split_off(first);
-        for unit in tail {
-            if is_visible_user_prompt(&unit) {
-                items.push_back(TuiRenderUnit::TuiDivider(TuiDivider {
-                    label: None,
-                    content_hash: 0,
-                }));
+    project_dividers(items, start, seen_prompt, DividerLayout::Chat)
+}
+
+/// Quest expanded body: one rule between every pair of adjacent rendered posts.
+/// `first_post` is the slot right after the synthetic title prompt, so the title
+/// never gets a leading rule and a lone post gets none.
+pub(crate) fn insert_quest_dividers(items: &mut im::Vector<TuiRenderUnit>, first_post: usize) {
+    project_dividers(
+        items,
+        first_post.saturating_add(1),
+        false,
+        DividerLayout::QuestPosts,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DividerLayout {
+    /// Chat transcript: before later prompts and between directly adjacent replies.
+    Chat,
+    /// Quest expanded body: every rendered post boundary, including follow-ups.
+    QuestPosts,
+}
+
+fn project_dividers(
+    items: &mut im::Vector<TuiRenderUnit>,
+    start: usize,
+    seen_prompt: bool,
+    layout: DividerLayout,
+) -> bool {
+    // Leave the stable prefix and common streaming case shared; split once and append each row once.
+    let mut scan_seen = seen_prompt;
+    let previous = start.checked_sub(1).and_then(|slot| items.get(slot));
+    let mut prev_assistant = previous.is_some_and(|vm| vm.has_assistant_text());
+    let mut prev_divider = previous.is_some_and(|vm| vm.is_unlabeled_divider());
+    let mut first = None;
+    for slot in start..items.len() {
+        let unit = &items[slot];
+        let prompt = is_visible_user_prompt(unit) && std::mem::replace(&mut scan_seen, true);
+        let needs_rule = match layout {
+            DividerLayout::Chat => {
+                (prompt && !prev_divider) || (unit.has_assistant_text() && prev_assistant)
             }
-            items.push_back(unit);
+            DividerLayout::QuestPosts => !prev_divider && !unit.is_unlabeled_divider(),
+        };
+        if needs_rule {
+            first = Some(slot);
+            break;
         }
+        prev_assistant = unit.has_assistant_text();
+        prev_divider = unit.is_unlabeled_divider();
+    }
+    let Some(first) = first else { return scan_seen };
+    let tail = items.split_off(first);
+    let mut seen_prompt = scan_seen;
+    prev_assistant = items.back().is_some_and(|vm| vm.has_assistant_text());
+    prev_divider = items.back().is_some_and(|vm| vm.is_unlabeled_divider());
+    for unit in tail {
+        let prompt = is_visible_user_prompt(&unit);
+        let needs_rule = match layout {
+            DividerLayout::Chat => {
+                (prompt && seen_prompt && !prev_divider)
+                    || (unit.has_assistant_text() && prev_assistant)
+            }
+            DividerLayout::QuestPosts => !prev_divider && !unit.is_unlabeled_divider(),
+        };
+        if needs_rule {
+            items.push_back(TuiRenderUnit::unlabeled_divider());
+        }
+        seen_prompt |= prompt;
+        prev_assistant = unit.has_assistant_text();
+        prev_divider = unit.is_unlabeled_divider();
+        items.push_back(unit);
     }
     seen_prompt
 }
@@ -510,12 +558,14 @@ pub(super) fn insert_todo_summary(
     // trailing 最终回答 = 含正文的 assistant bubble（流式或已冻结的 turn 尾部）。
     // 纯 reasoning 气泡在分组侧是过程单元（`is_body_unit` 判 text 为空），若把它当
     // 最终回答，todo 会插到它前面，把末尾过程段切成两段（尾部单独成组）。
-    let is_trailing_answer = matches!(
-        items.back(),
-        Some(TuiRenderUnit::TuiAssistantBubble(b)) if !b.text.is_empty()
-    );
+    let is_trailing_answer = items.back().is_some_and(TuiRenderUnit::has_assistant_text);
     let insert_at = if is_trailing_answer {
-        items.len() - 1
+        let mut slot = items.len() - 1;
+        if slot > 0 && items[slot - 1].is_unlabeled_divider() {
+            items.remove(slot - 1);
+            slot -= 1;
+        }
+        slot
     } else {
         items.len()
     };
@@ -548,7 +598,9 @@ pub(super) fn is_body_unit(
         // Group members only publish text and fold hits. Preserve the image viewer target.
         TuiRenderUnit::TuiToolCard(card) => !card.images.is_empty(),
         // A zero-line placeholder must not become a visible one-step summary.
-        TuiRenderUnit::TuiAssistantBubble(b) => !b.text.is_empty() || b.reasoning.is_none(),
+        TuiRenderUnit::TuiAssistantBubble(bubble) => {
+            vm.has_assistant_text() || bubble.reasoning.is_none()
+        }
         TuiRenderUnit::TuiSystemNote(note) => note.level == TuiNoteLevel::Error,
         TuiRenderUnit::TuiSystemReminder(reminder) => {
             reminder.required

@@ -85,6 +85,7 @@ async fn compact_once(
         transcript,
         None,
         config,
+        false,
         pressure,
         false,
         &mut failures,

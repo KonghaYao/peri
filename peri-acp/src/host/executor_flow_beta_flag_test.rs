@@ -92,3 +92,54 @@ async fn agent_tool_schema_has_no_background_mode_regardless_of_legacy_flag() {
         );
     }
 }
+
+/// `async-compact-v1` 冻结值经 ACP 装配投影到 StageContext；缺省关闭。
+#[tokio::test]
+async fn async_compact_beta_flag_projects_into_stage_context() {
+    use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, ASYNC_COMPACT_V1};
+    use peri_agent::session::FrozenContext;
+
+    let ctx = executor_flow_tests::make_session_context("async-compact-beta-flag").await;
+    for enabled in [false, true] {
+        let flags = if enabled {
+            BetaFlags::from_values([(
+                ASYNC_COMPACT_V1.to_string(),
+                BetaFlagValue {
+                    enabled: true,
+                    origin: BetaFlagOrigin::Workspace,
+                },
+            )])
+        } else {
+            BetaFlags::default()
+        };
+        let frozen_session = FrozenSessionData::from_frozen_parts(
+            FrozenContext::builder()
+                .system_prompt("ASYNC-COMPACT-BETA-FLAG")
+                .claude_md("")
+                .skill_summary("")
+                .date("2026-12-22")
+                .beta_flags(flags)
+                .build(),
+            None,
+        );
+        let request = StageBuildRequest {
+            cached_llm: None,
+            frozen_session,
+            event_handler: Arc::new(NoopEventHandler),
+            agent_overrides: None,
+            preload_skills: Vec::new(),
+            child_handler_factory: None,
+            auxiliary_model: None,
+            thread_persistence: Default::default(),
+            goal_controller: None,
+            task_manager: None,
+            on_bg_complete: None,
+        };
+        let (out, _) =
+            executor_flow_tests::make_stage_build(&ctx)(request).expect("stage 装配必须成功");
+        assert_eq!(
+            out.context.compact.async_compact, enabled,
+            "stage 异步压缩只能由冻结的 async-compact-v1 决定"
+        );
+    }
+}

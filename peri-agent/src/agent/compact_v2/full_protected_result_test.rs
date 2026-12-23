@@ -472,6 +472,7 @@ async fn async_result_manual_and_auto_full_share_protection() {
             &mut transcript,
             Some(&model),
             &CompactConfig::default(),
+            false,
             &pressure,
             force,
             &mut failures,

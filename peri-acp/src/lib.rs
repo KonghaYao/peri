@@ -24,3 +24,7 @@ pub mod prompt;
 pub mod provider;
 pub mod session;
 pub mod transport;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use host::board_consumer::BoardConsumerTestHandle;

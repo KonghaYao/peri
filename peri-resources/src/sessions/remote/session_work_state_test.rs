@@ -134,6 +134,80 @@ async fn current_store_round_trips_work_state_and_context_usage() {
     assert_eq!(tokens, None);
 }
 
+#[tokio::test]
+async fn automatic_work_requires_exactly_one_confirmed_effect_even_on_replay() {
+    let data = RemoteSessionData::closed_for_test(StoreId::mint());
+    let id = SESSION.to_owned();
+    assert!(data.local_dispatch_namespace().is_none());
+    for counts in [&[][..], &[1][..], &[0, 2][..], &[1, 1][..]] {
+        let error = data.automatic_work_result(&id, counts).await.unwrap_err();
+        assert!(error.is_persistence_uncertain());
+    }
+    // 用已关闭的连接验证拒绝和准入都只看原事务证据。
+    assert!(data.automatic_work_result(&id, &[0, 1]).await.unwrap());
+    assert!(!data.automatic_work_result(&id, &[1, 0]).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn automatic_work_preserves_stopped_and_distinguishes_a_missing_session() {
+    let fixture = current_fixture(StoreAccess::ReadWrite).await;
+    let id = SESSION.to_owned();
+    let data = &fixture.data;
+    assert!(data.try_begin_automatic_work(&id).await.unwrap());
+    assert!(data.try_begin_automatic_work(&id).await.unwrap());
+    assert_eq!(
+        data.load_meta(&id).await.unwrap().work_state,
+        WorkState::Working
+    );
+    data.set_work_state(&id, WorkState::Stopped).await.unwrap();
+    assert!(!data.try_begin_automatic_work(&id).await.unwrap());
+    assert_eq!(
+        data.load_meta(&id).await.unwrap().work_state,
+        WorkState::Stopped
+    );
+    data.set_work_state(&id, WorkState::Idle).await.unwrap();
+    sqlx::query("UPDATE threads SET agent_status = 'done' WHERE id = $1")
+        .bind(&id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(!data.try_begin_automatic_work(&id).await.unwrap());
+    assert_eq!(
+        data.load_meta(&id).await.unwrap().work_state,
+        WorkState::Idle
+    );
+    let error = data
+        .try_begin_automatic_work(&"missing".to_owned())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.kind(), SessionResourceErrorKind::NotFound));
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn automatic_work_lost_reply_does_not_admit_execution() {
+    let fixture = current_fixture(StoreAccess::ReadWrite).await;
+    let id = SESSION.to_owned();
+    fixture
+        .data
+        .inject_faults(super::mutation::FaultPlan {
+            drop_reply: Some("try_begin_automatic_work".to_owned()),
+            drop_before_send: None,
+        })
+        .await;
+    let error = fixture
+        .data
+        .try_begin_automatic_work(&id)
+        .await
+        .unwrap_err();
+    assert!(error.is_persistence_uncertain());
+    assert_eq!(
+        fixture.data.load_meta(&id).await.unwrap().work_state,
+        WorkState::Working
+    );
+}
+
 // ─── 认领收尾：状态与工作意图同批 ──────────────────────────────────────────────
 
 /// 子会话行：认领中（`active` + `working`），供收尾批次改写。

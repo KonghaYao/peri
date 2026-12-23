@@ -28,6 +28,8 @@ pub(crate) struct PendingCompact {
     failed_this_turn: AtomicBool,
 }
 
+// Internal short-lived enum: `Publish(Job)` is built only on low-frequency compact publish paths; keeping the payload by value avoids extra heap allocation and indirection.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Poll {
     Continue,
     Running,

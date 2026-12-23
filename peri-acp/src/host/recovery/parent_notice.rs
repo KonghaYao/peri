@@ -3,14 +3,15 @@
 //!
 //! 通知按普通后台结果的 `ensure_processing` 策略入队：它既是结果事实，也允许
 //! 把收到结果的父级从 `idle` 推进到 `working`。live 且已激活的父级在入队后收到
-//! 唤醒；其余父级下一次进入时消费同一份持久行。收件人固定为 child 的直接父
-//! `parent_thread_id`（保留的持久父链），不按显式 resume 的调用者改投。
+//! 唤醒；其余父级下一次进入时消费同一份持久行。收件人取恢复协调器核验过的
+//! `completion_target`，显式 resume 时可与历史父级不同。
 
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::{MessageKind, MessagePolicy, MessageSource, QueuedMessage};
 use peri_acp_types::system_reminder::{
-    ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,
-    ReminderSource, SystemReminder, TrustedSystemReminder, TrustedSystemReminderFactory,
+    encode_system_reminder, ReminderAudience, ReminderAudiences, ReminderCategory,
+    ReminderDelivery, ReminderSeverity, ReminderSource, SystemReminder, TrustedSystemReminder,
+    TrustedSystemReminderFactory, MAX_REMINDER_BODY_BYTES, MAX_REMINDER_JSON_BYTES,
     SYSTEM_REMINDER_VERSION,
 };
 use peri_acp_types::thread::{AgentStatus, ThreadId, WorkState};
@@ -23,6 +24,10 @@ use crate::session::RecoveryDelivery;
 
 /// 本次恢复 turn 的结束事实（来自 continuation dispatch 的结果）。
 pub(crate) enum ChildTurnOutcome<'outcome> {
+    /// 正常结束，且本次执行有可交付的非空 AI 正文。
+    Completed {
+        output: &'outcome str,
+    },
     /// turn 已结束；`stop_reason` 是 ACP 停止原因的 snake_case 字面量。
     Finished {
         stop_reason: &'outcome str,
@@ -37,7 +42,10 @@ impl ChildTurnOutcome<'_> {
     /// 通知里的 `state`：正常结束写 `completed`，其余如实写停止原因。
     fn state(&self) -> &str {
         match self {
-            Self::Finished { stop_reason } if *stop_reason == "end_turn" => "completed",
+            Self::Completed { .. }
+            | Self::Finished {
+                stop_reason: "end_turn",
+            } => "completed",
             Self::Finished { stop_reason } => stop_reason,
             Self::Failed { .. } => "failed",
         }
@@ -48,7 +56,7 @@ impl ChildTurnOutcome<'_> {
     fn agent_status(&self) -> AgentStatus {
         match self {
             Self::Finished { stop_reason } if *stop_reason == "cancelled" => AgentStatus::Cancelled,
-            Self::Finished { .. } => AgentStatus::Done,
+            Self::Completed { .. } | Self::Finished { .. } => AgentStatus::Done,
             Self::Failed { .. } => AgentStatus::Error,
         }
     }
@@ -57,16 +65,23 @@ impl ChildTurnOutcome<'_> {
 /// 一次 prompt dispatch 的结果 → 通知的结束事实。
 ///
 /// 停止原因取自 ACP 响应（`stopReason`），失败保留协议错误码与消息。
-pub(crate) fn turn_outcome(
-    result: &Result<serde_json::Value, crate::transport::types::AcpError>,
-) -> ChildTurnOutcome<'_> {
+pub(crate) fn turn_outcome<'outcome>(
+    result: &'outcome Result<serde_json::Value, crate::transport::types::AcpError>,
+    output: Option<&'outcome str>,
+) -> ChildTurnOutcome<'outcome> {
     match result {
-        Ok(value) => ChildTurnOutcome::Finished {
-            stop_reason: value
+        Ok(value) => {
+            let stop_reason = value
                 .get("stopReason")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown"),
-        },
+                .unwrap_or("unknown");
+            match (stop_reason, output.map(str::trim)) {
+                ("end_turn", Some(text)) if !text.is_empty() => {
+                    ChildTurnOutcome::Completed { output: text }
+                }
+                _ => ChildTurnOutcome::Finished { stop_reason },
+            }
+        }
         Err(error) => ChildTurnOutcome::Failed {
             code: error.code,
             message: &error.message,
@@ -78,8 +93,7 @@ pub(crate) fn turn_outcome(
 ///
 /// 终态、`work_state` 与结果消息共用一次 `finalize_child_terminal`
 /// （设计 §5.3）：提交成功前不宣称已投递，重复结算按稳定消息身份幂等。
-/// 收件人固定为持久父链上的直接父（`delivery.parent`），不按显式 resume 的
-/// 调用者改投；结算后父级任务登记也必须收尾。
+/// 使用已登记收件人（`delivery.parent`）；结算后父级任务登记也必须收尾。
 pub(crate) async fn deliver_child_turn(
     cfg: &AcpServerConfig,
     sessions: &SharedSessions,
@@ -101,7 +115,7 @@ pub(crate) async fn deliver_child_turn(
         .await
         .ok()
         .and_then(|meta| meta.title);
-    let reminder =
+    let (reminder, delivered_output) =
         match child_result_reminder(&child_thread_id, parent, agent_name.as_deref(), &outcome) {
             Ok(reminder) => reminder,
             Err(detail) => {
@@ -154,6 +168,13 @@ pub(crate) async fn deliver_child_turn(
         None
     } else {
         match &outcome {
+            ChildTurnOutcome::Completed { .. } => Some(RecoveryTaskTerminal::Completed {
+                success: true,
+                output: delivered_output.map_or_else(
+                    || format!("result_omitted: too_large\nchild_thread_id: {child_thread_id}"),
+                    str::to_owned,
+                ),
+            }),
             ChildTurnOutcome::Finished { stop_reason } if *stop_reason == "cancelled" => {
                 Some(RecoveryTaskTerminal::Cancelled)
             }
@@ -190,7 +211,7 @@ async fn wake_live_parent(cfg: &AcpServerConfig, parent: &ThreadId, message: Que
 
 /// 同一次恢复 turn 的稳定投递身份：重复结算不产生第二条结果。
 ///
-/// 身份取 child、直接父 thread 与本次恢复提醒的稳定 ID，不取正文/停止原因。
+/// 身份取 child、收件 thread 与本次恢复提醒的稳定 ID，不取正文/停止原因。
 /// 同一 child 再次被恢复时会拿到新提醒，结果身份随之改变；同一恢复的重复结算
 /// 才复用同一 ID（设计 §5.3）。
 fn settlement_delivery_id(
@@ -214,18 +235,57 @@ fn settlement_delivery_id(
     MessageId::from(uuid::Uuid::from_bytes(bytes))
 }
 
-fn child_result_reminder(
+fn child_result_reminder<'outcome>(
+    child_thread_id: &str,
+    parent: &ThreadId,
+    agent_name: Option<&str>,
+    outcome: &ChildTurnOutcome<'outcome>,
+) -> anyhow::Result<(TrustedSystemReminder, Option<&'outcome str>)> {
+    let build = |title: Option<&str>, text: Option<&str>| {
+        build_child_notice(child_thread_id, parent, title, outcome, text)
+    };
+    let ChildTurnOutcome::Completed { output } = *outcome else {
+        return Ok((build(agent_name, None)?, None));
+    };
+    match build(agent_name, Some(output)) {
+        Ok(notice) => return Ok((notice, Some(output))),
+        Err(error) => tracing::warn!(
+            %child_thread_id, parent_thread_id = %parent, %error,
+            "recovered child result omitted; retaining the child thread reference"
+        ),
+    }
+    // 恢复出的标题本身也可能超限。此时只保留固定名称、身份和回查入口。
+    let fallback = build(agent_name, None).or_else(|_| build(None, None))?;
+    Ok((fallback, None))
+}
+
+fn build_child_notice(
     child_thread_id: &str,
     parent: &ThreadId,
     agent_name: Option<&str>,
     outcome: &ChildTurnOutcome<'_>,
-) -> Result<TrustedSystemReminder, String> {
+    output: Option<&str>,
+) -> anyhow::Result<TrustedSystemReminder> {
     let state = outcome.state();
     let mut body = String::from("后台任务结果\n");
     body.push_str(&format!("task_id: {child_thread_id}\n"));
     body.push_str(&format!("agent: {}\n", agent_name.unwrap_or("subagent")));
     body.push_str(&format!("state: {state}\n"));
     match outcome {
+        ChildTurnOutcome::Completed { .. } => {
+            body.push_str("stop_reason: end_turn\n");
+            if let Some(output) = output {
+                anyhow::ensure!(
+                    output.len() <= MAX_REMINDER_BODY_BYTES,
+                    "child reply exceeds body limit"
+                );
+                body.push_str("result:\n");
+                body.push_str(output);
+                body.push('\n');
+            } else {
+                body.push_str("result_omitted: too_large\n");
+            }
+        }
         ChildTurnOutcome::Finished { stop_reason } => {
             body.push_str(&format!("stop_reason: {stop_reason}\n"));
         }
@@ -239,19 +299,19 @@ fn child_result_reminder(
     body.push_str(
         "notice: 该子会话在进入会话的恢复中继续执行，本轮已结束；完整正文在其自身 thread 的历史中。",
     );
-    let (kind, severity) = match outcome {
-        ChildTurnOutcome::Finished { stop_reason } if *stop_reason == "end_turn" => {
-            ("completed", ReminderSeverity::Info)
-        }
-        // 取消、上限等非正常终止如实成为 kind，不折叠成「完成」。
-        ChildTurnOutcome::Finished { stop_reason } => (*stop_reason, ReminderSeverity::Warning),
-        ChildTurnOutcome::Failed { .. } => ("failed", ReminderSeverity::Error),
+    let severity = match outcome {
+        ChildTurnOutcome::Completed { .. }
+        | ChildTurnOutcome::Finished {
+            stop_reason: "end_turn",
+        } => ReminderSeverity::Info,
+        ChildTurnOutcome::Finished { .. } => ReminderSeverity::Warning,
+        ChildTurnOutcome::Failed { .. } => ReminderSeverity::Error,
     };
     let reminder = SystemReminder {
         version: SYSTEM_REMINDER_VERSION,
         category: ReminderCategory::Task,
         source: ReminderSource("subagent".to_owned()),
-        kind: kind.to_owned(),
+        kind: state.to_owned(),
         severity,
         delivery: ReminderDelivery::Configurable,
         audiences: ReminderAudiences(vec![
@@ -271,7 +331,14 @@ fn child_result_reminder(
             "recovered": true,
         }),
     };
-    TrustedSystemReminderFactory::for_producer()
-        .construct(reminder)
-        .map_err(|error| error.to_string())
+    let notice = TrustedSystemReminderFactory::for_producer().construct(reminder)?;
+    if matches!(outcome, ChildTurnOutcome::Completed { .. }) {
+        // 正文、持久化 JSON 与模型 wire 有独立的字节上限，转义后可能膨胀。
+        anyhow::ensure!(
+            serde_json::to_vec(notice.as_reminder())?.len() <= MAX_REMINDER_JSON_BYTES,
+            "child result reminder exceeds JSON limit"
+        );
+        encode_system_reminder(&notice)?;
+    }
+    Ok(notice)
 }

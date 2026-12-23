@@ -43,6 +43,10 @@ impl SessionEnvironment {
         &self,
         executor: Arc<dyn AgentExecutor>,
     ) -> Result<bool, String> {
+        #[cfg(test)]
+        if let Some(outcome) = board_consumer_test_hook::take_outcome() {
+            return outcome.map(|()| true).map_err(str::to_owned);
+        }
         let Some(input) = self.board_input.as_ref() else {
             return Ok(false);
         };
@@ -101,3 +105,7 @@ impl SessionEnvironment {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "workspace_board_test.rs"]
+pub(crate) mod board_consumer_test_hook;

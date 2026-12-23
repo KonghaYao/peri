@@ -37,9 +37,11 @@
 ### ARC-RCRA-MESSAGE-001
 
 - **Scope**：Agent 会话、Task/MQ、异步生产者、ACP 适配；适用于主/子/Workflow Agent。
-- **Rule**：2026-10-07 用户批准撤销持久执行恢复；随后按 [Session Durability](../design/17-session-durability.md) 批准 `threads.work_state` 作为续跑意图。当前进程使用归属明确的内存 MQ 与任务关系；保留 canonical 消息持久化、可信路由、类型化消费和当前取消/关闭。持久化仅限 `work_state` 与 context 占用快照，不持久化执行阶段检查点、处理义务或恢复 journal/control 回执；普通 prompt 不依赖 SDK durable admission。history load/resume 装配新的 runtime，进入会话时只按 `work_state = working` 的已批准契约续跑，不重放旧工具调用、旧闭包或旧执行身份。跨实例协调不由 Store 租约替代。剥离实现与定向验证见 Git 历史；真实远端和完整端到端验证不在本轮结论内。
+- **Rule**：按 [Session Durability](../design/17-session-durability.md) 使用 `threads.work_state` 表达续跑意图。当前进程维护任务关系、可信路由、类型化消费与取消/关闭。存储保留 canonical 历史、[Thread MQ](../design/14-thread-mq.md)、工作意图和上下文占用快照，不持久化执行阶段检查点、处理义务或恢复 journal/control 回执。普通 prompt 不依赖 SDK durable admission。冷加载装配新的 runtime，进入会话时只按有效的 `working` 意图续跑，不重放旧工具调用、旧闭包或旧执行身份。
+- 本机可写 SQLite 的 ACP 恢复准入与 turn 派发分别取得同库同线程的临时排他锁并复核资格。派发持锁至收尾，未获锁不得执行。锁不阻止重开数据库或读取历史，不提供 Store 租约或跨机接管。
+- 被动续跑必须在存储原子检查工作意图，不得覆盖已提交的 `stopped`。同宿主显式输入的取消令牌复核与意图提交必须和 Stop 写入串行。保留取消策略授予独立子任务结果的一次性续跑资格。
 - 当前任务的结算与清理资格由原运行期注册票据承载，展示快照和公开任务 ID 不作为重放资格或永久去重账本；未结清投递、取消结果及实际清理不能随展示回收释放。生命周期与保留范围见 [Session 异步任务](../design/16-session-async-tasks.md)。
-- **Verify**：验证普通执行、当前子任务与取消、history 加载/续聊、重启不复活旧执行和删表迁移数据保留；文档检查链接与 `git diff --check`。
+- **Verify**：验证普通执行、当前子任务与取消、history 加载/续聊、重启不复活旧执行和删表迁移数据保留。核对[同库争用与释放](../../peri-acp/src/host/dispatch_lock_test.rs)、[取消与新输入](../../peri-acp/src/host/prompt_admission_test.rs)、[自动写入与 Stop](../../peri-resources/src/sessions/resources_work_state_test.rs)。检查文档链接与 `git diff --check`。
 
 ### ARC-SUBAGENT-IDENTITY-001
 

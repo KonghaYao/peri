@@ -449,6 +449,9 @@ mod behavior_tests;
 #[path = "recovery_child_test.rs"]
 mod recovery_child;
 
+#[path = "recovery_result_test.rs"]
+mod recovery_result;
+
 /// P1-A：父树整树删除后回收恢复冷装配的子实例。
 #[path = "recovery_child_reclaim_test.rs"]
 mod recovery_child_reclaim;

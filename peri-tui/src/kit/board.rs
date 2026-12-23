@@ -10,7 +10,7 @@ mod render;
 #[path = "board/board_test.rs"]
 mod tests;
 
-use peri_acp_types::board::{Messages, Task, Tasks};
+use peri_acp_types::board::{Counts, Messages, Task, Tasks};
 use peri_theme::semantic::SemanticTokens;
 use ratatui_kit::prelude::Atom;
 
@@ -23,8 +23,7 @@ pub(crate) static BOARD: Atom<View> = Atom::new(View::default);
 enum Tab {
     #[default]
     Tasks,
-    Thread,
-    Inbox,
+    History,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -48,28 +47,30 @@ const STATES: [&str; 9] = [
 
 const SUMMARY_TASK_LIMIT: usize = 6;
 
-// Counts are always scoped to the bounded work page currently displayed.
-#[derive(Clone, Default)]
-struct Counts {
-    total: u64,
-    waiting: u64,
-    ready: u64,
-    claimed: u64,
-    blocked: u64,
-    completed: u64,
-    failed: u64,
-    canceled: u64,
-}
-
 #[derive(Clone, Default)]
 struct Summary {
     channel: String,
     counts: Counts,
+    global: bool,
     tasks: Vec<Task>,
 }
 
 impl Summary {
     fn from_page(page: &Tasks) -> Self {
+        if let Some(overview) = &page.overview {
+            return Self {
+                channel: peri_acp_types::board::CHANNEL.to_owned(),
+                counts: overview.counts.clone(),
+                global: true,
+                tasks: overview
+                    .attention
+                    .iter()
+                    .take(SUMMARY_TASK_LIMIT)
+                    .cloned()
+                    .collect(),
+            };
+        }
+        // Older vb installations only provide the filtered page.
         let mut counts = Counts {
             total: page.tasks.len() as u64,
             ..Default::default()
@@ -95,6 +96,7 @@ impl Summary {
         Self {
             channel: peri_acp_types::board::CHANNEL.to_owned(),
             counts,
+            global: false,
             tasks: tasks
                 .into_iter()
                 .take(SUMMARY_TASK_LIMIT)
@@ -141,13 +143,11 @@ pub(crate) struct View {
     filter: usize,
     page: Page,
     detail_page: Page,
-    thread_page: Page,
-    inbox_page: Page,
+    history_page: Page,
     task_selection: Option<String>,
     summary: Option<Summary>,
     tasks: Tasks,
-    thread: Messages,
-    inbox: Messages,
+    history: Messages,
     loading: bool,
     error: Option<&'static str>,
     write_error: Option<&'static str>,
@@ -162,7 +162,6 @@ enum Action {
     Toggle,
     Select(String),
     Jump(String),
-    OpenThread(String),
     Tab(Tab),
     Sort(TaskSort),
     Filter,
@@ -186,21 +185,37 @@ impl View {
     fn current_page(&self) -> &Page {
         match self.tab {
             Tab::Tasks => &self.page,
-            Tab::Thread => &self.thread_page,
-            Tab::Inbox => &self.inbox_page,
+            Tab::History => &self.history_page,
         }
     }
 
     fn current_page_mut(&mut self) -> &mut Page {
         match self.tab {
             Tab::Tasks => &mut self.page,
-            Tab::Thread => &mut self.thread_page,
-            Tab::Inbox => &mut self.inbox_page,
+            Tab::History => &mut self.history_page,
         }
+    }
+
+    fn task(&self, id: &str) -> Option<&Task> {
+        self.tasks
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .or_else(|| {
+                self.summary
+                    .as_ref()?
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+            })
     }
 
     fn change_tab(&mut self, tab: Tab) {
         if self.tab != tab {
+            if self.tab == Tab::History {
+                self.history = Messages::default();
+                self.history_page = Page::default();
+            }
             // Keep the task selection and every list's cursor while switching tabs.
             if self.tab == Tab::Tasks {
                 self.task_selection = self.selected.clone();
@@ -214,13 +229,18 @@ impl View {
         self.more = false;
     }
 
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.detail_page = Page::default();
+        self.history_page = Page::default();
+        self.history = Messages::default();
+        self.more = false;
+    }
+
     fn choose(&mut self, id: String) {
         if self.selected.as_ref() != Some(&id) {
-            self.detail_page = Page::default();
-            self.thread_page = Page::default();
-            self.thread = Messages::default();
+            self.clear_selection();
             self.selected = Some(id);
-            self.more = false;
         }
     }
 
@@ -229,12 +249,13 @@ impl View {
             return false;
         }
         match action {
-            Action::Toggle => self.expanded = !self.expanded,
-            Action::Select(id) => self.choose(id),
-            Action::OpenThread(id) => {
-                self.change_tab(Tab::Thread);
-                self.choose(id);
+            Action::Toggle => {
+                self.expanded = !self.expanded;
+                if !self.expanded {
+                    self.history = Messages::default();
+                }
             }
+            Action::Select(id) => self.choose(id),
             Action::Jump(id) => {
                 self.expanded = true;
                 self.change_tab(Tab::Tasks);
@@ -254,26 +275,18 @@ impl View {
                 self.filter = (self.filter + 1) % STATES.len();
                 self.page = Page::default();
                 self.tasks = Tasks::default();
-                self.selected = None;
-                self.thread_page = Page::default();
-                self.thread = Messages::default();
-                self.detail_page = Page::default();
+                self.clear_selection();
             }
             Action::Next(forward) => {
-                let page = self.current_page_mut();
-                if !page.change(forward) {
+                if !self.current_page_mut().change(forward) {
                     return false;
                 }
-                if self.tab == Tab::Inbox {
-                    self.inbox = Messages::default();
-                } else if self.tab == Tab::Thread {
-                    self.thread = Messages::default();
-                } else {
-                    self.tasks = Tasks::default();
-                    self.selected = None;
-                    self.thread_page = Page::default();
-                    self.thread = Messages::default();
-                    self.detail_page = Page::default();
+                match self.tab {
+                    Tab::History => self.history = Messages::default(),
+                    Tab::Tasks => {
+                        self.tasks = Tasks::default();
+                        self.clear_selection();
+                    }
                 }
             }
             Action::More => {

@@ -778,6 +778,32 @@ fn build_teams_hint_only_follows_active_coordinator_mode() {
 }
 
 #[test]
+fn coordinator_prompt_forbids_replacement_tasks_for_same_work() {
+    let mode = Arc::new(CoordinatorMode::new(true));
+    mode.set_active(true);
+    let middleware = CoordinatorMiddleware::new(mode);
+    let prompt = middleware
+        .prompt_contribution()
+        .expect("active coordinator prompt");
+    for rule in [
+        "Each Board task owns one persistent worker session",
+        "Use reopen for a failed task and unblock for a resolved blocker",
+        "Unblock a blocked review for recheck behind its needs",
+        "If independent review rejects a completed implementation, check that the reviewed epoch is still current",
+        "If advertised, use task_update action revise on that same implementation id with the reviewed numeric epoch and a concrete reason",
+        "Completed checks invalidated by revise already wait for their dependencies",
+        "Never create a replacement task for a retry, revision, or re-review of the same work",
+        "post the missing information or ruling in the original task thread",
+        "continue that task with unblock, reopen, or revise",
+        "Create a new task only when the original task is canceled (terminal) or the objective is genuinely new",
+        "ordinary blocked, failed, revise, or re-review work continues the original task instead of a replacement",
+        "If revise or session recovery is unavailable, report it instead of creating a replacement task",
+    ] {
+        assert!(prompt.contains(rule), "缺少协调指令 {rule}");
+    }
+}
+
+#[test]
 fn route_and_resource_guidance_only_follows_active_coordinator_mode() {
     let mode = Arc::new(CoordinatorMode::new(true));
     let middleware = CoordinatorMiddleware::new(Arc::clone(&mode));
@@ -842,6 +868,11 @@ fn wake_interest_requires_native_task_receipts_for_this_queue() {
         (
             "mcp__board__task_update",
             "reopen",
+            Some(("71".to_owned(), 7)),
+        ),
+        (
+            "mcp__board__task_update",
+            "revise",
             Some(("71".to_owned(), 7)),
         ),
         ("mcp__board__task_update", "cancel", None),

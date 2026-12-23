@@ -81,7 +81,13 @@ fn test_replay_events_defer_publication_until_scheduler_boundary() {
     let intent = super::dispatch_for_bridge(&mut state, &AcpEventData::SessionReplayDone);
     assert_eq!(intent, PublicationIntent::Published);
     assert_eq!(state.generation, 1, "completion 边界必须发布完整历史");
-    assert_eq!(VIEW_MODELS.state().read().items.len(), 2);
+    let items = VIEW_MODELS.state().read().items.clone();
+    assert_eq!(items.len(), 3);
+    assert!(matches!(
+        &items[1],
+        TuiRenderUnit::TuiDivider(divider) if divider.label.is_none() && divider.content_hash == 0
+    ));
+    assert_eq!(state.committed.len(), 2, "分隔线不写入 committed");
 }
 
 /// push_view_models 以 BridgeState 为准，不再 fallback 到 atom 旧值。

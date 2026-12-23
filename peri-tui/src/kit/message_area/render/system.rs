@@ -143,29 +143,54 @@ fn render_note_lines(
     lines
 }
 
-/// Turn boundary: the left timeline joins the rule at `├`, then the rule
-/// crosses the gap and fills the content columns.
-fn divider_with_label_line(env: &RenderEnv, grid: &GridSpec, label: &str) -> Line<'static> {
+/// Turn/reply boundary: the left timeline joins the rule at `├`, then the rule
+/// crosses the gap and fills the content columns. `indent` shifts the connector
+/// onto the process track (and shortens the rule by the same amount so the
+/// right edge stays fixed); `0` keeps the Chat text track. Clip to the grid's
+/// line width on ultra-narrow grids so the separator stays a single row instead
+/// of wrapping.
+fn divider_with_label_line(
+    env: &RenderEnv,
+    grid: &GridSpec,
+    label: &str,
+    indent: u16,
+) -> Line<'static> {
     let sem = env.theme.semantic;
-    let content = grid.content_width();
-    let inner = match label {
-        "" => "\u{2500}\u{2500}".to_string(),
-        l => format!("\u{2500}\u{2500} {l}"),
+    let width = usize::from(grid.line_width());
+    if width == 0 {
+        return Line::default();
+    }
+    let indent = usize::from(indent.min(grid.indent));
+    let start = usize::from(grid.outer) + indent;
+    let content = grid.content_width().saturating_sub(indent);
+    // 无标签横线直接铺满可用宽度；窄到不足以放下 `──` 时也不引入省略号，
+    // 否则 4–6 列会断成 `…` 而失去连接符语义。带标签横线保留标签截断。
+    let (inner, fill) = match label {
+        "" => ("\u{2500}".repeat(content), 0),
+        l => {
+            let inner =
+                crate::truncate::truncate_to_width(&format!("\u{2500}\u{2500} {l}"), content);
+            let fill = content.saturating_sub(inner.width());
+            (inner, fill)
+        }
     };
-    let inner = crate::truncate::truncate_to_width(&inner, content);
-    let fill = content.saturating_sub(inner.width());
-    Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!(
-                "\u{251c}{}{}{}",
-                "\u{2500}".repeat(grid.gap as usize),
-                inner,
-                "\u{2500}".repeat(fill)
-            ),
-            Style::default().fg(sem.text.secondary),
-        ),
-    ])
+    let rule = format!(
+        "\u{251c}{}{}{}",
+        "\u{2500}".repeat(grid.gap as usize),
+        inner,
+        "\u{2500}".repeat(fill)
+    );
+    let style = Style::default().fg(sem.text.secondary);
+    let marker_col = start.min(width.saturating_sub(1));
+    let mut spans = Vec::new();
+    if marker_col > 0 {
+        spans.push(Span::raw(" ".repeat(marker_col)));
+    }
+    spans.push(Span::styled(
+        peri_tui_components::text::prefix_by_width(&rule, width - marker_col),
+        style,
+    ));
+    Line::from(spans)
 }
 
 /// The rule is the only row before the next user prompt.
@@ -173,9 +198,10 @@ pub(super) fn render_divider_lines(
     env: &RenderEnv,
     data: &TuiDivider,
     grid: &GridSpec,
+    indent: u16,
 ) -> Vec<Line<'static>> {
     let label = data.label.as_deref().unwrap_or("");
-    vec![divider_with_label_line(env, grid, label)]
+    vec![divider_with_label_line(env, grid, label, indent)]
 }
 
 /// §6.9 Todo 进度摘要行：`[◼][gap]{3/7 tasks · Running tests}`（过程区首行形态）。

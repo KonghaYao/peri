@@ -11,6 +11,9 @@
 
 #![cfg(unix)]
 
+#[path = "session_recovery_process/family.rs"]
+mod family;
+
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -29,8 +32,12 @@ const QUIET_WINDOW: Duration = Duration::from_millis(1500);
 
 /// 读一条完整的 HTTP 请求（只在测试内使用，请求体是 ACP 侧发出的模型调用）。
 async fn read_request(socket: &mut TcpStream) -> Value {
+    read_session_request(socket).await.1
+}
+
+async fn read_session_request(socket: &mut TcpStream) -> (Option<String>, Value) {
     let mut bytes = Vec::new();
-    let (body_start, body_len) = loop {
+    let (body_start, body_len, session) = loop {
         let mut chunk = [0; 4096];
         let count = socket
             .read(&mut chunk)
@@ -54,7 +61,12 @@ async fn read_request(socket: &mut TcpStream) -> Value {
                 .trim()
                 .parse::<usize>()
                 .expect("read request: fixture must contain the searched item");
-            break (end + 4, length);
+            let session = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-session-id"))
+                .map(|(_, id)| id.trim().to_owned());
+            break (end + 4, length, session);
         }
     };
     while bytes.len() < body_start + body_len {
@@ -66,12 +78,23 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         assert_ne!(count, 0, "模型请求 body 不应被截断");
         bytes.extend_from_slice(&chunk[..count]);
     }
-    serde_json::from_slice(&bytes[body_start..body_start + body_len])
-        .expect("read request: fixture JSON must match the expected schema")
+    let body = serde_json::from_slice(&bytes[body_start..body_start + body_len])
+        .expect("read request: fixture JSON must match the expected schema");
+    (session, body)
 }
 
 /// anthropic 流式响应：一段文本后正常收尾。
 async fn respond_text(socket: &mut TcpStream, text: &str) {
+    respond_block(
+        socket,
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":text}),
+        "end_turn",
+    )
+    .await;
+}
+
+async fn respond_block(socket: &mut TcpStream, block: Value, delta: Value, stop: &str) {
     let events = [
         (
             "message_start",
@@ -79,16 +102,13 @@ async fn respond_text(socket: &mut TcpStream, text: &str) {
         ),
         (
             "content_block_start",
-            json!({"index":0, "content_block":{"type":"text","text":""}}),
+            json!({"index":0, "content_block":block}),
         ),
-        (
-            "content_block_delta",
-            json!({"index":0, "delta":{"type":"text_delta","text":text}}),
-        ),
+        ("content_block_delta", json!({"index":0, "delta":delta})),
         ("content_block_stop", json!({"index":0})),
         (
             "message_delta",
-            json!({"delta":{"stop_reason":"end_turn"}, "usage":{"input_tokens":100,"output_tokens":7}}),
+            json!({"delta":{"stop_reason":stop}, "usage":{"input_tokens":100,"output_tokens":7}}),
         ),
         ("message_stop", json!({})),
     ];
@@ -488,4 +508,166 @@ async fn pending_user_input_does_not_supersede_the_recovery_turn() {
     served.abort();
     let _ = served.await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 把每个主请求的连接交给测试持有。读请求和自动命名也独立执行，避免模型端点
+/// 自己排队，掩盖不同宿主对同一 thread 的并发调用。
+async fn held_provider(listener: TcpListener, tx: mpsc::UnboundedSender<(Value, TcpStream)>) {
+    let mut readers = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (mut socket, _) = accepted.expect("模型端点应可接收连接");
+                let tx = tx.clone();
+                readers.spawn(async move {
+                    let body = read_request(&mut socket).await;
+                    if body.to_string().contains("<session_title_directive>") {
+                        respond_text(&mut socket, "").await;
+                    } else {
+                        tx.send((body, socket)).expect("测试应仍在监听模型调用");
+                    }
+                });
+            }
+            Some(done) = readers.join_next(), if !readers.is_empty() => {
+                done.expect("模型请求必须完整解析");
+            }
+        }
+    }
+}
+
+const CROSS_HOST_INPUT: &str = "cross-host-recovery-marker";
+
+fn check_held_request(body: &Value, reminders: usize) {
+    let messages = body["messages"].to_string();
+    assert_eq!(
+        messages.matches(CROSS_HOST_INPUT).count(),
+        1,
+        "同一笔用户输入"
+    );
+    assert_eq!(
+        messages.matches(RECOVERY_BODY).count(),
+        reminders,
+        "已提交的恢复提醒数"
+    );
+}
+
+async fn held_request(
+    rx: &mut mpsc::UnboundedReceiver<(Value, TcpStream)>,
+    process: &AcpProcess,
+    reminders: usize,
+) -> TcpStream {
+    let (body, socket) = tokio::time::timeout(TURN_TIMEOUT, rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("模型请求未到达\n{}", stderr_tail(&process.stderr_log)))
+        .expect("模型端点必须仍在运行");
+    check_held_request(&body, reminders);
+    socket
+}
+
+async fn assert_in_flight(socket: &TcpStream) {
+    let mut byte = [0];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), socket.peek(&mut byte))
+            .await
+            .is_err(),
+        "模型请求连接已经断开或被复用"
+    );
+}
+
+async fn kill_and_check_disconnect(process: AcpProcess, socket: &mut TcpStream) {
+    process.kill().await;
+    let mut byte = [0];
+    let result = tokio::time::timeout(TURN_TIMEOUT, socket.read(&mut byte))
+        .await
+        .expect("杀掉宿主后，对应的模型请求连接必须断开");
+    assert!(matches!(result, Ok(0) | Err(_)), "挂起期间不应另发数据");
+}
+
+async fn resume_host(root: &Path, db: &Path, session: &str, log: &str) -> (AcpProcess, Value) {
+    let mut host = AcpProcess::spawn(root, db, &root.join(log));
+    host.initialize().await;
+    let id = host
+        .request(
+            "session/resume",
+            json!({"sessionId": session, "replayFrom": {"type": "start"}, "cwd": root}),
+        )
+        .await;
+    let result = host.response(id).await.expect("同一会话应可重新打开");
+    (host, result)
+}
+
+/// A 中断。B 恢复并挂起。C 在 B 存活时进入同一线程。最后杀掉 B，验证 D 能接管。
+#[tokio::test]
+async fn recovery_is_exclusive_across_processes_and_released_on_crash() {
+    let sandbox = tempfile::tempdir().expect("建立隔离测试目录");
+    let root = sandbox.path().canonicalize().expect("解析测试目录");
+    let db = root.join("threads.db");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定本地模型端口");
+    write_settings(&root, listener.local_addr().expect("读取本地模型端口"));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(held_provider(listener, tx));
+
+    let mut first = AcpProcess::spawn(&root, &db, &root.join("first.log"));
+    first.initialize().await;
+    let id = first.request("session/new", json!({"cwd": root})).await;
+    let created = first.response(id).await.expect("创建初始会话");
+    let sid = created["sessionId"].as_str().expect("取得初始会话身份");
+    let id = first
+        .request(
+            "session/prompt",
+            json!({
+                "sessionId": sid, "prompt": [{"type": "text", "text": CROSS_HOST_INPUT}]
+            }),
+        )
+        .await;
+    first.response(id).await.expect("接纳输入");
+    let mut initial = held_request(&mut rx, &first, 0).await;
+    kill_and_check_disconnect(first, &mut initial).await;
+
+    let (owner, admitted) = resume_host(&root, &db, sid, "owner.log").await;
+    assert_eq!(
+        admitted["_meta"]["peri.recovery"]["recovered"],
+        json!([sid])
+    );
+    let mut active = held_request(&mut rx, &owner, 1).await;
+    let (mut contender, overlap) = resume_host(&root, &db, sid, "contender.log").await;
+    // 旧版即使已经报告准入，也要等到第二个真正的请求才判定双执行。
+    let report = overlap["_meta"].get("peri.recovery");
+    let wait = if report.is_some() {
+        TURN_TIMEOUT
+    } else {
+        QUIET_WINDOW
+    };
+    if let Ok(extra) = tokio::time::timeout(wait, rx.recv()).await {
+        let (body, mut second) = extra.expect("并发观测期间模型端点提前退出");
+        check_held_request(&body, 2);
+        assert_in_flight(&active).await;
+        assert_in_flight(&second).await;
+        kill_and_check_disconnect(contender, &mut second).await;
+        assert_in_flight(&active).await;
+        owner.kill().await;
+        panic!("同一 thread {sid} 同时有 2 个在途恢复模型请求，杀掉竞争宿主后仍有 1 个");
+    }
+    assert!(report.is_none(), "竞争方不应报告新恢复 {report:?}");
+    assert!(contender.child.try_wait().expect("查询竞争宿主").is_none());
+    contender.kill().await;
+    assert_in_flight(&active).await;
+    kill_and_check_disconnect(owner, &mut active).await;
+
+    let (successor, takeover) = resume_host(&root, &db, sid, "successor.log").await;
+    assert_eq!(
+        takeover["_meta"]["peri.recovery"]["recovered"],
+        json!([sid])
+    );
+    let mut last = held_request(&mut rx, &successor, 2).await;
+    assert!(
+        tokio::time::timeout(QUIET_WINDOW, rx.recv()).await.is_err(),
+        "接管只能新增一次恢复请求"
+    );
+    assert_in_flight(&last).await;
+    kill_and_check_disconnect(successor, &mut last).await;
+    server.abort();
+    let _ = server.await;
 }
