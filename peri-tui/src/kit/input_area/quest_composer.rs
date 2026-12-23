@@ -206,6 +206,36 @@ pub(super) fn mount(hooks: &mut Hooks, editor: State<TextAreaState>) -> State<Dr
     drafts
 }
 
+fn cancel_event(event: &Event, hit: Option<Rect>) -> bool {
+    match event {
+        Event::Mouse(m) => {
+            m.kind == MouseEventKind::Down(MouseButton::Left)
+                && hit.is_some_and(|r| r.contains((m.column, m.row).into()))
+                && !mouse_router::is_occluded()
+        }
+        Event::Key(k) => {
+            k.kind == KeyEventKind::Press && k.code == KeyCode::Esc && k.modifiers.is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn handle_cancel_event(
+    event: &Event,
+    hit: Option<Rect>,
+    active: Option<&quest::ReplyTarget>,
+) -> bool {
+    if !cancel_event(event, hit)
+        || active.is_none()
+        || active != quest::REPLY.state().read().as_ref()
+        || focus_router::active_layer() != focus_router::FocusLayer::Input
+    {
+        return false;
+    }
+    quest::cancel_reply();
+    true
+}
+
 // Use the existing top border. The text and the clickable span share a
 // width budget, including in compact layouts without the session title.
 pub(super) fn decorate(
@@ -256,26 +286,11 @@ pub(super) fn decorate(
     }
     let active = target.cloned();
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
-        let cancel = match event {
-            Event::Mouse(m) => {
-                m.kind == MouseEventKind::Down(MouseButton::Left)
-                    && hit.is_some_and(|r| r.contains((m.column, m.row).into()))
-                    && !mouse_router::is_occluded()
-            }
-            Event::Key(k) => {
-                k.kind == KeyEventKind::Press && k.code == KeyCode::Esc && k.modifiers.is_empty()
-            }
-            _ => false,
-        };
-        if cancel
-            && active.is_some()
-            && active == *quest::REPLY.state().read()
-            && focus_router::active_layer() == focus_router::FocusLayer::Input
-        {
-            quest::cancel_reply();
-            return EventResult::Consumed;
+        if handle_cancel_event(&event, hit, active.as_ref()) {
+            EventResult::Consumed
+        } else {
+            EventResult::Ignored
         }
-        EventResult::Ignored
     });
     block
 }

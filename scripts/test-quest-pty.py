@@ -163,7 +163,7 @@ def long_thread(session, quest):
     assert "周日验收清单" in end and "撤销合并" in end, end
     if quest:
         assert_expanded(end, 6)
-        assert session.locate(PROMPT)[1] == 1, end
+        assert session.locate(PROMPT)[1] == 2, end
         click("☆")
         click("↩ 回复")
     session.send(b"\x1b[200~" + MORE.encode() + b"\x1b[201~")
@@ -195,7 +195,7 @@ def long_thread(session, quest):
     assert "换机前先备份" in narrow, narrow
 
     # One tall terminal frame, with no stitching or independently reflowed text.
-    session.resize(96, 116)
+    session.resize(96, 120)
     full = capture("10-full")
     landmarks = [
         PROMPT, "周末只做这三件事", "一张卡片放得下什么",
@@ -301,12 +301,14 @@ def stacked_quests(binary, output):
 
             # Capture both ends of the answer and all surrounding headers in
             # a single terminal frame, including the table in the middle.
-            session.resize(96, 72)
+            session.resize(96, 80)
             full = capture("03-full")
             order = labels[:3] + ["从车站走到河边", "骑楼转角", "雨天改走有顶的街",
                                  "在书店会合", "临走前每人挑一张", "↩ 回复"] + labels[3:]
             offsets = [full.index(s) for s in order]
             assert offsets == sorted(offsets) and full.count("↩ 回复") == 1, full
+            display = session.display()
+            assert all(display[row(label) - 1].strip() == "" for label in labels[1:]), full
             assert full.count("▾") == 1 and full.count("▸") == 4 and "★" in full, full
             # Only headers and their wrapped continuation use the user surface.
             screen = session.screen.buffer
@@ -323,10 +325,10 @@ def stacked_quests(binary, output):
             for _ in range(5):
                 session.send(b"\x1b[<65;20;10M")
             middle = capture("04-scroll")
-            assert row(labels[2]) == 1 and "第二段，沿河往上游走" in middle, middle
+            assert row(labels[2]) == 2 and "第二段，沿河往上游走" in middle, middle
             session.send(b"\x1b[1;5F")
             tail = capture("05-end")
-            assert row(labels[2]) == 1 and "在书店会合" in tail and labels[-1] in tail, tail
+            assert row(labels[2]) == 2 and "在书店会合" in tail and labels[-1] in tail, tail
             session.click(*session.locate(labels[3]))
             switched = capture("06-switch")
             assert "还书日是周五" in switched and "在书店会合" not in switched, switched
@@ -393,7 +395,7 @@ def queue_pty(binary, output, running, *, tools=False):
         lamp: "选亮度可调、没有明显频闪的台灯。",
     }
     received = []
-    started, release, finish = (threading.Event() for _ in range(3))
+    started, release, finish, tool_seen = (threading.Event() for _ in range(4))
 
     class Provider(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -444,6 +446,7 @@ def queue_pty(binary, output, running, *, tools=False):
                     reason = "tool_calls"
                 elif question == lamp:
                     assert any(m["role"] == "tool" and "小王子" in m["content"] for m in messages)
+                    tool_seen.set()
                     send({"content": f"[replay:{received[0][0]}] {answers[books]}\n\n[rep"})
                     assert finish.wait(15)
                     send({"content": f"lay:{qid}] {answers[lamp]}"})
@@ -502,33 +505,33 @@ def queue_pty(binary, output, running, *, tools=False):
             session.resize(96, 28)
             wait_for_text(session, "新建 Quest")
             if tools:
-                def summary(name, *labels):
+                def header(name):
                     frame = session.snapshot(name)
-                    row = session.display()[1]
-                    assert frame.count("工具 · 最近") == 1 and "工具 · 最近" in row, frame
-                    assert all(label in row and frame.count(label) == 1 for label in labels), frame
-                    return row.rstrip()
+                    rows = session.display()
+                    assert "Quest" in rows[0] and "Chat" in rows[0], frame
+                    assert rows[1].rstrip() == "", frame
+                    assert "工具 · 最近" not in frame and "Tools · last" not in frame, frame
+                    return frame
 
                 session.resize(96, 20)
-                assert "工具 · 最近" not in session.body()
+                header("01-empty")
                 submit(shelf)
                 wait_for_text(session, answers[shelf])
-                summary("01-first", "最近 12 次", "Read ×9", "Glob ×3")
+                header("01-first")
                 submit(garden)
                 wait_for_text(session, answers[garden])
                 session.pump(0.45)
-                row = summary("02-tools", "最近 20 次", "Read ×9", "Grep ×6", "Glob ×5")
-                assert row.index("Read") < row.index("Grep") < row.index("Glob")
+                header("02-tools")
                 assert shelf in session.body() and answers[shelf] not in session.body()
                 for active, closed, label in [(shelf, garden, "02-open-first"),
                                               (garden, shelf, "02-open-second")]:
                     click(active)
                     wait_for_text(session, answers[active])
-                    assert summary(label) == row
+                    header(label)
                     assert closed in session.body() and answers[closed] not in session.body()
                 click("☆")
                 click("已星标")
-                assert summary("03-starred") == row
+                header("03-starred")
                 assert shelf in session.body() and garden not in session.body()
                 session.resize(96, 28)
                 click("Chat")
@@ -537,10 +540,10 @@ def queue_pty(binary, output, running, *, tools=False):
                 assert "工具 · 最近" not in raw and "Glob ×3" in raw and "Grep ×6" in raw, raw
                 click("Quest")
                 wait_for_text(session, "已星标")
-                assert session.display()[1].rstrip() == row
+                header("04-quest-back")
                 click("全部")
                 session.resize(38, 24)
-                summary("05-narrow", "最近 20 次", "Read ×9", "其他 ×11")
+                header("05-narrow")
                 return
             if running:
                 submit(books)
@@ -550,11 +553,12 @@ def queue_pty(binary, output, running, *, tools=False):
                 waiting = session.snapshot("03-waiting")
                 assert waiting.count(lamp) == 1 and len(received) == 1, waiting
                 release.set()
-                wait_for_text(session, "工具 · 最近 1 次")
+                assert tool_seen.wait(15)
                 click(books)
                 wait_for_text(session, answers[books])
                 partial = session.snapshot("04-stream")
                 assert "[rep" not in partial and answers[lamp] not in partial, partial
+                assert session.display()[1].rstrip() == "" and "工具 · 最近" not in partial, partial
                 click(lamp)
                 finish.set()
                 wait_for_text(session, answers[lamp])
@@ -591,9 +595,14 @@ def queue_pty(binary, output, running, *, tools=False):
                 session.send(b"\r")
                 wait_for_text(session, answers[follow])
                 replied = session.snapshot("01-replied")
-                parts = [first, answers[first], follow, answers[follow], second]
+                parts = [first, answers[first], follow, answers[follow]]
                 positions = [replied.index(part) for part in parts]
                 assert positions == sorted(positions) and "阅读全文" not in replied, replied
+                assert second not in replied and "回复 · " in replied, replied
+                click("× 取消")
+                wait_for_text(session, second)
+                cancelled = session.snapshot("01-replied-cancel")
+                assert second in cancelled and "回复 · " not in cancelled, cancelled
                 session.send(b"\r")
                 wait_for_text(session, answers[second])
                 expected = [first, follow, second]

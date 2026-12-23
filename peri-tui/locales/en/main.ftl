@@ -1737,8 +1737,6 @@ board-session = Session
 board-view-task = View task
 
 # Quest view
-quest-tools = Tools · last { $count }
-quest-tools-other = Other
 quest-waiting = Waiting { $count }
 quest-all = All
 quest-starred = Starred

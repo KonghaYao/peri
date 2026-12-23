@@ -1,4 +1,7 @@
 use super::*;
+use ratatui_kit::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 fn target(id: &str, answer: &str) -> quest::ReplyTarget {
     quest::ReplyTarget {
@@ -12,6 +15,7 @@ fn reset() {
     super::super::reset_submit_side_effect_state();
     quest::REPLY.set(None);
     quest::DRAFTS.set(Default::default());
+    quest::REPLY_SENT.set((0, String::new()));
     quest::composer::SWITCHING.set(false);
 }
 
@@ -93,5 +97,150 @@ fn takeback_restores_complete_reply_without_overwriting_either_draft() {
         atoms::PENDING_PLUGIN_SELECTIONS.state().read()[0].plugin_id,
         "alpha"
     );
+    reset();
+}
+
+#[test]
+#[serial_test::serial]
+fn cancel_after_a_sent_reply_restores_the_normal_draft_without_parking_an_empty_reply() {
+    reset();
+    let mut drafts = Drafts::default();
+    let mut editor = TextAreaState::default();
+    editor.insert_str("新任务草稿");
+    let quote = target("Q1", "回答");
+    quest::REPLY.set(Some(quote.clone()));
+    drafts.switch(&mut editor, Some(quote.clone()));
+    assert!(editor.is_empty());
+    editor.insert_str("追问");
+    assert_eq!(editor.take_text(), "追问");
+    quest::reply_sent("Q1");
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&quote));
+    assert_eq!(drafts.active.as_ref(), Some(&quote));
+    assert!(editor.is_empty());
+
+    quest::cancel_reply();
+    assert!(quest::REPLY.state().read().is_none());
+    drafts.switch(&mut editor, None);
+    assert_eq!(drafts.active, None);
+    assert_eq!(editor.text, "新任务草稿");
+    assert!(quest::DRAFTS.state().read().is_empty());
+    reset();
+}
+
+#[test]
+#[serial_test::serial]
+fn sent_reply_stays_active_across_quest_switches_until_cancel_parks_the_follow_up() {
+    reset();
+    let mut drafts = Drafts::default();
+    let mut editor = TextAreaState::default();
+    editor.insert_str("新任务草稿");
+    let first = target("Q1", "首次回答");
+    quest::REPLY.set(Some(first.clone()));
+    drafts.switch(&mut editor, Some(first.clone()));
+    assert!(editor.is_empty());
+    editor.insert_str("第一次追问");
+    assert_eq!(editor.take_text(), "第一次追问");
+    quest::reply_sent("Q1");
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&first));
+    assert_eq!(drafts.active.as_ref(), Some(&first));
+    assert_eq!(quest::REPLY_SENT.state().read().1, "Q1");
+    assert_eq!(quest::REPLY_SENT.state().read().0, 1);
+    assert!(editor.is_empty());
+
+    let second = target("Q2", "第二次回答");
+    quest::REPLY.set(Some(second.clone()));
+    drafts.switch(&mut editor, Some(second.clone()));
+    assert_eq!(drafts.active.as_ref(), Some(&second));
+    assert!(editor.is_empty());
+    assert!(
+        !quest::DRAFTS.state().read().contains("Q1"),
+        "已发送的空草稿不停放"
+    );
+    editor.insert_str("Q2 草稿");
+    quest::REPLY.set(Some(first.clone()));
+    drafts.switch(&mut editor, Some(first.clone()));
+    assert_eq!(drafts.active.as_ref(), Some(&first));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&first));
+    assert!(editor.is_empty());
+    assert!(quest::DRAFTS.state().read().contains("Q2"));
+    assert!(!quest::DRAFTS.state().read().contains("Q1"));
+
+    editor.insert_str("尚未发送的追问");
+    quest::cancel_reply();
+    assert!(quest::REPLY.state().read().is_none());
+    drafts.switch(&mut editor, None);
+    assert_eq!(drafts.active, None);
+    assert_eq!(editor.text, "新任务草稿");
+    assert!(quest::DRAFTS.state().read().contains("Q1"));
+    assert!(quest::DRAFTS.state().read().contains("Q2"));
+
+    quest::REPLY.set(Some(first.clone()));
+    drafts.switch(&mut editor, Some(first.clone()));
+    assert_eq!(editor.text, "尚未发送的追问");
+    assert_eq!(drafts.active.as_ref(), Some(&first));
+    drafts.switch(&mut editor, None);
+    assert_eq!(editor.text, "新任务草稿");
+    reset();
+}
+
+#[test]
+#[serial_test::serial]
+fn cancel_button_or_escape_clears_only_the_current_sent_reply_target() {
+    reset();
+    let old_popup = *atoms::POPUP_KIND.state().read();
+    let old_mention = *atoms::AT_MENTION_ACTIVE.state().read();
+    let old_slash = *atoms::SLASH_HINT_ACTIVE.state().read();
+    *atoms::POPUP_KIND.state().write() = None;
+    *atoms::AT_MENTION_ACTIVE.state().write() = false;
+    *atoms::SLASH_HINT_ACTIVE.state().write() = false;
+
+    let quote = target("Q1", "回答");
+    let hit = Rect::new(10, 3, 6, 1);
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 12,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    });
+    let outside = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    quest::REPLY.set(Some(quote.clone()));
+    quest::reply_sent("Q1");
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&quote));
+    assert!(!handle_cancel_event(&outside, Some(hit), Some(&quote)));
+    assert!(!handle_cancel_event(&enter, None, Some(&quote)));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&quote));
+
+    let other = target("Q2", "其它");
+    quest::REPLY.set(Some(other.clone()));
+    assert!(!handle_cancel_event(&esc, None, Some(&quote)));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&other));
+    *atoms::POPUP_KIND.state().write() = Some(atoms::PopupKind::Confirm);
+    assert!(!handle_cancel_event(&esc, None, Some(&other)));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&other));
+    *atoms::POPUP_KIND.state().write() = None;
+
+    quest::REPLY.set(Some(quote.clone()));
+    quest::reply_sent("Q1");
+    assert!(handle_cancel_event(&click, Some(hit), Some(&quote)));
+    assert!(quest::REPLY.state().read().is_none());
+    assert!(quest::composer::SWITCHING.get());
+
+    quest::composer::SWITCHING.set(false);
+    quest::REPLY.set(Some(quote.clone()));
+    quest::reply_sent("Q1");
+    assert!(handle_cancel_event(&esc, None, Some(&quote)));
+    assert!(quest::REPLY.state().read().is_none());
+
+    *atoms::POPUP_KIND.state().write() = old_popup;
+    *atoms::AT_MENTION_ACTIVE.state().write() = old_mention;
+    *atoms::SLASH_HINT_ACTIVE.state().write() = old_slash;
     reset();
 }

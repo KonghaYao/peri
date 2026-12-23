@@ -1,7 +1,6 @@
 //! Alternative message surface. The composer, pending queue, panels and
 //! background tasks remain siblings in SessionColumn.
 mod events;
-mod tools;
 mod view;
 mod viewport;
 
@@ -108,7 +107,6 @@ impl StateData {
                 self.scroll.grab = None;
             }
             Action::Filter(filter) => {
-                quest::cancel_reply();
                 self.filter = filter;
                 self.expansion = Expansion::Latest;
                 self.scroll = viewport::Position::top();
@@ -119,12 +117,10 @@ impl StateData {
             }
             Action::Star(id) => self.mark(id, false),
             Action::Fold(id) => {
-                self.cancel_if_target(&id);
                 self.expansion = Expansion::Closed;
                 self.scroll = viewport::Position::at_title(&id);
             }
             Action::Expand(id) => {
-                quest::cancel_reply();
                 self.scroll = viewport::Position::at_title(&id);
                 self.expansion = Expansion::Selected(id);
             }
@@ -272,25 +268,30 @@ pub(crate) fn QuestArea(
         .into_any();
         (surface, vec![bar.hits], ScrollbarFields::default())
     } else {
-        let tools = if height > 2 {
-            tools::summary(&snapshot, usize::from(width), &theme.read())
-        } else {
-            None
-        };
-        let mut visible = state
-            .write_no_update()
-            .scroll
-            .frame(rows, height - u16::from(tools.is_some()));
-        if let Some(line) = tools {
-            // Pin the summary immediately below the tabs. Offset the mouse
-            // map in the same place, outside the scrolling task rows.
-            visible.lines.insert(1, line);
-            visible.hits.insert(1, Vec::new());
-        }
+        let visible =
+            viewport::frame_with_header_gap(&mut state.write_no_update().scroll, rows, height);
         let surface = super::message_area::render_viewport(visible.lines, 0, None);
         (surface, visible.hits, visible.fields)
     };
     *fields.write_no_update() = scroll_fields;
+    let restoring_empty = restoring && snapshot.items.is_empty();
+    let fill_empty = view::needs_older_history(&snapshot);
+    let paging_session = session.clone();
+    hooks.use_effect(
+        move || {
+            if !chat && !restoring_empty && fill_empty {
+                crate::kit::history_paging::request_older_page_for_fill();
+            }
+        },
+        (
+            snapshot.generation,
+            chat,
+            fill_empty,
+            paging_session,
+            epoch,
+            restoring_empty,
+        ),
+    );
     let events = events::Frame {
         chat,
         area,
@@ -309,3 +310,7 @@ pub(crate) fn QuestArea(
 #[cfg(test)]
 #[path = "quest/interaction_test.rs"]
 mod interaction_tests;
+
+#[cfg(test)]
+#[path = "quest/resume_test.rs"]
+mod resume_tests;

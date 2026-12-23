@@ -56,7 +56,6 @@ pub(crate) fn reply_sent(id: &str) {
         .as_ref()
         .is_some_and(|r| r.quote.id == id)
     {
-        cancel_reply();
         let sent = REPLY_SENT.state();
         let mut last = sent.write();
         *last = (last.0.wrapping_add(1), id.to_owned());

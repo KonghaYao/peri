@@ -107,6 +107,13 @@ fn user_text(text: &str, attachments: usize) -> Cow<'_, str> {
     ))
 }
 
+pub(super) fn needs_older_history(snapshot: &ViewModelsSnapshot) -> bool {
+    !snapshot.items.iter().any(|unit| match unit {
+        TuiRenderUnit::TuiUserBubble(user) => parse_user(&user.text).is_some(),
+        _ => false,
+    })
+}
+
 fn group(snapshot: &ViewModelsSnapshot) -> Vec<Quest<'_>> {
     let mut quests: Vec<Quest<'_>> = Vec::new();
     let mut by_id = HashMap::new();
@@ -668,7 +675,8 @@ pub(super) fn draw_grid(
         Expansion::Selected(id) if quests.iter().any(|q| q.id == id) => Some(id.as_str()),
         _ => latest,
     };
-    for q in quests {
+    let mut quests = quests.into_iter().peekable();
+    while let Some(q) = quests.next() {
         let expanded = active == Some(q.id);
         layout.header(&q, state, expanded);
         if expanded {
@@ -676,6 +684,9 @@ pub(super) fn draw_grid(
             if state.filter != Filter::Archived {
                 layout.reply(&q, indent);
             }
+        }
+        if quests.peek().is_some() {
+            layout.rows.push(Row::default());
         }
     }
     if layout.rows.len() == 1 {

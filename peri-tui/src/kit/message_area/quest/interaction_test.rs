@@ -1,9 +1,11 @@
 use super::*;
 use crate::kit::acp_events::{acp_events_test::make_fold_test_state, dispatch_and_notify};
 use crate::kit::acp_types::AcpEventData;
+use crate::kit::atoms::ViewModelsSnapshot;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::quest::Quote;
-use crate::kit::stream_data::TuiTextChunk;
+use crate::kit::stream_data::{TuiTextChunk, TuiToolEnded, TuiToolStarted};
+use crate::kit::tui_render_unit::{TuiRenderUnit, TuiUserBubble};
 use serial_test::serial;
 
 #[test]
@@ -139,6 +141,31 @@ fn mounted_quest_receives_split_reply_from_real_acp_bridge() {
             assert!(!screen.contains("Mark"), "{screen}");
         }
     }
+    for (id, name) in [("tool-1", "Read"), ("tool-2", "Read"), ("tool-3", "Grep")] {
+        dispatch_and_notify(
+            &mut bridge,
+            &AcpEventData::ToolStarted(TuiToolStarted {
+                tool_id: id.into(),
+                tool_name: name.into(),
+                input_summary: "src/main.rs".into(),
+                raw_input: serde_json::json!({"path": "src/main.rs"}),
+                agent_id: None,
+                origin_message_id: None,
+                origin_readable: None,
+            }),
+        );
+        dispatch_and_notify(
+            &mut bridge,
+            &AcpEventData::ToolEnded(TuiToolEnded {
+                images: Vec::new(),
+                images_omitted: 0,
+                tool_id: id.into(),
+                output_summary: "output".into(),
+                is_error: false,
+                agent_id: None,
+            }),
+        );
+    }
     dispatch_and_notify(
         &mut bridge,
         &AcpEventData::AgentDone {
@@ -147,6 +174,34 @@ fn mounted_quest_receives_split_reply_from_real_acp_bridge() {
     );
     let screen = render();
     assert_eq!(screen.matches("Markdown").count(), 1, "{screen}");
+    let tool_cards = atoms::VIEW_MODELS
+        .state()
+        .read()
+        .items
+        .iter()
+        .any(|unit| match unit {
+            TuiRenderUnit::TuiToolCard(_) => true,
+            TuiRenderUnit::TuiCollapsedGroup(group) => group
+                .view_models
+                .iter()
+                .any(|member| matches!(member, TuiRenderUnit::TuiToolCard(_))),
+            _ => false,
+        });
+    assert!(
+        tool_cards,
+        "precondition: tool cards are in the Quest snapshot"
+    );
+    let rows: Vec<_> = screen.lines().collect();
+    assert!(
+        rows[0].contains("Quest") && rows[0].contains("Chat"),
+        "{screen}"
+    );
+    assert_eq!(rows[1], "", "{screen}");
+    assert!(rows[2].contains("startup"), "{screen}");
+    assert!(
+        !screen.contains("Tools · last") && !screen.contains("工具 · 最近"),
+        "{screen}"
+    );
     println!("{screen}");
     // Same isolated process, now exercise actual hit intervals over the bridge data.
     #[cfg(unix)]
@@ -155,6 +210,73 @@ fn mounted_quest_receives_split_reply_from_real_acp_bridge() {
         atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
         let _ = ratatui_kit::test_util::render_frame(element!(MouseProbe()), 78, 17);
     }
+}
+
+#[test]
+#[serial]
+fn browsing_actions_keep_reply_target_while_a_missing_quest_cancels_it() {
+    const TEST: &str = "browsing_actions_keep_reply_target_while_a_missing_quest_cancels_it";
+    if std::env::var_os("PERI_QUEST_BROWSE_TEST").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let test = format!("{}::{TEST}", module_path!().split_once("::").unwrap().1);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PERI_QUEST_BROWSE_TEST", "1")
+            .env("PERI_QUEST_MODE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    crate::i18n::init(Some("en"));
+    atoms::init_atoms();
+    atoms::ACTIVE_SESSION_ID.set("s".to_owned());
+    atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
+    let quote = Quote::new("Q1", "question", Some("answer"));
+    let target = quest::ReplyTarget {
+        session: "s".to_owned(),
+        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+        quote: quote.clone(),
+    };
+    quest::REPLY.set(Some(target.clone()));
+    let mut state = StateData {
+        session: "s".to_owned(),
+        epoch: target.epoch,
+        ..StateData::default()
+    };
+    state.action(Action::Filter(Filter::Starred));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&target));
+    state.action(Action::Expand("Q2".into()));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&target));
+    state.action(Action::Fold("Q2".into()));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&target));
+    state.action(Action::Fold("Q1".into()));
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&target));
+
+    let snapshot = |items: Vec<TuiRenderUnit>| ViewModelsSnapshot {
+        items: items.into_iter().collect(),
+        generation: 1,
+    };
+    let grid = GridSpec::grid_for(78);
+    *atoms::VIEW_MODELS.state().write() = snapshot(vec![TuiRenderUnit::TuiUserBubble(
+        TuiUserBubble::new("[Q1] question".into()),
+    )]);
+    let _ = ratatui_kit::test_util::render_frames(element!(QuestArea(grid: grid)), 78, 17, 2);
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&target));
+
+    *atoms::VIEW_MODELS.state().write() = snapshot(Vec::new());
+    let _ = ratatui_kit::test_util::render_frames(element!(QuestArea(grid: grid)), 78, 17, 2);
+    assert!(
+        quest::REPLY.state().read().is_none(),
+        "a reply target removed from the visible list must be cancelled"
+    );
+    assert!(quest::composer::SWITCHING.get());
+    quest::reset();
 }
 
 #[cfg(unix)]
@@ -235,6 +357,23 @@ impl Component for MouseProbe {
         let restored = marks::load("quest-mouse").unwrap();
         assert!(restored["Q1"].starred && !restored["Q1"].archived);
         let quote = Quote::new("Q1", "export", Some("Markdown"));
+        click(Action::Reply(quote.clone()));
+        assert_eq!(quest::REPLY.state().read().as_ref().unwrap().quote, quote);
+        click(Action::Fold("Q1".into()));
+        assert_eq!(quest::REPLY.state().read().as_ref().unwrap().quote, quote);
+        click(Action::Expand("Q1".into()));
+        assert_eq!(quest::REPLY.state().read().as_ref().unwrap().quote, quote);
+        click(Action::Filter(Filter::All));
+        assert_eq!(quest::REPLY.state().read().as_ref().unwrap().quote, quote);
+        click(Action::Filter(Filter::Starred));
+        assert_eq!(quest::REPLY.state().read().as_ref().unwrap().quote, quote);
+        click(Action::Archive("Q1".into()));
+        assert!(quest::REPLY.state().read().is_none());
+        assert!(local.read().marks["Q1"].archived);
+        click(Action::Filter(Filter::Archived));
+        click(Action::Archive("Q1".into()));
+        assert_eq!(marks::load("quest-mouse").unwrap(), restored);
+        click(Action::Filter(Filter::Starred));
         click(Action::Reply(quote.clone()));
         assert_eq!(quest::REPLY.state().read().as_ref().unwrap().quote, quote);
         // Text, paste and Enter belong exclusively to the bottom InputArea.

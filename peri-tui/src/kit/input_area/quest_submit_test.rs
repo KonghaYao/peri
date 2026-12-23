@@ -94,14 +94,17 @@ fn quest_reply_uses_composer_history_attachments_and_recovery() {
             target(&quote);
             assert_eq!(probe_commit_input(draft), "");
             let command = rx.try_recv().expect("应收到追问");
-            let SteerCommandKind::Enqueue(input) = &command.kind else {
+            let SteerCommandKind::Enqueue(first_input) = &command.kind else {
                 panic!("追问应进入原队列");
             };
-            assert_eq!(input.original_draft, draft);
-            assert_eq!(input.content.text_content(), quote.wire(draft));
-            assert_eq!(input.plugin_selections, [PluginSelection::new("alpha")]);
+            assert_eq!(first_input.original_draft, draft);
+            assert_eq!(first_input.content.text_content(), quote.wire(draft));
             assert_eq!(
-                steer_state::attachments_from_content(&input.content),
+                first_input.plugin_selections,
+                [PluginSelection::new("alpha")]
+            );
+            assert_eq!(
+                steer_state::attachments_from_content(&first_input.content),
                 [image]
             );
             assert!(atoms::PENDING_ATTACHMENTS.state().read().is_empty());
@@ -110,19 +113,53 @@ fn quest_reply_uses_composer_history_attachments_and_recovery() {
                 atoms::INPUT_HISTORY.state().read().back().unwrap(),
                 draft.trim()
             );
-            assert!(quest::REPLY.state().read().is_none());
+            let retained = quest::ReplyTarget {
+                session: "s".to_owned(),
+                epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+                quote: quote.clone(),
+            };
+            assert_eq!(quest::REPLY.state().read().as_ref(), Some(&retained));
             assert_eq!(quest::REPLY_SENT.state().read().1, quote.id);
+            assert_eq!(quest::REPLY_SENT.state().read().0, 1);
             assert_eq!(quest::NEW_PROMPT.get(), 0);
             assert!(rx.try_recv().is_err());
+
+            let second = "再追问一次\n";
+            assert_eq!(probe_commit_input(second), "");
+            let next = rx.try_recv().expect("再次提交仍应路由到同一 Quest");
+            let SteerCommandKind::Enqueue(second_input) = &next.kind else {
+                panic!("追问应继续进入原队列");
+            };
+            assert_eq!(second_input.original_draft, second);
+            assert_eq!(second_input.content.text_content(), quote.wire(second));
+            assert_eq!(quest::REPLY.state().read().as_ref(), Some(&retained));
+            assert_eq!(quest::REPLY_SENT.state().read().1, quote.id);
+            assert_eq!(quest::REPLY_SENT.state().read().0, 2);
+            assert_eq!(quest::NEW_PROMPT.get(), 0);
+            assert!(rx.try_recv().is_err());
+
             STEERS.state().write().reject(&command, true);
             let recovered = STEERS
                 .state()
                 .write()
                 .recover("s", command.epoch, false)
                 .expect("已有草稿时仍可取回追问");
-            assert_eq!(recovered.content, input.content);
-            assert_eq!(recovered.original_draft, input.original_draft);
-            assert_eq!(recovered.plugin_selections, input.plugin_selections);
+            assert_eq!(recovered.content, first_input.content);
+            assert_eq!(recovered.original_draft, first_input.original_draft);
+            assert_eq!(recovered.plugin_selections, first_input.plugin_selections);
+
+            quest::cancel_reply();
+            assert!(quest::REPLY.state().read().is_none());
+            submit_text("新任务".into());
+            let fresh = rx.try_recv().expect("取消后应提交新任务");
+            let SteerCommandKind::Enqueue(fresh_input) = &fresh.kind else {
+                panic!("新任务应入队");
+            };
+            let fresh_wire = fresh_input.content.text_content();
+            let (fresh_id, fresh_body) = quest::parse_user(&fresh_wire).expect("新任务应带标记");
+            assert_ne!(fresh_id, quote.id);
+            assert_eq!(fresh_body, "新任务");
+            assert_eq!(quest::NEW_PROMPT.get(), 1);
         },
     );
 }
@@ -204,8 +241,14 @@ fn quest_reply_rejects_read_only_history() {
         STEER_TX.set(tx).expect("安装入队通道");
         STEERS.state().write().enabled = true;
         atoms::ACTIVE_EXECUTION_CWD.set(None);
-        target(&quest::Quote::new("Q1", "问题", None));
+        let quote = quest::Quote::new("Q1", "问题", None);
+        target(&quote);
         assert_eq!(probe_commit_input("追问"), "追问");
+        assert_eq!(
+            quest::REPLY.state().read().as_ref().map(|r| &r.quote),
+            Some(&quote)
+        );
+        assert_eq!(quest::REPLY_SENT.state().read().0, 0);
         assert_eq!(
             atoms::NOTIFICATION.state().read().as_ref().unwrap().message,
             crate::i18n::tr("quest-read-only")
@@ -306,10 +349,20 @@ fn quest_commands_bypass_markers() {
             level: 1,
             ..Default::default()
         }]);
-        target(&quest::Quote::new("Q1", "问题", None));
+        let quote = quest::Quote::new("Q1", "问题", None);
+        target(&quote);
         assert_eq!(probe_commit_input("/clear"), "");
+        assert_eq!(
+            quest::REPLY.state().read().as_ref().map(|r| &r.quote),
+            Some(&quote),
+            "本地命令不清除回复目标"
+        );
         assert_eq!(probe_commit_input("/compact"), "");
-        assert!(quest::REPLY.state().read().is_some());
+        assert_eq!(
+            quest::REPLY.state().read().as_ref().map(|r| &r.quote),
+            Some(&quote),
+            "本地命令不清除回复目标"
+        );
         assert_eq!(quest::NEW_PROMPT.get(), 0, "命令不能跳到最新任务");
         assert!(matches!(
             rx.try_recv(),
@@ -320,6 +373,21 @@ fn quest_commands_bypass_markers() {
         assert!(
             matches!(rx.try_recv(), Ok(SubmitRequest::AgentText { text, .. }) if text == "/compact")
         );
+    });
+}
+
+#[test]
+fn quest_session_boundary_clears_reply_and_drafts() {
+    isolated("quest_session_boundary_clears_reply_and_drafts", || {
+        let quote = quest::Quote::new("Q1", "问题", None);
+        target(&quote);
+        quest::DRAFTS.set(["Q2".to_owned()].into_iter().collect());
+        quest::REPLY_SENT.set((3, "Q1".into()));
+        crate::kit::session_boundary::project_session_boundary(Some("next"));
+        assert!(quest::REPLY.state().read().is_none());
+        assert!(quest::DRAFTS.state().read().is_empty());
+        assert_eq!(quest::REPLY_SENT.state().read().0, 0);
+        assert_eq!(quest::REPLY_SENT.state().read().1, "");
     });
 }
 

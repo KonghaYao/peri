@@ -41,6 +41,176 @@ fn actions(rows: &[Row]) -> impl Iterator<Item = &Action> {
         .flat_map(|row| row.hits.iter().map(|(_, _, action)| action))
 }
 
+fn is_quest_gap(row: &Row) -> bool {
+    row.owner.is_none() && row.hits.is_empty() && row.line.spans.is_empty() && row.line.width() == 0
+}
+
+fn assert_quest_gap(row: &Row, theme: &ThemeDefinition) {
+    assert!(is_quest_gap(row), "{:?}", row.line);
+    assert_eq!(row.line.style, Style::default());
+    assert_ne!(row.line.style.bg, Some(theme.semantic.surface.user));
+}
+
+#[test]
+fn each_pair_of_visible_quests_is_separated_by_one_blank_default_row() {
+    let mut items = vec![];
+    for i in 1..=5 {
+        items.push(user(&format!("[Q{i}] topic {i}\nsecond line")));
+        items.push(answer(&format!("[replay:Q{i}] answer {i}")));
+        if i == 4 {
+            items.push(user("[Q4] follow up"));
+            items.push(answer("[replay:Q4] second answer"));
+        }
+    }
+    let data = snapshot(items);
+    let mut state = StateData::default();
+    state.marks.entry("Q1".into()).or_default().starred = true;
+    state.marks.entry("Q2".into()).or_default().archived = true;
+    let q3 = state.marks.entry("Q3".into()).or_default();
+    q3.starred = true;
+    q3.archived = true;
+    for theme in [dark_theme(), light_theme()] {
+        for width in [20u16, 80] {
+            for (filter, visible, selected) in [
+                (Filter::All, vec!["Q1", "Q4", "Q5"], "Q4"),
+                (Filter::Starred, vec!["Q1"], "Q1"),
+                (Filter::Archived, vec!["Q2", "Q3"], "Q2"),
+            ] {
+                for expansion in [
+                    Expansion::Closed,
+                    Expansion::Latest,
+                    Expansion::Selected(selected.into()),
+                ] {
+                    let expansion_label = format!("{expansion:?}");
+                    state.filter = filter;
+                    state.expansion = expansion;
+                    let rows = draw(&data, &state, width, &theme, &mut Cache::default());
+                    let gaps: Vec<_> = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| is_quest_gap(row))
+                        .collect();
+                    assert_eq!(
+                        gaps.len(),
+                        visible.len().saturating_sub(1),
+                        "{filter:?} {width} {expansion_label} {:?}",
+                        text(&rows)
+                    );
+                    assert!(!is_quest_gap(&rows[0]), "toolbar stays first");
+                    assert_eq!(rows[1].owner.as_deref(), Some(visible[0]));
+                    assert_eq!(
+                        rows.last().unwrap().owner.as_deref(),
+                        Some(*visible.last().unwrap())
+                    );
+                    for (index, row) in gaps {
+                        assert_quest_gap(row, &theme);
+                        assert!(index > 1 && index + 1 < rows.len());
+                        assert!(
+                            rows[index - 1].owner.is_some(),
+                            "{filter:?} {width} {expansion_label} {index} {:?}",
+                            text(&rows)
+                        );
+                        assert!(
+                            rows[index + 1].owner.is_some(),
+                            "{filter:?} {width} {expansion_label} {index} {:?}",
+                            text(&rows)
+                        );
+                    }
+                    let owners: Vec<_> =
+                        rows.iter().filter_map(|row| row.owner.as_deref()).collect();
+                    for id in &visible {
+                        assert!(owners.contains(id), "{filter:?} {id} {:?}", text(&rows));
+                    }
+                    assert!(owners.iter().all(|id| visible.contains(id)));
+                }
+            }
+        }
+    }
+    state.filter = Filter::All;
+    state.expansion = Expansion::Latest;
+    let empty = draw(
+        &snapshot(Vec::new()),
+        &state,
+        80,
+        &dark_theme(),
+        &mut Cache::default(),
+    );
+    assert_eq!(empty.iter().filter(|row| is_quest_gap(row)).count(), 0);
+    let single = draw(
+        &snapshot(vec![user("[Q1] only"), answer("[replay:Q1] answer")]),
+        &state,
+        80,
+        &dark_theme(),
+        &mut Cache::default(),
+    );
+    assert_eq!(single.iter().filter(|row| is_quest_gap(row)).count(), 0);
+}
+
+#[test]
+fn streaming_and_history_paging_keep_one_gap_between_visible_quests() {
+    let theme = dark_theme();
+    let state = StateData {
+        expansion: Expansion::Selected("Q2".into()),
+        ..StateData::default()
+    };
+    let quest_items = |id: &str| {
+        vec![
+            user(&format!("[{id}] prompt {id}")),
+            answer(&format!("[replay:{id}] answer {id}")),
+        ]
+    };
+    let two = snapshot([quest_items("Q2"), quest_items("Q3")].concat());
+    let rows = draw(&two, &state, 80, &theme, &mut Cache::default());
+    assert_eq!(rows.iter().filter(|row| is_quest_gap(row)).count(), 1);
+
+    let three = snapshot([quest_items("Q2"), quest_items("Q3"), quest_items("Q4")].concat());
+    let rows = draw(&three, &state, 80, &theme, &mut Cache::default());
+    assert_eq!(rows.iter().filter(|row| is_quest_gap(row)).count(), 2);
+    assert_eq!(rows.last().unwrap().owner.as_deref(), Some("Q4"));
+    assert!(!is_quest_gap(rows.last().unwrap()));
+
+    let paged = snapshot(
+        [
+            quest_items("Q1"),
+            quest_items("Q2"),
+            quest_items("Q3"),
+            quest_items("Q4"),
+        ]
+        .concat(),
+    );
+    let rows = draw(&paged, &state, 80, &theme, &mut Cache::default());
+    let gaps: Vec<_> = rows.iter().filter(|row| is_quest_gap(row)).collect();
+    assert_eq!(gaps.len(), 3);
+    assert!(!is_quest_gap(&rows[1]));
+    assert_eq!(rows[1].owner.as_deref(), Some("Q1"));
+    assert_eq!(rows.last().unwrap().owner.as_deref(), Some("Q4"));
+    assert!(!is_quest_gap(rows.last().unwrap()));
+    for gap in gaps {
+        assert_quest_gap(gap, &theme);
+    }
+
+    let single = snapshot(vec![
+        user("[Q9] question"),
+        answer("[replay:Q9] first"),
+        user("[Q9] follow"),
+        answer("[replay:Q9] second"),
+    ]);
+    let rows = draw(
+        &single,
+        &StateData::default(),
+        80,
+        &theme,
+        &mut Cache::default(),
+    );
+    assert_eq!(rows.iter().filter(|row| is_quest_gap(row)).count(), 0);
+    assert_eq!(divider_rows(&rows).len(), 2);
+    assert!(
+        divider_rows(&rows)
+            .iter()
+            .all(|row| row.owner.as_deref() == Some("Q9"))
+    );
+}
+
 #[test]
 fn interleaved_replies_remain_under_their_prompt_in_creation_order() {
     let quote = Quote::new("Q1", "export", Some("Markdown or JSONL"));

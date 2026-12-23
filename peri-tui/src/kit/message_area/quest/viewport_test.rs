@@ -102,6 +102,28 @@ fn last_reply_pushes_away_the_old_title_before_the_next_quest() {
 }
 
 #[test]
+fn a_gap_at_the_top_stays_anchored_when_an_earlier_quest_grows() {
+    let gap = |first: usize| first + 2;
+    let mut pos = Position::top();
+    pos.jump(gap(4), 30, false);
+    let page = pos.frame(growing(4, 10), 5);
+    assert_eq!(
+        labels(&page),
+        ["tabs", "", "Q2   *   archive", "Q2.1", "Q2.2"]
+    );
+    assert!(page.hits[1].is_empty());
+
+    let page = pos.frame(growing(7, 10), 5);
+    assert_eq!(page.fields.offset, gap(7));
+    assert_eq!(
+        labels(&page),
+        ["tabs", "", "Q2   *   archive", "Q2.1", "Q2.2"]
+    );
+    assert!(page.hits[1].is_empty());
+    assert_eq!(page.hits[2], title("Q2").hits);
+}
+
+#[test]
 fn late_output_preserves_the_reading_row_and_a_fold_reveals_both_narrow_controls() {
     fn rows(earlier: usize, folded: bool) -> Vec<Row> {
         let mut rows = vec![row("", "tabs")];
@@ -181,6 +203,51 @@ fn stepping_by_one_wheel_tick_leaves_no_holes_in_a_long_answer() {
             );
         }
     }
+}
+
+#[test]
+fn header_gap_reserves_the_summary_slot_without_moving_the_toolbar() {
+    for height in 3..=8 {
+        let mut pos = Position::top();
+        let page = frame_with_header_gap(&mut pos, expanded(), height);
+        assert_eq!(page.lines.len(), usize::from(height));
+        assert_eq!(page.lines[0].to_string(), "tabs");
+        assert_eq!(page.lines[1].to_string(), "");
+        assert!(page.hits[1].is_empty());
+        assert_eq!(page.lines[2].to_string(), "Q1   *   archive");
+        assert_eq!(page.hits[2], title("Q1").hits);
+        assert_eq!(page.fields.viewport_length, usize::from(height) - 2);
+        assert_eq!(page.fields.content_length, expanded().len() - 1);
+    }
+}
+
+#[test]
+fn header_gap_is_dropped_when_only_tiny_windows_remain() {
+    let page = |height| {
+        labels(&frame_with_header_gap(
+            &mut Position::default(),
+            expanded(),
+            height,
+        ))
+    };
+    assert!(page(0).is_empty());
+    assert_eq!(page(1), ["reply"]);
+    assert_eq!(page(2), ["tabs", "reply"]);
+    assert_eq!(page(3), ["tabs", "", "reply"]);
+}
+
+#[test]
+fn pinned_title_and_hits_stay_aligned_below_the_header_gap() {
+    let mut pos = Position::top();
+    pos.jump(3, 7, false);
+    let page = frame_with_header_gap(&mut pos, expanded(), 6);
+    assert_eq!(
+        labels(&page),
+        ["tabs", "", "Q1   *   archive", "Q1.4", "Q1.5", "Q1.6"]
+    );
+    assert!(page.hits[1].is_empty());
+    assert_eq!(page.hits[2], title("Q1").hits);
+    assert_eq!(page.fields.offset, 3);
 }
 
 #[test]

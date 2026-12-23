@@ -29,6 +29,8 @@ struct Anchor {
     // First actual reading row, excluding the pinned title.
     within: usize,
     pinned: bool,
+    // The reading row is the blank separator immediately before this Quest.
+    leading_gap: bool,
 }
 
 impl Anchor {
@@ -36,6 +38,14 @@ impl Anchor {
         let first = rows
             .iter()
             .position(|r| r.owner.as_ref() == Some(&self.id))?;
+        if self.leading_gap {
+            if let Some(gap) = first.checked_sub(1)
+                && rows[gap].owner.is_none()
+            {
+                return Some(gap);
+            }
+            return Some(first);
+        }
         let reading = first + self.within;
         if rows.get(reading).and_then(|r| r.owner.as_ref()) != Some(&self.id) {
             // Folding can remove the reading row, leaving just a title and,
@@ -62,6 +72,15 @@ fn can_pin(first: &Row, viewport: usize) -> bool {
 }
 
 fn pin_and_anchor(rows: &mut [Row], top: usize, viewport: usize) -> Option<Anchor> {
+    if rows.get(top)?.owner.is_none() {
+        let next = rows[top..].iter().position(|row| row.owner.is_some())? + top;
+        return Some(Anchor {
+            id: rows[next].owner.clone()?,
+            within: 0,
+            pinned: false,
+            leading_gap: true,
+        });
+    }
     let id = rows.get(top)?.owner.clone()?;
     let within = rows[..top]
         .iter()
@@ -82,7 +101,24 @@ fn pin_and_anchor(rows: &mut [Row], top: usize, viewport: usize) -> Option<Ancho
         id,
         within: within + usize::from(pinned),
         pinned,
+        leading_gap: false,
     })
+}
+
+/// Frame the pinned toolbar and task rows, keeping one blank header row below
+/// the tabs whenever the viewport has room for a task row as well.
+pub(super) fn frame_with_header_gap(
+    position: &mut Position,
+    rows: Vec<Row>,
+    height: u16,
+) -> Visible {
+    let gap = height > 2;
+    let mut visible = position.frame(rows, height - u16::from(gap));
+    if gap {
+        visible.lines.insert(1, Line::default());
+        visible.hits.insert(1, Vec::new());
+    }
+    visible
 }
 
 impl Position {
@@ -99,6 +135,7 @@ impl Position {
                 id: id.to_owned(),
                 within: 0,
                 pinned: false,
+                leading_gap: false,
             }),
             ..Self::top()
         }

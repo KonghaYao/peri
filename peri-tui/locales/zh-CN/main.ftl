@@ -1732,8 +1732,6 @@ board-session = 会话
 board-view-task = 查看任务
 
 # Quest 视图
-quest-tools = 工具 · 最近 { $count } 次
-quest-tools-other = 其他
 quest-waiting = 等待中 { $count }
 quest-all = 全部
 quest-starred = 已星标
