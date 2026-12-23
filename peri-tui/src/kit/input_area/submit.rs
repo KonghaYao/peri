@@ -476,6 +476,7 @@ pub(super) fn exit_history_mode_if_active() {
 #[path = "submit_test.rs"]
 mod tests;
 
-#[cfg(test)]
+// dirs::home_dir() 在 Windows 走 profile API 而不读取 HOME，这些用例依赖临时 HOME 隔离 marker。
+#[cfg(all(test, unix))]
 #[path = "quest_submit_test.rs"]
 mod quest_tests;

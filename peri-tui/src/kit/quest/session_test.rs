@@ -264,6 +264,8 @@ fn damaged_marker_falls_back_to_history() {
     });
 }
 
+// 依赖临时 HOME 封住 quest-sessions 目录；Windows 的 dirs::home_dir 走 profile API，无法隔离。
+#[cfg(unix)]
 #[test]
 fn unwritable_marker_does_not_block_and_falls_back_to_history() {
     isolated(
