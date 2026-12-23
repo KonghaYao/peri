@@ -36,6 +36,7 @@ struct StateData {
     epoch: u64,
     // Local projection only. Both views share the same thread and protocol.
     chat: bool,
+    new_prompt: u64,
     filter: Filter,
     marks: marks::Marks,
     expansion: Expansion,
@@ -190,17 +191,21 @@ pub(crate) fn QuestArea(
         (restoring, snapshot.items.is_empty()),
     );
 
-    hooks.use_effect(
-        || {
+    #[cfg(test)]
+    probe::visit(state, probe::Phase::Before);
+    // A new Quest is the only task the user asked to see; leave any browsing
+    // filter before computing rows so the arriving row cannot look lost.
+    {
+        let mut data = state.write_no_update();
+        if data.new_prompt != new_prompt {
+            data.new_prompt = new_prompt;
             if new_prompt != 0 {
-                let mut data = state.write();
                 data.expansion = Expansion::Latest;
                 data.filter = Filter::All;
                 data.scroll = viewport::Position::default();
             }
-        },
-        new_prompt,
-    );
+        }
+    }
     let width = area
         .map_or(grid.line_width(), |a| a.width.saturating_sub(1))
         .max(1);
@@ -230,23 +235,53 @@ pub(crate) fn QuestArea(
             ..Default::default()
         });
     }
-    // A rewind can remove the task while its reply is being edited.
-    let lost = !chat
-        && reply.read().as_ref().is_some_and(|target| {
+    let reply_target = reply.read().clone();
+    let reply_present = !chat
+        && reply_target.as_ref().is_some_and(|target| {
             target.session == session
                 && target.epoch == epoch
+                && rows
+                    .iter()
+                    .any(|row| row.owner.as_deref() == Some(target.quote.id.as_str()))
+        });
+    let observed = reply_present
+        .then(|| reply_target.as_ref().map(|target| target.quote.id.clone()))
+        .flatten();
+    // A rewind can remove the task while its reply is being edited. A newly
+    // created task has not arrived in the snapshot yet: keep its binding until
+    // its row is observed once, then a missing row still cancels it. The
+    // new-task filter reset above runs before rows; if the task is still
+    // hidden (for example archived), target loss applies immediately.
+    let awaiting_new_row = !chat
+        && reply_target.as_ref().is_some_and(|target| {
+            target.session == session
+                && target.epoch == epoch
+                && quest::is_pending_new(target)
+                && !view::contains_quest(&snapshot, &target.quote.id)
+        });
+    let lost = !chat
+        && reply_target.as_ref().is_some_and(|target| {
+            target.session == session
+                && target.epoch == epoch
+                && !awaiting_new_row
                 && !rows
                     .iter()
                     .any(|row| row.owner.as_deref() == Some(&target.quote.id))
         });
+    let effect_observed = observed.clone();
     hooks.use_effect(
-        || {
+        move || {
+            if let Some(id) = &effect_observed {
+                quest::observe_quest(epoch, id);
+            }
             if lost {
                 quest::cancel_reply();
             }
         },
-        (lost, epoch),
+        (lost, epoch, observed),
     );
+    #[cfg(test)]
+    probe::visit(state, probe::Phase::After);
 
     let (surface, hits, scroll_fields) = if chat {
         let bar = view::toolbar(&state.read(), usize::from(width), &theme.read());
@@ -305,6 +340,40 @@ pub(crate) fn QuestArea(
         events.handle(event, state)
     });
     surface
+}
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Phase {
+        Before,
+        After,
+    }
+
+    type Visitor = Box<dyn FnMut(State<StateData>, Phase)>;
+
+    thread_local! {
+        static VISITOR: RefCell<Option<Visitor>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn install(visitor: Visitor) {
+        VISITOR.with(|slot| *slot.borrow_mut() = Some(visitor));
+    }
+
+    pub(super) fn clear() {
+        VISITOR.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub(super) fn visit(state: State<StateData>, phase: Phase) {
+        VISITOR.with(|slot| {
+            if let Some(visitor) = slot.borrow_mut().as_mut() {
+                visitor(state, phase);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

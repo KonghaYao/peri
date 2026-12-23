@@ -279,6 +279,154 @@ fn browsing_actions_keep_reply_target_while_a_missing_quest_cancels_it() {
     quest::reset();
 }
 
+#[test]
+#[serial]
+fn newly_bound_quest_survives_until_its_row_is_observed_then_still_cancels_when_removed() {
+    const TEST: &str =
+        "newly_bound_quest_survives_until_its_row_is_observed_then_still_cancels_when_removed";
+    if std::env::var_os("PERI_QUEST_NEW_LOST_TEST").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let test = format!("{}::{TEST}", module_path!().split_once("::").unwrap().1);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PERI_QUEST_NEW_LOST_TEST", "1")
+            .env("PERI_QUEST_MODE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    crate::i18n::init(Some("en"));
+    atoms::init_atoms();
+    atoms::ACTIVE_SESSION_ID.set("s".to_owned());
+    atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
+    let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+    let quote = Quote::new("Q1", "question", None);
+    quest::bind_new_quest("s", epoch, quote.clone());
+    let target = quest::REPLY
+        .state()
+        .read()
+        .clone()
+        .expect("new Quest binding");
+    assert!(quest::is_pending_new(&target));
+
+    let snapshot = |items: Vec<TuiRenderUnit>| ViewModelsSnapshot {
+        items: items.into_iter().collect(),
+        generation: 1,
+    };
+    let grid = GridSpec::grid_for(78);
+    *atoms::VIEW_MODELS.state().write() = snapshot(Vec::new());
+    let _ = ratatui_kit::test_util::render_frames(element!(QuestArea(grid: grid)), 78, 17, 2);
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&target));
+    assert!(quest::is_pending_new(&target));
+
+    *atoms::VIEW_MODELS.state().write() = snapshot(vec![TuiRenderUnit::TuiUserBubble(
+        TuiUserBubble::new("[Q1] question".into()),
+    )]);
+    let _ = ratatui_kit::test_util::render_frames(element!(QuestArea(grid: grid)), 78, 17, 2);
+    assert_eq!(quest::REPLY.state().read().as_ref(), Some(&target));
+    assert!(!quest::is_pending_new(&target));
+
+    *atoms::VIEW_MODELS.state().write() = snapshot(Vec::new());
+    let _ = ratatui_kit::test_util::render_frames(element!(QuestArea(grid: grid)), 78, 17, 2);
+    assert!(
+        quest::REPLY.state().read().is_none(),
+        "a newly created Quest removed after arriving must cancel its reply target"
+    );
+    assert!(quest::composer::SWITCHING.get());
+
+    marks::save("s", "Q2", marks::Field::Archive, true).unwrap();
+    quest::bind_new_quest("s", epoch, Quote::new("Q2", "hidden", None));
+    let hidden = quest::REPLY
+        .state()
+        .read()
+        .clone()
+        .expect("a new Quest target");
+    assert!(quest::is_pending_new(&hidden));
+    *atoms::VIEW_MODELS.state().write() = snapshot(vec![TuiRenderUnit::TuiUserBubble(
+        TuiUserBubble::new("[Q2] hidden".into()),
+    )]);
+    let _ = ratatui_kit::test_util::render_frames(element!(QuestArea(grid: grid)), 78, 17, 2);
+    assert!(
+        quest::REPLY.state().read().is_none(),
+        "a new Quest hidden by the active filter must still cancel its reply target"
+    );
+    assert!(!quest::is_pending_new(&hidden));
+    quest::reset();
+}
+
+#[test]
+#[serial]
+fn new_quest_filter_reset_precedes_lost_detection_for_starred_and_archived() {
+    const TEST: &str = "new_quest_filter_reset_precedes_lost_detection_for_starred_and_archived";
+    if std::env::var_os("PERI_QUEST_FILTER_RESET_TEST").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let test = format!("{}::{TEST}", module_path!().split_once("::").unwrap().1);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PERI_QUEST_FILTER_RESET_TEST", "1")
+            .env("PERI_QUEST_MODE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    crate::i18n::init(Some("en"));
+    atoms::init_atoms();
+    atoms::ACTIVE_SESSION_ID.set("s".to_owned());
+    atoms::ACTIVE_EXECUTION_CWD.set(Some("workspace".to_owned()));
+    let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+    let grid = GridSpec::grid_for(78);
+    for (filter, id) in [(Filter::Starred, "Q3"), (Filter::Archived, "Q4")] {
+        quest::bind_new_quest("s", epoch, Quote::new(id, "question", None));
+        quest::show_new_prompt();
+        *atoms::VIEW_MODELS.state().write() = ViewModelsSnapshot {
+            items: vec![TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(format!(
+                "[{id}] question"
+            )))]
+            .into_iter()
+            .collect(),
+            generation: 1,
+        };
+        let recorded_filter = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = recorded_filter.clone();
+        super::probe::install(Box::new(move |state, phase| match phase {
+            super::probe::Phase::Before => state.write_no_update().filter = filter,
+            super::probe::Phase::After => {
+                *sink.lock().unwrap() = Some(state.read().filter);
+            }
+        }));
+        let _ = ratatui_kit::test_util::render_frames(element!(QuestArea(grid: grid)), 78, 17, 1);
+        super::probe::clear();
+        assert_eq!(
+            *recorded_filter.lock().unwrap(),
+            Some(Filter::All),
+            "new Quest must clear {filter:?} before evaluating target loss"
+        );
+        let retained = quest::REPLY
+            .state()
+            .read()
+            .clone()
+            .expect("new Quest binding must survive its first filtered frame");
+        assert_eq!(retained.quote.id, id);
+        assert!(!quest::is_pending_new(&retained));
+        quest::reset();
+        quest::composer::SWITCHING.set(false);
+        atoms::BRIDGE_RESET_COUNTER.set(epoch);
+    }
+    quest::reset();
+}
+
 #[cfg(unix)]
 #[derive(Default, Props)]
 struct MouseProbeProps;

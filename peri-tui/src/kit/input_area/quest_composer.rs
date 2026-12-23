@@ -151,11 +151,15 @@ impl Drafts {
     }
 
     pub(super) fn recover_input(&mut self, editor: &mut TextAreaState, input: UserInput) {
+        let wire = input.content.text_content();
         let quote = if quest::enabled() {
-            quest::reply_quote(&input.content.text_content())
+            quest::reply_quote(&wire)
         } else {
             None
         };
+        if quote.is_none() {
+            self.release_new_quest_for(&wire);
+        }
         self.recover(editor, quote, Draft::recovered(input));
     }
 
@@ -167,10 +171,30 @@ impl Drafts {
             let mut draft = Draft::default();
             draft.editor.replace_all_no_undo(text);
             self.recover(editor, Some(quote), draft);
-        } else if self.active.is_some() {
-            self.normal.editor.replace_all_no_undo(text);
         } else {
-            editor.replace_all_no_undo(text);
+            if quest::enabled() {
+                self.release_new_quest_for(wire);
+            }
+            if self.active.is_some() {
+                self.normal.editor.replace_all_no_undo(text);
+            } else {
+                editor.replace_all_no_undo(text);
+            }
+        }
+    }
+
+    // A newly created Quest binds before delivery. If the same prompt comes
+    // back (queue rejection/takeback/turn rollback), return to the normal
+    // composer instead of leaving an invisible reply target behind.
+    fn release_new_quest_for(&self, wire: &str) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let Some((id, _)) = quest::parse_user(wire) else {
+            return;
+        };
+        if active.quote.id == id && active.quote.answer.is_none() {
+            quest::cancel_reply();
         }
     }
 }
@@ -220,7 +244,7 @@ fn cancel_event(event: &Event, hit: Option<Rect>) -> bool {
     }
 }
 
-fn handle_cancel_event(
+pub(super) fn handle_cancel_event(
     event: &Event,
     hit: Option<Rect>,
     active: Option<&quest::ReplyTarget>,

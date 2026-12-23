@@ -70,7 +70,14 @@ pub(super) fn submit_text(submitted: String) {
     });
     if sent {
         match action {
-            QuestAction::New => quest::show_new_prompt(),
+            QuestAction::New {
+                session,
+                epoch,
+                quote,
+            } => {
+                quest::show_new_prompt();
+                quest::bind_new_quest(&session, epoch, quote);
+            }
             QuestAction::Reply(id) => quest::reply_sent(&id),
             QuestAction::None => {}
         }
@@ -80,7 +87,11 @@ pub(super) fn submit_text(submitted: String) {
 /// 只在提交被接收后切换编辑目标。消息本身仍由原来的交付事件生成。
 enum QuestAction {
     None,
-    New,
+    New {
+        session: String,
+        epoch: u64,
+        quote: quest::Quote,
+    },
     Reply(String),
 }
 
@@ -115,11 +126,26 @@ where
                 Some(target) => target.quote.wire(&text),
                 None => quest::new_prompt(&text),
             });
+            let new_quest = if quest::enabled() && !remote && reply.is_none() {
+                wire.as_deref().and_then(|encoded| {
+                    let (id, _) = quest::parse_user(encoded)?;
+                    let original = quest::user_text(&text, attachments.len());
+                    Some(quest::Quote::new(id, &original, None))
+                })
+            } else {
+                None
+            };
             let target = reply.as_ref().map(|r| (r.session.as_str(), r.epoch));
             let action = match &reply {
                 Some(r) => QuestAction::Reply(r.quote.id.clone()),
-                None if wire.is_some() => QuestAction::New,
-                None => QuestAction::None,
+                None => match new_quest {
+                    Some(quote) => QuestAction::New {
+                        session: atoms::ACTIVE_SESSION_ID.state().read().clone(),
+                        epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+                        quote,
+                    },
+                    None => QuestAction::None,
+                },
             };
             let input = BufferedInput::with_attachments(text, attachments)
                 .with_plugin_selections(plugin_selections);

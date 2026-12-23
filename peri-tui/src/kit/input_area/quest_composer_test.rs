@@ -13,6 +13,7 @@ fn target(id: &str, answer: &str) -> quest::ReplyTarget {
 
 fn reset() {
     super::super::reset_submit_side_effect_state();
+    quest::cancel_reply();
     quest::REPLY.set(None);
     quest::DRAFTS.set(Default::default());
     quest::REPLY_SENT.set((0, String::new()));
@@ -180,6 +181,129 @@ fn sent_reply_stays_active_across_quest_switches_until_cancel_parks_the_follow_u
     assert_eq!(drafts.active.as_ref(), Some(&first));
     drafts.switch(&mut editor, None);
     assert_eq!(editor.text, "新任务草稿");
+    reset();
+}
+
+#[test]
+#[serial_test::serial]
+fn new_quest_binding_switches_to_reply_and_escape_or_click_restores_normal_state() {
+    reset();
+    let old_session = atoms::ACTIVE_SESSION_ID.state().read().clone();
+    let old_epoch = atoms::BRIDGE_RESET_COUNTER.get();
+    let old_popup = *atoms::POPUP_KIND.state().read();
+    let old_mention = *atoms::AT_MENTION_ACTIVE.state().read();
+    let old_slash = *atoms::SLASH_HINT_ACTIVE.state().read();
+    atoms::ACTIVE_SESSION_ID.set("demo".to_owned());
+    atoms::BRIDGE_RESET_COUNTER.set(1);
+    *atoms::POPUP_KIND.state().write() = None;
+    *atoms::AT_MENTION_ACTIVE.state().write() = false;
+    *atoms::SLASH_HINT_ACTIVE.state().write() = false;
+
+    let mut drafts = Drafts::default();
+    let mut editor = TextAreaState::default();
+    let quote = quest::Quote::new("Q1", "第一个问题", None);
+
+    quest::bind_new_quest("demo", 2, quote.clone());
+    quest::bind_new_quest("other", 1, quote.clone());
+    assert!(quest::REPLY.state().read().is_none());
+    assert!(!quest::composer::SWITCHING.get());
+
+    quest::bind_new_quest("demo", 1, quote.clone());
+    let bound = quest::REPLY
+        .state()
+        .read()
+        .clone()
+        .expect("新 Quest 应绑定");
+    assert!(quest::is_pending_new(&bound));
+    assert!(quest::composer::SWITCHING.get());
+    drafts.switch(&mut editor, Some(bound.clone()));
+    quest::composer::SWITCHING.set(false);
+    assert_eq!(drafts.active.as_ref(), Some(&bound));
+    assert!(editor.is_empty());
+
+    editor.insert_str("未发送的追问");
+    let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(handle_cancel_event(&esc, None, drafts.active.as_ref()));
+    assert!(quest::REPLY.state().read().is_none());
+    assert!(!quest::is_pending_new(&bound));
+    assert!(quest::composer::SWITCHING.get());
+    drafts.switch(&mut editor, None);
+    quest::composer::SWITCHING.set(false);
+    assert!(drafts.active.is_none());
+    assert!(editor.is_empty());
+    assert!(quest::DRAFTS.state().read().contains("Q1"));
+
+    quest::bind_new_quest("demo", 1, quote.clone());
+    let rebound = quest::REPLY.state().read().clone().expect("重新绑定");
+    drafts.switch(&mut editor, Some(rebound.clone()));
+    quest::composer::SWITCHING.set(false);
+    let hit = Rect::new(10, 3, 6, 1);
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 12,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(handle_cancel_event(
+        &click,
+        Some(hit),
+        drafts.active.as_ref()
+    ));
+    assert!(quest::REPLY.state().read().is_none());
+    assert!(!quest::is_pending_new(&rebound));
+    drafts.switch(&mut editor, None);
+    quest::composer::SWITCHING.set(false);
+    assert!(drafts.active.is_none());
+
+    quest::bind_new_quest("demo", 1, quote);
+    let rolled = quest::REPLY.state().read().clone().expect("回滚前绑定");
+    drafts.switch(&mut editor, Some(rolled.clone()));
+    quest::composer::SWITCHING.set(false);
+    // 单元测试进程未开启 Quest，直接验证回滚时的释放判断（启用路径见提交集成用例）。
+    drafts.release_new_quest_for("[Q1] 第一个问题");
+    assert!(quest::REPLY.state().read().is_none());
+    assert!(!quest::is_pending_new(&rolled));
+    assert!(quest::composer::SWITCHING.get());
+    drafts.switch(&mut editor, None);
+    quest::composer::SWITCHING.set(false);
+    assert!(drafts.active.is_none());
+
+    *atoms::POPUP_KIND.state().write() = old_popup;
+    *atoms::AT_MENTION_ACTIVE.state().write() = old_mention;
+    *atoms::SLASH_HINT_ACTIVE.state().write() = old_slash;
+    atoms::ACTIVE_SESSION_ID.set(old_session);
+    atoms::BRIDGE_RESET_COUNTER.set(old_epoch);
+    reset();
+}
+
+#[test]
+#[serial_test::serial]
+fn select_reply_clears_pending_new_binding() {
+    reset();
+    let old_session = atoms::ACTIVE_SESSION_ID.state().read().clone();
+    let old_epoch = atoms::BRIDGE_RESET_COUNTER.get();
+    atoms::ACTIVE_SESSION_ID.set("demo".to_owned());
+    atoms::BRIDGE_RESET_COUNTER.set(1);
+    let pending_quote = quest::Quote::new("Q1", "刚创建", None);
+    quest::bind_new_quest("demo", 1, pending_quote);
+    let bound = quest::REPLY
+        .state()
+        .read()
+        .clone()
+        .expect("新 Quest 应绑定");
+    assert!(quest::is_pending_new(&bound));
+
+    let selected = quest::Quote::new("Q2", "已有任务", None);
+    quest::select_reply("demo", 1, selected.clone());
+    assert!(!quest::is_pending_new(&bound));
+    assert_eq!(
+        quest::REPLY.state().read().as_ref().map(|r| &r.quote),
+        Some(&selected)
+    );
+    assert!(quest::composer::SWITCHING.get());
+
+    atoms::ACTIVE_SESSION_ID.set(old_session);
+    atoms::BRIDGE_RESET_COUNTER.set(old_epoch);
     reset();
 }
 

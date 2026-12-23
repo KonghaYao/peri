@@ -3,6 +3,8 @@ use super::{SubmitRequest, atoms, quest, steer_state, submit_text, tests::probe_
 use crate::kit::acp_types::AcpEventData;
 use crate::kit::slash_projection::SlashCommandEntry;
 use peri_acp_types::session::PluginSelection;
+use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui_kit::prelude::{AnyElement, Component, ComponentUpdater, Hooks, Props};
 use steer_state::{STEER_TX, STEERS, SteerCommandKind};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -41,6 +43,89 @@ fn target(quote: &quest::Quote) {
     }));
 }
 
+fn buffer_text(buffer: &ratatui_kit::ratatui::buffer::Buffer) -> String {
+    use unicode_width::UnicodeWidthStr;
+    (0..buffer.area.height)
+        .map(|y| {
+            let mut x = 0;
+            let mut line = String::new();
+            while x < buffer.area.width {
+                let symbol = buffer[(x, y)].symbol();
+                line.push_str(symbol);
+                x = x.saturating_add(symbol.width().max(1) as u16);
+            }
+            line.trim_end().to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_input_text() -> String {
+    let grid = crate::kit::message_area::grid::GridSpec::grid_for(80);
+    let buffer = ratatui_kit::test_util::render_frames(
+        ratatui_kit::element!(crate::kit::input_area::InputArea(grid: grid)),
+        80,
+        20,
+        3,
+    );
+    buffer_text(&buffer)
+}
+
+type InputAreaFrameScript = Box<dyn FnMut(usize)>;
+
+thread_local! {
+    static INPUT_AREA_FRAME_SCRIPT: std::cell::RefCell<Option<InputAreaFrameScript>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Default, Props)]
+struct InputAreaHarnessProps<'children> {
+    children: Vec<AnyElement<'children>>,
+}
+
+struct InputAreaHarness {
+    frame: usize,
+}
+
+impl Component for InputAreaHarness {
+    type Props<'children> = InputAreaHarnessProps<'children>;
+
+    fn new(_props: &Self::Props<'_>) -> Self {
+        Self { frame: 0 }
+    }
+
+    fn update(
+        &mut self,
+        props: &mut Self::Props<'_>,
+        _hooks: Hooks,
+        updater: &mut ComponentUpdater,
+    ) {
+        let frame = self.frame;
+        self.frame += 1;
+        INPUT_AREA_FRAME_SCRIPT.with(|slot| {
+            if let Some(script) = slot.borrow_mut().as_mut() {
+                script(frame);
+            }
+        });
+        updater.update_children(&mut props.children, None);
+    }
+}
+
+fn render_scripted_input(script: impl FnMut(usize) + 'static, frames: usize) -> String {
+    INPUT_AREA_FRAME_SCRIPT.with(|slot| *slot.borrow_mut() = Some(Box::new(script)));
+    let grid = crate::kit::message_area::grid::GridSpec::grid_for(80);
+    let buffer = ratatui_kit::test_util::render_frames(
+        ratatui_kit::element!(InputAreaHarness() {
+            crate::kit::input_area::InputArea(grid: grid)
+        }),
+        80,
+        20,
+        frames,
+    );
+    INPUT_AREA_FRAME_SCRIPT.with(|slot| *slot.borrow_mut() = None);
+    buffer_text(&buffer)
+}
+
 #[test]
 fn quest_new_prompt_keeps_the_draft_and_attachments() {
     isolated("quest_new_prompt_keeps_the_draft_and_attachments", || {
@@ -59,6 +144,19 @@ fn quest_new_prompt_keeps_the_draft_and_attachments() {
         let (id, body) = quest::parse_user(&wire).expect("应带新任务标记");
         assert_ne!(id, "Q1");
         assert_eq!(body, original);
+        let expected = quest::ReplyTarget {
+            session: "s".to_owned(),
+            epoch: atoms::BRIDGE_RESET_COUNTER.get(),
+            quote: quest::Quote::new(id, &quest::user_text(original, 1), None),
+        };
+        assert_eq!(
+            quest::REPLY.state().read().as_ref(),
+            Some(&expected),
+            "新 Quest 成功后输入框应绑定到同一个新 Quest"
+        );
+        assert!(quest::is_pending_new(&expected));
+        assert!(quest::composer::SWITCHING.get());
+        assert_eq!(quest::NEW_PROMPT.get(), 1);
         assert_eq!(input.original_draft, original);
         assert_eq!(input.plugin_selections, [PluginSelection::new("alpha")]);
         assert_eq!(
@@ -159,6 +257,14 @@ fn quest_reply_uses_composer_history_attachments_and_recovery() {
             let (fresh_id, fresh_body) = quest::parse_user(&fresh_wire).expect("新任务应带标记");
             assert_ne!(fresh_id, quote.id);
             assert_eq!(fresh_body, "新任务");
+            let rebound = quest::REPLY
+                .state()
+                .read()
+                .clone()
+                .expect("新任务应重新绑定");
+            assert_eq!(rebound.quote.id, fresh_id);
+            assert_eq!(rebound.quote.original, "新任务");
+            assert!(rebound.quote.answer.is_none());
             assert_eq!(quest::NEW_PROMPT.get(), 1);
         },
     );
@@ -277,8 +383,17 @@ fn quest_legacy_bubble_and_submit_share_one_prefix() {
         assert_eq!(quest::NEW_PROMPT.get(), 1);
         assert_eq!(super::legacy_draft(&text), "第一个任务");
         let (id, _) = quest::parse_user(&text).expect("新 Quest 标记");
+        let bound = quest::REPLY
+            .state()
+            .read()
+            .clone()
+            .expect("旧提交也应绑定新 Quest");
+        assert_eq!(bound.quote.id, id);
+        assert_eq!(bound.quote.answer, None);
         let quote = quest::Quote::new(id, "第一个任务", None);
         let wire = quote.wire("继续");
+        // 等价于提交后的首帧挂载：切换草稿并清除 SWITCHING。
+        quest::composer::SWITCHING.set(false);
         atoms::ACP_STATE.state().write().is_loading = true;
         target(&quote);
         assert_eq!(probe_commit_input("继续"), "");
@@ -316,6 +431,9 @@ fn quest_full_legacy_queue_preserves_first_reply_and_both_drafts() {
                 .set(vec![atoms::PendingAttachment::image("image/png", "AQID")]);
             let retained = super::tests::probe_commit_input("新任务");
             assert_eq!(retained, "新任务");
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(!quest::composer::SWITCHING.get());
+            assert_eq!(quest::NEW_PROMPT.get(), 0);
             assert_eq!(atoms::PENDING_ATTACHMENTS.state().read().len(), 1);
             let expected = crate::i18n::tr("quest-queue-full");
             assert_eq!(
@@ -380,11 +498,15 @@ fn quest_commands_bypass_markers() {
 fn quest_session_boundary_clears_reply_and_drafts() {
     isolated("quest_session_boundary_clears_reply_and_drafts", || {
         let quote = quest::Quote::new("Q1", "问题", None);
-        target(&quote);
+        let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+        quest::bind_new_quest("s", epoch, quote);
+        let pending = quest::REPLY.state().read().clone().expect("应绑定新 Quest");
+        assert!(quest::is_pending_new(&pending));
         quest::DRAFTS.set(["Q2".to_owned()].into_iter().collect());
         quest::REPLY_SENT.set((3, "Q1".into()));
         crate::kit::session_boundary::project_session_boundary(Some("next"));
         assert!(quest::REPLY.state().read().is_none());
+        assert!(!quest::is_pending_new(&pending));
         assert!(quest::DRAFTS.state().read().is_empty());
         assert_eq!(quest::REPLY_SENT.state().read().0, 0);
         assert_eq!(quest::REPLY_SENT.state().read().1, "");
@@ -409,4 +531,462 @@ fn quest_reply_refuses_stale_session_or_epoch() {
         }
         assert!(rx.try_recv().is_err());
     });
+}
+
+#[test]
+fn quest_new_image_only_quote_and_wire_include_attachment_label() {
+    isolated(
+        "quest_new_image_only_quote_and_wire_include_attachment_label",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            let (tx, mut rx) = unbounded_channel();
+            STEER_TX.set(tx).expect("安装入队通道");
+            STEERS.state().write().enabled = true;
+            let attachment = atoms::PendingAttachment::image("image/png", "AQID");
+            atoms::PENDING_ATTACHMENTS.set(vec![attachment.clone()]);
+
+            submit_text(String::new());
+            let command = rx.try_recv().expect("图片-only 应创建新 Quest");
+            let SteerCommandKind::Enqueue(input) = &command.kind else {
+                panic!("新任务应入队");
+            };
+            assert_eq!(input.original_draft, "");
+            assert_eq!(
+                steer_state::attachments_from_content(&input.content),
+                [attachment]
+            );
+            let wire = input.content.text_content();
+            let (id, body) = quest::parse_user(&wire).expect("新任务应带标记");
+            assert_eq!(body, "");
+            let bound = quest::REPLY
+                .state()
+                .read()
+                .clone()
+                .expect("新 Quest 应绑定输入框");
+            assert_eq!(bound.quote.id, id);
+            let expected_original = quest::user_text("", 1);
+            assert_eq!(bound.quote.original, expected_original);
+            assert!(
+                bound.quote.original.contains("1 张图片"),
+                "{}",
+                bound.quote.original
+            );
+
+            submit_text("继续".into());
+            let follow = rx.try_recv().expect("追问应入队");
+            let SteerCommandKind::Enqueue(follow_input) = &follow.kind else {
+                panic!("追问应入队");
+            };
+            let follow_wire = follow_input.content.text_content();
+            assert_eq!(follow_wire, bound.quote.wire("继续"));
+            assert!(
+                follow_wire.contains("> Quest: ") && follow_wire.contains("1 张图片"),
+                "{follow_wire}"
+            );
+        },
+    );
+}
+
+#[test]
+fn quest_new_binds_reply_and_escape_returns_to_new_task() {
+    isolated(
+        "quest_new_binds_reply_and_escape_returns_to_new_task",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            let (tx, mut rx) = unbounded_channel();
+            STEER_TX.set(tx).expect("安装入队通道");
+            STEERS.state().write().enabled = true;
+
+            let initial = render_input_text();
+            assert!(initial.contains("新建 Quest"), "{initial}");
+            assert!(!initial.contains("回复 · "), "{initial}");
+
+            assert_eq!(probe_commit_input("第一个问题"), "");
+            let command = rx.try_recv().expect("应创建新 Quest");
+            let SteerCommandKind::Enqueue(first_input) = &command.kind else {
+                panic!("新任务应入队");
+            };
+            let first_wire = first_input.content.text_content();
+            let (first_id, first_body) = quest::parse_user(&first_wire).expect("新任务应带标记");
+            assert_eq!(first_body, "第一个问题");
+            let first_id = first_id.to_owned();
+            assert_eq!(quest::NEW_PROMPT.get(), 1);
+            let bound = quest::REPLY
+                .state()
+                .read()
+                .clone()
+                .expect("新 Quest 应绑定输入框");
+            assert_eq!(bound.session, "s");
+            assert_eq!(bound.epoch, atoms::BRIDGE_RESET_COUNTER.get());
+            assert_eq!(bound.quote.id, first_id);
+            assert_eq!(bound.quote.original, "第一个问题");
+            assert!(bound.quote.answer.is_none());
+            assert!(quest::is_pending_new(&bound));
+            assert!(quest::composer::SWITCHING.get());
+
+            let replied = render_input_text();
+            assert!(replied.contains("回复 · 第一个问题"), "{replied}");
+            assert!(replied.contains("× 取消"), "{replied}");
+            assert!(replied.contains("输入回复…"), "{replied}");
+            assert!(!replied.contains("新建 Quest"), "{replied}");
+            assert!(!quest::composer::SWITCHING.get());
+
+            assert_eq!(probe_commit_input("继续追问"), "");
+            let follow = rx.try_recv().expect("第二次 Enter 应作为追问");
+            let SteerCommandKind::Enqueue(follow_input) = &follow.kind else {
+                panic!("追问应入队");
+            };
+            let expected_wire = quest::Quote::new(&first_id, "第一个问题", None).wire("继续追问");
+            assert_eq!(follow_input.content.text_content(), expected_wire);
+            assert_eq!(follow_input.original_draft, "继续追问");
+            assert_eq!(quest::REPLY.state().read().as_ref(), Some(&bound));
+            assert_eq!(*quest::REPLY_SENT.state().read(), (1, first_id.clone()));
+            assert_eq!(quest::NEW_PROMPT.get(), 1);
+
+            let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(super::super::quest_composer::handle_cancel_event(
+                &esc,
+                None,
+                Some(&bound),
+            ));
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(!quest::is_pending_new(&bound));
+            assert!(quest::composer::SWITCHING.get());
+            assert_eq!(quest::NEW_PROMPT.get(), 1);
+
+            let normal = render_input_text();
+            assert!(normal.contains("新建 Quest"), "{normal}");
+            assert!(!normal.contains("回复 · "), "{normal}");
+            assert!(!normal.contains("× 取消"), "{normal}");
+            assert!(!quest::composer::SWITCHING.get());
+
+            assert_eq!(probe_commit_input("第二个问题"), "");
+            let next = rx.try_recv().expect("取消后应创建新 Quest");
+            let SteerCommandKind::Enqueue(second_input) = &next.kind else {
+                panic!("新任务应入队");
+            };
+            let second_wire = second_input.content.text_content();
+            let (second_id, second_body) = quest::parse_user(&second_wire).expect("新任务应带标记");
+            assert_eq!(second_body, "第二个问题");
+            assert_ne!(second_id, first_id);
+            assert!(quest::reply_quote(&second_wire).is_none());
+            let rebound = quest::REPLY
+                .state()
+                .read()
+                .clone()
+                .expect("第二次新建也应绑定");
+            assert_eq!(rebound.quote.id, second_id);
+            assert_eq!(rebound.quote.original, "第二个问题");
+            assert_eq!(quest::NEW_PROMPT.get(), 2);
+            assert!(rx.try_recv().is_err());
+        },
+    );
+}
+
+#[test]
+fn quest_unavailable_new_steer_restores_normal_composer_without_binding() {
+    isolated(
+        "quest_unavailable_new_steer_restores_normal_composer_without_binding",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            STEERS.state().write().enabled = true;
+            assert_eq!(probe_commit_input("未连接的新任务"), "");
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(!quest::composer::SWITCHING.get());
+            assert_eq!(quest::NEW_PROMPT.get(), 0);
+
+            let screen = render_input_text();
+            assert!(screen.contains("未连接的新任务"), "{screen}");
+            assert!(!screen.contains("回复 · "), "{screen}");
+            assert!(!screen.contains("× 取消"), "{screen}");
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(!quest::composer::SWITCHING.get());
+            assert_eq!(quest::NEW_PROMPT.get(), 0);
+            assert!(
+                STEERS
+                    .state()
+                    .write()
+                    .recover("s", atoms::BRIDGE_RESET_COUNTER.get(), true)
+                    .is_none()
+            );
+        },
+    );
+}
+
+#[test]
+fn quest_disconnected_legacy_new_submit_does_not_bind() {
+    isolated("quest_disconnected_legacy_new_submit_does_not_bind", || {
+        crate::i18n::init(Some("zh-CN"));
+        let (tx, rx) = unbounded_channel::<SubmitRequest>();
+        drop(rx);
+        atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+        assert_eq!(probe_commit_input("断开的旧通道"), "");
+        assert!(quest::REPLY.state().read().is_none());
+        assert!(!quest::composer::SWITCHING.get());
+        assert_eq!(quest::NEW_PROMPT.get(), 0);
+
+        let screen = render_input_text();
+        assert!(screen.contains("新建 Quest"), "{screen}");
+        assert!(!screen.contains("回复 · "), "{screen}");
+    });
+}
+
+#[test]
+fn quest_commands_without_reply_do_not_bind_new_quest() {
+    isolated("quest_commands_without_reply_do_not_bind_new_quest", || {
+        let (tx, mut rx) = unbounded_channel();
+        atoms::SUBMIT_TX.set(tx).expect("安装普通提交通道");
+        STEERS.state().write().enabled = true;
+        atoms::AVAILABLE_SLASH_COMMANDS.set(vec![SlashCommandEntry {
+            fullname: "compact".into(),
+            level: 1,
+            ..Default::default()
+        }]);
+        assert_eq!(probe_commit_input("/clear"), "");
+        assert_eq!(probe_commit_input("/compact"), "");
+        assert!(quest::REPLY.state().read().is_none());
+        assert!(!quest::composer::SWITCHING.get());
+        assert_eq!(quest::NEW_PROMPT.get(), 0);
+        assert_eq!(*quest::REPLY_SENT.state().read(), (0, String::new()));
+        assert!(quest::DRAFTS.state().read().is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SubmitRequest::SessionControl(
+                super::SessionControlRequest::Clear
+            ))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SubmitRequest::AgentText { text, .. }) if text == "/compact"
+        ));
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn quest_turn_rollback_releases_new_quest_binding() {
+    isolated("quest_turn_rollback_releases_new_quest_binding", || {
+        crate::i18n::init(Some("zh-CN"));
+        let (tx, mut rx) = unbounded_channel();
+        STEER_TX.set(tx).expect("安装入队通道");
+        STEERS.state().write().enabled = true;
+        assert_eq!(probe_commit_input("回滚问题"), "");
+        let command = rx.try_recv().expect("应入队");
+        let SteerCommandKind::Enqueue(input) = &command.kind else {
+            panic!("新任务应入队");
+        };
+        let wire = input.content.text_content();
+        let (id, _) = quest::parse_user(&wire).expect("新任务标记");
+        let bound = quest::REPLY.state().read().clone().expect("应绑定新 Quest");
+        assert_eq!(bound.quote.id, id);
+        assert!(quest::is_pending_new(&bound));
+
+        let restore = crate::kit::atoms::INPUT_RESTORE_TEXT.get_or_init(Default::default);
+        *restore.lock() = Some(wire);
+        crate::kit::atoms::RENDER_HEARTBEAT
+            .set(crate::kit::atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+        let screen = render_input_text();
+        assert!(screen.contains("回滚问题"), "{screen}");
+        assert!(!screen.contains("回复 · "), "{screen}");
+        assert!(quest::REPLY.state().read().is_none());
+        assert!(!quest::is_pending_new(&bound));
+        assert!(restore.lock().is_none(), "回滚文本应被消费");
+    });
+}
+
+#[test]
+fn quest_rejected_new_submit_releases_binding_and_restores_draft() {
+    isolated(
+        "quest_rejected_new_submit_releases_binding_and_restores_draft",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            let (tx, mut rx) = unbounded_channel();
+            STEER_TX.set(tx).expect("安装入队通道");
+            STEERS.state().write().enabled = true;
+            assert_eq!(probe_commit_input("稍后被拒绝"), "");
+            let command = rx.try_recv().expect("应入队");
+            let SteerCommandKind::Enqueue(input) = &command.kind else {
+                panic!("新任务应入队");
+            };
+            let wire = input.content.text_content();
+            let (id, _) = quest::parse_user(&wire).expect("新任务标记");
+            let bound = quest::REPLY.state().read().clone().expect("应绑定新 Quest");
+            assert_eq!(bound.quote.id, id);
+            assert!(quest::is_pending_new(&bound));
+
+            STEERS.state().write().reject(&command, true);
+            let screen = render_input_text();
+            assert!(screen.contains("稍后被拒绝"), "{screen}");
+            assert!(!screen.contains("回复 · "), "{screen}");
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(!quest::is_pending_new(&bound));
+            assert!(!quest::composer::SWITCHING.get());
+            assert_eq!(quest::NEW_PROMPT.get(), 1);
+            assert!(
+                STEERS
+                    .state()
+                    .write()
+                    .recover("s", atoms::BRIDGE_RESET_COUNTER.get(), true)
+                    .is_none()
+            );
+            assert!(rx.try_recv().is_err());
+        },
+    );
+}
+
+#[test]
+fn same_input_area_escape_restores_normal_new_quest_draft() {
+    isolated(
+        "same_input_area_escape_restores_normal_new_quest_draft",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+            let quote = quest::Quote::new("Q1", "第一个问题", None);
+            let wire = quote.wire("未发送的追问");
+            let screen = render_scripted_input(
+                move |frame| match frame {
+                    0 => {
+                        let restore = atoms::INPUT_RESTORE_TEXT.get_or_init(Default::default);
+                        *restore.lock() = Some("普通草稿".to_owned());
+                        atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                    }
+                    1 => quest::bind_new_quest("s", epoch, quote.clone()),
+                    2 => {
+                        assert_eq!(
+                            quest::REPLY
+                                .state()
+                                .read()
+                                .as_ref()
+                                .map(|target| target.quote.id.as_str()),
+                            Some("Q1")
+                        );
+                        assert!(!quest::composer::SWITCHING.get());
+                        let restore = atoms::INPUT_RESTORE_TEXT.get_or_init(Default::default);
+                        *restore.lock() = Some(wire.clone());
+                        atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                    }
+                    3 => {
+                        let active = quest::REPLY
+                            .state()
+                            .read()
+                            .clone()
+                            .expect("回复目标应仍然有效");
+                        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                        assert!(super::super::quest_composer::handle_cancel_event(
+                            &esc,
+                            None,
+                            Some(&active),
+                        ));
+                        assert!(quest::REPLY.state().read().is_none());
+                        assert!(quest::composer::SWITCHING.get());
+                    }
+                    _ => {}
+                },
+                4,
+            );
+            assert!(screen.contains("普通草稿"), "{screen}");
+            assert!(!screen.contains("回复 · "), "{screen}");
+            assert!(!screen.contains("× 取消"), "{screen}");
+            assert!(!quest::composer::SWITCHING.get());
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(quest::DRAFTS.state().read().contains("Q1"));
+        },
+    );
+}
+
+#[test]
+fn same_input_area_escape_restores_new_quest_placeholder() {
+    isolated(
+        "same_input_area_escape_restores_new_quest_placeholder",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+            let quote = quest::Quote::new("Q1", "第一个问题", None);
+            let wire = quote.wire("未发送的追问");
+            let screen = render_scripted_input(
+                move |frame| match frame {
+                    1 => quest::bind_new_quest("s", epoch, quote.clone()),
+                    2 => {
+                        let restore = atoms::INPUT_RESTORE_TEXT.get_or_init(Default::default);
+                        *restore.lock() = Some(wire.clone());
+                        atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                    }
+                    3 => {
+                        let active = quest::REPLY
+                            .state()
+                            .read()
+                            .clone()
+                            .expect("回复目标应仍然有效");
+                        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                        assert!(super::super::quest_composer::handle_cancel_event(
+                            &esc,
+                            None,
+                            Some(&active),
+                        ));
+                    }
+                    _ => {}
+                },
+                4,
+            );
+            assert!(screen.contains("新建 Quest"), "{screen}");
+            assert!(!screen.contains("回复 · "), "{screen}");
+            assert!(!screen.contains("× 取消"), "{screen}");
+            assert!(!quest::composer::SWITCHING.get());
+            assert!(quest::REPLY.state().read().is_none());
+            assert!(quest::DRAFTS.state().read().contains("Q1"));
+        },
+    );
+}
+
+#[test]
+fn same_input_area_switch_back_restores_unsent_reply_draft() {
+    isolated(
+        "same_input_area_switch_back_restores_unsent_reply_draft",
+        || {
+            crate::i18n::init(Some("zh-CN"));
+            let epoch = atoms::BRIDGE_RESET_COUNTER.get();
+            let quote = quest::Quote::new("Q1", "第一个问题", None);
+            let wire = quote.wire("未发送的追问");
+            let screen = render_scripted_input(
+                move |frame| match frame {
+                    1 => quest::bind_new_quest("s", epoch, quote.clone()),
+                    2 => {
+                        let restore = atoms::INPUT_RESTORE_TEXT.get_or_init(Default::default);
+                        *restore.lock() = Some(wire.clone());
+                        atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                    }
+                    3 => {
+                        let active = quest::REPLY
+                            .state()
+                            .read()
+                            .clone()
+                            .expect("回复目标应仍然有效");
+                        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                        assert!(super::super::quest_composer::handle_cancel_event(
+                            &esc,
+                            None,
+                            Some(&active),
+                        ));
+                    }
+                    4 => {
+                        assert!(quest::REPLY.state().read().is_none());
+                        assert!(quest::DRAFTS.state().read().contains("Q1"));
+                        quest::select_reply("s", epoch, quote.clone());
+                    }
+                    _ => {}
+                },
+                5,
+            );
+            assert!(screen.contains("回复 · 第一个问题"), "{screen}");
+            assert!(screen.contains("未发送的追问"), "{screen}");
+            assert!(!screen.contains("新建 Quest"), "{screen}");
+            let rebound = quest::REPLY
+                .state()
+                .read()
+                .clone()
+                .expect("应恢复 Q1 回复目标");
+            assert_eq!(rebound.quote.id, "Q1");
+            assert_eq!(rebound.quote.original, "第一个问题");
+        },
+    );
 }

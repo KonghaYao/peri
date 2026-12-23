@@ -45,9 +45,13 @@ def check(session):
     paste(FIRST)
     session.send(b"\r")
     wait_for(FIRST)
+    wait_for("回复 · ")
+    session.send(b"\x1b")
+    wait_for("新建 Quest")
     paste(SECOND)
     session.send(b"\r")
     wait_for("首屏绘制时间")
+    wait_for("回复 · ")
     assert "Markdown" not in capture("01-prefix")
     click(FIRST)
     control.write_text("next-0")
@@ -517,9 +521,13 @@ def queue_pty(binary, output, running, *, tools=False):
                 header("01-empty")
                 submit(shelf)
                 wait_for_text(session, answers[shelf])
+                wait_for_text(session, "回复 · ")
+                session.send(b"\x1b")
+                wait_for_text(session, "新建 Quest")
                 header("01-first")
                 submit(garden)
                 wait_for_text(session, answers[garden])
+                wait_for_text(session, "回复 · ")
                 session.pump(0.45)
                 header("02-tools")
                 assert shelf in session.body() and answers[shelf] not in session.body()
@@ -547,9 +555,13 @@ def queue_pty(binary, output, running, *, tools=False):
                 return
             if running:
                 submit(books)
+                wait_for_text(session, "回复 · ")
                 assert started.wait(5)
+                session.send(b"\x1b")
+                wait_for_text(session, "新建 Quest")
                 submit(lamp)
                 wait_for_text(session, "等待中")
+                wait_for_text(session, "回复 · ")
                 waiting = session.snapshot("03-waiting")
                 assert waiting.count(lamp) == 1 and len(received) == 1, waiting
                 release.set()
@@ -568,6 +580,11 @@ def queue_pty(binary, output, running, *, tools=False):
             else:
                 submit(first)
                 wait_for_text(session, answers[first])
+                # A successful new Quest binds the composer; Esc returns to a
+                # normal new-Quest input before staging the second draft.
+                wait_for_text(session, "回复 · ")
+                session.send(b"\x1b")
+                wait_for_text(session, "新建 Quest")
                 # Switch an unsent new Quest to a reply and back, using the same editor.
                 session.send(b"\x1b[200~" + second.encode() + b"\x1b[201~")
                 click("↩ 回复")

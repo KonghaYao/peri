@@ -1,14 +1,16 @@
 //! Quest is an opt-in projection of the existing thread. These envelopes are
 //! the only wire convention. No secondary transcript or execution queue.
+use crate::i18n::{tr, tr_args};
 use crate::kit::atoms;
 use ratatui_kit::prelude::Atom;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 pub(crate) mod composer;
 pub(crate) mod marks;
 pub(crate) use composer::{
-    DRAFTS, REPLY, REPLY_SENT, ReplyTarget, cancel_reply, reply_sent, reply_switching, reset,
-    select_reply,
+    DRAFTS, REPLY, REPLY_SENT, ReplyTarget, bind_new_quest, cancel_reply, is_pending_new,
+    observe_quest, reply_sent, reply_switching, reset, select_reply,
 };
 
 pub(crate) fn enabled() -> bool {
@@ -106,6 +108,23 @@ pub(crate) fn parse_user(text: &str) -> Option<(&str, &str)> {
     }
     let (_, body) = quoted(tail)?;
     Some((id, body))
+}
+
+pub(crate) fn user_text(text: &str, attachments: usize) -> Cow<'_, str> {
+    if attachments == 0 {
+        // Text-only history can lose the attachments of an image-only prompt.
+        if text.trim().is_empty() {
+            return Cow::Owned(tr("quest-no-text"));
+        }
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(tr_args(
+        "app-submit-attachments",
+        &[
+            ("input".into(), text.into()),
+            ("count".into(), (attachments as u64).into()),
+        ],
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

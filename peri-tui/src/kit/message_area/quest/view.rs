@@ -9,7 +9,7 @@ use crate::kit::message_area::{
     render,
     transcript::zone_transition_quest,
 };
-use crate::kit::quest::{Quote, parse_user, referenced_original, replies};
+use crate::kit::quest::{Quote, parse_user, referenced_original, replies, user_text};
 use crate::kit::retained_bytes::retained_lines_bytes;
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit, TuiUserBubble};
 use peri_theme::theme::ThemeDefinition;
@@ -90,26 +90,18 @@ enum Post<'a> {
     },
 }
 
-fn user_text(text: &str, attachments: usize) -> Cow<'_, str> {
-    if attachments == 0 {
-        // Text-only history can lose the attachments of an image-only prompt.
-        if text.trim().is_empty() {
-            return Cow::Owned(tr("quest-no-text"));
-        }
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(tr_args(
-        "app-submit-attachments",
-        &[
-            ("input".into(), text.into()),
-            ("count".into(), (attachments as u64).into()),
-        ],
-    ))
-}
-
 pub(super) fn needs_older_history(snapshot: &ViewModelsSnapshot) -> bool {
     !snapshot.items.iter().any(|unit| match unit {
         TuiRenderUnit::TuiUserBubble(user) => parse_user(&user.text).is_some(),
+        _ => false,
+    })
+}
+
+pub(super) fn contains_quest(snapshot: &ViewModelsSnapshot, id: &str) -> bool {
+    snapshot.items.iter().any(|unit| match unit {
+        TuiRenderUnit::TuiUserBubble(user) => {
+            parse_user(&user.text).is_some_and(|(quest_id, _)| quest_id == id)
+        }
         _ => false,
     })
 }
