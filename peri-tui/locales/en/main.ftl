@@ -219,7 +219,9 @@ setup-preset-prompt =   Choose a provider preset:
 # ---- Config Panel ----
 
 config-panel-title =  /config — Configuration
-config-beta-section = Beta · takes effect in new sessions
+config-beta-section = Beta · new sessions unless marked restart
+beta-lifecycle-restart = restart required
+beta-desc-quest-mode = Quest task view and new-session commands
 config-field-autocompact = Autocompact
 config-field-compact-threshold = Compact Threshold
 config-field-language = Language

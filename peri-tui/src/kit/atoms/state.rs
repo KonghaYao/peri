@@ -488,7 +488,7 @@ pub static MEMORY_LIST: AtomStatic<Vec<MemoryEntry>> = AtomStatic::new(Vec::new)
 pub static TODO_ITEMS: AtomStatic<Vec<crate::kit::message_area::TodoItem>> =
     AtomStatic::new(Vec::new);
 
-/// TUI 本地 Quest 开关（beta `quest-mode`，默认关闭）。
+/// TUI 消费的 Quest 开关（beta `quest-mode`，默认关闭；启动时读取一次）。
 ///
 /// 启动时由 `kit::entry` 读取配置写入一次，无热重载；关闭时保持 Chat。
 pub static QUEST_MODE: AtomStatic<bool> = AtomStatic::new(|| false);

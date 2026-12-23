@@ -91,11 +91,16 @@ fn test_history_v2_beta_defaults_false_and_accepts_override() {
     assert!(from_merged(&enabled).is_enabled(HISTORY_V2));
 }
 
-/// Quest 本地 beta：未配置默认关闭，显式 true/false 均被接受并投影。
+/// Quest beta（注册表登记、TUI 启动消费）：未配置默认关闭，显式 true/false 均被接受并投影。
 #[test]
 fn test_quest_mode_beta_defaults_false_and_accepts_override() {
     let default = PeriConfig::default();
     assert!(!from_merged(&default).is_enabled(QUEST_MODE));
+    assert_eq!(
+        peri_acp_types::beta_flags::find(QUEST_MODE).map(|flag| flag.id),
+        Some(QUEST_MODE),
+        "quest-mode 必须由 ACP 注册表登记，不能只靠本地键定义"
+    );
     assert!(is_known(QUEST_MODE));
 
     let mut enabled = PeriConfig::default();
@@ -111,7 +116,7 @@ fn test_quest_mode_beta_defaults_false_and_accepts_override() {
     assert!(!from_merged(&disabled).is_enabled(QUEST_MODE));
 }
 
-/// Quest 本地 beta：workspace 显式 false 覆盖 global true。
+/// Quest beta：workspace 显式 false 覆盖 global true（保留逐 key 覆盖语义）。
 #[test]
 fn test_quest_mode_workspace_false_overrides_global_true() {
     let global = config_with(&[(QUEST_MODE, true)]);

@@ -1,12 +1,12 @@
 # Quest Mode（beta）
 
-Quest 使用 TUI 本地 beta `quest-mode` 开启，默认关闭，启动仍显示 Chat。该键不在 ConfigPanel 中显示，需要手动编辑 settings（全局 `~/.peri/settings.json` 或工作区 `.peri/settings.json`）并重启客户端，首次使用请新建会话：
+Quest 使用 beta `quest-mode` 开启，默认关闭，启动仍显示 Chat。该键已登记 ACP beta 注册表，可在 `/config` 面板的 Beta 区块中开启或关闭（行内标注需重启），也可手动编辑 settings（全局 `~/.peri/settings.json` 或工作区 `.peri/settings.json`）：
 
 ```json
 {"config":{"betas":{"quest-mode":true}}}
 ```
 
-工作区显式 `false` 可覆盖全局 `true`，未配置或 `false` 时保持 Chat。点击顶部「Chat」可查看同一会话的原始消息、标记和工具记录。点击「Quest」切回任务列表或阅读位置。切到 Chat 会取消当前回复目标；筛选和阅读位置保留，未发出的追问作为该任务的暂存草稿保留，底部输入框恢复新任务草稿。在这个会话中，从 Chat 提交普通消息也会创建 Quest。要关闭 Quest 标记，退出后将 `quest-mode` 删除或设为 `false`，重启客户端后用 `mise run dev` 新建普通 Chat 会话。指令在会话创建时冻结，恢复旧会话不会更新提示词。
+该开关在客户端启动时读取一次：在 `/config` 切换或修改 settings 后，需重启客户端并新建会话生效，首次使用请新建会话。工作区显式 `false` 可覆盖全局 `true`，未配置或 `false` 时保持 Chat。点击顶部「Chat」可查看同一会话的原始消息、标记和工具记录。点击「Quest」切回任务列表或阅读位置。切到 Chat 会取消当前回复目标；筛选和阅读位置保留，未发出的追问作为该任务的暂存草稿保留，底部输入框恢复新任务草稿。在这个会话中，从 Chat 提交普通消息也会创建 Quest。要关闭 Quest 标记，可在 `/config` 关闭 `quest-mode` 或将其删除/设为 `false`，重启客户端后用 `mise run dev` 新建普通 Chat 会话。指令在会话创建时冻结，恢复旧会话不会更新提示词。
 
 ## 使用
 

@@ -12,7 +12,7 @@ pub(crate) use composer::{
     observe_quest, reply_sent, reply_switching, reset, select_reply,
 };
 
-/// TUI 本地 beta 键；未配置或显式 false 时关闭。
+/// Quest beta 键（`BETA_FLAGS` 登记；未配置或显式 false 时关闭）。
 pub const QUEST_MODE_BETA: &str = peri_config::betas::QUEST_MODE;
 
 /// 读取本地 beta 配置；未配置默认关闭，只有显式 `true` 才开启 Quest。

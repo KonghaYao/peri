@@ -178,8 +178,8 @@ pub async fn run_kit_fullscreen(
             crate::kit::history_v2::history_v2_beta_enabled(&app.services.peri_config.read())
         });
     crate::kit::history_v2::apply_history_v2_beta(history_v2_beta);
-    // Quest 本地 beta（`quest-mode`）默认关闭；只有显式 `quest-mode=true` 才启用。
-    // 启动只写一次，重启并新建会话生效。
+    // Quest beta（`quest-mode`，已登记 ACP beta 注册表，ConfigPanel 可切换）默认关闭；
+    // 只有显式 `quest-mode=true` 才启用。启动只写一次，修改后需重启客户端并新建会话。
     let quest_snapshot = app.config_source.snapshot();
     let quest_mode_beta = crate::kit::quest::quest_mode_beta_at_startup(
         quest_snapshot.as_deref(),
