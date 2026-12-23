@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use peri_acp_types::meta_harness::{
-    BUILT_IN_SUBAGENTS_KEY, BUILTIN_INSTANCE_POLICY_KEYS, MIDDLEWARE_NAMES, PREDICTION_KEY,
+    BUILTIN_INSTANCE_POLICY_KEYS, BUILT_IN_SUBAGENTS_KEY, MIDDLEWARE_NAMES, PREDICTION_KEY,
     SECTION_IDS, SESSION_TITLE_KEY,
 };
 use serde::{Deserialize, Serialize};
