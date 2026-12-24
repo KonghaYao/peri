@@ -22,8 +22,7 @@ env:
     PERI_CACHE_GEN: v3
 
 jobs:
-    # 变更分类：只有全部受影响路径都落在「已确认不影响构建与测试」的文档白名单内，
-    # 才跳过 Rust 三平台任务。判定规则与白名单见 scripts/ci-classify-changes.sh。
+    # 仅纯文档或纯 harness-lean 跳过 Rust。混合改动同时保留各自的检查。
     changes:
         name: Classify changes
         env:
@@ -31,7 +30,8 @@ jobs:
         runs-on: ubuntu-latest
         timeout-minutes: 5
         outputs:
-            docs_only: ${{ steps.classify.outputs.docs_only }}
+            skip_rust: ${{ steps.classify.outputs.docs_only == 'true' || steps.classify.outputs.lean_only == 'true' }}
+            lean_changed: ${{ steps.classify.outputs.lean_changed }}
             reason: ${{ steps.classify.outputs.reason }}
         steps:
             - name: Checkout repository
@@ -61,11 +61,35 @@ jobs:
                   CI_HEAD_SHA: ${{ github.sha }}
               run: bash scripts/ci-classify-changes.sh
 
+    harness-lean:
+        name: Harness Lean
+        needs: changes
+        if: needs.changes.outputs.lean_changed == 'true'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            # check.sh 已负责 Lake 构建与审计，这里只按 lean-toolchain 准备工具。
+            - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1
+              with:
+                  lake-package-directory: side-projects/harness-lean
+                  auto-config: "false"
+                  use-mathlib-cache: "false"
+                  use-github-cache: "false"
+
+            - name: Build and audit Lean proofs
+              run: bash side-projects/harness-lean/check.sh
+
     # 复用发布的锁定构建与摘要校验，只验证 pin，不上传发布归档所需的 Sidecar。
     workflow-sidecar:
         name: Workflow sidecar
         needs: changes
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_rust != 'true'
         uses: ./.github/workflows/workflow-sidecar.yml
         with:
             upload_artifact: false
@@ -76,7 +100,7 @@ jobs:
         env:
             MISE_ENABLE_TOOLS: rust,python,cmake,cargo-nextest${{ matrix.sdk_tools }}
         needs: changes
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_rust != 'true'
         runs-on: ${{ matrix.runner }}
         # 冷缓存需要余量：实测 Windows 冷编译+测试约 40 分钟，macOS 约 34 分钟；热缓存远低于此值。
         timeout-minutes: 60
@@ -171,7 +195,7 @@ jobs:
             #   2) 把补丁源码 mtime 统一设为固定过去时间（2020-01-01），永远早于 .fingerprint；
             #   3) 把生成的 [patch.crates-io] 一次性写入 $CARGO_HOME/config.toml：
             #      - rust-cache 的 cargo metadata 原生通过，不再依赖 cmd-format 包装；
-            #      - 后续 5 个测试步骤（1 次主调用 + 4 次逐 binary 门禁）直接调用 cargo，
+            #      - 后续 nextest 步骤直接调用 cargo，
             #        省去逐步骤重复的 python3 + patch -R + config 重写。
             # ==================================================================
             - name: Restore patched crates cache
@@ -275,7 +299,8 @@ jobs:
                   docker exec "$db" psql -U postgres -h 127.0.0.1 -Atqc 'SHOW server_version_num' | grep -Ex '18[0-9]{4}'
                   address=$(docker port "$db" 5432/tcp)
                   export PERI_TEST_POSTGRES_URL="postgresql://postgres@${address}/postgres"
-                  cargo test --locked -p peri-resources --lib -- --ignored sessions::remote:: --test-threads=2
+                  # 复用主调用的 workspace 构建。每组只筛选 ignored 用例，单独要求非零命中。
+                  cargo nextest run --locked --workspace --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-resources) & kind(lib) & test(~sessions::remote::)'
                   # Swarm state store: schema init, idempotent receipts, cursor resume,
                   # fail-closed recovery and concurrent delete. Every case owns a private
                   # schema, so the two suites can share one instance.
@@ -285,8 +310,8 @@ jobs:
                   docker exec "$db" psql -U postgres -qc 'CREATE DATABASE peri_swarm_state'
                   export PERI_SWARM_SESSION_STORE="postgresql://postgres@${address}/peri_swarm_session"
                   export PERI_SWARM_STATE_STORE="postgresql://postgres@${address}/peri_swarm_state"
-                  cargo test --locked -p peri-swarm --lib -- --ignored store::postgres --test-threads=2
-                  cargo test --locked -p peri-swarm --test it -- --ignored state_store_none_delete
+                  cargo nextest run --locked --workspace --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-swarm) & kind(lib) & test(~store::postgres)'
+                  cargo nextest run --locked --workspace --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-swarm) & kind(test) & binary(=it) & test(~state_store_none_delete)'
 
             - name: Run Compact adversarial suite (compact_pressure_adversarial_test)
               shell: bash
@@ -326,7 +351,7 @@ jobs:
         env:
             MISE_ENABLE_TOOLS: rust,python,cmake,node
         needs: changes
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_rust != 'true'
         runs-on: ubuntu-24.04
         timeout-minutes: 30
         steps:
@@ -476,7 +501,7 @@ jobs:
     ci-result:
         name: CI result
         if: always()
-        needs: [changes, workflow-sidecar, build, e2e-replay]
+        needs: [changes, harness-lean, workflow-sidecar, build, e2e-replay]
         runs-on: ubuntu-latest
         timeout-minutes: 5
         steps:
@@ -486,21 +511,28 @@ jobs:
                   SIDECAR_RESULT: ${{ needs.workflow-sidecar.result }}
                   BUILD_RESULT: ${{ needs.build.result }}
                   E2E_RESULT: ${{ needs.e2e-replay.result }}
-                  DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-                  DOCS_REASON: ${{ needs.changes.outputs.reason }}
+                  SKIP_RUST: ${{ needs.changes.outputs.skip_rust }}
+                  LEAN_CHANGED: ${{ needs.changes.outputs.lean_changed }}
+                  LEAN_RESULT: ${{ needs.harness-lean.result }}
+                  REASON: ${{ needs.changes.outputs.reason }}
               run: |
                   set -euo pipefail
-                  printf 'changes=%s sidecar=%s build=%s e2e_replay=%s docs_only=%s\n' \
-                      "$CHANGES_RESULT" "$SIDECAR_RESULT" "$BUILD_RESULT" "$E2E_RESULT" "$DOCS_ONLY"
-                  printf 'reason: %s\n' "$DOCS_REASON"
+                  printf 'changes=%s sidecar=%s build=%s e2e_replay=%s skip_rust=%s lean=%s\n' \
+                      "$CHANGES_RESULT" "$SIDECAR_RESULT" "$BUILD_RESULT" "$E2E_RESULT" "$SKIP_RUST" "$LEAN_RESULT"
+                  printf 'reason: %s\n' "$REASON"
 
                   if [[ "$CHANGES_RESULT" != "success" ]]; then
                       printf '::error::变更分类未成功（%s），无法确认能否跳过重型任务\n' "$CHANGES_RESULT" >&2
                       exit 1
                   fi
 
-                  if [[ "$DOCS_ONLY" == "true" ]]; then
-                      printf 'docs-only：按策略跳过 sidecar pin 校验、Rust 三平台测试与录放 E2E，汇总检查通过\n'
+                  if [[ "$LEAN_CHANGED" == "true" && "$LEAN_RESULT" != "success" ]]; then
+                      printf '::error::Harness Lean 结果 = %s（期望 success）\n' "$LEAN_RESULT" >&2
+                      exit 1
+                  fi
+
+                  if [[ "$SKIP_RUST" == "true" ]]; then
+                      printf '按变更范围跳过 sidecar、Rust 三平台测试与录放 E2E\n'
                       exit 0
                   fi
 

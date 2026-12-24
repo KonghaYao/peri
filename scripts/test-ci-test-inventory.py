@@ -84,12 +84,13 @@ class InventoryEvaluationTests(unittest.TestCase):
         targets = ci.load_targets(self.metadata)
         return {target.ident for target in ci.select_targets(ci.parse_expression(expression), targets)}
 
-    def test_only_nextest_commands_contribute_filters(self):
+    def test_only_regular_nextest_commands_contribute_filters(self):
         workflow = self.normal_text + """
             - name: Verify PostgreSQL
               run: |
                   psql -Atqc 'SHOW server_version_num' | grep -Ex '18[0-9]{4}'
                   grep -E 'package(=unrelated)' output
+                  cargo nextest run --workspace --run-ignored=only -E 'package(=peri-swarm) & test(~store::postgres)'
         """
         self.assertEqual(ci.extract_expressions(workflow), self.normal_expressions)
         self.assertEqual(self.evaluate(workflow).errors, [])
