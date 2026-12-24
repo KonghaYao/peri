@@ -88,7 +88,14 @@ fn streamed_labels_survive_into_the_frame() {
 
     let rendered = render_source(&trusted, 80).expect("streamed labels render");
     let text = rendered.lines().join("\n");
-    for label in ["用户", "系统", "中文"] {
+    // “用户”是节点 ID。显式标签覆盖 ID，<br/> 应将两个词放在相邻的两行。
+    let mut rows = rendered.lines().iter();
+    assert!(
+        rows.any(|line| line.contains("中文"))
+            && rows.next().is_some_and(|line| line.contains("标签")),
+        "multiline node label missing from frame: {text}"
+    );
+    for label in ["系统", "引号, 标签", "点线文字"] {
         assert!(text.contains(label), "{label} missing from frame: {text}");
     }
 }
