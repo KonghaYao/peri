@@ -161,8 +161,8 @@ async fn session_load_does_not_carry_instructions() {
 }
 
 #[test]
-fn tui_mermaid_prompt_example_passes_both_renderers() {
-    use peri_tui_components::mermaid::engine::{RenderEngine, render_final_with, render_full_with};
+fn tui_mermaid_prompt_example_renders_inline_and_in_full_view() {
+    use peri_tui_components::mermaid::engine::{render_final, render_full};
     use peri_tui_components::mermaid::stream::DiagramMode;
     // Windows 检出可能把 include_str! 的换行转成 CRLF，解析前统一回 LF。
     let instructions = crate::acp_client::TUI_SESSION_INSTRUCTIONS.replace("\r\n", "\n");
@@ -172,14 +172,12 @@ fn tui_mermaid_prompt_example_passes_both_renderers() {
     let (source, _) = rest
         .split_once("\n```")
         .expect("the example fence is closed");
-    for engine in [RenderEngine::Limu, RenderEngine::MermaidText] {
-        let inline = render_final_with(engine, source, DiagramMode::Flowchart, 40)
-            .expect("the proposed authoring syntax must render at TUI width");
-        assert!(!inline.lines().is_empty(), "{engine:?}");
-        let full = render_full_with(engine, source, DiagramMode::Flowchart, 100)
-            .expect("the same source must open in the full viewer");
-        assert!(!full.lines().is_empty(), "{engine:?}");
-    }
+    let inline = render_final(source, DiagramMode::Flowchart, 40)
+        .expect("the proposed authoring syntax must render at TUI width");
+    assert!(!inline.lines().is_empty());
+    let full = render_full(source, DiagramMode::Flowchart, 100)
+        .expect("the same source must open in the full viewer");
+    assert!(!full.lines().is_empty());
 }
 
 /// Exercise the shipped sample, including its hidden branch, through the same

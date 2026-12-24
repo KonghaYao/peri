@@ -9,19 +9,16 @@ use ratatui_kit::prelude::*;
 
 use super::hits::MermaidHScrollHit;
 use crate::kit::markdown::MermaidFenceKey;
-use crate::kit::mermaid::OffsetPolicy;
 use crate::kit::mouse_router;
 
 /// 拖拽写入实际采用的几何：条形与抓取偏移用按下时的快照，写入参数按当前 hit 取。
 ///
-/// 缩放会重排帧并产生新的 `layout_width`；沿用按下时的旧世代写入时，limu 的
-/// `ResetOnReflow` 会把偏移归零，滑块因此卡在起点。
+/// 窗口缩放会改变 `layout_width`。沿用按下时的旧列宽会使偏移被重置，滑块卡在起点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MermaidDragGeometry {
     pub(super) viewport: usize,
     pub(super) max_offset: usize,
     pub(super) layout_width: usize,
-    pub(super) offset_policy: OffsetPolicy,
 }
 
 /// 按当前可见 hit 解析拖拽写入参数；hit 已消失（滚出视口）时退回按下时的快照。
@@ -34,13 +31,11 @@ pub(super) fn drag_geometry(
             viewport: active.viewport,
             max_offset: active.max_offset,
             layout_width: active.layout_width,
-            offset_policy: active.offset_policy,
         },
         |hit| MermaidDragGeometry {
             viewport: hit.viewport,
             max_offset: hit.max_offset,
             layout_width: hit.layout_width,
-            offset_policy: hit.offset_policy,
         },
     )
 }
@@ -54,20 +49,17 @@ pub(super) struct MermaidBarDrag {
     viewport: usize,
     max_offset: usize,
     layout_width: usize,
-    offset_policy: OffsetPolicy,
 }
 
 /// 定位入口：`set_h` 的 `content` 参数是**内容总宽**（不是最大偏移），调用点
 /// 统一由 `viewport + max_offset` 换算——把最大偏移直接当内容宽会让偏移恒被
-/// clamp 到 0。写入同时带 `layout_width`（重排世代）与 `offset_policy`：偏移状态
-/// 据此决定重排后保留阅读列（mermaid-text）还是归零（limu）。
+/// clamp 到 0。写入时一并传入当前排版列宽，避免重排后读取过期位置。
 pub(super) fn set_position(
     key: &MermaidFenceKey,
     offset: usize,
     viewport: usize,
     max_offset: usize,
     layout_width: usize,
-    offset_policy: OffsetPolicy,
 ) -> bool {
     crate::kit::mermaid::set_h(
         key,
@@ -75,7 +67,6 @@ pub(super) fn set_position(
         viewport,
         viewport.saturating_add(max_offset),
         layout_width,
-        offset_policy,
     )
 }
 
@@ -86,7 +77,6 @@ pub(super) fn scroll_step(
     viewport: usize,
     max_offset: usize,
     layout_width: usize,
-    offset_policy: OffsetPolicy,
 ) -> bool {
     crate::kit::mermaid::scroll_h(
         key,
@@ -94,7 +84,6 @@ pub(super) fn scroll_step(
         viewport,
         viewport.saturating_add(max_offset),
         layout_width,
-        offset_policy,
     )
 }
 
@@ -178,17 +167,9 @@ pub(super) fn handle_mouse(
                 viewport: hit.viewport,
                 max_offset: hit.max_offset,
                 layout_width: hit.layout_width,
-                offset_policy: hit.offset_policy,
             });
             Some(offset.is_some_and(|offset| {
-                set_position(
-                    &hit.key,
-                    offset,
-                    hit.viewport,
-                    hit.max_offset,
-                    hit.layout_width,
-                    hit.offset_policy,
-                )
+                set_position(&hit.key, offset, hit.viewport, hit.max_offset, hit.layout_width)
             }))
         }
         MouseEventKind::Drag(MouseButton::Left) => {
@@ -206,7 +187,6 @@ pub(super) fn handle_mouse(
                 geometry.viewport,
                 geometry.max_offset,
                 geometry.layout_width,
-                geometry.offset_policy,
             ))
         }
         kind => {
@@ -220,7 +200,6 @@ pub(super) fn handle_mouse(
                 hit.viewport,
                 hit.max_offset,
                 hit.layout_width,
-                hit.offset_policy,
             ))
         }
     }

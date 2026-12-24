@@ -198,8 +198,6 @@ fn full_frame_is_outdated(full: &FullState, width: usize) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use peri_tui_components::mermaid::engine::RenderEngine;
-
     use super::{FullState, full_frame_is_outdated};
 
     #[test]
@@ -207,14 +205,10 @@ mod tests {
         let ready = FullState::Ready {
             lines: Arc::new(Vec::new()),
             width: 80,
-            engine: RenderEngine::Limu,
         };
         assert!(full_frame_is_outdated(&ready, 120), "宽度变化后 f 应重排");
         assert!(!full_frame_is_outdated(&ready, 80), "宽度一致时保持切换");
-        let pending = FullState::Pending {
-            width: 80,
-            engine: RenderEngine::Limu,
-        };
+        let pending = FullState::Pending { width: 80 };
         assert!(
             !full_frame_is_outdated(&pending, 120),
             "生成中/失败/空闲维持原有切换行为"

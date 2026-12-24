@@ -1,16 +1,8 @@
-//! 历史重建：闭合正文复用实时终稿的引擎入口；前半段重建最后可信帧并标记未闭合。
-//!
-//! 纯搬移自 `preview.rs` 后接入引擎分派，行为与实时预览一致；单独成文件是为了让
-//! 预览状态机留在 `STD-SIZE-001` 的可审阅范围内。历史路径没有后台线程，渲染在
-//! 调用方线程同步完成。
-//!
-//! 策略以调用方传入的快照为准（消息区用后台状态机的同一份），这样历史重放与
-//! 实时终稿不会因为「谁先读了环境变量」而选出不同后端。未闭合时的提示也与
-//! 冻结的实时输入一致：流式图型只在有可确认前缀时给帧 + `Unclosed`，其余图型
-//! 只给 `Unclosed` 提示。
+//! 历史重建与实时预览共用 limu 入口。已闭合时同步渲染终稿，
+//! 未闭合时只展示可信前缀并给出提示。
 
 use super::{PreviewContent, PreviewNotice, failure_notice};
-use crate::mermaid::engine::{EnginePolicy, RenderEngine};
+use crate::mermaid::engine;
 use crate::mermaid::fence::MermaidFence;
 #[cfg(test)]
 use crate::mermaid::stream::DiagramMode;
@@ -24,13 +16,12 @@ pub struct HistoryReplay {
 }
 
 pub fn rebuild_history(
-    policy: EnginePolicy,
     fence: &MermaidFence,
     width: usize,
     interrupted: Option<&str>,
 ) -> HistoryReplay {
     let source = fence.source.as_str();
-    let mode = policy.detect_mode(source, fence.closed());
+    let mode = engine::detect_mode(source, fence.closed());
     let mut replay = HistoryReplay {
         #[cfg(test)]
         mode,
@@ -46,13 +37,12 @@ pub fn rebuild_history(
         return replay;
     }
     if fence.closed() {
-        match policy.render_final(source, mode, width) {
+        match engine::render_final(source, mode, width) {
             Ok(output) => {
-                let engine = output.engine();
                 let clipped = output.clipped();
                 let lines = output.into_lines();
                 replay.notice = clipped_notice(clipped, lines.len());
-                replay.content = frame_content(lines, String::new(), width, engine, clipped);
+                replay.content = frame_content(lines, String::new(), width, clipped);
             }
             Err(error) => {
                 replay.notice = Some(failure_notice(&error));
@@ -81,14 +71,13 @@ pub fn rebuild_history(
     if !update.drawable {
         return replay;
     }
-    match policy.render_inline(update.trusted, mode, width) {
+    match engine::render_inline(update.trusted, mode, width) {
         Ok(output) => {
             let tail = source[update.trusted_end..].to_string();
-            let engine = output.engine();
             let clipped = output.clipped();
             let lines = output.into_lines();
             // 未闭合提示优先于裁剪提示：历史重放需要先说明正文不完整。
-            replay.content = frame_content(lines, tail, width, engine, clipped);
+            replay.content = frame_content(lines, tail, width, clipped);
         }
         Err(error) => {
             replay.notice = Some(failure_notice(&error));
@@ -107,14 +96,12 @@ fn frame_content(
     lines: std::sync::Arc<Vec<String>>,
     tail: String,
     width: usize,
-    engine: RenderEngine,
     clipped: Option<usize>,
 ) -> PreviewContent {
     PreviewContent::Frame {
         frame_width: crate::h_viewport::content_width(&lines),
         layout_bytes: 0,
         layout_width: width,
-        engine,
         lines,
         tail,
         clipped,

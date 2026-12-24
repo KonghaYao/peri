@@ -5,9 +5,8 @@ use super::*;
 #[test]
 fn history_rebuild_uses_the_same_final_function() {
     let full = "graph TD\nA-->B\nB-->C\n";
-    let replay = rebuild_history(text_policy(), &fence(full, true), 60, None);
-    let expected = text_policy()
-        .render_final(full, DiagramMode::Flowchart, 60)
+    let replay = rebuild_history(&fence(full, true), 60, None);
+    let expected = engine::render_final(full, DiagramMode::Flowchart, 60)
         .expect("one-shot render")
         .lines()
         .join("\n");
@@ -23,12 +22,7 @@ fn history_rebuild_uses_the_same_final_function() {
 
 #[test]
 fn unclosed_history_rebuilds_the_last_trusted_preview() {
-    let replay = rebuild_history(
-        text_policy(),
-        &fence("graph TD\nA-->B\nC--", false),
-        60,
-        None,
-    );
+    let replay = rebuild_history(&fence("graph TD\nA-->B\nC--", false), 60, None);
     assert_eq!(replay.notice, Some(PreviewNotice::Unclosed));
     match replay.content {
         PreviewContent::Frame { lines, tail, .. } => {
@@ -39,7 +33,6 @@ fn unclosed_history_rebuilds_the_last_trusted_preview() {
     }
 
     let interrupted = rebuild_history(
-        text_policy(),
         &fence("graph TD\nA-->B\nC--", false),
         60,
         Some("timeout"),
@@ -53,7 +46,6 @@ fn unclosed_history_rebuilds_the_last_trusted_preview() {
 #[test]
 fn history_rebuild_keeps_the_full_source_when_the_closed_fence_fails_validation() {
     let replay = rebuild_history(
-        text_policy(),
         &fence("graph TD\nA-->B\nthis is not valid\n", true),
         60,
         None,
@@ -70,10 +62,9 @@ fn history_rebuild_keeps_the_full_source_when_the_closed_fence_fails_validation(
 #[test]
 fn block_history_replay_matches_the_closed_final() {
     const BLOCK: &str = include_str!("../testdata/block_nested_anonymous.mmd");
-    let replay = rebuild_history(limu_policy(), &fence(BLOCK, true), 80, None);
+    let replay = rebuild_history(&fence(BLOCK, true), 80, None);
     assert_eq!(replay.mode, DiagramMode::Block);
-    let expected = limu_policy()
-        .render_final(BLOCK, DiagramMode::Block, 80)
+    let expected = engine::render_final(BLOCK, DiagramMode::Block, 80)
         .expect("limu renders block")
         .lines()
         .join("\n");
@@ -86,7 +77,7 @@ fn block_history_replay_matches_the_closed_final() {
         "历史重开必须与一次性终稿逐行相等"
     );
 
-    let open = rebuild_history(limu_policy(), &fence(BLOCK, false), 80, None);
+    let open = rebuild_history(&fence(BLOCK, false), 80, None);
     assert!(matches!(open.content, PreviewContent::Source));
     assert_eq!(open.notice, Some(PreviewNotice::Unclosed));
 }
@@ -96,17 +87,17 @@ fn block_history_replay_matches_the_closed_final() {
 #[test]
 fn unclosed_history_matches_the_frozen_one_shot_notice() {
     let now = Instant::now();
-    for (name, source, policy) in [
-        ("flowchart", "graph TD\nA-->B\nC--", text_policy()),
-        ("sequence", "sequenceDiagram\nA->>B: hi\nB--", text_policy()),
-        ("block", "block-beta\n  A B\n", limu_policy()),
-        ("state", "stateDiagram-v2\n[*] --> A\n", text_policy()),
+    for (name, source) in [
+        ("flowchart", "graph TD\nA-->B\nC--"),
+        ("sequence", "sequenceDiagram\nA->>B: hi\nB--"),
+        ("block", "block-beta\n  A B\n"),
+        ("state", "stateDiagram-v2\n[*] --> A\n"),
     ] {
-        let mut engine = PreviewEngine::with_policy(policy);
+        let mut engine = PreviewEngine::new();
         let view = engine.observe(key(name), &fence(source, false), 60, true, now);
         let _ = publish(&mut engine, now);
         let live = engine.view(&key(name)).expect("state");
-        let replay = rebuild_history(policy, &fence(source, false), 60, None);
+        let replay = rebuild_history(&fence(source, false), 60, None);
 
         assert_eq!(replay.notice, live.notice, "{name} 的未闭合提示必须一致");
         assert_eq!(view.notice, live.notice, "{name} 的冻结提示在发布前后一致");

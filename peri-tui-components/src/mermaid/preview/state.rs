@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::super::engine::RenderEngine;
 use super::super::frame::FailureKind;
 use super::super::layout::MAX_LAYOUT_SOURCE_BYTES;
 use super::super::stream::{DiagramMode, MermaidStream};
@@ -19,10 +18,6 @@ pub(super) struct FrameState {
     pub(super) width: usize,
     /// 帧实际显示宽（CJK 两列），横滚上界。
     pub(super) frame_width: usize,
-    /// 帧内容的实际生产者：limu 回退 mermaid-text 时按 mermaid-text 处理。
-    pub(super) engine: RenderEngine,
-    /// 请求分派时的引擎，也是几何缓存键的引擎；用于淘汰时精确匹配。
-    pub(super) dispatch: RenderEngine,
     /// 该帧的行是否由共享几何缓存持有、可被 `evict_geometry_to` 释放。
     ///
     /// transcript 的 `mermaid_bytes` 只统计可回收的帧：不能释放的帧若也计入，
@@ -38,8 +33,6 @@ impl FrameState {
     pub(super) fn new(
         lines: Arc<Vec<String>>,
         width: usize,
-        engine: RenderEngine,
-        dispatch: RenderEngine,
         accounted: bool,
         source: Arc<String>,
         bytes: usize,
@@ -50,8 +43,6 @@ impl FrameState {
             lines,
             width,
             frame_width,
-            engine,
-            dispatch,
             accounted,
             source,
             clipped: None,
@@ -75,7 +66,6 @@ pub(super) struct PendingJob {
     pub(super) due: Instant,
     pub(super) kind: JobKind,
     pub(super) mode: DiagramMode,
-    pub(super) engine: RenderEngine,
     pub(super) source: Arc<String>,
     pub(super) width: usize,
     pub(super) version: u64,
@@ -85,7 +75,6 @@ pub(super) struct PendingJob {
 #[derive(Debug)]
 pub(super) struct RunningJob {
     pub(super) kind: JobKind,
-    pub(super) engine: RenderEngine,
     pub(super) version: u64,
     pub(super) epoch: u64,
 }
@@ -238,7 +227,6 @@ impl FenceState {
 
     pub(super) fn schedule_preview(
         &mut self,
-        engine: RenderEngine,
         source: &str,
         width: usize,
         now: Instant,
@@ -268,7 +256,6 @@ impl FenceState {
             due,
             kind: JobKind::Preview,
             mode: self.mode,
-            engine,
             source,
             width,
             version: self.version,
@@ -278,7 +265,6 @@ impl FenceState {
 
     pub(super) fn schedule_final(
         &mut self,
-        engine: RenderEngine,
         source: &str,
         width: usize,
         now: Instant,
@@ -305,7 +291,6 @@ impl FenceState {
             due: now,
             kind: JobKind::Final,
             mode: self.mode,
-            engine,
             source,
             width,
             version: self.version,
@@ -354,7 +339,6 @@ impl FenceState {
                 layout_bytes: frame.accounted_bytes(),
                 layout_width: frame.width,
                 frame_width: frame.frame_width,
-                engine: frame.engine,
                 clipped: frame.clipped,
             }
         } else if let Some(frame) = &self.frame {
@@ -369,7 +353,6 @@ impl FenceState {
                 layout_bytes: frame.accounted_bytes(),
                 layout_width: frame.width,
                 frame_width: frame.frame_width,
-                engine: frame.engine,
                 clipped: frame.clipped,
             }
         } else {

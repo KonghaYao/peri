@@ -1,12 +1,12 @@
 //! Mermaid 语句级增量确认。
 //!
-//! [Why 自己拆语句] 上游 0.58.0 的流图拆分只看引号与括号，`A -- x;y --> B`
+//! 只看引号与括号时，`A -- x;y --> B`
 //! 和 `A -->|x;y| B` 会在标签分号处断句，产生并不存在的节点。这里按图型维护
 //! 扫描游标，只提交完整且能识别的语句；作用域（`subgraph/end`、`alt/end` 等）
 //! 在最外层闭合后才整组进入已确认前缀。
 
 /// 首行声明的图型。只有流图与时序图支持边生成边预览；其余类型在围栏闭合后
-/// 整份渲染。`SourceOnly` 只留给库能画但当前不接入的未知类型。
+/// 整份渲染。`SourceOnly` 保留未知图型的源码。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DiagramMode {
     /// 首行还不完整，无法判断类型。
@@ -34,9 +34,6 @@ pub enum DiagramMode {
     /// `treeView-beta`：limu-ascii 0.2.2 起可画。
     TreeView,
     /// `block` / `block-beta`：由 limu 后端绘制，闭合后才排终稿。
-    ///
-    /// 只有 `EnginePolicy` 选中 limu 时才出现；按图型回退 mermaid-text 时按
-    /// [`Self::SourceOnly`] 处理（只展示源码，不画图、不报能力错误）。
     Block,
     /// `kanban`：limu-ascii 可画，闭合后整份渲染。
     Kanban,
@@ -69,11 +66,8 @@ pub enum DiagramMode {
 }
 
 impl DiagramMode {
-    /// 变体数量；引擎策略用定长数组存放按图型覆盖。
-    pub(crate) const COUNT: usize = 35;
-
-    /// 全部图型，按声明顺序；默认表、env 覆盖与逐类断言共用。
-    pub const ALL: [Self; Self::COUNT] = [
+    /// 全部图型，包含未确认和只展示源码两种状态。
+    pub const ALL: [Self; 35] = [
         Self::Unknown,
         Self::Flowchart,
         Self::Sequence,
@@ -111,40 +105,9 @@ impl DiagramMode {
         Self::SourceOnly,
     ];
 
-    pub(crate) fn index(self) -> usize {
-        self as usize
-    }
-
     #[must_use]
     pub fn streams(self) -> bool {
         matches!(self, Self::Flowchart | Self::Sequence)
-    }
-
-    /// 只有 limu 后端能画的图型：`block`、radar/treeView 与 13 类 limu-only 图型。
-    ///
-    /// 这些图型没有等价的 mermaid-text 渲染器；按图型回退时只展示源码，
-    /// 不排队排版，也不产生能力错误。
-    #[must_use]
-    pub(crate) fn limu_only(self) -> bool {
-        matches!(
-            self,
-            Self::Block
-                | Self::Radar
-                | Self::TreeView
-                | Self::Kanban
-                | Self::C4
-                | Self::AgentFlow
-                | Self::Cynefin
-                | Self::EventModeling
-                | Self::Info
-                | Self::Ishikawa
-                | Self::Railroad
-                | Self::Swimlane
-                | Self::Treemap
-                | Self::UseCase
-                | Self::Venn
-                | Self::Wardley
-        )
     }
 
     #[must_use]
@@ -188,11 +151,61 @@ impl DiagramMode {
     }
 }
 
-/// 只检查首行是否已经完整到达；未完整的行仍可能被下一个 token 改写。
-///
-/// 起始的 YAML frontmatter（`---` … `---`）会被跳过再判断图型。两个后端都不直接
-/// 消费原文：渲染入口统一用 [`strip_frontmatter`] 去头后再解析，因此所有图型都能
-/// 识别 frontmatter。frontmatter 尚未闭合时无法判断类型。
+/// 宽松识别的声明与 limu 的标准拼写共用一张表。其他图型严格匹配。
+fn insensitive_header(raw: &str) -> Option<(&'static str, DiagramMode)> {
+    const HEADERS: &[(&str, DiagramMode)] = &[
+        ("graph", DiagramMode::Flowchart),
+        ("flowchart", DiagramMode::Flowchart),
+        ("sequenceDiagram", DiagramMode::Sequence),
+        ("stateDiagram", DiagramMode::State),
+        ("stateDiagram-v2", DiagramMode::State),
+        ("classDiagram", DiagramMode::Class),
+        ("erDiagram", DiagramMode::Er),
+        ("pie", DiagramMode::Pie),
+        ("journey", DiagramMode::Journey),
+        ("gantt", DiagramMode::Gantt),
+        ("timeline", DiagramMode::Timeline),
+        ("gitGraph", DiagramMode::GitGraph),
+        ("mindmap", DiagramMode::Mindmap),
+        ("quadrantChart", DiagramMode::Quadrant),
+        ("requirementDiagram", DiagramMode::Requirement),
+        ("sankey", DiagramMode::Sankey),
+        ("sankey-beta", DiagramMode::Sankey),
+        ("xychart", DiagramMode::XyChart),
+        ("xychart-beta", DiagramMode::XyChart),
+        ("architecture", DiagramMode::Architecture),
+        ("architecture-beta", DiagramMode::Architecture),
+        ("packet", DiagramMode::Packet),
+        ("packet-beta", DiagramMode::Packet),
+        ("block", DiagramMode::Block),
+        ("block-beta", DiagramMode::Block),
+    ];
+    HEADERS
+        .iter()
+        .copied()
+        .find(|(keyword, _)| keyword.eq_ignore_ascii_case(raw))
+}
+
+/// 只规范化声明首词，保留标签、注释、缩进及原文中的字节位置。
+pub(super) fn canonical_header(source: &str) -> std::borrow::Cow<'_, str> {
+    let Some(start) = first_content_offset(source, true) else {
+        return source.into();
+    };
+    let content = source[start..].trim_start();
+    let raw = content.split_whitespace().next().unwrap_or_default();
+    let Some((keyword, _)) = insensitive_header(raw) else {
+        return source.into();
+    };
+    if raw == keyword {
+        return source.into();
+    }
+    let offset = source.len() - content.len();
+    let mut normalized = source.to_owned();
+    normalized.replace_range(offset..offset + raw.len(), keyword);
+    normalized.into()
+}
+
+/// 未完整的行仍可能被下一个 token 改写，frontmatter 闭合后再判断类型。
 #[must_use]
 pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
     let content_start = match scan_frontmatter(source, terminal) {
@@ -204,66 +217,12 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
         return DiagramMode::Unknown;
     };
     let raw = line.split_whitespace().next().unwrap_or_default();
+    if let Some((_, mode)) = insensitive_header(raw) {
+        return mode;
+    }
     match raw {
-        // 原有 20 类沿用 main 的宽松识别：首词不分大小写，主路径行为不变。
-        keyword if keyword.eq_ignore_ascii_case("graph") => DiagramMode::Flowchart,
-        keyword if keyword.eq_ignore_ascii_case("flowchart") => DiagramMode::Flowchart,
-        keyword if keyword.eq_ignore_ascii_case("sequencediagram") => DiagramMode::Sequence,
-        keyword
-            if keyword.eq_ignore_ascii_case("statediagram")
-                || keyword.eq_ignore_ascii_case("statediagram-v2") =>
-        {
-            DiagramMode::State
-        }
-        keyword if keyword.eq_ignore_ascii_case("classdiagram") => DiagramMode::Class,
-        keyword if keyword.eq_ignore_ascii_case("erdiagram") => DiagramMode::Er,
-        keyword if keyword.eq_ignore_ascii_case("pie") => DiagramMode::Pie,
-        keyword if keyword.eq_ignore_ascii_case("journey") => DiagramMode::Journey,
-        keyword if keyword.eq_ignore_ascii_case("gantt") => DiagramMode::Gantt,
-        keyword if keyword.eq_ignore_ascii_case("timeline") => DiagramMode::Timeline,
-        keyword if keyword.eq_ignore_ascii_case("gitgraph") => DiagramMode::GitGraph,
-        keyword if keyword.eq_ignore_ascii_case("mindmap") => DiagramMode::Mindmap,
-        keyword if keyword.eq_ignore_ascii_case("quadrantchart") => DiagramMode::Quadrant,
-        keyword if keyword.eq_ignore_ascii_case("requirementdiagram") => DiagramMode::Requirement,
-        keyword
-            if keyword.eq_ignore_ascii_case("sankey")
-                || keyword.eq_ignore_ascii_case("sankey-beta") =>
-        {
-            DiagramMode::Sankey
-        }
-        keyword
-            if keyword.eq_ignore_ascii_case("xychart")
-                || keyword.eq_ignore_ascii_case("xychart-beta") =>
-        {
-            DiagramMode::XyChart
-        }
-        keyword
-            if keyword.eq_ignore_ascii_case("architecture")
-                || keyword.eq_ignore_ascii_case("architecture-beta") =>
-        {
-            DiagramMode::Architecture
-        }
-        keyword
-            if keyword.eq_ignore_ascii_case("packet")
-                || keyword.eq_ignore_ascii_case("packet-beta") =>
-        {
-            DiagramMode::Packet
-        }
-        keyword
-            if keyword.eq_ignore_ascii_case("block")
-                || keyword.eq_ignore_ascii_case("block-beta") =>
-        {
-            DiagramMode::Block
-        }
-        // limu 0.2.2 的 detector 对 radar/treeView 要求 `-beta` 且大小写敏感。
         "radar-beta" => DiagramMode::Radar,
         "treeView-beta" => DiagramMode::TreeView,
-        // 13 类 limu-only 图型只按原始首词大小写敏感匹配：limu 0.2.2 的 detector
-        // 只接受这些原样写法，大小写变体（`KANBAN`、`c4context`）在改动前一直是
-        // 源码视图；若先小写再匹配，它们会进入 limu 并得到 `Unsupported`。
-        // 别名逐条对照 0.2.2 的 detector 与 parser：parser 实际接受的首行写法
-        // （含全部 `*-beta`）。注意 ishikawa/railroad/wardley 的 parser 自身折叠
-        // 大小写，但 detector 不折叠；Peri 跟随 detector，保持改动前的回退口径。
         "kanban" => DiagramMode::Kanban,
         "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
             DiagramMode::C4

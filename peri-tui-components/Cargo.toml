@@ -6,9 +6,7 @@ rust-version.workspace = true
 description = "Business-independent terminal primitives and Mermaid layout pipeline"
 
 [dependencies]
-# Mermaid 字符图布局；组件只接收已确认源码，流式识别由同一模块持有。
-mermaid-text = "=0.58.0"
-# 第二后端：limu 解析/布局 + limu-ascii 字符绘制；分派规则见 mermaid/engine.rs。
+# limu 解析与布局，limu-ascii 绘制终端字符图。
 # 编译全部 33 类图型解析器（limu-ascii 0.2.2 全部可画）；依赖固定到 KonghaYao
 # fork 的提交，避免上游 0.2.1 仅 25 类 capable 的限制。
 limu = { git = "https://github.com/KonghaYao/limu-rs", rev = "b9f4c784c8939736dfef2a0471ce9a2d291108df", default-features = false, features = [

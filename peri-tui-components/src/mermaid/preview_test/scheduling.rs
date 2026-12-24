@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn first_drawable_prefix_is_scheduled_immediately() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let header = fence("graph TD\n", false);
     let first = engine.observe(key("m1"), &header, 60, false, now);
@@ -25,7 +25,7 @@ fn first_drawable_prefix_is_scheduled_immediately() {
     let text = frame_text(&view);
     assert!(text.contains('A') && text.contains('B'), "{text}");
     assert!(
-        text.contains('▾') || text.contains('▸') || text.contains('▼'),
+        text.contains('▼') || text.contains('▶'),
         "arrow must be visible before the fence closes: {text}"
     );
     assert_eq!(frame_tail(&view), Some(""));
@@ -33,7 +33,7 @@ fn first_drawable_prefix_is_scheduled_immediately() {
 
 #[test]
 fn later_prefixes_wait_80ms_and_publish_the_latest_source() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &first, 60, false, now);
@@ -74,7 +74,7 @@ fn later_prefixes_wait_80ms_and_publish_the_latest_source() {
 
 #[test]
 fn closure_bypasses_coalescing_and_renders_the_full_source() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &first, 60, false, now);
@@ -106,7 +106,7 @@ fn closure_bypasses_coalescing_and_renders_the_full_source() {
 
 #[test]
 fn a_running_result_cannot_publish_after_a_newer_prefix() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &first, 60, false, now);
@@ -149,7 +149,7 @@ fn a_running_result_cannot_publish_after_a_newer_prefix() {
 
 #[test]
 fn a_result_for_a_stale_width_is_discarded() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &first, 60, false, now);
@@ -190,7 +190,7 @@ fn a_result_for_a_stale_width_is_discarded() {
 
 #[test]
 fn pending_jobs_are_replaced_per_instance() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &first, 60, false, now);
@@ -219,7 +219,7 @@ fn pending_jobs_are_replaced_per_instance() {
 
 #[test]
 fn instances_with_the_same_open_offset_stay_independent() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let left = key("left");
     let right = key("right");
@@ -252,7 +252,7 @@ fn instances_with_the_same_open_offset_stay_independent() {
 
 #[test]
 fn a_new_statement_never_flashes_back_to_an_empty_frame() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &first, 60, false, now);
@@ -288,7 +288,7 @@ fn a_new_statement_never_flashes_back_to_an_empty_frame() {
 
 #[test]
 fn a_retracted_preview_is_rescheduled_when_the_fence_returns() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let key = key("m1");
     let source = fence("graph TD\nA-->B\n", false);
@@ -311,7 +311,7 @@ fn a_retracted_preview_is_rescheduled_when_the_fence_returns() {
 
 #[test]
 fn a_queue_rejected_preview_is_retried_after_capacity_frees() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     for index in 0..super::MAX_PENDING_JOBS {
         engine.observe(
@@ -356,7 +356,7 @@ fn a_queue_rejected_preview_is_retried_after_capacity_frees() {
 
 #[test]
 fn unknown_statement_keeps_the_last_frame_and_the_source_tail() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &first, 60, false, now);
@@ -382,7 +382,7 @@ fn unknown_statement_keeps_the_last_frame_and_the_source_tail() {
 
 #[test]
 fn open_scope_reports_its_label_and_confirmed_count() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let source = "graph TD\nA-->B\nsubgraph S[Group]\nC-->D\n";
     let view = engine.observe(key("m1"), &fence(source, false), 60, false, now);
@@ -397,7 +397,7 @@ fn open_scope_reports_its_label_and_confirmed_count() {
 
 #[test]
 fn frozen_unclosed_keeps_the_frame_and_marks_it_unclosed() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let open = fence("graph TD\nA-->B\nC--", false);
     engine.observe(key("m1"), &open, 60, true, now);

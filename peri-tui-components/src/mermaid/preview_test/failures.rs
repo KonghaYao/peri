@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn a_failed_preview_is_not_retried_until_the_input_changes() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let key = key("m1");
     let source = fence("graph TD\nA-->B\n", false);
@@ -48,7 +48,7 @@ fn a_failed_preview_is_not_retried_until_the_input_changes() {
 /// 预览排版失败只记录原因，最后一张好帧必须留下。
 #[test]
 fn preview_failure_keeps_the_last_good_frame() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let good = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &good, 60, false, now);
@@ -80,7 +80,7 @@ fn preview_failure_keeps_the_last_good_frame() {
 
 #[test]
 fn limu_preview_failure_keeps_the_frame_and_the_tail_then_recovers() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let good = fence("flowchart TD\nA-->B\n", false);
     engine.observe(key("m1"), &good, 60, false, now);

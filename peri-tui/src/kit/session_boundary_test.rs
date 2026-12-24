@@ -187,7 +187,6 @@ fn session_boundary_resets_stale_program_status() {
 #[test]
 #[serial]
 fn session_boundary_clears_the_mermaid_detail_and_full_state() {
-    use peri_tui_components::mermaid::engine::RenderEngine;
     use peri_tui_components::mermaid::stream::DiagramMode;
 
     use crate::kit::markdown::{MermaidFenceKey, MermaidMessageIdentity, MermaidMessageRef};
@@ -212,10 +211,7 @@ fn session_boundary_clears_the_mermaid_detail_and_full_state() {
         slot: None,
         vm_hash: None,
     });
-    *MERMAID_FULL.state().write() = FullState::Pending {
-        width: 80,
-        engine: RenderEngine::Limu,
-    };
+    *MERMAID_FULL.state().write() = FullState::Pending { width: 80 };
 
     super::project_session_boundary(Some("next-session"));
 

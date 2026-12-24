@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::kit::markdown::{MermaidFence, MermaidFenceKey};
 
-use super::engine::{self, EnginePolicy};
+use super::engine;
 use super::preview::{PreviewEngine, PreviewView};
 
 struct PreviewHub {
@@ -75,12 +75,6 @@ pub(crate) fn message_revision(message: &crate::kit::markdown::MermaidMessageIde
     engine.message_revision(message)
 }
 
-/// 后台状态机持有的引擎策略快照；消息区展示（历史重建、详情）读同一份。
-#[must_use]
-pub(crate) fn policy() -> EnginePolicy {
-    lock_engine(hub()).policy()
-}
-
 /// 全进程实际排版次数（缓存命中不计）。验收与诊断使用。
 #[cfg(test)]
 #[must_use]
@@ -100,22 +94,13 @@ pub(crate) fn evict_geometry_to(budget: usize) {
 }
 
 /// 详情全图命中共享几何：不建任务、不计入预览排版次数。
-pub(crate) fn cached_full(
-    engine: engine::RenderEngine,
-    source: &Arc<String>,
-    width: usize,
-) -> Option<Arc<Vec<String>>> {
-    lock_engine(hub()).cached_full_frame(engine, source, width)
+pub(crate) fn cached_full(source: &Arc<String>, width: usize) -> Option<Arc<Vec<String>>> {
+    lock_engine(hub()).cached_full_frame(source, width)
 }
 
 /// 存入详情全图几何；与聊天终稿共享 6 MiB 预算。
-pub(crate) fn store_full(
-    engine: engine::RenderEngine,
-    source: Arc<String>,
-    width: usize,
-    lines: Arc<Vec<String>>,
-) {
-    lock_engine(hub()).store_full_frame(engine, source, width, lines);
+pub(crate) fn store_full(source: Arc<String>, width: usize, lines: Arc<Vec<String>>) {
+    lock_engine(hub()).store_full_frame(source, width, lines);
 }
 
 /// 唤醒渲染循环：后台结果（全图/预览）发布后由调用线程触发。
@@ -154,18 +139,12 @@ fn run_worker(hub: Arc<PreviewHub>) {
             let result = match cached {
                 Some(output) => Ok(output),
                 None => match job.kind {
-                    super::preview::JobKind::Preview => engine::render_inline_with(
-                        job.engine,
-                        job.source.as_str(),
-                        job.mode,
-                        job.width,
-                    ),
-                    super::preview::JobKind::Final => engine::render_final_with(
-                        job.engine,
-                        job.source.as_str(),
-                        job.mode,
-                        job.width,
-                    ),
+                    super::preview::JobKind::Preview => {
+                        engine::render_inline(job.source.as_str(), job.mode, job.width)
+                    }
+                    super::preview::JobKind::Final => {
+                        engine::render_final(job.source.as_str(), job.mode, job.width)
+                    }
                 },
             };
             engine = lock_engine(&hub);
@@ -217,10 +196,10 @@ pub(crate) fn drain_preview_jobs_now() {
             Some(output) => Ok(output),
             None => match job.kind {
                 super::preview::JobKind::Preview => {
-                    engine::render_inline_with(job.engine, job.source.as_str(), job.mode, job.width)
+                    engine::render_inline(job.source.as_str(), job.mode, job.width)
                 }
                 super::preview::JobKind::Final => {
-                    engine::render_final_with(job.engine, job.source.as_str(), job.mode, job.width)
+                    engine::render_final(job.source.as_str(), job.mode, job.width)
                 }
             },
         };
@@ -232,22 +211,11 @@ pub(crate) fn drain_preview_jobs_now() {
     }
 }
 
-/// 测试专用：替换后台状态机的引擎策略，隔离宿主环境变量。
-#[cfg(test)]
-pub(crate) fn set_policy_for_test(policy: EnginePolicy) {
-    let hub = hub();
-    *lock_engine(hub) = PreviewEngine::with_policy(policy);
-}
-
 /// 测试专用：清空全局状态，避免用例之间共享图实例与版本。
-///
-/// 复位到**生产默认策略**（limu-ascii 能画的图型走 limu），让用例覆盖新默认
-/// 路径；需要旧 mermaid-text 路径时显式调用
-/// [`crate::kit::mermaid::select_mermaid_text_policy_for_test`]。
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     let hub = hub();
-    *lock_engine(hub) = PreviewEngine::with_policy(EnginePolicy::defaults());
+    *lock_engine(hub) = PreviewEngine::new();
     hub.revision.store(0, Ordering::Relaxed);
     super::clear_actions();
     super::hscroll::reset_for_test();

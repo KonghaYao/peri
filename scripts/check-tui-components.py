@@ -25,8 +25,7 @@ ALLOWED_PACKAGES = {
     "ratatui-kit-markdown",
     # CommonMark fence scanning and Mermaid layout are presentation-only.
     "pulldown-cmark",
-    "mermaid-text",
-    # Mermaid second backend: limu layout + limu-ascii terminal drawing.
+    # Mermaid: limu layout + limu-ascii terminal drawing.
     "limu",
     "limu-ascii",
     "syntect",
@@ -42,7 +41,7 @@ ALLOWED_PACKAGES = {
 }
 # Workspace crates that are themselves business-independent presentation layers.
 APPROVED_PATH_PACKAGES = {"peri-genui", "peri-theme"}
-# Mermaid backends pinned to an immutable KonghaYao fork revision (limu-ascii
+# Mermaid dependencies pinned to an immutable KonghaYao fork revision (limu-ascii
 # 0.2.2 renders all 33 diagram types). Only this exact repository/revision pair
 # is reviewed; any other git source needs a new boundary review.
 APPROVED_GIT_PACKAGES = {
@@ -76,8 +75,6 @@ GLOBAL_STATE_ALLOWED = {
         "thread-local parser counters; no cross-thread or session state",
     "peri-tui-components/src/markdown/parser.rs":
         "thread-local image scan counters (test instrumentation)",
-    "peri-tui-components/src/mermaid/engine.rs":
-        "immutable OnceLock for the process-wide Mermaid engine policy (env read once at startup)",
 }
 
 

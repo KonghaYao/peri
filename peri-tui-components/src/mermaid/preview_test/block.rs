@@ -1,10 +1,10 @@
-//! block 图型：仅在 limu 策略下闭合后绘制，默认策略按未知图型只展示源码。
+//! block 图型只在围栏闭合后排版。
 
 use super::*;
 
 #[test]
 fn block_is_scheduled_only_after_closure_and_draws_the_grid() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let open = fence("block-beta\n A B\n", false);
     let view = engine.observe(key("m1"), &open, 60, false, now);
@@ -38,7 +38,7 @@ fn block_is_scheduled_only_after_closure_and_draws_the_grid() {
 
 #[test]
 fn unclosed_block_stays_source_and_frozen_reports_unclosed() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let open = fence("block\n  A B\n", false);
     let view = engine.observe(key("m1"), &open, 60, true, now);
@@ -51,7 +51,7 @@ fn unclosed_block_stays_source_and_frozen_reports_unclosed() {
 #[test]
 fn closed_block_draws_the_nested_grid() {
     const BLOCK: &str = include_str!("../testdata/block_nested_anonymous.mmd");
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let closed = fence(BLOCK, true);
     engine.observe(key("m1"), &closed, 80, false, now);
@@ -81,7 +81,7 @@ fn closed_block_draws_the_nested_grid() {
 
 #[test]
 fn block_final_failure_shows_the_source_and_a_short_reason() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let broken = fence("block-beta\n  A -->\n", true);
     engine.observe(key("m1"), &broken, 60, false, now);
@@ -101,7 +101,7 @@ fn block_final_failure_shows_the_source_and_a_short_reason() {
 
 #[test]
 fn limu_final_is_layouted_once_per_source_and_width() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let shared = fence("block-beta\n  A B\n  A --> B\n", true);
     engine.observe(key("m1"), &shared, 60, true, now);
@@ -132,48 +132,21 @@ fn first_batch_frames_are_non_empty_at_all_viewport_widths() {
             ("sequence", SEQ, DiagramMode::Sequence),
             ("block", BLOCK, DiagramMode::Block),
         ] {
-            let output = limu_policy()
-                .render_inline(source, mode, width)
+            let output = engine::render_inline(source, mode, width)
                 .unwrap_or_else(|error| panic!("{name} @ {width}: {error}"));
             assert!(!output.lines().is_empty(), "{name} @ {width} 列产生空帧");
         }
     }
-    let narrow = limu_policy()
-        .render_inline(BLOCK, DiagramMode::Block, 32)
+    let narrow = engine::render_inline(BLOCK, DiagramMode::Block, 32)
         .expect("block @ 32");
     let narrow_width = frame_width(&narrow);
     assert!(
         narrow_width > 32,
         "32 列放不下 block 网格，应交给横向滚动: {narrow_width}"
     );
-    let mid = limu_policy()
-        .render_inline(BLOCK, DiagramMode::Block, 40)
+    let mid = engine::render_inline(BLOCK, DiagramMode::Block, 40)
         .expect("block @ 40");
     assert!(frame_width(&mid) > 40, "40 列仍应触发横向滚动");
-}
-
-/// 默认策略（全 mermaid-text）下 block 与 main 一致：只展示源码，不排队、不报新错误。
-#[test]
-fn default_policy_keeps_block_as_source_without_a_capability_error() {
-    let now = Instant::now();
-    let mut engine = text_engine();
-    let closed = fence("block-beta\n  A --> B\n", true);
-    let view = engine.observe(key("m1"), &closed, 60, false, now);
-    assert!(matches!(view.content, PreviewContent::Source));
-    assert_eq!(
-        view.notice,
-        Some(PreviewNotice::Unsupported(
-            "diagram type is not drawn inline".to_string()
-        )),
-        "提示与 main 一致，不能出现 limu 专属的能力错误"
-    );
-    assert_eq!(engine.wait_duration(now), None);
-    assert_eq!(engine.pending_count(), 0);
-
-    let open = fence("block-beta\n  A --> B\n", false);
-    let view = engine.observe(key("m1"), &open, 60, true, now);
-    assert_eq!(view.notice, Some(PreviewNotice::Unclosed));
-    assert_eq!(engine.pending_count(), 0);
 }
 
 fn frame_width(output: &RenderOutput) -> usize {

@@ -65,10 +65,10 @@ pub(crate) use display::{
 };
 #[cfg(test)]
 pub(crate) use hscroll::offset_for as h_offset_for;
-pub(crate) use hscroll::{OffsetPolicy, scroll_by as scroll_h, set_offset as set_h};
+pub(crate) use hscroll::{scroll_by as scroll_h, set_offset as set_h};
 #[cfg(test)]
 pub(crate) use store::{drain_preview_jobs_now, reset_for_test};
-pub(crate) use store::{evict_geometry_to, init_preview_worker, policy, retract_unseen};
+pub(crate) use store::{evict_geometry_to, init_preview_worker, retract_unseen};
 #[cfg(test)]
 pub(crate) use store::{layout_count, retained_geometry_bytes};
 
@@ -104,25 +104,6 @@ pub(crate) fn message_revision_for_vm(
             .wrapping_mul(31)
             .wrapping_add(hscroll::revision()),
     )
-}
-
-/// 测试专用：把后台状态机切到生产默认（limu-ascii 能画的图型走 limu）。
-///
-/// 与 [`store::reset_for_test`] 的默认一致；保留显式入口，让需要 limu 帧的用例
-/// 不依赖「reset 恰好等于 limu」这一事实。
-#[cfg(test)]
-pub(crate) fn select_limu_policy_for_test() {
-    use peri_tui_components::mermaid::engine::EnginePolicy;
-
-    store::set_policy_for_test(EnginePolicy::defaults());
-}
-
-/// 测试专用：显式选择全 mermaid-text（旧路径对照 / 基线断言）。
-#[cfg(test)]
-pub(crate) fn select_mermaid_text_policy_for_test() {
-    use peri_tui_components::mermaid::engine::EnginePolicy;
-
-    store::set_policy_for_test(EnginePolicy::mermaid_text_only());
 }
 
 /// 可见围栏调度：只对与视口相交的围栏发起排版。

@@ -7,15 +7,12 @@ const SOURCE: &str = "flowchart LR\nA[\"一\"] --> B[\"二\"]\n";
 
 fn bulky(bytes: usize) -> RenderOutput {
     // 单行接近目标字节；geometry_bytes 还会计入 Vec/String 的固定开销。
-    RenderOutput::from_lines(
-        Arc::new(vec!["x".repeat(bytes.saturating_sub(64))]),
-        RenderEngine::Limu,
-    )
+    RenderOutput::from_lines(Arc::new(vec!["x".repeat(bytes.saturating_sub(64))]))
 }
 
 #[test]
 fn an_oversized_preview_frame_is_dropped_and_the_last_frame_is_kept() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("flowchart LR\nA[\"一\"] --> B[\"二\"]\n", false);
     engine.observe(key("m1"), &first, 40, false, now);
@@ -56,7 +53,7 @@ fn an_oversized_preview_frame_is_dropped_and_the_last_frame_is_kept() {
 
 #[test]
 fn the_uncached_pool_evicts_the_oldest_frames_to_the_budget() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let source = fence(SOURCE, false);
     let size = 64 * 1024;
     let states = (UNCACHED_FRAME_BUDGET / size) + 20;
@@ -101,7 +98,7 @@ fn the_uncached_pool_evicts_the_oldest_frames_to_the_budget() {
 
 #[test]
 fn final_frames_are_not_evicted_by_the_uncached_pool() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let closed = fence("flowchart LR\nA[\"一\"] --> B[\"二\"]\n", true);
     engine.observe(key("final"), &closed, 40, true, now);

@@ -107,8 +107,6 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
         "/../peri-tui-components/src/mermaid/testdata/block_nested_anonymous.mmd"
     ));
     crate::kit::mermaid::reset_for_test();
-    // 生产默认已走 limu；显式选择让用例不依赖「reset 恰好等于 limu」。
-    crate::kit::mermaid::select_limu_policy_for_test();
     let text = format!("```mermaid\n{BLOCK}\n```");
     let vm = TuiRenderUnit::TuiAssistantBubble(
         TuiAssistantBubble {
@@ -139,9 +137,7 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
     // 正文必须是**完整合法语法**，只有围栏缺收尾：若闭合门控失效，limu 会直接
     // 画出「请求入口」，断言才会失败；带半截语法（如 `G[`）会先报 Syntax 错误、
     // 聊天面只剩占位，无法区分「门控失效」与「解析失败」。
-    // 仍选 limu 策略，才能证明是闭合门控而不是默认 mermaid-text 挡住了绘制。
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let open_text = format!("```mermaid\n{BLOCK}\n");
     let open_vm = TuiRenderUnit::TuiAssistantBubble(
         TuiAssistantBubble {
@@ -166,33 +162,27 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
         "未闭合 block 不画图，实际 {open_rendered:?}"
     );
 
-    // 回退策略：block 与 main 一致，只展示源码占位，不出现 limu 专属能力错误。
+    // 未识别图型仍可从详情阅读源码，消息中不应出现渲染器错误。
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_mermaid_text_policy_for_test();
-    let closed_text = format!("```mermaid\n{BLOCK}\n```");
-    let closed_vm = TuiRenderUnit::TuiAssistantBubble(
+    let unknown_vm = TuiRenderUnit::TuiAssistantBubble(
         TuiAssistantBubble {
             started_at: None,
             duration_ms: None,
-            text: closed_text,
+            text: "```mermaid\nunknownDiagram\nA --> B\n```".to_string(),
             reasoning: None,
-            message_id: Some("block-default".to_string()),
+            message_id: Some("unknown-diagram".to_string()),
             content_hash: 95,
         }
         .into(),
     );
-    let mut default_cache = crate::kit::markdown::MarkdownRenderCache::default();
-    let _ = render::vm_to_lines_cached(&closed_vm, &grid, &mut default_cache, false);
+    let mut unknown_cache = crate::kit::markdown::MarkdownRenderCache::default();
+    let _ = render::vm_to_lines_cached(&unknown_vm, &grid, &mut unknown_cache, false);
     crate::kit::mermaid::drain_preview_jobs_now();
-    let (default_lines, ..) =
-        render::vm_to_lines_cached(&closed_vm, &grid, &mut default_cache, false);
-    let default_rendered = super::all_text(&default_lines);
+    let (unknown_lines, ..) =
+        render::vm_to_lines_cached(&unknown_vm, &grid, &mut unknown_cache, false);
+    let unknown_rendered = super::all_text(&unknown_lines);
     assert!(
-        !default_rendered.contains("请求入口"),
-        "回退 mermaid-text 后 block 不绘制，实际 {default_rendered:?}"
-    );
-    assert!(
-        !default_rendered.contains("limu") && !default_rendered.contains("后端"),
-        "回退策略不能出现 limu 专属错误提示，实际 {default_rendered:?}"
+        !unknown_rendered.contains("unknownDiagram") && !unknown_rendered.contains("unsupported-diagram"),
+        "未知图型应展示源码入口，实际 {unknown_rendered:?}"
     );
 }

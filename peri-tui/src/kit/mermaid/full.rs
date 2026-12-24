@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use peri_tui_components::mermaid::engine::{self, RenderEngine};
+use peri_tui_components::mermaid::engine;
 use peri_tui_components::mermaid::stream::DiagramMode;
 use ratatui_kit::prelude::Atom as AtomStatic;
 
@@ -22,12 +22,10 @@ pub(crate) enum FullState {
     Idle,
     Pending {
         width: usize,
-        engine: RenderEngine,
     },
     Ready {
         lines: Arc<Vec<String>>,
         width: usize,
-        engine: RenderEngine,
     },
     Failed {
         reason: String,
@@ -37,12 +35,11 @@ pub(crate) enum FullState {
 
 pub(crate) static MERMAID_FULL: AtomStatic<FullState> = AtomStatic::new(|| FullState::Idle);
 
-/// 一条全图任务：提交时固化详情身份、引擎与列宽，worker 不再读环境。
+/// 提交时固化详情身份、图型与列宽，供后台线程排版。
 struct FullJob {
     generation: u64,
     key: MermaidFenceKey,
     mode: DiagramMode,
-    engine: RenderEngine,
     source: Arc<String>,
     width: usize,
 }
@@ -117,13 +114,11 @@ pub(crate) fn invalidate() {
 /// 在同一临界区串行。
 pub(crate) fn request(detail: &MermaidDetail, width: usize) {
     let width = width.max(1);
-    let engine = store::policy().engine_for(detail.mode);
     tracing::debug!(
         target: "mermaid",
         open_start = detail.key.open_start,
         message_width = detail.width,
         width,
-        engine = engine.label(),
         "requesting mermaid full render"
     );
     let source = Arc::new(detail.source.clone());
@@ -133,11 +128,7 @@ pub(crate) fn request(detail: &MermaidDetail, width: usize) {
         let mut shared = lock_state(hub);
         let ready_current = matches!(
             &*MERMAID_FULL.state().read(),
-            FullState::Ready {
-                width: ready_width,
-                engine: ready_engine,
-                ..
-            } if *ready_width == width && *ready_engine == engine
+            FullState::Ready { width: ready_width, .. } if *ready_width == width
         ) && shared.latest_key.as_ref() == Some(&detail.key)
             && shared.latest_source.as_deref() == Some(&*source);
         if ready_current {
@@ -148,24 +139,19 @@ pub(crate) fn request(detail: &MermaidDetail, width: usize) {
         shared.latest_key = Some(detail.key.clone());
         shared.latest_source = Some(Arc::clone(&source));
         shared.latest_width = Some(width);
-        if let Some(lines) = store::cached_full(engine, &source, width) {
+        if let Some(lines) = store::cached_full(&source, width) {
             shared.pending = None;
-            *MERMAID_FULL.state().write() = FullState::Ready {
-                lines,
-                width,
-                engine,
-            };
+            *MERMAID_FULL.state().write() = FullState::Ready { lines, width };
             return;
         }
         shared.pending = Some(FullJob {
             generation,
             key: detail.key.clone(),
             mode: detail.mode,
-            engine,
             source,
             width,
         });
-        *MERMAID_FULL.state().write() = FullState::Pending { width, engine };
+        *MERMAID_FULL.state().write() = FullState::Pending { width };
     }
     if let Err(error) = start_worker() {
         publish_start_failure(generation, width, &error);
@@ -236,7 +222,7 @@ fn run_worker(hub: Arc<FullHub>) {
 /// 几何入库与 `MERMAID_FULL` 写入都持有 hub 锁，`invalidate()` 也在同一把锁内
 /// 写 `Idle`，因此取消不会落在「校验通过但尚未发布」的窗口里。
 fn run_job(job: FullJob) {
-    let result = engine::render_full_with(job.engine, job.source.as_str(), job.mode, job.width);
+    let result = engine::render_full(job.source.as_str(), job.mode, job.width);
     let shared = lock_state(hub());
     let current = shared.generation == job.generation
         && shared.latest_width == Some(job.width)
@@ -272,16 +258,10 @@ fn run_job(job: FullJob) {
         Ok(output) => {
             let lines = output.into_lines();
             // 失败不入几何；成功入库与 Ready 发布同属一个临界区。
-            store::store_full(
-                job.engine,
-                Arc::clone(&job.source),
-                job.width,
-                Arc::clone(&lines),
-            );
+            store::store_full(Arc::clone(&job.source), job.width, Arc::clone(&lines));
             *MERMAID_FULL.state().write() = FullState::Ready {
                 lines,
                 width: job.width,
-                engine: job.engine,
             };
         }
         Err(error) => {

@@ -3,11 +3,8 @@
 //! 偏移不属于预览状态机——同一份已发布帧可以在不同列被读取，不需要重新
 //! 排版。版本号只用于让所属消息的行缓存失效，不参与几何缓存键。
 //!
-//! 两个后端对「重排」的语义不同：
-//! - mermaid-text 方向稳定：流式变窄、变宽与 resize 一样只按当前最大值 clamp，
-//!   阅读列不因内容变化丢失；
-//! - limu 可能换向（LR→TB）或整体变窄/变宽，旧阅读列已无意义：请求列宽
-//!   （`layout_width`）变化时把偏移归零。策略由帧的引擎决定，hscroll 本身不感知后端。
+//! 流式追加内容时保留阅读列，按当前最大偏移裁剪。请求列宽变化会触发
+//! limu 重排，这时旧列不再对应原内容，从最左列重新开始。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -21,15 +18,6 @@ use crate::kit::markdown::MermaidFenceKey;
 /// 同时保留的围栏偏移上限；超出时先丢弃其他会话，仍满则整体清空。
 /// 偏移只是阅读位置，丢弃后重新打开回到最左列，不影响图内容。
 const MAX_ENTRIES: usize = 128;
-
-/// 重排后的偏移处理。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OffsetPolicy {
-    /// 保留阅读列，只按新上界 clamp（mermaid-text）。
-    Keep,
-    /// 请求列宽变化时归零（limu 可能换向）。
-    ResetOnReflow,
-}
 
 #[derive(Debug, Clone, Copy)]
 struct Stored {
@@ -88,7 +76,6 @@ pub(crate) fn offset_for(
     viewport: usize,
     content: usize,
     layout_width: usize,
-    policy: OffsetPolicy,
 ) -> usize {
     let mut map = offsets().lock();
     if content <= viewport {
@@ -100,7 +87,7 @@ pub(crate) fn offset_for(
         return 0;
     }
     let stored = entry(&mut map, key);
-    if policy == OffsetPolicy::ResetOnReflow && stored.layout_width != layout_width {
+    if stored.layout_width != layout_width {
         stored.offset = 0;
     }
     stored.layout_width = layout_width;
@@ -115,7 +102,6 @@ pub(crate) fn set_offset(
     viewport: usize,
     content: usize,
     layout_width: usize,
-    policy: OffsetPolicy,
 ) -> bool {
     let max_offset = content.saturating_sub(viewport);
     let next = offset.min(max_offset);
@@ -133,7 +119,7 @@ pub(crate) fn set_offset(
         return false;
     }
     let stored = entry(&mut map, key);
-    if policy == OffsetPolicy::ResetOnReflow && stored.layout_width != layout_width {
+    if stored.layout_width != layout_width {
         stored.offset = 0;
     }
     stored.layout_width = layout_width;
@@ -152,11 +138,10 @@ pub(crate) fn scroll_by(
     viewport: usize,
     content: usize,
     layout_width: usize,
-    policy: OffsetPolicy,
 ) -> bool {
-    let current = offset_for(key, viewport, content, layout_width, policy);
+    let current = offset_for(key, viewport, content, layout_width);
     let next = bounded_offset(current, delta, content.saturating_sub(viewport));
-    set_offset(key, next, viewport, content, layout_width, policy)
+    set_offset(key, next, viewport, content, layout_width)
 }
 
 #[cfg(test)]

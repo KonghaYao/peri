@@ -325,12 +325,6 @@ fn mermaid_story_is_the_only_mermaid_entry_with_33_limu_variants() {
         .map(|story| story.key)
         .collect();
     assert_eq!(mermaid_stories, ["mermaid"], "只保留一个 Mermaid story");
-    for removed in ["mermaid-matrix", "mermaid-unsupported", "mermaid-compare"] {
-        assert!(
-            STORIES.iter().all(|story| story.key != removed),
-            "{removed} 旧 story 必须移除"
-        );
-    }
     let story = story_index("mermaid");
     assert_eq!(STORIES[story].title, "Mermaid");
     assert_eq!(STORIES[story].variants.len(), 33, "33 类 limu 图型");
@@ -363,13 +357,11 @@ fn mermaid_story_renders_real_limu_output_at_both_widths() {
         app.select_variant(variant);
         let screen = dump_screen(&mut app, 100, 120);
         for needle in [
-            &format!("{key} · limu 可画"),
+            &format!("{key} · limu"),
             "limu @ 80 列",
             "limu @ 40 列",
             "结果：",
-            "· limu",
-            "33 类均由 limu 支持",
-            "mermaid-text 仅作为回退引擎",
+            "33 类图型共用消息区的概览与裁剪规则。",
             output,
         ] {
             assert!(screen.contains(needle), "{key} 缺少 {needle:?}:\n{screen}");
@@ -387,12 +379,6 @@ fn cli_list_has_single_mermaid_story_and_no_legacy_keys() {
         .collect();
     assert_eq!(mermaid_entries.len(), 33, "--list 中 mermaid 变体数");
     assert!(mermaid_entries.iter().all(|(story, _)| *story == "mermaid"));
-    for removed in ["mermaid-matrix", "mermaid-unsupported", "mermaid-compare"] {
-        assert!(
-            entries.iter().all(|(story, _)| *story != removed),
-            "--list 不得出现旧 story {removed}"
-        );
-    }
     let mut stories: Vec<&str> = entries.iter().map(|(story, _)| *story).collect();
     stories.sort_unstable();
     stories.dedup();

@@ -6,7 +6,7 @@ use super::*;
 /// 而不是退回整段源码。
 #[test]
 fn peek_keeps_the_last_frame_when_source_is_appended() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let published = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &published, 60, false, now);
@@ -31,7 +31,7 @@ fn peek_keeps_the_last_frame_when_source_is_appended() {
 /// resize 后第一帧同样先渲染后观察：旧列宽的帧继续显示，横向裁剪交给视口。
 #[test]
 fn peek_keeps_the_last_frame_across_width_change() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let source = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &source, 60, false, now);
@@ -50,7 +50,7 @@ fn peek_keeps_the_last_frame_across_width_change() {
 /// 围栏已闭合但终稿任务尚未完成：不能回到源码，继续显示上一张预览帧。
 #[test]
 fn closed_final_in_flight_peek_keeps_the_preview_frame() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let open = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &open, 60, false, now);
@@ -81,7 +81,7 @@ fn closed_final_in_flight_peek_keeps_the_preview_frame() {
 /// 切换会话会释放上一会话的实例状态，`peek` 不得再借旧帧。
 #[test]
 fn peek_after_session_switch_returns_no_frame() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let source = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &source, 60, false, now);
@@ -101,7 +101,7 @@ fn peek_after_session_switch_returns_no_frame() {
 
 #[test]
 fn switching_sessions_discards_in_flight_results() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let old = fence("graph TD\nA-->B\n", true);
     engine.observe(key("m1"), &old, 60, true, now);
@@ -117,7 +117,7 @@ fn switching_sessions_discards_in_flight_results() {
 
 #[test]
 fn layout_publication_bumps_only_the_owning_message_revision() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let first = fence("graph TD\nA-->B\n", true);
     let second = fence("graph TD\nC-->D\n", true);

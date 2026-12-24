@@ -1,9 +1,7 @@
 //! limu 后端：`limu` 解析与布局，`limu-ascii` 把场景画成字符图。
 //!
-//! 与 [`super::frame`] 的 mermaid-text 路径并列的**第二后端**，只负责单张整图的
-//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有。limu-ascii 0.2.2 可画
-//! 的 33 类图型都是默认后端（含原被拒绝的 pie/gantt/xychart/gitGraph/sankey/packet/
-//! radar/treeView）；parse/绘制失败仍按策略回退 mermaid-text，分派见 [`super::engine`]。
+//! 流式识别、几何缓存与消息区调度由调用方持有。解析和布局分开，
+//! 使内联概览能在创建完整场景前使用同一份语义模型。
 //!
 //! `limu` 的 `layout::Options::max_width` 以布局单位（像素）计，终端列宽先按
 //! [`limu_ascii::Cells`] 的单元格宽度换算；`limu-ascii` 要求布局与绘制用同一组
@@ -70,46 +68,10 @@ impl Default for LimuBudget {
 /// `limu-ascii` 后端当前能绘制的图型。
 ///
 /// 与 `Cargo.toml` 的 feature 保持一致：编译全部 33 类解析器，limu-ascii 0.2.2
-/// 全部可画。`Unknown`/`SourceOnly` 与未编译图型不在此表，不能按覆盖值误派到
-/// limu（否则会在 parse 阶段报 `unsupported-diagram`）。
+/// 全部可画。`Unknown`/`SourceOnly` 不参与排版。
 #[must_use]
 pub fn supported(mode: DiagramMode) -> bool {
-    matches!(
-        mode,
-        DiagramMode::Flowchart
-            | DiagramMode::Sequence
-            | DiagramMode::Block
-            | DiagramMode::State
-            | DiagramMode::Class
-            | DiagramMode::Er
-            | DiagramMode::Mindmap
-            | DiagramMode::Architecture
-            | DiagramMode::Journey
-            | DiagramMode::Timeline
-            | DiagramMode::Quadrant
-            | DiagramMode::Requirement
-            | DiagramMode::Kanban
-            | DiagramMode::C4
-            | DiagramMode::AgentFlow
-            | DiagramMode::Cynefin
-            | DiagramMode::EventModeling
-            | DiagramMode::Info
-            | DiagramMode::Ishikawa
-            | DiagramMode::Railroad
-            | DiagramMode::Swimlane
-            | DiagramMode::Treemap
-            | DiagramMode::UseCase
-            | DiagramMode::Venn
-            | DiagramMode::Wardley
-            | DiagramMode::Pie
-            | DiagramMode::Gantt
-            | DiagramMode::GitGraph
-            | DiagramMode::Sankey
-            | DiagramMode::XyChart
-            | DiagramMode::Packet
-            | DiagramMode::Radar
-            | DiagramMode::TreeView
-    )
+    mode.renders_when_closed()
 }
 
 /// limu 错误码的类型化镜像。
@@ -152,7 +114,7 @@ impl LimuErrorCode {
 /// limu 后端渲染失败。
 ///
 /// 三种失败分别对应不同的恢复动作：源码或布局有错时展示短原因；图型不支持字符
-/// 绘制时保留 mermaid-text 或概览路径；输出为空时继续当作无帧处理。
+/// 绘制时保留源码；输出为空时继续当作无帧处理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LimuRenderError {
     /// 解析或布局失败，保留 limu 的错误码、消息与位置（无位置时行列都是 0）。
@@ -246,7 +208,7 @@ impl std::error::Error for LimuRenderError {}
 
 /// 把整份 Mermaid 源码按 `width` 列排版成字符图，行尾不留空格。
 ///
-/// `width` 为 0 时不设宽度上限，与 [`super::frame::render_source`] 对 0 的处理一致；
+/// `width` 为 0 时不设宽度上限；
 /// 图比 `width` 更宽时 limu 不会截断，也不会自动换向，调用方按实际字符宽横向滚动。
 /// 返回值保留 limu-ascii 的结尾换行。
 pub fn render_limu(source: &str, width: u16) -> Result<String, LimuRenderError> {
@@ -272,6 +234,28 @@ pub fn layout_scene(
     width: u16,
     budget: LimuBudget,
 ) -> Result<limu::scene::Scene, LimuRenderError> {
+    let diagram = parse_diagram(source, budget)?;
+    layout_diagram(&diagram, width, budget)
+}
+
+pub(crate) fn parse_diagram(
+    source: &str,
+    budget: LimuBudget,
+) -> Result<limu::Diagram, LimuRenderError> {
+    let parse_options = limu::ParseOptions {
+        limit: Some(budget.max_source_utf16),
+        max_edges: Some(budget.max_edges),
+        ..limu::ParseOptions::default()
+    };
+    let source = super::stream::canonical_header(source);
+    limu::parse(&source, &parse_options).map_err(LimuRenderError::from_limu)
+}
+
+pub(crate) fn layout_diagram(
+    diagram: &limu::Diagram,
+    width: u16,
+    budget: LimuBudget,
+) -> Result<limu::scene::Scene, LimuRenderError> {
     let cells = Cells::default();
     let options = Options {
         measurer: &cells,
@@ -287,12 +271,6 @@ pub fn layout_scene(
         keep_direction: true,
         ..Options::default()
     };
-    let parse_options = limu::ParseOptions {
-        limit: Some(budget.max_source_utf16),
-        max_edges: Some(budget.max_edges),
-        ..limu::ParseOptions::default()
-    };
-    let diagram = limu::parse(source, &parse_options).map_err(LimuRenderError::from_limu)?;
     let scene = diagram
         .layout(&options)
         .map_err(LimuRenderError::from_limu)?;

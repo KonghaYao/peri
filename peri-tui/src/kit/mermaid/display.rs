@@ -4,7 +4,6 @@ use std::time::Instant;
 
 use crate::kit::entry_render_cache::RenderEnv;
 use peri_tui_components::h_viewport::HorizontalViewport;
-use peri_tui_components::mermaid::engine::RenderEngine;
 use peri_tui_components::scrollbar::{HorizontalBar, horizontal_scrollbar_line};
 use peri_tui_components::text::slice_by_width;
 use ratatui_kit::ratatui::style::{Color, Modifier, Style};
@@ -14,7 +13,7 @@ use crate::i18n;
 use crate::kit::markdown::{MermaidFence, MermaidFenceKey, MermaidMessageRef, MermaidSegment};
 use crate::kit::tui_render_unit::TuiRenderUnit;
 
-use super::hscroll::{self, OffsetPolicy};
+use super::hscroll;
 use super::preview::{PreviewContent, PreviewNotice, rebuild_history};
 use super::store;
 
@@ -30,15 +29,6 @@ pub(crate) struct MermaidHView {
     pub(crate) bar: Option<HorizontalBar>,
     /// 本次排版的请求列宽（重排世代），resize 命中按它识别。
     pub(crate) layout_width: usize,
-    /// 重排后偏移策略，由帧的引擎决定。
-    pub(crate) offset_policy: OffsetPolicy,
-}
-
-fn offset_policy(engine: RenderEngine) -> OffsetPolicy {
-    match engine {
-        RenderEngine::MermaidText => OffsetPolicy::Keep,
-        RenderEngine::Limu => OffsetPolicy::ResetOnReflow,
-    }
 }
 
 /// 一处围栏的渲染结果：行 + 横向视口。
@@ -137,8 +127,7 @@ pub(crate) fn display_lines(
     if frozen && !store::worker_running() {
         // 无后台线程（CLI/测试）时，历史消息直接按同一纯函数重建，
         // 避免留下永不发布的待排版任务。
-        // 历史重放与实时终稿共用后台状态机的策略快照，避免两处各自读环境变量。
-        let replay = rebuild_history(store::policy(), &segment.fence, width, None);
+        let replay = rebuild_history(&segment.fence, width, None);
         return render_content(
             &key,
             replay.content,
@@ -226,20 +215,13 @@ fn render_content(
             lines,
             layout_width,
             frame_width,
-            engine,
             ..
         } => {
             let viewport = HorizontalViewport::new(width, frame_width);
-            let policy = offset_policy(engine);
             // 不溢出时也要读一次：`offset_for` 在该分支返回 0 并清掉旧列，
             // 否则帧变窄再变宽会从陈旧列恢复。
-            let offset = hscroll::offset_for(
-                key,
-                viewport.viewport(),
-                viewport.content(),
-                layout_width,
-                policy,
-            );
+            let offset =
+                hscroll::offset_for(key, viewport.viewport(), viewport.content(), layout_width);
             let mut rendered = frame_lines(&lines, foreground, viewport, offset);
             let bar = viewport.bar(u16::try_from(width).unwrap_or(u16::MAX), offset);
             let bar_line = bar.map(|bar| {
@@ -255,7 +237,6 @@ fn render_content(
                     bar_line,
                     bar,
                     layout_width,
-                    offset_policy: policy,
                 });
             }
             rendered

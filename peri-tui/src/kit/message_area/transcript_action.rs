@@ -136,7 +136,6 @@ pub(super) fn pan_selected(
         view.viewport,
         view.max_offset,
         view.layout_width,
-        view.offset_policy,
     );
     true
 }

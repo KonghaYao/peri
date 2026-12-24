@@ -22,7 +22,7 @@ pub(crate) struct MermaidDetail {
     pub(crate) key: MermaidFenceKey,
     pub(crate) source: String,
     pub(crate) width: usize,
-    /// 打开时确定的图型：全图入口据此选择后端。
+    /// 打开时识别的图型，与消息区共用检测逻辑。
     pub(crate) mode: DiagramMode,
     pub(crate) overview: Option<Arc<Overview>>,
     pub(crate) overview_error: Option<String>,
@@ -61,8 +61,7 @@ pub(crate) fn open_detail(
         Ok(overview) => (Some(Arc::new(overview)), None),
         Err(error) => (None, Some(error.reason().to_string())),
     };
-    // 与消息区同一份策略快照：默认策略下 block 按未知图型处理，只展示源码。
-    let mode = super::policy().detect_mode(&source, fence.closed());
+    let mode = super::engine::detect_mode(&source, fence.closed());
     *MERMAID_DETAIL.state().write() = Some(MermaidDetail {
         key,
         source,
@@ -161,7 +160,6 @@ pub(crate) fn view_lines(
                 FullState::Ready {
                     lines: rendered,
                     width: rendered_width,
-                    ..
                 } => {
                     lines.extend(rendered.iter().cloned());
                     if *rendered_width != width {

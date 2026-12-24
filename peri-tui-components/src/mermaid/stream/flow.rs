@@ -296,7 +296,7 @@ impl FlowTokens<'_> {
         self.pos >= self.text.len()
     }
 
-    /// 节点组：`A & B` 扇出在同一侧共享后续边，与上游 0.58.0 的语法一致。
+    /// 节点组：`A & B` 扇出在同一侧共享后续边。
     fn next_node_group(&mut self) -> bool {
         if !self.next_node() {
             return false;

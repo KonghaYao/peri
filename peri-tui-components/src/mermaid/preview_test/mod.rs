@@ -1,12 +1,9 @@
 //! 预览状态机测试：按关注点拆分到子文件，每个文件只覆盖一类行为。
-//!
-//! 所有用例都用 [`EnginePolicy`] 显式构造状态机（[`text_engine`] / [`limu_engine`]），
-//! 不读取宿主环境变量：默认策略（全 mermaid-text）与 limu 策略各自可复现。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::mermaid::engine::{self, EnginePolicy, RenderEngine};
+use crate::mermaid::engine;
 use crate::mermaid::fence::{
     FenceClose, FenceKind, MermaidFence, MermaidFenceKey, MermaidMessageIdentity, MermaidMessageRef,
 };
@@ -65,24 +62,6 @@ fn key(name: &str) -> MermaidFenceKey {
     }
 }
 
-/// mermaid-text 基线：显式全 mermaid-text，旧路径对照。
-fn text_policy() -> EnginePolicy {
-    EnginePolicy::mermaid_text_only()
-}
-
-/// 生产默认：limu-ascii 能画的图型走 limu，其余 mermaid-text。
-fn limu_policy() -> EnginePolicy {
-    EnginePolicy::defaults()
-}
-
-fn text_engine() -> PreviewEngine {
-    PreviewEngine::with_policy(text_policy())
-}
-
-fn limu_engine() -> PreviewEngine {
-    PreviewEngine::with_policy(limu_policy())
-}
-
 fn frame_text(view: &PreviewView) -> String {
     match &view.content {
         PreviewContent::Frame { lines, .. } => lines.join("\n"),
@@ -97,15 +76,11 @@ fn frame_tail(view: &PreviewView) -> Option<&str> {
     }
 }
 
-/// 与后台 worker 同一分派口径：按任务携带的引擎渲染。
+/// 分别覆盖流式前缀和闭合终稿的渲染入口。
 fn render_job(job: &RenderJob) -> Result<RenderOutput, RenderFailure> {
     match job.kind {
-        JobKind::Preview => {
-            engine::render_inline_with(job.engine, job.source.as_str(), job.mode, job.width)
-        }
-        JobKind::Final => {
-            engine::render_final_with(job.engine, job.source.as_str(), job.mode, job.width)
-        }
+        JobKind::Preview => engine::render_inline(job.source.as_str(), job.mode, job.width),
+        JobKind::Final => engine::render_final(job.source.as_str(), job.mode, job.width),
     }
 }
 

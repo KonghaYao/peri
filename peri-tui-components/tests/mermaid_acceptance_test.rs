@@ -1,4 +1,4 @@
-//! PR3 验收矩阵（release + `--ignored`）：样图 × 列宽、回退逐字节、关系计数。
+//! Mermaid 样图矩阵覆盖不同列宽下的标签、裁剪和有向边。
 //!
 //! 运行：
 //!
@@ -6,11 +6,10 @@
 //! cargo test -p peri-tui-components --release --test mermaid_acceptance_test -- --ignored --nocapture
 //! ```
 //!
-//! 每行 TSV 记录 `sample / mode / engine / width / rows / cols / labels / notice`，可复跑。
+//! 每行 TSV 记录 `sample / mode / width / rows / cols / labels / notice`，可复跑。
 
-use peri_tui_components::mermaid::engine::{self, EnginePolicy, RenderEngine};
+use peri_tui_components::mermaid::engine;
 use peri_tui_components::mermaid::frame::RenderOutput;
-use peri_tui_components::mermaid::limu_backend;
 use peri_tui_components::mermaid::overview;
 use peri_tui_components::mermaid::preview::{PreviewContent, PreviewEngine};
 use peri_tui_components::mermaid::stream::DiagramMode;
@@ -122,24 +121,16 @@ fn flattened(text: &str) -> String {
 #[test]
 #[ignore = "release acceptance matrix; run with --release -- --ignored --nocapture"]
 fn all_samples_render_at_all_widths_with_their_labels() {
-    let policy = EnginePolicy::defaults();
-    println!("sample\tmode\tengine\twidth\trows\tcols\tlabels\tnotice");
+    println!("sample\tmode\twidth\trows\tcols\tlabels\tnotice");
     for sample in SAMPLES {
-        let mode = policy.detect_mode(sample.source, true);
-        assert_ne!(mode, DiagramMode::SourceOnly, "{} 未被识别", sample.name);
-        let expected = policy.engine_for(mode);
-        assert_eq!(
-            expected,
-            match limu_backend::supported(mode) {
-                true => RenderEngine::Limu,
-                false => RenderEngine::MermaidText,
-            },
-            "{} 的默认后端与能力表不一致",
+        let mode = engine::detect_mode(sample.source, true);
+        assert!(
+            !matches!(mode, DiagramMode::Unknown | DiagramMode::SourceOnly),
+            "{} 未被识别",
             sample.name
         );
         for width in [32usize, 40, 80, 120] {
-            let inline = policy
-                .render_inline(sample.source, mode, width)
+            let inline = engine::render_inline(sample.source, mode, width)
                 .unwrap_or_else(|error| panic!("{} @{width}: {error}", sample.name));
             assert!(
                 !inline.lines().is_empty(),
@@ -148,11 +139,9 @@ fn all_samples_render_at_all_widths_with_their_labels() {
             );
             // 详情全图不裁剪；内联是否裁剪由「全图高度 + 图型」独立判定，
             // 不依赖 `inline.clipped()` 自身，避免裁剪与元数据一起回归时漏检。
-            let full = policy
-                .render_full(sample.source, mode, width)
+            let full = engine::render_full(sample.source, mode, width)
                 .unwrap_or_else(|error| panic!("{} full @{width}: {error}", sample.name));
-            let expect_clipped = expected == RenderEngine::Limu
-                && mode != DiagramMode::Flowchart
+            let expect_clipped = mode != DiagramMode::Flowchart
                 && full.lines().len() > overview::OVERVIEW_ROW_BUDGET;
             match (inline.clipped(), expect_clipped) {
                 (Some(total), true) => {
@@ -187,13 +176,12 @@ fn all_samples_render_at_all_widths_with_their_labels() {
                 );
             }
             println!(
-                "{}\t{:?}\t{}\t{width}\t{}\t{}\tok\t{}",
+                "{}\t{:?}\t{width}\t{}\t{}\tok\t{}",
                 sample.name,
                 mode,
-                expected.label(),
                 inline.lines().len(),
                 columns(&inline),
-                if expected == RenderEngine::Limu && inline.clipped().is_some() {
+                if inline.clipped().is_some() {
                     "clipped"
                 } else if inline.lines().len() <= overview::OVERVIEW_ROW_BUDGET {
                     "none"
@@ -207,111 +195,24 @@ fn all_samples_render_at_all_widths_with_their_labels() {
 
 #[test]
 #[ignore = "release acceptance; run with --release -- --ignored --nocapture"]
-fn previously_rejected_diagrams_route_to_limu_and_unsupported_sources_fall_back() {
-    let policy = EnginePolicy::defaults();
-    for (name, source, mode) in [
+fn upper_case_headers_keep_the_same_inline_layout() {
+    for (source, canonical, mode) in [
         (
-            "pie",
-            include_str!("../src/mermaid/testdata/pie.mmd"),
-            DiagramMode::Pie,
-        ),
-        (
-            "gantt",
-            include_str!("../src/mermaid/testdata/gantt.mmd"),
-            DiagramMode::Gantt,
-        ),
-        (
-            "xychart",
-            include_str!("../src/mermaid/testdata/xychart.mmd"),
-            DiagramMode::XyChart,
-        ),
-        (
-            "gitgraph",
-            include_str!("../src/mermaid/testdata/gitgraph.mmd"),
-            DiagramMode::GitGraph,
-        ),
-        (
-            "sankey",
-            include_str!("../src/mermaid/testdata/sankey.mmd"),
-            DiagramMode::Sankey,
-        ),
-        (
-            "packet",
-            include_str!("../src/mermaid/testdata/packet.mmd"),
-            DiagramMode::Packet,
-        ),
-        (
-            "radar",
-            include_str!("../src/mermaid/testdata/radar.mmd"),
-            DiagramMode::Radar,
-        ),
-        (
-            "treeView",
-            include_str!("../src/mermaid/testdata/treeview.mmd"),
-            DiagramMode::TreeView,
-        ),
-    ] {
-        assert_eq!(
-            policy.engine_for(mode),
-            RenderEngine::Limu,
-            "{name} 默认由 limu 绘制"
-        );
-        assert_eq!(
-            policy.detect_mode(source, true),
-            mode,
-            "{name} 识图不得退回 SourceOnly"
-        );
-        let inline = policy
-            .render_inline(source, mode, 80)
-            .unwrap_or_else(|error| panic!("{name} limu @80 渲染失败: {error}"));
-        assert_eq!(inline.engine(), RenderEngine::Limu);
-        assert!(!inline.lines().is_empty(), "{name} limu 输出为空");
-        let rollback = EnginePolicy::defaults().with_override(mode, RenderEngine::MermaidText);
-        assert_eq!(rollback.engine_for(mode), RenderEngine::MermaidText);
-        // radar/treeView 是 limu-only 图型，回退到 mermaid-text 时按契约只展示源码；
-        // 其余 6 类仍保留原图型并走 mermaid-text 的旧路径。
-        let expected_rollback_mode = if matches!(mode, DiagramMode::Radar | DiagramMode::TreeView) {
-            DiagramMode::SourceOnly
-        } else {
-            mode
-        };
-        assert_eq!(
-            rollback.detect_mode(source, true),
-            expected_rollback_mode,
-            "{name} 显式回退时的识图结果"
-        );
-    }
-    // 真正未支持场景：limu detector 大小写敏感导致 parse 报 Unsupported，分派层
-    // 回退一次 mermaid-text；输出必须与全 mermaid-text 基线逐字节相同。
-    let text_only = EnginePolicy::mermaid_text_only();
-    for (name, source, mode) in [
-        (
-            "uppercase-flowchart",
             "FLOWCHART LR\nA-->B\n",
+            "flowchart LR\nA-->B\n",
             DiagramMode::Flowchart,
         ),
         (
-            "uppercase-sequence",
             "SEQUENCEDIAGRAM\nA->>B: hi\n",
+            "sequenceDiagram\nA->>B: hi\n",
             DiagramMode::Sequence,
         ),
     ] {
-        assert_eq!(policy.engine_for(mode), RenderEngine::Limu);
-        assert_eq!(
-            policy
-                .render_inline(source, mode, 80)
-                .unwrap_or_else(|error| panic!("{name} 回退失败: {error}")),
-            text_only
-                .render_inline(source, mode, 80)
-                .unwrap_or_else(|error| panic!("{name} 基线失败: {error}")),
-            "{name} 的回退输出必须与基线逐字节相同"
-        );
+        assert_eq!(engine::detect_mode(source, true), mode);
+        let actual = engine::render_inline(source, mode, 80).expect("uppercase header");
+        let expected = engine::render_inline(canonical, mode, 80).expect("canonical header");
+        assert_eq!(actual.lines(), expected.lines(), "{mode:?}");
     }
-    assert_eq!(
-        policy.engine_for(DiagramMode::SourceOnly),
-        RenderEngine::MermaidText,
-        "未知图型仍由 mermaid-text 兜底"
-    );
 }
 
 #[test]
@@ -350,7 +251,7 @@ fn flowchart_relationships_are_fully_preserved() {
 
 #[test]
 #[ignore = "release acceptance; run with --release -- --ignored --nocapture"]
-fn new_flowchart_samples_keep_every_declared_edge() {
+fn flowchart_samples_keep_every_declared_edge() {
     use peri_tui_components::mermaid::stream::strip_frontmatter;
 
     // (文件名, 源码, 期望端点序列)。
@@ -402,8 +303,9 @@ fn new_flowchart_samples_keep_every_declared_edge() {
         ),
     ];
     for (name, source, endpoints) in cases {
-        let graph = mermaid_text::parser::parse(strip_frontmatter(source))
-            .unwrap_or_else(|error| panic!("{name} 解析失败: {error}"));
+        let diagram = limu::parse(strip_frontmatter(source), &limu::ParseOptions::default())
+            .unwrap_or_else(|error| panic!("{name} 解析失败: {error:?}"));
+        let graph = diagram.flowchart().expect("flowchart model");
         let declared: Vec<(&str, &str)> = graph
             .edges
             .iter()
@@ -426,8 +328,9 @@ fn new_flowchart_samples_keep_every_declared_edge() {
     }
     // 自环与反向边：端点相同 / 方向相反都由上面的端点序列钉住；这里再核对标签。
     let semicolon = include_str!("../src/mermaid/testdata/flow_edge_label_semicolon.mmd");
-    let graph =
-        mermaid_text::parser::parse(strip_frontmatter(semicolon)).expect("semicolon sample");
+    let diagram = limu::parse(strip_frontmatter(semicolon), &limu::ParseOptions::default())
+        .expect("semicolon sample");
+    let graph = diagram.flowchart().expect("flowchart model");
     assert_eq!(
         graph.edges[0].label.as_deref(),
         Some("标签;含分号"),
@@ -444,10 +347,7 @@ fn block_keeps_its_labels_edges_and_declared_nesting_levels() {
         3,
         "样例声明 3 层 block（外层 + 两层嵌套）"
     );
-    let policy = EnginePolicy::defaults();
-    let full = policy
-        .render_full(source, DiagramMode::Block, 80)
-        .expect("block full");
+    let full = engine::render_full(source, DiagramMode::Block, 80).expect("block full");
     let text = full.lines().join("\n");
     for label in [
         "请求入口",
@@ -471,18 +371,13 @@ fn block_keeps_its_labels_edges_and_declared_nesting_levels() {
 #[ignore = "release acceptance; run with --release -- --ignored --nocapture"]
 fn dense_inline_prefers_the_overview_and_the_detail_full_keeps_the_graph() {
     let dense = include_str!("../src/mermaid/testdata/dense.mmd");
-    let policy = EnginePolicy::defaults();
-    let inline = policy
-        .render_inline(dense, DiagramMode::Flowchart, 40)
-        .expect("dense inline");
+    let inline = engine::render_inline(dense, DiagramMode::Flowchart, 40).expect("dense inline");
     assert!(inline.lines().len() <= overview::OVERVIEW_ROW_BUDGET);
     let text = inline.lines().join("\n");
     assert!(text.contains("144") && text.contains("175") && text.contains("12"));
     assert!(text.contains("156"), "组内边总数: {text}");
 
-    let full = policy
-        .render_full(dense, DiagramMode::Flowchart, 120)
-        .expect("dense full");
+    let full = engine::render_full(dense, DiagramMode::Flowchart, 120).expect("dense full");
     assert!(full.lines().len() > inline.lines().len());
     println!(
         "dense full @120: {} lines, {} columns, clipped={:?}",
@@ -492,11 +387,10 @@ fn dense_inline_prefers_the_overview_and_the_detail_full_keeps_the_graph() {
     );
 }
 
-/// 预览状态机与引擎策略一致：默认策略下首批 limu 图型产生 Frame。
 #[test]
 #[ignore = "release acceptance; run with --release -- --ignored --nocapture"]
-fn preview_engine_uses_the_production_defaults() {
-    let mut engine = PreviewEngine::with_policy(EnginePolicy::defaults());
+fn preview_engine_publishes_the_final_sequence_frame() {
+    let mut engine = PreviewEngine::new();
     let sequence = peri_tui_components::mermaid::fence::MermaidFence {
         kind: peri_tui_components::mermaid::fence::FenceKind::Backtick,
         marker_len: 3,
@@ -525,13 +419,13 @@ fn preview_engine_uses_the_production_defaults() {
     let job = engine
         .take_due(std::time::Instant::now())
         .expect("final job is due");
-    assert_eq!(job.engine, RenderEngine::Limu);
-    let result = engine::render_final_with(job.engine, job.source.as_str(), job.mode, job.width)
-        .expect("sequence renders");
+    assert_eq!(job.mode, DiagramMode::Sequence);
+    let result =
+        engine::render_final(job.source.as_str(), job.mode, job.width).expect("sequence renders");
     assert!(engine.complete(job, Ok(result), std::time::Instant::now()));
     match engine.peek(&key, &sequence, 80).content {
-        PreviewContent::Frame { lines, engine, .. } => {
-            assert_eq!(engine, RenderEngine::Limu);
+        PreviewContent::Frame { lines, .. } => {
+            assert!(!lines.is_empty());
             assert!(lines.len() <= overview::OVERVIEW_ROW_BUDGET);
         }
         PreviewContent::Source => panic!("expected a limu frame"),
