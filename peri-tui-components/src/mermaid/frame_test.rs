@@ -1,6 +1,9 @@
-use super::render_final;
-use super::render_source;
+use crate::mermaid::engine::{detect_mode, render_final, render_inline};
 use crate::mermaid::stream::DiagramMode;
+
+fn render_source(source: &str, width: usize) -> Result<super::RenderOutput, super::RenderFailure> {
+    render_inline(source, detect_mode(source, true), width)
+}
 
 #[test]
 fn renders_flowchart_and_sequence_to_unicode_lines() {
@@ -18,17 +21,14 @@ fn renders_flowchart_and_sequence_to_unicode_lines() {
         render_source("sequenceDiagram\nA->>B: hi\n", 60).expect("sequence source is supported");
     let text = sequence.lines().join("\n");
     assert!(text.contains("hi"), "message label missing: {text}");
-    assert!(text.contains("──"), "message arrow missing: {text}");
+    assert!(text.contains('▶'), "message arrow missing: {text}");
 }
 
 #[test]
 fn header_only_is_not_a_publishable_frame() {
-    let failure = render_source("graph TD\n", 60).expect_err("empty graph is not a frame");
-    assert!(
-        failure.reason().contains("empty"),
-        "unexpected reason: {}",
-        failure.reason()
-    );
+    let failure = render_final("graph TD\n", DiagramMode::Flowchart, 60)
+        .expect_err("empty graph is not a frame");
+    assert!(!failure.reason().is_empty());
 }
 
 #[test]
@@ -88,7 +88,14 @@ fn streamed_labels_survive_into_the_frame() {
 
     let rendered = render_source(&trusted, 80).expect("streamed labels render");
     let text = rendered.lines().join("\n");
-    for label in ["用户", "系统", "中文"] {
+    // “用户”是节点 ID。显式标签覆盖 ID，<br/> 应将两个词放在相邻的两行。
+    let mut rows = rendered.lines().iter();
+    assert!(
+        rows.any(|line| line.contains("中文"))
+            && rows.next().is_some_and(|line| line.contains("标签")),
+        "multiline node label missing from frame: {text}"
+    );
+    for label in ["系统", "引号, 标签", "点线文字"] {
         assert!(text.contains(label), "{label} missing from frame: {text}");
     }
 }

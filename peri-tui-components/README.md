@@ -170,14 +170,10 @@ demos. To inspect its monochrome fallback, run
 `NO_COLOR=1 ./dev-tui.sh --story charts --variant heatmap`. The Storybook
 prompts for a larger viewport if a chart would only render its frame.
 
-The single `mermaid` story
-loads its `.mmd` fixtures at compile time and renders all 33 limu-ascii 0.2.2
-diagram types through the same inline engine entry point, at fixed 80- and
-40-column layouts; the page header notes that `mermaid-text` remains only as
-the fallback engine, and the former separate mermaid-text, comparison and
-unsupported pages are merged into this story. Large flowcharts in the host fall
-back to the component's semantic overview; the storybook keeps that path in
-unit tests instead of a static variant.
+The `mermaid` story loads its `.mmd` fixtures at compile time and displays all 33
+diagram types at 80 and 40 columns. It shares the inline limu renderer with the
+host. For large flowcharts, the renderer builds an overview from the parsed graph
+before committing to full layout.
 Try the interactive failure case or inspect a deterministic code review.
 
 ```sh
@@ -254,17 +250,19 @@ style applied to the whole buffer. Both rendering APIs share one implementation.
 | Module | Responsibility |
 | --- | --- |
 | `stream` | confirms complete statements from streamed source |
-| `frame` | lays out a full or trusted prefix with `mermaid-text` |
+| `frame` | carries rendered lines, clipping metadata and bounded errors |
+| `engine` | renders trusted prefixes, final diagrams and full detail views |
+| `limu_backend` | parses and lays out diagrams with limu, then draws them with limu-ascii |
 | `overview` | derives groups, cross-group edges and path summaries for large flowcharts |
 | `layout` | shares geometry by source, exact width, engine version and layout params |
 | `preview` | trusted-prefix state machine, 80 ms commit coalescing, cancellation and version checks |
 | `fence` | fence metadata and stable graph identity (`session + message + open_start`) |
 
 The component's Markdown parser scans the original CommonMark fences with
-`pulldown-cmark` 0.12; `mermaid-text = "=0.58.0"` handles diagram layout. The
+`pulldown-cmark` 0.12. The
 application chooses widths from its viewport, dispatches due jobs to its
 background worker, colors/wraps lines and owns panels, focus and i18n. The worker
-executes `render_source`/`render_final` and returns the result through
+executes `engine::render_inline` or `engine::render_final` and returns the result through
 `PreviewEngine::complete`; only results matching session, graph, prefix version
 and layout params are published. The Mermaid pipeline declares no globals,
 threads or timers.

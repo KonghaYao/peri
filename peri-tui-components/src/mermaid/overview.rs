@@ -1,25 +1,23 @@
-//! 第 4 部分：大图语义概览。
+//! 从 limu 布局前的流程图模型生成语义概览。
 //!
 //! 概览只引用原图的有向边，不按节点顺序补连线；完整图与源码始终保留在详情。
 //! 分组关系按 `node_to_subgraph()` 的**最内层**归属计算，嵌套组单独列出，
 //! 未归组节点使用节点标签作为端点。
 //!
-//! PR3 边界：语义概览只服务 flowchart。limu 0.2.1 的 `Scene` 没有边端点与父子组，
-//! 从几何或边 id 反解不可靠，因此 sequence/block 等非 flowchart 的 limu 帧不做
-//! 语义概览，超行时由 `engine.rs` 裁剪为前 20 行 + `Clipped` 提示。只有在 limu
-//! 公开只读语义视图、出现「mermaid-text 解析失败但 limu 能画且必须给概览」的
-//! 真实语法、或第二批图型要求概览时才重启 Peri 侧语义层。
+//! 内联预览与布局共用同一次解析。详情页可独立构建概览，无需先排版整个场景。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use limu::flowchart::Flowchart;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use mermaid_text::{Graph, parser};
+use super::limu_backend::{LimuBudget, parse_diagram};
+use super::stream::{self, DiagramMode};
 
-/// 概览一次最多展示的里程碑数量；超过时仍保留首尾并均分取样。
 /// 概览默认行预算：对应 40×24 内容区扣除标题后的 21 行。
 pub const OVERVIEW_ROW_BUDGET: usize = 21;
 
+/// 概览一次最多展示的里程碑数量；超过时仍保留首尾并均分取样。
 const MAX_MILESTONES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,49 +503,60 @@ fn fit(line: &str, width: usize) -> String {
 
 pub fn build(source: &str) -> Result<Overview, OverviewError> {
     let overview = build_unchecked(source)?;
-    if let Err(reason) =
-        super::stream::validate_final(source, super::stream::DiagramMode::Flowchart)
-    {
+    if let Err(reason) = stream::validate_final(source, DiagramMode::Flowchart) {
         return Err(OverviewError::Parse(one_line(&reason)));
     }
     Ok(overview)
 }
 
-/// 流式可信前缀可能还没有真实闭合的围栏，但语句本身已经完整；预览排版
-/// 只需要可解析的 Graph，不重复做终稿作用域验收。
-///
-/// 带 YAML frontmatter 的图先去掉头部再判断/解析：否则首个非空行是 `---`，
-/// 概览会以「没有语义概览」失败，消息区失去大图门控。
+/// 从源码独立生成概览，跳过终稿作用域检查。已有解析结果时使用 `from_diagram`。
 pub fn build_unchecked(source: &str) -> Result<Overview, OverviewError> {
-    let source = super::stream::strip_frontmatter(source);
-    let keyword = source
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("%%"))
-        .and_then(|line| line.split_whitespace().next())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(keyword.as_str(), "graph" | "flowchart") {
-        return Err(OverviewError::Unsupported(format!(
-            "diagram type '{keyword}' has no semantic overview"
-        )));
+    if stream::detect_mode(source, true) != DiagramMode::Flowchart {
+        return Err(OverviewError::Unsupported(
+            "diagram type has no semantic overview".to_string(),
+        ));
     }
-    let graph = parser::parse(source)
+    let source = stream::strip_frontmatter(source);
+    // 详情页在 UI 线程直接解析，独立于预览线程的 panic 保护。
+    let diagram = std::panic::catch_unwind(|| parse_diagram(source, LimuBudget::default()))
+        .map_err(|_| {
+            tracing::error!(target: "mermaid", "limu overview parse panicked");
+            OverviewError::Parse("limu 解析流程图时发生异常".to_string())
+        })?
         .map_err(|error| OverviewError::Parse(one_line(&error.to_string())))?;
-    Ok(Overview::from_graph(&graph))
+    from_diagram(&diagram).ok_or_else(|| {
+        OverviewError::Unsupported("diagram type has no semantic overview".to_string())
+    })
+}
+
+pub(crate) fn from_diagram(diagram: &limu::Diagram) -> Option<Overview> {
+    // 泳道图也暴露 flowchart 模型，但它的分区和方向仍由完整布局展示。
+    if diagram.diagram_type() != limu::DiagramType::Flowchart {
+        return None;
+    }
+    diagram.flowchart().map(Overview::from_graph)
 }
 
 impl Overview {
-    fn from_graph(graph: &Graph) -> Self {
+    fn from_graph(graph: &Flowchart) -> Self {
         let labels: HashMap<String, String> = graph
             .nodes
             .iter()
             .map(|node| (node.id.clone(), clean_label(&node.label)))
             .collect();
-        let mut groups = Vec::new();
-        for subgraph in &graph.subgraphs {
-            collect_groups(graph, subgraph, 0, None, &mut groups);
-        }
+        let mut groups: Vec<Group> = graph
+            .subgraphs
+            .iter()
+            .map(|subgraph| Group {
+                id: subgraph.id.clone(),
+                label: clean_label(&subgraph.label),
+                depth: subgraph.depth,
+                parent: subgraph.parent.clone(),
+                node_ids: subgraph.node_ids.clone(),
+                child_ids: subgraph.subgraph_ids.clone(),
+                intra_edges: Vec::new(),
+            })
+            .collect();
         let group_labels: HashMap<String, String> = groups
             .iter()
             .map(|group| (group.id.clone(), group.label.clone()))
@@ -598,10 +607,7 @@ impl Overview {
             .nodes
             .iter()
             .filter(|node| !node_to_group.contains_key(&node.id))
-            .map(|node| Endpoint {
-                id: node.id.clone(),
-                label: node.label.clone(),
-            })
+            .map(|node| endpoint(&node.id, &labels, &group_labels))
             .collect();
 
         let path = if graph.subgraphs.is_empty() {
@@ -625,48 +631,16 @@ impl Overview {
     }
 }
 
-fn collect_groups(
-    graph: &Graph,
-    subgraph: &mermaid_text::types::Subgraph,
-    depth: usize,
-    parent: Option<&str>,
-    out: &mut Vec<Group>,
-) {
-    if out.iter().any(|group| group.id == subgraph.id) {
-        return;
-    }
-    out.push(Group {
-        id: subgraph.id.clone(),
-        label: strip_quotes(&subgraph.label),
-        depth,
-        parent: parent.map(str::to_string),
-        node_ids: subgraph.node_ids.clone(),
-        child_ids: subgraph.subgraph_ids.clone(),
-        intra_edges: Vec::new(),
-    });
-    for child_id in &subgraph.subgraph_ids {
-        if let Some(child) = graph.find_subgraph(child_id) {
-            collect_groups(graph, child, depth + 1, Some(&subgraph.id), out);
-        }
-    }
-}
-
-fn strip_quotes(label: &str) -> String {
-    let trimmed = label.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or(trimmed);
-    clean_label(unquoted)
-}
-
-/// 概览是单行字符摘要：节点/边标签里的换行（`<br/>` 解析结果）折成空格。
+/// limu 已解码实体并去掉语法引号，保留的换行标记在概览中折成空格。
 fn clean_label(label: &str) -> String {
-    label
-        .replace(['\n', '\r'], " ")
-        .trim()
-        .trim_matches('"')
-        .to_string()
+    let mut line = label.trim().replace(['\n', '\r'], " ");
+    if line.contains("<br") {
+        line = line
+            .replace("<br>", " ")
+            .replace("<br/>", " ")
+            .replace("<br />", " ");
+    }
+    line
 }
 
 fn endpoint_group(
@@ -695,7 +669,7 @@ fn endpoint(
     }
 }
 
-fn build_path_plan(graph: &Graph, all_edges: &[Relation]) -> PathPlan {
+fn build_path_plan(graph: &Flowchart, all_edges: &[Relation]) -> PathPlan {
     let mut outgoing: HashMap<&str, Vec<&Relation>> = HashMap::new();
     let mut indegree: HashMap<&str, usize> = HashMap::new();
     for edge in all_edges {

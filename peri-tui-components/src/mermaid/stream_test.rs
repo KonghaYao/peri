@@ -3,7 +3,7 @@ use super::MermaidStream;
 use super::StreamUpdate;
 use super::{detect_mode, strip_frontmatter};
 
-use crate::mermaid::frame::render_source;
+use crate::mermaid::engine::render_inline;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
@@ -168,7 +168,7 @@ fn incomplete_sequence_message_never_becomes_a_participant() {
     );
     assert!(!completed.trusted.contains("> 系统"));
 
-    let participants_only = render_source(&participants_trusted, 60)
+    let participants_only = render_inline(&participants_trusted, DiagramMode::Sequence, 60)
         .expect("participant-only prefix renders")
         .lines()
         .join("\n");
@@ -464,7 +464,7 @@ fn block_and_block_beta_are_recognized_without_streaming() {
 
 /// 13 类新增 limu 图型：关键字按 limu 0.2.2 detect 实际接受的首行。
 #[test]
-fn limu_only_diagrams_are_recognized_by_their_keywords() {
+fn additional_diagrams_are_recognized_by_their_keywords() {
     for (header, expected) in [
         ("kanban\n", DiagramMode::Kanban),
         ("C4Context\n", DiagramMode::C4),
@@ -500,7 +500,7 @@ fn limu_only_diagrams_are_recognized_by_their_keywords() {
 }
 
 #[test]
-fn limu_only_keywords_keep_their_source_only_case_variants() {
+fn strict_keywords_keep_their_source_only_case_variants() {
     // limu 0.2.2 的 detector 大小写敏感；这些输入在识别改宽之前只展示源码。
     for header in [
         "KANBAN\n",

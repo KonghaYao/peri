@@ -1,7 +1,5 @@
-//! 设计 §6 A4：flowchart 的语义结构在两个后端之间保持一致。
-//!
-//! mermaid-text `Graph` 派生的概览计数（节点 / 边 / 分组）与 limu `Scene` 的
-//! 条目计数逐项对照。只覆盖 flowchart：非 flowchart 没有 mermaid-text 语义概览。
+//! 对照原始流图的语义概览与 limu 完整布局，核对样图里的节点、边和分组。
+//! 折叠分组会改变场景里的可见元素，这里只使用未折叠的样图。
 //!
 //! 运行：
 //!
@@ -35,10 +33,10 @@ const SAMPLES: &[(&str, &str)] = &[
     sample!("flow_wide_lr.mmd"),
 ];
 
-/// mermaid-text `Graph`：概览计数直接来自解析器结果。
-fn mermaid_text_counts(source: &str) -> (usize, usize, usize) {
+/// 概览计数来自布局前的语义模型。
+fn overview_counts(source: &str) -> (usize, usize, usize) {
     let overview = overview::build_unchecked(source)
-        .unwrap_or_else(|error| panic!("mermaid-text overview: {}", error.reason()));
+        .unwrap_or_else(|error| panic!("flowchart overview: {}", error.reason()));
     (
         overview.node_count,
         overview.edge_count,
@@ -47,7 +45,7 @@ fn mermaid_text_counts(source: &str) -> (usize, usize, usize) {
 }
 
 /// limu `Scene`：节点、边、分组按条目种类计数。
-fn limu_counts(source: &str) -> (usize, usize, usize) {
+fn scene_counts(source: &str) -> (usize, usize, usize) {
     let scene = limu_backend::layout_scene(strip_frontmatter(source), 80, LimuBudget::default())
         .expect("limu lays out the flowchart");
     let mut counts = (0, 0, 0);
@@ -63,15 +61,15 @@ fn limu_counts(source: &str) -> (usize, usize, usize) {
 }
 
 #[test]
-#[ignore = "A4 parity oracle; run with --release --test overview_parity_test -- --ignored --nocapture"]
-fn flowchart_structure_counts_match_between_backends() {
+#[ignore = "overview and scene counts; run with --release --test overview_parity_test -- --ignored --nocapture"]
+fn flowchart_structure_counts_match_between_overview_and_scene() {
     for (name, source) in SAMPLES {
-        let text = mermaid_text_counts(source);
-        let limu = limu_counts(source);
-        println!("{name}: mermaid-text={text:?} limu={limu:?}");
+        let counts = overview_counts(source);
+        let scene = scene_counts(source);
+        println!("{name}: overview={counts:?} scene={scene:?}");
         assert_eq!(
-            text, limu,
-            "{name} 的两个后端结构计数不一致（节点 / 边 / 分组）"
+            counts, scene,
+            "{name} 的概览与完整布局结构计数不一致（节点 / 边 / 分组）"
         );
     }
 }

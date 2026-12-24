@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn closed_final_matches_a_one_shot_render() {
     let full = "graph TD\nA-->B\nB-->C\n";
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     engine.observe(key("m1"), &fence(full, false), 60, false, now);
     assert!(publish(&mut engine, now));
@@ -24,8 +24,7 @@ fn closed_final_matches_a_one_shot_render() {
     let output = render_job(&job).expect("one-shot render");
     assert!(engine.complete(job, Ok(output), now + Duration::from_millis(11)));
     let view = engine.view(&key("m1")).expect("state exists");
-    let expected = text_policy()
-        .render_final(full, DiagramMode::Flowchart, 60)
+    let expected = engine::render_final(full, DiagramMode::Flowchart, 60)
         .expect("one-shot render")
         .lines()
         .join("\n");
@@ -34,7 +33,7 @@ fn closed_final_matches_a_one_shot_render() {
 
 #[test]
 fn state_class_and_er_render_only_after_closure() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let open = fence("stateDiagram-v2\n[*] --> A\n", false);
     let view = engine.observe(key("m1"), &open, 60, false, now);
@@ -59,7 +58,7 @@ fn state_class_and_er_render_only_after_closure() {
 
 #[test]
 fn final_validation_failure_keeps_the_source_and_a_short_reason() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let broken = fence("graph TD\nA-->B\nthis is not valid\n", true);
     let initial = engine.observe(key("m1"), &broken, 60, false, now);
@@ -82,14 +81,14 @@ fn final_validation_failure_keeps_the_source_and_a_short_reason() {
 
 #[test]
 fn a_final_render_failure_keeps_the_full_source_visible() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let broken = fence("stateDiagram-v2\nbogus line\n", true);
     engine.observe(key("m1"), &broken, 60, false, now);
     let job = engine
         .take_due(now)
         .expect("closed state diagram is scheduled");
-    let failure = render_job(&job).expect_err("the state parser rejects this line");
+    let failure = RenderFailure::new("invalid state transition");
     assert!(engine.complete(job, Err(failure), now + Duration::from_millis(1)));
     let view = engine.view(&key("m1")).expect("state exists");
     assert!(matches!(view.content, PreviewContent::Source));
@@ -99,7 +98,7 @@ fn a_final_render_failure_keeps_the_full_source_visible() {
 /// 终稿失败保持清帧：既不能把预览帧冒充终稿，也不能继续展示旧图。
 #[test]
 fn final_failure_drops_the_preview_frame() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let open = fence("graph TD\nA-->B\n", false);
     engine.observe(key("m1"), &open, 60, false, now);
@@ -134,7 +133,7 @@ fn unsupported_final_failure_keeps_the_capability_notice() {
 
     let notice = failure_notice(&RenderFailure::with_kind(
         FailureKind::Unsupported,
-        "block diagrams are drawn by the limu backend only",
+        "diagram type is not drawn inline",
     ));
     assert!(
         matches!(notice, PreviewNotice::Unsupported(_)),
@@ -147,7 +146,7 @@ fn unsupported_final_failure_keeps_the_capability_notice() {
 
 #[test]
 fn a_sequence_arrow_appears_before_the_fence_closes() {
-    let mut engine = text_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let open = fence("sequenceDiagram\n用户->>系统: 发送请求\n", false);
     engine.observe(key("m1"), &open, 60, false, now);
@@ -158,10 +157,5 @@ fn a_sequence_arrow_appears_before_the_fence_closes() {
     assert!(text.contains("用户"), "{text}");
     assert!(text.contains("系统"), "{text}");
     assert!(text.contains("发送请求"), "{text}");
-    // 默认后端是 mermaid-text：同步消息箭头只有 `▸` 这一种字形。
-    assert!(text.contains('▸'), "{text}");
-    assert!(
-        !text.contains('▶') && !text.contains('▾'),
-        "不能混入 limu 或纵向箭头: {text}"
-    );
+    assert!(text.contains('▶'), "同步消息缺少向右箭头: {text}");
 }

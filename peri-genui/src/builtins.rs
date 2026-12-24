@@ -1,6 +1,7 @@
+mod root_collation;
+
 use std::cmp::Ordering;
 
-use icu_collator::{options::CollatorOptions, Collator};
 use serde_json::{Number, Value};
 
 use crate::EvalError;
@@ -179,9 +180,8 @@ pub(crate) fn evaluate(name: &str, args: &[Value]) -> Result<Value, EvalError> {
             if !arg(0).is_array() {
                 return Ok(arg(0).clone());
             }
-            // ICU 使用固定根排序规则，避免宿主 locale 令相同程序产生不同结果。
-            let collator = Collator::try_new(Default::default(), CollatorOptions::default())
-                .map_err(|e| EvalError::runtime(e.to_string()))?;
+            let collator = root_collation::collator().map_err(|e| EvalError::runtime(e.to_string()))?;
+            let collator = collator.as_borrowed();
             let path = js_string(arg(1));
             let desc = js_string(arg(2)) == "desc";
             let mut values = array.to_vec();

@@ -317,7 +317,6 @@ fn failed_final_shows_reason_and_view_source() {
 #[serial_test::serial]
 fn block_diagram_renders_after_closure() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     crate::i18n::init(Some("en"));
     let scope = PreviewScope::for_bubble("session", Some("msg-block"), None, 14);
     let closed = segment("```mermaid\nblock-beta\n A B\n```");
@@ -481,7 +480,6 @@ fn bar_text(line: &Line<'static>) -> String {
 #[serial_test::serial]
 fn wide_block_diagram_clips_to_the_viewport_and_shows_a_bar() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     crate::i18n::init(Some("en"));
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-wide"), None, 71);
@@ -530,7 +528,6 @@ fn normal_width_diagram_keeps_todays_layout_without_a_bar() {
 #[serial_test::serial]
 fn horizontal_offset_slices_the_frame_and_survives_rerender() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-scroll"), None, 73);
     let key = scope.key(segment.fence.open_start);
@@ -544,7 +541,6 @@ fn horizontal_offset_slices_the_frame_and_survives_rerender() {
         view.viewport,
         view.viewport + view.max_offset,
         view.layout_width,
-        view.offset_policy
     ));
     let after = display_lines(
         &segment,
@@ -574,7 +570,6 @@ fn horizontal_offset_slices_the_frame_and_survives_rerender() {
 #[serial_test::serial]
 fn narrow_viewport_reaches_the_rightmost_column() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-narrow-right"), None, 78);
     let key = scope.key(segment.fence.open_start);
@@ -587,7 +582,6 @@ fn narrow_viewport_reaches_the_rightmost_column() {
         view.viewport,
         content,
         view.layout_width,
-        view.offset_policy
     ));
     let panned = display_lines(
         &segment,
@@ -599,13 +593,12 @@ fn narrow_viewport_reaches_the_rightmost_column() {
     );
 
     // 右侧关键列可达：最宽行的末端窗口完整出现。
-    let full = crate::kit::mermaid::policy()
-        .render_inline(
-            WIDE_BLOCK_SOURCE,
-            peri_tui_components::mermaid::stream::DiagramMode::Block,
-            40,
-        )
-        .expect("block source renders");
+    let full = crate::kit::mermaid::engine::render_inline(
+        WIDE_BLOCK_SOURCE,
+        peri_tui_components::mermaid::stream::DiagramMode::Block,
+        40,
+    )
+    .expect("block source renders");
     let widest = full
         .lines()
         .iter()
@@ -640,7 +633,6 @@ fn fitting_frame_clears_a_stale_horizontal_offset() {
         layout_bytes: 0,
         layout_width: 60,
         frame_width: columns,
-        engine: peri_tui_components::mermaid::engine::RenderEngine::MermaidText,
         clipped: None,
     };
     let render = |columns: usize| {
@@ -656,14 +648,7 @@ fn fitting_frame_clears_a_stale_horizontal_offset() {
     };
 
     let left = line_text(&render(120).lines[0]);
-    assert!(crate::kit::mermaid::scroll_h(
-        &key,
-        40,
-        60,
-        120,
-        60,
-        crate::kit::mermaid::OffsetPolicy::Keep
-    ));
+    assert!(crate::kit::mermaid::scroll_h(&key, 40, 60, 120, 60));
     assert_ne!(
         line_text(&render(120).lines[0]),
         left,
@@ -684,7 +669,6 @@ fn fitting_frame_clears_a_stale_horizontal_offset() {
 #[serial_test::serial]
 fn resize_to_a_fitting_width_clears_the_limu_offset() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-resize"), None, 74);
     let key = scope.key(segment.fence.open_start);
@@ -698,7 +682,6 @@ fn resize_to_a_fitting_width_clears_the_limu_offset() {
         view.viewport,
         content,
         view.layout_width,
-        view.offset_policy
     ));
     // limu 在请求列宽变化时归零；120 列又能整体放下，条随之消失。
     let wider = display_lines(
@@ -729,7 +712,6 @@ fn resize_to_a_fitting_width_clears_the_limu_offset() {
             narrow_view.viewport,
             narrow_view.viewport + narrow_view.max_offset,
             narrow_view.layout_width,
-            narrow_view.offset_policy,
         ),
         0,
         "limu 重排后从最左列开始"
@@ -737,13 +719,13 @@ fn resize_to_a_fitting_width_clears_the_limu_offset() {
     assert_ne!(first_at_wide, "", "120 列下帧仍在（只是不再溢出）");
 }
 
-/// mermaid-text 的方向稳定：请求列宽变化时保留阅读列，只按新上界 clamp。
+/// 即使新旧帧都溢出，重排也必须清空原来的阅读列。
 #[test]
 #[serial_test::serial]
-fn mermaid_text_reflow_keeps_the_reading_column() {
+fn reflow_clears_the_reading_column_while_both_frames_overflow() {
     crate::kit::mermaid::reset_for_test();
     let segment = segment("```mermaid\nstateDiagram-v2\n[*] --> A\n```");
-    let scope = PreviewScope::for_bubble("session", Some("msg-mt-reflow"), None, 76);
+    let scope = PreviewScope::for_bubble("session", Some("msg-reflow"), None, 76);
     let key = scope.key(segment.fence.open_start);
     let frame = |layout_width: usize| crate::kit::mermaid::preview::PreviewContent::Frame {
         lines: Arc::new(vec![
@@ -755,7 +737,6 @@ fn mermaid_text_reflow_keeps_the_reading_column() {
         layout_bytes: 0,
         layout_width,
         frame_width: 120,
-        engine: peri_tui_components::mermaid::engine::RenderEngine::MermaidText,
         clipped: None,
     };
     let render = |layout_width: usize| {
@@ -771,21 +752,9 @@ fn mermaid_text_reflow_keeps_the_reading_column() {
     };
 
     let left = line_text(&render(60).lines[0]);
-    assert!(crate::kit::mermaid::scroll_h(
-        &key,
-        40,
-        60,
-        120,
-        60,
-        crate::kit::mermaid::OffsetPolicy::Keep
-    ));
+    assert!(crate::kit::mermaid::scroll_h(&key, 40, 60, 120, 60));
     let scrolled = line_text(&render(60).lines[0]);
     assert_ne!(scrolled, left);
 
-    // 新排版世代（40 列）仍保留阅读列。
-    assert_eq!(
-        line_text(&render(40).lines[0]),
-        scrolled,
-        "mermaid-text 不应因重排回到最左列"
-    );
+    assert_eq!(line_text(&render(40).lines[0]), left, "重排后回到最左列");
 }

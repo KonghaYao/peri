@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use crate::mermaid::engine::RenderEngine;
 use crate::mermaid::frame::{FailureKind, RenderFailure};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +54,6 @@ pub enum PreviewContent {
         layout_width: usize,
         /// 帧的最大显示列宽（CJK 按两列），横向滚动上界。
         frame_width: usize,
-        /// 帧内容的实际生产者；limu 回退 mermaid-text 时按 mermaid-text 处理。
-        engine: RenderEngine,
         /// 裁剪前的总行数；`None` 表示帧完整。
         clipped: Option<usize>,
     },

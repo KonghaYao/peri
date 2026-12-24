@@ -216,6 +216,38 @@ fn nested_groups_ungrouped_self_loops_and_parallel_edges_are_preserved() {
 }
 
 #[test]
+fn parsed_overview_keeps_collapsed_members_and_parallel_edges_before_layout() {
+    let source = r#"flowchart LR
+  subgraph SG["Group"]
+    A["Read<br/>input"] --> B["Write"]
+  end
+  SG@{ view: collapsed }
+  A --> C
+  A --> C
+"#;
+    let diagram = limu::parse(source, &limu::ParseOptions::default()).expect("flowchart");
+    let overview = overview::from_diagram(&diagram).expect("flowchart model");
+    assert_eq!(overview, overview::build_unchecked(source).unwrap());
+    assert_eq!(overview.node_count, 3);
+    assert_eq!(overview.groups[0].intra_edges.len(), 1);
+    assert_eq!(overview.cross_edges.len(), 2);
+    for edge in &overview.cross_edges {
+        assert_eq!(edge.from.id, "A");
+        assert_eq!(edge.from.label, "Read input");
+        assert_eq!(edge.from_group.as_deref(), Some("SG"));
+        assert_eq!(edge.to.id, "C");
+    }
+}
+
+#[test]
+fn swimlane_keeps_its_layout_even_with_a_flowchart_model() {
+    let source = "swimlane-beta LR\n  subgraph Lane[\"Lane one\"]\n    A --> B\n  end\n";
+    let diagram = limu::parse(source, &limu::ParseOptions::default()).expect("swimlane");
+    assert!(diagram.flowchart().is_some());
+    assert!(overview::from_diagram(&diagram).is_none());
+}
+
+#[test]
 fn overview_respects_32_40_80_120_columns_and_both_viewport_heights() {
     for (source, natural_rows) in [
         (COLLABORATION, 10usize),
@@ -292,9 +324,12 @@ fn group_detail_lists_every_intra_edge_with_labels() {
 
 #[test]
 fn full_render_stays_available_for_the_detail_panel() {
+    use crate::mermaid::{engine, stream::DiagramMode};
+
     let overview = overview::build(DENSE).expect("dense parses");
     let compact = overview.lines(40, 21);
-    let full = crate::mermaid::frame::render_full(DENSE, 120).expect("full layout still renders");
+    let full =
+        engine::render_full(DENSE, DiagramMode::Flowchart, 120).expect("full layout still renders");
     assert!(
         full.lines().len() > compact.len(),
         "详情必须能回到比概览更完整的图"

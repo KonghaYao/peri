@@ -142,7 +142,6 @@ impl Harness {
 #[serial_test::serial]
 fn removing_the_tail_keeps_the_bar_row_and_hits() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let source = format!("{STREAMING_WIDE}\n  C[\"still streaming");
     let mut chat = Harness::new_open(&source, 32, EntrySurface::Message);
     let chat_index = chat.layout();
@@ -241,7 +240,6 @@ fn TimelineWithPreviewWorker() -> impl Into<ratatui_kit::prelude::AnyElement<'st
 #[serial_test::serial]
 fn mounted_message_area_paints_the_bar_in_a_real_buffer() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
     let previous_session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
@@ -276,7 +274,6 @@ fn mounted_message_area_paints_the_bar_in_a_real_buffer() {
 #[serial_test::serial]
 fn painted_bar_matches_hit_geometry_and_drags_to_both_ends() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let mut harness = Harness::new(WIDE, 40);
     let index = harness.layout();
     let slot = &harness.caches[0];
@@ -321,13 +318,7 @@ fn painted_bar_matches_hit_geometry_and_drags_to_both_ends() {
     let right_cell = bar.track - 2;
     let grab = bar.grab(right_cell).unwrap_or(bar.thumb_len / 2);
     let press_offset = if bar.grab(right_cell).is_some() {
-        crate::kit::mermaid::h_offset_for(
-            &hit.key,
-            hit.viewport,
-            content,
-            hit.layout_width,
-            hit.offset_policy,
-        )
+        crate::kit::mermaid::h_offset_for(&hit.key, hit.viewport, content, hit.layout_width)
     } else {
         bar.offset_for(right_cell.saturating_sub(grab))
     };
@@ -337,16 +328,9 @@ fn painted_bar_matches_hit_geometry_and_drags_to_both_ends() {
         hit.viewport,
         content,
         hit.layout_width,
-        hit.offset_policy
     ));
     assert_eq!(
-        crate::kit::mermaid::h_offset_for(
-            &hit.key,
-            hit.viewport,
-            content,
-            hit.layout_width,
-            hit.offset_policy,
-        ),
+        crate::kit::mermaid::h_offset_for(&hit.key, hit.viewport, content, hit.layout_width),
         hit.max_offset,
         "按在右端应到达最右列"
     );
@@ -356,16 +340,9 @@ fn painted_bar_matches_hit_geometry_and_drags_to_both_ends() {
         hit.viewport,
         content,
         hit.layout_width,
-        hit.offset_policy
     ));
     assert_eq!(
-        crate::kit::mermaid::h_offset_for(
-            &hit.key,
-            hit.viewport,
-            content,
-            hit.layout_width,
-            hit.offset_policy,
-        ),
+        crate::kit::mermaid::h_offset_for(&hit.key, hit.viewport, content, hit.layout_width),
         0,
         "拖回左端应回到 0"
     );
@@ -375,7 +352,6 @@ fn painted_bar_matches_hit_geometry_and_drags_to_both_ends() {
 #[serial_test::serial]
 fn wheel_and_arrow_steps_share_the_visible_hit_region() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let mut harness = Harness::new(WIDE, 40);
     let index = harness.layout();
     let slot = &harness.caches[0];
@@ -413,17 +389,10 @@ fn wheel_and_arrow_steps_share_the_visible_hit_region() {
             hit.viewport,
             content,
             hit.layout_width,
-            hit.offset_policy,
         );
     }
     assert_eq!(
-        crate::kit::mermaid::h_offset_for(
-            &hit.key,
-            hit.viewport,
-            content,
-            hit.layout_width,
-            hit.offset_policy,
-        ),
+        crate::kit::mermaid::h_offset_for(&hit.key, hit.viewport, content, hit.layout_width),
         hit.max_offset
     );
     for _ in 0..40 {
@@ -433,17 +402,10 @@ fn wheel_and_arrow_steps_share_the_visible_hit_region() {
             hit.viewport,
             content,
             hit.layout_width,
-            hit.offset_policy,
         );
     }
     assert_eq!(
-        crate::kit::mermaid::h_offset_for(
-            &hit.key,
-            hit.viewport,
-            content,
-            hit.layout_width,
-            hit.offset_policy,
-        ),
+        crate::kit::mermaid::h_offset_for(&hit.key, hit.viewport, content, hit.layout_width),
         0
     );
 }
@@ -452,7 +414,6 @@ fn wheel_and_arrow_steps_share_the_visible_hit_region() {
 #[serial_test::serial]
 fn state_survives_history_replay_and_normal_width_has_no_hit() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let mut harness = Harness::new(WIDE, 40);
     let index = harness.layout();
     let view = harness.caches[0].entry.artifacts.mermaid_fences[0]
@@ -468,7 +429,6 @@ fn state_survives_history_replay_and_normal_width_has_no_hit() {
         view.viewport,
         view.viewport + view.max_offset,
         view.layout_width,
-        view.offset_policy
     ));
     let area = Rect::new(0, 0, harness.grid.line_width(), 40);
     let first = build_mermaid_hscroll_hits(&harness.caches, &index, Some(area), 40, 0);
@@ -483,7 +443,6 @@ fn state_survives_history_replay_and_normal_width_has_no_hit() {
             view.viewport,
             view.viewport + view.max_offset,
             view.layout_width,
-            view.offset_policy,
         ),
         kept
     );
@@ -492,13 +451,12 @@ fn state_survives_history_replay_and_normal_width_has_no_hit() {
         .expect("replay wide frame");
     assert_eq!(replay_view.max_offset, view.max_offset, "同一帧几何");
     assert_eq!(replay_view.layout_width, view.layout_width);
-    let full = crate::kit::mermaid::policy()
-        .render_full(
-            WIDE,
-            peri_tui_components::mermaid::stream::DiagramMode::Block,
-            40,
-        )
-        .expect("block full");
+    let full = crate::kit::mermaid::engine::render_full(
+        WIDE,
+        peri_tui_components::mermaid::stream::DiagramMode::Block,
+        40,
+    )
+    .expect("block full");
     let widest = full
         .lines()
         .iter()
@@ -541,7 +499,6 @@ fn state_survives_history_replay_and_normal_width_has_no_hit() {
 #[serial_test::serial]
 fn handler_pan_reaches_the_right_edge_for_wide_frames() {
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let mut harness = Harness::new(WIDE, 40);
     let index = harness.layout();
     let area = Rect::new(0, 0, harness.grid.line_width(), 40);
@@ -555,7 +512,6 @@ fn handler_pan_reaches_the_right_edge_for_wide_frames() {
         hit.viewport,
         hit.max_offset,
         hit.layout_width,
-        hit.offset_policy
     ));
     assert_eq!(
         crate::kit::mermaid::h_offset_for(
@@ -563,7 +519,6 @@ fn handler_pan_reaches_the_right_edge_for_wide_frames() {
             hit.viewport,
             hit.viewport + hit.max_offset,
             hit.layout_width,
-            hit.offset_policy,
         ),
         hit.max_offset,
         "定位必须能到达最右列"
@@ -575,7 +530,6 @@ fn handler_pan_reaches_the_right_edge_for_wide_frames() {
         hit.viewport,
         hit.max_offset,
         hit.layout_width,
-        hit.offset_policy
     ));
     assert!(scroll_step(
         &hit.key,
@@ -583,7 +537,6 @@ fn handler_pan_reaches_the_right_edge_for_wide_frames() {
         hit.viewport,
         hit.max_offset,
         hit.layout_width,
-        hit.offset_policy
     ));
     assert_eq!(
         crate::kit::mermaid::h_offset_for(
@@ -591,7 +544,6 @@ fn handler_pan_reaches_the_right_edge_for_wide_frames() {
             hit.viewport,
             hit.viewport + hit.max_offset,
             hit.layout_width,
-            hit.offset_policy,
         ),
         hit.max_offset,
         "键盘/滚轮步进也必须能到达最右列"
@@ -607,18 +559,11 @@ fn wide_sequence_frame_registers_a_bar_at_narrow_widths() {
         "/../peri-tui-components/src/mermaid/testdata/sequence.mmd"
     ));
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let mut harness = Harness::new(SEQUENCE, 32);
     let index = harness.layout();
     let span = &harness.caches[0].entry.artifacts.mermaid_fences[0];
     let view = span.h_view.expect("32 列放不下 sequence 的 40 列自然宽");
     assert!(view.max_offset > 0);
-    assert_eq!(
-        view.offset_policy,
-        crate::kit::mermaid::OffsetPolicy::ResetOnReflow,
-        "帧由 limu 生产，重排后偏移归零"
-    );
-
     let width = harness.grid.line_width();
     let buffer = render_slot(&harness.caches[0], width);
     let area = Rect::new(0, 0, width, buffer.area.height);
@@ -639,7 +584,6 @@ fn wide_sequence_frame_registers_a_bar_at_narrow_widths() {
         hits[0].viewport,
         hits[0].max_offset,
         hits[0].layout_width,
-        hits[0].offset_policy
     ));
     assert_eq!(
         crate::kit::mermaid::h_offset_for(
@@ -647,7 +591,6 @@ fn wide_sequence_frame_registers_a_bar_at_narrow_widths() {
             hits[0].viewport,
             hits[0].viewport + hits[0].max_offset,
             hits[0].layout_width,
-            hits[0].offset_policy,
         ),
         hits[0].max_offset
     );

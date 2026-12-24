@@ -12,3 +12,5 @@ serde_json.workspace = true
 indexmap.workspace = true
 thiserror.workspace = true
 icu_collator.workspace = true
+icu_normalizer.workspace = true
+icu_provider.workspace = true

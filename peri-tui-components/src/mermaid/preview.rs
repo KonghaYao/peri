@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::fence::{MermaidFence, MermaidFenceKey, MermaidMessageIdentity};
 
-use super::engine::{self, EnginePolicy, RenderEngine};
+use super::engine;
 use super::frame::{FailureKind, RenderFailure, RenderOutput};
 use super::layout::{
     GeometryCache, LayoutKey, LayoutKind, MAX_LAYOUT_OUTPUT_BYTES, MAX_LAYOUT_SOURCE_BYTES,
@@ -43,7 +43,6 @@ pub struct RenderJob {
     pub key: MermaidFenceKey,
     pub kind: JobKind,
     pub mode: DiagramMode,
-    pub engine: RenderEngine,
     pub source: Arc<String>,
     pub width: usize,
     version: u64,
@@ -51,12 +50,8 @@ pub struct RenderJob {
 }
 
 /// 预览状态机。测试可直接用注入的 `Instant` 驱动它，不依赖线程与真实时间。
-///
-/// 构造时对进程策略拍快照（`Copy`）：提交任务、验收结果与图型识别都读同一份，
-/// 不受环境变量在运行期变化影响；测试用 [`Self::with_policy`] 注入显式策略。
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PreviewEngine {
-    policy: EnginePolicy,
     states: HashMap<MermaidFenceKey, FenceState>,
     geometry: GeometryCache,
     message_revisions: HashMap<MermaidMessageIdentity, u64>,
@@ -66,39 +61,10 @@ pub struct PreviewEngine {
     layouts: u64,
 }
 
-impl Default for PreviewEngine {
-    /// 生产默认：启动后第一次调用时读取进程策略。
-    fn default() -> Self {
-        Self::with_policy(engine::policy())
-    }
-}
-
 impl PreviewEngine {
-    /// 生产入口：启动后第一次调用时读取进程策略。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// 显式策略入口：测试与诊断用，隔离宿主环境变量。
-    #[must_use]
-    pub fn with_policy(policy: EnginePolicy) -> Self {
-        Self {
-            policy,
-            states: HashMap::new(),
-            geometry: GeometryCache::default(),
-            message_revisions: HashMap::new(),
-            current_session: None,
-            clock: 0,
-            revision: 0,
-            layouts: 0,
-        }
-    }
-
-    /// 本状态机遵守的引擎策略快照。
-    #[must_use]
-    pub fn policy(&self) -> EnginePolicy {
-        self.policy
     }
 
     #[cfg(test)]
@@ -170,24 +136,12 @@ impl PreviewEngine {
     fn geometry_for(
         &mut self,
         kind: LayoutKind,
-        engine: RenderEngine,
         source: &Arc<String>,
         width: usize,
     ) -> Option<FrameState> {
-        let key = LayoutKey::new(kind, engine, Arc::clone(source), width);
+        let key = LayoutKey::new(kind, Arc::clone(source), width);
         let (lines, bytes, clipped) = self.geometry.get_with_bytes(&key)?;
-        Some(
-            FrameState::new(
-                lines,
-                width,
-                engine,
-                engine,
-                true,
-                Arc::clone(source),
-                bytes,
-            )
-            .with_clipped(clipped),
-        )
+        Some(FrameState::new(lines, width, true, Arc::clone(source), bytes).with_clipped(clipped))
     }
 
     /// 淘汰几何到给定预算，并释放仍引用被淘汰条目的实例帧。
@@ -199,20 +153,15 @@ impl PreviewEngine {
     /// 清掉仍展示这些几何键的实例帧；帧只持有共享行分配，几何已不在缓存里时
     /// 保留它只会让内存越过几何预算。缺帧会在下一次观察时重新排队。
     fn release_evicted_frames(&mut self, removed: &[LayoutKey]) {
-        for key in removed {
+        for key in removed.iter().filter(|key| key.kind == LayoutKind::Final) {
             for state in self.states.values_mut() {
-                let matches = |frame: &Option<FrameState>| {
-                    frame.as_ref().is_some_and(|frame| {
-                        frame.width == key.width
-                            && frame.dispatch == key.engine
-                            && frame.source == key.source
-                    })
-                };
-                if key.kind == LayoutKind::Final && matches(&state.final_frame) {
-                    state.final_frame = None;
-                }
-                if key.kind == LayoutKind::Preview && matches(&state.frame) {
-                    state.frame = None;
+                // 围栏重开时，旧终稿也可能作为最后可信预览帧被持有。
+                for slot in [&mut state.final_frame, &mut state.frame] {
+                    if slot.as_ref().is_some_and(|frame| {
+                        frame.accounted && frame.width == key.width && frame.source == key.source
+                    }) {
+                        *slot = None;
+                    }
                 }
             }
         }
@@ -256,7 +205,6 @@ impl PreviewEngine {
         frozen: bool,
         now: Instant,
     ) -> PreviewView {
-        let policy = self.policy;
         self.enter_session(&key.message.session_id);
         self.clock = self.clock.wrapping_add(1);
         if self.states.len() >= MAX_STATES && !self.states.contains_key(&key) {
@@ -297,7 +245,7 @@ impl PreviewEngine {
             state.version = state.version.wrapping_add(1);
         }
         if state.mode == DiagramMode::Unknown {
-            state.mode = policy.detect_mode(source, closed);
+            state.mode = engine::detect_mode(source, closed);
         }
         let width_changed = state.width != width;
         state.width = width;
@@ -321,13 +269,7 @@ impl PreviewEngine {
                         state.version = state.version.wrapping_add(1);
                         state.final_input = Some((width, source.to_string()));
                     }
-                    state.schedule_final(
-                        policy.engine_for(state.mode),
-                        source,
-                        width,
-                        now,
-                        queue_full,
-                    );
+                    state.schedule_final(source, width, now, queue_full);
                 }
             } else {
                 let update = state.stream.observe(source, false);
@@ -356,22 +298,10 @@ impl PreviewEngine {
                     state.clear_pending();
                 } else if (trusted_changed || width_changed) && state.drawable {
                     state.version = state.version.wrapping_add(1);
-                    state.schedule_preview(
-                        policy.engine_for(state.mode),
-                        &trusted_input,
-                        width,
-                        now,
-                        queue_full,
-                    );
+                    state.schedule_preview(&trusted_input, width, now, queue_full);
                 } else if state.drawable && state.needs_preview_job(&trusted_input, width) {
                     // 队列满或任务被撤销时不能留下空档：下一帧仍会重试。
-                    state.schedule_preview(
-                        policy.engine_for(state.mode),
-                        &trusted_input,
-                        width,
-                        now,
-                        queue_full,
-                    );
+                    state.schedule_preview(&trusted_input, width, now, queue_full);
                 }
             }
         } else if state.mode.renders_when_closed() && closed {
@@ -388,13 +318,7 @@ impl PreviewEngine {
                     state.version = state.version.wrapping_add(1);
                     state.final_input = Some((width, source.to_string()));
                 }
-                state.schedule_final(
-                    policy.engine_for(state.mode),
-                    source,
-                    width,
-                    now,
-                    queue_full,
-                );
+                state.schedule_final(source, width, now, queue_full);
             }
         } else {
             state.clear_pending();
@@ -429,18 +353,9 @@ impl PreviewEngine {
             return state.view(source);
         }
         if fence.closed() {
-            let policy = self.policy;
-            let mode = match self.states.get(key) {
-                Some(state) if state.mode != DiagramMode::Unknown => state.mode,
-                _ => policy.detect_mode(source, true),
-            };
-            let engine = policy.engine_for(mode);
-            if let Some(frame) = self.geometry_for(
-                LayoutKind::Final,
-                engine,
-                &Arc::new(source.to_string()),
-                width,
-            ) {
+            if let Some(frame) =
+                self.geometry_for(LayoutKind::Final, &Arc::new(source.to_string()), width)
+            {
                 // 缓存命中恢复裁剪元数据与提示：终稿几何只保存前 20 行，
                 // 不能把复用帧当成完整图。
                 let shown = frame.lines.len();
@@ -454,7 +369,6 @@ impl PreviewEngine {
                         layout_bytes: frame.bytes,
                         layout_width: frame.width,
                         frame_width: frame.frame_width,
-                        engine: frame.engine,
                         clipped: frame.clipped,
                     },
                     notice,
@@ -472,24 +386,24 @@ impl PreviewEngine {
         }
     }
 
-    /// 运行前查几何缓存：相同源码/列宽/后端只排版一次。
+    /// 运行前查几何缓存：相同源码、列宽和用途只排版一次。
     #[must_use]
     pub fn cached_output(&mut self, job: &RenderJob) -> Option<RenderOutput> {
         let kind = match job.kind {
             JobKind::Preview => LayoutKind::Preview,
             JobKind::Final => LayoutKind::Final,
         };
-        if !cacheable(kind, job.engine) {
+        if !cacheable(kind) {
             return None;
         }
-        let key = LayoutKey::new(kind, job.engine, Arc::clone(&job.source), job.width);
+        let key = LayoutKey::new(kind, Arc::clone(&job.source), job.width);
         self.geometry
             .get_with_bytes(&key)
             .map(|(lines, _, clipped)| match clipped {
                 // 终稿几何可能只保存裁剪后的前 20 行；命中时恢复总行数，
                 // 否则后续帧会静默显示成完整图。
-                Some(total) => RenderOutput::from_clipped_lines(lines, job.engine, total),
-                None => RenderOutput::from_lines(lines, job.engine),
+                Some(total) => RenderOutput::from_clipped_lines(lines, total),
+                None => RenderOutput::from_lines(lines),
             })
     }
 
@@ -497,11 +411,10 @@ impl PreviewEngine {
     #[must_use]
     pub fn cached_full_frame(
         &mut self,
-        engine: RenderEngine,
         source: &Arc<String>,
         width: usize,
     ) -> Option<Arc<Vec<String>>> {
-        let key = LayoutKey::new(LayoutKind::Full, engine, Arc::clone(source), width);
+        let key = LayoutKey::new(LayoutKind::Full, Arc::clone(source), width);
         self.geometry.get(&key)
     }
 
@@ -510,12 +423,11 @@ impl PreviewEngine {
     /// 插入触发的淘汰可能移除聊天终稿帧，按既有规则释放实例引用。
     pub fn store_full_frame(
         &mut self,
-        engine: RenderEngine,
         source: Arc<String>,
         width: usize,
         lines: Arc<Vec<String>>,
     ) {
-        let key = LayoutKey::new(LayoutKind::Full, engine, source, width);
+        let key = LayoutKey::new(LayoutKind::Full, source, width);
         // 详情全图从不裁剪；缓存条目只记完整行，`clipped` 恒为 `None`。
         let (_, evicted) = self.geometry.insert(key, lines, None);
         self.release_evicted_frames(&evicted);
@@ -561,7 +473,6 @@ impl PreviewEngine {
             .expect("the selected state has a pending job");
         state.running = Some(RunningJob {
             kind: pending.kind,
-            engine: pending.engine,
             version: pending.version,
             epoch: pending.epoch,
         });
@@ -569,7 +480,6 @@ impl PreviewEngine {
             key,
             kind: pending.kind,
             mode: pending.mode,
-            engine: pending.engine,
             source: pending.source,
             width: pending.width,
             version: pending.version,
@@ -607,7 +517,6 @@ impl PreviewEngine {
         if running.version != job.version
             || running.epoch != job.epoch
             || running.kind != job.kind
-            || running.engine != job.engine
         {
             return false;
         }
@@ -615,7 +524,7 @@ impl PreviewEngine {
         let current = state.epoch == job.epoch
             && state.width == job.width
             && state.version == job.version
-            && job.engine == self.policy.engine_for(state.mode)
+            && job.mode == state.mode
             && match job.kind {
                 JobKind::Preview => !state.closed,
                 JobKind::Final => state.closed && state.source_seen.as_str() == job.source.as_str(),
@@ -646,14 +555,13 @@ impl PreviewEngine {
                     self.bump_message(&job.key);
                     return true;
                 }
-                let producer = output.engine();
                 let clipped = output.clipped();
                 let lines = output.into_lines();
                 let kind = match job.kind {
                     JobKind::Preview => LayoutKind::Preview,
                     JobKind::Final => LayoutKind::Final,
                 };
-                let cached = cacheable(kind, job.engine);
+                let cached = cacheable(kind);
                 if !cached && job.kind == JobKind::Preview && bytes > MAX_UNCACHED_FRAME_BYTES {
                     // 不可缓存的预览帧没有几何淘汰路径；单帧过大时丢弃新帧、保留
                     // 上一张成功帧，并记下同一输入避免每帧重复排队。
@@ -668,7 +576,7 @@ impl PreviewEngine {
                 }
                 let (inserted, evicted) = if cached {
                     self.geometry.insert(
-                        LayoutKey::new(kind, job.engine, Arc::clone(&job.source), job.width),
+                        LayoutKey::new(kind, Arc::clone(&job.source), job.width),
                         Arc::clone(&lines),
                         clipped,
                     )
@@ -676,14 +584,12 @@ impl PreviewEngine {
                     (false, Vec::new())
                 };
                 if inserted || !cached {
-                    // 不缓存的后端（limu Preview）每次都是真实排版。
+                    // 预览帧不进共享缓存，每次都实际排版。
                     self.layouts = self.layouts.wrapping_add(1);
                 }
                 let frame = FrameState::new(
                     lines,
                     job.width,
-                    producer,
-                    job.engine,
                     cached,
                     Arc::clone(&job.source),
                     bytes,
@@ -730,12 +636,10 @@ impl PreviewEngine {
                     self.bump_message(&job.key);
                     return true;
                 }
-                if job.engine == RenderEngine::Limu
-                    && matches!(
-                        kind,
-                        FailureKind::Syntax | FailureKind::Empty | FailureKind::Budget
-                    )
-                {
+                if matches!(
+                    kind,
+                    FailureKind::Syntax | FailureKind::Empty | FailureKind::Budget
+                ) {
                     // 流式前缀上的 limu 解析/布局/预算失败：保留上一张成功帧、不闪错误；
                     // 同一输入记下来，避免每帧重复排队。
                     tracing::debug!(

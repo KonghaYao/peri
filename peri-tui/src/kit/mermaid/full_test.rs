@@ -2,15 +2,12 @@
 
 use std::sync::Arc;
 
-use peri_tui_components::mermaid::engine::RenderEngine;
 use peri_tui_components::mermaid::stream::DiagramMode;
 
 use super::super::detail::MermaidDetail;
 use super::{FullState, request};
 use crate::kit::markdown::{MermaidFenceKey, MermaidMessageIdentity, MermaidMessageRef};
-use crate::kit::mermaid::{
-    MERMAID_DETAIL, drain_full_jobs_now, full_state, invalidate_full, select_limu_policy_for_test,
-};
+use crate::kit::mermaid::{MERMAID_DETAIL, drain_full_jobs_now, full_state, invalidate_full};
 
 const FLOWCHART: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -48,7 +45,6 @@ fn reset() {
     // 几何缓存跨用例共享；先复位后台状态机，避免上一条用例的终稿命中影响
     // “本条必须重新排版/启动 worker”的断言。
     crate::kit::mermaid::reset_for_test();
-    select_limu_policy_for_test();
     invalidate_full();
     *MERMAID_DETAIL.state().write() = None;
 }
@@ -72,13 +68,7 @@ fn request_renders_in_the_background_and_caches_the_geometry() {
     activate(&detail);
 
     request(&detail, 80);
-    assert!(matches!(
-        full_state(),
-        FullState::Pending {
-            width: 80,
-            engine: RenderEngine::Limu
-        }
-    ));
+    assert!(matches!(full_state(), FullState::Pending { width: 80 }));
     drain_full_jobs_now();
     let lines = ready_lines(full_state());
     let text = lines.join("\n");
@@ -186,13 +176,7 @@ fn pending_is_published_before_the_worker_takes_the_job() {
     // worker 与 request 共用 hub 锁：取到任务时状态必须已经是 Pending。
     let job = take_job();
     assert!(
-        matches!(
-            full_state(),
-            FullState::Pending {
-                width: 80,
-                engine: RenderEngine::Limu
-            }
-        ),
+        matches!(full_state(), FullState::Pending { width: 80 }),
         "worker 取走任务前必须已发布 Pending"
     );
     super::run_job(job);
@@ -303,7 +287,7 @@ fn budget_failures_become_a_short_failed_reason() {
         other => panic!("expected Failed, got {other:?}"),
     }
     assert!(
-        crate::kit::mermaid::store::cached_full(RenderEngine::Limu, &Arc::new(source), 80)
+        crate::kit::mermaid::store::cached_full(&Arc::new(source), 80)
             .is_none(),
         "预算失败不得进入几何缓存"
     );
@@ -335,7 +319,7 @@ fn oversized_full_sources_fail_without_caching() {
         other => panic!("expected Failed, got {other:?}"),
     }
     assert!(
-        crate::kit::mermaid::store::cached_full(RenderEngine::Limu, &Arc::new(source), 80)
+        crate::kit::mermaid::store::cached_full(&Arc::new(source), 80)
             .is_none(),
         "超预算源码不得进入几何缓存"
     );

@@ -7,7 +7,7 @@ const SEQUENCE: &str = include_str!("../testdata/sequence.mmd");
 const DENSE: &str = include_str!("../testdata/dense.mmd");
 
 fn sequence_full_rows() -> usize {
-    engine::render_full_with(RenderEngine::Limu, SEQUENCE, DiagramMode::Sequence, 80)
+    engine::render_full(SEQUENCE, DiagramMode::Sequence, 80)
         .expect("full render")
         .lines()
         .len()
@@ -15,7 +15,7 @@ fn sequence_full_rows() -> usize {
 
 #[test]
 fn long_sequence_is_clipped_to_the_row_budget_with_a_total_count() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let sequence = fence(SEQUENCE, true);
     engine.observe(key("m1"), &sequence, 80, true, now);
@@ -53,7 +53,7 @@ fn long_sequence_is_clipped_to_the_row_budget_with_a_total_count() {
 
 #[test]
 fn short_sequence_is_not_clipped() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let short = fence("sequenceDiagram\n  A->>B: hi\n", true);
     engine.observe(key("m1"), &short, 80, true, now);
@@ -73,41 +73,21 @@ fn short_sequence_is_not_clipped() {
 /// flowchart 走语义概览，不进入裁剪；详情全图也不裁剪。
 #[test]
 fn flowchart_overview_and_full_renders_bypass_clipping() {
-    let policy = limu_policy();
-    let inline = policy
-        .render_inline(DENSE, DiagramMode::Flowchart, 80)
+    let inline = engine::render_inline(DENSE, DiagramMode::Flowchart, 80)
         .expect("dense inline");
     assert_eq!(inline.clipped(), None);
     assert!(inline.lines().len() <= OVERVIEW_ROW_BUDGET);
 
-    let full = policy
-        .render_full(SEQUENCE, DiagramMode::Sequence, 80)
+    let full = engine::render_full(SEQUENCE, DiagramMode::Sequence, 80)
         .expect("sequence full");
     assert_eq!(full.clipped(), None);
     assert!(full.lines().len() > OVERVIEW_ROW_BUDGET, "详情全图不得裁剪");
 }
 
-/// mermaid-text 路径行为不变：没有裁剪，也没有 Clipped 提示。
-#[test]
-fn mermaid_text_sequence_is_not_clipped() {
-    let mut engine = text_engine();
-    let now = Instant::now();
-    let sequence = fence(SEQUENCE, true);
-    engine.observe(key("m1"), &sequence, 80, true, now);
-    let job = engine.take_due(now).expect("final is due");
-    let output = render_job(&job).expect("mermaid-text renders sequence");
-    assert_eq!(output.clipped(), None);
-    assert!(engine.complete(job, Ok(output), now));
-    match &engine.view(&key("m1")).expect("state").content {
-        PreviewContent::Frame { clipped, .. } => assert_eq!(*clipped, None),
-        PreviewContent::Source => panic!("expected a frame"),
-    }
-}
-
 /// 终稿几何只保存前 20 行；再次命中必须恢复裁剪总数与提示。
 #[test]
 fn final_geometry_cache_hit_keeps_the_clipped_total() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let sequence = fence(SEQUENCE, true);
     engine.observe(key("m1"), &sequence, 80, true, now);
@@ -151,7 +131,7 @@ fn final_geometry_cache_hit_keeps_the_clipped_total() {
 /// 会话切换释放实例状态后，`peek` 直接命中终稿几何：裁剪总数与提示都不能丢。
 #[test]
 fn peek_after_session_switch_restores_the_clipped_frame_and_notice() {
-    let mut engine = limu_engine();
+    let mut engine = PreviewEngine::new();
     let now = Instant::now();
     let sequence = fence(SEQUENCE, true);
     engine.observe(key("m1"), &sequence, 80, true, now);
@@ -194,7 +174,7 @@ fn peek_after_session_switch_restores_the_clipped_frame_and_notice() {
 fn history_rebuild_reports_the_same_clipping() {
     let total = sequence_full_rows();
     let sequence = fence(SEQUENCE, true);
-    let replay = rebuild_history(limu_policy(), &sequence, 80, None);
+    let replay = rebuild_history(&sequence, 80, None);
     match &replay.content {
         PreviewContent::Frame { lines, clipped, .. } => {
             assert_eq!(lines.len(), OVERVIEW_ROW_BUDGET - 1);

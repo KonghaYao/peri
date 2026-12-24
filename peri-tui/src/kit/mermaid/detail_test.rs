@@ -230,7 +230,6 @@ fn block_detail_defaults_to_source_and_full_uses_limu() {
         "/../peri-tui-components/src/mermaid/testdata/block_nested_anonymous.mmd"
     ));
     crate::kit::mermaid::reset_for_test();
-    crate::kit::mermaid::select_limu_policy_for_test();
     let text = format!("```mermaid\n{BLOCK}\n```");
     let vm_hash = install_vm(&text);
     open_detail(key("m1"), &fence(BLOCK), 40, Some(0), Some(vm_hash));
@@ -251,8 +250,7 @@ fn block_detail_defaults_to_source_and_full_uses_limu() {
         "默认源码视图必须保留原文"
     );
 
-    let full = crate::kit::mermaid::policy()
-        .render_full(&detail.source, detail.mode, 40)
+    let full = crate::kit::mermaid::engine::render_full(&detail.source, detail.mode, 40)
         .expect("f 键全图由 limu 提供");
     let rendered = full.lines().join("\n");
     for label in ["请求入口", "鉴权服务", "交付出口"] {
@@ -276,7 +274,6 @@ fn full_view_reports_generating_failed_and_width_changes() {
     let ready = FullState::Ready {
         lines: Arc::clone(&frame),
         width: 80,
-        engine: peri_tui_components::mermaid::engine::RenderEngine::Limu,
     };
     let text = view_lines(&detail, DetailMode::Full, 0, &[], &ready, 80).join("\n");
     assert!(text.contains("rendered full"), "{text}");
@@ -292,10 +289,7 @@ fn full_view_reports_generating_failed_and_width_changes() {
     );
     assert!(resized.contains("rendered full"), "旧帧仍可横滚查看");
 
-    let pending = FullState::Pending {
-        width: 80,
-        engine: peri_tui_components::mermaid::engine::RenderEngine::Limu,
-    };
+    let pending = FullState::Pending { width: 80 };
     let pending_text = view_lines(&detail, DetailMode::Full, 0, &[], &pending, 80).join("\n");
     assert!(
         pending_text.contains(&crate::i18n::tr("mermaid-full-generating")),
@@ -323,7 +317,6 @@ fn escape_clears_the_full_diagram_state() {
     *crate::kit::mermaid::MERMAID_FULL.state().write() = FullState::Ready {
         lines: Arc::new(vec!["full".to_string()]),
         width: 80,
-        engine: peri_tui_components::mermaid::engine::RenderEngine::Limu,
     };
     close_detail_and_restore();
     assert!(
