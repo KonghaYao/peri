@@ -327,6 +327,8 @@ impl ReactLLM for EchoLLM {
 - **Rule**：
   - **本地提交**：按 [Lefthook 配置](../../lefthook.yml) 运行 `mise run hooks`。格式检查和 `cargo check --locked` 仅由 Rust 文件 glob 触发，类型检查仍采用 Cargo 默认包与目标范围。只有 Clippy 按暂存路径选择直接涉及的 crate，共享构建输入变更时改查整个 workspace；macOS/Linux 用 `--all-targets`，Windows 用 `--lib --bins`，均用 `-D warnings`。Cargo 读取工作树；若局部暂存使工作树与拟提交内容不同，按 [GIT-COMMIT-001](git.md#git-commit-001) 另行验证暂存快照。本地 hook 可跳过，不能代替远端检查。
   - **普通 CI**：以 [CI workflow](../../.github/workflows/ci.yml) 的同一提交运行和汇总检查 `CI result` 为准。保留静态检查、三平台 Rust 测试与 doctest、Linux 真实二进制的离线 E2E，以及 Workflow sidecar 构建与身份校验（不上传供发布的 sidecar）；不额外运行 workspace 全目标 Build 或 Clippy。仅按 workflow 允许的策略跳过；分类失败或应运行的检查失败、取消、意外跳过均不能当通过。汇总通过不等于启用了 GitHub required check；启用时保持检查名称稳定，核对分支保护。
+  - **变更分流**：纯文档白名单或仅改 `side-projects/harness-lean/` 时跳过三平台 Rust、sidecar 和离线 E2E。触及该 Lean 目录即运行其 `check.sh` 并纳入 `CI result`，混合改动还运行完整 Rust 验证。未能分类时不跳过 Rust。
+  - **Sandbox 构建**：在 [Sandbox 工作流](../../.github/workflows/peri-sandbox.yml) 中，普通共享 Rust 源码 PR 保留独立测试和 Linux x64、Linux ARM64、macOS ARM64 的 dev 链接，省去发布归档与上传。平台判断会读取变更文件的新旧版本，确保只改动平台条件块内部也能识别。Sandbox 自身、平台或构建输入、无法安全归类的 PR、命中的主线推送、标签和手动运行仍走完整 release 构建。
   - **发布验证**：以 [Agent release](../../.github/workflows/release-agent.yml) 对候选提交的运行和实际产物为准；普通 CI 绿灯、本地 `--release` 构建均不能替代发布平台矩阵、归档内容及校验和检查。Workflow sidecar 构建和身份校验失败时，不得进入发布构建；校验归档时仍须核对 sidecar 内容身份。发布只编译各流程指定的交付目标，不等同于 workspace 全目标构建；若变更需要验证例程、基准等常规目标的独立编译与链接，手动运行下面的全目标命令。
 - **Verify**：交付报告分别列出本地命令与终态、普通 CI 的提交与汇总结果、发布候选的 tag／提交与产物结果；未执行或未纳入范围的阶段明确标注，不写成已通过。
 
@@ -486,10 +488,14 @@ worldDrift 压到 0。通用 re-anchor 脚本已被 ref + source-anchored 取代
 
 ### 8.4 CI nextest profile 与超时护栏
 
-CI 的 Rust 测试由五次 nextest 调用（一次主调用 `--workspace --profile ci`，排除 Compact 四套对抗；再加四次逐 binary 门禁）与 Linux 的 PostgreSQL 契约步骤（`cargo test --ignored`，不经 nextest profile）组成；配置在 [.config/nextest.toml](../../.config/nextest.toml)，执行范围由 `scripts/ci-test-inventory.sh --check` 与 workflow 双向核对。`[profile.ci]` 继承 `[profile.default]` 的 `default-filter`、`overrides` 与 `test-groups`，只追加护栏：
+三平台共用 `cargo nextest run --locked --workspace --profile ci`。主调用排除 Compact 四套对抗，再逐 binary 运行四次。常规目标由 `scripts/ci-test-inventory.sh --check` 与 workflow 双向核对。
+
+Linux 的 PostgreSQL 18 契约复用同一构建，另加三次 `--run-ignored=only --no-tests=fail`，分别筛选 peri-resources 库的 `sessions::remote::`、peri-swarm 库的 `store::postgres` 和集成目标 it 的 `state_store_none_delete`。各组最多并发两例，独立要求非零命中，不计入常规覆盖。会话与 Swarm 状态仍使用独立数据库。
+
+配置见 [.config/nextest.toml](../../.config/nextest.toml)。`[profile.ci]` 继承 `[profile.default]` 的 `default-filter`、`overrides` 与 `test-groups`，只追加护栏：
 
 - `slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }`：单测试超过 60s 标记 slow，累计约 120s 后终止，再留 10s 收集输出（Windows 忽略 grace）。挂起用例按失败暴露，不等到 job 的 `timeout-minutes`。
-- `global-timeout = "50m"`：**单次 nextest 运行**的上限。每个 job 依次启动的这五次 nextest 各自独立计时、互不累加；Linux 的 PostgreSQL 契约步骤用 `cargo test`，也在此上限之外。job 的 `timeout-minutes: 60` 覆盖整个 job（含上述全部步骤），才是最后兜底。
+- `global-timeout = "50m"`：**单次 nextest 运行**的上限。每次 nextest 调用独立计时，包含 Linux 的三组 PostgreSQL 契约。job 的 `timeout-minutes: 60` 覆盖整个 job（含上述全部步骤），才是最后兜底。
 - `retries = 0`、`fail-fast = false`：不用重试掩盖 flake，一次挂起也不遮蔽其余用例的失败。
 
 已确认超过 120s 的用例在 `[[profile.ci.overrides]]` 放宽到 2×120s，按测试名精确匹配（`#[path]` 引入的模块名不等于文件名，例如 `kit::steer_consumer::tests`）。新增 override 前先确认过滤器实际命中的测试，不要按包整体放宽。

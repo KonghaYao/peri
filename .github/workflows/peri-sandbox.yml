@@ -19,9 +19,16 @@ on:
             - 'peri-process/**'
             - 'peri-agent/**'
             - 'peri-resources/**'
+            - 'peri-time/**'
+            - 'peri-config/**'
+            - 'peri-model/**'
             - 'peri-mcp-core/**'
             - 'mcp-packages/**'
             - 'patches/**'
+            - '.cargo/**'
+            - 'Cross.toml'
+            - 'scripts/prepare-peri-srt-patch.sh'
+            - 'scripts/prepare-patch-cache.py'
             - 'scripts/cargo-rmcp-patched.sh'
             - 'scripts/ci-materialize-patches.sh'
             - 'Cargo.toml'
@@ -42,9 +49,16 @@ on:
             - 'peri-process/**'
             - 'peri-agent/**'
             - 'peri-resources/**'
+            - 'peri-time/**'
+            - 'peri-config/**'
+            - 'peri-model/**'
             - 'peri-mcp-core/**'
             - 'mcp-packages/**'
             - 'patches/**'
+            - '.cargo/**'
+            - 'Cross.toml'
+            - 'scripts/prepare-peri-srt-patch.sh'
+            - 'scripts/prepare-patch-cache.py'
             - 'scripts/cargo-rmcp-patched.sh'
             - 'scripts/ci-materialize-patches.sh'
             - 'Cargo.toml'
@@ -73,6 +87,8 @@ permissions:
 jobs:
     test:
         name: Test (linux-x86_64)
+        outputs:
+            dev_only: ${{ steps.scope.outputs.dev_only }}
         env:
             MISE_ENABLE_TOOLS: rust,python,cmake
         runs-on: ubuntu-24.04
@@ -82,10 +98,56 @@ jobs:
             - name: Checkout repository
               uses: actions/checkout@v7
               with:
+                  # PR 合并提交的第一父提交是本次比较的 base。
+                  fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
                   persist-credentials: false
 
             - name: Set up project tools
               uses: ./.github/actions/setup-mise
+
+            # 只有共享 crate 的普通 Rust 源码 PR 可以省去发布优化和归档。
+            # 不识别重命名，确保移出 Sandbox 或移入共享目录时旧路径也参与判定。
+            - name: Select Sandbox build profile
+              id: scope
+              if: github.event_name == 'pull_request'
+              shell: python
+              env:
+                  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+              run: |
+                  import os, re, subprocess
+
+                  def diff(*options):
+                      return subprocess.check_output([
+                          "git", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
+                          *options, os.environ["BASE_SHA"], "HEAD", "--",
+                      ])
+
+                  shared = re.compile(
+                      rb"(?:peri-(?:agent|config|middlewares|model|resources|time|mcp-core)"
+                      rb"|mcp-packages/[^/]+)/(?:src|tests)/[^\r\n]+\.rs"
+                  )
+                  targets = rb"unix|windows|win32|macos|darwin|linux|aarch64|x86_64|platform|target_"
+                  platform = re.compile(
+                      targets + rb'|cfg[!(]|#\[link|extern\s+"|GIT binary patch|Binary files',
+                      re.IGNORECASE,
+                  )
+                  try:
+                      paths = diff("--name-only", "-z").split(b"\0")[:-1]
+                      dev_only = bool(paths) and all(
+                          shared.fullmatch(p) and not platform.search(p) for p in paths
+                      ) and not platform.search(diff("--unified=0"))
+                      if dev_only:
+                          # 只改条件块内部时，零上下文 diff 看不到外层平台条件。
+                          # 同时检查两侧完整文件。仅 grep 确认无匹配（1）才允许 dev。
+                          dev_only = subprocess.run([
+                              "git", "--literal-pathspecs", "grep", "-qiE", targets,
+                              os.environ["BASE_SHA"], "HEAD", "--", *paths,
+                          ]).returncode == 1
+                  except (OSError, subprocess.CalledProcessError):
+                      dev_only = False
+                  print("Sandbox profile:", "dev" if dev_only else "release")
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                      print(f"dev_only={str(dev_only).lower()}", file=output)
 
             - name: Setup fast linker (Linux - mold)
               run: |
@@ -131,6 +193,7 @@ jobs:
         needs: test
         env:
             MISE_ENABLE_TOOLS: rust,python,cmake
+            BUILD_PROFILE: ${{ needs.test.outputs.dev_only == 'true' && 'dev' || 'release' }}
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
         strategy:
@@ -182,6 +245,7 @@ jobs:
                       ${{ runner.os }}-cargo-
 
             - name: Resolve version
+              if: env.BUILD_PROFILE == 'release'
               id: version
               shell: bash
               run: |
@@ -201,7 +265,7 @@ jobs:
               if: matrix.use_cross
               run: cargo install cross --locked
 
-            - name: Build release binary (cross)
+            - name: Build Sandbox binary (cross)
               if: matrix.use_cross
               shell: bash
               run: |
@@ -210,14 +274,15 @@ jobs:
                   cargo_home="${CARGO_HOME:-$HOME/.cargo}"
                   mkdir -p "$cargo_home"
                   cp "$(ls -t target/peri-rmcp-patches/*/cargo-config.toml | head -1)" "$cargo_home/config.toml"
-                  ./scripts/cargo-rmcp-patched.sh --cross build --locked -p peri-sandbox --release --target ${{ matrix.target }}
+                  ./scripts/cargo-rmcp-patched.sh --cross build --locked -p peri-sandbox --profile "$BUILD_PROFILE" --target ${{ matrix.target }}
 
-            - name: Build release binary (native)
+            - name: Build Sandbox binary (native)
               if: ${{ !matrix.use_cross }}
               shell: bash
-              run: ./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox --release --target ${{ matrix.target }}
+              run: ./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox --profile "$BUILD_PROFILE" --target ${{ matrix.target }}
 
             - name: Package binary
+              if: env.BUILD_PROFILE == 'release'
               shell: bash
               env:
                   PLATFORM: ${{ matrix.platform }}
@@ -243,6 +308,7 @@ jobs:
                   )
 
             - name: Upload binary artifact
+              if: env.BUILD_PROFILE == 'release'
               uses: actions/upload-artifact@v4
               with:
                   name: peri-sandbox-${{ steps.version.outputs.version }}-${{ matrix.platform }}

@@ -282,7 +282,12 @@ def extract_expressions(workflow_text: str) -> list[str]:
             commands[-1] += " " + code
             continue
         commands.append(code)
-    text = "\n".join(cmd for cmd in commands if re.search(r"\bnextest\s+run\b", cmd))
+    # ignored 契约按测试名筛选，不计入普通目标覆盖，也不能替代 Compact 的逐组门禁。
+    text = "\n".join(
+        cmd for cmd in commands
+        if re.search(r"\bnextest\s+run\b", cmd)
+        and not re.search(r"(?:^|\s)--run-ignored(?:=|\s+)only(?=\s|$)", cmd)
+    )
     expressions: list[str] = []
     for match in re.finditer(r"(?<![\w-])(-E|--filterset)", text):
         if match.group(1) == "--filterset":
