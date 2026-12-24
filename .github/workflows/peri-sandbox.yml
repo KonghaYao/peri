@@ -126,16 +126,24 @@ jobs:
                       rb"(?:peri-(?:agent|config|middlewares|model|resources|time|mcp-core)"
                       rb"|mcp-packages/[^/]+)/(?:src|tests)/[^\r\n]+\.rs"
                   )
+                  targets = rb"unix|windows|win32|macos|darwin|linux|aarch64|x86_64|platform|target_"
                   platform = re.compile(
-                      rb"(?i)unix|windows|win32|macos|darwin|linux|aarch64|x86_64|platform|"
-                      rb"target_|cfg[!(]|#\[link|extern\s+\"|GIT binary patch|Binary files"
+                      targets + rb'|cfg[!(]|#\[link|extern\s+"|GIT binary patch|Binary files',
+                      re.IGNORECASE,
                   )
                   try:
                       paths = diff("--name-only", "-z").split(b"\0")[:-1]
                       dev_only = bool(paths) and all(
                           shared.fullmatch(p) and not platform.search(p) for p in paths
                       ) and not platform.search(diff("--unified=0"))
-                  except subprocess.CalledProcessError:
+                      if dev_only:
+                          # 只改条件块内部时，零上下文 diff 看不到外层平台条件。
+                          # 同时检查两侧完整文件。仅 grep 确认无匹配（1）才允许 dev。
+                          dev_only = subprocess.run([
+                              "git", "--literal-pathspecs", "grep", "-qiE", targets,
+                              os.environ["BASE_SHA"], "HEAD", "--", *paths,
+                          ]).returncode == 1
+                  except (OSError, subprocess.CalledProcessError):
                       dev_only = False
                   print("Sandbox profile:", "dev" if dev_only else "release")
                   with open(os.environ["GITHUB_OUTPUT"], "a") as output:
