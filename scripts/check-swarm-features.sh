@@ -17,12 +17,26 @@
 # 依赖它（即 `telemetry` feature 未被开启）。dev-dependencies 不在断言范围。
 #
 # 用法：ulimit -n 4096 && bash scripts/check-swarm-features.sh
-# 退出码：0 四种组合全部通过；1 任一编译或断言失败。
+# CI 的 --ui-only-pr 仅在确认 UI 不在 Swarm 依赖图后省去类型检查，四组树断言照常执行。
 
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cargo="$repo_root/scripts/cargo-rmcp-patched.sh"
+
+compile=true
+case "$*" in
+    "") ;;
+    --ui-only-pr)
+        # 防止后续增加 UI 依赖时仍走快速路径。包含构建、开发和可选依赖。
+        if graph="$("$cargo" tree --locked -p peri-swarm --all-features --edges normal,build,dev --prefix none --color never)" &&
+            grep -q '^peri-swarm v' <<< "$graph" && ! grep -Eq '^peri-(tui|tui-components|genui|theme) v' <<< "$graph"; then
+            compile=false
+            echo "[swarm-features] UI-only PR: checking all four dependency trees"
+        fi
+        ;;
+    *) echo "usage: $0 [--ui-only-pr]" >&2; exit 2 ;;
+esac
 
 # 当前组合的 cargo feature 参数；空数组表示默认 feature。bash 3.2 兼容：
 # 空数组在 set -u 下不能直接展开，因此统一走 run_cargo。
@@ -46,6 +60,7 @@ run_cargo() {
 check_combination() {
     local name="$1"
     local features="$2"
+    if [[ "$compile" != true ]]; then return 0; fi
     set_combo_args "$features"
     printf '[swarm-features] %s: cargo check --all-targets %s\n' \
         "$name" "${features:-<default features>}"
@@ -113,4 +128,4 @@ assert_tree rivet "--no-default-features --features rivet" yes yes no yes
 check_combination full ""
 assert_tree full "" yes yes yes yes
 
-echo "[swarm-features] OK: 四种组合编译通过且依赖图符合预期"
+echo "[swarm-features] OK: 四组依赖图符合预期 (cargo check: $compile)"
