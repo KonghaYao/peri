@@ -488,7 +488,9 @@ worldDrift 压到 0。通用 re-anchor 脚本已被 ref + source-anchored 取代
 
 ### 8.4 CI nextest profile 与超时护栏
 
-三平台共用 `cargo nextest run --locked --workspace --profile ci`。主调用排除 Compact 四套对抗，再逐 binary 运行四次。常规目标由 `scripts/ci-test-inventory.sh --check` 与 workflow 双向核对。
+三平台各用一次 `cargo nextest list --locked --workspace --profile ci --list-type binaries-only` 编译默认特性的测试目标。所有 `nextest run --profile ci` 复用本 job 的包图和二进制清单，不跨提交复用。macOS 仅将主测试并发设为 5，保留互斥组。主调用排除 Compact 四套对抗，再逐 binary 运行四次。常规目标由 `scripts/ci-test-inventory.sh --check` 与 workflow 双向核对。
+
+Linux 主测试与 [Swarm 特性检查](../../scripts/check-swarm-features.sh) 并行，两者都必须成功。四种特性组合分别检查普通依赖树，独立执行 `cargo check --all-targets` 时最多并发两个编译任务。仅改 TUI、TUI 组件、GenUI、主题的 `src/**/*.rs`（可附带白名单文档）的 PR，经全特性依赖树确认这些包均未被 Swarm 引入后，省去四次类型检查。主线、混合改动、无法分类的变更保留完整检查。
 
 Linux 的 PostgreSQL 18 契约复用同一构建，另加三次 `--run-ignored=only --no-tests=fail`，分别筛选 peri-resources 库的 `sessions::remote::`、peri-swarm 库的 `store::postgres` 和集成目标 it 的 `state_store_none_delete`。各组最多并发两例，独立要求非零命中，不计入常规覆盖。会话与 Swarm 状态仍使用独立数据库。
 

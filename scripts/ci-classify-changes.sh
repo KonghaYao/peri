@@ -15,7 +15,7 @@
 #   PR_BASE_SHA       github.event.pull_request.base.sha   （pull_request）
 #   PUSH_BEFORE_SHA   github.event.before                  （push）
 #   CI_HEAD_SHA       github.sha
-#   GITHUB_OUTPUT     存在时写入 docs_only / lean_only / lean_changed / reason
+#   GITHUB_OUTPUT     存在时写入 docs_only / lean_only / lean_changed / ui_only / reason
 #   GITHUB_STEP_SUMMARY  存在时写入可读结论（便于 review 区分「按策略跳过」与失败）
 #   CI_DIFF_FILE      仅用于测试：直接读取预先算好的 `git diff --name-status -M -z`
 #                     输出（NUL 分隔），跳过 base 解析与 git 调用
@@ -57,6 +57,7 @@ docs_only_patterns=(
 docs_only="false"
 lean_only="false"
 lean_changed="false"
+ui_only=false
 reason="$full_reason"
 changed_count=0
 offending=""
@@ -119,6 +120,7 @@ if [[ -z "$reason" && "$have_diff" == true ]]; then
     pending_paths=0
     is_docs_only=true
     is_lean_only=true
+    is_ui_only=true
     while IFS= read -r -d '' token; do
         if [[ $pending_paths -eq 0 ]]; then
             case "$token" in
@@ -147,6 +149,11 @@ if [[ -z "$reason" && "$have_diff" == true ]]; then
         done
         if [[ "$matched" != true ]]; then
             is_docs_only=false
+            # 只接受独立 UI crate 的 Rust 源码。清单、构建输入及其他改动一律完整检查。
+            case "$token" in
+                peri-tui/src/*.rs|peri-tui-components/src/*.rs|peri-genui/src/*.rs|peri-theme/src/*.rs) ;;
+                *) is_ui_only=false ;;
+            esac
             if [[ -z "$offending" ]]; then
                 offending="$token"
             fi
@@ -168,6 +175,9 @@ if [[ -z "$reason" && "$have_diff" == true ]]; then
         lean_only=true
         reason="${changed_count} changed path(s), all under side-projects/harness-lean/"
     else
+        if [[ "${EVENT_NAME:-}" == pull_request && "$is_ui_only" == true ]]; then
+            ui_only=true
+        fi
         # 含换行的文件名不能在 GITHUB_OUTPUT 中生成额外的分类字段。
         printf -v reason 'full verification required, first non-doc path: %q' "$offending"
     fi
@@ -200,6 +210,7 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf 'docs_only=%s\n' "$docs_only" >> "$GITHUB_OUTPUT"
     printf 'lean_only=%s\n' "$lean_only" >> "$GITHUB_OUTPUT"
     printf 'lean_changed=%s\n' "$lean_changed" >> "$GITHUB_OUTPUT"
+    printf 'ui_only=%s\n' "$ui_only" >> "$GITHUB_OUTPUT"
     printf 'reason=%s\n' "$reason" >> "$GITHUB_OUTPUT"
 fi
 

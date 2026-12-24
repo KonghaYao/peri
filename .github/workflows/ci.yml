@@ -32,6 +32,7 @@ jobs:
         outputs:
             skip_rust: ${{ steps.classify.outputs.docs_only == 'true' || steps.classify.outputs.lean_only == 'true' }}
             lean_changed: ${{ steps.classify.outputs.lean_changed }}
+            ui_only: ${{ steps.classify.outputs.ui_only }}
             reason: ${{ steps.classify.outputs.reason }}
         steps:
             - name: Checkout repository
@@ -48,6 +49,9 @@ jobs:
 
             - name: Test Cargo patch cache helper
               run: python3 scripts/test-prepare-patch-cache.py
+
+            - name: Test CI scheduling and Swarm checks
+              run: bash scripts/test-ci-workspace-tests.sh
 
             - name: Check feature and authority documentation
               run: mise run check:docs
@@ -235,30 +239,29 @@ jobs:
               shell: bash
               run: bash scripts/ci-materialize-patches.sh
 
-            # ==================================================================
-            # 测试执行：1 次主调用跑全部目标（除 Compact 四套对抗），4 套对抗各自再跑
-            # 一次作为逐 binary 非零门禁——合并成 union 时 `--no-tests=fail` 只约束合并
-            # 结果，其中一套命中零例会静默通过。不再单独 `--no-run` 预编译：nextest 的
-            # 构建阶段不参与过滤，主调用自身会完成同一份编译，预编译只是重复一次 cargo
-            # 选择校验，不减少工作量。
-            # `--profile ci` 提供单测试超时、50m 全局上限与不重试，见 .config/nextest.toml。
-            # 执行范围与 scripts/ci-test-inventory.sh --check 相互校验。
-            # ==================================================================
-            - name: Run workspace tests (all targets except Compact adversarial suites)
+            # 与 nextest 的原生 metadata 查询对齐。--all-features 仅用于查询包图，
+            # 测试目标仍按 workspace 默认特性构建，清单只在当前 job 内复用。
+            - name: Build workspace test binaries
               shell: bash
+              run: |
+                  mkdir -p target
+                  cargo metadata --locked --format-version=1 --all-features --filter-platform "${{ matrix.target }}" > target/ci-cargo.json
+                  cargo nextest list --locked --workspace --profile ci --cargo-metadata target/ci-cargo.json \
+                    --list-type binaries-only --message-format json > target/ci-binaries.json
+
+            # Linux 在测试期间检查 Swarm。四套 Compact 和三组 PostgreSQL 独立要求非零命中。
+            - name: Run workspace tests and Linux Swarm feature checks
+              shell: bash
+              env:
+                  UI_ONLY: ${{ needs.changes.outputs.ui_only }}
               run: >-
-                  cargo nextest run --locked --workspace --profile ci --no-tests=fail
+                  bash scripts/ci-workspace-tests.sh
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json
+                  --profile ci --no-tests=fail
                   -E 'not (package(=peri-agent) & binary(=compact_pressure_adversarial_test)
                   | package(=peri-agent) & binary(=compact_session_adversarial_test)
                   | package(=peri-agent) & binary(=compact_session_manual_adversarial_test)
                   | package(=peri-agent) & binary(=compact_authority_projection_test))'
-
-            # Swarm 65 P5：四种 feature 组合都要编译，且精简 Mini 的正常依赖图
-            # 不得出现 rivetkit/opentelemetry。只跑 Linux，避免三平台重复四倍编译。
-            - name: Check peri-swarm feature combinations
-              if: runner.os == 'Linux'
-              shell: bash
-              run: bash scripts/check-swarm-features.sh
 
             # Cargo builds the CLI for the integration tests above. Exercise that
             # exact binary through the SDK without a second workspace build.
@@ -300,7 +303,7 @@ jobs:
                   address=$(docker port "$db" 5432/tcp)
                   export PERI_TEST_POSTGRES_URL="postgresql://postgres@${address}/postgres"
                   # 复用主调用的 workspace 构建。每组只筛选 ignored 用例，单独要求非零命中。
-                  cargo nextest run --locked --workspace --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-resources) & kind(lib) & test(~sessions::remote::)'
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-resources) & kind(lib) & test(~sessions::remote::)'
                   # Swarm state store: schema init, idempotent receipts, cursor resume,
                   # fail-closed recovery and concurrent delete. Every case owns a private
                   # schema, so the two suites can share one instance.
@@ -310,31 +313,31 @@ jobs:
                   docker exec "$db" psql -U postgres -qc 'CREATE DATABASE peri_swarm_state'
                   export PERI_SWARM_SESSION_STORE="postgresql://postgres@${address}/peri_swarm_session"
                   export PERI_SWARM_STATE_STORE="postgresql://postgres@${address}/peri_swarm_state"
-                  cargo nextest run --locked --workspace --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-swarm) & kind(lib) & test(~store::postgres)'
-                  cargo nextest run --locked --workspace --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-swarm) & kind(test) & binary(=it) & test(~state_store_none_delete)'
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-swarm) & kind(lib) & test(~store::postgres)'
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json --profile ci --run-ignored=only --no-tests=fail --test-threads=2 -E 'package(=peri-swarm) & kind(test) & binary(=it) & test(~state_store_none_delete)'
 
             - name: Run Compact adversarial suite (compact_pressure_adversarial_test)
               shell: bash
               run: >-
-                  cargo nextest run --locked --workspace --profile ci --no-tests=fail
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json --profile ci --no-tests=fail
                   -E 'package(=peri-agent) & binary(=compact_pressure_adversarial_test)'
 
             - name: Run Compact adversarial suite (compact_session_adversarial_test)
               shell: bash
               run: >-
-                  cargo nextest run --locked --workspace --profile ci --no-tests=fail
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json --profile ci --no-tests=fail
                   -E 'package(=peri-agent) & binary(=compact_session_adversarial_test)'
 
             - name: Run Compact adversarial suite (compact_session_manual_adversarial_test)
               shell: bash
               run: >-
-                  cargo nextest run --locked --workspace --profile ci --no-tests=fail
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json --profile ci --no-tests=fail
                   -E 'package(=peri-agent) & binary(=compact_session_manual_adversarial_test)'
 
             - name: Run Compact adversarial suite (compact_authority_projection_test)
               shell: bash
               run: >-
-                  cargo nextest run --locked --workspace --profile ci --no-tests=fail
+                  cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json --profile ci --no-tests=fail
                   -E 'package(=peri-agent) & binary(=compact_authority_projection_test)'
 
             # 三个历史排除包（peri-acp / peri-tui / peri-middlewares）经核查只有 text/json/ignore

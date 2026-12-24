@@ -6,4 +6,6 @@ runs:
         - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5
           with:
               version: 2026.12.1
+              # PR 可恢复主线缓存，避免每个 PR 分别上传工具链挤占 Rust 依赖缓存。
+              cache_save: ${{ github.event_name != 'pull_request' }}
               cache_key_prefix: peri-mise-${{ github.workflow }}-${{ github.job }}
