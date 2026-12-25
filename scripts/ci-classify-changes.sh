@@ -15,7 +15,7 @@
 #   PR_BASE_SHA       github.event.pull_request.base.sha   （pull_request）
 #   PUSH_BEFORE_SHA   github.event.before                  （push）
 #   CI_HEAD_SHA       github.sha
-#   GITHUB_OUTPUT     存在时写入 docs_only / lean_only / lean_changed / ui_only / reason
+#   GITHUB_OUTPUT     存在时写入 docs_only / lean_only / lean_changed / swarm_source_dirs / reason
 #   GITHUB_STEP_SUMMARY  存在时写入可读结论（便于 review 区分「按策略跳过」与失败）
 #   CI_DIFF_FILE      仅用于测试：直接读取预先算好的 `git diff --name-status -M -z`
 #                     输出（NUL 分隔），跳过 base 解析与 git 调用
@@ -23,6 +23,7 @@
 # 退出码：0 = 分类完成，非 0 仅用于自身错误。
 
 set -euo pipefail
+shopt -s extglob
 
 full_reason=""
 while [[ $# -gt 0 ]]; do
@@ -57,7 +58,7 @@ docs_only_patterns=(
 docs_only="false"
 lean_only="false"
 lean_changed="false"
-ui_only=false
+swarm_source_dirs=""
 reason="$full_reason"
 changed_count=0
 offending=""
@@ -120,11 +121,13 @@ if [[ -z "$reason" && "$have_diff" == true ]]; then
     pending_paths=0
     is_docs_only=true
     is_lean_only=true
-    is_ui_only=true
+    sources_only=true
+    source_dirs=""
     while IFS= read -r -d '' token; do
         if [[ $pending_paths -eq 0 ]]; then
             case "$token" in
-                A|D|M|T) pending_paths=1 ;;
+                A|D|M) pending_paths=1 ;;
+                T) pending_paths=1; sources_only=false ;;
                 [RC][0-9][0-9][0-9]) pending_paths=2 ;;
                 *)
                     reason="unsupported diff status '${token}'"
@@ -149,11 +152,16 @@ if [[ -z "$reason" && "$have_diff" == true ]]; then
         done
         if [[ "$matched" != true ]]; then
             is_docs_only=false
-            # 只接受独立 UI crate 的 Rust 源码。清单、构建输入及其他改动一律完整检查。
-            case "$token" in
-                peri-tui/src/*.rs|peri-tui-components/src/*.rs|peri-genui/src/*.rs|peri-theme/src/*.rs) ;;
-                *) is_ui_only=false ;;
-            esac
+            # 只传递安全的候选目录，归属和依赖由 Linux 构建的 Cargo 元数据确认。
+            # 从最外层源码目录截断，避免把 src/kit/tests/ 误认作独立包。
+            dir="${token%%/@(src|tests|examples|benches)/*}"
+            if [[ "$dir" != "$token" && "$token" =~ ^[a-zA-Z0-9_./-]+\.rs$ && ${#source_dirs} -le 8192 ]]; then
+                if [[ " $source_dirs " != *" $dir "* ]]; then
+                    source_dirs+="${source_dirs:+ }$dir"
+                fi
+            else
+                sources_only=false
+            fi
             if [[ -z "$offending" ]]; then
                 offending="$token"
             fi
@@ -175,8 +183,8 @@ if [[ -z "$reason" && "$have_diff" == true ]]; then
         lean_only=true
         reason="${changed_count} changed path(s), all under side-projects/harness-lean/"
     else
-        if [[ "${EVENT_NAME:-}" == pull_request && "$is_ui_only" == true ]]; then
-            ui_only=true
+        if [[ "${EVENT_NAME:-}" == pull_request && "$sources_only" == true ]]; then
+            swarm_source_dirs="$source_dirs"
         fi
         # 含换行的文件名不能在 GITHUB_OUTPUT 中生成额外的分类字段。
         printf -v reason 'full verification required, first non-doc path: %q' "$offending"
@@ -210,7 +218,7 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf 'docs_only=%s\n' "$docs_only" >> "$GITHUB_OUTPUT"
     printf 'lean_only=%s\n' "$lean_only" >> "$GITHUB_OUTPUT"
     printf 'lean_changed=%s\n' "$lean_changed" >> "$GITHUB_OUTPUT"
-    printf 'ui_only=%s\n' "$ui_only" >> "$GITHUB_OUTPUT"
+    printf 'swarm_source_dirs=%s\n' "$swarm_source_dirs" >> "$GITHUB_OUTPUT"
     printf 'reason=%s\n' "$reason" >> "$GITHUB_OUTPUT"
 fi
 
