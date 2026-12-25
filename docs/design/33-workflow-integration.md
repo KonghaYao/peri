@@ -277,18 +277,16 @@ const result = await tool('Read', { file_path: '/abs/path' })
 `toolSeq` / `agentSeq` / `taskId` / `toolName` / `arguments` / `outcome`）。续跑时宿主经
 `workflow/start.resumeTools` 回传该文件，Node 侧按下述规则前缀回放：
 
-- **启用条件**：只有 `journalStore.read()` 真正执行（续跑且脚本未变）后
-  `configureToolReplay(entries, reusableAgentPrefix)` 才启用回放；fresh run 与
-  `scriptChanged` 不读 journal，回放保持禁用。
+- 工具回放模块接管校验后的记录数组。只有引擎实际调用 `journalStore.read()` 时，
+  `configureToolReplay(reusableAgentPrefix)` 才启用回放。新运行或脚本变更时不启用。
 - **匹配条件**（全部满足才回放）：`entry.toolSeq === cursor`（当前脚本工具序号）、
   `entry.agentSeq <= reusableAgentPrefix`、`toolName` 严格相等、`arguments` 与
   `args ?? {}` JSON 深度相等。
-- **命中**：`cursor += 1`，发 `tool/replayed`，按记录 `outcome` 返回
-  （`structuredContent ?? content`）或抛错；**不发布 `tool/task`**。
-- **首个不匹配转 live**：本次及之后全部走 live，不再尝试回放；`cursor` 仍随每次调用
-  递增，并以当前 `cursor` 作为 live `tool/task.toolSeq`。
-- 引擎判定 journal 分叉并 `truncate` 时调用 `noteJournalReset()`：只关闭回放，
-  **不复位 `cursor`**——本 run 的 `tools.jsonl` 是 append-only，已回放条目继续占位。
+- 命中时从回放数组移除该记录，递增 `cursor`，发送 `tool/replayed`，按记录
+  `outcome` 返回 `structuredContent ?? content` 或抛错。此时不发布 `tool/task`。
+- 首次转入实时调用或引擎因 journal 分叉执行 `truncate` 时，立即释放剩余回放记录，
+  **不复位 `cursor`**。已回放的条目仍占用序号，后续实时调用从当前 `cursor`
+  取 `tool/task.toolSeq` 并递增。取消和运行结束时也释放尚未消费的记录。
 - 每次 `agent_done` 进度事件使已完成 agent 计数 +1（含 journal 命中的 agent），
   live `tool/task.agentSeq` 取该计数。
 - 非安全边界不变：回放只复用宿主记录的结果，不校验 MCP schema、不截断结果。

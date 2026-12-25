@@ -92,35 +92,26 @@ function errorToolName(effectiveName: unknown): string {
 
 let replayEntries: ToolJournalEntry[] = []
 let replayCursor = 0
-let replayEnabled = false
-/** `journalStore.read()` 时可复用的 agent 前缀长度（已完成的 agent 数）。 */
-let replayedAgentPrefix = 0
+/** 只在 journalStore.read() 后启用回放。0 允许回放首个 agent 之前的工具。 */
+let replayedAgentPrefix: number | undefined
 /** 本 run 已观察到的 `agent_done` 事件数；live `tool/task.agentSeq` 取自它。 */
 let completedAgents = 0
 
-/** 清空全部回放/计数状态（`workflow/start` 时调用；不触碰在途 pending）。 */
-export function resetToolReplayState(): void {
-  replayEntries = []
+/** 接管校验器的私有数组，倒序存放以便按调用顺序 pop，及时释放已消费的结果。 */
+export function resetToolReplayState(entries: ToolJournalEntry[] = []): void {
+  replayEntries = entries.reverse()
   replayCursor = 0
-  replayEnabled = false
-  replayedAgentPrefix = 0
+  replayedAgentPrefix = undefined
   completedAgents = 0
 }
 
 /**
  * 配置本次 run 的工具记录回放。
  *
- * 只在 `journalStore.read()` 真正执行后调用：fresh run / scriptChanged 时引擎
- * 不读 journal，回放必须保持禁用。
+ * 只在 journalStore.read() 真正执行后调用。再次读取不能重放已消费的记录。
  */
-export function configureToolReplay(
-  entries: ToolJournalEntry[],
-  replayedAgentPrefixCount: number,
-): void {
-  replayEntries = [...entries]
-  replayCursor = 0
-  replayEnabled = entries.length > 0
-  replayedAgentPrefix = replayedAgentPrefixCount
+export function configureToolReplay(replayedAgentPrefixCount: number): void {
+  replayedAgentPrefix ??= replayedAgentPrefixCount
 }
 
 /** 记录一次已完成的 `agent_done`（含 journal 命中的 agent 调用）。 */
@@ -135,7 +126,7 @@ export function noteAgentCompleted(): void {
  * `tools.jsonl` 中占位。
  */
 export function noteJournalReset(): void {
-  replayEnabled = false
+  replayEntries.length = 0
 }
 
 /**
@@ -183,6 +174,7 @@ function matchesReplayEntry(
   args: Record<string, unknown> | undefined,
 ): boolean {
   return (
+    replayedAgentPrefix !== undefined &&
     entry.toolSeq === scriptToolSeq &&
     entry.agentSeq <= replayedAgentPrefix &&
     entry.toolName === effectiveName &&
@@ -283,16 +275,15 @@ export async function tool(
   }
 
   const seq = replayCursor
-  if (replayEnabled && seq < replayEntries.length) {
-    const entry = replayEntries[seq]!
-    if (matchesReplayEntry(entry, seq, effectiveName, args)) {
-      replayCursor += 1
-      return replayRecordedToolCall(runId, entry)
-    }
+  const entry = replayEntries.at(-1)
+  if (entry && matchesReplayEntry(entry, seq, effectiveName, args)) {
+    replayEntries.pop()
+    replayCursor += 1
+    return replayRecordedToolCall(runId, entry)
   }
 
   // 首个不匹配（或回放未启用）：本 run 余下调用全部 live；序号继续占位。
-  replayEnabled = false
+  if (entry) noteJournalReset()
   replayCursor += 1
   return dispatchToolCall(runId, effectiveName, args, seq, completedAgents)
 }

@@ -190,6 +190,7 @@ return { a, r }`
     const script = `export const meta = { name: 'tool-replay', description: 'tool replay test' }
 const r = await tool('Read', { file_path: '/tmp/cached.txt' })
 return { r }`
+    const resumeTools = Object.freeze([entry, { ...entry, toolSeq: 1 }])
 
     await handleRequest({
       jsonrpc: '2.0',
@@ -201,7 +202,7 @@ return { r }`
         script,
         resumeFromRunId: '018-tool-source',
         resume: [],
-        resumeTools: [entry],
+        resumeTools,
       },
     })
 
@@ -215,6 +216,7 @@ return { r }`
     expect(replayedIndex).toBeGreaterThanOrEqual(0)
     expect(replayedIndex).toBeLessThan(doneIndex)
     expect(written[replayedIndex]!.params).toEqual({ runId: 'srv-tool-replay', entry })
+    expect(resumeTools).toEqual([entry, { ...entry, toolSeq: 1 }])
   })
 
   test('workflow/start：非法 resumeTools 以 -32602 拒绝且不启动 run', async () => {
@@ -229,6 +231,7 @@ return { r }`
     const invalid: unknown[] = [
       { invalid: true },
       [42],
+      [valid, { ...valid, outcome: null }],
       [{ ...valid, toolSeq: -1 }],
       [{ ...valid, toolSeq: 1.5 }],
       [{ ...valid, agentSeq: '1' }],
