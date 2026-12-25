@@ -121,6 +121,10 @@ sed 's/\["workflow"\]/["missing"]/' metadata > target/ci-cargo.json
 assert_full peri-tui
 sed '/"id":"acp", "dependencies"/p' metadata > target/ci-cargo.json
 assert_full peri-tui
+# 外层成员独立，但其测试目录下的嵌套包属于 Swarm 的依赖。
+sed 's|/peri-workflow/Cargo.toml|/peri-tui/tests/fixtures/inner/Cargo.toml|' metadata > target/ci-cargo.json
+classify peri-tui pull_request M peri-tui/tests/fixtures/inner/src/lib.rs
+assert_full peri-tui
 # 工作区增加依赖时，原本可以跳过的包也必须恢复完整检查。
 sed 's/\["workflow"\]/["workflow","ui"]/' metadata > target/ci-cargo.json
 assert_full peri-tui

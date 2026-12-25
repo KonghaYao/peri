@@ -33,9 +33,12 @@ def independent_members(metadata):
         pending.extend(edges)
 
     # 目录名可能与包名不同，如 peri-sandbox-service 中的 peri-sandbox。
+    dirs = {key: Path(pkg["manifest_path"]).parent for key, pkg in packages.items()}
+    # 分类只传最外层目录。若其下还嵌有其他包，就不能据此确认文件归属。
+    parents = {parent for path in dirs.values() if path.is_relative_to(root) for parent in path.parents}
     return {
-        Path(packages[key]["manifest_path"]).parent.relative_to(root).as_posix()
-        for key in members - seen
+        dirs[key].relative_to(root).as_posix()
+        for key in members - seen if dirs[key] not in parents
     }
 
 
