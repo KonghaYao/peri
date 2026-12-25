@@ -102,6 +102,17 @@ fn literal_paths_and_per_call_cwd_are_rechecked_in_real_bash() {
             .output()
             .unwrap()
     };
+    // An older system Bash (e.g. on macOS) may not implement cd -e.
+    // A target missing that option must stop before executing the request.
+    if !run("builtin cd -Pe -- .".into()).status.success() {
+        assert_eq!(run(loc.probe()).status.code(), Some(71));
+        let result = run(loc
+            .script("/root", "/root", &request("echo BAD", None))
+            .unwrap());
+        assert_eq!(result.status.code(), Some(71));
+        assert!(result.stdout.is_empty());
+        return;
+    }
     let (r, cwd) = location::parse_probe(&run(loc.probe()).stdout).unwrap();
     assert_eq!(cwd, nested.to_str().unwrap());
     let exec = |body, dir| run(loc.script(&r, &cwd, &request(body, dir)).unwrap());

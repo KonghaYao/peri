@@ -61,7 +61,8 @@
 
 - `local` 自动指向本地原目录。远端省略类型时使用 SSH。预先登记 SSH 别名、可信主机公钥和非交互认证。支持简单的 OpenSSH Host 条目，运行时禁用交互、转发与自定义命令。首次登记和密码交互由用户在会话外完成。
 - 每次远端执行都从绝对 `root` 和相对子目录 `startDir`（默认 `.`）定位，复核物理路径。缺失目录、越界链接或启动路径变化会中止调用。任意 Bash 的权限由目标账户和系统决定。
-- HTTP 显式启用 OpenSandbox execd 的命令接口。`credentialRef` 是宿主的环境变量名。远端只运行一次性 Bash 命令，文件和搜索操作还需对应的常见命令行工具，不部署 Peri 或常驻 worker。
+- HTTP 显式启用 OpenSandbox execd 的命令接口。`credentialRef` 是宿主的环境变量名。远端按请求执行 Bash，不需要部署 Peri 或常驻 worker。
+- 一期远端文件工具按 GNU/Linux 验证。目录定位需要支持 `cd -Pe` 的 Bash。读取使用 `head`、`base64`，写入另需 `flock`、`cmp`、`mktemp`、GNU `mv -T` 和 `chmod --reference` 等工具。检索使用 `find` 与 `rg`。缺少所需工具时对应操作失败，不回退到宿主文件。
 - 在 TUI 状态栏选择执行位置。主 Agent 也可通过独立的 `RestartWorkspace` 调用提出建议。工具结果持久化后结束本轮，用户在空闲时确认。新一轮执行会使原建议过期。
 
 ### 准入、发布与恢复

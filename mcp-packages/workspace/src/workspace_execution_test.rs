@@ -136,35 +136,40 @@ async fn switches_without_reconnecting_or_falling_back() {
         .await
         .contains("one.txt"));
     }
-    let literal = "' $(touch injected) & $PATH";
-    call(
-        &client,
-        "Edit",
-        json!({"file_path":"one.txt","old_string":"remote","new_string":literal}),
-        true,
-    )
-    .await;
-    assert!(
-        call(&client, "Bash", json!({"command":"cat one.txt"}), true)
+    // This fixture runs the target program on the test host. Successful
+    // writes require Linux flock, chmod --reference and mv -T.
+    #[cfg(target_os = "linux")]
+    {
+        let literal = "' $(touch injected) & $PATH";
+        call(
+            &client,
+            "Edit",
+            json!({"file_path":"one.txt","old_string":"remote","new_string":literal}),
+            true,
+        )
+        .await;
+        assert!(
+            call(&client, "Bash", json!({"command":"cat one.txt"}), true)
+                .await
+                .contains(literal)
+        );
+        call(
+            &client,
+            "Write",
+            json!({"file_path":"a'b.txt","content":literal}),
+            true,
+        )
+        .await;
+        assert!(call(&client, "Glob", json!({"pattern":"*.txt"}), true)
             .await
-            .contains(literal)
-    );
-    call(
-        &client,
-        "Write",
-        json!({"file_path":"a'b.txt","content":literal}),
-        true,
-    )
-    .await;
-    assert!(call(&client, "Glob", json!({"pattern":"*.txt"}), true)
-        .await
-        .contains("a'b.txt"));
-    assert_eq!(
-        fs::read_to_string(target.path().join("a'b.txt")).unwrap(),
-        literal
-    );
-    assert!(!target.path().join("injected").exists());
-    assert!(!host.path().join("a'b.txt").exists());
+            .contains("a'b.txt"));
+        assert_eq!(
+            fs::read_to_string(target.path().join("a'b.txt")).unwrap(),
+            literal
+        );
+        assert!(!target.path().join("injected").exists());
+        assert!(!host.path().join("a'b.txt").exists());
+    }
     *slot.try_switch(1).unwrap() = WorkspaceRuntime {
         epoch: 2,
         ..Default::default()
@@ -268,6 +273,8 @@ async fn instruction_probe_distinguishes_absence_from_read_failure() {
     assert!(crate::remote_instructions(&runtime).await.is_err());
 }
 
+// Rewind first performs a real GNU/Linux write on the emulated target.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn remote_rewind_and_output_refs_are_bound_to_one_epoch() {
     use rmcp::model::{
@@ -346,4 +353,116 @@ async fn remote_rewind_and_output_refs_are_bound_to_one_epoch() {
     drop(client);
     server_task.await.unwrap();
     server.shutdown_shell_tasks().await;
+}
+
+#[tokio::test]
+async fn missing_remote_lock_utility_cannot_write_either_copy() {
+    struct NoLock(Target);
+    #[async_trait::async_trait]
+    impl BashTransport for NoLock {
+        async fn exec(
+            &self,
+            mut request: BashRequest,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<ExecStream> {
+            request.script.insert_str(0, "flock(){ return 127; }\n");
+            self.0.exec(request, cancel).await
+        }
+    }
+    let local = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    fs::write(local.path().join("note"), "local").unwrap();
+    fs::write(peer.path().join("note"), "peer").unwrap();
+    let mut view = remote(peer.path());
+    view.transport = Some(Arc::new(NoLock(Target(peer.path().into()))));
+    let slot = WorkspaceSlot::new(view, vec![]);
+    let server = WorkspaceMcpServer::standalone(local.path().to_string_lossy())
+        .with_workspace_slot(Some(slot.clone()));
+    let (client, task) = connect(server.clone(), ClientCapabilities::default()).await;
+    let read = json!({"file_path":"note"});
+    assert!(call(&client, "Read", read.clone(), true)
+        .await
+        .contains("peer"));
+    let error = call(
+        &client,
+        "Write",
+        json!({"file_path":"note","content":"replaced"}),
+        false,
+    )
+    .await;
+    assert!(error.contains("127"), "{error}");
+    assert_eq!(
+        fs::read_to_string(local.path().join("note")).unwrap(),
+        "local"
+    );
+    assert_eq!(
+        fs::read_to_string(peer.path().join("note")).unwrap(),
+        "peer"
+    );
+    assert_eq!(slot.try_acquire().unwrap().epoch, 1);
+    assert!(call(&client, "Read", read, true).await.contains("peer"));
+    drop(client);
+    task.await.unwrap();
+    server.shutdown_shell_tasks().await;
+}
+
+#[tokio::test]
+async fn two_sessions_sharing_a_local_root_only_follow_their_own_switches() {
+    let local = tempfile::tempdir().unwrap();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    for (dir, content) in [
+        (&local, "owner-local"),
+        (&a, "builder-a"),
+        (&b, "builder-b"),
+    ] {
+        fs::write(dir.path().join("note"), content).unwrap();
+    }
+    let one = WorkspaceSlot::default();
+    let two = WorkspaceSlot::default();
+    let make = |slot| {
+        WorkspaceMcpServer::standalone(local.path().to_string_lossy())
+            .with_workspace_slot(Some(slot))
+    };
+    let first = make(one.clone());
+    let second = make(two.clone());
+    let (left, left_task) = connect(first.clone(), ClientCapabilities::default()).await;
+    let (right, right_task) = connect(second.clone(), ClientCapabilities::default()).await;
+    let check = |left_expected: &'static str, right_expected: &'static str| {
+        let left = &left;
+        let right = &right;
+        async move {
+            let (l, r) = tokio::join!(
+                call(left, "Read", json!({"file_path":"note"}), true),
+                call(right, "Read", json!({"file_path":"note"}), true),
+            );
+            assert!(l.contains(left_expected), "{l}");
+            assert!(r.contains(right_expected), "{r}");
+        }
+    };
+    check("owner-local", "owner-local").await;
+    let pinned = two.try_acquire().unwrap();
+    let mut first_peer = remote(a.path());
+    first_peer.target_id = "a".into();
+    *one.try_switch(0).unwrap() = first_peer;
+    check("builder-a", "owner-local").await;
+    assert!(two.try_switch(0).is_err());
+    let mut second_peer = remote(b.path());
+    second_peer.target_id = "b".into();
+    second_peer.epoch = 2;
+    *one.try_switch(1).unwrap() = second_peer;
+    check("builder-b", "owner-local").await;
+    drop(pinned);
+    *two.try_switch(0).unwrap() = remote(a.path());
+    check("builder-b", "builder-a").await;
+    *one.try_switch(2).unwrap() = WorkspaceRuntime {
+        epoch: 3,
+        ..Default::default()
+    };
+    check("owner-local", "builder-a").await;
+    drop((left, right));
+    left_task.await.unwrap();
+    right_task.await.unwrap();
+    first.shutdown_shell_tasks().await;
+    second.shutdown_shell_tasks().await;
 }
