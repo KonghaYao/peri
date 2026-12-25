@@ -16,7 +16,7 @@
  * 只有 `journalStore.read()` 真正执行（续跑且脚本未变）后才启用回放；匹配项直接
  * 返回记录值并发送 `tool/replayed`，不发布 `tool/task`。首个不匹配起全部转 live。
  *
- * 生命周期：run 开始时 `installToolGlobal(runId)`，run 结束时调用其返回的
+ * 生命周期：run 开始时 `installToolGlobal(runId, signal)`，run 结束时调用其返回的
  * restore（或 `uninstallToolGlobal()`）恢复旧值。宿主 stop/kill 由
  * `rejectPendingToolCalls` 以 `cancelled` 结算未决调用。
  */
@@ -59,8 +59,8 @@ type GlobalWithTool = typeof globalThis & { tool?: unknown }
 /** taskId 序号：单进程只执行一个 run，序号仍保证 run 内（及跨测试安装）唯一。 */
 let toolTaskSeq = 0
 
-/** 当前已安装 hook 的 runId；未安装时 `tool()` 以 `tool_unavailable` 失败。 */
-let activeRunId: string | undefined
+/** 工具 hook 与引擎共用同一运行的取消信号。 */
+let activeRun: { runId: string; signal?: AbortSignal } | undefined
 
 /** 最近一次安装的恢复函数（`uninstallToolGlobal` 用）。 */
 let restoreInstalled: (() => void) | undefined
@@ -265,13 +265,18 @@ export async function tool(
     )
   }
 
-  const runId = activeRunId
-  if (!runId) {
+  if (!activeRun?.runId) {
     throw new WorkflowToolError(
       'tool_unavailable',
       effectiveName,
       'tool() is not available outside an active workflow run',
     )
+  }
+
+  const { runId, signal } = activeRun
+  // kill 清空的回放前缀不能被宿主误判为脚本分叉。
+  if (signal?.aborted) {
+    throw new WorkflowToolError('cancelled', effectiveName, 'workflow killed by host')
   }
 
   const seq = replayCursor
@@ -294,7 +299,7 @@ export async function tool(
  * 嵌套 `workflow()` 复用同一进程 / runId，因此只安装一次即可。重复安装会先
  * 恢复上一次，避免 hook 堆叠丢失宿主原有全局值。
  */
-export function installToolGlobal(runId: string): () => void {
+export function installToolGlobal(runId: string, signal?: AbortSignal): () => void {
   restoreInstalled?.()
 
   const target = globalThis as GlobalWithTool
@@ -302,7 +307,8 @@ export function installToolGlobal(runId: string): () => void {
   const previous = target.tool
   const hook: ToolHook = (effectiveName, args) => tool(effectiveName, args)
 
-  activeRunId = runId
+  const run = { runId, signal }
+  activeRun = run
   target.tool = hook
 
   let restored = false
@@ -315,7 +321,7 @@ export function installToolGlobal(runId: string): () => void {
       delete target.tool
     }
     if (restoreInstalled === restore) restoreInstalled = undefined
-    if (activeRunId === runId) activeRunId = undefined
+    if (activeRun === run) activeRun = undefined
   }
   restoreInstalled = restore
   return restore

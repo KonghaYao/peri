@@ -170,7 +170,9 @@
 
 - `kind` 只有 `"ok"` / `"error"`；`content` 恒为字符串，`structuredContent` / `details` 无值时字段省略。
 - `code` 取值为 `tool_not_found` | `invalid_arguments` | `tool_unavailable` | `policy_denied` | `approval_unavailable` | `not_executed` | `tool_error` | `protocol_error` | `task_accepted` | `outcome_unknown` | `cancelled`。
-- run 结束/kill 时未决调用由 `rejectPendingToolCalls` 以 `cancelled` 结算（不残留悬挂 promise）。
+- 运行结束或取消时，`rejectPendingToolCalls` 以 `cancelled` 结算未决调用。
+  取消信号生效后、工具入口卸载前，新调用也以 `cancelled` 拒绝，不占用工具序号，
+  不发送 `tool/task` 或 `tool/replayed`。
 
 #### `tool/replayed`
 

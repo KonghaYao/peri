@@ -8,6 +8,7 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { handleRequest } from '../src/server'
+import { tool, WorkflowToolError } from '../src/tool'
 import { WORKFLOW_BUILD_ID, WORKFLOW_PROTOCOL_VERSION } from '../src/types'
 import { handleTaskResult, handleToolResult, setOutWriter } from '../src/rpc'
 
@@ -217,6 +218,34 @@ return { r }`
     expect(replayedIndex).toBeLessThan(doneIndex)
     expect(written[replayedIndex]!.params).toEqual({ runId: 'srv-tool-replay', entry })
     expect(resumeTools).toEqual([entry, { ...entry, toolSeq: 1 }])
+  })
+
+  test('续跑取消后，尚未卸载的工具入口不会回放或发布实时任务', async () => {
+    written = []
+    const runId = 'srv-kill-replay'
+    const script = `export const meta = { name: 'kill-replay', description: 'kill test' }
+return await agent('hold')`
+    await handleRequest({
+      jsonrpc: '2.0', id: 8, method: 'workflow/start',
+      params: {
+        runId, cwd: '/tmp', script, resumeFromRunId: 'src', resume: [],
+        resumeTools: [{
+          toolSeq: 0, agentSeq: 0, taskId: 'tool-1', toolName: 'Read',
+          arguments: {}, outcome: { kind: 'ok', content: 'cached' },
+        }],
+      },
+    })
+    await waitFor((m) => m.method === 'agent/task')
+    // 在引擎的 finally 卸载入口前调用，覆盖 kill 与脚本继续运行的窗口。
+    const killing = handleRequest({ jsonrpc: '2.0', id: 9, method: 'workflow/kill', params: { runId } })
+    const late = tool('Read', {}).catch((error: unknown) => error)
+    await killing
+    await waitFor((m) => m.method === 'workflow/done')
+    expect(written.some((m) => m.method === 'tool/task' || m.method === 'tool/replayed')).toBe(false)
+    const error = await late
+    expect(error).toBeInstanceOf(WorkflowToolError)
+    expect((error as WorkflowToolError).code).toBe('cancelled')
+    expect((error as WorkflowToolError).tool).toBe('Read')
   })
 
   test('workflow/start：非法 resumeTools 以 -32602 拒绝且不启动 run', async () => {

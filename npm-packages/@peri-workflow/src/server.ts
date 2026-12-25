@@ -365,7 +365,7 @@ async function runWorkflowAsync({
 
   // 脚本工具原语：run 期间把 `globalThis.tool` 指向宿主工具通道；嵌套
   // `workflow()` 复用同一 run/hook，run 结束或 kill 后恢复宿主原有全局值。
-  const restoreToolGlobal = installToolGlobal(runId)
+  const restoreToolGlobal = installToolGlobal(runId, currentAbortController.signal)
   let result: WorkflowRunResult
   try {
     result = await engine.runWorkflow({
