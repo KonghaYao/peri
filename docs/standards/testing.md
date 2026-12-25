@@ -331,6 +331,7 @@ impl ReactLLM for EchoLLM {
   - **主线复用**：仅对单提交 squash 的首次主线推送，按工作流核对 24 小时内同仓 PR 最后一次成功验证。要求父提交、PR 头、实际检出的 Git 树（含工作流、工具锁和补丁）、矩阵标签和必跑任务一致。各构建任务必须精确命中 Rust 缓存，且跑过完整验证。普通 CI 的 UI 精简检查和 Sandbox 的 dev 构建不能代替完整验证。证据不全、缓存未命中或手动重跑时按原规则执行。主线仍运行分类、文档门禁、适用的 Lean 检查、`CI result` 及命中的 Sandbox 包测试。复用记录链接至 PR 运行，主线不重复归档；发布与部署保持独立。
   - **macOS 排队**：仅对同仓、当前 PR 或 main 的最新失败运行，首次尝试中出现唯一等待 900–930 秒、没有执行机和步骤的 macOS 取消任务，且其他任务无实际失败时，自动申请一次单任务重跑。整体取消、已启动任务、旧提交和发布均不重跑。策略测试见 `python3 scripts/test-ci-retry-macos.py` 和 `python3 scripts/test-ci-verified-pr.py`。
   - **Sandbox 构建**：在 [Sandbox 工作流](../../.github/workflows/peri-sandbox.yml) 中，普通共享 Rust 源码 PR 保留独立测试和 Linux x64、Linux ARM64、macOS ARM64 的 dev 链接，省去发布归档与上传。平台判断会读取变更文件的新旧版本，确保只改动平台条件块内部也能识别。Sandbox 自身、平台或构建输入、无法安全归类的 PR、未复用的主线推送、标签和手动运行仍走完整 release 构建。普通 PR 和 main 的 Sandbox 使用 macOS 15 ARM64，标签和手动运行保留 macos-latest。原生构建按目标、镜像、profile 和依赖输入缓存编译依赖，仅成功的主线推送写入。标签只恢复下载缓存。
+  - **依赖缓存**：Windows 工作区测试与非标签 Sandbox 构建按平台和用途隔离，使用[外部依赖键](../../scripts/ci-dependency-cache.py)。只改工作区包之间的引用或复用已锁定的依赖时，保留第三方产物，由 Cargo 按指纹校验特性和实际编译输入。外部锁定包、工具链、编译环境、profile 配置或补丁变化时换键，首次构建需要预热。仅成功的 main 推送写入，交叉构建只缓存宿主下载。验证见 `python3 scripts/test-ci-dependency-cache.py`。
   - **发布验证**：以 [Agent release](../../.github/workflows/release-agent.yml) 对候选提交的运行和实际产物为准；普通 CI 绿灯、本地 `--release` 构建均不能替代发布平台矩阵、归档内容及校验和检查。Workflow sidecar 构建和身份校验失败时，不得进入发布构建；校验归档时仍须核对 sidecar 内容身份。发布只编译各流程指定的交付目标，不等同于 workspace 全目标构建；若变更需要验证例程、基准等常规目标的独立编译与链接，手动运行下面的全目标命令。
 - **Verify**：交付报告分别列出本地命令与终态、普通 CI 的提交与汇总结果、发布候选的 tag／提交与产物结果；未执行或未纳入范围的阶段明确标注，不写成已通过。
 

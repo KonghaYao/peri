@@ -74,6 +74,7 @@ jobs:
                   bash scripts/test-ci-workspace-tests.sh
                   python3 scripts/test-ci-verified-pr.py
                   python3 scripts/test-ci-retry-macos.py
+                  python3 scripts/test-ci-dependency-cache.py
 
             - name: Check feature and authority documentation
               run: mise run check:docs
@@ -249,12 +250,22 @@ jobs:
             # 由于 $CARGO_HOME/config.toml 已生效，rust-cache 原生 cargo metadata 直接成功；
             # 仅默认分支写入基线缓存，避免 PR 刷爆 10GB 缓存配额。
             # ==================================================================
+            # 部分命中时 rust-cache 会按 7 天清理旧产物。Windows 以外部依赖和
+            # 编译环境作为精确键，避免仅改工作区依赖关系就清掉仍有效的产物。
+            - name: Identify Windows build dependencies
+              if: runner.os == 'Windows'
+              id: dependency-key
+              shell: bash
+              run: python scripts/ci-dependency-cache.py
+
             - name: Cache cargo registry and build
               id: rust-cache
               uses: Swatinem/rust-cache@v2
               with:
-                  shared-key: ${{ matrix.cache_key }}-peri-${{ env.PERI_CACHE_GEN }}
-                  save-if: ${{ github.ref == 'refs/heads/main' }}
+                  shared-key: ${{ matrix.cache_key }}-peri-${{ env.PERI_CACHE_GEN }}${{ steps.dependency-key.outputs.suffix }}
+                  add-rust-environment-hash-key: ${{ runner.os != 'Windows' }}
+                  cache-bin: ${{ runner.os != 'Windows' }}
+                  save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
             # rust-cache 恢复 target/ 后 target/peri-*-patches 会消失，而 config.toml
             # 指向这些目录；不重新物化则 cargo metadata 报 patch location 不含对应 crate。
