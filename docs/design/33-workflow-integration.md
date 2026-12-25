@@ -273,7 +273,9 @@ const result = await tool('Read', { file_path: '/abs/path' })
 
 宿主以新的 run ID 启动恢复，将来源 run 写入 `resumeFromRunId`。严格读取 `journal.jsonl` 和 `tools.jsonl` 时，缺文件、I/O 错误、非法 JSON 或不连续的 Agent 序号需向调用方报告；有效的空文件表示来源运行没有相应调用。Agent 仅复用从 seq=0 起、参数 key 匹配的连续成功前缀；遇到 dead、skipped 或分叉后重新执行后续调用。脚本工具依据同一前缀决定是否复用，规则如下。
 
-新建的 run 在发布脚本工具任务前，将序号和任务 ID 持久化到 `tools-issued.jsonl`。结果落盘后才提交工具终态；结果落盘失败会将任务记为 `outcome_unknown` 并使 run 失败。恢复前，宿主核对每条已发布调用的结果。恢复链中，继承的前缀复制、分叉或结束前，新 run 不能作为另一轮恢复的来源。旧格式保留有效 `tools.jsonl` 的读取能力。Unix 上运行目录及其父目录的新增条目也在首次准入前同步到磁盘；其他平台沿用文件系统对目录项的掉电保证。磁盘清理保留最近 50 个已结束且已释放运行锁的目录，正在运行或无法确认状态的目录单独保留。
+新建的 run 在发布脚本工具任务前，将序号和任务 ID 持久化到 `tools-issued.jsonl`。结果落盘后才提交工具终态；结果落盘失败会将任务记为 `outcome_unknown` 并使 run 失败。恢复前，宿主核对每条已发布调用的结果。旧格式保留有效 `tools.jsonl` 的读取能力。Unix 上运行目录及其父目录的新增条目也在首次准入前同步到磁盘；其他平台沿用文件系统对目录项的掉电保证。磁盘清理保留最近 50 个已结束且已释放运行锁的目录，正在运行或无法确认状态的目录单独保留。
+
+恢复运行复制完继承的工具前缀、转入实时调用或未被取消而自然结束后，宿主才移除 `tool-replay.pending`。若取消打断了复制，即使随后收到 `workflow/done`，也保留标记并拒绝将该运行作为新的恢复来源，避免重复执行未复制的工具调用。
 
 宿主把每次脚本工具调用写入本 run 的 `tools.jsonl`（`ToolJournalEntry`，字段：
 `toolSeq` / `agentSeq` / `taskId` / `toolName` / `arguments` / `outcome`）。续跑时宿主经

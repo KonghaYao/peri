@@ -803,6 +803,43 @@ async fn unknown_tool_side_effects_project_without_failing_the_run() {
     }
 }
 
+#[test]
+fn cancelled_resume_keeps_incomplete_tool_history_pending() {
+    for (cancelled, status, readable) in [
+        (true, "completed", false),
+        (true, "failed", false),
+        (false, "killed", false),
+        (false, "completed", true),
+        (false, "failed", true),
+    ] {
+        let tmp = tempfile::tempdir().expect("应创建临时运行目录");
+        let journal = WorkflowJournalStore::new(tmp.path().to_str().expect("目录应为 UTF-8"));
+        let _lease = journal
+            .init_run_for("run-1", "return null", true)
+            .expect("恢复运行应创建待确认标记");
+        let scope = crate::runner::scope::RunScope::new();
+        if cancelled {
+            scope.cancel();
+        }
+        let done = crate::protocol::WorkflowDoneParams {
+            run_id: "run-1".into(),
+            status: status.into(),
+            return_value: None,
+            error: None,
+        };
+        super::finish_tool_replay_on_done(&journal, &scope, &done).expect("应处理回放终态");
+        let tools = journal.read_tools_strict("run-1");
+        if readable {
+            assert!(tools.expect("自然结束后应可恢复").is_empty());
+        } else {
+            assert_eq!(
+                tools.expect_err("取消不能放行未复制完的工具记录").kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+}
+
 /// issue #407 阶段 2：`tool/replayed` 把重放 entry 追加到当前 run 的 tools.jsonl。
 #[tokio::test]
 async fn tool_replayed_appends_the_entry_to_the_active_run() {
