@@ -59,7 +59,9 @@ pub fn PopupOverlay(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         Some(PopupKind::AskUser) => render_empty(), // AskUser 已迁移为 Panel
         Some(PopupKind::Rewind) => render_popup(element!(RewindPopup()).into(), term_w, term_h),
         Some(PopupKind::WorkspaceSwitch) => {
-            render_popup(element!(WorkspaceSwitchPopup()).into(), term_w, term_h)
+            // The picker sizes its own dialog. Its backdrop also owns scrolling outside it.
+            *atoms::POPUP_AREA.state().write_no_update() = None;
+            element!(WorkspaceSwitchPopup()).into()
         }
         Some(PopupKind::OAuth) => render_popup(element!(OAuthPopup()).into(), term_w, term_h),
         Some(PopupKind::Confirm) => render_popup(element!(ConfirmPopup()).into(), term_w, term_h),
