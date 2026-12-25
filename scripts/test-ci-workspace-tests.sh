@@ -30,8 +30,16 @@ cat > scripts/cargo-rmcp-patched.sh <<'MOCK'
 set -euo pipefail
 case "$1" in
     check)
-        [[ "$CARGO_BUILD_JOBS" == 2 && "$*" == *--all-targets* ]]
+        [[ "$*" == *--all-targets* && "$*" == *--locked* ]]
         echo "$*" >> checks
+        # 第一组开始后才允许模拟主测试退出，在第二组前确认已被回收。
+        if [[ "${SYNC:-}" && "$*" == *' --no-default-features' ]]; then
+            for _ in {1..200}; do
+                if ! kill -0 "$WORKSPACE_TEST_PID" 2>/dev/null; then exit 0; fi
+                sleep 0.02
+            done
+            exit 81
+        fi
         exit "${CHECK_EXIT:-0}" ;;
     tree)
         if [[ "$*" == *--all-features* ]]; then
@@ -39,14 +47,20 @@ case "$1" in
             echo "${EXTRA_DEP:-}"
             exit 0
         fi
+        [[ "$*" == *'--prefix depth --format |{f}|{p}'* && "$*" == *'--edges normal'* ]]
         echo "$*" >> trees
+        echo "0||peri-swarm v1"
+        echo "1|opentelemetry|example v1 (proc-macro)"
         case "$*" in
-            *'--features telemetry'*) echo "opentelemetry v1" ;;
+            *'--features telemetry'*)
+                echo "1||opentelemetry v1"
+                echo "2|trace|example v1"
+                echo "2|trace|example v1 (*)" ;;
             *'--features rivet'*)
-                echo "rivetkit v1"
-                if [[ "$*" != *'--depth 1'* ]]; then echo "opentelemetry v1"; fi ;;
-            *--no-default-features*) echo "${LEAK:-}" ;;
-            *) echo "rivetkit v1 opentelemetry v1" ;;
+                echo "1||rivetkit v1"
+                echo "${OTEL_DEPTH:-2}||opentelemetry v1" ;;
+            *--no-default-features*) if [[ "${LEAK:-}" ]]; then echo "$LEAK"; fi ;;
+            *) echo "1||rivetkit v1"; echo "1||opentelemetry v1 (*)" ;;
         esac ;;
     *) exit 2 ;;
 esac
@@ -58,14 +72,26 @@ run_linux() {
     : > checks
     : > trees
     RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request \
-        bash scripts/ci-workspace-tests.sh bash -c 'exit "${TEST_EXIT:-0}"' || result=$?
+        bash scripts/ci-workspace-tests.sh bash -c '
+            if [[ "${SYNC:-}" ]]; then
+                for _ in {1..200}; do [[ ! -s checks ]] || exit 0; sleep 0.02; done
+                exit 82
+            fi
+            exit "${TEST_EXIT:-0}"
+        ' || result=$?
     [[ "$result" == "$expected" ]]
 }
-UI_ONLY=true run_linux 0
-[[ ! -s checks && "$(wc -l < trees)" -eq 8 ]]
+UI_ONLY=true run_linux 0 > summary
+[[ ! -s checks && "$(wc -l < trees)" -eq 4 ]]
+grep -q 'none -> telemetry: new feature sets on 1 shared packages .*example@v1' summary
 UI_ONLY=true EXTRA_DEP='peri-theme v1' run_linux 0
-[[ "$(wc -l < checks)" -eq 4 && "$(wc -l < trees)" -eq 8 ]]
-UI_ONLY=true LEAK='rivetkit v1' run_linux 1
+[[ "$(wc -l < checks)" -eq 4 && "$(wc -l < trees)" -eq 4 ]]
+UI_ONLY=true LEAK='2||rivetkit v1' run_linux 1
+UI_ONLY=true OTEL_DEPTH=1 run_linux 1
+UI_ONLY=true LEAK='invalid row' run_linux 1
+SYNC=true run_linux 0
+[[ "$(wc -l < checks)" -eq 4 && "$(grep -c -- '--jobs' checks)" -eq 1 ]]
+head -1 checks | grep -q -- '--jobs 2 --no-default-features'
 CHECK_EXIT=23 run_linux 23
 TEST_EXIT=17 run_linux 17
 [[ "$(wc -l < checks)" -eq 4 ]]
