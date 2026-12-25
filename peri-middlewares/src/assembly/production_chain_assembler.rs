@@ -265,7 +265,7 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 ChainSlot::Hook => {
                     hooks::add_hooks(ctx, &mut chain, selected.contains(&ChainSlot::Permission));
                 }
-                // ── 第五组：Permission + AskUser(HITL) + SubAgent（条件中间件） ──
+                // ── 第五组：Permission + AskUser(HITL) + WorkspaceSwitch + SubAgent ──
                 // PermissionMiddleware = 审批钩子（10_hitl 段落）；新
                 // HumanInTheLoopMiddleware = 提问通道（AskUserQuestion 工具 +
                 // 12_ask_user 段落），各自独立关闭——关闭提问 → AskUserQuestion
@@ -288,15 +288,12 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                         .mcp_pool
                         .as_ref()
                         .and_then(|pool| pool.workspace_slot())
-                        .filter(|slot| {
-                            !slot.targets().is_empty() && !ctx.coordinator_mode.is_active()
-                        })
+                        .filter(|slot| !slot.targets().is_empty())
                     {
                         chain.add(Box::new(
                             crate::workspace_switch::WorkspaceSwitchMiddleware::new(
                                 ctx.session_id.clone(),
                                 slot,
-                                ctx.coordinator_mode.clone(),
                             ),
                         ));
                     }

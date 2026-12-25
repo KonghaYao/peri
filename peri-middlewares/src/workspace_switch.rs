@@ -5,7 +5,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use peri_acp_types::{
-    coordinator::CoordinatorMode,
     interaction::InteractionAttribution,
     meta_harness::{ChainSlot, RESTART_WORKSPACE_TOOL},
     session::ExecutionBinding,
@@ -34,7 +33,6 @@ struct Pending {
 struct RestartWorkspace {
     session_id: String,
     slot: WorkspaceSlot,
-    coordinator: Arc<CoordinatorMode>,
     pending: Arc<Mutex<Option<Pending>>>,
 }
 
@@ -92,7 +90,6 @@ impl BaseTool for RestartWorkspace {
             || ctx.tool_call_id.as_ref() != Some(&tool_call_id)
             || ctx.invocation_id.is_none()
             || ctx.cancellation.is_cancelled()
-            || self.coordinator.is_active()
             || !self.slot.targets().contains(&target_id)
         {
             return Err("workspace proposal unavailable for this caller or target".into());
@@ -126,15 +123,10 @@ impl BaseTool for RestartWorkspace {
 pub(crate) struct WorkspaceSwitchMiddleware(RestartWorkspace);
 
 impl WorkspaceSwitchMiddleware {
-    pub(crate) fn new(
-        session_id: String,
-        slot: WorkspaceSlot,
-        coordinator: Arc<CoordinatorMode>,
-    ) -> Self {
+    pub(crate) fn new(session_id: String, slot: WorkspaceSlot) -> Self {
         Self(RestartWorkspace {
             session_id,
             slot,
-            coordinator,
             pending: Arc::default(),
         })
     }
@@ -147,7 +139,7 @@ impl Middleware for WorkspaceSwitchMiddleware {
     }
 
     fn collect_tools(&self, _cwd: &str) -> Vec<Box<dyn BaseTool>> {
-        if self.0.slot.targets().is_empty() || self.0.coordinator.is_active() {
+        if self.0.slot.targets().is_empty() {
             return Vec::new();
         }
         vec![Box::new(self.0.clone())]

@@ -71,7 +71,7 @@
 
 候选包含命令通道、目录、目标环境和项目指令。SQLite 在同一事务内检查旧版本、更新 `threads.config.workspaceExecution` 并写入一条被动 Info 提醒。Agent 在后续推理前收到提醒，无需另发请求。提交后刷新目录和 App 执行凭据，整体发布新版本。明确失败保留原目标，提交状态不明则暂停执行。重试最近一次相同操作可读回原结果。冷恢复验证登记、执行位置和目标修订，远端不可用时拒绝执行。
 
-当前范围是可写本地存储与内置 Workspace，不与 Board、Vault 或独立远端 Workspace 服务混用。远端禁用依赖本地目录的 hooks、项目技能、子 Agent 和本地文件补全。切换后禁用旧文件回退和历史工作流重放。全局模型设置、会话权限策略、外部 MCP 服务以及宿主凭据仍在本机。
+当前范围是可写本地存储与内置 Workspace，不与 Vault 或独立远端 Workspace 服务混用。远端禁用依赖本地目录的 hooks、项目技能、子 Agent 和本地文件补全。切换后禁用旧文件回退和历史工作流重放。全局模型设置、会话权限策略、外部 MCP 服务以及宿主凭据仍在本机。
 
 [Host 准入](../../peri-acp/src/host/requests/execution.rs) · [执行契约](../../peri-acp-types/src/workspace_execution.rs) · [传输](../../peri-middlewares/src/workspace_transport.rs) · [往返测试](../../peri-acp/src/host/requests/execution_test.rs)
 

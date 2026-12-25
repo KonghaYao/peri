@@ -254,7 +254,7 @@ impl Execution {
         };
         ensure!(
             enabled && storage.execution_writer().is_some(),
-            "switchable workspaces require writable local sessions, builtin Workspace and no Board, Vault or WorkspaceRemote binding"
+            "switchable workspaces require writable local sessions, builtin Workspace and no Vault or WorkspaceRemote binding"
         );
         let initial = if restoring {
             "local"

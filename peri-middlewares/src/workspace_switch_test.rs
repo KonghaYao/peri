@@ -32,7 +32,6 @@ fn middleware() -> WorkspaceSwitchMiddleware {
             },
             vec!["local".into(), "build".into()],
         ),
-        Arc::new(CoordinatorMode::new(false)),
     )
 }
 
@@ -145,7 +144,14 @@ async fn only_interactive_direct_main_turn_can_propose() {
     .unwrap();
     assert!(outcome.results[0].1.is_error);
     assert!(mw.0.slot.proposal().is_none());
-    mw.0.coordinator.set_active(true);
+    assert!(mw.0.pending.lock().is_none());
+}
+
+#[test]
+fn interactive_session_without_registered_targets_does_not_offer_switching() {
+    let slot = WorkspaceSlot::new(WorkspaceRuntime::default(), Vec::new());
+    slot.enable_interactive();
+    let mw = WorkspaceSwitchMiddleware::new("main".into(), slot);
     assert!(mw.collect_tools("/").is_empty());
 }
 
