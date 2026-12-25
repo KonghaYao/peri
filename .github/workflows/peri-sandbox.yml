@@ -37,6 +37,7 @@ on:
             - 'mise.toml'
             - 'mise.lock'
             - 'scripts/ci-verified-pr.py'
+            - 'scripts/ci-dependency-cache.py'
             - '.github/workflows/peri-sandbox.yml'
             - '.github/actions/setup-mise/**'
         tags:
@@ -68,6 +69,7 @@ on:
             - 'mise.toml'
             - 'mise.lock'
             - 'scripts/ci-verified-pr.py'
+            - 'scripts/ci-dependency-cache.py'
             - '.github/workflows/peri-sandbox.yml'
             - '.github/actions/setup-mise/**'
     workflow_dispatch:
@@ -274,22 +276,25 @@ jobs:
               if: github.ref_type != 'tag'
               run: bash scripts/ci-materialize-patches.sh
 
-            # 锁文件和补丁放在恢复前缀中。rust-cache 另校验 rustc 和链接参数，
-            # 默认剔除 workspace 产物。cross 的编译目录属于容器，只缓存宿主依赖下载。
+            - name: Identify Sandbox build dependencies
+              if: github.ref_type != 'tag'
+              id: dependency-key
+              run: python3 scripts/ci-dependency-cache.py
+
+            # 精确键包含工具链、编译环境、补丁和外部锁定包，避免工作区清单变化触发清理。
+            # cross 的编译目录属于容器，只缓存宿主依赖下载。
             - name: Cache Sandbox dependencies
               if: github.ref_type != 'tag'
               id: rust-cache
               uses: Swatinem/rust-cache@v2
               with:
-                  shared-key: >-
-                      peri-sandbox-${{ matrix.os }}-${{ matrix.target }}-${{ env.BUILD_PROFILE }}-${{ env.PERI_CACHE_GEN }}-${{ hashFiles(
-                      'Cargo.lock', '.cargo/**', 'patches/*.patch', 'scripts/cargo-rmcp-patched.sh',
-                      'scripts/ci-materialize-patches.sh', 'scripts/prepare-peri-srt-patch.sh', 'scripts/prepare-patch-cache.py') }}
+                  shared-key: peri-sandbox-${{ matrix.os }}-${{ matrix.target }}-${{ env.BUILD_PROFILE }}-${{ env.PERI_CACHE_GEN }}${{ steps.dependency-key.outputs.suffix }}
+                  add-rust-environment-hash-key: false
                   cache-bin: false
                   cache-targets: ${{ !matrix.use_cross }}
                   save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-            # 部分命中时 rust-cache 也会清理 cross 的 target，metadata 先于构建包装脚本读取补丁。
+            # 恢复 target 后，在 metadata 查询前重新物化补丁。
             - name: Re-materialize patched crates after cache restore
               if: github.ref_type != 'tag'
               run: bash scripts/ci-materialize-patches.sh
