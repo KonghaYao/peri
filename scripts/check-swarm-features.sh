@@ -38,51 +38,59 @@ case "$*" in
     *) echo "usage: $0 [--ui-only-pr]" >&2; exit 2 ;;
 esac
 
-# 当前组合的 cargo feature 参数；空数组表示默认 feature。bash 3.2 兼容：
-# 空数组在 set -u 下不能直接展开，因此统一走 run_cargo。
-combo_args=()
-set_combo_args() {
-    combo_args=()
-    if [[ -n "$1" ]]; then
-        read -r -a combo_args <<< "$1"
+# 比较相邻组合中同名同版本的共享依赖。相同包可能经多条边出现，仅报告一次。
+previous=""
+previous_rows=""
+report_feature_changes() {
+    local name="$1" rows="$2"
+    if [[ -n "$previous" ]]; then
+        printf '%s\n' "$previous_rows" --- "$rows" | awk -F'|' -v from="$previous" -v to="$name" '
+            /^---$/ { current=1; next }
+            $1 == 0 { next }
+            {
+                split($3, p, " ")
+                id = p[1] "@" p[2]
+                if (!current) {
+                    seen[id]=1
+                    variants[id,$2]=1
+                } else if (seen[id] && !variants[id,$2] && !reported[id]++) {
+                    if (++count <= 12) names = names " " id
+                }
+            }
+            END { printf "[swarm-features] %s -> %s: new feature sets on %d shared packages (first 12):%s\n", from, to, count, names }
+        '
     fi
+    previous="$name"
+    previous_rows="$rows"
 }
 
-run_cargo() {
-    if [[ ${#combo_args[@]} -eq 0 ]]; then
-        "$cargo" "$@"
-    else
-        "$cargo" "$@" "${combo_args[@]}"
-    fi
-}
-
-# $1 组合名，$2 feature 参数。
+# 期望按直接依赖、全树分别断言 rivetkit 和 opentelemetry。剩余参数同时用于 check 和 tree。
 check_combination() {
-    local name="$1"
-    local features="$2"
-    if [[ "$compile" != true ]]; then return 0; fi
-    set_combo_args "$features"
-    printf '[swarm-features] %s: cargo check --all-targets %s\n' \
-        "$name" "${features:-<default features>}"
-    run_cargo check --locked -p peri-swarm --all-targets
-    printf '[swarm-features] %s: OK\n' "$name"
-}
+    local name="$1" want_direct_rivet="$2" want_any_rivet="$3" want_direct_otel="$4" want_any_otel="$5"
+    shift 5
+    if [[ "$compile" == true ]]; then
+        local cmd=(check --locked -p peri-swarm --all-targets)
+        if [[ "${WORKSPACE_TEST_PID:-}" =~ ^[1-9][0-9]*$ ]] && kill -0 "$WORKSPACE_TEST_PID" 2>/dev/null; then
+            cmd+=(--jobs 2)
+        fi
+        printf '[swarm-features] %s: cargo %s %s\n' "$name" "${cmd[*]}" "$*"
+        "$cargo" "${cmd[@]}" "$@"
+        printf '[swarm-features] %s: OK\n' "$name"
+    fi
 
-# $1 组合名，$2 feature 参数；$3/$4 期望直接依赖有 rivetkit/opentelemetry，
-# $5/$6 期望整棵依赖树有 rivetkit/opentelemetry（yes/no）。
-assert_tree() {
-    local name="$1"
-    local features="$2"
-    local want_direct_rivet="$3"
-    local want_any_rivet="$4"
-    local want_direct_otel="$5"
-    local want_any_otel="$6"
-    set_combo_args "$features"
-
-    local direct
-    local tree
-    direct="$(run_cargo tree --locked -p peri-swarm --edges normal --depth 1)"
-    tree="$(run_cargo tree --locked -p peri-swarm --edges normal)"
+    # 使用深度区分直接依赖和传递依赖，避免为每组再跑一次 --depth 1。
+    # 只在包名列检查依赖，防止将同名 feature 当成依赖包。
+    local rows direct tree
+    rows="$("$cargo" tree --locked -p peri-swarm --edges normal --color never \
+        --prefix depth --format '|{f}|{p}' "$@")"
+    tree="$(awk -F'|' '
+        NR == 1 && ($1 != "0" || $3 !~ /^peri-swarm v/) { exit 1 }
+        $1 !~ /^[0-9]+$/ || $3 !~ /^[^ ]+ v/ { exit 1 }
+        { split($3, pkg, " "); print pkg[1], pkg[2] }
+        END { if (NR < 2) exit 1 }
+    ' <<< "$rows")" || { echo "[swarm-features] $name: invalid cargo tree" >&2; exit 1; }
+    direct="$(awk -F'|' '$1 == 1 { split($3, pkg, " "); print pkg[1], pkg[2] }' <<< "$rows")"
+    report_feature_changes "$name" "$rows"
 
     local direct_rivet=no
     local direct_otel=no
@@ -109,23 +117,16 @@ assert_tree() {
         printf '[swarm-features] %s: FAIL: 期望 direct(rivetkit=%s opentelemetry=%s) any(rivetkit=%s opentelemetry=%s)，实际 direct(rivetkit=%s opentelemetry=%s) any(rivetkit=%s opentelemetry=%s)\n' \
             "$name" "$want_direct_rivet" "$want_direct_otel" "$want_any_rivet" "$want_any_otel" \
             "$direct_rivet" "$direct_otel" "$any_rivet" "$any_otel" >&2
-        printf '%s\n' "$tree" >&2
+        printf '%s\n' "$rows" >&2
         exit 1
     fi
     printf '[swarm-features] %s: tree OK (direct rivetkit=%s opentelemetry=%s; any rivetkit=%s opentelemetry=%s)\n' \
         "$name" "$direct_rivet" "$direct_otel" "$any_rivet" "$any_otel"
 }
 
-check_combination none "--no-default-features"
-assert_tree none "--no-default-features" no no no no
-
-check_combination telemetry "--no-default-features --features telemetry"
-assert_tree telemetry "--no-default-features --features telemetry" no no yes yes
-
-check_combination rivet "--no-default-features --features rivet"
-assert_tree rivet "--no-default-features --features rivet" yes yes no yes
-
-check_combination full ""
-assert_tree full "" yes yes yes yes
+check_combination none      no  no  no  no  --no-default-features
+check_combination telemetry no  no  yes yes --no-default-features --features telemetry
+check_combination rivet     yes yes no  yes --no-default-features --features rivet
+check_combination full      yes yes yes yes
 
 echo "[swarm-features] OK: 四组依赖图符合预期 (cargo check: $compile)"

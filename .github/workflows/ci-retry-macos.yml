@@ -1,0 +1,37 @@
+name: Retry unassigned macOS builds
+
+on:
+    workflow_run:
+        workflows: [CI, Peri Sandbox]
+        types: [completed]
+
+permissions: {}
+
+jobs:
+    retry:
+        if: >-
+            github.event.workflow_run.conclusion == 'failure' &&
+            github.event.workflow_run.run_attempt == 1 &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            (github.event.workflow_run.event == 'pull_request' ||
+             (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))
+        concurrency: retry-macos-${{ github.event.workflow_run.id }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 3
+        permissions:
+            actions: write
+            contents: read
+            pull-requests: read
+        steps:
+            # workflow_run 的 github.sha 指向默认分支。严禁检出被监测分支或读取其产物。
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+                  sparse-checkout-cone-mode: false
+                  sparse-checkout: /scripts/ci-retry-macos.py
+
+            - name: Retry only a confirmed macOS queue timeout
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: python3 -I scripts/ci-retry-macos.py

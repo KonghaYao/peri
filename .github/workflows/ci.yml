@@ -22,15 +22,21 @@ env:
     PERI_CACHE_GEN: v3
 
 jobs:
-    # 仅纯文档或纯 harness-lean 跳过 Rust。混合改动同时保留各自的检查。
+    # 保留路径分类。仅主线推送可额外复用完整 PR 的同树验证。
     changes:
         name: Classify changes
+        permissions:
+            contents: read
+            actions: read
+            pull-requests: read
         env:
             MISE_ENABLE_TOOLS: python
         runs-on: ubuntu-latest
         timeout-minutes: 5
         outputs:
-            skip_rust: ${{ steps.classify.outputs.docs_only == 'true' || steps.classify.outputs.lean_only == 'true' }}
+            tree: ${{ steps.input.outputs.tree }}
+            verified_run: ${{ steps.verified.outputs.run }}
+            skip_rust: ${{ steps.classify.outputs.docs_only == 'true' || steps.classify.outputs.lean_only == 'true' || steps.verified.outputs.run != '' }}
             lean_changed: ${{ steps.classify.outputs.lean_changed }}
             ui_only: ${{ steps.classify.outputs.ui_only }}
             reason: ${{ steps.classify.outputs.reason }}
@@ -44,6 +50,19 @@ jobs:
             - name: Set up project tools
               uses: ./.github/actions/setup-mise
 
+            - name: Identify checked out tree
+              id: input
+              if: github.event_name == 'pull_request'
+              shell: bash
+              run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+            - name: Look up verified PR for this push
+              id: verified
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: python3 scripts/ci-verified-pr.py ci
+
             - name: Test developer launchers
               run: python scripts/test-mise-dev.py
 
@@ -51,7 +70,10 @@ jobs:
               run: python3 scripts/test-prepare-patch-cache.py
 
             - name: Test CI scheduling and Swarm checks
-              run: bash scripts/test-ci-workspace-tests.sh
+              run: |
+                  bash scripts/test-ci-workspace-tests.sh
+                  python3 scripts/test-ci-verified-pr.py
+                  python3 scripts/test-ci-retry-macos.py
 
             - name: Check feature and authority documentation
               run: mise run check:docs
@@ -223,11 +245,12 @@ jobs:
                   key: ${{ steps.patches-cache.outputs.cache-primary-key }}
 
             # ==================================================================
-            # 加速点 3：统一三平台依赖缓存，Linux 与 e2e-replay 共享同一 shared-key
+            # 加速点 3：三平台按目标隔离依赖缓存，E2E 使用独立 shared-key
             # 由于 $CARGO_HOME/config.toml 已生效，rust-cache 原生 cargo metadata 直接成功；
             # 仅默认分支写入基线缓存，避免 PR 刷爆 10GB 缓存配额。
             # ==================================================================
             - name: Cache cargo registry and build
+              id: rust-cache
               uses: Swatinem/rust-cache@v2
               with:
                   shared-key: ${{ matrix.cache_key }}-peri-${{ env.PERI_CACHE_GEN }}
@@ -347,8 +370,17 @@ jobs:
               shell: bash
               run: cargo test --doc --locked --workspace
 
-    # 离线录放业务回归：修复缺失补丁配置导致的缓存失效，与 Build (ubuntu-latest) 共享
-    # 同一套 Linux 依赖缓存 + mold 链接器，同时保持并行执行不拉长 PR 端到端耗时。
+            # 此步骤的名称和成功状态供 main 核对。缺失、跳过或冷缓存时仍完整构建。
+            - name: Validated input PR ${{ github.event.number }} tree ${{ needs.changes.outputs.tree }}
+              if: >-
+                  github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true' &&
+                  needs.changes.outputs.ui_only == 'false'
+              shell: bash
+              env:
+                  EXPECTED_TREE: ${{ needs.changes.outputs.tree }}
+              run: test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+
+    # 离线录放使用独立缓存，避免工作区的特性投影污染回放二进制。
     e2e-replay:
         name: E2E replay (Linux)
         env:
@@ -421,6 +453,7 @@ jobs:
             # 修复原 e2e-replay 缺失补丁配置导致 rust-cache 只存 ~11MB 的问题；
             # 使用独立 shared-key 以 100% 匹配 `-p peri-tui --bin peri` 的特性统一（避免与 --workspace 特性集漂移）。
             - name: Cache cargo registry and build
+              id: rust-cache
               uses: Swatinem/rust-cache@v2
               with:
                   shared-key: e2e-replay-linux-${{ env.PERI_CACHE_GEN }}
@@ -494,6 +527,16 @@ jobs:
                   retention-days: 7
                   if-no-files-found: warn
 
+            # 此步骤的名称和成功状态供 main 核对。缺失、跳过或冷缓存时仍完整构建。
+            - name: Validated input PR ${{ github.event.number }} tree ${{ needs.changes.outputs.tree }}
+              if: >-
+                  github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true' &&
+                  needs.changes.outputs.ui_only == 'false'
+              shell: bash
+              env:
+                  EXPECTED_TREE: ${{ needs.changes.outputs.tree }}
+              run: test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+
             - name: Print pinned peri-e2e revision
               if: always()
               run: |
@@ -514,6 +557,7 @@ jobs:
                   SIDECAR_RESULT: ${{ needs.workflow-sidecar.result }}
                   BUILD_RESULT: ${{ needs.build.result }}
                   E2E_RESULT: ${{ needs.e2e-replay.result }}
+                  VERIFIED_RUN: ${{ needs.changes.outputs.verified_run }}
                   SKIP_RUST: ${{ needs.changes.outputs.skip_rust }}
                   LEAN_CHANGED: ${{ needs.changes.outputs.lean_changed }}
                   LEAN_RESULT: ${{ needs.harness-lean.result }}
@@ -535,7 +579,15 @@ jobs:
                   fi
 
                   if [[ "$SKIP_RUST" == "true" ]]; then
-                      printf '按变更范围跳过 sidecar、Rust 三平台测试与录放 E2E\n'
+                      if [[ "$BUILD_RESULT" != skipped || "$SIDECAR_RESULT" != skipped || "$E2E_RESULT" != skipped ]]; then
+                          echo "::error::预期跳过的任务状态异常"
+                          exit 1
+                      fi
+                      if [[ -n "$VERIFIED_RUN" ]]; then
+                          echo "复用同一 Git 树的完整 PR 验证 run $VERIFIED_RUN"
+                      else
+                          echo "按变更范围跳过 sidecar、Rust 三平台测试与录放 E2E"
+                      fi
                       exit 0
                   fi
 

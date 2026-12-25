@@ -328,7 +328,9 @@ impl ReactLLM for EchoLLM {
   - **本地提交**：按 [Lefthook 配置](../../lefthook.yml) 运行 `mise run hooks`。格式检查和 `cargo check --locked` 仅由 Rust 文件 glob 触发，类型检查仍采用 Cargo 默认包与目标范围。只有 Clippy 按暂存路径选择直接涉及的 crate，共享构建输入变更时改查整个 workspace；macOS/Linux 用 `--all-targets`，Windows 用 `--lib --bins`，均用 `-D warnings`。Cargo 读取工作树；若局部暂存使工作树与拟提交内容不同，按 [GIT-COMMIT-001](git.md#git-commit-001) 另行验证暂存快照。本地 hook 可跳过，不能代替远端检查。
   - **普通 CI**：以 [CI workflow](../../.github/workflows/ci.yml) 的同一提交运行和汇总检查 `CI result` 为准。保留静态检查、三平台 Rust 测试与 doctest、Linux 真实二进制的离线 E2E，以及 Workflow sidecar 构建与身份校验（不上传供发布的 sidecar）；不额外运行 workspace 全目标 Build 或 Clippy。仅按 workflow 允许的策略跳过；分类失败或应运行的检查失败、取消、意外跳过均不能当通过。汇总通过不等于启用了 GitHub required check；启用时保持检查名称稳定，核对分支保护。
   - **变更分流**：纯文档白名单或仅改 `side-projects/harness-lean/` 时跳过三平台 Rust、sidecar 和离线 E2E。触及该 Lean 目录即运行其 `check.sh` 并纳入 `CI result`，混合改动还运行完整 Rust 验证。未能分类时不跳过 Rust。
-  - **Sandbox 构建**：在 [Sandbox 工作流](../../.github/workflows/peri-sandbox.yml) 中，普通共享 Rust 源码 PR 保留独立测试和 Linux x64、Linux ARM64、macOS ARM64 的 dev 链接，省去发布归档与上传。平台判断会读取变更文件的新旧版本，确保只改动平台条件块内部也能识别。Sandbox 自身、平台或构建输入、无法安全归类的 PR、命中的主线推送、标签和手动运行仍走完整 release 构建。
+  - **主线复用**：仅对单提交 squash 的首次主线推送，按工作流核对 24 小时内同仓 PR 最后一次成功验证。要求父提交、PR 头、实际检出的 Git 树（含工作流、工具锁和补丁）、矩阵标签和必跑任务一致。各构建任务必须精确命中 Rust 缓存，且跑过完整验证。普通 CI 的 UI 精简检查和 Sandbox 的 dev 构建不能代替完整验证。证据不全、缓存未命中或手动重跑时按原规则执行。主线仍运行分类、文档门禁、适用的 Lean 检查、`CI result` 及命中的 Sandbox 包测试。复用记录链接至 PR 运行，主线不重复归档；发布与部署保持独立。
+  - **macOS 排队**：仅对同仓、当前 PR 或 main 的最新失败运行，首次尝试中出现唯一等待 900–930 秒、没有执行机和步骤的 macOS 取消任务，且其他任务无实际失败时，自动申请一次单任务重跑。整体取消、已启动任务、旧提交和发布均不重跑。策略测试见 `python3 scripts/test-ci-retry-macos.py` 和 `python3 scripts/test-ci-verified-pr.py`。
+  - **Sandbox 构建**：在 [Sandbox 工作流](../../.github/workflows/peri-sandbox.yml) 中，普通共享 Rust 源码 PR 保留独立测试和 Linux x64、Linux ARM64、macOS ARM64 的 dev 链接，省去发布归档与上传。平台判断会读取变更文件的新旧版本，确保只改动平台条件块内部也能识别。Sandbox 自身、平台或构建输入、无法安全归类的 PR、未复用的主线推送、标签和手动运行仍走完整 release 构建。普通 PR 和 main 的 Sandbox 使用 macOS 15 ARM64，标签和手动运行保留 macos-latest。原生构建按目标、镜像、profile 和依赖输入缓存编译依赖，仅成功的主线推送写入。标签只恢复下载缓存。
   - **发布验证**：以 [Agent release](../../.github/workflows/release-agent.yml) 对候选提交的运行和实际产物为准；普通 CI 绿灯、本地 `--release` 构建均不能替代发布平台矩阵、归档内容及校验和检查。Workflow sidecar 构建和身份校验失败时，不得进入发布构建；校验归档时仍须核对 sidecar 内容身份。发布只编译各流程指定的交付目标，不等同于 workspace 全目标构建；若变更需要验证例程、基准等常规目标的独立编译与链接，手动运行下面的全目标命令。
 - **Verify**：交付报告分别列出本地命令与终态、普通 CI 的提交与汇总结果、发布候选的 tag／提交与产物结果；未执行或未纳入范围的阶段明确标注，不写成已通过。
 
@@ -490,7 +492,7 @@ worldDrift 压到 0。通用 re-anchor 脚本已被 ref + source-anchored 取代
 
 三平台各用一次 `cargo nextest list --locked --workspace --profile ci --list-type binaries-only` 编译默认特性的测试目标。所有 `nextest run --profile ci` 复用本 job 的包图和二进制清单，不跨提交复用。macOS 仅将主测试并发设为 5，保留互斥组。主调用排除 Compact 四套对抗，再逐 binary 运行四次。常规目标由 `scripts/ci-test-inventory.sh --check` 与 workflow 双向核对。
 
-Linux 主测试与 [Swarm 特性检查](../../scripts/check-swarm-features.sh) 并行，两者都必须成功。四种特性组合分别检查普通依赖树，独立执行 `cargo check --all-targets` 时最多并发两个编译任务。仅改 TUI、TUI 组件、GenUI、主题的 `src/**/*.rs`（可附带白名单文档）的 PR，经全特性依赖树确认这些包均未被 Swarm 引入后，省去四次类型检查。主线、混合改动、无法分类的变更保留完整检查。
+Linux 主测试与 [Swarm 特性检查](../../scripts/check-swarm-features.sh) 并行，两者都必须成功。每种特性组合只读取一次普通依赖树，同时断言直接、传递依赖并报告相邻组合的特性差异。每组独立执行 `cargo check --all-targets`，开始时主测试仍在运行则限两个编译任务，主测试结束后新启动的组合恢复 Cargo 原有并发。仅改 TUI、TUI 组件、GenUI、主题的 `src/**/*.rs`（可附带白名单文档）的 PR，经全特性依赖树确认这些包均未被 Swarm 引入后，省去四次类型检查。未复用的主线、混合改动、无法分类的变更保留完整检查。
 
 Linux 的 PostgreSQL 18 契约复用同一构建，另加三次 `--run-ignored=only --no-tests=fail`，分别筛选 peri-resources 库的 `sessions::remote::`、peri-swarm 库的 `store::postgres` 和集成目标 it 的 `state_store_none_delete`。各组最多并发两例，独立要求非零命中，不计入常规覆盖。会话与 Swarm 状态仍使用独立数据库。
 
