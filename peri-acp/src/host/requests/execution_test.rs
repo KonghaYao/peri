@@ -42,10 +42,17 @@ impl Fixture {
         fs::write(remote.join(start).join("same.txt"), "remote-original").unwrap();
         fs::write(local.join("AGENTS.md"), "local policy").unwrap();
         fs::write(remote.join(start).join("AGENTS.md"), "remote policy").unwrap();
+        // Only the Linux pipe tests run the remote Bash in this temporary
+        // directory. SSH targets always use POSIX paths, even on Windows.
+        let target_root = if cfg!(target_os = "linux") {
+            remote.to_str().unwrap()
+        } else {
+            "/srv/test-builder"
+        };
         // Global registration only. No endpoint can be supplied at switch time.
         let mut settings = json!({"execution":{"targets":{
-            "build":{"host":"test-builder","root":remote, "startDir":start},
-            "missing":{"host":"test-builder","root":remote, "startDir":"not-created"}
+            "build":{"host":"test-builder","root":target_root, "startDir":start},
+            "missing":{"host":"test-builder","root":target_root, "startDir":"not-created"}
         }}});
         if let Some(id) = default_target {
             settings["execution"]["defaultTarget"] = json!(id);
@@ -159,6 +166,7 @@ async fn target_subscription_and_busy_gate_do_not_enqueue_or_commit_a_switch() {
         .find(|r| r["targetId"] == "build")
         .unwrap();
     assert_eq!(target["transport"], "ssh");
+    assert!(target["root"].as_str().unwrap().starts_with('/'));
     assert_eq!(target["startDir"], "service 一");
     let lease = slot.try_acquire().unwrap();
     let failure = f.switch(request.clone()).await.unwrap_err();

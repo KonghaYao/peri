@@ -16,6 +16,20 @@ fn execution_registry_has_no_implicit_network_targets() {
 }
 
 #[test]
+fn windows_host_keeps_native_local_root_and_posix_ssh_root() {
+    let local = r"\\?\C:\work\repo";
+    let mut raw = json!({"execution":{"targets":{"build":{"host":"builder","root":"/srv/repo"}}}});
+    let targets = Targets::parse(Some(&raw.to_string()), local)
+        .unwrap()
+        .unwrap()
+        .targets;
+    assert_eq!(targets["local"].root, local);
+    assert_eq!(targets["build"].root, "/srv/repo");
+    raw["execution"]["targets"]["build"]["root"] = json!(local);
+    assert!(Targets::parse(Some(&raw.to_string()), local).is_err());
+}
+
+#[test]
 fn invalid_targets_cannot_rebind_local_or_change_the_transport() {
     for config in [
         json!({"targets":{"local":{"type":"ssh", "host":"unit", "root":"/srv"}}}),
