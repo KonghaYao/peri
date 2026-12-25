@@ -289,8 +289,9 @@ jobs:
                   cache-targets: ${{ !matrix.use_cross }}
                   save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-            - name: Re-materialize patched crates after target restore
-              if: ${{ github.ref_type != 'tag' && !matrix.use_cross }}
+            # 部分命中时 rust-cache 也会清理 cross 的 target，metadata 先于构建包装脚本读取补丁。
+            - name: Re-materialize patched crates after cache restore
+              if: github.ref_type != 'tag'
               run: bash scripts/ci-materialize-patches.sh
 
             - name: Resolve version
