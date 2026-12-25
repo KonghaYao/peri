@@ -663,6 +663,7 @@ fn middleware_tool_names_match_static_tool_sets() {
     let static_tools: std::collections::HashSet<&str> = HumanInTheLoopMiddleware::tool_names()
         .into_iter()
         .chain([
+            "RestartWorkspace",
             // SkillsMiddleware
             "SkillTool",
             "DiscoverSkillsTool",

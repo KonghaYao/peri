@@ -1,7 +1,7 @@
 //! Leaf implementation for `crate::sessions::resources`.
 
 use peri_acp_types::session_resources::history::TranscriptRestoreState;
-use std::fmt::{self, Debug, Formatter};
+use peri_acp_types::workspace_execution::ExecutionWriter;
 
 use super::draft_initialization::DraftInitialization;
 use super::oauth_credentials;
@@ -89,6 +89,10 @@ impl SessionResources for SessionResourcesImpl {
         self.gate.data().local_dispatch_namespace()
     }
 
+    fn execution_writer(&self) -> Option<&dyn ExecutionWriter> {
+        self.gate.data().execution_writer()?;
+        Some(self)
+    }
     fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
         self.gate.data().compact_slots()?;
         Some(self)
@@ -986,15 +990,5 @@ impl SessionResources for SessionResourcesImpl {
                     .settle_retained_mq(thread_id, reminders, rows)
             })
             .await
-    }
-}
-
-impl Debug for SessionResourcesImpl {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SessionResourcesImpl")
-            .field("home", &self.home)
-            .field("lifecycle", &self.lifecycle.state())
-            .finish_non_exhaustive()
     }
 }

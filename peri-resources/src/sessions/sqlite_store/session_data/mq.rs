@@ -63,6 +63,15 @@ impl SqliteSessionData {
         thread_id: &ThreadId,
         input: MqInput,
     ) -> SessionResourceResult<MqEnqueueOutcome> {
+        self.enqueue_with_receipt(thread_id, input, None).await
+    }
+
+    async fn enqueue_with_receipt(
+        &self,
+        thread_id: &ThreadId,
+        input: MqInput,
+        receipt: Option<&ExecutionReceipt>,
+    ) -> SessionResourceResult<MqEnqueueOutcome> {
         self.writable()?;
         // MQ 与最终 own history 必须用同一个稳定 ID：载荷自带别的 id 会让「删除 MQ 行」
         // 与「历史里那一条」指向两个身份，移交后既查不回也去重不了。
@@ -94,10 +103,57 @@ impl SqliteSessionData {
             .await
             .map_err(|error| super::map_sqlx(&error))?;
         self.require_session(&mut tx, thread_id).await?;
+        if let Some(next) = receipt {
+            if next.epoch == 0
+                || input.kind != peri_acp_types::session::MessageKind::Info
+                || input.policy.notifies_execution()
+                || input.source != MessageSource::SystemInjected
+            {
+                return Err(super::invalid_input("expected passive execution reminder"));
+            }
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT config FROM threads WHERE id=?1 AND work_state != 'working' AND hidden=0",
+            )
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| super::map_sqlx(&e))?
+            .ok_or_else(|| crate::sessions::failure::conflict("workspace_busy"))?;
+            let old = ExecutionReceipt::read(raw.as_deref())
+                .map_err(|_| super::invalid_input("invalid execution receipt"))?;
+            if old.as_ref().map_or(0, |r| r.epoch) != next.epoch - 1
+                || pending_ensures_processing(&mut tx, thread_id).await?
+            {
+                return Err(crate::sessions::failure::conflict(
+                    "stale or busy workspace",
+                ));
+            }
+            let mut doc: serde_json::Value =
+                serde_json::from_str(raw.as_deref().unwrap_or("{}"))
+                    .map_err(|_| super::invalid_input("invalid thread config"))?;
+            doc.as_object_mut()
+                .ok_or_else(|| super::invalid_input("invalid thread config"))?
+                .insert(
+                    "workspaceExecution".into(),
+                    serde_json::to_value(next)
+                        .map_err(|_| super::invalid_input("invalid workspace receipt"))?,
+                );
+            sqlx::query("UPDATE threads SET config=?2 WHERE id=?1")
+                .bind(thread_id)
+                .bind(doc.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| super::map_sqlx(&e))?;
+        }
         // 「历史 → MQ → 条件插入」一次走完：条件插入 0 行只可能来自并发 Receive 抢先
         // （本机写入由 `BEGIN IMMEDIATE` 串行化，跨进程的竞争者也被同一把锁挡住）。
         // 这时不重试出新行，而是回到事实判定。
         if let Some(outcome) = self.mq_enqueue_fact(&mut tx, thread_id, &incoming).await? {
+            if receipt.is_some() {
+                return Err(crate::sessions::failure::conflict(
+                    "duplicate switch notice",
+                ));
+            }
             // 已移交历史的消息不再要求继续工作：重复接纳不能把它重新提升为 working。
             let pending = outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff;
             self.maintain_work_intent_on_accept(&mut tx, thread_id, ensures_processing && pending)
@@ -913,4 +969,20 @@ async fn converge_terminal_work_state(
         .await
         .map_err(|error| super::map_sqlx(&error))?;
     Ok(())
+}
+
+use peri_acp_types::workspace_execution::{ExecutionReceipt, ExecutionWriter};
+
+#[async_trait::async_trait]
+impl ExecutionWriter for SqliteSessionData {
+    async fn commit_execution(
+        &self,
+        id: &ThreadId,
+        receipt: &ExecutionReceipt,
+        notice: MqInput,
+    ) -> SessionResourceResult<()> {
+        self.enqueue_with_receipt(id, notice, Some(receipt))
+            .await
+            .map(|_| ())
+    }
 }

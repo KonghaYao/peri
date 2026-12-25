@@ -47,6 +47,9 @@ mod activation_tests;
 #[path = "recovery_test.rs"]
 mod recovery_tests;
 
+#[path = "requests/execution_test.rs"]
+mod execution_test;
+
 #[path = "requests_mcp_control_test.rs"]
 mod mcp_control_tests;
 

@@ -36,9 +36,17 @@ impl WebMcpServer {
     /// 同一约定；凭据值不出现在 `ServerConfig`、工具描述或错误文本里）。
     #[must_use]
     pub fn with_instance_env(env: &std::collections::HashMap<String, String>) -> Self {
+        Self::with_execution(env, None)
+    }
+
+    #[must_use]
+    pub fn with_execution(
+        env: &std::collections::HashMap<String, String>,
+        slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
+    ) -> Self {
         let tools: Vec<Arc<dyn BaseTool>> = vec![
             Arc::new(WebSearchTool::from_instance_env(env)),
-            Arc::new(WebFetchTool::from_instance_env(env)),
+            Arc::new(WebFetchTool::from_instance_env(env).with_workspace_slot(slot)),
         ];
         Self { tools }
     }

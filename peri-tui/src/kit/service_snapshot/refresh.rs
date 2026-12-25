@@ -157,6 +157,7 @@ pub(super) struct SlowSnapshotRefresh {
     pub(super) services_identity: Option<(String, u64)>,
     pub(super) services: SessionServices,
     pub(super) files: FileScan,
+    pub(super) file_epoch: Option<u64>,
     pub(super) threads: ThreadListRefresh,
     pub(super) memory: MemoryScan,
     pub(super) metadata: SessionMetadataRefresh,
@@ -203,7 +204,16 @@ pub(super) async fn tick_once(
         thread_error = thread_observation.error;
         has_more = thread_observation.has_more;
     }
-    slow.files.refresh(now, &cwd).await;
+    // Local ownership does not imply local execution. This shallow scanner
+    // has no remote counterpart. Do not expose local files as remote matches.
+    let file_epoch = crate::kit::workspace_switch::with_local_epoch(|epoch| epoch);
+    if slow.file_epoch != file_epoch {
+        slow.files = FileScan::default();
+        slow.file_epoch = file_epoch;
+    }
+    if file_epoch.is_some() {
+        slow.files.refresh(now, &cwd).await;
+    }
     slow.memory.refresh(now).await;
 
     let session_id = ACTIVE_SESSION_ID.state().read().clone();
@@ -291,6 +301,7 @@ pub(super) async fn tick_once(
             cron_jobs,
             cron: cron_projection,
             files: slow.files.entries.clone(),
+            file_epoch,
             hooks: services.hooks,
             plugins: services.plugins,
             providers: session_metadata::derive_providers(&src.peri_config),

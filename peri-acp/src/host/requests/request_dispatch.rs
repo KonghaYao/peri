@@ -64,6 +64,35 @@ pub(crate) async fn handle_request_for_connection(
     let environment = session_id
         .and_then(|id| sessions.get(id))
         .and_then(|state| state.environment.clone());
+    let _workspace = if matches!(
+        method,
+        "cron/toggle"
+            | "cron/remove"
+            | "session/set_config_option"
+            | "session/rewind"
+            | "session/rewind-preview"
+            | "session/rewind-candidates"
+            | "workflow/resume"
+            | "session/close"
+            | "session/delete"
+    ) {
+        let lease = environment
+            .as_ref()
+            .and_then(|env| env.execution.as_ref())
+            .map(|exec| exec.slot.try_acquire())
+            .transpose()
+            .map_err(super::super::workspace::workspace_error)?;
+        if lease
+            .as_ref()
+            .is_some_and(|v| v.epoch > 0 || v.transport.is_some())
+            && (method.starts_with("session/rewind") || method == "workflow/resume")
+        {
+            return Err(AcpError::new(-32010, "workspace execution has changed; previous file revisions and workflows are unavailable"));
+        }
+        lease
+    } else {
+        None
+    };
     let cfg = if let Some(environment) = scoped_mcp.as_ref() {
         &environment.cfg
     } else if lifecycle {

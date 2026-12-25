@@ -256,14 +256,17 @@ pub(crate) fn restored_child_context(
 
     let mut context = frozen.v2_frozen().clone();
     context.meta_harness.disabled_middlewares.extend(
-        [ChainSlot::SubAgent, ChainSlot::AskUser, ChainSlot::Goal]
-            .into_iter()
-            .map(ChainSlot::name)
-            .chain(peri_middlewares::subagent::CHILD_ABSENT_BUILTIN_INSTANCES)
-            .chain([
-                peri_agent::session::factory::RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED,
-            ])
-            .map(str::to_owned),
+        [
+            ChainSlot::SubAgent,
+            ChainSlot::AskUser,
+            ChainSlot::WorkspaceSwitch,
+            ChainSlot::Goal,
+        ]
+        .into_iter()
+        .map(ChainSlot::name)
+        .chain(peri_middlewares::subagent::CHILD_ABSENT_BUILTIN_INSTANCES)
+        .chain([peri_agent::session::factory::RESTORED_CHILD_PROJECT_INSTRUCTION_REFRESH_DISABLED])
+        .map(str::to_owned),
     );
     super::executor::FrozenSessionData::from_frozen_parts(
         context,
@@ -332,4 +335,75 @@ pub(crate) fn policy_from_settings(
         }
     }
     state
+}
+
+/// Project a generation without overwriting the original persisted host snapshot.
+/// Remote execution cannot inherit local hooks, skill discovery or file readers.
+pub(crate) fn execution_snapshot(
+    frozen: &super::executor::FrozenSessionData,
+    state: &crate::host::SessionState,
+    interactive: bool,
+    catalog: &dyn peri_acp_types::ports::AgentCatalogPort,
+) -> Result<super::executor::FrozenSessionData, crate::transport::types::AcpError> {
+    use peri_acp_types::meta_harness::ChainSlot;
+    let Some(exec) = state
+        .environment
+        .as_ref()
+        .and_then(|env| env.execution.as_ref())
+    else {
+        return Ok(frozen.clone());
+    };
+    let view = exec
+        .slot
+        .try_acquire()
+        .map_err(|err| crate::transport::types::AcpError::new(-32010, err.to_string()))?;
+    let mut context = frozen.v2_frozen().clone();
+    if !interactive {
+        context
+            .meta_harness
+            .disabled_middlewares
+            .insert(ChainSlot::WorkspaceSwitch.name().to_owned());
+    }
+    let Some(project) = view.instructions.as_ref() else {
+        return Ok(super::executor::FrozenSessionData::from_frozen_parts(
+            context,
+            frozen.claude_local_md().map(Arc::from),
+        ));
+    };
+    context.claude_md = project.main.as_deref().unwrap_or_default().into();
+    if view.transport.is_some() {
+        context.runtime_env = view.runtime_env.clone();
+        context.skill_summary = Arc::from("");
+        context.meta_harness.disabled_middlewares.extend(
+            [
+                ChainSlot::Skills,
+                ChainSlot::SkillPreload,
+                ChainSlot::Plugin,
+                ChainSlot::AtMention,
+                ChainSlot::GitAttribution,
+                ChainSlot::Hook,
+                ChainSlot::SubAgent,
+                ChainSlot::Image,
+            ]
+            .into_iter()
+            .map(|slot| slot.name().to_owned()),
+        );
+    }
+    let sections = build_collected_sections(&context.meta_harness, None, frozen.language());
+    let template = crate::prompt::PromptTemplate::new(&context.meta_harness, &sections);
+    let env =
+        crate::prompt::PromptEnv::frozen(&view.cwd, frozen.date(), context.runtime_env.as_ref());
+    context.system_prompt = Arc::from(template.render(&env, catalog));
+    let environment = template
+        .render_environment(&env, catalog)
+        .unwrap_or_default();
+    context.environment_prompt = Some(Arc::from(format!(
+        "{environment}\nWorkspace target: {} (epoch {}). Root: {}. Working directory: {}.",
+        view.target_id, view.epoch, view.root, view.cwd
+    )));
+    context.legacy_embedded_environment = false;
+    Ok(super::executor::FrozenSessionData::from_frozen_parts(
+        context,
+        project.local.as_deref().map(Arc::from),
+    ))
 }

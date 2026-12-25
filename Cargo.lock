@@ -4160,6 +4160,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
+ "base64 0.23.1",
  "chrono",
  "fs4",
  "futures",
@@ -4261,6 +4262,7 @@ name = "peri-mcp-monitor"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "futures",
  "parking_lot",
  "peri-acp-types",
  "peri-agent",
@@ -4315,6 +4317,7 @@ dependencies = [
 name = "peri-mcp-workspace"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "base64 0.23.1",
  "chrono",

@@ -35,6 +35,7 @@ mod search_reporting_tests;
 mod grep_tool;
 #[cfg(test)]
 use grep_tool::execute_search;
+pub(crate) use grep_tool::parse_grep_request;
 pub use grep_tool::GrepTool;
 pub(crate) use grep_tool::MAX_LINE_BYTES;
 pub(crate) use grep_tool::MAX_OUTPUT_BYTES;

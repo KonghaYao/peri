@@ -281,6 +281,26 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 ChainSlot::AskUser => {
                     chain.add(Box::new(HumanInTheLoopMiddleware::new(broker.clone())));
                 }
+                ChainSlot::WorkspaceSwitch => {
+                    // This is an interactive main-turn proposal capability. A
+                    // headless client must never acquire it through its pool.
+                    if let Some(slot) = ctx
+                        .mcp_pool
+                        .as_ref()
+                        .and_then(|pool| pool.workspace_slot())
+                        .filter(|slot| {
+                            !slot.targets().is_empty() && !ctx.coordinator_mode.is_active()
+                        })
+                    {
+                        chain.add(Box::new(
+                            crate::workspace_switch::WorkspaceSwitchMiddleware::new(
+                                ctx.session_id.clone(),
+                                slot,
+                                ctx.coordinator_mode.clone(),
+                            ),
+                        ));
+                    }
+                }
                 // chain 与上层各持一份 SubAgentMiddleware clone：
                 // 链中实例负责 collect_tools 提供 SubAgentTool；原实例由上层
                 // 注入主 agent 身份（共享 cell，见 set_parent_agent_id）。

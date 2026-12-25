@@ -7,6 +7,7 @@ description = "Shared behavior for Peri builtin MCP instances"
 license = "Apache-2.0"
 
 [dependencies]
+base64 = { version = "0.23.1", features = ["alloc"] }
 peri-mcp-core.workspace = true
 peri-time = { path = "../../peri-time" }
 peri-agent = { path = "../../peri-agent" }

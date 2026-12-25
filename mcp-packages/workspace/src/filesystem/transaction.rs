@@ -137,7 +137,7 @@ impl LockedTarget<'_> {
     }
 }
 
-fn introduces_projection_sentinel_bytes(pre: &[u8], post: &[u8]) -> bool {
+pub(crate) fn introduces_projection_sentinel_bytes(pre: &[u8], post: &[u8]) -> bool {
     let counts = |bytes: &[u8]| {
         let mut counts = HashMap::new();
         for line in bytes.split(|byte| *byte == b'\n') {

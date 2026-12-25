@@ -1,5 +1,7 @@
 //! Workspace tools and their builtin MCP handler.
 
+mod execution;
+pub use execution::{local_instructions, remote_instructions, remote_instructions_with_policy};
 mod file_observation;
 mod file_rewind;
 pub mod filesystem;

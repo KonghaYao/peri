@@ -1,4 +1,5 @@
 mod parser;
+pub use parser::extract_at_mentions;
 
 use peri_agent::middleware::capabilities as hook_state;
 use std::sync::Arc;

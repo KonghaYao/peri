@@ -541,6 +541,9 @@ fn source_ref(
 /// 调用方（render body）不得在此函数外做任何 IO。
 #[must_use]
 pub(crate) fn lookup(source: &ImageSource<'_>, budget: Budget) -> Option<Placement> {
+    if matches!(source, ImageSource::File(_)) {
+        crate::kit::workspace_switch::with_local_epoch(|epoch| epoch)?;
+    }
     if budget.is_empty() {
         return None;
     }

@@ -119,6 +119,7 @@ async fn setup() -> (SnapshotSource, MpscServerTransport, tempfile::TempDir) {
 fn start(source: SnapshotSource, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
     // 外部文件扫描在已有独立测试覆盖；调度测试不读取开发者 HOME，也不依赖磁盘耗时。
     let refresh = SlowSnapshotRefresh {
+        file_epoch: Some(0),
         files: file_scan::FileScan {
             cwd: source.cwd.clone(),
             next: Instant::now() + Duration::from_secs(3600),

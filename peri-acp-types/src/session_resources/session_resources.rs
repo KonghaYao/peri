@@ -15,6 +15,7 @@ use crate::store::{CompactionChange, MessageFlags, PersistedPayload};
 use crate::system_reminder::TrustedSystemReminder;
 use crate::thread::{AgentStatus, ThreadId, ThreadMeta, WorkState};
 use crate::workspace::{ResolvedWorkspace, ScopedThreadPage, ScopedThreadQuery};
+use crate::workspace_execution::ExecutionWriter;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,6 +44,9 @@ use super::{
 pub trait SessionResources: Send + Sync {
     /// 可写本机库的规范路径，仅用于短期派发互斥命名，不授予库或会话所有权。
     fn local_dispatch_namespace(&self) -> Option<&Path> {
+        None
+    }
+    fn execution_writer(&self) -> Option<&dyn ExecutionWriter> {
         None
     }
     fn compact_slots(&self) -> Option<&dyn super::CompactSlotWriter> {
@@ -965,9 +969,7 @@ pub trait SessionResources: Send + Sync {
         _status: AgentStatus,
         _work_state: WorkState,
     ) -> SessionResourceResult<TerminalSettlementOutcome> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(super::unsupported_operation())
     }
 
     /// 关闭结算：保留提醒写入与 MQ 快照水位删除在同一次提交中完成。
@@ -979,9 +981,7 @@ pub trait SessionResources: Send + Sync {
         _reminders: &[crate::session::RetainedReminder],
         _rows: &[MqEntry],
     ) -> SessionResourceResult<()> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(super::unsupported_operation())
     }
 
     /// 仅测试：让下一次原子移交在写入前暂停；默认实现忽略门控。

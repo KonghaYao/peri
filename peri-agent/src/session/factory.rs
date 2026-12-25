@@ -107,6 +107,7 @@ pub fn build_middleware_chain<A: MiddlewareChainAssembler>(
 /// | `GitAttribution` | 依赖 turn 的 git 快照投影（无 turn 时无快照事实可注） |
 /// | `Todo` | 写 turn 级 todo 通道与 `step` 进度，idle 无 `step` 事实 |
 /// | `AskUser` | 提问通道由**模型工具**触发（`AskUserQuestion` 工具在 `collect_tools` 暴露），idle 不产生模型可见工具视图 |
+/// | `WorkspaceSwitch` | 切换提议仅限交互式主会话的模型调用，idle 无权提议 |
 /// | `SubAgent` | 子代理需要父 turn 身份与 transcript 继承事实，idle 没有 |
 /// | `Mcp` | 目录准入由本入口自己经 `McpAdmissionPreparation` 完成（同一原语），
 ///   链上实例会重复提供工具面并写 notifier 副作用 |

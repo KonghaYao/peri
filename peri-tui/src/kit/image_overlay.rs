@@ -147,6 +147,7 @@ pub(crate) fn request_preview_with(
     decode: impl FnOnce(Vec<u8>) -> Result<DynamicImage, &'static str> + Send + 'static,
 ) {
     let Some(path) = path else {
+        PREVIEW_REQUEST_ID.fetch_add(1, Ordering::SeqCst);
         *IMAGE_PREVIEW_STATE.state().write() = ImagePreviewState::Idle;
         return;
     };
@@ -199,12 +200,14 @@ pub(crate) fn request_preview_with(
             let result = decode(buf);
             // 请求 id：fetch_add(1) 的返回值 +1 即本次请求编号（SeqCst 全序）；
             // 写回前若已被更新的请求取代（编号不再相等）→ 陈旧结果丢弃（§7.5）。
+            let preview = IMAGE_PREVIEW_STATE.state();
+            let mut state = preview.write();
             if PREVIEW_REQUEST_ID.load(Ordering::SeqCst) != id {
                 return;
             }
             match result {
                 Ok(img) => {
-                    *IMAGE_PREVIEW_STATE.state().write() = ImagePreviewState::Ready {
+                    *state = ImagePreviewState::Ready {
                         path: canonical_for_thread.clone(),
                         meta,
                         img: Arc::new(img),
@@ -212,7 +215,7 @@ pub(crate) fn request_preview_with(
                 }
                 Err(reason) => {
                     tracing::warn!(reason, "image preview: decode failed");
-                    *IMAGE_PREVIEW_STATE.state().write() = ImagePreviewState::Error {
+                    *state = ImagePreviewState::Error {
                         path: canonical_for_thread,
                         reason: reason.to_string(),
                     };
@@ -539,7 +542,9 @@ pub fn ImageOverlay(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (term_w, term_h) = hooks.use_terminal_size();
 
     // 三态触发仲裁（§7.3；优先级稳定 hover > cursor > focus；遮挡 → None）。
-    let target = resolve_preview_target();
+    let _workspace = hooks.use_atom(&crate::kit::workspace_switch::VIEW);
+    let target = crate::kit::workspace_switch::with_local_epoch(|epoch| epoch)
+        .and_then(|_| resolve_preview_target());
     // 请求流程（use_effect = effect 边界，非 render body——TUI-RENDER-001）。
     // 闭包捕获 target 副本；deps 用原值做变化比较（use_effect 只比较不消费）。
     let target_for_effect = target.clone();

@@ -213,7 +213,7 @@ pub(super) fn bounded_bash_output(output: &str) -> (String, Option<String>) {
 /// 合并 stdout/stderr 为既有输出格式：stderr 加 `[stderr]` 前缀；
 /// 非零退出码追加 `[Exit code: N]`；空输出时给占位说明。
 /// `exit_code: None` 用于超时部分输出（进程未退出，退出码未知）。
-pub(super) fn merge_output(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
+pub(crate) fn merge_output(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
     let mut output = String::new();
     if !stdout.is_empty() {
         output.push_str(stdout);

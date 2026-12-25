@@ -98,6 +98,7 @@ pub mod tool_semantics;
 pub mod tui_render_unit;
 pub mod ui_command;
 pub mod welcome;
+pub(crate) mod workspace_switch;
 
 /// 服务端恢复准备失败且该会话不可执行时，`_peri/turn` 的确定性拒绝码。
 pub(crate) const RECOVERY_EXECUTION_BLOCKED_CODE: i64 = -32017;

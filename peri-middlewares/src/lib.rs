@@ -44,6 +44,8 @@ pub mod plugin;
 /// 段落能力策略（H2 单一权威）：由实际装配事实派生系统提示词段落集合。
 pub mod prompt_policy;
 pub mod workspace_io;
+mod workspace_switch;
+pub mod workspace_transport;
 pub use plugin::{
     AvailablePlugin, ClaudeSettings, CommandEntry, CommandProvider, CommandSource, InstallScope,
     InstalledPlugin, InstalledPlugins, KnownMarketplace, LoadedPlugin, LoaderError,

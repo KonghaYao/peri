@@ -14,7 +14,10 @@ use super::{
     SessionResourceResult, SessionSnapshot, SqliteSessionData, TerminalSettlementOutcome, ThreadId,
     ThreadMeta, ThreadRootFailure, TrustedSystemReminder, WorkState,
 };
+use peri_acp_types::oauth_credentials::OAuthCredentialPort;
 use peri_acp_types::session_resources::history::TranscriptRestoreState;
+use peri_acp_types::workspace::{MachineInfo, WorkspaceId, WorkspaceInfo};
+use peri_acp_types::workspace_execution::ExecutionWriter;
 
 use crate::sessions::sqlite_store::row_mapping::THREAD_META_COLUMNS;
 
@@ -24,14 +27,18 @@ impl SessionDataPort for SqliteSessionData {
         (!self.database.is_read_only()).then_some(self.database.db_path.as_path())
     }
 
+    fn execution_writer(&self) -> Option<&dyn ExecutionWriter> {
+        self.local_dispatch_namespace()
+            .map(|_| self as &dyn ExecutionWriter)
+    }
     fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
         Some(self)
     }
 
     fn oauth_credentials_for_workspace(
         self: Arc<Self>,
-        workspace_id: peri_acp_types::workspace::WorkspaceId,
-    ) -> Option<Arc<dyn peri_acp_types::oauth_credentials::OAuthCredentialPort>> {
+        workspace_id: WorkspaceId,
+    ) -> Option<Arc<dyn OAuthCredentialPort>> {
         Some(Arc::new(
             super::super::oauth_credentials::SqliteOAuthCredentialStore::new(
                 self.database.clone(),
@@ -51,21 +58,13 @@ impl SessionDataPort for SqliteSessionData {
     async fn machine_id_of(&self, id: &ThreadId) -> SessionResourceResult<Option<String>> {
         machine_id_on(&self.database.pool, id).await
     }
-    async fn workspace_id_of(
-        &self,
-        id: &ThreadId,
-    ) -> SessionResourceResult<Option<peri_acp_types::workspace::WorkspaceId>> {
+    async fn workspace_id_of(&self, id: &ThreadId) -> SessionResourceResult<Option<WorkspaceId>> {
         self.catalog_workspace_id(id).await
     }
-    async fn list_machines(
-        &self,
-    ) -> SessionResourceResult<Vec<peri_acp_types::workspace::MachineInfo>> {
+    async fn list_machines(&self) -> SessionResourceResult<Vec<MachineInfo>> {
         self.catalog_machines().await
     }
-    async fn list_workspaces(
-        &self,
-        machine_id: &str,
-    ) -> SessionResourceResult<Vec<peri_acp_types::workspace::WorkspaceInfo>> {
+    async fn list_workspaces(&self, machine_id: &str) -> SessionResourceResult<Vec<WorkspaceInfo>> {
         self.catalog_workspaces(machine_id).await
     }
     async fn rename_machine(&self, machine_id: &str, name: &str) -> SessionResourceResult<()> {

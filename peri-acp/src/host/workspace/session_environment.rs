@@ -21,7 +21,14 @@ pub(super) enum SessionEndState {
     Failed,
 }
 
+/// 保留宿主已解析的本地工作区根。会话执行目录可能位于其子目录。
+pub(crate) struct SessionWorkspaceScope<'a> {
+    pub(crate) cwd: &'a str,
+    pub(crate) root: Option<&'a std::path::Path>,
+}
+
 pub(crate) struct SessionEnvironment {
+    pub(crate) execution: Option<crate::host::requests::execution::Execution>,
     pub(crate) cfg: AcpServerConfig,
     pub(super) activation: tokio_util::sync::CancellationToken,
     /// session 生命周期令牌：canonical idle 执行（App 回调 / Host invoke）的取消父。
@@ -190,7 +197,10 @@ impl SessionEnvironment {
     ) -> Result<Option<Arc<Self>>, AcpError> {
         Self::assemble_with_frozen(
             host,
-            &inputs.cwd,
+            SessionWorkspaceScope {
+                cwd: &inputs.cwd,
+                root: inputs.workspace_root.as_deref(),
+            },
             session_id,
             None,
             &inputs.plugins(),
@@ -213,7 +223,10 @@ impl SessionEnvironment {
         // 同源收口）；恢复路径的输入由 `prepare_restore` / winner 注入定格，不在这里重建。
         Self::assemble_with_frozen(
             host,
-            &inputs.cwd,
+            SessionWorkspaceScope {
+                cwd: &inputs.cwd,
+                root: inputs.workspace_root.as_deref(),
+            },
             session_id,
             inputs.frozen.as_ref(),
             &inputs.plugins(),
@@ -231,7 +244,7 @@ impl SessionEnvironment {
     /// 已完成会话准入校验，准备阶段本身不启动这些资源。
     pub(crate) async fn assemble_with_frozen(
         host: &AcpServerConfig,
-        cwd: &str,
+        workspace: SessionWorkspaceScope<'_>,
         session_id: &str,
         frozen: Option<&crate::session::executor::FrozenSessionData>,
         plugins: &super::super::assemble::PreparedPlugins,
@@ -252,7 +265,7 @@ impl SessionEnvironment {
         // 配置视图与执行目录来自准备阶段定格的同一份输入：本函数不第二次
         // `ConfigSource::load_at`、不第二次解析 provider（`prepare_new` 的
         // `resolve_configuration` 已按「同目录复用 host 视图 / 异目录只读一次」定过格）。
-        let cwd = cwd.to_owned();
+        let cwd = workspace.cwd.to_owned();
         // ACP 会话任务仍由 SessionManager 登记；Workspace Bash owner 独立，
         // 通过 MCP Tasks 回执和订阅与本会话通信。
         let task_manager = host.session_manager.new_session_task_manager();
@@ -345,6 +358,17 @@ impl SessionEnvironment {
         // 早于本点不可得），环境装配返回后经 `bind_workflow_runtime` 绑定**同一份**
         // 实例——MCP 面与旧链共享同一状态（`Arc::ptr_eq` 可观察）。
         let workflow_input = peri_mcp_workflow::WorkflowInstanceInput::slot();
+        let execution = crate::host::requests::execution::Execution::open(
+            host,
+            session_id,
+            &cwd,
+            workspace.root,
+            frozen.is_some(),
+            local_workspace_enabled && vault_workspace.is_none(),
+            &workspace_resources,
+        )
+        .await
+        .map_err(super::workspace_error)?;
         let input = assemble::HostAssemblyInput {
             provider: configuration.provider.clone(),
             peri_config: Arc::new(parking_lot::RwLock::new((*configuration.config).clone())),
@@ -391,6 +415,7 @@ impl SessionEnvironment {
             Some(activation.clone()),
             capabilities,
             vault_workspace,
+            execution.as_ref().map(|e| e.slot.clone()),
         )
         .await;
         cfg.session_manager
@@ -582,6 +607,7 @@ impl SessionEnvironment {
             cfg.mcp_apps_relay = Some(relay);
         }
         Ok(Some(Arc::new(Self {
+            execution,
             cfg,
             activation,
             session_lifetime,

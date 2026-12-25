@@ -3,15 +3,18 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use parking_lot::Mutex;
+use peri_acp_types::workspace_execution::WorkspaceLease;
 use peri_acp_types::workspace_output::{StoreOutputRequest, StoredOutput};
 use rmcp::model::CustomResult;
 use rmcp::ErrorData as McpError;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) struct OutputStore {
     authority: Uuid,
     directory: PathBuf,
     artifacts: Mutex<HashMap<String, PathBuf>>,
+    remote: Mutex<HashMap<String, String>>,
 }
 
 impl Default for OutputStore {
@@ -27,7 +30,45 @@ impl OutputStore {
             authority,
             directory: std::env::temp_dir().join(format!("peri-mcp-output-{authority}")),
             artifacts: Mutex::new(HashMap::new()),
+            remote: Mutex::default(),
         }
+    }
+
+    pub(crate) async fn store_remote(
+        &self,
+        view: &WorkspaceLease,
+        input: StoreOutputRequest,
+        cancel: CancellationToken,
+    ) -> Result<CustomResult, McpError> {
+        let error = || McpError::internal_error("target output persistence failed", None);
+        let path = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(error()),
+            result = peri_mcp_common::workspace::persist(view, &input.content) => result.map_err(|_| error())?,
+        };
+        let uri = format!("peri-output://{}/{}", self.authority, Uuid::new_v4());
+        let data = serde_json::to_value(StoredOutput {
+            uri: uri.clone(),
+            path: path.clone(),
+            byte_length: input.content.len() as u64,
+        })
+        .map_err(|_| error())?;
+        self.remote.lock().insert(uri, path);
+        Ok(CustomResult::new(data))
+    }
+
+    pub(crate) async fn read_remote(
+        &self,
+        view: &WorkspaceLease,
+        uri: &str,
+    ) -> Result<String, McpError> {
+        let path =
+            self.remote.lock().get(uri).cloned().ok_or_else(|| {
+                McpError::invalid_params("unknown workspace output resource", None)
+            })?;
+        peri_mcp_common::workspace::read_text(view, &path, 4 * 1024 * 1024)
+            .await
+            .map_err(|_| McpError::internal_error("target output read failed", None))
     }
 
     pub(crate) fn store(&self, request: StoreOutputRequest) -> Result<CustomResult, McpError> {

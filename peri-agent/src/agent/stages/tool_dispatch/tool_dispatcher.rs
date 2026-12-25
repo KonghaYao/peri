@@ -166,6 +166,47 @@ pub async fn dispatch_tools(
             )),
         }
     }
+    // A proposal changes which environment the next turn will see. Reject
+    // the entire batch before any tool hook or peer action can run. Canonical
+    // resolution retains wrapper provenance even when ToolInvoke is unwrapped.
+    use peri_acp_types::meta_harness::RESTART_WORKSPACE_TOOL;
+    let requested_switch = reasoning
+        .tool_calls
+        .iter()
+        .any(|call| call.name.eq_ignore_ascii_case(RESTART_WORKSPACE_TOOL));
+    let resolved_switch = invocations.iter().find(|invocation| {
+        invocation
+            .target
+            .name()
+            .eq_ignore_ascii_case(RESTART_WORKSPACE_TOOL)
+    });
+    let invalid_switch = resolved_switch.is_some_and(|invocation| {
+        invocation.wrapper_name.is_some()
+            || invocation.target.mcp_server_name().is_some()
+            || !invocation
+                .raw_call
+                .name
+                .eq_ignore_ascii_case(RESTART_WORKSPACE_TOOL)
+    });
+    if invalid_switch
+        || ((requested_switch || resolved_switch.is_some()) && reasoning.tool_calls.len() != 1)
+    {
+        invocations.clear();
+        resolution_errors = reasoning
+            .tool_calls
+            .iter()
+            .map(|call| {
+                (
+                    call.clone(),
+                    ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "RestartWorkspace requires a single direct main-agent call",
+                    ),
+                )
+            })
+            .collect();
+    }
     for (call, result) in &resolution_errors {
         // 结算路径的逐条记录点：解析失败的工具不进入 policy/invoke，执行路径的
         // `tool call failed`（tool_dispatch/execution.rs）覆盖不到它们，只能在

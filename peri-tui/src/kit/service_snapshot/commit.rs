@@ -180,6 +180,7 @@ pub(super) struct ProjectionAtoms {
     pub(super) cron_jobs: Vec<CronJobSummary>,
     pub(super) cron: CronProjection,
     pub(super) files: Vec<String>,
+    pub(super) file_epoch: Option<u64>,
     pub(super) hooks: Vec<HookSummary>,
     pub(super) plugins: Vec<PluginSummary>,
     pub(super) providers: Vec<ProviderSummary>,
@@ -317,7 +318,11 @@ pub(super) fn commit_projection(
     write_if_changed(&THREAD_LIST.state(), atoms.threads);
     write_if_changed(&CRON_JOBS.state(), atoms.cron_jobs);
     write_if_changed(&CRON_PROJECTION.state(), atoms.cron);
-    write_if_changed(&FILE_LIST.state(), atoms.files);
+    crate::kit::workspace_switch::with_local_epoch(|current| {
+        if atoms.file_epoch == current {
+            write_if_changed(&FILE_LIST.state(), atoms.files);
+        }
+    });
     write_if_changed(&HOOK_LIST.state(), atoms.hooks);
     write_if_changed(&PLUGIN_LIST.state(), atoms.plugins);
     write_if_changed(&PROVIDER_LIST.state(), atoms.providers);

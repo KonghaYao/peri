@@ -228,7 +228,7 @@ fn layout(
     model: Option<std::ops::Range<usize>>,
     goal: Option<std::ops::Range<usize>>,
 ) -> super::StatusBarLayout {
-    super::layout_status_bar(spans, width, super::ROW1_MAX_LINES, model, goal, None)
+    super::layout_status_bar(spans, width, super::ROW1_MAX_LINES, model, goal, None, None)
 }
 
 fn layout_text(layout: &super::StatusBarLayout) -> Vec<String> {
@@ -593,8 +593,25 @@ fn running_count_click_opens_tasks_only_over_visible_cells() {
         ratatui_kit::ratatui::text::Span::raw("Task "),
         ratatui_kit::ratatui::text::Span::raw("2 agent"),
     ];
-    let layout = super::layout_status_bar(&spans, 80, 1, None, None, Some(1..2));
+    let layout = super::layout_status_bar(&spans, 80, 1, None, None, Some(1..2), None);
     assert_eq!(layout.task_hits, [(0, 5, 12)]);
-    let clipped = super::layout_status_bar(&spans, 4, 1, None, None, Some(1..2));
+    let clipped = super::layout_status_bar(&spans, 4, 1, None, None, Some(1..2), None);
     assert!(clipped.task_hits.is_empty());
+}
+
+#[test]
+fn execution_location_clicks_use_the_drawn_unicode_columns() {
+    let spans = vec![
+        Span::raw("  "),
+        Span::raw("SSH · 机器"),
+        Span::raw("   model"),
+    ];
+    let layout = super::layout_status_bar(&spans, 40, 2, None, None, None, Some(1..2));
+    let area = Rect::new(2, 3, 40, 2);
+    assert_eq!(super::hit_test(&layout.workspace_hits, area, 4, 3), Some(4));
+    assert_eq!(
+        super::hit_test(&layout.workspace_hits, area, 10, 3),
+        Some(4)
+    );
+    assert_eq!(super::hit_test(&layout.workspace_hits, area, 15, 3), None);
 }

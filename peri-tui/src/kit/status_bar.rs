@@ -39,6 +39,7 @@ use unicode_width::UnicodeWidthStr;
 fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _lang = hooks.use_atom(&atoms::LANG_VERSION);
     let snap = hooks.use_atom(&atoms::SERVICE_SNAPSHOT);
+    let execution = hooks.use_atom(&crate::kit::workspace_switch::VIEW);
     let model_hl = hooks.use_atom(&atoms::MODEL_HIGHLIGHT_UNTIL);
     let provider_hl = hooks.use_atom(&atoms::PROVIDER_HIGHLIGHT_UNTIL);
     let mode_hl = hooks.use_atom(&atoms::MODE_HIGHLIGHT_UNTIL);
@@ -67,12 +68,24 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         spans.push(Span::styled(format!(" {}", mode_label), style));
     }
 
-    // 3. cwd basename
+    // Display the effective execution location, never overwrite the local
+    // ownership cwd used by the thread browser.
     spans.push(separator());
-    spans.push(Span::styled(
-        cwd_basename(&snap.cwd),
-        Style::default().fg(statusbar().muted),
-    ));
+    let workspace_start = spans.len();
+    let workspace = {
+        let view = execution.read();
+        let mut location = view
+            .status_label()
+            .unwrap_or_else(|| cwd_basename(&snap.cwd));
+        if view.show_picker() {
+            location.push_str(" ▾");
+        }
+        spans.push(Span::styled(
+            location,
+            Style::default().fg(statusbar().muted),
+        ));
+        view.show_picker().then_some(workspace_start..spans.len())
+    };
 
     // 4. alias model effort —— 档位名 + 模型名 + 推理力度
     // 由 model_segment_parts 做去重：alias 与模型名相同时只显示一次；
@@ -175,6 +188,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         model_hits,
         goal_hits,
         task_hits,
+        workspace_hits,
     } = layout_status_bar(
         &spans,
         prev_size.width,
@@ -182,6 +196,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         model_start.map(|start| start..model_end),
         goal_start.map(|start| start..goal_end),
         tasks,
+        workspace,
     );
     let row_height = (lines.len() as u16).max(1);
 
@@ -204,6 +219,10 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
             if let Some(area) = row1_area {
                 // 命中区间来自与绘制相同的布局：被裁掉的第三行与空白格不再有热区。
+                if hit_test(&workspace_hits, area, mouse.column, mouse.row).is_some() {
+                    crate::kit::workspace_switch::open();
+                    return EventResult::Consumed;
+                }
                 if let Some(anchor_x) = hit_test(&model_hits, area, mouse.column, mouse.row) {
                     // 锚点 = 模型段命中起点屏幕坐标——小弹窗定位在该点上方
                     *atoms::MODEL_SWITCH_ANCHOR.state().write() = Some((anchor_x, mouse.row));
@@ -458,6 +477,7 @@ struct StatusBarLayout {
     /// Goal 段命中区间，语义同上。
     goal_hits: Vec<(u16, u16, u16)>,
     task_hits: Vec<(u16, u16, u16)>,
+    workspace_hits: Vec<(u16, u16, u16)>,
 }
 
 /// 折行后的一个显示单元格；`span` 记录它来自哪个原始 span，供命中区间归属。
@@ -488,6 +508,7 @@ fn layout_status_bar(
     model: Option<std::ops::Range<usize>>,
     goal: Option<std::ops::Range<usize>>,
     tasks: Option<std::ops::Range<usize>>,
+    workspace: Option<std::ops::Range<usize>>,
 ) -> StatusBarLayout {
     let cells = wrap_cells(spans, usize::from(width), max_lines);
     // 首帧宽度未知（0）时无法校验列坐标，不给出可能错位的热区。
@@ -502,6 +523,7 @@ fn layout_status_bar(
         model_hits: hits(model),
         goal_hits: hits(goal),
         task_hits: hits(tasks),
+        workspace_hits: hits(workspace),
     }
 }
 

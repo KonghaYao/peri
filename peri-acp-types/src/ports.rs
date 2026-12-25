@@ -274,6 +274,13 @@ impl Default for PeripheralTasks {
 /// `McpClientPool`，路径不变。
 #[async_trait::async_trait]
 pub trait McpPoolPort: Any + Send + Sync {
+    fn workspace_slot(&self) -> Option<crate::workspace_execution::WorkspaceSlot> {
+        None
+    }
+
+    /// Drop any derived caches while the workspace publication lock is exclusive.
+    async fn workspace_changed(&self) {}
+
     /// Refresh only the project instruction contribution after a durable Full Compact.
     /// An unavailable provider must leave the previous snapshot intact.
     async fn refresh_project_instructions(

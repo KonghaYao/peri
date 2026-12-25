@@ -28,6 +28,7 @@ use crate::kit::popups::hitl_popup::HitlPopup;
 use crate::kit::popups::model_quick_switch::ModelQuickSwitchPopup;
 use crate::kit::popups::oauth_popup::OAuthPopup;
 use crate::kit::popups::rewind_popup::RewindPopup;
+use crate::kit::popups::workspace_switch::WorkspaceSwitchPopup;
 use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
@@ -57,6 +58,9 @@ pub fn PopupOverlay(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         Some(PopupKind::Hitl) => render_popup(element!(HitlPopup()).into(), term_w, term_h),
         Some(PopupKind::AskUser) => render_empty(), // AskUser 已迁移为 Panel
         Some(PopupKind::Rewind) => render_popup(element!(RewindPopup()).into(), term_w, term_h),
+        Some(PopupKind::WorkspaceSwitch) => {
+            render_popup(element!(WorkspaceSwitchPopup()).into(), term_w, term_h)
+        }
         Some(PopupKind::OAuth) => render_popup(element!(OAuthPopup()).into(), term_w, term_h),
         Some(PopupKind::Confirm) => render_popup(element!(ConfirmPopup()).into(), term_w, term_h),
         Some(PopupKind::Download) => {
@@ -152,7 +156,7 @@ pub fn close_popup() -> Option<PopupKind> {
                 *atoms::DOWNLOAD_PROGRESS.state().write() = DownloadProgressPayload::default()
             }
             // ModelQuickSwitch 无 payload atom（数据即读自 PERI_CONFIG_HANDLE）
-            PopupKind::ModelQuickSwitch => {}
+            PopupKind::ModelQuickSwitch | PopupKind::WorkspaceSwitch => {}
         }
     }
     prev

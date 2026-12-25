@@ -75,6 +75,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }),
     );
     event_handlers::register_root_handlers(&mut hooks);
+    crate::kit::workspace_switch::mount(&mut hooks);
 
     // 图片查看器的订阅/effect/鼠标键盘路由：父组件先于子树注册，打开期间
     // 持有全屏鼠标与键盘输入；绘制已在上方注册（NO_COLOR 之前）。

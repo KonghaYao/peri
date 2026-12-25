@@ -766,3 +766,6 @@ async fn task_listen_is_owner_scoped_before_acknowledgment() {
 
 include!("workspace_tasks_wire_test/task_owner_listing.rs");
 include!("workspace_tasks_wire_test/tasks_update.rs");
+
+#[path = "workspace_execution_test.rs"]
+mod workspace_execution;

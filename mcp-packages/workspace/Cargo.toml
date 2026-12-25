@@ -7,6 +7,8 @@ description = "Workspace filesystem and terminal builtin MCP instance"
 license = "Apache-2.0"
 
 [dependencies]
+futures.workspace = true
+anyhow.workspace = true
 peri-time = { path = "../../peri-time" }
 peri-agent = { path = "../../peri-agent" }
 peri-acp-types = { path = "../../peri-acp-types" }
@@ -40,7 +42,6 @@ peri-mcp-web = { path = "../web" }
 peri-model = { path = "../../peri-model" }
 peri-resources = { path = "../../peri-resources" }
 filetime = "0.2"
-futures.workspace = true
 regex = "1"
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
 tempfile.workspace = true

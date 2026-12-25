@@ -34,4 +34,44 @@
 - 无绑定的旧根会话有独立接纳路径。使用已保存的绝对 cwd 发现当前环境，原子登记绑定并在必要时补兼容冻结快照；保存目录缺失或无法验证时保留只读历史。重复接纳沿用已提交结果。
 - 项目、工作区、机器或精确目录筛选是列表操作。跨进程唯一执行由部署负责；SQLite 事务、项目归组和读到 Session ID 都不会给另一实例发放执行租约。[数据归属和迁移](12-session-storage.md)
 
+## 5. 会话内切换执行目标
+
+本地 SQLite 会话可以在创建时启用执行目标。宿主仍按本地 cwd 计算 Workspace ID 并保存 SessionBinding。切换只更新该会话的执行版本，不搬运历史、文件或远端进程。其他会话即使打开同一目录也独立选机。保持原项目身份和改绑到另一工作区是两种操作，后者仍走上一节的规则。
+
+### 配置和使用
+
+在宿主全局设置中增加以下字段。项目设置和模型参数无权登记机器。未配置时保持原来的本地行为。
+
+```json
+{
+  "execution": {
+    "defaultTarget": "local",
+    "targets": {
+      "build-api": { "host": "build-box", "root": "/srv/api", "startDir": "server" },
+      "docs": { "type": "ssh", "host": "build-box", "root": "/srv/docs" },
+      "lab": {
+        "type": "http", "protocol": "opensandbox-execd",
+        "baseUrl": "https://sandbox.example", "credentialRef": "LAB_EXECD_TOKEN",
+        "root": "/workspace"
+      }
+    }
+  }
+}
+```
+
+- `local` 自动指向本地原目录。远端省略类型时使用 SSH。预先登记 SSH 别名、可信主机公钥和非交互认证。支持简单的 OpenSSH Host 条目，运行时禁用交互、转发与自定义命令。首次登记和密码交互由用户在会话外完成。
+- 每次远端执行都从绝对 `root` 和相对子目录 `startDir`（默认 `.`）定位，复核物理路径。缺失目录、越界链接或启动路径变化会中止调用。任意 Bash 的权限由目标账户和系统决定。
+- HTTP 显式启用 OpenSandbox execd 的命令接口。`credentialRef` 是宿主的环境变量名。远端只运行一次性 Bash 命令，文件和搜索操作还需对应的常见命令行工具，不部署 Peri 或常驻 worker。
+- 在 TUI 状态栏选择执行位置。主 Agent 也可通过独立的 `RestartWorkspace` 调用提出建议。工具结果持久化后结束本轮，用户在空闲时确认。新一轮执行会使原建议过期。
+
+### 准入、发布与恢复
+
+`_peri/workspace/targets` 返回已登记目标、当前版本和待确认建议。`_peri/workspace/switch` 接受当前连接的 sessionId、targetId、workspaceEpoch、switchId 和可选 requestId。Host 以非等待方式获得会话回合锁、线程派发锁及工作区独占许可。未完成的输入、挂起回合、活跃或无法确认状态的任务阻止切换。存在定时委派时先由用户处理。预检期间不持有全局会话表锁。
+
+候选包含命令通道、目录、目标环境和项目指令。SQLite 在同一事务内检查旧版本、更新 `threads.config.workspaceExecution` 并写入一条被动 Info 提醒。Agent 在后续推理前收到提醒，无需另发请求。提交后刷新目录和 App 执行凭据，整体发布新版本。明确失败保留原目标，提交状态不明则暂停执行。重试最近一次相同操作可读回原结果。冷恢复验证登记、执行位置和目标修订，远端不可用时拒绝执行。
+
+当前范围是可写本地存储与内置 Workspace，不与 Board、Vault 或独立远端 Workspace 服务混用。远端禁用依赖本地目录的 hooks、项目技能、子 Agent 和本地文件补全。切换后禁用旧文件回退和历史工作流重放。全局模型设置、会话权限策略、外部 MCP 服务以及宿主凭据仍在本机。
+
+[Host 准入](../../peri-acp/src/host/requests/execution.rs) · [执行契约](../../peri-acp-types/src/workspace_execution.rs) · [传输](../../peri-middlewares/src/workspace_transport.rs) · [往返测试](../../peri-acp/src/host/requests/execution_test.rs)
+
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

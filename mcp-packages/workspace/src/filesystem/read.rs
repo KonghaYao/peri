@@ -20,3 +20,5 @@ use read_file_tool::MAX_CHARS_PER_LINE;
 use read_file_tool::MAX_FILE_SIZE;
 #[cfg(test)]
 use read_file_tool::READ_IMAGE_MAX_BYTES;
+
+pub(crate) use read_file_tool::{format_text, parse_read_request};

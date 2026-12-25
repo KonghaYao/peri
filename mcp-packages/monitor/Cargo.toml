@@ -7,6 +7,7 @@ description = "Builtin monitor MCP instance for command output events"
 license = "Apache-2.0"
 
 [dependencies]
+futures.workspace = true
 async-trait.workspace = true
 parking_lot.workspace = true
 peri-acp-types = { path = "../../peri-acp-types" }

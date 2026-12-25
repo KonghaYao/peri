@@ -90,6 +90,11 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         .await
         .get(&prompt_session_id)
         .and_then(|state| state.environment.clone());
+    let execution = environment.as_ref().and_then(|env| env.execution.as_ref());
+    let _workspace = execution
+        .map(|exec| exec.slot.try_acquire())
+        .transpose()
+        .map_err(super::workspace::workspace_error)?;
     let cfg = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
     // 恢复准备失败且分类为不可执行时，服务端拒绝本会话的全部执行入口：
     // 用户 prompt、scheduled、continuation 与 idle-suspended 注入都在这里截住。
@@ -205,6 +210,12 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         continuation_epoch,
     )
     .await?;
+    if let Some(exec) = execution {
+        exec.check_current(cfg.session_resources.as_ref(), &thread)
+            .await
+            .map_err(super::workspace::workspace_error)?;
+        exec.slot.clear_proposal();
+    }
     if recovery_origin && dispatch_guard.is_local() {
         // 先前的准备可能已经过期。锁内复读工作意图与终态，后面再查 MQ。
         let resources = cfg.session_manager.session_resources();

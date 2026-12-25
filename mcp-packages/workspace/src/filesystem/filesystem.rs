@@ -115,27 +115,27 @@ pub async fn parse_json_input(input: &str) -> serde_json::Value {
 }
 
 /// 递归扫描时跳过的目录名
+pub(crate) const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    "coverage",
+    ".nyc_output",
+    "temp",
+    ".cache",
+    "vendor",
+    "venv",
+    "__pycache__",
+    "target",
+    "out",
+    ".output",
+    "worktrees",
+];
 pub(crate) fn should_skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        "node_modules"
-            | ".git"
-            | "dist"
-            | "build"
-            | ".next"
-            | ".turbo"
-            | "coverage"
-            | ".nyc_output"
-            | "temp"
-            | ".cache"
-            | "vendor"
-            | "venv"
-            | "__pycache__"
-            | "target"
-            | "out"
-            | ".output"
-            | "worktrees"
-    )
+    SKIP_DIRS.contains(&name)
 }
 
 /// A dropped RPC must also stop blocking searches at their next checkpoint.

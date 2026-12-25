@@ -412,9 +412,14 @@ pub(super) async fn run_prompt_attempt(
                 "Session context changed before prompt execution",
             ));
         }
+        let snapshot = crate::session::execution_snapshot(
+            frozen,
+            state,
+            !continuation || managed_input,
+            agent_catalog.as_ref(),
+        )?;
         state.cancel_token = Some(cancel.clone());
-        // 正文所有权在短锁内移交给执行器：Host 不再保留一份“以防万一”的全文。
-        // 期间其他请求必须把 HandedOff 视为“上下文在途”，不能把空集合当空会话。
+        // Transfer ownership while the session state lock is still held.
         let (history_payloads, handoff_guard) =
             super::super::ownership::begin_handoff(state, sessions, &session_id);
         (
@@ -423,7 +428,7 @@ pub(super) async fn run_prompt_attempt(
             state.recovery_settlement_pending,
             handoff_guard,
             state.thread_id.clone(),
-            state.frozen.clone(),
+            Some(snapshot),
             // 后台 continuation 保留 recall；队列承载的新用户输入仍消费 recall。
             take_recall_for_turn(&mut state.recall_items, continuation && !managed_input),
             // session-owned 交互互斥门：本轮 broker 借用，不重建（跨轮互斥）。
@@ -572,10 +577,6 @@ pub(super) async fn run_prompt_attempt(
         Arc::new(move || crate::host::compact_config::load_compact_config(&peri_config))
     };
 
-    // 同源收口（§6.4）：宿主**不**注入 frozen 构建器。曾经的 `FrozenFallbackBuilder`
-    // 会在 `turn.frozen=None` 时按当前目录/配置重冻一份，那是同源规则的第三入口；
-    // 现在本入口在此前已对缺 frozen 的会话 fail-closed（见上文 `let Some(frozen)`），
-    // 因此不存在「静默重冻」这条路径。
     let frozen_fallback_builder: Option<executor::FrozenFallbackBuilder> = None;
 
     let session_mcp_catalog = mcp_pool.as_ref().and_then(|pool| {

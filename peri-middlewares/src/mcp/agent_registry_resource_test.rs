@@ -103,6 +103,7 @@ fn set_closed_instances(pool: &Arc<McpClientPool>, instances: &[&str]) {
             workspace_remote: false,
             cron: None,
             closed: instances.iter().map(|name| name.to_string()).collect(),
+            workspace_slot: None,
             workspace: None,
             workflow: None,
             workspace_resources: None,

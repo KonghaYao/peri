@@ -35,12 +35,24 @@ enum Change {
     },
 }
 
+#[cfg(test)]
 pub(crate) async fn rewind_files(
     cwd: &str,
     snapshots: &RewindSnapshots,
     owner: Option<&str>,
     request: CustomRequest,
 ) -> Result<CustomResult, McpError> {
+    rewind_for_workspace(cwd, snapshots, owner, request, None).await
+}
+
+pub(crate) async fn rewind_for_workspace(
+    cwd: &str,
+    snapshots: &RewindSnapshots,
+    owner: Option<&str>,
+    request: CustomRequest,
+    lease: Option<&peri_acp_types::workspace_execution::WorkspaceLease>,
+) -> Result<CustomResult, McpError> {
+    let require_snapshot = lease.is_some_and(|v| v.epoch != 0 || v.transport.is_some());
     let params = request
         .params
         .as_ref()
@@ -55,9 +67,14 @@ pub(crate) async fn rewind_files(
     if changes.is_empty() || changes.len() > 100 {
         return Err(invalid("rewind requires 1..100 changes"));
     }
-    let root = tokio::fs::canonicalize(cwd)
-        .await
-        .map_err(|_| invalid("Workspace root unavailable"))?;
+    let remote = lease.filter(|view| view.transport.is_some());
+    let root = if let Some(view) = remote {
+        PathBuf::from(&view.root)
+    } else {
+        tokio::fs::canonicalize(cwd)
+            .await
+            .map_err(|_| invalid("Workspace root unavailable"))?
+    };
     let mut planned: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
     let mut expected_on_disk: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
     let mut order = Vec::new();
@@ -69,10 +86,33 @@ pub(crate) async fn rewind_files(
             let raw = match &change {
                 Change::Write { path, .. } | Change::Edit { path, .. } => path,
             };
-            let (path, _) = checked_path(&root, raw).await?;
+            let path = if let Some(view) = remote {
+                let absolute = peri_mcp_common::workspace::absolute_path(view, raw)
+                    .map_err(|_| invalid("unsafe rewind path"))?;
+                if cfg!(windows) && absolute.contains('\\') {
+                    return Err(invalid("ambiguous remote path"));
+                }
+                PathBuf::from(absolute)
+            } else {
+                checked_path(&root, raw).await?.0
+            };
             let current = match planned.get(&path) {
                 Some(content) => content.clone(),
-                None => read_optional(&path).await?,
+                None => {
+                    if let Some(view) = remote {
+                        peri_mcp_common::workspace::read(
+                            view,
+                            path.to_str()
+                                .ok_or_else(|| invalid("invalid target path"))?,
+                            1024 * 1024,
+                            tokio_util::sync::CancellationToken::new(),
+                        )
+                        .await
+                        .map_err(|_| invalid("unable to verify remote file"))?
+                    } else {
+                        read_optional(&path).await?
+                    }
+                }
             };
             let replacement = match change {
                 Change::Write {
@@ -121,6 +161,11 @@ pub(crate) async fn rewind_files(
                         // Histories recorded before pre-image capture keep the
                         // self-contained string reversal: the call itself carries the
                         // exact old/new pair.
+                        None if require_snapshot => {
+                            return Err(invalid(
+                                "Edit pre-image unavailable for this workspace epoch",
+                            ))
+                        }
                         None => reverse_edit(current.as_deref(), &old_string, &new_string)?,
                     }
                 }
@@ -135,6 +180,24 @@ pub(crate) async fn rewind_files(
     for path in order {
         let replacement = planned.remove(&path).expect("planned path");
         let expected = expected_on_disk.remove(&path).expect("expected path");
+        if let Some(view) = remote {
+            crate::execution::replace_if_unchanged(
+                view,
+                path.to_str()
+                    .ok_or_else(|| invalid("invalid target path"))?,
+                expected.as_deref(),
+                replacement.as_deref(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .map_err(|_| {
+                McpError::internal_error(
+                    "Remote rewind commit failed. Some changes may have been applied.",
+                    None,
+                )
+            })?;
+            continue;
+        }
         let apply_path = path.clone();
         tokio::task::spawn_blocking(move || {
             crate::filesystem::transaction::replace_if_unchanged(

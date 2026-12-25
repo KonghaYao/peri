@@ -65,3 +65,7 @@ use terminal_settlement_outcome as settlement;
 #[cfg(test)]
 #[path = "session_resources_test.rs"]
 mod tests;
+
+fn unsupported_operation() -> SessionResourceError {
+    SessionResourceError::new(SessionResourceErrorKind::Unsupported)
+}

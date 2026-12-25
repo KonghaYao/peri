@@ -31,6 +31,7 @@ use peri_acp_types::thread::{ThreadId, ThreadMeta, WorkState};
 use peri_acp_types::workspace::{
     ResolvedWorkspace, ScopedThreadPage, ScopedThreadQuery, SessionBinding,
 };
+use peri_acp_types::workspace_execution::ExecutionWriter;
 use std::collections::HashMap;
 
 /// child resume 认领的持久化事实：状态 + 是否处于认领中。
@@ -53,6 +54,9 @@ pub(crate) trait SessionDataPort: Send + Sync {
         None
     }
 
+    fn execution_writer(&self) -> Option<&dyn ExecutionWriter> {
+        None
+    }
     fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
         None
     }

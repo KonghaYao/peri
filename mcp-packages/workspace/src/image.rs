@@ -100,7 +100,11 @@ fn load_resolved_image(path: &std::path::Path, max_size: usize) -> ReadImageResp
     if data.len() > limit {
         return Err(ImageReadError::TooLarge);
     }
-    let media_type = match image::guess_format(&data).map_err(|_| ImageReadError::NotImage)? {
+    encode_image(&data)
+}
+
+pub(crate) fn encode_image(data: &[u8]) -> ReadImageResponse {
+    let media_type = match image::guess_format(data).map_err(|_| ImageReadError::NotImage)? {
         image::ImageFormat::Png => "image/png",
         image::ImageFormat::Jpeg => "image/jpeg",
         image::ImageFormat::Gif => "image/gif",

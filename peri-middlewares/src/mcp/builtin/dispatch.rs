@@ -311,20 +311,22 @@ pub(crate) fn builtin_server_handler_with_env(
     env: &std::collections::HashMap<String, String>,
 ) -> Option<BuiltinServerHandler> {
     match builtin_mcp::find(instance)?.name {
-        "web" => Some(BuiltinServerHandler::Web(WebMcpServer::with_instance_env(
+        "web" => Some(BuiltinServerHandler::Web(WebMcpServer::with_execution(
             env,
+            ctx.workspace_slot.clone(),
         ))),
         "artifact" => Some(BuiltinServerHandler::Artifact(
-            ArtifactMcpServer::with_instance_env(Path::new(&ctx.cwd), env),
+            ArtifactMcpServer::with_execution(Path::new(&ctx.cwd), env, ctx.workspace_slot.clone()),
         )),
         "cron" => ctx.cron.as_ref().map(|cron| {
             BuiltinServerHandler::Cron(CronMcpServer::new(Arc::clone(&cron.scheduler)))
         }),
-        "monitor" => Some(BuiltinServerHandler::Monitor(MonitorMcpServer::new(
-            ctx.cwd.clone(),
-        ))),
+        "monitor" => Some(BuiltinServerHandler::Monitor(
+            MonitorMcpServer::new(ctx.cwd.clone()).with_workspace_slot(ctx.workspace_slot.clone()),
+        )),
         "workspace" => {
-            let server = WorkspaceMcpServer::standalone(ctx.cwd.clone());
+            let server = WorkspaceMcpServer::standalone(ctx.cwd.clone())
+                .with_workspace_slot(ctx.workspace_slot.clone());
             // 资源面输入（装配期一次注入的槽位）：`None` = 资源面未接线（既有行为），
             // `Some` = 装载 provider（W4a：会话装配只装 meta 面，见
             // `peri-acp/src/host/workspace.rs` 的构造点）。本工厂不读配置、不派生根。

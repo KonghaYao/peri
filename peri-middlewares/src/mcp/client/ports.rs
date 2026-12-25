@@ -12,6 +12,18 @@ use peri_acp_types::plugin::McpSubscriptionsConfig;
 // 命令面）为新增数据端口；TUI 不再直持池句柄与 watch channel。
 #[async_trait::async_trait]
 impl peri_acp_types::ports::McpPoolPort for McpClientPool {
+    fn workspace_slot(&self) -> Option<peri_acp_types::workspace_execution::WorkspaceSlot> {
+        self.builtin_instance_context()?.workspace_slot.clone()
+    }
+
+    async fn workspace_changed(&self) {
+        self.bump_catalog_generation();
+        self.project_instruction_overlays.write().clear();
+        if let Some(server) = self.capability_server_name("workspace") {
+            self.invalidate_resource_cache(&server, None).await;
+        }
+    }
+
     async fn control_mcp(
         self: Arc<Self>,
         request: peri_acp_types::mcp_control::McpControlRequest,
@@ -323,6 +335,13 @@ impl peri_acp_types::ports::McpPoolPort for McpClientPool {
         &self,
         session_id: &str,
     ) -> Option<Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>> {
+        if let Some(slot) = self.workspace_slot() {
+            if let Ok(view) = slot.try_acquire() {
+                if let Some(snapshot) = &view.instructions {
+                    return Some(snapshot.clone());
+                }
+            }
+        }
         self.project_instruction_overlays
             .read()
             .get(session_id)

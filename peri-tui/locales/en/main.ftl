@@ -1710,3 +1710,27 @@ quest-queue-full = The pending queue is full. Your draft was kept.
 quest-loading-tools = Running tool · { $tool }
 quest-loading-answer = Generating reply…
 quest-loading-thinking = Thinking…
+
+# In-session workspace switch
+workspace-root = Workspace root
+workspace-title = Switch workspace
+workspace-local = Local
+workspace-reading = Loading destinations…
+workspace-switching = Checking the destination and switching workspace…
+workspace-current = Active
+workspace-choose = Choose a destination, then click Switch.
+workspace-confirm = Switch
+workspace-cancel = Close
+workspace-retry = Refresh
+workspace-keep-history = Keep this chat and draft. Attachments and file references will be cleared.
+workspace-not-ready = The session is not ready. Try again shortly.
+workspace-busy = The agent is busy. Finish active work and try again.
+workspace-stale = The session or destination changed. Check the selection and try again.
+workspace-unknown = Workspace unconfirmed. Refresh before continuing.
+workspace-proposed = The agent suggested a workspace. Click the location to review it.
+workspace-switched = Workspace switched
+workspace-failed = Workspace request failed
+workspace-disabled = No other destinations available. Check execution.targets in your host settings.
+workspace-input-blocked = Workspace change in progress or unconfirmed. Check the location before sending.
+workspace-small = Enlarge the terminal to check the destination. Esc closes this window.
+workspace-draft-mentions = Remove or send @ file references in your draft before switching.

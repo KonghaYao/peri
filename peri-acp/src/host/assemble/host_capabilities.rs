@@ -399,6 +399,7 @@ pub async fn assemble_server_config_with_capabilities(
         None,
         capabilities,
         None,
+        None,
     )
     .await)
 }
@@ -416,6 +417,7 @@ pub async fn assemble_server_config_with_mcp_apps(
         None,
         HostCapabilities::default(),
         None,
+        None,
     )
     .await
 }
@@ -429,6 +431,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
     activation: Option<tokio_util::sync::CancellationToken>,
     capabilities: HostCapabilities,
     vault_workspace: Option<VaultWorkspaceBinding>,
+    workspace_slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
 ) -> AcpServerConfig {
     let (host_task_owner, host_task_spawner) = HostTaskOwner::new();
     let (mcp_task_owner, mcp_task_spawner) = peri_middlewares::mcp::McpTaskOwner::new();
@@ -599,6 +602,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         let mut builtin_context =
             peri_middlewares::assembly::BuiltinInstanceContext::new(cwd.clone())
                 .with_workspace_remote(workspace_remote);
+        builtin_context.workspace_slot = workspace_slot;
         if let Some(scheduler) = &cron_scheduler_concrete {
             builtin_context =
                 builtin_context.with_cron(peri_middlewares::assembly::CronInstanceInput {

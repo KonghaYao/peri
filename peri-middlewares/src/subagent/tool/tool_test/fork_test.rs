@@ -166,6 +166,7 @@ async fn test_fork_tool_surface_excludes_child_absent_capabilities() {
     for excluded in [
         "Agent",
         "AskUserQuestion",
+        "RestartWorkspace",
         "mcp__workflow__Workflow",
         "cron_list",
     ] {
@@ -455,6 +456,10 @@ fn capability_tools() -> Vec<Arc<dyn BaseTool>> {
             name: "AskUserQuestion",
             builtin_instance: None,
         }),
+        Arc::new(CapabilityTool {
+            name: "RestartWorkspace",
+            builtin_instance: None,
+        }),
         // P5：workflow 编排面整体是 builtin `workflow` 实例的 deferred 工具
         // （模型面 `mcp__workflow__*`），排除按**实例身份**整体命中——
         // `Workflow` / `WorkflowStatus` / `WorkflowKill` 同一条规则，
@@ -572,6 +577,7 @@ async fn fork_spawn_config_filter_closes_extension_tools() {
         match tool.name() {
             "Agent"
             | "AskUserQuestion"
+            | "RestartWorkspace"
             | "mcp__workflow__Workflow"
             | "mcp__workflow__WorkflowStatus"
             | "cron_list" => {
@@ -601,6 +607,7 @@ fn child_inheritance_filter_closes_deferred_catalog_view() {
     for excluded in [
         "Agent",
         "AskUserQuestion",
+        "RestartWorkspace",
         "mcp__workflow__Workflow",
         "cron_list",
     ] {

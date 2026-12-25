@@ -4,6 +4,7 @@ mod history;
 mod notification;
 mod stdio_input;
 mod tasks;
+mod workspace;
 
 use std::sync::Arc;
 

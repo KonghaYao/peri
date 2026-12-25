@@ -182,6 +182,7 @@ pub(crate) struct ResourcePayload {
 
 /// 资源提供器（构造期冻结 cwd 与输入；只读）。
 pub(crate) struct WorkspaceResourceProvider {
+    remote: Option<std::sync::Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>>,
     pub(super) cwd: PathBuf,
     admitted_instruction_root: Option<PathBuf>,
     pub(super) input: WorkspaceResourcesInput,
@@ -195,7 +196,30 @@ impl WorkspaceResourceProvider {
         Self {
             cwd,
             admitted_instruction_root,
+            remote: None,
             input,
+        }
+    }
+
+    pub(crate) fn for_remote(
+        &self,
+        instructions: std::sync::Arc<
+            peri_acp_types::workspace_resources::ProjectInstructionSnapshot,
+        >,
+    ) -> Self {
+        let mut input = self.input.clone();
+        // Only host-declared non-project resources may use the native scanner.
+        input
+            .skill_roots
+            .retain(|r| r.scope != ResourceScope::Project);
+        input
+            .agent_roots
+            .retain(|r| r.scope != ResourceScope::Project);
+        Self {
+            cwd: PathBuf::new(),
+            input,
+            admitted_instruction_root: None,
+            remote: Some(instructions),
         }
     }
 
@@ -208,6 +232,9 @@ impl WorkspaceResourceProvider {
         verify: bool,
     ) -> Result<instructions::InstructionBundle, ResourceError> {
         let budget = self.budget();
+        if let Some(snapshot) = &self.remote {
+            return Ok(instructions::from_snapshot(snapshot));
+        }
         let excludes = &self.input.instruction_excludes;
         if verify {
             let root = self
@@ -281,7 +308,9 @@ impl WorkspaceResourceProvider {
             resources.push(resource);
         }
 
-        let bundle = instructions::scan(&self.cwd, &budget, &self.input.instruction_excludes);
+        let bundle = self
+            .scan_instructions(false)
+            .expect("non-verifying instruction enumeration");
         if let Some(main) = &bundle.main {
             resources.push(
                 Resource::new(INSTRUCTION_MAIN_URI, "main")
@@ -309,6 +338,9 @@ impl WorkspaceResourceProvider {
 
         // 段落覆盖文档（J6）：list 只列 `.peri/meta/*.md` 实际存在的 stem（含不在
         // SECTION_IDS 的项）；正文不在此预取，宿主仅对启用 section 走 read。
+        if self.remote.is_some() {
+            return resources;
+        }
         for section in meta::scan_sections(&self.cwd) {
             let Some(uri) = super::meta_uri(&section.section_id) else {
                 // 扫描期已按 URI 段约束过滤；此处保持诚实映射。
@@ -427,6 +459,9 @@ impl WorkspaceResourceProvider {
             });
         }
         if let Some(section) = super::parse_meta_uri(uri) {
+            if self.remote.is_some() {
+                return Err(ResourceError::Denied);
+            }
             // 只服务扫描得到的 stem（不做任意路径 join）；未知 / 不可得 → NotFound。
             let read = meta::read(&self.cwd, &section.section_id)?;
             return Ok(ResourcePayload {

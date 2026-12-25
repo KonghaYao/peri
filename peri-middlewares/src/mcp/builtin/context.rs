@@ -68,6 +68,7 @@ impl Debug for CronInstanceInput {
 ///
 /// 字段按冻结形状保持 `pub`：宿主可直接构造字面量，也可经 [`Self::new`] 系列便利构造。
 pub struct BuiltinInstanceContext {
+    pub workspace_slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
     /// host 单 cwd：`artifact` 实例的相对路径解析根。不支持多 cwd。
     pub cwd: String,
     /// Remote and Vault workspaces must not refresh instructions from the host filesystem.
@@ -133,6 +134,7 @@ impl BuiltinInstanceContext {
             workspace_remote: false,
             cron: None,
             workflow: None,
+            workspace_slot: None,
             workspace: None,
             workspace_resources: None,
             closed: BTreeSet::new(),
