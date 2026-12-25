@@ -6,7 +6,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use peri_acp_types::{
     ports::PeripheralTasks,
     session::{MessageKind, MessageSource, QueuedMessage},
-    session_resources::{SessionMetaPatch, SessionResources},
+    session_resources::{SessionMetaPatch, SessionResourceErrorKind, SessionResources},
     system_reminder::{
         ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,
         ReminderSource, SystemReminder, TrustedSystemReminderFactory, SYSTEM_REMINDER_VERSION,
@@ -230,8 +230,18 @@ impl Execution {
         let storage = &host.session_resources;
         let thread = id.to_owned();
         let saved = if restoring && storage.execution_writer().is_some() {
-            let meta = storage.load_session_meta(&thread).await?;
-            ExecutionReceipt::read(meta.config.as_deref())?
+            match storage.load_session_meta(&thread).await {
+                Ok(meta) => ExecutionReceipt::read(meta.config.as_deref())?,
+                // The host also assembles local environments before a durable
+                // thread exists. A frozen prompt alone is not a stored binding.
+                Err(error)
+                    if config.is_none()
+                        && matches!(error.kind(), SessionResourceErrorKind::NotFound) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error.into()),
+            }
         } else {
             None
         };
