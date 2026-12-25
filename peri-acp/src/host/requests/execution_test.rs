@@ -32,8 +32,16 @@ impl Fixture {
 
     async fn open_with_default(default_target: Option<&str>) -> Self {
         let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().canonicalize().unwrap().join("local");
+        Self::open_at(temp, local, default_target).await
+    }
+
+    async fn open_at(
+        temp: tempfile::TempDir,
+        local: PathBuf,
+        default_target: Option<&str>,
+    ) -> Self {
         let root = temp.path().canonicalize().unwrap();
-        let local = root.join("local");
         let remote = root.join("remote");
         let start = "service 一";
         fs::create_dir(&local).unwrap();
@@ -144,6 +152,40 @@ impl Fixture {
             .unwrap();
         ExecutionReceipt::read(meta.config.as_deref()).unwrap()
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn local_target_preserves_the_admitted_git_root_and_nested_cwd() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().canonicalize().unwrap().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let mut git = tokio::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|key| key.starts_with("GIT_")) {
+            git.env_remove(name);
+        }
+    }
+    let init = git
+        .current_dir(&repo)
+        .args(["init", "--quiet"])
+        .output()
+        .await
+        .unwrap();
+    assert!(init.status.success(), "git init failed: {init:?}");
+
+    let f = Fixture::open_at(temp, repo.join("src"), None).await;
+    let view = f.targets().await;
+    let local = view["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["targetId"] == "local")
+        .unwrap();
+    assert_eq!(local["root"], json!(repo.canonicalize().unwrap()));
+    assert_eq!(local["startDir"], "src");
+    assert_eq!(view["cwd"], json!(f.local));
+    f.close().await;
 }
 
 #[tokio::test]
