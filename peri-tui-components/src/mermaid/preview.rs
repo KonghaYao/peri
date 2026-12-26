@@ -352,28 +352,27 @@ impl PreviewEngine {
         {
             return state.view(source);
         }
-        if fence.closed() {
-            if let Some(frame) =
+        if fence.closed()
+            && let Some(frame) =
                 self.geometry_for(LayoutKind::Final, &Arc::new(source.to_string()), width)
-            {
-                // 缓存命中恢复裁剪元数据与提示：终稿几何只保存前 20 行，
-                // 不能把复用帧当成完整图。
-                let shown = frame.lines.len();
-                let notice = frame
-                    .clipped
-                    .map(|total| PreviewNotice::Clipped { shown, total });
-                return PreviewView {
-                    content: PreviewContent::Frame {
-                        lines: frame.lines,
-                        tail: String::new(),
-                        layout_bytes: frame.bytes,
-                        layout_width: frame.width,
-                        frame_width: frame.frame_width,
-                        clipped: frame.clipped,
-                    },
-                    notice,
-                };
-            }
+        {
+            // 缓存命中恢复裁剪元数据与提示：终稿几何只保存前 20 行，
+            // 不能把复用帧当成完整图。
+            let shown = frame.lines.len();
+            let notice = frame
+                .clipped
+                .map(|total| PreviewNotice::Clipped { shown, total });
+            return PreviewView {
+                content: PreviewContent::Frame {
+                    lines: frame.lines,
+                    tail: String::new(),
+                    layout_bytes: frame.bytes,
+                    layout_width: frame.width,
+                    frame_width: frame.frame_width,
+                    clipped: frame.clipped,
+                },
+                notice,
+            };
         }
         if let Some(state) = self.states.get(key)
             && state.has_reusable_frame(source)
@@ -421,12 +420,7 @@ impl PreviewEngine {
     /// 存入详情全图的几何；与聊天终稿共享几何预算，不计入 `layouts`。
     ///
     /// 插入触发的淘汰可能移除聊天终稿帧，按既有规则释放实例引用。
-    pub fn store_full_frame(
-        &mut self,
-        source: Arc<String>,
-        width: usize,
-        lines: Arc<Vec<String>>,
-    ) {
+    pub fn store_full_frame(&mut self, source: Arc<String>, width: usize, lines: Arc<Vec<String>>) {
         let key = LayoutKey::new(LayoutKind::Full, source, width);
         // 详情全图从不裁剪；缓存条目只记完整行，`clipped` 恒为 `None`。
         let (_, evicted) = self.geometry.insert(key, lines, None);
@@ -514,9 +508,7 @@ impl PreviewEngine {
         let Some(running) = state.running.as_ref() else {
             return false;
         };
-        if running.version != job.version
-            || running.epoch != job.epoch
-            || running.kind != job.kind
+        if running.version != job.version || running.epoch != job.epoch || running.kind != job.kind
         {
             return false;
         }
@@ -587,14 +579,9 @@ impl PreviewEngine {
                     // 预览帧不进共享缓存，每次都实际排版。
                     self.layouts = self.layouts.wrapping_add(1);
                 }
-                let frame = FrameState::new(
-                    lines,
-                    job.width,
-                    cached,
-                    Arc::clone(&job.source),
-                    bytes,
-                )
-                .with_clipped(clipped);
+                let frame =
+                    FrameState::new(lines, job.width, cached, Arc::clone(&job.source), bytes)
+                        .with_clipped(clipped);
                 match job.kind {
                     JobKind::Preview => {
                         state.frame = Some(frame);

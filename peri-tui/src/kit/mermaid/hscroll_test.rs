@@ -37,11 +37,7 @@ fn narrowing_content_keeps_the_reading_column_while_it_still_overflows() {
     assert_eq!(offset_for(&key, 20, 100, 20), 40);
     // 流式变窄但仍溢出：保留阅读列，只按新上界 clamp。
     assert_eq!(offset_for(&key, 20, 60, 20), 40);
-    assert_eq!(
-        offset_for(&key, 20, 50, 20),
-        30,
-        "clamp 到变窄后的最大值"
-    );
+    assert_eq!(offset_for(&key, 20, 50, 20), 30, "clamp 到变窄后的最大值");
     // 帧整体可见才回到最左列，之后变宽从 0 开始。
     assert_eq!(offset_for(&key, 20, 20, 20), 0);
     assert_eq!(offset_for(&key, 20, 100, 20), 0);

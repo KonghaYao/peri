@@ -554,72 +554,6 @@ fn prepended_prompt_history_combines_reply_and_turn_seams_equal_to_cold() {
 }
 
 #[test]
-fn insert_quest_dividers_separates_every_adjacent_post_once_without_edges() {
-    use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiUserBubble};
-    use std::sync::Arc;
-    let user = |text: &str| TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(text.into()));
-    let answer = |text: &str| {
-        TuiRenderUnit::TuiAssistantBubble(Arc::new(TuiAssistantBubble {
-            text: text.into(),
-            reasoning: None,
-            message_id: None,
-            started_at: None,
-            duration_ms: None,
-            content_hash: 0,
-        }))
-    };
-    let divider = |vm: &TuiRenderUnit| matches!(vm, TuiRenderUnit::TuiDivider(d) if d.label.is_none() && d.content_hash == 0);
-    let kinds = |items: &im::Vector<TuiRenderUnit>| {
-        items
-            .iter()
-            .map(|unit| match unit {
-                TuiRenderUnit::TuiUserBubble(_) => "P",
-                TuiRenderUnit::TuiAssistantBubble(_) => "A",
-                TuiRenderUnit::TuiDivider(_) => "D",
-                _ => "?",
-            })
-            .collect::<String>()
-    };
-
-    // The synthetic title prompt at slot 0 is not a post: no leading rule.
-    let mut single = im::vector![user("title"), answer("a1")];
-    let before = single.clone();
-    super::insert_quest_dividers(&mut single, 1);
-    assert_eq!(single, before);
-    assert_eq!(kinds(&single), "PA");
-
-    // A follow-up as the first rendered post gets no leading rule.
-    let mut follow_up_first = im::vector![user("title"), user("follow up"), answer("a1")];
-    super::insert_quest_dividers(&mut follow_up_first, 1);
-    assert_eq!(kinds(&follow_up_first), "PPDA");
-    assert!(divider(&follow_up_first[2]));
-
-    let mut posts = im::vector![user("title"), answer("a1"), answer("a2")];
-    super::insert_quest_dividers(&mut posts, 1);
-    assert_eq!(kinds(&posts), "PADA");
-
-    let mut mixed = im::vector![
-        user("title"),
-        answer("a1"),
-        user("follow up"),
-        answer("a2"),
-        user("follow up 2"),
-        answer("a3")
-    ];
-    super::insert_quest_dividers(&mut mixed, 1);
-    assert_eq!(kinds(&mixed), "PADPDADPDA");
-    let dividers = mixed.iter().filter(|unit| divider(unit)).count();
-    assert_eq!(dividers, 4);
-    assert!(!divider(&mixed[0]) && !divider(&mixed[1]));
-    assert!(!divider(mixed.back().unwrap()));
-
-    // Existing shared rules are reused; a second pass changes nothing.
-    let projected = mixed.clone();
-    super::insert_quest_dividers(&mut mixed, 1);
-    assert_eq!(mixed, projected);
-}
-
-#[test]
 fn chat_turn_dividers_leave_ordinary_user_to_assistant_unchanged() {
     use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiUserBubble};
     use std::sync::Arc;
@@ -640,4 +574,44 @@ fn chat_turn_dividers_leave_ordinary_user_to_assistant_unchanged() {
     assert_eq!(items, before);
     assert!(matches!(&items[0], TuiRenderUnit::TuiUserBubble(_)));
     assert!(matches!(&items[1], TuiRenderUnit::TuiAssistantBubble(_)));
+}
+
+#[test]
+fn chat_transcript_keeps_legacy_quest_prefixed_text_verbatim() {
+    use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiUserBubble};
+    use std::sync::Arc;
+    let user = |text: &str| TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(text.into()));
+    let answer = |text: &str| {
+        TuiRenderUnit::TuiAssistantBubble(Arc::new(TuiAssistantBubble {
+            text: text.into(),
+            reasoning: None,
+            message_id: None,
+            started_at: None,
+            duration_ms: None,
+            content_hash: 0,
+        }))
+    };
+    let mut items = im::vector![user("[Qabc123] hello"), answer("[replay:Qabc123] answer")];
+    assert!(super::insert_turn_dividers(&mut items, 0, false));
+    assert_eq!(items.len(), 2, "常规 Chat 第一轮不插轮次分隔线");
+    let TuiRenderUnit::TuiUserBubble(first_user) = &items[0] else {
+        panic!("first item must be a user bubble");
+    };
+    let TuiRenderUnit::TuiAssistantBubble(first_answer) = &items[1] else {
+        panic!("second item must be an assistant bubble");
+    };
+    assert_eq!(first_user.text, "[Qabc123] hello");
+    assert_eq!(first_answer.text, "[replay:Qabc123] answer");
+
+    items.push_back(user("[Qdef456] again"));
+    assert!(super::insert_turn_dividers(&mut items, 0, false));
+    assert_eq!(items.len(), 4);
+    assert!(
+        matches!(&items[2], TuiRenderUnit::TuiDivider(d) if d.label.is_none()),
+        "第二轮用户消息前应出现无标签轮次分隔线"
+    );
+    let TuiRenderUnit::TuiUserBubble(second_user) = &items[3] else {
+        panic!("last item must be the second user bubble");
+    };
+    assert_eq!(second_user.text, "[Qdef456] again");
 }

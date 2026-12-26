@@ -39,7 +39,7 @@ stdio 同时管理多个会话。进程内宿主按客户端的会话切换约�
 | `peri.historyWindowV1` | setup load 抑制回放，客户端另行发 `_peri/history/read` 的 `history.open` | 同方法 `history.page/seek`，`session/history/body` 分块读取 |
 | `_meta["peri.history"]` V2 | setup load 内嵌 `initial` 首屏及 live boundary | `_peri/history` 的 open/page/seek/body/close |
 
-标准初次 load 在协商 `peri.replay` 时，通过响应与通知的 `_meta.periLoadGeneration` 关联同一次回放；分页能力与该标记独立。回放向客户端投递失败时初次 load 失败。V1 非窗口回放在客户端于 `session/resume` 顶层提供 `loadGeneration` 时，host 于全部 `session/update` 回放之后、响应之前发送私有通知 `peri/history_load_completed`，payload 为 `{"sessionId":"…","loadGeneration":"…"}`；该通知与回放通知走同一通知 FIFO，仅在协商 `peri.replay` 且未跳过回放（窗口/V2 跳过回放）时发送。V1 窗口与 V2 的首屏完成以到达历史起点为准：V1 窗口 `beforeCursor=null`，V2 需非 Seek/局部窗口且 `beforeCursor=null`、`gaps` 为空、`afterCursor=null`；仅有部分页时只进入 partial，不视为完成，被拒绝的页也不完成。[回放投递契约](../../peri-acp/src/host/requests_unnegotiated_replay_delivery_test.rs)
+标准初次 load 在协商 `peri.replay` 时，通过响应与通知的 `_meta.periLoadGeneration` 关联同一次回放；分页能力与该标记独立。回放向客户端投递失败时初次 load 失败。[回放投递契约](../../peri-acp/src/host/requests_unnegotiated_replay_delivery_test.rs)
 
 **History Window V1。** wire 缺省不启用窗口。TUI 的本地 `history-window-v1` 缺省开启，仍需要服务端回显。宿主先区分只读读取再进入 setup。窗口票据绑定持票连接与 session，open 成功才替换旧票。page、seek、body 对 snapshot、结构代次与票据复验。成功 rewind 撤销旧票；不能确认持久化时要求重新读取。提交通知 `peri/history_committed` 和再次 open 的 committed tail 用于核对可释放数据。只读 child history 单独校验祖先关系与读取身份。
 

@@ -180,7 +180,8 @@ pub(crate) fn evaluate(name: &str, args: &[Value]) -> Result<Value, EvalError> {
             if !arg(0).is_array() {
                 return Ok(arg(0).clone());
             }
-            let collator = root_collation::collator().map_err(|e| EvalError::runtime(e.to_string()))?;
+            let collator =
+                root_collation::collator().map_err(|e| EvalError::runtime(e.to_string()))?;
             let collator = collator.as_borrowed();
             let path = js_string(arg(1));
             let desc = js_string(arg(2)) == "desc";

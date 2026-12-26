@@ -120,7 +120,10 @@ fn closing_the_fence_moves_rendering_to_the_shared_geometry_budget() {
     assert!(publish(&mut engine, now));
     assert!(matches!(
         engine.view(&key("m1")).expect("preview").content,
-        PreviewContent::Frame { layout_bytes: 0, .. }
+        PreviewContent::Frame {
+            layout_bytes: 0,
+            ..
+        }
     ));
     assert!(engine.uncached_frame_bytes() > 0);
     assert_eq!(engine.retained_geometry_bytes(), 0);
@@ -132,7 +135,9 @@ fn closing_the_fence_moves_rendering_to_the_shared_geometry_budget() {
 
     let later = now + Duration::from_millis(10);
     engine.observe(key("m1"), &fence(source, true), 60, false, later);
-    let job = engine.take_due(later).expect("closed fence schedules a final");
+    let job = engine
+        .take_due(later)
+        .expect("closed fence schedules a final");
     assert_eq!(job.kind, JobKind::Final);
     assert!(engine.cached_output(&job).is_none());
     let output = render_job(&job).expect("final renders");

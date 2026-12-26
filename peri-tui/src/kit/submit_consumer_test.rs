@@ -23,6 +23,3 @@ mod commands;
 
 #[path = "submit_consumer_test/lifecycle.rs"]
 mod lifecycle;
-
-#[path = "submit_consumer_test/quest_mode.rs"]
-mod quest_mode;

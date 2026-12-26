@@ -79,12 +79,6 @@ pub enum AcpNotification {
     },
     /// S4 私有通知 `peri/history_committed`（展示提交事实）。
     HistoryCommitted { session_id: String, params: Value },
-    /// host 在 V1 非窗口 `session/resume` 回放通知之后发送的完成标记。
-    /// 与回放通知同走一条通知 FIFO，客户端不再本地合成完成事件。
-    HistoryLoadCompleted {
-        session_id: String,
-        load_generation: String,
-    },
 }
 
 /// Select whether protocol events update the interactive UI or remain in the headless client.

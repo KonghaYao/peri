@@ -16,7 +16,7 @@
 
 相邻 chunk 增长同一语义段；新消息或交错的工具、推理、子任务保留各自身份与顺序。真实终态才归档或结束对应运行。暂停保留可见内容并停止 loading；失败留下诊断；reset、加载和 rewind 使旧代次的迟到通知与发布失效。[输入消费](../../peri-tui/src/kit/steer_consumer.rs) · [通知解码](../../peri-tui/src/kit/acp_notifier.rs) · [状态桥](../../peri-tui/src/kit/acp_bridge.rs)
 
-消息视图的轮次与回复分隔线共用 `kit/acp_events/render/publication.rs` 的分隔线投影：Chat 只在后续用户 prompt 与直接相邻的有正文回复之间加线，常规 User → Assistant 轮次不加；Quest 展开正文在每两个相邻回复（含追问后的回答）之间加线，标题下与末条后不加。分隔线只属于展示层。
+消息视图的轮次与回复分隔线共用 `kit/acp_events/render/publication.rs` 的分隔线投影：Chat 只在后续用户 prompt 与直接相邻的有正文回复之间加线，常规 User → Assistant 轮次不加。分隔线只属于展示层。
 
 主聊天与子任务详情只为收到的推理内容显示思考行。纯正文在流式输出和归档后都直接显示。首个正文片段、下一段消息、工具启动或运行结束会冻结当前推理耗时，后续正文和工具用时独立计算。子任务预览按段分配本地折叠身份，ACP 消息标识缺失、迟到或复用时，用户展开的段仍可独立操作。
 

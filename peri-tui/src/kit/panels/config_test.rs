@@ -313,31 +313,29 @@ fn short_panel_hit_matches_scrolled_window() {
     });
 }
 
-/// beta 行按注册表渲染：`quest-mode` 可见，并按 `lifecycle` 明确标注需重启生效。
+/// beta 行按注册表渲染：`async-compact-v1` 可见，含注册表描述且不标注需重启生效。
 #[test]
 #[serial]
-fn beta_rows_render_quest_mode_with_restart_marker() {
+fn registered_beta_row_renders_without_restart_marker() {
     let _atoms = PanelAtomsGuard::install();
     let handle = super::beta_tests::ensure_config_handle();
-    let previous = handle
-        .read()
-        .config
-        .betas
-        .get(peri_acp_types::beta_flags::QUEST_MODE);
-    handle
-        .write()
-        .config
-        .betas
-        .overrides
-        .remove(peri_acp_types::beta_flags::QUEST_MODE);
+    let flag_id = peri_acp_types::beta_flags::ASYNC_COMPACT_V1;
+    let previous = handle.read().config.betas.get(flag_id);
+    handle.write().config.betas.overrides.remove(flag_id);
 
     let area = Rect::new(0, 0, 120, 24);
     let buf = mount_panel_frames(area, 2, |_, _| {});
     let text = buffer_text(&buf);
-    let line = rendered_line_of(&buf, peri_acp_types::beta_flags::QUEST_MODE).1;
+    let flag =
+        peri_acp_types::beta_flags::find(flag_id).expect("async-compact-v1 必须登记在 BETA_FLAGS");
+    let line = rendered_line_of(&buf, flag_id).1;
     assert!(
-        line.contains(&i18n::tr("beta-lifecycle-restart")),
-        "需重启的 beta 行必须明确标注：{line:?}"
+        line.contains(flag.description),
+        "beta 行必须显示注册表描述：{line:?}"
+    );
+    assert!(
+        !line.contains(&i18n::tr("beta-lifecycle-restart")),
+        "NewSession 行不得标注需重启生效：{line:?}"
     );
     assert!(
         text.contains(&i18n::tr("config-beta-section")),
@@ -345,20 +343,20 @@ fn beta_rows_render_quest_mode_with_restart_marker() {
     );
 
     match previous {
-        Some(value) => handle
-            .write()
-            .config
-            .betas
-            .set(peri_acp_types::beta_flags::QUEST_MODE, value),
+        Some(value) => handle.write().config.betas.set(flag_id, value),
         None => {
-            handle
-                .write()
-                .config
-                .betas
-                .overrides
-                .remove(peri_acp_types::beta_flags::QUEST_MODE);
+            handle.write().config.betas.overrides.remove(flag_id);
         }
     }
+}
+
+/// 生命周期标注辅助：仅 `Restart` 产出需重启标记，`NewSession` 为空。
+#[test]
+fn beta_lifecycle_marker_marks_restart_only() {
+    use peri_acp_types::beta_flags::BetaFlagLifecycle::{NewSession, Restart};
+    let restart = format!("[{}] ", i18n::tr("beta-lifecycle-restart"));
+    assert_eq!(super::rows::lifecycle_marker(NewSession), "");
+    assert_eq!(super::rows::lifecycle_marker(Restart), restart);
 }
 
 /// 滚动仲裁注册区域与鼠标命中共用 `AreaTracker`：首帧未测量时 0 尺寸，

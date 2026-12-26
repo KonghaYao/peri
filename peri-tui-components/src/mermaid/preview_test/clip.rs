@@ -73,13 +73,11 @@ fn short_sequence_is_not_clipped() {
 /// flowchart 走语义概览，不进入裁剪；详情全图也不裁剪。
 #[test]
 fn flowchart_overview_and_full_renders_bypass_clipping() {
-    let inline = engine::render_inline(DENSE, DiagramMode::Flowchart, 80)
-        .expect("dense inline");
+    let inline = engine::render_inline(DENSE, DiagramMode::Flowchart, 80).expect("dense inline");
     assert_eq!(inline.clipped(), None);
     assert!(inline.lines().len() <= OVERVIEW_ROW_BUDGET);
 
-    let full = engine::render_full(SEQUENCE, DiagramMode::Sequence, 80)
-        .expect("sequence full");
+    let full = engine::render_full(SEQUENCE, DiagramMode::Sequence, 80).expect("sequence full");
     assert_eq!(full.clipped(), None);
     assert!(full.lines().len() > OVERVIEW_ROW_BUDGET, "详情全图不得裁剪");
 }

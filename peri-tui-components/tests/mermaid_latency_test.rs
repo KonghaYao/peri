@@ -86,7 +86,10 @@ fn first_frame(
     // 失败样本不得进入 P95：先断言成功，再把它计入样本。
     let output = result.unwrap_or_else(|error| panic!("{name} 首帧渲染失败: {error}"));
     assert!(!output.lines().is_empty(), "{name} 首帧为空");
-    assert!(output.lines().len() <= OVERVIEW_ROW_BUDGET, "{name} 首帧超高");
+    assert!(
+        output.lines().len() <= OVERVIEW_ROW_BUDGET,
+        "{name} 首帧超高"
+    );
     assert!(engine.complete(job, Ok(output), Instant::now()));
     started.elapsed()
 }

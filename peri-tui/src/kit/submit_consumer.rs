@@ -219,7 +219,6 @@ async fn handle_submit(
             text,
             attachments,
             plugin_selections,
-            quest,
         } => {
             handle_agent_text_submit(
                 acp_client,
@@ -228,7 +227,6 @@ async fn handle_submit(
                 attachments,
                 plugin_selections,
                 admission,
-                quest,
             )
             .await
         }
@@ -287,7 +285,6 @@ async fn handle_agent_text_submit(
     attachments: Vec<crate::kit::atoms::PendingAttachment>,
     plugin_selections: Vec<peri_acp_types::session::PluginSelection>,
     admission: Option<&SubmitAdmission>,
-    quest: Option<crate::kit::quest::QuestRequestMode>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 入队时绑定的会话已切换，或所属 cohort 已作废：显式取消，不得改投新会话（P1）。
     if admission.is_some_and(|admission| admission_invalidated(acp_client, admission)) {
@@ -296,22 +293,7 @@ async fn handle_agent_text_submit(
     }
 
     if acp_client.supports_user_input_queue() && !crate::kit::input_area::is_remote_command(&text) {
-        // 提交期间才协商到输入队列时沿用已确定的正文，不能再次分配 Quest ID。
-        let (draft, wire) = if crate::kit::quest::session_active()
-            && let Some((_, body)) = crate::kit::quest::parse_user(&text)
-        {
-            (body.to_owned(), Some(text))
-        } else {
-            (text, None)
-        };
-        if let Err(error) = crate::kit::steer_state::enqueue(
-            draft,
-            attachments,
-            plugin_selections,
-            wire.as_deref(),
-            None,
-            quest,
-        ) {
+        if let Err(error) = crate::kit::steer_state::enqueue(text, attachments, plugin_selections) {
             warn!(error = %error, "user input enqueue failed; draft retained for recovery");
         }
         return Ok(());
@@ -337,14 +319,6 @@ async fn handle_agent_text_submit(
         notify_cancelled_submit();
         return Ok(());
     }
-    let quest = quest.map(|mut mode| {
-        if mode.session.is_empty() {
-            // 首会话由本次提交建立时，请求模式随实际绑定身份落定。
-            mode.session = identity.0.clone();
-            mode.epoch = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
-        }
-        mode
-    });
 
     // Issue 2026-08-05 返工：在发送 PromptSubmitted 之前生成本轮 prompt 的
     // request_id（uuid v7）——PromptSubmitted 事件与 prompt RPC 必须携带同一
@@ -410,9 +384,6 @@ async fn handle_agent_text_submit(
             }));
         }
         return Err(Box::new(e));
-    }
-    if let Some(mode) = quest {
-        crate::kit::quest::record_request_mode(&mode, &identity.0);
     }
     Ok(())
 }
