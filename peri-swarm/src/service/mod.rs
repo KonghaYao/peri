@@ -7,6 +7,7 @@
 pub mod agents;
 pub(crate) mod automation_agent;
 pub mod automations;
+pub(crate) mod catalog;
 pub(crate) mod environments;
 mod in_memory;
 pub(crate) mod official_items;

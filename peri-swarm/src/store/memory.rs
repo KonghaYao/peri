@@ -16,6 +16,8 @@ use super::{
 
 #[path = "memory_artifacts.rs"]
 mod artifacts;
+#[path = "memory_catalog.rs"]
+mod catalog;
 #[cfg(test)]
 #[path = "memory_faults.rs"]
 mod faults;
@@ -85,6 +87,7 @@ pub struct MemorySwarmStore {
 
 #[derive(Debug, Default)]
 struct MemoryState {
+    catalog: catalog::MemoryCatalog,
     sessions: BTreeMap<String, SwarmSessionRow>,
     items: BTreeMap<String, BTreeMap<u64, SwarmItemRow>>,
     inputs: HashMap<(String, String), SwarmInputRow>,
@@ -97,6 +100,7 @@ struct MemoryState {
 }
 
 fn delete_session_rows(state: &mut MemoryState, logical_id: &str) {
+    state.catalog.remove_session(logical_id);
     state.sessions.remove(logical_id);
     state.vaults.remove_mount(logical_id);
     state.artifacts.remove_session(logical_id);
@@ -163,6 +167,10 @@ impl MemorySwarmStore {
 
 #[async_trait]
 impl SwarmStore for MemorySwarmStore {
+    fn swarm_catalog(&self) -> Result<&dyn super::AgentStoreCatalog, StoreError> {
+        Ok(self)
+    }
+
     fn swarm_vaults(&self) -> Result<&dyn super::VaultStore, crate::vaults::VaultError> {
         Ok(self)
     }

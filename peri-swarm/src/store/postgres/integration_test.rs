@@ -40,16 +40,19 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_automations",
             "swarm_bindings",
             "swarm_environment_templates",
+            "swarm_history_sessions",
             "swarm_inputs",
             "swarm_items",
+            "swarm_memory_notes",
             "swarm_meta",
             "swarm_session_vault_mounts",
             "swarm_sessions",
+            "swarm_stores",
             "swarm_turns",
             "swarm_vault_credentials",
             "swarm_vaults",
         ],
-        "状态库只拥有十四张 Swarm 表"
+        "状态库只拥有十七张 Swarm 表"
     );
 
     let pool = fixture.pool().await;
@@ -76,8 +79,12 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_automations_by_target_agent",
             "swarm_automations_by_target_session",
             "swarm_automations_due",
+            "swarm_history_by_session",
+            "swarm_history_by_store",
             "swarm_items_by_id",
+            "swarm_notes_by_store",
             "swarm_sessions_by_agent_id",
+            "swarm_stores_by_kind",
             "swarm_turns_by_created",
             "swarm_vault_credentials_by_vault"
         ]
@@ -193,17 +200,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 6").await;
+    fixture.execute("UPDATE swarm_meta SET version = 7").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 6 must not be accepted");
+        .expect_err("version 7 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 6,
-                expected: 5
+                found: 7,
+                expected: 6
             }
         ),
         "{error:?}"
@@ -215,7 +222,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            6,
+            7,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],

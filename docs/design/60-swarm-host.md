@@ -40,7 +40,7 @@ Rivet actor 的活动状态在内存，允许空闲休眠。长会话可以跨�
 
 ## 持久化与故障
 
-Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态库拥有会话映射、环境绑定、输入收据、turn/item、注册表、调度、Vault 与会话 artifacts 元数据。网关启动要求两个 PostgreSQL DSN 指向不同数据库；同一实例可承载两库。Cluster 使用 PostgreSQL 18，[Mini](../reference/swarm-mini.md) 使用 PGX（PGBoxDB）。Swarm schema v4 将 Agent 身份与配置快照写入会话行，v5 新增会话 artifacts 表 `swarm_artifacts` 与索引。全新状态库须为空，已有合法 v1、v2、v3 或 v4 库在事务内校验并迁移到 v5，旧会话回填为 root。初始化与迁移使用事务级 advisory lock，未知 schema 或非空无身份库会拒绝启动。每个网关进程共享一份会话存储连接池，部署持有关闭权。[部署资源](../../peri-swarm/src/actor/deployment.rs) · [状态库](../../peri-swarm/src/store/postgres)
+Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态库拥有会话映射、环境绑定、输入收据、turn/item、注册表、调度、Vault 与会话 artifacts 元数据。网关启动要求两个 PostgreSQL DSN 指向不同数据库；同一实例可承载两库。Cluster 使用 PostgreSQL 18，[Mini](../reference/swarm-mini.md) 使用 PGX（PGBoxDB）。Swarm schema v4 将 Agent 身份与配置快照写入会话行，v5 新增会话 artifacts 表 `swarm_artifacts` 与索引，v6 新增[历史与记忆目录](72-swarm-agent-stores.md)。全新状态库须为空，已有合法 v1、v2、v3、v4 或 v5 库在事务内校验并迁移到 v6，旧会话回填为 root。初始化与迁移使用事务级 advisory lock，未知 schema 或非空无身份库会拒绝启动。每个网关进程共享一份会话存储连接池，部署持有关闭权。[部署资源](../../peri-swarm/src/actor/deployment.rs) · [状态库](../../peri-swarm/src/store/postgres)
 
 内部事件流建立时，执行副本通过 `x-peri-swarm-last-item-seq` 传递注册时的持久尾序号。它仅供心跳报告进度。断线补读、去重与缺口范围仍按客户端实际收到的持久条目计算。旧执行副本缺少该响应头时，初始进度沿用请求的游标。无游标订阅的初始值在这种混合版本下可能为零。
 

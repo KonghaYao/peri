@@ -4,6 +4,7 @@ pub mod agents;
 pub mod approval;
 pub mod artifact;
 pub mod automation;
+pub mod catalog;
 pub mod cursor;
 pub mod elicitation;
 pub mod environment;

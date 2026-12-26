@@ -46,8 +46,15 @@ def rust_source(path: str) -> str:
 
 
 def gateway_routes() -> dict[str, str]:
-    source = rust_source("http/mod.rs")
-    start = source.index("fn gateway_router(")
+    routes = module_routes("http/mod.rs", "fn gateway_router(")
+    if ".merge(stores::routes())" in rust_source("http/mod.rs"):
+        routes.update(module_routes("http/stores.rs", "fn routes("))
+    return routes
+
+
+def module_routes(module: str, marker: str) -> dict[str, str]:
+    source = rust_source(module)
+    start = source.index(marker)
     # Parse only direct Axum chains such as get(a::list).post(a::create).
     # Reject new registration syntax instead of silently losing operations.
     call = r"(\w+)\s*\(\s*([\w:]+)\s*\)"
@@ -57,7 +64,7 @@ def gateway_routes() -> dict[str, str]:
         number = source.count("\n", 0, found.start()) + 1
         match = route.match(source, found.start())
         if not match:
-            raise ValueError(f"unrecognized route at src/http/mod.rs:{number}")
+            raise ValueError(f"unrecognized route at src/{module}:{number}")
         path, chain = match.group(1, 2)
         if not re.match(r"/v1/(agents|vaults)(/|$)", path):
             continue
@@ -65,11 +72,11 @@ def gateway_routes() -> dict[str, str]:
             if method == "fallback":
                 continue
             if method not in {"get", "post", "delete", "put", "patch", "head", "options"}:
-                raise ValueError(f"unrecognized method {method} at src/http/mod.rs:{number}")
+                raise ValueError(f"unrecognized method {method} at src/{module}:{number}")
             key = operation(method, path)
             if key in routes and not routes[key].startswith(handler + " "):
                 raise ValueError(f"conflicting handlers for {key}")
-            routes.setdefault(key, f"{handler} (src/http/mod.rs:{number})")
+            routes.setdefault(key, f"{handler} (src/{module}:{number})")
     if not routes:
         raise ValueError("no gateway routes found")
     return routes
