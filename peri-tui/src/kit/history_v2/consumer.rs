@@ -181,52 +181,6 @@ pub(crate) fn notify_view_at(state: &HistoryV2State, bridge_epoch: u64) {
     });
 }
 
-/// 历史窗口是否已覆盖到起点且无空洞（非 seek 局部窗口）。
-pub(crate) fn history_window_reaches_start(window: &super::HistoryV2Window) -> bool {
-    window.before_cursor.is_none()
-        && window.gaps.is_empty()
-        && window
-            .paging
-            .home
-            .as_ref()
-            .is_none_or(|home| home.after_cursor.is_none())
-}
-
-/// 接纳历史页后记录进度：未完整只置 partial，完整才发出完成事件。
-pub(crate) fn emit_history_progress(state: &HistoryV2State, bridge_epoch: u64) {
-    if !state.is_ready() {
-        return;
-    }
-    let Some(session_id) = state
-        .session_id
-        .clone()
-        .filter(|session| !session.is_empty())
-    else {
-        return;
-    };
-    // 完成事件发布前允许受理请求临时 pin；完整确认会随后校正/提升它。
-    crate::kit::quest::mark_history_partial(&session_id, bridge_epoch);
-    let Some(window) = state.window.as_ref() else {
-        return;
-    };
-    if !history_window_reaches_start(window) {
-        return;
-    }
-    let Some(tx) = atoms::local_event_tx() else {
-        return;
-    };
-    let _ = tx.send(AcpEventWithEpoch {
-        child_origin: None,
-        view_epoch: bridge_epoch,
-        event: AcpEventData::HistoryLoadCompleted {
-            session_id: session_id.clone(),
-            epoch: Some(bridge_epoch),
-            load_generation: None,
-        },
-        active_session_id: session_id,
-    });
-}
-
 /// 测试用：`notify_view` 的调用次数（即使没有安装 LOCAL_EVENT_TX 也计数）。
 #[cfg(test)]
 static NOTIFY_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -438,10 +392,7 @@ fn begin_open(session_id: String, anchor: Option<HistoryEntryAnchor>) -> bool {
             anchor,
         })
     }) {
-        WindowEnqueue::Sent(_) => {
-            crate::kit::history_paging::reset_empty_view_fill_budget();
-            true
-        }
+        WindowEnqueue::Sent(_) => true,
         // 已分配 key 但队列关闭：回滚 claim，避免永久占用在途标记。
         WindowEnqueue::Closed(request_key) => {
             release_open_for(&session_id, request_key);
@@ -670,7 +621,7 @@ async fn handle_window_request(
             };
             // 原子写锁内只修改状态；发布（notify_view）必须等锁释放后，否则
             // `Atom::set` 会再次申请同一把写锁而自我阻塞。
-            let (close_target, notify, replay_pending, opened, notify_epoch, progress_epoch) = {
+            let (close_target, notify, replay_pending, opened, notify_epoch) = {
                 let handle = atoms::HISTORY_V2_STATE.state();
                 let mut state = handle.write();
                 match &request {
@@ -697,31 +648,24 @@ async fn handle_window_request(
                             &page,
                             &limits,
                         ) {
-                            OpenSettlement::Unchanged => {
-                                (None, false, false, None, bridge_epoch, None)
-                            }
+                            OpenSettlement::Unchanged => (None, false, false, None, bridge_epoch),
                             OpenSettlement::Changed { close, accepted } => (
                                 close,
                                 true,
                                 accepted,
                                 accepted.then(|| session_id.clone()),
                                 bridge_epoch,
-                                accepted.then_some(bridge_epoch),
                             ),
                         }
                     }
                     HistoryV2ConsumerRequest::Page(page_request) => {
                         let accepted = apply_page(&mut state, page_request, &page, &limits);
-                        let progress = (accepted
-                            && page_request.direction == HistoryDirection::Before)
-                            .then_some(page_request.context.bridge_epoch);
                         (
                             None,
                             accepted,
                             false,
                             None,
                             page_request.context.bridge_epoch,
-                            progress,
                         )
                     }
                     HistoryV2ConsumerRequest::Seek(seek_request) => (
@@ -730,17 +674,11 @@ async fn handle_window_request(
                         false,
                         None,
                         seek_request.context.bridge_epoch,
-                        None,
                     ),
                     // Close 已在解析页之前处理并返回。
-                    HistoryV2ConsumerRequest::Close { .. } => (
-                        None,
-                        false,
-                        false,
-                        None,
-                        atoms::BRIDGE_RESET_COUNTER.get(),
-                        None,
-                    ),
+                    HistoryV2ConsumerRequest::Close { .. } => {
+                        (None, false, false, None, atoms::BRIDGE_RESET_COUNTER.get())
+                    }
                 }
             };
             if notify {
@@ -758,10 +696,6 @@ async fn handle_window_request(
                 if let Some(replay) = replay {
                     replay.finish();
                 }
-            }
-            if let Some(bridge_epoch) = progress_epoch {
-                let state = atoms::HISTORY_V2_STATE.state().read().clone();
-                emit_history_progress(&state, bridge_epoch);
             }
             WindowRequestOutcome {
                 close: close_target,

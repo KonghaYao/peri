@@ -178,14 +178,6 @@ pub async fn run_kit_fullscreen(
             crate::kit::history_v2::history_v2_beta_enabled(&app.services.peri_config.read())
         });
     crate::kit::history_v2::apply_history_v2_beta(history_v2_beta);
-    // Quest beta（`quest-mode`，已登记 ACP beta 注册表，ConfigPanel 可切换）默认关闭；
-    // 只有显式 `quest-mode=true` 才启用。启动只写一次，修改后需重启客户端并新建会话。
-    let quest_snapshot = app.config_source.snapshot();
-    let quest_mode_beta = crate::kit::quest::quest_mode_beta_at_startup(
-        quest_snapshot.as_deref(),
-        &app.services.peri_config.read(),
-    );
-    crate::kit::quest::apply_quest_mode_beta(quest_mode_beta);
     // 2b0. 从 AppConfig.extra 提取旧 TUI 键初始化 TuiConfig（向后兼容）
     {
         let cfg = app.services.peri_config.read();
@@ -909,6 +901,5 @@ pub(crate) fn apply_restore_timeout(restored_session: &str, restored_epoch: u64)
     }
     if atoms::VIEW_MODELS.state().read().items.is_empty() {
         atoms::SESSION_RESTORING.set(false);
-        crate::kit::quest::mark_history_timeout(restored_session, restored_epoch);
     }
 }

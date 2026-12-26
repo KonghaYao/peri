@@ -100,8 +100,8 @@ struct Section {
 }
 
 fn inline_section(source: &str, mode: DiagramMode, width: usize) -> Result<Section, String> {
-    let output = engine::render_inline(source, mode, width)
-        .map_err(|error| error.reason().to_owned())?;
+    let output =
+        engine::render_inline(source, mode, width).map_err(|error| error.reason().to_owned())?;
     let lines = output.lines().to_vec();
     let cols = columns(&lines);
     Ok(Section {

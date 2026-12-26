@@ -11,7 +11,7 @@ use super::selection::{SlotIndex, SlotLines};
 use super::viewport_anchor::{PrependRelocation, ReadingAnchor, ViewportAnchor};
 use super::vm_cache::VmCacheSlot;
 use transcript_zone::produces_lines;
-pub(crate) use transcript_zone::{zone_transition, zone_transition_quest};
+pub(crate) use transcript_zone::zone_transition;
 
 use crate::kit::entry_render_cache::{EntryInvalidation, EntryRenderContext};
 use crate::kit::history_window::WindowUnitToken;

@@ -11,37 +11,6 @@ use std::time::Duration;
 
 const INSTRUCTIONS_KEY: &str = "peri.instructions";
 
-#[test]
-fn test_quest_instructions_are_opt_in_and_fit_server_admission() {
-    let chat = super::transition::interactive_instructions(false);
-    let quest = super::transition::interactive_instructions(true);
-    assert_eq!(chat, crate::acp_client::TUI_SESSION_INSTRUCTIONS);
-    assert!(!chat.contains("[replay:"));
-    assert!(quest.starts_with(chat.as_ref()));
-    assert!(quest.contains("## Quest mode"));
-    assert!(quest.contains("## Task handling"));
-    assert!(quest.contains("[replay:{id}]"));
-    assert!(quest.contains("[replay:Qabc123]"));
-    assert!(quest.contains("multitask"));
-    assert!(quest.contains("DiscoverSkillsTool"));
-    assert!(quest.contains("SkillTool"));
-    assert!(quest.contains("contract"));
-    assert!(quest.contains("dispatch"));
-    assert!(quest.contains("evidence"));
-    assert!(
-        quest
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .contains("track each task by its Quest ID")
-    );
-    assert!(!chat.contains("## Task handling"));
-    assert!(!chat.contains("multitask"));
-    assert!(!chat.contains("DiscoverSkillsTool"));
-    assert!(quest.len() <= 64 * 1024);
-    assert!(!quest.contains(peri_acp_types::model::SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
-}
-
 fn interactive_client() -> (AcpTuiClient, MpscServerTransport) {
     let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (client, _, _) = AcpTuiClient::new_interactive(transport);
@@ -78,6 +47,18 @@ fn tui_session_instructions_fit_server_admission() {
     assert!(
         !instructions.contains(peri_acp_types::model::SYSTEM_PROMPT_DYNAMIC_BOUNDARY),
         "指令正文不得含保留的 cache boundary 控制字"
+    );
+    assert!(
+        !instructions.contains("## Quest mode"),
+        "指令正文不得携带 Quest 模式段落"
+    );
+    assert!(
+        !instructions.contains("## Task handling"),
+        "指令正文不得携带 Quest 任务处理段落"
+    );
+    assert!(
+        !instructions.contains("[replay:"),
+        "指令正文不得携带 Quest 回放信封标记"
     );
 }
 

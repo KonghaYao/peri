@@ -131,8 +131,6 @@ pub(crate) fn push_view_models(state: &mut BridgeState) {
         invalidate_structural_caches();
         return;
     }
-    // 历史到达后由非渲染路径判定并固定会话模式；写入 atom 会驱动表面切换。
-    crate::kit::quest::sync_session_mode();
     tracing::trace!(target: "frozen_diag", "bridge: wrote VIEW_MODELS");
     super::super::history_window::settle_after_publication(state);
 }
@@ -420,34 +418,13 @@ pub(crate) fn insert_turn_dividers(
     start: usize,
     seen_prompt: bool,
 ) -> bool {
-    project_dividers(items, start, seen_prompt, DividerLayout::Chat)
-}
-
-/// Quest expanded body: one rule between every pair of adjacent rendered posts.
-/// `first_post` is the slot right after the synthetic title prompt, so the title
-/// never gets a leading rule and a lone post gets none.
-pub(crate) fn insert_quest_dividers(items: &mut im::Vector<TuiRenderUnit>, first_post: usize) {
-    project_dividers(
-        items,
-        first_post.saturating_add(1),
-        false,
-        DividerLayout::QuestPosts,
-    );
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DividerLayout {
-    /// Chat transcript: before later prompts and between directly adjacent replies.
-    Chat,
-    /// Quest expanded body: every rendered post boundary, including follow-ups.
-    QuestPosts,
+    project_dividers(items, start, seen_prompt)
 }
 
 fn project_dividers(
     items: &mut im::Vector<TuiRenderUnit>,
     start: usize,
     seen_prompt: bool,
-    layout: DividerLayout,
 ) -> bool {
     // Leave the stable prefix and common streaming case shared; split once and append each row once.
     let mut scan_seen = seen_prompt;
@@ -458,12 +435,7 @@ fn project_dividers(
     for slot in start..items.len() {
         let unit = &items[slot];
         let prompt = is_visible_user_prompt(unit) && std::mem::replace(&mut scan_seen, true);
-        let needs_rule = match layout {
-            DividerLayout::Chat => {
-                (prompt && !prev_divider) || (unit.has_assistant_text() && prev_assistant)
-            }
-            DividerLayout::QuestPosts => !prev_divider && !unit.is_unlabeled_divider(),
-        };
+        let needs_rule = (prompt && !prev_divider) || (unit.has_assistant_text() && prev_assistant);
         if needs_rule {
             first = Some(slot);
             break;
@@ -478,13 +450,8 @@ fn project_dividers(
     prev_divider = items.back().is_some_and(|vm| vm.is_unlabeled_divider());
     for unit in tail {
         let prompt = is_visible_user_prompt(&unit);
-        let needs_rule = match layout {
-            DividerLayout::Chat => {
-                (prompt && seen_prompt && !prev_divider)
-                    || (unit.has_assistant_text() && prev_assistant)
-            }
-            DividerLayout::QuestPosts => !prev_divider && !unit.is_unlabeled_divider(),
-        };
+        let needs_rule = (prompt && seen_prompt && !prev_divider)
+            || (unit.has_assistant_text() && prev_assistant);
         if needs_rule {
             items.push_back(TuiRenderUnit::unlabeled_divider());
         }

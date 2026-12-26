@@ -16,8 +16,6 @@
 
 /// 窗口投影/预算口径版本。
 pub const HISTORY_WINDOW_PROJECTION_VERSION: u16 = 1;
-/// host 在 V1 非窗口回放之后、`session/resume` 响应之前发送的完成通知。
-pub const HISTORY_LOAD_COMPLETED_NOTIFICATION: &str = "peri/history_load_completed";
 /// 服务端默认单页行数。
 pub const HISTORY_WINDOW_DEFAULT_LIMIT: u16 = 50;
 /// 单页行数上限。

@@ -71,7 +71,6 @@ pub(crate) fn drain_input_buffer() {
                 text: input.text,
                 attachments: input.attachments,
                 plugin_selections: input.plugin_selections,
-                quest: input.quest,
             });
         }
     }

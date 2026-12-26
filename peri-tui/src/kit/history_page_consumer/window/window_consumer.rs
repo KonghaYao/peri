@@ -203,7 +203,6 @@ pub struct WindowPagingState {
     pub newer_exhausted: bool,
     /// 最近一次结算的是尚无窗口身份的初始 open：空页已提前提交边界，拒页需回滚。
     pub last_settled_was_initial_open: bool,
-    pub pending_history_completion: Option<(String, u64)>,
     pending_initial_open_rollback: Option<InitialOpenRollback>,
 }
 
@@ -317,7 +316,6 @@ pub fn reset_window_paging_state() {
     state.next_request_seq = next_request_seq;
     drop(state);
     atoms::HISTORY_WINDOW_GENERATION.set(0);
-    crate::kit::history_paging::reset_empty_view_fill_budget();
 }
 
 /// 桥接窗口 `begin_window` 后同步给 consumer；后续页请求使用这个代次。
@@ -682,14 +680,11 @@ pub fn settle_window_response(
             attempts: 1,
         };
         let session_id = current.context.session_id.clone();
-        let epoch = current.context.epoch;
         let reason = state
             .last_error
             .clone()
             .unwrap_or_else(|| "history window requires reopen".into());
         drop(state);
-        // 加载已开始但未接纳：置 partial 只允许首个受理请求临时 pin。
-        crate::kit::quest::mark_history_partial(&session_id, epoch);
         emit_window_degraded(&session_id, &reason);
         return WindowSettlement::ReopenRequired;
     }
@@ -837,26 +832,6 @@ pub(super) fn release_window_request(
     }
     state.reserved_bytes = state.reserved_bytes.saturating_sub(released);
     Some(released)
-}
-
-/// 桥接接纳并发布窗口页后登记待确认的历史完成（仍由发布后结算触发完成）。
-pub(crate) fn note_window_history_completion(session_id: &str, epoch: u64) -> bool {
-    if session_id.is_empty() || atoms::BRIDGE_RESET_COUNTER.get() != epoch {
-        return false;
-    }
-    let handle = atoms::HISTORY_WINDOW_PAGING.state();
-    let mut state = handle.write();
-    if state.session_id != session_id {
-        return false;
-    }
-    state.pending_history_completion = Some((session_id.to_owned(), epoch));
-    true
-}
-
-/// 发布结束后取出完成标记；会话边界重置会随之丢弃陈旧标记。
-pub(crate) fn take_window_history_completion() -> Option<(String, u64)> {
-    let handle = atoms::HISTORY_WINDOW_PAGING.state();
-    handle.write().pending_history_completion.take()
 }
 
 /// 桥接丢弃了某请求的页事件（例如会话已切换）：事件不会再进入合并路径，

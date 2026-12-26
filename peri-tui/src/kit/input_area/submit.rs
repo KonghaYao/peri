@@ -3,10 +3,10 @@ use ratatui_kit::prelude::State;
 use crate::i18n;
 use crate::kit::acp_types::AcpEventWithEpoch;
 use crate::kit::atoms::{
-    self, ACP_STATE, BufferedInput, INPUT_BUFFER, SUBMIT_TX, WIZARD_ACTIVE, local_event_tx,
+    ACP_STATE, BufferedInput, INPUT_BUFFER, SUBMIT_TX, WIZARD_ACTIVE, local_event_tx,
 };
+use crate::kit::steer_state;
 use crate::kit::submit_request::{SessionControlRequest, SubmitRequest};
-use crate::kit::{quest, steer_state};
 use peri_tui_components::textarea::TextAreaState;
 
 /// 取出待发送附件。附件只在「确定要提交 agent 文本」时消费——控制类请求
@@ -30,20 +30,13 @@ pub(super) fn submit_text(submitted: String) {
             text: submitted.clone(),
             attachments: take_pending_attachments(),
             plugin_selections: Vec::new(),
-            quest: None,
         })
     } else {
         crate::kit::submit_request::parse_submit_request(&submitted).map(|request| match request {
             SubmitRequest::AgentText { text, .. } => SubmitRequest::AgentText {
-                // 普通 Quest 可能粘贴缩进的代码，解析命令时的 trim 不能改变原稿。
-                text: if quest::session_active() && !is_remote_command(&text) {
-                    submitted
-                } else {
-                    text
-                },
+                text,
                 attachments: take_pending_attachments(),
                 plugin_selections: Vec::new(),
-                quest: None,
             },
             other => other,
         })
@@ -57,56 +50,29 @@ pub(super) fn submit_text(submitted: String) {
             text,
             attachments,
             plugin_selections: _,
-            quest,
         } => SubmitRequest::AgentText {
             text,
             attachments,
             plugin_selections: std::mem::take(
                 &mut *crate::kit::atoms::PENDING_PLUGIN_SELECTIONS.state().write(),
             ),
-            quest,
         },
         other => other,
     };
 
     let is_loading = ACP_STATE.state().read().is_loading;
-    let mut sent = true;
-    let action = dispatch_submit_request(request, is_loading, |request| {
-        sent = SUBMIT_TX.get().is_some_and(|tx| tx.send(request).is_ok());
-    });
-    if sent {
-        match action {
-            QuestAction::New {
-                session,
-                epoch,
-                quote,
-            } => {
-                quest::show_new_prompt();
-                quest::bind_new_quest(&session, epoch, quote);
-            }
-            QuestAction::Reply(id) => quest::reply_sent(&id),
-            QuestAction::None => {}
+    dispatch_submit_request(request, is_loading, |request| {
+        if let Some(tx) = SUBMIT_TX.get() {
+            let _ = tx.send(request);
         }
-    }
+    });
 }
 
-/// 只在提交被接收后切换编辑目标。消息本身仍由原来的交付事件生成。
-enum QuestAction {
-    None,
-    New {
-        session: String,
-        epoch: u64,
-        quote: quest::Quote,
-    },
-    Reply(String),
-}
-
-fn dispatch_submit_request<F>(
+pub(super) fn dispatch_submit_request<F>(
     request: SubmitRequest,
     is_loading: bool,
     mut send_request: F,
-) -> QuestAction
-where
+) where
     F: FnMut(SubmitRequest),
 {
     match request {
@@ -118,65 +84,33 @@ where
             text,
             attachments,
             plugin_selections,
-            ..
         } => {
             crate::kit::input_history::push_history(&text);
             crate::kit::input_history::reset_history_cursor();
-            let remote = is_remote_command(&text);
-            let guarded = quest::session_active() && !remote;
-            // 普通输入和追问共享解析、历史、附件与队列，仅交付正文的任务头不同。
-            let reply = if guarded {
-                quest::REPLY.state().read().clone()
-            } else {
-                None
-            };
-            let wire = guarded.then(|| match &reply {
-                Some(target) => target.quote.wire(&text),
-                None => quest::new_prompt(&text),
-            });
-            let new_quest = if guarded && reply.is_none() {
-                wire.as_deref().and_then(|encoded| {
-                    let (id, _) = quest::parse_user(encoded)?;
-                    let original = quest::user_text(&text, attachments.len());
-                    Some(quest::Quote::new(id, &original, None))
-                })
-            } else {
-                None
-            };
-            let session = atoms::ACTIVE_SESSION_ID.state().read().clone();
-            let epoch = atoms::BRIDGE_RESET_COUNTER.get();
-            // 以实际生成的 wire 判定模式；用户文本恰好以 [Q...] 开头不算 Quest。
-            let request_mode = (!remote).then(|| quest::QuestRequestMode {
-                session: session.clone(),
-                epoch,
-                quest: wire.is_some(),
-            });
-            let target = reply.as_ref().map(|r| (r.session.as_str(), r.epoch));
-            let action = match &reply {
-                Some(r) => QuestAction::Reply(r.quote.id.clone()),
-                None => match new_quest {
-                    Some(quote) => QuestAction::New {
-                        session,
-                        epoch,
-                        quote,
-                    },
-                    None => QuestAction::None,
-                },
-            };
-            let input = BufferedInput::with_attachments(text, attachments)
-                .with_plugin_selections(plugin_selections)
-                .with_quest_mode(request_mode);
-            if let Err(error) = route_text(input, wire, remote, is_loading, target, |request| {
-                send_request(request);
-                Ok(())
-            }) {
-                tracing::warn!(error = %error, "user input queue submission rejected locally");
-                if reply.is_some() {
-                    quest::notify("quest-send-error", &error);
+            if steer_state::is_enabled() && !is_remote_command(&text) {
+                if let Err(error) = steer_state::enqueue(text, attachments, plugin_selections) {
+                    tracing::warn!(error = %error, "user input queue submission rejected locally");
                 }
-                return QuestAction::None;
+                return;
             }
-            return action;
+            if is_loading {
+                let input_buffer = INPUT_BUFFER.state();
+                let mut guard = input_buffer.write();
+                guard.push_back(
+                    BufferedInput::with_attachments(text, attachments)
+                        .with_plugin_selections(plugin_selections),
+                );
+                while guard.len() > 32 {
+                    guard.pop_front();
+                }
+            } else {
+                send_local_user_bubble(&text, &attachments);
+                send_request(SubmitRequest::AgentText {
+                    text,
+                    attachments,
+                    plugin_selections,
+                });
+            }
         }
         request @ (SubmitRequest::SessionControl(_)
         | SubmitRequest::ViewAction(_)
@@ -188,79 +122,6 @@ where
             }
         }
     }
-    QuestAction::None
-}
-
-const BUFFER_LIMIT: usize = 32;
-
-fn quest_buffer_full(is_loading: bool) -> bool {
-    is_loading
-        && quest::session_active()
-        && !steer_state::is_enabled()
-        && INPUT_BUFFER.state().read().len() >= BUFFER_LIMIT
-}
-
-/// 旧 Host 没有独立 original_draft。排队预览和零产出回滚都要先脱去协议头。
-pub(super) fn legacy_draft(text: &str) -> &str {
-    if quest::session_active()
-        && let Some((_, body)) = quest::parse_user(text)
-    {
-        body
-    } else {
-        text
-    }
-}
-
-/// 输入提交时只编码一次。新 Host 退稿依赖原文，旧 Host 的本地气泡与 RPC
-/// 则必须使用同一份已编码正文，包含等待期间新增或追问的任务身份。
-fn route_text(
-    input: BufferedInput,
-    wire: Option<String>,
-    remote: bool,
-    is_loading: bool,
-    target: Option<(&str, u64)>,
-    send_request: impl FnOnce(SubmitRequest) -> Result<(), String>,
-) -> Result<(), String> {
-    let BufferedInput {
-        text,
-        attachments,
-        plugin_selections,
-        quest,
-    } = input;
-    if steer_state::is_enabled() && !remote {
-        return steer_state::enqueue(
-            text,
-            attachments,
-            plugin_selections,
-            wire.as_deref(),
-            target,
-            quest,
-        );
-    }
-    let text = wire.unwrap_or(text);
-    if is_loading {
-        let input_buffer = INPUT_BUFFER.state();
-        let mut guard = input_buffer.write();
-        if quest::session_active() && guard.len() >= BUFFER_LIMIT {
-            return Err(i18n::tr("quest-queue-full"));
-        }
-        guard.push_back(
-            BufferedInput::with_attachments(text, attachments)
-                .with_plugin_selections(plugin_selections)
-                .with_quest_mode(quest),
-        );
-        while guard.len() > BUFFER_LIMIT {
-            guard.pop_front();
-        }
-        return Ok(());
-    }
-    send_local_user_bubble(&text, &attachments);
-    send_request(SubmitRequest::AgentText {
-        text,
-        attachments,
-        plugin_selections,
-        quest,
-    })
 }
 
 /// Enter 提交落点（输入区 Enter 分支与 SlashCompletion「无候选 Confirm」
@@ -271,9 +132,6 @@ fn route_text(
 /// 同路，否则两条提交路径会各自漂移（附件消费、steer 阻断、历史记录任一处
 /// 不一致都会变成静默行为差异）。
 pub(super) fn commit_input(state: State<TextAreaState>) {
-    if quest::session_active() && quest::reply_switching() {
-        return;
-    }
     super::exit_entry_focus_on_edit();
     let mut s = state.write();
     if let Some(blocked) = commit_block_reason(&s.text) {
@@ -294,9 +152,6 @@ pub(super) fn commit_input(state: State<TextAreaState>) {
 pub(super) enum CommitBlock {
     RemoteCommand,
     PluginSelectionUnavailable,
-    QuestBufferFull,
-    QuestReadOnly,
-    QuestUnavailable,
 }
 
 /// 本次 Enter 是否作为 AgentText 下发（含图片-only 提交）。
@@ -329,32 +184,6 @@ pub(super) fn commit_block_reason(text: &str) -> Option<CommitBlock> {
     ) {
         return None;
     }
-    // 追问必须仍指向当前可执行会话。切换、断连时保留整份输入，
-    // 不允许把过期目标静默降为新任务。命令仍按 Chat 自己的规则提交。
-    if quest::session_active()
-        && !is_remote_command(text)
-        && let Some(target) = quest::REPLY.state().read().as_ref()
-    {
-        if target.session.is_empty()
-            || atoms::ACTIVE_SESSION_ID.state().read().as_str() != target.session
-            || atoms::BRIDGE_RESET_COUNTER.get() != target.epoch
-            || atoms::ACTIVE_EXECUTION_CWD.state().read().is_none()
-        {
-            return Some(CommitBlock::QuestReadOnly);
-        }
-        let unavailable = if steer_state::is_enabled() {
-            steer_state::STEER_TX.get().is_none_or(|tx| tx.is_closed())
-        } else {
-            SUBMIT_TX.get().is_none_or(|tx| tx.is_closed())
-        };
-        if unavailable {
-            return Some(CommitBlock::QuestUnavailable);
-        }
-    }
-    // 满载时在 take_text 和附件转移之前阻断，不能挤掉先前已排队的追问。
-    if quest_buffer_full(ACP_STATE.state().read().is_loading) {
-        return Some(CommitBlock::QuestBufferFull);
-    }
     if !crate::kit::atoms::PENDING_PLUGIN_SELECTIONS
         .state()
         .read()
@@ -374,16 +203,12 @@ pub(super) fn handle_commit_block(blocked: CommitBlock, text: &str) {
                     text: text.to_owned(),
                     attachments: Vec::new(),
                     plugin_selections: Vec::new(),
-                    quest: None,
                 },
             );
         }
         CommitBlock::PluginSelectionUnavailable => {
             notify_block("submit-plugin-selection-unavailable")
         }
-        CommitBlock::QuestBufferFull => notify_block("quest-queue-full"),
-        CommitBlock::QuestReadOnly => notify_block("quest-read-only"),
-        CommitBlock::QuestUnavailable => notify_block("steer-input-rejected"),
     }
 }
 
@@ -443,8 +268,6 @@ pub(crate) fn send_local_user_bubble(
     attachments: &[crate::kit::atoms::PendingAttachment],
 ) {
     use crate::kit::acp_types::AcpEventData;
-    // 未判定模式下的实时气泡不参与历史推断，避免首请求提前固定 beta。
-    crate::kit::quest::note_live_submission(text);
     // 气泡一旦出现，图片就应该能画：载荷在此刻登记进上传仓库（视图模型只留摘要）。
     crate::kit::steer_state::retain_attachment_uploads(attachments);
     if let Some(tx) = local_event_tx() {
@@ -475,8 +298,3 @@ pub(super) fn exit_history_mode_if_active() {
 #[cfg(test)]
 #[path = "submit_test.rs"]
 mod tests;
-
-// dirs::home_dir() 在 Windows 走 profile API 而不读取 HOME，这些用例依赖临时 HOME 隔离 marker。
-#[cfg(all(test, unix))]
-#[path = "quest_submit_test.rs"]
-mod quest_tests;

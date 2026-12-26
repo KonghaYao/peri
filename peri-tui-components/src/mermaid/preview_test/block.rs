@@ -137,15 +137,13 @@ fn first_batch_frames_are_non_empty_at_all_viewport_widths() {
             assert!(!output.lines().is_empty(), "{name} @ {width} 列产生空帧");
         }
     }
-    let narrow = engine::render_inline(BLOCK, DiagramMode::Block, 32)
-        .expect("block @ 32");
+    let narrow = engine::render_inline(BLOCK, DiagramMode::Block, 32).expect("block @ 32");
     let narrow_width = frame_width(&narrow);
     assert!(
         narrow_width > 32,
         "32 列放不下 block 网格，应交给横向滚动: {narrow_width}"
     );
-    let mid = engine::render_inline(BLOCK, DiagramMode::Block, 40)
-        .expect("block @ 40");
+    let mid = engine::render_inline(BLOCK, DiagramMode::Block, 40).expect("block @ 40");
     assert!(frame_width(&mid) > 40, "40 列仍应触发横向滚动");
 }
 

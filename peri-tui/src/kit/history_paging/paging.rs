@@ -24,7 +24,6 @@
 use super::window::WindowPageCursor;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
@@ -51,39 +50,6 @@ pub(super) const REQUEST_BACKOFF_MS: u64 = 250;
 /// 空页自动续读上限：一页全是不可展示条目时服务端返回空页 + 前进的游标
 /// （契约允许），继续往前读但不无限循环。
 pub(crate) const MAX_AUTO_CONTINUE_PAGES: usize = 4;
-
-/// 空视图自动补页上限：Quest 等视图在当前窗口内没有任何可解析根条目时，每个
-/// 窗口生命周期最多主动向前请求这么多页。达到上限后停止请求并保留当前空视图，
-/// 等待用户滚动或会话切换/窗口重置；避免极长且没有用户根条目的尾部无限翻页。
-pub(crate) const MAX_EMPTY_VIEW_FILL_PAGES: usize = 4;
-
-static EMPTY_VIEW_FILL_PAGES_USED: AtomicUsize = AtomicUsize::new(0);
-
-/// 会话切换 / 窗口重置时清零空视图自动补页计数。
-pub(crate) fn reset_empty_view_fill_budget() {
-    EMPTY_VIEW_FILL_PAGES_USED.store(0, Ordering::Relaxed);
-}
-
-/// 尝试占用一页空视图自动补页预算；达到总上限时返回 `false`。
-fn claim_empty_view_fill_page() -> bool {
-    EMPTY_VIEW_FILL_PAGES_USED
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            (used < MAX_EMPTY_VIEW_FILL_PAGES).then_some(used + 1)
-        })
-        .is_ok()
-}
-
-/// 派发失败（无游标/在途合并/通道不可用等）时归还预算，只有真正入队的页计数。
-fn release_empty_view_fill_page() {
-    let _ = EMPTY_VIEW_FILL_PAGES_USED.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-        used.checked_sub(1)
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn empty_view_fill_pages_used() -> usize {
-    EMPTY_VIEW_FILL_PAGES_USED.load(Ordering::Acquire)
-}
 
 // ---------------------------------------------------------------------------
 // 响应解码
@@ -627,7 +593,6 @@ pub(super) fn flush_own_entry(open: OpenOwnEntry) {
 /// （会话切换 / `/clear` / rewind 后的重新 load，见 `session_boundary`）。
 pub(crate) fn reset_browsing_state() {
     invalidate_browsing_state();
-    reset_empty_view_fill_budget();
     HISTORY_SPANS.lock().clear();
     *OPEN_OWN_ENTRY.lock() = None;
     // 并入信号（`HISTORY_PREPEND_EPOCH`）不在这里作废：它只承载「并合发生过」这一件事，
@@ -762,31 +727,10 @@ pub(crate) fn request_older_page_if_due(near_forward_boundary: bool) -> bool {
         return near_forward_boundary
             && crate::kit::history_page_consumer::request_window_older_page_if_due();
     }
-    near_forward_boundary && request_legacy_older_page(false)
+    near_forward_boundary && request_legacy_older_page()
 }
 
-/// 触发：当前视图没有任何可解析的 Quest 根条目，且没有滚动操作可以继续加载时，
-/// 主动向前翻页直到出现根条目（或页游标耗尽）。退避窗口内不再等待事件，
-/// 单在途/单待合并与页游标仍是硬边界；同一窗口生命周期最多补
-/// [`MAX_EMPTY_VIEW_FILL_PAGES`] 页，达到上限后保留当前空视图。
-pub(crate) fn request_older_page_for_fill() -> bool {
-    if !claim_empty_view_fill_page() {
-        return false;
-    }
-    let sent = if crate::kit::history_v2::consumer::v2_path_active() {
-        crate::kit::history_v2::consumer::request_older_page_if_due()
-    } else if crate::kit::history_page_consumer::window_path_enabled() {
-        crate::kit::history_page_consumer::request_window_older_page_for_fill()
-    } else {
-        request_legacy_older_page(true)
-    };
-    if !sent {
-        release_empty_view_fill_page();
-    }
-    sent
-}
-
-fn request_legacy_older_page(skip_cooldown: bool) -> bool {
+fn request_legacy_older_page() -> bool {
     let Some(tx) = atoms::HISTORY_PAGES_TX.get() else {
         return false;
     };
@@ -801,10 +745,9 @@ fn request_legacy_older_page(skip_cooldown: bool) -> bool {
     if state.session_id.is_empty() || state.in_flight.is_some() {
         return false;
     }
-    if !skip_cooldown
-        && state.last_request_at.is_some_and(|last| {
-            last.elapsed() < std::time::Duration::from_millis(REQUEST_BACKOFF_MS)
-        })
+    if state
+        .last_request_at
+        .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(REQUEST_BACKOFF_MS))
     {
         return false;
     }

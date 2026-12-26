@@ -101,6 +101,13 @@ pub(super) fn beta_description(id: &str, canonical: &str) -> String {
 // 行显示
 // ---------------------------------------------------------------------------
 
+/// beta 行生命周期标注：`Restart` 显示需重启标记，`NewSession` 为空。
+pub(super) fn lifecycle_marker(lifecycle: BetaFlagLifecycle) -> String {
+    matches!(lifecycle, BetaFlagLifecycle::Restart)
+        .then(|| format!("[{}] ", i18n::tr("beta-lifecycle-restart")))
+        .unwrap_or_default()
+}
+
 /// 一行的渲染：选中标记 + 标签 + 值（toggle 的 ` ON  OFF` / cycle 的选项串）。
 ///
 /// 可点击的值不是 `[label]` 文本按钮：生效值/选中项用通用 Button 的 Filled 外观
@@ -134,12 +141,7 @@ pub(super) fn build_row_line(
             let flag = &BETA_FLAGS[flag_index];
             let val = read_beta_toggle(flag.id);
             let ((on_text, on_style), (off_text, off_style)) = toggle_units(val, theme);
-            let lifecycle = match flag.lifecycle {
-                BetaFlagLifecycle::NewSession => String::new(),
-                BetaFlagLifecycle::Restart => {
-                    format!("[{}] ", i18n::tr("beta-lifecycle-restart"))
-                }
-            };
+            let lifecycle = lifecycle_marker(flag.lifecycle);
             Line::from(vec![
                 Span::styled(cursor_mark, Style::new().fg(theme.component.panel.title)),
                 Span::styled(format!("{:<22}", flag.id), label_style),
@@ -397,7 +399,5 @@ pub(super) fn permission_mode_label(m: PermissionMode) -> &'static str {
 }
 
 use crate::kit::atoms::PERI_CONFIG_HANDLE;
-
 use crate::kit::atoms::PERMISSION_MODE_HANDLE;
-
 use crate::kit::atoms::TUI_CONFIG_HANDLE;

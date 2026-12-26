@@ -272,36 +272,3 @@ async fn unreachable_failure_event_converges_via_notification_close() {
 }
 
 use crate::kit::atoms::BufferedInput;
-
-#[tokio::test]
-async fn history_load_completed_forwards_local_event() {
-    let (notif_tx, mut bridge_rx, shutdown) = spawn_test_notifier();
-
-    notif_tx
-        .send(AcpNotification::HistoryLoadCompleted {
-            session_id: "s1".into(),
-            load_generation: "gen-7".into(),
-        })
-        .await
-        .expect("history completion must reach the notifier");
-
-    let bridge_event = bridge_rx
-        .recv()
-        .await
-        .expect("bridge must receive the history completion event");
-    assert_eq!(bridge_event.active_session_id, "s1");
-    match bridge_event.event {
-        AcpEventData::HistoryLoadCompleted {
-            session_id,
-            epoch,
-            load_generation,
-        } => {
-            assert_eq!(session_id, "s1");
-            assert_eq!(epoch, None);
-            assert_eq!(load_generation.as_deref(), Some("gen-7"));
-        }
-        other => panic!("expected HistoryLoadCompleted, got {other:?}"),
-    }
-
-    shutdown.cancel();
-}

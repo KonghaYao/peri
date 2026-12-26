@@ -32,11 +32,7 @@ fn unclosed_history_rebuilds_the_last_trusted_preview() {
         PreviewContent::Source => panic!("expected the last trusted frame"),
     }
 
-    let interrupted = rebuild_history(
-        &fence("graph TD\nA-->B\nC--", false),
-        60,
-        Some("timeout"),
-    );
+    let interrupted = rebuild_history(&fence("graph TD\nA-->B\nC--", false), 60, Some("timeout"));
     assert_eq!(
         interrupted.notice,
         Some(PreviewNotice::Interrupted("timeout".to_string()))

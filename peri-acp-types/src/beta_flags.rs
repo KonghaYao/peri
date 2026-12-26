@@ -2,8 +2,8 @@
 //!
 //! 设计单一事实源：`docs/design/05-beta-flags.md`。flag **存在性**的唯一权威是本模块
 //! 的 [`BETA_FLAGS`]（与 MetaHarness 常量表同址，集中声明）：settings 校验、装配方
-//! 与 TUI 都从本表取值，消费方不写字符串字面量。当前注册 `async-compact-v1` 与
-//! `quest-mode`（均默认关闭）。新增 flag 仍按本契约接入。
+//! 与 TUI 都从本表取值，消费方不写字符串字面量。当前注册 `async-compact-v1`
+//! （默认关闭）。新增 flag 仍按本契约接入。
 //!
 //! 边界（设计 §定位）：
 //! - flag 不是通用配置：常态能力参数用各自领域的 typed 字段表达；
@@ -43,28 +43,16 @@ pub struct BetaFlag {
 /// `async-compact-v1`：实验性异步压缩开关。
 pub const ASYNC_COMPACT_V1: &str = "async-compact-v1";
 
-/// `quest-mode`：Quest 任务视图开关（已登记 ACP 注册表，由 TUI 启动时消费）。
-pub const QUEST_MODE: &str = "quest-mode";
-
 /// Beta flag 清单（顺序即 TUI 面板区块顺序，发布后保持稳定）。
 ///
 /// `async-compact-v1` 默认关闭：开启后自动压缩在软阈值尝试后台摘要，硬阈值由 Full
-/// 兜底，随新会话装配生效。
-/// `quest-mode` 默认关闭：开启后 TUI 显示 Quest 任务视图与新会话指令；TUI 在客户端
-/// 启动时读取一次，修改后需重启客户端并新建会话。注册表只为 flag 提供身份与生效
-/// 时机；装配方按冻结值消费，不在此处解释能力语义。
-pub const BETA_FLAGS: &[BetaFlag] = &[
-    BetaFlag {
-        id: ASYNC_COMPACT_V1,
-        description: "Run automatic compaction asynchronously with background summaries.",
-        lifecycle: BetaFlagLifecycle::NewSession,
-    },
-    BetaFlag {
-        id: QUEST_MODE,
-        description: "Show the Quest task view and new-session commands.",
-        lifecycle: BetaFlagLifecycle::Restart,
-    },
-];
+/// 兜底，随新会话装配生效。注册表只为 flag 提供身份与生效时机；装配方按冻结值消费，
+/// 不在此处解释能力语义。
+pub const BETA_FLAGS: &[BetaFlag] = &[BetaFlag {
+    id: ASYNC_COMPACT_V1,
+    description: "Run automatic compaction asynchronously with background summaries.",
+    lifecycle: BetaFlagLifecycle::NewSession,
+}];
 
 /// 按稳定 id 查注册表，未知 id 按未覆盖处理。
 pub fn find(id: &str) -> Option<&'static BetaFlag> {

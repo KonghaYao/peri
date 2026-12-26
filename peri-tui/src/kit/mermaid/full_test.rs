@@ -287,8 +287,7 @@ fn budget_failures_become_a_short_failed_reason() {
         other => panic!("expected Failed, got {other:?}"),
     }
     assert!(
-        crate::kit::mermaid::store::cached_full(&Arc::new(source), 80)
-            .is_none(),
+        crate::kit::mermaid::store::cached_full(&Arc::new(source), 80).is_none(),
         "预算失败不得进入几何缓存"
     );
 }
@@ -319,8 +318,7 @@ fn oversized_full_sources_fail_without_caching() {
         other => panic!("expected Failed, got {other:?}"),
     }
     assert!(
-        crate::kit::mermaid::store::cached_full(&Arc::new(source), 80)
-            .is_none(),
+        crate::kit::mermaid::store::cached_full(&Arc::new(source), 80).is_none(),
         "超预算源码不得进入几何缓存"
     );
 }

@@ -70,7 +70,7 @@ pub enum ZoneTransition {
     ExitProcess(TextLineSource),
     /// 无标签回复分隔线接续过程区：不画台阶行，分隔线 `├` 落在过程区基准列
     /// [`GridSpec::process_marker_col`]，与上下回复竖线同列。仅透明回复分隔线
-    /// 且上一帖结束在过程区时返回；Chat 与 Quest 共用这一判定。
+    /// 且上一帖结束在过程区时返回；Chat 使用这一判定。
     DividerProcessTrack,
 }
 

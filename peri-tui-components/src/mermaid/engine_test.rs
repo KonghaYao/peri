@@ -142,8 +142,7 @@ fn block_preserves_groups_and_edges() {
 #[test]
 fn block_final_failure_is_a_short_syntax_reason() {
     let broken = "block-beta\n  A -->\n";
-    let error = render_final(broken, DiagramMode::Block, 80)
-        .expect_err("limu rejects the columns");
+    let error = render_final(broken, DiagramMode::Block, 80).expect_err("limu rejects the columns");
     assert_eq!(error.kind(), FailureKind::Syntax);
     assert!(!error.reason().contains('\n'));
     assert!(error.reason().chars().count() <= 161);

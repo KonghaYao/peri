@@ -182,7 +182,8 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
         render::vm_to_lines_cached(&unknown_vm, &grid, &mut unknown_cache, false);
     let unknown_rendered = super::all_text(&unknown_lines);
     assert!(
-        !unknown_rendered.contains("unknownDiagram") && !unknown_rendered.contains("unsupported-diagram"),
+        !unknown_rendered.contains("unknownDiagram")
+            && !unknown_rendered.contains("unsupported-diagram"),
         "未知图型应展示源码入口，实际 {unknown_rendered:?}"
     );
 }

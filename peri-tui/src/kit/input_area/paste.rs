@@ -94,15 +94,8 @@ pub(super) fn handle_clipboard_paste(state: State<TextAreaState>, gate: &PasteGa
     };
     super::submit::exit_history_mode_if_active();
     super::exit_entry_focus_on_edit();
-    // Clipboard reads finish off-thread. Defer a requested target exchange
-    // until both the editor and attachment slots are done receiving this paste.
-    let busy = crate::kit::quest::session_active().then(|| {
-        crate::kit::quest::composer::PASTING.set(true);
-        QuestPaste
-    });
     std::thread::spawn(move || {
         let _permit = permit;
-        let _busy = busy;
         let outcome = paste_from_local_clipboard(&state);
         if let Some(key) = terminal_paste_hint(outcome, clipboard::system_clipboard_is_authority())
         {
@@ -111,13 +104,6 @@ pub(super) fn handle_clipboard_paste(state: State<TextAreaState>, gate: &PasteGa
     });
     *PREDICTION.state().write() = PredictionState::default();
     EventResult::Consumed
-}
-
-struct QuestPaste;
-impl Drop for QuestPaste {
-    fn drop(&mut self) {
-        crate::kit::quest::composer::PASTING.set(false);
-    }
 }
 
 /// 无内容可粘贴时的引导 key：只在系统剪贴板不是用户剪贴板（SSH、herdr、无显示环境）

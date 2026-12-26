@@ -1,6 +1,5 @@
 //! `beta_flags` 模块测试：注册表约束与投影语义。
 
-use crate::beta_flags::BetaFlagLifecycle;
 use crate::beta_flags::BetaFlagOrigin;
 use crate::beta_flags::BetaFlagValue;
 use crate::beta_flags::BetaFlags;
@@ -60,32 +59,13 @@ fn async_compact_id_is_registered_and_off_by_default() {
     assert!(!BetaFlags::default().is_enabled(id));
 }
 
-/// `quest-mode` 在注册表登记（ConfigPanel 可见），带描述与重启语义，默认关闭。
 #[test]
-fn quest_mode_id_is_registered_and_off_by_default() {
-    let id = crate::beta_flags::QUEST_MODE;
-    assert_eq!(id, "quest-mode");
-    let flag = crate::beta_flags::find(id).expect("quest-mode 必须登记在 BETA_FLAGS");
-    assert_eq!(flag.id, id);
-    assert!(
-        !flag.description.trim().is_empty(),
-        "quest-mode 必须有 canonical 描述"
-    );
-    assert_eq!(
-        flag.lifecycle,
-        BetaFlagLifecycle::Restart,
-        "quest-mode 在客户端启动时读取一次，修改需重启客户端"
-    );
-    assert!(!BetaFlags::default().is_enabled(id));
-
-    let enabled = BetaFlags::from_values([(
-        id.to_string(),
-        BetaFlagValue {
-            enabled: true,
-            origin: BetaFlagOrigin::Workspace,
-        },
-    )]);
-    assert!(enabled.is_enabled(id));
+fn test_removed_quest_mode_is_not_registered() {
+    assert!(crate::beta_flags::find("quest-mode").is_none());
+    assert!(BETA_FLAGS.iter().all(|flag| flag.id != "quest-mode"));
+    assert!(BETA_FLAGS
+        .iter()
+        .any(|flag| flag.id == crate::beta_flags::ASYNC_COMPACT_V1));
 }
 
 /// 查找未命中。

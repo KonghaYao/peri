@@ -1,9 +1,7 @@
 use super::{AcpEvent, AcpNotification, AcpTuiClient, mpsc};
-
 use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::IncomingMessage;
 use serde_json::json;
-
 #[tokio::test]
 async fn pump_accepts_only_structured_agent_events() {
     let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
@@ -49,7 +47,6 @@ async fn pump_matches_idle_terminal_with_request_metadata() {
     let (client, tx, mut rx) = AcpTuiClient::new(transport);
     client.lifecycle.force_stable("s1", false);
     client.spawn_pump(tx);
-
     server
         .send_notification(
             "session/update",
@@ -61,7 +58,6 @@ async fn pump_matches_idle_terminal_with_request_metadata() {
         )
         .await
         .expect("send idle state update");
-
     assert!(matches!(
         rx.recv().await,
         Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: Some(request_id) })
@@ -102,7 +98,6 @@ async fn pump_ignores_nonterminal_snapshots_and_accepts_idle_without_request_id(
         )
         .await
         .expect("send completed turn");
-
     assert!(matches!(
         rx.recv().await,
         Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: None })
@@ -120,10 +115,8 @@ async fn test_pump_drops_events_from_deleted_session_when_current_none() {
     let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (client, notification_tx, mut notification_rx) = AcpTuiClient::new(client_transport);
     client.spawn_pump(notification_tx);
-
     // 删除会话（模拟：current 置 None + 黑名单插入）
     client.lifecycle.mark_deleted("deleted-sess");
-
     // 已删除会话的残流通知（agent_event 和会话终态）
     server_transport
         .send_notification(
@@ -145,7 +138,6 @@ async fn test_pump_drops_events_from_deleted_session_when_current_none() {
         )
         .await
         .expect("pump drops events from deleted session when current none: fixture task and request must complete successfully");
-
     // 无事件应到达 UI
     match tokio::time::timeout(
         std::time::Duration::from_millis(200),
@@ -166,7 +158,6 @@ async fn test_pump_still_forwards_init_notifications_when_current_none() {
     let (client, notification_tx, mut notification_rx) = AcpTuiClient::new(client_transport);
     client.lifecycle.force_stable("s-init", false);
     client.spawn_pump(notification_tx);
-
     server_transport
         .send_notification(
             "session/update",
@@ -174,7 +165,6 @@ async fn test_pump_still_forwards_init_notifications_when_current_none() {
         )
         .await
         .expect("pump still forwards init notifications when current none: fixture task and request must complete successfully");
-
     match notification_rx.recv().await.expect("pump still forwards init notifications when current none: fixture task and request must complete successfully") {
         AcpNotification::SessionUpdate { session_id, .. } => {
             assert_eq!(session_id, "s-init");
@@ -190,10 +180,8 @@ async fn test_delete_session_clears_current_and_blacklists() {
     let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (client, notification_tx, mut notification_rx) = AcpTuiClient::new(client_transport);
     client.spawn_pump(notification_tx);
-
     // 先构造"当前会话"状态（等价于 new_session 成功后）
     client.lifecycle.force_stable("sess-1", false);
-
     // server 端响应 session/delete（标准空对象）
     let server_transport = std::sync::Arc::new(server_transport);
     let server_tx_for_task = server_transport.clone();
@@ -212,13 +200,11 @@ async fn test_delete_session_clears_current_and_blacklists() {
             .await
             .expect("delete session clears current and blacklists: fixture task and request must complete successfully");
     });
-
     client
         .delete_session("sess-1")
         .await
         .expect("delete 应成功");
     server.await.expect("delete session clears current and blacklists: fixture task and request must complete successfully");
-
     assert!(
         client.current_session_id().is_none(),
         "删除当前会话后 current_session_id 应清空"
@@ -227,7 +213,6 @@ async fn test_delete_session_clears_current_and_blacklists() {
         !client.lifecycle.is_current_session("sess-1"),
         "删除的会话应记入黑名单"
     );
-
     // 已删除会话的残流被过滤
     server_transport
         .send_notification(
@@ -326,18 +311,15 @@ async fn test_prompt_with_response_rejects_missing_stop_reason_and_releases_leas
 #[tokio::test]
 async fn test_prompt_carries_image_blocks_on_the_wire() {
     use peri_acp_types::messages::{ContentBlock, MessageContent};
-
     let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (client, notification_tx, _notification_rx) = AcpTuiClient::new(client_transport);
     client.lifecycle.force_stable("s1", false);
     client.spawn_pump(notification_tx);
-
     let content = MessageContent::blocks(vec![
         ContentBlock::text("看这张图"),
         ContentBlock::image_base64("image/png", "AQID"),
     ]);
     let expected = content.clone();
-
     let server = tokio::spawn(async move {
         let IncomingMessage::Request {
             id, method, params, ..
@@ -369,7 +351,6 @@ async fn test_prompt_carries_image_blocks_on_the_wire() {
             .await
             .expect("prompt carries image blocks on the wire: fixture task and request must complete successfully");
     });
-
     client.prompt(&content, None).await.expect("prompt carries image blocks on the wire: fixture task and request must complete successfully");
     server.await.expect("prompt carries image blocks on the wire: fixture task and request must complete successfully");
     client.close();
@@ -405,4 +386,23 @@ async fn notification_queue_overflow_closes_transport() {
             .is_err(),
         "满队列后连接必须关闭"
     );
+}
+
+#[tokio::test]
+async fn stray_history_load_completed_notification_is_ignored_without_closing() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, tx, mut rx) = AcpTuiClient::new_interactive(transport);
+    client.spawn_pump(tx);
+    let params = json!({"sessionId": "s", "loadGeneration": "g"});
+    let sent = server.send_notification("peri/history_load_completed", params);
+    sent.await.expect("send stray");
+    let AcpNotification::Other { msg } = rx.recv().await.expect("stray delivered") else {
+        panic!("stray notification must be Other");
+    };
+    assert!(msg.contains("peri/history_load_completed"), "method: {msg}");
+    let sent = server.send_notification("test/unbuffered-barrier", json!({}));
+    sent.await.expect("open");
+    let next = rx.recv().await.expect("follow-up delivered");
+    assert!(matches!(next, AcpNotification::Other { .. }));
+    client.close();
 }
