@@ -15,9 +15,9 @@ python3 peri-swarm/scripts/check_agents_api.py /path/to/openai-python/api.md --n
 | Sessions、events、items | 8/8 | 单条文本、取消、MCP 审批答复，额外支持 Peri 表单。官方列表用公开 ID 翻页 |
 | Artifacts | 4/4 | 需配置对象后端。上传只通过工具 |
 | 根 turns、subagents 及其历史 | 9/9 | 子线程仅投影能由会话树与自身 transcript 证明的对话。超限或无法证明时拒绝 |
-| History Stores 与 Memory Stores | 0/15 | 显式 unsupported_contract |
+| History Stores 与 Memory Stores | 15/15 | 管理操作、成员分页与带修订号的笔记。显式登记为 Peri 扩展，工具执行另计 |
 | Outcomes 和 traces | 0/3 | 无托管评价与官方 trace 数据源 |
-| 合计 | 56/74 | 按声明计数，不能用作端到端兼容率 |
+| 合计 | 71/74 | 按声明计数，不能用作端到端兼容率 |
 
 ## 字段与运行时缺口
 

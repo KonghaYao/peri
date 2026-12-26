@@ -54,6 +54,7 @@ mod agents;
 mod artifacts;
 mod automations;
 mod budget;
+mod catalog;
 mod codec;
 mod item;
 pub(crate) mod process_lock;

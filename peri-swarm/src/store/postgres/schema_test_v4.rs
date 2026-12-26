@@ -136,12 +136,12 @@ async fn constraint_exists(fixture: &TestSchema, name: &str) -> bool {
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn fresh_open_installs_v5_and_verify_only_does_not_change_schema() {
+async fn fresh_open_installs_v6_and_verify_only_does_not_change_schema() {
     let fixture = TestSchema::create_required().await;
     let store = fixture.store().await;
     assert_eq!(
         fixture.meta().await,
-        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(6, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     assert!(column_exists(&fixture, "agent_id").await);
     assert!(column_exists(&fixture, "agent_json").await);
@@ -154,10 +154,10 @@ async fn fresh_open_installs_v5_and_verify_only_does_not_change_schema() {
     let before = fixture.relations().await;
     let current = SwarmStateStore::open_existing_current(&fixture.config())
         .await
-        .expect("verify-only open of v5");
+        .expect("verify-only open of v6");
     current.close().await.expect("close verify-only store");
     assert_eq!(fixture.relations().await, before);
-    assert_eq!(fixture.meta().await[0].0, 5);
+    assert_eq!(fixture.meta().await[0].0, 6);
     fixture.close().await;
 }
 
@@ -170,7 +170,7 @@ async fn v4_open_installs_v5_artifacts_with_default_text_collations() {
     let store = fixture.store().await;
     assert_eq!(
         fixture.meta().await,
-        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(6, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     assert!(
         fixture
@@ -206,7 +206,7 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
 
         let store = SwarmStateStore::open(&fixture.config())
             .await
-            .expect("migrate to v5");
+            .expect("migrate to v6");
         let row = store
             .swarm_get_session("legacy")
             .await
@@ -250,7 +250,7 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
             "backfilled rows are visible"
         );
         store.close().await.expect("close");
-        assert_eq!(fixture.meta().await[0].0, 5);
+        assert_eq!(fixture.meta().await[0].0, 6);
         assert_v5_catalog_collations(&fixture).await;
         let pool = fixture.pool().await;
         let created: String = sqlx::query_scalar("SELECT created_at FROM swarm_meta")
@@ -311,7 +311,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
         .fetch_all(&pool)
         .await
         .expect("update count");
-    assert_eq!(updates, [5], "3→5 advances the identity row once");
+    assert_eq!(updates, [6], "3→6 advances the identity row once");
     let nulls: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM swarm_sessions WHERE agent_id IS NULL OR agent_json IS NULL",
     )
@@ -321,7 +321,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
     assert_eq!(nulls, 0);
     assert_eq!(
         fixture.meta().await,
-        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(6, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     a.close().await.expect("close A");
     b.close().await.expect("close B");
@@ -419,7 +419,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
             matches!(error, SwarmStateError::Schema(ref detail) if detail.contains(expected)),
             "{error:?} (expected {expected})"
         );
-        assert_eq!(fixture.meta().await[0].0, 5);
+        assert_eq!(fixture.meta().await[0].0, 6);
         fixture.close().await;
     }
 
@@ -506,7 +506,7 @@ async fn v4_snapshot_round_trips_typed_attributes_and_rejects_bad_json() {
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn v5_rejects_weakened_artifact_name_check() {
     let fixture = TestSchema::create_required().await;
-    fixture.store().await.close().await.expect("close v5");
+    fixture.store().await.close().await.expect("close v6");
     fixture
         .execute(
             "ALTER TABLE swarm_artifacts DROP CONSTRAINT swarm_artifacts_name_check, \

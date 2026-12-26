@@ -72,3 +72,7 @@ list 的 `agent_id` 按会话快照精确过滤后才分页。`root` 只匹配 i
 5. 当前子 turn 采用子线程生命周期。更早的 turn 需要有最终回答才能确认完成。没有分轮用量时返回 null。只读投影不唤起第二套执行循环。
 
 [协议清单与缺口](../verification/swarm-agents-api.md) · [集成调用](../reference/swarm-agent-integration.md)
+
+## 历史与记忆目录
+
+[历史库与记忆库](72-swarm-agent-stores.md)规定了两个命名空间、成员身份、笔记版本与删除边界。历史库登记会话，消息仍由原会话保存。笔记属于独立记忆库。

@@ -18,6 +18,10 @@ use crate::store::{
 
 #[async_trait]
 impl SwarmStore for SwarmStateStore {
+    fn swarm_catalog(&self) -> Result<&dyn crate::store::AgentStoreCatalog, StoreError> {
+        Ok(self)
+    }
+
     fn swarm_vaults(&self) -> Result<&dyn crate::store::VaultStore, crate::vaults::VaultError> {
         Ok(self)
     }

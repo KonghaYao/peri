@@ -118,13 +118,14 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 
 创建会话时可用 `events` 提交一个文本消息事件，与 `input` 互斥。取消的终态事件为 `agent.session.turn.cancelled`。
 
+历史库与记忆库的 15 个官方管理操作见[资源定义](../design/72-swarm-agent-stores.md)。用 `POST /v1/agents/history_stores/{store_id}/sessions` 和 `{"session_id":"…"}` 可登记已有会话。此路径的 POST 为 Peri 扩展。更新或删除笔记须携带当前 revision。
+
 ### 2.2 未映射的官方资源（`404 unsupported_contract`）
 
 | 路径 | `details.resource` 示例 |
 | --- | --- |
 | `…/traces` | `sessions.traces` |
 | `…/outcomes/{id}/evaluations` 及单条评价 | 结果评价 |
-| `/v1/agents/history_stores` 与 `/v1/agents/memory_stores` 及其子资源 | 存储管理 |
 
 这些路径是**明确的 404**，不是权限错误，也不代表「稍后可用」；不要用重试掩盖
 （`peri-swarm/src/http/handlers.rs` 的 `unsupported_resource`、`peri-swarm/src/domain/error.rs`

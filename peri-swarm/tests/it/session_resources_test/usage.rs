@@ -314,29 +314,6 @@ async fn unmappable_official_resources_return_gateway_json_404() {
             "/v1/agents/sessions/agent-x/traces",
             "sessions.traces",
         ),
-        (Method::GET, "/v1/agents/history_stores", "history_stores"),
-        (Method::POST, "/v1/agents/memory_stores", "memory_stores"),
-        (
-            Method::DELETE,
-            "/v1/agents/history_stores/x",
-            "history_stores",
-        ),
-        (
-            Method::GET,
-            "/v1/agents/history_stores/x/sessions",
-            "history_stores.sessions",
-        ),
-        (Method::GET, "/v1/agents/memory_stores/x", "memory_stores"),
-        (
-            Method::POST,
-            "/v1/agents/memory_stores/x/notes",
-            "memory_stores.notes",
-        ),
-        (
-            Method::DELETE,
-            "/v1/agents/memory_stores/x/notes/y",
-            "memory_stores.notes",
-        ),
         (
             Method::GET,
             "/v1/agents/sessions/traces/outcomes/y/evaluations",

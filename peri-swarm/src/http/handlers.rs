@@ -264,11 +264,6 @@ pub async fn get_subagent(
 pub async fn unsupported_resource(path: axum::extract::MatchedPath) -> SwarmError {
     // Use the matched route template so an id named "traces" cannot change the error.
     let name = match path.as_str() {
-        "/v1/agents/history_stores/{store_id}/sessions" => "history_stores.sessions",
-        "/v1/agents/memory_stores/{store_id}/notes"
-        | "/v1/agents/memory_stores/{store_id}/notes/{note_id}" => "memory_stores.notes",
-        route if route.starts_with("/v1/agents/history_stores") => "history_stores",
-        route if route.starts_with("/v1/agents/memory_stores") => "memory_stores",
         route if route.contains("/outcomes/") => "sessions.outcomes.evaluations",
         _ => "sessions.traces",
     };

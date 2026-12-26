@@ -20,6 +20,7 @@ pub mod openai;
 pub mod request;
 mod session_vaults;
 mod sse;
+mod stores;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 mod template_request;
@@ -85,6 +86,12 @@ pub struct Registry {
 }
 
 impl Registry {
+    pub(crate) fn stores(&self) -> Result<&dyn crate::store::AgentStoreCatalog, SwarmError> {
+        self.store
+            .swarm_catalog()
+            .map_err(crate::service::catalog::catalog_error)
+    }
+
     #[must_use]
     pub fn new(store: Arc<dyn SwarmStore>) -> Self {
         Self { store }
@@ -348,39 +355,7 @@ pub(crate) fn gateway_router(state: AppState) -> Router {
     let sessions = Router::new()
         .merge(vault_routes)
         .merge(registry_routes)
-        // Reserve the official store names before a dynamic agent-id match.
-        .route(
-            "/v1/agents/history_stores",
-            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
-        )
-        .route(
-            "/v1/agents/history_stores/{store_id}",
-            get(handlers::unsupported_resource)
-                .post(handlers::unsupported_resource)
-                .delete(handlers::unsupported_resource),
-        )
-        .route(
-            "/v1/agents/history_stores/{store_id}/sessions",
-            get(handlers::unsupported_resource),
-        )
-        .route(
-            "/v1/agents/memory_stores",
-            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
-        )
-        .route(
-            "/v1/agents/memory_stores/{store_id}",
-            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
-        )
-        .route(
-            "/v1/agents/memory_stores/{store_id}/notes",
-            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
-        )
-        .route(
-            "/v1/agents/memory_stores/{store_id}/notes/{note_id}",
-            get(handlers::unsupported_resource)
-                .post(handlers::unsupported_resource)
-                .delete(handlers::unsupported_resource),
-        )
+        .merge(stores::routes())
         .route(
             "/v1/agents/sessions/{logical_id}/outcomes/{outcome_id}/evaluations",
             get(handlers::unsupported_resource),
