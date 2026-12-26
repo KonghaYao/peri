@@ -34,8 +34,19 @@ pub(crate) use session_environment::validate_expected;
 
 pub(crate) use session_environment::reassert_expected;
 
+#[path = "workspace/delegation_guard.rs"]
+mod delegation_guard;
+
 #[path = "workspace/session_environment.rs"]
 mod session_environment;
+
+impl SessionEnvironment {
+    pub(crate) fn revoke_workspace_invocations(&self) {
+        if let Some(invocation) = self.session_invocation.as_ref() {
+            invocation.workspace_changed();
+        }
+    }
+}
 
 pub(crate) fn workspace_error(error: impl Into<anyhow::Error>) -> AcpError {
     use crate::session::frozen_snapshot::FrozenSnapshotError;

@@ -341,8 +341,7 @@ impl ConnectionContext {
         }
     }
 
-    #[cfg(test)]
-    fn current_session_id(&self) -> Option<String> {
+    pub(crate) fn current_session_id(&self) -> Option<String> {
         let state = self.session_switch.lock();
         match &state.phase {
             SessionSwitchPhase::Current(session_id) => Some(session_id.clone()),

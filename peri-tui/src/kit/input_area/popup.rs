@@ -173,7 +173,11 @@ pub(crate) fn get_cached_slash_items() -> Vec<SlashCompletionItem> {
 /// 大小写不敏感的子串匹配——这样 `@auth` 能匹配 `auth.rs` / `oauth.rs` /
 /// `authenticated.md` 等。结果按"prefix 开头优先"排序，提升命中率。
 pub(super) fn filter_files_for_mention(prefix: &str) -> Vec<String> {
-    let files = FILE_LIST.state().read().clone();
+    let files = crate::kit::workspace_switch::with_local_epoch(|epoch| {
+        epoch
+            .map(|_| FILE_LIST.state().read().clone())
+            .unwrap_or_default()
+    });
     if prefix.is_empty() {
         return files.into_iter().take(20).collect();
     }

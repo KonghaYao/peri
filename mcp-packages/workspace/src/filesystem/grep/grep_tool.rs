@@ -503,98 +503,7 @@ impl BaseTool for GrepTool {
         input: Value,
         _ctx: peri_agent::tools::ToolContext<'_>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let pattern = match input.get("pattern").and_then(|v| v.as_str()) {
-            Some(p) => p.to_string(),
-            None => {
-                return Err(ToolFailure::new(
-                    "Missing required parameter pattern.",
-                    "Error: Missing required parameter 'pattern'",
-                )
-                .into());
-            }
-        };
-
-        let grep_input = GrepInput {
-            pattern,
-            path: input
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            glob: input
-                .get("glob")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            type_filter: input
-                .get("type")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            output_mode: input
-                .get("output_mode")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            case_insensitive: input
-                .get("case_insensitive")
-                .or_else(|| input.get("-i"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            context: peri_mcp_common::parse_optional_u64(
-                input
-                    .get("context")
-                    .or_else(|| input.get("-C"))
-                    .unwrap_or(&Value::Null),
-                "context",
-            )?
-            .map(|n| n as usize),
-            before_context: peri_mcp_common::parse_optional_u64(
-                input
-                    .get("before_context")
-                    .or_else(|| input.get("-B"))
-                    .unwrap_or(&Value::Null),
-                "before_context",
-            )?
-            .map(|n| n as usize),
-            after_context: peri_mcp_common::parse_optional_u64(
-                input
-                    .get("after_context")
-                    .or_else(|| input.get("-A"))
-                    .unwrap_or(&Value::Null),
-                "after_context",
-            )?
-            .map(|n| n as usize),
-            line_number: input
-                .get("show_line_numbers")
-                .or_else(|| input.get("-n"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            multiline: input
-                .get("multiline")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            whole_word: input
-                .get("whole_word")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            invert_match: input
-                .get("invert_match")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            fixed_strings: input
-                .get("fixed_strings")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            head_limit: match peri_mcp_common::parse_optional_u64(
-                &input["head_limit"],
-                "head_limit",
-            )? {
-                Some(n) => n as usize,
-                None => 250,
-            },
-            offset: peri_mcp_common::parse_optional_u64(&input["offset"], "offset")?
-                .map(|n| n as usize),
-            max_depth: peri_mcp_common::parse_optional_u64(&input["max_depth"], "max_depth")?
-                .map(|n| n as usize),
-        };
-
+        let grep_input = parse_grep_request(&input)?;
         let mut parsed = match grep_input.to_parsed_args() {
             Ok(p) => p,
             Err(e) => return Err(ToolFailure::new("Invalid output_mode. Use content, files_with_matches, count, or files_without_matches.", format!("Error: {e}")).into()),
@@ -683,4 +592,99 @@ impl BaseTool for GrepTool {
 
         Ok(output)
     }
+}
+
+pub(crate) fn parse_grep_request(
+    input: &Value,
+) -> Result<GrepInput, Box<dyn std::error::Error + Send + Sync>> {
+    let pattern = match input.get("pattern").and_then(|v| v.as_str()) {
+        Some(p) => p.to_string(),
+        None => {
+            return Err(ToolFailure::new(
+                "Missing required parameter pattern.",
+                "Error: Missing required parameter 'pattern'",
+            )
+            .into());
+        }
+    };
+
+    let grep_input = GrepInput {
+        pattern,
+        path: input
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        glob: input
+            .get("glob")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        type_filter: input
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        output_mode: input
+            .get("output_mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        case_insensitive: input
+            .get("case_insensitive")
+            .or_else(|| input.get("-i"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        context: peri_mcp_common::parse_optional_u64(
+            input
+                .get("context")
+                .or_else(|| input.get("-C"))
+                .unwrap_or(&Value::Null),
+            "context",
+        )?
+        .map(|n| n as usize),
+        before_context: peri_mcp_common::parse_optional_u64(
+            input
+                .get("before_context")
+                .or_else(|| input.get("-B"))
+                .unwrap_or(&Value::Null),
+            "before_context",
+        )?
+        .map(|n| n as usize),
+        after_context: peri_mcp_common::parse_optional_u64(
+            input
+                .get("after_context")
+                .or_else(|| input.get("-A"))
+                .unwrap_or(&Value::Null),
+            "after_context",
+        )?
+        .map(|n| n as usize),
+        line_number: input
+            .get("show_line_numbers")
+            .or_else(|| input.get("-n"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        multiline: input
+            .get("multiline")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        whole_word: input
+            .get("whole_word")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        invert_match: input
+            .get("invert_match")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        fixed_strings: input
+            .get("fixed_strings")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        head_limit: match peri_mcp_common::parse_optional_u64(&input["head_limit"], "head_limit")? {
+            Some(n) => n as usize,
+            None => 250,
+        },
+        offset: peri_mcp_common::parse_optional_u64(&input["offset"], "offset")?
+            .map(|n| n as usize),
+        max_depth: peri_mcp_common::parse_optional_u64(&input["max_depth"], "max_depth")?
+            .map(|n| n as usize),
+    };
+
+    Ok(grep_input)
 }

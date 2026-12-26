@@ -94,6 +94,8 @@ impl PreparedConfiguration {
 pub(crate) struct PreparedSessionInputs {
     /// 规范化后的执行目录。
     pub(crate) cwd: String,
+    /// 本地执行目标使用准入时解析的项目根，与会话执行目录分开保留。
+    pub(crate) workspace_root: Option<PathBuf>,
     /// Use the deployment ceiling captured at preparation time.
     pub(crate) workspace_bare: bool,
     /// Frozen from the deployment host before P4 switches to the session-local cfg.
@@ -327,6 +329,7 @@ impl PreparedSessionInputs {
             Self::discover_plugins(host, cwd, frozen.as_ref(), configuration.config.as_ref())?;
         Ok(Self {
             cwd: cwd.to_owned(),
+            workspace_root: None,
             workspace_bare: host
                 .workspace_assembly
                 .as_ref()

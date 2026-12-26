@@ -81,7 +81,7 @@ pub(crate) async fn handle_fork_shared(
             .map_err(crate::host::requests::session_lifecycle::session_lifecycle_dispatch::fork_source_error)?;
         let mut prepared =
             PreparedSessionInputs::prepare_fork(cfg, &cwd_owned, fork_source.frozen.as_str())?;
-
+        prepared.workspace_root = Some(workspace.root.clone());
         prepared.session_mcp_servers = crate::host::requests::session_lifecycle::session_mcp_setup::session_mcp_servers(params)?;
         let frozen_data = prepared
             .frozen

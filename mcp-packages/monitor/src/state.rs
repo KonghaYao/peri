@@ -80,3 +80,6 @@ use monitor_state::MonitorTask;
 use monitor_state::TaskInner;
 
 pub(crate) use monitor_state::validate_read_limits;
+
+#[path = "state/remote.rs"]
+mod remote;

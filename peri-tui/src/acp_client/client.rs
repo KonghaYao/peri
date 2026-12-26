@@ -4,6 +4,7 @@
 //! loop to consume. The notification pump runs as a background tokio task.
 
 mod child_history;
+pub(crate) mod execution_targets;
 mod history_page;
 mod interaction;
 mod pump;

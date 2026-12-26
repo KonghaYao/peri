@@ -118,6 +118,9 @@ impl ServerLoop<'_> {
                         let _ = self.transport.send_response(id, result).await;
                     }
                     "_peri/turn" => self.spawn_prompt(id, params).await,
+                    "_peri/workspace/targets" | "_peri/workspace/switch" => {
+                        self.spawn_workspace_request(id, method, params).await;
+                    }
                     "peri/mcp/control" => self.spawn_mcp_control(id, params).await,
                     "session/input/snapshot" | "_peri/cron_activity" => {
                         self.spawn_session_io(id, method, params).await;

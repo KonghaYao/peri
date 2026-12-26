@@ -33,3 +33,4 @@ pub fn create_local_task_manager() -> peri_agent::agent::async_tasks::TaskManage
         shell_executor::LocalShellExecutor,
     ))
 }
+pub mod workspace;

@@ -30,7 +30,7 @@ pub use peri_agent::session::async_router::AsyncRouter;
 
 pub(crate) use frozen::{
     build_collected_sections, build_collected_sections_for_plan, derived_prompt_template,
-    policy_from_settings, prepare_derived_environment, restored_child_context,
+    execution_snapshot, policy_from_settings, prepare_derived_environment, restored_child_context,
 };
 pub use retry_events::RetryEventForwarder;
 

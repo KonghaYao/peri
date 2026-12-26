@@ -493,7 +493,7 @@ impl ShellTasks {
         timeout_ms: Option<u64>,
         owner: Option<&str>,
     ) -> Result<Task, McpError> {
-        self.spawn_owned_scoped(command, cwd, timeout_ms, owner, None)
+        self.spawn_owned_scoped(command, cwd, timeout_ms, owner, None, None)
             .await
     }
 
@@ -506,6 +506,7 @@ impl ShellTasks {
         timeout_ms: Option<u64>,
         owner: Option<&str>,
         thread_owner: Option<&str>,
+        lease: Option<peri_acp_types::workspace_execution::WorkspaceLease>,
     ) -> Result<Task, McpError> {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let mut guard = SpawnCancelGuard::new(self.clone(), started_rx);
@@ -517,6 +518,7 @@ impl ShellTasks {
                 owner,
                 thread_owner,
                 Some(started_tx),
+                lease,
             )
             .await;
         if result.is_ok() {
@@ -553,6 +555,7 @@ impl ShellTasks {
         self.spawn_owned(command, cwd, timeout_ms, None).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_owned_inner(
         &self,
         command: String,
@@ -561,12 +564,17 @@ impl ShellTasks {
         owner: Option<&str>,
         thread_owner: Option<&str>,
         started: Option<tokio::sync::oneshot::Sender<String>>,
+        lease: Option<peri_acp_types::workspace_execution::WorkspaceLease>,
     ) -> Result<Task, McpError> {
         let manager = self.manager();
         let callback = self.completion_callback_for_scope(
             owner.map(str::to_owned),
             thread_owner.map(str::to_owned),
         );
+        let callback: OnBgCompleteFn = Arc::new(move |result, kind| {
+            let _pinned = &lease;
+            callback(result, kind)
+        });
         let state = Arc::clone(&self.state);
         let updates = self.updates.clone();
         let owner = owner.map(str::to_owned);

@@ -17,6 +17,7 @@ pub(super) const MONITOR_SERVER_NAME: &str = "peri-monitor-mcp";
 /// one instance-level registry (still owner-filtered per session).
 #[derive(Clone)]
 pub struct MonitorMcpServer {
+    slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
     pub(super) state: Arc<MonitorState>,
     pub(super) tools: Vec<Arc<dyn BaseTool>>,
 }
@@ -31,10 +32,30 @@ impl Debug for MonitorMcpServer {
 
 impl MonitorMcpServer {
     #[must_use]
+    pub fn with_workspace_slot(
+        mut self,
+        slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
+    ) -> Self {
+        self.slot = slot;
+        self
+    }
+
+    fn workspace(
+        &self,
+    ) -> Result<Option<peri_acp_types::workspace_execution::WorkspaceLease>, McpError> {
+        peri_mcp_common::workspace::acquire(self.slot.as_ref())
+            .map_err(|error| McpError::internal_error(error.to_string(), None))
+    }
+
+    #[must_use]
     pub fn new(cwd: impl Into<String>) -> Self {
         let state = Arc::new(MonitorState::new(cwd));
         let tools = tools::tools(Arc::clone(&state));
-        Self { state, tools }
+        Self {
+            state,
+            tools,
+            slot: None,
+        }
     }
 }
 
@@ -63,11 +84,20 @@ impl ServerHandler for MonitorMcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let lease = self.workspace()?;
         let owner = task_owner::task_owner_from_meta(&context.meta)?;
+        let owner = match &lease {
+            Some(view) => Some(format!(
+                "{}:{}",
+                view.epoch,
+                owner.as_deref().unwrap_or_default()
+            )),
+            None => owner,
+        };
         let arguments = request.arguments.clone().unwrap_or_default();
         match request.name.as_ref() {
             "monitor_start" => match tools::parse_start(&arguments) {
-                Ok(start) => match self.state.start(start, owner).await {
+                Ok(start) => match self.state.start_pinned(start, owner, lease).await {
                     Ok(started) => {
                         let ttl_ms = self
                             .state
@@ -123,7 +153,16 @@ impl ServerHandler for MonitorMcpServer {
         request: GetTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
+        let lease = self.workspace()?;
         let owner = task_owner::task_owner_from_meta(&context.meta)?;
+        let owner = match &lease {
+            Some(view) => Some(format!(
+                "{}:{}",
+                view.epoch,
+                owner.as_deref().unwrap_or_default()
+            )),
+            None => owner,
+        };
         let snapshot = self
             .state
             .snapshot(&request.task_id, owner.as_deref())
@@ -156,7 +195,16 @@ impl ServerHandler for MonitorMcpServer {
         request: CancelTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
+        let lease = self.workspace()?;
         let owner = task_owner::task_owner_from_meta(&context.meta)?;
+        let owner = match &lease {
+            Some(view) => Some(format!(
+                "{}:{}",
+                view.epoch,
+                owner.as_deref().unwrap_or_default()
+            )),
+            None => owner,
+        };
         self.state
             .request_cancel(
                 &request.task_id,

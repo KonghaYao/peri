@@ -107,6 +107,29 @@ fn read_mention_sync(cwd: &str, request: CustomRequest) -> Result<CustomResult, 
         ));
     }
     let body = read_mention_body(&resolved, line_start, line_end)?;
+    render_mention(path, body, line_start, line_end)
+}
+
+pub(crate) fn remote_mention(
+    path: &str,
+    params: &serde_json::Value,
+    bytes: &[u8],
+) -> Result<CustomResult, McpError> {
+    let start = mention_line_number(Some(params), "lineStart")?;
+    let end = mention_line_number(Some(params), "lineEnd")?;
+    if end < start && end.is_some() {
+        return Err(McpError::invalid_params("invalid line range", None));
+    }
+    let body = mention_body(bytes, start.unwrap_or(1).max(1), end.unwrap_or(usize::MAX))?;
+    render_mention(path, body, start, end)
+}
+
+fn render_mention(
+    path: &str,
+    body: MentionBody,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+) -> Result<CustomResult, McpError> {
     let content = if body.truncated {
         // 截断说明必须**可行动**：能按行续读就给行号；单行本身超预算时不编造
         // 行号续读位置（那会得到同样的空结果），改为明确原因。
@@ -164,7 +187,14 @@ fn read_mention_body(
     }
     let file = std::fs::File::open(path)
         .map_err(|_| McpError::internal_error("workspace mention read failed", None))?;
-    let mut reader = std::io::BufReader::new(file);
+    mention_body(std::io::BufReader::new(file), start, end)
+}
+
+fn mention_body(
+    mut reader: impl BufRead,
+    start: usize,
+    end: usize,
+) -> Result<MentionBody, McpError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut content = String::new();
     let mut line_number = 0usize;

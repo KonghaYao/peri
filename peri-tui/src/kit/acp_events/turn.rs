@@ -27,6 +27,7 @@ fn publish_turn_end(fallback: ProgramStatus) {
 }
 
 pub(super) fn handle_turn_done(state: &mut BridgeState) {
+    crate::kit::workspace_switch::turn_finished();
     // H3: TurnDone 仅做两件事：
     // (a) current_turn.view_models() → 逐条 push_back 到 committed
     // (b) current_turn.reset() + push_view_models
@@ -214,6 +215,7 @@ pub(super) fn handle_turn_interrupted(
         return;
     }
 
+    crate::kit::workspace_switch::turn_finished();
     state.pending_cache_usage = None;
 
     // 零产出回滚：Agent 尚未产出任何 AI 内容时（current_turn 为空），
@@ -275,6 +277,7 @@ pub(super) fn handle_turn_interrupted(
 }
 
 pub(super) fn handle_turn_suspended(state: &mut BridgeState) {
+    crate::kit::workspace_switch::SUSPENDED.set(true);
     // Turn 挂起（idle/await_wake）——与 TurnDone 类似但 Agent 保持存活。
     // 归档 current_turn → committed，停止 loading，但不 drain_input_buffer
     // （Agent 还在 await_wake，新 turn 的流事件会自动恢复 loading）
@@ -323,6 +326,7 @@ pub(super) fn handle_prompt_submitted(state: &mut BridgeState, request_id: Optio
 }
 
 pub(super) fn handle_execution_started(state: &mut BridgeState, request_id: Option<&str>) {
+    crate::kit::workspace_switch::turn_started();
     state.phase = SessionPhase::PromptRunning;
     program_status::publish(ProgramStatus::Working);
     state.variant = 1;

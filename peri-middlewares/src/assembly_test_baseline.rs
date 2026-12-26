@@ -14,7 +14,7 @@ use peri_acp_types::workflow::AgentExecutor as _;
 
 // ── 契约用例 ─────────────────────────────────────────────────────────────────
 
-/// 蓝本槽位顺序 = 行为契约（8 组 19 槽，禁止重排；波 4 演进 C2 新增
+/// 蓝本槽位顺序 = 行为契约（7 组 18 槽，禁止重排；波 4 演进 C2 新增
 /// DefaultSystemPrompt / Lang 于第一组首位——渲染排序不依赖链序，契约 2）。
 ///
 /// v4-part-2 W3（A7/A14）：`Web` / `Artifact` 两槽位随 `WebMiddleware` /
@@ -33,7 +33,7 @@ use peri_acp_types::workflow::AgentExecutor as _;
 ///
 /// v4 P5（wave 5，workflow 下沉 builtin `workflow` 实例）：`Workflow` 槽位删除
 /// （编排能力是 `mcp__workflow__*` 工具面），其余槽位相对顺序不变；
-/// 槽位总数随之 18 → 17。
+/// `WorkspaceSwitch` 在第五组的 `AskUser` 和 `SubAgent` 之间。
 #[test]
 fn blueprint_sequence_is_canonical() {
     let slots = super::production_blueprint();
@@ -57,9 +57,10 @@ fn blueprint_sequence_is_canonical() {
             "Todo",
             // 第四组：Hook 哨兵
             "Hook",
-            // 第五组：Permission + AskUser + SubAgent（2026-08-15 职责拆分）
+            // 第五组：Permission + AskUser + WorkspaceSwitch + SubAgent
             "Permission",
             "AskUser",
+            "WorkspaceSwitch",
             "SubAgent",
             // 第六组：MCP / ToolSearch（Workflow 槽位已随 P5 删除——
             // 编排能力是 builtin `workflow` 实例的 MCP 工具面）
@@ -69,7 +70,7 @@ fn blueprint_sequence_is_canonical() {
             "Goal",
         ]
     );
-    assert_eq!(slots.len(), 17, "蓝本槽位恰 17 个");
+    assert_eq!(slots.len(), 18, "蓝本槽位恰 18 个");
 }
 
 fn slot_name(slot: &ChainSlot) -> &'static str {
@@ -87,6 +88,7 @@ fn slot_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::Hook => "Hook",
         ChainSlot::Permission => "Permission",
         ChainSlot::AskUser => "AskUser",
+        ChainSlot::WorkspaceSwitch => "WorkspaceSwitch",
         ChainSlot::SubAgent => "SubAgent",
         ChainSlot::Mcp => "Mcp",
         ChainSlot::ToolSearch => "ToolSearch",

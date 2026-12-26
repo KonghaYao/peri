@@ -1,22 +1,28 @@
 use super::GetMeta as _;
 use super::{
-    async_tasks, fmt, git_watch, task_owner_functions, Arc, BaseTool, BashTool,
-    CallToolRequestParams, CallToolResponse, CancelTaskParams, CreateTaskResult, CustomRequest,
-    CustomResult, Debug, Duration, EditFileTool, ErrorCode, ExtensionCapabilities,
-    FolderOperationsTool, Formatter, GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult,
-    GetTaskParams, GetTaskResult, GitWatchState, GlobFilesTool, GrepTool, HashMap, Implementation,
-    JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListSkillsRequestMethod,
-    ListSkillsResult, ListToolsResult, McpError, McpNotificationMessageKind, MetaObject,
-    PaginatedRequestParams, ReadFileTool, ReadResourceRequestParams, ReadResourceResponse,
-    RequestContext, RequestId, Resource, ResourceBody, ResourceContents, ResourceError,
-    ResourceTemplate, ResourceUpdatedNotification, ResourceUpdatedNotificationParam, RoleServer,
-    SampleOutcome, ServerCapabilities, ServerConfig, ServerHandler, ServerNotification,
-    ShellTaskListTool, ShellTasks, SubscriptionContext, SubscriptionFilter, SubscriptionSink,
-    ToolContext, ToolExecutionStatus, UpdateTaskParams, WorkspaceInstanceInput,
+    fmt, git_watch, task_owner_functions, Arc, BaseTool, BashTool, CallToolRequestParams,
+    CallToolResponse, CancelTaskParams, CustomRequest, CustomResult, Debug, Duration, EditFileTool,
+    ErrorCode, ExtensionCapabilities, FolderOperationsTool, Formatter, GetSkillRequestMethod,
+    GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult, GitWatchState,
+    GlobFilesTool, GrepTool, HashMap, Implementation, JsonObject, ListResourceTemplatesResult,
+    ListResourcesResult, ListSkillsRequestMethod, ListSkillsResult, ListToolsResult, McpError,
+    McpNotificationMessageKind, MetaObject, PaginatedRequestParams, ReadFileTool,
+    ReadResourceRequestParams, ReadResourceResponse, RequestContext, RequestId, Resource,
+    ResourceBody, ResourceContents, ResourceError, ResourceTemplate, ResourceUpdatedNotification,
+    ResourceUpdatedNotificationParam, RoleServer, SampleOutcome, ServerCapabilities, ServerConfig,
+    ServerHandler, ServerNotification, ShellTaskListTool, ShellTasks, SubscriptionContext,
+    SubscriptionFilter, SubscriptionSink, UpdateTaskParams, WorkspaceInstanceInput,
     WorkspaceResourceProvider, WorkspaceResourcesInput, WriteFileTool, GIT_REF_RESOURCE_URI,
     MCP_MESSAGE_KIND_META_KEY, SHELL_TASK_LIST_TOOL, TASKS_EXTENSION_ID,
 };
 use base64::Engine as _;
+use peri_acp_types::workspace_execution::{WorkspaceLease, WorkspaceSlot};
+use peri_mcp_common::workspace as target;
+
+#[path = "execution_route.rs"]
+mod execution_route;
+#[path = "owned_shell.rs"]
+mod owned_shell;
 
 /// `workspace` 实例的 `ServerConfig` 名字（`Implementation::name`）；实例名仍是注册表里的
 /// `"workspace"`（`Implementation::name` 与注册表 key 是两件事，不要合并）。
@@ -32,6 +38,7 @@ pub(super) const GIT_REF_RESOURCE_NAME: &str = "git-ref";
 /// 同为 `OnceLock` 语义，AW3-05：不支持多 cwd）。
 #[derive(Clone)]
 pub struct WorkspaceMcpServer {
+    slot: Option<WorkspaceSlot>,
     pub(super) tools: Vec<Arc<dyn BaseTool>>,
     pub(super) bash: Arc<BashTool>,
     /// 工具面共享的 host cwd（文件工具相对路径解析 + Bash `current_dir`）。
@@ -50,10 +57,9 @@ pub struct WorkspaceMcpServer {
     /// `None` 是**未支持**而不是「空目录集」：`skills/*` 返回 `-32601`、
     /// 新 scheme 的 `resources/read` 返回 `-32602`（见模块头）。
     pub(super) resources: Option<Arc<WorkspaceResourceProvider>>,
-    pub(super) outputs: Arc<crate::output_store::OutputStore>,
-    /// Exact pre/post images of successful Write/Edit calls, keyed by session and
-    /// tool-call id. `/rewind` restores these instead of guessing from Git HEAD.
-    pub(super) rewind_snapshots: Arc<crate::rewind_snapshot::RewindSnapshots>,
+    /// Rotated as a unit when the epoch changes. A URI, draft or rewind
+    /// snapshot from a previous attachment cannot bind to a new target.
+    epoch_state: Arc<parking_lot::Mutex<Option<Arc<execution_route::EpochState>>>>,
     /// Workspace-owned Bash tasks shared by all connections to this instance.
     pub(super) shell_tasks: Option<ShellTasks>,
 }
@@ -116,14 +122,14 @@ impl WorkspaceMcpServer {
         tools.push(bash.clone());
         Self {
             tools,
+            slot: None,
             bash,
             cwd,
             confined,
             git: Arc::new(GitWatchState::new()),
             sinks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             resources: None,
-            outputs: Arc::new(crate::output_store::OutputStore::new()),
-            rewind_snapshots: crate::rewind_snapshot::RewindSnapshots::new(),
+            epoch_state: Arc::default(),
             shell_tasks: None,
         }
     }
@@ -197,116 +203,6 @@ impl WorkspaceMcpServer {
         }
     }
 
-    pub(super) async fn call_owned_bash(
-        &self,
-        request: &CallToolRequestParams,
-        client_supports_tasks: bool,
-        owner: Option<&str>,
-        thread_owner: Option<&str>,
-    ) -> Result<CallToolResponse, McpError> {
-        let tasks = self
-            .shell_tasks
-            .as_ref()
-            .expect("owned Bash requires task owner");
-        let arguments = request.arguments.as_ref();
-        let background = arguments
-            .and_then(|args| args.get("run_in_background"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if background {
-            let command = arguments
-                .and_then(|args| args.get("command"))
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| McpError::invalid_params("missing Bash command", None))?;
-            let timeout_input = serde_json::Value::Object(arguments.cloned().unwrap_or_default());
-            let timeout = async_tasks::parse_background_timeout(&timeout_input)
-                .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
-            let task = tasks
-                .spawn_owned_scoped(
-                    command.into(),
-                    self.cwd.clone(),
-                    timeout,
-                    owner,
-                    thread_owner,
-                )
-                .await?;
-            if client_supports_tasks {
-                return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
-            }
-            let evidence = peri_agent::tools::ToolExecutionEvidence {
-                status: ToolExecutionStatus::Running,
-                task_id: Some(task.task_id.clone()),
-                exit_code: None,
-                output_ref: None,
-                output_truncated: false,
-            };
-            return Ok(CallToolResponse::Complete(
-                peri_mcp_common::result_mapping::with_execution(
-                    rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-                        format!("Background shell task started.\ntask_id: {}", task.task_id),
-                    )]),
-                    Some(&evidence),
-                ),
-            ));
-        }
-
-        let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
-        let callback = tasks.completion_callback_for_scope(
-            owner.map(str::to_owned),
-            thread_owner.map(str::to_owned),
-        );
-        let started_owner = tasks.clone();
-        let started_operation_owner = owner.map(str::to_owned);
-        let started_operation_thread_owner = thread_owner.map(str::to_owned);
-        // 前景路径的工具实例**不带**缺省后台位：后台/前台判定已在上方完成，这里只提供
-        // 前台执行能力与超时 promote（`false` 保持 `BashTool::new` 的缺省）。
-        let bash = BashTool::new(&self.cwd)
-            .with_task_manager(tasks.manager())
-            .with_on_bg_complete(callback)
-            .with_on_bg_started(Arc::new(move |task_id| {
-                started_owner.track_promoted_scoped(
-                    task_id,
-                    started_operation_owner.as_deref(),
-                    started_operation_thread_owner.as_deref(),
-                );
-            }));
-        let result = match bash.execute(input, ToolContext::new(&[], &self.cwd)).await {
-            Ok(output) => {
-                let promoted = output.output.execution.as_ref().and_then(|evidence| {
-                    matches!(
-                        evidence.status,
-                        ToolExecutionStatus::Running | ToolExecutionStatus::RunningAfterTimeout
-                    )
-                    .then(|| evidence.task_id.as_deref())
-                    .flatten()
-                });
-                if let Some(task_id) = promoted {
-                    let task = tasks.track_promoted_scoped(task_id, owner, thread_owner);
-                    if client_supports_tasks {
-                        return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
-                    }
-                }
-                let output = output.into_tool_output();
-                let result = if output.is_error() == Some(true) {
-                    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                        output.text,
-                    )])
-                } else {
-                    rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-                        output.text,
-                    )])
-                };
-                peri_mcp_common::result_mapping::with_execution(result, output.execution.as_ref())
-            }
-            Err(error) => {
-                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                    peri_mcp_common::result_mapping::failure_text("Bash", error.as_ref()),
-                )])
-            }
-        };
-        Ok(CallToolResponse::Complete(result))
-    }
-
     /// 装配 W1 资源面（独立于 `WorkspaceInstanceInput` 的 session 级 Bash 输入）。
     ///
     /// 输入由宿主装配构造（根列表 / plugin 标签 / `disable_bundled` 关闭位 / 预算）；
@@ -349,35 +245,46 @@ impl WorkspaceMcpServer {
     /// 位置；触发门逐字保持：仅成功、`is_error != Some(true)`）。
     ///
     /// 「无订阅者 ⇒ 不采样」在此落地：空 sink 表直接返回，零 git 调用。
-    pub(super) fn spawn_git_sample(&self) {
+    async fn sample_after_tool(&self, lease: Option<WorkspaceLease>) {
         if self.sinks.lock().is_empty() {
             return;
         }
-        if !self.git.begin_sample() {
+        let git = self.git_state(&lease);
+        if !git.begin_sample() {
             return;
         }
 
-        let git = Arc::clone(&self.git);
         let sinks = Arc::clone(&self.sinks);
-        let cwd = self.cwd.clone();
-        tokio::spawn(async move {
-            let outcome =
-                match peri_time::timeout(git.sample_timeout(), git_watch::run_git_sample(&cwd))
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(_) => {
-                        tracing::warn!(
-                            target: "git_watch",
-                            cwd = %cwd,
-                            timeout_ms = git.sample_timeout().as_millis(),
-                            "git sample timed out"
-                        );
-                        // 超时按失败收口：不推进节流、不通知（旧实现同口径）。
-                        git.finish_sample(SampleOutcome::Failed);
-                        return;
+        let cwd = target::remote(&lease).map_or_else(|| self.cwd.clone(), |v| v.cwd.clone());
+        let pinned = lease.is_some();
+        let task = tokio::spawn(async move {
+            let sample = async {
+                if let Some(view) = target::remote(&lease) {
+                    match execution_route::git(view, tokio_util::sync::CancellationToken::new())
+                        .await
+                    {
+                        Ok(Some(snapshot)) => SampleOutcome::Repository(snapshot),
+                        Ok(None) => SampleOutcome::NotRepository,
+                        Err(_) => SampleOutcome::Failed,
                     }
-                };
+                } else {
+                    git_watch::run_git_sample(&cwd).await
+                }
+            };
+            let outcome = match peri_time::timeout(git.sample_timeout(), sample).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    tracing::warn!(
+                        target: "git_watch",
+                        cwd = %cwd,
+                        timeout_ms = git.sample_timeout().as_millis(),
+                        "git sample timed out"
+                    );
+                    // 超时按失败收口：不推进节流、不通知（旧实现同口径）。
+                    git.finish_sample(SampleOutcome::Failed);
+                    return;
+                }
+            };
 
             let Some(notice) = git.finish_sample(outcome) else {
                 return;
@@ -415,6 +322,14 @@ impl WorkspaceMcpServer {
             }
             let _ = notice;
         });
+        // A successful response must not leave a hidden reader holding the
+        // slot when the Host checks for idle immediately afterwards. Spawning
+        // preserves cleanup and release even when the caller disconnects.
+        if pinned {
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "workspace Git sample failed");
+            }
+        }
     }
 }
 
@@ -477,10 +392,11 @@ impl ServerHandler for WorkspaceMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
+        let lease = self.workspace_lease()?;
         let mut items =
             vec![Resource::new(GIT_REF_RESOURCE_URI, GIT_REF_RESOURCE_NAME)
                 .with_mime_type("text/plain")];
-        if let Some(provider) = self.resource_provider() {
+        if let Some(provider) = self.provider_for(&lease)? {
             let scanned = tokio::task::spawn_blocking(move || provider.list_resources())
                 .await
                 .map_err(|_| McpError::internal_error("resource scan failed", None))?;
@@ -495,7 +411,8 @@ impl ServerHandler for WorkspaceMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        let templates: Vec<ResourceTemplate> = match self.resource_provider() {
+        let lease = self.workspace_lease()?;
+        let templates: Vec<ResourceTemplate> = match self.provider_for(&lease)? {
             Some(provider) => {
                 tokio::task::spawn_blocking(move || provider.list_resource_templates())
                     .await
@@ -514,12 +431,22 @@ impl ServerHandler for WorkspaceMcpServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        let lease = self.workspace_lease()?;
+        if let Some(view) = target::remote(&lease) {
+            if request.uri == GIT_REF_RESOURCE_URI {
+                return execution_route::git_ref(view, context.ct.clone()).await;
+            }
+        }
         if request.uri.starts_with("peri-output://") {
-            let outputs = Arc::clone(&self.outputs);
+            let state = self.epoch_state(&lease);
             let uri = request.uri.clone();
-            let text = tokio::task::spawn_blocking(move || outputs.read(&uri))
-                .await
-                .map_err(|_| McpError::internal_error("workspace output read failed", None))??;
+            let text = if let Some(view) = target::remote(&lease) {
+                state.outputs.read_remote(view, &uri).await?
+            } else {
+                tokio::task::spawn_blocking(move || state.outputs.read(&uri))
+                    .await
+                    .map_err(|_| McpError::internal_error("workspace output read failed", None))??
+            };
             return Ok(ReadResourceResponse::Complete(
                 rmcp::model::ReadResourceResult::new(vec![ResourceContents::text(
                     text,
@@ -531,12 +458,12 @@ impl ServerHandler for WorkspaceMcpServer {
         if request.uri == GIT_REF_RESOURCE_URI {
             return Ok(ReadResourceResponse::Complete(
                 rmcp::model::ReadResourceResult::new(vec![ResourceContents::text(
-                    self.git.resource_text(),
+                    self.git_state(&lease).resource_text(),
                     GIT_REF_RESOURCE_URI,
                 )]),
             ));
         }
-        let Some(provider) = self.resource_provider() else {
+        let Some(provider) = self.provider_for(&lease)? else {
             return Err(McpError::invalid_params(
                 format!("unknown resource: {}", request.uri),
                 None,
@@ -563,6 +490,48 @@ impl ServerHandler for WorkspaceMcpServer {
         request: CustomRequest,
         context: RequestContext<RoleServer>,
     ) -> Result<CustomResult, McpError> {
+        let lease = self.workspace_lease()?;
+        if request.method == peri_acp_types::workspace_output::STORE_OUTPUT_METHOD {
+            let params = request
+                .params
+                .ok_or_else(|| McpError::invalid_params("output/store requires content", None))?;
+            let input = serde_json::from_value(params)
+                .map_err(|_| McpError::invalid_params("output/store requires content", None))?;
+            let state = self.epoch_state(&lease);
+            if let Some(view) = target::remote(&lease) {
+                return state
+                    .outputs
+                    .store_remote(view, input, context.ct.clone())
+                    .await;
+            }
+            return tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => Err(McpError::internal_error("workspace output store cancelled", None)),
+                result = tokio::task::spawn_blocking(move || state.outputs.store(input)) => {
+                    result.map_err(|_| McpError::internal_error("workspace output persistence failed", None))?
+                },
+            };
+        }
+        if target::remote(&lease).is_some() && self.confined {
+            return Err(McpError::invalid_params(
+                "remote confined reads unavailable",
+                None,
+            ));
+        }
+        if request.method == "workspace/rewindFiles" {
+            // rmcp hoists request `_meta` into the context; the owner scopes the
+            // pre-images recorded by this session's Write/Edit calls.
+            let owner = task_owner_functions::task_owner_from_meta(&context.meta)?;
+            let state = self.epoch_state(&lease);
+            return tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => Err(McpError::internal_error("workspace rewind cancelled", None)),
+                result = crate::file_rewind::rewind_for_workspace(&self.cwd, &state.rewind, owner.as_deref(), request, lease.as_ref()) => result,
+            };
+        }
+        if let Some(view) = target::remote(&lease) {
+            return execution_route::custom(view, request, context.ct.clone()).await;
+        }
         if request.method == crate::image::READ_IMAGE_METHOD {
             let confined = self.confined;
             return tokio::select! {
@@ -579,36 +548,11 @@ impl ServerHandler for WorkspaceMcpServer {
                 result = crate::git_branch::read_branch(&self.cwd) => result,
             };
         }
-        if method == peri_acp_types::workspace_output::STORE_OUTPUT_METHOD {
-            let params = request
-                .params
-                .ok_or_else(|| McpError::invalid_params("output/store requires content", None))?;
-            let input = serde_json::from_value(params)
-                .map_err(|_| McpError::invalid_params("output/store requires content", None))?;
-            let outputs = Arc::clone(&self.outputs);
-            return tokio::select! {
-                biased;
-                _ = context.ct.cancelled() => Err(McpError::internal_error("workspace output store cancelled", None)),
-                result = tokio::task::spawn_blocking(move || outputs.store(input)) => {
-                    result.map_err(|_| McpError::internal_error("workspace output persistence failed", None))?
-                },
-            };
-        }
         if method == "workspace/readText" {
             return tokio::select! {
                 biased;
                 _ = context.ct.cancelled() => Err(McpError::internal_error("workspace read cancelled", None)),
                 result = crate::file_observation::read_text(&self.cwd, request) => result,
-            };
-        }
-        if method == "workspace/rewindFiles" {
-            // rmcp hoists request `_meta` into the context; the owner scopes the
-            // pre-images recorded by this session's Write/Edit calls.
-            let owner = task_owner_functions::task_owner_from_meta(&context.meta)?;
-            return tokio::select! {
-                biased;
-                _ = context.ct.cancelled() => Err(McpError::internal_error("workspace rewind cancelled", None)),
-                result = crate::file_rewind::rewind_files(&self.cwd, &self.rewind_snapshots, owner.as_deref(), request) => result,
             };
         }
         if method == "workspace/readMention" {
@@ -628,7 +572,8 @@ impl ServerHandler for WorkspaceMcpServer {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListSkillsResult, McpError> {
-        let Some(provider) = self.resource_provider() else {
+        let lease = self.workspace_lease()?;
+        let Some(provider) = self.provider_for(&lease)? else {
             return Err(McpError::method_not_found::<ListSkillsRequestMethod>());
         };
         // 首期不分页：provider 对非空 cursor 报 `InvalidUri`，透传即拒绝。
@@ -650,7 +595,8 @@ impl ServerHandler for WorkspaceMcpServer {
         request: GetSkillRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<GetSkillResult, McpError> {
-        let Some(provider) = self.resource_provider() else {
+        let lease = self.workspace_lease()?;
+        let Some(provider) = self.provider_for(&lease)? else {
             return Err(McpError::method_not_found::<GetSkillRequestMethod>());
         };
         let uri = request.uri;
@@ -745,6 +691,34 @@ impl ServerHandler for WorkspaceMcpServer {
         let owner = owner.as_deref();
         let thread_owner = thread_owner.as_deref();
         let confined = self.confined;
+        let lease = if request.name.as_ref() == SHELL_TASK_LIST_TOOL {
+            None
+        } else {
+            self.workspace_lease()?
+        };
+        if let Some(view) = target::remote(&lease) {
+            if confined {
+                return Err(McpError::invalid_params(
+                    "confined tools unavailable on this target",
+                    None,
+                ));
+            }
+            let response = self
+                .call_remote(
+                    view.clone(),
+                    request,
+                    &context,
+                    client_supports_tasks,
+                    owner,
+                    thread_owner,
+                )
+                .await;
+            if matches!(&response, Ok(CallToolResponse::Complete(result)) if result.is_error != Some(true))
+            {
+                self.sample_after_tool(lease).await;
+            }
+            return response;
+        }
         // Rewind images come from the locked Write/Edit transaction itself, so a
         // concurrent writer can never leak into the recorded post image.
         let rewind_tool_call_id =
@@ -760,6 +734,11 @@ impl ServerHandler for WorkspaceMcpServer {
             biased;
             _ = context.ct.cancelled() => (Ok(CallToolResponse::Complete(rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text("Tool execution cancelled.")]))), None),
             captured = crate::filesystem::transaction::capture_committed_image(async {
+                if request.name == "Write" && lease.as_ref().is_some_and(|v| v.epoch != 0) {
+                    let state = self.epoch_state(&lease);
+                    let tool = if confined { &state.confined_write } else { &state.write };
+                    return peri_mcp_common::invoke_tool_call(std::slice::from_ref(tool), &self.cwd, &request).await;
+                }
                 // Host-only query face (design §6): answered here instead of
                 // `tools/list` so the model-facing seven-tool surface stays put.
                 // Legacy instances without task state answer `unknown`, never an
@@ -791,7 +770,7 @@ impl ServerHandler for WorkspaceMcpServer {
                     ));
                 }
                 if request.name.as_ref() == "Bash" && self.shell_tasks.is_some() {
-                    self.call_owned_bash(&request, client_supports_tasks, owner, thread_owner).await
+                    self.call_owned_bash(&request, client_supports_tasks, owner, thread_owner, lease.clone()).await
                 } else {
                     peri_mcp_common::invoke_tool_call(self.tools(), &self.cwd, &request).await
                 }
@@ -807,7 +786,7 @@ impl ServerHandler for WorkspaceMcpServer {
                 (rewind_tool_call_id, rewind_target, committed)
             {
                 if image.path == target {
-                    self.rewind_snapshots.record(
+                    self.epoch_state(&lease).rewind.record(
                         owner,
                         &tool_call_id,
                         crate::rewind_snapshot::Snapshot {
@@ -818,7 +797,9 @@ impl ServerHandler for WorkspaceMcpServer {
                     );
                 }
             }
-            self.spawn_git_sample();
+            if request.name.as_ref() != SHELL_TASK_LIST_TOOL {
+                self.sample_after_tool(lease).await;
+            }
         }
         response
     }

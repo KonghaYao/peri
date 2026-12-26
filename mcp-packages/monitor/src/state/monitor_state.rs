@@ -445,7 +445,17 @@ impl MonitorState {
         request: StartRequest,
         owner: Option<String>,
     ) -> Result<StartedMonitor, MonitorError> {
+        self.start_pinned(request, owner, None).await
+    }
+
+    pub(crate) async fn start_pinned(
+        &self,
+        request: StartRequest,
+        owner: Option<String>,
+        lease: Option<peri_acp_types::workspace_execution::WorkspaceLease>,
+    ) -> Result<StartedMonitor, MonitorError> {
         let resolved = resolve_start(&request, &self.cwd)?;
+        let remote = peri_mcp_common::workspace::remote(&lease).cloned();
 
         // Keep capacity admission and insertion in one synchronous lock scope;
         // simultaneous starts must not each reserve the last free slot.
@@ -462,29 +472,34 @@ impl MonitorState {
         let started_at = peri_time::now_utc_rfc3339();
         let deadline_at = peri_time::format_utc_rfc3339(peri_time::now_wall() + resolved.deadline);
 
-        let mut command = peri_mcp_common::shell::shell_command(&resolved.command, &[]);
-        command
-            .current_dir(&resolved.cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut tree = ProcessTree::try_new().map_err(MonitorError::ProcessTree)?;
-        tree.prepare(&mut command);
-        let mut child = command.spawn().map_err(MonitorError::Spawn)?;
-        if let Err(error) = tree.attach(&child) {
-            tree.terminate();
-            let _ = child.start_kill();
-            return Err(MonitorError::ProcessTree(error));
-        }
-        let stdout = child
-            .stdout
-            .take()
-            .expect("piped monitor stdout is present after spawn");
-        let stderr = child
-            .stderr
-            .take()
-            .expect("piped monitor stderr is present after spawn");
+        let local = if remote.is_none() {
+            let mut command = peri_mcp_common::shell::shell_command(&resolved.command, &[]);
+            command
+                .current_dir(&resolved.cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut tree = ProcessTree::try_new().map_err(MonitorError::ProcessTree)?;
+            tree.prepare(&mut command);
+            let mut child = command.spawn().map_err(MonitorError::Spawn)?;
+            if let Err(error) = tree.attach(&child) {
+                tree.terminate();
+                let _ = child.start_kill();
+                return Err(MonitorError::ProcessTree(error));
+            }
+            let stdout = child
+                .stdout
+                .take()
+                .expect("piped monitor stdout is present after spawn");
+            let stderr = child
+                .stderr
+                .take()
+                .expect("piped monitor stderr is present after spawn");
 
+            Some((child, tree, stdout, stderr))
+        } else {
+            None
+        };
         let task = Arc::new(MonitorTask {
             id: task_id.clone(),
             owner,
@@ -522,7 +537,14 @@ impl MonitorState {
         tasks.insert(task_id.clone(), Arc::clone(&task));
         drop(tasks);
         self.start_maintenance();
-        tokio::spawn(run_task(task, child, tree, stdout, stderr));
+        tokio::spawn(async move {
+            if let Some(view) = remote {
+                super::remote::run(task, view, resolved.command, request.cwd).await;
+            } else if let Some((child, tree, stdout, stderr)) = local {
+                run_task(task, child, tree, stdout, stderr).await;
+            }
+            drop(lease);
+        });
 
         Ok(StartedMonitor {
             task_id,

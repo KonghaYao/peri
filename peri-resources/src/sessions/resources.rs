@@ -61,3 +61,16 @@ mod deployment;
 #[cfg(test)]
 #[path = "resources_test.rs"]
 mod tests;
+
+mod execution;
+
+use std::fmt::{self, Debug, Formatter};
+impl Debug for SessionResourcesImpl {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionResourcesImpl")
+            .field("home", &self.home)
+            .field("lifecycle", &self.lifecycle.state())
+            .finish_non_exhaustive()
+    }
+}

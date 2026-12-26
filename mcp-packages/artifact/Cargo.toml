@@ -7,6 +7,7 @@ description = "Builtin artifact MCP instance for Peri"
 license = "Apache-2.0"
 
 [dependencies]
+peri-acp-types = { path = "../../peri-acp-types" }
 async-trait.workspace = true
 peri-agent = { path = "../../peri-agent" }
 peri-mcp-common = { path = "../common" }
@@ -19,7 +20,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-peri-acp-types = { path = "../../peri-acp-types" }
 rmcp = { workspace = true, features = ["client"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }

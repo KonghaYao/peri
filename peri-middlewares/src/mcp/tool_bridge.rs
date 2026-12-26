@@ -14,6 +14,7 @@ use super::client::{McpClientHandle, McpClientPool};
 
 mod policy_log;
 mod task_start;
+mod workspace_guard;
 use policy_log::{log_tool_policy, TOOL_POLICY_LOG_NAME_LIMIT};
 
 /// MCP 工具调用错误
@@ -408,6 +409,15 @@ impl BaseTool for McpToolBridge {
                     reason: "session MCP task owner unavailable".into(),
                 }) as Box<dyn std::error::Error + Send + Sync>
             })?;
+        // Pin the exact workspace while invoking the bound peer, including
+        // calls routed through ToolInvoke, App callbacks and task promotion.
+        let _workspace = workspace_guard::admit(
+            pool.builtin_instance_context()
+                .and_then(|ctx| ctx.workspace_slot.clone()),
+            self.builtin_mcp_instance(),
+            &self.tool_name,
+            &input,
+        )?;
         let delivery = ctx.task_terminal_delivery.clone();
         // 2. 构建 rmcp 请求参数
         let arguments = input.as_object().cloned().unwrap_or_default();

@@ -616,6 +616,7 @@ fn slot_middleware_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::Hook => "HookMiddleware",
         ChainSlot::Permission => "PermissionMiddleware",
         ChainSlot::AskUser => "HumanInTheLoopMiddleware",
+        ChainSlot::WorkspaceSwitch => "WorkspaceSwitchMiddleware",
         ChainSlot::SubAgent => "SubAgentMiddleware",
         ChainSlot::Mcp => "McpMiddleware",
         ChainSlot::ToolSearch => "ToolSearch",

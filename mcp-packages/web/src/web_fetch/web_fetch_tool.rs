@@ -45,6 +45,7 @@ pub(super) struct TavilyExtractFailure {
 
 /// WebFetch 工具 — 通过 Tavily 兼容 API 抓取 URL 内容
 pub struct WebFetchTool {
+    slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
     /// Tavily 兼容后端根地址（缺省 [`TAVILY_BASE_URL`]；测试可注入本地桩）。
     pub(super) base_url: String,
     /// Bearer 凭据；`None` = 不发送 `Authorization`（缺省行为）。
@@ -63,6 +64,14 @@ impl Debug for WebFetchTool {
 pub(super) const WEB_FETCH_DESCRIPTION: &str = include_str!("../descriptions/web_fetch.md");
 
 impl WebFetchTool {
+    pub(crate) fn with_workspace_slot(
+        mut self,
+        slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
+    ) -> Self {
+        self.slot = slot;
+        self
+    }
+
     /// 默认实例构造：使用编译期默认后端、无凭据。
     #[must_use]
     pub fn new() -> Self {
@@ -84,7 +93,11 @@ impl WebFetchTool {
             .get(ENV_TOKEN)
             .filter(|token| !token.is_empty())
             .cloned();
-        Self { base_url, token }
+        Self {
+            base_url,
+            token,
+            slot: None,
+        }
     }
 
     /// 测试构造：注入端点（本地回环桩），使抓取协议的 200 / 非 2xx 形态可在
@@ -94,6 +107,7 @@ impl WebFetchTool {
         Self {
             base_url: base_url.into(),
             token: None,
+            slot: None,
         }
     }
 }
@@ -108,11 +122,17 @@ impl Default for WebFetchTool {
 /// 1. 先按行数截断（行数超限时触发落盘）
 /// 2. 再按字节数兜底（行数未超限但字节超限时也触发落盘）
 pub(super) fn truncate_content(content: &str, max_lines: usize) -> String {
+    truncate_with_hint(content, max_lines, || {
+        shell::persist_truncated_output(content)
+    })
+}
+
+fn truncate_with_hint(content: &str, max_lines: usize, hint: impl FnOnce() -> String) -> String {
     let lines: Vec<&str> = content.lines().collect();
     if lines.len() > max_lines {
         // 行数超限：head 截断 + 落盘 + 字节兜底检查
         let truncated: String = lines[..max_lines].join("\n");
-        let persist_hint = shell::persist_truncated_output(content);
+        let persist_hint = hint();
         let mut result = format!(
             "{truncated}\n[Content truncated: original had {} lines]{persist_hint}",
             lines.len()
@@ -129,7 +149,7 @@ pub(super) fn truncate_content(content: &str, max_lines: usize) -> String {
     }
     // 行数未超限，检查字节数
     if content.len() > MAX_CONTENT_CHARS {
-        let persist_hint = shell::persist_truncated_output(content);
+        let persist_hint = hint();
         let byte_truncated = async_tasks::truncate_bytes(content, MAX_CONTENT_CHARS);
         return format!(
             "{byte_truncated}\n[Content truncated: exceeds {} byte limit]{persist_hint}",
@@ -203,6 +223,7 @@ impl BaseTool for WebFetchTool {
         input: Value,
         _ctx: peri_agent::tools::ToolContext<'_>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let lease = peri_mcp_common::workspace::acquire(self.slot.as_ref())?;
         let url = input["url"].as_str().ok_or("Missing url parameter")?;
         let parsed_url = parse_allowed_url(url)?;
         let prompt = input["prompt"].as_str();
@@ -263,7 +284,21 @@ impl BaseTool for WebFetchTool {
             ));
         }
 
-        let truncated = truncate_content(raw_content, MAX_CONTENT_LINES);
+        let truncated = if let Some(view) = peri_mcp_common::workspace::remote(&lease) {
+            let hint = if raw_content.len() > MAX_CONTENT_CHARS
+                || raw_content.lines().nth(MAX_CONTENT_LINES).is_some()
+            {
+                match peri_mcp_common::workspace::persist(view, raw_content).await {
+                    Ok(path) => format!("\nFull output saved to {path}"),
+                    Err(error) => format!("\nFull output not saved in this workspace ({error})."),
+                }
+            } else {
+                String::new()
+            };
+            truncate_with_hint(raw_content, MAX_CONTENT_LINES, || hint)
+        } else {
+            truncate_content(raw_content, MAX_CONTENT_LINES)
+        };
 
         let result = match prompt {
             Some(p) => format!("{WEB_CREDIBILITY_WARNING}Prompt: {p}\n\n{truncated}"),

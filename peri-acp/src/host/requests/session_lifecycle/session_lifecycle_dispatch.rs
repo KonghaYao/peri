@@ -178,7 +178,7 @@ pub(crate) async fn handle_new(
     // 一次，发布段消费同一个准备对象。
     let mut prepared =
         super::super::super::prepared::PreparedSessionInputs::prepare_new_deferred(cfg, &cwd)?;
-
+    prepared.workspace_root = Some(workspace.root.clone());
     prepared.agent_instructions = agent_instructions;
     prepared.session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
     prepared.reserved_session_id = reserved_session_id;
@@ -735,7 +735,7 @@ pub(crate) async fn handle_fork(
         cwd,
         fork_source.frozen.as_str(),
     )?;
-
+    prepared.workspace_root = Some(workspace.root.clone());
     prepared.session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
     let frozen_data = prepared
         .frozen

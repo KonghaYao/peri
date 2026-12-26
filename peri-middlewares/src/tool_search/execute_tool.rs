@@ -197,6 +197,14 @@ impl BaseTool for ExecuteExtraTool {
                 .map_err(|error| error.to_string())?
         };
 
+        // The model dispatcher rejects a wrapped proposal before policy.
+        // Also close this direct-map path, which has no batch commit hook.
+        if tool
+            .name()
+            .eq_ignore_ascii_case(peri_acp_types::meta_harness::RESTART_WORKSPACE_TOOL)
+        {
+            return Err("RestartWorkspace must be called directly".into());
+        }
         let result = tool.invoke(params, ctx).await?;
         Ok(result)
     }

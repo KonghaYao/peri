@@ -54,6 +54,13 @@ pub(super) async fn handle_prepared_user_input(
     transport: &Arc<dyn AcpTransport>,
 ) -> Result<Value, AcpError> {
     let session_id = negotiated_session_id(params, cfg)?;
+    let _workspace = cfg
+        .mcp_pool
+        .as_ref()
+        .and_then(|pool| pool.workspace_slot())
+        .map(|slot| slot.try_acquire())
+        .transpose()
+        .map_err(super::super::workspace::workspace_error)?;
     let mailbox = super::super::user_input::ensure_mailbox(session_id, cfg, transport).await?;
     let receipt = match method {
         "session/input/enqueue" => {

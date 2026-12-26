@@ -88,6 +88,7 @@ declare_owners! {
     Hook("HookMiddleware", false, false) [] {},
     Permission("PermissionMiddleware", false, true) [] { APPROVAL("10_hitl", Uncached, 3) },
     AskUser("HumanInTheLoopMiddleware", false, true) ["AskUserQuestion"] { ASK_USER("12_ask_user", Uncached, 5) },
+    WorkspaceSwitch("WorkspaceSwitchMiddleware", false, false) ["RestartWorkspace"] {},
     SubAgent("SubAgentMiddleware", false, false) ["Agent","AgentResult"] { SUBAGENT("11_subagent", Uncached, 4) },
     Mcp("McpMiddleware", true, true) ["DiscoverMCP","mcp_read_resource"] {},
     // ToolSearch 一词同时是 middleware 关闭键与搜索工具名（一个词两层身份）；
@@ -95,6 +96,8 @@ declare_owners! {
     ToolSearch("ToolSearch", true, false) ["ToolSearch","ToolInvoke"] {},
     Goal("GoalMiddleware", false, false) ["goal"] {},
 }
+
+pub const RESTART_WORKSPACE_TOOL: &str = ChainSlot::WorkspaceSwitch.tool_names()[0];
 
 impl ChainSlot {
     pub fn enabled(self, disabled: &HashSet<String>) -> bool {

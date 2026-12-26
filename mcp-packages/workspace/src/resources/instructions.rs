@@ -36,7 +36,7 @@ pub(crate) const MAIN_CANDIDATES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", ".claud
 /// 本地叠加文档。
 pub(crate) const LOCAL_FILE: &str = "CLAUDE.local.md";
 /// `@import` 递归深度上限（与既有 `read_frozen_content` 的 `3` 同值）。
-const IMPORT_DEPTH: u32 = 3;
+pub(crate) const IMPORT_DEPTH: u32 = 3;
 
 /// 已解析的指令文档。
 #[derive(Debug, Clone)]
@@ -145,6 +145,30 @@ fn scan_at(
         .map_err(instruction_resource_error)?;
     let local =
         scan_local(cwd, scope_canonical, budget, rules).map_err(instruction_resource_error)?;
+    Ok(build_bundle(main, local, selected, imports))
+}
+
+// A pinned remote view never re-scans the host at resources/list or read time.
+// Only content digests and relative labels are published, not an invented path.
+pub(super) fn from_snapshot(
+    view: &workspace_resources::ProjectInstructionSnapshot,
+) -> InstructionBundle {
+    let doc = |text: &String, label: &str| InstructionDoc {
+        digest: workspace_resources::digest_bytes(text.as_bytes()),
+        text: text.clone(),
+        source_label: label.into(),
+    };
+    let main = view.main.as_ref().map(|text| doc(text, "main"));
+    let local = view.local.as_ref().map(|text| doc(text, LOCAL_FILE));
+    build_bundle(main, local, None, vec![])
+}
+
+fn build_bundle(
+    main: Option<InstructionDoc>,
+    local: Option<InstructionDoc>,
+    selected: Option<String>,
+    imports: Vec<ImportRecord>,
+) -> InstructionBundle {
     let index = InstructionIndex {
         scope: "workspace",
         candidates: MAIN_CANDIDATES.to_vec(),
@@ -166,7 +190,7 @@ fn scan_at(
         imports,
     };
 
-    Ok(InstructionBundle { main, local, index })
+    InstructionBundle { main, local, index }
 }
 
 #[derive(Clone, Copy)]
@@ -195,7 +219,7 @@ fn instruction_resource_error(failure: ReadFailure) -> ResourceError {
 
 /// main 候选排除判定（与迁移前宿主 `find_file` 的 glob 口径逐字一致：对候选的
 /// 绝对路径字符串应用 `glob::Pattern`；非法 pattern 视为不匹配）。
-fn is_excluded(path: &Path, excludes: &[String]) -> bool {
+pub(crate) fn is_excluded(path: &Path, excludes: &[String]) -> bool {
     if excludes.is_empty() {
         return false;
     }
@@ -493,7 +517,7 @@ fn same_file_revision(opened: &std::fs::Metadata, latest: &std::fs::Metadata) ->
 
 /// 最终文本预算（M9）：超限时保留有界前缀 + 显式截断说明（不先生成巨串再截，
 /// 也不无标记裁掉内容）。
-fn bound_final_text(text: String, budget: &ResourceBudget) -> String {
+pub(crate) fn bound_final_text(text: String, budget: &ResourceBudget) -> String {
     let limit = budget.max_instruction_text_bytes;
     if text.len() <= limit {
         return text;

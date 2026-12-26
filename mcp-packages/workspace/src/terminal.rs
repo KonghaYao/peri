@@ -30,6 +30,7 @@ mod bash_tool;
 use bash_tool::background_cleanup_hint;
 #[cfg(test)]
 use bash_tool::foreground_timeout_note;
+pub(crate) use bash_tool::merge_output;
 #[cfg(test)]
 use bash_tool::truncate_output;
 pub use bash_tool::BashTool;

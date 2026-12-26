@@ -32,8 +32,17 @@ impl ArtifactMcpServer {
     /// MCP 实例环境在构造时冻结，连接重建时由调用方再次提供。
     #[must_use]
     pub fn with_instance_env(cwd: &Path, env: &std::collections::HashMap<String, String>) -> Self {
+        Self::with_execution(cwd, env, None)
+    }
+
+    #[must_use]
+    pub fn with_execution(
+        cwd: &Path,
+        env: &std::collections::HashMap<String, String>,
+        slot: Option<peri_acp_types::workspace_execution::WorkspaceSlot>,
+    ) -> Self {
         let cwd = cwd.to_string_lossy().into_owned();
-        let tool = ArtifactTool::with_instance_env(cwd.clone(), env);
+        let tool = ArtifactTool::with_instance_env(cwd.clone(), env).with_workspace_slot(slot);
         Self {
             tools: vec![Arc::new(tool)],
             cwd,

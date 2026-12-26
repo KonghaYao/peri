@@ -59,6 +59,7 @@ fn project_session_boundary_inner(
     // 上传图片只在进程内驻留：会话边界清空仓库与编码缓存，避免跨会话泄漏。
     crate::kit::image_view::release_all_uploads();
     crate::kit::quest::reset();
+    crate::kit::workspace_switch::reset();
 
     #[cfg(test)]
     run_boundary_probe();

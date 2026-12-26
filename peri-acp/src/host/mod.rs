@@ -38,6 +38,7 @@ mod workspace;
 mod workspace_interaction;
 mod workspace_resources;
 pub use lifecycle::{spawn_acp_server, AcpHostHandle, AcpHostShutdownReport};
+pub use workspace_resources::has_workspace_mentions;
 // 关闭报告的遥测载荷：`AcpHostShutdownReport::TelemetryFailed` 携带的终态与计数快照。
 // 部署面（TUI）必须能命名它们，才能把「遥测未收敛」与业务失败分开，而调用方不该为此
 // 直依赖 peri-controller / langfuse-client（同 `lib.rs` 的 LangfuseSessionLike re-export）。

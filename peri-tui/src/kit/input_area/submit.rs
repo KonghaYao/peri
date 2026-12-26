@@ -271,6 +271,10 @@ fn route_text(
 /// 同路，否则两条提交路径会各自漂移（附件消费、steer 阻断、历史记录任一处
 /// 不一致都会变成静默行为差异）。
 pub(super) fn commit_input(state: State<TextAreaState>) {
+    if crate::kit::workspace_switch::input_blocked() {
+        crate::kit::workspace_switch::notify(i18n::tr("workspace-input-blocked"));
+        return;
+    }
     if quest::session_active() && quest::reply_switching() {
         return;
     }

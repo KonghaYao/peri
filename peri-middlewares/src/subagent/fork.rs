@@ -51,7 +51,7 @@ pub const CHILD_ABSENT_BUILTIN_INSTANCES: [&str; 2] = ["cron", "workflow"];
 
 /// 子 Agent 继承策略（**单一权威**，与 `subagent/tool/descriptions/agent.md`
 /// 的继承声明同一契约）：父工具集中这些扩展面不进入子执行——
-/// 父级 `Agent`（lead 另行绑定一跳工具）、`AskUserQuestion`（子链无提问持有者，与子能力投影
+/// 父级 `Agent`（lead 另行绑定一跳工具）、`RestartWorkspace`、`AskUserQuestion`（子链无提问持有者，与子能力投影
 /// `subagent_chain_capabilities` 的 ask_user=false 一致）、builtin `cron` 与
 /// `workflow` 实例的全部工具（P5：workflow 的排除按实例身份整体处理）。
 ///
@@ -68,6 +68,9 @@ pub fn child_inheritance_filter() -> peri_agent::session::tool_catalog::ToolFilt
     std::sync::Arc::new(|tool: &dyn BaseTool| {
         let excluded = tool.name() == TOOL_AGENT
             || tool.name() == TOOL_ASK_USER
+            || tool
+                .name()
+                .eq_ignore_ascii_case(peri_acp_types::meta_harness::RESTART_WORKSPACE_TOOL)
             || tool.builtin_mcp_instance().is_some_and(|instance| {
                 if peri_acp_types::builtin_mcp::is_v5_server_name(instance) {
                     // 单出口按工具所属能力排除（不按出口名整体排除）。

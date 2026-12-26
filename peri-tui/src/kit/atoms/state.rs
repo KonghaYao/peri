@@ -56,6 +56,7 @@ pub enum PopupKind {
     Download,
     /// 状态栏模型段点击弹出的 alias 快速切换弹窗
     ModelQuickSwitch,
+    WorkspaceSwitch,
 }
 
 pub type Handle<T> = AtomState<T>;

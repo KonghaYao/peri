@@ -4,6 +4,13 @@
 //! （扫描与正文读取在 provider 侧）。两个 project Agent 根的顺序即优先级
 //! （`.claude/agents` 先、`{cwd}/agents` 后，F4）。
 
+/// Does the draft contain file references the next prompt would resolve?
+/// Keep the parser shared with the host and leave the editor's text untouched.
+#[must_use]
+pub fn has_workspace_mentions(draft: &str) -> bool {
+    !peri_middlewares::at_mention::extract_at_mentions(draft).is_empty()
+}
+
 /// W4b 技能资源输入装配（F11/F12 适配器 → provider 输入位）。
 ///
 /// 只做「根解析 + scope 映射 + 关闭位投影」：不读技能内容、不扫描目录

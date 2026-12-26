@@ -1,4 +1,6 @@
 use super::{json, ArtifactClient, BaseTool, Path, Value};
+use peri_acp_types::workspace_execution::WorkspaceSlot;
+use peri_mcp_common::workspace;
 
 pub(super) const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
@@ -13,11 +15,17 @@ pub(super) const ALLOWED_EXTENSIONS: &[&str] = &["html", "htm", "md"];
 /// 本结构体只提供工具核心。
 #[derive(Debug)]
 pub struct ArtifactTool {
+    slot: Option<WorkspaceSlot>,
     pub(super) cwd: String,
     pub(super) client: ArtifactClient,
 }
 
 impl ArtifactTool {
+    pub(crate) fn with_workspace_slot(mut self, slot: Option<WorkspaceSlot>) -> Self {
+        self.slot = slot;
+        self
+    }
+
     #[must_use]
     pub fn new(cwd: String) -> Self {
         Self::with_instance_env(cwd, &std::collections::HashMap::new())
@@ -27,6 +35,7 @@ impl ArtifactTool {
     pub fn with_instance_env(cwd: String, env: &std::collections::HashMap<String, String>) -> Self {
         Self {
             cwd,
+            slot: None,
             client: ArtifactClient::from_instance_env(env),
         }
     }
@@ -35,7 +44,11 @@ impl ArtifactTool {
     /// 形态可在无网络条件下覆盖；生产路径只经 [`Self::new`]。
     #[cfg(test)]
     pub(crate) fn with_client_for_test(cwd: String, client: ArtifactClient) -> Self {
-        Self { cwd, client }
+        Self {
+            cwd,
+            client,
+            slot: None,
+        }
     }
 
     pub(super) fn resolve_path(&self, file_path: &str) -> Result<std::path::PathBuf, String> {
@@ -56,6 +69,24 @@ impl ArtifactTool {
             return Err(format!("Not a file: {}", path.display()));
         }
 
+        Self::validate_extension(path)?;
+
+        // 检查大小
+        let size = match std::fs::metadata(path) {
+            Ok(m) => m.len(),
+            Err(e) => return Err(format!("Cannot read file metadata: {}", e)),
+        };
+        if size > MAX_FILE_SIZE {
+            return Err(format!(
+                "File too large: {} bytes (max: {} bytes / 10MB)",
+                size, MAX_FILE_SIZE
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn validate_extension(path: &Path) -> Result<(), String> {
         // 检查扩展名
         let ext = path
             .extension()
@@ -70,18 +101,6 @@ impl ArtifactTool {
                     path.display()
                 ));
             }
-        }
-
-        // 检查大小
-        let size = match std::fs::metadata(path) {
-            Ok(m) => m.len(),
-            Err(e) => return Err(format!("Cannot read file metadata: {}", e)),
-        };
-        if size > MAX_FILE_SIZE {
-            return Err(format!(
-                "File too large: {} bytes (max: {} bytes / 10MB)",
-                size, MAX_FILE_SIZE
-            ));
         }
 
         Ok(())
@@ -172,14 +191,19 @@ impl BaseTool for ArtifactTool {
             .ok_or("Missing required parameter: file_path")?;
         let ttl = input["ttl"].as_str().unwrap_or("7d");
 
-        let resolved = self.resolve_path(file_path)?;
-        self.validate_file(&resolved)?;
-
-        let raw_content = std::fs::read_to_string(&resolved)
-            .map_err(|e| format!("Failed to read file {}: {}", resolved.display(), e))?;
+        let lease = workspace::acquire(self.slot.as_ref())?;
+        let raw_content = if let Some(view) = workspace::remote(&lease) {
+            Self::validate_extension(Path::new(file_path))?;
+            workspace::read_text(view, file_path, MAX_FILE_SIZE as usize).await?
+        } else {
+            let resolved = self.resolve_path(file_path)?;
+            self.validate_file(&resolved)?;
+            std::fs::read_to_string(&resolved)
+                .map_err(|e| format!("Failed to read file {}: {}", resolved.display(), e))?
+        };
 
         // .md 文件转换为 HTML 后再上传；.html/.htm 直接上传
-        let content = if Self::is_markdown(&resolved) {
+        let content = if Self::is_markdown(Path::new(file_path)) {
             Self::md_to_html(&raw_content)
         } else {
             raw_content

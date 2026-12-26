@@ -118,6 +118,7 @@ pub(crate) enum SourceRef {
 /// 本地 URL/路径解析：`file://` 去 scheme，相对路径按进程 cwd 拼接。
 /// 不做 canonicalize（请求线程内的读取会以 fd 为准）。
 pub(crate) fn resolve_local_path(source: &str) -> Option<PathBuf> {
+    crate::kit::workspace_switch::with_local_epoch(|epoch| epoch)?;
     let source = source.trim();
     if source.is_empty() || classify_url(source) != UrlKind::Local {
         return None;
