@@ -40,6 +40,60 @@ pub enum OfficialSessionItem {
     },
 }
 
+impl OfficialSessionItem {
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Message { id, .. } => id.as_deref(),
+            Self::Reasoning { id, .. }
+            | Self::FunctionCall { id, .. }
+            | Self::FunctionCallOutput { id, .. } => Some(id),
+        }
+    }
+
+    #[must_use]
+    pub fn turn_id(&self) -> &str {
+        match self {
+            Self::Message { turn_id, .. }
+            | Self::Reasoning { turn_id, .. }
+            | Self::FunctionCall { turn_id, .. }
+            | Self::FunctionCallOutput { turn_id, .. } => turn_id,
+        }
+    }
+}
+
+/// Scoped history is an SDK item page. Session-wide raw frames and sequence
+/// cursors must never cross a turn or subagent boundary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OfficialItemPage {
+    pub object: String,
+    pub data: Vec<OfficialSessionItem>,
+    pub first_id: Option<String>,
+    pub last_id: Option<String>,
+    pub has_more: bool,
+}
+
+impl OfficialItemPage {
+    #[must_use]
+    pub fn from_rows(mut data: Vec<OfficialSessionItem>, limit: usize) -> Self {
+        let has_more = data.len() > limit;
+        data.truncate(limit);
+        Self {
+            object: "list".to_owned(),
+            first_id: data
+                .first()
+                .and_then(OfficialSessionItem::id)
+                .map(str::to_owned),
+            last_id: data
+                .last()
+                .and_then(OfficialSessionItem::id)
+                .map(str::to_owned),
+            data,
+            has_more,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageRole {

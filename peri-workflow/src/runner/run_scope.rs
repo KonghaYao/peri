@@ -31,6 +31,10 @@ impl RunScope {
         self.cancelled.cancel();
     }
 
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.is_cancelled()
+    }
+
     pub(super) async fn drain(&self) {
         self.cancel();
         self.tasks.close();

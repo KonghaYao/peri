@@ -96,9 +96,11 @@ impl Serialize for SubagentPage {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut page = serializer.serialize_struct("SubagentPage", 5)?;
+        let mut page = serializer.serialize_struct("SubagentPage", 7)?;
         page.serialize_field("object", &self.object)?;
         page.serialize_field("data", &self.data)?;
+        page.serialize_field("first_id", &self.data.first().map(|row| &row.id))?;
+        page.serialize_field("last_id", &self.data.last().map(|row| &row.id))?;
         page.serialize_field("has_more", &self.has_more)?;
         page.serialize_field("hasMore", &self.has_more)?;
         page.serialize_field("nextCursor", &self.next_cursor)?;

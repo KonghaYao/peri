@@ -24,9 +24,9 @@
 // `output_text`, `turn.completed`, `agent.session.idle`. A deterministic
 // `agent.session.input.cancel` probe against a slow stub stream asserts that the
 // cancellation request is accepted and the stream still reaches a terminal
-// without throwing. Cancellation is folded into
-// `turn.completed(status="cancelled")` by contract; the real host behavior is
-// recorded under `differences` instead of being asserted as cancelled.
+// without throwing. A cancelled turn must emit `turn.cancelled`. If the
+// host finishes before the cancellation takes effect, the race is recorded
+// under `differences`.
 //
 // Requirements (no dependency is vendored in this repository):
 //   npm install --prefix /tmp/peri-s9a1-sdk openai@7.73.0

@@ -132,11 +132,13 @@ async fn failed_queued_cancellation_cannot_acknowledge_an_executable_turn() {
     let mut cancel = steer_submission("cancel-retry", "cancel");
     cancel.kind = InputKind::Control;
     cancel.mode = InputMode::Turn;
+    let mut events = f.log.channel().subscribe();
     f.store.fail_next_terminal_writes(1);
     f.service
         .accept_input(&id, cancel.clone())
         .await
         .expect_err("the durable cancellation failed");
+    assert!(events.try_recv().is_err(), "no uncommitted cancellation");
     assert!(f.log.has_open_turn());
     assert!(f
         .store

@@ -68,6 +68,14 @@ pub trait SessionCommands: Send + Sync {
         window: SubagentsWindow,
     ) -> Result<SubagentPage, SwarmError>;
 
+    async fn read_history(
+        &self,
+        _id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        Err(SwarmError::unsupported_resource(query.resource()))
+    }
+
     async fn get_subagent(
         &self,
         id: &LogicalId,
@@ -164,6 +172,14 @@ impl<T: SessionCommands + ?Sized> SessionCommands for Arc<T> {
         window: SubagentsWindow,
     ) -> Result<SubagentPage, SwarmError> {
         (**self).list_subagents(id, window).await
+    }
+
+    async fn read_history(
+        &self,
+        id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        (**self).read_history(id, query).await
     }
 
     async fn get_subagent(

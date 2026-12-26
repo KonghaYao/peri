@@ -113,6 +113,47 @@ fn validate_after(after: Option<&str>) -> Result<(), SwarmError> {
     Ok(())
 }
 
+/// Shared public-id cursor for registry resources and scoped history.
+pub(crate) fn resource_window(
+    uri: &Uri,
+    max_limit: u32,
+) -> Result<crate::domain::ResourceWindow, SwarmError> {
+    use crate::domain::ResourceWindow;
+    let mut fields = query_fields(uri)?;
+    let after = fields.remove("after").filter(|value| !value.is_empty());
+    validate_after(after.as_deref())?;
+    let order = fields
+        .get("order")
+        .map(|value| ItemOrder::parse(value))
+        .transpose()?
+        .unwrap_or(ItemOrder::Desc);
+    let limit = match fields.get("limit") {
+        None => ResourceWindow::DEFAULT_LIMIT,
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|limit| (1..=max_limit).contains(limit))
+            .ok_or_else(|| {
+                SwarmError::invalid_query(format!("limit must be within 1..={max_limit}"))
+                    .with_details(json!({ "field": "limit" }))
+            })?,
+    };
+    if let Some(other) = fields
+        .keys()
+        .find(|key| !matches!(key.as_str(), "limit" | "order"))
+    {
+        return Err(
+            SwarmError::invalid_query(format!("unknown query parameter `{other}`"))
+                .with_details(json!({ "field": other })),
+        );
+    }
+    Ok(ResourceWindow {
+        order,
+        after,
+        limit,
+    })
+}
+
 pub fn resolve_items_window(query: &ItemsQuery) -> Result<ItemsWindow, SwarmError> {
     validate_after(query.after.as_deref())?;
     let after_text = query.after.as_deref();
@@ -165,6 +206,12 @@ pub fn resolve_sessions_window(query: &SessionsQuery) -> Result<SessionsWindow, 
             }
             "order" => order = Some(value.clone()),
             "agent_id" => agent_id = Some(value.clone()),
+            "fleet_id" => {
+                return Err(SwarmError::unsupported_contract_field(
+                    "fleet_id",
+                    "fleets_unavailable",
+                ))
+            }
             other => {
                 let Some(key) = other
                     .strip_prefix("metadata[")

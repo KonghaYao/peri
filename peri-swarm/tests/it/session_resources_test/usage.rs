@@ -316,28 +316,13 @@ async fn unmappable_official_resources_return_gateway_json_404() {
         ),
         (
             Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/items",
-            "sessions.subagents.items",
+            "/v1/agents/sessions/traces/outcomes/y/evaluations",
+            "sessions.outcomes.evaluations",
         ),
         (
             Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/turns",
-            "sessions.subagents.turns",
-        ),
-        (
-            Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/turns/turn_1",
-            "sessions.subagents.turns",
-        ),
-        (
-            Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/turns/turn_1/items",
-            "sessions.subagents.turns.items",
-        ),
-        (
-            Method::GET,
-            "/v1/agents/sessions/agent-x/turns/turn_1/items",
-            "sessions.turns.items",
+            "/v1/agents/sessions/x/outcomes/y/evaluations/z",
+            "sessions.outcomes.evaluations",
         ),
     ];
     for (method, path, resource) in cases {

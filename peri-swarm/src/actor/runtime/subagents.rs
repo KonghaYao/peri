@@ -21,6 +21,9 @@ use uuid::Uuid;
 use super::session_open::open_resources;
 use crate::domain::{SubagentRecord, SwarmError};
 
+mod history;
+pub(crate) use history::history_from;
+
 /// Lazily opened read-only session-store handle for subagent reads.
 pub(crate) struct SubagentReader {
     session_store: SessionStoreDeployment,
@@ -43,22 +46,16 @@ impl SubagentReader {
         }
     }
 
-    /// Whole root tree as neutral records, root excluded.
-    ///
-    /// A failed open or read is an upstream failure the caller maps to
-    /// `502 upstream_unavailable`; an empty tree is a successful empty list.
-    pub(crate) async fn records(
-        &self,
-        root_thread_id: &str,
-    ) -> Result<Vec<SubagentRecord>, SwarmError> {
+    /// Serialize the lazy open only. Readers from different sessions share the
+    /// facade and may page their histories independently.
+    pub(crate) async fn resources(&self) -> Result<Arc<dyn SessionResources>, SwarmError> {
         let mut cached = self.resources.lock().await;
         if let Some(resources) = cached.as_ref() {
-            return records_from(resources.as_ref(), root_thread_id).await;
+            return Ok(Arc::clone(resources));
         }
         let resources = self.open_read_only().await?;
-        let records = records_from(resources.as_ref(), root_thread_id).await?;
-        *cached = Some(resources);
-        Ok(records)
+        *cached = Some(Arc::clone(&resources));
+        Ok(resources)
     }
 
     async fn open_read_only(&self) -> Result<Arc<dyn SessionResources>, SwarmError> {
@@ -78,18 +75,26 @@ pub(crate) async fn records_from(
     resources: &dyn SessionResources,
     root_thread_id: &str,
 ) -> Result<Vec<SubagentRecord>, SwarmError> {
-    let tree = resources
+    Ok(children_from(resources, root_thread_id)
+        .await?
+        .into_iter()
+        .map(record_from_meta)
+        .collect())
+}
+
+async fn children_from(
+    resources: &dyn SessionResources,
+    root_thread_id: &str,
+) -> Result<Vec<ThreadMeta>, SwarmError> {
+    let mut tree = resources
         .list_session_tree(&root_thread_id.to_owned())
         .await
         .map_err(|error| {
             tracing::warn!(error = %error, "subagent session tree read failed");
-            SwarmError::upstream_unavailable("subagent_sessions")
+            SwarmError::upstream_unavailable("subagent_sessions").with_source(error)
         })?;
-    Ok(tree
-        .into_iter()
-        .filter(|meta| meta.id != root_thread_id)
-        .map(record_from_meta)
-        .collect())
+    tree.retain(|meta| meta.id != root_thread_id);
+    Ok(tree)
 }
 
 fn record_from_meta(meta: ThreadMeta) -> SubagentRecord {

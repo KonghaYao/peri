@@ -27,7 +27,7 @@ pub(super) const WORKFLOW_BUILD_ID: &str = "@peri-code/workflow@0.3.0";
 /// 与本地构建产物（`bun run build` 的构建产出，不入库）一致：bundle 变化时必须重新
 /// 发布并同步本常量；仓库内不保存该产物，任何代码/测试都不读取工作树 dist。
 const WORKFLOW_ENTRY_SHA256: &str =
-    "31fd86beccaf7d7a9246062dd78361330db76455af66e20d7095b1260c6059ca";
+    "c61e0fc3ebf9fb8817240e2262df760b2412a82028f7ff0a0d4386ce813880e5";
 
 /// 随包 sidecar 目录（相对可执行文件所在目录）。
 const SIDECAR_RELATIVE_DIR: &str = "peri-resources/workflow";

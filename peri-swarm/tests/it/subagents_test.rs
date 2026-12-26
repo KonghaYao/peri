@@ -1,10 +1,10 @@
-//! `sessions.subagents.list/retrieve` against a real Peri SQLite session store.
+//! `sessions.subagents` against a real Peri SQLite session store.
 //!
 //! The fixture writes a root tree through the real `Resources` facade
 //! (`create_session` / `save_child` / `update_session_meta`), seeds the Swarm
 //! row with its root identity, and then drives the real axum router over an
 //! `AcpSwarmService`. No ACP host is spawned: these routes only read persisted
-//! child-thread metadata.
+//! child-thread metadata and own history.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,10 +13,12 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
+use peri_acp_types::messages::{BaseMessage, ContentBlock};
 use peri_acp_types::session_resources::{
     ChildSnapshot, FrozenSnapshotBytes, FrozenState, NewSession, NewSessionMeta, SessionMetaPatch,
     SessionResources, SessionStoreShutdownPort,
 };
+use peri_acp_types::store::{InheritedContext, PersistedPayload};
 use peri_acp_types::thread::AgentStatus;
 use peri_acp_types::workspace::{ResolvedWorkspace, SessionBinding};
 use peri_resources::Resources;
@@ -161,7 +163,12 @@ async fn save_child(
             target,
             parent_id: parent.to_owned(),
             root_id: root.to_owned(),
-            inherited: Default::default(),
+            inherited: InheritedContext {
+                payloads: vec![PersistedPayload::Message(BaseMessage::human(
+                    "private parent",
+                ))],
+                flags: HashMap::new(),
+            },
         })
         .await
         .expect("save child");
@@ -197,6 +204,16 @@ async fn seed_session(
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_history(HistorySeed::Empty).await
+}
+
+enum HistorySeed {
+    Empty,
+    Conversation,
+    Oversized,
+}
+
+async fn fixture_with_history(seed: HistorySeed) -> Fixture {
     let repo = repository();
     let workspace_root = tempfile::tempdir().expect("workspace root");
     let db = tempfile::tempdir().expect("session store");
@@ -246,6 +263,57 @@ async fn fixture() -> Fixture {
         &workspace,
     )
     .await;
+    if matches!(seed, HistorySeed::Conversation) {
+        let mut rows = vec![
+            BaseMessage::human("<fork_directive>\nprivate rules</fork_directive>\n\nfirst"),
+            BaseMessage::ai_from_blocks(vec![
+                ContentBlock::text("checking"),
+                ContentBlock::reasoning("private reasoning"),
+                ContentBlock::tool_use("call", "example", json!({"private": "arguments"})),
+            ]),
+            BaseMessage::tool_result("call", "private tool result"),
+        ];
+        // At least one storage page is all non-displayable rows.
+        rows.extend((0..200).map(|_| BaseMessage::system("private identity")));
+        rows.extend([
+            BaseMessage::ai("first reply"),
+            BaseMessage::human("second<system-reminder>private reminder</system-reminder>"),
+            BaseMessage::human(format!(
+                "{}\nprivate summary",
+                peri_acp_types::compact::CONTINUATION_HINT
+            )),
+            BaseMessage::human("[Harness hard memory: private runtime state]"),
+            BaseMessage::ai("second reply"),
+        ]);
+        facade
+            .append_history(
+                &CLOSED.to_owned(),
+                &rows
+                    .into_iter()
+                    .map(PersistedPayload::Message)
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .expect("closed history");
+        facade
+            .append_history(
+                &NESTED.to_owned(),
+                &[PersistedPayload::Message(BaseMessage::human("nested"))],
+            )
+            .await
+            .expect("nested history");
+    } else if matches!(seed, HistorySeed::Oversized) {
+        facade
+            .append_history(
+                &DIRECT.to_owned(),
+                &[
+                    PersistedPayload::Message(BaseMessage::human("x".repeat(8 * 1024 * 1024))),
+                    PersistedPayload::Message(BaseMessage::ai("latest")),
+                ],
+            )
+            .await
+            .expect("oversized history");
+    }
     facade
         .update_session_meta(
             &CLOSED.to_owned(),
@@ -332,11 +400,17 @@ fn request(method: Method, uri: &str, token: Option<&str>) -> Request<Body> {
 }
 
 async fn get(router: &Router, uri: &str) -> (StatusCode, Value) {
-    let response = router
-        .clone()
-        .oneshot(request(Method::GET, uri, Some(TOKEN)))
-        .await
-        .expect("response");
+    // A 100-row page exceeds the SQLite worker's command queue. A lost
+    // handle handoff must fail this regression instead of hanging the suite.
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        router
+            .clone()
+            .oneshot(request(Method::GET, uri, Some(TOKEN))),
+    )
+    .await
+    .expect("subagent read stalled")
+    .expect("response");
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -538,11 +612,18 @@ async fn subagents_unknown_session_and_cross_session_are_404() {
 }
 
 #[tokio::test]
-async fn subagents_routes_require_bearer_and_unimplemented_children_stay_404() {
+async fn subagent_history_requires_bearer_and_rejects_foreign_threads() {
     let fixture = fixture().await;
     let base = format!("/v1/agents/sessions/{LOGICAL}/subagents");
 
-    for uri in [base.clone(), format!("{base}/{DIRECT}")] {
+    for uri in [
+        base.clone(),
+        format!("{base}/{DIRECT}"),
+        format!("{base}/{DIRECT}/items"),
+        format!("{base}/{DIRECT}/turns"),
+        format!("{base}/{DIRECT}/turns/turn_1"),
+        format!("{base}/{DIRECT}/turns/turn_1/items"),
+    ] {
         let response = fixture
             .router
             .clone()
@@ -556,26 +637,22 @@ async fn subagents_routes_require_bearer_and_unimplemented_children_stay_404() {
         );
     }
 
-    for (uri, resource) in [
-        (format!("{base}/{DIRECT}/items"), "sessions.subagents.items"),
-        (format!("{base}/{DIRECT}/turns"), "sessions.subagents.turns"),
-        (
-            format!("{base}/{DIRECT}/turns/turn_1"),
-            "sessions.subagents.turns",
-        ),
-        (
-            format!("{base}/{DIRECT}/turns/turn_1/items"),
-            "sessions.subagents.turns.items",
-        ),
-    ] {
-        let (status, error) = get(&fixture.router, &uri).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {error}");
-        assert_eq!(
-            error["error"]["code"],
-            json!("unsupported_contract"),
-            "{uri}"
-        );
-        assert_eq!(error["error"]["details"]["resource"], json!(resource));
+    for route in ["items", "turns", "turns/turn_1", "turns/turn_1/items"] {
+        for child in [ROOT, OTHER_CHILD, "unknown"] {
+            let uri = format!("{base}/{child}/{route}");
+            let (status, error) = get(&fixture.router, &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {error}");
+            assert_eq!(error["error"]["code"], json!("unknown_agent"));
+        }
+    }
+    for route in ["items", "turns"] {
+        let uri = format!("{base}/{DIRECT}/{route}");
+        let (status, page) = get(&fixture.router, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+        assert_eq!(page["data"], json!([]));
+        assert_eq!(page["has_more"], false);
+        assert!(page["first_id"].is_null());
+        assert!(page["last_id"].is_null());
     }
 
     // The fixture's unrelated Swarm row stays untouched by read-only routes.
@@ -586,4 +663,98 @@ async fn subagents_routes_require_bearer_and_unimplemented_children_stay_404() {
         .expect("store read")
         .expect("row");
     assert_eq!(row.root_session_id, ROOT);
+}
+
+#[tokio::test]
+async fn subagent_history_is_own_public_text_with_stable_scoped_cursors() {
+    let fixture = fixture_with_history(HistorySeed::Conversation).await;
+    let router = &fixture.router;
+    let base = format!("/v1/agents/sessions/{LOGICAL}/subagents");
+    let child = format!("{base}/{CLOSED}");
+    let (status, items) = get(router, &format!("{child}/items?order=asc")).await;
+    assert_eq!(status, StatusCode::OK, "{items}");
+    assert_eq!(items["object"], "list");
+    assert!(items.get("items").is_none());
+    assert!(!items.to_string().contains("private"), "{items}");
+    let rows = items["data"].as_array().unwrap();
+    let texts: Vec<_> = rows
+        .iter()
+        .map(|row| row["content"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        ["first", "checking", "first reply", "second", "second reply"]
+    );
+    assert_eq!(rows[0]["content"][0]["type"], "input_text");
+    assert_eq!(rows[1]["phase"], "commentary");
+    assert_eq!(rows[2]["phase"], "final_answer");
+    assert_eq!(rows[4]["content"][0]["type"], "output_text");
+    assert_eq!(items["first_id"], rows[0]["id"]);
+    assert_eq!(items["last_id"], rows[4]["id"]);
+    let before = rows[0]["turn_id"].as_str().unwrap();
+    let after = rows[3]["turn_id"].as_str().unwrap();
+    assert_ne!(before, after);
+    let (status, latest) = get(router, &format!("{child}/turns?limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    assert_eq!(ids(&latest), [after]);
+    assert_eq!(latest["has_more"], true);
+    assert_eq!(latest["data"][0]["status"], "completed");
+    assert_eq!(latest["data"][0]["completed_at"], fixture.closed_at);
+    assert_eq!(latest["data"][0]["agent_id"], CLOSED);
+    assert_eq!(latest["data"][0]["subagent_id"], CLOSED);
+    assert_eq!(latest["data"][0]["session_id"], LOGICAL);
+    assert!(latest["data"][0]["usage"].is_null());
+    let (status, turn) = get(router, &format!("{child}/turns/{after}")).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn, latest["data"][0]);
+    let (status, earlier) = get(router, &format!("{child}/turns?after={after}&limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{earlier}");
+    assert_eq!(ids(&earlier), [before]);
+    assert_eq!(earlier["has_more"], false);
+    assert!(earlier["data"][0]["completed_at"].is_null());
+    let turn_items = format!("{child}/turns/{before}/items");
+    let (status, first) = get(router, &format!("{turn_items}?limit=2")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["data"], json!([rows[2], rows[1]]));
+    assert_eq!(first["has_more"], true);
+    let cursor = first["last_id"].as_str().unwrap();
+    let (status, second) = get(router, &format!("{turn_items}?after={cursor}")).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["data"], json!([rows[0]]));
+    assert_eq!(second["has_more"], false);
+    let (status, nested) = get(router, &format!("{base}/{NESTED}/turns")).await;
+    assert_eq!(status, StatusCode::OK, "{nested}");
+    assert_eq!(nested["data"][0]["status"], "in_progress");
+    assert!(nested["data"][0]["completed_at"].is_null());
+    for uri in [
+        format!("{base}/{NESTED}/turns/{before}"),
+        format!("{base}/{NESTED}/turns/{before}/items"),
+    ] {
+        let (status, error) = get(router, &uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {error}");
+    }
+    let wrong = rows[3]["id"].as_str().unwrap();
+    for uri in [
+        format!("{turn_items}?after={wrong}"),
+        format!("{base}/{NESTED}/items?after={cursor}"),
+        format!("{base}/{NESTED}/turns?after={after}"),
+        format!("{child}/items?limit=101"),
+        format!("{child}/turns?limit=0"),
+        format!("{child}/items?limit=2&limit=3"),
+        format!("{child}/turns?order=bad"),
+    ] {
+        let (status, error) = get(router, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {error}");
+        assert_eq!(error["error"]["code"], "invalid_query");
+    }
+}
+
+#[tokio::test]
+async fn subagent_history_rejects_an_oversized_row_without_returning_a_partial_page() {
+    let fixture = fixture_with_history(HistorySeed::Oversized).await;
+    let url = format!("/v1/agents/sessions/{LOGICAL}/subagents/{DIRECT}/items?limit=1");
+    let (status, error) = get(&fixture.router, &url).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error["error"]["code"], "items_scan_limit");
+    assert!(error.get("data").is_none());
 }

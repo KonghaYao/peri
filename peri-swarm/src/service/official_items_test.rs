@@ -571,3 +571,211 @@ async fn multi_generation_streams_project_the_first_completion_plus_late_deltas(
         .count();
     assert_eq!(frames, 4);
 }
+
+#[tokio::test]
+async fn turn_items_keep_steers_and_tools_but_exclude_private_and_adjacent_turns() {
+    let store = MemorySwarmStore::new();
+    let id = LogicalId::parse("agent-01").unwrap();
+    user(&store, 1, "itim_previous").await;
+    user(&store, 2, "itim_open").await;
+    turn(&store, "itim_open", TurnStatus::Cancelled).await;
+    user(&store, 3, "itim_steer").await;
+    append(
+        &store,
+        4,
+        "itim_chunk",
+        ItemKind::Message,
+        json!({"role":"assistant","text":"ab"}),
+        false,
+    )
+    .await;
+    append(
+        &store,
+        5,
+        "itim_recovered",
+        ItemKind::Message,
+        json!({"recovered": true,"role":"assistant","complete":true,"text":"private"}),
+        false,
+    )
+    .await;
+    append(
+        &store,
+        6,
+        "itim_chunk",
+        ItemKind::Message,
+        json!({"role":"assistant","text":"cd"}),
+        false,
+    )
+    .await;
+    append(
+        &store,
+        7,
+        "itim_call",
+        ItemKind::ToolCall,
+        json!({"toolCallId":"call","title":"tool"}),
+        false,
+    )
+    .await;
+    append(
+        &store,
+        8,
+        "itim_result",
+        ItemKind::ToolResult,
+        json!({"toolCallId":"call","output":"result"}),
+        false,
+    )
+    .await;
+    store
+        .swarm_append_item(SwarmItemRow {
+            logical_id: id.as_str().into(),
+            seq: 9,
+            item_id: "itim_child".into(),
+            kind: ItemKind::Message,
+            source: ItemSource {
+                agent_id: "child:other".into(),
+                task_id: None,
+            },
+            payload: json!({"role":"assistant","complete":true,"text":"private"}),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    user(&store, 10, "itim_next").await;
+    turn(&store, "itim_next", TurnStatus::InProgress).await;
+    let mut window = ResourceWindow {
+        order: ItemOrder::Asc,
+        after: None,
+        limit: 20,
+    };
+    let scoped = turn_item_page(&store, &id, "turn_open", &window)
+        .await
+        .unwrap();
+    let expected = page(&store, ItemOrder::Asc, None, 20).await;
+    let expected: Vec<_> = expected["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["turn_id"] == "turn_open")
+        .collect();
+    assert_eq!(json!(scoped.data), json!(expected));
+    assert_eq!(scoped.data.len(), 5);
+    assert_eq!(scoped.first_id.as_deref(), Some("itim_open"));
+    assert_eq!(scoped.last_id.as_deref(), Some("itim_result"));
+    assert!(!scoped.has_more);
+    assert_eq!(json!(scoped.data[2])["content"][0]["text"], "abcd");
+    assert_eq!(json!(scoped.data[3])["status"], "completed");
+    assert_eq!(
+        serde_json::from_value::<OfficialItemPage>(json!(scoped)).unwrap(),
+        scoped
+    );
+
+    for after in ["itim_previous", "itim_next", "itim_recovered", "itim_child"] {
+        window.after = Some(after.into());
+        let error = turn_item_page(&store, &id, "turn_open", &window)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidQuery);
+    }
+}
+
+#[tokio::test]
+async fn turn_items_skip_a_truncated_opener_and_stop_at_the_next_one() {
+    let store = MemorySwarmStore::new();
+    let id = LogicalId::parse("agent-01").unwrap();
+    for (seq, opener) in [(1, "itim_input_a"), (3, "itim_input_b")] {
+        append(
+            &store,
+            seq,
+            opener,
+            ItemKind::Message,
+            json!({"_truncated":true}),
+            true,
+        )
+        .await;
+        turn(&store, opener, TurnStatus::Failed).await;
+    }
+    append(
+        &store,
+        2,
+        "itim_answer",
+        ItemKind::Message,
+        json!({"role":"assistant","text":"partial"}),
+        false,
+    )
+    .await;
+    let page = turn_item_page(&store, &id, "turn_input_a", &ResourceWindow::desc(1))
+        .await
+        .unwrap();
+    assert_eq!(page.first_id.as_deref(), Some("itim_answer"));
+    assert_eq!(json!(page.data[0])["status"], "incomplete");
+    assert!(!page.has_more);
+    let empty = turn_item_page(&store, &id, "turn_input_b", &ResourceWindow::desc(1))
+        .await
+        .unwrap();
+    assert_eq!(empty, OfficialItemPage::from_rows(vec![], 1));
+}
+
+#[tokio::test]
+async fn turn_items_reject_non_root_and_missing_openers_without_scanning_neighbors() {
+    let store = MemorySwarmStore::new();
+    let id = LogicalId::parse("agent-01").unwrap();
+    turn(&store, "itim_orphan", TurnStatus::Failed).await;
+    let window = ResourceWindow::desc(20);
+    let error = turn_item_page(&store, &id, "turn_orphan", &window)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    let mut row = store
+        .swarm_get_turn(id.as_str(), "turn_orphan")
+        .await
+        .unwrap()
+        .unwrap();
+    row.subagent_id = Some("child".into());
+    store.swarm_upsert_turn(row).await.unwrap();
+    let error = turn_item_page(&store, &id, "turn_orphan", &window)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn repeated_call_ids_only_reconcile_within_their_own_turn() {
+    let store = MemorySwarmStore::new();
+    for (seq, opener, status) in [
+        (1, "itim_previous", "failed"),
+        (4, "itim_next", "completed"),
+    ] {
+        user(&store, seq, opener).await;
+        turn(&store, opener, TurnStatus::Completed).await;
+        append(
+            &store,
+            seq + 1,
+            &format!("{opener}_call"),
+            ItemKind::ToolCall,
+            json!({"toolCallId":"shared","title":"invoke"}),
+            false,
+        )
+        .await;
+        append(
+            &store,
+            seq + 2,
+            &format!("{opener}_result"),
+            ItemKind::ToolResult,
+            json!({"toolCallId":"shared","status":status,"output":"text"}),
+            false,
+        )
+        .await;
+    }
+    for order in [ItemOrder::Asc, ItemOrder::Desc] {
+        let all = page(&store, order, None, 10).await;
+        let rows = all["data"].as_array().unwrap();
+        for (id, status) in [
+            ("itim_previous_call", "failed"),
+            ("itim_next_call", "completed"),
+        ] {
+            let call = rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(call["status"], status);
+        }
+    }
+}

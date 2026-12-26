@@ -4,12 +4,14 @@ pub mod agents;
 pub mod approval;
 pub mod artifact;
 pub mod automation;
+pub mod catalog;
 pub mod cursor;
 pub mod elicitation;
 pub mod environment;
 pub mod environment_template;
 pub mod error;
 pub mod event;
+pub mod history;
 pub mod identity;
 pub mod input;
 pub(crate) mod input_id;
@@ -72,6 +74,7 @@ pub use environment_template::{
 };
 pub use error::{ErrorCode, ErrorKind, SwarmError};
 pub use event::{GapReason, RawFrame, StreamEvent, TurnEvent, TurnFailure};
+pub use history::{HistoryPage, HistoryQuery, SubagentQuery};
 pub use identity::{new_root_session_id, ActorKey, LogicalId};
 pub use input::{
     ContentBlock, Disposition, InputKind, InputMode, InputOutcome, InputState, InputSubmission,

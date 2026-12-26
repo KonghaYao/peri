@@ -369,7 +369,7 @@ struct LogState {
     /// turn to start (`begin_turn`). Emitting `turn.created` at acceptance
     /// would leave a created turn with no terminal if execution never starts.
     pending_user_item: Option<PendingUserItem>,
-    /// Queue generation reported by the host for the active turn (diagnostics).
+    /// A generation confirms the host admitted this turn's root execution.
     generation: Option<String>,
     /// Last fatal agent message observed while the turn was active.
     failure: Option<String>,
@@ -561,7 +561,7 @@ pub struct ItemLog {
     /// Shared `MAX(seq)` for SSE heartbeats; updated after each append.
     tail: Arc<AtomicU64>,
     state: Mutex<LogState>,
-    /// Mirror of `state.active` for async waiters (turn handoff to a queued run).
+    /// Mirror of `state.active`; also wakes waiters when ACP starts an execution.
     active_watch: watch::Sender<Option<String>>,
     /// Declared MCP approval bindings (empty = no approval scope).
     declarations: Vec<ServerApproval>,

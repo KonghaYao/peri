@@ -7,6 +7,7 @@
 pub mod agents;
 pub(crate) mod automation_agent;
 pub mod automations;
+pub(crate) mod catalog;
 pub(crate) mod environments;
 mod in_memory;
 pub(crate) mod official_items;
@@ -806,6 +807,14 @@ pub trait SwarmService: Send + Sync {
         logical_id: &LogicalId,
         window: SubagentsWindow,
     ) -> Result<SubagentPage, SwarmError>;
+
+    async fn read_history(
+        &self,
+        _id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        Err(SwarmError::unsupported_resource(query.resource()))
+    }
 
     /// `sessions.subagents.retrieve`; an id outside this session is `404`.
     async fn get_subagent(

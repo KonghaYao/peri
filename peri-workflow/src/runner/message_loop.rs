@@ -514,7 +514,9 @@ impl MessageLoop {
                         >(params, &run_id)
                         {
                             if last_replay_seq.is_some() {
-                                if let Err(error) = journal_store.finish_tool_replay(&run_id) {
+                                if let Err(error) =
+                                    finish_tool_replay_on_done(&journal_store, &run_scope, &done)
+                                {
                                     final_result.error =
                                         Some(format!("could not finalize tool replay: {error}"));
                                     break;
@@ -614,6 +616,19 @@ impl MessageLoop {
         );
         let _ = done_tx.send(Some(final_result));
     }
+}
+
+fn finish_tool_replay_on_done(
+    journal: &WorkflowJournalStore,
+    scope: &crate::runner::scope::RunScope,
+    done: &WorkflowDoneParams,
+) -> std::io::Result<()> {
+    // 宿主发出 kill 后仍可能收到 done，脚本也可能捕获取消后正常返回。
+    // 取消打断的复制不能视为主动放弃剩余前缀，否则下次恢复可能重复执行工具。
+    if scope.is_cancelled() || done.status == "killed" {
+        return Ok(());
+    }
+    journal.finish_tool_replay(&done.run_id)
 }
 
 /// 给 attempt 补执行结果：`disposition` 保持来源语义，dead/limited 单独可见。

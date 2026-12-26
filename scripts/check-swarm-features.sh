@@ -17,7 +17,7 @@
 # 依赖它（即 `telemetry` feature 未被开启）。dev-dependencies 不在断言范围。
 #
 # 用法：ulimit -n 4096 && bash scripts/check-swarm-features.sh
-# CI 的 --ui-only-pr 仅在确认 UI 不在 Swarm 依赖图后省去类型检查，四组树断言照常执行。
+# --ci 只在 PR 改动与 Swarm 的 Cargo 依赖图无交集时省去类型检查，四组树断言照常执行。
 
 set -euo pipefail
 
@@ -27,15 +27,13 @@ cargo="$repo_root/scripts/cargo-rmcp-patched.sh"
 compile=true
 case "$*" in
     "") ;;
-    --ui-only-pr)
-        # 防止后续增加 UI 依赖时仍走快速路径。包含构建、开发和可选依赖。
-        if graph="$("$cargo" tree --locked -p peri-swarm --all-features --edges normal,build,dev --prefix none --color never)" &&
-            grep -q '^peri-swarm v' <<< "$graph" && ! grep -Eq '^peri-(tui|tui-components|genui|theme) v' <<< "$graph"; then
+    --ci)
+        if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]] &&
+            python3 "$repo_root/scripts/ci-swarm-scope.py"; then
             compile=false
-            echo "[swarm-features] UI-only PR: checking all four dependency trees"
         fi
         ;;
-    *) echo "usage: $0 [--ui-only-pr]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--ci]" >&2; exit 2 ;;
 esac
 
 # 比较相邻组合中同名同版本的共享依赖。相同包可能经多条边出现，仅报告一次。
@@ -130,3 +128,6 @@ check_combination rivet     yes yes no  yes --no-default-features --features riv
 check_combination full      yes yes yes yes
 
 echo "[swarm-features] OK: 四组依赖图符合预期 (cargo check: $compile)"
+if [[ "${1:-}" == --ci && -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'swarm_full=%s\n' "$compile" >> "$GITHUB_OUTPUT"
+fi

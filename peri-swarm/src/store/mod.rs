@@ -13,6 +13,8 @@
 mod agents;
 mod artifacts;
 mod automations;
+mod catalog;
+pub use catalog::AgentStoreCatalog;
 mod memory;
 mod postgres;
 mod templates;
@@ -437,6 +439,12 @@ pub struct SwarmBindingRow {
 /// instead of silently overwriting rows.
 #[async_trait]
 pub trait SwarmStore: Send + Sync {
+    fn swarm_catalog(&self) -> Result<&dyn AgentStoreCatalog, StoreError> {
+        Err(StoreError::Unsupported(
+            "history and memory stores".to_owned(),
+        ))
+    }
+
     fn swarm_vaults(&self) -> Result<&dyn VaultStore, crate::vaults::VaultError> {
         Err(crate::vaults::VaultError::Unavailable)
     }

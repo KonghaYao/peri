@@ -468,19 +468,86 @@ async fn turn_retrieve_is_session_scoped() {
     assert_eq!(error["error"]["code"], json!("unknown_agent"));
     assert_eq!(error["error"]["details"]["turnId"], json!(turn_id(5)));
 
-    // The official per-turn item list is not mappable: items have no turn id.
     let (status, error) = send(
         &harness.router,
         Method::GET,
-        &format!("/v1/agents/sessions/agent-r1/turns/{}/items", turn_id(5)),
+        &format!("/v1/agents/sessions/agent-r2/turns/{}/items", turn_id(5)),
         None,
         Some(TOKEN),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(error["error"]["code"], json!("unsupported_contract"));
-    assert!(error["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("sessions.turns.items"));
+    assert_eq!(error["error"]["code"], json!("unknown_agent"));
+}
+
+#[tokio::test]
+async fn turn_items_page_only_visible_members_in_the_requested_order() {
+    let harness = harness();
+    create(&harness, json!({ "logicalId": "agent-scoped" })).await;
+    for index in 1..=3 {
+        let (status, _) = submit(&harness, "agent-scoped", index, &format!("input {index}")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let path = format!(
+        "/v1/agents/sessions/agent-scoped/turns/{}/items",
+        turn_id(2)
+    );
+    let (status, page) = send(&harness.router, Method::GET, &path, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["object"], "list");
+    assert_eq!(page["has_more"], false);
+    assert_eq!(page["first_id"], page["data"][0]["id"]);
+    assert_eq!(page["last_id"], page["data"][1]["id"]);
+    assert_eq!(page["data"][0]["role"], "assistant");
+    assert_eq!(page["data"][1]["role"], "user");
+    assert_eq!(page["data"][1]["content"][0]["text"], "input 2");
+    let items = page["data"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item["turn_id"] == turn_id(2)));
+    assert!(page.get("items").is_none());
+    assert!(page.get("lastItemSeq").is_none());
+
+    for (order, first, second) in [("asc", 1, 0), ("desc", 0, 1)] {
+        let mut uri = format!("{path}?limit=1&order={order}");
+        for (index, has_more) in [(first, true), (second, false)] {
+            let (status, next) = send(&harness.router, Method::GET, &uri, None, Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{next}");
+            assert_eq!(next["data"], json!([items[index]]));
+            assert_eq!(next["has_more"], has_more);
+            assert_eq!(next["first_id"], next["last_id"]);
+            uri = format!(
+                "{path}?limit=1&order={order}&after={}",
+                next["last_id"].as_str().unwrap()
+            );
+        }
+        let (status, empty) = send(&harness.router, Method::GET, &uri, None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            empty,
+            json!({
+                "object": "list", "data": [], "has_more": false, "first_id": null, "last_id": null
+            })
+        );
+    }
+
+    let other = format!("after=itim_input_{}", input_id(1));
+    for query in [
+        other.as_str(),
+        "limit=0",
+        "limit=101",
+        "afterSeq=0",
+        "order=up",
+        "limit=1&limit=1",
+    ] {
+        let (status, error) = send(
+            &harness.router,
+            Method::GET,
+            &format!("{path}?{query}"),
+            None,
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {error}");
+        assert_eq!(error["error"]["code"], "invalid_query");
+    }
 }

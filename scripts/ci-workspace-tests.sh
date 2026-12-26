@@ -11,13 +11,9 @@ case "${RUNNER_OS:?}" in
 esac
 
 # 四个特性组合顺序复用 target，只在主测试仍运行时限制编译并发。
-feature_args=()
-if [[ "${GITHUB_EVENT_NAME:-}" == pull_request && "${UI_ONLY:-}" == true ]]; then
-    feature_args+=(--ui-only-pr)
-fi
 "$@" &
 tests_pid=$!
-WORKSPACE_TEST_PID="$tests_pid" bash scripts/check-swarm-features.sh "${feature_args[@]}" &
+WORKSPACE_TEST_PID="$tests_pid" bash scripts/check-swarm-features.sh --ci &
 features_pid=$!
 
 # 等待两侧并分别报告结果，避免后台失败被最后一条成功命令掩盖。

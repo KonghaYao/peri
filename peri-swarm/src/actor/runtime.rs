@@ -28,7 +28,7 @@ mod tasks;
 
 pub use capabilities::DeploymentCapabilityProfile;
 use incoming::read_loop;
-pub(crate) use subagents::{records_from, SubagentReader};
+pub(crate) use subagents::{history_from, records_from, SubagentReader};
 
 use std::path::PathBuf;
 use std::sync::Arc;

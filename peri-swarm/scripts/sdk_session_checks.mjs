@@ -90,6 +90,7 @@ export function assertTerminalTurnIds(events, turnId, label) {
   const terminalTypes = [
     'agent.session.turn.completed',
     'agent.session.turn.failed',
+    'agent.session.turn.cancelled',
     'agent.session.idle',
     'agent.session.failed',
     'error',

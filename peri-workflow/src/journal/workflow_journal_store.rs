@@ -182,7 +182,8 @@ impl WorkflowJournalStore {
     }
 
     /// A resumed run is a trustworthy source after it copied its inherited prefix,
-    /// switched to live execution, or finished without consuming the whole prefix.
+    /// switched to live execution, or finished without cancellation. An interrupted
+    /// copy must stay pending even if the runner sends a terminal notification.
     pub(crate) fn finish_tool_replay(&self, run_id: &str) -> std::io::Result<()> {
         let dir = self.run_dir(run_id);
         fs::remove_file(dir.join("tool-replay.pending"))?;

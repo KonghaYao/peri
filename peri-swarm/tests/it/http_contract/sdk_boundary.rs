@@ -212,3 +212,80 @@ async fn malformed_json_never_reflects_body_values_from_deserialization_errors()
     assert_eq!(error["error"]["type"], "invalid_request_error");
     assert!(!error.to_string().contains("private-value"));
 }
+
+#[tokio::test]
+async fn initial_message_event_uses_the_same_turn_and_cursor_contract_as_input() {
+    let harness = harness();
+    let event = json!({"type":"agent.session.input.message","input":[{"role":"user","content":[
+        {"type":"input_text","text":"first"}, {"type":"input_text","text":"second"}
+    ]}]});
+    let (status, created) = create_session(
+        &harness,
+        json!({"logicalId":"sess-validation","events":[event]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    for path in [
+        SESSIONS.to_owned(),
+        format!("{SESSION}/turns"),
+        format!("{SESSION}/items?order=asc&limit=1"),
+    ] {
+        let (status, _, page) =
+            send(&harness.router, Method::GET, &path, None, Some(TOKEN), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page["first_id"], page["data"][0]["id"]);
+        assert_eq!(page["last_id"], page["first_id"]);
+        if path.contains("/items") {
+            assert_eq!(page["data"][0]["content"][0]["text"], "first\nsecond");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_initial_events_and_expiration_do_not_create_a_workspace() {
+    let harness = harness();
+    let message = json!({"type":"agent.session.input.message", "input":[{"role":"user","content":[{"type":"input_text","text":"first"}]}]});
+    for (body, field, wanted) in [
+        (json!({"input":"second", "events":[message]}), "events", 400),
+        (json!({"events":[message,message]}), "events", 400),
+        (
+            json!({"events":[{"type":"agent.session.input.cancel"}]}),
+            "events[0].type",
+            400,
+        ),
+        (
+            json!({"events":[{"type":"agent.session.input.message", "input":[]}]}),
+            "events[0].input",
+            400,
+        ),
+        (json!({"expires_after":null}), "expires_after", 422),
+        (
+            json!({"expires_after":{"seconds":900}}),
+            "expires_after",
+            422,
+        ),
+    ] {
+        let (status, error) = create_session(&harness, body).await;
+        assert_eq!(status.as_u16(), wanted, "{error}");
+        assert_eq!(error["error"]["param"], field, "{error}");
+    }
+    assert!(harness
+        .workspace
+        .path()
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_none());
+    let (status, _, error) = send(
+        &harness.router,
+        Method::GET,
+        "/v1/agents/sessions?fleet_id=flt_1",
+        None,
+        Some(TOKEN),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error["error"]["param"], "fleet_id");
+}

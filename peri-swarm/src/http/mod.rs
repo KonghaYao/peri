@@ -14,11 +14,13 @@ mod automation_request;
 mod automations;
 mod error;
 mod handlers;
+mod history;
 mod internal_artifacts;
 pub mod openai;
 pub mod request;
 mod session_vaults;
 mod sse;
+mod stores;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 mod template_request;
@@ -84,6 +86,12 @@ pub struct Registry {
 }
 
 impl Registry {
+    pub(crate) fn stores(&self) -> Result<&dyn crate::store::AgentStoreCatalog, SwarmError> {
+        self.store
+            .swarm_catalog()
+            .map_err(crate::service::catalog::catalog_error)
+    }
+
     #[must_use]
     pub fn new(store: Arc<dyn SwarmStore>) -> Self {
         Self { store }
@@ -347,6 +355,15 @@ pub(crate) fn gateway_router(state: AppState) -> Router {
     let sessions = Router::new()
         .merge(vault_routes)
         .merge(registry_routes)
+        .merge(stores::routes())
+        .route(
+            "/v1/agents/sessions/{logical_id}/outcomes/{outcome_id}/evaluations",
+            get(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/sessions/{logical_id}/outcomes/{outcome_id}/evaluations/{evaluation_id}",
+            get(handlers::unsupported_resource),
+        )
         .route(
             "/v1/agents/sessions",
             get(handlers::list_sessions).post(handlers::create_session),
@@ -394,7 +411,7 @@ pub(crate) fn gateway_router(state: AppState) -> Router {
         )
         .route(
             "/v1/agents/sessions/{logical_id}/turns/{turn_id}/items",
-            get(handlers::unsupported_resource),
+            get(history::turn_items),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/traces",
@@ -422,19 +439,19 @@ pub(crate) fn gateway_router(state: AppState) -> Router {
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/items",
-            get(handlers::unsupported_resource),
+            get(history::subagent_items),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/turns",
-            get(handlers::unsupported_resource),
+            get(history::subagent_turns),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/turns/{turn_id}",
-            get(handlers::unsupported_resource),
+            get(history::subagent_turn),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/turns/{turn_id}/items",
-            get(handlers::unsupported_resource),
+            get(history::subagent_turn_items),
         )
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

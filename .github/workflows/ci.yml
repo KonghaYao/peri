@@ -38,7 +38,7 @@ jobs:
             verified_run: ${{ steps.verified.outputs.run }}
             skip_rust: ${{ steps.classify.outputs.docs_only == 'true' || steps.classify.outputs.lean_only == 'true' || steps.verified.outputs.run != '' }}
             lean_changed: ${{ steps.classify.outputs.lean_changed }}
-            ui_only: ${{ steps.classify.outputs.ui_only }}
+            swarm_source_dirs: ${{ steps.classify.outputs.swarm_source_dirs }}
             reason: ${{ steps.classify.outputs.reason }}
         steps:
             - name: Checkout repository
@@ -74,6 +74,7 @@ jobs:
                   bash scripts/test-ci-workspace-tests.sh
                   python3 scripts/test-ci-verified-pr.py
                   python3 scripts/test-ci-retry-macos.py
+                  python3 scripts/test-ci-dependency-cache.py
 
             - name: Check feature and authority documentation
               run: mise run check:docs
@@ -249,12 +250,22 @@ jobs:
             # 由于 $CARGO_HOME/config.toml 已生效，rust-cache 原生 cargo metadata 直接成功；
             # 仅默认分支写入基线缓存，避免 PR 刷爆 10GB 缓存配额。
             # ==================================================================
+            # 部分命中时 rust-cache 会按 7 天清理旧产物。Windows 以外部依赖和
+            # 编译环境作为精确键，避免仅改工作区依赖关系就清掉仍有效的产物。
+            - name: Identify Windows build dependencies
+              if: runner.os == 'Windows'
+              id: dependency-key
+              shell: bash
+              run: python scripts/ci-dependency-cache.py
+
             - name: Cache cargo registry and build
               id: rust-cache
               uses: Swatinem/rust-cache@v2
               with:
-                  shared-key: ${{ matrix.cache_key }}-peri-${{ env.PERI_CACHE_GEN }}
-                  save-if: ${{ github.ref == 'refs/heads/main' }}
+                  shared-key: ${{ matrix.cache_key }}-peri-${{ env.PERI_CACHE_GEN }}${{ steps.dependency-key.outputs.suffix }}
+                  add-rust-environment-hash-key: ${{ runner.os != 'Windows' }}
+                  cache-bin: ${{ runner.os != 'Windows' }}
+                  save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
             # rust-cache 恢复 target/ 后 target/peri-*-patches 会消失，而 config.toml
             # 指向这些目录；不重新物化则 cargo metadata 报 patch location 不含对应 crate。
@@ -274,9 +285,10 @@ jobs:
 
             # Linux 在测试期间检查 Swarm。四套 Compact 和三组 PostgreSQL 独立要求非零命中。
             - name: Run workspace tests and Linux Swarm feature checks
+              id: workspace
               shell: bash
               env:
-                  UI_ONLY: ${{ needs.changes.outputs.ui_only }}
+                  SWARM_SOURCE_DIRS: ${{ needs.changes.outputs.swarm_source_dirs }}
               run: >-
                   bash scripts/ci-workspace-tests.sh
                   cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json
@@ -370,11 +382,11 @@ jobs:
               shell: bash
               run: cargo test --doc --locked --workspace
 
-            # 此步骤的名称和成功状态供 main 核对。缺失、跳过或冷缓存时仍完整构建。
+            # main 要求矩阵所有任务都有标记。Linux 只有实际跑完四组类型检查才可复用。
             - name: Validated input PR ${{ github.event.number }} tree ${{ needs.changes.outputs.tree }}
               if: >-
                   github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true' &&
-                  needs.changes.outputs.ui_only == 'false'
+                  (runner.os != 'Linux' || steps.workspace.outputs.swarm_full == 'true')
               shell: bash
               env:
                   EXPECTED_TREE: ${{ needs.changes.outputs.tree }}
@@ -530,8 +542,7 @@ jobs:
             # 此步骤的名称和成功状态供 main 核对。缺失、跳过或冷缓存时仍完整构建。
             - name: Validated input PR ${{ github.event.number }} tree ${{ needs.changes.outputs.tree }}
               if: >-
-                  github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true' &&
-                  needs.changes.outputs.ui_only == 'false'
+                  github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true'
               shell: bash
               env:
                   EXPECTED_TREE: ${{ needs.changes.outputs.tree }}

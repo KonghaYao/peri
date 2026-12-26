@@ -57,7 +57,7 @@ const CHUNK_DELAY_MS = Number(process.env.PERI_STUB_CHUNK_DELAY_MS ?? '15');
 const MAX_TURNS = 64;
 const TOOL_COMMAND = process.env.PERI_STUB_TOOL_COMMAND ?? 'echo hello-from-swarm > hello.txt';
 /** Marker of the capability reminder Peri appends as a user message each call. */
-const SYSTEM_REMINDER_MARKER = '<system-reminder>';
+const SYSTEM_REMINDER_MARKER = /<system-reminder(?:\s|>)/;
 
 /** The legacy per-turn fallback is opt-in: it needs the explicit command. */
 const TOOL_FALLBACK_ENABLED = process.env.PERI_STUB_TOOL_COMMAND !== undefined;
@@ -196,7 +196,7 @@ function currentTurnStart(body) {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message?.role !== 'user') continue;
-    if (messageText(message?.content).includes(SYSTEM_REMINDER_MARKER)) continue;
+    if (SYSTEM_REMINDER_MARKER.test(messageText(message?.content))) continue;
     return index;
   }
   return -1;
@@ -262,7 +262,7 @@ function recalledCode(messages, turnStart) {
     if (message?.role === 'assistant' && text === CODE_ACKNOWLEDGEMENT) {
       sawAcknowledgement = true;
     }
-    if (message?.role === 'user' && !text.includes(SYSTEM_REMINDER_MARKER)) {
+    if (message?.role === 'user' && !SYSTEM_REMINDER_MARKER.test(text)) {
       return sawAcknowledgement ? REMEMBER_CODE.exec(text)?.[1] : undefined;
     }
   }

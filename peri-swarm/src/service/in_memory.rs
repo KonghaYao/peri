@@ -383,6 +383,31 @@ impl SwarmService for InMemorySwarmService {
         super::subagents::subagent_page(Vec::new(), logical_id.as_str(), "", &window)
     }
 
+    async fn read_history(
+        &self,
+        id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        use crate::domain::{HistoryPage, HistoryQuery};
+        let row = self.require_session(id).await?;
+        match query {
+            HistoryQuery::RootTurnItems { turn_id, window } => {
+                let page = super::official_items::turn_item_page(
+                    self.store.as_ref(),
+                    id,
+                    &turn_id,
+                    &window,
+                )
+                .await?;
+                if self.require_session(id).await?.root_session_id != row.root_session_id {
+                    return Err(SwarmError::unknown_agent(id.as_str()));
+                }
+                Ok(HistoryPage::Items(page))
+            }
+            HistoryQuery::Subagent { .. } => Err(SwarmError::unknown_agent(id.as_str())),
+        }
+    }
+
     async fn get_subagent(
         &self,
         logical_id: &LogicalId,

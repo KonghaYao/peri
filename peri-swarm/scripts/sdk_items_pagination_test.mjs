@@ -3,7 +3,8 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const OpenAI = require('openai');
-assert.equal(require('openai/version').VERSION, '7.60.0');
+const version = require('openai/version').VERSION;
+assert.ok(['7.60.0', '7.73.0', '7.82.1'].includes(version), `unexpected SDK version ${version}`);
 const client = new OpenAI({
   baseURL: process.argv[2],
   apiKey: process.env.PERI_SWARM_API_KEY,
@@ -14,6 +15,23 @@ const client = new OpenAI({
 // fixture 包含两个可投影答案和交错的内部行；SDK 可能用 data 的末项重读内部行。
 const sessionId = 'agent-01';
 const asc = ['itim_opener', 'itim_answer', 'itim_followup'];
+// turns.items uses ConversationCursorPage.last_id in recent SDKs.
+for (const order of ['asc', 'desc']) {
+  const expected = order === 'asc' ? asc : [...asc].reverse();
+  const seen = [];
+  const pages = client.beta.agents.sessions.turns.items.list('turn_opener', {
+    session_id: sessionId,
+    order,
+    limit: 1,
+  });
+  for await (const item of pages) {
+    assert.equal(item.turn_id, 'turn_opener');
+    seen.push(item.id);
+    assert.ok(seen.length <= expected.length, 'turn item repeated');
+  }
+  assert.deepEqual(seen, expected, `${order} turn pagination`);
+}
+
 for (const [order, after, limit, expected] of [
   ['asc', undefined, 1, asc],
   ['asc', undefined, 2, asc],
@@ -39,7 +57,10 @@ async function nativePage(order, afterSeq) {
     signal: AbortSignal.timeout(5000),
   });
   assert.equal(res.status, 200);
-  return res.json();
+  const page = await res.json();
+  assert.equal(page.first_id, page.data.at(0)?.id ?? null);
+  assert.equal(page.last_id, page.data.at(-1)?.id ?? null);
+  return page;
 }
 
 for (const order of ['asc', 'desc']) {

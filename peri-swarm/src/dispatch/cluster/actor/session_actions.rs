@@ -12,6 +12,32 @@ use crate::service::{
     SessionUpdateCommand,
 };
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHistory {
+    pub logical_id: String,
+    pub query: crate::domain::HistoryQuery,
+}
+
+impl rivetkit::Action for ReadHistory {
+    type Output = ActionEnvelope<crate::domain::HistoryPage>;
+    const NAME: &'static str = "read_history";
+}
+
+impl Handler<ReadHistory> for SwarmActor {
+    async fn handle(
+        self: Arc<Self>,
+        _ctx: Ctx<Self>,
+        action: ReadHistory,
+    ) -> Result<ActionEnvelope<crate::domain::HistoryPage>> {
+        let id = match self.check_logical_id(&action.logical_id) {
+            Ok(id) => id,
+            Err(error) => return Ok(envelope(Err(error))),
+        };
+        Ok(envelope(self.service.read_history(&id, action.query).await))
+    }
+}
+
 /// Create (or reopen) the session this actor hosts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

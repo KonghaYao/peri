@@ -467,8 +467,12 @@ pub(super) async fn read_content_lengths(
     rows: Vec<(String, i64)>,
 ) -> SessionResourceResult<Vec<(String, i64, i64)>> {
     let mut measured = Vec::with_capacity(rows.len());
+    if rows.is_empty() {
+        return Ok(measured);
+    }
+    let mut handle = SqliteSessionData::lock_blob_handle(connection).await?;
     for (message_id, rowid) in rows {
-        let total = read_content_length(connection, rowid).await?;
+        let total = content_length_on(&mut handle, rowid)?;
         let encoded_bytes = i64::try_from(total)
             .map_err(|_| super::corrupt("history entry length exceeds the supported range"))?;
         measured.push((message_id, rowid, encoded_bytes));
@@ -485,8 +489,12 @@ pub(super) async fn read_window_candidates(
     rows: Vec<(String, i64, String)>,
 ) -> SessionResourceResult<Vec<HistoryPageCandidate>> {
     let mut candidates = Vec::with_capacity(rows.len());
+    if rows.is_empty() {
+        return Ok(candidates);
+    }
+    let mut handle = SqliteSessionData::lock_blob_handle(connection).await?;
     for (message_id, rowid, role) in rows {
-        let total = read_content_length(connection, rowid).await?;
+        let total = content_length_on(&mut handle, rowid)?;
         let encoded_bytes = i64::try_from(total)
             .map_err(|_| super::corrupt("history entry length exceeds the supported range"))?;
         candidates.push(HistoryPageCandidate::try_new_with_role(
@@ -503,16 +511,20 @@ pub(super) async fn read_content_length(
     connection: &mut SqliteConnection,
     rowid: i64,
 ) -> SessionResourceResult<u64> {
+    let mut handle = SqliteSessionData::lock_blob_handle(connection).await?;
+    content_length_on(&mut handle, rowid)
+}
+
+// 每页只向 SQLx 工作线程交接一次连接。连续逐行 lock_handle 会堆积 UnlockDb，
+// 队列满时调用方持锁等空位，工作线程等同一把锁，双方都无法推进。
+fn content_length_on(
+    handle: &mut sqlx::sqlite::LockedSqliteHandle<'_>,
+    rowid: i64,
+) -> SessionResourceResult<u64> {
     let mut retried = false;
     loop {
-        let read = SqliteSessionData::blob_scope(
-            connection,
-            b"messages\0",
-            b"content\0",
-            rowid,
-            |reader| Ok(reader.total()),
-        )
-        .await?;
+        let read = super::blob_reader::open_blob(handle, b"messages\0", b"content\0", rowid)
+            .map(|reader| reader.total());
         match read {
             Ok(total) => return Ok(total),
             Err(error) if !retried && super::blob_reader::is_transient_blob_error(&error) => {

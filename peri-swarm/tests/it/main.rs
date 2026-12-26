@@ -4,6 +4,7 @@
 //! target；用例名因此带 `<module>::` 前缀，nextest 的进程隔离组按新名字匹配。
 
 mod actor_runtime_test;
+mod agent_stores_test;
 mod http_agents_test;
 mod http_automations_test;
 mod http_contract_test;

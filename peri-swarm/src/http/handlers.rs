@@ -261,30 +261,13 @@ pub async fn get_subagent(
 ///
 /// Registering the route (instead of letting axum answer) keeps the error a
 /// gateway JSON envelope and still runs the Bearer gate.
-pub async fn unsupported_resource(uri: Uri) -> Result<Response, SwarmError> {
-    Err(SwarmError::unsupported_resource(official_resource(
-        uri.path(),
-    )))
-}
-
-fn official_resource(path: &str) -> &'static str {
-    let subagent_turns =
-        path.contains("/subagents/") && (path.contains("/turns/") || path.ends_with("/turns"));
-    if path.contains("/traces") {
-        "sessions.traces"
-    } else if subagent_turns && path.ends_with("/items") {
-        "sessions.subagents.turns.items"
-    } else if subagent_turns {
-        "sessions.subagents.turns"
-    } else if path.contains("/subagents/") && path.ends_with("/items") {
-        "sessions.subagents.items"
-    } else if path.contains("/subagents") {
-        "sessions.subagents"
-    } else if path.contains("/turns/") && path.ends_with("/items") {
-        "sessions.turns.items"
-    } else {
-        "unknown"
-    }
+pub async fn unsupported_resource(path: axum::extract::MatchedPath) -> SwarmError {
+    // Use the matched route template so an id named "traces" cannot change the error.
+    let name = match path.as_str() {
+        route if route.contains("/outcomes/") => "sessions.outcomes.evaluations",
+        _ => "sessions.traces",
+    };
+    SwarmError::unsupported_resource(name)
 }
 
 pub async fn submit_event(

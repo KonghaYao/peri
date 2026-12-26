@@ -7,7 +7,7 @@
 const MAX_CHAIN_SEGMENTS: usize = 4;
 /// 单个工具段的最大字符数（含子命令）。
 const MAX_TOOL_CHARS: usize = 48;
-/// 完整命令的展示上限；异常长的 heredoc 不把整段正文带进卡片。
+/// 命令预览和工具链解析共用的字节上限（不含省略号）。
 pub(crate) const MAX_COMMAND_BYTES: usize = 32 * 1024;
 /// 回退摘要的最大字符数。
 const MAX_FALLBACK_CHARS: usize = 80;
@@ -29,13 +29,17 @@ pub(crate) fn display_for(command: &str) -> Option<ShellDisplay> {
     if command.is_empty() {
         return None;
     }
+    if command.len() > MAX_COMMAND_BYTES {
+        // 截断点可能在引号或管道中间，不能把预览前缀当成完整命令分词。
+        return Some(truncated_display(command));
+    }
     let stages = split_stages(command);
     let tool_chain = stages
         .map(|stages| tool_chain(&stages, command))
         .unwrap_or_else(|| fallback_label(command));
     Some(ShellDisplay {
         tool_chain,
-        command: truncate_bytes(command, MAX_COMMAND_BYTES),
+        command: command.to_owned(),
     })
 }
 
@@ -548,15 +552,19 @@ fn truncate_chars(value: &str, limit: usize) -> String {
     out
 }
 
-fn truncate_bytes(value: &str, limit: usize) -> String {
-    if value.len() <= limit {
-        return value.to_string();
+fn truncated_display(command: &str) -> ShellDisplay {
+    let prefix = &command[..command.floor_char_boundary(MAX_COMMAND_BYTES)];
+    let mut tool_chain = fallback_label(prefix);
+    if !tool_chain.ends_with('…') {
+        tool_chain.push('…');
     }
-    let mut end = limit;
-    while !value.is_char_boundary(end) {
-        end -= 1;
+    let mut preview = String::with_capacity(prefix.len() + '…'.len_utf8());
+    preview.push_str(prefix);
+    preview.push('…');
+    ShellDisplay {
+        tool_chain,
+        command: preview,
     }
-    format!("{}…", &value[..end])
 }
 
 /// 常见支持子命令的 CLI；子命令比裸程序名更有信息量（`git` → `git status`）。

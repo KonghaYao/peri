@@ -234,11 +234,21 @@ impl Serialize for ItemPage {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut page = serializer.serialize_struct("ItemPage", 9)?;
+        let mut page = serializer.serialize_struct("ItemPage", 11)?;
         page.serialize_field("logicalId", &self.logical_id)?;
         page.serialize_field("object", &self.object)?;
         page.serialize_field("items", &self.items)?;
         page.serialize_field("data", &self.data)?;
+        // Official cursors belong to visible entries. A trailing internal
+        // frame may advance nextCursor without changing last_id.
+        page.serialize_field(
+            "first_id",
+            &self.data.first().and_then(OfficialSessionItem::id),
+        )?;
+        page.serialize_field(
+            "last_id",
+            &self.data.last().and_then(OfficialSessionItem::id),
+        )?;
         page.serialize_field("nextCursor", &self.next_cursor)?;
         page.serialize_field("lastItemSeq", &self.last_item_seq)?;
         page.serialize_field("hasMore", &self.has_more)?;

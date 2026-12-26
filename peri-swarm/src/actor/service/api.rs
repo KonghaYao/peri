@@ -354,6 +354,49 @@ impl SessionCommands for AcpSwarmService {
         )
     }
 
+    async fn read_history(
+        &self,
+        id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        use crate::domain::{HistoryPage, HistoryQuery, SubagentQuery};
+        self.ensure_key(id.as_str())?;
+        self.activate().await?;
+        let root = self.require_row(id).await?.root_session_id;
+        let result = match query {
+            HistoryQuery::RootTurnItems { turn_id, window } => {
+                self.reconcile_ownerless_turns(id).await?;
+                let page = crate::service::official_items::turn_item_page(
+                    self.store.as_ref(),
+                    id,
+                    &turn_id,
+                    &window,
+                )
+                .await?;
+                HistoryPage::Items(page)
+            }
+            HistoryQuery::Subagent { subagent_id, query } => {
+                let resources = self.subagent_resources(id).await?;
+                let history =
+                    history_from(resources.as_ref(), id.as_str(), &root, &subagent_id).await?;
+                match query {
+                    SubagentQuery::Items { turn_id, window } => {
+                        HistoryPage::Items(history.items(turn_id.as_deref(), &window)?)
+                    }
+                    SubagentQuery::Turns(window) => HistoryPage::Turns(history.turns(&window)?),
+                    SubagentQuery::Turn(turn_id) => {
+                        HistoryPage::Turn(Box::new(history.turn(&turn_id)?))
+                    }
+                }
+            }
+        };
+        // A concurrent delete/recreate can reuse the logical id during a multi-page read.
+        if self.require_row(id).await?.root_session_id != root {
+            return Err(SwarmError::unknown_agent(id.as_str()));
+        }
+        Ok(result)
+    }
+
     async fn get_subagent(
         &self,
         logical_id: &LogicalId,

@@ -74,6 +74,7 @@ Mini 且不探测 Engine。无 `telemetry` 构建由
 | `peri-swarm/src/http/mod.rs`（`build_router`、`CONTRACT_HEADER`、`EXPECT_HEADER`、`MAX_BODY_BYTES`） | [`peri-swarm/src/http/mod.rs`](../../peri-swarm/src/http/mod.rs) |
 | `http::auth::guard`（Bearer、`x-peri-swarm-expect`、Beta、Vault 请求目标门禁） | [`peri-swarm/src/http/auth.rs`](../../peri-swarm/src/http/auth.rs) |
 | `http::error`（错误信封、`status_for`、Vault 信封投影、axum rejection 映射） | [`peri-swarm/src/http/error.rs`](../../peri-swarm/src/http/error.rs) |
+| turn 与子线程历史的查询、转交、读取、投影 | [HTTP](../../peri-swarm/src/http/history.rs) · [查询类型](../../peri-swarm/src/domain/history.rs) · [读取](../../peri-swarm/src/actor/runtime/subagents/history.rs) · [投影](../../peri-swarm/src/service/subagents/history.rs) |
 | 会话、事件、items、turns、subagents、metrics、environments handlers | [`peri-swarm/src/http/handlers.rs`](../../peri-swarm/src/http/handlers.rs) |
 | SSE 编码（`create_response`、`event_response`、`event_stream`、heartbeat/gap） | [`peri-swarm/src/http/sse.rs`](../../peri-swarm/src/http/sse.rs) |
 | 请求解析入口（create/update body、`resolve_logical_id`、`resolve_create_agent`） | [`peri-swarm/src/http/request.rs`](../../peri-swarm/src/http/request.rs) |
@@ -200,7 +201,9 @@ Automation 的定时触发与投递租约由 `scheduler/` 独立负责。
 | 入口 | 实现文件 |
 | --- | --- |
 | `store::SwarmStore` / `SwarmStateStore` 端口、页与错误映射 | [`peri-swarm/src/store/mod.rs`](../../peri-swarm/src/store/mod.rs) |
-| PostgreSQL 状态库（schema v5、迁移、advisory lock；v5 新增 `swarm_artifacts` 表与索引） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs)、[`peri-swarm/src/store/postgres/schema.rs`](../../peri-swarm/src/store/postgres/schema.rs)、[`peri-swarm/src/store/postgres/swarm_v5_schema.rs`](../../peri-swarm/src/store/postgres/swarm_v5_schema.rs) |
+| 记忆整理和召回 | [配置和任务](../../peri-swarm/src/memory/mod.rs) · [来源](../../peri-swarm/src/memory/sources.rs) · [合并发布](../../peri-swarm/src/memory/dreaming.rs) · [HTTP](../../peri-swarm/src/http/stores/dreams.rs) |
+| 历史与记忆库 | [HTTP](../../peri-swarm/src/http/stores.rs) · [端口](../../peri-swarm/src/store/catalog.rs) · [SQL](../../peri-swarm/src/store/postgres/catalog.rs) · [迁移](../../peri-swarm/src/store/postgres/swarm_v6_schema.sql) · [契约测试](../../peri-swarm/tests/it/agent_stores_test.rs) |
+| PostgreSQL 状态库（schema v6、迁移、advisory lock） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs)、[`peri-swarm/src/store/postgres/schema.rs`](../../peri-swarm/src/store/postgres/schema.rs)、[`peri-swarm/src/store/postgres/swarm_v5_schema.rs`](../../peri-swarm/src/store/postgres/swarm_v5_schema.rs) |
 | Mini 进程锁（专用连接、`pg_try_advisory_lock`、失联退出） | [`peri-swarm/src/store/postgres/process_lock.rs`](../../peri-swarm/src/store/postgres/process_lock.rs) |
 | 会话行、turn、item 读写 | [`peri-swarm/src/store/postgres/session.rs`](../../peri-swarm/src/store/postgres/session.rs)、[`peri-swarm/src/store/postgres/turn.rs`](../../peri-swarm/src/store/postgres/turn.rs)、[`peri-swarm/src/store/postgres/item.rs`](../../peri-swarm/src/store/postgres/item.rs) |
 | 注册表（Agent / 模板 / 自动化） | [`peri-swarm/src/store/postgres/agents.rs`](../../peri-swarm/src/store/postgres/agents.rs)、[`peri-swarm/src/store/postgres/templates.rs`](../../peri-swarm/src/store/postgres/templates.rs)、[`peri-swarm/src/store/postgres/automations.rs`](../../peri-swarm/src/store/postgres/automations.rs) |

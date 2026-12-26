@@ -7,20 +7,19 @@
 //! template surface ([`super::template_request`]).
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 
 use axum::body::Bytes;
-use axum::http::{header::CONTENT_TYPE, HeaderMap, Uri};
+use axum::http::{header::CONTENT_TYPE, HeaderMap};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::request::resolve_metadata;
+pub(super) use super::request::resource_window;
 use super::{MAX_INSTRUCTIONS_BYTES, MAX_MODEL_BYTES};
 use crate::domain::{
     AgentDefinition, AgentPatch, AgentReasoning, AgentText, Compaction, ErrorCode, ErrorKind,
-    ExperimentalPatch, ItemOrder, MultiAgent, PersistedAgentTool, ResourceWindow, ServiceTier,
-    SwarmError, TextFormat, TextVerbosity, UpdateField, DEFAULT_RESOURCE_LIMIT,
-    MAX_AGENT_TOOLS_JSON_BYTES,
+    ExperimentalPatch, MultiAgent, PersistedAgentTool, ServiceTier, SwarmError, TextFormat,
+    TextVerbosity, UpdateField, MAX_AGENT_TOOLS_JSON_BYTES,
 };
 
 /// Official deployment cap on `name` (`plan §1.2`).
@@ -480,53 +479,4 @@ fn update_string(
         other => optional_string(other, param, max_bytes, allow_empty)
             .map(|text| text.map_or(UpdateField::Clear, UpdateField::Set)),
     }
-}
-
-/// Parse `after` / `limit` / `order` for an Agents-family list.
-pub(crate) fn resource_window(uri: &Uri, max_limit: u32) -> Result<ResourceWindow, SwarmError> {
-    let mut order = ItemOrder::Desc;
-    let mut after = None;
-    let mut limit = None;
-    let mut seen = BTreeSet::new();
-    if let Some(query) = uri.query() {
-        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            let key = key.as_ref();
-            if !seen.insert(key.to_owned()) {
-                return Err(SwarmError::invalid_query("duplicate query parameter")
-                    .with_details(serde_json::json!({ "field": key })));
-            }
-            match key {
-                "after" => {
-                    if !value.is_empty() {
-                        after = Some(value.into_owned());
-                    }
-                }
-                "limit" => {
-                    let parsed = value.parse::<u32>().map_err(|_| {
-                        SwarmError::invalid_query("limit must be a positive integer")
-                            .with_details(serde_json::json!({ "field": "limit" }))
-                    })?;
-                    if parsed == 0 || parsed > max_limit {
-                        return Err(SwarmError::invalid_query(format!(
-                            "limit must be within 1..={max_limit}"
-                        ))
-                        .with_details(serde_json::json!({ "field": "limit" })));
-                    }
-                    limit = Some(parsed);
-                }
-                "order" => order = ItemOrder::parse(&value)?,
-                other => {
-                    return Err(SwarmError::invalid_query(format!(
-                        "unknown query parameter `{other}`"
-                    ))
-                    .with_details(serde_json::json!({ "field": other })));
-                }
-            }
-        }
-    }
-    Ok(ResourceWindow {
-        order,
-        after,
-        limit: limit.unwrap_or(DEFAULT_RESOURCE_LIMIT),
-    })
 }
