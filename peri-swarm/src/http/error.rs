@@ -110,6 +110,12 @@ impl ResourceIds for (String, String) {
     }
 }
 
+impl ResourceIds for (String, String, String) {
+    fn valid(&self) -> bool {
+        self.0.valid() && self.1.valid() && self.2.valid()
+    }
+}
+
 impl<T, S> axum::extract::FromRequestParts<S> for Path<T>
 where
     T: serde::de::DeserializeOwned + ResourceIds + Send,

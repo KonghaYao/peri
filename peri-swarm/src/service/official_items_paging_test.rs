@@ -424,12 +424,36 @@ async fn a_second_page_read_failure_returns_only_a_502_error() {
 
 #[tokio::test]
 async fn a_turn_history_read_failure_returns_only_a_502_error() {
-    let store = fault_fixture(ReadFault::TurnHistory).await;
+    let store = CountingStore {
+        fault: Some(ReadFault::TurnHistory),
+        ..CountingStore::new()
+    };
+    user(&store.inner, 1, "itim_opener").await;
+    append(
+        &store.inner,
+        2,
+        "itim_answer",
+        ItemKind::Message,
+        json!({"role":"assistant","complete":true,"text":"answer"}),
+        false,
+    )
+    .await;
     let error = list_fault_fixture(&store, ItemOrder::Asc, Some(1))
         .await
         .unwrap_err();
     assert_eq!(store.items_before_calls(), 1);
     assert_store_read_error(error, "items_before").await;
+}
+
+#[tokio::test]
+async fn internal_only_rows_do_not_consume_turn_history_reads() {
+    let store = fault_fixture(ReadFault::TurnHistory).await;
+    let page = list_fault_fixture(&store, ItemOrder::Asc, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 3);
+    assert!(page.data.is_empty());
+    assert_eq!(store.items_before_calls(), 0);
 }
 
 async fn assert_store_read_error(error: SwarmError, operation: &str) {
@@ -612,9 +636,9 @@ async fn repeated_frames_do_not_consume_the_inclusion_budget() {
 }
 
 #[tokio::test]
-async fn many_gaps_stop_at_the_lookback_cap_and_degrade_to_items_only() {
+async fn many_persisted_openers_project_every_item_without_replaying_the_gaps() {
     let store = CountingStore::new();
-    // 每个条目都带持久 turn 行：每次回扫都在第一页命中 opener，一个缺口一次回扫。
+    // 持久化 opener 自证归属，不能在 SDK 声明已到末尾时漏掉最后一条。
     for seq in (1..=19).step_by(2) {
         let opener = format!("itim_open_{seq}");
         append(
@@ -656,26 +680,68 @@ async fn many_gaps_stop_at_the_lookback_cap_and_degrade_to_items_only() {
     .unwrap();
     let page = serde_json::to_value(page).unwrap();
     assert_eq!(page["items"].as_array().unwrap().len(), 10);
-    assert_eq!(
-        store.items_before_calls(),
-        8,
-        "回扫次数必须受硬上限约束（9 个缺口只回扫 8 次）"
-    );
-    // 超上限后的缺口降级为 items-only：不把未验证的 turn 归属写进 data。
-    // 第一个条目不需要缺口回扫，所以前 9 个条目仍可映射。
-    assert_eq!(page["data"].as_array().unwrap().len(), 9);
-    let mapped: Vec<_> = page["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["id"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(!mapped.contains(&"itim_open_19".to_owned()));
-    assert!(page["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["id"] == "itim_open_17"));
+    assert_eq!(store.items_before_calls(), 0);
+    assert_eq!(page["data"].as_array().unwrap().len(), 10);
+    assert_eq!(page["last_id"], "itim_open_19");
+    assert_eq!(page["has_more"], false);
+}
+
+#[tokio::test]
+async fn unresolved_gaps_never_advance_the_sdk_cursor_over_unmapped_items() {
+    let store = CountingStore::new();
+    user(&store.inner, 1, "itim_open").await;
+    turn(&store.inner, "itim_open", TurnStatus::Completed).await;
+    for seq in (3..=19).step_by(2) {
+        append(
+            &store.inner,
+            seq,
+            &format!("itim_answer_{seq}"),
+            ItemKind::Message,
+            json!({"role":"assistant","complete":true,"text":"answer"}),
+            false,
+        )
+        .await;
+    }
+    for order in [ItemOrder::Desc, ItemOrder::Asc] {
+        store
+            .items_before
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let error = item_page(
+            &store,
+            &LogicalId::parse("agent-01").unwrap(),
+            ItemsWindow {
+                order,
+                after: None,
+                after_id: None,
+                limit: 20,
+            },
+            19,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ItemsScanLimit);
+        assert_eq!(store.items_before_calls(), MAX_TURN_LOOKBACKS);
+    }
+    // A smaller page allows an SDK caller to retry without losing the tail.
+    let first = page(&store.inner, ItemOrder::Asc, None, 9).await;
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["last_id"], "itim_answer_17");
+    let tail = item_page(
+        &store,
+        &LogicalId::parse("agent-01").unwrap(),
+        ItemsWindow {
+            order: ItemOrder::Asc,
+            after: None,
+            after_id: Some("itim_answer_17".into()),
+            limit: 9,
+        },
+        19,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tail.data.len(), 1);
+    assert_eq!(tail.data[0].id(), Some("itim_answer_19"));
+    assert!(!tail.has_more);
 }
 
 /// [回归测试] 历史多行可能让一个缺口的回扫本身跨过很多页。
@@ -713,4 +779,74 @@ async fn a_deep_lookback_stops_at_the_page_cap_and_keeps_raw_rows() {
     assert_eq!(page.items[0].item_id, "itim_steer");
     assert!(page.data.is_empty());
     assert_eq!(store.items_before_calls(), MAX_TURN_LOOKBACK_PAGES);
+
+    // By ID the SDK has no raw sequence fallback. Never return a successful
+    // empty page when the visible steer could not be assigned to a turn.
+    let error = item_page(
+        &store,
+        &LogicalId::parse("agent-01").unwrap(),
+        ItemsWindow {
+            order: ItemOrder::Desc,
+            after: None,
+            after_id: None,
+            limit: 1,
+        },
+        last_history_seq + 1,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ItemsScanLimit);
+}
+
+#[tokio::test]
+async fn turn_items_page_across_raw_only_rows_and_fail_closed_on_a_later_read_error() {
+    let mut store = CountingStore::new();
+    let id = LogicalId::parse("agent-01").unwrap();
+    user(&store.inner, 1, "itim_start").await;
+    turn(&store.inner, "itim_start", TurnStatus::Completed).await;
+    for seq in 2..=130 {
+        let kind = if seq % 32 == 0 {
+            ItemKind::Thought
+        } else {
+            ItemKind::Receipt
+        };
+        append(
+            &store.inner,
+            seq,
+            &format!("itim_{seq}"),
+            kind,
+            json!({"text":"entry"}),
+            false,
+        )
+        .await;
+    }
+    let mut window = ResourceWindow::desc(2);
+    let result = turn_item_page(&store, &id, "turn_start", &window)
+        .await
+        .unwrap();
+    assert_eq!(result.first_id.as_deref(), Some("itim_128"));
+    assert_eq!(result.last_id.as_deref(), Some("itim_96"));
+    assert!(result.has_more);
+    window.after = result.last_id;
+    let result = turn_item_page(&store, &id, "turn_start", &window)
+        .await
+        .unwrap();
+    assert_eq!(result.first_id.as_deref(), Some("itim_64"));
+    assert_eq!(result.last_id.as_deref(), Some("itim_32"));
+    assert!(result.has_more);
+    assert_eq!(store.items_before_calls(), 0);
+
+    for (fault, expected) in [
+        (ReadFault::FollowupPage, ErrorCode::UpstreamUnavailable),
+        (ReadFault::StalledCursor, ErrorCode::ItemsScanLimit),
+    ] {
+        store.fault = Some(fault);
+        store
+            .item_pages
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let error = turn_item_page(&store, &id, "turn_start", &window)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected);
+    }
 }

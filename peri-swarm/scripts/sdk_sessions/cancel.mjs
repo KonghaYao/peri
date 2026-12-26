@@ -13,9 +13,8 @@ export async function checkCancellation({
 }) {
   // 6. deterministic cancellation path -------------------------------------
   // The stub streams slowly (`PERI_STUB_CHUNK_DELAY_MS`) so the driver can
-  // cancel after the turn starts. The gateway folds a host cancel into
-  // `turn.completed` with official status `cancelled`; the SDK reader must
-  // observe the terminal instead of waiting forever or throwing.
+  // cancel after the turn starts. A host cancellation must reach the SDK
+  // as a distinct terminal even if the gateway's custom stop is completed.
   //
   // A provider 400 is not a deterministic failure here: an unknown
   // `[[tool:...]]` directive made the stub answer 400, and the ACP prompt still
@@ -120,33 +119,39 @@ export async function checkCancellation({
     cancelEvents.length > 0,
     { expectedTurnId: expectedCancelTurnId, rawEventTypes: summary.cancelStream.rawEventTypes },
   );
-  const cancelCompleted = findOfficial(cancelEvents, 'agent.session.turn.completed');
+  const terminals = cancelEvents.filter((event) => [
+    'agent.session.turn.cancelled',
+    'agent.session.turn.completed',
+    'agent.session.turn.failed',
+  ].includes(event?.type));
+  check('cancel stream carries exactly one turn terminal', terminals.length === 1, officialTypes(cancelEvents));
+  const [cancelTerminal] = terminals;
   const cancelIdle = findOfficial(cancelEvents, 'agent.session.idle');
   const cancelGatewayTurn = cancelEvents.find(
     (event) => isTurnFrame(event) && event.state === 'completed',
   );
-  check('cancel stream carries turn.completed', Boolean(cancelCompleted), officialTypes(cancelEvents));
   assertTerminalTurnIds(cancelEvents, expectedCancelTurnId, 'cancel stream');
   check(
-    'cancel request reached a terminal state',
-    typeof cancelCompleted?.turn?.status === 'string'
-      && (cancelCompleted.turn.status === 'completed' || cancelCompleted.turn.status === 'cancelled'),
-    cancelCompleted?.turn?.status,
+    'cancel stream event type matches the turn outcome',
+    ['cancelled', 'completed'].includes(cancelTerminal.turn?.status)
+      && cancelTerminal.type === `agent.session.turn.${cancelTerminal.turn.status}`
+      && (cancelGatewayTurn?.stopReason !== 'cancelled' || cancelTerminal.turn.status === 'cancelled'),
+    { type: cancelTerminal.type, status: cancelTerminal.turn?.status, stopReason: cancelGatewayTurn?.stopReason },
   );
   check('cancel stream ends with agent.session.idle', Boolean(cancelIdle), officialTypes(cancelEvents));
   check('cancelled session is idle', cancelIdle?.session?.status === 'idle', cancelIdle?.session?.status);
   check('cancel stream emitted no error frame', officialIndex(cancelEvents, 'error') === -1);
   check('cancel stream emitted no failure frame', officialIndex(cancelEvents, 'agent.session.failed') === -1);
   summary.cancelFrames = {
-    turn_id: cancelCompleted?.turn_id,
-    official_status: cancelCompleted?.turn?.status,
+    turn_id: cancelTerminal.turn_id,
+    official_status: cancelTerminal.turn.status,
     gateway_stop_reason: cancelGatewayTurn?.stopReason ?? null,
     session_status: cancelIdle?.session?.status,
   };
-  if (cancelCompleted?.turn?.status !== 'cancelled') {
+  if (cancelTerminal.turn.status !== 'cancelled') {
     recordDifference(
       '真实 provider 流上的官方取消未以 cancelled 终止',
-      { ...cancelTiming, officialStatus: cancelCompleted?.turn?.status, gatewayStopReason: cancelGatewayTurn?.stopReason ?? null },
+      { ...cancelTiming, officialStatus: cancelTerminal.turn.status, gatewayStopReason: cancelGatewayTurn?.stopReason ?? null },
       '网关受理了取消，但宿主未报告 cancelled。脚本将宿主终态原样记录，不把它算作取消成功。',
     );
   }
@@ -231,10 +236,10 @@ export async function checkCancellation({
   check(
     'cancel turn persisted the stream terminal status',
     typeof persistedCancelStatus === 'string'
-      && persistedCancelStatus === cancelCompleted?.turn?.status,
+      && persistedCancelStatus === cancelTerminal.turn.status,
     {
       persisted: persistedCancelStatus,
-      stream: cancelCompleted?.turn?.status,
+      stream: cancelTerminal.turn.status,
     },
   );
   recordDifference(

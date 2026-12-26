@@ -47,7 +47,7 @@ use crate::service::{ApprovalReceipt, EventSubscription, SessionCommands};
 use crate::stream::{ActiveSubscription, StreamFrame};
 
 mod session_actions;
-pub use session_actions::{Create, Delete, Get, Overlay, Update};
+pub use session_actions::{Create, Delete, Get, Overlay, ReadHistory, Update};
 
 /// Registered actor name. It is part of the routing contract with the gateway.
 pub const ACTOR_NAME: &str = ActorKey::ACTOR_NAME;
@@ -263,6 +263,7 @@ impl Actor for SwarmActor {
         GetTurn,
         ListSubagents,
         GetSubagent,
+        ReadHistory,
         Overlay,
     );
     type Events = ();
@@ -946,6 +947,7 @@ mod tests {
             GetTurn::NAME,
             ListSubagents::NAME,
             GetSubagent::NAME,
+            ReadHistory::NAME,
             Overlay::NAME,
         ];
         registered.sort_unstable();

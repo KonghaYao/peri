@@ -13,6 +13,9 @@ use crate::domain::{
     SubagentsWindow, SwarmError, SUBAGENT_OBJECT,
 };
 
+mod history;
+pub(crate) use history::{ChildMessage, SubagentHistory};
+
 /// Map one neutral record to the official object.
 ///
 /// A direct child (`parent_thread_id == root_thread_id`) is parented by the
@@ -107,14 +110,16 @@ pub fn subagent_by_id(
         .iter()
         .find(|record| record.id == subagent_id && record.id != root_thread_id)
         .map(|record| subagent_from(record, logical_id, root_thread_id))
-        .ok_or_else(|| {
-            SwarmError::new(
-                ErrorKind::NotFound,
-                ErrorCode::UnknownAgent,
-                "unknown subagent for this session",
-            )
-            .with_details(json!({ "logicalId": logical_id, "subagentId": subagent_id }))
-        })
+        .ok_or_else(|| unknown_subagent(logical_id, subagent_id))
+}
+
+pub(crate) fn unknown_subagent(logical_id: &str, subagent_id: &str) -> SwarmError {
+    SwarmError::new(
+        ErrorKind::NotFound,
+        ErrorCode::UnknownAgent,
+        "unknown subagent for this session",
+    )
+    .with_details(json!({ "logicalId": logical_id, "subagentId": subagent_id }))
 }
 
 #[cfg(test)]

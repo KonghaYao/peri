@@ -26,6 +26,7 @@ fn slot(request_id: &str) -> TurnSlot {
 #[tokio::test]
 async fn cancelling_a_queued_turn_writes_cancelled_and_never_prompts() {
     let fixture = fixture(false).await;
+    let mut events = fixture.log.channel().subscribe();
     let id = logical_id();
     let mut input = steer_submission("queued-input", "queued");
     input.mode = InputMode::Turn;
@@ -80,6 +81,53 @@ async fn cancelling_a_queued_turn_writes_cancelled_and_never_prompts() {
     assert_eq!(after.status, TurnStatus::Cancelled);
     assert_eq!(after.completed_at, cancelled.completed_at);
     assert!(!fixture.log.has_open_turn());
+
+    let mut live = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let StreamEvent::Official(frame) = event {
+            live.push(frame);
+        }
+    }
+    assert_eq!(
+        live.iter()
+            .map(OfficialEvent::event_type)
+            .collect::<Vec<_>>(),
+        [
+            "agent.session.turn.created",
+            "agent.session.turn.item.added",
+            "agent.session.turn.cancelled",
+            "agent.session.idle",
+        ]
+    );
+    assert!(matches!(&live[0], OfficialEvent::TurnCreated { turn, .. }
+        if turn.id == turn_id && turn.status == "queued" && turn.started_at.is_none()));
+    assert!(matches!(&live[2], OfficialEvent::TurnCancelled { turn, .. }
+        if *turn == cancelled.to_official()));
+
+    for (cursor, expected) in [
+        (EventCursor::START, live.as_slice()),
+        (EventCursor::after(1), &live[2..]),
+    ] {
+        let replay = fixture.service.replay_after(&id, cursor).await.unwrap();
+        let frames: Vec<_> = replay
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Official(frame) => Some(frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.event_id())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(OfficialEvent::event_id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(frames[frames.len() - 2], &live[2]);
+    }
 }
 
 /// 取消目标属于受理时的 turn：turn 关闭（或被替换）后，同键重试不能命中新 turn。

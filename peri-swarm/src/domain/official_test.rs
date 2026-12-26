@@ -46,6 +46,23 @@ fn event_ids_are_derived_from_turn_identity_and_item_seq() {
 }
 
 #[test]
+fn cancelled_turn_is_a_distinct_sdk_terminal_with_its_own_identity_and_usage() {
+    let mut turn = OfficialTurn::new("agent-1", "turn_a", TurnStatus::Cancelled, 100, Some(101));
+    turn.usage = Some(json!({"input_tokens": 4, "output_tokens": 3}));
+    let event = OfficialEvent::turn_completed("agent-1", "turn_a", turn);
+    let value = serde_json::to_value(&event).expect("serialize");
+    assert_eq!(event.event_type(), "agent.session.turn.cancelled");
+    assert_eq!(event.event_id(), "evt_turn_a_cancelled");
+    assert_eq!(value["type"], event.event_type());
+    assert_eq!(value["event_id"], event.event_id());
+    assert_eq!(value["turn_id"], "turn_a");
+    assert_eq!(value["session_id"], "agent-1");
+    assert_eq!(value["turn"]["status"], "cancelled");
+    assert_eq!(value["usage"], value["turn"]["usage"]);
+    assert_eq!(value["usage"]["output_tokens"], 3);
+}
+
+#[test]
 fn official_events_serialize_with_the_sdk_type_tag() {
     let turn = OfficialTurn::new("agent-1", "turn_a", TurnStatus::Completed, 100, Some(101));
     let completed = OfficialEvent::turn_completed("agent-1", "turn_a", turn);

@@ -284,14 +284,19 @@ impl ItemLog {
     /// [`Self::fail_unstarted_turn`] closes that row before calling this. The
     /// persisted user item stays readable from `/items`.
     pub fn abandon_unstarted_turn(&self, turn_id: &str) {
+        self.take_unstarted_turn(turn_id);
+    }
+
+    fn take_unstarted_turn(&self, turn_id: &str) -> Option<PendingUserItem> {
         let mut state = self.state.lock();
         if state.active.is_none() && state.turn_id.as_deref() == Some(turn_id) {
             state.turn_id = None;
             state.turn_created_at = None;
             state.turn_started_at = None;
             state.turn_usage = TurnUsage::default();
-            state.pending_user_item = None;
+            return state.pending_user_item.take();
         }
+        None
     }
 
     /// Close the queued reservation of a turn that could not start executing.
@@ -343,7 +348,26 @@ impl ItemLog {
         self.persist_terminal_turn(row)
             .await
             .map_err(|error| crate::store::store_failure("cancel_queued_turn", error))?;
-        self.abandon_unstarted_turn(turn_id);
+        let pending = self.take_unstarted_turn(turn_id);
+        let Some(turn) = self.read_terminal_turn(turn_id).await else {
+            return Ok(());
+        };
+        // The SDK selects a root turn on turn.created. A cancelled reservation
+        // never reaches begin_turn, so announce it without claiming it ran.
+        self.broadcast(StreamEvent::Official(OfficialEvent::queued_turn_created(
+            &self.logical_id,
+            turn_id,
+            turn.created_at,
+        )));
+        if let Some(item) = pending {
+            self.broadcast(StreamEvent::Official(OfficialEvent::turn_item_added(
+                item.seq,
+                &self.logical_id,
+                turn_id,
+                OfficialMessageItem::user(&item.item_id, turn_id, &item.text),
+            )));
+        }
+        self.publish_idle_turn(turn_id, turn).await;
         Ok(())
     }
 
@@ -603,7 +627,7 @@ impl ItemLog {
         //
         // A cancelled turn is the exception: the user's cancel is the outcome,
         // and losing the text does not turn it into a failure. It keeps
-        // `turn.completed(status="cancelled")`/`TurnStatus::Cancelled` and the
+        // `turn.cancelled`/`TurnStatus::Cancelled` and the
         // session still returns to idle; only the log records the lost row.
         let mut outcome = match outcome {
             TurnOutcome::Completed(stop_reason) if flush_failed && stop_reason != "cancelled" => {
@@ -691,21 +715,12 @@ impl ItemLog {
         self.active_watch.send_replace(None);
     }
 
-    async fn publish_terminal_turn(&self, request_id: &str, turn_id: &str, outcome: TurnOutcome) {
-        let session_state = match &outcome {
-            TurnOutcome::Completed(_) => SessionState::Idle,
-            TurnOutcome::Failed { .. } => SessionState::Failed,
-        };
-        self.update_state_quiet(session_state).await;
+    async fn read_terminal_turn(&self, turn_id: &str) -> Option<OfficialTurn> {
         // upsert 可能保留已有的 usage 等字段，因此复用 turns.retrieve 的读路径。
-        let turn = match crate::service::get_turn_from_store(
-            self.store.as_ref(),
-            &self.logical_id,
-            turn_id,
-        )
-        .await
+        match crate::service::get_turn_from_store(self.store.as_ref(), &self.logical_id, turn_id)
+            .await
         {
-            Ok(turn) => turn,
+            Ok(turn) => Some(turn),
             Err(error) => {
                 tracing::warn!(
                     logical_id = %self.logical_id,
@@ -713,8 +728,19 @@ impl ItemLog {
                     error = %error,
                     "swarm persisted terminal turn was not readable; terminal not published"
                 );
-                return;
+                None
             }
+        }
+    }
+
+    async fn publish_terminal_turn(&self, request_id: &str, turn_id: &str, outcome: TurnOutcome) {
+        let session_state = match &outcome {
+            TurnOutcome::Completed(_) => SessionState::Idle,
+            TurnOutcome::Failed { .. } => SessionState::Failed,
+        };
+        self.update_state_quiet(session_state).await;
+        let Some(turn) = self.read_terminal_turn(turn_id).await else {
+            return;
         };
         match outcome {
             TurnOutcome::Completed(stop_reason) => {
@@ -723,19 +749,7 @@ impl ItemLog {
                     turn_id,
                     stop_reason,
                 )));
-                self.broadcast(StreamEvent::Official(OfficialEvent::turn_completed(
-                    &self.logical_id,
-                    turn_id,
-                    turn,
-                )));
-                // Immediately after the terminal: the SDK's `TurnState` only
-                // treats `agent.session.idle` as terminal after it observed the
-                // matching `turn.completed`.
-                if let Some(session) = self.official_session(SessionStatus::Idle, None).await {
-                    self.broadcast(StreamEvent::Official(OfficialEvent::session_idle(
-                        turn_id, session,
-                    )));
-                }
+                self.publish_idle_turn(turn_id, turn).await;
             }
             TurnOutcome::Failed { code, message } => {
                 self.broadcast(StreamEvent::Turn(TurnEvent::failed(
@@ -763,6 +777,20 @@ impl ItemLog {
                     )));
                 }
             }
+        }
+    }
+
+    async fn publish_idle_turn(&self, turn_id: &str, turn: OfficialTurn) {
+        self.broadcast(StreamEvent::Official(OfficialEvent::turn_completed(
+            &self.logical_id,
+            turn_id,
+            turn,
+        )));
+        // The SDK closes the stream on idle only after the matching terminal.
+        if let Some(session) = self.official_session(SessionStatus::Idle, None).await {
+            self.broadcast(StreamEvent::Official(OfficialEvent::session_idle(
+                turn_id, session,
+            )));
         }
     }
 

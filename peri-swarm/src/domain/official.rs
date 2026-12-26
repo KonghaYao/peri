@@ -39,6 +39,13 @@ pub fn turn_id_for_item(item_id: &str) -> String {
     format!("turn_{}", item_id.strip_prefix("itim_").unwrap_or(item_id))
 }
 
+/// Inverse of `turn_id_for_item` for gateway-issued user item ids.
+pub(crate) fn opening_item_id(turn_id: &str) -> Option<String> {
+    turn_id
+        .strip_prefix("turn_")
+        .map(|suffix| format!("itim_{suffix}"))
+}
+
 pub(crate) const USER_ITEM_PREFIX: &str = "itim_input_";
 
 /// Stable user-item id of one accepted input (`itim_input_<inputId>`).
@@ -140,6 +147,11 @@ pub fn turn_error_event_id(turn_id: &str) -> String {
 #[must_use]
 pub fn turn_completed_event_id(turn_id: &str) -> String {
     format!("evt_{turn_id}_completed")
+}
+
+#[must_use]
+pub fn turn_cancelled_event_id(turn_id: &str) -> String {
+    format!("evt_{turn_id}_cancelled")
 }
 
 #[must_use]
@@ -245,13 +257,12 @@ impl OfficialTurn {
         Self {
             id: turn_id.to_owned(),
             object: "agent.session.turn".to_owned(),
-            // Swarm turns are always the root agent's; subagent turns are not
-            // modelled (`design §4.2`).
+            // Child history supplies its own agent_id and subagent_id after projection.
             agent_id: "root".to_owned(),
             session_id: session_id.to_owned(),
             status: status.as_str().to_owned(),
             created_at,
-            started_at: Some(created_at),
+            started_at: (status != TurnStatus::Queued).then_some(created_at),
             completed_at,
             subagent_id: None,
             error: None,
@@ -334,9 +345,11 @@ impl Serialize for TurnPage {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut page = serializer.serialize_struct("TurnPage", 5)?;
+        let mut page = serializer.serialize_struct("TurnPage", 7)?;
         page.serialize_field("object", &self.object)?;
         page.serialize_field("data", &self.data)?;
+        page.serialize_field("first_id", &self.data.first().map(|row| &row.id))?;
+        page.serialize_field("last_id", &self.data.last().map(|row| &row.id))?;
         page.serialize_field("has_more", &self.has_more)?;
         page.serialize_field("hasMore", &self.has_more)?;
         page.serialize_field("nextCursor", &self.next_cursor)?;
@@ -440,7 +453,7 @@ impl OfficialSessionError {
 /// The subset of `AgentSessionEvent` the gateway can honor.
 ///
 /// `requires_action` is emitted only for a declared MCP approval that is
-/// currently pending. `turn.cancelled`, budget and subagent frames are not
+/// currently pending. Budget and subagent frames are not
 /// emitted: the local runtime has no corresponding fact. Assistant
 /// `output_text.delta` is derived from live chunks and from completion rows on
 /// replay; reasoning and environment frames are absent (`design §4.2.1`).
@@ -535,6 +548,14 @@ pub enum OfficialEvent {
         turn: OfficialTurn,
         usage: Option<Value>,
     },
+    #[serde(rename = "agent.session.turn.cancelled")]
+    TurnCancelled {
+        event_id: String,
+        session_id: String,
+        turn_id: String,
+        turn: OfficialTurn,
+        usage: Option<Value>,
+    },
     #[serde(rename = "agent.session.turn.failed")]
     TurnFailed {
         event_id: String,
@@ -596,6 +617,14 @@ impl OfficialEvent {
             turn_id: turn_id.to_owned(),
             turn,
         }
+    }
+
+    pub(crate) fn queued_turn_created(session_id: &str, turn_id: &str, created_at: i64) -> Self {
+        Self::turn_created(
+            session_id,
+            turn_id,
+            OfficialTurn::new(session_id, turn_id, TurnStatus::Queued, created_at, None),
+        )
     }
 
     #[must_use]
@@ -796,6 +825,17 @@ impl OfficialEvent {
 
     #[must_use]
     pub fn turn_completed(session_id: &str, turn_id: &str, turn: OfficialTurn) -> Self {
+        // ACP completes a cancelled prompt normally. SDK clients dispatch by
+        // event type, so use the durable turn status for both live and replay.
+        if turn.status == TurnStatus::Cancelled.as_str() {
+            return Self::TurnCancelled {
+                event_id: turn_cancelled_event_id(turn_id),
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                usage: turn.usage.clone(),
+                turn,
+            };
+        }
         Self::TurnCompleted {
             event_id: turn_completed_event_id(turn_id),
             session_id: session_id.to_owned(),
@@ -867,6 +907,7 @@ impl OfficialEvent {
             Self::TurnOutputTextDelta { .. } => "agent.session.turn.output_text.delta",
             Self::TurnOutputTextDone { .. } => "agent.session.turn.output_text.done",
             Self::TurnCompleted { .. } => "agent.session.turn.completed",
+            Self::TurnCancelled { .. } => "agent.session.turn.cancelled",
             Self::TurnFailed { .. } => "agent.session.turn.failed",
             Self::RequiresAction { .. } => "agent.session.requires_action",
             Self::SessionIdle { .. } => "agent.session.idle",
@@ -890,6 +931,7 @@ impl OfficialEvent {
             | Self::TurnOutputTextDelta { event_id, .. }
             | Self::TurnOutputTextDone { event_id, .. }
             | Self::TurnCompleted { event_id, .. }
+            | Self::TurnCancelled { event_id, .. }
             | Self::TurnFailed { event_id, .. }
             | Self::RequiresAction { event_id, .. }
             | Self::SessionIdle { event_id, .. }

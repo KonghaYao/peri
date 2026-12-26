@@ -84,8 +84,8 @@ use super::reader::{
     ApprovalClaim, ApprovalCompletion, ApprovalReceipt, ItemLog, SteerReservation, TurnOutcome,
 };
 use super::runtime::{
-    local_session_store, records_from, AcpChild, ArtifactsMcpBinding, ChildConfig, ChildError,
-    ChildShutdown, SessionStoreDeployment, SubagentReader,
+    history_from, local_session_store, records_from, AcpChild, ArtifactsMcpBinding, ChildConfig,
+    ChildError, ChildShutdown, SessionStoreDeployment, SubagentReader,
 };
 use super::vault_mount::{
     is_vault_session, stop_unconfirmed, VaultHold, VaultHostEntry, VaultLive, VaultRuntimeConfig,
@@ -631,24 +631,27 @@ impl AcpSwarmService {
     /// installed at bootstrap. Only a deployment without either (standalone or
     /// local) lazily opens the configured store read-only. All paths read the
     /// same persisted tree.
+    async fn subagent_resources(
+        &self,
+        logical_id: &LogicalId,
+    ) -> Result<Arc<dyn SessionResources>, SwarmError> {
+        if let Some(resources) = self
+            .slot_for(logical_id)
+            .and_then(|runtime| runtime.child.session_resources())
+            .or_else(|| self.session_resources.clone())
+        {
+            return Ok(resources);
+        }
+        self.subagent_reader.resources().await
+    }
+
     async fn subagent_records(
         &self,
         logical_id: &LogicalId,
         root_session_id: &str,
     ) -> Result<Vec<SubagentRecord>, SwarmError> {
-        let live = self
-            .slot_for(logical_id)
-            .and_then(|runtime| runtime.child.session_resources());
-        if let Some(resources) = live {
-            return records_from(resources.as_ref(), root_session_id).await;
-        }
-        // The gateway installs one deployment-wide facade. Reusing it keeps the
-        // per-actor read path inside that pool instead of minting one read-only
-        // pool per cold actor.
-        if let Some(shared) = self.session_resources.as_ref() {
-            return records_from(shared.as_ref(), root_session_id).await;
-        }
-        self.subagent_reader.records(root_session_id).await
+        let resources = self.subagent_resources(logical_id).await?;
+        records_from(resources.as_ref(), root_session_id).await
     }
 
     fn runtime(&self, logical_id: &LogicalId) -> Result<Arc<SessionRuntime>, SwarmError> {

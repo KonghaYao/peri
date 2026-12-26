@@ -10,7 +10,7 @@ use super::ItemOrder;
 /// The order is over the resource id, which is unique and therefore a stable
 /// total order. Implementations return at most `limit + 1` rows so the caller
 /// can derive `has_more` without a second query.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub struct ResourceWindow {
     pub order: ItemOrder,
     pub after: Option<String>,

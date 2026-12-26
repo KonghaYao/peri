@@ -199,8 +199,8 @@ async fn a_cancelled_turn_stays_cancelled_when_its_completion_flush_fails() {
     );
     let types = official_types(&seen);
     assert!(
-        types.contains(&"agent.session.turn.completed"),
-        "the official terminal is still a completion: {types:?}"
+        !types.contains(&"agent.session.turn.completed"),
+        "a cancelled turn must not signal success: {types:?}"
     );
     assert!(
         !types.contains(&"agent.session.turn.failed"),
@@ -213,10 +213,10 @@ async fn a_cancelled_turn_stays_cancelled_when_its_completion_flush_fails() {
     let official = seen
         .iter()
         .find_map(|event| match event {
-            StreamEvent::Official(OfficialEvent::TurnCompleted { turn, .. }) => Some(turn),
+            StreamEvent::Official(OfficialEvent::TurnCancelled { turn, .. }) => Some(turn),
             _ => None,
         })
-        .expect("turn.completed");
+        .expect("turn.cancelled");
     assert_eq!(official.status, "cancelled");
 
     let turn = store

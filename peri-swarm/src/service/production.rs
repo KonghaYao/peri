@@ -210,6 +210,14 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
         self.commands.list_subagents(logical_id, window).await
     }
 
+    async fn read_history(
+        &self,
+        id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        self.commands.read_history(id, query).await
+    }
+
     async fn get_subagent(
         &self,
         logical_id: &LogicalId,

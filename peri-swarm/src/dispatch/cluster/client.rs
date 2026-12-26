@@ -486,6 +486,20 @@ impl SessionCommands for RivetDispatch {
         envelope.into_result()
     }
 
+    async fn read_history(
+        &self,
+        id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        let action = super::actor::ReadHistory {
+            logical_id: id.as_str().to_owned(),
+            query,
+        };
+        let response: ActionEnvelope<crate::domain::HistoryPage> =
+            self.call(&self.handle(id)?, action).await?;
+        response.into_result()
+    }
+
     async fn get_subagent(
         &self,
         logical_id: &LogicalId,
