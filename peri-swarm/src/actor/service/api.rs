@@ -384,7 +384,9 @@ impl SessionCommands for AcpSwarmService {
                         HistoryPage::Items(history.items(turn_id.as_deref(), &window)?)
                     }
                     SubagentQuery::Turns(window) => HistoryPage::Turns(history.turns(&window)?),
-                    SubagentQuery::Turn(turn_id) => HistoryPage::Turn(history.turn(&turn_id)?),
+                    SubagentQuery::Turn(turn_id) => {
+                        HistoryPage::Turn(Box::new(history.turn(&turn_id)?))
+                    }
                 }
             }
         };

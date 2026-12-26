@@ -31,7 +31,7 @@ pub enum SubagentQuery {
 pub enum HistoryPage {
     Items(OfficialItemPage),
     Turns(TurnPage),
-    Turn(OfficialTurn),
+    Turn(Box<OfficialTurn>),
 }
 
 impl HistoryQuery {
