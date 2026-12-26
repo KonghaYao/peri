@@ -11,8 +11,6 @@ pub(in super::super) fn reset_submit_side_effect_state() {
     crate::kit::atoms::init_atoms();
     crate::kit::atoms::ACTIVE_SESSION_ID.set(String::new());
     crate::kit::atoms::BRIDGE_RESET_COUNTER.set(0);
-    crate::kit::atoms::SESSION_QUEST_MODE.set(Default::default());
-    crate::kit::atoms::QUEST_MODE.set(false);
     crate::kit::atoms::AVAILABLE_SLASH_COMMANDS.set(Vec::new());
     *VIEW_MODELS.state().write() = ViewModelsSnapshot::default();
     INPUT_BUFFER.state().write().clear();

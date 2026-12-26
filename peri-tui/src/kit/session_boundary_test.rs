@@ -353,22 +353,19 @@ fn same_session_reload_withdraws_cron_lists_and_counts() {
 #[test]
 #[serial]
 fn session_boundary_clears_old_history_before_publishing_new_identity() {
-    use crate::kit::atoms::{SESSION_QUEST_MODE, ViewModelsSnapshot};
+    use crate::kit::atoms::ViewModelsSnapshot;
+    use crate::kit::session_boundary::set_boundary_probe;
     use crate::kit::tui_render_unit::{TuiRenderUnit, TuiUserBubble};
-    use crate::kit::{quest, session_boundary::set_boundary_probe};
     use std::sync::{Arc, Mutex};
 
     let old_active = atoms::ACTIVE_SESSION_ID.state().read().clone();
     let old_epoch = atoms::BRIDGE_RESET_COUNTER.get();
-    let old_mode = SESSION_QUEST_MODE.state().read().clone();
     let old_view = atoms::VIEW_MODELS.state().read().clone();
-    let old_beta = atoms::QUEST_MODE.get();
 
-    quest::apply_quest_mode_beta(false);
     atoms::ACTIVE_SESSION_ID.set("race-old".into());
     *atoms::VIEW_MODELS.state().write() = ViewModelsSnapshot {
         items: im::Vector::from(vec![TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(
-            "[Qold] old quest".into(),
+            "[Qold] old history".into(),
         ))]),
         generation: 1,
     };
@@ -376,37 +373,26 @@ fn session_boundary_clears_old_history_before_publishing_new_identity() {
     let observations = Arc::new(Mutex::new(Vec::new()));
     let probe_observations = Arc::clone(&observations);
     set_boundary_probe(Some(Box::new(move || {
-        // 模拟渲染线程在边界窗口内读取/同步：旧历史必须已清空，新身份尚未发布。
+        // 模拟渲染线程在边界窗口内读取：旧历史必须已清空，新身份尚未发布。
         let view_empty = atoms::VIEW_MODELS.state().read().items.is_empty();
         let active = atoms::ACTIVE_SESSION_ID.state().read().clone();
-        let mode = quest::session_active();
-        quest::sync_session_mode();
         probe_observations
             .lock()
             .expect("observations mutex")
-            .push((view_empty, active, mode));
+            .push((view_empty, active));
     })));
     super::project_session_boundary(Some("race-new"));
     set_boundary_probe(None);
 
     let observed = observations.lock().expect("observations mutex");
-    let (view_empty, active, mode) = observed.first().expect("probe must run");
+    let (view_empty, active) = observed.first().expect("probe must run");
     assert!(*view_empty, "旧历史必须在新身份发布前清空");
     assert_eq!(active, "race-old", "实测点仍处于旧身份窗口");
-    assert!(!*mode, "旧历史不能再被推断到新会话");
     drop(observed);
-    assert_eq!(SESSION_QUEST_MODE.state().read().session, "race-new");
-    assert_eq!(
-        SESSION_QUEST_MODE.state().read().mode,
-        None,
-        "无标记新会话只可临时显示 beta，不能被边界写 pin"
-    );
-    let mark = crate::kit::quest::session::mark_path(&dirs::home_dir().expect("HOME"), "race-new");
-    assert!(!mark.exists(), "边界窗口不得为新会话落盘标记");
+    assert_eq!(atoms::ACTIVE_SESSION_ID.state().read().as_str(), "race-new");
+    assert_eq!(atoms::BRIDGE_RESET_COUNTER.get(), old_epoch.wrapping_add(1));
 
     atoms::ACTIVE_SESSION_ID.set(old_active);
     atoms::BRIDGE_RESET_COUNTER.set(old_epoch);
-    SESSION_QUEST_MODE.set(old_mode);
     *atoms::VIEW_MODELS.state().write() = old_view;
-    quest::apply_quest_mode_beta(old_beta);
 }

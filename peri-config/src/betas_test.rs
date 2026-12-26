@@ -5,7 +5,6 @@ use super::is_known;
 use super::BetaFlagOrigin;
 use super::HISTORY_V2;
 use super::HISTORY_WINDOW_V1;
-use super::QUEST_MODE;
 use crate::app::PeriConfig;
 
 fn config_with(betas: &[(&str, bool)]) -> PeriConfig {
@@ -91,46 +90,18 @@ fn test_history_v2_beta_defaults_false_and_accepts_override() {
     assert!(from_merged(&enabled).is_enabled(HISTORY_V2));
 }
 
-/// Quest beta（注册表登记、TUI 启动消费）：未配置默认关闭，显式 true/false 均被接受并投影。
 #[test]
-fn test_quest_mode_beta_defaults_false_and_accepts_override() {
-    let default = PeriConfig::default();
-    assert!(!from_merged(&default).is_enabled(QUEST_MODE));
-    assert_eq!(
-        peri_acp_types::beta_flags::find(QUEST_MODE).map(|flag| flag.id),
-        Some(QUEST_MODE),
-        "quest-mode 必须由 ACP 注册表登记，不能只靠本地键定义"
-    );
-    assert!(is_known(QUEST_MODE));
-
-    let mut enabled = PeriConfig::default();
-    enabled.config.betas.set(QUEST_MODE, true);
-    enabled.config.betas.validate();
-    assert_eq!(enabled.config.betas.get(QUEST_MODE), Some(true));
-    assert!(from_merged(&enabled).is_enabled(QUEST_MODE));
-
-    let mut disabled = PeriConfig::default();
-    disabled.config.betas.set(QUEST_MODE, false);
-    disabled.config.betas.validate();
-    assert_eq!(disabled.config.betas.get(QUEST_MODE), Some(false));
-    assert!(!from_merged(&disabled).is_enabled(QUEST_MODE));
-}
-
-/// Quest beta：workspace 显式 false 覆盖 global true（保留逐 key 覆盖语义）。
-#[test]
-fn test_quest_mode_workspace_false_overrides_global_true() {
-    let global = config_with(&[(QUEST_MODE, true)]);
-    let mut merged = global.clone();
-    merged.config.betas.set(QUEST_MODE, false);
-    let flags = super::resolve(&global, &merged);
+fn removed_quest_mode_key_is_unknown_and_dropped() {
+    assert!(!is_known("quest-mode"));
+    assert!(peri_acp_types::beta_flags::find("quest-mode").is_none());
+    let mut cfg = PeriConfig::default();
+    cfg.config.betas.set("quest-mode", true);
+    cfg.config.betas.validate();
     assert!(
-        !flags.is_enabled(QUEST_MODE),
-        "workspace 显式 false 关闭 global true"
+        cfg.config.betas.is_default(),
+        "残留 quest-mode 必须作为未知键被剔除"
     );
-    assert_eq!(
-        flags.value(QUEST_MODE).map(|value| value.origin),
-        Some(BetaFlagOrigin::Workspace)
-    );
+    assert!(from_merged(&cfg).is_empty());
 }
 
 #[test]

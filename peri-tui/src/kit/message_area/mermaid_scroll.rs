@@ -169,7 +169,13 @@ pub(super) fn handle_mouse(
                 layout_width: hit.layout_width,
             });
             Some(offset.is_some_and(|offset| {
-                set_position(&hit.key, offset, hit.viewport, hit.max_offset, hit.layout_width)
+                set_position(
+                    &hit.key,
+                    offset,
+                    hit.viewport,
+                    hit.max_offset,
+                    hit.layout_width,
+                )
             }))
         }
         MouseEventKind::Drag(MouseButton::Left) => {

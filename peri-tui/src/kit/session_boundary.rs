@@ -9,12 +9,7 @@ use crate::kit::{acp_events, atoms, input_history, panel_registry};
 /// This is deliberately synchronous: the lifecycle operation gate is held by
 /// the caller across this complete projection.
 pub fn project_session_boundary(target_session_id: Option<&str>) {
-    project_session_boundary_inner(target_session_id, true, false);
-}
-
-/// 新建会话的边界：空历史本身就是权威结果，首个被接受请求即可固定模式。
-pub(crate) fn project_session_boundary_new(target_session_id: Option<&str>) {
-    project_session_boundary_inner(target_session_id, true, true);
+    project_session_boundary_inner(target_session_id, true);
 }
 
 /// 候选 `session/resume` 的边界：本地状态照常清空，但不关闭当前 V2 窗口。
@@ -23,21 +18,15 @@ pub(crate) fn project_session_boundary_new(target_session_id: Option<&str>) {
 /// 恢复快照时若票据已被关闭，page/body 只会得到 `window_closed`。暂存登记跨越
 /// 边界保留，恢复时才能把候选期的旧流更新按 seq 并回同一窗口。
 pub(crate) fn project_session_boundary_retaining_history(target_session_id: Option<&str>) {
-    project_session_boundary_inner(target_session_id, false, false);
+    project_session_boundary_inner(target_session_id, false);
 }
 
-fn project_session_boundary_inner(
-    target_session_id: Option<&str>,
-    retire_history: bool,
-    history_ready: bool,
-) {
+fn project_session_boundary_inner(target_session_id: Option<&str>, retire_history: bool) {
     let target_session_id = target_session_id.unwrap_or_default();
     let previous_session_id = atoms::ACTIVE_SESSION_ID.state().read().clone();
     let next_epoch = atoms::BRIDGE_RESET_COUNTER.get().wrapping_add(1);
-    // 标记读取是文件 I/O：放在发布新身份之前，边界中不再有长窗口。
-    let mark = crate::kit::quest::marker_for_boundary(target_session_id);
     // 先撤下旧会话历史与视图，再发布新会话身份；任何观察者都不会把旧历史
-    // 归到新 session/epoch 上做模式推断。
+    // 归到新 session/epoch 上。
     acp_events::push_view_models_for_reset();
     // 历史分页浏览与 committed 同生命周期：边界清空浏览器状态与区间索引，上一会话
     // 在途的页响应因此在消费侧与桥接侧都被判为过期（REQ-C01-5、A11）。
@@ -58,15 +47,13 @@ fn project_session_boundary_inner(
     crate::kit::history_window::clear_window_viewport();
     // 上传图片只在进程内驻留：会话边界清空仓库与编码缓存，避免跨会话泄漏。
     crate::kit::image_view::release_all_uploads();
-    crate::kit::quest::reset();
 
     #[cfg(test)]
     run_boundary_probe();
 
-    // 发布顺序：先 epoch 与模式 atom，最后发布 ACTIVE_SESSION_ID。窗口内
-    // session/epoch 不匹配、旧历史已清空，渲染线程只能读到临时 beta，不会 pin/落盘。
+    // 发布顺序：先 epoch，最后发布 ACTIVE_SESSION_ID。窗口内 session/epoch
+    // 不匹配、旧历史已清空。
     atoms::BRIDGE_RESET_COUNTER.set(next_epoch);
-    crate::kit::quest::install_session_boundary(target_session_id, next_epoch, mark, history_ready);
     atoms::ACTIVE_SESSION_ID.set(target_session_id.to_owned());
 
     // 每次会话边界都从「未标记只读」开始：标记由准入方（`session/resume` 响应）在本次

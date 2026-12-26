@@ -69,53 +69,32 @@ fn text_line_source(vm: &TuiRenderUnit) -> TextLineSource {
     }
 }
 
-/// 透明分隔线的作用范围：Chat 只对两条有正文 assistant 回复间的无标签分隔线
-/// 透明（turn 边界分隔线保持既有台阶布局）；Quest 展开正文的每条无标签 post
-/// 分隔线都透明（含 Answer→FollowUp 与 FollowUp→Answer）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DividerScope {
-    Chat,
-    QuestPosts,
-}
-
-/// 无标签分隔线是否是当前范围内的透明装饰：透明线不画台阶行，也不进入相邻
-/// entry 的前驱扫描。Chat 只认直接相邻且两边都有实际正文的 assistant 气泡；
-/// 纯 reasoning 邻接、turn 边界与带标签分隔线照旧。Quest 的无标签 post 分隔线
-/// 全部透明；透明与过程区列对齐共用这一判定。
-fn transparent_divider(
-    items: &im::Vector<TuiRenderUnit>,
-    slot: usize,
-    vm: &TuiRenderUnit,
-    scope: DividerScope,
-) -> bool {
+/// 无标签分隔线是否是透明装饰：透明线不画台阶行，也不进入相邻 entry 的前驱
+/// 扫描。只认直接相邻且两边都有实际正文的 assistant 气泡；纯 reasoning 邻接、
+/// turn 边界与带标签分隔线照旧。
+fn transparent_divider(items: &im::Vector<TuiRenderUnit>, slot: usize, vm: &TuiRenderUnit) -> bool {
     let TuiRenderUnit::TuiDivider(divider) = vm else {
         return false;
     };
     if divider.label.is_some() || slot == 0 {
         return false;
     }
-    match scope {
-        DividerScope::Chat => {
-            items
-                .get(slot - 1)
-                .is_some_and(TuiRenderUnit::has_assistant_text)
-                && items
-                    .get(slot + 1)
-                    .is_some_and(TuiRenderUnit::has_assistant_text)
-        }
-        DividerScope::QuestPosts => true,
-    }
+    items
+        .get(slot - 1)
+        .is_some_and(TuiRenderUnit::has_assistant_text)
+        && items
+            .get(slot + 1)
+            .is_some_and(TuiRenderUnit::has_assistant_text)
 }
 
 /// 跳过零行 entry 与透明分隔线，取前一个产出行 entry 的槽位与终点 zone。
 fn previous_producing(
     items: &im::Vector<TuiRenderUnit>,
     slot: usize,
-    scope: DividerScope,
 ) -> Option<(usize, EntryZone)> {
     for index in (0..slot).rev() {
         let previous = &items[index];
-        if !produces_lines(previous) || transparent_divider(items, index, previous, scope) {
+        if !produces_lines(previous) || transparent_divider(items, index, previous) {
             continue;
         }
         return Some((index, end_zone(previous)));
@@ -144,28 +123,11 @@ fn previous_producing(
 ///
 /// transcript_index 的按需物化同用此判定，保证按需重渲染与常驻渲染同列。
 pub(crate) fn zone_transition(items: &im::Vector<TuiRenderUnit>, slot: usize) -> ZoneTransition {
-    zone_transition_in_scope(items, slot, DividerScope::Chat)
-}
-
-/// Quest 展开正文的时间轴转场：无标签 post 分隔线（包括追问边界）与 Chat
-/// 共用同一缩进渲染路径，但全部透明；上一帖结束在过程区时接续过程区基准列。
-pub(crate) fn zone_transition_quest(
-    items: &im::Vector<TuiRenderUnit>,
-    slot: usize,
-) -> ZoneTransition {
-    zone_transition_in_scope(items, slot, DividerScope::QuestPosts)
-}
-
-fn zone_transition_in_scope(
-    items: &im::Vector<TuiRenderUnit>,
-    slot: usize,
-    scope: DividerScope,
-) -> ZoneTransition {
     let Some(vm) = items.get(slot) else {
         return ZoneTransition::None;
     };
-    if transparent_divider(items, slot, vm, scope) {
-        return if previous_producing(items, slot, scope)
+    if transparent_divider(items, slot, vm) {
+        return if previous_producing(items, slot)
             .is_some_and(|(_, zone)| zone == EntryZone::Process)
         {
             ZoneTransition::DividerProcessTrack
@@ -174,7 +136,7 @@ fn zone_transition_in_scope(
         };
     }
     let start = start_zone(vm);
-    let Some((previous_index, previous_zone)) = previous_producing(items, slot, scope) else {
+    let Some((previous_index, previous_zone)) = previous_producing(items, slot) else {
         return ZoneTransition::None;
     };
     match (previous_zone, start) {

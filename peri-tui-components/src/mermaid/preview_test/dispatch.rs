@@ -21,7 +21,10 @@ fn a_preview_finishing_after_closure_cannot_supersede_the_final() {
     let output = render_job(&final_job).expect("closed flowchart renders");
     assert!(engine.complete(final_job, Ok(output), later));
     let text = frame_text(&engine.view(&key("m1")).expect("final frame"));
-    assert!(text.contains("请求入口") && text.contains("鉴权服务"), "{text}");
+    assert!(
+        text.contains("请求入口") && text.contains("鉴权服务"),
+        "{text}"
+    );
 }
 
 #[test]

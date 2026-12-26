@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use peri_acp_types::history_common::HISTORY_LOAD_COMPLETED_NOTIFICATION;
 use peri_acp_types::history_v2::{
     DecimalU64, HistoryLiveBoundary, HistoryV2Backend, HISTORY_META_KEY,
 };
@@ -121,16 +120,6 @@ pub(crate) async fn handle_load_shared(
             &mut response,
         )
         .await?;
-        // 完成标记位于所有回放通知之后、响应之前，客户端按同一 FIFO 消费。
-        notify_history_load_completed(
-            transport,
-            params,
-            &connection,
-            skip_replay,
-            &prepared.id,
-            &generation,
-        )
-        .await;
         Ok(response)
     }
     .await;
@@ -589,7 +578,6 @@ async fn serve_view_only_load(
 ) -> Result<Value, AcpError> {
     let (session_id, thread, failure, publication) =
         ensure_view_only_state(params, cfg, sessions, kind, error).await?;
-    let skip_replay = connection.history_window_v1 || history.is_some();
     let mut restored = false;
     let outcome: Result<Value, AcpError> = async {
         // 与正常 load 同一条回放路径：窗口连接跳过首屏回放，其余连接读存储回放。
@@ -600,7 +588,7 @@ async fn serve_view_only_load(
             transport,
             connection,
             generation,
-            skip_replay,
+            connection.history_window_v1 || history.is_some(),
         )
         .await?;
         let identity = super::response_identity(cfg, &session_id)
@@ -632,15 +620,6 @@ async fn serve_view_only_load(
             &mut response,
         )
         .await?;
-        notify_history_load_completed(
-            transport,
-            params,
-            connection,
-            skip_replay,
-            &session_id,
-            generation,
-        )
-        .await;
         Ok(response)
     }
     .await;
@@ -729,37 +708,6 @@ async fn finish_load_response(
         response["_meta"]["peri.contextUsage"] = usage;
     }
     Ok(response)
-}
-
-/// V1 非窗口回放完成后、响应返回前发送完成标记，跟随同一通知 FIFO 到客户端。
-///
-/// 条件：客户端提供 `loadGeneration`、连接协商了 `peri.replay`、且未跳过 V1 回放
-/// （窗口/V2 各自交付首屏，不发送该标记）。
-pub(super) async fn notify_history_load_completed(
-    transport: &Arc<dyn crate::transport::AcpTransport>,
-    params: &Value,
-    connection: &ConnectionFacts,
-    skip_replay: bool,
-    session_id: &str,
-    generation: &LoadGeneration,
-) {
-    if skip_replay || !connection.caps.replay || params.get("loadGeneration").is_none() {
-        return;
-    }
-    let payload = json!({
-        "sessionId": session_id,
-        "loadGeneration": generation.as_str(),
-    });
-    if let Err(error) = transport
-        .send_notification(HISTORY_LOAD_COMPLETED_NOTIFICATION, payload)
-        .await
-    {
-        tracing::warn!(
-            session_id,
-            %error,
-            "session/resume: failed to send history load completion"
-        );
-    }
 }
 
 /// `session/resume` 的生产入口：与 load 共用“确保 live”阶段，但不回放、不刷新 generation。

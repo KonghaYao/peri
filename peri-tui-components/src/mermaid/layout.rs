@@ -190,7 +190,10 @@ mod tests {
             base,
             LayoutKey::new(LayoutKind::Final, source("graph TD\nA-->B"), 80)
         );
-        assert_ne!(base, LayoutKey::new(LayoutKind::Final, Arc::clone(&graph), 40));
+        assert_ne!(
+            base,
+            LayoutKey::new(LayoutKind::Final, Arc::clone(&graph), 40)
+        );
         assert_ne!(
             base,
             LayoutKey::new(LayoutKind::Final, source("graph TD\nA-->C"), 80)
@@ -224,7 +227,11 @@ mod tests {
         let mut cache = GeometryCache::default();
         let mut keys = Vec::new();
         for index in 0..5 {
-            let key = LayoutKey::new(LayoutKind::Final, source(&format!("graph TD\nA{index}-->B")), 80);
+            let key = LayoutKey::new(
+                LayoutKind::Final,
+                source(&format!("graph TD\nA{index}-->B")),
+                80,
+            );
             let lines = Arc::new(vec!["x".repeat(512 * 1024); 3]);
             let (inserted, removed) = cache.insert(key.clone(), lines, None);
             assert!(inserted);

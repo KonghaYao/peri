@@ -1,4 +1,4 @@
-//! Shared entry rendering for Chat, Quest and nested transcripts.
+//! Shared entry rendering for Chat and nested transcripts.
 
 use super::{error, group, helpers, interaction, reasoning, system, tool_card, user};
 use crate::kit::entry_render_cache::RenderEnv;
