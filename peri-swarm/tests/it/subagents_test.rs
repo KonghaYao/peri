@@ -400,11 +400,17 @@ fn request(method: Method, uri: &str, token: Option<&str>) -> Request<Body> {
 }
 
 async fn get(router: &Router, uri: &str) -> (StatusCode, Value) {
-    let response = router
-        .clone()
-        .oneshot(request(Method::GET, uri, Some(TOKEN)))
-        .await
-        .expect("response");
+    // A 100-row page exceeds the SQLite worker's command queue. A lost
+    // handle handoff must fail this regression instead of hanging the suite.
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        router
+            .clone()
+            .oneshot(request(Method::GET, uri, Some(TOKEN))),
+    )
+    .await
+    .expect("subagent read stalled")
+    .expect("response");
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
