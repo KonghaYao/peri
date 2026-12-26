@@ -13,7 +13,7 @@
 | [34 会话 Cron 与后台任务](34-session-cron.md) | 内存计划何时生效，谁确认一次触发，底部任务区能显示什么？ | [会话异步任务](16-session-async-tasks.md) · [时间](28-time-runtime.md) · [TUI 数据流](50-tui-data-flow.md) |
 | [40 ACP 连接与会话协议](40-acp-protocol.md) | 客户端与宿主怎样协商、重连、审批和关闭？ | [stdio v2](41-acp-stdio.md) · [宿主 SDK](44-sdk-chat.md) · [本地沙箱](67-sandbox-instance.md) |
 | [50 TUI 事件与视图](50-tui-data-flow.md) | 用户发出操作后，哪层更新界面，哪层持有事实？ | [对话工作台](51-tui-chat-workbench.md) · [流式 Markdown](53-tui-streaming-markdown.md) · [Quest 实验](55-tui-quest-mode.md) |
-| [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [65 Mini 与 Cluster 会话调度](65-swarm-session-scheduling.md) · [托管 API](61-swarm-managed-api.md) · [环境](63-swarm-environments.md) · [Vault 运行时](68-sandbox-vault-runtime.md) · [注册表与自动化](62-swarm-registry.md) · [历史库与记忆库](72-swarm-agent-stores.md) |
+| [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [65 Mini 与 Cluster 会话调度](65-swarm-session-scheduling.md) · [托管 API](61-swarm-managed-api.md) · [环境](63-swarm-environments.md) · [Vault 运行时](68-sandbox-vault-runtime.md) · [注册表与自动化](62-swarm-registry.md) · [历史库与记忆库](72-swarm-agent-stores.md) · [Dreaming](73-swarm-dreaming.md) |
 
 **跨层入口**　NSH 通过[本机启动器](https://github.com/KonghaYao/peri-nsh/blob/main/bridge/README.md) 复用 Mini 的 [Managed Agents HTTP](61-swarm-managed-api.md)，不直接操作 TUI 或替代 ACP 宿主。主会话通过[子 Agent](16-session-async-tasks.md)委派独立工作，通过 [Workflow](30-workflow.md) 编排有关联的阶段。
 

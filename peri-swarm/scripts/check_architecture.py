@@ -27,6 +27,7 @@ RESTRICTED = {
                "bootstrap", "telemetry", "config", "sandbox", "vaults"},
     "http": {"actor", "bootstrap", "dispatch", "gateway", "scheduler"},
     "store": {"actor", "http", "service", "bootstrap", "dispatch", "gateway", "scheduler"},
+    "memory": {"actor", "http", "bootstrap", "dispatch", "gateway", "scheduler", "service", "vaults"},
     "scheduler": {"actor", "http", "bootstrap", "dispatch", "gateway"},
     "service": {"actor", "http", "bootstrap", "gateway"},
     "dispatch/port": {"actor", "bootstrap", "http", "store", "gateway"},

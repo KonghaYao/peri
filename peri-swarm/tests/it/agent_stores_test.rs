@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+mod dreaming;
+
 const KEY: &str = "test-deployment-key";
 const HISTORY: &str = "/v1/agents/history_stores";
 const MEMORY: &str = "/v1/agents/memory_stores";

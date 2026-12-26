@@ -97,3 +97,7 @@ erDiagram
 [管理接口测试](../../peri-swarm/tests/it/agent_stores_test.rs)覆盖库类型和成员隔离、删除后复用会话 ID、翻页和笔记版本冲突。[迁移测试](../../peri-swarm/src/store/postgres/schema_test_v6.rs)覆盖旧库升级、同名对象冲突、索引修复与外键校验。
 
 [返回 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)
+
+## 独立整理
+
+[Dreaming](73-swarm-dreaming.md)使用一条带修订号的记忆笔记，保存每个配对的进度与偏好。手写笔记和原始会话保持各自的所有权。

@@ -349,6 +349,8 @@ pub struct BootstrapConfig {
     /// Periodic runtime snapshot interval (`PERI_SWARM_STATS_INTERVAL_SECS`).
     /// `None` disables the periodic log; the shutdown snapshot still runs.
     pub stats_interval: Option<Duration>,
+    /// Explicit Mini-only memory/history pairings. Empty disables all automatic scans.
+    pub(crate) dreaming: Vec<crate::memory::Binding>,
     /// Configured Rust sandbox service. `None` means an `openai_hosted`
     /// request fails with a diagnosable "bridge not configured" error; `none`
     /// sessions are unaffected.
@@ -570,6 +572,7 @@ impl BootstrapConfig {
             openai_passthrough,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
             session_idle: parse_session_idle(&lookup)?,
+            dreaming: crate::memory::bindings(lookup(crate::memory::ENV), mini)?,
             stats_interval: parse_stats_interval(&lookup)?,
             sandbox,
             vaults,

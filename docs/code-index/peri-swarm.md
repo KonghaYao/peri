@@ -201,6 +201,7 @@ Automation 的定时触发与投递租约由 `scheduler/` 独立负责。
 | 入口 | 实现文件 |
 | --- | --- |
 | `store::SwarmStore` / `SwarmStateStore` 端口、页与错误映射 | [`peri-swarm/src/store/mod.rs`](../../peri-swarm/src/store/mod.rs) |
+| 记忆整理和召回 | [配置和任务](../../peri-swarm/src/memory/mod.rs) · [来源](../../peri-swarm/src/memory/sources.rs) · [合并发布](../../peri-swarm/src/memory/dreaming.rs) · [HTTP](../../peri-swarm/src/http/stores/dreams.rs) |
 | 历史与记忆库 | [HTTP](../../peri-swarm/src/http/stores.rs) · [端口](../../peri-swarm/src/store/catalog.rs) · [SQL](../../peri-swarm/src/store/postgres/catalog.rs) · [迁移](../../peri-swarm/src/store/postgres/swarm_v6_schema.sql) · [契约测试](../../peri-swarm/tests/it/agent_stores_test.rs) |
 | PostgreSQL 状态库（schema v6、迁移、advisory lock） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs)、[`peri-swarm/src/store/postgres/schema.rs`](../../peri-swarm/src/store/postgres/schema.rs)、[`peri-swarm/src/store/postgres/swarm_v5_schema.rs`](../../peri-swarm/src/store/postgres/swarm_v5_schema.rs) |
 | Mini 进程锁（专用连接、`pg_try_advisory_lock`、失联退出） | [`peri-swarm/src/store/postgres/process_lock.rs`](../../peri-swarm/src/store/postgres/process_lock.rs) |
