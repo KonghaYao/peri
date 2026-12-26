@@ -93,8 +93,8 @@ function replayedNotifies(): Record<string, unknown>[] {
 }
 
 function configureReplay(entries: ToolJournalEntry[], prefix = 0): void {
-  resetToolReplayState()
-  configureToolReplay(entries, prefix)
+  resetToolReplayState(entries)
+  configureToolReplay(prefix)
 }
 
 // ─── 发布形状 ──────────────────────────────────────────────
@@ -307,6 +307,14 @@ describe('tool/result 等待表', () => {
     expect(error.message).toBe('workflow killed by host')
   })
 
+  test('workflow/kill 释放尚未消费的回放前缀', async () => {
+    capture()
+    const entries = [recorded()]
+    configureReplay(entries)
+    await handleRequest({ jsonrpc: '2.0', id: 72, method: 'workflow/kill' })
+    expect(entries).toHaveLength(0)
+  })
+
   test('run 结束收口以 cancelled 结算全部未决调用', async () => {
     const first = registerToolCall('tool-end-1', 'Read')
     const second = registerToolCall('tool-end-2', 'Bash')
@@ -330,6 +338,45 @@ describe('tool/result 等待表', () => {
 // ─── 记录回放（issue #407 阶段 2）────────────────────────────
 
 describe('tool() 记录回放', () => {
+  test('逐条释放回放结果，错误也占位，再读 journal 不倒带', async () => {
+    capture()
+    installToolGlobal('run-tool')
+    const entries = [
+      recorded(),
+      recorded({
+        toolSeq: 1,
+        outcome: { kind: 'error', code: 'tool_error', tool: 'Read', message: 'failed' },
+      }),
+      recorded({ toolSeq: 2, outcome: { kind: 'ok', content: 'last' } }),
+    ]
+    configureReplay(entries)
+    const read = () => tool('Read', { file_path: '/a' })
+    await expect(read()).resolves.toBe('recorded')
+    expect(entries).toHaveLength(2)
+    configureToolReplay(0)
+    expect((await expectToolError(read())).code).toBe('tool_error')
+    expect(entries).toHaveLength(1)
+    await expect(read()).resolves.toBe('last')
+    expect(entries).toHaveLength(0)
+    expect(replayedNotifies()).toHaveLength(3)
+  })
+
+  test('跳过 journal 后首次 live 释放前缀，迟到的 read 不能恢复回放', async () => {
+    capture()
+    installToolGlobal('run-tool')
+    const entries = [recorded(), recorded({ toolSeq: 1 })]
+    resetToolReplayState(entries)
+    const first = tool('Read', { file_path: '/a' })
+    expect(entries).toHaveLength(0)
+    configureToolReplay(0)
+    const second = tool('Read', { file_path: '/a' })
+    expect(taskParams(0).toolSeq).toBe(0)
+    expect(taskParams(1).toolSeq).toBe(1)
+    respond(taskParams(0).taskId, { kind: 'ok', content: 'first' })
+    respond(taskParams(1).taskId, { kind: 'ok', content: 'second' })
+    await expect(Promise.all([first, second])).resolves.toEqual(['first', 'second'])
+  })
+
   test('命中记录：返回记录值、不发 tool/task、先发 tool/replayed', async () => {
     capture()
     installToolGlobal('run-tool')
@@ -392,12 +439,14 @@ describe('tool() 记录回放', () => {
   test('arguments 深比较不等 → 转 live，live toolSeq 取当前 cursor', async () => {
     capture()
     installToolGlobal('run-tool')
-    configureReplay([
+    const entries = [
       recorded({ arguments: { file_path: '/recorded' } }),
       recorded({ toolSeq: 1, arguments: { file_path: '/second' } }),
-    ])
+    ]
+    configureReplay(entries)
 
     const first = tool('Read', { file_path: '/different' })
+    expect(entries).toHaveLength(0)
     expect(taskParams(0).toolSeq).toBe(0)
     expect(taskParams(0).agentSeq).toBe(0)
     respond(taskParams(0).taskId, { kind: 'ok', content: 'live-1' })
@@ -480,13 +529,15 @@ describe('tool() 记录回放', () => {
   test('journal 被 truncate 后不再回放，cursor 保持占位', async () => {
     capture()
     installToolGlobal('run-tool')
-    configureReplay([
+    const entries = [
       recorded({ toolSeq: 0, arguments: { file_path: '/a' } }),
       recorded({ toolSeq: 1, arguments: { file_path: '/a' } }),
-    ])
+    ]
+    configureReplay(entries)
 
     await expect(tool('Read', { file_path: '/a' })).resolves.toBe('recorded')
     noteJournalReset()
+    expect(entries).toHaveLength(0)
 
     const second = tool('Read', { file_path: '/a' })
     expect(taskParams(0).toolSeq).toBe(1)

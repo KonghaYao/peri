@@ -31,7 +31,6 @@ let currentCwd: string
 let currentBudget: number | null
 let currentResumeRunId: string | undefined
 let currentResumeJournal: WorkflowJournalEntry[] | undefined
-let currentResumeTools: ToolJournalEntry[] | undefined
 
 function parseBudgetTotal(params: unknown): number | undefined {
   if (!params || typeof params !== 'object' || !Object.hasOwn(params, 'budgetTotal')) {
@@ -185,7 +184,7 @@ function createPorts(): WorkflowPorts {
         // 回放前缀与 journal 可复用前缀同龄：只有引擎真正读取 journal
         // （续跑且脚本未变）后才启用回放；fresh run / scriptChanged 时
         // read 不会执行，回放保持禁用。
-        configureToolReplay(currentResumeTools ?? [], reusable.length)
+        configureToolReplay(reusable.length)
         return reusable.map((entry) => {
           const recovered: WorkflowJournalEntry = {
             ...entry,
@@ -299,10 +298,9 @@ export async function handleRequest(msg: JsonRpcRequest): Promise<void> {
       currentBudget = budgetTotal ?? null
       currentResumeRunId = p.resumeFromRunId
       currentResumeJournal = p.resume as WorkflowJournalEntry[] | undefined
-      currentResumeTools = resumeTools.entries
       // 新 run 的脚本工具序号从 0 起；在途 pending 由 run 结束/kill 的既有
       // rejectPendingToolCalls 收口，不在这里清空。
-      resetToolReplayState()
+      resetToolReplayState(currentResumeJournal ? resumeTools.entries : undefined)
       currentAbortController = new AbortController()
       send({
         jsonrpc: '2.0',
@@ -314,10 +312,12 @@ export async function handleRequest(msg: JsonRpcRequest): Promise<void> {
         },
       })
 
-      runWorkflowAsync(p).catch(async (err: unknown) => {
+      // 长时间运行的 Promise 和失败回调都不能持有原始 resumeTools。
+      const { runId, script, args, maxConcurrency } = p
+      runWorkflowAsync({ runId, script, args, maxConcurrency }).catch(async (err: unknown) => {
         await waitDrain()
         rpcNotify('workflow/done', {
-          runId: p.runId,
+          runId,
           status: 'failed' as const,
           error: String(err),
         })
@@ -328,6 +328,7 @@ export async function handleRequest(msg: JsonRpcRequest): Promise<void> {
     }
 
     case 'workflow/kill': {
+      noteJournalReset()
       currentAbortController?.abort()
       // 未完成任务的等待项以取消编码就地结算：不残留悬挂 promise（design §5.3）。
       // 宿主侧 kill 也会取消任务并投递取消结果；此处兜底覆盖投递丢失的窗口。
@@ -359,12 +360,12 @@ async function runWorkflowAsync({
   script,
   args,
   maxConcurrency,
-}: WorkflowStartParams): Promise<void> {
+}: Pick<WorkflowStartParams, 'runId' | 'script' | 'args' | 'maxConcurrency'>): Promise<void> {
   engine.parseScript(script) // validate early
 
   // 脚本工具原语：run 期间把 `globalThis.tool` 指向宿主工具通道；嵌套
   // `workflow()` 复用同一 run/hook，run 结束或 kill 后恢复宿主原有全局值。
-  const restoreToolGlobal = installToolGlobal(runId)
+  const restoreToolGlobal = installToolGlobal(runId, currentAbortController.signal)
   let result: WorkflowRunResult
   try {
     result = await engine.runWorkflow({
@@ -380,6 +381,7 @@ async function runWorkflowAsync({
       resume: !!currentResumeJournal,
     })
   } finally {
+    noteJournalReset()
     restoreToolGlobal()
     // 引擎退出后仍未结算的工具调用不会再有消费者：以 `cancelled` 收口，
     // 不残留悬挂 promise（宿主投递丢失或 kill 窗口）。

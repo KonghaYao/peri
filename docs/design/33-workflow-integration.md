@@ -170,7 +170,9 @@
 
 - `kind` 只有 `"ok"` / `"error"`；`content` 恒为字符串，`structuredContent` / `details` 无值时字段省略。
 - `code` 取值为 `tool_not_found` | `invalid_arguments` | `tool_unavailable` | `policy_denied` | `approval_unavailable` | `not_executed` | `tool_error` | `protocol_error` | `task_accepted` | `outcome_unknown` | `cancelled`。
-- run 结束/kill 时未决调用由 `rejectPendingToolCalls` 以 `cancelled` 结算（不残留悬挂 promise）。
+- 运行结束或取消时，`rejectPendingToolCalls` 以 `cancelled` 结算未决调用。
+  取消信号生效后、工具入口卸载前，新调用也以 `cancelled` 拒绝，不占用工具序号，
+  不发送 `tool/task` 或 `tool/replayed`。
 
 #### `tool/replayed`
 
@@ -271,24 +273,24 @@ const result = await tool('Read', { file_path: '/abs/path' })
 
 宿主以新的 run ID 启动恢复，将来源 run 写入 `resumeFromRunId`。严格读取 `journal.jsonl` 和 `tools.jsonl` 时，缺文件、I/O 错误、非法 JSON 或不连续的 Agent 序号需向调用方报告；有效的空文件表示来源运行没有相应调用。Agent 仅复用从 seq=0 起、参数 key 匹配的连续成功前缀；遇到 dead、skipped 或分叉后重新执行后续调用。脚本工具依据同一前缀决定是否复用，规则如下。
 
-新建的 run 在发布脚本工具任务前，将序号和任务 ID 持久化到 `tools-issued.jsonl`。结果落盘后才提交工具终态；结果落盘失败会将任务记为 `outcome_unknown` 并使 run 失败。恢复前，宿主核对每条已发布调用的结果。恢复链中，继承的前缀复制、分叉或结束前，新 run 不能作为另一轮恢复的来源。旧格式保留有效 `tools.jsonl` 的读取能力。Unix 上运行目录及其父目录的新增条目也在首次准入前同步到磁盘；其他平台沿用文件系统对目录项的掉电保证。磁盘清理保留最近 50 个已结束且已释放运行锁的目录，正在运行或无法确认状态的目录单独保留。
+新建的 run 在发布脚本工具任务前，将序号和任务 ID 持久化到 `tools-issued.jsonl`。结果落盘后才提交工具终态；结果落盘失败会将任务记为 `outcome_unknown` 并使 run 失败。恢复前，宿主核对每条已发布调用的结果。旧格式保留有效 `tools.jsonl` 的读取能力。Unix 上运行目录及其父目录的新增条目也在首次准入前同步到磁盘；其他平台沿用文件系统对目录项的掉电保证。磁盘清理保留最近 50 个已结束且已释放运行锁的目录，正在运行或无法确认状态的目录单独保留。
+
+恢复运行复制完继承的工具前缀、转入实时调用或未被取消而自然结束后，宿主才移除 `tool-replay.pending`。若取消打断了复制，即使随后收到 `workflow/done`，也保留标记并拒绝将该运行作为新的恢复来源，避免重复执行未复制的工具调用。
 
 宿主把每次脚本工具调用写入本 run 的 `tools.jsonl`（`ToolJournalEntry`，字段：
 `toolSeq` / `agentSeq` / `taskId` / `toolName` / `arguments` / `outcome`）。续跑时宿主经
 `workflow/start.resumeTools` 回传该文件，Node 侧按下述规则前缀回放：
 
-- **启用条件**：只有 `journalStore.read()` 真正执行（续跑且脚本未变）后
-  `configureToolReplay(entries, reusableAgentPrefix)` 才启用回放；fresh run 与
-  `scriptChanged` 不读 journal，回放保持禁用。
+- 工具回放模块接管校验后的记录数组。只有引擎实际调用 `journalStore.read()` 时，
+  `configureToolReplay(reusableAgentPrefix)` 才启用回放。新运行或脚本变更时不启用。
 - **匹配条件**（全部满足才回放）：`entry.toolSeq === cursor`（当前脚本工具序号）、
   `entry.agentSeq <= reusableAgentPrefix`、`toolName` 严格相等、`arguments` 与
   `args ?? {}` JSON 深度相等。
-- **命中**：`cursor += 1`，发 `tool/replayed`，按记录 `outcome` 返回
-  （`structuredContent ?? content`）或抛错；**不发布 `tool/task`**。
-- **首个不匹配转 live**：本次及之后全部走 live，不再尝试回放；`cursor` 仍随每次调用
-  递增，并以当前 `cursor` 作为 live `tool/task.toolSeq`。
-- 引擎判定 journal 分叉并 `truncate` 时调用 `noteJournalReset()`：只关闭回放，
-  **不复位 `cursor`**——本 run 的 `tools.jsonl` 是 append-only，已回放条目继续占位。
+- 命中时从回放数组移除该记录，递增 `cursor`，发送 `tool/replayed`，按记录
+  `outcome` 返回 `structuredContent ?? content` 或抛错。此时不发布 `tool/task`。
+- 首次转入实时调用或引擎因 journal 分叉执行 `truncate` 时，立即释放剩余回放记录，
+  **不复位 `cursor`**。已回放的条目仍占用序号，后续实时调用从当前 `cursor`
+  取 `tool/task.toolSeq` 并递增。取消和运行结束时也释放尚未消费的记录。
 - 每次 `agent_done` 进度事件使已完成 agent 计数 +1（含 journal 命中的 agent），
   live `tool/task.agentSeq` 取该计数。
 - 非安全边界不变：回放只复用宿主记录的结果，不校验 MCP schema、不截断结果。
