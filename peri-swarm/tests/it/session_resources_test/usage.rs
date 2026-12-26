@@ -314,30 +314,38 @@ async fn unmappable_official_resources_return_gateway_json_404() {
             "/v1/agents/sessions/agent-x/traces",
             "sessions.traces",
         ),
+        (Method::GET, "/v1/agents/history_stores", "history_stores"),
+        (Method::POST, "/v1/agents/memory_stores", "memory_stores"),
         (
-            Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/items",
-            "sessions.subagents.items",
+            Method::DELETE,
+            "/v1/agents/history_stores/x",
+            "history_stores",
         ),
         (
             Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/turns",
-            "sessions.subagents.turns",
+            "/v1/agents/history_stores/x/sessions",
+            "history_stores.sessions",
+        ),
+        (Method::GET, "/v1/agents/memory_stores/x", "memory_stores"),
+        (
+            Method::POST,
+            "/v1/agents/memory_stores/x/notes",
+            "memory_stores.notes",
+        ),
+        (
+            Method::DELETE,
+            "/v1/agents/memory_stores/x/notes/y",
+            "memory_stores.notes",
         ),
         (
             Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/turns/turn_1",
-            "sessions.subagents.turns",
+            "/v1/agents/sessions/traces/outcomes/y/evaluations",
+            "sessions.outcomes.evaluations",
         ),
         (
             Method::GET,
-            "/v1/agents/sessions/agent-x/subagents/sub_1/turns/turn_1/items",
-            "sessions.subagents.turns.items",
-        ),
-        (
-            Method::GET,
-            "/v1/agents/sessions/agent-x/turns/turn_1/items",
-            "sessions.turns.items",
+            "/v1/agents/sessions/x/outcomes/y/evaluations/z",
+            "sessions.outcomes.evaluations",
         ),
     ];
     for (method, path, resource) in cases {

@@ -443,6 +443,51 @@ async fn idle_error_fails_only_its_matching_turn() {
 }
 
 #[tokio::test]
+async fn cancelled_running_turn_replays_its_terminal_before_the_next_turn() {
+    let Fixture {
+        log,
+        store,
+        mut events,
+    } = fixture().await;
+    for (input, reason) in [("first", "cancelled"), ("second", "end_turn")] {
+        let (_, item) = log.record_user_input(Some(input), input).await.unwrap();
+        log.begin_turn(input, &turn_id_for_item(&item))
+            .await
+            .unwrap();
+        log.finish_turn(input, TurnOutcome::Completed(reason.into()))
+            .await;
+    }
+    let session = store.swarm_get_session("agent-1").await.unwrap().unwrap();
+    let replay = crate::service::replay_backlog(
+        store.as_ref(),
+        &session,
+        crate::domain::EventCursor::START,
+        false,
+    )
+    .await
+    .unwrap();
+    let terminals = |frames: Vec<StreamEvent>| {
+        frames
+            .into_iter()
+            .filter_map(|frame| match frame {
+                StreamEvent::Official(
+                    event @ (OfficialEvent::TurnCompleted { .. }
+                    | OfficialEvent::TurnCancelled { .. }
+                    | OfficialEvent::TurnFailed { .. }),
+                ) => Some(event),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let live = terminals(drain(&mut events));
+    assert_eq!(terminals(replay), live);
+    assert!(matches!(live.as_slice(), [
+        OfficialEvent::TurnCancelled { turn, .. },
+        OfficialEvent::TurnCompleted { .. },
+    ] if turn.id == "turn_input_first" && turn.started_at.is_some()));
+}
+
+#[tokio::test]
 async fn idle_state_update_terminal_is_the_active_turn() {
     let Fixture {
         log,
@@ -460,14 +505,13 @@ async fn idle_state_update_terminal_is_the_active_turn() {
     )));
     assert!(log.active_turn().is_none());
 
-    // Official vocabulary: a cancelled attempt is `turn.completed` with
-    // `status:"cancelled"`, and `turns.retrieve` must report the same status
-    // instead of inventing a successful completion.
+    // The ACP stop reason and the SDK event type describe the same outcome.
     assert!(seen.iter().any(|event| matches!(
         event,
-        StreamEvent::Official(crate::domain::OfficialEvent::TurnCompleted { turn, .. })
+        StreamEvent::Official(crate::domain::OfficialEvent::TurnCancelled { turn, .. })
             if turn.status == "cancelled"
     )));
+    assert!(!official_types(&seen).contains(&"agent.session.turn.completed"));
     let row = store
         .swarm_get_turn("agent-1", "turn_1")
         .await

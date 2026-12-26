@@ -807,6 +807,14 @@ pub trait SwarmService: Send + Sync {
         window: SubagentsWindow,
     ) -> Result<SubagentPage, SwarmError>;
 
+    async fn read_history(
+        &self,
+        _id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        Err(SwarmError::unsupported_resource(query.resource()))
+    }
+
     /// `sessions.subagents.retrieve`; an id outside this session is `404`.
     async fn get_subagent(
         &self,

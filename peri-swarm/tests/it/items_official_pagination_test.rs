@@ -55,6 +55,8 @@ async fn internal_only_pages_extend_the_raw_window_to_the_first_projection() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(seqs(&page), [2, 3, 4, 5]);
     assert_eq!(data_ids(&page), ["itim_answer"]);
+    assert_eq!(page["first_id"], "itim_answer");
+    assert_eq!(page["last_id"], "itim_answer");
     assert_eq!(page["data"][0]["content"][0]["text"], "assistant-4");
     assert_eq!(page["has_more"], true);
     assert_eq!(page["hasMore"], true);
@@ -79,6 +81,8 @@ async fn sdk_cursor_terminates_on_a_confirmed_internal_only_tail() {
     assert_eq!(data_ids(&pages[2]), ["itim_followup"]);
     assert_eq!(seqs(&pages[3]), [7]);
     assert_eq!(pages[3]["data"], json!([]));
+    assert_eq!(pages[3].get("first_id"), Some(&Value::Null));
+    assert_eq!(pages[3].get("last_id"), Some(&Value::Null));
     assert_eq!(pages[3]["has_more"], false);
     assert_eq!(pages[3]["nextCursor"], Value::Null);
 }
@@ -114,6 +118,8 @@ async fn cursor_inside_an_interleaved_item_returns_both_generations_once() {
         data_ids(&full),
         ["itim_opener", "itim_two_generations", "itim_later"]
     );
+    assert_eq!(full["first_id"], "itim_opener");
+    assert_eq!(full["last_id"], "itim_later");
     let expected = &full["data"][1];
     assert_eq!(expected["content"][0]["text"], "hello");
 
@@ -283,12 +289,27 @@ async fn raw_row_budget_rejects_a_whole_page_before_exceeding_the_cap() {
     }
 }
 
-// NODE_PATH 指向已安装 openai@7.60.0 的 node_modules；无需网关或模型凭据。
+// NODE_PATH 指向已安装官方 SDK 的 node_modules；无需网关或模型凭据。
 #[tokio::test]
-#[ignore = "requires Node.js and openai@7.60.0"]
+#[ignore = "requires Node.js and openai@7.60.0, 7.73.0 or 7.82.1"]
 async fn openai_sdk_iterates_past_internal_only_pages() {
     let harness = harness();
     seed_internal_pages(&harness).await;
+    harness
+        .store
+        .swarm_upsert_turn(peri_swarm::store::SwarmTurnRow {
+            logical_id: "agent-01".into(),
+            turn_id: "turn_opener".into(),
+            status: peri_swarm::domain::TurnStatus::Completed,
+            created_at: 1,
+            started_at: Some(1),
+            completed_at: Some(2),
+            error: None,
+            usage: None,
+            subagent_id: None,
+        })
+        .await
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, harness.router).await.unwrap() });

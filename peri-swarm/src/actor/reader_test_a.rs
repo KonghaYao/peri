@@ -188,21 +188,21 @@ async fn live_deltas_do_not_change_a_cancelled_terminal() {
     log.finish_turn("req-1", TurnOutcome::Completed("cancelled".into()))
         .await;
     let seen = drain(&mut events);
-    let completed = seen
+    let cancelled = seen
         .iter()
         .find_map(|event| match event {
-            StreamEvent::Official(OfficialEvent::TurnCompleted { turn, .. }) => Some(turn),
+            StreamEvent::Official(OfficialEvent::TurnCancelled { turn, .. }) => Some(turn),
             _ => None,
         })
-        .expect("turn.completed");
-    assert_eq!(completed.status, "cancelled");
+        .expect("turn.cancelled");
+    assert_eq!(cancelled.status, "cancelled");
     assert_eq!(
         official_types(&seen),
         [
             "agent.session.turn.output_text.done",
             "agent.session.turn.content_part.done",
             "agent.session.turn.item.done",
-            "agent.session.turn.completed",
+            "agent.session.turn.cancelled",
             "agent.session.idle",
         ],
         "deltas neither repeat the item nor change the cancelled terminal: {seen:?}"

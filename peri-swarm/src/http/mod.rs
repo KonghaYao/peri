@@ -14,6 +14,7 @@ mod automation_request;
 mod automations;
 mod error;
 mod handlers;
+mod history;
 mod internal_artifacts;
 pub mod openai;
 pub mod request;
@@ -347,6 +348,47 @@ pub(crate) fn gateway_router(state: AppState) -> Router {
     let sessions = Router::new()
         .merge(vault_routes)
         .merge(registry_routes)
+        // Reserve the official store names before a dynamic agent-id match.
+        .route(
+            "/v1/agents/history_stores",
+            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/history_stores/{store_id}",
+            get(handlers::unsupported_resource)
+                .post(handlers::unsupported_resource)
+                .delete(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/history_stores/{store_id}/sessions",
+            get(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/memory_stores",
+            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/memory_stores/{store_id}",
+            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/memory_stores/{store_id}/notes",
+            get(handlers::unsupported_resource).post(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/memory_stores/{store_id}/notes/{note_id}",
+            get(handlers::unsupported_resource)
+                .post(handlers::unsupported_resource)
+                .delete(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/sessions/{logical_id}/outcomes/{outcome_id}/evaluations",
+            get(handlers::unsupported_resource),
+        )
+        .route(
+            "/v1/agents/sessions/{logical_id}/outcomes/{outcome_id}/evaluations/{evaluation_id}",
+            get(handlers::unsupported_resource),
+        )
         .route(
             "/v1/agents/sessions",
             get(handlers::list_sessions).post(handlers::create_session),
@@ -394,7 +436,7 @@ pub(crate) fn gateway_router(state: AppState) -> Router {
         )
         .route(
             "/v1/agents/sessions/{logical_id}/turns/{turn_id}/items",
-            get(handlers::unsupported_resource),
+            get(history::turn_items),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/traces",
@@ -422,19 +464,19 @@ pub(crate) fn gateway_router(state: AppState) -> Router {
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/items",
-            get(handlers::unsupported_resource),
+            get(history::subagent_items),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/turns",
-            get(handlers::unsupported_resource),
+            get(history::subagent_turns),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/turns/{turn_id}",
-            get(handlers::unsupported_resource),
+            get(history::subagent_turn),
         )
         .route(
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/turns/{turn_id}/items",
-            get(handlers::unsupported_resource),
+            get(history::subagent_turn_items),
         )
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

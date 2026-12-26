@@ -33,7 +33,7 @@ mod mcp;
 mod metadata;
 mod pages;
 mod session;
-pub(crate) use pages::query_fields;
+pub(crate) use pages::{query_fields, resource_window};
 pub(crate) use session::{resolve_create, StreamOptions};
 
 pub use environments::{
@@ -85,6 +85,8 @@ pub struct CreateSessionBody {
     #[serde(default)]
     pub input: Option<CreateInputBody>,
     #[serde(default)]
+    pub events: Option<Vec<Value>>,
+    #[serde(default)]
     pub environment: Option<EnvironmentBody>,
     #[serde(default)]
     pub vault_ids: UpdateField<Value>,
@@ -107,6 +109,8 @@ pub struct CreateSessionBody {
     pub spend_control: UpdateField<Value>,
     #[serde(default)]
     pub access_programs: UpdateField<Value>,
+    #[serde(default)]
+    pub expires_after: UpdateField<Value>,
 }
 
 /// The official `SessionAgentConfigParam` overrides plus the historical
@@ -177,6 +181,8 @@ pub struct UpdateSessionBody {
     pub spend_control: UpdateField<Value>,
     #[serde(default)]
     pub access_programs: UpdateField<Value>,
+    #[serde(default)]
+    pub expires_after: UpdateField<Value>,
     #[serde(default)]
     pub vault_ids: UpdateField<Value>,
 }
@@ -532,6 +538,15 @@ fn agent_model_not_string() -> SwarmError {
 }
 
 pub fn resolve_create_input(body: &CreateSessionBody) -> Result<Option<String>, SwarmError> {
+    if let Some(events) = &body.events {
+        if body.input.is_some() {
+            return Err(metadata::metadata_invalid(
+                "events",
+                "input and message events are mutually exclusive",
+            ));
+        }
+        return events::initial_message(events).map(Some);
+    }
     let Some(input) = &body.input else {
         return Ok(None);
     };
@@ -644,7 +659,12 @@ pub fn resolve_update(body: UpdateSessionBody) -> Result<SessionUpdateCommand, S
     if !body.agent_id.is_keep() {
         return Err(super::agent_request::unknown_field("agent_id"));
     }
-    session::check_controls(&body.review, &body.spend_control, &body.access_programs)?;
+    session::check_controls(
+        &body.review,
+        &body.spend_control,
+        &body.access_programs,
+        &body.expires_after,
+    )?;
     let model = match agent.as_ref().map(|agent| &agent.model) {
         None | Some(UpdateField::Keep) => None,
         Some(UpdateField::Clear) => return Err(agent_model_not_string()),

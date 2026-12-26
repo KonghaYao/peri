@@ -338,7 +338,35 @@ fn resolve_official_envelope(
         ));
     }
 
-    let event = items[0]
+    let (kind, event) = event_fields(&items[0])?;
+    if kind == OFFICIAL_CANCEL_EVENT {
+        return cancel_submission(logical_id, headers, event);
+    }
+    let text = message_text(kind, event)?;
+    official_submission(logical_id, headers, InputKind::User, text)
+}
+
+/// Creation accepts a message event but has no running turn to cancel.
+pub(super) fn initial_message(events: &[Value]) -> Result<String, SwarmError> {
+    let [event] = events else {
+        return Err(official_invalid(
+            "events",
+            "expected one initial message event",
+        ));
+    };
+    let (kind, event) = event_fields(event)?;
+    let text = message_text(kind, event)?;
+    if text.trim().is_empty() {
+        return Err(official_invalid(
+            "events[0].input",
+            "message text must not be empty",
+        ));
+    }
+    Ok(text)
+}
+
+fn event_fields(value: &Value) -> Result<(&str, &serde_json::Map<String, Value>), SwarmError> {
+    let event = value
         .as_object()
         .ok_or_else(|| official_invalid("events[0]", "each event must be an object"))?;
     let kind = event
@@ -355,37 +383,46 @@ fn resolve_official_envelope(
             "this event field is not supported",
         ));
     }
-    if kind == OFFICIAL_CANCEL_EVENT {
-        if event.contains_key("input") {
+    Ok((kind, event))
+}
+
+fn cancel_submission(
+    logical_id: &LogicalId,
+    headers: &HeaderMap,
+    event: &serde_json::Map<String, Value>,
+) -> Result<InputSubmission, SwarmError> {
+    if event.contains_key("input") {
+        return Err(official_invalid(
+            "events[0].input",
+            "the cancel event does not accept `input`",
+        ));
+    }
+    let control = match event.get("turn_id") {
+        None => InputKind::Control,
+        Some(Value::String(id))
+            if id.starts_with("turn_")
+                && (6..=128).contains(&id.len())
+                && id.bytes().all(|byte| byte.is_ascii_graphic()) =>
+        {
+            InputKind::CancelTurn {
+                turn_id: id.clone(),
+            }
+        }
+        Some(_) => {
             return Err(official_invalid(
-                "events[0].input",
-                "the cancel event does not accept `input`",
+                "events[0].turn_id",
+                "expected a non-empty turn id",
             ));
         }
-        let control = match event.get("turn_id") {
-            None => InputKind::Control,
-            Some(Value::String(id))
-                if id.starts_with("turn_")
-                    && (6..=128).contains(&id.len())
-                    && id.bytes().all(|byte| byte.is_ascii_graphic()) =>
-            {
-                InputKind::CancelTurn {
-                    turn_id: id.clone(),
-                }
-            }
-            Some(_) => {
-                return Err(official_invalid(
-                    "events[0].turn_id",
-                    "expected a non-empty turn id",
-                ));
-            }
-        };
-        return official_submission(logical_id, headers, control, "cancel".to_owned());
-    }
+    };
+    official_submission(logical_id, headers, control, "cancel".to_owned())
+}
+
+fn message_text(kind: &str, event: &serde_json::Map<String, Value>) -> Result<String, SwarmError> {
     if kind != OFFICIAL_INPUT_EVENT {
         return Err(official_invalid(
             "events[0].type",
-            "only `agent.session.input.message` and `agent.session.input.cancel` are supported by this path",
+            "expected an `agent.session.input.message` event",
         ));
     }
     let Some(input) = event.get("input") else {
@@ -401,8 +438,8 @@ fn resolve_official_envelope(
         ));
     };
     let text = resolve_official_input_text(messages, "events[0].input")?;
-    check_len("text", &text, MAX_TEXT_BYTES)?;
-    official_submission(logical_id, headers, InputKind::User, text)
+    check_len("events[0].input", &text, MAX_TEXT_BYTES)?;
+    Ok(text)
 }
 
 pub(super) fn resolve_official_input_text(

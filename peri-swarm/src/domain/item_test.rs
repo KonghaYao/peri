@@ -99,7 +99,9 @@ fn item_page_exposes_cursor_and_has_more() {
     assert_eq!(value["hasMore"], json!(true));
     assert_eq!(value["has_more"], json!(true));
     assert_eq!(value["order"], json!("asc"));
-    assert_eq!(value.as_object().expect("page").len(), 9);
+    assert_eq!(value.as_object().expect("page").len(), 11);
+    assert_eq!(value["first_id"], "itim_test");
+    assert_eq!(value["last_id"], "itim_test");
     assert_eq!(value["data"][0]["type"], json!("message"));
     assert_eq!(value["data"][0]["turn_id"], json!("turn_test"));
     assert_eq!(value["data"].as_array().map(Vec::len), Some(1));

@@ -62,3 +62,13 @@ list 的 `agent_id` 按会话快照精确过滤后才分页。`root` 只匹配 i
 客户端断线不会停止执行。读历史不会重放旧命令；宿主中断后何时能继续执行、何时应报告结果未知，见 [Swarm 恢复边界](60-swarm-host.md)。
 
 [返回 60 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)
+
+## SDK 的历史范围与终态
+
+1. create 可接受单条文本 message 的 `events`，与 `input` 互斥。明确指定 `expires_after`（含 null）会被拒绝。Mini 无到期删除能力。
+2. 取消请求只表明控制操作被受理。排队中取消、执行中取消与回放使用同一官方终态 `agent.session.turn.cancelled`，Peri 原生帧保持原契约。
+3. `HistoryQuery` 将目标和窗口一起交给拥有会话的执行者。根 turn 先验证归属、定位起始项并核对边界，随后按公开 item ID 翻页。其他会话的 ID 无权扩大范围。页内附 `first_id`、`last_id`，空页均为 null。
+4. 子线程查询只读取当前会话树内目标 thread 自己的用户与助手消息。排除继承记录、系统内容、压缩记录、隐藏消息、工具内部内容和推理。每批 100 行，最多 20 批和 8 MiB。读取前后核对元数据，超限或证据不足时明确报错。
+5. 当前子 turn 采用子线程生命周期。更早的 turn 需要有最终回答才能确认完成。没有分轮用量时返回 null。只读投影不唤起第二套执行循环。
+
+[协议清单与缺口](../verification/swarm-agents-api.md) · [集成调用](../reference/swarm-agent-integration.md)

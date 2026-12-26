@@ -65,7 +65,16 @@ pub(super) fn check_controls(
     review: &UpdateField<Value>,
     spend: &UpdateField<Value>,
     access: &UpdateField<Value>,
+    expiration: &UpdateField<Value>,
 ) -> Result<(), SwarmError> {
+    // An idle host timeout never deletes a session. Even null is an explicit
+    // expiration policy and must not be acknowledged by this deployment.
+    if !expiration.is_keep() {
+        return Err(SwarmError::unsupported_contract_field(
+            "expires_after",
+            "expiration_unavailable",
+        ));
+    }
     match review {
         UpdateField::Keep => {}
         UpdateField::Set(Value::String(mode)) if mode == "none" => {}
@@ -132,7 +141,12 @@ pub(crate) async fn resolve_create(
     root: &Path,
 ) -> Result<(CreateSessionCommand, Option<StreamOptions>), SwarmError> {
     let stream = stream_options(&body)?;
-    check_controls(&body.review, &body.spend_control, &body.access_programs)?;
+    check_controls(
+        &body.review,
+        &body.spend_control,
+        &body.access_programs,
+        &body.expires_after,
+    )?;
     let vault_ids = session_vaults::resolve_ids(std::mem::take(&mut body.vault_ids))?;
     let vault_allowed_domains = session_vaults::resolve_network(&body)?;
     if (vault_allowed_domains.is_some()

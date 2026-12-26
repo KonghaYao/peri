@@ -74,6 +74,7 @@ Mini 且不探测 Engine。无 `telemetry` 构建由
 | `peri-swarm/src/http/mod.rs`（`build_router`、`CONTRACT_HEADER`、`EXPECT_HEADER`、`MAX_BODY_BYTES`） | [`peri-swarm/src/http/mod.rs`](../../peri-swarm/src/http/mod.rs) |
 | `http::auth::guard`（Bearer、`x-peri-swarm-expect`、Beta、Vault 请求目标门禁） | [`peri-swarm/src/http/auth.rs`](../../peri-swarm/src/http/auth.rs) |
 | `http::error`（错误信封、`status_for`、Vault 信封投影、axum rejection 映射） | [`peri-swarm/src/http/error.rs`](../../peri-swarm/src/http/error.rs) |
+| turn 与子线程历史的查询、转交、读取、投影 | [HTTP](../../peri-swarm/src/http/history.rs) · [查询类型](../../peri-swarm/src/domain/history.rs) · [读取](../../peri-swarm/src/actor/runtime/subagents/history.rs) · [投影](../../peri-swarm/src/service/subagents/history.rs) |
 | 会话、事件、items、turns、subagents、metrics、environments handlers | [`peri-swarm/src/http/handlers.rs`](../../peri-swarm/src/http/handlers.rs) |
 | SSE 编码（`create_response`、`event_response`、`event_stream`、heartbeat/gap） | [`peri-swarm/src/http/sse.rs`](../../peri-swarm/src/http/sse.rs) |
 | 请求解析入口（create/update body、`resolve_logical_id`、`resolve_create_agent`） | [`peri-swarm/src/http/request.rs`](../../peri-swarm/src/http/request.rs) |

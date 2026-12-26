@@ -347,6 +347,20 @@ impl OfficialReplay {
             }
             if let RowFrame::OpensTurn { turn, text } = frame {
                 open = Some(*turn);
+                let turn_id = &turns[*turn].turn_id;
+                if let Some(row) = self.persisted.get(turn_id).filter(|row| {
+                    row.started_at.is_none()
+                        && matches!(row.status, TurnStatus::Queued | TurnStatus::Cancelled)
+                }) {
+                    // A queued cancellation has an opener but no execution.
+                    out.push(StreamEvent::Official(OfficialEvent::queued_turn_created(
+                        &self.logical_id,
+                        turn_id,
+                        row.created_at,
+                    )));
+                    self.push_item_added(item, turn_id, text, &mut out);
+                    continue;
+                }
                 out.push(StreamEvent::Official(OfficialEvent::session_in_progress(
                     &turns[*turn].turn_id,
                     self.official_session(crate::domain::SessionStatus::InProgress),

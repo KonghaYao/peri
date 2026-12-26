@@ -731,6 +731,19 @@ impl SessionCommands for LocalSessionDirectory {
             .await
     }
 
+    async fn read_history(
+        &self,
+        id: &LogicalId,
+        query: crate::domain::HistoryQuery,
+    ) -> Result<crate::domain::HistoryPage, SwarmError> {
+        require_existing(self, id).await?;
+        self.lease(id, CommandClass::Read)
+            .await?
+            .executor()
+            .read_history(id, query)
+            .await
+    }
+
     async fn get_subagent(
         &self,
         id: &LogicalId,

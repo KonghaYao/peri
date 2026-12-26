@@ -112,15 +112,19 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 | `GET` | `/v1/agents/sessions/{logical_id}/turns/{turn_id}` | `turns.retrieve`，带 `usage` |
 | `GET` | `/v1/agents/sessions/{logical_id}/subagents` | 从 Peri 会话树派生的子线程 |
 | `GET` | `/v1/agents/sessions/{logical_id}/subagents/{subagent_id}` | 单个子线程 |
+| `GET` | `…/turns/{turn_id}/items` | 仅该根 turn 的公开 items |
+| `GET` | `…/subagents/{id}/items` | 该子线程自己的公开对话 |
+| `GET` | `…/subagents/{id}/turns`、`…/turns/{turn_id}`、`…/turns/{turn_id}/items` | 在同一子线程下列举、读取 turn 和按 turn 读取消息 |
+
+创建会话时可用 `events` 提交一个文本消息事件，与 `input` 互斥。取消的终态事件为 `agent.session.turn.cancelled`。
 
 ### 2.2 未映射的官方资源（`404 unsupported_contract`）
 
 | 路径 | `details.resource` 示例 |
 | --- | --- |
-| `…/turns/{turn_id}/items` | `sessions.turns.items` |
 | `…/traces` | `sessions.traces` |
-| `…/subagents/{id}/items` | `sessions.subagents.items` |
-| `…/subagents/{id}/turns`、`…/subagents/{id}/turns/{turn_id}`、`…/subagents/{id}/turns/{turn_id}/items` | `sessions.subagents.turns` / `sessions.subagents.turns.items` |
+| `…/outcomes/{id}/evaluations` 及单条评价 | 结果评价 |
+| `/v1/agents/history_stores` 与 `/v1/agents/memory_stores` 及其子资源 | 存储管理 |
 
 这些路径是**明确的 404**，不是权限错误，也不代表「稍后可用」；不要用重试掩盖
 （`peri-swarm/src/http/handlers.rs` 的 `unsupported_resource`、`peri-swarm/src/domain/error.rs`
@@ -472,7 +476,7 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
 | `turn` | 否 | 无 | 网关 turn 快照：`started` → `completed` / `failed` |
 | `gap` | 否 | 无 | `{"fromSeq","toSeq"}`；发出后流结束 |
 | `heartbeat` | 否 | 无 | `{"lastItemSeq": <MAX(seq)>}` |
-| `agent.session.*` | 否 | 无 | 官方帧（16 种，见 §10） |
+| `agent.session.*` | 否 | 无 | 官方帧（17 种，见 §10） |
 
 **只有携带 `id` 的持久化 `item` 才推进持久游标**。不要把实时 delta、`turn`、官方事件或
 `gap` 的到达当作续读位置（`peri-swarm/src/http/sse.rs` 的 `event_stream`）。
@@ -1240,7 +1244,7 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - **速率限制、配额、多租户隔离**：未实现；部署级 Bearer 即全部权限。
 - **版本端点**：没有 `/version`；版本只有响应头 `x-peri-swarm-contract`。
 - **`/usage` 路由**：不存在；用量按 §6 读取。
-- **`traces` / `turns/{id}/items`**：未映射（§2.2）。
+- **traces、outcome evaluations** 见 §2.2。
 - **artifacts 上传 REST 路由**：官方 artifacts API 没有定义 upload；`POST .../artifacts`
   返回 `405 method_not_allowed`，不创建内容。上传只经模型侧注入的工具 `upload_artifact`
   完成（§2.7）。未配置 artifact 后端时四条 REST 路由 `503 storage_unavailable`，也不注入
@@ -1248,15 +1252,7 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - **artifacts 的 TTL/GC 与内容编辑**：没有过期清理或 blob GC；`expires_at` 保留为列但恒为
   `null`，`DELETE` 只删元数据行，CAS blob 保留（可能被其他行共享）。删除会话按外键级联
   删除其元数据行，blob 不删除。
-- **缺 17 种官方事件**：官方 `AgentSessionEvent` 共 33 种，本网关发 16 种；缺环境生命周期
-  8 种、工具输出增量、subagent 3 种、`turn.cancelled` 与 reasoning 4 种。取消在实时流折叠为
-  `turn.completed(status="cancelled")`；持久行同为 `TurnStatus::Cancelled`，回放按持久状态
-  原样发 `turn.completed(status="cancelled")`，**不会改写为 `completed`**
-  （`peri-swarm/src/actor/reader/turns.rs` 的终态持久化、`peri-swarm/src/store/mod.rs` 的
-  `SwarmTurnRow::to_official`、`peri-swarm/src/service/replay.rs` 的 `OfficialReplay::push_terminal`）。
-- **`turn.cancelled`**：官方协议存在该事件，但本网关**不发送**；取消以
-  `turn.completed(status="cancelled")` 表达（官方核验见
-  [事件核验](../verification/peri-swarm-official-events-2026-11-21.md)）。
+- **官方事件** 已声明 17/43，缺环境、评价、预算、过期、子代理、命令增量与推理摘要等 26 种。详见[核验矩阵](../verification/swarm-agents-api.md)。
 - **stdio MCP**：`422 unsupported_tool`；只支持 HTTP transport。
 - **纯官方 SDK 触发审批**：`require_approval` 是 Peri 扩展，官方入参无法声明。客户端仍需识别主动提问产生的 `requires_action`。
 - **没有能力/存活端点**：没有 `/readyz`、`/livez` 或 capabilities 路由；存活判定与生效权限
