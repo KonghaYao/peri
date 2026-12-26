@@ -28,6 +28,102 @@ fn targeted(input_id: &str, turn_id: &str) -> InputSubmission {
     submission
 }
 
+async fn host_running(fixture: &Fixture, request_id: &str, kind: &str) {
+    fixture
+        .log
+        .ingest(
+            "session/update",
+            &json!({
+                "sessionId": LOGICAL_ID,
+                "update": {"sessionUpdate": "state_update", "state": "running"},
+                "_meta": {
+                    "peri.requestId": request_id,
+                    "peri.generation": "generation-1",
+                    "peri.runKind": kind,
+                },
+            }),
+        )
+        .await;
+}
+
+async fn start_prompt(fixture: &Fixture) {
+    open_turn(&fixture.runtime, "prompt-1", "turn_1").await;
+    host_running(fixture, "prompt-1", "execution").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_cancel_waits_for_its_own_execution_and_releases_admission() {
+    let fixture = fixture(false).await;
+    let id = logical_id();
+    open_turn(&fixture.runtime, "prompt-1", "turn_1").await;
+    let mut cancel = std::pin::pin!(fixture.service.cancel_turn(&id, Some("prompt-1")));
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    assert_no_host_request(&fixture.server);
+    assert!(fixture.runtime.gate.admission().try_lock().is_ok());
+
+    // A previous turn or a queued run without an admitted steer cannot authorise a stop.
+    host_running(&fixture, "old-prompt", "execution").await;
+    host_running(&fixture, "prompt-1", "queued").await;
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    assert_no_host_request(&fixture.server);
+    host_running(&fixture, "prompt-1", "execution").await;
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    let message = bounded(fixture.server.recv(), "cancel reached the running host")
+        .await
+        .unwrap();
+    assert!(
+        matches!(message, IncomingMessage::Notification { method, .. } if method == "session/cancel")
+    );
+    fixture
+        .log
+        .finish_turn("prompt-1", TurnOutcome::Completed("cancelled".into()))
+        .await;
+    fixture.runtime.gate.clear();
+    bounded(cancel, "cancel observed closure").await.unwrap();
+    assert_no_host_request(&fixture.server);
+    let turn = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.status, TurnStatus::Cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_ending_during_startup_cannot_forward_cancel_to_its_successor() {
+    let fixture = fixture(false).await;
+    let id = logical_id();
+    open_turn(&fixture.runtime, "req-1", "turn_1").await;
+    let mut cancel = std::pin::pin!(fixture.service.cancel_turn(&id, None));
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    assert_no_host_request(&fixture.server);
+    close_first_turn(&fixture.runtime).await;
+    open_turn(&fixture.runtime, "req-2", "turn_2").await;
+    host_running(&fixture, "req-2", "execution").await;
+    bounded(cancel, "old cancellation must finish")
+        .await
+        .unwrap();
+    assert_no_host_request(&fixture.server);
+    assert!(fixture.runtime.gate.is_current("req-2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_running_frame_rejects_cancel_without_a_receipt() {
+    let fixture = fixture(false).await;
+    open_turn(&fixture.runtime, "prompt-1", "turn_1").await;
+    let error = fixture
+        .service
+        .accept_input(&logical_id(), targeted(CANCEL_ID, "turn_1"))
+        .await
+        .expect_err("the host has not confirmed a cancellable execution");
+    assert_eq!(error.code(), ErrorCode::QueueUnavailable);
+    assert_eq!(error.details()["reason"], "execution_start_timeout");
+    assert_unwritten(&fixture.store, CANCEL_ID).await;
+    assert_no_host_request(&fixture.server);
+    assert!(fixture.runtime.gate.is_current("prompt-1"));
+}
+
 #[tokio::test]
 async fn targeted_stop_does_not_cancel_a_new_running_turn_or_record_a_receipt() {
     let fixture = fixture(false).await;
@@ -132,6 +228,7 @@ async fn targeted_cancel_uses_v2_session_metadata() {
 async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approvals() {
     let fixture = fixture(false).await;
     let approval_id = pending_approval(&fixture).await;
+    host_running(&fixture, "prompt-1", "execution").await;
     fixture.runtime.gate.publish(TurnSlot {
         request_id: "prompt-1".to_owned(),
         started_at: "2026-01-01T00:00:00Z".to_owned(),
@@ -191,7 +288,7 @@ async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approval
 async fn a_cancel_that_never_reaches_the_host_writes_no_receipt() {
     // 关闭的传输：`session/cancel` 下发失败。
     let fixture = fixture(true).await;
-    fixture.runtime.gate.publish(running("prompt-1"));
+    start_prompt(&fixture).await;
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)
@@ -243,7 +340,7 @@ async fn a_failed_cancel_redelivery_reports_the_existing_receipt() {
     set_cancel_settle_wait(Duration::from_millis(50));
     // 首次下发成功：收据已写，取消目标已绑定。
     let fixture = fixture(false).await;
-    fixture.runtime.gate.publish(running("prompt-1"));
+    start_prompt(&fixture).await;
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)
@@ -305,7 +402,7 @@ async fn a_failed_cancel_redelivery_reports_the_existing_receipt() {
 
     // 传输可用时同键重发成功：202 existing，且不新增 item。
     let fixture = super::fixture(false).await;
-    fixture.runtime.gate.publish(running("prompt-1"));
+    start_prompt(&fixture).await;
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)
@@ -353,7 +450,7 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
     let fixture = fixture(false).await;
     // 宿主收到取消但不应答终态：等待窗口到期后仍必须以 202 返回。
     set_cancel_settle_wait(Duration::from_millis(50));
-    fixture.runtime.gate.publish(running("prompt-1"));
+    start_prompt(&fixture).await;
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)

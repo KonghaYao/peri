@@ -418,19 +418,41 @@ impl AcpSwarmService {
             if expected.is_some_and(|expected| expected != slot.request_id) {
                 return Ok(());
             }
+            slot.request_id
+        };
+        // The first poll of _peri/turn only enqueues the RPC. Wait outside
+        // admission for this host's running frame, then bind the send again.
+        let deadline = tokio::time::Instant::now() + cancel_settle_wait();
+        let started = tokio::time::timeout_at(deadline, runtime.log.await_execution(&active))
+            .await
+            .map_err(|_| {
+                SwarmError::queue_unavailable("session/cancel").with_details(json!({
+                    "operation": "session/cancel",
+                    "reason": "execution_start_timeout",
+                }))
+            })?;
+        if started {
+            let _admission = runtime.gate.admission().lock().await;
+            if !runtime.gate.is_current(&active)
+                || runtime.log.active_turn().as_deref() != Some(active.as_str())
+            {
+                return Ok(());
+            }
             runtime
                 .child
                 .cancel(None)
                 .await
                 .map_err(|error| queue_unavailable("session/cancel", error))?;
-            slot.request_id
-        };
+        }
         // Wait for *this* turn to leave the slot. A new turn cannot occupy it
         // before that happens, and the predicate also releases us if the slot
         // was already taken by a newer turn.
         if !runtime
             .gate
-            .wait_closed(&active, cancel_settle_wait())
+            .wait_closed(
+                &active,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
             .await
         {
             tracing::warn!(
