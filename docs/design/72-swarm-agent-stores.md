@@ -96,4 +96,6 @@ erDiagram
 
 [管理接口测试](../../peri-swarm/tests/it/agent_stores_test.rs)覆盖库类型和成员隔离、删除后复用会话 ID、翻页和笔记版本冲突。[迁移测试](../../peri-swarm/src/store/postgres/schema_test_v6.rs)覆盖旧库升级、同名对象冲突、索引修复与外键校验。
 
+[官方 SDK 验收脚本](../../peri-swarm/scripts/sdk_stores_e2e.py)使用 Python SDK 3.76.1 严格校验 15 个操作的响应和分页。仅在配有本地模型、两套可丢弃数据库的隔离 Mini 中运行。设置 `PERI_SWARM_BASE_URL`（本机地址含 `/v1`）、`PERI_SWARM_API_KEY` 和 `PERI_SWARM_MODEL` 后，从仓库根执行 `python3 peri-swarm/scripts/sdk_stores_e2e.py`。测试后随临时数据库清理记忆库，官方接口不支持删除记忆库。
+
 [返回 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)
