@@ -665,6 +665,16 @@ impl SqliteSessionData {
         Ok(Some((rowid, parent)))
     }
 
+    pub(super) async fn lock_blob_handle(
+        connection: &mut SqliteConnection,
+    ) -> SessionResourceResult<sqlx::sqlite::LockedSqliteHandle<'_>> {
+        connection.lock_handle().await.map_err(|error| {
+            SessionResourceError::from(HistoryWindowError::ReadFailed {
+                detail: format!("sqlite handle is unavailable: {error}"),
+            })
+        })
+    }
+
     /// 在已锁定的连接上执行一次同步 blob 读取；锁在返回前释放。
     ///
     /// `table`/`column` 必须是带 NUL 的静态字节串：blob 句柄存活期间不能再执行其它语句。
@@ -675,11 +685,7 @@ impl SqliteSessionData {
         rowid: i64,
         read: impl FnOnce(&BlobReader) -> Result<T, BlobReadError>,
     ) -> SessionResourceResult<Result<T, BlobReadError>> {
-        let mut locked = connection.lock_handle().await.map_err(|error| {
-            SessionResourceError::from(HistoryWindowError::ReadFailed {
-                detail: format!("sqlite handle is unavailable: {error}"),
-            })
-        })?;
+        let mut locked = Self::lock_blob_handle(connection).await?;
         let result = match super::blob_reader::open_blob(&mut locked, table, column, rowid) {
             Ok(reader) => read(&reader),
             Err(error) => Err(error),
