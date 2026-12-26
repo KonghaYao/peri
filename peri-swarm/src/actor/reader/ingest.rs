@@ -16,10 +16,13 @@ impl ItemLog {
                 queued,
             } => {
                 let mut state = self.state.lock();
-                if state.active.as_deref() == Some(request_id.as_str())
+                if !queued
+                    && state.active.as_deref() == Some(request_id.as_str())
                     && state.generation.is_none()
                 {
                     state.generation = Some(generation);
+                    // A cancel waiting on this turn can now reach a live ACP token.
+                    self.active_watch.send_modify(|_| {});
                 } else if queued && state.active.is_some() {
                     // A queued run continues the turn only while a steer still
                     // waits to be adopted: an adopted run alone does not adopt a
@@ -44,6 +47,7 @@ impl ItemLog {
                             request_id,
                             generation: claimed,
                         });
+                        self.active_watch.send_modify(|_| {});
                     }
                 }
             }

@@ -120,6 +120,27 @@ impl ItemLog {
         self.state.lock().steer_owns_turn()
     }
 
+    /// Sending a session-wide cancel before the host admits its prompt can lose
+    /// the cancel or abort admission before the host can emit a terminal.
+    /// Return false if this turn closes before a matching execution starts.
+    pub(in crate::actor) async fn await_execution(&self, request_id: &str) -> bool {
+        let mut changes = self.active_watch.subscribe();
+        loop {
+            {
+                let state = self.state.lock();
+                if state.active.as_deref() != Some(request_id) {
+                    return false;
+                }
+                if state.generation.is_some() || state.continuation.is_some() {
+                    return true;
+                }
+            }
+            if changes.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
     /// Wait until `request_id` is no longer the open turn.
     ///
     /// `true` means the terminal was observed; `false` means the timeout

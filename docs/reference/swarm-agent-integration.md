@@ -593,8 +593,8 @@ curl -sS -X POST "$BASE/v1/agents/sessions/agent-demo-01/events" \
   -d '{ "events": [{ "type": "agent.session.input.cancel" }] }'
 ```
 
-取消作用于运行中或已受理未启动的 turn；两者都不存在时，不指定目标的取消是 no-op。`202` 不证明执行已停止，也不保证工具调用
-已中断——以 `turn` 终态与后续 `turns.retrieve` 为准。
+取消作用于运行中或已受理未启动的 turn。两者都不存在时，不指定目标的取消是 no-op。
+`202` 只表示已受理，执行是否停止以 `turns.retrieve` 返回的终态为准。
 
 控制命令由会话执行者的 `TurnGate` 裁决（`peri-swarm/src/actor/service/control.rs`）：
 Peri 扩展允许在取消事件内指定 `"turn_id": "turn_input_…"`，值取自会话的 turns 响应。
@@ -602,10 +602,11 @@ Peri 扩展允许在取消事件内指定 `"turn_id": "turn_input_…"`，值取
 `409 session_conflict`，不写收据。重试沿用原键和目标，改换目标会触发 `409 input_conflict`。
 省略字段时保留上述会话级行为，显式传 `null` 或空字符串会返回 400。
 
-cancel 在准入时绑定当时运行 turn 的 `requestId`，同键重放的取消仍只指向该目标；目标已离开
-slot 时不会命中后来的 turn。没有运行 slot 但存在已受理未启动的 turn 时，取消会在同一准入内
-把它标为 `cancelled`，runner 的 `claim_turn` 看到终态后直接退出，模型调用为 0。宿主替换后
-旧代的取消/审批目标随 gate 丢弃，迟到的控制命令不会再作用于新 turn：取消是 no-op，审批按
+已排队的 turn 在准入锁内直接标为 `cancelled`，runner 领取时退出，不调用模型。已运行的 turn 绑定
+准入时的 `requestId`，网关等宿主确认该轮开始执行后，复核目标仍在当前 slot 才发送取消。有收据的同键重放仍只指向原目标。
+启动确认超时返回 `503 queue_unavailable`，`details.reason=execution_start_timeout`，不写取消收据。
+需要自动重试时，首次发送就指定 `turn_id`，重试保留原键和目标。未指定目标且没有收据时，再次发送会按当时的运行轮次重新裁决。
+宿主替换后旧代的取消和审批目标随 gate 丢弃。迟到的取消重放是 no-op，审批按
 `unknown_required_action` / `required_action_settled` 拒绝。
 
 ### 5.3 审批答复
