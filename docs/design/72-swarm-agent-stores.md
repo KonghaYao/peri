@@ -99,3 +99,7 @@ erDiagram
 [官方 SDK 验收脚本](../../peri-swarm/scripts/sdk_stores_e2e.py)使用 Python SDK 3.76.1 严格校验 15 个操作的响应和分页。仅在配有本地模型、两套可丢弃数据库的隔离 Mini 中运行。设置 `PERI_SWARM_BASE_URL`（本机地址含 `/v1`）、`PERI_SWARM_API_KEY` 和 `PERI_SWARM_MODEL` 后，从仓库根执行 `python3 peri-swarm/scripts/sdk_stores_e2e.py`。测试后随临时数据库清理记忆库，官方接口不支持删除记忆库。
 
 [返回 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)
+
+## 独立整理
+
+[Dreaming](73-swarm-dreaming.md)使用一条带修订号的记忆笔记，保存每个配对的进度与偏好。手写笔记和原始会话保持各自的所有权。

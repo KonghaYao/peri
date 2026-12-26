@@ -199,6 +199,11 @@ async fn memory_notes_are_store_scoped_unique_by_path_and_revision_guarded() {
     db.create_note(other, note("note_c", "/a"))
         .await
         .expect("same path, separate store");
+    assert_eq!(db.get_note_by_path(store, "/a").await.unwrap(), first);
+    assert_eq!(
+        db.get_note_by_path(other, "/a").await.unwrap().meta.id,
+        "note_c"
+    );
     assert!(matches!(
         db.get_note(other, "note_a").await,
         Err(StoreError::NotFound(_))
@@ -252,6 +257,15 @@ async fn memory_notes_are_store_scoped_unique_by_path_and_revision_guarded() {
         db.get_note(store, "note_a").await,
         Err(StoreError::NotFound(_))
     ));
+    assert!(matches!(
+        db.get_note_by_path(store, "/a").await,
+        Err(StoreError::NotFound(_))
+    ));
+    db.create_note(store, note("note_new", "/a")).await.unwrap();
+    assert_eq!(
+        db.get_note_by_path(store, "/a").await.unwrap().meta.id,
+        "note_new"
+    );
     db.close().await.expect("close");
     fixture.close().await;
 }

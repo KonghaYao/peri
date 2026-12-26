@@ -22,6 +22,7 @@ pub mod domain;
 pub use dispatch::cluster as gateway;
 pub mod http;
 mod mcp_policy;
+mod memory;
 // Process-local lifecycle counters and the stable runtime snapshot schema.
 pub mod observability;
 pub mod sandbox;

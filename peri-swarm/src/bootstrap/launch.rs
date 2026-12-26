@@ -287,6 +287,17 @@ where
             ),
         );
     }
+    if mini && !config.dreaming.is_empty() {
+        tasks.spawn(
+            "memory dreaming",
+            TaskRole::Optional,
+            crate::memory::run(
+                Arc::clone(&store),
+                config.dreaming.clone(),
+                shutdown.clone(),
+            ),
+        );
+    }
     // The lock must outlive the gateway, scheduler and in-process hosts: it is
     // drained explicitly after host_stop so a successor cannot start scanning
     // and settling while the previous host is still closing.

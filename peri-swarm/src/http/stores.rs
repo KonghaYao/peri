@@ -1,13 +1,14 @@
 //! OpenAI Agents history and memory stores. The route selects a catalog
 //! namespace, never the incoming store id or body.
 
+mod dreams;
 mod notes;
 mod pages;
 
 use axum::body::Bytes;
 use axum::extract::{rejection::BytesRejection, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use futures::{stream, StreamExt, TryStreamExt};
 use serde::Serialize;
@@ -52,6 +53,14 @@ pub(super) fn routes() -> Router<AppState> {
             get(notes::retrieve)
                 .post(notes::update)
                 .delete(notes::delete),
+        )
+        .route(
+            "/v1/agents/memory_stores/{store_id}/dreams",
+            post(dreams::create),
+        )
+        .route(
+            "/v1/agents/memory_stores/{store_id}/recall",
+            get(dreams::recall),
         )
         .layer(Extension(StoreKind::Memory));
     history.merge(memory)

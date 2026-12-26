@@ -210,6 +210,15 @@ impl AgentStoreCatalog for MemorySwarmStore {
             .map(|(_, n)| n.clone())
             .ok_or_else(missing)
     }
+    async fn get_note_by_path(&self, store: &str, path: &str) -> Result<MemoryNote, StoreError> {
+        self.lock()
+            .catalog
+            .notes
+            .values()
+            .find(|(owner, note)| owner == store && note.meta.path == path)
+            .map(|(_, note)| note.clone())
+            .ok_or_else(missing)
+    }
     async fn list_notes(
         &self,
         store: &str,
