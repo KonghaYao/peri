@@ -38,7 +38,7 @@ jobs:
             verified_run: ${{ steps.verified.outputs.run }}
             skip_rust: ${{ steps.classify.outputs.docs_only == 'true' || steps.classify.outputs.lean_only == 'true' || steps.verified.outputs.run != '' }}
             lean_changed: ${{ steps.classify.outputs.lean_changed }}
-            ui_only: ${{ steps.classify.outputs.ui_only }}
+            swarm_source_dirs: ${{ steps.classify.outputs.swarm_source_dirs }}
             reason: ${{ steps.classify.outputs.reason }}
         steps:
             - name: Checkout repository
@@ -285,9 +285,10 @@ jobs:
 
             # Linux 在测试期间检查 Swarm。四套 Compact 和三组 PostgreSQL 独立要求非零命中。
             - name: Run workspace tests and Linux Swarm feature checks
+              id: workspace
               shell: bash
               env:
-                  UI_ONLY: ${{ needs.changes.outputs.ui_only }}
+                  SWARM_SOURCE_DIRS: ${{ needs.changes.outputs.swarm_source_dirs }}
               run: >-
                   bash scripts/ci-workspace-tests.sh
                   cargo nextest run --cargo-metadata target/ci-cargo.json --binaries-metadata target/ci-binaries.json
@@ -381,11 +382,11 @@ jobs:
               shell: bash
               run: cargo test --doc --locked --workspace
 
-            # 此步骤的名称和成功状态供 main 核对。缺失、跳过或冷缓存时仍完整构建。
+            # main 要求矩阵所有任务都有标记。Linux 只有实际跑完四组类型检查才可复用。
             - name: Validated input PR ${{ github.event.number }} tree ${{ needs.changes.outputs.tree }}
               if: >-
                   github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true' &&
-                  needs.changes.outputs.ui_only == 'false'
+                  (runner.os != 'Linux' || steps.workspace.outputs.swarm_full == 'true')
               shell: bash
               env:
                   EXPECTED_TREE: ${{ needs.changes.outputs.tree }}
@@ -541,8 +542,7 @@ jobs:
             # 此步骤的名称和成功状态供 main 核对。缺失、跳过或冷缓存时仍完整构建。
             - name: Validated input PR ${{ github.event.number }} tree ${{ needs.changes.outputs.tree }}
               if: >-
-                  github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true' &&
-                  needs.changes.outputs.ui_only == 'false'
+                  github.event_name == 'pull_request' && steps.rust-cache.outputs.cache-hit == 'true'
               shell: bash
               env:
                   EXPECTED_TREE: ${{ needs.changes.outputs.tree }}
