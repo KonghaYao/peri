@@ -73,7 +73,7 @@ impl DreamPolicy {
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct DreamReport {
     pub(crate) status: &'static str,
-    pub(crate) note_id: String,
+    pub(crate) note_id: Option<String>,
     pub(crate) revision: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<Vec<String>>,
@@ -113,7 +113,6 @@ impl Drop for Lease {
 struct Scope<'a> {
     memory: &'a str,
     history: &'a str,
-    id: String,
     path: String,
 }
 
@@ -130,7 +129,6 @@ impl<'a> Scope<'a> {
         Self {
             memory,
             history,
-            id: format!("note_{}", &digest[..32]),
             path: format!(".dreaming/{}.json", &digest[..32]),
         }
     }
@@ -138,7 +136,7 @@ impl<'a> Scope<'a> {
     async fn load(&self, catalog: &dyn AgentStoreCatalog) -> Result<Document, StoreError> {
         catalog.get_store(StoreKind::Memory, self.memory).await?;
         catalog.get_store(StoreKind::History, self.history).await?;
-        let note = match catalog.get_note(self.memory, &self.id).await {
+        let note = match catalog.get_note_by_path(self.memory, &self.path).await {
             Ok(note) => note,
             Err(StoreError::NotFound(_)) => return Ok(Document::default()),
             Err(error) => return Err(error),
@@ -149,8 +147,7 @@ impl<'a> Scope<'a> {
         // The digest detects edits, not authorship. Bind the revision too so
         // even an identical manual rewrite takes precedence over auto updates.
         if note.meta.path != self.path
-            || note.meta.id != self.id
-            || doc.state.scope != self.id
+            || doc.state.note_id != note.meta.id
             || doc.state.schema != SCHEMA
             || doc.state.revision != note.meta.revision
             || doc.state.revision < 1
@@ -176,7 +173,11 @@ impl<'a> Scope<'a> {
         state.revision = expected
             .checked_add(1)
             .ok_or_else(|| StoreError::Conflict("dream note revision exhausted".into()))?;
-        state.scope = self.id.clone();
+        // A recreated path starts at revision one again. Give each lifetime
+        // a new identity so a stale writer cannot match its replacement.
+        if expected == 0 {
+            state.note_id = MemoryNote::new_id();
+        }
         state.schema = SCHEMA;
         state.published_at = now;
         let doc = Document {
@@ -188,7 +189,7 @@ impl<'a> Scope<'a> {
             .map_err(|_| StoreError::Conflict("dream note exceeds catalog limits".into()))?;
         if expected > 0 {
             return catalog
-                .update_note(self.memory, &self.id, expected, &content, now)
+                .update_note(self.memory, &doc.state.note_id, expected, &content, now)
                 .await;
         }
         catalog
@@ -196,7 +197,7 @@ impl<'a> Scope<'a> {
                 self.memory,
                 MemoryNote {
                     meta: NoteMetadata {
-                        id: self.id.clone(),
+                        id: doc.state.note_id,
                         path: self.path.clone(),
                         revision: 1,
                         created_at: now,
@@ -252,7 +253,9 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct State {
     schema: u8,
-    scope: String,
+    // The v1 document already stores the note's identity under "scope".
+    #[serde(rename = "scope")]
+    note_id: String,
     revision: i64,
     published_at: i64,
     cursors: BTreeMap<String, u64>,
@@ -342,15 +345,17 @@ pub(crate) async fn consolidate(
 ) -> Result<DreamReport, StoreError> {
     let scope = Scope::new(memory_store_id, history_store_id);
     let mut report = DreamReport {
-        note_id: scope.id.clone(),
         status: "busy",
         ..Default::default()
     };
-    let Some(_lease) = Lease::acquire(&scope.id) else {
+    let Some(_lease) = Lease::acquire(&scope.path) else {
         return Ok(report);
     };
     let mut state = scope.load(catalog).await?.state;
-    report.revision = (state.revision > 0).then_some(state.revision);
+    if state.revision > 0 {
+        report.revision = Some(state.revision);
+        report.note_id = Some(state.note_id.clone());
+    }
     if now < state.published_at {
         return Err(StoreError::Conflict(
             "dream clock precedes last publication".into(),
@@ -400,6 +405,7 @@ pub(crate) async fn consolidate(
     // Facts and cursors are committed together. A stale write or failed
     // publication leaves the old cursor intact for a fresh read on retry.
     let note = scope.publish(catalog, state, now).await?;
+    report.note_id = Some(note.meta.id);
     report.revision = Some(note.meta.revision);
     report.status = "published";
     Ok(report)

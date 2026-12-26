@@ -336,6 +336,22 @@ impl AgentStoreCatalog for SwarmStateStore {
         decode_note(&row)
     }
 
+    async fn get_note_by_path(&self, store: &str, path: &str) -> Result<MemoryNote, StoreError> {
+        let row = within_budget(
+            "get_note_by_path",
+            sqlx::query(
+                "SELECT note_id, path, revision, created_at, updated_at, content
+                 FROM swarm_memory_notes WHERE store_id = $1 AND path = $2",
+            )
+            .bind(store)
+            .bind(path)
+            .fetch_optional(self.pool()),
+        )
+        .await?
+        .ok_or_else(missing_note)?;
+        decode_note(&row)
+    }
+
     async fn list_notes(
         &self,
         store: &str,

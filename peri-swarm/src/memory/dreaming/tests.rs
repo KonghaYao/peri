@@ -111,7 +111,7 @@ impl Fixture {
 
     async fn note(&self) -> MemoryNote {
         self.store
-            .get_note(&self.memory, &self.scope().id)
+            .get_note_by_path(&self.memory, &self.scope().path)
             .await
             .unwrap()
     }
@@ -280,14 +280,14 @@ async fn scopes_are_independent_and_leases_release_on_drop() {
         .enroll_session(&other, SESSION, ROOT, 2)
         .await
         .unwrap();
-    let lease = Lease::acquire(&f.scope().id).unwrap();
+    let lease = Lease::acquire(&f.scope().path).unwrap();
     let input = [source(1, "remember: editor=vim")];
     let manual = DreamPolicy::manual();
     assert_eq!(f.run(&input, 10, manual).await.unwrap().status, "busy");
     let independent = consolidate(&f.store, &f.memory, &other, &input, 10, manual)
         .await
         .unwrap();
-    assert_ne!(independent.note_id, f.scope().id);
+    assert!(independent.note_id.is_some());
     assert!(f.values().await.is_empty());
     drop(lease);
     let report = f
@@ -295,6 +295,7 @@ async fn scopes_are_independent_and_leases_release_on_drop() {
         .await
         .unwrap();
     assert_eq!(report.status, "published");
+    assert_ne!(independent.note_id, report.note_id);
     assert_eq!(f.values().await, ["editor=nano"]);
     assert_eq!(
         recall(&f.store, &f.memory, &other).await.unwrap(),
@@ -313,7 +314,7 @@ async fn stale_publication_and_manually_edited_notes_fail_closed() {
     let stale = scope.load(&f.store).await.unwrap();
     let manual_text = "private manual change";
     f.store
-        .update_note(&f.memory, &scope.id, 1, manual_text, 11)
+        .update_note(&f.memory, &stale.state.note_id, 1, manual_text, 11)
         .await
         .unwrap();
     assert!(matches!(
@@ -329,6 +330,62 @@ async fn stale_publication_and_manually_edited_notes_fail_closed() {
         Err(StoreError::Conflict(_))
     ));
     assert_eq!(f.note().await.content, manual_text);
+}
+
+#[tokio::test]
+async fn recreating_a_snapshot_at_the_same_path_fences_old_updates_and_deletes() {
+    let f = Fixture::new().await;
+    let scope = f.scope();
+    let input = [source(1, "remember: editor=vim")];
+    let preview = f.run(&input, 10, DreamPolicy::preview()).await.unwrap();
+    assert_eq!(preview.note_id, None);
+    let first = f.run(&input, 10, DreamPolicy::manual()).await.unwrap();
+    let old = first.note_id.unwrap();
+    let stale = scope.load(&f.store).await.unwrap();
+    assert_eq!(stale.state.note_id, old);
+    f.store.delete_note(&f.memory, &old, 1).await.unwrap();
+
+    let updated = [
+        source(1, "remember: editor=vim"),
+        source(2, "forget: editor"),
+    ];
+    let rebuilt = f.run(&updated, 11, DreamPolicy::manual()).await.unwrap();
+    let current = f.note().await;
+    assert_eq!(current.meta.path, scope.path);
+    assert_eq!(rebuilt.note_id.as_ref(), Some(&current.meta.id));
+    assert_ne!(current.meta.id, old);
+    assert_eq!(current.meta.revision, 1);
+    assert!(matches!(
+        scope.publish(&f.store, stale.state, 12).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        f.store.delete_note(&f.memory, &old, 1).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(f.note().await, current);
+    assert!(f.values().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_manual_copy_at_the_expected_path_cannot_impersonate_the_old_snapshot() {
+    let f = Fixture::new().await;
+    let manual = DreamPolicy::manual();
+    f.run(&[source(1, "remember: editor=vim")], 10, manual)
+        .await
+        .unwrap();
+    let mut old = f.note().await;
+    f.store
+        .delete_note(&f.memory, &old.meta.id, 1)
+        .await
+        .unwrap();
+    old.meta.id = MemoryNote::new_id();
+    f.store.create_note(&f.memory, old.clone()).await.unwrap();
+    assert!(matches!(
+        f.run(&[source(2, "forget: editor")], 11, manual).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(f.note().await, old);
 }
 
 #[tokio::test]

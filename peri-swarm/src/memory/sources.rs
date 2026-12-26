@@ -11,7 +11,7 @@ use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::dreaming::{cursors, DreamSource, MAX_BYTES, MAX_MESSAGE, MAX_NEW};
+use super::dreaming::{cursors, DreamSource, MAX_NEW};
 use crate::domain::catalog::StoreMember;
 use crate::domain::official::USER_ITEM_PREFIX;
 use crate::domain::{
@@ -60,6 +60,7 @@ impl Scan {
     ) -> Result<(), StoreError> {
         let session = member.cursor.id.as_str();
         let mut previous = None;
+        let mut unconfirmed = Vec::new();
         let start = self.candidates.len();
         loop {
             let page = store.swarm_items_after(session, after, PAGE).await?;
@@ -75,8 +76,20 @@ impl Scan {
                 let source = match project(store, member, &row).await? {
                     Projection::Skip => continue,
                     Projection::Pending => return Ok(()),
+                    Projection::Recheck(turn_id) => {
+                        unconfirmed.push(turn_id);
+                        continue;
+                    }
                     Projection::Eligible(source) => source,
                 };
+                // Admission serializes root openers. A later completed opener
+                // proves the earlier reservation window closed. If a turn has
+                // since appeared, leave the cursor before it for a fresh read.
+                for id in unconfirmed.drain(..) {
+                    if store.swarm_get_turn(session, &id).await?.is_some() {
+                        return Ok(());
+                    }
+                }
                 let observed = DateTime::parse_from_rfc3339(&row.created_at)
                     .map_err(|_| StoreError::Conflict("invalid dream source timestamp".into()))?;
                 // Clock rollback must never let a later correction overtake
@@ -84,8 +97,9 @@ impl Scan {
                 let at = previous.map_or(observed, |last| observed.max(last));
                 previous = Some(at);
                 self.candidates.push((at, source));
-                if self.candidates.len() - start == MAX_NEW {
-                    // No later item from this root could fit the global prefix.
+                if self.candidates.len() - start > MAX_NEW {
+                    // State::select needs one extra candidate to report a
+                    // truncated batch even when all inputs share one root.
                     return Ok(());
                 }
             }
@@ -99,26 +113,19 @@ impl Scan {
         self.candidates.sort_by(|(at, a), (bt, b)| {
             (at, &a.root_session_id, a.seq).cmp(&(bt, &b.root_session_id, b.seq))
         });
-        let mut bytes = 0;
-        let mut batch = Vec::new();
-        for (_, source) in self.candidates {
-            // The extractor discards oversized messages and advances their
-            // cursor. Never truncate a prefix into a valid memory directive.
-            if source.text.len() <= MAX_MESSAGE {
-                bytes += source.text.len();
-            }
-            if bytes > MAX_BYTES || batch.len() == MAX_NEW {
-                break;
-            }
-            batch.push(source);
-        }
-        batch
+        // Apply both the item and byte budgets once, after reloading the
+        // committed cursors under the publisher's lease.
+        self.candidates
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect()
     }
 }
 
 enum Projection {
     Skip,
     Pending,
+    Recheck(String),
     Eligible(DreamSource),
 }
 
@@ -152,27 +159,31 @@ fn interactive(item: &ItemView, root: &str) -> bool {
     }
 }
 
-/// The actor appends an item before reserving its turn. Do not advance
-/// through that window. A steer can permanently retain an accepted receipt
-/// but has no turn of its own, so recognize its canonical fingerprint.
-async fn pending_reservation(
+/// The log keeps effective text, while the receipt also covers attachments,
+/// selected plugins and the original draft. A mismatched fingerprint alone
+/// cannot prove that an accepted item was a steer or a pending opener.
+async fn missing_turn(
     store: &dyn SwarmStore,
     session: &str,
     item: &ItemView,
-) -> Result<bool, StoreError> {
+    turn_id: String,
+) -> Result<Projection, StoreError> {
     let Some(id) = item.item_id.strip_prefix(USER_ITEM_PREFIX) else {
-        return Ok(false);
+        return Ok(Projection::Skip);
     };
     let Some(receipt) = store.swarm_get_input(session, id).await? else {
-        return Ok(false);
+        return Ok(Projection::Skip);
     };
-    if receipt.state != InputState::Accepted {
-        return Ok(false);
+    match receipt.state {
+        InputState::Failed => return Ok(Projection::Skip),
+        // The first turn read can race with a successful handoff.
+        InputState::HandedOff => return Ok(Projection::Pending),
+        InputState::Accepted => {}
     }
-    let steer = InputSubmission {
+    let opener = InputSubmission {
         input_id: id.to_owned(),
         kind: InputKind::User,
-        mode: InputMode::Steer,
+        mode: InputMode::Turn,
         text: item
             .payload
             .get("text")
@@ -182,7 +193,10 @@ async fn pending_reservation(
         plugin_selections: Vec::new(),
         original_draft: None,
     };
-    Ok(receipt.fingerprint != steer.fingerprint())
+    if Uuid::parse_str(id).is_err() || receipt.fingerprint == opener.fingerprint() {
+        return Ok(Projection::Pending);
+    }
+    Ok(Projection::Recheck(turn_id))
 }
 
 async fn project(
@@ -199,13 +213,7 @@ async fn project(
     }
     let turn_id = turn_id_for_item(&item.item_id);
     let Some(turn) = store.swarm_get_turn(&row.logical_id, &turn_id).await? else {
-        return Ok(
-            if pending_reservation(store, &row.logical_id, &item).await? {
-                Projection::Pending
-            } else {
-                Projection::Skip
-            },
-        );
+        return missing_turn(store, &row.logical_id, &item, turn_id).await;
     };
     if turn.logical_id != row.logical_id || turn.turn_id != turn_id {
         return Err(StoreError::Conflict(

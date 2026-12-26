@@ -41,6 +41,8 @@ pub trait AgentStoreCatalog: Send + Sync {
     ) -> Result<Vec<StoreMember>, StoreError>;
     async fn create_note(&self, store: &str, note: MemoryNote) -> Result<MemoryNote, StoreError>;
     async fn get_note(&self, store: &str, id: &str) -> Result<MemoryNote, StoreError>;
+    /// Locate the current note at a stable path. Writes always use its id.
+    async fn get_note_by_path(&self, store: &str, path: &str) -> Result<MemoryNote, StoreError>;
     async fn list_notes(
         &self,
         store: &str,

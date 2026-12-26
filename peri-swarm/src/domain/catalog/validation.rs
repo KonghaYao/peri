@@ -58,13 +58,18 @@ impl StoreKind {
 }
 
 impl MemoryNote {
+    #[must_use]
+    pub(crate) fn new_id() -> String {
+        format!("note_{}", Uuid::now_v7().simple())
+    }
+
     pub fn new(path: String, content: String) -> Result<Self, SwarmError> {
         validate_path(&path)?;
         validate_content(&content)?;
         let now = unix_now();
         Ok(Self {
             meta: NoteMetadata {
-                id: format!("note_{}", Uuid::now_v7().simple()),
+                id: Self::new_id(),
                 path,
                 revision: 1,
                 created_at: now,

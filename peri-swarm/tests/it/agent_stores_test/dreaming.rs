@@ -36,6 +36,7 @@ async fn dreams_only_consume_enrolled_completed_prompts_and_keep_manual_notes_se
         )
         .await;
     assert_eq!(preview["status"], "preview");
+    assert!(preview["note_id"].is_null());
     assert_eq!(preview["preview"], json!(["语言=中文"]));
     assert_eq!(api.get(&recall).await["data"], json!([]));
     let pass = api.update(&dreams, body.clone()).await;
@@ -66,7 +67,29 @@ async fn dreams_only_consume_enrolled_completed_prompts_and_keep_manual_notes_se
         StatusCode::BAD_REQUEST,
     )
     .await;
-    let note = format!("{memory}/notes/{}", pass["note_id"].as_str().unwrap());
+    let first = format!("{memory}/notes/{}", pass["note_id"].as_str().unwrap());
+    let deletion = format!("{first}?expected_revision=1");
+    api.call(Method::DELETE, &deletion, Value::Null, StatusCode::OK)
+        .await;
+    let rebuilt = api.update(&dreams, body.clone()).await;
+    assert_ne!(rebuilt["note_id"], pass["note_id"]);
+    assert_eq!(rebuilt["revision"], 1);
+    api.call(
+        Method::DELETE,
+        &deletion,
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    api.call(
+        Method::POST,
+        &first,
+        json!({"expected_revision":1,"content":"late edit"}),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(api.get(&recall).await["data"], json!(["语言=中文"]));
+    let note = format!("{memory}/notes/{}", rebuilt["note_id"].as_str().unwrap());
     api.update(
         &note,
         json!({"expected_revision":1,"content":"manual edit"}),
