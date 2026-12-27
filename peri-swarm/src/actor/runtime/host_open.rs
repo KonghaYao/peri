@@ -13,6 +13,7 @@ use peri_acp::provider::LlmProvider;
 use peri_acp::transport::mpsc::mpsc_transport_pair;
 use peri_acp::transport::AcpTransport;
 use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
+use peri_acp_types::recovery::RecoveryView;
 use peri_acp_types::session_resources::{SessionResourceErrorKind, SessionStoreShutdownPort};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
@@ -28,6 +29,25 @@ use crate::actor::vault_mount::VaultHostHandoff;
 #[cfg(unix)]
 use crate::actor::vault_mount::{VaultHostEntry, VaultRun};
 use crate::domain::escalation_servers;
+
+/// 专用宿主（Vault）在 ACP 层明确跳过旧 run 的自动续跑。等待中的 Turn 没有可
+/// 等待的 continuation，必须按恢复阻断分类并由标准失败结算关闭，不能留在内存
+/// 里假装仍有宿主归属。
+pub(super) fn classify_attach_recovery(
+    dedicated: bool,
+    recovery: Option<&RecoveryView>,
+    session_id: &str,
+    has_open_turn: bool,
+) -> RecoveryVerdict {
+    if dedicated && has_open_turn {
+        RecoveryVerdict::Failed {
+            reason: "execution_blocked:unsupported".to_owned(),
+            blocked: true,
+        }
+    } else {
+        classify_recovery(recovery, session_id)
+    }
+}
 
 impl AcpChild {
     /// Only the Peri session store can distinguish a dead synchronous prompt
@@ -128,12 +148,11 @@ impl AcpChild {
             // work, including a result which arrives concurrently.
             let settlement = async {
                 Self::settle_lost_root(session_resources.as_ref(), &config.root_session_id).await?;
+                // `settle_interrupted_turn` also rehydrates the persisted
+                // waiting Turn, so the owner is never only in the store.
                 log.settle_interrupted_turn().await.map_err(|error| {
                     ChildError::Local(format!("persist interrupted turn: {error}"))
-                })?;
-                log.rehydrate_open_turn()
-                    .await
-                    .map_err(|error| ChildError::Local(format!("restore waiting turn: {error}")))
+                })
             }
             .await;
             if let Err(error) = settlement {
@@ -231,7 +250,12 @@ impl AcpChild {
         let mut recovery_error: Option<String> = None;
         match setup {
             Ok(recovery) => {
-                let verdict = classify_recovery(recovery.as_ref(), &child.session_id);
+                let verdict = classify_attach_recovery(
+                    dedicated,
+                    recovery.as_ref(),
+                    &child.session_id,
+                    recovery_log.has_open_turn(),
+                );
                 match verdict {
                     RecoveryVerdict::Recovered if !dedicated => {
                         child.recovery_terminal = Some(terminal);
@@ -239,7 +263,7 @@ impl AcpChild {
                     RecoveryVerdict::Recovered => {}
                     verdict => {
                         // waiting Turn 必须由恢复结果决定归属，不能留在等待态。
-                        let waiting = !dedicated && recovery_log.has_open_turn();
+                        let waiting = recovery_log.has_open_turn();
                         if waiting {
                             let reason = verdict.reason().to_owned();
                             if let Err(error) = recovery_log.fail_waiting_recovery(&reason).await {
@@ -270,7 +294,7 @@ impl AcpChild {
                     }
                     _ => "resume_failed",
                 };
-                if !dedicated && recovery_log.has_open_turn() {
+                if recovery_log.has_open_turn() {
                     if let Err(fail_error) = recovery_log.fail_waiting_recovery(reason).await {
                         tracing::warn!(
                             %fail_error,

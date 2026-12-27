@@ -178,6 +178,7 @@ impl ItemLog {
             state.outstanding_steers.clear();
             state.continuation = None;
             state.suppressed_terminal = None;
+            state.steer_holds.clear();
             state.turn_usage = TurnUsage::default();
             state.turn_started_at = Some(started_at);
             state.turn_span = Some(turn_span(
@@ -303,6 +304,7 @@ impl ItemLog {
             state.turn_created_at = None;
             state.turn_started_at = None;
             state.turn_usage = TurnUsage::default();
+            state.steer_holds.clear();
             return state.pending_user_item.take();
         }
         None
@@ -576,6 +578,7 @@ impl ItemLog {
             state.pending_user_item = None;
             state.waiting_continuation = false;
             state.outstanding_steers.clear();
+            state.steer_holds.clear();
             state.terminal_settled = true;
             (
                 state.turn_id.take(),

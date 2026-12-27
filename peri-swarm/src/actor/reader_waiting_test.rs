@@ -316,3 +316,93 @@ async fn finish_recovered_root_does_not_mark_waiting_turn_idle() {
         "the settled failed state is not overwritten"
     );
 }
+
+#[tokio::test]
+async fn late_idle_after_rehydrate_without_matching_running_keeps_waiting() {
+    let Fixture { log, store, .. } = fixture().await;
+    log.begin_turn("req-1", "turn_1").await.unwrap();
+    log.ingest("session/update", &running("req-1", "execution"))
+        .await;
+    log.ingest("session/update", &chunk_for("first", "done"))
+        .await;
+    log.ingest("session/update", &usage("provider-1")).await;
+    log.ingest("session/update", &idle("req-1", "end_turn", true))
+        .await;
+    let saved = turn(store.as_ref()).await;
+    assert_eq!(saved.status, TurnStatus::Waiting);
+
+    let (channel, mut events) = broadcast::channel(64);
+    let log = Arc::new(ItemLog::new(
+        "agent-1",
+        Arc::clone(&store),
+        channel,
+        Arc::new(AtomicU64::new(0)),
+    ));
+    log.rehydrate_open_turn().await.unwrap();
+    assert!(log.has_open_turn());
+    assert!(log.is_waiting_turn());
+    assert_eq!(log.active_request(), None);
+
+    // The continuation's running frame predates the restart; only its idle
+    // arrives. Swarm must not guess ownership from that idle.
+    log.ingest("session/update", &idle("req-late", "end_turn", false))
+        .await;
+
+    let after = turn(store.as_ref()).await;
+    assert_eq!(after.status, TurnStatus::Waiting);
+    assert_eq!(after.completed_at, None);
+    assert_eq!(after.error, None);
+    assert_eq!(after.started_at, saved.started_at);
+    assert_eq!(after.usage, saved.usage);
+    assert!(log.has_open_turn());
+    assert!(log.is_waiting_turn());
+    assert_eq!(log.active_request(), None);
+    let seen = drain(&mut events);
+    assert!(items(&seen).is_empty(), "no item is written: {seen:?}");
+    assert!(
+        official_types(&seen).is_empty(),
+        "no terminal frame: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn settle_interrupted_turn_rehydrates_waiting_turn_into_memory() {
+    use crate::store::SwarmTurnRow;
+
+    let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+    store
+        .swarm_upsert_session(session_row())
+        .await
+        .expect("session row");
+    store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: "agent-1".to_owned(),
+            turn_id: "turn_1".to_owned(),
+            status: TurnStatus::InProgress,
+            created_at: 100,
+            started_at: Some(100),
+            completed_at: None,
+            error: None,
+            usage: Some(json!({ "input_tokens": 5 })),
+            subagent_id: None,
+        })
+        .await
+        .expect("open turn");
+    let (channel, _events) = broadcast::channel(64);
+    let log = Arc::new(ItemLog::new(
+        "agent-1",
+        Arc::clone(&store),
+        channel,
+        Arc::new(AtomicU64::new(0)),
+    ));
+    log.settle_interrupted_turn().await.unwrap();
+
+    let row = turn(store.as_ref()).await;
+    assert_eq!(row.status, TurnStatus::Waiting);
+    assert_eq!(row.started_at, Some(100));
+    assert_eq!(row.usage.unwrap()["input_tokens"], 5);
+    assert!(log.has_open_turn());
+    assert!(log.is_waiting_turn());
+    assert_eq!(log.accepted_turn_id().as_deref(), Some("turn_1"));
+    assert_eq!(log.active_request(), None);
+}

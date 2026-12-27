@@ -230,11 +230,12 @@ impl AcpSwarmService {
                 return Err(error);
             }
         };
-        // 旧 turn 只结为失败，不能换 run 继续执行。
+        // 旧 turn 只结为失败，不能换 run 继续执行；waiting Turn 重建到内存后
+        // 才交给宿主层，避免专用宿主在恢复分类前丢失 open Turn 所有权。
         let settled = if interrupted {
             log.settle_interrupted_turn().await
         } else {
-            Ok(())
+            log.rehydrate_open_turn().await
         };
         let result = match settled.and_then(|()| self.check_vault_admission()) {
             Ok(()) => {
@@ -507,8 +508,13 @@ impl SessionRuntime {
         }
     }
 
-    pub(super) fn retain_steer_hold(&self, request_id: &str, hold: Arc<VaultHold>) {
-        self.gate.retain_steer_hold(request_id, hold);
+    pub(super) fn retain_steer_hold(&self, admitted_turn: &str, hold: Arc<VaultHold>) {
+        if self.gate.retain_steer_hold(admitted_turn, &hold) {
+            return;
+        }
+        // 等待/无 slot steer 没有 TurnSlot；由 Turn 生命周期持有到对应执行释放，
+        // Turn 已替换时立即丢弃以完成回滚。
+        let _ = self.log.retain_steer_hold(admitted_turn, hold);
     }
 
     pub(super) async fn wait_vault_loss(&self) {

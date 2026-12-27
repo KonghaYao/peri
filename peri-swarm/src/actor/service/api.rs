@@ -694,62 +694,14 @@ impl AcpSwarmService {
                 // reservation). Never retarget a stale UI action to its successor.
                 let turn_id = runtime.log.accepted_turn_id();
                 submission.kind.check_cancel_target(turn_id.as_deref())?;
-                if let Some(target) = cancel_target.as_deref() {
+                if let Some(turn_id) = turn_id {
                     drop(admission.take());
-                    self.cancel_turn(logical_id, Some(target))
+                    // The Turn is pinned by its public ID across waiting, steers
+                    // and automatic continuations; a receipt can never hit a
+                    // later Turn.
+                    self.cancel_open_turn(logical_id, &turn_id)
                         .await
                         .map_err(cancel_delivery_failure)?;
-                } else if let Some(turn_id) = turn_id {
-                    let active = runtime.log.active_request();
-                    if runtime.log.is_waiting_turn() {
-                        runtime
-                            .log
-                            .cancel_waiting_turn(&turn_id)
-                            .await
-                            .map_err(cancel_delivery_failure)?;
-                        drop(admission.take());
-                        if let Err(error) = runtime.child.cancel(None).await {
-                            tracing::warn!(
-                                logical_id = logical_id.as_str(),
-                                %error,
-                                "swarm waiting cancel could not notify the host"
-                            );
-                        }
-                    } else if let Some(active) = active {
-                        drop(admission.take());
-                        self.cancel_turn(logical_id, Some(&active))
-                            .await
-                            .map_err(cancel_delivery_failure)?;
-                        // Attempt 在取消与检查之间进入等待：同一 Turn 仍需关闭。
-                        let waiting_same_turn = {
-                            let _admission = runtime.gate.admission().lock().await;
-                            runtime.log.is_waiting_turn()
-                                && runtime.log.accepted_turn_id().as_deref()
-                                    == Some(turn_id.as_str())
-                        };
-                        if waiting_same_turn {
-                            let _admission = runtime.gate.admission().lock().await;
-                            runtime
-                                .log
-                                .cancel_waiting_turn(&turn_id)
-                                .await
-                                .map_err(cancel_delivery_failure)?;
-                            drop(_admission);
-                            if let Err(error) = runtime.child.cancel(None).await {
-                                tracing::warn!(
-                                    logical_id = logical_id.as_str(),
-                                    %error,
-                                    "swarm waiting cancel could not notify the host"
-                                );
-                            }
-                        }
-                    } else {
-                        runtime
-                            .log
-                            .cancel_unstarted_turn(&turn_id)
-                            .await
-                            .map_err(cancel_delivery_failure)?;
-                    }
                 }
             } else {
                 submission.kind.check_cancel_target(None)?;

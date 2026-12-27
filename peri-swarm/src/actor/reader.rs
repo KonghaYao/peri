@@ -57,6 +57,7 @@ use crate::domain::{
 use crate::store::{store_failure, SwarmItemRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow};
 
 use super::projection::{self, Projected, ProjectedItem};
+use super::vault_mount::VaultHold;
 
 /// Quiet period that ends the drain fence before a turn terminal is published.
 const INGEST_SETTLE_WINDOW: Duration = Duration::from_millis(15);
@@ -427,6 +428,8 @@ struct LogState {
     /// every persisted row and the live terminal carry the running total so no
     /// write erases an earlier observation.
     turn_usage: TurnUsage,
+    /// 无 slot steer 的 Vault 输入保活；跟随 Turn/Attempt 生命周期释放，避免提前停止续租。
+    steer_holds: Vec<Arc<VaultHold>>,
 }
 
 /// End the current turn span (if any) with a terminal status. Called only while
@@ -697,6 +700,21 @@ impl ItemLog {
         &self.logical_id
     }
 
+    /// 等待/无 slot 活跃 Turn 上已派发 steer 的 Vault 保活。
+    ///
+    /// 该 Attempt 的 Turn 结束（终态或回到等待）时统一释放；Turn 已被替换或
+    /// 关闭时返回 `false`，调用方须立即丢弃保活作为回滚。
+    pub(crate) fn retain_steer_hold(&self, turn_id: &str, hold: Arc<VaultHold>) -> bool {
+        let mut state = self.state.lock();
+        if state.turn_id.as_deref() != Some(turn_id)
+            || (!state.waiting_continuation && state.active_request.is_none())
+        {
+            return false;
+        }
+        state.steer_holds.push(hold);
+        true
+    }
+
     #[cfg(test)]
     pub(super) async fn lock_seq_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.seq_lock.lock().await
@@ -721,6 +739,7 @@ impl ItemLog {
                 cause,
             )
             .await?;
+            self.rehydrate_open_turn().await?;
             return Ok(());
         };
         crate::service::settle_ownerless_turns(
@@ -732,6 +751,10 @@ impl ItemLog {
             true,
         )
         .await?;
+        // D4: an interrupted Turn is kept waiting in the store. Rebuild its
+        // in-memory owner in the same settlement so attach/reattach (including
+        // Vault hosts) cannot admit a second open Turn or drop the waiting lease.
+        self.rehydrate_open_turn().await?;
         Ok(())
     }
 

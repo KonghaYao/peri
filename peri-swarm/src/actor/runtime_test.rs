@@ -829,3 +829,48 @@ async fn wait_for_recovery_retry_keeps_waiting_when_root_is_recovered() {
     );
     responder.await.unwrap();
 }
+
+#[test]
+fn dedicated_recovery_with_a_waiting_turn_is_blocked() {
+    use peri_acp_types::recovery::{RecoveryView, RecoveryViewStatus};
+
+    use super::host_open::classify_attach_recovery;
+    use super::recovery_result::RecoveryVerdict;
+
+    let recovered = RecoveryView {
+        status: RecoveryViewStatus::Ok,
+        root_thread_id: Some("root".to_owned()),
+        entered_thread_id: "root".to_owned(),
+        recovered: vec!["root".to_owned()],
+        reused: Vec::new(),
+        skipped: Vec::new(),
+        failures: Vec::new(),
+        error: None,
+        execution_blocked: false,
+    };
+    assert_eq!(
+        classify_attach_recovery(false, Some(&recovered), "root", true),
+        RecoveryVerdict::Recovered
+    );
+    let blocked = classify_attach_recovery(true, Some(&recovered), "root", true);
+    assert_eq!(
+        blocked,
+        RecoveryVerdict::Failed {
+            reason: "execution_blocked:unsupported".to_owned(),
+            blocked: true,
+        }
+    );
+    assert!(blocked.blocked());
+    assert_eq!(
+        classify_attach_recovery(true, None, "root", true),
+        RecoveryVerdict::Failed {
+            reason: "execution_blocked:unsupported".to_owned(),
+            blocked: true,
+        }
+    );
+    // No waiting Turn: a fresh dedicated attach keeps its normal classification.
+    assert_eq!(
+        classify_attach_recovery(true, None, "root", false),
+        RecoveryVerdict::NoRootWork
+    );
+}

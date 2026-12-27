@@ -57,12 +57,14 @@ impl ItemLog {
                             state.turn_id = None;
                             state.waiting_continuation = false;
                             state.outstanding_steers.clear();
+                            state.steer_holds.clear();
                         }
                         Ok(Some(row)) if !row.status.is_open() => {
                             let mut state = self.state.lock();
                             state.turn_id = None;
                             state.waiting_continuation = false;
                             state.outstanding_steers.clear();
+                            state.steer_holds.clear();
                         }
                         Err(error) => {
                             tracing::warn!(%error, %turn_id, "swarm could not confirm the turn owner")
@@ -239,6 +241,7 @@ impl ItemLog {
             }
         }
         let mut state = self.state.lock();
+        state.steer_holds.clear();
         state.turn_id = Some(row.turn_id);
         state.turn_created_at = Some(row.created_at);
         state.turn_started_at = row.started_at;
@@ -333,6 +336,7 @@ impl ItemLog {
             state.suppressed_terminal = None;
             state.outstanding_steers.clear();
             state.cancelled_request = None;
+            state.steer_holds.clear();
             if !waiting {
                 state.turn_id = None;
                 state.turn_created_at = None;
@@ -388,6 +392,7 @@ impl ItemLog {
             state.turn_usage = TurnUsage::default();
             state.waiting_continuation = false;
             state.outstanding_steers.clear();
+            state.steer_holds.clear();
             state.cancelled_request = None;
             state.terminal_settled = true;
             end_turn_span(&mut state, status.as_str());
@@ -428,6 +433,10 @@ impl ItemLog {
             .await
         {
             tracing::warn!(%error, %turn_id, "swarm could not persist the waiting transition");
+        }
+        {
+            let mut state = self.state.lock();
+            state.steer_holds.clear();
         }
         self.active_watch.send_replace(None);
         self.chain_watch.send_replace(None);

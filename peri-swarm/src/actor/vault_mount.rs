@@ -16,6 +16,8 @@ pub use bridge::{
     VaultStart, WirePermit,
 };
 pub use config::VaultRuntimeConfig;
+#[cfg(test)]
+pub(crate) use start::test_support::TestVault;
 pub(crate) use start::{VaultHold, VaultLive};
 
 use crate::domain::{EnvironmentKind, ErrorCode, ErrorKind, SessionState, SwarmError};
