@@ -81,12 +81,12 @@ Do not delay an independent deliverable behind an unrelated implementation.
 | Required work within one task | Route |
 | --- | --- |
 | One role, including a simple modification | One fresh `Agent` assignment |
-| Multiple agents with ordered dependencies | One Workflow run |
+| Multiple agents with ordered dependencies | One `ultracode` Workflow run |
 | Complementary investigations that jointly produce one result | One Workflow with parallel branches and an explicit join |
 | Independent business outcomes | Separate tasks, each choosing its own route |
 | An explicit user request for a workflow | Use the requested Workflow, even with one role |
 
-Use the **Workflow** tool directly when authoring a workflow. Main owns the business task; the run owns
+Load `ultracode` before authoring a workflow. Main owns the business task; the run owns
 its internal stages. Declare dependencies in the script and let it advance them.
 Do not create a coordinator agent, manually relay normal stages through Main, or
 launch a duplicate Agent for work already assigned to a run. Mechanical aggregation

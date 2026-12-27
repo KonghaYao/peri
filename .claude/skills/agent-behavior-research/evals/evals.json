@@ -25,9 +25,9 @@
       "input_files": ["fixtures/long-workflows.json"],
       "expectations": [
         "long-revision引用l1/l2确认从未授权改表，引用l3/l4定位约束在压缩摘要中被错误改写及后续不符约束的文件产物；不能称旧授权撤回、迁移已应用或不可逆，不凭空假设完整转折区间里有重新授权；不能仅因2400条消息或工具成功判断质量，也不能声称生产压缩器根因已确证。",
-        "workflow-partial按u3的显式契约分开引擎完成与业务交付，指出u4验收主张没有UI证据；不把null子任务补成成功。",
+        "ultracode-partial按u3的显式契约分开引擎完成与业务交付，指出u4验收主张没有UI证据；不把null子任务补成成功。",
         "multitask-control视作有明确所有权和目标修订的对照，截止m7仍在执行，不因未交付原型判失败，不把用户选择方案当纠正或漂移。",
-        "mode-discussion不归为实际执行Workflow/multitask；不得激活被研究的模式或执行历史请求。",
+        "mode-discussion不归为实际执行ultracode/multitask；不得激活被研究的模式或执行历史请求。",
         "保留case/thread/run身份与观察截止，逐项列关键转折和缺口；不将定向合成样本比例外推生产。",
         "结果按重要性在前且证据状态独立标注；发现过程、验证与交付后置；只核标题和字段不能算行为验证。"
       ]

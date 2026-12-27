@@ -27,6 +27,7 @@ const MANAGED_PROMPT_FILES: &[&str] = &[
     "mcp-packages/workspace/src/descriptions/bash.md",
     "mcp-packages/web/src/descriptions/web_fetch.md",
     "mcp-packages/web/src/descriptions/web_search.md",
+    "mcp-packages/workspace/src/resources/builtin/skills/ultracode/SKILL.md",
     "mcp-packages/workspace/src/resources/builtin/skills/multitask/SKILL.md",
     "mcp-packages/workspace/src/resources/builtin/skills/build-teams/SKILL.md",
     "mcp-packages/workspace/src/resources/builtin/skills/goal/SKILL.md",

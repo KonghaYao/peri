@@ -7,7 +7,7 @@ description: Complete a feature request through planning, implementation, indepe
 
 Complete the user's entire feature request in the authorized worktree. The main session owns
 the acceptance criteria, dispatches work and reports the result. Use a fresh subagent for an
-individual assignment. For dependent stages inside a deliverable, use the Workflow tool in a session
+individual assignment. For dependent stages inside a deliverable, use ultracode in a session
 authorized to launch Workflow. Give each stage one owner: if a Workflow owns it, the main
 session waits for that run and does not dispatch a duplicate. Serialize writes, git operations
 and the reviews that consume them on a shared worktree.

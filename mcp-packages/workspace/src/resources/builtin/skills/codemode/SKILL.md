@@ -3,8 +3,8 @@ name: codemode
 description: >
   Orchestrate deterministic MCP tool calls from one workflow script with `tool()`.
   Use when the task is a fixed pipeline of tool calls whose control flow can be
-  written as JavaScript and must be reproducible on resume. Use the Workflow tool
-  directly when stages need independent LLM agents or judgment between steps.
+  written as JavaScript and must be reproducible on resume. Use ultracode instead
+  when stages need independent LLM agents or judgment between steps.
 userInvocable: true
 argumentHint: "[tool pipeline description or /codemode]"
 ---
@@ -18,7 +18,7 @@ deterministic program can express: reads, greps, shell commands, web fetches, an
 custom MCP tools. Prefer `agent()` when a step needs interpretation or decisions.
 
 Do not use codemode for a single tool call that you can run directly, and do not
-replace a required multi-agent workflow with a tool-only script.
+replace a required multi-agent workflow (`ultracode`) with a tool-only script.
 
 ## Script shape
 

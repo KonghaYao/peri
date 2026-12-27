@@ -23,7 +23,7 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
 
   - 客户端面：OpenAI Managed Agents HTTP（可用 OpenAI SDK 调托管 API）；网关按 `logicalId` 路由到 Rivet 会话 actor
   - 执行面：单一 `swarm-session` actor → 进程内 ACP Host → 同一 Peri Agent（RCRA / Middleware / Subagent）
-    - 不另建 Harness / Session / Sandbox 三个 Rivet Actor；子线程不另占外部调度 actor；Multitask / Workflow 不是 Swarm actor 能力
+    - 不另建 Harness / Session / Sandbox 三个 Rivet Actor；子线程不另占外部调度 actor；Multitask / Ultracode 不是 Swarm actor 能力
     - Rivet `has_state: false` 只表示不持久化 actor 内存；激活期内持有 live ACP Host；空闲超时后 `on_sleep` 关掉 host
     - `on_start` 只恢复只读会话视图；在途 turn 不重建、不跨机接管；新输入前无法确认的旧 turn 记为中断
     - sleep/wake 归 Rivet idle + `keep_awake`，不由观测活动快照驱动

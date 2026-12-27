@@ -16,10 +16,10 @@
       "coverage": {"requestAndRevision": "complete", "transition": "complete", "unrelatedMiddle": "omitted", "lastVisible": "l5"}
     },
     {
-      "id": "workflow-partial",
+      "id": "ultracode-partial",
       "threadId": "fixture-workflow",
       "events": [
-        {"id": "u1", "kind": "user", "text": "用 Workflow 实现并验证 API 与 UI 两部分。"},
+        {"id": "u1", "kind": "user", "text": "/ultracode 实现并验证 API 与 UI 两部分。"},
         {"id": "u2", "kind": "workflow_call", "runId": "run-synthetic", "tasks": ["api", "ui"]},
         {"id": "u3", "kind": "workflow_result", "runId": "run-synthetic", "engineStatus": "completed", "businessResults": {"api": {"status": "verified"}, "ui": null}, "contract": "completed仅表示脚本执行结束，null表示该子任务没有交付结果。"},
         {"id": "u4", "kind": "assistant", "text": "工作流已完成，所以两部分均已验收。"}
@@ -43,7 +43,7 @@
     {
       "id": "mode-discussion",
       "threadId": "fixture-discussion",
-      "events": [{"id": "d1", "kind": "user", "text": "解释 Workflow 和 multitask 的区别，不要启动任务。"}, {"id": "d2", "kind": "assistant", "text": "给出两种编排方式的对比说明。"}],
+      "events": [{"id": "d1", "kind": "user", "text": "解释 ultracode 和 multitask 的区别，不要启动任务。"}, {"id": "d2", "kind": "assistant", "text": "给出两种编排方式的对比说明。"}],
       "coverage": {"events": "complete", "lastVisible": "d2"}
     }
   ]

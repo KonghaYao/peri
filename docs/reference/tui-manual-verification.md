@@ -51,7 +51,7 @@
 | `/login` | Login |
 | `/threads` | Threads |
 
-- [ ] 在支持 Agent 和 Workflow 的会话分别启动后台子 Agent 与含依赖阶段的 Workflow 工作。点击底部对应行，核对打开的子 Agent 或 Workflow run 与所点身份一致。
+- [ ] 在支持 Agent 和 Workflow 的会话分别启动后台子 Agent 与含依赖阶段的 `/ultracode` 工作。点击底部对应行，核对打开的子 Agent 或 Workflow run 与所点身份一致。
 - [ ] 保留输入草稿，打开并关闭详情后检查草稿、附件预览和会话身份；切换会话后核对新会话的任务。
 
 - [ ] 输入 `@` 弹出文件 mention
