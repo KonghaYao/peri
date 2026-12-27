@@ -122,9 +122,22 @@ pub(super) async fn spawn_subagent_impl(
         .and_then(|host| host.frozen_decoder.clone());
     let parent_snapshot = match (&persisted_parent_frozen, decoder) {
         (Some(peri_acp_types::session_resources::FrozenState::Present(bytes)), Some(decoder)) => {
-            Some(decoder.decode(bytes.as_str()).map_err(|error| {
+            let decoded = decoder.decode(bytes.as_str()).map_err(|error| {
                 format!("spawn_subagent: parent frozen snapshot is invalid: {error}")
-            })?)
+            })?;
+            // V1/V2 的已保存快照把环境嵌在 system prompt 里，派生 environment_prompt 只在
+            // 内存准备态中；child 必须继承该环境并在请求时换成自己的 session id。
+            if decoded.v2_frozen().legacy_embedded_environment
+                && decoded.v2_frozen().environment_prompt.is_none()
+            {
+                Some(
+                    parent
+                        .map(|session| session.effective_frozen_snapshot())
+                        .unwrap_or(decoded),
+                )
+            } else {
+                Some(decoded)
+            }
         }
         _ => parent.map(|session| session.effective_frozen_snapshot()),
     };
