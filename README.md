@@ -25,14 +25,8 @@ Plan delivery. Coordinate agents. Delegate tasks.
 
 <table>
 <tr>
-<td width="50%" valign="top">
-<h3>01 / Ultracode</h3>
-<strong>Work as a team.</strong>
-<p>Run agents in parallel, choose their models, and track progress.</p>
-<code>/ultracode</code>
-</td>
-<td width="50%" valign="top">
-<h3>02 / Multitask <small>(Built-in)</small></h3>
+<td width="100%" valign="top">
+<h3>01 / Multitask <small>(Built-in)</small></h3>
 <strong>Delegate and keep talking.</strong>
 <p>Let agents work in the background while you stay in control.</p>
 <code>/multitask</code>
@@ -163,7 +157,7 @@ peri update                     # Update a script-managed installation
 
 Choose the entry point that fits your work:
 
-- **Delegate work in a session.** Use an Agent for an independent assignment, or `/ultracode` for a deliverable with dependent stages. Click a task in the bottom bar to inspect the agent or Workflow run.
+- **Delegate work in a session.** Use an Agent for an independent assignment, or the Workflow tool for a deliverable with dependent stages. Click a task in the bottom bar to inspect the agent or Workflow run.
 - **Use a local gateway or desktop/web UI.** Follow the [Swarm Mini guide](docs/reference/swarm-mini.md) or [NSH setup](https://github.com/KonghaYao/peri-nsh/blob/main/README.md). NSH uses Mini, not the CLI's stdio server.
 - **Rehearse a Cluster deployment.** The [single-host Compose stack](deploy/README.md) runs Swarm replicas behind nginx with PostgreSQL, OpenObserve, a sandbox service, and an LLM gateway.
 

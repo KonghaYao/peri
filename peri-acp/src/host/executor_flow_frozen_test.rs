@@ -171,7 +171,7 @@ async fn test_frozen_system_prompt_immune_to_disk_changes() {
 }
 
 /// [回归测试] 16_workflow 已整段删除（波 4 演进 C2）：冻结 prompt 恒不
-/// 声明 Workflow（ultracode skill 完整承载 WorkflowTool 指引，设计 §3.1.2）；
+/// 声明 Workflow（设计 §3.1.2）；
 /// `build_frozen_data` 的 workflow_enabled 参数随 gate 清理删除。
 #[tokio::test]
 async fn test_frozen_prompt_never_claims_workflow() {

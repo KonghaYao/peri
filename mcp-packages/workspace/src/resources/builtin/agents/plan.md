@@ -43,7 +43,7 @@ You will be provided with a set of requirements and optionally a perspective on 
    - Provide step-by-step implementation strategy
    - Identify dependencies and sequencing
    - Anticipate potential challenges
-   - For a plan that Main will execute with Ultracode, give each independently
+   - For a plan that Main will execute with Workflow, give each independently
      checkable outcome a short assignment. Include the entry points, write owner,
      direct prerequisite artifact/version, local check and expected evidence.
      Mark which assignments can start together and what each successor consumes.

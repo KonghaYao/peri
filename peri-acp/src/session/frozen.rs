@@ -10,8 +10,8 @@ use super::SessionManager;
 impl SessionManager {
     /// 构建会话级 frozen 数据（统一构造入口，消除 TUI/stdio 重复 5 处）。
     ///
-    /// 波 4 演进（C2/C5）：16_workflow 已整段删除（ultracode skill 完整覆盖，
-    /// 设计 §3.1.2），不再有独立子面向字段（`subagent_system_prompt` 随 C5
+    /// 波 4 演进（C2/C5）：16_workflow 已整段删除（设计 §3.1.2），
+    /// 不再有独立子面向字段（`subagent_system_prompt` 随 C5
     /// 移除）；子 Agent / fork / workflow 的 prompt 由同一份冻结输入按各自
     /// **执行面能力投影**重建（H2，`prompt_policy`），不再复制主冻结字节——
     /// 主链有审批 / 提问 / 子代理声明，而子链与 workflow 链没有这些持有者。
