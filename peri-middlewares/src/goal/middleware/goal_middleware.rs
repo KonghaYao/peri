@@ -8,7 +8,7 @@ use super::{
 /// Goal steering 注入中间件（链最后）
 pub struct GoalMiddleware {
     pub(super) controller: Arc<dyn peri_agent::goal::GoalController>,
-    /// 辅助 LLM（complete 验证用），None 时跳过验证
+    /// 辅助 LLM（complete 证据提示用），None 时跳过提示
     pub(super) auxiliary_model: Option<Arc<dyn peri_model::Model>>,
     /// 连续 after_agent 注入次数（提醒轮次元数据）
     pub(super) pending_rounds: AtomicUsize,

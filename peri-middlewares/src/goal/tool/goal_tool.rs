@@ -7,7 +7,7 @@ use peri_acp_types::goal::{GoalBlockOptions, GoalRetryMinutes};
 /// Goal 工具
 pub struct GoalTool {
     pub(super) controller: Arc<dyn GoalController>,
-    /// 辅助 LLM（complete 验证用），None 时跳过验证
+    /// 辅助 LLM（complete 证据提示用），None 时跳过提示
     pub(super) auxiliary_model: Option<Arc<dyn peri_model::Model>>,
 }
 
@@ -32,7 +32,7 @@ impl GoalTool {
     pub(super) const DESCRIPTION: &'static str =
         "Track the user's goal across turns. Continue ordinary task work while the goal is active.\n\
 - create: Record the requested outcome and how to verify it (one goal per session).\n\
-- complete: Mark the goal achieved when concrete results meet the objective. A configured verifier checks the evidence.\n\
+- complete: Mark the goal achieved when concrete results meet the objective. A configured verifier may add an advisory evidence note.\n\
 - block: Use only when no authorized step can advance the goal. Give the dependency, choose a useful retry interval and leave a resume hint.\n\
 - clear: Stop recovery and free the slot when the user abandons, resets or replaces the goal.\n\
 - get: Read the stored objective or current status when needed for the next step.";
@@ -68,74 +68,17 @@ impl GoalTool {
         // 验证可能持续数秒；捕获身份，避免验证期间 goal 被替换后误完成新 goal。
         let expected_goal_id = snap.goal_id.clone();
 
-        // auxiliary_model 为 None 时跳过验证
+        // auxiliary_model 只补充证据提示，不阻塞完成
         if let Some(model) = &self.auxiliary_model {
-            let user_content = Self::build_verify_prompt(&objective, ctx.messages);
-            // 验证请求继承 auxiliary model 的输出预算，不用请求级 max_tokens
-            // 压小它：reasoning 模型的 thinking 与正文共享输出预算，上限过小
-            // 时 thinking 会先耗尽预算，正文为空，验证必然解析失败。
-            let mut request = ModelRequest::new(vec![
-                ModelMessage::system_text(Self::VERIFY_SYSTEM_PROMPT),
-                ModelMessage::user_text(user_content),
-            ]);
-            request.call_context =
-                peri_agent::agent::model_call::tool_model_call_context("goal-verify");
-
-            let response = model.complete(request, CancellationToken::new()).await?;
-            let raw = response.assistant_text().unwrap_or_default();
-
-            if raw.trim().is_empty() {
-                // 验证器没有正文：报告真实停止原因。只有 max_tokens 才是
-                // 输出预算故障，其他停止原因不能伪装成预算问题。
-                let stop_reason = response.stop_reason();
-                tracing::warn!(
-                    ?stop_reason,
-                    usage = ?response.usage(),
-                    "goal verifier returned empty text"
-                );
-                let diagnosis = if *stop_reason == StopReason::MaxTokens {
-                    "output budget was exhausted"
-                } else {
-                    "verifier returned an empty response"
-                };
-                return Ok(format!(
-                    "Goal not yet achieved: verifier returned no text \
-                     (stop reason: {stop_reason:?}); {diagnosis}. This is a verifier \
-                     failure, not a delivery gap; retry goal(complete)."
-                ));
-            }
-
-            let verdict = Self::parse_verdict(&raw);
-            if verdict.missing == Self::UNPARSEABLE_OUTPUT {
-                tracing::warn!(
-                    raw_len = raw.len(),
-                    "goal verifier output was not valid JSON"
-                );
-            }
-            if !verdict.achieved {
-                // 验证失败：goal 保持 Active
-                return Ok(format!(
-                    "Goal not yet achieved: {}\nKeep working.",
-                    verdict.missing
-                ));
-            }
-            // 验证通过：尝试按捕获的身份转换状态。若期间 goal 被替换/清除或
-            // 状态已漂移到终态（如被 block），不作为 error 传播——LLM 验证
-            // 已通过，agent 无需重试 complete。
+            let note = Self::verification_note(model.as_ref(), &objective, ctx.messages).await;
             match self
                 .complete_verified_goal(expected_goal_id.as_deref())
                 .await
             {
-                Ok(()) => Ok(format!(
-                    "Goal completed. Verification evidence: {}",
-                    verdict.evidence
-                )),
+                Ok(()) => Ok(format!("Goal completed.{note}")),
                 Err(e) => {
                     tracing::warn!(error = %e, "goal complete: 状态或身份已变化");
-                    Ok(format!(
-                        "Goal not completed: {e}. Verification evidence: {}",
-                        verdict.evidence
-                    ))
+                    Ok(format!("Goal not completed: {e}.{note}"))
                 }
             }
         } else {
@@ -153,6 +96,70 @@ impl GoalTool {
                     Ok(format!("Goal not completed: {e}"))
                 }
             }
+        }
+    }
+
+    /// 辅助模型给出的完成度证据提示；结论仅作参考，不阻塞 complete。
+    async fn verification_note(
+        model: &dyn peri_model::Model,
+        objective: &str,
+        messages: &[BaseMessage],
+    ) -> String {
+        let user_content = Self::build_verify_prompt(objective, messages);
+        // 验证请求继承 auxiliary model 的输出预算，不用请求级 max_tokens
+        // 压小它：reasoning 模型的 thinking 与正文共享输出预算，上限过小
+        // 时 thinking 会先耗尽预算，正文为空，验证必然解析失败。
+        let mut request = ModelRequest::new(vec![
+            ModelMessage::system_text(Self::VERIFY_SYSTEM_PROMPT),
+            ModelMessage::user_text(user_content),
+        ]);
+        request.call_context =
+            peri_agent::agent::model_call::tool_model_call_context("goal-verify");
+
+        let response = match model.complete(request, CancellationToken::new()).await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, "goal verifier call failed");
+                return format!(" Verifier note (advisory): verifier failed: {error}.");
+            }
+        };
+        let raw = response.assistant_text().unwrap_or_default();
+
+        if raw.trim().is_empty() {
+            // 验证器没有正文：报告真实停止原因。只有 max_tokens 才是
+            // 输出预算故障，其他停止原因不能伪装成预算问题。
+            let stop_reason = response.stop_reason();
+            tracing::warn!(
+                ?stop_reason,
+                usage = ?response.usage(),
+                "goal verifier returned empty text"
+            );
+            let diagnosis = if *stop_reason == StopReason::MaxTokens {
+                "output budget was exhausted"
+            } else {
+                "verifier returned an empty response"
+            };
+            return format!(
+                " Verifier note (advisory): verifier returned no text \
+                 (stop reason: {stop_reason:?}); {diagnosis}."
+            );
+        }
+
+        let verdict = Self::parse_verdict(&raw);
+        if verdict.missing == Self::UNPARSEABLE_OUTPUT {
+            tracing::warn!(
+                raw_len = raw.len(),
+                "goal verifier output was not valid JSON"
+            );
+        }
+        if verdict.achieved {
+            if verdict.evidence.trim().is_empty() {
+                " Verifier note (advisory): evidence looks complete.".to_string()
+            } else {
+                format!(" Verifier note (advisory): {}", verdict.evidence)
+            }
+        } else {
+            format!(" Verifier note (advisory): {}", verdict.missing)
         }
     }
 
@@ -240,7 +247,7 @@ impl GoalTool {
     }
 
     pub(super) const VERIFY_SYSTEM_PROMPT: &'static str = "You are a goal completion evaluator. Determine whether the agent has achieved the user's goal.\n\
-        Be strict — only return true if there is concrete evidence the goal was met.\n\n\
+        Base your judgment on concrete evidence; return true only if there is concrete evidence the goal was met.\n\n\
         Output JSON in this format:\n\
         {\"achieved\": true/false, \"evidence\": \"evidence supporting the judgment\", \"missing\": \"if not achieved, what is still missing\"}";
 

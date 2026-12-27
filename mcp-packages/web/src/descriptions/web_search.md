@@ -9,7 +9,7 @@ Usage:
 - No API key required
 
 IMPORTANT:
-- Results may be irrelevant or low quality — always verify information before using it
+- Results may be irrelevant or low quality — when factual accuracy matters, verify key claims against primary sources; not every result needs a second check
 - If results don't contain the information you need, do NOT fabricate or guess values
 - Consider using WebFetch to directly access a specific URL for accurate information
 

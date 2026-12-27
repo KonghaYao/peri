@@ -32,29 +32,35 @@ pub(crate) fn skill_registry_unwired_message(name: &str) -> String {
     format!("SkillTool: MCP skill registry is not wired; cannot activate '{name}'")
 }
 
+/// Skill 依赖工作的阻塞语义（目录失败文案共用，避免逐字重复长 hedge）。
+const SKILL_BLOCKED_CONSEQUENCE: &str =
+    "Keep skill-dependent work blocked unless the user explicitly permits a fallback.";
+
 /// 技能目录不可用（registry 未装配）：稳定、可操作，不泄露内部实现串
 /// （L2：不再暴露 `before_agent may not have run` 之类的装配细节）。
 pub(crate) fn skill_catalog_unavailable_message() -> String {
-    "The skill catalog is not available in this session (no skill provider is connected), \
-     so skills cannot be discovered or loaded. Restore a Workspace connection that serves skills. \
-     This failure does not end an active mode or waive user requirements. Keep skill-dependent \
-     work blocked unless an applicable explicit user instruction permits a fallback; unrelated \
-     permitted work may continue."
-        .to_string()
+    format!(
+        "The skill catalog is not available in this session (no skill provider is connected), \
+         so skills cannot be discovered or loaded. Restore a Workspace connection that serves skills. \
+         {SKILL_BLOCKED_CONSEQUENCE}"
+    )
 }
 
 /// 技能目录尚未就绪（发现任务未收口）：**不**把空投影当空目录（L2）。
 pub(crate) fn skill_catalog_initializing_message() -> String {
-    "The skill catalog is still initializing for this session (skill discovery is in \
-     progress), so the catalog is not ready yet. Retry after discovery completes. This failure \
-     does not end an active mode or waive user requirements. Keep skill-dependent work blocked \
-     unless an applicable explicit user instruction permits a fallback; unrelated permitted \
-     work may continue."
-        .to_string()
+    format!(
+        "The skill catalog is still initializing for this session (skill discovery is in \
+         progress), so the catalog is not ready yet. Retry after discovery completes. \
+         {SKILL_BLOCKED_CONSEQUENCE}"
+    )
 }
 
 pub(crate) fn skill_catalog_failed_message() -> String {
-    "Some skill providers could not be read; the catalog may be incomplete. Reconnect the failed provider to reload the catalog; available skills remain usable. This failure does not end an active mode or waive user requirements. Keep work dependent on a missing skill blocked unless an applicable explicit user instruction permits a fallback; unrelated permitted work may continue.".to_string()
+    format!(
+        "Some skill providers could not be read; the catalog may be incomplete. Reconnect the \
+         failed provider to reload the catalog; available skills remain usable. \
+         {SKILL_BLOCKED_CONSEQUENCE}"
+    )
 }
 
 /// 名称未命中（含别名/全名/裸名全部形态）。

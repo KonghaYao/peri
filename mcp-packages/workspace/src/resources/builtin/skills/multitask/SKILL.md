@@ -14,8 +14,7 @@ Apply this order on entry, follow-ups, retries and recovery. It overrides the de
 evidence-assessment step and shortcuts for small edits, quick lookups and direct fallback
 while this mode is active.
 
-Before **every** tool call, classify its purpose, including shell, MCP and script calls
-while waiting. Main only reads instructions and capabilities, records contracts,
+Main only reads instructions and capabilities, records contracts,
 dispatches owners, advances task progress, forwards returned artifact addresses, records
 reported costs, and delivers authorized results. Main does not open returned artifacts,
 re-read code or logs, rerun tests or checks, or assess results a second time. Delegate
@@ -140,9 +139,9 @@ cannot establish isolation. Serialize conflicting setup, writes and checks until
 Account for shared Git state, repository-wide baselines and mutable fixtures across tasks.
 
 A terminal message does not prove background writes ended. Before a dependent write or
-delivery stage, require actual settlement of relevant handles. A kept preview requires
-an acknowledged owner transfer and explicit cleanup responsibility; a reachable URL is
-not a transfer receipt. Scope-close failure leaves the affected work blocked/unconfirmed.
+delivery stage, require actual settlement of relevant handles. For a kept preview, the
+owner receipt records the preview path and cleanup owner; a reachable URL alone is not a
+transfer receipt. Scope-close failure leaves the affected work blocked/unconfirmed.
 
 The barrier applies to conflicting writes and checks of changing artifacts. Continue
 read-only planning on stable inputs, contract preparation, and independent tasks. Do not

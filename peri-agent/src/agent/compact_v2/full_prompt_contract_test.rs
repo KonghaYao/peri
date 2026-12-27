@@ -58,7 +58,7 @@ fn continuation_hint_is_single_line_and_gates_the_first_action() {
     assert!(!hint.contains('\n'), "续接标记必须保持单行");
     for fragment in [
         "The summary below",
-        "before any other tool call",
+        "before the next work that depends on it",
         "SkillTool",
         "If a reload fails",
         "DiscoverSkillsTool",

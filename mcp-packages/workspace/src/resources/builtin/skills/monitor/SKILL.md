@@ -206,9 +206,10 @@ Keep the emitted records small; use `label` so `monitor_list` stays readable.
 ## Safety
 
 `mcp__monitor__monitor_start` executes a shell command and requires approval in
-approval mode. Before starting:
+approval mode. When the user explicitly asks to watch, follow, tail, or observe
+continuously, start directly without asking again; ask only when the request is
+ambiguous. Before starting:
 
-- Confirm the user wants continuous observation, not a single snapshot.
 - Prefer read-only commands. Avoid monitors that write, delete, commit, push, or
   restart services.
 - Keep intervals reasonable (for example 2–10 seconds) to avoid burning tokens

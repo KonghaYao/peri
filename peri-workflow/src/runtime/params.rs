@@ -1,8 +1,8 @@
 //! 启动参数解析与校验（自 `tool.rs::WorkflowTool::invoke` 迁入）。
 //!
 //! 单一权威：MCP `Workflow` 工具与旧 `WorkflowTool` 都经 [`parse_start_input`]，
-//! 不复制校验规则。`strictPreflight` 恒拒绝（workflow primitives 与图不可静态验证，
-//! 见工具 schema 的诚实口径）。
+//! 不复制校验规则。`strictPreflight` 已从模型可见 schema 移除，旧调用仍按原规则拒绝
+//! （workflow primitives 与图不可静态验证）。
 
 use serde_json::Value;
 
@@ -30,7 +30,7 @@ const result = await agent('Inspect the requested files and summarize findings.'
 return result
 ```
 
-Invoke this example with the tool parameter `writeIntent: { "kind": "read_only" }` when you want a read-only Git postcondition. This is not a permission boundary or filesystem sandbox.
+Invoke this example with the tool parameter `writeIntent: { "kind": "read_only" }` when you want a read-only Git postcondition.
 
 Either `script` or `scriptPath` must be provided."#;
 
@@ -94,13 +94,8 @@ pub fn start_tool_parameters() -> Value {
                 "description": "Optional workflow name (for display). \
                 If omitted, extracted from script's meta.name."
             },
-            "strictPreflight": {
-                "type": "boolean",
-                "default": false,
-                "description": "Reject unless workflow primitives and graph can be statically validated. The current engine cannot provide that proof."
-            },
             "writeIntent": {
-                "description": "Declarative repository postcondition, not a permission boundary or filesystem sandbox. Pass {kind: 'read_only'} for a workflow that should leave a Git repository unchanged: when the active cwd is in a Git repository, the host compares canonical HEAD, index, worktree, and untracked status after execution. This check does not block script or agent capabilities and does not observe ignored files or writes outside the repository; a non-Git cwd has no baseline and the postcondition is reported as blocked. For {kind: 'write'}, repo_root and cwd must equal the active canonical repository root and workflow cwd, and path_allowlist must be non-empty repository-relative paths without parent traversal. Postcondition checks allow changes only under that list; head_may_change and commit_required control the current HEAD checks. Omit only for legacy runs: without intent there is no postcondition to verify. The engine does not judge semantic acceptance and always reports it as unknown, so a verified postcondition (read_only passes surface as `not_required`, write as `passed`) still leaves delivery at `unknown`; the engine never reports a deliverable verdict — that verdict belongs to the calling skill or host layer.",
+                "description": "Declarative Git postcondition, not a permission boundary or filesystem sandbox: `{kind: 'read_only'}` checks canonical HEAD, index, worktree and untracked status when cwd is a Git repository (ignored files and writes outside it are not observed; a non-Git cwd reports blocked), and `{kind: 'write'}` requires repo_root/cwd equal to the active canonical repository root and cwd, a non-empty repository-relative path_allowlist, changes only under that list, and head_may_change/commit_required for HEAD checks. Omit only for legacy runs; the engine checks the Git postcondition but never judges semantic acceptance, so delivery remains unknown.",
                 "oneOf": [
                     {"type": "object", "properties": {"kind": {"const": "read_only"}}, "required": ["kind"], "additionalProperties": false},
                     {

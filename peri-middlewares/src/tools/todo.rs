@@ -139,13 +139,13 @@ impl BaseTool for TodoWriteTool {
         Some("interaction")
     }
 
-    /// 提示词层声明模板（design v2 §2.5.3）：多步任务跟踪 + 3 步以上使用纪律。
+    /// 提示词层声明模板（design v2 §2.5.3）：多步任务跟踪。
     ///
     /// title 不覆盖——走 `BaseTool::tool_description` 默认路径由 name 推导。
     /// 05_using_tools.md 手写条目在渐进迁移完成前保留（守护测试防逐字重复）。
     fn prompt_declaration(&self) -> Option<String> {
         Some(
-            "Maintain a visible task list → `{{name}}` ({{title}}) to track multi-step progress and cut context sprawl. Update it for any task with 3 or more distinct steps."
+            "Maintain a visible task list → `{{name}}` ({{title}}) to track multi-step progress and cut context sprawl. Update it when tracking progress across multiple steps would help."
                 .to_string(),
         )
     }

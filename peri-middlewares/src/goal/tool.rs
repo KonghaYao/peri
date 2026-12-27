@@ -1,7 +1,7 @@
 //! Goal 工具 — 单一 deferred 工具，通过 action 参数分发。
 //!
 //! action: create / complete / block / get
-//! complete 经 auxiliary_model LLM 二元验证。
+//! complete 可附 auxiliary_model 的参考证据提示（不阻塞）。
 
 use std::fmt;
 use std::fmt::{Debug, Formatter};

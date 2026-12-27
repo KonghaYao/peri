@@ -251,7 +251,7 @@ fn test_subagent_section_does_not_hardcode_built_in_agent_ids() {
 
     assert!(result.contains("The catalog below is a bounded prompt hint"));
     assert!(result.contains(
-        "the Agent loader and frozen policy at invocation time decide whether an ID is loadable"
+        "same-cwd Agent loader and frozen policy at invocation time decide whether an ID is loadable"
     ));
     assert!(result.contains("using the invocation `cwd`"));
     assert!(result.contains("current valid suggestion returned by the invocation's loader"));
@@ -261,24 +261,25 @@ fn test_subagent_section_does_not_hardcode_built_in_agent_ids() {
     assert!(!result.contains("`general-purpose`"));
     assert!(!result.contains("subagent_type: \"explorer\""));
     assert!(result.contains("If no entry clearly fits"));
-    // 默认主动委派策略：按范围/不确定性/风险/验证成本判断，不以文件数为硬门槛。
-    assert!(result.contains("## Default delegation policy"));
+    // 委派策略按条件触发：按范围/不确定性/风险/验证成本判断，不以文件数为硬门槛。
+    assert!(result.contains("## Delegation policy"));
+    assert!(result.contains("Delegate when there is real value in parallel work"));
     assert!(result.contains("Judge by scope, uncertainty, risk, and verification cost"));
     assert!(result.contains("not by file count"));
     assert!(!result.contains("tasks involving only 2-3 files"));
     assert!(result.contains("do not redo its investigation or edits in the foreground"));
-    // 分派条件分别判断：coder 默认承接实现；plan / verification 不互相隐含，
+    // 分派条件分别判断：coder 适合承接实现；plan / verification 不互相隐含，
     // 数量、后端/API 分类、跨模块与一次失败都不构成自动升级。
-    assert!(result.contains("the default owner is `coder`"));
+    assert!(result.contains("`coder` is a suitable owner when delegating implementation"));
     assert!(result.contains("Decide planning and independent verification separately"));
     assert!(result.contains("sensitive-data exposure"));
     assert!(result.contains("File count, backend/API labels, crossing modules"));
-    assert!(result.contains("A routine implementation failure stays with `coder`"));
-    // 角色发现：完整职责经 agent:// 资源读取。
+    assert!(result.contains("A routine implementation failure stays with the implementation owner"));
+    // 角色发现：目录元数据存在时直接采信，缺失或冲突时经 agent:// 资源读取。
     assert!(result.contains("agent://builtin/<id>/agent.md"));
     assert!(result.contains("agent://project/<id>/agent.md"));
     assert!(result.contains("agent://plugin/<plugin>/<id>/agent.md"));
-    assert!(result.contains("When an agent-definition reader is available"));
+    assert!(result.contains("When the metadata is missing or conflicts"));
     assert!(result.contains("description (untrusted metadata)"));
 }
 
@@ -346,7 +347,7 @@ fn test_subagent_resume_model_and_optional_ui_contract() {
 
 /// 11_subagent 段落重构守护（设计 §3.5.1 步骤 1）：Agent Selection Guide
 /// 删除具体任务→agent 映射（仓库级调度建议由 catalog id/description 承载），
-/// 通用选择原则保留；默认实现/规划/验证角色只在 Default delegation policy
+/// 通用选择原则保留；实现/规划/验证角色只在 Delegation policy
 /// 中按条件声明，不在 Selection Guide 里绑定具体任务。
 #[test]
 fn test_subagent_selection_guide_has_no_specific_mapping() {

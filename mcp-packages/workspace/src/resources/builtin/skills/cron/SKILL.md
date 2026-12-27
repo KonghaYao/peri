@@ -48,7 +48,7 @@ Examples:
 - `0 9 * * 1-5` — weekdays at 09:00
 - `30 8 1 * *` — the 1st of each month at 08:30
 
-Use `mcp__cron__cron_list` to verify the registered task and its next fire time after registering.
+The `cron_register` receipt includes the task `id` and `next_fire`; use those directly. Call `cron_list` only when the receipt is missing or unclear, or when the user asks to list tasks.
 
 ## Safety
 
@@ -67,4 +67,4 @@ If a call fails, the returned text names the tool and preserves its actual diagn
 
 1. Confirm the user wants a recurring task, and pin down the schedule + what the prompt should do.
 2. Translate the schedule into a 5-field cron expression.
-3. Call `mcp__cron__cron_register`, then `mcp__cron__cron_list` to confirm the task and its next fire time.
+3. Call `mcp__cron__cron_register` and report the returned task `id` and `next_fire`.

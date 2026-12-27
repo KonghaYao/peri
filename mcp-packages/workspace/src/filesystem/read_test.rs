@@ -557,9 +557,9 @@ fn test_description_extended() {
     );
     assert!(desc.contains("line numbers"), "description 应提及行号格式");
     assert!(
-        desc.contains("Never guess or estimate an offset")
+        desc.contains("An approximate offset is fine when locating a region")
             && desc.contains("last line number actually shown plus 1"),
-        "description 应禁止猜 offset，并要求只按实际可见行号续读"
+        "description 应允许定位区域时使用近似 offset，并要求只按实际可见行号续读"
     );
     assert!(
         !desc.contains("especially handy for long files"),
@@ -583,8 +583,9 @@ fn test_offset_schema_forbids_guessed_large_values() {
         "应默认省略 offset: {desc}"
     );
     assert!(
-        desc.contains("NEVER guess or estimate") && desc.contains("already observed"),
-        "schema 应只允许使用已有证据的行号，禁止猜大 offset: {desc}"
+        desc.contains("Prefer an already observed or user-provided line number")
+            && desc.contains("approximate offsets are allowed"),
+        "schema 应优先使用已有或用户提供的行号，并允许定位区域时的近似 offset: {desc}"
     );
     assert!(
         desc.contains("last line actually shown plus 1"),
