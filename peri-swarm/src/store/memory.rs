@@ -14,6 +14,10 @@ use super::{
     SwarmTurnUsageRow, TurnClaim, TurnReservation, MAX_BINDING_PAGE,
 };
 
+#[path = "memory_turns.rs"]
+mod turns;
+use turns::usage_row;
+
 #[path = "memory_artifacts.rs"]
 mod artifacts;
 #[path = "memory_catalog.rs"]
@@ -965,25 +969,26 @@ impl SwarmStore for MemorySwarmStore {
         Ok(rows)
     }
 
+    async fn swarm_transition_turns(
+        &self,
+        logical_id: &str,
+        turn_id: Option<&str>,
+        transition: super::TurnTransition,
+    ) -> Result<u64, StoreError> {
+        Ok(turns::transition_turns(
+            &mut self.lock(),
+            logical_id,
+            turn_id,
+            &transition,
+        ))
+    }
+
     async fn swarm_has_open_turn(&self, logical_id: &str) -> Result<bool, StoreError> {
         let state = self.lock();
         Ok(state
             .turns
             .get(logical_id)
             .is_some_and(|turns| turns.values().any(|row| row.status.is_open())))
-    }
-}
-
-/// Project one stored turn into the usage-aggregate shape, mirroring the
-/// PostgreSQL session join.
-fn usage_row(row: &SwarmTurnRow, session: &SwarmSessionRow) -> SwarmTurnUsageRow {
-    SwarmTurnUsageRow {
-        logical_id: row.logical_id.clone(),
-        turn_id: row.turn_id.clone(),
-        created_at: row.created_at,
-        usage: row.usage.clone(),
-        model: session.model.clone(),
-        last_active_at: session.last_activity_at.clone(),
     }
 }
 

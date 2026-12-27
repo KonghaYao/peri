@@ -87,9 +87,9 @@ def probe_nsh(stack):
         if (!health.ok || (await health.json()).status !== 'ok') throw new Error('healthz failed')
         const sessions = await fetch(base + '/v1/agents/sessions?limit=1', {
           headers: { Authorization: 'Bearer ' + process.env.PERI_SWARM_API_KEY,
-            'OpenAI-Beta': 'agents=v1', 'x-peri-swarm-expect': '1' },
+            'OpenAI-Beta': 'agents=v1', 'x-peri-swarm-expect': '2' },
         })
-        if (!sessions.ok || sessions.headers.get('x-peri-swarm-contract') !== '1') {
+        if (!sessions.ok || sessions.headers.get('x-peri-swarm-contract') !== '2') {
           throw new Error('external gateway contract failed')
         }
         await sessions.body?.cancel()

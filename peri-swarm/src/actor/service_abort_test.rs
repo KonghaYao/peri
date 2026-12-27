@@ -14,9 +14,10 @@ async fn accept_turn(fixture: &Fixture) -> String {
     crate::domain::turn_id_for_input("abort-input")
 }
 
-/// [回归测试] actor 停止时，不等 ACP prompt 应答也会先写 failed 终态。
+/// [回归测试] actor 停止时，不等 ACP prompt 应答也会保留 open turn 为 waiting，
+/// 等待恢复续跑或取消；slot 在结算后被释放。
 #[tokio::test]
-async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
+async fn actor_stop_keeps_the_open_turn_waiting_before_releasing_the_slot() {
     let fixture = fixture(false).await;
     let pending = accept_turn(&fixture).await;
     let turn_id = pending.clone();
@@ -43,33 +44,38 @@ async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
         .get_turn(&logical_id(), &turn_id)
         .await
         .unwrap();
-    assert_eq!(turn.status, TurnStatus::Failed.as_str());
-    assert!(turn.completed_at.is_some());
+    assert_eq!(turn.status, TurnStatus::Waiting.as_str());
+    assert!(turn.completed_at.is_none());
     let service = ProductionSwarmService::with_commands(
         fixture.store.clone(),
         None,
         AcpSwarmService::new(fixture.store.clone(), ActorServiceConfig::cluster_closed()),
     );
     let session = service.retrieve_session(&logical_id()).await.unwrap();
-    assert_eq!(session.status, SessionStatus::Failed);
-    assert!(!fixture.store.swarm_has_open_turn(LOGICAL_ID).await.unwrap());
+    assert_eq!(session.status, SessionStatus::InProgress);
+    assert!(fixture.store.swarm_has_open_turn(LOGICAL_ID).await.unwrap());
+    // 无 live host：只读返回 waiting 投影，写操作仍要求恢复。
     let mut cancel = steer_submission("abort-cancel", "cancel");
     cancel.kind = InputKind::Control;
     cancel.mode = InputMode::Turn;
-    let accepted = service.accept_input(&logical_id(), cancel).await.unwrap();
-    assert_eq!(accepted.disposition, Disposition::Inserted);
-    service.delete_session(&logical_id()).await.unwrap();
-    assert!(fixture
-        .store
-        .swarm_get_session(LOGICAL_ID)
+    let error = service
+        .accept_input(&logical_id(), cancel)
         .await
-        .unwrap()
-        .is_none());
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    assert_eq!(
+        error.details()["operation"],
+        json!("session_resume_required")
+    );
+    let error = service.delete_session(&logical_id()).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    assert!(fixture.store.swarm_has_open_turn(LOGICAL_ID).await.unwrap());
 }
 
-/// [回归测试] future 在 begin_turn 提升预留行之前被 abort，也不能遗留已受理的 turn。
+/// [回归测试] future 在 begin_turn 提升预留行之前被 abort，也不能遗留已受理的 turn；
+/// 已启动的 Attempt 保留为 waiting 供恢复。
 #[tokio::test]
-async fn dropped_turn_future_settles_a_partially_opened_turn() {
+async fn dropped_turn_future_keeps_a_partially_opened_turn_waiting() {
     let fixture = fixture(false).await;
     let pending = accept_turn(&fixture).await;
     let turn_id = pending.clone();
@@ -109,6 +115,6 @@ async fn dropped_turn_future_settles_a_partially_opened_turn() {
         .get_turn(&logical_id(), &turn_id)
         .await
         .unwrap();
-    assert_eq!(turn.status, TurnStatus::Failed.as_str());
-    assert!(turn.completed_at.is_some());
+    assert_eq!(turn.status, TurnStatus::Waiting.as_str());
+    assert!(turn.completed_at.is_none());
 }

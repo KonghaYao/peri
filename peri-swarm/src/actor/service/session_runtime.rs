@@ -173,14 +173,32 @@ impl SessionRuntime {
     }
 
     pub(super) async fn ready_for_input(&self) -> Result<(), SwarmError> {
-        if self.child.wait_for_recovery().await.map_err(child_error)? {
-            return Ok(());
+        match self.child.wait_for_recovery().await {
+            Ok(super::super::runtime::RecoveryWait::Ready) => Ok(()),
+            Ok(super::super::runtime::RecoveryWait::Pending) => Err(SwarmError::new(
+                ErrorKind::Conflict,
+                ErrorCode::TurnInProgress,
+                "the recovered session is processing durable work; retry this input after the turn",
+            )),
+            Ok(super::super::runtime::RecoveryWait::Failed { reason }) => {
+                self.log.fail_waiting_recovery(&reason).await.map_err(|error| {
+                    tracing::warn!(%error, %reason, "swarm could not fail the waiting turn after recovery retry");
+                    error
+                })?;
+                Err(child_error(super::super::runtime::ChildError::Local(
+                    format!("session recovery failed: {reason}"),
+                )))
+            }
+            Err(error) => {
+                if let Err(fail_error) = self.log.fail_waiting_recovery("resume_failed").await {
+                    tracing::warn!(
+                        %fail_error,
+                        "swarm could not fail the waiting turn after resume failure"
+                    );
+                }
+                Err(child_error(error))
+            }
         }
-        Err(SwarmError::new(
-            ErrorKind::Conflict,
-            ErrorCode::TurnInProgress,
-            "the recovered session is processing durable work; retry this input after the turn",
-        ))
     }
 
     pub(super) fn is_running(&self) -> bool {

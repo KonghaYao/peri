@@ -330,6 +330,7 @@ struct SuppressedTerminal {
     /// Request id of the turn the deferred terminal belongs to.
     request_id: String,
     outcome: TurnOutcome,
+    pending_continuation: bool,
     /// Request id of the continuation run that produced the terminal, or
     /// `None` for the prompt attempt of the turn. A rollback may only replay a
     /// terminal whose source still owns the turn: a prompt `cancelled` must not
@@ -355,8 +356,16 @@ struct LogState {
     /// `(agentId, messageId, kind)` → stable `itemId`; kept across turns so a
     /// late chunk of an already-flushed message cannot mint a second identity.
     identities: HashMap<StreamKey, String>,
-    /// Request id of the gateway turn currently running, if any.
+    /// 首个派发的锚点，或无 TurnJob 的续跑锚点。流式 steer 更换 ACP 请求但保留锚点，供原 TurnJob 等待交接。
     active: Option<String>,
+    /// 当前被采纳的 ACP 请求；没有匹配 running/idle 的外部执行不能借用这个归属。
+    active_request: Option<String>,
+    waiting_continuation: bool,
+    /// 未采纳的根执行单独缓冲，不能混入下次已采纳的 Attempt。
+    unowned_request: Option<String>,
+    unowned_streams: BTreeMap<StreamKey, MessageStream>,
+    /// 已送达的用户取消优先于 steer 和 pendingContinuation。
+    cancelled_request: Option<String>,
     /// Internal turn identity derived from the persisted user item that opened
     /// the turn; stable in replay.
     turn_id: Option<String>,
@@ -412,6 +421,8 @@ struct LogState {
     /// Terminal deferred by a steer, kept so [`ItemLog::abandon_steer`] can
     /// close the turn if the handoff fails.
     suppressed_terminal: Option<SuppressedTerminal>,
+    /// 本代次是否已由正常 Turn 终结写入终态，供恢复根输出收尾避免覆盖。
+    terminal_settled: bool,
     /// Token usage accumulated for the open turn. Reset when a turn opens;
     /// every persisted row and the live terminal carry the running total so no
     /// write erases an earlier observation.
@@ -443,6 +454,18 @@ pub(crate) enum SteerReservation {
 }
 
 impl LogState {
+    fn owns_attempt_frames(&self) -> bool {
+        self.active_request.is_some() && self.unowned_request.is_none()
+    }
+
+    fn text_streams(&mut self, owned: bool) -> &mut BTreeMap<StreamKey, MessageStream> {
+        if owned {
+            &mut self.streams
+        } else {
+            &mut self.unowned_streams
+        }
+    }
+
     /// Whether a steer still owns the open turn: an unrolled-back steer is
     /// outstanding, or a queued run was adopted as the turn's continuation.
     ///
@@ -463,10 +486,13 @@ impl LogState {
     /// run. `admitted: None` accepts any open turn (the `note_steer` test
     /// helper); production callers name the turn the input was admitted into.
     fn reserve_steer(&mut self, admitted: Option<&str>) -> SteerReservation {
-        let matches_admitted = match self.active.as_deref() {
-            None => return SteerReservation::NoTurn,
-            Some(active) => admitted.is_none_or(|turn| turn == active),
-        };
+        let open = self.turn_id.is_some() && (self.active.is_some() || self.waiting_continuation);
+        if !open {
+            return SteerReservation::NoTurn;
+        }
+        let matches_admitted = admitted.is_none_or(|admitted| {
+            self.turn_id.as_deref() == Some(admitted) || self.active.as_deref() == Some(admitted)
+        });
         if !matches_admitted {
             return SteerReservation::OtherTurn;
         }
@@ -503,7 +529,13 @@ impl LogState {
     /// the safety net. Every other case keeps the first outcome, so a `Failed`
     /// timeout already queued as the turn's outcome is not overwritten by a
     /// later `Completed` from the same attempt.
-    fn suppress_terminal(&mut self, request_id: &str, outcome: TurnOutcome, source: Option<&str>) {
+    fn suppress_terminal(
+        &mut self,
+        request_id: &str,
+        outcome: TurnOutcome,
+        source: Option<&str>,
+        pending_continuation: bool,
+    ) {
         let replaces = match self.suppressed_terminal.as_ref() {
             None => true,
             Some(terminal) => match (terminal.source.as_deref(), source) {
@@ -523,6 +555,7 @@ impl LogState {
                 request_id: request_id.to_owned(),
                 outcome,
                 source: source.map(str::to_owned),
+                pending_continuation,
             });
         }
     }
@@ -561,8 +594,10 @@ pub struct ItemLog {
     /// Shared `MAX(seq)` for SSE heartbeats; updated after each append.
     tail: Arc<AtomicU64>,
     state: Mutex<LogState>,
-    /// Mirror of `state.active`; also wakes waiters when ACP starts an execution.
+    /// 当前活跃 ACP Attempt；仅在结算写入后唤醒等待者。
     active_watch: watch::Sender<Option<String>>,
+    /// 流式 steer 交接期间，原 TurnJob 仍负责释放其 slot。
+    chain_watch: watch::Sender<Option<String>>,
     /// Declared MCP approval bindings (empty = no approval scope).
     declarations: Vec<ServerApproval>,
     /// Current/tombstoned approvals. Loaded once per actor generation: a
@@ -619,6 +654,7 @@ impl ItemLog {
             tail,
             state: Mutex::new(LogState::default()),
             active_watch,
+            chain_watch: watch::channel(None).0,
             declarations: Vec::new(),
             approvals: Mutex::new(ApprovalState::default()),
             retired: AtomicBool::new(false),
@@ -678,15 +714,13 @@ impl ItemLog {
         let Some(row) = row else {
             // The session row is gone (a concurrent delete): no state to reset,
             // only orphan turn rows to close.
-            self.store
-                .swarm_close_open_turns(
-                    &self.logical_id,
-                    TurnStatus::Failed,
-                    unix_now(),
-                    Some(json!({ "code": "internal_error", "message": cause.message() })),
-                )
-                .await
-                .map_err(|error| store_failure("close_open_turns", error))?;
+            crate::service::settle_lost_turn_rows(
+                self.store.as_ref(),
+                &self.logical_id,
+                None,
+                cause,
+            )
+            .await?;
             return Ok(());
         };
         crate::service::settle_ownerless_turns(
@@ -706,19 +740,17 @@ impl ItemLog {
     /// merged row per stream (no `phase`/`outputIndex`, no official frames: no
     /// turn is open) before the session becomes available.
     pub(super) async fn finish_recovered_root(&self) {
-        let streams = {
-            let mut state = self.state.lock();
-            let streams = std::mem::take(&mut state.streams);
-            state.closed.extend(streams.keys().cloned());
-            streams
-        };
-        let persisted = self.flush_streams(streams, None).await.is_ok();
         let host_failed = self.state.lock().failure.take().is_some();
+        let settled = std::mem::take(&mut self.state.lock().terminal_settled);
+        let flushed = self.flush_unowned_attempt().await;
+        if self.has_open_turn() || settled {
+            return;
+        }
         // A flush that persisted nothing is a visible failure, not `idle` with
         // no text: the committed groups (if any) were broadcast, the failure was
         // logged, and the session state is decided here because the flush no
         // longer writes it.
-        let failed = host_failed || !persisted;
+        let failed = host_failed || flushed == Some(false);
         self.update_state_quiet(if failed {
             SessionState::Failed
         } else {
@@ -811,6 +843,7 @@ mod approval_tests;
 
 mod append;
 mod approvals;
+mod attempts;
 mod frames;
 mod ingest;
 mod steer;

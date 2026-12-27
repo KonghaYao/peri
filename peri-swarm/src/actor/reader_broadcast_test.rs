@@ -217,5 +217,6 @@ forward_store_methods! {
     async fn swarm_session_usage_turns(logical_id: &str, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;
     async fn swarm_turn_usage_window(start_at: i64, end_at: i64, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;
     async fn swarm_close_open_turns(logical_id: &str, status: TurnStatus, completed_at: i64, error: Option<serde_json::Value>) -> Result<u64, StoreError>;
+    async fn swarm_transition_turns(logical_id: &str, turn_id: Option<&str>, transition: crate::store::TurnTransition) -> Result<u64, StoreError>;
     async fn swarm_has_open_turn(logical_id: &str) -> Result<bool, StoreError>;
 }

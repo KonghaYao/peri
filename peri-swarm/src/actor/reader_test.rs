@@ -23,6 +23,8 @@ mod flush_usage_tests;
 mod live_item_tests;
 #[path = "reader_test_b.rs"]
 mod steer_terminal_tests;
+#[path = "reader_waiting_test.rs"]
+mod waiting_tests;
 
 fn session_row() -> SwarmSessionRow {
     SwarmSessionRow {

@@ -143,7 +143,7 @@ async fn method_and_path_rejections_use_the_sdk_envelope() {
         let (status, headers, response) =
             send(&harness.router, method, path, None, Some(TOKEN), &[]).await;
         assert_eq!(status, expected, "{path} {response}");
-        assert_eq!(headers["x-peri-swarm-contract"], "1");
+        assert_eq!(headers["x-peri-swarm-contract"], "2");
         assert_eq!(response["error"]["type"], "invalid_request_error");
         assert!(response["error"].get("param").is_some());
     }

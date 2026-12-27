@@ -445,3 +445,109 @@ async fn postgres_two_pools_turn_race_cannot_reopen_a_terminal_row() {
     b.close().await.unwrap();
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn store_waiting_transition_contracts_preserve_fields() {
+    use crate::domain::TurnStatus;
+    use crate::store::TurnTransition;
+    use serde_json::json;
+
+    let Some(fixture) = TestSchema::create().await else {
+        return;
+    };
+    let store = fixture.store().await;
+    store
+        .swarm_upsert_session(session("logical-w", "/workspace/a"))
+        .await
+        .expect("session");
+    let mut active = turn("logical-w", "turn-active", TurnStatus::InProgress, 10);
+    active.started_at = Some(11);
+    active.usage = Some(json!({ "input_tokens": 7 }));
+    store.swarm_upsert_turn(active).await.expect("in_progress");
+    let mut waiting = turn("logical-w", "turn-waiting", TurnStatus::Waiting, 30);
+    waiting.started_at = Some(31);
+    waiting.usage = Some(json!({ "input_tokens": 9 }));
+    store.swarm_upsert_turn(waiting).await.expect("waiting");
+    store
+        .swarm_upsert_turn(turn("logical-w", "turn-queued", TurnStatus::Queued, 20))
+        .await
+        .expect("queued");
+
+    assert_eq!(
+        store
+            .swarm_transition_turns("logical-w", Some("turn-active"), TurnTransition::Wait)
+            .await
+            .unwrap(),
+        1
+    );
+    let row = store
+        .swarm_get_turn("logical-w", "turn-active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, TurnStatus::Waiting);
+    assert_eq!(row.created_at, 10);
+    assert_eq!(row.started_at, Some(11));
+    assert_eq!(row.usage.unwrap()["input_tokens"], 7);
+    assert_eq!(row.completed_at, None);
+    assert_eq!(row.error, None);
+
+    assert_eq!(
+        store
+            .swarm_transition_turns("logical-w", Some("turn-active"), TurnTransition::Resume)
+            .await
+            .unwrap(),
+        1
+    );
+    let row = store
+        .swarm_get_turn("logical-w", "turn-active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, TurnStatus::InProgress);
+    assert_eq!(row.started_at, Some(11));
+    assert_eq!(row.usage.unwrap()["input_tokens"], 7);
+
+    assert_eq!(
+        store
+            .swarm_transition_turns(
+                "logical-w",
+                None,
+                TurnTransition::FailQueued {
+                    completed_at: 40,
+                    error: json!({ "code": "internal_error", "message": "queued lost" }),
+                },
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let queued = store
+        .swarm_get_turn("logical-w", "turn-queued")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.status, TurnStatus::Failed);
+    assert_eq!(queued.completed_at, Some(40));
+    let waiting = store
+        .swarm_get_turn("logical-w", "turn-waiting")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.status, TurnStatus::Waiting);
+    assert_eq!(waiting.started_at, Some(31));
+    assert_eq!(waiting.usage.unwrap()["input_tokens"], 9);
+    assert_eq!(waiting.completed_at, None);
+
+    assert_eq!(
+        store
+            .swarm_transition_turns("logical-w", Some("turn-queued"), TurnTransition::Wait)
+            .await
+            .unwrap(),
+        0,
+        "terminal rows never reopen"
+    );
+    store.close().await.unwrap();
+    fixture.close().await;
+}

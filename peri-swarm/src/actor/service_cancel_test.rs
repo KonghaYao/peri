@@ -539,3 +539,85 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
     );
     set_cancel_settle_wait(Duration::from_secs(0));
 }
+
+#[tokio::test]
+async fn waiting_cancel_preserves_started_at_and_usage() {
+    let fixture = fixture(false).await;
+    super::waiting_tests::open_waiting_turn(&fixture, "prompt-1", "turn_1").await;
+    let before = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.status, TurnStatus::Waiting);
+    assert!(before.started_at.is_some());
+    assert_eq!(before.usage.unwrap()["input_tokens"], 7);
+
+    let accepted = bounded(
+        fixture
+            .service
+            .accept_input(&logical_id(), cancel_submission(CANCEL_ID)),
+        "waiting cancel returns",
+    )
+    .await
+    .expect("a waiting turn can be cancelled");
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    let notification = bounded(fixture.server.recv(), "waiting cancel reaches the host")
+        .await
+        .expect("notification");
+    assert!(
+        matches!(notification, IncomingMessage::Notification { ref method, .. } if method == "session/cancel"),
+        "{notification:?}"
+    );
+
+    let cancelled = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.status, TurnStatus::Cancelled);
+    assert_eq!(cancelled.started_at, before.started_at);
+    assert_eq!(cancelled.usage.unwrap()["input_tokens"], 7);
+    assert!(cancelled.completed_at.is_some());
+    assert_eq!(cancelled.error, None);
+    assert!(!fixture.log.has_open_turn());
+    assert!(!fixture.log.is_waiting_turn());
+}
+
+#[tokio::test]
+async fn cancel_turn_without_expected_closes_a_waiting_turn() {
+    let fixture = fixture(false).await;
+    super::waiting_tests::open_waiting_turn(&fixture, "prompt-1", "turn_1").await;
+    let before = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    bounded(
+        fixture.service.cancel_turn(&logical_id(), None),
+        "direct waiting cancel returns",
+    )
+    .await
+    .expect("cancel_turn closes the waiting turn");
+    let notification = bounded(fixture.server.recv(), "session/cancel notification")
+        .await
+        .expect("notification");
+    assert!(
+        matches!(notification, IncomingMessage::Notification { ref method, .. } if method == "session/cancel"),
+        "{notification:?}"
+    );
+    let turn = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.status, TurnStatus::Cancelled);
+    assert_eq!(turn.started_at, before.started_at);
+    assert_eq!(turn.usage.unwrap()["input_tokens"], 7);
+    assert!(turn.completed_at.is_some());
+    assert_eq!(turn.error, None);
+}

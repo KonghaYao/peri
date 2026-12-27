@@ -713,3 +713,119 @@ async fn mini_and_cluster_open_different_session_capabilities_and_preserve_closu
         }
     }
 }
+
+#[tokio::test]
+async fn wait_for_recovery_retry_classifies_blocked_as_failure_without_store_details() {
+    use peri_acp::transport::mpsc::mpsc_transport_pair;
+    use peri_acp::transport::types::IncomingMessage;
+    use peri_acp::transport::AcpTransport as _;
+    use serde_json::json;
+    use tokio::sync::watch;
+
+    let (client, server) = mpsc_transport_pair();
+    let responder = tokio::spawn(async move {
+        let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await else {
+            panic!("expected session/resume request");
+        };
+        assert_eq!(method, "session/resume");
+        server
+            .send_response(
+                id,
+                Ok(json!({
+                    "sessionId": "sess-recovery",
+                    "_meta": {"peri.recovery": {
+                        "status": "failed",
+                        "enteredThreadId": "root",
+                        "recovered": [],
+                        "reused": [],
+                        "skipped": [],
+                        "failures": [],
+                        "executionBlocked": true,
+                        "error": {
+                            "threadId": "root",
+                            "kind": "corrupt",
+                            "detail": "secret storage detail",
+                            "executionBlocked": true
+                        }
+                    }}
+                })),
+            )
+            .await
+            .unwrap();
+    });
+    let (_terminal_tx, terminal) = watch::channel(false);
+    let child = super::AcpChild {
+        client: std::sync::Arc::new(client),
+        host: tokio::sync::Mutex::new(None),
+        reader: tokio::sync::Mutex::new(None),
+        recovery_terminal: Some(terminal),
+        retry_recovery: tokio::sync::Mutex::new(true),
+        shutdown: tokio::sync::Mutex::new(None),
+        session_id: "sess-recovery".to_owned(),
+        cwd: "/tmp".to_owned(),
+        session_resources: None,
+    };
+    let wait = child.wait_for_recovery().await.expect("classified");
+    assert_eq!(
+        wait,
+        super::RecoveryWait::Failed {
+            reason: "execution_blocked:corrupt".to_owned()
+        }
+    );
+    assert!(!format!("{wait:?}").contains("secret storage detail"));
+    responder.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_for_recovery_retry_keeps_waiting_when_root_is_recovered() {
+    use peri_acp::transport::mpsc::mpsc_transport_pair;
+    use peri_acp::transport::types::IncomingMessage;
+    use peri_acp::transport::AcpTransport as _;
+    use serde_json::json;
+    use tokio::sync::watch;
+
+    let (client, server) = mpsc_transport_pair();
+    let (terminal_tx, terminal) = watch::channel(false);
+    let responder = tokio::spawn(async move {
+        let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await else {
+            panic!("expected session/resume request");
+        };
+        assert_eq!(method, "session/resume");
+        server
+            .send_response(
+                id,
+                Ok(json!({
+                    "sessionId": "sess-recovery",
+                    "_meta": {"peri.recovery": {
+                        "status": "ok",
+                        "rootThreadId": "sess-recovery",
+                        "enteredThreadId": "sess-recovery",
+                        "recovered": ["sess-recovery"],
+                        "reused": [],
+                        "skipped": [],
+                        "failures": [],
+                        "executionBlocked": false
+                    }}
+                })),
+            )
+            .await
+            .unwrap();
+        terminal_tx.send(true).unwrap();
+    });
+    let child = super::AcpChild {
+        client: std::sync::Arc::new(client),
+        host: tokio::sync::Mutex::new(None),
+        reader: tokio::sync::Mutex::new(None),
+        recovery_terminal: Some(terminal),
+        retry_recovery: tokio::sync::Mutex::new(true),
+        shutdown: tokio::sync::Mutex::new(None),
+        session_id: "sess-recovery".to_owned(),
+        cwd: "/tmp".to_owned(),
+        session_resources: None,
+    };
+    assert_eq!(
+        child.wait_for_recovery().await.expect("recovered"),
+        super::RecoveryWait::Ready
+    );
+    responder.await.unwrap();
+}

@@ -220,7 +220,7 @@ fn project_session_normalizes_legacy_none_environment_and_official_defaults() {
         last_activity_at: "2026-01-01T00:00:00Z".to_owned(),
         last_item_seq: 0,
     };
-    let view = project_session(&row, None, None, Vec::new(), Vec::new());
+    let view = project_session(&row, None, false, None, Vec::new(), Vec::new());
     let value = serde_json::to_value(&view).expect("serialize");
     assert_eq!(value["environment"], serde_json::json!({ "type": "none" }));
     assert!(value["environment"].get("id").is_none(), "{value}");
@@ -263,12 +263,12 @@ fn a_current_approval_projects_requires_action_and_the_official_item() {
         "name": "search",
         "arguments": {},
     });
-    let view = project_session(&row, None, None, vec![action.clone()], Vec::new());
+    let view = project_session(&row, None, false, None, vec![action.clone()], Vec::new());
     assert_eq!(view.status, crate::domain::SessionStatus::RequiresAction);
     assert_eq!(view.required_actions, vec![action]);
     // Settled: the same row without a current action is in_progress.
     assert_eq!(
-        project_session(&row, None, None, Vec::new(), Vec::new()).status,
+        project_session(&row, None, false, None, Vec::new(), Vec::new()).status,
         crate::domain::SessionStatus::InProgress
     );
 }
@@ -509,4 +509,95 @@ async fn recovery_marks_orphan_approvals_actor_lost_while_the_turn_is_open() {
     );
     let settlements = settled_reason(store.as_ref(), &row.logical_id).await;
     assert_eq!(settlements[0]["reason"], "actor_lost");
+}
+
+#[test]
+fn session_status_projects_waiting_as_in_progress_with_requires_action_priority() {
+    let row = crate::store::SwarmSessionRow {
+        logical_id: "agent-waiting".to_owned(),
+        root_session_id: "0192f0c5-0000-7000-8000-0000000000aa".to_owned(),
+        actor_key: "agent/agent-waiting".to_owned(),
+        cwd: "/tmp".to_owned(),
+        state: SessionState::Idle,
+        model: None,
+        instructions: None,
+        mcp_tools: Vec::new(),
+        agent_id: "root".to_owned(),
+        agent: crate::domain::SessionAgentAttributes::default(),
+        environment: crate::domain::EnvironmentRef::none(),
+        metadata: Default::default(),
+        prompt_cache_options: None,
+        created_at: "2026-01-01T00:00:00Z".to_owned(),
+        last_activity_at: "2026-01-01T00:00:00Z".to_owned(),
+        last_item_seq: 0,
+    };
+    let waiting = project_session(&row, None, true, None, Vec::new(), Vec::new());
+    assert_eq!(waiting.status, crate::domain::SessionStatus::InProgress);
+    assert_eq!(waiting.state, SessionState::Idle);
+    assert!(
+        waiting.turn.request_id.is_none() && waiting.turn.started_at.is_none(),
+        "waiting has no live Attempt slot"
+    );
+    assert!(waiting.required_actions.is_empty());
+
+    let action = serde_json::json!({
+        "type": "mcp_approval_request",
+        "id": "appr_1",
+        "server_label": "server-a",
+        "name": "search",
+        "arguments": {},
+    });
+    let requires = project_session(&row, None, true, None, vec![action], Vec::new());
+    assert_eq!(
+        requires.status,
+        crate::domain::SessionStatus::RequiresAction,
+        "requires_action wins over waiting"
+    );
+    assert_eq!(
+        crate::domain::SessionStatus::project(SessionState::Failed, true, false),
+        crate::domain::SessionStatus::InProgress,
+        "an open waiting turn projects in_progress even when the row says failed"
+    );
+}
+
+#[test]
+fn turns_public_fields_whitelist_unchanged() {
+    let row = crate::store::SwarmTurnRow {
+        logical_id: "agent-waiting".to_owned(),
+        turn_id: "turn_1".to_owned(),
+        status: crate::domain::TurnStatus::Waiting,
+        created_at: 100,
+        started_at: Some(101),
+        completed_at: None,
+        error: None,
+        usage: Some(serde_json::json!({ "input_tokens": 1 })),
+        subagent_id: None,
+    };
+    let value = serde_json::to_value(row.to_official()).expect("serialize");
+    let mut keys: Vec<_> = value
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "agent_id",
+            "completed_at",
+            "created_at",
+            "error",
+            "id",
+            "object",
+            "session_id",
+            "started_at",
+            "status",
+            "subagent_id",
+            "usage",
+        ],
+        "turns.* 公开字段集合必须恰好 11 个键"
+    );
+    assert_eq!(value["status"], "waiting");
+    assert_eq!(value.as_object().unwrap().len(), 11);
 }

@@ -45,6 +45,8 @@ mod elicitation_tests;
 mod settlement_tests;
 #[path = "service_subscription_test.rs"]
 mod subscription_tests;
+#[path = "service_waiting_test.rs"]
+mod waiting_tests;
 
 struct Fixture {
     service: Arc<AcpSwarmService>,

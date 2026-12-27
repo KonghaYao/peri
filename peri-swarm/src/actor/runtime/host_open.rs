@@ -17,6 +17,7 @@ use peri_acp_types::session_resources::{SessionResourceErrorKind, SessionStoreSh
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
+use super::recovery_result::{classify_recovery, RecoveryVerdict};
 use super::session_open::resolve_session_resources;
 use super::spawn_guard::SpawnGuard;
 use super::{
@@ -129,7 +130,10 @@ impl AcpChild {
                 Self::settle_lost_root(session_resources.as_ref(), &config.root_session_id).await?;
                 log.settle_interrupted_turn().await.map_err(|error| {
                     ChildError::Local(format!("persist interrupted turn: {error}"))
-                })
+                })?;
+                log.rehydrate_open_turn()
+                    .await
+                    .map_err(|error| ChildError::Local(format!("restore waiting turn: {error}")))
             }
             .await;
             if let Err(error) = settlement {
@@ -198,6 +202,7 @@ impl AcpChild {
 
         let reader_client = Arc::clone(&client);
         let root = config.root_session_id.clone();
+        let recovery_log = Arc::clone(&log);
         let (root_done, terminal) = watch::channel(false);
         let (entry_result, recovered_root) = oneshot::channel();
         let reader = tokio::spawn(async move {
@@ -223,18 +228,71 @@ impl AcpChild {
             .enter(&config, &cwd, entry, dedicated)
             .await
             .and_then(|response| check_recovery_result(&response));
+        let mut recovery_error: Option<String> = None;
         match setup {
-            Ok(Some(recovery)) if !dedicated && recovery.recovered.contains(&child.session_id) => {
-                child.recovery_terminal = Some(terminal);
+            Ok(recovery) => {
+                let verdict = classify_recovery(recovery.as_ref(), &child.session_id);
+                match verdict {
+                    RecoveryVerdict::Recovered if !dedicated => {
+                        child.recovery_terminal = Some(terminal);
+                    }
+                    RecoveryVerdict::Recovered => {}
+                    verdict => {
+                        // waiting Turn 必须由恢复结果决定归属，不能留在等待态。
+                        let waiting = !dedicated && recovery_log.has_open_turn();
+                        if waiting {
+                            let reason = verdict.reason().to_owned();
+                            if let Err(error) = recovery_log.fail_waiting_recovery(&reason).await {
+                                tracing::warn!(
+                                    %error,
+                                    %reason,
+                                    "swarm could not fail the waiting turn after recovery"
+                                );
+                            }
+                        }
+                        if verdict.blocked() {
+                            recovery_error = Some(verdict.reason().to_owned());
+                        } else if recovery.is_some() {
+                            tracing::warn!(
+                                verdict = ?verdict,
+                                "ACP reported session recovery without recoverable root work"
+                            );
+                        }
+                    }
+                }
             }
-            Ok(_) => {}
             Err(error) => {
+                let reason = match &error {
+                    ChildError::Local(message)
+                        if message.starts_with("invalid ACP recovery result") =>
+                    {
+                        "invalid_recovery_result"
+                    }
+                    _ => "resume_failed",
+                };
+                if !dedicated && recovery_log.has_open_turn() {
+                    if let Err(fail_error) = recovery_log.fail_waiting_recovery(reason).await {
+                        tracing::warn!(
+                            %fail_error,
+                            %reason,
+                            "swarm could not fail the waiting turn after attach failure"
+                        );
+                    }
+                }
                 let _ = entry_result.send(false);
                 if !dedicated {
                     return Err(child.finish(Err(error)).await);
                 }
                 return Err(error);
             }
+        }
+        if let Some(reason) = recovery_error {
+            let error = ChildError::Local(format!("session recovery failed: {reason}"));
+            let _ = entry_result.send(false);
+            if !dedicated {
+                return Err(child.finish(Err(error)).await);
+            }
+            return Err(error);
         }
         let _ = entry_result.send(child.recovery_terminal.is_some());
         Ok(guard.publish())

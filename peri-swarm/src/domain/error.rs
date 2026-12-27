@@ -122,9 +122,9 @@ impl SwarmError {
         Self::new(
             ErrorKind::Conflict,
             ErrorCode::UnsupportedContract,
-            "x-peri-swarm-expect must be `1`",
+            "x-peri-swarm-expect must be `2`",
         )
-        .with_details(serde_json::json!({ "received": value, "supported": "1" }))
+        .with_details(serde_json::json!({ "received": value, "supported": "2" }))
     }
 
     /// An official resource the gateway cannot map at all.

@@ -586,10 +586,20 @@ impl AcpSwarmService {
         let admitted_slot = runtime.as_ref().and_then(|runtime| runtime.gate.slot());
         if submission.kind == InputKind::User {
             let runtime = runtime.as_ref().expect("user input attached a host");
-            if let Some(slot) = admitted_slot
-                .as_ref()
-                .filter(|_| submission.mode == InputMode::Steer)
-            {
+            let steer_admitted = (submission.mode == InputMode::Steer)
+                .then(|| {
+                    admitted_slot
+                        .as_ref()
+                        .map(|slot| slot.request_id.clone())
+                        .or_else(|| {
+                            (runtime.log.is_waiting_turn()
+                                || runtime.log.active_request().is_some())
+                            .then(|| runtime.log.accepted_turn_id())
+                            .flatten()
+                        })
+                })
+                .flatten();
+            if let Some(admitted_turn) = steer_admitted {
                 drop(admission);
                 #[cfg(test)]
                 runtime.steer_waiting.notify_one();
@@ -602,7 +612,6 @@ impl AcpSwarmService {
                     let submission = submission.clone();
                     let logical_id = logical_id.clone();
                     let fingerprint = fingerprint.clone();
-                    let admitted_turn = slot.request_id.clone();
                     let inflight = Arc::clone(&self.inflight_commits);
                     // 登记到受管任务并持有活动凭证：调用方的 HTTP future 被
                     // 丢弃时，已开始的 steer 仍完成派发或回滚。
@@ -691,11 +700,56 @@ impl AcpSwarmService {
                         .await
                         .map_err(cancel_delivery_failure)?;
                 } else if let Some(turn_id) = turn_id {
-                    runtime
-                        .log
-                        .cancel_unstarted_turn(&turn_id)
-                        .await
-                        .map_err(cancel_delivery_failure)?;
+                    let active = runtime.log.active_request();
+                    if runtime.log.is_waiting_turn() {
+                        runtime
+                            .log
+                            .cancel_waiting_turn(&turn_id)
+                            .await
+                            .map_err(cancel_delivery_failure)?;
+                        drop(admission.take());
+                        if let Err(error) = runtime.child.cancel(None).await {
+                            tracing::warn!(
+                                logical_id = logical_id.as_str(),
+                                %error,
+                                "swarm waiting cancel could not notify the host"
+                            );
+                        }
+                    } else if let Some(active) = active {
+                        drop(admission.take());
+                        self.cancel_turn(logical_id, Some(&active))
+                            .await
+                            .map_err(cancel_delivery_failure)?;
+                        // Attempt 在取消与检查之间进入等待：同一 Turn 仍需关闭。
+                        let waiting_same_turn = {
+                            let _admission = runtime.gate.admission().lock().await;
+                            runtime.log.is_waiting_turn()
+                                && runtime.log.accepted_turn_id().as_deref()
+                                    == Some(turn_id.as_str())
+                        };
+                        if waiting_same_turn {
+                            let _admission = runtime.gate.admission().lock().await;
+                            runtime
+                                .log
+                                .cancel_waiting_turn(&turn_id)
+                                .await
+                                .map_err(cancel_delivery_failure)?;
+                            drop(_admission);
+                            if let Err(error) = runtime.child.cancel(None).await {
+                                tracing::warn!(
+                                    logical_id = logical_id.as_str(),
+                                    %error,
+                                    "swarm waiting cancel could not notify the host"
+                                );
+                            }
+                        }
+                    } else {
+                        runtime
+                            .log
+                            .cancel_unstarted_turn(&turn_id)
+                            .await
+                            .map_err(cancel_delivery_failure)?;
+                    }
                 }
             } else {
                 submission.kind.check_cancel_target(None)?;

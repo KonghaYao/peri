@@ -274,6 +274,15 @@ impl SwarmStore for SwarmStateStore {
             .await
     }
 
+    async fn swarm_transition_turns(
+        &self,
+        logical_id: &str,
+        turn_id: Option<&str>,
+        transition: crate::store::TurnTransition,
+    ) -> Result<u64, StoreError> {
+        self.transition_turns(logical_id, turn_id, transition).await
+    }
+
     async fn swarm_has_open_turn(&self, logical_id: &str) -> Result<bool, StoreError> {
         self.has_open_turn(logical_id).await
     }

@@ -428,18 +428,20 @@ impl EventSubscription {
 /// Project one persisted row into the public session shape.
 ///
 /// `turn` is the live in-process turn slot: its presence is what makes
-/// `status=in_progress` even before the row state catches up.
+/// `status=in_progress` even before the row state catches up. `has_open_turn`
+/// 包含等待续跑的持久 Turn（无 live slot），使等待期仍投影 `in_progress`。
 #[must_use]
 pub(crate) fn project_session(
     row: &SwarmSessionRow,
     turn: Option<crate::domain::TurnView>,
+    has_open_turn: bool,
     sandbox: Option<crate::domain::SandboxView>,
     required_actions: Vec<serde_json::Value>,
     vault_ids: Vec<String>,
 ) -> SessionView {
     let status = crate::domain::SessionStatus::project(
         row.state,
-        turn.is_some(),
+        turn.is_some() || has_open_turn,
         !required_actions.is_empty(),
     );
     // Older rows stored the logical id even for `none`; the official shape has
@@ -531,8 +533,21 @@ pub(crate) async fn list_sessions_from_store(
     for row in &rows {
         let sandbox = sandbox_view(store, row).await?;
         let vault_ids = mounts.remove(&row.logical_id).unwrap_or_default();
+        let has_open_turn = store
+            .swarm_has_open_turn(&row.logical_id)
+            .await
+            .map_err(|error| store_failure("has_open_turn", error))?;
         data.push(
-            project_session_with_error(store, row, None, sandbox, Vec::new(), vault_ids).await,
+            project_session_with_error(
+                store,
+                row,
+                None,
+                has_open_turn,
+                sandbox,
+                Vec::new(),
+                vault_ids,
+            )
+            .await,
         );
     }
     Ok(SessionPage::new(data, has_more, next_cursor))
@@ -624,76 +639,8 @@ pub(crate) async fn persisted_turn_resume_required(
         .map_err(|error| store_failure("has_open_turn", error))
 }
 
-/// Why an open turn lost its owner. The message is the public `turn.error`
-/// text; both causes use the existing `internal_error` code so callers keep one
-/// shape.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TurnSettlement {
-    /// The lost host's turns: the next attach settles them before ACP resumes.
-    Interrupted,
-    /// A single-process host exited or restarted; no runner can still own them.
-    HostExited,
-}
-
-impl TurnSettlement {
-    #[must_use]
-    pub(crate) const fn message(self) -> &'static str {
-        match self {
-            Self::Interrupted => "the turn was interrupted before it reached a terminal",
-            Self::HostExited => "the host exited before the turn reached a terminal",
-        }
-    }
-
-    #[must_use]
-    fn error(self) -> serde_json::Value {
-        json!({ "code": "internal_error", "message": self.message() })
-    }
-}
-
-/// Close every open turn of one session and, when the row was left `running`,
-/// return it to `idle`.
-///
-/// This is the single settlement rule shared by interrupted host attachment, read-side
-/// reconciliation, and the Mini startup/shutdown scans. Ownership proof stays
-/// with the caller: call this only when the process can show that no live turn
-/// owns the rows (a single-process restart, a closed host, or a runtime whose
-/// live slot and in-memory turn are both empty).
-///
-/// `force_idle` matches the attach path's historical contract: it returns the
-/// row to `idle` even when no turn row was open. Other callers pass `false` and
-/// only reset a durable `running` row.
-pub(crate) async fn settle_ownerless_turns(
-    store: &dyn SwarmStore,
-    row: &SwarmSessionRow,
-    cause: TurnSettlement,
-    force_idle: bool,
-) -> Result<u64, SwarmError> {
-    let closed = store
-        .swarm_close_open_turns(
-            &row.logical_id,
-            TurnStatus::Failed,
-            crate::domain::official::unix_now(),
-            Some(cause.error()),
-        )
-        .await
-        .map_err(|error| store_failure("close_open_turns", error))?;
-    if force_idle || row.state == SessionState::Running {
-        let last_item_seq = store
-            .swarm_last_seq(&row.logical_id)
-            .await
-            .map_err(|error| store_failure("last_seq", error))?;
-        store
-            .swarm_update_session(crate::store::SwarmSessionUpdate {
-                logical_id: row.logical_id.clone(),
-                state: SessionState::Idle,
-                last_item_seq,
-                last_activity_at: peri_time::now_utc_rfc3339(),
-            })
-            .await
-            .map_err(|error| store_failure("update_session", error))?;
-    }
-    Ok(closed)
-}
+mod settlement;
+pub(crate) use settlement::{settle_lost_turn_rows, settle_ownerless_turns, TurnSettlement};
 
 /// Upper bound of the projected `session.error`.
 ///
@@ -723,11 +670,19 @@ pub(crate) async fn project_session_with_error(
     store: &dyn SwarmStore,
     row: &SwarmSessionRow,
     turn: Option<crate::domain::TurnView>,
+    has_open_turn: bool,
     sandbox: Option<crate::domain::SandboxView>,
     required_actions: Vec<serde_json::Value>,
     vault_ids: Vec<String>,
 ) -> SessionView {
-    let mut view = project_session(row, turn, sandbox, required_actions, vault_ids);
+    let mut view = project_session(
+        row,
+        turn,
+        has_open_turn,
+        sandbox,
+        required_actions,
+        vault_ids,
+    );
     if view.status == SessionStatus::Failed {
         match store.swarm_latest_failed_turn(&row.logical_id).await {
             Ok(Some(turn)) => {

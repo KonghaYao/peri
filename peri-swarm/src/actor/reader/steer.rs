@@ -97,11 +97,12 @@ impl ItemLog {
             // generation was claimed out of the set when its run started. A
             // steer admitted in the meantime makes the guard yield and retain
             // the terminal again, with the same source.
-            self.finish_turn_observed(
+            self.finish_turn_observed_pending(
                 &suppressed.request_id,
                 suppressed.outcome,
                 Some(0),
                 suppressed.source.as_deref(),
+                suppressed.pending_continuation,
             )
             .await;
         }
@@ -141,10 +142,24 @@ impl ItemLog {
         }
     }
 
-    /// Wait until `request_id` is no longer the open turn.
-    ///
-    /// `true` means the terminal was observed; `false` means the timeout
-    /// expired first (the caller decides how to close the turn).
+    pub(in crate::actor) async fn wait_attempt_closed(
+        &self,
+        request_id: &str,
+        within: Duration,
+    ) -> bool {
+        let mut receiver = self.active_watch.subscribe();
+        let closed = |active: &Option<String>| active.as_deref() != Some(request_id);
+        if closed(&receiver.borrow()) {
+            return true;
+        }
+        let closed = matches!(
+            tokio::time::timeout(within, receiver.wait_for(closed)).await,
+            Ok(Ok(_))
+        );
+        closed
+    }
+
+    /// 等到 TurnJob 的流式 steer 交接结束，或进入无需旧 slot 的 waiting。
     pub async fn wait_turn_closed(&self, request_id: &str, within: Duration) -> bool {
         tokio::time::timeout(within, self.await_turn_closed(request_id))
             .await
@@ -152,8 +167,7 @@ impl ItemLog {
     }
 
     pub(in crate::actor) async fn await_turn_closed(&self, request_id: &str) {
-        // active 在持久化前清掉，只有 watch 在终态写入和发布后才清掉。
-        let mut receiver = self.active_watch.subscribe();
+        let mut receiver = self.chain_watch.subscribe();
         let _ = receiver
             .wait_for(|active| active.as_deref() != Some(request_id))
             .await;

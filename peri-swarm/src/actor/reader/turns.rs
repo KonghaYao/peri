@@ -94,10 +94,12 @@ impl ItemLog {
         let root_session_id = self.turn_root_session_id().await;
         let (created, added) = {
             let mut state = self.state.lock();
-            if state.active.is_some() {
+            if state.active.is_some() || state.waiting_continuation {
                 return Err(SwarmError::turn_in_progress());
             }
             state.active = Some(request_id.to_owned());
+            state.active_request = Some(request_id.to_owned());
+            state.cancelled_request = None;
             let (created, added) = match state.turn_id.clone() {
                 Some(open) if open == turn_id => {
                     // The accepted user item opened this turn; publish its
@@ -164,6 +166,7 @@ impl ItemLog {
             state.generation = None;
             state.failure = None;
             state.streams.clear();
+            state.terminal_settled = false;
             // Output indexes belong to one turn and restart with its streams.
             state.next_output_index = 0;
             // `stream_order` and `closed` are not reset: the order only needs to
@@ -189,6 +192,7 @@ impl ItemLog {
         if let Err(error) = self.set_session_state(SessionState::Running, None).await {
             let mut state = self.state.lock();
             state.active = None;
+            state.active_request = None;
             end_turn_span(&mut state, "failed");
             return Err(error);
         }
@@ -215,6 +219,7 @@ impl ItemLog {
             {
                 let mut state = self.state.lock();
                 state.active = None;
+                state.active_request = None;
                 end_turn_span(&mut state, "failed");
             }
             self.update_state_quiet(SessionState::Idle).await;
@@ -254,6 +259,7 @@ impl ItemLog {
         // the still-open turn as already closed (a steer's `cancelled` attempt
         // terminal must not close it before the queued run takes over).
         self.active_watch.send_replace(Some(request_id.to_owned()));
+        self.chain_watch.send_replace(Some(request_id.to_owned()));
         Ok(())
     }
 
@@ -289,7 +295,10 @@ impl ItemLog {
 
     fn take_unstarted_turn(&self, turn_id: &str) -> Option<PendingUserItem> {
         let mut state = self.state.lock();
-        if state.active.is_none() && state.turn_id.as_deref() == Some(turn_id) {
+        if state.active.is_none()
+            && !state.waiting_continuation
+            && state.turn_id.as_deref() == Some(turn_id)
+        {
             state.turn_id = None;
             state.turn_created_at = None;
             state.turn_started_at = None;
@@ -371,72 +380,6 @@ impl ItemLog {
         Ok(())
     }
 
-    pub(in crate::actor) async fn interrupt_turn(
-        &self,
-        request_id: &str,
-        turn_id: &str,
-    ) -> Result<(), SwarmError> {
-        const MESSAGE: &str = "the turn was interrupted before it reached a terminal";
-        let (created_at, started_at) = {
-            let state = self.state.lock();
-            (state.turn_created_at, state.turn_started_at)
-        };
-        self.finish_turn_inner(
-            request_id,
-            TurnOutcome::Failed {
-                code: -32603,
-                message: MESSAGE.to_owned(),
-            },
-            None,
-            None,
-            true,
-        )
-        .await;
-
-        // 被丢弃的 future 可能已经取走内存 turn，但尚未来得及写终态。
-        let _terminal = self.turn_terminal.lock().await;
-        let stored = self
-            .store
-            .swarm_get_turn(&self.logical_id, turn_id)
-            .await
-            .map_err(|error| store_failure("get_turn", error))?;
-        let state = match stored {
-            Some(row) if !row.status.is_open() => match row.status {
-                TurnStatus::Failed => SessionState::Failed,
-                _ => SessionState::Idle,
-            },
-            row => {
-                let completed_at = unix_now();
-                self.persist_terminal_turn(TerminalTurnRow {
-                    turn_id: turn_id.to_owned(),
-                    status: TurnStatus::Failed,
-                    created_at: row
-                        .as_ref()
-                        .map(|row| row.created_at)
-                        .or(created_at)
-                        .unwrap_or(completed_at),
-                    started_at: row.and_then(|row| row.started_at).or(started_at),
-                    completed_at,
-                    error: Some(json!({"code": "internal_error", "message": MESSAGE})),
-                    usage: None,
-                })
-                .await
-                .map_err(|error| store_failure("upsert_turn", error))?;
-                SessionState::Failed
-            }
-        };
-        self.abandon_unstarted_turn(turn_id);
-        self.set_session_state(state, None).await?;
-        self.active_watch.send_if_modified(|active| {
-            if active.as_deref() != Some(request_id) {
-                return false;
-            }
-            *active = None;
-            true
-        });
-        Ok(())
-    }
-
     /// Close a gateway turn: flush streamed text, then publish the terminal.
     ///
     /// Idempotent: a terminal for a turn that is no longer active (late
@@ -479,8 +422,32 @@ impl ItemLog {
         expected_max_unresolved: Option<u64>,
         source: Option<&str>,
     ) {
-        self.finish_turn_inner(request_id, outcome, expected_max_unresolved, source, false)
-            .await;
+        self.finish_turn_observed_pending(
+            request_id,
+            outcome,
+            expected_max_unresolved,
+            source,
+            false,
+        )
+        .await;
+    }
+
+    pub(super) async fn finish_turn_observed_pending(
+        &self,
+        request_id: &str,
+        outcome: TurnOutcome,
+        expected_max_unresolved: Option<u64>,
+        source: Option<&str>,
+        pending_continuation: bool,
+    ) {
+        self.finish_turn_inner(
+            request_id,
+            outcome,
+            expected_max_unresolved,
+            source,
+            pending_continuation,
+        )
+        .await;
     }
 
     async fn finish_turn_inner(
@@ -489,7 +456,7 @@ impl ItemLog {
         outcome: TurnOutcome,
         expected_max_unresolved: Option<u64>,
         source: Option<&str>,
-        interrupted: bool,
+        pending_continuation: bool,
     ) {
         let snapshot = {
             let mut state = self.state.lock();
@@ -510,7 +477,7 @@ impl ItemLog {
                     .map(|run| run.request_id.clone()),
             );
             if expected_max_unresolved.is_some_and(|expected| snapshot.0 > expected) {
-                state.suppress_terminal(request_id, outcome, source);
+                state.suppress_terminal(request_id, outcome, source, pending_continuation);
                 return;
             }
             snapshot
@@ -519,11 +486,9 @@ impl ItemLog {
         // transport but are dispatched to the reader and the request router
         // separately; wait for the reader to go quiet so the completion item
         // carries the whole message rather than the text seen so far.
-        if !interrupted {
-            self.settle().await;
-        }
+        self.settle().await;
         let _terminal = self.turn_terminal.lock().await;
-        let (streams, failure, turn_id, turn_span) = {
+        let (streams, failure, turn_id, approval_request) = {
             let mut state = self.state.lock();
             if state.active.as_deref() != Some(request_id) {
                 return;
@@ -553,16 +518,21 @@ impl ItemLog {
                 .continuation
                 .as_ref()
                 .map(|run| run.request_id.as_str());
-            let superseded = !interrupted
-                && ((expected_max_unresolved.is_some() && !state.terminal_owner_matches(source))
-                    || unresolved > snapshot.0
-                    || continuation != snapshot.1.as_deref());
+            let superseded = (expected_max_unresolved.is_some()
+                && !state.terminal_owner_matches(source))
+                || unresolved > snapshot.0
+                || continuation != snapshot.1.as_deref();
             if superseded {
-                state.suppress_terminal(request_id, outcome, source);
+                state.suppress_terminal(request_id, outcome, source, pending_continuation);
                 return;
             }
             state.active = None;
+            let approval_request = state
+                .active_request
+                .take()
+                .or_else(|| source.map(str::to_owned));
             state.generation = None;
+            state.cancelled_request = None;
             state.outstanding_steers.clear();
             state.continuation = None;
             state.suppressed_terminal = None;
@@ -572,37 +542,49 @@ impl ItemLog {
             // the flushed row nor open a stream for the next turn.
             state.closed.extend(streams.keys().cloned());
             let turn_id = state.turn_id.clone();
-            let turn_span = state.turn_span.take();
-            (streams, state.failure.take(), turn_id, turn_span)
+            (streams, state.failure.take(), turn_id, approval_request)
         };
-        // ACP 已无法回答本轮审批。尽量先持久化并清除待审批快照；若失败，
-        // 不阻止已落库的 turn 终态发布，恢复时会再次结算旧审批。
-        if let Err(error) = self.settle_turn_approvals(request_id).await {
-            tracing::warn!(
-                logical_id = %self.logical_id,
-                request_id,
-                error = %error,
-                "swarm turn-ended approval settlement was not persisted"
-            );
-        }
-        // The turn identity stays set while completion items are flushed: their
-        // `turn.item.added` frames belong to this turn.
+        // Attempt 已结束，审批不能被后续 Attempt 接管。
+        self.settle_attempt_approvals(approval_request.as_deref().unwrap_or(request_id))
+            .await;
         let flush_failed = self
             .flush_streams(streams, turn_id.as_deref())
             .await
             .is_err();
-        let (turn_id, created_at, started_at, usage) = {
+        let cancelled = matches!(&outcome, TurnOutcome::Completed(reason) if reason == "cancelled");
+        if let Some(turn_id) = turn_id
+            .as_deref()
+            .filter(|_| pending_continuation && !cancelled && !flush_failed)
+        {
+            self.state.lock().waiting_continuation = true;
+            self.keep_turn_waiting(turn_id).await;
+            return;
+        }
+        self.complete_turn(request_id, outcome, failure, flush_failed)
+            .await;
+    }
+
+    async fn complete_turn(
+        &self,
+        request_id: &str,
+        outcome: TurnOutcome,
+        failure: Option<String>,
+        flush_failed: bool,
+    ) {
+        let (turn_id, created_at, started_at, usage, turn_span) = {
             let mut state = self.state.lock();
+            state.pending_user_item = None;
+            state.waiting_continuation = false;
+            state.outstanding_steers.clear();
+            state.terminal_settled = true;
             (
                 state.turn_id.take(),
                 state.turn_created_at.take(),
                 state.turn_started_at.take(),
-                // Take the accumulator with the turn identity: a usage frame
-                // that arrives after this point belongs to no open turn.
                 std::mem::take(&mut state.turn_usage).to_json(),
+                state.turn_span.take(),
             )
         };
-        self.state.lock().pending_user_item = None;
         let Some(turn_id) = turn_id else {
             // Unreachable by construction: `begin_turn` always records the
             // turn id it was given. Neither custom nor official frames can name
@@ -617,6 +599,7 @@ impl ItemLog {
                 drop(span);
             }
             self.active_watch.send_replace(None);
+            self.chain_watch.send_replace(None);
             return;
         };
         // A completion flush that persisted no row cannot end a normal
@@ -713,6 +696,13 @@ impl ItemLog {
         }
         // 发布结束后再唤醒等待者；即使落库失败，本次执行也已结束。
         self.active_watch.send_replace(None);
+        self.chain_watch.send_replace(None);
+    }
+
+    pub(super) async fn settle_attempt_approvals(&self, request_id: &str) {
+        if let Err(error) = self.settle_turn_approvals(request_id).await {
+            tracing::warn!(logical_id = %self.logical_id, request_id, %error, "swarm Attempt approval settlement was not persisted");
+        }
     }
 
     async fn read_terminal_turn(&self, turn_id: &str) -> Option<OfficialTurn> {
@@ -733,7 +723,12 @@ impl ItemLog {
         }
     }
 
-    async fn publish_terminal_turn(&self, request_id: &str, turn_id: &str, outcome: TurnOutcome) {
+    pub(super) async fn publish_terminal_turn(
+        &self,
+        request_id: &str,
+        turn_id: &str,
+        outcome: TurnOutcome,
+    ) {
         let session_state = match &outcome {
             TurnOutcome::Completed(_) => SessionState::Idle,
             TurnOutcome::Failed { .. } => SessionState::Failed,

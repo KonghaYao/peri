@@ -403,25 +403,45 @@ impl AcpSwarmService {
     ) -> Result<(), SwarmError> {
         self.ensure_key(logical_id.as_str())?;
         let runtime = self.runtime(logical_id)?;
-        let active = {
+        let (active, in_slot) = {
             let _admission = runtime.gate.admission().lock().await;
-            let Some(slot) = runtime.gate.slot() else {
-                // A cancel bound to an older target must not touch a different
-                // accepted turn.
-                if expected.is_none() {
-                    if let Some(turn_id) = runtime.log.accepted_turn_id() {
+            if let Some(slot) = runtime.gate.slot() {
+                if expected.is_some_and(|expected| expected != slot.request_id) {
+                    return Ok(());
+                }
+                (slot.request_id, true)
+            } else {
+                match (expected, runtime.log.active_request()) {
+                    (Some(expected), Some(active)) if expected == active => (active, false),
+                    // 无 slot 的等待期/续跑只接受命中当前 Attempt 的显式目标。
+                    (Some(_), _) => return Ok(()),
+                    (None, Some(active)) => (active, false),
+                    (None, None) => {
+                        let Some(turn_id) = runtime.log.accepted_turn_id() else {
+                            return Ok(());
+                        };
+                        if runtime.log.is_waiting_turn() {
+                            runtime
+                                .log
+                                .cancel_waiting_turn(&turn_id)
+                                .await
+                                .map_err(cancel_delivery_failure)?;
+                            drop(_admission);
+                            if let Err(error) = runtime.child.cancel(None).await {
+                                tracing::warn!(
+                                    logical_id = logical_id.as_str(),
+                                    %error,
+                                    "swarm waiting cancel could not notify the host"
+                                );
+                            }
+                            return Ok(());
+                        }
                         runtime.log.cancel_unstarted_turn(&turn_id).await?;
+                        return Ok(());
                     }
                 }
-                return Ok(());
-            };
-            if expected.is_some_and(|expected| expected != slot.request_id) {
-                return Ok(());
             }
-            slot.request_id
         };
-        // The first poll of _peri/attempt only enqueues the RPC. Wait outside
-        // admission for this host's running frame, then bind the send again.
         let deadline = tokio::time::Instant::now() + cancel_settle_wait();
         let started = tokio::time::timeout_at(deadline, runtime.log.await_execution(&active))
             .await
@@ -431,35 +451,63 @@ impl AcpSwarmService {
                     "reason": "execution_start_timeout",
                 }))
             })?;
+        let mut closed_waiting = false;
         if started {
             let _admission = runtime.gate.admission().lock().await;
-            if !runtime.gate.is_current(&active)
-                || runtime.log.active_turn().as_deref() != Some(active.as_str())
-            {
-                return Ok(());
+            let current = if in_slot {
+                runtime.gate.is_current(&active)
+                    && runtime.log.active_turn().as_deref() == Some(active.as_str())
+            } else {
+                runtime.log.active_request().as_deref() == Some(active.as_str())
+            };
+            if current {
+                runtime
+                    .child
+                    .cancel(None)
+                    .await
+                    .map_err(|error| queue_unavailable("session/cancel", error))?;
+                let target = runtime
+                    .log
+                    .active_request()
+                    .unwrap_or_else(|| active.clone());
+                runtime.log.mark_cancel_requested(&target);
+            } else if !in_slot && runtime.log.is_waiting_turn() {
+                // Attempt 在发送取消前进入等待：用户取消仍应立即关闭 Turn。
+                if let Some(turn_id) = runtime.log.accepted_turn_id() {
+                    runtime
+                        .log
+                        .cancel_waiting_turn(&turn_id)
+                        .await
+                        .map_err(cancel_delivery_failure)?;
+                    drop(_admission);
+                    if let Err(error) = runtime.child.cancel(None).await {
+                        tracing::warn!(
+                            logical_id = logical_id.as_str(),
+                            %error,
+                            "swarm waiting cancel could not notify the host"
+                        );
+                    }
+                    closed_waiting = true;
+                }
             }
-            runtime
-                .child
-                .cancel(None)
-                .await
-                .map_err(|error| queue_unavailable("session/cancel", error))?;
         }
-        // Wait for *this* turn to leave the slot. A new turn cannot occupy it
-        // before that happens, and the predicate also releases us if the slot
-        // was already taken by a newer turn.
-        if !runtime
-            .gate
-            .wait_closed(
-                &active,
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await
-        {
-            tracing::warn!(
-                logical_id = logical_id.as_str(),
-                request_id = %active,
-                "swarm cancel did not observe the turn terminal within the wait bound"
-            );
+        if !closed_waiting {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if in_slot {
+                if !runtime.gate.wait_closed(&active, remaining).await {
+                    tracing::warn!(
+                        logical_id = logical_id.as_str(),
+                        request_id = %active,
+                        "swarm cancel did not observe the turn terminal within the wait bound"
+                    );
+                }
+            } else if !runtime.log.wait_attempt_closed(&active, remaining).await {
+                tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    request_id = %active,
+                    "swarm cancel did not observe the attempt terminal within the wait bound"
+                );
+            }
         }
         Ok(())
     }

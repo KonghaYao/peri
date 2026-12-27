@@ -1,7 +1,7 @@
 // SDK stream reads, monotonic deadlines and decoders used by every scenario.
 export const STUB_URL = process.env.PERI_MODEL_STUB_URL ?? 'http://127.0.0.1:9496';
 export const TIMEOUT_MS = Number(process.env.PERI_E2E_TIMEOUT_MS ?? '180000');
-export const CONTRACT_HEADERS = { 'x-peri-swarm-expect': '1', 'OpenAI-Beta': 'agents=v1' };
+export const CONTRACT_HEADERS = { 'x-peri-swarm-expect': '2', 'OpenAI-Beta': 'agents=v1' };
 
 // A gap frame has no `type`: the gateway sends `{fromSeq, toSeq}`. A frame with
 // either boundary field is a gap and must be checked on the raw stream, before

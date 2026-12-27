@@ -50,7 +50,13 @@ impl ItemLog {
 
         let (turn_id, turn_request_id) = {
             let state = self.state.lock();
-            (state.turn_id.clone(), state.active.clone())
+            (
+                state.turn_id.clone(),
+                state
+                    .owns_attempt_frames()
+                    .then(|| state.active_request.clone())
+                    .flatten(),
+            )
         };
         let Some(turn_request_id) = turn_request_id else {
             return Ok(PermissionStart::Refuse);
@@ -104,9 +110,10 @@ impl ItemLog {
         let (turn_id, turn_request_id) = {
             let state = self.state.lock();
             state
-                .turn_id
-                .clone()
-                .zip(state.active.clone())
+                .owns_attempt_frames()
+                .then(|| state.turn_id.clone())
+                .flatten()
+                .zip(state.active_request.clone())
                 .ok_or_else(|| SwarmError::invalid_input("question requires an active turn"))?
         };
         let request_id = format!("{}{}", elicitation::ID_PREFIX, Uuid::now_v7());
@@ -152,7 +159,7 @@ impl ItemLog {
         // A terminal must either see this registration and settle it, or win
         // before any fact for the previous generation can be appended.
         let _terminal = self.turn_terminal.lock().await;
-        if self.state.lock().active.as_deref() != Some(turn_request_id.as_str()) {
+        if self.state.lock().active_request.as_deref() != Some(turn_request_id.as_str()) {
             return Err(SwarmError::invalid_input("the requesting turn has ended"));
         }
         let seq = self

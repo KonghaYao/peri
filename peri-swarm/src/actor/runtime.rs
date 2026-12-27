@@ -21,6 +21,7 @@ mod capabilities;
 mod history;
 mod host_open;
 mod incoming;
+mod recovery_result;
 mod session_open;
 mod spawn_guard;
 mod subagents;
@@ -28,6 +29,7 @@ mod tasks;
 
 pub use capabilities::DeploymentCapabilityProfile;
 use incoming::read_loop;
+use recovery_result::{check_recovery_result, classify_recovery, RecoveryVerdict};
 pub(crate) use subagents::{history_from, records_from, SubagentReader};
 
 use std::path::PathBuf;
@@ -541,13 +543,13 @@ impl AcpChild {
 
     /// Only an explicit later submission may retry a recovery which never
     /// produced a terminal. ACP owns deduplication against a live continuation.
-    pub(super) async fn wait_for_recovery(&self) -> Result<bool, ChildError> {
+    pub(super) async fn wait_for_recovery(&self) -> Result<RecoveryWait, ChildError> {
         let Some(mut terminal) = self.recovery_terminal.clone() else {
-            return Ok(true);
+            return Ok(RecoveryWait::Ready);
         };
         let mut retry = self.retry_recovery.lock().await;
         if *terminal.borrow() {
-            return Ok(true);
+            return Ok(RecoveryWait::Ready);
         }
         if *retry {
             let response = self
@@ -558,16 +560,24 @@ impl AcpChild {
                 )
                 .await
                 .map_err(ChildError::rpc)?;
-            check_recovery_result(&response)?;
+            let recovery = check_recovery_result(&response)?;
+            match classify_recovery(recovery.as_ref(), &self.session_id) {
+                RecoveryVerdict::Recovered => {}
+                verdict => {
+                    return Ok(RecoveryWait::Failed {
+                        reason: verdict.reason().to_owned(),
+                    });
+                }
+            }
         }
         let result =
             tokio::time::timeout(Duration::from_secs(5), terminal.wait_for(|done| *done)).await;
         match result {
-            Ok(Ok(_)) => Ok(true),
+            Ok(Ok(_)) => Ok(RecoveryWait::Ready),
             Ok(Err(_)) => Err(ChildError::Closed),
             Err(_) => {
                 *retry = true;
-                Ok(false)
+                Ok(RecoveryWait::Pending)
             }
         }
     }
@@ -857,25 +867,11 @@ impl AcpChild {
     }
 }
 
-fn check_recovery_result(
-    response: &Value,
-) -> Result<Option<peri_acp_types::recovery::RecoveryView>, ChildError> {
-    use peri_acp_types::recovery::RecoveryView;
-    let Some(meta) = response.pointer("/_meta/peri.recovery") else {
-        return Ok(None);
-    };
-    let recovery: RecoveryView = serde_json::from_value(meta.clone())
-        .map_err(|error| ChildError::Local(format!("invalid ACP recovery result: {error}")))?;
-    if recovery.execution_blocked {
-        return Err(ChildError::Local(format!(
-            "ACP blocked session recovery: {:?}",
-            recovery.error
-        )));
-    }
-    if !recovery.failures.is_empty() || recovery.error.is_some() {
-        tracing::warn!(?recovery, "ACP reported session recovery failures");
-    }
-    Ok(Some(recovery))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryWait {
+    Ready,
+    Pending,
+    Failed { reason: String },
 }
 
 fn describe_shutdown(report: &peri_acp::host::AcpHostShutdownReport) -> (bool, &'static str) {

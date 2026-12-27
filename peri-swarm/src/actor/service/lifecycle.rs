@@ -5,6 +5,7 @@
 //! closed host, or a runtime whose live slot and in-memory turn are both empty).
 
 use super::*;
+use crate::domain::TurnStatus;
 
 /// Close every persisted open turn that no live process can own.
 ///
@@ -36,12 +37,19 @@ pub(crate) async fn settle_ownerless_sessions(
                 );
                 continue;
             }
-            // Persist in this order. Once the projection is closed, a later
-            // attach can no longer distinguish this turn from a clean idle root.
+            // 已启动 Turn 的工作事实留给 session/resume 判定；扫库不是恢复证明。
             if let Some(resources) = resources {
-                AcpChild::settle_lost_root(resources, &row.root_session_id)
+                let open = store
+                    .swarm_open_turn(&row.logical_id)
                     .await
-                    .map_err(child_error)?;
+                    .map_err(|error| store_failure("open_turn", error))?;
+                if !open.is_some_and(|turn| {
+                    matches!(turn.status, TurnStatus::InProgress | TurnStatus::Waiting)
+                }) {
+                    AcpChild::settle_lost_root(resources, &row.root_session_id)
+                        .await
+                        .map_err(child_error)?;
+                }
             }
             crate::service::settle_ownerless_turns(
                 store,
@@ -125,6 +133,10 @@ impl AcpSwarmService {
         // A terminal kept after its bounded retries failed explains the open
         // row; write it instead of replacing the real outcome with `failed`.
         runtime.log.retry_pending_terminal_locked().await?;
+        runtime.log.rehydrate_open_turn_locked().await?;
+        if runtime.log.has_open_turn() {
+            return Ok(0);
+        }
         let Some(row) = self
             .store
             .swarm_get_session(logical_id.as_str())
@@ -141,12 +153,14 @@ impl AcpSwarmService {
         if !open && row.state != SessionState::Running {
             return Ok(0);
         }
-        crate::service::settle_ownerless_turns(
+        let closed = crate::service::settle_ownerless_turns(
             self.store.as_ref(),
             &row,
             crate::service::TurnSettlement::HostExited,
             false,
         )
-        .await
+        .await?;
+        runtime.log.rehydrate_open_turn_locked().await?;
+        Ok(closed)
     }
 }

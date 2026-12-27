@@ -269,6 +269,11 @@ pub(super) const SELECT_TURN_USAGE_WINDOW_SQL: &str =
     WHERE t.created_at >= $1 AND t.created_at <= $2
     ORDER BY t.created_at DESC, t.turn_id DESC LIMIT $3";
 
+// 条件更新只转换既有状态，不触碰 started_at、usage 或表结构。
+pub(super) const TRANSITION_TURNS_SQL: &str = "UPDATE swarm_turns \
+    SET status = $4, completed_at = $5, error_json = $6 \
+    WHERE logical_id = $1 AND ($2::text IS NULL OR turn_id = $2) AND status = $3";
+
 pub(super) const CLOSE_OPEN_TURNS_SQL: &str = "UPDATE swarm_turns
     SET status = $2, completed_at = $3, error_json = $4
     WHERE logical_id = $1 AND status IN ('queued', 'in_progress', 'waiting')";

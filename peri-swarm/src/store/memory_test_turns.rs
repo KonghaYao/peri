@@ -238,3 +238,137 @@ async fn a_reservation_never_replaces_a_terminal_row() {
         TurnStatus::Completed
     );
 }
+
+#[tokio::test]
+async fn store_waiting_transition_contracts_preserve_fields() {
+    use crate::store::TurnTransition;
+
+    let store = MemorySwarmStore::new();
+    store
+        .swarm_upsert_session(session_row("agent-w", "/tmp"))
+        .await
+        .expect("session");
+    store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: "agent-w".to_owned(),
+            turn_id: "turn-active".to_owned(),
+            status: TurnStatus::InProgress,
+            created_at: 10,
+            started_at: Some(11),
+            completed_at: None,
+            error: None,
+            usage: Some(json!({ "input_tokens": 7 })),
+            subagent_id: None,
+        })
+        .await
+        .expect("in_progress");
+    store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: "agent-w".to_owned(),
+            turn_id: "turn-queued".to_owned(),
+            status: TurnStatus::Queued,
+            created_at: 20,
+            started_at: None,
+            completed_at: None,
+            error: None,
+            usage: None,
+            subagent_id: None,
+        })
+        .await
+        .expect("queued");
+    store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: "agent-w".to_owned(),
+            turn_id: "turn-waiting".to_owned(),
+            status: TurnStatus::Waiting,
+            created_at: 30,
+            started_at: Some(31),
+            completed_at: None,
+            error: None,
+            usage: Some(json!({ "input_tokens": 9 })),
+            subagent_id: None,
+        })
+        .await
+        .expect("waiting");
+
+    assert_eq!(
+        store
+            .swarm_transition_turns("agent-w", Some("turn-active"), TurnTransition::Wait)
+            .await
+            .unwrap(),
+        1
+    );
+    let row = store
+        .swarm_get_turn("agent-w", "turn-active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, TurnStatus::Waiting);
+    assert_eq!(row.created_at, 10);
+    assert_eq!(row.started_at, Some(11));
+    assert_eq!(row.usage.unwrap()["input_tokens"], 7);
+    assert_eq!(row.completed_at, None);
+    assert_eq!(row.error, None);
+
+    assert_eq!(
+        store
+            .swarm_transition_turns("agent-w", Some("turn-active"), TurnTransition::Resume)
+            .await
+            .unwrap(),
+        1
+    );
+    let row = store
+        .swarm_get_turn("agent-w", "turn-active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, TurnStatus::InProgress);
+    assert_eq!(row.started_at, Some(11));
+    assert_eq!(row.usage.unwrap()["input_tokens"], 7);
+    assert_eq!(row.completed_at, None);
+
+    // waiting 行不被 FailQueued 或 Wait 触碰；queued 只有显式转换才失败。
+    assert_eq!(
+        store
+            .swarm_transition_turns(
+                "agent-w",
+                None,
+                TurnTransition::FailQueued {
+                    completed_at: 40,
+                    error: json!({ "code": "internal_error", "message": "queued lost" }),
+                }
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let queued = store
+        .swarm_get_turn("agent-w", "turn-queued")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.status, TurnStatus::Failed);
+    assert_eq!(queued.completed_at, Some(40));
+    assert_eq!(queued.error.unwrap()["message"], "queued lost");
+    let waiting = store
+        .swarm_get_turn("agent-w", "turn-waiting")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.status, TurnStatus::Waiting);
+    assert_eq!(waiting.started_at, Some(31));
+    assert_eq!(waiting.usage.unwrap()["input_tokens"], 9);
+    assert_eq!(waiting.completed_at, None);
+
+    // 终态不可重开，open turn 读取只返回 open 根行。
+    assert_eq!(
+        store
+            .swarm_transition_turns("agent-w", Some("turn-queued"), TurnTransition::Wait)
+            .await
+            .unwrap(),
+        0
+    );
+    let open = store.swarm_open_turn("agent-w").await.unwrap().unwrap();
+    assert_eq!(open.status, TurnStatus::Waiting);
+    assert!(open.turn_id == "turn-active" || open.turn_id == "turn-waiting");
+}
