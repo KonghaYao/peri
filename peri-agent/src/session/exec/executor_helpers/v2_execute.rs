@@ -306,7 +306,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
                 "Initial prompt could not be admitted to the thread MQ: {error}"
             ));
             let source = UnstampedEvent::new(
-                String::new(),
+                v2_out.context.attempt_id().to_string(),
                 String::new(),
                 None,
                 EventDeliveryClass::Critical,
@@ -385,7 +385,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
                 "Plugin guidance could not be admitted to the thread MQ: {error}"
             ));
             let source = UnstampedEvent::new(
-                String::new(),
+                v2_out.context.attempt_id().to_string(),
                 String::new(),
                 None,
                 EventDeliveryClass::Critical,
@@ -417,22 +417,24 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     }
 
     // Phase 2: bg event pump（复用 V2AgentOutput.bg_event_rx）
-    // 事件三层化：发射点统一经 `EventPublisher`（身份：v2 循环 turn_id / 主
-    // agent_id——bg 子 agent 事件归属当前 turn），消费端为主 pump（已在
-    // run_session_loop 中订阅，按 session_id 过滤推送）。
+    // 后台子 Agent 可能晚于父执行结束；事件仍投到父会话，但身份必须来自子执行。
     {
         let mut bg_event_rx = v2_out.bg_event_rx;
         let publisher = Arc::clone(&req.publisher);
         let bg_session_id = req.session_id.clone();
-        let bg_turn_id = v2_out.context.turn_id().to_string();
+        let bg_attempt_id = v2_out.context.attempt_id().to_string();
         let bg_agent_id = v2_out.context.session.agent_id.to_string();
         tokio::spawn(async move {
             let mut bg_event_count: u64 = 0;
             while let Some(bg_event) = bg_event_rx.recv().await {
                 bg_event_count += 1;
+                let origin = bg_event.child_origin();
                 let source = UnstampedEvent::new(
-                    bg_turn_id.clone(),
-                    bg_agent_id.clone(),
+                    origin.map_or_else(
+                        || bg_attempt_id.clone(),
+                        |o| o.execution.attempt_id.to_string(),
+                    ),
+                    origin.map_or_else(|| bg_agent_id.clone(), |o| o.child_thread_id.clone()),
                     None,
                     EventDeliveryClass::Critical,
                 );
@@ -450,6 +452,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         let mut todo_rx = v2_out.todo_rx;
         let publisher = Arc::clone(&req.publisher);
         let sid = req.session_id.clone();
+        let attempt_id = v2_out.context.attempt_id().to_string();
         tokio::spawn(async move {
             while let Some(todos) = todo_rx.recv().await {
                 let entries: Vec<peri_acp_types::event::TodoEntry> = todos
@@ -472,7 +475,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
                     .collect();
                 // todo 更新是事件流的一部分，发射点统一经 EventPublisher
                 let source = UnstampedEvent::new(
-                    String::new(),
+                    attempt_id.clone(),
                     String::new(),
                     None,
                     EventDeliveryClass::Critical,
@@ -489,10 +492,10 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     // 注意：不直接 push 到 event_sink —— spawn_event_pump 已订阅事件流并
     // 负责推送 sink（含 push_done 同步）。直推会造成 TUI 双重渲染。
     //
-    // [TRAP] TurnCompleted 在 render_tx 通道（与同迭代 TextChunk/ToolStarted/
+    // [TRAP] StepCommitted 在 render_tx 通道（与同迭代 TextChunk/ToolStarted/
     // ToolEnded 共享 FIFO），不能放回 state_tx：跨通道 biased select! 只保证
     // 单次迭代内的优先级，不保证跨迭代——iter2 的 TextChunk 会先于 iter1 的
-    // TurnCompleted 被消费，污染 partial，渲染出"新文本在旧工具之前"的错乱。
+    // StepCommitted 被消费，污染 partial，渲染出"新文本在旧工具之前"的错乱。
     let forwarder_handle = {
         let publisher = Arc::clone(&req.publisher);
         let sid = req.session_id.clone();
@@ -618,8 +621,8 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     let token_tracker = Arc::clone(&v2_out.context.compact.token_tracker);
 
     // Phase 7: 运行 v2 ReAct 循环
-    // langfuse v2: capture turn_id before move, emit TurnStarted
-    let loop_turn_id = v2_out.context.turn_id().to_string();
+    // langfuse v2: capture attempt_id before move, emit AttemptStarted
+    let loop_attempt_id = v2_out.context.attempt_id().to_string();
     let goal_controller = v2_out.context.goal_controller.clone();
     let loop_turn = Arc::clone(&v2_out.context.session.turn);
     if memory_probe::observations_enabled() {
@@ -630,10 +633,10 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
             .sample_memory("turn_start", &req.session_id);
     }
     {
-        // TurnStarted 是事件流的一部分，发射点统一经 EventPublisher
-        // （v1 直发路径的身份：turn_id 取自 v2 循环，agent_id 为空降级）。
+        // AttemptStarted 是事件流的一部分，发射点统一经 EventPublisher
+        // （v1 直发路径的身份：attempt_id 取自 v2 循环，agent_id 为空降级）。
         let source = UnstampedEvent::new(
-            loop_turn_id.clone(),
+            loop_attempt_id.clone(),
             String::new(),
             None,
             EventDeliveryClass::Critical,
@@ -641,8 +644,8 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         req.publisher.publish_event(
             &req.session_id,
             &source,
-            ExecutorEvent::TurnStarted {
-                turn_id: loop_turn_id.clone(),
+            ExecutorEvent::AttemptStarted {
+                attempt_id: loop_attempt_id.clone(),
                 session_id: req.session_id.clone(),
             },
         );
@@ -735,7 +738,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     let persistence_inconsistent = flush_error.is_some() || history_commit_uncertain;
     let persistence_failure = if persistence_inconsistent {
         if let Some(error) = &flush_error {
-            error!(session_id = %req.session_id, turn_id = %loop_turn_id, stage = "transcript_flush", error = %format_args!("{error:#}"), causes = ?error.chain().map(ToString::to_string).collect::<Vec<_>>(), "[v2] phase 8 transcript flush failed");
+            error!(session_id = %req.session_id, attempt_id = %loop_attempt_id, stage = "transcript_flush", error = %format_args!("{error:#}"), causes = ?error.chain().map(ToString::to_string).collect::<Vec<_>>(), "[v2] phase 8 transcript flush failed");
         } else {
             error!(session_id = %req.session_id, "[v2] history persistence outcome is unconfirmed");
         }
@@ -812,7 +815,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     }
 
     // Phase 9: 映射 LoopResult → ExecOutcome。cancel 在 transcript flush 之后
-    // 只采样一次，后续 failure / TurnEnded / cascade / outcome 共用同一分类。
+    // 只采样一次，后续 failure / AttemptEnded / cascade / outcome 共用同一分类。
     let sampled_cancel = req.cancel.is_cancelled();
     let finalization_failed = persistence_failure.is_some() || forwarder_failure.is_some();
     let terminal = match persistence_failure.or(forwarder_failure) {
@@ -835,7 +838,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     }
     loop_terminal::log_loop_terminal(
         &req.session_id,
-        &loop_turn_id,
+        &loop_attempt_id,
         &loop_result,
         &terminal,
         finalization_failed,
@@ -859,11 +862,11 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         );
     }
 
-    // langfuse v2: emit TurnEnded
+    // langfuse v2: emit AttemptEnded
     {
-        // 发射点统一经 EventPublisher（TurnEnded 是事件流终末事件）
+        // 发射点统一经 EventPublisher（AttemptEnded 是事件流终末事件）
         let source = UnstampedEvent::new(
-            loop_turn_id.clone(),
+            loop_attempt_id.clone(),
             String::new(),
             None,
             EventDeliveryClass::Critical,
@@ -871,8 +874,8 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         req.publisher.publish_event(
             &req.session_id,
             &source,
-            ExecutorEvent::TurnEnded {
-                turn_id: loop_turn_id,
+            ExecutorEvent::AttemptEnded {
+                attempt_id: loop_attempt_id,
                 session_id: req.session_id.clone(),
                 status: terminal.turn_status,
                 error_kind: terminal.turn_error_kind,

@@ -165,14 +165,14 @@ async fn a_cancel_settles_an_ownerless_open_turn() {
 #[tokio::test]
 async fn a_running_turn_is_never_settled_by_a_read() {
     let fixture = fixture(false).await;
-    open_turn(&fixture.runtime, "req-1", "turn_live").await;
+    open_turn(&fixture.runtime, "req-1", "turn_active").await;
 
     let view = fixture.service.get_session(&logical_id()).await.unwrap();
     assert_eq!(view.status, SessionStatus::InProgress);
     assert_eq!(view.turn.request_id.as_deref(), Some("req-1"));
     let row = fixture
         .store
-        .swarm_get_turn(LOGICAL_ID, "turn_live")
+        .swarm_get_turn(LOGICAL_ID, "turn_active")
         .await
         .unwrap()
         .unwrap();

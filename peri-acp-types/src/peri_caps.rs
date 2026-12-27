@@ -3,6 +3,9 @@ use crate::history_v2::HistoryServerCapability;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const PERI_EVENT_SCHEMA_KEY: &str = "peri.eventSchema";
+pub const PERI_EVENT_SCHEMA: u32 = 2;
+
 /// TUI 自定义消费能力声明。
 ///
 /// TUI 在 `InitializeRequest.capabilities._meta` 中以 `peri.xxx` keys 声明消费能力。
@@ -39,6 +42,9 @@ pub struct PeriCaps {
     /// 错误文本、路径或 URL，供 Hub/GUI 做持久活动投影。
     #[serde(default)]
     pub agent_activity: bool,
+    /// `peri.eventSchema`：Peri 执行事件形状的协商版本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_schema: Option<u32>,
     /// 控制专用 `peri/oauth` MCP OAuth 生命周期通知。
     ///
     /// 该能力与 legacy `peri/agent_event` 独立：只允许版本化、有界 DTO，
@@ -115,6 +121,14 @@ pub struct PeriCaps {
 }
 
 impl PeriCaps {
+    pub fn consumes_peri_events(&self) -> bool {
+        self.agent_event || self.agent_activity || self.user_input_queue
+    }
+
+    pub fn uses_event_schema_two(&self) -> bool {
+        self.event_schema == Some(PERI_EVENT_SCHEMA) && self.consumes_peri_events()
+    }
+
     /// 从 `capabilities._meta` JSON map 解析。
     pub fn from_client_meta(meta: &serde_json::Map<String, Value>) -> Self {
         fn meta_bool(meta: &serde_json::Map<String, Value>, key: &str) -> bool {
@@ -127,6 +141,10 @@ impl PeriCaps {
             replay: meta_bool(meta, "peri.replay"),
             agent_event: meta_bool(meta, "peri.agentEvent"),
             agent_activity: meta_bool(meta, "peri.agentActivity"),
+            event_schema: meta
+                .get(PERI_EVENT_SCHEMA_KEY)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok()),
             oauth: meta_bool(meta, "peri.oauth"),
             unstable_event: meta_bool(meta, "peri.unstableEvent"),
             prediction: meta_bool(meta, "peri.prediction"),
@@ -183,6 +201,9 @@ impl PeriCaps {
             "peri.agentActivity".into(),
             Value::Bool(self.agent_activity),
         );
+        if self.uses_event_schema_two() {
+            m.insert(PERI_EVENT_SCHEMA_KEY.into(), Value::from(PERI_EVENT_SCHEMA));
+        }
         m.insert("peri.oauth".into(), Value::Bool(self.oauth));
         m.insert(
             "peri.unstableEvent".into(),
@@ -246,6 +267,7 @@ impl PeriCaps {
             replay: true,
             agent_event: true,
             agent_activity: true,
+            event_schema: Some(PERI_EVENT_SCHEMA),
             oauth: true,
             unstable_event: true,
             prediction: true,

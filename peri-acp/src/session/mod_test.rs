@@ -473,6 +473,7 @@ async fn last_negotiation_applies_to_all_sessions_on_the_connection() {
     let mgr = make_session_manager(&tmp).await;
     mgr.set_pending_caps(peri_acp_types::PeriCaps::all_enabled());
     let negotiated = peri_acp_types::PeriCaps {
+        event_schema: Some(2),
         replay: true,
         agent_event: true,
         ..Default::default()

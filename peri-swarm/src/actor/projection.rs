@@ -304,7 +304,7 @@ fn project_agent_event(params: &Value) -> Vec<Projected> {
             source: ItemSource::root(),
             payload: json!({ "event": event, "_raw": true }),
         })],
-        // `state_snapshot` / `turn_committed` carry whole transcripts; they are
+        // `state_snapshot` / `step_committed` carry whole transcripts; they are
         // not transcript items and would duplicate persisted messages. Other
         // TUI-only events have no Swarm item contract yet.
         _ => Vec::new(),

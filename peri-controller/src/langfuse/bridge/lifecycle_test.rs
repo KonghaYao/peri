@@ -42,14 +42,14 @@ fn make_bridge() -> (
 #[test]
 fn test_from_observe_event_subagent_start_stop_mapping() {
     use peri_acp_types::identity::AgentId;
-    use peri_agent::session::turn::TurnId;
+    use peri_acp_types::identity::AttemptId;
 
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
     let parent = AgentId::new();
     let child = AgentId::new();
 
     let start = ObserveEvent::SubagentStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: parent,
         child_agent_id: child,
         agent_name: "code-reviewer".to_string(),
@@ -72,7 +72,7 @@ fn test_from_observe_event_subagent_start_stop_mapping() {
     }
 
     let stop = ObserveEvent::SubagentStop {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: parent,
         child_agent_id: child,
         agent_name: "code-reviewer".to_string(),
@@ -178,15 +178,15 @@ fn test_process_event_registers_and_deregisters() {
 #[test]
 fn test_bridge_like_process_observe_start_stop() {
     use peri_acp_types::identity::AgentId;
-    use peri_agent::session::turn::TurnId;
+    use peri_acp_types::identity::AttemptId;
 
     let (bridge, _session) = make_bridge();
     let parent = AgentId::new();
     let child = AgentId::new();
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
 
     bridge.process_observe_event(&ObserveEvent::SubagentStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: parent,
         child_agent_id: child,
         agent_name: "plan".to_string(),
@@ -196,7 +196,7 @@ fn test_bridge_like_process_observe_start_stop() {
     assert_eq!(bridge.active_subagent_count(), 1);
 
     bridge.process_observe_event(&ObserveEvent::SubagentStop {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: parent,
         child_agent_id: child,
         agent_name: "plan".to_string(),
@@ -212,13 +212,13 @@ fn test_bridge_like_process_observe_start_stop() {
 #[test]
 fn test_from_observe_event_reasoning_and_queue_wait_fields() {
     use peri_acp_types::identity::AgentId;
-    use peri_agent::session::turn::TurnId;
+    use peri_acp_types::identity::AttemptId;
 
     let agent = AgentId::new();
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
 
     match UnifiedLangfuseEvent::from_observe_event(ObserveEvent::AiReasoningChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: agent,
         text: "thinking".to_string(),
         source_agent_id: None,
@@ -235,7 +235,7 @@ fn test_from_observe_event_reasoning_and_queue_wait_fields() {
     }
 
     match UnifiedLangfuseEvent::from_observe_event(ObserveEvent::MessageQueueDrained {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: agent,
         prompt: 1,
         defer: 2,

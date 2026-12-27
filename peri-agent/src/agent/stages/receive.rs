@@ -216,7 +216,7 @@ pub(super) async fn run_receive_with_budget(
             .runtime
             .event_bus
             .emit_observe(ObserveEvent::MessageQueueDrained {
-                turn_id: input.context.turn_id(),
+                attempt_id: input.context.attempt_id().clone(),
                 agent_id: input.context.session.agent_id,
                 prompt: prompt_count,
                 defer: defer_count,
@@ -243,7 +243,7 @@ pub(super) async fn run_receive_with_budget(
                         .runtime
                         .event_bus
                         .emit_render_reliable(RenderEvent::UserInputDelivered {
-                            turn_id: input.context.turn_id(),
+                            attempt_id: input.context.attempt_id().clone(),
                             agent_id: input.context.session.agent_id,
                             generation: mailbox.generation().to_owned(),
                             input_id,
@@ -256,7 +256,7 @@ pub(super) async fn run_receive_with_budget(
     }
 
     tracing::debug!(
-        turn_id = %input.context.session.turn.turn_id(),
+        attempt_id = %input.context.session.turn.attempt_id(),
         consumed_count,
         budget_deferred_count,
         "Receive 阶段原子移交 MQ"
@@ -389,7 +389,7 @@ async fn emit_entry(context: &StageContext, message: &QueuedMessage, payload: &P
             .runtime
             .event_bus
             .emit_state_reliable(StateEvent::ProtocolEvent {
-                turn_id: context.turn_id(),
+                attempt_id: context.attempt_id().clone(),
                 agent_id: context.session.agent_id,
                 event: Box::new(ExecutorEvent::SystemReminder {
                     reminder: reminder.as_reminder().clone(),
@@ -399,7 +399,7 @@ async fn emit_entry(context: &StageContext, message: &QueuedMessage, payload: &P
             .await;
         if outcome == peri_acp_types::event_v2::EmitOutcome::Closed {
             tracing::warn!(
-                turn_id = %context.turn_id(),
+                attempt_id = %context.attempt_id(),
                 "ProtocolEvent 接收端关闭；总线已记录需重同步"
             );
         }
@@ -408,7 +408,7 @@ async fn emit_entry(context: &StageContext, message: &QueuedMessage, payload: &P
             .runtime
             .event_bus
             .emit_state(StateEvent::SyntheticUserMessage {
-                turn_id: context.turn_id(),
+                attempt_id: context.attempt_id().clone(),
                 agent_id: context.session.agent_id,
                 text,
             });

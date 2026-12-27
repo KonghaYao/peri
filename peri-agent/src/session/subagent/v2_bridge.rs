@@ -16,9 +16,9 @@ use crate::agent::stages::{SharedToolMap, StageContext};
 use crate::agent::{CompactConfig, ContextBudget};
 use crate::middleware::chain::MiddlewareChain;
 use crate::session::tool_catalog::{SessionToolCatalog, ToolFilterPolicy};
-use crate::session::turn::TurnId;
 use crate::session::{FrozenContext, MessageQueue, Session};
 use crate::tools::{BaseTool, DirectToolInvocationResolver, ToolInvocationResolver};
+use peri_acp_types::identity::AttemptId;
 
 #[cfg(test)]
 #[path = "session_wait_test.rs"]
@@ -61,7 +61,7 @@ pub fn agent_id_from_child_thread(child_thread_id: &str) -> AgentId {
 /// `parent_tool_call_id` 为发起本次子 agent 的父 Agent 工具调用 id（父侧
 /// `ToolContext.tool_call_id`）；当前 invocation_id 不用于卡片配对。
 pub(crate) fn build_subagent_start_v2(
-    turn_id: TurnId,
+    attempt_id: AttemptId,
     parent_agent_id: Option<AgentId>,
     child_agent_id: AgentId,
     agent_name: &str,
@@ -69,7 +69,7 @@ pub(crate) fn build_subagent_start_v2(
     parent_tool_call_id: Option<String>,
 ) -> ObserveEvent {
     ObserveEvent::SubagentStart {
-        turn_id,
+        attempt_id,
         agent_id: parent_agent_id.unwrap_or(child_agent_id),
         child_agent_id,
         agent_name: agent_name.to_string(),
@@ -86,7 +86,7 @@ pub(crate) fn build_subagent_start_v2(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_subagent_start_v2(
     event_bus: &Arc<EventBus>,
-    turn_id: TurnId,
+    attempt_id: AttemptId,
     parent_agent_id: Option<AgentId>,
     child_agent_id: AgentId,
     agent_name: &str,
@@ -103,7 +103,7 @@ pub(crate) fn emit_subagent_start_v2(
         return;
     }
     event_bus.emit_observe(build_subagent_start_v2(
-        turn_id,
+        attempt_id,
         parent_agent_id,
         child_agent_id,
         agent_name,
@@ -115,7 +115,7 @@ pub(crate) fn emit_subagent_start_v2(
 /// 构造 v2 `SubagentStop` 事件（发射语义单一事实源）。占位规则同
 /// [`build_subagent_start_v2`]。
 pub(crate) fn build_subagent_stop_v2(
-    turn_id: TurnId,
+    attempt_id: AttemptId,
     parent_agent_id: Option<AgentId>,
     child_agent_id: AgentId,
     agent_name: &str,
@@ -123,7 +123,7 @@ pub(crate) fn build_subagent_stop_v2(
     is_error: bool,
 ) -> ObserveEvent {
     build_subagent_stop_v2_with_failure(
-        turn_id,
+        attempt_id,
         parent_agent_id,
         child_agent_id,
         agent_name,
@@ -134,7 +134,7 @@ pub(crate) fn build_subagent_stop_v2(
 }
 
 pub(crate) fn build_subagent_stop_v2_with_failure(
-    turn_id: TurnId,
+    attempt_id: AttemptId,
     parent_agent_id: Option<AgentId>,
     child_agent_id: AgentId,
     agent_name: &str,
@@ -143,7 +143,7 @@ pub(crate) fn build_subagent_stop_v2_with_failure(
     subagent_failure: Option<peri_acp_types::error::SafeSubagentFailure>,
 ) -> ObserveEvent {
     ObserveEvent::SubagentStop {
-        turn_id,
+        attempt_id,
         agent_id: parent_agent_id.unwrap_or(child_agent_id),
         child_agent_id,
         agent_name: agent_name.to_string(),
@@ -154,7 +154,7 @@ pub(crate) fn build_subagent_stop_v2_with_failure(
 }
 
 pub(crate) struct SubagentStopV2Input<'stop> {
-    pub(crate) turn_id: TurnId,
+    pub(crate) attempt_id: AttemptId,
     pub(crate) parent_agent_id: Option<AgentId>,
     pub(crate) child_agent_id: AgentId,
     pub(crate) agent_name: &'stop str,
@@ -168,7 +168,7 @@ pub(crate) fn emit_subagent_stop_v2_with_failure(
     input: SubagentStopV2Input<'_>,
 ) {
     let SubagentStopV2Input {
-        turn_id,
+        attempt_id,
         parent_agent_id,
         child_agent_id,
         agent_name,
@@ -186,7 +186,7 @@ pub(crate) fn emit_subagent_stop_v2_with_failure(
         return;
     }
     event_bus.emit_observe(build_subagent_stop_v2_with_failure(
-        turn_id,
+        attempt_id,
         parent_agent_id,
         child_agent_id,
         agent_name,
@@ -268,7 +268,7 @@ pub fn build_v2_subagent_context(
     };
 
     let host = session.subagent_host();
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let transcript = session.transcript();
     let queue_clone = session.queue().clone();
     let async_compact = session

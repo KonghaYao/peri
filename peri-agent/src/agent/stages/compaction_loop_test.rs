@@ -31,7 +31,7 @@ fn make_stage_context() -> StageContext {
         .system_prompt("You are a test agent.")
         .build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
@@ -268,7 +268,7 @@ async fn test_run_react_loop_successful_full_replaces_history_without_file_re_re
     };
     let mut budget = crate::agent::token::ContextBudget::new(100_000);
     budget.output_reserve = 40_000;
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(SuccessfulFullReactLLM {
             calls: Arc::clone(&reason_calls),
@@ -399,7 +399,7 @@ async fn test_run_react_loop_new_high_usage_generations_preserve_unexposed_histo
         "/tmp/usage-churn-characterization",
         FrozenContext::builder().build(),
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let tools: SharedToolMap = Arc::new(parking_lot::RwLock::new(BTreeMap::from([(
         "usage_churn_tool".to_string(),
@@ -581,7 +581,7 @@ async fn test_run_react_loop_successful_full_does_not_recompact_excluded_history
     let mut budget = crate::agent::token::ContextBudget::new(100_000);
     budget.output_reserve = 40_000;
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -788,7 +788,7 @@ async fn test_audit_micro_savings_must_change_previous_reason_view() {
     }
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

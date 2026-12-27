@@ -57,7 +57,7 @@ impl LangfuseTracer {
         &mut self,
         agent_id: &str,
         stage: Stage,
-        turn_id: &str,
+        attempt_id: &str,
     ) -> Option<StageHandle> {
         if !self.sampling.should_emit(&self.trace_id, &self.session_id) {
             return None;
@@ -68,14 +68,14 @@ impl LangfuseTracer {
                 self.subagent.try_gate(GateEvent::StageStarted {
                     agent_id: agent_id.to_string(),
                     stage,
-                    turn_id: turn_id.to_string(),
+                    attempt_id: attempt_id.to_string(),
                 });
                 return None;
             }
         };
         let (handle, replaced) =
             self.stages
-                .on_stage_start(agent_id, stage, &self.trace_id, turn_id, &parent);
+                .on_stage_start(agent_id, stage, &self.trace_id, attempt_id, &parent);
         // 旧 stage 被覆盖:立即补发其合并 SpanCreate(subagent 的 reason/act
         // 快速切换时旧 stage 的 StageEnded 可能因乱序/重放丢失,不补发则
         // 工具 batch 的 parent 悬空,整批工具调用沦为孤儿)。
@@ -183,9 +183,9 @@ impl LangfuseTracer {
                 GateEvent::StageStarted {
                     agent_id,
                     stage,
-                    turn_id,
+                    attempt_id,
                 } => {
-                    if let Some(h) = self.on_stage_start_gated(&agent_id, stage, &turn_id) {
+                    if let Some(h) = self.on_stage_start_gated(&agent_id, stage, &attempt_id) {
                         // 乱序重放:bridge 的 active_stage 未参与,handle 由 StageEnded 领取
                         self.replayed_stage_handles.insert(agent_id, h);
                     }
@@ -257,11 +257,11 @@ impl LangfuseTracer {
                 serde_json::json!(closed.output.chars().take(2_000).collect::<String>());
             output["error_schema_version"] = serde_json::json!(2);
         }
-        // 与 ErrorTurn span 的 metadata 格式对齐(trace_id == turn_id)
+        // 子 Agent 观测仍归同一 trace；metadata 记录该 tracer 的执行身份。
         let mut metadata = serde_json::json!({
             "is_synthetic": false,
             "was_sampled": true,
-            "turn_id": self.trace_id.clone(),
+            "attempt_id": self.attempt_id.as_str(),
             // 子 Agent 的 thread 身份，用于跨 trace 关联该子会话产生的观测
             "child_thread_id": closed.agent_id,
         });

@@ -16,8 +16,8 @@ use peri_acp_types::event::EventSubscriber;
 use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::event::SubscriptionError;
 use peri_acp_types::messages::MessageId;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_acp_types::session::ExecutionFailure;
-use peri_acp_types::session::TurnTelemetryOutcome;
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::agent::state::AgentState;
@@ -110,7 +110,10 @@ fn start_pump(sink: Arc<dyn EventSink>) -> (EventTx, PumpHandle) {
         delivery_journal: None,
     });
     stop_tx
-        .send((PromptStopReason::EndTurn, TurnTelemetryOutcome::Completed))
+        .send((
+            PromptStopReason::EndTurn,
+            AttemptTelemetryOutcome::Completed,
+        ))
         .expect("stop reason receiver must be alive");
     (Arc::new(parking_lot::Mutex::new(Some(event_tx))), handle)
 }
@@ -167,7 +170,7 @@ async fn completed_pump_keeps_success_result() {
     sink.entered.notified().await;
     sink.release.notify_one();
 
-    let binding = crate::session::turn::TurnContext::new(
+    let binding = crate::session::attempt::AttemptContext::new(
         Arc::from("/tmp"),
         Arc::new(tokio_util::sync::CancellationToken::new()),
     )

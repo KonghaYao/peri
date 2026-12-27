@@ -10,7 +10,7 @@ use peri_acp_types::event::SubscriptionError;
 use peri_acp_types::event_v2::BusHealth;
 use peri_acp_types::event_v2::EmitOutcome;
 use peri_acp_types::identity::SessionSeq;
-use peri_acp_types::session::TurnTelemetryOutcome;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use tokio::sync::oneshot;
 use tracing::debug;
 
@@ -18,7 +18,7 @@ use crate::session::user_input_mailbox::UserInputMailbox;
 
 /// Langfuse trace 收尾闭包（构造 JoinHandle 后由 pump 在 pump_done 之后 drop）。
 pub type LangfuseEndFn =
-    Arc<dyn Fn(TurnTelemetryOutcome) -> Option<tokio::task::JoinHandle<()>> + Send + Sync>;
+    Arc<dyn Fn(AttemptTelemetryOutcome) -> Option<tokio::task::JoinHandle<()>> + Send + Sync>;
 
 // ── Spawn Pump Request parameter object ─────────────────────────────────────
 
@@ -31,7 +31,7 @@ pub struct SpawnPumpRequest {
     /// 事件发射点集合的关闭信号：所有发射点（forwarder / v1 直发）结束、
     /// `event_tx` 全部 drop 时触发（`closed()`），泵随后 drain 广播在途事件。
     pub event_rx: tokio::sync::mpsc::UnboundedReceiver<ExecutorEvent>,
-    pub stop_reason_rx: oneshot::Receiver<(PromptStopReason, TurnTelemetryOutcome)>,
+    pub stop_reason_rx: oneshot::Receiver<(PromptStopReason, AttemptTelemetryOutcome)>,
     pub sink: Arc<dyn EventSink>,
     pub session_id: String,
     pub effective_context_window: u32,
@@ -190,8 +190,8 @@ async fn pump_process(
             }
         }
     }
-    // Capture error_kind from TurnEnded for on_turn_end at pump tail
-    if let ExecutorEvent::TurnEnded { error_kind, .. } = exec_event {
+    // Capture error_kind from AttemptEnded for on_turn_end at pump tail
+    if let ExecutorEvent::AttemptEnded { error_kind, .. } = exec_event {
         *last_error = error_kind.as_ref().map(|k| format!("{:?}", k));
     }
 
@@ -503,7 +503,7 @@ pub fn spawn_event_pump(req: SpawnPumpRequest) -> PumpHandle {
         // Executor result is the canonical terminal source; broadcast events remain observational.
         let (stop_reason, telemetry_outcome) = stop_reason_rx.await.unwrap_or((
             PromptStopReason::EndTurn,
-            TurnTelemetryOutcome::Failed {
+            AttemptTelemetryOutcome::Failed {
                 failure: Box::new(peri_acp_types::session::ExecutionFailure::internal(
                     "Agent execution result was unavailable",
                 )),

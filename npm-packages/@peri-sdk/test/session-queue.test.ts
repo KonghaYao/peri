@@ -17,7 +17,7 @@ class QueueTransport implements Transport {
 
   async request<Response>(method: string, params?: unknown): Promise<Response> {
     this.calls.push({ method, params });
-    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as Response;
+    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true, "peri.eventSchema": 2 } } } as Response;
     if (method === "session/new") return { sessionId: "session-1" } as Response;
     if (method === "session/input/snapshot") return structuredClone(this.queue) as Response;
     if (method === "session/input/enqueue") {

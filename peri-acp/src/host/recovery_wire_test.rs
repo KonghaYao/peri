@@ -239,7 +239,7 @@ async fn blocked_session_prompt_returns_recovery_execution_blocked() {
     push_request(
         &harness,
         3,
-        "_peri/turn",
+        "_peri/attempt",
         json!({
             "sessionId": "orphan-child",
             "message":{"role":"user","content":"continue"},

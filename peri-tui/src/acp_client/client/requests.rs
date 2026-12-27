@@ -1,10 +1,11 @@
 //! ACP request wrappers for capabilities, prompts, configuration, and cancellation.
 
-use peri_acp::host::TurnResult;
+use peri_acp::host::AttemptResult;
 use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::AcpError;
 use peri_acp_types::PeriCaps;
 use peri_acp_types::command::command_route::UiCommandSpec;
+use peri_acp_types::peri_caps::{PERI_EVENT_SCHEMA, PERI_EVENT_SCHEMA_KEY};
 use serde_json::{Value, json};
 
 use super::AcpTuiClient;
@@ -20,6 +21,10 @@ mod cancel_tests;
 #[cfg(test)]
 #[path = "requests_caps_test.rs"]
 mod caps_tests;
+
+#[cfg(test)]
+#[path = "requests_attempt_schema_test.rs"]
+mod attempt_schema_tests;
 
 #[cfg(test)]
 #[path = "session_request_test.rs"]
@@ -96,6 +101,7 @@ impl AcpTuiClient {
         name: &str,
         mut meta: serde_json::Map<String, Value>,
     ) -> Result<Value, AcpError> {
+        let expects_event_schema = meta.contains_key(PERI_EVENT_SCHEMA_KEY);
         meta.insert("peri.extensions".into(), Value::Bool(true));
         let params = json!({
             "protocolVersion": 2,
@@ -110,6 +116,13 @@ impl AcpTuiClient {
         let result = self.transport.send_request("initialize", params).await?;
         if result.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
             return Err(AcpError::new(-32602, "ACP v2 is required"));
+        }
+        if expects_event_schema
+            && result["capabilities"]["_meta"][PERI_EVENT_SCHEMA_KEY].as_u64()
+                != Some(u64::from(PERI_EVENT_SCHEMA))
+        {
+            return Err(AcpError::new(-32602, "unsupported_peri_event_schema; supported: [2]")
+                .with_data(json!({"reason":"unsupported_peri_event_schema", "supported":[PERI_EVENT_SCHEMA]})));
         }
         if result
             .pointer("/capabilities/_meta/peri.extensions")
@@ -306,10 +319,11 @@ impl AcpTuiClient {
         &self,
         content: &peri_acp_types::messages::MessageContent,
         request_id: Option<String>,
-    ) -> Result<TurnResult, AcpError> {
+    ) -> Result<AttemptResult, AcpError> {
         let response = self.send_prompt(content, request_id, None, &[]).await?;
-        serde_json::from_value(response)
-            .map_err(|error| AcpError::new(-32603, format!("invalid _peri/turn response: {error}")))
+        serde_json::from_value(response).map_err(|error| {
+            AcpError::new(-32603, format!("invalid _peri/attempt response: {error}"))
+        })
     }
 
     async fn send_prompt(
@@ -334,9 +348,9 @@ impl AcpTuiClient {
         }
         let session_id = params.get("sessionId").cloned();
         let request_id = params.get("requestId").cloned();
-        let result = self.transport.send_request("_peri/turn", params).await;
+        let result = self.transport.send_request("_peri/attempt", params).await;
         if let Err(error) = &result {
-            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "_peri/turn RPC failed");
+            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "_peri/attempt RPC failed");
         }
         let _operation = self.lifecycle.operation_gate().lock().await;
         let claims = lease.finish();
@@ -370,9 +384,9 @@ impl AcpTuiClient {
         }
         let session_id = params.get("sessionId").cloned();
         let request_id = params.get("requestId").cloned();
-        let result = self.transport.send_request("_peri/turn", params).await;
+        let result = self.transport.send_request("_peri/attempt", params).await;
         if let Err(error) = &result {
-            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "_peri/turn RPC failed");
+            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "_peri/attempt RPC failed");
         }
         let _operation = self.lifecycle.operation_gate().lock().await;
         let claims = lease.finish();

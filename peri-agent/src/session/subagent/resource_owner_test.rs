@@ -126,7 +126,7 @@ async fn test_handoff_commit_reuses_frozen_execution_snapshot() {
         None,
     );
     let context = crate::agent::stages::StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

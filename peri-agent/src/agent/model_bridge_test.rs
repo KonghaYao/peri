@@ -35,8 +35,8 @@ use crate::error::AgentError;
 use crate::messages::BaseMessage;
 use crate::messages::ContentBlock;
 use crate::messages::MessageContent;
-use crate::session::turn::TurnId;
 use peri_acp_types::identity::AgentId;
+use peri_acp_types::identity::AttemptId;
 
 #[test]
 fn bridge_keeps_typed_model_error_context() {
@@ -111,7 +111,7 @@ async fn test_bridge_stream_interruption_preserves_only_partial_text() {
                 &[],
                 Some(StreamingContext {
                     event_bus: Arc::new(bus),
-                    turn_id: TurnId::new(),
+                    attempt_id: AttemptId::new(),
                     agent_id: AgentId::new(),
                     cancel: CancellationToken::new(),
                     call_context: None,
@@ -553,7 +553,7 @@ async fn bridge_preserves_completed_message_and_only_emits_visible_deltas() {
     let (bus, mut handles) = EventBus::new(EventBusConfig::default());
     let streaming = StreamingContext {
         event_bus: Arc::new(bus),
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: AgentId::new(),
         cancel: CancellationToken::new(),
         call_context: None,
@@ -691,7 +691,7 @@ async fn bridge_emits_tool_started_on_first_tool_call_delta() {
     let (bus, mut handles) = EventBus::new(EventBusConfig::default());
     let streaming = StreamingContext {
         event_bus: Arc::new(bus),
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: AgentId::new(),
         cancel: CancellationToken::new(),
         call_context: None,

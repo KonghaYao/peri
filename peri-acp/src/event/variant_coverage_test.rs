@@ -1,3 +1,28 @@
+#[test]
+fn attempt_started_ended_mapper_uses_attempt_status_error_kind() {
+    use peri_acp_types::event::{AttemptErrorKind, AttemptStatus, ExecutorEvent};
+    use peri_acp_types::{identity::AttemptId, PeriCaps};
+
+    let attempt_id = AttemptId::new().to_string();
+    let events = [
+        ExecutorEvent::AttemptStarted {
+            attempt_id: attempt_id.clone(),
+            session_id: "session".into(),
+        },
+        ExecutorEvent::AttemptEnded {
+            attempt_id,
+            session_id: "session".into(),
+            status: AttemptStatus::Error,
+            error_kind: Some(AttemptErrorKind::Internal),
+        },
+    ];
+    for event in events {
+        let mapped = super::map_event(&event, 0, &PeriCaps::all_enabled());
+        assert!(mapped.iter().all(|item| item.updates.is_empty()));
+        assert!(super::activity::map_agent_activity(&event).is_none());
+    }
+}
+
 /// 验证 mapper.rs 对所有 ExecutorEvent 变体的处理：
 /// - 8 个 Category ① 变体显式映射为 SessionUpdate
 /// - 其余变体显式穷尽列出（无 wildcard `_ =>` 兜底）
@@ -33,9 +58,9 @@ fn test_all_executor_event_variants_mapped() {
         "UserInputQueueChanged",
         "UserInputRunStarted",
         "UserInputDelivered",
-        "TurnCommitted",
+        "StepCommitted",
         "StateSnapshotMeta",
-        "TurnSuspended",
+        "AttemptSuspended",
         "LlmCallStart",
         "LlmRequestPayload",
         "ContextWarning",
@@ -50,8 +75,8 @@ fn test_all_executor_event_variants_mapped() {
         "BgToolStep",
         "WorkflowProgress",
         "SessionStarted",
-        "TurnStarted",
-        "TurnEnded",
+        "AttemptStarted",
+        "AttemptEnded",
         "MiddlewareStarted",
         "MiddlewareEnded",
         "BudgetThresholdHit",

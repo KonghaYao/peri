@@ -235,7 +235,7 @@ pub async fn run_print(
                 tokio::select! {
                     biased;
                     res = &mut prompt_fut => {
-                        let response = res.map_err(|e| anyhow::anyhow!("_peri/turn 失败: {e}"))?;
+                        let response = res.map_err(|e| anyhow::anyhow!("_peri/attempt 失败: {e}"))?;
                         // test-support 诊断：把 ACP 终态（含 `_meta`）留给端到端测试断言。
                         // 生产构建不含本分支。
                         #[cfg(feature = "test-support")]
@@ -250,7 +250,7 @@ pub async fn run_print(
                     }
                     notif = notification_rx.recv() => {
                         if !consume_print_notification(&acp_client, &mut output, notif).await {
-                            anyhow::bail!("_peri/turn notification channel closed before terminal response");
+                            anyhow::bail!("_peri/attempt notification channel closed before terminal response");
                         }
                     }
                 }
@@ -283,7 +283,7 @@ pub async fn run_print(
         require_completed(stop_reason, pending_tasks)
     } else {
         cleanup_result?;
-        anyhow::bail!("_peri/turn ended without a terminal response")
+        anyhow::bail!("_peri/attempt ended without a terminal response")
     }
 }
 
@@ -319,12 +319,12 @@ fn pending_tasks_from_meta(meta: Option<&serde_json::Map<String, Value>>) -> u32
 
 fn require_completed(stop_reason: StopReason, pending_tasks: u32) -> Result<()> {
     if pending_tasks > 0 {
-        anyhow::bail!("_peri/turn incomplete: pendingTasks={pending_tasks}")
+        anyhow::bail!("_peri/attempt incomplete: pendingTasks={pending_tasks}")
     }
     if stop_reason == StopReason::EndTurn {
         Ok(())
     } else {
-        anyhow::bail!("_peri/turn incomplete: {}", json!(stop_reason))
+        anyhow::bail!("_peri/attempt incomplete: {}", json!(stop_reason))
     }
 }
 

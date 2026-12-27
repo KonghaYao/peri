@@ -3,8 +3,8 @@
 use crate::agent::stages::LoopResult;
 use peri_acp_types::command::PromptStopReason;
 use peri_acp_types::error::AgentError;
-use peri_acp_types::event::TurnErrorKind;
-use peri_acp_types::event::TurnStatus;
+use peri_acp_types::event::AttemptErrorKind;
+use peri_acp_types::event::AttemptStatus;
 use peri_acp_types::session::ExecutionFailure;
 use tracing::error;
 
@@ -13,8 +13,8 @@ pub(crate) struct LoopTerminal {
     pub(crate) ok: bool,
     pub(crate) stop_reason: PromptStopReason,
     pub(crate) failure: Option<ExecutionFailure>,
-    pub(crate) turn_status: TurnStatus,
-    pub(crate) turn_error_kind: Option<TurnErrorKind>,
+    pub(crate) turn_status: AttemptStatus,
+    pub(crate) turn_error_kind: Option<AttemptErrorKind>,
 }
 
 pub(super) fn internal_failure_terminal(failure: ExecutionFailure) -> LoopTerminal {
@@ -22,8 +22,8 @@ pub(super) fn internal_failure_terminal(failure: ExecutionFailure) -> LoopTermin
         ok: false,
         stop_reason: PromptStopReason::EndTurn,
         failure: Some(failure),
-        turn_status: TurnStatus::Error,
-        turn_error_kind: Some(TurnErrorKind::Internal),
+        turn_status: AttemptStatus::Error,
+        turn_error_kind: Some(AttemptErrorKind::Internal),
     }
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn classify_loop_terminal(
             ok: true,
             stop_reason: PromptStopReason::EndTurn,
             failure: None,
-            turn_status: TurnStatus::Done,
+            turn_status: AttemptStatus::Done,
             turn_error_kind: None,
         };
     }
@@ -67,8 +67,8 @@ pub(crate) fn classify_loop_terminal(
             ok: false,
             stop_reason: PromptStopReason::Cancelled,
             failure: None,
-            turn_status: TurnStatus::Interrupted,
-            turn_error_kind: Some(TurnErrorKind::Interrupted),
+            turn_status: AttemptStatus::Interrupted,
+            turn_error_kind: Some(AttemptErrorKind::Interrupted),
         };
     }
     if matches!(
@@ -79,8 +79,8 @@ pub(crate) fn classify_loop_terminal(
             ok: false,
             stop_reason: PromptStopReason::MaxTurnRequests,
             failure: None,
-            turn_status: TurnStatus::Error,
-            turn_error_kind: Some(TurnErrorKind::MaxIterations),
+            turn_status: AttemptStatus::Error,
+            turn_error_kind: Some(AttemptErrorKind::MaxIterations),
         };
     }
     if matches!(
@@ -91,8 +91,8 @@ pub(crate) fn classify_loop_terminal(
             ok: false,
             stop_reason: PromptStopReason::MaxTokens,
             failure: None,
-            turn_status: TurnStatus::Error,
-            turn_error_kind: Some(TurnErrorKind::LlmFailure),
+            turn_status: AttemptStatus::Error,
+            turn_error_kind: Some(AttemptErrorKind::LlmFailure),
         };
     }
     // `SettlementDue` 只应由 child loop 产生并由 child runner 消费；主 executor
@@ -109,14 +109,14 @@ pub(crate) fn classify_loop_terminal(
         ok: false,
         stop_reason: PromptStopReason::EndTurn,
         failure: Some(ExecutionFailure::from_agent_error(error)),
-        turn_status: TurnStatus::Error,
-        turn_error_kind: Some(TurnErrorKind::LlmFailure),
+        turn_status: AttemptStatus::Error,
+        turn_error_kind: Some(AttemptErrorKind::LlmFailure),
     }
 }
 
 pub(super) fn log_loop_terminal(
     session_id: &str,
-    turn_id: &str,
+    attempt_id: &str,
     loop_result: &LoopResult,
     terminal: &LoopTerminal,
     finalization_failed: bool,
@@ -124,7 +124,7 @@ pub(super) fn log_loop_terminal(
     if let Some(failure) = &terminal.failure {
         error!(
             session_id = %session_id,
-            turn_id = %turn_id,
+            attempt_id = %attempt_id,
             diagnostic_origin = "executor_terminal",
             kind = failure.kind.wire_name(),
             category = if finalization_failed { Some("execution_finalize") } else { match loop_result { LoopResult::Error(error) => Some(error.category_name()), _ => None } },
@@ -139,7 +139,7 @@ pub(super) fn log_loop_terminal(
     } else if let LoopResult::Error(error) = loop_result {
         tracing::debug!(
             session_id = %session_id,
-            turn_id = %turn_id,
+            attempt_id = %attempt_id,
             stop_reason = ?terminal.stop_reason,
             category = error.category_name(),
             causes = ?error.cause_chain(),

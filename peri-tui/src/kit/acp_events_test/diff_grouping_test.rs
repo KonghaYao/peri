@@ -195,7 +195,7 @@ fn test_edit_plain_output_same_group_across_archive() {
 
     super::dispatch_and_notify(
         &mut state,
-        &AcpEventData::TurnCommitted {
+        &AcpEventData::StepCommitted {
             messages: Vec::new(),
             steps: 2,
         },
@@ -207,7 +207,7 @@ fn test_edit_plain_output_same_group_across_archive() {
             &committed_checkpoint.items[0],
             TuiRenderUnit::TuiCollapsedGroup(group) if group.count == 2
         ),
-        "TurnCommitted 检查点保持同一组"
+        "StepCommitted 检查点保持同一组"
     );
 
     super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);

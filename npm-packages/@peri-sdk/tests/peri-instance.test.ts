@@ -14,6 +14,7 @@ import { SessionCloseIncompleteError } from "../src/agent/session-close";
 import { SessionQueueStaleError } from "../src/agent/session-queue";
 import { RpcError } from "../src/transport/rpc-error";
 import type { JsonRpcNotification, ReverseRequestHandler, Transport } from "../src/transport/types";
+import { agentEvent, idleUpdate, runningUpdate, sessionUpdate } from "./peri-instance-wire";
 
 class FakeHost {
   closed = 0;
@@ -66,7 +67,7 @@ class FakeTransport implements Transport {
     this.calls.push({ method, params });
     if (method === "initialize") {
       await this.initializeGate;
-      return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as Response;
+      return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true, "peri.eventSchema": 2 } } } as Response;
     }
     if (method === "session/new") {
       await this.newGate;
@@ -201,39 +202,6 @@ async function waitForCall(transport: FakeTransport, method: string): Promise<vo
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${method}`);
     await Bun.sleep(1);
   }
-}
-
-function agentEvent(type: string, value: Record<string, unknown>): JsonRpcNotification {
-  return {
-    method: "peri/agent_event",
-    params: { sessionId: "session-new", event: { type, value } },
-  };
-}
-
-function runningUpdate(requestId: string, kind = "queued", generation = "generation-1"): JsonRpcNotification {
-  return {
-    jsonrpc: "2.0", method: "session/update",
-    params: {
-      sessionId: "session-new",
-      update: { sessionUpdate: "state_update", state: "running" },
-      _meta: { "peri.requestId": requestId, "peri.generation": generation, "peri.runKind": kind },
-    },
-  };
-}
-
-function idleUpdate(stopReason: string, requestId?: string): JsonRpcNotification {
-  return {
-    method: "session/update",
-    params: {
-      sessionId: "session-new",
-      update: { sessionUpdate: "state_update", state: "idle", stopReason },
-      ...(requestId ? { _meta: { "peri.requestId": requestId } } : {}),
-    },
-  };
-}
-
-function sessionUpdate(update: Record<string, unknown>, sessionId = "session-new"): JsonRpcNotification {
-  return { method: "session/update", params: { sessionId, update } };
 }
 
 const factKinds = (facts: ChatFact[]): string[] => facts.map((fact) => fact.kind);
@@ -961,8 +929,8 @@ test("all snapshot notices use arrays, bound preexisting previews and remove dup
     role: "assistant", id: "assistant-1", content: [],
     tool_calls: [{ id: "call-1", arguments: big, argumentsRef: { id: "ref", bytes: 12_000, preview: big } }],
   }];
-  for (const type of ["compact_completed", "state_snapshot", "turn_committed", "rewind_completed"]) {
-    transport.emit(agentEvent(type, { messages }));
+  for (const type of ["compact_completed", "state_snapshot", "step_committed", "rewind_completed"]) {
+    transport.emit(agentEvent(type, type === "step_committed" ? { messages, steps: 1 } : { messages }));
     const notice = facts.filter((fact) => fact.kind === "notice").at(-1);
     expect(notice?.notification.params).toMatchObject({
       event: { type, value: { messages: [{ tool_calls: [{ argumentsRef: { preview: big.slice(0, TOOL_PAYLOAD_PREVIEW_CHARS) } }] }] } },

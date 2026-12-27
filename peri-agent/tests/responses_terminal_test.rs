@@ -208,7 +208,7 @@ async fn run_script(responses: Vec<String>) -> Evidence {
     tools.insert("Count".into(), Arc::new(CountingTool(executions.clone())));
     let (bus, mut handles) = EventBus::new(Default::default());
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

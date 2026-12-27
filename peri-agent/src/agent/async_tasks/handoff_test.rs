@@ -91,7 +91,7 @@ fn session_handle(store: Arc<dyn SessionResources>, thread: &str) -> SessionHand
     *session.transcript().write() =
         MessageTranscript::new().with_persistence(store, thread.to_owned());
     crate::agent::stages::StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

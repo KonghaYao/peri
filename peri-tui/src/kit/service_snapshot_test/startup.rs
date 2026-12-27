@@ -98,7 +98,7 @@ async fn setup() -> (SnapshotSource, MpscServerTransport, tempfile::TempDir) {
             id,
             Ok(
                 json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true,
-                    "peri.sessionWorkspaceV1":true
+                    "peri.eventSchema":2, "peri.sessionWorkspaceV1":true
                 }}}),
             ),
         )

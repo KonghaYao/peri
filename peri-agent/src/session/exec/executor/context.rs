@@ -212,7 +212,7 @@ pub type SubagentLlmFactory =
 pub type FrozenFallbackBuilder = Arc<dyn Fn(&str, Option<&str>) -> FrozenSessionData + Send + Sync>;
 /// turn 结束 Langfuse 钩子（返回 flush JoinHandle，drop = fire-and-forget）。
 pub type LangfuseTurnEndHook = Arc<
-    dyn Fn(peri_acp_types::session::TurnTelemetryOutcome) -> Option<tokio::task::JoinHandle<()>>
+    dyn Fn(peri_acp_types::session::AttemptTelemetryOutcome) -> Option<tokio::task::JoinHandle<()>>
         + Send
         + Sync,
 >;
@@ -275,6 +275,7 @@ pub struct SessionContext {
 
     // ── session: session identity & transport ──────────────────────────────
     pub session_id: String,
+    pub attempt_id: peri_acp_types::identity::AttemptId,
     pub user_input_mailbox: Option<Arc<crate::session::user_input_mailbox::UserInputMailbox>>,
     /// 会话级后台结果处理责任 owner（ACP 宿主跨 prompt 注入；None 时由本次执行
     /// 建立本地 owner，保证无宿主路径也有等价语义）。

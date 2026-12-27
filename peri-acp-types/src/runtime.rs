@@ -6,7 +6,7 @@
 //!   Agent 层 session 工厂 / 装配点（L5）；Controller 经 Runtime 查映射发起
 //!   run/cancel；ACP 层实现方（如每轮执行薄壳）只实现本 trait 并注册进
 //!   Runtime，不直接调用 Agent 层执行本体
-//! - [`UnstampedEvent`]：Agent 层业务事件的身份最小投影（携带 turn_id +
+//! - [`UnstampedEvent`]：Agent 层业务事件的身份最小投影（携带 attempt_id +
 //!   agent_id + message_id + delivery_class）；session_id / session_seq 由
 //!   `peri_runtime::Runtime::stamp` 按 session 维度补打（`docs/top-level.md` §9 事件契约）
 //!
@@ -21,14 +21,14 @@ use crate::messages::MessageContent;
 
 /// 未补打事件：Agent 层业务事件的身份最小投影。
 ///
-/// §9 事件契约：事件携带 turn_id + agent_id（Agent 层事件不携带 session_id）；
+/// §9 事件契约：事件携带 attempt_id + agent_id（Agent 层事件不携带 session_id）；
 /// session_id 与 session_seq 由 Runtime 按 session 维度补打。
 /// 本类型为聚合补打与销毁 drain 的最小载体，不承载事件 payload
 /// （payload 走 `peri_acp_types::event::EventMessage`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnstampedEvent {
     /// 事件源 agent 的 turn 纽带（v2 事件强制携带）。
-    pub turn_id: String,
+    pub attempt_id: String,
     /// 事件源 agent（SubAgent 场景即 source_agent_id）。
     pub agent_id: String,
     /// 可选但语义明确的 message_id（v2 chunk 事件无 message 级身份时为 None）。
@@ -41,13 +41,13 @@ impl UnstampedEvent {
     /// 构造未补打事件。
     #[must_use]
     pub fn new(
-        turn_id: impl Into<String>,
+        attempt_id: impl Into<String>,
         agent_id: impl Into<String>,
         message_id: Option<String>,
         delivery_class: EventDeliveryClass,
     ) -> Self {
         Self {
-            turn_id: turn_id.into(),
+            attempt_id: attempt_id.into(),
             agent_id: agent_id.into(),
             message_id,
             delivery_class,

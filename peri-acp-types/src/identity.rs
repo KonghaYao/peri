@@ -5,7 +5,7 @@
 //!
 //! 本模块是 §9 层间接口签名的先行落位（伞形 PRD 未决项 5）：
 //! 只定义 canonical 类型与生成语义，各层接口引用这些签名随拆分子 issue 推进。
-//! 语义已有（v2 事件携带 turn_id + session_id），此处补齐 epoch / attempt_id
+//! 执行事件使用独立的 attempt_id，控制面另保留 legacy turn_id
 //! 与四元组组合类型。
 
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,11 @@ impl AttemptId {
         Self(uuid::Uuid::now_v7().to_string())
     }
 
+    /// 非执行事件没有 Attempt，不生成一个占位 UUID。
+    pub fn absent() -> Self {
+        Self(String::new())
+    }
+
     /// 底层字符串。
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -172,7 +177,7 @@ impl AttemptIdentity {
 /// 会话内事件序号（session_seq）：同一 session 内单调递增。
 ///
 /// 事件契约（`docs/top-level.md` §9 事件契约）要求同 session 事件带单调序号，
-/// 用于 TUI 侧去重判定 `(session_id, turn_id, sequence)` 与事件排序。
+/// 用于 TUI 侧去重判定 `(session_id, attempt_id, session_seq)` 与事件排序。
 /// 首次事件为 [`SessionSeq::initial`]（1；0 保留给"未知/未分配"场景）。
 ///
 /// **不实现 `Default`**：与「禁止 `Default::default()` 伪装缺失身份」的
@@ -216,11 +221,11 @@ pub enum EventDeliveryClass {
 /// canonical 事件 envelope：跨 transport 统一承载事件身份。
 ///
 /// 契约源自 `2026-07-25-event-identity-diverges-across-dual-delivery-paths.md`：
-/// 身份字段（turn_id / agent_id / session_seq）由事件源或聚合层填充，**不**
+/// 身份字段（attempt_id / agent_id / session_seq）由事件源或聚合层填充，**不**
 /// 由各 mapper 临时补齐；`message_id` 可选但语义明确（缺失用 `None`，不伪装）。
 ///
 /// 本类型是 §9 层间接口签名的先行落位（伞形 PRD 未决项 5）：语义已有
-/// （v2 事件携带 turn_id + agent_id；session_id 由 Runtime 聚合时按 session 补打），
+/// （v2 事件携带 attempt_id + agent_id；session_id 由 Runtime 聚合时按 session 补打），
 /// 生产接线随 executor 拆分（L5）推进。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventEnvelope {
@@ -229,10 +234,10 @@ pub struct EventEnvelope {
     /// session 生命周期实例（epoch 不可复用，防迟到消息命中新 session）。
     pub session_epoch: SessionEpoch,
     /// 事件源 agent 的 turn 纽带（v2 事件强制携带）。
-    pub turn_id: String,
+    pub attempt_id: String,
     /// 事件源 agent（v2 事件强制携带；SubAgent 场景即 source_agent_id）。
     pub agent_id: String,
-    /// 同 session 单调序号（去重键 `(session_id, turn_id, sequence)` 的第三元）。
+    /// 同 session 单调序号（去重键 `(session_id, attempt_id, session_seq)` 的第三元）。
     pub session_seq: SessionSeq,
     /// 可选但语义明确的 message_id（v2 chunk 事件无 message 级身份时为 None）。
     pub message_id: Option<String>,
@@ -245,7 +250,7 @@ impl EventEnvelope {
     pub fn new(
         session_id: impl Into<String>,
         session_epoch: SessionEpoch,
-        turn_id: impl Into<String>,
+        attempt_id: impl Into<String>,
         agent_id: impl Into<String>,
         session_seq: SessionSeq,
         delivery_class: EventDeliveryClass,
@@ -253,7 +258,7 @@ impl EventEnvelope {
         Self {
             session_id: session_id.into(),
             session_epoch,
-            turn_id: turn_id.into(),
+            attempt_id: attempt_id.into(),
             agent_id: agent_id.into(),
             session_seq,
             message_id: None,

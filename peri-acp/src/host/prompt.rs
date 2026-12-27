@@ -21,17 +21,17 @@ use tracing::info;
 
 use peri_agent::session::exec::executor_helpers::CommandLookupFn;
 
-/// Final outcome of the in-process `_peri/turn` operation. Standard ACP prompts
+/// Final outcome of the in-process `_peri/attempt` operation. Standard ACP prompts
 /// acknowledge insertion and report completion separately through state updates.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TurnResult {
+pub struct AttemptResult {
     #[serde(flatten)]
     pub stop_reason: StopReason,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
 }
 
-impl TurnResult {
+impl AttemptResult {
     fn new(reason: executor::PromptStopReason, pending_tasks: u32) -> Self {
         let stop_reason = match reason {
             executor::PromptStopReason::Cancelled => StopReason::Cancelled,

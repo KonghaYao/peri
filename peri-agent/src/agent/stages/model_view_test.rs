@@ -153,7 +153,7 @@ async fn test_run_reason_renders_model_view_once_per_execution() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-scope");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone()).build();
     ctx.session.transcript.write().append(human("hello"));
 
@@ -195,7 +195,7 @@ async fn test_compact_check_and_reason_reuse_same_view() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-compact-check");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone()).build();
     ctx.session.transcript.write().append(human("hello"));
 
@@ -228,7 +228,7 @@ fn test_refresh_reports_growth_after_transcript_append() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-growth");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone()).build();
 
     assert!(
@@ -360,7 +360,7 @@ async fn test_full_compact_summary_request_holds_no_cached_view() {
     }
 
     let probe = Arc::new(SummarySlotProbe::default());
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_compact_llm(Arc::clone(&probe) as Arc<dyn Model>)
         .with_context_budget(ContextBudget::new(1_000))
@@ -425,7 +425,7 @@ async fn test_full_compact_summary_request_holds_no_cached_view() {
 async fn test_compact_skip_keeps_cached_view_for_reason() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-compact-skip");
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_context_budget(ContextBudget::new(200_000))
         .with_compact_config(CompactConfig::default())
@@ -490,7 +490,7 @@ async fn test_run_reason_releases_view_when_before_model_hook_fails() {
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
     let mut chain = crate::middleware::MiddlewareChain::new();
     chain.add(Box::new(FailingBeforeModel));
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_middleware_chain(Arc::new(chain))
         .build();
@@ -530,7 +530,7 @@ async fn test_run_reason_releases_view_when_before_model_hook_fails() {
 async fn test_run_reason_releases_view_when_preparation_is_cancelled() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-prepare-cancel");
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone()).build();
     ctx.session.transcript.write().append(human("hello"));
     ctx.session.turn.cancel_token.cancel();
@@ -565,7 +565,7 @@ async fn test_run_reason_releases_view_when_preparation_is_cancelled() {
 async fn test_micro_not_applied_keeps_cached_view_for_reason() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-micro-not-applied");
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     // 1_000 token 估算 / 1_200 窗口 ≈ 83%：越过 Micro 阈值，仍在 Full 阈值以下
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_context_budget(ContextBudget::new(1_200))
@@ -609,7 +609,7 @@ async fn test_micro_not_applied_keeps_cached_view_for_reason() {
 async fn test_shadow_mode_keeps_cached_view_for_reason() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-shadow-mode");
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     // 高压预算（超过 Full 阈值）：shadow 仍然只估算、不应用，也不得触发 Full 摘要
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_context_budget(ContextBudget::new(1_000))

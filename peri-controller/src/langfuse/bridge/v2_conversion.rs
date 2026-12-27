@@ -150,12 +150,12 @@ impl UnifiedLangfuseEvent {
             ObserveEvent::StageStarted {
                 agent_id,
                 stage,
-                turn_id,
+                attempt_id,
                 ..
             } => Some(UnifiedLangfuseEvent::StageStarted {
                 agent_id: agent_id.to_string(),
                 stage,
-                turn_id: turn_id.to_string(),
+                attempt_id: attempt_id.to_string(),
             }),
             ObserveEvent::StageEnded {
                 agent_id, status, ..
@@ -183,8 +183,8 @@ impl UnifiedLangfuseEvent {
                     text,
                 })
             }
-            ObserveEvent::TurnError { reason, .. } => {
-                Some(UnifiedLangfuseEvent::TurnError { reason })
+            ObserveEvent::AttemptError { reason, .. } => {
+                Some(UnifiedLangfuseEvent::AttemptError { reason })
             }
             // v2 SubagentStart/Stop → Unified（C4）：子 agent 生命周期事件直达
             ObserveEvent::SubagentStart {

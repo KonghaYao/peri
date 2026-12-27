@@ -100,18 +100,18 @@ pub(super) async fn build_and_execute_agent(
     let event_handler: Arc<dyn AgentEventHandler> =
         Arc::new(peri_acp_types::event::FnEventHandler({
             // v1 协议化载体直发（subagent 发射侧同步映射 / retry observer 等）
-            // 统一经 EventPublisher：无 turn_id/agent_id 身份的事件身份降级为空串
-            // （envelope 仅 ACP 内部使用，TUI 协议化映射不消费空身份字段）。
+            // 子事件以生产者的 execution 为准；主路径的重试事件沿用本次执行的身份。
             // v1 ExecutorEvent 中间态已退役（批 2「v1-retire」）：本 handler 是
             // ACP 协议序列化面的接收端，不承载 Agent 层业务发射。
             let publisher = Arc::clone(&ctx.event_publisher);
             let sid = session_id.to_string();
+            let attempt_id = ctx.attempt_id.clone();
             move |event: ExecutorEvent| {
                 let origin = event.child_origin();
                 let source = peri_acp_types::runtime::UnstampedEvent::new(
                     origin
-                        .map(|o| o.execution.turn_id.to_string())
-                        .unwrap_or_default(),
+                        .map_or(&attempt_id, |o| &o.execution.attempt_id)
+                        .to_string(),
                     origin
                         .map(|o| o.child_thread_id.clone())
                         .unwrap_or_default(),

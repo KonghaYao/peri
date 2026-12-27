@@ -82,7 +82,7 @@ async fn test_hidden_child_executor_restores_ancestor_and_own_flags_separately()
     );
     let inspected = session.clone();
     let stage_build: StageBuildFn = Arc::new(move |_| {
-        let turn = session.start_turn();
+        let turn = session.start_attempt();
         turn.cancel_token.cancel();
         let (bus, handles) = EventBus::new(Default::default());
         let context = StageContext::builder(turn, session.transcript(), session.queue().clone())

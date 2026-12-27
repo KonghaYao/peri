@@ -3,7 +3,7 @@
 //! 薄编排：唯一持有 `session_id -> SessionHandle` 映射；不持有 session 状态、
 //! 无持久态、无业务配置（状态在 Agent 层各 session 内，其余全部注入）。
 //!
-//! 事件聚合补打（§9 事件契约）：Agent 层事件携带 turn_id + agent_id；
+//! 事件聚合补打（§9 事件契约）：Agent 层事件携带 attempt_id + agent_id；
 //! session_id 由本层按 session 维度补打，session_seq 单调递增。
 //! Controller 通过 [`Runtime::stamp`] 为聚合事件补打身份。
 
@@ -64,7 +64,7 @@ impl EventClock {
         EventEnvelope {
             session_id: session_id.to_string(),
             session_epoch: self.epoch,
-            turn_id: event.turn_id.clone(),
+            attempt_id: event.attempt_id.clone(),
             agent_id: event.agent_id.clone(),
             session_seq: seq,
             message_id: event.message_id.clone(),

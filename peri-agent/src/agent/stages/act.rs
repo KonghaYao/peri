@@ -11,7 +11,7 @@ use crate::agent::stages::ActInput;
 use crate::agent::stages::ActOutput;
 use crate::error::AgentResult;
 
-/// emit TurnCompleted（迭代边界提交信号）：从 transcript 读快照，供成功/失败路径共用，
+/// emit StepCommitted（迭代边界提交信号）：从 transcript 读快照，供成功/失败路径共用，
 /// 保证 TUI committed 视图与 transcript 一致（S5.3：run_after_agent / dispatch_tools
 /// 失败时最终回答或工具结果可能已写入 transcript，必须提交迭代边界再传播错误）。
 async fn emit_turn_completed(ctx: &StageContext) {
@@ -19,8 +19,8 @@ async fn emit_turn_completed(ctx: &StageContext) {
     let outcome = ctx
         .runtime
         .event_bus
-        .emit_render_reliable(RenderEvent::TurnCompleted {
-            turn_id: ctx.turn_id(),
+        .emit_render_reliable(RenderEvent::StepCommitted {
+            attempt_id: ctx.attempt_id().clone(),
             agent_id: ctx.session.agent_id,
             steps: ctx.session.turn.current_step(),
             elapsed_secs: 0.0,
@@ -28,7 +28,7 @@ async fn emit_turn_completed(ctx: &StageContext) {
         })
         .await;
     if outcome == peri_acp_types::event_v2::EmitOutcome::Closed {
-        tracing::warn!(turn_id = %ctx.turn_id(), "TurnCompleted 接收端关闭；总线已记录需重同步");
+        tracing::warn!(attempt_id = %ctx.attempt_id(), "StepCommitted 接收端关闭；总线已记录需重同步");
     }
 }
 
@@ -38,7 +38,7 @@ fn emit_goal_snapshot(ctx: &StageContext) {
     };
     let goal = controller.snapshot();
     ctx.runtime.event_bus.emit_state(StateEvent::GoalSnapshot {
-        turn_id: ctx.turn_id(),
+        attempt_id: ctx.attempt_id().clone(),
         agent_id: ctx.session.agent_id,
         objective: goal.objective,
         status: goal.status,
@@ -121,7 +121,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
         None => (0, None),
     };
     ctx.runtime.event_bus.emit_state(StateEvent::StateSnapshot {
-        turn_id: ctx.turn_id(),
+        attempt_id: ctx.attempt_id().clone(),
         agent_id: ctx.session.agent_id,
         message_count,
         total_tokens,
@@ -148,7 +148,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
             Ok(outcome) => outcome,
             Err(e) => {
                 // 镜像修复（S5.3）：dispatch 失败（cancel / middleware 错误）时
-                // transcript 可能已含本轮消息（阶段 B 提交后），先 emit TurnCompleted
+                // transcript 可能已含本轮消息（阶段 B 提交后），先 emit StepCommitted
                 // 再传播错误，保持 TUI committed 视图与 transcript 一致。
                 emit_turn_completed(ctx).await;
                 emit_goal_snapshot(ctx);
@@ -158,14 +158,14 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
 
         tracing::debug!(tool_count = outcome.results.len(), "Act 阶段执行了工具调用");
 
-        // 迭代边界提交信号：emit TurnCompleted 携带 transcript 快照，让 TUI 同步规范状态
+        // 迭代边界提交信号：emit StepCommitted 携带 transcript 快照，让 TUI 同步规范状态
         // （避免下一次迭代文本渲染在本次工具调用之前）
         //
-        // 必须用 emit_render_reliable（而非 state 通道）——TurnCompleted 与同迭代的
+        // 必须用 emit_render_reliable（而非 state 通道）——StepCommitted 与同迭代的
         // TextChunk/ToolStarted/ToolEnded 共享 render_tx 通道，FIFO 保证顺序。
         // 若放到 state_tx 独立通道，TUI forwarder 的 biased select! 会优先消费
-        // 下一迭代的 TextChunk，把本轮 TurnCompleted 拖到后面，导致 partial 混合
-        // 两轮内容，渲染出"新文本在旧工具之前"的顺序错乱（详见 RenderEvent::TurnCompleted）。
+        // 下一迭代的 TextChunk，把本轮 StepCommitted 拖到后面，导致 partial 混合
+        // 两轮内容，渲染出"新文本在旧工具之前"的顺序错乱（详见 RenderEvent::StepCommitted）。
         emit_turn_completed(ctx).await;
         emit_goal_snapshot(ctx);
         if input.reasoning.stream_interruption.is_none() {
@@ -213,7 +213,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
         // 非流式时 emit TextChunk（流式由 LLM 适配器直接 emit）
         if !input.reasoning.streamed && !final_answer.trim().is_empty() {
             ctx.runtime.event_bus.emit_render(RenderEvent::TextChunk {
-                turn_id: ctx.turn_id(),
+                attempt_id: ctx.attempt_id().clone(),
                 agent_id: ctx.session.agent_id,
                 // 与写入 transcript 的消息 ID 对齐（ACP 标准 messageId 语义）
                 message_id: ai_msg_id,
@@ -255,7 +255,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
             match crate::agent::stages::middleware_runner::run_after_agent(ctx, output).await {
                 Ok(output) => output,
                 Err(e) => {
-                    // S5.3：最终回答已 append 到 transcript（:97），先 emit TurnCompleted
+                    // S5.3：最终回答已 append 到 transcript（:97），先 emit StepCommitted
                     // （从 transcript 读快照，RwLock 无死锁风险——append 已释放锁），
                     // 再传播错误，避免 TUI committed 视图与 transcript/持久化不一致。
                     emit_turn_completed(ctx).await;
@@ -264,7 +264,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
                 }
             };
 
-        // 迭代边界提交信号：emit TurnCompleted 携带 transcript 快照（含本轮最终回答）
+        // 迭代边界提交信号：emit StepCommitted 携带 transcript 快照（含本轮最终回答）
         //
         // 必须走可靠 render FIFO（详见上方工具路径注释），不能迁到独立 state 通道。
         emit_turn_completed(ctx).await;

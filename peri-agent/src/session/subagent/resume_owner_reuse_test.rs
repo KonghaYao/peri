@@ -67,7 +67,7 @@ async fn test_resume_suppresses_stop_intent_from_previous_execution() {
     );
     let previous_execution =
         Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None)
-            .start_turn()
+            .start_attempt()
             .execution_binding();
     let reminder = crate::session::producer_reminders::trusted_reminder(
         peri_acp_types::system_reminder::ReminderCategory::Lifecycle,
@@ -480,7 +480,7 @@ async fn test_resume_rejects_unconfirmed_settlement_with_specific_diagnostic() {
         None,
     );
     let execution = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None)
-        .start_turn()
+        .start_attempt()
         .execution_binding();
     owner
         .acquire(execution)

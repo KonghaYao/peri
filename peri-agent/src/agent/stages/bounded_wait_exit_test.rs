@@ -43,7 +43,7 @@ fn parked_context_on(
     let busy = std::sync::Arc::clone(&manager);
     let handoff_manager = std::sync::Arc::clone(&manager);
     StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -124,7 +124,7 @@ async fn test_idle_without_pending_work_does_not_park() {
     let wait = std::sync::Arc::clone(&bounded);
     let deadline = std::sync::Arc::clone(&bounded);
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

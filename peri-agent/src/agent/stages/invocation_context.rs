@@ -35,10 +35,9 @@ use crate::error::{AgentError, AgentResult};
 use crate::messages::{BaseMessage, MessageId};
 use crate::middleware::MiddlewareChain;
 use crate::session::queue::ProducerQueue;
-use crate::session::turn::TurnId;
 use crate::session::{MessageQueue, QueuedMessage};
 use crate::tools::{ContextUsage, InvocationOrigin, ToolCallId, ToolInvocationResolver};
-use peri_acp_types::identity::AgentId;
+use peri_acp_types::identity::{AgentId, AttemptId};
 use peri_acp_types::interaction::InteractionAttribution;
 use peri_acp_types::session::ExecutionBinding;
 use peri_acp_types::session_resources::SessionResources;
@@ -65,8 +64,8 @@ impl ModelTurnFacts {
         }
     }
 
-    pub(crate) fn turn_id(&self) -> TurnId {
-        self.binding.turn_id
+    pub(crate) fn attempt_id(&self) -> &AttemptId {
+        &self.binding.attempt_id
     }
 
     pub(crate) fn execution_binding(&self) -> ExecutionBinding {

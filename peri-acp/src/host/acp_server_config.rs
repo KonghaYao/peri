@@ -151,7 +151,7 @@ impl SessionState {
     /// 只读/不可执行 store 的视图态：可回放历史与占用，但没有任何执行环境。
     ///
     /// 这是独立的只读视图生命周期（设计 §3）：不注册可执行 runtime 的 MCP 池、
-    /// 不领取 AgentPool；`_peri/turn` 由 runtime 上的执行阻断返回 `-32017`。
+    /// 不领取 AgentPool；`_peri/attempt` 由 runtime 上的执行阻断返回 `-32017`。
     pub(crate) fn view_only(session_id: String, thread_id: String, cwd: String) -> Self {
         Self {
             session_id,
@@ -381,7 +381,7 @@ pub(crate) type PromptLocks = Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::
 
 /// Main ACP server loop. Accepts any `AcpTransport` (mpsc for TUI, stdio for IDE).
 ///
-/// `_peri/turn` is spawned into a background task so the loop stays
+/// `_peri/attempt` is spawned into a background task so the loop stays
 /// responsive to `session/cancel` and other incoming messages.
 ///
 /// **内部 AsyncContinuation**：spawn 一个 per-session coalesce 的 continuation

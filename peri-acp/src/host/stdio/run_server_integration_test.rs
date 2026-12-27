@@ -361,6 +361,9 @@ async fn create_bound_thread_fixture(cfg: &AcpServerConfig, session_id: &str, cw
 
 // ── 测试 ──────────────────────────────────────────────────────────────────
 
+#[path = "attempt_wire_test.rs"]
+mod attempt_wire_tests;
+
 /// host task scope 已关闭时，prompt request 仍必须收到一次 terminal error response。
 #[tokio::test]
 async fn test_rejected_prompt_task_returns_terminal_error() {
@@ -379,7 +382,7 @@ async fn test_rejected_prompt_task_returns_terminal_error() {
         &json!({
             "jsonrpc": "2.0",
             "id": "prompt-rejected",
-            "method": "_peri/turn",
+            "method": "_peri/attempt",
             "params": { "sessionId": "missing", "message":{"role":"user","content":""} }
         })
         .to_string(),
@@ -495,7 +498,7 @@ async fn test_initialize_and_session_new_over_stdio_transport() {
         .expect("server task 不应 panic");
 }
 
-/// `_peri/turn` wire 形态（stdio `PromptRequest`：`prompt` 块数组）在统一
+/// `_peri/attempt` wire 形态（stdio `PromptRequest`：`prompt` 块数组）在统一
 /// 路径下可用：未知 session → -32602 error envelope；响应后随一条
 /// `session/update`（SessionInfoUpdate）收尾（与 TUI 路径同款通知序列）。
 #[tokio::test]
@@ -512,7 +515,7 @@ async fn test_prompt_wire_shape_unknown_session_returns_error() {
         &json!({
             "jsonrpc": "2.0",
             "id": 7,
-            "method": "_peri/turn",
+            "method": "_peri/attempt",
             "params": {
                 "sessionId": "no-such-session",
                 "message":{"role":"user","content":"hi"}

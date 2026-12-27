@@ -6,7 +6,7 @@ use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::tasks::BgRegistryEvent;
 use serde::{Deserialize, Serialize};
 
-pub const AGENT_ACTIVITY_SCHEMA_VERSION: u32 = 1;
+pub const AGENT_ACTIVITY_SCHEMA_VERSION: u32 = peri_acp_types::peri_caps::PERI_EVENT_SCHEMA;
 const LABEL_MAX_BYTES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,7 +19,7 @@ pub enum AgentActivityKind {
     LlmRetry,
     Workflow,
     Rewind,
-    Turn,
+    Attempt,
     Agent,
     System,
     Oauth,
@@ -225,8 +225,8 @@ pub fn map_agent_activity(event: &ExecutorEvent) -> Option<AgentActivityWire> {
             item
         }
         ExecutorEvent::RewindCompleted { .. } => AgentActivityWire::new(K::Rewind, S::Completed),
-        ExecutorEvent::TurnSuspended { turn_id, .. } => {
-            AgentActivityWire::new(K::Turn, S::Suspended).correlated("turn", turn_id)
+        ExecutorEvent::AttemptSuspended { attempt_id, .. } => {
+            AgentActivityWire::new(K::Attempt, S::Suspended).correlated("attempt", attempt_id)
         }
         ExecutorEvent::AgentExecutionFailed { message: _ } => {
             AgentActivityWire::new(K::Agent, S::Failed)
@@ -291,7 +291,7 @@ pub fn map_agent_activity(event: &ExecutorEvent) -> Option<AgentActivityWire> {
         | ExecutorEvent::ToolEnd { .. }
         | ExecutorEvent::SystemReminder { .. }
         | ExecutorEvent::StateSnapshot(_)
-        | ExecutorEvent::TurnCommitted { .. }
+        | ExecutorEvent::StepCommitted { .. }
         | ExecutorEvent::StateSnapshotMeta { .. }
         | ExecutorEvent::GoalSnapshot { .. }
         | ExecutorEvent::MessageAdded(_)
@@ -301,8 +301,8 @@ pub fn map_agent_activity(event: &ExecutorEvent) -> Option<AgentActivityWire> {
         | ExecutorEvent::TodoUpdate(_)
         | ExecutorEvent::BgToolStep { .. }
         | ExecutorEvent::SessionStarted { .. }
-        | ExecutorEvent::TurnStarted { .. }
-        | ExecutorEvent::TurnEnded { .. }
+        | ExecutorEvent::AttemptStarted { .. }
+        | ExecutorEvent::AttemptEnded { .. }
         | ExecutorEvent::MiddlewareStarted { .. }
         | ExecutorEvent::MiddlewareEnded { .. }
         // 命令反馈经 peri/agent_event 通道送达 TUI 通知条，不写 agent_activity
@@ -472,7 +472,7 @@ mod tests {
         };
         let completed = map_agent_activity(&event).unwrap();
         let started = map_agent_activity(&ExecutorEvent::CompactStarted {
-            turn_id: "raw-turn".into(),
+            attempt_id: "raw-turn".into(),
             agent_id: "raw-agent".into(),
             step: 2,
             strategy: CompactStrategy::Smart,

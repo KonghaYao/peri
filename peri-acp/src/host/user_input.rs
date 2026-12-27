@@ -95,11 +95,12 @@ pub(super) async fn publish_run_started(
     session_id: &str,
     mailbox: &UserInputMailbox,
     ticket: &UserInputRunTicket,
+    notifications: &super::execution::ExecutionNotifications,
     cfg: &AcpServerConfig,
     transport: &Arc<dyn AcpTransport>,
 ) -> Result<(), AcpError> {
     let event = mailbox
-        .run_started_event(ticket)
+        .run_started_event(ticket, notifications.attempt_id.clone())
         .ok_or_else(|| AcpError::new(-32800, "user input attempt superseded"))?;
     let mut subscriber = cfg.controller.subscribe();
     let (bus, handles) = EventBus::new(EventBusConfig::default());
@@ -128,7 +129,12 @@ pub(super) async fn publish_run_started(
                             Arc::clone(transport),
                             cfg.session_manager.caps_registry(),
                         )
-                        .push_user_input_started(session_id, generation, request_id)
+                        .push_user_input_started(
+                            session_id,
+                            &generation,
+                            &request_id,
+                            notifications.run_kind,
+                        )
                         .await;
                     }
                 }
@@ -329,6 +335,7 @@ pub(super) fn schedule_mailbox(
                     mailbox.fail_reserved(&ticket);
                     if !run.terminal_delivered.load(Ordering::Acquire) {
                         TransportEventSink::new(Arc::clone(&transport), cfg.session_manager.caps_registry())
+                            .with_pending_continuation(super::pending_continuation::PendingContinuationProbe::new(&sessions, &cfg))
                             .push_done(&sid, "error", Some(&ticket.id)).await;
                     }
                     tracing::warn!(session_id = %sid, code = error.code, "user input execution failed");

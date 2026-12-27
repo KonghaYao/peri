@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import * as Y from "yjs";
 import { ChatDocument } from "../src/view/chat-document";
+import { readSessionView } from "../src/view/session-view";
+import { decodeAgentEvent, object } from "../src/state/protocol";
 import type { JsonRpcNotification } from "../src/transport/types";
 
 // These envelopes follow the serialization in peri-acp/src/session/event_sink.rs
@@ -40,6 +42,28 @@ function assistant(docs: ChatDocument): Y.Map<unknown> {
 }
 
 describe("Peri ACP wire aggregation", () => {
+  test("schema 2 接收 StepCommitted 和 AttemptSuspended，保留视图键", () => {
+    const docs = new ChatDocument();
+    const attemptId = crypto.randomUUID();
+    const snapshot = { messages: [], steps: 3 };
+    const suspended = { attempt_id: attemptId, agent_id: "agent-1" };
+    const running = update("state_update", { state: "running" });
+    docs.accept({ ...running, params: { ...object(running.params), _meta: {
+      "peri.runKind": "continuation", "peri.requestId": "wire-request", "peri.generation": "g",
+    } } });
+    expect(session(docs).get("pendingRequestId")).toBe("wire-request");
+    expect(session(docs).get("activeRequestId")).toBeUndefined();
+    expect(decodeAgentEvent({ type: "step_committed", value: snapshot })).toMatchObject({ value: snapshot });
+    expect(decodeAgentEvent({ type: ["turn", "committed"].join("_"), value: snapshot })).toBeNull();
+    expect(decodeAgentEvent({ type: ["turn", "suspended"].join("_"), value: suspended })).toBeNull();
+    expect(decodeAgentEvent({ type: "attempt_suspended", value: { agent_id: "agent-1" } })).toBeNull();
+    expect(decodeAgentEvent({ type: "step_committed", value: { messages: [] } })).toBeNull();
+    expect(decodeAgentEvent({ type: "step_committed", value: { messages: [], steps: -1 } })).toBeNull();
+    docs.accept(agentEvent("step_committed", snapshot));
+    docs.accept(agentEvent("attempt_suspended", suspended));
+    expect(readSessionView(docs.chat, docs.session).session.suspendedTurnId).toBe(attemptId);
+  });
+
   test("background snapshot restores tasks and a later snapshot repairs a revision gap", () => {
     const docs = new ChatDocument();
     docs.accept(unstable("bg-task-snapshot", {

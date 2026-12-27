@@ -413,7 +413,7 @@ async fn smart_flag_uses_the_same_admission_conclusion() {
 #[test]
 fn deferred_end_event_keeps_a_serializable_contract() {
     let event = crate::agent::events_v2::ObserveEvent::CompactEnded {
-        turn_id: peri_acp_types::session::TurnId::new(),
+        attempt_id: peri_acp_types::identity::AttemptId::new(),
         agent_id: peri_acp_types::identity::AgentId::new(),
         step: 3,
         strategy: CompactStrategy::Micro,

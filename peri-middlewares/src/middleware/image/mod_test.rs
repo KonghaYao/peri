@@ -126,7 +126,7 @@ async fn test_image_later_input_reaches_model_after_micro_compact() {
         )],
     )));
     let mut ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -171,7 +171,7 @@ async fn test_image_later_input_reaches_model_after_micro_compact() {
         "循环应正常完成：{result:?}"
     );
     let mut next_context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -237,7 +237,7 @@ async fn image_replacement_reaches_transcript_with_the_original_message_id() {
     )));
     session.transcript().write().append(original.clone());
     let mut ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -301,7 +301,7 @@ async fn test_image_batch_prepares_first_input_and_never_reloads_history() {
         ));
     }
     let mut ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -378,7 +378,7 @@ async fn test_image_explicit_empty_batch_does_not_fall_back_to_history() {
     );
     session.transcript().write().append(original.clone());
     let mut ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

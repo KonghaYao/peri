@@ -3,7 +3,7 @@ use std::sync::Arc;
 use peri_agent::agent::events::{
     CompactStrategy, CompactTrigger, MiddlewareHook, Stage, StageStatus,
 };
-use peri_agent::agent::events_v2::TurnErrorReason;
+use peri_agent::agent::events_v2::AttemptErrorReason;
 use peri_agent::messages::BaseMessage;
 use peri_agent::tools::ToolDefinition;
 use peri_model::TokenUsage;
@@ -12,8 +12,8 @@ use peri_model::TokenUsage;
 
 /// 统一 Langfuse 追踪事件（v1 ExecutorEvent + v2 RenderEvent/ObserveEvent 的并集）。
 ///
-/// 所有变体均为 Langfuse tracer 有明确映射的事件。无映射的事件（如 TurnStarted、
-/// TurnEnded 等）不在此枚举中，其转换方法返回 `None`。
+/// 所有变体均为 Langfuse tracer 有明确映射的事件。无映射的事件（如 AttemptStarted、
+/// AttemptEnded 等）不在此枚举中，其转换方法返回 `None`。
 #[derive(Debug, Clone)]
 pub enum UnifiedLangfuseEvent {
     /// LLM 调用开始
@@ -97,7 +97,7 @@ pub enum UnifiedLangfuseEvent {
     StageStarted {
         agent_id: String,
         stage: Stage,
-        turn_id: String,
+        attempt_id: String,
     },
     /// ReAct Stage 结束（v2 only）
     StageEnded {
@@ -116,7 +116,7 @@ pub enum UnifiedLangfuseEvent {
     /// AI 推理内容块（v2 only）
     AiReasoningChunk { agent_id: String, text: String },
     /// Turn 错误（v2 only）：仅传递稳定的分类，绝不进入原始错误正文。
-    TurnError { reason: TurnErrorReason },
+    AttemptError { reason: AttemptErrorReason },
     /// 会话开始（v1 only）
     SessionStarted { frozen_summary: serde_json::Value },
     /// 中间件开始（v1 only）

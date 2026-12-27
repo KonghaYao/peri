@@ -9,7 +9,7 @@ use crate::langfuse::tracer::LangfuseTracer;
 use langfuse_client::types::ObservationLevel;
 use langfuse_client::{GenerationBody, IngestionEvent};
 use peri_acp_types::command::PromptStopReason;
-use peri_acp_types::session::{ExecutionFailure, TurnTelemetryOutcome};
+use peri_acp_types::session::{AttemptTelemetryOutcome, ExecutionFailure};
 use peri_agent::agent::events::StageStatus;
 
 pub(super) struct GenerationFallbackStatus<'generation> {
@@ -19,38 +19,38 @@ pub(super) struct GenerationFallbackStatus<'generation> {
 }
 
 impl<'generation> GenerationFallbackStatus<'generation> {
-    pub(super) fn for_outcome(outcome: &'generation TurnTelemetryOutcome) -> Self {
+    pub(super) fn for_outcome(outcome: &'generation AttemptTelemetryOutcome) -> Self {
         match outcome {
-            TurnTelemetryOutcome::Failed { failure } => GenerationFallbackStatus {
+            AttemptTelemetryOutcome::Failed { failure } => GenerationFallbackStatus {
                 error_class: crate::langfuse::tracer::turn_error::failure_error_class(failure),
                 level: ObservationLevel::Error,
                 failure: Some(failure.as_ref()),
             },
-            TurnTelemetryOutcome::Stopped {
+            AttemptTelemetryOutcome::Stopped {
                 reason: PromptStopReason::Cancelled,
             } => GenerationFallbackStatus {
                 error_class: "cancelled".to_string(),
                 level: ObservationLevel::Warning,
                 failure: None,
             },
-            TurnTelemetryOutcome::Stopped {
+            AttemptTelemetryOutcome::Stopped {
                 reason: PromptStopReason::MaxTokens,
             } => GenerationFallbackStatus {
                 error_class: "max_tokens".to_string(),
                 level: ObservationLevel::Warning,
                 failure: None,
             },
-            TurnTelemetryOutcome::Stopped {
+            AttemptTelemetryOutcome::Stopped {
                 reason: PromptStopReason::MaxTurnRequests,
             } => GenerationFallbackStatus {
                 error_class: "max_iterations".to_string(),
                 level: ObservationLevel::Warning,
                 failure: None,
             },
-            TurnTelemetryOutcome::Stopped {
+            AttemptTelemetryOutcome::Stopped {
                 reason: PromptStopReason::EndTurn,
             }
-            | TurnTelemetryOutcome::Completed => GenerationFallbackStatus {
+            | AttemptTelemetryOutcome::Completed => GenerationFallbackStatus {
                 error_class: "lifecycle_incomplete".to_string(),
                 level: ObservationLevel::Error,
                 failure: None,

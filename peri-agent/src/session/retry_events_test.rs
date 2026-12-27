@@ -72,7 +72,7 @@ fn retry_and_interruption_warn_without_handler_keep_execution_identity() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let turn = Arc::new(crate::session::TurnContext::new(
+    let turn = Arc::new(crate::session::AttemptContext::new(
         Arc::from("/tmp/retry-diagnostic"),
         Arc::new(tokio_util::sync::CancellationToken::new()),
     ));
@@ -96,6 +96,6 @@ fn retry_and_interruption_warn_without_handler_keep_execution_identity() {
         ] {
             assert!(line.contains(fact), "missing {fact}: {line}");
         }
-        assert!(line.contains(&turn.turn_id().to_string()));
+        assert!(line.contains(&turn.attempt_id().to_string()));
     }
 }

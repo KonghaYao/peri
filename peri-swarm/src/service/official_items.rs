@@ -4,7 +4,7 @@ use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
 
 use super::{resolve_window_after, turn_at_cursor, user_opens_turn, TURN_LOOKBACK_LIMIT};
 use crate::domain::official_item::{
-    map_group, GroupClass, ItemGroup, OfficialItemPage, OfficialSessionItem, TurnContext,
+    map_group, GroupClass, ItemGroup, ItemTurn, OfficialItemPage, OfficialSessionItem,
 };
 use crate::domain::{
     turn_id_for_item, ErrorCode, ErrorKind, ItemKind, ItemOrder, ItemPage, ItemView, ItemsWindow,
@@ -121,7 +121,7 @@ pub(crate) async fn turn_item_page(
                 return selection.finish();
             }
             has_output |= group.class == GroupClass::CompleteAssistant;
-            let context = TurnContext {
+            let context = ItemTurn {
                 id: turn_id,
                 status: Some(turn.status),
             };
@@ -428,7 +428,7 @@ async fn project_items(
         };
         if let Some(item) = map_group(
             &group,
-            Some(TurnContext {
+            Some(ItemTurn {
                 id: turn_id,
                 status,
             }),

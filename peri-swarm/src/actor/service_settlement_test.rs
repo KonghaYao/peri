@@ -105,7 +105,7 @@ async fn shutdown_settles_the_inflight_turn() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    host_request(&fixture.server, "_peri/turn").await;
+    host_request(&fixture.server, "_peri/attempt").await;
 
     let reports = fixture
         .service
@@ -152,7 +152,7 @@ async fn shutdown_writes_a_retained_terminal_before_settling_as_host_exited() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    let (prompt, params) = host_request(&fixture.server, "_peri/turn").await;
+    let (prompt, params) = host_request(&fixture.server, "_peri/attempt").await;
     let request_id = params["requestId"]
         .as_str()
         .expect("prompt names its turn request")

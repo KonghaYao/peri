@@ -157,6 +157,7 @@ export class Session {
                 capabilities: {
                     "peri.userInputQueue": true,
                     "peri.agentEvent": true,
+                    "peri.eventSchema": 2,
                     "peri.sessionWorkspaceV1": true,
                     "peri.replay": true,
                     "peri.tokenStats": true,

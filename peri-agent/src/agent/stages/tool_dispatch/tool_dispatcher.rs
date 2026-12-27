@@ -62,10 +62,10 @@ pub(super) fn emit_settled_tool_render(
     result: &ToolResult,
     origin_message_id: crate::messages::MessageId,
 ) {
-    let turn_id = ctx.turn_id();
+    let attempt_id = ctx.attempt_id();
     let agent_id = ctx.session.agent_id;
     ctx.runtime.event_bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
@@ -76,7 +76,7 @@ pub(super) fn emit_settled_tool_render(
     });
     ctx.runtime.event_bus.emit_render(RenderEvent::ToolEnded {
         images: Vec::new(),
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
@@ -93,7 +93,7 @@ pub async fn dispatch_tools(
     catalog: &Arc<SessionToolCatalogSnapshot>,
     cancel: &CancellationToken,
 ) -> AgentResult<DispatchOutcome> {
-    let turn_id = ctx.turn_id();
+    let attempt_id = ctx.attempt_id();
     let agent_id = ctx.session.agent_id;
 
     let tc_reqs: Vec<ToolCallRequest> = reasoning
@@ -110,7 +110,7 @@ pub async fn dispatch_tools(
     // emit AI 工具前文本（非流式；流式由 LLM 适配器通过 StreamingContext emit）
     if !reasoning.streamed && !reasoning.thought.trim().is_empty() {
         ctx.runtime.event_bus.emit_render(RenderEvent::TextChunk {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id,
             // 与 ai_msg（随后写入 transcript）的 ID 对齐（ACP 标准 messageId 语义）
             message_id: ai_msg_id,

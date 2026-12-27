@@ -9,11 +9,11 @@ use crate::langfuse::session_like::LangfuseSessionLike;
 use crate::langfuse::tracer::LangfuseTracer;
 use parking_lot::Mutex;
 use peri_acp_types::identity::AgentId;
-use peri_acp_types::session::TurnTelemetryOutcome;
+use peri_acp_types::identity::AttemptId;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_agent::agent::events_v2::ObserveEvent;
 use peri_agent::agent::LangfuseBridgeLike;
 use peri_agent::messages::BaseMessage;
-use peri_agent::session::turn::TurnId;
 use peri_agent::tools::ToolDefinition;
 use peri_config::observability::LangfuseCompression;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ async fn observe_start_reuses_snapshot_and_fallback_keeps_messages_and_tools() {
         "tools": &tools,
     }));
     let event = ObserveEvent::LlmCallStart {
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id,
         step: 0,
         messages: Arc::clone(&messages),
@@ -58,7 +58,9 @@ async fn observe_start_reuses_snapshot_and_fallback_keeps_messages_and_tools() {
     bridge.process_observe_event(&event);
     // 冻结后到发布前，遥测必须持有原文 Arc（跨事件保留）；此处无 await，worker 尚未收敛。
     assert_eq!(Arc::strong_count(&messages), 3);
-    let end = tracer.lock().on_turn_end(TurnTelemetryOutcome::Completed);
+    let end = tracer
+        .lock()
+        .on_turn_end(AttemptTelemetryOutcome::Completed);
     end.await
         .expect("the end fixture result is required for this assertion");
     // 发布后原文 Arc 必须释放，且 generation 仍拿到完整的 fallback messages/tools 字节。
@@ -85,10 +87,10 @@ async fn observe_raw_request_supersedes_snapshot_for_completed_generation() {
         "provider".to_string(),
         Some(agent_id.to_string()),
     );
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
     let messages = Arc::new(vec![BaseMessage::human("fallback")]);
     let start = ObserveEvent::LlmCallStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 0,
         messages: Arc::clone(&messages),
@@ -103,13 +105,13 @@ async fn observe_raw_request_supersedes_snapshot_for_completed_generation() {
     bridge.process_observe_event(&start);
     assert_eq!(Arc::strong_count(&messages), 3);
     bridge.process_observe_event(&ObserveEvent::LlmRequestPayload {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 0,
         body: Arc::new(raw.clone()),
     });
     bridge.process_observe_event(&ObserveEvent::LlmCallEnd {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 0,
         model: "provider-model".to_string(),
@@ -117,7 +119,9 @@ async fn observe_raw_request_supersedes_snapshot_for_completed_generation() {
         usage: Some(peri_model::TokenUsage::new(0, 0)),
         request_id: None,
     });
-    let end = tracer.lock().on_turn_end(TurnTelemetryOutcome::Completed);
+    let end = tracer
+        .lock()
+        .on_turn_end(AttemptTelemetryOutcome::Completed);
     end.await
         .expect("the end fixture result is required for this assertion");
     // 请求体取代 fallback 后，本轮收敛完成即不得继续保留 fallback 原文 Arc。

@@ -448,7 +448,7 @@ fn make_bridge_harness() -> BridgeHarness {
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(CompletionCounter(completions.clone())));
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -597,7 +597,7 @@ fn make_context(
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(CompletionCounter(completions.clone())));
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

@@ -1,6 +1,27 @@
 use super::PeriCaps;
 
 #[test]
+fn event_schema_parses_only_integers_and_echoes_only_with_an_event_channel() {
+    let parse = |meta: serde_json::Value| PeriCaps::from_client_meta(meta.as_object().unwrap());
+    for invalid in [json!("2"), json!(2.0), json!(2.5), json!(null), json!(-2)] {
+        let caps = parse(json!({"peri.agentEvent": true, "peri.eventSchema": invalid}));
+        assert_eq!(caps.event_schema, None);
+        assert!(!caps.to_agent_meta().contains_key("peri.eventSchema"));
+    }
+    let wrong_version = parse(json!({"peri.agentEvent": true, "peri.eventSchema": 1}));
+    assert_eq!(wrong_version.event_schema, Some(1));
+    assert!(!wrong_version
+        .to_agent_meta()
+        .contains_key("peri.eventSchema"));
+    let schema_only = parse(json!({"peri.eventSchema": 2}));
+    assert_eq!(schema_only.event_schema, Some(2));
+    assert!(!schema_only.to_agent_meta().contains_key("peri.eventSchema"));
+    let negotiated = parse(json!({"peri.agentActivity": true, "peri.eventSchema": 2}));
+    assert_eq!(negotiated.to_agent_meta()["peri.eventSchema"], 2);
+    assert_eq!(PeriCaps::all_enabled().event_schema, Some(2));
+}
+
+#[test]
 fn test_session_workspace_v1_requires_explicit_negotiation() {
     for value in [
         serde_json::json!({}),

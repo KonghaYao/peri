@@ -321,7 +321,7 @@ async fn make_case(
             }
         }
     }
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let summary = Arc::new(SummaryModel {
         failure,
         calls: AtomicUsize::new(0),

@@ -144,7 +144,7 @@ async fn run_script_with_observer(
     chain.add(Box::new(CompletionCounter(completions.clone())));
     let (bus, mut handles) = EventBus::new(Default::default());
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

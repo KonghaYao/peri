@@ -3,7 +3,7 @@
 //! 流程：catalog → before_model → 最终压力检查 → snapshot → LlmCallStart →
 //!       LLM.generate_reasoning（与 cancel 竞争）→ LlmCallEnd → after_model
 
-use crate::agent::events_v2::{ObserveEvent, TurnErrorReason};
+use crate::agent::events_v2::{AttemptErrorReason, ObserveEvent};
 use crate::agent::react::{Reasoning, StreamingContext};
 
 use crate::agent::stages::ReasonInput;
@@ -28,7 +28,7 @@ pub(super) async fn run_reason_with_admission(
 ) -> AgentResult<ControlFlow<Vec<MessageId>, ReasonOutput>> {
     let ctx = &input.context;
     let step = ctx.session.turn.current_step();
-    let turn_id = ctx.turn_id();
+    let attempt_id = ctx.attempt_id();
     let agent_id = ctx.session.agent_id;
 
     tracing::trace!(step, has_tool_calls = input.has_tool_calls, "Reason 阶段");
@@ -186,10 +186,10 @@ pub(super) async fn run_reason_with_admission(
 
     // 构造 StreamingContext：LLM 适配器（AgentModelBridge）在流式解析过程中
     // 直接 emit v2 RenderEvent/ObserveEvent（v1 ExecutorEvent 流式中间态已退役，
-    // v1 兼容映射仅保留在 ACP 协议序列化面）。身份（turn_id/agent_id）随上下文注入。
+    // v1 兼容映射仅保留在 ACP 协议序列化面）。身份（attempt_id/agent_id）随上下文注入。
     let streaming = Some(StreamingContext {
         event_bus: std::sync::Arc::clone(&ctx.runtime.event_bus),
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         cancel: tokio_util::sync::CancellationToken::clone(&ctx.session.turn.cancel_token),
         call_context: ctx.model_call_context("reason", format!("reason:{step}")),
@@ -231,8 +231,8 @@ pub(super) async fn run_reason_with_admission(
         None
     };
     let receipt = ctx.session.async_result_mailbox.capture_request(
-        format!("{}:{step}", ctx.session.turn.execution_binding().attempt_id),
-        format!("{turn_id}:{step}"),
+        format!("{}:{step}", ctx.attempt_id()),
+        format!("{}:{step}", ctx.session.turn.turn_id()),
         &included,
     );
 
@@ -241,7 +241,7 @@ pub(super) async fn run_reason_with_admission(
     ctx.runtime
         .event_bus
         .emit_observe(ObserveEvent::LlmCallStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id,
             step,
             messages: messages_snapshot.clone(),
@@ -281,7 +281,7 @@ pub(super) async fn run_reason_with_admission(
             ctx.runtime
                 .event_bus
                 .emit_observe(ObserveEvent::LlmCallEnd {
-                    turn_id,
+                    attempt_id: attempt_id.clone(),
                     agent_id,
                     step,
                     model: ctx.runtime.llm.model_name(),
@@ -290,23 +290,25 @@ pub(super) async fn run_reason_with_admission(
                     usage: None,
                     request_id: None,
                 });
-            // TurnError：通知 TUI 显示错误 SystemNote（v2_bridge → AgentExecutionFailed → 红色消息）
+            // AttemptError：通知 TUI 显示错误 SystemNote（v2_bridge → AgentExecutionFailed → 红色消息）
             // S1.3：LLM 内部自报 cancel（model_bridge.rs is_cancelled → Err(Interrupted)，
             // 外层 biased select 的 cancel 分支未必抢先，微竞态可达）必须映射为
             // Interrupted，不能吞成 LlmFailure（遥测分类错误）。
             let reason = match &e {
                 AgentError::LlmHttpError { .. }
                 | AgentError::LlmError(..)
-                | AgentError::ModelError(..) => TurnErrorReason::LlmFailure,
-                AgentError::Interrupted => TurnErrorReason::Interrupted,
-                _ => TurnErrorReason::LlmFailure,
+                | AgentError::ModelError(..) => AttemptErrorReason::LlmFailure,
+                AgentError::Interrupted => AttemptErrorReason::Interrupted,
+                _ => AttemptErrorReason::LlmFailure,
             };
-            ctx.runtime.event_bus.emit_observe(ObserveEvent::TurnError {
-                turn_id,
-                agent_id,
-                reason,
-                message: e.to_string(),
-            });
+            ctx.runtime
+                .event_bus
+                .emit_observe(ObserveEvent::AttemptError {
+                    attempt_id: attempt_id.clone(),
+                    agent_id,
+                    reason,
+                    message: e.to_string(),
+                });
             // 通过 middleware chain 触发 on_error
             let _ = crate::agent::stages::middleware_runner::run_on_error(ctx, &e).await;
             return Err(e);
@@ -319,7 +321,7 @@ pub(super) async fn run_reason_with_admission(
         ctx.runtime
             .event_bus
             .emit_observe(ObserveEvent::LlmRequestPayload {
-                turn_id,
+                attempt_id: attempt_id.clone(),
                 agent_id,
                 step,
                 body: std::sync::Arc::new(body),
@@ -371,7 +373,7 @@ pub(super) async fn run_reason_with_admission(
     ctx.runtime
         .event_bus
         .emit_observe(ObserveEvent::LlmCallEnd {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id,
             step,
             model: reasoning.model.clone(),

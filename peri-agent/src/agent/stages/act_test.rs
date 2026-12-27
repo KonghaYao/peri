@@ -14,16 +14,16 @@ fn make_context() -> StageContext {
     let cwd: Arc<str> = Arc::from("/tmp/test");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
-/// 构造带 EventHandles 的 StageContext（测试可订阅 render 事件断言 TurnCompleted）
+/// 构造带 EventHandles 的 StageContext（测试可订阅 render 事件断言 StepCommitted）
 fn make_context_with_handles() -> (StageContext, EventHandles) {
     let cwd: Arc<str> = Arc::from("/tmp/test");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, handles) = EventBus::new(Default::default());
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_event_bus(Arc::new(bus))
@@ -31,7 +31,7 @@ fn make_context_with_handles() -> (StageContext, EventHandles) {
     (ctx, handles)
 }
 
-/// after_agent 恒失败的测试中间件（S5.3：验证失败路径仍 emit TurnCompleted）
+/// after_agent 恒失败的测试中间件（S5.3：验证失败路径仍 emit StepCommitted）
 struct FailingAfterAgentMiddleware;
 
 #[async_trait::async_trait]
@@ -111,14 +111,14 @@ async fn test_act_with_tool_calls_dispatches() {
     );
 }
 
-/// S5.3：run_after_agent 失败时仍必须 emit TurnCompleted——
+/// S5.3：run_after_agent 失败时仍必须 emit StepCommitted——
 /// 最终回答已 append 到 transcript，TUI committed 视图必须与 transcript 一致。
 #[tokio::test]
 async fn test_act_after_agent_failure_emits_turn_completed() {
     let cwd: Arc<str> = Arc::from("/tmp/test");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = EventBus::new(Default::default());
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(FailingAfterAgentMiddleware));
@@ -138,24 +138,24 @@ async fn test_act_after_agent_failure_emits_turn_completed() {
     .await;
     assert!(result.is_err(), "run_after_agent 失败应传播错误");
 
-    // TurnCompleted 必须已 emit，且快照包含已 append 的最终回答
+    // StepCommitted 必须已 emit，且快照包含已 append 的最终回答
     let mut turn_completed = None;
     while let Some(ev) = handles.try_render() {
-        if let RenderEvent::TurnCompleted {
+        if let RenderEvent::StepCommitted {
             finalized_messages, ..
         } = ev
         {
             turn_completed = Some(finalized_messages);
         }
     }
-    let msgs = turn_completed.expect("run_after_agent 失败路径必须 emit TurnCompleted");
+    let msgs = turn_completed.expect("run_after_agent 失败路径必须 emit StepCommitted");
     assert!(
         msgs.iter().any(|m| m.content() == "final answer"),
-        "TurnCompleted 快照应包含已 append 的最终回答"
+        "StepCommitted 快照应包含已 append 的最终回答"
     );
 }
 
-/// S5.3 镜像：工具路径 cancel（dispatch_tools 失败）时仍必须 emit TurnCompleted。
+/// S5.3 镜像：工具路径 cancel（dispatch_tools 失败）时仍必须 emit StepCommitted。
 #[tokio::test]
 async fn test_act_tool_path_cancel_emits_turn_completed() {
     let (ctx, mut handles) = make_context_with_handles();
@@ -178,11 +178,11 @@ async fn test_act_tool_path_cancel_emits_turn_completed() {
 
     let mut found = false;
     while let Some(ev) = handles.try_render() {
-        if matches!(ev, RenderEvent::TurnCompleted { .. }) {
+        if matches!(ev, RenderEvent::StepCommitted { .. }) {
             found = true;
         }
     }
-    assert!(found, "工具路径 cancel 必须 emit TurnCompleted");
+    assert!(found, "工具路径 cancel 必须 emit StepCommitted");
 }
 
 #[tokio::test]
@@ -195,8 +195,8 @@ async fn turn_completed_waits_for_capacity_in_production_emitter() {
     ctx.runtime.event_bus = Arc::new(bus);
     ctx.runtime
         .event_bus
-        .emit_render(RenderEvent::TurnSuspended {
-            turn_id: ctx.turn_id(),
+        .emit_render(RenderEvent::AttemptSuspended {
+            attempt_id: ctx.attempt_id().clone(),
             agent_id: ctx.session.agent_id,
         });
     let send = crate::agent::stages::act::emit_turn_completed(&ctx);
@@ -218,7 +218,7 @@ async fn turn_completed_waits_for_capacity_in_production_emitter() {
         .expect("the timeout fixture result is required for this assertion");
     assert!(matches!(
         handles.try_render(),
-        Some(RenderEvent::TurnCompleted { .. })
+        Some(RenderEvent::StepCommitted { .. })
     ));
     assert!(!ctx.runtime.event_bus.health().dirty);
 }

@@ -139,7 +139,7 @@ pub(crate) enum GroupClass {
     Other,
 }
 
-pub(crate) struct TurnContext<'a> {
+pub(crate) struct ItemTurn<'a> {
     pub id: &'a str,
     pub status: Option<TurnStatus>,
 }
@@ -247,7 +247,7 @@ impl<'a> ItemGroup<'a> {
 
 pub(crate) fn map_group(
     group: &ItemGroup<'_>,
-    context: Option<TurnContext<'_>>,
+    context: Option<ItemTurn<'_>>,
 ) -> Option<OfficialSessionItem> {
     let context = context?;
     let row = group.selected;

@@ -151,7 +151,7 @@ impl ServerLoop<'_> {
     }
 
     pub(super) async fn spawn_prompt(&self, id: RequestId, params: Value) {
-        let diagnostics = ResponseDiagnostics::new(id, "_peri/turn", &params);
+        let diagnostics = ResponseDiagnostics::new(id, "_peri/attempt", &params);
         let sessions = self.sessions;
         let transport = self.transport;
         let prompt_locks = self.prompt_locks;

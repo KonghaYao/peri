@@ -634,6 +634,7 @@ impl AcpChild {
         if response.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
             return Err(ChildError::Local("ACP v2 is required".to_owned()));
         }
+        validate_event_schema(&response)?;
         if response
             .pointer("/capabilities/_meta/peri.extensions")
             .and_then(Value::as_bool)
@@ -646,13 +647,13 @@ impl AcpChild {
         Ok(())
     }
 
-    /// Run one `_peri/turn` turn. `request_id` is echoed by the host in
+    /// Run one `_peri/attempt`. `request_id` is echoed by the host in
     /// an idle `session/update`, which is what binds the SSE terminal to this call.
     pub async fn prompt(&self, text: &str, request_id: &str) -> Result<PromptReply, ChildError> {
         let response = self
             .client
             .send_request(
-                "_peri/turn",
+                "_peri/attempt",
                 json!({
                     "sessionId": self.session_id,
                     "requestId": request_id,
@@ -680,7 +681,7 @@ impl AcpChild {
             request_id,
             stop_reason = ?stop_reason,
             pending_tasks,
-            "_peri/turn replied"
+            "_peri/attempt replied"
         );
         Ok(PromptReply {
             stop_reason,
@@ -921,3 +922,15 @@ const READ_COALESCE: Duration = Duration::from_millis(60);
 #[cfg(test)]
 #[path = "runtime_test.rs"]
 mod tests;
+
+fn validate_event_schema(response: &Value) -> Result<(), ChildError> {
+    use peri_acp_types::peri_caps::{PERI_EVENT_SCHEMA, PERI_EVENT_SCHEMA_KEY};
+    if response["capabilities"]["_meta"][PERI_EVENT_SCHEMA_KEY].as_u64()
+        != Some(u64::from(PERI_EVENT_SCHEMA))
+    {
+        return Err(ChildError::Local(
+            "unsupported_peri_event_schema; supported: [2]".into(),
+        ));
+    }
+    Ok(())
+}

@@ -426,7 +426,7 @@ impl Controller {
                 let mut envelope = EventEnvelope::new(
                     session_id.to_string(),
                     peri_acp_types::identity::SessionEpoch::initial(),
-                    source.turn_id.clone(),
+                    source.attempt_id.clone(),
                     source.agent_id.clone(),
                     peri_acp_types::identity::SessionSeq::initial(),
                     source.delivery_class,

@@ -1,5 +1,7 @@
 //! Client capabilities that affect stdio routing.
 
+use peri_acp_types::peri_caps::{PERI_EVENT_SCHEMA, PERI_EVENT_SCHEMA_KEY};
+use peri_acp_types::PeriCaps;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -7,16 +9,28 @@ pub(super) struct ClientCapabilities {
     pub elicitation_form: bool,
     pub elicitation_url: bool,
     pub extensions: bool,
+    pub event_schema_two: bool,
+    pub agent_event: bool,
+    pub agent_activity: bool,
+    pub user_input_queue: bool,
 }
 
 impl ClientCapabilities {
     pub(super) fn capture(params: &Value) -> Self {
         let capabilities = &params["capabilities"];
         let elicitation = &capabilities["elicitation"];
+        let caps = capabilities["_meta"]
+            .as_object()
+            .map(PeriCaps::from_client_meta)
+            .unwrap_or_default();
         Self {
             elicitation_form: elicitation["form"].is_object(),
             elicitation_url: elicitation["url"].is_object(),
             extensions: capabilities["_meta"]["peri.extensions"] == true,
+            event_schema_two: caps.uses_event_schema_two(),
+            agent_event: caps.agent_event,
+            agent_activity: caps.agent_activity,
+            user_input_queue: caps.user_input_queue,
         }
     }
 
@@ -24,16 +38,31 @@ impl ClientCapabilities {
     /// dispatch. Only publish the intersection with the negotiated wire surface.
     pub(super) fn negotiate(&mut self, response: &mut Value) {
         self.extensions &= response["capabilities"]["_meta"]["peri.extensions"] == true;
-        if self.extensions {
-            if let Some(meta) = response
-                .pointer_mut("/capabilities/_meta")
-                .and_then(Value::as_object_mut)
-            {
-                meta.retain(|name, _| name == "peri.mcpApps" || supports_meta(name));
-            }
-        } else {
-            if let Some(capabilities) = response["capabilities"].as_object_mut() {
-                capabilities.remove("_meta");
+        self.event_schema_two &= response["capabilities"]["_meta"][PERI_EVENT_SCHEMA_KEY].as_u64()
+            == Some(u64::from(PERI_EVENT_SCHEMA));
+        self.agent_event &=
+            self.event_schema_two && response["capabilities"]["_meta"]["peri.agentEvent"] == true;
+        self.agent_activity &= self.event_schema_two
+            && response["capabilities"]["_meta"]["peri.agentActivity"] == true;
+        self.user_input_queue &= self.event_schema_two
+            && response["capabilities"]["_meta"]["peri.userInputQueue"] == true;
+        if let Some(meta) = response
+            .pointer_mut("/capabilities/_meta")
+            .and_then(Value::as_object_mut)
+        {
+            meta.retain(|name, _| match name.as_str() {
+                PERI_EVENT_SCHEMA_KEY => self.event_schema_two,
+                "peri.agentEvent" => self.agent_event,
+                "peri.agentActivity" => self.agent_activity,
+                "peri.userInputQueue" => self.user_input_queue,
+                _ => self.extensions && (name == "peri.mcpApps" || supports_meta(name)),
+            });
+        }
+        if !self.extensions {
+            if !self.event_schema_two {
+                if let Some(capabilities) = response["capabilities"].as_object_mut() {
+                    capabilities.remove("_meta");
+                }
             }
             if let Some(mcp) = response
                 .pointer_mut("/capabilities/session/mcp")
@@ -67,8 +96,16 @@ impl ClientCapabilities {
 /// Only negotiate the Peri capabilities backed by the stdio method and
 /// notification tables. In particular, the in-process history window suppresses
 /// ordinary replay and requires additional body and child browsing methods.
+pub(super) fn is_event_meta(name: &str) -> bool {
+    matches!(
+        name,
+        PERI_EVENT_SCHEMA_KEY | "peri.agentEvent" | "peri.agentActivity" | "peri.userInputQueue"
+    )
+}
+
 pub(super) fn supports_meta(name: &str) -> bool {
     !name.starts_with("peri.")
+        || is_event_meta(name)
         || matches!(
             name,
             "peri.extensions"
@@ -76,11 +113,9 @@ pub(super) fn supports_meta(name: &str) -> bool {
                 | "peri.usageCoverage"
                 | "peri.skillNames"
                 | "peri.replay"
-                | "peri.agentEvent"
                 | "peri.unstableEvent"
                 | "peri.planEntryActiveForm"
                 | "peri.systemReminder"
-                | "peri.userInputQueue"
                 | "peri.userInputQueue.toolBoundary"
                 | "peri.userInputQueue.pluginSelections"
                 | "peri.sessionWorkspaceV1"

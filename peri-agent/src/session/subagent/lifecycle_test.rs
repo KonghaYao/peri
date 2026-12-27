@@ -28,7 +28,7 @@ async fn ordinary_history_flush_failure_is_an_execution_error() {
     );
     assert!(session.transcript().read().has_persistence_failure());
 }
-use crate::session::turn::TurnId;
+use peri_acp_types::identity::AttemptId;
 
 /// [回归测试] 取消正在 drain 的 owner 时不能 detach forwarder，随后发布成功 Stop。
 #[tokio::test(flavor = "current_thread")]
@@ -117,16 +117,16 @@ async fn test_drain_subagent_events_abort_during_handler_does_not_publish_stop()
         dropped: Some(dropped_tx),
         stops: stops.clone(),
     });
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
     let agent_id = AgentId::new();
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "tail".into(),
     });
     bus.emit_observe(crate::session::subagent::v2_bridge::build_subagent_stop_v2(
-        turn_id,
+        attempt_id,
         Some(agent_id),
         agent_id,
         "fixture",

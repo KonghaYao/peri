@@ -11,7 +11,7 @@ use peri_agent::session::exec::executor::{FrozenRefresh, FrozenSessionData, Live
 use super::SharedSessions;
 use crate::session::frozen_snapshot::{decode_frozen_snapshot, encode_frozen_snapshot};
 
-struct TurnRefresh {
+struct AttemptRefresh {
     sessions: SharedSessions,
     session_id: String,
     thread: ThreadId,
@@ -25,7 +25,7 @@ struct TurnRefresh {
     /// 按原始字节串行化同一 turn 的刷新，避免重编码旧格式或带入热态限制。
     expected: tokio::sync::Mutex<FrozenSnapshotBytes>,
     /// 当前 turn 的共享热态句柄（链、Session、渲染闭包读取）。
-    turn_live: LiveFrozenSnapshot,
+    attempt_live: LiveFrozenSnapshot,
     /// 会话级热态句柄（workflow 执行器跨 turn 读取）。
     session_live: LiveFrozenSnapshot,
 }
@@ -57,9 +57,9 @@ pub(in crate::host) async fn attach(
     let Some((environment, expected)) = inputs else {
         return frozen;
     };
-    let turn_live = LiveFrozenSnapshot::default();
+    let attempt_live = LiveFrozenSnapshot::default();
     let session_live = environment.live_frozen();
-    let port = Arc::new(TurnRefresh {
+    let port = Arc::new(AttemptRefresh {
         sessions: sessions.clone(),
         session_id: id.to_owned(),
         thread,
@@ -74,17 +74,17 @@ pub(in crate::host) async fn attach(
             .as_ref()
             .map(|source| (source.capabilities, source.bare)),
         expected: tokio::sync::Mutex::new(expected),
-        turn_live: turn_live.clone(),
+        attempt_live: attempt_live.clone(),
         session_live,
     });
-    frozen = frozen.with_live_snapshot(turn_live);
+    frozen = frozen.with_live_snapshot(attempt_live);
     frozen.refresh = Some(FrozenRefresh(Arc::new(move || {
         Box::pin(port.clone().publish())
     })));
     frozen
 }
 
-impl TurnRefresh {
+impl AttemptRefresh {
     async fn publish(self: Arc<Self>) -> Result<FrozenSessionData, String> {
         let mut expected = self.expected.lock().await;
         let current = |state: &crate::host::SessionState| {
@@ -161,7 +161,7 @@ impl TurnRefresh {
         let state = live_update_target(&mut states, &self.session_id, self.generation)?;
         state.frozen = Some(live.clone());
         state.frozen_bytes = Some(next);
-        self.turn_live.set(live.clone());
+        self.attempt_live.set(live.clone());
         self.session_live.set(live.clone());
         Ok(live)
     }

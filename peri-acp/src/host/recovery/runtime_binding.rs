@@ -23,20 +23,29 @@ pub(super) enum RecoveryTaskTerminal {
 /// 冷恢复的中间线程只结算一次。先保留原提醒，最后一个直属子任务提交终态和
 /// 结果消息后，现有 MQ 监听器会再次检查；此时即使任务运行登记尚未移除也能放行。
 pub(crate) async fn waiting_for_child_results(cfg: &AcpServerConfig, session_id: &str) -> bool {
-    let Some((thread, children)) =
-        cfg.session_manager
-            .get_session(session_id)
-            .and_then(|runtime| {
-                let slot = runtime.recovery_parent.lock();
-                slot.as_ref()
-                    .filter(|delivery| !delivery.children.is_empty())
-                    .map(|delivery| (runtime.thread_id.clone(), delivery.children.clone()))
-            })
-    else {
+    has_pending_child_results(
+        &cfg.session_manager,
+        cfg.session_resources.as_ref(),
+        session_id,
+    )
+    .await
+}
+
+pub(crate) async fn has_pending_child_results(
+    manager: &crate::session::SessionManager,
+    resources: &dyn peri_acp_types::session_resources::SessionResources,
+    session_id: &str,
+) -> bool {
+    let Some((thread, children)) = manager.get_session(session_id).and_then(|runtime| {
+        let slot = runtime.recovery_parent.lock();
+        slot.as_ref()
+            .filter(|delivery| !delivery.children.is_empty())
+            .map(|delivery| (runtime.thread_id.clone(), delivery.children.clone()))
+    }) else {
         return false;
     };
     for child in children.iter() {
-        let meta = match cfg.session_resources.load_session_meta(child).await {
+        let meta = match resources.load_session_meta(child).await {
             Ok(meta) => meta,
             Err(error) => {
                 tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
@@ -47,8 +56,7 @@ pub(crate) async fn waiting_for_child_results(cfg: &AcpServerConfig, session_id:
         // 历史父链防止同根改投造成互等；已改投其他线程的结果不归本次恢复。
         if meta.parent_thread_id.as_ref() != Some(&thread)
             || meta.agent_status.is_terminal()
-            || (meta.work_state != WorkState::Working
-                && !cfg.session_manager.thread_has_runtime(child))
+            || (meta.work_state != WorkState::Working && !manager.thread_has_runtime(child))
         {
             continue;
         }

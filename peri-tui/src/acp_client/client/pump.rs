@@ -306,7 +306,7 @@ impl AcpTuiClient {
                         // Ordinary running updates also follow interactive responses.
                         if live_root_state
                             && params["update"]["state"] == "running"
-                            && let Some(run_kind @ ("execution" | "queued")) =
+                            && let Some(run_kind @ ("execution" | "queued" | "continuation")) =
                                 nonempty_string(params.pointer("/_meta/peri.runKind"))
                             && let Some(generation) =
                                 nonempty_string(params.pointer("/_meta/peri.generation"))

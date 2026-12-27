@@ -213,7 +213,7 @@ fn make_recording_cancelled_stage(
             sbr.frozen_session.v2_frozen().clone(),
             None,
         );
-        let turn = session.start_turn();
+        let turn = session.start_attempt();
         turn.cancel_token.cancel();
         let (bus, handles) = EventBus::new(Default::default());
         let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
@@ -254,6 +254,7 @@ fn make_session_context(session_id: &str) -> SessionContext {
         auto_classifier_factory: None,
         subagent_llm_factory: None,
         session_id: session_id.to_string(),
+        attempt_id: peri_acp_types::identity::AttemptId::new(),
         user_input_mailbox: None,
         async_result_mailbox: None,
         pending_compact: None,
@@ -766,7 +767,7 @@ async fn test_run_session_loop_intercept_inject_enters_agent_pipeline() {
         *build_calls
             .lock()
             .expect("build calls lock mutex must remain unpoisoned throughout the test") += 1;
-        let turn = session_for_build.start_turn();
+        let turn = session_for_build.start_attempt();
         turn.cancel_token.cancel(); // 首轮 is_cancelled() → 立即 Interrupted
         let (bus, handles) = EventBus::new(Default::default());
         let ctx = StageContext::builder(
@@ -909,7 +910,7 @@ async fn test_main_agent_history_is_seeded_as_compactable_own_region() {
     let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
     let inspected_session = Arc::clone(&session);
     let stage_build: StageBuildFn = Arc::new(move |_sbr| {
-        let turn = session.start_turn();
+        let turn = session.start_attempt();
         turn.cancel_token.cancel();
         let (bus, handles) = EventBus::new(Default::default());
         let context = StageContext::builder(turn, session.transcript(), session.queue().clone())

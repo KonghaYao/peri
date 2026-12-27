@@ -10,7 +10,7 @@
 //! One [`SessionRuntime`] owns one [`AcpChild`] and its [`ItemLog`]. Turn
 //! admission is serialized per session through that generation's gate so that:
 //!
-//! - an idle `mode=turn` input runs `_peri/turn` and awaits its reply;
+//! - an idle `mode=turn` input runs `_peri/attempt` and awaits its reply;
 //! - an input submitted while a turn is running goes through the host's
 //!   user-input queue (`session/input/enqueue` → `session/input/dispatch`) and
 //!   is appended to the running turn;
@@ -21,7 +21,7 @@
 //! The last point is why `session/cancel` is sent **untargeted**: the host only
 //! honors a targeted cancel for queue-managed attempts
 //! (`UserInputMailbox::stop_matching` requires `active.managed`), while a root
-//! `_peri/turn` registers an external, unmanaged attempt. Binding is
+//! `_peri/attempt` registers an external, unmanaged attempt. Binding is
 //! therefore enforced here — the running turn holds the slot, a new turn needs
 //! the slot to be empty, and cancel waits for the slot to leave its turn.
 
@@ -828,7 +828,7 @@ impl AcpSwarmService {
         }
     }
 
-    /// Run one `_peri/turn` turn and await its reply.
+    /// Run one `_peri/attempt` turn and await its reply.
     /// Read one `_peri/history/read` page from the host. Paging never mutates
     /// `swarm_items` and never starts a turn.
     pub async fn load_history(

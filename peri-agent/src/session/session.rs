@@ -1,9 +1,9 @@
 //! Session state, ownership and construction.
 
 use super::{
-    async_result_mailbox, subagent, user_input_mailbox, Arc, CronOwner, FrozenContext,
-    MessageQueue, MessageTranscript, RwLock, SessionConfig, SessionInbox, SessionStore, ThreadId,
-    TurnContext,
+    async_result_mailbox, subagent, user_input_mailbox, Arc, AttemptContext, CronOwner,
+    FrozenContext, MessageQueue, MessageTranscript, RwLock, SessionConfig, SessionInbox,
+    SessionStore, ThreadId,
 };
 use std::fmt::{self, Debug, Formatter};
 
@@ -294,11 +294,22 @@ impl Session {
         &self.config
     }
 
-    /// 启动新 turn — 创建 TurnContext
+    /// 启动新 turn — 创建 AttemptContext
     ///
     /// 共享 cwd 和 cancel token，turn 内 step 从 0 开始。
-    pub fn start_turn(&self) -> TurnContext {
-        TurnContext::new(self.store.cwd.clone(), self.config.cancel_token.clone())
+    pub fn start_attempt(&self) -> AttemptContext {
+        AttemptContext::new(self.store.cwd.clone(), self.config.cancel_token.clone())
+    }
+
+    pub fn start_attempt_with_id(
+        &self,
+        attempt_id: peri_acp_types::identity::AttemptId,
+    ) -> AttemptContext {
+        AttemptContext::new_with_attempt_id(
+            self.store.cwd.clone(),
+            self.config.cancel_token.clone(),
+            attempt_id,
+        )
     }
 
     /// Session-level inbox（await-wake wrapper）。

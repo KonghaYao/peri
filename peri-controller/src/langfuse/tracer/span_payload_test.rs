@@ -22,7 +22,7 @@ fn test_text_chunks_produce_no_langfuse_events() {
         );
         assert!(
             UnifiedLangfuseEvent::from_render_event(RenderEvent::TextChunk {
-                turn_id: peri_acp_types::session::TurnId::new(),
+                attempt_id: peri_acp_types::identity::AttemptId::new(),
                 agent_id: peri_acp_types::identity::AgentId::new(),
                 message_id: peri_acp_types::messages::MessageId::new(),
                 chunk: chunk.to_string(),
@@ -40,7 +40,7 @@ async fn test_generation_output_remains_complete_after_text_chunks() {
     t.on_turn_start("turn_1");
     t.on_llm_start("main", 0, &[], &[]);
     t.on_llm_end("main", 0, "gpt-4", "openai", "Hello World", None, None);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -66,7 +66,7 @@ async fn test_llm_generation_emits_events() {
     t.on_turn_start("turn_1");
     t.on_llm_start("main", 0, &[], &[]);
     t.on_llm_end("main", 0, "gpt-4", "openai", "response", None, None);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -96,7 +96,7 @@ async fn test_llm_generation_completion_start_from_reasoning() {
     t.on_ai_reasoning_chunk("main", "think");
     std::thread::sleep(std::time::Duration::from_millis(2));
     t.on_llm_end("main", 0, "gpt-4", "openai", "answer", None, None);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -134,7 +134,7 @@ async fn test_llm_generation_completion_start_unavailable_without_reasoning() {
     t.on_turn_start("turn_1");
     t.on_llm_start("main", 0, &[], &[]);
     t.on_llm_end("main", 0, "gpt-4", "openai", "answer", None, None);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -175,7 +175,7 @@ async fn test_llm_error_preserves_status_message() {
         None,
         None,
     );
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -201,11 +201,19 @@ async fn test_llm_error_preserves_status_message() {
 }
 
 #[tokio::test]
-async fn test_turn_error_reason_is_safe_in_error_span() {
-    let (mut t, session) = make_tracer(0.0);
-    t.on_turn_start("turn_1");
-    t.on_turn_error(peri_agent::agent::events_v2::TurnErrorReason::LlmFailure);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Failed {
+async fn tracer_receives_host_attempt_id_and_metadata_uses_attempt_id_not_trace_id() {
+    let (template, session) = make_tracer(0.0);
+    let host_attempt = peri_acp_types::identity::AttemptId::new();
+    let execution = peri_acp_types::session::ExecutionBinding {
+        turn_id: peri_acp_types::session::TurnId::new(),
+        attempt_id: host_attempt.clone(),
+    };
+    let mut t = LangfuseTracer::new_with_attempt_id(
+        session.clone(), template.session_id, host_attempt, template.config,
+    );
+    t.on_turn_start("test input");
+    t.on_turn_error(peri_agent::agent::events_v2::AttemptErrorReason::LlmFailure);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Failed {
         failure: Box::new(peri_acp_types::session::ExecutionFailure {
             kind: peri_acp_types::session::ExecutionFailureKind::Llm,
             public_message: "LLM failure".to_string(),
@@ -242,6 +250,13 @@ async fn test_turn_error_reason_is_safe_in_error_span() {
             .and_then(|metadata| metadata.get("error_schema_version")),
         Some(&serde_json::json!(3))
     );
+    let metadata = error_span.metadata.as_ref().expect("错误观测必须带 metadata");
+    assert_eq!(metadata["attempt_id"], execution.attempt_id.as_str());
+    assert_ne!(metadata["attempt_id"], execution.turn_id.to_string());
+    assert_ne!(metadata["attempt_id"], "wire-request");
+    assert_ne!(metadata["attempt_id"], t.trace_id.as_str());
+    assert!(metadata.get(["turn", "id"].join("_")).is_none());
+    assert_eq!(uuid::Uuid::parse_str(&t.trace_id).unwrap().get_version_num(), 7);
     assert!(!format!("{error_span:?}").contains("sentinel-secret"));
 }
 
@@ -253,7 +268,7 @@ async fn test_llm_retry_accumulates_metadata() {
     t.on_llm_retrying("main", 0, 1, 3, 500, "timeout");
     t.on_llm_retrying("main", 0, 2, 3, 1000, "timeout");
     t.on_llm_end("main", 0, "gpt-4", "openai", "response", None, None);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -291,7 +306,7 @@ async fn test_middleware_start_and_end() {
     // 微小延迟确保 duration > 0（MiddlewareSpan 条件上报）
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     t.on_middleware_end(&mw_handle, StageStatus::Done, None);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -333,7 +348,7 @@ async fn test_compact_lifecycle() {
         full_escalation_reason: None,
         outcome: Some("done".to_string()),
     });
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -402,7 +417,7 @@ async fn test_full_compact_span_name() {
         full_escalation_reason: None,
         outcome: None,
     });
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -433,7 +448,7 @@ async fn test_workflow_span_carries_plan_input() {
     t.on_turn_start("turn_1");
     t.on_stage_start(Stage::Act, "turn_1");
     t.on_workflow_start("wf-1", "my test plan");
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 

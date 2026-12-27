@@ -12,11 +12,11 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::events_v2::EventBus;
 use crate::messages::BaseMessage;
 use crate::messages::MessageContent;
-use crate::session::turn::TurnId;
 use crate::tools::BaseTool;
 use crate::tools::ToolExecutionEvidence;
 use crate::tools::ToolExecutionStatus;
 use crate::tools::ToolOutput;
+use peri_acp_types::identity::AttemptId;
 
 /// Agent 输入
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,7 +266,7 @@ impl Reasoning {
 
 /// 流式输出上下文，由 Reason 阶段注入到 ReactLLM。
 ///
-/// 承载 v2 事件总线与身份（turn_id / agent_id）：LLM 适配器在流式解析过程中
+/// 承载 v2 事件总线与身份（attempt_id / agent_id）：LLM 适配器在流式解析过程中
 /// 直接 emit v2 `RenderEvent`（TextChunk / ThinkingChunk）与 `ObserveEvent`
 /// （AiReasoningChunk）。v1 `ExecutorEvent` 流式中间态已退役（v1 兼容映射仅
 /// 保留在 ACP 协议序列化面，`peri-acp-types::event_v2::*_event_to_executor`）。
@@ -275,7 +275,7 @@ pub struct StreamingContext {
     /// v2 事件总线（发射点：流式增量直接 emit RenderEvent/ObserveEvent）
     pub event_bus: Arc<EventBus>,
     /// 当前 turn（v2 事件强制身份字段）
-    pub turn_id: TurnId,
+    pub attempt_id: AttemptId,
     /// 当前 agent（v2 事件强制身份字段）
     pub agent_id: AgentId,
     /// 取消令牌：bridge 将其传入底层 Model stream。

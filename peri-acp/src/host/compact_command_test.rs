@@ -84,7 +84,7 @@ async fn run_manual_compact(ctx: SessionContext, sessions: SharedSessions) -> se
                 assert_eq!(params["sessionId"], ctx.session_id);
                 assert_eq!(
                     params["update"]["stopReason"], response["stopReason"],
-                    "done 通知与 TurnResult 必须表达同一终态"
+                    "done 通知与 AttemptResult 必须表达同一终态"
                 );
                 break;
             }

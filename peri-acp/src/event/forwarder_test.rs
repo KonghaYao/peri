@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::event_v2::{EventBus, EventBusConfig, ObserveEvent, RenderEvent};
 use peri_acp_types::identity::AgentId;
-use peri_acp_types::session::TurnId;
+use peri_acp_types::identity::AttemptId;
 use peri_controller::langfuse::bridge::LangfuseBridge;
 use peri_controller::langfuse::config::LangfuseConfig;
 use peri_controller::langfuse::fake_session::FakeLangfuseSession;
@@ -23,11 +23,14 @@ use crate::event;
 #[tokio::test]
 async fn test_suspended_then_resumed_output_remains_fifo_when_forwarder_is_delayed() {
     let (bus, handles) = EventBus::new(EventBusConfig::default());
-    let turn_id = peri_acp_types::session::TurnId::new();
+    let attempt_id = peri_acp_types::identity::AttemptId::new();
     let agent_id = AgentId::new();
-    bus.emit_render(RenderEvent::TurnSuspended { turn_id, agent_id });
+    bus.emit_render(RenderEvent::AttemptSuspended {
+        attempt_id: attempt_id.clone(),
+        agent_id,
+    });
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "resumed".into(),
@@ -42,7 +45,7 @@ async fn test_suspended_then_resumed_output_remains_fifo_when_forwarder_is_delay
         .unwrap()
         .unwrap();
     let events = events.lock();
-    assert!(matches!(&events[0], ExecutorEvent::TurnSuspended { .. }));
+    assert!(matches!(&events[0], ExecutorEvent::AttemptSuspended { .. }));
     assert!(matches!(&events[1], ExecutorEvent::TextChunk { chunk, .. } if chunk == "resumed"));
 }
 
@@ -91,7 +94,7 @@ async fn test_forwarder_branches_to_bridge_before_mapper() {
     );
 
     let (bus, handles) = EventBus::new(EventBusConfig::default());
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
     let collected: Arc<Mutex<Vec<ExecutorEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let collected_for_task = Arc::clone(&collected);
     event::spawn_eventbus_forwarder(
@@ -106,7 +109,7 @@ async fn test_forwarder_branches_to_bridge_before_mapper() {
 
     // ── render 层：TextChunk / ToolStarted / ToolEnded ──────────────────────
     bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         tool_call_id: "call_1".to_string(),
         name: "Read".to_string(),
@@ -115,14 +118,14 @@ async fn test_forwarder_branches_to_bridge_before_mapper() {
         origin_readable: None,
     });
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "hello".to_string(),
     });
     bus.emit_render(RenderEvent::ToolEnded {
         images: Vec::new(),
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         tool_call_id: "call_1".to_string(),
         name: "Read".to_string(),
@@ -133,14 +136,14 @@ async fn test_forwarder_branches_to_bridge_before_mapper() {
 
     // ── observe 层：LlmCallStart / LlmCallEnd（StageStarted 为 tracer-only）───
     bus.emit_observe(ObserveEvent::LlmCallStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         step: 0,
         messages: Arc::new(vec![]),
         tools: vec![],
     });
     bus.emit_observe(ObserveEvent::LlmCallEnd {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         step: 0,
         model: "test-model".to_string(),
@@ -216,7 +219,7 @@ async fn test_forwarder_branches_to_bridge_before_mapper() {
 #[tokio::test]
 async fn test_forwarder_without_bridge_keeps_mapper_path() {
     let (bus, handles) = EventBus::new(EventBusConfig::default());
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
     let agent_id = AgentId::new();
     let collected: Arc<Mutex<Vec<ExecutorEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let collected_for_task = Arc::clone(&collected);
@@ -227,7 +230,7 @@ async fn test_forwarder_without_bridge_keeps_mapper_path() {
     );
 
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "no-telemetry".to_string(),
@@ -262,7 +265,7 @@ async fn test_forwarder_stage_events_reach_bridge() {
     );
 
     let (bus, handles) = EventBus::new(EventBusConfig::default());
-    let turn_id = TurnId::new();
+    let attempt_id = AttemptId::new();
     let collected: Arc<Mutex<Vec<ExecutorEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let collected_for_task = Arc::clone(&collected);
     event::spawn_eventbus_forwarder(
@@ -276,7 +279,7 @@ async fn test_forwarder_stage_events_reach_bridge() {
 
     use peri_acp_types::event::{Stage, StageStatus};
     bus.emit_observe(ObserveEvent::StageStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         stage: Stage::Act,
     });
@@ -285,7 +288,7 @@ async fn test_forwarder_stage_events_reach_bridge() {
     // 故此处不断言 stage span 内容（bridge_test 同步 harness 已覆盖该语义），
     // 只验证 Stage 事件经 forwarder 到达 bridge 且不 panic、不污染协议化路径。
     bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         tool_call_id: "call_stage".to_string(),
         name: "Agent".to_string(),
@@ -294,7 +297,7 @@ async fn test_forwarder_stage_events_reach_bridge() {
         origin_readable: None,
     });
     bus.emit_observe(ObserveEvent::StageEnded {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id: main_id,
         stage: Stage::Act,
         status: StageStatus::Done,
@@ -320,7 +323,7 @@ async fn test_forwarder_stage_events_reach_bridge() {
 #[tokio::test]
 async fn test_forwarder_shares_snapshot_until_freeze_then_releases_it() {
     use peri_acp_types::messages::BaseMessage;
-    use peri_acp_types::session::TurnTelemetryOutcome;
+    use peri_acp_types::session::AttemptTelemetryOutcome;
     use peri_config::observability::LangfuseCompression;
     use peri_controller::langfuse::session::{LangfuseSession, LangfuseShutdownReport};
     use peri_controller::langfuse::session_like::LangfuseSessionLike;
@@ -367,7 +370,7 @@ async fn test_forwarder_shares_snapshot_until_freeze_then_releases_it() {
     let original = Arc::downgrade(&messages);
     let (bus, handles) = EventBus::new(EventBusConfig::default());
     bus.emit_observe(ObserveEvent::LlmCallStart {
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: main_id,
         step: 0,
         messages: Arc::clone(&messages),
@@ -387,7 +390,9 @@ async fn test_forwarder_shares_snapshot_until_freeze_then_releases_it() {
         Some(bridge),
     );
     forwarder.await.unwrap();
-    let end = tracer.lock().on_turn_end(TurnTelemetryOutcome::Completed);
+    let end = tracer
+        .lock()
+        .on_turn_end(AttemptTelemetryOutcome::Completed);
     end.await.unwrap();
     assert_eq!(
         session.flush().await.unwrap(),

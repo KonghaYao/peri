@@ -41,6 +41,7 @@ pub mod prelude {
     pub use crate::agent::events::AgentEventHandler;
     pub use crate::agent::events::ExecutorEvent;
     pub use crate::agent::events::FnEventHandler;
+    pub use crate::agent::events_v2::AttemptErrorReason;
     pub use crate::agent::events_v2::Event;
     pub use crate::agent::events_v2::EventBus;
     pub use crate::agent::events_v2::EventBusConfig;
@@ -48,7 +49,6 @@ pub mod prelude {
     pub use crate::agent::events_v2::ObserveEvent;
     pub use crate::agent::events_v2::RenderEvent;
     pub use crate::agent::events_v2::StateEvent;
-    pub use crate::agent::events_v2::TurnErrorReason;
     pub use crate::agent::react::AgentInput;
     pub use crate::agent::react::AgentOutput;
     pub use crate::agent::react::ReactLLM;
@@ -76,6 +76,7 @@ pub mod prelude {
     pub use crate::middleware::MetricsMiddleware;
     pub use crate::middleware::MiddlewareChain;
     pub use crate::middleware::NoopMiddleware;
+    pub use crate::session::AttemptContext;
     pub use crate::session::FrozenContext;
     pub use crate::session::FrozenContextBuilder;
     pub use crate::session::MessageKind;
@@ -89,7 +90,6 @@ pub mod prelude {
     pub use crate::session::SessionId;
     pub use crate::session::SessionStore;
     pub use crate::session::ThinkingConfig;
-    pub use crate::session::TurnContext;
     pub use crate::session::TurnId;
     pub use crate::tools::BaseTool;
     pub use crate::tools::ToolDefinition;

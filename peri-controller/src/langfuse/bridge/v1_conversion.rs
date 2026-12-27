@@ -159,19 +159,19 @@ impl UnifiedLangfuseEvent {
             }),
             // 无 Langfuse 映射的事件
             ExecutorEvent::TextChunk { .. }
-            | ExecutorEvent::TurnStarted { .. }
+            | ExecutorEvent::AttemptStarted { .. }
             | ExecutorEvent::UserInputRunStarted { .. }
             | ExecutorEvent::UserInputQueueChanged(_)
             | ExecutorEvent::UserInputDelivered { .. }
             | ExecutorEvent::GoalSnapshot { .. }
-            | ExecutorEvent::TurnEnded { .. }
+            | ExecutorEvent::AttemptEnded { .. }
             | ExecutorEvent::StateSnapshotMeta { .. }
             | ExecutorEvent::SubagentStarted { .. }
             | ExecutorEvent::SubagentStopped { .. }
             | ExecutorEvent::BackgroundTaskCompleted(_)
             | ExecutorEvent::MessageAdded(_)
             | ExecutorEvent::StateSnapshot(_)
-            | ExecutorEvent::TurnCommitted { .. }
+            | ExecutorEvent::StepCommitted { .. }
             | ExecutorEvent::AiReasoning { .. }
             | ExecutorEvent::ContextWarning { .. }
             | ExecutorEvent::RewindCompleted { .. }
@@ -179,7 +179,7 @@ impl UnifiedLangfuseEvent {
             | ExecutorEvent::BgToolStep { .. }
             | ExecutorEvent::WorkflowProgress(_)
             | ExecutorEvent::AgentExecutionFailed { .. }
-            | ExecutorEvent::TurnSuspended { .. }
+            | ExecutorEvent::AttemptSuspended { .. }
             | ExecutorEvent::SystemReminder { .. }
             | ExecutorEvent::SystemNotification { .. }
             | ExecutorEvent::OauthNeeded { .. }

@@ -49,7 +49,7 @@ pub(super) fn output_command(count: usize, tail: &str, exit_code: i32) -> String
 }
 
 pub(super) fn dispatch_context(cwd: &Path, tool: BashTool) -> DispatchFixture {
-    let turn = peri_agent::session::turn::TurnContext::new(
+    let turn = peri_agent::session::attempt::AttemptContext::new(
         Arc::from(cwd.to_string_lossy().into_owned()),
         Arc::new(CancellationToken::new()),
     );

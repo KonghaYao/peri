@@ -158,9 +158,9 @@ impl SessionHandle for MockHandle {
 }
 
 /// 构造未补打事件（默认 Critical 交付）。
-fn ev(turn_id: &str, agent_id: &str) -> UnstampedEvent {
+fn ev(attempt_id: &str, agent_id: &str) -> UnstampedEvent {
     UnstampedEvent {
-        turn_id: turn_id.to_string(),
+        attempt_id: attempt_id.to_string(),
         agent_id: agent_id.to_string(),
         message_id: None,
         delivery_class: EventDeliveryClass::Critical,
@@ -400,7 +400,7 @@ async fn publish_event_preserves_source_message_id_when_session_is_unregistered(
 
     let received = sub.recv().await.expect("event should reach subscribers");
     assert_eq!(received.envelope.message_id.as_deref(), Some("message-1"));
-    assert_eq!(received.envelope.turn_id, "turn-1");
+    assert_eq!(received.envelope.attempt_id, "turn-1");
     assert!(received.event.is_some(), "v1 payload 随订阅分支投递");
 }
 

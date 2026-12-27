@@ -67,7 +67,7 @@ pub enum CommitOutcome {
 impl HistoryWindow {
     /// 应用一次提交事实。旧 generation/structure 丢弃；同 checkpoint 幂等。
     ///
-    /// `DisplayCommitted`/`TurnCommitted` 不在本阶段消费：没有持久身份回执的
+    /// `DisplayCommitted`/`StepCommitted` 不在本阶段消费：没有持久身份回执的
     /// `current_turn` 不封印、不淘汰。
     pub fn apply_commit(&mut self, info: &HistoryCommitInfo) -> CommitOutcome {
         let Some(identity) = self.identity() else {

@@ -198,7 +198,7 @@ fn build_context(
     );
     *session.transcript().write() = transcript;
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

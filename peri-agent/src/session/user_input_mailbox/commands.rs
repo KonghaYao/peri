@@ -407,6 +407,13 @@ impl UserInputMailbox {
                 }
             }
             if !promoted.is_empty() {
+                // 只有标准 ACP prompt 使用 non-interrupting 派发。不能按连接推断，
+                // 同一 stdio 连接也可以派发普通队列输入。
+                for record in &mut state.records {
+                    if promoted.contains(&record.input_id) {
+                        record.direct_prompt = !may_interrupt;
+                    }
+                }
                 state.paused = false;
             }
             promoted

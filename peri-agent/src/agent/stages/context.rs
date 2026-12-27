@@ -11,8 +11,8 @@ use crate::agent::stages::SharedToolMap;
 use crate::agent::token::ContextBudget;
 use crate::messages::BaseMessage;
 use crate::middleware::chain::MiddlewareChain;
+use crate::session::attempt::AttemptContext;
 use crate::session::tool_catalog::SessionToolCatalog;
-use crate::session::turn::TurnContext;
 use crate::session::MessageQueue;
 use crate::session::MessageTranscript;
 use crate::tools::DirectToolInvocationResolver;
@@ -30,7 +30,7 @@ use std::sync::Arc;
 /// 会话级实体（生命周期 = 整个 Agent Session）
 #[derive(Clone)]
 pub struct SessionHandle {
-    pub turn: Arc<TurnContext>,
+    pub turn: Arc<AttemptContext>,
     pub transcript: Arc<RwLock<MessageTranscript>>,
     pub queue: MessageQueue,
     pub user_input_mailbox: Option<Arc<crate::session::user_input_mailbox::UserInputMailbox>>,
@@ -150,7 +150,7 @@ impl StageContext {
     #[cfg(test)]
     #[must_use]
     pub fn new(
-        turn: TurnContext,
+        turn: AttemptContext,
         transcript: Arc<RwLock<MessageTranscript>>,
         queue: MessageQueue,
     ) -> Self {
@@ -225,7 +225,7 @@ impl StageContext {
     /// 创建 builder（生产代码推荐路径）
     #[must_use]
     pub fn builder(
-        turn: TurnContext,
+        turn: AttemptContext,
         transcript: Arc<RwLock<MessageTranscript>>,
         queue: MessageQueue,
     ) -> StageContextBuilder {
@@ -286,10 +286,10 @@ impl StageContext {
         }
     }
 
-    /// 便捷访问：当前 turn_id
+    /// 便捷访问：当前 attempt_id
     #[must_use]
-    pub fn turn_id(&self) -> crate::session::turn::TurnId {
-        self.session.turn.turn_id()
+    pub fn attempt_id(&self) -> &peri_acp_types::identity::AttemptId {
+        self.session.turn.attempt_id()
     }
 
     /// 便捷访问：当前 cwd

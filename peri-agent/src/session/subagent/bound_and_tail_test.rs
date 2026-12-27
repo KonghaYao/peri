@@ -488,7 +488,7 @@ async fn subagent_start_uses_model_call_identity_for_spawn_and_resume() {
 struct TailPanicBridge {
     stops: Arc<std::sync::atomic::AtomicUsize>,
     panic_on_chunk: bool,
-    lifecycle_turns: Arc<parking_lot::Mutex<Vec<crate::session::turn::TurnId>>>,
+    lifecycle_turns: Arc<parking_lot::Mutex<Vec<peri_acp_types::identity::AttemptId>>>,
 }
 
 impl crate::agent::LangfuseBridgeLike for TailPanicBridge {
@@ -503,10 +503,10 @@ impl crate::agent::LangfuseBridgeLike for TailPanicBridge {
         }
     }
     fn process_observe_event(&self, event: &crate::agent::events_v2::ObserveEvent) {
-        if let crate::agent::events_v2::ObserveEvent::SubagentStart { turn_id, .. }
-        | crate::agent::events_v2::ObserveEvent::SubagentStop { turn_id, .. } = event
+        if let crate::agent::events_v2::ObserveEvent::SubagentStart { attempt_id, .. }
+        | crate::agent::events_v2::ObserveEvent::SubagentStop { attempt_id, .. } = event
         {
-            self.lifecycle_turns.lock().push(*turn_id);
+            self.lifecycle_turns.lock().push(attempt_id.clone());
         }
         if matches!(
             event,

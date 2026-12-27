@@ -37,13 +37,13 @@ pub enum AcpEvent {
     },
     /// 单次 ReAct 迭代提交信号（v2 路径专用）
     ///
-    /// v2 `RenderEvent::TurnCompleted` 携带 `finalized_messages` → 共享协议映射转为
-    /// `ExecutorEvent::TurnCommitted` → 本 DTO。TUI 据此调用
+    /// v2 `RenderEvent::StepCommitted` 携带 `finalized_messages` → 共享协议映射转为
+    /// `ExecutorEvent::StepCommitted` → 本 DTO。TUI 据此调用
     /// `MessagePipeline::commit_iteration(messages)` 同步规范状态。
     ///
     /// 与 `StateSnapshot` 区别：`StateSnapshot` 用于完整快照（如 compact 后），
-    /// `TurnCommitted` 用于每个 ReAct 迭代边界的高频提交（含工具路径与回答路径）。
-    TurnCommitted {
+    /// `StepCommitted` 用于每个 ReAct 迭代边界的高频提交（含工具路径与回答路径）。
+    StepCommitted {
         /// Message array (当前 transcript 的可见消息全量快照)
         messages: Vec<serde_json::Value>,
         /// 当前 ReAct 步数
@@ -79,11 +79,14 @@ pub enum AcpEvent {
     },
     /// Turn 已挂起等待异步事件（bg agent/cron/workflow）。
     ///
-    /// v2 `RenderEvent::TurnSuspended` → ExecutorEvent::TurnSuspended → 本 DTO。
+    /// v2 `RenderEvent::AttemptSuspended` → ExecutorEvent::AttemptSuspended → 本 DTO。
     /// TUI 收到后归档 current_turn、停止 loading spinner。
     ///
-    /// `turn_id` / `agent_id` 为 v2 事件透传的身份（v1 兼容层最小身份载体）。
-    TurnSuspended { turn_id: String, agent_id: String },
+    /// `attempt_id` / `agent_id` 为 v2 事件透传的身份（v1 兼容层最小身份载体）。
+    AttemptSuspended {
+        attempt_id: String,
+        agent_id: String,
+    },
     /// SubAgent started executing
     SubagentStarted {
         agent_name: String,

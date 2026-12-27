@@ -251,7 +251,7 @@ pub(super) async fn spawn_background_subagent(
                 reminder_cancel,
             )
         });
-        // context 将被 move 进 run_react_loop，turn_id 提前提取（Start/Stop emit 用）
+        // context 将被 move 进 run_react_loop，attempt_id 提前提取（Start/Stop emit 用）
         let execution_turn = v2_ctx.context.session.turn.clone();
         let event_stream = peri_acp_types::event::ChildEventStream::new(
             child_thread_id_for_task.clone(),
@@ -310,7 +310,7 @@ pub(super) async fn spawn_background_subagent(
         }
         crate::session::subagent::emit_subagent_start_v2(
             &event_bus_for_emit,
-            execution_turn.turn_id(),
+            execution_turn.attempt_id().clone(),
             parent_agent_id,
             subagent_agent_id,
             &agent_name_for_task,
@@ -320,7 +320,7 @@ pub(super) async fn spawn_background_subagent(
         crate::session::subagent::v2_bridge::forward_subagent_start_v1(
             bg_forwarder_handler.as_ref(),
             crate::session::subagent::build_subagent_start_v2(
-                execution_turn.turn_id(),
+                execution_turn.attempt_id().clone(),
                 parent_agent_id,
                 subagent_agent_id,
                 &agent_name_for_task,
@@ -394,7 +394,7 @@ pub(super) async fn spawn_background_subagent(
             {
                 tracing::error!(
                     session_id = %child_thread_id_for_task,
-                    turn_id = %execution_turn.turn_id(),
+                    attempt_id = %execution_turn.attempt_id(),
                     agent_name = %agent_name_for_task,
                     category = error.category_name(),
                     error = %error.user_facing_message(),
@@ -548,11 +548,11 @@ pub(super) async fn spawn_background_subagent(
             subagent_failure: failure.clone(),
             shell_output: None,
         };
-        let subagent_turn_id = execution_turn.turn_id();
+        let subagent_attempt_id = execution_turn.attempt_id();
         crate::session::subagent::emit_subagent_stop_v2_with_failure(
             &event_bus_for_emit,
             SubagentStopV2Input {
-                turn_id: subagent_turn_id,
+                attempt_id: subagent_attempt_id.clone(),
                 parent_agent_id,
                 child_agent_id: subagent_agent_id,
                 agent_name: &agent_name_for_task,
@@ -615,7 +615,7 @@ pub(super) async fn spawn_background_subagent(
         crate::session::subagent::v2_bridge::forward_subagent_stop_v1(
             bg_stop_handler.as_ref(),
             crate::session::subagent::build_subagent_stop_v2_with_failure(
-                subagent_turn_id,
+                subagent_attempt_id.clone(),
                 parent_agent_id,
                 subagent_agent_id,
                 &agent_name_for_task,

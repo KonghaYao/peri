@@ -473,7 +473,7 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
     assert_eq!(reports[0].session_id, root_session_id);
 }
 
-#[ignore = "local ACP measurement; the production idle path uses _peri/turn"]
+#[ignore = "local ACP measurement; the production idle path uses _peri/attempt"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mq_dispatch_produces_a_turn() {
     // Measurement for `design §9 R2`: does `session/input/enqueue` +

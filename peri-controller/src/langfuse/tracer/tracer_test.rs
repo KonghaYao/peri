@@ -14,7 +14,7 @@ use langfuse_client::types::ObservationLevel;
 use langfuse_client::IngestionEvent;
 use langfuse_client::ObservationType;
 use peri_acp_types::command::PromptStopReason;
-use peri_acp_types::session::{ExecutionFailure, TurnTelemetryOutcome};
+use peri_acp_types::session::{AttemptTelemetryOutcome, ExecutionFailure};
 use peri_agent::agent::events::{Stage, StageStatus};
 
 fn make_tracer(
@@ -71,7 +71,7 @@ async fn test_smoke_complete_turn_sequence() {
     );
     t.on_stage_end("main", &reason_handle, StageStatus::Done);
 
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     // 等待 flush async 任务完成（FakeLangfuseSession 的 flush 是同步的，但 spawn 需要运行）
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
@@ -102,7 +102,7 @@ async fn test_sampling_rate_0_emits_nothing() {
     t.on_stage_start(Stage::Reason, "turn_1");
     t.on_llm_start("main", 0, &[], &[]);
     t.on_llm_end("main", 0, "m", "p", "o", None, None);
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
     assert!(
@@ -117,7 +117,7 @@ async fn test_sampling_rate_1_emits_events() {
     let (mut t, session) = make_tracer(1.0);
     t.on_turn_start("turn_1");
     t.on_stage_start(Stage::Reason, "turn_1");
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
     assert!(!events.is_empty(), "采样率 1.0 应有事件");
@@ -129,7 +129,7 @@ async fn test_sampling_rate_1_emits_events() {
 async fn test_error_span_emitted_for_error_turn() {
     let (mut t, session) = make_tracer(0.0);
     t.on_turn_start("turn_1");
-    t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Failed {
+    t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Failed {
         failure: Box::new(peri_acp_types::session::ExecutionFailure::internal(
             "Turn failed",
         )),
@@ -168,7 +168,7 @@ async fn test_turn_end_failed_closes_active_generation_with_canonical_failure() 
             message: "retry exhausted token=secret".to_string(),
         });
 
-    t.on_turn_end(TurnTelemetryOutcome::Failed {
+    t.on_turn_end(AttemptTelemetryOutcome::Failed {
         failure: Box::new(failure),
     })
     .await
@@ -227,7 +227,7 @@ async fn test_cancelled_turn_closes_active_generation_as_warning() {
     t.on_turn_start("turn_1");
     t.on_llm_start("main", 0, &[], &[]);
 
-    t.on_turn_end(TurnTelemetryOutcome::Stopped {
+    t.on_turn_end(AttemptTelemetryOutcome::Stopped {
         reason: PromptStopReason::Cancelled,
     })
     .await
@@ -269,7 +269,7 @@ async fn test_unresolved_llm_parent_is_preserved_until_turn_end_fallback() {
         "unresolved parent must not consume generation state"
     );
 
-    t.on_turn_end(TurnTelemetryOutcome::Failed {
+    t.on_turn_end(AttemptTelemetryOutcome::Failed {
         failure: Box::new(ExecutionFailure::internal("safe internal failure")),
     })
     .await
@@ -370,7 +370,7 @@ async fn test_unsampled_failure_emits_parent_before_error_and_preserves_message(
     let parent_id = t.agent_observation_id.clone();
     let secrets = "sk-live-raw eyJhbGciOiJIUzI1NiJ9.payload.signature -----BEGIN PRIVATE KEY----- postgres://user:password@host/db";
 
-    t.on_turn_end(TurnTelemetryOutcome::Failed {
+    t.on_turn_end(AttemptTelemetryOutcome::Failed {
         failure: Box::new(ExecutionFailure::internal(secrets)),
     })
     .await
@@ -629,7 +629,7 @@ async fn test_tool_observation_carries_input_and_output() {
     );
     t.on_tool_end("main", "tc_read", "file content: hello", false);
 
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -681,7 +681,7 @@ async fn test_tool_observation_error_marks_error_class() {
     );
     t.on_tool_end("main", "tc_fail", "command failed", true);
 
-    let _handle = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _handle = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let events = session.events_snapshot();
 
@@ -732,7 +732,7 @@ async fn turn_lifecycle_registers_and_clears_active_trace_for_metrics() {
         "采样 turn 的指标应挂到 turn 根 span（id = trace id）下"
     );
 
-    let _flush = t.on_turn_end(TurnTelemetryOutcome::Completed);
+    let _flush = t.on_turn_end(AttemptTelemetryOutcome::Completed);
     assert!(
         session.turn_traces().resolve("sess_smoke").is_none(),
         "turn 结束后应清理活跃登记，后续指标回退独立 root trace"
@@ -747,7 +747,7 @@ async fn background_subagent_metrics_survive_turn_end_until_stop() {
     t.on_turn_start("turn_background_subagent");
     t.on_subagent_start("main", "child-bg", "coder", true);
 
-    let _flush = t.on_turn_end(TurnTelemetryOutcome::Completed);
+    let _flush = t.on_turn_end(AttemptTelemetryOutcome::Completed);
     let active = session
         .turn_traces()
         .resolve("child-bg")
@@ -782,7 +782,7 @@ async fn unsampled_turn_registers_without_parent_observation() {
         "未采样 turn 没有根 span，指标只共享 trace 不挂父观测"
     );
 
-    let _flush = t.on_turn_end(TurnTelemetryOutcome::Completed);
+    let _flush = t.on_turn_end(AttemptTelemetryOutcome::Completed);
     assert!(session.turn_traces().resolve("sess_smoke").is_none());
 }
 
@@ -814,7 +814,7 @@ async fn subagent_sid_follows_turn_trace_and_is_cleared() {
     t.on_subagent_start("main", "child-thread-2", "worker", false);
     assert!(session.turn_traces().resolve("child-thread-2").is_some());
 
-    let _flush = t.on_turn_end(TurnTelemetryOutcome::Completed);
+    let _flush = t.on_turn_end(AttemptTelemetryOutcome::Completed);
     assert!(
         session.turn_traces().resolve("child-thread-2").is_none(),
         "turn 结束应清理残留的子 agent sid"

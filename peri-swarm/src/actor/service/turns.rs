@@ -420,7 +420,7 @@ impl AcpSwarmService {
             }
             slot.request_id
         };
-        // The first poll of _peri/turn only enqueues the RPC. Wait outside
+        // The first poll of _peri/attempt only enqueues the RPC. Wait outside
         // admission for this host's running frame, then bind the send again.
         let deadline = tokio::time::Instant::now() + cancel_settle_wait();
         let started = tokio::time::timeout_at(deadline, runtime.log.await_execution(&active))

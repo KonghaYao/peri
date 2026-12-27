@@ -70,7 +70,7 @@ impl MessageTranscript {
 
     /// 获取所有**可见**消息的 owned Arc 快照（跳过 excluded 标记的消息）
     ///
-    /// 用于在事件边界（如 `RenderEvent::TurnCompleted`）向 TUI/ACP 消费方传递
+    /// 用于在事件边界（如 `RenderEvent::StepCommitted`）向 TUI/ACP 消费方传递
     /// 权威 transcript 快照。这是客户端出口：只有声明
     /// [`ReminderAudience::Tui`] 的 canonical reminder 进入快照，Model-only 内容
     /// （如 recall）不得出现在客户端 wire 上。

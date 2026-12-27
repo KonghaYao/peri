@@ -1,13 +1,14 @@
 // 重导出 peri-agent 核心类型
 pub use peri_agent::prelude::{
     capabilities, AgentCancellationToken, AgentError, AgentEventHandler, AgentInput, AgentOutput,
-    AgentResult, AgentState, BaseMessage, BaseTool, ContentBlock, ContextBudget, DocumentSource,
-    Event, EventBus, EventBusConfig, EventHandles, ExecutorEvent, FnEventHandler, FrozenContext,
-    FrozenContextBuilder, ImageSource, LoggingMiddleware, MessageContent, MessageKind,
-    MessageQueue, MessageSource, MessageTranscript, MetricsMiddleware, Middleware, MiddlewareChain,
-    MiddlewareState, NoopMiddleware, ObserveEvent, QueuedMessage, ReactLLM, Reasoning, RenderEvent,
-    Session, SessionConfig, SessionId, SessionStore, StateEvent, ThinkingConfig, TokenTracker,
-    ToolCall, ToolCallRequest, ToolDefinition, ToolResult, TurnContext, TurnErrorReason, TurnId,
+    AgentResult, AgentState, AttemptContext, AttemptErrorReason, BaseMessage, BaseTool,
+    ContentBlock, ContextBudget, DocumentSource, Event, EventBus, EventBusConfig, EventHandles,
+    ExecutorEvent, FnEventHandler, FrozenContext, FrozenContextBuilder, ImageSource,
+    LoggingMiddleware, MessageContent, MessageKind, MessageQueue, MessageSource, MessageTranscript,
+    MetricsMiddleware, Middleware, MiddlewareChain, MiddlewareState, NoopMiddleware, ObserveEvent,
+    QueuedMessage, ReactLLM, Reasoning, RenderEvent, Session, SessionConfig, SessionId,
+    SessionStore, StateEvent, ThinkingConfig, TokenTracker, ToolCall, ToolCallRequest,
+    ToolDefinition, ToolResult, TurnId,
 };
 
 pub use crate::agents_md::AgentsMdMiddleware;

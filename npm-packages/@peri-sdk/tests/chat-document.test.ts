@@ -668,7 +668,7 @@ class ReplayTransport implements Transport {
 
   async request<T>(method: string, params?: unknown): Promise<T> {
     this.calls.push({ method, params });
-    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as T;
+    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true, "peri.eventSchema": 2 } } } as T;
     if (method === "session/new") return { sessionId: "s1" } as T;
     if (method === "session/input/enqueue") {
       const inputId = (params as { inputId: string }).inputId;

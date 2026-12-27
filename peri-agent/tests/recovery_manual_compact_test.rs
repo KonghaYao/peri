@@ -360,7 +360,7 @@ fn reason_fixture(
     let cwd: Arc<str> = Arc::from(bound.cwd.as_str());
     let frozen = peri_agent::session::store::FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let llm = Arc::new(CapturingLlm::default());
     let shared = Arc::new(RwLock::new(tools.clone()));
     let ctx = StageContext::builder(

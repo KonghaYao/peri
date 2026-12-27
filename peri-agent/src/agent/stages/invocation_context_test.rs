@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 fn test_stage() -> StageContext {
-    let turn = crate::session::turn::TurnContext::new(
+    let turn = crate::session::attempt::AttemptContext::new(
         std::sync::Arc::from("/tmp/project"),
         std::sync::Arc::new(CancellationToken::new()),
     );
@@ -94,7 +94,7 @@ fn model_batch_specializes_origin_per_call_and_keeps_session_facts() {
     assert_eq!(context.messages().len(), 1, "快照不含本批 AI 消息");
     let turn = context.require_turn("test").expect("active turn");
     assert_eq!(turn.step(), 0);
-    assert_eq!(turn.turn_id(), stage.turn_id());
+    assert_eq!(turn.attempt_id(), stage.attempt_id());
 }
 
 /// [回归] 会话身份**不做 agent_id 回退**：没有真实 session 事实时是「无归属」，

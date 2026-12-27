@@ -21,7 +21,7 @@ fn build_turn_context(
     summary: Arc<SummaryModel>,
     pending: Arc<super::PendingCompact>,
 ) -> (StageContext, EventHandles) {
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, handles) = EventBus::new(Default::default());
     let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())

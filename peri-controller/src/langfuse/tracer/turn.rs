@@ -6,7 +6,7 @@ use crate::langfuse::tracer::turn_fallback::GenerationFallbackStatus;
 use crate::langfuse::tracer::LangfuseTracer;
 use langfuse_client::types::TraceBody;
 use langfuse_client::{IngestionEvent, LangfuseError, ObservationBody, ObservationType};
-use peri_acp_types::session::TurnTelemetryOutcome;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 
 /// turn 尾部 flush 失败的结构化诊断（契约 §3.6）。
 ///
@@ -104,7 +104,7 @@ impl LangfuseTracer {
     /// （即使该轮次未被采样），确保错误可观测。错误是"时点标记"而非一段
     /// 工作区间，故用 Event 类型（无 end_time 语义），不产生误导性的 0ms span。
     #[must_use]
-    pub fn on_turn_end(&mut self, outcome: TurnTelemetryOutcome) -> tokio::task::JoinHandle<()> {
+    pub fn on_turn_end(&mut self, outcome: AttemptTelemetryOutcome) -> tokio::task::JoinHandle<()> {
         use std::sync::Arc;
 
         // 先清理本 turn 的活跃登记（主 sid 与前台子 agent sid；compare-and-remove

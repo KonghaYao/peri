@@ -74,6 +74,7 @@ async fn full_compact_completion_notifies_commit_observer_but_other_strategies_d
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             ..PeriCaps::default()
         },

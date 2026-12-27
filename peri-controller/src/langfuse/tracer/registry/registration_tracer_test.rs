@@ -323,7 +323,7 @@ async fn test_unknown_agent_id_incomplete() {
     );
 
     // on_turn_end:残留缓存 → UnknownAgent incomplete
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     assert_eq!(
         t.subagent.status_of("ghost"),
@@ -357,7 +357,7 @@ async fn test_missing_start_incomplete() {
     t.on_llm_start("child_1", 0, &[], &[]);
     assert_eq!(t.subagent.gated_len(), 2);
 
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     assert_eq!(t.subagent.gated_len(), 0, "on_turn_end 应清空闸门缓存");
     assert_eq!(
@@ -406,7 +406,7 @@ async fn test_duplicate_start() {
     );
     assert_eq!(t.subagent.incomplete_count(), 1);
 
-    t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed)
+    t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     assert_eq!(
@@ -448,7 +448,7 @@ async fn test_duplicate_stop() {
     );
     assert_eq!(t.subagent.incomplete_count(), 1);
 
-    t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed)
+    t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     assert_eq!(
@@ -498,7 +498,7 @@ async fn test_gate_cache_overflow() {
         "CacheOverflow 的 child 不应创建 AGENT obs"
     );
 
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     assert!(t.subagent.incomplete_count() >= 1);
     let _ = main_act;
@@ -601,7 +601,7 @@ async fn test_no_cycle_parent_neq_child() {
     );
 
     // 图无环:每个 obs 沿 parent 链最终到 trace(或主 agent obs),不回自身
-    t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed)
+    t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     let events = session.events_snapshot();
@@ -682,7 +682,7 @@ async fn test_bg_subagent_turn_end_cleanup() {
     t.on_tool_end("main", "call_agent", "spawned", false);
     // Stop 永不到达
 
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
 
     let events = session.events_snapshot();

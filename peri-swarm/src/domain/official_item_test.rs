@@ -20,7 +20,7 @@ fn project(rows: &[ItemView], status: Option<TurnStatus>) -> Option<Value> {
     let group = ItemGroup::new(rows.iter().collect()).expect("nonempty group");
     let item = map_group(
         &group,
-        Some(TurnContext {
+        Some(ItemTurn {
             id: "turn_opener",
             status,
         }),

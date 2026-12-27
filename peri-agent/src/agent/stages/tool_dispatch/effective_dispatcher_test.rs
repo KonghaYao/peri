@@ -3,9 +3,9 @@ use crate::agent::stages::tool_dispatch::effective_dispatcher::StageEffectiveToo
 use crate::agent::stages::{ExecutionEntryOrigin, InvocationContext, StageContext};
 use crate::messages::BaseMessage;
 use crate::middleware::{capabilities as hook_state, Middleware, MiddlewareChain};
+use crate::session::attempt::AttemptContext;
 use crate::session::queue::MessageQueue;
 use crate::session::transcript::MessageTranscript;
-use crate::session::turn::TurnContext;
 use crate::tools::BaseTool;
 use crate::tools::EffectiveToolCall;
 use crate::tools::InvocationOrigin;
@@ -82,7 +82,7 @@ async fn nested_dispatch_keeps_pinned_target_and_does_not_commit_outer_batch() {
         }
     }
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
-    let turn = TurnContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
+    let turn = AttemptContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
     let transcript = Arc::new(parking_lot::RwLock::new(MessageTranscript::new()));
     let original_id = transcript
         .write()
@@ -222,7 +222,7 @@ async fn reported_in_band_result_keeps_raw_fact_instead_of_protocol_error() {
             ))
         }
     }
-    let turn = TurnContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
+    let turn = AttemptContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
     let transcript = Arc::new(parking_lot::RwLock::new(MessageTranscript::new()));
     let ctx = StageContext::builder(turn, transcript, MessageQueue::new()).build();
     ctx.runtime
@@ -303,7 +303,7 @@ async fn nested_synthetic_ai_uses_owned_fallback_not_outer_batch_tail() {
 
     let transcript = Arc::new(parking_lot::RwLock::new(MessageTranscript::new()));
     let history_id = transcript.write().append(BaseMessage::human("history"));
-    let turn = TurnContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
+    let turn = AttemptContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
     let ctx = StageContext::builder(turn, Arc::clone(&transcript), MessageQueue::new()).build();
     let seen: Seen = Arc::default();
     ctx.runtime

@@ -23,7 +23,7 @@ fn make_stage_context() -> StageContext {
         .system_prompt("You are a test agent.")
         .build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
@@ -80,7 +80,7 @@ async fn test_e2e_final_answer_no_tools() {
     let cwd: Arc<str> = Arc::from("/tmp/e2e");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(FinalAnswerLLM {
             answer: "task completed",
@@ -221,7 +221,7 @@ async fn test_run_react_loop_idle_dispatches_queued_prompts_one_at_a_time() {
         assert!(
             !matches!(
                 event,
-                crate::agent::events_v2::RenderEvent::TurnSuspended { .. }
+                crate::agent::events_v2::RenderEvent::AttemptSuspended { .. }
             ),
             "已有可执行 prompt 时不发布虚假的挂起状态"
         );
@@ -408,7 +408,7 @@ async fn assert_tool_boundary_steer(
         }));
     }
     let mut context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -584,7 +584,7 @@ async fn test_e2e_cancel_before_loop() {
     let cwd: Arc<str> = Arc::from("/tmp/e2e-cancel");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(FinalAnswerLLM {
             answer: "should not reach",
@@ -612,7 +612,7 @@ async fn test_run_react_loop_cancel_during_reason_is_interrupted() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(InterruptibleReasonLLM {
@@ -663,7 +663,7 @@ async fn test_e2e_empty_queue_completes_immediately() {
     let cwd: Arc<str> = Arc::from("/tmp/e2e-empty");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(FinalAnswerLLM { answer: "answer" }))
         .build();
@@ -697,8 +697,8 @@ async fn idle_suspension_waits_for_render_capacity() {
     context.async_ctx.idle_wait_enabled = true;
     context.async_ctx.idle_should_wait = Some(Arc::new(|| true));
     let cancel = context.session.turn.cancel_token.clone();
-    bus.emit_render(RenderEvent::TurnSuspended {
-        turn_id: context.turn_id(),
+    bus.emit_render(RenderEvent::AttemptSuspended {
+        attempt_id: context.attempt_id().clone(),
         agent_id: context.session.agent_id,
     });
     let running = crate::agent::stages::run_react_loop(context, 1);
@@ -723,7 +723,7 @@ async fn idle_suspension_waits_for_render_capacity() {
     );
     assert!(matches!(
         handles.try_render(),
-        Some(RenderEvent::TurnSuspended { .. })
+        Some(RenderEvent::AttemptSuspended { .. })
     ));
     assert!(!bus.health().dirty);
     cancel.cancel();

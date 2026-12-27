@@ -218,7 +218,7 @@ async fn test_full_lifecycle_eight_steps() {
     );
 
     // ⑧ on_turn_end:无残留
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     let final_events = session.events_snapshot();
 
@@ -355,7 +355,7 @@ async fn test_start_after_tool_ended() {
     );
 
     // on_turn_end 无残留、无 incomplete
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     assert_eq!(t.subagent.incomplete_count(), 0);
 }
@@ -433,7 +433,7 @@ async fn test_stop_before_tool_ended() {
             .expect("the as ref fixture result is required for this assertion"),
     );
     let _ = main_act;
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     assert!(
         agent_end >= parse_time(&child_reason.start_time),
@@ -491,6 +491,6 @@ async fn test_stop_before_content_end_time_takes_max() {
         child_reason.start_time
     );
     let _ = main_act;
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
 }

@@ -4,7 +4,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use langfuse_client::{IngestionEvent, SpanBody};
-use peri_acp_types::session::TurnTelemetryOutcome;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_agent::agent::events::{Stage, StageStatus};
 use peri_agent::messages::BaseMessage;
 use peri_agent::tools::ToolDefinition;
@@ -100,7 +100,7 @@ async fn workflow_completed_exports_once_with_frozen_start_input_and_parent() {
     tracer.on_workflow_end("wf", 3, 9);
     tracer.on_workflow_end("wf", 99, 99);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
 
@@ -152,7 +152,7 @@ async fn workflow_stage_overwrite_closes_once_and_ignores_late_ends() {
         new_stage_id
     );
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
 
@@ -183,7 +183,7 @@ async fn workflow_turn_end_fallback_exports_once_and_late_end_is_ignored() {
     tracer.on_stage_start(Stage::Act, "turn");
     tracer.on_workflow_start("wf", "unfinished plan");
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     tracer.on_workflow_end("wf", 2, 3);
@@ -215,7 +215,7 @@ async fn workflow_stage_end_fallback_survives_duplicate_stage_end() {
     tracer.emit_stage_span_close(&handle, StageStatus::Error, None);
     tracer.on_workflow_end("wf", 2, 3);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
 
@@ -237,7 +237,7 @@ async fn workflow_end_before_start_and_outside_act_do_not_export() {
     tracer.on_workflow_start("wf", "invalid stage plan");
     tracer.on_workflow_end("wf", 2, 3);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     assert!(workflow_spans(&session.events_snapshot()).is_empty());
@@ -253,7 +253,7 @@ async fn unsampled_workflow_and_generation_do_not_export() {
     tracer.on_llm_start("main", 0, &[BaseMessage::human("private")], &[]);
     tracer.on_llm_end("main", 0, "model", "provider", "output", None, None);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     assert!(session.events_snapshot().is_empty());
@@ -264,7 +264,7 @@ async fn turn_uses_session_attributes_without_session_create() {
     let (mut tracer, session) = tracer(1.0);
     tracer.on_turn_start("input");
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     let events = session.events_snapshot();
@@ -294,7 +294,7 @@ async fn abandoned_generation_keeps_full_fallback_messages_and_tools() {
     tracer.on_llm_start("main", 0, &messages, &tools);
     tracer.on_llm_retrying("main", 0, 1, 3, 10, "protected error");
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
 
@@ -334,7 +334,7 @@ async fn abandoned_generation_prefers_complete_raw_request() {
     tracer.on_llm_start("main", 0, &[BaseMessage::human("fallback")], &[]);
     tracer.on_llm_request_payload("main", 0, Arc::new(raw.clone()));
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     assert_eq!(
@@ -425,7 +425,7 @@ async fn subagent_exports_complete_immutable_observation_only_after_both_signals
     tracer.on_tool_end("main", "invocation", "tool-output", false);
     tracer.on_subagent_stop("main", "child", "duplicate-output", true);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     let events = session.events_snapshot();
@@ -455,7 +455,7 @@ async fn failed_turn_closes_cached_subagent_once_with_full_start_record() {
     let (observation_id, parent) = start_subagent(&mut tracer);
     tracer.on_tool_end("main", "invocation", "deferred tool output", false);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Failed {
+        .on_turn_end(AttemptTelemetryOutcome::Failed {
             failure: Box::new(peri_acp_types::session::ExecutionFailure::internal(
                 "protected error",
             )),
@@ -484,7 +484,7 @@ async fn cancelled_turn_closes_cached_subagent_once() {
     let (mut tracer, session) = tracer(1.0);
     let (observation_id, parent) = start_subagent(&mut tracer);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Stopped {
+        .on_turn_end(AttemptTelemetryOutcome::Stopped {
             reason: peri_acp_types::command::PromptStopReason::Cancelled,
         })
         .await
@@ -522,7 +522,7 @@ async fn gated_generation_preserves_raw_request_through_late_subagent_join() {
     tracer.on_tool_end("main", "invocation", "tool-output", false);
     tracer.on_subagent_stop("main", "child", "answer", false);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("the on turn end fixture result is required for this assertion");
     let generations: Vec<_> = server

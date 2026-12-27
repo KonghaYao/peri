@@ -51,6 +51,7 @@ async fn test_subagent_stopped_safe_failure_survives_acp_wire_consumption() {
     caps.insert(
         "session-1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             agent_activity: true,
             ..PeriCaps::default()

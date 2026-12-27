@@ -319,7 +319,7 @@ async fn assert_growth_compacted_before_next_reason(growth: Growth) {
         chain.add(Box::new(LateInput(late_calls.clone())));
     }
     let ctx = StageContext::builder(
-        bound.session.start_turn(),
+        bound.session.start_attempt(),
         bound.session.transcript(),
         bound.session.queue().clone(),
     )
@@ -395,7 +395,7 @@ async fn test_compact_accounts_for_before_model_growth() {
 async fn assert_usable_summary_commits(raw: &'static str) {
     let bound = make_bound_session().await;
     let ctx = StageContext::builder(
-        bound.session.start_turn(),
+        bound.session.start_attempt(),
         bound.session.transcript(),
         bound.session.queue().clone(),
     )
@@ -556,7 +556,7 @@ async fn assert_binary_attachment_reaches_first_reason(cold_document: bool) {
     let model = Arc::new(AttachmentReasoner::default());
     let summary = Arc::new(SummaryModel(AtomicUsize::new(0)));
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -640,7 +640,7 @@ impl peri_model::Model for ScriptedMarkupSummary {
 async fn test_nested_analysis_only_response_cannot_replace_history() {
     let bound = make_bound_session().await;
     let ctx = StageContext::builder(
-        bound.session.start_turn(),
+        bound.session.start_attempt(),
         bound.session.transcript(),
         bound.session.queue().clone(),
     )

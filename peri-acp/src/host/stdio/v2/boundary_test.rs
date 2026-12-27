@@ -528,8 +528,10 @@ async fn sdk_extensions_require_a_successful_negotiation() {
     let mut plain = Harness::start();
     plain.negotiate().await;
     let mut sdk = Harness::start();
-    sdk.negotiate_with(json!({"_meta":{"peri.extensions":true,"peri.agentEvent":true}}))
-        .await;
+    sdk.negotiate_with(
+        json!({"_meta":{"peri.extensions":true,"peri.eventSchema":2,"peri.agentEvent":true}}),
+    )
+    .await;
     let id = RequestId::Number(2600);
     let setup = json!({"cwd":CWD, "_meta":{"peri.instructions":"seed"},
         "mcpServers":[{"type":"acp","serverId":"tools","name":"tools"}]});
@@ -632,7 +634,7 @@ async fn sdk_history_and_deferred_live_updates_preserve_both_metadata_locations(
     expect_state(&sdk, "A", "idle").await;
     assert_eq!(sdk.expect_out().await.response().1.unwrap(), result);
     assert_eq!(sdk.expect_out().await.notification().1, live);
-    sdk.start_turn("A").await;
+    sdk.start_attempt("A").await;
     let (method, start) = sdk.expect_out().await.notification();
     assert_eq!(method, "session/update");
     assert_eq!(start["update"]["state"], "running");
@@ -672,7 +674,7 @@ async fn correlated_sdk_completion_matches_the_final_state_on_failure() {
         .await;
     sdk.open("A").await;
     for (reason, expected) in [("end_turn", "error"), ("cancelled", "cancelled")] {
-        sdk.start_turn("A").await;
+        sdk.start_attempt("A").await;
         expect_state(&sdk, "A", "running").await;
         sdk.v2().observe_execution_failure("A").await;
         sdk.send_done("A", reason).await;

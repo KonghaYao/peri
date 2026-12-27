@@ -18,7 +18,7 @@ fn make_context() -> StageContext {
     let cwd: Arc<str> = Arc::from("/tmp/test");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
@@ -36,7 +36,7 @@ fn make_bound_context(bound: &TestSession) -> StageContext {
     );
     *session.transcript().write() =
         MessageTranscript::new().with_persistence(bound.resources(), bound.thread_id());
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), queue)
 }
 

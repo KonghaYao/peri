@@ -252,7 +252,7 @@ where
         .runtime
         .event_bus
         .emit_observe(ObserveEvent::StageStarted {
-            turn_id: context.turn_id(),
+            attempt_id: context.attempt_id().clone(),
             agent_id: context.session.agent_id,
             stage,
         });
@@ -262,7 +262,7 @@ where
                 .runtime
                 .event_bus
                 .emit_observe(ObserveEvent::StageEnded {
-                    turn_id: context.turn_id(),
+                    attempt_id: context.attempt_id().clone(),
                     agent_id: context.session.agent_id,
                     stage,
                     status: StageStatus::Done,
@@ -278,7 +278,7 @@ where
                 .runtime
                 .event_bus
                 .emit_observe(ObserveEvent::StageEnded {
-                    turn_id: context.turn_id(),
+                    attempt_id: context.attempt_id().clone(),
                     agent_id: context.session.agent_id,
                     stage,
                     status: StageStatus::Error,
@@ -453,7 +453,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                         mailbox.enter_idle().await;
                     }
                     // loading 期间的队首输入在 idle 边界交接，直接回 Receive，
-                    // 不先发布一个并未真正等待的 TurnSuspended。
+                    // 不先发布一个并未真正等待的 AttemptSuspended。
                     if context
                         .session
                         .queue
@@ -476,13 +476,15 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                     let outcome = context
                         .runtime
                         .event_bus
-                        .emit_render_reliable(crate::agent::events_v2::RenderEvent::TurnSuspended {
-                            turn_id: context.turn_id(),
-                            agent_id: context.session.agent_id,
-                        })
+                        .emit_render_reliable(
+                            crate::agent::events_v2::RenderEvent::AttemptSuspended {
+                                attempt_id: context.attempt_id().clone(),
+                                agent_id: context.session.agent_id,
+                            },
+                        )
                         .await;
                     if outcome == peri_acp_types::event_v2::EmitOutcome::Closed {
-                        tracing::warn!(turn_id = %context.turn_id(), "TurnSuspended 接收端关闭；总线已记录需重同步");
+                        tracing::warn!(attempt_id = %context.attempt_id(), "AttemptSuspended 接收端关闭；总线已记录需重同步");
                     }
                     let cancel_fut = context.session.turn.cancel_token.cancelled();
                     tokio::pin!(cancel_fut);
@@ -542,7 +544,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                             }
                             let queue_len = context.session.queue.len().await.unwrap_or(0);
                             tracing::debug!(
-                                turn_id = %context.session.turn.turn_id(),
+                                attempt_id = %context.session.turn.attempt_id(),
                                 queue_len_after_wake = queue_len,
                                 "run_react_loop: idle inbox woken, continue to Receive"
                             );
@@ -558,7 +560,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                                 mailbox.leave_idle();
                             }
                             tracing::debug!(
-                                turn_id = %context.session.turn.turn_id(),
+                                attempt_id = %context.session.turn.attempt_id(),
                                 "run_react_loop: bounded wait deadline reached, re-evaluate exit"
                             );
                             // 到点必须回到退出判断，由 pending_handoff 写交接记录。
@@ -573,7 +575,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                             }
                             let queue_len = context.session.queue.len().await.unwrap_or(0);
                             tracing::debug!(
-                                turn_id = %context.session.turn.turn_id(),
+                                attempt_id = %context.session.turn.attempt_id(),
                                 queue_len_after_wake = queue_len,
                                 "run_react_loop: registry activity changed, continue to Receive"
                             );

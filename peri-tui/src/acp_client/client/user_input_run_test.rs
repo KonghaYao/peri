@@ -66,6 +66,30 @@ async fn test_external_execution_stop_does_not_target_user_input_ticket() {
     client.close();
 }
 
+#[tokio::test]
+async fn continuation_running_opens_a_new_view_execution() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, tx, mut rx) = AcpTuiClient::new_interactive(transport);
+    client.lifecycle.force_stable("s1", false);
+    client.spawn_pump(tx);
+    server
+        .send_notification(
+            "session/update",
+            running_start("s1", "g1", "continued", "continuation"),
+        )
+        .await
+        .unwrap();
+    let notification = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap();
+    assert!(matches!(notification, Some(AcpNotification::AgentEvent {
+        event: AcpEvent::ExecutionStarted { request_id, .. }, ..
+    }) if request_id == "continued"));
+    assert!(client.lifecycle.active_execution(false).is_some());
+    assert!(client.lifecycle.active_execution(true).is_none());
+    client.close();
+}
+
 /// [回归测试] 内部执行开始不得绕过 generation、retired request 或选中会话边界。
 #[tokio::test]
 async fn test_execution_started_rejects_duplicate_generation_and_switched_session() {

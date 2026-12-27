@@ -92,7 +92,7 @@ fn make_context(
     chain: MiddlewareChain,
 ) -> (StageContext, peri_agent::agent::events_v2::EventHandles) {
     let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (event_bus, handles) = peri_agent::agent::events_v2::EventBus::new(Default::default());
     let shared: SharedToolMap = Arc::new(RwLock::new(tools));
     let catalog = Arc::new(

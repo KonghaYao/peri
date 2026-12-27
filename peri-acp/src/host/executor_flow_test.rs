@@ -412,6 +412,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
     };
 
     let mut context = SessionContext {
+        attempt_id: peri_acp_types::identity::AttemptId::new(),
         cwd: "/tmp".to_string(),
         provider_name: "OpenAI:gpt-4o".to_string(),
         provider_model_name: "gpt-4o".to_string(),
@@ -447,7 +448,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
         )),
         // 订阅端与发射端必须共享同一 Controller 广播（迁移前 executor 内部
         // 直接 `controller.subscribe()`）；接 PendingSubscriber 会导致事件泵
-        // 收不到 TurnStarted/TurnEnded，破坏终态唯一断言。
+        // 收不到 AttemptStarted/AttemptEnded，破坏终态唯一断言。
         subscribe: {
             let controller = Arc::clone(&controller);
             Arc::new(move || {
@@ -621,7 +622,7 @@ fn make_gated_forwarder_launcher(
                         if let Some(exec) = peri_acp_types::event_v2::render_event_to_executor(event.clone()) {
                             on_event(
                                 peri_acp_types::runtime::UnstampedEvent::new(
-                                    event.turn_id().to_string(),
+                                    event.attempt_id().to_string(),
                                     event.agent_id().to_string(),
                                     None,
                                     peri_acp_types::identity::EventDeliveryClass::Critical,
@@ -634,7 +635,7 @@ fn make_gated_forwarder_launcher(
                         if let Some(exec) = peri_acp_types::event_v2::state_event_to_executor(event.clone()) {
                             on_event(
                                 peri_acp_types::runtime::UnstampedEvent::new(
-                                    event.turn_id().to_string(),
+                                    event.attempt_id().to_string(),
                                     event.agent_id().to_string(),
                                     None,
                                     peri_acp_types::identity::EventDeliveryClass::Critical,
@@ -656,7 +657,7 @@ fn make_gated_forwarder_launcher(
                             if let Some(exec) = peri_acp_types::event_v2::observe_event_to_executor(event.clone()) {
                                 on_event(
                                     peri_acp_types::runtime::UnstampedEvent::new(
-                                        event.turn_id().to_string(),
+                                        event.attempt_id().to_string(),
                                         event.agent_id().to_string(),
                                         None,
                                         peri_acp_types::identity::EventDeliveryClass::Broadcast,

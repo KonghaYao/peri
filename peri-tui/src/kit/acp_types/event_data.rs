@@ -123,7 +123,7 @@ pub enum AcpEventData {
         request_id: Option<String>,
     },
 
-    /// `"turn-suspended"` -- agent turn suspended, waiting for bg agent/cron/workflow.
+    /// 本地视图事件：一次执行挂起，等待后台事件。
     /// TUI 收到后应归档 current_turn + 停止 loading spinner。
     /// Agent 保持存活（await_wake），新 turn 的流事件自动恢复 loading。
     TurnSuspended,
@@ -336,8 +336,8 @@ pub enum AcpEventData {
     },
 
     // -- §4.8 Agent Event Extensions (P1-5) ----------------------------------
-    /// `"turn-committed"` — ReAct 迭代提交信号。
-    TurnCommitted {
+    /// `peri/agent_event` 的 `step_committed` — ReAct 迭代提交信号。
+    StepCommitted {
         messages: Vec<Value>,
         steps: usize,
     },
@@ -498,7 +498,6 @@ impl AcpEventData {
                 let request_id = data["requestId"].as_str().map(String::from);
                 AcpEventData::TurnInterrupted { reason, request_id }
             }
-            "turn-suspended" => AcpEventData::TurnSuspended,
             "history-committed" => {
                 match crate::kit::history_window::HistoryCommitInfo::decode(&data) {
                     Some(info) => AcpEventData::HistoryCommitted(info),

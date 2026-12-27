@@ -61,7 +61,7 @@ test("PeriInstance asks Peri for a task snapshot after a missed notification", a
     private listeners = new Set<(event: JsonRpcNotification) => void>();
     snapshotCalls = 0;
     async request<T>(method: string, _params?: unknown): Promise<T> {
-      if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as T;
+      if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true, "peri.eventSchema": 2 } } } as T;
       if (method === "session/resume") return {} as T;
       if (method === "session/input/snapshot") return { generation: "g1" } as T;
       if (method === "session/close") return {} as T;

@@ -155,7 +155,7 @@ async fn test_full_report_long_session_releases_reports_before_next_reason_reque
         .with_persistence(bound.resources(), bound.thread_id.clone());
     let model = Arc::new(ReportModel::new());
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

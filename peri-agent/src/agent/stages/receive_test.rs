@@ -53,7 +53,7 @@ fn make_context() -> StageContext {
     let cwd: Arc<str> = Arc::from("/tmp/test");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
@@ -348,7 +348,7 @@ async fn test_receive_user_input_delivery_keeps_identity_order_and_render_fifo()
         .runtime
         .event_bus
         .emit_render(RenderEvent::TextChunk {
-            turn_id: context.turn_id(),
+            attempt_id: context.attempt_id().clone(),
             agent_id: context.session.agent_id,
             message_id: crate::messages::MessageId::new(),
             chunk: "assistant".into(),
@@ -445,7 +445,7 @@ async fn test_receive_enters_reliable_render_fifo_without_reserving_sequence() {
         .runtime
         .event_bus
         .emit_render(RenderEvent::TextChunk {
-            turn_id: context.turn_id(),
+            attempt_id: context.attempt_id().clone(),
             agent_id: context.session.agent_id,
             message_id: crate::messages::MessageId::new(),
             chunk: "occupied".into(),
@@ -733,7 +733,7 @@ async fn receive_protocol_event_waits_when_state_channel_is_full() {
         .runtime
         .event_bus
         .emit_state(StateEvent::SyntheticUserMessage {
-            turn_id: context.turn_id(),
+            attempt_id: context.attempt_id().clone(),
             agent_id: context.session.agent_id,
             text: "占用容量".into(),
         });

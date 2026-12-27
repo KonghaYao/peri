@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use langfuse_client::types::TraceBody;
 use langfuse_client::IngestionEvent;
-use peri_acp_types::session::TurnTelemetryOutcome;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_config::observability::LangfuseCompression;
 use serde_json::json;
 
@@ -162,7 +162,7 @@ async fn configured_trace_metadata_reaches_otlp_attributes() {
 
     tracer.on_turn_start("hello");
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("turn 结束任务不得 panic");
 

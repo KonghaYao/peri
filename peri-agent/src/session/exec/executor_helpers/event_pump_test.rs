@@ -19,10 +19,10 @@ use peri_acp_types::identity::SessionSeq;
 use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::messages::MessageId;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_acp_types::session::EnqueueUserInputRequest;
 use peri_acp_types::session::MessageQueue;
 use peri_acp_types::session::SessionInbox;
-use peri_acp_types::session::TurnTelemetryOutcome;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -170,7 +170,7 @@ fn mailbox_with_two_deliveries() -> Arc<UserInputMailbox> {
 
 type PumpHarness = (
     mpsc::UnboundedSender<ExecutorEvent>,
-    oneshot::Sender<(PromptStopReason, TurnTelemetryOutcome)>,
+    oneshot::Sender<(PromptStopReason, AttemptTelemetryOutcome)>,
     Arc<RecordingSink>,
     crate::session::exec::executor_helpers::event_pump::PumpHandle,
 );
@@ -196,12 +196,15 @@ fn start_pump(mailbox: Arc<UserInputMailbox>) -> PumpHarness {
 
 async fn finish(
     event_tx: mpsc::UnboundedSender<ExecutorEvent>,
-    stop_tx: oneshot::Sender<(PromptStopReason, TurnTelemetryOutcome)>,
+    stop_tx: oneshot::Sender<(PromptStopReason, AttemptTelemetryOutcome)>,
     handle: crate::session::exec::executor_helpers::event_pump::PumpHandle,
 ) {
     drop(event_tx);
     stop_tx
-        .send((PromptStopReason::EndTurn, TurnTelemetryOutcome::Completed))
+        .send((
+            PromptStopReason::EndTurn,
+            AttemptTelemetryOutcome::Completed,
+        ))
         .expect("stop tx send test receiver must remain available for this delivery");
     peri_time::timeout(Duration::from_secs(2), handle.pump_done_rx)
         .await
@@ -289,7 +292,7 @@ fn start_pump_with_sink(
     sink: Arc<dyn EventSink>,
 ) -> (
     mpsc::UnboundedSender<ExecutorEvent>,
-    oneshot::Sender<(PromptStopReason, TurnTelemetryOutcome)>,
+    oneshot::Sender<(PromptStopReason, AttemptTelemetryOutcome)>,
     crate::session::exec::executor_helpers::event_pump::PumpHandle,
 ) {
     start_pump_with_subscription(mailbox, Box::new(PendingSubscriber), sink)
@@ -301,7 +304,7 @@ fn start_pump_with_subscription(
     sink: Arc<dyn EventSink>,
 ) -> (
     mpsc::UnboundedSender<ExecutorEvent>,
-    oneshot::Sender<(PromptStopReason, TurnTelemetryOutcome)>,
+    oneshot::Sender<(PromptStopReason, AttemptTelemetryOutcome)>,
     crate::session::exec::executor_helpers::event_pump::PumpHandle,
 ) {
     let (event_tx, event_rx) = mpsc::unbounded_channel();

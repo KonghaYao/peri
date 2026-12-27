@@ -179,9 +179,9 @@ impl SessionHandle for MockHandle {
 }
 
 /// 构造未补打事件（默认 Critical 交付）。
-fn ev(turn_id: &str, agent_id: &str) -> UnstampedEvent {
+fn ev(attempt_id: &str, agent_id: &str) -> UnstampedEvent {
     UnstampedEvent {
-        turn_id: turn_id.to_string(),
+        attempt_id: attempt_id.to_string(),
         agent_id: agent_id.to_string(),
         message_id: None,
         delivery_class: EventDeliveryClass::Critical,
@@ -257,10 +257,10 @@ async fn stamp_fills_session_id_and_seq_monotonic() {
     assert!(e3.session_seq > e2.session_seq);
     assert_eq!(f1.session_seq, SessionSeq::initial());
 
-    // turn_id / agent_id / session_epoch 透传
-    assert_eq!(e1.turn_id, "t1");
+    // attempt_id / agent_id / session_epoch 透传
+    assert_eq!(e1.attempt_id, "t1");
     assert_eq!(e1.agent_id, "a1");
-    assert_eq!(e3.turn_id, "t3");
+    assert_eq!(e3.attempt_id, "t3");
     assert_eq!(e3.agent_id, "a2");
     assert_eq!(e1.session_epoch, SessionEpoch::initial());
     assert_eq!(e1.delivery_class, EventDeliveryClass::Critical);
@@ -568,7 +568,7 @@ async fn destroy_preserves_replacement_and_continues_shared_sequence() {
             .expect("the handle fixture result is required for this assertion"),
         &expected
     ));
-    assert_eq!(drained[0].turn_id, "old");
+    assert_eq!(drained[0].attempt_id, "old");
     assert_eq!(drained[0].session_seq, before.session_seq.next());
     assert_eq!(
         rt.stamp("session", &ev("new", "agent"))

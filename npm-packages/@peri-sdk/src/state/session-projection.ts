@@ -174,10 +174,10 @@ export class SessionProjection {
             info.set("goal", safe);
             return true;
         }
-        if (type === "turn_suspended" && value) {
-            const turnId = string(value.turn_id);
-            if (!turnId) return false;
-            info.set("suspendedTurnId", turnId);
+        if (type === "attempt_suspended" && value) {
+            const attemptId = string(value.attempt_id);
+            if (!attemptId) return false;
+            info.set("suspendedTurnId", attemptId);
             this.turns.exit("completed");
             return true;
         }

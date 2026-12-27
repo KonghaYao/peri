@@ -12,8 +12,8 @@ use crate::messages::MessageContent;
 
 use crate::session::queue::MessageQueue;
 
+use crate::session::attempt::AttemptContext;
 use crate::session::transcript::MessageTranscript;
-use crate::session::turn::TurnContext;
 use crate::tools::BaseTool;
 use crate::tools::EffectiveToolError;
 use crate::tools::EffectiveToolErrorCode;
@@ -244,7 +244,7 @@ impl BaseTool for OutputTool {
 }
 
 fn make_test_ctx() -> StageContext {
-    let turn = TurnContext::new(
+    let turn = AttemptContext::new(
         std::sync::Arc::from("/tmp"),
         std::sync::Arc::new(CancellationToken::new()),
     );

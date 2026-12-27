@@ -56,9 +56,9 @@ async fn test_continuation_bypasses_keepgoing_short_circuit() {
 ///
 /// §9 事件契约（docs/top-level.md）：terminal 事件必须位于该 turn 全部输出
 /// 事件之后；turn 终态唯一（Completed 或 Interrupted）。本测试走预取消中断
-/// 路径（Interrupted 终态）：断言 TurnStarted/TurnEnded 各恰好一次、
-/// TurnEnded 是事件流最后一条且 status=Interrupted、协议出口 push_done
-/// 恰好一次且 stop_reason=cancelled（与 TurnEnded 语义一致）。
+/// 路径（Interrupted 终态）：断言 AttemptStarted/AttemptEnded 各恰好一次、
+/// AttemptEnded 是事件流最后一条且 status=Interrupted、协议出口 push_done
+/// 恰好一次且 stop_reason=cancelled（与 AttemptEnded 语义一致）。
 #[tokio::test]
 async fn test_turn_terminal_state_unique_and_last() {
     // Arrange：预取消 token，进入管线后立即中断（不触发真实 LLM 调用）
@@ -86,26 +86,26 @@ async fn test_turn_terminal_state_unique_and_last() {
     let events = mock_sink.pushed_events.lock().unwrap();
     assert!(
         !events.is_empty(),
-        "进入管线后应产生事件流（至少 TurnStarted + TurnEnded）"
+        "进入管线后应产生事件流（至少 AttemptStarted + AttemptEnded）"
     );
     let started = events
         .iter()
-        .filter(|e| e.contains("\"turn_started\""))
+        .filter(|e| e.contains("\"attempt_started\""))
         .count();
     let ended = events
         .iter()
-        .filter(|e| e.contains("\"turn_ended\""))
+        .filter(|e| e.contains("\"attempt_ended\""))
         .count();
-    assert_eq!(started, 1, "每个 turn 恰好一个 TurnStarted");
+    assert_eq!(started, 1, "每个 turn 恰好一个 AttemptStarted");
     assert_eq!(ended, 1, "每个 turn 恰好一个 terminal 事件（终态唯一）");
     let last = events.last().expect("事件流非空");
     assert!(
-        last.contains("\"turn_ended\"") && last.contains("interrupted"),
+        last.contains("\"attempt_ended\"") && last.contains("interrupted"),
         "terminal 事件必须位于该 turn 全部输出之后且 status=Interrupted: {last}"
     );
     drop(events);
 
-    // 协议出口终态唯一，且与 TurnEnded 语义一致
+    // 协议出口终态唯一，且与 AttemptEnded 语义一致
     assert_eq!(
         mock_sink.push_done_count(),
         1,
@@ -119,7 +119,7 @@ async fn test_turn_terminal_state_unique_and_last() {
             .last()
             .cloned(),
         Some("cancelled".to_string()),
-        "push_done 终态与 TurnEnded(Interrupted) 语义一致"
+        "push_done 终态与 AttemptEnded(Interrupted) 语义一致"
     );
 }
 
@@ -227,26 +227,26 @@ async fn test_forwarder_join_error_fails_turn_before_done_without_late_usage() {
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(event, ExecutorEvent::TurnStarted { .. }))
+            .filter(|event| matches!(event, ExecutorEvent::AttemptStarted { .. }))
             .count(),
         1,
-        "forwarder failure must retain the unique TurnStarted"
+        "forwarder failure must retain the unique AttemptStarted"
     );
     let ended: Vec<_> = events
         .iter()
-        .filter(|event| matches!(event, ExecutorEvent::TurnEnded { .. }))
+        .filter(|event| matches!(event, ExecutorEvent::AttemptEnded { .. }))
         .collect();
-    assert_eq!(ended.len(), 1, "forwarder failure needs one TurnEnded");
-    let ExecutorEvent::TurnEnded {
+    assert_eq!(ended.len(), 1, "forwarder failure needs one AttemptEnded");
+    let ExecutorEvent::AttemptEnded {
         status, error_kind, ..
     } = ended[0]
     else {
-        unreachable!("filtered to TurnEnded")
+        unreachable!("filtered to AttemptEnded")
     };
-    assert_eq!(*status, peri_acp_types::event::TurnStatus::Error);
+    assert_eq!(*status, peri_acp_types::event::AttemptStatus::Error);
     assert_eq!(
         *error_kind,
-        Some(peri_acp_types::event::TurnErrorKind::Internal)
+        Some(peri_acp_types::event::AttemptErrorKind::Internal)
     );
 
     let operations = sink.operations.lock().unwrap();
@@ -256,8 +256,8 @@ async fn test_forwarder_join_error_fails_turn_before_done_without_late_usage() {
         .expect("join error must publish AgentExecutionFailed");
     let terminal_index = operations
         .iter()
-        .position(|operation| operation.contains("turn_ended"))
-        .expect("join error must publish TurnEnded(Error/Internal)");
+        .position(|operation| operation.contains("attempt_ended"))
+        .expect("join error must publish AttemptEnded(Error/Internal)");
     let done_index = operations
         .iter()
         .position(|operation| operation == "done:end_turn")
@@ -272,7 +272,7 @@ async fn test_forwarder_join_error_fails_turn_before_done_without_late_usage() {
 }
 
 /// [回归测试] 取消发生在真实 ModelStream 已返回之后，ACP 仍必须
-/// 对 PromptResult、TurnEnded 和 push_done 给出唯一且一致的 cancelled 终态。
+/// 对 PromptResult、AttemptEnded 和 push_done 给出唯一且一致的 cancelled 终态。
 #[cfg(not(windows))]
 #[tokio::test]
 async fn test_cancel_during_reason_has_one_interrupted_terminal() {
@@ -314,22 +314,22 @@ async fn test_cancel_during_reason_has_one_interrupted_terminal() {
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(event, ExecutorEvent::TurnStarted { .. }))
+            .filter(|event| matches!(event, ExecutorEvent::AttemptStarted { .. }))
             .count(),
         1
     );
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(event, ExecutorEvent::TurnEnded { .. }))
+            .filter(|event| matches!(event, ExecutorEvent::AttemptEnded { .. }))
             .count(),
         1
     );
     assert!(events.iter().any(|event| matches!(
         event,
-        ExecutorEvent::TurnEnded {
-            status: peri_acp_types::event::TurnStatus::Interrupted,
-            error_kind: Some(peri_acp_types::event::TurnErrorKind::Interrupted),
+        ExecutorEvent::AttemptEnded {
+            status: peri_acp_types::event::AttemptStatus::Interrupted,
+            error_kind: Some(peri_acp_types::event::AttemptErrorKind::Interrupted),
             ..
         }
     )));
@@ -343,7 +343,7 @@ async fn test_cancel_during_reason_has_one_interrupted_terminal() {
     );
 }
 
-/// fatal 终态的兼容 failure 事件必须在唯一 TurnEnded 之前，
+/// fatal 终态的兼容 failure 事件必须在唯一 AttemptEnded 之前，
 /// 且与 PromptResult 共用同一份脱敏文案；done 仅在事件泵排空后发送。
 #[cfg(not(windows))]
 #[tokio::test]
@@ -379,8 +379,8 @@ async fn test_fatal_failure_precedes_turn_end_and_done() {
         .expect("必须发射 AgentExecutionFailed");
     let turn_end_index = operations
         .iter()
-        .position(|operation| operation.contains("turn_ended"))
-        .expect("必须发射 TurnEnded");
+        .position(|operation| operation.contains("attempt_ended"))
+        .expect("必须发射 AttemptEnded");
     let done_index = operations
         .iter()
         .position(|operation| operation == "done:end_turn")
@@ -389,7 +389,7 @@ async fn test_fatal_failure_precedes_turn_end_and_done() {
     assert_eq!(
         operations
             .iter()
-            .filter(|operation| operation.contains("turn_ended"))
+            .filter(|operation| operation.contains("attempt_ended"))
             .count(),
         1
     );
@@ -403,9 +403,9 @@ async fn test_fatal_failure_precedes_turn_end_and_done() {
     let turn_end: ExecutorEvent = serde_json::from_str(&operations[turn_end_index]).unwrap();
     assert!(matches!(
         turn_end,
-        ExecutorEvent::TurnEnded {
-            status: peri_acp_types::event::TurnStatus::Error,
-            error_kind: Some(peri_acp_types::event::TurnErrorKind::LlmFailure),
+        ExecutorEvent::AttemptEnded {
+            status: peri_acp_types::event::AttemptStatus::Error,
+            error_kind: Some(peri_acp_types::event::AttemptErrorKind::LlmFailure),
             ..
         }
     ));

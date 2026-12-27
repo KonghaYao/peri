@@ -25,8 +25,8 @@ mod user_input;
 
 pub use cron_owner::CronOwner;
 pub use execution::{
-    bounded_error_message, ExecutionFailure, ExecutionFailureKind, PromptResult,
-    TurnTelemetryOutcome, EXECUTION_FAILURE_FALLBACK_MESSAGE,
+    bounded_error_message, AttemptTelemetryOutcome, ExecutionFailure, ExecutionFailureKind,
+    PromptResult, EXECUTION_FAILURE_FALLBACK_MESSAGE,
 };
 pub use inbox::{InboxHandle, SessionInbox};
 #[cfg(feature = "test-support")]

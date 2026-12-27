@@ -260,10 +260,11 @@ impl Harness {
         let capabilities = &forwarded.params["capabilities"];
         assert_eq!(capabilities["_meta"]["peri.userInputQueue"], true);
         assert_eq!(capabilities["_meta"]["peri.replay"], true);
-        let response = crate::dispatch::init::initialize_response(json!({
-            "session": {},
-            "_meta": {"peri.extensions": capabilities["_meta"]["peri.extensions"] == true}
-        }));
+        let caps =
+            peri_acp_types::PeriCaps::from_client_meta(capabilities["_meta"].as_object().unwrap());
+        let mut response = crate::dispatch::build_initialize_response(&caps, None);
+        response["capabilities"]["_meta"]["peri.extensions"] =
+            json!(capabilities["_meta"]["peri.extensions"] == true);
         self.respond(forwarded.id, Ok(response)).await;
         let (answered, result) = self.expect_out().await.response();
         assert_eq!(answered, id);
@@ -469,7 +470,7 @@ impl Harness {
     }
 
     /// Turn started event (`running` publication point for tests).
-    pub(super) async fn start_turn(&self, sid: &str) {
+    pub(super) async fn start_attempt(&self, sid: &str) {
         self.v2.send_notification("session/update", json!({
             "sessionId":sid, "update":{"sessionUpdate":"state_update","state":"running"},
             "_meta":{"peri.requestId":"run-id","peri.generation":"g","peri.runKind":"queued"}
@@ -526,7 +527,7 @@ pub(super) async fn expect_error(harness: &Harness, id: RequestId, expected: i64
 }
 
 pub(super) async fn begin_turn(harness: &Harness, sid: &str) {
-    harness.start_turn(sid).await;
+    harness.start_attempt(sid).await;
     expect_state(harness, sid, "running").await;
 }
 

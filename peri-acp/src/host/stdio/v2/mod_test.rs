@@ -334,7 +334,7 @@ async fn internal_and_obsolete_methods_are_rejected_even_with_extensions() {
         "session/load",
         "session/set_mode",
         "session/set_model",
-        "_peri/turn",
+        "_peri/attempt",
     ]
     .into_iter()
     .enumerate()

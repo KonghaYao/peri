@@ -197,7 +197,7 @@ async fn cancel_pending_hook(hook: PendingHook) {
         None,
     );
     let mut context = StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     );
@@ -245,7 +245,7 @@ async fn cancel_pending_hook(hook: PendingHook) {
         );
     }
 
-    let next_turn = crate::session::turn::TurnContext::new(
+    let next_turn = crate::session::attempt::AttemptContext::new(
         Arc::from("/tmp/cancel-hooks"),
         Arc::new(tokio_util::sync::CancellationToken::new()),
     );
@@ -307,7 +307,7 @@ async fn cancel_pending_batch_approval_preserves_result_count() {
         None,
     );
     let mut context = StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     );
@@ -362,7 +362,7 @@ async fn cancel_pending_first_turn_reminder() {
         None,
     );
     let mut context = StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     );
@@ -422,7 +422,7 @@ async fn cancel_pending_tool_postprocessing(hook: PendingHook) {
         None,
     );
     let mut context = StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     );
@@ -502,7 +502,7 @@ async fn cancelled_startup_does_not_poll_or_commit_candidate() {
         None,
     );
     let context = StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     );

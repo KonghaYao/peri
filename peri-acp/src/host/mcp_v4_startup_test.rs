@@ -33,8 +33,8 @@ use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use futures::stream;
+use peri_acp_types::event::AttemptStatus;
 use peri_acp_types::event::ExecutorEvent;
-use peri_acp_types::event::TurnStatus;
 use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::ports::McpPoolPort;
@@ -365,7 +365,7 @@ async fn run_prompt(
 }
 
 /// fatal 终态的统一断言：模型 0 次调用、failure=Internal、事件序列
-/// `AgentExecutionFailed → TurnEnded(Error) → done` 各一次，并核对真实失败经
+/// `AgentExecutionFailed → AttemptEnded(Error) → done` 各一次，并核对真实失败经
 /// 标准 ACP 投影后的 wire 形态（-32000 / `data.kind = internal`，无 status /
 /// diagnostic 附加字段）。
 fn assert_fatal_without_reason(
@@ -416,7 +416,7 @@ fn assert_fatal_without_reason(
     let ended: Vec<usize> = operations
         .iter()
         .enumerate()
-        .filter(|(_, operation)| operation.contains("\"turn_ended\""))
+        .filter(|(_, operation)| operation.contains("\"attempt_ended\""))
         .map(|(index, _)| index)
         .collect();
     assert_eq!(ended.len(), 1, "terminal 事件必须唯一");
@@ -429,8 +429,8 @@ fn assert_fatal_without_reason(
     assert!(
         matches!(
             turn_end,
-            ExecutorEvent::TurnEnded {
-                status: TurnStatus::Error,
+            ExecutorEvent::AttemptEnded {
+                status: AttemptStatus::Error,
                 ..
             }
         ),

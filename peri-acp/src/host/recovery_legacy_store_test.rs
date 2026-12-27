@@ -332,7 +332,7 @@ async fn schema_v13_read_only_entry_serves_history_with_execution_block() {
     super::wire_tests::push_request(
         &harness,
         3,
-        "_peri/turn",
+        "_peri/attempt",
         json!({
             "sessionId": thread_id,
             "message":{"role":"user","content":"continue"},

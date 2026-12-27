@@ -173,7 +173,7 @@ async fn fixture(
         ),
     ])));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

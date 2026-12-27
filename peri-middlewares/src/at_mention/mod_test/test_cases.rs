@@ -84,7 +84,7 @@ pub(super) async fn context_with(
         None,
     );
     let mut ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -509,7 +509,7 @@ pub(super) async fn mention_batch_reads_first_input_without_replaying_history() 
         ));
     }
     let mut ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -553,7 +553,7 @@ pub(super) async fn explicit_empty_batch_does_not_read_history() {
     );
     session.transcript().write().append(original.clone());
     let mut ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

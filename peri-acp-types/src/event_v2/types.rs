@@ -3,19 +3,19 @@
 use crate::error::SafeSubagentFailure;
 use crate::event::ExecutorEvent;
 use crate::identity::AgentId;
+use crate::identity::AttemptId;
 use crate::messages::BaseMessage;
-use crate::session::TurnId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-// ─── TurnErrorReason ──────────────────────────────────────────────────────────
+// ─── AttemptErrorReason ──────────────────────────────────────────────────────────
 
 /// Turn 中止原因
 ///
-/// 用于 `ObserveEvent::TurnError`，标识 turn 非正常结束的根因。
+/// 用于 `ObserveEvent::AttemptError`，标识 turn 非正常结束的根因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TurnErrorReason {
+pub enum AttemptErrorReason {
     /// 用户主动中断（cancel token 触发）
     Interrupted,
     /// 执行超时
@@ -30,7 +30,7 @@ pub enum TurnErrorReason {
     MaxIterations,
 }
 
-impl fmt::Display for TurnErrorReason {
+impl fmt::Display for AttemptErrorReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Interrupted => write!(f, "interrupted"),
@@ -47,15 +47,18 @@ impl fmt::Display for TurnErrorReason {
 
 /// 渲染层事件 — TUI / 门户消费，驱动实时 UI 更新
 ///
-/// critical 通道有界，满时降级丢弃。所有变体强制携带 `turn_id` 和 `agent_id`。
+/// critical 通道有界，满时降级丢弃。所有变体强制携带 `attempt_id` 和 `agent_id`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RenderEvent {
     /// Execution is awaiting asynchronous work; its owner remains alive.
     /// Ordered before subsequent output, which resumes the loading projection.
-    TurnSuspended { turn_id: TurnId, agent_id: AgentId },
+    AttemptSuspended {
+        attempt_id: AttemptId,
+        agent_id: AgentId,
+    },
     /// 用户输入已进入 canonical transcript，与后续 assistant 输出保持 FIFO。
     UserInputDelivered {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         generation: String,
         input_id: String,
@@ -67,7 +70,7 @@ pub enum RenderEvent {
     /// 同一消息的所有 chunk 共享该 ID；变化即新消息——TUI 据此做段边界与
     /// 推理结束推断（ACP 标准 messageId 语义）。
     TextChunk {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         message_id: crate::messages::MessageId,
         chunk: String,
@@ -76,24 +79,24 @@ pub enum RenderEvent {
     ///
     /// `message_id` 语义同 `TextChunk`：与同消息的文本块共享同一 ID。
     ThinkingChunk {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         message_id: crate::messages::MessageId,
         chunk: String,
     },
     /// 工具调用开始
     ToolStarted {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         tool_call_id: String,
         name: String,
         input: serde_json::Value,
         /// 该工具调用所属 assistant 消息的稳定身份。
         ///
-        /// 与 `turn_id` 区分：同一 turn 可包含多次 LLM 调用（多条 assistant
+        /// 与 `attempt_id` 区分：同一 turn 可包含多次 LLM 调用（多条 assistant
         /// 消息）。纯工具响应轮次没有文本/推理 chunk 提供消息边界，只有发射点
         /// 知道真实所属消息，故必须显式携带。`None` 表示发射点不可知（例如嵌套
-        /// 执行入口），消费方不得用 `turn_id` 冒充。
+        /// 执行入口），消费方不得用 `attempt_id` 冒充。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_message_id: Option<crate::messages::MessageId>,
         /// 发射点对 `origin_message_id` 可回读性的确认（wire 三态）。
@@ -110,7 +113,7 @@ pub enum RenderEvent {
     /// `output` 携带工具输出文本（成功）或错误信息（失败）。与 v1
     /// `ExecutorEvent::ToolEnd` 字段对齐，便于 共享协议映射 透传到 TUI。
     ToolEnded {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         tool_call_id: String,
         name: String,
@@ -124,7 +127,7 @@ pub enum RenderEvent {
     },
     /// 上下文窗口预算警告
     BudgetWarning {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         used_tokens: u64,
         total_tokens: u64,
@@ -132,7 +135,7 @@ pub enum RenderEvent {
     },
     /// HITL 审批等待中（暂停循环等待用户响应）
     HitlPending {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         tool_call_id: String,
         tool_name: String,
@@ -143,14 +146,14 @@ pub enum RenderEvent {
     /// 让消费方（TUI）能精确同步规范状态——避免依赖 Render 事件流自洽重建
     /// transcript（后者会让多迭代场景下文本被错误地渲染在工具调用之前）。
     ///
-    /// **为何在 Render 层？** TurnCompleted 必须与同迭代的 TextChunk/ToolStarted/
+    /// **为何在 Render 层？** StepCommitted 必须与同迭代的 TextChunk/ToolStarted/
     /// ToolEnded 保持严格的 FIFO 顺序——否则跨迭代场景下，TUI forwarder 的
     /// biased select! 会优先消费下一迭代的 TextChunk（在 render_rx），把上一
-    /// 迭代的 TurnCompleted（在 state_rx）拖到后面，导致 partial 混合两轮内容，
-    /// 渲染出"新文本在旧工具之前"的顺序错乱。把 TurnCompleted 放到 render_tx
+    /// 迭代的 StepCommitted（在 state_rx）拖到后面，导致 partial 混合两轮内容，
+    /// 渲染出"新文本在旧工具之前"的顺序错乱。把 StepCommitted 放到 render_tx
     /// 同一通道，FIFO 保证顺序。
-    TurnCompleted {
-        turn_id: TurnId,
+    StepCommitted {
+        attempt_id: AttemptId,
         agent_id: AgentId,
         steps: usize,
         elapsed_secs: f64,
@@ -159,18 +162,18 @@ pub enum RenderEvent {
 }
 
 impl RenderEvent {
-    /// 提取 turn_id
-    pub fn turn_id(&self) -> TurnId {
+    /// 提取 attempt_id
+    pub fn attempt_id(&self) -> &AttemptId {
         match self {
-            Self::TextChunk { turn_id, .. }
-            | Self::TurnSuspended { turn_id, .. }
-            | Self::UserInputDelivered { turn_id, .. }
-            | Self::ThinkingChunk { turn_id, .. }
-            | Self::ToolStarted { turn_id, .. }
-            | Self::ToolEnded { turn_id, .. }
-            | Self::BudgetWarning { turn_id, .. }
-            | Self::HitlPending { turn_id, .. }
-            | Self::TurnCompleted { turn_id, .. } => *turn_id,
+            Self::TextChunk { attempt_id, .. }
+            | Self::AttemptSuspended { attempt_id, .. }
+            | Self::UserInputDelivered { attempt_id, .. }
+            | Self::ThinkingChunk { attempt_id, .. }
+            | Self::ToolStarted { attempt_id, .. }
+            | Self::ToolEnded { attempt_id, .. }
+            | Self::BudgetWarning { attempt_id, .. }
+            | Self::HitlPending { attempt_id, .. }
+            | Self::StepCommitted { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -178,14 +181,14 @@ impl RenderEvent {
     pub fn agent_id(&self) -> AgentId {
         match self {
             Self::TextChunk { agent_id, .. }
-            | Self::TurnSuspended { agent_id, .. }
+            | Self::AttemptSuspended { agent_id, .. }
             | Self::UserInputDelivered { agent_id, .. }
             | Self::ThinkingChunk { agent_id, .. }
             | Self::ToolStarted { agent_id, .. }
             | Self::ToolEnded { agent_id, .. }
             | Self::BudgetWarning { agent_id, .. }
             | Self::HitlPending { agent_id, .. }
-            | Self::TurnCompleted { agent_id, .. } => *agent_id,
+            | Self::StepCommitted { agent_id, .. } => *agent_id,
         }
     }
 }
@@ -194,29 +197,29 @@ impl RenderEvent {
 
 /// 状态层事件 — 外部状态同步消费
 ///
-/// critical 通道有界，满时降级丢弃。所有变体强制携带 `turn_id` 和 `agent_id`。
+/// critical 通道有界，满时降级丢弃。所有变体强制携带 `attempt_id` 和 `agent_id`。
 ///
-/// **注意**：`TurnCompleted` 已迁移到 `RenderEvent`（详见 `RenderEvent::TurnCompleted`
+/// **注意**：`StepCommitted` 已迁移到 `RenderEvent`（详见 `RenderEvent::StepCommitted`
 /// 文档），原因是跨迭代顺序保证需要 FIFO，而 state_tx 与 render_tx 是独立通道，
 /// biased select! 无法保证跨通道顺序。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StateEvent {
     /// 已取得执行权，客户端须在 HITL 请求到达前建立本次交互身份。
     UserInputRunStarted {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         generation: String,
         request_id: String,
     },
     /// 会话级待发队列投影；正文只允许进入协商过的专用客户端通道。
     UserInputQueueChanged {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         snapshot: crate::session::UserInputQueueSnapshot,
     },
     /// Low-frequency protocol display event emitted at the queue→transcript boundary.
     ProtocolEvent {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         event: Box<ExecutorEvent>,
     },
@@ -231,7 +234,7 @@ pub enum StateEvent {
     /// `StateSnapshot(Vec<BaseMessage>)`），TUI 据此区分「元数据快照」与「完整快照」，
     /// 避免空消息列表误清空 `MessagePipeline::completed`。
     StateSnapshot {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         message_count: usize,
         total_tokens: u64,
@@ -246,7 +249,7 @@ pub enum StateEvent {
     },
     /// 当前 session 的 Goal 详情投影。
     GoalSnapshot {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         objective: Option<String>,
         status: Option<crate::goal::GoalStatus>,
@@ -263,22 +266,22 @@ pub enum StateEvent {
     /// 消息 emit 与 agent 将 MQ 消息写入 transcript 在同一代码点（End 阶段），
     /// 保证 TUI 气泡位于已于 committed 归档的 turn 之后、当前 turn 之前。
     SyntheticUserMessage {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         text: String,
     },
 }
 
 impl StateEvent {
-    /// 提取 turn_id
-    pub fn turn_id(&self) -> TurnId {
+    /// 提取 attempt_id
+    pub fn attempt_id(&self) -> &AttemptId {
         match self {
-            Self::ProtocolEvent { turn_id, .. }
-            | Self::UserInputRunStarted { turn_id, .. }
-            | Self::UserInputQueueChanged { turn_id, .. }
-            | Self::StateSnapshot { turn_id, .. }
-            | Self::GoalSnapshot { turn_id, .. }
-            | Self::SyntheticUserMessage { turn_id, .. } => *turn_id,
+            Self::ProtocolEvent { attempt_id, .. }
+            | Self::UserInputRunStarted { attempt_id, .. }
+            | Self::UserInputQueueChanged { attempt_id, .. }
+            | Self::StateSnapshot { attempt_id, .. }
+            | Self::GoalSnapshot { attempt_id, .. }
+            | Self::SyntheticUserMessage { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -300,12 +303,12 @@ impl StateEvent {
 /// 观测层事件 — 遥测 / 持久化消费
 ///
 /// broadcast 通道，允许任意消费者订阅。慢消费者自动跳过。
-/// 所有变体强制携带 `turn_id` 和 `agent_id`。
+/// 所有变体强制携带 `attempt_id` 和 `agent_id`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ObserveEvent {
     /// LLM 调用开始
     LlmCallStart {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
         /// LLM 输入消息快照（Arc 浅拷贝，与 v1 ExecutorEvent::LlmCallStart.messages 对齐）
@@ -315,7 +318,7 @@ pub enum ObserveEvent {
     },
     /// LLM 调用结束
     LlmCallEnd {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
         model: String,
@@ -338,7 +341,7 @@ pub enum ObserveEvent {
     },
     /// Compact 阶段开始
     CompactStarted {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
         /// 压缩策略（Micro / Full / Smart）
@@ -350,7 +353,7 @@ pub enum ObserveEvent {
     /// 以为压缩发生了），需要独立的结束观测闭合 span。仅"确有压缩变更"的路径
     /// emit `MessagesCompacted`。
     CompactEnded {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
         /// 压缩策略（Micro / Full / Smart）
@@ -363,7 +366,7 @@ pub enum ObserveEvent {
     },
     /// 消息被压缩
     MessagesCompacted {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         before_count: usize,
         after_count: usize,
@@ -405,15 +408,15 @@ pub enum ObserveEvent {
         outcome: crate::compact::CompactOutcome,
     },
     /// Turn 异常中止
-    TurnError {
-        turn_id: TurnId,
+    AttemptError {
+        attempt_id: AttemptId,
         agent_id: AgentId,
-        reason: TurnErrorReason,
+        reason: AttemptErrorReason,
         message: String,
     },
     /// 子 Agent 开始
     SubagentStart {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         child_agent_id: AgentId,
         agent_name: String,
@@ -427,7 +430,7 @@ pub enum ObserveEvent {
     },
     /// 子 Agent 结束
     SubagentStop {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         child_agent_id: AgentId,
         agent_name: String,
@@ -445,7 +448,7 @@ pub enum ObserveEvent {
     /// tracer 在 `on_llm_start` 建 generation_data 缓存后，本事件写入 `raw_body`
     /// 字段；`on_llm_end` 时优先用 raw_body，fallback 到 messages+tools 抽象序列化。
     LlmRequestPayload {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
         body: std::sync::Arc<serde_json::Value>,
@@ -453,7 +456,7 @@ pub enum ObserveEvent {
     // ── langfuse v2：Reason 推理分片 ──
     /// AI 推理分片（流式 thinking chunk 的遥测投射）
     AiReasoningChunk {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         text: String,
         source_agent_id: Option<String>,
@@ -461,13 +464,13 @@ pub enum ObserveEvent {
     // ── langfuse v2：阶段生命周期 ──
     /// ReAct 阶段开始
     StageStarted {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         stage: crate::event::Stage,
     },
     /// ReAct 阶段结束
     StageEnded {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         stage: crate::event::Stage,
         status: crate::event::StageStatus,
@@ -476,7 +479,7 @@ pub enum ObserveEvent {
     // ── langfuse v2：Receive 队列排空 ──
     /// MessageQueue 排空统计
     MessageQueueDrained {
-        turn_id: TurnId,
+        attempt_id: AttemptId,
         agent_id: AgentId,
         prompt: usize,
         defer: usize,
@@ -490,22 +493,22 @@ pub enum ObserveEvent {
 }
 
 impl ObserveEvent {
-    /// 提取 turn_id
-    pub fn turn_id(&self) -> TurnId {
+    /// 提取 attempt_id
+    pub fn attempt_id(&self) -> &AttemptId {
         match self {
-            Self::LlmCallStart { turn_id, .. }
-            | Self::LlmCallEnd { turn_id, .. }
-            | Self::CompactStarted { turn_id, .. }
-            | Self::CompactEnded { turn_id, .. }
-            | Self::MessagesCompacted { turn_id, .. }
-            | Self::TurnError { turn_id, .. }
-            | Self::SubagentStart { turn_id, .. }
-            | Self::SubagentStop { turn_id, .. }
-            | Self::LlmRequestPayload { turn_id, .. }
-            | Self::AiReasoningChunk { turn_id, .. }
-            | Self::StageStarted { turn_id, .. }
-            | Self::StageEnded { turn_id, .. }
-            | Self::MessageQueueDrained { turn_id, .. } => *turn_id,
+            Self::LlmCallStart { attempt_id, .. }
+            | Self::LlmCallEnd { attempt_id, .. }
+            | Self::CompactStarted { attempt_id, .. }
+            | Self::CompactEnded { attempt_id, .. }
+            | Self::MessagesCompacted { attempt_id, .. }
+            | Self::AttemptError { attempt_id, .. }
+            | Self::SubagentStart { attempt_id, .. }
+            | Self::SubagentStop { attempt_id, .. }
+            | Self::LlmRequestPayload { attempt_id, .. }
+            | Self::AiReasoningChunk { attempt_id, .. }
+            | Self::StageStarted { attempt_id, .. }
+            | Self::StageEnded { attempt_id, .. }
+            | Self::MessageQueueDrained { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -517,7 +520,7 @@ impl ObserveEvent {
             | Self::CompactStarted { agent_id, .. }
             | Self::CompactEnded { agent_id, .. }
             | Self::MessagesCompacted { agent_id, .. }
-            | Self::TurnError { agent_id, .. }
+            | Self::AttemptError { agent_id, .. }
             | Self::SubagentStart { agent_id, .. }
             | Self::SubagentStop { agent_id, .. }
             | Self::LlmRequestPayload { agent_id, .. }
@@ -542,12 +545,12 @@ pub enum Event {
 }
 
 impl Event {
-    /// 提取 turn_id（从内层事件中取出）
-    pub fn turn_id(&self) -> TurnId {
+    /// 提取 attempt_id（从内层事件中取出）
+    pub fn attempt_id(&self) -> &AttemptId {
         match self {
-            Self::Render(e) => e.turn_id(),
-            Self::State(e) => e.turn_id(),
-            Self::Observe(e) => e.turn_id(),
+            Self::Render(e) => e.attempt_id(),
+            Self::State(e) => e.attempt_id(),
+            Self::Observe(e) => e.attempt_id(),
         }
     }
 

@@ -6,7 +6,7 @@ impl ItemLog {
             // `ingest_batch` stages items; this arm keeps the match total for
             // callers that hand over a single projected event.
             Projected::Item(item) => self.push_item(item).await,
-            // The gateway opens the turn before `_peri/turn`, so the
+            // The gateway opens the turn before `_peri/attempt`, so the
             // host's own start frame only confirms the generation. A queued
             // (MQ) run has its own request id: it is adopted as the
             // continuation of the open turn, never a second Swarm turn.

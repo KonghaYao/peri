@@ -1,0 +1,106 @@
+use std::sync::Arc;
+
+use peri_acp_types::session::MessageQueue;
+use peri_acp_types::session_resources::SessionResources;
+use peri_acp_types::tasks::TaskManager;
+
+use super::activation::{self, PendingRequest, PendingState};
+use super::{AcpServerConfig, SharedSessions};
+use crate::session::SessionManager;
+
+pub(crate) struct PendingContinuationProbe {
+    sessions: SharedSessions,
+    session_manager: SessionManager,
+    session_resources: Arc<dyn SessionResources>,
+}
+
+impl PendingContinuationProbe {
+    pub(crate) fn new(sessions: &SharedSessions, cfg: &AcpServerConfig) -> Self {
+        Self {
+            sessions: Arc::clone(sessions),
+            session_manager: cfg.session_manager.clone(),
+            session_resources: Arc::clone(&cfg.session_resources),
+        }
+    }
+
+    pub(crate) async fn pending_continuation(&self, session_id: &str) -> bool {
+        let state = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(PendingState::from_state);
+        let (pending, _, tasks) = Self::check(&self.session_manager, session_id, state).await;
+        Self::expected(
+            &self.session_manager,
+            self.session_resources.as_ref(),
+            session_id,
+            &pending,
+            tasks.as_deref(),
+        )
+        .await
+    }
+
+    /// Rewind 已持有 sessions 锁；用提交后的快照，不从探针重入该锁。
+    pub(super) async fn after_mutation(
+        cfg: &AcpServerConfig,
+        session_id: &str,
+        state: Option<PendingState>,
+    ) -> bool {
+        let (pending, _, tasks) = Self::check(&cfg.session_manager, session_id, state).await;
+        Self::expected(
+            &cfg.session_manager,
+            cfg.session_resources.as_ref(),
+            session_id,
+            &pending,
+            tasks.as_deref(),
+        )
+        .await
+    }
+
+    /// 结算复用同一次准入查询，调用方先清理执行占位和失败水位。
+    pub(super) async fn check(
+        manager: &SessionManager,
+        session_id: &str,
+        state: Option<PendingState>,
+    ) -> (
+        PendingRequest,
+        Option<MessageQueue>,
+        Option<Arc<dyn TaskManager>>,
+    ) {
+        let Some((state, runtime)) = state.zip(manager.get_session(session_id)) else {
+            return (
+                PendingRequest::Retry("session state or runtime missing".into()),
+                None,
+                None,
+            );
+        };
+        let queue = runtime.v2_message_queue.clone();
+        let activation = Arc::clone(&runtime.activation);
+        let mailbox = Arc::clone(&runtime.async_result_mailbox);
+        let tasks = Arc::clone(&runtime.task_manager);
+        drop(runtime);
+        let pending =
+            activation::pending_request(session_id, &state, &queue, &activation, &mailbox).await;
+        (pending, Some(queue), Some(tasks))
+    }
+
+    pub(super) async fn expected(
+        manager: &SessionManager,
+        resources: &dyn SessionResources,
+        session_id: &str,
+        pending: &PendingRequest,
+        tasks: Option<&dyn TaskManager>,
+    ) -> bool {
+        match pending {
+            PendingRequest::Ready(_) => return true,
+            PendingRequest::Retry(error) => {
+                tracing::warn!(%session_id, %error, "无法确认自动续跑，保守上报 pendingContinuation");
+                return true;
+            }
+            PendingRequest::Idle => {}
+        }
+        tasks.is_some_and(|tasks| tasks.active_count_including_children() > 0)
+            || super::recovery::has_pending_child_results(manager, resources, session_id).await
+    }
+}

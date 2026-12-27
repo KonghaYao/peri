@@ -48,7 +48,7 @@ fn queue_initialize_params() -> Value {
     json!({
         "protocolVersion": 2,
         "info": {"name": "queue-tests", "version": "1"},
-        "capabilities": {"_meta": {"peri.extensions": true, "peri.userInputQueue": true}}
+        "capabilities": {"_meta": {"peri.extensions": true, "peri.eventSchema":2,"peri.userInputQueue": true}}
     })
 }
 
@@ -444,9 +444,21 @@ async fn test_user_input_run_started_is_delivered_before_execution_can_continue(
             .attach_attempt(&ticket, tokio_util::sync::CancellationToken::new())
             .await
     );
-    crate::host::user_input::publish_run_started(&sid, &mailbox, &ticket, &cfg, &transport_dyn)
-        .await
-        .unwrap();
+    let notifications = crate::host::execution::ExecutionNotifications::from_params(
+        &mut json!({"requestId":ticket.id}),
+        crate::host::PromptOrigin::QueuedUser,
+    )
+    .unwrap();
+    crate::host::user_input::publish_run_started(
+        &sid,
+        &mailbox,
+        &ticket,
+        &notifications,
+        &cfg,
+        &transport_dyn,
+    )
+    .await
+    .unwrap();
     let started: Vec<_> = transport
         .notifications()
         .into_iter()

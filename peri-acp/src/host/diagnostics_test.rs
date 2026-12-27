@@ -111,7 +111,7 @@ async fn successful_and_cancelled_responses_are_not_warning_logs() {
     ] {
         let (_client, server) = mpsc::mpsc_transport_pair();
         let buffer = LogBuffer::default();
-        ResponseDiagnostics::new(RequestId::Number(1), "_peri/turn", &json!({}))
+        ResponseDiagnostics::new(RequestId::Number(1), "_peri/attempt", &json!({}))
             .send(&server, result)
             .with_subscriber(buffer.subscriber())
             .await

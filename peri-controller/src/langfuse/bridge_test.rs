@@ -22,10 +22,10 @@ use langfuse_client::types::ObservationType;
 use langfuse_client::IngestionEvent;
 use parking_lot::Mutex;
 use peri_acp_types::identity::AgentId;
+use peri_acp_types::identity::AttemptId;
 use peri_agent::agent::events::{Stage, StageStatus};
 use peri_agent::agent::events_v2::{ObserveEvent, RenderEvent};
 use peri_agent::agent::LangfuseBridgeLike;
-use peri_agent::session::turn::TurnId;
 
 use crate::langfuse::bridge::LangfuseBridge;
 use crate::langfuse::config::LangfuseConfig;
@@ -47,7 +47,7 @@ struct Harness {
     b2: LangfuseBridge,
     session: Arc<FakeLangfuseSession>,
     tracer: Arc<Mutex<LangfuseTracer>>,
-    turn: TurnId,
+    turn: AttemptId,
     main: AgentId,
 }
 
@@ -83,7 +83,7 @@ fn harness() -> Harness {
         b2,
         session,
         tracer,
-        turn: TurnId::new(),
+        turn: AttemptId::new(),
         main,
     }
 }
@@ -93,7 +93,7 @@ impl Harness {
 
     fn main_stage_start(&self, stage: Stage) {
         self.b1.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             stage,
         });
@@ -101,7 +101,7 @@ impl Harness {
 
     fn main_stage_end(&self, stage: Stage, status: StageStatus) {
         self.b1.process_observe_event(&ObserveEvent::StageEnded {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             stage,
             status,
@@ -111,7 +111,7 @@ impl Harness {
 
     fn main_llm_start(&self, step: usize) {
         self.b1.process_observe_event(&ObserveEvent::LlmCallStart {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             step,
             messages: Arc::new(Vec::new()),
@@ -121,7 +121,7 @@ impl Harness {
 
     fn main_llm_end(&self, step: usize, output: &str) {
         self.b1.process_observe_event(&ObserveEvent::LlmCallEnd {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             step,
             model: "claude-4.7".to_string(),
@@ -133,7 +133,7 @@ impl Harness {
 
     fn main_tool_start(&self, tool_call_id: &str, name: &str) {
         self.b1.process_render_event(&RenderEvent::ToolStarted {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             tool_call_id: tool_call_id.to_string(),
             name: name.to_string(),
@@ -146,7 +146,7 @@ impl Harness {
     fn main_tool_end(&self, tool_call_id: &str) {
         self.b1.process_render_event(&RenderEvent::ToolEnded {
             images: Vec::new(),
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             tool_call_id: tool_call_id.to_string(),
             name: "Agent".to_string(),
@@ -160,7 +160,7 @@ impl Harness {
 
     fn child_start(&self, child: AgentId, name: &str, is_background: bool) {
         self.b2.process_observe_event(&ObserveEvent::SubagentStart {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             child_agent_id: child,
             agent_name: name.to_string(),
@@ -171,7 +171,7 @@ impl Harness {
 
     fn child_stop(&self, child: AgentId, result: &str) {
         self.b2.process_observe_event(&ObserveEvent::SubagentStop {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: self.main,
             child_agent_id: child,
             agent_name: "fork".to_string(),
@@ -183,7 +183,7 @@ impl Harness {
 
     fn child_stage_start(&self, child: AgentId, stage: Stage) {
         self.b2.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: child,
             stage,
         });
@@ -191,7 +191,7 @@ impl Harness {
 
     fn child_stage_end(&self, child: AgentId, stage: Stage, status: StageStatus) {
         self.b2.process_observe_event(&ObserveEvent::StageEnded {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: child,
             stage,
             status,
@@ -201,7 +201,7 @@ impl Harness {
 
     fn child_llm_start(&self, child: AgentId, step: usize) {
         self.b2.process_observe_event(&ObserveEvent::LlmCallStart {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: child,
             step,
             messages: Arc::new(Vec::new()),
@@ -211,7 +211,7 @@ impl Harness {
 
     fn child_llm_end(&self, child: AgentId, step: usize, output: &str) {
         self.b2.process_observe_event(&ObserveEvent::LlmCallEnd {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: child,
             step,
             model: "claude-4.7".to_string(),
@@ -223,7 +223,7 @@ impl Harness {
 
     fn child_tool_start(&self, child: AgentId, tool_call_id: &str, name: &str) {
         self.b2.process_render_event(&RenderEvent::ToolStarted {
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: child,
             tool_call_id: tool_call_id.to_string(),
             name: name.to_string(),
@@ -236,7 +236,7 @@ impl Harness {
     fn child_tool_end(&self, child: AgentId, tool_call_id: &str) {
         self.b2.process_render_event(&RenderEvent::ToolEnded {
             images: Vec::new(),
-            turn_id: self.turn,
+            attempt_id: self.turn.clone(),
             agent_id: child,
             tool_call_id: tool_call_id.to_string(),
             name: "Bash".to_string(),
@@ -251,7 +251,7 @@ impl Harness {
         drop(
             self.tracer
                 .lock()
-                .on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed),
+                .on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed),
         );
     }
 }
@@ -946,7 +946,7 @@ fn an_llm_call_without_provider_usage_does_not_bill_zero_tokens() {
     let h = harness();
     h.main_llm_start(0);
     h.b1.process_observe_event(&ObserveEvent::LlmCallEnd {
-        turn_id: h.turn,
+        attempt_id: h.turn,
         agent_id: h.main,
         step: 0,
         model: "claude-4.7".to_string(),

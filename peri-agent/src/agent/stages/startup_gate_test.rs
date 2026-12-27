@@ -268,7 +268,7 @@ async fn test_react_start_gate_publishes_candidate_before_first_reason_and_runs_
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(StartupGateLLM {
             calls: Arc::clone(&llm_calls),
@@ -349,7 +349,7 @@ async fn test_react_start_gate_error_stops_before_compact_without_publishing_can
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(StartupGateLLM {
             calls: Arc::clone(&llm_calls),
@@ -416,7 +416,7 @@ async fn test_react_start_gate_interrupted_maps_to_interrupted_not_fatal() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(StartupGateLLM {
             calls: Arc::clone(&llm_calls),
@@ -470,7 +470,7 @@ async fn test_before_agent_soft_failure_still_reaches_reason_after_startup_gate(
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(StartupGateLLM {
             calls: Arc::clone(&llm_calls),
@@ -531,7 +531,7 @@ async fn test_react_start_gate_skipped_when_loop_exits_at_receive() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(StartupGateLLM {
             calls: Arc::clone(&llm_calls),

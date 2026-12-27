@@ -119,7 +119,7 @@ impl LangfuseTracer {
     ///
     /// v1 直调路径（无 agent_id 事件来源）：使用固定 `MAIN_AGENT_KEY` slot，
     /// 与 v2 ObserveEvent 路径（按事件 agent_id 隔离）互不干扰。
-    pub fn on_stage_start(&mut self, stage: Stage, turn_id: &str) {
+    pub fn on_stage_start(&mut self, stage: Stage, attempt_id: &str) {
         if !self.sampling.should_emit(&self.trace_id, &self.session_id) {
             return;
         }
@@ -127,7 +127,7 @@ impl LangfuseTracer {
             MAIN_AGENT_KEY,
             stage,
             &self.trace_id,
-            turn_id,
+            attempt_id,
             &self.agent_observation_id,
         );
         // 工具批次归属 Act 阶段:ToolStart 先于 StageStarted(Act) 到达时,

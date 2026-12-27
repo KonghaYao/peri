@@ -117,7 +117,7 @@ impl ServerLoop<'_> {
                         let result = crate::host::stdio::v2::list::handle(self.cfg, &params).await;
                         let _ = self.transport.send_response(id, result).await;
                     }
-                    "_peri/turn" => self.spawn_prompt(id, params).await,
+                    "_peri/attempt" => self.spawn_prompt(id, params).await,
                     "peri/mcp/control" => self.spawn_mcp_control(id, params).await,
                     "session/input/snapshot" | "_peri/cron_activity" => {
                         self.spawn_session_io(id, method, params).await;

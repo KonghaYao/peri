@@ -193,7 +193,7 @@ async fn make_scenario(cancel_on_third: bool) -> BudgetScenario {
     }));
     let (bus, handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

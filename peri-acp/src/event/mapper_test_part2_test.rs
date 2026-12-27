@@ -312,7 +312,7 @@ fn test_subagent_stopped_no_session_update() {
 fn test_compact_started_no_session_update() {
     assert_no_session_update(
         &ExecutorEvent::CompactStarted {
-            turn_id: "turn_1".into(),
+            attempt_id: "turn_1".into(),
             agent_id: "agent_1".into(),
             step: 0,
             strategy: CompactStrategy::Smart,

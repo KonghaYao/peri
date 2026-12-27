@@ -43,7 +43,7 @@ function liveState(params: RecordValue | null, state: "running" | "idle") {
 export function turnStart(params: RecordValue | null) {
     const meta = liveState(params, "running")?.meta;
     const kind = meta?.["peri.runKind"];
-    if (kind !== "queued" && kind !== "execution") return null;
+    if (kind !== "queued" && kind !== "execution" && kind !== "continuation") return null;
     const requestId = string(meta?.["peri.requestId"]);
     const generation = string(meta?.["peri.generation"]);
     return requestId && generation ? { kind, requestId, generation } as const : null;
@@ -99,7 +99,7 @@ function snapshotContentText(raw: unknown): string {
     }).join("");
 }
 
-const SNAPSHOT_EVENTS = new Set(["state_snapshot", "turn_committed", "compact_completed", "rewind_completed"]);
+const SNAPSHOT_EVENTS = new Set(["state_snapshot", "step_committed", "compact_completed", "rewind_completed"]);
 
 type WireMessage = RecordValue & { id: string; role: SnapshotMessage["role"] | "system" };
 
@@ -165,12 +165,24 @@ export function decodeSnapshotMessages(raw: unknown): SnapshotMessage[] | null {
     return messages;
 }
 
+// Schema 2 的类型集合与宿主 AcpEvent 线缆变体对应。
+const AGENT_EVENTS = new Set([
+    ...SNAPSHOT_EVENTS,
+    "user_input_queue_changed", "user_input_delivered", "state_snapshot_meta", "goal_snapshot",
+    "attempt_suspended", "subagent_started", "subagent_stopped", "compact_started",
+    "background_task_completed", "bg_tool_step", "agent_execution_failed", "context_warning",
+    "system_notification", "oauth_needed", "oauth_completed", "oauth_failed", "oauth_restored",
+    "llm_retrying", "workflow_progress", "command_feedback",
+]);
+
 export function decodeAgentEvent(raw: unknown): { type: string; value: RecordValue | null } | null {
     const event = object(raw);
     const type = string(event?.type);
     const value = object(event?.value);
     // Unit variants such as compact_started carry only a type.
-    if (!type || (event?.value !== undefined && !value)) return null;
+    if (!type || !AGENT_EVENTS.has(type) || (event?.value !== undefined && !value)) return null;
+    if (type === "attempt_suspended" && (!string(value?.attempt_id) || !string(value?.agent_id))) return null;
+    if (type === "step_committed" && (typeof value?.steps !== "number" || !Number.isSafeInteger(value.steps) || value.steps < 0)) return null;
     if (SNAPSHOT_EVENTS.has(type)) {
         if (!Array.isArray(value?.messages) || !value.messages.every(isWireMessage)) return null;
     }

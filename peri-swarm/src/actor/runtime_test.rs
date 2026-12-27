@@ -15,6 +15,24 @@ use uuid::Uuid;
 use super::session_open::resolve_session_resources;
 use super::{ChildConfig, ChildError, SessionStoreDeployment};
 
+#[test]
+fn swarm_refuses_a_host_without_the_schema_two_echo() {
+    use serde_json::{json, Value};
+    for version in [None, Some(json!(1)), Some(json!("2")), Some(Value::Null)] {
+        let mut response =
+            json!({"protocolVersion":2,"capabilities":{"_meta":{"peri.extensions":true}}});
+        if let Some(value) = version {
+            response["capabilities"]["_meta"]["peri.eventSchema"] = value;
+        }
+        assert!(
+            matches!(super::validate_event_schema(&response), Err(ChildError::Local(error))
+            if error.contains("unsupported_peri_event_schema") && error.contains("supported: [2]"))
+        );
+        response["capabilities"]["_meta"]["peri.eventSchema"] = json!(2);
+        super::validate_event_schema(&response).unwrap();
+    }
+}
+
 fn config(
     machine_id: Option<Uuid>,
     workspace_root: Option<PathBuf>,

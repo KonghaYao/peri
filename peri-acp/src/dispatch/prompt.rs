@@ -36,7 +36,7 @@ pub(crate) fn extract_plugin_selections(
     }
 }
 
-/// Validate a `_peri/turn` request without starting the executor.
+/// Validate a `_peri/attempt` request without starting the executor.
 pub fn handle_prompt(
     params: &Value,
     session_exists: impl Fn(&str) -> bool,

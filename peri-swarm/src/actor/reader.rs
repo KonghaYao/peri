@@ -27,7 +27,7 @@
 //! dropped late chunk or a second row, and both break "one row is the item".
 //!
 //! Turn lifecycle (`turn: started/completed/failed`) is owned here as well:
-//! the gateway opens the turn before `_peri/turn` and closes it from the
+//! the gateway opens the turn before `_peri/attempt` and closes it from the
 //! prompt response, or — after a steer handoff — from the queued run that
 //! continues the turn (running and idle `session/update` frames).
 //!
@@ -73,7 +73,7 @@ pub enum PermissionStart {
     /// A current pending approval exists; the caller answers it later through
     /// [`ItemLog::respond_approval`] and the original ACP JSON-RPC id.
     Pending,
-    /// The request cannot belong to a gateway turn (no open `_peri/turn`).
+    /// The request cannot belong to a gateway turn (no open `_peri/attempt`).
     /// There is no one to answer it, so the caller refuses it explicitly
     /// instead of leaving a dangling approval forever.
     Refuse,
@@ -85,7 +85,7 @@ struct PendingApproval {
     action: Value,
     /// Original ACP request id; never public.
     acp_request_id: Value,
-    /// ACP `_peri/turn` request id that owned the tool call (execution
+    /// ACP `_peri/attempt` request id that owned the tool call (execution
     /// generation). An answer from a later turn cannot match it.
     turn_request_id: String,
     /// `seq` of the persisted `approval` item that opened it.

@@ -26,7 +26,7 @@ fn make_stage_context() -> StageContext {
         .system_prompt("You are a test agent.")
         .build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
@@ -145,7 +145,7 @@ fn test_stage_context_builder_default() {
     let cwd: Arc<str> = Arc::from("/tmp");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone()).build();
     assert_eq!(ctx.runtime.llm.model_name(), "null");
 }
@@ -262,7 +262,7 @@ async fn test_e2e_defer_consumed_in_receive() {
     let cwd: Arc<str> = Arc::from("/tmp/rcra-defer");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(FinalAnswerLLM { answer: "ok" }))
         .build();

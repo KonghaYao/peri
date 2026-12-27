@@ -15,10 +15,10 @@ use peri_acp_types::identity::SessionSeq;
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::runtime::UnstampedEvent;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_acp_types::session::EnqueueUserInputRequest;
 use peri_acp_types::session::MessageQueue;
 use peri_acp_types::session::SessionInbox;
-use peri_acp_types::session::TurnTelemetryOutcome;
 use tokio_util::sync::CancellationToken;
 
 use crate::session::user_input_mailbox::UserInputMailbox;
@@ -308,7 +308,7 @@ async fn main_executor_hook_stop_finishes_done_without_panic() {
                 sbr.frozen_session.v2_frozen().clone(),
                 None,
             );
-            let turn = session.start_turn();
+            let turn = session.start_attempt();
             let mut chain = MiddlewareChain::new();
             chain.add(Box::new(StopAfterToolBatch));
             let mut tools = std::collections::BTreeMap::new();
@@ -419,7 +419,7 @@ async fn main_executor_fails_when_initial_prompt_cannot_be_admitted() {
                 Arc::new(CancellationToken::new()),
                 queue_for_build.clone(),
             );
-            let turn = session.start_turn();
+            let turn = session.start_attempt();
             let chain = MiddlewareChain::new();
             let tools: crate::agent::stages::SharedToolMap =
                 Arc::new(parking_lot::RwLock::new(Default::default()));
@@ -566,7 +566,7 @@ async fn prompt_result_reports_real_context_usage_after_one_turn() {
                 sbr.frozen_session.v2_frozen().clone(),
                 None,
             );
-            let turn = session.start_turn();
+            let turn = session.start_attempt();
             let tools: crate::agent::stages::SharedToolMap =
                 Arc::new(parking_lot::RwLock::new(Default::default()));
             let (bus, handles) = EventBus::new(Default::default());
@@ -646,7 +646,10 @@ async fn prompt_result_reports_real_context_usage_after_one_turn() {
         delivery_journal: None,
     });
     stop_tx
-        .send((PromptStopReason::EndTurn, TurnTelemetryOutcome::Completed))
+        .send((
+            PromptStopReason::EndTurn,
+            AttemptTelemetryOutcome::Completed,
+        ))
         .expect("stop reason receiver must be alive");
 
     let result = crate::session::exec::executor_helpers::collect_result(CollectRequest {

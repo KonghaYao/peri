@@ -1,4 +1,4 @@
-//! 测试入口：保留 `_peri/turn` 的 response-only 宿主契约。
+//! 测试入口：保留 `_peri/attempt` 的 response-only 宿主契约。
 
 use std::sync::Arc;
 
@@ -29,7 +29,17 @@ pub(crate) async fn run_prompt(
         transport,
         pool,
         cont_tx,
-        continuation,
+        if input_ticket.is_some() {
+            crate::host::PromptOrigin::QueuedUser
+        } else if continuation {
+            crate::host::PromptOrigin::Continuation {
+                mq_steering: false,
+                pending_result: false,
+                recovery: false,
+            }
+        } else {
+            crate::host::PromptOrigin::User
+        },
         input_ticket,
         None,
     )
