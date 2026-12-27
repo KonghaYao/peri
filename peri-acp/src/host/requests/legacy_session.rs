@@ -323,7 +323,7 @@ async fn prepare_child_for_restore(
     crate::session::frozen_snapshot::decode_frozen_snapshot(parent_frozen.as_str())
         .map_err(workspace::workspace_error)?;
     // 子会话自己的 frozen 若已存在就是它的事实源（write-once 只补空列）；缺失时按
-    // 父的已持久字节补齐——`save_child` 的同一不变量：child frozen == root 已存字节。
+    // 父的已持久字节补齐——`save_child` 的同一不变量：child frozen == 直接父已存字节。
     let id = ThreadId::from(meta.id.clone());
     resources
         .adopt_legacy_session(&id, &meta.cwd, &workspace, &parent_frozen)

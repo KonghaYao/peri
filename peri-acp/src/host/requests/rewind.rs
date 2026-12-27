@@ -366,6 +366,10 @@ pub(super) async fn handle_rewind(
             return Err(error);
         }
     };
+    // 存储边界已移动：仍指向旧前缀的后台摘要不得再发布。
+    if let Some(session) = cfg.session_manager.get_session(&session_id) {
+        session.pending_compact.cancel();
+    }
     // 提交成功之后才重建热态；失败路径已在上面返回（含「边界已不在存储里」的
     // `BoundaryMissing`：存储一行未动，热态不得前进，结构版本也不得递增）。
     if let Some(state) = sessions.get_mut(&session_id) {

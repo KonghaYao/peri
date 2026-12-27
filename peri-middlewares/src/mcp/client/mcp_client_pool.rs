@@ -26,9 +26,6 @@ pub struct McpClientPool {
     pub(super) workspace_scope: std::sync::OnceLock<peri_acp_types::workspace::WorkspaceId>,
     pub(super) project_instruction_refresh: tokio::sync::Mutex<()>,
     pub(super) project_instruction_epoch: std::sync::atomic::AtomicU64,
-    pub(super) project_instruction_overlays: parking_lot::RwLock<
-        HashMap<String, Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>>,
-    >,
     pub(in crate::mcp) configuration_snapshot:
         std::sync::OnceLock<Arc<peri_config::ConfigurationSnapshot>>,
     pub(in crate::mcp) frozen_builtin_mode:
@@ -275,7 +272,6 @@ impl McpClientPool {
             workspace_scope: std::sync::OnceLock::new(),
             project_instruction_refresh: tokio::sync::Mutex::new(()),
             project_instruction_epoch: std::sync::atomic::AtomicU64::new(0),
-            project_instruction_overlays: parking_lot::RwLock::new(HashMap::new()),
             configuration_snapshot: std::sync::OnceLock::new(),
             frozen_builtin_mode: std::sync::OnceLock::new(),
             session_servers: std::sync::OnceLock::new(),

@@ -381,6 +381,27 @@ impl MockSessionResources {
         out
     }
 
+    /// 与数据面同构：child 必须逐字节沿用直接父会话已保存的 snapshot。
+    pub(super) fn ensure_child_parent_snapshot(
+        &self,
+        parent: &ThreadId,
+        frozen: &str,
+    ) -> SessionResourceResult<()> {
+        if self
+            .region(parent)
+            .and_then(|region| region.frozen)
+            .as_deref()
+            != Some(frozen)
+        {
+            return Err(SessionResourceError::new(
+                SessionResourceErrorKind::InvalidInput {
+                    detail: "child requires direct parent snapshot".into(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
     /// 读侧数据区快照；未登记 id 返回 `None`（trait 读取据此回答 `NotFound`）。
     pub(super) fn region(&self, id: &ThreadId) -> Option<RegionRead> {
         self.regions

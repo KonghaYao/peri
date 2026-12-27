@@ -11,19 +11,13 @@ pub(super) fn add_agents_md(ctx: &AssemblyContext, chain: &mut MiddlewareChain) 
         frozen_claude_local_md,
         ..
     } = ctx;
-    // 准入快照始终是初始事实。主链的 live contribution 只在已提交的 Full
-    // Compact 后由可信 workspace provider 更新；不会重建工具面或回落宿主读盘。
+    // 准入快照始终是初始事实。Full 提交后的刷新由宿主重建整份快照，链路按
+    // `frozen_contribution` 读取新快照；本装配不持有 live 读取，也不重建工具面
+    // 或回落宿主读盘。
     // M4：main / local 是独立输入，任一非空都贡献（local-only 也要贡献）；
     // None（不可得）与 Some("")（显式空快照）都不贡献，但不是「重新扫描」的授权。
-    let mut mw = AgentsMdMiddleware::new()
+    let mw = AgentsMdMiddleware::new()
         .with_frozen_parts(frozen_claude_md.clone(), frozen_claude_local_md.clone());
-    if let Some(pool) = ctx.mcp_pool.clone().filter(|_| {
-        peri_agent::session::factory::project_instruction_refresh_allowed(
-            &ctx.meta_harness_disabled,
-        )
-    }) {
-        mw = mw.with_live_refresh(ctx.session_id.clone(), pool);
-    }
     chain.add(Box::new(mw));
 }
 

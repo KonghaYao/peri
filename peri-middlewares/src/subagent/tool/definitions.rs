@@ -40,8 +40,7 @@ impl super::SubAgentTool {
             .as_ref()
             .map(|session| {
                 session
-                    .store()
-                    .frozen
+                    .effective_frozen()
                     .meta_harness
                     .built_in_subagents_enabled
             })

@@ -49,7 +49,11 @@ pub(super) async fn resume_subagent_impl(
     parent: Option<&Arc<Session>>,
     config: SubagentResumeConfig,
 ) -> Result<SubagentSpawned, Box<dyn std::error::Error + Send + Sync>> {
-    if parent.is_some_and(|session| session.store().frozen.legacy_embedded_instructions) {
+    let parent_frozen = parent.map(|p| p.effective_frozen());
+    if parent_frozen
+        .as_ref()
+        .is_some_and(|frozen| frozen.legacy_embedded_instructions)
+    {
         return Err("V1 frozen prompt contains embedded external instructions; create a new session before resuming a subagent".into());
     }
     // 解构 config（cwd 不用于恢复——cwd 取 meta.cwd，thread 创建时固化）
@@ -229,15 +233,22 @@ pub(super) async fn resume_subagent_impl(
 
     // 3. frozen 从父 session copy（ARC-FROZEN-001：不重读磁盘；parent None 用
     //    config 回退，与 spawn 的父侧解析一致）
-    let frozen_claude_md = parent
-        .map(|p| p.store().frozen.claude_md.to_string())
+    let frozen_claude_md = parent_frozen
+        .as_ref()
+        .map(|frozen| frozen.claude_md.to_string())
         .or(frozen_claude_md_cfg);
-    let frozen_skill_summary = parent
-        .map(|p| p.store().frozen.skill_summary.to_string())
+    let frozen_skill_summary = parent_frozen
+        .as_ref()
+        .map(|frozen| frozen.skill_summary.to_string())
         .or(frozen_skill_summary_cfg);
-    let frozen_date = parent
-        .map(|p| p.store().frozen.date.to_string())
+    let frozen_date = parent_frozen
+        .as_ref()
+        .map(|frozen| frozen.date.to_string())
         .or(frozen_date_cfg);
+    let frozen_claude_local_md = match parent.and_then(|session| session.effective_local_md()) {
+        Some(local) => local.map(|body| body.to_string()),
+        None => frozen_claude_local_md_cfg,
+    };
     // Spawn puts the child's identity first in its own persisted history. Only
     // hidden child threads use that convention; legacy/non-child history has no
     // typed identity marker and its first System must remain ordinary history.
@@ -253,7 +264,7 @@ pub(super) async fn resume_subagent_impl(
             &original.content(),
             &cwd,
             original.child_skill_ceiling(),
-            parent.map(|session| &session.store().frozen.meta_harness),
+            parent_frozen.as_ref().map(|frozen| &frozen.meta_harness),
             tool_filter,
         ) {
             Ok((projected, filter)) => (Some(projected), filter),
@@ -313,7 +324,7 @@ pub(super) async fn resume_subagent_impl(
                 .and_then(|host| host.session_mcp_catalog.clone()),
             Vec::new(), // skill_names 恒空（R-H1：恢复不重复注入 SkillPreload）
             frozen_claude_md,
-            frozen_claude_local_md_cfg,
+            frozen_claude_local_md,
             frozen_skill_summary,
             tool_invocation_resolver,
             compact_config,

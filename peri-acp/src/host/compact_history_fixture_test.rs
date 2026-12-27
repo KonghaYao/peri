@@ -488,6 +488,7 @@ fn make_host_sessions(ctx: &SessionContext, payloads: Vec<PersistedPayload>) -> 
         recovery_settlement_pending: false,
         view_only: false,
         frozen: Some(crate::host::executor_flow_tests::make_sentinel_frozen()),
+        frozen_bytes: None,
         recall_items: vec![],
         agent_pool: AgentPool::new(),
         title: None,

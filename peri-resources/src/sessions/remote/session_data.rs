@@ -8,7 +8,7 @@
 //! | `list_sessions`（scoped 分页）/ `list_children` / `list_session_tree` | 已实现 |
 //! | `save_new_session` | 已实现（meta + 绑定 + frozen 一次落库） |
 //! | `save_fork` | 已实现（映射后的 payload + flags，source 不变） |
-//! | `save_child` | 已实现（父子/根归属 + 继承区 + root frozen 原文） |
+//! | `save_child` | 已实现（父子/根归属 + 继承区 + 直接父 frozen 原文） |
 //! | `update_meta`（title/status/cancel_policy/config 定向更新） | 已实现 |
 //! | `append_history` / `apply_message_projections` / `apply_compaction` | 已实现（[`super::session_history`]：批内守卫，整批生效或整批不生效） |
 //! | `rewind_history`（显式两边界）/ `remove_history_entries` | 已实现（同上；未知截止点保持无变更语义） |

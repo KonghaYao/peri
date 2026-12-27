@@ -5,7 +5,8 @@
 //! - **只追加优先**：正常 ReAct 循环中消息仅尾部追加，禁止 prepend/中间插入
 //! - **Staging 两阶段写入**：AI 消息 + ToolResult 原子提交
 //! - **标记代替删除**：Compact 先以 `truncated` / `excluded` 标记表达失效，消息本体不变；
-//!   Full Compact 在 store 确认提交后才释放被排除的 own 条目（见 `shrink_after_full_commit`）
+//!   已提交 compact 在 store 确认提交后才释放被排除的 own 条目（见
+//!   `shrink_after_committed_compaction`）
 //! - **异步持久化**：append 后通过 unbounded_channel 异步触发 ThreadStore 写入
 //!
 //! 模块结构：条目与暂存模型见 `entry`，持久化接线（前台）见 `persistence_port`，

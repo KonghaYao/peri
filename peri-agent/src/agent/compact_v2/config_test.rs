@@ -266,6 +266,14 @@ fn async_compact_switch_is_removed_and_beta_flag_decides() {
     )]);
     let async_compact = on.is_enabled(ASYNC_COMPACT_V1);
     assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(0.59, &config, async_compact),
+        crate::agent::compact_v2::CompactAction::Skip
+    );
+    assert_eq!(
+        crate::agent::compact_v2::determine_compact_action(0.60, &config, async_compact),
+        crate::agent::compact_v2::CompactAction::Async
+    );
+    assert_eq!(
         crate::agent::compact_v2::determine_compact_action(0.80, &config, async_compact),
         crate::agent::compact_v2::CompactAction::Async
     );

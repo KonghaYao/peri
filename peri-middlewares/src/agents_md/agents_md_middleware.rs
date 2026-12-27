@@ -2,18 +2,17 @@ use super::{async_trait, hook_state, AgentResult, Arc, Middleware, RwLock};
 
 /// AgentsMdMiddleware - 注入项目指引文件（AGENTS.md / CLAUDE.md）
 ///
-/// 内容默认来自会话冻结的项目指令；可选的 Full Compact 运行态替换由宿主资源端口提供。本类型不执行文件系统 I/O。
+/// 内容来自会话冻结的项目指令（Full Compact 刷新后的整份快照同样经
+/// `frozen_contribution` 提供）；本类型不执行文件系统 I/O。
 pub struct AgentsMdMiddleware {
-    /// 贡献文本（构造时由冻结内容合成；只读使用）。
+    /// 无刷新快照时的贡献文本（构造时由冻结内容合成；只读使用）。
     pub(super) cached_contribution: Arc<RwLock<Option<String>>>,
-    live: Option<(String, Arc<dyn peri_acp_types::ports::McpPoolPort>)>,
 }
 
 impl std::fmt::Debug for AgentsMdMiddleware {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AgentsMdMiddleware")
-            .field("live_refresh", &self.live.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -23,18 +22,7 @@ impl AgentsMdMiddleware {
     pub fn new() -> Self {
         Self {
             cached_contribution: Arc::new(RwLock::new(None)),
-            live: None,
         }
-    }
-
-    #[must_use]
-    pub fn with_live_refresh(
-        mut self,
-        session_id: String,
-        pool: Arc<dyn peri_acp_types::ports::McpPoolPort>,
-    ) -> Self {
-        self.live = Some((session_id, pool));
-        self
     }
 
     /// 注入冻结的指令正文（main 已含 `@import` 展开；local 为 `CLAUDE.local.md`）。
@@ -78,34 +66,26 @@ impl Middleware for AgentsMdMiddleware {
     }
 
     fn prompt_contribution(&self) -> Option<String> {
-        if let Some(snapshot) = self
-            .live
-            .as_ref()
-            .and_then(|(id, pool)| pool.refreshed_project_instructions(id))
-        {
-            let parts: Vec<&str> = [snapshot.main.as_deref(), snapshot.local.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|part| !part.trim().is_empty())
-                .collect();
-            return (!parts.is_empty()).then(|| parts.join("\n\n"));
-        }
         self.cached_contribution
             .read()
             .expect("frozen prompt contribution must not expose an interrupted cache update")
             .clone()
     }
 
-    async fn after_applied_full_compact(&self, cancel: &tokio_util::sync::CancellationToken) {
-        if let Some((session_id, pool)) = &self.live {
-            if let Err(error) = pool.refresh_project_instructions(session_id, cancel).await {
-                tracing::warn!(%error, "full compact kept the previous project instructions");
-            }
-        }
+    fn frozen_contribution(
+        &self,
+        snapshot: &peri_agent::session::exec::executor::FrozenSessionData,
+    ) -> Option<String> {
+        let parts: Vec<_> = [snapshot.claude_md(), snapshot.claude_local_md()]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     async fn before_agent(&self, _state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        // 普通 Reason 不读 workspace。读取仅由已提交的 Full Compact 触发。
+        // 内容由冻结快照或其提交后的整份刷新提供，不在普通 Reason 重读 workspace。
         Ok(())
     }
 }

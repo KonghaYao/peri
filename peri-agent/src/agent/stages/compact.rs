@@ -1,7 +1,9 @@
 //! Compact 阶段 — 上下文压缩
 //!
-//! 异步模式在软阈值启动后台摘要，禁用 Micro 规划。达到硬阈值时优先复用
-//! 已有任务，无法取得有效摘要时由前台 Full 兜底。
+//! 异步模式在固定 60% 软阈值启动后台摘要，禁用 Micro 规划；该阈值独立于
+//! `micro_compact_threshold`（默认 75%）。后台任务跨 turn 独立完成，由下一次
+//! Compact 观察并激活。达到硬阈值时优先复用已有任务，无法取得有效摘要时由前台
+//! Full 兜底。
 //!
 //! 默认模式根据 ContextBudget 计算使用率，调用 `compact_v2::run_compact`：
 //! - budget < 0.75：跳过
@@ -15,6 +17,9 @@
 
 mod compact_stage;
 pub(crate) mod pending;
+
+#[doc(hidden)]
+pub use pending::PendingCompact;
 
 pub use compact_stage::run_compact;
 
@@ -33,3 +38,11 @@ mod tests;
 #[cfg(test)]
 #[path = "compact_retry_test.rs"]
 mod compact_retry_tests;
+
+#[cfg(test)]
+#[path = "compact_refresh_test.rs"]
+mod compact_refresh_tests;
+
+#[cfg(test)]
+#[path = "compact_pending_test.rs"]
+mod compact_pending_tests;

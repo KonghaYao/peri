@@ -138,6 +138,63 @@ async fn test_unknown_draft_persistence_blocks_commit_abandon_and_discard() {
 }
 
 #[tokio::test]
+async fn frozen_refresh_is_gated_and_does_not_change_recency() {
+    let fixture = Fixture::new().await;
+    let draft = fixture.begin("refresh").await;
+    let id = draft.thread_id().clone();
+    let old = FrozenSnapshotBytes::new(r#"{"version":4}"#);
+    let next = FrozenSnapshotBytes::new(r#"{"version":5}"#);
+    assert!(fixture
+        .facade
+        .replace_frozen_if_equal(&id, &old, &next)
+        .await
+        .is_err());
+    draft.commit_frozen(&old).await.unwrap();
+    let missing = fixture
+        .facade
+        .replace_frozen_if_equal(&"missing".to_owned(), &old, &next)
+        .await
+        .unwrap_err();
+    assert!(matches!(missing.kind(), SessionResourceErrorKind::NotFound));
+    let before = fixture.facade.load_session_snapshot(&id).await.unwrap();
+    fixture
+        .facade
+        .replace_frozen_if_equal(&id, &old, &next)
+        .await
+        .unwrap();
+    let after = fixture.facade.load_session_snapshot(&id).await.unwrap();
+    assert_eq!(before.meta.updated_at, after.meta.updated_at);
+    assert_eq!(after.frozen, FrozenState::Present(next.clone()));
+    assert!(fixture
+        .facade
+        .replace_frozen_if_equal(&id, &old, &old)
+        .await
+        .is_err());
+    drop(fixture.facade.gate.admit(&id).await.unwrap());
+    assert!(fixture
+        .facade
+        .replace_frozen_if_equal(&id, &next, &old)
+        .await
+        .is_err());
+    assert_eq!(fixture.frozen_of(&id).await.as_deref(), Some(next.as_str()));
+
+    let closed_fixture = Fixture::new().await;
+    let closed_draft = closed_fixture.begin("closed-refresh").await;
+    let closed_id = closed_draft.thread_id().clone();
+    closed_draft.commit_frozen(&old).await.unwrap();
+    closed_fixture.shutdown().await.unwrap();
+    let closed = closed_fixture
+        .facade
+        .replace_frozen_if_equal(&closed_id, &old, &next)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        closed.kind(),
+        SessionResourceErrorKind::Unavailable { .. }
+    ));
+}
+
+#[tokio::test]
 async fn test_commit_frozen_is_write_once_and_blocks_abandon() {
     let fixture = Fixture::new().await;
     let initialization = fixture.begin("s-commit").await;

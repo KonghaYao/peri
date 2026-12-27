@@ -24,10 +24,10 @@ pub(super) use reads::{
     META_UPDATED_AT, META_WORK_STATE, PAGE_BINDING_VERSION,
 };
 pub(super) use writes::{
-    commit_frozen_statement, context_usage_statement, insert_message_statement,
-    insert_session_draft_statements, insert_session_statements, revoke_draft_statements,
-    revoke_session_statements, session_insert, update_meta_statement, work_state_statement,
-    SessionInsert,
+    commit_frozen_statement, context_usage_statement, guard_parent_snapshot,
+    insert_message_statement, insert_session_draft_statements, insert_session_statements,
+    replace_frozen_statement, revoke_draft_statements, revoke_session_statements, session_insert,
+    update_meta_statement, work_state_statement, SessionInsert,
 };
 
 #[cfg(test)]
@@ -47,6 +47,23 @@ mod tests {
     use crate::sessions::remote::sql::Value;
 
     /// 远端两条撤销入口的判据点：write-once（fork 补偿）不叠加 frozen 判据，
+    #[test]
+    fn frozen_refresh_uses_exact_old_bytes_without_recency_write() {
+        let cas = super::replace_frozen_statement("parent", "old", "new");
+        assert!(cas.sql.contains("WHERE id = $2 AND frozen_context = $3"));
+        assert!(!cas.sql.contains("updated_at"));
+        assert_eq!(
+            cas.params,
+            vec![
+                Value::Text("new".into()),
+                Value::Text("parent".into()),
+                Value::Text("old".into())
+            ]
+        );
+        let guard = super::guard_parent_snapshot("parent", "old");
+        assert!(guard.sql.contains("id = $1 AND frozen_context = $2"));
+    }
+
     /// 两阶段草稿的三条删除全部带 `frozen_context IS NULL`。
     #[test]
     fn revocation_statements_split_by_entry_point() {

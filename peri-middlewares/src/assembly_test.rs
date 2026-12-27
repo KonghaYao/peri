@@ -548,6 +548,7 @@ fn workflow_context_with_disabled(disabled: &[&str]) -> WorkflowAgentContext {
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: disabled.iter().map(|s| s.to_string()).collect(),
+        live_frozen: None,
     }
 }
 

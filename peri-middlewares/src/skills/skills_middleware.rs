@@ -605,18 +605,8 @@ impl Default for SkillsMiddleware {
     }
 }
 
-#[async_trait]
-impl Middleware for SkillsMiddleware {
-    fn name(&self) -> &str {
-        peri_acp_types::meta_harness::ChainSlot::Skills.name()
-    }
-
-    /// 声明持有的系统提示词段落（13_skills，内容载体；装配期收集，契约 2）。
-    fn prompt_sections(&self) -> Vec<PromptSection> {
-        Self::sections()
-    }
-
-    fn prompt_contribution(&self) -> Option<String> {
+impl SkillsMiddleware {
+    fn contribution_for(&self, summary: Option<&str>) -> Option<String> {
         let access = *self
             .prompt_access
             .read()
@@ -624,12 +614,7 @@ impl Middleware for SkillsMiddleware {
         if access == SkillToolAccess::None {
             return None;
         }
-        let summary = self
-            .cached_contribution
-            .read()
-            .expect("frozen prompt contribution must not expose an interrupted cache update")
-            .as_deref()
-            .and_then(|summary| Self::summary_for_access(summary, access));
+        let summary = summary.and_then(|summary| Self::summary_for_access(summary, access));
         if self
             .mcp_registry
             .as_ref()
@@ -642,7 +627,33 @@ impl Middleware for SkillsMiddleware {
         }
         summary
     }
+}
 
+#[async_trait]
+impl Middleware for SkillsMiddleware {
+    fn name(&self) -> &str {
+        peri_acp_types::meta_harness::ChainSlot::Skills.name()
+    }
+
+    /// 声明持有的系统提示词段落（13_skills，内容载体；装配期收集，契约 2）。
+    fn prompt_sections(&self) -> Vec<PromptSection> {
+        Self::sections()
+    }
+
+    fn frozen_contribution(
+        &self,
+        snapshot: &peri_agent::session::exec::executor::FrozenSessionData,
+    ) -> Option<String> {
+        self.contribution_for(snapshot.skill_summary())
+    }
+
+    fn prompt_contribution(&self) -> Option<String> {
+        let cached = self
+            .cached_contribution
+            .read()
+            .expect("frozen prompt contribution must not expose an interrupted cache update");
+        self.contribution_for(cached.as_deref())
+    }
     fn collect_tools(&self, _cwd: &str) -> Vec<Box<dyn BaseTool>> {
         if !self.register_tools {
             return Vec::new();
@@ -663,8 +674,9 @@ impl Middleware for SkillsMiddleware {
 
     async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
         self.update_prompt_access(state);
-        // 投递面（J1）：冻结摘要优先（会话内不变）；未冻结时只用系统来源的当前
-        // 投影渲染——非 system 来源保持既有延迟发现语义，不自动改 prompt。
+        // 投递面（J1）：冻结摘要优先；Full 提交后的新快照由 `frozen_contribution`
+        // 直接提供。未冻结时只用系统来源的当前投影渲染——非 system 来源保持既有
+        // 延迟发现语义，不自动改 prompt。
         //
         // M8/L2：工具面不再消费 before_agent 时刻的目录副本——`SkillTool` /
         // `DiscoverSkillsTool` 在调用时读取 registry 的当前投影，因此这里只维护

@@ -421,3 +421,123 @@ async fn test_session_load_future_frozen_snapshot_fails_without_overwrite() {
         "future snapshot must be preserved for a newer binary"
     );
 }
+
+/// [回归测试] 父会话刷新后新建 fork 读取最新已保存快照，旧 fork 保留旧快照。
+#[tokio::test]
+async fn test_fork_after_source_refresh_uses_latest_and_old_fork_keeps_old() {
+    use peri_acp_types::session_resources::{FrozenSnapshotBytes, FrozenState};
+    use peri_acp_types::thread::ThreadId;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let peri_config = crate::host::requests::tests::make_peri_config_with_provider(
+        crate::host::requests::tests::make_provider_config(
+            "a",
+            "openai",
+            "sk-openai-test",
+            "gpt-4o",
+        ),
+    );
+    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    let cfg = crate::host::requests::tests::make_server_config(peri_config, provider, &tmp).await;
+    let mut sessions = HashMap::new();
+    let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
+    let cwd = tmp.path().to_str().unwrap();
+    let created = crate::host::requests::handle_request(
+        "session/new",
+        &json!({"cwd": cwd}),
+        &cfg,
+        &mut sessions,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let source = created["sessionId"].as_str().unwrap().to_string();
+    cfg.session_resources
+        .append_history(
+            &source,
+            &[PersistedPayload::Message(
+                peri_acp_types::messages::BaseMessage::human("fork source"),
+            )],
+        )
+        .await
+        .unwrap();
+    let source_thread = ThreadId::from(source.clone());
+    let old_bytes = sessions[&source]
+        .frozen_bytes
+        .clone()
+        .expect("source frozen bytes");
+    let old_frozen = sessions[&source].frozen.clone().expect("source frozen");
+
+    let forked = crate::host::requests::handle_request(
+        "session/fork",
+        &json!({"sessionId": source, "cwd": cwd}),
+        &cfg,
+        &mut sessions,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let old_fork = forked["sessionId"].as_str().unwrap().to_string();
+    let old_fork_thread = ThreadId::from(old_fork.clone());
+    assert_eq!(
+        cfg.session_resources
+            .load_frozen_state(&old_fork_thread)
+            .await
+            .unwrap(),
+        FrozenState::Present(old_bytes.clone())
+    );
+
+    let mut context = old_frozen.v2_frozen().clone();
+    context.system_prompt = Arc::from("REFRESHED_FORK_SYSTEM");
+    context.claude_md = Arc::from("REFRESHED_FORK_MAIN");
+    let refreshed = crate::session::executor::FrozenSessionData::from_frozen_parts(
+        context,
+        old_frozen.claude_local_md().map(Arc::from),
+    );
+    let new_bytes = FrozenSnapshotBytes::new(
+        crate::session::frozen_snapshot::encode_frozen_snapshot(&refreshed).unwrap(),
+    );
+    cfg.session_resources
+        .replace_frozen_if_equal(&source_thread, &old_bytes, &new_bytes)
+        .await
+        .unwrap();
+    {
+        let state = sessions.get_mut(&source).unwrap();
+        state.frozen = Some(refreshed);
+        state.frozen_bytes = Some(new_bytes.clone());
+    }
+
+    let forked_after = crate::host::requests::handle_request(
+        "session/fork",
+        &json!({"sessionId": source, "cwd": cwd}),
+        &cfg,
+        &mut sessions,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let new_fork = forked_after["sessionId"].as_str().unwrap().to_string();
+    let new_fork_thread = ThreadId::from(new_fork.clone());
+    assert_eq!(
+        cfg.session_resources
+            .load_frozen_state(&new_fork_thread)
+            .await
+            .unwrap(),
+        FrozenState::Present(new_bytes.clone())
+    );
+    assert_eq!(
+        sessions[&new_fork].frozen.as_ref().unwrap().claude_md(),
+        Some("REFRESHED_FORK_MAIN")
+    );
+    assert_eq!(
+        sessions[&old_fork].frozen.as_ref().unwrap().claude_md(),
+        old_frozen.claude_md()
+    );
+    assert_eq!(
+        cfg.session_resources
+            .load_frozen_state(&old_fork_thread)
+            .await
+            .unwrap(),
+        FrozenState::Present(old_bytes)
+    );
+}

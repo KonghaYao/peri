@@ -80,6 +80,7 @@ pub async fn run_pipeline(ctx: CommandContext) -> PipelineOutcome {
         .dep::<CompactionCommitState>()
         .map(|state| (*state).clone())
         .unwrap_or_default();
+    let refresh_generation = commit_state.full_generation();
     // 手动压缩同样不得归档尚未被主模型响应覆盖的终态通知：保护集合来自会话
     // mailbox，Summary 只读取可归档历史。
     let project_instructions = ctx.dep::<ProjectInstructionRefresh>();
@@ -197,7 +198,8 @@ pub async fn run_pipeline(ctx: CommandContext) -> PipelineOutcome {
             };
         }
     };
-    let mut transcript = MessageTranscript::new().with_compaction_commit_state(commit_state);
+    let mut transcript =
+        MessageTranscript::new().with_compaction_commit_state(commit_state.clone());
     if snapshot.payloads.is_empty() && snapshot.inherited.payloads.is_empty() {
         // 有效集合为空有两种来源：全新 thread（历史尚未落库），或全部 own 条目都已
         // 被之前的 Full 归档。后者没有可压缩内容；用有界 flags 查询区分，不读取
@@ -388,9 +390,21 @@ pub async fn run_pipeline(ctx: CommandContext) -> PipelineOutcome {
     {
         Ok(r) => r,
         Err(CancelOrError::Cancelled) => {
+            refresh_after_manual_full(
+                &commit_state,
+                refresh_generation,
+                project_instructions.as_ref(),
+            )
+            .await;
             return PipelineOutcome::Cancelled { history };
         }
         Err(CancelOrError::Error(message)) => {
+            refresh_after_manual_full(
+                &commit_state,
+                refresh_generation,
+                project_instructions.as_ref(),
+            )
+            .await;
             return PipelineOutcome::EarlyReturn {
                 history,
                 stop_reason: PromptStopReason::EndTurn,
@@ -405,15 +419,11 @@ pub async fn run_pipeline(ctx: CommandContext) -> PipelineOutcome {
         "compact: v2 run_compact 完成"
     );
 
-    if compact_result.outcome().is_full_applied() && !cancel_token.is_cancelled() {
-        if let Some(refresh) = project_instructions {
-            if let Err(error) = refresh
-                .0
-                .refresh_project_instructions(&session_id, &cancel_token)
-                .await
-            {
-                tracing::warn!(%error, "full compact kept the previous project instructions");
-            }
+    if compact_result.outcome().is_full_applied()
+        || (commit_state.full_generation() != refresh_generation && !commit_state.is_uncertain())
+    {
+        if let Some(refresh) = project_instructions.as_ref() {
+            refresh.run().await;
         }
     }
 
@@ -568,7 +578,44 @@ pub struct AssembledMessages {
 /// Phase 5 Step 4：错误/成功反馈统一经 `feedback` 字段返回（编排层
 /// emit_command_feedback 发射），本函数内零事件代码（CompactStarted /
 /// CompactCompleted 阶段信号除外）。
-pub(crate) struct ProjectInstructionRefresh(pub Arc<dyn peri_acp_types::ports::McpPoolPort>);
+/// 手动 Full 已提交但 handler 在事件前返回/被取消时，仍等待同一份有界刷新。
+async fn refresh_after_manual_full(
+    commit_state: &CompactionCommitState,
+    generation: u64,
+    refresh: Option<&Arc<ProjectInstructionRefresh>>,
+) {
+    if commit_state.full_generation() != generation && !commit_state.is_uncertain() {
+        if let Some(refresh) = refresh {
+            refresh.run().await;
+        }
+    }
+}
+
+pub(crate) struct ProjectInstructionRefresh {
+    pub(crate) refresh: crate::session::exec::executor::FrozenRefresh,
+    pub(crate) task: tokio::sync::OnceCell<tokio::sync::watch::Receiver<bool>>,
+}
+impl ProjectInstructionRefresh {
+    pub(crate) async fn run(&self) {
+        let mut done = self
+            .task
+            .get_or_init(|| async {
+                let (sender, receiver) = tokio::sync::watch::channel(false);
+                let refresh = self.refresh.clone();
+                // 手动命令的 select 可能在历史提交后丢弃 handler，恢复分支等待同一个任务。
+                tokio::spawn(async move {
+                    refresh.run().await;
+                    sender.send_replace(true);
+                });
+                receiver
+            })
+            .await
+            .clone();
+        if done.wait_for(|finished| *finished).await.is_err() {
+            tracing::warn!("冻结刷新任务异常退出");
+        }
+    }
+}
 
 pub async fn execute_compact(ctx: CommandContext) -> CommandResult {
     match run_pipeline(ctx).await {

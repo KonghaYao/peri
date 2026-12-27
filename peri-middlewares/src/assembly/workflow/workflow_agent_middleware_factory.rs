@@ -40,6 +40,7 @@ pub(super) struct BuiltinWorkflowAgentFactory {
 
 pub(super) fn build_workflow_middlewares(
     ctx: &WorkflowAgentContext,
+    frozen: &peri_agent::agent::workflow::WorkflowFrozenView,
     model_name: &str,
     skill_names: &[String],
     pool: Option<Arc<McpClientPool>>,
@@ -48,13 +49,13 @@ pub(super) fn build_workflow_middlewares(
         Arc::new(crate::workspace_io::McpWorkspaceFileReader::new(
             pool,
             ctx.session_id.clone(),
-            &ctx.meta_harness_disabled,
+            &frozen.meta_harness_disabled,
         ));
     let mut middlewares: Vec<Box<dyn Middleware>> = Vec::new();
 
     // MetaHarness（设计 §2.5）：workflow agent 链独立装配，关闭面同样生效；
     // 未禁用项保持原相对顺序（行为契约，禁止重排）。
-    let disabled = &ctx.meta_harness_disabled;
+    let disabled = &frozen.meta_harness_disabled;
     let plan = AssemblyPlan::new(
         disabled,
         ExecutionProfile::Workflow {
@@ -65,10 +66,8 @@ pub(super) fn build_workflow_middlewares(
 
     if plan.contains(ChainSlot::AgentsMd) {
         // M4：main / local 独立贡献（local-only 有效）。
-        let agents_md = AgentsMdMiddleware::new().with_frozen_parts(
-            ctx.frozen_claude_md.clone(),
-            ctx.frozen_claude_local_md.clone(),
-        );
+        let agents_md = AgentsMdMiddleware::new()
+            .with_frozen_parts(frozen.claude_md.clone(), frozen.claude_local_md.clone());
         middlewares.push(Box::new(agents_md));
     }
 
@@ -76,7 +75,7 @@ pub(super) fn build_workflow_middlewares(
         let mut skills_mw = SkillsMiddleware::new()
             .with_mcp_registry(ctx.mcp_skill_registry.clone())
             .without_tool_registration();
-        if let Some(ref summary) = ctx.frozen_skill_summary {
+        if let Some(ref summary) = frozen.skill_summary {
             skills_mw = skills_mw.with_frozen_summary(summary.clone());
         }
         middlewares.push(Box::new(skills_mw));
@@ -224,11 +223,12 @@ impl WorkflowAgentFactory for BuiltinWorkflowAgentFactory {
     fn build_middlewares(
         &self,
         ctx: &WorkflowAgentContext,
+        frozen: &peri_agent::agent::workflow::WorkflowFrozenView,
         model_name: &str,
         skill_names: &[String],
         _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
     ) -> Vec<Box<dyn Middleware>> {
-        build_workflow_middlewares(ctx, model_name, skill_names, self.builtin.clone())
+        build_workflow_middlewares(ctx, frozen, model_name, skill_names, self.builtin.clone())
     }
 
     fn build_tool_resolver(&self) -> Arc<dyn ToolInvocationResolver> {
@@ -373,11 +373,12 @@ impl WorkflowAgentFactory for WorkflowAgentMiddlewareFactory {
     fn build_middlewares(
         &self,
         ctx: &WorkflowAgentContext,
+        frozen: &peri_agent::agent::workflow::WorkflowFrozenView,
         model_name: &str,
         skill_names: &[String],
         _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
     ) -> Vec<Box<dyn Middleware>> {
-        build_workflow_middlewares(ctx, model_name, skill_names, None)
+        build_workflow_middlewares(ctx, frozen, model_name, skill_names, None)
     }
 
     fn build_tool_resolver(&self) -> Arc<dyn ToolInvocationResolver> {

@@ -343,18 +343,27 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
         task_manager: &task_manager_for_cmd,
         goal_controller: goal_controller_for_cmd,
         mcp_pool: ctx.mcp_pool.clone(),
-        refresh_project_instructions: frozen.as_ref().is_some_and(|data| {
-            crate::session::factory::project_instruction_refresh_allowed(
-                &data.meta_harness().disabled_middlewares,
-            )
-        }),
+        frozen_refresh: frozen.as_ref().and_then(|data| data.refresh.clone()),
         async_result_mailbox: ctx.async_result_mailbox.clone(),
         command_lookup,
         compact_config_loader,
     })
     .await
     {
-        InterceptOutcome::Handled(result) => return *result,
+        InterceptOutcome::Handled(result) => {
+            // 立即命令若提交了新历史（/compact、/clear、slash /rewind），旧前缀的
+            // 后台摘要不能再发布；错误路径返回原历史，不触发失效。
+            let original_messages = history_payloads
+                .iter()
+                .filter(|payload| payload.as_message().is_some())
+                .count();
+            if result.history_replaced_by_compaction || result.messages.len() < original_messages {
+                if let Some(pending) = ctx.pending_compact.as_ref() {
+                    pending.cancel();
+                }
+            }
+            return *result;
+        }
         InterceptOutcome::Inject(payload) => (
             injected_message_content(&content, payload.text),
             payload.plugin,

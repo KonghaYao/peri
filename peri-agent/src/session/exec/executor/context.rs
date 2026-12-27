@@ -15,11 +15,63 @@ use crate::session::exec::executor_helpers::CommandLookupFn;
 use crate::session::exec::executor_helpers::ForwarderLauncherFn;
 use crate::session::exec::executor_helpers::StageBuildFn;
 
-/// Session-scoped frozen data that locks system prompt stability.
+type FrozenRefreshFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<FrozenSessionData, String>> + Send>>;
+type FrozenRefreshFn = dyn Fn() -> FrozenRefreshFuture + Send + Sync;
+
+/// 只在当前 turn 携带，不能进入持久快照或被派生会话继承。
+#[derive(Clone)]
+pub struct FrozenRefresh(pub Arc<FrozenRefreshFn>);
+
+impl Debug for FrozenRefresh {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("FrozenRefresh")
+    }
+}
+
+impl FrozenRefresh {
+    pub async fn run(&self) -> Option<FrozenSessionData> {
+        match peri_time::timeout(std::time::Duration::from_secs(10), (self.0)()).await {
+            Ok(Ok(snapshot)) => Some(snapshot),
+            Ok(Err(reason)) => {
+                tracing::warn!(%reason, "Full Compact 未更新热态快照");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("Full Compact 刷新超时");
+                None
+            }
+        }
+    }
+}
+
+/// Full Compact 刷新成功后写入的热态快照句柄。
 ///
-/// Populated at session creation time by `session/new`, passed through to
-/// every turn's agent build to guarantee the system prompt never changes
-/// within a session.
+/// 链、当前 turn 的 Session、宿主渲染闭包与 workflow 执行器共享同一句柄，
+/// 读取方只在首次刷新后切换到新快照；旧子线程持有自己的句柄不受影响。
+#[derive(Clone, Default)]
+pub struct LiveFrozenSnapshot(Arc<parking_lot::RwLock<Option<FrozenSessionData>>>);
+
+impl Debug for LiveFrozenSnapshot {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("LiveFrozenSnapshot")
+    }
+}
+
+impl LiveFrozenSnapshot {
+    /// 读取最近一次已发布的快照；尚未刷新时为 `None`。
+    #[must_use]
+    pub fn get(&self) -> Option<FrozenSessionData> {
+        self.0.read().clone()
+    }
+
+    /// 原子发布一份已校验的新快照。
+    pub fn set(&self, snapshot: FrozenSessionData) {
+        *self.0.write() = Some(snapshot);
+    }
+}
+
+/// 两次 Full Compact 之间使用同一份会话快照。
 ///
 /// # v2 迁移
 ///
@@ -30,9 +82,12 @@ use crate::session::exec::executor_helpers::StageBuildFn;
 pub struct FrozenSessionData {
     /// v2 冻结上下文（委托给本 crate session 层）
     v2_frozen: crate::session::FrozenContext,
-    /// Frozen content of CLAUDE.local.md, None if no file.
-    /// v2 FrozenContext 未包含 local_md，保留此处。
+    /// 当前 turn 的宿主刷新端口，不随冻结内容持久化。
+    pub refresh: Option<FrozenRefresh>,
+    /// `FrozenContext` 未包含的 CLAUDE.local.md 正文。
     claude_local_md: Option<Arc<str>>,
+    /// 共享热态句柄；只在宿主刷新成功后由链写入，不进入持久快照。
+    live_snapshot: LiveFrozenSnapshot,
 }
 
 impl FrozenSessionData {
@@ -46,9 +101,24 @@ impl FrozenSessionData {
         claude_local_md: Option<Arc<str>>,
     ) -> Self {
         Self {
+            refresh: None,
             v2_frozen,
             claude_local_md,
+            live_snapshot: LiveFrozenSnapshot::default(),
         }
+    }
+
+    /// 共享热态句柄；同一 turn 的链、Session 与派生入口读取同一份刷新结果。
+    #[must_use]
+    pub fn live_snapshot(&self) -> LiveFrozenSnapshot {
+        self.live_snapshot.clone()
+    }
+
+    /// 绑定宿主为本 turn 提供的热态句柄（初始为空，刷新成功后写入）。
+    #[must_use]
+    pub fn with_live_snapshot(mut self, live_snapshot: LiveFrozenSnapshot) -> Self {
+        self.live_snapshot = live_snapshot;
+        self
     }
 
     /// v2 冻结上下文引用（供 Session::new() 使用）
@@ -209,6 +279,8 @@ pub struct SessionContext {
     /// 会话级后台结果处理责任 owner（ACP 宿主跨 prompt 注入；None 时由本次执行
     /// 建立本地 owner，保证无宿主路径也有等价语义）。
     pub async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
+    /// 会话级后台异步摘要任务（ACP 宿主跨 prompt 注入；None 时本次执行新建本地 owner）。
+    pub pending_compact: Option<Arc<crate::agent::stages::compact::PendingCompact>>,
     /// Host-owned runtime consumption evidence; never serialized or restored.
     pub compact_exposure:
         Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
@@ -375,6 +447,7 @@ impl Debug for SessionContext {
                 "async_result_mailbox_present",
                 &self.async_result_mailbox.is_some(),
             )
+            .field("pending_compact_present", &self.pending_compact.is_some())
             .field("session_access_present", &self.session_access.is_some())
             .field(
                 "session_resources_present",

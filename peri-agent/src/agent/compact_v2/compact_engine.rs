@@ -13,6 +13,12 @@ pub(super) use crate::session::transcript::MessageTranscript;
 
 pub(super) use super::decision::GainDecision;
 
+/// 异步压缩软阈值（`async-compact-v1`）。
+///
+/// 固定 60%，不跟随 `micro_compact_threshold`（默认 75%）配置；
+/// 强制 Full 阈值仍取 `auto_compact_threshold`（默认 95%）。
+pub const ASYNC_COMPACT_THRESHOLD: f64 = 0.60;
+
 // ─── CompactResult ───────────────────────────────────────────────────────────────
 
 /// Compact 执行结果
@@ -103,7 +109,8 @@ pub enum CompactAction {
 
 /// 根据 budget 和配置决定是否进入自动压缩区间。
 ///
-/// 异步模式直接按阈值调度，强制阈值优先。默认模式仍由收益决策决定最终策略。
+/// 异步模式按[固定软阈值](ASYNC_COMPACT_THRESHOLD)调度后台摘要，强制阈值优先。
+/// 默认模式仍由收益决策决定最终策略。
 #[must_use]
 pub fn determine_compact_action(
     budget: f64,
@@ -113,7 +120,7 @@ pub fn determine_compact_action(
     if async_compact {
         return if budget >= config.auto_compact_threshold {
             CompactAction::Full
-        } else if budget >= config.micro_compact_threshold {
+        } else if budget >= ASYNC_COMPACT_THRESHOLD {
             CompactAction::Async
         } else {
             CompactAction::Skip

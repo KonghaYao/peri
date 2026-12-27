@@ -35,6 +35,8 @@ impl PromptContributionError {
 /// 所有 `run_*` 方法按生命周期接收对应的窄能力接口，MiddlewareChain 不泛型，
 /// v2 stages 可以直接持有 `MiddlewareChain` 而无需泛型参数。
 pub struct MiddlewareChain {
+    refresh: Option<crate::session::exec::executor::FrozenRefresh>,
+    refreshed: crate::session::exec::executor::LiveFrozenSnapshot,
     middlewares: Vec<Box<dyn Middleware>>,
 }
 
@@ -42,6 +44,8 @@ impl MiddlewareChain {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            refresh: None,
+            refreshed: Default::default(),
             middlewares: Vec::new(),
         }
     }
@@ -408,15 +412,34 @@ impl MiddlewareChain {
         Ok(())
     }
 
-    pub async fn run_after_applied_full_compact(
-        &self,
-        cancel: &tokio_util::sync::CancellationToken,
+    pub(crate) fn bind_frozen_refresh(
+        &mut self,
+        refresh: Option<crate::session::exec::executor::FrozenRefresh>,
     ) {
-        for middleware in &self.middlewares {
-            if cancel.is_cancelled() {
-                break;
+        self.refresh = refresh;
+    }
+
+    /// 绑定当前 turn 的共享热态句柄；刷新成功后写入供桥、Session 与派生入口读取。
+    pub(crate) fn bind_live_frozen(
+        &mut self,
+        live: crate::session::exec::executor::LiveFrozenSnapshot,
+    ) {
+        self.refreshed = live;
+    }
+
+    pub(crate) fn live_snapshot(&self) -> crate::session::exec::executor::LiveFrozenSnapshot {
+        self.refreshed.clone()
+    }
+
+    pub(crate) fn refreshed(&self) -> Option<crate::session::exec::executor::FrozenSessionData> {
+        self.refreshed.get()
+    }
+
+    pub async fn run_after_applied_full_compact(&self) {
+        if let Some(refresh) = &self.refresh {
+            if let Some(snapshot) = refresh.run().await {
+                self.refreshed.set(snapshot);
             }
-            middleware.after_applied_full_compact(cancel).await;
         }
     }
 
@@ -500,9 +523,21 @@ impl MiddlewareChain {
     /// 也不继续构造歧义请求（provider 侧重复 marker 的 fail-closed 缓存关闭
     /// 防线保持不变）。
     pub fn collect_prompt_contributions(&self) -> Result<String, PromptContributionError> {
+        let refreshed = self.refreshed.get();
+        self.collect_with_snapshot(refreshed.as_ref())
+    }
+
+    pub(crate) fn collect_with_snapshot(
+        &self,
+        snapshot: Option<&crate::session::exec::executor::FrozenSessionData>,
+    ) -> Result<String, PromptContributionError> {
         let mut collected = String::new();
         for middleware in &self.middlewares {
-            let Some(contribution) = middleware.prompt_contribution() else {
+            let contribution = match snapshot {
+                Some(snapshot) => middleware.frozen_contribution(snapshot),
+                None => middleware.prompt_contribution(),
+            };
+            let Some(contribution) = contribution else {
                 continue;
             };
             if contribution.is_empty() {

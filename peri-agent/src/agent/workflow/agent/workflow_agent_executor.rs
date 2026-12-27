@@ -116,6 +116,46 @@ pub struct WorkflowAgentContext {
     /// `FrozenSessionData::meta_harness().disabled_middlewares`，
     /// 使 workflow agent 链与父会话装配一致——设计 §2.5）。
     pub meta_harness_disabled: std::collections::HashSet<String>,
+    /// 会话级热态快照句柄；每次 run 启动时读取最新已发布快照。
+    pub live_frozen: Option<crate::session::exec::executor::LiveFrozenSnapshot>,
+}
+
+impl WorkflowAgentContext {
+    /// 以给定快照（或构造期字段）投影本次 run 的冻结字段。
+    #[must_use]
+    pub fn frozen_view(
+        &self,
+        snapshot: Option<&crate::session::exec::executor::FrozenSessionData>,
+    ) -> crate::agent::workflow::factory::WorkflowFrozenView {
+        if let Some(snapshot) = snapshot {
+            let frozen = snapshot.v2_frozen();
+            crate::agent::workflow::factory::WorkflowFrozenView {
+                claude_md: snapshot.claude_md().map(str::to_string),
+                claude_local_md: snapshot.claude_local_md().map(str::to_string),
+                skill_summary: snapshot.skill_summary().map(str::to_string),
+                date: Some(snapshot.date().to_string()),
+                language: snapshot.language().map(str::to_string),
+                meta_harness_disabled: frozen.meta_harness.disabled_middlewares.clone(),
+                beta_flags: frozen.beta_flags.clone(),
+                external_instructions: frozen.external_instructions.clone(),
+                environment_prompt: frozen.environment_prompt.clone(),
+                legacy_embedded_instructions: frozen.legacy_embedded_instructions,
+            }
+        } else {
+            crate::agent::workflow::factory::WorkflowFrozenView {
+                claude_md: self.frozen_claude_md.clone(),
+                claude_local_md: self.frozen_claude_local_md.clone(),
+                skill_summary: self.frozen_skill_summary.clone(),
+                date: self.frozen_date.clone(),
+                language: self.frozen_language.clone(),
+                meta_harness_disabled: self.meta_harness_disabled.clone(),
+                beta_flags: self.beta_flags.clone(),
+                external_instructions: self.external_instructions.clone(),
+                environment_prompt: self.environment_prompt.clone(),
+                legacy_embedded_instructions: self.legacy_embedded_instructions,
+            }
+        }
+    }
 }
 
 /// Workflow agent executor — builds and runs v2 stages for workflow agent() calls.
@@ -205,6 +245,7 @@ pub fn create_default_executor(
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: std::collections::HashSet::new(),
+        live_frozen: None,
     }))
 }
 
@@ -262,6 +303,10 @@ impl WorkflowAgentExecutor {
             max_tokens = ?params.max_tokens,
             "Workflow agent: starting execution"
         );
+
+        // 单次 run 启动时定格最新已发布快照；运行中的旧 workflow 不随父会话刷新变化。
+        let live_snapshot = self.ctx.live_frozen.as_ref().and_then(|live| live.get());
+        let frozen = self.ctx.frozen_view(live_snapshot.as_ref());
 
         // 重试会复用 `(run_id, agent_id)`：上一轮解析的上限与用量不得挂到本次
         // attempt 上（例如重试在进入循环前就失败）。
@@ -361,7 +406,7 @@ impl WorkflowAgentExecutor {
         let task_manager = Arc::new(crate::agent::async_tasks::TaskManager::new());
         let mut tools = self.ctx.middleware_factory.build_tools(
             &self.ctx.cwd,
-            &self.ctx.meta_harness_disabled,
+            &frozen.meta_harness_disabled,
             Some(task_manager.clone()),
             self.ctx.mcp_skill_registry.clone(),
         );
@@ -405,12 +450,16 @@ impl WorkflowAgentExecutor {
         let skill_access = SkillToolAccess::from_tools(tools.iter().map(Box::as_ref));
         let system_prompt = select_workflow_system_prompt(
             agent_definition.as_ref(),
-            self.ctx.system_prompt.as_deref(),
+            if live_snapshot.is_some() {
+                None
+            } else {
+                self.ctx.system_prompt.as_deref()
+            },
             &self.ctx.agent_prompt_builder,
             &self.ctx.system_prompt_fallback,
             &self.ctx.cwd,
-            self.ctx.frozen_date.as_deref(),
-            self.ctx.frozen_language.as_deref(),
+            frozen.date.as_deref(),
+            frozen.language.as_deref(),
             skill_access,
         );
 
@@ -418,6 +467,7 @@ impl WorkflowAgentExecutor {
         let mut chain = MiddlewareChain::new();
         let mw_items = self.ctx.middleware_factory.build_middlewares(
             &self.ctx,
+            &frozen,
             &model_name,
             agent_definition
                 .as_ref()
@@ -484,9 +534,9 @@ impl WorkflowAgentExecutor {
         let llm = workflow_model_bridge(
             base_model,
             system_prompt.clone(),
-            self.ctx.external_instructions.clone(),
-            self.ctx.environment_prompt.clone(),
-            self.ctx.legacy_embedded_instructions,
+            frozen.external_instructions.clone(),
+            frozen.environment_prompt.clone(),
+            frozen.legacy_embedded_instructions,
             Arc::clone(&chain),
             &execution.session_id,
         );
@@ -502,7 +552,7 @@ impl WorkflowAgentExecutor {
         let session = crate::session::Session::new_with_cancel_and_queue(
             Arc::from(self.ctx.cwd.as_str()),
             crate::session::FrozenContext::builder()
-                .beta_flags(self.ctx.beta_flags.clone())
+                .beta_flags(frozen.beta_flags.clone())
                 .build(),
             Some(session_id.clone()),
             Arc::new(cancel_token.clone()),

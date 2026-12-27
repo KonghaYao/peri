@@ -93,5 +93,6 @@ pub(super) async fn finish_prompt_turn(
 #[path = "prompt_test.rs"]
 mod tests;
 
+pub(super) mod frozen_refresh;
 #[path = "prompt/prompt_turn.rs"]
 mod prompt_turn;

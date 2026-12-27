@@ -274,23 +274,19 @@ impl Default for PeripheralTasks {
 /// `McpClientPool`，路径不变。
 #[async_trait::async_trait]
 pub trait McpPoolPort: Any + Send + Sync {
-    /// Refresh only the project instruction contribution after a durable Full Compact.
-    /// An unavailable provider must leave the previous snapshot intact.
-    async fn refresh_project_instructions(
+    /// 从已连接的本地 workspace 读取同一批资源，不发布独立的内存覆盖。
+    async fn read_compact_inputs(
         &self,
         _session_id: &str,
-        _cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Session-scoped live replacement. `Some` with both documents empty is an
-    /// explicit deletion; `None` preserves the immutable admission snapshot.
-    fn refreshed_project_instructions(
-        &self,
-        _session_id: &str,
-    ) -> Option<Arc<crate::workspace_resources::ProjectInstructionSnapshot>> {
-        None
+        _enabled: &std::collections::HashSet<String>,
+    ) -> Result<
+        (
+            crate::workspace_resources::ProjectInstructionSnapshot,
+            std::collections::HashMap<String, String>,
+        ),
+        String,
+    > {
+        Err("workspace does not support frozen refresh".into())
     }
 
     /// Control a server in this pool after the host has admitted the session request.

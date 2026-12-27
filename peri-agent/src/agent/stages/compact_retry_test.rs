@@ -19,8 +19,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-struct LoopModel {
-    requests: parking_lot::Mutex<Vec<Vec<BaseMessage>>>,
+pub(super) struct LoopModel {
+    pub(super) requests: parking_lot::Mutex<Vec<Vec<BaseMessage>>>,
     order: Arc<parking_lot::Mutex<Vec<&'static str>>>,
 }
 
@@ -54,7 +54,7 @@ impl ReactLLM for LoopModel {
     }
 }
 
-struct WorkTool(Arc<parking_lot::Mutex<Vec<&'static str>>>);
+pub(super) struct WorkTool(pub(super) Arc<parking_lot::Mutex<Vec<&'static str>>>);
 
 #[async_trait::async_trait]
 impl BaseTool for WorkTool {
@@ -78,12 +78,13 @@ impl BaseTool for WorkTool {
 }
 
 #[derive(Default)]
-struct SummaryModel {
-    paused: std::sync::atomic::AtomicBool,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+pub(super) struct SummaryModel {
+    pub(super) paused: std::sync::atomic::AtomicBool,
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    pub(super) completed: tokio::sync::Notify,
     failures: usize,
-    calls: AtomicUsize,
+    pub(super) calls: AtomicUsize,
     order: Arc<parking_lot::Mutex<Vec<&'static str>>>,
     cancel: Option<Arc<CancellationToken>>,
     requests: parking_lot::Mutex<Vec<ModelRequest>>,
@@ -119,7 +120,7 @@ impl peri_model::Model for SummaryModel {
                 std::future::pending::<()>().await;
             }
         }
-        ModelResponse::try_new(
+        let response = ModelResponse::try_new(
             ModelMessage::assistant_text(if call < self.failures {
                 "<analysis>no usable summary</analysis>"
             } else {
@@ -128,11 +129,13 @@ impl peri_model::Model for SummaryModel {
             peri_model::StopReason::EndTurn,
             None,
             None,
-        )
+        )?;
+        self.completed.notify_one();
+        Ok(response)
     }
 }
 
-async fn make_scenario(
+pub(super) async fn make_scenario(
     failures: usize,
     cancel_retry: bool,
 ) -> (
@@ -346,7 +349,7 @@ async fn test_compact_retry_existing_failure_limit_is_terminal() {
     assert!(model.requests.lock().is_empty());
 }
 
-fn soft_pressure(ctx: &mut StageContext, enabled: bool) {
+pub(super) fn soft_pressure(ctx: &mut StageContext, enabled: bool) {
     ctx.compact.compact_config = Some(CompactConfig::default());
     ctx.compact.async_compact = enabled;
     ctx.session
@@ -356,7 +359,7 @@ fn soft_pressure(ctx: &mut StageContext, enabled: bool) {
     report_pressure(ctx, 80_000);
 }
 
-async fn compact_step(ctx: &StageContext) -> bool {
+pub(super) async fn compact_step(ctx: &StageContext) -> bool {
     super::run_compact(crate::agent::stages::CompactInput {
         context: ctx.clone(),
         has_tool_calls: false,
@@ -545,45 +548,6 @@ async fn async_compact_slot_transaction_rolls_back_and_rejects_replay() {
 }
 
 #[tokio::test]
-async fn async_compact_turn_exit_leaves_original_history_active() {
-    let (bound, mut ctx, _, summary, _) = make_scenario(0, false).await;
-    soft_pressure(&mut ctx, true);
-    summary.paused.store(true, Ordering::SeqCst);
-    let guard = ctx.compact.pending_compact.turn_guard();
-    assert!(!compact_step(&ctx).await);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        summary.entered.notified(),
-    )
-    .await
-    .expect("started background summary");
-    drop(guard);
-    summary.release.notify_one();
-    tokio::task::yield_now().await;
-    assert!(!compact_step(&ctx).await);
-    let active = bound
-        .resources
-        .load_active_snapshot(&bound.thread_id)
-        .await
-        .expect("reload after cancellation");
-    assert_eq!(active.payloads.len(), 1);
-    assert_eq!(
-        active.payloads[0].as_message().expect("original").content(),
-        "old instruction"
-    );
-}
-
-fn report_pressure(ctx: &StageContext, input_tokens: u32) {
-    let usage = peri_model::TokenUsage {
-        input_tokens,
-        output_tokens: 0,
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: None,
-    };
-    ctx.compact.token_tracker.write().accumulate(&usage);
-}
-
-#[tokio::test]
 async fn async_compact_bypasses_profitable_micro_at_both_thresholds() {
     use crate::agent::events::CompactStrategy;
 
@@ -601,10 +565,11 @@ async fn async_compact_bypasses_profitable_micro_at_both_thresholds() {
             micro_compact_stale_steps: 1,
             ..Default::default()
         });
-        report_pressure(&ctx, 149_999);
+        // 200k 窗口：119_999（<60%）低于异步软阈值，120_000（60%）等于软阈值。
+        report_pressure(&ctx, 119_999);
         assert!(!compact_step(&ctx).await);
         assert_eq!(ctx.session.transcript.read().entries().len(), 24);
-        report_pressure(&ctx, if hard { 190_000 } else { 150_000 });
+        report_pressure(&ctx, if hard { 190_000 } else { 120_000 });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             assert_eq!(compact_step(&ctx).await, hard);
             summary.entered.notified().await;
@@ -682,4 +647,14 @@ async fn async_compact_failure_preserves_the_only_foreground_attempt() {
             .content()
             .contains("RECOVERED"));
     }
+}
+
+pub(super) fn report_pressure(ctx: &StageContext, input_tokens: u32) {
+    let usage = peri_model::TokenUsage {
+        input_tokens,
+        output_tokens: 0,
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: None,
+    };
+    ctx.compact.token_tracker.write().accumulate(&usage);
 }

@@ -51,6 +51,6 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs)、[来源投影测试](../../peri-config/src/betas_test.rs) 与 [注册表测试](../../peri-acp-types/src/beta_flags_test.rs)；`cargo test -p peri-acp-types --lib -- beta_flags` 约束注册表约定。
 
 
-`async-compact-v1` 决定新会话的自动压缩是否采用 [实验性异步压缩](18-context-compaction.md)。开启时 `build_stage_context` 将冻结值投影为 `CompactContext.async_compact`，子 Agent 沿用同一冻结值；关闭或未配置时保持同步 Micro/Smart/Full。自动压缩总开关、shadow、手动 Full 与驻留上限不受该开关影响。该能力没有独立环境变量或 `config.compact` 字段。修改设置后创建新会话核验。
+`async-compact-v1` 决定新会话的自动压缩是否采用 [实验性异步压缩](18-context-compaction.md)。开启时 `build_stage_context` 将冻结值投影为 `CompactContext.async_compact`，子 Agent 沿用同一冻结值；关闭或未配置时保持同步 Micro/Smart/Full。异步软阈值固定 60%，不跟随 `micro_compact_threshold`；后台任务跨正常 turn 结束存活，由后续 Compact 在匹配活跃前缀时恢复占位并发布，显式取消、关闭或回退使其失效。自动压缩总开关、shadow、手动 Full 与驻留上限不受该开关影响。该能力没有独立环境变量或 `config.compact` 字段。修改设置后创建新会话核验。
 
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)

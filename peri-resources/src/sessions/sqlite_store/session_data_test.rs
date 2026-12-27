@@ -619,6 +619,45 @@ async fn test_save_fork_copies_complete_target_and_leaves_source_untouched() {
     );
     assert!(source.flags[&source_payloads[1].id()].excluded);
 
+    // 来源刷新后：旧 fork 保留原字节，新 fork 取来源的最新已保存字节。
+    data.replace_frozen_if_equal(
+        &"s-source".to_owned(),
+        &frozen("source"),
+        &frozen("source-v2"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        data.load_frozen_state(&"s-source".to_owned())
+            .await
+            .unwrap(),
+        FrozenState::Present(frozen("source-v2"))
+    );
+    assert_eq!(
+        data.load_frozen_state(&"s-fork".to_owned()).await.unwrap(),
+        FrozenState::Present(frozen("source"))
+    );
+    let forked_v2 = payloads(2);
+    let mut refreshed = fork.clone();
+    refreshed.target.thread_id = "s-fork-v2".to_owned();
+    refreshed.target.frozen = frozen("source-v2");
+    refreshed.payloads = forked_v2.clone();
+    refreshed.flags = HashMap::from([(
+        forked_v2[1].id(),
+        peri_acp_types::store::MessageFlags {
+            truncated: false,
+            excluded: true,
+            projection: None,
+        },
+    )]);
+    data.save_fork(&refreshed).await.unwrap();
+    assert_eq!(
+        data.load_frozen_state(&"s-fork-v2".to_owned())
+            .await
+            .unwrap(),
+        FrozenState::Present(frozen("source-v2"))
+    );
+
     // 来源不存在时不得凭空写入目标。
     let mut missing = fork.clone();
     missing.target.thread_id = "s-fork-missing".to_owned();
@@ -634,10 +673,10 @@ async fn test_save_fork_copies_complete_target_and_leaves_source_untouched() {
         .is_err());
 }
 
-// ─── child：继承 root 的原始 frozen 与绑定身份 ─────────────────────────────────
+// ─── child：继承直接父会话的原始 frozen 与绑定身份 ─────────────────────────────
 
 #[tokio::test]
-async fn test_save_child_uses_root_frozen_bytes_and_enforces_relationships() {
+async fn test_save_child_uses_direct_parent_frozen_bytes_and_enforces_relationships() {
     let (store, data, directory) = database().await;
     let workspace = workspace(&store, directory.path()).await;
     let cwd = workspace.cwd.to_string_lossy().into_owned();
@@ -694,7 +733,44 @@ async fn test_save_child_uses_root_frozen_bytes_and_enforces_relationships() {
         2
     );
 
-    // 与 root 已保存快照不一致的 frozen 不得落库：child 用的是 root 的原始字节。
+    // 此后 root 独立刷新，已有 child 与它的下一代仍沿用自己的快照。
+    let root = String::from("s-root");
+    let before = data.load_snapshot(&root).await.unwrap().meta.updated_at;
+    data.replace_frozen_if_equal(&root, &frozen("root"), &frozen("new"))
+        .await
+        .unwrap();
+    assert_eq!(
+        data.load_snapshot(&root).await.unwrap().meta.updated_at,
+        before
+    );
+    assert!(data
+        .replace_frozen_if_equal(&root, &frozen("root"), &frozen("stale"))
+        .await
+        .is_err());
+    assert!(data
+        .replace_frozen_if_equal(&String::from("missing"), &frozen("root"), &frozen("new"))
+        .await
+        .is_err());
+    assert_eq!(
+        data.load_frozen_state(&root).await.unwrap(),
+        FrozenState::Present(frozen("new"))
+    );
+    let mut nested = snapshot.clone();
+    nested.parent_id = "s-child".to_owned();
+    nested.target.meta.parent_thread_id = Some(nested.parent_id.clone());
+    nested.target.thread_id = "s-nested".to_owned();
+    nested.target.frozen = frozen("new");
+    assert!(data.save_child(&nested).await.is_err());
+    nested.target.frozen = frozen("root");
+    data.save_child(&nested).await.unwrap();
+    assert_eq!(
+        data.load_frozen_state(&nested.target.thread_id)
+            .await
+            .unwrap(),
+        FrozenState::Present(frozen("root"))
+    );
+
+    // 与直接父线程已保存快照不一致的 frozen 不得落库。
     let mut drifted = snapshot.clone();
     drifted.target.thread_id = "s-child-drift".to_owned();
     drifted.target.frozen = frozen("rebuilt");

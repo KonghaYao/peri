@@ -98,12 +98,22 @@ pub(crate) fn build_workflow_system_prompt_fallback(
     meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
     capabilities: peri_acp_types::meta_harness::AssemblyPlan,
     frozen_runtime_env: Option<peri_acp_types::frozen::FrozenRuntimeEnv>,
+    live_frozen: Option<peri_agent::session::exec::executor::LiveFrozenSnapshot>,
 ) -> WorkflowSystemPromptFallback {
     Arc::new(
         move |cwd: &str, frozen_date: Option<&str>, frozen_language: Option<&str>, skill_access| {
+            let live = live_frozen.as_ref().and_then(|live| live.get());
+            let current = live.as_ref().map(|snapshot| snapshot.v2_frozen());
+            let meta_harness = current
+                .map(|frozen| &frozen.meta_harness)
+                .unwrap_or(&meta_harness);
+            let frozen_runtime_env = match current {
+                Some(frozen) => frozen.runtime_env.clone(),
+                None => frozen_runtime_env.clone(),
+            };
             // C2：收集结果 = 能力事实驱动（冻结 disabled 集合 + 冻结语言）。
             let template = crate::session::derived_prompt_template(
-                &meta_harness,
+                meta_harness,
                 None,
                 frozen_language,
                 &capabilities,
@@ -135,6 +145,7 @@ pub(crate) fn build_workflow_agent_prompt_builder(
     meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
     capabilities: peri_acp_types::meta_harness::AssemblyPlan,
     frozen_runtime_env: Option<peri_acp_types::frozen::FrozenRuntimeEnv>,
+    live_frozen: Option<peri_agent::session::exec::executor::LiveFrozenSnapshot>,
 ) -> WorkflowAgentPromptBuilder {
     Arc::new(
         move |overrides: Option<&AgentOverrides>,
@@ -142,12 +153,21 @@ pub(crate) fn build_workflow_agent_prompt_builder(
               frozen_date,
               frozen_language,
               skill_access| {
+            let live = live_frozen.as_ref().and_then(|live| live.get());
+            let current = live.as_ref().map(|snapshot| snapshot.v2_frozen());
+            let meta_harness = current
+                .map(|frozen| &frozen.meta_harness)
+                .unwrap_or(&meta_harness);
+            let frozen_runtime_env = match current {
+                Some(frozen) => frozen.runtime_env.clone(),
+                None => frozen_runtime_env.clone(),
+            };
             // C2：收集结果 = 能力事实驱动（冻结 disabled 集合 + overrides +
             // 冻结语言驱动；persona 段内容依赖 overrides，调用期计算）。
             // H2：不再按执行类型硬编码排除 10_hitl——审批有效性由能力事实
             // （PermissionMiddleware 有效模式）决定。
             let template = crate::session::derived_prompt_template(
-                &meta_harness,
+                meta_harness,
                 overrides,
                 frozen_language,
                 &capabilities,
@@ -210,6 +230,8 @@ pub(crate) struct Wiring {
     pub(crate) progress: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
     /// 执行面差异配置。
     pub(crate) profile: ExecutionProfile,
+    /// 会话级热态快照句柄（父会话 Full Compact 刷新成功后写入）。
+    pub(crate) live_frozen: peri_agent::session::exec::executor::LiveFrozenSnapshot,
 }
 
 pub(crate) fn create_session_executor(
@@ -222,6 +244,7 @@ pub(crate) fn create_session_executor(
     let Wiring {
         progress: progress_tx,
         profile,
+        live_frozen,
     } = wiring;
     let agent_catalog = Arc::clone(&cfg.agent_catalog);
     let prepared =
@@ -271,6 +294,7 @@ pub(crate) fn create_session_executor(
             frozen_data.meta_harness().clone(),
             workflow_capabilities,
             frozen_data.runtime_env().cloned(),
+            Some(live_frozen.clone()),
         ),
         model_factory: build_model_factory(
             &cfg.provider,
@@ -283,6 +307,7 @@ pub(crate) fn create_session_executor(
             frozen_data.meta_harness().clone(),
             workflow_capabilities,
             frozen_data.runtime_env().cloned(),
+            Some(live_frozen.clone()),
         ),
         forwarder_launcher: build_workflow_forwarder_launcher(),
         // Langfuse 观测：与迁移前一致（调用点均传 None，workflow agent 路径
@@ -292,6 +317,7 @@ pub(crate) fn create_session_executor(
         // MetaHarness：装配期关闭集合（源自同一冻结数据，与段落覆盖同源——
         // 设计 §2.5，禁止重读配置）。
         meta_harness_disabled: frozen_data.meta_harness().disabled_middlewares.clone(),
+        live_frozen: Some(live_frozen),
     })
 }
 

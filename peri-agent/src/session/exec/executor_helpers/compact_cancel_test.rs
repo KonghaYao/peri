@@ -348,7 +348,45 @@ struct Case {
     result: peri_acp_types::session::PromptResult,
     done_count: usize,
     done_reasons: Vec<String>,
+    refresh_calls: Arc<AtomicUsize>,
+    order: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
+
+/// 记录 CompactCompleted 与刷新钩子的相对顺序，其余转发给既有 MockEventSink。
+struct RecordingSink {
+    inner: Arc<MockEventSink>,
+    order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+#[async_trait]
+impl EventSink for RecordingSink {
+    async fn push_event(
+        &self,
+        session_id: &str,
+        event: &peri_acp_types::event::ExecutorEvent,
+        context_window: u32,
+    ) -> Result<(), peri_acp_types::event::EventSinkError> {
+        if matches!(
+            event,
+            peri_acp_types::event::ExecutorEvent::CompactCompleted { .. }
+        ) {
+            self.order
+                .lock()
+                .expect("order mutex must remain unpoisoned")
+                .push("compact_completed");
+        }
+        self.inner
+            .push_event(session_id, event, context_window)
+            .await
+    }
+
+    async fn push_done(&self, session_id: &str, stop_reason: &str, request_id: Option<&str>) {
+        self.inner
+            .push_done(session_id, stop_reason, request_id)
+            .await;
+    }
+}
+
 async fn run_case(mode: CommitMode, pause: HandlerPause, pre_cancel: bool) -> Case {
     let dir = tempfile::tempdir().expect("the temporary test directory must be available");
     let repo = crate::session::test_resources::git_repository();
@@ -447,7 +485,12 @@ async fn run_case(mode: CommitMode, pause: HandlerPause, pre_cancel: bool) -> Ca
             })
         });
     let content = MessageContent::text("/compact");
-    let sink = Arc::new(MockEventSink::new());
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner_sink = Arc::new(MockEventSink::new());
+    let sink = Arc::new(RecordingSink {
+        inner: Arc::clone(&inner_sink),
+        order: Arc::clone(&order),
+    });
     let event_sink: Arc<dyn EventSink> = sink.clone();
     let (bg_tx, task_manager) = crate::session::exec::executor_helpers::tests::make_bg_infra();
     let model: Option<Arc<dyn peri_model::Model>> = Some(Arc::new(SummaryModel));
@@ -469,6 +512,32 @@ async fn run_case(mode: CommitMode, pause: HandlerPause, pre_cancel: bool) -> Ca
     req.session_resources = Some(store.clone());
     req.thread_id = Some(thread_id.clone());
     req.auxiliary_model = &model;
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    {
+        let calls = Arc::clone(&refresh_calls);
+        let order = Arc::clone(&order);
+        let snapshot = crate::session::exec::executor::FrozenSessionData::from_frozen_parts(
+            crate::session::FrozenContext::builder()
+                .system_prompt("REFRESHED_SYSTEM")
+                .build(),
+            None,
+        );
+        req.frozen_refresh = Some(crate::session::exec::executor::FrozenRefresh(Arc::new(
+            move || {
+                let calls = Arc::clone(&calls);
+                let order = Arc::clone(&order);
+                let snapshot = snapshot.clone();
+                Box::pin(async move {
+                    order
+                        .lock()
+                        .expect("order mutex must remain unpoisoned")
+                        .push("refresh");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(snapshot)
+                })
+            },
+        )));
+    }
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         crate::session::exec::executor_helpers::intercept_immediate_command(req),
@@ -478,7 +547,7 @@ async fn run_case(mode: CommitMode, pause: HandlerPause, pre_cancel: bool) -> Ca
     let InterceptOutcome::Handled(result) = outcome else {
         panic!("manual command must be handled");
     };
-    let done_reasons = sink
+    let done_reasons = inner_sink
         .push_done_stop_reasons
         .lock()
         .expect("sink push done stop reasons mutex must remain unpoisoned throughout the test")
@@ -491,8 +560,10 @@ async fn run_case(mode: CommitMode, pause: HandlerPause, pre_cancel: bool) -> Ca
         history,
         report_id,
         result: *result,
-        done_count: sink.push_done_count(),
+        done_count: inner_sink.push_done_count(),
         done_reasons,
+        refresh_calls,
+        order,
     }
 }
 
@@ -560,6 +631,7 @@ async fn test_manual_compact_cancel_before_commit_requires_reload_without_deleti
         .iter()
         .any(|p| p.id() == case.report_id));
     assert_eq!(case.done_count, 1);
+    assert_eq!(case.refresh_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -575,6 +647,7 @@ async fn test_manual_compact_cancel_after_sql_commit_requires_reload_and_keeps_s
         "未确认提交必须保留 Internal/reload 终态"
     );
     assert_durable_summary(&case).await;
+    assert_eq!(case.refresh_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -583,6 +656,7 @@ async fn test_manual_compact_error_after_sql_commit_requires_reload_and_keeps_su
     assert!(case.result.persistence_inconsistent);
     assert!(case.result.failure.is_some());
     assert_durable_summary(&case).await;
+    assert_eq!(case.refresh_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -609,6 +683,39 @@ async fn test_manual_compact_cancel_after_confirmed_pipeline_restores_canonical_
         stored.iter().map(PersistedPayload::id).collect::<Vec<_>>()
     );
     assert_durable_summary(&case).await;
+    assert_eq!(
+        case.refresh_calls.load(Ordering::SeqCst),
+        1,
+        "已确认的 Full 刷新在 pipeline 与恢复分支之间只执行一次"
+    );
+}
+
+#[tokio::test]
+async fn test_manual_compact_confirmed_full_refreshes_once() {
+    let case = run_case(CommitMode::Normal, HandlerPause::None, false).await;
+    assert!(!case.result.persistence_inconsistent);
+    assert!(case.result.history_replaced_by_compaction);
+    assert!(case.result.failure.is_none());
+    assert_eq!(case.result.stop_reason, PromptStopReason::EndTurn);
+    assert_durable_summary(&case).await;
+    assert_eq!(
+        case.refresh_calls.load(Ordering::SeqCst),
+        1,
+        "手动 Full 提交后、完成反馈前等待一次有界刷新"
+    );
+}
+
+/// [回归测试] 手动 Full 的刷新先于 `CompactCompleted` 事件发送。
+#[tokio::test]
+async fn test_manual_compact_refreshes_before_compact_completed_event() {
+    let case = run_case(CommitMode::Normal, HandlerPause::None, false).await;
+    assert_eq!(
+        *case
+            .order
+            .lock()
+            .expect("order mutex must remain unpoisoned"),
+        vec!["refresh", "compact_completed"]
+    );
 }
 
 #[tokio::test]
@@ -618,6 +725,7 @@ async fn test_manual_compact_confirmed_commit_reload_error_fails_closed() {
     assert!(!case.result.history_replaced_by_compaction);
     assert!(case.result.failure.is_some());
     assert_durable_summary(&case).await;
+    assert_eq!(case.refresh_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -637,6 +745,7 @@ async fn test_manual_compact_precancel_preserves_verified_history_without_store_
         .any(|p| p.id() == case.report_id));
     assert_eq!(case.result.messages.len(), 2);
     assert_eq!(case.done_count, 1);
+    assert_eq!(case.refresh_calls.load(Ordering::SeqCst), 0);
 }
 
 /// 新增：cancel 分支（外层 cancel 已触发）→ Handled(Cancelled) + push_done，

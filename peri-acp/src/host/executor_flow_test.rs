@@ -469,6 +469,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
         continuation_notify: None,
         user_input_mailbox: None,
         async_result_mailbox: None,
+        pending_compact: None,
         compact_exposure: Arc::default(),
         frozen_fallback_builder: None,
     };

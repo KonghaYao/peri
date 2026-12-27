@@ -100,6 +100,7 @@ pub(crate) fn build_stage_context(
         ctx.agent_catalog.as_ref(),
     );
     let frozen = frozen_session.v2_frozen();
+    let live_frozen = frozen_session.live_snapshot();
     // ── 会话级共享变量（原 session_manager 端口化；None = print mode）──
     let session_access = ctx.session_access.clone();
     // 会话级共享 v2 MessageQueue（每 turn 同一实例，跨 turn 存活）。
@@ -161,24 +162,23 @@ pub(crate) fn build_stage_context(
     // ── 注入面：主 prompt 覆盖渲染（agent overrides 非空时调用）──
     let render_system_prompt: Arc<dyn Fn(Option<&AgentOverrides>, &str) -> String + Send + Sync> = {
         let agent_catalog = Arc::clone(&ctx.agent_catalog);
-        // 冻结期 MetaHarness 状态（同源注入：重渲染与冻结渲染同一覆盖源，
-        // 禁止双轨不一致——设计 §2.4）。
-        let meta_harness = frozen.meta_harness.clone();
-        // 冻结语言（C2 起语言段由 LangMiddleware 持有，重渲染与冻结渲染
-        // 同源注入；修复 --agent override 路径语言段丢失的历史不一致）
-        let language = frozen.language.as_ref().map(|s| s.to_string());
-        let frozen_date = frozen.date.to_string();
-        // 冻结运行环境（H3）：重渲染只消费快照；旧快照缺失时标记 unavailable，
-        // 不在调用点重新探测（`.git` 状态/平台探测不得漂移）。
-        let frozen_runtime_env = frozen.runtime_env.clone();
+        // 刷新后的整份快照优先；尚未刷新时消费本 turn 的冻结输入。
+        let live = live_frozen.clone();
+        let fallback = frozen.clone();
         Arc::new(move |ov: Option<&AgentOverrides>, cwd: &str| {
+            let refreshed = live.get();
+            let current = refreshed
+                .as_ref()
+                .map(|snapshot| snapshot.v2_frozen())
+                .unwrap_or(&fallback);
             // 波 4 演进（C2/C3）：收集结果 = 能力事实（冻结 disabled
             // 集合 + 主链装配条件）驱动的段落集合——与链收集同一事实源，
             // 禁止双轨。
+            let language = current.language.as_ref().map(|l| l.to_string());
             let collected =
-                session::build_collected_sections(&meta_harness, ov, language.as_deref());
-            let template = PromptTemplate::new(&meta_harness, &collected);
-            let env = PromptEnv::frozen(cwd, &frozen_date, frozen_runtime_env.as_ref());
+                session::build_collected_sections(&current.meta_harness, ov, language.as_deref());
+            let template = PromptTemplate::new(&current.meta_harness, &collected);
+            let env = PromptEnv::frozen(cwd, &current.date, current.runtime_env.as_ref());
             template.render(&env, agent_catalog.as_ref())
         })
     };
@@ -186,36 +186,33 @@ pub(crate) fn build_stage_context(
     // ── 注入面：SubAgent system prompt 构建器 ──
     // frozen date / language 注入（16_workflow 已删除，无子面向 feature 差异）。
     let system_builder: SystemPromptBuilder = {
-        let frozen_date_for_sub = frozen.date.to_string();
-        let frozen_language_for_sub = frozen.language.as_ref().map(|s| s.to_string());
         let agent_catalog_for_sub = Arc::clone(&ctx.agent_catalog);
-        // 冻结期 MetaHarness 状态（与主重渲染同源；禁止回退默认空状态）。
-        let meta_harness_for_sub = frozen.meta_harness.clone();
-        // 子链能力事实（H2）：子链不装配审批 / 提问 / 子代理持有者——子 Agent
-        // （定义型 / fork）不得收到 10_hitl / 12_ask_user / 11_subagent 声明；
-        // 基础段与语言段继承会话冻结决策，13_skills 按子链 SkillsMiddleware。
-        let capabilities_for_sub = peri_acp_types::meta_harness::AssemblyPlan::new(
-            &meta_harness_for_sub.disabled_middlewares,
-            peri_acp_types::meta_harness::ExecutionProfile::Child,
-        );
-        // 冻结运行环境（H3）：子 Agent 重渲染同样只消费快照。
-        let frozen_runtime_env_for_sub = frozen.runtime_env.clone();
+        let live = live_frozen.clone();
+        let fallback = frozen.clone();
         Arc::new(
             move |overrides: Option<&AgentOverrides>, cwd_dir: &str, skill_access, projection| {
+                let refreshed = live.get();
+                let current = refreshed
+                    .as_ref()
+                    .map(|snapshot| snapshot.v2_frozen())
+                    .unwrap_or(&fallback);
+                // 子链能力事实（H2）：子链不装配审批 / 提问 / 子代理持有者——子 Agent
+                // （定义型 / fork）不得收到 10_hitl / 12_ask_user / 11_subagent 声明；
+                // 基础段与语言段继承会话冻结决策，13_skills 按子链 SkillsMiddleware。
+                let capabilities_for_sub = peri_acp_types::meta_harness::AssemblyPlan::new(
+                    &current.meta_harness.disabled_middlewares,
+                    peri_acp_types::meta_harness::ExecutionProfile::Child,
+                );
                 // C2：收集结果在调用期按 overrides 计算（persona 段内容依赖
                 // overrides；与主重渲染同一事实源）。
                 let t = crate::session::derived_prompt_template(
-                    &meta_harness_for_sub,
+                    &current.meta_harness,
                     overrides,
-                    frozen_language_for_sub.as_deref(),
+                    current.language.as_deref(),
                     &capabilities_for_sub,
                     skill_access,
                 );
-                let env = PromptEnv::frozen(
-                    cwd_dir,
-                    &frozen_date_for_sub,
-                    frozen_runtime_env_for_sub.as_ref(),
-                );
+                let env = PromptEnv::frozen(cwd_dir, &current.date, current.runtime_env.as_ref());
                 use peri_agent::session::factory::ChildPromptProjection;
                 match projection {
                     ChildPromptProjection::Identity => {
@@ -258,6 +255,7 @@ pub(crate) fn build_stage_context(
         session_resources: ctx.session_resources.clone(),
         thread_id: ctx.thread_id.clone(),
         async_result_mailbox: ctx.async_result_mailbox.clone(),
+        pending_compact: ctx.pending_compact.clone(),
         compact_exposure: Arc::clone(&ctx.compact_exposure),
         // 注入面
         model_name: ctx.provider_model_name.clone(),

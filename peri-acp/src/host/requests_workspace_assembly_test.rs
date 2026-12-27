@@ -45,6 +45,7 @@ fn retain_failed_assembly(
             recovery_settlement_pending: false,
             view_only: false,
             frozen: None,
+            frozen_bytes: None,
             recall_items: Vec::new(),
             agent_pool: crate::session::agent_pool::AgentPool::new(),
             title: None,

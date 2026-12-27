@@ -8,6 +8,67 @@ use peri_acp_types::agents::AgentOverrides;
 use super::SessionManager;
 
 impl SessionManager {
+    /// Full Compact 提交后的整份快照重建。
+    ///
+    /// 只替换内容字段；外部指令、关闭集合、beta flags、builtin 装配模式与行为开关
+    /// 从旧快照复制。产出统一使用 V5 布局，V1/V2 的嵌入标记不再保留。
+    pub(crate) fn rebuild_after_full(
+        &self,
+        old: &super::executor::FrozenSessionData,
+        cwd: &str,
+        language: Option<String>,
+        instructions: peri_acp_types::workspace_resources::ProjectInstructionSnapshot,
+        docs: HashMap<String, String>,
+        skills: &[peri_acp_types::skills::SkillMetadata],
+    ) -> Result<super::executor::FrozenSessionData, String> {
+        let mut context = old.v2_frozen().clone();
+        if context.legacy_embedded_instructions {
+            context.external_instructions =
+                extract_legacy_external_instructions(&context.system_prompt)?;
+        }
+        let state = &mut context.meta_harness;
+        if !docs.keys().all(|key| state.enabled_sections.contains(key)) {
+            return Err("unexpected prompt section".into());
+        }
+        state.section_overrides = docs
+            .into_iter()
+            .map(|(key, body)| (key, Arc::from(body)))
+            .collect();
+        let collected = build_collected_sections(state, None, language.as_deref());
+        let rejected =
+            crate::prompt::section_validation::sanitize_section_overrides(state, &collected);
+        if !rejected.is_empty() {
+            crate::prompt::section_validation::log_rejections(&rejected);
+            return Err("workspace section rejected".into());
+        }
+        let template = crate::prompt::PromptTemplate::new(state, &collected);
+        context.date = Arc::from(
+            peri_time::calendar_date(
+                peri_time::now_wall(),
+                peri_time::CalendarConvention::deployment_default(),
+            )
+            .to_string(),
+        );
+        context.runtime_env = Some(crate::prompt::PromptRuntimeEnv::detect(cwd).freeze());
+        let env =
+            crate::prompt::PromptEnv::frozen(cwd, &context.date, context.runtime_env.as_ref());
+        context.system_prompt = Arc::from(template.render(&env, self.inner.agent_catalog.as_ref()));
+        context.environment_prompt = template
+            .render_environment(&env, self.inner.agent_catalog.as_ref())
+            .map(Arc::from);
+        context.language = language.map(Arc::from);
+        context.claude_md = instructions.main.map(Arc::from).unwrap_or_default();
+        context.skill_summary = peri_middlewares::SkillsMiddleware::render_frozen_summary(skills)
+            .map(Arc::from)
+            .unwrap_or_default();
+        context.legacy_embedded_environment = false;
+        context.legacy_embedded_instructions = false;
+        Ok(super::executor::FrozenSessionData::from_frozen_parts(
+            context,
+            instructions.local.map(Arc::from),
+        ))
+    }
+
     /// 构建会话级 frozen 数据（统一构造入口，消除 TUI/stdio 重复 5 处）。
     ///
     /// 波 4 演进（C2/C5）：16_workflow 已整段删除（ultracode skill 完整覆盖，
@@ -185,6 +246,35 @@ impl SessionManager {
     }
 }
 
+/// 从 V1 嵌入的 system prompt 中提取外部指令正文。
+///
+/// 只接受恰好一对标记且结束标记位于末尾的格式；分隔换行属于旧包装，剥离一层后
+/// 保留其余空白。任何歧义都拒绝迁移，不能靠猜测改写历史正文。
+fn extract_legacy_external_instructions(system_prompt: &str) -> Result<Option<Arc<str>>, String> {
+    const OPEN: &str = "<agent_instructions>";
+    const CLOSE: &str = "</agent_instructions>";
+    if system_prompt.matches(OPEN).count() != 1 || system_prompt.matches(CLOSE).count() != 1 {
+        return Err("ambiguous embedded instructions".into());
+    }
+    let (_, tail) = system_prompt
+        .split_once(OPEN)
+        .ok_or("missing embedded instructions")?;
+    let (body, suffix) = tail
+        .split_once(CLOSE)
+        .ok_or("missing embedded instructions end")?;
+    if !suffix.is_empty() {
+        return Err("ambiguous embedded instructions".into());
+    }
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    if body.len() > 64 * 1024
+        || body.contains(peri_agent::agent::model_bridge::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+    {
+        return Err("unsafe embedded instructions".into());
+    }
+    Ok((!body.is_empty()).then(|| Arc::from(body)))
+}
+
 /// Prepare a legacy session's derived environment from frozen inputs only.
 /// The original main prompt and rejected V1 external-instruction provenance stay intact.
 pub(crate) fn prepare_derived_environment(
@@ -206,10 +296,13 @@ pub(crate) fn prepare_derived_environment(
     context.environment_prompt = template
         .render_environment(&env, agent_catalog)
         .map(Arc::from);
-    crate::session::executor::FrozenSessionData::from_frozen_parts(
+    let mut prepared = crate::session::executor::FrozenSessionData::from_frozen_parts(
         context,
         frozen.claude_local_md().map(Arc::from),
-    )
+    );
+    prepared.refresh = frozen.refresh.clone();
+    prepared = prepared.with_live_snapshot(frozen.live_snapshot());
+    prepared
 }
 
 use peri_acp_types::meta_harness::{AssemblyPlan, ExecutionProfile};
@@ -280,6 +373,7 @@ pub(crate) fn build_meta_harness_state(
     if let Some(config) = config {
         for &id in peri_acp_types::meta_harness::SECTION_IDS {
             if config.get(id) == Some(&true) {
+                state.enabled_sections.insert(id.to_owned());
                 if let Some(body) = docs.remove(id) {
                     state
                         .section_overrides

@@ -582,6 +582,16 @@ pub(super) async fn run_prompt_attempt(
         Arc::clone(pool).catalog_source_with_broker(&session_id, Arc::clone(&broker))
     });
 
+    let frozen = super::frozen_refresh::attach(
+        sessions,
+        deployment,
+        &session_id,
+        ThreadId::from(thread_id.clone()),
+        generation,
+        cwd.clone(),
+        frozen,
+    )
+    .await;
     let ctx = executor::SessionContext {
         cwd,
         provider_name,
@@ -635,6 +645,9 @@ pub(super) async fn run_prompt_attempt(
             .get_session(&session_id)
             .map(|session| Arc::clone(&session.compact_exposure))
             .unwrap_or_default(),
+        pending_compact: session_manager
+            .get_session(&session_id)
+            .map(|session| Arc::clone(&session.pending_compact)),
         frozen_fallback_builder,
     };
 

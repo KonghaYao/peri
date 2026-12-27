@@ -197,6 +197,7 @@ pub(crate) async fn handle_fork_shared(
         recovery_settlement_pending: false,
         view_only: false,
         frozen: Some(frozen_data),
+        frozen_bytes: Some(fork_source.frozen),
         recall_items: Vec::new(),
         agent_pool: crate::session::agent_pool::AgentPool::new(),
         title: None,

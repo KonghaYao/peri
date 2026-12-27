@@ -62,6 +62,8 @@ pub struct StageBuildInput {
     pub thread_id: Option<String>,
     /// 会话级后台结果处理责任 owner（ACP 宿主跨 prompt 注入；None 时本地新建）。
     pub async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
+    /// 会话级后台异步摘要任务（ACP 宿主跨 prompt 注入；None 时本地新建）。
+    pub pending_compact: Option<Arc<crate::agent::stages::compact::PendingCompact>>,
     /// Host-owned bounded consumption ledger, shared across ordinary user turns.
     pub compact_exposure:
         Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
@@ -386,6 +388,8 @@ pub fn build_stage_context(
         &shared_queue,
         cron_scheduler.as_ref(),
     );
+    session.set_frozen_local_md(frozen_session.claude_local_md().map(Arc::from));
+    session.bind_live_frozen(frozen_session.live_snapshot());
 
     let turn = session.start_turn();
     let transcript = session.transcript();
@@ -455,6 +459,7 @@ pub fn build_stage_context(
         .with_agent_id(main_agent_id)
         .with_async_result_mailbox(async_result_mailbox)
         .with_compact_exposure(session.compact_exposure())
+        .with_pending_compact(session.pending_compact())
         .with_llm(react_llm)
         .with_tools(session_tools)
         .with_tool_catalog(tool_catalog)
@@ -536,6 +541,7 @@ impl Debug for StageBuildInput {
                 "async_result_mailbox_present",
                 &self.async_result_mailbox.is_some(),
             )
+            .field("pending_compact_present", &self.pending_compact.is_some())
             .field("model_name", &self.model_name)
             .field("provider_name", &self.provider_name)
             .field("context_window", &self.context_window)

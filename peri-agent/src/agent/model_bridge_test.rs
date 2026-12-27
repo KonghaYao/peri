@@ -873,4 +873,7 @@ fn stop_reason_display_matches_legacy_wire_format() {
         "custom"
     );
 }
+#[path = "model_bridge_frozen_refresh_test.rs"]
+mod frozen_refresh_tests;
+
 include!("model_bridge_cancellation_cases.rs");

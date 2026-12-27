@@ -648,8 +648,8 @@ impl SessionResources for MockSessionResources {
             barrier.wait().await;
         }
         let target = &child.target;
-        // 与真实门面同构：child 的 frozen 逐字节取自 root 已保存快照、绑定继承父会话、
-        // 继承区来自调用方；这里不做 SQL 层校验，但保留「一次写入成立」的形状。
+        self.ensure_child_parent_snapshot(&child.parent_id, target.frozen.as_str())?;
+        // 绑定继承直接父会话，继承区来自调用方。
         self.with_region(&target.thread_id, |region| {
             region.meta = Some(crate::session::test_resources::mock::child_meta(
                 &target.thread_id,

@@ -19,6 +19,21 @@ use crate::tools::{BaseTool, ToolInvocationResolver};
 
 use crate::agent::workflow::agent::WorkflowAgentContext;
 
+/// 单次 workflow run 生效的冻结视图（启动时从最新已发布快照或初始字段定格）。
+#[derive(Clone)]
+pub struct WorkflowFrozenView {
+    pub claude_md: Option<String>,
+    pub claude_local_md: Option<String>,
+    pub skill_summary: Option<String>,
+    pub date: Option<String>,
+    pub language: Option<String>,
+    pub meta_harness_disabled: std::collections::HashSet<String>,
+    pub beta_flags: peri_acp_types::beta_flags::BetaFlags,
+    pub external_instructions: Option<Arc<str>>,
+    pub environment_prompt: Option<Arc<str>>,
+    pub legacy_embedded_instructions: bool,
+}
+
 /// Workflow agent 从 `agentType` 解析出的 subagent 定义投影。
 ///
 /// 解析、文件优先级和工具实例化保留在 `peri-middlewares`；本结构只携带 Agent
@@ -82,12 +97,13 @@ pub trait WorkflowAgentFactory: Send + Sync {
     ) -> Vec<Box<dyn BaseTool>>;
 
     /// 装配 workflow agent 中间件链（frozen CLAUDE.md / skills summary / HITL
-    /// broker+permission_mode 语义自 `ctx` 读取；`model_name` 供
-    /// GitAttribution 使用——alias 解析后的有效模型名）。
+    /// broker+permission_mode 语义自 `ctx` 读取；`frozen` 为本次 run 生效的
+    /// 冻结字段；`model_name` 供 GitAttribution 使用——alias 解析后的有效模型名）。
     #[must_use]
     fn build_middlewares(
         &self,
         ctx: &WorkflowAgentContext,
+        frozen: &WorkflowFrozenView,
         model_name: &str,
         skill_names: &[String],
         execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,

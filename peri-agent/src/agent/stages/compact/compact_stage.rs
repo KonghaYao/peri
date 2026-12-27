@@ -210,7 +210,7 @@ pub(super) async fn compact_core(
             .as_ref()
             .map(|model| model as &dyn peri_model::Model);
 
-        let mut transcript_owned = {
+        let transcript_owned = {
             let mut guard = ctx.session.transcript.write();
             std::mem::take(&mut *guard)
         };
@@ -234,6 +234,11 @@ pub(super) async fn compact_core(
 
         // Compare actual flags: a second downgrade can change content without increasing
         // the number of truncated messages.
+        // 上一次 Full 的成功不能授权这一次 Micro/Smart 或未提交的取消。
+        let mut transcript_owned =
+            transcript_owned.with_compaction_commit_state(Default::default());
+        let commit = transcript_owned.compaction_commit_state();
+        let generation = commit.full_generation();
         let pre_compact_flags: std::collections::HashMap<_, _> = transcript_owned
             .entries()
             .iter()
@@ -289,6 +294,10 @@ pub(super) async fn compact_core(
                 }
 
                 if committed_changes > 0 {
+                    // 已确认的 Full 提交即使随后取消也先刷新，事件在刷新之后发出。
+                    if commit.full_generation() != generation && !commit.is_uncertain() {
+                        ctx.runtime.middleware_chain.run_after_applied_full_compact().await;
+                    }
                     // G6: 发射配对事件，防止 Langfuse span 孤立
                     let visible: Vec<crate::messages::BaseMessage> = ctx.session.transcript.read()
                         .visible_messages().into_iter().cloned().collect();
@@ -346,9 +355,8 @@ pub(super) async fn compact_core(
                 .with_scope(ctx.project_session_id());
                 if let Some(job) = pending {
                     ctx.model_view.release();
-                    let has_tail = job.retained_work(&transcript_owned);
-                    match job.finish(&transcript_owned).await {
-                        Ok(ready) => {
+                    match job.finish(&mut transcript_owned).await {
+                        Ok((ready, has_tail)) => {
                             match ready.publish(&mut transcript_owned, Some(&hard_memory), true).await {
                                 Ok(applied) => {
                                     consecutive = 0;
@@ -431,14 +439,20 @@ pub(super) async fn compact_core(
             break 'compact_core Err(uncertain_compaction_error(ctx));
         }
 
+        // 先归还 transcript 所有权再做可能等待的刷新与事件发射。
+        *ctx.session.transcript.write() = transcript_owned;
+        ctx.compact
+            .compact_consecutive_failures
+            .store(consecutive, std::sync::atomic::Ordering::Relaxed);
+        if commit.full_generation() != generation && !commit.is_uncertain() {
+            ctx.runtime
+                .middleware_chain
+                .run_after_applied_full_compact()
+                .await;
+        }
         // G6: 检查是否在 compact 执行期间被取消（r arm 胜出但 cancel 已被触发）
         if ctx.session.turn.cancel_token.is_cancelled() {
             let did_apply = result.outcome().has_applied_change();
-            // 把 transcript 放回 RwLock（transcript 已在 run_compact 中修改）
-            *ctx.session.transcript.write() = transcript_owned;
-            ctx.compact
-                .compact_consecutive_failures
-                .store(consecutive, std::sync::atomic::Ordering::Relaxed);
 
             if did_apply {
                 // 已提交的 Full 即使随后被取消，也必须记录驻留快照；否则下一次门控
@@ -508,14 +522,6 @@ pub(super) async fn compact_core(
             }
         }
 
-        // 写回 compact_consecutive_failures
-        ctx.compact
-            .compact_consecutive_failures
-            .store(consecutive, std::sync::atomic::Ordering::Relaxed);
-
-        // 把 transcript 放回 RwLock
-        *ctx.session.transcript.write() = transcript_owned;
-
         let micro_failed = result.outcome == crate::agent::compact_v2::CompactOutcome::MicroFailed;
         let failure = result.failure.take();
         // 驻留触发的 Full 与 token 压力无关：低 token 下也必须传播其失败。
@@ -565,10 +571,6 @@ pub(super) async fn compact_core(
                 );
                 // P1-3: 直接操作 StageContext.token_tracker
                 ctx.compact.token_tracker.write().reset();
-                ctx.runtime
-                    .middleware_chain
-                    .run_after_applied_full_compact(&ctx.session.turn.cancel_token)
-                    .await;
             }
 
             // 每次 Started 都须闭合；失败/无变更不能伪装成 MessagesCompacted。

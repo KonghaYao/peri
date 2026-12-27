@@ -271,6 +271,9 @@ pub(super) async fn prepare_existing_with_context(
                 recovery_settlement_pending: false,
                 view_only: false,
                 frozen: Some(frozen),
+                frozen_bytes: Some(peri_acp_types::session_resources::FrozenSnapshotBytes::new(
+                    persisted,
+                )),
                 recall_items: Vec::new(),
                 agent_pool: crate::session::agent_pool::AgentPool::new(),
                 title: None,

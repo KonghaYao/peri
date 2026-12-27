@@ -47,6 +47,7 @@ impl crate::agent::workflow::WorkflowAgentFactory for NoopFactory {
     fn build_middlewares(
         &self,
         _ctx: &WorkflowAgentContext,
+        _frozen: &crate::agent::workflow::WorkflowFrozenView,
         _model_name: &str,
         _skill_names: &[String],
         _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
@@ -206,6 +207,7 @@ pub(super) fn workflow_context(
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: Default::default(),
+        live_frozen: None,
     }
 }
 
@@ -827,4 +829,161 @@ mod sqlite_recovery {
             "settled workflow child must not need Active convergence: {interrupted:?}"
         );
     }
+}
+
+/// 记录每次 run 生效的冻结视图，并在保存 child 时检查父字节一致。
+pub(super) struct RecordingFrozenFactory {
+    pub(super) views: Arc<std::sync::Mutex<Vec<crate::agent::workflow::WorkflowFrozenView>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::agent::workflow::WorkflowAgentFactory for RecordingFrozenFactory {
+    async fn resolve_agent_definition(
+        &self,
+        agent_type: &str,
+        _cwd: &str,
+    ) -> Result<crate::agent::workflow::WorkflowAgentDefinition, String> {
+        Err(format!("unexpected agent type: {agent_type}"))
+    }
+
+    fn build_tools(
+        &self,
+        _cwd: &str,
+        _disabled: &std::collections::HashSet<String>,
+        _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
+        _mcp_skill_registry: Option<Arc<peri_acp_types::mcp_skills::McpSkillRegistry>>,
+    ) -> Vec<Box<dyn crate::tools::BaseTool>> {
+        Vec::new()
+    }
+
+    fn build_middlewares(
+        &self,
+        _ctx: &WorkflowAgentContext,
+        frozen: &crate::agent::workflow::WorkflowFrozenView,
+        _model_name: &str,
+        _skill_names: &[String],
+        _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
+    ) -> Vec<Box<dyn crate::middleware::r#trait::Middleware>> {
+        self.views.lock().unwrap().push(frozen.clone());
+        Vec::new()
+    }
+
+    fn build_tool_resolver(&self) -> Arc<dyn crate::tools::ToolInvocationResolver> {
+        Arc::new(crate::tools::DirectToolInvocationResolver)
+    }
+}
+
+/// [回归测试] P0-c：workflow 每次 run 启动时读取已发布刷新快照，持久 child 字节来自
+/// 直接父会话当前存储；刷新前的运行保留旧视图。
+#[tokio::test]
+async fn workflow_run_reads_live_frozen_snapshot_at_start() {
+    use crate::session::exec::executor::{FrozenSessionData, LiveFrozenSnapshot};
+    use peri_acp_types::session_resources::{
+        FrozenSnapshotBytes, FrozenState, NewSession, NewSessionMeta,
+    };
+    use peri_acp_types::thread::ThreadId;
+
+    let repo = crate::session::test_resources::git_repository();
+    let db = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionResources> = Arc::new(
+        peri_resources::sessions::SessionResourcesImpl::open(db.path().join("sessions.db"))
+            .await
+            .unwrap(),
+    );
+    let workspace = store.resolve_workspace(repo.path()).await.unwrap();
+    let cwd = workspace.cwd.to_string_lossy().into_owned();
+    let parent_id = uuid::Uuid::now_v7().to_string();
+    let parent = ThreadId::from(parent_id.clone());
+    let old_bytes = FrozenSnapshotBytes::new(r#"{"version":5,"snapshot":"old"}"#);
+    let new_bytes = FrozenSnapshotBytes::new(r#"{"version":5,"snapshot":"new"}"#);
+    store
+        .create_session(&NewSession {
+            thread_id: parent_id.clone(),
+            created_at: peri_time::now_utc_rfc3339(),
+            meta: NewSessionMeta {
+                title: Some("workflow parent".into()),
+                cwd: cwd.clone(),
+                parent_thread_id: None,
+                hidden: false,
+                cancel_policy: Default::default(),
+                snapshot_at_message_id: None,
+            },
+            binding: peri_acp_types::workspace::SessionBinding::from_workspace(&workspace),
+            frozen: old_bytes.clone(),
+        })
+        .await
+        .unwrap();
+
+    let views = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut ctx = workflow_context(cwd, Arc::clone(&store), Arc::new(DoneModel));
+    ctx.session_id = Some(parent_id.clone());
+    ctx.frozen_claude_md = Some("OLD_CLAUDE".into());
+    ctx.frozen_skill_summary = Some("OLD_SKILLS".into());
+    ctx.frozen_date = Some("1999-12-30".into());
+    ctx.meta_harness_disabled = ["OldSlot".to_string()].into();
+    ctx.middleware_factory = Arc::new(RecordingFrozenFactory {
+        views: Arc::clone(&views),
+    });
+    let live = LiveFrozenSnapshot::default();
+    ctx.live_frozen = Some(live.clone());
+    let executor = crate::agent::workflow::WorkflowAgentExecutor::new(ctx);
+
+    let first = executor.execute(params()).await;
+    assert!(matches!(first, AgentRunResult::Ok { .. }), "{first:?}");
+    {
+        let views = views.lock().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].claude_md.as_deref(), Some("OLD_CLAUDE"));
+        assert_eq!(views[0].skill_summary.as_deref(), Some("OLD_SKILLS"));
+        assert_eq!(views[0].date.as_deref(), Some("1999-12-30"));
+    }
+
+    let next = FrozenSessionData::from_frozen_parts(
+        crate::session::FrozenContext::builder()
+            .system_prompt("NEW_SYSTEM")
+            .claude_md("NEW_CLAUDE")
+            .skill_summary("NEW_SKILLS")
+            .date("2026-12-27")
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                disabled_middlewares: ["NewSlot".to_string()].into(),
+                ..Default::default()
+            })
+            .build(),
+        Some(Arc::from("NEW_LOCAL")),
+    );
+    store
+        .replace_frozen_if_equal(&parent, &old_bytes, &new_bytes)
+        .await
+        .unwrap();
+    live.set(next);
+
+    let second = executor.execute(params()).await;
+    assert!(matches!(second, AgentRunResult::Ok { .. }), "{second:?}");
+    {
+        let views = views.lock().unwrap();
+        assert_eq!(views.len(), 2);
+        let current = &views[1];
+        assert_eq!(current.claude_md.as_deref(), Some("NEW_CLAUDE"));
+        assert_eq!(current.claude_local_md.as_deref(), Some("NEW_LOCAL"));
+        assert_eq!(current.skill_summary.as_deref(), Some("NEW_SKILLS"));
+        assert_eq!(current.date.as_deref(), Some("2026-12-27"));
+        assert!(current.meta_harness_disabled.contains("NewSlot"));
+        assert!(!current.meta_harness_disabled.contains("OldSlot"));
+    }
+    let children = store.list_children(&parent).await.unwrap();
+    assert_eq!(children.len(), 2);
+    let mut stored = Vec::new();
+    for child in children {
+        let FrozenState::Present(raw) = store.load_frozen_state(&child.id).await.unwrap() else {
+            panic!("missing workflow child snapshot");
+        };
+        stored.push(raw.as_str().to_owned());
+    }
+    stored.sort();
+    let mut expected = vec![old_bytes.as_str().to_owned(), new_bytes.as_str().to_owned()];
+    expected.sort();
+    assert_eq!(
+        stored, expected,
+        "each workflow child must persist the direct parent snapshot current at its run"
+    );
 }

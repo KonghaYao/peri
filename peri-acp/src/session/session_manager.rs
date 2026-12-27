@@ -76,6 +76,8 @@ pub struct AcpSession {
     /// Bounded runtime evidence, retained across normal prompts and dropped on cold load.
     pub(crate) compact_exposure:
         Arc<parking_lot::Mutex<peri_agent::agent::compact_v2::exposure::ExposureLedger>>,
+    /// 会话级后台异步摘要任务；跨 turn 存活，显式取消/关闭/rewind 失效。
+    pub(crate) pending_compact: Arc<peri_agent::agent::stages::compact::PendingCompact>,
     pub(crate) user_input_events_cancel: CancellationToken,
     /// Session 级 cron bridge（lazy-init，跨 turn 存活；close_session 时随本结构 drop）。
     pub cron_bridge: Option<crate::session::cron_bridge::SessionCronBridge>,
@@ -338,6 +340,7 @@ impl AcpSession {
         self.user_input_events_cancel.cancel();
         peri_acp_types::session::cancel_all_agents(self.active_agents.values());
         self.cancel_token.cancel();
+        self.pending_compact.cancel();
         let children_settled = match self.task_manager.close_child_resources().await {
             Ok(()) => true,
             Err(error) => {
@@ -503,6 +506,7 @@ impl SessionManager {
 
             peri_acp_types::session::cancel_cascade_agents(session.active_agents.values());
             session.cancel_token.cancel();
+            session.pending_compact.cancel();
             session.task_manager.cancel_all();
             // blocked goal 的周期恢复不能越过会话关闭继续唤醒。
             session.goal_state.cancel_recovery();
@@ -558,6 +562,7 @@ impl SessionManager {
             // CancellationToken has no reset() — once cancelled it stays cancelled.
             session.cancel_token.cancel();
             session.cancel_token = CancellationToken::new();
+            session.pending_compact.cancel();
             // 用户取消同样终止当前恢复周期，避免定时器在用户取消后唤醒会话。
             session.goal_state.cancel_recovery();
         }

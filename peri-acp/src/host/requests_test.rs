@@ -50,6 +50,9 @@ mod recovery_tests;
 #[path = "requests_mcp_control_test.rs"]
 mod mcp_control_tests;
 
+#[path = "compact_pending_cancel_test.rs"]
+mod compact_pending_cancel_tests;
+
 /// `bg-task-snapshot` 手工投影必须保留 child 身份：TUI 依赖它与
 /// `SubagentStarted.instance_id` 精确配对，快照恢复路径不能丢字段。
 #[test]
@@ -465,6 +468,7 @@ async fn register_session_with_history(
             recovery_settlement_pending: false,
             view_only: false,
             frozen: None,
+            frozen_bytes: None,
             recall_items: Vec::new(),
             agent_pool: crate::session::agent_pool::AgentPool::new(),
             title: None,
@@ -831,6 +835,7 @@ async fn register_session_with_workflow(
             recovery_settlement_pending: false,
             view_only: false,
             frozen: None,
+            frozen_bytes: None,
             recall_items: Vec::new(),
             agent_pool: crate::session::agent_pool::AgentPool::new(),
             title: None,

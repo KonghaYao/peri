@@ -133,8 +133,10 @@ pub(crate) struct SessionState {
     pub(crate) recovery_settlement_pending: bool,
     /// 只读/不可执行 store 的视图态：没有执行环境，不参与恢复启动。
     pub(crate) view_only: bool,
-    // ── Frozen session data (populated at creation, immutable thereafter) ──
+    /// 已施加宿主限制的执行快照，Full 提交后可与持久字节一起替换。
     pub(crate) frozen: Option<crate::session::executor::FrozenSessionData>,
+    /// 接纳或最近一次刷新保存的原始字节。CAS 不得从热态策略反推。
+    pub(crate) frozen_bytes: Option<peri_acp_types::session_resources::FrozenSnapshotBytes>,
     /// Recall items from previous turn (injected as <system-reminder> in next user message).
     pub(crate) recall_items: Vec<String>,
     /// Session-scoped agent component pool for reusing heavy objects across prompts.
@@ -176,6 +178,7 @@ impl SessionState {
             recovery_settlement_pending: false,
             view_only: true,
             frozen: None,
+            frozen_bytes: None,
             recall_items: Vec::new(),
             agent_pool: crate::session::agent_pool::AgentPool::new(),
             title: None,

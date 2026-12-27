@@ -100,6 +100,7 @@ pub(super) async fn build_subagent_session_v2(
         cancel_arc,
         queue,
     );
+    session.set_frozen_local_md(frozen_claude_local_md.clone().map(Arc::from));
     host.session_resources = session_resources.clone();
     host.close_state = Arc::default();
     host.task_manager = Some(match binding {
@@ -218,6 +219,7 @@ pub(super) async fn build_subagent_session_v2(
     // （与主链同一语义：before_agent 之后收集，不提前拍快照）。
     // `Prebuilt`（嵌入/测试已装配 ReactLLM）原样透传。
     let chain = Arc::new(chain);
+    session.bind_live_frozen(chain.live_snapshot());
     let contribution_chain = Arc::clone(&chain);
     let llm = llm.with_session_id(child_thread_id.clone()).into_react_llm(
         &identity_system,
@@ -282,32 +284,41 @@ pub(super) fn inherited_frozen_context(
     frozen_skill_summary: Option<&str>,
     frozen_date: Option<&str>,
 ) -> FrozenContext {
+    let parent_frozen = parent.map(|p| p.effective_frozen());
     FrozenContext {
         system_prompt: identity_system.map(Arc::from).unwrap_or_default(),
-        external_instructions: parent.and_then(|p| p.store().frozen.external_instructions.clone()),
-        environment_prompt: parent.and_then(|p| p.store().frozen.environment_prompt.clone()),
+        external_instructions: parent_frozen
+            .as_ref()
+            .and_then(|f| f.external_instructions.clone()),
+        environment_prompt: parent_frozen
+            .as_ref()
+            .and_then(|f| f.environment_prompt.clone()),
         legacy_embedded_environment: false,
-        legacy_embedded_instructions: parent
-            .is_some_and(|p| p.store().frozen.legacy_embedded_instructions),
+        legacy_embedded_instructions: parent_frozen
+            .as_ref()
+            .is_some_and(|f| f.legacy_embedded_instructions),
         claude_md: frozen_claude_md.map(Arc::from).unwrap_or_default(),
         skill_summary: frozen_skill_summary.map(Arc::from).unwrap_or_default(),
         date: frozen_date.map(Arc::from).unwrap_or_default(),
-        language: parent.and_then(|p| p.store().frozen.language.clone()),
+        language: parent_frozen.as_ref().and_then(|f| f.language.clone()),
         // MetaHarness 冻结状态随父 session 复制（ARC-FROZEN-001：不重读配置/磁盘）
-        meta_harness: parent
-            .map(|p| p.store().frozen.meta_harness.clone())
+        meta_harness: parent_frozen
+            .as_ref()
+            .map(|f| f.meta_harness.clone())
             .unwrap_or_default(),
         // Beta flag 冻结值同样随父 session 复制：SubAgent 共享父会话的有效缺省，
         // 不在这里重读配置（见 `docs/design/05-beta-flags.md`「消费契约」）。
-        beta_flags: parent
-            .map(|p| p.store().frozen.beta_flags.clone())
+        beta_flags: parent_frozen
+            .as_ref()
+            .map(|f| f.beta_flags.clone())
             .unwrap_or_default(),
-        builtin_assembly_mode: parent
-            .map(|p| p.store().frozen.builtin_assembly_mode)
+        builtin_assembly_mode: parent_frozen
+            .as_ref()
+            .map(|f| f.builtin_assembly_mode)
             .unwrap_or(peri_acp_types::builtin_mcp::BuiltinAssemblyMode::SingleExit),
         // 冻结运行环境同样随父 session 复制：子 Agent 只消费继承的冻结输入，
         // 不在恢复/派生时重探（H3）。
-        runtime_env: parent.and_then(|p| p.store().frozen.runtime_env.clone()),
+        runtime_env: parent_frozen.as_ref().and_then(|f| f.runtime_env.clone()),
     }
 }
 

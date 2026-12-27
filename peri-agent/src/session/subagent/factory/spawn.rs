@@ -50,7 +50,11 @@ pub(super) async fn spawn_subagent_impl(
     parent: Option<&Arc<Session>>,
     config: SubagentSpawnConfig,
 ) -> Result<SubagentSpawned, Box<dyn std::error::Error + Send + Sync>> {
-    if parent.is_some_and(|session| session.store().frozen.legacy_embedded_instructions) {
+    let parent_frozen = parent.map(|p| p.effective_frozen());
+    if parent_frozen
+        .as_ref()
+        .is_some_and(|frozen| frozen.legacy_embedded_instructions)
+    {
         return Err("V1 frozen prompt contains embedded external instructions; create a new session before spawning a subagent".into());
     }
     // 解构 config：字段分散使用，避免部分 move 后整体借用冲突
@@ -111,16 +115,22 @@ pub(super) async fn spawn_subagent_impl(
         on_bg_complete.as_ref(),
         parent_thread_id.clone(),
     );
-    let frozen_claude_md = parent
-        .map(|p| p.store().frozen.claude_md.to_string())
+    let frozen_claude_md = parent_frozen
+        .as_ref()
+        .map(|frozen| frozen.claude_md.to_string())
         .or(frozen_claude_md_cfg);
-    let frozen_skill_summary = parent
-        .map(|p| p.store().frozen.skill_summary.to_string())
+    let frozen_skill_summary = parent_frozen
+        .as_ref()
+        .map(|frozen| frozen.skill_summary.to_string())
         .or(frozen_skill_summary_cfg);
-    let frozen_date = parent
-        .map(|p| p.store().frozen.date.to_string())
+    let frozen_date = parent_frozen
+        .as_ref()
+        .map(|frozen| frozen.date.to_string())
         .or(frozen_date_cfg);
-    let frozen_claude_local_md = frozen_claude_local_md_cfg;
+    let frozen_claude_local_md = match parent.and_then(|session| session.effective_local_md()) {
+        Some(local) => local.map(|body| body.to_string()),
+        None => frozen_claude_local_md_cfg,
+    };
 
     // Child identity is persisted as an ordinary System entry for resume, but it
     // belongs to the parent child session, not to a fork's inherited conversation.
@@ -139,7 +149,10 @@ pub(super) async fn spawn_subagent_impl(
     if let Some(parent) = parent.filter(|_| parent_is_child) {
         let transcript = parent.transcript();
         let transcript = transcript.read();
-        let identity = parent.store().frozen.system_prompt.as_ref();
+        let identity = parent_frozen
+            .as_ref()
+            .map(|frozen| frozen.system_prompt.as_ref())
+            .unwrap_or_default();
         if !identity.is_empty() {
             let identity_id = transcript
                 .entries()
@@ -273,8 +286,8 @@ pub(super) async fn spawn_subagent_impl(
                 .into())
             }
         };
-        // child frozen 取不可变 parent/root 的**已持久化**字节，不重扫目录、不按当前日期重冻；
-        // 门面会再校验它与 root 已保存快照逐字节相同。
+        // child frozen 取直接父线程的**已持久化**字节，不重扫目录、不按当前日期重冻；
+        // 门面会再校验它与直接父会话已保存快照逐字节相同。
         let frozen = match frozen {
             peri_acp_types::session_resources::FrozenState::Present(bytes) => bytes,
             other => {

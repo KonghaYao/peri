@@ -284,7 +284,7 @@ impl RecoveryHarness {
             .unwrap()
     }
 
-    /// 在 `parent` 之下建 child（roots 取父链的根，frozen 取自根的已保存快照）。
+    /// 根归属来自父链，frozen 取直接父会话的快照。
     async fn add_child(&self, parent: &str, child: &str, root: &str) {
         let workspace = self
             .cfg
@@ -292,16 +292,16 @@ impl RecoveryHarness {
             .resolve_workspace(std::path::Path::new(&self.cwd))
             .await
             .unwrap();
-        let root_frozen = match self
+        let parent_frozen = match self
             .cfg
             .session_resources
-            .load_session_snapshot(&root.to_owned())
+            .load_session_snapshot(&parent.to_owned())
             .await
             .unwrap()
             .frozen
         {
             peri_acp_types::session_resources::FrozenState::Present(bytes) => bytes,
-            other => panic!("root frozen snapshot is missing: {other:?}"),
+            other => panic!("parent frozen snapshot is missing: {other:?}"),
         };
         let snapshot = peri_acp_types::session_resources::ChildSnapshot {
             target: peri_acp_types::session_resources::NewSession {
@@ -316,7 +316,7 @@ impl RecoveryHarness {
                     snapshot_at_message_id: None,
                 },
                 binding: peri_acp_types::workspace::SessionBinding::from_workspace(&workspace),
-                frozen: root_frozen,
+                frozen: parent_frozen,
             },
             parent_id: parent.to_owned(),
             root_id: root.to_owned(),

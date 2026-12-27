@@ -42,7 +42,9 @@ use crate::middleware::PromptContributionError;
 use crate::tools::BaseTool;
 
 /// 将标准 `peri_model::Model` 接入 ReAct 的 Agent 边界。
+#[derive(Clone)]
 pub struct AgentModelBridge {
+    live: Option<Arc<crate::middleware::MiddlewareChain>>,
     model: Arc<dyn Model>,
     system: Option<String>,
     external_instructions: Option<Arc<str>>,
@@ -68,6 +70,7 @@ impl AgentModelBridge {
     pub fn new(model: Arc<dyn Model>) -> Self {
         Self {
             model,
+            live: None,
             system: None,
             external_instructions: None,
             environment_prompt: None,
@@ -277,11 +280,40 @@ impl AgentModelBridge {
             .collect()
     }
 
+    pub(crate) fn with_live_prompt(
+        mut self,
+        chain: Arc<crate::middleware::MiddlewareChain>,
+    ) -> Self {
+        self.live = Some(chain);
+        self
+    }
+
+    fn refreshed_bridge(&self) -> Option<Self> {
+        let chain = self.live.as_ref()?;
+        let snapshot = chain.refreshed()?;
+        let mut bridge = self.clone();
+        bridge.live = None;
+        if !self.derives_system_prompt {
+            bridge.system = Some(snapshot.system_prompt().to_owned());
+        }
+        bridge.external_instructions = snapshot.v2_frozen().external_instructions.clone();
+        bridge.environment_prompt = snapshot.v2_frozen().environment_prompt.clone();
+        bridge.legacy_embedded_instructions = false;
+        let chain = chain.clone();
+        bridge.system_contribution_provider = Some(Arc::new(move || {
+            chain.collect_with_snapshot(Some(&snapshot))
+        }));
+        Some(bridge)
+    }
+
     fn build_request(
         &self,
         messages: &[BaseMessage],
         tools: &[&dyn BaseTool],
     ) -> AgentResult<ModelRequest> {
+        if let Some(bridge) = self.refreshed_bridge() {
+            return bridge.build_request(messages, tools);
+        }
         if self.legacy_embedded_instructions {
             if self.derives_system_prompt {
                 return Err(AgentError::LlmError("V1 frozen prompt contains embedded external instructions; create a new session before deriving an agent prompt".into()));
@@ -682,7 +714,11 @@ impl ReactLLM for AgentModelBridge {
     }
     fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
         // 只读冻结前缀，不构建 provider 请求，也不第二次调用动态贡献 provider。
+        // 项目指令与技能摘要等逐请求贡献在刷新前后都不计入估算。
         // 冷启动尚未知动态后缀成本；后续有效 usage 会将其纳入权威基线。
+        if let Some(bridge) = self.refreshed_bridge() {
+            return bridge.estimate_request_tokens(messages, tools);
+        }
         crate::agent::token::estimate_request_tokens(messages, tools)
             .saturating_add(
                 self.environment_prompt

@@ -121,6 +121,7 @@ impl SessionManager {
                 ),
             ),
             compact_exposure: Arc::default(),
+            pending_compact: Arc::default(),
             user_input_events_cancel: CancellationToken::new(),
             cron_bridge: None,
             task_manager,

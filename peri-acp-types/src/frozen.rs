@@ -1,7 +1,9 @@
 //! 会话冻结数据契约（自 peri-agent 迁入；`peri-agent::session::factory` 保留 re-export）。
 //!
 //! ARC-FROZEN-001：会话创建时冻结日期、项目指引、skills 摘要与 system prompt；
-//! 同一会话及其 SubAgent 复用冻结数据，禁止中途重新读取而改变 prompt 前缀。
+//! 同一会话及其 SubAgent 复用冻结数据。唯一例外是主会话已提交 Full Compact 后
+//! 由宿主按 CAS 替换整份快照（见 `docs/design/18-context-compaction.md`），
+//! 子 Agent / Workflow 不自行刷新、保留继承的快照。
 
 use std::sync::Arc;
 

@@ -29,6 +29,7 @@ pub(super) fn build_session(
     );
 
     session.set_compact_exposure(Arc::clone(&input.compact_exposure));
+    session.set_pending_compact(input.pending_compact.clone().unwrap_or_default());
 
     // 会话级结果处理责任 owner：宿主注入的实例跨 prompt 复用；无宿主时建立
     // 本地 owner（与本次执行的 delivery 共用同一实例）。

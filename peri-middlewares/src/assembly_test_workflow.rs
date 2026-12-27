@@ -176,8 +176,11 @@ fn workflow_build_tools_filters_disabled() {
 fn workflow_build_middlewares_filters_disabled() {
     let factory = crate::assembly::default_workflow_middleware_factory();
     // 全开：完整链序（与迁移前一致，顺序是行为契约）
+    let ctx = super::workflow_context_with_disabled(&[]);
+    let frozen = ctx.frozen_view(None);
     let all = factory.build_middlewares(
-        &super::workflow_context_with_disabled(&[]),
+        &ctx,
+        &frozen,
         "contract-model",
         &["test-skill".to_string()],
         None,
@@ -213,8 +216,11 @@ fn workflow_build_middlewares_filters_disabled() {
         "TodoMiddleware",
         "PermissionMiddleware",
     ] {
+        let ctx = super::workflow_context_with_disabled(&[mw]);
+        let frozen = ctx.frozen_view(None);
         let middlewares = factory.build_middlewares(
-            &super::workflow_context_with_disabled(&[mw]),
+            &ctx,
+            &frozen,
             "contract-model",
             &["test-skill".to_string()],
             None,
@@ -323,7 +329,9 @@ fn workflow_capability_policy_matches_real_assembly() {
             let ctx =
                 super::workflow_context_with_approval(&disabled, broker_present, mode_present);
             let mut chain = peri_agent::middleware::chain::MiddlewareChain::new();
-            for middleware in factory.build_middlewares(&ctx, "contract-model", &[], None) {
+            let frozen = ctx.frozen_view(None);
+            for middleware in factory.build_middlewares(&ctx, &frozen, "contract-model", &[], None)
+            {
                 chain.add(middleware);
             }
 

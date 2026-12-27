@@ -7,7 +7,7 @@
 //! | 写—重连读 | 新建/fork/child 的事实在新连接（只读打开）上逐字段读回：meta、绑定、frozen 原文、payload 顺序、非默认 flags、继承区 |
 //! | 列举与树 | children/tree 是父子关系事实；scoped 分页只给出带历史的会话，条目只带绑定事实不带本机根目录 |
 //! | 只读与关闭 | 只读打开拒绝写入（`ReadOnlyStore`）；关闭后调用明确失败 |
-//! | 拒绝与重放 | child 的 frozen 不是 root 已保存的原文 → `InvalidInput` 且不落行；同一内容重试不产生第二行；同 id 不同内容 → 冲突失败且不改动已有行 |
+//! | 拒绝与重放 | child 的 frozen 不是直接父会话已保存的原文 → `InvalidInput` 且不落行；同一内容重试不产生第二行；同 id 不同内容 → 冲突失败且不改动已有行 |
 //!
 //! 安全与清理：
 //!
@@ -126,7 +126,7 @@ async fn session_round_trip(target: &CloudTarget, run: &str) -> Result<(), Strin
         .await
         .map_err(super::cloud_tests::failure)?;
 
-    // child：继承区 + 父子/根归属 + root 的 frozen 原文。
+    // child：继承区 + 父子/根归属 + 直接父会话已保存的 frozen 原文。
     let inherited_payload = PersistedPayload::Message(BaseMessage::human("inherited"));
     writer
         .save_child(&ChildSnapshot {
@@ -226,7 +226,7 @@ async fn session_round_trip(target: &CloudTarget, run: &str) -> Result<(), Strin
     )?;
     super::cloud_tests::check(
         child_snapshot.frozen == root_snapshot.frozen,
-        "child frozen must be the root's saved bytes",
+        "child frozen must be the direct parent's saved bytes",
     )?;
     super::cloud_tests::check(
         child_snapshot.meta.parent_thread_id.as_deref() == Some(root.as_str()),
@@ -335,6 +335,145 @@ async fn session_round_trip(target: &CloudTarget, run: &str) -> Result<(), Strin
 ///
 /// 注意与 C-03 第二批的差别：操作身份不再由内容派生，因此「同内容再来一次」是**新的
 /// 领域调用**（照实撞主键），而不是被当成重放静默跳过——重放语义只覆盖同一次操作。
+/// 实验：root 刷新后，新 child/嵌套 child 各自沿用直接父线程的已保存字节。
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL pointing to a dedicated PostgreSQL database"]
+async fn cloud_child_inherits_direct_parent_snapshot_after_root_refresh() {
+    let target = CloudTarget::load();
+    let run = super::cloud_tests::unique_run_label("peri-child-parent");
+    let mut out = target.out();
+    out.push("experiment=direct_parent_child".to_owned());
+    out.flush();
+    let result = super::cloud_tests::with_cleanup(&target, &run, || async {
+        direct_parent_child(&target, &run).await
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            out.push("direct_parent_child=ok".to_owned());
+            out.flush();
+        }
+        Err(message) => panic!("{message}"),
+    }
+}
+
+async fn direct_parent_child(target: &CloudTarget, run: &str) -> Result<(), String> {
+    let writer = target
+        .session_data(StoreAccess::ReadWrite)
+        .await
+        .map_err(super::cloud_tests::failure)?;
+    let (_directory, workspace) = super::cloud_tests::workspace(&writer).await?;
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let root = format!("{run}-root");
+    let child = format!("{run}-child");
+    let grand = format!("{run}-grand");
+    let stale = format!("{run}-stale");
+    let fresh = format!("{run}-fresh");
+    let v1 = format!("{{\"frozen\":\"{run}-v1\"}}");
+    let v2 = format!("{{\"frozen\":\"{run}-v2\"}}");
+    writer
+        .save_new_session_in_workspace(
+            &super::cloud_tests::session_input(&root, &created_at, &workspace, &v1, None),
+            &workspace,
+        )
+        .await
+        .map_err(super::cloud_tests::failure)?;
+    let child_snapshot = ChildSnapshot {
+        target: super::cloud_tests::session_input(
+            &child,
+            &created_at,
+            &workspace,
+            &v1,
+            Some(&root),
+        ),
+        parent_id: root.clone(),
+        root_id: root.clone(),
+        inherited: InheritedContext::default(),
+    };
+    writer
+        .save_child(&child_snapshot)
+        .await
+        .map_err(super::cloud_tests::failure)?;
+    writer
+        .replace_frozen_if_equal(
+            &root,
+            &FrozenSnapshotBytes::new(v1.clone()),
+            &FrozenSnapshotBytes::new(v2.clone()),
+        )
+        .await
+        .map_err(super::cloud_tests::failure)?;
+
+    // root 已刷新：仍按旧 root 字节创建的 child 必须被拒。
+    let refused = writer
+        .save_child(&ChildSnapshot {
+            target: super::cloud_tests::session_input(
+                &stale,
+                &created_at,
+                &workspace,
+                &v1,
+                Some(&root),
+            ),
+            parent_id: root.clone(),
+            root_id: root.clone(),
+            inherited: InheritedContext::default(),
+        })
+        .await;
+    super::cloud_tests::check(
+        matches!(&refused, Err(error) if matches!(error.kind(), SessionResourceErrorKind::InvalidInput { .. })),
+        "child must match the directly refreshed parent snapshot",
+    )?;
+    // 新 child 继承 root 的最新字节。
+    writer
+        .save_child(&ChildSnapshot {
+            target: super::cloud_tests::session_input(
+                &fresh,
+                &created_at,
+                &workspace,
+                &v2,
+                Some(&root),
+            ),
+            parent_id: root.clone(),
+            root_id: root.clone(),
+            inherited: InheritedContext::default(),
+        })
+        .await
+        .map_err(super::cloud_tests::failure)?;
+    // 嵌套 child 以直接父线程（child 仍是 v1）为准，不跟随 root 的 v2。
+    writer
+        .save_child(&ChildSnapshot {
+            target: super::cloud_tests::session_input(
+                &grand,
+                &created_at,
+                &workspace,
+                &v1,
+                Some(&child),
+            ),
+            parent_id: child.clone(),
+            root_id: root.clone(),
+            inherited: InheritedContext::default(),
+        })
+        .await
+        .map_err(super::cloud_tests::failure)?;
+
+    for (thread, expected) in [
+        (&root, v2.as_str()),
+        (&child, v1.as_str()),
+        (&fresh, v2.as_str()),
+        (&grand, v1.as_str()),
+    ] {
+        let snapshot = writer
+            .load_snapshot(thread)
+            .await
+            .map_err(super::cloud_tests::failure)?;
+        super::cloud_tests::check(
+            snapshot.frozen == FrozenState::Present(FrozenSnapshotBytes::new(expected.to_owned())),
+            "saved child snapshot must stay independent from root refreshes",
+        )?;
+    }
+    writer.close().await.map_err(super::cloud_tests::failure)?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL pointing to a dedicated PostgreSQL database"]
 async fn cloud_session_refusals_and_replay_leave_facts_unchanged() {
@@ -400,7 +539,7 @@ async fn session_refusals(target: &CloudTarget, run: &str) -> Result<(), String>
         "re-saving the same input is a new operation and must fail on the existing row",
     )?;
 
-    // child 的 frozen 不是 root 已保存的原文：拒绝，且不落行。
+    // child 的 frozen 不是直接父会话已保存的原文：拒绝，且不落行。
     let refused_child = adapter
         .save_child(&ChildSnapshot {
             target: super::cloud_tests::session_input(
@@ -417,11 +556,37 @@ async fn session_refusals(target: &CloudTarget, run: &str) -> Result<(), String>
         .await;
     super::cloud_tests::check(
         matches!(&refused_child, Err(error) if matches!(error.kind(), SessionResourceErrorKind::InvalidInput { .. })),
-        "child frozen that is not the root's saved bytes must be refused",
+        "child frozen that is not the direct parent's saved bytes must be refused",
+    )?;
+    let old = FrozenSnapshotBytes::new(frozen.clone());
+    let next = FrozenSnapshotBytes::new(format!("{{\"revision\":\"{run}\"}}"));
+    let before = adapter
+        .load_snapshot(&root)
+        .await
+        .map_err(super::cloud_tests::failure)?
+        .meta
+        .updated_at;
+    adapter
+        .replace_frozen_if_equal(&root, &old, &next)
+        .await
+        .map_err(super::cloud_tests::failure)?;
+    super::cloud_tests::check(
+        adapter
+            .replace_frozen_if_equal(&root, &old, &old)
+            .await
+            .is_err(),
+        "stale CAS must not win",
+    )?;
+    super::cloud_tests::check(
+        adapter
+            .replace_frozen_if_equal(&child, &old, &next)
+            .await
+            .is_err(),
+        "missing child cannot be refreshed",
     )?;
     adapter.close().await.map_err(super::cloud_tests::failure)?;
 
-    // 重连复核：一行 root（内容仍是第一次写入的事实）、没有 child 行。
+    // 重连复核：只替换 frozen，不改变列表顺序，也没有创建 child。
     let reader = target
         .session_data(StoreAccess::ReadOnly)
         .await
@@ -445,8 +610,8 @@ async fn session_refusals(target: &CloudTarget, run: &str) -> Result<(), String>
         .await
         .map_err(super::cloud_tests::failure)?;
     super::cloud_tests::check(
-        snapshot.frozen == FrozenState::Present(FrozenSnapshotBytes::new(frozen.clone())),
-        "a refused re-create must not overwrite the saved frozen bytes",
+        snapshot.frozen == FrozenState::Present(next) && snapshot.meta.updated_at == before,
+        "CAS must only replace frozen bytes",
     )?;
     reader.close().await.map_err(super::cloud_tests::failure)?;
 

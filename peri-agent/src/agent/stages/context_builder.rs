@@ -117,6 +117,15 @@ impl StageContextBuilder {
     }
 
     #[must_use]
+    pub fn with_pending_compact(
+        mut self,
+        pending: Arc<crate::agent::stages::compact::PendingCompact>,
+    ) -> Self {
+        self.compact.pending_compact = pending;
+        self
+    }
+
+    #[must_use]
     pub fn with_session_context(mut self, ctx: Arc<RwLock<HashMap<String, String>>>) -> Self {
         self.session.session_context = ctx;
         self

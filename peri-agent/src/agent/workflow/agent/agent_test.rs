@@ -426,6 +426,7 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
         fn build_middlewares(
             &self,
             _ctx: &crate::agent::workflow::WorkflowAgentContext,
+            _frozen: &crate::agent::workflow::WorkflowFrozenView,
             _model_name: &str,
             _skill_names: &[String],
             _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
@@ -560,6 +561,7 @@ async fn workflow_initial_prompt_enqueue_failure_is_a_dead_task() {
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: Default::default(),
+        live_frozen: None,
     };
 
     let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)

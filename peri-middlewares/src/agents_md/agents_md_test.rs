@@ -79,3 +79,31 @@ fn name_is_the_meta_harness_key() {
     let mw = AgentsMdMiddleware::new();
     assert_eq!(Middleware::name(&mw), "AgentsMdMiddleware");
 }
+
+#[test]
+fn frozen_contribution_reads_the_refreshed_snapshot_instead_of_the_cache() {
+    let mw = AgentsMdMiddleware::new().with_frozen_parts(
+        Some("OLD_MAIN".to_string()),
+        Some("OLD_LOCAL".to_string()),
+    );
+    let snapshot = |main: &str, local: &str| {
+        peri_agent::session::exec::executor::FrozenSessionData::from_frozen_parts(
+            peri_agent::session::FrozenContext::builder()
+                .claude_md(main)
+                .build(),
+            Some(std::sync::Arc::from(local)),
+        )
+    };
+    let refreshed = snapshot("NEW_MAIN", "NEW_LOCAL");
+    assert_eq!(
+        Middleware::frozen_contribution(&mw, &refreshed).as_deref(),
+        Some("NEW_MAIN\n\nNEW_LOCAL")
+    );
+    let deleted = snapshot("", "");
+    assert!(Middleware::frozen_contribution(&mw, &deleted).is_none());
+    assert_eq!(
+        Middleware::prompt_contribution(&mw).as_deref(),
+        Some("OLD_MAIN\n\nOLD_LOCAL"),
+        "unfrozen fallback keeps the admission cache"
+    );
+}
