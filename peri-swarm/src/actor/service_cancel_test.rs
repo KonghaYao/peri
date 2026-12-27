@@ -683,7 +683,7 @@ async fn waiting_cancel_holds_admission_until_its_notification_is_queued() {
     let gate = fixture.runtime.child.block_next_cancel().await;
     let service = Arc::clone(&fixture.service);
     let cancel = tokio::spawn(async move { service.cancel_turn(&logical_id(), None).await });
-    gate.wait_until_blocked().await;
+    bounded(gate.wait_until_blocked(), "waiting cancel reached enqueue").await;
     assert!(
         fixture.runtime.gate.admission().try_lock().is_err(),
         "waiting cancel must hold admission while its notification is blocked"
@@ -708,9 +708,7 @@ async fn waiting_cancel_holds_admission_until_its_notification_is_queued() {
     let id = logical_id();
     let mut accepting = std::pin::pin!(fixture.service.accept_input(&id, next));
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), accepting.as_mut())
-            .await
-            .is_err(),
+        futures::poll!(accepting.as_mut()).is_pending(),
         "a new turn must stay blocked until the cancelled turn's notification is queued"
     );
     assert_eq!(
@@ -744,13 +742,11 @@ async fn waiting_cancel_holds_admission_until_its_notification_is_queued() {
 async fn expected_waiting_cancel_holds_admission_until_its_followup_notification_is_queued() {
     let fixture = fixture(false).await;
     open_turn(&fixture.runtime, "req-1", "turn_1").await;
-    let service = Arc::clone(&fixture.service);
-    let cancel =
-        tokio::spawn(async move { service.cancel_turn(&logical_id(), Some("req-1")).await });
-    // Let the cancel wait for the Attempt's generation before holding
-    // admission, then supply it and settle that Attempt into waiting behind
-    // the queued cancel.
-    tokio::task::yield_now().await;
+    let id = logical_id();
+    let mut cancel = std::pin::pin!(fixture.service.cancel_turn(&id, Some("req-1")));
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    // Wake the cancel with the Attempt's generation, then park it at admission
+    // before settling the Attempt into waiting.
     let admission = fixture.runtime.gate.admission().lock().await;
     fixture
         .log
@@ -759,6 +755,7 @@ async fn expected_waiting_cancel_holds_admission_until_its_followup_notification
             &super::waiting_tests::waiting_running("req-1", "execution", "gen-1"),
         )
         .await;
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
     fixture
         .log
         .ingest(
@@ -770,7 +767,12 @@ async fn expected_waiting_cancel_holds_admission_until_its_followup_notification
     fixture.runtime.gate.clear();
     let gate = fixture.runtime.child.block_next_cancel().await;
     drop(admission);
-    gate.wait_until_blocked().await;
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    bounded(
+        gate.wait_until_blocked(),
+        "follow-up cancel reached enqueue",
+    )
+    .await;
     assert!(
         fixture.runtime.gate.admission().try_lock().is_err(),
         "follow-up waiting cancel must hold admission while its notification is blocked"
@@ -792,12 +794,9 @@ async fn expected_waiting_cancel_holds_admission_until_its_followup_notification
     let next_turn = crate::domain::turn_id_for_input("after-expected-cancel");
     let mut next = steer_submission("after-expected-cancel", "next turn");
     next.mode = InputMode::Turn;
-    let id = logical_id();
     let mut accepting = std::pin::pin!(fixture.service.accept_input(&id, next));
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), accepting.as_mut())
-            .await
-            .is_err(),
+        futures::poll!(accepting.as_mut()).is_pending(),
         "a new turn must stay blocked until the follow-up notification is queued"
     );
     assert_eq!(
@@ -817,7 +816,6 @@ async fn expected_waiting_cancel_holds_admission_until_its_followup_notification
     gate.release();
     bounded(cancel, "expected waiting cancel returns")
         .await
-        .expect("cancel task")
         .expect("cancel result");
     expect_session_cancel(&fixture, "follow-up cancel reaches the host").await;
     let accepted = bounded(
