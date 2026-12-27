@@ -18,6 +18,8 @@
 
 工具完成与下一次模型请求之间存在竞态。若新选择已被接纳而将发出的请求快照尚未包含输入，执行器回到 Receive，沿同一 attempt 重新准备；已被摄取的输入不会再通过取消重复运行。未协商工具边界的客户端仍按自身能力执行。[TUI 选择逻辑](../../peri-tui/src/kit/steer_state.rs) · [控制与竞态测试](../../peri-agent/src/session/user_input_mailbox_control_test.rs)
 
+**已批准目标，未实现**（D4）：Swarm 等待期（Turn `waiting`，当前无 Attempt 在跑）允许显式 steer，作为原 Turn 的下一 Attempt（经既有 `session/input/enqueue` + `dispatch` 队列路径，宿主 `runKind="queued"`，不新建 Turn）；普通新 Turn 在等待期仍返回 `409 turn_in_progress`。等待期取消立即关闭原 Turn；取消后迟到的后台结果按无 Turn 的独立 Attempt 处理，不重开原 Turn。直接 ACP / stdio 的队列输入属于一次 Attempt，不存在权威 Turn。
+
 ## 协议与不确定结果
 
 ACP 协商 `peri.userInputQueue` 后，使用 `session/input/enqueue`、`session/input/dispatch`、`session/input/takeback` 和 `session/input/snapshot`。变更绑定会话、generation、command ID 和输入身份；回复和事件按 revision 合并。低于当前 revision 的旧快照不能覆盖新状态，同版本须与已知投影一致。会话准备失败且请求确定未发出时恢复原稿；已经发出但缺回执时保留原内容与 input ID 并对账。容量满时拒绝新输入并保留当前草稿。会话关闭时 enqueue、dispatch、takeback 以 `-32010` 和 `data.reason = "session_input_closing"` 明确拒绝，客户端按确定未受理处理：复述原因、恢复原稿一次并停止自动重试；`session/input/snapshot` 仍可读取。未携带该标记的 `-32010`（如重载、过载）仍按未知回执保留与对账。[请求与状态类型](../../peri-acp-types/src/session/user_input.rs)

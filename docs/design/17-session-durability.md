@@ -40,7 +40,7 @@
 
 ### 5.1 准入与收尾
 
-使用本机可写 SQLite 的 ACP 宿主按规范化数据库路径和持久 thread ID 共享[排他文件锁](../../peri-acp/src/host/dispatch_lock.rs)。同一线程至多一个 ACP turn 在执行。不同线程可并行，打开数据库和浏览历史不占用执行资格。
+使用本机可写 SQLite 的 ACP 宿主按规范化数据库路径和持久 thread ID 共享[排他文件锁](../../peri-acp/src/host/dispatch_lock.rs)。同一线程同一时刻至多一个前台 Attempt 在执行（Attempt 是一次由宿主发起的 prompt 派发及 ReAct 执行，不是 Swarm 的权威 Turn；Swarm 同一会话至多一个 open Turn 是准入层约束，与此锁独立）。不同线程可并行，打开数据库和浏览历史不占用执行资格。
 
 1. [恢复准入](../../peri-acp/src/host/recovery/coordinator/admission.rs)时短暂持锁，复核线程仍有有效的 working 意图，接纳或复用提醒后释放。排队票据不授予执行权。
 2. [实际派发](../../peri-acp/src/host/prompt_dispatch.rs)时重新尝试取得同一把锁，在锁内复核本次工作资格。执行期间持锁至收尾。两次取锁都不等待其他宿主释放，锁忙或取锁出错均不能无锁推进。

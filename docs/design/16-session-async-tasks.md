@@ -39,6 +39,8 @@ MCP 任务按真实 task ID 查询状态；`subscriptions/listen` 通知加速�
 
 会话持续监听队列，当前运行中优先由原执行摄取；自然退出时再检查是否有符合策略的新结果。调度器在 prompt lock 内复核代次、关闭状态和激活许可，避免同一结果启动并行运行。取消、失败后的同一批输入不会无限重试；可继续处理的新结果仍应按实际策略判定。[执行激活](10-agent-loop.md)
 
+**已批准目标，未实现**（D4）：没有用户新输入时，为处理后台结果、pending result 或崩溃恢复而自动发起的执行派发，每次创建新的 Attempt，并归属开启相关工作的原 Turn，不新建 Turn。宿主通过 Attempt 结束 idle 的 `_meta.peri.pendingContinuation: bool` 与 `_meta.peri.runKind="continuation"` 报告；不向宿主传 TurnId（D7）。原 Turn 已终态（尤其用户取消）后到达的后台结果不重开原 Turn、不新建 Turn、不计原 Turn 用量，按无 Turn 的独立 Attempt 处理。直接 ACP / stdio（无 Turn）、cron / scheduled 等非 Turn 来源、子 Agent / Workflow 内部执行不在该归属内。
+
 ## 7. Child 有界收尾
 
 普通 child 首次推进结束且仍有清理工作时启动一次有界收尾窗口。已经启动的窗口不会因为后续进度或新任务而重置。

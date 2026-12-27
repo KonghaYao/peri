@@ -17,11 +17,11 @@
 
 ## 创建、刷新与派生
 
-准入与[已提交 Full Compact](18-context-compaction.md) 是两个冻结边界。冻结状态分三层：持久基线字节（准入 write-once，Full 提交后按旧字节 CAS 替换整份 V5 快照）、宿主热态 `SessionState.frozen`（已发布快照的内存投影，可叠加部署运行态收紧，不落盘）与 turn 级 `LiveFrozenSnapshot`（仅进程内传播当前已发布结果，不持久化，也不被已有子线程继承；同一 turn 的模型桥、中间件贡献与 token 估算读取同一句柄）。
+准入与[已提交 Full Compact](18-context-compaction.md) 是两个冻结边界。冻结状态分三层：持久基线字节（准入 write-once，Full 提交后按旧字节 CAS 替换整份 V5 快照）、宿主热态 `SessionState.frozen`（已发布快照的内存投影，可叠加部署运行态收紧，不落盘）与 attempt 级 `LiveFrozenSnapshot`（仅进程内传播当前已发布结果，不持久化，也不被已有子线程继承；同一 attempt 的模型桥、中间件贡献与 token 估算读取同一句柄）。
 
 Full 后的整份刷新仅由存在宿主 `SessionState` 与执行环境、`AgentsMdMiddleware` 面未关闭且非冷恢复隐藏子线程的主会话触发，并且只接受 Unix 本地已连接的可信 builtin workspace；冷恢复隐藏子线程会进入 `SharedSessions`，由运行时 deny 键禁止刷新，远端、非 Unix 或不可用 workspace 使整份刷新失败。内容域重建 `system_prompt`、`environment_prompt`、`claude_md`/`claude_local_md`、`skill_summary`、日期、语言、`runtime_env` 与已启用 MetaHarness 段落正文：项目指令经 `index`、`main`、`local` 无缓存读取，段落只重读 `enabled_sections`，技能目录重新发现，刷新当天日期、当前配置语言与本地探测环境用于重渲染。策略域沿用 `external_instructions`、`disabled_middlewares`、`beta_flags`、`builtin_assembly_mode` 与 MetaHarness 行为开关/`enabled_sections`。普通读盘变化不生效。
 
-刷新在历史事务提交成功后、`MessagesCompacted` / `CompactCompleted` 前进行；候选构建、校验或 CAS 冲突保留旧持久快照，CAS 成功后热态目标已关闭、正在关闭或代次变化而拒绝热替换时新持久值保留并告警、不回滚。自动 Compact、异步发布与 Reason 补检提交的 Full 在同一 turn 的下一次模型请求通过 `LiveFrozenSnapshot` 生效，手动 `/compact` 在下一个 prompt turn 生效；当前 turn 的请求与估算读取同一份快照。刷新形成新的提示词代次，可能使 provider 缓存前缀失效。token 估算 = messages + direct 工具 + 冻结 base system + env + external；项目指令与技能摘要等逐请求贡献在刷新前后都不计入估算。子 Agent / Workflow 没有宿主会话状态、不自行刷新，保留继承快照。
+刷新在历史事务提交成功后、`MessagesCompacted` / `CompactCompleted` 前进行；候选构建、校验或 CAS 冲突保留旧持久快照，CAS 成功后热态目标已关闭、正在关闭或代次变化而拒绝热替换时新持久值保留并告警、不回滚。自动 Compact、异步发布与 Reason 补检提交的 Full 在同一 attempt 的下一次模型请求通过 `LiveFrozenSnapshot` 生效，手动 `/compact` 在下一个 prompt attempt 生效；当前 attempt 的请求与估算读取同一份快照。刷新形成新的提示词代次，可能使 provider 缓存前缀失效。token 估算 = messages + direct 工具 + 冻结 base system + env + external；项目指令与技能摘要等逐请求贡献在刷新前后都不计入估算。子 Agent / Workflow 没有宿主会话状态、不自行刷新，保留继承快照。
 
 V4 增加 builtin 装配模式，V5 另存启用段落键；V1–V4 继续可读，成功重建才升级为 V5（准入阶段不迁移 V1/V2 原文，V4 只以已有覆盖键回退启用集合）；升级后 V1/V2 不再保留嵌入标记。无法无歧义提取的 V1 外部正文拒绝迁移。
 

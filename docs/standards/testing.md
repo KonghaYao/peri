@@ -141,6 +141,8 @@ async fn test_event_bus_turn_completed_in_render_channel_preserves_cross_iter_or
 }
 ```
 
+说明：上例中的 `TurnCompleted` 与测试名是现行实现名；D2 硬切（已批准目标，未实现，见 [ARC-TURN-001](architecture-contracts.md#arc-turn-001) 与 [ARC-EVENT-001](architecture-contracts.md#arc-event-001)）将每 Act 提交事件改名为 `StepCommitted`，注释与测试名随代码同步更新，不提前写成现行符号。
+
 ---
 
 ## 四、有效测试标准
