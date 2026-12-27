@@ -391,7 +391,7 @@ async fn test_forwarder_no_handler_does_not_panic() {
 }
 
 #[tokio::test]
-async fn test_forwarder_filters_turn_committed() {
+async fn test_forwarder_filters_step_committed() {
     // 验证：StepCommitted 和 StateSnapshot 应被过滤（不污染父 Agent transcript）
     // 而 RenderEvent::TextChunk 应正常转发
     let (bus, handles) = EventBus::new(EventBusConfig::default());

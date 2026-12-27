@@ -349,8 +349,12 @@ async fn test_cancel_during_reason_has_one_interrupted_terminal() {
 #[tokio::test]
 async fn test_fatal_failure_precedes_turn_end_and_done() {
     let model: Arc<dyn Model> = Arc::new(FatalModel);
-    let mut ctx =
-        crate::host::executor_flow_tests::make_session_context("test-fatal-terminal-order").await;
+    let (mut ctx, controller) =
+        crate::host::executor_flow_tests::make_session_context_with_controller(
+            "test-fatal-terminal-order",
+        )
+        .await;
+    let mut envelopes = controller.subscribe();
     ctx.primary_llm_factory = Some(Arc::new(move || Arc::clone(&model)));
     let stage_build = crate::host::executor_flow_tests::make_stage_build(&ctx);
     let sink = Arc::new(MockEventSink::new());
@@ -409,6 +413,52 @@ async fn test_fatal_failure_precedes_turn_end_and_done() {
             ..
         }
     ));
+
+    let mut started = None;
+    let mut failed = None;
+    let mut ended = None;
+    while let Ok(Some(message)) = envelopes.try_recv() {
+        if message.envelope.session_id != "test-fatal-terminal-order" {
+            continue;
+        }
+        match message.event {
+            Some(ExecutorEvent::AttemptStarted { attempt_id, .. }) => {
+                assert_eq!(message.envelope.attempt_id, attempt_id);
+                started = Some(attempt_id);
+            }
+            Some(ExecutorEvent::AgentExecutionFailed { .. }) => {
+                failed = Some(message.envelope.attempt_id.clone());
+            }
+            Some(ExecutorEvent::AttemptEnded { attempt_id, .. }) => {
+                assert_eq!(message.envelope.attempt_id, attempt_id);
+                ended = Some(attempt_id);
+            }
+            _ => {}
+        }
+    }
+    let started = started.expect("fatal 执行路径必须发布 AttemptStarted");
+    let failed = failed.expect("fatal 执行路径必须发布 AgentExecutionFailed");
+    assert!(
+        !failed.is_empty(),
+        "失败 envelope 必须携带本次执行的真实 attempt_id"
+    );
+    assert!(
+        !started.is_empty(),
+        "AttemptStarted 必须携带本次执行的真实 attempt_id"
+    );
+    assert_eq!(
+        failed, started,
+        "失败 envelope 的 attempt_id 必须等于 AttemptStarted 的真实 ID"
+    );
+    assert_eq!(
+        ended.as_deref(),
+        Some(started.as_str()),
+        "AttemptEnded 与 AttemptStarted 的真实 ID 必须相等"
+    );
+    assert!(
+        uuid::Uuid::parse_str(&started).is_ok(),
+        "真实 AttemptId 必须是合法 UUID"
+    );
 }
 
 /// [AsyncContinuation] 内部续跑不写入空 human prompt：Phase 6 跳过 Prompt push，

@@ -848,7 +848,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     if let Some(f) = &terminal.failure {
         // 发射点统一经 EventPublisher
         let source = UnstampedEvent::new(
-            String::new(),
+            loop_attempt_id.clone(),
             String::new(),
             None,
             EventDeliveryClass::Critical,
