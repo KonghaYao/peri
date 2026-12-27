@@ -31,7 +31,7 @@ MetaHarness 在会话创建时，把可用的能力来源、工具提供者和�
 
 ## 冻结与派生
 
-V5 的 `enabled_sections` 保存准入时所有为 true 的 `SECTION_IDS`，即使当时没文件。V1–V4 只从已有 `section_overrides` 键推导，不从当前设置补开。Full Compact 刷新仅由有宿主会话状态的主会话触发：重读这些键的正文，不重算行为开关或关闭集合；子 Agent / Workflow 保留继承快照、不自行刷新，新建 child / workflow 继承直接父线程最新已保存/已刷新快照，已有实例与旧 fork 保留旧快照。明确缺失才移除覆盖。连接不可用、读取或来源摘要验证失败、任何 `sanitize_section_overrides` 拒绝项均使整份刷新失败，不沿用创建时逐段降级的语义。
+V5 的 `enabled_sections` 保存准入时所有为 true 的 `SECTION_IDS`，即使当时没文件；解码与编码都要求其为 `SECTION_IDS` 子集，未知键、畸形数据 fail closed。V1–V4 只从已有 `section_overrides` 键推导，不从当前设置补开。Full Compact 刷新仅由有宿主会话状态的主会话触发：重读这些键的正文，不重算行为开关或关闭集合；子 Agent / Workflow 保留继承快照、不自行刷新，新建 child / workflow 继承直接父线程最新已保存/已刷新快照，已有实例与旧 fork 保留旧快照。明确缺失才移除覆盖。连接不可用、读取或来源摘要验证失败、任何 `sanitize_section_overrides` 拒绝项均使整份刷新失败，不沿用创建时逐段降级的语义。
 
 会话冻结覆盖正文、关闭的策略键、`BuiltInSubagents` 与行为策略键 `SessionTitle`、`Prediction`。部署第一次未提供的来源也记录在冻结状态中；恢复与派生执行采用历史上限和当前部署的交集。旧快照缺少的来源证据不能事后从当前环境补写。
 

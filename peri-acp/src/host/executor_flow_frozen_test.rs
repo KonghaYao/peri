@@ -296,17 +296,12 @@ async fn test_workflow_prompt_excludes_hitl_section() {
         "13_skills 随 workflow 链 SkillsMiddleware 保留"
     );
 
-    let fallback = crate::host::workflow_agent::build_workflow_system_prompt_fallback(
-        Arc::clone(&skills),
-        frozen.meta_harness().clone(),
-        capabilities,
-        frozen.runtime_env().cloned(),
-        None,
-    );
+    let fallback =
+        crate::host::workflow_agent::build_workflow_system_prompt_fallback(Arc::clone(&skills));
+    let frozen_view = peri_agent::agent::workflow::WorkflowFrozenView::from_snapshot(&frozen);
     let prompt = fallback(
+        &frozen_view,
         "/tmp",
-        Some("2026-01-01"),
-        frozen.language(),
         peri_acp_types::skills::SkillToolAccess::Full,
     );
     assert!(
@@ -315,19 +310,29 @@ async fn test_workflow_prompt_excludes_hitl_section() {
     );
     assert!(prompt.contains("# Doing tasks"), "fallback 保留基础段");
 
-    // agentType builder（workflow 子 agent）同样按能力投影
-    let builder = crate::host::workflow_agent::build_workflow_agent_prompt_builder(
-        Arc::clone(&skills),
-        frozen.meta_harness().clone(),
-        capabilities,
-        frozen.runtime_env().cloned(),
-        None,
+    // 渲染输入只来自传入的 run 视图（含 MetaHarness 覆盖与 runtime_env）。
+    let mut view_with_override = frozen_view.clone();
+    view_with_override.meta_harness.section_overrides.insert(
+        "07_runtime".to_owned(),
+        Arc::from("VIEW_ONLY_SECTION_MARKER"),
     );
+    let with_override = fallback(
+        &view_with_override,
+        "/tmp",
+        peri_acp_types::skills::SkillToolAccess::Full,
+    );
+    assert!(
+        with_override.contains("VIEW_ONLY_SECTION_MARKER"),
+        "fallback 必须消费视图内的 MetaHarness 覆盖: {with_override}"
+    );
+
+    // agentType builder（workflow 子 agent）同样按能力投影
+    let builder =
+        crate::host::workflow_agent::build_workflow_agent_prompt_builder(Arc::clone(&skills));
     let agent_prompt = builder(
         None,
+        &frozen_view,
         "/tmp",
-        Some("2026-01-01"),
-        frozen.language(),
         peri_acp_types::skills::SkillToolAccess::Full,
     );
     assert!(
@@ -500,7 +505,7 @@ async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_
             "/tmp",
             None,
             instructions.clone(),
-            doc("01_role", "ROLE"),
+            doc("07_runtime", "ROLE"),
             &[],
         )
         .is_err());
@@ -523,10 +528,10 @@ async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_
     let old_v5 = crate::session::executor::FrozenSessionData::from_frozen_parts(
         peri_agent::session::FrozenContext::builder()
             .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
-                enabled_sections: ["persona".to_owned(), "01_role".to_owned()].into(),
+                enabled_sections: ["persona".to_owned(), "07_runtime".to_owned()].into(),
                 section_overrides: [
                     ("persona".to_owned(), Arc::from("OLD_PERSONA")),
-                    ("01_role".to_owned(), Arc::from("OLD_ROLE")),
+                    ("07_runtime".to_owned(), Arc::from("OLD_ROLE")),
                 ]
                 .into(),
                 ..Default::default()
@@ -539,7 +544,7 @@ async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_
         .unwrap();
     assert!(next.meta_harness().section_overrides.is_empty());
     assert!(next.meta_harness().enabled_sections.contains("persona"));
-    assert!(next.meta_harness().enabled_sections.contains("01_role"));
+    assert!(next.meta_harness().enabled_sections.contains("07_runtime"));
     assert!(!next.system_prompt().contains("OLD_PERSONA"));
     assert!(!next.system_prompt().contains("OLD_ROLE"));
 }

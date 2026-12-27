@@ -740,3 +740,164 @@ async fn v3_v4_host_refresh_uses_override_keys_and_writes_v5() {
     .await
     .unwrap();
 }
+
+/// [回归测试] 真实 publish（CAS → 会话/链 live 句柄）驱动同一 turn 的下一模型
+/// 请求与 token 估算；不依赖自造 refresh 闭包。
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn real_publish_updates_same_turn_next_request_and_estimate() {
+    use crate::host::executor_flow_tests::{
+        execution_fixture, make_session_context, make_stage_build, make_stage_request, system_text,
+        CapturePromptModel,
+    };
+    use peri_acp_types::messages::BaseMessage;
+    use peri_acp_types::session_resources::FrozenState;
+    use peri_acp_types::thread::ThreadId;
+    use peri_model::Model;
+    use std::sync::Mutex;
+
+    let fixture = SkillFixture::new(r#""01_intro":true"#, false);
+    let cfg = skill_server_config(&fixture._tmp, fixture.startup.clone()).await;
+    let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
+    let mut states = HashMap::new();
+    let reply = crate::host::requests::handle_request(
+        "session/new",
+        &json!({"cwd": fixture.target}),
+        &cfg,
+        &mut states,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let id = reply["sessionId"].as_str().unwrap().to_owned();
+    let old = states[&id].frozen.clone().unwrap();
+    let thread = ThreadId::from(states[&id].thread_id.clone());
+    let generation = states[&id].session_generation;
+    let cwd = states[&id].cwd.clone();
+    let sessions = Arc::new(tokio::sync::Mutex::new(states));
+    let attached = crate::host::prompt::frozen_refresh::attach(
+        &sessions,
+        &cfg,
+        &id,
+        thread.clone(),
+        generation,
+        cwd.clone(),
+        old.clone(),
+    )
+    .await;
+    assert!(attached.refresh.is_some(), "local refresh must attach");
+    sessions.lock().await.get_mut(&id).unwrap().frozen = Some(attached.clone());
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(CapturePromptModel {
+        requests: Arc::clone(&requests),
+    });
+    let mut ctx = make_session_context(&id).await;
+    ctx.cwd = cwd.clone();
+    ctx.thread_id = Some(thread.to_string());
+    ctx.session_resources = Some(cfg.session_resources.clone());
+    ctx.session_access = None;
+    ctx.mcp_pool = cfg.mcp_pool.clone();
+    ctx.cancel = tokio_util::sync::CancellationToken::new();
+    ctx.primary_llm_factory = Some(Arc::new(move || Arc::clone(&model) as Arc<dyn Model>));
+    execution_fixture::initialize_runtime(&mut ctx, None);
+    let stage = make_stage_build(&ctx);
+    let (out, _) = stage(make_stage_request(attached.clone(), None)).unwrap();
+
+    let messages = [BaseMessage::human("same turn")];
+    let before_estimate = out
+        .context
+        .runtime
+        .llm
+        .estimate_request_tokens(&messages, &[]);
+    peri_agent::agent::react::ReactLLM::generate_reasoning(
+        out.context.runtime.llm.as_ref(),
+        &messages,
+        &[],
+        None,
+    )
+    .await
+    .expect("first request must build");
+    let first_system = {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        system_text(&requests[0])
+    };
+    assert!(
+        first_system.contains("W5-PROJECT-INSTRUCTION-SENTINEL"),
+        "{first_system}"
+    );
+
+    let root = std::path::Path::new(&fixture.target);
+    std::fs::write(root.join("AGENTS.md"), "REFRESHED_SAME_TURN_PROJECT").unwrap();
+    let meta_dir = root.join(".peri/meta");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    std::fs::write(
+        meta_dir.join("01_intro.md"),
+        "REFRESHED_SECTION_MARKER ".repeat(200),
+    )
+    .unwrap();
+    cfg.peri_config.write().config.language = Some("zh-CN".to_owned());
+
+    out.context
+        .runtime
+        .middleware_chain
+        .run_after_applied_full_compact()
+        .await;
+
+    let FrozenState::Present(saved) = cfg
+        .session_resources
+        .load_frozen_state(&thread)
+        .await
+        .unwrap()
+    else {
+        panic!("refreshed snapshot must be persisted");
+    };
+    let persisted = crate::session::frozen_snapshot::decode_frozen_snapshot(saved.as_str())
+        .expect("published bytes must decode");
+    assert_eq!(persisted.claude_md(), Some("REFRESHED_SAME_TURN_PROJECT"));
+    assert!(persisted
+        .system_prompt()
+        .contains("REFRESHED_SECTION_MARKER"));
+    assert_eq!(persisted.language(), Some("zh-CN"));
+    assert_eq!(
+        out.session.effective_frozen().claude_md.as_ref(),
+        "REFRESHED_SAME_TURN_PROJECT"
+    );
+
+    let after_estimate = out
+        .context
+        .runtime
+        .llm
+        .estimate_request_tokens(&messages, &[]);
+    assert!(
+        after_estimate > before_estimate,
+        "real publish must change the same-turn estimate: before={before_estimate} after={after_estimate}"
+    );
+    peri_agent::agent::react::ReactLLM::generate_reasoning(
+        out.context.runtime.llm.as_ref(),
+        &messages,
+        &[],
+        None,
+    )
+    .await
+    .expect("second request must build");
+    let second_system = {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        system_text(&requests[1])
+    };
+    assert!(
+        second_system.contains("REFRESHED_SAME_TURN_PROJECT"),
+        "{second_system}"
+    );
+    assert!(
+        !second_system.contains("W5-PROJECT-INSTRUCTION-SENTINEL"),
+        "{second_system}"
+    );
+    assert!(
+        second_system.contains("REFRESHED_SECTION_MARKER"),
+        "{second_system}"
+    );
+}

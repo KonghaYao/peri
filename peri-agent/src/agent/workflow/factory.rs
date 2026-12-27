@@ -20,6 +20,8 @@ use crate::tools::{BaseTool, ToolInvocationResolver};
 use crate::agent::workflow::agent::WorkflowAgentContext;
 
 /// 单次 workflow run 生效的冻结视图（启动时从最新已发布快照或初始字段定格）。
+///
+/// 渲染闭包只消费本视图；run 启动后父会话刷新不影响已有 run。
 #[derive(Clone)]
 pub struct WorkflowFrozenView {
     pub claude_md: Option<String>,
@@ -28,10 +30,34 @@ pub struct WorkflowFrozenView {
     pub date: Option<String>,
     pub language: Option<String>,
     pub meta_harness_disabled: std::collections::HashSet<String>,
+    pub meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
+    pub runtime_env: Option<peri_acp_types::frozen::FrozenRuntimeEnv>,
     pub beta_flags: peri_acp_types::beta_flags::BetaFlags,
     pub external_instructions: Option<Arc<str>>,
     pub environment_prompt: Option<Arc<str>>,
     pub legacy_embedded_instructions: bool,
+}
+
+impl WorkflowFrozenView {
+    /// 从完整冻结快照投影单次 run 渲染所需的全部输入。
+    #[must_use]
+    pub fn from_snapshot(snapshot: &crate::session::exec::executor::FrozenSessionData) -> Self {
+        let frozen = snapshot.v2_frozen();
+        Self {
+            claude_md: snapshot.claude_md().map(str::to_string),
+            claude_local_md: snapshot.claude_local_md().map(str::to_string),
+            skill_summary: snapshot.skill_summary().map(str::to_string),
+            date: Some(snapshot.date().to_string()),
+            language: snapshot.language().map(str::to_string),
+            meta_harness_disabled: frozen.meta_harness.disabled_middlewares.clone(),
+            meta_harness: frozen.meta_harness.clone(),
+            runtime_env: frozen.runtime_env.clone(),
+            beta_flags: frozen.beta_flags.clone(),
+            external_instructions: frozen.external_instructions.clone(),
+            environment_prompt: frozen.environment_prompt.clone(),
+            legacy_embedded_instructions: frozen.legacy_embedded_instructions,
+        }
+    }
 }
 
 /// Workflow agent 从 `agentType` 解析出的 subagent 定义投影。
@@ -144,18 +170,18 @@ use peri_acp_types::skills::SkillToolAccess;
 /// agent type 指定时使用其 `agent.md` overrides 渲染；无 agent type 时继续使用
 /// session 冻结的默认 subagent prompt。
 pub type WorkflowAgentPromptBuilder = Arc<
-    dyn Fn(Option<&AgentOverrides>, &str, Option<&str>, Option<&str>, SkillToolAccess) -> String
+    dyn Fn(Option<&AgentOverrides>, &WorkflowFrozenView, &str, SkillToolAccess) -> String
         + Send
         + Sync,
 >;
 
 /// Workflow agent system prompt fallback 渲染闭包（ACP 宿主构造：`PromptTemplate`
-/// 渲染面；参数 = cwd / frozen date / frozen language）。
+/// 渲染面；参数 = 本次 run 冻结视图 / cwd / skill access）。
 ///
 /// 仅 `WorkflowAgentContext.system_prompt = None` 时调用（workflow 链不注册
 /// WorkflowTool，fallback 渲染关闭 workflow section——P2-2026-08-02）。
 pub type WorkflowSystemPromptFallback =
-    Arc<dyn Fn(&str, Option<&str>, Option<&str>, SkillToolAccess) -> String + Send + Sync>;
+    Arc<dyn Fn(&WorkflowFrozenView, &str, SkillToolAccess) -> String + Send + Sync>;
 
 /// Workflow agent 事件发射钩子（ACP 宿主构造：`Controller::publish_event` 适配；
 /// 事件三层化统一出口，与主 executor 同一发射路径）。

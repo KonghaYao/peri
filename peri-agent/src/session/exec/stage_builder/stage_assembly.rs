@@ -94,8 +94,6 @@ pub struct StageBuildInput {
     pub render_system_prompt: Arc<dyn Fn(Option<&AgentOverrides>, &str) -> String + Send + Sync>,
     /// SubAgent system prompt 构建器（无 workflow feature + frozen date）
     pub system_builder: SystemPromptBuilder,
-    /// 已持久化冻结快照字节解码端口（子 Agent 恢复保留自身已保存快照）
-    pub frozen_snapshot_decoder: Option<crate::session::factory::FrozenSnapshotDecoder>,
     /// SubAgent Langfuse bridge 工厂（采样决策继承自父 agent）
     pub langfuse_bridge_factory: Option<Arc<dyn Fn() -> Arc<dyn LangfuseBridgeLike> + Send + Sync>>,
     /// 会话级共享 v2 MessageQueue（每 turn 同一实例，跨 turn 存活）
@@ -127,6 +125,8 @@ pub struct StageBuildInput {
     /// `v2_frozen.meta_harness.disabled_middlewares` 投影；
     /// 顶层链过滤——设计 §2.5）。
     pub meta_harness_disabled: HashSet<String>,
+    /// 宿主注入的持久化冻结快照解码端口（子会话恢复自身已保存快照）。
+    pub frozen_decoder: Option<Arc<dyn crate::session::subagent::FrozenSnapshotDecoder>>,
 }
 
 /// 后台任务完成事件的独立发送端（跨 turn 存活；L3：注入 SubagentHost）
@@ -553,10 +553,7 @@ impl Debug for StageBuildInput {
                 "langfuse_bridge_factory_present",
                 &self.langfuse_bridge_factory.is_some(),
             )
-            .field(
-                "frozen_snapshot_decoder_present",
-                &self.frozen_snapshot_decoder.is_some(),
-            )
+            .field("frozen_decoder_present", &self.frozen_decoder.is_some())
             .field("idle_inbox_present", &self.idle_inbox.is_some())
             .field(
                 "idle_suspended_flag_present",

@@ -47,9 +47,10 @@ pub use factory::SessionFactory;
 pub(crate) use lifecycle::flush_session_history;
 pub use types::{
     ChildHandoffFailure, ChildHandoffReason, ChildHandoffReceipt, ChildRunOutcome,
-    ForkDirectiveKind, SubagentCancelPolicy, SubagentChainAssembler, SubagentChainContext,
-    SubagentFailure, SubagentHost, SubagentLifecycleStart, SubagentLifecycleStop,
-    SubagentLlmSource, SubagentResumeConfig, SubagentSpawnConfig, SubagentSpawned,
+    ForkDirectiveKind, FrozenSnapshotDecoder, SubagentCancelPolicy, SubagentChainAssembler,
+    SubagentChainContext, SubagentFailure, SubagentHost, SubagentLifecycleStart,
+    SubagentLifecycleStop, SubagentLlmSource, SubagentResumeConfig, SubagentSpawnConfig,
+    SubagentSpawned,
 };
 pub use util::{
     count_tool_calls_from_session, extract_last_ai_text, format_subagent_result, ChildRunReplies,

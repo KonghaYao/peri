@@ -236,7 +236,7 @@ channel 已退役：`SECTION_IDS` 不再包含 `15_channel`，`interaction.rs` �
 - ARC-TOOLS-001：`BaseTool::is_direct()` 自声明可见性；true 才直接进 LLM tools，false 仅经 ToolSearch 发现、ToolInvoke 执行；包装层须透传
 - ARC-CANCEL-001：cancel 按 (session_id, turn_id, attempt_id) 三元组定位（`CancelRequest` 事实源 identity.rs）；幂等判定与终态归 Agent 层；`clear_queue` 默认 false
 - ARC-EVENT-001：事件链路单事实源（Agent emit v2 → `*_event_to_executor` 协议序列化面 → ACP 映射 → TUI）；穷尽匹配、禁止 wildcard 兜底、禁止恢复 v2_tx 双轨直连
-- ARC-FROZEN-001：准入冻结，仅主会话 Full 提交后按持久旧字节 `SessionResources::replace_frozen_if_equal` 更新；子 Agent / Workflow 保留继承快照；V5 `enabled_sections` 保留已启用但尚无正文的段落键，V1–V4 只从覆盖键回退。
+- ARC-FROZEN-001：准入冻结，仅主会话 Full 提交后按持久旧字节 `SessionResources::replace_frozen_if_equal` 更新；子 Agent / Workflow 保留继承快照；V5 `enabled_sections` 保留已启用但尚无正文的段落键且必须是 `SECTION_IDS` 子集（未知键 fail closed），V1–V4 只从覆盖键回退。
 - ARC-CAPABILITY-CLOSURE-001：本 crate 提供关闭判定的事实源（能力表的 `name`）；关闭必须在同一 frozen policy 下同时关闭四个工具面，且「键仍在、语义已死」的中间态判失败（旧键经 `capability_of_switch` 确定性映射，能力名是开关身份）
 
 子 Agent 启动事件的 `parent_tool_call_id` 来源为父执行 `InvocationIntent.tool_call_id`，与 `ToolContext.invocation_id` 的执行身份不同；映射仅透传，转换由 Agent 子会话工厂完成（`ARC-SUBAGENT-IDENTITY-001`）。

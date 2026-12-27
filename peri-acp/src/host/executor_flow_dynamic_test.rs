@@ -792,3 +792,130 @@ async fn same_turn_refresh_new_child_matches_persisted_and_old_child_keeps_old()
     assert_eq!(new_child_bytes.as_str(), new_bytes);
     wait_subagent_idle(&task_manager).await;
 }
+
+/// [回归测试] P3：父会话 CAS 已提交但热态尚未切换时，新建 child 的内存字段、
+/// 链上下文与落库字节来自同一代父快照，不混合新旧代次。
+#[tokio::test]
+async fn spawn_child_derives_memory_and_persisted_bytes_from_one_parent_generation() {
+    use peri_acp_types::session_resources::{FrozenSnapshotBytes, FrozenState};
+    use peri_acp_types::thread::ThreadId;
+
+    let mut ctx = crate::host::executor_flow_tests::make_session_context("frozen-spawn-race").await;
+    let mut old_context = crate::host::executor_flow_tests::make_sentinel_frozen()
+        .v2_frozen()
+        .clone();
+    old_context.claude_md = Arc::from("OLD_CLAUDE");
+    old_context.skill_summary = Arc::from("OLD_SKILLS");
+    old_context.date = Arc::from("1999-12-30");
+    old_context.meta_harness = peri_acp_types::meta_harness::MetaHarnessState {
+        section_overrides: [("07_runtime".to_owned(), Arc::from("OLD_SECTION"))].into(),
+        ..Default::default()
+    };
+    old_context.runtime_env = Some(peri_acp_types::frozen::FrozenRuntimeEnv {
+        platform: "old-platform".into(),
+        os_version: "old".into(),
+        is_git_repo: false,
+    });
+    let old = FrozenSessionData::from_frozen_parts(old_context, Some(Arc::from("OLD_LOCAL")));
+    let workspace = tempfile::tempdir().unwrap();
+    let _resources_store = bind_child_fixture_resources(&mut ctx, workspace.path(), &old).await;
+    let resources = ctx.session_resources.clone().unwrap();
+    let parent_thread = ThreadId::from(ctx.session_id.clone());
+    let old_bytes = crate::session::frozen_snapshot::encode_frozen_snapshot(&old).unwrap();
+    let (out, _) = crate::host::executor_flow_tests::make_stage_build(&ctx)(
+        crate::host::executor_flow_tests::make_stage_request(old.clone(), None),
+    )
+    .unwrap();
+    assert_eq!(
+        out.session.effective_frozen().claude_md.as_ref(),
+        "OLD_CLAUDE"
+    );
+
+    let mut new_context = old.v2_frozen().clone();
+    new_context.claude_md = Arc::from("NEW_CLAUDE");
+    new_context.skill_summary = Arc::from("NEW_SKILLS");
+    new_context.date = Arc::from("2026-12-27");
+    new_context.meta_harness = peri_acp_types::meta_harness::MetaHarnessState {
+        section_overrides: [("07_runtime".to_owned(), Arc::from("NEW_SECTION"))].into(),
+        ..Default::default()
+    };
+    new_context.runtime_env = Some(peri_acp_types::frozen::FrozenRuntimeEnv {
+        platform: "new-platform".into(),
+        os_version: "new".into(),
+        is_git_repo: true,
+    });
+    let new = FrozenSessionData::from_frozen_parts(new_context, Some(Arc::from("NEW_LOCAL")));
+    let new_bytes = crate::session::frozen_snapshot::encode_frozen_snapshot(&new).unwrap();
+    resources
+        .replace_frozen_if_equal(
+            &parent_thread,
+            &FrozenSnapshotBytes::new(old_bytes),
+            &FrozenSnapshotBytes::new(new_bytes.clone()),
+        )
+        .await
+        .unwrap();
+    // 父会话热态仍是旧代（CAS 已提交、live 句柄尚未切换）。
+    assert_eq!(
+        out.session.effective_frozen().claude_md.as_ref(),
+        "OLD_CLAUDE"
+    );
+
+    let task_manager = Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
+    let (child, chain_context) = spawn_captured_child(
+        &out.session,
+        &resources,
+        task_manager.clone(),
+        ctx.session_id.clone(),
+        "RACE_CHILD",
+    )
+    .await;
+    assert_eq!(&*child.session.store().frozen.claude_md, "NEW_CLAUDE");
+    assert_eq!(&*child.session.store().frozen.skill_summary, "NEW_SKILLS");
+    assert_eq!(&*child.session.store().frozen.date, "2026-12-27");
+    assert_eq!(
+        child
+            .session
+            .store()
+            .frozen
+            .meta_harness
+            .section_overrides
+            .get("07_runtime")
+            .map(AsRef::as_ref),
+        Some("NEW_SECTION")
+    );
+    assert_eq!(
+        child
+            .session
+            .store()
+            .frozen
+            .runtime_env
+            .as_ref()
+            .map(|env| env.platform.as_str()),
+        Some("new-platform")
+    );
+    assert_eq!(&*child.session.store().frozen.system_prompt, "RACE_CHILD");
+    assert_eq!(
+        chain_context.frozen_claude_md.as_deref(),
+        Some("NEW_CLAUDE")
+    );
+    assert_eq!(
+        chain_context.frozen_claude_local_md.as_deref(),
+        Some("NEW_LOCAL")
+    );
+    assert_eq!(
+        chain_context.frozen_skill_summary.as_deref(),
+        Some("NEW_SKILLS")
+    );
+    let child_thread = ThreadId::from(child.child_thread_id.clone());
+    let FrozenState::Present(child_bytes) =
+        resources.load_frozen_state(&child_thread).await.unwrap()
+    else {
+        panic!("missing race child snapshot");
+    };
+    assert_eq!(child_bytes.as_str(), new_bytes.as_str());
+    let decoded =
+        crate::session::frozen_snapshot::decode_frozen_snapshot(child_bytes.as_str()).unwrap();
+    assert_eq!(decoded.claude_md(), Some("NEW_CLAUDE"));
+    assert_eq!(decoded.claude_local_md(), Some("NEW_LOCAL"));
+    wait_subagent_idle(&task_manager).await;
+}

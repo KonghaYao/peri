@@ -440,6 +440,7 @@ impl WorkflowRunner {
             executor: Arc::clone(&self.agent_executor),
             run_id: run_id.clone(),
         };
+        self.agent_executor.begin_run(&run_id);
         let started_at_iso = peri_time::now_utc_rfc3339();
 
         // 1. Persist script

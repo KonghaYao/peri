@@ -541,3 +541,150 @@ async fn test_fork_after_source_refresh_uses_latest_and_old_fork_keeps_old() {
         FrozenState::Present(old_bytes)
     );
 }
+
+/// [回归测试] 刷新提交后冷 `session/resume` 恢复最新已保存快照；真实模型请求读到
+/// 刷新后的 prompt（不回落旧值，也不被磁盘后续改动替换）。
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn refreshed_snapshot_survives_cold_resume_and_reaches_next_request() {
+    use crate::host::executor_flow_tests::{
+        execution_fixture, make_session_context, make_stage_build, make_stage_request, system_text,
+        CapturePromptModel,
+    };
+    use peri_acp_types::messages::BaseMessage;
+    use peri_acp_types::session_resources::FrozenState;
+    use peri_acp_types::thread::ThreadId;
+    use peri_model::Model;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("CLAUDE.md"), "COLD_ORIGINAL_V1").unwrap();
+    let peri_config = crate::host::requests::tests::make_peri_config_with_provider(
+        crate::host::requests::tests::make_provider_config(
+            "a",
+            "openai",
+            "sk-openai-test",
+            "gpt-4o",
+        ),
+    );
+    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    let cfg = frozen_case_config(peri_config.clone(), provider.clone(), &tmp).await;
+    let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
+    let mut states = HashMap::new();
+    let created = crate::host::requests::handle_request(
+        "session/new",
+        &json!({"cwd": tmp.path().to_str().unwrap()}),
+        &cfg,
+        &mut states,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_string();
+    let thread = ThreadId::from(states[&session_id].thread_id.clone());
+    let generation = states[&session_id].session_generation;
+    let cwd = states[&session_id].cwd.clone();
+    let old = states[&session_id].frozen.clone().unwrap();
+    let shared = Arc::new(tokio::sync::Mutex::new(states));
+    let attached = crate::host::prompt::frozen_refresh::attach(
+        &shared,
+        &cfg,
+        &session_id,
+        thread.clone(),
+        generation,
+        cwd,
+        old,
+    )
+    .await;
+    let hook = attached.refresh.clone().expect("local refresh is attached");
+    shared.lock().await.get_mut(&session_id).unwrap().frozen = Some(attached);
+    std::fs::write(tmp.path().join("CLAUDE.md"), "COLD_REFRESHED_V2").unwrap();
+    let refreshed = hook.run().await.expect("refresh must succeed");
+    assert_eq!(refreshed.claude_md(), Some("COLD_REFRESHED_V2"));
+    assert_eq!(
+        shared.lock().await[&session_id]
+            .frozen
+            .as_ref()
+            .unwrap()
+            .claude_md(),
+        Some("COLD_REFRESHED_V2")
+    );
+
+    let mut states = std::mem::take(&mut *shared.lock().await);
+    crate::host::requests::handle_request(
+        "session/close",
+        &json!({"sessionId": session_id}),
+        &cfg,
+        &mut states,
+        &transport,
+    )
+    .await
+    .unwrap();
+    drop(cfg);
+    drop(states);
+
+    std::fs::write(tmp.path().join("CLAUDE.md"), "COLD_DISK_V3_MUST_NOT_LOAD").unwrap();
+    let restarted = frozen_case_config(peri_config, provider, &tmp).await;
+    let mut restored_sessions = HashMap::new();
+    crate::host::requests::handle_request(
+        "session/resume",
+        &json!({
+            "replayFrom": {"type": "start"},
+            "sessionId": session_id,
+            "cwd": tmp.path().to_str().unwrap(),
+        }),
+        &restarted,
+        &mut restored_sessions,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let restored_frozen = restored_sessions[&session_id]
+        .frozen
+        .clone()
+        .expect("cold resume restores frozen snapshot");
+    assert_eq!(restored_frozen.claude_md(), Some("COLD_REFRESHED_V2"));
+    let FrozenState::Present(persisted) = restarted
+        .session_resources
+        .load_frozen_state(&thread)
+        .await
+        .unwrap()
+    else {
+        panic!("missing persisted refreshed snapshot");
+    };
+    let persisted = crate::session::frozen_snapshot::decode_frozen_snapshot(persisted.as_str())
+        .expect("persisted refreshed snapshot must decode");
+    assert_eq!(persisted.claude_md(), Some("COLD_REFRESHED_V2"));
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(CapturePromptModel {
+        requests: Arc::clone(&requests),
+    });
+    let mut ctx = make_session_context(&session_id).await;
+    ctx.cwd = restored_sessions[&session_id].cwd.clone();
+    ctx.thread_id = Some(thread.to_string());
+    ctx.session_resources = Some(restarted.session_resources.clone());
+    ctx.session_access = None;
+    ctx.mcp_pool = restarted.mcp_pool.clone();
+    ctx.cancel = tokio_util::sync::CancellationToken::new();
+    ctx.primary_llm_factory = Some(Arc::new(move || Arc::clone(&model) as Arc<dyn Model>));
+    execution_fixture::initialize_runtime(&mut ctx, None);
+    let stage = make_stage_build(&ctx);
+    let (out, _) = stage(make_stage_request(restored_frozen, None)).unwrap();
+    let messages = [BaseMessage::human("after cold resume")];
+    peri_agent::agent::react::ReactLLM::generate_reasoning(
+        out.context.runtime.llm.as_ref(),
+        &messages,
+        &[],
+        None,
+    )
+    .await
+    .expect("cold resumed request must build");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let system = system_text(&requests[0]);
+    assert!(system.contains("COLD_REFRESHED_V2"), "{system}");
+    assert!(!system.contains("COLD_ORIGINAL_V1"), "{system}");
+    assert!(!system.contains("COLD_DISK_V3_MUST_NOT_LOAD"), "{system}");
+}

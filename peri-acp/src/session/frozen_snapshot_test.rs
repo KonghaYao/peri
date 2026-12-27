@@ -25,7 +25,7 @@ fn make_frozen() -> FrozenSessionData {
         date: Arc::from("2026-09-01"),
         language: Some(Arc::from("zh-CN")),
         meta_harness: peri_acp_types::meta_harness::MetaHarnessState {
-            enabled_sections: ["persona".to_owned(), "01_role".to_owned()].into(),
+            enabled_sections: ["persona".to_owned(), "03_doing_tasks".to_owned()].into(),
             section_overrides,
             disabled_middlewares,
             built_in_subagents_enabled: false,
@@ -84,16 +84,38 @@ fn v5_rejects_override_outside_enabled_sections_and_malformed_enabled_sections()
     use super::decode_frozen_snapshot as decode;
     let raw = super::encode_frozen_snapshot(&make_frozen()).unwrap();
     let mut outside: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    outside["data"]["enabled_sections"] = serde_json::json!(["01_role"]);
+    outside["data"]["enabled_sections"] = serde_json::json!(["03_doing_tasks"]);
     assert!(matches!(
         decode(&outside.to_string()),
         Err(FrozenSnapshotError::Invalid(_))
     ));
 
+    let mut unknown: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    unknown["data"]["enabled_sections"] =
+        serde_json::json!(["persona", "03_doing_tasks", "unknown_section"]);
+    let Err(error) = decode(&unknown.to_string()) else {
+        panic!("unknown enabled section must fail closed")
+    };
+    assert!(matches!(error, FrozenSnapshotError::Invalid(_)));
+    assert!(error.to_string().contains("unknown enabled section"));
+
     let mut malformed: serde_json::Value = serde_json::from_str(&raw).unwrap();
     malformed["data"]["enabled_sections"] = serde_json::json!(["persona", 7]);
     assert!(matches!(
         decode(&malformed.to_string()),
+        Err(FrozenSnapshotError::Invalid(_))
+    ));
+    malformed["data"]["enabled_sections"] = serde_json::json!({"persona": true});
+    assert!(matches!(
+        decode(&malformed.to_string()),
+        Err(FrozenSnapshotError::Invalid(_))
+    ));
+
+    let mut unknown_context = make_frozen().v2_frozen().clone();
+    unknown_context.meta_harness.enabled_sections = ["unknown_section".to_owned()].into();
+    let unknown_frozen = FrozenSessionData::from_frozen_parts(unknown_context, None);
+    assert!(matches!(
+        super::encode_frozen_snapshot(&unknown_frozen),
         Err(FrozenSnapshotError::Invalid(_))
     ));
 

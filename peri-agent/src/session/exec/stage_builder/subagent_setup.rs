@@ -49,7 +49,6 @@ pub(super) fn attach_subagent_host(
             child_owner: None,
             mcp_pool: input.mcp_pool.clone(),
             session_resources: thread_persistence.session_resources.clone(),
-            frozen_snapshot_decoder: input.frozen_snapshot_decoder.clone(),
             task_manager: Some(task_manager.clone()),
             bg_event_sender: Some(bg_event_tx),
             on_bg_complete: on_bg_complete.clone(),
@@ -70,6 +69,7 @@ pub(super) fn attach_subagent_host(
                 frozen_session.v2_frozen().skill_summary.to_string(),
             )),
             session_mcp_catalog: input.session_mcp_catalog.clone(),
+            frozen_decoder: input.frozen_decoder.clone(),
         };
         session.set_subagent_host(host);
         // 父 v2 session 注入 SubAgentMiddleware（与 set_parent_agent_id 同点；

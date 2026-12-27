@@ -382,6 +382,8 @@ pub trait AgentExecutor: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
+    /// 在 workflow run 启动时通知执行器（可用于定格本次 run 的冻结视图）。
+    fn begin_run(&self, _run_id: &str) {}
     /// 执行单个 workflow agent，返回 AgentRunResult
     async fn execute(&self, params: AgentRunParams) -> AgentRunResult;
 

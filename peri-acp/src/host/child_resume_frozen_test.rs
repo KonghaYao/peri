@@ -221,7 +221,7 @@ mod captured {
             fixture
                 .parent
                 .subagent_host()
-                .and_then(|host| host.frozen_snapshot_decoder.clone())
+                .and_then(|host| host.frozen_decoder.clone())
                 .is_some(),
             "ACP stage build must inject frozen snapshot decoder into SubagentHost"
         );

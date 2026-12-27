@@ -514,9 +514,9 @@ fn workflow_context_with_disabled(disabled: &[&str]) -> WorkflowAgentContext {
     let model_factory: peri_agent::agent::workflow::factory::WorkflowModelFactory =
         Arc::new(|_model, _max_tokens, _observer| unimplemented!("契约测试不调用"));
     let prompt_builder: peri_agent::agent::workflow::factory::WorkflowAgentPromptBuilder =
-        Arc::new(|_, _, _, _, _| String::new());
-    let fallback: peri_agent::agent::workflow::factory::WorkflowSystemPromptFallback =
         Arc::new(|_, _, _, _| String::new());
+    let fallback: peri_agent::agent::workflow::factory::WorkflowSystemPromptFallback =
+        Arc::new(|_, _, _| String::new());
     let forwarder: peri_agent::session::exec::executor_helpers::ForwarderLauncherFn =
         Arc::new(|_, _, _| tokio::spawn(async {}));
     WorkflowAgentContext {
@@ -548,6 +548,8 @@ fn workflow_context_with_disabled(disabled: &[&str]) -> WorkflowAgentContext {
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: disabled.iter().map(|s| s.to_string()).collect(),
+        meta_harness: Default::default(),
+        runtime_env: None,
         live_frozen: None,
     }
 }

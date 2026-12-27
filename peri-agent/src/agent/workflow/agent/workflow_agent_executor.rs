@@ -116,7 +116,11 @@ pub struct WorkflowAgentContext {
     /// `FrozenSessionData::meta_harness().disabled_middlewares`，
     /// 使 workflow agent 链与父会话装配一致——设计 §2.5）。
     pub meta_harness_disabled: std::collections::HashSet<String>,
-    /// 会话级热态快照句柄；每次 run 启动时读取最新已发布快照。
+    /// 初始冻结 MetaHarness 状态（无 live 快照时 run 启动视图的来源）。
+    pub meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
+    /// 初始冻结运行环境（无 live 快照时 run 启动视图的来源）。
+    pub runtime_env: Option<peri_acp_types::frozen::FrozenRuntimeEnv>,
+    /// 会话级热态快照句柄；run 启动时读取最新已发布快照并定格为该 run 的视图。
     pub live_frozen: Option<crate::session::exec::executor::LiveFrozenSnapshot>,
 }
 
@@ -128,19 +132,7 @@ impl WorkflowAgentContext {
         snapshot: Option<&crate::session::exec::executor::FrozenSessionData>,
     ) -> crate::agent::workflow::factory::WorkflowFrozenView {
         if let Some(snapshot) = snapshot {
-            let frozen = snapshot.v2_frozen();
-            crate::agent::workflow::factory::WorkflowFrozenView {
-                claude_md: snapshot.claude_md().map(str::to_string),
-                claude_local_md: snapshot.claude_local_md().map(str::to_string),
-                skill_summary: snapshot.skill_summary().map(str::to_string),
-                date: Some(snapshot.date().to_string()),
-                language: snapshot.language().map(str::to_string),
-                meta_harness_disabled: frozen.meta_harness.disabled_middlewares.clone(),
-                beta_flags: frozen.beta_flags.clone(),
-                external_instructions: frozen.external_instructions.clone(),
-                environment_prompt: frozen.environment_prompt.clone(),
-                legacy_embedded_instructions: frozen.legacy_embedded_instructions,
-            }
+            crate::agent::workflow::factory::WorkflowFrozenView::from_snapshot(snapshot)
         } else {
             crate::agent::workflow::factory::WorkflowFrozenView {
                 claude_md: self.frozen_claude_md.clone(),
@@ -149,6 +141,8 @@ impl WorkflowAgentContext {
                 date: self.frozen_date.clone(),
                 language: self.frozen_language.clone(),
                 meta_harness_disabled: self.meta_harness_disabled.clone(),
+                meta_harness: self.meta_harness.clone(),
+                runtime_env: self.runtime_env.clone(),
                 beta_flags: self.beta_flags.clone(),
                 external_instructions: self.external_instructions.clone(),
                 environment_prompt: self.environment_prompt.clone(),
@@ -156,6 +150,13 @@ impl WorkflowAgentContext {
             }
         }
     }
+}
+
+/// 单次 workflow run 启动时定格的完整冻结视图。
+#[derive(Clone)]
+struct CapturedRunFrozen {
+    view: crate::agent::workflow::factory::WorkflowFrozenView,
+    from_live: bool,
 }
 
 /// Workflow agent executor — builds and runs v2 stages for workflow agent() calls.
@@ -169,6 +170,8 @@ pub struct WorkflowAgentExecutor {
     execution_limits: parking_lot::RwLock<
         std::collections::HashMap<(String, u64), peri_acp_types::workflow::AgentExecutionLimits>,
     >,
+    /// 按 run_id 定格的冻结视图；`forget_run` 随 run 结束回收。
+    run_frozen: parking_lot::RwLock<std::collections::HashMap<String, CapturedRunFrozen>>,
 }
 
 impl WorkflowAgentExecutor {
@@ -178,7 +181,27 @@ impl WorkflowAgentExecutor {
             ctx,
             execution_manager: std::sync::OnceLock::new(),
             execution_limits: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            run_frozen: parking_lot::RwLock::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn capture_run_frozen(&self, run_id: &str) -> CapturedRunFrozen {
+        let live_snapshot = self.ctx.live_frozen.as_ref().and_then(|live| live.get());
+        let captured = CapturedRunFrozen {
+            from_live: live_snapshot.is_some(),
+            view: self.ctx.frozen_view(live_snapshot.as_ref()),
+        };
+        self.run_frozen
+            .write()
+            .insert(run_id.to_owned(), captured.clone());
+        captured
+    }
+
+    fn run_frozen_for(&self, run_id: &str) -> CapturedRunFrozen {
+        if let Some(captured) = self.run_frozen.read().get(run_id) {
+            return captured.clone();
+        }
+        self.capture_run_frozen(run_id)
     }
 
     fn record_execution_limits(
@@ -237,7 +260,7 @@ pub fn create_default_executor(
         frozen_language: None,
         progress_tx: None,
         subagent_ctx_builder: None,
-        agent_prompt_builder: Arc::new(|_, _, _, _, _| String::new()),
+        agent_prompt_builder: Arc::new(|_, _, _, _| String::new()),
         model_factory,
         middleware_factory,
         system_prompt_fallback,
@@ -245,6 +268,8 @@ pub fn create_default_executor(
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: std::collections::HashSet::new(),
+        meta_harness: peri_acp_types::meta_harness::MetaHarnessState::default(),
+        runtime_env: None,
         live_frozen: None,
     }))
 }
@@ -304,9 +329,11 @@ impl WorkflowAgentExecutor {
             "Workflow agent: starting execution"
         );
 
-        // 单次 run 启动时定格最新已发布快照；运行中的旧 workflow 不随父会话刷新变化。
-        let live_snapshot = self.ctx.live_frozen.as_ref().and_then(|live| live.get());
-        let frozen = self.ctx.frozen_view(live_snapshot.as_ref());
+        // 每个 workflow run 启动时定格一份完整冻结视图；同一 run 内后续 agent()
+        // 调用复用，父会话刷新不会改变已有 run 的渲染输入。
+        let captured = self.run_frozen_for(&params.run_id);
+        let from_live = captured.from_live;
+        let frozen = captured.view;
 
         // 重试会复用 `(run_id, agent_id)`：上一轮解析的上限与用量不得挂到本次
         // attempt 上（例如重试在进入循环前就失败）。
@@ -450,16 +477,15 @@ impl WorkflowAgentExecutor {
         let skill_access = SkillToolAccess::from_tools(tools.iter().map(Box::as_ref));
         let system_prompt = select_workflow_system_prompt(
             agent_definition.as_ref(),
-            if live_snapshot.is_some() {
+            if from_live {
                 None
             } else {
                 self.ctx.system_prompt.as_deref()
             },
             &self.ctx.agent_prompt_builder,
             &self.ctx.system_prompt_fallback,
+            &frozen,
             &self.ctx.cwd,
-            frozen.date.as_deref(),
-            frozen.language.as_deref(),
             skill_access,
         );
 
@@ -792,6 +818,10 @@ impl AgentExecutor for WorkflowAgentExecutor {
         }
     }
 
+    fn begin_run(&self, run_id: &str) {
+        self.capture_run_frozen(run_id);
+    }
+
     async fn execute(&self, params: AgentRunParams) -> AgentRunResult {
         self.run_execution(params, Vec::new()).await
     }
@@ -819,6 +849,7 @@ impl AgentExecutor for WorkflowAgentExecutor {
         self.execution_limits
             .write()
             .retain(|(run, _), _| run != run_id);
+        self.run_frozen.write().remove(run_id);
     }
 }
 

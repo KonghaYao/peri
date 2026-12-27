@@ -50,13 +50,6 @@ pub(super) async fn spawn_subagent_impl(
     parent: Option<&Arc<Session>>,
     config: SubagentSpawnConfig,
 ) -> Result<SubagentSpawned, Box<dyn std::error::Error + Send + Sync>> {
-    let parent_frozen = parent.map(|p| p.effective_frozen());
-    if parent_frozen
-        .as_ref()
-        .is_some_and(|frozen| frozen.legacy_embedded_instructions)
-    {
-        return Err("V1 frozen prompt contains embedded external instructions; create a new session before spawning a subagent".into());
-    }
     // 解构 config：字段分散使用，避免部分 move 后整体借用冲突
     let SubagentSpawnConfig {
         agent_name,
@@ -115,20 +108,49 @@ pub(super) async fn spawn_subagent_impl(
         on_bg_complete.as_ref(),
         parent_thread_id.clone(),
     );
-    let frozen_claude_md = parent_frozen
+    // 3.1 父快照一次性读取：持久化路径以直接父线程已保存字节为准，并用同一份字节
+    // 解码内存字段，保证 child 内存快照与落库字节同一代；无持久化路径才读父会话
+    // 当前热态快照。后续字段全部由此派生，不再各自独立读取。
+    let persisted_parent_frozen =
+        if let (Some(store), Some(parent_id)) = (&session_resources, &parent_thread_id) {
+            Some(store.load_frozen_state(parent_id).await?)
+        } else {
+            None
+        };
+    let decoder = parent
+        .and_then(|session| session.subagent_host())
+        .and_then(|host| host.frozen_decoder.clone());
+    let parent_snapshot = match (&persisted_parent_frozen, decoder) {
+        (Some(peri_acp_types::session_resources::FrozenState::Present(bytes)), Some(decoder)) => {
+            Some(decoder.decode(bytes.as_str()).map_err(|error| {
+                format!("spawn_subagent: parent frozen snapshot is invalid: {error}")
+            })?)
+        }
+        _ => parent.map(|session| session.effective_frozen_snapshot()),
+    };
+    if parent_snapshot
         .as_ref()
-        .map(|frozen| frozen.claude_md.to_string())
+        .is_some_and(|snapshot| snapshot.v2_frozen().legacy_embedded_instructions)
+    {
+        return Err("V1 frozen prompt contains embedded external instructions; create a new session before spawning a subagent".into());
+    }
+    let frozen_claude_md = parent_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.v2_frozen().claude_md.to_string())
         .or(frozen_claude_md_cfg);
-    let frozen_skill_summary = parent_frozen
+    let frozen_skill_summary = parent_snapshot
         .as_ref()
-        .map(|frozen| frozen.skill_summary.to_string())
+        .map(|snapshot| snapshot.v2_frozen().skill_summary.to_string())
         .or(frozen_skill_summary_cfg);
-    let frozen_date = parent_frozen
+    let frozen_date = parent_snapshot
         .as_ref()
-        .map(|frozen| frozen.date.to_string())
+        .map(|snapshot| snapshot.v2_frozen().date.to_string())
         .or(frozen_date_cfg);
-    let frozen_claude_local_md = match parent.and_then(|session| session.effective_local_md()) {
-        Some(local) => local.map(|body| body.to_string()),
+    let frozen_claude_local_md = match parent_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.claude_local_md().map(str::to_string))
+    {
+        Some(local) => local,
         None => frozen_claude_local_md_cfg,
     };
 
@@ -147,12 +169,9 @@ pub(super) async fn spawn_subagent_impl(
         false
     };
     if let Some(parent) = parent.filter(|_| parent_is_child) {
+        let identity = parent.effective_frozen().system_prompt;
         let transcript = parent.transcript();
         let transcript = transcript.read();
-        let identity = parent_frozen
-            .as_ref()
-            .map(|frozen| frozen.system_prompt.as_ref())
-            .unwrap_or_default();
         if !identity.is_empty() {
             let identity_id = transcript
                 .entries()
@@ -160,7 +179,8 @@ pub(super) async fn spawn_subagent_impl(
                 .skip(transcript.ancestor_len())
                 .filter_map(|entry| entry.as_message())
                 .find(|message| {
-                    matches!(message, BaseMessage::System { .. }) && message.content() == identity
+                    matches!(message, BaseMessage::System { .. })
+                        && message.content() == identity.as_ref()
                 })
                 .map(BaseMessage::id);
             if let Some(identity_id) = identity_id {
@@ -196,7 +216,7 @@ pub(super) async fn spawn_subagent_impl(
             // 继承来源是一次**一致快照**：canonical payload（含 reminder）与 flags 同一次
             // 读取。正文只取父会话当前有效条目——已排除正文不再是继承来源。
             let snapshot = store.load_active_snapshot(parent_id).await?;
-            parent_facts = Some((snapshot.meta, snapshot.binding, snapshot.frozen));
+            parent_facts = Some((snapshot.meta, snapshot.binding));
             let mut canonical = snapshot
                 .inherited
                 .payloads
@@ -269,12 +289,11 @@ pub(super) async fn spawn_subagent_impl(
             .clone()
             .ok_or("spawn_subagent: 持久化 child 需要 parent thread id（无父会话则无继承来源）")?;
         // 命名子任务不继承父消息，不能为每个并发任务重读图文历史。fork 复用继承时的快照。
-        let (meta, binding, frozen) = match parent_facts {
+        let (meta, binding) = match parent_facts {
             Some(facts) => facts,
             None => (
                 store.load_session_meta(&parent_id).await?,
                 store.load_session_binding(&parent_id).await?,
-                store.load_frozen_state(&parent_id).await?,
             ),
         };
         let binding = match binding {
@@ -287,9 +306,10 @@ pub(super) async fn spawn_subagent_impl(
             }
         };
         // child frozen 取直接父线程的**已持久化**字节，不重扫目录、不按当前日期重冻；
-        // 门面会再校验它与直接父会话已保存快照逐字节相同。
-        let frozen = match frozen {
-            peri_acp_types::session_resources::FrozenState::Present(bytes) => bytes,
+        // 与内存 child 字段共用 3.1 读取的同一份字节，门面会再校验它与直接父会话
+        // 已保存快照逐字节相同。
+        let frozen = match persisted_parent_frozen {
+            Some(peri_acp_types::session_resources::FrozenState::Present(bytes)) => bytes,
             other => {
                 return Err(format!(
                     "spawn_subagent: parent session {parent_id} has no persisted frozen snapshot ({other:?})"
@@ -342,7 +362,7 @@ pub(super) async fn spawn_subagent_impl(
     //    投影字节（定义型带 overrides / fork 无 overrides）——不复制父字节；
     //    注入 prompt 留在本函数，不进 helper（D1）
     let frozen = crate::session::subagent::factory::context::inherited_frozen_context(
-        parent_frozen.as_ref(),
+        parent_snapshot.as_ref(),
         system_prompt.as_deref(),
         frozen_claude_md.as_deref(),
         frozen_skill_summary.as_deref(),

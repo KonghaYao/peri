@@ -185,22 +185,20 @@ pub(crate) fn select_workflow_system_prompt(
     frozen_default: Option<&str>,
     agent_prompt_builder: &crate::agent::workflow::factory::WorkflowAgentPromptBuilder,
     fallback: &crate::agent::workflow::factory::WorkflowSystemPromptFallback,
+    frozen: &crate::agent::workflow::factory::WorkflowFrozenView,
     cwd: &str,
-    date: Option<&str>,
-    language: Option<&str>,
     skill_access: SkillToolAccess,
 ) -> String {
     match definition {
         Some(definition) => agent_prompt_builder(
             definition.prompt_overrides.as_ref(),
+            frozen,
             cwd,
-            date,
-            language,
             skill_access,
         ),
         None => frozen_default
             .filter(|_| skill_access == SkillToolAccess::Full)
             .map(str::to_owned)
-            .unwrap_or_else(|| fallback(cwd, date, language, skill_access)),
+            .unwrap_or_else(|| fallback(frozen, cwd, skill_access)),
     }
 }

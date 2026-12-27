@@ -11,6 +11,7 @@ use peri_agent::agent::profile::ExecutionProfile;
 use peri_agent::agent::workflow;
 use peri_agent::agent::workflow::WorkflowAgentContext;
 use peri_agent::agent::workflow::WorkflowAgentPromptBuilder;
+use peri_agent::agent::workflow::WorkflowFrozenView;
 use peri_agent::agent::workflow::WorkflowModel;
 use peri_agent::agent::workflow::WorkflowModelFactory;
 use peri_agent::agent::workflow::WorkflowSystemPromptFallback;
@@ -95,41 +96,28 @@ pub(crate) fn build_workflow_forwarder_launcher() -> ForwarderLauncherFn {
 /// 声明；不再按执行类型硬编码过滤 10_hitl。H3：运行环境只消费冻结快照。
 pub(crate) fn build_workflow_system_prompt_fallback(
     agent_catalog: Arc<dyn AgentCatalogPort>,
-    meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
-    capabilities: peri_acp_types::meta_harness::AssemblyPlan,
-    frozen_runtime_env: Option<peri_acp_types::frozen::FrozenRuntimeEnv>,
-    live_frozen: Option<peri_agent::session::exec::executor::LiveFrozenSnapshot>,
 ) -> WorkflowSystemPromptFallback {
-    Arc::new(
-        move |cwd: &str, frozen_date: Option<&str>, frozen_language: Option<&str>, skill_access| {
-            let live = live_frozen.as_ref().and_then(|live| live.get());
-            let current = live.as_ref().map(|snapshot| snapshot.v2_frozen());
-            let meta_harness = current
-                .map(|frozen| &frozen.meta_harness)
-                .unwrap_or(&meta_harness);
-            let frozen_runtime_env = match current {
-                Some(frozen) => frozen.runtime_env.clone(),
-                None => frozen_runtime_env.clone(),
-            };
-            // C2：收集结果 = 能力事实驱动（冻结 disabled 集合 + 冻结语言）。
-            let template = crate::session::derived_prompt_template(
-                meta_harness,
-                None,
-                frozen_language,
-                &capabilities,
-                skill_access,
-            );
-            let date = frozen_date.map(str::to_string).unwrap_or_else(|| {
-                peri_time::calendar_date(
-                    peri_time::now_wall(),
-                    peri_time::CalendarConvention::deployment_default(),
-                )
-                .to_string()
-            });
-            let env = crate::prompt::PromptEnv::frozen(cwd, &date, frozen_runtime_env.as_ref());
-            template.render(&env, agent_catalog.as_ref())
-        },
-    )
+    Arc::new(move |frozen: &WorkflowFrozenView, cwd, skill_access| {
+        let capabilities =
+            workflow_capabilities(&frozen.meta_harness.disabled_middlewares, false, false);
+        // C2：收集结果 = 能力事实驱动（冻结 disabled 集合 + 冻结语言）。
+        let template = crate::session::derived_prompt_template(
+            &frozen.meta_harness,
+            None,
+            frozen.language.as_deref(),
+            &capabilities,
+            skill_access,
+        );
+        let date = frozen.date.clone().unwrap_or_else(|| {
+            peri_time::calendar_date(
+                peri_time::now_wall(),
+                peri_time::CalendarConvention::deployment_default(),
+            )
+            .to_string()
+        });
+        let env = crate::prompt::PromptEnv::frozen(cwd, &date, frozen.runtime_env.as_ref());
+        template.render(&env, agent_catalog.as_ref())
+    })
 }
 
 /// workflow `agentType` 指定时的 subagent prompt 渲染器。
@@ -142,45 +130,33 @@ pub(crate) fn build_workflow_system_prompt_fallback(
 /// 能力事实（H2，含权限有效模式），`frozen_runtime_env` 为冻结运行环境（H3）。
 pub(crate) fn build_workflow_agent_prompt_builder(
     agent_catalog: Arc<dyn AgentCatalogPort>,
-    meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
-    capabilities: peri_acp_types::meta_harness::AssemblyPlan,
-    frozen_runtime_env: Option<peri_acp_types::frozen::FrozenRuntimeEnv>,
-    live_frozen: Option<peri_agent::session::exec::executor::LiveFrozenSnapshot>,
 ) -> WorkflowAgentPromptBuilder {
     Arc::new(
         move |overrides: Option<&AgentOverrides>,
+              frozen: &WorkflowFrozenView,
               cwd,
-              frozen_date,
-              frozen_language,
               skill_access| {
-            let live = live_frozen.as_ref().and_then(|live| live.get());
-            let current = live.as_ref().map(|snapshot| snapshot.v2_frozen());
-            let meta_harness = current
-                .map(|frozen| &frozen.meta_harness)
-                .unwrap_or(&meta_harness);
-            let frozen_runtime_env = match current {
-                Some(frozen) => frozen.runtime_env.clone(),
-                None => frozen_runtime_env.clone(),
-            };
+            let capabilities =
+                workflow_capabilities(&frozen.meta_harness.disabled_middlewares, false, false);
             // C2：收集结果 = 能力事实驱动（冻结 disabled 集合 + overrides +
             // 冻结语言驱动；persona 段内容依赖 overrides，调用期计算）。
             // H2：不再按执行类型硬编码排除 10_hitl——审批有效性由能力事实
             // （PermissionMiddleware 有效模式）决定。
             let template = crate::session::derived_prompt_template(
-                meta_harness,
+                &frozen.meta_harness,
                 overrides,
-                frozen_language,
+                frozen.language.as_deref(),
                 &capabilities,
                 skill_access,
             );
-            let date = frozen_date.map(str::to_string).unwrap_or_else(|| {
+            let date = frozen.date.clone().unwrap_or_else(|| {
                 peri_time::calendar_date(
                     peri_time::now_wall(),
                     peri_time::CalendarConvention::deployment_default(),
                 )
                 .to_string()
             });
-            let env = crate::prompt::PromptEnv::frozen(cwd, &date, frozen_runtime_env.as_ref());
+            let env = crate::prompt::PromptEnv::frozen(cwd, &date, frozen.runtime_env.as_ref());
             template.render(&env, agent_catalog.as_ref())
         },
     )
@@ -289,26 +265,14 @@ pub(crate) fn create_session_executor(
         frozen_language: frozen_data.language().map(|s| s.to_string()),
         progress_tx,
         subagent_ctx_builder: None,
-        agent_prompt_builder: build_workflow_agent_prompt_builder(
-            Arc::clone(&agent_catalog),
-            frozen_data.meta_harness().clone(),
-            workflow_capabilities,
-            frozen_data.runtime_env().cloned(),
-            Some(live_frozen.clone()),
-        ),
+        agent_prompt_builder: build_workflow_agent_prompt_builder(Arc::clone(&agent_catalog)),
         model_factory: build_model_factory(
             &cfg.provider,
             &cfg.peri_config,
             cfg.model_transport_route.clone(),
         ),
         middleware_factory: Arc::clone(&cfg.workflow_middleware_factory),
-        system_prompt_fallback: build_workflow_system_prompt_fallback(
-            agent_catalog,
-            frozen_data.meta_harness().clone(),
-            workflow_capabilities,
-            frozen_data.runtime_env().cloned(),
-            Some(live_frozen.clone()),
-        ),
+        system_prompt_fallback: build_workflow_system_prompt_fallback(agent_catalog),
         forwarder_launcher: build_workflow_forwarder_launcher(),
         // Langfuse 观测：与迁移前一致（调用点均传 None，workflow agent 路径
         // 未启用遥测；注入面预留，未来接线经 LangfuseHooks 构造）。
@@ -317,6 +281,8 @@ pub(crate) fn create_session_executor(
         // MetaHarness：装配期关闭集合（源自同一冻结数据，与段落覆盖同源——
         // 设计 §2.5，禁止重读配置）。
         meta_harness_disabled: frozen_data.meta_harness().disabled_middlewares.clone(),
+        meta_harness: frozen_data.meta_harness().clone(),
+        runtime_env: frozen_data.runtime_env().cloned(),
         live_frozen: Some(live_frozen),
     })
 }

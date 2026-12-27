@@ -184,14 +184,14 @@ pub(super) fn workflow_context(
         frozen_language: None,
         progress_tx: None,
         subagent_ctx_builder: None,
-        agent_prompt_builder: Arc::new(|_, _, _, _, _| String::new()),
+        agent_prompt_builder: Arc::new(|_, _, _, _| String::new()),
         model_factory: Arc::new(move |_, _, _| crate::agent::workflow::WorkflowModel {
             model: Arc::clone(&model),
             model_name: "workflow-test".into(),
             tier: None,
         }),
         middleware_factory: Arc::new(NoopFactory(None)),
-        system_prompt_fallback: Arc::new(|_, _, _, _| "fallback".into()),
+        system_prompt_fallback: Arc::new(|_, _, _| "fallback".into()),
         forwarder_launcher: Arc::new(|mut handles, _session_id, _on_event| {
             tokio::spawn(async move {
                 loop {
@@ -207,6 +207,8 @@ pub(super) fn workflow_context(
         langfuse_hooks: None,
         langfuse_event_handler: None,
         meta_harness_disabled: Default::default(),
+        meta_harness: Default::default(),
+        runtime_env: None,
         live_frozen: None,
     }
 }
@@ -921,6 +923,16 @@ async fn workflow_run_reads_live_frozen_snapshot_at_start() {
     ctx.frozen_skill_summary = Some("OLD_SKILLS".into());
     ctx.frozen_date = Some("1999-12-30".into());
     ctx.meta_harness_disabled = ["OldSlot".to_string()].into();
+    ctx.meta_harness = peri_acp_types::meta_harness::MetaHarnessState {
+        section_overrides: [("07_runtime".to_owned(), Arc::from("OLD_SECTION"))].into(),
+        disabled_middlewares: ["OldSlot".to_string()].into(),
+        ..Default::default()
+    };
+    ctx.runtime_env = Some(peri_acp_types::frozen::FrozenRuntimeEnv {
+        platform: "old-platform".into(),
+        os_version: "old".into(),
+        is_git_repo: false,
+    });
     ctx.middleware_factory = Arc::new(RecordingFrozenFactory {
         views: Arc::clone(&views),
     });
@@ -936,6 +948,21 @@ async fn workflow_run_reads_live_frozen_snapshot_at_start() {
         assert_eq!(views[0].claude_md.as_deref(), Some("OLD_CLAUDE"));
         assert_eq!(views[0].skill_summary.as_deref(), Some("OLD_SKILLS"));
         assert_eq!(views[0].date.as_deref(), Some("1999-12-30"));
+        assert_eq!(
+            views[0]
+                .meta_harness
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref),
+            Some("OLD_SECTION")
+        );
+        assert_eq!(
+            views[0]
+                .runtime_env
+                .as_ref()
+                .map(|env| env.platform.as_str()),
+            Some("old-platform")
+        );
     }
 
     let next = FrozenSessionData::from_frozen_parts(
@@ -945,9 +972,15 @@ async fn workflow_run_reads_live_frozen_snapshot_at_start() {
             .skill_summary("NEW_SKILLS")
             .date("2026-12-27")
             .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                section_overrides: [("07_runtime".to_owned(), Arc::from("NEW_SECTION"))].into(),
                 disabled_middlewares: ["NewSlot".to_string()].into(),
                 ..Default::default()
             })
+            .runtime_env(Some(peri_acp_types::frozen::FrozenRuntimeEnv {
+                platform: "new-platform".into(),
+                os_version: "new".into(),
+                is_git_repo: true,
+            }))
             .build(),
         Some(Arc::from("NEW_LOCAL")),
     );
@@ -957,7 +990,9 @@ async fn workflow_run_reads_live_frozen_snapshot_at_start() {
         .unwrap();
     live.set(next);
 
-    let second = executor.execute(params()).await;
+    let mut second_params = params();
+    second_params.run_id = "workflow-settle-run-2".into();
+    let second = executor.execute(second_params).await;
     assert!(matches!(second, AgentRunResult::Ok { .. }), "{second:?}");
     {
         let views = views.lock().unwrap();
@@ -969,6 +1004,21 @@ async fn workflow_run_reads_live_frozen_snapshot_at_start() {
         assert_eq!(current.date.as_deref(), Some("2026-12-27"));
         assert!(current.meta_harness_disabled.contains("NewSlot"));
         assert!(!current.meta_harness_disabled.contains("OldSlot"));
+        assert_eq!(
+            current
+                .meta_harness
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref),
+            Some("NEW_SECTION")
+        );
+        assert_eq!(
+            current
+                .runtime_env
+                .as_ref()
+                .map(|env| env.platform.as_str()),
+            Some("new-platform")
+        );
     }
     let children = store.list_children(&parent).await.unwrap();
     assert_eq!(children.len(), 2);
@@ -985,5 +1035,326 @@ async fn workflow_run_reads_live_frozen_snapshot_at_start() {
     assert_eq!(
         stored, expected,
         "each workflow child must persist the direct parent snapshot current at its run"
+    );
+}
+
+/// [回归测试] 同一 workflow run 的后续 agent 执行保留启动时视图；新 run 才读取新快照。
+#[tokio::test]
+async fn workflow_run_keeps_start_frozen_view_across_agents() {
+    use crate::session::exec::executor::{FrozenSessionData, LiveFrozenSnapshot};
+    use crate::session::test_resources::mock::MockSessionResources;
+
+    let resources = MockSessionResources::new();
+    resources.register_bound_session(PARENT, CWD);
+    let views = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let old_harness = peri_acp_types::meta_harness::MetaHarnessState {
+        section_overrides: [("07_runtime".to_owned(), Arc::from("OLD_SECTION"))].into(),
+        ..Default::default()
+    };
+    let old_env = peri_acp_types::frozen::FrozenRuntimeEnv {
+        platform: "old-platform".into(),
+        os_version: "old".into(),
+        is_git_repo: false,
+    };
+    let mut ctx = workflow_context(
+        CWD.into(),
+        Arc::clone(&resources) as Arc<dyn SessionResources>,
+        Arc::new(DoneModel),
+    );
+    ctx.meta_harness = old_harness.clone();
+    ctx.runtime_env = Some(old_env.clone());
+    ctx.middleware_factory = Arc::new(RecordingFrozenFactory {
+        views: Arc::clone(&views),
+    });
+    let live = LiveFrozenSnapshot::default();
+    live.set(FrozenSessionData::from_frozen_parts(
+        crate::session::FrozenContext::builder()
+            .claude_md("OLD_CLAUDE")
+            .meta_harness(old_harness)
+            .runtime_env(Some(old_env))
+            .build(),
+        None,
+    ));
+    ctx.live_frozen = Some(live.clone());
+    let executor = crate::agent::workflow::WorkflowAgentExecutor::new(ctx);
+
+    executor.begin_run("run-1");
+    live.set(FrozenSessionData::from_frozen_parts(
+        crate::session::FrozenContext::builder()
+            .claude_md("NEW_CLAUDE")
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                section_overrides: [("07_runtime".to_owned(), Arc::from("NEW_SECTION"))].into(),
+                ..Default::default()
+            })
+            .runtime_env(Some(peri_acp_types::frozen::FrozenRuntimeEnv {
+                platform: "new-platform".into(),
+                os_version: "new".into(),
+                is_git_repo: true,
+            }))
+            .build(),
+        None,
+    ));
+
+    for _ in 0..2 {
+        let mut same_run = params();
+        same_run.run_id = "run-1".into();
+        let result = executor.execute(same_run).await;
+        assert!(matches!(result, AgentRunResult::Ok { .. }), "{result:?}");
+    }
+    {
+        let views = views.lock().unwrap();
+        assert_eq!(views.len(), 2);
+        for view in views.iter() {
+            assert_eq!(view.claude_md.as_deref(), Some("OLD_CLAUDE"));
+            assert_eq!(
+                view.meta_harness
+                    .section_overrides
+                    .get("07_runtime")
+                    .map(AsRef::as_ref),
+                Some("OLD_SECTION")
+            );
+            assert_eq!(
+                view.runtime_env.as_ref().map(|env| env.platform.as_str()),
+                Some("old-platform")
+            );
+        }
+    }
+
+    let mut next_run = params();
+    next_run.run_id = "run-2".into();
+    let result = executor.execute(next_run).await;
+    assert!(matches!(result, AgentRunResult::Ok { .. }), "{result:?}");
+    {
+        let views = views.lock().unwrap();
+        assert_eq!(views.len(), 3);
+        let current = &views[2];
+        assert_eq!(current.claude_md.as_deref(), Some("NEW_CLAUDE"));
+        assert_eq!(
+            current
+                .meta_harness
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref),
+            Some("NEW_SECTION")
+        );
+        assert_eq!(
+            current
+                .runtime_env
+                .as_ref()
+                .map(|env| env.platform.as_str()),
+            Some("new-platform")
+        );
+    }
+    executor.forget_run("run-1");
+    executor.forget_run("run-2");
+}
+
+struct RefreshingDefinitionFactory {
+    live: crate::session::exec::executor::LiveFrozenSnapshot,
+    next: crate::session::exec::executor::FrozenSessionData,
+    views: Arc<std::sync::Mutex<Vec<crate::agent::workflow::WorkflowFrozenView>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::agent::workflow::WorkflowAgentFactory for RefreshingDefinitionFactory {
+    async fn resolve_agent_definition(
+        &self,
+        _agent_type: &str,
+        _cwd: &str,
+    ) -> Result<crate::agent::workflow::WorkflowAgentDefinition, String> {
+        // 模拟 run 捕获视图后、prompt 渲染前父会话完成刷新。
+        self.live.set(self.next.clone());
+        Ok(crate::agent::workflow::WorkflowAgentDefinition::default())
+    }
+
+    fn build_tools(
+        &self,
+        _cwd: &str,
+        _disabled: &std::collections::HashSet<String>,
+        _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
+        _mcp_skill_registry: Option<Arc<peri_acp_types::mcp_skills::McpSkillRegistry>>,
+    ) -> Vec<Box<dyn crate::tools::BaseTool>> {
+        Vec::new()
+    }
+
+    fn build_middlewares(
+        &self,
+        _ctx: &WorkflowAgentContext,
+        frozen: &crate::agent::workflow::WorkflowFrozenView,
+        _model_name: &str,
+        _skill_names: &[String],
+        _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
+    ) -> Vec<Box<dyn crate::middleware::r#trait::Middleware>> {
+        self.views.lock().unwrap().push(frozen.clone());
+        Vec::new()
+    }
+
+    fn build_tool_resolver(&self) -> Arc<dyn crate::tools::ToolInvocationResolver> {
+        Arc::new(crate::tools::DirectToolInvocationResolver)
+    }
+}
+
+/// [回归测试] P2：run 启动后父会话刷新完成时，prompt fallback/builder 与中间件
+/// 仍只消费 run 启动时捕获的完整快照（meta_harness/runtime_env/date 同代）。
+#[tokio::test]
+async fn workflow_prompt_rendering_stays_on_run_start_snapshot_during_parent_refresh() {
+    use crate::agent::workflow::{WorkflowAgentPromptBuilder, WorkflowSystemPromptFallback};
+    use crate::session::exec::executor::{FrozenSessionData, LiveFrozenSnapshot};
+    use crate::session::test_resources::mock::MockSessionResources;
+
+    let resources = MockSessionResources::new();
+    resources.register_bound_session(PARENT, CWD);
+    let old_env = peri_acp_types::frozen::FrozenRuntimeEnv {
+        platform: "old-platform".into(),
+        os_version: "old".into(),
+        is_git_repo: false,
+    };
+    let old_snapshot = FrozenSessionData::from_frozen_parts(
+        crate::session::FrozenContext::builder()
+            .system_prompt("OLD_SYSTEM")
+            .claude_md("OLD_CLAUDE")
+            .date("1999-12-30")
+            .language(Some("zh-CN"))
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                section_overrides: [("07_runtime".to_owned(), Arc::from("OLD_SECTION"))].into(),
+                disabled_middlewares: ["OldSlot".to_string()].into(),
+                ..Default::default()
+            })
+            .runtime_env(Some(old_env.clone()))
+            .build(),
+        Some(Arc::from("OLD_LOCAL")),
+    );
+    let new_snapshot = FrozenSessionData::from_frozen_parts(
+        crate::session::FrozenContext::builder()
+            .system_prompt("NEW_SYSTEM")
+            .claude_md("NEW_CLAUDE")
+            .date("2026-12-27")
+            .language(Some("ja-JP"))
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                section_overrides: [("07_runtime".to_owned(), Arc::from("NEW_SECTION"))].into(),
+                disabled_middlewares: ["NewSlot".to_string()].into(),
+                ..Default::default()
+            })
+            .runtime_env(Some(peri_acp_types::frozen::FrozenRuntimeEnv {
+                platform: "new-platform".into(),
+                os_version: "new".into(),
+                is_git_repo: true,
+            }))
+            .build(),
+        Some(Arc::from("NEW_LOCAL")),
+    );
+    let live = LiveFrozenSnapshot::default();
+    live.set(old_snapshot.clone());
+    let views = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rendered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rendered_for_builder = Arc::clone(&rendered);
+    let builder: WorkflowAgentPromptBuilder = Arc::new(move |_, frozen, _, _| {
+        let text = format!(
+            "BUILDER|{}|{}|{}|{}",
+            frozen.date.clone().unwrap_or_default(),
+            frozen
+                .meta_harness
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref)
+                .unwrap_or_default(),
+            frozen
+                .runtime_env
+                .as_ref()
+                .map(|env| env.platform.as_str())
+                .unwrap_or_default(),
+            frozen.claude_md.clone().unwrap_or_default(),
+        );
+        rendered_for_builder.lock().unwrap().push(text.clone());
+        text
+    });
+    let rendered_for_fallback = Arc::clone(&rendered);
+    let fallback: WorkflowSystemPromptFallback = Arc::new(move |frozen, _, _| {
+        let text = format!(
+            "FALLBACK|{}|{}|{}|{}",
+            frozen.date.clone().unwrap_or_default(),
+            frozen
+                .meta_harness
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref)
+                .unwrap_or_default(),
+            frozen
+                .runtime_env
+                .as_ref()
+                .map(|env| env.platform.as_str())
+                .unwrap_or_default(),
+            frozen.claude_md.clone().unwrap_or_default(),
+        );
+        rendered_for_fallback.lock().unwrap().push(text.clone());
+        text
+    });
+
+    let mut ctx = workflow_context(
+        CWD.into(),
+        Arc::clone(&resources) as Arc<dyn SessionResources>,
+        Arc::new(DoneModel),
+    );
+    ctx.system_prompt = None;
+    ctx.meta_harness = old_snapshot.v2_frozen().meta_harness.clone();
+    ctx.frozen_date = Some("1999-12-30".into());
+    ctx.frozen_language = Some("zh-CN".into());
+    ctx.frozen_claude_md = Some("OLD_CLAUDE".into());
+    ctx.runtime_env = Some(old_env);
+    ctx.live_frozen = Some(live.clone());
+    ctx.agent_prompt_builder = builder;
+    ctx.system_prompt_fallback = fallback;
+    ctx.middleware_factory = Arc::new(RefreshingDefinitionFactory {
+        live: live.clone(),
+        next: new_snapshot,
+        views: Arc::clone(&views),
+    });
+    let executor = crate::agent::workflow::WorkflowAgentExecutor::new(ctx);
+    executor.begin_run("concurrent-run");
+
+    let mut builder_run = params();
+    builder_run.run_id = "concurrent-run".into();
+    builder_run.agent_type = Some("custom".into());
+    let result = executor.execute(builder_run).await;
+    assert!(matches!(result, AgentRunResult::Ok { .. }), "{result:?}");
+    assert_eq!(
+        live.get().unwrap().claude_md(),
+        Some("NEW_CLAUDE"),
+        "parent refresh completed after run start"
+    );
+    {
+        let rendered = rendered.lock().unwrap();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(
+            rendered[0],
+            "BUILDER|1999-12-30|OLD_SECTION|old-platform|OLD_CLAUDE"
+        );
+        let views = views.lock().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(
+            views[0]
+                .meta_harness
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref),
+            Some("OLD_SECTION")
+        );
+        assert_eq!(
+            views[0]
+                .runtime_env
+                .as_ref()
+                .map(|env| env.platform.as_str()),
+            Some("old-platform")
+        );
+    }
+
+    let mut fallback_run = params();
+    fallback_run.run_id = "fallback-run".into();
+    let result = executor.execute(fallback_run).await;
+    assert!(matches!(result, AgentRunResult::Ok { .. }), "{result:?}");
+    let rendered = rendered.lock().unwrap();
+    assert_eq!(
+        rendered.last().map(String::as_str),
+        Some("FALLBACK|2026-12-27|NEW_SECTION|new-platform|NEW_CLAUDE")
     );
 }

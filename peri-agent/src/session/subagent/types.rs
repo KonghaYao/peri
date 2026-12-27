@@ -262,6 +262,17 @@ impl std::fmt::Debug for SubagentChainContext {
     }
 }
 
+/// Decode persisted frozen snapshot bytes into runtime frozen data.
+///
+/// Snapshot format and validation belong to the host; the agent layer only
+/// consumes the decoded value so it does not depend on `peri-acp`.
+pub trait FrozenSnapshotDecoder: Send + Sync {
+    fn decode(
+        &self,
+        raw: &str,
+    ) -> Result<crate::session::exec::executor::FrozenSessionData, String>;
+}
+
 /// 子 agent 中间件链装配器：由中间件层提供实现。
 ///
 /// 链序（AgentsMd→Skills→\[SkillPreload\]→Todo→\[ToolSearch\]）是行为契约，实现方必须保持
@@ -307,9 +318,6 @@ pub struct SubagentHost {
     pub mcp_pool: Option<Arc<dyn peri_acp_types::ports::McpPoolPort>>,
     /// 会话资源门面（生产路径非 None；None 仅测试/遗留路径，跳过落库）
     pub session_resources: Option<Arc<dyn SessionResources>>,
-    /// 已持久化冻结快照解码端口（生产路径由 ACP stage 装配注入；恢复已有 child
-    /// 时解码其自身已保存快照，避免误用父会话刷新后的当前快照）
-    pub frozen_snapshot_decoder: Option<crate::session::factory::FrozenSnapshotDecoder>,
     /// 后台任务管理器（per-session 聚合）
     pub task_manager: Option<Arc<TaskManager>>,
     /// 后台任务完成事件通道（bg pump，独立于主 event pump）
@@ -337,6 +345,8 @@ pub struct SubagentHost {
     pub frozen_skill_summary: Option<Arc<String>>,
     /// 当前 MCP pool 的只读目录来源，由同一 Agent 树共享。
     pub session_mcp_catalog: Option<Arc<dyn peri_acp_types::ports::SessionMcpCatalogPort>>,
+    /// 已持久化冻结快照的解码端口（ACP stage 装配注入；子会话恢复自身快照）。
+    pub frozen_decoder: Option<Arc<dyn FrozenSnapshotDecoder>>,
 }
 
 // ─── spawn 配置与产物 ────────────────────────────────────────────────────────
@@ -689,10 +699,6 @@ impl Debug for SubagentHost {
                 "session_resources_present",
                 &self.session_resources.is_some(),
             )
-            .field(
-                "frozen_snapshot_decoder_present",
-                &self.frozen_snapshot_decoder.is_some(),
-            )
             .field("task_manager_present", &self.task_manager.is_some())
             .field("bg_event_sender_present", &self.bg_event_sender.is_some())
             .field("on_bg_complete_present", &self.on_bg_complete.is_some())
@@ -720,6 +726,7 @@ impl Debug for SubagentHost {
                 "session_mcp_catalog_present",
                 &self.session_mcp_catalog.is_some(),
             )
+            .field("frozen_decoder_present", &self.frozen_decoder.is_some())
             .finish_non_exhaustive()
     }
 }

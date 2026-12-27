@@ -51,10 +51,6 @@ pub(super) async fn resume_subagent_impl(
     parent: Option<&Arc<Session>>,
     config: SubagentResumeConfig,
 ) -> Result<SubagentSpawned, Box<dyn std::error::Error + Send + Sync>> {
-    let parent_frozen = parent.map(|p| p.effective_frozen());
-    let frozen_snapshot_decoder = parent
-        .and_then(|session| session.subagent_host())
-        .and_then(|host| host.frozen_snapshot_decoder.clone());
     // 解构 config（cwd 不用于恢复——cwd 取 meta.cwd，thread 创建时固化）
     let SubagentResumeConfig {
         thread_id,
@@ -183,7 +179,7 @@ pub(super) async fn resume_subagent_impl(
             .load_active_snapshot(&thread_id)
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let frozen = snapshot.frozen;
+        let persisted_frozen = snapshot.frozen;
         let mut inherited = snapshot.inherited;
         let own = snapshot.payloads;
         let ancestor_ids = inherited
@@ -204,7 +200,7 @@ pub(super) async fn resume_subagent_impl(
                 .into_iter()
                 .filter(|(id, _)| own_ids.contains(id)),
         );
-        Ok::<_, anyhow::Error>((inherited, own, frozen))
+        Ok::<_, anyhow::Error>((inherited, own, persisted_frozen))
     }
     .await;
     let (inherited, mut loaded, persisted_frozen) = match restored {
@@ -230,28 +226,41 @@ pub(super) async fn resume_subagent_impl(
     // 2. 恢复已有 child 时保留该 child 自身已保存快照（ARC-FROZEN-001：主会话
     //    Full compact 刷新不影响已有 child）。legacy 无快照或未注入解码端口时
     //    回退到父会话当前快照 / config 回退（与 spawn 的父侧解析一致）。
-    let saved_frozen = match persisted_frozen {
-        FrozenState::Present(bytes) => match frozen_snapshot_decoder.as_ref() {
-            Some(decode) => match decode(bytes.as_str()) {
-                Ok(decoded) => Some(decoded),
-                Err(error) => {
-                    let rollback = claim.rollback().await;
-                    let suffix = rollback.err().map(|e| format!("; {e}")).unwrap_or_default();
-                    return Err(format!(
-                        "resume_subagent: failed to decode saved frozen snapshot for {thread_id}: {error}{suffix}"
-                    )
-                    .into());
+    let saved_snapshot = match persisted_frozen {
+        FrozenState::Present(raw) => {
+            match parent
+                .and_then(|session| session.subagent_host())
+                .and_then(|host| host.frozen_decoder.clone())
+            {
+                Some(decoder) => match decoder.decode(raw.as_str()) {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
+                        let rollback = claim.rollback().await;
+                        let suffix = rollback.err().map(|e| format!("; {e}")).unwrap_or_default();
+                        return Err(format!(
+                            "resume_subagent: failed to decode saved frozen snapshot for {thread_id}: {error}{suffix}"
+                        )
+                        .into());
+                    }
+                },
+                None => {
+                    tracing::warn!(
+                        thread_id = %thread_id,
+                        "resume_subagent: frozen snapshot decoder unavailable; falling back to parent snapshot"
+                    );
+                    None
                 }
-            },
-            None => None,
-        },
+            }
+        }
         FrozenState::LegacyAbsent => None,
     };
-    let resume_frozen = saved_frozen
-        .as_ref()
-        .map(|frozen| frozen.v2_frozen())
-        .or(parent_frozen.as_ref());
-    if resume_frozen.is_some_and(|frozen| frozen.legacy_embedded_instructions) {
+    let fallback_parent = if saved_snapshot.is_none() {
+        parent.map(|session| session.effective_frozen_snapshot())
+    } else {
+        None
+    };
+    let base_snapshot = saved_snapshot.as_ref().or(fallback_parent.as_ref());
+    if base_snapshot.is_some_and(|snapshot| snapshot.v2_frozen().legacy_embedded_instructions) {
         let rollback = claim.rollback().await;
         let suffix = rollback.err().map(|e| format!("; {e}")).unwrap_or_default();
         return Err(format!(
@@ -264,44 +273,23 @@ pub(super) async fn resume_subagent_impl(
     //    绑定身份已在上方与 owning parent 比对相等，工作区一致性随该绑定成立。
     let cwd = meta.cwd.clone();
 
-    // 4. frozen 内容字段随已保存快照；legacy 无快照回退父会话与 config。
-    let (frozen_claude_md, frozen_skill_summary, frozen_date, frozen_claude_local_md) =
-        match &saved_frozen {
-            Some(saved) => {
-                let frozen = saved.v2_frozen();
-                (
-                    Some(frozen.claude_md.to_string()),
-                    Some(frozen.skill_summary.to_string()),
-                    Some(frozen.date.to_string()),
-                    saved.claude_local_md().map(str::to_owned),
-                )
-            }
-            None => {
-                let frozen_claude_md = parent_frozen
-                    .as_ref()
-                    .map(|frozen| frozen.claude_md.to_string())
-                    .or(frozen_claude_md_cfg);
-                let frozen_skill_summary = parent_frozen
-                    .as_ref()
-                    .map(|frozen| frozen.skill_summary.to_string())
-                    .or(frozen_skill_summary_cfg);
-                let frozen_date = parent_frozen
-                    .as_ref()
-                    .map(|frozen| frozen.date.to_string())
-                    .or(frozen_date_cfg);
-                let frozen_claude_local_md =
-                    match parent.and_then(|session| session.effective_local_md()) {
-                        Some(local) => local.map(|body| body.to_string()),
-                        None => frozen_claude_local_md_cfg,
-                    };
-                (
-                    frozen_claude_md,
-                    frozen_skill_summary,
-                    frozen_date,
-                    frozen_claude_local_md,
-                )
-            }
-        };
+    // 4. frozen 内容字段均来自同一份快照（已保存快照优先；无快照回退父会话或 config）。
+    let frozen_claude_md = base_snapshot
+        .map(|snapshot| snapshot.v2_frozen().claude_md.to_string())
+        .or(frozen_claude_md_cfg);
+    let frozen_skill_summary = base_snapshot
+        .map(|snapshot| snapshot.v2_frozen().skill_summary.to_string())
+        .or(frozen_skill_summary_cfg);
+    let frozen_date = base_snapshot
+        .map(|snapshot| snapshot.v2_frozen().date.to_string())
+        .or(frozen_date_cfg);
+    let frozen_claude_local_md = match &saved_snapshot {
+        Some(saved) => saved.claude_local_md().map(str::to_string),
+        None => match parent.and_then(|session| session.effective_local_md()) {
+            Some(local) => local.map(|body| body.to_string()),
+            None => frozen_claude_local_md_cfg,
+        },
+    };
     // Spawn puts the child's identity first in its own persisted history. Only
     // hidden child threads use that convention; legacy/non-child history has no
     // typed identity marker and its first System must remain ordinary history.
@@ -317,7 +305,7 @@ pub(super) async fn resume_subagent_impl(
             &original.content(),
             &cwd,
             original.child_skill_ceiling(),
-            resume_frozen.map(|frozen| &frozen.meta_harness),
+            base_snapshot.map(|snapshot| &snapshot.v2_frozen().meta_harness),
             tool_filter,
         ) {
             Ok((projected, filter)) => (Some(projected), filter),
@@ -333,7 +321,7 @@ pub(super) async fn resume_subagent_impl(
         None => (None, tool_filter),
     };
     let frozen = crate::session::subagent::factory::context::inherited_frozen_context(
-        resume_frozen,
+        base_snapshot,
         effective_identity.as_deref(),
         frozen_claude_md.as_deref(),
         frozen_skill_summary.as_deref(),

@@ -205,8 +205,8 @@ impl Model for FatalModel {
 }
 
 #[cfg(not(windows))]
-struct CapturePromptModel {
-    requests: Arc<Mutex<Vec<ModelRequest>>>,
+pub(super) struct CapturePromptModel {
+    pub(super) requests: Arc<Mutex<Vec<ModelRequest>>>,
 }
 
 #[cfg(not(windows))]
@@ -715,6 +715,7 @@ fn make_sentinel_frozen() -> FrozenSessionData {
     use peri_agent::session::FrozenContext;
 
     let mut meta = MetaHarnessState::default();
+    meta.enabled_sections.insert("01_intro".into());
     meta.section_overrides.insert(
         "01_intro".into(),
         Arc::from("FROZEN_SECTION_OVERRIDE_MARKER"),
@@ -734,7 +735,7 @@ fn make_sentinel_frozen() -> FrozenSessionData {
     )
 }
 
-fn make_stage_request(
+pub(super) fn make_stage_request(
     frozen_session: FrozenSessionData,
     agent_overrides: Option<peri_acp_types::agents::AgentOverrides>,
 ) -> StageBuildRequest {
@@ -761,7 +762,7 @@ impl peri_agent::agent::events::AgentEventHandler for ParityFakeEventHandler {
 }
 
 #[cfg(not(windows))]
-fn system_text(request: &ModelRequest) -> String {
+pub(super) fn system_text(request: &ModelRequest) -> String {
     request.messages[0]
         .text_content()
         .expect("首条必须是 system message")

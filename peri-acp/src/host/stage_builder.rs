@@ -285,10 +285,6 @@ pub(crate) fn build_stage_context(
         provider_fp: ctx.provider_fp.clone(),
         render_system_prompt,
         system_builder,
-        frozen_snapshot_decoder: Some(Arc::new(|raw: &str| {
-            crate::session::frozen_snapshot::decode_frozen_snapshot(raw)
-                .map_err(|error| error.to_string())
-        })),
         langfuse_bridge_factory,
         shared_queue,
         idle_inbox,
@@ -303,6 +299,9 @@ pub(crate) fn build_stage_context(
         // MetaHarness：装配期关闭集合与段落覆盖均从同一 frozen snapshot
         // 派生，禁止回退当轮 SessionContext/config（设计 §2.5）。
         meta_harness_disabled: frozen.meta_harness.disabled_middlewares.clone(),
+        frozen_decoder: Some(Arc::new(
+            crate::session::frozen_snapshot::AcpFrozenSnapshotDecoder,
+        )),
     };
 
     // 调用 peri_agent 正式 stage 装配本体（透传 V2AgentOutput）

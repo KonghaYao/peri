@@ -186,15 +186,17 @@ pub(crate) fn encode_frozen_snapshot(
         })
         .map_err(FrozenSnapshotError::Invalid)
     } else {
+        let enabled_sections: BTreeSet<String> = meta
+            .enabled_sections
+            .iter()
+            .chain(meta.section_overrides.keys())
+            .cloned()
+            .collect();
+        validate_enabled_sections(&enabled_sections)?;
         serde_json::to_string(&FrozenSnapshotEnvelope {
             version: FROZEN_SNAPSHOT_VERSION,
             data: FrozenSnapshotV5 {
-                enabled_sections: meta
-                    .enabled_sections
-                    .iter()
-                    .chain(meta.section_overrides.keys())
-                    .cloned()
-                    .collect(),
+                enabled_sections,
                 previous: FrozenSnapshotV4 {
                     previous: FrozenSnapshotV3 {
                         previous: FrozenSnapshotV2 {
@@ -228,9 +230,10 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
     let mut enabled_sections = None;
     if version == 5 {
         validate_v5_required_fields(&value)?;
-        enabled_sections = Some(serde_json::from_value::<HashSet<String>>(
-            value["data"]["enabled_sections"].clone(),
-        )?);
+        let sections =
+            serde_json::from_value::<HashSet<String>>(value["data"]["enabled_sections"].clone())?;
+        validate_enabled_sections(&sections)?;
+        enabled_sections = Some(sections);
     }
     let (data, external_instructions, legacy_embedded_instructions, environment_prompt, mode) =
         match version {
@@ -416,6 +419,30 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         frozen,
         data.claude_local_md.map(Arc::from),
     ))
+}
+
+/// V5 `enabled_sections` 只允许声明已知段落；未知键 fail closed。
+fn validate_enabled_sections<'a>(
+    sections: impl IntoIterator<Item = &'a String>,
+) -> Result<(), FrozenSnapshotError> {
+    if let Some(unknown) = sections
+        .into_iter()
+        .find(|id| !peri_acp_types::meta_harness::SECTION_IDS.contains(&id.as_str()))
+    {
+        return Err(invalid_snapshot(&format!(
+            "unknown enabled section: {unknown}"
+        )));
+    }
+    Ok(())
+}
+
+/// 宿主对 Agent 层暴露的持久化快照解码端口实现。
+pub(crate) struct AcpFrozenSnapshotDecoder;
+
+impl peri_agent::session::subagent::FrozenSnapshotDecoder for AcpFrozenSnapshotDecoder {
+    fn decode(&self, raw: &str) -> Result<FrozenSessionData, String> {
+        decode_frozen_snapshot(raw).map_err(|error| error.to_string())
+    }
 }
 
 /// V5 是当前写入的完整格式；缺任一固定字段都视为损坏并 fail closed。
