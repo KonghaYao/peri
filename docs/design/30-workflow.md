@@ -8,7 +8,7 @@ Workflow 让一段 JavaScript 描述任务之间的依赖、并发与结果汇�
 
 1. 模型经 `ToolSearch` / `ToolInvoke` 使用 deferred 的 `Workflow`；ACP 也可显式恢复 run。调用传入脚本或工作区内的 `scriptPath`，恢复可用 `resumeFromRunId`。运行时检查关闭门、消费者就绪、并发槽、预算与后台执行归属后启动。短暂快速窗口可直接反映即时失败或终态，长任务返回 run ID。
 2. 脚本是 async 函数体。引擎注入 `agent`、`tool`、`parallel`、`pipeline`、`phase` 等原语。用 `parallel([() => agent(…), …])` 调度可并行工作，`phase(name)` 只标记阶段。脚本返回值由顶层 `return` 提交。JS 引擎与 Rust 经 stdio 消息交换任务和结果。
-3. Workflow Agent 复用 ReAct 执行器与会话冻结数据，用专门的 middleware 链和受过滤的工具视图。每次 run 启动时读取直接父会话当前已发布快照（含同一 turn Full 刷新后的值），并定格为本次 run 的完整渲染快照；同一 run 内所有 agent 执行共用该启动视图，已有运行不随父会话后续刷新变化，Workflow 不自行刷新冻结快照。脚本给出的 `allowedTools` 只能收缩。它的链没有主 Agent 的 ToolSearch/deferred 面；脚本级 `tool(name, args)` 另经宿主规范调用面。用户在主会话发起的异步 SubAgent 与 Workflow 发布的任务各循自己的归属路径。
+3. Workflow Agent 复用 ReAct 执行器与会话冻结数据，用专门的 middleware 链和受过滤的工具视图。每次 run 启动时读取本宿主最新 live 已发布快照（含同一 turn Full 刷新后的值；冷恢复时读当前已保存字节），并定格为本次 run 的完整渲染快照；同一 run 内所有 agent 执行共用该启动视图，已有运行不随父会话后续刷新变化，Workflow 不自行刷新或写回冻结快照。脚本给出的 `allowedTools` 只能收缩。它的链没有主 Agent 的 ToolSearch/deferred 面；脚本级 `tool(name, args)` 另经宿主规范调用面。用户在主会话发起的异步 SubAgent 与 Workflow 发布的任务各循自己的归属路径。
 4. 完成结果先结算到运行内核，宿主随后按稳定身份投递到发起会话并确认。TUI 的 `/workflows` 面板按选中的稳定 run ID 结束整次运行。单 Agent 取消另由 `WorkflowKill` 或 ACP 的 `workflow/kill_agent` 提供，显式恢复用 `workflow/resume`。面板只投影状态。[面板操作](../../peri-tui/src/kit/panels/workflow/workflow_panel.rs)
 5. 后台 run 与后台 Agent 一样计入程序忙闲：主 turn 结束后，终端 OSC 7501 / TUI 程序状态保持 working，直到最后一个后台 Agent 或 Workflow 结束；in-app spinner 仍按既有规则随 turn 挂起停止，不因后台进度事件拉回 loading。[忙闲判定](../../peri-tui/src/kit/acp_events/system/bg_task.rs)
 

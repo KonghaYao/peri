@@ -42,7 +42,7 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 
 ## 消费契约
 
-会话开关在装配时传入，子 Agent 与派生执行消费冻结策略（`NewSession`）。TUI 本地开关在客户端启动时读取一次并写入运行开关（`Restart`）。ConfigPanel 按 ACP 注册表渲染行，空注册表不显示该区块；行内用 `BetaFlagLifecycle` 标注生效时机（`Restart` 项显示需重启）。切换写入当前生效层的 `config.betas[id]`，经配置版本检查与 CAS 保存后再提交内存句柄。除面板外仍可通过 settings 设置，例如：
+会话开关在装配时传入，子 Agent 与派生执行消费冻结策略（`NewSession`）。Full Compact 提交后的冻结快照刷新沿用原冻结 beta flags，不重读当前设置。TUI 本地开关在客户端启动时读取一次并写入运行开关（`Restart`）。ConfigPanel 按 ACP 注册表渲染行，空注册表不显示该区块；行内用 `BetaFlagLifecycle` 标注生效时机（`Restart` 项显示需重启）。切换写入当前生效层的 `config.betas[id]`，经配置版本检查与 CAS 保存后再提交内存句柄。除面板外仍可通过 settings 设置，例如：
 
 ```json
 {"config":{"betas":{"history-v2":true}}}

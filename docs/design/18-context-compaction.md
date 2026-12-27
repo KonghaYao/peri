@@ -6,11 +6,11 @@ Micro 在不调用摘要模型的情况下，压缩下一次模型请求使用�
 
 ### Full Compact 提交后的冻结快照
 
-手动 `/compact`、自动 token 阈值、驻留压力与异步摘要发布切换共用同一规则：历史已确认提交后、`MessagesCompacted` / `CompactCompleted` 前尝试一次刷新。提交后取消也等待独立于 turn 取消的有界刷新；后台只生成摘要、未发布、Micro、Smart、No-op、失败和未提交取消都不刷新。刷新仅适用于有宿主 `SessionState` 的主会话；子 Agent / Workflow 没有宿主会话状态，隐藏子线程也不在 `SharedSessions` 中，它们保留继承的快照、不自行刷新。
+手动 `/compact`、自动 token 阈值、驻留压力与异步摘要发布切换共用同一规则：历史事务确认提交成功后、`MessagesCompacted` / `CompactCompleted` 前尝试一次刷新。触发顺序固定为历史事务提交成功 → 有界刷新（失败只告警并保留旧快照）→ 事件发布；提交后取消也等待独立于 turn 取消的有界刷新。后台只生成摘要、尚未发布、Micro、Smart、No-op、跳过/延后（Skipped/Deferred）、失败和未提交取消都不产生新代次，也不刷新。刷新仅适用于有宿主 `SessionState`、执行环境与已发布字节的主会话；子 Agent / Workflow 没有宿主会话状态，保留继承的快照、不自行刷新；冷恢复隐藏子线程虽进入 `SharedSessions`，由运行时 deny 键禁止刷新。
 
-仅 Unix 本地已连接的可信 builtin workspace 可以刷新。项目指令经 `index`、`main`、`local` 无缓存读取并验证来源与摘要；启用的 MetaHarness 段落重新读取正文，技能目录重新发现。刷新日、当前配置语言、当前 cwd 和本地探测结果用于重渲染 system 与环境块。外部指令、关闭集合、beta flags、builtin 装配模式与行为开关沿用旧值。确认删除或空项目文档清空对应贡献，缺失段落回落内置；读取、来源、摘要、覆盖准入、编解码任一失败均放弃整份候选。
+刷新绑定要求项目指令面（`AgentsMdMiddleware`）未关闭且不是上述冷恢复隐藏子线程；读取只接受 Unix 本地已连接的可信 builtin workspace，非 Unix、远端 Workspace 或不可用的 builtin workspace 都使整份刷新失败。项目指令经 `index`、`main`、`local` 无缓存读取并验证来源与摘要；启用的 MetaHarness 段落只按 `enabled_sections` 重读正文，技能目录重新发现。刷新当天、当前配置语言、当前 cwd 和本地探测结果用于重渲染 `system_prompt` 与环境块。内容域重建 `system_prompt`、`environment_prompt`、`claude_md`/`claude_local_md`、`skill_summary`、日期、语言、`runtime_env` 与已启用段落正文；策略域沿用 `external_instructions`、`disabled_middlewares`、`beta_flags`、`builtin_assembly_mode` 与 MetaHarness 行为开关/`enabled_sections`。确认删除或空项目文档清空对应贡献，缺失段落回落内置；读取、来源、摘要、覆盖准入、编解码任一失败均放弃整份候选，任何 `sanitize_section_overrides` 拒绝项也使整份刷新失败。
 
-按原字节 CAS 更新 `threads.frozen_context`，不改 `updated_at`。冲突、超时或失败仅告警，不撤销历史，也不发布局部结果。提交后只热替换尚未关闭且代次一致的会话，当前 turn 下一次请求和估算即消费同一份快照；不设项目指令 overlay。冷恢复和之后的 fork 取最新持久值。同一 turn 父会话刷新后新建的 child / workflow 继承直接父线程最新已保存/已刷新快照；已有子线程、Workflow、fork 独立保留旧值，新 child 继承直接父线程已保存的字节并保持根归属校验；恢复时的运行态限制不写入 V5。V1–V4 可解码；成功刷新统一写出 V5，V4 只以已有 `section_overrides` 键作为兼容启用集合，不猜测新启用段落；V5 的 `enabled_sections` 保存准入时全部启用的 `SECTION_IDS`（含当时无文档的段落）。
+快照分三层：持久基线 `threads.frozen_context` 字节在准入时 write-once，只有已提交 Full 后的刷新按原字节 CAS 替换整份 V5 快照且不改 `updated_at`；宿主热态 `SessionState.frozen` 可叠加部署运行态收紧，不落盘；turn 级 `LiveFrozenSnapshot` 只在进程内传播当前已发布结果，不持久化，也不被已有子线程继承。候选构建、校验或 CAS 冲突保留旧持久快照并仅告警，不撤销历史，也不发布局部结果；CAS 成功后若热态目标已关闭、正在关闭或代次变化而拒绝热替换，持久新值保留、不回滚并告警。自动 Compact、异步发布与 Reason 补检提交的 Full 在同一 turn 的下一次模型请求通过 `LiveFrozenSnapshot` 生效，手动 `/compact` 在下一个 prompt turn 生效；当前 turn 的请求与估算读取同一份快照，不设项目指令 overlay。刷新形成新的提示词代次，可能使 provider 缓存前缀失效；token 估算 = messages + direct 工具 + 冻结 base system + env + external，项目指令与技能摘要等逐请求贡献在刷新前后都不计入。冷恢复和之后的 fork 取最新持久值。父会话刷新后新建的 child / workflow 取直接父线程最新已保存（本宿主 live 已发布）快照，workflow 每次 run 启动读取本宿主最新 live 已发布快照（冷恢复时读当前已保存字节）并在 run 内定格；已有子线程、运行中 Workflow、旧 fork 独立保留旧值，新 child 继承直接父线程已保存的字节并保持根归属校验；恢复时的运行态限制不写入 V5。V1–V4 可解码；成功刷新统一写出 V5，V4 只以已有 `section_overrides` 键作为兼容启用集合，不猜测新启用段落；V5 的 `enabled_sections` 保存准入时全部启用的 `SECTION_IDS`（含当时无文档的段落）。
 
 ## 1. 从压力到下一次请求
 
