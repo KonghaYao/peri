@@ -270,7 +270,7 @@ pub(super) async fn build_subagent_session_v2(
     Ok((session, v2_ctx))
 }
 
-/// Build the immutable child snapshot from already-resolved parent/fallback values.
+/// Build the immutable child snapshot from already-resolved base snapshot and fallback values.
 /// Local CLAUDE data remains a distinct chain input, just as in spawn/resume.
 ///
 /// `identity_system`（H1/M3）= 子能力投影后的身份字节，来自注入的
@@ -278,47 +278,37 @@ pub(super) async fn build_subagent_session_v2(
 /// `FrozenContext.system_prompt` 是身份的单一事实源：**不再复制父字节**——
 /// 复制父 prompt 会把父能力声明（如 HITL/子代理）带进子请求面。
 pub(super) fn inherited_frozen_context(
-    parent: Option<&Arc<Session>>,
+    base_frozen: Option<&FrozenContext>,
     identity_system: Option<&str>,
     frozen_claude_md: Option<&str>,
     frozen_skill_summary: Option<&str>,
     frozen_date: Option<&str>,
 ) -> FrozenContext {
-    let parent_frozen = parent.map(|p| p.effective_frozen());
     FrozenContext {
         system_prompt: identity_system.map(Arc::from).unwrap_or_default(),
-        external_instructions: parent_frozen
-            .as_ref()
-            .and_then(|f| f.external_instructions.clone()),
-        environment_prompt: parent_frozen
-            .as_ref()
-            .and_then(|f| f.environment_prompt.clone()),
+        external_instructions: base_frozen.and_then(|f| f.external_instructions.clone()),
+        environment_prompt: base_frozen.and_then(|f| f.environment_prompt.clone()),
         legacy_embedded_environment: false,
-        legacy_embedded_instructions: parent_frozen
-            .as_ref()
-            .is_some_and(|f| f.legacy_embedded_instructions),
+        legacy_embedded_instructions: base_frozen.is_some_and(|f| f.legacy_embedded_instructions),
         claude_md: frozen_claude_md.map(Arc::from).unwrap_or_default(),
         skill_summary: frozen_skill_summary.map(Arc::from).unwrap_or_default(),
         date: frozen_date.map(Arc::from).unwrap_or_default(),
-        language: parent_frozen.as_ref().and_then(|f| f.language.clone()),
-        // MetaHarness 冻结状态随父 session 复制（ARC-FROZEN-001：不重读配置/磁盘）
-        meta_harness: parent_frozen
-            .as_ref()
+        language: base_frozen.and_then(|f| f.language.clone()),
+        // MetaHarness 冻结状态随基础快照复制（ARC-FROZEN-001：不重读配置/磁盘）
+        meta_harness: base_frozen
             .map(|f| f.meta_harness.clone())
             .unwrap_or_default(),
-        // Beta flag 冻结值同样随父 session 复制：SubAgent 共享父会话的有效缺省，
+        // Beta flag 冻结值同样随基础快照复制：SubAgent 共享父会话的有效缺省，
         // 不在这里重读配置（见 `docs/design/05-beta-flags.md`「消费契约」）。
-        beta_flags: parent_frozen
-            .as_ref()
+        beta_flags: base_frozen
             .map(|f| f.beta_flags.clone())
             .unwrap_or_default(),
-        builtin_assembly_mode: parent_frozen
-            .as_ref()
+        builtin_assembly_mode: base_frozen
             .map(|f| f.builtin_assembly_mode)
             .unwrap_or(peri_acp_types::builtin_mcp::BuiltinAssemblyMode::SingleExit),
-        // 冻结运行环境同样随父 session 复制：子 Agent 只消费继承的冻结输入，
+        // 冻结运行环境同样随基础快照复制：子 Agent 只消费继承的冻结输入，
         // 不在恢复/派生时重探（H3）。
-        runtime_env: parent_frozen.as_ref().and_then(|f| f.runtime_env.clone()),
+        runtime_env: base_frozen.and_then(|f| f.runtime_env.clone()),
     }
 }
 

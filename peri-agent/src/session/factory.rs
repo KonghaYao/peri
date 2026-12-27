@@ -216,6 +216,13 @@ pub type SystemPromptBuilder = Arc<
         + Sync,
 >;
 
+/// 已持久化冻结快照字节的解码端口：实现位于 ACP 协议面，经 stage 装配注入。
+///
+/// 恢复已有子 Agent 需要读取其自身已保存的快照，Agent 层不反向依赖 ACP。
+pub type FrozenSnapshotDecoder = Arc<
+    dyn Fn(&str) -> Result<crate::session::exec::executor::FrozenSessionData, String> + Send + Sync,
+>;
+
 /// SubAgent 中间件端口（L5：装配产物经本端口向主 session 注入父身份）。
 ///
 /// 实现方为 `peri-middlewares::subagent::SubAgentMiddleware`（middlewares →

@@ -342,7 +342,7 @@ pub(super) async fn spawn_subagent_impl(
     //    投影字节（定义型带 overrides / fork 无 overrides）——不复制父字节；
     //    注入 prompt 留在本函数，不进 helper（D1）
     let frozen = crate::session::subagent::factory::context::inherited_frozen_context(
-        parent,
+        parent_frozen.as_ref(),
         system_prompt.as_deref(),
         frozen_claude_md.as_deref(),
         frozen_skill_summary.as_deref(),

@@ -803,6 +803,9 @@ mod legacy_env_tests;
 #[path = "executor_flow_child_chain_test.rs"]
 mod child_chain_tests;
 
+#[path = "child_resume_frozen_test.rs"]
+mod child_resume_frozen_tests;
+
 #[path = "executor_flow_continuation_test.rs"]
 mod continuation_tests;
 

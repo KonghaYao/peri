@@ -307,6 +307,9 @@ pub struct SubagentHost {
     pub mcp_pool: Option<Arc<dyn peri_acp_types::ports::McpPoolPort>>,
     /// 会话资源门面（生产路径非 None；None 仅测试/遗留路径，跳过落库）
     pub session_resources: Option<Arc<dyn SessionResources>>,
+    /// 已持久化冻结快照解码端口（生产路径由 ACP stage 装配注入；恢复已有 child
+    /// 时解码其自身已保存快照，避免误用父会话刷新后的当前快照）
+    pub frozen_snapshot_decoder: Option<crate::session::factory::FrozenSnapshotDecoder>,
     /// 后台任务管理器（per-session 聚合）
     pub task_manager: Option<Arc<TaskManager>>,
     /// 后台任务完成事件通道（bg pump，独立于主 event pump）
@@ -685,6 +688,10 @@ impl Debug for SubagentHost {
             .field(
                 "session_resources_present",
                 &self.session_resources.is_some(),
+            )
+            .field(
+                "frozen_snapshot_decoder_present",
+                &self.frozen_snapshot_decoder.is_some(),
             )
             .field("task_manager_present", &self.task_manager.is_some())
             .field("bg_event_sender_present", &self.bg_event_sender.is_some())

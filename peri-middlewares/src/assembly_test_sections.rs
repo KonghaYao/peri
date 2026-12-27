@@ -328,6 +328,7 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 provider_fp: "test".into(),
                 render_system_prompt: Arc::new(|_, _| String::new()),
                 system_builder: Arc::new(|_, _, _, _| String::new()),
+                frozen_snapshot_decoder: None,
                 langfuse_bridge_factory: None,
                 shared_queue: queue.clone(),
                 idle_inbox: Some(Arc::new(SessionInbox::new(Arc::new(queue)))),

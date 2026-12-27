@@ -285,6 +285,10 @@ pub(crate) fn build_stage_context(
         provider_fp: ctx.provider_fp.clone(),
         render_system_prompt,
         system_builder,
+        frozen_snapshot_decoder: Some(Arc::new(|raw: &str| {
+            crate::session::frozen_snapshot::decode_frozen_snapshot(raw)
+                .map_err(|error| error.to_string())
+        })),
         langfuse_bridge_factory,
         shared_queue,
         idle_inbox,

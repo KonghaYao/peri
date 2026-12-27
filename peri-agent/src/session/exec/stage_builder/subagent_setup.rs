@@ -49,6 +49,7 @@ pub(super) fn attach_subagent_host(
             child_owner: None,
             mcp_pool: input.mcp_pool.clone(),
             session_resources: thread_persistence.session_resources.clone(),
+            frozen_snapshot_decoder: input.frozen_snapshot_decoder.clone(),
             task_manager: Some(task_manager.clone()),
             bg_event_sender: Some(bg_event_tx),
             on_bg_complete: on_bg_complete.clone(),

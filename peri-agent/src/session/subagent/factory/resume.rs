@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use peri_acp_types::session_resources::FrozenState;
 use peri_acp_types::store::PersistedPayload;
 
 use crate::messages::BaseMessage;
@@ -31,7 +32,8 @@ use crate::session::Session;
 /// - 分别装载 inherited/own payload 与 flags；**仅当 own 末条**含未配对 tool_calls 的 AI 时
 ///   pop（R2-MID-1：禁止从后往前找 AI；pop 后其后无消息，无孤儿 Tool 可清理）
 /// - cwd 取 `meta.cwd`（thread 创建时固化，进程重启后不得改用父 cwd）
-/// - frozen 从父 session copy（ARC-FROZEN-001；parent None 用 config 回退）
+/// - frozen 优先解该 child 自身已保存快照（ARC-FROZEN-001：父会话刷新不影响
+///   已有 child）；legacy 无快照或未注入解码端口时回退父 session/config
 /// - cancel token：Cascade 从父 token 优先、config fallback 派生；Independent
 ///   恒新建 token（不复用父或 config token）
 /// - **不注入** parent_messages / identity System / skill_names（F4 / R-H1：
@@ -50,12 +52,9 @@ pub(super) async fn resume_subagent_impl(
     config: SubagentResumeConfig,
 ) -> Result<SubagentSpawned, Box<dyn std::error::Error + Send + Sync>> {
     let parent_frozen = parent.map(|p| p.effective_frozen());
-    if parent_frozen
-        .as_ref()
-        .is_some_and(|frozen| frozen.legacy_embedded_instructions)
-    {
-        return Err("V1 frozen prompt contains embedded external instructions; create a new session before resuming a subagent".into());
-    }
+    let frozen_snapshot_decoder = parent
+        .and_then(|session| session.subagent_host())
+        .and_then(|host| host.frozen_snapshot_decoder.clone());
     // 解构 config（cwd 不用于恢复——cwd 取 meta.cwd，thread 创建时固化）
     let SubagentResumeConfig {
         thread_id,
@@ -184,6 +183,7 @@ pub(super) async fn resume_subagent_impl(
             .load_active_snapshot(&thread_id)
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let frozen = snapshot.frozen;
         let mut inherited = snapshot.inherited;
         let own = snapshot.payloads;
         let ancestor_ids = inherited
@@ -204,10 +204,10 @@ pub(super) async fn resume_subagent_impl(
                 .into_iter()
                 .filter(|(id, _)| own_ids.contains(id)),
         );
-        Ok::<_, anyhow::Error>((inherited, own))
+        Ok::<_, anyhow::Error>((inherited, own, frozen))
     }
     .await;
-    let (inherited, mut loaded) = match restored {
+    let (inherited, mut loaded, persisted_frozen) = match restored {
         Ok(history) => history,
         Err(error) => {
             let rollback = claim.rollback().await;
@@ -227,28 +227,81 @@ pub(super) async fn resume_subagent_impl(
         loaded.pop();
     }
 
-    // 2. cwd 取 meta.cwd（thread 创建时固化的；进程重启后不得改用父 cwd）。
+    // 2. 恢复已有 child 时保留该 child 自身已保存快照（ARC-FROZEN-001：主会话
+    //    Full compact 刷新不影响已有 child）。legacy 无快照或未注入解码端口时
+    //    回退到父会话当前快照 / config 回退（与 spawn 的父侧解析一致）。
+    let saved_frozen = match persisted_frozen {
+        FrozenState::Present(bytes) => match frozen_snapshot_decoder.as_ref() {
+            Some(decode) => match decode(bytes.as_str()) {
+                Ok(decoded) => Some(decoded),
+                Err(error) => {
+                    let rollback = claim.rollback().await;
+                    let suffix = rollback.err().map(|e| format!("; {e}")).unwrap_or_default();
+                    return Err(format!(
+                        "resume_subagent: failed to decode saved frozen snapshot for {thread_id}: {error}{suffix}"
+                    )
+                    .into());
+                }
+            },
+            None => None,
+        },
+        FrozenState::LegacyAbsent => None,
+    };
+    let resume_frozen = saved_frozen
+        .as_ref()
+        .map(|frozen| frozen.v2_frozen())
+        .or(parent_frozen.as_ref());
+    if resume_frozen.is_some_and(|frozen| frozen.legacy_embedded_instructions) {
+        let rollback = claim.rollback().await;
+        let suffix = rollback.err().map(|e| format!("; {e}")).unwrap_or_default();
+        return Err(format!(
+            "V1 frozen prompt contains embedded external instructions; create a new session before resuming a subagent{suffix}"
+        )
+        .into());
+    }
+
+    // 3. cwd 取 meta.cwd（thread 创建时固化的；进程重启后不得改用父 cwd）。
     //    绑定身份已在上方与 owning parent 比对相等，工作区一致性随该绑定成立。
     let cwd = meta.cwd.clone();
 
-    // 3. frozen 从父 session copy（ARC-FROZEN-001：不重读磁盘；parent None 用
-    //    config 回退，与 spawn 的父侧解析一致）
-    let frozen_claude_md = parent_frozen
-        .as_ref()
-        .map(|frozen| frozen.claude_md.to_string())
-        .or(frozen_claude_md_cfg);
-    let frozen_skill_summary = parent_frozen
-        .as_ref()
-        .map(|frozen| frozen.skill_summary.to_string())
-        .or(frozen_skill_summary_cfg);
-    let frozen_date = parent_frozen
-        .as_ref()
-        .map(|frozen| frozen.date.to_string())
-        .or(frozen_date_cfg);
-    let frozen_claude_local_md = match parent.and_then(|session| session.effective_local_md()) {
-        Some(local) => local.map(|body| body.to_string()),
-        None => frozen_claude_local_md_cfg,
-    };
+    // 4. frozen 内容字段随已保存快照；legacy 无快照回退父会话与 config。
+    let (frozen_claude_md, frozen_skill_summary, frozen_date, frozen_claude_local_md) =
+        match &saved_frozen {
+            Some(saved) => {
+                let frozen = saved.v2_frozen();
+                (
+                    Some(frozen.claude_md.to_string()),
+                    Some(frozen.skill_summary.to_string()),
+                    Some(frozen.date.to_string()),
+                    saved.claude_local_md().map(str::to_owned),
+                )
+            }
+            None => {
+                let frozen_claude_md = parent_frozen
+                    .as_ref()
+                    .map(|frozen| frozen.claude_md.to_string())
+                    .or(frozen_claude_md_cfg);
+                let frozen_skill_summary = parent_frozen
+                    .as_ref()
+                    .map(|frozen| frozen.skill_summary.to_string())
+                    .or(frozen_skill_summary_cfg);
+                let frozen_date = parent_frozen
+                    .as_ref()
+                    .map(|frozen| frozen.date.to_string())
+                    .or(frozen_date_cfg);
+                let frozen_claude_local_md =
+                    match parent.and_then(|session| session.effective_local_md()) {
+                        Some(local) => local.map(|body| body.to_string()),
+                        None => frozen_claude_local_md_cfg,
+                    };
+                (
+                    frozen_claude_md,
+                    frozen_skill_summary,
+                    frozen_date,
+                    frozen_claude_local_md,
+                )
+            }
+        };
     // Spawn puts the child's identity first in its own persisted history. Only
     // hidden child threads use that convention; legacy/non-child history has no
     // typed identity marker and its first System must remain ordinary history.
@@ -264,7 +317,7 @@ pub(super) async fn resume_subagent_impl(
             &original.content(),
             &cwd,
             original.child_skill_ceiling(),
-            parent_frozen.as_ref().map(|frozen| &frozen.meta_harness),
+            resume_frozen.map(|frozen| &frozen.meta_harness),
             tool_filter,
         ) {
             Ok((projected, filter)) => (Some(projected), filter),
@@ -280,14 +333,14 @@ pub(super) async fn resume_subagent_impl(
         None => (None, tool_filter),
     };
     let frozen = crate::session::subagent::factory::context::inherited_frozen_context(
-        parent,
+        resume_frozen,
         effective_identity.as_deref(),
         frozen_claude_md.as_deref(),
         frozen_skill_summary.as_deref(),
         frozen_date.as_deref(),
     );
 
-    // 4. cancel token：Cascade = 父 cancel 传播（parent 优先，回退 config 注入的
+    // 5. cancel token：Cascade = 父 cancel 传播（parent 优先，回退 config 注入的
     //    父 token；均缺失时新建——与 spawn 的 :466-472 完全对齐，review low-2），
     //    Independent = 恒新建（忽略 config 注入的 token——复用会让父 cancel
     //    波及 Independent 子任务，与 spawn :471 对齐，review low-1）
@@ -297,12 +350,12 @@ pub(super) async fn resume_subagent_impl(
         meta.cancel_policy,
     );
 
-    // 5. agent_name：config 优先，回退 meta.title，最后兜底 "subagent"
+    // 6. agent_name：config 优先，回退 meta.title，最后兜底 "subagent"
     let agent_name = agent_name_cfg
         .or_else(|| meta.title.clone())
         .unwrap_or_else(|| "subagent".to_string());
 
-    // 6. 重建 session（thread_id 固定 = config.thread_id；ancestor/own 显式分区，
+    // 7. 重建 session（thread_id 固定 = config.thread_id；ancestor/own 显式分区，
     //    两区 flags 均恢复后绑定持久化——helper 内）
     //    不注入 parent_messages / identity System / skill_names（F4 / R-H1）
     let (session, mut v2_ctx) =
@@ -339,7 +392,7 @@ pub(super) async fn resume_subagent_impl(
         crate::agent::model_call::capture_tool_parent(parent_tool_call_id.as_deref())
             .filter(|parent| Some(parent.owner.as_str()) == parent_thread.as_deref());
 
-    // 7. prompt 入队：Some(p) 原样追加（不套 fork directive——恢复目标仍是原
+    // 8. prompt 入队：Some(p) 原样追加（不套 fork directive——恢复目标仍是原
     //    任务，直接追加指令）；None 注入隐式 continue 常量（issue 决策 9）
     let prompt_text = prompt.unwrap_or_else(|| IMPLICIT_CONTINUE_PROMPT.to_string());
     let prompt_message = QueuedMessage::new(
@@ -373,7 +426,7 @@ pub(super) async fn resume_subagent_impl(
         return Err(format!("{detail}{suffix}").into());
     }
 
-    // 8. 执行（恒后台，Issue #450）
+    // 9. 执行（恒后台，Issue #450）
     // 认领已写入 Active；准备门在进入执行前释放，避免与本次 run 的
     // 执行 permit 互斥（并发的第二次 resume 由 claim/status 拒绝）。
     drop(preparation);
