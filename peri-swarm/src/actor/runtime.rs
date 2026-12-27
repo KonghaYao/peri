@@ -408,6 +408,33 @@ pub(super) enum SessionEntry {
     RecoverCreating,
 }
 
+/// Test-only gate that holds one `session/cancel` before it reaches the transport.
+#[cfg(test)]
+pub(crate) struct CancelSendGate {
+    entered: tokio::sync::Semaphore,
+    released: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl CancelSendGate {
+    fn new() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            released: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    /// Wait until the held cancel is parked immediately before transport enqueue.
+    pub(crate) async fn wait_until_blocked(&self) {
+        let _permit = self.entered.acquire().await.expect("cancel gate open");
+    }
+
+    /// Let the held cancel continue.
+    pub(crate) fn release(&self) {
+        self.released.add_permits(1);
+    }
+}
+
 /// One spawned host + negotiated session + its reader task.
 pub struct AcpChild {
     client: Arc<MpscClientTransport>,
@@ -423,6 +450,8 @@ pub struct AcpChild {
     /// Clone of the handle moved into the host assembly. Kept so the actor can
     /// read child-thread metadata without reopening the store.
     session_resources: Option<Arc<dyn SessionResources>>,
+    #[cfg(test)]
+    cancel_gates: AsyncMutex<std::collections::VecDeque<Arc<CancelSendGate>>>,
 }
 
 impl std::fmt::Debug for AcpChild {
@@ -455,6 +484,8 @@ impl AcpChild {
             session_id: session_id.into(),
             cwd: String::new(),
             session_resources: None,
+            #[cfg(test)]
+            cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -480,6 +511,8 @@ impl AcpChild {
             session_id,
             cwd: String::new(),
             session_resources: None,
+            #[cfg(test)]
+            cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -504,6 +537,14 @@ impl AcpChild {
     #[cfg(test)]
     pub(crate) fn close_transport(&self) {
         self.client.close();
+    }
+
+    /// Test-only: hold the next `session/cancel` before it reaches the transport.
+    #[cfg(test)]
+    pub(crate) async fn block_next_cancel(&self) -> Arc<CancelSendGate> {
+        let gate = Arc::new(CancelSendGate::new());
+        self.cancel_gates.lock().await.push_back(Arc::clone(&gate));
+        gate
     }
 
     /// Assemble the host, spawn it, negotiate `initialize`, and create the session.
@@ -721,6 +762,11 @@ impl AcpChild {
     /// the host ignores a cancel whose `(requestId, generation)` was superseded
     /// (`host/notify.rs`), so a late cancel cannot stop the next turn.
     pub async fn cancel(&self, target: Option<&CancelTarget>) -> Result<(), ChildError> {
+        #[cfg(test)]
+        if let Some(gate) = self.cancel_gates.lock().await.pop_front() {
+            gate.entered.add_permits(1);
+            let _permit = gate.released.acquire().await.expect("cancel gate open");
+        }
         let mut params = json!({ "sessionId": self.session_id });
         if let Some(target) = target {
             params["_meta"] = json!({

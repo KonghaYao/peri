@@ -239,6 +239,8 @@ impl AcpChild {
                 session_id: String::new(),
                 cwd: cwd.to_owned(),
                 session_resources: child_session_resources,
+                #[cfg(test)]
+                cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
             },
             handoff,
         );

@@ -621,3 +621,211 @@ async fn cancel_turn_without_expected_closes_a_waiting_turn() {
     assert!(turn.completed_at.is_some());
     assert_eq!(turn.error, None);
 }
+
+async fn expect_session_cancel(fixture: &Fixture, reason: &str) {
+    let notification = bounded(fixture.server.recv(), reason)
+        .await
+        .expect("notification");
+    assert!(
+        matches!(notification, IncomingMessage::Notification { ref method, .. } if method == "session/cancel"),
+        "{notification:?}"
+    );
+}
+
+/// Run the next turn after an old cancel was queued: its prompt must arrive
+/// only after the notification and must not be followed by a late cancel.
+async fn run_next_turn_after_cancel(fixture: &Fixture, next_turn: &str) {
+    assert_eq!(
+        fixture.handoff.pending(),
+        1,
+        "the new turn is admitted once the old notification is queued"
+    );
+    let handoff = Arc::clone(&fixture.handoff);
+    let running = tokio::spawn(async move { handoff.run_next().await.expect("next turn job") });
+    let (prompt, params) = host_request(&fixture.server, "_peri/attempt").await;
+    let request_id = params["requestId"]
+        .as_str()
+        .expect("prompt request id")
+        .to_owned();
+    assert_no_host_request(&fixture.server);
+    fixture
+        .log
+        .ingest(
+            "session/update",
+            &super::waiting_tests::waiting_running(&request_id, "execution", "gen-next"),
+        )
+        .await;
+    host_ok(&fixture.server, prompt, json!({ "stopReason": "end_turn" })).await;
+    fixture
+        .log
+        .ingest(
+            "session/update",
+            &super::waiting_tests::waiting_idle(&request_id, "end_turn", false),
+        )
+        .await;
+    bounded(running, "next turn finishes")
+        .await
+        .expect("turn task joined")
+        .expect("next turn completes");
+    let turn = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, next_turn)
+        .await
+        .expect("read next turn")
+        .expect("next turn row");
+    assert_eq!(turn.status, TurnStatus::Completed);
+}
+
+#[tokio::test]
+async fn waiting_cancel_holds_admission_until_its_notification_is_queued() {
+    let fixture = fixture(false).await;
+    super::waiting_tests::open_waiting_turn(&fixture, "req-1", "turn_1").await;
+    let gate = fixture.runtime.child.block_next_cancel().await;
+    let service = Arc::clone(&fixture.service);
+    let cancel = tokio::spawn(async move { service.cancel_turn(&logical_id(), None).await });
+    gate.wait_until_blocked().await;
+    assert!(
+        fixture.runtime.gate.admission().try_lock().is_err(),
+        "waiting cancel must hold admission while its notification is blocked"
+    );
+    assert!(
+        fixture.runtime.gate.steer().try_lock().is_err(),
+        "waiting cancel keeps the steer -> admission lock order while notifying"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .swarm_get_turn(LOGICAL_ID, "turn_1")
+            .await
+            .expect("read cancelled turn")
+            .expect("cancelled turn row")
+            .status,
+        TurnStatus::Cancelled
+    );
+    let next_turn = crate::domain::turn_id_for_input("after-waiting-cancel");
+    let mut next = steer_submission("after-waiting-cancel", "next turn");
+    next.mode = InputMode::Turn;
+    let id = logical_id();
+    let mut accepting = std::pin::pin!(fixture.service.accept_input(&id, next));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), accepting.as_mut())
+            .await
+            .is_err(),
+        "a new turn must stay blocked until the cancelled turn's notification is queued"
+    );
+    assert_eq!(
+        fixture.handoff.pending(),
+        0,
+        "the blocked input did not reach handoff"
+    );
+    assert!(
+        fixture
+            .store
+            .swarm_get_turn(LOGICAL_ID, &next_turn)
+            .await
+            .expect("read next turn")
+            .is_none(),
+        "the blocked input did not open a new turn"
+    );
+    gate.release();
+    bounded(cancel, "waiting cancel returns")
+        .await
+        .expect("cancel task")
+        .expect("waiting cancel result");
+    expect_session_cancel(&fixture, "waiting cancel reaches the host").await;
+    let accepted = bounded(accepting, "next turn admitted after the notification")
+        .await
+        .expect("next turn accepted");
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    run_next_turn_after_cancel(&fixture, &next_turn).await;
+}
+
+#[tokio::test]
+async fn expected_waiting_cancel_holds_admission_until_its_followup_notification_is_queued() {
+    let fixture = fixture(false).await;
+    open_turn(&fixture.runtime, "req-1", "turn_1").await;
+    let service = Arc::clone(&fixture.service);
+    let cancel =
+        tokio::spawn(async move { service.cancel_turn(&logical_id(), Some("req-1")).await });
+    // Let the cancel wait for the Attempt's generation before holding
+    // admission, then supply it and settle that Attempt into waiting behind
+    // the queued cancel.
+    tokio::task::yield_now().await;
+    let admission = fixture.runtime.gate.admission().lock().await;
+    fixture
+        .log
+        .ingest(
+            "session/update",
+            &super::waiting_tests::waiting_running("req-1", "execution", "gen-1"),
+        )
+        .await;
+    fixture
+        .log
+        .ingest(
+            "session/update",
+            &super::waiting_tests::waiting_idle("req-1", "end_turn", true),
+        )
+        .await;
+    assert!(fixture.log.is_waiting_turn());
+    fixture.runtime.gate.clear();
+    let gate = fixture.runtime.child.block_next_cancel().await;
+    drop(admission);
+    gate.wait_until_blocked().await;
+    assert!(
+        fixture.runtime.gate.admission().try_lock().is_err(),
+        "follow-up waiting cancel must hold admission while its notification is blocked"
+    );
+    assert!(
+        fixture.runtime.gate.steer().try_lock().is_err(),
+        "follow-up waiting cancel keeps the steer -> admission lock order while notifying"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .swarm_get_turn(LOGICAL_ID, "turn_1")
+            .await
+            .expect("read cancelled turn")
+            .expect("cancelled turn row")
+            .status,
+        TurnStatus::Cancelled
+    );
+    let next_turn = crate::domain::turn_id_for_input("after-expected-cancel");
+    let mut next = steer_submission("after-expected-cancel", "next turn");
+    next.mode = InputMode::Turn;
+    let id = logical_id();
+    let mut accepting = std::pin::pin!(fixture.service.accept_input(&id, next));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), accepting.as_mut())
+            .await
+            .is_err(),
+        "a new turn must stay blocked until the follow-up notification is queued"
+    );
+    assert_eq!(
+        fixture.handoff.pending(),
+        0,
+        "the blocked input did not reach handoff"
+    );
+    assert!(
+        fixture
+            .store
+            .swarm_get_turn(LOGICAL_ID, &next_turn)
+            .await
+            .expect("read next turn")
+            .is_none(),
+        "the blocked input did not open a new turn"
+    );
+    gate.release();
+    bounded(cancel, "expected waiting cancel returns")
+        .await
+        .expect("cancel task")
+        .expect("cancel result");
+    expect_session_cancel(&fixture, "follow-up cancel reaches the host").await;
+    let accepted = bounded(
+        accepting,
+        "next turn admitted after the follow-up notification",
+    )
+    .await
+    .expect("next turn accepted");
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    run_next_turn_after_cancel(&fixture, &next_turn).await;
+}

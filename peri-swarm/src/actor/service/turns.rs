@@ -558,8 +558,9 @@ impl AcpSwarmService {
                         .map_err(cancel_delivery_failure)?
                     {
                         true => {
-                            drop(_admission);
-                            drop(_steer);
+                            // Hold admission until the session-wide cancel is queued:
+                            // a new Turn admitted first would be stopped by this stale
+                            // notification.
                             if let Err(error) = runtime.child.cancel(None).await {
                                 tracing::warn!(
                                     logical_id = logical_id.as_str(),
@@ -677,8 +678,9 @@ impl AcpSwarmService {
                                 .await
                                 .map_err(cancel_delivery_failure)?
                             {
-                                drop(_admission);
-                                drop(_steer);
+                                // Hold admission until the session-wide cancel is queued:
+                                // a new Turn admitted first would be stopped by this stale
+                                // notification.
                                 if let Err(error) = runtime.child.cancel(None).await {
                                     tracing::warn!(
                                         logical_id = logical_id.as_str(),
