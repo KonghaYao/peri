@@ -5,6 +5,7 @@ use peri_acp_types::store::ThreadStore;
 use peri_acp_types::workspace::ScopedThreadQuery;
 use peri_acp_types::workspace::ThreadScope;
 use std::io::Read;
+use std::io::Write;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ const PROBE_LOG: &str = "PERI_TEST_PROBE_LOG";
 const PROBE_DATABASE: &str = "PERI_TEST_PROBE_DB";
 /// 假 Git 把本次调用的参数透传给记录者。
 const PROBE_ARGS: &str = "PERI_TEST_PROBE_ARGS";
-/// `git-not-repository` 时伪装真实 Git 在非仓库目录下的回答（stderr + 退出码）。
+/// 模拟非仓库或 macOS 缺少开发工具时的 stderr 和退出码。
 const PROBE_BEHAVIOR: &str = "PERI_TEST_PROBE_BEHAVIOR";
 const ADMISSION_DATABASE: &str = "PERI_TEST_ADMISSION_DB";
 const ADMISSION_CWD: &str = "PERI_TEST_ADMISSION_CWD";
@@ -53,11 +54,21 @@ async fn test_worktree_probe_git_child() {
         .append(true)
         .open(log)
         .unwrap();
-    std::io::Write::write_all(&mut file, format!("{state} {args}\n").as_bytes()).unwrap();
-    if std::env::var(PROBE_BEHAVIOR).as_deref() == Ok("git-not-repository") {
-        eprintln!("fatal: not a git repository (or any of the parent directories): .git");
-        std::process::exit(128);
-    }
+    let record = format!("{state} {args}\n");
+    file.write_all(record.as_bytes()).unwrap();
+    let (code, message) = match std::env::var(PROBE_BEHAVIOR).as_deref() {
+        Ok("git-not-repository") => (
+            128,
+            "fatal: not a git repository (or any of the parent directories): .git",
+        ),
+        Ok("missing-apple-tools") => (
+            1,
+            "xcode-select: note: No developer tools were found, requesting install.",
+        ),
+        _ => return,
+    };
+    writeln!(std::io::stderr(), "{message}").unwrap();
+    std::process::exit(code);
 }
 
 /// 一行记录里的写锁状态（`free` / `busy`）。
@@ -318,7 +329,7 @@ async fn bound_thread_id(database: &Path) -> String {
 /// 写出受控 PATH 下的假 Git，返回它的 bin 目录。
 ///
 /// `sleep_ms` 是每次调用前的固定等待，用来把「等待阶段」变成可测量的时间线；
-/// `real_git` 为 `None` 时假 Git 直接扮演「明确回答不是仓库」的 Git。
+/// `real_git` 为 `None` 时假 Git 按 `PROBE_BEHAVIOR` 输出诊断并退出。
 #[cfg(unix)]
 fn write_probe_git(directory: &Path, sleep_ms: u64, real_git: Option<&Path>) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -391,7 +402,7 @@ fn spawn_admission_child(
 
 /// 在受控 PATH 下跑一次准入子进程，返回假 Git 记录的调用序列。
 ///
-/// `real_git` 为 `None` 时假 Git 直接扮演「明确回答不是仓库」的 Git；为 `Some`
+/// `real_git` 为 `None` 时假 Git 按 `behavior` 模拟诊断；为 `Some`
 /// 时先记录再转交真实 Git，用于统计真实仓库下的调用次数。
 #[cfg(unix)]
 fn probe_admission(
@@ -451,6 +462,19 @@ async fn test_worktree_registration_probes_filesystem_outside_write_lock() {
         1,
         "用例必须真的完成了一次登记"
     );
+}
+
+/// [回归测试] macOS 缺少开发工具时，新会话仍能登记、绑定并复核执行目录。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_worktree_admission_without_apple_developer_tools() {
+    let directory = tempfile::tempdir().unwrap();
+    let work = directory.path().join("plain-project");
+    std::fs::create_dir(&work).unwrap();
+    let (calls, database) = probe_admission(directory.path(), &work, "missing-apple-tools", None);
+    assert_eq!(calls.len(), 1);
+    assert!(call_args(&calls[0]).ends_with("rev-parse --is-inside-work-tree"));
+    assert_eq!(binding_count(&database).await, 1);
 }
 
 /// [回归测试] 仓库模式一次准入的真实 Git 调用次数保持有界：一轮观测，三条命令。

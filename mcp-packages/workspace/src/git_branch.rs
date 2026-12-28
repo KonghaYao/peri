@@ -9,11 +9,17 @@ use tokio::io::AsyncReadExt;
 const GIT_BRANCH_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) async fn read_branch(cwd: &str) -> Result<CustomResult, McpError> {
+    let started = peri_time::monotonic_now();
+    #[cfg(target_os = "macos")]
+    if peri_mcp_common::shell::git_would_prompt(Some(cwd.as_ref())).await {
+        return Ok(CustomResult::new(serde_json::json!({ "branch": null })));
+    }
     let mut command = tokio::process::Command::new("git");
     command
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(cwd);
-    let branch = current_branch_with_command(command, GIT_BRANCH_TIMEOUT).await;
+    let timeout = GIT_BRANCH_TIMEOUT.saturating_sub(peri_time::elapsed_since(started));
+    let branch = current_branch_with_command(command, timeout).await;
     Ok(CustomResult::new(serde_json::json!({ "branch": branch })))
 }
 
