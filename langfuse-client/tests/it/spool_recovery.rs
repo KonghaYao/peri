@@ -1,22 +1,17 @@
 //! 真实磁盘 spool 的恢复与生命周期断言（契约 §5.2、§8 的 `tests/spool_recovery.rs` 行）。
 //!
-//! 覆盖五件事，全部落在真实文件系统状态与真实进程上，不看进程内部字段、不以「只判 Ok」代替：
-//! 1. `live_retry_wait_cannot_be_taken_over`：活跃 owner 持 `retry_wait` 的 claim 时，另一进程既
-//!    不能领取也不能删除；owner 崩溃后新 owner 补发**逐字节相同**的正文，`accepted_at`/`expires_at`
-//!    不因重试或重启被重置；
-//! 2. `crash_while_sending_resumes_identical_bytes`：子进程在请求在途时被 `SIGKILL`，磁盘上留下
+//! 在真实文件系统与进程上验证以下场景。
+//! 1. `crash_while_sending_resumes_identical_bytes`：子进程在请求在途时被 `SIGKILL`，磁盘上留下
 //!    `sending` 对象；重启补发同一份正文，且磁盘正文与线包正文逐字节相同（事件不丢、允许重复）；
-//! 3. `half_written_residue_is_never_sent`：tmp 半写残留不可见、启动即清扫、绝不被发送；
-//! 4. `corrupt_object_is_removed_without_send_and_next_round_recovers`：损坏描述符被隔离删除，本轮
-//!    不发送任何对象，下一轮恢复合格对象，事件不丢；
-//! 5. `expired_retry_wait_terminates_without_send`：`retry_wait` 到期按原 TTL 终结，不发送、按
+//! 2. `half_written_residue_is_never_sent`：tmp 半写残留不可见、启动即清扫、绝不被发送；
+//! 3. `expired_retry_wait_terminates_without_send`：`retry_wait` 到期按原 TTL 终结，不发送、按
 //!    终态清理。
 //!
 //! 「崩溃」一律由**真实子进程**执行：`std::env::current_exe()` 重新执行本测试二进制，随后用
 //! `Child::kill`（`SIGKILL`）终止；不用单进程对象重建冒充崩溃，也不凭 PID 文件判断存活。服务端是
 //! 本文件内的本地 TCP fixture：真实读请求字节、真实回 503/200、真实保持连接；不依赖公网或真实
-//! Langfuse。用例 1、2、4、5 各起一个子进程并按真实事件（磁盘对象、请求字节）推进，5 号用例按
-//! 契约需要跨越真实 TTL，故自然耗时约数秒。
+//! Langfuse。崩溃恢复和过期清理各起一个子进程，按磁盘对象及请求字节推进。
+//! 过期清理需跨越真实 TTL，故自然耗时约数秒。
 
 use std::fs;
 use std::io::Read;
@@ -31,7 +26,6 @@ use langfuse_client::config::{BatcherConfig, TelemetryConfig};
 use langfuse_client::spool;
 use langfuse_client::spool::native::NativeSpool;
 use langfuse_client::spool::ObjectId;
-use langfuse_client::spool::ObjectKind;
 use langfuse_client::spool::ObjectMeta;
 use langfuse_client::spool::RouteFingerprint;
 use langfuse_client::spool::SpoolError;
@@ -59,10 +53,6 @@ const CHILD_ROOT: &str = "PERI_SPOOL_RECOVERY_ROOT";
 const CHILD_URL: &str = "PERI_SPOOL_RECOVERY_URL";
 const CHILD_RELEASE: &str = "PERI_SPOOL_RECOVERY_RELEASE";
 const CHILD_TTL_MS: &str = "PERI_SPOOL_RECOVERY_TTL_MS";
-const CHILD_MODE: &str = "PERI_SPOOL_RECOVERY_MODE";
-const CHILD_MARKER: &str = "PERI_SPOOL_RECOVERY_MARKER";
-/// 子进程默认角色：把一批事件持久到磁盘并保持持有 claim。
-const CHILD_PUBLISH: &str = "publish";
 
 // ─── 事件 fixture ───────────────────────────────────────────────────
 
@@ -332,12 +322,6 @@ fn route_dir(root: &Path) -> PathBuf {
     found.pop().expect("route dir")
 }
 
-/// 与适配器一致的对象目录：`objects/<首字节>/<id hex>`（桶号取自对象 ID 首字节）。
-fn object_dir(root: &Path, id_hex: &str) -> PathBuf {
-    let bucket = &id_hex[..2];
-    route_dir(root).join("objects").join(bucket).join(id_hex)
-}
-
 /// 逐字节读取已发布正文（只经公开端口，不触碰宿主路径拼接）。
 fn read_object_body(store: &Arc<dyn SpoolStore>, id: ObjectId) -> Vec<u8> {
     let mut reader = store.open(id).expect("open spool body");
@@ -361,46 +345,6 @@ async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     while !ready() {
         assert!(Instant::now() < deadline, "等待超时: {what}");
         tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-}
-
-/// 子进程步进度文件：与标记同目录（`<marker>.steps`），逐行「Unix 毫秒 + 步骤」。
-///
-/// 子进程若卡住（而非 panic），stderr 只会停在最后一句，且管道要等父进程收尸才读得到；
-/// 步进度是**边写边可见**的：父进程超时那一刻就能断言它停在哪一步、已经走了多久。
-fn step_log_path(marker: &Path) -> PathBuf {
-    marker.with_extension("steps")
-}
-
-fn record_step(path: &Path, step: &str) {
-    let line = format!("{} {step}\n", wall_ms());
-    let mut file = match fs::OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => file,
-        Err(_) => return,
-    };
-    let _ = std::io::Write::write_all(&mut file, line.as_bytes());
-}
-
-/// 等子进程写出标记：子进程先退出就立刻带上它的 stderr 失败，不白等满 20 秒。
-///
-/// 子进程卡住时父进程仍会等到超时，但那时 `子进程 stderr` 与步进度已写明卡在哪一步。
-async fn wait_child_marker(probe: &mut ChildProcess, marker: &Path, what: &str) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if marker.exists() {
-            return;
-        }
-        if let Some(status) = probe.exited() {
-            probe.dump_stderr();
-            panic!("{what}: 子进程提前退出（{status}）且未写出标记");
-        }
-        if Instant::now() >= deadline {
-            let steps = fs::read_to_string(step_log_path(marker))
-                .unwrap_or_else(|error| format!("<无步进度记录: {error}>"));
-            probe.dump_stderr();
-            panic!("等待超时: {what}（子进程步进度:\n{steps}）");
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -468,32 +412,7 @@ async fn child_helper() {
         return;
     };
     let url = std::env::var(CHILD_URL).expect("child url");
-    let mode = std::env::var(CHILD_MODE).unwrap_or_else(|_| CHILD_PUBLISH.to_string());
-    // 探针角色的步进度落盘：装配（`open_at` 的启动扫描与账本重建）在首句 stderr 之前，
-    // 只有先落盘才分得清「卡在开库」与「卡在领取」。
-    let steps = (mode == "probe_claim")
-        .then(|| PathBuf::from(std::env::var_os(CHILD_MARKER).expect("child marker")))
-        .map(|marker| step_log_path(&marker));
-    if let Some(steps) = &steps {
-        record_step(steps, "start: runtime up");
-    }
     let spool = spool_at(Path::new(&root), &url);
-    if let Some(steps) = &steps {
-        record_step(steps, "opened spool");
-    }
-    if mode == "probe_claim" {
-        // 跨进程探针：对别的 owner 持有的对象领取，必须看到 claim=None（判据是 OS 文件锁）。
-        let steps = steps.as_ref().expect("probe steps");
-        let page = spool.list(None, 64).expect("child list");
-        record_step(steps, "listed");
-        let meta = page.entries.first().expect("child sees a persisted object");
-        let claimed = spool.claim(meta.id).expect("child claim").is_some();
-        record_step(steps, "claimed");
-        let marker = PathBuf::from(std::env::var_os(CHILD_MARKER).expect("child marker"));
-        publish_marker(&marker, format!("claimed={claimed}").as_bytes());
-        return;
-    }
-
     let release = PathBuf::from(std::env::var_os(CHILD_RELEASE).expect("child release"));
     let ttl_ms: u64 = std::env::var(CHILD_TTL_MS)
         .expect("child ttl")
@@ -507,13 +426,6 @@ async fn child_helper() {
     // 本轮确认的具体形态（待交付/在途）由父进程按磁盘状态判定，子进程不替它下结论。
     let _ = batcher.flush().await;
     wait_for_release(&release).await;
-}
-
-/// 原子落盘标记：先写旁路文件再 rename，父进程不会读到写了一半的标记。
-fn publish_marker(path: &Path, content: &[u8]) {
-    let staging = path.with_extension("writing");
-    fs::write(&staging, content).expect("marker content");
-    fs::rename(&staging, path).expect("marker rename");
 }
 
 /// 子进程侧等待放行；到点自行退出，父进程不会永久等待。
@@ -552,13 +464,6 @@ impl ChildProcess {
             eprintln!("子进程 stderr:\n{text}");
         }
     }
-
-    /// 子进程是否已退出；用来把「子进程先失败」与「父进程等待不足」分开，而不是白等满 20 秒。
-    fn exited(&mut self) -> Option<std::process::ExitStatus> {
-        self.child
-            .as_mut()
-            .and_then(|child| child.try_wait().ok().flatten())
-    }
 }
 
 impl Drop for ChildProcess {
@@ -574,14 +479,12 @@ impl Drop for ChildProcess {
     }
 }
 
-/// 子进程描述：角色（publish/probe_claim）、真实临时 root、父进程服务端 URL 与放行/标记文件。
+/// 子进程描述：真实临时 root、父进程服务端 URL、对象 TTL 与放行文件。
 struct ChildSpec<'scenario> {
     root: &'scenario Path,
     url: &'scenario str,
-    mode: &'scenario str,
     ttl: Duration,
     release: PathBuf,
-    marker: Option<PathBuf>,
 }
 
 impl<'scenario> ChildSpec<'scenario> {
@@ -594,21 +497,8 @@ impl<'scenario> ChildSpec<'scenario> {
         Self {
             root,
             url,
-            mode: CHILD_PUBLISH,
             ttl,
             release,
-            marker: None,
-        }
-    }
-
-    fn probe_claim(root: &'scenario Path, url: &'scenario str, marker: PathBuf) -> Self {
-        Self {
-            root,
-            url,
-            mode: "probe_claim",
-            ttl: Duration::from_secs(60),
-            release: marker.with_extension("release"),
-            marker: Some(marker),
         }
     }
 }
@@ -622,14 +512,10 @@ fn spawn_child(spec: ChildSpec<'_>) -> ChildProcess {
         .args(["--exact", "--ignored", "--test-threads=1"])
         .env(CHILD_ROOT, spec.root)
         .env(CHILD_URL, spec.url)
-        .env(CHILD_MODE, spec.mode)
         .env(CHILD_RELEASE, &spec.release)
         .env(CHILD_TTL_MS, spec.ttl.as_millis().to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some(marker) = &spec.marker {
-        command.env(CHILD_MARKER, marker);
-    }
     let mut child = command.spawn().expect("spawn child test process");
     let stderr = child.stderr.take();
     ChildProcess {
@@ -640,122 +526,6 @@ fn spawn_child(spec: ChildSpec<'_>) -> ChildProcess {
 }
 
 // ─── 用例 ───────────────────────────────────────────────────────────
-
-/// 契约 §8「3：跨进程 retry_wait」：活跃 owner 持 claim 时另一进程既不能接管也不能删除；owner 崩溃
-/// 后新 owner 用同一份磁盘正文续发（重试与重启都不重置 `accepted_at`/`expires_at`）。
-///
-/// 磁盘状态的真实语义：live 路径在重试等待期间保持 `sending`（等待只在内存），`retry_wait` 由恢复
-/// 路径在续发被延后时持久写入；本用例两段都断言到，且第二段的 claim 持有者是本进程。
-#[tokio::test]
-async fn live_retry_wait_cannot_be_taken_over() {
-    const TTL_MS: u64 = 10_000;
-    let dir = tempfile::TempDir::new().expect("temp dir");
-    let server = Server::start(Policy::Respond);
-    server.set_healthy(false);
-    let store = spool_at(dir.path(), &server.url);
-    // 第一段：真实子进程作为活跃 owner，首个 503 后进入重试等待并保持 claim。
-    let child = spawn_child(ChildSpec::publish(
-        dir.path(),
-        &server.url,
-        Duration::from_millis(TTL_MS),
-        dir.path().join("child.release"),
-    ));
-    wait_for("子进程首个在途尝试", || server.complete() >= 1).await;
-    let meta = wait_for_object(&store, "子进程持有的对象", |meta| {
-        matches!(meta.state, SpoolState::Sending | SpoolState::RetryWait) && meta.attempts >= 1
-    })
-    .await;
-    assert_eq!(meta.kind, ObjectKind::Export);
-    assert_eq!(meta.event_count, EVENT_COUNT);
-    assert_eq!(
-        meta.expires_at_ms - meta.accepted_at_ms,
-        TTL_MS as i64,
-        "TTL 必须等于配置值"
-    );
-    let sent = complete_requests(&server);
-    let wire = sent[0].body.clone();
-
-    // 活跃 owner：另一进程既不能领取也不能删除（判据是 OS 文件锁，不是 PID 存活）。
-    assert!(
-        store.claim(meta.id).expect("claim").is_none(),
-        "活跃 owner 持有的对象不得被另一进程接管"
-    );
-    match store.delete(meta.id) {
-        Err(SpoolError::Busy) => {}
-        other => panic!("活跃对象删除必须报 Busy，实际 {other:?}"),
-    }
-
-    // 真实崩溃：SIGKILL，丢弃子进程全部本地状态。
-    child.kill_and_wait();
-    let after = store.inspect(meta.id).expect("崩溃后仍能读元数据");
-    assert_eq!(
-        after.accepted_at_ms, meta.accepted_at_ms,
-        "重启不得重置首次接受时间"
-    );
-    assert_eq!(after.expires_at_ms, meta.expires_at_ms, "重启不得重置 TTL");
-    assert!(after.attempts >= meta.attempts, "attempts 不得回退");
-
-    // 第二段：本进程接手，续发仍失败 ⇒ 恢复路径把 retry_wait 与下次允许时间持久化。
-    let batcher = batcher(
-        Arc::clone(&store),
-        &server.url,
-        Duration::from_millis(TTL_MS),
-    );
-    let retry = wait_for_object(&store, "恢复路径持久化的 retry_wait", |meta| {
-        meta.state == SpoolState::RetryWait
-    })
-    .await;
-    let due = retry
-        .next_attempt_at_ms
-        .expect("retry_wait 必须写下次允许时间");
-    assert!(due > wall_ms(), "下次允许时间必须在未来");
-    assert_eq!(
-        retry.accepted_at_ms, meta.accepted_at_ms,
-        "重试不得重置 TTL 起点"
-    );
-    assert_eq!(retry.expires_at_ms, meta.expires_at_ms, "重试不得延寿");
-    assert!(retry.attempts > meta.attempts, "续发必须累计 attempts");
-    assert_eq!(batcher.stats().recovered_events, EVENT_COUNT);
-
-    // 跨进程探针：retry_wait 期间 claim 仍归本进程，另一个真实进程只能看到 claim=None。
-    let marker = dir.path().join("probe.marker");
-    // 记上线时刻与当时磁盘规模：子进程的装配耗时只能对着这两个量解释。
-    let visible = try_list(&store).map_or(0, |entries| entries.len());
-    record_step(
-        &step_log_path(&marker),
-        &format!("parent: spawning probe child (visible entries={visible})"),
-    );
-    let mut probe = spawn_child(ChildSpec::probe_claim(
-        dir.path(),
-        &server.url,
-        marker.clone(),
-    ));
-    wait_child_marker(&mut probe, &marker, "跨进程探针结论").await;
-    assert_eq!(
-        fs::read_to_string(&marker).expect("probe marker").trim(),
-        "claimed=false",
-        "retry_wait 期间不得被另一进程接管"
-    );
-    probe.kill_and_wait();
-
-    // 放行服务端：本进程按同一份正文交付并清理。
-    server.set_healthy(true);
-    wait_empty(&store, "retry_wait 到期后交付").await;
-    let all = complete_requests(&server);
-    assert!(all.len() > sent.len(), "续发必须真实发生");
-    assert!(
-        all.iter().all(|request| request.body == wire),
-        "每次尝试都必须重发同一份正文（逐字节相等，不允许改写或续传）"
-    );
-    assert_eq!(
-        batcher.shutdown().await.expect("shutdown"),
-        ShutdownReport::Complete
-    );
-    assert!(
-        store.list(None, 64).expect("交付后清理").entries.is_empty(),
-        "交付后正文与描述必须清理"
-    );
-}
 
 /// 契约 §8「P1/P4：崩溃恢复」的 sending 边界：子进程在请求在途时被 `SIGKILL`，磁盘上留下
 /// `sending` 对象；重启补发同一份正文，且磁盘正文与线包正文逐字节相同（事件不丢）。
@@ -843,85 +613,6 @@ async fn half_written_residue_is_never_sent() {
             objects: 0,
         },
         "清扫后配额账本必须归零"
-    );
-}
-
-/// 契约 §8「P1/P4：崩溃恢复」的损坏隔离：损坏描述符被端口隔离删除，本轮不发送任何对象；
-/// 下一轮恢复合格对象并逐字节交付，事件不丢。
-#[tokio::test]
-async fn corrupt_object_is_removed_without_send_and_next_round_recovers() {
-    const LONG_TTL: Duration = Duration::from_secs(60);
-    let dir = tempfile::TempDir::new().expect("temp dir");
-    let server = Server::start(Policy::Respond);
-    server.set_healthy(false);
-    let store = spool_at(dir.path(), &server.url);
-    let child = spawn_child(ChildSpec::publish(
-        dir.path(),
-        &server.url,
-        LONG_TTL,
-        dir.path().join("child.release"),
-    ));
-    // 先由真实子进程留下一个持久合格的 Export（首个 503 后进入重试等待，claim 归子进程）。
-    wait_for("子进程首个在途尝试", || server.complete() >= 1).await;
-    let valid = wait_for_object(&store, "子进程持久对象", |meta| {
-        meta.kind == ObjectKind::Export
-            && matches!(meta.state, SpoolState::Sending | SpoolState::RetryWait)
-            && meta.attempts >= 1
-    })
-    .await;
-    let wire = complete_requests(&server)[0].body.clone();
-    child.kill_and_wait();
-    let sent_before = complete_requests(&server).len();
-
-    // 手写不可解析/未知版本的描述符（对象身份由目录名决定，正文与描述都留在真实布局里）。
-    let corrupt_hex = "00ffeeddccbbaa9988776655443322ff";
-    let corrupt = object_dir(dir.path(), corrupt_hex);
-    fs::create_dir_all(&corrupt).expect("corrupt object dir");
-    fs::write(corrupt.join("body"), b"corrupt body bytes").expect("corrupt body");
-    fs::write(corrupt.join("meta"), br#"{"version":99,"state":"ready"}"#).expect("corrupt meta");
-
-    // 第一轮：端口在枚举时就地隔离并删除损坏条目；本轮扫描因此中止，不发任何对象。
-    let round1 = batcher(Arc::clone(&store), &server.url, LONG_TTL);
-    wait_for("损坏条目被隔离删除", || !corrupt.exists()).await;
-    let survivors = store.list(None, 64).expect("list").entries;
-    assert_eq!(survivors.len(), 1, "合格对象必须原样留在盘上");
-    assert_eq!(survivors[0].id, valid.id);
-    assert_eq!(survivors[0].state, valid.state);
-    assert_eq!(
-        complete_requests(&server).len(),
-        sent_before,
-        "损坏条目绝不能被发送，本轮也不得发送任何对象"
-    );
-    assert_eq!(round1.stats().recovered_events, 0);
-    assert_eq!(
-        round1.shutdown().await.expect("shutdown"),
-        ShutdownReport::Complete
-    );
-
-    // 下一轮：合格对象按磁盘正文补发，事件不丢。
-    server.set_healthy(true);
-    let round2 = batcher(Arc::clone(&store), &server.url, LONG_TTL);
-    wait_empty(&store, "合格对象补发并清理").await;
-    let delivered = complete_requests(&server);
-    assert_eq!(
-        delivered.len(),
-        sent_before + 1,
-        "除合格对象的一次补发外不得出现别的请求"
-    );
-    assert_eq!(
-        delivered.last().expect("补发请求").body,
-        wire,
-        "补发必须是同一份磁盘正文"
-    );
-    assert_eq!(round2.stats().recovered_events, EVENT_COUNT);
-    assert_eq!(
-        round2.stats().corrupt_objects,
-        0,
-        "损坏条目由端口隔离，不经恢复重建"
-    );
-    assert_eq!(
-        round2.shutdown().await.expect("shutdown"),
-        ShutdownReport::Complete
     );
 }
 

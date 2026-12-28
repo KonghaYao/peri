@@ -31,9 +31,6 @@ pub(crate) struct FakeBlobs {
     pub(crate) stat_unavailable: AtomicBool,
     pub(crate) write_unavailable: AtomicBool,
     pub(crate) open_unavailable: AtomicBool,
-    pub(crate) stat_delay: Mutex<Option<Duration>>,
-    pub(crate) stats_in_flight: AtomicUsize,
-    pub(crate) max_stats_in_flight: AtomicUsize,
 }
 
 impl FakeBlobs {
@@ -51,32 +48,12 @@ impl FakeBlobs {
     pub(crate) fn contains(&self, key: &str) -> bool {
         self.files.lock().expect("fake blobs").contains_key(key)
     }
-
-    pub(crate) fn set_stat_delay(&self, delay: Duration) {
-        *self.stat_delay.lock().expect("stat delay") = Some(delay);
-    }
-}
-
-struct InFlight<'a>(&'a AtomicUsize);
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 #[async_trait]
 impl ArtifactBlobStore for FakeBlobs {
     async fn stat(&self, key: &str) -> Result<BlobStat, BlobError> {
         self.stat_calls.fetch_add(1, Ordering::SeqCst);
-        let delay = *self.stat_delay.lock().expect("stat delay");
-        if let Some(delay) = delay {
-            let current = self.stats_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.max_stats_in_flight
-                .fetch_max(current, Ordering::SeqCst);
-            let _guard = InFlight(&self.stats_in_flight);
-            tokio::time::sleep(delay).await;
-        }
         if self.stat_unavailable.load(Ordering::SeqCst) {
             return Err(BlobError::Unavailable("stat backend down".to_owned()));
         }

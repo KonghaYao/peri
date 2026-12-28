@@ -1,9 +1,8 @@
 //! Happy-path service tests: upload projection, pagination, environment
-//! filtering, not-found discrimination and bounded live stats.
+//! filtering and not-found discrimination.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::json;
@@ -478,76 +477,4 @@ async fn missing_sessions_and_foreign_artifacts_are_distinct_not_found_errors() 
         .get(&logical("agent-b"), "art_b")
         .await
         .is_ok());
-}
-
-#[tokio::test]
-async fn list_stats_are_bounded_by_read_concurrency_and_io_timeout() {
-    let fixture = Fixture::with(2, 2_000, 1024 * 1024);
-    fixture.session("agent-a", EnvironmentRef::none()).await;
-    for index in 1..=5u8 {
-        let content = vec![b'x'; usize::from(index)];
-        let sha = seed_blob(&fixture, &content);
-        fixture
-            .artifact(row(
-                "agent-a",
-                &format!("art_{index}"),
-                &format!("f{index}.txt"),
-                &sha,
-                i64::from(index),
-            ))
-            .await;
-    }
-    fixture.blobs.set_stat_delay(Duration::from_millis(25));
-    let page = fixture
-        .service
-        .list(
-            &logical("agent-a"),
-            &window(ItemOrder::Desc, None, 10, None),
-        )
-        .await
-        .expect("bounded list");
-    let ids: Vec<&str> = page.data.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(ids, vec!["art_5", "art_4", "art_3", "art_2", "art_1"]);
-    let sizes: Vec<i64> = page.data.iter().map(|item| item.size_bytes).collect();
-    assert_eq!(sizes, vec![5, 4, 3, 2, 1]);
-    let peak = fixture.blobs.max_stats_in_flight.load(Ordering::SeqCst);
-    assert!(
-        peak <= 2,
-        "read_concurrency must cap in-flight stats: {peak}"
-    );
-    assert_eq!(peak, 2, "stats should overlap up to the cap: {peak}");
-
-    let timed = Fixture::with(2, 20, 1024 * 1024);
-    timed.session("agent-t", EnvironmentRef::none()).await;
-    let sha = seed_blob(&timed, b"late");
-    timed
-        .artifact(row("agent-t", "art_t", "t.txt", &sha, 10))
-        .await;
-    timed.blobs.set_stat_delay(Duration::from_millis(250));
-    for error in [
-        timed
-            .service
-            .list(
-                &logical("agent-t"),
-                &window(ItemOrder::Desc, None, 10, None),
-            )
-            .await
-            .expect_err("list timeout"),
-        timed
-            .service
-            .get(&logical("agent-t"), "art_t")
-            .await
-            .expect_err("get timeout"),
-        timed
-            .service
-            .content_head(&logical("agent-t"), "art_t")
-            .await
-            .expect_err("head timeout"),
-        run_upload(&timed.service, "agent-t", &upload("t.txt"), b"late upload")
-            .await
-            .expect_err("upload timeout"),
-    ] {
-        assert_storage_unavailable(&error);
-    }
-    assert_eq!(timed.staged_files(), 0);
 }

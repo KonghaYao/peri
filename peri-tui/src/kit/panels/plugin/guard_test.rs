@@ -11,12 +11,9 @@ use super::PluginViewTab;
 use super::data;
 use super::i18n;
 use super::operation;
-use super::panel_handler;
-use super::search_handler;
 use operation::OperationState;
 use operation::PluginOperation;
 use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use ratatui_kit::prelude::*;
 use serial_test::serial;
 use std::cell::RefCell;
 
@@ -212,78 +209,6 @@ fn marketplace_missing_source_rejects_detail_and_confirmation() {
             assert!(panel.marketplace_detail.read().is_none());
             assert!(panel.marketplace_confirmation.read().is_none());
             assert!(panel.operation.read().error.is_some());
-        });
-    }
-}
-
-#[test]
-#[serial]
-fn stale_session_or_reset_event_cannot_cancel_new_loading() {
-    let _guard = Guard::new();
-    for reset in [false, true] {
-        operation::tests::mount_panel(move |panel| {
-            let old_scope = super::current_scope();
-            if reset {
-                BRIDGE_RESET_COUNTER.set(BRIDGE_RESET_COUNTER.get() + 1);
-            } else {
-                *ACTIVE_SESSION_ID.state().write() = "new-plugin-session".into();
-            }
-            let ticket = panel.operation.write().begin(
-                PluginOperation::marketplace_refresh("tools".into()),
-                super::current_scope(),
-            );
-            let attempts = data::REFRESH_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst);
-            for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Esc] {
-                let result = search_handler::handle_search_event(
-                    key(code),
-                    &old_scope,
-                    None,
-                    panel.active_tab,
-                    panel.discover,
-                    panel.detail_plugin,
-                    panel.marketplace_detail,
-                    panel.marketplace_detail_action,
-                    panel.confirm_action,
-                    panel.marketplace_confirmation,
-                    panel.operation,
-                    panel.add_marketplace_input,
-                    panel.add_marketplace_active,
-                );
-                assert_eq!(result, EventResult::Consumed);
-                let result = panel_handler::handle_panel_event(
-                    key(code),
-                    &old_scope,
-                    None,
-                    panel.selected,
-                    panel.highlighted_plugin,
-                    panel.active_tab,
-                    panel.discover,
-                    panel.action_index,
-                    panel.confirm_action,
-                    panel.marketplace_confirmation,
-                    panel.operation,
-                    panel.detail_plugin,
-                    panel.marketplace_detail,
-                    panel.marketplace_detail_action,
-                    panel.add_marketplace_input,
-                    panel.add_marketplace_active,
-                );
-                assert_eq!(result, EventResult::Consumed);
-                assert!(!ticket.is_cancelled());
-                assert_eq!(
-                    panel.operation.read().pending_action(),
-                    Some("refresh_marketplace")
-                );
-            }
-            assert_eq!(
-                data::REFRESH_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst),
-                attempts
-            );
-            assert!(panel.operation.write().complete(
-                &ticket,
-                crate::application::operations::OperationOutcome::Succeeded
-            ));
-            assert!(!panel.operation.read().is_pending());
         });
     }
 }

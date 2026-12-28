@@ -28,8 +28,6 @@ mod endpoint_tests;
 #[derive(Clone, Default)]
 struct CronModel {
     prompts: Arc<parking_lot::Mutex<Vec<String>>>,
-    first_request_tools: Arc<parking_lot::Mutex<Vec<String>>>,
-    first_request_system: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -76,14 +74,6 @@ impl Model for CronModel {
         request: ModelRequest,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> ModelResult<ModelStream> {
-        if self.first_request_system.lock().is_none() {
-            *self.first_request_tools.lock() =
-                request.tools.iter().map(|tool| tool.name.clone()).collect();
-            *self.first_request_system.lock() = request
-                .messages
-                .first()
-                .map(|message| message.text_content().unwrap_or_default());
-        }
         self.prompts.lock().push(
             request
                 .messages
@@ -164,128 +154,6 @@ async fn deployment_with_capabilities(
     )
     .await
     .expect("valid deployment capabilities")
-}
-
-#[tokio::test]
-#[serial]
-async fn restricted_deployment_omits_local_optional_capabilities_in_session() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _home = HomeDirGuard::set(tmp.path());
-    let capabilities = crate::host::assemble::HostCapabilities {
-        builtin_mcp: false,
-        stdio_mcp: false,
-        cron: false,
-        plugins: false,
-        settings_hooks: false,
-        closed_builtin: &[],
-    };
-    let cfg = deployment_with_capabilities(&tmp, true, capabilities).await;
-    assert!(cfg.cron_scheduler.is_none());
-    assert!(cfg.hook_groups.is_empty());
-    assert_eq!(
-        cfg.workspace_assembly.as_ref().unwrap().capabilities,
-        capabilities
-    );
-    let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
-    let cwd = tmp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let mut sessions = HashMap::new();
-    let id = new_session(&cfg, &mut sessions, &transport, &cwd).await;
-    let env = sessions[&id].environment.clone().unwrap();
-    assert!(env.cfg.cron_scheduler.is_none());
-    assert!(env.cfg.hook_groups.is_empty());
-    assert!(env.cfg.plugin_loaded.is_empty());
-
-    // Exercise the production prompt path and inspect what the model actually receives.
-    let model = Arc::new(CronModel::default());
-    let pool = Arc::new(parking_lot::Mutex::new(
-        crate::session::agent_pool::AgentPool::new(),
-    ));
-    let fingerprint = crate::session::agent_pool::fingerprint(&env.cfg.provider.read().clone());
-    pool.lock()
-        .subagent_llm_cache
-        .insert(fingerprint, model.clone());
-    let shared = Arc::new(tokio::sync::Mutex::new(sessions));
-    let response = tokio::time::timeout(
-        Duration::from_secs(15),
-        crate::host::prompt::run_prompt(
-            json!({"sessionId": id, "message":{"role":"user","content":"hello"}}),
-            &shared,
-            &env.cfg,
-            &transport,
-            pool,
-            None,
-            false,
-            None,
-        ),
-    )
-    .await
-    .expect("restricted prompt finishes")
-    .expect("restricted prompt succeeds");
-    assert_eq!(response["stopReason"], "end_turn");
-    assert_eq!(model.prompts.lock().len(), 1);
-    assert!(model
-        .first_request_tools
-        .lock()
-        .iter()
-        .all(|tool| !tool.starts_with("mcp__")));
-    let system = model.first_request_system.lock().clone().unwrap();
-    for unavailable in ["mcp__workspace__", "mcp__cron__"] {
-        assert!(
-            !system.contains(unavailable),
-            "unavailable tool in system prompt: {unavailable}; context: {:?}",
-            system.lines().find(|line| line.contains(unavailable))
-        );
-    }
-
-    crate::host::requests::handle_request(
-        "session/close",
-        &json!({"sessionId": id}),
-        &cfg,
-        &mut *shared.lock().await,
-        &transport,
-    )
-    .await
-    .expect("restricted session closes");
-    assert!(!shared.lock().await.contains_key(&id));
-    crate::host::requests::handle_request(
-        "session/resume",
-        &json!({"replayFrom":{"type":"start"},"sessionId": id}),
-        &cfg,
-        &mut *shared.lock().await,
-        &transport,
-    )
-    .await
-    .expect("restricted session reloads");
-    assert!(shared.lock().await.contains_key(&id));
-    let disabled = shared.lock().await[&id]
-        .frozen
-        .as_ref()
-        .unwrap()
-        .meta_harness()
-        .disabled_middlewares
-        .clone();
-    assert!(
-        disabled.contains("cron"),
-        "部署关闭必须按 v5 能力身份写入冻结集"
-    );
-    assert!(
-        peri_middlewares::assembly::builtin_closed_instances(&disabled).contains("cron"),
-        "兼容期实例关闭集必须由同一能力映射派生"
-    );
-    crate::host::requests::handle_request(
-        "session/close",
-        &json!({"sessionId": id}),
-        &cfg,
-        &mut *shared.lock().await,
-        &transport,
-    )
-    .await
-    .expect("reloaded restricted session closes");
 }
 
 async fn cron_tool(

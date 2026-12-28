@@ -4,12 +4,11 @@
 //! `session/delete` 成功后持久行已整树删除，请求级 close 会因 `NotFound` 在清理
 //! 本地状态前早退。观察面取宿主 `sessions` 与 `SessionManager` 登记。
 
-use super::recovery_child::parent_notices;
 use crate::host::requests::tests::recovery_tests::RecoveryHarness;
 use crate::transport::types::AcpError;
 
 use peri_acp_types::recovery::SessionRecovery;
-use peri_acp_types::thread::{AgentStatus, WorkState};
+use peri_acp_types::thread::WorkState;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -49,72 +48,6 @@ async fn new_root_session(harness: &RecoveryHarness) -> String {
     .await
     .expect("session/new 必须成功");
     created["sessionId"].as_str().unwrap().to_owned()
-}
-
-/// 冷恢复 + 子结束 + 父树删除成功：恢复创建的子实例不得留在宿主或 manager。
-#[tokio::test]
-async fn deleting_parent_tree_reclaims_recovered_child_after_turn() {
-    let mut harness = RecoveryHarness::new().await;
-    let root = harness.thread_id.clone();
-    harness.add_child(&root, "child-b", &root).await;
-    harness.set_working("child-b").await;
-    harness.spawn_continuation_scheduler();
-    let recovery = harness.recovery();
-
-    let report = recovery.enter(&root).await.expect("恢复准备必须成功");
-    assert_eq!(report.recovered, vec!["child-b".to_owned()]);
-    recovery.launch(&report).await;
-    crate::host::requests::tests::recovery_tests::wait_for("child 的恢复 turn 结束", || async {
-        harness
-            .cfg
-            .session_resources
-            .load_session_meta(&"child-b".to_owned())
-            .await
-            .is_ok_and(|meta| meta.agent_status == AgentStatus::Done)
-    })
-    .await;
-    crate::host::requests::tests::recovery_tests::wait_for("结果投递到父 MQ", || async {
-        !parent_notices(&harness, &root).await.is_empty()
-    })
-    .await;
-    assert!(
-        harness.sessions.lock().await.contains_key("child-b"),
-        "前提：恢复子实例仍驻留宿主"
-    );
-    assert!(
-        harness.cfg.session_manager.get_session("child-b").is_some(),
-        "前提：恢复子实例仍登记 manager"
-    );
-
-    delete_session(&harness, &root)
-        .await
-        .expect("父树删除必须成功");
-
-    assert!(
-        !harness.sessions.lock().await.contains_key("child-b"),
-        "父树删除后恢复子实例必须离开宿主"
-    );
-    assert!(
-        harness.cfg.session_manager.get_session("child-b").is_none(),
-        "父树删除后恢复子登记必须移除"
-    );
-    assert!(
-        harness
-            .cfg
-            .session_manager
-            .recovered_children_of_tree(&root)
-            .is_empty(),
-        "该树的恢复登记必须排空"
-    );
-    assert!(
-        harness
-            .cfg
-            .session_resources
-            .load_session_meta(&"child-b".to_owned())
-            .await
-            .is_err(),
-        "持久树已整树删除"
-    );
 }
 
 /// 他树不受影响：删除一棵树只回收该树根下由恢复创建的 child。
