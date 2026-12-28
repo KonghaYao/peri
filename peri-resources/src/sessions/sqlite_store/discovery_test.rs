@@ -43,6 +43,86 @@ async fn test_worktree_missing_git_uses_exact_directory() {
     discovered.revalidate(&cwd).await.unwrap();
 }
 
+#[cfg(unix)]
+fn failing_git(directory: &Path, status: u8, message: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let program = directory.join("git");
+    let quoted = shell_quote(message);
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\nprintf '%s\\n' {quoted} >&2\nexit {status}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    program
+}
+
+/// [回归测试] Apple 的启动器能运行，但开发工具缺失时不能据此覆盖已登记的 Git 布局。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_worktree_missing_apple_tools_leave_git_unanswered() {
+    for message in [
+        "xcode-select: note: No developer tools were found, requesting install.\nSee `man xcode-select` for more details.",
+        "xcode-select: error: no developer tools were found, and no install could be requested",
+        "xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools), missing xcrun at: /Library/Developer/CommandLineTools/usr/bin/xcrun",
+        "xcrun: error: active developer path (\"/Library/Developer/CommandLineTools\") does not exist",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("nested space");
+        tokio::fs::create_dir(&nested).await.unwrap();
+        let program = failing_git(directory.path(), 1, message);
+        let (cwd, observed) = super::observe_with_git(&nested, program.as_os_str())
+            .await
+            .unwrap();
+        assert!(!observed.git_answered, "{message}");
+        assert_eq!(cwd, tokio::fs::canonicalize(&nested).await.unwrap());
+        assert_eq!(observed.discovery.root, cwd);
+        assert_eq!(observed.discovery.common_dir, None);
+        assert_eq!(observed.discovery.private_dir, None);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_worktree_missing_apple_tools_after_initial_probe_stays_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let message = "xcode-select: note: No developer tools were found, requesting install.";
+    let program = failing_git(directory.path(), 1, message);
+    let error = super::git_paths(
+        program.as_os_str(),
+        directory.path(),
+        &["rev-parse", "--show-toplevel"],
+        1,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<WorkspaceError>(),
+        Some(WorkspaceError::DiscoveryError(detail))
+            if detail == &format!("Git location discovery failed (exit status: 1): {message}")
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_worktree_other_launcher_errors_remain_visible() {
+    for message in [
+        "xcode-select: error: permission denied",
+        "fatal: detected dubious ownership\nxcode-select: note: No developer tools were found",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let program = failing_git(directory.path(), 1, message);
+        let error = super::observe_with_git(directory.path(), program.as_os_str())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WorkspaceError>(),
+            Some(WorkspaceError::DiscoveryError(detail))
+                if detail.ends_with(message) && detail.contains("exit status: 1")
+        ));
+    }
+}
+
 #[tokio::test]
 async fn test_worktree_missing_git_does_not_hide_unavailable_directory() {
     let directory = tempfile::tempdir().unwrap();
@@ -143,15 +223,8 @@ async fn test_worktree_git_spawn_failure_recovers_within_retries() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_worktree_git_rejection_is_not_directory_mode() {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
-    let program = directory.path().join("git");
-    std::fs::write(
-        &program,
-        "#!/bin/sh\nprintf 'fatal: detected dubious ownership' >&2\nexit 128\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let program = failing_git(directory.path(), 128, "fatal: detected dubious ownership");
     let error = super::observe_with_git(directory.path(), program.as_os_str())
         .await
         .unwrap_err();
@@ -173,19 +246,12 @@ async fn test_worktree_git_rejection_is_not_directory_mode() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_worktree_legacy_not_a_repository_wording_is_directory_mode() {
-    use std::os::unix::fs::PermissionsExt;
     for message in [
         "fatal: Not a git repository (or any of the parent directories): .git",
         "fatal: Not a git repository: /tmp/repository/.git/worktrees/linked",
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let program = directory.path().join("git");
-        std::fs::write(
-            &program,
-            format!("#!/bin/sh\nprintf '{message}' >&2\nexit 128\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = failing_git(directory.path(), 128, message);
         let (cwd, observed) = super::observe_with_git(directory.path(), program.as_os_str())
             .await
             .unwrap_or_else(|error| panic!("旧版文案 {message:?} 不应报错：{error:?}"));
@@ -688,8 +754,9 @@ esac"#;
 }
 
 #[cfg(unix)]
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+fn shell_quote(value: impl AsRef<std::ffi::OsStr>) -> String {
+    let text = value.as_ref().to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// 真实 Git 的绝对路径：假 Git 把与版本无关的调用转交给它。
@@ -713,7 +780,7 @@ fn git_shim(directory: &Path, name: &str, preamble: &str, log: &Path) -> std::pa
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n{preamble}\nexec {real} \"$@\"\n",
             log = shell_quote(log),
-            real = shell_quote(&real_git()),
+            real = shell_quote(real_git()),
         ),
     )
     .unwrap();

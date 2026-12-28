@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use peri_acp_types::tasks::TaskRegistrationTicket;
 use peri_agent::agent::async_tasks;
+#[cfg(target_os = "macos")]
+pub use peri_process::git_would_prompt;
 use tokio::io::AsyncReadExt;
 
 use super::shell_output::{ShellOutputCapture, ShellOutputWriter};

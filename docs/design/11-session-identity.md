@@ -21,7 +21,11 @@
 
 ### 3.1 Git 发现
 
-新登记时 Git 提供工作树根、common directory 等项目线索。普通 worktree 用本树根，子模块用自己的仓库，bare 仓库目录本身不能作为执行工作区。Git 确认非仓库时使用启动目录；Git 不可用时将观测标为未验证。权限、损坏或 unsafe repository 等错误原样报告，不把它们当作普通非 Git 目录。路径按宿主文件系统规范化，不用目录名、分支或文件 inode 充当持久 ID。[发现实现](../../peri-resources/src/sessions/discovery.rs) · [发现测试](../../peri-resources/src/sessions/sqlite_store/workspace_discovery_test.rs)
+新登记时 Git 提供工作树根、common directory 等项目线索。普通 worktree 用本树根，子模块用自己的仓库，bare 仓库目录本身不能作为执行工作区。路径按宿主文件系统规范化，不用目录名、分支或文件 inode 充当持久 ID。
+
+Git 确认非仓库时使用启动目录。首次探测找不到 Git，或 macOS 启动器明确报告开发工具缺失、开发目录失效时，也使用启动目录，但将观测标为未验证，不能据此覆盖已有 Git 布局。权限、损坏或 unsafe repository 等错误原样报告。Git 已确认仓库后，后续探测失败仍报错。[发现实现](../../peri-resources/src/sessions/discovery.rs) · [发现测试](../../peri-resources/src/sessions/sqlite_store/discovery_test.rs) · [会话登记测试](../../peri-resources/src/sessions/sqlite_store/workspace_probe_test.rs)
+
+在 macOS 上，工作区发现、分支读取与 Git 引用采样共用[安装提示检查](../../peri-process/src/lib.rs)。系统没有配置开发工具且 PATH 选中 `/usr/bin/git` 时，跳过自动探测，避免触发安装窗口。PATH 优先选中的独立 Git 仍可使用。检查结果不确定时继续正常探测。
 
 ### 3.2 绑定复核
 

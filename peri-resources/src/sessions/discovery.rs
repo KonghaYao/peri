@@ -267,6 +267,24 @@ fn is_not_a_repository(stderr: &[u8]) -> bool {
     stderr.len() >= PREFIX.len() && stderr[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
 }
 
+/// macOS 未安装命令行工具时，系统的 git 启动器仍可执行，但 Git 本身没有运行。
+/// 只认初探时启动器明确报告的工具缺失，不能把一般的非零退出当成目录模式。
+fn is_missing_apple_git(output: &std::process::Output) -> bool {
+    if output.status.code().is_none_or(|code| code == 0) || !output.stdout.is_empty() {
+        return false;
+    }
+    let first = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    first.starts_with("xcode-select: note: no developer tools were found")
+        || first.starts_with("xcode-select: error: no developer tools were found")
+        || first.starts_with("xcrun: error: invalid active developer path (")
+        || (first.starts_with("xcrun: error: active developer path (")
+            && first.ends_with(") does not exist"))
+}
+
 /// 旧版 Git 不认识新选项时走用法错误（打印 usage 并非零退出），而不是给出探测结果。
 ///
 /// 只有这种失败才允许退回兼容参数；真实失败（权限、损坏仓库等）必须原样上报，
@@ -408,13 +426,22 @@ pub(in crate::sessions) async fn observe(cwd: &Path) -> Result<(PathBuf, Observa
     observe_with_git(cwd, OsStr::new("git")).await
 }
 
+async fn probe_work_tree(program: &OsStr, cwd: &Path) -> Result<Option<std::process::Output>> {
+    #[cfg(target_os = "macos")]
+    if program == "git" && peri_process::git_would_prompt(None).await {
+        return Ok(None);
+    }
+    let output = git(program, cwd, &["rev-parse", "--is-inside-work-tree"]).await?;
+    Ok(output.filter(|output| !is_missing_apple_git(output)))
+}
+
 async fn observe_with_git(cwd: &Path, program: &OsStr) -> Result<(PathBuf, Observation)> {
     let cwd = tokio::fs::canonicalize(cwd)
         .await
         .map_err(|_| WorkspaceError::Unavailable)?;
     path_text(&cwd)?;
     ensure_directory(&cwd).await?;
-    let inside = git(program, &cwd, &["rev-parse", "--is-inside-work-tree"]).await?;
+    let inside = probe_work_tree(program, &cwd).await?;
     // `Some` 表示 Git 给出了回答（即使回答是「不是仓库」）；`None` 表示 Git 不可用。
     let git_answered = inside.is_some();
     if let Some(output) = &inside {

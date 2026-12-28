@@ -1,10 +1,9 @@
 //! Git ref 采样与 `workspace://git/ref` 资源正文（服务端侧）。
 //!
-//! 来源：宿主 `peri-middlewares::git_watch`（本批下沉删除）的**逐字搬迁**——触发门、
-//! 单飞、60s 节流（按采样**完成**时刻计时；采样失败不推进）、`NotRepository` 首次短路后
-//! 不再 spawn、1s 超时、`GIT_OPTIONAL_LOCKS=0` 与 notice 文案都是行为契约（计划 §1
-//! 「逐字保持项」）。差异只有两处（计划 D-3）：`kill_on_drop(true)`（旧实现超时后子进程
-//! 成孤儿）与「服务端 call_tool 成功返回后触发」的新触发点（旧触发点是宿主 after_tool）。
+//! 服务端 call_tool 成功后触发，保持单飞、60s 节流（按采样完成时刻计时，失败不推进）、
+//! `NotRepository` 首次短路后不再 spawn、1s 超时、`kill_on_drop(true)`、
+//! `GIT_OPTIONAL_LOCKS=0` 与 notice 文案。macOS 上会触发开发工具安装窗口的自动探测
+//! 按采样失败处理。
 //!
 //! 资源正文（D-2）= 最近一次采样结论：有变化 → [`notice_text`]（旧
 //! `info_message_if_changed` 逐字）；无变化 → [`snapshot_text`]；未采样 →
@@ -126,8 +125,12 @@ pub fn parse_sample_stdout(stdout: &str) -> SampleOutcome {
     })
 }
 
-/// 采样一次 git ref（旧 `run_git_sample` 逐字，唯一差异 = `kill_on_drop(true)`，D-3）。
+/// 采样一次 git ref。缺少开发工具属于采样失败，安装后可再次探测。
 pub async fn run_git_sample(cwd: &str) -> SampleOutcome {
+    #[cfg(target_os = "macos")]
+    if peri_mcp_common::shell::git_would_prompt(Some(cwd.as_ref())).await {
+        return SampleOutcome::Failed;
+    }
     let output = match Command::new("git")
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
