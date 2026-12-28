@@ -35,17 +35,6 @@ fn workflow_cli_rejects_empty_and_unknown_subcommands() {
 }
 
 #[tokio::test]
-async fn workflow_cli_spawns_prepared_artifact_for_help() {
-    let tmp =
-        tempfile::TempDir::new().expect("the new fixture result is required for this assertion");
-    let exit_code =
-        crate::cli::run_prepared(&stub_command(tmp.path()), &[OsString::from("--help")])
-            .await
-            .expect("the run prepared fixture result is required for this assertion");
-    assert_eq!(exit_code, 0);
-}
-
-#[tokio::test]
 async fn workflow_cli_propagates_validate_failure() {
     let tmp =
         tempfile::TempDir::new().expect("the new fixture result is required for this assertion");

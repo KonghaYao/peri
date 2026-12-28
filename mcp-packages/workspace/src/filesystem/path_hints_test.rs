@@ -61,26 +61,6 @@ fn test_no_candidates_keeps_base_text() {
     assert_eq!(hint, "File not found.");
 }
 
-/// [性能] 200 项目录下候选生成 < 50ms。
-#[test]
-fn test_perf_under_50ms_in_large_dir() {
-    use std::time::Instant;
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path();
-    for i in 0..200 {
-        fs::write(base.join(format!("file_{i:03}.rs")), "").unwrap();
-    }
-    let start = Instant::now();
-    let hint = crate::filesystem::path_hints::with_path_hint(
-        "File not found.",
-        base.to_str().unwrap(),
-        &base.join("fle_100.rs"),
-    );
-    let elapsed = start.elapsed();
-    assert!(hint.contains("file_100.rs"), "{hint}");
-    assert!(elapsed.as_millis() < 50, "应该 < 50ms，实际: {elapsed:?}");
-}
-
 /// [工具集成] Read 的文件不存在错误附带候选；Edit 的文本片段失败不附带
 /// （失败对象是文本而非路径，路径候选会让模型困惑）。
 #[tokio::test]

@@ -106,8 +106,6 @@ pub fn BgTaskArea(props: &BgTaskAreaProps, mut hooks: Hooks) -> impl Into<AnyEle
     // 显示与命中共用同一份几何。
     let live_area = hooks.use_hook(LiveArea::new);
     let drawn_area = live_area.cell.clone();
-    #[cfg(test)]
-    let probe_area = live_area.cell.clone();
     let line_hits = hooks.use_state(Arc::<Vec<BgTaskLineHit>>::default);
 
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
@@ -158,11 +156,6 @@ pub fn BgTaskArea(props: &BgTaskAreaProps, mut hooks: Hooks) -> impl Into<AnyEle
     *line_hits.write_no_update() = Arc::new(crate::kit::bg_task_click::build_bg_task_line_hits(
         &plan, &sorted, &jobs,
     ));
-    #[cfg(test)]
-    visit_mounted_area(MountedBottomArea {
-        area: probe_area,
-        hits: line_hits,
-    });
 
     element! {
         View(
@@ -400,45 +393,5 @@ pub(super) fn format_elapsed(d: std::time::Duration) -> String {
 #[cfg(test)]
 #[path = "bg_task_area_render_test.rs"]
 mod tests;
-
-/// 测试探针：把最近完成帧的区域与当前热区表交给挂载期访问者。
-///
-/// `State<T>` 没有公开构造 API，热区表只能从真实挂载中取得；区域是共享 cell，
-/// 读到的正是事件期使用的那份绘制回填值。
-#[cfg(test)]
-pub(super) struct MountedBottomArea {
-    pub(super) area: Rc<Cell<Option<Rect>>>,
-    pub(super) hits: State<Arc<Vec<BgTaskLineHit>>>,
-}
-
-#[cfg(test)]
-type ProbeVisitor = Box<dyn FnMut(MountedBottomArea)>;
-
-#[cfg(test)]
-thread_local! {
-    static PROBE: std::cell::RefCell<Option<ProbeVisitor>> = const { std::cell::RefCell::new(None) };
-}
-
-/// 安装挂载期访问者（测试用；每次渲染帧回调一次）。
-#[cfg(test)]
-pub(super) fn install_probe(visitor: ProbeVisitor) {
-    PROBE.with(|slot| *slot.borrow_mut() = Some(visitor));
-}
-
-/// 卸载访问者：断言 panic 也不把句柄泄漏给同线程的后续用例。
-#[cfg(test)]
-pub(super) fn clear_probe() {
-    PROBE.with(|slot| *slot.borrow_mut() = None);
-}
-
-/// 每帧把区域与热区交给测试访问者（不消费）。
-#[cfg(test)]
-pub(super) fn visit_mounted_area(panel: MountedBottomArea) {
-    PROBE.with(|slot| {
-        if let Some(visitor) = slot.borrow_mut().as_mut() {
-            visitor(panel);
-        }
-    });
-}
 
 use crate::kit::atoms::BgDisplayEntry;

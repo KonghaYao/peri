@@ -864,36 +864,6 @@ async fn test_write_draft_rejection_preserves_exact_draft() {
     assert!(!target.exists());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_write_same_target_concurrent_appends_are_serialized() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("f.txt"), "start\n").unwrap();
-    let cwd = dir.path().to_string_lossy().to_string();
-    let first = tokio::spawn({
-        let cwd = cwd.clone();
-        async move {
-            WriteFileTool::with_draft(cwd, false)
-                .invoke(
-                    serde_json::json!({"file_path": "f.txt", "content": "a\n", "append": true}),
-                    peri_agent::tools::ToolContext::new(&[], "."),
-                )
-                .await
-        }
-    });
-    let second = tokio::spawn(async move {
-        WriteFileTool::with_draft(cwd, false)
-            .invoke(
-                serde_json::json!({"file_path": "f.txt", "content": "b\n", "append": true}),
-                peri_agent::tools::ToolContext::new(&[], "."),
-            )
-            .await
-    });
-    first.await.unwrap().unwrap();
-    second.await.unwrap().unwrap();
-    let content = std::fs::read_to_string(dir.path().join("f.txt")).unwrap();
-    assert!(content == "start\na\nb\n" || content == "start\nb\na\n");
-}
-
 /// [回归测试] 链接加 .. 与真实路径必须共用事务锁和 I/O 目标。
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

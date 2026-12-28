@@ -38,7 +38,7 @@ peri-model 和 langfuse-client 是现行 Langfuse 适配依赖，不能由索引
 
 ## 速查表
 
-Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client/langfuse_client.rs` 和 `langfuse-client/src/batcher/worker/batch_worker.rs` 记录经过客户端归一化的错误原因（HTTP 状态、重试次数等），不输出认证头、事件内容或服务端响应体；日志回归位于独立集成测试 `langfuse-client/tests/it/logging.rs`，避免并行单测初始化 tracing callsite 时干扰日志捕获。
+Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client/langfuse_client.rs` 和 `langfuse-client/src/batcher/worker/batch_worker.rs` 记录经过客户端归一化的错误原因（HTTP 状态、重试次数等），不输出认证头、事件内容或服务端响应体。当前缺少同时验证重试原因和敏感字段未出现在日志中的集成测试。
 
 | 我想做什么 | 主文件 | 入口/关键函数 | 关键逻辑 |
 | --- | --- | --- | --- |

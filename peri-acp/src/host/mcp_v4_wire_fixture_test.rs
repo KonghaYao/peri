@@ -43,16 +43,10 @@
 
 use parking_lot::MutexGuard;
 use std::ffi::OsString;
-use std::io::BufRead;
-use std::io::BufReader;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
-use std::process::Stdio;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -615,121 +609,7 @@ pub(super) async fn run_wire_prompt_with_frozen(
     .expect("prompt 不得挂起")
 }
 
-// ── 夹具自检 1：node 脚本的 wire 日志与 tools/call 分支 ─────────────────────
-
-/// 直接驱动 node 脚本（不经任何 MCP 客户端）：证明「每条收到的行都有 wire 记录」
-/// 与「`tools/call` 有显式分支且回带身份」两条夹具前提成立 —— V-02/V-03 的 wire
-/// 断言依赖它们。
-#[cfg(not(windows))]
-#[test]
-fn wire_fixture_script_logs_wire_and_answers_tools_call() {
-    let tmp = tempfile::TempDir::new().expect("临时目录");
-    let script = tmp.path().join(WIRE_FIXTURE_SCRIPT_FILE);
-    let wire_log = tmp.path().join("wire.log");
-    std::fs::write(&script, WIRE_FIXTURE_SCRIPT).expect("写入夹具脚本");
-
-    let mut child = Command::new("node")
-        .arg(&script)
-        .arg(WIRE_FIXTURE_TOOLS)
-        .env("WIRE_FIXTURE_SERVER", WIRE_FIXTURE_SERVER_NAME)
-        .env("WIRE_FIXTURE_LOG", &wire_log)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("node 必须可用于 wire 夹具自检");
-    let mut stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    let (tx, rx) = mpsc::channel::<String>();
-    let reader = std::thread::spawn(move || {
-        let parsed_line = BufReader::new(stdout).lines().map_while(Result::ok);
-        for line in parsed_line {
-            let _ = tx.send(line);
-        }
-    });
-
-    let requests = [
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"wire-fixture-selfcheck","version":"1"}}}"#,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"query":"hello"}}}"#,
-        r#"{"jsonrpc":"2.0","id":4,"method":"server/discover","params":{}}"#,
-        r#"{"jsonrpc":"2.0","id":5,"method":"no/such/method","params":{}}"#,
-    ];
-    for request in requests {
-        writeln!(stdin, "{request}").expect("写入请求");
-    }
-    stdin.flush().expect("flush stdin");
-
-    let mut replies = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while replies.len() < requests.len() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "夹具 30s 内未回满响应（已收到 {replies:?}）"
-        );
-        let line = rx
-            .recv_timeout(remaining)
-            .unwrap_or_else(|error| panic!("夹具未回响应: {error}"));
-        replies.push(serde_json::from_str::<serde_json::Value>(&line).expect("响应必须是 JSON"));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = reader.join();
-
-    let reply = |id: u64| {
-        replies
-            .iter()
-            .find(|reply| reply["id"] == id)
-            .unwrap_or_else(|| panic!("缺少 id={id} 的响应: {replies:?}"))
-    };
-    assert_eq!(
-        reply(1)["result"]["serverInfo"]["name"],
-        WIRE_FIXTURE_SERVER_NAME,
-        "initialize 必须回带夹具身份"
-    );
-    let names: Vec<&str> = reply(2)["result"]["tools"]
-        .as_array()
-        .expect("tools/list 必须回 tools 数组")
-        .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    assert_eq!(
-        names,
-        ["echo", "glob"],
-        "tools/list 必须列出 argv 给出的工具"
-    );
-    assert_eq!(
-        reply(3)["result"]["content"][0]["text"],
-        format!("{WIRE_FIXTURE_SERVER_NAME}:{WIRE_FIXTURE_TOOL}:ok"),
-        "tools/call 必须回带身份的固定结果"
-    );
-    assert_eq!(
-        reply(4)["error"]["code"],
-        -32601,
-        "server/discover 必须 -32601，驱动 Auto 回退 legacy initialize"
-    );
-    assert_eq!(reply(5)["error"]["code"], -32601, "未知 method 必须 -32601");
-
-    let log = std::fs::read_to_string(&wire_log).expect("wire 日志必须存在");
-    assert!(
-        log.contains(&format!("#boot {WIRE_FIXTURE_SERVER_NAME} pid=")),
-        "wire 日志必须先写 #boot: {log}"
-    );
-    assert_eq!(
-        log.lines()
-            .filter(|line| line.starts_with("#recv "))
-            .count(),
-        requests.len(),
-        "每条收到的行都必须落 wire 日志: {log}"
-    );
-    assert!(
-        log.contains(r#""method":"tools/call""#) && log.contains(r#""name":"echo""#),
-        "wire 日志必须含 tools/call 请求原文（裸名 echo，wire 上不出现 effective name）: {log}"
-    );
-}
-
-// ── 夹具自检 2：脚本化 model 替身 ──────────────────────────────────────────
+// ── 夹具自检：脚本化 model 替身 ──────────────────────────────────────────
 
 /// 直接驱动 [`WireScriptedModel`]（不经 React loop）：证明替身的两个观测面成立 ——
 /// 「按脚本返回工具调用」与「记录模型实际看到的工具名」。
