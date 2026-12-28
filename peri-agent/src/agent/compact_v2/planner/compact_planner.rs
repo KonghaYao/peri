@@ -154,8 +154,8 @@ impl ResidentHistoryPressure {
 
     /// Full 无法回收的自有区字节：System 与 protected。
     ///
-    /// 已 excluded 的非 System 条目不会再被 Full 归档，通常已由
-    /// `shrink_after_full_commit` 释放；若仍存在也暂计此处，随后由收缩释放。
+    /// 已 excluded 的非 System 条目在提交后由
+    /// `shrink_after_committed_compaction` 释放；若仍存在也暂计此处，随后由收缩释放。
     #[must_use]
     pub fn irreducible_own_reserved_bytes(&self) -> u64 {
         self.irreducible_own_bytes

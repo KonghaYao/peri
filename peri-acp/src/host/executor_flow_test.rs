@@ -205,8 +205,8 @@ impl Model for FatalModel {
 }
 
 #[cfg(not(windows))]
-struct CapturePromptModel {
-    requests: Arc<Mutex<Vec<ModelRequest>>>,
+pub(super) struct CapturePromptModel {
+    pub(super) requests: Arc<Mutex<Vec<ModelRequest>>>,
 }
 
 #[cfg(not(windows))]
@@ -469,6 +469,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
         continuation_notify: None,
         user_input_mailbox: None,
         async_result_mailbox: None,
+        pending_compact: None,
         compact_exposure: Arc::default(),
         frozen_fallback_builder: None,
     };
@@ -714,6 +715,7 @@ fn make_sentinel_frozen() -> FrozenSessionData {
     use peri_agent::session::FrozenContext;
 
     let mut meta = MetaHarnessState::default();
+    meta.enabled_sections.insert("01_intro".into());
     meta.section_overrides.insert(
         "01_intro".into(),
         Arc::from("FROZEN_SECTION_OVERRIDE_MARKER"),
@@ -733,7 +735,7 @@ fn make_sentinel_frozen() -> FrozenSessionData {
     )
 }
 
-fn make_stage_request(
+pub(super) fn make_stage_request(
     frozen_session: FrozenSessionData,
     agent_overrides: Option<peri_acp_types::agents::AgentOverrides>,
 ) -> StageBuildRequest {
@@ -760,7 +762,7 @@ impl peri_agent::agent::events::AgentEventHandler for ParityFakeEventHandler {
 }
 
 #[cfg(not(windows))]
-fn system_text(request: &ModelRequest) -> String {
+pub(super) fn system_text(request: &ModelRequest) -> String {
     request.messages[0]
         .text_content()
         .expect("首条必须是 system message")
@@ -801,6 +803,9 @@ mod legacy_env_tests;
 
 #[path = "executor_flow_child_chain_test.rs"]
 mod child_chain_tests;
+
+#[path = "child_resume_frozen_test.rs"]
+mod child_resume_frozen_tests;
 
 #[path = "executor_flow_continuation_test.rs"]
 mod continuation_tests;

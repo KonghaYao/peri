@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 /// 冻结期构建的 MetaHarness 状态，随冻结载体（`FrozenContext`）传播；
-/// 会话内不可变（ARC-FROZEN-001）。
+/// 按快照整体替换（仅 Full 提交后，ARC-FROZEN-001）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaHarnessState {
     /// 段落 ID → md 全文；仅含"开关 true 且文档存在"的条目。
     /// 覆盖发生在 `PromptTemplate::new` 构造期，render 无查表开销。
     pub section_overrides: HashMap<String, Arc<str>>,
+    /// 准入时启用的段落，包括暂缺正文的键。
+    pub enabled_sections: HashSet<String>,
     /// 装配期关闭的链槽位名与 builtin 实例策略键集合（配置中 `false` 条目）。
     pub disabled_middlewares: HashSet<String>,
     /// 是否允许使用 compile-time 内置 subagent definitions。
@@ -38,6 +40,7 @@ impl Default for MetaHarnessState {
     fn default() -> Self {
         Self {
             section_overrides: HashMap::new(),
+            enabled_sections: HashSet::new(),
             disabled_middlewares: HashSet::new(),
             built_in_subagents_enabled: true,
             session_title_enabled: true,

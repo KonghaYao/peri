@@ -178,6 +178,15 @@ impl SessionDataPort for RemoteSessionData {
             .await
     }
 
+    async fn replace_frozen_if_equal(
+        &self,
+        id: &ThreadId,
+        expected: &FrozenSnapshotBytes,
+        next: &FrozenSnapshotBytes,
+    ) -> SessionResourceResult<()> {
+        self.write_replace_frozen(id, expected, next).await
+    }
+
     async fn commit_frozen(
         &self,
         id: &ThreadId,

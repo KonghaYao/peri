@@ -45,6 +45,8 @@
 
 不要把两者写反：`x-peri-swarm-contract` 不是请求头，网关也不读取它。
 
+**已批准目标，未实现**（D4）：Swarm HTTP 契约版本 `x-peri-swarm-contract` 由 `1` 升为 `2`；响应头始终为 `2`，请求携带 `x-peri-swarm-expect: 1` 时返回 `409 unsupported_contract`（错误文案同步改为支持 `2`）。不带 expect 头的 OpenAI 兼容客户端仍可连接，但会观察到 D4 新语义（`turns.*` 出现 `waiting`、终态延后、`usage` 归属扩大）。旧客户端须在锁步升级窗口同步改为 `2`，当前仍为 `1`。
+
 ### 1.4 Vault 的 Beta 头
 
 - `/v1/vaults*` 必须带唯一一个 `OpenAI-Beta: agents=v1`；缺失、重复或值不符返回
@@ -609,6 +611,8 @@ Peri 扩展允许在取消事件内指定 `"turn_id": "turn_input_…"`，值取
 宿主替换后旧代的取消和审批目标随 gate 丢弃。迟到的取消重放是 no-op，审批按
 `unknown_required_action` / `required_action_settled` 拒绝。
 
+**已批准目标，未实现**（D4）：`waiting` 期间普通新输入仍返回 `409 turn_in_progress`；显式 steer 作为原 Turn 下一 Attempt 受理（不新建 Turn）。对 `waiting` 的取消在准入锁内直接写 `cancelled`，保留 `started_at` / `created_at` / `usage`，不复用未启动取消；取消后迟到的后台结果不重开原 Turn、不计原 Turn 用量。
+
 ### 5.3 审批答复
 
 只有客户端**声明过的 MCP 绑定**才可能产生审批。待办出现在 `sessions.retrieve` 的
@@ -808,6 +812,8 @@ Swarm 在 ACP `initialize` 中请求 `peri.tokenStats` 与 `peri.usageCoverage`�
 - Cluster / Rivet 的 actor 语义不变：启动扫描只在 `run_mini` 调用；读取结算要求本进程拥有该
   runtime（活槽与内存 turn 为空是所有权证明）。
 
+**已批准目标，未实现**（D4 结算分流）：`settle_interrupted_turn`、读取侧 `reconcile_ownerless_turns`、Mini 启动 `settle_ownerless_sessions` 与 retirement 关停结算均不得把 `waiting` 或等待中的 `in_progress` 置 `failed`：只结算 `queued`（#731），把无主 `in_progress` 规范为 `waiting`，`waiting` 保持；恢复失败、阻断或根无可恢复工作才写 `failed`。存在 open Turn（含 `waiting`）时 `sessions.retrieve/list` 的 `status` 仍投影 `in_progress`（`requires_action` 优先）；`turns.retrieve` 对等待期返回 `status="waiting"`、`completed_at=null`、`error=null`，保留 `started_at` 与已累计 `usage`。
+
 ### 7.2 唯一活执行信号与调用方判定表
 
 `sessions.retrieve` 的 `turn: {requestId, startedAt}` 是 Peri 扩展字段，也是公开 API 中
@@ -833,7 +839,7 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
   在推进。
 - 没有 per-turn 墙钟。普通 prompt 等待终态的安全上限是 1800 s
   （`peri-swarm/src/actor/service.rs` 的 `ATTEMPT_REPLY_TERMINAL_TIMEOUT`），steer 续跑为
-  300 s。超时只把 Swarm turn 置 failed，不向 ACP 发 cancel，模型仍可能继续运行与计费。
+  300 s；它们是每次 Attempt / steer 等待终态的上限，不是 Turn 墙钟（**已批准目标，未实现**（D4）：`waiting` 可长期存在，只能由取消或恢复失败退出）。超时只把当前 Swarm turn 置 failed，不向 ACP 发 cancel，模型仍可能继续运行与计费。
 - 客户端自己的超时阈值只能得出「未知」，不能当作服务端终态；判定终态必须读 `turns`。
 
 ### 7.3 恢复动作：区分旧预留结算和新输入
@@ -859,6 +865,8 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
 3. ACP 用 `session/resume`（省略 `replayFrom`）附着持久 root。
 4. 新 turn 由新 `inputId` 派生（`turn_input_<inputId>`），与旧 turn **没有** parent/attempt
    字段；两者只有时间顺序和旧行的 `failed` 终态。
+
+**已批准目标，未实现**（D4）：失去宿主后，已启动的 open Turn 保留或规范为 `waiting`（`in_progress → waiting`，`waiting` 保持；保留 `created_at` / `started_at` / `usage`），`queued` Turn 仍按 #731 置 `failed`。`session/resume` 的 recovery continuation（`runKind="continuation"`）归原 Turn，作为原 Turn 的下一 Attempt；恢复失败、执行被阻断或根无可恢复工作才把原 Turn 置 `failed`（保留恢复原因分类）。无 live host 期间只读 `turns.retrieve` 返回 `waiting`，`update` / `delete` / `cancel` 仍返回 `502 session_resume_required`；无 per-Turn 墙钟。
 
 恢复后的事实：
 
@@ -894,6 +902,8 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
 | `session/resume` 消费 durable MQ | **会** | 可能产生没有 Swarm turn 的调用 |
 | 终态超时（1800 s / 300 s） | 可能仍在跑 | Swarm 侧 failed，ACP 未取消；调用方重试会再加一次调用 |
 
+**已批准目标，未实现**（D4）：`waiting` 期无 live Attempt，`sessions.retrieve` 的 `turn` 槽为空但会话 `status` 仍为 `in_progress`（存在 open Turn）；`turns.retrieve` 返回 `status="waiting"`、`completed_at=null`、`error=null`。Turn 终态延后到最后一次 Attempt 结算且 `pendingContinuation=false`；`usage` 跨所有已采纳 Attempt 累计（含自动续跑与恢复续跑），等待期与未采纳的并发执行不计入；取消后迟到的后台结果按无 Turn 独立 Attempt，不重开原 Turn、不计原 Turn 用量。
+
 ### 7.5 关联字段与重投对照
 
 | 维度 | 字段 | 读取位置 | 说明 |
@@ -905,6 +915,8 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
 | 尝试序号 / 来源 / 原因 / 父 turn | 无 | — | 只能由调用方写进 `metadata`（字符串）并自建账本 |
 | 用量 | `usage.request_id`、`request_ids`、`model_calls`、`calls`、`coverage` | `turns.retrieve` / `turns.list` | 完成的 turn 可精确关联 provider request id；失败的 turn `usage` 可能为 `null` |
 | 错误 | `turn.error = {code, message}` | `turns.retrieve` | `session.error` 在 `status=failed` 时投影最近一次 failed turn 的 message（控制字符替换为空格、512 字符上限） |
+
+**已批准目标，未实现**（D6/D4）：`turns.*` 字段集合不变，不新增 Attempt 列表、序号、等待原因或 pending 计数；`waiting` 复用既有 `status` 字段；Q1 方案 A 的 `_meta.peri.pendingContinuation` 属 ACP 会话级扩展，不是 Turns 字段或 HTTP 字段。`usage` 在 `waiting` 期间保留已累计值，`completed_at` 只在最终终态写入。
 
 同键 / 新键 / 新会话对照：
 
@@ -1089,6 +1101,8 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `storage_unavailable` | 503 | artifacts 未配置，或 blob 缺失/存储失败/超时（四条 REST 路由与 `upload_artifact`） | 检查 artifact 后端与 blob；不要靠重试掩盖缺失 blob |
 | `invalid_range` | 416 | `GET .../content` 的 `Range` 不满足（越界、反向、多区间、重复头、非 `bytes`） | 改为单个合法字节区间或不带 `Range` |
 
+**已批准目标，未实现**（D4 契约版本 2）：响应头 `x-peri-swarm-contract` 由 `1` 升为 `2`；请求带 `x-peri-swarm-expect: 1` 返回 `409 unsupported_contract`（`details` 为 `{received, supported}`，`supported` 为 `2`）；不带 expect 头的 OpenAI 兼容客户端仍可连接但观察到新语义；旧 `expect: 1` 客户端必须锁步升级。
+
 重试要点：
 
 - `202` 只是受理。重试用**同一**输入键：官方 `events` 消息用同一 `Idempotency-Key`，原生
@@ -1267,6 +1281,7 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 **已知行为边界**：
 
 - 同一会话只准入一个普通 turn；并发追问得到 `409 turn_in_progress`。
+- **已批准目标，未实现**（D4）：`waiting` 期间 `turns.retrieve` 返回 `status="waiting"`、终态延后、`sessions.status` 仍投影 `in_progress`；`turns.*` 字段集合不变；HTTP 契约升为 `2`，`x-peri-swarm-expect: 1` 返回 `409 unsupported_contract`。
 - 无主 open turn 的读取侧结算要求本进程拥有 runtime（活槽与内存 turn 为空是所有权证明）；
   Mini 在启动时结算上一宿主的全部 `running` 会话与 open turn，优雅退出也会结算在途 turn
   （§7.1、#730、#732）。Cluster 中 actor 被卸载、且没有 runtime 可证明时，仍需新键输入恢复。

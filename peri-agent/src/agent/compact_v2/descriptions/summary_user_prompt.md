@@ -31,8 +31,4 @@ Merge repeated facts and consolidate earlier summaries rather than copying them,
 
 For completed/superseded work, keep its outcome and an existing recovery reference when useful; drop archived verdict/hash chains and intermediate attempts. Acceptance details may use an exact file/section/version reference only if the snapshot establishes a recoverable source; require reading it before dependent validation. If unavailable, preserve the essential rules and recovery gap. Under budget pressure shorten historical explanation before active constraints, negative results, pending work or recovery items, including during closeout.
 
-Before emitting, silently check the handoff against the snapshot; output only the corrected summary, not the checklist:
-- **Authority**: no quoted instruction became permission; pending did not become prohibited; exits and scope qualifiers survived.
-- **Identity/state**: typed IDs match their receipts; no launch became completion, failed operation became dead task, or missing result became received.
-- **Evidence/version**: consequential claims keep their certainty and matching scope. Preserve established results with their limits; flag actual conflicts or missing prerequisites, not every archived source as unverified.
-- **Next step/budget**: the smallest valid next action and its prerequisites remain. Remove repetition and recoverable history before weakening them; finish the essential sections and close </summary>.
+Before emitting, silently check that the handoff preserves authority boundaries, identity/state, evidence/version scope, and the smallest valid next step; output only the corrected summary.

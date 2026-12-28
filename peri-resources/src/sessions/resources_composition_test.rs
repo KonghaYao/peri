@@ -317,7 +317,7 @@ impl DoubleDbFixture {
             .unwrap()
     }
     async fn save_child(&self, child: &str, root: &str, workspace: &ResolvedWorkspace) {
-        let root_frozen = match self
+        let parent_frozen = match self
             .facade
             .load_session_snapshot(&root.to_owned())
             .await
@@ -325,10 +325,10 @@ impl DoubleDbFixture {
             .frozen
         {
             FrozenState::Present(frozen) => frozen,
-            other => panic!("root frozen must be present: {other:?}"),
+            other => panic!("parent frozen must be present: {other:?}"),
         };
         let mut target = self.session(child, workspace, Some(root));
-        target.frozen = root_frozen;
+        target.frozen = parent_frozen;
         self.facade
             .save_child(&ChildSnapshot {
                 target,

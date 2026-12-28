@@ -1,6 +1,6 @@
 //! Admission and post-Compact read the same workspace resources.
 //! Post-Compact reads the existing index and documents fresh, with verification.
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use peri_acp_types::{
     builtin_mcp,
@@ -11,7 +11,6 @@ use peri_acp_types::{
     },
 };
 use rmcp::model::{RequestMetaObject, ResourceContents};
-use tokio_util::sync::CancellationToken;
 
 use super::{mcp_client_pool::collect_with_single_recollect, ClientStatus, McpClientPool};
 
@@ -175,14 +174,19 @@ impl McpClientPool {
         Ok(result)
     }
 
-    pub(super) async fn refresh_local_project_instructions(
+    pub(super) async fn read_local_compact_inputs(
         &self,
         session_id: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        // Retain the initial Unix-local scope; other platforms keep frozen instructions.
-        if !cfg!(unix) || cancel.is_cancelled() || !self.is_open() {
-            return Ok(());
+        enabled: &std::collections::HashSet<String>,
+    ) -> Result<
+        (
+            ProjectInstructionSnapshot,
+            std::collections::HashMap<String, String>,
+        ),
+        String,
+    > {
+        if !cfg!(unix) || !self.is_open() {
+            return Err("unsupported workspace".into());
         }
         let _refresh = self
             .project_instruction_refresh
@@ -192,7 +196,7 @@ impl McpClientPool {
             .project_instruction_epoch
             .load(std::sync::atomic::Ordering::Relaxed);
         let Some(context) = self.builtin_instance_context() else {
-            return Ok(());
+            return Err("local workspace unavailable".to_owned());
         };
         // The unified builtin router can proxy its workspace capability.
         // Outer builtin transport identity alone does not prove a local provider.
@@ -200,17 +204,17 @@ impl McpClientPool {
             || session_id.is_empty()
             || self.workspace_source_closed(&context.closed)
         {
-            return Ok(());
+            return Err("local workspace unavailable".to_owned());
         }
         let Some(handle) = self.capability_client_visible_to("workspace", Some(session_id)) else {
-            return Ok(());
+            return Err("local workspace unavailable".to_owned());
         };
         // A locally assembled handler, not a remotely selected workspace or a
         // same-name connection that claims to implement the workspace protocol.
         if !matches!(handle.source.as_ref(), Some(ConfigSource::Builtin { instance })
             if instance == "workspace" || builtin_mcp::is_v5_server_name(instance))
         {
-            return Ok(());
+            return Err("local workspace unavailable".to_owned());
         }
         if !matches!(handle.status, ClientStatus::Connected) {
             return Err("local workspace instruction provider is not connected".into());
@@ -220,14 +224,47 @@ impl McpClientPool {
             .as_ref()
             .ok_or("local workspace reader unavailable")?;
         let _permit = handle.call_gate.try_acquire().map_err(str::to_owned)?;
-        let (main, local) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(()),
-            result = peri_time::timeout(
-                Duration::from_secs(2),
-                self.read_workspace_instruction_documents(&handle.name, peer, true),
-            ) => result.map_err(|_| "workspace instruction refresh timed out".to_owned())??,
+        let (main, local) = self
+            .read_workspace_instruction_documents(&handle.name, peer, true)
+            .await?;
+        let mut docs = std::collections::HashMap::new();
+        use peri_acp_types::workspace_resources::{
+            meta_uri, META_KEY_DIGEST, META_KEY_SECTION_ABSENT,
         };
+        for id in enabled {
+            let uri = meta_uri(id).ok_or("invalid workspace section id")?;
+            let mut request = RequestMetaObject::default();
+            request
+                .0
+                 .0
+                .insert(META_KEY_VERIFY_PROJECT_INSTRUCTIONS.to_owned(), true.into());
+            let (result, _) = self
+                .read_resource_with_meta(&handle.name, &uri, peer, Some(request))
+                .await
+                .map_err(|_| "workspace section verification failed")?;
+            let text = verified_text(&result, &uri)?;
+            let [ResourceContents::TextResourceContents {
+                meta: Some(source), ..
+            }] = result.contents.as_slice()
+            else {
+                return Err("missing section provenance".into());
+            };
+            if source.get(META_KEY_DIGEST).and_then(|v| v.as_str())
+                != Some(digest_bytes(text.as_bytes()).as_str())
+            {
+                return Err("workspace section digest mismatch".into());
+            }
+            match source
+                .get(META_KEY_SECTION_ABSENT)
+                .and_then(|v| v.as_bool())
+            {
+                Some(true) if text.is_empty() => (),
+                Some(false) => {
+                    docs.insert(id.clone(), text.to_owned());
+                }
+                _ => return Err("ambiguous workspace section status".into()),
+            }
+        }
         let snapshot = ProjectInstructionSnapshot { main, local };
         if [&snapshot.main, &snapshot.local]
             .into_iter()
@@ -236,26 +273,21 @@ impl McpClientPool {
         {
             return Err("workspace instructions contain a reserved prompt boundary".into());
         }
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
         if !self
             .capability_client_visible_to("workspace", Some(session_id))
             .is_some_and(|current| Arc::ptr_eq(&handle, &current))
         {
             return Err("workspace reader changed during instruction refresh".into());
         }
-        let mut overlays = self.project_instruction_overlays.write();
         if self
             .project_instruction_epoch
             .load(std::sync::atomic::Ordering::Relaxed)
-            == epoch
-            && self.is_open()
-            && !cancel.is_cancelled()
+            != epoch
+            || !self.is_open()
         {
-            overlays.insert(session_id.to_owned(), Arc::new(snapshot));
+            return Err("workspace changed during refresh".into());
         }
-        Ok(())
+        Ok((snapshot, docs))
     }
 }
 

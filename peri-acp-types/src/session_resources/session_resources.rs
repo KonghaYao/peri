@@ -27,7 +27,7 @@ use super::{
     HistoryWindowPagePlan, HistoryWindowRows, NewSession, NewSessionDraft, PersistenceRecovery,
     RewindBoundary, RewindCandidate, RewindOutcome, SessionAvailability,
     SessionHistoryWindowBounds, SessionInitialization, SessionMetaPatch, SessionResourceError,
-    SessionResourceErrorKind, SessionResourceResult, SessionSnapshot, TerminalSettlementOutcome,
+    SessionResourceResult, SessionSnapshot, TerminalSettlementOutcome,
 };
 
 /// 会话资源门面：业务侧唯一的会话行为入口。
@@ -36,7 +36,7 @@ use super::{
 /// 来冒充成功。实现者必须同时保证：
 ///
 /// - mutation 先检查访问权限与未决持久化，再落盘；
-/// - `AccessMode::ReadOnly` 下所有 mutation 返回 [`SessionResourceErrorKind::ReadOnlyStore`]；
+/// - `AccessMode::ReadOnly` 下所有 mutation 返回 [`crate::session_resources::SessionResourceErrorKind::ReadOnlyStore`]；
 /// - 结果不确定时返回 [`SessionResourceError::persistence_uncertain`]，不得重试后伪装成功。
 #[allow(clippy::too_many_arguments)] // 历史窗口读取参数为跨层固定契约，逐项显式传递，不包结构体
 #[async_trait]
@@ -194,6 +194,16 @@ pub trait SessionResources: Send + Sync {
         })
     }
 
+    /// Full compact 提交后按旧字节替换，冲突不得覆盖其他宿主的更新。
+    async fn replace_frozen_if_equal(
+        &self,
+        _id: &ThreadId,
+        _expected: &FrozenSnapshotBytes,
+        _next: &FrozenSnapshotBytes,
+    ) -> SessionResourceResult<()> {
+        Err(SessionResourceError::unsupported())
+    }
+
     /// 轻量读取恢复所需的 frozen 原字节，不分页、不装入任何正文。
     ///
     /// 恢复准入只需要 frozen 这一项不可变事实；默认实现拒绝，生产后端必须覆写为
@@ -222,7 +232,7 @@ pub trait SessionResources: Send + Sync {
     ///
     /// 与 [`Self::load_session_snapshot`] 的同一套分类规则，供只关心绑定/workspace 的
     /// 读取（`session/context`、metadata 之外的准入身份）使用；会话不存在是
-    /// [`SessionResourceErrorKind::NotFound`]，损坏与版本不支持是错误，不冒充状态。
+    /// [`crate::session_resources::SessionResourceErrorKind::NotFound`]，损坏与版本不支持是错误，不冒充状态。
     async fn load_session_binding(&self, id: &ThreadId) -> SessionResourceResult<BindingState>;
 
     /// 按会话 ID 读取保存的工作区定位信息，不做目录归属认领或改绑。
@@ -361,9 +371,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         _id: &ThreadId,
     ) -> SessionResourceResult<(HistoryPageBounds, Option<MessageId>)> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 有界读取 `peri.historyWindowV1` 的边界事实：own 最旧/最新稳定身份、durable tail、
@@ -375,9 +383,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         _id: &ThreadId,
     ) -> SessionResourceResult<SessionHistoryWindowBounds> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 只读计划指定的有界 keyset 区间（before/after 双向），返回候选行/指定正文。
@@ -396,9 +402,7 @@ pub trait SessionResources: Send + Sync {
         _id: &ThreadId,
         _plan: &HistoryWindowPagePlan,
     ) -> SessionResourceResult<HistoryWindowRows> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 按稳定条目身份在固定 tail 内重新定位；内部复用双向 keyset 计划。
@@ -445,9 +449,7 @@ pub trait SessionResources: Send + Sync {
         _committed_tail: Option<&HistoryCommittedTail>,
         _read_ticket: &HistoryReadTicket,
     ) -> SessionResourceResult<HistoryEntryMetadata> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// Optional single-snapshot reader for own entries. Other stores use bounded chunks.
@@ -478,9 +480,7 @@ pub trait SessionResources: Send + Sync {
         _committed_tail: Option<&HistoryCommittedTail>,
         _read_ticket: &HistoryReadTicket,
     ) -> SessionResourceResult<HistoryBodyChunk> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 自有**有效**条目的存储序键（`position` 的事实源）：`message_id → 存储序键`。
@@ -509,9 +509,7 @@ pub trait SessionResources: Send + Sync {
         _source: &ThreadId,
         _anchor: MessageId,
     ) -> SessionResourceResult<crate::context_archive::ArchiveRoot> {
-        Err(crate::session_resources::SessionResourceError::new(
-            crate::session_resources::SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// Bounded archive metadata access, including excluded anchors. Unsupported adapters fail closed.
@@ -520,9 +518,7 @@ pub trait SessionResources: Send + Sync {
         _id: &ThreadId,
         _query: &crate::context_archive::ArchiveMetadataQuery,
     ) -> SessionResourceResult<crate::context_archive::ArchiveMetadataPage> {
-        Err(crate::session_resources::SessionResourceError::new(
-            crate::session_resources::SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// Read only the requested canonical byte interval below a stable committed tail.
@@ -531,9 +527,7 @@ pub trait SessionResources: Send + Sync {
         _id: &ThreadId,
         _query: &crate::context_archive::ArchiveChunkQuery,
     ) -> SessionResourceResult<crate::context_archive::ArchiveChunk> {
-        Err(crate::session_resources::SessionResourceError::new(
-            crate::session_resources::SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// Read a bounded batch in request order. Adapters may combine it into one I/O.
@@ -575,9 +569,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         _id: &ThreadId,
     ) -> SessionResourceResult<crate::recovery::RecoveryScope> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 进入根时的遗留 Active 收敛候选：该根子树中 `agent_status = active` 且
@@ -590,9 +582,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         _id: &ThreadId,
     ) -> SessionResourceResult<Vec<crate::recovery::InterruptedThread>> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
     async fn session_environment_id(
         &self,
@@ -608,24 +598,18 @@ pub trait SessionResources: Send + Sync {
     }
 
     async fn list_machines(&self) -> SessionResourceResult<Vec<crate::workspace::MachineInfo>> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     async fn list_workspaces(
         &self,
         _machine_id: &str,
     ) -> SessionResourceResult<Vec<crate::workspace::WorkspaceInfo>> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     async fn rename_machine(&self, _machine_id: &str, _name: &str) -> SessionResourceResult<()> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 按 scope/cursor/limit 分页列举；过滤在数据端完成。
@@ -831,16 +815,14 @@ pub trait SessionResources: Send + Sync {
     ///
     /// 同一 ID 的既有 MQ 行内容一致时复用原接纳结果（含原入队时间）；同一 ID 已在历史
     /// 返回 [`crate::session::MqEnqueueDisposition::AlreadyHandedOff`]；内容冲突或 ID 属于其他 thread
-    /// 返回 [`SessionResourceErrorKind::Conflict`]，不覆盖旧行也不改路由。
+    /// 返回 [`crate::session_resources::SessionResourceErrorKind::Conflict`]，不覆盖旧行也不改路由。
     /// `enqueued_at` 由存储端生成，重试不得改写。
     async fn mq_enqueue(
         &self,
         _thread_id: &ThreadId,
         _input: MqInput,
     ) -> SessionResourceResult<MqEnqueueOutcome> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 按 `(enqueued_at, id)` 升序读取本 thread 的 MQ 行；只读，不消费。
@@ -849,9 +831,7 @@ pub trait SessionResources: Send + Sync {
         _thread_id: &ThreadId,
         _filter: MqFilter,
     ) -> SessionResourceResult<Vec<MqEntry>> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// MQ 控制面投影：与 [`Self::mq_query`] 同过滤语义，但不解码正文。
@@ -894,9 +874,7 @@ pub trait SessionResources: Send + Sync {
         _thread_id: &ThreadId,
         _id: MessageId,
     ) -> SessionResourceResult<MqCancelOutcome> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 原子移交：同一事务/批次内写历史并删除 MQ 行。
@@ -908,16 +886,12 @@ pub trait SessionResources: Send + Sync {
         _thread_id: &ThreadId,
         _selection: MqReceiveSelection,
     ) -> SessionResourceResult<MqReceiveOutcome> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 清空本 thread 的全部 MQ 行；只给 rewind 与 thread 生命周期调用。
     async fn mq_clear(&self, _thread_id: &ThreadId) -> SessionResourceResult<()> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 按稳定消息 ID 查询历史事实：该 ID 是否已作为**本 thread** 的消息持久存在。
@@ -929,9 +903,7 @@ pub trait SessionResources: Send + Sync {
         _thread_id: &ThreadId,
         _id: MessageId,
     ) -> SessionResourceResult<bool> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 本地 child 终态结算：终态、工作意图与结果消息的 MQ 接纳一次提交。
@@ -952,9 +924,7 @@ pub trait SessionResources: Send + Sync {
         _target: &ThreadId,
         _message: MqInput,
     ) -> SessionResourceResult<MqEnqueueOutcome> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 无结果终态结算：仅从 active 原子写入终态及工作意图；已有终态不改写。
@@ -965,9 +935,7 @@ pub trait SessionResources: Send + Sync {
         _status: AgentStatus,
         _work_state: WorkState,
     ) -> SessionResourceResult<TerminalSettlementOutcome> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 关闭结算：保留提醒写入与 MQ 快照水位删除在同一次提交中完成。
@@ -979,9 +947,7 @@ pub trait SessionResources: Send + Sync {
         _reminders: &[crate::session::RetainedReminder],
         _rows: &[MqEntry],
     ) -> SessionResourceResult<()> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 仅测试：让下一次原子移交在写入前暂停；默认实现忽略门控。

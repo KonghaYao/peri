@@ -378,7 +378,7 @@ fn make_tool_with_model(model: MockModel) -> (GoalTool, Arc<dyn GoalController>)
 
 #[tokio::test]
 async fn test_goal_complete_with_model_验证通过() {
-    let (tool, _controller) = make_tool_with_model(MockModel::with_response(
+    let (tool, controller) = make_tool_with_model(MockModel::with_response(
         r#"{"achieved": true, "evidence": "所有测试通过"}"#,
     ));
 
@@ -401,11 +401,12 @@ async fn test_goal_complete_with_model_验证通过() {
         result.contains("所有测试通过"),
         "应包含验证证据，实际：{result}"
     );
+    assert_eq!(controller.snapshot().status, Some(GoalStatus::Complete));
 }
 
 #[tokio::test]
-async fn test_goal_complete_with_model_验证失败() {
-    let (tool, _controller) = make_tool_with_model(MockModel::with_response(
+async fn test_goal_complete_with_model_验证未通过_不阻塞完成() {
+    let (tool, controller) = make_tool_with_model(MockModel::with_response(
         r#"{"achieved": false, "missing": "缺少边界测试"}"#,
     ));
 
@@ -420,22 +421,30 @@ async fn test_goal_complete_with_model_验证失败() {
         .invoke(json!({"action": "complete"}), ToolContext::new(&[], "."))
         .await
         .unwrap();
-    // 验证失败：goal 保持 Active，返回"未达成"提示
+    // 辅助模型结论仅作建议：goal 仍按默认语义完成，提示缺失项
     assert!(
-        result.contains("Goal not yet achieved"),
-        "验证失败应返回未达成提示，实际：{result}"
+        result.contains("Goal completed"),
+        "默认 complete 不应被辅助模型阻塞，实际：{result}"
+    );
+    assert!(
+        result.contains("Verifier note (advisory)"),
+        "应把验证结论降为建议提示，实际：{result}"
     );
     assert!(
         result.contains("缺少边界测试"),
         "应包含 missing 描述供 LLM 参考，实际：{result}"
     );
+    assert_eq!(
+        controller.snapshot().status,
+        Some(GoalStatus::Complete),
+        "goal 状态应进入 Complete"
+    );
 }
 
 #[tokio::test]
-async fn test_goal_complete_model_返回非法_json_默认未达成() {
-    // LLM 返回纯文本（无 JSON），parse_verdict 宽松解析失败 → 默认 achieved=false
-    let (tool, _controller) =
-        make_tool_with_model(MockModel::with_response("目标看起来还没完成。"));
+async fn test_goal_complete_model_返回非法_json_仅作建议() {
+    // LLM 返回纯文本（无 JSON），parse_verdict 宽松解析失败 → 仅作建议提示
+    let (tool, controller) = make_tool_with_model(MockModel::with_response("目标看起来还没完成。"));
 
     tool.invoke(
         json!({"action": "create", "objective": "完成重构"}),
@@ -449,19 +458,20 @@ async fn test_goal_complete_model_返回非法_json_默认未达成() {
         .await
         .unwrap();
     assert!(
-        result.contains("Goal not yet achieved"),
-        "非法 JSON 应默认判未达成（fail-safe），实际：{result}"
+        result.contains("Goal completed"),
+        "解析失败不应阻塞完成，实际：{result}"
     );
     assert!(
         result.contains("Failed to parse verifier LLM output"),
         "应提示解析失败原因，实际：{result}"
     );
+    assert_eq!(controller.snapshot().status, Some(GoalStatus::Complete));
 }
 
 #[tokio::test]
 async fn test_goal_complete_model_空输出_报告停止原因() {
     // 复现 reasoning 模型耗尽输出预算：只有 thinking，没有正文。
-    let (tool, _controller) =
+    let (tool, controller) =
         make_tool_with_model(MockModel::with_response_and_stop("", StopReason::MaxTokens));
 
     tool.invoke(
@@ -476,6 +486,10 @@ async fn test_goal_complete_model_空输出_报告停止原因() {
         .await
         .unwrap();
     assert!(
+        result.contains("Goal completed"),
+        "空输出不应阻塞完成，实际：{result}"
+    );
+    assert!(
         result.contains("verifier returned no text"),
         "空输出应报告真实故障，实际：{result}"
     );
@@ -483,12 +497,13 @@ async fn test_goal_complete_model_空输出_报告停止原因() {
         result.contains("MaxTokens"),
         "应包含停止原因，实际：{result}"
     );
+    assert_eq!(controller.snapshot().status, Some(GoalStatus::Complete));
 }
 
 #[tokio::test]
 async fn test_goal_complete_model_空输出_非预算原因不误报() {
     // EndTurn 下的空响应不是输出预算故障，不能给出预算诊断。
-    let (tool, _controller) = make_tool_with_model(MockModel::with_response(""));
+    let (tool, controller) = make_tool_with_model(MockModel::with_response(""));
 
     tool.invoke(
         json!({"action": "create", "objective": "完成重构"}),
@@ -502,6 +517,10 @@ async fn test_goal_complete_model_空输出_非预算原因不误报() {
         .await
         .unwrap();
     assert!(
+        result.contains("Goal completed"),
+        "空输出不应阻塞完成，实际：{result}"
+    );
+    assert!(
         result.contains("empty response"),
         "应报告空响应，实际：{result}"
     );
@@ -509,6 +528,7 @@ async fn test_goal_complete_model_空输出_非预算原因不误报() {
         !result.contains("output budget was exhausted"),
         "非 MaxTokens 不应诊断为预算故障，实际：{result}"
     );
+    assert_eq!(controller.snapshot().status, Some(GoalStatus::Complete));
 }
 
 /// 断言验证请求不覆盖 auxiliary model 的输出预算。
@@ -577,8 +597,8 @@ async fn test_goal_complete_model_继承辅助模型输出预算() {
 }
 
 #[tokio::test]
-async fn test_goal_complete_model_调用失败_传播错误() {
-    let (tool, _controller) = make_tool_with_model(MockModel::failing());
+async fn test_goal_complete_model_调用失败_不阻塞完成() {
+    let (tool, controller) = make_tool_with_model(MockModel::failing());
 
     tool.invoke(
         json!({"action": "create", "objective": "完成重构"}),
@@ -587,15 +607,21 @@ async fn test_goal_complete_model_调用失败_传播错误() {
     .await
     .unwrap();
 
-    // LLM complete 抛错 → handle_complete 通过 ? 传播为 ToolExecutionFailed（is_error=true）
-    let err = tool
+    // 辅助 LLM 失败只产生建议提示，不阻塞 goal 完成
+    let result = tool
         .invoke(json!({"action": "complete"}), ToolContext::new(&[], "."))
         .await
-        .expect_err("LLM 调用失败应返回 error");
+        .unwrap();
+    assert!(result.contains("Goal completed"), "实际：{result}");
     assert!(
-        err.to_string().contains("model protocol error"),
-        "错误应包含原始 LLM 错误信息，实际：{err}"
+        result.contains("Verifier note (advisory)"),
+        "实际：{result}"
     );
+    assert!(
+        result.contains("model protocol error"),
+        "提示应包含原始 LLM 错误信息，实际：{result}"
+    );
+    assert_eq!(controller.snapshot().status, Some(GoalStatus::Complete));
 }
 
 #[tokio::test]

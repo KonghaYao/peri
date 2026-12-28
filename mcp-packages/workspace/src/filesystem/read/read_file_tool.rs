@@ -273,7 +273,7 @@ impl BaseTool for ReadFileTool {
                 "offset": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "1-based start line. OMIT by default. Use an already observed or user-provided line number; NEVER guess or estimate. Continue from the last line actually shown plus 1."
+                    "description": "1-based start line. OMIT by default. Prefer an already observed or user-provided line number; approximate offsets are allowed when locating a region. Continue from the last line actually shown plus 1."
                 },
                 "limit": {
                     "type": "integer",

@@ -1,5 +1,7 @@
-//! One speculative Full per live turn at a time. The worker has no history writer.
-//! Compact is the only stage that can activate the reserved, invisible message.
+//! Session-scoped speculative Full: one background summary at a time. The worker has no
+//! history writer; Compact is the only stage that can activate the reserved, invisible
+//! message. Normal turn exit keeps the task alive; a later Compact observation restores
+//! the slot and publishes, while explicit cancel/close/rewind invalidates it.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +10,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::compact_v2::full::{capture_full, PreparedFull};
 use crate::agent::compact_v2::{
@@ -21,10 +24,11 @@ use crate::messages::{BaseMessage, MessageId};
 use crate::session::async_result_mailbox::ProtectedResults;
 use crate::session::MessageTranscript;
 
+/// 会话级后台异步摘要任务状态（最多一个在途任务；跨 turn 存活）。
 #[derive(Default)]
-pub(crate) struct PendingCompact {
+pub struct PendingCompact {
     job: Mutex<Option<Job>>,
-    // A failing provider must not be retried on every new usage sample.
+    // A failing provider must not be retried on every new usage sample in the same turn.
     failed_this_turn: AtomicBool,
 }
 
@@ -39,6 +43,8 @@ pub(super) enum Poll {
 pub(super) struct Job {
     slot: MessageId,
     prefix: (u64, u64),
+    prefix_ids: Vec<MessageId>,
+    cancel: Arc<CancellationToken>,
     capabilities: ProviderCapabilities,
     model: Arc<dyn peri_model::Model>,
     config: CompactConfig,
@@ -52,11 +58,12 @@ impl Drop for Job {
 }
 
 /// Loop exits include errors and early returns, and another StageContext clone may survive.
+/// A normal turn exit only resets the per-turn failure latch; the session-scoped task keeps
+/// running until a later Compact observes it or an explicit invalidation drops it.
 pub(crate) struct TurnGuard(Arc<PendingCompact>);
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        self.0.cancel();
         self.0.failed_this_turn.store(false, Ordering::Relaxed);
     }
 }
@@ -73,7 +80,8 @@ impl PendingCompact {
         }
     }
 
-    pub(super) fn cancel(&self) {
+    /// Drop any uncommitted background summary (explicit cancel, close, or rewind).
+    pub fn cancel(&self) {
         self.job.lock().take();
     }
 
@@ -88,8 +96,17 @@ impl PendingCompact {
         resident: bool,
         due: bool,
     ) -> Poll {
-        let Some(job) = self.job.lock().take() else {
+        let mut pending = self.job.lock();
+        let Some(job) = pending.take() else {
             return Poll::Continue;
+        };
+        if job.cancel.is_cancelled() {
+            tracing::info!(slot = ?job.slot, "discarded cancelled compact reservation");
+            return Poll::Continue;
+        }
+        let recoverable = {
+            let transcript = ctx.session.transcript.read();
+            transcript.compact_prefix() == job.prefix || job.restore_position(&transcript).is_some()
         };
         if resident
             || config != &job.config
@@ -99,7 +116,7 @@ impl PendingCompact {
                 .compact_llm
                 .as_ref()
                 .is_some_and(|model| Arc::ptr_eq(model, &job.model))
-            || ctx.session.transcript.read().compact_prefix() != job.prefix
+            || !recoverable
         {
             tracing::info!(slot = ?job.slot, "discarded stale compact reservation");
             return Poll::Continue;
@@ -107,12 +124,45 @@ impl PendingCompact {
         if due || job.task.is_finished() {
             return Poll::Publish(job);
         }
-        *self.job.lock() = Some(job);
+        *pending = Some(job);
         Poll::Running
     }
 }
 
 impl Job {
+    fn restore_position(&self, transcript: &MessageTranscript) -> Option<usize> {
+        // Same-instance edits are governed strictly by `prefix_generation`.
+        if transcript.view_revision().instance == self.prefix.0
+            || transcript.get(self.slot).is_some()
+        {
+            return None;
+        }
+        let mut matched = 0usize;
+        let mut inserted_after = None;
+        for (index, entry) in transcript.entries().iter().enumerate() {
+            if transcript.is_excluded(entry.id()) {
+                continue;
+            }
+            if matched < self.prefix_ids.len() {
+                if self.prefix_ids[matched] != entry.id() {
+                    return None;
+                }
+                matched += 1;
+                inserted_after = Some(index);
+            }
+            if matched == self.prefix_ids.len() {
+                break;
+            }
+        }
+        if matched != self.prefix_ids.len() {
+            return None;
+        }
+        let position = inserted_after
+            .map(|index| index + 1)
+            .unwrap_or_else(|| transcript.ancestor_len());
+        Some(position.max(transcript.ancestor_len()))
+    }
+
     pub(super) fn retained_work(&self, transcript: &MessageTranscript) -> bool {
         crate::agent::stages::compact_progress::CompactBudgetRecovery::has_new_work_after(
             Some(self.slot),
@@ -125,15 +175,48 @@ impl Job {
     /// publication may already have reached durable storage.
     pub(super) async fn finish(
         mut self,
-        transcript: &MessageTranscript,
-    ) -> AgentResult<PreparedFull> {
+        transcript: &mut MessageTranscript,
+    ) -> AgentResult<(PreparedFull, bool)> {
+        if self.cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+        let _ = self.validate_prefix(transcript)?;
         let ready = (&mut self.task)
             .await
             .map_err(|error| AgentError::LlmError(format!("compact worker: {error}")))??;
-        if transcript.compact_prefix() != self.prefix || transcript.has_staged() {
+        if self.cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+        if let Some(position) = self.validate_prefix(transcript)? {
+            transcript
+                .restore_compact_slot(self.slot, position)
+                .map_err(|error| {
+                    AgentError::LlmError(format!("compact slot restore failed: {error}"))
+                })?;
+            self.prefix = transcript.compact_prefix();
+        }
+        if transcript.has_staged() || transcript.compact_prefix() != self.prefix {
             return Err(AgentError::LlmError("compact prefix changed".into()));
         }
-        Ok(ready)
+        let retained_work = self.retained_work(transcript);
+        Ok((ready, retained_work))
+    }
+
+    fn validate_prefix(&self, transcript: &MessageTranscript) -> AgentResult<Option<usize>> {
+        if transcript.has_staged() {
+            return Err(AgentError::LlmError("compact prefix changed".into()));
+        }
+        if transcript.compact_prefix() == self.prefix {
+            return Ok(None);
+        }
+        // Same-instance edits are governed strictly by `prefix_generation`.
+        if transcript.view_revision().instance == self.prefix.0 {
+            return Err(AgentError::LlmError("compact prefix changed".into()));
+        }
+        let Some(position) = self.restore_position(transcript) else {
+            return Err(AgentError::LlmError("compact prefix changed".into()));
+        };
+        Ok(Some(position))
     }
 }
 
@@ -165,15 +248,22 @@ pub(super) async fn start(
         return Ok(());
     }
     let slot = plan.summary_id;
+    let prefix_ids: Vec<MessageId> = transcript
+        .entries()
+        .iter()
+        .filter(|entry| !transcript.is_excluded(entry.id()))
+        .map(|entry| entry.id())
+        .collect();
     transcript.reserve_compact_slot(slot).await?;
     let cancel = ctx.session.turn.cancel_token.clone();
+    let task_cancel = cancel.clone();
     let worker = model.clone();
     let settings = config.clone();
     let task = tokio::spawn(async move {
         let scoped = ScopedModel::new(worker.as_ref(), attribution);
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(AgentError::Interrupted),
+            _ = task_cancel.cancelled() => Err(AgentError::Interrupted),
             result = tokio::time::timeout(
                 Duration::from_secs(180),
                 plan.generate(&scoped, &settings),
@@ -183,6 +273,8 @@ pub(super) async fn start(
     *pending.job.lock() = Some(Job {
         slot,
         prefix: transcript.compact_prefix(),
+        prefix_ids,
+        cancel,
         capabilities: ctx.runtime.llm.provider_capabilities(),
         model,
         config: config.clone(),

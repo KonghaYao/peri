@@ -26,7 +26,7 @@ Start with tasks, ownership and acceptance criteria. Specialize a role only when
 
 Prefer `.claude/agents/<id>.md` in the actual project cwd. Respect an existing same-project agent directory convention if it is a supported root. Preserve any user-maintained definition and reject same-ID collisions across local, built-in, and plugin catalogs; don't create a shadow role. Do not change root `AGENTS.md`, user/global settings, active plugin config or project permissions. An optional reviewed roster may record role ID → path/revision, handoff and adoption decision in `.peri/teams/`. Never put secrets or full transcripts in definitions or roster notes.
 
-Use supported frontmatter with an explicit minimum tool allowlist and `model: inherit` unless another configured tier is needed and approved. Missing tools inherits parent tools; an empty list grants none. Do not use wildcard tool inheritance to fix a missing tool. Do not add hooks, ambient MCP, bypass permission modes, wide write scope, timers, or new delegation privileges. Example read-only lane; confirm these exact tool names exist before adopting it:
+Use supported frontmatter with an explicit minimum tool allowlist and `model: inherit` unless another configured tier is needed and allowed by project rules. Missing tools inherits parent tools; an empty list grants none. Do not use wildcard tool inheritance to fix a missing tool. Do not add hooks, ambient MCP, bypass permission modes, wide write scope, timers, or new delegation privileges. Example read-only lane; confirm these exact tool names exist before adopting it:
 
 ```markdown
 ---
@@ -39,7 +39,7 @@ tools: [Read, Grep, Glob]
 Read only the task's scoped sources. Return evidence paths, constraints and one checkable next step. Do not edit files, execute commands or claim that an unrun check passed.
 ```
 
-Independently verify changed paths, ID/name, loaded definition and allowed tools. Use the workspace resource reader to confirm `agent://project/<id>/agent.md` resolves to the intended version. Then verify that the actual invocation loader selects that definition for the exact ID in this workspace; a project resource can shadow a builtin, so neither an explicit resource read nor a frozen catalog alone proves which definition will launch. Only if authorized and independently bounded, try one read-only smoke assignment. A definition allowlist is not a filesystem sandbox or a promise that a different recovery route preserves that tool set. A valid file is not proof of activation. A frozen catalog may be old; if the runtime has not discovered the new role, report activation pending and use a supported refresh or new session. Do not pretend an unavailable role ran.
+After writing a role definition, rely on the Write result and confirm one available load path for the exact ID in this workspace (for example `agent://project/<id>/agent.md` resolves to the intended version, or the invocation loader selects it); a project resource can shadow a builtin. If the runtime has not discovered the new role, report activation pending and use a supported refresh or new session; do not pretend an unavailable role ran. A definition allowlist is not a filesystem sandbox or a promise that a different recovery route preserves that tool set.
 
 ## Keep improving the team
 

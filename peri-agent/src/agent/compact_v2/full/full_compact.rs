@@ -428,7 +428,7 @@ impl PreparedFull {
             transcript.activate_compact_slot(message, change).await?;
         } else {
             change.appended_messages.insert(0, message);
-            transcript.commit_compaction_lifecycle(change).await?;
+            transcript.commit_full_compaction_lifecycle(change).await?;
         }
         transcript.mark_full_compaction_committed();
 

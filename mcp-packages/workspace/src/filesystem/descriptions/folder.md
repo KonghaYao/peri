@@ -8,7 +8,7 @@ Operations:
 
 Usage:
 - The folder_path parameter must be an absolute path, not a relative path
-- You can call multiple tools in a single response. It is always better to check directory existence before creating or listing
+- You can call multiple tools in a single response
 - When creating a directory, the recursive parameter defaults to true, creating all necessary parent directories
 
 Notes:

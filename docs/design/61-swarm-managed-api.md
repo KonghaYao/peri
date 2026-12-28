@@ -42,6 +42,20 @@ list 的 `agent_id` 按会话快照精确过滤后才分页。`root` 只匹配 i
 
 发送审批答复时须给出当前 request ID，决策支持 approve、deny、cancel。禁止将旧 turn 的审批重定向到新 turn。先交付给活动请求，再持久化结算，最后从内存待办移除。送达失败返回 502；结算写入失败返回 `503 required_action_settlement_failed` 并保留待办。重连时先结算过期项，回放按 pending/settled 折叠，再补当前有效快照，覆盖申请早于游标但仍待答复的情况。审批结算本身不会结束 turn。更新会话可替换支持的模型、工具、metadata 与 prompt cache 选项，修改 instructions 不受支持。更新和删除在 live turn 存在时返回冲突；无 live runtime 但持久 turn 仍开放时，返回 `session_resume_required`，先完成恢复判定。[审批验证](../verification/peri-swarm-requires-action-2026-11-21.md) · [子线程投影](../verification/peri-swarm-subagents-2026-11-27.md)
 
+## Turn / Attempt 与等待期（已批准目标，未实现）
+
+Turn 是 Swarm 准入/托管层的持久任务单元；Attempt 是 ACP Host 发起的一次 prompt 派发及 ReAct 执行。Turn : Attempt = 1 : 0..n，Attempt : Turn = 0..1。`turns.*` 仍是唯一公开 Turn 表面，字段集合不变（`id/object/agent_id/session_id/status/created_at/started_at/completed_at/subagent_id/error/usage`），不暴露 Attempt 列表、序号、等待原因或 pending 计数。术语见[术语表](../reference/glossary.md#回合与执行)，跨模块契约见 [ARC-TURN-001](../standards/architecture-contracts.md#arc-turn-001)。
+
+以下为已批准目标，未实现（D4 / Q1 方案 A），Phase 2 合入前不是现行运行时保证：
+
+- 状态机：`queued → in_progress ⇄ waiting → completed / failed / cancelled`。`waiting` 表示当前无 Attempt 在跑，但原 Turn 仍预期自动续跑（后台结果 / pending result）或恢复；等待期仍占同一会话唯一 open Turn 名额，普通新输入仍返回 `409 turn_in_progress`，等待期显式 steer 为同 Turn 下一 Attempt（`runKind="queued"`），不新建 Turn。
+- 终态：只在最后一次 Attempt 结算且宿主报告 `pendingContinuation=false` 且无未决 steer 时写入；用户取消任意 open Turn 立即写入 `cancelled` 且不可重开。等待期取消保留 `created_at` / `started_at` / `usage`，不复用 `cancel_unstarted_turn`。`queued` Turn 在宿主丢失时仍按 #731 置 `failed`。
+- 续跑归属：宿主自动续跑（`runKind="continuation"`，会话级 `_meta.peri.pendingContinuation`）归开启相关工作的原 Turn，不新建 Turn，不向宿主传 TurnId（D7）。宿主丢失时已启动 open Turn 规范为 `waiting`，恢复续跑归原 Turn；只有恢复失败、阻断或根无可恢复工作才写 `failed`。无 per-Turn 墙钟；1800 s / 300 s 是每次 Attempt / steer 等待终态的上限，不是 Turn 墙钟。
+- usage 与输出：`usage` 跨所有已采纳 Attempt 累计（含自动续跑与恢复续跑），等待期与未采纳的并发执行不计入；`started_at` 为第一个 Attempt 启动时间，`completed_at` 只在最终终态写入；`waiting` 行返回 `completed_at=null`、`error=null` 并保留已累计 `usage`。Turn 级 `agent.session.turn.in_progress` 与 `TurnEvent::Started` 只发一次；终态事件只在最终终态发一次，`waiting ↔ in_progress` 不重发。
+- 会话投影：只要存在 open Turn（`queued` / `in_progress` / `waiting`），`sessions.retrieve/list` 的 `status` 投影为 `in_progress`（`requires_action` 优先）；不新增 `SessionStatus` 取值。`SessionView.turn` 仍只投影 live Attempt 槽，等待期为空形状。
+- 取消后迟到结果：原 Turn 已终态后到达的后台结果不重开、不新建 Turn，按无 Turn 的独立 Attempt 处理，不计原 Turn usage。
+- HTTP 契约：`x-peri-swarm-contract` 由 `1` 升为 `2`（响应头始终 `2`）；请求携带 `x-peri-swarm-expect: 1` 时返回 `409 unsupported_contract`；不带 expect 的 OpenAI 兼容客户端仍可连接，但会观察到 D4 新语义（见[接入指南](../reference/swarm-agent-integration.md) §1.3 与 §7）。不新增表/列/字段，无 DB schema 变更。
+
 ## 事件日志与续读
 
 流式创建在 JSON 请求体中传 `stream: true`，可选 `stream_options.include_obfuscation`。独立订阅使用 `GET .../{id}/events?include_obfuscation=false` 关闭填充。两者默认在官方事件加随机字母数字 `obfuscation`，仅影响当前连接。自定义帧、持久行、事件身份与续读游标都不包含填充。非流式创建附带 `stream_options` 返回 400。

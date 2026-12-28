@@ -59,6 +59,7 @@ fn seeded_sessions(provider: &LlmProvider) -> HashMap<String, SessionState> {
             recovery_settlement_pending: false,
             view_only: false,
             frozen: None,
+            frozen_bytes: None,
             recall_items: Vec::new(),
             agent_pool,
             title: None,

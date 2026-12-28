@@ -132,56 +132,6 @@ fn assert_planned_once() {
     );
 }
 
-// ── determine_compact_action 测试 ──────────────────────────────────────
-
-#[test]
-fn test_determine_compact_action_below_threshold() {
-    let config = CompactConfig::default();
-    assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.50, &config, false),
-        CompactAction::Skip
-    );
-}
-
-#[test]
-fn test_determine_compact_action_above_threshold() {
-    let config = CompactConfig::default();
-    // 默认 smart_compact_enabled = false → 应返回 Micro
-    assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.80, &config, false),
-        CompactAction::Micro
-    );
-}
-
-#[test]
-fn test_determine_compact_action_smart_enabled() {
-    let config = CompactConfig {
-        smart_compact_enabled: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.80, &config, false),
-        CompactAction::Smart
-    );
-}
-
-#[test]
-fn test_determine_compact_action_async_flag_thresholds() {
-    let config = CompactConfig::default();
-    assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.50, &config, true),
-        CompactAction::Skip
-    );
-    assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.75, &config, true),
-        CompactAction::Async
-    );
-    assert_eq!(
-        crate::agent::compact_v2::determine_compact_action(0.95, &config, true),
-        CompactAction::Full
-    );
-}
-
 // ── run_compact 触发流程测试（无 LLM） ─────────────────────────────────
 
 #[tokio::test]
@@ -1009,3 +959,6 @@ async fn test_micro_satisfied_reclaim_applies_once_from_dry_run_plan() {
     );
     assert_planned_once();
 }
+
+#[path = "trigger_threshold_test.rs"]
+mod threshold_tests;

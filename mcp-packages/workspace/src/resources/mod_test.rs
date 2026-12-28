@@ -591,3 +591,64 @@ fn build_teams_skill_and_versioned_role_use_existing_workspace_resources() {
         "bundled skills do not own project agents"
     );
 }
+
+#[test]
+fn verified_meta_read_distinguishes_absent_body_and_read_failure() {
+    use peri_acp_types::workspace_resources::{
+        META_KEY_SECTION_ABSENT, META_KEY_VERIFY_PROJECT_INSTRUCTIONS,
+    };
+    let cwd = tempdir();
+    write(&cwd.path().join(".peri/meta/01_intro.md"), b"SECTION_BODY");
+    let provider = WorkspaceResourceProvider::new(cwd.path(), WorkspaceResourcesInput::new());
+
+    let payload = provider
+        .read_for_request("peri-meta://workspace/01_intro", true)
+        .expect("present section");
+    let meta = &payload.meta;
+    assert_eq!(
+        meta.0
+            .get(META_KEY_VERIFY_PROJECT_INSTRUCTIONS)
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        meta.0
+            .get(META_KEY_SECTION_ABSENT)
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    match payload.body {
+        ResourceBody::Text(text) => assert_eq!(text, "SECTION_BODY"),
+        ResourceBody::Blob(_) => panic!("markdown section must be text"),
+    }
+
+    // 显式缺失返回空正文 + absent=true（区别于读取失败）。
+    let absent = provider
+        .read_for_request("peri-meta://workspace/01_missing", true)
+        .expect("verified absence is not an error");
+    let absent_meta = &absent.meta;
+    assert_eq!(
+        absent_meta
+            .0
+            .get(META_KEY_SECTION_ABSENT)
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(matches!(&absent.body, ResourceBody::Text(text) if text.is_empty()));
+    // 非刷新路径保持 NotFound，不把缺失伪装成空文档。
+    assert_eq!(
+        provider
+            .read_for_request("peri-meta://workspace/01_missing", false)
+            .unwrap_err(),
+        ResourceError::NotFound
+    );
+
+    // 选中文件不可读/非 UTF-8 是读取失败，不是删除。
+    write(&cwd.path().join(".peri/meta/01_bad.md"), &[0xff]);
+    assert_eq!(
+        provider
+            .read_for_request("peri-meta://workspace/01_bad", true)
+            .unwrap_err(),
+        ResourceError::Io
+    );
+}

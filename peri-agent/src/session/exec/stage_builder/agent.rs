@@ -148,11 +148,15 @@ pub(crate) fn build_agent(
 
     // bridge 与 StageContext 必须共享同一条 middleware chain：before_agent
     // 填充的 session-local cache 由下一个 ModelRequest 在同步构造阶段读取。
+    let mut chain = chain;
+    chain.bind_frozen_refresh(frozen_session.refresh.clone());
+    chain.bind_live_frozen(frozen_session.live_snapshot());
     let chain = Arc::new(chain);
     let contribution_chain = Arc::clone(&chain);
 
     // 构造 AgentModelBridge（冻结 base 不变；动态 contribution request-time 组合）
     let mut base_llm = AgentModelBridge::new(base_model)
+        .with_live_prompt(Arc::clone(&chain))
         .with_system(system_prompt)
         .with_external_instructions(frozen.external_instructions.clone())
         .with_environment_prompt(

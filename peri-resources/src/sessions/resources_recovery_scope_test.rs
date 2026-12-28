@@ -10,7 +10,7 @@ use super::{
     ResolvedWorkspace, SessionBinding, SessionResourceErrorKind, SessionResourcesImpl,
 };
 
-/// 在指定父之下建 child（frozen 逐字节取自根的已保存快照）。
+/// 在指定父之下建 child（frozen 逐字节取自直接父会话的已保存快照）。
 async fn save_child(
     facade: &SessionResourcesImpl,
     workspace: &ResolvedWorkspace,
@@ -19,14 +19,14 @@ async fn save_child(
     root: &str,
     at: &str,
 ) {
-    let root_frozen = match facade
-        .load_session_snapshot(&root.to_owned())
+    let parent_frozen = match facade
+        .load_session_snapshot(&parent.to_owned())
         .await
         .unwrap()
         .frozen
     {
         FrozenState::Present(bytes) => bytes,
-        other => panic!("root frozen snapshot is missing: {other:?}"),
+        other => panic!("parent frozen snapshot is missing: {other:?}"),
     };
     let snapshot = ChildSnapshot {
         target: NewSession {
@@ -41,7 +41,7 @@ async fn save_child(
                 snapshot_at_message_id: None,
             },
             binding: SessionBinding::from_workspace(workspace),
-            frozen: root_frozen,
+            frozen: parent_frozen,
         },
         parent_id: parent.to_owned(),
         root_id: root.to_owned(),

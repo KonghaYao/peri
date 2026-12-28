@@ -217,6 +217,33 @@ fn prompt_contribution_filters_frozen_summary_by_access() {
 }
 
 #[test]
+fn frozen_contribution_reads_the_refreshed_snapshot_and_keeps_access_rules() {
+    let mw = SkillsMiddleware::new().with_frozen_summary("OLD SKILL SUMMARY".to_string());
+    let snapshot = peri_agent::session::exec::executor::FrozenSessionData::from_frozen_parts(
+        peri_agent::session::FrozenContext::builder()
+            .skill_summary("NEW SKILL SUMMARY")
+            .build(),
+        None,
+    );
+    assert_eq!(
+        Middleware::frozen_contribution(&mw, &snapshot).as_deref(),
+        Some("NEW SKILL SUMMARY")
+    );
+    assert_eq!(
+        Middleware::prompt_contribution(&mw).as_deref(),
+        Some("OLD SKILL SUMMARY")
+    );
+    mw.set_prompt_access(SkillToolAccess::None);
+    assert!(Middleware::frozen_contribution(&mw, &snapshot).is_none());
+    let empty = peri_agent::session::exec::executor::FrozenSessionData::from_frozen_parts(
+        peri_agent::session::FrozenContext::builder().build(),
+        None,
+    );
+    mw.set_prompt_access(SkillToolAccess::Full);
+    assert!(Middleware::frozen_contribution(&mw, &empty).is_none());
+}
+
+#[test]
 fn render_frozen_summary_is_none_for_empty_catalog() {
     // 技能根不存在/无技能 ⇒ 空属正常（X5），不是错误
     assert!(SkillsMiddleware::render_frozen_summary(&[]).is_none());

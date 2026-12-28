@@ -169,7 +169,7 @@ async fn test_bound_subagent_resume_requires_same_root_but_allows_siblings() {
         crate::session::subagent::tests::create_bound_root(&store, &workspace, None).await;
     let root_b_id =
         crate::session::subagent::tests::create_bound_root(&store, &workspace, None).await;
-    // child 的 frozen 必须是 root 已保存快照的逐字节副本（门面在 save_child 内校验）。
+    // child 的 frozen 必须是直接父会话已保存快照的逐字节副本（门面在 save_child 内校验）。
     let frozen = FrozenSnapshotBytes::new("{\"version\":1,\"root\":true}");
     let child_id =
         crate::session::subagent::tests::save_bound_child(&store, &workspace, &root_a_id, &frozen)

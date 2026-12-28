@@ -428,6 +428,29 @@ impl WorkspaceResourceProvider {
         }
         if let Some(section) = super::parse_meta_uri(uri) {
             // 只服务扫描得到的 stem（不做任意路径 join）；未知 / 不可得 → NotFound。
+            if verify_instructions {
+                use peri_acp_types::workspace_resources::{
+                    META_KEY_SECTION_ABSENT, META_KEY_VERIFY_PROJECT_INSTRUCTIONS,
+                };
+                let doc = meta::read_verified(&self.cwd, &section.section_id)?;
+                let absent = doc.is_none();
+                let text = doc.map(|doc| doc.text).unwrap_or_default();
+                let digest = peri_acp_types::workspace_resources::digest_bytes(text.as_bytes());
+                let mut source = resource_meta(ResourceScope::Project, None, Some(&digest));
+                source
+                    .0
+                    .insert(META_KEY_SECTION_ABSENT.to_owned(), absent.into());
+                source
+                    .0
+                    .insert(META_KEY_VERIFY_PROJECT_INSTRUCTIONS.to_owned(), true.into());
+                return Ok(ResourcePayload {
+                    uri: uri.to_owned(),
+                    mime: MIME_MARKDOWN.to_owned(),
+                    digest,
+                    meta: source,
+                    body: ResourceBody::Text(text),
+                });
+            }
             let read = meta::read(&self.cwd, &section.section_id)?;
             return Ok(ResourcePayload {
                 uri: uri.to_string(),

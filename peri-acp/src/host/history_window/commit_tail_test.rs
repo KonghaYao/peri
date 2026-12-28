@@ -176,6 +176,7 @@ fn state_with(
         recovery_settlement_pending: false,
         view_only: false,
         frozen: None,
+        frozen_bytes: None,
         recall_items: vec![],
         agent_pool: AgentPool::new(),
         title: None,

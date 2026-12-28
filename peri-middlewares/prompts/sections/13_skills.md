@@ -29,13 +29,13 @@ These are the only skill loading tools. There is no `Skill(skill, args)` variant
 
 - Apply a loaded skill's execution rules for its stated scope, until that scope ends or an explicit user instruction changes it. A small follow-up, compaction, elapsed time, or a previous deviation does not cancel the mode. An explicit user exit takes precedence; do not reload an ended mode merely because it appears in history.
 - Activation and body visibility are different. A skill body delivered as a tool result can later be archived. A catalog entry, a past successful load, or the word "preloaded" does not prove the full body is still visible.
-- After compaction, before any other tool call, recover active skills whose bodies are archived with `SkillTool` using the exact names in Recovery resources. Recover the governing instructions before coordinating or tracking the next action. Use discovery when recovery guidance directs it. Do not reload a body explicitly retained in active instructions or a mode the user explicitly ended.
+- After compaction, reload active skills whose bodies are archived with `SkillTool` using the exact names in Recovery resources before the next piece of work that depends on that skill. Use discovery when recovery guidance directs it. Do not reload a body explicitly retained in active instructions or a mode the user explicitly ended.
 - Apply the recovered contract to the next action, including who may edit, which role and tools an assignment needs, background execution, and whether a finished agent may be reused. A tool description's default workflow and a receipt's resume example do not override an applicable skill contract.
 - A load failure does not authorize a change of mode. Report the missing skill, follow its recovery guidance, and keep dependent work blocked unless an applicable explicit user instruction permits a fallback. Unrelated permitted work may continue. Do not reconstruct missing rules from a skill name or treat a summary of past deviations as the contract.
 
 ## Proactive use
 
-Many skills go unused because the user does not know they exist. When the user's request may match a skill (for example: planning a feature, debugging a stubborn bug, writing tests, designing an interface, migrating code, brainstorming), call `DiscoverSkillsTool` to check the candidate descriptions, then load the best match with `SkillTool(skill_name)` and follow it instead of only mentioning the skill or offering to use it. Do not load skills when nothing matches, and do not push a skill that does not fit the task.
+Many skills go unused because the user does not know they exist. When the user's request may match a skill (for example: planning a feature, debugging a stubborn bug, writing tests, designing an interface, migrating code, brainstorming), use the procedure above instead of only mentioning the skill or offering to use it. Do not load skills when nothing matches, and do not push a skill that does not fit the task.
 
 ## Skill discovery
 

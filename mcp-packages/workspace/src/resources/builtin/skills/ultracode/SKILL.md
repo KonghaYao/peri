@@ -79,12 +79,6 @@ Use the codemode `tool()` hook for repeatable collection, filtering and checks.
 Bound scripted tool batches to the downstream resource limit; `maxConcurrency`
 limits agents. Send only work that needs judgment to an agent. Keep a result
 for every required input, including failures.
-Before dispatching a consumer, match its input ID, exact expected revision and
-artifact identity to the producer's evidence. At a batch join, require exactly
-one matching result for every expected ID. Conflicting or duplicate verdicts
-leave that item unresolved. Taking the first match can turn a failed check into
-a pass. Keep valid siblings and block overall acceptance until every required
-item has a current, unambiguous result.
 
 Before launch, trace the generated script with one fast package and one still
 building. The fast package's local check must already be callable. In particular,
@@ -166,10 +160,9 @@ and a top-level `return`. Both metadata fields are required.
 - `workflow(nameOrScriptPath, args?)` invokes a child workflow, with a one-level nesting limit.
   Use it only for a reusable workflow boundary, not another coordinator around ordinary stages.
 
-Required outputs that are null, missing, failed, blocked, or inconsistent with the current
-artifact must not feed a dependent stage or be reported as success. The engine can return
-null for dead/skipped agents and failed parallel branches; process exit/completed alone is
-not business acceptance. Preserve a concrete blocker and available evidence.
+Required outputs that are null, missing, failed, or blocked must not feed a dependent
+stage or be reported as success. The engine can return null for dead/skipped agents and
+failed parallel branches. Preserve a concrete blocker and available evidence.
 
 ### Build example
 
@@ -185,19 +178,11 @@ export const meta = { name: 'build-packages', description: 'Build and check read
 async function runPackage(role, pkg, brief) {
   const raw = await agent(
     `${brief}\nAcceptance: ${pkg.acceptance}\nTarget: ${pkg.id} at ${pkg.revision}, output ${pkg.artifact}.\n` +
-    'Return JSON with id, revision, artifact, status (passed or blocked), evidence (references to actual checks), and reason if blocked.',
+    'Return JSON with status (passed or blocked), summary, evidence (references to actual checks), and reason if blocked.',
     { agentType: role, label: `${role}/${pkg.id}` }
   )
-  let receipt = raw
-  if (typeof raw === 'string') {
-    try { receipt = JSON.parse(raw) } catch { receipt = null }
-  }
-  if (receipt?.id === pkg.id && receipt.revision === pkg.revision &&
-      receipt.artifact === pkg.artifact && receipt.status === 'passed' &&
-      Array.isArray(receipt.evidence) && receipt.evidence.some(ref => typeof ref === 'string' && ref.trim())) {
-    return receipt
-  }
-  return { id: pkg.id, status: 'blocked', reason: receipt?.reason || 'Missing current acceptance evidence' }
+  if (typeof raw !== 'string') return raw
+  try { return JSON.parse(raw) } catch { return { status: 'blocked', reason: 'Receipt was not JSON' } }
 }
 
 phase('Build')
@@ -215,17 +200,15 @@ const rows = await pipeline(packages,
     return { ...verdict, build }
   }
 )
-const results = packages.map((pkg, i) =>
-  rows[i] ?? { id: pkg.id, status: 'blocked', reason: 'No usable branch result' })
+const results = packages.map((pkg, i) => {
+  const result = rows[i]
+  return result?.status ? { id: pkg.id, ...result } : { id: pkg.id, status: 'blocked', reason: 'No package result' }
+})
 return {
   taskId: args.taskId, goalRevision: args.goalRevision,
   status: results.every(r => r.status === 'passed') ? 'passed' : 'blocked', results
 }
 ```
-
-Match receipts against the original acceptance and the actual artifact before
-delivery. A worker's reported local checks are self-checks. The verification
-assignment supplies independent evidence only for the package it inspected.
 
 ### Validate a saved script
 
@@ -247,14 +230,14 @@ in an entire assistant message enclosed in `<workflow-result>` and `</workflow-r
 The host selects the latest complete block, so later cleanup-only text does not replace
 it. A corrected result needs a new complete block. With a schema, the block body must be
 valid JSON without fences. Legacy unmarked output falls back to the last nonempty
-assistant message. The marker identifies output; it does not certify acceptance.
+assistant message. The marker identifies output.
 
 The workflow script owns the final deliverable. Return a concise summary with actual
 status, task/goal/artifact identities, evidence, verification basis, blockers and next
 steps. Aggregate existing results without spawning an agent just to rephrase them.
 Keep execution, business acceptance, resource settlement and external delivery separate.
-If a required external delivery is only accepted/pending, verify its actual outcome;
-retry a known retryable failure with the original message identity rather than rerunning work.
+If a required external delivery is only accepted/pending, follow its returned receipt or
+status; retry a known retryable failure with the original message identity rather than rerunning work.
 
 Completion notifications include a bounded reported-result preview (up to 8192 UTF-8
 bytes before envelope escaping), with safe external references expanded when available.

@@ -296,16 +296,12 @@ async fn test_workflow_prompt_excludes_hitl_section() {
         "13_skills 随 workflow 链 SkillsMiddleware 保留"
     );
 
-    let fallback = crate::host::workflow_agent::build_workflow_system_prompt_fallback(
-        Arc::clone(&skills),
-        frozen.meta_harness().clone(),
-        capabilities,
-        frozen.runtime_env().cloned(),
-    );
+    let fallback =
+        crate::host::workflow_agent::build_workflow_system_prompt_fallback(Arc::clone(&skills));
+    let frozen_view = peri_agent::agent::workflow::WorkflowFrozenView::from_snapshot(&frozen);
     let prompt = fallback(
+        &frozen_view,
         "/tmp",
-        Some("2026-01-01"),
-        frozen.language(),
         peri_acp_types::skills::SkillToolAccess::Full,
     );
     assert!(
@@ -314,18 +310,29 @@ async fn test_workflow_prompt_excludes_hitl_section() {
     );
     assert!(prompt.contains("# Doing tasks"), "fallback 保留基础段");
 
-    // agentType builder（workflow 子 agent）同样按能力投影
-    let builder = crate::host::workflow_agent::build_workflow_agent_prompt_builder(
-        Arc::clone(&skills),
-        frozen.meta_harness().clone(),
-        capabilities,
-        frozen.runtime_env().cloned(),
+    // 渲染输入只来自传入的 run 视图（含 MetaHarness 覆盖与 runtime_env）。
+    let mut view_with_override = frozen_view.clone();
+    view_with_override.meta_harness.section_overrides.insert(
+        "07_runtime".to_owned(),
+        Arc::from("VIEW_ONLY_SECTION_MARKER"),
     );
+    let with_override = fallback(
+        &view_with_override,
+        "/tmp",
+        peri_acp_types::skills::SkillToolAccess::Full,
+    );
+    assert!(
+        with_override.contains("VIEW_ONLY_SECTION_MARKER"),
+        "fallback 必须消费视图内的 MetaHarness 覆盖: {with_override}"
+    );
+
+    // agentType builder（workflow 子 agent）同样按能力投影
+    let builder =
+        crate::host::workflow_agent::build_workflow_agent_prompt_builder(Arc::clone(&skills));
     let agent_prompt = builder(
         None,
+        &frozen_view,
         "/tmp",
-        Some("2026-01-01"),
-        frozen.language(),
         peri_acp_types::skills::SkillToolAccess::Full,
     );
     assert!(
@@ -349,4 +356,282 @@ async fn test_workflow_prompt_excludes_hitl_section() {
         with_approval.contains("Human-in-the-Loop (HITL)"),
         "审批通道有效时 workflow prompt 保留 10_hitl（按有效模式而非执行类型判定）"
     );
+}
+
+fn rebuild_skill(name: &str) -> peri_acp_types::skills::SkillMetadata {
+    peri_acp_types::skills::SkillMetadata {
+        name: name.to_string(),
+        aliases: Vec::new(),
+        description: "fresh summary".to_string(),
+        path: std::path::PathBuf::new(),
+        source: peri_acp_types::skills::SkillSource::Mcp,
+        plugin_name: None,
+        origin: Some(peri_acp_types::skills::SkillOrigin::Mcp {
+            server: "workspace".to_string(),
+            uri: format!("skill://project/{name}/SKILL.md"),
+        }),
+        content: None,
+        resources: Vec::new(),
+        frontmatter: None,
+    }
+}
+
+fn legacy_v1_snapshot(system_prompt: &str) -> crate::session::executor::FrozenSessionData {
+    let mut value: serde_json::Value = serde_json::from_str(
+        &crate::session::frozen_snapshot::encode_frozen_snapshot(
+            &crate::session::executor::FrozenSessionData::from_frozen_parts(
+                peri_agent::session::FrozenContext::builder()
+                    .system_prompt(system_prompt)
+                    .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                        enabled_sections: ["persona".to_owned()].into(),
+                        section_overrides: [("persona".to_owned(), Arc::from("OLD_PERSONA"))]
+                            .into(),
+                        ..Default::default()
+                    })
+                    .build(),
+                Some(Arc::from("OLD_LOCAL")),
+            ),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    value["version"] = serde_json::json!(1);
+    value["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("external_instructions");
+    crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()).unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn full_compact_rebuild_upgrades_v1_and_preserves_policy() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mgr = make_manager(&tmp).await;
+    let old = legacy_v1_snapshot(
+        "INTERNAL_BASE\n<agent_instructions>\n  legacy instruction  \n</agent_instructions>",
+    );
+    assert!(old.v2_frozen().legacy_embedded_instructions);
+    let next = mgr
+        .rebuild_after_full(
+            &old,
+            "/tmp/rebuild-cwd",
+            Some("zh-CN".to_owned()),
+            peri_acp_types::workspace_resources::ProjectInstructionSnapshot {
+                main: Some("FRESH_MAIN".to_owned()),
+                local: Some("FRESH_LOCAL".to_owned()),
+            },
+            [("persona".to_owned(), "NEW_PERSONA".to_owned())].into(),
+            &[rebuild_skill("fresh-skill")],
+        )
+        .expect("V1 refresh must produce a V5 snapshot");
+
+    assert_eq!(
+        next.v2_frozen().external_instructions.as_deref(),
+        Some("  legacy instruction  ")
+    );
+    assert!(!next.v2_frozen().legacy_embedded_instructions);
+    assert!(!next.v2_frozen().legacy_embedded_environment);
+    assert_eq!(next.claude_md(), Some("FRESH_MAIN"));
+    assert_eq!(next.claude_local_md(), Some("FRESH_LOCAL"));
+    assert_eq!(next.language(), Some("zh-CN"));
+    assert_eq!(
+        next.date(),
+        peri_time::calendar_date(
+            peri_time::now_wall(),
+            peri_time::CalendarConvention::deployment_default()
+        )
+        .to_string()
+    );
+    assert!(next.runtime_env().is_some());
+    assert!(next
+        .skill_summary()
+        .unwrap_or_default()
+        .contains("fresh-skill"));
+    assert_eq!(
+        next.meta_harness()
+            .section_overrides
+            .get("persona")
+            .map(AsRef::as_ref),
+        Some("NEW_PERSONA")
+    );
+    assert!(next.meta_harness().enabled_sections.contains("persona"));
+    assert_eq!(
+        next.v2_frozen().builtin_assembly_mode,
+        old.v2_frozen().builtin_assembly_mode
+    );
+    assert_eq!(next.v2_frozen().beta_flags, old.v2_frozen().beta_flags);
+    assert!(next.system_prompt().contains("NEW_PERSONA"));
+    assert!(!next.system_prompt().contains("<agent_instructions>"));
+
+    let encoded = crate::session::frozen_snapshot::encode_frozen_snapshot(&next).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(value["version"], 5);
+    let restored = crate::session::frozen_snapshot::decode_frozen_snapshot(&encoded).unwrap();
+    assert_eq!(
+        restored.v2_frozen().external_instructions.as_deref(),
+        Some("  legacy instruction  ")
+    );
+    assert_eq!(restored.claude_local_md(), Some("FRESH_LOCAL"));
+}
+
+#[tokio::test]
+#[serial]
+async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_on_any_failure() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mgr = make_manager(&tmp).await;
+    let old = legacy_v1_snapshot("BASE<agent_instructions>legacy</agent_instructions>");
+    let instructions = peri_acp_types::workspace_resources::ProjectInstructionSnapshot {
+        main: Some("MAIN".to_owned()),
+        local: None,
+    };
+    let doc =
+        |id: &str, body: &str| std::collections::HashMap::from([(id.to_owned(), body.to_owned())]);
+    // 任一覆盖校验拒绝（空正文）都使整份刷新失败。
+    assert!(mgr
+        .rebuild_after_full(
+            &old,
+            "/tmp",
+            None,
+            instructions.clone(),
+            doc("persona", ""),
+            &[],
+        )
+        .is_err());
+    // 不在启用集合内的段落也不得注入。
+    assert!(mgr
+        .rebuild_after_full(
+            &old,
+            "/tmp",
+            None,
+            instructions.clone(),
+            doc("07_runtime", "ROLE"),
+            &[],
+        )
+        .is_err());
+    // 歧义的 V1 嵌入标记拒绝升级。
+    let ambiguous = legacy_v1_snapshot(
+        "BASE\n<agent_instructions>a</agent_instructions>\n<agent_instructions>b</agent_instructions>",
+    );
+    assert!(mgr
+        .rebuild_after_full(
+            &ambiguous,
+            "/tmp",
+            None,
+            instructions.clone(),
+            Default::default(),
+            &[]
+        )
+        .is_err());
+
+    // 显式删除覆盖（docs 中缺席）保留 enabled 键，不回落旧正文。
+    let old_v5 = crate::session::executor::FrozenSessionData::from_frozen_parts(
+        peri_agent::session::FrozenContext::builder()
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                enabled_sections: ["persona".to_owned(), "07_runtime".to_owned()].into(),
+                section_overrides: [
+                    ("persona".to_owned(), Arc::from("OLD_PERSONA")),
+                    ("07_runtime".to_owned(), Arc::from("OLD_ROLE")),
+                ]
+                .into(),
+                ..Default::default()
+            })
+            .build(),
+        None,
+    );
+    let next = mgr
+        .rebuild_after_full(&old_v5, "/tmp", None, instructions, Default::default(), &[])
+        .unwrap();
+    assert!(next.meta_harness().section_overrides.is_empty());
+    assert!(next.meta_harness().enabled_sections.contains("persona"));
+    assert!(next.meta_harness().enabled_sections.contains("07_runtime"));
+    assert!(!next.system_prompt().contains("OLD_PERSONA"));
+    assert!(!next.system_prompt().contains("OLD_ROLE"));
+}
+
+/// [回归测试] legacy 派生环境重建必须保留刷新句柄，真实 stage 触发后产 V5 并清 legacy 标记。
+#[tokio::test]
+#[serial]
+async fn legacy_stage_refresh_preserves_handle_and_upgrades_to_v5() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mgr = make_manager(&tmp).await;
+    for version in [1u64, 2u64] {
+        let mut legacy = legacy_v1_snapshot("LEGACY_BASE");
+        let mut wire: serde_json::Value = serde_json::from_str(
+            &crate::session::frozen_snapshot::encode_frozen_snapshot(&legacy).unwrap(),
+        )
+        .unwrap();
+        wire["version"] = serde_json::json!(version);
+        wire["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("environment_prompt");
+        if version == 1 {
+            wire["data"]
+                .as_object_mut()
+                .unwrap()
+                .remove("external_instructions");
+        }
+        legacy =
+            crate::session::frozen_snapshot::decode_frozen_snapshot(&wire.to_string()).unwrap();
+        assert!(legacy.v2_frozen().legacy_embedded_environment);
+
+        let refreshed = mgr
+            .rebuild_after_full(
+                &legacy,
+                "/tmp/stage-refresh",
+                None,
+                peri_acp_types::workspace_resources::ProjectInstructionSnapshot {
+                    main: Some("STAGE_NEW_MAIN".to_owned()),
+                    local: Some("STAGE_NEW_LOCAL".to_owned()),
+                },
+                [("persona".to_owned(), "STAGE_NEW_PERSONA".to_owned())].into(),
+                &[],
+            )
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = Arc::clone(&calls);
+        let refreshed_for_hook = refreshed.clone();
+        legacy.refresh = Some(peri_agent::session::exec::executor::FrozenRefresh(
+            Arc::new(move || {
+                let calls = Arc::clone(&calls_for_hook);
+                let refreshed = refreshed_for_hook.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(refreshed)
+                })
+            }),
+        ));
+
+        let ctx = crate::host::executor_flow_tests::make_session_context(&format!(
+            "legacy-stage-refresh-{version}"
+        ))
+        .await;
+        let (out, _) = crate::host::executor_flow_tests::make_stage_build(&ctx)(
+            crate::host::executor_flow_tests::make_stage_request(legacy, None),
+        )
+        .unwrap();
+        out.context
+            .runtime
+            .middleware_chain
+            .run_after_applied_full_compact()
+            .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "stage must keep refresh handle"
+        );
+        let applied = out.session.effective_frozen_snapshot();
+        assert!(!applied.v2_frozen().legacy_embedded_environment);
+        assert!(!applied.v2_frozen().legacy_embedded_instructions);
+        let encoded = crate::session::frozen_snapshot::encode_frozen_snapshot(&applied).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["version"], 5);
+        assert_eq!(
+            out.session.effective_frozen().claude_md.as_ref(),
+            "STAGE_NEW_MAIN"
+        );
+    }
 }

@@ -97,6 +97,7 @@ fn make_session_state(armed: bool, epoch: u64) -> SessionState {
         interaction_gate: Arc::new(tokio::sync::Mutex::new(())),
         host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         frozen: None,
+        frozen_bytes: None,
         recall_items: vec![],
         agent_pool: crate::session::agent_pool::AgentPool::new(),
         title: None,

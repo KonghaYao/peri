@@ -671,4 +671,245 @@ mod captured {
             "resume 请求必须携带本次追加指令: {conversation}"
         );
     }
+
+    fn frozen_with_marker(
+        claude_md: &str,
+        skill_summary: &str,
+        local_md: Option<&str>,
+        date: &str,
+        section: &str,
+        platform: &str,
+    ) -> FrozenSessionData {
+        use peri_acp_types::meta_harness::MetaHarnessState;
+        use peri_agent::session::FrozenContext;
+
+        FrozenSessionData::from_frozen_parts(
+            FrozenContext::builder()
+                .system_prompt("BASE_PROMPT_FOR_PROJECTION")
+                .claude_md(claude_md)
+                .skill_summary(skill_summary)
+                .date(date)
+                .language(Some("zh-CN"))
+                .meta_harness(MetaHarnessState {
+                    enabled_sections: ["07_runtime".to_owned()].into(),
+                    section_overrides: [("07_runtime".to_owned(), Arc::from(section))].into(),
+                    ..Default::default()
+                })
+                .runtime_env(Some(peri_acp_types::frozen::FrozenRuntimeEnv {
+                    platform: platform.into(),
+                    os_version: platform.into(),
+                    is_git_repo: false,
+                }))
+                .build(),
+            local_md.map(Arc::from),
+        )
+    }
+
+    /// [回归测试] P1：父会话 Full Compact 刷新后恢复既有 child，child 仍使用自身
+    /// 已保存旧快照（运行态与冷恢复解码一致），不取父会话当前新快照。
+    #[tokio::test]
+    #[serial]
+    async fn resume_existing_child_keeps_own_saved_snapshot_after_parent_refresh() {
+        use peri_acp_types::session_resources::{FrozenSnapshotBytes, FrozenState};
+        use peri_agent::session::exec::executor::LiveFrozenSnapshot;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut ctx, manager) =
+            crate::host::executor_flow_tests::make_session_context_with_manager(
+                "child-resume-frozen-parent",
+                &tmp,
+            )
+            .await;
+        let old = frozen_with_marker(
+            "OLD_CLAUDE_SNAPSHOT",
+            "OLD_SKILLS_SNAPSHOT",
+            Some("OLD_LOCAL_SNAPSHOT"),
+            "1999-12-30",
+            "OLD_SECTION_BODY",
+            "old-platform",
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let _resources =
+            dynamic_tests::bind_child_fixture_resources(&mut ctx, workspace.path(), &old).await;
+        let mut request = crate::host::executor_flow_tests::make_stage_request(old.clone(), None);
+        request.thread_persistence.parent_thread_id = Some(ctx.session_id.clone());
+        request.thread_persistence.session_resources = ctx.session_resources.clone();
+        let (out, _) = crate::host::executor_flow_tests::make_stage_build(&ctx)(request).unwrap();
+        let parent = out.session;
+        let resources = ctx.session_resources.clone().expect("fixture resources");
+        let parent_thread = peri_acp_types::thread::ThreadId::from(ctx.session_id.clone());
+
+        let spawn_requests = Arc::new(Mutex::new(Vec::new()));
+        let spawn_model = Arc::new(CapturePromptModel {
+            requests: Arc::clone(&spawn_requests),
+        });
+        let (bg_tx, _bg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let spawn_manager = Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
+        let spawned = SessionFactory::spawn_subagent(
+            Some(&parent),
+            SubagentSpawnConfig {
+                agent_name: "resume-frozen-child".into(),
+                prompt: "first turn".into(),
+                parent_messages: vec![],
+                cancel_policy: SubagentCancelPolicy::Independent,
+                max_iterations: 1,
+                fork_directive_kind: None,
+                skill_names: vec![],
+                llm: child_llm(&spawn_model),
+                chain_assembler: child_chain_assembler(&manager, &ctx.session_id),
+                tools: vec![Arc::new(FixtureTool("FixtureDeferredTool")) as Arc<dyn BaseTool>],
+                tool_filter: Arc::new(|_| true),
+                system_prompt: Some(IDENTITY.into()),
+                tool_invocation_resolver: Some(child_tool_invocation_resolver()),
+                compact_config: None,
+                context_budget: None,
+                compact_llm: None,
+                session_resources: ctx.session_resources.clone(),
+                event_handler: None,
+                bg_event_sender: Some(bg_tx),
+                task_manager: Some(Arc::clone(&spawn_manager)),
+                on_bg_complete: None,
+                langfuse_bridge: None,
+                on_subagent_start: None,
+                on_subagent_stop: None,
+                register_runtime: None,
+                deregister_runtime: None,
+                parent_agent_id: None,
+                parent_tool_call_id: None,
+                cancel_token: None,
+                cwd: None,
+                parent_thread_id: Some(ctx.session_id.clone()),
+                frozen_claude_md: None,
+                frozen_claude_local_md: None,
+                frozen_skill_summary: None,
+                frozen_date: None,
+            },
+        )
+        .await
+        .expect("spawn child");
+        wait_child_idle(&spawn_manager).await;
+        let child_thread = peri_acp_types::thread::ThreadId::from(spawned.child_thread_id.clone());
+
+        let old_parent_bytes = match resources.load_frozen_state(&parent_thread).await.unwrap() {
+            FrozenState::Present(bytes) => bytes,
+            other => panic!("missing old parent snapshot: {other:?}"),
+        };
+        let old_child_bytes = match resources.load_frozen_state(&child_thread).await.unwrap() {
+            FrozenState::Present(bytes) => bytes,
+            other => panic!("missing old child snapshot: {other:?}"),
+        };
+
+        let new = frozen_with_marker(
+            "NEW_CLAUDE_SNAPSHOT",
+            "NEW_SKILLS_SNAPSHOT",
+            Some("NEW_LOCAL_SNAPSHOT"),
+            "2026-12-27",
+            "NEW_SECTION_BODY",
+            "new-platform",
+        );
+        let new_bytes = FrozenSnapshotBytes::new(
+            crate::session::frozen_snapshot::encode_frozen_snapshot(&new).unwrap(),
+        );
+        resources
+            .replace_frozen_if_equal(&parent_thread, &old_parent_bytes, &new_bytes)
+            .await
+            .unwrap();
+        let live = LiveFrozenSnapshot::default();
+        live.set(new);
+        parent.bind_live_frozen(live);
+        assert_eq!(
+            parent.effective_frozen().claude_md.as_ref(),
+            "NEW_CLAUDE_SNAPSHOT"
+        );
+
+        let resume_requests = Arc::new(Mutex::new(Vec::new()));
+        let resume_model = Arc::new(CapturePromptModel {
+            requests: Arc::clone(&resume_requests),
+        });
+        let (bg_tx, _bg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let resume_manager = Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
+        let resumed = SessionFactory::resume_subagent(
+            Some(&parent),
+            SubagentResumeConfig {
+                thread_id: spawned.child_thread_id.clone(),
+                prompt: Some("continue".into()),
+                agent_name: None,
+                max_iterations: 1,
+                llm: child_llm(&resume_model),
+                chain_assembler: child_chain_assembler(&manager, &ctx.session_id),
+                tools: vec![Arc::new(FixtureTool("FixtureDeferredTool")) as Arc<dyn BaseTool>],
+                tool_filter: Arc::new(|_| true),
+                tool_invocation_resolver: Some(child_tool_invocation_resolver()),
+                compact_config: None,
+                context_budget: None,
+                compact_llm: None,
+                session_resources: resources.clone(),
+                event_handler: None,
+                bg_event_sender: Some(bg_tx),
+                task_manager: Some(Arc::clone(&resume_manager)),
+                on_bg_complete: None,
+                langfuse_bridge: None,
+                on_subagent_start: None,
+                on_subagent_stop: None,
+                register_runtime: None,
+                deregister_runtime: None,
+                parent_agent_id: None,
+                parent_tool_call_id: None,
+                cancel_token: None,
+                cwd: None,
+                frozen_claude_md: None,
+                frozen_claude_local_md: None,
+                frozen_skill_summary: None,
+                frozen_date: None,
+            },
+        )
+        .await
+        .expect("resume existing child");
+        wait_child_idle(&resume_manager).await;
+
+        let child_frozen = resumed.session.effective_frozen_snapshot();
+        assert_eq!(child_frozen.claude_md(), Some("OLD_CLAUDE_SNAPSHOT"));
+        assert_eq!(child_frozen.claude_local_md(), Some("OLD_LOCAL_SNAPSHOT"));
+        assert_eq!(child_frozen.skill_summary(), Some("OLD_SKILLS_SNAPSHOT"));
+        assert_eq!(child_frozen.date(), "1999-12-30");
+        assert_eq!(child_frozen.language(), Some("zh-CN"));
+        assert_eq!(
+            child_frozen.runtime_env().map(|env| env.platform.as_str()),
+            Some("old-platform")
+        );
+        assert_eq!(
+            child_frozen
+                .meta_harness()
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref),
+            Some("OLD_SECTION_BODY")
+        );
+
+        let child_persisted = match resources.load_frozen_state(&child_thread).await.unwrap() {
+            FrozenState::Present(bytes) => bytes,
+            other => panic!("missing old child snapshot: {other:?}"),
+        };
+        assert_eq!(child_persisted.as_str(), old_child_bytes.as_str());
+        let cold =
+            crate::session::frozen_snapshot::decode_frozen_snapshot(child_persisted.as_str())
+                .unwrap();
+        assert_eq!(cold.claude_md(), Some("OLD_CLAUDE_SNAPSHOT"));
+        assert_eq!(cold.claude_local_md(), Some("OLD_LOCAL_SNAPSHOT"));
+        assert_eq!(cold.skill_summary(), Some("OLD_SKILLS_SNAPSHOT"));
+        assert_eq!(cold.date(), "1999-12-30");
+        assert_eq!(
+            cold.meta_harness()
+                .section_overrides
+                .get("07_runtime")
+                .map(AsRef::as_ref),
+            Some("OLD_SECTION_BODY")
+        );
+
+        let captured = resume_requests.lock().unwrap();
+        assert_eq!(captured.len(), 1, "resume 首轮恰一个模型请求");
+        let system = system_plane_text(&captured[0]);
+        assert!(system.contains("OLD_CLAUDE_SNAPSHOT"), "{system}");
+        assert!(!system.contains("NEW_CLAUDE_SNAPSHOT"), "{system}");
+    }
 }

@@ -735,7 +735,7 @@ async fn archived_skill_body_is_absent_and_the_first_request_requires_reload() {
         "首行必须是当前续接标记"
     );
     assert!(
-        text.contains("use SkillTool by exact name before any other tool call"),
+        text.contains("use SkillTool by exact name before the next work that depends on it"),
         "归档正文必须要求成功重载"
     );
     assert!(

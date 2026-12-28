@@ -84,8 +84,9 @@ mod context;
 mod prediction;
 
 pub use context::{
-    AutoClassifierFactory, FrozenFallbackBuilder, FrozenSessionData, LangfuseBridgeFactory,
-    LangfuseHooks, LangfuseTurnEndHook, SessionContext, SubagentLlmFactory, TurnInput,
+    AutoClassifierFactory, FrozenFallbackBuilder, FrozenRefresh, FrozenSessionData,
+    LangfuseBridgeFactory, LangfuseHooks, LangfuseTurnEndHook, LiveFrozenSnapshot, SessionContext,
+    SubagentLlmFactory, TurnInput,
 };
 pub use prediction::{
     execute_prediction, extract_prediction_text, parse_prediction_actions, PredictionError,

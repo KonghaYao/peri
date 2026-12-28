@@ -293,6 +293,32 @@ pub(in crate::sessions::remote) fn insert_session_draft_statements(
     ])
 }
 
+/// 父快照不再是不可变事实，子线程创建批必须再验证一次。
+pub(in crate::sessions::remote) fn guard_parent_snapshot(
+    id: &str,
+    expected: &str,
+) -> StatementSpec {
+    StatementSpec::new(
+        "INSERT INTO peri_store_meta(singleton) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM threads WHERE id = $1 AND frozen_context = $2)",
+        vec![Value::Text(id.to_owned()), Value::Text(expected.to_owned())],
+    )
+}
+
+pub(in crate::sessions::remote) fn replace_frozen_statement(
+    id: &str,
+    expected: &str,
+    next: &str,
+) -> StatementSpec {
+    StatementSpec::new(
+        "UPDATE threads SET frozen_context = $1 WHERE id = $2 AND frozen_context = $3",
+        vec![
+            Value::Text(next.to_owned()),
+            Value::Text(id.to_owned()),
+            Value::Text(expected.to_owned()),
+        ],
+    )
+}
+
 /// 一次性提交 frozen 的语句（write-once CAS；受影响行数由调用方按 1 核对）。
 pub(in crate::sessions::remote) fn commit_frozen_statement(
     id: &str,

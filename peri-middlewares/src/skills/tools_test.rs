@@ -73,9 +73,13 @@ fn skill_tool_metadata_is_stable() {
         .description()
         .contains("Load the full content of a skill"));
     assert!(
-        tool.description().contains("non-trivial task")
-            && tool.description().contains("follow its instructions"),
-        "SkillTool 描述应给出匹配后加载并遵守的触发条件: {}",
+        tool.description().contains("SKILL.md") && tool.description().contains("frontmatter"),
+        "SkillTool 描述应说明调用契约: {}",
+        tool.description()
+    );
+    assert!(
+        !tool.description().contains("non-trivial task"),
+        "触发时机只在 13_skills 段落说明，工具描述不重复: {}",
         tool.description()
     );
     assert!(
@@ -88,8 +92,8 @@ fn skill_tool_metadata_is_stable() {
     let declaration = tool.prompt_declaration().expect("prompt declaration");
     assert!(declaration.contains("`{{name}}`") && declaration.contains("{{title}}"));
     assert!(
-        declaration.contains("non-trivial task") && declaration.contains("matches a skill"),
-        "SkillTool 声明应包含触发时机: {declaration}"
+        !declaration.contains("non-trivial task"),
+        "SkillTool 声明只讲调用契约: {declaration}"
     );
     let params = tool.parameters();
     assert_eq!(params["required"], json!(["skill_name"]));
@@ -102,16 +106,21 @@ fn discover_tool_metadata_is_stable() {
     assert!(tool.is_direct());
     assert_eq!(tool.namespace(), Some("skills"));
     assert!(
-        tool.description().contains("non-trivial task")
-            && tool.description().contains("matching skill exists"),
-        "DiscoverSkillsTool 描述应给出任务前检查时机: {}",
+        tool.description().contains("Search for available skills")
+            && tool.description().contains("catalog metadata"),
+        "DiscoverSkillsTool 描述应说明调用契约: {}",
+        tool.description()
+    );
+    assert!(
+        !tool.description().contains("non-trivial task"),
+        "触发时机只在 13_skills 段落说明，工具描述不重复: {}",
         tool.description()
     );
     let declaration = tool.prompt_declaration().expect("prompt declaration");
     assert!(declaration.contains("`{{name}}`") && declaration.contains("{{title}}"));
     assert!(
-        declaration.contains("non-trivial task") && declaration.contains("whether a skill matches"),
-        "DiscoverSkillsTool 声明应包含触发时机: {declaration}"
+        !declaration.contains("non-trivial task"),
+        "DiscoverSkillsTool 声明只讲调用契约: {declaration}"
     );
     assert!(tool.parameters()["required"] == json!([]));
 }
@@ -169,7 +178,8 @@ async fn skill_tool_without_registry_reports_stable_unavailable_message() {
         !message.contains("before_agent") && !message.contains("cache"),
         "不得泄露内部实现串: {message}"
     );
-    assert!(message.contains("does not end an active mode or waive user requirements"));
+    assert!(message.contains("Keep skill-dependent work blocked"));
+    assert!(message.contains("explicitly permits a fallback"));
     assert!(!message.contains("Continue without skills"));
 }
 

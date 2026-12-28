@@ -10,7 +10,7 @@ use std::sync::Arc;
 use peri_agent::session::exec::executor::FrozenSessionData;
 use serde::{Deserialize, Serialize};
 
-const FROZEN_SNAPSHOT_VERSION: u64 = 4;
+const FROZEN_SNAPSHOT_VERSION: u64 = 5;
 const LAST_RETIRED_PROTOCOL: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
@@ -19,7 +19,9 @@ pub(crate) enum FrozenSnapshotError {
     Invalid(#[from] serde_json::Error),
     #[error("unsupported frozen snapshot version: {0}")]
     UnsupportedVersion(u64),
-    #[error("This session used a retired execution mode. Its history is read-only; start a new session to run work.")]
+    #[error(
+        "This session used a retired execution mode. Its history is read-only; start a new session to run work."
+    )]
     RetiredExecutionMode,
 }
 
@@ -27,6 +29,13 @@ pub(crate) enum FrozenSnapshotError {
 struct FrozenSnapshotEnvelope<T> {
     version: u64,
     data: T,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FrozenSnapshotV5 {
+    enabled_sections: BTreeSet<String>,
+    #[serde(flatten)]
+    previous: FrozenSnapshotV4,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,25 +186,35 @@ pub(crate) fn encode_frozen_snapshot(
         })
         .map_err(FrozenSnapshotError::Invalid)
     } else {
+        let enabled_sections: BTreeSet<String> = meta
+            .enabled_sections
+            .iter()
+            .chain(meta.section_overrides.keys())
+            .cloned()
+            .collect();
+        validate_enabled_sections(&enabled_sections)?;
         serde_json::to_string(&FrozenSnapshotEnvelope {
             version: FROZEN_SNAPSHOT_VERSION,
-            data: FrozenSnapshotV4 {
-                previous: FrozenSnapshotV3 {
-                    previous: FrozenSnapshotV2 {
-                        legacy: data,
-                        external_instructions: frozen
+            data: FrozenSnapshotV5 {
+                enabled_sections,
+                previous: FrozenSnapshotV4 {
+                    previous: FrozenSnapshotV3 {
+                        previous: FrozenSnapshotV2 {
+                            legacy: data,
+                            external_instructions: frozen
+                                .v2_frozen()
+                                .external_instructions
+                                .as_deref()
+                                .map(str::to_owned),
+                        },
+                        environment_prompt: frozen
                             .v2_frozen()
-                            .external_instructions
+                            .environment_prompt
                             .as_deref()
                             .map(str::to_owned),
                     },
-                    environment_prompt: frozen
-                        .v2_frozen()
-                        .environment_prompt
-                        .as_deref()
-                        .map(str::to_owned),
+                    builtin_assembly_mode: frozen.v2_frozen().builtin_assembly_mode,
                 },
-                builtin_assembly_mode: frozen.v2_frozen().builtin_assembly_mode,
             },
         })
         .map_err(FrozenSnapshotError::Invalid)
@@ -208,6 +227,14 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         .get("version")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| invalid_snapshot("missing unsigned version"))?;
+    let mut enabled_sections = None;
+    if version == 5 {
+        validate_v5_required_fields(&value)?;
+        let sections =
+            serde_json::from_value::<HashSet<String>>(value["data"]["enabled_sections"].clone())?;
+        validate_enabled_sections(&sections)?;
+        enabled_sections = Some(sections);
+    }
     let (data, external_instructions, legacy_embedded_instructions, environment_prompt, mode) =
         match version {
             1 => {
@@ -222,7 +249,7 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
                     peri_acp_types::builtin_mcp::BuiltinAssemblyMode::LegacyInstances,
                 )
             }
-            2..=4 => {
+            2..=5 => {
                 if value
                     .get("data")
                     .and_then(|data| data.get("external_instructions"))
@@ -238,7 +265,7 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
                     {
                         return Err(invalid_snapshot("missing environment_prompt in V3"));
                     }
-                    let (previous, mode) = if version == 4 {
+                    let (previous, mode) = if version >= 4 {
                         if value
                             .get("data")
                             .and_then(|data| data.get("builtin_assembly_mode"))
@@ -295,7 +322,23 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
             }
             _ => return Err(FrozenSnapshotError::UnsupportedVersion(version)),
         };
+    let enabled_sections = enabled_sections.unwrap_or_else(|| {
+        data.meta_harness
+            .section_overrides
+            .keys()
+            .cloned()
+            .collect()
+    });
+    if !data
+        .meta_harness
+        .section_overrides
+        .keys()
+        .all(|id| enabled_sections.contains(id))
+    {
+        return Err(invalid_snapshot("override outside enabled sections"));
+    }
     let mut meta_harness = peri_acp_types::meta_harness::MetaHarnessState {
+        enabled_sections,
         section_overrides: data
             .meta_harness
             .section_overrides
@@ -376,6 +419,73 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         frozen,
         data.claude_local_md.map(Arc::from),
     ))
+}
+
+/// V5 `enabled_sections` 只允许声明已知段落；未知键 fail closed。
+fn validate_enabled_sections<'a>(
+    sections: impl IntoIterator<Item = &'a String>,
+) -> Result<(), FrozenSnapshotError> {
+    if let Some(unknown) = sections
+        .into_iter()
+        .find(|id| !peri_acp_types::meta_harness::SECTION_IDS.contains(&id.as_str()))
+    {
+        return Err(invalid_snapshot(&format!(
+            "unknown enabled section: {unknown}"
+        )));
+    }
+    Ok(())
+}
+
+/// 宿主对 Agent 层暴露的持久化快照解码端口实现。
+pub(crate) struct AcpFrozenSnapshotDecoder;
+
+impl peri_agent::session::subagent::FrozenSnapshotDecoder for AcpFrozenSnapshotDecoder {
+    fn decode(&self, raw: &str) -> Result<FrozenSessionData, String> {
+        decode_frozen_snapshot(raw).map_err(|error| error.to_string())
+    }
+}
+
+/// V5 是当前写入的完整格式；缺任一固定字段都视为损坏并 fail closed。
+fn validate_v5_required_fields(value: &serde_json::Value) -> Result<(), FrozenSnapshotError> {
+    let data = value
+        .get("data")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| invalid_snapshot("missing V5 data object"))?;
+    for key in [
+        "system_prompt",
+        "claude_md",
+        "claude_local_md",
+        "skill_summary",
+        "date",
+        "language",
+        "meta_harness",
+        "beta_flags",
+        "runtime_env",
+        "external_instructions",
+        "environment_prompt",
+        "builtin_assembly_mode",
+        "enabled_sections",
+    ] {
+        if data.get(key).is_none() {
+            return Err(invalid_snapshot("missing V5 field"));
+        }
+    }
+    let harness = data
+        .get("meta_harness")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| invalid_snapshot("missing V5 meta_harness object"))?;
+    for key in [
+        "section_overrides",
+        "disabled_middlewares",
+        "built_in_subagents_enabled",
+        "session_title_enabled",
+        "prediction_enabled",
+    ] {
+        if harness.get(key).is_none() {
+            return Err(invalid_snapshot("missing V5 policy"));
+        }
+    }
+    Ok(())
 }
 
 fn invalid_snapshot(message: &str) -> FrozenSnapshotError {

@@ -80,6 +80,32 @@ pub(crate) fn scan_sections(cwd: &Path) -> Vec<MetaSection> {
     sections
 }
 
+/// 刷新只验证一个已启用段落。保留准入期宽松扫描，但不能把扫描失败当成删除。
+pub(crate) fn read_verified(cwd: &Path, id: &str) -> Result<Option<MetaRead>, ResourceError> {
+    let dir = cwd.join(META_DIR_RELATIVE);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ResourceError::Io),
+    };
+    let name = format!("{id}.md");
+    for entry in entries {
+        let entry = entry.map_err(|_| ResourceError::Io)?;
+        if entry.file_name() != std::ffi::OsStr::new(&name) {
+            continue;
+        }
+        let section = scan_entry(&entry).ok_or(ResourceError::Io)?;
+        if section.section_id != id {
+            return Err(ResourceError::InvalidUri);
+        }
+        return Ok(Some(MetaRead {
+            text: section.text,
+            digest: section.digest,
+        }));
+    }
+    Ok(None)
+}
+
 /// 读取指定段落（实时扫描；只服务扫描得到的 stem）。
 pub(crate) fn read(cwd: &Path, section_id: &str) -> Result<MetaRead, ResourceError> {
     scan_sections(cwd)

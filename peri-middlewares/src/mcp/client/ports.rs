@@ -310,23 +310,18 @@ impl peri_acp_types::ports::McpPoolPort for McpClientPool {
         McpClientPool::read_skills_catalog(self, session_id).await
     }
 
-    async fn refresh_project_instructions(
+    async fn read_compact_inputs(
         &self,
         session_id: &str,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<(), String> {
-        self.refresh_local_project_instructions(session_id, cancel)
-            .await
-    }
-
-    fn refreshed_project_instructions(
-        &self,
-        session_id: &str,
-    ) -> Option<Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>> {
-        self.project_instruction_overlays
-            .read()
-            .get(session_id)
-            .cloned()
+        enabled: &std::collections::HashSet<String>,
+    ) -> Result<
+        (
+            peri_acp_types::workspace_resources::ProjectInstructionSnapshot,
+            std::collections::HashMap<String, String>,
+        ),
+        String,
+    > {
+        self.read_local_compact_inputs(session_id, enabled).await
     }
 
     async fn read_builtin_workspace_instructions(
@@ -460,9 +455,7 @@ impl McpSubscriptionPort for McpClientPool {
 
     fn unregister_inbox(&self, session_id: &str) {
         self.session_bindings.write().unregister(session_id);
-        let mut overlays = self.project_instruction_overlays.write();
         self.project_instruction_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        overlays.remove(session_id);
     }
 }

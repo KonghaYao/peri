@@ -98,7 +98,7 @@ fn test_is_continuation_hint_requires_complete_first_line() {
 
 #[test]
 fn test_current_continuation_prioritizes_archived_skills_and_targeted_checks() {
-    assert!(CONTINUATION_HINT.contains("before any other tool call"));
+    assert!(CONTINUATION_HINT.contains("before the next work that depends on it"));
     assert!(
         CONTINUATION_HINT.contains("active skill in Recovery resources whose body was archived")
     );

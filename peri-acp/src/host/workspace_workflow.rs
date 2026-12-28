@@ -19,6 +19,7 @@ impl SessionEnvironment {
             Wiring {
                 progress: Some(progress),
                 profile: ExecutionProfile::default(),
+                live_frozen: self.live_frozen(),
             },
             events,
         )

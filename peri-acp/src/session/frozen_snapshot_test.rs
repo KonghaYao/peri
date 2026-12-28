@@ -25,6 +25,7 @@ fn make_frozen() -> FrozenSessionData {
         date: Arc::from("2026-09-01"),
         language: Some(Arc::from("zh-CN")),
         meta_harness: peri_acp_types::meta_harness::MetaHarnessState {
+            enabled_sections: ["persona".to_owned(), "03_doing_tasks".to_owned()].into(),
             section_overrides,
             disabled_middlewares,
             built_in_subagents_enabled: false,
@@ -51,6 +52,85 @@ fn make_frozen() -> FrozenSessionData {
 }
 
 #[test]
+fn v5_keeps_enabled_missing_sections_and_v4_only_knows_overrides() {
+    use super::{decode_frozen_snapshot as decode, encode_frozen_snapshot as encode};
+    let raw = encode(&make_frozen()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let saved = decode(&raw).unwrap();
+    assert_eq!(saved.meta_harness().enabled_sections.len(), 2);
+    value["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enabled_sections");
+    assert!(decode(&value.to_string()).is_err());
+    value["version"] = serde_json::json!(4);
+    let old = decode(&value.to_string()).unwrap();
+    assert_eq!(
+        old.meta_harness().enabled_sections,
+        old.meta_harness()
+            .section_overrides
+            .keys()
+            .cloned()
+            .collect()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&encode(&old).unwrap()).unwrap()["version"],
+        5
+    );
+}
+
+#[test]
+fn v5_rejects_override_outside_enabled_sections_and_malformed_enabled_sections() {
+    use super::decode_frozen_snapshot as decode;
+    let raw = super::encode_frozen_snapshot(&make_frozen()).unwrap();
+    let mut outside: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    outside["data"]["enabled_sections"] = serde_json::json!(["03_doing_tasks"]);
+    assert!(matches!(
+        decode(&outside.to_string()),
+        Err(FrozenSnapshotError::Invalid(_))
+    ));
+
+    let mut unknown: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    unknown["data"]["enabled_sections"] =
+        serde_json::json!(["persona", "03_doing_tasks", "unknown_section"]);
+    let Err(error) = decode(&unknown.to_string()) else {
+        panic!("unknown enabled section must fail closed")
+    };
+    assert!(matches!(error, FrozenSnapshotError::Invalid(_)));
+    assert!(error.to_string().contains("unknown enabled section"));
+
+    let mut malformed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    malformed["data"]["enabled_sections"] = serde_json::json!(["persona", 7]);
+    assert!(matches!(
+        decode(&malformed.to_string()),
+        Err(FrozenSnapshotError::Invalid(_))
+    ));
+    malformed["data"]["enabled_sections"] = serde_json::json!({"persona": true});
+    assert!(matches!(
+        decode(&malformed.to_string()),
+        Err(FrozenSnapshotError::Invalid(_))
+    ));
+
+    let mut unknown_context = make_frozen().v2_frozen().clone();
+    unknown_context.meta_harness.enabled_sections = ["unknown_section".to_owned()].into();
+    let unknown_frozen = FrozenSessionData::from_frozen_parts(unknown_context, None);
+    assert!(matches!(
+        super::encode_frozen_snapshot(&unknown_frozen),
+        Err(FrozenSnapshotError::Invalid(_))
+    ));
+
+    let mut missing_policy: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    missing_policy["data"]["meta_harness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prediction_enabled");
+    assert!(matches!(
+        decode(&missing_policy.to_string()),
+        Err(FrozenSnapshotError::Invalid(_))
+    ));
+}
+
+#[test]
 fn test_frozen_snapshot_roundtrip_preserves_all_fields() {
     // Arrange
     let original = make_frozen();
@@ -58,7 +138,7 @@ fn test_frozen_snapshot_roundtrip_preserves_all_fields() {
     let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&original).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&raw).unwrap()["version"],
-        4
+        5
     );
     assert!(
         serde_json::from_str::<serde_json::Value>(&raw).unwrap()["data"]
@@ -110,6 +190,11 @@ fn test_frozen_snapshot_behavior_policy_switches_roundtrip() {
         "新 blob 必须写出预测开关"
     );
 
+    value["version"] = serde_json::json!(4);
+    value["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enabled_sections");
     let harness = value["data"]["meta_harness"].as_object_mut().unwrap();
     harness.remove("session_title_enabled");
     harness.remove("prediction_enabled");
@@ -216,13 +301,13 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
 #[test]
 fn test_frozen_snapshot_future_version_fails_closed() {
     // Arrange
-    let raw = r#"{"version":5,"data":{}}"#;
+    let raw = r#"{"version":6,"data":{}}"#;
     // Act
     let Err(error) = crate::session::frozen_snapshot::decode_frozen_snapshot(raw) else {
         panic!("future versions must fail closed")
     };
     // Assert
-    assert!(matches!(error, FrozenSnapshotError::UnsupportedVersion(5)));
+    assert!(matches!(error, FrozenSnapshotError::UnsupportedVersion(6)));
 }
 
 #[test]

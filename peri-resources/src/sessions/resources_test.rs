@@ -216,7 +216,7 @@ impl Fixture {
 }
 
 impl Fixture {
-    /// 在 root 之下建一个 child（frozen 取自 root 的已保存快照）。
+    /// 在 root 之下建一个 child（frozen 取自直接父会话的已保存快照）。
     async fn child(&self, child_id: &str, root: &str) -> ChildSnapshot {
         let snapshot = self.child_snapshot(child_id, root).await;
         self.facade.save_child(&snapshot).await.unwrap();
@@ -224,14 +224,14 @@ impl Fixture {
     }
     async fn child_snapshot(&self, child_id: &str, root: &str) -> ChildSnapshot {
         let workspace = self.workspace().await;
-        let root_frozen = self
+        let parent_frozen = self
             .facade
             .load_session_snapshot(&root.to_owned())
             .await
             .unwrap()
             .frozen;
-        let FrozenState::Present(root_frozen) = root_frozen else {
-            panic!("root frozen snapshot is missing");
+        let FrozenState::Present(parent_frozen) = parent_frozen else {
+            panic!("parent frozen snapshot is missing");
         };
         ChildSnapshot {
             target: NewSession {
@@ -246,7 +246,7 @@ impl Fixture {
                     snapshot_at_message_id: None,
                 },
                 binding: Fixture::binding(&workspace),
-                frozen: root_frozen,
+                frozen: parent_frozen,
             },
             parent_id: root.to_owned(),
             root_id: root.to_owned(),

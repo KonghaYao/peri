@@ -33,6 +33,8 @@ pub struct Session {
     pub(super) async_result_mailbox: RwLock<Arc<async_result_mailbox::AsyncResultMailbox>>,
     pub(super) compact_exposure:
         RwLock<Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>>,
+    /// 后台异步摘要任务（会话级共享；宿主跨 turn 注入，无宿主时本次执行新建）。
+    pub(super) pending_compact: RwLock<Arc<crate::agent::stages::compact::PendingCompact>>,
     /// 可变配置（Arc 共享，外部写入，循环读取）
     pub(super) config: Arc<SessionConfig>,
     /// 异步 owner 容器（set-once，RwLock 保护）。
@@ -44,6 +46,10 @@ pub struct Session {
     /// register / deregister / langfuse / frozen local_md / frozen system_prompt）
     /// 统一经此读取，SubAgentMiddleware 不再逐字段透传。
     pub(super) subagent_host: parking_lot::RwLock<Option<Arc<subagent::SubagentHost>>>,
+    /// 当前 turn 的共享热态句柄；Full Compact 刷新成功后派生入口读取新快照。
+    live_frozen: parking_lot::RwLock<Option<crate::session::exec::executor::LiveFrozenSnapshot>>,
+    /// 初始快照的 CLAUDE.local.md；`Some(None)` 表示已确认没有本地指令。
+    frozen_local_md: parking_lot::RwLock<Option<Option<Arc<str>>>>,
 }
 
 impl Session {
@@ -67,9 +73,12 @@ impl Session {
                 async_result_mailbox::AsyncResultMailbox::default(),
             )),
             compact_exposure: RwLock::new(Arc::default()),
+            pending_compact: RwLock::new(Arc::default()),
             config,
             async_owners: None,
             subagent_host: parking_lot::RwLock::new(None),
+            live_frozen: parking_lot::RwLock::new(None),
+            frozen_local_md: parking_lot::RwLock::new(None),
         })
     }
 
@@ -100,9 +109,12 @@ impl Session {
                 async_result_mailbox::AsyncResultMailbox::default(),
             )),
             compact_exposure: RwLock::new(Arc::default()),
+            pending_compact: RwLock::new(Arc::default()),
             config,
             async_owners: None,
             subagent_host: parking_lot::RwLock::new(None),
+            live_frozen: parking_lot::RwLock::new(None),
+            frozen_local_md: parking_lot::RwLock::new(None),
         })
     }
 
@@ -141,10 +153,13 @@ impl Session {
                 async_result_mailbox::AsyncResultMailbox::default(),
             )),
             compact_exposure: RwLock::new(Arc::default()),
+            pending_compact: RwLock::new(Arc::default()),
             config,
             // v2 路径启用 async owner 容器（RwLock，允许后续 set_async_owners 注入）
             async_owners: Some(parking_lot::RwLock::new(None)),
             subagent_host: parking_lot::RwLock::new(None),
+            live_frozen: parking_lot::RwLock::new(None),
+            frozen_local_md: parking_lot::RwLock::new(None),
         })
     }
 
@@ -152,6 +167,52 @@ impl Session {
     #[must_use]
     pub fn store(&self) -> &SessionStore {
         &self.store
+    }
+
+    /// 绑定当前 turn 的共享热态句柄。
+    pub fn bind_live_frozen(&self, live: crate::session::exec::executor::LiveFrozenSnapshot) {
+        *self.live_frozen.write() = Some(live);
+    }
+
+    /// 记录初始快照的本地指令；`None` 表示已确认没有 CLAUDE.local.md。
+    pub fn set_frozen_local_md(&self, local_md: Option<Arc<str>>) {
+        *self.frozen_local_md.write() = Some(local_md);
+    }
+
+    /// 最近一次已发布的刷新快照；未刷新时为 `None`。
+    #[must_use]
+    pub fn live_frozen_snapshot(
+        &self,
+    ) -> Option<crate::session::exec::executor::FrozenSessionData> {
+        self.live_frozen.read().as_ref().and_then(|live| live.get())
+    }
+
+    /// 当前有效的冻结上下文：优先已发布刷新快照，否则为创建时快照。
+    #[must_use]
+    pub fn effective_frozen(&self) -> FrozenContext {
+        self.live_frozen_snapshot()
+            .map(|snapshot| snapshot.v2_frozen().clone())
+            .unwrap_or_else(|| self.store.frozen.clone())
+    }
+
+    /// 当前有效的完整冻结数据（含独立的 CLAUDE.local.md）。
+    #[must_use]
+    pub fn effective_frozen_snapshot(&self) -> crate::session::exec::executor::FrozenSessionData {
+        self.live_frozen_snapshot().unwrap_or_else(|| {
+            crate::session::exec::executor::FrozenSessionData::from_frozen_parts(
+                self.store.frozen.clone(),
+                self.frozen_local_md.read().clone().flatten(),
+            )
+        })
+    }
+
+    /// 当前有效的本地指令覆盖；`None` 表示调用方未登记，交给注入配置回退。
+    #[must_use]
+    pub fn effective_local_md(&self) -> Option<Option<Arc<str>>> {
+        if let Some(snapshot) = self.live_frozen_snapshot() {
+            return Some(snapshot.claude_local_md().map(Arc::from));
+        }
+        self.frozen_local_md.read().clone()
     }
 
     /// 对话笔录（RwLock 保护）
@@ -194,6 +255,19 @@ impl Session {
         ledger: Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
     ) {
         *self.compact_exposure.write() = ledger;
+    }
+
+    /// 会话级后台异步摘要任务；宿主跨 turn 注入同一实例。
+    #[must_use]
+    pub(crate) fn pending_compact(&self) -> Arc<crate::agent::stages::compact::PendingCompact> {
+        Arc::clone(&self.pending_compact.read())
+    }
+
+    pub(crate) fn set_pending_compact(
+        &self,
+        pending: Arc<crate::agent::stages::compact::PendingCompact>,
+    ) {
+        *self.pending_compact.write() = pending;
     }
 
     /// 子 agent 运行时宿主（L3）。executor/builder 在主 session 创建后注入；

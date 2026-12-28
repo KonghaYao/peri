@@ -307,6 +307,7 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 session_resources: None,
                 thread_id: None,
                 async_result_mailbox: None,
+                pending_compact: None,
                 compact_exposure: Arc::default(),
                 model_name: "test".into(),
                 provider_name: "test".into(),
@@ -337,6 +338,7 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 command_registry: None,
                 tool_invocation_resolver: Arc::new(peri_agent::tools::DirectToolInvocationResolver),
                 compact_pre_hook: None,
+                frozen_decoder: None,
                 compact_post_hook: None,
                 meta_harness_disabled: Default::default(),
             };

@@ -12,6 +12,6 @@ pub use agent::{
     create_default_executor, create_executor, WorkflowAgentContext, WorkflowAgentExecutor,
 };
 pub use factory::{
-    WorkflowAgentDefinition, WorkflowAgentFactory, WorkflowAgentPromptBuilder, WorkflowModel,
-    WorkflowModelFactory, WorkflowPublishHook, WorkflowSystemPromptFallback,
+    WorkflowAgentDefinition, WorkflowAgentFactory, WorkflowAgentPromptBuilder, WorkflowFrozenView,
+    WorkflowModel, WorkflowModelFactory, WorkflowPublishHook, WorkflowSystemPromptFallback,
 };

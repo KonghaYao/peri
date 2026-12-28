@@ -79,6 +79,15 @@ impl SessionDataPort for SqliteSessionData {
         self.save_new_session_draft_transaction(draft).await
     }
 
+    async fn replace_frozen_if_equal(
+        &self,
+        id: &ThreadId,
+        expected: &FrozenSnapshotBytes,
+        next: &FrozenSnapshotBytes,
+    ) -> SessionResourceResult<()> {
+        self.replace_frozen_transaction(id, expected, next).await
+    }
+
     async fn commit_frozen(
         &self,
         id: &ThreadId,
@@ -513,7 +522,7 @@ impl SessionDataPort for SqliteSessionData {
         let root = match strict_thread_root_on(&mut connection, id).await {
             Ok(root) => root,
             Err(ThreadRootFailure::Missing) => {
-                return Err(super::corrupt("thread ancestry is missing"))
+                return Err(super::corrupt("thread ancestry is missing"));
             }
             Err(ThreadRootFailure::Cyclic) => return Err(super::corrupt("cyclic thread ancestry")),
             Err(ThreadRootFailure::Store(error)) => return Err(super::read_failure(error)),
@@ -946,17 +955,7 @@ impl SessionDataPort for SqliteSessionData {
         thread_id: &ThreadId,
         id: MessageId,
     ) -> SessionResourceResult<bool> {
-        let mut connection = self
-            .database
-            .pool
-            .acquire()
-            .await
-            .map_err(|error| super::map_sqlx(&error))?;
-        Ok(
-            super::mq::message_fact(&mut connection, &id.as_uuid().to_string())
-                .await?
-                .is_some_and(|(owner, _)| owner == thread_id.as_str()),
-        )
+        self.mq_history_contains_id(thread_id, &id).await
     }
 
     async fn finalize_child_terminal(

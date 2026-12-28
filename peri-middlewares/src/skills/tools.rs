@@ -94,13 +94,13 @@ impl BaseTool for SkillTool {
     /// 05_using_tools.md 手写条目在渐进迁移完成前保留（守护测试防逐字重复）。
     fn prompt_declaration(&self) -> Option<String> {
         Some(
-            "Load the full SKILL.md of a skill → `{{name}}` ({{title}}), by name — before starting a non-trivial task, when the task matches a skill whose name is known (from the skill catalog, session metadata, or an earlier result), load its full text and follow its instructions. Also use it to reload an archived active skill after compaction. Matching is case-insensitive and supports namespace prefixes (e.g. 'ecc:plan')."
+            "Load the full SKILL.md of a skill → `{{name}}` ({{title}}), by name. Matching is case-insensitive and supports namespace prefixes (e.g. 'ecc:plan'). Reloads archived active skills after compaction."
                 .to_string(),
         )
     }
 
     fn description(&self) -> &str {
-        "Load the full content of a skill by name. Before starting a non-trivial task, if the task matches a skill whose name is known (from the skill catalog, session metadata, or an earlier result), call this tool to load its full text and follow its instructions. Do not wait for the user to invoke /skill-name. Also use this tool to reload an archived active skill after compaction. The skill name is case-insensitive and supports namespace prefix (e.g. 'ecc:plan' matches skill 'plan'). Returns the full SKILL.md content including frontmatter headers."
+        "Load the full content of a skill by name. The skill name is case-insensitive and supports namespace prefix (e.g. 'ecc:plan' matches skill 'plan'). Returns the full SKILL.md content including frontmatter headers. Use this to reload an archived active skill after compaction."
     }
 
     fn parameters(&self) -> Value {
@@ -196,13 +196,13 @@ impl BaseTool for DiscoverSkillsTool {
     /// 05_using_tools.md 手写条目在渐进迁移完成前保留（守护测试防逐字重复）。
     fn prompt_declaration(&self) -> Option<String> {
         Some(
-            "Find available skills → `{{name}}` ({{title}}) by name/description — before starting a non-trivial task, call it to check whether a skill matches and read candidate descriptions; results are catalog metadata, not skill bodies. Without a query it returns all skills."
+            "Find available skills → `{{name}}` ({{title}}) by name/description. Optional query filters by name or description (case-insensitive substring); without a query it returns all skills. Results are catalog metadata, not skill bodies."
                 .to_string(),
         )
     }
 
     fn description(&self) -> &str {
-        "Search for available skills by name or description. Use this tool before starting a non-trivial task to check whether a matching skill exists and read candidate descriptions; results are catalog metadata and do not include skill bodies. Returns a JSON array of matching skills with their name, description, and source. If no query is provided, returns all available skills."
+        "Search for available skills by name or description. Returns a JSON array of matching skills with their name, description, and source. If no query is provided, returns all available skills. Results are catalog metadata and do not include skill bodies."
     }
 
     fn parameters(&self) -> Value {

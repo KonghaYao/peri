@@ -3,7 +3,6 @@
 use peri_acp_types::session_resources::history::TranscriptRestoreState;
 use std::fmt::{self, Debug, Formatter};
 
-use super::draft_initialization::DraftInitialization;
 use super::oauth_credentials;
 
 pub(super) use std::collections::HashMap;
@@ -200,35 +199,11 @@ impl SessionResources for SessionResourcesImpl {
         &self,
         draft: &NewSessionDraft,
     ) -> SessionResourceResult<Arc<dyn SessionInitialization>> {
-        self.gate.ensure_registration_write()?;
-        let workspace = self.recheck_binding(Some(&draft.binding), false).await?;
-        self.gate
-            .with_registration(&draft.thread_id, || {
-                self.gate
-                    .data()
-                    .save_new_session_draft_in_workspace(draft, &workspace)
-            })
-            .await?;
-        Ok(Arc::new(DraftInitialization {
-            id: draft.thread_id.clone(),
-            gate: self.gate.clone(),
-        }))
+        self.begin_draft(draft).await
     }
 
     async fn discard_incomplete_initialization(&self, id: &ThreadId) -> SessionResourceResult<()> {
-        self.gate
-            .with_exclusive(id, || async {
-                if !matches!(
-                    self.gate.data().load_binding(id).await?,
-                    BindingState::Bound(_)
-                ) {
-                    return Err(SessionResourceError::conflict(
-                        "session is not a bound draft",
-                    ));
-                }
-                self.gate.data().revoke_unpublished_draft(id).await
-            })
-            .await
+        self.discard_draft(id).await
     }
 
     async fn adopt_legacy_session(
@@ -285,6 +260,19 @@ impl SessionResources for SessionResourcesImpl {
         id: &ThreadId,
     ) -> SessionResourceResult<TranscriptRestoreState> {
         self.gate.data().load_transcript_restore_state(id).await
+    }
+
+    async fn replace_frozen_if_equal(
+        &self,
+        id: &ThreadId,
+        expected: &FrozenSnapshotBytes,
+        next: &FrozenSnapshotBytes,
+    ) -> SessionResourceResult<()> {
+        self.gate
+            .with_exclusive(id, || {
+                self.gate.data().replace_frozen_if_equal(id, expected, next)
+            })
+            .await
     }
 
     async fn load_frozen_state(&self, id: &ThreadId) -> SessionResourceResult<FrozenState> {

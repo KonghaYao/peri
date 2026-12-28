@@ -10,6 +10,7 @@ use crate::session::test_resources::mock::MockSessionResources;
 use crate::session::test_resources::TestSession;
 use crate::session::MessageTranscript;
 use crate::thread::ThreadMeta;
+use std::sync::Arc;
 
 /// 快照绑定记录时的 limit：limit 变化后旧快照不得继续抑制 Full。
 #[tokio::test]
@@ -324,12 +325,34 @@ async fn resident_interrupted_after_commit_records_pressure_snapshot() {
         "own start",
     ));
     let model = RecordingModel::new(false);
-    let (session, context) = crate::agent::stages::resident_budget_tests::build_context(
+    let (session, mut context) = crate::agent::stages::resident_budget_tests::build_context(
         &bound,
         transcript,
         crate::agent::stages::resident_budget_tests::resident_config(RESIDUAL_LIMIT),
         model.clone(),
     );
+    let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let calls = Arc::clone(&refresh_calls);
+        let snapshot = crate::session::exec::executor::FrozenSessionData::from_frozen_parts(
+            crate::session::FrozenContext::builder()
+                .system_prompt("REFRESHED_SYSTEM")
+                .build(),
+            None,
+        );
+        let mut chain = crate::middleware::MiddlewareChain::new();
+        chain.bind_frozen_refresh(Some(crate::session::exec::executor::FrozenRefresh(
+            Arc::new(move || {
+                let calls = Arc::clone(&calls);
+                let snapshot = snapshot.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(snapshot)
+                })
+            }),
+        )));
+        context.runtime.middleware_chain = Arc::new(chain);
+    }
     store.on_compaction_applied({
         let token = context.session.turn.cancel_token.as_ref().clone();
         move || token.cancel()
@@ -343,6 +366,11 @@ async fn resident_interrupted_after_commit_records_pressure_snapshot() {
         "已提交的 Full 即使随后取消也应报告 compacted"
     );
     assert_eq!(model.request_count(), 1);
+    assert_eq!(
+        refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "提交后取消仍应尝试刷新一次冻结快照"
+    );
     let snapshot = context
         .compact
         .budget_recovery

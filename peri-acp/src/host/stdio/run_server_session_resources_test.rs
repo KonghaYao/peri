@@ -72,6 +72,7 @@ async fn test_fork_registers_session_and_copies_history() {
             recovery_settlement_pending: false,
             view_only: false,
             frozen: Some(source_frozen),
+            frozen_bytes: None,
             recall_items: Vec::new(),
             agent_pool: crate::session::agent_pool::AgentPool::new(),
             title: None,

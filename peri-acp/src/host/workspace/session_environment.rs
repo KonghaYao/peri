@@ -78,6 +78,8 @@ pub(crate) struct SessionEnvironment {
         parking_lot::Mutex<Option<crate::host::workflow_consumer::WorkflowTaskConsumer>>,
     pub(super) workflow_projection:
         parking_lot::Mutex<Option<crate::host::workflow_projection::WorkflowProjection>>,
+    /// Full Compact 刷新后的会话级热态句柄（workflow 执行器跨 turn 读取）。
+    pub(super) live_frozen: peri_agent::session::exec::executor::LiveFrozenSnapshot,
 }
 
 /// 测试观察面：会话环境 shutdown 事件（session_id）。
@@ -603,6 +605,7 @@ impl SessionEnvironment {
             workflow_input: Some(workflow_input),
             workflow_consumer: parking_lot::Mutex::new(None),
             workflow_projection: parking_lot::Mutex::new(None),
+            live_frozen: Default::default(),
         })))
     }
 
@@ -633,6 +636,11 @@ impl SessionEnvironment {
     /// session-owned 交互门（`SessionState.interaction_gate` 借用同一 `Arc`）。
     pub(crate) fn interaction_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.interaction_gate)
+    }
+
+    /// 会话级热态快照句柄；宿主刷新成功后写入，workflow 执行器读取最新值。
+    pub(crate) fn live_frozen(&self) -> peri_agent::session::exec::executor::LiveFrozenSnapshot {
+        self.live_frozen.clone()
     }
 
     /// session-owned 交互路由（prompt / App / Host 三个入口共用）。

@@ -107,6 +107,10 @@ fn build_meta_harness_state_section_true_without_doc_warns_and_ignores() {
         state.section_overrides.is_empty(),
         "文档缺失时忽略覆盖（保持内置段落）"
     );
+    assert!(
+        state.enabled_sections.contains("01_intro"),
+        "启用集合必须保留无正文的段落键（V5 刷新据此识别）"
+    );
 }
 
 #[test]
@@ -119,6 +123,7 @@ fn build_meta_harness_state_section_false_does_not_override() {
         state.section_overrides.is_empty(),
         "section + false = 显式不覆盖，即使文档存在"
     );
+    assert!(!state.enabled_sections.contains("01_intro"));
 }
 
 #[test]

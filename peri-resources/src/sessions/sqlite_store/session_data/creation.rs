@@ -128,6 +128,37 @@ impl SqliteSessionData {
         Ok(())
     }
 
+    pub(super) async fn replace_frozen_transaction(
+        &self,
+        id: &ThreadId,
+        expected: &FrozenSnapshotBytes,
+        next: &FrozenSnapshotBytes,
+    ) -> SessionResourceResult<()> {
+        self.writable()?;
+        let mut tx = self
+            .database
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| super::map_sqlx(&error))?;
+        self.require_session(&mut tx, id).await?;
+        let updated = sqlx::query(
+            "UPDATE threads SET frozen_context = ?1 WHERE id = ?2 AND frozen_context = ?3",
+        )
+        .bind(next.as_str())
+        .bind(id.as_str())
+        .bind(expected.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| super::map_sqlx(&error))?;
+        if updated.rows_affected() != 1 {
+            return Err(SessionResourceError::conflict("frozen snapshot changed"));
+        }
+        tx.commit()
+            .await
+            .map_err(|_| super::commit_failure(Some(id.clone())))
+    }
+
     pub(super) async fn adopt_legacy_session_transaction(
         &self,
         id: &ThreadId,
@@ -353,13 +384,13 @@ impl SqliteSessionData {
                 "child root does not match its parent chain",
             ));
         }
-        // frozen 必须逐字节来自 root 的已保存快照：不重新扫描目录，也不重新冻结。
-        let root_frozen = frozen_bytes_on(&mut tx, &child.root_id)
+        // 只比较直接父会话；根线程可以已经单独刷新。
+        let parent_frozen = frozen_bytes_on(&mut tx, &child.parent_id)
             .await
             .map_err(super::read_failure)?;
-        if root_frozen.as_deref() != Some(child.target.frozen.as_str()) {
+        if parent_frozen.as_deref() != Some(child.target.frozen.as_str()) {
             return Err(super::invalid_input(
-                "child frozen snapshot must be the root's saved snapshot",
+                "child frozen snapshot must be the parent's saved snapshot",
             ));
         }
         // 子会话继承父会话的执行绑定身份，不另立 workspace 归属。

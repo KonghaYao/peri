@@ -111,6 +111,9 @@ pub(crate) async fn handle_notification(
                     runtime.activation.suppress();
                     // 显式用户取消终止当前 blocked 周期的自动恢复；新 prompt 不取消。
                     runtime.goal_state.cancel_recovery();
+                    // 跨 turn 后台摘要只持有启动它的旧 turn token；显式 Stop 必须使
+                    // 会话级 pending 失效（idle 无当前 turn token 时同样）。
+                    runtime.pending_compact.cancel();
                     outcome
                         .stop_targets
                         .extend(runtime.cancel_cascade_children());

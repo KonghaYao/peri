@@ -75,6 +75,6 @@ cd npm-packages/@peri-workflow && bun test && bun run typecheck && bun run build
 
 - `ARC-TOOLS-001`：`Workflow`（默认单出口模型面 `mcp__peri__Workflow`，legacy 实例名 `mcp__workflow__Workflow`）是 deferred tool，包装层不得改变可见性；`WorkflowAgentResult` 是 host-only（`model_visible: false`）。
 - `ARC-EVENT-001`：run 完成通知经 bg task event 与 Defer 双路径投递；任务/进度变化经实例资源面 `notifications/resources/updated` 唤醒订阅者（先可见后通知）。
-- `ARC-FROZEN-001`：workflow agent 继承 session frozen data；执行体在 `peri-agent/src/agent/workflow/agent.rs`，装配经 `WorkflowAgentFactory` 注入（`peri-acp/src/host/session_workflow_chain.rs`）。
+- `ARC-FROZEN-001`：workflow 每次 run 启动读取本宿主最新 live 已发布快照（冷恢复时读当前已保存字节）并在 run 内定格，不自行刷新或写回；执行体在 `peri-agent/src/agent/workflow/agent.rs`，装配经 `WorkflowAgentFactory` 注入（`peri-acp/src/host/session_workflow_chain.rs`）。
 - `ARC-CAPABILITY-CLOSURE-001`：关闭键 `"workflow": false` 命中即不装配实例与消费者（唯一物理关闭特例）。
 - `ARC-WORKFLOW-RPC-001`：通用 transport 属于 `peri-js-runtime`，Workflow Adapter 只处理 domain method 与 agent 任务发布/结果结算（`agent/task` / `agent/result`）。

@@ -45,7 +45,7 @@ async fn register_child_with_inherited_history(
         .build_frozen_data(workspace.cwd.to_str().unwrap());
     let encoded = crate::session::frozen_snapshot::encode_frozen_snapshot(&frozen).unwrap();
 
-    // parent：child 的 frozen 必须逐字节等于 root 已保存快照，因此复用同一份编码结果。
+    // parent：child 的 frozen 必须逐字节等于直接父会话已保存快照，因此复用同一份编码结果。
     let parent = "rewind-inherited-parent".to_string();
     cfg.session_resources
         .create_session(&crate::host::requests::tests::bound_input(
@@ -139,6 +139,7 @@ async fn register_child_with_inherited_history(
             recovery_settlement_pending: false,
             view_only: false,
             frozen: None,
+            frozen_bytes: None,
             recall_items: Vec::new(),
             agent_pool: crate::session::agent_pool::AgentPool::new(),
             title: None,

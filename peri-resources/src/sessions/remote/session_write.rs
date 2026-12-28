@@ -8,10 +8,10 @@
 //!   再次提交命中同一 id，读回原收据；不同内容不会互相冒充（摘要进了 id）；
 //! - **未决不降级**：超时、网络失败、写忙都是「无法证明」，按未决上报而不是「未生效」。
 //!
-//! 写入前的核对（来源存在、父链根、root frozen 原文、父绑定一致）都是**不可变事实**：
-//! 绑定创建时写一次、frozen 只有创建路径写、父关系创建后不再变，而本 adapter 不提供任何
-//! 改绑/改父/改 frozen/删除的行为。因此这些读取不会在「读—写」之间失效，也不需要把核对
-//! 塞进同一个事务来换一致性（远端也没有第二个写者能改写它们）。
+//! 写入前的核对（来源存在、父链根、父绑定一致）都是**不可变事实**：绑定创建时写一次、
+//! 父关系创建后不再变，而本 adapter 不提供改绑/改父/删除的行为。唯一可替换的是已保存的
+//! `frozen_context`（仅 Full Compact 后按旧字节 CAS），因此 child 创建除了批外比较还要在
+//! 同一事务批内重验直接父快照，避免读—写之间父线程刷新后继承旧值。
 
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session_resources::{
@@ -72,17 +72,34 @@ impl RemoteSessionData {
             .iter()
             .any(|field| snapshot.get(*field).is_some_and(|value| !value.is_null()));
         Ok(vec![
-            StatementSpec::new("INSERT INTO machines(id, name, identity_kind) VALUES ($1, '我的电脑', 'known') ON CONFLICT DO NOTHING",
-                vec![Value::Text(machine_id.to_owned())]),
-            StatementSpec::new("INSERT INTO workspaces(id, machine_id, path, path_source) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                vec![Value::Text(workspace.workspace_id.to_string()),
+            StatementSpec::new(
+                "INSERT INTO machines(id, name, identity_kind) VALUES ($1, '我的电脑', 'known') ON CONFLICT DO NOTHING",
+                vec![Value::Text(machine_id.to_owned())],
+            ),
+            StatementSpec::new(
+                "INSERT INTO workspaces(id, machine_id, path, path_source) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                vec![
+                    Value::Text(workspace.workspace_id.to_string()),
                     Value::Text(machine_id.to_owned()),
                     Value::Text(path.to_owned()),
-                    Value::Text(if discovered { "discovered" } else { "unverified" }.to_owned())]),
-            StatementSpec::new("INSERT INTO peri_store_meta(singleton) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE id = $1 AND machine_id = $2 AND path = $3)",
-                vec![Value::Text(workspace.workspace_id.to_string()),
+                    Value::Text(
+                        if discovered {
+                            "discovered"
+                        } else {
+                            "unverified"
+                        }
+                        .to_owned(),
+                    ),
+                ],
+            ),
+            StatementSpec::new(
+                "INSERT INTO peri_store_meta(singleton) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE id = $1 AND machine_id = $2 AND path = $3)",
+                vec![
+                    Value::Text(workspace.workspace_id.to_string()),
                     Value::Text(machine_id.to_owned()),
-                    Value::Text(path.to_owned())]),
+                    Value::Text(path.to_owned()),
+                ],
+            ),
         ])
     }
 
@@ -214,6 +231,49 @@ impl RemoteSessionData {
         }
     }
 
+    pub(super) async fn write_replace_frozen(
+        &self,
+        id: &ThreadId,
+        expected: &FrozenSnapshotBytes,
+        next: &FrozenSnapshotBytes,
+    ) -> SessionResourceResult<()> {
+        if !self.exists(id).await? {
+            return Err(super::session_data::not_found());
+        }
+        let statements = vec![session_sql::replace_frozen_statement(
+            id.as_str(),
+            expected.as_str(),
+            next.as_str(),
+        )];
+        let inputs = vec![
+            format!("id:{}", id.as_str()),
+            format!("expected:{}", expected.as_str()),
+            format!("next:{}", next.as_str()),
+        ];
+        let counts = self
+            .commit_effects("replace_frozen", &inputs, statements, id)
+            .await?;
+        match counts.as_slice() {
+            [1] => Ok(()),
+            [] => {
+                // 幂等重放只返回原收据；原操作已生效时当前值必须就是本次目标。
+                if self.frozen_of(id).await?.as_deref() == Some(next.as_str()) {
+                    Ok(())
+                } else {
+                    Err(SessionResourceError::conflict("frozen snapshot changed"))
+                }
+            }
+            [0] => {
+                if self.exists(id).await? {
+                    Err(SessionResourceError::conflict("frozen snapshot changed"))
+                } else {
+                    Err(super::session_data::not_found())
+                }
+            }
+            _ => Err(super::session_codec::corrupt("unexpected frozen CAS count")),
+        }
+    }
+
     /// 保存 fork：source 不变，目标带映射后的 payload 与 flags。
     pub(super) async fn write_fork(&self, fork: &ForkSnapshot) -> SessionResourceResult<()> {
         self.write_fork_with_workspace(fork, None).await
@@ -297,7 +357,7 @@ impl RemoteSessionData {
             .map(|_| ())
     }
 
-    /// 保存 child：父子/根归属 + 继承区成立，frozen 逐字节取自 root 已保存的快照。
+    /// 保存 child：父子/根归属 + 继承区成立，frozen 逐字节取自直接父会话已保存的快照。
     pub(super) async fn write_child(&self, child: &ChildSnapshot) -> SessionResourceResult<()> {
         // 与门面、本机 adapter 共用同一条输入规则；它在任何远端读取之前生效，因此一次
         // 被拒的 child 既不发批、也不在本机日志里留下任何收据。
@@ -311,9 +371,10 @@ impl RemoteSessionData {
                 "child root does not match its parent chain",
             ));
         }
-        if self.frozen_of(&child.root_id).await?.as_deref() != Some(child.target.frozen.as_str()) {
+        if self.frozen_of(&child.parent_id).await?.as_deref() != Some(child.target.frozen.as_str())
+        {
             return Err(super::session_data::invalid_input(
-                "child frozen snapshot must be the root's saved snapshot",
+                "child frozen snapshot must be the parent's saved snapshot",
             ));
         }
         // 子会话继承父会话的执行绑定身份，不另立 workspace 归属。
@@ -329,8 +390,9 @@ impl RemoteSessionData {
             session_sql::session_insert(&child.target, 0, Some(inherited.as_str()));
         // 父存在性的预检在批外，删除树可能在这两步之间提交；守卫把同一判据放进批内，
         // 父行消失时整批回滚，不会留下指向空父节点的 child。
-        let mut statements = vec![super::session_lifecycle::guard_session_statement(
-            &child.parent_id,
+        let mut statements = vec![session_sql::guard_parent_snapshot(
+            child.parent_id.as_str(),
+            child.target.frozen.as_str(),
         )];
         statements.extend(session_sql::insert_session_statements(&insert)?);
         let mut inputs = session_inputs(&child.target);

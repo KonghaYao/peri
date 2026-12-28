@@ -781,6 +781,22 @@ impl SqliteSessionData {
         Ok(())
     }
 
+    pub(super) async fn mq_history_contains_id(
+        &self,
+        thread_id: &ThreadId,
+        id: &MessageId,
+    ) -> SessionResourceResult<bool> {
+        let mut connection = self
+            .database
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| super::map_sqlx(&error))?;
+        Ok(message_fact(&mut connection, &id.as_uuid().to_string())
+            .await?
+            .is_some_and(|(owner, _)| owner == thread_id.as_str()))
+    }
+
     pub(super) async fn clear_mq(&self, thread_id: &ThreadId) -> SessionResourceResult<()> {
         self.writable()?;
         let mut tx = self

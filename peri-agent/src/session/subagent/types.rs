@@ -262,6 +262,17 @@ impl std::fmt::Debug for SubagentChainContext {
     }
 }
 
+/// Decode persisted frozen snapshot bytes into runtime frozen data.
+///
+/// Snapshot format and validation belong to the host; the agent layer only
+/// consumes the decoded value so it does not depend on `peri-acp`.
+pub trait FrozenSnapshotDecoder: Send + Sync {
+    fn decode(
+        &self,
+        raw: &str,
+    ) -> Result<crate::session::exec::executor::FrozenSessionData, String>;
+}
+
 /// 子 agent 中间件链装配器：由中间件层提供实现。
 ///
 /// 链序（AgentsMd→Skills→\[SkillPreload\]→Todo→\[ToolSearch\]）是行为契约，实现方必须保持
@@ -334,6 +345,8 @@ pub struct SubagentHost {
     pub frozen_skill_summary: Option<Arc<String>>,
     /// 当前 MCP pool 的只读目录来源，由同一 Agent 树共享。
     pub session_mcp_catalog: Option<Arc<dyn peri_acp_types::ports::SessionMcpCatalogPort>>,
+    /// 已持久化冻结快照的解码端口（ACP stage 装配注入；子会话恢复自身快照）。
+    pub frozen_decoder: Option<Arc<dyn FrozenSnapshotDecoder>>,
 }
 
 // ─── spawn 配置与产物 ────────────────────────────────────────────────────────
@@ -713,6 +726,7 @@ impl Debug for SubagentHost {
                 "session_mcp_catalog_present",
                 &self.session_mcp_catalog.is_some(),
             )
+            .field("frozen_decoder_present", &self.frozen_decoder.is_some())
             .finish_non_exhaustive()
     }
 }

@@ -20,15 +20,14 @@ fn test_agent_schema_only_promises_supported_inputs() {
         .as_str()
         .unwrap()
         .contains("canonicalization"));
-    for text in [
-        props["model"]["description"].as_str().unwrap(),
-        tool.description(),
-    ] {
-        assert!(text.contains("当前磁盘上的 Agent 定义"));
-        assert!(text.contains("不保留先前的 model override"));
-        assert!(text.contains("参数也被忽略"));
-        assert!(!text.contains("original execution context"));
-    }
+    let model_desc = props["model"]["description"].as_str().unwrap();
+    assert!(model_desc.contains("resume uses the current definition's model"));
+    assert!(model_desc.contains("Ignored when fork=true"));
+    assert!(!model_desc.contains("original execution context"));
+    let tool_desc = tool.description();
+    assert!(tool_desc.contains("不保留先前的 model override"));
+    assert!(tool_desc.contains("参数也被忽略"));
+    assert!(!tool_desc.contains("original execution context"));
 }
 
 /// [回归测试] 非 null isolation 曾被静默忽略；所有派发路径须在副作用前拒绝。

@@ -177,16 +177,16 @@ async fn write_flow(context: &ChildContext, target: &CloudTarget) -> Result<Vec<
         .await
         .map_err(super::cloud_tests::failure)?;
 
-    // ⑤ child：继承区 + 父子关系，沿用 root 关系与 root 的 frozen 原文。
+    // ⑤ child：继承区 + 父子关系，保留 root 归属与直接父会话已保存的 frozen 原文。
     let child = context.thread(CHILD_SUFFIX);
-    let root_frozen = frozen_of(&facade, &root).await?;
+    let parent_frozen = frozen_of(&facade, &root).await?;
     super::cloud_tests::check(
-        root_frozen == synthetic_frozen(context),
+        parent_frozen == synthetic_frozen(context),
         "the frozen snapshot must round-trip through the remote store",
     )?;
     facade
         .save_child(&peri_acp_types::session_resources::ChildSnapshot {
-            target: child_input(context, &child, &workspace, &root, root_frozen),
+            target: child_input(context, &child, &workspace, &root, parent_frozen),
             parent_id: root.clone(),
             root_id: root.clone(),
             inherited: InheritedContext {
@@ -565,7 +565,7 @@ fn synthetic_frozen(context: &ChildContext) -> FrozenSnapshotBytes {
     FrozenSnapshotBytes::new(format!("{{\"frozen\":\"{}\"}}", context.run))
 }
 
-/// child 目标：父子身份 + **逐字节沿用** root 已保存的 frozen 原文。
+/// child 目标：父子身份 + **逐字节沿用**直接父会话已保存的 frozen 原文。
 fn child_input(
     context: &ChildContext,
     thread: &ThreadId,
@@ -579,7 +579,7 @@ fn child_input(
     }
 }
 
-/// root 已保存的 frozen 原文（child 必须逐字节沿用，不重新构造）。
+/// 直接父会话已保存的 frozen 原文（child 必须逐字节沿用，不重新构造）。
 async fn frozen_of(
     facade: &SessionResourcesImpl,
     id: &ThreadId,
@@ -591,6 +591,6 @@ async fn frozen_of(
         .frozen
     {
         FrozenState::Present(bytes) => Ok(bytes),
-        state => Err(format!("root frozen snapshot is missing: {state:?}")),
+        state => Err(format!("parent frozen snapshot is missing: {state:?}")),
     }
 }

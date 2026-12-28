@@ -306,9 +306,16 @@ pub trait Middleware: Send + Sync {
         Ok(())
     }
 
-    /// Called only after a successful, applied Full Compact, before the next Reason.
-    /// This is not the general `after_compact` observation (which also sees no-ops).
-    async fn after_applied_full_compact(&self, _cancel: &tokio_util::sync::CancellationToken) {}
+    /// 基于指定冻结快照生成请求期提示词贡献。
+    ///
+    /// 链路在 Full 提交后的快照刷新成功时以新快照调用；默认回落普通
+    /// `prompt_contribution`，由消费冻结输入的中间件覆盖（如项目指令与 skills 摘要）。
+    fn frozen_contribution(
+        &self,
+        _snapshot: &crate::session::exec::executor::FrozenSessionData,
+    ) -> Option<String> {
+        self.prompt_contribution()
+    }
 
     // ── 权限审批（观测层）──
 

@@ -126,7 +126,7 @@ impl BaseTool for SubAgentTool {
                 },
                 "resume_thread_id": {
                     "type": "string",
-                    "description": "目标 subagent 的 child_thread_id（UUID，即回执/通知中 `child_thread_id: ...` 标注的值）；不填即新建。它不是 task id：后台 task id 形如 `bg-<uuid>`，去掉 `bg-` 前缀后的 UUID 仍不是线程身份（形态合法但查无此线程，会以 thread not found 拒绝）。非 UUID 的非空值（例如后台 task_id `bg-...`）一样被明确拒绝，而不是忽略后新建。active 后台执行：将非空 prompt 作为 Defer 入队并立即返回 action: send / status: queued，不中断、不恢复，在后续 Receive 驱动推理。非 active：从磁盘恢复，prompt 可省略以隐式继续；恢复恒为后台。两种行为均优先于 subagent_type / fork。active 但当前会话没有可投递运行实例时明确报错"
+                    "description": "目标 subagent 的 child_thread_id（UUID，即回执/通知中 `child_thread_id: ...` 标注的值）；不填即新建。它是线程身份而非 task id：`bg-...` 后台 task id 及其去掉前缀的 UUID 都会被拒绝，非 UUID 的非空值也会被明确拒绝。存在时优先于 subagent_type / fork。active 后台执行：非空 prompt 作为 Defer 入队并立即返回 action: send / status: queued，不中断、不恢复；非 active：从磁盘恢复，prompt 可省略以隐式继续；active 但当前会话没有可投递运行实例时明确报错"
                 },
                 "send_only": {
                     "type": "boolean",
@@ -143,7 +143,7 @@ impl BaseTool for SubAgentTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model tier override, only applies to NEW defined-type sub-agents (subagent_type path): overrides the `model` declared in the agent definition frontmatter; when omitted, the definition's model is used. Available tiers: 'inherit' (use the parent agent's model), 'haiku' (fastest/cheapest, best for quick lookups), 'sonnet' (balanced default), 'opus' (strongest reasoning), 'fable' (flagship tier). Within the defined-type path, unknown values are rejected with an error — never silently ignored. Ignored (not validated) when fork=true (forks always inherit the parent model) and when resume_thread_id is provided (resume 从当前磁盘上的 Agent 定义重建模型，不保留先前的 model override，本次 resume 调用的 model 参数也被忽略)"
+                    "description": "Optional model tier override, only applies to NEW defined-type sub-agents (subagent_type path): overrides the `model` declared in the agent definition frontmatter; when omitted, the definition's model is used. Available tiers: 'inherit' (use the parent agent's model), 'haiku' (fastest/cheapest, best for quick lookups), 'sonnet' (balanced default), 'opus' (strongest reasoning), 'fable' (flagship tier). Unknown values are rejected with an error. Ignored when fork=true (forks always inherit the parent model) or when resume_thread_id is provided (resume uses the current definition's model)."
                 },
                 "cwd": {
                     "type": "string",

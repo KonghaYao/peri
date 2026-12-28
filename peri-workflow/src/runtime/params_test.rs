@@ -79,6 +79,10 @@ fn max_concurrency_schema_matches_runtime_bounds() {
     assert_eq!(field["minimum"].as_u64(), Some(1));
     assert_eq!(field["maximum"].as_u64(), Some(MAX_CONCURRENCY_CAP));
     assert_eq!(field["default"].as_u64(), Some(3));
+    assert!(
+        schema["properties"].get("strictPreflight").is_none(),
+        "永远拒绝的 strictPreflight 不再暴露为模型可见选项"
+    );
 }
 
 #[test]

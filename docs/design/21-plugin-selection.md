@@ -28,7 +28,7 @@ flowchart TD
 
 ## 选择与权限
 
-选择中传递插件 ID。连接地址、请求头、工作目录和凭据归宿主配置，客户端无法通过选择附带这些值。没有匹配 Loader 时，本次输入仍按正常路径执行。插件指引只给模型，基础 system prompt 继续沿用会话冻结版本。[插件指引生成](../../peri-agent/src/session/exec/executor/plugin_guidance.rs) · [输入协商](../../peri-acp/src/host/prompt/prompt_turn.rs)
+选择中传递插件 ID。连接地址、请求头、工作目录和凭据归宿主配置，客户端无法通过选择附带这些值。没有匹配 Loader 时，本次输入仍按正常路径执行。插件指引只给模型，基础 system prompt 继续沿用会话当前冻结代次（已提交 Full Compact 后刷新为新代次）。[插件指引生成](../../peri-agent/src/session/exec/executor/plugin_guidance.rs) · [输入协商](../../peri-acp/src/host/prompt/prompt_turn.rs)
 
 Dynamic 控制何时建立连接，Deferred 控制可调用工具如何呈现给模型。已连接来源的工具仍可经 Deferred 发现。一次 Act 的目录在开始时固定，不能把刚加载的业务工具安排在同一批调用中。需要认证、配置已变或连接被关闭时，由 Loader 返回对应结果，用户可以在处理原因后重试。[Loader 实现](../../peri-middlewares/src/mcp/loader.rs) · [工具目录](20-tool-system.md) · [控制与清理](42-acp-mcp-control.md)
 

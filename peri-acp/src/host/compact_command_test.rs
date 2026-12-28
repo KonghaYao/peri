@@ -413,44 +413,32 @@ async fn test_manual_compact_publishes_history_window_checkpoint() {
 #[derive(Default)]
 struct InstructionPoolFixture {
     input: Mutex<Option<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>>,
-    seen: Mutex<
-        Option<(
-            String,
-            Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>,
-        )>,
-    >,
+    persisted: Mutex<Option<String>>,
     calls: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl peri_acp_types::ports::McpPoolPort for InstructionPoolFixture {
-    async fn refresh_project_instructions(
+    async fn read_compact_inputs(
         &self,
-        session_id: &str,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<(), String> {
-        assert!(!cancel.is_cancelled());
+        _session_id: &str,
+        _sections: &std::collections::HashSet<String>,
+    ) -> Result<
+        (
+            peri_acp_types::workspace_resources::ProjectInstructionSnapshot,
+            std::collections::HashMap<String, String>,
+        ),
+        String,
+    > {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let snapshot = self
-            .input
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or("fixture read error")?;
-        *self.seen.lock().unwrap() = Some((session_id.to_owned(), Arc::new(snapshot)));
-        Ok(())
-    }
-
-    fn refreshed_project_instructions(
-        &self,
-        session_id: &str,
-    ) -> Option<Arc<peri_acp_types::workspace_resources::ProjectInstructionSnapshot>> {
-        self.seen
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(owner, _)| owner == session_id)
-            .map(|(_, snapshot)| snapshot.clone())
+        Ok((
+            self.input
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("fixture read error")?,
+            Default::default(),
+        ))
     }
 
     async fn shutdown(&self) -> peri_acp_types::ports::McpPoolShutdownReport {
@@ -503,12 +491,42 @@ async fn full_compact_replaces_what_the_first_reason_actually_reads() {
             .map(ChainSlot::name)
             .map(str::to_owned),
         );
-        state.frozen = Some(
-            crate::session::executor::FrozenSessionData::from_frozen_parts(
-                projected,
-                frozen.claude_local_md().map(Arc::from),
-            ),
+        let mut old = crate::session::executor::FrozenSessionData::from_frozen_parts(
+            projected,
+            frozen.claude_local_md().map(Arc::from),
         );
+        let sessions = sessions.clone();
+        let id = ctx.session_id.clone();
+        let pool = pool.clone();
+        old.refresh = Some(peri_agent::session::exec::executor::FrozenRefresh(
+            Arc::new(move || {
+                let (sessions, id, pool) = (sessions.clone(), id.clone(), pool.clone());
+                Box::pin(async move {
+                    use peri_acp_types::ports::McpPoolPort;
+                    let (docs, _) = pool.read_compact_inputs(&id, &Default::default()).await?;
+                    let mut states = sessions.lock().await;
+                    let state = states.get_mut(&id).unwrap();
+                    let mut updated = state.frozen.clone().unwrap();
+                    let mut context = updated.v2_frozen().clone();
+                    context.claude_md = docs.main.map(Arc::from).unwrap_or_default();
+                    context.system_prompt = Arc::from("BASE_REFRESHED_SYSTEM_SENTINEL");
+                    context.environment_prompt = Some(Arc::from("NEW_ENV_SENTINEL"));
+                    context.skill_summary = Arc::from("NEW_SKILL_SENTINEL");
+                    let mut next = crate::session::executor::FrozenSessionData::from_frozen_parts(
+                        context,
+                        docs.local.map(Arc::from),
+                    );
+                    *pool.persisted.lock().unwrap() = Some(
+                        crate::session::frozen_snapshot::encode_frozen_snapshot(&next).unwrap(),
+                    );
+                    next.refresh = updated.refresh.take();
+                    state.frozen = Some(next.clone());
+                    next.refresh = None;
+                    Ok(next)
+                })
+            }),
+        ));
+        state.frozen = Some(old);
     }
 
     async fn run_reason(ctx: SessionContext, sessions: &SharedSessions, force_full: bool) {
@@ -574,14 +592,34 @@ async fn full_compact_replaces_what_the_first_reason_actually_reads() {
     assert_eq!(pool.calls.load(Ordering::SeqCst), 3);
     assert!(!system().contains("PROJECT_AFTER_MANUAL_100"));
     assert!(!system().contains("FROZEN_CLAUDE_SENTINEL"));
-    assert!(system().contains("BASE_FROZEN_SYSTEM_SENTINEL"));
-
-    // Simulate a cold reattachment's new live pool. The unchanged immutable
-    // admission snapshot becomes visible again.
+    assert!(system().contains("BASE_REFRESHED_SYSTEM_SENTINEL"));
+    assert!(system().contains("NEW_ENV_SENTINEL"));
+    // 夹具关闭 MCP，不能因刷新而重新开放技能工具面。
+    assert!(!system().contains("NEW_SKILL_SENTINEL"));
+    assert_eq!(
+        sessions.lock().await[&ctx.session_id]
+            .frozen
+            .as_ref()
+            .unwrap()
+            .skill_summary(),
+        Some("NEW_SKILL_SENTINEL")
+    );
+    let cold = crate::session::frozen_snapshot::decode_frozen_snapshot(
+        pool.persisted.lock().unwrap().as_deref().unwrap(),
+    )
+    .unwrap();
+    assert!(cold.claude_md().is_none());
+    sessions
+        .lock()
+        .await
+        .get_mut(&ctx.session_id)
+        .unwrap()
+        .frozen = Some(cold);
     let cold_pool = Arc::new(InstructionPoolFixture::default());
     ctx.mcp_pool = Some(cold_pool.clone());
     run_reason(ctx.clone(), &sessions, false).await;
-    assert!(system().contains("FROZEN_CLAUDE_SENTINEL"));
+    assert!(!system().contains("FROZEN_CLAUDE_SENTINEL"));
+    assert!(system().contains("BASE_REFRESHED_SYSTEM_SENTINEL"));
 
     // ACP-restored hidden children enter through the main assembler. Exercise
     // the production projection that restrict_restored_child applies after it
@@ -602,6 +640,7 @@ async fn full_compact_replaces_what_the_first_reason_actually_reads() {
     );
     run_reason(ctx, &sessions, true).await;
     assert_eq!(cold_pool.calls.load(Ordering::SeqCst), 0);
-    assert!(system().contains("FROZEN_CLAUDE_SENTINEL"));
+    assert!(!system().contains("FROZEN_CLAUDE_SENTINEL"));
+    assert!(system().contains("BASE_REFRESHED_SYSTEM_SENTINEL"));
     assert!(!system().contains("MUST_NOT_REFRESH_HIDDEN_CHILD"));
 }

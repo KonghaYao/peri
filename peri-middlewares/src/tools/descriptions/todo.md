@@ -8,7 +8,7 @@ Usage:
 - Keep descriptions concise but specific enough to understand at a glance
 
 When to use:
-- Use for tasks with 3+ distinct steps that require tracking
+- Use when you need to track progress across multiple steps
 - Use when the user explicitly asks for a plan or task breakdown
 - Do NOT use for simple, single-step tasks
 - Do NOT use for tasks that can be completed in a single tool call

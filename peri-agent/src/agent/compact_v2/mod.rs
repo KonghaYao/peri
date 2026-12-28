@@ -1,6 +1,7 @@
 //! Compact v2 — 标记代替删除的上下文压缩
 //!
-//! 异步模式按软硬阈值分流，阶段负责后台任务，强制 Full 兜底。
+//! 异步模式按软硬阈值分流（软阈值固定 60%，硬阈值 `auto_compact_threshold`），
+//! 阶段负责后台任务，强制 Full 兜底。
 //! 默认模式触发与收益准入（见 [`decision`]）：
 //! - budget < micro_compact_threshold：跳过
 //! - force=true：直接 Full（不受最小收益门槛限制）
@@ -66,6 +67,8 @@ pub use compact_engine::FullSummaryNotice;
 pub use compact_engine::CompactAction;
 
 pub use compact_engine::determine_compact_action;
+
+pub use compact_engine::ASYNC_COMPACT_THRESHOLD;
 
 pub use compact_engine::run_compact;
 

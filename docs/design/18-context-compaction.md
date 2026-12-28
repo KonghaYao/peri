@@ -4,11 +4,13 @@
 
 Micro 在不调用摘要模型的情况下，压缩下一次模型请求使用的历史视图。Full 根据保留范围生成摘要。历史界面仍可读取 canonical 原文；模型视图、省略收据和存储记录有独立的含义。[压缩引擎](../../peri-agent/src/agent/compact_v2/) · [消息投影](../../peri-acp-types/src/projection.rs)
 
-### Full Compact 后的项目指令
+### Full Compact 提交后的冻结快照
 
-手动 `/compact` 和自动 Full Compact 只有在历史事务确认提交、且未取消时，才会通过当前会话可信的本地 workspace provider 重读项目指令。刷新成功便一次性替换主会话的 `AGENTS.md`/兼容主文件及本地指令贡献，最迟在下一次模型请求生效；保留同一套路径、排除与回退优先级。文件确实删除时清掉对应内容（主文件消失时可选中既有回退项）；读取或验证失败保留上一次正文并记录诊断。Micro、Light、失败、No-op 与取消不刷新，远端 workspace 或关闭指令面的会话不触发读取。刷新通过现有的指令 `index`、`main`、`local` 资源读取，单次跳过宿主和 MCP 客户端缓存，使用同一套 workspace loader 验证实际读取来源与正文摘要。仍限本地 Unix 的目录句柄验证；其他平台保留原指令。
+手动 `/compact`、自动 token 阈值、驻留压力与异步摘要发布切换共用同一规则：历史事务确认提交成功后、`MessagesCompacted` / `CompactCompleted` 前尝试一次刷新。触发顺序固定为历史事务提交成功 → 有界刷新（失败只告警并保留旧快照）→ 事件发布；提交后取消也等待独立于当前 attempt 取消的有界刷新。后台只生成摘要、尚未发布、Micro、Smart、No-op、跳过/延后（Skipped/Deferred）、失败和未提交取消都不产生新代次，也不刷新。刷新仅适用于有宿主 `SessionState`、执行环境与已发布字节的主会话；子 Agent / Workflow 没有宿主会话状态，保留继承的快照、不自行刷新；冷恢复隐藏子线程虽进入 `SharedSessions`，由运行时 deny 键禁止刷新。
 
-这只改变存活主会话的逐请求项目指令；system 前缀、外部客户端指令、会话配置、工具权限、子 Agent（包括 ACP 冷恢复的隐藏子线程）与 Workflow 不变。普通可见 fork 创建时仍继承原会话的冻结快照，之后作为独立主会话按同样条件刷新。不写冻结快照。进程退出后冷恢复原准入快照，下次成功 Full Compact 再刷新。
+刷新绑定要求项目指令面（`AgentsMdMiddleware`）未关闭且不是上述冷恢复隐藏子线程；读取只接受 Unix 本地已连接的可信 builtin workspace，非 Unix、远端 Workspace 或不可用的 builtin workspace 都使整份刷新失败。项目指令经 `index`、`main`、`local` 无缓存读取并验证来源与摘要；启用的 MetaHarness 段落只按 `enabled_sections` 重读正文，技能目录重新发现。刷新当天、当前配置语言、当前 cwd 和本地探测结果用于重渲染 `system_prompt` 与环境块。内容域重建 `system_prompt`、`environment_prompt`、`claude_md`/`claude_local_md`、`skill_summary`、日期、语言、`runtime_env` 与已启用段落正文；策略域沿用 `external_instructions`、`disabled_middlewares`、`beta_flags`、`builtin_assembly_mode` 与 MetaHarness 行为开关/`enabled_sections`。确认删除或空项目文档清空对应贡献，缺失段落回落内置；读取、来源、摘要、覆盖准入、编解码任一失败均放弃整份候选，任何 `sanitize_section_overrides` 拒绝项也使整份刷新失败。
+
+快照分三层：持久基线 `threads.frozen_context` 字节在准入时 write-once，只有已提交 Full 后的刷新按原字节 CAS 替换整份 V5 快照且不改 `updated_at`；宿主热态 `SessionState.frozen` 可叠加部署运行态收紧，不落盘；attempt 级 `LiveFrozenSnapshot` 只在进程内传播当前已发布结果，不持久化，也不被已有子线程继承。候选构建、校验或 CAS 冲突保留旧持久快照并仅告警，不撤销历史，也不发布局部结果；CAS 成功后若热态目标已关闭、正在关闭或代次变化而拒绝热替换，持久新值保留、不回滚并告警。自动 Compact、异步发布与 Reason 补检提交的 Full 在同一 attempt 的下一次模型请求通过 `LiveFrozenSnapshot` 生效，手动 `/compact` 在下一个 prompt attempt 生效；当前 attempt 的请求与估算读取同一份快照，不设项目指令 overlay。刷新形成新的提示词代次，可能使 provider 缓存前缀失效；token 估算 = messages + direct 工具 + 冻结 base system + env + external，项目指令与技能摘要等逐请求贡献在刷新前后都不计入。冷恢复和之后的 fork 取最新持久值。父会话刷新后新建的 child / workflow 取直接父线程最新已保存（本宿主 live 已发布）快照，workflow 每次 run 启动读取本宿主最新 live 已发布快照（冷恢复时读当前已保存字节）并在 run 内定格；已有子线程、运行中 Workflow、旧 fork 独立保留旧值，新 child 继承直接父线程已保存的字节并保持根归属校验；恢复时的运行态限制不写入 V5。V1–V4 可解码；成功刷新统一写出 V5，V4 只以已有 `section_overrides` 键作为兼容启用集合，不猜测新启用段落；V5 的 `enabled_sections` 保存准入时全部启用的 `SECTION_IDS`（含当时无文档的段落）。
 
 ## 1. 从压力到下一次请求
 
@@ -67,16 +69,16 @@ Full 的软摘要描述待做决定、负责人、依赖与验收依据；硬记
 
 | 异步模式的压力 | 行为 |
 | --- | --- |
-| 低于 `micro_compact_threshold`（默认 75%） | 不启动新任务，仍检查在途结果。 |
-| 达到软阈值且低于 `auto_compact_threshold`（默认 95%） | 直接尝试启动一个后台摘要，前台继续推理。存储不支持原位提交、模型不可用、存在暂存消息、受保护结果、未配对工具调用或原生 provider 状态时保留历史。 |
+| 低于异步软阈值（固定 60%，独立于默认 75% 的 `micro_compact_threshold`） | 不启动新任务，仍检查在途结果。 |
+| 达到软阈值（60%）且低于 `auto_compact_threshold`（默认 95%） | 直接尝试启动一个后台摘要，前台继续推理。存储不支持原位提交、模型不可用、存在暂存消息、受保护结果、未配对工具调用或原生 provider 状态时保留历史。 |
 | 达到硬阈值 | 优先复用有效的在途摘要。没有可用任务或后台生成失败时，同步 Full 兜底。硬阈值优先，零窗口不按比例触发。 |
 
 当前仅本地 SQLite 支持原位提交。每个 turn 同时最多一个后台任务。后台失败不消耗前台 Full 的失败额度，本 turn 停止新预留。取消以及提交结果不确定时禁止重试。摘要未覆盖的新工作不会消耗同一工作单元的 Full 恢复次数。
 
 1. 在已提交前缀末端分配摘要 ID，原子追加空 Human 消息并标记 `excluded` 和 `recovery_only`。占位不算 Full 成功。模型继续使用原历史，后续消息正常追加。后台任务只持有前缀快照和生成所需的模型与配置。
-2. 每次 Compact 在压力样本去重前检查任务。达到 Full 阈值时等待已有任务，其他时候只消费已完成的结果。摘要生成上限为 180 秒。重载、回退、前缀修改、模型或配置变化会使结果失效。
-3. 会话在提交前检查回放边界，按当前运行时状态生成恢复提示。SQLite 在同一事务内按会话、ID、空正文和占位标记原位写入摘要，排除快照历史并更新归档关系。新消息保留原顺序。提交确认后更新热态，复用 Full 成功后的指令刷新和预算重置，下一次 Reason 读取新视图。
-4. 取消、退出或生成失败后，未激活占位仍计入原始历史行数，活跃视图和回退恢复均跳过它。若持久化结果不确定，必须重载会话。关闭 `async-compact-v1` 后创建的新会话停止新任务，已提交摘要按普通 Full 读取。
+2. 每次 Compact 在压力样本去重前检查任务。达到 Full 阈值时等待已有任务，其他时候只消费已完成的结果。摘要生成上限为 180 秒。正常 turn 结束不取消任务；后续 turn 的 Compact 若仍匹配预约时的活跃前缀，会恢复内存占位并发布。显式取消、会话关闭（含冷重载）、回退、前缀修改、模型或配置变化会使结果失效。
+3. 会话在提交前检查回放边界，按当前运行时状态生成恢复提示。SQLite 在同一事务内按会话、ID、空正文和占位标记原位写入摘要，排除快照历史并更新归档关系。新消息保留原顺序。提交确认后复用 Full 的冻结快照刷新和预算重置，下一次 Reason 读取新视图。
+4. 显式取消、会话关闭或生成失败后，未激活占位仍计入原始历史行数，活跃视图和回退恢复均跳过它。若持久化结果不确定，必须重载会话。关闭 `async-compact-v1` 后创建的新会话停止新任务，已提交摘要按普通 Full 读取。
 
 ## 可验证的结果
 

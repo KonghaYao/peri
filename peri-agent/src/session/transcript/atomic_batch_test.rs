@@ -350,7 +350,7 @@ async fn test_atomic_exchange_rejects_duplicate_ids_before_any_writer_effect() {
 async fn test_atomic_exchange_preserves_a_previous_full_compact_receipt() {
     let store = MockSessionResources::new();
     let current = MessageTranscript::new().with_persistence(store.clone(), "after-full".to_owned());
-    current.compaction_commit_state.mark_committed();
+    current.compaction_commit_state.mark_committed(true);
     let transcript = Arc::new(RwLock::new(current));
     MessageTranscript::commit_tool_exchange(&transcript, exchange(1, 8))
         .await

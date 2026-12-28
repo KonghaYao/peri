@@ -746,7 +746,7 @@ impl RemoteSessionData {
             .is_some())
     }
 
-    /// 已保存的 frozen 快照原文（child 必须逐字节复用 root 的那一份）。
+    /// 已保存的 frozen 快照原文（child 必须逐字节复用直接父会话的那一份）。
     pub(super) async fn frozen_of(&self, id: &ThreadId) -> SessionResourceResult<Option<String>> {
         let store = self.store().await?;
         let facts = store

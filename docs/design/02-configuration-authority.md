@@ -32,7 +32,7 @@ settings 保存保留 MCP、Langfuse 等兄弟域（含 `config.mcpServers`、`c
 
 ## 消费端生效时机
 
-ACP 宿主给新 MCP pool 绑定快照，再附加已发现插件和运行时配置。已有 pool 和会话的冻结前缀继续用原版本。独立 pool 若未注入快照，使用自己的配置解析入口。客户端保存或 reload 后按对应宿主的生效时机读取新值。
+ACP 宿主给新 MCP pool 绑定快照，再附加已发现插件和运行时配置。已有 pool 和会话的冻结前缀在同一冻结代次内继续用原版本（已提交 Full Compact 的整份刷新形成新代次，见 [System Prompt](07-system-prompt.md)）。独立 pool 若未注入快照，使用自己的配置解析入口。客户端保存或 reload 后按对应宿主的生效时机读取新值。
 
 TUI Login 和 Model 的长编辑流程捕获草稿 revision，发生冲突后显式重载；即时编辑在提交时读取当前 revision。ACP 的 `update_config` 目前未向远程草稿传递 revision，核心 CAS 不能发现所有远程旧草稿。缺少有效 authority 的宽容读取只提供临时视图。设置保存失败时，调用方须保留旧的有效 provider 并报告错误。
 

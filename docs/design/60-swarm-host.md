@@ -44,9 +44,11 @@ Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态�
 
 内部事件流建立时，执行副本通过 `x-peri-swarm-last-item-seq` 传递注册时的持久尾序号。它仅供心跳报告进度。断线补读、去重与缺口范围仍按客户端实际收到的持久条目计算。旧执行副本缺少该响应头时，初始进度沿用请求的游标。无游标订阅的初始值在这种混合版本下可能为零。
 
-普通同步 turn 失去宿主后，执行者先通过 Peri 的会话资源接口核对工作状态，保留需要处理的持久消息，再将 Swarm 中遗留的 turn 收敛到终态。两次写入分属不同数据库，重复恢复仍按该顺序执行。该逻辑不能代替外部工具自身的幂等保护。
+普通同步 turn 失去宿主后，执行者先通过 Peri 的会话资源接口核对工作状态，保留需要处理的持久消息，再将 Swarm 中遗留的 turn 收敛到终态。两次写入分属不同数据库，重复恢复仍按该顺序执行。该逻辑不能代替外部工具自身的幂等保护。**已批准目标，未实现**（D4）：已启动的 open turn 不再一律收敛为 `failed`，而是保留或规范为 `waiting`，恢复续跑归原 Turn，见本节末段。
 
 宿主重启时，普通会话的只读请求可以从持久视图回答。新输入先查重，再按原 root ID、cwd 与 MCP 配置核对运行状态。对未完成的 `creating`，只有通过身份核对的 create 重试才可走创建恢复：先尝试 `session/resume`，确认会话缺失才按原 ID 创建。普通输入不会补建缺失的根会话。若上次执行的工具结果无法确认，旧 turn 记为中断；历史命令不重发。已持久化的异步结果由 Peri MQ 按自身契约恢复。Vault 绑定还需独立的旧运行停止证明。[宿主中断验证](../verification/peri-swarm-local-followup-2026-11-23.md) · [异步任务](16-session-async-tasks.md)
+
+**已批准目标，未实现**（D4）：失去宿主时不再把所有 open Turn 一律置 `failed`。已启动的 open Turn（`in_progress`）规范为 `waiting` 并保留 `created_at` / `started_at` / `usage`，已 `waiting` 的保持；`queued` Turn 从未启动，仍按 #731 置 `failed`。`session/resume` 的恢复续跑（`runKind="continuation"`）归原 Turn，只有恢复失败、执行被阻断或根无可恢复工作才写 `failed`。`settle_interrupted_turn`、Mini 启动的 `settle_ownerless_sessions`、`reconcile_ownerless_turns` 与 retirement 关停结算都按此分流，不得把 `waiting` 置 `failed`；无 live host 期间只读 `turns.retrieve` 返回 `waiting`，`update` / `delete` / `cancel` 仍返回 `502 session_resume_required`。不新增表/列/字段。
 
 ## 专题与验收边界
 

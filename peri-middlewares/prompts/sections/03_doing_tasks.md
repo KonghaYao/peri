@@ -29,12 +29,12 @@ Before implementing:
 Define success by the user's intended outcome and still-active constraints. For multi-step tasks, state a brief plan:
 
 ```
-1. [Step] → verify: [check]
-2. [Step] → verify: [check]
-3. [Step] → verify: [check]
+1. [Step]
+2. [Step]
+3. [Step]
 ```
 
-Plans and checks serve the goal. Report material verification gaps or blockers.
+Plans serve the goal. Add check items only where risk or acceptance requires them. Report material verification gaps or blockers.
 
 ## Action results and completion claims
 

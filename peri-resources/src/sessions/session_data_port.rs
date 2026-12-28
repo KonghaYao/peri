@@ -125,7 +125,16 @@ pub(crate) trait SessionDataPort: Send + Sync {
         self.save_new_session_draft(draft).await
     }
 
-    /// 一次性提交 frozen（write-once CAS）：仅当该 identity 从未提交过时生效。
+    async fn replace_frozen_if_equal(
+        &self,
+        _id: &ThreadId,
+        _expected: &FrozenSnapshotBytes,
+        _next: &FrozenSnapshotBytes,
+    ) -> SessionResourceResult<()> {
+        Err(super::failure::unsupported())
+    }
+
+    /// 一次性提交 frozen 的语句（write-once CAS）：仅当该 identity 从未提交过时生效。
     ///
     /// 两种存储后端都在事务内提交；重复提交返回 typed 冲突而不是覆盖。
     async fn commit_frozen(

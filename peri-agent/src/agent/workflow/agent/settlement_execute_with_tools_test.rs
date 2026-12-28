@@ -68,6 +68,7 @@ async fn execute_with_tools_keeps_injected_protocol_tool_after_filters() {
         fn build_middlewares(
             &self,
             _ctx: &WorkflowAgentContext,
+            _frozen: &crate::agent::workflow::WorkflowFrozenView,
             _model_name: &str,
             _skill_names: &[String],
             _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
@@ -211,6 +212,7 @@ async fn execute_with_tools_stops_after_successful_protocol_tool_call() {
         fn build_middlewares(
             &self,
             _ctx: &WorkflowAgentContext,
+            _frozen: &crate::agent::workflow::WorkflowFrozenView,
             _model_name: &str,
             _skill_names: &[String],
             _execution_manager: Option<Arc<dyn peri_acp_types::tasks::TaskManager>>,
