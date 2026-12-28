@@ -736,5 +736,40 @@ async fn contract_two_serves_waiting_turn_semantics_without_expect_header() {
     assert_eq!(turn["status"], json!("waiting"));
     assert_eq!(turn["started_at"], json!(100));
     assert_eq!(turn["completed_at"], Value::Null);
-    assert_eq!(turn.as_object().unwrap().len(), 11);
+    let mut keys: Vec<_> = turn
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "agent_id",
+            "completed_at",
+            "created_at",
+            "error",
+            "id",
+            "object",
+            "session_id",
+            "started_at",
+            "status",
+            "subagent_id",
+            "usage",
+        ],
+        "turns.retrieve does not expose Attempt or waiting metadata"
+    );
+
+    let (status, _, page) = send(
+        &router,
+        Method::GET,
+        "/v1/agents/sessions/agent-waiting/turns?limit=10",
+        None,
+        Some(TOKEN),
+        &[("openai-beta", "agents=v1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["data"], json!([turn]));
 }

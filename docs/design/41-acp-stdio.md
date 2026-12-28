@@ -19,7 +19,7 @@
 
 协商只公布实际支持的图片、stdio/HTTP MCP 和 session delete。permission 为基础反向请求；只有客户端声明 `elicitation.form` 后才发送表单。声明 URL 模式后才可接收 URL 交互。协商 Peri 扩展后可接入 MCP over ACP、输入队列、后台任务查询与取消、历史分页和会话改名。stdio 的 `_peri/history/read` 使用 `peri.historyPagination`，不协商进程内的历史窗口。stdio 不提供 fork、provider 变更或鉴权方法。对 terminal/tool 单对象取消返回 invalid params；其他未支持方法返回 method not found。[能力声明](../../peri-acp/src/host/stdio/v2/capabilities.rs)
 
-**已批准目标，未实现**（D2/D4）：stdio 握手同样要求声明 Peri 事件能力的客户端带 `peri.eventSchema: 2`，缺失或不为 `2` 时 `initialize` 返回 `-32602`（`data.reason=unsupported_peri_event_schema`、`supported:[2]`），成功时回显 `2`。stdio 不暴露 `_peri/turn`，D2 硬切后同样不暴露 `_peri/attempt`。Attempt 结束（带 `stopReason`）的 idle `_meta.peri` 携带 `pendingContinuation: bool`，`runKind` 取值含 `continuation`（`execution | queued | continuation`）；初次附着与回放快照不带 `pendingContinuation`。
+**现行**（D2/D4）：stdio 握手同样要求声明 Peri 事件能力的客户端带 `peri.eventSchema: 2`，缺失或不为 `2` 时 `initialize` 返回 `-32602`（`data.reason=unsupported_peri_event_schema`、`supported:[2]`），成功时仅对事件能力回显 `2`。stdio 不暴露 `_peri/attempt`。Attempt 结束（带 `stopReason`）的 idle `_meta.peri` 在 schema 2 下携带 `pendingContinuation: bool`，`runKind` 取值含 `continuation`（`execution | queued | continuation`）；初次附着与回放快照不带 `pendingContinuation`。
 
 ## 重试与取消
 

@@ -13,7 +13,7 @@
 
 取消、中断或阶段错误都可提前结束。持久接纳一条消息表示它尚待移交；历史已有工具调用则仅表示曾记录该调用。两者都不足以确认外部副作用已完成。主、子、workflow 会话按明确收件人路由，结果不能默认投递到根会话。
 
-本文的“本次运行 / 当前执行”指一次 Attempt：由宿主发起的 prompt 派发及 ReAct 执行（Turn : Attempt = 1 : 0..n，无 Turn 的独立 Attempt 也合法）。Attempt 内一次语义迭代是 Step：Receive →（有压力时）Compact → 一次成功 Reason → 一轮 Act；每次 Step 结束提交 `StepCommitted`（硬切目标名，现行名为每 Act 提交的 `TurnCompleted`，见 [ARC-TURN-001](../standards/architecture-contracts.md#arc-turn-001)），它不是 Turn 或 Attempt 的终态。Reason 向 provider 发出的一次逻辑推理请求是 Model request（含传输重试）；deferred steer、idle 等待、挂起/唤醒与 provider 传输重试不推进 Step，截断/流中断的续跑在同一 Attempt 进入下一 Step，受迭代预算约束；标题、预测、compact 摘要等辅助模型调用不在 Turn 用量内。Swarm 准入层可把一个 Turn 归为多个 Attempt（D4，已批准目标，未实现）。
+本文的“本次运行 / 当前执行”指一次 Attempt：由宿主发起的 prompt 派发及 ReAct 执行（Turn : Attempt = 1 : 0..n，无 Turn 的独立 Attempt 也合法）。Attempt 内一次语义迭代是 Step：Receive →（有压力时）Compact → 一次成功 Reason → 一轮 Act；每次 Step 结束提交 `StepCommitted`（每 Act 提交的唯一现行名，见 [ARC-EVENT-001](../standards/architecture-contracts.md#arc-event-001)），它不是 Turn 或 Attempt 的终态。Reason 向 provider 发出的一次逻辑推理请求是 Model request（含传输重试）；deferred steer、idle 等待、挂起/唤醒与 provider 传输重试不推进 Step，截断/流中断的续跑在同一 Attempt 进入下一 Step，受迭代预算约束；标题、预测、compact 摘要等辅助模型调用不在 Turn 用量内。Swarm 准入层可把一个 Turn 归为多个 Attempt，包括后台结果、pending result 与崩溃恢复带来的自动续跑 Attempt；等待期间的 Turn 保持 `waiting`，不产生新的 Turn 级终态（见 [ARC-TURN-001](../standards/architecture-contracts.md#arc-turn-001)）。
 
 ## 新输入何时有资格激活
 

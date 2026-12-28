@@ -8,7 +8,7 @@
 
 队列槽位、待发 JSON 字节、单事件、批次、编码字节与发送并发分别受限。宿主可注入暂存端口；启用后，较大正文与可交接的待发记录按暂存策略处理。生产者和单次执行（Attempt）不持有发送任务的关闭权。`Batcher::stats` 暴露累计计数，统计不含原始正文；上述预算衡量导出器管辖的对象，不能推导整个进程的 RSS。[实现入口](../code-index/langfuse-client.md) · [跨层暂存与关闭契约](../standards/architecture-contracts.md#arc-telemetry-spool-001)
 
-**已批准目标，未实现**（D3，与 D2 同一次破坏性发布）：`EventEnvelope.attempt_id`（及 `UnstampedEvent.attempt_id`）取代 `turn_id`，值为该事件源的真实 AttemptId（与 `_meta.peri.requestId` 不相等；无 Attempt 的早失败保留空串）；去重键为 `(session_id, attempt_id, session_seq)`。Langfuse metadata 键 `turn_id` → `attempt_id`，值为真实 AttemptId（不再是 tracer 的 `trace_id`）；`trace_id` 仍由 tracer 自生成，采样与关联不变。旧记录不改写；外部查询/看板/告警需同窗口迁移 `metadata.turn_id` → `metadata.attempt_id`（旧值为 trace_id、新值为 AttemptId，需用 trace_id 回查旧 trace）。
+**现行**（D3，与 D2 同一次破坏性发布）：`EventEnvelope.attempt_id`（及 `UnstampedEvent.attempt_id`）值为该事件源的真实 AttemptId（与 `_meta.peri.requestId` 不相等；无 Attempt 的早失败保留空串），事件身份字段统一为 `attempt_id`；去重键为 `(session_id, attempt_id, session_seq)`。Langfuse metadata 使用 `attempt_id`，值为真实 AttemptId（不再是 tracer 的 `trace_id`）；`trace_id` 仍由 tracer 自生成，采样与关联不变。旧记录不改写；外部查询/看板/告警需同窗口迁移（旧值曾是 `trace_id`，新键是真实 AttemptId，需用 `trace_id` 回查旧 trace；查询键迁移示例见 CHANGELOG）。
 
 ## 如何判定交付
 

@@ -17,7 +17,7 @@ Manager 可服务多个工作区。每次 `createChat` 提供自己的 `workspac
 
 ## ACP v2 连接
 
-每次激活先用 `initialize` 发送版本 2、`info` 和 `capabilities`。SDK 依赖 Peri 的队列、历史和事件扩展，只有宿主选择版本 2 且在 `capabilities._meta` 回显 `"peri.extensions": true` 后才进入会话。失败时终止本次启动，不尝试降级。[握手实现](../../npm-packages/@peri-sdk/src/agent/acp-handshake.ts) · [启动测试](../../npm-packages/@peri-sdk/test/session-start-cleanup.test.ts)
+每次激活先用 `initialize` 发送版本 2、`info` 和 `capabilities`。SDK 依赖 Peri 的队列、历史和事件扩展，声明 `peri.eventSchema: 2`，只有宿主选择版本 2 且在 `capabilities._meta` 回显 `"peri.extensions": true` 与 `"peri.eventSchema": 2` 后才进入会话；回显缺失或不符时本地显式失败，不尝试降级。[握手实现](../../npm-packages/@peri-sdk/src/agent/acp-handshake.ts) · [启动测试](../../npm-packages/@peri-sdk/test/session-start-cleanup.test.ts)
 
 新会话调用 `session/new`。恢复时用 `session/resume` 发送持久 cwd、`replayFrom: { type: "start" }` 和本次 `loadGeneration`。SDK 在成功响应前暂存带有匹配代次的回放，失败时丢弃。首屏返回的 `snapshotToken` 与 `nextCursor` 绑定浏览窗口，后续用 `_peri/history/read` 读取更早的历史。翻页不触发会话装配。[分页测试](../../npm-packages/@peri-sdk/tests/history-pagination.test.ts)
 
@@ -25,9 +25,9 @@ Manager 可服务多个工作区。每次 `createChat` 提供自己的 `workspac
 
 ## 用户动作与停止证明
 
-`send` 的 accepted 表示输入被接收，后续投递回执才表示 Peri 已接手。只有在 `state_update` 的 `running` 通知上收到 `peri.runKind`（`queued` 或 `execution`）与请求 ID、代次时才登记本次执行。无元数据的 `running` 只表示交互结束后继续运行。取消的 requested 表示已写出 `session/cancel` 通知。仅 `queued` 执行在 `_meta` 附上 `peri.requestId` 和 `peri.generation`，由宿主核对。`execution` 未注册队列票据，按会话取消。一次 Attempt 结束由 `session/update` 下带 `stopReason` 的 `state_update` 空闲通知确认，`_meta["peri.requestId"]` 用于识别迟到通知；`turn:<serial>` 是 SDK 视图分段的保留名，不是 Swarm 权威 Turn。动作失败需区分明确拒绝与结果未知；后一种不能自动重试。待决输入、在途 Attempt、交互或清理未确认时，旧绑定继续占有执行位置。
+`send` 的 accepted 表示输入被接收，后续投递回执才表示 Peri 已接手。只有在 `state_update` 的 `running` 通知上收到 `peri.runKind`（`queued`、`execution` 或 `continuation`）与请求 ID、代次时才登记本次执行。无元数据的 `running` 只表示交互结束后继续运行。取消的 requested 表示已写出 `session/cancel` 通知。仅 `queued` 执行在 `_meta` 附上 `peri.requestId` 和 `peri.generation`，由宿主核对。`execution` 未注册队列票据，按会话取消。一次 Attempt 结束由 `session/update` 下带 `stopReason` 的 `state_update` 空闲通知确认，`_meta["peri.requestId"]` 用于识别迟到通知；`turn:<serial>` 是 SDK 视图分段的保留名，不是 Swarm 权威 Turn。动作失败需区分明确拒绝与结果未知；后一种不能自动重试。待决输入、在途 Attempt、交互或清理未确认时，旧绑定继续占有执行位置。
 
-**已批准目标，未实现**（D2/D4）：`initialize` 声明加入 `peri.eventSchema: 2` 并校验服务端回显（缺失或不为 `2` 时本地显式失败）；`runKind` 白名单加入 `continuation`；状态解码改收 `step_committed` / `attempt_suspended`（`attempt_id` 为真实 AttemptId，填入视图 key `suspendedTurnId`）；视图名与 `turn:<serial>` 保留。
+**现行**（D2/D4）：`initialize` 声明 `peri.eventSchema: 2` 并校验服务端回显（缺失或不为 `2` 时本地显式失败）；`runKind` 白名单含 `continuation`；状态解码消费 `step_committed` / `attempt_suspended`（`attempt_id` 为真实 AttemptId，`suspendedTurnId` 的值取该 AttemptId）；视图名 `TurnDone` / `TurnInterrupted` / `TurnSuspended` 与 `turn:<serial>` 保留。
 
 Manager 使用 `ownership:<base64url(sessionId)>` 记录 owner。KV 协议是读后写，跨进程并非 CAS；部署必须让同一 Session 的绑定串行进入同一个 owner。没有 TTL 续租，只有在旧实例被确认停止或已隔离后才能清理孤立标记。关闭超时时保留 ownership、索引与待清理资源，不发布 closed，可重试。关闭逻辑 transport 成功的意义由宿主 adapter 的停止契约决定。[归属实现](../../npm-packages/@peri-sdk/src/chat/ownership.ts) · [关闭测试](../../npm-packages/@peri-sdk/tests/chat-close-bounded.test.ts)
 

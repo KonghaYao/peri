@@ -3,7 +3,7 @@
 Langfuse tracer 的墙钟时间由 [peri-time](peri-time.md) 读取；毫秒精度等遥测
 字段格式由 `src/langfuse/tracer/event_builder.rs` 保留。
 
-> 速查表：把「我想做什么」映射到文件。细节以代码为准。更新：2026-09-11。
+> 速查表：把「我想做什么」映射到文件。细节以代码为准。更新：2026-12-27。
 > 依据：`docs/standards/architecture-contracts.md`、manifest、源码与契约测试；无 crate 级 CLAUDE.md。
 
 ## 架构速览
@@ -60,7 +60,7 @@ Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client/langfus
 | 修改 v2 事件转换 | `peri-controller/src/langfuse/bridge/v2_conversion.rs` | `from_render_event`、`from_observe_event` | 保留 agent identity、request_id、usage 和 compact 语义数据，不修改事件来源；`LlmCallEnd.usage` 原样透传 `Option<TokenUsage>`，缺失时不得构造 `Some(0,0)`（Langfuse 记录「未上报」，不伪造 0 计费），request_id 独立 |
 | 维护 bridge stage/middleware 配对 | `peri-controller/src/langfuse/bridge/lifecycle.rs` | `start_stage`、`finish_stage`、`finish_middleware` | stage 按 agent 匹配，找不到时领取 tracer 重放句柄；保留 tracer 锁释放/重取边界 |
 | 查看 bridge 收到的子 agent 事件 | `peri-controller/src/langfuse/bridge/lifecycle.rs` | `SubagentTelemetry::on_start`、`on_stop` | 单锁集合与计数只描述此 bridge 收到的事件，不决定观测 parent 或关闭 |
-| 调整 turn 开始与终止 | `peri-controller/src/langfuse/tracer/turn.rs` | `on_turn_start`、`on_turn_end` | stage → generation → 主工具批次 → 子 agent → error → agent-run 同步入队，最后返回 spawn 的 flush 句柄；`on_turn_start` 首步登记 sid→本 turn trace 与父观测（不受采样影响），`on_turn_end` 首步 `clear_trace` 清理本 turn 主 sid 与前台子 agent 登记，后台子 agent 登记保留到自身 stop，供指标出口归属；trace 级 metadata/tags 由 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 经 `trace_metadata`/`trace_tags` 写入，空配置不上报空对象/空数组 |
+| 调整 turn 开始与终止 | `peri-controller/src/langfuse/tracer/turn.rs` | `on_turn_start`、`on_turn_end` | stage → generation → 主工具批次 → 子 agent → error → agent-run 同步入队，最后返回 spawn 的 flush 句柄；`on_turn_start` 首步登记 sid→本 turn trace 与父观测（不受采样影响），`on_turn_end` 首步 `clear_trace` 清理本 turn 主 sid 与前台子 agent 登记，后台子 agent 登记保留到自身 stop，供指标出口归属；`on_turn_end` 接收 `AttemptTelemetryOutcome`；trace 级 metadata/tags 由 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 经 `trace_metadata`/`trace_tags` 写入，空配置不上报空对象/空数组；observation metadata 的 `attempt_id` 写真实 AttemptId（不是 `trace_id`），`trace_id` 仍自生成并用于采样/关联 |
 | 改指标事件归属（metrics → Langfuse） | `peri-controller/src/langfuse/{langfuse_metrics_sink,turn_traces}.rs` | `LangfuseMetricsSink::record`；`TurnTraceRegistry::{register,register_outliving_turn,clear,clear_trace,resolve}`；`ActiveTurnTrace` | 指标按自带 `sid` 取该会话活跃 turn 归属（不再各开 root trace）：`register` 同时保存 trace 与父观测（采样 turn 为 trace id 映射的根 span，未采样为 None），指标挂到父观测下而非成为第二个 root observation；子 agent 的 thread id 在 `on_subagent_start` 登记、`on_subagent_stop` 清理，前台子 agent 随 turn 结束 `clear_trace` 清理，后台子 agent 用 `register_outliving_turn` 保留到自身 stop（活过父 turn 的工具失败指标仍归原 trace）；未采样 turn 仍登记（父观测为 None），其指标共享 trace 但无父观测；仅无活跃登记（未开始/已结束/无 sid）时回退独立 root trace，事件不丢；`clear`/`clear_trace` 都是 compare-and-remove，不误删后一 turn；出口由 ACP host 在 Langfuse 可用时安装（无 Langfuse 不落盘、不发电） |
 | 修复遗留 stage/generation | `peri-controller/src/langfuse/tracer/turn_fallback.rs` | `close_stage_parents`、`close_abandoned_generations`、`GenerationFallbackStatus::for_outcome` | 先补 parent，再按终态或稳定失败分类补 child；保留未解析 owner 的诊断元数据 |
 | 修改错误遥测 | `peri-controller/src/langfuse/tracer/turn_error.rs` | `emit_error_turn`、`failure_error_class`、`failure_output` | 未采样 fatal 先创建合成 parent，再发 ErrorTurn；只写稳定错误分类和允许的 HTTP 状态；合成 trace 合并 `LANGFUSE_METADATA`/`LANGFUSE_TAGS`，内部 `synthetic_error`/`error_class`/`error_schema_version` 优先、配置同键不覆盖；采样错误轮次复用 turn 开始时的 trace |
@@ -83,7 +83,7 @@ Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client/langfus
 
 | 功能 | 文件 | 入口/关键点 |
 | --- | --- | --- |
-| Tracer 状态与构造 | `peri-controller/src/langfuse/tracer/langfuse_tracer.rs` | `LangfuseTracer`、`new`、`new_with_turn_id` |
+| Tracer 状态与构造 | `peri-controller/src/langfuse/tracer/langfuse_tracer.rs` | `LangfuseTracer`、`new`、`new_with_attempt_id` |
 | LLM Generation | `peri-controller/src/langfuse/tracer/llm_events.rs`、`peri-controller/src/langfuse/tracer/generation.rs` | `on_llm_start`、`on_llm_end`、`on_llm_retrying`、`GenerationTracker` |
 | 工具事件与批次 | `peri-controller/src/langfuse/tracer/tool_events.rs`、`peri-controller/src/langfuse/tracer/tool_batch.rs` | `on_tool_start`、`on_tool_end`、`emit_tools_flush`、`ToolBatch` |
 | Stage/Workflow/Compact/Middleware | `peri-controller/src/langfuse/tracer/span_events.rs` | `on_stage_start`、`on_stage_end`、`on_compact_end`、`on_workflow_end`、`on_middleware_end` |

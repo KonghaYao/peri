@@ -817,7 +817,7 @@ async fn waiting_steer_vault_hold_keeps_renewing_until_release() {
 #[tokio::test]
 async fn active_slot_steer_vault_hold_stays_on_the_slot_until_it_closes() {
     let (fixture, vault) = vault_fixture(false).await;
-    open_turn(&fixture.runtime, "req-live", "turn_live").await;
+    open_turn(&fixture.runtime, "req-live", "turn_slot").await;
     fixture
         .runtime
         .retain_steer_hold("req-live", vault.hold("slot-steer"));

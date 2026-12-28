@@ -522,7 +522,7 @@ SELECT logical_id, MIN(seq), MAX(seq), COUNT(*) FROM swarm_items GROUP BY logica
 | --- | --- | --- | --- | --- |
 | P1 | 支出与访问控制 | `spend_control.limit` 以美分计，`access_programs` 选择访问计划 | 仅接受无上限支出配置。会话返回 `{"limit":null,"consumed":null}`，指定正整数限额或访问计划返回 `422 unsupported_contract` | 本地按 turn 计量 token，未接入计费或访问计划服务 |
 | P1 | 输入事件 | `events.create({events:[...]})` 接受多条事件，支持取消、工具结果及审批响应 | 单条 message、`agent.session.input.cancel`、`agent.session.input.mcp_approval_request_result` 或 Peri 扩展 `agent.session.input.peri_elicitation_request_result` 可受理（`202`）；cancel 的 `InputOutcome` 是网关扩展。多条事件、`tool_result`、`computer_use_approval_request_result` 仍返回 `400 invalid_input` | 取消复用单条控制收据；批量需要多事件原子受理、排队及部分失败语义 |
-| P1 | 会话状态 | `requires_action`（等待一个或多个必需动作；四类：`mcp_approval_request`、`computer_use_approval_request`、`function_call`、`environment_connection`） | 声明了 `require_approval` 的 MCP 绑定可以触发 `requires_action`。其 `required_actions` 条目使用官方嵌套形状 `{type:"mcp_approval_request",request_id,turn_id,request:{type:"mcp_tool_call",server_label,name,arguments,message}}`（`name`/`arguments` 缺失时为 `null`，host 给空工具名也投影 `null`；来源无法归属时 `server_label` 为 `""`，`message` 说明来源未知）；答复接受官方 `{request_id,response:{type:"mcp_tool_call",decision}}`（保留顶层 `decision`/`requestId` 扩展别名），回到原挂起 `_peri/turn`、不新建 turn；待办结算/过期/turn 结束/actor 丢失后快照清空，硬崩溃遗留的 pending 行在恢复时结算为 `actor_lost`（turn 已结束则 `turn_ended`）；ACP `subscribe` 与生产 actor `GET /events` 共用同一 backlog 装配（先结算过期、再回放、最后追加当前快照，同一 `event_id` 幂等）；结算行落库失败返回 `503 required_action_settlement_failed` 且待办保持可答复；子 agent 继承父会话声明的审批范围，来源无法归属且无审批通道时 `PolicyDenied`，范围存在但子链无 broker 时同样 `PolicyDenied`，不静默执行。根会话的 `AskUserQuestion` 也可以触发该状态，使用扩展待办 `peri_elicitation_request` | `require_approval` 只有网关扩展接受，纯官方 SDK 客户端无法声明审批，但模型仍可能主动发起问答；其余三类动作（`computer_use`/`function_call`/`environment_connection`）本地没有事实；`AskUserQuestion` 没有官方类型 |
+| P1 | 会话状态 | `requires_action`（等待一个或多个必需动作；四类：`mcp_approval_request`、`computer_use_approval_request`、`function_call`、`environment_connection`） | 声明了 `require_approval` 的 MCP 绑定可以触发 `requires_action`。其 `required_actions` 条目使用官方嵌套形状 `{type:"mcp_approval_request",request_id,turn_id,request:{type:"mcp_tool_call",server_label,name,arguments,message}}`（`name`/`arguments` 缺失时为 `null`，host 给空工具名也投影 `null`；来源无法归属时 `server_label` 为 `""`，`message` 说明来源未知）；答复接受官方 `{request_id,response:{type:"mcp_tool_call",decision}}`（保留顶层 `decision`/`requestId` 扩展别名），回到原挂起 `_peri/attempt`、不新建 turn；待办结算/过期/turn 结束/actor 丢失后快照清空，硬崩溃遗留的 pending 行在恢复时结算为 `actor_lost`（turn 已结束则 `turn_ended`）；ACP `subscribe` 与生产 actor `GET /events` 共用同一 backlog 装配（先结算过期、再回放、最后追加当前快照，同一 `event_id` 幂等）；结算行落库失败返回 `503 required_action_settlement_failed` 且待办保持可答复；子 agent 继承父会话声明的审批范围，来源无法归属且无审批通道时 `PolicyDenied`，范围存在但子链无 broker 时同样 `PolicyDenied`，不静默执行。根会话的 `AskUserQuestion` 也可以触发该状态，使用扩展待办 `peri_elicitation_request` | `require_approval` 只有网关扩展接受，纯官方 SDK 客户端无法声明审批，但模型仍可能主动发起问答；其余三类动作（`computer_use`/`function_call`/`environment_connection`）本地没有事实；`AskUserQuestion` 没有官方类型 |
 | P1 | agent 子字段 | `agent` 是嵌套对象，必需字段含 `id`、`name`、`tools`、`multi_agent`、`reasoning`、`service_tier`、`text`（`compaction` / `experimental` 可选）；`model` 是 string | REST 与 SSE 的 `agent` 都是同一 11 键 `SessionAgentResource`（`id` 为 `root` 或保存 Agent 的 `agent_<uuidv7>`）。顶层 `agent_id` 选择保存 Agent 并可在 inline `agent` 中覆盖本会话字段；快照创建时固化，JSON/list/SSE/live/replay 共用。`model` 行内为 `NULL` 时投影空串；`name` 可为 `null`。非默认 reasoning/text/service_tier、`multi_agent.enabled`、异步 compaction、time awareness 在应用时 `422 unsupported_contract` | `model` 不保证非空 string；subagent 调度、多 agent 配置、推理与 service tier 仍缺运行时事实，因此只能接受官方默认值；嵌套 `agent.agent_id`/`agent.id`/`agent.name` 不是创建字段（顶层 `agent_id` 见下一条） |
 | P1 | 保存 Agent 会话 | `agent_id` 可选择保存 Agent，与 inline `agent` 合并；同 logical id 可 attach | `POST /v1/agents/sessions` 接受顶层 `agent_id`（字符串、1..=64、区分大小写）；`agent_id:"root"` 不是根会话选择器，始终 `404 unknown_agent`（不会 attach 已有 root 行）；未命中 `404 unknown_agent`、registry 不可用 `503 registry_unavailable`；带 `agent_id` 时 legacy 顶层 `model`/`instructions`/`tools` → `422`（`reason="legacy_agent_alias_with_agent_id"`）；同 logical id 换绑 → `409 identity_conflict`。inline `agent.tools` 覆盖按请求原样写入会话行（含受支持形状的 `allowed_tools`、`require_approval`、`defer_loading`），公开投影仍只回显历史数组形式（对象形式投影为 `null`，该回显不是执行策略）。注册表后续改名/删除不影响已建会话。automation `new_session` 的 saved target 复用同一选择器：首次投递读 live 并冻结，同一 invocation 重试 attach 已存快照，下一 invocation 读编辑后的定义 | inline 默认路径仍是 Peri 差异（不强制 model）；automation 应用错误只有 `target.agent` 前缀的 contract/tool 422 映射为 `agent_config_unsupported`，下游 422 保留原码；两库 host 级 C3 用例仍需隔离 DSN 才可运行 |
 | P1 | `sessions.update` 未支持字段 | `agent.reasoning`、`agent.service_tier`、`review`，以及 `agent.tools` 中的函数/内置工具 | 形状合法的 `agent.reasoning`/`agent.service_tier`（含 `null` 重置）→ `422 unsupported_contract`（`details.param` 指向字段，reason 为 `reasoning_policy_unavailable`/`service_tier_unavailable`）；非法形状仍 `400`；`review:"none"` 可接受，其他值 → `400 invalid_request`；`agent.instructions`（任意形式）→ `422`（`details.reason="frozen_at_session_create"`）；函数/内置工具 → `422 unsupported_tool`；`agent.model:null`、`agent_id`/`agent.id`/`agent.name` → `400` | 本地没有 reasoning、service tier 与 review 的执行语义；instructions 只在创建时冻结，update 拒绝而不是静默忽略或重写快照；`agent.tools` 只有 MCP 注入通道，没有函数或内置工具运行时 |
@@ -633,12 +633,13 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   `409 turn_in_progress`，但详情改为 `suggest:"retry_later"`、`reason:"recovery_pending"`：
   若只有恢复状态而无可取消的 turn，未指定目标的取消是 `202` no-op；已受理未开始的 turn 可在领取前取消。按实际行为区分两种子状态：`child.recovering()` 为真时，
   新用户输入会等待恢复终态（最长 5s），超时同样 409，并让下一次输入尝试 `session/resume`，
-  建议等待恢复；不在恢复中但 turn 仍开放（slot 已释放）时，新用户输入**不会触发任何恢复**，
-  只会命中开放 turn 的 `409 turn_in_progress`（`suggest:"steer"`），只能等宿主终态落库。
-  无 live runtime 但持久行
+  建议等待恢复；不在恢复中但 turn 仍开放（slot 已释放，含 `waiting`）时，普通新用户输入
+  不会触发任何恢复，返回 `409 turn_in_progress`（`suggest:"steer"`）；显式 steer 作为原 Turn
+  的下一 Attempt 受理，等待期不产生新的官方 Turn 事件，终态延后。无 live runtime 但持久行
   `running` 或仍有开放 turn 行时，修改、删除、取消都返回 `502`
   （`error.code=upstream_unavailable`，`details.operation=session_resume_required`）；该状态
-  cancel 也不可达，只能用新用户输入触发恢复或等待宿主恢复。
+  cancel 也不可达，只能用新用户输入触发恢复或等待宿主恢复；只读 `turns.retrieve` 返回
+  `waiting`。
 - 取消请求体是 `{"events":[{"type":"agent.session.input.cancel"}]}`，不带 `input`。
   事件内可传 `turn_id` 锁定目标。首次目标已结束或被替换返回 `409 session_conflict`，同一键改换目标返回 `409 input_conflict`。
   `202` 返回 `{inputId, accepted:true, disposition:"inserted"|"existing", mode:"turn", lastItemSeq}`；
@@ -650,7 +651,7 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   重试”。空闲时受理但不作用于下一轮。下发成功但宿主 30s 内未
   退出 slot 仍是 `202`（取消已送达，不等于已取消）；此时同键重放且该 turn 仍在 slot 中会
   重新下发 `session/cancel`，返回 `disposition=existing`、不新增 item，且不会取消后来启动
-  的 turn（目标 turn 已离开 slot 时重放是 no-op）。若只存在 `queued` 预留，网关直接把它置为 `cancelled`，执行者不能再领取它。对正在运行的 turn，网关发送 ACP
+  的 turn（目标 turn 已离开 slot 时重放是 no-op）。若只存在 `queued` 预留，网关直接把它置为 `cancelled`，执行者不能再领取它；`waiting` 的取消在准入锁内立即写 `cancelled`，保留 `started_at` / `created_at` / `usage`，并在 `session/cancel` 入队前持有 steer 与准入锁。对正在运行的 turn，网关发送 ACP
   `session/cancel`，宿主是否停止在途生成须看终态，不能从 `202` 推断。
   已知边界：重发目标表 `accepted_cancels` 是进程内状态——actor 重启后同键重放命中持久收据
   返回 `202 existing`，但不会重发 cancel；收据写入失败发生在 `session/cancel` 已送达之后时，

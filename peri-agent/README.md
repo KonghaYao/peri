@@ -32,9 +32,9 @@ async fn main() -> anyhow::Result<()> {
     let mut chain = MiddlewareChain::new();
     chain.push(Box::new(LoggingMiddleware::new().verbose()));
 
-    // 3. 构造 TurnContext + 共享 transcript/queue，通过 StageContext::builder 装配
+    // 3. 构造 AttemptContext + 共享 transcript/queue，通过 StageContext::builder 装配
     let ctx: StageContext = StageContext::builder(
-        turn_context,
+        attempt_context,
         Arc::new(RwLock::new(MessageTranscript::new())),
         MessageQueue::new(),
     )

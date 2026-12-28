@@ -8,7 +8,7 @@
 
 | 阶段 | 行为与所有者 |
 | --- | --- |
-| 输入 | 协商用户输入队列后，composer 将普通输入交给 steer consumer，使用同一个 inputId 入队、交接。用户气泡由 UserInputDelivered 生成。未协商时经 submit consumer 发送 _peri/turn。 |
+| 输入 | 协商用户输入队列后，composer 将普通输入交给 steer consumer，使用同一个 inputId 入队、交接。用户气泡由 UserInputDelivered 生成。未协商时经 submit consumer 发送 `_peri/attempt`。 |
 | 执行 | Host/Agent 发布带身份的开始、输出和终态。新输入回滚记录绑定原提交请求，不能被其他执行的开始或取消取走。 |
 | 解码 | ACP 投影后，客户端通知泵与 notifier 解码 wire，保留 session、message、request 与来源身份。 |
 | 归约 | bridge 检查当前 session 和 generation 后更新 committed、CurrentTurn 及独立的 UI 状态；业务终态和预览分别结算。 |
@@ -18,7 +18,7 @@
 
 消息视图的轮次与回复分隔线共用 `kit/acp_events/render/publication.rs` 的分隔线投影：Chat 只在后续用户 prompt 与直接相邻的有正文回复之间加线，常规 User → Assistant 轮次不加。分隔线只属于展示层。TUI 的“轮次”是客户端视图，不是 Swarm 的权威 Turn；一次 Attempt 的结束、暂停与提交在视图中仍称 `TurnDone` / `TurnInterrupted` / `TurnSuspended`，视图 key `suspendedTurnId` 保留。
 
-**已批准目标，未实现**（D2/D4）：事件 schema 2 下 TUI 线缆解码改收 `step_committed` 与 `attempt_suspended`（`attempt_id` 为真实 AttemptId，`suspendedTurnId` 的值随之改为该 AttemptId），`runKind` 白名单加入 `continuation` 并作为一次新的视图执行处理；未协商输入队列时提交改用 `_peri/attempt`；旧 `turn_committed` 与 `turn-suspended` 解码分支同窗口删除（无兼容别名）。
+**现行**（D2/D4）：TUI 握手声明并校验 `peri.eventSchema: 2`；线缆解码消费 `step_committed` 与 `attempt_suspended`（`attempt_id` 为真实 AttemptId，`suspendedTurnId` 的值随之改为该 AttemptId），`runKind` 白名单含 `continuation` 并作为一次新的视图执行处理；未协商输入队列时提交使用 `_peri/attempt`；旧解码分支与旧方法名同窗口删除（无兼容别名）。视图名 `TurnDone` / `TurnInterrupted` / `TurnSuspended` 与 `suspendedTurnId` key 保留。
 
 主聊天与子任务详情只为收到的推理内容显示思考行。纯正文在流式输出和归档后都直接显示。首个正文片段、下一段消息、工具启动或运行结束会冻结当前推理耗时，后续正文和工具用时独立计算。子任务预览按段分配本地折叠身份，ACP 消息标识缺失、迟到或复用时，用户展开的段仍可独立操作。
 
