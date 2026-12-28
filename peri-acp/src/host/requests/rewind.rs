@@ -309,11 +309,14 @@ pub(super) async fn handle_rewind(
     // 存储都不认为有效的 transcript（F4）。
     let effective = plan.effective_payloads(&canonical);
     let effective_history = message_projection(&effective);
-    let event_sink: Arc<dyn crate::session::event_sink::EventSink> =
-        Arc::new(crate::session::event_sink::TransportEventSink::new(
-            transport.clone(), // transport: &Arc<dyn AcpTransport>（签名改动见下方实现注记）
+    let completion = crate::session::event_sink::AttemptCompletion::default();
+    let event_sink: Arc<dyn crate::session::event_sink::EventSink> = Arc::new(
+        crate::session::event_sink::TransportEventSink::new(
+            transport.clone(),
             cfg.session_manager.caps_registry(),
-        ));
+        )
+        .with_completion(Some(completion.clone())),
+    );
     let peri_config_snapshot = Arc::new(cfg.peri_config.read().clone());
     if let Some(state) = sessions.get_mut(&session_id) {
         // 窗口读取进入 mutation gate：新请求显式等待/拒绝，旧票据在结论出来前保留。
@@ -383,6 +386,22 @@ pub(super) async fn handle_rewind(
         // 完整历史，直接把它当结果返回会把已归档的正文重新暴露给调用方。
         response["history"] = json!(state.effective_messages());
     }
+    let expected = if cfg
+        .session_manager
+        .get_caps(&session_id)
+        .uses_event_schema_two()
+    {
+        use crate::host::{
+            activation::PendingState, pending_continuation::PendingContinuationProbe,
+        };
+        let state = sessions.get(&session_id).map(PendingState::from_state);
+        PendingContinuationProbe::after_mutation(cfg, &session_id, state).await
+    } else {
+        false
+    };
+    completion
+        .publish(transport.as_ref(), false, expected)
+        .await;
     Ok(response)
 }
 

@@ -434,7 +434,7 @@ async fn test_initial_ensure_and_submit_ensure_share_one_lifecycle_request_both_
         else {
             panic!("expected prompt request")
         };
-        assert_eq!(method, "_peri/turn");
+        assert_eq!(method, "_peri/attempt");
         assert_eq!(params["sessionId"], "shared");
         server_transport
             .send_response(id, Ok(json!({})))
@@ -513,7 +513,8 @@ async fn test_startup_restore_reservation_wins_submit_ensure_both_orders() {
                 )
                 .await
         });
-        let (prompt_id, params) = receive_lifecycle_request(&server_transport, "_peri/turn").await;
+        let (prompt_id, params) =
+            receive_lifecycle_request(&server_transport, "_peri/attempt").await;
         assert_eq!(params["sessionId"], "restored");
         server_transport
             .send_response(prompt_id, Ok(json!({})))
@@ -583,7 +584,7 @@ async fn test_ordinary_load_reservation_blocks_prompt_until_target_commits() {
     assert_eq!(load.await.expect("ordinary load reservation blocks prompt until target commits: the fixture operation must finish without an inner failure").expect("ordinary load reservation blocks prompt until target commits: the fixture operation must finish without an inner failure"), "target");
     // Act
     let (prompt_id, prompt_params) =
-        receive_lifecycle_request(&server_transport, "_peri/turn").await;
+        receive_lifecycle_request(&server_transport, "_peri/attempt").await;
     // Assert
     assert_eq!(prompt_params["sessionId"], "target");
     server_transport
@@ -627,7 +628,7 @@ async fn test_multiple_load_reservations_release_only_after_last_guard() {
     drop(second);
 
     let (prompt_id, prompt_params) =
-        receive_lifecycle_request(&server_transport, "_peri/turn").await;
+        receive_lifecycle_request(&server_transport, "_peri/attempt").await;
     assert_eq!(prompt_params["sessionId"], "old");
     server_transport
         .send_response(prompt_id, Ok(json!({})))
@@ -668,7 +669,7 @@ async fn test_failed_load_dispatch_releases_reservation() {
             .await
     });
     let (prompt_id, prompt_params) =
-        receive_lifecycle_request(&server_transport, "_peri/turn").await;
+        receive_lifecycle_request(&server_transport, "_peri/attempt").await;
     assert_eq!(prompt_params["sessionId"], "old");
     server_transport
         .send_response(prompt_id, Ok(json!({})))

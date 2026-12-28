@@ -248,7 +248,7 @@ async fn host_replacement_settles_approvals_retires_the_log_and_keeps_the_hub() 
 #[tokio::test]
 async fn an_inflight_steer_handoff_is_registered_and_survives_the_caller() {
     let fixture = fixture(false).await;
-    open_turn(&fixture.runtime, "req-live", "turn_live").await;
+    open_turn(&fixture.runtime, "req-live", "turn_active").await;
     let submission = steer_submission("steer-late", "late steer");
     let accepting = spawn_steer(&fixture.service, submission.clone());
 

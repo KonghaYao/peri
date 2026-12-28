@@ -61,7 +61,7 @@ async fn test_notification() {
     }
 }
 
-/// 统一 host 对 `_peri/turn` fatal failure 返回 `Err(AcpError)` 后，
+/// 统一 host 对 `_peri/attempt` fatal failure 返回 `Err(AcpError)` 后，
 /// mpsc transport 将标准 JSON-RPC error 完整送回 `send_request` 的 Err
 /// （code / message / data 逐字段一致，RequestId 经 router 配对）。
 ///
@@ -73,7 +73,7 @@ async fn test_error_response_roundtrip_preserves_code_message_data() {
 
     let server_handle = tokio::spawn(async move {
         if let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
-            assert_eq!(method, "_peri/turn");
+            assert_eq!(method, "_peri/attempt");
             let _ = server
                 .send_response(
                     id,
@@ -92,7 +92,7 @@ async fn test_error_response_roundtrip_preserves_code_message_data() {
 
     let err = client
         .send_request(
-            "_peri/turn",
+            "_peri/attempt",
             json!({"sessionId":"s1","prompt": [{"type": "text", "text": "hi"}]}),
         )
         .await

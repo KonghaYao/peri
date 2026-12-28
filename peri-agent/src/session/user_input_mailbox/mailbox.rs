@@ -18,7 +18,6 @@ pub(super) use peri_acp_types::messages::MessageContent;
 pub(super) use peri_acp_types::session::PluginSelection;
 pub(super) use peri_acp_types::session::SessionInbox;
 
-pub(super) use peri_acp_types::session::TurnId;
 pub(super) use peri_acp_types::session::UserInput;
 pub(super) use peri_acp_types::session::UserInputItemResult;
 pub(super) use peri_acp_types::session::UserInputQueueTerminalItem;
@@ -30,6 +29,14 @@ pub(super) use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserInputRunTicket {
     pub id: String,
+    pub(super) direct_prompt: bool,
+}
+
+impl UserInputRunTicket {
+    /// 只影响宿主的运行信号；直接 ACP prompt 仍走队列的准入和取消路径。
+    pub fn is_direct_prompt(&self) -> bool {
+        self.direct_prompt
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +81,8 @@ pub(super) struct ActiveRun {
 
 /// 运行期调度记录；正文与原稿是投影缓存，对账仍以 MQ 查询结果为准。
 pub(super) struct InputRecord {
+    /// 直接 ACP prompt 也会进入同一队列，来源只在本次派发有效。
+    pub(super) direct_prompt: bool,
     /// Process-local intent; restored drafts and subsequent attempts stay queued.
     pub(super) boundary_attempt: Option<UserInputRunTicket>,
     pub(super) input_id: String,
@@ -146,7 +155,6 @@ pub struct UserInputMailbox {
     pub(super) inbox: Arc<SessionInbox>,
     pub(super) state: Mutex<MailboxState>,
     pub(super) emit: Arc<dyn Fn(StateEvent) + Send + Sync>,
-    pub(super) control_turn: TurnId,
     pub(super) control_agent: AgentId,
 }
 
@@ -204,7 +212,6 @@ impl UserInputMailbox {
                 delivery_journal: VecDeque::new(),
             }),
             emit,
-            control_turn: TurnId::new(),
             control_agent: AgentId::new(),
         })
     }

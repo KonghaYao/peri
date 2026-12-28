@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Turn 唯一标识符 — UUID v7（时间有序）
 ///
-/// 作为一次 turn 内所有事件的统一纽带。从 LlmCallStart 到 TurnCompleted 全程一致。
+/// 作为一次 turn 内所有事件的统一纽带。从 LlmCallStart 到 StepCommitted 全程一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TurnId(uuid::Uuid);
 

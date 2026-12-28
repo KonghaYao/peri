@@ -243,7 +243,7 @@ async fn stop_and_close_interrupt_blocked_first_context_read() {
                 "{sid}:context-read"
             ));
             let prompt = tokio::spawn(async move {
-                client.send_request("_peri/turn", json!({
+                client.send_request("_peri/attempt", json!({
                     "sessionId":sid, "requestId":request_id, "message":{"role":"user","content":"resume"},
                 })).await
             });

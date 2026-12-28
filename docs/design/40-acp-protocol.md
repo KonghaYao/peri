@@ -10,9 +10,9 @@ ACP 让客户端提交意图、观察 Agent 和回答交互。Host 管理连接�
 
 第一条请求必须是 `initialize`。客户端在 `protocolVersion` 声明最高版本，要求为 2 到 65535 的整数，并在 `info` 提供非空的 `name` 和 `version`。服务端只选择 2。客户端最高版本为 0 或 1 时，返回 `-32022`，并在 `data` 提供 `requested` 和 `supported: [2]`。缺少版本、类型或范围错误、混用旧字段或无效身份返回 `-32602`。失败的握手不会授予任何能力。未握手的请求返回 `-32600`，通知不产生副作用。开始处理业务请求后再初始化也返回 `-32600`。
 
-能力写在 `capabilities`。Peri SDK 请求并检查 `capabilities._meta["peri.extensions"]`。历史窗口、运行控制和事件仍按每项协商结果门控，重连后重新协商。扩展能力不替代部署侧的授权。
+能力写在 `capabilities`。Peri SDK 请求并检查 `capabilities._meta["peri.extensions"]` 与 `["peri.eventSchema"] == 2`。历史窗口、运行控制和事件仍按每项协商结果门控，重连后重新协商。扩展能力不替代部署侧的授权。
 
-**已批准目标，未实现**（D2 硬切）：保留 ACP `protocolVersion: 2`，新增整数能力 `capabilities._meta["peri.eventSchema"]`（唯一支持值 `2`）。声明 `peri.agentEvent`、`peri.agentActivity` 或 `peri.userInputQueue` 任一能力但未声明 `peri.eventSchema: 2` 的客户端，`initialize` 返回 `-32602`，`data = {"reason":"unsupported_peri_event_schema","supported":[2]}`；成功时服务端回显 `peri.eventSchema: 2`。新客户端（TUI / Swarm / SDK）对缺失或不为 `2` 的回显本地显式失败，不得继续进入会话或静默降级。`AGENT_ACTIVITY_SCHEMA_VERSION` 由 1 升为 2；标准 ACP 客户端不受影响。
+**现行**（D2 硬切）：保留 ACP `protocolVersion: 2`，新增整数能力 `capabilities._meta["peri.eventSchema"]`（唯一支持值 `2`）。声明 `peri.agentEvent`、`peri.agentActivity` 或 `peri.userInputQueue` 任一能力但未声明 `peri.eventSchema: 2` 的客户端，`initialize` 返回 `-32602`，`data = {"reason":"unsupported_peri_event_schema","supported":[2]}`；该字段出现但非整数 `2`（含 `1`、字符串、`null`）同错；成功时服务端仅在声明事件能力时回显 `peri.eventSchema: 2`。新客户端（TUI / Swarm / SDK）对缺失或不为 `2` 的回显本地显式失败，不得继续进入会话或静默降级。`AGENT_ACTIVITY_SCHEMA_VERSION = 2`（`kind="attempt"`、`correlated("attempt", attempt_id)`）；标准 ACP 客户端不受影响。
 
 未配置 provider 的 stdio 宿主使用同一握手，返回空能力集。会话操作返回 `-32000` 和 `data.reason=auth_required`，提示运行 `peri --setup` 后重连。显式 `--settings-stdin` 提供无效配置时按启动错误处理。[初始化](../../peri-acp/src/dispatch/init.rs) · [未配置宿主](../../peri-acp/src/host/stdio/auth_required_gate.rs)
 
@@ -27,11 +27,11 @@ ACP 让客户端提交意图、观察 Agent 和回答交互。Host 管理连接�
 | `session/list` / `session/rename` | 列表查询持久会话，显式改名写入标题。自动标题优先异步生成；仅当冻结策略启用 `SessionTitle`、会话非 hidden、宿主未 shutdown、元数据可读写且写入成功时，生成失败（含 parse 拒绝）、超时、非正常结束响应、取消或首条输入被 seed 拒绝会用首条用户消息的规范化截断文本（纯附件或无文本输入为 `新会话`）写入确定性兜底标题。`SessionTitle=false`、shutdown 中断、元数据读取或写入失败、worker spawn 失败等情况可保持空标题。自动标题只填空值，或在本会话仍等于自身写入的兜底值时按值升级；不覆盖手工改名（含取消与改名竞态），浏览历史不生成标题。 |
 | `session/close` / `session/delete` | 前者释放运行与连接绑定，后者删除会话树。清理未完成须显式重试 close。 |
 | `session/prompt` / `session/cancel` | stdio 的 prompt 在输入写入历史后确认，执行结果由 `state_update` 的 idle 和 stopReason 给出（直接 ACP / stdio 无持久 Turn 账本）。整轮取消与单个请求撤回分开处理。 |
-| `_peri/turn` | 仅进程内的调用可等待执行结果。stdio 不暴露这个方法。**已批准目标，未实现**（D2）：硬切后改名为 `_peri/attempt`（结果类型 `AttemptResult`），旧 `_peri/turn` 在新 Host 返回 `-32601`；stdio 仍不暴露。 |
+| `_peri/attempt` | 仅进程内的调用可等待执行结果（结果类型 `AttemptResult`）；`_meta.peri.pendingTasks` 名保留。stdio 不暴露这个方法。旧进程内方法已删除，调用返回 `-32601`。 |
 
 自动标题失败或写入兜底时，日志只带 `session_id`、`attempt` 与失败分类，不记录用户正文；手工 `session/rename` 始终优先并取消在途自动命名。
 
-**已批准目标，未实现**（D4 / Q1 方案 A）：宿主自动续跑（后台结果、pending result、崩溃恢复）归入开启它的原 Turn，不新建 Turn，不向宿主传 TurnId（D7）。会话级信号只用 `_meta.peri.pendingContinuation: bool`（Attempt 结束时带 `stopReason` 的 idle `state_update` 必须携带；初次附着与回放快照不得携带；查询失败保守上报 `true`）与 `_meta.peri.runKind="continuation"`（取值固定 `execution | queued | continuation`，不单列 `recovery`）。Swarm 托管侧等待期 Turn 为 `waiting`、终态延后，取消立即关闭原 Turn，迟到后台结果按无 Turn 的独立 Attempt；见 [61 Swarm 托管 API](61-swarm-managed-api.md) 与 [ARC-TURN-001](../standards/architecture-contracts.md#arc-turn-001)。
+**现行**（D4 / Q1 方案 A）：宿主自动续跑（后台结果、pending result、崩溃恢复）归入开启它的原 Turn，不新建 Turn，不向宿主传 TurnId（D7）。会话级信号只用 `_meta.peri.pendingContinuation: bool`（在宿主 Attempt 清理后、发布带 `stopReason` 的 idle `state_update` 前由同一探针求值并携带；初次附着与回放快照不得携带；查询失败保守上报 `true`；Swarm 收到缺失/非布尔值时按 `false` 处理并告警）与 `_meta.peri.runKind`（取值固定 `execution | queued | continuation`，不单列 `recovery`）。Swarm 托管侧等待期 Turn 为 `waiting`、不产生新的官方 Turn 事件且终态延后；取消立即关闭原 Turn；迟到后台结果按无 Turn 的独立 Attempt；见 [61 Swarm 托管 API](61-swarm-managed-api.md) 与 [ARC-TURN-001](../standards/architecture-contracts.md#arc-turn-001)。
 
 stdio 同时管理多个会话。进程内宿主按客户端的会话切换约束，同时只绑定一个 setup 会话。已绑定 A 时，客户端先成功关闭 A 再切换 B；同一 ID 可以再次 resume。并发 setup、未完成关闭及切换冲突均显式返回错误。若宿主已经留下未清理的会话，其错误回执携带 `session_cleanup_incomplete` 和 owner 的 `sessionId`。客户端需用该 id 排空资源。迟到操作只能清理自己创建的 generation。
 
@@ -77,15 +77,15 @@ stdio 同时管理多个会话。进程内宿主按客户端的会话切换约�
 | `peri/unstable_event` 的 `system-reminder` / `system-reminder-fallback` | 协商 `peri.systemReminder` 的客户端收结构化 reminder，其余客户端收有界文本 fallback；两者都经该扩展事件下发，标准 `session/update` 不另发。 |
 | `peri/unstable_event` | 遗留扩展载荷继续按原契约读取，新增 Agent 事件优先使用类型化的标准或 Peri 事件面。 |
 
-进程内客户端和已协商扩展的 SDK 从通知外层 `params._meta` 读取执行身份。开始时包含 `peri.requestId`、`peri.generation` 和 `peri.runKind`（`queued` 为队列执行，`execution` 为宿主执行）。从交互恢复的普通 `running` 不接管新的执行。仅同一根会话且 `peri.requestId` 匹配的 `idle` 结算这一轮。初次附着时的空闲快照和回放不结算执行。结束通知在执行结果、持久化与队列收尾后发布，随后才释放同一会话的执行锁。
+进程内客户端和已协商扩展的 SDK 从通知外层 `params._meta` 读取执行身份。开始时包含 `peri.requestId`、`peri.generation` 和 `peri.runKind`（`execution` 为宿主执行，`queued` 为队列执行，`continuation` 为自动续跑）。从交互恢复的普通 `running` 不接管新的执行。仅同一根会话且 `peri.requestId` 匹配的 `idle` 结算这一轮；schema 2 下 Attempt 结束带 `stopReason` 的 `idle` 携带 `peri.pendingContinuation: bool`（初次附着与回放快照不带）。结束通知在执行结果、持久化与队列收尾后发布，随后才释放同一会话的执行锁。
 
-**已批准目标，未实现**（D2/D3 硬切，无兼容别名/双写/兼容窗口）：执行层事件与字段把遗留 `turn_id` 统一改为 `attempt_id`（值必须是该 Attempt 的真实 AttemptId，与 `_meta.peri.requestId` 不同值；`EventEnvelope.attempt_id` 与 Langfuse metadata `attempt_id` 同值语义；无 Attempt 的早失败保留空串）。Peri 扩展事件改名：`AcpEvent::StepCommitted`（wire `step_committed`）替代 `turn_committed`，`AcpEvent::AttemptSuspended`（wire `attempt_suspended`，`{attempt_id, agent_id}`）替代 `turn_suspended`；进程内 `ExecutorEvent` 改为 `AttemptStarted` / `AttemptEnded`（`attempt_id`），每 Act 提交事件改名为 `StepCommitted`。`peri/agent_activity` 改 `kind="attempt"` 与 `correlated("attempt", attempt_id)`。旧名与旧 `_peri/turn` 路由同一次破坏性发布内删除（旧调用 `-32601`，新解码拒绝旧 payload）。TUI/SDK 视图名（`TurnDone` / `TurnInterrupted` / `TurnSuspended`、`turn:<serial>`、`suspendedTurnId`）保留，但线缆解码改新形状，`suspendedTurnId` 的值改为真实 AttemptId。
+**现行**（D2/D3 硬切，无兼容别名/双写/兼容窗口）：执行层事件、字段与访问器使用 `attempt_id`（值必须是该 Attempt 的真实 AttemptId，与 `_meta.peri.requestId` 不同值；`EventEnvelope.attempt_id`、`UnstampedEvent.attempt_id` 与 Langfuse metadata `attempt_id` 同值语义；无 Attempt 的早失败保留空串），不再使用原执行层身份字段名；`AttemptContext.turn_id` 保留为遗留执行关联（legacy execution correlation），不是 `TurnId` 或事件身份。Peri 扩展事件现行为 `AcpEvent::StepCommitted`（wire `step_committed`，`{messages, steps}`）与 `AcpEvent::AttemptSuspended`（wire `attempt_suspended`，`{attempt_id, agent_id}`）；进程内 `ExecutorEvent` 使用 `AttemptStarted` / `AttemptEnded`（`attempt_id`）、`StepCommitted` 与 `AttemptSuspended`，每 Act 提交事件为 `StepCommitted`；`ObserveEvent::AttemptError` 与 `AttemptErrorReason` 为执行层失败分类。`peri/agent_activity` 为 `kind="attempt"` 与 `correlated("attempt", attempt_id)`，`AGENT_ACTIVITY_SCHEMA_VERSION = 2`。旧事件名、旧 payload 与旧进程内方法名在同一次破坏性发布内删除（旧调用 `-32601`，新解码拒绝旧 payload）。TUI/SDK 视图名（`TurnDone` / `TurnInterrupted` / `TurnSuspended`、`turn:<serial>`、`suspendedTurnId`）保留，但线缆解码使用新形状，`suspendedTurnId` 的值改为真实 AttemptId。
 
 协商 `peri.extensions` 并成功附着会话后，stdio 客户端可用 `session/bg-tasks` 查询任务，以 `session/cancel-bg-task` 请求取消所属会话树的后台任务。[查询和取消](../../peri-acp/src/host/requests/session_tasks.rs)都要提供 `sessionId`；仅取消还需要 `taskId`。任务归属由会话宿主检查。该操作不取消前台执行（Attempt）。
 
 整轮停止只发送一次 `session/cancel`。要定向停止队列中的某次执行，须在 `params._meta` 同时给出 `peri.requestId` 和 `peri.generation`。不完整、类型错误、未协商或过期的目标不产生副作用。单独撤回尚未写入历史的 stdio prompt 使用 `$/cancel_request` 及原 JSON-RPC 请求 id。
 
-**已批准目标，未实现**（D4）：Swarm 侧取消任意 open Turn（`queued` / `in_progress` / `waiting`）立即关闭原 Turn 并写入不可重开的终态；等待期取消保留 `created_at` / `started_at` / `usage`（不能走 `cancel_unstarted_turn`），并通知宿主 `session/cancel` 抑制后续自动激活。取消后迟到的后台结果按无 Turn 的独立 Attempt 处理，不重开原 Turn、不计原 Turn 用量。目标态 `CancelRequest` / `AttemptIdentity` 的 `(session_id, turn_id, attempt_id)` 三元组（[ARC-CANCEL-001](../standards/architecture-contracts.md#arc-cancel-001)）接线尚未落地，不是现行取消路径；现行 ACP 定向取消仍用 `peri.requestId` + `peri.generation`，整轮取消用 `session/cancel`。
+**现行**（D4）：Swarm 侧 `queued` 与 `waiting` Turn 的取消直接结算；`in_progress` Turn 的取消按当前 Attempt 定位，通知宿主后等待其结算。取消终态不可重开。等待期取消保留 `created_at` / `started_at` / `usage`（不能走 `cancel_unstarted_turn`），并持有 steer 与准入锁直到 `session/cancel` 入队，避免旧通知命中新 Turn。宿主收到通知后抑制后续自动激活。取消后迟到的后台结果按无 Turn 的独立 Attempt 处理，不重开原 Turn、不计原 Turn 用量。无 live host 时 update/delete/cancel 返回 `502 session_resume_required`（只读 `turns.retrieve` 返回 `waiting`）；有 live host 且存在 open Turn 时普通新输入返回 `409 turn_in_progress`，等待期显式 steer 为同 Turn 下一 Attempt。目标态 `CancelRequest` / `AttemptIdentity` 的 `(session_id, turn_id, attempt_id)` 三元组（[ARC-CANCEL-001](../standards/architecture-contracts.md#arc-cancel-001)）接线尚未落地，不是现行取消路径；现行 ACP 定向取消仍用 `peri.requestId` + `peri.generation`，整轮取消用 `session/cancel`。
 
 客户端插件、MCP、后台任务和 workflow 操作各有作用域。特别是 `mcp/message` 转发 MCP 流量，`peri/mcp/control` 管理服务生命周期，Apps facade 路由应用交互。不可仅通过一种能力的协商推断另一项可用。[MCP 运行控制](42-acp-mcp-control.md) · [MCP 多路复用](25-mcp-app-relay.md) · [会话异步任务](16-session-async-tasks.md)
 

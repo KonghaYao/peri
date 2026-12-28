@@ -549,3 +549,105 @@ async fn opened_vault_needs_offline_drain_before_another_owner_can_recover() {
         reports[0].report
     );
 }
+
+#[tokio::test]
+async fn waiting_turn_on_dedicated_vault_reattach_is_recovery_blocked_and_fails_once() {
+    use peri_swarm::domain::TurnStatus;
+    use peri_swarm::store::SwarmTurnRow;
+
+    let fixture = Fixture::new();
+    let id = "vault-waiting-recovery";
+    let logical_id = logical(id);
+    fixture
+        .actor
+        .create_session(fixture.command(id, VaultIds::Replace(Vec::new())))
+        .await
+        .expect("create dedicated vault session");
+    // The previous run left an in-progress Turn; the new run must settle it
+    // as waiting in the store, rehydrate it in memory, and fail it through
+    // the dedicated recovery-blocked path.
+    fixture
+        .store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: id.to_owned(),
+            turn_id: "turn_lost".to_owned(),
+            status: TurnStatus::InProgress,
+            created_at: 10,
+            started_at: Some(10),
+            completed_at: None,
+            error: None,
+            usage: Some(serde_json::json!({ "input_tokens": 5, "output_tokens": 2 })),
+            subagent_id: None,
+        })
+        .await
+        .expect("persisted open turn");
+    let mount = fixture
+        .store
+        .swarm_vaults()
+        .expect("vault store")
+        .get_mount(id)
+        .await
+        .expect("read mount")
+        .expect("mounted session");
+    let (_, identity) = fixture
+        .bridge
+        .reservation(id, false)
+        .await
+        .expect("read reservation")
+        .expect("reserved environment");
+    fixture
+        .bridge
+        .fence(&mount, &identity)
+        .await
+        .expect("fence the lost run");
+
+    // The persisted Turn is rehydrated before the host opens and settled as
+    // failed by the recovery classification instead of staying waiting with no
+    // in-memory owner (or letting a second open Turn through).
+    assert!(fixture
+        .actor
+        .ensure_live(&logical_id)
+        .await
+        .expect("the strict test host is not marked dedicated"));
+    let failed = fixture
+        .store
+        .swarm_get_turn(id, "turn_lost")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(failed.started_at, Some(10));
+    assert_eq!(failed.usage.unwrap()["input_tokens"], 5);
+    assert!(
+        failed.error.unwrap()["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("session recovery failed: ")),
+        "recovery reason is classified"
+    );
+    assert!(!fixture.store.swarm_has_open_turn(id).await.unwrap());
+    assert!(fixture.actor.is_live(&logical_id));
+
+    // The settled failure no longer owns the session; a fresh attach works
+    // and the failed Turn is never reopened.
+    assert!(fixture
+        .actor
+        .ensure_live(&logical_id)
+        .await
+        .expect("reattach after failed recovery"));
+    assert!(fixture.actor.is_live(&logical_id));
+    assert_eq!(
+        fixture
+            .store
+            .swarm_get_turn(id, "turn_lost")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Failed
+    );
+    let reports = fixture.actor.shutdown_all().await;
+    assert!(
+        reports.iter().all(|report| report.complete),
+        "dedicated host must stop cleanly"
+    );
+}

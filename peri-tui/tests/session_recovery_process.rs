@@ -416,7 +416,7 @@ async fn pending_user_input_does_not_supersede_the_recovery_turn() {
     let crashed_log = root.join("crashed-pending.log");
     let mut crashed = AcpProcess::spawn(&root, &db_path, &crashed_log);
     crashed
-        .initialize_with_meta(json!({"peri.userInputQueue": true}))
+        .initialize_with_meta(json!({"peri.eventSchema": 2, "peri.userInputQueue": true}))
         .await;
     let new_id = crashed
         .request("session/new", json!({"cwd": root.to_str().expect("pending user input does not supersede the recovery turn: fixture paths and protocol text must be valid UTF-8")}))
@@ -468,6 +468,7 @@ async fn pending_user_input_does_not_supersede_the_recovery_turn() {
     let mut resumed = AcpProcess::spawn(&root, &db_path, &resumed_log);
     resumed
         .initialize_with_meta(json!({
+            "peri.eventSchema": 2,
             "peri.userInputQueue": true,
             "peri.replay": true,
             "peri.agentEvent": true,

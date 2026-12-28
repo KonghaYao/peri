@@ -380,13 +380,21 @@ async fn late_child_result_restarts_completed_host_run_and_commits_result() {
     assert!(harness.sessions.lock().await[&harness.session_id]
         .cancel_token
         .is_none());
+    let notifications = harness.recorded.notifications();
+    let idle = notifications
+        .iter()
+        .find(|(method, params)| {
+            method == "session/update" && params["update"]["stopReason"] == "end_turn"
+        })
+        .expect("后台任务尚未结束时也必须发布终态");
+    assert_eq!(idle.1["_meta"]["peri.pendingContinuation"], true);
     harness.complete_child("late-child").await;
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut starts = 0;
         while starts < 2 {
             let event = events.recv().await.unwrap();
             if event.envelope.session_id == harness.session_id
-                && matches!(event.event, Some(ExecutorEvent::TurnStarted { .. }))
+                && matches!(event.event, Some(ExecutorEvent::AttemptStarted { .. }))
             {
                 starts += 1;
             }
@@ -698,6 +706,37 @@ async fn activation_query_error_is_retried_until_the_reminder_is_processed() {
         .cfg
         .session_manager
         .pre_close_session(&harness.session_id);
+}
+
+#[tokio::test]
+#[serial]
+async fn pending_continuation_query_failure_reports_true() {
+    use crate::host::pending_continuation::PendingContinuationProbe;
+    use crate::session::event_sink::{EventSink, TransportEventSink};
+
+    let harness = ActivationHarness::new().await;
+    let manager = &harness.cfg.session_manager;
+    manager
+        .get_session(&harness.session_id)
+        .unwrap()
+        .activation
+        .allow();
+    let probe = PendingContinuationProbe::new(&harness.sessions, &harness.cfg);
+    assert!(!probe.pending_continuation(&harness.session_id).await);
+    let sink = TransportEventSink::new(harness.transport.clone(), manager.caps_registry())
+        .with_pending_continuation(probe);
+    let db_path = harness.db_path();
+    rename_mq_table(&db_path, "thread_mq", "thread_mq_offline").await;
+    sink.push_done(&harness.session_id, "error", Some("failed"))
+        .await;
+    rename_mq_table(&db_path, "thread_mq_offline", "thread_mq").await;
+    sink.push_done(&harness.session_id, "end_turn", Some("settled"))
+        .await;
+    let messages = harness.recorded.notifications();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].1["_meta"]["peri.pendingContinuation"], true);
+    assert_eq!(messages[1].1["_meta"]["peri.pendingContinuation"], false);
+    manager.pre_close_session(&harness.session_id);
 }
 
 include!("activation_test_part2_test.rs");

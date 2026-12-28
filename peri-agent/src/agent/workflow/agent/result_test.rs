@@ -6,8 +6,8 @@ use crate::session::FrozenContext;
 use crate::session::Session;
 use peri_acp_types::command::PromptStopReason;
 use peri_acp_types::event::ExecutorEvent;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_acp_types::session::ExecutionFailure;
-use peri_acp_types::session::TurnTelemetryOutcome;
 use peri_acp_types::thread::AgentStatus;
 use peri_acp_types::workflow::AgentRunParams;
 use peri_acp_types::workflow::AgentRunResult;
@@ -274,7 +274,7 @@ fn run_projection_keeps_forwarder_failure_priority_and_cancel_terminal() {
         "a dead attempt without provider usage must not claim a measured zero"
     );
     assert!(
-        matches!(failed.telemetry_outcome(), TurnTelemetryOutcome::Failed { failure }
+        matches!(failed.telemetry_outcome(), AttemptTelemetryOutcome::Failed { failure }
         if failure.public_message == "forwarder join failed")
     );
     let interrupted = super::project_run_result(
@@ -296,7 +296,7 @@ fn run_projection_keeps_forwarder_failure_priority_and_cancel_terminal() {
     );
     assert!(matches!(
         interrupted.telemetry_outcome(),
-        TurnTelemetryOutcome::Stopped {
+        AttemptTelemetryOutcome::Stopped {
             reason: PromptStopReason::Cancelled
         }
     ));
@@ -333,7 +333,7 @@ fn run_projection_keeps_forwarder_failure_priority_and_cancel_terminal() {
     );
     assert!(matches!(
         completed.telemetry_outcome(),
-        TurnTelemetryOutcome::Completed
+        AttemptTelemetryOutcome::Completed
     ));
     assert_eq!(completed.result.token_count(), Some(0));
 }
@@ -500,7 +500,7 @@ fn scope_close_failure_replaces_success_before_return_and_telemetry() {
     );
     assert!(matches!(
         projected.telemetry_outcome(),
-        TurnTelemetryOutcome::Failed { .. }
+        AttemptTelemetryOutcome::Failed { .. }
     ));
 }
 
@@ -526,7 +526,7 @@ fn incomplete_scope_close_keeps_the_first_failure_reason() {
     assert_eq!(projected.result, original.after_scope_close(false));
     assert!(projected.result.unsettled_scope_error().is_some());
     match projected.telemetry_outcome() {
-        TurnTelemetryOutcome::Failed { failure } => assert!(
+        AttemptTelemetryOutcome::Failed { failure } => assert!(
             failure.public_message.contains("forwarding failed"),
             "telemetry 必须保留首个失败: {}",
             failure.public_message
@@ -565,7 +565,7 @@ fn interrupted_after_incomplete_close_reports_failure_telemetry() {
         ..
     } if reason.as_deref() == Some("interrupted")));
     match projected.telemetry_outcome() {
-        TurnTelemetryOutcome::Failed { failure } => assert!(
+        AttemptTelemetryOutcome::Failed { failure } => assert!(
             failure.public_message.contains("scope did not close"),
             "scope 未结清必须报告失败原因: {}",
             failure.public_message

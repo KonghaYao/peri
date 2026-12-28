@@ -3,7 +3,7 @@
 //! 真实 `ServerLoop` + 真实存储门面：`session/close` 在取得生命周期锁之前只能中断在飞
 //! turn（根令牌 + Cascade 子 agent）；`SessionState.closing` 闸门与 `pre_close_session`
 //! 必须等到持久化关闭意图成立之后。锁超时 / 存储读取失败 / 关闭意图写入被拒时客户端
-//! 收到关闭失败，会话必须保持开放、运行期未被取消，后续 `_peri/turn` 仍能跑完整
+//! 收到关闭失败，会话必须保持开放、运行期未被取消，后续 `_peri/attempt` 仍能跑完整
 //! 一轮（旧行为：先置 `closing` 并预关闭，失败后会话被永久拒绝）。
 
 use crate::host::requests::tests::MockTransport;
@@ -389,7 +389,7 @@ impl CloseHarness {
     async fn prompt_session(&self, session_id: &str) -> Result<Value, AcpError> {
         self.client
             .send_request(
-                "_peri/turn",
+                "_peri/attempt",
                 json!({
                     "sessionId": session_id,
                     "message":{"role":"user","content":"继续"},
@@ -654,7 +654,7 @@ async fn queued_prompt_cannot_overtake_a_waiting_close() {
         tokio::spawn(async move {
             client
                 .send_request(
-                    "_peri/turn",
+                    "_peri/attempt",
                     json!({
                         "sessionId": sid,
                         "message":{"role":"user","content":"排队中"},
@@ -726,7 +726,7 @@ async fn admitted_prompt_is_cancelled_by_close_before_it_runs() {
         tokio::spawn(async move {
             client
                 .send_request(
-                    "_peri/turn",
+                    "_peri/attempt",
                     json!({
                         "sessionId": sid,
                         "message":{"role":"user","content":"第二轮"},

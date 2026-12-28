@@ -69,13 +69,40 @@ fn stdio_advertises_the_intersection_of_declared_and_supported_methods() {
 }
 
 #[test]
+fn stdio_only_echoes_subscribed_event_channels() {
+    for name in [
+        "peri.agentEvent",
+        "peri.agentActivity",
+        "peri.userInputQueue",
+    ] {
+        let mut client = ClientCapabilities::capture(&json!({
+            "capabilities":{"_meta":{"peri.extensions":true,(name):true,"peri.eventSchema":2}}
+        }));
+        let mut response = json!({"capabilities":{"_meta":{
+            "peri.extensions":true,"peri.agentEvent":true,"peri.agentActivity":true,
+            "peri.userInputQueue":true,"peri.eventSchema":2,
+        }}});
+        client.negotiate(&mut response);
+        assert_eq!(
+            response["capabilities"]["_meta"],
+            json!({
+                "peri.extensions":true,(name):true,"peri.eventSchema":2
+            })
+        );
+        assert_eq!(client.agent_event, name == "peri.agentEvent");
+        assert_eq!(client.agent_activity, name == "peri.agentActivity");
+        assert_eq!(client.user_input_queue, name == "peri.userInputQueue");
+    }
+}
+
+#[test]
 fn stdio_keeps_server_app_capabilities_and_omits_unavailable_peer_routes() {
     let mut client = ClientCapabilities::capture(&json!({
         "capabilities":{"_meta":{"peri.extensions":true}}
     }));
     let mut response = json!({"capabilities":{"_meta":{
         "peri.extensions":true, "peri.mcpApps":{"version":1}, "peri.historyWindowV1":true,
-        "peri.history":{"version":2}, "peri.mcpControlV1":true, "peri.agentActivity":true,
+        "peri.history":{"version":2}, "peri.mcpControlV1":true, "peri.eventSchema":2,"peri.agentActivity":true,
         "peri.unstableEvent":true, "peri.historyPagination":true
     }}});
     client.negotiate(&mut response);

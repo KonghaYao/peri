@@ -15,6 +15,24 @@ use uuid::Uuid;
 use super::session_open::resolve_session_resources;
 use super::{ChildConfig, ChildError, SessionStoreDeployment};
 
+#[test]
+fn swarm_refuses_a_host_without_the_schema_two_echo() {
+    use serde_json::{json, Value};
+    for version in [None, Some(json!(1)), Some(json!("2")), Some(Value::Null)] {
+        let mut response =
+            json!({"protocolVersion":2,"capabilities":{"_meta":{"peri.extensions":true}}});
+        if let Some(value) = version {
+            response["capabilities"]["_meta"]["peri.eventSchema"] = value;
+        }
+        assert!(
+            matches!(super::validate_event_schema(&response), Err(ChildError::Local(error))
+            if error.contains("unsupported_peri_event_schema") && error.contains("supported: [2]"))
+        );
+        response["capabilities"]["_meta"]["peri.eventSchema"] = json!(2);
+        super::validate_event_schema(&response).unwrap();
+    }
+}
+
 fn config(
     machine_id: Option<Uuid>,
     workspace_root: Option<PathBuf>,
@@ -694,4 +712,167 @@ async fn mini_and_cluster_open_different_session_capabilities_and_preserve_closu
             assert_eq!(cron.unwrap_err().code, -32601);
         }
     }
+}
+
+#[tokio::test]
+async fn wait_for_recovery_retry_classifies_blocked_as_failure_without_store_details() {
+    use peri_acp::transport::mpsc::mpsc_transport_pair;
+    use peri_acp::transport::types::IncomingMessage;
+    use peri_acp::transport::AcpTransport as _;
+    use serde_json::json;
+    use tokio::sync::watch;
+
+    let (client, server) = mpsc_transport_pair();
+    let responder = tokio::spawn(async move {
+        let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await else {
+            panic!("expected session/resume request");
+        };
+        assert_eq!(method, "session/resume");
+        server
+            .send_response(
+                id,
+                Ok(json!({
+                    "sessionId": "sess-recovery",
+                    "_meta": {"peri.recovery": {
+                        "status": "failed",
+                        "enteredThreadId": "root",
+                        "recovered": [],
+                        "reused": [],
+                        "skipped": [],
+                        "failures": [],
+                        "executionBlocked": true,
+                        "error": {
+                            "threadId": "root",
+                            "kind": "corrupt",
+                            "detail": "secret storage detail",
+                            "executionBlocked": true
+                        }
+                    }}
+                })),
+            )
+            .await
+            .unwrap();
+    });
+    let (_terminal_tx, terminal) = watch::channel(false);
+    let child = super::AcpChild {
+        client: std::sync::Arc::new(client),
+        host: tokio::sync::Mutex::new(None),
+        reader: tokio::sync::Mutex::new(None),
+        recovery_terminal: Some(terminal),
+        retry_recovery: tokio::sync::Mutex::new(true),
+        shutdown: tokio::sync::Mutex::new(None),
+        session_id: "sess-recovery".to_owned(),
+        cwd: "/tmp".to_owned(),
+        session_resources: None,
+        cancel_gates: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
+    };
+    let wait = child.wait_for_recovery().await.expect("classified");
+    assert_eq!(
+        wait,
+        super::RecoveryWait::Failed {
+            reason: "execution_blocked:corrupt".to_owned()
+        }
+    );
+    assert!(!format!("{wait:?}").contains("secret storage detail"));
+    responder.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_for_recovery_retry_keeps_waiting_when_root_is_recovered() {
+    use peri_acp::transport::mpsc::mpsc_transport_pair;
+    use peri_acp::transport::types::IncomingMessage;
+    use peri_acp::transport::AcpTransport as _;
+    use serde_json::json;
+    use tokio::sync::watch;
+
+    let (client, server) = mpsc_transport_pair();
+    let (terminal_tx, terminal) = watch::channel(false);
+    let responder = tokio::spawn(async move {
+        let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await else {
+            panic!("expected session/resume request");
+        };
+        assert_eq!(method, "session/resume");
+        server
+            .send_response(
+                id,
+                Ok(json!({
+                    "sessionId": "sess-recovery",
+                    "_meta": {"peri.recovery": {
+                        "status": "ok",
+                        "rootThreadId": "sess-recovery",
+                        "enteredThreadId": "sess-recovery",
+                        "recovered": ["sess-recovery"],
+                        "reused": [],
+                        "skipped": [],
+                        "failures": [],
+                        "executionBlocked": false
+                    }}
+                })),
+            )
+            .await
+            .unwrap();
+        terminal_tx.send(true).unwrap();
+    });
+    let child = super::AcpChild {
+        client: std::sync::Arc::new(client),
+        host: tokio::sync::Mutex::new(None),
+        reader: tokio::sync::Mutex::new(None),
+        recovery_terminal: Some(terminal),
+        retry_recovery: tokio::sync::Mutex::new(true),
+        shutdown: tokio::sync::Mutex::new(None),
+        session_id: "sess-recovery".to_owned(),
+        cwd: "/tmp".to_owned(),
+        session_resources: None,
+        cancel_gates: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
+    };
+    assert_eq!(
+        child.wait_for_recovery().await.expect("recovered"),
+        super::RecoveryWait::Ready
+    );
+    responder.await.unwrap();
+}
+
+#[test]
+fn dedicated_recovery_with_a_waiting_turn_is_blocked() {
+    use peri_acp_types::recovery::{RecoveryView, RecoveryViewStatus};
+
+    use super::host_open::classify_attach_recovery;
+    use super::recovery_result::RecoveryVerdict;
+
+    let recovered = RecoveryView {
+        status: RecoveryViewStatus::Ok,
+        root_thread_id: Some("root".to_owned()),
+        entered_thread_id: "root".to_owned(),
+        recovered: vec!["root".to_owned()],
+        reused: Vec::new(),
+        skipped: Vec::new(),
+        failures: Vec::new(),
+        error: None,
+        execution_blocked: false,
+    };
+    assert_eq!(
+        classify_attach_recovery(false, Some(&recovered), "root", true),
+        RecoveryVerdict::Recovered
+    );
+    let blocked = classify_attach_recovery(true, Some(&recovered), "root", true);
+    assert_eq!(
+        blocked,
+        RecoveryVerdict::Failed {
+            reason: "execution_blocked:unsupported".to_owned(),
+            blocked: true,
+        }
+    );
+    assert!(blocked.blocked());
+    assert_eq!(
+        classify_attach_recovery(true, None, "root", true),
+        RecoveryVerdict::Failed {
+            reason: "execution_blocked:unsupported".to_owned(),
+            blocked: true,
+        }
+    );
+    // No waiting Turn: a fresh dedicated attach keeps its normal classification.
+    assert_eq!(
+        classify_attach_recovery(true, None, "root", false),
+        RecoveryVerdict::NoRootWork
+    );
 }

@@ -534,13 +534,23 @@ async fn vault_routes_require_bearer_beta_and_contract() {
         Method::GET,
         "/v1/vaults",
         Body::empty(),
-        &[AUTH, BETA, ("x-peri-swarm-expect", "2")],
+        &[AUTH, BETA, ("x-peri-swarm-expect", "1")],
     )
     .await;
     assert_eq!(contract.status, StatusCode::CONFLICT);
     assert_eq!(contract.error_code(), "unsupported_contract");
     assert!(!contract.text.contains("received"));
-    assert!(!contract.text.contains("2"));
+    assert!(!contract.text.contains("1"));
+
+    let current = send(
+        &harness.router,
+        Method::GET,
+        "/v1/vaults",
+        Body::empty(),
+        &[AUTH, BETA, ("x-peri-swarm-expect", "2")],
+    )
+    .await;
+    assert_eq!(current.status, StatusCode::OK, "{}", current.text);
 
     // 旧 Agents 请求的 beta 缺省行为不变。
     let legacy = send(

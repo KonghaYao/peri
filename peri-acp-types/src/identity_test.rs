@@ -176,7 +176,7 @@ fn test_event_envelope_construction() {
     );
     assert_eq!(env.session_id, "session-1");
     assert_eq!(env.session_epoch, SessionEpoch::initial());
-    assert_eq!(env.turn_id, "turn-7");
+    assert_eq!(env.attempt_id, "turn-7");
     assert_eq!(env.agent_id, "agent-9");
     assert_eq!(env.session_seq, SessionSeq::initial());
     assert_eq!(env.delivery_class, EventDeliveryClass::Critical);
@@ -201,28 +201,33 @@ fn test_event_envelope_serde_roundtrip() {
     let json = serde_json::to_string(&env).unwrap();
     let back: EventEnvelope = serde_json::from_str(&json).unwrap();
     assert_eq!(back, env);
-    assert_eq!(back.turn_id, "turn-7");
+    assert_eq!(back.attempt_id, "turn-7");
     assert_eq!(back.agent_id, "agent-9");
     assert_eq!(back.session_seq.get(), 2);
     assert_eq!(back.delivery_class, EventDeliveryClass::Broadcast);
     assert_eq!(back.message_id.as_deref(), Some("msg-1"));
 }
 
-/// 去重键 (session_id, turn_id, session_seq) 完整性：三元素全部可在 envelope 上取到。
+/// 去重键使用执行身份，不使用 D1 的 legacy correlation 字段。
 #[test]
 fn test_event_envelope_dedup_key_available() {
+    let identity = AttemptIdentity::new("s", SessionEpoch::initial(), "legacy", AttemptId::new());
     let env = EventEnvelope::new(
-        "s",
-        SessionEpoch::initial(),
-        "t",
+        &identity.session_id,
+        identity.session_epoch,
+        identity.attempt_id.as_str(),
         "a",
         SessionSeq::initial(),
         EventDeliveryClass::Critical,
     );
-    let key = (&env.session_id, &env.turn_id, env.session_seq);
+    let key = (&env.session_id, &env.attempt_id, env.session_seq);
     assert_eq!(key.0, "s");
-    assert_eq!(key.1, "t");
+    assert_eq!(key.1, identity.attempt_id.as_str());
+    assert_ne!(key.1, &identity.turn_id);
     assert_eq!(key.2, SessionSeq::initial());
+    let wire = serde_json::to_value(env).unwrap();
+    assert_eq!(wire["attempt_id"], identity.attempt_id.as_str());
+    assert!(wire.get(["turn", "id"].join("_")).is_none());
 }
 
 // ── CancelRequest：§9 cancel 契约（三元组定位 + clear_queue + policy） ───────

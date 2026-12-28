@@ -18,7 +18,7 @@
 //! 3. **`PERI_MCP_BUILTIN=off`**（A2）：两实例的工具既不在首个请求、也不在 ToolSearch
 //!    摘要；**不是**回退到 middleware 旧实现（提供面已删除），且用户 MCP 不受影响。
 //! 4. **启动 fatal 的用户可见投影**：模型 0 次调用、`ExecutionFailureKind::Internal`、
-//!    ACP `-32000` + `data.kind = internal`、`TurnEnded(Error)`。
+//!    ACP `-32000` + `data.kind = internal`、`AttemptEnded(Error)`。
 //! 5. **契约 6 BLOCKED 缺口复证**（A10/R19）：被提升为 direct 的工具走完整审批链，
 //!    批准后 wire 上恰好一条 `tools/call`（`params.name` 为**裸名**），拒绝后 **0** 条。
 //! 6. **关闭态差分**（acceptance §7 第 9 条的运行时证伪面 / §4 关闭面矩阵第 3、4 面）：
@@ -40,8 +40,8 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use peri_acp_types::builtin_mcp;
+use peri_acp_types::event::AttemptStatus;
 use peri_acp_types::event::ExecutorEvent;
-use peri_acp_types::event::TurnStatus;
 use peri_acp_types::interaction::ApprovalDecision;
 use peri_acp_types::interaction::InteractionContext;
 use peri_acp_types::interaction::InteractionResponse;
@@ -779,7 +779,7 @@ async fn builtin_injection_off_removes_capabilities_without_fallback() {
 /// 启动期 system 依赖不满足的 fatal 投影：在**两个 builtin 实例已连上**的前提下，
 /// 用户声明的 system MCP 缺必需工具仍必须 fatal ——
 /// 模型 0 次调用、`ExecutionFailureKind::Internal`、ACP `-32000` + `data.kind=internal`、
-/// `TurnEnded(Error)` 恰好一次。builtin 注入不得掩盖或改写该路径。
+/// `AttemptEnded(Error)` 恰好一次。builtin 注入不得掩盖或改写该路径。
 #[cfg(not(windows))]
 #[tokio::test]
 #[serial]
@@ -839,15 +839,15 @@ async fn system_dependency_failure_is_fatal_even_with_builtin_instances_live() {
     let operations = sink.operations();
     let ended: Vec<&String> = operations
         .iter()
-        .filter(|operation| operation.contains("\"turn_ended\""))
+        .filter(|operation| operation.contains("\"attempt_ended\""))
         .collect();
     assert_eq!(ended.len(), 1, "terminal 事件必须唯一");
     let turn_end: ExecutorEvent = serde_json::from_str(ended[0]).expect("terminal 事件必须可解析");
     assert!(
         matches!(
             turn_end,
-            ExecutorEvent::TurnEnded {
-                status: TurnStatus::Error,
+            ExecutorEvent::AttemptEnded {
+                status: AttemptStatus::Error,
                 ..
             }
         ),

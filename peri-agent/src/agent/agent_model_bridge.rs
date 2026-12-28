@@ -517,9 +517,9 @@ impl AgentModelBridge {
                             return Err(AgentError::Interrupted);
                         }
                         // v2 直发（v1 ExecutorEvent 流式中间态已退役）：TextChunk 是
-                        // 渲染层事件，身份（turn_id/agent_id）来自 StreamingContext。
+                        // 渲染层事件，身份（attempt_id/agent_id）来自 StreamingContext。
                         context.event_bus.emit_render(RenderEvent::TextChunk {
-                            turn_id: context.turn_id,
+                            attempt_id: context.attempt_id.clone(),
                             agent_id: context.agent_id,
                             message_id,
                             chunk: text,
@@ -539,7 +539,7 @@ impl AgentModelBridge {
                         // Langfuse/tracer 消费）。主 agent 无 source_agent_id（None）；
                         // subagent 场景的 source_agent_id 由 forwarder 注入。
                         context.event_bus.emit_render(RenderEvent::ThinkingChunk {
-                            turn_id: context.turn_id,
+                            attempt_id: context.attempt_id.clone(),
                             agent_id: context.agent_id,
                             message_id,
                             chunk: text.clone(),
@@ -547,7 +547,7 @@ impl AgentModelBridge {
                         context
                             .event_bus
                             .emit_observe(ObserveEvent::AiReasoningChunk {
-                                turn_id: context.turn_id,
+                                attempt_id: context.attempt_id.clone(),
                                 agent_id: context.agent_id,
                                 text,
                                 source_agent_id: None,
@@ -567,7 +567,7 @@ impl AgentModelBridge {
                                 }
                                 active_tool = Some((id.clone(), name.clone()));
                                 context.event_bus.emit_render(RenderEvent::ToolStarted {
-                                    turn_id: context.turn_id,
+                                    attempt_id: context.attempt_id.clone(),
                                     agent_id: context.agent_id,
                                     tool_call_id: id.clone(),
                                     name: name.clone(),
@@ -595,7 +595,7 @@ impl AgentModelBridge {
                         {
                             context.event_bus.emit_render(RenderEvent::ToolEnded {
                                 images: Vec::new(),
-                                turn_id: context.turn_id,
+                                attempt_id: context.attempt_id.clone(),
                                 agent_id: context.agent_id,
                                 tool_call_id: tool_call_id.clone(),
                                 name: name.clone(),
@@ -627,7 +627,7 @@ impl AgentModelBridge {
                             attempts,
                             max_attempts,
                             self.session_id.as_deref(),
-                            streaming.as_ref().map(|context| context.turn_id),
+                            streaming.as_ref().map(|context| context.attempt_id.clone()),
                         );
                     }
                     // 正文为空（只收到思考或半截工具）时不制造 assistant 消息：空
@@ -655,7 +655,7 @@ impl AgentModelBridge {
                     {
                         context.event_bus.emit_render(RenderEvent::ToolEnded {
                             images: Vec::new(),
-                            turn_id: context.turn_id,
+                            attempt_id: context.attempt_id.clone(),
                             agent_id: context.agent_id,
                             tool_call_id: tool_call_id.clone(),
                             name: name.clone(),

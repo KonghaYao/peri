@@ -187,9 +187,25 @@ async fn exercise_interrupted_entry(durable_work: bool) {
         1,
         "concurrent retries must open exactly one turn"
     );
-    let failed = next.get_turn(&logical, &old_turn).await.unwrap();
-    assert_eq!(failed.status, "failed");
-    assert_eq!(failed.error.unwrap()["code"], json!("internal_error"));
+    let old = next.get_turn(&logical, &old_turn).await.unwrap();
+    let old_terminal = if durable_work {
+        assert_eq!(
+            old.status, "completed",
+            "D4: the recovery continuation belongs to the original turn"
+        );
+        assert!(old.completed_at.is_some());
+        assert_eq!(old.error, None);
+        "completed"
+    } else {
+        assert_eq!(old.status, "failed");
+        let error = old.error.unwrap();
+        assert_eq!(error["code"], json!("internal_error"));
+        assert_eq!(
+            error["message"],
+            json!("session recovery failed: no_recoverable_root")
+        );
+        "failed"
+    };
     assert_eq!(
         stub.main_calls(),
         usize::from(durable_work),
@@ -206,7 +222,7 @@ async fn exercise_interrupted_entry(durable_work: bool) {
         .await
         .expect("a queued turn")
         .expect("the fresh prompt runs");
-    // _peri/turn 可能先于终态通知返回，终态从调用方看是异步的；与既有
+    // _peri/attempt 可能先于终态通知返回，终态从调用方看是异步的；与既有
     // `wait_turn` 契约一致，等待 completed 落盘后再断言。
     wait_turn(&next, &logical, &new_id, "completed").await;
     assert_eq!(stub.main_calls(), usize::from(durable_work) + 1);
@@ -218,7 +234,7 @@ async fn exercise_interrupted_entry(durable_work: bool) {
         assert_eq!(
             replay_terminals(&next, &logical, cursor).await,
             vec![
-                (old_turn.clone(), "failed".into()),
+                (old_turn.clone(), old_terminal.into()),
                 (new_id.clone(), "completed".into()),
             ]
         );

@@ -292,17 +292,17 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
         // 显式穷尽（`2026-07-25-event-identity-diverges-across-dual-delivery-paths.md`）：
         // 每个 ExecutorEvent 变体必须显式列出，新增变体无法静默落入 wildcard 丢弃分支。
         // 这些变体或经 peri/agent_event DTO 通道送达 TUI（SubagentStarted/Stopped、
-        // CompactCompleted、AgentExecutionFailed、RewindCompleted、TurnSuspended 等，
+        // CompactCompleted、AgentExecutionFailed、RewindCompleted、AttemptSuspended 等，
         // 见 event_sink.rs），或为 Langfuse/tracer-only（Stage*、
-        // TurnStarted/Ended、LlmCallStart/RequestPayload、BudgetThresholdHit 等）。
+        // AttemptStarted/Ended、LlmCallStart/RequestPayload、BudgetThresholdHit 等）。
         ExecutorEvent::StateSnapshot(_)
         | ExecutorEvent::UserInputQueueChanged(_)
         | ExecutorEvent::UserInputRunStarted { .. }
         | ExecutorEvent::UserInputDelivered { .. }
-        | ExecutorEvent::TurnCommitted { .. }
+        | ExecutorEvent::StepCommitted { .. }
         | ExecutorEvent::StateSnapshotMeta { .. }
         | ExecutorEvent::GoalSnapshot { .. }
-        | ExecutorEvent::TurnSuspended { .. }
+        | ExecutorEvent::AttemptSuspended { .. }
         | ExecutorEvent::LlmCallStart { .. }
         | ExecutorEvent::LlmRequestPayload { .. }
         | ExecutorEvent::ContextWarning { .. }
@@ -318,8 +318,8 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
         | ExecutorEvent::BgToolStep { .. }
         | ExecutorEvent::WorkflowProgress(_)
         | ExecutorEvent::SessionStarted { .. }
-        | ExecutorEvent::TurnStarted { .. }
-        | ExecutorEvent::TurnEnded { .. }
+        | ExecutorEvent::AttemptStarted { .. }
+        | ExecutorEvent::AttemptEnded { .. }
         | ExecutorEvent::MiddlewareStarted { .. }
         | ExecutorEvent::MiddlewareEnded { .. }
         | ExecutorEvent::BudgetThresholdHit { .. }

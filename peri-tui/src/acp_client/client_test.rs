@@ -248,7 +248,7 @@ async fn test_prompt_with_response_preserves_stop_reason() {
         else {
             panic!("应收到 prompt 请求");
         };
-        assert_eq!(method, "_peri/turn");
+        assert_eq!(method, "_peri/attempt");
         server_transport
             .send_response(id, Ok(json!({"stopReason": "max_tokens"})))
             .await
@@ -282,7 +282,7 @@ async fn test_prompt_with_response_rejects_missing_stop_reason_and_releases_leas
             else {
                 panic!("应收到 prompt 请求");
             };
-            assert_eq!(method, "_peri/turn");
+            assert_eq!(method, "_peri/attempt");
             server_transport
                 .send_response(id, Ok(response))
                 .await
@@ -294,7 +294,7 @@ async fn test_prompt_with_response_rejects_missing_stop_reason_and_releases_leas
         .prompt_with_response(&content, None)
         .await
         .expect_err("prompt with response rejects missing stop reason and releases lease: the invalid fixture must be rejected");
-    assert!(error.to_string().contains("invalid _peri/turn response"));
+    assert!(error.to_string().contains("invalid _peri/attempt response"));
     let response = client.prompt_with_response(&content, None).await.expect("prompt with response rejects missing stop reason and releases lease: fixture task and request must complete successfully");
     assert_eq!(
         response.stop_reason,
@@ -304,7 +304,7 @@ async fn test_prompt_with_response_rejects_missing_stop_reason_and_releases_leas
     client.close();
 }
 
-/// [上传式附件回归] 图片块必须原样进入 `_peri/turn` 的 `message.content`。
+/// [上传式附件回归] 图片块必须原样进入 `_peri/attempt` 的 `message.content`。
 ///
 /// TUI 的剪贴板图片不再落盘、不再经 `@image <path>` 文本，全部依赖这条 wire
 /// 形态上行；任何把 content 降级为字符串（或丢弃 block）的改动都会在此失败。
@@ -327,7 +327,7 @@ async fn test_prompt_carries_image_blocks_on_the_wire() {
         else {
             panic!("应收到 prompt 请求");
         };
-        assert_eq!(method, "_peri/turn");
+        assert_eq!(method, "_peri/attempt");
         let wire = params
             .pointer("/message/content")
             .expect("message.content 必须存在于 wire 参数");

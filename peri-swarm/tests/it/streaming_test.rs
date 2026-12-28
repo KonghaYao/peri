@@ -237,7 +237,7 @@ async fn stream_create_subscribes_before_the_first_turn() {
             .expect("contract")
             .to_str()
             .expect("ascii"),
-        "1"
+        "2"
     );
 
     // The response returns before the first turn runs; wait for the turn's
@@ -640,7 +640,7 @@ async fn streaming_requires_authentication() {
             .expect("contract")
             .to_str()
             .expect("ascii"),
-        "1"
+        "2"
     );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await

@@ -11,9 +11,9 @@ use crate::agent::react::{ReactLLM, StreamingContext};
 use crate::agent::stages::StageContext;
 use crate::messages::BaseMessage;
 use crate::session::store::FrozenContext;
-use crate::session::turn::TurnId;
 use crate::session::Session;
 use async_trait::async_trait;
+use peri_acp_types::identity::AttemptId;
 use peri_model::Model;
 use peri_model::ModelCallContext;
 use peri_model::ModelCallParent;
@@ -137,7 +137,7 @@ impl Model for CaptureModel {
 fn streaming(call_context: ModelCallContext) -> StreamingContext {
     StreamingContext {
         event_bus: Arc::new(EventBus::new(Default::default()).0),
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: AgentId::new(),
         cancel: CancellationToken::new(),
         call_context: Some(call_context),
@@ -286,7 +286,7 @@ async fn scoped_model_preserves_complete_override_and_binds_identity_once() {
 fn reason_identity_uses_real_execution_and_requires_a_session_owner() {
     let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
     let mut ctx = StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     );
@@ -318,7 +318,7 @@ fn reason_identity_uses_real_execution_and_requires_a_session_owner() {
         .expect("the model call context fixture result is required for this assertion");
     assert_eq!(continuation.execution, first.execution);
     assert_ne!(continuation.call, first.call);
-    ctx.session.turn = Arc::new(session.start_turn());
+    ctx.session.turn = Arc::new(session.start_attempt());
     let next = ctx
         .model_call_context("reason", "reason:0".into())
         .expect("the model call context fixture result is required for this assertion");

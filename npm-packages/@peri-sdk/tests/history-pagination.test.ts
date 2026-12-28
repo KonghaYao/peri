@@ -94,7 +94,7 @@ class PagedTransport implements Transport {
 
   async request<T>(method: string, params?: unknown): Promise<T> {
     this.calls.push({ method, params });
-    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as T;
+    if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true, "peri.eventSchema": 2 } } } as T;
     if (method === "session/new") return { sessionId: SESSION } as T;
     if (method === "_peri/history/read") {
       const pending = deferred<unknown>();

@@ -79,11 +79,10 @@ async fn mini_startup_settles_running_sessions_and_open_turns() {
     let row = store.swarm_get_session(LOGICAL_ID).await.unwrap().unwrap();
     assert_eq!(row.state, SessionState::Idle);
     let turn = service.get_turn(&logical_id(), "turn_stale").await.unwrap();
-    assert_eq!(turn.status, "failed");
-    assert_eq!(
-        turn.error.as_ref().unwrap()["message"],
-        json!("the host exited before the turn reached a terminal")
-    );
+    assert_eq!(turn.status, "waiting");
+    assert_eq!(turn.started_at, Some(100));
+    assert_eq!(turn.completed_at, None);
+    assert_eq!(turn.error, None);
     assert_eq!(
         store
             .swarm_get_session("agent-running-only")
@@ -94,7 +93,7 @@ async fn mini_startup_settles_running_sessions_and_open_turns() {
         SessionState::Idle
     );
     let view = service.get_session(&logical_id()).await.unwrap();
-    assert_eq!(view.status, SessionStatus::Idle);
+    assert_eq!(view.status, SessionStatus::InProgress);
 }
 
 /// Graceful shutdown closes in-flight turns before the store goes away.
@@ -105,7 +104,7 @@ async fn shutdown_settles_the_inflight_turn() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    host_request(&fixture.server, "_peri/turn").await;
+    host_request(&fixture.server, "_peri/attempt").await;
 
     let reports = fixture
         .service
@@ -152,7 +151,7 @@ async fn shutdown_writes_a_retained_terminal_before_settling_as_host_exited() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    let (prompt, params) = host_request(&fixture.server, "_peri/turn").await;
+    let (prompt, params) = host_request(&fixture.server, "_peri/attempt").await;
     let request_id = params["requestId"]
         .as_str()
         .expect("prompt names its turn request")
@@ -203,4 +202,160 @@ async fn shutdown_writes_a_retained_terminal_before_settling_as_host_exited() {
         .unwrap()
         .unwrap();
     assert_eq!(session.state, SessionState::Idle);
+}
+
+#[tokio::test]
+async fn settle_interrupted_queued_fails_in_progress_waits_waiting_stays() {
+    let fixture = fixture(false).await;
+    for (turn_id, status, created_at, started_at) in [
+        ("turn_queued", TurnStatus::Queued, 10, None),
+        ("turn_in_progress", TurnStatus::InProgress, 20, Some(20)),
+        ("turn_waiting", TurnStatus::Waiting, 30, Some(30)),
+    ] {
+        fixture
+            .store
+            .swarm_upsert_turn(SwarmTurnRow {
+                logical_id: LOGICAL_ID.to_owned(),
+                turn_id: turn_id.to_owned(),
+                status,
+                created_at,
+                started_at,
+                completed_at: None,
+                error: None,
+                usage: Some(json!({ "input_tokens": 5 })),
+                subagent_id: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    fixture.log.settle_interrupted_turn().await.unwrap();
+
+    let queued = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, "turn_queued")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.status, TurnStatus::Failed);
+    assert!(queued.completed_at.is_some());
+    assert_eq!(
+        queued.error.unwrap()["message"],
+        "the turn was interrupted before it reached a terminal"
+    );
+    for (turn_id, started_at) in [("turn_in_progress", 20), ("turn_waiting", 30)] {
+        let row = fixture
+            .store
+            .swarm_get_turn(LOGICAL_ID, turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, TurnStatus::Waiting, "{turn_id}");
+        assert_eq!(row.started_at, Some(started_at), "{turn_id}");
+        assert_eq!(row.completed_at, None, "{turn_id}");
+        assert_eq!(row.error, None, "{turn_id}");
+        assert_eq!(row.usage.unwrap()["input_tokens"], 5, "{turn_id}");
+    }
+}
+
+#[tokio::test]
+async fn ownerless_settlement_paths_do_not_fail_waiting() {
+    // reconcile_ownerless_turns: 无主 in_progress -> waiting，读侧投影 in_progress。
+    let reconcile_fixture = fixture(false).await;
+    reconcile_fixture
+        .store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: LOGICAL_ID.to_owned(),
+            turn_id: "turn_reconcile".to_owned(),
+            status: TurnStatus::InProgress,
+            created_at: 100,
+            started_at: Some(100),
+            completed_at: None,
+            error: None,
+            usage: None,
+            subagent_id: None,
+        })
+        .await
+        .unwrap();
+    let view = reconcile_fixture
+        .service
+        .get_session(&logical_id())
+        .await
+        .unwrap();
+    assert_eq!(view.status, SessionStatus::InProgress);
+    let turn = reconcile_fixture
+        .service
+        .get_turn(&logical_id(), "turn_reconcile")
+        .await
+        .unwrap();
+    assert_eq!(turn.status, "waiting");
+    assert_eq!(turn.started_at, Some(100));
+    assert_eq!(turn.completed_at, None);
+
+    // settle_ownerless_sessions (Mini 启动扫描) leaves waiting untouched.
+    let store = Arc::new(MemorySwarmStore::new());
+    let mut row = session_row(Vec::new());
+    row.state = SessionState::Running;
+    store.swarm_upsert_session(row).await.unwrap();
+    store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: LOGICAL_ID.to_owned(),
+            turn_id: "turn_startup_waiting".to_owned(),
+            status: TurnStatus::Waiting,
+            created_at: 100,
+            started_at: Some(100),
+            completed_at: None,
+            error: None,
+            usage: Some(json!({ "input_tokens": 3 })),
+            subagent_id: None,
+        })
+        .await
+        .unwrap();
+    super::super::settle_ownerless_sessions(store.as_ref(), None)
+        .await
+        .unwrap();
+    let waiting = store
+        .swarm_get_turn(LOGICAL_ID, "turn_startup_waiting")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.status, TurnStatus::Waiting);
+    assert_eq!(waiting.started_at, Some(100));
+    assert_eq!(waiting.completed_at, None);
+    assert_eq!(waiting.error, None);
+    assert_eq!(waiting.usage.unwrap()["input_tokens"], 3);
+    assert!(store.swarm_has_open_turn(LOGICAL_ID).await.unwrap());
+    assert_eq!(
+        store
+            .swarm_get_session(LOGICAL_ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Idle
+    );
+
+    // retirement / shutdown settlement keeps the waiting turn open.
+    let shutdown_fixture = fixture(false).await;
+    super::waiting_tests::open_waiting_turn(&shutdown_fixture, "req-w", "turn_shutdown_waiting")
+        .await;
+    let reports = shutdown_fixture
+        .service
+        .shutdown_all_and_settle(Duration::from_millis(50))
+        .await;
+    assert_eq!(reports.len(), 1);
+    let waiting = shutdown_fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, "turn_shutdown_waiting")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.status, TurnStatus::Waiting);
+    assert_eq!(waiting.completed_at, None);
+    assert_eq!(waiting.error, None);
+    assert!(shutdown_fixture
+        .store
+        .swarm_has_open_turn(LOGICAL_ID)
+        .await
+        .unwrap());
 }

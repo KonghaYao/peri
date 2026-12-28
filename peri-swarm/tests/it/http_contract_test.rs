@@ -7,10 +7,13 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, SSE_HEARTBEAT_MS_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::domain::{
-    InputState, ItemOrder, McpHeader, McpToolSpec, SessionState, SessionsWindow, TurnsWindow,
+    InputState, ItemOrder, McpHeader, McpToolSpec, SessionState, SessionsWindow, TurnStatus,
+    TurnsWindow,
 };
 use peri_swarm::http::{build_router, AppState};
-use peri_swarm::service::{InMemorySwarmService, ServiceConfig, SwarmService, TurnPolicy};
+use peri_swarm::service::{
+    InMemorySwarmService, ProductionSwarmService, ServiceConfig, SwarmService, TurnPolicy,
+};
 use peri_swarm::store::{
     InputPut, MemorySwarmStore, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
     SwarmItemRow, SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
@@ -175,7 +178,7 @@ async fn missing_or_wrong_bearer_is_401_with_contract_header() {
             .expect("contract")
             .to_str()
             .expect("ascii"),
-        "1"
+        "2"
     );
     assert_eq!(
         headers
@@ -222,11 +225,19 @@ async fn openai_beta_and_contract_headers_are_validated() {
         "/v1/agents/sessions",
         Some(body.clone()),
         Some(TOKEN),
-        &[("x-peri-swarm-expect", "2")],
+        &[("x-peri-swarm-expect", "1")],
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(value["error"]["code"], json!("unsupported_contract"));
+    assert_eq!(
+        value["error"]["details"],
+        json!({ "received": "1", "supported": "2" })
+    );
+    assert_eq!(
+        value["error"]["message"],
+        json!("x-peri-swarm-expect must be `2`")
+    );
 
     let (status, _, value) = send(
         &harness.router,
@@ -234,7 +245,7 @@ async fn openai_beta_and_contract_headers_are_validated() {
         "/v1/agents/sessions",
         Some(body),
         Some(TOKEN),
-        &[("openai-beta", "agents=v1"), ("x-peri-swarm-expect", "1")],
+        &[("openai-beta", "agents=v1"), ("x-peri-swarm-expect", "2")],
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{value}");
@@ -633,4 +644,132 @@ async fn session_status_projects_idle_in_progress_and_failed() {
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["state"], json!("failed"));
     assert_eq!(view["status"], json!("failed"));
+}
+
+#[tokio::test]
+async fn contract_two_serves_waiting_turn_semantics_without_expect_header() {
+    let store = Arc::new(MemorySwarmStore::new());
+    store
+        .swarm_upsert_session(SwarmSessionRow {
+            logical_id: "agent-waiting".to_owned(),
+            root_session_id: "0192f0c5-0000-7000-8000-0000000000b1".to_owned(),
+            actor_key: "agent/agent-waiting".to_owned(),
+            cwd: "/tmp".to_owned(),
+            state: SessionState::Idle,
+            model: None,
+            instructions: None,
+            mcp_tools: Vec::new(),
+            agent_id: "root".to_owned(),
+            agent: peri_swarm::domain::SessionAgentAttributes::default(),
+            environment: peri_swarm::domain::EnvironmentRef::none(),
+            metadata: Default::default(),
+            prompt_cache_options: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            last_activity_at: "2026-01-01T00:00:00Z".to_owned(),
+            last_item_seq: 0,
+        })
+        .await
+        .expect("session row");
+    store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: "agent-waiting".to_owned(),
+            turn_id: "turn_waiting".to_owned(),
+            status: TurnStatus::Waiting,
+            created_at: 100,
+            started_at: Some(100),
+            completed_at: None,
+            error: None,
+            usage: None,
+            subagent_id: None,
+        })
+        .await
+        .expect("waiting turn");
+    let commands = peri_swarm::actor::service::AcpSwarmService::new(
+        store.clone(),
+        peri_swarm::actor::service::ActorServiceConfig::cluster_closed(),
+    );
+    let service = ProductionSwarmService::with_commands(store.clone(), None, commands);
+    let (router, _workspace) = harness_with_service(Arc::new(service), 15_000);
+
+    // 不发 x-peri-swarm-expect 仍可调用，并观察到等待中的 Turn 语义。
+    let (status, headers, view) = send(
+        &router,
+        Method::GET,
+        "/v1/agents/sessions/agent-waiting",
+        None,
+        Some(TOKEN),
+        &[("openai-beta", "agents=v1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(headers["x-peri-swarm-contract"], "2");
+    assert_eq!(view["status"], json!("in_progress"));
+    assert_eq!(view["state"], json!("idle"));
+    assert_eq!(
+        view["turn"],
+        json!({ "requestId": Value::Null, "startedAt": Value::Null }),
+        "waiting has no live Attempt slot"
+    );
+
+    let (status, _, page) = send(
+        &router,
+        Method::GET,
+        "/v1/agents/sessions?limit=10",
+        None,
+        Some(TOKEN),
+        &[("openai-beta", "agents=v1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["data"][0]["status"], json!("in_progress"));
+
+    let (status, _, turn) = send(
+        &router,
+        Method::GET,
+        "/v1/agents/sessions/agent-waiting/turns/turn_waiting",
+        None,
+        Some(TOKEN),
+        &[("openai-beta", "agents=v1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["status"], json!("waiting"));
+    assert_eq!(turn["started_at"], json!(100));
+    assert_eq!(turn["completed_at"], Value::Null);
+    let mut keys: Vec<_> = turn
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "agent_id",
+            "completed_at",
+            "created_at",
+            "error",
+            "id",
+            "object",
+            "session_id",
+            "started_at",
+            "status",
+            "subagent_id",
+            "usage",
+        ],
+        "turns.retrieve does not expose Attempt or waiting metadata"
+    );
+
+    let (status, _, page) = send(
+        &router,
+        Method::GET,
+        "/v1/agents/sessions/agent-waiting/turns?limit=10",
+        None,
+        Some(TOKEN),
+        &[("openai-beta", "agents=v1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["data"], json!([turn]));
 }

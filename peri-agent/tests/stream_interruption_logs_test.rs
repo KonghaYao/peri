@@ -291,7 +291,7 @@ async fn run_log_script(
     let chain = MiddlewareChain::new();
     let (bus, _handles) = EventBus::new(Default::default());
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

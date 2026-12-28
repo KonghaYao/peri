@@ -12,6 +12,7 @@ use serde_json::json;
 /// 未回显一律 fail-closed。
 async fn negotiate_history_window(mut agent_capabilities: serde_json::Value) -> bool {
     agent_capabilities["_meta"]["peri.extensions"] = json!(true);
+    agent_capabilities["_meta"]["peri.eventSchema"] = json!(2);
     let (client_transport, server_transport) = mpsc_transport_pair();
     let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
     client.spawn_pump(notification_tx);
@@ -81,7 +82,7 @@ async fn local_disabled_beta_does_not_declare_history_window() {
             .send_response(
                 id,
                 Ok(json!({
-                    "protocolVersion": 2, "capabilities": {"_meta": {"peri.extensions":true, "peri.historyWindowV1": true}}
+                    "protocolVersion": 2, "capabilities": {"_meta": {"peri.extensions":true, "peri.eventSchema":2, "peri.historyWindowV1": true}}
                 })),
             )
             .await
@@ -138,7 +139,7 @@ async fn test_ui_capability_negotiation_keeps_legacy_oauth_contract() {
             "ui 命令明细须随协商上送"
         );
         server_transport
-            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true}}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true, "peri.eventSchema":2}}})))
             .await
             .expect("ui capability negotiation keeps legacy oauth contract: fixture task and request must complete successfully");
     });
@@ -191,7 +192,7 @@ async fn test_mcp_control_requires_server_true_and_resets_on_close() {
             server
                 .send_response(
                     id,
-                    Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.mcpControlV1":advertised}}})),
+                    Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.eventSchema":2, "peri.mcpControlV1":advertised}}})),
                 )
                 .await
                 .expect("mcp control requires server true and resets on close: fixture task and request must complete successfully");
@@ -227,7 +228,8 @@ async fn test_history_v2_declaration_requires_explicit_server_selection() {
         "notification": "_peri/history/changed",
         "limits": &limits,
     });
-    let response_meta = json!({"peri.extensions":true, "peri.history": server_capability});
+    let response_meta =
+        json!({"peri.extensions":true, "peri.eventSchema":2, "peri.history": server_capability});
 
     let (client_transport, server_transport) = mpsc_transport_pair();
     let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
@@ -291,7 +293,7 @@ async fn test_history_v2_declaration_requires_explicit_server_selection() {
         };
         assert_eq!(method, "initialize");
         server_transport
-            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true}}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true, "peri.eventSchema":2}}})))
             .await
             .unwrap();
     });
@@ -340,7 +342,7 @@ async fn non_v2_connection_resets_previous_negotiation_atoms() {
         default_items: 10,
         ..HistoryLimits::default()
     };
-    let response_meta = json!({"peri.extensions":true,
+    let response_meta = json!({"peri.extensions":true, "peri.eventSchema":2,
         "peri.history": {
             "version": 2,
             "selectedProfile": "windowed",
@@ -391,7 +393,7 @@ async fn non_v2_connection_resets_previous_negotiation_atoms() {
         };
         assert_eq!(method, "initialize");
         server_transport
-            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true}}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities": {"_meta":{"peri.extensions":true, "peri.eventSchema":2}}})))
             .await
             .unwrap();
     });
@@ -422,9 +424,9 @@ async fn non_v2_connection_resets_previous_negotiation_atoms() {
 #[tokio::test]
 async fn print_requires_v2_and_explicit_peri_extension_support() {
     for reply in [
-        json!({"protocolVersion":1,"capabilities":{"_meta":{"peri.extensions":true}}}),
+        json!({"protocolVersion":1,"capabilities":{"_meta":{"peri.extensions":true, "peri.eventSchema":2}}}),
         json!({"protocolVersion":2,"capabilities":{}}),
-        json!({"capabilities":{"_meta":{"peri.extensions":true}}}),
+        json!({"capabilities":{"_meta":{"peri.extensions":true, "peri.eventSchema":2}}}),
     ] {
         let (transport, server) = mpsc_transport_pair();
         let (client, tx, _) = AcpTuiClient::new(transport);

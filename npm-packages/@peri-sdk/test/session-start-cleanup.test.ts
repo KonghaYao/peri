@@ -38,7 +38,7 @@ class FakeTransport implements Transport {
   readonly startupError = new Error("input queue startup failed");
   failStartup = false;
   failInitialize = false;
-  initializeReply: unknown = { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } };
+  initializeReply: unknown = { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true, "peri.eventSchema": 2 } } };
   startupGate?: Promise<void>;
   loadResponse: unknown = {};
   loadEvents: JsonRpcNotification[] = [];
@@ -132,9 +132,9 @@ test("startup failure preserves the original cause, removes the listener and can
 
 test("session requires ACP v2 with Peri extensions before creating a session", async () => {
   for (const reply of [
-    { protocolVersion: 1, capabilities: { _meta: { "peri.extensions": true } } },
-    { protocolVersion: 2, capabilities: {} },
-    { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": false } } },
+    { protocolVersion: 1, capabilities: { _meta: { "peri.extensions": true, "peri.eventSchema": 2 } } },
+    { protocolVersion: 2, capabilities: { _meta: { "peri.eventSchema": 2 } } },
+    { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": false, "peri.eventSchema": 2 } } },
   ]) {
     const transport = new FakeTransport();
     transport.initializeReply = reply;
@@ -142,6 +142,23 @@ test("session requires ACP v2 with Peri extensions before creating a session", a
     await expect(session.start({ path: "/workspace" })).rejects.toMatchObject({
       stage: "initialize",
       message: expect.stringContaining(reply.protocolVersion === 2 ? "peri --setup" : "Unsupported ACP protocol"),
+    });
+    expect(transport.calls.map((call) => call.method)).toEqual(["initialize"]);
+    await session.cleanupStartup();
+  }
+});
+
+test("SDK 拒绝缺失或错误的事件 schema 回显，不创建会话", async () => {
+  for (const version of [undefined, 1, "2", null, 2.5]) {
+    const transport = new FakeTransport();
+    transport.initializeReply = { protocolVersion: 2, capabilities: { _meta: {
+      "peri.extensions": true,
+      ...(version === undefined ? {} : { "peri.eventSchema": version }),
+    } } };
+    const session = sessionFor(transport);
+    await expect(session.start({ path: "/workspace" })).rejects.toMatchObject({
+      stage: "initialize",
+      message: expect.stringContaining("unsupported_peri_event_schema; supported: [2]"),
     });
     expect(transport.calls.map((call) => call.method)).toEqual(["initialize"]);
     await session.cleanupStartup();
@@ -156,7 +173,7 @@ test("ACP v2 initialization and select option use the negotiated wire shapes", a
     protocolVersion: 2,
     info: { name: "peri-sdk", version: "0.0.0" },
     capabilities: {
-      _meta: expect.objectContaining({ "peri.extensions": true, "peri.userInputQueue": true }),
+      _meta: expect.objectContaining({ "peri.extensions": true, "peri.userInputQueue": true, "peri.eventSchema": 2 }),
       elicitation: { form: {}, url: {} },
     },
   });

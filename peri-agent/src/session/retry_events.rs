@@ -61,11 +61,11 @@ pub(crate) fn log_interruption(
     attempts: u32,
     max_attempts: u32,
     session_id: Option<&str>,
-    turn_id: Option<peri_acp_types::session::TurnId>,
+    attempt_id: Option<peri_acp_types::identity::AttemptId>,
 ) {
     tracing::warn!(
         session_id,
-        turn_id = ?turn_id,
+        attempt_id = ?attempt_id,
         provider = diagnostic.provider().unwrap_or("unknown"),
         request_id = diagnostic.request_id(),
         attempts,
@@ -93,7 +93,7 @@ pub struct RetryEventForwarder {
 
 struct RetryExecutionContext {
     session_id: String,
-    turn: std::sync::Weak<crate::session::TurnContext>,
+    turn: std::sync::Weak<crate::session::AttemptContext>,
 }
 
 impl RetryEventForwarder {
@@ -106,19 +106,19 @@ impl RetryEventForwarder {
         *self.handler.write() = handler;
     }
 
-    pub fn set_context(&self, session_id: &str, turn: &Arc<crate::session::TurnContext>) {
+    pub fn set_context(&self, session_id: &str, turn: &Arc<crate::session::AttemptContext>) {
         *self.context.write() = Some(RetryExecutionContext {
             session_id: session_id.to_owned(),
             turn: Arc::downgrade(turn),
         });
     }
 
-    fn log_context(&self) -> (Option<String>, Option<peri_acp_types::session::TurnId>) {
+    fn log_context(&self) -> (Option<String>, Option<peri_acp_types::identity::AttemptId>) {
         let context = self.context.read();
         match context.as_ref() {
             Some(context) => (
                 Some(context.session_id.clone()),
-                context.turn.upgrade().map(|turn| turn.turn_id()),
+                context.turn.upgrade().map(|turn| turn.attempt_id().clone()),
             ),
             None => (None, None),
         }
@@ -132,10 +132,10 @@ impl RetryEventForwarder {
 
 impl RetryObserver for RetryEventForwarder {
     fn on_retry(&self, observation: RetryObservation) {
-        let (session_id, turn_id) = self.log_context();
+        let (session_id, attempt_id) = self.log_context();
         tracing::warn!(
             session_id = session_id.as_deref(),
-            turn_id = ?turn_id,
+            attempt_id = ?attempt_id,
             attempt = observation.attempt(),
             max_attempts = observation.max_attempts(),
             delay_ms = observation.delay().as_millis() as u64,
@@ -152,14 +152,14 @@ impl RetryObserver for RetryEventForwarder {
         let Some(diagnostic) = observation.diagnostic() else {
             return false;
         };
-        let (session_id, turn_id) = self.log_context();
+        let (session_id, attempt_id) = self.log_context();
         // 日志不依赖 turn handler，池化模型暂未绑定 handler 时也不能静默。
         log_interruption(
             diagnostic,
             observation.attempt(),
             observation.max_attempts(),
             session_id.as_deref(),
-            turn_id,
+            attempt_id,
         );
         true
     }

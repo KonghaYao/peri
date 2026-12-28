@@ -1,7 +1,7 @@
 //! SessionConfig — 会话级可变配置
 //!
 //! 与 SessionStore 的不可变 frozen 数据相反，SessionConfig 在会话生命周期内可变。
-//! 通过 `Arc<SessionConfig>` 在 Session、Agent、TurnContext 之间共享。
+//! 通过 `Arc<SessionConfig>` 在 Session、Agent、AttemptContext 之间共享。
 //! 外部写入（用户切换权限模式、cancel），内部读取（循环检查）。
 
 use std::sync::Arc;

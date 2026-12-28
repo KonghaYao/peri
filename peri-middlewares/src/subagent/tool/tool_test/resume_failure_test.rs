@@ -121,7 +121,7 @@ async fn parent_completes_after_real_agent_resume_missing_thread() {
         MessageSource::UserInput,
         BaseMessage::human("resume the missing child and report back"),
     ));
-    let turn = parent.start_turn();
+    let turn = parent.start_attempt();
     let model = Arc::new(MissingThreadParent {
         requests: Mutex::new(Vec::new()),
     });

@@ -96,7 +96,7 @@ fn individual_peri_flags_do_not_negotiate_the_extension_surface() {
     let params = initialize_params(json!({
         "protocolVersion":2, "info":{"name":"client","version":"1"},
         "capabilities": {"_meta":{
-            "peri.history":{"versions":[2]}, "peri.agentEvent":true,
+            "peri.history":{"versions":[2]}, "peri.eventSchema":2,"peri.agentEvent":true,
             "peri.historyPagination":true, "other.example/cap":1
         }}
     }))
@@ -104,7 +104,7 @@ fn individual_peri_flags_do_not_negotiate_the_extension_surface() {
     assert_eq!(
         params["capabilities"]["_meta"],
         json!({
-            "other.example/cap":1,"peri.userInputQueue":true,"peri.replay":true
+            "other.example/cap":1,"peri.agentEvent":true,"peri.eventSchema":2,"peri.userInputQueue":true,"peri.replay":true
         })
     );
 }
@@ -115,8 +115,8 @@ fn extensions_negotiate_only_routes_supported_over_stdio() {
         "protocolVersion":2,"info":{"name":"sdk","version":"1"},
         "capabilities":{"_meta":{
             "peri.extensions":true, "peri.historyWindowV1":true, "peri.historyPagination":true,
-            "peri.agentActivity":true, "peri.oauth":true,"peri.mcpControlV1":true,
-            "peri.rewind":true, "peri.prediction":true, "peri.agentEvent":true,
+            "peri.eventSchema":2,"peri.agentActivity":true, "peri.oauth":true,"peri.mcpControlV1":true,
+            "peri.rewind":true, "peri.prediction":true,"peri.agentEvent":true,
             "peri.sessionWorkspaceV1":true,"peri.tokenStats":true,"peri.planEntryActiveForm":true,
             "peri.systemReminder":true,"peri.unstableEvent":true, "other/cap":1
         }}
@@ -125,8 +125,8 @@ fn extensions_negotiate_only_routes_supported_over_stdio() {
     assert_eq!(
         forwarded["capabilities"]["_meta"],
         json!({
-            "peri.extensions":true,"peri.userInputQueue":true,"peri.replay":true,
-            "peri.historyPagination":true,"peri.agentEvent":true,"peri.sessionWorkspaceV1":true,
+            "peri.extensions":true,"peri.eventSchema":2,"peri.userInputQueue":true,"peri.replay":true,
+            "peri.historyPagination":true,"peri.agentEvent":true,"peri.agentActivity":true,"peri.sessionWorkspaceV1":true,
             "peri.tokenStats":true,"peri.planEntryActiveForm":true,
             "peri.systemReminder":true,"peri.unstableEvent":true,"other/cap":1
         })

@@ -1,5 +1,7 @@
 # Peri TS SDK 代码索引
 
+> 更新：2026-12-27
+
 状态：现行实现。权威结构见 [Peri SDK Chat 架构](../design/44-sdk-chat.md)，使用说明见
 [SDK README](../../npm-packages/@peri-sdk/README.md)。本文只给入口与职责，不复制动态 inventory 或行号。
 
@@ -62,7 +64,8 @@
 | 职责 | 入口 | 行为 |
 | --- | --- | --- |
 | PeriInstance | `src/agent/peri-instance.ts` | 一次激活的 Session/运行后端/交互/队列/历史/载荷控制；剥离 Yjs，只输出事实 |
-| ACP v2 握手 | `src/agent/acp-handshake.ts` | 检查协议版本与 `capabilities._meta["peri.extensions"]` 回显，失败时停止启动 |
+| ACP v2 握手 | `src/agent/session.ts`、`src/agent/acp-handshake.ts` | 声明 `peri.eventSchema: 2`；`initializeAcpClient` 检查协议版本、事件 schema 与 `peri.extensions` 回显，失败时停止启动 |
+| 执行事件投影 | `src/state/protocol.ts`、`src/state/session-projection.ts` | 解析 `step_committed`、`attempt_suspended` 和 `runKind=continuation`；视图键 `suspendedTurnId` 的值取真实 `attempt_id` |
 | Session | `src/agent/session.ts`、`src/agent/session-close.ts` | `session/new` 与 `session/resume`、输入队列命令、`session/cancel`、有界 `session/close` |
 | 历史 | `src/state/history-browser.ts`、`src/state/history-merge.ts` | 绑定恢复回放的快照与游标，校验 `_peri/history/read` 响应，幂等合并消息与工具 |
 | 交互 | `src/agent/{interaction-broker,ask-user-question}.ts`、`src/contracts/interaction.ts` | 权限/elicitation/AskUserQuestion 的 ACP 反向请求与回答；turn 结束用安全默认收敛 |

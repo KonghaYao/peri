@@ -13,7 +13,7 @@ impl LangfuseTracer {
         failure: Option<&ExecutionFailure>,
         error_class: &str,
     ) {
-        let turn_id = self.trace_id.clone();
+        let trace_id = self.trace_id.clone();
         let error_out = failure
             .map(|failure| failure_output(failure, error_class))
             .unwrap_or_else(
@@ -24,8 +24,8 @@ impl LangfuseTracer {
             // 未采样时创建合成 Trace 和最小 agent-run parent，保证 ErrorTurn
             // 不引用不存在的 observation，且 parent 先于 child 入队。
             let trace_body = TraceBody {
-                id: Some(turn_id.clone()),
-                name: Some(format!("turn {}", turn_id)),
+                id: Some(trace_id.clone()),
+                name: Some(format!("turn {}", trace_id)),
                 user_id: self.user_id.clone(),
                 input: None,
                 output: Some(error_out.clone()),
@@ -51,19 +51,19 @@ impl LangfuseTracer {
             crate::langfuse::tracer::event_builder::try_add_or_warn_via_session(
                 &*self.session,
                 trace_event,
-                &turn_id,
+                &trace_id,
                 "ErrorTurn synthetic TraceCreate",
             );
             let parent_time = crate::langfuse::tracer::event_builder::now_rfc3339();
             let parent_body = ObservationBody {
                 id: Some(self.agent_observation_id.clone()),
-                trace_id: Some(turn_id.clone()),
+                trace_id: Some(trace_id.clone()),
                 r#type: ObservationType::Agent,
                 name: Some("agent-run-synthetic-error".to_string()),
                 start_time: Some(parent_time.clone()),
                 end_time: Some(parent_time.clone()),
                 output: Some(error_out.clone()),
-                parent_observation_id: Some(turn_id.clone()),
+                parent_observation_id: Some(trace_id.clone()),
                 session_id: Some(self.session_id.clone()),
                 version: Some(VERSION.to_string()),
                 ..Default::default()
@@ -76,7 +76,7 @@ impl LangfuseTracer {
                     body: parent_body,
                     metadata: None,
                 },
-                &turn_id,
+                &trace_id,
                 "ErrorTurn synthetic agent-run ObservationCreate",
             );
         }
@@ -85,7 +85,7 @@ impl LangfuseTracer {
         let error_span_id = crate::langfuse::tracer::event_builder::new_uuid();
         let event_body = EventBody {
             id: Some(error_span_id.clone()),
-            trace_id: Some(turn_id.clone()),
+            trace_id: Some(trace_id.clone()),
             name: Some("ErrorTurn".to_string()),
             start_time: Some(crate::langfuse::tracer::event_builder::now_rfc3339()),
             input: None,
@@ -93,7 +93,7 @@ impl LangfuseTracer {
             metadata: Some(serde_json::json!({
                 "is_synthetic": !sampled,
                 "was_sampled": sampled,
-                "turn_id": &turn_id,
+                "attempt_id": self.attempt_id.as_str(),
                 "error_class": error_class,
                 "error_schema_version": 3,
             })),

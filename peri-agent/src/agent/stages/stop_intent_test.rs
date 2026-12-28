@@ -6,7 +6,7 @@ use crate::agent::stages::context::StageContext;
 use crate::agent::stages::LoopResult;
 use crate::messages::BaseMessage;
 use crate::session::queue::{MessageSource, QueuedMessage};
-use crate::session::{FrozenContext, MessageKind, Session, TurnContext};
+use crate::session::{AttemptContext, FrozenContext, MessageKind, Session};
 use crate::tools::BaseTool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -49,7 +49,7 @@ fn stop_message(execution: peri_acp_types::session::ExecutionBinding) -> QueuedM
 
 fn context_with_turn(
     session: &Session,
-    turn: TurnContext,
+    turn: AttemptContext,
     calls: Arc<AtomicUsize>,
 ) -> StageContext {
     StageContext::builder(turn, session.transcript(), session.queue().clone())
@@ -69,7 +69,7 @@ fn new_session() -> Arc<Session> {
 #[tokio::test]
 async fn stop_intent_for_current_execution_returns_hook_stopped() {
     let session = new_session();
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     session
         .queue()
         .push_sync(stop_message(turn.execution_binding()));
@@ -89,7 +89,7 @@ async fn stop_intent_for_current_execution_returns_hook_stopped() {
 /// 旧执行的 Stop 在新执行中被抑制；新执行照常推理并正常结束。
 #[tokio::test]
 async fn stale_stop_intent_does_not_stop_new_execution() {
-    let stale = new_session().start_turn().execution_binding();
+    let stale = new_session().start_attempt().execution_binding();
     let session = new_session();
     session.queue().push_sync(stop_message(stale));
     session.queue().push_sync(QueuedMessage::prompt(
@@ -99,7 +99,7 @@ async fn stale_stop_intent_does_not_stop_new_execution() {
     let calls = Arc::new(AtomicUsize::new(0));
 
     let result = crate::agent::stages::run_react_loop(
-        context_with_turn(&session, session.start_turn(), calls.clone()),
+        context_with_turn(&session, session.start_attempt(), calls.clone()),
         10,
     )
     .await;
@@ -117,7 +117,7 @@ async fn stale_stop_intent_does_not_stop_new_execution() {
 #[tokio::test(start_paused = true)]
 async fn deadline_left_stop_intent_does_not_stop_resumed_execution() {
     let session = new_session();
-    let first_turn = session.start_turn();
+    let first_turn = session.start_attempt();
     session
         .queue()
         .push_sync(stop_message(first_turn.execution_binding()));
@@ -142,7 +142,7 @@ async fn deadline_left_stop_intent_does_not_stop_resumed_execution() {
         BaseMessage::human("resume after handoff"),
     ));
     let resumed = crate::agent::stages::run_react_loop(
-        context_with_turn(&session, session.start_turn(), calls.clone()),
+        context_with_turn(&session, session.start_attempt(), calls.clone()),
         10,
     )
     .await;
@@ -150,7 +150,7 @@ async fn deadline_left_stop_intent_does_not_stop_resumed_execution() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(session.queue().suppressed_messages().len(), 1);
 
-    let stop_turn = session.start_turn();
+    let stop_turn = session.start_attempt();
     session
         .queue()
         .push_sync(stop_message(stop_turn.execution_binding()));

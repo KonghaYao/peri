@@ -12,7 +12,7 @@ async fn test_run_react_loop_final_answer_at_iteration_limit_completes() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(CountingFinalAnswerLLM {
@@ -55,7 +55,7 @@ async fn test_run_react_loop_info_only_does_not_wake_model() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(CountingFinalAnswerLLM {
             calls: Arc::clone(&calls),
@@ -90,7 +90,7 @@ async fn mcp_info_is_visible_without_starting_a_model_iteration() {
     );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -137,7 +137,7 @@ async fn test_run_react_loop_defer_still_continues_to_model() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(CountingFinalAnswerLLM {
             calls: Arc::clone(&calls),
@@ -168,7 +168,7 @@ async fn test_run_react_loop_empty_queue_with_zero_budget_completes_in_receive()
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(CountingFinalAnswerLLM {
@@ -218,7 +218,7 @@ async fn test_run_react_loop_prompt_with_zero_budget_returns_max_iterations() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(CountingFinalAnswerLLM {
@@ -276,7 +276,7 @@ async fn test_run_react_loop_required_reason_beyond_limit_returns_max_iterations
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(OneToolCallLLM(Arc::clone(&llm_calls))))
@@ -340,7 +340,7 @@ async fn test_run_react_loop_idle_wake_does_not_consume_iteration_budget() {
         session.queue().clone(),
     )));
     let handle = inbox.handle();
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(CountingFinalAnswerLLM {

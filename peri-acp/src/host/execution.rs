@@ -4,8 +4,9 @@ use std::sync::Arc;
 use peri_acp_types::event::EventSink;
 use serde_json::Value;
 
-use super::AcpServerConfig;
-use crate::session::event_sink::TransportEventSink;
+use super::pending_continuation::PendingContinuationProbe;
+use super::{AcpServerConfig, PromptOrigin, SharedSessions};
+use crate::session::event_sink::{AttemptCompletion, RunKind, TransportEventSink};
 use crate::transport::types::AcpError;
 use crate::transport::AcpTransport;
 
@@ -47,7 +48,7 @@ pub(super) async fn approve_schedule(
     drop(runtime);
     let mailbox = super::user_input::ensure_mailbox(&request.session_id, cfg, transport).await?;
     let mut params = serde_json::json!({});
-    let notifications = ExecutionNotifications::from_params(&mut params)?;
+    let notifications = ExecutionNotifications::from_params(&mut params, PromptOrigin::Scheduled)?;
     let cancel = tokio_util::sync::CancellationToken::new();
     let (interaction_gate, host_request_seq, interaction_router) = {
         let mut sessions = sessions.lock().await;
@@ -120,9 +121,6 @@ pub(super) async fn approve_schedule(
         } else {
             "end_turn"
         };
-    notifications
-        .finish_early(&request.session_id, reason, cfg, transport)
-        .await;
     {
         let mut sessions = sessions.lock().await;
         if let Some(state) = sessions.get_mut(&request.session_id) {
@@ -130,17 +128,22 @@ pub(super) async fn approve_schedule(
             state.continuation_in_flight = false;
         }
     }
+    notifications
+        .finish_early(&request.session_id, reason, sessions, cfg, transport, None)
+        .await;
     result
 }
 
 pub(super) struct ExecutionNotifications {
     pub(super) request_id: String,
+    pub(super) attempt_id: peri_acp_types::identity::AttemptId,
+    pub(super) run_kind: RunKind,
     started: AtomicBool,
     terminal: AtomicBool,
 }
 
 impl ExecutionNotifications {
-    pub(super) fn from_params(params: &mut Value) -> Result<Self, AcpError> {
+    pub(super) fn from_params(params: &mut Value, origin: PromptOrigin) -> Result<Self, AcpError> {
         let params = params
             .as_object_mut()
             .ok_or_else(|| AcpError::new(-32602, "prompt params must be an object"))?;
@@ -153,6 +156,8 @@ impl ExecutionNotifications {
         params.insert("requestId".into(), Value::String(request_id.clone()));
         Ok(Self {
             request_id,
+            attempt_id: peri_acp_types::identity::AttemptId::new(),
+            run_kind: origin.run_kind(),
             started: AtomicBool::new(false),
             terminal: AtomicBool::new(false),
         })
@@ -166,27 +171,38 @@ impl ExecutionNotifications {
         transport: &Arc<dyn AcpTransport>,
     ) -> Result<(), AcpError> {
         TransportEventSink::new(Arc::clone(transport), cfg.session_manager.caps_registry())
-            .push_execution_started(session_id, generation.to_owned(), self.request_id.clone())
+            .push_execution_started(session_id, generation, &self.request_id, self.run_kind)
             .await?;
-        self.started.store(true, Ordering::Release);
+        self.mark_started();
         Ok(())
+    }
+
+    pub(super) fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
     }
 
     pub(super) fn mark_terminal(&self) {
         self.terminal.store(true, Ordering::Release);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_early(
         &self,
         session_id: &str,
         reason: &str,
+        sessions: &SharedSessions,
         cfg: &AcpServerConfig,
         transport: &Arc<dyn AcpTransport>,
-    ) {
-        if self.started.load(Ordering::Acquire) && !self.terminal.swap(true, Ordering::AcqRel) {
-            TransportEventSink::new(Arc::clone(transport), cfg.session_manager.caps_registry())
-                .push_done(session_id, reason, Some(&self.request_id))
-                .await;
+        completion: Option<AttemptCompletion>,
+    ) -> bool {
+        if !self.started.load(Ordering::Acquire) || self.terminal.swap(true, Ordering::AcqRel) {
+            return false;
         }
+        TransportEventSink::new(Arc::clone(transport), cfg.session_manager.caps_registry())
+            .with_completion(completion)
+            .with_pending_continuation(PendingContinuationProbe::new(sessions, cfg))
+            .push_done(session_id, reason, Some(&self.request_id))
+            .await;
+        true
     }
 }

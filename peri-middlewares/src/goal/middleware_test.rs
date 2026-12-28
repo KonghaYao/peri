@@ -76,7 +76,7 @@ async fn test_after_agent_background_tasks_suppress_and_resume_goal() {
                 None,
             );
             let ctx = StageContext::builder(
-                session.start_turn(),
+                session.start_attempt(),
                 session.transcript(),
                 session.queue().clone(),
             )
@@ -191,7 +191,7 @@ async fn test_coordinator_turn_wait_ignoring_agent_still_suppresses_goal_continu
         None,
     );
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

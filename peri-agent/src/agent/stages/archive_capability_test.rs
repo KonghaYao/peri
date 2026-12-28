@@ -80,7 +80,7 @@ async fn make_context(inherited: bool) -> (TestSession, StageContext) {
         )],
     )));
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

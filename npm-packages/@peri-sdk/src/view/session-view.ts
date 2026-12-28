@@ -122,6 +122,7 @@ export type SessionInfoView = {
     activeRequestId?: string;
     activeTurnInteractionStatus?: string;
     compactionStatus?: string;
+    /** 保留视图键名；值是挂起的 AttemptId。 */
     suspendedTurnId?: string;
     legacyIncomplete?: boolean;
     rewindRevision?: number;

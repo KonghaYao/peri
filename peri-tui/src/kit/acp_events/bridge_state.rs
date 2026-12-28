@@ -509,7 +509,7 @@ pub(crate) fn dispatch_for_bridge(
         } => subagent::handle_subagent_stopped(state, agent_id, result, *is_error),
 
         // ── §4.8 Agent Event Extensions ──
-        TurnCommitted { steps, .. } => turn::handle_turn_committed(state, *steps),
+        StepCommitted { steps, .. } => turn::handle_step_committed(state, *steps),
         CompactStarted => compact::handle_compact_started(state),
         CompactCompleted {
             summary,

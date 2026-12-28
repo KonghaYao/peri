@@ -32,7 +32,7 @@ fn context_with(middleware: impl Middleware + 'static) -> StageContext {
         None,
     );
     let mut ctx = StageContext::new(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     );

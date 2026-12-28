@@ -152,7 +152,7 @@ pub(super) async fn make_scenario(
         requests: Default::default(),
         order: order.clone(),
     });
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let summary = Arc::new(SummaryModel {
         failures,
         order: order.clone(),

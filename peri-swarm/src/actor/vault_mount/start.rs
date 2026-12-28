@@ -256,3 +256,191 @@ impl VaultHold {
         Self { run, _stop: stop }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    use super::super::{
+        VaultBridge, VaultBridgeError, VaultPermit, VaultReservation, VaultRun, VaultStart,
+    };
+    use super::{VaultHold, VaultLive};
+    use crate::vaults::model::{Mount, MountIdentity};
+    use crate::vaults::snapshot::{CredentialSpec, NetworkPlan, RunAdmission};
+
+    /// 记录 hold 续租与释放的专用测试桥；仅用于 VaultHold 生命周期断言。
+    struct TestBridge {
+        run: VaultRun,
+        renewals: Arc<AtomicUsize>,
+        releases: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl VaultBridge for TestBridge {
+        async fn validate(
+            &self,
+            _domains: Option<&[String]>,
+            _specs: &[CredentialSpec],
+        ) -> Result<NetworkPlan, VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn reserve(
+            &self,
+            _operation_id: Uuid,
+            _logical_id: &str,
+            _logical_env_id: &str,
+            _root_id: &str,
+        ) -> Result<VaultReservation, VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn reservation(
+            &self,
+            _logical_id: &str,
+            _repair: bool,
+        ) -> Result<Option<(Uuid, MountIdentity)>, VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn close_reservation(
+            &self,
+            _operation_id: Uuid,
+            _identity: &MountIdentity,
+        ) -> Result<(), VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn prepare(
+            &self,
+            _mount: &Mount,
+            _identity: &MountIdentity,
+            _operation_id: Uuid,
+            _plan: &NetworkPlan,
+            _specs: &[CredentialSpec],
+        ) -> Result<VaultPermit, VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn start(
+            &self,
+            _permit: &VaultPermit,
+            _payload: VaultStart<'_>,
+        ) -> Result<VaultRun, VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn status(&self, permit: &VaultPermit) -> Result<Option<VaultRun>, VaultBridgeError> {
+            Ok((permit == &self.run.permit).then(|| self.run.clone()))
+        }
+
+        async fn fence(
+            &self,
+            _mount: &Mount,
+            _identity: &MountIdentity,
+        ) -> Result<(), VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn close(
+            &self,
+            _mount: &Mount,
+            _identity: &MountIdentity,
+        ) -> Result<(), VaultBridgeError> {
+            Err(VaultBridgeError::Unavailable)
+        }
+
+        async fn hold(&self, _run: &VaultRun, _input_id: &str) -> Result<(), VaultBridgeError> {
+            Ok(())
+        }
+
+        async fn renew(&self, _run: &VaultRun, _input_id: &str) -> Result<(), VaultBridgeError> {
+            self.renewals.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn release(&self, _run: &VaultRun, _input_id: &str) -> Result<(), VaultBridgeError> {
+            self.releases.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    pub(crate) struct TestVault {
+        pub(crate) live: VaultLive,
+        pub(crate) mount: Mount,
+        pub(crate) identity: MountIdentity,
+        pub(crate) renewals: Arc<AtomicUsize>,
+        pub(crate) releases: Arc<AtomicUsize>,
+    }
+
+    impl TestVault {
+        pub(crate) fn new(logical_id: &str, root_session_id: &str, env_id: &str) -> Self {
+            let identity = MountIdentity {
+                root_session_id: root_session_id.to_owned(),
+                logical_env_id: env_id.to_owned(),
+                sandbox_id: format!("sbx-{env_id}"),
+                workspace_path: format!("/workspace/{env_id}"),
+            };
+            let mount = Mount {
+                logical_id: logical_id.to_owned(),
+                generation: 1,
+                vault_ids: Vec::new(),
+                allowed_domains: None,
+            };
+            let permit = VaultPermit {
+                mount: mount.clone(),
+                identity: identity.clone(),
+                operation_id: Uuid::now_v7(),
+                boot_id: "test-boot".to_owned(),
+                fence_epoch: 1,
+                wire_permit: None,
+            };
+            let run = VaultRun {
+                permit,
+                run_id: "test-run".to_owned(),
+            };
+            let renewals = Arc::new(AtomicUsize::new(0));
+            let releases = Arc::new(AtomicUsize::new(0));
+            let bridge: Arc<dyn VaultBridge> = Arc::new(TestBridge {
+                run: run.clone(),
+                renewals: Arc::clone(&renewals),
+                releases: Arc::clone(&releases),
+            });
+            let (lost, _) = watch::channel(false);
+            let live = VaultLive {
+                run,
+                admission: RunAdmission {
+                    mount: mount.clone(),
+                    identity: identity.clone(),
+                    pinned: Vec::new(),
+                },
+                bridge,
+                lost,
+            };
+            Self {
+                live,
+                mount,
+                identity,
+                renewals,
+                releases,
+            }
+        }
+
+        pub(crate) fn hold(&self, input_id: &str) -> Arc<VaultHold> {
+            Arc::new(VaultHold::start(self.live.clone(), input_id.to_owned()))
+        }
+
+        pub(crate) fn renewals(&self) -> usize {
+            self.renewals.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn releases(&self) -> usize {
+            self.releases.load(Ordering::SeqCst)
+        }
+    }
+}

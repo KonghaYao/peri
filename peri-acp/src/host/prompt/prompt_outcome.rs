@@ -56,11 +56,17 @@ pub(in crate::host) async fn run_prompt_with_outcome(
     transport: &Arc<dyn crate::transport::AcpTransport>,
     pool: Arc<parking_lot::Mutex<crate::session::agent_pool::AgentPool>>,
     cont_tx: Option<tokio::sync::mpsc::UnboundedSender<executor::ContinuationRequest>>,
-    continuation: bool,
+    origin: host::PromptOrigin,
     input_ticket: Option<host::user_input::UserInputRun>,
-    completion: Option<crate::session::event_sink::TurnCompletion>,
+    completion: Option<crate::session::event_sink::AttemptCompletion>,
 ) -> Result<PromptOutcome, AcpError> {
-    let notifications = host::execution::ExecutionNotifications::from_params(&mut params)?;
+    // 标准 session/prompt 的派发沿用邮箱准入，但不能向线缆报告为 session/input/*。
+    let wire_origin = match &input_ticket {
+        Some(run) if run.ticket.is_direct_prompt() => host::PromptOrigin::User,
+        _ => origin,
+    };
+    let notifications =
+        host::execution::ExecutionNotifications::from_params(&mut params, wire_origin)?;
     let session_id = host::extract_session_id(&params, "").to_owned();
     let attempt_activation = match deployment.session_manager.get_session(&session_id) {
         Some(runtime) => {
@@ -80,9 +86,9 @@ pub(in crate::host) async fn run_prompt_with_outcome(
         transport,
         pool,
         cont_tx,
-        continuation,
-        input_ticket,
-        completion,
+        !matches!(origin, host::PromptOrigin::User),
+        input_ticket.clone(),
+        completion.clone(),
         &notifications,
         attempt_activation.as_ref(),
     )
@@ -92,9 +98,21 @@ pub(in crate::host) async fn run_prompt_with_outcome(
             activation.record_failed_attempt(watermark.clone());
             activation.record_failed_result_watermark(*result_watermark);
         }
-        notifications
-            .finish_early(&session_id, "error", deployment, transport)
-            .await;
+        if notifications
+            .finish_early(
+                &session_id,
+                "error",
+                sessions,
+                deployment,
+                transport,
+                completion,
+            )
+            .await
+        {
+            if let Some(run) = &input_ticket {
+                run.mark_terminal_delivered();
+            }
+        }
     }
     result
 }

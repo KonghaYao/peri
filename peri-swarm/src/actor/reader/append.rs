@@ -28,12 +28,13 @@ impl ItemLog {
                 // Only a root assistant message is an official output. The
                 // turn must have actually started: recovered root text shares
                 // the stream shape but has no gateway turn to name.
-                let official_output = state.active.is_some()
+                let owned = state.owns_attempt_frames();
+                let official_output = owned
                     && state.turn_id.is_some()
                     && item.kind == ItemKind::Message
                     && item.source.is_root();
                 let turn_id = state.turn_id.clone();
-                if !state.streams.contains_key(&key) {
+                if !state.text_streams(owned).contains_key(&key) {
                     let order = state.stream_order;
                     state.stream_order = order.saturating_add(1);
                     let output_index = if official_output {
@@ -43,7 +44,7 @@ impl ItemLog {
                     } else {
                         None
                     };
-                    state.streams.insert(
+                    state.text_streams(owned).insert(
                         key.clone(),
                         MessageStream {
                             kind: item.kind,
@@ -57,7 +58,7 @@ impl ItemLog {
                     );
                 }
                 let stream = state
-                    .streams
+                    .text_streams(owned)
                     .get_mut(&key)
                     .expect("the stream was inserted above");
                 stream.text.push_str(&text);
@@ -394,7 +395,7 @@ impl ItemLog {
                 .collect();
             let write_progress = match progress {
                 ProgressWrite::Running => true,
-                ProgressWrite::WhileTurnOpen => self.state.lock().active.is_some(),
+                ProgressWrite::WhileTurnOpen => self.state.lock().owns_attempt_frames(),
             };
             let update = write_progress.then(|| SwarmSessionUpdate {
                 logical_id: self.logical_id.clone(),

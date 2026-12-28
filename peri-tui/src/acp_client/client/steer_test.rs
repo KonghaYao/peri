@@ -25,7 +25,7 @@ async fn test_user_input_capability_requires_explicit_server_support() {
         server_transport
             .send_response(
                 id,
-                Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.userInputQueue":true}}})),
+                Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.eventSchema":2, "peri.userInputQueue":true}}})),
             )
             .await
             .expect("user input capability requires explicit server support: fixture task and request must complete successfully");
@@ -52,7 +52,7 @@ async fn test_queue_capability_requires_echo() {
             panic!("应收到 initialize");
         };
         server_transport
-            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true}}})))
+            .send_response(id, Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.eventSchema":2}}})))
             .await
             .expect("queue capability requires echo: fixture task and request must complete successfully");
     });
@@ -83,6 +83,7 @@ async fn test_plugin_selection_capability_requires_explicit_server_echo() {
         ),
     ] {
         agent_meta["peri.extensions"] = json!(true);
+        agent_meta["peri.eventSchema"] = json!(2);
         let (client_transport, server_transport) = peri_acp::transport::mpsc::mpsc_transport_pair();
         let (client, notification_tx, _) = AcpTuiClient::new(client_transport);
         client.spawn_pump(notification_tx);
@@ -145,7 +146,7 @@ async fn test_prompt_in_session_writes_plugin_selections_wire_shape() {
         else {
             panic!("应收到 prompt");
         };
-        assert_eq!(method, "_peri/turn");
+        assert_eq!(method, "_peri/attempt");
         assert_eq!(
             params["pluginSelections"],
             json!([{"pluginId": "alpha"}, {"pluginId": "beta@market"}]),
@@ -234,7 +235,7 @@ async fn test_user_input_control_does_not_wait_for_long_prompt() {
     else {
         panic!("应收到 prompt");
     };
-    assert_eq!(method, "_peri/turn", "先保持现有 prompt 在途");
+    assert_eq!(method, "_peri/attempt", "先保持现有 prompt 在途");
     let server = tokio::spawn(async move {
         let IncomingMessage::Request { id, method, params } =
             server_transport.recv().await.expect("user input control does not wait for long prompt: fixture task and request must complete successfully")

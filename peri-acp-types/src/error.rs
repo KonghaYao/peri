@@ -137,8 +137,8 @@ pub enum AgentError {
     /// 借用某一轮的 turn 事实。
     ///
     /// 诊断字段：`entry` 点名拒绝的准入入口；`session_id` 是已知的会话身份
-    /// （`None` = 本次执行连会话身份都没有）。**没有 turn_id 字段**：无 turn 正是
-    /// 本错误陈述的事实，伪造一个 turn_id 会与语义矛盾。
+    /// （`None` = 本次执行连会话身份都没有）。**没有 attempt_id 字段**：无 Attempt 正是
+    /// 本错误陈述的事实，伪造一个 attempt_id 会与语义矛盾。
     #[error(
         "not available without an active model turn: entry={entry}, session_id={session_id:?}"
     )]

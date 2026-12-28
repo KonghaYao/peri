@@ -368,7 +368,7 @@ impl TurnJob {
                         request_id = %request_id,
                         stop_reason = ?reply.stop_reason,
                         pending_tasks = reply.pending_tasks,
-                        "_peri/turn replied; waiting for the turn terminal"
+                        "_peri/attempt replied; waiting for the turn terminal"
                     );
                     if !runtime
                         .log

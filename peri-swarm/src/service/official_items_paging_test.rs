@@ -353,6 +353,17 @@ impl crate::store::SwarmStore for CountingStore {
             .await
     }
 
+    async fn swarm_transition_turns(
+        &self,
+        logical_id: &str,
+        turn_id: Option<&str>,
+        transition: crate::store::TurnTransition,
+    ) -> Result<u64, crate::store::StoreError> {
+        self.inner
+            .swarm_transition_turns(logical_id, turn_id, transition)
+            .await
+    }
+
     async fn swarm_has_open_turn(
         &self,
         logical_id: &str,

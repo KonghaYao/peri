@@ -50,7 +50,7 @@ async fn create_and_get_return_only_the_public_vault_projection() {
     let harness = harness();
     let created = call(&harness.router, Method::POST, "/v1/vaults", None).await;
     assert_eq!(created.status, StatusCode::CREATED);
-    assert_eq!(created.header("x-peri-swarm-contract"), Some("1"));
+    assert_eq!(created.header("x-peri-swarm-contract"), Some("2"));
     assert_eq!(created.header("cache-control"), Some("no-store"));
     let vault = created.json.clone();
     assert!(id_of(&vault).starts_with("vault_"));

@@ -406,6 +406,29 @@ impl SwarmStateStore {
         rows.iter().map(decode_turn_usage).collect()
     }
 
+    pub(super) async fn transition_turns(
+        &self,
+        logical_id: &str,
+        turn_id: Option<&str>,
+        transition: crate::store::TurnTransition,
+    ) -> Result<u64, StoreError> {
+        let (from, to, completed_at, error) = transition.parts();
+        let error = error.map(|value| encode(value, "turn error")).transpose()?;
+        let result = within_budget(
+            "transition_turns",
+            sqlx::query(super::sql::TRANSITION_TURNS_SQL)
+                .bind(logical_id.to_owned())
+                .bind(turn_id.map(str::to_owned))
+                .bind(from.as_str())
+                .bind(to.as_str())
+                .bind(completed_at)
+                .bind(error)
+                .execute(self.pool()),
+        )
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub(super) async fn close_open_turns(
         &self,
         logical_id: &str,

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use peri_acp_types::command::PromptStopReason;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_acp_types::session::ExecutionFailure;
-use peri_acp_types::session::TurnTelemetryOutcome;
 use peri_acp_types::thread::AgentStatus;
 use peri_acp_types::workflow::AgentExecutionLimits;
 use peri_acp_types::workflow::AgentRunParams;
@@ -38,7 +38,7 @@ impl ProjectedResult {
     }
 
     #[must_use]
-    pub fn telemetry_outcome(&self) -> TurnTelemetryOutcome {
+    pub fn telemetry_outcome(&self) -> AttemptTelemetryOutcome {
         match &self.result {
             // scope 未结清时终态已按失败收口，中断不能再投影为取消。
             AgentRunResult::Dead {
@@ -46,16 +46,16 @@ impl ProjectedResult {
                 scope_close_incomplete,
                 ..
             } if !*scope_close_incomplete && reason.as_deref() == Some("interrupted") => {
-                TurnTelemetryOutcome::Stopped {
+                AttemptTelemetryOutcome::Stopped {
                     reason: PromptStopReason::Cancelled,
                 }
             }
-            AgentRunResult::Dead { .. } => TurnTelemetryOutcome::Failed {
+            AgentRunResult::Dead { .. } => AttemptTelemetryOutcome::Failed {
                 failure: Box::new(self.failure.clone().unwrap_or_else(|| {
                     ExecutionFailure::internal("Workflow agent execution failed")
                 })),
             },
-            _ => TurnTelemetryOutcome::Completed,
+            _ => AttemptTelemetryOutcome::Completed,
         }
     }
 }

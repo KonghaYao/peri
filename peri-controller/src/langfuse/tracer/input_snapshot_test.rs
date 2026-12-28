@@ -32,7 +32,7 @@ use langfuse_client::{
 };
 use parking_lot::Mutex;
 use peri_acp_types::command::PromptStopReason;
-use peri_acp_types::session::TurnTelemetryOutcome;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_agent::agent::events::Stage;
 use peri_agent::messages::BaseMessage;
 use peri_agent::tools::ToolDefinition;
@@ -401,7 +401,7 @@ async fn end_before_snapshot_ready_keeps_input() {
     );
     assert!(server.captured().is_empty(), "结束不得等待 IO 抢先发出请求");
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("flush task should finish");
 
@@ -448,7 +448,7 @@ async fn late_join_gate_is_budgeted() {
         None,
     );
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("flush task should finish");
 
@@ -484,7 +484,7 @@ async fn long_call_releases_telemetry_raw_arc_after_publish() {
         None,
     );
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("flush task should finish");
 
@@ -534,7 +534,7 @@ async fn spooled_big_input_keeps_end_event_bytes_exact() {
         None,
     );
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("flush task should finish");
 
@@ -582,7 +582,7 @@ async fn request_end_cancel_order_holds_for_parallel_generations() {
     tracer.on_llm_end("main", 1, "m", "p", "second done", None, None);
     tracer.on_llm_end("main", 0, "m", "p", "first done", None, None);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Stopped {
+        .on_turn_end(AttemptTelemetryOutcome::Stopped {
             reason: PromptStopReason::Cancelled,
         })
         .await
@@ -624,7 +624,7 @@ async fn cancel_keeps_terminal_once() {
     tracer.on_llm_start("main", 0, &messages, &tools);
     tracer.on_llm_request_payload("main", 0, Arc::new(raw.clone()));
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Stopped {
+        .on_turn_end(AttemptTelemetryOutcome::Stopped {
             reason: PromptStopReason::Cancelled,
         })
         .await
@@ -667,7 +667,7 @@ async fn rejected_freeze_never_reports_the_old_fallback() {
     );
     tracer.on_llm_end("main", 0, "m", "p", "done", None, None);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("flush task should finish");
 
@@ -747,7 +747,7 @@ async fn over_budget_freeze_is_rejected_without_truncation() {
     tracer.on_llm_start_snapshot("main", 0, Arc::clone(&messages), &tools);
     tracer.on_llm_end("main", 0, "m", "p", "done", None, None);
     tracer
-        .on_turn_end(TurnTelemetryOutcome::Completed)
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
         .await
         .expect("flush task should finish");
 

@@ -99,7 +99,7 @@ impl UserInputMailbox {
             .map(|item| item.input_id.clone())
             .collect();
         (self.emit)(StateEvent::UserInputQueueChanged {
-            turn_id: self.control_turn,
+            attempt_id: peri_acp_types::identity::AttemptId::absent(),
             agent_id: self.control_agent,
             snapshot,
         });

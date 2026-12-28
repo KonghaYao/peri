@@ -44,7 +44,8 @@ pub struct TransportEventSink {
     pub(super) transport: std::sync::Arc<dyn AcpTransport>,
     pub(super) caps_registry: Arc<DashMap<String, PeriCaps>>,
     title: Option<crate::host::session_title::SessionTitle>,
-    completion: Option<super::TurnCompletion>,
+    completion: Option<super::AttemptCompletion>,
+    pending_probe: Option<crate::host::pending_continuation::PendingContinuationProbe>,
     /// 宿主注入的 Full Compact 提交观察者；None 时保持纯事件转发。
     pub(super) compact_commit_observer: Option<Arc<dyn CompactCommitObserver>>,
     /// History V2 实时投递注册表（连接级）；缺省不附加历史事件序号。
@@ -55,44 +56,36 @@ impl TransportEventSink {
     pub(crate) async fn push_execution_started(
         &self,
         session_id: &str,
-        generation: String,
-        request_id: String,
-    ) -> Result<(), crate::transport::types::AcpError> {
-        if !self.caps_registry.contains_key(session_id) {
-            return Ok(());
-        }
-        self.push_running(session_id, &generation, &request_id, "execution")
-            .await
-    }
-
-    async fn push_running(
-        &self,
-        session_id: &str,
         generation: &str,
         request_id: &str,
-        kind: &str,
+        kind: super::RunKind,
     ) -> Result<(), crate::transport::types::AcpError> {
+        let Some(schema_two) = self
+            .caps_registry
+            .get(session_id)
+            .map(|caps| caps.uses_event_schema_two())
+        else {
+            return Ok(());
+        };
+        let mut payload = json!({
+            "sessionId": session_id,
+            "update": {"sessionUpdate":"state_update", "state":"running"},
+            "_meta": {"peri.requestId": request_id, "peri.generation": generation},
+        });
+        if schema_two {
+            payload["_meta"]["peri.runKind"] = json!(kind.as_str());
+        }
         self.transport
-            .send_notification(
-                "session/update",
-                json!({
-                    "sessionId": session_id,
-                    "update": {"sessionUpdate":"state_update", "state":"running"},
-                    "_meta": {
-                        "peri.runKind": kind,
-                        "peri.requestId": request_id,
-                        "peri.generation": generation,
-                    }
-                }),
-            )
+            .send_notification("session/update", payload)
             .await
     }
 
     pub(crate) async fn push_user_input_started(
         &self,
         session_id: &str,
-        generation: String,
-        request_id: String,
+        generation: &str,
+        request_id: &str,
+        kind: super::RunKind,
     ) -> Result<(), crate::transport::types::AcpError> {
         if !self
             .caps_registry
@@ -104,8 +97,16 @@ impl TransportEventSink {
                 "user input queue capability not negotiated",
             ));
         }
-        self.push_running(session_id, &generation, &request_id, "queued")
+        self.push_execution_started(session_id, generation, request_id, kind)
             .await
+    }
+
+    pub(crate) fn with_pending_continuation(
+        mut self,
+        probe: crate::host::pending_continuation::PendingContinuationProbe,
+    ) -> Self {
+        self.pending_probe = Some(probe);
+        self
     }
 
     #[must_use]
@@ -119,11 +120,12 @@ impl TransportEventSink {
             compact_commit_observer: None,
             title: None,
             completion: None,
+            pending_probe: None,
             live_delivery: None,
         }
     }
 
-    pub(crate) fn with_completion(mut self, completion: Option<super::TurnCompletion>) -> Self {
+    pub(crate) fn with_completion(mut self, completion: Option<super::AttemptCompletion>) -> Self {
         self.completion = completion;
         self
     }
@@ -305,11 +307,7 @@ impl EventSink for TransportEventSink {
             event,
             ExecutorEvent::UserInputQueueChanged(_) | ExecutorEvent::UserInputDelivered { .. }
         ) {
-            if self
-                .caps_registry
-                .get(session_id)
-                .is_some_and(|caps| caps.user_input_queue)
-            {
+            if caps.user_input_queue && caps.uses_event_schema_two() {
                 self.push_agent_event(session_id, original_event).await?;
             }
             return Ok(());
@@ -391,7 +389,7 @@ impl EventSink for TransportEventSink {
             }
         }
 
-        if caps.agent_activity {
+        if caps.agent_activity && caps.uses_event_schema_two() {
             if let Some(activity) = activity::map_agent_activity(event) {
                 if let Err(error) = self
                     .transport
@@ -413,7 +411,7 @@ impl EventSink for TransportEventSink {
         // 2. peri/agent_event — TUI 专用通知（Category ③）
         // SubagentStarted/SubagentStopped 等事件不产生 SessionUpdate，
         // 但必须通过 peri/agent_event 通道送达 TUI 以创建/销毁 SubAgentGroup 容器。
-        if caps.agent_event {
+        if caps.agent_event && caps.uses_event_schema_two() {
             self.push_agent_event(session_id, original_event).await?;
         }
         Ok(())
@@ -422,16 +420,30 @@ impl EventSink for TransportEventSink {
     // Foreground completion is a standard ACP state transition. Only the
     // correlation id is Peri-specific. Never resurrect a detached session.
     async fn push_done(&self, session_id: &str, stop_reason: &str, request_id: Option<&str>) {
-        if !self.caps_registry.contains_key(session_id) {
+        let Some(schema_two) = self
+            .caps_registry
+            .get(session_id)
+            .map(|caps| caps.uses_event_schema_two())
+        else {
             return;
-        }
+        };
         let mut payload = json!({"sessionId":session_id, "update":super::idle_update(stop_reason)});
         if let Some(id) = request_id {
             payload["_meta"] = json!({"peri.requestId":id});
         }
         if let Some(completion) = &self.completion {
-            *completion.0.lock() = Some(payload);
+            *completion.0.lock() = Some((payload, schema_two));
             return;
+        }
+        if schema_two {
+            let expected = match &self.pending_probe {
+                Some(probe) => probe.pending_continuation(session_id).await,
+                None => {
+                    tracing::warn!(%session_id, "未注入续跑探针，保守上报 pendingContinuation");
+                    true
+                }
+            };
+            super::set_pending_continuation(&mut payload, expected);
         }
         if let Err(error) = self
             .transport

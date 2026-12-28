@@ -296,6 +296,13 @@ impl UserInteractionBroker for NoopBroker {
 ///
 /// `pub(super)`：`host::mcp_v4_startup_tests` 复用同一装配面后按需注入 MCP pool。
 pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
+    make_session_context_with_controller(session_id).await.0
+}
+
+/// 同 [`make_session_context`]，并返回事件广播宿主供用例订阅事件 envelope。
+pub(super) async fn make_session_context_with_controller(
+    session_id: &str,
+) -> (SessionContext, Arc<peri_controller::Controller>) {
     // 事件广播宿主：发射端（EventPublisher 适配）与订阅端（subscribe 工厂）
     // 共享同一 Controller 实例，保持迁移前「publish/subscribe 同一广播」语义。
     // Controller 与历史持久化共享同一次打开的真实 SQLite 门面。
@@ -412,6 +419,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
     };
 
     let mut context = SessionContext {
+        attempt_id: peri_acp_types::identity::AttemptId::new(),
         cwd: "/tmp".to_string(),
         provider_name: "OpenAI:gpt-4o".to_string(),
         provider_model_name: "gpt-4o".to_string(),
@@ -447,7 +455,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
         )),
         // 订阅端与发射端必须共享同一 Controller 广播（迁移前 executor 内部
         // 直接 `controller.subscribe()`）；接 PendingSubscriber 会导致事件泵
-        // 收不到 TurnStarted/TurnEnded，破坏终态唯一断言。
+        // 收不到 AttemptStarted/AttemptEnded，破坏终态唯一断言。
         subscribe: {
             let controller = Arc::clone(&controller);
             Arc::new(move || {
@@ -474,7 +482,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
         frozen_fallback_builder: None,
     };
     execution_fixture::initialize_runtime(&mut context, Some(directory));
-    context
+    (context, controller)
 }
 
 /// 夹具的会话任务管理器登记：生产由 host 请求路径（`bind_session_tasks`，
@@ -621,7 +629,7 @@ fn make_gated_forwarder_launcher(
                         if let Some(exec) = peri_acp_types::event_v2::render_event_to_executor(event.clone()) {
                             on_event(
                                 peri_acp_types::runtime::UnstampedEvent::new(
-                                    event.turn_id().to_string(),
+                                    event.attempt_id().to_string(),
                                     event.agent_id().to_string(),
                                     None,
                                     peri_acp_types::identity::EventDeliveryClass::Critical,
@@ -634,7 +642,7 @@ fn make_gated_forwarder_launcher(
                         if let Some(exec) = peri_acp_types::event_v2::state_event_to_executor(event.clone()) {
                             on_event(
                                 peri_acp_types::runtime::UnstampedEvent::new(
-                                    event.turn_id().to_string(),
+                                    event.attempt_id().to_string(),
                                     event.agent_id().to_string(),
                                     None,
                                     peri_acp_types::identity::EventDeliveryClass::Critical,
@@ -656,7 +664,7 @@ fn make_gated_forwarder_launcher(
                             if let Some(exec) = peri_acp_types::event_v2::observe_event_to_executor(event.clone()) {
                                 on_event(
                                     peri_acp_types::runtime::UnstampedEvent::new(
-                                        event.turn_id().to_string(),
+                                        event.attempt_id().to_string(),
                                         event.agent_id().to_string(),
                                         None,
                                         peri_acp_types::identity::EventDeliveryClass::Broadcast,

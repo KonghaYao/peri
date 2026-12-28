@@ -50,7 +50,7 @@ fn context() -> StageContext {
         None,
     );
     StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

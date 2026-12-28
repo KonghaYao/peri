@@ -21,6 +21,7 @@ mod capabilities;
 mod history;
 mod host_open;
 mod incoming;
+mod recovery_result;
 mod session_open;
 mod spawn_guard;
 mod subagents;
@@ -28,6 +29,7 @@ mod tasks;
 
 pub use capabilities::DeploymentCapabilityProfile;
 use incoming::read_loop;
+use recovery_result::{check_recovery_result, classify_recovery, RecoveryVerdict};
 pub(crate) use subagents::{history_from, records_from, SubagentReader};
 
 use std::path::PathBuf;
@@ -406,6 +408,33 @@ pub(super) enum SessionEntry {
     RecoverCreating,
 }
 
+/// Test-only gate that holds one `session/cancel` before it reaches the transport.
+#[cfg(test)]
+pub(crate) struct CancelSendGate {
+    entered: tokio::sync::Semaphore,
+    released: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl CancelSendGate {
+    fn new() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            released: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    /// Wait until the held cancel is parked immediately before transport enqueue.
+    pub(crate) async fn wait_until_blocked(&self) {
+        let _permit = self.entered.acquire().await.expect("cancel gate open");
+    }
+
+    /// Let the held cancel continue.
+    pub(crate) fn release(&self) {
+        self.released.add_permits(1);
+    }
+}
+
 /// One spawned host + negotiated session + its reader task.
 pub struct AcpChild {
     client: Arc<MpscClientTransport>,
@@ -421,6 +450,8 @@ pub struct AcpChild {
     /// Clone of the handle moved into the host assembly. Kept so the actor can
     /// read child-thread metadata without reopening the store.
     session_resources: Option<Arc<dyn SessionResources>>,
+    #[cfg(test)]
+    cancel_gates: AsyncMutex<std::collections::VecDeque<Arc<CancelSendGate>>>,
 }
 
 impl std::fmt::Debug for AcpChild {
@@ -453,6 +484,8 @@ impl AcpChild {
             session_id: session_id.into(),
             cwd: String::new(),
             session_resources: None,
+            #[cfg(test)]
+            cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -478,6 +511,8 @@ impl AcpChild {
             session_id,
             cwd: String::new(),
             session_resources: None,
+            #[cfg(test)]
+            cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -502,6 +537,14 @@ impl AcpChild {
     #[cfg(test)]
     pub(crate) fn close_transport(&self) {
         self.client.close();
+    }
+
+    /// Test-only: hold the next `session/cancel` before it reaches the transport.
+    #[cfg(test)]
+    pub(crate) async fn block_next_cancel(&self) -> Arc<CancelSendGate> {
+        let gate = Arc::new(CancelSendGate::new());
+        self.cancel_gates.lock().await.push_back(Arc::clone(&gate));
+        gate
     }
 
     /// Assemble the host, spawn it, negotiate `initialize`, and create the session.
@@ -541,13 +584,13 @@ impl AcpChild {
 
     /// Only an explicit later submission may retry a recovery which never
     /// produced a terminal. ACP owns deduplication against a live continuation.
-    pub(super) async fn wait_for_recovery(&self) -> Result<bool, ChildError> {
+    pub(super) async fn wait_for_recovery(&self) -> Result<RecoveryWait, ChildError> {
         let Some(mut terminal) = self.recovery_terminal.clone() else {
-            return Ok(true);
+            return Ok(RecoveryWait::Ready);
         };
         let mut retry = self.retry_recovery.lock().await;
         if *terminal.borrow() {
-            return Ok(true);
+            return Ok(RecoveryWait::Ready);
         }
         if *retry {
             let response = self
@@ -558,16 +601,24 @@ impl AcpChild {
                 )
                 .await
                 .map_err(ChildError::rpc)?;
-            check_recovery_result(&response)?;
+            let recovery = check_recovery_result(&response)?;
+            match classify_recovery(recovery.as_ref(), &self.session_id) {
+                RecoveryVerdict::Recovered => {}
+                verdict => {
+                    return Ok(RecoveryWait::Failed {
+                        reason: verdict.reason().to_owned(),
+                    });
+                }
+            }
         }
         let result =
             tokio::time::timeout(Duration::from_secs(5), terminal.wait_for(|done| *done)).await;
         match result {
-            Ok(Ok(_)) => Ok(true),
+            Ok(Ok(_)) => Ok(RecoveryWait::Ready),
             Ok(Err(_)) => Err(ChildError::Closed),
             Err(_) => {
                 *retry = true;
-                Ok(false)
+                Ok(RecoveryWait::Pending)
             }
         }
     }
@@ -634,6 +685,7 @@ impl AcpChild {
         if response.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
             return Err(ChildError::Local("ACP v2 is required".to_owned()));
         }
+        validate_event_schema(&response)?;
         if response
             .pointer("/capabilities/_meta/peri.extensions")
             .and_then(Value::as_bool)
@@ -646,13 +698,13 @@ impl AcpChild {
         Ok(())
     }
 
-    /// Run one `_peri/turn` turn. `request_id` is echoed by the host in
+    /// Run one `_peri/attempt`. `request_id` is echoed by the host in
     /// an idle `session/update`, which is what binds the SSE terminal to this call.
     pub async fn prompt(&self, text: &str, request_id: &str) -> Result<PromptReply, ChildError> {
         let response = self
             .client
             .send_request(
-                "_peri/turn",
+                "_peri/attempt",
                 json!({
                     "sessionId": self.session_id,
                     "requestId": request_id,
@@ -680,7 +732,7 @@ impl AcpChild {
             request_id,
             stop_reason = ?stop_reason,
             pending_tasks,
-            "_peri/turn replied"
+            "_peri/attempt replied"
         );
         Ok(PromptReply {
             stop_reason,
@@ -710,6 +762,11 @@ impl AcpChild {
     /// the host ignores a cancel whose `(requestId, generation)` was superseded
     /// (`host/notify.rs`), so a late cancel cannot stop the next turn.
     pub async fn cancel(&self, target: Option<&CancelTarget>) -> Result<(), ChildError> {
+        #[cfg(test)]
+        if let Some(gate) = self.cancel_gates.lock().await.pop_front() {
+            gate.entered.add_permits(1);
+            let _permit = gate.released.acquire().await.expect("cancel gate open");
+        }
         let mut params = json!({ "sessionId": self.session_id });
         if let Some(target) = target {
             params["_meta"] = json!({
@@ -856,25 +913,11 @@ impl AcpChild {
     }
 }
 
-fn check_recovery_result(
-    response: &Value,
-) -> Result<Option<peri_acp_types::recovery::RecoveryView>, ChildError> {
-    use peri_acp_types::recovery::RecoveryView;
-    let Some(meta) = response.pointer("/_meta/peri.recovery") else {
-        return Ok(None);
-    };
-    let recovery: RecoveryView = serde_json::from_value(meta.clone())
-        .map_err(|error| ChildError::Local(format!("invalid ACP recovery result: {error}")))?;
-    if recovery.execution_blocked {
-        return Err(ChildError::Local(format!(
-            "ACP blocked session recovery: {:?}",
-            recovery.error
-        )));
-    }
-    if !recovery.failures.is_empty() || recovery.error.is_some() {
-        tracing::warn!(?recovery, "ACP reported session recovery failures");
-    }
-    Ok(Some(recovery))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryWait {
+    Ready,
+    Pending,
+    Failed { reason: String },
 }
 
 fn describe_shutdown(report: &peri_acp::host::AcpHostShutdownReport) -> (bool, &'static str) {
@@ -921,3 +964,15 @@ const READ_COALESCE: Duration = Duration::from_millis(60);
 #[cfg(test)]
 #[path = "runtime_test.rs"]
 mod tests;
+
+fn validate_event_schema(response: &Value) -> Result<(), ChildError> {
+    use peri_acp_types::peri_caps::{PERI_EVENT_SCHEMA, PERI_EVENT_SCHEMA_KEY};
+    if response["capabilities"]["_meta"][PERI_EVENT_SCHEMA_KEY].as_u64()
+        != Some(u64::from(PERI_EVENT_SCHEMA))
+    {
+        return Err(ChildError::Local(
+            "unsupported_peri_event_schema; supported: [2]".into(),
+        ));
+    }
+    Ok(())
+}

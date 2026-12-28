@@ -292,6 +292,7 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 agent_catalog: Arc::new(crate::host_ports::NoopAgentCatalog),
                 cwd: fixture.path().to_string_lossy().into_owned(),
                 session_id: "completion-assembly".into(),
+                attempt_id: peri_acp_types::identity::AttemptId::new(),
                 cancel: Default::default(),
                 broker: Arc::new(FakeBroker),
                 permission_mode: SharedPermissionMode::new(PermissionMode::Default),

@@ -169,7 +169,7 @@ fn test_parse_decline_rejected() {
     );
 }
 
-/// [回归测试] 裸 `cancel`（无 `_meta`：TUI Esc、owner 失效 / _peri/turn
+/// [回归测试] 裸 `cancel`（无 `_meta`：TUI Esc、owner 失效 / _peri/attempt
 /// 取消等生命周期结算）是用户明确撤销提问 ⇒ 必须产出 `Rejected`。旧行为回落
 /// 空 `Answers`，让模型把「取消」误读成「用户提交了空答案」。
 #[test]

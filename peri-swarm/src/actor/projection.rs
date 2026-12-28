@@ -24,6 +24,13 @@ pub struct ProjectedItem {
     pub payload: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunKind {
+    Execution,
+    Queued,
+    Continuation,
+}
+
 /// Everything a session driver needs to know from one notification.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Projected {
@@ -31,10 +38,7 @@ pub enum Projected {
     TurnStarted {
         request_id: String,
         generation: String,
-        /// `true` for a queued (`peri.runKind = queued`) run: the host runs a
-        /// user input that was handed off mid-turn. It continues the open turn
-        /// instead of opening a new one.
-        queued: bool,
+        run_kind: RunKind,
     },
     QueueChanged {
         generation: String,
@@ -44,6 +48,7 @@ pub enum Projected {
     TurnCompleted {
         request_id: String,
         stop_reason: String,
+        pending_continuation: bool,
     },
     ExecutionFailed {
         message: String,
@@ -304,7 +309,7 @@ fn project_agent_event(params: &Value) -> Vec<Projected> {
             source: ItemSource::root(),
             payload: json!({ "event": event, "_raw": true }),
         })],
-        // `state_snapshot` / `turn_committed` carry whole transcripts; they are
+        // `state_snapshot` / `step_committed` carry whole transcripts; they are
         // not transcript items and would duplicate persisted messages. Other
         // TUI-only events have no Swarm item contract yet.
         _ => Vec::new(),
@@ -340,19 +345,28 @@ fn project_state(params: &Value, update: &Value) -> Option<Projected> {
                 .as_str()
                 .filter(|id| !id.is_empty())?
                 .to_owned(),
-            queued: match meta["peri.runKind"].as_str()? {
-                "queued" => true,
-                "execution" => false,
+            run_kind: match meta["peri.runKind"].as_str()? {
+                "queued" => RunKind::Queued,
+                "execution" => RunKind::Execution,
+                "continuation" => RunKind::Continuation,
                 _ => return None,
             },
         }),
-        "idle" => Some(Projected::TurnCompleted {
-            request_id,
-            stop_reason: update["stopReason"]
+        "idle" => {
+            let stop_reason = update["stopReason"]
                 .as_str()
                 .filter(|reason| !reason.is_empty())?
-                .to_owned(),
-        }),
+                .to_owned();
+            let pending_continuation = meta["peri.pendingContinuation"].as_bool().unwrap_or_else(|| {
+                tracing::warn!(%request_id, "ACP Attempt idle has no boolean pendingContinuation");
+                false
+            });
+            Some(Projected::TurnCompleted {
+                request_id,
+                stop_reason,
+                pending_continuation,
+            })
+        }
         _ => None,
     }
 }
@@ -739,7 +753,11 @@ mod tests {
     #[test]
     fn running_state_with_run_identity_marks_execution_or_continuation() {
         let update = json!({"sessionUpdate":"state_update","state":"running"});
-        for (kind, queued) in [("execution", false), ("queued", true)] {
+        for (kind, run_kind) in [
+            ("execution", RunKind::Execution),
+            ("queued", RunKind::Queued),
+            ("continuation", RunKind::Continuation),
+        ] {
             let projected = project(
                 SESSION_UPDATE,
                 &json!({
@@ -752,7 +770,7 @@ mod tests {
                 vec![Projected::TurnStarted {
                     request_id: "req-1".into(),
                     generation: "gen-1".into(),
-                    queued,
+                    run_kind,
                 }]
             );
         }
@@ -807,8 +825,63 @@ mod tests {
             vec![Projected::TurnCompleted {
                 request_id: "req-1".into(),
                 stop_reason: "end_turn".into(),
+                pending_continuation: false,
             }]
         );
+    }
+
+    #[test]
+    fn idle_pending_continuation_is_read_from_outer_meta_boolean() {
+        let update =
+            json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"});
+        let projected = project(
+            SESSION_UPDATE,
+            &json!({
+                "sessionId": "s1", "update": update,
+                "_meta": {"peri.requestId": "req-1", "peri.pendingContinuation": true},
+            }),
+        );
+        assert_eq!(
+            projected,
+            vec![Projected::TurnCompleted {
+                request_id: "req-1".into(),
+                stop_reason: "end_turn".into(),
+                pending_continuation: true,
+            }]
+        );
+        for bad in [json!(null), json!("true"), json!(1), json!({})] {
+            let meta = json!({"peri.requestId": "req-1", "peri.pendingContinuation": bad});
+            assert_eq!(
+                project(
+                    SESSION_UPDATE,
+                    &json!({"sessionId": "s1", "update": update, "_meta": meta}),
+                ),
+                vec![Projected::TurnCompleted {
+                    request_id: "req-1".into(),
+                    stop_reason: "end_turn".into(),
+                    pending_continuation: false,
+                }],
+                "a missing/non-boolean pendingContinuation means false"
+            );
+        }
+    }
+
+    #[test]
+    fn illegal_run_kind_is_dropped_instead_of_adopted() {
+        for kind in ["cron", "recovery", "", "CONTINUATION"] {
+            let projected = project(
+                SESSION_UPDATE,
+                &json!({
+                    "sessionId": "s1",
+                    "update": {"sessionUpdate": "state_update", "state": "running"},
+                    "_meta": {"peri.requestId": "req-1", "peri.generation": "gen-1", "peri.runKind": kind},
+                }),
+            );
+            assert!(
+                projected.is_empty(),
+                "illegal runKind {kind:?} must be dropped"
+            );
+        }
     }
 
     #[test]

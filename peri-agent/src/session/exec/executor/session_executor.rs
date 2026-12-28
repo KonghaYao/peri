@@ -458,7 +458,7 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
     // 本泵订阅消费；event_rx 仅作发射点集合的关闭信号）
     let (stop_reason_tx, stop_reason_rx) = exec_oneshot::channel::<(
         PromptStopReason,
-        peri_acp_types::session::TurnTelemetryOutcome,
+        peri_acp_types::session::AttemptTelemetryOutcome,
     )>();
     let pump_handle = spawn_event_pump(SpawnPumpRequest {
         // L5：订阅经端口适配（契约层 SubscriptionError 镜像，Controller 零改动）
@@ -495,7 +495,7 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
     .await;
 
     // Send canonical terminal outcome to the event pump before it pushes done.
-    let telemetry_outcome = peri_acp_types::session::TurnTelemetryOutcome::from_result(
+    let telemetry_outcome = peri_acp_types::session::AttemptTelemetryOutcome::from_result(
         exec_outcome.stop_reason,
         exec_outcome.failure.clone(),
     );

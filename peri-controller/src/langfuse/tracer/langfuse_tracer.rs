@@ -1,9 +1,9 @@
 //! Langfuse tracer.
 
 use super::{
-    fmt, new_uuid, now_rfc3339, try_add_or_warn_via_session, Debug, EventBody, Formatter,
-    IngestionEvent, LangfuseConfig, LangfuseSessionLike, ObservationLevel, StageHandle,
-    TurnErrorReason, VERSION,
+    fmt, new_uuid, now_rfc3339, try_add_or_warn_via_session, AttemptErrorReason, Debug, EventBody,
+    Formatter, IngestionEvent, LangfuseConfig, LangfuseSessionLike, ObservationLevel, StageHandle,
+    VERSION,
 };
 
 pub struct LangfuseTracer {
@@ -15,6 +15,7 @@ pub struct LangfuseTracer {
     /// [不变量] trace_id 在 new() 时一次性生成，整个 turn 内所有事件共享，
     /// 禁止重新生成（会破坏 Langfuse 层级）。
     pub(crate) trace_id: String,
+    pub(crate) attempt_id: peri_acp_types::identity::AttemptId,
     /// 主 Agent Observation 的 ID
     pub(crate) agent_observation_id: String,
     /// 配置（采样率、ErrorSpan 策略等）
@@ -39,8 +40,8 @@ pub struct LangfuseTracer {
     pub(crate) agent_start_time: Option<String>,
     /// agent-run observation 的 input（on_turn_start 时暂存，on_turn_end 创建时写入）
     pub(crate) agent_input: Option<String>,
-    /// 最近一次 TurnError 的稳定分类；原始错误正文绝不写入 Langfuse。
-    pub(crate) last_error_class: Option<TurnErrorReason>,
+    /// 最近一次 AttemptError 的稳定分类；原始错误正文绝不写入 Langfuse。
+    pub(crate) last_error_class: Option<AttemptErrorReason>,
 }
 
 impl LangfuseTracer {
@@ -51,11 +52,27 @@ impl LangfuseTracer {
         session_id: String,
         config: LangfuseConfig,
     ) -> Self {
+        Self::new_with_attempt_id(
+            session,
+            session_id,
+            peri_acp_types::identity::AttemptId::new(),
+            config,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_attempt_id(
+        session: std::sync::Arc<dyn LangfuseSessionLike>,
+        session_id: String,
+        attempt_id: peri_acp_types::identity::AttemptId,
+        config: LangfuseConfig,
+    ) -> Self {
         let rate = config.trace_sampling;
         let user_id = config.user_id.clone();
         Self {
             session,
             session_id,
+            attempt_id,
             trace_id: uuid::Uuid::now_v7().to_string(),
             agent_observation_id: uuid::Uuid::now_v7().to_string(),
             config,
@@ -72,20 +89,6 @@ impl LangfuseTracer {
             agent_start_time: None,
             agent_input: None,
             last_error_class: None,
-        }
-    }
-
-    /// 使用预生成的 turn_id 构造 Tracer（避免 UUID v7 碰撞风险）
-    #[must_use]
-    pub fn new_with_turn_id(
-        session: std::sync::Arc<dyn LangfuseSessionLike>,
-        session_id: String,
-        turn_id: String,
-        config: LangfuseConfig,
-    ) -> Self {
-        Self {
-            trace_id: turn_id,
-            ..Self::new(session, session_id, config)
         }
     }
 
@@ -114,8 +117,8 @@ impl LangfuseTracer {
         (!self.config.tags.is_empty()).then(|| self.config.tags.clone())
     }
 
-    /// TurnError 事件：仅捕获稳定枚举分类，避免将 provider/tool 错误正文上报。
-    pub fn on_turn_error(&mut self, reason: TurnErrorReason) {
+    /// AttemptError 事件：仅捕获稳定枚举分类，避免将 provider/tool 错误正文上报。
+    pub fn on_turn_error(&mut self, reason: AttemptErrorReason) {
         self.last_error_class = Some(reason);
     }
 

@@ -74,7 +74,7 @@ async fn test_openai_tool_image_survives_dispatch_and_history_roundtrip() {
         "fixture-vision-model",
     )));
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

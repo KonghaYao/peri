@@ -103,7 +103,7 @@ impl V2Stdio {
     ) -> Result<(), AcpError> {
         self.emit(
             slot,
-            json!({"sessionId":sid, "update":updates::state(foreground, stop_reason)}),
+            updates::state_notification(sid, foreground, stop_reason, None),
         )
         .await
     }
@@ -124,12 +124,11 @@ impl V2Stdio {
                         .await;
                     return None;
                 }
+                let capabilities = ClientCapabilities::capture(&params);
                 match params::initialize_params(params) {
                     Ok(params) => {
-                        wire.replies.insert(
-                            id.clone(),
-                            Reply::Initialize(ClientCapabilities::capture(&params)),
-                        );
+                        wire.replies
+                            .insert(id.clone(), Reply::Initialize(capabilities));
                         Some(IncomingMessage::Request { id, method, params })
                     }
                     Err(error) => {
@@ -476,10 +475,11 @@ impl AcpTransport for V2Stdio {
 
     async fn send_notification(&self, method: &str, mut params: Value) -> Result<(), AcpError> {
         let mut wire = self.wire.lock().await;
-        if wire.client.is_none() {
+        let Some(client) = wire.client else {
             return Err(errors::not_initialized());
-        }
+        };
         let extensions = wire.extensions();
+        let event_schema_two = client.event_schema_two;
         if method == "$/cancel_request" || (extensions && method == "mcp/message") {
             return self.inner.send_notification(method, params).await;
         }
@@ -521,9 +521,14 @@ impl AcpTransport for V2Stdio {
                         }
                         _ => return Ok(()),
                     }
-                    if !extensions {
+                    if !extensions && !event_schema_two {
                         if let Some(object) = params.as_object_mut() {
                             object.remove("_meta");
+                        }
+                    } else if !event_schema_two {
+                        if let Some(meta) = params["_meta"].as_object_mut() {
+                            meta.remove("peri.runKind");
+                            meta.remove(crate::session::event_sink::PENDING_CONTINUATION_KEY);
                         }
                     }
                     return self.emit(slot, params).await;
@@ -556,10 +561,18 @@ impl AcpTransport for V2Stdio {
             }
             _ => {}
         }
-        if extensions
-            && wire.slots.contains_key(&sid)
-            && matches!(method, "peri/agent_event" | "peri/unstable_event")
-        {
+        let subscribed = match method {
+            "peri/agent_event" => match params["event"]["type"].as_str() {
+                Some("user_input_delivered" | "user_input_queue_changed") => {
+                    client.user_input_queue
+                }
+                _ => client.agent_event,
+            },
+            "peri/agent_activity" => client.agent_activity,
+            "peri/unstable_event" => extensions,
+            _ => false,
+        };
+        if subscribed && wire.slots.contains_key(&sid) {
             return self.inner.send_notification(method, params).await;
         }
         Ok(())
@@ -683,6 +696,7 @@ impl V2Stdio {
     /// that work from the client's point of view, and the settlement replies
     /// (`-32800`) must not arrive before the state that explains them.
     async fn teardown(&self, wire: &mut Connection, sid: &str) -> Value {
+        let event_schema_two = wire.client.is_some_and(|client| client.event_schema_two);
         let Some(slot) = wire.slots.get_mut(sid) else {
             return json!({});
         };
@@ -691,7 +705,16 @@ impl V2Stdio {
         slot.cancel_turn();
         if foreground {
             let _ = self
-                .update(sid, updates::state(Foreground::Idle, Some("cancelled")))
+                .inner
+                .send_notification(
+                    "session/update",
+                    updates::state_notification(
+                        sid,
+                        Foreground::Idle,
+                        Some("cancelled"),
+                        event_schema_two.then_some(false),
+                    ),
+                )
                 .await;
         }
         for waiter in waiters {

@@ -502,7 +502,7 @@ impl std::fmt::Display for ConnectionEpoch {
 /// 三个变体对应三种真实来源（设计 §4.3）：
 ///
 /// - [`Self::ModelTurn`]：真实模型 turn 事实（session 身份 + `ExecutionBinding`），
-///   由 `InvocationContext` 从 `TurnContext` 投影；
+///   由 `InvocationContext` 从 `AttemptContext` 投影；
 /// - [`Self::AppAttachment`]：App 宿主经**已附着**的连接附件发起（附件身份 +
 ///   该附件当前连接纪元）；未附着的 App 不产生归属（`None`），交互因此 fail-closed；
 /// - [`Self::HostRequest`]：Host 程序化入口发起，字段与
@@ -544,7 +544,7 @@ pub enum InteractionAttribution {
 impl InteractionAttribution {
     /// 从真实 turn 事实铸造模型归属事实。
     ///
-    /// `binding` 必须来自 `peri_agent::session::TurnContext::execution_binding` 或其
+    /// `binding` 必须来自 `peri_agent::session::AttemptContext::execution_binding` 或其
     /// 等价投影（`InvocationContext`），不得手工拼装。
     #[must_use]
     pub fn model_turn(session_id: impl Into<String>, binding: ExecutionBinding) -> Self {
@@ -653,7 +653,7 @@ impl InteractionAttribution {
 /// 后续批次据此消费 session entitlement（设计 §4.3）。归属只能由持有真实
 /// 执行事实的调用方铸造，**不得**从请求参数自述、字符串前缀或 ID 拼接推断：
 ///
-/// - [`Self::Model`]：真实模型 turn owner。事实来自 `TurnContext` /
+/// - [`Self::Model`]：真实模型 turn owner。事实来自 `AttemptContext` /
 ///   [`ExecutionBinding`]（middleware 经 `BeforeToolState::execution_binding()`
 ///   投影，工具经 `ToolContext` 取），不新建平行身份。
 /// - [`Self::App`]：Attachment + connectionEpoch；本轮只承载路由需要的三元
@@ -721,7 +721,7 @@ pub enum TrustedInteractionOwner {
 impl TrustedInteractionOwner {
     /// 从真实 turn 事实铸造模型归属。
     ///
-    /// `binding` 必须来自 `peri_agent::session::TurnContext::execution_binding`
+    /// `binding` 必须来自 `peri_agent::session::AttemptContext::execution_binding`
     /// 或其投影（`InvocationContext`），不得手工拼装。
     #[must_use]
     pub fn model(session_id: impl Into<String>, binding: ExecutionBinding) -> Self {

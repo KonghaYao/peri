@@ -156,6 +156,7 @@ impl InMemorySwarmService {
             self.store.as_ref(),
             &row,
             turn,
+            false,
             sandbox,
             Vec::new(),
             vault_ids,

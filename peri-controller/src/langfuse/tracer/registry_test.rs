@@ -135,7 +135,7 @@ async fn test_tool_batch_reparents_to_stage_act() {
         "所有 batch span 应只挂 stage-act"
     );
 
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
 }
 
@@ -204,7 +204,7 @@ async fn test_replaced_stage_emits_span_no_orphan_batch() {
     // 主 agent Act stage 正常结束(否则其 span 未发送,主 batch 的 parent 悬空)
     std::thread::sleep(std::time::Duration::from_millis(2));
     t.on_stage_end("main", &main_act, StageStatus::Done);
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
 
     let events = session.events_snapshot();
@@ -339,7 +339,7 @@ async fn test_subagent_flushes_tool_batch_per_act_stage() {
     t.on_subagent_stop("main", "child_1", "done", false);
     std::thread::sleep(std::time::Duration::from_millis(2));
     t.on_stage_end("main", &main_act, StageStatus::Done);
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
 
     let events = session.events_snapshot();
@@ -411,7 +411,7 @@ async fn test_turn_end_closes_stale_stage_no_orphan_batch() {
     t.on_tool_end("main", "call_agent", "done", false);
     std::thread::sleep(std::time::Duration::from_millis(2));
     t.on_stage_end("main", &main_act, StageStatus::Done);
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
 
     let events = session.events_snapshot();

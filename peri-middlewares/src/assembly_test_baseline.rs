@@ -429,7 +429,7 @@ async fn test_workflow_executor_forwarder_join_error_is_dead_and_failed_telemetr
     assert_eq!(outcomes.len(), 1);
     assert!(matches!(
         &outcomes[0],
-        peri_acp_types::session::TurnTelemetryOutcome::Failed { failure }
+        peri_acp_types::session::AttemptTelemetryOutcome::Failed { failure }
             if failure.kind == peri_acp_types::session::ExecutionFailureKind::Internal
     ));
 }

@@ -44,7 +44,7 @@ use crate::store::{AgentStore, AutomationStore, SwarmStore, TemplateStore};
 use crate::telemetry::HttpTelemetry;
 use crate::vaults::VaultService;
 
-pub const CONTRACT_VERSION: &str = "1";
+pub const CONTRACT_VERSION: &str = "2";
 pub const CONTRACT_HEADER: &str = "x-peri-swarm-contract";
 pub const EXPECT_HEADER: &str = "x-peri-swarm-expect";
 pub const OPENAI_BETA_HEADER: &str = "openai-beta";

@@ -21,7 +21,7 @@ pub async fn emit_compact_started(sink: &Arc<dyn EventSink>, session_id: &str) {
         .push_event(
             session_id,
             &ExecutorEvent::CompactStarted {
-                turn_id: String::new(),
+                attempt_id: String::new(),
                 agent_id: String::new(),
                 step: 0,
                 strategy: CompactStrategy::Full,

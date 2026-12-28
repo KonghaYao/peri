@@ -23,7 +23,7 @@ fn make_stage_context() -> StageContext {
         .system_prompt("You are a test agent.")
         .build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
@@ -308,7 +308,7 @@ async fn test_p0_2_before_agent_runs_once_after_tool_round_trip() {
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(ToolRoundTripLLM(Arc::clone(&llm_calls))))
         .with_tools(tools)
@@ -401,7 +401,7 @@ async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cance
 
     let cwd: Arc<str> = Arc::from("/tmp/p0-2-before-agent");
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(CountingLLM(Arc::clone(&llm_calls))))
         .with_middleware_chain(Arc::new(chain))
@@ -433,7 +433,7 @@ async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cance
         FrozenContext::builder().build(),
         None,
     );
-    let empty_turn = empty_session.start_turn();
+    let empty_turn = empty_session.start_attempt();
     let empty_context = StageContext::builder(
         empty_turn,
         empty_session.transcript(),
@@ -455,7 +455,7 @@ async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cance
         FrozenContext::builder().build(),
         None,
     );
-    let cancelled_turn = cancelled_session.start_turn();
+    let cancelled_turn = cancelled_session.start_attempt();
     let cancelled_context = StageContext::builder(
         cancelled_turn,
         cancelled_session.transcript(),

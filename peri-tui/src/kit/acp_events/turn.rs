@@ -1,5 +1,5 @@
 //! Turn lifecycle event handlers — TurnDone, TurnInterrupted, TurnSuspended,
-//! TurnCommitted, PromptStarted/Submitted, SessionReplayStarted/Done,
+//! StepCommitted, PromptStarted/Submitted, SessionReplayStarted/Done,
 //! LocalUserBubble, BgCallbackBubble, CommittedAssistantText.
 
 use super::{BridgeState, SessionPhase, SubmittedInputRollback};
@@ -297,10 +297,10 @@ pub(super) fn handle_turn_suspended(state: &mut BridgeState) {
     // 输入缓冲在 Agent 真正完成（TurnDone）时再处理。
 }
 
-pub(super) fn handle_turn_committed(state: &mut BridgeState, steps: usize) {
-    tracing::info!(steps, "bridge: TurnCommitted ({steps} steps)");
+pub(super) fn handle_step_committed(state: &mut BridgeState, steps: usize) {
+    tracing::info!(steps, "bridge: StepCommitted ({steps} steps)");
     // 在 goal 自驱场景下 TurnDone 只在最终循环退出时触发，
-    // TurnCommitted 作为每次 ReAct 迭代边界的刷新检查点，防止 TUI atom 漂移。
+    // StepCommitted 作为每次 ReAct 迭代边界的刷新检查点，防止 TUI atom 漂移。
     state.publish_barrier();
     super::render::push_acp_state(state);
 }

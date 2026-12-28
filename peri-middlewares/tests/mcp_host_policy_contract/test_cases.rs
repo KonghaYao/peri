@@ -349,7 +349,7 @@ pub(super) fn make_context_with_session(
         FrozenContext::builder().build(),
         None,
     );
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let (event_bus, handles) = peri_agent::agent::events_v2::EventBus::new(Default::default());
     let shared: SharedToolMap = Arc::new(RwLock::new(tools));
     let catalog = Arc::new(
@@ -529,19 +529,19 @@ pub(super) async fn hitl_approval_gates_mcp_bridge_by_effective_name_and_calls_s
         json!({"note": "hello"})
     );
 
-    // render 事件：effective name + 同一 turn（session/ACP 投影归 B-07）。
-    let turn_id = context.turn_id();
+    // render 事件：effective name + 同一 attempt（session/ACP 投影归 B-07）。
+    let attempt_id = context.attempt_id().clone();
     let started = events.render_rx.recv().await.expect("ToolStarted expected");
     match started {
         peri_agent::agent::events_v2::RenderEvent::ToolStarted {
             name,
             input,
-            turn_id: event_turn,
+            attempt_id: event_attempt,
             ..
         } => {
             assert_eq!(name, effective);
             assert_eq!(input, json!({"note": "hello"}));
-            assert_eq!(event_turn, turn_id);
+            assert_eq!(event_attempt, attempt_id);
         }
         event => panic!("expected ToolStarted, got {event:?}"),
     }
@@ -550,12 +550,12 @@ pub(super) async fn hitl_approval_gates_mcp_bridge_by_effective_name_and_calls_s
         peri_agent::agent::events_v2::RenderEvent::ToolEnded {
             name,
             is_error,
-            turn_id: event_turn,
+            attempt_id: event_attempt,
             ..
         } => {
             assert_eq!(name, effective);
             assert!(!is_error);
-            assert_eq!(event_turn, turn_id);
+            assert_eq!(event_attempt, attempt_id);
         }
         event => panic!("expected ToolEnded, got {event:?}"),
     }

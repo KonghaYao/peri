@@ -106,6 +106,7 @@ impl SessionCommands for Recording {
         Ok(project_session(
             &self.row,
             None,
+            false,
             self.sandbox.clone(),
             Vec::new(),
             Vec::new(),

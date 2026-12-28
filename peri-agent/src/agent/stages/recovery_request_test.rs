@@ -249,7 +249,7 @@ fn fixture(
     let cwd: Arc<str> = Arc::from("/tmp/recovery-request");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let llm = Arc::new(CapturingLlm::default());
     let shared = Arc::new(RwLock::new(tools.clone()));
     let mut builder = StageContext::builder(turn, session.transcript(), session.queue().clone())

@@ -144,7 +144,7 @@ fn build_compact_context(
 ) -> (StageContext, EventHandles) {
     let (bus, handles) = EventBus::new(EventBusConfig::default());
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

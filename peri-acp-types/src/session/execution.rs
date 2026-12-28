@@ -24,13 +24,13 @@ pub enum ExecutionFailureKind {
 /// 该 DTO 不参与 wire 序列化；fatal 分支只携带 [`ExecutionFailure`] 的安全窄投影，
 /// 避免观测侧从可丢弃事件或错误字符串重新推断终态。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TurnTelemetryOutcome {
+pub enum AttemptTelemetryOutcome {
     Completed,
     Stopped { reason: PromptStopReason },
     Failed { failure: Box<ExecutionFailure> },
 }
 
-impl TurnTelemetryOutcome {
+impl AttemptTelemetryOutcome {
     pub fn from_result(stop_reason: PromptStopReason, failure: Option<ExecutionFailure>) -> Self {
         if let Some(failure) = failure {
             Self::Failed {

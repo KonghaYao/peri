@@ -277,7 +277,7 @@ pub(super) async fn collect_tool_results(
     catalog: &Arc<SessionToolCatalogSnapshot>,
     cancel: &CancellationToken,
     // 所属 assistant 消息身份：模型批次由 `dispatch_tools` 给出真实消息 id；
-    // 嵌套执行入口没有独立的 assistant 消息，保持 None，不用 turn_id 冒充。
+    // 嵌套执行入口没有独立的 assistant 消息，保持 None，不用 attempt_id 冒充。
     origin_message_id: Option<MessageId>,
     // 与 `origin_message_id` 配套的 wire 三态可回读性：模型批次 Some(true)，
     // 嵌套入口 Some(false)（确认无持久 origin），无 render 端口的调用为 None。
@@ -288,7 +288,7 @@ pub(super) async fn collect_tool_results(
     // turn 是**可选事实**：模型来源的执行（模型批次 / 显式模型调用）必须提供真实
     // turn（render 事件纽带、step、turn_generation 都绑定它），缺失即 typed 不可用；
     // App / Host / 嵌套来源按构造没有 turn 绑定义务，管线照常执行但：
-    // ① 不产生任何 `RenderEvent`（无事件端口 + 无 turn_id）；
+    // ① 不产生任何 `RenderEvent`（无事件端口 + 无 attempt_id）；
     // ② 不写 `turn_generation`；
     // 需要 turn 的事后钩子在 `run_after_tool` / `run_invocation_on_error` 显式记录跳过。
     let turn = ctx.require_model_turn("tool dispatch")?;
@@ -373,19 +373,19 @@ async fn run_before_tool_approvals(
 
     // 事件纽带只在真实 turn 下存在：无 turn 的执行（idle App / Host）一条
     // `RenderEvent` 都不发（也不冒充模型工具调用）。
-    let turn_id = turn.map(|turn| turn.turn_id());
+    let attempt_id = turn.map(|turn| turn.attempt_id());
 
     let paired_items = original_calls.iter().zip(before_results);
     for (tool_call, before_result) in paired_items {
         if cancel.is_cancelled() {
             // 为已 emit ToolStart 的 ready_calls 补发 ToolEnd（无 turn 的执行没有
             // 事件端口，也没有 turn 事件纽带：按构造零事件）。
-            if let Some(turn_id) = turn_id {
+            if let Some(attempt_id) = attempt_id {
                 for tc in &ready_calls {
                     let raw_call = event_calls.get(&tc.id).unwrap_or(tc);
                     ctx.emit_render(RenderEvent::ToolEnded {
                         images: Vec::new(),
-                        turn_id,
+                        attempt_id: attempt_id.clone(),
                         agent_id,
                         tool_call_id: raw_call.id.clone(),
                         name: raw_call.name.clone(),
@@ -410,9 +410,9 @@ async fn run_before_tool_approvals(
                     continue;
                 }
                 let raw_call = event_calls.get(&tool_call.id).unwrap_or(tool_call);
-                if let Some(turn_id) = turn_id {
+                if let Some(attempt_id) = attempt_id {
                     ctx.emit_render(RenderEvent::ToolStarted {
-                        turn_id,
+                        attempt_id: attempt_id.clone(),
                         agent_id,
                         tool_call_id: raw_call.id.clone(),
                         name: raw_call.name.clone(),
@@ -448,9 +448,9 @@ async fn run_before_tool_approvals(
                         "rejected tool call settlement failed"
                     );
                 }
-                if let Some(turn_id) = turn_id {
+                if let Some(attempt_id) = attempt_id {
                     ctx.emit_render(RenderEvent::ToolStarted {
-                        turn_id,
+                        attempt_id: attempt_id.clone(),
                         agent_id,
                         tool_call_id: raw_call.id.clone(),
                         name: raw_call.name.clone(),
@@ -460,7 +460,7 @@ async fn run_before_tool_approvals(
                     });
                     ctx.emit_render(RenderEvent::ToolEnded {
                         images: Vec::new(),
-                        turn_id,
+                        attempt_id: attempt_id.clone(),
                         agent_id,
                         tool_call_id: raw_call.id.clone(),
                         name: raw_call.name.clone(),
@@ -477,11 +477,11 @@ async fn run_before_tool_approvals(
             Err(e) => {
                 let _ =
                     crate::agent::stages::middleware_runner::run_invocation_on_error(ctx, &e).await;
-                if let Some(turn_id) = turn_id {
+                if let Some(attempt_id) = attempt_id {
                     for tc in &ready_calls {
                         ctx.emit_render(RenderEvent::ToolEnded {
                             images: Vec::new(),
-                            turn_id,
+                            attempt_id: attempt_id.clone(),
                             agent_id,
                             tool_call_id: tc.id.clone(),
                             name: tc.name.clone(),
@@ -528,7 +528,7 @@ async fn dispatch_concurrent(
     // 同口径）：工具在启动子执行前据此评估父会话上下文压力；无预算或无估算时为 None。
     let context_usage = ctx.context_usage();
     // turn 事件纽带（可选）：无 turn 的执行不写 turn_generation、不发 ToolEnded。
-    let turn_id = turn.map(|turn| turn.turn_id());
+    let attempt_id = turn.map(|turn| turn.attempt_id());
     let agent_id = ctx.agent_id();
     // 会话身份是真实事实：缺失即 `None`（工具侧的交互归属据此 fail-closed），
     // 不从 agent_id / turn 身份反推。
@@ -582,7 +582,7 @@ async fn dispatch_concurrent(
                         slot: None,
                     });
             // turn_generation 只有真实 turn 才有：无 turn 的执行不写（不伪造）。
-            let turn_generation = turn_id.map(|turn_id| turn_id.to_string());
+            let turn_generation = attempt_id.map(|attempt_id| attempt_id.to_string());
             // 归属事实按**单条执行的来源**投影：App / Host 来源由来源自身派生，
             // 模型 / 嵌套来源沿用环境归属（真实 turn 事实）。
             let attribution = ctx.attribution_for(&origin);
@@ -712,9 +712,9 @@ async fn dispatch_concurrent(
                     .err()
                     .and_then(|error| error.subagent_failure().cloned());
                 // 无 turn 的执行没有事件纽带：一条 render 事件也不发。
-                if let Some(turn_id) = turn_id {
+                if let Some(attempt_id) = attempt_id {
                     dispatch_context.emit_render(RenderEvent::ToolEnded {
-                        turn_id,
+                        attempt_id: attempt_id.clone(),
                         agent_id,
                         tool_call_id: raw_call.id.clone(),
                         name: raw_call.name.clone(),

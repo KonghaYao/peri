@@ -6,7 +6,7 @@ use crate::agent::events::ExecutorEvent;
 
 use crate::agent::events_v2::EventBus;
 use crate::session::factory::DeregisterRuntimeFn;
-use crate::session::TurnContext;
+use crate::session::AttemptContext;
 
 // The loop has released its producers before this seam. A cleanup guard must
 // only retain a Weak<EventBus>, otherwise closing the stream would deadlock.
@@ -86,7 +86,7 @@ pub(super) async fn drain_subagent_events(
 /// 排空，遥测可以保持 incomplete，不能宣称取消后仍能保证 v2 Stop 交付。
 pub(crate) struct BgStopEmitV2 {
     pub(crate) event_bus: Weak<EventBus>,
-    pub(crate) turn: Arc<TurnContext>,
+    pub(crate) turn: Arc<AttemptContext>,
     pub(crate) parent_agent_id: Option<AgentId>,
     pub(crate) child_agent_id: AgentId,
     pub(crate) agent_name: String,
@@ -123,7 +123,7 @@ impl Drop for BgCleanupGuard {
             // 单一 v2 事件构造：v2 发射（parent 身份存在时）+ v1 协议化直发
             // （sender 存在时）。ObserveEvent 身份透传：child_agent_id → instance_id。
             let ev = crate::session::subagent::v2_bridge::build_subagent_stop_v2(
-                stop.turn.turn_id(),
+                stop.turn.attempt_id().clone(),
                 stop.parent_agent_id,
                 stop.child_agent_id,
                 &stop.agent_name,

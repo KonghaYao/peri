@@ -845,7 +845,7 @@ async fn test_stop_block_continue_sets_block_continue_field() {
         None,
     );
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

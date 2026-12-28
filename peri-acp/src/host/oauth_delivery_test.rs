@@ -15,6 +15,7 @@ fn test_oauth_delivery_policy_keeps_safe_and_extension_caps_independent() {
         }
     );
     let extension_only = peri_acp_types::PeriCaps {
+        event_schema: Some(2),
         agent_event: true,
         ..Default::default()
     };

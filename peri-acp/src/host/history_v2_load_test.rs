@@ -145,7 +145,7 @@ async fn session_load_v2_reopened_read_only_store_keeps_history_readable() {
     }
     let error = client
         .send_request(
-            "_peri/turn",
+            "_peri/attempt",
             json!({
                 "sessionId": sid, "message":{"role":"user","content":"continue"},
             }),

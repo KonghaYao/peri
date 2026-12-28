@@ -5,9 +5,9 @@
 //! - [`MessageQueue`]：收件箱，异步消息注入
 //! - [`SessionConfig`]：可变配置（权限模式、Cancel Token、超时）
 //! - [`MessageTranscript`]：对话笔录，只追加不篡改
-//! - [`TurnContext`]：单次 turn 上下文，turn 结束即销毁
+//! - [`AttemptContext`]：单次 turn 上下文，turn 结束即销毁
 //!
-//! 外部通过 `Session::new()` 创建，按需访问五个实体，通过 `start_turn()` 启动新 turn。
+//! 外部通过 `Session::new()` 创建，按需访问五个实体，通过 `start_attempt()` 启动新 turn。
 //!
 //! ## 异步 Owner（v2 新增）
 //!
@@ -41,13 +41,14 @@ pub mod title;
 pub mod tool_catalog;
 pub mod transcript;
 
+#[path = "attempt_context.rs"]
+pub mod attempt;
 #[cfg(test)]
 #[path = "test_resources.rs"]
 pub(crate) mod test_resources;
-pub mod turn_context;
-pub use turn_context as turn;
 pub mod user_input_mailbox;
 
+pub use attempt::{AttemptContext, TurnId};
 pub use config::{PermissionMode, SessionConfig, ThinkingConfig};
 /// MessageFlags 已下沉 peri-acp-types（store 契约），此处 re-export 保持兼容。
 pub use peri_acp_types::store::MessageFlags;
@@ -57,7 +58,6 @@ pub use queue::{
 };
 pub use store::{FrozenContext, FrozenContextBuilder, SessionId, SessionStore};
 pub use transcript::{MessageTranscript, StagedData, TranscriptEntry};
-pub use turn::{TurnContext, TurnId};
 
 use std::sync::Arc;
 

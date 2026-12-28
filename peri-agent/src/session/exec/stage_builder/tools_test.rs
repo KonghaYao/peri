@@ -200,7 +200,7 @@ async fn main_initial_before_agent_observes_filtered_mcp_catalog() {
         chain.add(Box::new(InitialCatalogProbe(observed.clone())));
         let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
         let ctx = StageContext::builder(
-            session.start_turn(),
+            session.start_attempt(),
             session.transcript(),
             session.queue().clone(),
         )

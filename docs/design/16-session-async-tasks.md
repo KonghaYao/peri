@@ -39,7 +39,7 @@ MCP 任务按真实 task ID 查询状态；`subscriptions/listen` 通知加速�
 
 会话持续监听队列，当前运行中优先由原执行摄取；自然退出时再检查是否有符合策略的新结果。调度器在 prompt lock 内复核代次、关闭状态和激活许可，避免同一结果启动并行运行。取消、失败后的同一批输入不会无限重试；可继续处理的新结果仍应按实际策略判定。[执行激活](10-agent-loop.md)
 
-**已批准目标，未实现**（D4）：没有用户新输入时，为处理后台结果、pending result 或崩溃恢复而自动发起的执行派发，每次创建新的 Attempt，并归属开启相关工作的原 Turn，不新建 Turn。宿主通过 Attempt 结束 idle 的 `_meta.peri.pendingContinuation: bool` 与 `_meta.peri.runKind="continuation"` 报告；不向宿主传 TurnId（D7）。原 Turn 已终态（尤其用户取消）后到达的后台结果不重开原 Turn、不新建 Turn、不计原 Turn 用量，按无 Turn 的独立 Attempt 处理。直接 ACP / stdio（无 Turn）、cron / scheduled 等非 Turn 来源、子 Agent / Workflow 内部执行不在该归属内。
+**现行**（D4）：没有用户新输入时，为处理后台结果、pending result 或崩溃恢复而自动发起的执行派发，每次创建新的 Attempt，并归属开启相关工作的原 Turn，不新建 Turn。宿主通过 Attempt 结束 idle 的 `_meta.peri.pendingContinuation: bool` 与 `_meta.peri.runKind="continuation"` 报告；不向宿主传 TurnId（D7）。Swarm 把恢复 continuation 采纳为原 Turn 的下一 Attempt，等待期不产生新的官方 Turn 事件，终态只在最后一次 Attempt 结算且无后续自动续跑时写入；等待期取消保留已累计 `started_at` / `usage`。原 Turn 已终态（尤其用户取消）后到达的后台结果不重开原 Turn、不新建 Turn、不计原 Turn 用量，按无 Turn 的独立 Attempt 处理。直接 ACP / stdio（无 Turn）、cron / scheduled 等非 Turn 来源、子 Agent / Workflow 内部执行不在该归属内。
 
 ## 7. Child 有界收尾
 

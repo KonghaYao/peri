@@ -12,6 +12,7 @@ use super::AcpTransportBroker;
 use super::ApprovalDecision;
 use super::ApprovalItem;
 use super::Arc;
+use super::AttemptResult;
 use super::CommandLookupFn;
 use super::ExecutionFailure;
 use super::ExecutionFailureKind;
@@ -23,7 +24,6 @@ use super::SharedSessions;
 use super::ThreadId;
 use super::TransportEventSink;
 use super::TrustedInteractionOwner;
-use super::TurnResult;
 use super::UserInteractionBroker;
 use super::Value;
 use super::WorkState;
@@ -90,7 +90,7 @@ pub(crate) fn execution_failure_to_acp_error(failure: &ExecutionFailure) -> AcpE
 ///
 /// - `failure=Some` → `Err(AcpError)`：fatal turn failure 由统一 host 与
 ///   transport 生成标准 JSON-RPC error response（mpsc 与 stdio 共用同一路径）；
-/// - `failure=None` → 现有成功 `TurnResult`（cancel / max-iterations /
+/// - `failure=None` → 现有成功 `AttemptResult`（cancel / max-iterations /
 ///   end-turn 各有对应 `StopReason`，不得升级为请求失败）。
 ///
 /// 调用方（`run_prompt`）必须完成全部后处理（历史保存 / session state /
@@ -104,7 +104,7 @@ pub(super) fn prompt_wire_response(
     if let Some(failure) = failure {
         return Err(execution_failure_to_acp_error(failure));
     }
-    let resp = TurnResult::new(stop_reason, pending_tasks);
+    let resp = AttemptResult::new(stop_reason, pending_tasks);
     serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, format!("Serialize failed: {e}")))
 }
 
@@ -182,7 +182,7 @@ pub(crate) async fn approve_scheduled_trigger(
 mod test_entry;
 #[cfg(test)]
 pub(crate) use test_entry::run_prompt;
-/// `_peri/turn` 的插件选择准入。
+/// `_peri/attempt` 的插件选择准入。
 ///
 /// 未协商 `peri.userInputQueue.pluginSelections` 的会话不得接受非空选择：
 /// 能力关闭时该路径必须不可达。缺省/null 解析为空选择，仍按原语义接受。
@@ -209,7 +209,7 @@ pub(super) async fn run_prompt_attempt(
     cont_tx: Option<tokio::sync::mpsc::UnboundedSender<executor::ContinuationRequest>>,
     continuation: bool,
     input_ticket: Option<super::super::user_input::UserInputRun>,
-    completion: Option<crate::session::event_sink::TurnCompletion>,
+    completion: Option<crate::session::event_sink::AttemptCompletion>,
     notifications: &super::super::execution::ExecutionNotifications,
     attempt_activation: Option<&(
         Arc<crate::session::SessionActivation>,
@@ -305,10 +305,12 @@ pub(super) async fn run_prompt_attempt(
             &session_id,
             &user_input_mailbox,
             &input_attempt,
+            notifications,
             deployment,
             transport,
         )
         .await?;
+        notifications.mark_started();
     } else {
         notifications
             .start(
@@ -331,18 +333,6 @@ pub(super) async fn run_prompt_attempt(
     )
     .await?
     else {
-        if let Some(run) = &input_ticket {
-            use peri_acp_types::event::EventSink;
-            TransportEventSink::new(Arc::clone(transport), session_manager.caps_registry())
-                .with_completion(completion)
-                .push_done(&session_id, "cancelled", Some(&input_attempt.id))
-                .await;
-            run.mark_terminal_delivered();
-        } else {
-            notifications
-                .finish_early(&session_id, "cancelled", deployment, transport)
-                .await;
-        }
         user_input_mailbox
             .finish_attempt(
                 &input_attempt,
@@ -350,6 +340,21 @@ pub(super) async fn run_prompt_attempt(
             )
             .await;
         input_attempt_guard.disarm();
+        if notifications
+            .finish_early(
+                &session_id,
+                "cancelled",
+                sessions,
+                deployment,
+                transport,
+                completion,
+            )
+            .await
+        {
+            if let Some(run) = &input_ticket {
+                run.mark_terminal_delivered();
+            }
+        }
         return Ok(outcome::PromptOutcome::unstarted(prompt_wire_response(
             None,
             executor::PromptStopReason::Cancelled,
@@ -485,6 +490,9 @@ pub(super) async fn run_prompt_attempt(
             None => TransportEventSink::new(Arc::clone(transport), session_manager.caps_registry()),
         }
         .with_completion(completion)
+        .with_pending_continuation(
+            super::super::pending_continuation::PendingContinuationProbe::new(sessions, deployment),
+        )
         .with_session_title(naming.clone())
         .with_compact_commit_observer(Arc::new(
             super::super::history_window::StoreCompactCommitObserver::new(
@@ -608,6 +616,7 @@ pub(super) async fn run_prompt_attempt(
         auto_classifier_factory: model_factories.auto_classifier_factory,
         subagent_llm_factory: model_factories.subagent_llm_factory,
         session_id: session_id.clone(),
+        attempt_id: notifications.attempt_id.clone(),
         cancel,
         broker,
         permission_mode: permission_mode.clone(),
@@ -654,7 +663,8 @@ pub(super) async fn run_prompt_attempt(
     // ── L5：TurnInput 注入面（Langfuse hooks / stage 装配桥 / forwarder）──
     // Langfuse hooks：从 session 级 LangfuseSession 构造 tracer 并烘焙三个闭包
     //（turn 开始/结束 trace + 观测旁路 bridge 工厂）。
-    let langfuse_hooks = telemetry::build_langfuse_hooks(langfuse_session.as_ref(), &session_id);
+    let langfuse_hooks =
+        telemetry::build_langfuse_hooks(langfuse_session.as_ref(), &session_id, &ctx.attempt_id);
 
     // stage 装配桥：从 SessionContext 投影 StageBuildInput 并补齐注入面
     //（Langfuse bridge factory 经 turn 级 hooks 构造），再调用 ACP 装配桥。
@@ -721,7 +731,7 @@ pub(super) async fn run_prompt_attempt(
                     tracing::debug!(
                         session_id = %session_id,
                         thread_id = %thread_id,
-                        attempt_id = %input_attempt.id,
+                        attempt_id = %notifications.attempt_id,
                         reason = "steer",
                         "steer interruption keeps activation armed"
                     );
@@ -942,7 +952,7 @@ pub(in super::super) async fn finish_prompt_turn(
         }
     }
     // Fatal failures still use the standard JSON-RPC error; cancellation/max-iterations
-    // retain their existing TurnResult stop reasons after state cleanup.
+    // retain their existing AttemptResult stop reasons after state cleanup.
     prompt_wire_response(
         result.failure.as_ref(),
         result.stop_reason,

@@ -562,7 +562,7 @@ async fn prompt_without_frozen_snapshot_fails_closed() {
     // 但不给它 frozen —— 这正是本用例要触发的状态。
     cfg.session_manager
         .ensure_session_with_task_manager(&id, cwd.to_str().unwrap(), None);
-    // 生产入口（`_peri/turn` 的执行体）：同源守卫在这里，早于任何模型/工具路径。
+    // 生产入口（`_peri/attempt` 的执行体）：同源守卫在这里，早于任何模型/工具路径。
     let error = crate::host::prompt::run_prompt(
         json!({
             "sessionId": id,

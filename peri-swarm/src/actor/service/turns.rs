@@ -3,6 +3,25 @@
 use super::*;
 use crate::domain::TurnStatus;
 
+/// 取消作用域：显式 request 只绑定一个 ACP Attempt；无 expected 时绑定
+/// 准入时观察到的 Turn，并允许同一 Turn 内续跑交接后继续完成取消。
+#[derive(Debug)]
+enum CancelScope {
+    Request {
+        request_id: String,
+        turn_id: Option<String>,
+    },
+    Turn(String),
+}
+
+#[derive(Debug)]
+enum CancelStep {
+    Done,
+    Queued(String),
+    Waiting(String),
+    Attempt { request_id: String, in_slot: bool },
+}
+
 impl AcpSwarmService {
     pub(super) async fn existing_input(
         store: &dyn SwarmStore,
@@ -391,11 +410,11 @@ impl AcpSwarmService {
     /// `expected`), and wait for it to leave the slot.
     ///
     /// `expected = Some(request_id)` makes a stale cancel a no-op: it does not
-    /// reach the host and therefore cannot stop a later turn. With no running
-    /// slot and no expected target, the accepted-but-unstarted turn is closed
-    /// as `cancelled` under the same gate admission `claim_turn` uses, so a
-    /// queued runner either claims first or observes `Finished(Cancelled)` and
-    /// never prompts.
+    /// reach the host and therefore cannot stop a later Attempt or Turn. With
+    /// no expected target the current Turn is pinned at admission; it is
+    /// cancelled through a waiting state, an active no-slot continuation, or
+    /// the unstarted queued reservation, and retried while that same Turn
+    /// advances between Attempts.
     pub async fn cancel_turn(
         &self,
         logical_id: &LogicalId,
@@ -403,65 +422,280 @@ impl AcpSwarmService {
     ) -> Result<(), SwarmError> {
         self.ensure_key(logical_id.as_str())?;
         let runtime = self.runtime(logical_id)?;
-        let active = {
+        let scope = {
             let _admission = runtime.gate.admission().lock().await;
-            let Some(slot) = runtime.gate.slot() else {
-                // A cancel bound to an older target must not touch a different
-                // accepted turn.
-                if expected.is_none() {
-                    if let Some(turn_id) = runtime.log.accepted_turn_id() {
-                        runtime.log.cancel_unstarted_turn(&turn_id).await?;
+            match expected {
+                Some(request_id) => {
+                    let current = runtime
+                        .gate
+                        .slot()
+                        .is_some_and(|slot| slot.request_id == request_id)
+                        || runtime.log.active_request().as_deref() == Some(request_id);
+                    if !current {
+                        return Ok(());
+                    }
+                    CancelScope::Request {
+                        request_id: request_id.to_owned(),
+                        turn_id: runtime.log.accepted_turn_id(),
                     }
                 }
-                return Ok(());
-            };
-            if expected.is_some_and(|expected| expected != slot.request_id) {
-                return Ok(());
+                None => {
+                    let Some(turn_id) = runtime.log.accepted_turn_id() else {
+                        return Ok(());
+                    };
+                    CancelScope::Turn(turn_id)
+                }
             }
-            slot.request_id
         };
-        // The first poll of _peri/turn only enqueues the RPC. Wait outside
-        // admission for this host's running frame, then bind the send again.
-        let deadline = tokio::time::Instant::now() + cancel_settle_wait();
-        let started = tokio::time::timeout_at(deadline, runtime.log.await_execution(&active))
+        self.cancel_scoped(logical_id, runtime, scope).await
+    }
+
+    /// Close a Turn pinned at admission, even when it advances between
+    /// Attempts while the cancellation is in flight.
+    pub(super) async fn cancel_open_turn(
+        &self,
+        logical_id: &LogicalId,
+        turn_id: &str,
+    ) -> Result<(), SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        let runtime = self.runtime(logical_id)?;
+        self.cancel_scoped(logical_id, runtime, CancelScope::Turn(turn_id.to_owned()))
             .await
-            .map_err(|_| {
-                SwarmError::queue_unavailable("session/cancel").with_details(json!({
-                    "operation": "session/cancel",
-                    "reason": "execution_start_timeout",
-                }))
-            })?;
-        if started {
-            let _admission = runtime.gate.admission().lock().await;
-            if !runtime.gate.is_current(&active)
-                || runtime.log.active_turn().as_deref() != Some(active.as_str())
-            {
-                return Ok(());
+    }
+
+    fn cancel_step(runtime: &SessionRuntime, scope: &CancelScope) -> CancelStep {
+        match scope {
+            CancelScope::Request {
+                request_id,
+                turn_id,
+            } => {
+                if let Some(turn_id) = turn_id {
+                    if runtime.log.accepted_turn_id().as_deref() != Some(turn_id.as_str()) {
+                        return CancelStep::Done;
+                    }
+                }
+                if let Some(slot) = runtime.gate.slot() {
+                    if slot.request_id == *request_id {
+                        return CancelStep::Attempt {
+                            request_id: request_id.clone(),
+                            in_slot: true,
+                        };
+                    }
+                }
+                if runtime.log.active_request().as_deref() == Some(request_id.as_str()) {
+                    return CancelStep::Attempt {
+                        request_id: request_id.clone(),
+                        in_slot: false,
+                    };
+                }
+                CancelStep::Done
             }
-            runtime
-                .child
-                .cancel(None)
-                .await
-                .map_err(|error| queue_unavailable("session/cancel", error))?;
+            CancelScope::Turn(turn_id) => {
+                if runtime.log.accepted_turn_id().as_deref() != Some(turn_id.as_str()) {
+                    return CancelStep::Done;
+                }
+                if runtime.log.is_waiting_turn() && runtime.log.active_request().is_none() {
+                    return CancelStep::Waiting(turn_id.clone());
+                }
+                if let Some(slot) = runtime.gate.slot() {
+                    return CancelStep::Attempt {
+                        request_id: slot.request_id,
+                        in_slot: true,
+                    };
+                }
+                if let Some(active) = runtime.log.active_request() {
+                    return CancelStep::Attempt {
+                        request_id: active,
+                        in_slot: false,
+                    };
+                }
+                CancelStep::Queued(turn_id.clone())
+            }
         }
-        // Wait for *this* turn to leave the slot. A new turn cannot occupy it
-        // before that happens, and the predicate also releases us if the slot
-        // was already taken by a newer turn.
-        if !runtime
-            .gate
-            .wait_closed(
-                &active,
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await
-        {
-            tracing::warn!(
-                logical_id = logical_id.as_str(),
-                request_id = %active,
-                "swarm cancel did not observe the turn terminal within the wait bound"
-            );
+    }
+
+    async fn cancel_scoped(
+        &self,
+        logical_id: &LogicalId,
+        runtime: Arc<SessionRuntime>,
+        scope: CancelScope,
+    ) -> Result<(), SwarmError> {
+        loop {
+            let step = {
+                let _admission = runtime.gate.admission().lock().await;
+                Self::cancel_step(&runtime, &scope)
+            };
+            match step {
+                CancelStep::Done => return Ok(()),
+                CancelStep::Queued(turn_id) => {
+                    let _admission = runtime.gate.admission().lock().await;
+                    if !matches!(
+                        Self::cancel_step(&runtime, &scope),
+                        CancelStep::Queued(current) if current == turn_id
+                    ) {
+                        continue;
+                    }
+                    runtime.log.cancel_unstarted_turn(&turn_id).await?;
+                    return Ok(());
+                }
+                CancelStep::Waiting(turn_id) => {
+                    // A steer handoff shares the same open Turn; serialize the
+                    // whole handoff (reserve → item → dispatch → hold) against
+                    // waiting cancellation so it cannot write into a closed
+                    // Turn and leave a ghost owner.
+                    let _steer = runtime.gate.steer().lock().await;
+                    let _admission = runtime.gate.admission().lock().await;
+                    if !matches!(
+                        Self::cancel_step(&runtime, &scope),
+                        CancelStep::Waiting(current) if current == turn_id
+                    ) {
+                        continue;
+                    }
+                    match runtime
+                        .log
+                        .cancel_waiting_turn(&turn_id)
+                        .await
+                        .map_err(cancel_delivery_failure)?
+                    {
+                        true => {
+                            // Hold admission until the session-wide cancel is queued:
+                            // a new Turn admitted first would be stopped by this stale
+                            // notification.
+                            if let Err(error) = runtime.child.cancel(None).await {
+                                tracing::warn!(
+                                    logical_id = logical_id.as_str(),
+                                    %error,
+                                    "swarm waiting cancel could not notify the host"
+                                );
+                            }
+                            return Ok(());
+                        }
+                        // `adopt_attempt` won the terminal lock and resumed the
+                        // same Turn: re-evaluate and cancel that active Attempt.
+                        false => continue,
+                    }
+                }
+                CancelStep::Attempt {
+                    request_id: active,
+                    in_slot,
+                } => {
+                    let deadline = tokio::time::Instant::now() + cancel_settle_wait();
+                    let started =
+                        tokio::time::timeout_at(deadline, runtime.log.await_execution(&active))
+                            .await
+                            .map_err(|_| {
+                                SwarmError::queue_unavailable("session/cancel").with_details(
+                                    json!({
+                                        "operation": "session/cancel",
+                                        "reason": "execution_start_timeout",
+                                    }),
+                                )
+                            })?;
+                    if !started {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let observed = if in_slot {
+                            runtime.gate.wait_closed(&active, remaining).await
+                        } else {
+                            runtime.log.wait_attempt_closed(&active, remaining).await
+                        };
+                        if !observed {
+                            tracing::warn!(
+                                logical_id = logical_id.as_str(),
+                                request_id = %active,
+                                "swarm cancel did not observe the turn terminal within the wait bound"
+                            );
+                            return Ok(());
+                        }
+                        match scope {
+                            CancelScope::Request { .. } => return Ok(()),
+                            CancelScope::Turn(_) => continue,
+                        }
+                    }
+                    let sent = {
+                        let _admission = runtime.gate.admission().lock().await;
+                        let current = if in_slot {
+                            runtime.gate.is_current(&active)
+                                && runtime.log.active_turn().as_deref() == Some(active.as_str())
+                        } else {
+                            runtime.log.active_request().as_deref() == Some(active.as_str())
+                        };
+                        if current {
+                            runtime
+                                .child
+                                .cancel(None)
+                                .await
+                                .map_err(|error| queue_unavailable("session/cancel", error))?;
+                            let target = runtime
+                                .log
+                                .active_request()
+                                .unwrap_or_else(|| active.clone());
+                            runtime.log.mark_cancel_requested(&target);
+                        }
+                        current
+                    };
+                    if sent {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let observed = if in_slot {
+                            runtime.gate.wait_closed(&active, remaining).await
+                        } else {
+                            runtime.log.wait_attempt_closed(&active, remaining).await
+                        };
+                        if !observed {
+                            tracing::warn!(
+                                logical_id = logical_id.as_str(),
+                                request_id = %active,
+                                "swarm cancel did not observe the turn terminal within the wait bound"
+                            );
+                            return Ok(());
+                        }
+                        match scope {
+                            CancelScope::Request { .. } => return Ok(()),
+                            CancelScope::Turn(_) => continue,
+                        }
+                    }
+                    match &scope {
+                        CancelScope::Request { turn_id, .. } => {
+                            // Attempt 在发送取消前进入等待：同一 Turn 仍应关闭；
+                            // 若自动续跑已先恢复，旧 expected 不触碰新 Attempt。
+                            let Some(turn_id) = turn_id.as_deref() else {
+                                return Ok(());
+                            };
+                            let _steer = runtime.gate.steer().lock().await;
+                            let _admission = runtime.gate.admission().lock().await;
+                            let still_waiting = runtime.log.accepted_turn_id().as_deref()
+                                == Some(turn_id)
+                                && runtime.log.is_waiting_turn()
+                                && runtime.log.active_request().is_none()
+                                && runtime.gate.slot().is_none();
+                            if !still_waiting {
+                                return Ok(());
+                            }
+                            if runtime
+                                .log
+                                .cancel_waiting_turn(turn_id)
+                                .await
+                                .map_err(cancel_delivery_failure)?
+                            {
+                                // Hold admission until the session-wide cancel is queued:
+                                // a new Turn admitted first would be stopped by this stale
+                                // notification.
+                                if let Err(error) = runtime.child.cancel(None).await {
+                                    tracing::warn!(
+                                        logical_id = logical_id.as_str(),
+                                        %error,
+                                        "swarm waiting cancel could not notify the host"
+                                    );
+                                }
+                            }
+                            return Ok(());
+                        }
+                        CancelScope::Turn(_) => continue,
+                    }
+                }
+            }
         }
-        Ok(())
     }
 
     /// Remember (or forget) the live turn an accepted cancel may still need to

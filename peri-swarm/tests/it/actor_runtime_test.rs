@@ -388,7 +388,7 @@ mod swarm_p5_stats;
 
 /// Poll `turns.list` until the host's terminal is visible.
 ///
-/// `_peri/turn` can answer before the terminal notification is ingested,
+/// `_peri/attempt` can answer before the terminal notification is ingested,
 /// so the terminal is asynchronous from the caller's point of view.
 async fn wait_turn(
     service: &AcpSwarmService,
@@ -634,7 +634,7 @@ async fn turns_update_and_delete_round_trip_through_the_actor_service() {
         .await
         .expect("turn");
 
-    // `_peri/turn` may answer before the host's terminal notification, so
+    // `_peri/attempt` may answer before the host's terminal notification, so
     // wait for the reader to close the turn instead of assuming the reply is
     // the terminal.
     let turn_id = "turn_input_0192f0c5-0000-7000-8000-0000000000a1";

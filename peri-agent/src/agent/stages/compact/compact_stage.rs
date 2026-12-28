@@ -224,7 +224,7 @@ pub(super) async fn compact_core(
         ctx.runtime
             .event_bus
             .emit_observe(crate::agent::events_v2::ObserveEvent::CompactStarted {
-                turn_id: ctx.turn_id(),
+                attempt_id: ctx.attempt_id().clone(),
                 agent_id: ctx.session.agent_id,
                 step,
                 strategy: compact_strategy,
@@ -303,7 +303,7 @@ pub(super) async fn compact_core(
                         .visible_messages().into_iter().cloned().collect();
                     ctx.runtime.event_bus.emit_observe(
                         crate::agent::events_v2::ObserveEvent::MessagesCompacted {
-                            turn_id: ctx.turn_id(),
+                            attempt_id: ctx.attempt_id().clone(),
                             agent_id: ctx.session.agent_id,
                             before_count: before_visible_len,
                             after_count: visible.len(),
@@ -334,7 +334,7 @@ pub(super) async fn compact_core(
                 // "取消且无变更"（与 InterruptedAfterCommit 互补）。
                 ctx.runtime.event_bus.emit_observe(
                     crate::agent::events_v2::ObserveEvent::CompactEnded {
-                        turn_id: ctx.turn_id(),
+                        attempt_id: ctx.attempt_id().clone(),
                         agent_id: ctx.session.agent_id,
                         step,
                         strategy: compact_strategy,
@@ -477,7 +477,7 @@ pub(super) async fn compact_core(
                     .collect();
                 ctx.runtime.event_bus.emit_observe(
                     crate::agent::events_v2::ObserveEvent::MessagesCompacted {
-                        turn_id: ctx.turn_id(),
+                        attempt_id: ctx.attempt_id().clone(),
                         agent_id: ctx.session.agent_id,
                         before_count: result.before_visible_len,
                         after_count: result.after_visible_len,
@@ -510,7 +510,7 @@ pub(super) async fn compact_core(
                 // MessagesCompacted 以免误导遥测）。
                 ctx.runtime.event_bus.emit_observe(
                     crate::agent::events_v2::ObserveEvent::CompactEnded {
-                        turn_id: ctx.turn_id(),
+                        attempt_id: ctx.attempt_id().clone(),
                         agent_id: ctx.session.agent_id,
                         step,
                         strategy: result.strategy,
@@ -577,7 +577,7 @@ pub(super) async fn compact_core(
             if did_compact {
                 ctx.runtime.event_bus.emit_observe(
                     crate::agent::events_v2::ObserveEvent::MessagesCompacted {
-                        turn_id: ctx.turn_id(),
+                        attempt_id: ctx.attempt_id().clone(),
                         agent_id: ctx.session.agent_id,
                         before_count: r.before_visible_len,
                         after_count: r.after_visible_len,
@@ -604,7 +604,7 @@ pub(super) async fn compact_core(
             } else {
                 ctx.runtime.event_bus.emit_observe(
                     crate::agent::events_v2::ObserveEvent::CompactEnded {
-                        turn_id: ctx.turn_id(),
+                        attempt_id: ctx.attempt_id().clone(),
                         agent_id: ctx.session.agent_id,
                         step,
                         strategy: r.strategy,
@@ -688,7 +688,7 @@ pub(super) fn uncertain_compaction_error(
     ctx.runtime
         .event_bus
         .emit_observe(crate::agent::events_v2::ObserveEvent::CompactEnded {
-            turn_id: ctx.turn_id(),
+            attempt_id: ctx.attempt_id().clone(),
             agent_id: ctx.session.agent_id,
             step: ctx.session.turn.current_step(),
             strategy: crate::agent::events::CompactStrategy::Full,

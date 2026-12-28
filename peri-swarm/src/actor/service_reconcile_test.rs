@@ -101,45 +101,47 @@ async fn the_next_input_retries_a_failed_terminal_before_opening_a_new_turn() {
     assert_eq!(new.status, TurnStatus::Queued);
 }
 
-/// An ownerless open turn left by a lost writer is settled on read, and the
-/// mutation gate stops answering `session_resume_required` forever.
+/// An ownerless open turn left by a lost writer becomes `waiting` on read:
+/// recovery may continue it, so reads project the open turn and mutations stay
+/// gated until it is resumed or cancelled.
 #[tokio::test]
-async fn an_ownerless_open_turn_is_settled_on_read_and_unblocks_mutations() {
+async fn an_ownerless_open_turn_becomes_waiting_on_read_and_keeps_mutations_blocked() {
     let fixture = fixture(false).await;
     seed_stale_turn(&fixture.store, "turn_stale").await;
 
     let view = fixture.service.get_session(&logical_id()).await.unwrap();
-    assert_eq!(view.status, SessionStatus::Idle);
+    assert_eq!(view.status, SessionStatus::InProgress);
     assert_eq!(view.state, SessionState::Idle);
     let turn = fixture
         .service
         .get_turn(&logical_id(), "turn_stale")
         .await
         .unwrap();
-    assert_eq!(turn.status, "failed");
-    assert_eq!(
-        turn.error.as_ref().unwrap()["message"],
-        json!("the host exited before the turn reached a terminal")
-    );
+    assert_eq!(turn.status, "waiting");
+    assert_eq!(turn.started_at, Some(100));
+    assert_eq!(turn.completed_at, None);
+    assert_eq!(turn.error, None);
 
-    // update and delete were 502 while the stale row was open.
-    let view = fixture
+    let error = fixture
         .service
         .update_session(&logical_id(), update_command())
         .await
-        .expect("an ownerless turn must not block an update");
-    assert_eq!(view.status, SessionStatus::Idle);
-    fixture
+        .expect_err("an open waiting turn still blocks mutations");
+    assert_eq!(error.code(), ErrorCode::TurnInProgress);
+    assert_eq!(error.details()["suggest"], "retry_later");
+    let error = fixture
         .service
         .delete_session(&logical_id())
         .await
-        .expect("an ownerless turn must not block a delete");
+        .expect_err("an open waiting turn still blocks delete");
+    assert_eq!(error.code(), ErrorCode::TurnInProgress);
 }
 
-/// A cancel with no live slot reconciles the stale turn instead of returning a
-/// 202 that changes nothing.
+/// A cancel with no live slot converges the stale turn: in_progress becomes
+/// waiting during reconciliation, then the waiting turn is cancelled while
+/// keeping its started_at.
 #[tokio::test]
-async fn a_cancel_settles_an_ownerless_open_turn() {
+async fn a_cancel_closes_an_ownerless_waiting_turn() {
     let fixture = fixture(false).await;
     seed_stale_turn(&fixture.store, "turn_stale").await;
     let mut cancel = steer_submission("cancel-stale", "cancel");
@@ -150,14 +152,16 @@ async fn a_cancel_settles_an_ownerless_open_turn() {
         .service
         .accept_input(&logical_id(), cancel)
         .await
-        .expect("a cancel reconciles the stale turn");
+        .expect("a cancel settles the stale turn");
     assert_eq!(accepted.disposition, Disposition::Inserted);
     let turn = fixture
         .service
         .get_turn(&logical_id(), "turn_stale")
         .await
         .unwrap();
-    assert_eq!(turn.status, "failed");
+    assert_eq!(turn.status, "cancelled");
+    assert_eq!(turn.started_at, Some(100));
+    assert!(turn.completed_at.is_some());
 }
 
 /// A live turn is never settled by a read, whether its slot or only its
@@ -165,14 +169,14 @@ async fn a_cancel_settles_an_ownerless_open_turn() {
 #[tokio::test]
 async fn a_running_turn_is_never_settled_by_a_read() {
     let fixture = fixture(false).await;
-    open_turn(&fixture.runtime, "req-1", "turn_live").await;
+    open_turn(&fixture.runtime, "req-1", "turn_active").await;
 
     let view = fixture.service.get_session(&logical_id()).await.unwrap();
     assert_eq!(view.status, SessionStatus::InProgress);
     assert_eq!(view.turn.request_id.as_deref(), Some("req-1"));
     let row = fixture
         .store
-        .swarm_get_turn(LOGICAL_ID, "turn_live")
+        .swarm_get_turn(LOGICAL_ID, "turn_active")
         .await
         .unwrap()
         .unwrap();

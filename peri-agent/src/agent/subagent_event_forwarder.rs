@@ -168,14 +168,14 @@ async fn forward_subagent_events(
                 }
             }
             Some(ev) = handles.render_rx.recv() => {
-                // 过滤：子 Agent 的 TurnCommitted / HitlPending 不应转发到父 Agent
-                // （TurnCompleted 已迁移到 RenderEvent；HitlPending 由父 Agent
+                // 过滤：子 Agent 的 StepCommitted / HitlPending 不应转发到父 Agent
+                // （StepCommitted 已迁移到 RenderEvent；HitlPending 由父 Agent
                 //  HITL 中间件独立处理，转发会导致双重审批弹窗）
                 let should_forward = !matches!(
                     &ev,
-                    crate::agent::events_v2::RenderEvent::TurnCompleted { .. }
+                    crate::agent::events_v2::RenderEvent::StepCommitted { .. }
                     | crate::agent::events_v2::RenderEvent::HitlPending { .. }
-                    | crate::agent::events_v2::RenderEvent::TurnSuspended { .. }
+                    | crate::agent::events_v2::RenderEvent::AttemptSuspended { .. }
                 );
                 if should_forward {
                     // Langfuse bridge 调用必须在 ev 被 render_event_to_executor move 之前
@@ -202,8 +202,8 @@ async fn forward_subagent_events(
                 }
             }
             Some(ev) = handles.state_rx.recv() => {
-                // 过滤：子 Agent 的 StateSnapshot / TurnSuspended 不应转发到
-                // 父 Agent（StateSnapshot 不应污染父 transcript；TurnSuspended
+                // 过滤：子 Agent 的 StateSnapshot / AttemptSuspended 不应转发到
+                // 父 Agent（StateSnapshot 不应污染父 transcript；AttemptSuspended
                 // 是子 Agent 自身挂起信号，转发会让父 TUI 错误归档 current_turn
                 // 并停止 loading——父子并行时父 turn 仍在运行）。
                 let should_forward = !matches!(

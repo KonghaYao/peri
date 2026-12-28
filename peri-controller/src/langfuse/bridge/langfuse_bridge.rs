@@ -214,10 +214,10 @@ impl LangfuseBridge {
             UnifiedLangfuseEvent::StageStarted {
                 agent_id,
                 stage,
-                turn_id,
+                attempt_id,
             } => {
                 drop(t);
-                self.start_stage(agent_id, *stage, turn_id, active_stage);
+                self.start_stage(agent_id, *stage, attempt_id, active_stage);
             }
             UnifiedLangfuseEvent::StageEnded { agent_id, status } => {
                 lifecycle::finish_stage(&mut t, agent_id, *status, active_stage);
@@ -234,7 +234,7 @@ impl LangfuseBridge {
             UnifiedLangfuseEvent::AiReasoningChunk { agent_id, text } => {
                 t.on_ai_reasoning_chunk(agent_id, text);
             }
-            UnifiedLangfuseEvent::TurnError { reason } => {
+            UnifiedLangfuseEvent::AttemptError { reason } => {
                 t.on_turn_error(*reason);
             }
             UnifiedLangfuseEvent::SessionStarted { frozen_summary } => {

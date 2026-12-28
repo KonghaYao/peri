@@ -12,9 +12,9 @@
 //!
 //! ## 关键不变量（修改者必读）
 //!
-//! - **render 通道（含 TurnCompleted）必须先于 State 通道被消费**：跨通道 biased `select!`
+//! - **render 通道（含 StepCommitted）必须先于 State 通道被消费**：跨通道 biased `select!`
 //!   只保证单次迭代内的优先级，不保证跨迭代——若 iter2 的 TextChunk 先于 iter1 的
-//!   TurnCompleted 被消费，会污染 partial，渲染出 "新文本在旧工具之前" 的错乱。因此
+//!   StepCommitted 被消费，会污染 partial，渲染出 "新文本在旧工具之前" 的错乱。因此
 //!   `biased` 指令不可移除，`render_rx` 分支必须排在 `state_rx` 之前。
 //! - **observe_rx 使用 broadcast channel**：需同时处理 `Lagged`（仅 warn，不 panic）与
 //!   `Closed`（break 退出）。
@@ -29,7 +29,7 @@ use peri_acp_types::runtime::UnstampedEvent;
 use peri_agent::agent::LangfuseBridgeLike;
 use peri_controller::langfuse::bridge::LangfuseBridge;
 
-/// 从协议载荷提取 message_id：chunk 保留消息级身份，工具事件由 turn_id 派生；
+/// 从协议载荷提取 message_id：chunk 保留消息级身份，工具事件由 attempt_id 派生；
 /// 提取结果作为 envelope 身份的一部分。
 fn extract_message_id(event: &ExecutorEvent) -> Option<String> {
     match event {
@@ -48,7 +48,7 @@ fn extract_message_id(event: &ExecutorEvent) -> Option<String> {
 /// 闭包投递到调用方指定的目标。
 ///
 /// **事件三层化（3.0 M-event-chain）**：闭包签名携带 `UnstampedEvent`（事件源
-/// 身份：turn_id / agent_id / message_id / delivery_class）与事件载荷。
+/// 身份：attempt_id / agent_id / message_id / delivery_class）与事件载荷。
 /// 调用方（ACP 发射点）应把两者交给 Controller（`Controller::publish_event`）
 /// 统一发射——Controller 经 Runtime 补打 session_id / session_seq 后广播，
 /// ACP 协议化消费侧从 `Controller::subscribe` 订阅（不再直连
@@ -93,7 +93,7 @@ pub(crate) async fn forward_eventbus<F>(
     F: Fn(UnstampedEvent, ExecutorEvent) + Send + Sync + 'static,
 {
     loop {
-        // biased + render 优先：保证 Render 通道（含 TurnCompleted）先于 State 通道
+        // biased + render 优先：保证 Render 通道（含 StepCommitted）先于 State 通道
         // 被消费，否则 partial 污染（详见模块顶部不变量注释）。
         tokio::select! {
             biased;
@@ -107,11 +107,11 @@ pub(crate) async fn forward_eventbus<F>(
                 if let Some(ref bridge) = bridge {
                     bridge.process_render_event(&ev);
                 }
-                let turn_id = ev.turn_id();
+                let attempt_id = ev.attempt_id().to_string();
                 let agent_id = ev.agent_id();
                 if let Some(exec_ev) = event_v2::render_event_to_executor(ev) {
                     let source = UnstampedEvent::new(
-                        turn_id.to_string(),
+                        attempt_id,
                         agent_id.to_string(),
                         extract_message_id(&exec_ev),
                         EventDeliveryClass::Critical,
@@ -120,11 +120,11 @@ pub(crate) async fn forward_eventbus<F>(
                 }
             }
             Some(ev) = handles.state_rx.recv() => {
-                let turn_id = ev.turn_id();
+                let attempt_id = ev.attempt_id().to_string();
                 let agent_id = ev.agent_id();
                 if let Some(exec_ev) = event_v2::state_event_to_executor(ev) {
                     let source = UnstampedEvent::new(
-                        turn_id.to_string(),
+                        attempt_id,
                         agent_id.to_string(),
                         extract_message_id(&exec_ev),
                         EventDeliveryClass::Critical,
@@ -145,11 +145,11 @@ pub(crate) async fn forward_eventbus<F>(
                             // 共享入口在采样后借用请求 Arc，避免在冻结准入前复制上下文。
                             bridge.process_observe_event(&ev);
                         }
-                        let turn_id = ev.turn_id();
+                        let attempt_id = ev.attempt_id().to_string();
                         let agent_id = ev.agent_id();
                         if let Some(exec_ev) = event_v2::observe_event_to_executor(ev) {
                             let source = UnstampedEvent::new(
-                                turn_id.to_string(),
+                                attempt_id,
                                 agent_id.to_string(),
                                 extract_message_id(&exec_ev),
                                 EventDeliveryClass::Broadcast,

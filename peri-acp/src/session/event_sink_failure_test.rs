@@ -45,6 +45,7 @@ async fn real_transport_send_failures_propagate_for_delivery_and_reminder() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             user_input_queue: true,
             system_reminder: true,
             ..PeriCaps::default()
@@ -88,19 +89,24 @@ async fn completion_waits_for_settlement_and_reports_late_failure_once() {
     sink.caps_registry.insert(
         "s1".into(),
         PeriCaps {
+            event_schema: Some(2),
             user_input_queue: true,
             ..PeriCaps::default()
         },
     );
-    let completion = crate::session::event_sink::TurnCompletion::default();
+    let completion = crate::session::event_sink::AttemptCompletion::default();
     let sink = sink.with_completion(Some(completion.clone()));
     sink.push_done("s1", "end_turn", Some("ticket")).await;
     assert!(transport.notifications.lock().unwrap().is_empty());
-    completion.clone().publish(transport.as_ref(), true).await;
-    completion.publish(transport.as_ref(), false).await;
+    completion
+        .clone()
+        .publish(transport.as_ref(), true, true)
+        .await;
+    completion.publish(transport.as_ref(), false, false).await;
     let messages = transport.notifications.lock().unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, "session/update");
     assert_eq!(messages[0].1["update"]["stopReason"], "error");
     assert_eq!(messages[0].1["_meta"]["peri.requestId"], "ticket");
+    assert_eq!(messages[0].1["_meta"]["peri.pendingContinuation"], true);
 }

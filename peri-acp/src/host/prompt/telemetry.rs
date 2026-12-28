@@ -9,17 +9,21 @@ use std::sync::Arc;
 pub(super) fn build_langfuse_hooks(
     langfuse_session: Option<&Arc<LangfuseSession>>,
     session_id: &str,
+    attempt_id: &peri_acp_types::identity::AttemptId,
 ) -> Option<executor::LangfuseHooks> {
     langfuse_session.map(|s| {
         let session_clone = Arc::clone(s);
         let config = session_clone.config.clone();
         let session: std::sync::Arc<dyn peri_controller::langfuse::LangfuseSessionLike> =
             session_clone;
-        let tracer = Arc::new(parking_lot::Mutex::new(LangfuseTracer::new(
-            session,
-            session_id.to_owned(),
-            config,
-        )));
+        let tracer = Arc::new(parking_lot::Mutex::new(
+            LangfuseTracer::new_with_attempt_id(
+                session,
+                session_id.to_owned(),
+                attempt_id.clone(),
+                config,
+            ),
+        ));
         executor::LangfuseHooks {
             on_turn_start: {
                 let tracer = Arc::clone(&tracer);
@@ -30,13 +34,13 @@ pub(super) fn build_langfuse_hooks(
             on_turn_end: {
                 let tracer = Arc::clone(&tracer);
                 Arc::new(
-                    move |outcome: peri_acp_types::session::TurnTelemetryOutcome| {
+                    move |outcome: peri_acp_types::session::AttemptTelemetryOutcome| {
                         tracer.lock().on_turn_end(outcome).into()
                     },
                 )
                     as Arc<
                         dyn Fn(
-                                peri_acp_types::session::TurnTelemetryOutcome,
+                                peri_acp_types::session::AttemptTelemetryOutcome,
                             ) -> Option<tokio::task::JoinHandle<()>>
                             + Send
                             + Sync,

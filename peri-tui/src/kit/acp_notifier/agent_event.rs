@@ -50,8 +50,8 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
             is_error,
         }),
         // ── §4.8 Agent Event Extensions (P1-5) ──
-        AcpEvent::TurnCommitted { messages, steps } => {
-            Some(AcpEventData::TurnCommitted { messages, steps })
+        AcpEvent::StepCommitted { messages, steps } => {
+            Some(AcpEventData::StepCommitted { messages, steps })
         }
         AcpEvent::CompactStarted => Some(AcpEventData::CompactStarted),
         AcpEvent::CompactCompleted {
@@ -164,7 +164,7 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
         // TurnSuspended：bg agent/cron/workflow 挂起信号——归档 current_turn、
         // 停止 loading spinner。双轨下线后（2026-08-05-3.0-m-event-chain-canonical）
         // 此信号仅经 ACP peri/agent_event 通道送达。
-        AcpEvent::TurnSuspended { .. } => Some(AcpEventData::TurnSuspended),
+        AcpEvent::AttemptSuspended { .. } => Some(AcpEventData::TurnSuspended),
         // OAuth 授权事件（host 级，跨 session）：OauthNeeded 打开 popup 收集
         // 授权码，Completed/Failed 关闭 popup 并提示结果。
         AcpEvent::OauthNeeded {
@@ -223,7 +223,7 @@ mod tests {
             "content": [{"type": "text", "text": "a \"quoted\" reply"}]
         })];
         for (kind, mut value) in [
-            ("turn_committed", serde_json::json!({"steps": 1})),
+            ("step_committed", serde_json::json!({"steps": 1})),
             (
                 "rewind_completed",
                 serde_json::json!({"summary": "rewound"}),
@@ -240,7 +240,7 @@ mod tests {
             let mut payload = serde_json::json!({"type": kind, "value": value});
             let event = serde_json::from_value(payload.clone()).expect("structured event");
             match decode_agent_event(event) {
-                Some(AcpEventData::TurnCommitted { messages, .. })
+                Some(AcpEventData::StepCommitted { messages, .. })
                 | Some(AcpEventData::RewindCompleted { messages })
                 | Some(AcpEventData::CompactCompleted { messages, .. }) => {
                     assert_eq!(messages, expected);
@@ -250,6 +250,28 @@ mod tests {
             payload["value"]["messages"] = serde_json::json!("[]");
             assert!(serde_json::from_value::<AcpEvent>(payload).is_err());
         }
+    }
+
+    #[test]
+    fn attempt_suspension_preserves_view_and_rejects_removed_wire_types() {
+        let attempt = peri_acp_types::identity::AttemptId::new();
+        let event = serde_json::json!({"type":"attempt_suspended","value":{"attempt_id":attempt,"agent_id":"agent"}});
+        let decoded: AcpEvent = serde_json::from_value(event).unwrap();
+        assert!(
+            matches!(&decoded, AcpEvent::AttemptSuspended { attempt_id, .. } if attempt_id == attempt.as_str())
+        );
+        assert!(matches!(
+            decode_agent_event(decoded),
+            Some(AcpEventData::TurnSuspended)
+        ));
+        for removed in [["turn", "suspended"], ["turn", "committed"]] {
+            let payload = serde_json::json!({"type":removed.join("_"),"value":{"attempt_id":attempt,"agent_id":"agent","steps":1,"messages":[]}});
+            assert!(serde_json::from_value::<AcpEvent>(payload).is_err());
+        }
+        assert!(matches!(
+            AcpEventData::decode(&["turn", "suspended"].join("-"), serde_json::Value::Null),
+            AcpEventData::Unknown { .. }
+        ));
     }
 
     #[test]

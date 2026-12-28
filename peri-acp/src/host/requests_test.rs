@@ -162,7 +162,7 @@ async fn start_session_server_loop(
             json!({
                 "protocolVersion": 2,
                 "info": {"name": "session-request-tests", "version": "1"},
-                "capabilities": {"_meta": {"peri.extensions": true, "peri.userInputQueue": true}}
+                "capabilities": {"_meta": {"peri.extensions": true, "peri.eventSchema":2,"peri.userInputQueue": true}}
             }),
         )
         .await

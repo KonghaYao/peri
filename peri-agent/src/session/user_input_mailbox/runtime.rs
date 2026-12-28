@@ -19,7 +19,11 @@ impl UserInputMailbox {
         if !state.valid || state.paused || state.active.is_some() || state.ready.is_empty() {
             return None;
         }
-        let ticket = crate::session::user_input_mailbox::state::new_ticket();
+        let mut ticket = crate::session::user_input_mailbox::state::new_ticket();
+        ticket.direct_prompt = state
+            .records
+            .iter()
+            .any(|record| record.direct_prompt && state.ready.contains(&record.input_id));
         state.active = Some(ActiveRun {
             ticket: ticket.clone(),
             cancel: None,
@@ -132,7 +136,11 @@ impl UserInputMailbox {
     }
 
     /// 宿主须可靠投递此 Agent 事件后才开始执行，确保客户端 HITL lease 已存在。
-    pub fn run_started_event(&self, ticket: &UserInputRunTicket) -> Option<StateEvent> {
+    pub fn run_started_event(
+        &self,
+        ticket: &UserInputRunTicket,
+        attempt_id: peri_acp_types::identity::AttemptId,
+    ) -> Option<StateEvent> {
         let state = self.state.lock();
         if !state.valid
             || !state
@@ -143,7 +151,7 @@ impl UserInputMailbox {
             return None;
         }
         Some(StateEvent::UserInputRunStarted {
-            turn_id: self.control_turn,
+            attempt_id,
             agent_id: self.control_agent,
             generation: self.generation.clone(),
             request_id: ticket.id.clone(),

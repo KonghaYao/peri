@@ -24,6 +24,8 @@ export async function initializeAcpClient(transport: Transport, options: AcpInit
     });
     if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION)
         throw new Error("Unsupported ACP protocol version");
+    if (initialized.capabilities?._meta?.["peri.eventSchema"] !== 2)
+        throw new Error("unsupported_peri_event_schema; supported: [2]");
     if (initialized.capabilities?._meta?.["peri.extensions"] !== true)
         throw new Error("ACP v2 host does not support Peri session extensions. If Peri is unconfigured, run peri --setup.");
 }

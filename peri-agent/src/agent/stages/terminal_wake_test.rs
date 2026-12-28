@@ -66,7 +66,7 @@ async fn test_idle_loop_exits_when_registry_completes_without_queue_message() {
         None,
     );
     let suspended = Arc::new(TestAtomicBool::new(false));
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_idle_waiting()
         .with_idle_should_wait({
@@ -122,7 +122,7 @@ async fn test_idle_loop_cancel_returns_interrupted_and_clears_suspended() {
         None,
     );
     let suspended = Arc::new(TestAtomicBool::new(false));
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_idle_waiting()
         .with_idle_should_wait({
@@ -172,7 +172,7 @@ async fn test_idle_loop_consumes_queued_completion_before_terminal_registry_chec
     let suspended = Arc::new(TestAtomicBool::new(false));
     let injected = Arc::new(TestAtomicBool::new(false));
     let llm_called = Arc::new(TestAtomicBool::new(false));
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(Arc::new(FinalAnswerLlm {
             calls: Arc::clone(&llm_called),

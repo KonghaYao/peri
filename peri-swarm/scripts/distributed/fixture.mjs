@@ -264,7 +264,7 @@ export async function start(node, options = {}) {
   }, 30000);
   const client = new OpenAI({
     apiKey, baseURL: `${node.origin}/v1`, maxRetries: 0, timeout: 12000,
-    defaultHeaders: { 'x-peri-swarm-expect': '1' },
+    defaultHeaders: { 'x-peri-swarm-expect': '2' },
     fetch: async (url, options) => {
       const before = performance.now();
       const entry = { node: node.i, generation, method: options.method, path: new URL(url).pathname };
@@ -276,7 +276,7 @@ export async function start(node, options = {}) {
       });
       entry.status = response.status;
       entry.ms = Math.round(performance.now() - before);
-      assert.equal(response.headers.get('x-peri-swarm-contract'), '1');
+      assert.equal(response.headers.get('x-peri-swarm-contract'), '2');
       if (!response.ok) {
         const problem = (await response.clone().json()).error;
         entry.code = problem.code;

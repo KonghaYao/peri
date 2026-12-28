@@ -28,8 +28,8 @@
 //!   恢复 durable history，提交结果不确定时返回 Internal 并要求冷恢复。
 //!   命令返回路径均发送 `push_done`。
 //! - `build_and_execute_agent_v2` 末尾的 cancel cascade 仍在循环失败后触发，
-//!   且与 failure / `TurnEnded` 共用一次 post-flush cancel 采样的
-//!   单一终态分类；顺序保持 failure 事件 → `TurnEnded` → cascade
+//!   且与 failure / `AttemptEnded` 共用一次 post-flush cancel 采样的
+//!   单一终态分类；顺序保持 failure 事件 → `AttemptEnded` → cascade
 //! - `collect_result` 严格 "close → wait_for_pump(10s timeout) → drain recall"，
 //!   顺序不变（pump 必须先 close sender 才能退出 recv 循环）；泵未送达终态时
 //!   本轮按失败结算，避免客户端缺 `done` 停在 loading

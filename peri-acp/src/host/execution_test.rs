@@ -10,13 +10,13 @@ use serde_json::Value;
 use serial_test::serial;
 use std::sync::Arc;
 
-fn execution_identity(events: &[(String, Value)]) -> String {
+fn execution_identity(events: &[(String, Value)], run_kind: &str) -> Value {
     let starts = events
         .iter()
         .filter(|(method, params)| {
             method == "session/update"
                 && params["update"]["state"] == "running"
-                && params["_meta"]["peri.runKind"] == "execution"
+                && params["_meta"]["peri.runKind"] == run_kind
         })
         .map(|(_, params)| {
             params["_meta"]["peri.requestId"]
@@ -37,7 +37,35 @@ fn execution_identity(events: &[(String, Value)]) -> String {
         .collect::<Vec<_>>();
     assert_eq!(terminals.len(), 1);
     assert_eq!(terminals[0].1["_meta"]["peri.requestId"], starts[0]);
-    starts[0].clone()
+    terminals[0].1.clone()
+}
+
+#[test]
+fn run_kind_maps_origin_to_execution_queued_continuation() {
+    use crate::host::PromptOrigin;
+    for (origin, expected) in [
+        (PromptOrigin::User, "execution"),
+        (PromptOrigin::Scheduled, "execution"),
+        (PromptOrigin::QueuedUser, "queued"),
+        (
+            PromptOrigin::Continuation {
+                mq_steering: true,
+                pending_result: false,
+                recovery: false,
+            },
+            "continuation",
+        ),
+        (
+            PromptOrigin::Continuation {
+                mq_steering: false,
+                pending_result: false,
+                recovery: true,
+            },
+            "continuation",
+        ),
+    ] {
+        assert_eq!(origin.run_kind().as_str(), expected);
+    }
 }
 
 #[tokio::test]
@@ -69,7 +97,8 @@ async fn internal_execution_announces_identity_and_matching_terminal() {
     .await
     .unwrap();
     assert_eq!(response["stopReason"], "end_turn");
-    execution_identity(&harness.recorded.notifications());
+    let idle = execution_identity(&harness.recorded.notifications(), "continuation");
+    assert_eq!(idle["_meta"]["peri.pendingContinuation"], false);
     harness
         .cfg
         .session_manager
@@ -78,7 +107,7 @@ async fn internal_execution_announces_identity_and_matching_terminal() {
 
 #[tokio::test]
 #[serial]
-async fn failed_execution_assembly_closes_the_announced_identity_once() {
+async fn pending_continuation_is_computed_after_attempt_cleanup_on_assembly_failure() {
     let harness = ActivationHarness::new().await;
     harness
         .cfg
@@ -112,7 +141,8 @@ async fn failed_execution_assembly_closes_the_announced_identity_once() {
     .await
     .unwrap_err();
     assert!(error.message.contains("frozen"));
-    execution_identity(&harness.recorded.notifications());
+    let idle = execution_identity(&harness.recorded.notifications(), "continuation");
+    assert_eq!(idle["_meta"]["peri.pendingContinuation"], false);
     let sessions = harness.sessions.lock().await;
     assert!(sessions[&harness.session_id].cancel_token.is_none());
     assert!(!sessions[&harness.session_id].continuation_in_flight);
@@ -184,7 +214,8 @@ async fn idle_schedule_approval_is_bracketed_by_its_own_identity() {
     .await
     .unwrap());
     let events = harness.recorded.notifications();
-    execution_identity(&events);
+    let idle = execution_identity(&events, "execution");
+    assert_eq!(idle["_meta"]["peri.pendingContinuation"], false);
     let start = events
         .iter()
         .position(|(method, params)| {

@@ -1,5 +1,5 @@
 //! 从 reason.rs 分离的测试模块
-use crate::agent::events_v2::{EventBus, EventBusConfig, ObserveEvent, TurnErrorReason};
+use crate::agent::events_v2::{AttemptErrorReason, EventBus, EventBusConfig, ObserveEvent};
 use crate::agent::stages::ReasonInput;
 use crate::agent::stages::StageContext;
 use crate::error::AgentError;
@@ -16,7 +16,7 @@ fn make_context() -> StageContext {
     let cwd: Arc<str> = Arc::from("/tmp/test");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
@@ -34,7 +34,7 @@ async fn test_run_reason_emits_llm_call_end_with_correct_step() {
     let cwd: Arc<str> = Arc::from("/tmp/step");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_event_bus(event_bus)
         .build();
@@ -61,7 +61,7 @@ async fn test_run_reason_emits_llm_call_end_with_correct_step() {
         ev_end0
     );
 
-    // 排空 step 0 的 TurnError 事件（新增的 TurnError emit 会在同一步中产生 3 个事件）
+    // 排空 step 0 的 AttemptError 事件（新增的 AttemptError emit 会在同一步中产生 3 个事件）
     let _ = handles.try_observe();
 
     // Act 2：推进 step → step=1，再次 run_reason
@@ -118,11 +118,11 @@ async fn test_reason_captures_message_snapshot() {
     assert!(result.is_err());
 }
 
-/// 验证 LLM 返回 Interrupted 时 TurnError 事件被 emit 为 Interrupted 原因
+/// 验证 LLM 返回 Interrupted 时 AttemptError 事件被 emit 为 Interrupted 原因
 ///
 /// S1.3 回归锁定：NullReactLLM 直接返回 `Err(AgentError::Interrupted)`（cancel
 /// 竞态窗口无法自然触发，用 mock 注入）；旧实现 match 两分支相同，把 Interrupted
-/// 吞成 LlmFailure。覆盖：reason.rs 错误分支 → TurnErrorReason::Interrupted。
+/// 吞成 LlmFailure。覆盖：reason.rs 错误分支 → AttemptErrorReason::Interrupted。
 #[tokio::test]
 async fn test_run_reason_emits_turn_error_interrupted_on_null_llm() {
     let (bus, mut handles) = EventBus::new(EventBusConfig::default());
@@ -131,7 +131,7 @@ async fn test_run_reason_emits_turn_error_interrupted_on_null_llm() {
     let cwd: Arc<str> = Arc::from("/tmp/interrupted");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_event_bus(event_bus)
         .build();
@@ -142,15 +142,15 @@ async fn test_run_reason_emits_turn_error_interrupted_on_null_llm() {
     })
     .await;
 
-    // 收集所有 ObserveEvent，检查 TurnError 是否存在且 reason 为 Interrupted
+    // 收集所有 ObserveEvent，检查 AttemptError 是否存在且 reason 为 Interrupted
     let mut found_turn_error = false;
     let mut found_llm_call_end = false;
     while let Some(ev) = handles.try_observe() {
         match ev {
-            ObserveEvent::TurnError { reason, .. } => {
+            ObserveEvent::AttemptError { reason, .. } => {
                 assert_eq!(
                     reason,
-                    TurnErrorReason::Interrupted,
+                    AttemptErrorReason::Interrupted,
                     "LLM 自报取消必须映射为 Interrupted，不能吞成 LlmFailure"
                 );
                 found_turn_error = true;
@@ -162,7 +162,7 @@ async fn test_run_reason_emits_turn_error_interrupted_on_null_llm() {
             _ => {}
         }
     }
-    assert!(found_turn_error, "Interrupted 时应 emit TurnError");
+    assert!(found_turn_error, "Interrupted 时应 emit AttemptError");
     assert!(found_llm_call_end, "应同时 emit LlmCallEnd（现有行为）");
 }
 
@@ -203,7 +203,7 @@ async fn run_success_reason(
     let cwd: Arc<str> = Arc::from("/tmp/usage-shape");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_event_bus(Arc::new(bus))
         .with_llm(Arc::new(FixedUsageLlm {
@@ -309,7 +309,7 @@ impl crate::middleware::Middleware for RecordingErrorMiddleware {
 }
 
 /// [S1.3] mock LLM 直接返回 `Err(Interrupted)`：
-/// 1. TurnError 的 reason 为 Interrupted（不误报 LlmFailure）；
+/// 1. AttemptError 的 reason 为 Interrupted（不误报 LlmFailure）；
 /// 2. `run_on_error` 仍被调用（middleware on_error 收到 Interrupted，
 ///    副作用与现有 LlmFailure 路径一致，issue 声明可接受）。
 #[tokio::test]
@@ -324,7 +324,7 @@ async fn test_run_reason_interrupted_runs_on_error_with_interrupted() {
     let cwd: Arc<str> = Arc::from("/tmp/interrupted-on-error");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_event_bus(event_bus)
         .with_middleware_chain(Arc::new(chain))
@@ -342,15 +342,18 @@ async fn test_run_reason_interrupted_runs_on_error_with_interrupted() {
         result
     );
 
-    // TurnError reason == Interrupted
+    // AttemptError reason == Interrupted
     let mut found_interrupted_reason = false;
     while let Some(ev) = handles.try_observe() {
-        if let ObserveEvent::TurnError { reason, .. } = ev {
-            assert_eq!(reason, TurnErrorReason::Interrupted);
+        if let ObserveEvent::AttemptError { reason, .. } = ev {
+            assert_eq!(reason, AttemptErrorReason::Interrupted);
             found_interrupted_reason = true;
         }
     }
-    assert!(found_interrupted_reason, "应 emit TurnError(Interrupted)");
+    assert!(
+        found_interrupted_reason,
+        "应 emit AttemptError(Interrupted)"
+    );
 
     // run_on_error 行为：middleware on_error 被调用且收到 Interrupted
     let recorded = calls
@@ -399,7 +402,7 @@ async fn test_run_reason_error_hook_observes_closed_steer_gate() {
     let cwd: Arc<str> = Arc::from("/tmp/closed-steer-gate");
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let inbox = Arc::new(SessionInbox::new(Arc::new(session.queue().clone())));
     let mailbox = UserInputMailbox::new("session".into(), inbox, Arc::new(|_| {}));
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));

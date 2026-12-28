@@ -34,16 +34,47 @@ pub(crate) fn idle_update(reason: &str) -> serde_json::Value {
     update
 }
 
-/// Per-turn completion barrier. The event pump finishes before transcript
+#[derive(Clone, Copy)]
+pub(crate) enum RunKind {
+    Execution,
+    Queued,
+    Continuation,
+}
+
+impl RunKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Execution => "execution",
+            Self::Queued => "queued",
+            Self::Continuation => "continuation",
+        }
+    }
+}
+
+pub(crate) const PENDING_CONTINUATION_KEY: &str = "peri.pendingContinuation";
+
+pub(crate) fn set_pending_continuation(payload: &mut serde_json::Value, expected: bool) {
+    payload["_meta"][PENDING_CONTINUATION_KEY] = json!(expected);
+}
+
+/// Attempt completion barrier. The event pump finishes before transcript
 /// adoption and mailbox settlement. Publishing idle at that point allows an
 /// immediate resume to race the previous turn's lifecycle lock.
 #[derive(Clone, Default)]
-pub(crate) struct TurnCompletion(Arc<parking_lot::Mutex<Option<serde_json::Value>>>);
+pub(crate) struct AttemptCompletion(Arc<parking_lot::Mutex<Option<(serde_json::Value, bool)>>>);
 
-impl TurnCompletion {
-    pub(crate) async fn publish(self, transport: &dyn AcpTransport, failed: bool) {
+impl AttemptCompletion {
+    pub(crate) async fn publish(
+        self,
+        transport: &dyn AcpTransport,
+        failed: bool,
+        pending_continuation: bool,
+    ) {
         let pending = self.0.lock().take();
-        if let Some(mut payload) = pending {
+        if let Some((mut payload, schema_two)) = pending {
+            if schema_two {
+                set_pending_continuation(&mut payload, pending_continuation);
+            }
             if failed && payload["update"]["stopReason"] != "cancelled" {
                 payload["update"] = idle_update("error");
             }

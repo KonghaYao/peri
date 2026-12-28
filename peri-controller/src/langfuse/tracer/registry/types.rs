@@ -75,7 +75,7 @@ pub(crate) enum GateEvent {
     StageStarted {
         agent_id: String,
         stage: Stage,
-        turn_id: String,
+        attempt_id: String,
     },
     LlmCallStart {
         agent_id: String,

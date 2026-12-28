@@ -87,7 +87,7 @@ impl StageSpans {
         agent_id: &str,
         stage: Stage,
         trace_id: &str,
-        _turn_id: &str,
+        _attempt_id: &str,
         parent_observation_id: &str,
     ) -> (StageHandle, Option<StageHandle>) {
         let replaced = self.active.remove(agent_id).map(|a| a.handle);

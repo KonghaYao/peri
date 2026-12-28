@@ -1,4 +1,4 @@
-use crate::session::turn::TurnContext;
+use crate::session::attempt::AttemptContext;
 use peri_acp_types::session::TurnId;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -6,13 +6,16 @@ use tokio_util::sync::CancellationToken;
 #[test]
 fn current_run_identity_is_stable_and_distinct() {
     let cancellation = Arc::new(CancellationToken::new());
-    let context = TurnContext::new(Arc::from("/tmp"), Arc::clone(&cancellation));
-    let other = TurnContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
+    let context = AttemptContext::new(Arc::from("/tmp"), Arc::clone(&cancellation));
+    let other = AttemptContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
     let binding = context.execution_binding();
     context.advance_step();
     cancellation.cancel();
     assert_eq!(context.execution_binding(), binding);
     assert_eq!(context.turn_id(), binding.turn_id);
+    assert_eq!(context.attempt_id(), &binding.attempt_id);
+    assert_ne!(context.attempt_id().as_str(), binding.turn_id.to_string());
+    assert_ne!(context.attempt_id(), other.attempt_id());
     assert_ne!(binding, other.execution_binding());
 }
 
@@ -29,7 +32,7 @@ fn test_turn_id_unique_and_ordered() {
 fn test_turn_context_step_advances() {
     let cwd: Arc<str> = Arc::from("/tmp");
     let token = Arc::new(CancellationToken::new());
-    let ctx = TurnContext::new(cwd, token);
+    let ctx = AttemptContext::new(cwd, token);
 
     assert_eq!(ctx.current_step(), 0);
     assert_eq!(ctx.advance_step(), 1);
@@ -42,7 +45,7 @@ fn test_turn_context_step_advances() {
 fn test_turn_context_cancel_propagates() {
     let cwd: Arc<str> = Arc::from("/tmp");
     let token = Arc::new(CancellationToken::new());
-    let ctx = TurnContext::new(cwd, token.clone());
+    let ctx = AttemptContext::new(cwd, token.clone());
 
     assert!(!ctx.is_cancelled());
     token.cancel();
@@ -53,7 +56,7 @@ fn test_turn_context_cancel_propagates() {
 fn test_turn_context_child_token_cascades() {
     let cwd: Arc<str> = Arc::from("/tmp");
     let token = Arc::new(CancellationToken::new());
-    let ctx = TurnContext::new(cwd, token.clone());
+    let ctx = AttemptContext::new(cwd, token.clone());
 
     let child = ctx.child_token();
     assert!(!child.is_cancelled());

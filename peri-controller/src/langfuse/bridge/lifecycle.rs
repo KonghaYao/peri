@@ -11,12 +11,12 @@ impl LangfuseBridge {
         &self,
         agent_id: &str,
         stage: Stage,
-        turn_id: &str,
+        attempt_id: &str,
         active_stage: &mut HashMap<String, StageHandle>,
     ) {
         let handle = {
             let mut tracer = self.tracer.lock();
-            tracer.on_stage_start_gated(agent_id, stage, turn_id)
+            tracer.on_stage_start_gated(agent_id, stage, attempt_id)
         };
         if let Some(handle) = handle {
             active_stage.insert(agent_id.to_string(), handle);

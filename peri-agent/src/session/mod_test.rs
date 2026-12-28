@@ -79,7 +79,7 @@ fn test_start_turn_creates_fresh_context() {
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd.clone(), frozen, None);
 
-    let ctx = session.start_turn();
+    let ctx = session.start_attempt();
     assert_eq!(ctx.current_step(), 0, "新 turn 的 step 应为 0");
     assert_eq!(&*ctx.cwd, "/tmp/project", "turn 应共享 session 的 cwd");
     assert!(!ctx.is_cancelled(), "新 turn 不应已取消");
@@ -95,12 +95,12 @@ fn test_start_turn_independent_turn_ids() {
     let frozen = FrozenContext::builder().build();
     let session = Session::new(cwd, frozen, None);
 
-    let ctx1 = session.start_turn();
-    let ctx2 = session.start_turn();
+    let ctx1 = session.start_attempt();
+    let ctx2 = session.start_attempt();
     assert_ne!(
         ctx1.turn_id(),
         ctx2.turn_id(),
-        "每次 start_turn 应生成独立 TurnId"
+        "每次 start_attempt 应生成独立 TurnId"
     );
 }
 
@@ -165,7 +165,7 @@ fn test_new_with_cancel_and_queue_cancel_propagates() {
     let session =
         Session::new_with_cancel_and_queue(cwd, frozen, None, cancel.clone(), MessageQueue::new());
 
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     assert!(!turn.is_cancelled());
     cancel.cancel();
     assert!(turn.is_cancelled(), "linked cancel token 应传播到 turn");

@@ -1,6 +1,7 @@
 //! The same ACP v2 handshake is required on every connection, including setup.
 
 use peri_acp_types::mcp_apps_facade::McpAppsCapability;
+use peri_acp_types::peri_caps::{PERI_EVENT_SCHEMA, PERI_EVENT_SCHEMA_KEY};
 use peri_acp_types::PeriCaps;
 use serde_json::{json, Value};
 
@@ -32,6 +33,19 @@ pub fn validate_initialize(params: &Value) -> Result<(), AcpError> {
             .is_some_and(|meta| !meta.is_object() && !meta.is_null())
     {
         return Err(AcpError::new(-32602, "Invalid ACP v2 info or capabilities"));
+    }
+    if let Some(meta) = params["capabilities"]["_meta"].as_object() {
+        let caps = PeriCaps::from_client_meta(meta);
+        if (meta.contains_key(PERI_EVENT_SCHEMA_KEY) || caps.consumes_peri_events())
+            && caps.event_schema != Some(PERI_EVENT_SCHEMA)
+        {
+            return Err(
+                AcpError::new(-32602, "Unsupported Peri event schema").with_data(json!({
+                    "reason": "unsupported_peri_event_schema",
+                    "supported": [PERI_EVENT_SCHEMA],
+                })),
+            );
+        }
     }
     Ok(())
 }

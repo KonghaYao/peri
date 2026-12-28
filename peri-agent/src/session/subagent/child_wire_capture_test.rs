@@ -329,7 +329,7 @@ async fn concurrent_child_requests_keep_parent_tool_causality_across_resume() {
 
     let (store, parent, cwd, _repo, _db) = bound_parent("child-call-context.db").await;
     let model = CaptureModel::new("child done");
-    let turn = parent.start_turn();
+    let turn = parent.start_attempt();
     let make_parent = |tool_call: &str| peri_model::ModelCallParent {
         owner: parent
             .store()

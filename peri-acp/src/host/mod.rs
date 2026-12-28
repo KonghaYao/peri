@@ -66,6 +66,7 @@ mod history_window;
 mod interaction_router;
 /// 连接级实时投递注册表（F2a）：暂停缓冲、序号与关闭语义。
 pub(crate) mod live_delivery;
+pub(crate) mod pending_continuation;
 
 /// MCP Apps facade（七个 `peri/mcp/apps/*` 方法）与请求账本（设计 4a §1.3/§4.4）。
 mod apps_facade;
@@ -116,7 +117,7 @@ mod host_telemetry;
 #[path = "prepared_test.rs"]
 mod prepared_tests;
 mod prompt;
-pub use prompt::TurnResult;
+pub use prompt::AttemptResult;
 mod dispatch_lock;
 mod prompt_dispatch;
 pub mod prompt_handle;

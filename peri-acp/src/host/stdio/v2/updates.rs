@@ -106,6 +106,19 @@ pub(super) fn project(mut params: Value, reset: bool, extensions: bool) -> Vec<V
 }
 
 /// Foreground state snapshot published as a `state_update`.
+pub(super) fn state_notification(
+    session_id: &str,
+    foreground: Foreground,
+    stop_reason: Option<&str>,
+    pending_continuation: Option<bool>,
+) -> Value {
+    let mut payload = json!({"sessionId":session_id, "update":state(foreground, stop_reason)});
+    if let Some(expected) = pending_continuation {
+        crate::session::event_sink::set_pending_continuation(&mut payload, expected);
+    }
+    payload
+}
+
 pub(super) fn state(foreground: Foreground, stop_reason: Option<&str>) -> Value {
     let update = json!({
         "sessionUpdate": "state_update",

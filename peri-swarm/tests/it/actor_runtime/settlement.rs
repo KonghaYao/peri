@@ -99,12 +99,11 @@ async fn startup_settlement_closes_turns_left_by_a_previous_host() {
     let service =
         ProductionSwarmService::with_commands(store.clone(), None, Arc::clone(&directory));
     let view = service.retrieve_session(&logical).await.unwrap();
-    assert_eq!(view.status, SessionStatus::Idle);
+    assert_eq!(view.status, SessionStatus::InProgress);
     assert_eq!(view.state, SessionState::Idle);
     let turn = service.get_turn(&logical, "turn_open").await.unwrap();
-    assert_eq!(turn.status, "failed");
-    assert_eq!(
-        turn.error.as_ref().unwrap()["message"],
-        json!("the host exited before the turn reached a terminal")
-    );
+    assert_eq!(turn.status, "waiting");
+    assert_eq!(turn.started_at, Some(100));
+    assert_eq!(turn.completed_at, None);
+    assert_eq!(turn.error, None);
 }

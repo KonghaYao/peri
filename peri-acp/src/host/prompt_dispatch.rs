@@ -19,6 +19,7 @@ use admission::{
     post_commit_cancellation, rollback_turn_admission, withdraw_unstarted_work_intent,
     PostCommitCancellation,
 };
+mod post_attempt;
 mod title_ingress;
 use title_ingress::observe_suspended_title;
 
@@ -34,6 +35,17 @@ pub(crate) enum PromptOrigin {
         recovery: bool,
     },
     Scheduled,
+}
+
+impl PromptOrigin {
+    pub(super) fn run_kind(self) -> crate::session::event_sink::RunKind {
+        use crate::session::event_sink::RunKind;
+        match self {
+            Self::User | Self::Scheduled => RunKind::Execution,
+            Self::QueuedUser => RunKind::Queued,
+            Self::Continuation { .. } => RunKind::Continuation,
+        }
+    }
 }
 
 /// 用户 prompt 与内部 AsyncContinuation 的**共享执行路径**。
@@ -695,7 +707,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         Arc::new(parking_lot::Mutex::new(pool))
     };
 
-    let completion = crate::session::event_sink::TurnCompletion::default();
+    let completion = crate::session::event_sink::AttemptCompletion::default();
     let outcome = super::prompt::run_prompt_with_outcome(
         params,
         sessions,
@@ -703,7 +715,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         transport,
         pool_arc.clone(),
         Some(cont_tx.clone()),
-        is_continuation,
+        origin,
         input_ticket,
         Some(completion.clone()),
     )
@@ -857,55 +869,11 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         }
     }
 
-    let pending_state = {
-        let mut sessions = sessions.lock().await;
-        sessions.get_mut(&prompt_session_id).map(|state| {
-            state.continuation_mq_steering_pending = false;
-            super::activation::PendingState::from_state(state)
-        })
-    };
-    let continuation = match (
-        pending_state,
-        cfg.session_manager.get_session(&prompt_session_id),
-    ) {
-        (Some(state), Some(runtime)) => {
-            let queue = runtime.v2_message_queue.clone();
-            let activation = Arc::clone(&runtime.activation);
-            let mailbox = Arc::clone(&runtime.async_result_mailbox);
-            drop(runtime);
-            let pending = super::activation::pending_request(
-                &prompt_session_id,
-                &state,
-                &queue,
-                &activation,
-                &mailbox,
-            )
-            .await;
-            Some((pending, queue))
-        }
-        _ => None,
-    };
-    match continuation {
-        Some((super::activation::PendingRequest::Ready(request), _)) => {
-            if cont_tx.send(request).is_err() {
-                tracing::error!(session_id = %prompt_session_id, "continuation scheduling failed: channel closed");
-            }
-        }
-        Some((super::activation::PendingRequest::Retry(error), queue)) => {
-            // 本轮收尾后的查询失败同样不能消耗唤醒：把重查交还 listener。
-            tracing::warn!(
-                session_id = %prompt_session_id,
-                %error,
-                "continuation pending check failed; requesting listener recheck"
-            );
-            queue.request_recheck();
-        }
-        Some((super::activation::PendingRequest::Idle, _)) | None => {}
-    }
-    // This is the final await under the lock: the next turn must not
-    // publish running before this turn publishes idle.
+    let pending_continuation =
+        post_attempt::schedule_next(&prompt_session_id, sessions, cfg, cont_tx).await;
+    // 下一 Attempt 仍要等同一把锁：先发布本次 idle，再允许下一次 running。
     completion
-        .publish(transport.as_ref(), result.is_err())
+        .publish(transport.as_ref(), result.is_err(), pending_continuation)
         .await;
     drop(dispatch_guard);
     drop(_guard);

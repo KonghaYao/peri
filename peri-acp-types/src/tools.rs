@@ -753,7 +753,7 @@ impl<'context> ToolContext<'context> {
 
     /// 绑定本次 canonical 执行的交互归属事实。
     ///
-    /// 只有拿得到真实事实的调用方才绑定：canonical dispatch 从 `TurnContext`
+    /// 只有拿得到真实事实的调用方才绑定：canonical dispatch 从 `AttemptContext`
     /// 投影模型归属，idle 入口（App / Host）从 typed 来源派生。缺失时交互必须被
     /// 显式拒绝，不得伪造归属。
     pub fn with_attribution(

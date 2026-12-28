@@ -150,7 +150,7 @@ fn context(session: &Session, llm: Arc<TwoTurns>) -> StageContext {
         ),
     ])));
     StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -241,7 +241,7 @@ async fn test_new_turn_retains_exposure_and_terminal_evidence() {
     let session = session(&bound, true).await;
     session.set_compact_exposure(Arc::clone(&first.compact.exposure));
     let second = context(&session, script(false, false));
-    assert_ne!(first.turn_id(), second.turn_id());
+    assert_ne!(first.attempt_id(), second.attempt_id());
     assert!(Arc::ptr_eq(
         &first.compact.exposure,
         &second.compact.exposure

@@ -586,10 +586,20 @@ impl AcpSwarmService {
         let admitted_slot = runtime.as_ref().and_then(|runtime| runtime.gate.slot());
         if submission.kind == InputKind::User {
             let runtime = runtime.as_ref().expect("user input attached a host");
-            if let Some(slot) = admitted_slot
-                .as_ref()
-                .filter(|_| submission.mode == InputMode::Steer)
-            {
+            let steer_admitted = (submission.mode == InputMode::Steer)
+                .then(|| {
+                    admitted_slot
+                        .as_ref()
+                        .map(|slot| slot.request_id.clone())
+                        .or_else(|| {
+                            (runtime.log.is_waiting_turn()
+                                || runtime.log.active_request().is_some())
+                            .then(|| runtime.log.accepted_turn_id())
+                            .flatten()
+                        })
+                })
+                .flatten();
+            if let Some(admitted_turn) = steer_admitted {
                 drop(admission);
                 #[cfg(test)]
                 runtime.steer_waiting.notify_one();
@@ -602,7 +612,6 @@ impl AcpSwarmService {
                     let submission = submission.clone();
                     let logical_id = logical_id.clone();
                     let fingerprint = fingerprint.clone();
-                    let admitted_turn = slot.request_id.clone();
                     let inflight = Arc::clone(&self.inflight_commits);
                     // 登记到受管任务并持有活动凭证：调用方的 HTTP future 被
                     // 丢弃时，已开始的 steer 仍完成派发或回滚。
@@ -685,15 +694,12 @@ impl AcpSwarmService {
                 // reservation). Never retarget a stale UI action to its successor.
                 let turn_id = runtime.log.accepted_turn_id();
                 submission.kind.check_cancel_target(turn_id.as_deref())?;
-                if let Some(target) = cancel_target.as_deref() {
+                if let Some(turn_id) = turn_id {
                     drop(admission.take());
-                    self.cancel_turn(logical_id, Some(target))
-                        .await
-                        .map_err(cancel_delivery_failure)?;
-                } else if let Some(turn_id) = turn_id {
-                    runtime
-                        .log
-                        .cancel_unstarted_turn(&turn_id)
+                    // The Turn is pinned by its public ID across waiting, steers
+                    // and automatic continuations; a receipt can never hit a
+                    // later Turn.
+                    self.cancel_open_turn(logical_id, &turn_id)
                         .await
                         .map_err(cancel_delivery_failure)?;
                 }

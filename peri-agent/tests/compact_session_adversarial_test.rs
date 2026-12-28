@@ -199,7 +199,7 @@ fn make_context(
     summary: Arc<SummaryModel>,
 ) -> StageContext {
     StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -597,7 +597,7 @@ async fn test_compact_session_micro_shrink_does_not_hide_new_before_model_growth
     chain.add(Box::new(AppendAfterMicro(AtomicUsize::new(0))));
     let (bus, mut events) = peri_agent::agent::events_v2::EventBus::new(Default::default());
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -689,7 +689,7 @@ async fn test_compact_session_zero_usage_keeps_growth_and_valid_usage_settles_it
         .append(BaseMessage::human("base"));
     let (_, summary) = make_models(false);
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -786,7 +786,7 @@ async fn test_compact_session_repeated_micro_view_does_not_add_pressure() {
         session.transcript().write().append(message);
     }
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

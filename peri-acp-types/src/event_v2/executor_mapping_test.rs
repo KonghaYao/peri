@@ -7,24 +7,24 @@ use crate::event_v2::StateEvent;
 use crate::event::CompactTrigger;
 use crate::event::ExecutorEvent;
 use crate::identity::AgentId;
-use crate::session::TurnId;
+use crate::identity::AttemptId;
 
-fn ids() -> (TurnId, AgentId) {
-    (TurnId::new(), AgentId::new())
+fn ids() -> (AttemptId, AgentId) {
+    (AttemptId::new(), AgentId::new())
 }
 
 #[test]
 fn test_user_input_delivered_maps_identity_generation_and_full_content() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let input_id = uuid::Uuid::now_v7().to_string();
     let event = RenderEvent::UserInputDelivered {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         generation: "generation".into(),
         input_id: input_id.clone(),
         content: crate::messages::MessageContent::text("完整\n用户输入"),
     };
-    assert_eq!(event.turn_id(), turn_id, "事件身份来自发射源");
+    assert_eq!(event.attempt_id(), &attempt_id, "事件身份来自发射源");
     assert_eq!(event.agent_id(), agent_id, "Agent 身份必须保留");
     let encoded = serde_json::to_value(&event).unwrap();
     let decoded: RenderEvent = serde_json::from_value(encoded).unwrap();
@@ -43,9 +43,9 @@ fn test_user_input_delivered_maps_identity_generation_and_full_content() {
 
 #[test]
 fn test_user_input_queue_snapshot_maps_without_losing_revision() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let event = StateEvent::UserInputQueueChanged {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         snapshot: crate::session::UserInputQueueSnapshot {
             session_id: "session".into(),
@@ -56,7 +56,7 @@ fn test_user_input_queue_snapshot_maps_without_losing_revision() {
             terminal_items: vec![],
         },
     };
-    assert_eq!(event.turn_id(), turn_id, "会话控制事件也有稳定身份");
+    assert_eq!(event.attempt_id(), &attempt_id, "会话控制事件也有稳定身份");
     assert_eq!(event.agent_id(), agent_id, "不允许 mapper 补造来源");
     let encoded = serde_json::to_value(&event).unwrap();
     let decoded: StateEvent = serde_json::from_value(encoded).unwrap();
@@ -71,9 +71,9 @@ fn test_user_input_queue_snapshot_maps_without_losing_revision() {
 
 #[test]
 fn test_user_input_run_started_maps_prompt_identity() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let event = StateEvent::UserInputRunStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         generation: "generation".into(),
         request_id: "ticket".into(),
@@ -94,9 +94,9 @@ fn test_user_input_run_started_maps_prompt_identity() {
 
 #[test]
 fn test_text_chunk_maps() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let r = RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: crate::messages::MessageId::new(),
         chunk: "hello".to_string(),
@@ -121,9 +121,9 @@ fn test_text_chunk_maps() {
 
 #[test]
 fn test_thinking_chunk_maps() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let r = RenderEvent::ThinkingChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: crate::messages::MessageId::new(),
         chunk: "thinking".to_string(),
@@ -149,9 +149,9 @@ fn test_thinking_chunk_maps() {
 
 #[test]
 fn test_tool_started_maps() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let r = RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc_1".to_string(),
         name: "Read".to_string(),
@@ -176,10 +176,10 @@ fn test_tool_started_maps() {
 
 #[test]
 fn test_tool_ended_maps() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let r = RenderEvent::ToolEnded {
         images: Vec::new(),
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc_1".to_string(),
         name: "Read".to_string(),
@@ -202,11 +202,11 @@ fn test_tool_ended_maps() {
 
 #[test]
 fn tool_end_moves_the_image_buffer() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let data = "AAAA".repeat(65_536);
     let allocation = data.as_ptr();
     let event = RenderEvent::ToolEnded {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "read-image".into(),
         name: "Read".into(),
@@ -229,10 +229,10 @@ fn tool_end_moves_the_image_buffer() {
 #[test]
 fn test_render_event_tool_ended_carries_output() {
     // ToolEnded 携带非空 output → 共享协议映射 透传后 ExecutorEvent::ToolEnd.output 非空
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let r = RenderEvent::ToolEnded {
         images: Vec::new(),
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc_out".to_string(),
         name: "Bash".to_string(),
@@ -262,9 +262,9 @@ fn test_render_event_tool_ended_carries_output() {
 
 #[test]
 fn test_budget_warning_maps() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let r = RenderEvent::BudgetWarning {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         used_tokens: 1000,
         total_tokens: 200000,
@@ -285,9 +285,9 @@ fn test_budget_warning_maps() {
 
 #[test]
 fn test_hitl_pending_filtered() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let r = RenderEvent::HitlPending {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc".to_string(),
         tool_name: "Bash".to_string(),
@@ -296,9 +296,9 @@ fn test_hitl_pending_filtered() {
 }
 
 #[test]
-fn test_render_event_turn_committed_carries_messages() {
-    // TurnCompleted（在 Render 层）携带 finalized_messages → TurnCommitted.messages 全量透传
-    let (turn_id, agent_id) = ids();
+fn test_render_event_step_committed_carries_messages() {
+    // StepCommitted（在 Render 层）携带 finalized_messages → StepCommitted.messages 全量透传
+    let (attempt_id, agent_id) = ids();
     let msgs = vec![
         crate::messages::BaseMessage::human(crate::messages::MessageContent::text(
             "hello".to_string(),
@@ -307,32 +307,32 @@ fn test_render_event_turn_committed_carries_messages() {
             "world".to_string(),
         )),
     ];
-    let r = RenderEvent::TurnCompleted {
-        turn_id,
+    let r = RenderEvent::StepCommitted {
+        attempt_id: attempt_id.clone(),
         agent_id,
         steps: 3,
         elapsed_secs: 0.1,
         finalized_messages: std::sync::Arc::new(msgs.clone()),
     };
     match crate::event_v2::executor_mapping::render_event_to_executor(r)
-        .expect("TurnCompleted 不应被丢弃")
+        .expect("StepCommitted 不应被丢弃")
     {
-        ExecutorEvent::TurnCommitted { messages, steps } => {
+        ExecutorEvent::StepCommitted { messages, steps } => {
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0].content(), "hello");
             assert_eq!(messages[1].content(), "world");
             assert_eq!(steps, 3);
         }
-        other => panic!("应为 TurnCommitted，实际 {:?}", other),
+        other => panic!("应为 StepCommitted，实际 {:?}", other),
     }
 }
 
 #[test]
 fn test_state_event_snapshot_maps_to_meta() {
     // v2 StateSnapshot 应映射为 ExecutorEvent::StateSnapshotMeta，且字段完整透传
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let s = StateEvent::StateSnapshot {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_count: 9,
         total_tokens: 4321,
@@ -366,9 +366,9 @@ fn test_state_event_snapshot_maps_to_meta() {
 #[test]
 fn test_state_event_snapshot_meta_none_budget_preserved() {
     // budget_pct=None / context_total_tokens=None 应原样透传（无 context_budget 场景）
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let s = StateEvent::StateSnapshot {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_count: 0,
         total_tokens: 0,
@@ -392,9 +392,9 @@ fn test_state_event_snapshot_meta_none_budget_preserved() {
 
 #[test]
 fn test_observe_llm_call_end_maps_with_usage() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let o = ObserveEvent::LlmCallEnd {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 7,
         model: "claude-sonnet-4".to_string(),
@@ -445,9 +445,9 @@ fn test_observe_llm_call_end_none_usage_stays_none_but_keeps_request_id() {
     // provider 未返回 usage：v1 必须收到 None（不得构造 Some(0,0)）；
     // request_id 与 usage 独立，仍须透传；u32 上限外的数值也不再截断
     // （v1 类型本身就是 u32，超出范围的 provider 值在更上游就是 u32）。
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let o = ObserveEvent::LlmCallEnd {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 4,
         model: "claude-sonnet-4".to_string(),
@@ -475,9 +475,9 @@ fn test_observe_llm_call_end_none_usage_stays_none_but_keeps_request_id() {
 #[test]
 fn test_observe_llm_call_end_maps_with_output() {
     // v2 LlmCallEnd.output 非空 → 共享协议映射 透传到 ExecutorEvent::LlmCallEnd.output 非空
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let o = ObserveEvent::LlmCallEnd {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 3,
         model: "claude-sonnet-4".to_string(),
@@ -514,9 +514,9 @@ fn test_observe_llm_call_end_maps_with_output() {
 #[test]
 fn test_observe_llm_call_start_maps_with_messages_tools() {
     // v2 LlmCallStart 携带 messages + tools → 共享协议映射 不再返回 None
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let s = ObserveEvent::LlmCallStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 2,
         messages: std::sync::Arc::new(vec![]),
@@ -540,9 +540,9 @@ fn test_observe_llm_call_start_maps_with_messages_tools() {
 
 #[test]
 fn test_observe_messages_compacted_maps() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let o = ObserveEvent::MessagesCompacted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         before_count: 100,
         after_count: 30,
@@ -577,11 +577,11 @@ fn test_observe_messages_compacted_maps() {
 
 #[test]
 fn test_observe_subagent_lifecycle_maps() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let child = AgentId::new();
 
     let start = ObserveEvent::SubagentStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         child_agent_id: child,
         agent_name: "researcher".to_string(),
@@ -604,7 +604,7 @@ fn test_observe_subagent_lifecycle_maps() {
     }
 
     let stop = ObserveEvent::SubagentStop {
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: AgentId::new(),
         child_agent_id: child,
         agent_name: "researcher".to_string(),
@@ -627,10 +627,10 @@ fn test_observe_subagent_lifecycle_maps() {
 /// 三态可回读性原样透传；旧事件（无新字段）仍可解析为未知，且不回退成 turn 身份。
 #[test]
 fn test_tool_started_origin_message_identity_survives_mapping_and_legacy_payload() {
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let origin = crate::messages::MessageId::new();
     let event = RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc-origin".to_string(),
         name: "Read".to_string(),
@@ -675,14 +675,14 @@ fn test_tool_started_origin_message_identity_survives_mapping_and_legacy_payload
     );
     assert_eq!(
         message_id.as_uuid(),
-        turn_id.as_uuid(),
+        uuid::Uuid::parse_str(attempt_id.as_str()).expect("AttemptId 为 UUID"),
         "v1 `message_id` 仍是 turn 派生值，语义不变"
     );
 
     // 嵌套执行：没有 origin，但显式声明不可回读。
     let nested =
         crate::event_v2::executor_mapping::render_event_to_executor(RenderEvent::ToolStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id,
             tool_call_id: "tc-nested".to_string(),
             name: "Read".to_string(),

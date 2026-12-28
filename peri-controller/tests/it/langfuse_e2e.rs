@@ -10,12 +10,11 @@ mod tests {
     use langfuse_client::types::ObservationType;
     use langfuse_client::IngestionEvent;
     use parking_lot::Mutex;
-    use peri_acp_types::identity::AgentId;
+    use peri_acp_types::identity::{AgentId, AttemptId};
     use peri_agent::agent::events::Stage;
     use peri_agent::agent::events::StageStatus;
     use peri_agent::agent::events_v2::{ObserveEvent, RenderEvent};
     use peri_agent::agent::LangfuseBridgeLike;
-    use peri_agent::session::turn::TurnId;
     use peri_controller::langfuse::bridge::LangfuseBridge;
     use peri_controller::langfuse::config::LangfuseConfig;
     use peri_controller::langfuse::fake_session::FakeLangfuseSession;
@@ -43,16 +42,18 @@ mod tests {
     ) -> (
         LangfuseBridge,
         Arc<Mutex<LangfuseTracer>>,
-        TurnId,
+        AttemptId,
         AgentId,
         AgentId,
     ) {
         let config = make_config(1.0);
         let main_id = AgentId::new();
         let child_id = AgentId::new();
-        let tracer = Arc::new(Mutex::new(LangfuseTracer::new(
+        let attempt_id = AttemptId::new();
+        let tracer = Arc::new(Mutex::new(LangfuseTracer::new_with_attempt_id(
             session.clone(),
             "sess_e2e".to_string(),
+            attempt_id.clone(),
             config,
         )));
         let bridge = LangfuseBridge::new(
@@ -60,8 +61,7 @@ mod tests {
             "test-provider".to_string(),
             Some(main_id.to_string()),
         );
-        let turn_id = TurnId::new();
-        (bridge, tracer, turn_id, main_id, child_id)
+        (bridge, tracer, attempt_id, main_id, child_id)
     }
 
     #[tokio::test]
@@ -84,7 +84,8 @@ mod tests {
             None,
             None,
         );
-        let _handle = tracer.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+        let _handle =
+            tracer.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
 
         tokio::task::yield_now().await;
         let events = session.events_snapshot();
@@ -109,11 +110,12 @@ mod tests {
         let mut tracer = LangfuseTracer::new(session.clone(), "sess_e2e_error".to_string(), config);
 
         tracer.on_turn_start("turn_err");
-        let _handle = tracer.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Failed {
-            failure: Box::new(peri_acp_types::session::ExecutionFailure::internal(
-                "SomeError",
-            )),
-        });
+        let _handle =
+            tracer.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Failed {
+                failure: Box::new(peri_acp_types::session::ExecutionFailure::internal(
+                    "SomeError",
+                )),
+            });
 
         tokio::task::yield_now().await;
         let events = session.events_snapshot();
@@ -143,17 +145,17 @@ mod tests {
     #[tokio::test]
     async fn test_e2e_fork_subagent_emits_observation_create() {
         let session = FakeLangfuseSession::new("sess_e2e_fork");
-        let (bridge, tracer, turn_id, main_id, child_id) = make_bridge(session.clone());
+        let (bridge, tracer, attempt_id, main_id, child_id) = make_bridge(session.clone());
 
         // 主 agent Act stage(冻结父 span)
         bridge.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             stage: Stage::Act,
         });
         // 父 Agent 工具
         bridge.process_render_event(&RenderEvent::ToolStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             tool_call_id: "call_fork".to_string(),
             name: "Agent".to_string(),
@@ -163,7 +165,7 @@ mod tests {
         });
         // SubagentStart:join → AGENT obs 开始快照缓存
         bridge.process_observe_event(&ObserveEvent::SubagentStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             child_agent_id: child_id,
             agent_name: "fork".to_string(),
@@ -173,19 +175,19 @@ mod tests {
 
         // 子 agent 内部执行
         bridge.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             stage: Stage::Reason,
         });
         bridge.process_observe_event(&ObserveEvent::LlmCallStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             step: 0,
             messages: Arc::new(vec![]),
             tools: vec![],
         });
         bridge.process_observe_event(&ObserveEvent::LlmCallEnd {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             step: 0,
             model: "claude-sonnet-4".to_string(),
@@ -194,7 +196,7 @@ mod tests {
             request_id: None,
         });
         bridge.process_render_event(&RenderEvent::ToolStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             tool_call_id: "sub_read".to_string(),
             name: "Read".to_string(),
@@ -204,7 +206,7 @@ mod tests {
         });
         bridge.process_render_event(&RenderEvent::ToolEnded {
             images: Vec::new(),
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             tool_call_id: "sub_read".to_string(),
             name: "Read".to_string(),
@@ -213,7 +215,7 @@ mod tests {
             subagent_failure: None,
         });
         bridge.process_observe_event(&ObserveEvent::StageEnded {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             stage: Stage::Reason,
             status: StageStatus::Done,
@@ -223,7 +225,7 @@ mod tests {
         // 父 ToolEnded:只结束父工具记录,AGENT obs 未关闭
         bridge.process_render_event(&RenderEvent::ToolEnded {
             images: Vec::new(),
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             tool_call_id: "call_fork".to_string(),
             name: "Agent".to_string(),
@@ -233,7 +235,7 @@ mod tests {
         });
         // SubagentStop:关闭 AGENT obs
         bridge.process_observe_event(&ObserveEvent::SubagentStop {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             child_agent_id: child_id,
             agent_name: "fork".to_string(),
@@ -244,7 +246,7 @@ mod tests {
 
         let _h = tracer
             .lock()
-            .on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+            .on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
         tokio::task::yield_now().await;
         let events = session.events_snapshot();
 
@@ -306,15 +308,15 @@ mod tests {
     #[tokio::test]
     async fn test_e2e_bg_subagent_defers_until_turn_end() {
         let session = FakeLangfuseSession::new("sess_e2e_bg");
-        let (bridge, tracer, turn_id, main_id, child_id) = make_bridge(session.clone());
+        let (bridge, tracer, attempt_id, main_id, child_id) = make_bridge(session.clone());
 
         bridge.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             stage: Stage::Act,
         });
         bridge.process_render_event(&RenderEvent::ToolStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             tool_call_id: "call_bg".to_string(),
             name: "Agent".to_string(),
@@ -324,7 +326,7 @@ mod tests {
         });
         // SubagentStart:join → AGENT obs create
         bridge.process_observe_event(&ObserveEvent::SubagentStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             child_agent_id: child_id,
             agent_name: "bg".to_string(),
@@ -334,7 +336,7 @@ mod tests {
         // 父 ToolEnded:只结束父工具记录,不关闭 AGENT obs
         bridge.process_render_event(&RenderEvent::ToolEnded {
             images: Vec::new(),
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             tool_call_id: "call_bg".to_string(),
             name: "Agent".to_string(),
@@ -345,19 +347,19 @@ mod tests {
 
         // 子 agent 内部执行(Stop 永不出现)
         bridge.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             stage: Stage::Reason,
         });
         bridge.process_observe_event(&ObserveEvent::LlmCallStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             step: 0,
             messages: Arc::new(vec![]),
             tools: vec![],
         });
         bridge.process_observe_event(&ObserveEvent::LlmCallEnd {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             step: 0,
             model: "claude-sonnet-4".to_string(),
@@ -366,7 +368,7 @@ mod tests {
             request_id: None,
         });
         bridge.process_observe_event(&ObserveEvent::StageEnded {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             stage: Stage::Reason,
             status: StageStatus::Done,
@@ -392,7 +394,7 @@ mod tests {
         // Turn 结束——兜底关闭 bg 子 agent
         let _h = tracer
             .lock()
-            .on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+            .on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
         tokio::task::yield_now().await;
         let events = session.events_snapshot();
 
@@ -438,18 +440,18 @@ mod tests {
     #[tokio::test]
     async fn test_e2e_subagent_has_correct_parent_hierarchy() {
         let session = FakeLangfuseSession::new("sess_e2e_parent");
-        let (bridge, tracer, turn_id, main_id, child_id) = make_bridge(session.clone());
+        let (bridge, tracer, attempt_id, main_id, child_id) = make_bridge(session.clone());
 
         // 主 agent Act stage:其 span 将是子 agent AGENT obs 的冻结父
         bridge.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             stage: Stage::Act,
         });
         // 确保主 stage duration > 0(v2 条件上报:0ms stage span 不上报)
         std::thread::sleep(std::time::Duration::from_millis(2));
         bridge.process_render_event(&RenderEvent::ToolStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             tool_call_id: "call_parent".to_string(),
             name: "Agent".to_string(),
@@ -458,7 +460,7 @@ mod tests {
             origin_readable: None,
         });
         bridge.process_observe_event(&ObserveEvent::SubagentStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             child_agent_id: child_id,
             agent_name: "child".to_string(),
@@ -467,19 +469,19 @@ mod tests {
         });
         // 子 agent 内部
         bridge.process_observe_event(&ObserveEvent::StageStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             stage: Stage::Reason,
         });
         bridge.process_observe_event(&ObserveEvent::LlmCallStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             step: 0,
             messages: Arc::new(vec![]),
             tools: vec![],
         });
         bridge.process_observe_event(&ObserveEvent::LlmCallEnd {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             step: 0,
             model: "claude-sonnet-4".to_string(),
@@ -488,7 +490,7 @@ mod tests {
             request_id: None,
         });
         bridge.process_render_event(&RenderEvent::ToolStarted {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             tool_call_id: "sub_bash".to_string(),
             name: "Bash".to_string(),
@@ -498,7 +500,7 @@ mod tests {
         });
         bridge.process_render_event(&RenderEvent::ToolEnded {
             images: Vec::new(),
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             tool_call_id: "sub_bash".to_string(),
             name: "Bash".to_string(),
@@ -507,7 +509,7 @@ mod tests {
             subagent_failure: None,
         });
         bridge.process_observe_event(&ObserveEvent::StageEnded {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: child_id,
             stage: Stage::Reason,
             status: StageStatus::Done,
@@ -515,7 +517,7 @@ mod tests {
         });
         bridge.process_render_event(&RenderEvent::ToolEnded {
             images: Vec::new(),
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             tool_call_id: "call_parent".to_string(),
             name: "Agent".to_string(),
@@ -524,7 +526,7 @@ mod tests {
             subagent_failure: None,
         });
         bridge.process_observe_event(&ObserveEvent::SubagentStop {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             child_agent_id: child_id,
             agent_name: "child".to_string(),
@@ -534,7 +536,7 @@ mod tests {
         });
         // 主 agent Act stage 结束:发出 stage-act SpanCreate(供 parent 断言)
         bridge.process_observe_event(&ObserveEvent::StageEnded {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id: main_id,
             stage: Stage::Act,
             status: StageStatus::Done,
@@ -543,7 +545,7 @@ mod tests {
 
         let _h = tracer
             .lock()
-            .on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+            .on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
         tokio::task::yield_now().await;
         let events = session.events_snapshot();
 

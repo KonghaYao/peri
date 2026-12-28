@@ -99,7 +99,7 @@ async fn hook_stop_in_budget_boundary_batch_wins_without_followup_activation() {
             BaseMessage::human("initial work"),
         ));
         let context = StageContext::builder(
-            session.start_turn(),
+            session.start_attempt(),
             session.transcript(),
             session.queue().clone(),
         )
@@ -207,7 +207,7 @@ async fn completion_during_reason_with_prefix(
         BaseMessage::human("start parent reasoning"),
     ));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -243,7 +243,7 @@ async fn background_completion_at_budget_boundary_retains_followup_eligibility()
     assert!(pending[0].enqueued_at.is_some());
     session.queue().push_batch_sync(pending);
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -274,7 +274,7 @@ async fn deferred_result_that_reaches_failed_reason_is_not_requeued() {
     let (session, calls, _) = completion_during_reason_fixture(1).await;
     let watermark = session.queue().admission_watermark_sync();
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -292,7 +292,7 @@ async fn deferred_result_that_reaches_failed_reason_is_not_requeued() {
         .queue()
         .has_ensure_processing_after_sync(watermark.as_ref()));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -330,7 +330,7 @@ async fn deferred_result_in_zero_budget_followup_does_not_reactivate_itself() {
     let watermark = session.queue().admission_watermark_sync();
     assert!(session.queue().has_ensure_processing_after_sync(None));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -352,7 +352,7 @@ async fn deferred_result_in_zero_budget_followup_does_not_reactivate_itself() {
         .has_ensure_processing_after_sync(watermark.as_ref()));
     assert!(session.queue().is_empty_sync());
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -383,7 +383,7 @@ async fn exhausted_budget_idle_wake_retains_new_required_message() {
         BaseMessage::human("initial work"),
     ));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -445,7 +445,7 @@ async fn loaded_history_never_replays_old_tools_and_new_input_starts_a_fresh_run
         ));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -464,7 +464,7 @@ async fn loaded_history_never_replays_old_tools_and_new_input_starts_a_fresh_run
         BaseMessage::human("new input"),
     ));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -628,7 +628,7 @@ fn assert_single_turn_completed(
 ) {
     let completed_steps: Vec<_> = std::iter::from_fn(|| handles.try_render())
         .filter_map(|event| match event {
-            crate::agent::events_v2::RenderEvent::TurnCompleted { steps, .. } => Some(steps),
+            crate::agent::events_v2::RenderEvent::StepCommitted { steps, .. } => Some(steps),
             _ => None,
         })
         .collect();
@@ -691,7 +691,7 @@ async fn async_result_ready_without_queue_work_runs_followup() {
     );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -731,7 +731,7 @@ async fn async_result_hook_stop_suspends_ready_result() {
     );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

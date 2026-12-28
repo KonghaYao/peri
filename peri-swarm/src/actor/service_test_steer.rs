@@ -14,7 +14,7 @@ async fn an_accepted_steer_is_dispatched_with_the_admission_turn() {
         handoff,
         ..
     } = fixture(false).await;
-    open_turn(&runtime, "req-live", "turn_live").await;
+    open_turn(&runtime, "req-live", "turn_active").await;
     let responder = tokio::spawn(async move {
         acknowledge_steer(&server, "u1").await;
         server

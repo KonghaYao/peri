@@ -129,19 +129,19 @@ fn test_edit_file_single_replace() {
 `peri-acp-types/src/event_v2/bus_test.rs` 中的回归测试：
 
 ```rust
-/// [回归测试] TurnCompleted 必须在 render_tx 通道中，与同迭代 Render 事件 FIFO。
+/// [回归测试] StepCommitted 必须在 render_tx 通道中，与同迭代 Render 事件 FIFO。
 ///
-/// 历史背景：TurnCompleted 原在 StateEvent（state_tx 独立通道），biased select!
+/// 历史背景：StepCommitted 原在 StateEvent（state_tx 独立通道），biased select!
 /// 只保证单次迭代内优先级，不保证跨迭代——iter2 的 TextChunk 会先于 iter1 的
-/// TurnCompleted 被消费，TUI 把 iter2 文本追加到 iter1 partial 上，渲染出
-/// "新文本在旧工具之前"的错乱。
+/// StepCommitted 被消费，TUI 把 iter2 文本追加到 iter1 partial 上，渲染出
+/// "新文本在旧工具之前"的错乱（P2-C 修复后回归）。
 #[tokio::test]
-async fn test_event_bus_turn_completed_in_render_channel_preserves_cross_iter_order() {
+async fn test_event_bus_step_committed_in_render_channel_preserves_cross_iter_order() {
     // ...
 }
 ```
 
-说明：上例中的 `TurnCompleted` 与测试名是现行实现名；D2 硬切（已批准目标，未实现，见 [ARC-TURN-001](architecture-contracts.md#arc-turn-001) 与 [ARC-EVENT-001](architecture-contracts.md#arc-event-001)）将每 Act 提交事件改名为 `StepCommitted`，注释与测试名随代码同步更新，不提前写成现行符号。
+说明：上例为现行实现名（`StepCommitted`），见 [ARC-EVENT-001](architecture-contracts.md#arc-event-001) 与 [ARC-TURN-001](architecture-contracts.md#arc-turn-001)。每 Act 提交不是 Turn 或 Attempt 的终态。
 
 ---
 
@@ -360,6 +360,12 @@ cargo test -p peri-theme
 
 # 单测过滤
 cargo test -p <crate> --lib -- <test_name>
+
+# Turn/Attempt 硬切守卫（传基线提交，或用 TURN_ATTEMPT_BASE_REF）
+bash scripts/check-turn-attempt-cutover.sh <基线提交>
+
+# Turn 公开字段白名单回归
+cargo test -p peri-swarm --lib -- turns_public_fields_whitelist_unchanged
 
 # 资源面重点路由（只列实际可执行入口，见各 crate 索引）
 cargo test -p peri-acp-types --lib -- workspace_resources

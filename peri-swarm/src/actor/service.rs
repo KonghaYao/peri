@@ -10,7 +10,7 @@
 //! One [`SessionRuntime`] owns one [`AcpChild`] and its [`ItemLog`]. Turn
 //! admission is serialized per session through that generation's gate so that:
 //!
-//! - an idle `mode=turn` input runs `_peri/turn` and awaits its reply;
+//! - an idle `mode=turn` input runs `_peri/attempt` and awaits its reply;
 //! - an input submitted while a turn is running goes through the host's
 //!   user-input queue (`session/input/enqueue` → `session/input/dispatch`) and
 //!   is appended to the running turn;
@@ -21,7 +21,7 @@
 //! The last point is why `session/cancel` is sent **untargeted**: the host only
 //! honors a targeted cancel for queue-managed attempts
 //! (`UserInputMailbox::stop_matching` requires `active.managed`), while a root
-//! `_peri/turn` registers an external, unmanaged attempt. Binding is
+//! `_peri/attempt` registers an external, unmanaged attempt. Binding is
 //! therefore enforced here — the running turn holds the slot, a new turn needs
 //! the slot to be empty, and cancel waits for the slot to leave its turn.
 
@@ -755,6 +755,7 @@ impl AcpSwarmService {
         &self,
         row: &SwarmSessionRow,
         turn: Option<TurnSlot>,
+        has_open_turn: bool,
         sandbox: Option<SandboxView>,
         required_actions: Vec<Value>,
     ) -> SessionView {
@@ -767,6 +768,7 @@ impl AcpSwarmService {
                 request_id: Some(slot.request_id),
                 started_at: Some(slot.started_at),
             }),
+            has_open_turn,
             sandbox,
             required_actions,
             vault_ids,
@@ -797,11 +799,25 @@ impl AcpSwarmService {
         // Re-read the sequence so a concurrently appended item is reflected.
         let last_item_seq = self.last_seq(logical_id).await?;
         row.last_item_seq = last_item_seq;
-        let turn = runtime.and_then(|runtime| runtime.gate.slot());
+        let turn = runtime.as_ref().and_then(|runtime| runtime.gate.slot());
+        let has_open_turn = runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.log.has_open_turn())
+            || match self.store.swarm_has_open_turn(&row.logical_id).await {
+                Ok(open) => open,
+                Err(error) => {
+                    tracing::warn!(
+                        logical_id = %row.logical_id,
+                        %error,
+                        "swarm session projection could not read the open turn"
+                    );
+                    false
+                }
+            };
         let sandbox = self.sandbox_view(&row).await?;
         let required_actions = self.live_required_actions(logical_id);
         let view = self
-            .session_view(&row, turn, sandbox, required_actions)
+            .session_view(&row, turn, has_open_turn, sandbox, required_actions)
             .await;
         // `sessions.retrieve` reports the persisted turn aggregate; `list` does
         // not pay one turn scan per row and keeps `usage: null`.
@@ -828,7 +844,7 @@ impl AcpSwarmService {
         }
     }
 
-    /// Run one `_peri/turn` turn and await its reply.
+    /// Run one `_peri/attempt` turn and await its reply.
     /// Read one `_peri/history/read` page from the host. Paging never mutates
     /// `swarm_items` and never starts a turn.
     pub async fn load_history(

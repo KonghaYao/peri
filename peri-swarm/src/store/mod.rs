@@ -742,5 +742,68 @@ pub trait SwarmStore: Send + Sync {
     /// A crash can leave the session row `idle` after the turn row outlived its
     /// writer, so `session.state` alone cannot answer "was this turn closed?".
     /// This is the read side of [`Self::swarm_close_open_turns`].
+    /// Update only rows in `from`; `turn_id=None` is the ownerless session path.
+    /// A status transition never overwrites creation, start or usage facts.
+    async fn swarm_transition_turns(
+        &self,
+        logical_id: &str,
+        turn_id: Option<&str>,
+        transition: TurnTransition,
+    ) -> Result<u64, StoreError>;
+
+    /// The (single) open root turn, if any. Prefer the most recent when
+    /// inspecting an already inconsistent store rather than selecting a terminal.
+    async fn swarm_open_turn(&self, logical_id: &str) -> Result<Option<SwarmTurnRow>, StoreError> {
+        use crate::domain::ItemOrder;
+        if !self.swarm_has_open_turn(logical_id).await? {
+            return Ok(None);
+        }
+        let mut window = TurnsWindow {
+            order: ItemOrder::Desc,
+            after: None,
+            limit: TurnsWindow::MAX_LIMIT,
+        };
+        loop {
+            let rows = self.swarm_turn_page(logical_id, &window).await?;
+            let count = rows.len();
+            window.after = rows.last().map(|row| row.turn_id.clone());
+            if let Some(open) = rows
+                .into_iter()
+                .find(|row| row.status.is_open() && row.subagent_id.is_none())
+            {
+                return Ok(Some(open));
+            }
+            if count <= window.limit as usize {
+                return Ok(None);
+            }
+        }
+    }
+
     async fn swarm_has_open_turn(&self, logical_id: &str) -> Result<bool, StoreError>;
+}
+
+/// 条件更新的允许集合；宿主丢失不能通过通用 close 升级为失败。
+#[derive(Clone, Debug)]
+pub enum TurnTransition {
+    Wait,
+    Resume,
+    FailQueued { completed_at: i64, error: Value },
+}
+
+impl TurnTransition {
+    fn parts(&self) -> (TurnStatus, TurnStatus, Option<i64>, Option<&Value>) {
+        match self {
+            Self::Wait => (TurnStatus::InProgress, TurnStatus::Waiting, None, None),
+            Self::Resume => (TurnStatus::Waiting, TurnStatus::InProgress, None, None),
+            Self::FailQueued {
+                completed_at,
+                error,
+            } => (
+                TurnStatus::Queued,
+                TurnStatus::Failed,
+                Some(*completed_at),
+                Some(error),
+            ),
+        }
+    }
 }

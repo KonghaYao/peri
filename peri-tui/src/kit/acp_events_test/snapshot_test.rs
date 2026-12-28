@@ -551,7 +551,7 @@ fn text_only_hash_stable_across_rebuild() {
     // 冻结后快照静态：再次触发快照后处理，hash 秒级稳定（R6）
     super::dispatch_and_notify(
         &mut state,
-        &AcpEventData::TurnCommitted {
+        &AcpEventData::StepCommitted {
             messages: Vec::new(),
             steps: 1,
         },
@@ -603,7 +603,7 @@ fn test_assistant_duration_frozen_on_turn_done() {
     // 冻结后快照静态：再次触发快照后处理，hash 秒级稳定
     super::dispatch_and_notify(
         &mut state,
-        &AcpEventData::TurnCommitted {
+        &AcpEventData::StepCommitted {
             messages: Vec::new(),
             steps: 1,
         },

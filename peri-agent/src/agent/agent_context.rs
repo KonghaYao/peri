@@ -3,7 +3,7 @@
 //! messages 是 hook 链开始时的可见消息快照；add_message 双写 transcript
 //! 与缓存，replace_message 按稳定 ID 修改缓存，再由输入准备 runner
 //! 在链结束后统一 reconcile（包括错误路径）。recall 由 runner drain。
-//! cwd/step 委托 TurnContext，queue 与 local_tools 委托 session/runtime。
+//! cwd/step 委托 AttemptContext，queue 与 local_tools 委托 session/runtime。
 //! 不暴露无法回写的 token/context 快照或 cwd/step setter。
 
 use crate::agent::stages::StageContext;

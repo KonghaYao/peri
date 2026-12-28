@@ -485,6 +485,17 @@ impl SwarmStore for GatedStore {
             .await
     }
 
+    async fn swarm_transition_turns(
+        &self,
+        logical_id: &str,
+        turn_id: Option<&str>,
+        transition: peri_swarm::store::TurnTransition,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .swarm_transition_turns(logical_id, turn_id, transition)
+            .await
+    }
+
     async fn swarm_close_open_turns(
         &self,
         logical_id: &str,

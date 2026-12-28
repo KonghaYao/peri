@@ -171,7 +171,7 @@ async fn test_parallel_two_subagents_interleaved() {
         .expect("the observation id of fixture result is required for this assertion");
     assert_ne!(obs_a_id, obs_b_id);
 
-    // create 携带父工具 input + metadata(turn_id/is_synthetic/was_sampled)
+    // create 携带父工具 input + metadata(attempt_id/is_synthetic/was_sampled)
     let create_a = events
         .iter()
         .find_map(|e| {
@@ -186,10 +186,12 @@ async fn test_parallel_two_subagents_interleaved() {
     assert!(create_a.0.is_some(), "AGENT obs create 应携带父工具 input");
     let meta_a = create_a.1.expect("AGENT obs create 应携带 metadata");
     assert_eq!(
-        meta_a.get("turn_id").and_then(|t| t.as_str()),
-        Some(t.trace_id.as_str()),
-        "AGENT obs create metadata 应携带 turn_id(trace_id)"
+        meta_a.get("attempt_id").and_then(|id| id.as_str()),
+        Some(t.attempt_id.as_str()),
+        "AGENT 观测的 metadata 必须记录执行身份，而非 trace id"
     );
+    assert_ne!(t.attempt_id.as_str(), t.trace_id);
+    assert!(meta_a.get(["turn", "id"].join("_")).is_none());
     assert_eq!(
         meta_a.get("is_synthetic").and_then(|v| v.as_bool()),
         Some(false),
@@ -507,7 +509,7 @@ async fn test_start_before_tool_start_interleaved() {
     assert_eq!(t.subagent.incomplete_count(), 0);
 
     // on_turn_end 无残留
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     assert_eq!(t.subagent.incomplete_count(), 0);
     let _ = main_act;
@@ -614,7 +616,7 @@ async fn test_nested_parent_no_cross_binding() {
     );
 
     // ⑤ 收尾:未绑定的 (child_b_owner, call_b) 由 turn_end 兜底清除
-    let _h = t.on_turn_end(peri_acp_types::session::TurnTelemetryOutcome::Completed);
+    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
     assert_eq!(t.subagent.incomplete_count(), 0);
     let _ = main_act;

@@ -432,6 +432,7 @@ async fn test_legacy_agent_event_mcp_list_returns_snapshot() {
     let mut cfg =
         crate::host::requests::tests::make_server_config(peri_config, provider, &tmp).await;
     cfg.session_manager.set_pending_caps(PeriCaps {
+        event_schema: Some(2),
         agent_event: true,
         ..PeriCaps::default()
     });
@@ -698,6 +699,7 @@ async fn test_legacy_agent_event_oauth_start_without_flow_id_generates_one() {
     let mut cfg =
         crate::host::requests::tests::make_server_config(peri_config, provider, &tmp).await;
     cfg.session_manager.set_pending_caps(PeriCaps {
+        event_schema: Some(2),
         agent_event: true,
         ..PeriCaps::default()
     });

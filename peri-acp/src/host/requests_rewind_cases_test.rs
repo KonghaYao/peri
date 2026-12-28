@@ -94,6 +94,7 @@ fn enable_rewind_and_event_caps(cfg: &AcpServerConfig, sid: &str) {
     cfg.session_manager.caps_registry().insert(
         sid.to_string(),
         PeriCaps {
+            event_schema: Some(2),
             rewind: true,
             agent_event: true,
             ..PeriCaps::default()

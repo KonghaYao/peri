@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use crate::agent::events::ExecutorEvent;
 use crate::agent::events_v2::{EventBus, EventBusConfig, ObserveEvent, RenderEvent, StateEvent};
-use crate::session::turn::TurnId;
 use parking_lot::Mutex;
 use peri_acp_types::identity::AgentId;
+use peri_acp_types::identity::AttemptId;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 记录所有 ExecutorEvent 的 mock handler
@@ -22,8 +22,8 @@ impl AgentEventHandler for CapturingHandler {
     }
 }
 
-fn ids() -> (TurnId, AgentId) {
-    (TurnId::new(), AgentId::new())
+fn ids() -> (AttemptId, AgentId) {
+    (AttemptId::new(), AgentId::new())
 }
 
 /// 等待 forwarder 处理完所有事件（轮询 events.len() 直到达到 expected 或超时）
@@ -60,9 +60,9 @@ async fn test_forwarder_injects_source_agent_id_for_tool_events() {
     );
 
     // emit ToolStarted（注意 v2 agent_id 与 child_thread_id 不同）
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc_1".to_string(),
         name: "Read".to_string(),
@@ -109,9 +109,9 @@ async fn test_forwarder_injects_source_agent_id_for_text_chunk() {
         "child_abc".to_string(),
     );
 
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "hello".to_string(),
@@ -149,9 +149,9 @@ async fn test_forwarder_injects_source_agent_id_for_reasoning_chunk() {
         "child_reasoning".to_string(),
     );
 
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::ThinkingChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "thinking".to_string(),
@@ -191,9 +191,9 @@ async fn test_forwarder_injects_source_agent_id_for_llm_usage() {
         None,
         "child-usage".into(),
     );
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_observe(ObserveEvent::LlmCallEnd {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 0,
         model: "test".into(),
@@ -216,7 +216,7 @@ async fn test_forwarder_injects_source_agent_id_for_llm_usage() {
 
 #[tokio::test]
 async fn test_forwarder_propagates_all_event_layers() {
-    // 3 层 v2 事件中，State 层 TurnCompleted/StateSnapshot 应被过滤
+    // 3 层 v2 事件中，State 层 StepCommitted/StateSnapshot 应被过滤
     // 仅 Render + Observe 层事件转发到父 agent（与 v1 subagent_stack 对齐）
     let (bus, handles) = EventBus::new(EventBusConfig::default());
     let captured: Arc<Mutex<Vec<ExecutorEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -232,18 +232,18 @@ async fn test_forwarder_propagates_all_event_layers() {
     );
 
     // Render layer
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::ThinkingChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "thinking".to_string(),
     });
 
-    // Render layer（TurnCompleted 已迁移到 Render，应被过滤 —— 不污染父 Agent transcript）
-    let (turn_id, agent_id) = ids();
-    bus.emit_render(RenderEvent::TurnCompleted {
-        turn_id,
+    // Render layer（StepCommitted 已迁移到 Render，应被过滤 —— 不污染父 Agent transcript）
+    let (attempt_id, agent_id) = ids();
+    bus.emit_render(RenderEvent::StepCommitted {
+        attempt_id: attempt_id.clone(),
         agent_id,
         steps: 2,
         elapsed_secs: 0.1,
@@ -252,9 +252,9 @@ async fn test_forwarder_propagates_all_event_layers() {
 
     // Observe layer（LlmCallStart → LlmCallStart；SubagentStart 自 C2 起被过滤，
     // 见 test_forwarder_filters_v2_subagent_start_stop，不在此验证）
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_observe(ObserveEvent::LlmCallStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 3,
         messages: Arc::new(Vec::new()),
@@ -337,9 +337,9 @@ async fn test_forwarder_handles_observe_lagged() {
 
     // 连续 emit（即使 lagged 也不应 panic）
     for _ in 0..5 {
-        let (turn_id, agent_id) = ids();
+        let (attempt_id, agent_id) = ids();
         let _ = bus.emit_observe(ObserveEvent::SubagentStart {
-            turn_id,
+            attempt_id: attempt_id.clone(),
             agent_id,
             child_agent_id: AgentId::new(),
             agent_name: "test".to_string(),
@@ -372,9 +372,9 @@ async fn test_forwarder_no_handler_does_not_panic() {
         "test".to_string(),
     );
 
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc".to_string(),
         name: "Read".to_string(),
@@ -391,8 +391,8 @@ async fn test_forwarder_no_handler_does_not_panic() {
 }
 
 #[tokio::test]
-async fn test_forwarder_filters_turn_committed() {
-    // 验证：TurnCompleted 和 StateSnapshot 应被过滤（不污染父 Agent transcript）
+async fn test_forwarder_filters_step_committed() {
+    // 验证：StepCommitted 和 StateSnapshot 应被过滤（不污染父 Agent transcript）
     // 而 RenderEvent::TextChunk 应正常转发
     let (bus, handles) = EventBus::new(EventBusConfig::default());
     let captured: Arc<Mutex<Vec<ExecutorEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -407,10 +407,10 @@ async fn test_forwarder_filters_turn_committed() {
         "test".to_string(),
     );
 
-    // 发送 TurnCompleted（在 Render 层）→ 应被过滤
-    let (turn_id, agent_id) = ids();
-    bus.emit_render(RenderEvent::TurnCompleted {
-        turn_id,
+    // 发送 StepCommitted（在 Render 层）→ 应被过滤
+    let (attempt_id, agent_id) = ids();
+    bus.emit_render(RenderEvent::StepCommitted {
+        attempt_id: attempt_id.clone(),
         agent_id,
         steps: 1,
         elapsed_secs: 0.1,
@@ -418,9 +418,9 @@ async fn test_forwarder_filters_turn_committed() {
     });
 
     // 发送 StateSnapshot → 应被过滤
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_state(StateEvent::StateSnapshot {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_count: 0,
         total_tokens: 0,
@@ -430,14 +430,17 @@ async fn test_forwarder_filters_turn_committed() {
         context_total_tokens: None,
     });
 
-    // 发送 TurnSuspended → 应被过滤（子 Agent 挂起信号不得让父 TUI 停止 loading）
-    let (turn_id, agent_id) = ids();
-    bus.emit_render(RenderEvent::TurnSuspended { turn_id, agent_id });
+    // 发送 AttemptSuspended → 应被过滤（子 Agent 挂起信号不得让父 TUI 停止 loading）
+    let (attempt_id, agent_id) = ids();
+    bus.emit_render(RenderEvent::AttemptSuspended {
+        attempt_id,
+        agent_id,
+    });
 
     // 发送 TextChunk → 应正常转发
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "hello".to_string(),
@@ -461,19 +464,19 @@ async fn test_forwarder_filters_turn_committed() {
 }
 
 /// 回归测试：biased select! 保证同一 ReAct 迭代的 Render 事件在 State 事件
-/// （TurnCompleted）之前被消费。
+/// （StepCommitted）之前被消费。
 ///
 /// 场景模拟（iter1 工具路径的事件序列）：
 /// 1. TextChunk("read")  ─── Render
 /// 2. ToolStarted(Read)  ─── Render
 /// 3. ToolEnded(Read)    ─── Render
-/// 4. TurnCompleted       ─── State（被 forwarder 过滤，不转发）
+/// 4. StepCommitted       ─── State（被 forwarder 过滤，不转发）
 ///
 /// 关键不变量：即便 Render 和 State 事件几乎同时 ready（emit 是同步连续操作），
 /// biased + render 在前 也要保证 Render 事件先被消费。
 ///
 /// 此测试用 subagent forwarder 验证基本顺序契约；main executor 的 forwarder
-/// （不过滤 TurnCompleted）依赖同一 biased 模式，由 main executor 的端到端
+/// （不过滤 StepCommitted）依赖同一 biased 模式，由 main executor 的端到端
 /// 测试覆盖。
 #[tokio::test]
 async fn test_forwarder_biased_consumes_render_before_state_when_both_ready() {
@@ -494,17 +497,17 @@ async fn test_forwarder_biased_consumes_render_before_state_when_both_ready() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     // 连续 emit：模拟 act.rs 内同步 emit 多个事件
-    // emit 顺序：TextChunk → ToolStarted → ToolEnded → TurnCompleted
-    //（TurnCompleted 被过滤，所以只会转发前 3 个 render 事件）
-    let (turn_id, agent_id) = ids();
+    // emit 顺序：TextChunk → ToolStarted → ToolEnded → StepCommitted
+    //（StepCommitted 被过滤，所以只会转发前 3 个 render 事件）
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "read".to_string(),
     });
     bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc_read".to_string(),
         name: "Read".to_string(),
@@ -514,7 +517,7 @@ async fn test_forwarder_biased_consumes_render_before_state_when_both_ready() {
     });
     bus.emit_render(RenderEvent::ToolEnded {
         images: Vec::new(),
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc_read".to_string(),
         name: "Read".to_string(),
@@ -522,8 +525,8 @@ async fn test_forwarder_biased_consumes_render_before_state_when_both_ready() {
         is_error: false,
         subagent_failure: None,
     });
-    bus.emit_render(RenderEvent::TurnCompleted {
-        turn_id,
+    bus.emit_render(RenderEvent::StepCommitted {
+        attempt_id: attempt_id.clone(),
         agent_id,
         steps: 1,
         elapsed_secs: 0.1,
@@ -600,12 +603,12 @@ async fn test_forwarder_observes_before_render_when_both_ready() {
     // 给 forwarder 一点启动时间
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
 
     // 同步 emit：先 emit render（ToolStarted），再 emit observe（LlmCallStart）
     // 由于 biased select observe_rx 在前，observe 事件应先被消费
     bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "tc_1".to_string(),
         name: "Read".to_string(),
@@ -614,7 +617,7 @@ async fn test_forwarder_observes_before_render_when_both_ready() {
         origin_readable: None,
     });
     bus.emit_observe(ObserveEvent::LlmCallStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         step: 1,
         messages: Arc::new(Vec::new()),
@@ -689,10 +692,10 @@ async fn test_forwarder_filters_v2_subagent_start_stop() {
         "test".to_string(),
     );
 
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let child_agent_id = AgentId::from_uuid(uuid::Uuid::now_v7());
     bus.emit_observe(ObserveEvent::SubagentStart {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         child_agent_id,
         agent_name: "explore".to_string(),
@@ -700,7 +703,7 @@ async fn test_forwarder_filters_v2_subagent_start_stop() {
         parent_tool_call_id: None,
     });
     bus.emit_observe(ObserveEvent::SubagentStop {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         child_agent_id,
         agent_name: "explore".to_string(),
@@ -762,7 +765,7 @@ async fn test_forwarder_injects_source_agent_id_for_system_reminder() {
         "child_reminder_1".to_string(),
     );
 
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     let reminder = SystemReminder {
         version: SYSTEM_REMINDER_VERSION,
         category: ReminderCategory::Guidance,
@@ -776,7 +779,7 @@ async fn test_forwarder_injects_source_agent_id_for_system_reminder() {
         metadata: serde_json::json!({}),
     };
     bus.emit_state(StateEvent::ProtocolEvent {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         event: Box::new(ExecutorEvent::SystemReminder {
             reminder: reminder.clone(),
@@ -812,15 +815,15 @@ async fn test_forwarder_drains_buffered_render_and_state_after_producer_drop() {
     let handler = Arc::new(CapturingHandler {
         events: Arc::clone(&captured),
     });
-    let (turn_id, agent_id) = ids();
+    let (attempt_id, agent_id) = ids();
     bus.emit_render(RenderEvent::TextChunk {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         message_id: peri_acp_types::messages::MessageId::new(),
         chunk: "queued-text".into(),
     });
     bus.emit_render(RenderEvent::ToolStarted {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "queued-tool".into(),
         name: "Read".into(),
@@ -830,7 +833,7 @@ async fn test_forwarder_drains_buffered_render_and_state_after_producer_drop() {
     });
     bus.emit_render(RenderEvent::ToolEnded {
         images: Vec::new(),
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         tool_call_id: "queued-tool".into(),
         name: "Read".into(),
@@ -839,7 +842,7 @@ async fn test_forwarder_drains_buffered_render_and_state_after_producer_drop() {
         subagent_failure: None,
     });
     bus.emit_state(StateEvent::SyntheticUserMessage {
-        turn_id,
+        attempt_id: attempt_id.clone(),
         agent_id,
         text: "queued-state".into(),
     });

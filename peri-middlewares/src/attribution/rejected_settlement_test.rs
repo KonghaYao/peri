@@ -126,7 +126,7 @@ fn make_context(
     chain: MiddlewareChain,
 ) -> StageContext {
     let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
-    let turn = session.start_turn();
+    let turn = session.start_attempt();
     let shared: SharedToolMap = Arc::new(RwLock::new(tools));
     let catalog = Arc::new(
         SessionToolCatalog::try_new(shared.read().clone(), None)

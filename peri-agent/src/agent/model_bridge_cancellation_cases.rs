@@ -61,7 +61,7 @@ async fn bridge_maps_precancelled_token_to_interrupted_without_events() {
     let (bus, mut handles) = EventBus::new(EventBusConfig::default());
     let streaming = StreamingContext {
         event_bus: Arc::new(bus),
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: AgentId::new(),
         cancel,
         call_context: None,
@@ -104,7 +104,7 @@ async fn assert_bridge_stops_emitting_after_cancellation(reasoning: bool) {
     });
     let streaming = StreamingContext {
         event_bus: Arc::new(bus),
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: AgentId::new(),
         cancel,
         call_context: None,

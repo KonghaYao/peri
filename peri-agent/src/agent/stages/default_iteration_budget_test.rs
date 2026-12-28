@@ -51,7 +51,7 @@ async fn default_iteration_budget_allows_more_than_500_steps() {
     ));
     let calls = Arc::new(AtomicUsize::new(0));
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

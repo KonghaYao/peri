@@ -58,6 +58,7 @@ fn compact_test_sink() -> (Arc<MockTransport>, TransportEventSink) {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             ..PeriCaps::default()
         },
@@ -72,6 +73,7 @@ async fn test_user_input_events_use_queue_capability_without_duplicate_chat_proj
     sink.caps_registry.insert(
         "s1".into(),
         PeriCaps {
+            event_schema: Some(2),
             user_input_queue: true,
             agent_activity: true,
             ..PeriCaps::default()
@@ -154,11 +156,12 @@ async fn test_user_input_queue_capability_includes_paired_done() {
     sink.caps_registry.insert(
         "s1".into(),
         PeriCaps {
+            event_schema: Some(2),
             user_input_queue: true,
             ..PeriCaps::default()
         },
     );
-    sink.push_user_input_started("s1", "generation-1".into(), "ticket-1".into())
+    sink.push_user_input_started("s1", "generation-1", "ticket-1", super::RunKind::Queued)
         .await
         .unwrap();
     sink.push_done("s1", "end_turn", Some("ticket-1")).await;
@@ -182,7 +185,7 @@ async fn push_event_forwards_compact_started() {
         .push_event(
             "s1",
             &ExecutorEvent::CompactStarted {
-                turn_id: "turn-1".into(),
+                attempt_id: "turn-1".into(),
                 agent_id: "agent-1".into(),
                 step: 3,
                 strategy: peri_acp_types::event::CompactStrategy::Micro,
@@ -238,6 +241,7 @@ async fn push_event_forwards_goal_snapshot_details() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             ..PeriCaps::default()
         },
@@ -281,6 +285,7 @@ async fn push_event_forwards_rewind_completed() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             ..PeriCaps::default()
         },
@@ -326,6 +331,7 @@ async fn push_event_forwards_llm_retrying() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             ..PeriCaps::default()
         },
@@ -398,6 +404,7 @@ async fn push_event_forwards_command_feedback_wire() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             ..PeriCaps::default()
         },
@@ -447,6 +454,7 @@ async fn push_event_emits_only_safe_activity_when_cap_is_declared() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_activity: true,
             ..PeriCaps::default()
         },
@@ -470,7 +478,7 @@ async fn push_event_emits_only_safe_activity_when_cap_is_declared() {
     let notifications = transport.notifications.lock().unwrap();
     assert_eq!(notifications.len(), 1);
     assert_eq!(notifications[0].0, "peri/agent_activity");
-    assert_eq!(notifications[0].1["activity"]["schemaVersion"], 1);
+    assert_eq!(notifications[0].1["activity"]["schemaVersion"], 2);
     assert_eq!(notifications[0].1["activity"]["kind"], "subagent");
     let serialized = notifications[0].1.to_string();
     assert!(!serialized.contains("SECRET_RESULT_SENTINEL"));
@@ -484,6 +492,7 @@ async fn test_subagent_completion_keeps_activity_safe_before_legacy_output() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_activity: true,
             agent_event: true,
             ..PeriCaps::default()
@@ -535,6 +544,7 @@ async fn subagent_stopped_wire_carries_only_safe_failure_facts() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             ..PeriCaps::default()
         },
@@ -587,6 +597,7 @@ async fn push_event_does_not_emit_activity_without_exact_cap() {
     caps.insert(
         "s1".to_string(),
         PeriCaps {
+            event_schema: Some(2),
             agent_event: true,
             agent_activity: false,
             ..PeriCaps::default()
@@ -927,3 +938,6 @@ mod failure_tests;
 
 #[path = "event_sink_origin_test.rs"]
 mod origin_tests;
+
+#[path = "event_sink_attempt_test.rs"]
+mod attempt_tests;

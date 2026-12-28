@@ -129,7 +129,7 @@ async fn test_steer_uncertain_receipt_retries_identical_command_and_input() {
         };
         assert_eq!(
             method, "session/input/enqueue",
-            "不确定结果不能切回 _peri/turn"
+            "不确定结果不能切回 _peri/attempt"
         );
         assert_eq!(
             retry, original,
@@ -329,7 +329,7 @@ async fn initial_session_failure_recovers_draft(snapshot_failure: bool) {
         server_transport
             .send_response(
                 id,
-                Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.userInputQueue":true}}})),
+                Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.eventSchema":2, "peri.userInputQueue":true}}})),
             )
             .await
             .expect("initial session failure recovers draft: fixture task and request must complete successfully");
@@ -605,7 +605,7 @@ pub(super) async fn answer_initialize(server: &MpscServerTransport) {
     server
         .send_response(
             id,
-            Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.userInputQueue":true}}})),
+            Ok(json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.eventSchema":2, "peri.userInputQueue":true}}})),
         )
         .await
         .expect("answer initialize: fixture task and request must complete successfully");

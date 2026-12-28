@@ -640,7 +640,7 @@ async fn an_aborted_running_turn_is_never_replayed() {
     );
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
-    // The lease settles the abandoned attempt as failed; nothing replays it.
+    // D4: the lease keeps the open turn waiting for recovery; nothing replays it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let status = harness
@@ -650,7 +650,7 @@ async fn an_aborted_running_turn_is_never_replayed() {
             .expect("turn read")
             .expect("turn row")
             .status;
-        if status == TurnStatus::Failed {
+        if status == TurnStatus::Waiting {
             break;
         }
         assert!(

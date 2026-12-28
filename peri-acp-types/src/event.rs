@@ -460,7 +460,7 @@ pub enum StageStatus {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum TurnStatus {
+pub enum AttemptStatus {
     Done,
     Interrupted,
     Error,
@@ -468,7 +468,7 @@ pub enum TurnStatus {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum TurnErrorKind {
+pub enum AttemptErrorKind {
     Interrupted,
     Timeout,
     Internal,
@@ -587,14 +587,9 @@ pub enum ExecutorEvent {
         auth_url: String,
     },
     /// MCP OAuth 授权完成（服务器已成功重连或恢复凭证）。
-    OauthCompleted {
-        server_name: String,
-    },
+    OauthCompleted { server_name: String },
     /// MCP OAuth 授权失败/取消/超时。
-    OauthFailed {
-        server_name: String,
-        error: String,
-    },
+    OauthFailed { server_name: String, error: String },
     /// AI 推理内容（reasoning/思考过程），携带所属 AI 消息的 message_id
     AiReasoning {
         message_id: crate::messages::MessageId,
@@ -609,7 +604,7 @@ pub enum ExecutorEvent {
     },
     /// 工具调用开始（工具名 + 参数），携带所属 AI 消息的 message_id
     ToolStart {
-        /// v1 兼容身份：工具事件沿用 `turn_id` 派生值。
+        /// v1 兼容身份：工具事件沿用 `attempt_id` 派生值。
         message_id: crate::messages::MessageId,
         /// 真实所属 assistant 消息身份（与 `message_id` 的 turn 语义区分）。
         ///
@@ -646,12 +641,12 @@ pub enum ExecutorEvent {
     StateSnapshot(Vec<crate::messages::BaseMessage>),
     /// 单次 ReAct 迭代提交信号（v2）
     ///
-    /// 由 v2 stages 在每次 Act 阶段结束时通过 `RenderEvent::TurnCompleted` 触发，
+    /// 由 v2 stages 在每次 Act 阶段结束时通过 `RenderEvent::StepCommitted` 触发，
     /// mapper_v2 将 `finalized_messages` 透传为本变体的 `messages` 字段。
     ///
     /// TUI 据此调用 `MessagePipeline::commit_iteration(messages)` 同步规范状态，
     /// 避免 Render 事件流自洽重建 transcript 时多迭代文本/工具顺序错乱。
-    TurnCommitted {
+    StepCommitted {
         /// 当前 transcript 的可见消息全量快照。
         ///
         /// Arc 共享引用——Clone ExecutorEvent 时为浅拷贝（引用计数 +1），
@@ -695,13 +690,13 @@ pub enum ExecutorEvent {
     MessageAdded(crate::messages::BaseMessage),
     /// Turn 已挂起等待异步事件（bg agent/cron/workflow）。
     ///
-    /// v2 `RenderEvent::TurnSuspended` 经协议映射（`event_v2::render_event_to_executor`）
+    /// v2 `RenderEvent::AttemptSuspended` 经协议映射（`event_v2::render_event_to_executor`）
     /// 转换为本变体；TUI 收到后归档 current_turn、停止 loading spinner。
     ///
-    /// `turn_id` / `agent_id` 为 v2 事件透传的身份字段（v1 其余变体无身份字段，
+    /// `attempt_id` / `agent_id` 为 v2 事件透传的身份字段（v1 其余变体无身份字段，
     /// 本变体为 TUI 挂起信号的最小身份载体）。
-    TurnSuspended {
-        turn_id: String,
+    AttemptSuspended {
+        attempt_id: String,
         agent_id: String,
     },
     /// LLM 调用开始（携带完整 input messages 快照 + 工具定义，用于 Langfuse Generation）
@@ -779,7 +774,7 @@ pub enum ExecutorEvent {
     /// 上下文压缩开始
     CompactStarted {
         /// 所属 Turn ID
-        turn_id: String,
+        attempt_id: String,
         /// 触发压缩的 Agent ID
         agent_id: String,
         /// 当前 ReAct 步数
@@ -822,16 +817,12 @@ pub enum ExecutorEvent {
         messages: Vec<crate::messages::BaseMessage>,
     },
     /// Agent 执行失败（LLM API 错误等致命错误，TUI 显示红色 SystemNote）
-    AgentExecutionFailed {
-        message: String,
-    },
+    AgentExecutionFailed { message: String },
     /// Todo 列表更新
     TodoUpdate(Vec<TodoEntry>),
 
     /// 后台 agent 工具调用进度通知（轻量级，仅用于 TUI bg_agent_bar 实时计数）
-    BgToolStep {
-        child_thread_id: String,
-    },
+    BgToolStep { child_thread_id: String },
     /// Workflow 进度更新（WorkflowRunner 发出，TUI 消费渲染面板）
     WorkflowProgress(WorkflowProgressPayload),
     // ── langfuse v2：会话/Turn 生命周期 ──
@@ -839,24 +830,24 @@ pub enum ExecutorEvent {
         session_id: String,
         frozen_summary: serde_json::Value,
     },
-    TurnStarted {
-        turn_id: String,
+    AttemptStarted {
+        attempt_id: String,
         session_id: String,
     },
-    TurnEnded {
-        turn_id: String,
+    AttemptEnded {
+        attempt_id: String,
         session_id: String,
-        status: TurnStatus,
-        error_kind: Option<TurnErrorKind>,
+        status: AttemptStatus,
+        error_kind: Option<AttemptErrorKind>,
     },
     // ── langfuse v2：中间件链 ──
     MiddlewareStarted {
-        turn_id: String,
+        attempt_id: String,
         mw_name: String,
         hook: MiddlewareHook,
     },
     MiddlewareEnded {
-        turn_id: String,
+        attempt_id: String,
         mw_name: String,
         hook: MiddlewareHook,
         status: StageStatus,
@@ -864,7 +855,7 @@ pub enum ExecutorEvent {
     },
     // ── langfuse v2：Compact ──
     BudgetThresholdHit {
-        turn_id: String,
+        attempt_id: String,
         threshold: CompactThreshold,
         current_pct: f64,
         tokens_in: u64,
@@ -872,12 +863,12 @@ pub enum ExecutorEvent {
     },
     // ── langfuse v2：Act / Workflow ──
     WorkflowStarted {
-        turn_id: String,
+        attempt_id: String,
         workflow_id: String,
         plan_summary: String,
     },
     WorkflowEnded {
-        turn_id: String,
+        attempt_id: String,
         workflow_id: String,
         agents_spawned: usize,
         tool_calls: usize,
@@ -908,7 +899,7 @@ pub enum ExecutorEvent {
 /// 事件只有身份无 payload（`None`）；业务发射点事件为 `Some`。
 #[derive(Debug, Clone)]
 pub struct EventMessage {
-    /// 身份（session_id/session_epoch/turn_id/agent_id/session_seq/delivery_class）。
+    /// 身份（session_id/session_epoch/attempt_id/agent_id/session_seq/delivery_class）。
     pub envelope: crate::identity::EventEnvelope,
     /// v1 事件 payload（销毁 drain 的身份事件为 `None`）。
     pub event: Option<ExecutorEvent>,

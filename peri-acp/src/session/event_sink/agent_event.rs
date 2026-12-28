@@ -139,12 +139,15 @@ impl TransportEventSink {
                 server_name: server_name.clone(),
                 error: error.clone(),
             }),
-            // TurnSuspended：TUI 挂起信号（归档 current_turn + 停止 loading）。
-            // v2 RenderEvent::TurnSuspended 经协议映射（event_v2::
+            // AttemptSuspended：TUI 挂起信号（归档 current_turn + 停止 loading）。
+            // v2 RenderEvent::AttemptSuspended 经协议映射（event_v2::
             // render_event_to_executor）到达此处；双轨下线（2026-08-05-3.0-m-
             // event-chain-canonical）后此信号仅经 ACP 路径送达 TUI。
-            ExecutorEvent::TurnSuspended { turn_id, agent_id } => Some(AcpEvent::TurnSuspended {
-                turn_id: turn_id.clone(),
+            ExecutorEvent::AttemptSuspended {
+                attempt_id,
+                agent_id,
+            } => Some(AcpEvent::AttemptSuspended {
+                attempt_id: attempt_id.clone(),
                 agent_id: agent_id.clone(),
             }),
             // StateSnapshotMeta：状态栏上下文消耗（budget_pct + 总量）。
@@ -185,12 +188,10 @@ impl TransportEventSink {
                 continuation_count: *continuation_count,
                 blocked_reason: blocked_reason.clone(),
             }),
-            // TurnCommitted：messages 载荷（全量消息快照）在本链路无消费者——
-            // TUI 仅用 steps 做 ReAct 迭代边界刷新检查点（acp_events/mod.rs:331
-            // 丢弃 messages），Langfuse bridge 亦不读取（bridge.rs:319）。
-            // 序列化该载荷是纯浪费；`{ .. }` 通配字段绑定，兼容 peri-agent 侧
-            // messages 改 Arc<Vec<BaseMessage>> 传递，本分支无需再改。
-            ExecutorEvent::TurnCommitted { .. } => None,
+            ExecutorEvent::StepCommitted { messages, steps } => Some(AcpEvent::StepCommitted {
+                messages: project_messages(messages)?,
+                steps: *steps,
+            }),
             ExecutorEvent::LlmRetrying {
                 attempt,
                 max_attempts,

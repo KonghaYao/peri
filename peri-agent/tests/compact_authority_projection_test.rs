@@ -179,7 +179,7 @@ async fn test_reminder_provenance_separates_harness_envelope_from_user_forgery()
     ));
     let reasoner = RecordingReasoner::new();
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -282,7 +282,7 @@ async fn test_compacted_summary_stays_historical_user_material() {
     ));
     let reasoner = RecordingReasoner::new();
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

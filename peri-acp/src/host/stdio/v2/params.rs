@@ -27,10 +27,13 @@ pub(super) fn initialize_params(mut params: Value) -> Result<Value, AcpError> {
             }
             meta.retain(|name, _| capabilities::supports_meta(name));
         } else {
-            meta.retain(|name, _| !name.starts_with("peri."));
+            meta.retain(|name, _| !name.starts_with("peri.") || capabilities::is_event_meta(name));
         }
     }
     params["capabilities"]["_meta"]["peri.userInputQueue"] = json!(true);
+    // 内部队列投影也使用 schema 2；是否对外回显由原始客户端声明决定。
+    params["capabilities"]["_meta"][peri_acp_types::peri_caps::PERI_EVENT_SCHEMA_KEY] =
+        json!(peri_acp_types::peri_caps::PERI_EVENT_SCHEMA);
     params["capabilities"]["_meta"]["peri.replay"] = json!(true);
     Ok(params)
 }

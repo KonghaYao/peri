@@ -41,6 +41,7 @@ impl InputRecord {
     ) -> Self {
         Self {
             input_id,
+            direct_prompt: false,
             boundary_attempt: None,
             fingerprint,
             seq,
@@ -57,6 +58,7 @@ impl InputRecord {
 pub(super) fn new_ticket() -> UserInputRunTicket {
     UserInputRunTicket {
         id: uuid::Uuid::now_v7().to_string(),
+        direct_prompt: false,
     }
 }
 
@@ -166,6 +168,7 @@ pub(super) fn promote_ids(state: &mut MailboxState, ids: &[String]) -> Vec<Strin
     for record in &mut state.records {
         if record.state == UserInputState::Queued && ids.contains(&record.input_id) {
             record.state = UserInputState::Dispatching;
+            record.direct_prompt = false;
             record.handed_off = false;
             state.ready.push(record.input_id.clone());
             promoted.push(record.input_id.clone());

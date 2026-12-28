@@ -239,6 +239,7 @@ pub(crate) fn build_stage_context(
         // 会话数据
         cwd: ctx.cwd.clone(),
         session_id: ctx.session_id.clone(),
+        attempt_id: ctx.attempt_id.clone(),
         cancel: ctx.cancel.clone(),
         broker: Arc::clone(&ctx.broker),
         permission_mode: Arc::clone(&ctx.permission_mode),

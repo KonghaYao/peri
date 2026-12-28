@@ -53,7 +53,7 @@ async fn test_after_agent_background_tasks_suppress_and_resume_todo() {
                 None,
             );
             let ctx = StageContext::builder(
-                session.start_turn(),
+                session.start_attempt(),
                 session.transcript(),
                 session.queue().clone(),
             )
@@ -153,7 +153,7 @@ async fn test_coordinator_turn_wait_ignoring_agent_still_suppresses_todo_reminde
         None,
     );
     let ctx = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -232,7 +232,7 @@ async fn test_after_agent_未完成_注入_steering_并设_block_continue() {
     .await;
     let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
@@ -383,7 +383,7 @@ async fn test_after_agent_steering_解除后_不再拦截() {
     let mw = TodoMiddleware::new(tx);
     let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
     let context = StageContext::builder(
-        session.start_turn(),
+        session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )

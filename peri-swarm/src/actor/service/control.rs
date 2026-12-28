@@ -186,13 +186,14 @@ impl TurnGate {
         matches!(waited, Ok(Ok(_)))
     }
 
-    /// 把 Vault steer 保活挂到指定 turn；turn 已关闭时不接收。
-    pub(crate) fn retain_steer_hold(&self, request_id: &str, hold: Arc<VaultHold>) -> bool {
+    /// 把 Vault steer 保活挂到指定 slot；slot 不匹配时不接收，由调用方改挂
+    /// 到 Turn 级保活或回滚释放。
+    pub(crate) fn retain_steer_hold(&self, request_id: &str, hold: &Arc<VaultHold>) -> bool {
         self.slot.send_if_modified(|slot| {
             let Some(slot) = slot.as_mut().filter(|slot| slot.request_id == request_id) else {
                 return false;
             };
-            slot.steer_holds.push(hold);
+            slot.steer_holds.push(Arc::clone(hold));
             true
         })
     }

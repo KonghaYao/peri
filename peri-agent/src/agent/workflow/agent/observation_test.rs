@@ -130,12 +130,12 @@ async fn workflow_forwarder_close_collects_buffered_usage_before_result_snapshot
     use crate::agent::events_v2::EventBusConfig;
     use crate::agent::events_v2::ObserveEvent;
     use peri_acp_types::identity::AgentId;
-    use peri_acp_types::session::TurnId;
+    use peri_acp_types::identity::AttemptId;
     let observation = WorkflowObservation::new(&params(), None, None);
     let handler = observation.handler();
     let (bus, mut handles) = EventBus::new(EventBusConfig::default());
     bus.emit_observe(ObserveEvent::LlmCallEnd {
-        turn_id: TurnId::new(),
+        attempt_id: AttemptId::new(),
         agent_id: AgentId::new(),
         step: 0,
         model: "buffered-model".into(),

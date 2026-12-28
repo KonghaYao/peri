@@ -102,7 +102,7 @@ class Mini:
         self.env.update(HOME=str(home), TMPDIR=str(root), PERI_MINI_DATA=str(self.data),
                         MISE_OFFLINE="1", MISE_AUTO_INSTALL="0", NO_PROXY="localhost,127.0.0.1")
         self.headers = {"Content-Type": "application/json", "OpenAI-Beta": "agents=v1",
-                        "x-peri-swarm-expect": "1"}
+                        "x-peri-swarm-expect": "2"}
 
     def mini(self, *args, timeout=30):
         result = subprocess.run([*self.command, *args], cwd=self.root, env=self.env,

@@ -314,7 +314,7 @@ impl VaultApiError {
             ErrorKind::Conflict,
             ErrorCode::UnsupportedContract,
             None,
-            "x-peri-swarm-expect must be `1`",
+            "x-peri-swarm-expect must be `2`",
         )
     }
 

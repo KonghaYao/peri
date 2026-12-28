@@ -20,9 +20,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::middleware::r#trait::Middleware;
 use crate::middleware::MiddlewareChain;
+use crate::session::attempt::AttemptContext;
 use crate::session::queue::MessageQueue;
 use crate::session::transcript::MessageTranscript;
-use crate::session::turn::TurnContext;
 
 // ── normalize_params ──
 
@@ -391,7 +391,7 @@ async fn test_dispatch_batch_cardinality_error_stops_before_tool_execution() {
 }
 
 fn make_test_ctx() -> StageContext {
-    let turn = TurnContext::new(
+    let turn = AttemptContext::new(
         std::sync::Arc::from("/tmp"),
         std::sync::Arc::new(CancellationToken::new()),
     );
@@ -433,7 +433,7 @@ async fn test_resolution_error_emits_tool_started_and_ended() {
     use std::sync::Arc;
 
     let (bus, mut handles) = EventBus::new(Default::default());
-    let turn = TurnContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
+    let turn = AttemptContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
     let transcript = Arc::new(parking_lot::RwLock::new(MessageTranscript::new()));
     let queue = MessageQueue::new();
     let ctx = StageContext::builder(turn, transcript, queue)
@@ -566,7 +566,7 @@ fn settled_render_suppression_requires_host_proxy_identity() {
             crate::session::tool_catalog::SessionToolCatalog::try_new(shared.read().clone(), None)
                 .expect("identity fixtures must not collide"),
         );
-        let turn = TurnContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
+        let turn = AttemptContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
         let transcript = Arc::new(parking_lot::RwLock::new(MessageTranscript::new()));
         StageContext::builder(turn, transcript, MessageQueue::new())
             .with_tools(shared)
@@ -800,7 +800,7 @@ async fn test_dispatch_emits_fast_completion_before_atomic_batch_commit() {
         }
     }
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
-    let turn = TurnContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
+    let turn = AttemptContext::new(Arc::from("/tmp"), Arc::new(CancellationToken::new()));
     let transcript = Arc::new(parking_lot::RwLock::new(MessageTranscript::new()));
     transcript
         .write()

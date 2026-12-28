@@ -1,7 +1,7 @@
 use peri_acp_types::command::PromptStopReason;
 use peri_acp_types::error::AgentError;
-use peri_acp_types::event::TurnErrorKind;
-use peri_acp_types::event::TurnStatus;
+use peri_acp_types::event::AttemptErrorKind;
+use peri_acp_types::event::AttemptStatus;
 use peri_acp_types::session::ExecutionFailureKind;
 use peri_acp_types::session::EXECUTION_FAILURE_FALLBACK_MESSAGE;
 
@@ -17,8 +17,8 @@ fn fatal_llm_error_preserves_original_content() {
     );
     assert!(!terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::EndTurn);
-    assert_eq!(terminal.turn_status, TurnStatus::Error);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::LlmFailure));
+    assert_eq!(terminal.turn_status, AttemptStatus::Error);
+    assert_eq!(terminal.turn_error_kind, Some(AttemptErrorKind::LlmFailure));
     let failure = terminal.failure.expect("fatal error 必须携带 failure");
     assert_eq!(failure.kind, ExecutionFailureKind::Llm);
     assert!(failure.http_status.is_none());
@@ -39,8 +39,11 @@ fn interrupted_maps_to_no_failure() {
     );
     assert!(!terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::Cancelled);
-    assert_eq!(terminal.turn_status, TurnStatus::Interrupted);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::Interrupted));
+    assert_eq!(terminal.turn_status, AttemptStatus::Interrupted);
+    assert_eq!(
+        terminal.turn_error_kind,
+        Some(AttemptErrorKind::Interrupted)
+    );
     assert!(
         terminal.failure.is_none(),
         "Interrupted 不得升级为 fatal failure"
@@ -55,8 +58,11 @@ fn legacy_error_interrupted_maps_to_interrupted_terminal() {
     );
     assert!(!terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::Cancelled);
-    assert_eq!(terminal.turn_status, TurnStatus::Interrupted);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::Interrupted));
+    assert_eq!(terminal.turn_status, AttemptStatus::Interrupted);
+    assert_eq!(
+        terminal.turn_error_kind,
+        Some(AttemptErrorKind::Interrupted)
+    );
     assert!(terminal.failure.is_none());
 }
 
@@ -68,8 +74,11 @@ fn cancelled_error_maps_to_no_failure() {
     );
     assert!(!terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::Cancelled);
-    assert_eq!(terminal.turn_status, TurnStatus::Interrupted);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::Interrupted));
+    assert_eq!(terminal.turn_status, AttemptStatus::Interrupted);
+    assert_eq!(
+        terminal.turn_error_kind,
+        Some(AttemptErrorKind::Interrupted)
+    );
     assert!(
         terminal.failure.is_none(),
         "用户 cancel 不得升级为 fatal failure"
@@ -84,8 +93,11 @@ fn max_iterations_maps_to_no_failure() {
     );
     assert!(!terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::MaxTurnRequests);
-    assert_eq!(terminal.turn_status, TurnStatus::Error);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::MaxIterations));
+    assert_eq!(terminal.turn_status, AttemptStatus::Error);
+    assert_eq!(
+        terminal.turn_error_kind,
+        Some(AttemptErrorKind::MaxIterations)
+    );
     assert!(
         terminal.failure.is_none(),
         "MaxIterationsExceeded 不得升级为 fatal failure"
@@ -100,15 +112,15 @@ fn output_truncated_maps_to_max_tokens_without_fatal_failure() {
     );
     assert!(!terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::MaxTokens);
-    assert_eq!(terminal.turn_status, TurnStatus::Error);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::LlmFailure));
+    assert_eq!(terminal.turn_status, AttemptStatus::Error);
+    assert_eq!(terminal.turn_error_kind, Some(AttemptErrorKind::LlmFailure));
     assert!(terminal.failure.is_none());
     assert_eq!(
-        peri_acp_types::session::TurnTelemetryOutcome::from_result(
+        peri_acp_types::session::AttemptTelemetryOutcome::from_result(
             terminal.stop_reason,
             terminal.failure,
         ),
-        peri_acp_types::session::TurnTelemetryOutcome::Stopped {
+        peri_acp_types::session::AttemptTelemetryOutcome::Stopped {
             reason: PromptStopReason::MaxTokens,
         },
     );
@@ -121,7 +133,7 @@ fn cancelled_output_truncation_maps_to_cancelled() {
         true,
     );
     assert_eq!(terminal.stop_reason, PromptStopReason::Cancelled);
-    assert_eq!(terminal.turn_status, TurnStatus::Interrupted);
+    assert_eq!(terminal.turn_status, AttemptStatus::Interrupted);
     assert!(terminal.failure.is_none());
 }
 
@@ -133,8 +145,11 @@ fn cancelled_max_iterations_maps_to_interrupted_terminal() {
     );
     assert!(!terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::Cancelled);
-    assert_eq!(terminal.turn_status, TurnStatus::Interrupted);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::Interrupted));
+    assert_eq!(terminal.turn_status, AttemptStatus::Interrupted);
+    assert_eq!(
+        terminal.turn_error_kind,
+        Some(AttemptErrorKind::Interrupted)
+    );
     assert!(terminal.failure.is_none());
 }
 
@@ -146,7 +161,7 @@ fn completed_maps_to_success_no_failure() {
     );
     assert!(terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::EndTurn);
-    assert_eq!(terminal.turn_status, TurnStatus::Done);
+    assert_eq!(terminal.turn_status, AttemptStatus::Done);
     assert_eq!(terminal.turn_error_kind, None);
     assert!(terminal.failure.is_none());
 }
@@ -161,7 +176,7 @@ fn hook_stopped_maps_to_success_no_failure() {
     );
     assert!(terminal.ok, "主会话 HookStop 是正常结束，不是失败");
     assert_eq!(terminal.stop_reason, PromptStopReason::EndTurn);
-    assert_eq!(terminal.turn_status, TurnStatus::Done);
+    assert_eq!(terminal.turn_status, AttemptStatus::Done);
     assert_eq!(terminal.turn_error_kind, None);
     assert!(
         terminal.failure.is_none(),
@@ -178,8 +193,8 @@ fn settlement_due_is_defensive_failure_not_panic() {
         false,
     );
     assert!(!terminal.ok, "主 executor 不得把 child 收尾结果当成功");
-    assert_eq!(terminal.turn_status, TurnStatus::Error);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::Internal));
+    assert_eq!(terminal.turn_status, AttemptStatus::Error);
+    assert_eq!(terminal.turn_error_kind, Some(AttemptErrorKind::Internal));
     assert!(
         terminal.failure.is_some(),
         "混用边界必须显式报告，而不是 panic 或静默完成"
@@ -194,7 +209,7 @@ fn completed_after_late_cancel_remains_committed_success() {
     );
     assert!(terminal.ok);
     assert_eq!(terminal.stop_reason, PromptStopReason::EndTurn);
-    assert_eq!(terminal.turn_status, TurnStatus::Done);
+    assert_eq!(terminal.turn_status, AttemptStatus::Done);
     assert_eq!(terminal.turn_error_kind, None);
     assert!(terminal.failure.is_none());
 }
@@ -209,8 +224,8 @@ fn llm_http_error_preserves_original_message() {
         false,
     );
     assert!(!terminal.ok);
-    assert_eq!(terminal.turn_status, TurnStatus::Error);
-    assert_eq!(terminal.turn_error_kind, Some(TurnErrorKind::LlmFailure));
+    assert_eq!(terminal.turn_status, AttemptStatus::Error);
+    assert_eq!(terminal.turn_error_kind, Some(AttemptErrorKind::LlmFailure));
     let failure = terminal.failure.expect("fatal error 必须携带 failure");
     assert_eq!(failure.kind, ExecutionFailureKind::LlmHttp);
     assert_eq!(failure.http_status, Some(421));
