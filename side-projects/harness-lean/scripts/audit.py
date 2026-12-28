@@ -11,7 +11,7 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="show each theorem and its axioms")
     args = parser.parse_args()
     # Building here also covers standalone invocations after the source changed.
-    build = subprocess.run(["lake", "build", "AgentKernel", "H07", "H26", "H27", "H30", "H31"])
+    build = subprocess.run(["lake", "build", "AgentKernel", "H07", "H26", "H27", "H30", "H31", "H32", "H33"])
     if build.returncode:
         return build.returncode
     result = subprocess.run(
@@ -32,6 +32,10 @@ def main():
     )
     if len(summaries) != 1 or not records or len(records) != int(summaries[0][2]):
         sys.exit(f"Missing audit output: {len(records)} #print axioms records, summary {summaries}")
+    if not args.verbose:
+        for line in result.stdout.splitlines():
+            if line.startswith("H07 closure:"):
+                print(line)
     modules, checked, _ = summaries[0]
     print(f"Audit passed: {modules} modules, {checked} safe declarations, "
           f"{len(records)} #print axioms records (including generated theorems)")

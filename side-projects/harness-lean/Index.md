@@ -1,6 +1,6 @@
 # Peri Harness 研究索引
 
-先读[结论与数据缺口](report.md)。五个课题共享一个模型，可分别构建，互不导入。每份数学稿都可以脱离 Lean 阅读。
+先读[结论与数据缺口](report.md)。六个基础课题共享一个模型，可分别构建，互不导入。独立的[复核层 H33](H33/report.md) 直接引用 H07。每份数学稿都可以脱离 Lean 阅读。
 
 ## AgentKernel　RCRA 与 MQ 公共基础
 
@@ -75,20 +75,33 @@
 | H31.2 | [保留重试语义的候选容量限制](H31/report.md) | [Admission](H31/Admission.lean) |
 | H31.3 | [积压充要条件、峰值和平均值反例](H31/Backlog.md) | [Backlog](H31/Backlog.lean) |
 
+## H32　File Change Task · 项目文件修改
+
+[任务契约、11 个场景与证明](H32/report.md) · [Lean 入口](H32.lean) · [任务执行器](H32/FileChange.lean)
+
+研究单位为一次项目文件修改。先指定可读写范围、终稿、中间约束、检查点与最终验证。对每套工具和读取策略执行同一任务，只在验收合格的候选中比较总传输与时间。
+
+| 场景 | 要判断的问题 | 核心模块 |
+|---|---|---|
+| F01–F04 多文件 | 共享读、写依赖、独立发布和原子发布 | [作业](H32/FileChange/Project.lean) · [并发](H32/FileChange/Parallel.lean) |
+| F05–F07 单文件 | 一稿多处、部分成功、前写影响与连续修改 | [批次](H32/FileChange/Batch.lean) · [编辑](H32/FileChange/Edit.lean) · [回放](H32/FileChange/Replay.lean) |
+| F08–F09 工具与证据 | 规则生成、整段定位、局部读和静默错写 | [执行方式](H32/FileChange/ChangeTool.lean) · [读取](H32/FileChange/Observation.lean) |
+| F10–F11 生命周期与恢复 | 复制、移动、版本冲突、重读重试与验收 | [实例与反例](H32/FileChange/Scenarios.lean) · [费用](H32/FileChange/TaskCost.lean) |
+
+## H33　实现与模型的一致性
+
+[H07 复核总表](H33/report.md)逐项标出控制路径、收件箱、远端回包、缓存标记与父子恢复的差异。原始定义保留，细化与见证归 [H33](H33.lean)。[一键复验](scripts/h33.py)从内核审计跑到源码差分，另可指定 PostgreSQL 工具及本机发行程序。
+
 ## 复验
 
 在 Peri 完整工作树中使用 [Lean 4.19.0](lean-toolchain) 自带的 Lake 和 Python 3.12。无外部 Lean 包。
 
 ```sh
 cd side-projects/harness-lean
-lake build AgentKernel
-lake build H07
-lake build H26
-lake build H27 H30 H31
 ./check.sh
 ```
 
-[检查入口](check.sh)重建 [AgentKernel](AgentKernel.lean)、[H07](H07.lean)、[H26](H26.lean)、[H27](H27.lean)、[H30](H30.lean) 和 [H31](H31.lean)，按根分别检查文件覆盖与传递依赖，禁止公共库反向引用和课题间互相引用，检查五个课题都实际调用了公共定理，审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)用 23 个负对照检验漏导入、经中间层绕行、只导入不调用、伪造同名命名空间、未用公理、不安全公理、占位证明和私有原生判定依赖。
+[检查入口](check.sh)重建 [AgentKernel](AgentKernel.lean)、[H07](H07.lean)、[H26](H26.lean)、[H27](H27.lean)、[H30](H30.lean)、[H31](H31.lean)、[H32](H32.lean) 和 [H33](H33.lean)，按根分别检查文件覆盖与传递依赖，禁止公共库反向引用和基础课题间互相引用，检查六个基础课题都实际调用了公共定理。只有 H33 可单向引用 H07，且须实际使用 H07 的证明。另审计安全声明的依赖并逐条检查定理的公理输出。允许 `propext`、`Classical.choice`、`Quot.sound`。运行 `python3 scripts/audit.py --verbose` 可查看全部记录，其中包括编译器生成的辅助定理。[审计自测](scripts/test_audit.py)用 32 个负对照检验漏导入、经中间层绕行、只导入不调用、伪造同名命名空间、未用公理、不安全公理、占位证明和私有原生判定依赖。
 
 在 POSIX 及 SQLite 3.37 以上环境，可单独复跑[本地持久化实验](scripts/mq_recovery.py)。它只在临时目录创建测试库和写进程，测试 7 个进程中断点及排除、物理删除的区别。[分段历史实验](scripts/long_context.py)另在内存库中核对 101 个续读锚点和尾位置复用，运行前先构建 H07。
 
@@ -105,12 +118,39 @@ python3 -B scripts/long_context.py
 
 本轮追加的两项实证按恢复场景独立运行。[父子 Agent 对照](H07/Durable/Family.md)比较五条轨迹，[双机实验](H07/Durable/Remote.md)使用两个独立的原生 ACP 宿主和同一个专用 PostgreSQL 会话库。外部资源以 MCP 为界，服务内部状态恢复由服务自行定义。
 
+从 [H32](H32/report.md) 的项目轨迹和编辑命令对照到 [H33](H33/report.md) 的 H07 复核，可在本目录依次运行以下命令。最后一条会重新执行全库审计，另需 Rust。PostgreSQL 和发行程序实验的参数见 H33 报告。
+
+```sh
+python3 -B scripts/file_change.py
+python3 -B scripts/file_change_edit.py
+python3 -B scripts/h33.py
+```
+
 ## 基线
 
 - 循环和原准入研究基于 [main 的 15b6600](https://github.com/KonghaYao/peri/tree/15b6600ab4dbd7c9c8647494e3257447e51156ea)。MQ 文件实验直接读取当前工作树的 SQL。H07.5 首轮进程实验使用 Peri 5.9.1，差异与校验值见实验记录。
 - [#826 的 9ca8745](https://github.com/KonghaYao/peri/commit/9ca8745a7e8d775beed063aba878216aac25eb9d)提供修复版 Rust 和两份新增证明。Host、Stop 的源文件与该提交逐字节一致，生产代码由 #826 单独交付。
 - [#827 的 8513566](https://github.com/KonghaYao/peri/commit/8513566dbe1b022fef4f3f20586178a15979a9a5)提供父子冷恢复的 Rust 修复。FamilyResult 与该提交的 Result 逐字节一致。研究分支另证每次提议正文可变时的首次结算、请求次数和在线唤醒边界。
-- [#801](https://github.com/KonghaYao/peri/pull/801) 提供了请求目录、回执与保护集的建模起点。本工程按课题重写，没有引入旧模块树。
+- [#801](https://github.com/KonghaYao/peri/pull/801) 提供了请求目录、回执与保护集的建模起点。本工程按课题重写，旧版独立证明见[历史复验](#历史复验)。
+- [#835](https://github.com/KonghaYao/peri/pull/835) 的文件修改模型与 [#839](https://github.com/KonghaYao/peri/pull/839) 的 H07 复核共用上述审计入口。
 - [Lean 4 工作流程](../../.claude/skills/lean4/SKILL.md)沿用 [#822](https://github.com/KonghaYao/peri/pull/822) 的基础，补入从上下游共同证明前提、区分持久与热态、检验边界见证和审核导入覆盖等步骤。
 
 [队列实验](scripts/queue_safety.py)也需要 rustc。在完整工作树构建 AgentKernel 后运行 `python3 -B scripts/queue_safety.py`，检查 Rust 选择片段、SQLite 事务和 14 项 Lean 输出，含错误准入与同水位复用的反例。
+
+## 历史复验
+
+[#801 固定版本](https://github.com/KonghaYao/peri/tree/5c67af16cb8944261456564a328275e6740b79b4/side-projects/harness-lean)保留异步压缩、模块路由与七种循环的对照。19 个模块、125 条源码定理只描述当时的模型与工作区快照，单独构建，不计入现行课题。下列命令从研究目录执行，只导出 Lean 源码和构建清单，原入口会检查子模块覆盖与公理依赖。
+
+```sh
+(
+  set -eu
+  rev=5c67af16cb8944261456564a328275e6740b79b4
+  git cat-file -e "$rev^{commit}" 2>/dev/null || git fetch origin refs/pull/801/head
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  git -C "$(git rev-parse --show-toplevel)" archive "$rev:side-projects/harness-lean" -- '*.lean' lakefile.toml lake-manifest.json lean-toolchain > "$tmp/src.tar"
+  tar -xf "$tmp/src.tar" -C "$tmp"
+  cd "$tmp"
+  lake build Peri
+)
+```

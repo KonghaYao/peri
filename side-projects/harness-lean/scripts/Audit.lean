@@ -6,6 +6,8 @@ import H26
 import H27
 import H30
 import H31
+import H32
+import H33
 
 open Lean Elab Command
 
@@ -28,10 +30,10 @@ private def reachable (env : Environment) (root : Name) : NameSet := Id.run do
 -- Look for a direct dependency in the elaborated proof. Test module
 -- ownership and source ranges so that using generated simplification rules
 -- or writing a local lemma in the kernel namespace does not suffice.
-private def kernelTheorem? (env : Environment) (proof : Expr) : CommandElabM (Option Name) := do
+private def sourceTheorem? (source : Name) (env : Environment) (proof : Expr) : CommandElabM (Option Name) := do
   for name in proof.getUsedConstants do
     if let some i := env.getModuleIdxFor? name then
-      if (`AgentKernel).isPrefixOf env.header.moduleNames[i]! &&
+      if source.isPrefixOf env.header.moduleNames[i]! && !env.isProjectionFn name &&
           (env.find? name).any (·.isTheorem) && (← findDeclarationRanges? name).isSome then
         return some name
   return none
@@ -42,18 +44,23 @@ set_option maxHeartbeats 0 in
 run_cmd do
   let env ← getEnv
   let header := env.header
-  let topics := [`H07, `H26, `H27, `H30, `H31]
-  let roots := `AgentKernel :: topics
+  let topics := [`H07, `H26, `H27, `H30, `H31, `H32]
+  let roots := `AgentKernel :: `H33 :: topics
   for root in roots do
     let seen := reachable env root
-    for topic in topics do
-      if topic != root then
+    -- H33 is the review layer. Its only topic dependency may be H07.
+    for topic in `H33 :: topics do
+      if topic != root && !(root == `H33 && topic == `H07) then
         if let some dep := header.moduleNames.find? (fun m => topic.isPrefixOf m && seen.contains m) then
           throwError "Cross-topic import: {root} imports {dep}"
     Lean.forEachModuleInDir root.toString fun sub => do
       unless seen.contains (root ++ sub) do
         throwError "Missing import: {root ++ sub}"
   let allowed := [`propext, `Classical.choice, `Quot.sound]
+  let reviewed := reachable env `H07
+  let mut legacyModules := 0
+  let mut legacyProofs := 0
+  let mut reviewProofs := 0
   let mut checked := 0
   let mut printed := 0
   let mut modules := 0
@@ -61,6 +68,7 @@ run_cmd do
   for mod in header.moduleNames, data in header.moduleData do
     if let some root := roots.find? (fun r => r.isPrefixOf mod) then
       modules := modules + 1
+      if reviewed.contains mod then legacyModules := legacyModules + 1
       for decl in data.constants do
         -- Compiler-generated specializations appear as unsafe internal axioms
         -- without a declaration range. A written axiom must fail even if unused.
@@ -74,15 +82,21 @@ run_cmd do
             unless allowed.contains ax do
               throwError "Forbidden dependency: {decl.name} uses {ax}"
           if let .thmInfo th := decl then
-            if root != `AgentKernel && !consumers.contains root &&
-                (← findDeclarationRanges? th.name).isSome then
-              if let some dep ← kernelTheorem? env th.value then
+            let fromSource := !env.isProjectionFn th.name && (← findDeclarationRanges? th.name).isSome
+            if fromSource && reviewed.contains mod then legacyProofs := legacyProofs + 1
+            if fromSource && root == `H33 then reviewProofs := reviewProofs + 1
+            if root != `AgentKernel && !consumers.contains root && fromSource then
+              let source := if root == `H33 then `H07 else `AgentKernel
+              if let some dep ← sourceTheorem? source env th.value then
                 IO.println s!"{root} proof {th.name} uses {dep}"
                 consumers := consumers.insert root
             let id := mkIdent th.name
             elabCommand (← `(#print axioms $id:ident))
             printed := printed + 1
+  unless consumers.contains `H33 do
+    throwError "No proof in H33 uses an H07 theorem"
   for topic in topics do
     unless consumers.contains topic do
       throwError "No proof in {topic} uses an AgentKernel theorem"
+  IO.println s!"H07 closure: {legacyModules} modules, {legacyProofs} source theorems. H33: {reviewProofs} source theorems."
   IO.println s!"audited {modules} modules, {checked} safe declarations, {printed} theorem constants"
