@@ -738,6 +738,7 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 | 工具发现、调用与模型可见名 | [工具系统](../design/20-tool-system.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | System MCP 启动依赖与 builtin 实例 | [MCP 适配设计](../design/22-mcp-admission.md)、[MCP packages 索引](../code-index/mcp-packages.md) |
 | 会话 MCP 注册、重启与关闭 | [ACP MCP 运行控制](../design/42-acp-mcp-control.md) |
+| 会话内 MCP 配置刷新 | [MCP 准入](../design/22-mcp-admission.md) |
 | 标准 MCP Tasks、任务归属与取消 | [Session 异步任务入口](../design/16-session-async-tasks.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | 资源订阅与提醒送达 | [System Reminder](../design/08-system-reminder.md)、[Git Watch](../design/09-git-watch-middleware.md) |
 | Events 事件投递（poll / stream） | [本指南 §5.6](#56-events-扩展事件投递iomodelcontextprotocoleventsbeta)、[Middleware 索引](../code-index/peri-middlewares.md) |
@@ -746,8 +747,11 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 
 ### 9.2 配置入口与启动依赖
 
-外部 server 通过项目 `.mcp.json` 或用户 `~/.peri/settings.json` 的 `mcpServers` 接入，
-使用 stdio `command` 或 HTTP `url`。协议版本由连接协商；具体字段、别名与校验的
+外部 server 通过工作区 `{cwd}/.mcp.json` 或全局 `~/.peri/.mcp.json` 的顶层 `mcpServers` 接入，
+使用 stdio `command` 或 HTTP `url`。全局文件固定为选中全局 settings 同目录的 `.mcp.json`
+（默认 `~/.peri/.mcp.json`），工作区覆盖全局；`~/.peri/settings.json` 中旧的
+`mcpServers`/`mcpCache` 不再读取，也没有自动迁移（需手工把条目搬到 `~/.peri/.mcp.json`
+顶层 `mcpServers`）。协议版本由连接协商；具体字段、别名与校验的
 事实源为 `peri-acp-types/src/plugin.rs::McpServerConfig`，来源合并见
 [配置权威面](../design/02-configuration-authority.md)。
 
@@ -759,7 +763,9 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 | `events` | Events 扩展订阅（`subscriptions[]`：`name` + `arguments` + `delivery=poll\|stream`）；缺省关闭，v1 仅 stdio / builtin 生效，详见 [§5.6](#56-events-扩展事件投递iomodelcontextprotocoleventsbeta) |
 
 无效配置明确失败，不能降级为空配置；启动与工具注入契约由
-[MCP 适配设计](../design/22-mcp-admission.md)维护。
+[MCP 适配设计](../design/22-mcp-admission.md)维护。修改 `.mcp.json` 不会自动热更新当前会话：
+启用 MCP 的会话可用 deferred 工具 `DiscoverMCP` 的 `update` 动作刷新指定 Global/Project 实例
+（仅当前会话，下一 Reason 边界生效；完整边界见 [MCP 准入](../design/22-mcp-admission.md)）。
 
 宿主默认注入 `peri` 单出口。会话配置 `{"mcpServers":{"web":{"disabled":true}}}` 将旧条目映射为关闭 `peri` 内的 `web` 能力（不是关闭独立 server）。不要同时声明 `system_mcp: true`，也不要用 `command` / `url` 接管 builtin 保留名。
 独立启动 `peri mcp-start peri` 时，`--capability` 优先于 `<workspace>/.mcp.json` 中的 `mcpServers.peri.x-peri.capabilities`（字符串数组，例如 `["workspace"]`）；此数组不是会话内建能力开关，也不是 MCP wire 字段。

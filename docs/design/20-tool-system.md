@@ -23,6 +23,12 @@
 
 例如，用户选择仅登记了 Loader 的插件时，先搜索并调用 Loader，然后在下一次 Reason 搜索业务工具，最后调用业务工具。同批 Act 内的其他调用仍使用旧视图。连接建立、重连和释放归 [MCP 生命周期](23-mcp-builtin-routing.md)。
 
+## MCP 发现与刷新
+
+`DiscoverMCP` 是唯一的 Agent MCP 控制/发现工具：名称固定、`namespace=meta`、由 `McpMiddleware` 提供并保持 deferred（`is_direct() == false`）；不另设 `UpdateMCP` 或第二个并列控制工具，`mcp_read_resource` 保留。`search`/`list`/`detail` 保持只读，`update` 只刷新当前会话中 `params.server` 指定的 Global/Project 实例，且只允许主执行身份（`ExecutionProfile::Main`）；子 Agent 或子会话返回 `-32000 update_unavailable`。成功返回 `{"server","status","source","generation"}`；失败固定 `{"error":{"code","message","data":{"kind","retryable"}}}`，动态原因经共享脱敏。详细动作、来源/策略边界与错误码见 [MCP 准入](22-mcp-admission.md)。
+
+刷新只推进 pool 的 `catalog_generation`，复用单实例关闭/排空/启动语义，由下一 Reason 边界按本页的 `refresh → working map swap → before_reason_catalog → before_model → pin` 顺序发布：当前 Act 的固定视图不变，旧工具从目录与 ToolSearch 消失，新工具可搜索/调用，ToolSearch 重绑。`McpMiddleware: false` 时不构造该 middleware，因此不注册 `DiscoverMCP` 也不产生自助更新提示（首轮概览与空池提示同步消失）；`ToolSearch: false` 时 deferred `DiscoverMCP` 不进入 direct 工具且不可发现。`notifications/tools/list_changed` 仍只失效缓存，不自动重连、不重新 `tools/list`、不推进 generation，只有显式 `DiscoverMCP update` 才刷新实例。
+
 ## 工具作者与验证
 
 工具声明用途、schema、来源/命名空间及可选 `prompt_declaration`。声明模板只引用静态 `name`、`title`、`description`、`namespace`，按命名空间和名称排序；当前目录变化可以更新请求贡献。敏感操作的权限应绑定实际目标，确认提示可展示代理外层名与目标。

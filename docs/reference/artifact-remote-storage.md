@@ -33,18 +33,16 @@
 | `PERI_ARTIFACTS_URL` | 存储服务**基地址**。上传实际打向 `{该值}/upload`（结尾的 `/` 会被自动去掉） | 必填 |
 | `PERI_ARTIFACTS_TOKEN` | 以 `Authorization: Bearer <token>` 发送的凭据 | 按你的服务要求；不设置时回退到内置共享标识 |
 
-在默认 v5 单出口中，把变量写进 `mcpServers.peri.env`（`~/.peri/settings.json` 的 `config.mcpServers`，或项目 `.mcp.json` 的顶层 `mcpServers`）。值可用 `${VAR}` 引用宿主进程环境；只在 shell 中 export 而未映射到实例 env 不会生效。旧 `artifact.env` 只适用于显式 legacy 装配，v5 不迁移该条目中的环境变量。
+在默认 v5 单出口中，把变量写进 `mcpServers.peri.env`（全局 `~/.peri/.mcp.json` 或项目 `.mcp.json` 的顶层 `mcpServers`；`~/.peri/settings.json` 的旧 `mcpServers` 字段不再读取）。值可用 `${VAR}` 引用宿主进程环境；只在 shell 中 export 而未映射到实例 env 不会生效。旧 `artifact.env` 只适用于显式 legacy 装配，v5 不迁移该条目中的环境变量。
 
 ```jsonc
-// ~/.peri/settings.json
+// ~/.peri/.mcp.json
 {
-  "config": {
-    "mcpServers": {
-      "peri": {
-        "env": {
-          "PERI_ARTIFACTS_URL": "${ARTIFACT_ENDPOINT}",
-          "PERI_ARTIFACTS_TOKEN": "${ARTIFACT_SECRET}"
-        }
+  "mcpServers": {
+    "peri": {
+      "env": {
+        "PERI_ARTIFACTS_URL": "${ARTIFACT_ENDPOINT}",
+        "PERI_ARTIFACTS_TOKEN": "${ARTIFACT_SECRET}"
       }
     }
   }
@@ -59,7 +57,7 @@ export ARTIFACT_SECRET="<你的服务签发的 token>"
 peri
 ```
 
-实例环境在 Peri 装配内置 MCP 连接时读取，不会因每次新建会话自动读取。**改完重启 Peri**。
+实例环境在 Peri 装配内置 MCP 连接时读取，不会因每次新建会话自动读取。**改完重启 Peri**（内置 `peri` 属于 Builtin 来源，不能由 `DiscoverMCP update` 刷新）。
 
 凭据纪律：不要把 token 写进仓库、配置模板或截图，也不要贴进 issue；用环境变量或机密管理器注入。Peri 不会把 token 打印到工具输出或错误信息里；传输失败的错误文本可能包含请求 URL（reqwest 错误），因此也不要把凭据塞进 URL。
 
@@ -201,8 +199,8 @@ curl -sS -X POST "$PERI_ARTIFACTS_URL/upload" \
 ```
 
 ```jsonc
-// 2') 同一关闭开关也可写在 ~/.peri/settings.json
-{ "config": { "mcpServers": { "artifact": { "disabled": true } } } }
+// 2') 同一关闭开关也可写在 ~/.peri/.mcp.json
+{ "mcpServers": { "artifact": { "disabled": true } } }
 ```
 
 ```bash
