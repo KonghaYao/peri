@@ -8,22 +8,30 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use peri_acp_types::mcp_control::SessionMcpCatalogPort;
 use peri_acp_types::meta_harness::{AssemblyPlan, ChainSlot, ExecutionProfile};
 use peri_agent::agent::stages::SharedToolMap;
+#[cfg(unix)]
 use peri_agent::middleware::capabilities::CatalogState;
 use peri_agent::middleware::r#trait::Middleware;
-use peri_agent::session::tool_catalog::{SessionToolCatalog, ToolFilterPolicy, ToolSource};
-use peri_agent::tools::{BaseTool, ToolContext};
+#[cfg(unix)]
+use peri_agent::session::tool_catalog::ToolSource;
+use peri_agent::session::tool_catalog::{SessionToolCatalog, ToolFilterPolicy};
+use peri_agent::tools::BaseTool;
+#[cfg(unix)]
+use peri_agent::tools::ToolContext;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::config::McpCachePolicy;
 use super::discover_tool::DiscoverMCPTool;
-use super::refresh::{McpRefreshError, McpRefreshOutcome, McpRefreshStatus};
+#[cfg(unix)]
+use super::refresh::McpRefreshStatus;
+use super::refresh::{McpRefreshError, McpRefreshOutcome};
 use super::{McpClientPool, McpInitStatus, McpTaskOwner, McpTaskShutdownReport};
 use crate::tool_search::{
     ToolSearchIndex, ToolSearchMiddleware, TOOL_INVOKE_NAME, TOOL_SEARCH_NAME,
@@ -81,24 +89,18 @@ fn write_json(path: &Path, value: &Value) {
     std::fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
 }
 
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn assert_process_gone(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -173,11 +175,13 @@ impl CatalogFixture {
     }
 }
 
+#[cfg(unix)]
 struct LocalCatalogState {
     tools: SharedToolMap,
     recalls: Vec<String>,
 }
 
+#[cfg(unix)]
 impl LocalCatalogState {
     fn new(tools: SharedToolMap) -> Self {
         Self {
@@ -187,6 +191,7 @@ impl LocalCatalogState {
     }
 }
 
+#[cfg(unix)]
 impl CatalogState for LocalCatalogState {
     fn local_tools(&self) -> Option<&SharedToolMap> {
         Some(&self.tools)
@@ -221,6 +226,7 @@ fn discover_tool(pool: Arc<McpClientPool>) -> Arc<dyn BaseTool> {
     Arc::new(DiscoverMCPTool::new(pool, None).with_session_id(SESSION)) as Arc<dyn BaseTool>
 }
 
+#[cfg(unix)]
 fn tool_context<'a>(
     messages: &'a [peri_agent::messages::BaseMessage],
     cwd: &'a str,
@@ -228,6 +234,7 @@ fn tool_context<'a>(
     ToolContext::new(messages, cwd).with_session_identity(SESSION, "turn-1")
 }
 
+#[cfg(unix)]
 async fn search_names(tool: &Arc<dyn BaseTool>, query: &str) -> Vec<String> {
     let messages = Vec::new();
     let output = tool
@@ -243,6 +250,7 @@ async fn search_names(tool: &Arc<dyn BaseTool>, query: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 async fn invoke_target(
     tool: &Arc<dyn BaseTool>,
     target: &str,
@@ -257,6 +265,7 @@ async fn invoke_target(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn refresh_publishes_only_at_next_reason_and_rebinds_tool_search() {
     let fixture = CatalogFixture::new();

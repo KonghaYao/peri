@@ -1,4 +1,7 @@
 //! 单实例 MCP 刷新池服务：磁盘解析、生命周期与并发/取消回归。
+// 进程存活断言依赖 Unix `kill -0`，Windows 无等价只读检查；整模块仅在 Unix 运行。
+#![cfg(unix)]
+
 use super::*;
 use crate::mcp::client::ClientStatus;
 use crate::mcp::config::disk::{resolve_server_from_disk, DiskConfigError};
