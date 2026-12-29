@@ -5,7 +5,7 @@
 //! 不拼接 shell 字符串；HOME 与 PATH 由调用方注入，测试不触碰真实环境。
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -299,6 +299,7 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     }
 
     println!("==> 4. 写入 ~/.ssh/config");
+    let _config_lock = lock_ssh_config(&ssh_dir)?;
     let config_target = resolve_ssh_config_target(&config_path)?;
     let existing = match fs::read_to_string(&config_target) {
         Ok(content) => Some(content),
@@ -322,8 +323,11 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
         );
         let mut updated = existing.clone().unwrap_or_default();
         updated.push_str(&block);
-        write_ssh_config_atomic(&config_target, updated.as_bytes())
-            .with_context(|| format!("无法写入 {}", config_path.display()))?;
+        if !write_ssh_config_atomic(&config_target, updated.as_bytes(), existing.as_deref())
+            .with_context(|| format!("无法写入 {}", config_path.display()))?
+        {
+            bail!("{} 在写入前被其他进程修改，请重试", config_path.display());
+        }
         println!("    已写入 Host {}", options.alias);
         Some(updated)
     };
@@ -490,6 +494,26 @@ fn split_ipv6_scope(host: &str) -> (&str, Option<&str>) {
     (host, None)
 }
 
+fn lock_ssh_config(ssh_dir: &Path) -> Result<File> {
+    let lock_path = ssh_dir.join(".config.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("无法打开配置锁 {}", lock_path.display()))?;
+    set_mode(&lock_path, 0o600)
+        .with_context(|| format!("无法设置配置锁权限 {}", lock_path.display()))?;
+    file.try_lock().with_context(|| {
+        format!(
+            "另一个 peri ssh 正在更新 {}，请稍后重试",
+            ssh_dir.join("config").display()
+        )
+    })?;
+    Ok(file)
+}
+
 fn resolve_ssh_config_target(config_path: &Path) -> Result<PathBuf> {
     match fs::symlink_metadata(config_path) {
         Ok(metadata) if metadata.file_type().is_symlink() => match fs::metadata(config_path) {
@@ -512,7 +536,7 @@ fn resolve_ssh_config_target(config_path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn write_ssh_config_atomic(path: &Path, content: &[u8]) -> Result<()> {
+fn write_ssh_config_atomic(path: &Path, content: &[u8], expected: Option<&str>) -> Result<bool> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -536,42 +560,79 @@ fn write_ssh_config_atomic(path: &Path, content: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    let result = set_mode(&temp_path, 0o600)
+    if let Err(error) = set_mode(&temp_path, 0o600)
         .with_context(|| format!("无法设置临时配置权限 {}", temp_path.display()))
-        .and_then(|()| {
-            fs::rename(&temp_path, path).with_context(|| format!("无法替换配置 {}", path.display()))
-        });
-    if result.is_err() {
+    {
         let _ = fs::remove_file(&temp_path);
+        return Err(error);
     }
-    result
-}
-
-fn rollback_ssh_config(path: &Path, original: Option<&str>, expected: &str) -> Result<()> {
     let current = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
+            let _ = fs::remove_file(&temp_path);
             return Err(error).with_context(|| format!("无法读取 {}", path.display()));
         }
     };
-    if current == expected {
-        return match original {
-            Some(content) => write_ssh_config_atomic(path, content.as_bytes()),
-            None => remove_ssh_config(path),
+    if current.as_deref() != expected {
+        let _ = fs::remove_file(&temp_path);
+        return Ok(false);
+    }
+    if let Err(error) =
+        fs::rename(&temp_path, path).with_context(|| format!("无法替换配置 {}", path.display()))
+    {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+fn rollback_ssh_config(path: &Path, original: Option<&str>, expected: &str) -> Result<()> {
+    for _ in 0..3 {
+        let current = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("无法读取 {}", path.display()));
+            }
         };
+        if current == expected {
+            return match original {
+                Some(content) => {
+                    if write_ssh_config_atomic(path, content.as_bytes(), Some(&current))? {
+                        Ok(())
+                    } else {
+                        continue;
+                    }
+                }
+                None => {
+                    let latest = match fs::read_to_string(path) {
+                        Ok(content) => content,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("无法读取 {}", path.display()));
+                        }
+                    };
+                    if latest != current {
+                        continue;
+                    }
+                    remove_ssh_config(path)?;
+                    return Ok(());
+                }
+            };
+        }
+        let Some(appended) = current.strip_prefix(expected) else {
+            // 其他进程已改写配置：保留其改动，避免用旧快照覆盖。
+            return Ok(());
+        };
+        let mut restored = original.unwrap_or("").to_owned();
+        restored.push_str(appended);
+        if write_ssh_config_atomic(path, restored.as_bytes(), Some(&current))? {
+            return Ok(());
+        }
     }
-    let Some(appended) = current.strip_prefix(expected) else {
-        // 其他进程已改写配置：保留其改动，避免用旧快照覆盖。
-        return Ok(());
-    };
-    let mut restored = original.unwrap_or("").to_owned();
-    restored.push_str(appended);
-    if restored.is_empty() {
-        remove_ssh_config(path)
-    } else {
-        write_ssh_config_atomic(path, restored.as_bytes())
-    }
+    Ok(())
 }
 
 fn remove_ssh_config(path: &Path) -> Result<()> {

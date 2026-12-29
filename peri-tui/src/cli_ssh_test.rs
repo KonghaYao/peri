@@ -819,6 +819,52 @@ exit 0"#,
     }
 
     #[test]
+    fn setup_rejects_concurrent_config_lock() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+        let lock_path = ssh_dir.join(".config.lock");
+        let holder = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open config lock");
+        holder.try_lock().expect("hold config lock");
+        let options = resolved(22, None, None);
+
+        let error = fixture
+            .run(&options)
+            .expect_err("concurrent setup must be rejected");
+        assert!(
+            format!("{error:#}").contains("另一个 peri ssh"),
+            "{error:#}"
+        );
+        assert!(!ssh_dir.join("config").exists());
+        let log = fixture.log();
+        assert!(log.contains("ssh-copy-id"), "{log}");
+        assert!(!log.contains("ssh [-G]"), "{log}");
+        holder.unlock().expect("release config lock");
+    }
+
+    #[test]
+    fn atomic_config_write_rejects_stale_expected_content() {
+        let fixture = Fixture::new();
+        let path = fixture.home.join("config");
+        fs::write(&path, "concurrent\n").expect("write concurrent config");
+
+        let written =
+            super::super::write_ssh_config_atomic(&path, b"restored\n", Some("expected\n"))
+                .expect("stale check must not fail");
+        assert!(!written);
+        assert_eq!(
+            fs::read_to_string(&path).expect("preserved config"),
+            "concurrent\n"
+        );
+    }
+
+    #[test]
     fn setup_rejects_dangling_config_symlink() {
         use std::os::unix::fs::symlink;
 
