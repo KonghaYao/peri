@@ -22,15 +22,31 @@ if [ -n "$key" ] && [ ! -f "$key" ]; then
 fi
 exit 0"#;
 
-const SSH_BODY: &str = r#"if [ "${1:-}" = "-G" ]; then
+const SSH_BODY: &str = r#"config=""
+if [ "${1:-}" = "-F" ]; then
+  config="${2:-}"
+  shift 2
+fi
+if [ "${1:-}" = "-G" ]; then
+  if [ -n "$config" ] && [ -f "$config" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done < "$config" > "$HOME/.fake_ssh_last_config"
+  fi
+  alias=""
+  for arg in "$@"; do alias="$arg"; done
   if [ -f "$HOME/.fake_ssh_g_exit" ]; then
     IFS= read -r code < "$HOME/.fake_ssh_g_exit"
     exit "$code"
   fi
-  if [ -f "$HOME/.fake_ssh_g_output" ]; then
+  output="$HOME/.fake_ssh_g_output"
+  if [ -n "$alias" ] && [ -f "$HOME/.fake_ssh_g_output.$alias" ]; then
+    output="$HOME/.fake_ssh_g_output.$alias"
+  fi
+  if [ -f "$output" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       printf '%s\n' "$line"
-    done < "$HOME/.fake_ssh_g_output"
+    done < "$output"
   fi
   exit 0
 fi
@@ -67,6 +83,14 @@ impl Fixture {
 
     fn set_ssh_g_output(&self, output: &str) {
         fs::write(self.home.join(".fake_ssh_g_output"), output).expect("write fake ssh -G output");
+    }
+
+    fn set_ssh_g_output_for(&self, alias: &str, output: &str) {
+        fs::write(
+            self.home.join(format!(".fake_ssh_g_output.{alias}")),
+            output,
+        )
+        .expect("write fake ssh -G output for alias");
     }
 
     fn set_ssh_g_exit(&self, code: i32) {
@@ -111,14 +135,71 @@ impl Fixture {
             .expect("run peri with isolated environment")
     }
 
+    fn run_raw_with_tty_input(&self, args: &[&str], input: &str) -> Output {
+        use std::fs::File;
+        use std::io::Write;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::process::Stdio;
+
+        let mut master_fd = -1;
+        let mut slave_fd = -1;
+        // SAFETY: openpty writes two fresh descriptors on success; the pointers are valid stack slots.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: openpty returned fresh descriptors, each owned exactly once.
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        // SAFETY: openpty returned fresh descriptors, each owned exactly once.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_peri"));
+        command
+            .current_dir(&self.home)
+            .env("HOME", &self.home)
+            .env("PATH", &self.bin)
+            .env_remove("PERI_CONFIG_FILE")
+            .env_remove("OSC7577_TOKEN")
+            .args(args)
+            .stdin(Stdio::from(File::from(slave)))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command
+            .spawn()
+            .expect("run peri with isolated environment and pty stdin");
+        drop(command);
+        let mut master = File::from(master);
+        master.write_all(input.as_bytes()).expect("write pty input");
+        master.write_all(&[0x04]).expect("write pty EOF");
+        child
+            .wait_with_output()
+            .expect("wait for peri with pty stdin")
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         let mut full_args = vec!["ssh"];
         full_args.extend_from_slice(args);
         self.run_raw(&full_args)
     }
 
+    fn run_with_tty_input(&self, args: &[&str], input: &str) -> Output {
+        let mut full_args = vec!["ssh"];
+        full_args.extend_from_slice(args);
+        self.run_raw_with_tty_input(&full_args, input)
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(self.bin.join("invocations.log")).unwrap_or_default()
+    }
+
+    fn last_ssh_config(&self) -> String {
+        fs::read_to_string(self.home.join(".fake_ssh_last_config"))
+            .expect("fake ssh must capture -F config")
     }
 }
 
@@ -157,6 +238,7 @@ fn ssh_command_sets_up_key_config_and_verifies_login() {
         stdout.contains("==> 目标: deploy@example.test:2222"),
         "{stdout}"
     );
+    assert!(!stdout.contains("请输入这台机器的别名"), "{stdout}");
     assert!(stdout.contains("==> 别名: mybox"), "{stdout}");
     assert!(stdout.contains("==> 1. 准备 ~/.ssh 目录"), "{stdout}");
     assert!(stdout.contains("==> 2. 生成密钥"), "{stdout}");
@@ -227,7 +309,7 @@ fn ssh_command_exits_nonzero_and_prints_hint_when_probe_fails() {
 fn ssh_command_reports_copy_id_failure_and_skips_config() {
     let fixture = Fixture::new();
     fixture.fail("ssh-copy-id", 7);
-    let output = fixture.run(&["deploy@example.test"]);
+    let output = fixture.run(&["deploy@example.test", "--alias", "deploy"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
     assert!(stderr.contains("ssh-copy-id"), "{stderr}");
@@ -411,4 +493,145 @@ fn ssh_command_help_lists_usage_and_options() {
         assert!(stdout.contains("<user@host>"), "{stdout}");
         assert!(!fixture.home.join(".ssh").exists());
     }
+}
+
+#[test]
+fn ssh_command_prompts_for_alias_and_retries_invalid_input() {
+    let fixture = Fixture::new();
+    fixture.set_ssh_g_output("hostname example.test\nuser deploy\nport 2222\n");
+    let output = fixture.run_with_tty_input(
+        &["deploy@example.test", "-p", "2222"],
+        "\n   \n-bad\nbad alias\nmybox\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("请输入这台机器的别名"), "{stdout}");
+    assert!(stdout.contains("别名不能为空"), "{stdout}");
+    assert!(stdout.contains("不能以 '-' 开头"), "{stdout}");
+    assert!(stdout.contains("不能包含空白"), "{stdout}");
+    assert!(stdout.contains("==> 别名: mybox"), "{stdout}");
+    assert!(stdout.contains("已写入 Host mybox"), "{stdout}");
+    assert!(
+        stdout.contains("✅ 成功！现在可以直接: ssh mybox"),
+        "{stdout}"
+    );
+
+    let ssh_dir = fixture.home.join(".ssh");
+    assert!(ssh_dir.join("id_ed25519_mybox").is_file());
+    assert!(!ssh_dir.join("id_ed25519_deploy").exists());
+    let config = fs::read_to_string(ssh_dir.join("config")).expect("written config");
+    assert!(
+        config.contains("Host mybox\n    HostName example.test\n    User deploy\n    Port 2222\n"),
+        "{config}"
+    );
+    let captured = fixture.last_ssh_config();
+    assert!(captured.contains("Host mybox\n"), "{captured}");
+    assert!(captured.contains("HostName example.test\n"), "{captured}");
+    assert!(captured.contains("User deploy\n"), "{captured}");
+    assert!(captured.contains("Port 2222\n"), "{captured}");
+
+    let log = fixture.log();
+    assert!(log.contains("id_ed25519_mybox"), "{log}");
+    assert!(log.contains("ssh-copy-id"), "{log}");
+    assert!(log.contains("ssh [-F]"), "{log}");
+    assert!(log.contains("[-G] [mybox]"), "{log}");
+    assert!(
+        log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [mybox] [echo OK]"),
+        "{log}"
+    );
+}
+
+#[test]
+fn ssh_command_reprompts_when_interactive_alias_conflicts() {
+    let fixture = Fixture::new();
+    let ssh_dir = fixture.home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+    let config_path = ssh_dir.join("config");
+    let original = "# keep\n  host taken # existing\n    HostName keep.example\n    User deploy\n    Port 22\n";
+    fs::write(&config_path, original).expect("write existing config");
+    fixture.set_ssh_g_output("hostname example.test\nuser deploy\nport 22\n");
+    fixture.set_ssh_g_output_for("conflict", "hostname old.example\nuser deploy\nport 22\n");
+
+    let output = fixture.run_with_tty_input(&["deploy@example.test"], "taken\nconflict\nmybox\n");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("已存在"), "{stdout}");
+    assert!(stdout.contains("old.example"), "{stdout}");
+    assert!(stdout.contains("已写入 Host mybox"), "{stdout}");
+    let config = fs::read_to_string(&config_path).expect("updated config");
+    assert!(config.starts_with(original), "{config}");
+    assert!(config.contains("\nHost mybox\n"), "{config}");
+    assert!(
+        !config.contains("Host taken\n    HostName example.test"),
+        "{config}"
+    );
+    let captured = fixture.last_ssh_config();
+    assert!(captured.starts_with(original), "{captured}");
+    assert!(captured.contains("Host mybox\n"), "{captured}");
+    assert!(captured.contains("HostName example.test\n"), "{captured}");
+    assert!(captured.contains("User deploy\n"), "{captured}");
+    assert!(captured.contains("Port 22\n"), "{captured}");
+
+    let log = fixture.log();
+    assert!(!log.contains("[-G] [taken]"), "{log}");
+    assert!(log.contains("[-G] [conflict]"), "{log}");
+    assert!(log.contains("[-G] [mybox]"), "{log}");
+    assert!(log.contains("id_ed25519_mybox"), "{log}");
+    assert!(!log.contains("id_ed25519_taken"), "{log}");
+    assert!(!log.contains("id_ed25519_conflict"), "{log}");
+}
+
+#[test]
+fn ssh_command_rejects_conflicting_alias_on_eof_without_touching_home() {
+    let fixture = Fixture::new();
+    let ssh_dir = fixture.home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+    let config_path = ssh_dir.join("config");
+    let original = "# keep\nHost taken\n    HostName keep.example\n";
+    fs::write(&config_path, original).expect("write existing config");
+
+    let output = fixture.run_with_tty_input(&["deploy@example.test"], "taken\n");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("已存在"), "{stdout}");
+    assert!(stderr.contains("未输入别名"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("preserved config"),
+        original
+    );
+    let log = fixture.log();
+    assert!(!log.contains("ssh-keygen"), "{log}");
+    assert!(!log.contains("ssh-copy-id"), "{log}");
+    assert!(!log.contains("ssh [-G] [taken]"), "{log}");
+}
+
+#[test]
+fn ssh_command_requires_alias_when_stdin_is_not_terminal() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["deploy@example.test"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("不是交互终端"), "{stderr}");
+    assert!(stderr.contains("--alias <name>"), "{stderr}");
+    assert!(!stdout.contains("请输入这台机器的别名"), "{stdout}");
+    assert!(!fixture.home.join(".ssh").exists());
+    assert!(fixture.log().is_empty(), "{}", fixture.log());
 }

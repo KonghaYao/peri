@@ -6,7 +6,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -38,11 +38,19 @@ pub(super) struct SshArgs {
     /// SSH 端口，默认 22
     #[arg(short = 'p', long = "port", default_value_t = 22, value_parser = parse_port)]
     port: u16,
-    /// 本地别名，默认取用户名
+    /// 本地别名（~/.ssh/config 的 Host）；未提供时交互输入
     #[arg(short = 'a', long = "alias", value_parser = parse_alias)]
     alias: Option<String>,
     /// 本地密钥文件名，默认 id_ed25519_<alias>
     #[arg(short = 'k', long = "key", value_parser = parse_key_name)]
+    key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Request {
+    target: Target,
+    port: u16,
+    alias: Option<String>,
     key: Option<String>,
 }
 
@@ -69,27 +77,41 @@ struct EffectiveEndpoint {
 static CONFIG_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl SshArgs {
-    fn resolve(self) -> Result<Options> {
+    fn into_request(self) -> Result<Request> {
         let SshArgs {
             target,
             port,
             alias,
             key,
         } = self;
-        resolve_options(target, port, alias, key)
+        ensure!(port > 0, "端口必须在 1-65535 之间");
+        Ok(Request {
+            target,
+            port,
+            alias,
+            key,
+        })
+    }
+}
+
+impl Request {
+    fn resolve_explicit(&self) -> Result<Options> {
+        let alias = self.alias.clone().context("未提供 --alias，无法解析别名")?;
+        self.resolve_with_alias(alias)
+    }
+
+    fn resolve_with_alias(&self, alias: String) -> Result<Options> {
+        resolve_options(self.target.clone(), self.port, alias, self.key.clone())
     }
 }
 
 fn resolve_options(
     target: Target,
     port: u16,
-    alias: Option<String>,
+    alias: String,
     key: Option<String>,
 ) -> Result<Options> {
     ensure!(port > 0, "端口必须在 1-65535 之间");
-    let alias = alias
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| target.user.clone());
     validate_alias(&alias).map_err(anyhow::Error::msg)?;
     let key_name = key
         .filter(|value| !value.is_empty())
@@ -133,9 +155,6 @@ fn parse_port(value: &str) -> std::result::Result<u16, String> {
 }
 
 fn parse_alias(value: &str) -> std::result::Result<String, String> {
-    if value.is_empty() {
-        return Ok(String::new());
-    }
     validate_alias(value)?;
     Ok(value.to_owned())
 }
@@ -223,8 +242,13 @@ pub(super) fn try_run_before_configuration(args: &[OsString]) -> Option<Result<(
 }
 
 pub(super) fn run(args: SshArgs) -> Result<()> {
-    let options = args.resolve()?;
+    let request = args.into_request()?;
     let home = dirs::home_dir().context("无法确定用户主目录")?;
+    let options = if request.alias.is_some() {
+        request.resolve_explicit()?
+    } else {
+        resolve_interactive_alias(&request, &home)?
+    };
     let outcome = setup(&options, &home, None)?;
     if outcome.verified {
         println!();
@@ -239,15 +263,106 @@ pub(super) fn run(args: SshArgs) -> Result<()> {
     }
 }
 
+fn resolve_interactive_alias(request: &Request, home: &Path) -> Result<Options> {
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    resolve_alias_from_input(request, home, None, interactive, &mut input, &mut output)
+}
+
+fn resolve_alias_from_input(
+    request: &Request,
+    home: &Path,
+    path: Option<&OsStr>,
+    interactive: bool,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<Options> {
+    if !interactive {
+        bail!("未提供 --alias，且 stdin 不是交互终端；请使用 --alias <name> 指定这台机器的别名");
+    }
+    let config_path = home.join(".ssh").join("config");
+    loop {
+        writeln!(
+            output,
+            "请输入这台机器的别名（用于 ~/.ssh/config 的 Host）:"
+        )?;
+        output.flush()?;
+        let mut line = String::new();
+        let read = input.read_line(&mut line).context("读取别名输入失败")?;
+        if read == 0 {
+            bail!("未输入别名，已取消");
+        }
+        let alias = line.trim();
+        if alias.is_empty() {
+            writeln!(output, "别名不能为空，请重新输入")?;
+            continue;
+        }
+        let options = match request.resolve_with_alias(alias.to_owned()) {
+            Ok(options) => options,
+            Err(error) => {
+                writeln!(output, "{error}，请重新输入")?;
+                continue;
+            }
+        };
+        let (_, existing) = read_ssh_config(&config_path)?;
+        // 交互预检识别 Host 关键字的合法变体；显式 --alias 仍保持仅精确匹配的追加语义。
+        if existing
+            .as_deref()
+            .is_some_and(|content| declares_host_alias(content, &options.alias))
+        {
+            writeln!(
+                output,
+                "别名 {:?} 已存在于 {}，请更换一个不冲突的别名",
+                options.alias,
+                config_path.display()
+            )?;
+            continue;
+        }
+        if let Some(conflict) =
+            preflight_alias_resolution(&options, existing.as_deref(), home, path)?
+        {
+            writeln!(output, "{conflict}")?;
+            continue;
+        }
+        return Ok(options);
+    }
+}
+
+fn preflight_alias_resolution(
+    options: &Options,
+    existing: Option<&str>,
+    home: &Path,
+    path: Option<&OsStr>,
+) -> Result<Option<String>> {
+    let key_path = home.join(".ssh").join(&options.key_name);
+    let block = host_block(options, &key_path)?;
+    let mut content = existing.unwrap_or_default().to_owned();
+    content.push_str(&block);
+    let mut temp = tempfile::Builder::new()
+        .prefix("peri-ssh-config-")
+        .tempfile()
+        .context("无法创建临时 SSH 配置")?;
+    temp.write_all(content.as_bytes())
+        .context("无法写入临时 SSH 配置")?;
+    temp.flush().context("无法写入临时 SSH 配置")?;
+    set_mode(temp.path(), 0o600).context("无法设置临时 SSH 配置权限")?;
+    let effective = resolve_effective_endpoint(options, Some(temp.path()), home, path)?;
+    match ensure_alias_matches(options, &effective) {
+        Ok(()) => Ok(None),
+        Err(error) => Ok(Some(format!("{error:#}"))),
+    }
+}
+
 fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOutcome> {
     let ssh_dir = home.join(".ssh");
     let key_path = ssh_dir.join(&options.key_name);
     let pub_path = ssh_dir.join(format!("{}.pub", options.key_name));
     let config_path = ssh_dir.join("config");
     let address = options.target.address();
-    let identity_file = ssh_config_identity_file(&key_path)?;
-    let host_name = ssh_config_value("主机名", &options.target.host)?;
-    let user = ssh_config_value("用户名", &options.target.user)?;
+    let block = host_block(options, &key_path)?;
 
     println!("==> 目标: {address}:{}", options.port);
     println!("==> 别名: {}", options.alias);
@@ -300,14 +415,7 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
 
     println!("==> 4. 写入 ~/.ssh/config");
     let _config_lock = lock_ssh_config(&ssh_dir)?;
-    let config_target = resolve_ssh_config_target(&config_path)?;
-    let existing = match fs::read_to_string(&config_target) {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("无法读取 {}", config_path.display()));
-        }
-    };
+    let (config_target, existing) = read_ssh_config(&config_path)?;
     let written_content = if existing
         .as_deref()
         .is_some_and(|content| has_host_alias(content, &options.alias))
@@ -317,10 +425,6 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
             .with_context(|| format!("无法设置配置权限 {}", config_path.display()))?;
         None
     } else {
-        let block = format!(
-            "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
-            options.alias, host_name, user, options.port, identity_file,
-        );
         let mut updated = existing.clone().unwrap_or_default();
         updated.push_str(&block);
         if !write_ssh_config_atomic(&config_target, updated.as_bytes(), existing.as_deref())
@@ -360,7 +464,21 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
 }
 
 fn verify_alias_resolution(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<()> {
-    let output = command("ssh", home, path)
+    let effective = resolve_effective_endpoint(options, None, home, path)?;
+    ensure_alias_matches(options, &effective)
+}
+
+fn resolve_effective_endpoint(
+    options: &Options,
+    config: Option<&Path>,
+    home: &Path,
+    path: Option<&OsStr>,
+) -> Result<EffectiveEndpoint> {
+    let mut ssh = command("ssh", home, path);
+    if let Some(config) = config {
+        ssh.arg("-F").arg(config);
+    }
+    let output = ssh
         .arg("-G")
         .arg(&options.alias)
         .stdin(Stdio::null())
@@ -385,9 +503,18 @@ fn verify_alias_resolution(options: &Options, home: &Path, path: Option<&OsStr>)
     }
     let stdout = String::from_utf8(output.stdout)
         .with_context(|| format!("ssh -G {} 输出不是有效 UTF-8", options.alias))?;
-    let effective = parse_ssh_g_resolution(&stdout)
-        .with_context(|| format!("无法解析 ssh -G {} 的输出", options.alias))?;
-    ensure_alias_matches(options, &effective)
+    parse_ssh_g_resolution(&stdout)
+        .with_context(|| format!("无法解析 ssh -G {} 的输出", options.alias))
+}
+
+fn host_block(options: &Options, key_path: &Path) -> Result<String> {
+    let identity_file = ssh_config_identity_file(key_path)?;
+    let host_name = ssh_config_value("主机名", &options.target.host)?;
+    let user = ssh_config_value("用户名", &options.target.user)?;
+    Ok(format!(
+        "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
+        options.alias, host_name, user, options.port, identity_file,
+    ))
 }
 
 fn parse_ssh_g_resolution(output: &str) -> Result<EffectiveEndpoint> {
@@ -534,6 +661,18 @@ fn resolve_ssh_config_target(config_path: &Path) -> Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(config_path.to_path_buf()),
         Err(error) => Err(error).with_context(|| format!("无法读取 {}", config_path.display())),
     }
+}
+
+fn read_ssh_config(config_path: &Path) -> Result<(PathBuf, Option<String>)> {
+    let target = resolve_ssh_config_target(config_path)?;
+    let content = match fs::read_to_string(&target) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取 {}", config_path.display()));
+        }
+    };
+    Ok((target, content))
 }
 
 fn write_ssh_config_atomic(path: &Path, content: &[u8], expected: Option<&str>) -> Result<bool> {
@@ -698,6 +837,30 @@ fn has_host_alias(config: &str, alias: &str) -> bool {
             return false;
         };
         rest.chars().next().is_some_and(char::is_whitespace) && rest.trim_start() == alias
+    })
+}
+
+fn declares_host_alias(config: &str, alias: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.trim_start();
+        let keyword_end = line
+            .find(|ch: char| ch.is_whitespace() || ch == '=')
+            .unwrap_or(line.len());
+        let (keyword, rest) = line.split_at(keyword_end);
+        if !keyword.eq_ignore_ascii_case("host") {
+            return false;
+        }
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest);
+        rest.split_whitespace()
+            .take_while(|part| !part.starts_with('#'))
+            .any(|pattern| {
+                pattern
+                    .strip_prefix('"')
+                    .and_then(|pattern| pattern.strip_suffix('"'))
+                    .unwrap_or(pattern)
+                    == alias
+            })
     })
 }
 

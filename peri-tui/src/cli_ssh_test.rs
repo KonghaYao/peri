@@ -1,10 +1,10 @@
 use clap::Parser;
 
-use super::has_host_alias;
+use super::{declares_host_alias, has_host_alias};
 use crate::{Cli, Commands};
 
 #[test]
-fn cli_defaults_use_username_alias_and_key() {
+fn cli_without_alias_leaves_alias_unset_and_key_defaults_from_alias() {
     let cli = Cli::try_parse_from(["peri", "ssh", "kk@10.0.0.1"])
         .expect("peri ssh must parse with only a target");
     let Some(Commands::Ssh(args)) = cli.command else {
@@ -16,9 +16,13 @@ fn cli_defaults_use_username_alias_and_key() {
     assert_eq!(args.alias, None);
     assert_eq!(args.key, None);
 
-    let options = args.resolve().expect("ssh defaults must resolve");
-    assert_eq!(options.alias, "kk");
-    assert_eq!(options.key_name, "id_ed25519_kk");
+    let request = args.into_request().expect("request must resolve");
+    assert!(request.resolve_explicit().is_err());
+    let options = request
+        .resolve_with_alias("mybox".to_owned())
+        .expect("entered alias must resolve");
+    assert_eq!(options.alias, "mybox");
+    assert_eq!(options.key_name, "id_ed25519_mybox");
 }
 
 #[test]
@@ -42,7 +46,11 @@ fn cli_options_override_port_alias_and_key() {
     assert_eq!(args.alias.as_deref(), Some("mybox"));
     assert_eq!(args.key.as_deref(), Some("custom_key"));
 
-    let options = args.resolve().expect("ssh overrides must resolve");
+    let options = args
+        .into_request()
+        .expect("ssh short options must parse")
+        .resolve_explicit()
+        .expect("ssh overrides must resolve");
     assert_eq!(options.target.address(), "deploy@example.com");
     assert_eq!(options.alias, "mybox");
     assert_eq!(options.key_name, "custom_key");
@@ -62,19 +70,28 @@ fn cli_options_override_port_alias_and_key() {
     let Some(Commands::Ssh(args)) = cli.command else {
         panic!("expected ssh subcommand");
     };
-    let options = args.resolve().expect("ssh long overrides must resolve");
+    let options = args
+        .into_request()
+        .expect("ssh long options must parse")
+        .resolve_explicit()
+        .expect("ssh long overrides must resolve");
     assert_eq!(options.port, 2200);
     assert_eq!(options.alias, "other");
     assert_eq!(options.key_name, "k2");
 }
 
 #[test]
-fn empty_alias_and_key_fall_back_to_defaults() {
+fn empty_alias_is_rejected_and_empty_key_uses_alias_default() {
+    let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--alias", ""])
+        .err()
+        .expect("empty alias must be rejected");
+    assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+
     let target = super::parse_target("kk@host").expect("valid target");
-    let options = super::resolve_options(target, 22, Some(String::new()), Some(String::new()))
-        .expect("empty option values must use defaults");
-    assert_eq!(options.alias, "kk");
-    assert_eq!(options.key_name, "id_ed25519_kk");
+    let options = super::resolve_options(target, 22, "mybox".to_owned(), Some(String::new()))
+        .expect("empty key value must use alias default");
+    assert_eq!(options.alias, "mybox");
+    assert_eq!(options.key_name, "id_ed25519_mybox");
 }
 
 #[test]
@@ -160,10 +177,17 @@ fn alias_and_key_reject_unsafe_tokens() {
 }
 
 #[test]
-fn default_alias_rejects_ssh_pattern_syntax() {
+fn interactive_alias_rejects_ssh_pattern_syntax() {
     let target = super::parse_target("*kk@host").expect("target token without whitespace parses");
-    let error = super::resolve_options(target, 22, None, None)
-        .expect_err("unsafe default alias must be rejected");
+    let request = super::Request {
+        target,
+        port: 22,
+        alias: None,
+        key: None,
+    };
+    let error = request
+        .resolve_with_alias("*kk".to_owned())
+        .expect_err("unsafe alias must be rejected");
     assert!(format!("{error:#}").contains("别名"), "{error:#}");
 }
 
@@ -258,6 +282,27 @@ fn host_alias_match_is_exact() {
     assert!(!has_host_alias("  Host kk\n", "kk"));
     assert!(!has_host_alias("Host kk \n", "kk"));
     assert!(!has_host_alias("Hostname kk\n", "kk"));
+    assert!(!has_host_alias("Host=kk\n", "kk"));
+    assert!(!has_host_alias("Host \"kk\"\n", "kk"));
+}
+
+#[test]
+fn host_alias_detection_accepts_valid_directive_forms() {
+    assert!(declares_host_alias("host kk\n", "kk"));
+    assert!(declares_host_alias("  Host kk\n", "kk"));
+    assert!(declares_host_alias("Host\tkk\n", "kk"));
+    assert!(declares_host_alias("Host other kk\n", "kk"));
+    assert!(declares_host_alias("Host kk # comment\n", "kk"));
+    assert!(declares_host_alias("Host other\nHost kk\n", "kk"));
+    assert!(declares_host_alias("Host=kk\n", "kk"));
+    assert!(declares_host_alias("Host = kk\n", "kk"));
+    assert!(declares_host_alias("Host \"kk\"\n", "kk"));
+    assert!(declares_host_alias("host=\"kk\" other\n", "kk"));
+    assert!(!declares_host_alias("Host kk-other\n", "kk"));
+    assert!(!declares_host_alias("Hostname kk\n", "kk"));
+    assert!(!declares_host_alias("# Host kk\n", "kk"));
+    assert!(!declares_host_alias("Host other # kk\n", "kk"));
+    assert!(!declares_host_alias("Host *\n", "kk"));
 }
 
 #[cfg(unix)]
@@ -268,7 +313,10 @@ mod fake_commands {
 
     use tempfile::TempDir;
 
-    use super::super::{Options, SetupOutcome, parse_target, resolve_options, setup};
+    use super::super::{
+        Options, Request, SetupOutcome, parse_target, resolve_alias_from_input, resolve_options,
+        setup,
+    };
 
     struct Fixture {
         _temp: TempDir,
@@ -325,15 +373,31 @@ exit 0"#,
         fn install_ssh(&self) {
             self.install_script(
                 "ssh",
-                r#"if [ "${1:-}" = "-G" ]; then
+                r#"config=""
+if [ "${1:-}" = "-F" ]; then
+  config="${2:-}"
+  shift 2
+fi
+if [ "${1:-}" = "-G" ]; then
+  if [ -n "$config" ] && [ -f "$config" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done < "$config" > "$HOME/.fake_ssh_last_config"
+  fi
+  alias=""
+  for arg in "$@"; do alias="$arg"; done
   if [ -f "$HOME/.fake_ssh_g_exit" ]; then
     IFS= read -r code < "$HOME/.fake_ssh_g_exit"
     exit "$code"
   fi
-  if [ -f "$HOME/.fake_ssh_g_output" ]; then
+  output="$HOME/.fake_ssh_g_output"
+  if [ -n "$alias" ] && [ -f "$HOME/.fake_ssh_g_output.$alias" ]; then
+    output="$HOME/.fake_ssh_g_output.$alias"
+  fi
+  if [ -f "$output" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       printf '%s\n' "$line"
-    done < "$HOME/.fake_ssh_g_output"
+    done < "$output"
   fi
   exit 0
 fi
@@ -348,6 +412,14 @@ exit 0"#,
         fn set_ssh_g_output(&self, output: &str) {
             fs::write(self.home.join(".fake_ssh_g_output"), output)
                 .expect("write fake ssh -G output");
+        }
+
+        fn set_ssh_g_output_for(&self, alias: &str, output: &str) {
+            fs::write(
+                self.home.join(format!(".fake_ssh_g_output.{alias}")),
+                output,
+            )
+            .expect("write fake ssh -G output for alias");
         }
 
         fn set_ssh_g_exit(&self, code: i32) {
@@ -376,6 +448,11 @@ exit 0"#,
             fs::read_to_string(self.bin.join("invocations.log")).unwrap_or_default()
         }
 
+        fn last_ssh_config(&self) -> String {
+            fs::read_to_string(self.home.join(".fake_ssh_last_config"))
+                .expect("fake ssh must capture -F config")
+        }
+
         fn run(&self, options: &Options) -> anyhow::Result<SetupOutcome> {
             let output_path = self.home.join(".fake_ssh_g_output");
             if !output_path.exists() {
@@ -400,15 +477,10 @@ exit 0"#,
         format!("'{}'", value.replace('\'', r"'\''"))
     }
 
-    fn resolved(port: u16, alias: Option<&str>, key: Option<&str>) -> Options {
+    fn resolved(port: u16, alias: &str, key: Option<&str>) -> Options {
         let target = parse_target("kk@10.0.0.1").expect("fixture target must be valid");
-        resolve_options(
-            target,
-            port,
-            alias.map(str::to_owned),
-            key.map(str::to_owned),
-        )
-        .expect("fixture options must resolve")
+        resolve_options(target, port, alias.to_owned(), key.map(str::to_owned))
+            .expect("fixture options must resolve")
     }
 
     fn mode(path: &Path) -> u32 {
@@ -422,7 +494,7 @@ exit 0"#,
     #[test]
     fn setup_generates_key_installs_copy_id_and_writes_config() {
         let fixture = Fixture::new();
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let outcome = fixture.run(&options).expect("setup must succeed");
 
         assert!(outcome.verified);
@@ -496,7 +568,7 @@ exit 0"#,
 fi
 exit 0"#,
         );
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let outcome = fixture.run(&options).expect("setup must succeed");
 
         assert!(outcome.verified);
@@ -508,7 +580,7 @@ exit 0"#,
     #[test]
     fn setup_quotes_identity_file_with_spaces_in_home() {
         let fixture = Fixture::with_home_name("Example User");
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let outcome = fixture.run(&options).expect("setup must succeed");
 
         assert!(outcome.verified);
@@ -524,8 +596,8 @@ exit 0"#,
     fn setup_escapes_hostname_and_user_tokens() {
         let fixture = Fixture::new();
         let target = parse_target("deploy@fe80::1%lo").expect("valid target");
-        let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
-            .expect("options must resolve");
+        let options =
+            resolve_options(target, 22, "mybox".to_owned(), None).expect("options must resolve");
         let outcome = fixture.run(&options).expect("setup must succeed");
 
         assert!(outcome.verified);
@@ -540,8 +612,8 @@ exit 0"#,
     fn setup_quotes_apostrophe_user_in_config() {
         let fixture = Fixture::new();
         let target = parse_target("o'brien@example.com").expect("valid target");
-        let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
-            .expect("options must resolve");
+        let options =
+            resolve_options(target, 22, "mybox".to_owned(), None).expect("options must resolve");
         let outcome = fixture.run(&options).expect("setup must succeed");
 
         assert!(outcome.verified);
@@ -558,7 +630,7 @@ exit 0"#,
     #[test]
     fn setup_rejects_environment_expansion_in_home_before_any_change() {
         let fixture = Fixture::with_home_name("${HOME}");
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let error = fixture
             .run(&options)
             .expect_err("environment expansion in identity path must fail");
@@ -575,7 +647,7 @@ exit 0"#,
         let pub_path = ssh_dir.join("id_ed25519_kk.pub");
         fs::write(&pub_path, "EXISTING PUB\n").expect("write orphan public key");
 
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let error = fixture
             .run(&options)
             .expect_err("orphan public key must stop generation");
@@ -597,7 +669,7 @@ exit 0"#,
         fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o755))
             .expect("set loose ssh dir mode");
 
-        let options = resolved(2222, Some("mybox"), Some("custom_key"));
+        let options = resolved(2222, "mybox", Some("custom_key"));
         let outcome = fixture.run(&options).expect("setup must succeed");
 
         assert!(outcome.verified);
@@ -654,7 +726,7 @@ exit 0"#,
         let original = "# keep\nHost kk\n    HostName 10.0.0.1\n    User kk\n    Port 22\n";
         fs::write(&config_path, original).expect("write existing config");
 
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let outcome = fixture.run(&options).expect("setup must succeed");
 
         assert!(outcome.verified);
@@ -679,7 +751,7 @@ exit 0"#,
         let original = "# existing\nHost other\n    HostName other.example\n";
         fs::write(&config_path, original).expect("write existing config");
 
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         fixture.run(&options).expect("setup must succeed");
 
         let config = fs::read_to_string(&config_path).expect("config");
@@ -691,7 +763,7 @@ exit 0"#,
     #[test]
     fn setup_reports_copy_id_failure_before_config() {
         let fixture = Fixture::new();
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         fixture.install_exit("ssh-copy-id", 7);
 
         let error = fixture
@@ -712,7 +784,7 @@ exit 0"#,
     #[test]
     fn setup_reports_keygen_failure_before_install() {
         let fixture = Fixture::new();
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         fixture.install_exit("ssh-keygen", 3);
 
         let error = fixture
@@ -732,7 +804,7 @@ exit 0"#,
     #[test]
     fn setup_reports_unverified_when_ssh_probe_fails() {
         let fixture = Fixture::new();
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         fixture.set_probe_exit(255);
 
         let outcome = fixture
@@ -757,7 +829,7 @@ exit 0"#,
         ] {
             let fixture = Fixture::new();
             fixture.set_ssh_g_output(output);
-            let options = resolved(22, None, None);
+            let options = resolved(22, "kk", None);
             let error = fixture
                 .run(&options)
                 .expect_err("conflicting ssh -G resolution must fail");
@@ -784,7 +856,7 @@ exit 0"#,
         ] {
             let fixture = Fixture::new();
             let target = parse_target(requested).expect("valid target");
-            let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
+            let options = resolve_options(target, 22, "mybox".to_owned(), None)
                 .expect("options must resolve");
             fixture.set_ssh_g_output(&format!("hostname {effective}\nuser deploy\nport 22\n"));
 
@@ -807,7 +879,7 @@ exit 0"#,
 fi
 exit 0"#,
         );
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
 
         let error = fixture
             .run(&options)
@@ -832,7 +904,7 @@ exit 0"#,
             .open(&lock_path)
             .expect("open config lock");
         holder.try_lock().expect("hold config lock");
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
 
         let error = fixture
             .run(&options)
@@ -874,7 +946,7 @@ exit 0"#,
         let config_path = ssh_dir.join("config");
         let missing_target = ssh_dir.join("missing-config");
         symlink(&missing_target, &config_path).expect("create dangling symlink");
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
 
         let error = fixture
             .run(&options)
@@ -903,7 +975,7 @@ exit 0"#,
         fs::write(&target_path, "# existing\n").expect("write symlink target");
         let config_path = ssh_dir.join("config");
         symlink(&target_path, &config_path).expect("create config symlink");
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
 
         let outcome = fixture.run(&options).expect("setup must succeed");
         assert!(outcome.verified);
@@ -922,8 +994,8 @@ exit 0"#,
     fn setup_rejects_unverified_ipv6_zone_and_restores_config() {
         let fixture = Fixture::new();
         let target = parse_target("deploy@fe80::1%eth0").expect("valid target");
-        let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
-            .expect("options must resolve");
+        let options =
+            resolve_options(target, 22, "mybox".to_owned(), None).expect("options must resolve");
         fixture.set_ssh_g_output("hostname fe80::1\nuser deploy\nport 22\n");
 
         let error = fixture
@@ -950,7 +1022,7 @@ exit 0"#,
         fs::write(&config_path, original).expect("write existing config");
         fixture.set_ssh_g_output("hostname keep.example\nuser kk\nport 22\n");
 
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let error = fixture
             .run(&options)
             .expect_err("existing conflicting Host must be rejected");
@@ -978,7 +1050,7 @@ exit 0"#,
         fs::write(&config_path, original).expect("write existing config");
         fixture.set_ssh_g_output("hostname 10.0.0.1\nuser alice\nport 2200\n");
 
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
         let error = fixture
             .run(&options)
             .expect_err("wildcard rule conflict must be rejected");
@@ -999,7 +1071,7 @@ exit 0"#,
     fn setup_reports_ssh_g_failure_and_restores_config() {
         let fixture = Fixture::new();
         fixture.set_ssh_g_exit(255);
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
 
         let error = fixture
             .run(&options)
@@ -1015,7 +1087,7 @@ exit 0"#,
     fn setup_reports_missing_ssh_and_restores_config() {
         let fixture = Fixture::new();
         fs::remove_file(fixture.bin.join("ssh")).expect("remove fake ssh");
-        let options = resolved(22, None, None);
+        let options = resolved(22, "kk", None);
 
         let error = fixture
             .run(&options)
@@ -1041,7 +1113,7 @@ exit 0"#,
         ] {
             let fixture = Fixture::new();
             fixture.set_ssh_g_output(output);
-            let options = resolved(22, None, None);
+            let options = resolved(22, "kk", None);
             let error = fixture
                 .run(&options)
                 .expect_err("malformed ssh -G output must fail setup");
@@ -1056,5 +1128,194 @@ exit 0"#,
                 "{output:?}: probe must not run"
             );
         }
+    }
+
+    #[test]
+    fn interactive_alias_retries_empty_and_unsafe_input_until_valid() {
+        let fixture = Fixture::new();
+        fixture.set_ssh_g_output("hostname 10.0.0.1\nuser kk\nport 22\n");
+        let request = Request {
+            target: parse_target("kk@10.0.0.1").expect("valid target"),
+            port: 22,
+            alias: None,
+            key: None,
+        };
+        let mut input = std::io::Cursor::new("\n   \n-bad\nbad alias\n*kk\n mybox \n");
+        let mut output = Vec::new();
+        let options = resolve_alias_from_input(
+            &request,
+            &fixture.home,
+            Some(fixture.bin.as_os_str()),
+            true,
+            &mut input,
+            &mut output,
+        )
+        .expect("valid alias must be accepted after retries");
+
+        assert_eq!(options.alias, "mybox");
+        assert_eq!(options.key_name, "id_ed25519_mybox");
+        let output = String::from_utf8(output).expect("prompt output must be UTF-8");
+        assert_eq!(
+            output.matches("请输入这台机器的别名").count(),
+            6,
+            "{output}"
+        );
+        assert!(output.contains("别名不能为空"), "{output}");
+        assert!(output.contains("不能以 '-' 开头"), "{output}");
+        assert!(output.contains("不能包含空白"), "{output}");
+        assert!(output.contains("只能包含 ASCII"), "{output}");
+        let log = fixture.log();
+        assert!(log.contains("ssh [-F]"), "{log}");
+        assert!(log.contains("[-G] [mybox]"), "{log}");
+        assert!(!log.contains("ssh-keygen"), "{log}");
+        assert!(!log.contains("ssh-copy-id"), "{log}");
+        assert!(
+            !fixture.ssh_dir().exists(),
+            "alias prompt must run before touching ~/.ssh"
+        );
+    }
+
+    #[test]
+    fn interactive_alias_reprompts_on_existing_host_and_resolution_conflict() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+        let config_path = ssh_dir.join("config");
+        let original = "# keep\n  host taken # existing\n    HostName other.example\n";
+        fs::write(&config_path, original).expect("write existing config");
+        fixture.set_ssh_g_output("hostname 10.0.0.1\nuser kk\nport 22\n");
+        fixture.set_ssh_g_output_for("conflict", "hostname old.example\nuser kk\nport 22\n");
+        let request = Request {
+            target: parse_target("kk@10.0.0.1").expect("valid target"),
+            port: 22,
+            alias: None,
+            key: None,
+        };
+        let mut input = std::io::Cursor::new("taken\nconflict\nmybox\n");
+        let mut output = Vec::new();
+        let options = resolve_alias_from_input(
+            &request,
+            &fixture.home,
+            Some(fixture.bin.as_os_str()),
+            true,
+            &mut input,
+            &mut output,
+        )
+        .expect("conflict-free alias must be accepted");
+
+        assert_eq!(options.alias, "mybox");
+        let output = String::from_utf8(output).expect("prompt output must be UTF-8");
+        assert!(output.contains("已存在"), "{output}");
+        assert!(output.contains("old.example"), "{output}");
+        assert!(output.contains("10.0.0.1"), "{output}");
+        let log = fixture.log();
+        assert!(!log.contains("[-G] [taken]"), "{log}");
+        assert!(log.contains("[-G] [conflict]"), "{log}");
+        assert!(log.contains("[-G] [mybox]"), "{log}");
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("preserved config"),
+            original
+        );
+        let captured = fixture.last_ssh_config();
+        assert!(captured.contains("Host mybox\n"), "{captured}");
+        assert!(captured.contains("HostName 10.0.0.1\n"), "{captured}");
+        assert!(captured.contains("User kk\n"), "{captured}");
+        assert!(captured.contains("Port 22\n"), "{captured}");
+        assert!(captured.contains("id_ed25519_mybox"), "{captured}");
+    }
+
+    #[test]
+    fn interactive_alias_requires_terminal_when_alias_missing() {
+        let fixture = Fixture::new();
+        let request = Request {
+            target: parse_target("kk@10.0.0.1").expect("valid target"),
+            port: 22,
+            alias: None,
+            key: None,
+        };
+        let mut input = std::io::Cursor::new("mybox\n");
+        let mut output = Vec::new();
+        let error = resolve_alias_from_input(
+            &request,
+            &fixture.home,
+            Some(fixture.bin.as_os_str()),
+            false,
+            &mut input,
+            &mut output,
+        )
+        .expect_err("non-interactive stdin without --alias must fail");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("不是交互终端"), "{message}");
+        assert!(message.contains("--alias <name>"), "{message}");
+        assert!(
+            output.is_empty(),
+            "non-TTY must not print an interactive prompt"
+        );
+        assert!(fixture.log().is_empty(), "{}", fixture.log());
+        assert!(!fixture.ssh_dir().exists());
+    }
+
+    #[test]
+    fn interactive_alias_reports_cancel_on_eof() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+        fs::write(
+            ssh_dir.join("config"),
+            "Host taken\n    HostName other.example\n",
+        )
+        .expect("write existing config");
+        let request = Request {
+            target: parse_target("kk@10.0.0.1").expect("valid target"),
+            port: 22,
+            alias: None,
+            key: None,
+        };
+        let mut input = std::io::Cursor::new("taken\n");
+        let mut output = Vec::new();
+        let error = resolve_alias_from_input(
+            &request,
+            &fixture.home,
+            Some(fixture.bin.as_os_str()),
+            true,
+            &mut input,
+            &mut output,
+        )
+        .expect_err("EOF after conflict must cancel");
+
+        assert!(format!("{error:#}").contains("未输入别名"));
+        let output = String::from_utf8(output).expect("prompt output must be UTF-8");
+        assert!(output.contains("已存在"), "{output}");
+        assert!(!fixture.log().contains("ssh-keygen"), "{}", fixture.log());
+    }
+
+    #[test]
+    fn interactive_alias_keeps_ssh_g_failures_fatal() {
+        let fixture = Fixture::new();
+        fixture.set_ssh_g_exit(255);
+        let request = Request {
+            target: parse_target("kk@10.0.0.1").expect("valid target"),
+            port: 22,
+            alias: None,
+            key: None,
+        };
+        let mut input = std::io::Cursor::new("mybox\n");
+        let mut output = Vec::new();
+        let error = resolve_alias_from_input(
+            &request,
+            &fixture.home,
+            Some(fixture.bin.as_os_str()),
+            true,
+            &mut input,
+            &mut output,
+        )
+        .expect_err("ssh -G failure must abort instead of reprompting");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("ssh -G"), "{message}");
+        assert!(message.contains("255"), "{message}");
+        assert!(!fixture.ssh_dir().exists());
+        assert!(!fixture.log().contains("ssh-keygen"), "{}", fixture.log());
     }
 }
