@@ -140,3 +140,9 @@ mod context_archive;
 #[cfg(test)]
 #[path = "tool_bridge_invocation_fixture_test.rs"]
 mod current_invocation_fixture;
+
+// Task 5：刷新跨 Reason 边界、ToolSearch 重绑与旧工具移除的回归；模块名参与
+// `cargo test` 过滤 `mcp::refresh_catalog`。
+#[cfg(test)]
+#[path = "refresh_catalog_test.rs"]
+mod refresh_catalog_tests;
