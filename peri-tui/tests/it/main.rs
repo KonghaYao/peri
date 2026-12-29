@@ -5,3 +5,5 @@
 
 mod acp_registry_auth;
 mod print_settlement;
+#[cfg(unix)]
+mod ssh;

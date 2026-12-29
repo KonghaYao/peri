@@ -1,0 +1,480 @@
+use clap::Parser;
+
+use super::has_host_alias;
+use crate::{Cli, Commands};
+
+#[test]
+fn cli_defaults_use_username_alias_and_key() {
+    let cli = Cli::try_parse_from(["peri", "ssh", "kk@10.0.0.1"])
+        .expect("peri ssh must parse with only a target");
+    let Some(Commands::Ssh(args)) = cli.command else {
+        panic!("expected ssh subcommand");
+    };
+    assert_eq!(args.target.user, "kk");
+    assert_eq!(args.target.host, "10.0.0.1");
+    assert_eq!(args.port, 22);
+    assert_eq!(args.alias, None);
+    assert_eq!(args.key, None);
+
+    let options = args.resolve().expect("ssh defaults must resolve");
+    assert_eq!(options.alias, "kk");
+    assert_eq!(options.key_name, "id_ed25519_kk");
+}
+
+#[test]
+fn cli_options_override_port_alias_and_key() {
+    let cli = Cli::try_parse_from([
+        "peri",
+        "ssh",
+        "deploy@example.com",
+        "-p",
+        "2222",
+        "-a",
+        "mybox",
+        "-k",
+        "custom_key",
+    ])
+    .expect("ssh short options must parse");
+    let Some(Commands::Ssh(args)) = cli.command else {
+        panic!("expected ssh subcommand");
+    };
+    assert_eq!(args.port, 2222);
+    assert_eq!(args.alias.as_deref(), Some("mybox"));
+    assert_eq!(args.key.as_deref(), Some("custom_key"));
+
+    let options = args.resolve().expect("ssh overrides must resolve");
+    assert_eq!(options.target.address(), "deploy@example.com");
+    assert_eq!(options.alias, "mybox");
+    assert_eq!(options.key_name, "custom_key");
+
+    let cli = Cli::try_parse_from([
+        "peri",
+        "ssh",
+        "deploy@example.com",
+        "--port",
+        "2200",
+        "--alias",
+        "other",
+        "--key",
+        "k2",
+    ])
+    .expect("ssh long options must parse");
+    let Some(Commands::Ssh(args)) = cli.command else {
+        panic!("expected ssh subcommand");
+    };
+    let options = args.resolve().expect("ssh long overrides must resolve");
+    assert_eq!(options.port, 2200);
+    assert_eq!(options.alias, "other");
+    assert_eq!(options.key_name, "k2");
+}
+
+#[test]
+fn empty_alias_and_key_fall_back_to_defaults() {
+    let target = super::parse_target("kk@host").expect("valid target");
+    let options = super::resolve_options(target, 22, Some(String::new()), Some(String::new()))
+        .expect("empty option values must use defaults");
+    assert_eq!(options.alias, "kk");
+    assert_eq!(options.key_name, "id_ed25519_kk");
+}
+
+#[test]
+fn target_must_be_user_at_host() {
+    for target in [
+        "example.com",
+        "user@",
+        "@example.com",
+        "user@host@extra",
+        "user @host",
+        "user@ho st",
+    ] {
+        let error = Cli::try_parse_from(["peri", "ssh", target])
+            .err()
+            .expect("target without valid user@host must be rejected");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "target {target:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn port_out_of_range_is_rejected() {
+    for port in ["0", "65536", "not-a-port"] {
+        let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "-p", port])
+            .err()
+            .expect("invalid port must be rejected");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "port {port:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn alias_and_key_reject_unsafe_tokens() {
+    let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--alias", "bad alias"])
+        .err()
+        .expect("alias with whitespace must be rejected");
+    assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+
+    for key in ["../id_ed25519", "sub/key", "..", "bad key"] {
+        let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--key", key])
+            .err()
+            .expect("unsafe key name must be rejected");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "key {key:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn unknown_option_is_rejected() {
+    let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--bogus"])
+        .err()
+        .expect("unknown option must be rejected");
+    assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+}
+
+#[test]
+fn help_explains_usage_and_options() {
+    for flag in ["-h", "--help"] {
+        let error = Cli::try_parse_from(["peri", "ssh", flag])
+            .err()
+            .expect("ssh help exits through clap");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        for expected in ["<user@host>", "-p, --port", "-a, --alias", "-k, --key"] {
+            assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+        }
+    }
+}
+
+#[test]
+fn host_alias_match_is_exact() {
+    assert!(has_host_alias("Host kk\n", "kk"));
+    assert!(has_host_alias("Host\tkk\n", "kk"));
+    assert!(has_host_alias("Host other\nHost kk\n", "kk"));
+    assert!(!has_host_alias("Host kk-other\n", "kk"));
+    assert!(!has_host_alias("Host kk extra\n", "kk"));
+    assert!(!has_host_alias("  Host kk\n", "kk"));
+    assert!(!has_host_alias("Host kk \n", "kk"));
+    assert!(!has_host_alias("Hostname kk\n", "kk"));
+}
+
+#[cfg(unix)]
+mod fake_commands {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use tempfile::TempDir;
+
+    use super::super::{Options, SetupOutcome, parse_target, resolve_options, setup};
+
+    struct Fixture {
+        _temp: TempDir,
+        home: PathBuf,
+        bin: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = TempDir::new().expect("create isolated temp directory");
+            let home = temp.path().join("home");
+            let bin = temp.path().join("bin");
+            fs::create_dir_all(&home).expect("create isolated home");
+            fs::create_dir_all(&bin).expect("create fake bin directory");
+            let fixture = Self {
+                _temp: temp,
+                home,
+                bin,
+            };
+            fixture.install_keygen();
+            fixture.install_exit("ssh-copy-id", 0);
+            fixture.install_exit("ssh", 0);
+            fixture
+        }
+
+        fn install_exit(&self, name: &str, code: i32) {
+            self.install_script(name, &format!("exit {code}"));
+        }
+
+        fn install_keygen(&self) {
+            self.install_script(
+                "ssh-keygen",
+                r#"key=""
+comment=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -f) key="$2"; shift 2 ;;
+    -C) comment="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$key" ] && [ ! -f "$key" ]; then
+  printf 'FAKE PRIVATE KEY\n' > "$key"
+  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKE %s\n' "$comment" > "$key.pub"
+fi
+exit 0"#,
+            );
+        }
+
+        fn install_script(&self, name: &str, body: &str) {
+            let log_path = self.bin.join("invocations.log");
+            let log = shell_quote(&log_path.to_string_lossy());
+            let script = format!(
+                "#!/bin/sh\nset -eu\n{{ printf '{name}'; for arg in \"$@\"; do printf ' [%s]' \"$arg\"; done; printf '\\n'; }} >> {log}\n{body}\n"
+            );
+            let path = self.bin.join(name);
+            fs::write(&path, script).expect("write fake executable");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("mark fake executable");
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.bin.join("invocations.log")).unwrap_or_default()
+        }
+
+        fn run(&self, options: &Options) -> anyhow::Result<SetupOutcome> {
+            setup(options, &self.home, Some(self.bin.as_os_str()))
+        }
+
+        fn ssh_dir(&self) -> PathBuf {
+            self.home.join(".ssh")
+        }
+    }
+
+    fn shell_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+
+    fn resolved(port: u16, alias: Option<&str>, key: Option<&str>) -> Options {
+        let target = parse_target("kk@10.0.0.1").expect("fixture target must be valid");
+        resolve_options(
+            target,
+            port,
+            alias.map(str::to_owned),
+            key.map(str::to_owned),
+        )
+        .expect("fixture options must resolve")
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path)
+            .expect("fixture path must have metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn setup_generates_key_installs_copy_id_and_writes_config() {
+        let fixture = Fixture::new();
+        let options = resolved(22, None, None);
+        let outcome = fixture.run(&options).expect("setup must succeed");
+
+        assert!(outcome.verified);
+        let ssh_dir = fixture.ssh_dir();
+        assert_eq!(mode(&ssh_dir), 0o700);
+        let key_path = ssh_dir.join("id_ed25519_kk");
+        let pub_path = ssh_dir.join("id_ed25519_kk.pub");
+        assert_eq!(mode(&key_path), 0o600);
+        assert_eq!(mode(&pub_path), 0o644);
+        let public_key = fs::read_to_string(&pub_path).expect("generated public key");
+        assert!(public_key.contains("kk@10.0.0.1"), "{public_key}");
+
+        let config_path = ssh_dir.join("config");
+        assert_eq!(mode(&config_path), 0o600);
+        let config = fs::read_to_string(&config_path).expect("written config");
+        assert!(config.contains("\nHost kk\n"), "{config}");
+        assert!(config.contains("    HostName 10.0.0.1\n"), "{config}");
+        assert!(config.contains("    User kk\n"), "{config}");
+        assert!(config.contains("    Port 22\n"), "{config}");
+        assert!(
+            config.contains(&format!("    IdentityFile {}\n", key_path.display())),
+            "{config}"
+        );
+        assert!(config.contains("    IdentitiesOnly yes\n"), "{config}");
+
+        let log = fixture.log();
+        assert!(
+            log.contains(&format!(
+                "ssh-keygen [-t] [ed25519] [-f] [{}] [-C] [kk@10.0.0.1] [-N] []",
+                key_path.display()
+            )),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "ssh-copy-id [-i] [{}] [-p] [22] [kk@10.0.0.1]",
+                pub_path.display()
+            )),
+            "{log}"
+        );
+        assert!(
+            log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [kk] [echo OK]"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn setup_uses_overrides_and_repairs_ssh_directory_mode() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create existing ssh dir");
+        fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o755))
+            .expect("set loose ssh dir mode");
+
+        let options = resolved(2222, Some("mybox"), Some("custom_key"));
+        let outcome = fixture.run(&options).expect("setup must succeed");
+
+        assert!(outcome.verified);
+        assert_eq!(mode(&ssh_dir), 0o700);
+        let key_path = ssh_dir.join("custom_key");
+        let pub_path = ssh_dir.join("custom_key.pub");
+        assert!(key_path.is_file());
+        assert!(pub_path.is_file());
+        assert!(!ssh_dir.join("id_ed25519_kk").exists());
+
+        let config = fs::read_to_string(ssh_dir.join("config")).expect("written config");
+        assert!(config.contains("\nHost mybox\n"), "{config}");
+        assert!(config.contains("    HostName 10.0.0.1\n"), "{config}");
+        assert!(config.contains("    User kk\n"), "{config}");
+        assert!(config.contains("    Port 2222\n"), "{config}");
+        assert!(
+            config.contains(&format!("    IdentityFile {}\n", key_path.display())),
+            "{config}"
+        );
+
+        let log = fixture.log();
+        assert!(
+            log.contains(&format!(
+                "ssh-keygen [-t] [ed25519] [-f] [{}]",
+                key_path.display()
+            )),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "ssh-copy-id [-i] [{}] [-p] [2222] [kk@10.0.0.1]",
+                pub_path.display()
+            )),
+            "{log}"
+        );
+        assert!(
+            log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [mybox] [echo OK]"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn setup_skips_existing_key_and_existing_host_block() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create existing ssh dir");
+        let key_path = ssh_dir.join("id_ed25519_kk");
+        let pub_path = ssh_dir.join("id_ed25519_kk.pub");
+        fs::write(&key_path, "EXISTING KEY\n").expect("write existing key");
+        fs::write(&pub_path, "ssh-ed25519 EXISTING kk@10.0.0.1\n").expect("write existing pub");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("set key mode");
+        fs::set_permissions(&pub_path, fs::Permissions::from_mode(0o600)).expect("set pub mode");
+        let config_path = ssh_dir.join("config");
+        let original = "# keep\nHost kk\n    HostName keep.example\n";
+        fs::write(&config_path, original).expect("write existing config");
+
+        let options = resolved(22, None, None);
+        let outcome = fixture.run(&options).expect("setup must succeed");
+
+        assert!(outcome.verified);
+        assert_eq!(mode(&key_path), 0o600);
+        assert_eq!(mode(&pub_path), 0o644);
+        assert_eq!(mode(&config_path), 0o600);
+        assert_eq!(fs::read_to_string(&config_path).expect("config"), original);
+
+        let log = fixture.log();
+        assert!(!log.contains("ssh-keygen"), "{log}");
+        assert!(log.contains("ssh-copy-id"), "{log}");
+        assert!(log.contains("ssh [-o] [BatchMode=yes]"), "{log}");
+    }
+
+    #[test]
+    fn setup_appends_config_without_overwriting_existing_content() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create existing ssh dir");
+        let config_path = ssh_dir.join("config");
+        let original = "# existing\nHost other\n    HostName other.example\n";
+        fs::write(&config_path, original).expect("write existing config");
+
+        let options = resolved(22, None, None);
+        fixture.run(&options).expect("setup must succeed");
+
+        let config = fs::read_to_string(&config_path).expect("config");
+        assert!(config.starts_with(original), "{config}");
+        assert_eq!(config.matches("\nHost kk\n").count(), 1, "{config}");
+        assert_eq!(mode(&config_path), 0o600);
+    }
+
+    #[test]
+    fn setup_reports_copy_id_failure_before_config() {
+        let fixture = Fixture::new();
+        let options = resolved(22, None, None);
+        fixture.install_exit("ssh-copy-id", 7);
+
+        let error = fixture
+            .run(&options)
+            .expect_err("ssh-copy-id failure must fail setup");
+        let message = format!("{error:#}");
+        assert!(message.contains("ssh-copy-id"), "{message}");
+        assert!(message.contains('7'), "{message}");
+
+        let ssh_dir = fixture.ssh_dir();
+        assert!(ssh_dir.join("id_ed25519_kk").is_file());
+        assert!(!ssh_dir.join("config").exists());
+        let log = fixture.log();
+        assert!(log.contains("ssh-copy-id"), "{log}");
+        assert!(!log.contains("ssh [-o]"), "{log}");
+    }
+
+    #[test]
+    fn setup_reports_keygen_failure_before_install() {
+        let fixture = Fixture::new();
+        let options = resolved(22, None, None);
+        fixture.install_exit("ssh-keygen", 3);
+
+        let error = fixture
+            .run(&options)
+            .expect_err("ssh-keygen failure must fail setup");
+        let message = format!("{error:#}");
+        assert!(message.contains("ssh-keygen"), "{message}");
+        assert!(message.contains('3'), "{message}");
+        assert_eq!(mode(&fixture.ssh_dir()), 0o700);
+        assert!(!fixture.ssh_dir().join("id_ed25519_kk").exists());
+
+        let log = fixture.log();
+        assert!(log.contains("ssh-keygen"), "{log}");
+        assert!(!log.contains("ssh-copy-id"), "{log}");
+    }
+
+    #[test]
+    fn setup_reports_unverified_when_ssh_probe_fails() {
+        let fixture = Fixture::new();
+        let options = resolved(22, None, None);
+        fixture.install_exit("ssh", 255);
+
+        let outcome = fixture
+            .run(&options)
+            .expect("probe failure is a setup outcome");
+        assert!(!outcome.verified);
+        assert!(fixture.ssh_dir().join("config").is_file());
+        let log = fixture.log();
+        assert!(
+            log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [kk] [echo OK]"),
+            "{log}"
+        );
+    }
+}

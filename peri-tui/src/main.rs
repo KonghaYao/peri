@@ -7,6 +7,7 @@ mod cli_meta;
 mod cli_plugin;
 mod cli_print;
 mod cli_session;
+mod cli_ssh;
 mod cli_tui;
 mod cli_workflow;
 mod session_export;

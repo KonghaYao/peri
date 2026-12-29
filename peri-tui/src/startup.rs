@@ -1,6 +1,6 @@
 use super::{
-    cli_args, cli_auth, cli_mcp_start, cli_meta, cli_plugin, cli_print, cli_session, cli_tui,
-    cli_workflow,
+    cli_args, cli_auth, cli_mcp_start, cli_meta, cli_plugin, cli_print, cli_session, cli_ssh,
+    cli_tui, cli_workflow,
 };
 
 use std::ffi::{OsStr, OsString};
@@ -171,6 +171,8 @@ pub(super) enum Commands {
         #[arg(long)]
         use_proxy: bool,
     },
+    /// 配置 SSH 免密登录并写入 ~/.ssh/config
+    Ssh(cli_ssh::SshArgs),
     /// 插件管理
     Plugin {
         #[command(subcommand)]
@@ -631,9 +633,9 @@ pub(super) fn top_level_option_shape(arg: &OsStr) -> Option<TopLevelOptionShape>
     })
 }
 
-/// clap 出错时仍按顶层选项的形状识别只读子命令，避免参数错误或 --help
-/// 触发配置加载，也不把普通选项值里的 meta 或 session 当成子命令。
-fn malformed_argv_requests(args: &[OsString], command: &str, action: &str) -> bool {
+/// clap 出错时仍按顶层选项的形状识别早期子命令，避免参数错误或 --help
+/// 触发配置加载，也不把普通选项值里的 meta、session 或 ssh 当成子命令。
+pub(super) fn malformed_argv_requests(args: &[OsString], command: &str, action: &str) -> bool {
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
@@ -726,6 +728,9 @@ pub(super) fn run() -> Result<()> {
     }
     if cli_workflow::argv_requests_workflow(&args) {
         return cli_workflow::run_before_configuration(&args);
+    }
+    if let Some(outcome) = cli_ssh::try_run_before_configuration(&args) {
+        return outcome;
     }
     if let Some(outcome) = try_run_read_only_before_configuration(&args) {
         return outcome;
@@ -896,6 +901,9 @@ pub(super) fn run() -> Result<()> {
         }
         Some(Commands::Workflow { .. }) => {
             unreachable!("Workflow 在配置读取前完成 dispatch")
+        }
+        Some(Commands::Ssh(_)) => {
+            unreachable!("ssh 在配置读取前完成 dispatch")
         }
         Some(Commands::Update { use_proxy }) => {
             // 限制 worker 数（默认=CPU 核数，18 核=72MB 栈空间浪费），4 MB stack

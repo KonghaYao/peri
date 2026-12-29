@@ -1,0 +1,328 @@
+//! `peri ssh`: 按标准流程配置免密 SSH 登录。
+//!
+//! 顺序与 `setup-ssh.sh` 对齐：准备 `~/.ssh` → 生成或复用密钥 → 安装公钥 →
+//! 追加 `~/.ssh/config` Host 块 → 验证免密登录。外部命令全部以参数数组传入，
+//! 不拼接 shell 字符串；HOME 与 PATH 由调用方注入，测试不触碰真实环境。
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser};
+
+use super::startup::{malformed_argv_requests, validate_cli};
+use super::{Cli, Commands};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Target {
+    user: String,
+    host: String,
+}
+
+impl Target {
+    fn address(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
+}
+
+#[derive(Debug, Args)]
+pub(super) struct SshArgs {
+    /// 目标主机，格式 user@host
+    #[arg(value_name = "user@host", value_parser = parse_target)]
+    target: Target,
+    /// SSH 端口，默认 22
+    #[arg(short = 'p', long = "port", default_value_t = 22, value_parser = parse_port)]
+    port: u16,
+    /// 本地别名，默认取用户名
+    #[arg(short = 'a', long = "alias", value_parser = parse_alias)]
+    alias: Option<String>,
+    /// 本地密钥文件名，默认 id_ed25519_<alias>
+    #[arg(short = 'k', long = "key", value_parser = parse_key_name)]
+    key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Options {
+    target: Target,
+    port: u16,
+    alias: String,
+    key_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SetupOutcome {
+    verified: bool,
+}
+
+impl SshArgs {
+    fn resolve(self) -> Result<Options> {
+        let SshArgs {
+            target,
+            port,
+            alias,
+            key,
+        } = self;
+        resolve_options(target, port, alias, key)
+    }
+}
+
+fn resolve_options(
+    target: Target,
+    port: u16,
+    alias: Option<String>,
+    key: Option<String>,
+) -> Result<Options> {
+    ensure!(port > 0, "端口必须在 1-65535 之间");
+    let alias = alias
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| target.user.clone());
+    validate_token("别名", &alias).map_err(anyhow::Error::msg)?;
+    let key_name = key
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("id_ed25519_{alias}"));
+    validate_key_name(&key_name).map_err(anyhow::Error::msg)?;
+    Ok(Options {
+        target,
+        port,
+        alias,
+        key_name,
+    })
+}
+
+pub(super) fn parse_target(value: &str) -> std::result::Result<Target, String> {
+    let Some((user, host)) = value.split_once('@') else {
+        return Err("参数格式应为 user@host，例如 user@example.com".into());
+    };
+    if user.is_empty() || host.is_empty() || host.contains('@') {
+        return Err("参数格式应为 user@host，例如 user@example.com".into());
+    }
+    validate_token("用户名", user)?;
+    validate_token("主机名", host)?;
+    Ok(Target {
+        user: user.to_owned(),
+        host: host.to_owned(),
+    })
+}
+
+fn parse_port(value: &str) -> std::result::Result<u16, String> {
+    let port: u16 = value
+        .parse()
+        .map_err(|_| format!("端口必须是 1-65535 的数字: {value}"))?;
+    if port == 0 {
+        return Err("端口必须在 1-65535 之间".into());
+    }
+    Ok(port)
+}
+
+fn parse_alias(value: &str) -> std::result::Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    validate_token("别名", value)?;
+    Ok(value.to_owned())
+}
+
+fn parse_key_name(value: &str) -> std::result::Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    validate_key_name(value)?;
+    Ok(value.to_owned())
+}
+
+fn validate_token(label: &str, value: &str) -> std::result::Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("{label}不能包含空白或控制字符: {value:?}"));
+    }
+    Ok(())
+}
+
+fn validate_key_name(value: &str) -> std::result::Result<(), String> {
+    validate_token("密钥文件名", value)?;
+    if value == "." || value == ".." || value.contains('/') || value.contains('\\') {
+        return Err("密钥文件名不能包含路径分隔符".into());
+    }
+    Ok(())
+}
+
+pub(super) fn try_run_before_configuration(args: &[OsString]) -> Option<Result<()>> {
+    let parsed = Cli::try_parse_from(args);
+    let requested = match &parsed {
+        Ok(cli) => matches!(cli.command, Some(Commands::Ssh(_))) && validate_cli(cli).is_ok(),
+        Err(_) => malformed_argv_requests(args, "ssh", "ssh"),
+    };
+    if !requested {
+        return None;
+    }
+    match parsed {
+        Ok(cli) => match cli.command {
+            Some(Commands::Ssh(args)) => Some(run(args)),
+            _ => unreachable!("argv_requests_ssh guarantees an ssh subcommand"),
+        },
+        Err(error) => error.exit(),
+    }
+}
+
+pub(super) fn run(args: SshArgs) -> Result<()> {
+    let options = args.resolve()?;
+    let home = dirs::home_dir().context("无法确定用户主目录")?;
+    let outcome = setup(&options, &home, None)?;
+    if outcome.verified {
+        println!();
+        println!("✅ 成功！现在可以直接: ssh {}", options.alias);
+        Ok(())
+    } else {
+        println!();
+        println!("⚠️  免密登录未成功，请手动排查：");
+        println!("    ssh -v {}", options.alias);
+        let _ = io::stdout().flush();
+        std::process::exit(1);
+    }
+}
+
+fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOutcome> {
+    let ssh_dir = home.join(".ssh");
+    let key_path = ssh_dir.join(&options.key_name);
+    let pub_path = ssh_dir.join(format!("{}.pub", options.key_name));
+    let config_path = ssh_dir.join("config");
+    let address = options.target.address();
+
+    println!("==> 目标: {address}:{}", options.port);
+    println!("==> 别名: {}", options.alias);
+    println!("==> 密钥: {}", key_path.display());
+    println!();
+
+    println!("==> 1. 准备 ~/.ssh 目录");
+    fs::create_dir_all(&ssh_dir).with_context(|| format!("无法创建目录 {}", ssh_dir.display()))?;
+    set_mode(&ssh_dir, 0o700).with_context(|| format!("无法设置目录权限 {}", ssh_dir.display()))?;
+
+    println!("==> 2. 生成密钥");
+    if key_path.exists() {
+        println!("    已存在: {}，跳过生成", key_path.display());
+    } else {
+        let status = command("ssh-keygen", path)
+            .args(["-t", "ed25519", "-f"])
+            .arg(&key_path)
+            .args(["-C", address.as_str(), "-N", ""])
+            .status()
+            .context("无法运行 ssh-keygen")?;
+        if !status.success() {
+            bail!("ssh-keygen 失败（退出码 {}）", exit_label(status));
+        }
+        println!("    已生成: {}", key_path.display());
+    }
+    set_mode(&key_path, 0o600)
+        .with_context(|| format!("无法设置密钥权限 {}", key_path.display()))?;
+    ensure!(pub_path.is_file(), "公钥文件不存在: {}", pub_path.display());
+    set_mode(&pub_path, 0o644)
+        .with_context(|| format!("无法设置公钥权限 {}", pub_path.display()))?;
+
+    println!("==> 3. 安装公钥到远程服务器");
+    let port = options.port.to_string();
+    let status = command("ssh-copy-id", path)
+        .arg("-i")
+        .arg(&pub_path)
+        .arg("-p")
+        .arg(&port)
+        .arg(&address)
+        .status()
+        .context("无法运行 ssh-copy-id")?;
+    if !status.success() {
+        bail!("安装公钥失败：ssh-copy-id 退出码 {}", exit_label(status));
+    }
+
+    println!("==> 4. 写入 ~/.ssh/config");
+    let existing = match fs::read_to_string(&config_path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取 {}", config_path.display()));
+        }
+    };
+    let mut config = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&config_path)
+        .with_context(|| format!("无法创建或打开 {}", config_path.display()))?;
+    set_mode(&config_path, 0o600)
+        .with_context(|| format!("无法设置配置权限 {}", config_path.display()))?;
+    if existing
+        .as_deref()
+        .is_some_and(|content| has_host_alias(content, &options.alias))
+    {
+        println!("    已存在 Host {}，跳过", options.alias);
+    } else {
+        let block = format!(
+            "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
+            options.alias,
+            options.target.host,
+            options.target.user,
+            options.port,
+            key_path.display(),
+        );
+        config
+            .write_all(block.as_bytes())
+            .with_context(|| format!("无法写入 {}", config_path.display()))?;
+        println!("    已写入 Host {}", options.alias);
+    }
+
+    println!("==> 5. 测试免密登录");
+    let verified = command("ssh", path)
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
+        .arg(&options.alias)
+        .arg("echo OK")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("无法运行 ssh")?
+        .success();
+    Ok(SetupOutcome { verified })
+}
+
+fn command(program: &str, path: Option<&OsStr>) -> Command {
+    let mut command = Command::new(program);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    command
+}
+
+fn exit_label(status: ExitStatus) -> String {
+    status
+        .code()
+        .map_or_else(|| "信号终止".to_owned(), |code| code.to_string())
+}
+
+fn has_host_alias(config: &str, alias: &str) -> bool {
+    config.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("Host") else {
+            return false;
+        };
+        rest.chars().next().is_some_and(char::is_whitespace) && rest.trim_start() == alias
+    })
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "cli_ssh_test.rs"]
+mod tests;
