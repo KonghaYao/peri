@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser};
+use clap::{Args, CommandFactory, Parser};
 
 use super::startup::{malformed_argv_requests, validate_cli};
 use super::{Cli, Commands};
@@ -79,7 +79,7 @@ fn resolve_options(
     let alias = alias
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| target.user.clone());
-    validate_token("别名", &alias).map_err(anyhow::Error::msg)?;
+    validate_alias(&alias).map_err(anyhow::Error::msg)?;
     let key_name = key
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| format!("id_ed25519_{alias}"));
@@ -121,7 +121,7 @@ fn parse_alias(value: &str) -> std::result::Result<String, String> {
     if value.is_empty() {
         return Ok(String::new());
     }
-    validate_token("别名", value)?;
+    validate_alias(value)?;
     Ok(value.to_owned())
 }
 
@@ -137,6 +137,9 @@ fn validate_token(label: &str, value: &str) -> std::result::Result<(), String> {
     if value.is_empty() {
         return Err(format!("{label}不能为空"));
     }
+    if value.starts_with('-') {
+        return Err(format!("{label}不能以 '-' 开头"));
+    }
     if value
         .chars()
         .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -146,10 +149,34 @@ fn validate_token(label: &str, value: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+fn validate_alias(value: &str) -> std::result::Result<(), String> {
+    validate_token("别名", value)?;
+    // Host 行是 OpenSSH 模式语法；别名必须是字面值，且不能注入路径或注释字符。
+    if value
+        .chars()
+        .any(|ch| matches!(ch, '*' | '?' | '!' | ',' | '/' | '\\' | '#' | '"' | '\''))
+    {
+        return Err(format!("别名不能包含 SSH 模式或路径字符: {value:?}"));
+    }
+    Ok(())
+}
+
 fn validate_key_name(value: &str) -> std::result::Result<(), String> {
     validate_token("密钥文件名", value)?;
     if value == "." || value == ".." || value.contains('/') || value.contains('\\') {
         return Err("密钥文件名不能包含路径分隔符".into());
+    }
+    // 这些名称属于 ~/.ssh 下的固定文件，复用会覆盖或破坏 SSH 配置。
+    if [
+        "config",
+        "authorized_keys",
+        "known_hosts",
+        "known_hosts.old",
+    ]
+    .iter()
+    .any(|reserved| value.eq_ignore_ascii_case(reserved))
+    {
+        return Err(format!("密钥文件名不能使用 SSH 保留文件: {value}"));
     }
     Ok(())
 }
@@ -157,18 +184,24 @@ fn validate_key_name(value: &str) -> std::result::Result<(), String> {
 pub(super) fn try_run_before_configuration(args: &[OsString]) -> Option<Result<()>> {
     let parsed = Cli::try_parse_from(args);
     let requested = match &parsed {
-        Ok(cli) => matches!(cli.command, Some(Commands::Ssh(_))) && validate_cli(cli).is_ok(),
+        Ok(cli) => matches!(cli.command, Some(Commands::Ssh(_))),
         Err(_) => malformed_argv_requests(args, "ssh", "ssh"),
     };
     if !requested {
         return None;
     }
-    match parsed {
-        Ok(cli) => match cli.command {
-            Some(Commands::Ssh(args)) => Some(run(args)),
-            _ => unreachable!("argv_requests_ssh guarantees an ssh subcommand"),
-        },
+    let cli = match parsed {
+        Ok(cli) => cli,
         Err(error) => error.exit(),
+    };
+    if let Err(message) = validate_cli(&cli) {
+        Cli::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    match cli.command {
+        Some(Commands::Ssh(args)) => Some(run(args)),
+        _ => unreachable!("argv_requests_ssh guarantees an ssh subcommand"),
     }
 }
 
@@ -195,6 +228,7 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     let pub_path = ssh_dir.join(format!("{}.pub", options.key_name));
     let config_path = ssh_dir.join("config");
     let address = options.target.address();
+    let identity_file = ssh_config_value(&key_path)?;
 
     println!("==> 目标: {address}:{}", options.port);
     println!("==> 别名: {}", options.alias);
@@ -263,11 +297,7 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     } else {
         let block = format!(
             "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
-            options.alias,
-            options.target.host,
-            options.target.user,
-            options.port,
-            key_path.display(),
+            options.alias, options.target.host, options.target.user, options.port, identity_file,
         );
         config
             .write_all(block.as_bytes())
@@ -301,6 +331,31 @@ fn exit_label(status: ExitStatus) -> String {
     status
         .code()
         .map_or_else(|| "信号终止".to_owned(), |code| code.to_string())
+}
+
+fn ssh_config_value(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .with_context(|| format!("密钥路径不是有效 UTF-8: {}", path.display()))?;
+    if text.chars().any(char::is_control) {
+        bail!("密钥路径包含控制字符，无法写入 ~/.ssh/config");
+    }
+    let needs_quotes = text
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\' | '#'));
+    if !needs_quotes {
+        return Ok(text.to_owned());
+    }
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for ch in text.chars() {
+        if matches!(ch, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    Ok(quoted)
 }
 
 fn has_host_alias(config: &str, alias: &str) -> bool {

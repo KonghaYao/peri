@@ -66,17 +66,22 @@ impl Fixture {
         self.install(name, &format!("exit {code}"));
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    fn run_raw(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_peri"))
             .current_dir(&self.home)
             .env("HOME", &self.home)
             .env("PATH", &self.bin)
             .env_remove("PERI_CONFIG_FILE")
             .env_remove("OSC7577_TOKEN")
-            .arg("ssh")
             .args(args)
             .output()
-            .expect("run peri ssh with isolated environment")
+            .expect("run peri with isolated environment")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut full_args = vec!["ssh"];
+        full_args.extend_from_slice(args);
+        self.run_raw(&full_args)
     }
 
     fn log(&self) -> String {
@@ -214,6 +219,29 @@ fn ssh_command_rejects_unknown_option() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "stderr:\n{stderr}");
     assert!(stderr.contains("--bogus"), "{stderr}");
+    assert!(!fixture.home.join(".ssh").exists());
+}
+
+#[test]
+fn ssh_command_rejects_unsafe_alias_before_touching_home() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["deploy@example.test", "--alias", "*"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr:\n{stderr}");
+    assert!(stderr.contains("别名"), "{stderr}");
+    assert!(!fixture.home.join(".ssh").exists());
+}
+
+#[test]
+fn ssh_command_rejects_print_conflict_before_setup() {
+    let fixture = Fixture::new();
+    let output = fixture.run_raw(&["--print=x", "ssh", "deploy@example.test"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("--print cannot be used with a subcommand"),
+        "{stderr}"
+    );
     assert!(!fixture.home.join(".ssh").exists());
 }
 

@@ -114,12 +114,30 @@ fn port_out_of_range_is_rejected() {
 
 #[test]
 fn alias_and_key_reject_unsafe_tokens() {
-    let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--alias", "bad alias"])
+    for alias in ["bad alias", "*", "path/name", "bad?name", "bad!name"] {
+        let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--alias", alias])
+            .err()
+            .expect("unsafe alias must be rejected");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "alias {alias:?}: {error}"
+        );
+    }
+    let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--alias=-V"])
         .err()
-        .expect("alias with whitespace must be rejected");
+        .expect("option-like alias must be rejected");
     assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
 
-    for key in ["../id_ed25519", "sub/key", "..", "bad key"] {
+    for key in [
+        "../id_ed25519",
+        "sub/key",
+        "..",
+        "bad key",
+        "config",
+        "Config",
+        "authorized_keys",
+    ] {
         let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--key", key])
             .err()
             .expect("unsafe key name must be rejected");
@@ -129,6 +147,34 @@ fn alias_and_key_reject_unsafe_tokens() {
             "key {key:?}: {error}"
         );
     }
+}
+
+#[test]
+fn default_alias_rejects_ssh_pattern_syntax() {
+    let target = super::parse_target("*kk@host").expect("target token without whitespace parses");
+    let error = super::resolve_options(target, 22, None, None)
+        .expect_err("unsafe default alias must be rejected");
+    assert!(format!("{error:#}").contains("别名"), "{error:#}");
+}
+
+#[test]
+fn ssh_config_identity_file_is_quoted_when_needed() {
+    use std::path::Path;
+
+    assert_eq!(
+        super::ssh_config_value(Path::new("/home/alice/.ssh/id_ed25519_kk"))
+            .expect("plain path must serialize"),
+        "/home/alice/.ssh/id_ed25519_kk"
+    );
+    assert_eq!(
+        super::ssh_config_value(Path::new("/home/Example User/.ssh/key"))
+            .expect("path with spaces must serialize"),
+        "\"/home/Example User/.ssh/key\""
+    );
+    assert_eq!(
+        super::ssh_config_value(Path::new("/tmp/a\"b\\c/key")).expect("quoted path must serialize"),
+        "\"/tmp/a\\\"b\\\\c/key\""
+    );
 }
 
 #[test]
@@ -183,8 +229,12 @@ mod fake_commands {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_home_name("home")
+        }
+
+        fn with_home_name(name: &str) -> Self {
             let temp = TempDir::new().expect("create isolated temp directory");
-            let home = temp.path().join("home");
+            let home = temp.path().join(name);
             let bin = temp.path().join("bin");
             fs::create_dir_all(&home).expect("create isolated home");
             fs::create_dir_all(&bin).expect("create fake bin directory");
@@ -318,6 +368,21 @@ exit 0"#,
         assert!(
             log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [kk] [echo OK]"),
             "{log}"
+        );
+    }
+
+    #[test]
+    fn setup_quotes_identity_file_with_spaces_in_home() {
+        let fixture = Fixture::with_home_name("Example User");
+        let options = resolved(22, None, None);
+        let outcome = fixture.run(&options).expect("setup must succeed");
+
+        assert!(outcome.verified);
+        let key_path = fixture.ssh_dir().join("id_ed25519_kk");
+        let config = fs::read_to_string(fixture.ssh_dir().join("config")).expect("written config");
+        assert!(
+            config.contains(&format!("    IdentityFile \"{}\"\n", key_path.display())),
+            "{config}"
         );
     }
 
