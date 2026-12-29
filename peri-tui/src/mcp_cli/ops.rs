@@ -181,7 +181,7 @@ async fn cmd_registry(action: RegistryCommand) -> Result<()> {
                 return Ok(());
             }
             ctx.apply_registries(&change)?;
-            println!("Saved to {}", ctx.global_path().display());
+            println!("Saved to {}", ctx.scope.global_settings.display());
             Ok(())
         }
         RegistryCommand::Enable { alias, yes } => {
@@ -208,7 +208,7 @@ async fn cmd_registry(action: RegistryCommand) -> Result<()> {
                 return Ok(());
             }
             ctx.apply_registries(&change)?;
-            println!("Saved to {}", ctx.global_path().display());
+            println!("Saved to {}", ctx.scope.global_settings.display());
             Ok(())
         }
     }
@@ -228,7 +228,7 @@ async fn mutate_registry(change: McpRegistrySourceChange, verb: &str, yes: bool)
         return Ok(());
     }
     ctx.apply_registries(&change)?;
-    println!("Saved to {}", ctx.global_path().display());
+    println!("Saved to {}", ctx.scope.global_settings.display());
     Ok(())
 }
 
@@ -446,12 +446,12 @@ async fn cmd_install(
     };
     let preview = ctx.preview_server(&change)?;
     print_install_preview(local, &source, &plan, &exact, &preview)?;
-    if !confirm("Install into global settings?", yes)? {
+    if !confirm("Install into global .mcp.json?", yes)? {
         println!("Cancelled.");
         return Ok(());
     }
     ctx.apply_server(&change)?;
-    println!("persisted: {} → {}", local, ctx.global_path().display());
+    println!("persisted: {} → {}", local, ctx.global_mcp_path().display());
 
     let op_id = format!("cli-install-{}", Uuid::now_v7());
     let project_shadowed = ctx
@@ -622,7 +622,7 @@ async fn update_one(
         return Ok(());
     }
     ctx.apply_server(&change)?;
-    println!("persisted: {local}");
+    println!("persisted: {local} → {}", ctx.global_mcp_path().display());
     let op_id = format!("cli-update-{}", Uuid::now_v7());
     let report = apply_upsert(runtime, local, &op_id, &merged, false).await;
     println!("{}", report.render());
@@ -649,7 +649,7 @@ async fn cmd_uninstall(local: &str, yes: bool, runtime: &dyn SessionRuntime) -> 
         serde_json::to_string_pretty(&redact_server_config(&existing))?
     );
     println!("  retained: user env vars, npm cache, OAuth credentials for other servers");
-    if !confirm(&format!("Uninstall `{local}` from global settings?"), yes)? {
+    if !confirm(&format!("Uninstall `{local}` from global .mcp.json?"), yes)? {
         println!("Cancelled.");
         return Ok(());
     }
@@ -658,7 +658,10 @@ async fn cmd_uninstall(local: &str, yes: bool, runtime: &dyn SessionRuntime) -> 
     };
     let _ = ctx.preview_server(&change)?;
     ctx.apply_server(&change)?;
-    println!("persisted removal: {local}");
+    println!(
+        "persisted removal: {local} from {}",
+        ctx.global_mcp_path().display()
+    );
     let op_id = format!("cli-uninstall-{}", Uuid::now_v7());
     let report = apply_remove(runtime, local, &op_id).await;
     println!("{}", report.render());
@@ -935,7 +938,7 @@ pub async fn install_from_detail_json(
     };
     let preview = ctx.preview_server(&change)?;
     let _ = redact_json_value(&preview.document);
-    if !confirm("Install fixture into global settings?", yes)? {
+    if !confirm("Install fixture into global .mcp.json?", yes)? {
         bail!("cancelled");
     }
     ctx.apply_server(&change)?;

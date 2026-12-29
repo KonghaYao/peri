@@ -32,7 +32,7 @@ pub enum McpCommand {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Install one Registry entry into global settings
+    /// Install one Registry entry into global .mcp.json
     Install {
         name: String,
         #[arg(long)]

@@ -1,7 +1,7 @@
 //! MCP CLI 解析与 tempfile 安装/卸载回归（禁止写 ~/.peri）。
 
 use super::*;
-use crate::mcp_cli::context::IsolatedConfigHome;
+use crate::mcp_cli::context::{IsolatedConfigHome, open_authority};
 use clap::Parser;
 use peri_mcp_core::registry::convert_server_detail;
 use serial_test::serial;
@@ -222,8 +222,9 @@ async fn install_rejects_reserved_and_duplicate_local_names() {
 #[serial]
 async fn tempfile_install_uninstall_roundtrip() {
     let _home = IsolatedConfigHome::enter();
-    // 空 settings：首次写入应创建 nested mcpServers。
+    // 空 settings：首次写入应创建 sibling .mcp.json 的 mcpServers。
     _home.write_settings(r#"{"config":{"active_alias":"sonnet"}}"#);
+    let mcp_path = _home.temp.path().join(".mcp.json");
 
     let json = fixture("design_npm_detail.json");
     let local = install_from_detail_json(
@@ -237,15 +238,24 @@ async fn tempfile_install_uninstall_roundtrip() {
     .expect("fixture install");
     assert_eq!(local, "search");
 
-    let settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(_home.settings_path()).unwrap()).unwrap();
+    let mcp_file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
     assert_eq!(
-        settings["config"]["mcpServers"]["search"]["x-registry"]["name"],
+        mcp_file["mcpServers"]["search"]["x-registry"]["name"],
         "org.example/search"
     );
     assert_eq!(
-        settings["config"]["mcpServers"]["search"]["env"]["SEARCH_TOKEN"],
+        mcp_file["mcpServers"]["search"]["env"]["SEARCH_TOKEN"],
         "${SEARCH_TOKEN}"
+    );
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(_home.settings_path()).unwrap()).unwrap();
+    assert!(settings.get("mcpServers").is_none());
+    assert!(
+        settings
+            .get("config")
+            .and_then(|c| c.get("mcpServers"))
+            .is_none()
     );
 
     // list / doctor via command surface
@@ -265,10 +275,10 @@ async fn tempfile_install_uninstall_roundtrip() {
     uninstall_local("search", true, &DisconnectedRuntime)
         .await
         .expect("uninstall");
-    let settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(_home.settings_path()).unwrap()).unwrap();
+    let mcp_file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
     assert!(
-        settings["config"]["mcpServers"]
+        mcp_file["mcpServers"]
             .as_object()
             .map(|o| !o.contains_key("search"))
             .unwrap_or(true)
@@ -422,6 +432,108 @@ fn peri_home_overrides_default_config_path() {
             None => std::env::remove_var("PERI_HOME"),
         }
     }
+}
+
+struct ConfigPathRestore {
+    previous_path: PathBuf,
+    previous_peri_home: Option<std::ffi::OsString>,
+}
+
+impl ConfigPathRestore {
+    fn enter() -> Self {
+        Self {
+            previous_path: crate::config::config_path(),
+            previous_peri_home: std::env::var_os("PERI_HOME"),
+        }
+    }
+}
+
+impl Drop for ConfigPathRestore {
+    fn drop(&mut self) {
+        crate::config::set_global_config_path(Some(self.previous_path.clone()));
+        // SAFETY: serial tests in this module.
+        unsafe {
+            match &self.previous_peri_home {
+                Some(v) => std::env::set_var("PERI_HOME", v),
+                None => std::env::remove_var("PERI_HOME"),
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn config_file_and_peri_home_derive_sibling_mcp_path() {
+    let _restore = ConfigPathRestore::enter();
+    let temp = tempfile::tempdir().unwrap();
+
+    // --config-file (set_global_config_path) 决定 settings 路径，MCP 路径取同目录 .mcp.json。
+    let custom_dir = temp.path().join("custom");
+    let custom_settings = custom_dir.join("settings.json");
+    crate::config::set_global_config_path(Some(custom_settings.clone()));
+    // SAFETY: serial test.
+    unsafe {
+        std::env::set_var("PERI_HOME", temp.path().join("unused-home"));
+    }
+    assert_eq!(resolve_global_settings_path(), custom_settings);
+    let ctx = open_authority().expect("open authority for --config-file");
+    assert_eq!(ctx.global_mcp_path(), custom_dir.join(".mcp.json"));
+    assert!(
+        custom_dir.is_dir(),
+        "open_authority creates the parent directory for sibling .mcp.json"
+    );
+    drop(ctx);
+
+    // 无 --config-file 时 PERI_HOME 决定 settings 路径，MCP 路径仍取 sibling .mcp.json。
+    crate::config::set_global_config_path(None);
+    let peri_home = temp.path().join("home");
+    std::fs::create_dir_all(&peri_home).unwrap();
+    // SAFETY: serial test.
+    unsafe {
+        std::env::set_var("PERI_HOME", &peri_home);
+    }
+    assert_eq!(
+        resolve_global_settings_path(),
+        peri_home.join("settings.json")
+    );
+    let ctx = open_authority().expect("open authority for PERI_HOME");
+    assert_eq!(ctx.global_mcp_path(), peri_home.join(".mcp.json"));
+}
+
+#[tokio::test]
+#[serial]
+async fn legacy_settings_mcp_fields_do_not_affect_list() {
+    let _home = IsolatedConfigHome::enter();
+    _home.write_settings(
+        r#"{
+            "mcpServers": {"legacy-top": {"command": "legacy-top-bin"}},
+            "mcpCache": false,
+            "config": {
+                "mcpServers": {"legacy-nested": {"command": "legacy-nested-bin"}},
+                "mcpCache": false
+            }
+        }"#,
+    );
+    let mcp_path = _home.temp.path().join(".mcp.json");
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"from-file":{"command":"file-bin"}}}"#,
+    )
+    .unwrap();
+
+    let ctx = open_authority().expect("open authority");
+    let servers = &ctx.snapshot.mcp().mcp_servers;
+    assert!(servers.contains_key("from-file"));
+    assert!(!servers.contains_key("legacy-top"));
+    assert!(!servers.contains_key("legacy-nested"));
+    assert_eq!(
+        servers["from-file"].source,
+        Some(peri_acp_types::plugin::ConfigSource::Global(mcp_path))
+    );
+    assert_eq!(ctx.snapshot.mcp().mcp_cache, None);
+
+    let code = run(McpCommand::List).await.expect("list");
+    assert_eq!(code, 0);
 }
 
 #[test]
