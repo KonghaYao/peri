@@ -168,6 +168,22 @@ fn default_alias_rejects_ssh_pattern_syntax() {
 }
 
 #[test]
+fn ssh_g_hostname_comparison_normalizes_dns_and_ip_literals() {
+    assert!(super::hostname_matches("Example.TEST", "example.test"));
+    assert!(super::hostname_matches(
+        "2001:0db8:0000::0001",
+        "2001:db8::1"
+    ));
+    assert!(super::hostname_matches("FE80:0:0::1%eth0", "fe80::1%eth0"));
+    assert!(super::hostname_matches("fe80::1%lo", "fe80::1%lo"));
+    assert!(!super::hostname_matches("fe80::1%eth0", "fe80::1"));
+    assert!(!super::hostname_matches("fe80::1%eth0", "fe80::1%eth1"));
+    assert!(!super::hostname_matches("2001:db8::1%eth0", "2001:db8::1"));
+    assert!(!super::hostname_matches("10.0.0.1%lo", "10.0.0.1"));
+    assert!(!super::hostname_matches("foo%bar", "foo%baz"));
+}
+
+#[test]
 fn ssh_config_identity_file_is_quoted_when_needed() {
     use std::path::Path;
 
@@ -758,6 +774,102 @@ exit 0"#,
                 "{field}: appended config must be rolled back"
             );
         }
+    }
+
+    #[test]
+    fn setup_accepts_canonicalized_ssh_g_hostname() {
+        for (requested, effective) in [
+            ("deploy@Example.TEST", "example.test"),
+            ("deploy@2001:0db8:0000::0001", "2001:db8::1"),
+        ] {
+            let fixture = Fixture::new();
+            let target = parse_target(requested).expect("valid target");
+            let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
+                .expect("options must resolve");
+            fixture.set_ssh_g_output(&format!("hostname {effective}\nuser deploy\nport 22\n"));
+
+            let outcome = fixture
+                .run(&options)
+                .unwrap_or_else(|error| panic!("{requested} should pass: {error:#}"));
+            assert!(outcome.verified, "{requested}");
+        }
+    }
+
+    #[test]
+    fn setup_rollback_preserves_concurrent_config_append() {
+        let fixture = Fixture::new();
+        fixture.install_script(
+            "ssh",
+            r#"if [ "${1:-}" = "-G" ]; then
+  printf '\nHost concurrent\n    HostName concurrent.example\n' >> "$HOME/.ssh/config"
+  printf 'hostname old.example\nuser kk\nport 22\n'
+  exit 0
+fi
+exit 0"#,
+        );
+        let options = resolved(22, None, None);
+
+        let error = fixture
+            .run(&options)
+            .expect_err("conflicting ssh -G resolution must fail");
+        assert!(format!("{error:#}").contains("old.example"), "{error:#}");
+        let config = fs::read_to_string(fixture.ssh_dir().join("config")).expect("config");
+        assert!(config.contains("Host concurrent"), "{config}");
+        assert!(!config.contains("Host kk"), "{config}");
+    }
+
+    #[test]
+    fn setup_rejects_dangling_config_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+        let config_path = ssh_dir.join("config");
+        let missing_target = ssh_dir.join("missing-config");
+        symlink(&missing_target, &config_path).expect("create dangling symlink");
+        let options = resolved(22, None, None);
+
+        let error = fixture
+            .run(&options)
+            .expect_err("dangling config symlink must be rejected");
+        assert!(format!("{error:#}").contains("符号链接"), "{error:#}");
+        assert!(
+            fs::symlink_metadata(&config_path)
+                .expect("config symlink remains")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!missing_target.exists());
+        let log = fixture.log();
+        assert!(!log.contains("ssh [-G]"), "{log}");
+        assert!(!log.contains("ssh [-o]"), "{log}");
+    }
+
+    #[test]
+    fn setup_preserves_config_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+        let target_path = fixture.home.join("real_ssh_config");
+        fs::write(&target_path, "# existing\n").expect("write symlink target");
+        let config_path = ssh_dir.join("config");
+        symlink(&target_path, &config_path).expect("create config symlink");
+        let options = resolved(22, None, None);
+
+        let outcome = fixture.run(&options).expect("setup must succeed");
+        assert!(outcome.verified);
+        assert!(
+            fs::symlink_metadata(&config_path)
+                .expect("config symlink remains")
+                .file_type()
+                .is_symlink()
+        );
+        let config = fs::read_to_string(&target_path).expect("updated target");
+        assert!(config.starts_with("# existing\n"), "{config}");
+        assert_eq!(config.matches("\nHost kk\n").count(), 1, "{config}");
     }
 
     #[test]

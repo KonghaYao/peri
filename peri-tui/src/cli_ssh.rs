@@ -7,8 +7,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, CommandFactory, Parser};
@@ -63,6 +65,8 @@ struct EffectiveEndpoint {
     user: String,
     port: u16,
 }
+
+static CONFIG_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl SshArgs {
     fn resolve(self) -> Result<Options> {
@@ -295,43 +299,39 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     }
 
     println!("==> 4. 写入 ~/.ssh/config");
-    let existing = match fs::read_to_string(&config_path) {
+    let config_target = resolve_ssh_config_target(&config_path)?;
+    let existing = match fs::read_to_string(&config_target) {
         Ok(content) => Some(content),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(error).with_context(|| format!("无法读取 {}", config_path.display()));
         }
     };
-    let wrote_block = {
-        let mut config = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&config_path)
-            .with_context(|| format!("无法创建或打开 {}", config_path.display()))?;
-        set_mode(&config_path, 0o600)
+    let written_content = if existing
+        .as_deref()
+        .is_some_and(|content| has_host_alias(content, &options.alias))
+    {
+        println!("    已存在 Host {}，跳过", options.alias);
+        set_mode(&config_target, 0o600)
             .with_context(|| format!("无法设置配置权限 {}", config_path.display()))?;
-        if existing
-            .as_deref()
-            .is_some_and(|content| has_host_alias(content, &options.alias))
-        {
-            println!("    已存在 Host {}，跳过", options.alias);
-            false
-        } else {
-            let block = format!(
-                "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
-                options.alias, host_name, user, options.port, identity_file,
-            );
-            config
-                .write_all(block.as_bytes())
-                .with_context(|| format!("无法写入 {}", config_path.display()))?;
-            println!("    已写入 Host {}", options.alias);
-            true
-        }
+        None
+    } else {
+        let block = format!(
+            "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
+            options.alias, host_name, user, options.port, identity_file,
+        );
+        let mut updated = existing.clone().unwrap_or_default();
+        updated.push_str(&block);
+        write_ssh_config_atomic(&config_target, updated.as_bytes())
+            .with_context(|| format!("无法写入 {}", config_path.display()))?;
+        println!("    已写入 Host {}", options.alias);
+        Some(updated)
     };
 
     if let Err(error) = verify_alias_resolution(options, home, path) {
-        if wrote_block
-            && let Err(rollback_error) = restore_ssh_config(&config_path, existing.as_deref())
+        if let Some(expected) = written_content.as_deref()
+            && let Err(rollback_error) =
+                rollback_ssh_config(&config_target, existing.as_deref(), expected)
         {
             return Err(error.context(format!(
                 "回滚 {} 失败: {rollback_error}",
@@ -432,7 +432,7 @@ fn parse_ssh_g_resolution(output: &str) -> Result<EffectiveEndpoint> {
 
 fn ensure_alias_matches(options: &Options, effective: &EffectiveEndpoint) -> Result<()> {
     let mut mismatches = Vec::new();
-    if effective.hostname != options.target.host {
+    if !hostname_matches(&options.target.host, &effective.hostname) {
         mismatches.push(format!(
             "HostName 解析为 {}（期望 {}）",
             effective.hostname, options.target.host
@@ -466,14 +466,119 @@ fn ensure_alias_matches(options: &Options, effective: &EffectiveEndpoint) -> Res
     )
 }
 
-fn restore_ssh_config(config_path: &Path, original: Option<&str>) -> io::Result<()> {
-    match original {
-        Some(content) => fs::write(config_path, content),
-        None => match fs::remove_file(config_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+fn hostname_matches(requested: &str, effective: &str) -> bool {
+    let (requested_address, requested_scope) = split_ipv6_scope(requested);
+    let (effective_address, effective_scope) = split_ipv6_scope(effective);
+    if requested_scope != effective_scope {
+        return false;
+    }
+    if let (Ok(requested_ip), Ok(effective_ip)) = (
+        requested_address.parse::<IpAddr>(),
+        effective_address.parse::<IpAddr>(),
+    ) {
+        return requested_ip == effective_ip;
+    }
+    requested_address.eq_ignore_ascii_case(effective_address)
+}
+
+fn split_ipv6_scope(host: &str) -> (&str, Option<&str>) {
+    if let Some((address, scope)) = host.split_once('%')
+        && address.contains(':')
+    {
+        return (address, Some(scope));
+    }
+    (host, None)
+}
+
+fn resolve_ssh_config_target(config_path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(config_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => match fs::metadata(config_path) {
+            Ok(target) if target.is_file() => fs::canonicalize(config_path)
+                .with_context(|| format!("无法解析符号链接 {}", config_path.display())),
+            Ok(_) => bail!("{} 指向的不是普通文件", config_path.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                bail!(
+                    "{} 是指向不存在目标的符号链接，请先修复或移除它",
+                    config_path.display()
+                );
+            }
+            Err(error) => Err(error)
+                .with_context(|| format!("无法读取符号链接目标 {}", config_path.display())),
         },
+        Ok(metadata) if metadata.is_file() => Ok(config_path.to_path_buf()),
+        Ok(_) => bail!("{} 不是普通文件", config_path.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(config_path.to_path_buf()),
+        Err(error) => Err(error).with_context(|| format!("无法读取 {}", config_path.display())),
+    }
+}
+
+fn write_ssh_config_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .with_context(|| format!("无效的配置文件路径: {}", path.display()))?;
+    let sequence = CONFIG_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".tmp-{}-{sequence}", std::process::id()));
+    let temp_path = parent.join(temp_name);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .with_context(|| format!("无法创建临时配置 {}", temp_path.display()))?;
+    let write_result = file
+        .write_all(content)
+        .with_context(|| format!("无法写入临时配置 {}", temp_path.display()));
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    let result = set_mode(&temp_path, 0o600)
+        .with_context(|| format!("无法设置临时配置权限 {}", temp_path.display()))
+        .and_then(|()| {
+            fs::rename(&temp_path, path).with_context(|| format!("无法替换配置 {}", path.display()))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn rollback_ssh_config(path: &Path, original: Option<&str>, expected: &str) -> Result<()> {
+    let current = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取 {}", path.display()));
+        }
+    };
+    if current == expected {
+        return match original {
+            Some(content) => write_ssh_config_atomic(path, content.as_bytes()),
+            None => remove_ssh_config(path),
+        };
+    }
+    let Some(appended) = current.strip_prefix(expected) else {
+        // 其他进程已改写配置：保留其改动，避免用旧快照覆盖。
+        return Ok(());
+    };
+    let mut restored = original.unwrap_or("").to_owned();
+    restored.push_str(appended);
+    if restored.is_empty() {
+        remove_ssh_config(path)
+    } else {
+        write_ssh_config_atomic(path, restored.as_bytes())
+    }
+}
+
+fn remove_ssh_config(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("无法删除 {}", path.display())),
     }
 }
 
