@@ -114,7 +114,7 @@ fn test_load_global_config() {
     let mut f = NamedTempFile::new().unwrap();
     std::io::Write::write_all(
         &mut f,
-        br#"{"config":{"mcpServers":{"gh":{"url":"https://api.github.com"}}}}"#,
+        br#"{"mcpServers":{"gh":{"url":"https://api.github.com"}}}"#,
     )
     .unwrap();
     let config = super::load_global_config(f.path()).unwrap();
@@ -126,12 +126,55 @@ fn test_load_global_config() {
 }
 
 #[test]
-fn test_load_global_config_top_level() {
+fn settings_mcp_fields_are_ignored() {
     let mut f = NamedTempFile::new().unwrap();
-    std::io::Write::write_all(&mut f, br#"{"mcpServers":{"gh":{"command":"npx"}}}"#).unwrap();
+    std::io::Write::write_all(
+        &mut f,
+        br#"{"config":{"mcpServers":{"gh":{"command":"npx"}},"mcpCache":false}}"#,
+    )
+    .unwrap();
     let config = super::load_global_config(f.path()).unwrap();
-    assert_eq!(config.mcp_servers.len(), 1);
-    assert_eq!(config.mcp_servers["gh"].command.as_deref(), Some("npx"));
+    assert!(config.mcp_servers.is_empty());
+    assert_eq!(config.mcp_cache, None);
+}
+
+#[test]
+fn project_mcp_overrides_global_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let global_mcp = dir.path().join("global/.mcp.json");
+    std::fs::create_dir_all(global_mcp.parent().unwrap()).unwrap();
+    std::fs::write(
+        &global_mcp,
+        r#"{"mcpServers":{"shared":{"command":"global-bin"},"only-global":{"command":"only-bin"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join(".mcp.json"),
+        r#"{"mcpServers":{"shared":{"command":"project-bin"}}}"#,
+    )
+    .unwrap();
+
+    let (config, _) = super::load_merged_config_full_with_paths(
+        &cwd,
+        &dir.path().join("claude"),
+        &global_mcp,
+        &BuiltinInjectionPolicy::none(),
+    )
+    .unwrap();
+    assert_eq!(
+        config.mcp_servers["shared"].command.as_deref(),
+        Some("project-bin")
+    );
+    assert_eq!(
+        config.mcp_servers["shared"].source,
+        Some(super::ConfigSource::Project(cwd.join(".mcp.json")))
+    );
+    assert_eq!(
+        config.mcp_servers["only-global"].source,
+        Some(super::ConfigSource::Global(global_mcp))
+    );
 }
 
 #[test]
@@ -337,7 +380,7 @@ fn test_remove_server_from_global_config_nested() {
     let settings_path = settings_dir.join("settings.json");
     std::fs::write(
         &settings_path,
-        r#"{"config":{"mcpServers":{"gh":{"url":"https://api.github.com"}}},"otherSetting":42}"#,
+        r#"{"mcpServers":{"gh":{"url":"https://api.github.com"}},"otherSetting":42}"#,
     )
     .unwrap();
 
@@ -347,10 +390,7 @@ fn test_remove_server_from_global_config_nested() {
 
     let content = std::fs::read_to_string(&settings_path).unwrap();
     let value: serde_json::Value = serde_json::from_str(&content).unwrap();
-    assert!(value["config"]["mcpServers"]
-        .as_object()
-        .unwrap()
-        .is_empty());
+    assert!(value["mcpServers"].as_object().unwrap().is_empty());
     assert_eq!(value["otherSetting"], 42);
 }
 

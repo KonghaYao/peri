@@ -97,26 +97,40 @@ fn cache_only_files_are_merged_without_changing_builtin_overlay() {
 }
 
 #[test]
-fn global_cache_setting_uses_nested_precedence_and_validates_shadowed_values() {
+fn global_cache_setting_uses_top_level_and_rejects_invalid_values() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.json");
-    std::fs::write(&path, r#"{"mcpCache":false,"config":{"mcpCache":true}}"#).unwrap();
-    assert_eq!(
-        super::load_global_config(&path).unwrap().mcp_cache,
-        Some(true)
-    );
-    std::fs::write(&path, r#"{"mcpCache":false,"config":{"mcpServers":{}}}"#).unwrap();
+    let path = directory.path().join(".mcp.json");
+    std::fs::write(
+        &path,
+        r#"{"mcpCache":false,"mcpServers":{"a":{"command":"echo"}}}"#,
+    )
+    .unwrap();
     assert_eq!(
         super::load_global_config(&path).unwrap().mcp_cache,
         Some(false)
     );
-    for content in [
-        r#"{"mcpCache":null,"config":{"mcpCache":false}}"#,
-        r#"{"mcpCache":true,"config":{"mcpCache":"false"}}"#,
-    ] {
+    // 旧 settings 形态的嵌套 config.mcpCache 不再参与解析。
+    std::fs::write(&path, r#"{"config":{"mcpCache":false}}"#).unwrap();
+    assert_eq!(super::load_global_config(&path).unwrap().mcp_cache, None);
+    for content in [r#"{"mcpCache":null}"#, r#"{"mcpCache":"false"}"#] {
         std::fs::write(&path, content).unwrap();
         assert!(super::load_global_config(&path).is_err());
     }
+    // 旧 settings 嵌套 config.mcpCache 即便非法也被忽略。
+    std::fs::write(&path, r#"{"mcpCache":true,"config":{"mcpCache":"false"}}"#).unwrap();
+    assert_eq!(
+        super::load_global_config(&path).unwrap().mcp_cache,
+        Some(true)
+    );
+    std::fs::write(
+        &path,
+        r#"{"mcpCache":true,"mcpServers":{"a":{"command":"echo"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        super::load_global_config(&path).unwrap().mcp_cache,
+        Some(true)
+    );
 }
 
 #[test]
@@ -172,12 +186,18 @@ fn cache_environment_is_applied_by_the_real_provider_in_isolated_processes() {
 #[ignore = "invoked in an isolated process by the environment source test"]
 fn cache_environment_process_probe() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.json");
+    let global_dir = directory.path().join("global");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    let path = global_dir.join("settings.json");
     let global = std::env::var("PERI_CACHE_TEST_GLOBAL")
         .unwrap()
         .parse::<bool>()
         .unwrap();
-    std::fs::write(&path, serde_json::json!({"mcpCache": global}).to_string()).unwrap();
+    std::fs::write(
+        global_dir.join(".mcp.json"),
+        serde_json::json!({"mcpCache": global}).to_string(),
+    )
+    .unwrap();
     std::fs::write(directory.path().join(".mcp.json"), r#"{"mcpCache":true}"#).unwrap();
     peri_config::io::set_global_config_path(Some(path));
     let environment = std::env::var("PERI_MCP_CACHE").unwrap();

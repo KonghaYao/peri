@@ -1,6 +1,6 @@
-//! 全局 `settings.json` 单项 MCP / mcpRegistries 写入事务（设计 §6）。
+//! 全局 `.mcp.json` 单项 MCP / `settings.json` `mcpRegistries` 写入事务。
 //!
-//! 只改目标全局条目与必要兼容结构；嵌套映射优先；顶层-only 在同事务整图迁移。
+//! MCP 只改 `.mcp.json` 顶层 `mcpServers`，保留其它顶层键与条目扩展字段。
 
 use std::collections::BTreeMap;
 
@@ -25,8 +25,8 @@ pub fn validate_global_mcp_instance_name(name: &str) -> Result<(), Configuration
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     {
         return Err(ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
-            domain: "config.mcpServers",
+            source_identity: SourceIdentity::GlobalMcpFile,
+            domain: "mcpServers",
             cause: Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("invalid MCP server name '{name}' (use ASCII alphanumeric, _ or -)"),
@@ -35,8 +35,8 @@ pub fn validate_global_mcp_instance_name(name: &str) -> Result<(), Configuration
     }
     if is_reserved_server_name_ignore_ascii_case(name) {
         return Err(ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
-            domain: "config.mcpServers",
+            source_identity: SourceIdentity::GlobalMcpFile,
+            domain: "mcpServers",
             cause: Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("MCP server name '{name}' is reserved"),
@@ -46,33 +46,20 @@ pub fn validate_global_mcp_instance_name(name: &str) -> Result<(), Configuration
     Ok(())
 }
 
-/// 全局 `mcpServers` 落盘布局（解析前两处候选均须合法）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GlobalMcpServersPresence {
-    /// 两处均无。
-    Absent,
-    /// 仅 `config.mcpServers`。
-    NestedOnly,
-    /// 仅顶层 `mcpServers`。
-    TopLevelOnly,
-    /// 两处均有；生效的是嵌套整图，顶层被遮蔽。
-    Dual,
-}
-
-/// 对全局 `config.mcpServers.<name>` 的单项变更。
+/// 对全局 `.mcp.json` `mcpServers.<name>` 的单项变更。
 #[derive(Debug, Clone)]
 pub enum GlobalMcpServerChange {
-    /// 新装：名称不得已存在于生效映射。
+    /// 新装：名称不得已存在 `mcpServers`。
     Install {
         name: String,
         config: McpServerConfig,
     },
-    /// 更新：名称必须已存在于生效映射。
+    /// 更新：名称必须已存在于 `mcpServers`。
     Update {
         name: String,
         config: McpServerConfig,
     },
-    /// 卸载：仅移除指定名称；嵌套被清空时保留空对象。
+    /// 卸载：仅移除指定名称；清空时保留空对象。
     Uninstall { name: String },
 }
 
@@ -87,14 +74,11 @@ impl GlobalMcpServerChange {
     }
 }
 
-/// 预览结果：展示路径迁移与遮蔽，不写盘。
+/// 预览结果：只包含目标名称与应用后的全局文档，不写盘。
 #[derive(Debug, Clone)]
 pub struct GlobalMcpServerPreview {
-    pub presence_before: GlobalMcpServersPresence,
-    pub migrates_top_level_to_nested: bool,
-    pub top_level_shadowed: bool,
     pub name: String,
-    /// 应用后的全局文档（pretty JSON），供调用方展示差异。
+    /// 应用后的全局 `.mcp.json` 文档（pretty JSON），供调用方展示差异。
     pub document: Value,
 }
 
@@ -114,43 +98,11 @@ pub enum McpRegistrySourceChange {
     Remove { alias: String },
 }
 
-/// 检查两处候选并返回布局；任一非法则停止。
-pub fn inspect_servers_presence(
-    document: &Value,
-) -> Result<GlobalMcpServersPresence, ConfigurationError> {
-    let nested = document
-        .get("config")
-        .and_then(|config| config.get("mcpServers"));
-    let top_level = document.get("mcpServers");
-    if let Some(value) = nested {
-        parse_servers_at(value, "config.mcpServers")?;
-    }
-    if let Some(value) = top_level {
-        parse_servers_at(value, "mcpServers")?;
-    }
-    Ok(match (nested.is_some(), top_level.is_some()) {
-        (false, false) => GlobalMcpServersPresence::Absent,
-        (true, false) => GlobalMcpServersPresence::NestedOnly,
-        (false, true) => GlobalMcpServersPresence::TopLevelOnly,
-        (true, true) => GlobalMcpServersPresence::Dual,
-    })
-}
-
-fn parse_servers_at(value: &Value, path: &'static str) -> Result<(), ConfigurationError> {
-    mcp::parse_servers(value)
-        .map(|_| ())
-        .map_err(|cause| ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
-            domain: path,
-            cause: Box::new(cause),
-        })
-}
-
 fn ensure_writable_server(config: &McpServerConfig) -> Result<(), ConfigurationError> {
     match &config.source {
         None | Some(ConfigSource::Global(_)) => Ok(()),
         Some(_) => Err(ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
+            source_identity: SourceIdentity::GlobalMcpFile,
             domain: "global MCP update cannot import non-global servers",
             cause: Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -195,79 +147,49 @@ fn ensure_config_object(
         })
 }
 
-fn ensure_nested_servers_object(
+/// 全局 MCP 写事务的 `.mcp.json` 顶层 `mcpServers` 对象。
+fn ensure_servers_object(
     document: &mut Value,
 ) -> Result<&mut Map<String, Value>, ConfigurationError> {
-    let config = ensure_config_object(document)?;
-    if !config.contains_key("mcpServers") {
-        config.insert("mcpServers".into(), json!({}));
-    }
-    config
-        .get_mut("mcpServers")
-        .and_then(Value::as_object_mut)
+    let root = document
+        .as_object_mut()
         .ok_or_else(|| ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
-            domain: "config.mcpServers",
+            source_identity: SourceIdentity::GlobalMcpFile,
+            domain: "mcpServers",
             cause: Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "config.mcpServers must be a JSON object",
+                "MCP config root must be a JSON object",
+            )),
+        })?;
+    if !root.contains_key("mcpServers") {
+        root.insert("mcpServers".into(), json!({}));
+    }
+    root.get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| ConfigurationError::InvalidInput {
+            source_identity: SourceIdentity::GlobalMcpFile,
+            domain: "mcpServers",
+            cause: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "mcpServers must be a JSON object",
             )),
         })
 }
 
-fn migrate_top_level_to_nested(document: &mut Value) -> Result<(), ConfigurationError> {
-    let top = document
-        .as_object_mut()
-        .ok_or_else(|| ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
-            domain: "settings root",
-            cause: Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "settings root must be a JSON object",
-            )),
-        })?
-        .remove("mcpServers")
-        .ok_or_else(|| ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
-            domain: "mcpServers",
-            cause: Box::new(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "top-level mcpServers missing during migration",
-            )),
-        })?;
-    parse_servers_at(&top, "mcpServers")?;
-    let config = ensure_config_object(document)?;
-    if config.contains_key("mcpServers") {
-        return Err(ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::GlobalFile,
-            domain: "config.mcpServers",
-            cause: Box::new(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "nested mcpServers appeared during top-level migration",
-            )),
-        });
-    }
-    config.insert("mcpServers".into(), top);
-    Ok(())
-}
-
-fn effective_server_names(document: &Value) -> Result<Vec<String>, ConfigurationError> {
-    let parsed = mcp::parse_global(document).map_err(|cause| ConfigurationError::InvalidInput {
-        source_identity: SourceIdentity::GlobalFile,
+fn parse_mcp_document(document: &Value) -> Result<mcp::McpConfigFile, ConfigurationError> {
+    mcp::parse_project(document).map_err(|cause| ConfigurationError::InvalidInput {
+        source_identity: SourceIdentity::GlobalMcpFile,
         domain: "mcpServers",
         cause: Box::new(cause),
-    })?;
-    let mut names: Vec<_> = parsed.mcp_servers.keys().cloned().collect();
-    names.sort();
-    Ok(names)
+    })
 }
 
-/// 在原始 JSON 树上应用单项服务器变更；成功后文档可通过 `parse_global`。
+/// 在 `.mcp.json` 原始 JSON 树上应用单项服务器变更；只改顶层 `mcpServers`。
 pub fn apply_server_change(
     document: &mut Value,
     change: &GlobalMcpServerChange,
 ) -> Result<GlobalMcpServerPreview, ConfigurationError> {
-    // 名称闸门先于任何树改写，避免拒绝时留下空 `config.mcpServers`。
+    // 名称闸门先于任何树改写，避免拒绝时留下空 `mcpServers`。
     match change {
         GlobalMcpServerChange::Install { name, .. }
         | GlobalMcpServerChange::Update { name, .. } => {
@@ -276,28 +198,15 @@ pub fn apply_server_change(
         GlobalMcpServerChange::Uninstall { .. } => {}
     }
 
-    let presence_before = inspect_servers_presence(document)?;
-    let migrates_top_level_to_nested = presence_before == GlobalMcpServersPresence::TopLevelOnly;
-    let top_level_shadowed = presence_before == GlobalMcpServersPresence::Dual;
-
-    if migrates_top_level_to_nested {
-        migrate_top_level_to_nested(document)?;
-    } else if presence_before == GlobalMcpServersPresence::Absent {
-        ensure_nested_servers_object(document)?;
-    } else if top_level_shadowed {
-        tracing::warn!(
-            target: "peri_config::mcp_global_write",
-            "top-level mcpServers is shadowed by config.mcpServers; Market write keeps the top-level map"
-        );
-    }
-
-    let names = effective_server_names(document)?;
+    let parsed = parse_mcp_document(document)?;
+    let mut names: Vec<_> = parsed.mcp_servers.keys().cloned().collect();
+    names.sort();
     match change {
         GlobalMcpServerChange::Install { name, config } => {
             if names.iter().any(|existing| existing == name) {
                 return Err(ConfigurationError::InvalidInput {
-                    source_identity: SourceIdentity::GlobalFile,
-                    domain: "config.mcpServers",
+                    source_identity: SourceIdentity::GlobalMcpFile,
+                    domain: "mcpServers",
                     cause: Box::new(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
                         format!("MCP server '{name}' already exists"),
@@ -305,13 +214,13 @@ pub fn apply_server_change(
                 });
             }
             let encoded = encode_server(config)?;
-            ensure_nested_servers_object(document)?.insert(name.clone(), encoded);
+            ensure_servers_object(document)?.insert(name.clone(), encoded);
         }
         GlobalMcpServerChange::Update { name, config } => {
             if !names.iter().any(|existing| existing == name) {
                 return Err(ConfigurationError::InvalidInput {
-                    source_identity: SourceIdentity::GlobalFile,
-                    domain: "config.mcpServers",
+                    source_identity: SourceIdentity::GlobalMcpFile,
+                    domain: "mcpServers",
                     cause: Box::new(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("MCP server '{name}' not found"),
@@ -319,35 +228,28 @@ pub fn apply_server_change(
                 });
             }
             let encoded = encode_server(config)?;
-            ensure_nested_servers_object(document)?.insert(name.clone(), encoded);
+            ensure_servers_object(document)?.insert(name.clone(), encoded);
         }
         GlobalMcpServerChange::Uninstall { name } => {
             if !names.iter().any(|existing| existing == name) {
                 return Err(ConfigurationError::InvalidInput {
-                    source_identity: SourceIdentity::GlobalFile,
-                    domain: "config.mcpServers",
+                    source_identity: SourceIdentity::GlobalMcpFile,
+                    domain: "mcpServers",
                     cause: Box::new(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("MCP server '{name}' not found"),
                     )),
                 });
             }
-            // 最后一个嵌套实例移除后保留空对象，防止被遮蔽的顶层意外恢复。
-            ensure_nested_servers_object(document)?.remove(name);
+            // 最后一个实例移除后保留空对象，保持 `.mcp.json` 结构稳定。
+            ensure_servers_object(document)?.remove(name);
         }
     }
 
-    // 写回前整图校验（双映射均存在时两者都查）。
-    mcp::parse_global(document).map_err(|cause| ConfigurationError::InvalidInput {
-        source_identity: SourceIdentity::GlobalFile,
-        domain: "mcpServers",
-        cause: Box::new(cause),
-    })?;
+    // 写回前整图校验。
+    parse_mcp_document(document)?;
 
     Ok(GlobalMcpServerPreview {
-        presence_before,
-        migrates_top_level_to_nested,
-        top_level_shadowed,
         name: change.name().to_owned(),
         document: document.clone(),
     })

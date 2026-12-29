@@ -471,7 +471,7 @@ fn print_install_preview(
     source: &ResolvedRegistrySource,
     plan: &InstallPlan,
     detail: &RegistryServerDetail,
-    preview: &peri_config::GlobalMcpServerPreview,
+    _preview: &peri_config::GlobalMcpServerPreview,
 ) -> Result<()> {
     println!("Install preview");
     println!("  local: {local}");
@@ -481,12 +481,6 @@ fn print_install_preview(
         detail.server.name, detail.server.version
     );
     println!("  lifecycle: {}", plan.lifecycle.as_str());
-    if preview.migrates_top_level_to_nested {
-        println!("  note: will migrate top-level mcpServers → config.mcpServers");
-    }
-    if preview.top_level_shadowed {
-        println!("  note: top-level mcpServers remains shadowed");
-    }
     println!(
         "  config:\n{}",
         serde_json::to_string_pretty(&redact_server_config(&plan.config))?
@@ -616,12 +610,9 @@ async fn update_one(
         name: local.to_string(),
         config: merged.clone(),
     };
-    let preview = ctx.preview_server(&change)?;
+    let _preview = ctx.preview_server(&change)?;
     println!("Update preview for `{local}`");
     println!("  {} → {}", prov.version, exact.server.version);
-    if preview.migrates_top_level_to_nested {
-        println!("  note: will migrate top-level mcpServers → nested");
-    }
     println!(
         "  config:\n{}",
         serde_json::to_string_pretty(&redact_server_config(&merged))?

@@ -102,6 +102,7 @@ impl ConfigurationSource for FakeSource {
             .keys()
             .filter(|scope| {
                 path == scope.global_settings
+                    || path == scope_global_mcp_path(scope)
                     || path == scope.cwd.join(".peri/settings.json")
                     || path == scope.cwd.join(".mcp.json")
             })
@@ -114,6 +115,8 @@ impl ConfigurationSource for FakeSource {
             let inputs = &state.inputs[scope];
             let current = if path == scope.global_settings {
                 &inputs.global
+            } else if path == scope_global_mcp_path(scope) {
+                &inputs.global_mcp
             } else if path == scope.cwd.join(".peri/settings.json") {
                 &inputs.workspace
             } else {
@@ -128,6 +131,8 @@ impl ConfigurationSource for FakeSource {
             let inputs = state.inputs.get_mut(scope).unwrap();
             let target = if path == scope.global_settings {
                 &mut inputs.global
+            } else if path == scope_global_mcp_path(scope) {
+                &mut inputs.global_mcp
             } else if path == scope.cwd.join(".peri/settings.json") {
                 &mut inputs.workspace
             } else {
@@ -142,6 +147,10 @@ impl ConfigurationSource for FakeSource {
     }
 }
 
+fn scope_global_mcp_path(scope: &ConfigurationScope) -> PathBuf {
+    crate::mcp::global_mcp_path(&scope.global_settings)
+}
+
 fn make_scope(root: &Path, cwd_name: &str) -> ConfigurationScope {
     ConfigurationScope::try_new(root.join(cwd_name), root.join("global/settings.json")).unwrap()
 }
@@ -151,8 +160,18 @@ fn make_inputs(
     workspace: Option<&str>,
     project: Option<&str>,
 ) -> ConfigurationInputs {
+    make_inputs_with_global_mcp(global, None, workspace, project)
+}
+
+fn make_inputs_with_global_mcp(
+    global: Option<&str>,
+    global_mcp: Option<&str>,
+    workspace: Option<&str>,
+    project: Option<&str>,
+) -> ConfigurationInputs {
     ConfigurationInputs {
         global: global.map(str::to_owned),
+        global_mcp: global_mcp.map(str::to_owned),
         workspace: workspace.map(str::to_owned),
         project: project.map(str::to_owned),
         environment: Default::default(),
@@ -302,7 +321,7 @@ fn cache_disabled_in_any_scope_wins() {
         ),
     ];
     for (global, project, environment_cache) in cases {
-        let mut inputs = make_inputs(global, None, project);
+        let mut inputs = make_inputs_with_global_mcp(None, global, None, project);
         inputs
             .environment
             .insert("PERI_MCP_CACHE".into(), environment_cache.into());
@@ -523,7 +542,7 @@ fn mcp_with_plugins_uses_frozen_sources_without_io() {
     let scope = make_scope(temp.path(), "project");
     let global = r#"{"mcpServers":{"global":{"command":"frozen-global"},"shared":{"command":"global-shared"}}}"#;
     let project = r#"{"mcpServers":{"project":{"command":"frozen-project"},"shared":{"command":"project-shared"}}}"#;
-    let mut inputs = make_inputs(Some(global), None, Some(project));
+    let mut inputs = make_inputs_with_global_mcp(None, Some(global), None, Some(project));
     inputs
         .environment
         .insert("PERI_MCP_CACHE".into(), "off".into());
@@ -541,6 +560,7 @@ fn mcp_with_plugins_uses_frozen_sources_without_io() {
     ]);
     source.mutate_inputs(&scope, |inputs| {
         inputs.global = Some("invalid-new-global".into());
+        inputs.global_mcp = Some("invalid-new-global-mcp".into());
         inputs.project = Some("invalid-new-project".into());
         inputs
             .environment
@@ -560,7 +580,7 @@ fn mcp_with_plugins_uses_frozen_sources_without_io() {
     );
     assert_eq!(
         projection.mcp_servers["global"].source,
-        Some(ConfigSource::Global(scope.global_settings.clone()))
+        Some(ConfigSource::Global(scope_global_mcp_path(&scope)))
     );
     assert_eq!(
         projection.mcp_servers["project"].command.as_deref(),
@@ -609,7 +629,7 @@ fn settings_update_preserves_root_siblings_and_schema() {
     let (_, _, content) = source.writes().pop().unwrap();
     let document: Value = serde_json::from_str(&content).unwrap();
     assert_eq!(document["$schema"], "https://example.test/schema");
-    assert_eq!(document["mcpServers"]["root"]["command"], "echo");
+    assert!(document.get("mcpServers").is_none());
     assert_eq!(document["langfuse"]["trace_sampling"], 0.4);
     assert_eq!(document["extension"]["keep"], true);
     assert_eq!(next.settings().config.active_alias, "haiku");
@@ -734,17 +754,37 @@ fn global_update_invalidates_other_scopes_sharing_global_settings() {
 }
 
 #[test]
-fn settings_update_preserves_nested_mcp_domain_when_request_only_has_provider() {
+fn global_settings_save_drops_legacy_mcp_keys() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
     let global = json!({
+        "mcpServers": {"top": {"command": "top-bin"}},
+        "mcpCache": false,
+        "extension": {"keep": true},
         "config": {
             "mcpServers": {"nested": {"command": "original"}},
-            "mcpCache": false
+            "mcpCache": false,
+            "mcpRegistries": {
+                "official": {
+                    "url": "https://registry.example.org",
+                    "disabled": true
+                }
+            }
         }
     });
-    let (source, system) = make_system(&scope, make_inputs(Some(&global.to_string()), None, None));
+    let global_mcp = r#"{"mcpServers":{"sibling":{"command":"sibling-bin"}},"mcpCache":true}"#;
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(Some(&global.to_string()), Some(global_mcp), None, None),
+    );
     let current = system.resolve(scope.clone()).unwrap();
+    assert_eq!(
+        current.mcp().mcp_servers["sibling"].command.as_deref(),
+        Some("sibling-bin")
+    );
+    assert!(!current.mcp().mcp_servers.contains_key("nested"));
+    assert_eq!(current.mcp().mcp_cache, Some(true));
+
     let request: PeriConfig = serde_json::from_value(json!({
         "config": {"providers": [{"id": "new", "type": "openai", "apiKey": "new-key"}]}
     }))
@@ -752,17 +792,23 @@ fn settings_update_preserves_nested_mcp_domain_when_request_only_has_provider() 
     let next = system.update(&scope, current.revision(), &request).unwrap();
     let writes = source.writes();
     assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, scope.global_settings);
     let document: Value = serde_json::from_str(&writes[0].2).unwrap();
+    assert!(document.get("mcpServers").is_none());
+    assert!(document.get("mcpCache").is_none());
+    assert!(document["config"].get("mcpServers").is_none());
+    assert!(document["config"].get("mcpCache").is_none());
     assert_eq!(
-        document["config"]["mcpServers"],
-        global["config"]["mcpServers"]
+        document["config"]["mcpRegistries"]["official"]["disabled"],
+        true
     );
-    assert_eq!(document["config"]["mcpCache"], false);
+    assert_eq!(document["extension"]["keep"], true);
+    assert_eq!(document["config"]["providers"][0]["id"], "new");
     assert_eq!(
-        next.mcp().mcp_servers["nested"].command.as_deref(),
-        Some("original")
+        next.mcp().mcp_servers["sibling"].command.as_deref(),
+        Some("sibling-bin")
     );
-    assert_eq!(next.mcp().mcp_cache, Some(false));
+    assert_eq!(next.mcp().mcp_cache, Some(true));
     assert_eq!(next.settings().config.providers[0].id, "new");
 }
 
@@ -808,9 +854,15 @@ fn workspace_settings_update_cannot_import_global_mcp_fields_or_credentials() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
     let global = r#"{"config":{"providers":[{"id":"global","type":"openai","apiKey":"global-provider-secret"}],"mcpServers":{"global":{"command":"global-command","env":{"TOKEN":"global-mcp-secret"}}},"mcpCache":false}}"#;
+    let global_mcp = r#"{"mcpServers":{"global":{"command":"global-command","env":{"TOKEN":"global-mcp-secret"}}},"mcpCache":false}"#;
     let (source, system) = make_system(
         &scope,
-        make_inputs(Some(global), Some(r#"{"config":{}}"#), None),
+        make_inputs_with_global_mcp(
+            Some(global),
+            Some(global_mcp),
+            Some(r#"{"config":{}}"#),
+            None,
+        ),
     );
     let current = system.resolve(scope.clone()).unwrap();
     let mut request = current.settings().clone();

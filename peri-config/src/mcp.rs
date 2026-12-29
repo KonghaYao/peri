@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::path::PathBuf;
 
 use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -98,19 +100,10 @@ pub enum McpConfigError {
     InvalidCacheEnvironment,
 }
 
-pub fn parse_global(value: &Value) -> Result<McpConfigFile, McpConfigError> {
-    let nested = value.get("config");
-    let nested_servers = nested
-        .and_then(|config| config.get("mcpServers"))
-        .map(parse_servers)
-        .transpose()?;
-    let top_level_servers = value.get("mcpServers").map(parse_servers).transpose()?;
-    let nested_cache = parse_cache_setting(nested)?;
-    let top_level_cache = parse_cache_setting(Some(value))?;
-    Ok(McpConfigFile {
-        mcp_servers: nested_servers.or(top_level_servers).unwrap_or_default(),
-        mcp_cache: nested_cache.or(top_level_cache),
-    })
+/// 全局 MCP 配置文件：与全局 settings 同目录的 `.mcp.json`。
+#[must_use]
+pub fn global_mcp_path(global_settings: &Path) -> PathBuf {
+    global_settings.with_file_name(".mcp.json")
 }
 
 pub fn parse_project(value: &Value) -> Result<McpConfigFile, McpConfigError> {
@@ -119,13 +112,6 @@ pub fn parse_project(value: &Value) -> Result<McpConfigFile, McpConfigError> {
 
 pub fn parse_servers(value: &Value) -> Result<HashMap<String, McpServerConfig>, McpConfigError> {
     serde_json::from_value(value.clone()).map_err(McpConfigError::InvalidConfig)
-}
-
-fn parse_cache_setting(container: Option<&Value>) -> Result<Option<bool>, McpConfigError> {
-    container
-        .and_then(|value| value.get("mcpCache"))
-        .map(|value| serde_json::from_value(value.clone()).map_err(McpConfigError::InvalidConfig))
-        .transpose()
 }
 
 pub fn parse_environment(value: Option<&str>) -> Result<Option<bool>, McpConfigError> {
@@ -202,7 +188,7 @@ pub fn resolve(
     plugins: &HashMap<String, McpServerConfig>,
     environment: &BTreeMap<String, String>,
 ) -> Result<McpConfigFile, McpConfigError> {
-    let global = parse_global(raw_global)?;
+    let global = parse_project(raw_global)?;
     let project = parse_project(raw_project)?;
     resolve_from_files(&global, &project, plugins, environment)
 }

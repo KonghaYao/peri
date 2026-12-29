@@ -49,41 +49,22 @@ fn test_system_mcp_project_rejects_tools_without_true() {
 
 #[test]
 fn test_system_mcp_global_rejects_invalid_maps() {
-    // nested / top-level 各自非法都必须失败，而不是 Ok(empty)。
-    let nested_invalid = r#"{"config":{"mcpServers":{"sys":{"system_mcp_tools":["a"]}}}}"#;
-    let top_level_invalid = r#"{"mcpServers":{"sys":{"system_mcp_tools":["a"]}}}"#;
-    for content in [nested_invalid, top_level_invalid] {
-        let dir = tempfile::tempdir().unwrap();
-        let settings_path = dir.path().join("settings.json");
-        std::fs::write(&settings_path, content).unwrap();
-
-        let error =
-            crate::mcp::config::load_global_config(&settings_path).expect_err("非法 map 必须失败");
-        assert_parse_error(error, &settings_path);
-    }
-
-    // 双 map：nested 合法 + top-level 非法——备用 map 也要被拒绝，
-    // 不能因为选择的是 nested 就让非法 top-level 静默通过。
+    // `.mcp.json` 顶层 mcpServers 非法 map 必须失败。
+    let invalid = r#"{"mcpServers":{"sys":{"system_mcp_tools":["a"]}}}"#;
     let dir = tempfile::tempdir().unwrap();
-    let settings_path = dir.path().join("settings.json");
-    std::fs::write(
-        &settings_path,
-        r#"{"config":{"mcpServers":{"ok":{"command":"npx"}}},"mcpServers":{"sys":{"system_mcp_tools":[]}}}"#,
-    )
-    .unwrap();
-    let error =
-        crate::mcp::config::load_global_config(&settings_path).expect_err("非法备用 map 必须失败");
-    assert_parse_error(error, &settings_path);
+    let mcp_path = dir.path().join(".mcp.json");
+    std::fs::write(&mcp_path, invalid).unwrap();
+    let error = crate::mcp::config::load_global_config(&mcp_path).expect_err("非法 map 必须失败");
+    assert_parse_error(error, &mcp_path);
 
-    // 双 map 均合法：仍按 nested > top-level 选择。
+    // 旧 settings 嵌套形态（config.mcpServers）不再参与解析：不报错也不生效。
     std::fs::write(
-        &settings_path,
-        r#"{"config":{"mcpServers":{"chosen":{"command":"npx"}}},"mcpServers":{"fallback":{"command":"uvx"}}}"#,
+        &mcp_path,
+        r#"{"config":{"mcpServers":{"sys":{"system_mcp_tools":["a"]}}}}"#,
     )
     .unwrap();
-    let config = crate::mcp::config::load_global_config(&settings_path).unwrap();
-    assert_eq!(config.mcp_servers.len(), 1);
-    assert!(config.mcp_servers.contains_key("chosen"));
+    let config = crate::mcp::config::load_global_config(&mcp_path).unwrap();
+    assert!(config.mcp_servers.is_empty());
 }
 
 #[test]
@@ -466,26 +447,16 @@ fn test_system_mcp_disabled_write_rejects_invalid_input() {
         assert_parse_error(error, &project_path);
         assert_eq!(std::fs::read_to_string(&project_path).unwrap(), invalid);
 
-        // 全局 nested 非法
+        // 全局 `.mcp.json` 非法
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
         let global_path = super::missing_global_path(dir.path());
-        let invalid =
-            r#"{"config":{"mcpServers":{"sys":{"system_mcp_tools":[]}}},"otherSetting":42}"#;
+        let invalid = r#"{"mcpServers":{"sys":{"system_mcp":false,"system_mcp_tools":["a"]}},"otherSetting":42}"#;
         std::fs::write(&global_path, invalid).unwrap();
         let error =
             crate::mcp::config::set_server_disabled_with_paths(&cwd, &global_path, "sys", disabled)
-                .expect_err("全局 nested 非法配置必须拒绝写盘");
-        assert_parse_error(error, &global_path);
-        assert_eq!(std::fs::read_to_string(&global_path).unwrap(), invalid);
-
-        // 全局 top-level 非法
-        let invalid = r#"{"mcpServers":{"sys":{"system_mcp":false,"system_mcp_tools":["a"]}}}"#;
-        std::fs::write(&global_path, invalid).unwrap();
-        let error =
-            crate::mcp::config::set_server_disabled_with_paths(&cwd, &global_path, "sys", disabled)
-                .expect_err("全局 top-level 非法配置必须拒绝写盘");
+                .expect_err("全局非法配置必须拒绝写盘");
         assert_parse_error(error, &global_path);
         assert_eq!(std::fs::read_to_string(&global_path).unwrap(), invalid);
     }
@@ -525,23 +496,11 @@ fn test_system_mcp_remove_rejects_invalid_input() {
         sibling_invalid
     );
 
-    // 全局 nested / top-level
+    // 全局 `.mcp.json`
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let global_path = super::missing_global_path(dir.path());
-    let nested_invalid =
-        r#"{"config":{"mcpServers":{"victim":{"command":"npx"},"sys":{"system_mcp_tools":[]}}}}"#;
-    std::fs::write(&global_path, nested_invalid).unwrap();
-    let error =
-        crate::mcp::config::remove_server_from_config_with_paths(&cwd, &global_path, "victim")
-            .expect_err("全局 nested 非法必须拒绝");
-    assert_parse_error(error, &global_path);
-    assert_eq!(
-        std::fs::read_to_string(&global_path).unwrap(),
-        nested_invalid
-    );
-
     let top_level_invalid =
         r#"{"mcpServers":{"victim":{"command":"npx"},"sys":{"system_mcp_tools":[]}}}"#;
     std::fs::write(&global_path, top_level_invalid).unwrap();
@@ -563,18 +522,18 @@ fn test_system_mcp_write_preserves_remaining_tools() {
     let global_path = super::missing_global_path(dir.path());
     std::fs::write(
         &global_path,
-        r#"{"config":{"mcpServers":{
+        r#"{"mcpServers":{
             "sys":{"command":"echo","system_mcp":true,"system_mcp_tools":["z","a","z"]},
             "plain":{"command":"npx"}
-        }},"otherSetting":42}"#,
+        },"otherSetting":42}"#,
     )
     .unwrap();
 
-    // 删除普通 server：其余 System 数组顺序与值不变，其它 settings 字段仍在。
+    // 删除普通 server：其余 System 数组顺序与值不变，其它顶层字段仍在。
     crate::mcp::config::remove_server_from_config_with_paths(&cwd, &global_path, "plain").unwrap();
     let value: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&global_path).unwrap()).unwrap();
-    assert!(value["config"]["mcpServers"].get("plain").is_none());
+    assert!(value["mcpServers"].get("plain").is_none());
     assert_eq!(value["otherSetting"], 42);
     let reloaded = crate::mcp::config::load_global_config(&global_path).unwrap();
     assert_eq!(

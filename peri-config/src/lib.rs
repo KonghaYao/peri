@@ -5,6 +5,7 @@ pub mod io;
 pub mod mcp;
 pub mod mcp_capabilities;
 pub mod mcp_global_write;
+pub mod mcp_redact;
 pub mod mcp_registries;
 pub mod observability;
 pub mod provider;
@@ -16,7 +17,7 @@ pub mod ui;
 
 pub use mcp_global_write::{
     validate_global_mcp_instance_name, GlobalMcpServerChange, GlobalMcpServerPreview,
-    GlobalMcpServersPresence, McpRegistrySourceChange,
+    McpRegistrySourceChange,
 };
 pub use mcp_registries::{
     default_mcp_registries, effective_mcp_registries, is_builtin_registry_alias,

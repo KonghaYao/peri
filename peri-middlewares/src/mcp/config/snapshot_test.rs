@@ -18,7 +18,7 @@ fn snapshot_for(
     ConfigurationSnapshot::resolve(
         scope,
         ConfigurationInputs {
-            global: Some(global.to_string()),
+            global_mcp: Some(global.to_string()),
             project: Some(project.to_string()),
             environment: environment.into_iter().collect(),
             ..Default::default()
