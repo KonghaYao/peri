@@ -114,7 +114,16 @@ fn port_out_of_range_is_rejected() {
 
 #[test]
 fn alias_and_key_reject_unsafe_tokens() {
-    for alias in ["bad alias", "*", "path/name", "bad?name", "bad!name"] {
+    for alias in [
+        "bad alias",
+        "*",
+        "path/name",
+        "bad?name",
+        "bad!name",
+        "a;b",
+        "a=b",
+        "a%b",
+    ] {
         let error = Cli::try_parse_from(["peri", "ssh", "kk@host", "--alias", alias])
             .err()
             .expect("unsafe alias must be rejected");
@@ -162,18 +171,36 @@ fn ssh_config_identity_file_is_quoted_when_needed() {
     use std::path::Path;
 
     assert_eq!(
-        super::ssh_config_value(Path::new("/home/alice/.ssh/id_ed25519_kk"))
+        super::ssh_config_identity_file(Path::new("/home/alice/.ssh/id_ed25519_kk"))
             .expect("plain path must serialize"),
         "/home/alice/.ssh/id_ed25519_kk"
     );
     assert_eq!(
-        super::ssh_config_value(Path::new("/home/Example User/.ssh/key"))
+        super::ssh_config_identity_file(Path::new("/home/Example User/.ssh/key"))
             .expect("path with spaces must serialize"),
         "\"/home/Example User/.ssh/key\""
     );
     assert_eq!(
-        super::ssh_config_value(Path::new("/tmp/a\"b\\c/key")).expect("quoted path must serialize"),
+        super::ssh_config_identity_file(Path::new("/tmp/a\"b\\c/key"))
+            .expect("quoted path must serialize"),
         "\"/tmp/a\\\"b\\\\c/key\""
+    );
+    assert_eq!(
+        super::ssh_config_identity_file(Path::new("/home/%h/.ssh/key"))
+            .expect("percent must be escaped"),
+        "/home/%%h/.ssh/key"
+    );
+    assert!(
+        super::ssh_config_identity_file(Path::new("/home/${HOME}/.ssh/key")).is_err(),
+        "environment expansion must be rejected"
+    );
+    assert_eq!(
+        super::ssh_config_value("主机名", "fe80::1%lo").expect("hostname token must be escaped"),
+        "fe80::1%%lo"
+    );
+    assert_eq!(
+        super::ssh_config_value("用户名", "a%b").expect("user token must be escaped"),
+        "a%%b"
     );
 }
 
@@ -384,6 +411,56 @@ exit 0"#,
             config.contains(&format!("    IdentityFile \"{}\"\n", key_path.display())),
             "{config}"
         );
+    }
+
+    #[test]
+    fn setup_escapes_hostname_and_user_tokens() {
+        let fixture = Fixture::new();
+        let target = parse_target("deploy@fe80::1%lo").expect("valid target");
+        let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
+            .expect("options must resolve");
+        let outcome = fixture.run(&options).expect("setup must succeed");
+
+        assert!(outcome.verified);
+        let config = fs::read_to_string(fixture.ssh_dir().join("config")).expect("written config");
+        assert!(config.contains("    HostName fe80::1%%lo\n"), "{config}");
+        assert!(config.contains("    User deploy\n"), "{config}");
+        let log = fixture.log();
+        assert!(log.contains("[deploy@fe80::1%lo]"), "{log}");
+    }
+
+    #[test]
+    fn setup_rejects_environment_expansion_in_home_before_any_change() {
+        let fixture = Fixture::with_home_name("${HOME}");
+        let options = resolved(22, None, None);
+        let error = fixture
+            .run(&options)
+            .expect_err("environment expansion in identity path must fail");
+        assert!(format!("{error:#}").contains("环境变量"), "{error:#}");
+        assert!(!fixture.ssh_dir().exists());
+        assert_eq!(fixture.log(), "");
+    }
+
+    #[test]
+    fn setup_refuses_generation_when_only_public_key_exists() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create existing ssh dir");
+        let pub_path = ssh_dir.join("id_ed25519_kk.pub");
+        fs::write(&pub_path, "EXISTING PUB\n").expect("write orphan public key");
+
+        let options = resolved(22, None, None);
+        let error = fixture
+            .run(&options)
+            .expect_err("orphan public key must stop generation");
+        assert!(format!("{error:#}").contains("私钥缺失"), "{error:#}");
+        assert_eq!(
+            fs::read_to_string(&pub_path).expect("preserved public key"),
+            "EXISTING PUB\n"
+        );
+        assert!(!ssh_dir.join("id_ed25519_kk").exists());
+        assert!(!ssh_dir.join("config").exists());
+        assert!(!fixture.log().contains("ssh-keygen"), "{}", fixture.log());
     }
 
     #[test]

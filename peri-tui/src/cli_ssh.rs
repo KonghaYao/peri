@@ -151,12 +151,14 @@ fn validate_token(label: &str, value: &str) -> std::result::Result<(), String> {
 
 fn validate_alias(value: &str) -> std::result::Result<(), String> {
     validate_token("别名", value)?;
-    // Host 行是 OpenSSH 模式语法；别名必须是字面值，且不能注入路径或注释字符。
-    if value
+    // Host 行是 OpenSSH 模式语法，且别名会作为 ssh 目标；只允许主机名字符。
+    if !value
         .chars()
-        .any(|ch| matches!(ch, '*' | '?' | '!' | ',' | '/' | '\\' | '#' | '"' | '\''))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+'))
     {
-        return Err(format!("别名不能包含 SSH 模式或路径字符: {value:?}"));
+        return Err(format!(
+            "别名只能包含 ASCII 字母、数字、'.'、'_'、'-' 或 '+': {value:?}"
+        ));
     }
     Ok(())
 }
@@ -228,7 +230,9 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     let pub_path = ssh_dir.join(format!("{}.pub", options.key_name));
     let config_path = ssh_dir.join("config");
     let address = options.target.address();
-    let identity_file = ssh_config_value(&key_path)?;
+    let identity_file = ssh_config_identity_file(&key_path)?;
+    let host_name = ssh_config_value("主机名", &options.target.host)?;
+    let user = ssh_config_value("用户名", &options.target.user)?;
 
     println!("==> 目标: {address}:{}", options.port);
     println!("==> 别名: {}", options.alias);
@@ -243,6 +247,11 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     if key_path.exists() {
         println!("    已存在: {}，跳过生成", key_path.display());
     } else {
+        ensure!(
+            !pub_path.exists(),
+            "公钥文件已存在但私钥缺失: {}，请先确认或移除该公钥",
+            pub_path.display()
+        );
         let status = command("ssh-keygen", path)
             .args(["-t", "ed25519", "-f"])
             .arg(&key_path)
@@ -297,7 +306,7 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     } else {
         let block = format!(
             "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
-            options.alias, options.target.host, options.target.user, options.port, identity_file,
+            options.alias, host_name, user, options.port, identity_file,
         );
         config
             .write_all(block.as_bytes())
@@ -333,22 +342,21 @@ fn exit_label(status: ExitStatus) -> String {
         .map_or_else(|| "信号终止".to_owned(), |code| code.to_string())
 }
 
-fn ssh_config_value(path: &Path) -> Result<String> {
-    let text = path
-        .to_str()
-        .with_context(|| format!("密钥路径不是有效 UTF-8: {}", path.display()))?;
-    if text.chars().any(char::is_control) {
-        bail!("密钥路径包含控制字符，无法写入 ~/.ssh/config");
+fn ssh_config_value(label: &str, value: &str) -> Result<String> {
+    if value.chars().any(char::is_control) {
+        bail!("{label}包含控制字符，无法写入 ~/.ssh/config");
     }
-    let needs_quotes = text
+    // OpenSSH 会在 HostName/User/IdentityFile 等值中展开 % 标记；字面量需要写成 %%。
+    let escaped = value.replace('%', "%%");
+    let needs_quotes = escaped
         .chars()
         .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\' | '#'));
     if !needs_quotes {
-        return Ok(text.to_owned());
+        return Ok(escaped);
     }
-    let mut quoted = String::with_capacity(text.len() + 2);
+    let mut quoted = String::with_capacity(escaped.len() + 2);
     quoted.push('"');
-    for ch in text.chars() {
+    for ch in escaped.chars() {
         if matches!(ch, '"' | '\\') {
             quoted.push('\\');
         }
@@ -356,6 +364,16 @@ fn ssh_config_value(path: &Path) -> Result<String> {
     }
     quoted.push('"');
     Ok(quoted)
+}
+
+fn ssh_config_identity_file(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .with_context(|| format!("密钥路径不是有效 UTF-8: {}", path.display()))?;
+    if text.contains("${") {
+        bail!("密钥路径包含 OpenSSH 环境变量表达式（${{...}}），无法写入 ~/.ssh/config");
+    }
+    ssh_config_value("密钥路径", text)
 }
 
 fn has_host_alias(config: &str, alias: &str) -> bool {
