@@ -168,6 +168,14 @@ fn default_alias_rejects_ssh_pattern_syntax() {
 }
 
 #[test]
+fn ssh_g_hostname_comparison_handles_ipv6_zone() {
+    assert!(super::hostname_matches("fe80::1%lo", "fe80::1"));
+    assert!(super::hostname_matches("fe80::1%lo", "fe80::1%lo"));
+    assert!(!super::hostname_matches("10.0.0.1%lo", "10.0.0.1"));
+    assert!(!super::hostname_matches("fe80::1%lo", "fe80::2"));
+}
+
+#[test]
 fn ssh_config_identity_file_is_quoted_when_needed() {
     use std::path::Path;
 
@@ -278,7 +286,7 @@ mod fake_commands {
             };
             fixture.install_keygen();
             fixture.install_exit("ssh-copy-id", 0);
-            fixture.install_exit("ssh", 0);
+            fixture.install_ssh();
             fixture
         }
 
@@ -306,6 +314,44 @@ exit 0"#,
             );
         }
 
+        fn install_ssh(&self) {
+            self.install_script(
+                "ssh",
+                r#"if [ "${1:-}" = "-G" ]; then
+  if [ -f "$HOME/.fake_ssh_g_exit" ]; then
+    IFS= read -r code < "$HOME/.fake_ssh_g_exit"
+    exit "$code"
+  fi
+  if [ -f "$HOME/.fake_ssh_g_output" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done < "$HOME/.fake_ssh_g_output"
+  fi
+  exit 0
+fi
+if [ -f "$HOME/.fake_ssh_probe_exit" ]; then
+  IFS= read -r code < "$HOME/.fake_ssh_probe_exit"
+  exit "$code"
+fi
+exit 0"#,
+            );
+        }
+
+        fn set_ssh_g_output(&self, output: &str) {
+            fs::write(self.home.join(".fake_ssh_g_output"), output)
+                .expect("write fake ssh -G output");
+        }
+
+        fn set_ssh_g_exit(&self, code: i32) {
+            fs::write(self.home.join(".fake_ssh_g_exit"), format!("{code}\n"))
+                .expect("write fake ssh -G exit code");
+        }
+
+        fn set_probe_exit(&self, code: i32) {
+            fs::write(self.home.join(".fake_ssh_probe_exit"), format!("{code}\n"))
+                .expect("write fake ssh probe exit code");
+        }
+
         fn install_script(&self, name: &str, body: &str) {
             let log_path = self.bin.join("invocations.log");
             let log = shell_quote(&log_path.to_string_lossy());
@@ -323,6 +369,17 @@ exit 0"#,
         }
 
         fn run(&self, options: &Options) -> anyhow::Result<SetupOutcome> {
+            let output_path = self.home.join(".fake_ssh_g_output");
+            if !output_path.exists() {
+                fs::write(
+                    &output_path,
+                    format!(
+                        "hostname {}\nuser {}\nport {}\n",
+                        options.target.host, options.target.user, options.port
+                    ),
+                )
+                .expect("write default fake ssh -G output");
+            }
             setup(options, &self.home, Some(self.bin.as_os_str()))
         }
 
@@ -399,9 +456,45 @@ exit 0"#,
             "{log}"
         );
         assert!(
+            log.contains("ssh [-G] [kk]"),
+            "ssh -G must run before probe: {log}"
+        );
+        assert!(
             log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [kk] [echo OK]"),
             "{log}"
         );
+        let g_at = log.find("ssh [-G] [kk]").expect("logged ssh -G");
+        let probe_at = log
+            .find("ssh [-o] [BatchMode=yes]")
+            .expect("logged ssh probe");
+        assert!(g_at < probe_at, "ssh -G must precede probe: {log}");
+    }
+
+    #[test]
+    fn setup_validates_alias_only_after_writing_config() {
+        let fixture = Fixture::new();
+        fixture.install_script(
+            "ssh",
+            r#"if [ "${1:-}" = "-G" ]; then
+  config="$HOME/.ssh/config"
+  [ -f "$config" ] || exit 9
+  found=0
+  while IFS= read -r line; do
+    [ "$line" = "Host kk" ] && found=1
+  done < "$config"
+  [ "$found" = 1 ] || exit 9
+  printf 'hostname 10.0.0.1\nuser kk\nport 22\n'
+  exit 0
+fi
+exit 0"#,
+        );
+        let options = resolved(22, None, None);
+        let outcome = fixture.run(&options).expect("setup must succeed");
+
+        assert!(outcome.verified);
+        let log = fixture.log();
+        assert!(log.contains("ssh [-G] [kk]"), "{log}");
+        assert!(log.contains("ssh [-o] [BatchMode=yes]"), "{log}");
     }
 
     #[test]
@@ -550,7 +643,7 @@ exit 0"#,
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("set key mode");
         fs::set_permissions(&pub_path, fs::Permissions::from_mode(0o600)).expect("set pub mode");
         let config_path = ssh_dir.join("config");
-        let original = "# keep\nHost kk\n    HostName keep.example\n";
+        let original = "# keep\nHost kk\n    HostName 10.0.0.1\n    User kk\n    Port 22\n";
         fs::write(&config_path, original).expect("write existing config");
 
         let options = resolved(22, None, None);
@@ -565,6 +658,7 @@ exit 0"#,
         let log = fixture.log();
         assert!(!log.contains("ssh-keygen"), "{log}");
         assert!(log.contains("ssh-copy-id"), "{log}");
+        assert!(log.contains("ssh [-G] [kk]"), "{log}");
         assert!(log.contains("ssh [-o] [BatchMode=yes]"), "{log}");
     }
 
@@ -631,7 +725,7 @@ exit 0"#,
     fn setup_reports_unverified_when_ssh_probe_fails() {
         let fixture = Fixture::new();
         let options = resolved(22, None, None);
-        fixture.install_exit("ssh", 255);
+        fixture.set_probe_exit(255);
 
         let outcome = fixture
             .run(&options)
@@ -639,9 +733,156 @@ exit 0"#,
         assert!(!outcome.verified);
         assert!(fixture.ssh_dir().join("config").is_file());
         let log = fixture.log();
+        assert!(log.contains("ssh [-G] [kk]"), "{log}");
         assert!(
             log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [kk] [echo OK]"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn setup_rejects_ssh_g_endpoint_conflicts_and_restores_config() {
+        for (output, field) in [
+            ("hostname other.example\nuser kk\nport 22\n", "HostName"),
+            ("hostname 10.0.0.1\nuser other\nport 22\n", "User"),
+            ("hostname 10.0.0.1\nuser kk\nport 2200\n", "Port"),
+        ] {
+            let fixture = Fixture::new();
+            fixture.set_ssh_g_output(output);
+            let options = resolved(22, None, None);
+            let error = fixture
+                .run(&options)
+                .expect_err("conflicting ssh -G resolution must fail");
+            let message = format!("{error:#}");
+            assert!(message.contains("不一致"), "{field}: {message}");
+            assert!(message.contains(field), "{field}: {message}");
+            assert!(message.contains("kk@10.0.0.1:22"), "{field}: {message}");
+
+            let log = fixture.log();
+            assert!(log.contains("ssh [-G] [kk]"), "{field}: {log}");
+            assert!(!log.contains("ssh [-o]"), "{field}: {log}");
+            assert!(
+                !fixture.ssh_dir().join("config").exists(),
+                "{field}: appended config must be rolled back"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_rejects_existing_host_config_conflict() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create existing ssh dir");
+        let config_path = ssh_dir.join("config");
+        let original = "# keep\nHost kk\n    HostName keep.example\n    User kk\n    Port 22\n";
+        fs::write(&config_path, original).expect("write existing config");
+        fixture.set_ssh_g_output("hostname keep.example\nuser kk\nport 22\n");
+
+        let options = resolved(22, None, None);
+        let error = fixture
+            .run(&options)
+            .expect_err("existing conflicting Host must be rejected");
+        let message = format!("{error:#}");
+        assert!(message.contains("keep.example"), "{message}");
+        assert!(message.contains("10.0.0.1"), "{message}");
+        assert!(message.contains("不一致"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("preserved config"),
+            original
+        );
+
+        let log = fixture.log();
+        assert!(log.contains("ssh [-G] [kk]"), "{log}");
+        assert!(!log.contains("ssh [-o]"), "{log}");
+    }
+
+    #[test]
+    fn setup_rejects_wildcard_conflict_and_restores_appended_config() {
+        let fixture = Fixture::new();
+        let ssh_dir = fixture.ssh_dir();
+        fs::create_dir_all(&ssh_dir).expect("create existing ssh dir");
+        let config_path = ssh_dir.join("config");
+        let original = "Host *\n    User alice\n    Port 2200\n";
+        fs::write(&config_path, original).expect("write existing config");
+        fixture.set_ssh_g_output("hostname 10.0.0.1\nuser alice\nport 2200\n");
+
+        let options = resolved(22, None, None);
+        let error = fixture
+            .run(&options)
+            .expect_err("wildcard rule conflict must be rejected");
+        let message = format!("{error:#}");
+        assert!(message.contains("alice"), "{message}");
+        assert!(message.contains("2200"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("preserved config"),
+            original
+        );
+
+        let log = fixture.log();
+        assert!(log.contains("ssh [-G] [kk]"), "{log}");
+        assert!(!log.contains("ssh [-o]"), "{log}");
+    }
+
+    #[test]
+    fn setup_reports_ssh_g_failure_and_restores_config() {
+        let fixture = Fixture::new();
+        fixture.set_ssh_g_exit(255);
+        let options = resolved(22, None, None);
+
+        let error = fixture
+            .run(&options)
+            .expect_err("ssh -G failure must fail setup");
+        let message = format!("{error:#}");
+        assert!(message.contains("ssh -G"), "{message}");
+        assert!(message.contains("255"), "{message}");
+        assert!(!fixture.ssh_dir().join("config").exists());
+        assert!(!fixture.log().contains("ssh [-o]"), "{}", fixture.log());
+    }
+
+    #[test]
+    fn setup_reports_missing_ssh_and_restores_config() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.bin.join("ssh")).expect("remove fake ssh");
+        let options = resolved(22, None, None);
+
+        let error = fixture
+            .run(&options)
+            .expect_err("missing ssh must fail setup");
+        let message = format!("{error:#}");
+        assert!(message.contains("无法运行 ssh -G"), "{message}");
+        assert!(!fixture.ssh_dir().join("config").exists());
+        let log = fixture.log();
+        assert!(log.contains("ssh-copy-id"), "{log}");
+        assert!(!log.contains("ssh [-o]"), "{log}");
+    }
+
+    #[test]
+    fn setup_rejects_malformed_ssh_g_output_and_restores_config() {
+        for output in [
+            "",
+            "hostname 10.0.0.1\nuser kk\n",
+            "hostname 10.0.0.1\nuser kk\nport 22\nuser other\n",
+            "hostname 10.0.0.1\nuser kk\nport nope\n",
+            "hostname\nuser kk\nport 22\n",
+            "hostname 10.0.0.1 extra\nuser kk\nport 22\n",
+            "hostname 10.0.0.1\nuser kk\nport 0\n",
+        ] {
+            let fixture = Fixture::new();
+            fixture.set_ssh_g_output(output);
+            let options = resolved(22, None, None);
+            let error = fixture
+                .run(&options)
+                .expect_err("malformed ssh -G output must fail setup");
+            let message = format!("{error:#}");
+            assert!(message.contains("ssh -G"), "{output:?}: {message}");
+            assert!(
+                !fixture.ssh_dir().join("config").exists(),
+                "{output:?}: appended config must be rolled back"
+            );
+            assert!(
+                !fixture.log().contains("ssh [-o]"),
+                "{output:?}: probe must not run"
+            );
+        }
     }
 }

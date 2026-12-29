@@ -57,6 +57,13 @@ pub(super) struct SetupOutcome {
     verified: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct EffectiveEndpoint {
+    hostname: String,
+    user: String,
+    port: u16,
+}
+
 impl SshArgs {
     fn resolve(self) -> Result<Options> {
         let SshArgs {
@@ -256,7 +263,7 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
             "公钥文件已存在但私钥缺失: {}，请先确认或移除该公钥",
             pub_path.display()
         );
-        let status = command("ssh-keygen", path)
+        let status = command("ssh-keygen", home, path)
             .args(["-t", "ed25519", "-f"])
             .arg(&key_path)
             .args(["-C", address.as_str(), "-N", ""])
@@ -275,7 +282,7 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
 
     println!("==> 3. 安装公钥到远程服务器");
     let port = options.port.to_string();
-    let status = command("ssh-copy-id", path)
+    let status = command("ssh-copy-id", home, path)
         .arg("-i")
         .arg(&pub_path)
         .arg("-p")
@@ -295,31 +302,47 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
             return Err(error).with_context(|| format!("无法读取 {}", config_path.display()));
         }
     };
-    let mut config = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&config_path)
-        .with_context(|| format!("无法创建或打开 {}", config_path.display()))?;
-    set_mode(&config_path, 0o600)
-        .with_context(|| format!("无法设置配置权限 {}", config_path.display()))?;
-    if existing
-        .as_deref()
-        .is_some_and(|content| has_host_alias(content, &options.alias))
-    {
-        println!("    已存在 Host {}，跳过", options.alias);
-    } else {
-        let block = format!(
-            "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
-            options.alias, host_name, user, options.port, identity_file,
-        );
-        config
-            .write_all(block.as_bytes())
-            .with_context(|| format!("无法写入 {}", config_path.display()))?;
-        println!("    已写入 Host {}", options.alias);
+    let wrote_block = {
+        let mut config = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&config_path)
+            .with_context(|| format!("无法创建或打开 {}", config_path.display()))?;
+        set_mode(&config_path, 0o600)
+            .with_context(|| format!("无法设置配置权限 {}", config_path.display()))?;
+        if existing
+            .as_deref()
+            .is_some_and(|content| has_host_alias(content, &options.alias))
+        {
+            println!("    已存在 Host {}，跳过", options.alias);
+            false
+        } else {
+            let block = format!(
+                "\nHost {}\n    HostName {}\n    User {}\n    Port {}\n    IdentityFile {}\n    IdentitiesOnly yes\n",
+                options.alias, host_name, user, options.port, identity_file,
+            );
+            config
+                .write_all(block.as_bytes())
+                .with_context(|| format!("无法写入 {}", config_path.display()))?;
+            println!("    已写入 Host {}", options.alias);
+            true
+        }
+    };
+
+    if let Err(error) = verify_alias_resolution(options, home, path) {
+        if wrote_block
+            && let Err(rollback_error) = restore_ssh_config(&config_path, existing.as_deref())
+        {
+            return Err(error.context(format!(
+                "回滚 {} 失败: {rollback_error}",
+                config_path.display()
+            )));
+        }
+        return Err(error);
     }
 
     println!("==> 5. 测试免密登录");
-    let verified = command("ssh", path)
+    let verified = command("ssh", home, path)
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
         .arg(&options.alias)
         .arg("echo OK")
@@ -332,8 +355,141 @@ fn setup(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<SetupOu
     Ok(SetupOutcome { verified })
 }
 
-fn command(program: &str, path: Option<&OsStr>) -> Command {
+fn verify_alias_resolution(options: &Options, home: &Path, path: Option<&OsStr>) -> Result<()> {
+    let output = command("ssh", home, path)
+        .arg("-G")
+        .arg(&options.alias)
+        .stdin(Stdio::null())
+        .output()
+        .context("无法运行 ssh -G 校验别名配置")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            bail!(
+                "ssh -G {} 失败（退出码 {}）",
+                options.alias,
+                exit_label(output.status)
+            );
+        }
+        bail!(
+            "ssh -G {} 失败（退出码 {}）: {}",
+            options.alias,
+            exit_label(output.status),
+            stderr
+        );
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .with_context(|| format!("ssh -G {} 输出不是有效 UTF-8", options.alias))?;
+    let effective = parse_ssh_g_resolution(&stdout)
+        .with_context(|| format!("无法解析 ssh -G {} 的输出", options.alias))?;
+    ensure_alias_matches(options, &effective)
+}
+
+fn parse_ssh_g_resolution(output: &str) -> Result<EffectiveEndpoint> {
+    let mut hostname = None;
+    let mut user = None;
+    let mut port = None;
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let key = key.to_ascii_lowercase();
+        if !matches!(key.as_str(), "hostname" | "user" | "port") {
+            continue;
+        }
+        let Some(value) = parts.next() else {
+            bail!("{key} 行缺少值");
+        };
+        if parts.next().is_some() {
+            bail!("{key} 行包含多余字段: {line:?}");
+        }
+        let slot = match key.as_str() {
+            "hostname" => &mut hostname,
+            "user" => &mut user,
+            "port" => &mut port,
+            _ => unreachable!("matched above"),
+        };
+        if slot.is_some() {
+            bail!("{key} 行重复");
+        }
+        *slot = Some(value.to_owned());
+    }
+    let hostname = hostname.context("缺少 hostname 行")?;
+    let user = user.context("缺少 user 行")?;
+    let port_text = port.context("缺少 port 行")?;
+    let port: u16 = port_text
+        .parse()
+        .with_context(|| format!("port 值无效: {port_text:?}"))?;
+    ensure!(port > 0, "port 值无效: 0");
+    Ok(EffectiveEndpoint {
+        hostname,
+        user,
+        port,
+    })
+}
+
+fn ensure_alias_matches(options: &Options, effective: &EffectiveEndpoint) -> Result<()> {
+    let mut mismatches = Vec::new();
+    if !hostname_matches(&options.target.host, &effective.hostname) {
+        mismatches.push(format!(
+            "HostName 解析为 {}（期望 {}）",
+            effective.hostname, options.target.host
+        ));
+    }
+    if effective.user != options.target.user {
+        mismatches.push(format!(
+            "User 解析为 {}（期望 {}）",
+            effective.user, options.target.user
+        ));
+    }
+    if effective.port != options.port {
+        mismatches.push(format!(
+            "Port 解析为 {}（期望 {}）",
+            effective.port, options.port
+        ));
+    }
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "别名 {:?} 实际解析为 {}@{}:{}，与请求的 {}@{}:{} 不一致（{}）；请更换不冲突的别名，或修正 ~/.ssh/config 中的已有配置",
+        options.alias,
+        effective.user,
+        effective.hostname,
+        effective.port,
+        options.target.user,
+        options.target.host,
+        options.port,
+        mismatches.join("，"),
+    )
+}
+
+fn hostname_matches(requested: &str, effective: &str) -> bool {
+    if requested == effective {
+        return true;
+    }
+    // OpenSSH 解析 IPv6 地址时会剥离 %zone 后缀，ssh -G 只能输出地址部分。
+    requested
+        .split_once('%')
+        .is_some_and(|(address, _)| address.contains(':') && address == effective)
+}
+
+fn restore_ssh_config(config_path: &Path, original: Option<&str>) -> io::Result<()> {
+    match original {
+        Some(content) => fs::write(config_path, content),
+        None => match fs::remove_file(config_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+fn command(program: &str, home: &Path, path: Option<&OsStr>) -> Command {
     let mut command = Command::new(program);
+    command.env("HOME", home);
     if let Some(path) = path {
         command.env("PATH", path);
     }

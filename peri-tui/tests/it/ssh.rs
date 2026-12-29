@@ -22,6 +22,24 @@ if [ -n "$key" ] && [ ! -f "$key" ]; then
 fi
 exit 0"#;
 
+const SSH_BODY: &str = r#"if [ "${1:-}" = "-G" ]; then
+  if [ -f "$HOME/.fake_ssh_g_exit" ]; then
+    IFS= read -r code < "$HOME/.fake_ssh_g_exit"
+    exit "$code"
+  fi
+  if [ -f "$HOME/.fake_ssh_g_output" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done < "$HOME/.fake_ssh_g_output"
+  fi
+  exit 0
+fi
+if [ -f "$HOME/.fake_ssh_probe_exit" ]; then
+  IFS= read -r code < "$HOME/.fake_ssh_probe_exit"
+  exit "$code"
+fi
+exit 0"#;
+
 struct Fixture {
     _temp: TempDir,
     home: PathBuf,
@@ -42,8 +60,23 @@ impl Fixture {
         };
         fixture.install("ssh-keygen", KEYGEN_BODY);
         fixture.install_exit("ssh-copy-id", 0);
-        fixture.install_exit("ssh", 0);
+        fixture.install("ssh", SSH_BODY);
+        fixture.set_ssh_g_output("hostname example.test\nuser deploy\nport 22\n");
         fixture
+    }
+
+    fn set_ssh_g_output(&self, output: &str) {
+        fs::write(self.home.join(".fake_ssh_g_output"), output).expect("write fake ssh -G output");
+    }
+
+    fn set_ssh_g_exit(&self, code: i32) {
+        fs::write(self.home.join(".fake_ssh_g_exit"), format!("{code}\n"))
+            .expect("write fake ssh -G exit code");
+    }
+
+    fn set_probe_exit(&self, code: i32) {
+        fs::write(self.home.join(".fake_ssh_probe_exit"), format!("{code}\n"))
+            .expect("write fake ssh probe exit code");
     }
 
     fn install(&self, name: &str, body: &str) {
@@ -104,6 +137,7 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn ssh_command_sets_up_key_config_and_verifies_login() {
     let fixture = Fixture::new();
+    fixture.set_ssh_g_output("hostname example.test\nuser deploy\nport 2222\n");
     let output = fixture.run(&[
         "deploy@example.test",
         "-p",
@@ -159,16 +193,22 @@ fn ssh_command_sets_up_key_config_and_verifies_login() {
     assert!(log.contains("[-N] []"), "{log}");
     assert!(log.contains("ssh-copy-id [-i]"), "{log}");
     assert!(log.contains("[-p] [2222] [deploy@example.test]"), "{log}");
+    assert!(log.contains("ssh [-G] [mybox]"), "{log}");
     assert!(
         log.contains("ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=5] [mybox] [echo OK]"),
         "{log}"
     );
+    let g_at = log.find("ssh [-G] [mybox]").expect("logged ssh -G");
+    let probe_at = log
+        .find("ssh [-o] [BatchMode=yes]")
+        .expect("logged ssh probe");
+    assert!(g_at < probe_at, "ssh -G must precede probe: {log}");
 }
 
 #[test]
 fn ssh_command_exits_nonzero_and_prints_hint_when_probe_fails() {
     let fixture = Fixture::new();
-    fixture.fail("ssh", 255);
+    fixture.set_probe_exit(255);
     let output = fixture.run(&["deploy@example.test", "--alias", "mybox"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -194,7 +234,97 @@ fn ssh_command_reports_copy_id_failure_and_skips_config() {
     assert!(stderr.contains('7'), "{stderr}");
     assert!(!fixture.home.join(".ssh/config").exists());
     assert!(fixture.home.join(".ssh/id_ed25519_deploy").is_file());
-    assert!(!fixture.log().contains("ssh [-o]"), "{}", fixture.log());
+    let log = fixture.log();
+    assert!(!log.contains("ssh [-G]"), "{log}");
+    assert!(!log.contains("ssh [-o]"), "{log}");
+}
+
+#[test]
+fn ssh_command_rejects_ssh_g_conflict_and_restores_config() {
+    let fixture = Fixture::new();
+    fixture.set_ssh_g_output("hostname old.example\nuser deploy\nport 22\n");
+    let output = fixture.run(&["deploy@example.test", "--alias", "mybox"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("不一致"), "{stderr}");
+    assert!(stderr.contains("old.example"), "{stderr}");
+    assert!(stderr.contains("example.test"), "{stderr}");
+    assert!(!fixture.home.join(".ssh/config").exists());
+    let log = fixture.log();
+    assert!(log.contains("ssh [-G] [mybox]"), "{log}");
+    assert!(!log.contains("ssh [-o]"), "{log}");
+}
+
+#[test]
+fn ssh_command_rejects_existing_host_conflict_without_modifying_config() {
+    let fixture = Fixture::new();
+    let ssh_dir = fixture.home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+    let config_path = ssh_dir.join("config");
+    let original = "# keep\nHost mybox\n    HostName keep.example\n";
+    fs::write(&config_path, original).expect("write existing config");
+    fixture.set_ssh_g_output("hostname keep.example\nuser deploy\nport 22\n");
+    let output = fixture.run(&["deploy@example.test", "--alias", "mybox"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("keep.example"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("preserved config"),
+        original
+    );
+    let log = fixture.log();
+    assert!(log.contains("ssh [-G] [mybox]"), "{log}");
+    assert!(!log.contains("ssh [-o]"), "{log}");
+}
+
+#[test]
+fn ssh_command_reports_malformed_ssh_g_output() {
+    let fixture = Fixture::new();
+    fixture.set_ssh_g_output("hostname example.test\nuser deploy\n");
+    let output = fixture.run(&["deploy@example.test", "--alias", "mybox"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("ssh -G"), "{stderr}");
+    assert!(stderr.contains("port"), "{stderr}");
+    assert!(!fixture.home.join(".ssh/config").exists());
+    let log = fixture.log();
+    assert!(log.contains("ssh [-G] [mybox]"), "{log}");
+    assert!(!log.contains("ssh [-o]"), "{log}");
+}
+
+#[test]
+fn ssh_command_reports_ssh_g_failure() {
+    let fixture = Fixture::new();
+    fixture.set_ssh_g_exit(255);
+    let output = fixture.run(&["deploy@example.test", "--alias", "mybox"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("ssh -G"), "{stderr}");
+    assert!(stderr.contains("255"), "{stderr}");
+    assert!(!fixture.home.join(".ssh/config").exists());
+    let log = fixture.log();
+    assert!(log.contains("ssh [-G] [mybox]"), "{log}");
+    assert!(!log.contains("ssh [-o]"), "{log}");
 }
 
 #[test]
