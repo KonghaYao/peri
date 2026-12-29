@@ -86,6 +86,7 @@ fn target_must_be_user_at_host() {
         "user@host@extra",
         "user @host",
         "user@ho st",
+        "a%b@host",
     ] {
         let error = Cli::try_parse_from(["peri", "ssh", target])
             .err()
@@ -199,8 +200,13 @@ fn ssh_config_identity_file_is_quoted_when_needed() {
         "fe80::1%%lo"
     );
     assert_eq!(
-        super::ssh_config_value("用户名", "a%b").expect("user token must be escaped"),
-        "a%%b"
+        super::ssh_config_value("用户名", "o'brien").expect("apostrophe must be quoted"),
+        "\"o'brien\""
+    );
+    assert_eq!(
+        super::ssh_config_identity_file(Path::new("/home/o'brien/.ssh/key"))
+            .expect("apostrophe in path must be quoted"),
+        "\"/home/o'brien/.ssh/key\""
     );
 }
 
@@ -427,6 +433,25 @@ exit 0"#,
         assert!(config.contains("    User deploy\n"), "{config}");
         let log = fixture.log();
         assert!(log.contains("[deploy@fe80::1%lo]"), "{log}");
+    }
+
+    #[test]
+    fn setup_quotes_apostrophe_user_in_config() {
+        let fixture = Fixture::new();
+        let target = parse_target("o'brien@example.com").expect("valid target");
+        let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
+            .expect("options must resolve");
+        let outcome = fixture.run(&options).expect("setup must succeed");
+
+        assert!(outcome.verified);
+        let config = fs::read_to_string(fixture.ssh_dir().join("config")).expect("written config");
+        assert!(config.contains("    User \"o'brien\"\n"), "{config}");
+        assert!(config.contains("    HostName example.com\n"), "{config}");
+        assert!(
+            fixture.log().contains("[o'brien@example.com]"),
+            "{}",
+            fixture.log()
+        );
     }
 
     #[test]

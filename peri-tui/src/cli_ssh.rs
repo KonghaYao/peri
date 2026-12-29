@@ -100,6 +100,10 @@ pub(super) fn parse_target(value: &str) -> std::result::Result<Target, String> {
         return Err("参数格式应为 user@host，例如 user@example.com".into());
     }
     validate_token("用户名", user)?;
+    // OpenSSH 10.0 起 User 会展开 %% 令牌，旧版不会；含 % 的用户名无法跨版本安全写入配置。
+    if user.contains('%') {
+        return Err("用户名不能包含 '%'：不同 OpenSSH 版本对 User 的百分号展开行为不一致".into());
+    }
     validate_token("主机名", host)?;
     Ok(Target {
         user: user.to_owned(),
@@ -350,7 +354,7 @@ fn ssh_config_value(label: &str, value: &str) -> Result<String> {
     let escaped = value.replace('%', "%%");
     let needs_quotes = escaped
         .chars()
-        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\' | '#'));
+        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '#'));
     if !needs_quotes {
         return Ok(escaped);
     }
