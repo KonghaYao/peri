@@ -261,6 +261,27 @@ fn ssh_command_rejects_ssh_g_conflict_and_restores_config() {
 }
 
 #[test]
+fn ssh_command_rejects_unverified_ipv6_zone() {
+    let fixture = Fixture::new();
+    fixture.set_ssh_g_output("hostname fe80::1\nuser deploy\nport 22\n");
+    let output = fixture.run(&["deploy@fe80::1%eth0", "--alias", "mybox"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("HostName"), "{stderr}");
+    assert!(stderr.contains("fe80::1%eth0"), "{stderr}");
+    assert!(stderr.contains("fe80::1"), "{stderr}");
+    assert!(!fixture.home.join(".ssh/config").exists());
+    let log = fixture.log();
+    assert!(log.contains("ssh [-G] [mybox]"), "{log}");
+    assert!(!log.contains("ssh [-o]"), "{log}");
+}
+
+#[test]
 fn ssh_command_rejects_existing_host_conflict_without_modifying_config() {
     let fixture = Fixture::new();
     let ssh_dir = fixture.home.join(".ssh");

@@ -432,7 +432,7 @@ fn parse_ssh_g_resolution(output: &str) -> Result<EffectiveEndpoint> {
 
 fn ensure_alias_matches(options: &Options, effective: &EffectiveEndpoint) -> Result<()> {
     let mut mismatches = Vec::new();
-    if !hostname_matches(&options.target.host, &effective.hostname) {
+    if effective.hostname != options.target.host {
         mismatches.push(format!(
             "HostName 解析为 {}（期望 {}）",
             effective.hostname, options.target.host
@@ -464,16 +464,6 @@ fn ensure_alias_matches(options: &Options, effective: &EffectiveEndpoint) -> Res
         options.port,
         mismatches.join("，"),
     )
-}
-
-fn hostname_matches(requested: &str, effective: &str) -> bool {
-    if requested == effective {
-        return true;
-    }
-    // OpenSSH 解析 IPv6 地址时会剥离 %zone 后缀，ssh -G 只能输出地址部分。
-    requested
-        .split_once('%')
-        .is_some_and(|(address, _)| address.contains(':') && address == effective)
 }
 
 fn restore_ssh_config(config_path: &Path, original: Option<&str>) -> io::Result<()> {

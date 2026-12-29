@@ -168,14 +168,6 @@ fn default_alias_rejects_ssh_pattern_syntax() {
 }
 
 #[test]
-fn ssh_g_hostname_comparison_handles_ipv6_zone() {
-    assert!(super::hostname_matches("fe80::1%lo", "fe80::1"));
-    assert!(super::hostname_matches("fe80::1%lo", "fe80::1%lo"));
-    assert!(!super::hostname_matches("10.0.0.1%lo", "10.0.0.1"));
-    assert!(!super::hostname_matches("fe80::1%lo", "fe80::2"));
-}
-
-#[test]
 fn ssh_config_identity_file_is_quoted_when_needed() {
     use std::path::Path;
 
@@ -766,6 +758,28 @@ exit 0"#,
                 "{field}: appended config must be rolled back"
             );
         }
+    }
+
+    #[test]
+    fn setup_rejects_unverified_ipv6_zone_and_restores_config() {
+        let fixture = Fixture::new();
+        let target = parse_target("deploy@fe80::1%eth0").expect("valid target");
+        let options = resolve_options(target, 22, Some("mybox".to_owned()), None)
+            .expect("options must resolve");
+        fixture.set_ssh_g_output("hostname fe80::1\nuser deploy\nport 22\n");
+
+        let error = fixture
+            .run(&options)
+            .expect_err("unverified IPv6 zone must be rejected");
+        let message = format!("{error:#}");
+        assert!(message.contains("HostName"), "{message}");
+        assert!(message.contains("fe80::1%eth0"), "{message}");
+        assert!(message.contains("fe80::1"), "{message}");
+        assert!(message.contains("不一致"), "{message}");
+        assert!(!fixture.ssh_dir().join("config").exists());
+        let log = fixture.log();
+        assert!(log.contains("ssh [-G] [mybox]"), "{log}");
+        assert!(!log.contains("ssh [-o]"), "{log}");
     }
 
     #[test]
