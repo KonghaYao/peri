@@ -308,9 +308,10 @@ fn resolve_alias_from_input(
             }
         };
         let (_, existing) = read_ssh_config(&config_path)?;
+        // 交互预检识别 Host 关键字的合法变体；显式 --alias 仍保持仅精确匹配的追加语义。
         if existing
             .as_deref()
-            .is_some_and(|content| has_host_alias(content, &options.alias))
+            .is_some_and(|content| declares_host_alias(content, &options.alias))
         {
             writeln!(
                 output,
@@ -836,6 +837,19 @@ fn has_host_alias(config: &str, alias: &str) -> bool {
             return false;
         };
         rest.chars().next().is_some_and(char::is_whitespace) && rest.trim_start() == alias
+    })
+}
+
+fn declares_host_alias(config: &str, alias: &str) -> bool {
+    config.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(keyword) = parts.next() else {
+            return false;
+        };
+        keyword.eq_ignore_ascii_case("host")
+            && parts
+                .take_while(|part| !part.starts_with('#'))
+                .any(|pattern| pattern == alias)
     })
 }
 

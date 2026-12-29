@@ -1,6 +1,6 @@
 use clap::Parser;
 
-use super::has_host_alias;
+use super::{declares_host_alias, has_host_alias};
 use crate::{Cli, Commands};
 
 #[test]
@@ -284,6 +284,21 @@ fn host_alias_match_is_exact() {
     assert!(!has_host_alias("Hostname kk\n", "kk"));
 }
 
+#[test]
+fn host_alias_detection_accepts_valid_directive_forms() {
+    assert!(declares_host_alias("host kk\n", "kk"));
+    assert!(declares_host_alias("  Host kk\n", "kk"));
+    assert!(declares_host_alias("Host\tkk\n", "kk"));
+    assert!(declares_host_alias("Host other kk\n", "kk"));
+    assert!(declares_host_alias("Host kk # comment\n", "kk"));
+    assert!(declares_host_alias("Host other\nHost kk\n", "kk"));
+    assert!(!declares_host_alias("Host kk-other\n", "kk"));
+    assert!(!declares_host_alias("Hostname kk\n", "kk"));
+    assert!(!declares_host_alias("# Host kk\n", "kk"));
+    assert!(!declares_host_alias("Host other # kk\n", "kk"));
+    assert!(!declares_host_alias("Host *\n", "kk"));
+}
+
 #[cfg(unix)]
 mod fake_commands {
     use std::fs;
@@ -352,10 +367,17 @@ exit 0"#,
         fn install_ssh(&self) {
             self.install_script(
                 "ssh",
-                r#"if [ "${1:-}" = "-F" ]; then
+                r#"config=""
+if [ "${1:-}" = "-F" ]; then
+  config="${2:-}"
   shift 2
 fi
 if [ "${1:-}" = "-G" ]; then
+  if [ -n "$config" ] && [ -f "$config" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done < "$config" > "$HOME/.fake_ssh_last_config"
+  fi
   alias=""
   for arg in "$@"; do alias="$arg"; done
   if [ -f "$HOME/.fake_ssh_g_exit" ]; then
@@ -418,6 +440,11 @@ exit 0"#,
 
         fn log(&self) -> String {
             fs::read_to_string(self.bin.join("invocations.log")).unwrap_or_default()
+        }
+
+        fn last_ssh_config(&self) -> String {
+            fs::read_to_string(self.home.join(".fake_ssh_last_config"))
+                .expect("fake ssh must capture -F config")
         }
 
         fn run(&self, options: &Options) -> anyhow::Result<SetupOutcome> {
@@ -1148,7 +1175,7 @@ exit 0"#,
         let ssh_dir = fixture.ssh_dir();
         fs::create_dir_all(&ssh_dir).expect("create ssh dir");
         let config_path = ssh_dir.join("config");
-        let original = "# keep\nHost taken\n    HostName other.example\n";
+        let original = "# keep\n  host taken # existing\n    HostName other.example\n";
         fs::write(&config_path, original).expect("write existing config");
         fixture.set_ssh_g_output("hostname 10.0.0.1\nuser kk\nport 22\n");
         fixture.set_ssh_g_output_for("conflict", "hostname old.example\nuser kk\nport 22\n");
@@ -1183,6 +1210,12 @@ exit 0"#,
             fs::read_to_string(&config_path).expect("preserved config"),
             original
         );
+        let captured = fixture.last_ssh_config();
+        assert!(captured.contains("Host mybox\n"), "{captured}");
+        assert!(captured.contains("HostName 10.0.0.1\n"), "{captured}");
+        assert!(captured.contains("User kk\n"), "{captured}");
+        assert!(captured.contains("Port 22\n"), "{captured}");
+        assert!(captured.contains("id_ed25519_mybox"), "{captured}");
     }
 
     #[test]

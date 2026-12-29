@@ -22,10 +22,17 @@ if [ -n "$key" ] && [ ! -f "$key" ]; then
 fi
 exit 0"#;
 
-const SSH_BODY: &str = r#"if [ "${1:-}" = "-F" ]; then
+const SSH_BODY: &str = r#"config=""
+if [ "${1:-}" = "-F" ]; then
+  config="${2:-}"
   shift 2
 fi
 if [ "${1:-}" = "-G" ]; then
+  if [ -n "$config" ] && [ -f "$config" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done < "$config" > "$HOME/.fake_ssh_last_config"
+  fi
   alias=""
   for arg in "$@"; do alias="$arg"; done
   if [ -f "$HOME/.fake_ssh_g_exit" ]; then
@@ -188,6 +195,11 @@ impl Fixture {
 
     fn log(&self) -> String {
         fs::read_to_string(self.bin.join("invocations.log")).unwrap_or_default()
+    }
+
+    fn last_ssh_config(&self) -> String {
+        fs::read_to_string(self.home.join(".fake_ssh_last_config"))
+            .expect("fake ssh must capture -F config")
     }
 }
 
@@ -516,6 +528,11 @@ fn ssh_command_prompts_for_alias_and_retries_invalid_input() {
         config.contains("Host mybox\n    HostName example.test\n    User deploy\n    Port 2222\n"),
         "{config}"
     );
+    let captured = fixture.last_ssh_config();
+    assert!(captured.contains("Host mybox\n"), "{captured}");
+    assert!(captured.contains("HostName example.test\n"), "{captured}");
+    assert!(captured.contains("User deploy\n"), "{captured}");
+    assert!(captured.contains("Port 2222\n"), "{captured}");
 
     let log = fixture.log();
     assert!(log.contains("id_ed25519_mybox"), "{log}");
@@ -534,7 +551,7 @@ fn ssh_command_reprompts_when_interactive_alias_conflicts() {
     let ssh_dir = fixture.home.join(".ssh");
     fs::create_dir_all(&ssh_dir).expect("create ssh dir");
     let config_path = ssh_dir.join("config");
-    let original = "# keep\nHost taken\n    HostName keep.example\n    User deploy\n    Port 22\n";
+    let original = "# keep\n  host taken # existing\n    HostName keep.example\n    User deploy\n    Port 22\n";
     fs::write(&config_path, original).expect("write existing config");
     fixture.set_ssh_g_output("hostname example.test\nuser deploy\nport 22\n");
     fixture.set_ssh_g_output_for("conflict", "hostname old.example\nuser deploy\nport 22\n");
@@ -556,6 +573,12 @@ fn ssh_command_reprompts_when_interactive_alias_conflicts() {
         !config.contains("Host taken\n    HostName example.test"),
         "{config}"
     );
+    let captured = fixture.last_ssh_config();
+    assert!(captured.starts_with(original), "{captured}");
+    assert!(captured.contains("Host mybox\n"), "{captured}");
+    assert!(captured.contains("HostName example.test\n"), "{captured}");
+    assert!(captured.contains("User deploy\n"), "{captured}");
+    assert!(captured.contains("Port 22\n"), "{captured}");
 
     let log = fixture.log();
     assert!(!log.contains("[-G] [taken]"), "{log}");
