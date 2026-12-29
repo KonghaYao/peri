@@ -6,6 +6,8 @@ use super::{
 };
 use crate::mcp::middleware::MCP_TOOL_USAGE_HINT;
 
+const EXPECTED_SELF_UPDATE_HINT: &str = r#"MCP 自助更新：可修改工作区 `.mcp.json` 或全局 `~/.peri/.mcp.json`（工作区覆盖全局），再用 ToolSearch 找到 deferred 工具 DiscoverMCP，调用 {"method":"update","params":{"server":"<name>"}} 刷新当前会话的该实例；未运行会直接启动，仅影响当前会话，失败保持失败态，修正后可重试。"#;
+
 pub(super) fn owned_discovery_pool() -> (crate::mcp::McpTaskOwner, Arc<McpClientPool>) {
     let (owner, spawner) = crate::mcp::McpTaskOwner::new();
     let mut pool = McpClientPool::new_empty();
@@ -49,6 +51,64 @@ pub(super) fn test_overview_empty_pool_returns_none() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     let mw = McpMiddleware::new(pool);
     assert!(mw.overview_text().is_none());
+}
+
+/// 每个启用 McpMiddleware 的会话都能发现自助更新路径与边界。
+#[test]
+pub(super) fn hint_mentions_paths_update_tool_and_limits() {
+    let (_mcp_owner, pool) = owned_discovery_pool();
+    pool.clients
+        .write()
+        .insert("github".to_string(), make_connected_handle("github", 1));
+    let mw = McpMiddleware::new(pool);
+    let text = mw.overview_text().expect("非空池应生成概览");
+    assert!(
+        text.ends_with(EXPECTED_SELF_UPDATE_HINT),
+        "概览末尾必须追加自助更新提示: {text}"
+    );
+    assert_eq!(
+        crate::mcp::middleware::mcp_middleware::MCP_SELF_UPDATE_HINT,
+        EXPECTED_SELF_UPDATE_HINT,
+        "MCP_SELF_UPDATE_HINT 文案必须与计划逐字一致"
+    );
+    for needle in [
+        "`.mcp.json`",
+        "`~/.peri/.mcp.json`",
+        "工作区覆盖全局",
+        "DiscoverMCP",
+        r#""method":"update""#,
+        r#""server":"<name>""#,
+        "当前会话",
+        "未运行会直接启动",
+        "失败保持失败态",
+        "修正后可重试",
+    ] {
+        assert!(
+            EXPECTED_SELF_UPDATE_HINT.contains(needle),
+            "提示缺少 {needle}: {EXPECTED_SELF_UPDATE_HINT}"
+        );
+    }
+}
+
+/// 空池时首轮仍注入自助更新提示（summary 固定为「MCP 自助更新」）。
+#[tokio::test]
+async fn first_turn_reminder_empty_pool_still_mentions_update() {
+    let (_mcp_owner, pool) = owned_discovery_pool();
+    let mw = McpMiddleware::new(pool);
+    let mut state = TestMiddlewareState::new();
+    <McpMiddleware as Middleware>::first_turn_reminder(&mw, &mut state)
+        .await
+        .expect("first_turn_reminder 不应失败");
+    let drained = state.queue.drain_all_sync();
+    assert_eq!(drained.len(), 1, "空池也必须产生自助更新提示");
+    let reminder = match &drained[0].payload {
+        peri_agent::session::QueuedPayload::SystemReminder(reminder) => reminder.as_reminder(),
+        other => panic!("expected canonical reminder, got {other:?}"),
+    };
+    assert_eq!(reminder.body, EXPECTED_SELF_UPDATE_HINT);
+    assert_eq!(reminder.summary.as_deref(), Some("MCP 自助更新"));
+    assert_eq!(reminder.category, ReminderCategory::Capability);
+    assert!(reminder.body.contains("DiscoverMCP"));
 }
 
 pub(super) fn make_connected_handle(name: &str, tools: usize) -> Arc<McpClientHandle> {
@@ -160,7 +220,7 @@ pub(super) fn prompt_server_sets_have_stable_order_without_reordering_server_res
         .collect::<Vec<_>>()
         .join("\n");
     let expected_overview = format!(
-        "MCP: 6 connected, 0 failed, 0 disabled\n{}\n\n{MCP_TOOL_USAGE_HINT}",
+        "MCP: 6 connected, 0 failed, 0 disabled\n{}\n\n{MCP_TOOL_USAGE_HINT}\n\n{EXPECTED_SELF_UPDATE_HINT}",
         canonical_names
             .iter()
             .map(|name| format!("- {name} (connected, 1 tools)"))
