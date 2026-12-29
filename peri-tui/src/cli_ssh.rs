@@ -842,14 +842,25 @@ fn has_host_alias(config: &str, alias: &str) -> bool {
 
 fn declares_host_alias(config: &str, alias: &str) -> bool {
     config.lines().any(|line| {
-        let mut parts = line.split_whitespace();
-        let Some(keyword) = parts.next() else {
+        let line = line.trim_start();
+        let keyword_end = line
+            .find(|ch: char| ch.is_whitespace() || ch == '=')
+            .unwrap_or(line.len());
+        let (keyword, rest) = line.split_at(keyword_end);
+        if !keyword.eq_ignore_ascii_case("host") {
             return false;
-        };
-        keyword.eq_ignore_ascii_case("host")
-            && parts
-                .take_while(|part| !part.starts_with('#'))
-                .any(|pattern| pattern == alias)
+        }
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest);
+        rest.split_whitespace()
+            .take_while(|part| !part.starts_with('#'))
+            .any(|pattern| {
+                pattern
+                    .strip_prefix('"')
+                    .and_then(|pattern| pattern.strip_suffix('"'))
+                    .unwrap_or(pattern)
+                    == alias
+            })
     })
 }
 

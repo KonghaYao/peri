@@ -282,6 +282,8 @@ fn host_alias_match_is_exact() {
     assert!(!has_host_alias("  Host kk\n", "kk"));
     assert!(!has_host_alias("Host kk \n", "kk"));
     assert!(!has_host_alias("Hostname kk\n", "kk"));
+    assert!(!has_host_alias("Host=kk\n", "kk"));
+    assert!(!has_host_alias("Host \"kk\"\n", "kk"));
 }
 
 #[test]
@@ -292,6 +294,10 @@ fn host_alias_detection_accepts_valid_directive_forms() {
     assert!(declares_host_alias("Host other kk\n", "kk"));
     assert!(declares_host_alias("Host kk # comment\n", "kk"));
     assert!(declares_host_alias("Host other\nHost kk\n", "kk"));
+    assert!(declares_host_alias("Host=kk\n", "kk"));
+    assert!(declares_host_alias("Host = kk\n", "kk"));
+    assert!(declares_host_alias("Host \"kk\"\n", "kk"));
+    assert!(declares_host_alias("host=\"kk\" other\n", "kk"));
     assert!(!declares_host_alias("Host kk-other\n", "kk"));
     assert!(!declares_host_alias("Hostname kk\n", "kk"));
     assert!(!declares_host_alias("# Host kk\n", "kk"));
