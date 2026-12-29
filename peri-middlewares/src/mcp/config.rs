@@ -6,6 +6,7 @@ use thiserror::Error;
 
 #[cfg(test)]
 mod cache_policy;
+pub(crate) mod disk;
 mod global_mcp;
 
 pub use peri_config::mcp::{McpCachePolicy, McpConfigFile, MCP_CACHE_ENV};

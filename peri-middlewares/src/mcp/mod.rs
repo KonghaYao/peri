@@ -24,6 +24,7 @@ pub(crate) mod loader;
 pub mod middleware;
 pub mod oauth_flow;
 pub mod reconnect;
+pub mod refresh;
 pub mod registry;
 pub mod resource_cache;
 // session-owned canonical 调用入口（App 回调与 Host invoke 的共同准入面）。
@@ -74,6 +75,7 @@ pub use middleware::McpMiddleware;
 pub use oauth_flow::{
     OAuthCallbackResult, OAuthFailureKind, OAuthFlowError, OAuthFlowEvent, OAuthFlowManager,
 };
+pub use refresh::{McpRefreshError, McpRefreshOutcome, McpRefreshStatus};
 pub use registry::{
     convert_server_detail, suggested_instance_name, CandidateRejection, ConvertError, InstallPlan,
     RegistryClient, RegistryClientError, RegistryDetailResult, RegistryLifecycleStatus,
