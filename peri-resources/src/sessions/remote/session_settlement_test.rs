@@ -513,6 +513,7 @@ async fn remote_retried_result_cannot_terminate_a_resumed_child() {
     for expected in [
         MqEnqueueDisposition::Inserted,
         MqEnqueueDisposition::Existing,
+        MqEnqueueDisposition::AlreadyHandedOff,
     ] {
         let outcome = fixture
             .data
@@ -528,13 +529,23 @@ async fn remote_retried_result_cannot_terminate_a_resumed_child() {
         assert_eq!(outcome.disposition, expected);
         if expected == MqEnqueueDisposition::Inserted {
             reset_child_active(&fixture, &child).await;
+        } else if expected == MqEnqueueDisposition::Existing {
+            assert_eq!(super::mq_rows(&fixture, &target).await, 1);
+            fixture
+                .data
+                .mq_receive(
+                    &target,
+                    super::selection(&outcome.entry, super::MqReceiveDisposition::Commit),
+                )
+                .await
+                .unwrap();
         }
     }
     assert_eq!(
         super::terminal_facts(&fixture, &child).await,
         ("active".to_owned(), "working".to_owned())
     );
-    assert_eq!(super::mq_rows(&fixture, &target).await, 1);
+    assert_eq!(super::mq_rows(&fixture, &target).await, 0);
 }
 
 /// 结果投递回 child 自己（恢复期）不构成新的接收方，不得把刚写的终态重新提升为 `working`。
@@ -670,6 +681,41 @@ async fn remote_finalize_conflict_does_not_write_terminal_state() {
         ("active".to_owned(), "working".to_owned())
     );
     assert_eq!(super::mq_rows(&fixture, &target).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn remote_finalize_same_target_conflict_after_read_keeps_child_active() {
+    let fixture = super::fixture().await;
+    let child = super::thread("other-thread");
+    let target = super::thread("mq-thread");
+    reset_child_active(&fixture, &child).await;
+    let id = MessageId::new();
+    *fixture.transport.before_batch.lock().unwrap() = Some(format!(
+        "INSERT INTO messages (message_id, thread_id, role, content)
+         VALUES ('{}', '{}', 'user', 'different body')",
+        id.as_uuid(),
+        target.as_str()
+    ));
+    let error = fixture
+        .data
+        .finalize_child_terminal(
+            &child,
+            AgentStatus::Done,
+            WorkState::Idle,
+            &target,
+            super::terminal_input(id, "child done"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
+    assert_eq!(
+        super::terminal_facts(&fixture, &child).await,
+        ("active".to_owned(), "working".to_owned())
+    );
 }
 
 /// 批前读取与提交之间的冲突由批内守卫拦下：终态不得越过守卫提交。

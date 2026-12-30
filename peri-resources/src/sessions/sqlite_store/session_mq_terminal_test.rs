@@ -129,6 +129,7 @@ async fn retried_result_cannot_terminate_a_resumed_child() {
     for expected in [
         MqEnqueueDisposition::Inserted,
         MqEnqueueDisposition::Existing,
+        MqEnqueueDisposition::AlreadyHandedOff,
     ] {
         let outcome = fixture
             .data
@@ -150,13 +151,23 @@ async fn retried_result_cannot_terminate_a_resumed_child() {
             .execute(&fixture.store.database.pool)
             .await
             .unwrap();
+        } else if expected == MqEnqueueDisposition::Existing {
+            assert_eq!(super::mq_count(&fixture, &target).await, 1);
+            fixture
+                .data
+                .mq_receive(
+                    &target,
+                    super::selection(&outcome.entry, super::MqReceiveDisposition::Commit),
+                )
+                .await
+                .unwrap();
         }
     }
     assert_eq!(
         terminal_facts(&fixture, &child).await,
         ("active".to_owned(), Some("working".to_owned()))
     );
-    assert_eq!(super::mq_count(&fixture, &target).await, 1);
+    assert_eq!(super::mq_count(&fixture, &target).await, 0);
 }
 
 /// 结果投递回 child 自己（恢复期自投递）不是新的接收方，不得提升工作意图。
