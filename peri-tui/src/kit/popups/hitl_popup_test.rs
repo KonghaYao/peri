@@ -58,28 +58,31 @@ fn assert_pending(owner: &InteractionOwner) {
     );
 }
 
-fn click(x: u16) -> Event {
+fn click(x: u16, row: u16) -> Event {
     Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: x,
-        row: 6,
+        row,
         modifiers: KeyModifiers::NONE,
     })
 }
 
 #[test]
 #[serial]
-fn hitl_enter_and_inside_click_approve_escape_rejects_once() {
+fn hitl_confirm_or_enter_approves_close_or_escape_rejects_once() {
     let _restore = Restore::capture();
-    let dialog = Dialog::for_frame(Some(Rect::new(8, 4, 30, 8)));
+    let area = Rect::new(8, 4, 30, 8);
+    let dialog = Dialog::for_frame(Some(area));
+    let buttons = actions("Confirm", "Close", &peri_theme::builtin::dark_theme()).layout(area);
     let (tx, mut rx) = unbounded_channel();
     for (event, approve) in [
         (Event::Key(KeyEvent::from(KeyCode::Enter)), true),
-        (click(8), true),
+        (click(11, 9), true),
+        (click(22, 9), false),
         (Event::Key(KeyEvent::from(KeyCode::Esc)), false),
     ] {
         let shown = publish(1);
-        let result = handle_hitl_event(&event, &dialog, Some(&shown), Some(&tx));
+        let result = handle_hitl_event(&event, &dialog, Some(buttons), Some(&shown), Some(&tx));
         assert!(matches!(result, EventResult::Consumed));
         let (owner, id) = match rx.try_recv().expect("the popup must queue one decision") {
             HitlResponseAction::Approve {
@@ -108,7 +111,7 @@ fn hitl_decision_uses_displayed_owner_and_preserves_new_popup_with_same_wire_id(
     let shown = publish(1);
     let current = publish(2);
     let event = Event::Key(KeyEvent::from(KeyCode::Esc));
-    let result = handle_hitl_event(&event, &dialog, Some(&shown), Some(&tx));
+    let result = handle_hitl_event(&event, &dialog, None, Some(&shown), Some(&tx));
     assert!(matches!(result, EventResult::Consumed));
     let Ok(HitlResponseAction::Reject {
         owner,
@@ -123,18 +126,73 @@ fn hitl_decision_uses_displayed_owner_and_preserves_new_popup_with_same_wire_id(
 
 #[test]
 #[serial]
-fn hitl_outside_click_ignores_and_inside_click_dismisses_even_on_a_closed_channel() {
+fn hitl_inert_clicks_do_not_approve_and_close_works_even_on_a_closed_channel() {
     let _restore = Restore::capture();
-    let dialog = Dialog::for_frame(Some(Rect::new(8, 4, 30, 8)));
+    let area = Rect::new(8, 4, 30, 8);
+    let dialog = Dialog::for_frame(Some(area));
+    let buttons = actions("Confirm", "Close", &peri_theme::builtin::dark_theme()).layout(area);
     let (tx, mut rx) = unbounded_channel();
     let shown = publish(1);
-    let result = handle_hitl_event(&click(7), &dialog, Some(&shown), Some(&tx));
+    let result = handle_hitl_event(
+        &click(7, 6),
+        &dialog,
+        Some(buttons),
+        Some(&shown),
+        Some(&tx),
+    );
     assert!(matches!(result, EventResult::Ignored));
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     assert_pending(&shown.0);
+    for event in [
+        click(8, 6),
+        click(11, 4),
+        click(11, 8),
+        click(20, 9),
+        click(12, 10),
+    ] {
+        let result = handle_hitl_event(&event, &dialog, Some(buttons), Some(&shown), Some(&tx));
+        assert!(matches!(result, EventResult::Consumed));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_pending(&shown.0);
+    }
     drop(rx);
-    let result = handle_hitl_event(&click(8), &dialog, Some(&shown), Some(&tx));
+    let result = handle_hitl_event(
+        &click(22, 9),
+        &dialog,
+        Some(buttons),
+        Some(&shown),
+        Some(&tx),
+    );
     assert!(matches!(result, EventResult::Consumed));
     assert!(HITL_PENDING.state().read().is_none());
     assert!(POPUP_KIND.state().read().is_none());
+}
+
+#[test]
+#[serial]
+fn hitl_buttons_stay_visible_below_wrapped_input() {
+    let _restore = Restore::capture();
+    crate::i18n::init(Some("en"));
+    publish(1);
+    HITL_PENDING
+        .state()
+        .write()
+        .as_mut()
+        .unwrap()
+        .payload
+        .tool_input = serde_json::json!({"command": "echo repeated ".repeat(50)});
+    for (width, height) in [(90, 28), (40, 10), (24, 8)] {
+        let buf = ratatui_kit::test_util::render_frame(element!(super::HitlPopup()), width, height);
+        let row = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert!(
+            row(height - 3).starts_with("   Confirm    Close "),
+            "{}",
+            row(height - 3)
+        );
+        assert!(row(height - 2).trim().is_empty());
+        if width == 90 {
+            assert!(row(2).starts_with("  Tool:"));
+            assert!(row(height - 3).contains("Enter: approve"));
+        }
+    }
 }

@@ -92,7 +92,7 @@ fn render_snapshot() -> Option<RenderedConfirm> {
         .state()
         .read()
         .as_ref()
-        .map(RenderedConfirm::from_payload)
+        .map(|payload| RenderedConfirm::from_payload(payload, None))
 }
 
 /// 登记待决提问并打开 AskUser 面板——RejectAskUser 执行与否由此可观。
@@ -121,10 +121,10 @@ fn reject_payload(owner: InteractionOwner, request_id: &str) -> ConfirmPayload {
     )
 }
 
-/// 鼠标命中走共享外框边界：内区与上下边框是「click as enter」，外框外忽略。
+/// 边框、留白与正文都不能触发确认。
 #[test]
 #[serial]
-fn test_confirm_mouse_inside_frame_confirms_and_outside_is_ignored() {
+fn test_confirm_background_does_not_trigger_actions() {
     let _guard = ConfirmAtomsGuard::install();
     let owner = InteractionOwner {
         token: 1,
@@ -142,13 +142,14 @@ fn test_confirm_mouse_inside_frame_confirms_and_outside_is_ignored() {
     );
     assert!(!reject_executed(), "外框外点击不触发确认");
 
-    // 上边框行同样是确认区域（弹窗整窗点击 = 确认）。
-    let border = mouse_down(11, 5);
-    assert_eq!(
-        super::handle_confirm_event(&border, shown.as_ref(), Some(area)),
-        ratatui_kit::prelude::EventResult::Consumed
-    );
-    assert!(reject_executed(), "边框点击执行用户看到的拒绝动作");
+    for event in [mouse_down(11, 5), mouse_down(13, 7), mouse_down(19, 12)] {
+        assert_eq!(
+            super::handle_confirm_event(&event, shown.as_ref(), Some(area)),
+            EventResult::Consumed
+        );
+        assert!(!reject_executed());
+        assert!(CONFIRM_PAYLOAD.state().read().is_some());
+    }
 }
 
 fn mouse_down(column: u16, row: u16) -> Event {
@@ -166,6 +167,16 @@ fn reject_executed() -> bool {
     ASK_USER_PENDING.state().read().is_none()
 }
 
+fn with_buttons(area: super::Rect) -> Option<RenderedConfirm> {
+    let buttons =
+        peri_tui_components::overlay::actions("确认", "返回", &peri_theme::builtin::dark_theme());
+    CONFIRM_PAYLOAD
+        .state()
+        .read()
+        .as_ref()
+        .map(|payload| RenderedConfirm::from_payload(payload, Some(buttons.layout(area))))
+}
+
 /// 返回按钮命中与 Esc 同义：清 payload、关闭弹窗、不执行动作。
 #[test]
 #[serial]
@@ -179,10 +190,9 @@ fn test_confirm_back_button_dismisses_without_action() {
     publish(reject_payload(owner.clone(), "A"));
 
     let area = ratatui_kit::ratatui::layout::Rect::new(10, 5, 40, 10);
-    let shown = render_snapshot().map(|rendered| rendered.with_back_hit(2, (10, 16)));
+    let shown = with_buttons(area);
 
-    // 返回按钮：第 2 行、行内列 10..16 → 绝对行 7、列 20..26。
-    let click = mouse_down(21, 7);
+    let click = mouse_down(21, area.bottom() - 3);
     assert_eq!(
         super::handle_confirm_event(&click, shown.as_ref(), Some(area)),
         EventResult::Consumed
@@ -196,7 +206,7 @@ fn test_confirm_back_button_dismisses_without_action() {
     assert_eq!(*POPUP_KIND.state().read(), None, "返回应关闭弹窗");
 }
 
-/// 点击确认按钮（非返回区）仍是「click as enter」。
+/// 点击底部确认按钮执行该帧动作。
 #[test]
 #[serial]
 fn test_confirm_button_click_confirms() {
@@ -209,10 +219,10 @@ fn test_confirm_button_click_confirms() {
     publish(reject_payload(owner.clone(), "A"));
 
     let area = ratatui_kit::ratatui::layout::Rect::new(10, 5, 40, 10);
-    let shown = render_snapshot().map(|rendered| rendered.with_back_hit(2, (10, 16)));
+    let shown = with_buttons(area);
 
     // 确认按钮：行内列 2..8 → 绝对列 12..18。
-    let click = mouse_down(13, 7);
+    let click = mouse_down(13, area.bottom() - 3);
     assert_eq!(
         super::handle_confirm_event(&click, shown.as_ref(), Some(area)),
         EventResult::Consumed
@@ -399,7 +409,7 @@ fn row_text(buf: &ratatui_kit::ratatui::buffer::Buffer, y: u16) -> String {
 }
 
 /// 真实组件渲染：动作行就是通用 Button 的「确认 / 返回」，
-/// 行号与鼠标命中的偏移（上边框 1 行 + 5 行正文）一致。
+/// 正文留白，按钮在底边上方留一行。
 #[test]
 #[serial]
 fn test_confirm_popup_renders_the_shared_action_buttons() {
@@ -419,11 +429,16 @@ fn test_confirm_popup_renders_the_shared_action_buttons() {
         .position(|line| line.contains("确认") && line.contains("返回"))
         .expect("动作行同时包含确认与返回按钮");
 
-    assert_eq!(row, 6, "无 details 时动作行 = 上边框 1 行 + 5 行正文");
+    assert_eq!(row, 17);
+    assert!(rows[1].trim().is_empty());
+    assert!(rows[2].starts_with("  "));
+    assert!(rows[4].starts_with("  "));
+    assert!(rows[16].trim().is_empty());
+    assert!(rows[18].trim().is_empty());
     let line = &rows[row];
     assert!(line.contains(" 确认 "), "确认按钮使用 Filled 文本");
     assert!(line.contains(" 返回 "), "返回按钮使用 Filled 文本");
 
-    // 与 `with_back_hit(index + 1, ...)` 的行偏移一致。
-    assert_eq!(super::action_row_index(&reject_payload(owner, "A")), 5);
+    let shown = with_buttons(buf.area).expect("confirmation");
+    assert_eq!(shown.buttons.unwrap().back.y, row as u16);
 }

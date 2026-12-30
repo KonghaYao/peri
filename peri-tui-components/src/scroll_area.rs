@@ -170,6 +170,28 @@ impl ScrollArea {
         self.offset..self.offset.saturating_add(height).min(total)
     }
 
+    /// Scroll wrapped text by visual rows. The host reserves a column next to
+    /// the paragraph for the scrollbar so its appearance cannot change wrapping.
+    pub(crate) fn render_paragraph(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        paragraph: ratatui::widgets::Paragraph<'_>,
+        rows: usize,
+        styles: ScrollbarStyles,
+    ) {
+        let mut with_bar = area;
+        if area.right() < buf.area.right() {
+            with_bar.width += 1;
+        }
+        let visible = self.layout(with_bar, rows, false);
+        let offset = u16::try_from(visible.start).unwrap_or(u16::MAX);
+        paragraph.scroll((offset, 0)).render(area, buf);
+        if let Some(bar) = self.bar {
+            bar.paint(with_bar, buf, styles.thumb, styles.arrow);
+        }
+    }
+
     /// Draw an arbitrarily large set without materializing offscreen content.
     pub fn render_rows(
         &mut self,

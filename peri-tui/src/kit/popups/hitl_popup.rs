@@ -22,7 +22,7 @@
 //! 其他 popup（AskUser/Rewind/OAuth）仍用 Normal，依赖 root handler 关闭。
 
 use peri_tui_components::dialog::Dialog;
-use peri_tui_components::overlay::OverlayAction;
+use peri_tui_components::overlay::{ActionLayout, ActionPopup, OverlayAction, actions};
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::style::Stylize;
@@ -31,8 +31,8 @@ use ratatui_kit::ratatui::text::Line;
 use crate::acp_client::InteractionOwner;
 use crate::i18n;
 
+use crate::kit::atoms::POPUP_AREA;
 use crate::kit::hitl_response::HitlResponseAction;
-use peri_tui_components::panel_mouse::AreaTracker;
 
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
@@ -42,11 +42,16 @@ use tokio::sync::mpsc::UnboundedSender;
 fn handle_hitl_event(
     event: &Event,
     dialog: &Dialog,
+    buttons: Option<ActionLayout>,
     displayed: Option<&(InteractionOwner, String)>,
     tx: Option<&UnboundedSender<HitlResponseAction>>,
 ) -> EventResult {
-    let Some(action) = dialog.decision(event, None) else {
-        return EventResult::Ignored;
+    let Some(action) = dialog.decision(event, buttons) else {
+        return if dialog.owns_click(event) {
+            EventResult::Consumed
+        } else {
+            EventResult::Ignored
+        };
     };
     if let Some((owner, request_id)) = displayed
         && let Some(tx) = tx
@@ -77,13 +82,20 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let pending = pending_store.read().clone();
     let _ = pending_store;
 
-    // 弹窗绘制区域（上一帧）——鼠标整窗点击 = 审批通过
-    let area;
-    {
-        let tracker = hooks.use_hook(AreaTracker::new);
-        area = tracker.rect;
-    }
-
+    let _ = hooks.use_atom(&LANG_VERSION);
+    let scroll = super::use_popup_scroll(&mut hooks, pending.as_ref().map(|p| p.owner.clone()));
+    let guard = theme_def.read();
+    let action_row = pending.as_ref().map(|_| {
+        actions(
+            &i18n::tr("popup-confirm-btn-confirm"),
+            &i18n::tr("popup-hitl-btn-close"),
+            &guard,
+        )
+    });
+    let area = *POPUP_AREA.state().read();
+    let buttons = action_row
+        .as_ref()
+        .and_then(|row| area.map(|area| row.layout(area)));
     let dialog = Dialog::for_frame(area);
     // 事件快照只需要认领身份，无需复制整份工具输入。
     let displayed = pending
@@ -96,12 +108,17 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         EventScope::Current,
         EventPriority::High,
         EventOptions { hit_test: true },
-        move |event| handle_hitl_event(&event, &dialog, displayed.as_ref(), HITL_RESPONSE_TX.get()),
+        move |event| {
+            handle_hitl_event(
+                &event,
+                &dialog,
+                buttons,
+                displayed.as_ref(),
+                HITL_RESPONSE_TX.get(),
+            )
+        },
     );
 
-    let _ = hooks.use_atom(&LANG_VERSION);
-
-    let guard = theme_def.read();
     let popup_tokens = &guard.component.popup;
     let semantic = &guard.semantic;
     let mut lines: Vec<Line<'_>> = Vec::new();
@@ -109,7 +126,6 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     match &pending {
         None => {
             // 理论上不会渲染此分支——POPUP_KIND=Hitl 暗示 HITL_PENDING 已写入
-            lines.push(Line::from(""));
             lines.push(
                 Line::from(i18n::tr("popup-hitl-empty"))
                     .fg(semantic.text.muted)
@@ -120,7 +136,6 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
         Some(pending) => {
             let hp = &pending.payload;
-            lines.push(Line::from(""));
             // 工具名行
             lines.push(
                 Line::from(i18n::tr_args(
@@ -148,7 +163,7 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             {
                 let iteration_items = display_str.lines().take(8);
                 for line in iteration_items {
-                    lines.push(Line::from(format!("    {}", line)).fg(semantic.text.primary));
+                    lines.push(Line::from(format!("  {}", line)).fg(semantic.text.primary));
                 }
             }
             if display_str.lines().count() > 8 || char_count > max_chars {
@@ -201,14 +216,20 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     );
                 }
             }
-
-            lines.push(Line::from(""));
-            lines.push(Line::from(i18n::tr("popup-hitl-action-hint")).fg(semantic.text.dim));
         }
     }
 
     let frame = super::OverlayFrame::warning(i18n::tr("popup-hitl-title"), &guard);
-    super::popup_text_shell(frame, lines)
+    super::action_popup(
+        ActionPopup {
+            scrollbar: peri_tui_components::scrollbar::ScrollbarStyles::from_theme(&guard),
+            frame,
+            body: lines,
+            buttons: action_row,
+            hint: Some(Line::from(i18n::tr("popup-hitl-action-hint")).fg(semantic.text.muted)),
+        },
+        scroll,
+    )
 }
 
 use crate::kit::atoms::HITL_PENDING;

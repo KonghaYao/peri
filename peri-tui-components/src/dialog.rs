@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::widgets::{Clear, Widget};
 
-use crate::overlay::{OverlayAction, OverlayFrame, OverlayHit, hit};
+use crate::overlay::{ActionLayout, OverlayAction, OverlayFrame, OverlayHit, hit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -54,12 +54,10 @@ impl Dialog {
         }
     }
 
-    /// Interpret Enter / Escape and click-as-Enter for a confirmation dialog.
-    /// The optional back button is relative to the last drawn frame. Clicking
-    /// either horizontal border confirms, while backdrop clicks never decide.
-    /// The host validates the decision against its snapshot before closing.
+    /// Only explicit button presses decide. A click on text, padding or a
+    /// border belongs to the popup but must never approve an operation.
     #[must_use]
-    pub fn decision(&self, event: &Event, back: Option<Rect>) -> Option<OverlayAction> {
+    pub fn decision(&self, event: &Event, buttons: Option<ActionLayout>) -> Option<OverlayAction> {
         if !self.open {
             return None;
         }
@@ -71,19 +69,20 @@ impl Dialog {
                     _ => None,
                 }
             }
-            Event::Mouse(mouse)
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    && hit(mouse, self.area) != OverlayHit::Outside =>
-            {
-                let point = (mouse.column - self.area.x, mouse.row - self.area.y).into();
-                if back.is_some_and(|rect| rect.contains(point)) {
-                    Some(OverlayAction::Back)
-                } else {
-                    Some(OverlayAction::Confirm)
-                }
+            Event::Mouse(mouse) if self.owns_click(event) => {
+                buttons?.action_at(mouse.column, mouse.row)
             }
             _ => None,
         }
+    }
+
+    /// Consume inactive portions of the dialog before they reach the panel below it.
+    #[must_use]
+    pub fn owns_click(&self, event: &Event) -> bool {
+        self.open
+            && matches!(event, Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && hit(mouse, self.area) != OverlayHit::Outside)
     }
 
     pub fn open(&mut self) {

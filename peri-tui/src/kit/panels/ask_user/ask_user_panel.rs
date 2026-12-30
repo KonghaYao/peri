@@ -412,8 +412,10 @@ pub(super) fn build_lines(
                     let selected = !typing
                         && !has_custom_answer_current
                         && selected_indices.is_some_and(|selected| selected.contains(&index));
-                    let style = options.choice(selected, !typing && index == fopt);
-                    let label = format!("  {}{}", kind.prefix(selected), opt.label);
+                    let focused = !typing && index == fopt;
+                    let style = options.choice(selected, focused);
+                    let cursor = options.row(focused).compact_prefix();
+                    let label = format!("{cursor}{}{}", kind.prefix(selected), opt.label);
                     for wrapped in wrap_text(&label, wrap_width) {
                         lines.push(Line::from(wrapped).style(style));
                     }
@@ -430,6 +432,7 @@ pub(super) fn build_lines(
                     let start = lines.len();
                     let custom_option_index = q.options.len();
                     let is_custom_focused = !typing && fopt == custom_option_index;
+                    let cursor = options.row(is_custom_focused).compact_prefix();
 
                     if typing {
                         // Typing 模式：使用 TextArea 渲染
@@ -470,11 +473,15 @@ pub(super) fn build_lines(
                             .cloned()
                             .flatten()
                             .unwrap_or_default();
-                        let prefix = format!("    {}", kind.prefix(true));
+                        let prefix = format!("{cursor}  {}", kind.prefix(true));
                         let custom_style = options.choice(true, is_custom_focused);
-                        for wrapped in
+                        let indent = " ".repeat(prefix.width());
+                        for (line, wrapped) in
                             wrap_text(&existing, wrap_width.saturating_sub(prefix.width()))
+                                .into_iter()
+                                .enumerate()
                         {
+                            let prefix = if line == 0 { &prefix } else { &indent };
                             lines
                                 .push(Line::from(format!("{prefix}{wrapped}")).style(custom_style));
                         }
@@ -486,7 +493,7 @@ pub(super) fn build_lines(
                             options.row(false).detail
                         };
                         lines.push(
-                            Line::from(format!("    {}", i18n::tr("ask-user-placeholder")))
+                            Line::from(format!("{cursor}  {}", i18n::tr("ask-user-placeholder")))
                                 .style(custom_style),
                         );
                     }

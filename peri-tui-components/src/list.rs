@@ -45,17 +45,11 @@ impl ListRowStyles {
         }
     }
 
-    /// A checked option stays emphasized while keyboard focus moves.
-    /// Underlining keeps the focus distinct even between two checked options
-    /// after colors are stripped, without changing label wrapping or hit rows.
+    /// Checked options keep their emphasis. Draw the focus cursor separately
+    /// with `row(focused).compact_prefix()` so it survives monochrome rendering.
     #[must_use]
     pub fn choice(self, checked: bool, focused: bool) -> Style {
-        let label = self.row(checked || focused).label;
-        if focused {
-            label.add_modifier(Modifier::UNDERLINED)
-        } else {
-            label
-        }
+        self.row(checked || focused).label
     }
 
     #[must_use]

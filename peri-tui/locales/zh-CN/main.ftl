@@ -1513,6 +1513,7 @@ popup-hitl-truncated-info =     ... (共 { $chars } 字符)
 popup-hitl-batch-header =   批量 ({ $more } 项):
 popup-hitl-batch-item =     - { $name } ({ $input })
 popup-hitl-batch-more =     ... 还有 { $count } 项
+popup-hitl-btn-close = 关闭
 popup-hitl-action-hint =   Enter: 批准  |  Esc: 拒绝
 popup-hitl-title =  审批请求
 

@@ -571,6 +571,35 @@ fn mcp_boolean_field_does_not_offer_custom_text() {
 }
 
 #[test]
+fn choice_cursor_moves_independently_of_checkmarks_without_underlining() {
+    use super::ask_user_panel::build_lines;
+    use ratatui_kit::ratatui::style::Modifier;
+
+    let theme = peri_theme::builtin::dark_theme();
+    for (multi, checked, unchecked) in [(false, "◉", "○"), (true, "◼", "◻")] {
+        let ask = make_ask_user(vec![make_question("q", multi, &["Alpha", "Beta"])]);
+        let mut form = form_for(&ask);
+        form.toggle_option(0, 0, multi);
+        let check_focus = |form: &FormState, first: &str, second: &str| {
+            let (lines, _) = build_lines(Some(&ask), form, &theme, 40);
+            for expected in [
+                format!("{first}{checked} Alpha"),
+                format!("{second}{unchecked} Beta"),
+            ] {
+                let line = lines
+                    .iter()
+                    .find(|line| line.to_string() == expected)
+                    .unwrap_or_else(|| panic!("missing option {expected:?}"));
+                assert!(!line.style.add_modifier.contains(Modifier::UNDERLINED));
+            }
+        };
+        check_focus(&form, "> ", "  ");
+        press(&mut form, &ask, KeyCode::Down);
+        check_focus(&form, "  ", "> ");
+    }
+}
+
+#[test]
 fn choice_hits_follow_wrapped_rows_and_scrolling_under_all_headers() {
     use super::ask_user_panel::{AskHit, build_lines};
     use peri_acp_types::event_data::ElicitationPresentation;
@@ -639,6 +668,13 @@ fn multiline_custom_answer_does_not_swallow_mcp_cancel_or_reject() {
         .map(|(index, _)| index as u16)
         .collect();
     assert!(custom.len() > 1);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.to_string().starts_with("> "))
+            .count(),
+        1
+    );
     for &row in &custom {
         assert_eq!(hits.at(0, row), Some(AskHit::Custom));
     }

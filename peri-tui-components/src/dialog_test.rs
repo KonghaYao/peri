@@ -58,21 +58,26 @@ fn explicit_decisions_block_escape_and_outside_clicks() {
 }
 
 #[test]
-fn confirmation_uses_only_the_last_frame_and_the_relative_back_button() {
+fn only_explicit_clicks_on_the_displayed_buttons_make_a_decision() {
     use OverlayAction::{Back, Confirm};
     let area = Rect::new(10, 5, 40, 10);
-    let back = Some(Rect::new(10, 2, 6, 1));
+    let buttons =
+        crate::overlay::actions("确认", "返回", &peri_theme::builtin::dark_theme()).layout(area);
     let dialog = Dialog::for_frame(Some(area));
-    let action = |event| dialog.decision(&Event::Mouse(event), back);
+    let action = |event| dialog.decision(&Event::Mouse(event), Some(buttons));
     assert_eq!(action(click(9, 7)), None);
     assert_eq!(action(click(50, 7)), None);
-    assert_eq!(action(click(11, 5)), Some(Confirm));
-    assert_eq!(action(click(11, 14)), Some(Confirm));
-    assert_eq!(action(click(19, 7)), Some(Confirm));
-    assert_eq!(action(click(20, 7)), Some(Back));
-    assert_eq!(action(click(25, 7)), Some(Back));
-    assert_eq!(action(click(26, 7)), Some(Confirm));
-    assert_eq!(action(click(20, 8)), Some(Confirm));
+    assert_eq!(action(click(11, 5)), None);
+    assert_eq!(action(click(11, 14)), None);
+    assert_eq!(action(click(12, 12)), Some(Confirm));
+    assert_eq!(action(click(17, 12)), Some(Confirm));
+    assert_eq!(action(click(19, 12)), None);
+    assert_eq!(action(click(20, 12)), Some(Back));
+    assert_eq!(action(click(25, 12)), Some(Back));
+    assert_eq!(action(click(26, 12)), None);
+    assert_eq!(action(click(20, 8)), None);
+    assert!(dialog.owns_click(&Event::Mouse(click(11, 5))));
+    assert!(!dialog.owns_click(&Event::Mouse(click(9, 7))));
     for kind in [
         MouseEventKind::Up(MouseButton::Left),
         MouseEventKind::Down(MouseButton::Right),
@@ -82,7 +87,7 @@ fn confirmation_uses_only_the_last_frame_and_the_relative_back_button() {
         assert_eq!(
             action(MouseEvent {
                 kind,
-                ..click(20, 7)
+                ..click(20, 12)
             }),
             None
         );

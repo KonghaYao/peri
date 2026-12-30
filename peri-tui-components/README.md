@@ -163,8 +163,9 @@ Run `./dev-tui.sh` from the repository root to use the mouse controls.
   typed segments → `table_data_to_lines` / `genui::render`; the wheel scrolls the
   document by the same three rows and clamps at the rendered content height.
 - the overlay story centres a fixed-size popup over the transcript: the preview clears
-  the popup once, `OverlayFrame` paints the borders and title, and clicks inside the
-  frame confirm while outside clicks return to the host. The wheel scrolls the
+  the popup once, `OverlayFrame` paints the borders and title, and the footer buttons
+  confirm or go back. Body and border clicks are inert. Outside clicks return
+  to the host. The wheel scrolls the
   transcript only outside the frame (the HITL popup rule); the download variant shows
   the same shell without a confirm action;
 - the spinner story feeds fixed frames: idle holds frame 0, while active and tool
