@@ -9,12 +9,6 @@
 use std::time::Duration;
 
 use ratatui_kit::crossterm::event::Event;
-use ratatui_kit::crossterm::event::KeyCode;
-use ratatui_kit::crossterm::event::KeyEventKind;
-use ratatui_kit::crossterm::event::KeyModifiers;
-use ratatui_kit::crossterm::event::MouseButton;
-use ratatui_kit::crossterm::event::MouseEvent;
-use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Rect;
 use ratatui_kit::ratatui::style::Stylize;
@@ -23,8 +17,10 @@ use ratatui_kit::ratatui::text::Line;
 use crate::i18n;
 use crate::kit::ask_user_action::AskUserResponseAction;
 
-use peri_tui_components::overlay::{OverlayFrame, OverlayHit, actions, hit};
-use peri_tui_components::panel_mouse::AreaTracker;
+use peri_tui_components::dialog::Dialog;
+use peri_tui_components::overlay::{
+    ActionLayout, ActionPopup, OverlayAction, OverlayFrame, actions,
+};
 
 use peri_theme::atoms::THEME_ATOM;
 
@@ -36,44 +32,17 @@ use peri_theme::atoms::THEME_ATOM;
 pub(crate) struct RenderedConfirm {
     version: u64,
     action: ConfirmAction,
-    /// 返回按钮的命中区；行相对弹窗上沿，列相对弹窗左沿。测试快照可为空。
-    back_hit: Option<BackHit>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BackHit {
-    row: u16,
-    start: u16,
-    end: u16,
+    buttons: Option<ActionLayout>,
 }
 
 impl RenderedConfirm {
     #[must_use]
-    fn from_payload(payload: &ConfirmPayload) -> Self {
+    fn from_payload(payload: &ConfirmPayload, buttons: Option<ActionLayout>) -> Self {
         Self {
             version: payload.version,
             action: payload.pending_action.clone(),
-            back_hit: None,
+            buttons,
         }
-    }
-
-    #[must_use]
-    fn with_back_hit(mut self, row: u16, back: (u16, u16)) -> Self {
-        self.back_hit = Some(BackHit {
-            row,
-            start: back.0,
-            end: back.1,
-        });
-        self
-    }
-
-    fn hits_back(&self, mouse: &MouseEvent, area: Rect) -> bool {
-        let Some(back) = self.back_hit else {
-            return false;
-        };
-        mouse.row == area.y.saturating_add(back.row)
-            && (area.x.saturating_add(back.start)..area.x.saturating_add(back.end))
-                .contains(&mouse.column)
     }
 }
 
@@ -142,45 +111,18 @@ fn confirm(rendered: Option<&RenderedConfirm>) -> EventResult {
     EventResult::Consumed
 }
 
-/// 动作行在弹窗正文中的下标：空行、标题、空行、message、空行，再接 details。
-/// 渲染与点击命中都从这里取行号，避免两边偏移漂移。
-fn action_row_index(payload: &ConfirmPayload) -> usize {
-    5 + payload.details.len()
-}
-
 /// 确认弹窗事件判定——组件只做注册；渲染快照由调用方按帧注入（测试直接投喂）。
 fn handle_confirm_event(
     event: &Event,
     rendered: Option<&RenderedConfirm>,
     area: Option<Rect>,
 ) -> EventResult {
-    // 鼠标：区域外忽略（框架 hit_test 已过滤，这里按共享边界再判定一次）；
-    // 内区与上下边框都是「click as enter」。
-    if let Event::Mouse(mouse) = event {
-        let Some(area) = area else {
-            return EventResult::Ignored;
-        };
-        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && hit(mouse, area) != OverlayHit::Outside
-        {
-            // 返回按钮与 Esc 同义；其余内区/边框仍是 click as enter。
-            if rendered.is_some_and(|rendered| rendered.hits_back(mouse, area)) {
-                return dismiss();
-            }
-            return confirm(rendered);
-        }
-        return EventResult::Ignored;
-    }
-    let Event::Key(key) = event else {
-        return EventResult::Ignored;
-    };
-    if key.kind != KeyEventKind::Press {
-        return EventResult::Ignored;
-    }
-    match (key.modifiers, key.code) {
-        (KeyModifiers::NONE, KeyCode::Enter) => confirm(rendered),
-        (KeyModifiers::NONE, KeyCode::Esc) => dismiss(),
-        _ => EventResult::Ignored,
+    let dialog = Dialog::for_frame(area);
+    match dialog.decision(event, rendered.and_then(|frame| frame.buttons)) {
+        Some(OverlayAction::Confirm) => confirm(rendered),
+        Some(OverlayAction::Back) => dismiss(),
+        None if dialog.owns_click(event) => EventResult::Consumed,
+        None => EventResult::Ignored,
     }
 }
 
@@ -198,15 +140,10 @@ pub fn ConfirmPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let payload = payload_store.read().clone();
     let _ = payload_store;
 
-    // 弹窗绘制区域（上一帧）——鼠标整窗点击 = 确认
-    let area;
-    {
-        let tracker = hooks.use_hook(AreaTracker::new);
-        area = tracker.rect;
-    }
-
-    // 本帧渲染的确认目标——与下面渲染用的是同一份 payload，事件闭包据此校验版本
+    // 宿主在定位本帧弹窗时同步登记边界，包括首次绘制和终端缩放。
+    let area = *atoms::POPUP_AREA.state().read();
     let _ = hooks.use_atom(&LANG_VERSION);
+    let scroll = super::use_popup_scroll(&mut hooks, payload.as_ref().map(|p| p.version));
     let guard = theme_def.read();
     let popup_tokens = &guard.component.popup;
     let semantic = &guard.semantic;
@@ -217,14 +154,12 @@ pub fn ConfirmPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             &guard,
         )
     });
-    let action_row_index = payload.as_ref().map(action_row_index);
-    let rendered = payload.as_ref().map(|payload| {
-        let rendered = RenderedConfirm::from_payload(payload);
-        match (action_row_index, action_row.as_ref()) {
-            (Some(index), Some(row)) => rendered.with_back_hit((index + 1) as u16, row.back),
-            _ => rendered,
-        }
-    });
+    let buttons = action_row
+        .as_ref()
+        .and_then(|row| area.map(|area| row.layout(area)));
+    let rendered = payload
+        .as_ref()
+        .map(|p| RenderedConfirm::from_payload(p, buttons));
 
     hooks.use_event_handler_with_options(
         EventScope::Current,
@@ -237,7 +172,6 @@ pub fn ConfirmPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     match &payload {
         None => {
-            lines.push(Line::from(""));
             lines.push(
                 Line::from(i18n::tr("popup-confirm-empty"))
                     .fg(semantic.text.muted)
@@ -247,9 +181,8 @@ pub fn ConfirmPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             lines.push(Line::from(i18n::tr("common-esc-close")).fg(semantic.text.dim));
         }
         Some(p) => {
-            lines.push(Line::from(""));
             lines.push(
-                Line::from(format!("  {}", p.title))
+                Line::from(p.title.clone())
                     .fg(popup_tokens.action_primary)
                     .bold(),
             );
@@ -258,18 +191,20 @@ pub fn ConfirmPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             for detail in &p.details {
                 lines.push(Line::from(detail.clone()).fg(semantic.text.muted));
             }
-            lines.push(Line::from(""));
-            // 确认/返回与真实点击共用一个动作行：按钮文本、样式和列区间同源。
-            match &action_row {
-                Some(row) => lines.push(row.line.clone()),
-                None => lines
-                    .push(Line::from(i18n::tr("popup-confirm-action-hint")).fg(semantic.text.dim)),
-            }
         }
     }
 
     let frame = OverlayFrame::themed(i18n::tr("popup-confirm-title"), &guard);
-    super::popup_text_shell(frame, lines)
+    super::action_popup(
+        ActionPopup {
+            scrollbar: peri_tui_components::scrollbar::ScrollbarStyles::from_theme(&guard),
+            frame,
+            body: lines,
+            buttons: action_row,
+            hint: None,
+        },
+        scroll,
+    )
 }
 pub(crate) fn execute_confirm_action(
     action: &ConfirmAction,

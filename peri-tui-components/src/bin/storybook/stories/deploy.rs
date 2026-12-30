@@ -389,14 +389,18 @@ impl Preview {
                 .remove_modifier(Modifier::BOLD | Modifier::UNDERLINED),
         );
         let frame = OverlayFrame::themed(format!(" {} ", build.id), theme());
-        let bounds = area.centered(Length(area.width.min(38)), Length(area.height.min(8)));
+        let bounds = area.centered(Length(area.width.min(42)), Length(area.height.min(11)));
         let Some(inner) = self.dialog.render(&frame, bounds, buf) else {
             return;
         };
-        let [status, _, actions, hint] = Layout::vertical([
+        let pad_x = u16::from(inner.width >= 25);
+        let pad_y = u16::from(inner.height >= 8);
+        let inner = inner.inner(Margin::new(pad_x, pad_y));
+        let [status, _, actions, _, hint] = Layout::vertical([
             Length(u16::from(inner.height >= 4)),
             Length(u16::from(inner.height >= 6)),
             Min(0),
+            Length(u16::from(inner.height >= 7)),
             Length(u16::from(inner.height >= 5)),
         ])
         .areas(inner);

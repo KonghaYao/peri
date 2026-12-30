@@ -7,7 +7,10 @@
 //! 通过 panel_shell! 渲染。
 
 use super::form;
+use peri_theme::theme::ThemeDefinition;
+use peri_tui_components::choice::ChoiceKind;
 use peri_tui_components::textarea::{TextAreaRenderOptions, TextAreaStyles};
+use std::ops::Range;
 
 use crate::app::panel_types::PanelKind;
 
@@ -57,7 +60,6 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 外部滚动状态——面板滚轮仲裁（panel_scroll.rs）驱动，统一 3 行/格
     let sv = hooks.use_state(ScrollViewState::default);
     let interaction = pending_store.read().clone();
-    let pending: Option<AskUser> = interaction.as_ref().map(|p| p.payload.clone());
     let _ = pending_store;
     let _ = hooks.use_atom(&LANG_VERSION);
     // 动态换行宽度：跟随终端实际宽度，避免宽终端下内容被压缩在 80 列内
@@ -76,9 +78,6 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         &mut sv.write_no_update(),
     );
 
-    let pending_for_closure = pending.clone();
-    let interaction_for_closure = interaction.clone();
-
     // 面板绘制区域（上一帧）——鼠标点击行号反推
     let previous_size = hooks.use_previous_size();
     let area;
@@ -87,6 +86,13 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         area = tracker.rect;
     }
 
+    let (lines, hits) = build_lines(
+        interaction.as_ref().map(|snapshot| &snapshot.payload),
+        &form.read(),
+        &theme_def.read(),
+        wrap_width,
+    );
+
     // ── 事件处理 ────────────────────────────────────────────────────────────
     hooks.use_event_handler_with_options(
         EventScope::Current,
@@ -94,7 +100,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         EventOptions { hit_test: true },
         move |event| {
             // 鼠标：区域内左键点击 = 激活对应行（选项=选中，自定义输入=进入 typing）。
-            // 选项区行高动态（wrap 折行），与渲染同构计算行分布。
+            // 命中范围来自绘制时的折行结果，包含说明行和自定义答案。
             if let Event::Mouse(mouse) = event {
                 if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
                     return EventResult::Ignored;
@@ -108,7 +114,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
                 // 顶部/底部边框行与滚动条列不命中
                 let row = mouse.row;
-                if row <= area.y || row >= area.y + area.height.saturating_sub(1) {
+                if row <= area.y || row >= area.bottom().saturating_sub(1) {
                     return EventResult::Consumed;
                 }
                 if peri_tui_components::panel_mouse::is_scrollbar_column(&mouse, area) {
@@ -119,98 +125,35 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     return EventResult::Consumed;
                 }
                 let visual = row - area.y - 1;
-                // Release the shared form guard before a mouse action writes it.
-                let focused = form.read().focused;
-                if let Some(au) = pending_for_closure.as_ref()
-                    && !au.questions.is_empty()
-                    && let Some(q) = au.questions.get(focused.min(au.questions.len() - 1))
-                {
-                    let q_idx = focused.min(au.questions.len() - 1);
-                    // 行分布：0 空行 / 1 Tab / 2 分隔线 / 3 空行 / 问题 wrap 行 / 空行 / 选项区 / 自定义输入区
-                    let mut cur =
-                        4u16 + elicitation_header_rows(pending_for_closure.as_ref(), wrap_width);
-                    let question_text = if q.question.is_empty() {
-                        q.header.clone()
-                    } else {
-                        format!("  {}", q.question)
-                    };
-                    cur += wrap_text(&question_text, wrap_width).len() as u16;
-                    cur += 1; // 问题与选项间的空行
-
-                    {
-                        let iteration_items = q.options.iter().enumerate();
-                        for (opt_i, opt) in iteration_items {
-                            let label_rows =
-                                wrap_text(&format!("  ○ {}", opt.label), wrap_width).len() as u16;
-                            let desc_rows = if opt.description.is_empty() {
-                                0
-                            } else {
-                                wrap_text(&format!("    {}", opt.description), wrap_width).len()
-                                    as u16
-                            };
-                            if visual >= cur && visual < cur + label_rows + desc_rows {
-                                // Space 语义：选中/取消该选项
-                                form.write().toggle_option(q_idx, opt_i, q.multi_select);
-                                return EventResult::Consumed;
-                            }
-                            cur += label_rows + desc_rows;
-                        }
+                let hit = hits.at(visual, sv.read().offset().y);
+                match hit {
+                    Some(AskHit::Preset(index)) => {
+                        form.write()
+                            .toggle_option(hits.question, index, hits.multi_select);
                     }
-
-                    // 自定义输入区（MCP 布尔/枚举字段只允许选预设值）
-                    if q.allows_custom_text() {
-                        let custom_rows = {
-                            let has_custom = form
-                                .read()
-                                .custom_answers
-                                .get(q_idx)
-                                .map(|ca| ca.is_some())
-                                .unwrap_or(false);
-                            if has_custom {
-                                let existing = form
-                                    .read()
-                                    .custom_answers
-                                    .get(q_idx)
-                                    .cloned()
-                                    .flatten()
-                                    .unwrap_or_default();
-                                wrap_text(&existing, wrap_width.saturating_sub(4)).len() as u16
-                            } else {
-                                1
-                            }
-                        };
-                        if visual >= cur && visual < cur + custom_rows {
-                            // Space 在自定义选项的语义：进入 typing
-                            form.write().begin_custom_input(q_idx);
-                            return EventResult::Consumed;
-                        }
-                    }
-                    // 外部 MCP elicitation：可点击的「取消」与「拒绝作答」行
-                    // （与 Esc → 确认弹窗的 decline 保持同一响应语义）。
-                    if let Some(snapshot) = interaction_for_closure.as_ref()
-                        && snapshot.payload.elicitation.is_some()
-                    {
-                        if visual == cur + 1 {
+                    Some(AskHit::Custom) => form.write().begin_custom_input(hits.question),
+                    Some(action @ (AskHit::Cancel | AskHit::Reject)) => {
+                        if let Some(snapshot) = interaction.as_ref() {
                             if let Some(tx) = ASK_USER_RESPONSE_TX.get() {
-                                let _ = tx.send(AskUserResponseAction::Cancel {
-                                    owner: snapshot.owner.clone(),
-                                    request_id_str: snapshot.request_id_json.clone(),
-                                });
+                                let owner = snapshot.owner.clone();
+                                let request_id_str = snapshot.request_id_json.clone();
+                                let response = if action == AskHit::Cancel {
+                                    AskUserResponseAction::Cancel {
+                                        owner,
+                                        request_id_str,
+                                    }
+                                } else {
+                                    AskUserResponseAction::Reject {
+                                        owner,
+                                        request_id_str,
+                                    }
+                                };
+                                let _ = tx.send(response);
                             }
                             panel_registry::close_ask_user_panel_for_owner(&snapshot.owner);
-                            return EventResult::Consumed;
-                        }
-                        if visual == cur + 2 {
-                            if let Some(tx) = ASK_USER_RESPONSE_TX.get() {
-                                let _ = tx.send(AskUserResponseAction::Reject {
-                                    owner: snapshot.owner.clone(),
-                                    request_id_str: snapshot.request_id_json.clone(),
-                                });
-                            }
-                            panel_registry::close_ask_user_panel_for_owner(&snapshot.owner);
-                            return EventResult::Consumed;
                         }
                     }
+                    None => {}
                 }
                 // 区域内点击（未命中行）也消费，防止穿透
                 return EventResult::Consumed;
@@ -227,17 +170,16 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 return EventResult::Ignored;
             }
 
-            if !form.read().accepts_key(&key, pending_for_closure.as_ref()) {
+            let pending = interaction.as_ref().map(|snapshot| &snapshot.payload);
+            if !form.read().accepts_key(&key, pending) {
                 return EventResult::Ignored;
             }
-            let outcome = form
-                .write()
-                .handle_key(&key, pending_for_closure.as_ref(), wrap_width);
+            let outcome = form.write().handle_key(&key, pending, wrap_width);
             match outcome {
                 FormOutcome::Ignored => EventResult::Ignored,
                 FormOutcome::Consumed => EventResult::Consumed,
                 FormOutcome::Submit(answers) => {
-                    if let Some(snapshot) = interaction_for_closure.as_ref()
+                    if let Some(snapshot) = interaction.as_ref()
                         && let Some(tx) = ASK_USER_RESPONSE_TX.get()
                     {
                         let open_url = match snapshot.payload.elicitation.as_ref() {
@@ -264,7 +206,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
                 FormOutcome::RequestCancel => {
                     // ESC requests confirmation; the popup retains the request owner.
-                    let Some(snapshot) = interaction_for_closure.as_ref() else {
+                    let Some(snapshot) = interaction.as_ref() else {
                         return EventResult::Consumed;
                     };
                     let payload = crate::kit::atoms::ConfirmPayload::new(
@@ -284,14 +226,65 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         },
     );
 
-    // ── 渲染 ────────────────────────────────────────────────────────────────
-    let form_read = form.read();
-    let guard = theme_def.read();
+    // 面板滚轮仲裁注册（每帧覆盖写入，area 用上一帧组件区域）
+    crate::kit::panel_scroll::register_panel_scroll(PanelKind::AskUser, previous_size, sv);
+
+    // Text alone fills the viewport, so the scroll view would never see
+    // overflow. Use the same wrapped rows that produced the hit ranges.
+    let content_height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    panel_shell!(PanelKind::AskUser, {
+        element!(
+            ScrollView(
+                scrollbars: panel_registry::clean_scrollbars(),
+                state: Some(sv),
+                width: Constraint::Fill(1),
+                height: Constraint::Fill(1),
+            ) {
+                View(height: Constraint::Length(content_height), width: Constraint::Fill(1)) {
+                    Text(text: ratatui_kit::ratatui::text::Text::from(lines))
+                }
+            }
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AskHit {
+    Preset(usize),
+    Custom,
+    Cancel,
+    Reject,
+}
+
+#[derive(Default)]
+pub(super) struct FormHits {
+    question: usize,
+    multi_select: bool,
+    rows: Vec<(Range<usize>, AskHit)>,
+}
+
+impl FormHits {
+    pub(super) fn at(&self, visual_row: u16, scroll: u16) -> Option<AskHit> {
+        let row = usize::from(visual_row) + usize::from(scroll);
+        self.rows
+            .iter()
+            .find_map(|(range, hit)| range.contains(&row).then_some(*hit))
+    }
+}
+
+/// Keep one hit range per choice, independent of the number of wrapped lines.
+pub(super) fn build_lines(
+    pending: Option<&AskUser>,
+    form_read: &FormState,
+    guard: &ThemeDefinition,
+    wrap_width: usize,
+) -> (Vec<Line<'static>>, FormHits) {
+    let mut hits = FormHits::default();
     let popup_tokens = &guard.component.popup;
     let semantic = &guard.semantic;
     let mut lines: Vec<Line<'_>> = Vec::new();
 
-    match &pending {
+    match pending {
         None => {
             lines.push(Line::from(""));
             lines.push(
@@ -360,7 +353,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
             // 与其他面板共用选中底色，已回答标记仍由表单提供。
             lines.push(Line::from(""));
-            let tabs = peri_tui_components::tabs::TabStyles::panel(&guard);
+            let tabs = peri_tui_components::tabs::TabStyles::panel(guard);
             let tab_spans: Vec<ratatui::text::Span> = au
                 .questions
                 .iter()
@@ -403,47 +396,43 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     .map(|ca| ca.is_some())
                     .unwrap_or(false);
 
-                // 预设选项列表
-                let selected_indices = answers_read.get(focused_idx).cloned().unwrap_or_default();
+                // 问答允许取消单选，并按点击次序提交多选。只借用标准选项外观。
+                hits.question = focused_idx;
+                hits.multi_select = q.multi_select;
+                let kind = if q.multi_select {
+                    ChoiceKind::CheckboxGroup
+                } else {
+                    ChoiceKind::RadioGroup
+                };
+                let selected_indices = answers_read.get(focused_idx);
                 let fopt = form_read.focused_option;
-                let options = peri_tui_components::list::ListRowStyles::panel(&guard);
-
-                // Typing 模式下隐藏预设选项的选中状态
-                {
-                    let iteration_items = q.options.iter().enumerate();
-                    for (opt_i, opt) in iteration_items {
-                        let is_selected = if typing || has_custom_answer_current {
-                            false
-                        } else {
-                            selected_indices.contains(&opt_i)
-                        };
-                        let is_focused_opt = !typing && opt_i == fopt;
-                        let mark = if is_selected {
-                            if q.multi_select { "☑" } else { "●" }
-                        } else if q.multi_select {
-                            "☐"
-                        } else {
-                            "○"
-                        };
-
-                        let style = options.choice(is_selected, is_focused_opt);
-                        let label_line = format!("  {} {}", mark, opt.label);
-                        for wrapped in wrap_text(&label_line, wrap_width) {
-                            lines.push(Line::from(wrapped).style(style));
-                        }
-                        if !opt.description.is_empty() {
-                            let desc_line = format!("    {}", opt.description);
-                            for wrapped in wrap_text(&desc_line, wrap_width) {
-                                lines.push(Line::from(wrapped).fg(semantic.text.dim));
-                            }
+                let options = peri_tui_components::list::ListRowStyles::panel(guard);
+                for (index, opt) in q.options.iter().enumerate() {
+                    let start = lines.len();
+                    let selected = !typing
+                        && !has_custom_answer_current
+                        && selected_indices.is_some_and(|selected| selected.contains(&index));
+                    let focused = !typing && index == fopt;
+                    let style = options.choice(selected, focused);
+                    let cursor = options.row(focused).compact_prefix();
+                    let label = format!("{cursor}{}{}", kind.prefix(selected), opt.label);
+                    for wrapped in wrap_text(&label, wrap_width) {
+                        lines.push(Line::from(wrapped).style(style));
+                    }
+                    if !opt.description.is_empty() {
+                        for wrapped in wrap_text(&format!("    {}", opt.description), wrap_width) {
+                            lines.push(Line::from(wrapped).fg(semantic.text.dim));
                         }
                     }
+                    hits.rows.push((start..lines.len(), AskHit::Preset(index)));
                 }
 
                 // ── 自定义输入入口（MCP 布尔/枚举字段不提供自由文本） ──
                 if q.allows_custom_text() {
+                    let start = lines.len();
                     let custom_option_index = q.options.len();
                     let is_custom_focused = !typing && fopt == custom_option_index;
+                    let cursor = options.row(is_custom_focused).compact_prefix();
 
                     if typing {
                         // Typing 模式：使用 TextArea 渲染
@@ -463,7 +452,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     cursor: st_read.cursor,
                                     selection_range: None,
                                     placeholder: Some(&i18n::tr("ask-user-placeholder")),
-                                    styles: TextAreaStyles::from_theme(&guard),
+                                    styles: TextAreaStyles::from_theme(guard),
                                     max_width: wrap_width,
                                     viewport_height: viewport,
                                     show_cursor: true,
@@ -484,12 +473,17 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             .cloned()
                             .flatten()
                             .unwrap_or_default();
-                        let mark = if q.multi_select { "☑" } else { "●" };
+                        let prefix = format!("{cursor}  {}", kind.prefix(true));
                         let custom_style = options.choice(true, is_custom_focused);
-                        for wrapped in wrap_text(&existing, wrap_width.saturating_sub(4)) {
-                            lines.push(
-                                Line::from(format!("    {} {}", mark, wrapped)).style(custom_style),
-                            );
+                        let indent = " ".repeat(prefix.width());
+                        for (line, wrapped) in
+                            wrap_text(&existing, wrap_width.saturating_sub(prefix.width()))
+                                .into_iter()
+                                .enumerate()
+                        {
+                            let prefix = if line == 0 { &prefix } else { &indent };
+                            lines
+                                .push(Line::from(format!("{prefix}{wrapped}")).style(custom_style));
                         }
                     } else {
                         // 未输入：显示占位提示
@@ -499,10 +493,11 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             options.row(false).detail
                         };
                         lines.push(
-                            Line::from(format!("    {}", i18n::tr("ask-user-placeholder")))
+                            Line::from(format!("{cursor}  {}", i18n::tr("ask-user-placeholder")))
                                 .style(custom_style),
                         );
                     }
+                    hits.rows.push((start..lines.len(), AskHit::Custom));
                 }
 
                 if q.options.is_empty() && q.allows_custom_text() {
@@ -515,11 +510,15 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // 外部 MCP elicitation：保留明确的取消与拒绝操作（Esc 仍走 decline 确认）。
             if au.elicitation.is_some() {
                 lines.push(Line::from(""));
+                hits.rows
+                    .push((lines.len()..lines.len() + 1, AskHit::Cancel));
                 lines.push(
                     Line::from(format!("  [{}]", i18n::tr("panel-ask-user-cancel")))
                         .fg(semantic.status.warning)
                         .add_modifier(Modifier::BOLD),
                 );
+                hits.rows
+                    .push((lines.len()..lines.len() + 1, AskHit::Reject));
                 lines.push(
                     Line::from(format!("  [{}]", i18n::tr("panel-ask-user-decline")))
                         .fg(semantic.status.warning)
@@ -597,21 +596,7 @@ pub fn AskUserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
     }
 
-    // 面板滚轮仲裁注册（每帧覆盖写入，area 用上一帧组件区域）
-    crate::kit::panel_scroll::register_panel_scroll(PanelKind::AskUser, previous_size, sv);
-
-    panel_shell!(PanelKind::AskUser, {
-        element!(
-            ScrollView(
-                scrollbars: panel_registry::clean_scrollbars(),
-                state: Some(sv),
-                width: Constraint::Fill(1),
-                height: Constraint::Fill(1),
-            ) {
-                Text(text: ratatui_kit::ratatui::text::Text::from(lines))
-            }
-        )
-    })
+    (lines, hits)
 }
 
 /// CJK 安全的文本折行：按 max_width 列宽拆分文本为多行。
@@ -698,71 +683,4 @@ fn url_host(url: &str) -> String {
 /// 展示时不带 query/fragment：server 可能把一次性 token 放进 query，避免泄漏。
 fn displayable_url(url: &str) -> String {
     url.split(['?', '#']).next().unwrap_or(url).to_string()
-}
-
-/// 外部 elicitation 在 Tab 之前额外渲染的行数；点击行映射必须与渲染同构。
-fn elicitation_header_rows(pending: Option<&AskUser>, wrap_width: usize) -> u16 {
-    let Some(presentation) = pending.and_then(|ask| ask.elicitation.as_ref()) else {
-        return 0;
-    };
-    match presentation {
-        peri_acp_types::event_data::ElicitationPresentation::Form { .. } => 2,
-        peri_acp_types::event_data::ElicitationPresentation::Url { message, .. } => {
-            let message_rows = if message.is_empty() {
-                0
-            } else {
-                wrap_text(&format!("  {message}"), wrap_width).len() as u16
-            };
-            // 空行 + 来源 + 标题 + 消息 + 域名 + 地址
-            5 + message_rows
-        }
-    }
-}
-
-#[cfg(test)]
-mod elicitation_header_rows_test {
-    use super::*;
-    use peri_acp_types::event_data::{AskUser, ElicitationPresentation};
-
-    fn ask(presentation: ElicitationPresentation) -> AskUser {
-        AskUser {
-            questions: Vec::new(),
-            elicitation: Some(presentation),
-        }
-    }
-
-    fn url_rows(message: &str, wrap_width: usize) -> u16 {
-        elicitation_header_rows(
-            Some(&ask(ElicitationPresentation::Url {
-                server: "s".into(),
-                tool: "t".into(),
-                message: message.into(),
-                url: "https://example.com".into(),
-                elicitation_id: String::new(),
-            })),
-            wrap_width,
-        )
-    }
-
-    #[test]
-    fn header_rows_match_the_rendered_prefix() {
-        assert_eq!(elicitation_header_rows(None, 80), 0);
-        assert_eq!(
-            elicitation_header_rows(
-                Some(&ask(ElicitationPresentation::Form {
-                    server: "s".into(),
-                    tool: "t".into(),
-                })),
-                80
-            ),
-            2
-        );
-        assert_eq!(url_rows("", 80), 5);
-        assert_eq!(url_rows("short", 80), 6);
-        let long = "x".repeat(200);
-        assert_eq!(
-            url_rows(&long, 80),
-            5 + wrap_text(&format!("  {long}"), 80).len() as u16
-        );
-    }
 }

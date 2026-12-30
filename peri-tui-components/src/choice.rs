@@ -20,6 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
+use crate::button::{ButtonChrome, ButtonSpec, ButtonState, ButtonTone, button_visual};
 use crate::list::{ListMetrics, ListRowStyles, ListViewport};
 use crate::list_nav::{
     clamp_selection, cycle_next, cycle_previous, next_selection, previous_selection,
@@ -41,6 +42,18 @@ pub enum ChoiceKind {
 }
 
 impl ChoiceKind {
+    /// Prefix for a custom (e.g. wrapped) option row, including its label gap.
+    #[must_use]
+    pub fn prefix(self, checked: bool) -> &'static str {
+        match (self, checked) {
+            (Self::CheckboxGroup, true) => "◼ ",
+            (Self::CheckboxGroup, false) => "◻ ",
+            (Self::RadioGroup, true) => "◉ ",
+            (Self::RadioGroup, false) => "○ ",
+            _ => "",
+        }
+    }
+
     fn follows(self) -> bool {
         matches!(self, Self::Automatic | Self::RadioGroup)
     }
@@ -48,6 +61,33 @@ impl ChoiceKind {
     fn multiple(self) -> bool {
         matches!(self, Self::Multiple | Self::CheckboxGroup)
     }
+}
+
+/// One value of an inline choice row. The host owns navigation and activation.
+#[must_use]
+pub fn segment(
+    label: &str,
+    selected: bool,
+    tone: ButtonTone,
+    state: ButtonState,
+    theme: &ThemeDefinition,
+) -> Span<'static> {
+    if !selected {
+        return Span::styled(
+            format!(" {label}"),
+            Style::new().fg(theme.semantic.text.muted),
+        );
+    }
+    let visual = button_visual(
+        ButtonSpec {
+            label,
+            chrome: ButtonChrome::Filled,
+            tone,
+            state,
+        },
+        theme,
+    );
+    Span::styled(visual.text, visual.style)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -194,10 +234,11 @@ impl Listbox {
             } else {
                 style.fg(theme.semantic.text.muted)
             };
-            let (prefix, suffix) = match self.kind {
-                ChoiceKind::CheckboxGroup => (if checked { "◼ " } else { "◻ " }, ""),
-                ChoiceKind::RadioGroup => (if checked { "◉ " } else { "○ " }, ""),
-                _ => ("", if checked { " ✓" } else { "" }),
+            let prefix = self.kind.prefix(checked);
+            let suffix = if prefix.is_empty() && checked {
+                " ✓"
+            } else {
+                ""
             };
             let budget = usize::from(row.width).saturating_sub(prefix.width() + suffix.width());
             let label = truncate_to_width(label, budget);

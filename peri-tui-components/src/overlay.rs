@@ -10,10 +10,12 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Widget};
+use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use ratatui_kit::crossterm::event::MouseEvent;
 
 use crate::button::{ButtonChrome, ButtonSpec, ButtonState, ButtonTone, button_visual};
+use crate::scroll_area::ScrollArea;
+use crate::scrollbar::ScrollbarStyles;
 
 /// Shared emphasis for modal and inline titles, independent of alignment.
 #[must_use]
@@ -38,6 +40,7 @@ pub enum OverlayHit {
 }
 
 /// 弹窗外壳：居中的标题行与上下边框。尺寸与位置由宿主决定。
+#[derive(Clone)]
 pub struct OverlayFrame<'a> {
     title: Line<'a>,
     border: Style,
@@ -160,6 +163,117 @@ impl OverlayActions {
         } else {
             None
         }
+    }
+}
+
+/// 确认和审批共用的底栏。使用绝对坐标，让绘制、点击和缩放后的命中保持一致。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ActionLayout {
+    pub confirm: Rect,
+    pub back: Rect,
+}
+
+impl ActionLayout {
+    #[must_use]
+    pub fn action_at(self, column: u16, row: u16) -> Option<OverlayAction> {
+        let point = (column, row).into();
+        if self.confirm.contains(point) {
+            Some(OverlayAction::Confirm)
+        } else if self.back.contains(point) {
+            Some(OverlayAction::Back)
+        } else {
+            None
+        }
+    }
+}
+
+impl OverlayActions {
+    /// 先为按钮留出空间。窄屏容不下整行就上下排，不能显示完整标签时不创建热区。
+    #[must_use]
+    pub fn layout(&self, area: Rect) -> ActionLayout {
+        let primary = self.confirm.1 - self.confirm.0;
+        let secondary = self.back.1 - self.back.0;
+        let stacked = area.width < self.back.1;
+        if area.height < BORDER_ROWS + 1 + u16::from(stacked) || area.width < primary.max(secondary)
+        {
+            return ActionLayout::default();
+        }
+        let bottom_pad = u16::from(area.height >= 7);
+        let y = area.bottom() - 2 - bottom_pad;
+        let x = area.x + self.confirm.0.min(area.width - primary.max(secondary));
+        ActionLayout {
+            confirm: Rect::new(x, y - u16::from(stacked), primary, 1),
+            back: Rect::new(
+                if stacked { x } else { area.x + self.back.0 },
+                y,
+                secondary,
+                1,
+            ),
+        }
+    }
+}
+
+/// 正文单独换行，长内容不能把操作挤出弹窗。宿主负责背景、焦点与业务动作。
+#[derive(Clone)]
+pub struct ActionPopup {
+    pub frame: OverlayFrame<'static>,
+    pub body: Vec<Line<'static>>,
+    pub buttons: Option<OverlayActions>,
+    pub hint: Option<Line<'static>>,
+    pub scrollbar: ScrollbarStyles,
+}
+
+impl ratatui::widgets::StatefulWidget for ActionPopup {
+    type State = ScrollArea;
+
+    fn render(self, area: Rect, buf: &mut Buffer, scroll: &mut Self::State) {
+        ratatui::widgets::StatefulWidget::render(&self, area, buf, scroll);
+    }
+}
+
+impl ratatui::widgets::StatefulWidget for &ActionPopup {
+    type State = ScrollArea;
+
+    fn render(self, area: Rect, buf: &mut Buffer, scroll: &mut Self::State) {
+        self.frame.render(area, buf);
+        let inner = self.frame.inner(area);
+        if inner.is_empty() {
+            return;
+        }
+        let mut end = inner.bottom();
+        if let Some(buttons) = &self.buttons {
+            let layout = buttons.layout(area);
+            if !layout.confirm.is_empty() {
+                end = layout.confirm.y;
+                if layout.confirm.y == layout.back.y {
+                    (&buttons.line).render(Rect::new(area.x, end, area.width, 1), buf);
+                    let x = layout.back.right().saturating_add(3);
+                    let width = area.right().saturating_sub(x).saturating_sub(2);
+                    if let Some(hint) = &self.hint
+                        && hint.width() <= usize::from(width)
+                    {
+                        hint.render(Rect::new(x, end, width, 1), buf);
+                    }
+                } else if let [_, primary, _, secondary] = buttons.line.spans.as_slice() {
+                    primary.render(layout.confirm, buf);
+                    secondary.render(layout.back, buf);
+                }
+            }
+        }
+        let inset = 2.min(inner.width.saturating_sub(1) / 2);
+        let width = inner.width - inset * 2;
+        let height = end.saturating_sub(inner.y);
+        let mut body = self.body.clone();
+        if height <= 5 {
+            body.retain(|line| line.width() != 0);
+        }
+        let text = Paragraph::new(body).wrap(Wrap { trim: false });
+        let rows = text.line_count(width);
+        let slack = height.saturating_sub(u16::try_from(rows).unwrap_or(u16::MAX));
+        let top = u16::from(slack >= 2);
+        let gap = u16::from(slack >= 1);
+        let viewport = Rect::new(inner.x + inset, inner.y + top, width, height - top - gap);
+        scroll.render_paragraph(viewport, buf, text, rows, self.scrollbar);
     }
 }
 

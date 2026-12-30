@@ -24,7 +24,7 @@
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyEventKind;
 use ratatui_kit::crossterm::event::MouseButton;
-use ratatui_kit::crossterm::event::MouseEventKind;
+use ratatui_kit::crossterm::event::{MouseEvent, MouseEventKind};
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
@@ -38,7 +38,9 @@ use ratatui_kit::ratatui::widgets::Paragraph;
 
 use crate::kit::mouse_router;
 use crate::kit::panels::model::PROFILE_KEYS;
+use peri_tui_components::dialog::{Dialog, DialogRoute};
 use peri_tui_components::list_nav::ListNavAction;
+use peri_tui_components::text::truncate_to_width;
 
 use peri_theme::atoms::THEME_ATOM;
 use unicode_width::UnicodeWidthStr;
@@ -64,9 +66,9 @@ fn switch_session_alias(index: usize) {
 }
 
 /// 四档行数（与 PROFILE_KEYS 长度一致）
-const ROW_COUNT: usize = 4;
+const ROW_COUNT: usize = PROFILE_KEYS.len();
 /// 弹窗总高度：内容 4 行 + 全边框上下各 1 行
-const POPUP_HEIGHT: u16 = 6;
+const POPUP_HEIGHT: u16 = ROW_COUNT as u16 + 2;
 /// 弹窗宽度下/上限
 const POPUP_WIDTH_MIN: u16 = 36;
 const POPUP_WIDTH_MAX: u16 = 80;
@@ -155,54 +157,27 @@ fn position_at_anchor(ax: u16, ay: u16, w: u16, h: u16, term_w: u16, term_h: u16
     (x, y.min(term_h.saturating_sub(h)))
 }
 
-/// 鼠标位置 → 档位索引（纯函数，可测试）。
-///
-/// 区域外（含 top/bottom border）返回 None。
-/// 行布局契约见文件头注释。
-fn row_index_at(row: u16, col: u16, area: &Rect) -> Option<usize> {
-    if row < area.y.saturating_add(1) || row >= area.y.saturating_add(area.height) {
-        return None;
-    }
-    if col < area.x || col >= area.x.saturating_add(area.width) {
-        return None;
-    }
-    let line_idx = (row - (area.y + 1)) as usize;
-    if line_idx < ROW_COUNT {
-        Some(line_idx)
-    } else {
-        None
-    }
-}
-
-/// 点击位置是否在弹窗矩形内（含全边框）。
-///
-/// 与 `row_index_at` 的区别：内容行判定对 top/bottom border 返回 None，
-/// 而 border 属于弹窗视觉范围——点击 border 不关闭弹窗，仅矩形外触发 dismiss。
-#[must_use]
-fn click_inside_popup(row: u16, col: u16, area: &Rect) -> bool {
-    row >= area.y
-        && row < area.y.saturating_add(area.height)
-        && col >= area.x
-        && col < area.x.saturating_add(area.width)
-}
-
-/// 左键点击裁决：内容行选中、边框内消费、矩形外关闭。
-///
-/// 抽成纯函数是为了让「外点关闭」在组件事件闭包之外可测。
+/// 悬停只更新候选档位，点按正文选中并关闭，点按边框仅消费。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuickSwitchClick {
+enum QuickSwitchPointer {
+    Highlight(usize),
     Select(usize),
     Dismiss,
     Consume,
 }
 
-fn click_action(row: u16, col: u16, area: &Rect) -> QuickSwitchClick {
-    if let Some(index) = row_index_at(row, col, area) {
-        QuickSwitchClick::Select(index)
-    } else if click_inside_popup(row, col, area) {
-        QuickSwitchClick::Consume
-    } else {
-        QuickSwitchClick::Dismiss
+fn pointer_action(mouse: MouseEvent, area: Rect) -> Option<QuickSwitchPointer> {
+    let route = Dialog::for_frame(Some(area)).mouse(mouse);
+    match (mouse.kind, route) {
+        (MouseEventKind::Moved, DialogRoute::Content) => Some(QuickSwitchPointer::Highlight(
+            usize::from(mouse.row - area.y - 1),
+        )),
+        (MouseEventKind::Down(MouseButton::Left), route) => Some(match route {
+            DialogRoute::Content => QuickSwitchPointer::Select(usize::from(mouse.row - area.y - 1)),
+            DialogRoute::Dismissed => QuickSwitchPointer::Dismiss,
+            _ => QuickSwitchPointer::Consume,
+        }),
+        _ => None,
     }
 }
 
@@ -245,18 +220,15 @@ pub fn ModelQuickSwitchPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
     };
     let width = popup_width(&rows);
     let height = POPUP_HEIGHT;
-    let (x, y) = match *anchor_store.read() {
-        Some((ax, ay)) => position_at_anchor(ax, ay, width, height, term_w, term_h),
-        // 防御：锚点缺失（异常路径）时渲染空，避免占位弹窗
-        None => {
-            return element!(Positioned(x: 0u16, y: 0u16, width: 0u16, height: 0u16, clear: false));
-        }
-    };
-    let area = Rect::new(x, y, width, height);
+    let area = anchor_store.read().map(|(ax, ay)| {
+        let (x, y) = position_at_anchor(ax, ay, width, height, term_w, term_h);
+        Rect::new(x, y, width, height)
+    });
 
     // ── 键盘导航（Current scope：弹窗激活期间才收事件）──
     hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
-        if let Event::Key(key) = event
+        if area.is_some()
+            && let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
             match peri_tui_components::list_nav::classify_list_nav(&key) {
@@ -290,7 +262,7 @@ pub fn ModelQuickSwitchPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
     // ── 鼠标 hover + 点击（Global scope，确保弹窗打开时事件可达）──
     // hover 仅在行号变化时更新选中项，避免 Moved 高频事件触发无谓重渲染。
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
-        if let Event::Mouse(mouse) = event {
+        if let (Some(area), Event::Mouse(mouse)) = (area, event) {
             // 被其他前景层遮挡时让路（防御性：遮挡判定集中见 kit/mouse_router.rs）。
             // 自身不算遮挡——POPUP_KIND 是单值，本弹窗渲染期间恒为自己的 kind，
             // 直接 is_occluded() 会恒真导致自身鼠标功能失效。
@@ -302,37 +274,31 @@ pub fn ModelQuickSwitchPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
             {
                 return EventResult::Ignored;
             }
-            match mouse.kind {
-                MouseEventKind::Moved => {
-                    if let Some(idx) = row_index_at(mouse.row, mouse.column, &area) {
-                        let mut s = sel.write();
-                        if *s != idx {
-                            *s = idx;
-                        }
-                        return EventResult::Consumed;
+            match pointer_action(mouse, area) {
+                Some(QuickSwitchPointer::Highlight(index)) => {
+                    if *sel.read() != index {
+                        *sel.write() = index;
                     }
                 }
-                MouseEventKind::Down(MouseButton::Left) => {
-                    // 点击弹窗矩形（含边框）之外 → 关闭弹窗（dismiss-on-outside-click）。
-                    // 矩形内非内容行（边框/padding）点击不关闭也不切换，Consumed 防止
-                    // 事件穿透到背景组件。
-                    match click_action(mouse.row, mouse.column, &area) {
-                        QuickSwitchClick::Select(index) => {
-                            switch_session_alias(index);
-                            crate::kit::popup_overlay::close_popup();
-                        }
-                        QuickSwitchClick::Dismiss => {
-                            crate::kit::popup_overlay::close_popup();
-                        }
-                        QuickSwitchClick::Consume => {}
-                    }
-                    return EventResult::Consumed;
+                Some(QuickSwitchPointer::Select(index)) => {
+                    switch_session_alias(index);
+                    crate::kit::popup_overlay::close_popup();
                 }
-                _ => {}
+                Some(QuickSwitchPointer::Dismiss) => {
+                    crate::kit::popup_overlay::close_popup();
+                }
+                Some(QuickSwitchPointer::Consume) => {}
+                None => return EventResult::Ignored,
             }
+            return EventResult::Consumed;
         }
         EventResult::Ignored
     });
+
+    // 锚点缺失时仍保持 hook 顺序，两个 handler 都让路。
+    let Some(Rect { x, y, .. }) = area else {
+        return element!(Positioned(x: 0u16, y: 0u16, width: 0u16, height: 0u16, clear: false));
+    };
 
     // ── 渲染 ──
     let guard = theme_def.read();
@@ -355,7 +321,7 @@ pub fn ModelQuickSwitchPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
             };
             // 只显示 `alias model` 两段（用户要求精简）
             let alias_span = format!(" {} {}", prefix, row.alias);
-            let model_text = truncate_str(&row.model, 36);
+            let model_text = truncate_to_width(&row.model, 36);
             if is_sel {
                 lines.push(Line::from(vec![
                     Span::styled(alias_span, Style::new().fg(semantic.accent).bold()),
@@ -397,25 +363,6 @@ pub fn ModelQuickSwitchPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
             }
         }
     )
-}
-
-/// 按显示宽度截断字符串，超长加省略号（输出总宽度 ≤ max_width）。
-fn truncate_str(s: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max_width {
-        s.to_string()
-    } else {
-        let mut out = String::new();
-        let mut w = 0usize;
-        for ch in s.chars() {
-            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if w + cw > max_width.saturating_sub(1) {
-                break;
-            }
-            out.push(ch);
-            w += cw;
-        }
-        format!("{out}…")
-    }
 }
 
 #[cfg(test)]

@@ -56,3 +56,82 @@ fn explicit_decisions_block_escape_and_outside_clicks() {
     assert_eq!(dialog.key(escape), DialogRoute::Dismissed);
     assert_eq!(dialog.key(escape), DialogRoute::Background);
 }
+
+#[test]
+fn only_explicit_clicks_on_the_displayed_buttons_make_a_decision() {
+    use OverlayAction::{Back, Confirm};
+    let area = Rect::new(10, 5, 40, 10);
+    let buttons =
+        crate::overlay::actions("确认", "返回", &peri_theme::builtin::dark_theme()).layout(area);
+    let dialog = Dialog::for_frame(Some(area));
+    let action = |event| dialog.decision(&Event::Mouse(event), Some(buttons));
+    assert_eq!(action(click(9, 7)), None);
+    assert_eq!(action(click(50, 7)), None);
+    assert_eq!(action(click(11, 5)), None);
+    assert_eq!(action(click(11, 14)), None);
+    assert_eq!(action(click(12, 12)), Some(Confirm));
+    assert_eq!(action(click(17, 12)), Some(Confirm));
+    assert_eq!(action(click(19, 12)), None);
+    assert_eq!(action(click(20, 12)), Some(Back));
+    assert_eq!(action(click(25, 12)), Some(Back));
+    assert_eq!(action(click(26, 12)), None);
+    assert_eq!(action(click(20, 8)), None);
+    assert!(dialog.owns_click(&Event::Mouse(click(11, 5))));
+    assert!(!dialog.owns_click(&Event::Mouse(click(9, 7))));
+    for kind in [
+        MouseEventKind::Up(MouseButton::Left),
+        MouseEventKind::Down(MouseButton::Right),
+        MouseEventKind::ScrollDown,
+        MouseEventKind::Moved,
+    ] {
+        assert_eq!(
+            action(MouseEvent {
+                kind,
+                ..click(20, 12)
+            }),
+            None
+        );
+    }
+    assert!(
+        dialog.is_open(),
+        "the host must validate the snapshot before closing"
+    );
+}
+
+#[test]
+fn decisions_require_explicit_keypresses_and_clicks_require_a_measured_frame() {
+    let mut dialog = Dialog::for_frame(None);
+    let enter = KeyEvent::from(KeyCode::Enter);
+    let esc = KeyEvent::from(KeyCode::Esc);
+    assert_eq!(dialog.decision(&Event::Mouse(click(0, 0)), None), None);
+    assert_eq!(
+        dialog.decision(&Event::Key(enter), None),
+        Some(OverlayAction::Confirm)
+    );
+    assert_eq!(
+        dialog.decision(&Event::Key(esc), None),
+        Some(OverlayAction::Back)
+    );
+    for key in [enter, esc] {
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert_eq!(
+                dialog.decision(&Event::Key(KeyEvent { kind, ..key }), None),
+                None
+            );
+        }
+        assert_eq!(
+            dialog.decision(
+                &Event::Key(KeyEvent {
+                    modifiers: KeyModifiers::CONTROL,
+                    ..key
+                }),
+                None
+            ),
+            None
+        );
+    }
+    dialog.set_dismissible(false);
+    assert_eq!(dialog.decision(&Event::Key(esc), None), None);
+    dialog.close();
+    assert_eq!(dialog.decision(&Event::Key(enter), None), None);
+}

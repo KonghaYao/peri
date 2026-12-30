@@ -692,17 +692,7 @@ pub(super) fn scroll_focus_into_view(ctx: &LoginEventCtx) {
     let row = render::focus_row(edit_state, &auth, focus, area.width);
     let total = render::line_count(edit_state, &auth, focus, area.width);
     drop(auth);
-    let max_offset = total.saturating_sub(height);
-    let mut sv = ctx.sv.write();
-    let offset = sv.offset().y as usize;
-    let next = if row < offset {
-        row
-    } else if row >= offset + height {
-        row + 1 - height
-    } else {
-        offset
-    };
-    sv.set_offset(Position::new(0, next.min(max_offset) as u16));
+    peri_tui_components::scroll_area::reveal_row(&mut ctx.sv.write(), row, total, height);
 }
 
 /// 事件处理上下文：本帧区域 + 面板句柄 + 列表快照。

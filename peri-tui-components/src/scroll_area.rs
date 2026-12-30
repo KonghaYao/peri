@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::Widget;
+use ratatui_kit::components::scroll_view::ScrollViewState;
 
 use crate::scrollbar::{SCROLL_LINES, ScrollbarStyles, VerticalBar, VerticalPress, bounded_offset};
 use crate::selection::{
@@ -66,6 +67,25 @@ pub struct ScrollArea {
     drag: Option<Drag>,
     text: bool,
     selection: Option<(SelectionPoint, SelectionPoint)>,
+}
+
+/// Smallest movement that exposes a row, including after content shrinks.
+fn reveal_offset(offset: usize, row: usize, total: usize, height: usize) -> usize {
+    if height == 0 || total == 0 {
+        return offset;
+    }
+    let row = row.min(total - 1);
+    offset
+        .clamp(row.saturating_sub(height - 1), row)
+        .min(total.saturating_sub(height))
+}
+
+/// Reveal a logical row in a host-owned ScrollView without changing its horizontal position.
+pub fn reveal_row(state: &mut ScrollViewState, row: usize, total: usize, height: usize) {
+    let mut offset = state.offset();
+    let next = reveal_offset(offset.y.into(), row, total, height);
+    offset.y = u16::try_from(next).unwrap_or(u16::MAX);
+    state.set_offset(offset);
 }
 
 impl ScrollArea {
@@ -139,8 +159,7 @@ impl ScrollArea {
         if !area.is_empty()
             && let Some(index) = self.reveal.take()
         {
-            let row = index.min(total.saturating_sub(1));
-            self.offset = self.offset.clamp(row.saturating_sub(height - 1), row);
+            self.offset = reveal_offset(self.offset, index, total, height);
         }
         self.drawn_offset = self.offset;
         self.bar = if self.options.scrollbar && area.width >= 2 {
@@ -149,6 +168,28 @@ impl ScrollArea {
             None
         };
         self.offset..self.offset.saturating_add(height).min(total)
+    }
+
+    /// Scroll wrapped text by visual rows. The host reserves a column next to
+    /// the paragraph for the scrollbar so its appearance cannot change wrapping.
+    pub(crate) fn render_paragraph(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        paragraph: ratatui::widgets::Paragraph<'_>,
+        rows: usize,
+        styles: ScrollbarStyles,
+    ) {
+        let mut with_bar = area;
+        if area.right() < buf.area.right() {
+            with_bar.width += 1;
+        }
+        let visible = self.layout(with_bar, rows, false);
+        let offset = u16::try_from(visible.start).unwrap_or(u16::MAX);
+        paragraph.scroll((offset, 0)).render(area, buf);
+        if let Some(bar) = self.bar {
+            bar.paint(with_bar, buf, styles.thumb, styles.arrow);
+        }
     }
 
     /// Draw an arbitrarily large set without materializing offscreen content.

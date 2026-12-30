@@ -2,10 +2,11 @@
 
 use super::{DiscoverDetailAction, PluginSearchResultItem, SearchState};
 use crate::application::operations::{CompletionGate, OperationScope, OperationTicket};
-use peri_tui_components::textarea::TextAreaState;
+use peri_tui_components::input::TextField;
+use ratatui_kit::crossterm::event::KeyEvent;
 
 pub(super) struct DiscoverState {
-    pub editor: TextAreaState,
+    pub editor: TextField,
     pub focused: bool,
     pub status: SearchState,
     pub selected: usize,
@@ -20,7 +21,7 @@ pub(super) struct DiscoverState {
 impl Default for DiscoverState {
     fn default() -> Self {
         Self {
-            editor: TextAreaState::default(),
+            editor: TextField::default(),
             focused: false,
             status: SearchState::Idle,
             selected: 0,
@@ -52,18 +53,25 @@ impl DiscoverState {
 
     pub fn close(&mut self) {
         self.invalidate();
-        self.editor = TextAreaState::default();
+        self.editor = TextField::default();
         self.focused = false;
     }
 
-    pub fn edit(&mut self, action: impl FnOnce(&mut TextAreaState)) {
-        self.invalidate();
-        action(&mut self.editor);
+    pub fn edit(&mut self, key: KeyEvent) -> bool {
+        let previous = self.editor.value().to_owned();
+        if !self.editor.key(key) {
+            return false;
+        }
+        // Cursor motion and selection must not cancel an in-flight request.
+        if self.editor.value() != previous {
+            self.invalidate();
+        }
         self.focused = true;
+        true
     }
 
     pub fn begin_search(&mut self, scope: OperationScope) -> Option<OperationTicket> {
-        if self.editor.text.is_empty() {
+        if self.editor.value().is_empty() {
             return None;
         }
         // Session changes are normally projected before user input; reject a
@@ -108,7 +116,7 @@ impl DiscoverState {
         if let Some(results) = &self.results {
             return results.iter().collect();
         }
-        let query = self.editor.text.to_lowercase();
+        let query = self.editor.value().to_lowercase();
         local
             .iter()
             .filter(|item| {

@@ -3,11 +3,8 @@
 use peri_middlewares::mcp::{DiagnosticScope, DiagnosticStatus};
 use peri_theme::theme::ThemeDefinition;
 use peri_tui_components::list::ListRowStyles;
-use ratatui_kit::AnyElement;
-use ratatui_kit::components::table::{
-    HighlightSpacing, RenderTableRow, Table, TableBorderMode, TableCell, TableCellAlignment,
-    TableColumn, TableWrapMode,
-};
+use peri_tui_components::table::Grid;
+use ratatui_kit::components::table::{RenderTableRow, TableCell, TableCellAlignment, TableColumn};
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
@@ -24,10 +21,6 @@ pub(super) const HEADER_ROWS: usize = 3;
 pub(super) const FOOTER_ROWS: usize = 2;
 /// 底部固定行数（带反馈）：空行 + 反馈 + 空行 + 提示。
 pub(super) const FOOTER_ROWS_WITH_FEEDBACK: usize = 4;
-/// Grid 表格在数据行之前占用的行数：上边框、表头、表头分隔线。
-pub(super) const TABLE_ROWS_BEFORE_DATA: usize = 3;
-/// Grid 表格在数据行之后占用的行数：下边框。
-pub(super) const TABLE_ROWS_AFTER_DATA: usize = 1;
 
 /// 状态单元格内容宽：emoji 2 格 + 阻塞标记 1 格。
 const STATUS_CELL_WIDTH: usize = 3;
@@ -198,48 +191,21 @@ fn table_renderer(doctor: &DoctorState, theme: &ThemeDefinition) -> RenderTableR
     })
 }
 
-/// Doctor 表格及其占用的 body 行数：高度与元素同源，滚动和命中都按这份高度算。
-pub(crate) struct DoctorTable {
-    pub element: AnyElement<'static>,
-    pub height: u16,
+pub(super) fn shows_table(doctor: &DoctorState) -> bool {
+    !doctor.loading && doctor.report.is_some() && !doctor.visible.is_empty()
 }
 
-/// 诊断树渲染成真正的 Table 组件；加载中/空报告/过滤后无行时返回 None，
-/// 由 `render_doctor` 的提示行接管 body。
-pub(crate) fn build_table(doctor: &DoctorState, theme: &ThemeDefinition) -> Option<DoctorTable> {
-    if doctor.loading || doctor.report.is_none() || doctor.visible.is_empty() {
-        return None;
-    }
-    let row_count = u16::try_from(doctor.visible.len()).unwrap_or(u16::MAX);
-    let height = row_count
-        .saturating_add(TABLE_ROWS_BEFORE_DATA as u16)
-        .saturating_add(TABLE_ROWS_AFTER_DATA as u16);
-    let border_style = Style::new().fg(theme.semantic.border.dim);
-    let header_style = Style::new().fg(theme.semantic.text.dim);
-    let element = ratatui_kit::element!(
-        Table<VisibleRow>(
-            columns: table_columns(),
-            rows: doctor.visible.clone(),
-            render_row: Some(table_renderer(doctor, theme)),
-            // 选中与按键归 doctor/handler；Table 只负责画。
-            active: false,
-            width: Constraint::Fill(1),
-            height: Constraint::Length(height),
-            // 光标由首列内容自己画，不能再用 Table 的选中 gutter（会挤动列宽）。
-            highlight_symbol: None,
-            highlight_spacing: HighlightSpacing::Never,
-            border_mode: TableBorderMode::Grid,
-            border_style: Some(border_style),
-            header_style: Some(header_style),
-            wrap_mode: TableWrapMode::Truncate,
-            // 已用 Grid 竖线分列，零内边距把宽度留给结论列，80 列终端才放得下完整诊断信息。
-            cell_padding: 0u16,
-            header_separator: true,
-            row_separator: false,
+pub(crate) fn build_table(doctor: &DoctorState, theme: &ThemeDefinition) -> Option<Grid> {
+    // The diagnostic cursor lives in the status cell. Preserve per-status colors.
+    shows_table(doctor).then(|| {
+        Grid::new(
+            table_columns(),
+            doctor.visible.clone(),
+            table_renderer(doctor, theme),
+            None,
+            theme,
         )
-    )
-    .into_any();
-    Some(DoctorTable { element, height })
+    })
 }
 
 pub(crate) fn render_doctor(

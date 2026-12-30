@@ -6,7 +6,10 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
 
+use crate::button::{ButtonState, ButtonTone};
+use crate::choice::segment;
 use crate::text::truncate_to_width;
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +26,21 @@ impl Switch {
             checked,
             ..Self::default()
         }
+    }
+
+    /// An inline alternative for rows with localized on/off labels and one hit area.
+    #[must_use]
+    pub fn segments(&self, on: &str, off: &str, theme: &ThemeDefinition) -> [Span<'static>; 3] {
+        let state = if self.disabled {
+            ButtonState::Disabled
+        } else {
+            ButtonState::Normal
+        };
+        [
+            segment(on, self.checked, ButtonTone::Primary, state, theme),
+            Span::raw(" "),
+            segment(off, !self.checked, ButtonTone::Secondary, state, theme),
+        ]
     }
 
     pub fn toggle(&mut self) -> bool {

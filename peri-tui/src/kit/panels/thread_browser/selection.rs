@@ -5,7 +5,7 @@
 
 use ratatui_kit::components::scroll_view::ScrollViewState;
 
-use crate::kit::panels::shared::scroll::keep_selection_visible;
+use peri_tui_components::scroll_area::reveal_row;
 
 /// 刷新帧的选中行落位：身份解析换行或视口尺寸变化后，把选中行带回视口。
 ///
@@ -21,7 +21,7 @@ pub(super) fn sync_refreshed_selection(
 ) -> usize {
     let selected = super::resolve_selection(selected_id, threads, cursor);
     if selected != cursor || previous_viewport != viewport {
-        keep_selection_visible(state, selected, threads.len(), viewport);
+        reveal_row(state, selected, threads.len(), viewport);
     }
     selected
 }

@@ -5,12 +5,12 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 use ratatui::widgets::{Clear, Widget};
 
-use crate::overlay::{OverlayFrame, OverlayHit, hit};
+use crate::overlay::{ActionLayout, OverlayAction, OverlayFrame, OverlayHit, hit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -43,6 +43,48 @@ impl Default for Dialog {
 }
 
 impl Dialog {
+    /// Attach event routing to a dialog already drawn by the host. Without
+    /// measured bounds it can receive keys, but cannot act on pointer events.
+    #[must_use]
+    pub fn for_frame(area: Option<Rect>) -> Self {
+        Self {
+            open: true,
+            area: area.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// Only explicit button presses decide. A click on text, padding or a
+    /// border belongs to the popup but must never approve an operation.
+    #[must_use]
+    pub fn decision(&self, event: &Event, buttons: Option<ActionLayout>) -> Option<OverlayAction> {
+        if !self.open {
+            return None;
+        }
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                match key.code {
+                    KeyCode::Enter => Some(OverlayAction::Confirm),
+                    KeyCode::Esc if self.dismissible => Some(OverlayAction::Back),
+                    _ => None,
+                }
+            }
+            Event::Mouse(mouse) if self.owns_click(event) => {
+                buttons?.action_at(mouse.column, mouse.row)
+            }
+            _ => None,
+        }
+    }
+
+    /// Consume inactive portions of the dialog before they reach the panel below it.
+    #[must_use]
+    pub fn owns_click(&self, event: &Event) -> bool {
+        self.open
+            && matches!(event, Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && hit(mouse, self.area) != OverlayHit::Outside)
+    }
+
     pub fn open(&mut self) {
         self.open = true;
     }

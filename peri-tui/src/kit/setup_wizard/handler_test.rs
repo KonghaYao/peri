@@ -246,3 +246,31 @@ fn test_preset_escape_returns_to_choose() {
     assert_eq!(state.step, SetupStep::Choose);
     assert!(state.submit_error.is_none());
 }
+
+#[test]
+fn field_editing_keeps_character_caret_and_cancels_checks_only_on_change() {
+    let mut state = SetupWizardState {
+        step: SetupStep::Form,
+        form_mode: FormMode::Edit,
+        form_focus: FormField::ApiKey,
+        edit_cursor_pos: 4,
+        connectivity_in_progress: true,
+        ..Default::default()
+    };
+    state.providers[0].api_key = "中 文猫".into();
+    super::handle_edit_keys(&mut state, key(KeyCode::Left));
+    assert!(state.connectivity_in_progress);
+    assert_eq!(state.edit_cursor_pos, 3);
+    super::handle_edit_keys(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    );
+    assert_eq!(state.providers[0].api_key, "中 猫");
+    assert_eq!(state.edit_cursor_pos, 2);
+    assert!(!state.connectivity_in_progress);
+    super::handle_paste_to_text_input(&mut state, "英\r\n文\t");
+    assert_eq!(state.providers[0].api_key, "中 英文猫");
+    assert_eq!(state.edit_cursor_pos, 4);
+    super::handle_edit_keys(&mut state, key(KeyCode::Delete));
+    assert_eq!(state.providers[0].api_key, "中 英文");
+}
