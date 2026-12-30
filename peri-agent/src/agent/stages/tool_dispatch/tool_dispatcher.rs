@@ -175,6 +175,49 @@ pub(crate) async fn dispatch_with_receipt(
     dispatch_indexed(ctx, reasoning, catalog, cancel, receipt, positions).await
 }
 
+// The ID index is already unique. Verify that the assistant exchange we
+// commit can actually replay the same calls before any sibling is approved.
+fn validate_exchange(
+    ctx: &StageContext,
+    assistant: &BaseMessage,
+    calls: &[ToolCall],
+    positions: &HashMap<&str, usize>,
+) -> AgentResult<()> {
+    if ctx.session.transcript.read().get(assistant.id()).is_some() {
+        return Err(AgentError::LlmError(
+            "assistant message was already committed".into(),
+        ));
+    }
+    if matches!(
+        assistant.message_content(),
+        crate::messages::MessageContent::Raw(_)
+    ) || calls.iter().any(|call| !call.input.is_object())
+        || !assistant
+            .tool_calls()
+            .iter()
+            .map(|c| (&c.id, &c.name, &c.arguments))
+            .eq(calls.iter().map(|c| (&c.id, &c.name, &c.input)))
+    {
+        return Err(AgentError::LlmError(
+            "assistant tool calls cannot be replayed as requested".into(),
+        ));
+    }
+    let mut embedded = std::collections::HashSet::new();
+    for block in crate::messages::tool_pairing::inline_tool_calls(assistant.message_content()) {
+        let (id, name, input) = block?;
+        if !embedded.insert(id)
+            || !positions
+                .get(id)
+                .is_some_and(|&i| calls[i].name == name && &calls[i].input == input)
+        {
+            return Err(AgentError::LlmError(
+                "assistant tool_use blocks do not match the requested batch".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch_indexed(
     ctx: &StageContext,
     reasoning: &Reasoning,
@@ -195,6 +238,7 @@ async fn dispatch_indexed(
         .source_message
         .clone()
         .unwrap_or_else(|| BaseMessage::ai_with_tool_calls(reasoning.thought.clone(), tc_reqs));
+    validate_exchange(ctx, &ai_msg, &reasoning.tool_calls, &positions)?;
     let ai_msg_id = ai_msg.id();
 
     // emit AI 工具前文本（非流式；流式由 LLM 适配器通过 StreamingContext emit）

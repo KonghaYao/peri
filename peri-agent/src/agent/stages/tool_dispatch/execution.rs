@@ -110,13 +110,17 @@ fn execution_for_effective_error(code: EffectiveToolErrorCode) -> Option<ToolExe
         EffectiveToolErrorCode::Timeout => ToolExecutionStatus::TimedOut,
         _ => return None,
     };
-    Some(ToolExecutionEvidence {
+    Some(execution_status(status))
+}
+
+fn execution_status(status: ToolExecutionStatus) -> ToolExecutionEvidence {
+    ToolExecutionEvidence {
         status,
         exit_code: None,
         output_ref: None,
         output_truncated: false,
         task_id: None,
-    })
+    }
 }
 
 /// A local deadline or Stop says nothing about the fate of an MCP
@@ -125,11 +129,19 @@ fn dispatch_error_evidence(
     code: EffectiveToolErrorCode,
     mcp_started: bool,
 ) -> Option<ToolExecutionEvidence> {
-    let mut evidence = execution_for_effective_error(code)?;
-    if mcp_started {
-        evidence.status = ToolExecutionStatus::Unknown;
+    // An MCP transport failure (including a boxed timeout) can arrive as
+    // ToolFailed after a write. Only a reported result establishes its fate.
+    if mcp_started
+        && matches!(
+            code,
+            EffectiveToolErrorCode::ToolFailed
+                | EffectiveToolErrorCode::Cancelled
+                | EffectiveToolErrorCode::Timeout
+        )
+    {
+        return Some(execution_status(ToolExecutionStatus::Unknown));
     }
-    Some(evidence)
+    execution_for_effective_error(code)
 }
 
 #[derive(Debug)]

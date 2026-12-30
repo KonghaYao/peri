@@ -590,3 +590,97 @@ async fn mixed_approval_reversed_parallel_results_reach_next_reason_by_id() {
     assert!(receipts["blocked"].0 && !receipts["blocked"].1.is_empty());
     assert!(receipts["missing"].0 && !receipts["missing"].1.is_empty());
 }
+
+#[tokio::test]
+async fn lost_mcp_reply_retains_unknown_execution_and_replay_warning() {
+    struct LostReply;
+
+    #[async_trait::async_trait]
+    impl BaseTool for LostReply {
+        fn name(&self) -> &str {
+            "Write"
+        }
+        fn mcp_server_name(&self) -> Option<&str> {
+            Some("workspace")
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn invoke(
+            &self,
+            _input: serde_json::Value,
+            _ctx: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Err(std::io::Error::other("transport disconnected").into())
+        }
+    }
+
+    let ctx = make_test_ctx();
+    ctx.runtime
+        .tools
+        .write()
+        .insert("Write".into(), Arc::new(LostReply));
+    let catalog = ctx
+        .runtime
+        .tool_catalog
+        .pin_working_tools(&ctx.runtime.tools.read())
+        .unwrap();
+    let batch = Reasoning::with_tools("", vec![ToolCall::new("write", "Write", json!({}))]);
+    let outcome = super::dispatch_tools(&ctx, &batch, &catalog, &CancellationToken::new())
+        .await
+        .unwrap();
+    let result = &outcome.results[0].1;
+    assert!(result.is_error);
+    assert!(result.output.contains("transport disconnected"));
+    assert!(result.output.contains("before attempting another write"));
+    let history = ctx
+        .session
+        .transcript
+        .read()
+        .visible_model_messages()
+        .unwrap();
+    let BaseMessage::Tool {
+        execution: Some(evidence),
+        is_error: true,
+        ..
+    } = &history[1]
+    else {
+        panic!("the tool error must carry durable evidence");
+    };
+    assert_eq!(evidence.status, crate::tools::ToolExecutionStatus::Unknown);
+}
+
+#[tokio::test]
+async fn unplayable_or_mismatched_assistant_cannot_authorize_a_write() {
+    use crate::messages::{ContentBlock, MessageContent, ToolCallRequest};
+    let ctx = make_test_ctx();
+    let catalog = ctx.runtime.tool_catalog.snapshot();
+    let cancel = CancellationToken::new();
+    for (input, content) in [
+        (json!(null), MessageContent::text("")),
+        (json!({}), MessageContent::Raw(vec![])),
+        (
+            json!({}),
+            MessageContent::Blocks(vec![ContentBlock::tool_use(
+                "id",
+                "Write",
+                json!({"other": true}),
+            )]),
+        ),
+    ] {
+        let call = ToolCall::new("id", "Write", input.clone());
+        let mut batch = Reasoning::with_tools("", vec![call]);
+        batch.source_message = Some(BaseMessage::ai_with_tool_calls(
+            content,
+            vec![ToolCallRequest::new("id", "Write", input)],
+        ));
+        assert!(matches!(
+            super::dispatch_tools(&ctx, &batch, &catalog, &cancel).await,
+            Err(AgentError::LlmError(_))
+        ));
+        assert!(ctx.session.transcript.read().is_empty());
+    }
+}
