@@ -139,3 +139,44 @@ fn concurrent_saves_on_same_source_accept_only_one_draft_with_shared_revision() 
     assert_eq!(std::fs::read(&workspace_path).unwrap(), content);
     assert_eq!(std::fs::read(&global_path).unwrap(), global_before);
 }
+
+#[test]
+fn sibling_global_mcp_change_invalidates_revision_before_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let workspace_path = cwd.join(".peri/settings.json");
+    let global_path = temp.path().join("global/settings.json");
+    let global_mcp_path = temp.path().join("global/.mcp.json");
+    std::fs::create_dir_all(workspace_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &global_path,
+        r#"{"config":{"providers":[{"id":"global","type":"openai","apiKey":"global-secret"}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(&global_mcp_path, r#"{"mcpServers":{}}"#).unwrap();
+    std::fs::write(&workspace_path, r#"{"config":{"language":"en"}}"#).unwrap();
+    let source = ConfigSource::load_at(&cwd, global_path.clone()).unwrap();
+    let snapshot = source.snapshot().unwrap();
+    let mut draft = source.loaded_merged();
+    draft.config.language = Some("zh-CN".into());
+
+    let external_mcp = r#"{"mcpServers":{"added":{"command":"echo"}}}"#;
+    std::fs::write(&global_mcp_path, external_mcp).unwrap();
+    let error = source.save(snapshot.revision(), &draft).unwrap_err();
+    assert!(matches!(
+        error,
+        SettingsError::Resolution(ConfigurationError::Conflict)
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&global_mcp_path).unwrap(),
+        external_mcp
+    );
+
+    let reloaded = source.reload_merged().unwrap();
+    assert_eq!(reloaded.config.language.as_deref(), Some("en"));
+    let next = source.snapshot().unwrap();
+    assert_ne!(snapshot.revision(), next.revision());
+    assert!(next.mcp().mcp_servers.contains_key("added"));
+    assert_eq!(draft.config.language.as_deref(), Some("zh-CN"));
+}

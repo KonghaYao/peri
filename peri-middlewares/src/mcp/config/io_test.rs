@@ -84,12 +84,12 @@ fn disabled_update_prefers_project_and_removes_false_flag() {
 }
 
 #[test]
-fn disabled_update_prefers_nested_global_and_preserves_other_fields() {
+fn disabled_update_mutates_global_mcp_file_and_preserves_other_fields() {
     let directory = tempfile::tempdir().unwrap();
-    let global_path = directory.path().join("settings.json");
+    let global_path = directory.path().join("global.mcp.json");
     std::fs::write(
         &global_path,
-        r#"{"config":{"mcpServers":{"target":{"command":"echo"}},"other":42},"mcpServers":{"target":{"command":"other"}},"unrelated":true}"#,
+        r#"{"mcpServers":{"target":{"command":"echo"}},"mcpCache":true,"unrelated":true}"#,
     )
     .unwrap();
 
@@ -100,10 +100,11 @@ fn disabled_update_prefers_nested_global_and_preserves_other_fields() {
         disabled.mcp_servers["target"].command.as_deref(),
         Some("echo")
     );
+    assert_eq!(disabled.mcp_cache, Some(true));
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&global_path).unwrap()).unwrap();
-    assert!(written["mcpServers"]["target"].get("disabled").is_none());
-    assert_eq!(written["config"]["other"], 42);
+    assert_eq!(written["mcpServers"]["target"]["disabled"], true);
+    assert_eq!(written["mcpCache"], true);
     assert_eq!(written["unrelated"], true);
 
     super::set_server_disabled_with_paths(directory.path(), &global_path, "target", false).unwrap();
@@ -114,7 +115,7 @@ fn disabled_update_prefers_nested_global_and_preserves_other_fields() {
 }
 
 #[test]
-fn disabled_update_falls_back_to_flat_global_when_project_has_no_target() {
+fn disabled_update_falls_back_to_global_mcp_file_when_project_has_no_target() {
     let directory = tempfile::tempdir().unwrap();
     let project_path = directory.path().join(".mcp.json");
     let global_path = directory.path().join("settings.json");

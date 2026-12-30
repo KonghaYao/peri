@@ -75,7 +75,7 @@ fn frozen_snapshot(directory: &Path, file_cache: bool) -> Arc<peri_config::Confi
         peri_config::ConfigurationSnapshot::resolve(
             scope,
             peri_config::ConfigurationInputs {
-                global: Some(format!(r#"{{"mcpCache":{file_cache}}}"#)),
+                global_mcp: Some(format!(r#"{{"mcpCache":{file_cache}}}"#)),
                 environment: std::collections::BTreeMap::from([
                     ("PERI_MCP_BUILTIN".into(), "off".into()),
                     ("PERI_MCP_CACHE".into(), "on".into()),

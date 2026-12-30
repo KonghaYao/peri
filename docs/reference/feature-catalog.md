@@ -102,6 +102,7 @@
 | F-MCP-014 | L3 | MCP 独立服务；mcp-start 提供标准传输 | [契约](../design/20-tool-system.md) |
 | F-MCP-015 | L3 | 兼容旧工具名；仅解析为 ToolSearch/ToolInvoke，不重复暴露 | [契约](../design/20-tool-system.md) |
 | F-MCP-016 | L3 | Dynamic 懒加载；显式 Loader 前不得启动目标 | [契约](../design/23-mcp-builtin-routing.md) |
+| F-MCP-017 | L3 | MCP 配置刷新；唯一 DiscoverMCP 的 update 按最新 `.mcp.json` 刷新当前会话实例 | [契约](../design/22-mcp-admission.md) |
 | F-WORKSPACE-001 | L2 | 文件读取；范围与媒体投影由 workspace 提供 | [契约](../design/20-tool-system.md) |
 | F-WORKSPACE-002 | L2 | 文件写入；失败不伪造成功副作用 | [契约](../design/20-tool-system.md) |
 | F-WORKSPACE-003 | L2 | 文件编辑；匹配条件满足才应用修改 | [契约](../design/20-tool-system.md) |

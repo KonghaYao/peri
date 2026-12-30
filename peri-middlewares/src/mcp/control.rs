@@ -61,6 +61,8 @@ pub(crate) struct ServerSlot {
     pub(crate) load_attempt: parking_lot::Mutex<Option<Arc<LoadAttempt>>>,
     /// 本 slot 内 attempt 序号，仅用于任务键唯一化。
     next_load_attempt: AtomicU64,
+    /// 本 slot 内控制任务序号，仅用于刷新任务键/操作标识唯一化。
+    next_control_attempt: AtomicU64,
     /// 配置版本：配置被登记/移除时推进，attempt 提交前必须仍匹配。
     config_revision: AtomicU64,
 }
@@ -76,6 +78,10 @@ impl ServerSlot {
 
     fn next_load_attempt(&self) -> u64 {
         self.next_load_attempt.fetch_add(1, Ordering::AcqRel)
+    }
+
+    pub(crate) fn next_control_attempt(&self) -> u64 {
+        self.next_control_attempt.fetch_add(1, Ordering::AcqRel)
     }
 }
 

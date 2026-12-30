@@ -8,11 +8,11 @@
 
 | 来源 | 输入 |
 | --- | --- |
-| 用户配置 | 全局 settings 的 `mcpCache` 或 `config.mcpCache`，字段均须合法，nested 优先。 |
-| 项目 | `.mcp.json` 顶层 `mcpCache`；没有 `mcpServers` 的文件也生效。 |
+| 全局 | 全局 `~/.peri/.mcp.json` 顶层 `mcpCache`，须为布尔值；旧 `~/.peri/settings.json` 的 `mcpCache`/`config.mcpCache` 不再读取。 |
+| 工作区 | 工作区 `{cwd}/.mcp.json` 顶层 `mcpCache`；没有 `mcpServers` 的文件也生效。 |
 | 环境 | 配置 provider 上的 `PERI_MCP_CACHE`，接受 `true/false`、`1/0`、`on/off`，忽略大小写与首尾空白。 |
 
-三项默认允许，任一来源明确设为 false 即关闭。JSON 只接受布尔值，非法环境值或配置值使初始化报错。bare 模式忽略用户与项目文件，仍接收环境选项。缓存开关作用于整个 pool，插件与单个 server 无权放宽。
+全局与工作区沿用 [MCP 准入](22-mcp-admission.md) 的配置面，`mcpCache` 由全局、工作区与环境三个来源共同决定（`false` 优先）；三项默认允许，任一来源明确设为 false 即关闭。JSON 只接受布尔值，非法环境值或配置值使初始化报错。bare 模式忽略全局与工作区文件，仍接收环境选项。缓存开关作用于整个 pool，插件与单个 server 无权放宽。
 
 ## 打开、关闭与重新连接
 

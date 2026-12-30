@@ -31,6 +31,7 @@ use crate::ui::TuiConfig;
 #[derive(Clone, Copy)]
 enum Source {
     Global,
+    GlobalMcp,
     Workspace,
     // Added only by mcp_with_plugins; the base snapshot has no discovered plugin input.
     PluginMcp,
@@ -54,13 +55,13 @@ const DOMAINS: &[DomainShape] = &[
     },
     DomainShape {
         field: ConfigurationField::McpServers,
-        sources: &[Source::Global, Source::PluginMcp, Source::ProjectMcp],
+        sources: &[Source::GlobalMcp, Source::PluginMcp, Source::ProjectMcp],
         merge_rule: "global < plugin < project; manual namespaces deduplicate plugins",
     },
     DomainShape {
         field: ConfigurationField::McpCache,
         sources: &[
-            Source::Global,
+            Source::GlobalMcp,
             Source::ProjectMcp,
             Source::Environment(&[mcp::MCP_CACHE_ENV]),
         ],
@@ -144,6 +145,9 @@ pub(crate) fn explain(
         match source {
             Source::Global if inputs.global.is_some() => {
                 contributors.push(SourceIdentity::GlobalFile);
+            }
+            Source::GlobalMcp if inputs.global_mcp.is_some() => {
+                contributors.push(SourceIdentity::GlobalMcpFile);
             }
             Source::Workspace if inputs.workspace.is_some() => {
                 contributors.push(SourceIdentity::WorkspaceFile);
@@ -257,12 +261,12 @@ pub(crate) fn resolve_mcp(
     inputs: &ConfigurationInputs,
     plugins: &HashMap<String, McpServerConfig>,
 ) -> Result<McpConfigFile, ConfigurationError> {
-    let global = parse_document(inputs.global.as_deref(), SourceIdentity::GlobalFile)?;
+    let global = parse_document(inputs.global_mcp.as_deref(), SourceIdentity::GlobalMcpFile)?;
     let project = parse_document(inputs.project.as_deref(), SourceIdentity::ProjectMcpFile)?;
     let mut global =
-        mcp::parse_global(&global).map_err(|error| ConfigurationError::InvalidInput {
+        mcp::parse_project(&global).map_err(|error| ConfigurationError::InvalidInput {
             cause: Box::new(error),
-            source_identity: SourceIdentity::GlobalFile,
+            source_identity: SourceIdentity::GlobalMcpFile,
             domain: "MCP",
         })?;
     let mut project =
@@ -271,8 +275,19 @@ pub(crate) fn resolve_mcp(
             source_identity: SourceIdentity::ProjectMcpFile,
             domain: "MCP",
         })?;
+    mcp::validate_config(&global).map_err(|error| ConfigurationError::InvalidInput {
+        cause: Box::new(error),
+        source_identity: SourceIdentity::GlobalMcpFile,
+        domain: "MCP",
+    })?;
+    mcp::validate_config(&project).map_err(|error| ConfigurationError::InvalidInput {
+        cause: Box::new(error),
+        source_identity: SourceIdentity::ProjectMcpFile,
+        domain: "MCP",
+    })?;
+    let global_source = mcp::global_mcp_path(&scope.global_settings);
     for server in global.mcp_servers.values_mut() {
-        server.source = Some(ConfigSource::Global(scope.global_settings.clone()));
+        server.source = Some(ConfigSource::Global(global_source.clone()));
     }
     for server in project.mcp_servers.values_mut() {
         server.source = Some(ConfigSource::Project(project_mcp_path(&scope.cwd)));

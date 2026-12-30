@@ -1,8 +1,6 @@
 use peri_acp_types::plugin::{McpRegistryInstallRef, McpRegistryProvenance};
 
-use crate::mcp_global_write::{
-    GlobalMcpServerChange, GlobalMcpServersPresence, McpRegistrySourceChange,
-};
+use crate::mcp_global_write::{GlobalMcpServerChange, McpRegistrySourceChange};
 use crate::mcp_registries::{
     McpRegistrySourceConfig, OFFICIAL_MCP_REGISTRY_ALIAS, OFFICIAL_MCP_REGISTRY_URL,
     PERI_MARKET_REGISTRY_ALIAS, PERI_MARKET_REGISTRY_URL,
@@ -45,8 +43,14 @@ fn registry_install_server() -> McpServerConfig {
 fn global_mcp_empty_install_preview_and_apply() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
-    let (source, system) = make_system(&scope, make_inputs(None, None, None));
+    let legacy = r#"{"config":{"mcpCache":false,"mcpServers":{"legacy":{"command":"legacy-bin"}}}}"#;
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(Some(legacy), None, None, None),
+    );
     let current = system.resolve(scope.clone()).unwrap();
+    assert!(current.mcp().mcp_servers.is_empty());
+    assert_eq!(current.mcp().mcp_cache, None);
     let change = GlobalMcpServerChange::Install {
         name: "search".into(),
         config: registry_install_server(),
@@ -54,7 +58,11 @@ fn global_mcp_empty_install_preview_and_apply() {
     let preview = system
         .preview_global_mcp_server(&scope, current.revision(), &change)
         .unwrap();
-    assert_eq!(preview.presence_before, GlobalMcpServersPresence::Absent);
+    assert_eq!(preview.name, "search");
+    assert_eq!(
+        preview.document["mcpServers"]["search"]["x-registry"]["version"],
+        "2.1.0"
+    );
     assert_eq!(source.io_counts().1, 0);
 
     let next = system
@@ -62,12 +70,14 @@ fn global_mcp_empty_install_preview_and_apply() {
         .unwrap();
     let writes = source.writes();
     assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0].0, scope.global_settings);
+    assert_eq!(writes[0].0, scope_global_mcp_path(&scope));
+    assert_ne!(writes[0].0, scope.global_settings);
     let document: Value = serde_json::from_str(&writes[0].2).unwrap();
     assert_eq!(
-        document["config"]["mcpServers"]["search"]["x-registry"]["version"],
+        document["mcpServers"]["search"]["x-registry"]["version"],
         "2.1.0"
     );
+    assert!(document["mcpServers"].get("legacy").is_none());
     assert_eq!(
         next.mcp().mcp_servers["search"]
             .x_registry
@@ -79,71 +89,149 @@ fn global_mcp_empty_install_preview_and_apply() {
 }
 
 #[test]
-fn global_mcp_top_level_migrate_on_first_market_write() {
+fn global_mcp_write_preserves_unknown_fields() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
-    let global = r#"{"mcpServers":{"legacy":{"command":"uvx"}},"extension":true}"#;
-    let (source, system) = make_system(&scope, make_inputs(Some(global), None, None));
+    let global_mcp = json!({
+        "$schema": "https://example.test/mcp-schema",
+        "extension": {"keep": true},
+        "owner": "team",
+        "mcpCache": true,
+        "mcpServers": {
+            "existing": {
+                "command": "existing-bin",
+                "x-registry": {
+                    "registry": "https://registry.example.org",
+                    "name": "org.example/existing",
+                    "version": "1.0.0",
+                    "install": {
+                        "type": "npm",
+                        "registryBaseUrl": "https://npm.example.org/",
+                        "identifier": "@example/existing",
+                        "version": "1.0.0"
+                    }
+                }
+            }
+        }
+    });
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(None, Some(&global_mcp.to_string()), None, None),
+    );
     let current = system.resolve(scope.clone()).unwrap();
-    assert!(current.mcp().mcp_servers.contains_key("legacy"));
-
-    let mut server = make_default_mcp_server();
-    server.command = Some("npx".into());
-    let install = GlobalMcpServerChange::Install {
-        name: "market".into(),
-        config: server,
+    let change = GlobalMcpServerChange::Install {
+        name: "search".into(),
+        config: registry_install_server(),
     };
     let preview = system
-        .preview_global_mcp_server(&scope, current.revision(), &install)
+        .preview_global_mcp_server(&scope, current.revision(), &change)
         .unwrap();
-    assert!(preview.migrates_top_level_to_nested);
+    assert_eq!(preview.name, "search");
+    assert!(preview.document["mcpServers"].get("search").is_some());
+    assert_eq!(source.io_counts().1, 0);
 
-    system
-        .apply_global_mcp_server(&scope, current.revision(), &install)
+    let next = system
+        .apply_global_mcp_server(&scope, current.revision(), &change)
         .unwrap();
-    let document: Value = serde_json::from_str(&source.writes().pop().unwrap().2).unwrap();
-    assert!(document.get("mcpServers").is_none());
-    assert_eq!(document["config"]["mcpServers"]["legacy"]["command"], "uvx");
-    assert_eq!(document["config"]["mcpServers"]["market"]["command"], "npx");
-    assert_eq!(document["extension"], true);
+    let writes = source.writes();
+    assert_eq!(writes.len(), 1);
+    let document: Value = serde_json::from_str(&writes[0].2).unwrap();
+    assert_eq!(document["$schema"], "https://example.test/mcp-schema");
+    assert_eq!(document["extension"]["keep"], true);
+    assert_eq!(document["owner"], "team");
+    assert_eq!(document["mcpCache"], true);
+    assert_eq!(
+        document["mcpServers"]["existing"]["x-registry"]["version"],
+        "1.0.0"
+    );
+    assert_eq!(document["mcpServers"]["existing"]["command"], "existing-bin");
+    assert_eq!(
+        document["mcpServers"]["search"]["x-registry"]["version"],
+        "2.1.0"
+    );
+    assert_eq!(
+        next.mcp().mcp_servers["search"]
+            .x_registry
+            .as_ref()
+            .unwrap()
+            .version,
+        "2.1.0"
+    );
 }
 
 #[test]
-fn global_mcp_dual_maps_keep_shadowed_top_level() {
+fn global_mcp_update_replaces_target_and_preserves_siblings() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
-    let global = json!({
-        "mcpServers": {"shadowed": {"command": "top"}},
-        "config": {"mcpServers": {"nested": {"command": "nested-bin"}}}
+    let global_mcp = r#"{"mcpServers":{"keep":{"command":"keep-bin"},"target":{"command":"old"}}}"#;
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(None, Some(global_mcp), None, None),
+    );
+    let current = system.resolve(scope.clone()).unwrap();
+    let mut replacement = make_default_mcp_server();
+    replacement.command = Some("new".into());
+    let change = GlobalMcpServerChange::Update {
+        name: "target".into(),
+        config: replacement,
+    };
+    let preview = system
+        .preview_global_mcp_server(&scope, current.revision(), &change)
+        .unwrap();
+    assert_eq!(preview.name, "target");
+    system
+        .apply_global_mcp_server(&scope, current.revision(), &change)
+        .unwrap();
+    let document: Value = serde_json::from_str(&source.writes().pop().unwrap().2).unwrap();
+    assert_eq!(document["mcpServers"]["keep"]["command"], "keep-bin");
+    assert_eq!(document["mcpServers"]["target"]["command"], "new");
+}
+
+#[test]
+fn global_mcp_uninstall_keeps_empty_map_and_other_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let scope = make_scope(temp.path(), "project");
+    let global_mcp = json!({
+        "$schema": "mcp-schema",
+        "extension": {"keep": true},
+        "mcpServers": {"only": {"command": "echo"}}
     });
-    let (source, system) = make_system(&scope, make_inputs(Some(&global.to_string()), None, None));
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(None, Some(&global_mcp.to_string()), None, None),
+    );
     let current = system.resolve(scope.clone()).unwrap();
     let change = GlobalMcpServerChange::Uninstall {
-        name: "nested".into(),
+        name: "only".into(),
     };
     system
         .apply_global_mcp_server(&scope, current.revision(), &change)
         .unwrap();
     let document: Value = serde_json::from_str(&source.writes().pop().unwrap().2).unwrap();
-    assert_eq!(document["mcpServers"]["shadowed"]["command"], "top");
-    assert_eq!(document["config"]["mcpServers"], json!({}));
+    assert_eq!(document["mcpServers"], json!({}));
+    assert_eq!(document["$schema"], "mcp-schema");
+    assert_eq!(document["extension"]["keep"], true);
 }
 
 #[test]
 fn global_mcp_corrupt_document_cannot_resolve_or_write() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
-    let global = r#"{"config":{"mcpServers":"broken"}}"#;
-    let (source, system) = make_system(&scope, make_inputs(Some(global), None, None));
+    let broken = r#"{"mcpServers":"broken"}"#;
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(None, Some(broken), None, None),
+    );
     assert!(system.resolve(scope.clone()).is_err());
     assert_eq!(source.io_counts().1, 0);
 
-    let dual_corrupt = json!({
-        "mcpServers": {"bad": {"system_mcp_tools": []}},
-        "config": {"mcpServers": {"good": {"command": "ok"}}, "active_alias": "opus"}
+    let invalid_server = json!({
+        "mcpServers": {"bad": {"system_mcp_tools": []}}
     });
-    let (source, system) =
-        make_system(&scope, make_inputs(Some(&dual_corrupt.to_string()), None, None));
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(None, Some(&invalid_server.to_string()), None, None),
+    );
     assert!(system.resolve(scope.clone()).is_err());
     assert_eq!(source.io_counts().1, 0);
 }
@@ -152,7 +240,10 @@ fn global_mcp_corrupt_document_cannot_resolve_or_write() {
 fn global_mcp_conflict_when_revision_stale() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
-    let (source, system) = make_system(&scope, make_inputs(None, None, None));
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(None, None, None, None),
+    );
     let current = system.resolve(scope.clone()).unwrap();
     let mut settings = current.settings().clone();
     settings.config.language = Some("en".into());
@@ -178,7 +269,10 @@ fn global_mcp_conflict_when_revision_stale() {
 fn global_mcp_conflict_when_write_if_unchanged_rejects() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
-    let (source, system) = make_system(&scope, make_inputs(None, None, None));
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(None, None, None, None),
+    );
     let current = system.resolve(scope.clone()).unwrap();
     source.reject_next_write();
     let mut server = make_default_mcp_server();
@@ -195,30 +289,12 @@ fn global_mcp_conflict_when_write_if_unchanged_rejects() {
 }
 
 #[test]
-fn settings_update_preserves_x_registry_and_mcp_registries() {
+fn settings_update_keeps_registries_and_global_mcp_transaction_separate() {
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
-    let global = json!({
+    let global_settings = json!({
         "config": {
             "active_alias": "sonnet",
-            "mcpServers": {
-                "search": {
-                    "command": "npx",
-                    "args": ["-y", "@example/search-mcp@4.7.2"],
-                    "env": {"SEARCH_TOKEN": "${SEARCH_TOKEN}"},
-                    "x-registry": {
-                        "registry": "https://registry.example.org",
-                        "name": "org.example/search",
-                        "version": "2.1.0",
-                        "install": {
-                            "type": "npm",
-                            "registryBaseUrl": "https://npm.example.org/",
-                            "identifier": "@example/search-mcp",
-                            "version": "4.7.2"
-                        }
-                    }
-                }
-            },
             "mcpRegistries": {
                 "official": {
                     "url": OFFICIAL_MCP_REGISTRY_URL,
@@ -231,7 +307,35 @@ fn settings_update_preserves_x_registry_and_mcp_registries() {
         },
         "extension": {"keep": true}
     });
-    let (source, system) = make_system(&scope, make_inputs(Some(&global.to_string()), None, None));
+    let global_mcp = json!({
+        "mcpServers": {
+            "search": {
+                "command": "npx",
+                "args": ["-y", "@example/search-mcp@4.7.2"],
+                "env": {"SEARCH_TOKEN": "${SEARCH_TOKEN}"},
+                "x-registry": {
+                    "registry": "https://registry.example.org",
+                    "name": "org.example/search",
+                    "version": "2.1.0",
+                    "install": {
+                        "type": "npm",
+                        "registryBaseUrl": "https://npm.example.org/",
+                        "identifier": "@example/search-mcp",
+                        "version": "4.7.2"
+                    }
+                }
+            }
+        }
+    });
+    let (source, system) = make_system(
+        &scope,
+        make_inputs_with_global_mcp(
+            Some(&global_settings.to_string()),
+            Some(&global_mcp.to_string()),
+            None,
+            None,
+        ),
+    );
     let current = system.resolve(scope.clone()).unwrap();
     let mut updated = current.settings().clone();
     updated.config.active_alias = "haiku".into();
@@ -241,15 +345,19 @@ fn settings_update_preserves_x_registry_and_mcp_registries() {
         "mcpServers".into(),
         json!({"imported": {"command": "nope"}}),
     );
+    updated.config.extra.insert("mcpCache".into(), json!(false));
 
     let next = system.update(&scope, current.revision(), &updated).unwrap();
-    let document: Value = serde_json::from_str(&source.writes().pop().unwrap().2).unwrap();
+    let writes = source.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, scope.global_settings);
+    let document: Value = serde_json::from_str(&writes[0].2).unwrap();
     assert_eq!(document["config"]["active_alias"], "haiku");
-    assert_eq!(
-        document["config"]["mcpServers"]["search"]["x-registry"]["version"],
-        "2.1.0"
-    );
-    assert!(document["config"]["mcpServers"].get("imported").is_none());
+    assert!(document.get("mcpServers").is_none());
+    assert!(document.get("mcpCache").is_none());
+    assert!(document["config"].get("mcpServers").is_none());
+    assert!(document["config"].get("mcpCache").is_none());
+    assert!(document["config"]["mcpServers"].is_null());
     assert_eq!(
         document["config"]["mcpRegistries"]["official"]["disabled"],
         true

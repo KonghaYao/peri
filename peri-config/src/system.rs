@@ -57,6 +57,8 @@ impl ConfigurationScope {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigurationInputs {
     pub global: Option<String>,
+    #[serde(default)]
+    pub global_mcp: Option<String>,
     pub workspace: Option<String>,
     pub project: Option<String>,
     pub environment: BTreeMap<String, String>,
@@ -67,6 +69,7 @@ impl fmt::Debug for ConfigurationInputs {
         formatter
             .debug_struct("ConfigurationInputs")
             .field("global", &self.global)
+            .field("global_mcp", &self.global_mcp.is_some())
             .field("workspace", &self.workspace)
             .field("project", &self.project)
             .field("environment", &self.environment)
@@ -91,6 +94,7 @@ impl fmt::Debug for ConfigurationRevision {
 pub enum SourceIdentity {
     Defaults,
     GlobalFile,
+    GlobalMcpFile,
     WorkspaceFile,
     ProjectMcpFile,
     Environment(String),
@@ -464,7 +468,7 @@ impl ConfigurationSystem {
         })
     }
 
-    /// 预览全局单项 MCP 安装/更新/卸载（设计 §6）：含顶层→嵌套迁移提示，不写盘。
+    /// 预览全局单项 MCP 安装/更新/卸载（`.mcp.json` 顶层 `mcpServers`），不写盘。
     pub fn preview_global_mcp_server(
         &self,
         scope: &ConfigurationScope,
@@ -493,11 +497,11 @@ impl ConfigurationSystem {
             return Err(ConfigurationError::Conflict);
         }
         let mut document =
-            assembly::parse_document(inputs.global.as_deref(), SourceIdentity::GlobalFile)?;
+            assembly::parse_document(inputs.global_mcp.as_deref(), SourceIdentity::GlobalMcpFile)?;
         apply_server_change(&mut document, change)
     }
 
-    /// 应用全局单项 MCP 变更：CAS 修订 + 原始字节不变才落盘；失败不发布快照。
+    /// 应用全局单项 MCP 变更：CAS 修订 + 原始字节不变才落盘到 `.mcp.json`；失败不发布快照。
     pub fn apply_global_mcp_server(
         &self,
         scope: &ConfigurationScope,
@@ -505,14 +509,20 @@ impl ConfigurationSystem {
         change: &GlobalMcpServerChange,
     ) -> Result<Arc<ConfigurationSnapshot>, ConfigurationError> {
         self.update_document(scope, expected_revision, |_, inputs| {
-            let mut document =
-                assembly::parse_document(inputs.global.as_deref(), SourceIdentity::GlobalFile)?;
+            let mut document = assembly::parse_document(
+                inputs.global_mcp.as_deref(),
+                SourceIdentity::GlobalMcpFile,
+            )?;
             apply_server_change(&mut document, change)?;
-            let expected = inputs.global.clone();
+            let expected = inputs.global_mcp.clone();
             let content = serde_json::to_string_pretty(&document)
                 .map_err(ConfigurationError::Serialization)?;
-            inputs.global = Some(content.clone());
-            Ok((scope.global_settings.clone(), expected, content))
+            inputs.global_mcp = Some(content.clone());
+            Ok((
+                crate::mcp::global_mcp_path(&scope.global_settings),
+                expected,
+                content,
+            ))
         })
     }
 
@@ -655,12 +665,32 @@ fn settings_update_document(
     )?;
     let encoded = serde_json::to_value(layer).map_err(ConfigurationError::Serialization)?;
     let mut settings_document = encoded["config"].clone();
-    // MCP / Registry 域不由普通设置保存撰写：从磁盘原文原样带回，保留 x-registry 等扩展。
-    for key in ["mcpServers", "mcpCache", "mcpRegistries"] {
-        if let Some(original) = document.get("config").and_then(|config| config.get(key)) {
-            settings_document[key] = original.clone();
+    if workspace {
+        // 工作区设置保留 MCP / Registry 域原文，仅相对全局写差异。
+        for key in ["mcpServers", "mcpCache", "mcpRegistries"] {
+            if let Some(original) = document.get("config").and_then(|config| config.get(key)) {
+                settings_document[key] = original.clone();
+            } else if let Some(object) = settings_document.as_object_mut() {
+                object.remove(key);
+            }
+        }
+    } else {
+        // 全局设置硬切移除旧 MCP 字段；`mcpRegistries` 仍归设置域保留。
+        if let Some(original) = document
+            .get("config")
+            .and_then(|config| config.get("mcpRegistries"))
+        {
+            settings_document["mcpRegistries"] = original.clone();
         } else if let Some(object) = settings_document.as_object_mut() {
-            object.remove(key);
+            object.remove("mcpRegistries");
+        }
+        if let Some(object) = settings_document.as_object_mut() {
+            object.remove("mcpServers");
+            object.remove("mcpCache");
+        }
+        if let Some(root) = document.as_object_mut() {
+            root.remove("mcpServers");
+            root.remove("mcpCache");
         }
     }
     document["config"] = settings_document;

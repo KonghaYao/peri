@@ -9,7 +9,7 @@ pub(super) fn cmd_list() -> Result<()> {
     let servers = &ctx.snapshot.mcp().mcp_servers;
     if servers.is_empty() {
         println!("No MCP instances in effective configuration.");
-        println!("global: {}", ctx.global_path().display());
+        println!("global: {}", ctx.global_mcp_path().display());
         return Ok(());
     }
     println!("{:<24} {:<10} {:<12} DETAIL", "NAME", "SCOPE", "SOURCE");

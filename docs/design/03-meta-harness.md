@@ -39,7 +39,7 @@ V5 的 `enabled_sections` 保存准入时所有为 true 的 `SECTION_IDS`，即�
 
 `AssemblyPlan` 根据固定槽位顺序、执行面和实际绑定选择持有者。主链、空闲时的 MCP 调用、子 Agent 和 workflow 都受同一策略裁剪。子会话只继承获准工具。审批 broker、当前工作目录、模型可见目录和真实调用入口分别受其运行时契约约束。
 
-例如，`workspace: false` 会撤下内置文件与终端绑定和对应资源，`ToolSearch: false` 同时撤下搜索与调用的两项元工具。外部 MCP 的同名工具仍按自己的绑定身份判定。关闭一项能力不修改其他会话共享的连接目录。
+例如，`workspace: false` 会撤下内置文件与终端绑定和对应资源，`ToolSearch: false` 同时撤下搜索与调用的两项元工具。外部 MCP 的同名工具仍按自己的绑定身份判定。关闭 `McpMiddleware` 时整个 MCP 槽位不构造：不注册 deferred `DiscoverMCP`，MCP 候选不进入会话工具目录，也不注入首轮自助更新提示（含空池提示）；`ToolSearch: false` 时 deferred `DiscoverMCP` 不可发现、不进入 direct 工具。关闭策略随会话冻结，`DiscoverMCP update` 不能复活已关闭能力，也不能放宽 `allowed_tools` 或把 deferred 改为 direct；刷新只作用于 Global/Project 来源的 MCP 实例。关闭一项能力不修改其他会话共享的连接目录。
 
 装配顺序、投影和行为检查见 [Middleware](04-middleware-system.md)、[持有者声明](../../peri-acp-types/src/meta_harness/owners.rs) 与 [策略装配测试](../../peri-middlewares/src/assembly_test_meta.rs)。
 
