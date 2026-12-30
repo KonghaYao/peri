@@ -348,6 +348,11 @@ impl BackgroundTaskRegistry {
             return false;
         }
         task.status = BackgroundTaskStatus::Completing;
+        if let Some(receipt) = self.registrations.lock().get(task_id) {
+            receipt
+                .expects_delivery
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         true
     }
 
@@ -628,72 +633,6 @@ impl BackgroundTaskRegistry {
         }
     }
 
-    /// 按类型注册新任务（Shell / Workflow 有独立上限；Agent 不限额）
-    pub fn register_with_kind(
-        &self,
-        task: BackgroundTask,
-    ) -> Result<TaskRegistrationTicket, BackgroundRegistryError> {
-        let _admission = self
-            .scope
-            .admit()
-            .map_err(|_| BackgroundRegistryError::Closing)?;
-        let limit = Self::kind_limit(task.kind);
-        self.register_task(task, limit, TaskRegistration::Created, None, None)
-    }
-
-    pub(in crate::agent::async_tasks) fn register_pending_start(
-        &self,
-        task: BackgroundTask,
-    ) -> Result<TaskRegistrationTicket, BackgroundRegistryError> {
-        let _admission = self
-            .scope
-            .admit()
-            .map_err(|_| BackgroundRegistryError::Closing)?;
-        let limit = Self::kind_limit(task.kind);
-        self.register_task(task, limit, TaskRegistration::PendingStart, None, None)
-    }
-
-    /// Caller holds scope admission across external process creation and registration.
-    pub fn register_external_admitted(
-        &self,
-        task: BackgroundTask,
-    ) -> Result<TaskRegistrationTicket, BackgroundRegistryError> {
-        let limit = Self::kind_limit(task.kind);
-        self.register_task(task, limit, TaskRegistration::Created, None, None)
-    }
-
-    pub(in crate::agent::async_tasks) fn register_external_task(
-        &self,
-        task: BackgroundTask,
-        external_owner: Option<peri_acp_types::tasks::ExternalTaskOwner>,
-        source_identity: String,
-        terminal: bool,
-    ) -> Result<TaskRegistrationTicket, BackgroundRegistryError> {
-        // Existing source terminals may still need delivery while execution is
-        // closing; this admission creates no new execution or external resource.
-        let _admission = if terminal {
-            None
-        } else {
-            Some(
-                self.scope
-                    .admit()
-                    .map_err(|_| BackgroundRegistryError::Closing)?,
-            )
-        };
-        let (limit, registration) = if terminal {
-            (None, TaskRegistration::TerminalRecovery)
-        } else {
-            (Self::kind_limit(task.kind), TaskRegistration::Created)
-        };
-        self.register_task(
-            task,
-            limit,
-            registration,
-            Some(source_identity),
-            external_owner,
-        )
-    }
-
     pub(super) fn register_task(
         &self,
         task: BackgroundTask,
@@ -748,7 +687,8 @@ impl BackgroundTaskRegistry {
             self.registration_owner,
             source_identity,
             &task,
-            !matches!(registration, TaskRegistration::PendingStart),
+            &registration,
+            external_owner.as_ref(),
         );
         let ticket = receipt.ticket();
         self.registrations.lock().insert(task.id.clone(), receipt);

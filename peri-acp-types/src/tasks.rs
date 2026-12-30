@@ -605,6 +605,20 @@ pub trait TaskManager: std::any::Any + Send + Sync {
     fn is_execution_idle(&self) -> bool {
         false
     }
+    /// Host retirement must include child resources and in-flight delivery,
+    /// even when no task is visible as running.
+    fn requires_live_host(&self) -> bool {
+        self.active_count_including_children() > 0
+            || self.has_unsettled_external()
+            || self.has_pending_deliveries()
+    }
+    /// Transfer a live host lease to registrations that outlived the caller.
+    /// Release it when their execution and delivery are both settled.
+    fn retain_task_host(&self, _lease: &Arc<dyn Send + Sync>) {}
+    /// Only producers reporting to this session can trigger its continuation.
+    fn expects_delivery(&self) -> bool {
+        self.active_count() > 0 || self.has_pending_deliveries()
+    }
     /// 向下转型（装配面需要具体类型时用，如 /bg 的 SubAgent 发起）。
     fn as_any(&self) -> &dyn std::any::Any;
 

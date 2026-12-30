@@ -242,7 +242,7 @@ Cluster 允许多副本，跳过这把独占锁。
 | 池侧读取 per-server 策略（`configs` 是唯一合并事实） | [`peri-middlewares/src/mcp/client/queries.rs`](../../peri-middlewares/src/mcp/client/queries.rs) |
 | `allowed_tools` 形状与语义的**唯一**解析权威（含 `read_only_unavailable`） | [`peri-acp-types/src/mcp_tool_policy.rs`](../../peri-acp-types/src/mcp_tool_policy.rs) |
 | 能力协商名：`peri.tokenStats`、`peri.usageCoverage`、`peri.eventSchema: 2` 与 `tokensReported` 消费规则 | [`peri-acp-types/src/peri_caps.rs`](../../peri-acp-types/src/peri_caps.rs) |
-| ACP `session/bg-tasks` → Swarm 空闲退役：ACP 返回宿主未结算任务，Swarm 只在缓存的 `pendingTasks` 非零时探测；探测结果不得覆盖更新的 turn 快照，停止未确认不得报告为成功（ARC-HOST-SHUTDOWN-001） | [`peri-acp/src/host/requests/session_lifecycle.rs`](../../peri-acp/src/host/requests/session_lifecycle.rs)、[`peri-swarm/src/actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs) |
+| ACP `session/bg-tasks` → Swarm 空闲退役。在线宿主即使上轮 `pendingTasks` 为零也要复查。ACP 用 `unsettled` 报告活动任务数，`retained` 还覆盖任务树取消清理、在途投递和在线收件。探测失败保留宿主，旧探测不得覆盖更新的 turn 快照（ARC-HOST-SHUTDOWN-001） | [`peri-acp/src/host/requests/session_tasks.rs`](../../peri-acp/src/host/requests/session_tasks.rs)、[`peri-swarm/src/actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs) |
 | `usage_update._meta` 数值样本与 `tokensReported=false` 收据的发送点 | [`peri-acp/src/event/mapper.rs`](../../peri-acp/src/event/mapper.rs) |
 | 会话库 facade / 关闭权（`SessionResources`） | [`peri-acp-types/src/session_resources/session_resources.rs`](../../peri-acp-types/src/session_resources/session_resources.rs) |
 

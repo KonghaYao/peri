@@ -170,6 +170,18 @@ impl ParkedChildOwner {
         self.state.lock().failure.clone()
     }
 
+    /// 已持久化的收件可以冷恢复，尚未交接的工作仍依赖当前宿主。
+    pub(crate) fn requires_live_host(&self) -> bool {
+        let active = {
+            let state = self.state.lock();
+            state.preparing
+                || state.execution.is_some()
+                || state.failure.is_some()
+                || state.pending_receipt.is_some()
+        };
+        active || self.manager.requires_live_host() || self.queue.has_online_obligations()
+    }
+
     /// 用于状态提交后判断 owner 是否仍有未确认的委托义务。
     #[must_use]
     pub async fn has_unsettled_obligations(&self) -> bool {

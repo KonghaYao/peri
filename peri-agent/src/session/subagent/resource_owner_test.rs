@@ -395,13 +395,26 @@ async fn test_root_queries_cancels_and_closes_nested_owner_tree() {
         .child_task_manager("c")
         .expect("the child task manager fixture result is required for this assertion");
     assert_eq!(c_from_root.active_count(), 1);
+    assert!(c_from_root.expects_delivery());
+    assert_eq!(root.active_count_including_children(), 1);
+    assert!(root.requires_live_host());
+    assert!(!root.expects_delivery(), "已停驻的后代只向原队列回报");
+    let lease: Arc<dyn Send + Sync> = Arc::new(());
+    let retained = Arc::downgrade(&lease);
+    root.retain_task_host(&lease);
+    drop(lease);
     c_from_root
         .cancel_async("c-shell")
         .await
         .expect("the cancel async fixture result is required for this assertion");
     assert_eq!(c_manager.active_count(), 0);
+    assert_eq!(root.active_count_including_children(), 0);
+    assert!(root.requires_live_host(), "取消后还要等后代任务清理");
     // 模拟执行环境确认 kill 已生效；真实 ShellExecutor 由完成回调确认。
     c_manager.registry().confirm_external_stopped(&ticket);
+    assert!(root.requires_live_host(), "清理后还要等待原结果交付");
+    assert!(retained.upgrade().is_some());
+    let old_ticket = ticket.clone();
     c_manager.finalize_bg_shell(
         None,
         ticket,
@@ -412,6 +425,13 @@ async fn test_root_queries_cancels_and_closes_nested_owner_tree() {
         false,
         None,
     );
+    assert!(!root.requires_live_host());
+    assert!(old_ticket.is_settled());
+    assert!(retained.upgrade().is_none(), "留存回执不能让宿主常驻");
+    let enqueue = c.queue.begin_detached_enqueue();
+    assert!(root.requires_live_host(), "子队列的在途投递仍需要接收者");
+    drop(enqueue);
+    assert!(!root.requires_live_host());
     root.close_child_resources()
         .await
         .expect("the close child resources fixture result is required for this assertion");

@@ -39,6 +39,12 @@ fn unsettled_tasks(snapshot: &Value) -> u32 {
 }
 
 impl AcpChild {
+    pub(in crate::actor) fn retain_task_host(&self, lease: &std::sync::Arc<dyn Send + Sync>) {
+        if let Some(tasks) = self.tasks.as_ref().and_then(std::sync::Weak::upgrade) {
+            tasks.retain_task_host(lease);
+        }
+    }
+
     /// A transport can outlast the local host. A live owner needs a fresh
     /// retirement check even when the last Turn reported zero tasks.
     pub(crate) async fn owns_host(&self) -> bool {

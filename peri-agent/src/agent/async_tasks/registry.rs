@@ -34,6 +34,38 @@ pub(crate) struct ChildActivity {
 }
 
 impl BackgroundTaskRegistry {
+    /// A live child has a registration here until its result is delivered.
+    /// Work left with a parked child can only wake that child's own queue.
+    pub(super) fn expects_delivery(&self) -> bool {
+        use peri_acp_types::tasks::TaskRegistrationReceipt;
+        use std::sync::atomic::Ordering;
+
+        let tasks = self.tasks.lock();
+        let registrations = self.registrations.lock();
+        {
+            // A cancelled task has left the active map. During a retry its
+            // callback owns the result and the retry queue is empty.
+            let cleanup = self.cancelled_tasks_waiting_cleanup.lock();
+            let pending = self.pending_deliveries.lock();
+            if !pending.is_empty()
+                || (self.settlements_in_flight.load(Ordering::SeqCst) != 0
+                    && registrations.iter().any(|(id, receipt)| {
+                        !receipt.is_settled()
+                            && !tasks.contains_key(id)
+                            && !cleanup.contains_key(id)
+                    }))
+            {
+                return true;
+            }
+        }
+        tasks.values().any(|task| {
+            projection::is_active_status(&task.status)
+                && registrations
+                    .get(&task.id)
+                    .is_none_or(|receipt| receipt.expects_delivery.load(Ordering::Acquire))
+        })
+    }
+
     /// Distinguish executing workers from terminal delivery and ordinary cleanup
     /// in one snapshot. A registered worker can finish while its lead is busy.
     pub(crate) fn child_activity(&self) -> ChildActivity {

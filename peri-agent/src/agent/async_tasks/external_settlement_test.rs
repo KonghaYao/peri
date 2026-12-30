@@ -59,6 +59,70 @@ async fn reconcile_terminal(
     manager.settle_external(ticket, transition, result).await
 }
 
+#[tokio::test]
+async fn live_monitor_retains_host_but_only_its_delivery_holds_the_turn() {
+    let manager = TaskManager::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut request = make_registration(paused_notify(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::clone(&release),
+    ));
+    request.owner = ExternalTaskOwner::monitor("monitor-server-7");
+    let ticket = manager.register_external(request).expect("start monitor");
+    assert!(manager.requires_live_host());
+    assert!(!manager.expects_delivery());
+    assert!(manager.mark_external_lost(ticket.task_id()));
+    assert!(manager.requires_live_host());
+    assert!(!manager.expects_delivery(), "暂时失联不会产生终态消息");
+    assert!(manager.mark_external_running(ticket.task_id()));
+    assert!(!manager.expects_delivery());
+
+    let delivery = manager.settle_external(&ticket, "terminal", make_result());
+    tokio::pin!(delivery);
+    assert!(futures::poll!(&mut delivery).is_pending());
+    assert!(manager.expects_delivery(), "terminal delivery has started");
+    release.notify_one();
+    assert!(delivery.await.expect("accept monitor result"));
+    assert!(!manager.expects_delivery());
+    assert!(!manager.requires_live_host());
+}
+
+#[tokio::test]
+async fn monitor_terminal_retry_holds_the_turn_for_live_and_recovered_tasks() {
+    for recovered in [false, true] {
+        let manager = TaskManager::new();
+        let mut request = make_registration(Arc::new(|_, _| {
+            Box::pin(async { Err("delivery rejected".into()) })
+        }));
+        request.owner = ExternalTaskOwner::monitor("monitor-retry");
+        let ticket = if recovered {
+            manager.register_external_terminal(request)
+        } else {
+            manager.register_external(request)
+        }
+        .expect("register monitor");
+        assert_eq!(manager.expects_delivery(), recovered);
+        assert_eq!(
+            manager
+                .settle_external(&ticket, "terminal", make_result())
+                .await,
+            Err("delivery rejected".into())
+        );
+        assert!(manager.expects_delivery(), "重试期间仍有未投递的终态");
+        assert!(manager.requires_live_host());
+
+        let mut retry = make_registration(ok_notify());
+        retry.owner = ExternalTaskOwner::monitor("monitor-retry");
+        assert!(
+            reconcile_terminal(&manager, &ticket, retry, "terminal", make_result())
+                .await
+                .expect("retry terminal delivery")
+        );
+        assert!(!manager.expects_delivery());
+        assert!(!manager.requires_live_host());
+    }
+}
+
 /// F-COMPACT-002：handled monitor_read nextSeq advances the live owner cursor.
 #[test]
 fn update_monitor_after_seq_writes_handled_page_cursor() {
