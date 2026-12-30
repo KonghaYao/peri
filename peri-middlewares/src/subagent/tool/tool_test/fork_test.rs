@@ -2,7 +2,6 @@ use super::Arc;
 use super::BaseMessage;
 use super::BaseTool;
 use super::HostFixture;
-use super::RwLock;
 use super::SubAgentTool;
 use super::SubagentLlmSource;
 
@@ -11,9 +10,7 @@ use super::SubagentLlmSource;
 /// Fork inherits parent messages
 #[tokio::test]
 async fn test_fork_inherits_parent_messages() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-    parent_messages.write().push(BaseMessage::human("Hello"));
-    parent_messages.write().push(BaseMessage::ai("Hi there"));
+    let parent_messages = vec![BaseMessage::human("Hello"), BaseMessage::ai("Hi there")];
 
     let msg_capture: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
     let msg_capture_clone = Arc::clone(&msg_capture);
@@ -41,22 +38,19 @@ async fn test_fork_inherits_parent_messages() {
     crate::subagent::test_support::fixture_model_impl!(ForkTestLLM);
 
     let host = HostFixture::open("fixture-fork-inherit").await;
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(vec![]),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(ForkTestLLM {
-                        msg_count: Arc::clone(&msg_capture_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            host.cwd.clone(),
-        )
-        .with_parent_messages(Arc::clone(&parent_messages)),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(ForkTestLLM {
+                    msg_count: Arc::clone(&msg_capture_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        host.cwd.clone(),
+    ));
 
     let result = host
         .invoke_and_wait(
@@ -65,7 +59,7 @@ async fn test_fork_inherits_parent_messages() {
                 "fork": true,
                 "prompt": "do the thing"
             }),
-            host.context(&[]),
+            host.context(&parent_messages),
         )
         .await
         .unwrap();
@@ -87,8 +81,6 @@ async fn test_fork_inherits_parent_messages() {
 /// Fork registers all tools including Agent (no hard-coded exclusion)
 #[tokio::test]
 async fn test_fork_tool_surface_excludes_child_absent_capabilities() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let tools_capture: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let tools_capture_clone = Arc::clone(&tools_capture);
@@ -132,22 +124,19 @@ async fn test_fork_tool_surface_excludes_child_absent_capabilities() {
     ];
 
     let host = HostFixture::open("fixture-fork-tools").await;
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(parent_tools),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(ToolsCheckLLM {
-                        captured: Arc::clone(&tools_capture_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            host.cwd.clone(),
-        )
-        .with_parent_messages(parent_messages),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(parent_tools),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(ToolsCheckLLM {
+                    captured: Arc::clone(&tools_capture_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        host.cwd.clone(),
+    ));
 
     host.invoke_and_wait(
         &t,
@@ -217,8 +206,6 @@ async fn test_fork_without_parent_messages_returns_error() {
 /// bridge base system 捕获最终请求面）
 #[tokio::test]
 async fn test_fork_system_prompt_consistent() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let model = super::mock_model::RecordingModel::new("sys-check");
     let host = HostFixture::open("fixture-fork-system").await;
     let t = host.bind(
@@ -236,7 +223,6 @@ async fn test_fork_system_prompt_consistent() {
             }),
             host.cwd.clone(),
         )
-        .with_parent_messages(parent_messages)
         .with_system_builder(Arc::new(|_ov, _cwd, _skill_access, _projection| {
             "FORK-TEST-SYSTEM".to_string()
         })),
@@ -270,8 +256,6 @@ async fn test_fork_system_prompt_consistent() {
 /// 身份恰一次（base system），且不含父字节。
 #[tokio::test]
 async fn test_fork_identity_is_projected_not_parent_bytes() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let model = super::mock_model::RecordingModel::new("frozen-check");
     let host = HostFixture::open("fixture-fork-identity").await;
     let t = host.bind(
@@ -289,7 +273,6 @@ async fn test_fork_identity_is_projected_not_parent_bytes() {
             }),
             host.cwd.clone(),
         )
-        .with_parent_messages(parent_messages)
         .with_system_builder(Arc::new(|_ov, _cwd, _skill_access, _projection| {
             "BUILDER-SYSTEM-PROMPT".to_string()
         })),
@@ -333,8 +316,6 @@ async fn test_fork_identity_is_projected_not_parent_bytes() {
 /// Fork directive includes RULES
 #[tokio::test]
 async fn test_fork_directive_includes_rules() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let last_capture: Arc<std::sync::Mutex<String>> =
         Arc::new(std::sync::Mutex::new(String::new()));
     let last_capture_clone = Arc::clone(&last_capture);
@@ -363,22 +344,19 @@ async fn test_fork_directive_includes_rules() {
     crate::subagent::test_support::fixture_model_impl!(DirectiveCheckLLM);
 
     let host = HostFixture::open("fixture-fork-directive").await;
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(vec![]),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(DirectiveCheckLLM {
-                        last: Arc::clone(&last_capture_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            host.cwd.clone(),
-        )
-        .with_parent_messages(parent_messages),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(DirectiveCheckLLM {
+                    last: Arc::clone(&last_capture_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        host.cwd.clone(),
+    ));
 
     host.invoke_and_wait(
         &t,

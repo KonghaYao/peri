@@ -35,24 +35,24 @@ fn project_with_servers(servers_json: &str) -> (tempfile::TempDir, PathBuf, Path
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-home");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-home");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = missing_global_path(dir.path());
     std::fs::write(
         cwd.join(".mcp.json"),
         format!(r#"{{"mcpServers":{servers_json}}}"#),
     )
     .unwrap();
-    (dir, cwd, claude_home, global_path)
+    (dir, cwd, plugin_home, global_path)
 }
 
 fn load(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     global_path: &Path,
     policy: &BuiltinInjectionPolicy,
 ) -> Result<McpConfigFile, McpConfigError> {
-    config::load_merged_config_full_with_paths(cwd, claude_home, global_path, policy)
+    config::load_merged_config_full_with_paths(cwd, plugin_home, global_path, policy)
         .map(|(config, _)| config)
 }
 
@@ -83,10 +83,10 @@ fn assert_reserved_takeover(error: McpConfigError, expected: &str) {
 
 #[test]
 fn builtin_default_layer_inserts_complete_entries() {
-    let (_dir, cwd, claude_home, global_path) = project_with_servers("{}");
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers("{}");
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -143,10 +143,10 @@ fn builtin_default_layer_inserts_complete_entries() {
 
 #[test]
 fn builtin_overlay_is_skipped_entirely_when_policy_is_none() {
-    let (_dir, cwd, claude_home, global_path) = project_with_servers("{}");
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers("{}");
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::none(),
     )
@@ -171,11 +171,11 @@ fn empty_user_entry_still_becomes_system_direct_instance() {
     // 逐一构造，因此每个实例都必须各自证明一次。
     for instance in BUILTIN_MCP_INSTANCES.iter() {
         let name = instance.name;
-        let (_dir, cwd, claude_home, global_path) =
+        let (_dir, cwd, plugin_home, global_path) =
             project_with_servers(&format!(r#"{{"{name}":{{}}}}"#));
         let merged = load(
             &cwd,
-            &claude_home,
+            &plugin_home,
             &global_path,
             &BuiltinInjectionPolicy::legacy_instances(),
         )
@@ -243,11 +243,11 @@ fn workspace_default_subscription_is_injected_by_overlay() {
 #[test]
 fn user_subscriptions_win_over_default_injection() {
     // 显式空配置：保持为空（不回落默认订阅）。
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"workspace":{"subscriptions":{}}}"#);
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -266,11 +266,11 @@ fn user_subscriptions_win_over_default_injection() {
     );
 
     // 显式非空配置：逐字保留用户值。
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"workspace":{"subscriptions":{"resources":["custom://uri"]}}}"#);
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -294,12 +294,12 @@ fn user_fields_are_respected_without_deep_merge() {
     // 注：`system_mcp_timeout` / `system_mcp_tools` 必须与 `system_mcp: true` 同时声明
     // ——这是 IF-M1 的解析期契约（早于 step 6.5 overlay），overlay 不做字段级合并，
     // 因此不替用户补齐该组合。
-    let (_dir, cwd, claude_home, global_path) = project_with_servers(
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers(
         r#"{"web":{"env":{"FAKE_TOKEN":"fake-value"},"system_mcp":true,"system_mcp_timeout":1500}}"#,
     );
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -316,12 +316,12 @@ fn user_fields_are_respected_without_deep_merge() {
 
 #[test]
 fn v5_web_credentials_survive_legacy_instance_removal() {
-    let (_dir, cwd, claude_home, global_path) = project_with_servers(
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers(
         r#"{"web":{"env":{"WEB_TOKEN":"legacy"}},"peri":{"env":{"OTHER_TOKEN":"current"}}}"#,
     );
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::all(),
     )
@@ -334,12 +334,12 @@ fn v5_web_credentials_survive_legacy_instance_removal() {
 
 #[test]
 fn v5_overlay_preserves_configured_events() {
-    let (_dir, cwd, claude_home, global_path) = project_with_servers(
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers(
         r#"{"peri":{"events":{"subscriptions":[{"name":"email.received","delivery":"stream"}]}}}"#,
     );
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::all(),
     )
@@ -357,11 +357,11 @@ fn v5_overlay_preserves_configured_events() {
 fn system_mcp_timeout_without_system_mcp_is_rejected_before_overlay() {
     // 解析期契约（IF-M1）先于 overlay：不构成 system 依赖的 timeout 声明是非法配置，
     // 不得被 overlay「顺手补齐」掩盖成可用实例。
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"web":{"system_mcp_timeout":1500}}"#);
     let error = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -395,10 +395,10 @@ fn every_reserved_instance_is_implemented_and_injected_with_builtin_identity() {
             .collect::<Vec<_>>()
             .join(",")
     );
-    let (_dir, cwd, claude_home, global_path) = project_with_servers(&fragment);
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers(&fragment);
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -442,11 +442,11 @@ fn every_reserved_instance_is_implemented_and_injected_with_builtin_identity() {
 
 #[test]
 fn disabled_instance_keeps_builtin_transport_but_not_system_dependency() {
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"web":{"disabled":true}}"#);
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -475,11 +475,11 @@ fn disabled_instance_keeps_builtin_transport_but_not_system_dependency() {
 
 #[test]
 fn disabled_with_system_mcp_is_rejected_at_load_time() {
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"web":{"disabled":true,"system_mcp":true}}"#);
     let error = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -512,11 +512,11 @@ fn disabled_with_system_mcp_is_rejected_at_load_time() {
 fn illegal_closure_fragment_is_rejected_even_when_injection_is_off() {
     // 规则 5 是**加载期校验**，与注入策略无关：`PERI_MCP_BUILTIN=off` 只抑制注入，
     // 不解除保护（否则 off 会成为绕过非法配置的通道）。
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"artifact":{"disabled":true,"system_mcp":true}}"#);
     let error = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::none(),
     )
@@ -546,11 +546,11 @@ fn illegal_closure_fragment_is_rejected_even_when_injection_is_off() {
 #[test]
 fn reserved_instance_names_cannot_be_taken_over_by_command() {
     for name in ["web", "artifact", "cron", "workspace"] {
-        let (_dir, cwd, claude_home, global_path) =
+        let (_dir, cwd, plugin_home, global_path) =
             project_with_servers(&format!(r#"{{"{name}":{{"command":"fake-command"}}}}"#));
         let error = load(
             &cwd,
-            &claude_home,
+            &plugin_home,
             &global_path,
             &BuiltinInjectionPolicy::legacy_instances(),
         )
@@ -561,11 +561,11 @@ fn reserved_instance_names_cannot_be_taken_over_by_command() {
 
 #[test]
 fn remote_workspace_requires_global_or_host_selection_and_no_tool_manifest() {
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"workspace":{"url":"https://fake.invalid/mcp"}}"#);
     let error = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -584,7 +584,7 @@ fn remote_workspace_requires_global_or_host_selection_and_no_tool_manifest() {
     .unwrap();
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -611,12 +611,12 @@ fn reserved_instance_names_cannot_be_taken_over_by_url() {
     // 其余三个保留名仍拒绝 URL 接管；workspace 的项目 URL 拒绝与全局 URL
     // 允许由 remote_workspace_requires_global_or_host_selection_and_no_tool_manifest 覆盖。
     for name in ["web", "artifact", "cron"] {
-        let (_dir, cwd, claude_home, global_path) = project_with_servers(&format!(
+        let (_dir, cwd, plugin_home, global_path) = project_with_servers(&format!(
             r#"{{"{name}":{{"url":"https://fake.invalid/mcp"}}}}"#
         ));
         let error = load(
             &cwd,
-            &claude_home,
+            &plugin_home,
             &global_path,
             &BuiltinInjectionPolicy::legacy_instances(),
         )
@@ -632,11 +632,11 @@ fn reserved_instance_names_cannot_be_taken_over_by_url() {
 
 #[test]
 fn reserved_name_takeover_is_rejected_even_when_injection_is_off() {
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"artifact":{"command":"fake-command"}}"#);
     let error = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::none(),
     )
@@ -647,11 +647,11 @@ fn reserved_name_takeover_is_rejected_even_when_injection_is_off() {
 #[test]
 fn v5_single_exit_name_cannot_be_taken_over() {
     // `peri` 是 v5 单出口保留名；兼容期也不允许用户条目用 command/url 冒充。
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"peri":{"command":"fake-command"}}"#);
     let error = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -662,11 +662,11 @@ fn v5_single_exit_name_cannot_be_taken_over() {
 #[test]
 fn non_reserved_instance_with_command_is_untouched() {
     // 非保留名照旧：overlay 不触碰（也不因它存在而失败）。
-    let (_dir, cwd, claude_home, global_path) =
+    let (_dir, cwd, plugin_home, global_path) =
         project_with_servers(r#"{"external":{"command":"fake-command"}}"#);
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -712,8 +712,8 @@ fn write_back_functions_never_persist_builtin_default_entries() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-home");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-home");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = missing_global_path(dir.path());
     let project_path = cwd.join(".mcp.json");
     std::fs::write(
@@ -726,7 +726,7 @@ fn write_back_functions_never_persist_builtin_default_entries() {
     // 1. 先按生产语义加载（注入只发生在内存）。
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -761,7 +761,7 @@ fn write_back_functions_never_persist_builtin_default_entries() {
     // 用户自己的关闭条目仍在（它不是 builtin 注入出来的）。
     let reloaded = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::none(),
     )
@@ -773,13 +773,13 @@ fn write_back_functions_never_persist_builtin_default_entries() {
 #[test]
 fn write_back_is_noop_for_instance_that_only_exists_in_memory() {
     // builtin 名字只存在于内存时，写回函数找不到磁盘条目 ⇒ 不产生新条目。
-    let (_dir, cwd, claude_home, global_path) = project_with_servers("{}");
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers("{}");
     let project_path = cwd.join(".mcp.json");
     let before = std::fs::read_to_string(&project_path).unwrap();
 
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -799,10 +799,10 @@ fn write_back_is_noop_for_instance_that_only_exists_in_memory() {
 
 #[test]
 fn system_mcp_tools_equals_declared_direct_set_for_every_instance() {
-    let (_dir, cwd, claude_home, global_path) = project_with_servers("{}");
+    let (_dir, cwd, plugin_home, global_path) = project_with_servers("{}");
     let merged = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -855,20 +855,20 @@ fn system_mcp_tools_equals_declared_direct_set_for_every_instance() {
 
 // ── hash 无关性（IF-D3 / R9）：注入不改变既有 server 的 hash 去重结果 ─────────
 
-/// 在 `claude_home` 下安装一个已启用插件（形状与 `config_test.rs` 的同名夹具一致：
+/// 在 `plugin_home` 下安装一个已启用插件（形状与 `config_test.rs` 的同名夹具一致：
 /// 只有 step 4 的内容 hash 去重能改变插件 server 的存活结果）。
-fn install_enabled_plugin(claude_home: &Path, name: &str, mcp_servers_json: &str) -> PathBuf {
+fn install_enabled_plugin(plugin_home: &Path, name: &str, mcp_servers_json: &str) -> PathBuf {
     use crate::plugin::types::{InstallScope, InstalledPlugin, InstalledPlugins};
 
-    let plugin_dir = claude_home
+    let plugin_dir = plugin_home
         .join("plugins")
         .join("cache")
         .join("mkt")
         .join(name)
         .join("1.0.0");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_dir.join(".peri-plugin").join("plugin.json"),
         format!(r#"{{"name":"{name}","version":"1.0.0","mcpServers":{mcp_servers_json}}}"#),
     )
     .unwrap();
@@ -886,14 +886,14 @@ fn install_enabled_plugin(claude_home: &Path, name: &str, mcp_servers_json: &str
             origin: crate::plugin::PluginOrigin::PeriInstalled,
         }],
     };
-    std::fs::create_dir_all(claude_home.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_home.join("plugins")).unwrap();
     std::fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
+        plugin_home.join("plugins").join("installed_plugins.json"),
         serde_json::to_string(&installed).unwrap(),
     )
     .unwrap();
     std::fs::write(
-        claude_home.join("settings.json"),
+        plugin_home.join("plugin-settings.json"),
         format!(r#"{{"enabledPlugins":["{name}@mkt"]}}"#),
     )
     .unwrap();
@@ -923,25 +923,25 @@ fn builtin_injection_does_not_change_existing_hash_dedup_result() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-home");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-home");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = missing_global_path(dir.path());
 
     // 插件声明两台：`plain-dup` 与手动配置内容完全相同（应被 hash 去重移除），
     // `sys-dup` 声明为 system_mcp（不得被去重，命名空间归属必须保留）。
     let plugin_dir = install_enabled_plugin(
-        &claude_home,
+        &plugin_home,
         "p1",
         r#"{
             "sys-dup":{"command":"node","args":["s.js"],"system_mcp":true,"system_mcp_tools":["t"]},
             "plain-dup":{"command":"node","args":["p.js"]}
         }"#,
     );
-    // 插件 server 在合并前会被注入 CLAUDE_PLUGIN_ROOT / CLAUDE_PLUGIN_DATA，
+    // 插件 server 在合并前会被注入 PERI_PLUGIN_ROOT / PERI_PLUGIN_DATA，
     // 手动条目写入同样的 env 才能得到相同的 hash（去重规则本身是唯一变量）。
     let plugin_env = serde_json::json!({
-        "CLAUDE_PLUGIN_ROOT": plugin_dir.to_string_lossy(),
-        "CLAUDE_PLUGIN_DATA": plugin_dir.join(".claude-plugin").join("data").to_string_lossy(),
+        "PERI_PLUGIN_ROOT": plugin_dir.to_string_lossy(),
+        "PERI_PLUGIN_DATA": plugin_dir.join(".peri-plugin").join("data").to_string_lossy(),
     });
     let manual = serde_json::json!({"mcpServers": {
         "sys-manual": {
@@ -955,14 +955,14 @@ fn builtin_injection_does_not_change_existing_hash_dedup_result() {
 
     let injected = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
     .unwrap();
     let not_injected = load(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::none(),
     )

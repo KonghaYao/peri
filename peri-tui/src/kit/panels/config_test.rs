@@ -313,41 +313,9 @@ fn short_panel_hit_matches_scrolled_window() {
     });
 }
 
-/// beta 行按注册表渲染：`async-compact-v1` 可见，含注册表描述且不标注需重启生效。
 #[test]
-#[serial]
-fn registered_beta_row_renders_without_restart_marker() {
-    let _atoms = PanelAtomsGuard::install();
-    let handle = super::beta_tests::ensure_config_handle();
-    let flag_id = peri_acp_types::beta_flags::ASYNC_COMPACT_V1;
-    let previous = handle.read().config.betas.get(flag_id);
-    handle.write().config.betas.overrides.remove(flag_id);
-
-    let area = Rect::new(0, 0, 120, 24);
-    let buf = mount_panel_frames(area, 2, |_, _| {});
-    let text = buffer_text(&buf);
-    let flag =
-        peri_acp_types::beta_flags::find(flag_id).expect("async-compact-v1 必须登记在 BETA_FLAGS");
-    let line = rendered_line_of(&buf, flag_id).1;
-    assert!(
-        line.contains(flag.description),
-        "beta 行必须显示注册表描述：{line:?}"
-    );
-    assert!(
-        !line.contains(&i18n::tr("beta-lifecycle-restart")),
-        "NewSession 行不得标注需重启生效：{line:?}"
-    );
-    assert!(
-        text.contains(&i18n::tr("config-beta-section")),
-        "beta 区块标题必须说明生效时机：{text}"
-    );
-
-    match previous {
-        Some(value) => handle.write().config.betas.set(flag_id, value),
-        None => {
-            handle.write().config.betas.overrides.remove(flag_id);
-        }
-    }
+fn retired_compact_switch_is_not_offered() {
+    assert!(peri_acp_types::beta_flags::find("async-compact-v1").is_none());
 }
 
 /// 生命周期标注辅助：仅 `Restart` 产出需重启标记，`NewSession` 为空。

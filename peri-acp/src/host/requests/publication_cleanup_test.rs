@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use peri_acp_types::history_page::{
@@ -39,7 +38,9 @@ use serde_json::json;
 use serial_test::serial;
 
 use crate::host::requests::tests::{HomeDirGuard, MockTransport};
-use crate::host::workspace::consumer_startup_test_hook::with_consumer_startup;
+use crate::host::workspace::consumer_startup_test_hook::{
+    with_consumer_startup, with_unconfirmed_shutdown,
+};
 use crate::host::AcpServerConfig;
 use crate::host::SessionState;
 use crate::provider::LlmProvider;
@@ -64,26 +65,6 @@ fn write_settings(target: &Path) {
         r#"{"config":{"active_alias":"sonnet","providers":[{"id":"test","type":"openai","apiKey":"key","models":{"sonnet":"model"}}]}}"#,
     )
     .unwrap();
-}
-
-fn write_hanging_session_end_hook(target: &Path) {
-    let claude = target.join(".claude");
-    std::fs::create_dir_all(&claude).unwrap();
-    // 记录真正进入 SessionEnd 的会话。使用 hook 的工作目录，避免将临时路径拼进 shell。
-    let command = "cat > session-end.json && while [ ! -f release ]; do sleep 0.02; done && touch session-end-finished";
-    let settings = json!({
-        "hooks": {
-            "SessionEnd": [{
-                "hooks": [{
-                    "type": "command",
-                    "command": command,
-                    "async": true,
-                    "timeout": 30
-                }]
-            }]
-        }
-    });
-    std::fs::write(claude.join("settings.json"), settings.to_string()).unwrap();
 }
 
 fn create_target(tmp: &tempfile::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -362,26 +343,6 @@ async fn create_source(
     (sessions, id, transport)
 }
 
-async fn release_hook(target: &Path, expected_id: &str) {
-    // 先取证再放行。迟到或属于源会话的 hook 都不能证明目标关闭时仍在飞。
-    let started = std::fs::read(target.join("session-end.json"));
-    let finished = target.join("session-end-finished");
-    let already_finished = finished.exists();
-    std::fs::write(target.join("release"), "go").unwrap();
-    let input: serde_json::Value =
-        serde_json::from_slice(&started.expect("SessionEnd must start before the request returns"))
-            .unwrap();
-    assert_eq!(input["session_id"], expected_id);
-    assert!(!already_finished);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !finished.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("SessionEnd must exit after release");
-}
-
 fn assert_unregistered(cfg: &AcpServerConfig, id: &str) {
     assert!(
         cfg.session_manager.get_session(id).is_none(),
@@ -468,7 +429,6 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
     const RESERVED: &str = "0192f0c4-1c2a-7a5b-8f00-000000000102";
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    write_hanging_session_end_hook(&target);
     let _home = hermetic_home(&tmp);
 
     let faults = PublicationFaults::new();
@@ -476,7 +436,7 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
     cfg.reserved_root_session_id = true;
     let transport: Transport = Arc::new(MockTransport::default());
     let mut sessions = HashMap::new();
-    let result = with_consumer_startup(
+    let (result, shutdown_id) = with_unconfirmed_shutdown(with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::handle_request(
             "session/new",
@@ -488,9 +448,9 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
             &mut sessions,
             &transport,
         ),
-    )
+    ))
     .await;
-    release_hook(&target, RESERVED).await;
+    assert_eq!(shutdown_id, RESERVED);
     let error = result.expect_err("session/new must fail on the injected consumer startup failure");
 
     assert_eq!(error.code, -32603, "{error:?}");
@@ -521,13 +481,12 @@ async fn session_new_shutdown_unconfirmed_preserves_original_error() {
 async fn handle_fork_shutdown_unconfirmed_preserves_original_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    write_hanging_session_end_hook(&target);
     let _home = hermetic_home(&tmp);
     let faults = PublicationFaults::new();
     let cfg = publication_config(&tmp, &startup, faults.clone()).await;
     let (mut sessions, source, transport) = create_source(&cfg, &target).await;
 
-    let result = with_consumer_startup(
+    let (result, shutdown_id) = with_unconfirmed_shutdown(with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::handle_request(
             "session/fork",
@@ -536,9 +495,9 @@ async fn handle_fork_shutdown_unconfirmed_preserves_original_error() {
             &mut sessions,
             &transport,
         ),
-    )
+    ))
     .await;
-    release_hook(&target, &faults.target_id()).await;
+    assert_eq!(shutdown_id, faults.target_id());
     let error = result.expect_err("fork must fail on the injected consumer startup failure");
 
     assert_eq!(error.code, -32603, "{error:?}");
@@ -613,7 +572,6 @@ async fn handle_fork_abandon_failure_preserves_original_error() {
 async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (startup, target) = create_target(&tmp);
-    write_hanging_session_end_hook(&target);
     let _home = hermetic_home(&tmp);
     let faults = PublicationFaults::new();
     let cfg = publication_config(&tmp, &startup, faults.clone()).await;
@@ -621,7 +579,7 @@ async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
     let sessions = Arc::new(tokio::sync::Mutex::new(sessions));
     *faults.shared.lock().unwrap() = Some(Arc::downgrade(&sessions));
 
-    let result = with_consumer_startup(
+    let (result, shutdown_id) = with_unconfirmed_shutdown(with_consumer_startup(
         Err(INJECTED_CONSUMER_FAILURE),
         crate::host::requests::session_lifecycle::handle_fork_shared(
             &json!({"sessionId": source}),
@@ -629,9 +587,9 @@ async fn handle_fork_shared_shutdown_unconfirmed_preserves_original_error() {
             &sessions,
             &transport,
         ),
-    )
+    ))
     .await;
-    release_hook(&target, &faults.target_id()).await;
+    assert_eq!(shutdown_id, faults.target_id());
     let error = result.expect_err("shared fork must fail on the injected consumer startup failure");
 
     assert_eq!(error.code, -32603, "{error:?}");

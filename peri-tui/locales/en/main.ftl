@@ -28,7 +28,6 @@ command-cron-list-description = View and manage scheduled tasks
 command-tasks-description = View agent threads and scheduled tasks
 command-plugin-description = Manage plugins (browse, install, uninstall)
 command-config-description = Global configuration (autocompact, language, system prompt overrides)
-command-hooks-description = View Hook configuration
 command-effort-description = View or set reasoning effort (low/medium/high/xhigh/max)
 command-rename-description = View or modify current session title
 command-lang-description = Switch interface language (e.g. /lang zh-CN)
@@ -565,9 +564,6 @@ hint-history-confirm-delete = :Confirm delete
 hint-history-exit-search = :Exit search
 hint-history-close = :Close
 
-# Hooks panel
-hint-hooks-navigate = :Navigate
-hint-hooks-close = :Close
 
 # Memory panel
 hint-memory-select = :Select
@@ -664,15 +660,7 @@ agent-collapsed =  (collapsed)
 agent-expanded =  (expanded)
 agent-message-count =   { $count } msgs
 
-# ---- Hooks Panel ----
 
-hooks-panel-title-none =  Hooks (none configured) 
-hooks-panel-title =  Hooks 
-hooks-configured-count = { $count } hooks configured
-hooks-readonly-hint = This panel is read-only. To add or modify hooks, edit plugin hooks.json.
-hooks-no-hooks =   No hooks configured.
-hooks-no-hooks-hint =   Hooks can be added via plugin hooks/hooks.json.
-panel-hooks-nav-hint =   ↑/↓::navigate  Enter::close  Esc::close
 hook-event-before-tool = Before tool execution
 hook-event-after-tool = After tool execution
 hook-event-after-tool-fail = After tool execution fails
@@ -1039,7 +1027,6 @@ common-off = OFF
 panel-title-model = Model
 panel-title-login = Login
 panel-title-agent = Agent
-panel-title-hooks = Hooks
 panel-title-config = Config
 panel-title-threads = Threads
 panel-title-mcp = MCP
@@ -1059,7 +1046,6 @@ panel-title-goal = Goal
 panel-desc-model = Model alias selection
 panel-desc-login = Provider credentials
 panel-desc-agent = Subagent definitions
-panel-desc-hooks = Hook events
 panel-desc-config = PeriConfig editor
 panel-desc-threads = Thread history browser
 panel-desc-mcp = MCP server pool
@@ -1115,7 +1101,7 @@ workflow-run-not-synced = Selected workflow run is not in the current snapshot (
 
 # ---- Cron Panel ----
 panel-cron-stats =   { $configured } configured, { $enabled } enabled
-service-projection-startup = Showing startup plugins and hooks; session MCP and cron data require an active session.
+service-projection-startup = Showing startup plugins. Session MCP and cron data require an active session.
 service-projection-no-client = Service data is unavailable: no ACP client is connected.
 service-projection-session-unavailable = Service data is unavailable while the session is changing or has not become active.
 service-projection-failed = Service data could not be refreshed: { $detail }

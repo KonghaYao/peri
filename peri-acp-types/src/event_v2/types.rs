@@ -344,7 +344,7 @@ pub enum ObserveEvent {
         attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
-        /// 压缩策略（Micro / Full / Smart）
+        /// 当前策略为 Async，历史事件可携带旧策略。
         strategy: crate::event::CompactStrategy,
     },
     /// Compact 阶段结束（无变更发生的结束路径专用，与 `CompactStarted` 成对）。
@@ -356,7 +356,7 @@ pub enum ObserveEvent {
         attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
-        /// 压缩策略（Micro / Full / Smart）
+        /// 当前策略为 Async，历史事件可携带旧策略。
         strategy: crate::event::CompactStrategy,
         /// 结束语义（Interrupted = 被取消且未提交变更；Deferred = 收益不足延后）
         outcome: crate::compact::CompactOutcome,
@@ -384,7 +384,7 @@ pub enum ObserveEvent {
         /// Re-inject 还原的消息（Human/文件/Skills）——已包含在 messages 中，
         /// 此字段仅供调试/遥测，TUI 不直接使用
         re_inject_count: usize,
-        /// 压缩策略（Micro / Full / Smart）
+        /// 当前策略为 Async，历史事件可携带旧策略。
         strategy: crate::event::CompactStrategy,
         /// 受影响的消息数量（v2 compact 操作计数）
         affected_count: usize,
@@ -400,7 +400,7 @@ pub enum ObserveEvent {
         changed_fields: usize,
         /// 无操作候选数量（projection 判定无需变更的消息数）
         no_op_candidates: usize,
-        /// 升级到 Full Compact 的原因（Micro/Smart 时为 None）
+        /// 历史事件中的升级原因。异步压缩始终为 None。
         full_escalation_reason: Option<crate::compact::FullEscalationReason>,
         /// 压缩前缓存命中率（0.0-1.0）
         cache_hit_rate_before: f64,

@@ -8,7 +8,7 @@
 
 | 用户输入 | 注册来源与解析 |
 | --- | --- |
-| `/compact`、`/core:compact` | 内置一级命令。一级域为 `core`、`ui`，可用裸名或显式域；UI 面板由 TUI 消费。 |
+| `/rewind`、`/core:rewind` | 内置一级命令。一级域为 `core`、`ui`，可用裸名或显式域；UI 面板由 TUI 消费。 |
 | `/<skill>` | builtin 或受信 WorkspaceRemote 发现的技能投影为 `core:<skill>`。判定依据是连接来源，普通 server 的 `system_mcp` 标志只控制启动准入。 |
 | `/demo:hello` | 普通 MCP server `demo` 发布技能 `hello` 时的实际输入。服务名是动态域，必须使用完整显示名。 |
 | `/plugin:ecc:deploy` 等 | 词法支持保留二级域加命名空间；实际可执行性取决于注册条目和来源校验。词法也可解析 `mcp:demo:hello`，普通外部技能注册的是上一行的形态。 |

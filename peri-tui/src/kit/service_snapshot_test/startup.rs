@@ -187,7 +187,7 @@ async fn complete_session_snapshot(server: &MpscServerTransport, model: &str) {
         };
         assert_eq!(params["sessionId"], SESSION_ID);
         let value = match method.as_str() {
-            "plugin/list" => json!({"plugins":[],"hooks":[]}),
+            "plugin/list" => json!({"plugins":[]}),
             "mcp/list" => json!({"servers":[]}),
             "cron/list" => json!({"jobs":[]}),
             other => panic!("未知请求：{other}"),

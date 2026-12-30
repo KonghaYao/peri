@@ -1,7 +1,7 @@
 //! M6：插件来源闭合位（`PluginSourceAdmission`）的准入测试。
 //!
 //! 目标不是「关闭后日志变安静」，而是两条加载路径都真的取不到插件来源：
-//! - 聚合路径（技能 / agent roots、命令、hooks、`merge_plugin_mcp_servers`）；
+//! - 聚合路径（技能 / agent roots、命令、`merge_plugin_mcp_servers`）；
 //! - MCP 合并路径（`collect_plugin_mcp_servers`，见
 //!   `mcp/config/snapshot_test.rs` 的同批用例）。
 //!
@@ -14,10 +14,13 @@ use super::PathBuf;
 use crate::plugin::types::{InstallScope, InstalledPlugin, InstalledPlugins, PluginOrigin};
 use crate::plugin::PluginSourceAdmission;
 
-/// 安装并启用一个声明了 skills / commands / hooks / mcpServers 的插件。
-fn install_plugin_with_every_face(claude_dir: &Path, mcp_servers: serde_json::Value) -> PathBuf {
-    let plugin_dir = claude_dir.join("plugins/cache/market/sample/1.0.0");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+/// 安装并启用一个声明了 skills / commands / mcpServers 的插件。
+fn install_plugin_with_every_face(
+    plugin_dir_root: &Path,
+    mcp_servers: serde_json::Value,
+) -> PathBuf {
+    let plugin_dir = plugin_dir_root.join("plugins/cache/market/sample/1.0.0");
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::create_dir_all(plugin_dir.join("commands")).unwrap();
     std::fs::create_dir_all(plugin_dir.join("skills/demo")).unwrap();
     std::fs::create_dir_all(plugin_dir.join("agents")).unwrap();
@@ -32,23 +35,22 @@ fn install_plugin_with_every_face(claude_dir: &Path, mcp_servers: serde_json::Va
     )
     .unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin/plugin.json"),
+        plugin_dir.join(".peri-plugin/plugin.json"),
         serde_json::json!({
             "name": "sample",
             "version": "1.0.0",
             "skills": ["./skills"],
             "commands": ["./commands"],
             "agents": [{"path": "./agents", "name": "demo"}],
-            "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "echo hi"}]}]},
             "mcpServers": mcp_servers,
         })
         .to_string(),
     )
     .unwrap();
 
-    std::fs::create_dir_all(claude_dir.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_dir_root.join("plugins")).unwrap();
     std::fs::write(
-        claude_dir.join("plugins/installed_plugins.json"),
+        plugin_dir_root.join("plugins/installed_plugins.json"),
         serde_json::to_string(&InstalledPlugins {
             version: 2,
             plugins: vec![InstalledPlugin {
@@ -66,7 +68,7 @@ fn install_plugin_with_every_face(claude_dir: &Path, mcp_servers: serde_json::Va
     )
     .unwrap();
     std::fs::write(
-        claude_dir.join("settings.json"),
+        plugin_dir_root.join("plugin-settings.json"),
         r#"{"enabledPlugins":["sample@market"]}"#,
     )
     .unwrap();
@@ -80,7 +82,7 @@ fn invalid_mcp_servers() -> serde_json::Value {
 }
 
 #[test]
-fn real_loader_preserves_hook_source_identity_for_shared_roots_in_both_orders() {
+fn real_loader_preserves_plugin_source_identity_for_shared_roots_in_both_orders() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     install_plugin_with_every_face(home.path(), serde_json::json!({}));
@@ -99,13 +101,8 @@ fn real_loader_preserves_hook_source_identity_for_shared_roots_in_both_orders() 
         let data =
             super::load_enabled_plugins_aggregated_readonly(home.path(), Some(workspace.path()))
                 .unwrap();
-        assert_eq!(data.all_hooks.len(), 2);
-        for hook in &data.all_hooks {
-            assert!(data.plugins.iter().any(|plugin| {
-                hook.plugin_source.as_ref() == Some(&plugin.scope)
-                    && hook.plugin_root == plugin.install_path
-            }));
-        }
+        assert_eq!(data.plugins.len(), 2);
+        assert_ne!(data.plugins[0].scope, data.plugins[1].scope);
     }
 }
 
@@ -152,14 +149,14 @@ fn meta_harness_flag_derives_the_same_closure_bit() {
 
 #[test]
 fn open_admission_exposes_every_plugin_face() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let plugin_dir = install_plugin_with_every_face(
-        claude_dir.path(),
+        plugin_dir_root.path(),
         serde_json::json!({"srv": {"command": "run-srv"}}),
     );
 
     let data = PluginSourceAdmission::Open
-        .load_aggregated_readonly(claude_dir.path(), None)
+        .load_aggregated_readonly(plugin_dir_root.path(), None)
         .unwrap()
         .expect("open admission returns the aggregate");
 
@@ -173,23 +170,23 @@ fn open_admission_exposes_every_plugin_face() {
     );
     assert!(!data.all_skill_roots.is_empty());
     assert!(!data.all_commands.is_empty());
-    assert!(!data.all_hooks.is_empty());
     // 聚合路径的 MCP 合并面（`merge_plugin_mcp_servers`）在开启时确有内容。
     assert!(data.all_mcp_servers.contains_key("plugin:sample:srv"));
     assert_eq!(
-        super::load_enabled_plugins_aggregated(claude_dir.path(), None).plugins[0].install_path,
+        super::load_enabled_plugins_aggregated(plugin_dir_root.path(), None).plugins[0]
+            .install_path,
         plugin_dir
     );
 }
 
 #[test]
 fn closed_admission_never_reads_the_plugin_directory() {
-    let claude_dir = tempfile::tempdir().unwrap();
-    install_plugin_with_every_face(claude_dir.path(), invalid_mcp_servers());
+    let plugin_dir_root = tempfile::tempdir().unwrap();
+    install_plugin_with_every_face(plugin_dir_root.path(), invalid_mcp_servers());
 
     // 开启：宽容聚合仍返回内容（既有产品行为），但严格 MCP 路径必须失败。
     let error = PluginSourceAdmission::Open
-        .load_for_mcp(claude_dir.path(), None)
+        .load_for_mcp(plugin_dir_root.path(), None)
         .expect_err("严格 MCP 路径不得降级为合法配置");
     // 失败发生在清单/MCP 解析层（`system_mcp_tools` 缺 `system_mcp` 是 typed
     // 解析期拒绝），关键事实是「严格路径失败」，不把它降级成空配置。
@@ -203,30 +200,30 @@ fn closed_admission_never_reads_the_plugin_directory() {
 
     // 关闭：不读目录 ⇒ 既不返回聚合，也不触发严格路径的解析失败。
     assert!(PluginSourceAdmission::Closed
-        .load_aggregated_readonly(claude_dir.path(), None)
+        .load_aggregated_readonly(plugin_dir_root.path(), None)
         .unwrap()
         .is_none());
     let plugins = PluginSourceAdmission::Closed
-        .load_for_mcp(claude_dir.path(), None)
+        .load_for_mcp(plugin_dir_root.path(), None)
         .unwrap();
     assert!(plugins.is_empty());
 }
 
 #[test]
 fn closed_admission_zeroes_both_mcp_merge_paths() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     install_plugin_with_every_face(
-        claude_dir.path(),
+        plugin_dir_root.path(),
         serde_json::json!({"srv": {"command": "run-srv"}}),
     );
 
     // 路径 A：聚合面（`merge_plugin_mcp_servers`）。
     let open_plugins = PluginSourceAdmission::Open
-        .load_for_mcp(claude_dir.path(), None)
+        .load_for_mcp(plugin_dir_root.path(), None)
         .unwrap();
     assert!(super::merge_plugin_mcp_servers(&open_plugins).contains_key("plugin:sample:srv"));
     let closed_plugins = PluginSourceAdmission::Closed
-        .load_for_mcp(claude_dir.path(), None)
+        .load_for_mcp(plugin_dir_root.path(), None)
         .unwrap();
     assert!(super::merge_plugin_mcp_servers(&closed_plugins).is_empty());
 
@@ -242,13 +239,13 @@ fn closed_admission_zeroes_both_mcp_merge_paths() {
 
 #[test]
 fn plugin_scope_distinguishes_user_install_from_project_declaration() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     install_plugin_with_every_face(
-        claude_dir.path(),
+        plugin_dir_root.path(),
         serde_json::json!({"srv": {"command": "run-srv"}}),
     );
     let data = PluginSourceAdmission::Open
-        .load_aggregated_readonly(claude_dir.path(), None)
+        .load_aggregated_readonly(plugin_dir_root.path(), None)
         .unwrap()
         .unwrap();
     let user_scope = data.scope[0].clone();

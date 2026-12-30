@@ -8,7 +8,7 @@ use peri_agent::agent::stages::middleware_runner;
 use peri_agent::agent::stages::receive as receive_functions;
 use peri_agent::agent::stages::ReceiveInput;
 use peri_agent::agent::stages::StageContext;
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::middleware::MiddlewareChain;
 use peri_agent::session::FrozenContext;
 use peri_agent::session::MessageSource;

@@ -15,7 +15,6 @@ fn test_plugin_manifest_minimal() {
     assert!(manifest.commands.is_none());
     assert!(manifest.agents.is_none());
     assert!(manifest.skills.is_none());
-    assert!(manifest.hooks.is_none());
     assert!(manifest.mcp_servers.is_none());
     assert!(manifest.output_styles.is_none());
     assert!(manifest.options.is_none());
@@ -133,48 +132,6 @@ fn test_installed_plugins_default() {
 }
 
 #[test]
-fn test_installed_plugins_claude_code_object_format() {
-    let json = r#"{
-            "version": 2,
-            "plugins": {
-                "sample-plugin@claude-plugins-official": [
-                    {
-                        "scope": "user",
-                        "installPath": "/Users/test/.claude/plugins/cache/claude-plugins-official/sample-plugin/1.0.0",
-                        "version": "1.0.0",
-                        "installedAt": "2026-04-03T11:48:01.555Z",
-                        "gitCommitSha": "abc123"
-                    }
-                ],
-                "frontend-design@claude-plugins-official": [
-                    {
-                        "scope": "user",
-                        "installPath": "/Users/test/.claude/plugins/cache/claude-plugins-official/frontend-design/7ed523140f50",
-                        "version": "7ed523140f50"
-                    }
-                ]
-            }
-        }"#;
-    let installed: InstalledPlugins = serde_json::from_str(json).unwrap();
-    assert_eq!(installed.version, 2);
-    assert_eq!(installed.plugins.len(), 2);
-
-    let mut plugins = installed.plugins.clone();
-    plugins.sort_by(|a, b| a.name.cmp(&b.name));
-
-    assert_eq!(plugins[0].id, "frontend-design@claude-plugins-official");
-    assert_eq!(plugins[0].name, "frontend-design");
-    assert_eq!(plugins[0].version, "7ed523140f50");
-
-    assert_eq!(plugins[1].id, "sample-plugin@claude-plugins-official");
-    assert_eq!(plugins[1].name, "sample-plugin");
-    assert_eq!(plugins[1].marketplace, "claude-plugins-official");
-    assert_eq!(plugins[1].version, "1.0.0");
-    assert_eq!(plugins[1].scope, InstallScope::User);
-    assert!(plugins[1].install_path.ends_with("sample-plugin/1.0.0"));
-}
-
-#[test]
 fn test_installed_plugins_internal_array_format() {
     let json = r#"{
             "version": 2,
@@ -195,7 +152,7 @@ fn test_installed_plugins_internal_array_format() {
 }
 
 #[test]
-fn test_installed_plugins_id_without_at() {
+fn rejects_legacy_plugin_map() {
     let json = r#"{
             "version": 2,
             "plugins": {
@@ -208,6 +165,22 @@ fn test_installed_plugins_id_without_at() {
                 ]
             }
         }"#;
+    assert!(serde_json::from_str::<InstalledPlugins>(json).is_err());
+}
+
+#[test]
+fn test_installed_plugins_id_without_at() {
+    let json = r#"{
+        "version": 2,
+        "plugins": [{
+            "id": "standalone-plugin",
+            "name": "standalone-plugin",
+            "scope": "Project",
+            "install_path": "/tmp/standalone",
+            "version": "2.0.0",
+            "marketplace": ""
+        }]
+    }"#;
     let installed: InstalledPlugins = serde_json::from_str(json).unwrap();
     assert_eq!(installed.plugins.len(), 1);
     assert_eq!(installed.plugins[0].id, "standalone-plugin");
@@ -272,7 +245,6 @@ fn test_plugin_manifest_serialization_roundtrip() {
             name: "agent".into(),
         }]),
         skills: Some(vec!["/skill".into()]),
-        hooks: None,
         mcp_servers: None,
         output_styles: None,
         options: None,
@@ -355,16 +327,6 @@ fn test_plugin_origin_default() {
 }
 
 #[test]
-fn test_plugin_origin_is_external() {
-    // Peri 安装的不是外部
-    assert!(!PluginOrigin::PeriInstalled.is_external());
-    // Claude Code 相关的是外部
-    assert!(PluginOrigin::ClaudeCodeInstalled.is_external());
-    assert!(PluginOrigin::UserClaude.is_external());
-    assert!(PluginOrigin::ProjectClaude.is_external());
-}
-
-#[test]
 fn test_plugin_origin_serde_roundtrip() {
     // PeriInstalled (default) — 不写入 serde 输出
     let origin = PluginOrigin::PeriInstalled;
@@ -373,22 +335,9 @@ fn test_plugin_origin_serde_roundtrip() {
     let back: PluginOrigin = serde_json::from_str(&json).unwrap();
     assert_eq!(back, PluginOrigin::PeriInstalled);
 
-    // ClaudeCodeInstalled
-    let json = r#""claude-installed""#;
-    let origin: PluginOrigin = serde_json::from_str(json).unwrap();
-    assert_eq!(origin, PluginOrigin::ClaudeCodeInstalled);
-    let back = serde_json::to_string(&origin).unwrap();
-    assert_eq!(back, r#""claude-installed""#);
-
-    // UserClaude
-    let json = r#""claude-user""#;
-    let origin: PluginOrigin = serde_json::from_str(json).unwrap();
-    assert_eq!(origin, PluginOrigin::UserClaude);
-
-    // ProjectClaude
-    let json = r#""claude-project""#;
-    let origin: PluginOrigin = serde_json::from_str(json).unwrap();
-    assert_eq!(origin, PluginOrigin::ProjectClaude);
+    for removed in ["claude-installed", "claude-user", "claude-project"] {
+        assert!(serde_json::from_value::<PluginOrigin>(serde_json::json!(removed)).is_err());
+    }
 }
 
 #[test]
@@ -407,15 +356,9 @@ fn test_installed_plugin_deserialize_missing_origin() {
 }
 
 #[test]
-fn test_claude_code_format_deserialize_sets_origin() {
-    // Claude Code 对象格式 JSON 解析出来的 origin == ClaudeCodeInstalled
+fn test_rejects_external_installation_registry() {
     let json = r#"{"version":2,"plugins":{"p@mkt":[{"scope":"user","installPath":"/tmp/p","version":"1.0.0"}]}}"#;
-    let installed: InstalledPlugins = serde_json::from_str(json).unwrap();
-    assert_eq!(installed.plugins.len(), 1);
-    assert_eq!(
-        installed.plugins[0].origin,
-        PluginOrigin::ClaudeCodeInstalled
-    );
+    assert!(serde_json::from_str::<InstalledPlugins>(json).is_err());
 }
 
 // === PluginManifest extra 字段测试 ===
@@ -461,7 +404,6 @@ fn retired_channels_are_only_opaque_manifest_metadata() {
         assert_eq!(manifest.extra["channels"], value["channels"]);
         assert!(manifest.mcp_servers.is_none());
         assert!(manifest.commands.is_none());
-        assert!(manifest.hooks.is_none());
         assert_eq!(
             serde_json::to_value(&manifest).unwrap()["channels"],
             value["channels"]

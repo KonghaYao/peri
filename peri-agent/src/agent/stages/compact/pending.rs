@@ -1,313 +1,214 @@
-//! Session-scoped speculative Full: one background summary at a time. The worker has no
-//! history writer; Compact is the only stage that can activate the reserved, invisible
-//! message. Normal turn exit keeps the task alive; a later Compact observation restores
-//! the slot and publishes, while explicit cancel/close/rewind invalidates it.
+//! The worker never owns a session, turn, history writer or event sender.
+//! Closing or rewinding invalidates its ticket. Stop only revokes re-entry.
 
-use std::collections::HashSet;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-
-use parking_lot::Mutex;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
-use crate::agent::compact_v2::full::{capture_full, PreparedFull};
 use crate::agent::compact_v2::{
-    skipped_result, CompactConfig, CompactOutcome, CompactResult, ProviderCapabilities,
+    generation,
+    selection::{Retention, Segment},
+    CompactConfig,
 };
-use crate::agent::events::CompactStrategy;
 use crate::agent::model_call::ScopedModel;
 use crate::agent::stages::StageContext;
 use crate::error::{AgentError, AgentResult};
-use crate::messages::{BaseMessage, MessageId};
-use crate::session::async_result_mailbox::ProtectedResults;
-use crate::session::MessageTranscript;
+use crate::thread::ThreadId;
 
-/// 会话级后台异步摘要任务状态（最多一个在途任务；跨 turn 存活）。
 #[derive(Default)]
 pub struct PendingCompact {
-    job: Mutex<Option<Job>>,
-    // A failing provider must not be retried on every new usage sample in the same turn.
-    failed_this_turn: AtomicBool,
+    state: Mutex<State>,
+    publishing: Arc<AtomicBool>,
 }
 
-// Internal short-lived enum: `Publish(Job)` is built only on low-frequency compact publish paths; keeping the payload by value avoids extra heap allocation and indirection.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum Poll {
-    Continue,
-    Running,
-    Publish(Job),
+#[derive(Default)]
+struct State {
+    job: Option<Job>,
+    epoch: u64,
+    rejected: Option<[u8; 32]>,
 }
 
 pub(super) struct Job {
-    slot: MessageId,
-    prefix: (u64, u64),
-    prefix_ids: Vec<MessageId>,
-    cancel: Arc<CancellationToken>,
-    capabilities: ProviderCapabilities,
-    model: Arc<dyn peri_model::Model>,
+    epoch: u64,
+    session: Option<ThreadId>,
     config: CompactConfig,
-    task: JoinHandle<AgentResult<PreparedFull>>,
+    pub(super) selection: Segment,
+    ready: watch::Receiver<()>,
+    task: JoinHandle<AgentResult<String>>,
+    publishing: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-/// Loop exits include errors and early returns, and another StageContext clone may survive.
-/// A normal turn exit only resets the per-turn failure latch; the session-scoped task keeps
-/// running until a later Compact observes it or an explicit invalidation drops it.
-pub(crate) struct TurnGuard(Arc<PendingCompact>);
-
-impl Drop for TurnGuard {
-    fn drop(&mut self) {
-        self.0.failed_this_turn.store(false, Ordering::Relaxed);
-    }
-}
-
-impl PendingCompact {
-    pub(super) fn failed(&self, before: usize, error: AgentError) -> CompactResult {
-        self.failed_this_turn.store(true, Ordering::Relaxed);
-        tracing::warn!(%error, "background compact failed");
-        CompactResult {
-            strategy: CompactStrategy::Full,
-            outcome: CompactOutcome::FullFailed,
-            failure: Some(error),
-            ..skipped_result(before)
+        if let Some(lease) = &self.publishing {
+            lease.store(false, Ordering::Release);
         }
-    }
-
-    /// Drop any uncommitted background summary (explicit cancel, close, or rewind).
-    pub fn cancel(&self) {
-        self.job.lock().take();
-    }
-
-    pub(crate) fn turn_guard(self: &Arc<Self>) -> TurnGuard {
-        TurnGuard(self.clone())
-    }
-
-    pub(super) fn poll(
-        &self,
-        ctx: &StageContext,
-        config: &CompactConfig,
-        resident: bool,
-        due: bool,
-    ) -> Poll {
-        let mut pending = self.job.lock();
-        let Some(job) = pending.take() else {
-            return Poll::Continue;
-        };
-        if job.cancel.is_cancelled() {
-            tracing::info!(slot = ?job.slot, "discarded cancelled compact reservation");
-            return Poll::Continue;
-        }
-        let recoverable = {
-            let transcript = ctx.session.transcript.read();
-            transcript.compact_prefix() == job.prefix || job.restore_position(&transcript).is_some()
-        };
-        if resident
-            || config != &job.config
-            || job.capabilities != ctx.runtime.llm.provider_capabilities()
-            || !ctx
-                .compact
-                .compact_llm
-                .as_ref()
-                .is_some_and(|model| Arc::ptr_eq(model, &job.model))
-            || !recoverable
-        {
-            tracing::info!(slot = ?job.slot, "discarded stale compact reservation");
-            return Poll::Continue;
-        }
-        if due || job.task.is_finished() {
-            return Poll::Publish(job);
-        }
-        *pending = Some(job);
-        Poll::Running
     }
 }
 
 impl Job {
-    fn restore_position(&self, transcript: &MessageTranscript) -> Option<usize> {
-        // Same-instance edits are governed strictly by `prefix_generation`.
-        if transcript.view_revision().instance == self.prefix.0
-            || transcript.get(self.slot).is_some()
-        {
-            return None;
-        }
-        let mut matched = 0usize;
-        let mut inserted_after = None;
-        for (index, entry) in transcript.entries().iter().enumerate() {
-            if transcript.is_excluded(entry.id()) {
-                continue;
-            }
-            if matched < self.prefix_ids.len() {
-                if self.prefix_ids[matched] != entry.id() {
-                    return None;
-                }
-                matched += 1;
-                inserted_after = Some(index);
-            }
-            if matched == self.prefix_ids.len() {
-                break;
-            }
-        }
-        if matched != self.prefix_ids.len() {
-            return None;
-        }
-        let position = inserted_after
-            .map(|index| index + 1)
-            .unwrap_or_else(|| transcript.ancestor_len());
-        Some(position.max(transcript.ancestor_len()))
-    }
-
-    pub(super) fn retained_work(&self, transcript: &MessageTranscript) -> bool {
-        crate::agent::stages::compact_progress::CompactBudgetRecovery::has_new_work_after(
-            Some(self.slot),
-            transcript,
-            true,
-        )
-    }
-
-    /// Only generation failures are eligible for foreground fallback. A failed
-    /// publication may already have reached durable storage.
-    pub(super) async fn finish(
-        mut self,
-        transcript: &mut MessageTranscript,
-    ) -> AgentResult<(PreparedFull, bool)> {
-        if self.cancel.is_cancelled() {
-            return Err(AgentError::Interrupted);
-        }
-        let _ = self.validate_prefix(transcript)?;
-        let ready = (&mut self.task)
+    pub(super) async fn result(&mut self, ctx: &StageContext) -> AgentResult<String> {
+        let summary = (&mut self.task)
             .await
-            .map_err(|error| AgentError::LlmError(format!("compact worker: {error}")))??;
-        if self.cancel.is_cancelled() {
-            return Err(AgentError::Interrupted);
+            .map_err(|e| AgentError::LlmError(format!("compact executor failed: {e}")))??;
+        let owner = ctx
+            .session
+            .transcript
+            .read()
+            .idempotent_reminder_port()
+            .map(|port| port.1);
+        if self.epoch != ctx.compact.pending_compact.state.lock().epoch
+            || self.session != owner
+            || ctx.compact.compact_config.as_ref() != Some(&self.config)
+        {
+            return Err(AgentError::LlmError(
+                "Compact reservation is no longer valid".into(),
+            ));
         }
-        if let Some(position) = self.validate_prefix(transcript)? {
-            transcript
-                .restore_compact_slot(self.slot, position)
-                .map_err(|error| {
-                    AgentError::LlmError(format!("compact slot restore failed: {error}"))
-                })?;
-            self.prefix = transcript.compact_prefix();
-        }
-        if transcript.has_staged() || transcript.compact_prefix() != self.prefix {
-            return Err(AgentError::LlmError("compact prefix changed".into()));
-        }
-        let retained_work = self.retained_work(transcript);
-        Ok((ready, retained_work))
-    }
-
-    fn validate_prefix(&self, transcript: &MessageTranscript) -> AgentResult<Option<usize>> {
-        if transcript.has_staged() {
-            return Err(AgentError::LlmError("compact prefix changed".into()));
-        }
-        if transcript.compact_prefix() == self.prefix {
-            return Ok(None);
-        }
-        // Same-instance edits are governed strictly by `prefix_generation`.
-        if transcript.view_revision().instance == self.prefix.0 {
-            return Err(AgentError::LlmError("compact prefix changed".into()));
-        }
-        let Some(position) = self.restore_position(transcript) else {
-            return Err(AgentError::LlmError("compact prefix changed".into()));
-        };
-        Ok(Some(position))
+        Ok(summary)
     }
 }
 
-pub(super) async fn start(
-    ctx: &StageContext,
-    transcript: &mut MessageTranscript,
-    protected: &ProtectedResults,
-    config: &CompactConfig,
-    attribution: Option<peri_model::ModelCallContext>,
-) -> AgentResult<()> {
-    let Some(model) = ctx.compact.compact_llm.clone() else {
-        return Ok(());
-    };
-    let pending = &ctx.compact.pending_compact;
-    if !transcript.supports_compact_slots()
-        || transcript.has_staged()
-        || !protected.is_empty()
-        || pending.failed_this_turn.load(Ordering::Relaxed)
-        || pending.job.lock().is_some()
-        || ctx.session.turn.cancel_token.is_cancelled()
-        || !closed_prefix(transcript)
-    {
-        return Ok(());
+pub(super) fn retention(ctx: &StageContext) -> Retention {
+    ctx.runtime
+        .tools
+        .read()
+        .values()
+        .map(|tool| (tool.name().to_lowercase(), tool.context_retention()))
+        .collect()
+}
+
+impl PendingCompact {
+    /// A completed result only needs its session-scoped delivery handle.
+    pub fn is_running(&self) -> bool {
+        self.publishing.load(Ordering::Acquire)
+            || self
+                .state
+                .lock()
+                .job
+                .as_ref()
+                .is_some_and(|job| !job.task.is_finished())
     }
 
-    ctx.model_view.release();
-    let plan = capture_full(transcript, model.as_ref(), protected)?;
-    if !plan.has_history {
-        return Ok(());
+    /// Explicit session invalidation. The normal turn Stop does not own this job.
+    pub fn cancel(&self) {
+        let mut state = self.state.lock();
+        state.epoch = state.epoch.wrapping_add(1);
+        state.job.take();
+        state.rejected = None;
     }
-    let slot = plan.summary_id;
-    let prefix_ids: Vec<MessageId> = transcript
-        .entries()
-        .iter()
-        .filter(|entry| !transcript.is_excluded(entry.id()))
-        .map(|entry| entry.id())
-        .collect();
-    transcript.reserve_compact_slot(slot).await?;
-    let cancel = ctx.session.turn.cancel_token.clone();
-    let task_cancel = cancel.clone();
-    let worker = model.clone();
-    let settings = config.clone();
-    let task = tokio::spawn(async move {
-        let scoped = ScopedModel::new(worker.as_ref(), attribution);
-        tokio::select! {
-            biased;
-            _ = task_cancel.cancelled() => Err(AgentError::Interrupted),
-            result = tokio::time::timeout(
+
+    pub(super) fn validate(&self, job: &Job) -> AgentResult<()> {
+        if self.state.lock().epoch != job.epoch {
+            return Err(AgentError::LlmError(
+                "Compact publication was revoked".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reject(&self, job: &Job) {
+        let mut state = self.state.lock();
+        if state.epoch == job.epoch {
+            state.rejected = Some(job.selection.fingerprint());
+        }
+    }
+
+    pub(super) fn take_ready(&self) -> Option<Job> {
+        let mut state = self.state.lock();
+        // Only closing the channel signals completion, including panic/abort.
+        if state.job.as_ref()?.ready.has_changed().is_err() {
+            let mut job = state.job.take()?;
+            // A ready result is still the session's sole work item while the
+            // transcript validates and commits. Dropping the future releases it.
+            self.publishing.store(true, Ordering::Release);
+            job.publishing = Some(Arc::clone(&self.publishing));
+            Some(job)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::agent::stages) fn completion(&self) -> Option<watch::Receiver<()>> {
+        self.state.lock().job.as_ref().map(|job| job.ready.clone())
+    }
+
+    pub(super) fn start(
+        &self,
+        ctx: &StageContext,
+        config: &CompactConfig,
+        required_saving: u64,
+    ) -> AgentResult<bool> {
+        let Some(worker) = ctx.compact.compact_llm.clone() else {
+            return Ok(false);
+        };
+        let epoch = {
+            let state = self.state.lock();
+            if state.job.is_some() {
+                return Ok(true);
+            }
+            if self.publishing.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            state.epoch
+        };
+        let tools = retention(ctx);
+        let limit = generation::input_limit(worker.as_ref(), config);
+        let (session, selection, segment) = {
+            let transcript = ctx.session.transcript.read();
+            let Some((selection, segment)) =
+                Segment::capture(&transcript, config, &tools, limit, required_saving)?
+            else {
+                return Ok(false);
+            };
+            (
+                transcript.idempotent_reminder_port().map(|port| port.1),
+                selection,
+                segment,
+            )
+        };
+        let mut state = self.state.lock();
+        if state.job.is_some() {
+            return Ok(true);
+        }
+        if self.publishing.load(Ordering::Acquire)
+            || epoch != state.epoch
+            || ctx.session.turn.is_cancelled()
+            || state.rejected == Some(selection.fingerprint())
+        {
+            return Ok(false);
+        }
+
+        ctx.model_view.release();
+        let operation = ctx.compact.model_operations.fetch_add(1, Ordering::Relaxed);
+        let step = ctx.session.turn.current_step();
+        let attribution = ctx.model_call_context("compact", format!("compact:{step}:{operation}"));
+        let settings = config.clone();
+        let (signal, ready) = watch::channel(());
+        let task = tokio::spawn(async move {
+            let _completion = signal;
+            let model = ScopedModel::new(worker.as_ref(), attribution);
+            tokio::time::timeout(
                 Duration::from_secs(180),
-                plan.generate(&scoped, &settings),
-            ) => result.map_err(|_| AgentError::LlmError("background compact timed out".into()))?,
-        }
-    });
-    *pending.job.lock() = Some(Job {
-        slot,
-        prefix: transcript.compact_prefix(),
-        prefix_ids,
-        cancel,
-        capabilities: ctx.runtime.llm.provider_capabilities(),
-        model,
-        config: config.clone(),
-        task,
-    });
-    tracing::info!(?slot, "reserved background compact");
-    Ok(())
-}
-
-// Only speculate on complete canonical exchanges. Unknown native dependencies or
-// nonstandard result encodings keep the existing foreground path.
-fn closed_prefix(transcript: &MessageTranscript) -> bool {
-    let mut open = HashSet::new();
-    for entry in transcript.entries() {
-        if transcript.is_excluded(entry.id()) {
-            continue;
-        }
-        let Some(message) = entry.as_message() else {
-            continue;
-        };
-        if message.message_content().has_provider_state() {
-            return false;
-        }
-        for call in message.tool_calls() {
-            if !open.insert(call.id.as_str()) {
-                return false;
-            }
-        }
-        if let BaseMessage::Tool { tool_call_id, .. } = message {
-            if !open.remove(tool_call_id.as_str()) {
-                return false;
-            }
-        }
+                generation::generate(segment, &model, &settings),
+            )
+            .await
+            .map_err(|_| AgentError::LlmError("background compact timed out".into()))?
+        });
+        tracing::debug!(step, operation, "scheduled asynchronous compact");
+        state.job = Some(Job {
+            session,
+            epoch,
+            selection,
+            config: config.clone(),
+            ready,
+            task,
+            publishing: None,
+        });
+        Ok(true)
     }
-    open.is_empty()
 }

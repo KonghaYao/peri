@@ -199,18 +199,6 @@ async fn run_child_until_terminal_inner(
     let hook_stop_requested = Arc::new(AtomicBool::new(false));
     let shell_reminded = Arc::new(AtomicBool::new(false));
     context.async_ctx.hook_stop_requested = Some(Arc::clone(&hook_stop_requested));
-    // Child task settlement is owned below. Active tasks must reach the child
-    // terminal decision before the general idle wait can consume another bound.
-    let original_idle_probe = context.async_ctx.idle_should_wait.take();
-    context.async_ctx.idle_should_wait = Some({
-        let manager = Arc::clone(&manager);
-        Arc::new(move || {
-            if manager.has_unsettled_tasks() {
-                return false;
-            }
-            original_idle_probe.as_ref().is_some_and(|probe| probe())
-        })
-    });
     let mut delivery_deadline = None;
     let mut other_deadline = None;
     let mut result = crate::agent::stages::run_react_loop(context.clone(), max_iterations).await;

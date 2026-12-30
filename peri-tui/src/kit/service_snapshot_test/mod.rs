@@ -103,7 +103,7 @@ async fn snapshot_client(cwd: &str) -> (AcpTuiClient, tokio::sync::mpsc::Unbound
                 }
                 "plugin/list" => {
                     assert_eq!(params["sessionId"], "00000000-0000-0000-0000-000000000003");
-                    json!({"plugins":[],"hooks":[{"event":"pretooluse","plugin_name":"target-hooks","command":"echo target","matcher":null}]})
+                    json!({"plugins":[]})
                 }
                 "mcp/list" => {
                     assert_eq!(params["sessionId"], "00000000-0000-0000-0000-000000000003");
@@ -147,7 +147,6 @@ fn make_minimal_source(client: Option<AcpTuiClient>) -> SnapshotSource {
         peri_config,
         permission_mode,
         resource_monitor: monitor,
-        hooks: Vec::new(),
         plugins: Vec::new(),
         providers: Vec::new(),
     }
@@ -193,7 +192,7 @@ async fn snapshot_client_with_cron(
                     json!({"title":"Session title","permissionMode":"accept_edit","modelAlias":"workspace-model"})
                 }
                 "plugin/list" => {
-                    json!({"plugins":[],"hooks":[{"event":"pretooluse","plugin_name":"target-hooks","command":"echo target","matcher":null}]})
+                    json!({"plugins":[]})
                 }
                 "mcp/list" => {
                     json!({"servers":[{"name":"target-mcp","transport":"stdio","connectionStatus":"connected","oauthStatus":"none","toolsCount":2}]})
@@ -278,10 +277,6 @@ use crate::kit::atoms::PLUGIN_PROJECTION_ERROR;
 use crate::kit::atoms::CURRENT_SESSION_TITLE;
 
 use crate::kit::atoms::FILE_LIST;
-
-use crate::kit::atoms::HOOK_LIST;
-
-use crate::kit::atoms::HookSummary;
 
 use crate::kit::atoms::MCP_SERVERS;
 

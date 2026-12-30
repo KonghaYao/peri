@@ -42,6 +42,7 @@ impl InputRecord {
         Self {
             input_id,
             direct_prompt: false,
+            passive: false,
             boundary_attempt: None,
             fingerprint,
             seq,
@@ -157,7 +158,7 @@ pub(super) fn promote_next(state: &mut MailboxState) -> bool {
     let next = state
         .records
         .iter()
-        .find(|record| record.state == UserInputState::Queued)
+        .find(|record| record.state == UserInputState::Queued && !record.passive)
         .map(|record| record.input_id.clone());
     next.is_some_and(|id| !promote_ids(state, &[id]).is_empty())
 }

@@ -41,12 +41,11 @@ async fn finalize_does_not_overwrite_terminal_with_a_different_result_id() {
             terminal_input(second, "result B"),
         )
         .await
-        .unwrap();
-    assert_eq!(
-        late.disposition,
-        MqEnqueueDisposition::Existing,
-        "已终态的不同结果 ID 只能成功 no-op"
-    );
+        .unwrap_err();
+    assert!(matches!(
+        late.kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
     assert_eq!(
         terminal_facts(&fixture, &child).await,
         ("done".to_owned(), Some("idle".to_owned())),
@@ -71,7 +70,7 @@ async fn finalize_does_not_overwrite_terminal_with_a_different_result_id() {
     }
 }
 
-/// 同一结果 ID 重复结算仍是幂等 no-op（判据是 ID 已落地，不是状态相同）。
+/// 重投同一内容是幂等操作，正文改变时必须明确报告冲突。
 #[tokio::test]
 async fn finalize_replaying_the_same_result_id_is_a_noop() {
     use peri_acp_types::thread::{AgentStatus, WorkState};
@@ -80,22 +79,38 @@ async fn finalize_replaying_the_same_result_id_is_a_noop() {
     let child = fixture.thread("child").await;
     let target = fixture.thread("parent").await;
     let id = MessageId::new();
-    for (status, body) in [
-        (AgentStatus::Done, "result A"),
-        (AgentStatus::Error, "panic B"),
+    for expected in [
+        MqEnqueueDisposition::Inserted,
+        MqEnqueueDisposition::Existing,
     ] {
-        fixture
+        let outcome = fixture
             .data
             .finalize_child_terminal(
                 &child,
-                status,
+                AgentStatus::Done,
                 WorkState::Idle,
                 &target,
-                terminal_input(id, body),
+                terminal_input(id, "result A"),
             )
             .await
             .unwrap();
+        assert_eq!(outcome.disposition, expected);
     }
+    let conflict = fixture
+        .data
+        .finalize_child_terminal(
+            &child,
+            AgentStatus::Error,
+            WorkState::Idle,
+            &target,
+            terminal_input(id, "panic B"),
+        )
+        .await
+        .expect_err("the receiver must keep the original result");
+    assert!(matches!(
+        conflict.kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
     assert_eq!(
         terminal_facts(&fixture, &child).await,
         ("done".to_owned(), Some("idle".to_owned()))
@@ -264,8 +279,11 @@ async fn late_finalize_converges_terminal_child_residual_working() {
                 terminal_input(MessageId::new(), "late result"),
             )
             .await
-            .unwrap();
-        assert_eq!(outcome.disposition, MqEnqueueDisposition::Existing);
+            .unwrap_err();
+        assert!(matches!(
+            outcome.kind(),
+            SessionResourceErrorKind::Conflict { .. }
+        ));
         assert_eq!(
             terminal_facts(&fixture, &child).await,
             (

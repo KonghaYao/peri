@@ -11,7 +11,7 @@ use peri_agent::middleware::Middleware as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::interaction::UnansweredCause;
 
 use super::{
@@ -53,8 +53,8 @@ impl UserInteractionBroker for UnansweredBroker {
 }
 
 /// 有归属的审批态：交互必须真的发出（否则「零交互」会掩盖未审批）。
-fn state_with_owner() -> AgentState {
-    AgentState::new("/tmp").with_turn_identity(
+fn state_with_owner() -> TestAgentState {
+    TestAgentState::new("/tmp").with_turn_identity(
         "session-test",
         peri_acp_types::session::ExecutionBinding {
             turn_id: peri_acp_types::session::TurnId::new(),
@@ -103,7 +103,10 @@ async fn single_approval_transcribes_no_online_endpoint() {
     let mw = PermissionMiddleware::new(broker.clone(), default_requires_approval);
     let mut state = state_with_owner();
 
-    let result = mw.before_tool(&mut state, &call("c1", "Write")).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&call("c1", "Write")))
+        .await
+        .remove(0);
 
     assert_eq!(broker.calls(), 1, "审批必须真的发出过一次交互");
     assert_transcribed_rejection(&result, UnansweredCause::NoOnlineEndpoint);
@@ -127,7 +130,10 @@ async fn single_approval_transcribes_non_interactive_client() {
     let mw = PermissionMiddleware::new(broker.clone(), default_requires_approval);
     let mut state = state_with_owner();
 
-    let result = mw.before_tool(&mut state, &call("c1", "Write")).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&call("c1", "Write")))
+        .await
+        .remove(0);
 
     assert_eq!(broker.calls(), 1);
     assert_transcribed_rejection(&result, UnansweredCause::NonInteractiveClient);
@@ -167,8 +173,9 @@ async fn unanswered_and_user_rejection_are_typed_distinct() {
     let mw = PermissionMiddleware::new(unanswered, default_requires_approval);
     let mut state = state_with_owner();
     let from_unanswered = mw
-        .before_tool(&mut state, &call("c1", "Write"))
+        .before_tools_batch(&mut state, std::slice::from_ref(&call("c1", "Write")))
         .await
+        .remove(0)
         .expect_err("无人可作答必须显式失败");
 
     struct RejectingBroker;
@@ -188,8 +195,9 @@ async fn unanswered_and_user_rejection_are_typed_distinct() {
     let mw = PermissionMiddleware::new(Arc::new(RejectingBroker), default_requires_approval);
     let mut state = state_with_owner();
     let from_rejection = mw
-        .before_tool(&mut state, &call("c1", "Write"))
+        .before_tools_batch(&mut state, std::slice::from_ref(&call("c1", "Write")))
         .await
+        .remove(0)
         .expect_err("用户拒绝必须显式失败");
 
     let (

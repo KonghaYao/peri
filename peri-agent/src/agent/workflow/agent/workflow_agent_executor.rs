@@ -396,7 +396,6 @@ impl WorkflowAgentExecutor {
         let context_budget = compact_config.as_ref().map(|cc| {
             ContextBudget::new(ContextBudget::DEFAULT_CONTEXT_WINDOW)
                 .with_auto_compact_threshold(cc.auto_compact_threshold)
-                .with_warning_threshold(cc.micro_compact_threshold)
         });
         // 本 run 的 retry observer：重试观测直接翻译为 LlmRetrying 交给本地 handler。
         let retry_observer =
@@ -538,10 +537,10 @@ impl WorkflowAgentExecutor {
             .map(|t| Arc::from(t) as Arc<dyn crate::tools::BaseTool>)
             .collect();
 
-        // M4：贡献改由请求时 provider 读取（`before_agent` 已填充链内缓存后
+        // M4：贡献改由请求时 provider 读取（`before_reason_catalog` 已填充链内缓存后
         // 才在 ModelRequest 构造时收集）——与主链/子链同一语义：统一
         // `combine_system_prompt_with_dynamic` 组合、分隔符与 reserved marker
-        // 校验由收集器/组合边界负责，不再手工拼接；Skills 在 `before_agent`
+        // 校验由收集器/组合边界负责，不再手工拼接；Skills 在 `before_reason_catalog`
         // 生成的贡献因此不再被提前收集漏掉。
         let execution = match execution::WorkflowExecution::prepare(&self.ctx, &params).await {
             Ok(execution) => execution,

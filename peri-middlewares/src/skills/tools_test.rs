@@ -175,7 +175,7 @@ async fn skill_tool_without_registry_reports_stable_unavailable_message() {
         "unexpected message: {message}"
     );
     assert!(
-        !message.contains("before_agent") && !message.contains("cache"),
+        !message.contains("before_reason_catalog") && !message.contains("cache"),
         "不得泄露内部实现串: {message}"
     );
     assert!(message.contains("Keep skill-dependent work blocked"));
@@ -387,7 +387,10 @@ async fn discover_tool_without_registry_reports_stable_unavailable_message() {
         message.contains("skill catalog is not available"),
         "unexpected: {message}"
     );
-    assert!(!message.contains("before_agent"), "unexpected: {message}");
+    assert!(
+        !message.contains("before_reason_catalog"),
+        "unexpected: {message}"
+    );
 }
 
 /// 工具面读取的是**调用时**投影：同一条目在 registry 增删后结果随之变化。

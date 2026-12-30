@@ -458,10 +458,15 @@ async fn a05_inconsistent_result_revokes_ticket_then_restores_sqlite_active_set(
 async fn a06_full_commit_then_flush_failure_preserves_archive_and_restores_only_active() {
     let dir = tempfile::tempdir().unwrap();
     let _home = HomeGuard::set(dir.path());
+    // 保留用户约束，只允许摘要替换可安全缩减的旧回复。
+    let instruction = "Preserve the original user instruction.";
+    let old_reply = BaseMessage::ai(OLD.repeat(2048));
+    let old_id = old_reply.id();
     let (ctx, store, sessions) =
-        crate::host::executor_flow_tests::compact_history_tests::make_compact_context(
+        crate::host::executor_flow_tests::compact_history_tests::make_compact_context_with_history(
             &dir,
             Arc::new(SummaryModel),
+            vec![BaseMessage::human(instruction), old_reply],
         )
         .await;
     let cfg = config(&dir, &ctx, store.clone()).await;
@@ -486,7 +491,12 @@ async fn a06_full_commit_then_flush_failure_preserves_archive_and_restores_only_
     let result =
         crate::host::executor_flow_tests::execution_fixture::run_session_loop(ctx.clone(), turn)
             .await;
-    assert_eq!(store.compact_commits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.compact_commits.load(Ordering::SeqCst),
+        1,
+        "异步摘要必须在主模型追加前提交: {:?}",
+        result.failure
+    );
     assert!(
         store.failed_appends.load(Ordering::SeqCst) > 0,
         "必须实际触发同轮后续追加失败"
@@ -514,12 +524,9 @@ async fn a06_full_commit_then_flush_failure_preserves_archive_and_restores_only_
     let archived = snapshot
         .payloads
         .iter()
-        .find(|payload| {
-            payload
-                .as_message()
-                .is_some_and(|message| message.content() == OLD)
-        })
+        .find(|payload| payload.id() == old_id)
         .unwrap();
+    assert_eq!(archived.as_message().unwrap().content(), OLD.repeat(2048));
     assert!(snapshot.flags[&archived.id()].excluded);
     assert!(snapshot.payloads.iter().any(|payload| payload
         .as_message()
@@ -537,6 +544,7 @@ async fn a06_full_commit_then_flush_failure_preserves_archive_and_restores_only_
         .map(|message| message.content())
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(text.contains(instruction));
     assert!(text.contains(SUMMARY));
     assert!(!text.contains(OLD));
     crate::host::executor_flow_tests::compact_history_tests::assert_next_turn_sees_summary(

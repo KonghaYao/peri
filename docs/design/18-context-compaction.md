@@ -1,87 +1,63 @@
-# Compact 的模型视图、驻留预算与归档
+# Async Compact 的模型视图、驻留预算与归档
 
-> 状态：现行设计。本文定义决策与可恢复性；真实模型的任务质量和长会话实测另在验收记录中确认。
+> 现行设计。压缩由 RCRA 的 Compact 阶段按请求预算调度。历史版本的投影和归档仍可读取。手动压缩、Full、Micro 和实验开关已退出执行路径。
 
-Micro 在不调用摘要模型的情况下，压缩下一次模型请求使用的历史视图。Full 根据保留范围生成摘要。历史界面仍可读取 canonical 原文；模型视图、省略收据和存储记录有独立的含义。[压缩引擎](../../peri-agent/src/agent/compact_v2/) · [消息投影](../../peri-acp-types/src/projection.rs)
+## 从预算到一次异步任务
 
-### Full Compact 提交后的冻结快照
+[入口](../../peri-agent/src/agent/stages/compact/compact_stage.rs) 先刷新当前模型视图和工作工具集的估算。最近一次有效 provider usage 与之后的正增长共同计入预算。请求可用量等于窗口扣除输出预留。Reason 固定工具目录后复检同一份历史。
 
-手动 `/compact`、自动 token 阈值、驻留压力与异步摘要发布切换共用同一规则：历史事务确认提交成功后、`MessagesCompacted` / `CompactCompleted` 前尝试一次刷新。触发顺序固定为历史事务提交成功 → 有界刷新（失败只告警并保留旧快照）→ 事件发布；提交后取消也等待独立于当前 attempt 取消的有界刷新。后台只生成摘要、尚未发布、Micro、Smart、No-op、跳过/延后（Skipped/Deferred）、失败和未提交取消都不产生新代次，也不刷新。刷新仅适用于有宿主 `SessionState`、执行环境与已发布字节的主会话；子 Agent / Workflow 没有宿主会话状态，保留继承的快照、不自行刷新；冷恢复隐藏子线程虽进入 `SharedSessions`，由运行时 deny 键禁止刷新。
+| 情形 | 行为 |
+| --- | --- |
+| 已有任务 | 复用同一会话的在途工作。完成后优先验证结果。 |
+| 低于自动阈值且驻留字节未超限 | 沿用当前视图。没有窗口时关闭比例触发。 |
+| 达到自动阈值或驻留字节超限 | 尝试选取一段历史并启动后台摘要。只要请求能装入窗口，Reason 继续使用原视图。 |
+| 已超窗且有安全选段 | Loop 让出。Runtime 仅在任务完成且原请求仍有效时复核预算并恢复。 |
+| 无可用选段、受保护内容过大或重算后没有进展 | 保留原文，返回输入量、可用量和阻塞原因。生成失败也不会反复启动同一段。 |
+
+配置见 [CompactConfig](../../peri-acp-types/src/compact.rs)。自动阈值 `auto_compact_threshold` 默认为窗口的 95%。驻留预算 `max_resident_history_bytes` 默认为 128 MiB，0 关闭。该值统计 transcript 自有与继承区的 reserved bytes，不能推断进程 RSS。关闭自动触发仍恢复已提交的摘要和旧投影。
+
+## 选区、首次处理与工具配对
+
+[选段器](../../peri-agent/src/agent/compact_v2/selection.rs) 读取当前会话已提交且有效的自有历史。继承区只读。仍生效的要求、用户原话、提醒、未确认输入、错误、不可替代的证据和跨消息依赖形成边界。含未知工具、不可复算结果、重复调用身份、不完整调用或原生回放状态的交换留在原处。可复算工具的一批调用必须和所有成功结果一并入选。显式排除工具或更严的保留策略优先。
+
+一次只选择一个连续区间。开头的约束可跳过，段内遇到保护边界即分开计算。例如只读要求后有两批可复算交换，第二批还没被主模型处理，随后有新补充。此时只能替换第一批。摘要期间收到的后续输入按原顺序留在第二批和补充之后。
+
+[请求回执](../../peri-agent/src/session/transcript/coverage.rs) 由最终请求的来源 ID 和实际内容版本产生，随有效模型响应一起提交。替换一条回复时，原先已经确认的段外输入回执随摘要保存。摘要本身不签发新的确认。回退和恢复重新核对版本。
+
+## 生成、发布与让出
+
+1. [PendingCompact](../../peri-agent/src/agent/stages/compact/pending.rs) 固定会话、来源、版本、相邻边界和有效前缀。执行器仅收到选段副本与生成配置，不持有历史写入权。跳过和生成期间都不会预写占位行。
+2. [生成器](../../peri-agent/src/agent/compact_v2/generation.rs) 独立运行。摘要请求上限默认 3 次，整项工作超时 180 秒。截断时回填已得正文，无正文只允许一次缩短目标后的再生成。模型视图在启动生成前释放，正文缓存按实例、修订和 provider 能力区分。[模型视图测试](../../peri-agent/src/agent/stages/model_view_test.rs)
+3. 发布前重查归属、配置、区间、边界、保护和工具配对。允许无关的尾部追加。内容改变、任务失效、回退、空摘要或加入续接提示后没有净节省，均保留原内容。已发出的请求继续持有原快照。
+4. [Transcript](../../peri-agent/src/session/transcript/message_transcript.rs) 等待已有写入后提交摘要消息和替换关系。确认提交后才更新热态、释放已归档的自有正文并重建索引。结果不确定时必须重载。易失会话仍保留被排除的原文。
+5. [Runtime](../../peri-agent/src/agent/stages/compact/runtime.rs) 保留受阻请求的执行身份、输入水位和已耗迭代预算。停止当前请求撤销续跑，回退和关闭使任务失效。若重算后的实际估计值严格下降却仍超窗，可继续选择另一段历史，已经发布的摘要不会被再次选取。普通摘要结果只在可发布的执行边界处理，不单独启动推理。会话结束当前轮时尚未完成的工作可在下一次进入同一会话时发布。
+
+## 存储、fork 与 rewind
+
+SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/src/store/history.rs)。原文按原始顺序留在完整历史中，替换关系 `superseded_by` 指向同一事务追加的摘要。摘要持久化 `compact_range`，记录原区间首尾、有效前驱和此前已提交的回执。有效快照在过滤已排除行后按前驱把摘要放回选段原处。前驱缺失、相互成环或重复占用同一位置时拒绝恢复。
+
+独立 fork 重映射来源、前驱和回执中的消息身份。冻结继承区只携带已授权内容，不能通过摘要获取父会话其他正文。rewind 撤销摘要时，事务同时解除失去替代依据的排除标记。热态从提交后的有效集合恢复，释放过的原文可以重新出现。
+
+## 摘要发布后的冻结快照
+
+历史事务确认后、发布 `MessagesCompacted` 前，宿主通过冻结快照端口尝试一次有界刷新。该端口不调用中间件 Hook。生成中、失败和撤销的任务均不刷新。只有具备宿主会话状态、执行环境和已发布快照的主会话参与，子 Agent 和 Workflow 沿用继承快照。
 
 刷新绑定要求项目指令面（`AgentsMdMiddleware`）未关闭且不是上述冷恢复隐藏子线程；读取只接受 Unix 本地已连接的可信 builtin workspace，非 Unix、远端 Workspace 或不可用的 builtin workspace 都使整份刷新失败。项目指令经 `index`、`main`、`local` 无缓存读取并验证来源与摘要；启用的 MetaHarness 段落只按 `enabled_sections` 重读正文，技能目录重新发现。刷新当天、当前配置语言、当前 cwd 和本地探测结果用于重渲染 `system_prompt` 与环境块。内容域重建 `system_prompt`、`environment_prompt`、`claude_md`/`claude_local_md`、`skill_summary`、日期、语言、`runtime_env` 与已启用段落正文；策略域沿用 `external_instructions`、`disabled_middlewares`、`beta_flags`、`builtin_assembly_mode` 与 MetaHarness 行为开关/`enabled_sections`。确认删除或空项目文档清空对应贡献，缺失段落回落内置；读取、来源、摘要、覆盖准入、编解码任一失败均放弃整份候选，任何 `sanitize_section_overrides` 拒绝项也使整份刷新失败。
 
-快照分三层：持久基线 `threads.frozen_context` 字节在准入时 write-once，只有已提交 Full 后的刷新按原字节 CAS 替换整份 V5 快照且不改 `updated_at`；宿主热态 `SessionState.frozen` 可叠加部署运行态收紧，不落盘；attempt 级 `LiveFrozenSnapshot` 只在进程内传播当前已发布结果，不持久化，也不被已有子线程继承。候选构建、校验或 CAS 冲突保留旧持久快照并仅告警，不撤销历史，也不发布局部结果；CAS 成功后若热态目标已关闭、正在关闭或代次变化而拒绝热替换，持久新值保留、不回滚并告警。自动 Compact、异步发布与 Reason 补检提交的 Full 在同一 attempt 的下一次模型请求通过 `LiveFrozenSnapshot` 生效，手动 `/compact` 在下一个 prompt attempt 生效；当前 attempt 的请求与估算读取同一份快照，不设项目指令 overlay。刷新形成新的提示词代次，可能使 provider 缓存前缀失效；token 估算 = messages + direct 工具 + 冻结 base system + env + external，项目指令与技能摘要等逐请求贡献在刷新前后都不计入。冷恢复和之后的 fork 取最新持久值。父会话刷新后新建的 child / workflow 取直接父线程最新已保存（本宿主 live 已发布）快照，workflow 每次 run 启动读取本宿主最新 live 已发布快照（冷恢复时读当前已保存字节）并在 run 内定格；已有子线程、运行中 Workflow、旧 fork 独立保留旧值，新 child 继承直接父线程已保存的字节并保持根归属校验；恢复时的运行态限制不写入 V5。V1–V4 可解码；成功刷新统一写出 V5，V4 只以已有 `section_overrides` 键作为兼容启用集合，不猜测新启用段落；V5 的 `enabled_sections` 保存准入时全部启用的 `SECTION_IDS`（含当时无文档的段落）。
+快照分三层：持久基线 `threads.frozen_context` 字节在准入时 write-once，只有已发布摘要后的刷新按原字节 CAS 替换整份 V5 快照且不改 `updated_at`；宿主热态 `SessionState.frozen` 可叠加部署运行态收紧，不落盘；attempt 级 `LiveFrozenSnapshot` 只在进程内传播当前已发布结果，不持久化，也不被已有子线程继承。候选构建、校验或 CAS 冲突保留旧持久快照并仅告警，不撤销历史，也不发布局部结果；CAS 成功后若热态目标已关闭、正在关闭或代次变化而拒绝热替换，持久新值保留、不回滚并告警。新快照在同一 attempt 的下一次请求通过 `LiveFrozenSnapshot` 生效；当前 attempt 的请求与估算读取同一份快照，不设项目指令 overlay。刷新形成新的提示词代次，可能使 provider 缓存前缀失效；token 估算 = messages + direct 工具 + 冻结 base system + env + external，项目指令与技能摘要等逐请求贡献在刷新前后都不计入。冷恢复和之后的 fork 取最新持久值。父会话刷新后新建的 child / workflow 取直接父线程最新已保存（本宿主 live 已发布）快照，workflow 每次 run 启动读取本宿主最新 live 已发布快照（冷恢复时读当前已保存字节）并在 run 内定格；已有子线程、运行中 Workflow、旧 fork 独立保留旧值，新 child 继承直接父线程已保存的字节并保持根归属校验；恢复时的运行态限制不写入 V5。V1–V4 可解码；成功刷新统一写出 V5，V4 只以已有 `section_overrides` 键作为兼容启用集合，不猜测新启用段落；V5 的 `enabled_sections` 保存准入时全部启用的 `SECTION_IDS`（含当时无文档的段落）。
 
-## 1. 从压力到下一次请求
+## 旧投影与归档兼容
 
-默认模式下 Compact 取得压力与当前运行证据，planner 对同一冻结请求生成完整候选。只有通过协议校验、确认原文已落盘并能按授权回查，才一次提交投影、目录与关联。Reason 从已提交指令渲染请求。最终请求成功且响应持久化后，运行时才能登记哪些原文已向模型暴露。冷启动缺少这项运行证据时多保留原文，旧已提交投影仍可恢复。
-
-## 2. Token 与驻留字节分别判定
-
-| 情形 | 默认模式的决策 |
-| --- | --- |
-| 手动 force | 执行 Full。关闭自动压缩仍保留手动入口与已有投影；shadow 只报告其模拟决策。 |
-| 请求低于 Micro 阈值 | 跳过。自动 token 压力按完整 context window 计算，默认 75% 允许 Micro，95% 达到 Full 条件；零窗口不做比例提交。 |
-| 达到 Micro，尚未达到 Full | 候选非空且净收益达到最小收益才提交，否则延后。最小收益为窗口除以配置分母后向上取整，默认 10%。 |
-| 达到 Full | Micro 的净收益同时覆盖最小收益和必要回收量时才替代 Full，其余直接 Full。净收益已扣除最终渲染的收据与目录成本。 |
-| 历史驻留超过独立上限 | 在物化模型视图前可直接 Full。默认 128 MiB，0 关闭，等于上限不触发。统计 transcript 自有与继承区的 reserved bytes，不能据此推断进程 RSS。 |
-
-45% 的尽力目标用于决定是否继续尝试整组省略。保护内容过多时允许不达标。延后不会写入压缩记录或增加失败数，若已发出开始事件，应配对结束并说明原因。Micro 成功不重置 token 追踪以制造节省数字。[收益裁决](../../peri-agent/src/agent/compact_v2/decision.rs)
-
-Full 后留下的继承内容、系统指令与受保护结果仍占内存。若残余已主导超限，同一有效快照上只有新增可回收自有字节严格超过完整上限且出现新工作时才再次 Full。上限改变、transcript 被替换、watermark 内容变化或被 rewind 都使该快照失效。Full 后仍超限会记录分项并继续，不能宣称总进程内存受此上限约束。Reason 在 hook 后可补做一次检查，不重复运行 hook。[驻留压力回归](../../peri-agent/src/agent/stages/resident_residual_test.rs)
-
-## 3. 允许省略什么
-
-| 内容 | 模型视图的处理 |
-| --- | --- |
-| 未暴露、未结调用，权限、有效用户要求和受保护结果 | 保留原样。真实结果进入最终请求的证据才可确认交付，收据不能替代。 |
-| 未知工具、Bash、错误和任务报告 | 在具备暴露与回查证据后，可生成明确标为不完整的结果预览。Bash 保留首尾与原文引用，错误保留诊断；预览不能冒充完整结论。 |
-| 已确认成功且允许整组省略的交换 | 作为闭合组处理所有调用、结果及 provider 依赖。多工具批次的收据放在对应调用与结果之后，混排用户内容保留原位。 |
-| 工具参数、状态、媒体与 provider 原生块 | 可见调用参数逐值保持 canonical。无证明可安全替换的状态、独立用户媒体及未知原生块继续保留。可回查媒体来自已存历史字节。 |
-
-默认 `ContextRetention` 为 `PreviewOnly`。归档读取的预览沿用原引用，避免生成递归引用。规划器保护最近完成的步骤、限制历史收据预算，超过预算时保留可分页入口。新投影必须保持 provider 调用与结果配对；发现无效变换应拒绝。
-
-## 4. 归档如何存储
-
-每个组的锚点保存来源、目录、成员身份、内容大小与摘要、依赖及事实收据，其他成员只引用该组。范围根保存首末锚点和固定尾界；收据预算随投影持久保存，冷渲染可产生一致结果。收据不能插在同批仍可见的调用与结果之间。提交失败时模型继续使用上次已发布视图。
-
-## 5. 模型视图的内存生命周期
-
-Compact 检查与下一次 Reason 在 transcript 实例、revision 和 provider 能力相同时可复用同一模型视图。正文变更或能力变化需要重建。准备 Full 的摘要请求前释放缓存的完整视图，以免同时驻留两份大正文；失败和取消也要释放本轮视图。[模型视图测试](../../peri-agent/src/agent/stages/model_view_test.rs)
-
-## 6. ReadContextArchive
+已提交的投影仍由 [渲染器](../../peri-agent/src/agent/compact_v2/projection.rs) 恢复。早期版本使用预览、收据、整组省略和归档目录。恢复时检查版本、来源、分组和依赖。旧硬记忆按当前权限与工具目录修正恢复提示。新摘要不会增加旧归档的授权范围。
 
 `ReadContextArchive` 经 MCP 提供只读回查。目录引用绑定来源、锚点和内容摘要，范围引用另绑定固定尾界。当前会话可读自身归档；子会话仅读冻结 inherited 中明确授权的根与范围。父会话后来新增的正文不自动授权。
 
 服务按目录分页或按原文字节分块，对返回的元数据和游标也计入预算。默认 2048 tokens，可请求 256–4096。附件只返回历史中保存的内容，无法回查的外部 URL 不构成省略依据。缺失、无权、摘要不符、暂时不可读时明确出错，读取不会重新执行原工具。[归档协议](../../peri-acp-types/src/context_archive.rs) · [读取测试](../../peri-agent/src/context_archive_test.rs)
 
-## 7. Full、继承、fork 与 rewind
+恢复区可以同时记录技能、文件和决策。技能条目以 `SkillTool("名称")` 开头，支持编号、同行并列与明确的旧式激活标记。普通列表首词、正文举例和围栏内示例不会生成下一轮的重载指令。生成器按选段内可验证的激活记录补齐缺失条目。纯历史清单不能取消活跃项，具名的明确退出标记可以，后续重新激活仍有效。已经补写成标准调用的错误条目缺少来源，无法仅按拼写自动清除。[条目解析](../../peri-acp-types/src/compact_recovery_test.rs) · [连续交接](../../peri-agent/src/agent/compact_v2/summary_test.rs)
 
-Full 将旧投影与新摘要的替代关系及有效归档根一起提交。继承区只读；独立 fork 按冻结范围与固定尾界补齐成员并校验摘要，重映射消息、目录和依赖。仅供回查的副本保留 excluded / recovery_only，不能随后被 rewind 激活为可执行历史。目标会话获得自己的回查入口；原参数中已有的旧字面引用不被重写。rewind 移除必要成员或锚点时撤销受影响的省略组并使旧游标失效。[归档生命周期测试](../../peri-agent/src/agent/compact_v2/archive_lifecycle_test.rs)
+## 验证
 
-Full 的软摘要描述待做决定、负责人、依赖与验收依据；硬记忆记录采样时的会话范围、任务 revision、活跃任务及目标。恢复后的首个 Reason 在工具目录固定后，按现有绑定重新生成可调用入口。已知活跃的子任务保留原负责人，核验或重派依赖其真实回执。旧观察缺结构化来源或超过版本时标出边界。外部系统句柄、授权、待重载的技能和最终可见工具须分别核对，历史摘要不授予执行权。[首个请求回归](../../peri-agent/src/agent/stages/recovery_request_test.rs)
-
-恢复区可以同时记录技能、文件和决策。技能条目以 `SkillTool("名称")` 开头，支持编号、同行并列与明确的旧式激活标记。普通列表首词、正文举例和围栏内示例不会生成下一轮的重载指令。缺失的活跃项由 Full 补全。纯历史清单不能取消活跃项，具名的明确退出标记可以，后续重新激活仍有效。已经补写成标准调用的错误条目缺少来源，无法仅按拼写自动清除。[条目解析](../../peri-acp-types/src/compact_recovery_test.rs) · [连续交接](../../peri-agent/src/agent/compact_v2/summary_test.rs)
-
-## 8. 实验性异步压缩
-
-仅由 beta flag `async-compact-v1` 开启（`config.betas["async-compact-v1"]=true`，见 [Beta 开关](05-beta-flags.md)），默认关闭；不再存在独立的环境变量或 settings 配置项。开启后新会话的自动压缩跳过 Micro 和 Smart 的证据读取、候选规划、收益计算与提交。已提交的历史投影仍可读取。自动压缩总开关、shadow、手动 Full 和独立的驻留上限仍生效。
-
-| 异步模式的压力 | 行为 |
-| --- | --- |
-| 低于异步软阈值（固定 60%，独立于默认 75% 的 `micro_compact_threshold`） | 不启动新任务，仍检查在途结果。 |
-| 达到软阈值（60%）且低于 `auto_compact_threshold`（默认 95%） | 直接尝试启动一个后台摘要，前台继续推理。存储不支持原位提交、模型不可用、存在暂存消息、受保护结果、未配对工具调用或原生 provider 状态时保留历史。 |
-| 达到硬阈值 | 优先复用有效的在途摘要。没有可用任务或后台生成失败时，同步 Full 兜底。硬阈值优先，零窗口不按比例触发。 |
-
-当前仅本地 SQLite 支持原位提交。每个 turn 同时最多一个后台任务。后台失败不消耗前台 Full 的失败额度，本 turn 停止新预留。取消以及提交结果不确定时禁止重试。摘要未覆盖的新工作不会消耗同一工作单元的 Full 恢复次数。
-
-1. 在已提交前缀末端分配摘要 ID，原子追加空 Human 消息并标记 `excluded` 和 `recovery_only`。占位不算 Full 成功。模型继续使用原历史，后续消息正常追加。后台任务只持有前缀快照和生成所需的模型与配置。
-2. 每次 Compact 在压力样本去重前检查任务。达到 Full 阈值时等待已有任务，其他时候只消费已完成的结果。摘要生成上限为 180 秒。正常 turn 结束不取消任务；后续 turn 的 Compact 若仍匹配预约时的活跃前缀，会恢复内存占位并发布。显式取消、会话关闭（含冷重载）、回退、前缀修改、模型或配置变化会使结果失效。
-3. 会话在提交前检查回放边界，按当前运行时状态生成恢复提示。SQLite 在同一事务内按会话、ID、空正文和占位标记原位写入摘要，排除快照历史并更新归档关系。新消息保留原顺序。提交确认后复用 Full 的冻结快照刷新和预算重置，下一次 Reason 读取新视图。
-4. 显式取消、会话关闭或生成失败后，未激活占位仍计入原始历史行数，活跃视图和回退恢复均跳过它。若持久化结果不确定，必须重载会话。关闭 `async-compact-v1` 后创建的新会话停止新任务，已提交摘要按普通 Full 读取。
-
-## 可验证的结果
-
-同一组历史应同时验证 canonical 原文、最终 provider 请求与冷启动后的可回查字节。[请求配对测试](../../peri-agent/tests/micro_compact_wire_test.rs) 能检查协议与收据位置；真实 provider 的 token 成本和持续运行内存要独立测量。预算、含混的外部依赖、不可回查媒体或受保护输入都可能限制可回收量。
+[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖生成期追加、事务成功后的热态与冷恢复、显式回退、失败、超窗重入和停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
 
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

@@ -1,6 +1,6 @@
 //! ACP Slash Commands — 命令基础设施。
 //!
-//! 命令契约已迁入 `peri-acp-types::command`，compact 执行体迁入 Agent 层；本模块保留组合根：注册表本体在契约层
+//! 命令契约已迁入 `peri-acp-types::command`；本模块保留组合根：注册表本体在契约层
 //! （[`CommandRegistry`]，扁平 HashMap + alias 索引，设计 §63），本模块只做
 //! 内置命令装配（[`register_builtins`]）——旧契约（`AgentCommand`）已随
 //! Phase 5 Step 6 整体删除，命令全部以 [`CommandHandler`] 直接注册。
@@ -20,7 +20,6 @@ use peri_acp_types::command::{ArgsSchema, CommandHandler, CommandOutcome};
 
 pub mod clear_command;
 pub use clear_command as clear;
-pub mod compact;
 pub mod rewind;
 
 /// rewind 持久化提交方式（ACP 请求路径按边界原子提交，见 [`rewind::DurableRewindCommit`]）。
@@ -126,15 +125,6 @@ impl CommandHandler for AgentPassthrough {
 ///
 /// 内置 fullname 与 alias 均为词法合法且互不冲突的常量，注册失败即编程错误。
 pub fn register_builtins(reg: &CommandRegistry) {
-    // Phase 5 Step 4：compact 已迁移新契约（CommandHandler 主实现），无参命令，
-    // args_schema 挂 ArgsSchema::default()（投影可渲染）。
-    reg.register(handler_entry::<compact::CompactCommand>(
-        "core:compact",
-        compact::CompactCommand::ALIASES,
-        compact::CompactCommand::DESCRIPTION,
-        Some(ArgsSchema::default()),
-    ))
-    .expect("core:compact 注册失败：词法合法且无冲突，失败即编程错误");
     // Phase 5 Step 3：clear 已迁移新契约（CommandHandler 主实现），无参命令，
     // args_schema 挂 ArgsSchema::default()（投影可渲染）。
     reg.register(handler_entry::<clear::ClearCommand>(

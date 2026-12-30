@@ -28,7 +28,7 @@ async fn identity_config(tmp: &tempfile::TempDir) -> AcpServerConfig {
 
 fn seed_identity_marketplace(cache: &Path, version: &str) {
     let root = cache.join("identity-market");
-    let plugin = root.join("plugins/shared/.claude-plugin");
+    let plugin = root.join("plugins/shared/.peri-plugin");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(root.join("marketplace.json"), json!({
         "name": "identity-market", "plugins": [{"name": "shared", "source": "plugins/shared", "version": version}]
@@ -49,7 +49,7 @@ async fn plugin_rpc_selected_scope_preserves_other_root_with_same_id() {
         std::fs::create_dir_all(&home).unwrap();
         let _home_guard = HomeDirGuard::set(&home);
         let mut cfg = identity_config(&tmp).await;
-        let claude_dir = cfg.plugin_manager.claude_home();
+        let plugin_dir_root = cfg.plugin_manager.plugin_home();
         let cache = cfg.plugin_manager.cache_dir();
         let mut sessions = HashMap::new();
         let session_id = crate::host::requests::tests::register_session_with_history(
@@ -65,7 +65,7 @@ async fn plugin_rpc_selected_scope_preserves_other_root_with_same_id() {
             crate::host::requests::handle_request("plugin/install", &json!({"name": "shared", "marketplace": "identity-market", "scope": scope, "sessionId": session_id}), &cfg, &mut sessions, &transport).await.unwrap();
         }
         cfg.plugin_loaded =
-            peri_middlewares::plugin::load_enabled_plugins(&claude_dir, Some(&cwd)).unwrap();
+            peri_middlewares::plugin::load_enabled_plugins(&plugin_dir_root, Some(&cwd)).unwrap();
         assert_eq!(cfg.plugin_loaded.len(), 2);
         assert_ne!(
             cfg.plugin_loaded[0].install_path,
@@ -93,7 +93,7 @@ async fn plugin_rpc_selected_scope_preserves_other_root_with_same_id() {
         } else {
             InstallScope::User
         };
-        let records_path = claude_dir.join("plugins/installed_plugins.json");
+        let records_path = plugin_dir_root.join("plugins/installed_plugins.json");
         let records =
             peri_middlewares::plugin::load_installed_plugins(Some(&records_path)).unwrap();
         let untouched = records
@@ -102,12 +102,12 @@ async fn plugin_rpc_selected_scope_preserves_other_root_with_same_id() {
             .find(|record| record.scope != selected)
             .unwrap();
         let untouched_record = serde_json::to_value(untouched).unwrap();
-        let manifest_path = untouched.install_path.join(".claude-plugin/plugin.json");
+        let manifest_path = untouched.install_path.join(".peri-plugin/plugin.json");
         let original_manifest = std::fs::read(&manifest_path).unwrap();
         let settings_path = if selected == InstallScope::User {
-            cwd.join(".claude/settings.json")
+            cwd.join(".peri/plugin-settings.json")
         } else {
-            claude_dir.join("settings.json")
+            plugin_dir_root.join("plugin-settings.json")
         };
         let original_settings = std::fs::read(&settings_path).unwrap();
         seed_identity_marketplace(&cache, "3.0.0");
@@ -176,7 +176,7 @@ async fn plugin_rpc_missing_or_ambiguous_identity_is_fail_closed() {
     std::fs::create_dir_all(&home).unwrap();
     let _home_guard = HomeDirGuard::set(&home);
     let cfg = identity_config(&tmp).await;
-    let claude_dir = cfg.plugin_manager.claude_home();
+    let plugin_dir_root = cfg.plugin_manager.plugin_home();
     let cache = cfg.plugin_manager.cache_dir();
     let mut sessions = HashMap::new();
     let session_id = crate::host::requests::tests::register_session_with_history(
@@ -188,7 +188,7 @@ async fn plugin_rpc_missing_or_ambiguous_identity_is_fail_closed() {
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
     seed_identity_marketplace(&cache, "1.0.0");
     crate::host::requests::handle_request("plugin/install", &json!({"name": "shared", "marketplace": "identity-market", "scope": "project", "sessionId": session_id}), &cfg, &mut sessions, &transport).await.unwrap();
-    let records_path = claude_dir.join("plugins/installed_plugins.json");
+    let records_path = plugin_dir_root.join("plugins/installed_plugins.json");
     let original = std::fs::read(&records_path).unwrap();
     seed_identity_marketplace(&cache, "3.0.0");
     for params in [
@@ -208,7 +208,7 @@ async fn plugin_rpc_missing_or_ambiguous_identity_is_fail_closed() {
             .await
             .is_err());
             assert_eq!(std::fs::read(&records_path).unwrap(), original);
-            assert!(!claude_dir
+            assert!(!plugin_dir_root
                 .join("plugins/cache/identity-market/shared/3.0.0")
                 .exists());
         }
@@ -228,7 +228,7 @@ async fn plugin_rpc_missing_or_ambiguous_identity_is_fail_closed() {
                 .unwrap_err();
         assert_eq!(error.code, -32603);
         assert_eq!(std::fs::read(&records_path).unwrap(), duplicate);
-        assert!(!claude_dir
+        assert!(!plugin_dir_root
             .join("plugins/cache/identity-market/shared/3.0.0")
             .exists());
     }

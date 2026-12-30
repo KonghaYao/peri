@@ -23,16 +23,9 @@ pub(super) async fn begin_work(
     origin: PromptOrigin,
     token: &CancellationToken,
 ) -> peri_acp_types::session_resources::SessionResourceResult<bool> {
+    let _write = intent_writer(thread).lock().await;
     match origin {
-        // 新用户输入以及用户取消时另行授权的一次独立子任务回调可以解除停止。
-        PromptOrigin::User
-        | PromptOrigin::QueuedUser
-        | PromptOrigin::Continuation {
-            mq_steering: false,
-            pending_result: false,
-            recovery: false,
-        } => {
-            let _write = intent_writer(thread).lock().await;
+        PromptOrigin::User | PromptOrigin::QueuedUser => {
             if token.is_cancelled() {
                 return Ok(false);
             }
@@ -47,14 +40,14 @@ pub(super) async fn begin_work(
 
 /// 收尾写入的有限重试：turn 已执行并提交正文，失败不能再拒绝执行，只能重试一次
 /// 并让调用方记录可诊断错误。
-pub(super) async fn set_work_state_with_retry(
+pub(super) async fn stop_work_with_retry(
     resources: &Arc<dyn SessionResources>,
     thread_id: &ThreadId,
-    state: WorkState,
+    inputs: &[peri_acp_types::messages::MessageId],
 ) -> Result<(), String> {
-    match resources.set_work_state(thread_id, state).await {
+    match resources.stop_work_for_inputs(thread_id, inputs).await {
         Ok(()) => Ok(()),
-        Err(first) => match resources.set_work_state(thread_id, state).await {
+        Err(first) => match resources.stop_work_for_inputs(thread_id, inputs).await {
             Ok(()) => Ok(()),
             Err(second) => Err(format!("{second} (first attempt: {first})")),
         },
@@ -62,7 +55,7 @@ pub(super) async fn set_work_state_with_retry(
 }
 
 /// [`SessionResources::settle_work_state_after_turn`] 的有限重试；语义同
-/// [`set_work_state_with_retry`]，返回是否真的写入 `idle`。
+/// [`stop_work_with_retry`]，返回是否真的写入 `idle`。
 pub(super) async fn settle_work_state_with_retry(
     resources: &Arc<dyn SessionResources>,
     thread_id: &ThreadId,

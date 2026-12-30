@@ -27,7 +27,6 @@ command-cron-list-description = 查看和管理定时任务
 command-tasks-description = 查看 agent 线程和定时任务
 command-plugin-description = 管理插件（浏览、安装、卸载）
 command-config-description = 全局配置（autocompact、语言、系统提示词覆盖）
-command-hooks-description = 查看 Hook 配置
 command-effort-description = 查看或设置推理力度（low/medium/high/xhigh/max）
 command-rename-description = 查看或修改当前会话标题
 command-lang-description = 切换界面语言（如 /lang zh-CN）
@@ -564,9 +563,6 @@ hint-history-confirm-delete = :确认删除
 hint-history-exit-search = :退出搜索
 hint-history-close = :关闭
 
-# Hooks panel
-hint-hooks-navigate = :导航
-hint-hooks-close = :关闭
 
 # Memory panel
 hint-memory-select = :选择
@@ -663,15 +659,7 @@ agent-collapsed = （已折叠）
 agent-expanded = （已展开）
 agent-message-count =   { $count } 条消息
 
-# ---- Hook 面板 ----
 
-hooks-panel-title-none =  Hook 配置 (无) 
-hooks-panel-title =  Hook 配置 
-hooks-configured-count = 已配置 { $count } 个 hook
-hooks-readonly-hint = 此面板为只读。要添加或修改 hook，请编辑插件的 hooks.json。
-hooks-no-hooks =   未配置 hook。
-hooks-no-hooks-hint =   Hook 可通过插件 hooks/hooks.json 添加。
-panel-hooks-nav-hint =   ↑/↓::导航  Enter::关闭  Esc::关闭
 hook-event-before-tool = 工具执行前
 hook-event-after-tool = 工具执行后
 hook-event-after-tool-fail = 工具执行失败后
@@ -1033,7 +1021,6 @@ common-off = OFF
 panel-title-model = Model
 panel-title-login = Login
 panel-title-agent = Agent
-panel-title-hooks = Hooks
 panel-title-config = Config
 panel-title-threads = Threads
 panel-title-mcp = MCP
@@ -1053,7 +1040,6 @@ panel-title-goal = Goal
 panel-desc-model = Model 别名选择
 panel-desc-login = Provider 凭证管理
 panel-desc-agent = SubAgent 定义
-panel-desc-hooks = Hook 事件
 panel-desc-config = PeriConfig 编辑器
 panel-desc-threads = 历史对话浏览器
 panel-desc-mcp = MCP 服务器池
@@ -1109,7 +1095,7 @@ workflow-run-not-synced = 所选 Workflow 运行不在当前快照中（可能�
 
 # ---- Cron Panel ----
 panel-cron-stats =   { $configured } 个已配置，{ $enabled } 个已启用
-service-projection-startup = 当前显示启动配置的插件与 Hooks；会话 MCP 和定时任务数据需要活跃会话。
+service-projection-startup = 当前显示启动配置的插件；会话 MCP 和定时任务数据需要活跃会话。
 service-projection-no-client = 服务数据不可用：未连接 ACP 客户端。
 service-projection-session-unavailable = 会话正在切换或尚未就绪，服务数据暂不可用。
 service-projection-failed = 服务数据刷新失败：{ $detail }

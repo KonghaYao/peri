@@ -55,6 +55,11 @@ pub(super) const GUARD_MESSAGE_NOT_IN_SESSION_SQL: &str = "INSERT INTO peri_stor
     SELECT 0 WHERE NOT EXISTS (
         SELECT 1 FROM messages WHERE thread_id = $1 AND message_id = $2)";
 
+const GUARD_COMPACT_SOURCE_SQL: &str = "INSERT INTO peri_store_meta(singleton)
+    SELECT 0 WHERE NOT EXISTS (
+        SELECT 1 FROM messages WHERE thread_id = $1 AND message_id = $2
+        AND excluded = 0 AND truncated = 0 AND projection IS NULL FOR UPDATE)";
+
 /// 条目存在但属于别的会话：中止整批（「精确移除」不得跨会话命中）。
 const GUARD_MESSAGE_FOREIGN_SQL: &str = "INSERT INTO peri_store_meta(singleton)
     SELECT 0 WHERE EXISTS (
@@ -303,8 +308,19 @@ impl RemoteSessionData {
                 crate::sessions::canonical::role_of(message),
             ));
         }
+        let summary = change.compact_summary_id();
         for (message, flags) in &change.flag_updates {
-            effects.push(guard_message_statement(id, *message));
+            if summary.is_some() && flags.superseded_by() == summary {
+                effects.push(StatementSpec::new(
+                    GUARD_COMPACT_SOURCE_SQL,
+                    vec![
+                        Value::Text(id.as_str().to_owned()),
+                        Value::Text(message_label(*message)),
+                    ],
+                ));
+            } else {
+                effects.push(guard_message_statement(id, *message));
+            }
             effects.push(flag_statement(id, *message, flags));
             inputs.push(flags_label(*message, flags));
         }
@@ -744,9 +760,10 @@ mod tests {
 
     #[test]
     fn every_statement_is_static_and_fully_bound() {
-        let cases: [(&str, usize); 10] = [
+        let cases = [
             (GUARD_SESSION_ABSENT_SQL, 1),
             (GUARD_MESSAGE_NOT_IN_SESSION_SQL, 2),
+            (GUARD_COMPACT_SOURCE_SQL, 2),
             (GUARD_MESSAGE_FOREIGN_SQL, 2),
             // 边界守卫同时钉住会话、条目与**批外读到的那个 rowid** 三个绑定值。
             (GUARD_BOUNDARY_ROWID_SQL, 3),
@@ -771,6 +788,7 @@ mod tests {
         for sql in [
             GUARD_SESSION_ABSENT_SQL,
             GUARD_MESSAGE_NOT_IN_SESSION_SQL,
+            GUARD_COMPACT_SOURCE_SQL,
             GUARD_MESSAGE_FOREIGN_SQL,
             GUARD_BOUNDARY_ROWID_SQL,
         ] {

@@ -17,7 +17,7 @@ pub use peri_acp_types::plugin::{ConfigSource, McpServerConfig, OAuthConfig};
 use crate::plugin::PluginSourceAdmission;
 
 fn load_plugin_mcp_servers(
-    claude_home: &Path,
+    plugin_home: &Path,
     available: bool,
     face_closed: bool,
 ) -> (HashMap<String, McpServerConfig>, HashMap<String, String>) {
@@ -25,11 +25,11 @@ fn load_plugin_mcp_servers(
         return (HashMap::new(), HashMap::new());
     }
     let plugins = match PluginSourceAdmission::from_closed(face_closed)
-        .load_for_mcp(claude_home, None)
+        .load_for_mcp(plugin_home, None)
     {
         Ok(plugins) => plugins,
         Err(error) => {
-            tracing::warn!(%error, path = %claude_home.display(), "Plugin MCP discovery failed; continuing without plugin servers");
+            tracing::warn!(%error, path = %plugin_home.display(), "Plugin MCP discovery failed; continuing without plugin servers");
             return (HashMap::new(), HashMap::new());
         }
     };
@@ -197,8 +197,8 @@ pub(crate) fn server_config_hash(cfg: &McpServerConfig) -> u64 {
 }
 
 /// 展开 s 中所有变量占位符，支持插件上下文：
-/// - ${CLAUDE_PLUGIN_ROOT}: 替换为 plugin_install_path
-/// - ${CLAUDE_PLUGIN_DATA}: 替换为 plugin_data_path
+/// - ${PERI_PLUGIN_ROOT}: 替换为 plugin_install_path
+/// - ${PERI_PLUGIN_DATA}: 替换为 plugin_data_path
 /// - ${user_config.X}: 从 user_config HashMap 中查找
 /// - ${VAR}: 系统环境变量（fallback）
 pub(crate) fn expand_env_vars_with_context(
@@ -216,11 +216,11 @@ pub(crate) fn expand_env_vars_with_context(
             if chars.peek() == Some(&'}') {
                 chars.next(); // 消耗 '}'
             }
-            let value = if var_name == "CLAUDE_PLUGIN_ROOT" {
+            let value = if var_name == "PERI_PLUGIN_ROOT" {
                 plugin_install_path
                     .map(|p| p.display().to_string())
                     .unwrap_or_default()
-            } else if var_name == "CLAUDE_PLUGIN_DATA" {
+            } else if var_name == "PERI_PLUGIN_DATA" {
                 plugin_data_path
                     .map(|p| p.display().to_string())
                     .unwrap_or_default()
@@ -325,21 +325,21 @@ pub(crate) fn expand_server_config(config: &McpServerConfig) -> McpServerConfig 
 /// `apply_builtin_overlay` 都不读 env（否则「默认注入」与「测试路径」会分叉）。
 pub(crate) fn load_merged_config_full(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
 ) -> Result<(McpConfigFile, HashMap<String, String>), McpConfigError> {
-    load_merged_config_full_with_capabilities(cwd, claude_home, true, true, false)
+    load_merged_config_full_with_capabilities(cwd, plugin_home, true, true, false)
 }
 
 pub(crate) fn load_merged_config_full_with_capabilities(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     builtin_available: bool,
     plugin_discovery_available: bool,
     plugin_face_closed: bool,
 ) -> Result<(McpConfigFile, HashMap<String, String>), McpConfigError> {
     load_merged_config_full_with_policy(
         cwd,
-        claude_home,
+        plugin_home,
         builtin_available,
         plugin_discovery_available,
         plugin_face_closed,
@@ -349,7 +349,7 @@ pub(crate) fn load_merged_config_full_with_capabilities(
 
 pub(crate) fn load_merged_config_full_with_policy(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     builtin_available: bool,
     plugin_discovery_available: bool,
     plugin_face_closed: bool,
@@ -367,7 +367,7 @@ pub(crate) fn load_merged_config_full_with_policy(
     let environment = cache_environment_input()?;
     load_merged_config_with_environment(
         cwd,
-        claude_home,
+        plugin_home,
         &global_path,
         &policy,
         &environment,
@@ -430,13 +430,13 @@ pub(crate) fn load_bare_config_with_mode(
 #[cfg(test)]
 pub(crate) fn load_merged_config_full_with_paths(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     global_path: &Path,
     policy: &super::builtin::BuiltinInjectionPolicy,
 ) -> Result<(McpConfigFile, HashMap<String, String>), McpConfigError> {
     load_merged_config_with_environment(
         cwd,
-        claude_home,
+        plugin_home,
         global_path,
         policy,
         &BTreeMap::new(),
@@ -457,7 +457,7 @@ fn cache_environment_input() -> Result<BTreeMap<String, String>, McpConfigError>
 
 fn load_merged_config_with_environment(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     global_path: &Path,
     policy: &super::builtin::BuiltinInjectionPolicy,
     environment: &BTreeMap<String, String>,
@@ -470,11 +470,11 @@ fn load_merged_config_with_environment(
         cfg.source = Some(ConfigSource::Global(global_path.to_path_buf()));
     }
 
-    // 2. 加载插件 MCP 配置（claude_home 目录下的已启用插件）
+    // 2. 加载插件 MCP 配置（plugin_home 目录下的已启用插件）
     // 每插件独立上下文展开 env 变量，同时构建 plugin_sources（marketplace 追踪）
     // M6：与快照路径同一闭合位——关闭时不读插件目录。
     let (plugin_servers, plugin_sources) =
-        load_plugin_mcp_servers(claude_home, plugin_discovery_available, plugin_face_closed);
+        load_plugin_mcp_servers(plugin_home, plugin_discovery_available, plugin_face_closed);
 
     // 3. 加载项目级配置（{cwd}/.mcp.json）
     let project_path = cwd.join(".mcp.json");
@@ -494,12 +494,12 @@ fn load_merged_config_with_environment(
 #[cfg(test)]
 pub(crate) fn load_merged_config_from_snapshot(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     snapshot: &peri_config::ConfigurationSnapshot,
 ) -> Result<(McpConfigFile, HashMap<String, String>), McpConfigError> {
     load_merged_config_from_snapshot_with_capabilities(
         cwd,
-        claude_home,
+        plugin_home,
         snapshot,
         true,
         true,
@@ -510,7 +510,7 @@ pub(crate) fn load_merged_config_from_snapshot(
 #[cfg(test)]
 pub(crate) fn load_merged_config_from_snapshot_with_capabilities(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     snapshot: &peri_config::ConfigurationSnapshot,
     builtin_available: bool,
     plugin_discovery_available: bool,
@@ -518,7 +518,7 @@ pub(crate) fn load_merged_config_from_snapshot_with_capabilities(
 ) -> Result<(McpConfigFile, HashMap<String, String>), McpConfigError> {
     load_merged_config_from_snapshot_with_policy(
         cwd,
-        claude_home,
+        plugin_home,
         snapshot,
         builtin_available,
         plugin_discovery_available,
@@ -529,7 +529,7 @@ pub(crate) fn load_merged_config_from_snapshot_with_capabilities(
 
 pub(crate) fn load_merged_config_from_snapshot_with_policy(
     cwd: &Path,
-    claude_home: &Path,
+    plugin_home: &Path,
     snapshot: &peri_config::ConfigurationSnapshot,
     builtin_available: bool,
     plugin_discovery_available: bool,
@@ -549,7 +549,7 @@ pub(crate) fn load_merged_config_from_snapshot_with_policy(
 
     // 关闭位在读取插件目录之前判定；插件来源错误不影响冻结的其他 MCP 配置。
     let (plugin_servers, plugin_sources) =
-        load_plugin_mcp_servers(claude_home, plugin_discovery_available, plugin_face_closed);
+        load_plugin_mcp_servers(plugin_home, plugin_discovery_available, plugin_face_closed);
     let merged = snapshot.mcp_with_plugins(&plugin_servers)?;
     let policy = if builtin_available {
         crate::platform::builtin_policy_for_mode(
@@ -616,11 +616,11 @@ fn collect_plugin_mcp_servers(
             );
             let environment = expanded.env.get_or_insert_with(HashMap::new);
             environment.insert(
-                "CLAUDE_PLUGIN_ROOT".to_string(),
+                "PERI_PLUGIN_ROOT".to_string(),
                 plugin.install_path.to_string_lossy().to_string(),
             );
             environment.insert(
-                "CLAUDE_PLUGIN_DATA".to_string(),
+                "PERI_PLUGIN_DATA".to_string(),
                 plugin.data_path.to_string_lossy().to_string(),
             );
             plugin_servers.insert(namespaced.clone(), expanded);
@@ -676,8 +676,8 @@ fn finalize_merged_config(
 ///
 /// 返回类型从 `McpConfigFile` 变为 `Result`：配置错误必须可传播，不再有
 /// fail-open 的兼容壳（非法配置曾被合并成「成功的空配置」）。
-pub fn load_merged_config(cwd: &Path, claude_home: &Path) -> Result<McpConfigFile, McpConfigError> {
-    Ok(load_merged_config_full(cwd, claude_home)?.0)
+pub fn load_merged_config(cwd: &Path, plugin_home: &Path) -> Result<McpConfigFile, McpConfigError> {
+    Ok(load_merged_config_full(cwd, plugin_home)?.0)
 }
 
 /// 原子写入 JSON 文件（先写临时文件，再 rename 替换）

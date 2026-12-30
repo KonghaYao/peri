@@ -133,8 +133,8 @@ async fn test_agent_result_hidden_from_tool_search_and_execution() {
         Arc::new(crate::subagent::AgentResultTool::new()),
     );
     let mw = ToolSearchMiddleware::new(Arc::clone(&index), Arc::clone(&shared));
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
     assert!(shared.read().contains_key("AgentResult"));
     assert!(index.search("select:AgentResult", 10).is_empty());
     let prompt = contribution(&mw).unwrap();
@@ -165,37 +165,37 @@ fn test_collect_tools_returns_meta_tools() {
 }
 
 #[tokio::test]
-async fn test_before_agent_caches_prompt_contribution() {
+async fn test_before_reason_catalog_caches_prompt_contribution() {
     let (index, shared) = build_test_components();
     let mw = ToolSearchMiddleware::new(index, shared);
 
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     assert!(
         contribution(&mw).is_some(),
-        "before_agent 应缓存 prompt 贡献"
+        "before_reason_catalog 应缓存 prompt 贡献"
     );
     let contribution = contribution(&mw).unwrap();
     assert!(
         contribution.contains("CronRegister"),
         "prompt 贡献应包含延迟工具列表"
     );
-    // before_agent 不应再向 state 写入消息
+    // before_reason_catalog 不应再向 state 写入消息
     assert_eq!(state.messages().len(), 0);
 }
 
 #[tokio::test]
-async fn test_second_before_agent_caches_same_contribution() {
+async fn test_second_before_reason_catalog_caches_same_contribution() {
     let (index, shared) = build_test_components();
     let mw = ToolSearchMiddleware::new(index, shared);
 
-    let mut state1 = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state1).await.unwrap();
+    let mut state1 = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state1).await.unwrap();
     let first_content = contribution(&mw).unwrap();
 
-    let mut state2 = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state2).await.unwrap();
+    let mut state2 = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state2).await.unwrap();
     assert_eq!(
         contribution(&mw).unwrap(),
         first_content,
@@ -211,7 +211,7 @@ async fn test_second_before_agent_caches_same_contribution() {
 /// deferred 搜索（本测试）与 prompt section（peri-acp Workflow gate）三面
 /// 均由 `workflow_executor.is_some()` 同一条件源驱动。
 #[tokio::test]
-async fn test_deferred_workflow_tool_discoverable_after_before_agent() {
+async fn test_deferred_workflow_tool_discoverable_after_before_reason_catalog() {
     // 模拟 workflow_executor=Some 时 builder 装配后的 shared_tools：
     // WorkflowTool 以 deferred 形式注册（不直接进 LLM tools）。
     let index = Arc::new(ToolSearchIndex::new());
@@ -222,8 +222,8 @@ async fn test_deferred_workflow_tool_discoverable_after_before_agent() {
     );
     let shared = Arc::new(RwLock::new(shared));
     let mw = ToolSearchMiddleware::new(index.clone(), shared);
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let results = index.search("select:Workflow", 10);
     assert_eq!(
@@ -243,8 +243,8 @@ async fn test_deferred_workflow_tool_discoverable_after_before_agent() {
 async fn test_workflow_not_discoverable_when_not_registered() {
     let (index, shared) = build_test_components(); // 不含 Workflow
     let mw = ToolSearchMiddleware::new(index.clone(), shared);
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let results = index.search("select:Workflow", 10);
     assert!(
@@ -316,7 +316,7 @@ async fn external_mcp_meta_name_winners_survive_catalog_rebinds() {
     let local: peri_agent::agent::stages::SharedToolMap = Arc::new(RwLock::new(external.clone()));
 
     middleware
-        .before_agent(&mut LocalToolsState::new(Arc::clone(&local)))
+        .before_reason_catalog(&mut LocalToolsState::new(Arc::clone(&local)))
         .await
         .unwrap();
     middleware
@@ -336,10 +336,10 @@ async fn external_mcp_meta_name_winners_survive_catalog_rebinds() {
 }
 
 /// [回归测试] 生产路径：宿主级 shared_tools 恒为空（写入点归零），deferred
-/// 工具经 `MiddlewareState::local_tools`（每 turn 本地视图）注入，before_agent
+/// 工具经 `MiddlewareState::local_tools`（每 turn 本地视图）注入，before_reason_catalog
 /// 必须据此构建索引。
 #[tokio::test]
-async fn test_before_agent_builds_index_from_local_tools_when_shared_empty() {
+async fn test_before_reason_catalog_builds_index_from_local_tools_when_shared_empty() {
     let index = Arc::new(ToolSearchIndex::new());
     // 宿主级 shared_tools：生产路径下为空表（assemble.rs 建表后无写点）
     let shared = Arc::new(RwLock::new(BTreeMap::new()));
@@ -365,8 +365,17 @@ async fn test_before_agent_builds_index_from_local_tools_when_shared_empty() {
     );
     let local_view: peri_agent::agent::stages::SharedToolMap = Arc::new(RwLock::new(local));
 
+    // 首次 Compact 估算发生在 Reason 之前，元工具说明必须已经就绪。
+    mw.initial_tool_descriptions(&local_view);
+    let pinned = local_view.read().clone();
+    for name in [TOOL_SEARCH_NAME, TOOL_INVOKE_NAME] {
+        assert!(pinned[name].description().contains("Read"));
+        assert!(!pinned[name].description().contains("Write"));
+    }
+    assert_eq!(index.total_count(), 0, "延迟索引在实际 Reason 才构建");
+
     let mut state = LocalToolsState::new(Arc::clone(&local_view));
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     // 搜索面：Workflow 可被发现
     let results = index.search("select:Workflow", 10);
@@ -424,7 +433,7 @@ async fn test_before_agent_builds_index_from_local_tools_when_shared_empty() {
 }
 
 #[tokio::test]
-async fn test_before_agent_binds_index_and_prompt_to_each_turn_snapshot() {
+async fn test_before_reason_catalog_binds_index_and_prompt_to_each_turn_snapshot() {
     let index = Arc::new(ToolSearchIndex::new());
     let shared = Arc::new(RwLock::new(BTreeMap::new()));
     let mw = ToolSearchMiddleware::new(Arc::clone(&index), shared);
@@ -434,14 +443,14 @@ async fn test_before_agent_binds_index_and_prompt_to_each_turn_snapshot() {
         "Alpha".to_string(),
         Arc::new(MockTool::new("Alpha", "first deferred tool")) as Arc<dyn BaseTool>,
     );
-    mw.before_agent(&mut LocalToolsState::new(Arc::clone(&local)))
+    mw.before_reason_catalog(&mut LocalToolsState::new(Arc::clone(&local)))
         .await
         .unwrap();
     assert_eq!(index.search("select:Alpha", 10).len(), 1);
     assert!(contribution(&mw).unwrap().contains("Alpha"));
 
     local.write().clear();
-    mw.before_agent(&mut LocalToolsState::new(Arc::clone(&local)))
+    mw.before_reason_catalog(&mut LocalToolsState::new(Arc::clone(&local)))
         .await
         .unwrap();
     assert!(index.search("select:Alpha", 10).is_empty());
@@ -451,7 +460,7 @@ async fn test_before_agent_binds_index_and_prompt_to_each_turn_snapshot() {
         "Beta".to_string(),
         Arc::new(MockTool::new("Beta", "replacement deferred tool")) as Arc<dyn BaseTool>,
     );
-    mw.before_agent(&mut LocalToolsState::new(Arc::clone(&local)))
+    mw.before_reason_catalog(&mut LocalToolsState::new(Arc::clone(&local)))
         .await
         .unwrap();
     assert!(index.search("select:Alpha", 10).is_empty());
@@ -462,7 +471,7 @@ async fn test_before_agent_binds_index_and_prompt_to_each_turn_snapshot() {
 }
 
 #[tokio::test]
-async fn test_before_agent_rebuilds_same_count_replacement() {
+async fn test_before_reason_catalog_rebuilds_same_count_replacement() {
     let index = Arc::new(ToolSearchIndex::new());
     let shared = Arc::new(RwLock::new(BTreeMap::new()));
     let mw = ToolSearchMiddleware::new(Arc::clone(&index), shared);
@@ -472,7 +481,7 @@ async fn test_before_agent_rebuilds_same_count_replacement() {
         "Alpha".to_string(),
         Arc::new(MockTool::new("Alpha", "first deferred tool")) as Arc<dyn BaseTool>,
     );
-    mw.before_agent(&mut LocalToolsState::new(Arc::clone(&local)))
+    mw.before_reason_catalog(&mut LocalToolsState::new(Arc::clone(&local)))
         .await
         .unwrap();
 
@@ -481,7 +490,7 @@ async fn test_before_agent_rebuilds_same_count_replacement() {
         "Beta".to_string(),
         Arc::new(MockTool::new("Beta", "replacement deferred tool")) as Arc<dyn BaseTool>,
     );
-    mw.before_agent(&mut LocalToolsState::new(Arc::clone(&local)))
+    mw.before_reason_catalog(&mut LocalToolsState::new(Arc::clone(&local)))
         .await
         .unwrap();
 
@@ -514,12 +523,12 @@ fn build_declaring_components() -> (
 /// [2.5.6-声明段] 声明段与 deferred 列表共存：deferred 在前、`\n\n` 分隔
 /// （design v2 §2.5.2 合并策略），既有 deferred 列表提示不回归。
 #[tokio::test]
-async fn test_before_agent_merges_deferred_list_and_declarations() {
+async fn test_before_reason_catalog_merges_deferred_list_and_declarations() {
     let (index, shared) = build_declaring_components();
     let mw = ToolSearchMiddleware::new(index, shared);
 
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let contribution = contribution(&mw).unwrap();
     // deferred 列表保留（既有行为回归，middleware_test.rs:85-104 语义）
@@ -546,13 +555,13 @@ async fn test_declaration_output_independent_of_cwd() {
     let (index, shared) = build_declaring_components();
     let mw = ToolSearchMiddleware::new(index, shared);
 
-    let mut state1 = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state1).await.unwrap();
+    let mut state1 = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state1).await.unwrap();
     let first = contribution(&mw).unwrap();
     assert!(first.contains("Read a file"), "首轮应包含声明段");
 
-    let mut state2 = peri_agent::agent::state::AgentState::new("/different");
-    mw.before_agent(&mut state2).await.unwrap();
+    let mut state2 = peri_agent::agent::state::TestAgentState::new("/different");
+    mw.before_reason_catalog(&mut state2).await.unwrap();
     assert_eq!(
         contribution(&mw).unwrap(),
         first,
@@ -563,12 +572,12 @@ async fn test_declaration_output_independent_of_cwd() {
 /// [2.5.6-默认行为] 未实现 prompt_declaration 的工具不产生声明段；
 /// deferred-only 工具集下贡献与既有行为一致（仅列表，无追加分隔）。
 #[tokio::test]
-async fn test_before_agent_no_declarations_without_prompt_declaration() {
+async fn test_before_reason_catalog_no_declarations_without_prompt_declaration() {
     let (index, shared) = build_test_components(); // 全部 deferred，无声明
     let mw = ToolSearchMiddleware::new(index, shared);
 
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let contribution = contribution(&mw).unwrap();
     assert!(contribution.contains("CronRegister"));
@@ -628,8 +637,8 @@ async fn app_only_tools_are_absent_from_index_lists_and_declarations() {
         shared.write().insert(name, Arc::from(tool));
     }
 
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     // 1) 检索投影：精确名（select:）不得命中 app-only 工具；关键词查询即使
     // 匹配其描述/正文也不得返回（关键词面按分数排序返回候选，不保证空集）。

@@ -7,7 +7,6 @@ use peri_acp_types::system_reminder::{ReminderCategory, ReminderDelivery, Remind
 use peri_acp_types::tasks::TaskManager as _;
 
 use crate::agent::async_tasks::TaskManager;
-use crate::session::async_result_mailbox::AsyncResultMailbox;
 use crate::session::transcript::PersistOp;
 use crate::session::{MessageQueue, MessageTranscript};
 
@@ -23,7 +22,6 @@ pub struct ParkedChildOwner {
     pub parent_thread_id: String,
     pub manager: Arc<TaskManager>,
     pub queue: MessageQueue,
-    pub(super) mailbox: Arc<AsyncResultMailbox>,
     pub resources: Option<Arc<dyn SessionResources>>,
     pub(super) pool: Option<std::sync::Weak<dyn peri_acp_types::ports::McpPoolPort>>,
     parent: parking_lot::Mutex<Option<std::sync::Weak<TaskManager>>>,
@@ -95,16 +93,11 @@ impl ParkedChildOwner {
         resources: Option<Arc<dyn SessionResources>>,
         pool: Option<std::sync::Weak<dyn peri_acp_types::ports::McpPoolPort>>,
     ) -> Arc<Self> {
-        let mailbox = Arc::new(AsyncResultMailbox::new(
-            child_thread_id.clone(),
-            child_thread_id.clone(),
-        ));
         Arc::new(Self {
             child_thread_id,
             parent_thread_id,
             manager,
             queue,
-            mailbox,
             resources,
             pool,
             parent: parking_lot::Mutex::new(None),

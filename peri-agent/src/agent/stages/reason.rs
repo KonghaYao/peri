@@ -1,7 +1,7 @@
 //! Reason 阶段 — LLM 推理
 //!
-//! 流程：catalog → before_model → 最终压力检查 → snapshot → LlmCallStart →
-//!       LLM.generate_reasoning（与 cancel 竞争）→ LlmCallEnd → after_model
+//! 流程：catalog → 目录准备 → 最终压力检查 → snapshot → LlmCallStart →
+//!       LLM.generate_reasoning（与 cancel 竞争）→ LlmCallEnd
 
 use crate::agent::events_v2::{AttemptErrorReason, ObserveEvent};
 use crate::agent::react::{Reasoning, StreamingContext};
@@ -37,12 +37,11 @@ pub(super) async fn run_reason_with_admission(
     // 缓存槽里：入口持有作用域守卫，函数退出时统一释放，不必在每个返回点手写 release。
     let _view_release = ctx.model_view.release_guard();
 
-    // 固定准备阶段之前的视图；Full reset/Micro 缩减本身不应触发第二次评估。
+    // 固定准备阶段之前的视图，压缩引起的估算下降本身不触发第二次评估。
     crate::agent::stages::compact::context_pressure::refresh(ctx)?;
 
     // hooks 前的 canonical 修订：准备阶段新增历史是驻留预算补检的独立证据，
     // 不要求投影 token 增长（例如低 token 但大正文）。
-    let canonical_revision_before_hooks = ctx.session.transcript.read().view_revision();
 
     // Apply a new session capability generation only at the Reason boundary.
     let refreshed = match ctx.runtime.tool_catalog.refresh() {
@@ -55,8 +54,6 @@ pub(super) async fn run_reason_with_admission(
     *ctx.runtime.tools.write() = refreshed.tool_map();
     crate::agent::stages::middleware_runner::run_before_reason_catalog(ctx).await?;
 
-    // before_model middleware（goal_middleware / compact_middleware 等在此注入）
-    crate::agent::stages::middleware_runner::run_before_model(ctx).await?;
     let catalog = {
         let working = ctx.runtime.tools.read();
         ctx.runtime
@@ -66,95 +63,23 @@ pub(super) async fn run_reason_with_admission(
     };
 
     // Validate restored recovery dependencies against the final permission-filtered catalog,
-    // even below the Micro trigger. Never replay canonical bodies to bypass a removed tool.
+    // including previously archived exchanges. Do not bypass a removed tool.
     crate::agent::stages::archive_capability::validate(ctx, &catalog).await?;
-
-    // before_model 和动态工具发布在常规 Compact 之后。只有准备阶段确实新增
-    // 压力且达到 Full 阈值时补检一次；不重复运行模型/compact hooks。
-    let prepared_input_grew = crate::agent::stages::compact::context_pressure::refresh(ctx)?;
-    let canonical_changed =
-        ctx.session.transcript.read().view_revision() != canonical_revision_before_hooks;
-    let resident_exceeded = ctx
-        .compact
-        .compact_config
-        .as_ref()
-        .filter(|config| config.auto_compact_enabled)
-        .is_some_and(|config| {
-            // 与 Compact 阶段共用同一入口与锁序：先取 protected，再在
-            // `resident_gate` 内短暂拷贝 recovery 状态、读 transcript、纯判定。
-            let protected = ctx.session.async_result_mailbox.protected_snapshot();
-            let protected_ids: std::collections::HashSet<_> = protected
-                .items
-                .iter()
-                .map(|item| item.delivery_id)
-                .collect();
-            crate::agent::stages::compact::resident_gate(
-                ctx,
-                config.max_resident_history_bytes,
-                &protected_ids,
-            )
-            .is_exceeded()
-        });
-    let needs_compact = (prepared_input_grew
-        && ctx
-            .compact
-            .compact_config
-            .as_ref()
-            .zip(ctx.compact.context_budget.as_ref())
-            .is_some_and(|(config, budget)| {
-                budget.context_window > 0
-                    && ctx
-                        .compact
-                        .token_tracker
-                        .read()
-                        .estimated_context_tokens()
-                        .is_some_and(|tokens| {
-                            tokens as f64 / f64::from(budget.context_window)
-                                >= config.auto_compact_threshold
-                        })
-            }))
-        || (canonical_changed && resident_exceeded);
-    if needs_compact {
-        crate::agent::stages::compact::run_compact_core(crate::agent::stages::CompactInput {
-            context: ctx.clone(),
-            has_tool_calls: input.has_tool_calls,
-        })
-        .await?;
-    }
-
-    // 取出 messages 快照（避免跨 await 持有 RwLockReadGuard）。
-    // 直接构建为 Arc<Vec>：LlmCallStart 与 LLM 调用共享同一份，避免二次深拷贝。
-    // 修订未变时复用准备阶段已渲染的视图（同一次 Reason 内只渲染一次）。
-    // 快照取出后立即释放缓存槽：正文副本不跨 Act 常驻（错误路径由入口的作用域守卫兜底）。
-    //
-    // 未结清的后台结果由保护集合重新投影到请求末尾；receipt 必须从这次实际投影
-    // 推导，不能按“全部 pending”猜测，也不能靠正文扫描识别。
-    let (messages_snapshot, protected) = {
+    // The pinned catalog can change request size even when history is unchanged.
+    crate::agent::stages::compact::run_compact_core(crate::agent::stages::CompactInput {
+        context: ctx.clone(),
+        has_tool_calls: input.has_tool_calls,
+    })
+    .await?;
+    let (messages_snapshot, receipt) = {
         let guard = ctx.session.transcript.read();
         let capabilities = ctx.runtime.llm.provider_capabilities();
-        let protected = ctx.session.async_result_mailbox.protected_snapshot();
-        let view = ctx
-            .model_view
-            .view_with_protected(&guard, &capabilities, &protected);
+        let view = ctx.model_view.view(&guard, &capabilities)?;
         ctx.model_view.release();
-        let view = view?;
-        // 目录只在 pin_working_tools 之后才最终确定；硬记忆里的可执行入口按这份
-        // 目录重算，过期工具名不得进入真实请求。
         let view = refresh_request_recovery(view, ctx, &guard, &catalog);
-        (view, protected)
+        let receipt = guard.request_receipt(&view)?;
+        (view, Some(receipt))
     };
-    // receipt 只绑定最终请求里实际存在的受保护消息：投影或配对修复若丢弃了某条，
-    // 它就没有被本次响应消费，不能进入 included_ids。
-    let included: Vec<_> = protected
-        .items
-        .iter()
-        .map(|item| item.delivery_id)
-        .filter(|id| messages_snapshot.iter().any(|message| message.id() == *id))
-        .collect();
-    let exposure = crate::agent::compact_v2::exposure::RequestExposure::capture(
-        &messages_snapshot,
-        &ctx.session.transcript.read(),
-    )?;
 
     let tools_owned: Vec<std::sync::Arc<dyn crate::tools::BaseTool>> = catalog
         .tools
@@ -166,11 +91,12 @@ pub(super) async fn run_reason_with_admission(
         .filter(|t| t.is_direct() && t.visible_to_model())
         .map(|t| t.as_ref())
         .collect();
-    // 绑定最终发送视图，不能使用 Compact 前或 before_model 前的估算来结清增长。
+    // 绑定最终发送视图，不能使用 Compact 前或 目录准备 前的估算来结清增长。
     let request_estimate = ctx
         .runtime
         .llm
         .estimate_request_tokens(&messages_snapshot, &tool_refs);
+    super::compact::guard_final_request(ctx, request_estimate)?;
     ctx.compact
         .token_tracker
         .write()
@@ -195,49 +121,18 @@ pub(super) async fn run_reason_with_admission(
         call_context: ctx.model_call_context("reason", format!("reason:{step}")),
     });
 
-    // 将本次实际请求与最近成功的 Full 对齐；不得借用 tracker 的旧 usage。
-    // 锁序：先拷贝 watermark 并释放 recovery 锁，再读 transcript 取事实，
-    // 最后短暂锁 recovery 提交 probe；不得嵌套。
-    let watermark = ctx
-        .compact
-        .budget_recovery
-        .lock()
-        .resident_gate_state()
-        .watermark;
-    let (new_visible_work, last_entry) = {
-        let transcript = ctx.session.transcript.read();
-        (
-            crate::agent::stages::compact_progress::CompactBudgetRecovery::has_new_work_after(
-                watermark,
-                &transcript,
-                true,
-            ),
-            transcript.entries().last().map(|entry| entry.id()),
-        )
-    };
     let start_tools: Vec<crate::tools::ToolDefinition> =
         tool_refs.iter().map(|t| t.definition()).collect();
     // All asynchronous request preparation has finished. Admit the snapshot
     // before creating receipts or emitting a start event for an actual call.
     let steer_gate = if let Some(mailbox) = &ctx.session.user_input_mailbox {
-        match mailbox.admit_model_request(
-            input.has_tool_calls && missing.is_some(),
-            missing.unwrap_or_default(),
-        ) {
+        match mailbox.admit_model_request(missing.is_some(), missing.unwrap_or_default()) {
             Ok(guard) => Some(guard),
             Err(ids) => return Ok(ControlFlow::Break(ids)),
         }
     } else {
         None
     };
-    let receipt = ctx.session.async_result_mailbox.capture_request(
-        format!("{}:{step}", ctx.attempt_id()),
-        format!("{}:{step}", ctx.session.turn.turn_id()),
-        &included,
-    );
-
-    // emit LlmCallStart（携带 messages + tools 快照，对齐 v1 Langfuse Generation input）
-    // messages 为 Arc 浅拷贝，与下方 LLM 调用共享同一份快照
     ctx.runtime
         .event_bus
         .emit_observe(ObserveEvent::LlmCallStart {
@@ -248,16 +143,6 @@ pub(super) async fn run_reason_with_admission(
             tools: start_tools,
         });
 
-    let budget_probe = ctx
-        .compact
-        .budget_recovery
-        .lock()
-        .begin_request(new_visible_work, last_entry);
-
-    // LLM 调用（与 cancel 竞争）。
-    // 使用 generate_reasoning_with_observed_body：观测体复用本次调用已构建的
-    // request（消除每轮 request 双构建），LlmRequestPayload 在成功后、LlmCallEnd
-    // 之前 emit——Langfuse 按 step 缓存 raw_body，时序兼容（on_llm_end 前到达即可）。
     let model_result = tokio::select! {
         biased;
         _ = ctx.session.turn.cancel_token.cancelled() => {
@@ -309,8 +194,6 @@ pub(super) async fn run_reason_with_admission(
                     reason,
                     message: e.to_string(),
                 });
-            // 通过 middleware chain 触发 on_error
-            let _ = crate::agent::stages::middleware_runner::run_on_error(ctx, &e).await;
             return Err(e);
         }
     };
@@ -390,25 +273,12 @@ pub(super) async fn run_reason_with_admission(
     if ctx.session.turn.cancel_token.is_cancelled() {
         return Err(AgentError::Interrupted);
     }
-    if let (Some(config), Some(budget)) = (&ctx.compact.compact_config, &ctx.compact.context_budget)
-    {
-        ctx.compact.budget_recovery.lock().observe_response(
-            budget_probe,
-            reasoning.usage.as_ref(),
-            config,
-            budget,
-        )?;
-    }
-
-    // after_model middleware（hook_middleware / git_attribution 等在此）
-    crate::agent::stages::middleware_runner::run_after_model(ctx, &reasoning).await?;
 
     Ok(ControlFlow::Continue(ReasonOutput {
         reasoning,
         catalog,
         messages_snapshot,
         receipt,
-        exposure,
     }))
 }
 

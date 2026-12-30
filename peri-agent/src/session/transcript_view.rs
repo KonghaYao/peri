@@ -21,8 +21,8 @@ use crate::session::transcript::MessageTranscript;
 /// Transcript 内容修订标识：实例身份 + 单调修订号。
 ///
 /// 用于判定同一执行准备范围内的模型视图能否复用。实例身份必须参与比较：
-/// Compact 阶段会把 transcript 整体从 `RwLock` 中换出（`std::mem::take`），
-/// 换入的是全新空实例；只比较修订号会把新实例的内容误判成旧实例的内容。
+/// 冷加载或重新构造的 transcript 可能和之前的对象具有相同修订号。
+/// 异步摘要发布则更新当前实例的内容修订，使旧视图失效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptRevision {
     /// 实例身份（进程内唯一，不随内容变化）
@@ -115,7 +115,7 @@ impl MessageTranscript {
         self.flags_ref(id).is_some_and(|flags| flags.excluded)
     }
 
-    /// 该消息是否已被 Micro Compact 标记截断（不克隆 flags）。
+    /// 该消息是否带有旧版投影的截断标记（不克隆 flags）。
     #[must_use]
     pub fn is_truncated(&self, id: MessageId) -> bool {
         self.flags_ref(id).is_some_and(|flags| flags.truncated)

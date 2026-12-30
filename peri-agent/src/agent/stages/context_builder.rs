@@ -73,13 +73,6 @@ impl StageContextBuilder {
         self
     }
 
-    /// 注入装配期从冻结 beta flag 投影的异步压缩开关。
-    #[must_use]
-    pub fn with_async_compact(mut self, enabled: bool) -> Self {
-        self.compact.async_compact = enabled;
-        self
-    }
-
     #[must_use]
     pub fn with_compact_llm(mut self, llm: Arc<dyn peri_model::Model>) -> Self {
         self.compact.compact_llm = Some(llm);
@@ -99,24 +92,6 @@ impl StageContextBuilder {
     }
 
     #[must_use]
-    pub fn with_async_result_mailbox(
-        mut self,
-        mailbox: Arc<crate::session::async_result_mailbox::AsyncResultMailbox>,
-    ) -> Self {
-        self.session.async_result_mailbox = mailbox;
-        self
-    }
-
-    #[must_use]
-    pub fn with_compact_exposure(
-        mut self,
-        exposure: Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
-    ) -> Self {
-        self.compact.exposure = exposure;
-        self
-    }
-
-    #[must_use]
     pub fn with_pending_compact(
         mut self,
         pending: Arc<crate::agent::stages::compact::PendingCompact>,
@@ -128,18 +103,6 @@ impl StageContextBuilder {
     #[must_use]
     pub fn with_session_context(mut self, ctx: Arc<RwLock<HashMap<String, String>>>) -> Self {
         self.session.session_context = ctx;
-        self
-    }
-
-    #[must_use]
-    pub fn with_compact_pre_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
-        self.compact.compact_pre_hook = Some(hook);
-        self
-    }
-
-    #[must_use]
-    pub fn with_compact_post_hook(mut self, hook: Arc<dyn Fn(bool, usize) + Send + Sync>) -> Self {
-        self.compact.compact_post_hook = Some(hook);
         self
     }
 

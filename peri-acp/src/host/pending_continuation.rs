@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use peri_acp_types::session::MessageQueue;
 use peri_acp_types::session_resources::SessionResources;
-use peri_acp_types::tasks::TaskManager;
+use peri_acp_types::tasks::{TaskManager, TaskOwnerHandle, TaskRecord};
 
 use super::activation::{self, PendingRequest, PendingState};
 use super::{AcpServerConfig, SharedSessions};
@@ -77,11 +77,9 @@ impl PendingContinuationProbe {
         };
         let queue = runtime.v2_message_queue.clone();
         let activation = Arc::clone(&runtime.activation);
-        let mailbox = Arc::clone(&runtime.async_result_mailbox);
         let tasks = Arc::clone(&runtime.task_manager);
         drop(runtime);
-        let pending =
-            activation::pending_request(session_id, &state, &queue, &activation, &mailbox).await;
+        let pending = activation::pending_request(session_id, &state, &queue, &activation).await;
         (pending, Some(queue), Some(tasks))
     }
 
@@ -100,7 +98,28 @@ impl PendingContinuationProbe {
             }
             PendingRequest::Idle => {}
         }
-        tasks.is_some_and(|tasks| tasks.active_count_including_children() > 0)
-            || super::recovery::has_pending_child_results(manager, resources, session_id).await
+        tasks.is_some_and(|tasks| {
+            let active = tasks.active_count_including_children();
+            if active == 0 {
+                return tasks.has_pending_deliveries();
+            }
+            // Child work may not be visible in the flat snapshot. Only subtract
+            // identified live monitors. An outstanding delivery still owns its Turn.
+            let monitors = tasks
+                .snapshot()
+                .tasks
+                .iter()
+                .filter(|task| is_live_monitor(task))
+                .count();
+            active > monitors || tasks.has_pending_deliveries()
+        }) || super::recovery::has_pending_child_results(manager, resources, session_id).await
     }
+}
+
+fn is_live_monitor(task: &TaskRecord) -> bool {
+    task.status == "running"
+        && matches!(
+            task.external_owner.as_ref().map(|owner| &owner.handle),
+            Some(TaskOwnerHandle::Monitor { .. })
+        )
 }

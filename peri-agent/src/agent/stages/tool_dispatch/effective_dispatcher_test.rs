@@ -50,18 +50,23 @@ async fn nested_dispatch_keeps_pinned_target_and_does_not_commit_outer_batch() {
         fn name(&self) -> &str {
             "NestedHooks"
         }
-        async fn before_tool(
+        async fn before_tools_batch(
             &self,
             state: &mut dyn hook_state::BeforeToolState,
-            call: &ToolCall,
-        ) -> crate::error::AgentResult<ToolCall> {
-            let origin = state
-                .tool_origin(&call.id)
-                .expect("bound identity reaches approval");
-            assert_eq!(origin.mcp_server_name.as_deref(), Some("pinned"));
-            assert_eq!(origin.mcp_tool_name.as_deref(), Some("wire_target"));
-            assert_eq!(origin.builtin_mcp_instance, None);
-            Ok(call.clone())
+            calls: &[ToolCall],
+        ) -> Vec<crate::error::AgentResult<ToolCall>> {
+            calls
+                .iter()
+                .map(|call| {
+                    let origin = state
+                        .tool_origin(&call.id)
+                        .expect("bound identity reaches approval");
+                    assert_eq!(origin.mcp_server_name.as_deref(), Some("pinned"));
+                    assert_eq!(origin.mcp_tool_name.as_deref(), Some("wire_target"));
+                    assert_eq!(origin.builtin_mcp_instance, None);
+                    Ok(call.clone())
+                })
+                .collect()
         }
         async fn after_tool(
             &self,

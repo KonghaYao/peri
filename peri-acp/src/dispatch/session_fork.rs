@@ -81,7 +81,7 @@ pub(crate) async fn fork_bound_session(
         history::remap_fork_history(&target_id, &source.payloads, &source.flags, MessageId::new)?;
     // 新会话状态只发布有效集合：已排除正文随复制进目标存储（完整 canonical 历史），
     // 但不回到内存执行上下文。
-    let published = forked.active_payloads();
+    let published = forked.active_payloads()?;
     resources
         .save_fork(&ForkSnapshot {
             target: NewSession {

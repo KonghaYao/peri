@@ -148,9 +148,9 @@ impl crate::middleware::Middleware for InitialCatalogProbe {
     fn name(&self) -> &str {
         "InitialCatalogProbe"
     }
-    async fn before_agent(
+    async fn before_reason_catalog(
         &self,
-        state: &mut dyn crate::middleware::capabilities::BeforeAgentState,
+        state: &mut dyn crate::middleware::capabilities::CatalogState,
     ) -> crate::error::AgentResult<()> {
         *self.0.write() = state
             .local_tools()
@@ -164,7 +164,7 @@ impl crate::middleware::Middleware for InitialCatalogProbe {
 }
 
 #[tokio::test]
-async fn main_initial_before_agent_observes_filtered_mcp_catalog() {
+async fn main_initial_before_reason_catalog_observes_filtered_mcp_catalog() {
     use crate::agent::stages::middleware_runner;
     use crate::agent::stages::StageContext;
     use crate::middleware::MiddlewareChain;
@@ -208,7 +208,7 @@ async fn main_initial_before_agent_observes_filtered_mcp_catalog() {
         .with_tool_catalog(catalog.clone())
         .with_middleware_chain(Arc::new(chain))
         .build();
-        middleware_runner::run_before_agent(&ctx, &[])
+        middleware_runner::run_before_reason_catalog(&ctx)
             .await
             .expect("the run before agent fixture result is required for this assertion");
         assert_eq!(*observed.read(), expected, "first hook: {policy}");

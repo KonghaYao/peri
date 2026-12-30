@@ -52,20 +52,14 @@ fn retired_coordinator_flag_is_not_registered() {
 }
 
 #[test]
-fn async_compact_id_is_registered_and_off_by_default() {
-    let id = crate::beta_flags::ASYNC_COMPACT_V1;
-    assert_eq!(id, "async-compact-v1");
-    assert_eq!(crate::beta_flags::find(id).unwrap().id, id);
-    assert!(!BetaFlags::default().is_enabled(id));
+fn async_compact_no_longer_requires_an_opt_in() {
+    assert!(crate::beta_flags::find("async-compact-v1").is_none());
 }
 
 #[test]
 fn test_removed_quest_mode_is_not_registered() {
     assert!(crate::beta_flags::find("quest-mode").is_none());
     assert!(BETA_FLAGS.iter().all(|flag| flag.id != "quest-mode"));
-    assert!(BETA_FLAGS
-        .iter()
-        .any(|flag| flag.id == crate::beta_flags::ASYNC_COMPACT_V1));
 }
 
 /// 查找未命中。

@@ -322,7 +322,7 @@ impl HistoryCommittedTail {
     }
 }
 
-/// 最近一次可由现有 canonical 行重建的 Full checkpoint。
+/// 最近一次可由现有 canonical 行重建的压缩检查点。
 ///
 /// `checkpoint_id` 首选该提交追加的 summary payload 的稳定 `entryId`；`position` 与
 /// durable tail 绑定。没有可重建提交时为 `None`，不得伪造随机值。
@@ -746,7 +746,7 @@ impl HistoryBodyChunk {
     }
 }
 
-/// 一次已确认 Full commit 的轻量元信息；只能在持久化确认后构造。
+/// 一次已确认压缩提交的轻量元信息；只能在持久化确认后构造。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryCommitMetadata {
     pub checkpoint_id: String,

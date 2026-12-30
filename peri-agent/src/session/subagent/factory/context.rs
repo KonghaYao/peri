@@ -137,26 +137,11 @@ pub(super) async fn build_subagent_session_v2(
             None => None,
         },
     };
-    // 同一 child 的当前进程结果责任随资源 owner 保留，不与父会话共享。
-    let mailbox = host
-        .child_owner
-        .as_ref()
-        .map(|owner| Arc::clone(&owner.mailbox))
-        .unwrap_or_else(|| {
-            Arc::new(
-                crate::session::async_result_mailbox::AsyncResultMailbox::new(
-                    child_thread_id.clone(),
-                    child_thread_id.clone(),
-                ),
-            )
-        });
-    session.set_async_result_mailbox(mailbox);
     host.parent_thread_id = Some(child_thread_id.clone());
     host.completion_target = Some(child_thread_id.clone());
     host.on_bg_complete = Some(crate::session::bg_complete::task_bg_complete_callback(
-        crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue_with_mailbox(
+        crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(
             session.queue().clone(),
-            session.async_result_mailbox(),
         ),
     ));
     if let (Some(pool), Some(manager)) = (&host.mcp_pool, &host.task_manager) {
@@ -216,7 +201,7 @@ pub(super) async fn build_subagent_session_v2(
 
     // H1：bridge 在有子链的一方装配——base system = 子身份投影；动态后缀由
     // 每次 ModelRequest 同步读取 `chain.collect_prompt_contributions()`
-    // （与主链同一语义：before_agent 之后收集，不提前拍快照）。
+    // （与主链同一语义：before_reason_catalog 之后收集，不提前拍快照）。
     // `Prebuilt`（嵌入/测试已装配 ReactLLM）原样透传。
     let chain = Arc::new(chain);
     session.bind_live_frozen(chain.live_snapshot());

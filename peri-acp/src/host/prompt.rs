@@ -57,7 +57,6 @@ use prompt_outcome as outcome;
 mod stage;
 mod telemetry;
 pub(super) use outcome::run_prompt_with_outcome;
-pub(crate) use stage::build_compact_hooks;
 
 use super::SharedSessions;
 
@@ -73,6 +72,7 @@ pub(crate) use prompt_turn::approve_scheduled_trigger;
 #[cfg(test)]
 pub(crate) use prompt_turn::run_prompt;
 
+pub(super) use effective_context::defer_long_context;
 #[cfg(test)]
 pub(super) use effective_context::ensure_resident_context;
 
@@ -85,8 +85,16 @@ pub(super) async fn finish_prompt_turn(
     resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
 ) -> Result<Value, AcpError> {
     // 直接构造 PromptResult 的收尾夹具没有在途用户输入。
-    prompt_turn::finish_prompt_turn(sessions, session_id, continuation, false, result, resources)
-        .await
+    prompt_turn::finish_prompt_turn(
+        sessions,
+        session_id,
+        continuation,
+        false,
+        Default::default(),
+        result,
+        resources,
+    )
+    .await
 }
 
 #[cfg(test)]

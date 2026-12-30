@@ -1,9 +1,9 @@
-use crate::agent::state::AgentState;
+use crate::agent::state::TestAgentState;
 use crate::messages::BaseMessage;
 
 #[test]
 fn test_agent_state_new() {
-    let state = AgentState::new("/workspace");
+    let state = TestAgentState::new("/workspace");
     assert_eq!(state.cwd(), "/workspace");
     assert_eq!(state.messages().len(), 0);
     assert_eq!(state.current_step(), 0);
@@ -11,7 +11,7 @@ fn test_agent_state_new() {
 
 #[test]
 fn test_agent_state_messages() {
-    let mut state = AgentState::new("/workspace");
+    let mut state = TestAgentState::new("/workspace");
     state.add_message(BaseMessage::human("hello"));
     state.add_message(BaseMessage::ai("hi there"));
     assert_eq!(state.messages().len(), 2);
@@ -20,7 +20,7 @@ fn test_agent_state_messages() {
 
 #[test]
 fn test_agent_state_context() {
-    let state = AgentState::new("/workspace")
+    let state = TestAgentState::new("/workspace")
         .with_context("key1", "value1")
         .with_context("key2", "value2");
     assert_eq!(state.context("key1"), Some("value1"));
@@ -29,7 +29,7 @@ fn test_agent_state_context() {
 
 #[test]
 fn test_token_tracker_default() {
-    let state = AgentState::new("/tmp");
+    let state = TestAgentState::new("/tmp");
     assert_eq!(state.token_tracker().llm_call_count, 0);
     assert_eq!(state.token_tracker().total_input_tokens, 0);
 }
@@ -37,7 +37,7 @@ fn test_token_tracker_default() {
 #[test]
 fn test_token_tracker_accumulate() {
     use peri_model::TokenUsage;
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     state.token_tracker_mut().accumulate(&TokenUsage {
         input_tokens: 100,
         output_tokens: 50,
@@ -50,7 +50,7 @@ fn test_token_tracker_accumulate() {
 
 #[test]
 fn test_recall_push_and_drain() {
-    let mut state = AgentState::new("/workspace");
+    let mut state = TestAgentState::new("/workspace");
     // 初始状态 recall buffer 为空
     assert!(
         state.drain_recall().is_empty(),
@@ -73,7 +73,7 @@ fn test_recall_push_and_drain() {
 
 #[test]
 fn test_recall_not_persisted() {
-    let mut state = AgentState::new("/workspace");
+    let mut state = TestAgentState::new("/workspace");
     state.push_recall("some event".to_string());
     // 序列化后不应包含 recall_buffer 字段
     let json = serde_json::to_string(&state)
@@ -83,7 +83,7 @@ fn test_recall_not_persisted() {
         "recall_buffer 不应出现在序列化结果中"
     );
     // 反序列化后 recall buffer 为空
-    let mut restored: AgentState =
+    let mut restored: TestAgentState =
         serde_json::from_str(&json).expect("from_str must accept this test fixture representation");
     assert!(
         restored.drain_recall().is_empty(),
@@ -95,7 +95,7 @@ fn test_recall_not_persisted() {
 fn test_recall_injects_as_multiblock() {
     use crate::messages::{ContentBlock, MessageContent};
 
-    let mut state = AgentState::new("/workspace");
+    let mut state = TestAgentState::new("/workspace");
     state.push_recall("[MCP] Sentry connected".into());
     state.push_recall("[MCP] Slack connected".into());
 

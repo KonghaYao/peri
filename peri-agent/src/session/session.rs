@@ -1,9 +1,8 @@
 //! Session state, ownership and construction.
 
 use super::{
-    async_result_mailbox, subagent, user_input_mailbox, Arc, AttemptContext, CronOwner,
-    FrozenContext, MessageQueue, MessageTranscript, RwLock, SessionConfig, SessionInbox,
-    SessionStore, ThreadId,
+    subagent, user_input_mailbox, Arc, AttemptContext, CronOwner, FrozenContext, MessageQueue,
+    MessageTranscript, RwLock, SessionConfig, SessionInbox, SessionStore, ThreadId,
 };
 use std::fmt::{self, Debug, Formatter};
 
@@ -30,9 +29,6 @@ pub struct Session {
     pub(super) queue: MessageQueue,
     pub(super) user_input_mailbox: RwLock<Option<Arc<user_input_mailbox::UserInputMailbox>>>,
     /// 会话级后台结果处理责任 owner；跨 prompt 复用，由宿主装配注入。
-    pub(super) async_result_mailbox: RwLock<Arc<async_result_mailbox::AsyncResultMailbox>>,
-    pub(super) compact_exposure:
-        RwLock<Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>>,
     /// 后台异步摘要任务（会话级共享；宿主跨 turn 注入，无宿主时本次执行新建）。
     pub(super) pending_compact: RwLock<Arc<crate::agent::stages::compact::PendingCompact>>,
     /// 可变配置（Arc 共享，外部写入，循环读取）
@@ -46,7 +42,7 @@ pub struct Session {
     /// register / deregister / langfuse / frozen local_md / frozen system_prompt）
     /// 统一经此读取，SubAgentMiddleware 不再逐字段透传。
     pub(super) subagent_host: parking_lot::RwLock<Option<Arc<subagent::SubagentHost>>>,
-    /// 当前 turn 的共享热态句柄；Full Compact 刷新成功后派生入口读取新快照。
+    /// 当前 turn 的共享热态句柄；摘要发布且快照刷新成功后派生入口读取新快照。
     live_frozen: parking_lot::RwLock<Option<crate::session::exec::executor::LiveFrozenSnapshot>>,
     /// 初始快照的 CLAUDE.local.md；`Some(None)` 表示已确认没有本地指令。
     frozen_local_md: parking_lot::RwLock<Option<Option<Arc<str>>>>,
@@ -69,10 +65,6 @@ impl Session {
             transcript,
             queue,
             user_input_mailbox: RwLock::new(None),
-            async_result_mailbox: RwLock::new(Arc::new(
-                async_result_mailbox::AsyncResultMailbox::default(),
-            )),
-            compact_exposure: RwLock::new(Arc::default()),
             pending_compact: RwLock::new(Arc::default()),
             config,
             async_owners: None,
@@ -105,10 +97,6 @@ impl Session {
             transcript,
             queue,
             user_input_mailbox: RwLock::new(None),
-            async_result_mailbox: RwLock::new(Arc::new(
-                async_result_mailbox::AsyncResultMailbox::default(),
-            )),
-            compact_exposure: RwLock::new(Arc::default()),
             pending_compact: RwLock::new(Arc::default()),
             config,
             async_owners: None,
@@ -149,10 +137,6 @@ impl Session {
             transcript,
             queue,
             user_input_mailbox: RwLock::new(None),
-            async_result_mailbox: RwLock::new(Arc::new(
-                async_result_mailbox::AsyncResultMailbox::default(),
-            )),
-            compact_exposure: RwLock::new(Arc::default()),
             pending_compact: RwLock::new(Arc::default()),
             config,
             // v2 路径启用 async owner 容器（RwLock，允许后续 set_async_owners 注入）
@@ -231,32 +215,6 @@ impl Session {
         *self.user_input_mailbox.write() = Some(mailbox);
     }
 
-    /// 绑定会话级结果处理责任 owner（跨 prompt 复用）。
-    pub fn set_async_result_mailbox(&self, mailbox: Arc<async_result_mailbox::AsyncResultMailbox>) {
-        *self.async_result_mailbox.write() = mailbox;
-    }
-
-    /// 会话级结果处理责任 owner。
-    #[must_use]
-    pub fn async_result_mailbox(&self) -> Arc<async_result_mailbox::AsyncResultMailbox> {
-        Arc::clone(&self.async_result_mailbox.read())
-    }
-
-    /// 会话运行期有界消费账本；冷创建不恢复旧执行证据。
-    #[must_use]
-    pub fn compact_exposure(
-        &self,
-    ) -> Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>> {
-        Arc::clone(&self.compact_exposure.read())
-    }
-
-    pub(crate) fn set_compact_exposure(
-        &self,
-        ledger: Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
-    ) {
-        *self.compact_exposure.write() = ledger;
-    }
-
     /// 会话级后台异步摘要任务；宿主跨 turn 注入同一实例。
     #[must_use]
     pub(crate) fn pending_compact(&self) -> Arc<crate::agent::stages::compact::PendingCompact> {
@@ -296,9 +254,12 @@ impl Session {
 
     /// 启动新 turn — 创建 AttemptContext
     ///
-    /// 共享 cwd 和 cancel token，turn 内 step 从 0 开始。
+    /// 会话关闭向下取消所有执行。单次 Stop 只取消该次执行，不影响后续准入。
     pub fn start_attempt(&self) -> AttemptContext {
-        AttemptContext::new(self.store.cwd.clone(), self.config.cancel_token.clone())
+        AttemptContext::new(
+            self.store.cwd.clone(),
+            Arc::new(self.config.cancel_token.child_token()),
+        )
     }
 
     pub fn start_attempt_with_id(
@@ -307,17 +268,12 @@ impl Session {
     ) -> AttemptContext {
         AttemptContext::new_with_attempt_id(
             self.store.cwd.clone(),
-            self.config.cancel_token.clone(),
+            Arc::new(self.config.cancel_token.child_token()),
             attempt_id,
         )
     }
 
-    /// Session-level inbox（await-wake wrapper）。
-    ///
-    /// 返回 `None` 表示未启用 async owner 路径。
-    /// 启用后，ACP executor 的 `run_session_loop` 可在 idle 期间调用
-    /// `inbox.await_wake()` 阻塞直到新消息到达。
-    ///
+    /// 会话级收件入口，允许在没有活动 Loop 时继续投递。
     /// 返回 `RwLockReadGuard`，调用者通过 guard 访问 `SessionInbox`。
     /// guard drop 后释放读锁。
     pub fn session_inbox_guard(

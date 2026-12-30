@@ -83,7 +83,11 @@ impl RemoteSessionData {
             .await?;
         let facts = super::mutation::sole_row(facts)?.ok_or_else(super::session_data::not_found)?;
         let facts = decode_session_facts(&facts)?;
-        let (payloads, flags) = decode_history(&messages)?;
+        let (mut payloads, flags) = decode_history(&messages)?;
+        peri_acp_types::store::history::restore_compact_order(&mut payloads, &flags, |entry| {
+            entry.id()
+        })
+        .map_err(|_| super::session_codec::corrupt("invalid compact summary order"))?;
         Ok(ActiveSessionSnapshot {
             meta: facts.meta,
             binding: facts.binding,

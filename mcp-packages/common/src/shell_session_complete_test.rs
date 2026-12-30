@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use peri_acp_types::event::BackgroundTaskResult;
@@ -34,10 +34,6 @@ impl SessionAccessPort for SessionDeliveryAccess {
 
     fn session_inbox(&self, _session_id: &str) -> Option<Arc<SessionInbox>> {
         unimplemented!("session bg complete callback must not read session_inbox")
-    }
-
-    fn idle_suspended_flag(&self, _session_id: &str) -> Option<Arc<AtomicBool>> {
-        unimplemented!("session bg complete callback must not read idle_suspended_flag")
     }
 
     fn task_manager(&self, _session_id: &str) -> Option<Arc<dyn TaskManager>> {

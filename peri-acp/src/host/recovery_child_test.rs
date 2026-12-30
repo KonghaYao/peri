@@ -201,10 +201,9 @@ async fn terminal_root_with_residual_working_is_not_recovered() {
     assert!(!harness._mock.matched(), "终态根不得调用模型");
 }
 
-/// 1. 根 `idle` + child `working`：只跑 child 一个 turn，父 MQ 收到带
-///    `ensure_processing` 的结果通知，父级工作意图被提升。
+/// 根 idle 时只恢复 child。子任务的结果独立授予父级后续处理资格。
 #[tokio::test]
-async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
+async fn idle_root_recovers_only_the_child_then_handles_its_result() {
     let mut harness = RecoveryHarness::new().await;
     let root = harness.thread_id.clone();
     harness.add_child(&root, "child-b", &root).await;
@@ -229,13 +228,13 @@ async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
     assert_eq!(harness.recovery_rows("child-b").await.len(), 1);
     assert!(!harness._mock.matched(), "准备阶段不得调用模型");
 
+    // 父级开始取结果前停住，消除父级 Receive 与 MQ 断言的竞争。
+    let gate = crate::host::prompt_dispatch::admission_gate::install(&format!("{root}:admitted"));
     recovery.launch(&report).await;
-    crate::host::requests::tests::recovery_tests::wait_for(
-        "父 MQ 收到子任务结果通知",
-        || async { !parent_notices(&harness, &root).await.is_empty() },
-    )
-    .await;
-    // 全流程只允许一次模型请求：根 idle，只有 child 跑了一个 turn。
+    tokio::time::timeout(super::WAIT_TIMEOUT, gate.entered.notified())
+        .await
+        .expect("子任务结果必须唤醒父级");
+    assert!(!child_streamed(&harness, &root));
     harness._mock.assert_async().await;
     assert!(
         child_streamed(&harness, "child-b"),
@@ -263,12 +262,7 @@ async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
         WorkState::Working,
         "结果接纳把父级 idle 提升为 working"
     );
-    // 父级从未在本进程跑过 turn：没有 activation listener 可唤醒，下一次进入
-    // 沿 durable working + ensure_processing 行继续处理（明确边界）。
-    assert!(
-        !harness.listener_started(&root),
-        "父级不因 child 建立执行监听"
-    );
+    assert!(harness.listener_started(&root));
     let body = crate::host::requests::tests::recovery_tests::reminder_body(&notices[0]);
     assert!(body.contains("child-b"), "通知必须指明来源 thread：{body}");
     assert!(
@@ -287,6 +281,13 @@ async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
         AgentStatus::Done,
         "恢复 child 的 end_turn 必须提交 Done 终态"
     );
+    gate.release.notify_one();
+    super::wait_for("父级处理子任务结果后结清", || async {
+        child_streamed(&harness, &root)
+            && parent_notices(&harness, &root).await.is_empty()
+            && settled_meta(&harness, &root).await.work_state == WorkState::Idle
+    })
+    .await;
 }
 
 /// 1b. 根与 child 同为 `working`：各自启动自己的 turn，不相互顶替。

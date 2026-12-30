@@ -8,7 +8,7 @@
 //! 2. 只对命中的 user 行按 `message_id` 取正文；纯 `system-reminder` 行在累计前过滤，
 //!    因此尾部注入不会挤掉有效候选（不足 `limit` 时继续下一批，直到累计够或耗尽）。
 //!
-//! `excluded` **不是**读取条件：被 Full Compact 归档的 user 消息仍是合法回退目标
+//! `excluded` **不是**读取条件：被历史版本归档的 user 消息仍是合法回退目标
 //! （见 `requests_rewind_effective_view_test.rs`）。继承区 Human 条目在自有区不足时
 //! 补在末尾，顺序与 [`super::SessionResources::load_session_history`] 的逆序口径一致。
 //!

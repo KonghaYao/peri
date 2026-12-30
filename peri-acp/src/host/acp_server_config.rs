@@ -31,7 +31,6 @@ use super::McpTaskOwnerPort;
 use super::PeriConfig;
 use super::PluginManagerPort;
 use super::RouteEntry;
-use super::SettingsHooksPort;
 use super::SharedPermissionMode;
 use super::ToolSearchPort;
 
@@ -96,7 +95,7 @@ pub(crate) struct SessionState {
     ///
     /// 内存计数器，不落盘：本仓不加 DDL，且它保护的正是「本次运行内已发出的游标」。
     /// 进程重启后归零——重启后的旧游标仍要过存储那一关（锚点/范围身份查表）。
-    /// **追加消息与 Full/Smart compact 不推进它**：REQ-H02 要求一次在途浏览不被它们打断。
+    /// **追加消息与压缩提交不推进它**：REQ-H02 要求一次在途浏览不被它们打断。
     pub(crate) structure_version: u64,
     /// live session 实例代次：每次发布新 `SessionState` 或显式 `session/resume` 重新对齐时
     /// 生成。与既有 `LoadGeneration` 无关（后者只标记一次初始回放）。
@@ -124,16 +123,14 @@ pub(crate) struct SessionState {
     /// （[`peri_acp_types::interaction::TrustedInteractionOwner::Host`]）的
     /// `seq` 单调来源，同一 session 内只增不减。
     pub(crate) host_request_seq: Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) continuation_armed: bool,
     pub(crate) continuation_epoch: u64,
     pub(crate) continuation_in_flight: bool,
-    pub(crate) continuation_mq_steering_pending: bool,
     /// 本轮属于冷 child 恢复结算：`finish_prompt_turn` 跳过独立的 `work_state`
     /// 写入，由 prompt dispatch 在 turn 后统一 `finalize_child_terminal`（§5.3）。
     pub(crate) recovery_settlement_pending: bool,
     /// 只读/不可执行 store 的视图态：没有执行环境，不参与恢复启动。
     pub(crate) view_only: bool,
-    /// 已施加宿主限制的执行快照，Full 提交后可与持久字节一起替换。
+    /// 已施加宿主限制的执行快照，异步摘要发布后可与持久字节一起替换。
     pub(crate) frozen: Option<crate::session::executor::FrozenSessionData>,
     /// 接纳或最近一次刷新保存的原始字节。CAS 不得从热态策略反推。
     pub(crate) frozen_bytes: Option<peri_acp_types::session_resources::FrozenSnapshotBytes>,
@@ -171,10 +168,8 @@ impl SessionState {
             cancel_token: None,
             interaction_gate: Arc::new(tokio::sync::Mutex::new(())),
             host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            continuation_armed: false,
             continuation_epoch: 0,
             continuation_in_flight: false,
-            continuation_mq_steering_pending: false,
             recovery_settlement_pending: false,
             view_only: true,
             frozen: None,
@@ -316,19 +311,13 @@ pub struct AcpServerConfig {
     /// uninstall RPC）——关闭的会话不得经一次管理 RPC 重新拿到可执行插件命令；
     /// 与 `plugin_command_entries` 同批决定，不在 RPC 里回读配置。
     pub plugin_face_closed: bool,
-    pub plugin_hooks: Vec<peri_acp_types::hooks::RegisteredHook>,
-    /// 仅插件 hooks（不含 settings hooks；`plugin/list` 命令面数据源——
-    /// TUI hooks 面板经 ACP 拿数据，M-TUI 收口）。
-    pub plugin_hooks_only: Vec<peri_acp_types::hooks::RegisteredHook>,
+    /// 会话已加载的 Peri 插件，供插件列表和选中插件指引查询。
     pub plugin_loaded: Vec<peri_acp_types::plugin::LoadedPlugin>,
-    pub hook_groups: Vec<Vec<peri_acp_types::hooks::RegisteredHook>>,
     pub tool_search_index: Arc<dyn ToolSearchPort>,
     /// Skills 扫描端口（available-commands / agents 扫描经此访问）。
     pub agent_catalog: Arc<dyn AgentCatalogPort>,
     /// 插件管理端口（plugin/* 命令面经此访问）。
     pub plugin_manager: Arc<dyn PluginManagerPort>,
-    /// Settings hooks 加载端口（hook 组装配经此访问）。
-    pub settings_hooks: Arc<dyn SettingsHooksPort>,
     pub shared_tools:
         Arc<parking_lot::RwLock<BTreeMap<String, Arc<dyn peri_agent::tools::BaseTool>>>>,
     /// Workflow agent 装配端口（peri-middlewares 实现，TUI 部署装配点构造后

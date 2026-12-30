@@ -3,13 +3,16 @@
 mod owners;
 pub use owners::*;
 
+/// 原生插件来源独立于链槽位，沿用冻结配置的关闭键。
+pub const PLUGIN_SOURCE_KEY: &str = "PluginMiddleware";
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
 /// 冻结期构建的 MetaHarness 状态，随冻结载体（`FrozenContext`）传播；
-/// 按快照整体替换（仅 Full 提交后，ARC-FROZEN-001）。
+/// 按快照整体替换（仅异步摘要发布后，ARC-FROZEN-001）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaHarnessState {
     /// 段落 ID → md 全文；仅含"开关 true 且文档存在"的条目。

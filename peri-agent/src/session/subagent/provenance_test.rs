@@ -1,8 +1,6 @@
 //! Real SQLite spawn/compact/reopen/resume regression for read-only inherited history.
 
 use crate::agent::compact_v2::CompactConfig;
-use crate::agent::compact_v2::CompactOutcome;
-use crate::agent::compact_v2::ContextPressure;
 use crate::messages::BaseMessage;
 use crate::messages::MessageId;
 use crate::messages::ToolCallRequest;
@@ -149,31 +147,36 @@ fn spawn_config(
     }
 }
 
-async fn compact(session: &Arc<Session>, cwd: &str) {
-    let pressure = ContextPressure {
-        estimated_tokens: 96_000,
-        context_window: 100_000,
-        output_reserve: 4_000,
-        predicted_tool_growth: 0,
-        safety_buffer: 5_000,
-        cache_hit_rate: 0.0,
-    };
-    let transcript = session.transcript();
-    let mut owned = std::mem::take(&mut *transcript.write());
-    let outcome = crate::agent::compact_v2::run_compact(
-        &mut owned,
-        Some(&SummaryModel),
-        &CompactConfig::default(),
-        false,
-        &pressure,
-        true,
-        &mut 0,
-        cwd,
-        None,
+async fn compact(session: &Arc<Session>, _cwd: &str) {
+    // Add a self-contained eligible unit. Inherited and historically projected
+    // tool results must stay under their original owners.
+    let shared = session.transcript();
+    let mut transcript = std::mem::take(&mut *shared.write());
+    let old = transcript.append(BaseMessage::ai("old working notes ".repeat(512)));
+    let config = CompactConfig::default();
+    let tools = Default::default();
+    let (segment, messages) = crate::agent::compact_v2::selection::Segment::capture(
+        &transcript,
+        &config,
+        &tools,
+        u64::MAX,
+        0,
     )
-    .await;
-    *transcript.write() = owned;
-    assert_eq!(outcome.outcome, CompactOutcome::FullApplied);
+    .unwrap()
+    .unwrap();
+    assert!(messages.iter().any(|m| m.id() == old));
+    let summary = crate::agent::compact_v2::generation::generate(messages, &SummaryModel, &config)
+        .await
+        .unwrap();
+    let (change, _) = segment
+        .prepare(&transcript, &config, &tools, &summary)
+        .unwrap();
+    transcript
+        .commit_compaction_lifecycle(change)
+        .await
+        .unwrap();
+    assert!(transcript.get(old).is_none());
+    *shared.write() = transcript;
 }
 
 async fn flush_session(session: &Arc<Session>) {
@@ -188,7 +191,7 @@ async fn flush_session(session: &Arc<Session>) {
 
 /// [回归测试] 原 parent ID 不得 append 成 child own；父 Full 之后冷恢复仍使用 spawn 时的父投影。
 #[tokio::test]
-async fn test_sqlite_subagent_spawn_full_micro_cold_resume_preserves_provenance() {
+async fn test_sqlite_subagent_resume_preserves_inherited_projections() {
     let repo = crate::session::test_resources::git_repository();
     let db = tempfile::tempdir().expect("the temporary test directory must be available");
     let db_path = db.path().join("provenance.db");
@@ -350,7 +353,7 @@ async fn test_sqlite_subagent_spawn_full_micro_cold_resume_preserves_provenance(
     );
     compact(&parent, &cwd).await;
     assert!(
-        store
+        !store
             .load_session_snapshot(&parent_id)
             .await
             .expect("the load session snapshot fixture result is required for this assertion")

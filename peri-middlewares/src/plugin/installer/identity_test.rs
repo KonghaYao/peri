@@ -4,7 +4,7 @@ use peri_acp_types::plugin::PluginManagerPort;
 
 fn seed_identity_marketplace(cache: &Path, version: &str) {
     let root = cache.join("identity-market");
-    let plugin = root.join("plugins/shared/.claude-plugin");
+    let plugin = root.join("plugins/shared/.peri-plugin");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(root.join("marketplace.json"), serde_json::json!({
         "name": "identity-market", "plugins": [{"name": "shared", "source": "plugins/shared", "version": version}]
@@ -63,7 +63,7 @@ async fn production_port_explicit_identity_never_mutates_other_scope_root() {
             &user
         };
         let untouched_record = serde_json::to_value(untouched).unwrap();
-        let manifest = untouched.install_path.join(".claude-plugin/plugin.json");
+        let manifest = untouched.install_path.join(".peri-plugin/plugin.json");
         let original_manifest = std::fs::read(&manifest).unwrap();
         let settings = super::enabled_plugins_settings_path(
             untouched.scope,
@@ -161,10 +161,10 @@ async fn production_port_missing_identity_never_falls_back_or_writes() {
             .exists());
         assert!(record
             .install_path
-            .join(".claude-plugin/plugin.json")
+            .join(".peri-plugin/plugin.json")
             .exists());
         assert!(!record.install_path.join(".orphaned_at").exists());
-        assert!(!home.path().join("settings.json").exists());
-        assert!(!other_project.path().join(".claude").exists());
+        assert!(!home.path().join("plugin-settings.json").exists());
+        assert!(!other_project.path().join(".peri").exists());
     }
 }

@@ -57,7 +57,6 @@ async fn test_act_no_tool_calls_writes_answer() {
     let ctx = make_context();
     let reasoning = Reasoning::with_answer("thinking", "final answer");
     let input = ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -87,7 +86,6 @@ async fn test_act_with_tool_calls_dispatches() {
     let tool_call = ToolCall::new("call_1", "Read", serde_json::json!({"path": "/tmp"}));
     let reasoning = Reasoning::with_tools("need to read file", vec![tool_call]);
     let input = ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -129,7 +127,6 @@ async fn test_act_after_agent_failure_emits_turn_completed() {
 
     let reasoning = Reasoning::with_answer("thinking", "final answer");
     let result = crate::agent::stages::act::run_act(ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -164,7 +161,6 @@ async fn test_act_tool_path_cancel_emits_turn_completed() {
     let tool_call = ToolCall::new("call_1", "Read", serde_json::json!({"path": "/tmp"}));
     let reasoning = Reasoning::with_tools("need to read file", vec![tool_call]);
     let result = crate::agent::stages::act::run_act(ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -226,17 +222,15 @@ async fn turn_completed_waits_for_capacity_in_production_emitter() {
 // ─── 有效提交与后台结果覆盖（T01/T07）───────────────────────────────────────────
 
 fn terminal_result(
-    mailbox: &crate::session::async_result_mailbox::AsyncResultMailbox,
+    ctx: &StageContext,
 ) -> (
     crate::messages::MessageId,
-    crate::session::async_result_mailbox::RequestReceipt,
+    crate::session::transcript::RequestReceipt,
 ) {
-    use peri_acp_types::session::MessageSource;
     use peri_acp_types::system_reminder::{
         ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,
         ReminderSource, SystemReminder, TrustedSystemReminderFactory, SYSTEM_REMINDER_VERSION,
     };
-    let id = crate::messages::MessageId::new();
     let reminder = TrustedSystemReminderFactory::for_producer()
         .construct(SystemReminder {
             version: SYSTEM_REMINDER_VERSION,
@@ -244,22 +238,22 @@ fn terminal_result(
             source: ReminderSource("shell".into()),
             kind: "terminal".into(),
             severity: ReminderSeverity::Info,
-            delivery: ReminderDelivery::Configurable,
+            delivery: ReminderDelivery::Required,
             audiences: ReminderAudiences(vec![ReminderAudience::Model]),
             body: "task shell-act completed exit_code: 0".into(),
             summary: None,
             metadata: serde_json::json!({ "task_id": "shell-act" }),
         })
         .expect("the construct fixture result is required for this assertion");
-    mailbox
-        .accept(id, &reminder, MessageSource::ShellComplete)
-        .expect("the accept fixture result is required for this assertion");
-    mailbox
-        .mark_canonical_ready(id, &reminder, MessageSource::ShellComplete, None)
-        .expect("the mark canonical ready fixture result is required for this assertion");
-    let receipt = mailbox
-        .capture_request("attempt-act", "request-act", &[id])
-        .expect("request must capture the ready result");
+    let mut transcript = ctx.session.transcript.write();
+    let id = transcript.append_system_reminder(reminder);
+    let msg = transcript
+        .get(id)
+        .unwrap()
+        .project_message_ref()
+        .unwrap()
+        .into_owned();
+    let receipt = transcript.request_receipt(&[msg]).unwrap();
     (id, receipt)
 }
 
@@ -267,10 +261,14 @@ fn terminal_result(
 #[tokio::test]
 async fn async_result_act_commit_covers_requested_result() {
     let ctx = make_context();
-    let (id, receipt) = terminal_result(&ctx.session.async_result_mailbox);
+    let (id, receipt) = terminal_result(&ctx);
+    let late = ctx
+        .session
+        .transcript
+        .write()
+        .append(crate::messages::BaseMessage::human("late B"));
     let reasoning = Reasoning::with_answer("thinking", "final answer");
     crate::agent::stages::act::run_act(ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -279,28 +277,17 @@ async fn async_result_act_commit_covers_requested_result() {
     .await
     .expect("the run act fixture result is required for this assertion");
 
-    assert_eq!(
-        ctx.session.async_result_mailbox.pending_count(),
-        0,
-        "有效提交后本次请求的结果必须 Covered"
-    );
-    assert!(
-        ctx.session
-            .async_result_mailbox
-            .protected_snapshot()
-            .is_empty(),
-        "{id:?} 不应再进入下一次请求"
-    );
+    let protected = ctx.session.transcript.read().compact_protected_ids();
+    assert!(!protected.contains(&id));
+    assert!(protected.contains(&late));
 }
 
-/// [T07] 空最终回答不是有效提交：保留责任并 Blocked，不能提前 Covered。
 #[tokio::test]
 async fn async_result_act_empty_response_keeps_responsibility() {
     let ctx = make_context();
-    let (id, receipt) = terminal_result(&ctx.session.async_result_mailbox);
+    let (id, receipt) = terminal_result(&ctx);
     let reasoning = Reasoning::with_answer("thinking", "");
     crate::agent::stages::act::run_act(ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -309,27 +296,12 @@ async fn async_result_act_empty_response_keeps_responsibility() {
     .await
     .expect("the run act fixture result is required for this assertion");
 
-    assert_eq!(
-        ctx.session.async_result_mailbox.pending_count(),
-        1,
-        "空回复不得结清处理责任"
-    );
-    let snapshot = ctx.session.async_result_mailbox.protected_snapshot();
-    assert_eq!(snapshot.items.len(), 1);
-    assert_eq!(snapshot.items[0].delivery_id, id);
-    assert_eq!(
-        snapshot.items[0].state,
-        crate::session::async_result_mailbox::AsyncResultState::Blocked
-    );
-    assert_eq!(
-        snapshot.items[0]
-            .diagnostic
-            .as_ref()
-            .expect("the as ref fixture result is required for this assertion")
-            .stage,
-        "act",
-        "诊断必须指出失败阶段"
-    );
+    assert!(ctx
+        .session
+        .transcript
+        .read()
+        .compact_protected_ids()
+        .contains(&id));
 }
 
 /// [T18] 工具调用回答按“AI 消息 + 工具结果配对提交”结算：配对提交后
@@ -338,11 +310,10 @@ async fn async_result_act_empty_response_keeps_responsibility() {
 async fn async_result_act_tool_call_settles_after_pair_commit_or_keeps_on_failure() {
     // 1) 配对提交成功：工具结果已落盘，本次处理责任才算结清。
     let ctx = make_context();
-    let (_id, receipt) = terminal_result(&ctx.session.async_result_mailbox);
+    let (id, receipt) = terminal_result(&ctx);
     let tool_call = ToolCall::new("call_1", "Read", serde_json::json!({"path": "/tmp"}));
     let reasoning = Reasoning::with_tools("need to read file", vec![tool_call]);
     crate::agent::stages::act::run_act(ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -351,10 +322,12 @@ async fn async_result_act_tool_call_settles_after_pair_commit_or_keeps_on_failur
     .await
     .expect("the run act fixture result is required for this assertion");
 
+    let protected = ctx.session.transcript.read().compact_protected_ids();
+    assert!(!protected.contains(&id));
     assert_eq!(
-        ctx.session.async_result_mailbox.pending_count(),
-        0,
-        "配对提交完成后本次责任可以结清"
+        protected.len(),
+        1,
+        "new tool result still requires a subsequent request"
     );
     let messages: Vec<_> = {
         let guard = ctx.session.transcript.read();
@@ -368,12 +341,11 @@ async fn async_result_act_tool_call_settles_after_pair_commit_or_keeps_on_failur
 
     // 2) 工具执行中断：没有配对提交，责任保留且不伪造 Covered。
     let ctx = make_context();
-    let (id, receipt) = terminal_result(&ctx.session.async_result_mailbox);
+    let (id, receipt) = terminal_result(&ctx);
     ctx.session.turn.cancel_token.cancel();
     let tool_call = ToolCall::new("call_2", "Read", serde_json::json!({"path": "/tmp"}));
     let reasoning = Reasoning::with_tools("need to read file", vec![tool_call]);
     let outcome = crate::agent::stages::act::run_act(ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -382,42 +354,41 @@ async fn async_result_act_tool_call_settles_after_pair_commit_or_keeps_on_failur
     .await;
     assert!(outcome.is_err(), "中断必须向调用方传播");
 
-    assert_eq!(
-        ctx.session.async_result_mailbox.pending_count(),
-        1,
-        "未完成配对提交时不得清空处理责任"
-    );
-    assert_eq!(
-        ctx.session.async_result_mailbox.state_of(&id),
-        Some(crate::session::async_result_mailbox::AsyncResultState::InFlight),
-        "结果仍停留在本次请求内，等待后续有效提交"
-    );
-    assert!(
-        ctx.session.async_result_mailbox.retains_body(&id),
-        "未覆盖时提醒正文必须保留，供后续请求重投影"
-    );
+    assert!(ctx
+        .session
+        .transcript
+        .read()
+        .compact_protected_ids()
+        .contains(&id));
 }
 
-/// [T06] 持久化 barrier 失败：正文没有确认落盘时不得 Covered；
-/// 本次执行失败、责任转为可诊断的 Blocked，等待显式恢复。
 #[tokio::test]
-async fn async_result_act_barrier_failure_keeps_blocked() {
+async fn async_result_act_barrier_failure_keeps_input_protected() {
     use crate::session::test_resources::mock::MockSessionResources;
     use crate::session::transcript::MessageTranscript;
 
     let ctx = make_context();
-    let (id, receipt) = terminal_result(&ctx.session.async_result_mailbox);
-
     let store = MockSessionResources::new();
     store.register_bound_session("thread-barrier", "/tmp/test");
     // 后端拒绝写入：canonical append 进入 sticky 失败，barrier 必须报错。
     store.restrict_to_history_read_only();
+    let (id, receipt) = terminal_result(&ctx);
+    let mut transcript = MessageTranscript::new();
+    transcript.append(
+        ctx.session
+            .transcript
+            .read()
+            .get(id)
+            .unwrap()
+            .project_message_ref()
+            .unwrap()
+            .into_owned(),
+    );
     *ctx.session.transcript.write() =
-        MessageTranscript::new().with_persistence(store, "thread-barrier".to_string());
+        transcript.with_persistence(store, "thread-barrier".to_string());
 
     let reasoning = Reasoning::with_answer("thinking", "final answer");
     let outcome = crate::agent::stages::act::run_act(ActInput {
-        exposure: Default::default(),
         context: ctx.clone(),
         reasoning,
         catalog: ctx.runtime.tool_catalog.snapshot(),
@@ -426,74 +397,46 @@ async fn async_result_act_barrier_failure_keeps_blocked() {
     .await;
     assert!(outcome.is_err(), "barrier 失败必须让本次执行失败");
 
-    assert_eq!(
-        ctx.session.async_result_mailbox.pending_count(),
-        1,
-        "未确认落盘前不得清空处理责任"
-    );
-    assert_eq!(
-        ctx.session.async_result_mailbox.state_of(&id),
-        Some(crate::session::async_result_mailbox::AsyncResultState::Blocked),
-        "barrier 失败必须转为 Blocked，而不是 Covered"
-    );
-    let snapshot = ctx.session.async_result_mailbox.protected_snapshot();
-    let diagnostic = snapshot.items[0]
-        .diagnostic
-        .as_ref()
-        .expect("Blocked 必须带诊断");
-    assert_eq!(diagnostic.stage, "act");
-    assert!(
-        diagnostic.summary.contains("persistence barrier"),
-        "诊断需指出 barrier 失败：{}",
-        diagnostic.summary
-    );
+    let transcript = ctx.session.transcript.read();
+    assert_eq!(transcript.len(), 1);
+    assert!(transcript.compact_protected_ids().contains(&id));
+}
+
+#[tokio::test]
+async fn truncated_answer_keeps_protection() {
+    let ctx = make_context();
+    let (id, receipt) = terminal_result(&ctx);
+    let mut reasoning = Reasoning::with_answer("", "partial");
+    reasoning.stop_reason = peri_model::StopReason::MaxTokens;
+    let out = crate::agent::stages::act::run_act(ActInput {
+        context: ctx.clone(),
+        reasoning,
+        catalog: ctx.runtime.tool_catalog.snapshot(),
+        receipt: Some(receipt),
+    })
+    .await
+    .unwrap();
+    assert!(out.final_answer.is_none());
+    assert!(ctx
+        .session
+        .transcript
+        .read()
+        .compact_protected_ids()
+        .contains(&id));
 }
 
 #[test]
-fn closure_requires_terminal_evidence_and_no_live_task() {
-    use crate::agent::react::ToolResult;
-    use crate::tools::{ToolExecutionEvidence, ToolExecutionStatus};
-    let call = ToolCall::new("bash-call", "Bash", serde_json::json!({}));
-    let mut result = ToolResult::success("bash-call", "Bash", "Completed successfully");
-    assert!(
-        crate::agent::stages::act::closed_calls(&[(call.clone(), result.clone())]).is_empty(),
-        "text and retention cannot prove completion"
-    );
-    for status in [
-        ToolExecutionStatus::Running,
-        ToolExecutionStatus::RunningAfterTimeout,
-        ToolExecutionStatus::Unknown,
-        ToolExecutionStatus::TimedOut,
-    ] {
-        result.execution = Some(ToolExecutionEvidence {
-            status,
-            task_id: None,
-            exit_code: None,
-            output_ref: None,
-            output_truncated: false,
-        });
-        assert!(
-            crate::agent::stages::act::closed_calls(&[(call.clone(), result.clone())]).is_empty()
-        );
-    }
-    result
-        .execution
-        .as_mut()
-        .expect("the as mut fixture result is required for this assertion")
-        .status = ToolExecutionStatus::Completed;
-    result
-        .execution
-        .as_mut()
-        .expect("the as mut fixture result is required for this assertion")
-        .task_id = Some("live-task".into());
-    assert!(crate::agent::stages::act::closed_calls(&[(call.clone(), result.clone())]).is_empty());
-    result
-        .execution
-        .as_mut()
-        .expect("the as mut fixture result is required for this assertion")
-        .task_id = None;
-    assert_eq!(
-        crate::agent::stages::act::closed_calls(&[(call, result)]),
-        vec!["bash-call"]
-    );
+fn partial_projection_cannot_confirm_a_same_id_original() {
+    use crate::messages::BaseMessage;
+    let ctx = make_context();
+    let mut transcript = ctx.session.transcript.write();
+    let id = transcript.append(BaseMessage::human("actual input"));
+    let preview = BaseMessage::human("preview").with_message_id(id);
+    let mut answer = BaseMessage::ai("done");
+    transcript
+        .request_receipt(&[preview])
+        .unwrap()
+        .bind(&mut answer);
+    transcript.append(answer);
+    assert!(transcript.compact_protected_ids().contains(&id));
 }

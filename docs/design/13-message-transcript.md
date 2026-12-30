@@ -11,7 +11,7 @@
 | 事件 | 写入或读取边界 |
 | --- | --- |
 | 用户输入、可信提醒、异步结果 | Receive 经 [Thread MQ](14-thread-mq.md) 原子移交到历史，持久确认后的消息只装入热态一次 |
-| 模型输出与工具交换 | 普通追加经有序 writer；Act 将 assistant 工具调用和完整结果作为同一批提交，确认后才发布，避免半个工具交换进入下一轮 |
+| 模型输出与工具交换 | Act 按请求将非空回答或完整工具交换交给同一个有序 writer。收到存储确认后才发布热视图和本次输入的使用依据。 |
 | 冻结与继承 | 子会话持有创建时的继承 payload 与 flags 快照，先重建继承区再加载自己的历史。父会话后续追加、压缩或回滚不会改写子快照 |
 | 独立 fork | 读取冻结继承和自有历史，按授权补齐归档。复制到新 thread 的消息获得新 ID，成为该会话自有历史 |
 | turn 取消、失败或 writer 结果不确定 | 保留已提交的交换和 Compact 结果。能确认的快照正常采纳；无法确认时失效热态，下一次使用从持久状态重读 |
@@ -20,11 +20,17 @@
 
 ### Compact 与 rewind
 
-Micro 将投影指令与相关标记持久化，保留原文。Full 原子提交摘要及旧消息的 excluded 标记。两者都等待前面的 writer，并在提交成功后发布有效视图；手动 Compact 读取当前有效集。相同迭代中 Reason 与 Compact 检查可按 transcript 实例和修订号复用模型视图，视图随内容变化或跨迭代失效。[Compact 设计](18-context-compaction.md)
+Async Compact 在原位置替换一段完整、连续、可以节省上下文的已提交历史。发布事务一并记录摘要、替换区间和必要的来源引用。发布前重验快照，允许尾部独立追加。重载和分支必须还原逻辑顺序，旧版投影继续按历史指令解析。[Compact 设计](18-context-compaction.md)
+
+### 首次处理确认
+
+Prompt、Steer、需要模型处理的任务结果和直接工具回执都由 [Transcript](../../peri-agent/src/session/transcript/coverage.rs) 保护。Reason 对最终请求中保留原内容的来源建立 ID 与版本记录。Act 仅在有效提交时把记录绑定到本次助手输出。同批新回执、请求固定后到达的输入、仅投影了预览的来源都留待后续请求。摘要保留已提交依据，不产生新的处理确认。旧历史缺乏证据时保守保留。推理资格由 MQ 和执行入口判断。
+
+版本依据保存在助手消息的可选字段 `used_inputs` 中。构造模型视图时剥离它。Fork 重映射消息 ID 和对应引用，保留正文版本。只读加载和首次保护均不触发推理。
 
 rewind 按消息 ID 裁剪自有区的后缀，并在同一事务撤销因裁剪而无效的投影。内部 `rewind_to` 保留目标，ACP 用户入口含目标一起移除；所需工作区文件复原失败时不裁剪历史。事务结果不确定时须重读，不能继续显示旧热态为已确认结果。[Transcript rewind](../../peri-agent/src/session/transcript/rewind.rs) · [ACP rewind](../../peri-acp/src/session/command/rewind.rs)
 
-### 2.8 有效上下文所有权、手动 Compact 与历史窗口
+### 有效上下文所有权与历史窗口
 
 宿主同一时刻只有一份有效正文责任。窗口进入后可为 `Deferred`，首次实际执行才加载；`Resident` 时宿主持有有效 payload；`HandedOff` 时执行器持有正文，宿主容器为空；`ReloadRequired` 表示提交不确定，必须冷读。后两种状态都不能被解释为空会话。[宿主状态](../../peri-acp/src/host/acp_server_config.rs)
 

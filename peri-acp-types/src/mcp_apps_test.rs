@@ -187,10 +187,7 @@ fn outcome_record_carries_explicitly_skipped_post_hooks() {
                 "content": [{"type": "text", "text": "ok"}]
             }),
         )),
-        skipped_post_hooks: vec![
-            SkippedPostHook::AfterToolNotAvailableWithoutTurn,
-            SkippedPostHook::OnErrorNotAvailableWithoutTurn,
-        ],
+        skipped_post_hooks: vec![SkippedPostHook::AfterToolNotAvailableWithoutTurn],
     };
     assert_eq!(
         record
@@ -214,8 +211,5 @@ fn outcome_record_carries_explicitly_skipped_post_hooks() {
         record.skipped_post_hooks[0].as_str(),
         "after_tool:not_available_without_turn"
     );
-    assert_eq!(
-        record.skipped_post_hooks[1].as_str(),
-        "on_error:not_available_without_turn"
-    );
+    assert_eq!(record.skipped_post_hooks.len(), 1);
 }

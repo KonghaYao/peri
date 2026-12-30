@@ -89,5 +89,17 @@ pub(crate) fn handle_bg_tasks(params: &Value, cfg: &AcpServerConfig) -> Result<V
     // same authority so a caller that must keep the host alive (swarm
     // retirement) does not undercount child-owned work.
     snapshot["unsettled"] = json!(manager.active_count_including_children());
+    // An observer, retry or accepted online selection can outlive its Turn.
+    // None is safely reconstructed just by knowing the external task ID.
+    snapshot["retained"] = json!(
+        manager.has_unsettled_external()
+            || manager.has_pending_deliveries()
+            || session.pending_compact.is_running()
+            || session.v2_message_queue.has_online_obligations()
+            || session
+                .user_input_mailbox
+                .as_ref()
+                .is_some_and(|mailbox| mailbox.active_run_ticket().is_some())
+    );
     Ok(snapshot)
 }

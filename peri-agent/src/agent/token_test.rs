@@ -108,7 +108,7 @@ fn test_projection_reduction_preserves_authoritative_pressure_and_consumed_sampl
     assert!(tracker.is_pressure_sample_consumed(sample));
 }
 
-/// [回归测试] 未确认的 Micro 缩减不得抵销之后 before_model 新增的工作。
+/// [回归测试] 未确认的 Micro 缩减不得抵销之后 before_reason_catalog 新增的工作。
 #[test]
 fn test_growth_after_projection_shrink_still_adds_to_authoritative_usage() {
     let mut tracker = TokenTracker::default();

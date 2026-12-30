@@ -35,6 +35,22 @@ impl ObservedToolsLlm {
 }
 crate::subagent::test_support::fixture_model_impl!(ObservedToolsLlm);
 
+/// 在子任务仍持有工作区和任务目录时记录断言所需的事实。
+#[derive(Clone)]
+struct ProbeLlm(Arc<dyn Fn() + Send + Sync>);
+
+impl ProbeLlm {
+    async fn respond(
+        &self,
+        _request: peri_model::ModelRequest,
+        _cancellation: tokio_util::sync::CancellationToken,
+    ) -> Vec<peri_model::ModelResult<peri_model::ModelStreamEvent>> {
+        (self.0)();
+        crate::subagent::test_support::text_events("done")
+    }
+}
+crate::subagent::test_support::fixture_model_impl!(ProbeLlm);
+
 #[tokio::test]
 async fn nested_delegation_uses_direct_parent_catalog_and_inbox() {
     let dir = tempfile::tempdir().unwrap();
@@ -208,21 +224,24 @@ async fn nested_delegation_uses_direct_parent_catalog_and_inbox() {
         Some(resume_invocation.to_string()),
     );
     // resume 装配会经 bind_agent_session 重新注册直接父级 inbox；sync 结束会再次
-    // 停驻，因此在启动 hook 内观测注册态。
+    // 停驻，因此在模型执行时观测注册态。
     let resumed_inbox_registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed_registered = resumed_inbox_registered.clone();
     let probe_pool = pool.clone();
     let probe_child = child.child_thread_id.clone();
-    config.on_subagent_start = Some(Arc::new(move |_, _, _| {
-        observed_registered.store(
-            probe_pool
-                .session_bindings
-                .read()
-                .inbox(&probe_child)
-                .is_some(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    }));
+    config.llm = crate::subagent::test_support::fixture_source(
+        Arc::new(ProbeLlm(Arc::new(move || {
+            observed_registered.store(
+                probe_pool
+                    .session_bindings
+                    .read()
+                    .inbox(&probe_child)
+                    .is_some(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }))),
+        "fixture-scripted",
+    );
     let resumed = tool.resume(config).await.unwrap();
     wait_for_child_settled(&resumed).await;
     assert!(Arc::ptr_eq(
@@ -342,7 +361,7 @@ async fn completed_child_shell_blocks_shared_close_and_reopen_rebuilds_binding()
         ..Default::default()
     });
     let tool = super::make_subagent_tool(Vec::new()).with_parent_session(parent);
-    let mut config = tool.resume_config_base(
+    let config = tool.resume_config_base(
         child_id.clone(),
         Some("complete naturally".into()),
         20,
@@ -356,16 +375,6 @@ async fn completed_child_shell_blocks_shared_close_and_reopen_rebuilds_binding()
         cwd.clone(),
         None,
     );
-    let shell = Arc::new(std::sync::Mutex::new(None));
-    let captured_shell = shell.clone();
-    let captured_manager = old_manager.clone();
-    let shell_cwd = cwd.clone();
-    config.on_subagent_stop = Some(Arc::new(move |_, _, _, _, _| {
-        let handle = captured_manager
-            .spawn_shell("sleep 30".into(), shell_cwd.clone(), None, None)
-            .unwrap();
-        *captured_shell.lock().unwrap() = Some(handle.task_id);
-    }));
     let child = tool.resume(config).await.unwrap();
     wait_for_child_settled(&child).await;
     wait_for_agent_status(&store, &child_id, peri_agent::thread::AgentStatus::Done).await;
@@ -373,13 +382,18 @@ async fn completed_child_shell_blocks_shared_close_and_reopen_rebuilds_binding()
         store.load_meta(&child_id).await.unwrap().agent_status,
         peri_agent::thread::AgentStatus::Done
     );
+    // This independent shell belongs to the parked owner after the child's
+    // terminal handoff. It must block shared close without another inference.
+    let shell_id = old_manager
+        .spawn_shell("sleep 30".into(), cwd.clone(), None, None)
+        .unwrap()
+        .task_id;
     assert!(pool
         .verify_shared_environment_close(&root_id)
         .await
         .unwrap_err()
         .contains("Incomplete"));
     assert!(!child.session.config().cancel_token.is_cancelled());
-    let shell_id = shell.lock().unwrap().clone().unwrap();
     assert!(old_manager
         .list_tasks_full()
         .iter()

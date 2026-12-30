@@ -5,7 +5,7 @@
 //!
 //! - **入队**用 `INSERT ... SELECT ... WHERE NOT EXISTS` 做条件插入，0 行即可判定「已有
 //!   同 ID 事实」，再走一次一致读取把事实读成 `Existing`/`AlreadyHandedOff`/冲突；
-//!   插入命中时工作意图提升与插入同批（`Existing` 的提升另起一批，失败上报可重试错误）；
+//!   插入命中时工作意图提升与插入同批，重试只核对原事实；
 //! - **移交**把「写历史」与「删 MQ 行」放进同一批，插入语句的正文取自 `thread_mq`
 //!   （不读回本机），删除条件带 `enqueued_at`，两边的行数共同决定 `Committed`/`Missing`；
 //! - **终态结算**把 child 终态、`work_state`、结果接纳与接收方意图提升放进同一批；
@@ -42,18 +42,19 @@ use crate::sessions::mq_rows::SELECT_THREAD_MQ_SQL;
 use super::session_data::RemoteSessionData;
 use super::sql::StatementSpec;
 
-/// 接纳确认后的工作意图提升：只把 `idle` 提升为 `working`，且仅当该消息仍以
-/// 本次接纳的稳定行存在（并发移交/替换后不再提升），同时 thread 仍 `active`
-/// （终态 thread 的迟到消息不能再授予续跑意图）。
-///
-/// 是否属于「同一条消息」由调用方用 `same_payload` 判定；SQL 只做并发守卫，
-/// 不用 payload 文本比较（重序列化后的文本可能不同）。
-const PROMOTE_WORK_INTENT_SQL: &str = "UPDATE threads SET work_state = 'working'
-    WHERE id = $1 AND work_state = 'idle' AND agent_status = 'active'
-      AND EXISTS (
-        SELECT 1 FROM thread_mq
-        WHERE thread_id = $1 AND id = $2 AND enqueued_at = $3
-      )";
+/// 在同一个托管事务中以 INSERT RETURNING 判定首次接纳，不以时间戳猜测。
+const GRANT_WORK_SQL: &str = "WITH accepted AS (
+    INSERT INTO thread_mq (thread_id, id, enqueued_at, kind, source, policy_json, payload_json, original_draft)
+    SELECT $1, $2, $3, $4, $5, $6, $7, $8
+    WHERE NOT EXISTS (SELECT 1 FROM messages WHERE message_id = $2)
+      AND NOT EXISTS (SELECT 1 FROM thread_mq WHERE id = $2)
+      AND EXISTS (SELECT 1 FROM threads WHERE id = $1)
+    RETURNING thread_id
+), promoted AS (
+    UPDATE threads SET work_state = 'working'
+    WHERE id IN (SELECT thread_id FROM accepted)
+      AND work_state IN ('idle', 'stopped') AND agent_status = 'active'
+) SELECT thread_id FROM accepted";
 
 /// turn 收尾：没有待处理的 `EnsureProcessing` 条目才把 `working` 收敛为 `idle`。
 ///
@@ -64,7 +65,7 @@ const SETTLE_WORK_STATE_SQL: &str = "UPDATE threads SET work_state = 'idle'
     WHERE id = $1 AND work_state = 'working'
       AND NOT EXISTS (
         SELECT 1 FROM thread_mq
-        WHERE thread_id = $1
+        WHERE thread_id = $1 AND source NOT IN ('session_recovery', 'user_input')
           AND policy_json::jsonb ->> 'requirement' = 'required'
           AND policy_json::jsonb -> 'model_visible' = 'true'::jsonb
           AND policy_json::jsonb #>> '{activation,kind}' = 'ensure_processing'
@@ -93,22 +94,28 @@ const SELECT_THREAD_EXISTS_SQL: &str = "SELECT EXISTS (SELECT 1 FROM threads WHE
 /// 结算批内的结果接纳：与 [`INSERT_THREAD_MQ_SQL`] 同列同条件，额外要求 child 仍 `active`。
 ///
 /// 静态 SQL 不能由常量拼接，因此列清单在这里重复一次；两条语句必须同步修改。
-const INSERT_TERMINAL_RESULT_SQL: &str = "INSERT INTO thread_mq
+const INSERT_TERMINAL_RESULT_SQL: &str = "WITH accepted AS (INSERT INTO thread_mq
     (thread_id, id, enqueued_at, kind, source, policy_json, payload_json, original_draft)
     SELECT $1, $2, $3, $4, $5, $6, $7, $8
     WHERE NOT EXISTS (SELECT 1 FROM messages WHERE message_id = $2)
       AND NOT EXISTS (SELECT 1 FROM thread_mq WHERE id = $2)
       AND EXISTS (SELECT 1 FROM threads WHERE id = $1)
-      AND EXISTS (SELECT 1 FROM threads WHERE id = $9 AND agent_status = 'active')";
+      AND EXISTS (SELECT 1 FROM threads WHERE id = $9 AND agent_status = 'active')
+    RETURNING thread_id
+), promoted AS (
+    UPDATE threads SET work_state = 'working'
+    WHERE id IN (SELECT thread_id FROM accepted)
+      AND $10::text = 'grant' AND work_state IN ('idle', 'stopped') AND agent_status = 'active'
+) SELECT thread_id FROM accepted";
 
-/// 结算批内的接收方提升：`Inserted` 与 `Existing` 都以「目标 MQ 里仍有这条待发结果」
-/// 为事实；已移交历史的结果没有 MQ 行，不能把刚写的 child 终态重新提升为 `working`。
-/// 同时要求 target 与 child 都仍 `active`：终态 target 的 `work_state` 是派生值，
-/// 后到的结算既不覆盖终态，也不改变接收方的意图。
-const PROMOTE_RECEIVER_WORK_INTENT_SQL: &str = "UPDATE threads SET work_state = 'working'
-    WHERE id = $1 AND work_state = 'idle' AND agent_status = 'active'
-      AND EXISTS (SELECT 1 FROM thread_mq WHERE thread_id = $1 AND id = $2)
-      AND EXISTS (SELECT 1 FROM threads WHERE id = $3 AND agent_status = 'active')";
+/// READ COMMITTED 下，先拿行锁，再在下一条语句中看最新 MQ。
+/// 即使原来已是 working，首次入队也必须和收尾按这一行排序。
+fn lock_work(thread: &ThreadId) -> StatementSpec {
+    StatementSpec::new(
+        "SELECT id FROM threads WHERE id = $1 FOR UPDATE",
+        vec![Value::Text(thread.to_owned())],
+    )
+}
 
 impl RemoteSessionData {
     pub(super) async fn enqueue_mq(
@@ -129,7 +136,7 @@ impl RemoteSessionData {
         let payload =
             crate::sessions::mq_rows::payload_json(&input.payload, &input.plugin_selections)?;
         let policy = crate::sessions::mq_rows::policy_json(&input.policy);
-        let ensures_processing = input.policy.ensures_processing();
+        let ensures_processing = crate::sessions::mq_rows::grants_work(&input);
         let kind = crate::sessions::mq_rows::kind_token(input.kind)?;
         let source = crate::sessions::mq_rows::source_token(&input.source)?;
         let enqueued_at = crate::sessions::mq_rows::enqueued_at_now();
@@ -150,20 +157,15 @@ impl RemoteSessionData {
             payload_json: &payload,
             original_draft: input.original_draft.as_deref(),
         };
-        // 插入与提升同一个批：批失败不会留下「已接纳、意图未提升」的中间态。插入 0 行时
-        // 提升也自然 0 行（`(thread_id, id, enqueued_at)` 守卫不成立），回到读取判定。
-        let mut effects = vec![insert_mq_statement(thread_id, &incoming)];
+        let mut insert = insert_mq_statement(thread_id, &incoming);
         if ensures_processing {
-            effects.push(promote_work_intent_statement(
-                thread_id,
-                &message_id,
-                &enqueued_at,
-            ));
+            insert.sql = GRANT_WORK_SQL;
         }
+        let effects = vec![lock_work(thread_id), insert];
         let counts = self
             .commit_effects("mq_enqueue", &inputs, effects, thread_id)
             .await?;
-        if counts.first() == Some(&1) {
+        if counts.last() == Some(&1) {
             let entry = crate::sessions::mq_rows::decode_entry(incoming)?;
             return Ok(MqEnqueueOutcome {
                 disposition: MqEnqueueDisposition::Inserted,
@@ -171,51 +173,11 @@ impl RemoteSessionData {
             });
         }
         if let Some(outcome) = self.enqueue_mq_fact(thread_id, &incoming).await? {
-            // 只有 same_payload 确认是同一条消息才提升；同 ID 冲突与已移交都不提升。
-            // 提升失败必须上报，不能把「已接纳但意图未落地」当成成功。
-            if outcome.disposition == MqEnqueueDisposition::Existing && ensures_processing {
-                self.promote_work_intent_after_accept(
-                    thread_id,
-                    &message_id,
-                    &outcome.entry.enqueued_at,
-                )
-                .await?;
-            }
             return Ok(outcome);
         }
         Err(crate::sessions::failure::conflict(
             "MQ enqueue raced the same message id; read the id back before retrying",
         ))
-    }
-
-    /// `Existing` 路径在 `same_payload` 确认后的工作意图提升。
-    ///
-    /// `Inserted` 路径已在接纳批内完成；这里只处理同 ID 重试。失败不吞：把
-    /// `PersistenceUncertain`/`Unavailable`/`Timeout` 这类可重试错误原样上抛，调用方用
-    /// **同一稳定 ID** 重试；重放读到 `Existing` 后会再次执行同一条条件 UPDATE（幂等）。
-    async fn promote_work_intent_after_accept(
-        &self,
-        thread_id: &ThreadId,
-        message_id: &str,
-        enqueued_at: &str,
-    ) -> SessionResourceResult<()> {
-        let inputs = vec![
-            thread_id.as_str().to_owned(),
-            message_id.to_owned(),
-            enqueued_at.to_owned(),
-        ];
-        self.commit_effects(
-            "work_state_promote",
-            &inputs,
-            vec![promote_work_intent_statement(
-                thread_id,
-                message_id,
-                enqueued_at,
-            )],
-            thread_id,
-        )
-        .await
-        .map(|_| ())
     }
 
     /// 远端 child 终态结算：终态、工作意图、结果接纳与接收方意图提升共用一次托管批。
@@ -227,7 +189,7 @@ impl RemoteSessionData {
     ///
     /// 并发边界：托管批只回影响行数，无法在批内比较 payload。若同 ID 结果在批前读取与提交
     /// 之间以不同内容落入目标 MQ，本批的结果插入为 0 行，终态是否写入由 `active` 守卫决定，
-    /// 批后读取报告冲突。重试会因终态与结果 ID 已落地而成为 no-op。
+    /// 批后读取与重试都要报告冲突，已提交的结果不可改写。
     pub(super) async fn finalize_child_terminal_mq(
         &self,
         child: &ThreadId,
@@ -250,18 +212,38 @@ impl RemoteSessionData {
         let policy = crate::sessions::mq_rows::policy_json(&input.policy);
         let kind = crate::sessions::mq_rows::kind_token(input.kind)?;
         let source = crate::sessions::mq_rows::source_token(&input.source)?;
-        let ensures_processing = input.policy.ensures_processing();
+        let ensures_processing = crate::sessions::mq_rows::grants_work(&input);
         let (current, target_exists, message, mq) = self
             .read_settlement_facts(child, target, &message_id)
             .await?;
         if !target_exists {
             return Err(super::session_data::not_found());
         }
-        if current.is_terminal() && settlement_landed(target, message.as_ref(), mq.as_ref()) {
-            return Ok(settled_without_write(input));
+        if current.is_terminal() {
+            return self
+                .enqueue_mq_fact(
+                    target,
+                    &RawMqRow {
+                        id: &message_id,
+                        enqueued_at: "",
+                        kind: &kind,
+                        source: &source,
+                        policy_json: &policy,
+                        payload_json: &payload,
+                        original_draft: input.original_draft.as_deref(),
+                    },
+                )
+                .await?
+                .ok_or_else(|| {
+                    crate::sessions::failure::conflict(
+                        "child already settled without accepting this result identity",
+                    )
+                });
         }
-        if let Some((owner, _)) = &message {
-            if owner != target.as_str() {
+        if let Some((owner, content)) = &message {
+            if owner != target.as_str()
+                || !crate::sessions::mq_rows::same_payload(content, &payload)
+            {
                 return Err(crate::sessions::failure::conflict(
                     "message id already belongs to another thread's history",
                 ));
@@ -273,7 +255,12 @@ impl RemoteSessionData {
                     "message id already belongs to another thread",
                 ));
             }
-            if !crate::sessions::mq_rows::same_payload(&row.payload_json, &payload) {
+            if row.kind != kind
+                || row.source != source
+                || row.policy_json != policy
+                || row.original_draft != input.original_draft
+                || !crate::sessions::mq_rows::same_payload(&row.payload_json, &payload)
+            {
                 return Err(crate::sessions::failure::conflict(
                     "a different message already uses this id in the thread MQ",
                 ));
@@ -303,6 +290,7 @@ impl RemoteSessionData {
         ));
         // 插入放在最前：它的 0 行同时表示「结果已落地」或「child 已不再 active」。后续
         // 写入都带 `active` 守卫，因此后到的结算不会覆盖先提交的终态。
+        effects.push(lock_work(target));
         let insert_index = effects.len();
         effects.push(StatementSpec::new(
             INSERT_TERMINAL_RESULT_SQL,
@@ -316,20 +304,13 @@ impl RemoteSessionData {
                 Value::Text(payload.clone()),
                 super::session_codec::optional_text(input.original_draft.as_deref()),
                 Value::Text(child.as_str().to_owned()),
+                Value::Text(if ensures_processing && target != child {
+                    "grant".into()
+                } else {
+                    "passive".into()
+                }),
             ],
         ));
-        // 提升在终态更新之前：两条语句都以 child 仍 `active` 为前提，批内先提升接收方，
-        // 再把 child 置为终态；结果行不存在时提升自然不生效。
-        if ensures_processing && target != child {
-            effects.push(StatementSpec::new(
-                PROMOTE_RECEIVER_WORK_INTENT_SQL,
-                vec![
-                    Value::Text(target.as_str().to_owned()),
-                    Value::Text(message_id.clone()),
-                    Value::Text(child.as_str().to_owned()),
-                ],
-            ));
-        }
         effects.push(StatementSpec::new(
             SETTLE_CHILD_STATE_SQL,
             vec![
@@ -481,6 +462,39 @@ impl RemoteSessionData {
         Ok((status, target_exists, message, mq))
     }
 
+    pub(super) async fn stop_work_for_inputs_mq(
+        &self,
+        thread_id: &ThreadId,
+        inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
+        let stopped = inputs.iter().copied().map(label).collect::<Vec<_>>();
+        let stopped = serde_json::Value::from(stopped).to_string();
+        let check = StatementSpec::new(
+            "UPDATE threads SET work_state = CASE WHEN EXISTS (
+                SELECT 1 FROM thread_mq
+                WHERE thread_id = $1 AND source NOT IN ('session_recovery', 'user_input')
+                  AND id NOT IN (SELECT jsonb_array_elements_text($2::text::jsonb))
+                  AND policy_json::jsonb ->> 'requirement' = 'required'
+                  AND policy_json::jsonb -> 'model_visible' = 'true'::jsonb
+                  AND policy_json::jsonb #>> '{activation,kind}' = 'ensure_processing'
+            ) THEN 'working' ELSE 'stopped' END
+            WHERE id = $1 AND agent_status = 'active'",
+            vec![Value::Text(thread_id.clone()), Value::Text(stopped.clone())],
+        );
+        self.commit_effects(
+            "work_state_stop",
+            &[thread_id.clone(), stopped],
+            vec![
+                lock_work(thread_id),
+                guard_session_statement(thread_id),
+                check,
+            ],
+            thread_id,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// turn 收尾的条件收敛：返回是否真的写入 `idle`。
     pub(super) async fn settle_work_state_after_turn_mq(
         &self,
@@ -491,14 +505,17 @@ impl RemoteSessionData {
             .commit_effects(
                 "work_state_settle",
                 &inputs,
-                vec![StatementSpec::new(
-                    SETTLE_WORK_STATE_SQL,
-                    vec![Value::Text(thread_id.as_str().to_owned())],
-                )],
+                vec![
+                    lock_work(thread_id),
+                    StatementSpec::new(
+                        SETTLE_WORK_STATE_SQL,
+                        vec![Value::Text(thread_id.as_str().to_owned())],
+                    ),
+                ],
                 thread_id,
             )
             .await?;
-        Ok(counts.first() == Some(&1))
+        Ok(counts.last() == Some(&1))
     }
 
     /// 条件插入没命中时的事实判定：历史优先，其次 MQ。
@@ -514,13 +531,7 @@ impl RemoteSessionData {
                     "message id already belongs to another thread's history",
                 ));
             }
-            // 用户 prompt 的稳定 ID 由幂等键派生：只有正文一致才是同一次提交的重试。
-            // 其它来源沿用「已移交即忽略」的既有语义。
-            if crate::sessions::mq_rows::same_id_requires_same_content(
-                incoming.kind,
-                incoming.source,
-            ) && !crate::sessions::mq_rows::same_payload(&content, incoming.payload_json)
-            {
+            if !crate::sessions::mq_rows::same_payload(&content, incoming.payload_json) {
                 return Err(crate::sessions::failure::conflict(
                     "a different message already uses this id in the thread history",
                 ));
@@ -829,23 +840,6 @@ pub(super) fn guard_session_statement(id: &ThreadId) -> StatementSpec {
     )
 }
 
-/// 接纳提升：只把 `idle` 提升为 `working`，且仅当该消息仍以本次接纳的稳定行存在
-/// （并发移交/替换后不再提升）。是否属于「同一条消息」由调用方用 `same_payload` 判定。
-fn promote_work_intent_statement(
-    thread_id: &ThreadId,
-    message_id: &str,
-    enqueued_at: &str,
-) -> StatementSpec {
-    StatementSpec::new(
-        PROMOTE_WORK_INTENT_SQL,
-        vec![
-            Value::Text(thread_id.as_str().to_owned()),
-            Value::Text(message_id.to_owned()),
-            Value::Text(enqueued_at.to_owned()),
-        ],
-    )
-}
-
 fn insert_mq_statement(thread_id: &ThreadId, row: &RawMqRow<'_>) -> StatementSpec {
     StatementSpec::new(
         INSERT_THREAD_MQ_SQL,
@@ -860,33 +854,6 @@ fn insert_mq_statement(thread_id: &ThreadId, row: &RawMqRow<'_>) -> StatementSpe
             super::session_codec::optional_text(row.original_draft),
         ],
     )
-}
-
-/// 这次结算是否已落地：child 终态之外，结果 ID 必须已在目标 thread 的 MQ 或历史里。
-fn settlement_landed(
-    target: &ThreadId,
-    message: Option<&(String, String)>,
-    mq: Option<&RemoteMqRow>,
-) -> bool {
-    message.is_some_and(|(owner, _)| owner == target.as_str())
-        || mq.is_some_and(|row| row.thread_id == target.as_str())
-}
-
-/// 已落地结算的成功 no-op：本次没有写入任何行，entry 只是请求投影。
-fn settled_without_write(input: MqInput) -> MqEnqueueOutcome {
-    MqEnqueueOutcome {
-        disposition: MqEnqueueDisposition::Existing,
-        entry: MqEntry {
-            id: input.id,
-            enqueued_at: crate::sessions::mq_rows::enqueued_at_now(),
-            kind: input.kind,
-            source: input.source,
-            payload: input.payload,
-            policy: input.policy,
-            original_draft: input.original_draft,
-            plugin_selections: input.plugin_selections,
-        },
-    }
 }
 
 /// 远端读回的一行 MQ 事实（列序与 [`SELECT_THREAD_MQ_BY_ID_SQL`] 一致）。

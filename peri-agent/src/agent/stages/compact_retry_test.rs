@@ -1,4 +1,4 @@
-//! 同一轮工具循环中的 Full 失败恢复，不依赖下一条用户 prompt。
+//! 异步任务的发布、重载、受阻请求重入和停止。
 
 use crate::agent::compact_v2::config::CompactConfig;
 use crate::agent::events_v2::{EventBus, EventHandles, ObserveEvent};
@@ -45,7 +45,7 @@ impl ReactLLM for LoopModel {
             Reasoning::with_answer("", "done")
         };
         response.usage = Some(peri_model::TokenUsage {
-            input_tokens: if first { 109_000 } else { 1_000 },
+            input_tokens: 1_000,
             output_tokens: 100,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
@@ -63,6 +63,9 @@ impl BaseTool for WorkTool {
     }
     fn description(&self) -> &str {
         "Complete one work item"
+    }
+    fn context_retention(&self) -> crate::tools::ContextRetention {
+        crate::tools::ContextRetention::Recomputable
     }
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({"type": "object"})
@@ -163,7 +166,7 @@ pub(super) async fn make_scenario(
     let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_llm(model.clone())
         .with_compact_llm(summary.clone())
-        .with_context_budget(ContextBudget::new(100_000))
+        .with_context_budget(ContextBudget::new(4_000))
         .with_compact_config(CompactConfig::default())
         .with_tools(Arc::new(parking_lot::RwLock::new(
             std::collections::BTreeMap::from([(
@@ -183,478 +186,404 @@ pub(super) async fn make_scenario(
     (bound, ctx, model, summary, handles)
 }
 
-/// [回归测试] 109% 时首轮空摘要，必须在下一次 Reason 前于同一次 Full 内重新生成成功。
-#[tokio::test]
-async fn test_compact_retry_recovers_inside_tool_loop() {
-    let (bound, ctx, model, summary, mut handles) = make_scenario(1, false).await;
-    let result = crate::agent::stages::run_react_loop(ctx.clone(), 10).await;
-    assert!(matches!(result, LoopResult::Completed), "{result:?}");
-    assert_eq!(
-        *model.order.lock(),
-        ["reason", "tool", "summary", "summary", "reason"],
-        "恢复发生在同一次 Full 内，不产生第二次 Full 重试"
-    );
-    assert_eq!(summary.calls.load(Ordering::SeqCst), 2);
-    assert!(model.requests.lock()[1]
-        .iter()
-        .any(|message| message.content().contains("RECOVERED")));
-    {
-        let requests = summary.requests.lock();
-        assert_eq!(requests.len(), 2);
-        assert!(
-            requests[1].messages.iter().all(|message| !matches!(
-                message,
-                ModelMessage::Assistant { content, .. } if content.is_empty()
-            )),
-            "重新生成不得回填空 assistant"
-        );
-        assert!(serde_json::to_string(&requests[1])
-            .expect("to_string must accept this test fixture representation")
-            .contains("original task"));
-    }
-    assert_eq!(
-        std::iter::from_fn(|| handles.try_observe())
-            .filter(|e| matches!(e, ObserveEvent::MessagesCompacted { .. }))
-            .count(),
-        1
-    );
-    let transcript = std::mem::take(&mut *ctx.session.transcript.write());
-    transcript
-        .flush_persistence()
-        .await
-        .expect("the flush persistence fixture result is required for this assertion");
-    let snapshot = bound
-        .resources
-        .load_session_snapshot(&bound.thread_id)
-        .await
-        .expect("the load session snapshot fixture result is required for this assertion");
-    // 热态已释放被排除的旧工作（收缩），因此按持久化事实核对「成功摘要替换旧工作」：
-    // 摘要（含 CONTINUATION_HINT）之前的历史必须全部带 excluded；摘要与其后的新工作
-    // 不在本次压缩范围内，不得被标记。
-    let summary_index = snapshot
-        .payloads
-        .iter()
-        .position(|payload| {
-            payload.as_message().is_some_and(|message| {
-                message
-                    .content()
-                    .contains(crate::agent::compact_v2::CONTINUATION_HINT)
-            })
-        })
-        .expect("持久化历史必须包含 continuation 摘要");
-    assert!(summary_index > 0, "摘要之前必须有被替换的旧工作");
-    for payload in &snapshot.payloads[..summary_index] {
-        assert!(
-            snapshot
-                .flags
-                .get(&payload.id())
-                .is_some_and(|flags| flags.excluded),
-            "成功摘要之前的历史必须在持久化事实中被排除（{:?}）",
-            payload.id()
-        );
-    }
-    assert!(
-        transcript
-            .entries()
-            .iter()
-            .all(|entry| !transcript.flags(entry.id()).excluded),
-        "收缩后热态不得残留被排除条目"
-    );
-}
-
-/// [回归测试] 连续空摘要不得静默禁用 Compact 并继续发送超预算请求。
-#[tokio::test]
-async fn test_compact_retry_exhaustion_stops_before_next_reason() {
-    let (_bound, ctx, model, summary, mut handles) = make_scenario(usize::MAX, false).await;
-    let result = crate::agent::stages::run_react_loop(ctx.clone(), 10).await;
-    let LoopResult::Error(error) = result else {
-        panic!("压缩失败必须显式终止：{result:?}");
-    };
-    assert!(
-        matches!(
-            error,
-            AgentError::CompactRecoveryExhausted {
-                attempts: 2,
-                last_reason: crate::error::SummaryRecoveryReason::EmptyResponse,
-            }
-        ),
-        "高压下恢复耗尽必须带真实次数与原因终止：{error}"
-    );
-    assert_eq!(
-        summary.calls.load(Ordering::SeqCst),
-        2,
-        "空响应只允许一次重新生成，不与外层重试相乘"
-    );
-    assert_eq!(model.requests.lock().len(), 1);
-    assert!(ctx
-        .session
-        .transcript
-        .read()
-        .visible_messages()
-        .iter()
-        .any(|m| m.content() == "original task"));
-    let events: Vec<_> = std::iter::from_fn(|| handles.try_observe()).collect();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(e, ObserveEvent::CompactEnded { .. }))
-            .count(),
-        1
-    );
-    assert!(!events
-        .iter()
-        .any(|e| matches!(e, ObserveEvent::MessagesCompacted { .. })));
-}
-
-/// [回归测试] 同阶段摘要重试必须继续响应用户取消。
-#[tokio::test]
-async fn test_compact_retry_cancel_stops_before_next_reason() {
-    let (_bound, ctx, model, summary, _) = make_scenario(usize::MAX, true).await;
-    let result = crate::agent::stages::run_react_loop(ctx.clone(), 10).await;
-    assert!(matches!(result, LoopResult::Interrupted), "{result:?}");
-    assert_eq!(summary.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(model.requests.lock().len(), 1);
-    assert!(!ctx.session.transcript.read().visible_messages().is_empty());
-}
-
-/// [回归测试] 已达失败上限的高压状态不能经 Skipped 继续进入 Reason。
-#[tokio::test]
-async fn test_compact_retry_existing_failure_limit_is_terminal() {
-    let (_bound, ctx, model, summary, _) = make_scenario(0, false).await;
-    ctx.compact
-        .compact_consecutive_failures
-        .store(3, Ordering::Relaxed);
-    ctx.compact
-        .token_tracker
-        .write()
-        .accumulate(&peri_model::TokenUsage {
-            input_tokens: 109_000,
-            output_tokens: 0,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
-        });
-    let result = crate::agent::stages::run_react_loop(ctx, 10).await;
-    assert!(
-        matches!(
-            result,
-            LoopResult::Error(AgentError::CompactRetriesExhausted {
-                attempts: 3,
-                context_tokens: 109_000,
-                context_window: 100_000,
-            })
-        ),
-        "{result:?}"
-    );
-    assert_eq!(summary.calls.load(Ordering::SeqCst), 0);
-    assert!(model.requests.lock().is_empty());
-}
-
-pub(super) fn soft_pressure(ctx: &mut StageContext, enabled: bool) {
-    ctx.compact.compact_config = Some(CompactConfig::default());
-    ctx.compact.async_compact = enabled;
-    ctx.session
-        .transcript
-        .write()
-        .append(BaseMessage::human("old instruction"));
-    report_pressure(ctx, 80_000);
-}
-
-pub(super) async fn compact_step(ctx: &StageContext) -> bool {
+async fn step(ctx: &StageContext) -> crate::error::AgentResult<bool> {
     super::run_compact(crate::agent::stages::CompactInput {
         context: ctx.clone(),
         has_tool_calls: false,
     })
     .await
-    .expect("compact boundary")
-    .compacted
+    .map(|out| out.compacted)
+}
+
+async fn complete(ctx: &StageContext, model: &SummaryModel) {
+    let mut signal = ctx
+        .compact
+        .pending_compact
+        .completion()
+        .expect("pending summary");
+    model.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), signal.changed())
+        .await
+        .unwrap()
+        .unwrap_err();
+}
+
+fn exchange(ctx: &StageContext) -> crate::messages::MessageId {
+    let mut transcript = ctx.session.transcript.write();
+    transcript.append(BaseMessage::human("read-only"));
+    transcript.append(BaseMessage::ai_with_tool_calls(
+        "",
+        vec![crate::messages::ToolCallRequest::new(
+            "old",
+            "Work",
+            serde_json::json!({}),
+        )],
+    ));
+    let result = transcript.append(BaseMessage::tool_result(
+        "old",
+        "historical data ".repeat(500),
+    ));
+    let receipt = transcript
+        .request_receipt(&transcript.visible_model_messages().unwrap())
+        .unwrap();
+    let mut ai = BaseMessage::ai("inspected");
+    receipt.bind(&mut ai);
+    transcript.append(ai);
+    transcript.append(BaseMessage::ai_with_tool_calls(
+        "",
+        vec![crate::messages::ToolCallRequest::new(
+            "new",
+            "Work",
+            serde_json::json!({}),
+        )],
+    ));
+    transcript.append(BaseMessage::tool_result("new", "must be read first"));
+    transcript.append(BaseMessage::human("new instruction"));
+    result
 }
 
 #[tokio::test]
-async fn async_compact_slot_keeps_reason_live_and_preserves_tail_on_reload() {
-    let (bound, mut ctx, model, summary, mut events) = make_scenario(0, false).await;
-    soft_pressure(&mut ctx, true);
-    summary.paused.store(true, Ordering::SeqCst);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        assert!(!compact_step(&ctx).await);
-        summary.entered.notified().await;
-        assert!(!compact_step(&ctx).await);
-        assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
-        let pending = bound
-            .resources
-            .load_session_snapshot(&bound.thread_id)
-            .await
-            .expect("read persisted snapshot");
-        assert_eq!(pending.payloads.len(), 2);
-        let slot = pending.payloads[1].id();
-        assert!(pending.flags[&slot].excluded);
-        assert!(pending.payloads[1]
-            .as_message()
-            .is_some_and(|m| m.content().is_empty()));
-        let before = bound
-            .resources
-            .load_active_snapshot(&bound.thread_id)
-            .await
-            .expect("read persisted snapshot");
-        assert_eq!(before.payloads.len(), 1);
-        let reason = || {
-            crate::agent::stages::reason::run_reason(crate::agent::stages::ReasonInput {
-                context: ctx.clone(),
-                has_tool_calls: false,
-            })
-        };
-        let _ = reason()
-            .await
-            .expect("Reason must not wait for a speculative summary");
-        assert!(model.requests.lock()[0].iter().all(|m| m.id() != slot));
-        let tail = ctx
-            .session
-            .transcript
-            .write()
-            .append(BaseMessage::human("do not commit"));
-        summary.release.notify_one();
-        while !compact_step(&ctx).await {
-            tokio::task::yield_now().await;
-        }
-        // The post-slot instruction was not covered by this summary. Its next
-        // request must not spend the same-work Full recovery allowance.
-        assert!(ctx
-            .compact
-            .budget_recovery
-            .lock()
-            .begin_request(false, Some(tail))
-            .is_none());
-        let _ = reason().await.expect("Reason after activation");
-        let active = bound
-            .resources
-            .load_active_snapshot(&bound.thread_id)
-            .await
-            .expect("read persisted snapshot");
-        let ids: Vec<_> = active.payloads.iter().map(|p| p.id()).collect();
-        assert_eq!(ids, [slot, tail]);
-        assert!(active.payloads[0]
-            .as_message()
-            .is_some_and(|m| m.content().contains("RECOVERED")));
-        let requests = model.requests.lock();
-        let after = &requests[1];
-        assert_eq!(after.iter().filter(|m| m.id() == slot).count(), 1);
-        assert_eq!(after.iter().filter(|m| m.id() == tail).count(), 1);
-        assert!(
-            after.iter().position(|m| m.id() == slot) < after.iter().position(|m| m.id() == tail)
-        );
-        assert!(!after
-            .iter()
-            .any(|m| m.content().contains("old instruction")));
-        assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            std::iter::from_fn(|| events.try_observe())
-                .filter(|event| matches!(event, ObserveEvent::MessagesCompacted { .. }))
-                .count(),
-            1
-        );
-    })
-    .await
-    .expect("background work must not block the foreground");
-}
-
-#[tokio::test]
-async fn async_compact_off_and_shadow_do_not_reserve() {
-    for enabled in [false, true] {
-        let (bound, mut ctx, _, summary, _) = make_scenario(0, false).await;
-        soft_pressure(&mut ctx, enabled);
-        ctx.compact
-            .compact_config
-            .as_mut()
-            .expect("config")
-            .shadow_mode_enabled = enabled;
-        assert!(!compact_step(&ctx).await);
-        let transcript = std::mem::take(&mut *ctx.session.transcript.write());
-        transcript.flush_persistence().await.expect("flush history");
-        let snapshot = bound
-            .resources
-            .load_session_snapshot(&bound.thread_id)
-            .await
-            .expect("read persisted snapshot");
-        assert_eq!(snapshot.payloads.len(), 1);
-        assert_eq!(summary.calls.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[tokio::test]
-async fn async_compact_rejects_an_edited_prefix() {
-    let (_bound, mut ctx, _, summary, _) = make_scenario(0, false).await;
-    soft_pressure(&mut ctx, true);
-    summary.paused.store(true, Ordering::SeqCst);
-    assert!(!compact_step(&ctx).await);
-    let first = ctx.session.transcript.read().entries()[0].id();
-    ctx.session
+async fn running_job_is_reused_and_published_between_constraints_and_protected_tail() {
+    let (bound, mut ctx, main, worker, mut events) = make_scenario(0, false).await;
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .auto_compact_threshold = 0.1;
+    let archived = exchange(&ctx);
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert!(!step(&ctx).await.unwrap());
+    let appended = ctx
+        .session
         .transcript
         .write()
-        .replace_by_id(BaseMessage::human("new instruction").with_message_id(first));
-    summary.release.notify_one();
-    assert!(!compact_step(&ctx).await);
-    let transcript = ctx.session.transcript.read();
-    assert_eq!(
-        transcript.visible_messages()[0].content(),
-        "new instruction"
-    );
-    assert!(!transcript.full_compaction_committed());
-}
-
-#[tokio::test]
-async fn async_compact_slot_transaction_rolls_back_and_rejects_replay() {
-    use crate::messages::MessageId;
-    use crate::thread::CompactionChange;
-    use peri_acp_types::store::MessageFlags;
-
-    let bound = TestSession::open().await;
-    let mut transcript = crate::session::MessageTranscript::new()
-        .with_persistence(bound.resources(), bound.thread_id());
-    let slot = MessageId::new();
-    transcript
-        .reserve_compact_slot(slot)
-        .await
-        .expect("reserve slot");
-    let summary = BaseMessage::human("ready").with_message_id(slot);
-    let mut change = CompactionChange {
-        appended_messages: Vec::new(),
-        flag_updates: vec![
-            (slot, MessageFlags::default()),
-            (MessageId::new(), MessageFlags::default()),
-        ],
+        .append(BaseMessage::human("arrived during summary"));
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    assert!(ctx.session.transcript.read().get(archived).is_some());
+    let request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
+    assert!(request.contains("historical data"));
+    assert!(!request.contains("read-only"));
+    assert!(!request.contains("must be read first"));
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    assert!(main.requests.lock().is_empty());
+    let hot = {
+        let history = ctx.session.transcript.read();
+        let messages = history.visible_messages();
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[0].content(), "read-only");
+        assert!(messages[1].content().contains("RECOVERED"));
+        assert_eq!(messages[2].tool_calls()[0].id, "new");
+        assert_eq!(messages[3].content(), "must be read first");
+        assert_eq!(messages[4].content(), "new instruction");
+        assert_eq!(messages[5].id(), appended);
+        let protected = history.compact_protected_ids();
+        assert!(protected.contains(&messages[3].id()));
+        assert!(protected.contains(&appended));
+        assert!(!protected.contains(&messages[0].id()));
+        messages.iter().map(|m| m.id()).collect::<Vec<_>>()
     };
-    let writer = bound.resources.compact_slots().expect("SQLite slots");
-    assert!(writer
-        .activate(&bound.thread_id, &summary, &change)
+    let cold = bound
+        .resources
+        .load_active_snapshot(&bound.thread_id)
         .await
-        .is_err());
-    let old = bound
+        .unwrap();
+    assert_eq!(
+        cold.payloads.iter().map(|m| m.id()).collect::<Vec<_>>(),
+        hot
+    );
+    let all = bound
         .resources
         .load_session_snapshot(&bound.thread_id)
         .await
-        .expect("read persisted snapshot");
-    assert!(old.flags[&slot].excluded);
-    assert!(old.payloads[0]
-        .as_message()
-        .is_some_and(|m| m.content().is_empty()));
-    change.flag_updates.pop();
-    writer
-        .activate(&bound.thread_id, &summary, &change)
+        .unwrap();
+    assert!(all.payloads.iter().any(|m| m.id() == archived));
+    assert_eq!(all.flags[&archived].superseded_by(), Some(hot[1]));
+    let mut history = std::mem::take(&mut *ctx.session.transcript.write());
+    // A rewind through the last originally appended input removes the
+    // physically later publication, restoring bodies no longer held in RAM.
+    history.rewind_to(appended).await.unwrap();
+    assert!(history.get(archived).is_some());
+    assert!(!history.is_excluded(archived));
+    assert!(history.get(hot[1]).is_none());
+    let reloaded = bound
+        .resources
+        .load_active_snapshot(&bound.thread_id)
         .await
-        .expect("activate exactly once");
-    assert!(writer
-        .activate(&bound.thread_id, &summary, &change)
-        .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn async_compact_bypasses_profitable_micro_at_both_thresholds() {
-    use crate::agent::events::CompactStrategy;
-
-    // Same closed, exposed and recomputable fixture as the positive Micro test.
-    for hard in [false, true] {
-        let (mut ctx, mut events) = super::tests::make_context_with_observe();
-        super::tests::append_compactable_history(&ctx);
-        let _bound = super::tests::confirm_fixture_exposure(&ctx).await;
-        let summary = Arc::new(SummaryModel::default());
-        summary.paused.store(!hard, Ordering::SeqCst);
-        ctx.compact.compact_llm = Some(summary.clone());
-        ctx.compact.context_budget = Some(ContextBudget::new(200_000));
-        ctx.compact.async_compact = true;
-        ctx.compact.compact_config = Some(CompactConfig {
-            micro_compact_stale_steps: 1,
-            ..Default::default()
-        });
-        // 200k 窗口：119_999（<60%）低于异步软阈值，120_000（60%）等于软阈值。
-        report_pressure(&ctx, 119_999);
-        assert!(!compact_step(&ctx).await);
-        assert_eq!(ctx.session.transcript.read().entries().len(), 24);
-        report_pressure(&ctx, if hard { 190_000 } else { 120_000 });
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            assert_eq!(compact_step(&ctx).await, hard);
-            summary.entered.notified().await;
-        })
-        .await
-        .expect("soft pressure starts a worker, hard pressure runs Full");
-        assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
-        let transcript = ctx.session.transcript.read();
-        assert_eq!(
-            transcript.visible_messages().len(),
-            if hard { 1 } else { 24 }
-        );
-        assert_eq!(transcript.full_compaction_committed(), hard);
-        assert!(transcript
-            .entries()
+        .unwrap();
+    assert_eq!(
+        history
+            .active_payloads()
             .iter()
-            .all(|entry| !transcript.flags(entry.id()).truncated));
-        let starts: Vec<_> = std::iter::from_fn(|| events.try_observe())
-            .filter_map(|event| match event {
-                ObserveEvent::CompactStarted { strategy, .. } => Some(strategy),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(starts, [CompactStrategy::Full]);
-        summary.release.notify_one();
+            .map(|m| m.id())
+            .collect::<Vec<_>>(),
+        reloaded.payloads.iter().map(|m| m.id()).collect::<Vec<_>>()
+    );
+    *ctx.session.transcript.write() = history;
+    assert_eq!(
+        std::iter::from_fn(|| events.try_observe())
+            .filter(|e| matches!(e, ObserveEvent::MessagesCompacted { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn same_id_content_change_or_explicit_rewind_discards_a_job() {
+    for rewind in [true, false] {
+        let (_bound, mut ctx, _, worker, _) = make_scenario(0, false).await;
+        ctx.compact
+            .compact_config
+            .as_mut()
+            .unwrap()
+            .auto_compact_threshold = 0.;
+        let old = exchange(&ctx);
+        worker.paused.store(true, Ordering::SeqCst);
+        assert!(!step(&ctx).await.unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+            .await
+            .unwrap();
+        if rewind {
+            ctx.compact.pending_compact.cancel();
+            assert!(ctx.compact.pending_compact.completion().is_none());
+        } else {
+            ctx.session
+                .transcript
+                .write()
+                .replace_by_id(BaseMessage::tool_result("old", "corrected").with_message_id(old));
+            complete(&ctx, &worker).await;
+            assert!(!step(&ctx).await.unwrap());
+        }
+        assert!(ctx.session.transcript.read().get(old).is_some());
+        assert_eq!(ctx.session.transcript.read().visible_messages().len(), 7);
     }
 }
 
 #[tokio::test]
-async fn async_compact_failure_preserves_the_only_foreground_attempt() {
-    use crate::agent::compact_v2::CompactOutcome;
-
-    for consume_below_limit in [true, false] {
-        let (_bound, mut ctx, _, summary, mut events) = make_scenario(2, false).await;
-        soft_pressure(&mut ctx, true);
-        let config = ctx.compact.compact_config.as_mut().expect("config");
-        config.max_consecutive_failures = 1;
-        assert!(!compact_step(&ctx).await);
-        if consume_below_limit {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    tokio::task::yield_now().await;
-                    assert!(!compact_step(&ctx).await);
-                    if std::iter::from_fn(|| events.try_observe()).any(|event| {
-                        matches!(
-                            event,
-                            ObserveEvent::CompactEnded {
-                                outcome: CompactOutcome::FullFailed,
-                                ..
-                            }
-                        )
-                    }) {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect("observe optional worker failure");
-            assert_eq!(
-                ctx.compact
-                    .compact_consecutive_failures
-                    .load(Ordering::Relaxed),
-                0
-            );
-            report_pressure(&ctx, 87_000);
-            assert!(!compact_step(&ctx).await);
-            assert_eq!(ctx.session.transcript.read().entries().len(), 2);
-        }
-        report_pressure(&ctx, 95_000);
-        assert!(compact_step(&ctx).await);
-        assert_eq!(summary.calls.load(Ordering::SeqCst), 3);
-        let transcript = ctx.session.transcript.read();
-        assert_eq!(transcript.visible_messages().len(), 1);
-        assert!(transcript.visible_messages()[0]
-            .content()
-            .contains("RECOVERED"));
-    }
+async fn over_window_yields_then_resumes_without_another_prompt() {
+    let (_bound, ctx, main, worker, _) = make_scenario(1, false).await;
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("background ".repeat(2000)));
+    let result = crate::agent::stages::run_react_loop(ctx, 8).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        2,
+        "one empty generation and one bounded regeneration"
+    );
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]
+        .iter()
+        .any(|m| m.content().contains("RECOVERED")));
+    assert!(requests[0].iter().any(|m| m.content() == "original task"));
+    assert!(requests[1].iter().any(|m| m.content() == "work completed"));
 }
 
-pub(super) fn report_pressure(ctx: &StageContext, input_tokens: u32) {
-    let usage = peri_model::TokenUsage {
-        input_tokens,
-        output_tokens: 0,
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: None,
-    };
-    ctx.compact.token_tracker.write().accumulate(&usage);
+#[tokio::test]
+async fn stop_during_yield_never_restarts_the_request_or_cancels_the_job() {
+    let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("background ".repeat(2000)));
+    worker.paused.store(true, Ordering::SeqCst);
+    let run = tokio::spawn(crate::agent::stages::run_react_loop(ctx.clone(), 8));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    ctx.session.turn.cancel_token.cancel();
+    assert!(matches!(run.await.unwrap(), LoopResult::Interrupted));
+    complete(&ctx, &worker).await;
+    assert!(main.requests.lock().is_empty());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn protected_overflow_never_starts_a_worker_or_a_primary_request() {
+    let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("eligible ".repeat(200)));
+    let id = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("large constraint ".repeat(2000)));
+    let result = crate::agent::stages::run_react_loop(ctx.clone(), 8).await;
+    assert!(
+        matches!(result, LoopResult::Error(AgentError::CompactBlocked { .. })),
+        "{result:?}"
+    );
+    assert!(main.requests.lock().is_empty());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+    assert!(ctx.session.transcript.read().get(id).is_some());
+}
+
+#[tokio::test]
+async fn failure_does_not_restart_the_same_generation() {
+    let (_bound, ctx, main, worker, _) = make_scenario(usize::MAX, false).await;
+    let id = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("large background ".repeat(2000)));
+    let result = crate::agent::stages::run_react_loop(ctx.clone(), 8).await;
+    assert!(
+        matches!(
+            result,
+            LoopResult::Error(AgentError::CompactRecoveryExhausted { .. })
+        ),
+        "{result:?}"
+    );
+    assert!(matches!(
+        step(&ctx).await,
+        Err(AgentError::CompactBlocked { .. })
+    ));
+    assert!(main.requests.lock().is_empty());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    assert!(ctx.session.transcript.read().get(id).is_some());
+}
+
+#[test]
+fn summary_must_shrink_the_exact_segment_and_cannot_cross_a_barrier() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    let mut history = crate::session::transcript::MessageTranscript::new();
+    let config = CompactConfig::default();
+    let tools = Retention::new();
+    let first = history.append(BaseMessage::ai("x".repeat(8000)));
+    let barrier = history.append(BaseMessage::human("active constraint"));
+    history.append(BaseMessage::ai("y".repeat(5000)));
+    let (segment, messages) = Segment::capture(&history, &config, &tools, u64::MAX, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id(), first);
+    for invalid in ["", "  ", &"z".repeat(8000)] {
+        assert!(segment.prepare(&history, &config, &tools, invalid).is_err());
+    }
+    assert!(segment
+        .prepare(&history, &config, &tools, "shorter")
+        .is_ok());
+    history.replace_by_id(BaseMessage::human("revised constraint").with_message_id(barrier));
+    assert!(segment
+        .prepare(&history, &config, &tools, "shorter")
+        .is_err());
+    assert_eq!(history.visible_messages().len(), 3);
+}
+
+#[tokio::test]
+async fn an_append_at_the_commit_ack_boundary_survives_publication() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    use crate::session::test_resources::mock::MockSessionResources;
+    use crate::session::MessageTranscript;
+    use crate::thread::ThreadMeta;
+    let store = MockSessionResources::new();
+    let id = store
+        .create_thread(ThreadMeta::new_at("/tmp", peri_time::now_wall()))
+        .await
+        .unwrap();
+    let mut transcript = MessageTranscript::new().with_persistence(store.clone(), id.clone());
+    let old = transcript.append(BaseMessage::ai("working notes ".repeat(300)));
+    let config = CompactConfig::default();
+    let tools = Retention::new();
+    let (segment, _) = Segment::capture(&transcript, &config, &tools, u64::MAX, 0)
+        .unwrap()
+        .unwrap();
+    let shared = Arc::new(parking_lot::RwLock::new(transcript));
+    let during_commit = Arc::clone(&shared);
+    let appended = BaseMessage::human("keep the tail");
+    let tail_id = appended.id();
+    store.on_compaction_applied(move || {
+        // Before the durable acknowledgement, the live view still exposes
+        // the original segment and permits unrelated appends.
+        let mut live = during_commit
+            .try_write()
+            .expect("no history lock across commit");
+        assert!(live.get(old).is_some());
+        live.append(appended.clone());
+    });
+    MessageTranscript::commit_async_compaction_lifecycle(&shared, |current| {
+        segment.prepare(current, &config, &tools, "recovered notes")
+    })
+    .await
+    .unwrap();
+    let tx = shared.read().persist_tx_handle().unwrap();
+    MessageTranscript::flush_via_tx(&tx).await.unwrap();
+    let flags = store.load_message_flags(&id).await.unwrap();
+    let all = store.load_payloads(&id).await.unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].id(), old);
+    let live = shared.read();
+    let active = live.visible_messages();
+    assert_eq!(active.len(), 2);
+    assert_eq!(flags[&old].superseded_by(), Some(active[0].id()));
+    assert_eq!(active[1].id(), tail_id);
+}
+
+#[tokio::test]
+async fn over_window_can_make_progress_on_distinct_ranges_without_spending_another_step() {
+    let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
+    {
+        let mut history = ctx.session.transcript.write();
+        history.append(BaseMessage::ai("x".repeat(20_000)));
+        history.append(BaseMessage::human("do not cross"));
+        history.append(BaseMessage::ai("y".repeat(20_000)));
+    }
+    // Exactly two primary calls fit the iteration budget, with no spare
+    // iteration for a synthetic prompt or for either summary generation.
+    let result = crate::agent::stages::run_react_loop(ctx, 2).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0];
+    assert!(first[0].content().contains("RECOVERED"));
+    assert_eq!(first[1].content(), "do not cross");
+    assert!(first[2].content().contains("RECOVERED"));
+    let inputs = worker.requests.lock();
+    assert_eq!(inputs.len(), 2);
+    let a = serde_json::to_string(&inputs[0]).unwrap();
+    let b = serde_json::to_string(&inputs[1]).unwrap();
+    assert!(a.contains("xxxxxxxxx") && !a.contains("yyyyyyyyy"));
+    assert!(b.contains("yyyyyyyyy") && !b.contains("xxxxxxxxx"));
+}
+
+#[tokio::test]
+async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_failed_retry() {
+    let (_bound, ctx, main, worker, _) = make_scenario(usize::MAX, false).await;
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("notes ".repeat(800)));
+    worker.paused.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(matches!(
+            super::guard_final_request(&ctx, 4_100),
+            Err(AgentError::CompactPending)
+        ));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    worker.paused.store(false, Ordering::SeqCst);
+    complete(&ctx, &worker).await;
+    assert!(!step(&ctx).await.unwrap());
+    assert!(matches!(
+        super::guard_final_request(&ctx, 4_100),
+        Err(AgentError::CompactBlocked { .. })
+    ));
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        2,
+        "one initial generation and one bounded regeneration"
+    );
+    assert!(main.requests.lock().is_empty());
 }

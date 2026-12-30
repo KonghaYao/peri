@@ -13,22 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::plugin::{InstallScope, PluginOrigin};
 
 impl PluginOrigin {
-    /// 是否由外部工具（Claude Code）安装，非 Peri 管理
-    #[must_use]
-    pub fn is_external(&self) -> bool {
-        matches!(
-            self,
-            Self::ClaudeCodeInstalled | Self::UserClaude | Self::ProjectClaude
-        )
-    }
-
     /// 稳定标签（来源身份 / 诊断用；不是 wire 值）。
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::PeriInstalled => "peri-installed",
-            Self::ClaudeCodeInstalled => "claude-installed",
-            Self::UserClaude => "claude-user",
-            Self::ProjectClaude => "claude-project",
         }
     }
 }

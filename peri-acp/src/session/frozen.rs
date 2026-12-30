@@ -8,7 +8,7 @@ use peri_acp_types::agents::AgentOverrides;
 use super::SessionManager;
 
 impl SessionManager {
-    /// Full Compact 提交后的整份快照重建。
+    /// 异步摘要发布后的整份快照重建。
     ///
     /// 只替换内容字段；外部指令、关闭集合、beta flags、builtin 装配模式与行为开关
     /// 从旧快照复制。产出统一使用 V5 布局，V1/V2 的嵌入标记不再保留。
@@ -421,7 +421,10 @@ pub(crate) fn policy_from_settings(
                 tracing::warn!(owner = capability.name, alias = %key,
                     "duplicate builtin switch; either spelling set to false closes the capability");
             }
-        } else if !*enabled && MIDDLEWARE_NAMES.contains(&key.as_str()) {
+        } else if !*enabled
+            && (MIDDLEWARE_NAMES.contains(&key.as_str())
+                || key == peri_acp_types::meta_harness::PLUGIN_SOURCE_KEY)
+        {
             state.disabled_middlewares.insert(key.clone());
         }
     }

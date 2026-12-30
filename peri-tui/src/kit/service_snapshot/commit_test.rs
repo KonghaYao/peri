@@ -8,7 +8,6 @@ use super::CRON_JOBS;
 use super::CRON_PROJECTION;
 use super::CURRENT_SESSION_TITLE;
 use super::FILE_LIST;
-use super::HOOK_LIST;
 use super::MCP_PROJECTION_ERROR;
 use super::MCP_SERVERS;
 use super::MEMORY_LIST;
@@ -187,7 +186,6 @@ async fn every_identity_dimension_rejects_the_entire_batch_without_any_atom_writ
         hold!(threads, _threads, THREAD_LIST);
         hold!(cron, _cron, CRON_JOBS);
         hold!(files, _files, FILE_LIST);
-        hold!(hooks, _hooks, HOOK_LIST);
         hold!(plugins, _plugins, PLUGIN_LIST);
         hold!(providers, _providers, PROVIDER_LIST);
         hold!(mcp, _mcp, MCP_SERVERS);

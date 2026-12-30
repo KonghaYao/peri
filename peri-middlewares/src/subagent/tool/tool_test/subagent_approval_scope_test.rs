@@ -13,9 +13,7 @@ use peri_agent::interaction::{
     UserInteractionBroker,
 };
 use peri_agent::messages::BaseMessage;
-use peri_agent::middleware::capabilities::{
-    BeforeToolState, BoundToolOrigin, HookOutputState, StateView,
-};
+use peri_agent::middleware::capabilities::{BeforeToolState, BoundToolOrigin, StateView};
 use peri_agent::session::subagent::{SubagentChainAssembler, SubagentChainContext};
 
 use crate::subagent::tool::session_binding::SessionBoundAssembler;
@@ -86,29 +84,6 @@ impl StateView for ChildApprovalState {
 impl BeforeToolState for ChildApprovalState {
     fn tool_origin(&self, _call_id: &str) -> Option<BoundToolOrigin> {
         self.origin.clone()
-    }
-}
-
-impl HookOutputState for ChildApprovalState {
-    fn enqueue_hook_model_reminder(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("fixture has no hook delivery path");
-    }
-
-    fn enqueue_hook_client_notice(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("fixture has no hook delivery path");
-    }
-
-    fn enqueue_session_start_message(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("fixture has no hook delivery path");
     }
 }
 

@@ -142,7 +142,7 @@ async fn test_filter_tools_hidden_mcp_cannot_be_searched_or_executed() {
     ));
     let index = Arc::new(crate::tool_search::ToolSearchIndex::new());
     let mw = crate::tool_search::ToolSearchMiddleware::new(Arc::clone(&index), Arc::clone(&tools));
-    mw.before_agent(&mut peri_agent::agent::state::AgentState::new("/tmp"))
+    mw.before_reason_catalog(&mut peri_agent::agent::state::TestAgentState::new("/tmp"))
         .await
         .unwrap();
     assert!(tools.read().contains_key("mcp__late__hidden"));

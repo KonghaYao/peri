@@ -223,7 +223,7 @@ impl UserInputMailbox {
             }
         };
 
-        let (sent_ready, results, cancel_inserted, conflict) = {
+        let (results, cancel_inserted, conflict) = {
             let mut state = self.state.lock();
             state.admissions_in_flight = state.admissions_in_flight.saturating_sub(1);
             // 并发 enqueue 都可能通过前置指纹检查：MQ 的 Existing 只比较正文/原稿，
@@ -254,7 +254,7 @@ impl UserInputMailbox {
                 // 收到失败后下一次 Receive 仍会消费它。Existing 行属于先到者，不能替
                 // 对方删除。
                 let cancel_inserted = outcome.disposition == MqEnqueueDisposition::Inserted;
-                (Vec::new(), Vec::new(), cancel_inserted, Some(error))
+                (Vec::new(), cancel_inserted, Some(error))
             } else {
                 // 撤回与 enqueue 的 MQ await 可以交错：take_back 在等待期间清理了
                 // Queued 记录并写入 `Withdrawn` 身份，而本调用仍持有已提交的 MQ 行。
@@ -264,11 +264,10 @@ impl UserInputMailbox {
                     .get(&input_uuid)
                     .map(|identity| identity.state);
                 let mut cancel_inserted = false;
-                let sent_ready = match outcome.disposition {
+                match outcome.disposition {
                     MqEnqueueDisposition::Inserted | MqEnqueueDisposition::Existing => {
                         if terminal.is_some() {
                             cancel_inserted = true;
-                            Vec::new()
                         } else {
                             if !state
                                 .records
@@ -285,6 +284,7 @@ impl UserInputMailbox {
                                         request.original_draft.clone(),
                                         request.plugin_selections.clone(),
                                     );
+                                record.passive = boundary_attempt.is_some();
                                 record.boundary_attempt = boundary_attempt;
                                 state.records.push(record);
                                 state.revision += 1;
@@ -295,15 +295,10 @@ impl UserInputMailbox {
                                     );
                                 }
                             }
-                            if self.wake_suspended_locked(&mut state) {
-                                crate::session::user_input_mailbox::state::ready_ids(&state)
-                            } else {
-                                Vec::new()
-                            }
                         }
                     }
-                    _ => Vec::new(),
-                };
+                    _ => {}
+                }
                 let results = crate::session::user_input_mailbox::state::handed_off_results(
                     outcome.disposition,
                     crate::session::user_input_mailbox::state::results_for(
@@ -319,7 +314,7 @@ impl UserInputMailbox {
                     results.clone(),
                     None,
                 );
-                (sent_ready, results, cancel_inserted, None)
+                (results, cancel_inserted, None)
             }
         };
         if cancel_inserted {
@@ -341,7 +336,6 @@ impl UserInputMailbox {
         if let Some(error) = conflict {
             return Err(error);
         }
-        self.send_ready_ids(sent_ready, true).await;
         Ok(self.receipt(results, None).await)
     }
 
@@ -738,7 +732,7 @@ impl UserInputMailbox {
     ///
     /// 每次边界只抽取最旧的一条：多条排队输入若同时放行，会被同一个 Receive
     /// 合并进一次模型请求。其余同批输入解除与本 attempt 的边界绑定，按 FIFO
-    /// 留到下一次 idle，各自成轮；这样既不影响当前请求，也不会被
+    /// 保留到后续有推理机会的执行；这样既不影响当前请求，也不会被
     /// `pending_steer_ids` 再次拉回本次请求。
     pub(crate) async fn select_tool_boundary_inputs(&self) -> Result<(), UserInputQueueError> {
         let ids = {
@@ -761,7 +755,7 @@ impl UserInputMailbox {
             super::state::promote_ids(&mut state, std::slice::from_ref(&oldest))
         };
         // 发送选择已确认，立即消费 ready；否则残留的 ready 会挡住
-        // `promote_next`，让退到 idle 的其余输入无法被队首调度接手。
+        // `promote_next`，让后续主动输入无法被调度。
         self.try_send_ready_ids(&ids, true).await
     }
 

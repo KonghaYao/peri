@@ -2,7 +2,7 @@
 //!
 //! 参考 Claude Code 的同名工具实现。SkillTool 按名称加载 skill 全文，
 //! DiscoverSkillsTool 搜索可用 skills 列表。两者都**在调用时**读取会话级 MCP
-//! skill registry 的当前投影（M8：目录不依赖 `before_agent` 时刻的旧副本），
+//! skill registry 的当前投影（M8：目录不依赖 `before_reason_catalog` 时刻的旧副本），
 //! 正文经统一 activation（`resources/read` + digest 校验）读取——**两个工具都
 //! 不触碰文件系统**（J5：技能来源只有 MCP 侧；本地三根 / 插件根 / builtin 资产
 //! 由 builtin `workspace` 实例的资源面承担）。
@@ -78,7 +78,7 @@ impl BaseTool for SkillTool {
         true
     }
 
-    /// Skill 正文是后续控制流的依据；Micro 的头尾预览会截断中间的流程规则。
+    /// Skill 正文是后续控制流的依据，头尾预览会截断中间的流程规则。
     fn context_retention(&self) -> ContextRetention {
         ContextRetention::StateBearing
     }
@@ -125,7 +125,7 @@ impl BaseTool for SkillTool {
             .as_str()
             .ok_or("SkillTool: missing required parameter 'skill_name'")?;
 
-        // M8：调用时读取会话 registry 的当前投影（不依赖 before_agent 旧副本）。
+        // M8：调用时读取会话 registry 的当前投影（不依赖 before_reason_catalog 旧副本）。
         // 未装配 ⇒ 稳定可操作的「目录不可用」错误（不泄露内部实现串）。
         let Some(registry) = self.mcp_registry.as_ref() else {
             return Err(super::skill_catalog_unavailable_message().into());

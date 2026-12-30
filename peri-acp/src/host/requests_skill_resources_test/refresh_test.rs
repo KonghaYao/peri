@@ -843,7 +843,7 @@ async fn real_publish_updates_same_turn_next_request_and_estimate() {
     out.context
         .runtime
         .middleware_chain
-        .run_after_applied_full_compact()
+        .refresh_frozen_snapshot()
         .await;
 
     let FrozenState::Present(saved) = cfg

@@ -34,7 +34,7 @@ fn frozen_assembly_mode_overrides_current_snapshot_mode() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = temp.path().join("claude");
+    let plugin_home = temp.path().join("claude");
     let global_path = temp.path().join("settings.json");
     for (current, frozen, expected, absent) in [
         ("v5", BuiltinAssemblyMode::LegacyInstances, "cron", "peri"),
@@ -49,7 +49,7 @@ fn frozen_assembly_mode_overrides_current_snapshot_mode() {
         );
         let (config, _) = super::load_merged_config_from_snapshot_with_policy(
             &cwd,
-            &claude_home,
+            &plugin_home,
             &snapshot,
             true,
             false,
@@ -62,18 +62,18 @@ fn frozen_assembly_mode_overrides_current_snapshot_mode() {
     }
 }
 
-fn install_enabled_plugin(claude_home: &Path) {
+fn install_enabled_plugin(plugin_home: &Path) {
     use crate::plugin::types::{InstallScope, InstalledPlugin, InstalledPlugins};
     use crate::plugin::PluginOrigin;
 
-    let plugin_dir = claude_home.join("plugins/cache/market/sample/1.0.0");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    let plugin_dir = plugin_home.join("plugins/cache/market/sample/1.0.0");
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin/plugin.json"),
+        plugin_dir.join(".peri-plugin/plugin.json"),
         r#"{"name":"sample","version":"1.0.0","mcpServers":{"duplicate":{"command":"frozen-global"},"unique":{"command":"frozen-plugin"}}}"#,
     )
     .unwrap();
-    std::fs::create_dir_all(claude_home.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_home.join("plugins")).unwrap();
     let installed = InstalledPlugins {
         version: 2,
         plugins: vec![InstalledPlugin {
@@ -88,21 +88,21 @@ fn install_enabled_plugin(claude_home: &Path) {
         }],
     };
     std::fs::write(
-        claude_home.join("plugins/installed_plugins.json"),
+        plugin_home.join("plugins/installed_plugins.json"),
         serde_json::to_string(&installed).unwrap(),
     )
     .unwrap();
     std::fs::write(
-        claude_home.join("settings.json"),
+        plugin_home.join("plugin-settings.json"),
         r#"{"enabledPlugins":["sample@market"]}"#,
     )
     .unwrap();
 }
 
 /// 同形安装，但插件 MCP 声明非法（严格路径必须失败，M6 关闭位下不得被解析）。
-fn poison_plugin_mcp_config(claude_home: &Path) {
-    install_enabled_plugin(claude_home);
-    let manifest = claude_home.join("plugins/cache/market/sample/1.0.0/.claude-plugin/plugin.json");
+fn poison_plugin_mcp_config(plugin_home: &Path) {
+    install_enabled_plugin(plugin_home);
+    let manifest = plugin_home.join("plugins/cache/market/sample/1.0.0/.peri-plugin/plugin.json");
     std::fs::write(
         manifest,
         r#"{"name":"sample","version":"1.0.0","mcpServers":{"broken":{"system_mcp_tools":["Read"]}}}"#,
@@ -115,8 +115,8 @@ fn deployment_can_skip_plugin_discovery_and_builtin_overlay() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = temp.path().join("claude");
-    install_enabled_plugin(&claude_home);
+    let plugin_home = temp.path().join("claude");
+    install_enabled_plugin(&plugin_home);
     let snapshot = snapshot_for(
         &cwd,
         &temp.path().join("settings.json"),
@@ -126,7 +126,7 @@ fn deployment_can_skip_plugin_discovery_and_builtin_overlay() {
     );
     let (config, plugin_sources) = super::load_merged_config_from_snapshot_with_capabilities(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &snapshot,
         false,
         false,
@@ -142,8 +142,8 @@ fn failed_session_plugin_preparation_skips_valid_plugin_mcp_servers() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = temp.path().join("claude");
-    install_enabled_plugin(&claude_home);
+    let plugin_home = temp.path().join("claude");
+    install_enabled_plugin(&plugin_home);
     let snapshot = snapshot_for(
         &cwd,
         &temp.path().join("settings.json"),
@@ -154,7 +154,7 @@ fn failed_session_plugin_preparation_skips_valid_plugin_mcp_servers() {
     let pool = crate::mcp::McpClientPool::new_pending();
     let (enabled, _) = super::load_merged_config_from_snapshot_with_capabilities(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &snapshot,
         false,
         pool.plugin_sources_available(),
@@ -169,7 +169,7 @@ fn failed_session_plugin_preparation_skips_valid_plugin_mcp_servers() {
     pool.set_plugin_source_failed(true).unwrap();
     let (degraded, sources) = super::load_merged_config_from_snapshot_with_capabilities(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &snapshot,
         false,
         pool.plugin_sources_available(),
@@ -272,20 +272,20 @@ fn snapshot_loader_freezes_files_and_environment_and_merges_plugins() {
 fn snapshot_loader_process_probe() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().join("project");
-    let claude_home = temp.path().join("claude");
+    let plugin_home = temp.path().join("claude");
     std::fs::create_dir_all(&cwd).unwrap();
-    std::fs::create_dir_all(&claude_home).unwrap();
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = temp.path().join("settings.json");
     let project_path = cwd.join(".mcp.json");
-    let plugin_dir = claude_home.join("plugins/cache/market/sample/1.0.0");
-    let plugin_data = plugin_dir.join(".claude-plugin").join("data");
+    let plugin_dir = plugin_home.join("plugins/cache/market/sample/1.0.0");
+    let plugin_data = plugin_dir.join(".peri-plugin").join("data");
     let global = serde_json::json!({
         "mcpServers": {
             "global": {
                 "command": "frozen-global",
                 "env": {
-                    "CLAUDE_PLUGIN_ROOT": plugin_dir.to_string_lossy(),
-                    "CLAUDE_PLUGIN_DATA": plugin_data.to_string_lossy()
+                    "PERI_PLUGIN_ROOT": plugin_dir.to_string_lossy(),
+                    "PERI_PLUGIN_DATA": plugin_data.to_string_lossy()
                 }
             },
             "shared": {"command": "global-shared"}
@@ -296,7 +296,7 @@ fn snapshot_loader_process_probe() {
     let project = r#"{"mcpServers":{"project":{"command":"frozen-project"},"shared":{"command":"project-shared"}}}"#;
     std::fs::write(&global_path, &global).unwrap();
     std::fs::write(&project_path, project).unwrap();
-    install_enabled_plugin(&claude_home);
+    install_enabled_plugin(&plugin_home);
     let snapshot = snapshot_for(
         &cwd,
         &global_path,
@@ -311,7 +311,7 @@ fn snapshot_loader_process_probe() {
     std::fs::write(&project_path, "invalid-project-after-snapshot").unwrap();
 
     let (config, plugin_sources) =
-        super::load_merged_config_from_snapshot(&cwd, &claude_home, &snapshot).unwrap();
+        super::load_merged_config_from_snapshot(&cwd, &plugin_home, &snapshot).unwrap();
     assert_eq!(config.mcp_cache, Some(false));
     assert_eq!(
         McpCachePolicy::from_setting(config.mcp_cache),
@@ -375,8 +375,8 @@ fn closed_plugin_face_skips_plugin_mcp_merging() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = temp.path().join("claude");
-    install_enabled_plugin(&claude_home);
+    let plugin_home = temp.path().join("claude");
+    install_enabled_plugin(&plugin_home);
     let snapshot = snapshot_for(
         &cwd,
         &temp.path().join("settings.json"),
@@ -387,7 +387,7 @@ fn closed_plugin_face_skips_plugin_mcp_merging() {
 
     let (open, open_sources) = super::load_merged_config_from_snapshot_with_capabilities(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &snapshot,
         false,
         true,
@@ -399,7 +399,7 @@ fn closed_plugin_face_skips_plugin_mcp_merging() {
 
     let (closed, closed_sources) = super::load_merged_config_from_snapshot_with_capabilities(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &snapshot,
         false,
         true,

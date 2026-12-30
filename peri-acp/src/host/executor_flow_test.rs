@@ -443,7 +443,6 @@ pub(super) async fn make_session_context_with_controller(
         thread_id: Some(session_id.into()),
         plugin_skill_roots: vec![],
         plugin_loaded: vec![],
-        hook_groups: vec![],
         cron_scheduler: None,
         mcp_pool: None,
         session_mcp_catalog: None,
@@ -473,12 +472,8 @@ pub(super) async fn make_session_context_with_controller(
         ),
         session_start_source: None,
         request_id: None,
-        allow_await_wake: false,
-        continuation_notify: None,
         user_input_mailbox: None,
-        async_result_mailbox: None,
         pending_compact: None,
-        compact_exposure: Arc::default(),
         frozen_fallback_builder: None,
     };
     execution_fixture::initialize_runtime(&mut context, Some(directory));
@@ -568,24 +563,13 @@ async fn make_session_context_with_manager(
 }
 
 /// 构造 stage 装配桥（真实 ACP 桥，与生产 host/prompt.rs 同模式：ZST
-/// ProductionChainAssembler + build_compact_hooks（测试 ctx hook_groups 为空
-/// → (None, None)）；测试无 Langfuse → bridge factory None）。
+/// ProductionChainAssembler；测试不注入遥测。
 pub(super) fn make_stage_build(ctx: &SessionContext) -> StageBuildFn {
     let ctx_for_stage = ctx.clone();
     Arc::new(move |sbr| {
-        let (compact_pre_hook, compact_post_hook) = crate::host::prompt::build_compact_hooks(
-            &ctx_for_stage.hook_groups,
-            &ctx_for_stage.cwd,
-            &ctx_for_stage.session_id,
-            &ctx_for_stage.provider_model_name,
-            None,
-            None,
-        );
         crate::host::stage_builder::build_stage_context(
             &ctx_for_stage,
             &peri_middlewares::assembly::ProductionChainAssembler, // ZST 装配器
-            compact_pre_hook,
-            compact_post_hook,
             sbr.cached_llm.as_ref(),
             sbr.frozen_session,
             sbr.event_handler,

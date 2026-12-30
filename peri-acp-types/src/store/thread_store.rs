@@ -305,12 +305,27 @@ pub struct CompactionChange {
     pub appended_messages: Vec<BaseMessage>,
 }
 
+impl CompactionChange {
+    /// An in-place summary can only replace unmodified, active original rows.
+    /// Older projection imports have no range and retain their own update rules.
+    pub fn compact_summary_id(&self) -> Option<MessageId> {
+        self.flag_updates.iter().find_map(|(id, flags)| {
+            flags
+                .projection
+                .as_ref()?
+                .compact_range
+                .as_ref()
+                .map(|_| *id)
+        })
+    }
+}
+
 // ─── MessageFlags ─────────────────────────────────────────────────────────────
 
 /// 消息标记 — Compact 用，标记代替删除
 ///
-/// - `truncated`：Micro compact 标记，LLM 请求时截断该消息输出
-/// - `excluded`：Full / Smart compact 标记，LLM 请求时跳过该消息
+/// - `truncated`：恢复旧版截断投影时使用。
+/// - `excluded`：归档原文退出有效历史，模型请求中跳过该消息。
 /// - `projection`：投影指令（v2）。None 表示旧版 flag 或未 compact。
 ///   旧 JSON（无此字段）反序列化后为 None。
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,7 +335,7 @@ pub struct MessageFlags {
     /// 投影指令（v2）。None 表示旧版 flag 或未 compact。
     /// 旧 JSON（无此字段）反序列化后为 None。
     ///
-    /// 它同时是 flags 的持久化载荷：Full Compact 归档时写入的取代关系
+    /// 它同时是 flags 的持久化载荷，保存摘要的原位信息及归档时写入的取代关系
     /// （[`MessageProjectionDirective::superseded_by`]）也经这里往来，
     /// 读取请用 [`MessageFlags::superseded_by`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,7 +350,7 @@ impl MessageFlags {
             .is_some_and(|directive| directive.recovery_only)
     }
 
-    /// 取代本条的摘要消息 id（Full Compact 归档时写入）。
+    /// 取代本条的摘要消息 id（归档时写入）。
     ///
     /// 只有 `excluded` 为真时才有意义：它是「本条被哪条摘要取代」这条事实的读取口，
     /// 供 rewind 精确判定排除是否仍有依据（[`crate::store::history::rewind_clear_excluded_ids`]）。

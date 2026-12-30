@@ -212,6 +212,13 @@ impl MessageQueue {
         Ok(pending)
     }
 
+    /// 尚未持久化的入队或在线选择都需要继续保留当前接收者。
+    #[must_use]
+    pub fn has_online_obligations(&self) -> bool {
+        self.inner.pending_enqueues.load(Ordering::SeqCst) != 0
+            || !self.inner.send_selection.lock().is_empty()
+    }
+
     /// 等待所有已受理的分离入队提交完成。
     ///
     /// Receive 在选择前缀前必须调用：否则本轮选择会漏掉刚由 hook 投递的消息，
@@ -381,6 +388,15 @@ impl MessageQueue {
             .collect())
     }
 
+    /// 核对此 thread 中指定消息的历史提交事实。查询失败不能视为未提交。
+    pub async fn history_contains(&self, id: MessageId) -> Result<bool> {
+        Ok(self
+            .inner
+            .store
+            .mq_history_contains(&self.inner.thread_id, id)
+            .await?)
+    }
+
     /// 取消一条仍在 MQ 的用户输入，返回整行原稿。
     pub async fn cancel_user_input(&self, id: &MessageId) -> Result<MqCancelOutcome> {
         Ok(self
@@ -485,12 +501,7 @@ impl MessageQueue {
                 {
                     continue;
                 }
-                item.status = match self
-                    .inner
-                    .store
-                    .mq_history_contains(&self.inner.thread_id, item.id)
-                    .await
-                {
+                item.status = match self.history_contains(item.id).await {
                     Ok(true) => MqSendStatus::HandedOff,
                     Ok(false) => MqSendStatus::NotFound,
                     Err(error) => {
@@ -534,12 +545,7 @@ impl MessageQueue {
                 }
                 None => {
                     // 先查持久历史事实，再一次性写入发送选择：锁不能跨 await。
-                    let status = match self
-                        .inner
-                        .store
-                        .mq_history_contains(&self.inner.thread_id, id)
-                        .await
-                    {
+                    let status = match self.history_contains(id).await {
                         Ok(true) => MqSendStatus::AlreadyInHistory,
                         Ok(false) => MqSendStatus::NotFound,
                         Err(error) => {
@@ -693,16 +699,25 @@ impl MessageQueue {
     // [`is_eligible_for_receive`]：未发送的用户输入留在待发送区，不能让循环
     // 认为「有可消费工作」而空转。
 
-    pub async fn has_ensure_processing(&self) -> Result<bool> {
+    /// 准入只读取当前有资格的身份。重投沿用原 ID，不靠墙钟推断接纳先后。
+    pub async fn activation_ids(&self) -> Result<Vec<MessageId>> {
         let headers = self
             .inner
             .store
             .mq_headers(&self.inner.thread_id, MqFilter::default())
             .await?;
-        let selection = self.inner.send_selection.lock().clone();
-        Ok(headers.iter().any(|header| {
-            is_header_eligible(header, &selection) && header.policy.ensures_processing()
-        }))
+        let selection = self.inner.send_selection.lock();
+        Ok(headers
+            .iter()
+            .filter(|header| {
+                is_header_eligible(header, &selection) && header.policy.ensures_processing()
+            })
+            .map(|header| header.id)
+            .collect())
+    }
+
+    pub async fn has_ensure_processing(&self) -> Result<bool> {
+        Ok(!self.activation_ids().await?.is_empty())
     }
 
     pub async fn has_required_for_run(&self, execution: &ExecutionBinding) -> Result<bool> {

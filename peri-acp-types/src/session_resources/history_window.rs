@@ -40,7 +40,7 @@ pub struct SessionHistoryWindowBounds {
     pub own_oldest: Option<MessageId>,
     /// 当前 durable tail；空会话为 `None`。
     pub own_latest: Option<HistoryCommittedTail>,
-    /// 最近一次可由现有 canonical 行重建的 Full checkpoint。
+    /// 最近一次可由现有 canonical 行重建的压缩检查点。
     pub checkpoint: Option<HistoryCheckpoint>,
     /// 冻结祖先前缀的可用性。S4 不支持 inherited 分段读取。
     pub inherited: HistoryInheritedWindow,

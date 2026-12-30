@@ -43,11 +43,7 @@ async fn dispatch_query_error_is_retried_within_budget_and_reminder_is_processed
     });
     let dispatch = crate::host::dispatch_prompt_turn(
         params,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(epoch),
         &harness.sessions,
         &harness.locks,
@@ -138,11 +134,7 @@ async fn dispatch_query_error_after_budget_requests_listener_recheck() {
     });
     let dispatch = crate::host::dispatch_prompt_turn(
         params,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(epoch),
         &harness.sessions,
         &harness.locks,
@@ -198,11 +190,10 @@ async fn dispatch_query_error_after_budget_requests_listener_recheck() {
         .pre_close_session(&harness.session_id);
 }
 
-/// P1 回归：取消后的唯一一次 armed 续跑，若 dispatch 二次查询耗尽预算，
-/// 必须把资格还给 listener；不能等用户下一次输入才消费滞留的 Defer。
+/// Stop 之后的新子任务结果也沿同一条 MQ 查询和重查路径调度。
 #[tokio::test]
 #[serial]
-async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
+async fn post_stop_query_failure_retains_new_delivery_for_listener() {
     let mut harness = ActivationHarness::new().await;
     let queue = harness
         .cfg
@@ -216,7 +207,7 @@ async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
         .unwrap()
         .activation
         .allow();
-    // 用户取消前台 prompt：epoch++、suppress、arm（与 Stop 同路径）。
+    // 用户取消前台 prompt：epoch++、suppress（与 Stop 同路径）。
     {
         let mut sessions = harness.sessions.lock().await;
         sessions.get_mut(&harness.session_id).unwrap().cancel_token =
@@ -237,17 +228,16 @@ async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
         harness.receiver.as_mut().unwrap().recv(),
     )
     .await
-    .expect("listener 必须发出 armed 续跑请求")
+    .expect("listener 必须发出 MQ 续跑请求")
     .expect("continuation channel");
-    assert!(!first.mq_steering, "armed 路径不得走 mq steering");
-    assert!(!first.pending_result);
+    assert!(!first.recovery);
     let epoch = {
         let mut sessions = harness.sessions.lock().await;
         crate::host::continuation::take_continuation_for_request(
             sessions.get_mut(&harness.session_id).unwrap(),
             &first,
         )
-        .expect("armed 请求必须消费一次性资格")
+        .expect("MQ 请求必须取得当前代次")
     };
 
     let gate = crate::host::prompt_dispatch::admission_gate::install(&format!(
@@ -260,11 +250,7 @@ async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
         "sessionId": harness.session_id,
         "message": {"role": "user", "content": []},
     });
-    let origin = crate::host::PromptOrigin::Continuation {
-        mq_steering: false,
-        pending_result: false,
-        recovery: false,
-    };
+    let origin = crate::host::PromptOrigin::Continuation { recovery: false };
     let dispatch = crate::host::dispatch_prompt_turn(
         params.clone(),
         origin,
@@ -281,28 +267,31 @@ async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
         gate.entered.notified().await;
         rename_mq_table(&db_path, "thread_mq", "thread_mq_offline").await;
         gate.release.notify_one();
-        // 恢复 armed 的 warn 发生在 request_recheck 之前：见到它即可恢复存储。
+        // 保留投递 的 warn 发生在 request_recheck 之前：见到它即可恢复存储。
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if logs_for_fault.text().contains("restored=true") {
+                if logs_for_fault
+                    .text()
+                    .contains("requesting listener recheck")
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("查询失败必须恢复 armed 资格");
+        .expect("查询失败必须保留投递 资格");
         rename_mq_table(&db_path, "thread_mq_offline", "thread_mq").await;
     };
     let (response, ()) = tokio::join!(dispatch, fault);
     assert!(response.unwrap().is_null(), "查询失败不得当作空工作完成");
     let logs = logs.text();
     assert!(
-        logs.contains("restored=true") && logs.contains("requesting listener recheck"),
-        "预算耗尽必须恢复 armed 并请求 listener 重查：{logs}"
+        logs.contains("requesting listener recheck"),
+        "预算耗尽必须保留投递 并请求 listener 重查：{logs}"
     );
 
-    // 无需用户输入：listener 重查同一 Defer，必须再次发出 armed 请求。
+    // 无需用户输入：listener 重查同一 Defer，必须再次发出 MQ 请求。
     let second = tokio::time::timeout(
         Duration::from_secs(2),
         harness.receiver.as_mut().unwrap().recv(),
@@ -310,8 +299,7 @@ async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
     .await
     .expect("恢复资格后 listener 必须自动重查")
     .expect("continuation channel");
-    assert!(!second.mq_steering);
-    assert!(!second.pending_result);
+    assert!(!second.recovery);
     let retaken = {
         let mut sessions = harness.sessions.lock().await;
         crate::host::continuation::take_continuation_for_request(
@@ -337,56 +325,6 @@ async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
     assert!(
         queue.is_empty().await.expect("test MQ len"),
         "续跑必须消费滞留的子任务结果"
-    );
-    harness
-        .cfg
-        .session_manager
-        .pre_close_session(&harness.session_id);
-}
-
-/// 恢复的 armed 资格属于当前代际：用户新 prompt 后 listener 不得再发旧代际请求。
-#[tokio::test]
-#[serial]
-async fn restored_armed_is_not_reactivated_after_new_prompt() {
-    let mut harness = ActivationHarness::new().await;
-    let queue = harness
-        .cfg
-        .session_manager
-        .v2_queue_for(&harness.session_id)
-        .unwrap();
-    harness
-        .cfg
-        .session_manager
-        .get_session(&harness.session_id)
-        .unwrap()
-        .activation
-        .suppress();
-    {
-        let mut sessions = harness.sessions.lock().await;
-        let state = sessions.get_mut(&harness.session_id).unwrap();
-        state.continuation_epoch = 3;
-        assert!(crate::host::continuation::restore_continuation_armed(
-            state, 3
-        ));
-        // 用户新 prompt：清除 armed 并递增代际。
-        state.continuation_armed = false;
-        state.continuation_epoch += 1;
-    }
-    harness.complete_child("stale-generation-child").await;
-    harness.listen();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        harness.receiver.as_mut().unwrap().try_recv().is_err(),
-        "新 prompt 后不得复活旧代际的 armed 请求"
-    );
-    assert_eq!(
-        queue
-            .query(peri_acp_types::session::MqFilter::default())
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "Defer 留在 MQ 等新 prompt 消费"
     );
     harness
         .cfg
@@ -454,22 +392,11 @@ async fn approved_schedule_runs_without_reenabling_suppressed_passive_results() 
             BaseMessage::human("approved schedule"),
         ))
         .await;
-    harness
-        .sessions
-        .lock()
-        .await
-        .get_mut(&harness.session_id)
-        .unwrap()
-        .continuation_mq_steering_pending = true;
     let params =
         json!({"sessionId": harness.session_id, "message": {"role": "user", "content": []}});
     let suppressed = crate::host::dispatch_prompt_turn(
         params.clone(),
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
         &harness.sessions,
         &harness.locks,
@@ -553,13 +480,15 @@ async fn scheduled_continuation_does_not_override_user_stop() {
             BaseMessage::human("approved schedule"),
         ))
         .await;
-    harness
+    let activation = harness
         .cfg
         .session_manager
         .get_session(&harness.session_id)
         .unwrap()
         .activation
-        .suppress();
+        .clone();
+    activation.admit(queue.activation_ids().await.unwrap().into());
+    activation.suppress();
     let thread = ThreadId::from(harness.session_id.clone());
     harness
         .cfg
@@ -568,13 +497,6 @@ async fn scheduled_continuation_does_not_override_user_stop() {
         .set_work_state(&thread, WorkState::Stopped)
         .await
         .unwrap();
-    harness
-        .sessions
-        .lock()
-        .await
-        .get_mut(&harness.session_id)
-        .unwrap()
-        .continuation_mq_steering_pending = true;
     let params =
         json!({"sessionId": harness.session_id, "message": {"role": "user", "content": []}});
     let response = crate::host::dispatch_prompt_turn(
@@ -607,4 +529,254 @@ async fn scheduled_continuation_does_not_override_user_stop() {
         .cfg
         .session_manager
         .pre_close_session(&harness.session_id);
+}
+
+#[tokio::test]
+#[serial]
+async fn long_committed_history_can_go_cold_without_disconnecting_the_inbox() {
+    use crate::host::prompt::{defer_long_context, ensure_resident_context};
+    use crate::host::ContextOwnership;
+    use peri_acp_types::interaction::{
+        ElicitationDecision, ElicitationRequest, InteractionContext, InteractionResponse,
+        TaskInteractionRef, TrustedInteractionOwner, UnansweredCause, UserInteractionBroker,
+    };
+    use peri_acp_types::store::PersistedPayload;
+    let mut harness = ActivationHarness::new().await;
+    let id = &harness.session_id;
+    let cwd = harness._directory.path().canonicalize().unwrap();
+    Arc::get_mut(&mut harness.cfg).unwrap().workspace_assembly =
+        Some(crate::host::assemble::WorkspaceAssembly {
+            startup_cwd: cwd.to_string_lossy().into_owned(),
+            bare: true,
+            drive_cron_tick: false,
+            mcp_profile: peri_middlewares::mcp::apps::McpCapabilityProfile::disabled(),
+            capabilities: Default::default(),
+        });
+    *harness.recorded.elicitation_frames.lock().unwrap() = Some(Vec::new());
+    let owner = TrustedInteractionOwner::model(
+        id.clone(),
+        peri_acp_types::session::ExecutionBinding {
+            turn_id: peri_acp_types::session::TurnId::new(),
+            attempt_id: peri_acp_types::identity::AttemptId::new(),
+        },
+    );
+    {
+        let environment = crate::host::workspace::SessionEnvironment::assemble(
+            &harness.cfg,
+            cwd.to_str().unwrap(),
+            id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let router = environment.interaction_router();
+        router
+            .register_connection("online", Arc::clone(&harness.transport))
+            .unwrap();
+        // 发起任务的模型轮已结束，后续只能按任务归属选择接收方。
+        drop(router.publish_model_turn(&harness.transport).unwrap());
+        let mut sessions = harness.sessions.lock().await;
+        let state = sessions.get_mut(id).unwrap();
+        state.interaction_gate = environment.interaction_gate();
+        state.environment = Some(environment);
+    }
+    let payload = PersistedPayload::Message(BaseMessage::human("a".repeat(300_000)));
+    let resources = harness.cfg.session_resources.as_ref();
+    resources
+        .append_history(id, std::slice::from_ref(&payload))
+        .await
+        .unwrap();
+    let (generation, structure, expected) = {
+        let history = crate::dispatch::load_active_session_payloads(&harness.cfg.controller, id)
+            .await
+            .unwrap();
+        let mut sessions = harness.sessions.lock().await;
+        let state = sessions.get_mut(id).unwrap();
+        let expected: Vec<_> = history.iter().map(PersistedPayload::id).collect();
+        state.history_payloads = history;
+        state.context_ownership = ContextOwnership::Resident;
+        (state.session_generation, state.structure_version, expected)
+    };
+    let queue = harness.cfg.session_manager.v2_queue_for(id).unwrap();
+    let pending = queue.begin_detached_enqueue();
+    defer_long_context(&harness.sessions, id, generation.wrapping_add(1), structure).await;
+    assert!(harness.sessions.lock().await[id].owns_effective_context());
+    defer_long_context(&harness.sessions, id, generation, structure.wrapping_add(1)).await;
+    assert!(harness.sessions.lock().await[id].owns_effective_context());
+    defer_long_context(&harness.sessions, id, generation, structure).await;
+    assert!(harness.sessions.lock().await[id]
+        .history_payloads
+        .is_empty());
+    assert_eq!(
+        harness.sessions.lock().await[id].context_ownership,
+        ContextOwnership::Deferred
+    );
+    let snapshot = crate::host::requests::session_lifecycle::handle_bg_tasks(
+        &json!({"sessionId": id}),
+        &harness.cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot["retained"], true,
+        "in-flight enqueue must retain the live receiver"
+    );
+    drop(pending);
+    // 从卸载后的 Session 重新取得路由，不靠测试预留的环境句柄。
+    let environment = harness.sessions.lock().await[id]
+        .environment
+        .clone()
+        .unwrap();
+    let router = environment.interaction_router();
+    let ask = || InteractionContext::Elicitation {
+        request: ElicitationRequest::Form {
+            server: "test-service".into(),
+            tool: "background_test".into(),
+            message: "Continue?".into(),
+            requested_schema: json!({
+                "type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]
+            }),
+        },
+    };
+    assert!(matches!(
+        router.request(owner.clone(), ask()).await,
+        InteractionResponse::Unanswered {
+            cause: UnansweredCause::OwnerUnmatched
+        }
+    ));
+    let response = router
+        .request_task(
+            owner,
+            ask(),
+            TaskInteractionRef::new(id.clone(), "test-task"),
+        )
+        .await;
+    assert!(matches!(
+        response,
+        InteractionResponse::Elicitation(ElicitationDecision::Cancel)
+    ));
+    let frames = harness
+        .recorded
+        .elicitation_frames
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["sessionId"], *id);
+    assert_eq!(
+        frames[0]["_meta"]["io.peri/mcpElicitation"],
+        json!({"server":"test-service","tool":"background_test"})
+    );
+    {
+        let sessions = harness.sessions.lock().await;
+        assert_eq!(sessions[id].context_ownership, ContextOwnership::Deferred);
+        assert!(sessions[id].history_payloads.is_empty());
+        assert!(!harness._mock.matched(), "回问不得发起新的模型请求");
+    }
+    queue
+        .push_async(QueuedMessage::defer(
+            MessageSource::ShellComplete,
+            BaseMessage::human("test complete"),
+        ))
+        .await;
+    assert_eq!(
+        ensure_resident_context(&harness.sessions, id, &harness.cfg.controller, resources)
+            .await
+            .unwrap(),
+        Some(generation)
+    );
+    let actual: Vec<_> = harness.sessions.lock().await[id]
+        .history_payloads
+        .iter()
+        .map(PersistedPayload::id)
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(queue.activation_ids().await.unwrap().len(), 1);
+    assert!(
+        harness.recorded.notifications().is_empty(),
+        "reload must not start a model"
+    );
+    router.retire_connection("online");
+    assert!(environment.shutdown().await);
+}
+
+#[tokio::test]
+#[serial]
+async fn independent_monitor_keeps_its_route_without_holding_the_test_report_open() {
+    use crate::host::pending_continuation::PendingContinuationProbe;
+    use peri_acp_types::tasks::{ExternalTaskOwner, ExternalTaskRegistration};
+    let harness = ActivationHarness::new().await;
+    let id = &harness.session_id;
+    let manager = &harness.cfg.session_manager;
+    let tasks = {
+        let runtime = manager.get_session(id).unwrap();
+        runtime.activation.allow();
+        let any: Arc<dyn std::any::Any + Send + Sync> = runtime.task_manager.clone();
+        any.downcast::<peri_agent::agent::async_tasks::TaskManager>()
+            .unwrap()
+    };
+    let _monitor = tasks
+        .register_external(ExternalTaskRegistration {
+            session_id: id.clone(),
+            initiator_session_id: Some(id.clone()),
+            owner_identity: "monitor-service".into(),
+            owner: ExternalTaskOwner::monitor("monitor-1"),
+            kind: BgTaskKind::Mcp,
+            summary: "keep monitoring".into(),
+            started_at: None,
+            cancel: Arc::new(|| Box::pin(async { Ok(()) })),
+            on_terminal: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        })
+        .unwrap();
+    let probe = PendingContinuationProbe::new(&harness.sessions, &harness.cfg);
+    assert!(!probe.pending_continuation(id).await);
+    let ticket = manager
+        .get_session(id)
+        .unwrap()
+        .task_manager
+        .register(BgTaskRegistration {
+            task_id: "test".into(),
+            kind: BgTaskKind::Shell,
+            summary: "run tests".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+    harness
+        .task_tickets
+        .lock()
+        .unwrap()
+        .insert("test".into(), ticket);
+    assert!(probe.pending_continuation(id).await);
+    harness
+        .complete_task("test", BgTaskKind::Shell, false)
+        .await;
+    assert!(
+        probe.pending_continuation(id).await,
+        "the test result is still in the inbox"
+    );
+    let response = crate::host::dispatch_prompt_turn(
+        json!({"sessionId": id, "message": {"role": "user", "content": []}}),
+        crate::host::PromptOrigin::Continuation { recovery: false },
+        Some(0),
+        &harness.sessions,
+        &harness.locks,
+        &harness.transport,
+        &harness.cfg,
+        &harness.sender,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["stopReason"], "end_turn");
+    assert!(
+        !probe.pending_continuation(id).await,
+        "a monitor does not block a committed report"
+    );
+    let snapshot = crate::host::requests::session_lifecycle::handle_bg_tasks(
+        &json!({"sessionId": id}),
+        &harness.cfg,
+    )
+    .unwrap();
+    assert_eq!(snapshot["unsettled"], 1);
+    assert_eq!(snapshot["retained"], true);
 }

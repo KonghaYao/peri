@@ -106,7 +106,7 @@ pub(crate) fn register_ui_entries(caps: &PeriCaps, command_registry: &CommandReg
 /// 注册进注册表）。
 ///
 /// name 投影规则（TUI/stdio 共用一条实现，不按 transport 分叉）：Level1
-/// （core/ui 域）输出末段裸名（`core:compact` → `compact`），Level2
+/// （core/ui 域）输出末段裸名（`core:rewind` → `rewind`），Level2
 /// （mcp/plugin/user 域）输出全名原样（`demo:hello`）——与 TUI 展示层
 /// `display_name` 规则一致，消费端不再自行剥前缀（display 即 lexical）。
 /// 注册表 fullname 唯一键不变（core/ui 同裸名互斥仍由 register 保证）；

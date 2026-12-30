@@ -1,36 +1,5 @@
-//! ACP server — 内部 AsyncContinuation scheduler（session-scoped, per-session coalesce）。
-//!
-//! # 背景
-//!
-//! bg subagent 的完成结果进入 SessionInbox（Defer + wake）后，session 级
-//! activation listener 把待消费工作转为 [`ContinuationRequest`]。
-//! 主 prompt 自然结束后允许内部续跑；`session/cancel` 则仅保留一次已授权的
-//! 独立 bg agent 结果续跑。dispatch 收尾再次检查队列，覆盖结束与投递竞态。
-//! scheduler 复用主 prompt 执行路径，让父 agent 消费 deferred callback。
-//!
-//! # 语义约束
-//!
-//! - **每 session coalesce**：`SessionState::continuation_armed` 由 `session/cancel`
-//!   置位（只影响当前 prompt）；bg agent（`BgTaskKind::Agent`）完成通知到达后
-//!   原子 take，只运行一次。Shell/Workflow 完成不触发。
-//! - **cancel ↔ bg callback race 兜底**：bg 完成通知可能在 cancel 置位前被
-//!   scheduler 跳过（armed=false），但其结果已 route 为 Defer/SubAgentComplete。
-//!   `session/cancel` 检查队列确有 pending SubAgentComplete Defer 时，在锁外
-//!   经 continuation sender 补发 `BgTaskKind::Agent` 请求（`notify.rs`），
-//!   保证 Defer 不会永久滞留。Shell/Workflow 不产生 SubAgentComplete Defer，
-//!   不会误触发。
-//! - **取消续跑不链式**：取消正在执行的 continuation（`continuation_in_flight`）
-//!   不置位 armed——否则形成"取消续跑 → 再续跑"的自动链式续跑。
-//! - **dispatch 前确认 Defer 仍在**：scheduler 拿锁并校验代际后，再确认队列
-//!   仍有 SubAgentComplete Defer；没有则跳过空跑（不触发无意义 LLM 调用）。
-//! - **同一执行路径**：续跑通过与用户 prompt 完全相同的 [`dispatch_prompt_turn`]
-//!   （pool 取出/归还、per-session prompt lock、run_prompt 后处理），不复制
-//!   agent execution。
-//! - **用户显式新 prompt 清除未运行的续跑**：prompt dispatch 置位前清除
-//!   `continuation_armed` 并递增 `continuation_epoch`；scheduler 在**获取
-//!   prompt lock 之后**校验代际，代际变化（新 prompt 已排队/已执行）则放弃。
-//! - **严禁**由 TUI kit bridge / `SubmitRequest::KeepGoing` 触发 agent loop：
-//!   KeepGoing 仍只能是用户按钮；本 scheduler 是唯一的内部触发方。
+//! MQ 监听和恢复协调共用调度入口。请求只是重查提示，调度权来自当前 MQ。
+//! 取得 prompt lock 后还要复核会话代次，避免已消费的消息触发空跑。
 
 use std::sync::Arc;
 
@@ -45,7 +14,6 @@ use peri_acp_types::system_reminder::{
     ReminderSource, SystemReminder, TrustedSystemReminder, TrustedSystemReminderFactory,
     SYSTEM_REMINDER_VERSION,
 };
-use peri_acp_types::tasks::BgTaskKind;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -59,116 +27,19 @@ use super::PromptLocks;
 use super::SessionState;
 use super::SharedSessions;
 
-/// 判定并**原子 take** session 的 continuation 标记（每 session coalesce）。
-///
-/// 仅当请求 kind 为 bg agent（`BgTaskKind::Agent`）且标记已置位时返回
-/// `Some(epoch)`（调用方随后运行一次续跑）；其余情况返回 `None`（跳过）。
-/// take 后标记立即清除——同一取消轮次的后续 bg 完成不会重复续跑。
-pub(crate) fn take_continuation_if_armed(
-    state: &mut SessionState,
-    kind: BgTaskKind,
-) -> Option<u64> {
-    if kind != BgTaskKind::Agent || !state.continuation_armed {
-        return None;
-    }
-    state.continuation_armed = false;
-    Some(state.continuation_epoch)
-}
-
-/// 消费 [`ContinuationRequest`]：bg cancel 续跑或 loop 后 MQ steering 续跑。
 pub(crate) fn take_continuation_for_request(
-    state: &mut SessionState,
+    state: &SessionState,
     req: &ContinuationRequest,
 ) -> Option<u64> {
-    if req.mq_steering || req.pending_result {
-        if state.continuation_in_flight {
-            // 续跑执行中：不立即调度。mq steering 保留 pending 供 dispatch 尾端
-            // 补发；Ready 结果由尾端的 pending_request 重新观察，无需额外标记。
-            if req.mq_steering {
-                state.continuation_mq_steering_pending = true;
-            }
-            return None;
-        }
-        if req.mq_steering {
-            state.continuation_mq_steering_pending = true;
-        }
-        return Some(state.continuation_epoch);
-    }
-    take_continuation_if_armed(state, req.kind)
+    (state.session_id == req.session_id
+        && !state.closing
+        && state.close_in_flight == 0
+        && !state.continuation_in_flight)
+        .then_some(state.continuation_epoch)
 }
 
-/// `session/cancel` 是否应置位 continuation 标记。
-///
-/// 取消**正在执行的 continuation**（`continuation_in_flight`）时不置位：
-/// 否则用户取消续跑后 bg Defer 再次触发 scheduler，形成"取消续跑 → 再续跑"
-/// 的自动链式续跑。被取消续跑遗留的 Defer 由后续用户 prompt 消费。
-pub(crate) fn cancel_arms_continuation(state: &SessionState) -> bool {
-    !state.continuation_in_flight
-}
-
-/// `session/cancel` 是否需要**立即**补发一次 continuation 请求（race 兜底）。
-///
-/// Race 场景：bg callback 已 route 为 Defer/SubAgentComplete（队列可见），但其
-/// continuation 通知恰在 cancel 置位前被 scheduler 跳过（armed=false 时 take
-/// 失败）。此后不会有新的 bg 完成通知，Defer 将永久滞留。cancel 检查队列确有
-/// pending SubAgentComplete Defer 时补发 `BgTaskKind::Agent` 请求（Shell/Workflow
-/// 完成不产生 SubAgentComplete Defer，不会误触发）。
-///
-/// 需要同时满足：cancel 会置位 armed（非 in_flight）且队列存在待消费的
-/// SubAgentComplete Defer。若取消的是续跑本身（in_flight），不补发。
-pub(crate) fn cancel_should_schedule_continuation(
-    state: &SessionState,
-    has_pending_subagent_defer: bool,
-) -> bool {
-    cancel_arms_continuation(state) && has_pending_subagent_defer
-}
-
-/// 续跑仍有效：用户显式新 prompt 递增 `continuation_epoch` 后，已排队但
-/// 尚未运行的续跑应中止（新 prompt 会消费已 route 的 Defer 消息）。
 pub(crate) fn continuation_still_valid(state: &SessionState, epoch: u64) -> bool {
     state.continuation_epoch == epoch
-}
-
-/// 一次续跑资格查询失败后，把被 take 消耗的 armed 还给同一代际。
-///
-/// 查询失败不等于「没有可续跑的工作」：若直接放弃，已消费的一次性资格会丢失，
-/// listener 重查时只能看到 `armed=false`，结果滞留到下一次用户输入。恢复前必须
-/// 确认代际未变（新 prompt / 再次 Stop 已使其失效）且会话未关闭、没有续跑在飞。
-pub(crate) fn restore_continuation_armed(state: &mut SessionState, epoch: u64) -> bool {
-    if !continuation_still_valid(state, epoch)
-        || state.closing
-        || state.close_in_flight > 0
-        || state.continuation_in_flight
-    {
-        return false;
-    }
-    state.continuation_armed = true;
-    true
-}
-
-/// 续跑是否真正可 dispatch：代际未变 **且** 队列中仍有待消费的
-/// SubAgentComplete Defer。两者缺一即跳过空跑——
-/// - 代际变化：用户新 prompt 已排队/已执行（Defer 由新 prompt 消费）；
-/// - 队列无 Defer：Defer 已被其他路径消费，续跑空转一次 LLM 无意义。
-pub(crate) fn continuation_dispatchable(
-    state: &SessionState,
-    epoch: u64,
-    has_pending_subagent_defer: bool,
-    has_pending_mq: bool,
-    mq_steering: bool,
-    pending_result: bool,
-    has_ready_result: bool,
-) -> bool {
-    if !continuation_still_valid(state, epoch) {
-        return false;
-    }
-    if mq_steering {
-        return has_pending_mq;
-    }
-    if pending_result {
-        return has_ready_result;
-    }
-    has_pending_subagent_defer
 }
 
 pub(crate) struct CronContinuationContext {
@@ -240,7 +111,6 @@ pub(crate) async fn run_cron_continuation_scheduler(
                             return;
                         }
                     }
-                    state.continuation_mq_steering_pending = true;
                     state.continuation_epoch
                 };
                 let result = super::dispatch_prompt_turn(
@@ -408,7 +278,7 @@ fn undeliverable_cron_reminder(
 
 /// 运行 per-session continuation scheduler（由 `run_acp_server` spawn）。
 ///
-/// 循环消费 executor `on_bg_complete` 闭包的通知；每次合格请求 spawn 一个
+/// 循环消费 MQ 和显式恢复的通知；每次合格请求 spawn 一个
 /// 续跑任务：获取该 session 的 prompt lock（与用户 prompt 同一把锁）→ 校验
 /// 代际 → 以 `continuation=true` 走 [`dispatch_prompt_turn`]。
 #[allow(clippy::too_many_arguments)]
@@ -443,30 +313,17 @@ pub(crate) async fn run_continuation_scheduler(
             allow_recovery_readmission(local, &req);
             continue;
         }
-        if req.mq_steering || req.pending_result {
-            let mq_allowed = if req.mq_steering {
-                match super::activation::mq_steering_allowed_checked(local, &req.session_id).await {
-                    Ok(allowed) => allowed,
-                    Err(error) => {
-                        // 无法判断时不能把请求当作已失效丢弃：把重查交还 listener。
-                        warn!(
-                            session_id = %req.session_id,
-                            %error,
-                            "continuation eligibility check failed; requesting listener recheck"
-                        );
-                        if let Some(queue) = local.session_manager.v2_queue_for(&req.session_id) {
-                            queue.request_recheck();
-                        }
-                        continue;
-                    }
+        match super::activation::mq_allowed_checked(local, &req.session_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                allow_recovery_readmission(local, &req);
+                continue;
+            }
+            Err(error) => {
+                warn!(session_id = %req.session_id, %error, "continuation eligibility check failed; requesting listener recheck");
+                if let Some(queue) = local.session_manager.v2_queue_for(&req.session_id) {
+                    queue.request_recheck();
                 }
-            } else {
-                true
-            };
-            let result_allowed = !req.pending_result
-                || super::activation::result_allowed(local, &req.session_id).await;
-            if !mq_allowed || !result_allowed {
-                allow_recovery_readmission(&cfg, &req);
                 continue;
             }
         }
@@ -485,8 +342,6 @@ pub(crate) async fn run_continuation_scheduler(
         };
         info!(
             session_id = %req.session_id,
-            mq_steering = req.mq_steering,
-            pending_result = req.pending_result,
             "continuation: scheduling AsyncContinuation"
         );
 
@@ -504,13 +359,11 @@ pub(crate) async fn run_continuation_scheduler(
                     return;
                 };
                 // dispatch_prompt_turn 在获取同一把 prompt lock 后校验 epoch 和
-                // SubAgentComplete Defer，避免本处预先持锁后再次获取导致死锁。
+                // MQ 身份，避免本处预先持锁后再次获取导致死锁。
                 let params = continuation_params(&session_id);
                 let result = super::dispatch_prompt_turn(
                     params,
                     super::PromptOrigin::Continuation {
-                        mq_steering: req.mq_steering,
-                        pending_result: req.pending_result,
                         recovery: req.recovery,
                     },
                     Some(epoch),

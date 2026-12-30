@@ -61,7 +61,7 @@ fn make_context() -> StageContext {
 #[tokio::test]
 async fn monitor_alert_consumption_does_not_retain_covered_receipt() {
     use peri_acp_types::monitor;
-    let mut context = make_context();
+    let context = make_context();
     let id = monitor::monitor_alert_delivery_id("monitor-webots", 1);
     let alert = monitor::monitor_alert_reminder("monitor-webots", Some("webots"), 1, Some(1))
         .expect("the monitor alert reminder fixture result is required for this assertion");
@@ -83,26 +83,7 @@ async fn monitor_alert_consumption_does_not_retain_covered_receipt() {
     .await
     .expect("the run receive fixture result is required for this assertion");
     assert_eq!(output.consumed_count, 1);
-    let mailbox = &context.session.async_result_mailbox;
-    assert_eq!(mailbox.pending_count(), 1);
-    let receipt = mailbox
-        .capture_request("attempt", "request", &[id])
-        .expect("the capture request fixture result is required for this assertion");
-    assert_eq!(
-        mailbox
-            .cover_after_commit(&receipt, None)
-            .expect("the cover after commit fixture result is required for this assertion"),
-        1
-    );
-    assert_eq!(mailbox.pending_count(), 0);
-    assert!(
-        mailbox.covered_is_empty(),
-        "a covered monitor alert must not leave a permanent receipt"
-    );
-
-    // 重投幂等由 MQ 历史保证：清空 mailbox 热态后同一身份仍是 AlreadyHandedOff。
-    context.session.async_result_mailbox =
-        Arc::new(crate::session::async_result_mailbox::AsyncResultMailbox::default());
+    assert!(context.session.transcript.read().get(id).is_some());
     let replay = context
         .session
         .queue
@@ -127,8 +108,7 @@ async fn monitor_alert_consumption_does_not_retain_covered_receipt() {
         .consumed_count,
         0
     );
-    assert_eq!(context.session.async_result_mailbox.pending_count(), 0);
-    assert!(context.session.async_result_mailbox.covered_is_empty());
+    assert_eq!(context.session.transcript.read().len(), 1);
 }
 
 /// 排空本轮发射的 `SystemReminder` 事件并计数（交付去重的可观察出口）。

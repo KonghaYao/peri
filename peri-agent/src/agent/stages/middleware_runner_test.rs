@@ -91,9 +91,9 @@ impl crate::middleware::Middleware for ReplaceAppendRecall {
         "ReplaceAppendRecall"
     }
 
-    async fn before_agent(
+    async fn before_input(
         &self,
-        state: &mut dyn hook_state::BeforeAgentState,
+        state: &mut dyn hook_state::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
         let original = state
             .messages()
@@ -102,8 +102,7 @@ impl crate::middleware::Middleware for ReplaceAppendRecall {
             .expect("the find fixture result is required for this assertion")
             .clone();
         assert!(state.replace_message(original.clone_with_content(MessageContent::text("updated"))));
-        state.add_message(BaseMessage::human(MessageContent::text("added")));
-        state.push_recall("replacement recall".to_string());
+        state.append_input_message(BaseMessage::human(MessageContent::text("added")));
         if self.fail {
             return Err(crate::error::AgentError::MiddlewareError {
                 middleware: self.name().to_string(),
@@ -122,9 +121,9 @@ impl crate::middleware::Middleware for ObserveReplacement {
         "ObserveReplacement"
     }
 
-    async fn before_agent(
+    async fn before_input(
         &self,
-        state: &mut dyn hook_state::BeforeAgentState,
+        state: &mut dyn hook_state::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
         assert_eq!(
             state
@@ -139,7 +138,7 @@ impl crate::middleware::Middleware for ObserveReplacement {
     }
 }
 
-async fn assert_before_agent_reconciles_replacement(fail: bool) {
+async fn assert_before_input_reconciles_replacement(fail: bool) {
     let mut ctx = make_context();
     let (excluded_id, original_id, original_flags) = {
         let mut transcript = ctx.session.transcript.write();
@@ -155,10 +154,10 @@ async fn assert_before_agent_reconciles_replacement(fail: bool) {
     chain.add(Box::new(ObserveReplacement(Arc::clone(&observed))));
     ctx.runtime.middleware_chain = Arc::new(chain);
 
-    let result = crate::agent::stages::middleware_runner::run_before_agent(&ctx, &[]).await;
+    let result =
+        crate::agent::stages::middleware_runner::run_before_input(&ctx, &[original_id], true).await;
     assert_eq!(result.is_err(), fail);
     assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), !fail);
-    assert_eq!(*ctx.recall_buffer.read(), vec!["replacement recall"]);
     let transcript = ctx.session.transcript.read();
     assert_eq!(
         transcript.len(),
@@ -195,13 +194,13 @@ async fn assert_before_agent_reconciles_replacement(fail: bool) {
 }
 
 #[tokio::test]
-async fn before_agent_reconciles_stable_id_replacement() {
-    assert_before_agent_reconciles_replacement(false).await;
+async fn before_input_reconciles_stable_id_replacement() {
+    assert_before_input_reconciles_replacement(false).await;
 }
 
 #[tokio::test]
-async fn before_agent_reconciles_stable_id_replacement_after_error() {
-    assert_before_agent_reconciles_replacement(true).await;
+async fn before_input_reconciles_stable_id_replacement_after_error() {
+    assert_before_input_reconciles_replacement(true).await;
 }
 
 struct PrepareInput {
@@ -218,6 +217,7 @@ impl crate::middleware::Middleware for PrepareInput {
         &self,
         state: &mut dyn hook_state::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
+        assert_eq!(state.messages().len(), 1, "本批准备不得持有历史消息");
         let id = state
             .input_message_ids()
             .expect("the input message ids fixture result is required for this assertion")[0];
@@ -246,10 +246,13 @@ impl crate::middleware::Middleware for ObservePreparedInput {
         "ObservePreparedInput"
     }
 
-    async fn before_agent(
+    async fn before_input(
         &self,
-        state: &mut dyn hook_state::BeforeAgentState,
+        state: &mut dyn hook_state::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
+        if !state.is_first() {
+            return Ok(());
+        }
         assert_eq!(
             state.messages()[0].content(),
             "prepared",
@@ -273,7 +276,7 @@ async fn test_before_input_preserves_initial_order_without_reinitializing_later_
         .transcript
         .write()
         .append(BaseMessage::human("first"));
-    crate::agent::stages::middleware_runner::run_before_agent(&ctx, &[first])
+    crate::agent::stages::middleware_runner::run_before_input(&ctx, &[first], true)
         .await
         .expect("the run before agent fixture result is required for this assertion");
     let later = ctx
@@ -281,10 +284,10 @@ async fn test_before_input_preserves_initial_order_without_reinitializing_later_
         .transcript
         .write()
         .append(BaseMessage::human("later"));
-    crate::agent::stages::middleware_runner::run_before_input(&ctx, &[later])
+    crate::agent::stages::middleware_runner::run_before_input(&ctx, &[later], false)
         .await
         .expect("the run before input fixture result is required for this assertion");
-    crate::agent::stages::middleware_runner::run_before_input(&ctx, &[])
+    crate::agent::stages::middleware_runner::run_before_input(&ctx, &[], false)
         .await
         .expect("the run before input fixture result is required for this assertion");
     assert_eq!(
@@ -315,7 +318,7 @@ async fn test_before_input_reconciles_replacement_after_error() {
         .transcript
         .write()
         .append(BaseMessage::human("original"));
-    let error = crate::agent::stages::middleware_runner::run_before_input(&ctx, &[id])
+    let error = crate::agent::stages::middleware_runner::run_before_input(&ctx, &[id], false)
         .await
         .unwrap_err();
     assert!(
@@ -335,7 +338,7 @@ async fn test_before_input_reconciles_replacement_after_error() {
     );
 }
 
-// ─── 启动闸门（before_react_start）──────────────────────────────────────────
+// ─── 启动闸门（ensure_ready）──────────────────────────────────────────
 
 /// 静态 MCP bridge 测试桩（名称与 `McpToolBridge` 同形）。
 struct StartupStubTool {
@@ -416,97 +419,34 @@ impl crate::middleware::Middleware for StageStartupTools {
         "StartupStager"
     }
 
-    async fn before_react_start(
+    fn system_mcp(&self) -> Option<&dyn hook_state::SystemMcp> {
+        Some(self)
+    }
+}
+#[async_trait::async_trait]
+impl hook_state::SystemMcp for StageStartupTools {
+    async fn ensure_ready(
         &self,
         state: &mut dyn hook_state::StartupState,
     ) -> crate::error::AgentResult<()> {
         state.stage_startup_tools(self.0.clone())
-    }
-}
-
-struct ObserveUncommittedCatalog(
-    Arc<crate::session::tool_catalog::SessionToolCatalog>,
-    Arc<std::sync::atomic::AtomicBool>,
-);
-
-#[async_trait::async_trait]
-impl crate::middleware::Middleware for ObserveUncommittedCatalog {
-    fn name(&self) -> &str {
-        "ObserveUncommittedCatalog"
-    }
-
-    async fn before_react_start(
-        &self,
-        _state: &mut dyn hook_state::StartupState,
-    ) -> crate::error::AgentResult<()> {
-        assert!(
-            !self.0.snapshot().tools.contains_key("mcp__system__lookup"),
-            "整条闸门链成功之前不得提交目录"
-        );
-        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-struct SecondStartupStager(StartupToolUpdate);
-
-#[async_trait::async_trait]
-impl crate::middleware::Middleware for SecondStartupStager {
-    fn name(&self) -> &str {
-        "SecondStartupStager"
-    }
-
-    async fn before_react_start(
-        &self,
-        state: &mut dyn hook_state::StartupState,
-    ) -> crate::error::AgentResult<()> {
-        state.stage_startup_tools(self.0.clone())
-    }
-}
-
-struct FailStartupGate;
-
-#[async_trait::async_trait]
-impl crate::middleware::Middleware for FailStartupGate {
-    fn name(&self) -> &str {
-        "FailStartupGate"
-    }
-
-    async fn before_react_start(
-        &self,
-        _state: &mut dyn hook_state::StartupState,
-    ) -> crate::error::AgentResult<()> {
-        Err(crate::error::AgentError::MiddlewareError {
-            middleware: self.name().to_string(),
-            reason: "gate failed after staging".to_string(),
-        })
     }
 }
 
 #[tokio::test]
-async fn startup_gate_commits_staged_candidate_to_static_base_only() {
+async fn startup_gate_populates_catalog_and_working_map_before_compact() {
     let mut ctx = make_context();
     let catalog = startup_catalog_with_core();
     ctx.runtime.tool_catalog = Arc::clone(&catalog);
     let (_, update) = startup_candidate(true);
-    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut chain = crate::middleware::MiddlewareChain::new();
     chain.add(Box::new(StageStartupTools(update)));
-    chain.add(Box::new(ObserveUncommittedCatalog(
-        Arc::clone(&catalog),
-        Arc::clone(&observed),
-    )));
     ctx.runtime.middleware_chain = Arc::new(chain);
-    let working_before = working_tool_names(&ctx);
 
-    crate::agent::stages::middleware_runner::run_before_react_start(&ctx)
+    crate::agent::stages::middleware_runner::ensure_system_mcp(&ctx)
         .await
-        .expect("the run before react start fixture result is required for this assertion");
+        .expect("the system MCP fixture must be ready");
 
-    assert!(
-        observed.load(std::sync::atomic::Ordering::SeqCst),
-        "闸门必须按链序走完全部 middleware"
-    );
     let snapshot = catalog.snapshot();
     assert!(
         snapshot
@@ -516,37 +456,7 @@ async fn startup_gate_commits_staged_candidate_to_static_base_only() {
         "准入候选必须直接出现在目录的模型可见工具中"
     );
     assert!(snapshot.tools.contains_key("Read"), "非 MCP 工具不被覆盖");
-    assert_eq!(
-        working_tool_names(&ctx),
-        working_before,
-        "startup 提交只更新 static base，working map 留给 Reason boundary 的 refresh/swap"
-    );
-}
-
-#[tokio::test]
-async fn startup_gate_discards_candidate_when_a_later_middleware_fails() {
-    let mut ctx = make_context();
-    let catalog = startup_catalog_with_core();
-    ctx.runtime.tool_catalog = Arc::clone(&catalog);
-    let before = catalog.snapshot();
-    let (_, update) = startup_candidate(true);
-    let mut chain = crate::middleware::MiddlewareChain::new();
-    chain.add(Box::new(StageStartupTools(update)));
-    chain.add(Box::new(FailStartupGate));
-    ctx.runtime.middleware_chain = Arc::new(chain);
-
-    let error = crate::agent::stages::middleware_runner::run_before_react_start(&ctx)
-        .await
-        .unwrap_err();
-
-    assert!(
-        matches!(error, crate::error::AgentError::MiddlewareError { middleware, reason }
-            if middleware == "FailStartupGate" && reason == "gate failed after staging")
-    );
-    assert!(
-        Arc::ptr_eq(&before, &catalog.snapshot()),
-        "闸门链失败时候选必须整体丢弃，不提交部分目录"
-    );
+    assert!(working_tool_names(&ctx).contains(&"mcp__system__lookup".to_owned()));
 }
 
 #[tokio::test]
@@ -559,16 +469,16 @@ async fn startup_gate_rejects_second_staging_with_owner_attribution() {
     let (_, second) = startup_candidate(true);
     let mut chain = crate::middleware::MiddlewareChain::new();
     chain.add(Box::new(StageStartupTools(first)));
-    chain.add(Box::new(SecondStartupStager(second)));
+    chain.add(Box::new(StageStartupTools(second)));
     ctx.runtime.middleware_chain = Arc::new(chain);
 
-    let error = crate::agent::stages::middleware_runner::run_before_react_start(&ctx)
+    let error = crate::agent::stages::middleware_runner::ensure_system_mcp(&ctx)
         .await
         .unwrap_err();
 
     assert!(
         matches!(error, crate::error::AgentError::MiddlewareError { middleware, reason }
-            if middleware == "SecondStartupStager" && reason.contains("拒绝重复登记")),
+            if middleware == "McpMiddleware" && reason.contains("重复")),
         "重复登记必须归属到实际登记的 middleware"
     );
     assert!(Arc::ptr_eq(&before, &catalog.snapshot()));
@@ -590,13 +500,13 @@ async fn startup_gate_commit_failure_is_attributed_to_staging_middleware() {
     chain.add(Box::new(StageStartupTools(update)));
     ctx.runtime.middleware_chain = Arc::new(chain);
 
-    let error = crate::agent::stages::middleware_runner::run_before_react_start(&ctx)
+    let error = crate::agent::stages::middleware_runner::ensure_system_mcp(&ctx)
         .await
         .unwrap_err();
 
     match error {
         crate::error::AgentError::MiddlewareError { middleware, reason } => {
-            assert_eq!(middleware, "StartupStager");
+            assert_eq!(middleware, "McpMiddleware");
             assert!(
                 reason.contains("工具目录发布被拒绝") && reason.contains("mcp__system__lookup"),
                 "文案必须给出安全且可定位的失败类别，实际为：{reason}"
@@ -618,9 +528,9 @@ async fn startup_gate_without_candidate_leaves_catalog_and_working_map() {
     ctx.runtime.middleware_chain = Arc::new(chain);
     let working_before = working_tool_names(&ctx);
 
-    crate::agent::stages::middleware_runner::run_before_react_start(&ctx)
+    crate::agent::stages::middleware_runner::ensure_system_mcp(&ctx)
         .await
-        .expect("the run before react start fixture result is required for this assertion");
+        .expect("the system MCP fixture must be ready");
 
     assert!(Arc::ptr_eq(&before, &catalog.snapshot()));
     assert_eq!(working_tool_names(&ctx), working_before);
@@ -670,12 +580,12 @@ async fn startup_catalog_update_reaches_first_reason_tool_list() {
         .transcript
         .write()
         .append(BaseMessage::human(MessageContent::text("question")));
-    crate::agent::stages::middleware_runner::run_before_react_start(&ctx)
+    crate::agent::stages::middleware_runner::ensure_system_mcp(&ctx)
         .await
-        .expect("the run before react start fixture result is required for this assertion");
+        .expect("the system MCP fixture must be ready");
     assert!(
-        !ctx.runtime.tools.read().contains_key("mcp__system__lookup"),
-        "闸门提交阶段不先动 working map"
+        ctx.runtime.tools.read().contains_key("mcp__system__lookup"),
+        "首个 Compact 应看到启动闸门发布的必需工具"
     );
 
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -708,7 +618,7 @@ async fn startup_catalog_update_reaches_first_reason_tool_list() {
     );
 }
 
-struct InterruptStartupGate;
+struct InterruptStartupGate(StartupToolUpdate);
 
 #[async_trait::async_trait]
 impl crate::middleware::Middleware for InterruptStartupGate {
@@ -716,10 +626,17 @@ impl crate::middleware::Middleware for InterruptStartupGate {
         "InterruptStartupGate"
     }
 
-    async fn before_react_start(
+    fn system_mcp(&self) -> Option<&dyn hook_state::SystemMcp> {
+        Some(self)
+    }
+}
+#[async_trait::async_trait]
+impl hook_state::SystemMcp for InterruptStartupGate {
+    async fn ensure_ready(
         &self,
-        _state: &mut dyn hook_state::StartupState,
+        state: &mut dyn hook_state::StartupState,
     ) -> crate::error::AgentResult<()> {
+        state.stage_startup_tools(self.0.clone())?;
         Err(crate::error::AgentError::Interrupted)
     }
 }
@@ -732,11 +649,10 @@ async fn startup_gate_interrupted_is_propagated_without_commit() {
     let before = catalog.snapshot();
     let (_, update) = startup_candidate(true);
     let mut chain = crate::middleware::MiddlewareChain::new();
-    chain.add(Box::new(StageStartupTools(update)));
-    chain.add(Box::new(InterruptStartupGate));
+    chain.add(Box::new(InterruptStartupGate(update)));
     ctx.runtime.middleware_chain = Arc::new(chain);
 
-    let error = crate::agent::stages::middleware_runner::run_before_react_start(&ctx)
+    let error = crate::agent::stages::middleware_runner::ensure_system_mcp(&ctx)
         .await
         .unwrap_err();
 
@@ -798,6 +714,7 @@ async fn bound_approval_without_turn_returns_typed_unavailable_per_call() {
         &invocation,
         &calls,
         &std::collections::HashMap::new(),
+        &mut std::collections::HashMap::new(),
     )
     .await;
 
@@ -839,15 +756,20 @@ async fn bound_approval_without_turn_runs_rules_for_attributed_app_entry() {
         fn name(&self) -> &str {
             "attribution-recorder"
         }
-        async fn before_tool(
+        async fn before_tools_batch(
             &self,
             state: &mut dyn hook_state::BeforeToolState,
-            tool_call: &crate::agent::react::ToolCall,
-        ) -> crate::error::AgentResult<crate::agent::react::ToolCall> {
-            self.seen
-                .lock()
-                .push((state.interaction_attribution(), state.current_step()));
-            Ok(tool_call.clone())
+            calls: &[crate::agent::react::ToolCall],
+        ) -> Vec<crate::error::AgentResult<crate::agent::react::ToolCall>> {
+            calls
+                .iter()
+                .map(|tool_call| {
+                    self.seen
+                        .lock()
+                        .push((state.interaction_attribution(), state.current_step()));
+                    Ok(tool_call.clone())
+                })
+                .collect()
         }
     }
 
@@ -881,6 +803,7 @@ async fn bound_approval_without_turn_runs_rules_for_attributed_app_entry() {
         &invocation,
         &calls,
         &std::collections::HashMap::new(),
+        &mut std::collections::HashMap::new(),
     )
     .await;
 

@@ -26,9 +26,7 @@ pub(super) const OMITTED_SUMMARY_RESERVE_BYTES: usize = 512;
 
 /// AtMentionMiddleware — 解析用户消息中的 @path 提及，注入 Workspace 读取结果
 ///
-/// 挂在 `before_input`：首批输入由 `run_before_agent` 的交错调用覆盖，同 loop
-/// 的中途批次（steering / SDK 追加）由后续 `before_input` 覆盖。只消费
-/// `input_message_ids`，不扫描历史最后一条 Human 充当新输入；空批次不注入。
+/// 只处理本批用户输入，空批次不扫描历史。
 ///
 /// 经会话 Workspace 的 `workspace/readMention` 读取内容，将调用和结果追加到 state。
 ///
@@ -73,9 +71,6 @@ impl Middleware for AtMentionMiddleware {
         peri_acp_types::meta_harness::ChainSlot::AtMention.name()
     }
 
-    /// 输入准备（`before_input`）：首批由 `run_before_agent` 按链序交错调用本钩子
-    /// 覆盖，同 loop 的中途批次（steering / SDK 追加）由 `run_before_input` 覆盖——
-    /// 只实现一次即两条路径都生效，不会对首批重复注入。
     async fn before_input(&self, state: &mut dyn hook_state::BeforeInputState) -> AgentResult<()> {
         self.prepare_batch(state).await
     }

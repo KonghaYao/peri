@@ -69,7 +69,7 @@ fn cache_only_files_are_merged_without_changing_builtin_overlay() {
     let directory = tempfile::tempdir().unwrap();
     let global_path = directory.path().join("settings.json");
     let project_path = directory.path().join(".mcp.json");
-    let claude_home = directory.path().join("claude");
+    let plugin_home = directory.path().join("claude");
     for global in [true, false] {
         for project in [true, false] {
             std::fs::write(
@@ -84,7 +84,7 @@ fn cache_only_files_are_merged_without_changing_builtin_overlay() {
             .unwrap();
             let (config, _) = super::load_merged_config_full_with_paths(
                 directory.path(),
-                &claude_home,
+                &plugin_home,
                 &global_path,
                 &super::super::builtin::BuiltinInjectionPolicy::all(),
             )

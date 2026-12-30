@@ -31,12 +31,10 @@ pub const DEFAULT_PENDING_MAX_ITEMS: usize = 1024;
 /// 待持久化积压默认上限（字节，按 canonical payload 编码长度估算）。
 pub const DEFAULT_PENDING_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-// Shared history-commit outcome: callers retain this signal when a cancellable
-// commit owns the transcript. State 2 records a completed commit; the counter only
-// advances for a committed Full Compact, so each Full publication is observable even
-// within one turn. An ordinary atomic exchange restores its previous state.
+// Callers retain the outcome when a cancellable commit owns the transcript.
+// An ordinary atomic exchange restores the previous state.
 #[derive(Debug, Clone, Default)]
-pub struct CompactionCommitState(pub(super) Arc<AtomicU8>, Arc<std::sync::atomic::AtomicU64>);
+pub struct CompactionCommitState(pub(super) Arc<AtomicU8>);
 
 impl CompactionCommitState {
     #[must_use]
@@ -57,17 +55,31 @@ impl CompactionCommitState {
         self.0.store(state, Ordering::SeqCst);
     }
 
-    /// 同一 turn 可以发布多次 Full；依次递增可区分本次发布与早前成功。
-    #[must_use]
-    pub(crate) fn full_generation(&self) -> u64 {
-        self.1.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn mark_committed(&self, full: bool) {
+    pub(super) fn mark_committed(&self) {
         self.0.store(2, Ordering::SeqCst);
-        if full {
-            self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Owned handles for a single history transaction. The old view stays
+/// readable while the backend commits. A dropped future leaves the shared
+/// marker pending so the caller cannot publish a stale copy on cancellation.
+struct CompactionWrite {
+    store: Arc<dyn SessionResources>,
+    thread_id: ThreadId,
+    state: CompactionCommitState,
+    previous: u8,
+}
+
+impl CompactionWrite {
+    async fn persist(&self, change: &crate::thread::CompactionChange) -> anyhow::Result<()> {
+        if let Err(error) = self.store.apply_compaction(&self.thread_id, change).await {
+            if error.effect() == peri_acp_types::session_resources::MutationOutcome::NotApplied {
+                self.state.restore(self.previous);
+            }
+            tracing::error!(%error, uncertain = self.state.is_uncertain(), "compact commit failed");
+            return Err(error.into());
         }
+        Ok(())
     }
 }
 
@@ -104,14 +116,6 @@ pub enum PersistOp {
     Shutdown,
 }
 
-// 文件私有枚举：`Activate(BaseMessage)` 仅在低频 full-compact 提交时使用，保持按值传递以避免额外的堆分配。
-#[allow(clippy::large_enum_variant)]
-enum Publication {
-    Ordinary,
-    Reserve,
-    Activate(BaseMessage),
-}
-
 // ─── MessageTranscript ────────────────────────────────────────────────────────
 
 /// 会话消息权威存储（v2）
@@ -135,11 +139,11 @@ pub struct MessageTranscript {
     pub(super) persist_handle: Option<tokio::task::AbortHandle>,
     /// 持久化目标 thread id
     pub(super) thread_id: Option<ThreadId>,
-    /// 当前执行期间是否已提交 Full Compact。
+    /// 当前执行期间是否已提交异步压缩。
     ///
-    /// 此标记不持久化；executor 用它区分 Full Compact 的合法可见快照和
+    /// 此标记不持久化；executor 用它区分异步压缩的合法可见快照和
     /// 取消后可能不完整的临时 transcript。
-    pub(super) full_compaction_committed: bool,
+    pub(super) async_compaction_committed: bool,
     pub(super) compaction_commit_state: CompactionCommitState,
     /// 会话资源门面引用（保留 Arc 让资源在 transcript 存活期间不被释放，
     /// spawned writer task 持有独立 clone）——compact 生命周期等**需要确认结果**的
@@ -194,7 +198,7 @@ impl MessageTranscript {
             persist_tx: None,
             persist_handle: None,
             thread_id: None,
-            full_compaction_committed: false,
+            async_compaction_committed: false,
             compaction_commit_state: CompactionCommitState::default(),
             session_resources: None,
             budget: None,
@@ -219,7 +223,7 @@ impl MessageTranscript {
     /// 装载主 Agent 已持久化的历史，保持为可压缩的自有消息。
     ///
     /// 与 [`Self::with_ancestor_payloads`] 不同，此路径不移动 `ancestor_len`；普通
-    /// session 的跨 turn 历史仍属于当前 Agent，Full Compact 必须能够排除它。
+    /// 跨 turn 历史属于当前 Agent，只有安全且已解除保护的自有区间可被摘要替换。
     #[must_use]
     pub fn with_own_payloads(mut self, payloads: Vec<PersistedPayload>) -> Self {
         for payload in payloads {
@@ -267,7 +271,7 @@ impl MessageTranscript {
 
     /// 热态当前**有效**（未排除）的 canonical 载荷快照。
     ///
-    /// 只覆盖热 transcript 里仍然有效的条目：Full Compact 提交成功后，被排除的 own
+    /// 只覆盖热 transcript 里仍然有效的条目：异步压缩提交成功后，被排除的 own
     /// 历史已经释放，不再出现在这里。需要**完整历史**（含已排除正文）时必须读存储，
     /// 走 [`SessionResources::load_session_history`]，不从热态导出。
     #[must_use]
@@ -390,23 +394,23 @@ impl MessageTranscript {
         self.compaction_commit_state.clone()
     }
 
-    /// 当前执行期间是否已提交 Full Compact。
+    /// 当前执行期间是否已提交异步压缩。
     #[must_use]
-    pub fn full_compaction_committed(&self) -> bool {
-        self.full_compaction_committed
+    pub fn async_compaction_committed(&self) -> bool {
+        self.async_compaction_committed
     }
 
-    /// 标记 Full Compact 已成功写入持久化存储和内存 transcript。
-    pub fn mark_full_compaction_committed(&mut self) {
-        self.full_compaction_committed = true;
+    /// 标记异步压缩已成功写入持久化存储和内存 transcript。
+    pub fn mark_async_compaction_committed(&mut self) {
+        self.async_compaction_committed = true;
     }
 
-    /// 每轮执行开始时清空「本轮已提交 Full Compact」标记。
+    /// 每轮执行开始时清空「本轮已提交异步压缩」标记。
     ///
-    /// 该标记是**每轮**事实而不是会话历史：`mark_full_compaction_committed` 之后若不复位，
-    /// 后续普通 append 会被 Host 误当成新的 Full 提交，从而每轮多读一次 storage bounds。
-    pub fn reset_full_compaction_committed(&mut self) {
-        self.full_compaction_committed = false;
+    /// 该标记是**每轮**事实而不是会话历史：`mark_async_compaction_committed` 之后若不复位，
+    /// 后续普通 append 会被 Host 误当成新的异步压缩提交，从而每轮多读一次 storage bounds。
+    pub fn reset_async_compaction_committed(&mut self) {
+        self.async_compaction_committed = false;
     }
 
     /// 按 id 获取条目（O(1)）
@@ -560,7 +564,7 @@ impl MessageTranscript {
         allowed
     }
 
-    /// 设置 truncated 标记（Micro compact）
+    /// 设置旧版投影使用的 truncated 标记。
     pub fn set_truncated(&mut self, id: MessageId, value: bool) {
         if !self.can_update_own_flags(id) {
             return;
@@ -571,7 +575,7 @@ impl MessageTranscript {
         self.persist_flags(id, flags);
     }
 
-    /// 设置 excluded 标记（Full / Smart compact）
+    /// 设置归档排除标记。
     pub fn set_excluded(&mut self, id: MessageId, value: bool) {
         if !self.can_update_own_flags(id) {
             return;
@@ -582,10 +586,10 @@ impl MessageTranscript {
         self.persist_flags(id, flags);
     }
 
-    /// 设置 projection directive（Micro compact）
+    /// 记录旧版投影的渲染指令。
     ///
-    /// 与 `set_truncated` 配合使用：Micro compact 完成后，将 planner 生成的
-    /// per-message directive 持久化到 flags，避免后续每 turn 重新规划。
+    /// 历史预览指令随消息的 flags 持久化，恢复请求时按记录渲染。
+    /// 该方法只适用于需要截断的渲染指令。
     /// 设置 projection 的同时也会设置 truncated=true。
     pub fn set_flags_projection(&mut self, id: MessageId, directive: MessageProjectionDirective) {
         if !self.can_update_own_flags(id) {
@@ -631,91 +635,73 @@ impl MessageTranscript {
         &mut self,
         lifecycle: crate::thread::CompactionChange,
     ) -> anyhow::Result<()> {
-        self.publish_compaction(lifecycle, Publication::Ordinary, false)
-            .await
+        let write = self.begin_compaction(&lifecycle)?;
+        self.flush_persistence().await?;
+        write.persist(&lifecycle).await?;
+        self.finish_compaction(&lifecycle)
     }
 
-    /// 提交一次 Full Compact 生命周期；仅这类提交递增 Full 发布代次。
-    pub(crate) async fn commit_full_compaction_lifecycle(
-        &mut self,
-        lifecycle: crate::thread::CompactionChange,
-    ) -> anyhow::Result<()> {
-        self.publish_compaction(lifecycle, Publication::Ordinary, true)
-            .await
-    }
-
-    pub(crate) fn supports_compact_slots(&self) -> bool {
-        self.session_resources
-            .as_ref()
-            .is_some_and(|store| store.compact_slots().is_some())
-    }
-
-    pub(crate) async fn reserve_compact_slot(&mut self, id: MessageId) -> anyhow::Result<()> {
-        anyhow::ensure!(self.supports_compact_slots(), "compact slots unavailable");
-        let change = crate::thread::CompactionChange {
-            appended_messages: vec![BaseMessage::human("").with_message_id(id)],
-            flag_updates: vec![(id, peri_acp_types::session_resources::compact_slot_flags())],
+    /// Validate the candidate against the live prefix *after* the writer has
+    /// drained earlier appends. Never swap the live transcript for an empty
+    /// one across an await. A concurrent tail append must survive publication.
+    pub(crate) async fn commit_async_compaction_lifecycle<T>(
+        shared: &parking_lot::RwLock<Self>,
+        prepare: impl FnOnce(&Self) -> crate::error::AgentResult<(crate::thread::CompactionChange, T)>,
+    ) -> crate::error::AgentResult<T> {
+        let tx = shared.read().persist_tx_handle();
+        if let Some(tx) = tx {
+            if let Err(error) = Self::flush_via_tx(&tx).await {
+                shared.read().compaction_commit_state.mark_pending();
+                return Err(error.into());
+            }
+        }
+        let (write, lifecycle, prefix, output) = {
+            let mut current = shared.write();
+            let (lifecycle, output) = prepare(&current)?;
+            if current.session_resources.is_none() && current.thread_id.is_none() {
+                current.apply_volatile_compaction(&lifecycle);
+                current.mark_async_compaction_committed();
+                return Ok(output);
+            }
+            let write = current.begin_compaction(&lifecycle)?;
+            (write, lifecycle, current.compact_prefix(), output)
         };
-        self.publish_compaction(change, Publication::Reserve, false)
-            .await
+        write.persist(&lifecycle).await?;
+        let mut current = shared.write();
+        if current.compact_prefix() != prefix || current.has_staged() {
+            current.compaction_commit_state.mark_pending();
+            return Err(
+                anyhow!("history changed during compact commit; reload the session").into(),
+            );
+        }
+        current.finish_compaction(&lifecycle)?;
+        current.mark_async_compaction_committed();
+        Ok(output)
     }
 
-    /// 仅恢复内存中的 excluded 占位；预约时的存储行已存在，不得重复写库。
-    ///
-    /// 跨 turn 重建 transcript 后，发布仍在途的后台摘要前调用。`position`
-    /// 由调用方按预约时的活跃前缀边界计算。
-    pub(crate) fn restore_compact_slot(
-        &mut self,
-        id: MessageId,
-        position: usize,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.supports_compact_slots(), "compact slots unavailable");
-        anyhow::ensure!(
-            self.staged.is_none(),
-            "cannot restore compact slot with staged data"
-        );
-        anyhow::ensure!(
-            position >= self.ancestor_len && position <= self.entries.len(),
-            "compact slot position outside own transcript region"
-        );
-        anyhow::ensure!(
-            !self.id_index.contains_key(&id),
-            "compact slot already present"
-        );
-        let message = BaseMessage::human("").with_message_id(id);
-        self.entries
-            .insert(position, TranscriptEntry::Message(message));
-        for (index, entry) in self.entries.iter().enumerate().skip(position) {
+    fn apply_volatile_compaction(&mut self, lifecycle: &crate::thread::CompactionChange) {
+        // Volatile sessions have no other copy of the originals. Keep them
+        // excluded in history instead of shrinking the archived payloads.
+        let tail = lifecycle.flag_updates.iter().find_map(|(_, flags)| {
+            let id = flags.projection.as_ref()?.compact_range.as_ref()?.source?.1;
+            self.id_index.get(&id).copied()
+        });
+        self.apply_compaction_lifecycle_memory(lifecycle);
+        if let Some(tail) = tail {
+            // Retain the originals *before* their substitute so a rewind
+            // through an original can restore the complete prefix.
+            self.entries[tail + 1..].rotate_right(1);
+        }
+        for (index, entry) in self.entries.iter().enumerate().skip(self.ancestor_len) {
             self.id_index.insert(entry.id(), index);
         }
-        self.flags
-            .insert(id, peri_acp_types::session_resources::compact_slot_flags());
-        self.bump_view_revision();
-        Ok(())
+        self.compaction_commit_state.mark_committed();
     }
 
-    pub(crate) async fn activate_compact_slot(
-        &mut self,
-        summary: BaseMessage,
-        change: crate::thread::CompactionChange,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.supports_compact_slots()
-                && self.can_update_own_flags(summary.id())
-                && self.flags(summary.id())
-                    == peri_acp_types::session_resources::compact_slot_flags(),
-            "invalid compact reservation"
-        );
-        self.publish_compaction(change, Publication::Activate(summary), true)
-            .await
-    }
-
-    async fn publish_compaction(
-        &mut self,
-        lifecycle: crate::thread::CompactionChange,
-        publication: Publication,
-        full: bool,
-    ) -> anyhow::Result<()> {
+    fn begin_compaction(
+        &self,
+        lifecycle: &crate::thread::CompactionChange,
+    ) -> anyhow::Result<CompactionWrite> {
         if self.compaction_commit_state.is_uncertain() {
             return Err(anyhow!(
                 "compact persistence outcome is unknown; reload the session"
@@ -756,41 +742,21 @@ impl MessageTranscript {
         )
         .map_err(|error| anyhow!("compact lifecycle rejected: {error}"))?;
 
-        // Both awaits can be cancelled, or report an error after durable effects. Only
-        // applying the acknowledged lifecycle to memory makes this snapshot safe again.
-        //
-        // 顺序固定：先 flush 既有积压，再提交一次完整 compaction 行为（摘要、flags、
-        // 计数与缓存视图同一事务），成功后才改内存。失败/未证明时保留磁盘事实并让
-        // 热态保持失效（`is_uncertain`），不把内存视图推进到磁盘前面。
-        let previous_state = self.compaction_commit_state.0.load(Ordering::SeqCst);
+        let previous = self.compaction_commit_state.0.load(Ordering::SeqCst);
         self.compaction_commit_state.mark_pending();
-        self.flush_persistence().await?;
-        let result = match &publication {
-            Publication::Activate(summary) => {
-                store
-                    .compact_slots()
-                    .ok_or_else(|| anyhow!("compact slot support disappeared"))?
-                    .activate(&thread_id, summary, &lifecycle)
-                    .await
-            }
-            _ => store.apply_compaction(&thread_id, &lifecycle).await,
-        };
-        if let Err(error) = result {
-            if error.effect() == peri_acp_types::session_resources::MutationOutcome::NotApplied {
-                self.compaction_commit_state.restore(previous_state);
-            }
-            tracing::error!(%error, uncertain = self.compaction_commit_state.is_uncertain(), "compact commit failed");
-            return Err(error.into());
-        }
-        if let Publication::Activate(ref summary) = publication {
-            self.replace_by_id(summary.clone());
-        }
-        self.apply_compaction_lifecycle_memory(&lifecycle);
-        if matches!(publication, Publication::Reserve) {
-            // Reservation does not change either audience's view or count as an applied Full.
-            self.compaction_commit_state.restore(previous_state);
-            return Ok(());
-        }
+        Ok(CompactionWrite {
+            store,
+            thread_id,
+            previous,
+            state: self.compaction_commit_state.clone(),
+        })
+    }
+
+    fn finish_compaction(
+        &mut self,
+        lifecycle: &crate::thread::CompactionChange,
+    ) -> anyhow::Result<()> {
+        self.apply_compaction_lifecycle_memory(lifecycle);
         // 收缩夹在「内存标记已应用」与 `mark_committed` 之间：上一行的 store 调用已是
         // 本次 compaction 的 durable commit 点（失败在前直接返回），此刻释放被排除条目
         // 的原文不会让内存领先于磁盘事实；反过来先释放再提交则相反——提交失败时原文
@@ -799,6 +765,14 @@ impl MessageTranscript {
         let memory_before =
             crate::session::memory_probe::observations_enabled().then(|| self.memory_snapshot());
         self.shrink_after_committed_compaction();
+        history::restore_compact_order(
+            &mut self.entries[self.ancestor_len..],
+            &self.flags,
+            TranscriptEntry::id,
+        )?;
+        for (index, entry) in self.entries.iter().enumerate().skip(self.ancestor_len) {
+            self.id_index.insert(entry.id(), index);
+        }
         if let Some(before) = memory_before {
             crate::session::memory_probe::log_transcript_shrink(
                 "full_commit_shrink",
@@ -807,17 +781,17 @@ impl MessageTranscript {
                 &self.memory_snapshot(),
             );
         }
-        self.compaction_commit_state.mark_committed(full);
+        self.compaction_commit_state.mark_committed();
 
         Ok(())
     }
 
     /// 释放被已提交 compact 排除的 own 条目，连同其 id 索引与 flags。
     ///
-    /// 只由 [`Self::publish_compaction`] 在 store 确认提交后调用。祖先区
+    /// 只由 [`Self::finish_compaction`] 在 store 确认提交后调用。祖先区
     /// （`entries[..ancestor_len]`）的语义与容量由父会话/冻结继承决定，这里整体不动；
     /// `staged`、持久化句柄与配置字段同样保持原样。System 条目即使带 `excluded` 也保留：
-    /// 各类 compact 的 flag 采集都不排除它们（Full 见 `compact_v2/full.rs`），这里不为
+    /// 各类 compact 的 flag 采集都不排除它们，这里不为
     /// 「删除会话身份/协议载体」背书。剩余条目按原顺序重建三个容器，旧容量随之释放。
     pub(super) fn shrink_after_committed_compaction(&mut self) {
         if self.ancestor_len >= self.entries.len() {
@@ -915,7 +889,7 @@ impl MessageTranscript {
             persist_tx: self.persist_tx.take(),
             persist_handle: self.persist_handle.take(),
             thread_id: self.thread_id.take(),
-            full_compaction_committed: self.full_compaction_committed,
+            async_compaction_committed: self.async_compaction_committed,
             compaction_commit_state: self.compaction_commit_state.clone(),
             session_resources: self.session_resources.take(),
             budget: self.budget.take(),

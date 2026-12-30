@@ -1,4 +1,4 @@
-//! 执行预留、attempt 生命周期、停止、idle 唤醒与领取标记。
+//! 执行预留、attempt 生命周期、停止与领取标记。
 
 use peri_acp_types::event_v2::StateEvent;
 use peri_acp_types::messages::MessageId;
@@ -24,6 +24,13 @@ impl UserInputMailbox {
             .records
             .iter()
             .any(|record| record.direct_prompt && state.ready.contains(&record.input_id));
+        // Reuse the passive choice only when a separate activation has
+        // already been admitted. Finishing an attempt cannot promote it.
+        for record in &mut state.records {
+            if record.passive && record.state == UserInputState::Queued {
+                record.boundary_attempt = Some(ticket.clone());
+            }
+        }
         state.active = Some(ActiveRun {
             ticket: ticket.clone(),
             cancel: None,
@@ -77,6 +84,13 @@ impl UserInputMailbox {
                 return None;
             }
             let ticket = crate::session::user_input_mailbox::state::new_ticket();
+            // Reuse the passive choice only when a separate activation has
+            // already been admitted. Finishing an attempt cannot promote it.
+            for record in &mut state.records {
+                if record.passive && record.state == UserInputState::Queued {
+                    record.boundary_attempt = Some(ticket.clone());
+                }
+            }
             state.active = Some(ActiveRun {
                 ticket: ticket.clone(),
                 cancel: Some(cancel),
@@ -227,7 +241,6 @@ impl UserInputMailbox {
             let active = state.active.take().expect("已核对执行身份");
             state.model_request_in_flight = false;
             state.revision += 1;
-            state.suspended = false;
             let outcome = active.outcome.unwrap_or(fallback);
             if !state.valid {
                 return;
@@ -278,7 +291,6 @@ impl UserInputMailbox {
             state.model_request_in_flight = false;
             state.revision += 1;
             state.paused = true;
-            state.suspended = false;
             for record in &mut state.records {
                 if record.state == UserInputState::Dispatching {
                     record.state = UserInputState::Queued;
@@ -329,7 +341,6 @@ impl UserInputMailbox {
                 }
             }
             state.paused = true;
-            state.suspended = false;
             state.model_request_in_flight = false;
             let cancel = state.active.as_mut().and_then(|active| {
                 active.reason = InterruptReason::Stop;
@@ -361,7 +372,6 @@ impl UserInputMailbox {
         }
         state.valid = false;
         state.paused = true;
-        state.suspended = false;
         state.active = None;
         state.ready.clear();
         for record in &mut state.records {
@@ -373,12 +383,12 @@ impl UserInputMailbox {
         state.revision += 1;
     }
 
-    /// idle 边界与 enqueue 共用同一把锁，覆盖输入在挂起前后到达的两种顺序。
+    /// Test harness: simulate an explicit request to release the next prompt.
+    #[cfg(test)]
     pub(crate) async fn enter_idle(&self) {
         let ready = {
             let mut state = self.state.lock();
-            state.suspended = true;
-            match self.wake_suspended_locked(&mut state) {
+            match self.select_test_prompt_locked(&mut state) {
                 true => crate::session::user_input_mailbox::state::ready_ids(&state),
                 false => Vec::new(),
             }
@@ -391,18 +401,14 @@ impl UserInputMailbox {
         self.publish(snapshot);
     }
 
-    pub(crate) fn leave_idle(&self) {
-        self.state.lock().suspended = false;
-    }
-
-    pub(super) fn wake_suspended_locked(
+    #[cfg(test)]
+    fn select_test_prompt_locked(
         &self,
         state: &mut crate::session::user_input_mailbox::MailboxState,
     ) -> bool {
         // 迟到的 idle 不能恢复 Stop、立即发送收尾或已经取消的旧 attempt。
         if !state.valid
             || state.paused
-            || !state.suspended
             || !state.active.as_ref().is_some_and(|active| {
                 active.reason == InterruptReason::None
                     && active
@@ -419,8 +425,6 @@ impl UserInputMailbox {
         {
             return false;
         }
-        // 交接即占用本次 idle，后续 enqueue 不能在 Receive 开始前追加第二条。
-        state.suspended = false;
         true
     }
 

@@ -1,9 +1,9 @@
 use super::{
-    async_trait, middleware_runner, receive_functions, tempfile, work_fixture, AgentState, Arc,
+    async_trait, middleware_runner, receive_functions, tempfile, work_fixture, Arc,
     AtMentionMiddleware, AtomicUsize, BaseMessage, FrozenContext, HashMap, MessageSource,
     MiddlewareChain, Ordering, Path, QueuedMessage, ReceiveInput, Session, StageContext,
-    WorkspaceFileReader, WorkspaceMentionContent, WorkspaceReadError, MAX_BATCH_MENTION_BYTES,
-    MAX_BATCH_MENTION_ITEMS, MAX_MENTION_CONTENT_BYTES,
+    TestAgentState, WorkspaceFileReader, WorkspaceMentionContent, WorkspaceReadError,
+    MAX_BATCH_MENTION_BYTES, MAX_BATCH_MENTION_ITEMS, MAX_MENTION_CONTENT_BYTES,
 };
 use peri_agent::middleware::Middleware as _;
 
@@ -117,7 +117,7 @@ pub(super) async fn no_mentions_no_injection() {
         input.clone(),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
     assert_eq!(ctx.session.transcript.read().len(), 1);
@@ -135,7 +135,7 @@ pub(super) async fn mention_uses_workspace_content_even_with_different_host_file
         input.clone(),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -168,7 +168,7 @@ pub(super) async fn unavailable_workspace_never_reads_host_file() {
         input.clone(),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -181,7 +181,7 @@ pub(super) async fn unavailable_workspace_never_reads_host_file() {
 #[tokio::test]
 pub(super) async fn adapter_without_batch_identity_never_scans_history() {
     let mw = AtMentionMiddleware::new(reader(&[("old.txt", "历史内容不应被注入")]));
-    let mut state = AgentState::default();
+    let mut state = TestAgentState::default();
     state.add_message(BaseMessage::human("旧输入 @old.txt"));
     mw.before_input(&mut state).await.unwrap();
     assert_eq!(state.messages().len(), 1);
@@ -199,7 +199,7 @@ pub(super) async fn range_mention_records_tool_name_line_range_and_prefix() {
         input.clone(),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -227,7 +227,7 @@ pub(super) async fn oversized_single_line_is_byte_budgeted_with_explicit_notice(
         input.clone(),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -259,7 +259,7 @@ pub(super) async fn oversized_multiline_content_reports_resume_line() {
         input.clone(),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -299,7 +299,7 @@ pub(super) async fn batch_budget_stops_reads_and_reports_not_loaded() {
         input.clone(),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -362,7 +362,7 @@ pub(super) async fn batch_item_limit_counts_across_inputs() {
         ));
     }
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -397,7 +397,7 @@ pub(super) async fn long_path_is_omitted_without_workspace_read() {
         BaseMessage::human(format!("@\"{path}\"")),
     ));
     let ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &ids)
+    middleware_runner::run_before_input(&ctx, &ids, true)
         .await
         .unwrap();
 
@@ -425,7 +425,7 @@ pub(super) async fn mid_loop_batch_prepares_only_new_inputs() {
         first.clone(),
     ));
     let first_ids = receive(&ctx).await;
-    middleware_runner::run_before_agent(&ctx, &first_ids)
+    middleware_runner::run_before_input(&ctx, &first_ids, true)
         .await
         .unwrap();
     assert_eq!(reads.load(Ordering::SeqCst), 1);
@@ -447,7 +447,7 @@ pub(super) async fn mid_loop_batch_prepares_only_new_inputs() {
     // 本批身份交给 `run_before_input`（此处直接构造该批次，同一生产入口）。
     let steering = BaseMessage::human("再补一份 @steered.txt");
     ctx.session.transcript.write().append(steering.clone());
-    middleware_runner::run_before_input(&ctx, &[steering.id()])
+    middleware_runner::run_before_input(&ctx, &[steering.id()], false)
         .await
         .unwrap();
 
@@ -476,7 +476,7 @@ pub(super) async fn mid_loop_batch_prepares_only_new_inputs() {
         // 纯工具续跑（空批次）不再注入。
         messages.len()
     };
-    middleware_runner::run_before_input(&ctx, &[])
+    middleware_runner::run_before_input(&ctx, &[], false)
         .await
         .unwrap();
     assert_eq!(
@@ -526,7 +526,7 @@ pub(super) async fn mention_batch_reads_first_input_without_replaying_history() 
     })
     .await
     .unwrap();
-    middleware_runner::run_before_agent(&ctx, &received.input_message_ids)
+    middleware_runner::run_before_input(&ctx, &received.input_message_ids, true)
         .await
         .unwrap();
     let transcript = ctx.session.transcript.read();
@@ -564,7 +564,7 @@ pub(super) async fn explicit_empty_batch_does_not_read_history() {
         "old.txt", "not read",
     )]))));
     ctx.runtime.middleware_chain = Arc::new(chain);
-    middleware_runner::run_before_agent(&ctx, &[])
+    middleware_runner::run_before_input(&ctx, &[], true)
         .await
         .unwrap();
     let transcript = ctx.session.transcript.read();

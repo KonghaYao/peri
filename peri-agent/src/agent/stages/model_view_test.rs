@@ -166,7 +166,7 @@ async fn test_run_reason_renders_model_view_once_per_execution() {
     assert_eq!(
         ctx.model_view.render_count(),
         1,
-        "准备检查、before_model 复检与请求快照必须复用同一份视图"
+        "准备检查、before_reason_catalog 复检与请求快照必须复用同一份视图"
     );
     assert!(
         !ctx.model_view.is_cached(),
@@ -222,7 +222,7 @@ async fn test_compact_check_and_reason_reuse_same_view() {
     assert!(!ctx.model_view.is_cached(), "请求快照取出后必须释放缓存槽");
 }
 
-/// 验收：`before_model` 之后 transcript 增长时，复检必须看到新内容并报告增长。
+/// 验收：`before_reason_catalog` 之后 transcript 增长时，复检必须看到新内容并报告增长。
 #[test]
 fn test_refresh_reports_growth_after_transcript_append() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-growth");
@@ -337,14 +337,9 @@ impl Model for SummarySlotProbe {
     }
 }
 
-/// 验收：真实 Full Compact 链路上，摘要请求期间缓存槽必须为空。
-///
-/// Full 会在 `compact_v2` 内独立构造整份历史视图作为摘要请求。若 Compact 检查填充的
-/// 槽一直留到 Reason 才释放，整个摘要请求期间就多驻留一份历史正文。这里断言两件事：
-/// 摘要模型被调用时槽已空，以及 Compact 前槽内那份正文已经被释放（弱引用探针），
-/// 且释放没有引入额外渲染。
+/// 超窗时先释放请求视图，异步生成期间只保留选定的消息。
 #[tokio::test]
-async fn test_full_compact_summary_request_holds_no_cached_view() {
+async fn test_async_compact_summary_request_holds_no_cached_view() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-full-compact");
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
     // Full 提交走持久化事务：绑定内存会话资源夹具。
@@ -368,11 +363,11 @@ async fn test_full_compact_summary_request_holds_no_cached_view() {
         .build();
     assert!(probe.scope.set(Arc::clone(&ctx.model_view)).is_ok());
 
-    // 长历史 + 窄预算：Micro 计划为空且预算超过 Full 阈值 → 本轮直接 Full。
+    // 仅已完成的历史可选。
     ctx.session
         .transcript
         .write()
-        .append(human(&"x".repeat(4_000)));
+        .append(BaseMessage::ai("x".repeat(4_000)));
 
     // 预置同版本缓存，只保留弱引用：该正文是否已释放由探针见证。
     let capabilities = ctx.runtime.llm.provider_capabilities();
@@ -392,13 +387,14 @@ async fn test_full_compact_summary_request_holds_no_cached_view() {
         has_tool_calls: false,
     })
     .await
-    .expect("Full Compact 应成功提交");
-
-    assert!(output.compacted, "本轮应实际执行压缩");
+    .unwrap_err();
+    assert!(matches!(output, crate::error::AgentError::CompactPending));
+    let mut done = ctx.compact.pending_compact.completion().unwrap();
+    let _ = done.changed().await;
     assert_eq!(
         probe.calls.load(Ordering::SeqCst),
         1,
-        "单次 Full 只发一次摘要请求"
+        "一次压缩只发一次摘要请求"
     );
     assert_eq!(
         probe
@@ -461,7 +457,7 @@ async fn test_compact_skip_keeps_cached_view_for_reason() {
     assert!(!ctx.model_view.is_cached(), "取快照后仍须释放缓存槽");
 }
 
-/// `before_model` 固定失败的中间件（锁定 hook 错误返回路径的清理）。
+/// `before_reason_catalog` 固定失败的中间件（锁定 hook 错误返回路径的清理）。
 struct FailingBeforeModel;
 
 #[async_trait]
@@ -470,9 +466,9 @@ impl crate::middleware::Middleware for FailingBeforeModel {
         "failing-before-model"
     }
 
-    async fn before_model(
+    async fn before_reason_catalog(
         &self,
-        _state: &mut dyn crate::middleware::capabilities::BeforeModelState,
+        _state: &mut dyn crate::middleware::capabilities::CatalogState,
     ) -> crate::error::AgentResult<()> {
         Err(crate::error::AgentError::MiddlewareError {
             middleware: "failing-before-model".to_string(),
@@ -481,11 +477,11 @@ impl crate::middleware::Middleware for FailingBeforeModel {
     }
 }
 
-/// 验收：`before_model` 失败返回时，缓存槽不得留整份正文。
+/// 验收：`before_reason_catalog` 失败返回时，缓存槽不得留整份正文。
 ///
 /// 该返回点在取快照（原先唯一显式 `release` 的位置）之前，靠入口作用域守卫清理。
 #[tokio::test]
-async fn test_run_reason_releases_view_when_before_model_hook_fails() {
+async fn test_run_reason_releases_view_when_before_reason_catalog_hook_fails() {
     let cwd: Arc<str> = Arc::from("/tmp/model-view-hook-error");
     let session = Session::new(cwd, FrozenContext::builder().build(), None);
     let mut chain = crate::middleware::MiddlewareChain::new();
@@ -501,7 +497,7 @@ async fn test_run_reason_releases_view_when_before_model_hook_fails() {
         has_tool_calls: false,
     })
     .await
-    .expect_err("before_model 失败必须终止 Reason");
+    .expect_err("before_reason_catalog 失败必须终止 Reason");
 
     assert!(
         matches!(
@@ -557,180 +553,26 @@ async fn test_run_reason_releases_view_when_preparation_is_cancelled() {
     );
 }
 
-/// 验收：Micro 判定但未落地（空计划未达 Full 阈值）时缓存保留，Reason 仍复用。
-///
-/// 这类路径 transcript 修订号不变，属 OPT-03 的「无变化范围内只构建一次」范围：
-/// 只有确实要构造 Full 摘要视图才允许放弃缓存。
-#[tokio::test]
-async fn test_micro_not_applied_keeps_cached_view_for_reason() {
-    let cwd: Arc<str> = Arc::from("/tmp/model-view-micro-not-applied");
-    let session = Session::new(cwd, FrozenContext::builder().build(), None);
-    let turn = session.start_attempt();
-    // 1_000 token 估算 / 1_200 窗口 ≈ 83%：越过 Micro 阈值，仍在 Full 阈值以下
-    let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
-        .with_context_budget(ContextBudget::new(1_200))
-        .with_compact_config(CompactConfig::default())
-        .build();
-    ctx.session
-        .transcript
-        .write()
-        .append(human(&"x".repeat(4_000)));
-
-    ctx.model_view.reset();
-    let output = crate::agent::stages::compact::run_compact(CompactInput {
-        context: ctx.clone(),
-        has_tool_calls: false,
-    })
-    .await
-    .expect("Compact 阶段不得失败");
-
-    assert!(!output.compacted, "空计划未达 Full 阈值：本轮不得产生变更");
-    assert_eq!(ctx.model_view.render_count(), 1, "Compact 检查渲染一次");
-    assert!(
-        ctx.model_view.is_cached(),
-        "未落地的 Micro 路径必须保留缓存槽：没有第二份正文需要让位"
-    );
-
-    let _ = crate::agent::stages::reason::run_reason(ReasonInput {
-        context: ctx.clone(),
-        has_tool_calls: false,
-    })
-    .await;
-
-    assert_eq!(
-        ctx.model_view.render_count(),
-        1,
-        "无变化路径上 Compact 检查 + Reason 快照合计只应渲染一次"
-    );
-}
-
-/// 验收：Shadow mode（不应用任何变更）同样保留缓存，不因 Compact 检查多渲染一次。
-#[tokio::test]
-async fn test_shadow_mode_keeps_cached_view_for_reason() {
-    let cwd: Arc<str> = Arc::from("/tmp/model-view-shadow-mode");
-    let session = Session::new(cwd, FrozenContext::builder().build(), None);
-    let turn = session.start_attempt();
-    // 高压预算（超过 Full 阈值）：shadow 仍然只估算、不应用，也不得触发 Full 摘要
-    let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
-        .with_context_budget(ContextBudget::new(1_000))
-        .with_compact_config(CompactConfig {
-            shadow_mode_enabled: true,
-            ..Default::default()
-        })
-        .build();
-    ctx.session
-        .transcript
-        .write()
-        .append(human(&"x".repeat(4_000)));
-
-    ctx.model_view.reset();
-    let output = crate::agent::stages::compact::run_compact(CompactInput {
-        context: ctx.clone(),
-        has_tool_calls: false,
-    })
-    .await
-    .expect("Compact 阶段不得失败");
-
-    assert!(!output.compacted, "shadow mode 不得应用任何变更");
-    assert_eq!(ctx.model_view.render_count(), 1, "Compact 检查渲染一次");
-    assert!(
-        ctx.model_view.is_cached(),
-        "shadow 路径不构造摘要视图，缓存必须保留"
-    );
-
-    let _ = crate::agent::stages::reason::run_reason(ReasonInput {
-        context: ctx.clone(),
-        has_tool_calls: false,
-    })
-    .await;
-
-    assert_eq!(
-        ctx.model_view.render_count(),
-        1,
-        "shadow 路径上 Compact 检查 + Reason 快照合计只应渲染一次"
-    );
-}
-
-// ─── T21：保护集合变化必须使模型视图缓存失效 ────────────────────────────────────
-
-/// [T21] canonical 修订不变、只有 Ready→InFlight→Covered 切换时，模型视图
-/// 仍然必须反映新的保护集合：未覆盖事实始终在请求中，Covered 后立即消失。
+/// Receipt metadata belongs to the committed reply. A cached request cannot
+/// confirm processing or cause the input to be injected a second time.
 #[test]
-fn async_result_view_cache_tracks_protected_state_without_transcript_change() {
-    use crate::messages::MessageId;
-    use crate::session::async_result_mailbox::AsyncResultMailbox;
-    use peri_acp_types::session::MessageSource;
-    use peri_acp_types::system_reminder::{
-        ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,
-        ReminderSource, SystemReminder, TrustedSystemReminderFactory, SYSTEM_REMINDER_VERSION,
-    };
-
+fn request_receipt_tracks_a_single_committed_projection() {
     let scope = ModelViewScope::default();
     let mut transcript = MessageTranscript::new();
-    transcript.append(human("background task started"));
+    let id = transcript.append(human("terminal"));
     let caps = ProviderCapabilities::anthropic();
+    let request = scope.view(&transcript, &caps).unwrap();
+    let receipt = transcript.request_receipt(&request).unwrap();
+    let same_request = scope.view(&transcript, &caps).unwrap();
+    assert!(Arc::ptr_eq(&request, &same_request));
+    assert!(transcript.compact_protected_ids().contains(&id));
 
-    let mailbox = AsyncResultMailbox::new("session-t21", "thread-t21");
-    let id = MessageId::new();
-    let terminal = TrustedSystemReminderFactory::for_producer()
-        .construct(SystemReminder {
-            version: SYSTEM_REMINDER_VERSION,
-            category: ReminderCategory::Task,
-            source: ReminderSource("shell".into()),
-            kind: "terminal".into(),
-            severity: ReminderSeverity::Info,
-            delivery: ReminderDelivery::Configurable,
-            audiences: ReminderAudiences(vec![ReminderAudience::Model]),
-            body: "task shell-T21 finished with exit_code: 0".into(),
-            summary: None,
-            metadata: serde_json::json!({"task_id": "shell-T21"}),
-        })
-        .expect("the construct fixture result is required for this assertion");
-    mailbox
-        .accept(id, &terminal, MessageSource::ShellComplete)
-        .expect("the accept fixture result is required for this assertion");
-    mailbox
-        .mark_canonical_ready(id, &terminal, MessageSource::ShellComplete, Some(1))
-        .expect("the mark canonical ready fixture result is required for this assertion");
-
-    // 前提：transcript 本身不变，变更只发生在 mailbox。
-    let ready = scope
-        .view_with_protected(&transcript, &caps, &mailbox.protected_snapshot())
-        .expect("Ready 视图");
-    assert_eq!(scope.render_count(), 1);
-    assert!(ready
-        .iter()
-        .any(|message| message.content().contains("shell-T21")));
-
-    let receipt = mailbox
-        .capture_request("attempt-t21", "request-t21", &[id])
-        .expect("请求必须记录 receipt");
-    let inflight = scope
-        .view_with_protected(&transcript, &caps, &mailbox.protected_snapshot())
-        .expect("InFlight 视图");
-    assert_eq!(
-        scope.render_count(),
-        2,
-        "保护版本变化必须使缓存失效，不能复用 Ready 视图"
-    );
-    assert!(
-        inflight
-            .iter()
-            .any(|message| message.content().contains("shell-T21")),
-        "请求进行中仍必须携带未提交的终态事实"
-    );
-
-    mailbox
-        .cover_after_commit(&receipt, None)
-        .expect("the cover after commit fixture result is required for this assertion");
-    let covered = scope
-        .view_with_protected(&transcript, &caps, &mailbox.protected_snapshot())
-        .expect("Covered 视图");
-    assert_eq!(scope.render_count(), 3);
-    assert!(
-        !covered
-            .iter()
-            .any(|message| message.content().contains("shell-T21")),
-        "Covered 后不再重复投影该提醒"
-    );
+    let mut answer = BaseMessage::ai("processed");
+    receipt.bind(&mut answer);
+    transcript.append(answer);
+    let next = scope.view(&transcript, &caps).unwrap();
+    assert_eq!(scope.render_count(), 2);
+    assert_eq!(next.iter().filter(|m| m.id() == id).count(), 1);
+    assert!(matches!(&next[1], BaseMessage::Ai { used_inputs, .. } if used_inputs.is_empty()));
+    assert!(!transcript.compact_protected_ids().contains(&id));
 }

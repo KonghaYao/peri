@@ -743,7 +743,6 @@ fn terminal_settlement_must_not_block_the_only_runtime_worker() {
 /// 重试成功后同一结果才结算并落库。
 #[tokio::test]
 async fn awaited_settlement_retries_a_failed_commit_before_acknowledging() {
-    use crate::session::async_result_mailbox::AsyncResultMailbox;
     use crate::session::test_resources::TestSession;
     use peri_acp_types::session::MessageSource;
     use peri_acp_types::system_reminder::TrustedSystemReminder;
@@ -788,18 +787,13 @@ async fn awaited_settlement_retries_a_failed_commit_before_acknowledging() {
     }
 
     let session = TestSession::open().await;
-    let mailbox = Arc::new(AsyncResultMailbox::new("session", "thread"));
     let route = Arc::new(FirstCommitReadOnly {
-        failing:
-            crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue_with_mailbox(
-                MessageQueue::bind(session.read_only_resources().await, session.thread_id()),
-                Arc::clone(&mailbox),
-            ),
-        writable:
-            crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue_with_mailbox(
-                session.queue(),
-                Arc::clone(&mailbox),
-            ),
+        failing: crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(
+            MessageQueue::bind(session.read_only_resources().await, session.thread_id()),
+        ),
+        writable: crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(
+            session.queue(),
+        ),
         attempts: AtomicUsize::new(0),
     });
     let delivery = crate::session::bg_complete::task_bg_complete_callback(route.clone());

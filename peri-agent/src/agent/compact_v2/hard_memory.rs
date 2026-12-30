@@ -1,7 +1,7 @@
 //! Compact 硬记忆：由 Harness 在软摘要生成后从运行时注册表读取。
 //!
 //! 软记忆是 LLM 摘要，硬记忆是 Harness 生成的结构化运行时状态。两者在
-//! Full Compact 提交时追加为两条独立的 Human 消息，保证 id 来自真实注册表、
+//! 旧版 Full Compact 提交时追加为两条独立的 Human 消息，保证 id 来自真实注册表、
 //! 不消耗摘要模型的输出预算。
 
 use std::fmt::Write as _;
@@ -26,8 +26,8 @@ const LEGACY_HARD_MEMORY_HEADER_PREFIX: &str =
 
 /// 判断一段消息正文是否是 Harness 生成的硬记忆。
 ///
-/// 再次 Full 时旧硬记忆会作为普通历史存档，但不得进入新的摘要请求：
-/// 它由本次快照重新生成，旧 id/status 只会占用摘要预算并诱导模型复述。
+/// 旧版硬记忆保存的是采样时的运行状态，恢复请求时结合当前目录核对。
+/// 旧任务的 id 和状态只代表当时的观察结果。
 #[must_use]
 pub fn is_hard_memory_content(content: &str) -> bool {
     content.lines().next().is_some_and(|first| {
@@ -753,8 +753,8 @@ impl HardMemoryGoal {
     }
 }
 
-/// 运行时硬记忆来源；Full Compact 在软摘要生成后调用 [`Self::snapshot`]，
-/// 以捕获摘要请求期间发生的任务终态变化。
+/// 运行时硬记忆来源。旧快照的恢复逻辑需要区分运行时事实与模型摘要。
+/// 调用方按需通过 [`Self::snapshot`] 捕获当前状态。
 pub trait HardMemorySource: Send + Sync {
     fn snapshot(&self) -> HardMemorySnapshot;
 }

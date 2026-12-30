@@ -108,7 +108,7 @@ pub const META_KEY_PLUGIN: &str = "io.peri/plugin";
 pub const META_KEY_DIGEST: &str = "io.peri/digest";
 /// The existing instruction read route must distinguish failures from absence.
 /// The provider echoes this on the existing resources after verification.
-/// 仅带验证标记的 Full 刷新允许以显式缺失替代正文。
+/// 仅带验证标记的摘要发布后的刷新允许以显式缺失替代正文。
 pub const META_KEY_SECTION_ABSENT: &str = "io.peri/sectionAbsent";
 pub const META_KEY_VERIFY_PROJECT_INSTRUCTIONS: &str = "io.peri/verifyProjectInstructions";
 /// Agent 定义的 frontmatter JSON 对象（W5 冻结；逐字不改写，仅供宿主目录

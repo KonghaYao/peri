@@ -38,8 +38,6 @@ use peri_acp_types::command::PromptStopReason;
 use peri_acp_types::session::ExecutionFailure;
 use std::fmt::{self, Debug, Formatter};
 
-use crate::agent::state::AgentState;
-
 mod collect;
 mod event_pump;
 mod intercept;

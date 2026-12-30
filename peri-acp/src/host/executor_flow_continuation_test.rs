@@ -490,7 +490,7 @@ async fn test_continuation_skips_empty_prompt_push() {
         .v2_message_queue
         .clone();
     assert!(
-        queue.drain_all_async().await.is_empty(),
+        queue.snapshot().await.expect("continuation MQ").is_empty(),
         "continuation 不得向 v2 queue 写入空 human prompt"
     );
 
@@ -530,30 +530,26 @@ async fn test_continuation_skips_empty_prompt_push() {
             .map(|failure| failure.public_message.clone())
     );
 
-    // Assert 2：keepgoing 必须 push 一条空 Prompt——这是唯一的唤醒信号
-    // （Receive 消费计数 >0 才推进 Compact/Reason，ARC-KEEPGOING-001）。
-    // 空 human 由 stages 跳过转录（append_messages_to_transcript 跳过空
-    // Prompt），不产生空用户气泡、不写入空 human 历史。
-    let drained = sm
-        .get_session(session_id)
-        .expect("session 应存在")
-        .v2_message_queue
-        .clone()
-        .drain_all_async()
-        .await;
-    assert_eq!(drained.len(), 1, "keepgoing 应 push 一条空 Prompt 唤醒信号");
+    // keepgoing 仍须接纳一条空 Prompt。Stop 发生在 Receive 之前，
+    // 取消本次发送选择，但保留 MQ 正文；按原始快照和激活资格分别核验。
+    let pending = queue.snapshot().await.expect("keepgoing MQ");
+    assert_eq!(pending.len(), 1, "keepgoing 应 push 一条空 Prompt 唤醒信号");
+    assert!(
+        queue.activation_ids().await.expect("activation").is_empty(),
+        "Stop 后不得自动重跑该 Prompt"
+    );
     assert_eq!(
-        drained[0].kind,
+        pending[0].kind,
         peri_acp_types::session::MessageKind::Prompt,
         "keepgoing 唤醒信号应为 Prompt kind"
     );
     assert_eq!(
-        drained[0].source,
+        pending[0].source,
         peri_acp_types::session::MessageSource::UserInput,
         "keepgoing 唤醒信号应归属 UserInput"
     );
     assert!(
-        drained[0]
+        pending[0]
             .message()
             .expect("keepgoing 唤醒信号应为 BaseMessage payload")
             .content()

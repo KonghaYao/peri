@@ -93,6 +93,16 @@ pub async fn dispatch_tools(
     catalog: &Arc<SessionToolCatalogSnapshot>,
     cancel: &CancellationToken,
 ) -> AgentResult<DispatchOutcome> {
+    dispatch_with_receipt(ctx, reasoning, catalog, cancel, None).await
+}
+
+pub(crate) async fn dispatch_with_receipt(
+    ctx: &StageContext,
+    reasoning: &Reasoning,
+    catalog: &Arc<SessionToolCatalogSnapshot>,
+    cancel: &CancellationToken,
+    receipt: Option<crate::session::transcript::RequestReceipt>,
+) -> AgentResult<DispatchOutcome> {
     let attempt_id = ctx.attempt_id();
     let agent_id = ctx.session.agent_id;
 
@@ -101,7 +111,7 @@ pub async fn dispatch_tools(
         .iter()
         .map(|tc| ToolCallRequest::new(tc.id.clone(), tc.name.clone(), tc.input.clone()))
         .collect();
-    let ai_msg = reasoning
+    let mut ai_msg = reasoning
         .source_message
         .clone()
         .unwrap_or_else(|| BaseMessage::ai_with_tool_calls(reasoning.thought.clone(), tc_reqs));
@@ -235,6 +245,15 @@ pub async fn dispatch_tools(
     // 不再先深拷贝到 16 MiB 普通 Append 积压，也不把半个交换暴露给恢复路径。
     let mut exchange =
         Vec::with_capacity(1 + collect_outcome.results.len() + resolution_errors.len());
+    let settled = !cancel.is_cancelled()
+        && !collect_outcome.was_cancelled
+        && collect_outcome.deferred_error.is_none()
+        && reasoning.stream_interruption.is_none()
+        && collect_outcome.results.len() + resolution_errors.len() == reasoning.tool_calls.len();
+    receipt
+        .filter(|_| settled)
+        .unwrap_or_default()
+        .bind(&mut ai_msg);
     exchange.push(ai_msg);
     for settled in &mut collect_outcome.results {
         exchange
@@ -250,6 +269,17 @@ pub async fn dispatch_tools(
     }
     crate::session::MessageTranscript::commit_tool_exchange(&ctx.session.transcript, exchange)
         .await?;
+
+    if let Some(entry) = collect_outcome.mcp_guard.take() {
+        if let Err(error) = ctx
+            .session
+            .queue
+            .discard_system_injected_for_attempt(&[entry], &ctx.session.turn.execution_binding())
+            .await
+        {
+            tracing::warn!(%error, "MCP guard cleanup deferred to Receive");
+        }
+    }
 
     // 只计入已提交的工具结果，包括错误结果。
     // 提交，不在这里重复计量。先记账再运行后置 hook，确保 hook 失败也不丢增长。

@@ -9,10 +9,11 @@ pub(super) async fn schedule_next(
     cfg: &AcpServerConfig,
     sender: &tokio::sync::mpsc::UnboundedSender<ContinuationRequest>,
 ) -> bool {
-    let state = sessions.lock().await.get_mut(session_id).map(|state| {
-        state.continuation_mq_steering_pending = false;
-        PendingState::from_state(state)
-    });
+    let state = sessions
+        .lock()
+        .await
+        .get_mut(session_id)
+        .map(|state| PendingState::from_state(state));
     let (pending, queue, tasks) =
         PendingContinuationProbe::check(&cfg.session_manager, session_id, state).await;
     let expected = cfg

@@ -190,6 +190,7 @@ fn omitted_exchange(source_chars: usize) -> Measured {
         call_id,
         &[
             PersistedPayload::Message(BaseMessage::Ai {
+                used_inputs: Vec::new(),
                 id: call_id,
                 content: MessageContent::text("call stand-in"),
                 tool_calls: Vec::new(),
@@ -235,6 +236,7 @@ fn omitted_exchange(source_chars: usize) -> Measured {
 fn paired_scan(source_chars: usize) -> Measured {
     let arguments = serde_json::json!({"path": "y".repeat(source_chars)});
     let call = BaseMessage::Ai {
+        used_inputs: Vec::new(),
         id: peri_agent::messages::MessageId::new(),
         content: MessageContent::Blocks(vec![
             ContentBlock::text("scan this call"),
@@ -252,6 +254,7 @@ fn paired_scan(source_chars: usize) -> Measured {
         call_id,
         &[
             PersistedPayload::Message(BaseMessage::Ai {
+                used_inputs: Vec::new(),
                 id: call_id,
                 content: MessageContent::text("call stand-in"),
                 tool_calls: Vec::new(),

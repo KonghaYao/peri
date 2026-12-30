@@ -14,7 +14,7 @@ fn no_frozen_content_contributes_nothing() {
 
 #[test]
 fn fresh_middleware_is_not_contributed() {
-    // 空 hook 不再读盘：即使 state 有 cwd，before_agent 也不产生贡献。
+    // 空 hook 不再读盘：即使 state 有 cwd，before_reason_catalog 也不产生贡献。
     let mw = AgentsMdMiddleware::new();
     assert!(contribution(&mw).is_none());
 }
@@ -82,10 +82,8 @@ fn name_is_the_meta_harness_key() {
 
 #[test]
 fn frozen_contribution_reads_the_refreshed_snapshot_instead_of_the_cache() {
-    let mw = AgentsMdMiddleware::new().with_frozen_parts(
-        Some("OLD_MAIN".to_string()),
-        Some("OLD_LOCAL".to_string()),
-    );
+    let mw = AgentsMdMiddleware::new()
+        .with_frozen_parts(Some("OLD_MAIN".to_string()), Some("OLD_LOCAL".to_string()));
     let snapshot = |main: &str, local: &str| {
         peri_agent::session::exec::executor::FrozenSessionData::from_frozen_parts(
             peri_agent::session::FrozenContext::builder()

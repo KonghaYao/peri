@@ -72,11 +72,8 @@ pub(in crate::sessions) const HISTORY_WINDOW_BOUNDS_SQL: &str = "SELECT
         (SELECT m.rowid FROM messages m WHERE m.thread_id = t.id ORDER BY m.rowid DESC LIMIT 1)
     FROM threads t WHERE t.id = ?1";
 
-/// 最近一次可由现有 canonical 行重建的 Full checkpoint：最新一条被 `superseded_by`
-/// 指向的摘要行。`json_valid` 让旧版/损坏投影不阻断边界读取；没有匹配即没有 checkpoint。
-///
-/// 这是**回退/修复**语句：正常情况下 [`HISTORY_WINDOW_CHECKPOINT_FAST_SQL`] 只读最新归档行；
-/// 只有最新归档行给不出有效指针（legacy 投影、悬挂引用、损坏）时才回到这里做全归档推导。
+/// 以摘要的持久追加顺序确定最新检查点。原位压缩允许先替换后段再替换前段，
+/// 来源的物理顺序无法判定提交先后。旧投影和悬挂指针不参与推导。
 pub(in crate::sessions) const HISTORY_WINDOW_CHECKPOINT_SQL: &str = "SELECT s.message_id, s.rowid
     FROM messages e
     JOIN messages s ON s.thread_id = e.thread_id
@@ -85,17 +82,9 @@ pub(in crate::sessions) const HISTORY_WINDOW_CHECKPOINT_SQL: &str = "SELECT s.me
     WHERE e.thread_id = ?1 AND e.excluded <> 0
     ORDER BY s.rowid DESC LIMIT 1";
 
-/// checkpoint 的 O(1) 快路径：只取**最新**归档行（`idx_messages_active` 定界，
-/// `MAX(rowid)` 走索引尾端，不需要排序），再用主键回表验证它指向的摘要行仍在。
-///
-/// 不变量：Full 在同一个事务里把本次被归档的连续区间标为 `excluded` 并追加摘要，每条
-/// 归档行的 `superseded_by` 都指向该摘要；后续 Full 只会在更后面继续归档并把旧摘要也归档。
-/// 因此“rowid 最大的归档行”必然来自最近一次 Full，它的指针就是最新 checkpoint；摘要行
-/// 必须在这一行之后（`s.rowid > e.rowid`，同一事务内先写 flags 再追加摘要）。
-///
-/// `e.rowid = (SELECT MAX(...))` 把答案限定在最新归档行：该行给不出有效指针时整条语句没有
-/// 行，调用方回退 [`HISTORY_WINDOW_CHECKPOINT_SQL`] 做全归档推导。若不限定，JOIN 会静默
-/// 跳到更早的归档行，指针链异常时可能与全量推导给出不同答案。
+/// 只在最大 rowid 的归档行指向当前物理尾行时采用快路径。尾行是可证明最新的
+/// 摘要。若另有追加、反序发布或指针失效，则由 HISTORY_WINDOW_CHECKPOINT_SQL
+/// 按实际摘要位置查找。两个 MAX 均由索引定界，不对归档排序。
 pub(in crate::sessions) const HISTORY_WINDOW_CHECKPOINT_FAST_SQL: &str =
     "SELECT s.message_id, s.rowid
     FROM messages e
@@ -104,7 +93,8 @@ pub(in crate::sessions) const HISTORY_WINDOW_CHECKPOINT_FAST_SQL: &str =
           THEN json_extract(e.projection, '$.superseded_by') END
     WHERE e.thread_id = ?1 AND e.excluded = 1 AND s.rowid > e.rowid
       AND e.rowid = (SELECT MAX(m.rowid) FROM messages m
-                     WHERE m.thread_id = ?1 AND m.excluded = 1)";
+                     WHERE m.thread_id = ?1 AND m.excluded = 1)
+      AND s.rowid = (SELECT MAX(t.rowid) FROM messages t WHERE t.thread_id = ?1)";
 
 /// 当前 durable tail（最新一行）。
 pub(in crate::sessions) const HISTORY_WINDOW_LATEST_SQL: &str =

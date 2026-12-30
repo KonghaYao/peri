@@ -30,7 +30,6 @@ impl HostCapabilities {
         let mut closed = Self {
             stdio_mcp: false,
             plugins: false,
-            settings_hooks: false,
             ..self
         }
         .frozen_closures();
@@ -123,12 +122,7 @@ mod tests {
                 .all(|item| disabled.contains(item.name)));
             let restored = full.limit_session_sources(&disabled);
             assert_eq!(restored.builtin_mcp, caps.closed_builtin.is_empty());
-            assert!(
-                !restored.cron
-                    && !restored.plugins
-                    && !restored.stdio_mcp
-                    && !restored.settings_hooks
-            );
+            assert!(!restored.cron && !restored.plugins && !restored.stdio_mcp);
         }
     }
 }

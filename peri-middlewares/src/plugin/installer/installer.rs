@@ -118,9 +118,9 @@ pub(crate) fn generate_synthetic_manifest(
         manifest.insert("mcpServers".into(), mcp_servers.clone());
     }
 
-    let claude_plugin_dir = target_dir.join(".claude-plugin");
-    std::fs::create_dir_all(&claude_plugin_dir)?;
-    let manifest_path = claude_plugin_dir.join("plugin.json");
+    let manifest_dir = target_dir.join(".peri-plugin");
+    std::fs::create_dir_all(&manifest_dir)?;
+    let manifest_path = manifest_dir.join("plugin.json");
     let json = serde_json::to_string_pretty(&manifest)?;
     std::fs::write(&manifest_path, json)?;
 
@@ -130,12 +130,12 @@ pub(crate) fn generate_synthetic_manifest(
 pub(crate) fn get_marketplace_manifest(
     marketplace: &str,
     marketplace_cache_dir: &Path,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
 ) -> Result<(MarketplaceManifest, Option<PathBuf>), InstallerError> {
     manifest_from_registry(
         marketplace,
         marketplace_cache_dir,
-        &claude_dir.join("plugins/known_marketplaces.json"),
+        &plugin_dir_root.join("plugins/known_marketplaces.json"),
     )
 }
 
@@ -180,10 +180,10 @@ pub(crate) fn atomic_write_settings(
 pub fn update_enabled_plugins(
     plugin_id: &str,
     scope: InstallScope,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     project_dir: Option<&Path>,
 ) -> Result<(), InstallerError> {
-    let settings_path = enabled_plugins_settings_path(scope, claude_dir, project_dir)?;
+    let settings_path = enabled_plugins_settings_path(scope, plugin_dir_root, project_dir)?;
 
     let mut value = if settings_path.exists() {
         let content = std::fs::read_to_string(&settings_path)?;
@@ -220,10 +220,10 @@ pub fn update_enabled_plugins(
 pub fn remove_from_enabled_plugins(
     plugin_id: &str,
     scope: &InstallScope,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     project_dir: Option<&Path>,
 ) -> Result<(), InstallerError> {
-    let settings_path = enabled_plugins_settings_path(*scope, claude_dir, project_dir)?;
+    let settings_path = enabled_plugins_settings_path(*scope, plugin_dir_root, project_dir)?;
 
     if !settings_path.exists() {
         return Ok(());
@@ -248,11 +248,11 @@ pub fn remove_from_enabled_plugins(
 
 pub(super) fn enabled_plugins_settings_path(
     scope: InstallScope,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     project_dir: Option<&Path>,
 ) -> Result<PathBuf, InstallerError> {
     match scope {
-        InstallScope::User => Ok(claude_dir.join("settings.json")),
+        InstallScope::User => Ok(plugin_dir_root.join("plugin-settings.json")),
         InstallScope::Project | InstallScope::Local => {
             let project_dir = project_dir.ok_or_else(|| {
                 InstallerError::SettingsError(
@@ -270,11 +270,11 @@ pub(super) fn enabled_plugins_settings_path(
                 ));
             }
             let filename = if scope == InstallScope::Local {
-                "settings.local.json"
+                "plugin-settings.local.json"
             } else {
-                "settings.json"
+                "plugin-settings.json"
             };
-            Ok(project_dir.join(".claude").join(filename))
+            Ok(project_dir.join(".peri").join(filename))
         }
     }
 }

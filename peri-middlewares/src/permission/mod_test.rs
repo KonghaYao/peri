@@ -1,7 +1,7 @@
 use peri_acp_types::builtin_mcp;
 use peri_acp_types::builtin_mcp::BuiltinMcpTool;
 use peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES;
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::middleware::{Middleware as _, PromptSectionZone};
 
 use super::async_trait;
@@ -75,8 +75,8 @@ impl UserInteractionBroker for AutoRejectBroker {
 ///
 /// 生产审批态由 `BoundApprovalState` / `AgentContext` 从 `StageContext` 投影；
 /// 本 helper 只让绕过 v2 装配的单测能给出可信归属，避免审批被归属缺失拒绝。
-fn approval_state() -> AgentState {
-    AgentState::new("/tmp").with_turn_identity(
+fn approval_state() -> TestAgentState {
+    TestAgentState::new("/tmp").with_turn_identity(
         "session-test",
         peri_acp_types::session::ExecutionBinding {
             turn_id: peri_acp_types::session::TurnId::new(),
@@ -98,7 +98,11 @@ async fn test_disabled_allows_all() {
     let mw = PermissionMiddleware::disabled();
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -107,7 +111,11 @@ async fn test_approve_passes_through() {
     let mw = PermissionMiddleware::new(Arc::new(AutoApproveBroker), default_requires_approval);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -116,7 +124,10 @@ async fn test_reject_returns_error() {
     let mw = PermissionMiddleware::new(Arc::new(AutoRejectBroker), default_requires_approval);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0);
     assert!(matches!(result, Err(AgentError::ToolRejected { .. })));
 }
 
@@ -125,7 +136,11 @@ async fn test_read_file_not_intercepted() {
     let mw = PermissionMiddleware::new(Arc::new(AutoRejectBroker), default_requires_approval);
     let mut state = approval_state();
     let tc = make_tool_call("Read");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Read");
 }
 
@@ -246,7 +261,11 @@ async fn test_edit_modifies_input() {
     let mw = PermissionMiddleware::new(Arc::new(EditBroker), default_requires_approval);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
     assert_eq!(result.input, serde_json::json!({"command": "echo safe"}));
 }
@@ -279,7 +298,10 @@ async fn test_respond_returns_error_with_reason() {
     let mw = PermissionMiddleware::new(Arc::new(RespondBroker), default_requires_approval);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0);
     match result {
         Err(AgentError::ToolRejected { reason, .. }) => {
             assert_eq!(reason, "请改用 echo 命令");
@@ -332,7 +354,11 @@ async fn test_bypass_permissions_allows_all() {
     let mw = make_mw_with_mode(PermissionMode::Bypass, None);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -341,7 +367,11 @@ async fn test_accept_edits_allows_write_file() {
     let mw = make_mw_with_mode(PermissionMode::AcceptEdit, None);
     let mut state = approval_state();
     let tc = make_tool_call("Write");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Write");
 }
 
@@ -350,7 +380,11 @@ async fn test_accept_edits_approves_bash_via_broker() {
     let mw = make_mw_with_mode(PermissionMode::AcceptEdit, None);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -359,7 +393,11 @@ async fn test_default_mode_approves_bash_via_broker() {
     let mw = make_mw_with_mode(PermissionMode::Default, None);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -371,7 +409,11 @@ async fn test_auto_mode_allow() {
     );
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -383,7 +425,10 @@ async fn test_auto_mode_deny() {
     );
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0);
     assert!(matches!(result, Err(AgentError::ToolRejected { .. })));
 }
 
@@ -395,7 +440,11 @@ async fn test_auto_mode_unsure_falls_back_to_broker() {
     );
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -404,7 +453,11 @@ async fn test_auto_mode_no_classifier_falls_back_to_broker() {
     let mw = make_mw_with_mode(PermissionMode::AutoMode, None);
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "Bash");
 }
 
@@ -497,7 +550,11 @@ async fn test_cron_register_requires_approval_in_default_mode() {
     let tc = make_tool_call("cron_register");
     // AutoApproveBroker → 审批通过（说明确实进入了审批路径；Read 等非敏感
     // 工具根本不经过 broker）
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "cron_register");
 }
 
@@ -506,7 +563,11 @@ async fn test_cron_register_allowed_in_bypass_mode() {
     let mw = make_mw_with_mode(PermissionMode::Bypass, None);
     let mut state = approval_state();
     let tc = make_tool_call("cron_register");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "cron_register");
 }
 
@@ -518,7 +579,11 @@ async fn test_cron_register_not_edit_tool_in_accept_edit_mode() {
     let mw = make_mw_with_mode(PermissionMode::AcceptEdit, None);
     let mut state = approval_state();
     let tc = make_tool_call("cron_register");
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, "cron_register");
 }
 
@@ -547,7 +612,10 @@ async fn test_broker_hang_rejects_with_timeout() {
     let mut state = approval_state();
     let tc = make_tool_call("Bash");
 
-    let result = mw.before_tool(&mut state, &tc).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0);
 
     // 修复后：broker_timeout 内置超时保护，应返回 ToolRejected 而非永久阻塞
     assert!(

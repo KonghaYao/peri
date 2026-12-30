@@ -14,7 +14,6 @@ use crate::mcp::builtin_runtime_tests::CLOSE_TIMEOUT;
 use crate::mcp::builtin_runtime_tests::HANDSHAKE_TIMEOUT;
 use crate::mcp::ClientStatus;
 use peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES;
-use peri_agent::middleware::r#trait::Middleware;
 use peri_agent::tools::BaseTool as _;
 use serde_json::json;
 
@@ -158,7 +157,7 @@ async fn policy_close_dimensions() {
         let middleware =
             McpMiddleware::new(Arc::clone(&pool)).with_builtin_closures(closed.clone());
         let mut probe = StartupProbe::default();
-        Middleware::before_react_start(&middleware, &mut probe)
+        peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&middleware, &mut probe)
             .await
             .unwrap_or_else(|error| panic!("[{label}] 策略关闭后闸门仍必须放行: {error}"));
         assert!(

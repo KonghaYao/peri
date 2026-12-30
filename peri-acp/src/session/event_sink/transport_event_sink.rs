@@ -32,7 +32,7 @@ pub(in super::super) fn attach_child_origin(
 /// 需要读取 Store 的精确边界并在 Host 侧发布，因此由宿主注入这个窄回调；事件
 /// 序列化路径本身不查询存储。
 ///
-/// 只有 Full 策略会触发回调：Micro/Smart 的投影变化不伪造 Full 检查点。
+/// 异步摘要确认提交后才通知宿主。历史 Full 事件仍可回放。
 #[async_trait]
 pub trait CompactCommitObserver: Send + Sync {
     async fn on_compact_committed(&self, session_id: &str);
@@ -46,7 +46,7 @@ pub struct TransportEventSink {
     title: Option<crate::host::session_title::SessionTitle>,
     completion: Option<super::AttemptCompletion>,
     pending_probe: Option<crate::host::pending_continuation::PendingContinuationProbe>,
-    /// 宿主注入的 Full Compact 提交观察者；None 时保持纯事件转发。
+    /// 宿主注入的 摘要提交观察者；None 时保持纯事件转发。
     pub(super) compact_commit_observer: Option<Arc<dyn CompactCommitObserver>>,
     /// History V2 实时投递注册表（连接级）；缺省不附加历史事件序号。
     pub(super) live_delivery: Option<Arc<LiveDelivery>>,
@@ -147,7 +147,7 @@ impl TransportEventSink {
         self
     }
 
-    /// 注入 Full Compact 提交观察者。仅宿主装配路径使用；测试/轻量 sink 不注入时
+    /// 注入 摘要提交观察者。仅宿主装配路径使用；测试/轻量 sink 不注入时
     /// 行为与原来完全一致。
     pub fn with_compact_commit_observer(
         mut self,
@@ -278,10 +278,10 @@ impl EventSink for TransportEventSink {
             .await?;
             return Ok(());
         }
-        // Full Compact 的 durable 提交事实不能等 prompt 收尾，也不能依赖后续
-        // 展示事件是否送达。仅在策略为 Full 时触发；Micro/Smart 不伪造检查点。
+        // Async Compact 的 durable 提交事实不能等 prompt 收尾，也不能依赖后续
+        // 展示事件是否送达。兼容旧会话 Full 事件。
         if let ExecutorEvent::CompactCompleted { strategy, .. } = event {
-            if *strategy == CompactStrategy::Full {
+            if matches!(strategy, CompactStrategy::Async | CompactStrategy::Full) {
                 if let Some(observer) = &self.compact_commit_observer {
                     observer.on_compact_committed(session_id).await;
                 }

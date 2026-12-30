@@ -247,7 +247,7 @@ async fn context_injected_before_initialize_and_rejects_duplicate() {
         McpClientPool::run_initialize(
             Arc::clone(&pool),
             &dirs.workspace,
-            &dirs.claude_home,
+            &dirs.plugin_home,
             status_tx,
             None,
         ),
@@ -291,10 +291,10 @@ async fn context_injected_before_initialize_and_rejects_duplicate() {
         .expect("夹具绑定 execution cwd");
     let (status_tx, status_rx) = tokio::sync::watch::channel(McpInitStatus::Pending);
     let workspace = late_dirs.workspace.clone();
-    let claude_home = late_dirs.claude_home.clone();
+    let plugin_home = late_dirs.plugin_home.clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        McpClientPool::run_initialize(Arc::clone(&pool), &workspace, &claude_home, status_tx, None),
+        McpClientPool::run_initialize(Arc::clone(&pool), &workspace, &plugin_home, status_tx, None),
     )
     .await
     .expect("未注入上下文的真实初始化必须有界收敛（不得挂起）");

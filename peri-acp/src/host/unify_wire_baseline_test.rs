@@ -221,8 +221,8 @@ async fn test_stdio_command_filter_hides_rewind_and_clear_from_list() {
         "stdio 下命令列表不应含 clear/rewind: {names:?}"
     );
     assert!(
-        names.contains(&"compact".to_string()),
-        "stdio 下其余命令保留: {names:?}"
+        names.iter().any(|n| n == "loop") && !names.iter().any(|n| n == "compact"),
+        "stdio 应保留 loop 且不再提供手动 compact: {names:?}"
     );
 
     // 非 stdio（false）：rewind/clear 保留。
@@ -251,6 +251,7 @@ async fn test_stdio_command_filter_hides_rewind_and_clear_from_list() {
         names.iter().any(|n| n == "rewind"),
         "TUI 下 rewind 应保留: {names:?}"
     );
+    assert!(!names.iter().any(|n| n == "compact"));
 }
 
 /// `_meta`（update 级）省略规则：未协商 `skill_names` 时整个 update 级 `_meta`

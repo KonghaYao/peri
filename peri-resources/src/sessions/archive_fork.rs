@@ -43,6 +43,33 @@ pub(super) async fn expand(
         })
         .collect();
     let mut flags = std::mem::take(&mut snapshot.inherited.flags);
+    // A frozen prefix has already been placed in model order. Its summary
+    // carries prior receipts, but grants no access to the parent's originals.
+    let mut inherited_tail = None;
+    for payload in &snapshot.inherited.payloads {
+        let id = payload.id();
+        if let Some(range) = flags
+            .get_mut(&id)
+            .and_then(|f| f.projection.as_mut())
+            .and_then(|d| d.compact_range.as_mut())
+        {
+            range.source = None;
+            range.after = inherited_tail;
+        }
+        if !flags.get(&id).is_some_and(|f| f.excluded) {
+            inherited_tail = Some(id);
+        }
+    }
+    for range in snapshot
+        .flags
+        .values_mut()
+        .filter_map(|f| f.projection.as_mut())
+        .filter_map(|d| d.compact_range.as_mut())
+    {
+        if range.after.is_none() {
+            range.after = inherited_tail;
+        }
+    }
     flags.extend(std::mem::take(&mut snapshot.flags));
     let mut visible = std::mem::take(&mut snapshot.inherited.payloads);
     visible.append(&mut snapshot.payloads);

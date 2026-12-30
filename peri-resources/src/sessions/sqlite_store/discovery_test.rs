@@ -669,7 +669,7 @@ async fn test_worktree_path_discovery_rejects_unknown_option_echoes() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let program = directory.path().join("echoing-git");
-    std::fs::write(&program, "#!/bin/sh\nprintf '/tmp\\n--git-dir\\n'\n").unwrap();
+    std::fs::write(&program, "#!/bin/sh\npwd\nprintf '%s\\n' '--git-dir'\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let error = super::git_paths(
         program.as_os_str(),

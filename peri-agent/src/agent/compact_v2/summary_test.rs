@@ -1,4 +1,4 @@
-use crate::agent::compact_v2::full::summary::SummaryStep;
+use crate::agent::compact_v2::summary::SummaryStep;
 use crate::error::AgentError;
 use crate::error::AgentResult;
 use peri_acp_types::error::SummaryRecoveryReason;
@@ -13,7 +13,7 @@ fn response(text: &str, stop_reason: StopReason) -> ModelResponse {
 }
 
 fn classify(text: &str, stop_reason: StopReason) -> AgentResult<SummaryStep> {
-    crate::agent::compact_v2::full::summary::classify_summary_step(&response(text, stop_reason), "")
+    crate::agent::compact_v2::summary::classify_summary_step(&response(text, stop_reason), "")
 }
 
 fn completed(step: SummaryStep) -> String {
@@ -58,7 +58,7 @@ fn classify_completes_across_responses_without_inserting_separators() {
     let (chunk, reason) = draft(first);
     assert_eq!(chunk, "<sum");
     assert_eq!(reason, SummaryRecoveryReason::OutputLimitTruncated);
-    let step = crate::agent::compact_v2::full::summary::classify_summary_step(
+    let step = crate::agent::compact_v2::summary::classify_summary_step(
         &response("mary>保留决策。</summary>", StopReason::EndTurn),
         &chunk,
     )
@@ -69,7 +69,7 @@ fn classify_completes_across_responses_without_inserting_separators() {
 #[test]
 fn classify_prefers_the_summary_closed_by_the_current_response() {
     // 模型改写全文时以本次闭合的摘要为准，不与先前片段拼接。
-    let step = crate::agent::compact_v2::full::summary::classify_summary_step(
+    let step = crate::agent::compact_v2::summary::classify_summary_step(
         &response("<summary>full rewrite</summary>", StopReason::MaxTokens),
         "<summary>stale draft",
     )
@@ -113,7 +113,7 @@ fn classify_keeps_truncated_body_as_draft() {
 fn classify_does_not_treat_unfinished_end_turn_as_output_limit() {
     for (text, accumulated) in [("<summary>first", ""), (" second", "<summary>first")] {
         let (chunk, reason) = draft(
-            crate::agent::compact_v2::full::summary::classify_summary_step(
+            crate::agent::compact_v2::summary::classify_summary_step(
                 &response(text, StopReason::EndTurn),
                 accumulated,
             )
@@ -135,7 +135,7 @@ fn classify_resumes_an_unclosed_draft_without_restarting_it() {
         classify("<summary>first", StopReason::MaxTokens)
             .expect("the classify fixture result is required for this assertion"),
     );
-    let step = crate::agent::compact_v2::full::summary::classify_summary_step(
+    let step = crate::agent::compact_v2::summary::classify_summary_step(
         &response(" second</summary>", StopReason::EndTurn),
         &first_chunk,
     )
@@ -186,7 +186,7 @@ fn classify_never_exposes_hidden_reasoning_as_summary_text() {
     )
     .expect("the try new fixture result is required for this assertion");
     let (chunk, _) = draft(
-        crate::agent::compact_v2::full::summary::classify_summary_step(&response, "")
+        crate::agent::compact_v2::summary::classify_summary_step(&response, "")
             .expect("the classify summary step fixture result is required for this assertion"),
     );
     assert!(!chunk.contains("SECRET"));
@@ -205,7 +205,7 @@ fn classify_does_not_accept_a_closing_tag_that_only_exists_in_reasoning() {
         None,
     )
     .expect("the try new fixture result is required for this assertion");
-    let step = crate::agent::compact_v2::full::summary::classify_summary_step(&response, "")
+    let step = crate::agent::compact_v2::summary::classify_summary_step(&response, "")
         .expect("the classify summary step fixture result is required for this assertion");
     assert_eq!(
         empty_reason(step),
@@ -233,16 +233,13 @@ fn classify_rejects_tool_calls_in_either_response() {
     )
     .expect("the try new fixture result is required for this assertion");
     assert!(matches!(
-        crate::agent::compact_v2::full::summary::classify_summary_step(&tool_response, ""),
+        crate::agent::compact_v2::summary::classify_summary_step(&tool_response, ""),
         Err(AgentError::CompactIncompleteResponse {
             stop_reason: StopReason::ToolUse
         })
     ));
     assert!(matches!(
-        crate::agent::compact_v2::full::summary::classify_summary_step(
-            &tool_response,
-            "<summary>first"
-        ),
+        crate::agent::compact_v2::summary::classify_summary_step(&tool_response, "<summary>first"),
         Err(AgentError::CompactIncompleteResponse {
             stop_reason: StopReason::ToolUse
         })
@@ -346,8 +343,8 @@ fn skill_recovery_appends_missing_tool_and_marker_names_once() {
         )],
     );
     let names = super::merged_skill_names(
-        crate::agent::compact_v2::full::extract_skill_names(&[marker]),
-        crate::agent::compact_v2::full::extract_skill_tool_names(&[ai]),
+        peri_acp_types::compact::extract_skill_names(&[marker]),
+        peri_acp_types::compact::extract_skill_tool_names(&[ai]),
     );
     assert_eq!(
         names,
@@ -415,7 +412,7 @@ fn prior_summary_skill_lines_are_carried_forward() {
         "{}\n\n## Recovery resources\n- SkillTool(\"alpha\")",
         peri_acp_types::compact::CONTINUATION_HINT
     ));
-    let names = crate::agent::compact_v2::full::extract_skill_names_from_summaries(&[prior]);
+    let names = peri_acp_types::compact::extract_skill_names_from_summaries(&[prior]);
     assert_eq!(names, vec!["alpha".to_owned()]);
 }
 
@@ -460,28 +457,26 @@ fn borrowed_transcript_entries_match_slice_skill_extraction() {
         .iter()
         .filter_map(|entry| entry.as_message());
     assert_eq!(
-        crate::agent::compact_v2::full::extract_skill_recovery_sections(borrowed),
-        crate::agent::compact_v2::full::extract_skill_recovery_sections(std::slice::from_ref(
-            &prior
-        ))
+        peri_acp_types::compact::extract_skill_recovery_sections(borrowed),
+        peri_acp_types::compact::extract_skill_recovery_sections(std::slice::from_ref(&prior))
     );
     assert_eq!(
-        crate::agent::compact_v2::full::extract_skill_names(
+        peri_acp_types::compact::extract_skill_names(
             transcript
                 .entries()
                 .iter()
                 .filter_map(|entry| entry.as_message())
         ),
-        crate::agent::compact_v2::full::extract_skill_names(std::slice::from_ref(&prior))
+        peri_acp_types::compact::extract_skill_names(std::slice::from_ref(&prior))
     );
     assert_eq!(
-        crate::agent::compact_v2::full::extract_skill_tool_names(
+        peri_acp_types::compact::extract_skill_tool_names(
             transcript
                 .entries()
                 .iter()
                 .filter_map(|entry| entry.as_message())
         ),
-        crate::agent::compact_v2::full::extract_skill_tool_names(&[prior])
+        peri_acp_types::compact::extract_skill_tool_names(&[prior])
     );
 }
 
@@ -498,7 +493,7 @@ fn prior_active_recovery_survives_a_second_full() {
         "{}\n\n{first}",
         peri_acp_types::compact::CONTINUATION_HINT
     ));
-    let sections = crate::agent::compact_v2::full::extract_skill_recovery_sections(&[prior]);
+    let sections = peri_acp_types::compact::extract_skill_recovery_sections(&[prior]);
     assert_eq!(sections.active, vec!["alpha".to_owned()]);
     assert_eq!(sections.historical, vec!["beta".to_owned()]);
 
@@ -543,7 +538,7 @@ fn ordinary_task_bullets_are_not_active_skills() {
         "{}\n\n## Next steps\n- alpha\n- beta",
         peri_acp_types::compact::CONTINUATION_HINT
     ));
-    let sections = crate::agent::compact_v2::full::extract_skill_recovery_sections(&[prior]);
+    let sections = peri_acp_types::compact::extract_skill_recovery_sections(&[prior]);
     assert!(sections.active.is_empty(), "{sections:?}");
     assert!(sections.historical.is_empty(), "{sections:?}");
 }

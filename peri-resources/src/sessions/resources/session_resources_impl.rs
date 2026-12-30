@@ -88,11 +88,6 @@ impl SessionResources for SessionResourcesImpl {
         self.gate.data().local_dispatch_namespace()
     }
 
-    fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
-        self.gate.data().compact_slots()?;
-        Some(self)
-    }
-
     fn oauth_credentials_for_workspace(
         &self,
         workspace_id: peri_acp_types::workspace::WorkspaceId,
@@ -766,6 +761,16 @@ impl SessionResources for SessionResourcesImpl {
     async fn set_work_state(&self, id: &ThreadId, state: WorkState) -> SessionResourceResult<()> {
         self.gate
             .with_mutation(id, || self.gate.data().set_work_state(id, state))
+            .await
+    }
+
+    async fn stop_work_for_inputs(
+        &self,
+        id: &ThreadId,
+        inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
+        self.gate
+            .with_mutation(id, || self.gate.data().stop_work_for_inputs(id, inputs))
             .await
     }
 

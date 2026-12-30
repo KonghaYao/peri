@@ -1,4 +1,4 @@
-//! 循环语义迭代预算、Receive 唤醒与 idle 重试。
+//! 循环语义迭代预算、Receive 与退出边界。
 use crate::agent::events::Stage;
 use crate::agent::events::StageStatus;
 
@@ -18,7 +18,6 @@ use crate::session::QueuedMessage;
 use crate::session::Session;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -370,14 +369,13 @@ async fn deferred_result_in_zero_budget_followup_does_not_reactivate_itself() {
 }
 
 #[tokio::test]
-async fn exhausted_budget_idle_wake_retains_new_required_message() {
+async fn late_result_after_exit_retains_new_required_message() {
     let session = Session::new(
         Arc::from("/tmp/idle-budget-boundary"),
         FrozenContext::builder().build(),
         None,
     );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let suspended = Arc::new(AtomicBool::new(false));
     session.queue().push_sync(QueuedMessage::prompt(
         MessageSource::UserInput,
         BaseMessage::human("initial work"),
@@ -391,30 +389,16 @@ async fn exhausted_budget_idle_wake_retains_new_required_message() {
         calls: Arc::clone(&calls),
         answer: "done",
     }))
-    .with_idle_waiting()
-    .with_idle_should_wait(Arc::new(|| true))
-    .with_idle_suspended_flag(Arc::clone(&suspended))
     .build();
-    let owner = tokio::spawn(crate::agent::stages::run_react_loop(context, 1));
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !suspended.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the first answer must enter idle before result arrival");
+    assert!(matches!(
+        crate::agent::stages::run_react_loop(context, 1).await,
+        LoopResult::Completed
+    ));
     let message = BaseMessage::human("late idle result");
     let message_id = message.id();
     session.queue().push_sync(QueuedMessage::defer(
         MessageSource::SubAgentComplete,
         message,
-    ));
-    assert!(matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), owner)
-            .await
-            .expect("the from secs fixture result is required for this assertion")
-            .expect("exhausted budget idle wake retains new required message: the completed fixture operation must provide its result payload"),
-        LoopResult::Error(crate::error::AgentError::MaxIterationsExceeded(1))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(session.transcript().read().get(message_id).is_none());
@@ -519,9 +503,9 @@ impl crate::middleware::Middleware for IterationBudgetProbe {
         "IterationBudgetProbe"
     }
 
-    async fn before_agent(
+    async fn before_input(
         &self,
-        state: &mut dyn hook_state::BeforeAgentState,
+        state: &mut dyn hook_state::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.prompt_visible
@@ -533,6 +517,12 @@ impl crate::middleware::Middleware for IterationBudgetProbe {
                     .iter()
                     .any(|message| message.content().contains(self.prompt_marker)),
             );
+        Ok(())
+    }
+    async fn before_reason_catalog(
+        &self,
+        state: &mut dyn hook_state::CatalogState,
+    ) -> crate::error::AgentResult<()> {
         state.push_recall(self.recall_marker.to_string());
         Ok(())
     }
@@ -649,7 +639,7 @@ fn async_result_reminder(task_id: &str) -> peri_acp_types::system_reminder::Trus
             source: CanonicalSource("shell".into()),
             kind: "terminal".into(),
             severity: ReminderSeverity::Info,
-            delivery: ReminderDelivery::Configurable,
+            delivery: ReminderDelivery::Required,
             audiences: ReminderAudiences(vec![ReminderAudience::Model]),
             body: format!("后台任务已结束\ntask_id: {task_id}\nstate: succeeded"),
             summary: None,
@@ -658,32 +648,8 @@ fn async_result_reminder(task_id: &str) -> peri_acp_types::system_reminder::Trus
         .expect("the construct fixture result is required for this assertion")
 }
 
-fn ready_result(context: &StageContext, task_id: &str) -> crate::messages::MessageId {
-    let id = crate::messages::MessageId::new();
-    let reminder = async_result_reminder(task_id);
-    let mailbox = &context.session.async_result_mailbox;
-    mailbox
-        .accept(
-            id,
-            &reminder,
-            peri_acp_types::session::MessageSource::ShellComplete,
-        )
-        .expect("the accept fixture result is required for this assertion");
-    mailbox
-        .mark_canonical_ready(
-            id,
-            &reminder,
-            peri_acp_types::session::MessageSource::ShellComplete,
-            None,
-        )
-        .expect("the mark canonical ready fixture result is required for this assertion");
-    id
-}
-
-/// 队列为空但 mailbox 仍有 Ready 结果时，循环必须进入本次请求处理，
-/// 不能以“没有可唤醒消息”为由退出并留下自动续跑候选。
 #[tokio::test]
-async fn async_result_ready_without_queue_work_runs_followup() {
+async fn protected_history_does_not_grant_activation() {
     let session = Session::new(
         Arc::from("/tmp/async-ready-no-queue"),
         FrozenContext::builder().build(),
@@ -701,63 +667,94 @@ async fn async_result_ready_without_queue_work_runs_followup() {
     }))
     .build();
 
-    let _id = ready_result(&context, "shell-no-queue");
-    assert!(context.session.async_result_mailbox.has_ready());
-    assert!(session.queue().is_empty_sync());
-
-    let result = crate::agent::stages::run_react_loop(context.clone(), 5).await;
-    assert!(matches!(result, LoopResult::Completed));
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "Ready 结果必须触发一次真实主模型请求"
-    );
-    assert_eq!(
-        context.session.async_result_mailbox.pending_count(),
-        0,
-        "处理完成后结果应 Covered"
-    );
-    assert!(!context.session.async_result_mailbox.has_ready());
+    let id = context
+        .session
+        .transcript
+        .write()
+        .append_system_reminder(async_result_reminder("stopped"));
+    assert!(matches!(
+        crate::agent::stages::run_react_loop(context.clone(), 5).await,
+        LoopResult::Completed
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(context
+        .session
+        .transcript
+        .read()
+        .compact_protected_ids()
+        .contains(&id));
 }
 
-/// [T12] Hook stop 必须在退出前挂起未处理结果：不能保持 Ready 触发自动续跑，
-/// 也不得伪造 Covered。
+/// §12: one admission, three direct calls, four independent request receipts.
 #[tokio::test]
-async fn async_result_hook_stop_suspends_ready_result() {
+async fn one_prompt_supports_three_direct_exchanges_and_four_receipts() {
+    use crate::agent::react::{Reasoning, ToolCall};
+    struct ThreeCalls;
+    #[async_trait::async_trait]
+    impl ReactLLM for ThreeCalls {
+        async fn generate_reasoning(
+            &self,
+            messages: &[BaseMessage],
+            _tools: &[&dyn crate::tools::BaseTool],
+            _streaming: Option<crate::agent::react::StreamingContext>,
+        ) -> crate::error::AgentResult<Reasoning> {
+            assert!(messages.iter().all(
+                |m| !matches!(m, BaseMessage::Ai {used_inputs,..} if !used_inputs.is_empty())
+            ));
+            let count = messages
+                .iter()
+                .filter(|m| matches!(m, BaseMessage::Tool { .. }))
+                .count();
+            assert!(count <= 3);
+            if count == 3 {
+                return Ok(Reasoning::with_answer("", "done"));
+            }
+            Ok(Reasoning::with_tools(
+                "",
+                vec![ToolCall::new(
+                    format!("step-{count}"),
+                    "iteration_budget_tool",
+                    serde_json::json!({}),
+                )],
+            ))
+        }
+    }
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tools: SharedToolMap = Arc::new(parking_lot::RwLock::new(BTreeMap::from([(
+        "iteration_budget_tool".to_string(),
+        Arc::new(IterationBudgetTool(calls.clone())) as Arc<dyn crate::tools::BaseTool>,
+    )])));
     let session = Session::new(
-        Arc::from("/tmp/async-result-hook-stop"),
+        Arc::from("/tmp/three-exchanges"),
         FrozenContext::builder().build(),
         None,
     );
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let context = StageContext::builder(
+    let ctx = StageContext::builder(
         session.start_attempt(),
         session.transcript(),
         session.queue().clone(),
     )
-    .with_llm(Arc::new(CountingFinalAnswerLLM {
-        calls: calls.clone(),
-        answer: "done",
-    }))
+    .with_llm(Arc::new(ThreeCalls))
+    .with_tools(tools)
     .build();
-
-    let id = ready_result(&context, "shell-stop");
-    session.queue().push_sync(QueuedMessage::info(
-        MessageSource::HookStopIntent,
-        BaseMessage::human("stop"),
+    ctx.session.queue.push_sync(QueuedMessage::prompt(
+        MessageSource::UserInput,
+        BaseMessage::human("start"),
     ));
-
-    let result = crate::agent::stages::run_react_loop(context.clone(), 5).await;
-    assert!(
-        matches!(result, LoopResult::HookStopped { .. }),
-        "Hook stop 必须经唯一退出口返回 HookStopped，实际 {result:?}"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "Stop 之后不得发起模型请求");
-    assert_eq!(
-        context.session.async_result_mailbox.state_of(&id),
-        Some(crate::session::async_result_mailbox::AsyncResultState::Suspended),
-        "未处理结果必须挂起，而不是保持 Ready 或伪装 Covered"
-    );
-    assert!(!context.session.async_result_mailbox.has_ready());
-    assert_eq!(context.session.async_result_mailbox.pending_count(), 1);
+    let result = crate::agent::stages::run_react_loop(ctx.clone(), 4).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(ctx.session.turn.current_step(), 4);
+    assert!(ctx.session.queue.is_empty_sync());
+    let transcript = ctx.session.transcript.read();
+    assert!(transcript.compact_protected_ids().is_empty());
+    let messages = transcript.visible_messages();
+    assert_eq!(messages.len(), 8);
+    for pair in messages.chunks_exact(2) {
+        let BaseMessage::Ai { used_inputs, .. } = pair[1] else {
+            panic!("missing response");
+        };
+        assert_eq!(used_inputs.len(), 1);
+        assert_eq!(used_inputs[0].0, pair[0].id());
+    }
 }

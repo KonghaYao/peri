@@ -120,10 +120,10 @@ fn input(id: MessageId, text: &str) -> MqInput {
     MqInput {
         id,
         kind: MessageKind::Prompt,
-        source: MessageSource::UserInput,
+        source: MessageSource::ChannelMessage,
         payload: PersistedPayload::Message(human(id, text)),
         policy: MessagePolicy::ensure_processing(),
-        original_draft: Some(text.to_owned()),
+        original_draft: None,
         plugin_selections: Vec::new(),
     }
 }
@@ -417,7 +417,14 @@ async fn cancel_deletes_by_watermark_and_reports_state() {
     let id = MessageId::new();
     fixture
         .data
-        .mq_enqueue(&main, input(id, "cancel me"))
+        .mq_enqueue(
+            &main,
+            MqInput {
+                source: MessageSource::UserInput,
+                original_draft: Some("cancel me".to_owned()),
+                ..input(id, "cancel me")
+            },
+        )
         .await
         .unwrap();
     let outcome = fixture.data.mq_cancel(&main, id).await.unwrap();
@@ -503,10 +510,10 @@ async fn query_clear_and_tree_deletion_follow_the_thread_scope() {
     assert_eq!(rows, 0);
 }
 
-/// 远端接纳 `EnsureProcessing` 消息同样维护工作意图：`idle → working`，不解除 `stopped`。
+/// 远端首次接纳合格输入，原执行已停止也不影响其资格。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn remote_acceptance_promotes_idle_without_unlocking_stopped() {
+async fn remote_acceptance_grants_work_after_stop() {
     use peri_acp_types::thread::WorkState;
 
     let fixture = fixture().await;
@@ -539,8 +546,8 @@ async fn remote_acceptance_promotes_idle_without_unlocking_stopped() {
         .unwrap();
     assert_eq!(
         fixture.data.load_meta(&thread).await.unwrap().work_state,
-        WorkState::Stopped,
-        "EnsureProcessing 也不解除显式停止"
+        WorkState::Working,
+        "新的 EnsureProcessing 首次接纳时获得资格"
     );
 }
 
@@ -718,10 +725,10 @@ async fn remote_conflicting_reacceptance_does_not_promote_work_state() {
     );
 }
 
-/// 同 ID 重试时存储侧文本可能被重新序列化；`same_payload` 判定为同一条时仍须提升。
+/// 同 ID 重试时存储侧文本可能被重新序列化；`same_payload` 判定为同一条时不重复提升。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn remote_normalized_retry_promotes_work_intent() {
+async fn remote_normalized_retry_keeps_work_intent() {
     use peri_acp_types::thread::WorkState;
 
     let fixture = fixture().await;
@@ -757,8 +764,8 @@ async fn remote_normalized_retry_promotes_work_intent() {
     assert_eq!(again.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         fixture.data.load_meta(&thread).await.unwrap().work_state,
-        WorkState::Working,
-        "same_payload 确认的同一条消息必须提升工作意图"
+        WorkState::Idle,
+        "相同消息不得重复授予执行资格"
     );
 }
 

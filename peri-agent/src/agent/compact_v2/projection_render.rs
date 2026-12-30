@@ -409,6 +409,7 @@ impl<'message> MessageDraft<'message> {
                 child_skill_ceiling: *child_skill_ceiling,
             },
             BaseMessage::Ai { .. } => BaseMessage::Ai {
+                used_inputs: Vec::new(),
                 id,
                 content,
                 tool_calls: tool_calls.unwrap_or_else(|| source.tool_calls().to_vec()),

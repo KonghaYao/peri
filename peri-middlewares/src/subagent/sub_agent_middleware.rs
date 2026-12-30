@@ -7,7 +7,6 @@ use super::AgentModelSelection;
 use super::AgentResult;
 use super::AgentResultTool;
 use super::Arc;
-use super::BaseMessage;
 use super::BaseTool;
 use super::BoxToolWrapper;
 use super::ClaudeAgentFrontmatter;
@@ -159,7 +158,7 @@ impl SubAgentMiddlewareConfig {
 
 /// SubAgentMiddleware - injects `Agent` tool into the parent agent
 ///
-/// In the `before_agent` phase, provides `SubAgentTool` to the parent agent via `collect_tools`,
+/// During catalog assembly, provides `SubAgentTool` to the parent agent via `collect_tools`,
 /// enabling the LLM to call the `Agent` tool to delegate sub-tasks to specialized sub-agents.
 ///
 /// `#[derive(Clone)]`：字段全为 Arc/Option，clone 廉价；builder 需要同时把本中间件
@@ -201,13 +200,6 @@ pub struct SubAgentMiddleware {
     pub(super) system_builder: Option<peri_agent::session::factory::SystemPromptBuilder>,
     /// Parent agent cancellation token (passed to child agent, supports user interruption)
     pub(super) cancel: Option<AgentCancellationToken>,
-    /// Shared reference to parent agent message snapshot, written in before_agent, read by Fork child agent
-    pub(super) parent_messages: Option<Arc<RwLock<Vec<BaseMessage>>>>,
-    /// Registered hooks for SubagentStart/SubagentStop lifecycle events
-    pub(super) registered_hooks: Arc<Vec<crate::hooks::types::RegisteredHook>>,
-    /// 父链装配期共享；Reason 目录重绑及 middleware clone 不重置 lifecycle once。
-    pub(super) lifecycle_dispatcher:
-        Arc<std::sync::OnceLock<Option<Arc<crate::hooks::dispatcher::HookDispatcher>>>>,
     /// Per-child agent event handler factory: takes agent_id → returns handler for that child.
     #[allow(clippy::type_complexity)]
     pub(super) child_handler_factory:
@@ -262,9 +254,6 @@ impl SubAgentMiddleware {
             llm_factory,
             system_builder: None,
             cancel: None,
-            parent_messages: None,
-            registered_hooks: Arc::new(Vec::new()),
-            lifecycle_dispatcher: Arc::new(std::sync::OnceLock::new()),
             child_handler_factory: None,
             parent_agent_id: Arc::new(RwLock::new(None)),
             parent_session: Arc::new(RwLock::new(None)),
@@ -322,23 +311,6 @@ impl SubAgentMiddleware {
     #[must_use]
     pub fn with_cancel(mut self, cancel: AgentCancellationToken) -> Self {
         self.cancel = Some(cancel);
-        self
-    }
-
-    /// Set shared parent message reference for Fork child agent inheritance
-    #[must_use]
-    pub fn with_parent_messages(mut self, messages: Arc<RwLock<Vec<BaseMessage>>>) -> Self {
-        self.parent_messages = Some(messages);
-        self
-    }
-
-    /// Set registered hooks for SubagentStart/SubagentStop lifecycle events
-    #[must_use]
-    pub fn with_registered_hooks(
-        mut self,
-        hooks: Vec<crate::hooks::types::RegisteredHook>,
-    ) -> Self {
-        self.registered_hooks = Arc::new(hooks);
         self
     }
 
@@ -405,18 +377,11 @@ impl SubAgentMiddleware {
             Arc::clone(&self.llm_factory),
             cwd.to_string(),
         );
-        tool.lifecycle_dispatcher = Arc::clone(&self.lifecycle_dispatcher);
         if let Some(ref builder) = self.system_builder {
             tool = tool.with_system_builder(Arc::clone(builder));
         }
         if let Some(ref cancel) = self.cancel {
             tool = tool.with_cancel(cancel.clone());
-        }
-        if let Some(ref pm) = self.parent_messages {
-            tool = tool.with_parent_messages(Arc::clone(pm));
-        }
-        if !self.registered_hooks.is_empty() {
-            tool = tool.with_registered_hooks(self.registered_hooks.to_vec());
         }
         if let Some(ref factory) = self.child_handler_factory {
             tool = tool.with_child_handler_factory(Arc::clone(factory));
@@ -555,14 +520,6 @@ impl Middleware for SubAgentMiddleware {
             tools.push(Box::new(AgentResultTool::new()));
         }
         tools
-    }
-
-    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        // Snapshot current state.messages to shared reference for Fork child agent inheritance
-        if let Some(ref pm) = self.parent_messages {
-            *pm.write() = state.messages().to_vec();
-        }
-        Ok(())
     }
 
     async fn before_reason_catalog(

@@ -63,13 +63,10 @@ pub struct AgentOutput {
     pub text: String,
     pub steps: usize,
     pub tool_calls: Vec<(ToolCall, ToolResult)>,
-    /// Agent 停止原因。传给 Stop hook 的 source 字段。
-    /// 例如 "agent_complete"（正常结束）、"max_iterations"（达到上限）等。
-    /// 目前仅正常完成时为 None，未来可扩展更多 reason。
+    /// 运行结束时的停止原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
-    /// Stop hook block 继续原因。Some 表示 hook 要求 agent 继续工作。
-    /// 由 HookMiddleware::after_agent 设置，executor 检测后跳过 Done 继续循环。
+    /// 内部中间件的提醒去重标记，不能替代队列或绕过 Stop。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_continue: Option<String>,
 }

@@ -112,14 +112,13 @@ async fn recovery_reminder_survives_an_earlier_failed_attempt() {
     );
     // 失败水位是「该次尝试开始时的 MQ 水位」：一个在 Receive 之前失败的尝试
     // （例如 attach 被并发预留拒绝）会把刚注入的提醒也算作已尝试。
-    let watermark = host.queue(&thread_id).admission_watermark().await.unwrap();
-    assert!(watermark.is_some(), "提醒必须在队列中");
-    host.cfg
-        .session_manager
-        .get_session(&thread_id)
-        .expect("会话运行时仍在")
-        .activation
-        .record_failed_attempt(watermark);
+    let inputs = host.queue(&thread_id).activation_ids().await.unwrap();
+    assert!(!inputs.is_empty(), "提醒必须在队列中");
+    {
+        let runtime = host.cfg.session_manager.get_session(&thread_id).unwrap();
+        runtime.activation.admit(inputs.into());
+        runtime.activation.record_failed_attempt();
+    }
 
     recovery.launch(&report).await;
 
@@ -412,7 +411,6 @@ async fn busy_after_prepare_allows_explicit_reentry_with_the_same_reminder() {
         }
     };
     assert_eq!(request.session_id, id);
-    assert!(request.mq_steering && !request.pending_result);
     let epoch = continuation::take_continuation_for_request(
         host.sessions.lock().await.get_mut(&id).unwrap(),
         &request,
@@ -423,8 +421,6 @@ async fn busy_after_prepare_allows_explicit_reentry_with_the_same_reminder() {
         dispatch_prompt_turn(
             serde_json::json!({"sessionId": id, "message": {"role": "user", "content": []}}),
             PromptOrigin::Continuation {
-                mq_steering: request.mq_steering,
-                pending_result: request.pending_result,
                 recovery: request.recovery,
             },
             Some(epoch),

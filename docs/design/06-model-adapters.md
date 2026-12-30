@@ -20,7 +20,7 @@ Agent 的模型桥将历史、工具定义及 system prompt 组成 `ModelRequest
 
 普通内容块供展示和工具调度；`ProviderState` 另保存保持顺序的原生 output items，并绑定 endpoint、model、profile 和 credential reference。同一绑定重放原生项时，必须替换普通内容投影，避免重复发送。协议不依赖 `previous_response_id` 或 server 保存的 conversation。
 
-切换绑定时先验证普通内容与原生状态一致，再只投影普通内容。旧 encrypted reasoning 不跨绑定转发。无法解释的可执行项或不一致的编辑历史显式失败。Micro 不拆开需要完整保留的原生交换，Full 的新摘要不携带旧 provider 状态。[重放实现](../../peri-model/src/openai_responses/replay.rs) · [Compact](18-context-compaction.md)
+切换绑定时先验证普通内容与原生状态一致，再只投影普通内容。旧 encrypted reasoning 不跨绑定转发。无法解释的可执行项或不一致的编辑历史显式失败。异步压缩保留需要完整回放的原生交换。新摘要不携带旧 provider 状态。[重放实现](../../peri-model/src/openai_responses/replay.rs) · [Compact](18-context-compaction.md)
 
 ## 流、取消与重试
 

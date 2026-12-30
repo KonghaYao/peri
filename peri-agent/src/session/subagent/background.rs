@@ -20,9 +20,9 @@ use crate::session::subagent::lifecycle::BgCleanupGuard;
 use crate::session::subagent::lifecycle::BgStopEmitV2;
 
 use crate::session::subagent::terminal_settlement::TerminalMqRoute;
-use crate::session::subagent::types::{
-    ChildRunOutcome, SubagentFailure, SubagentLifecycleStart, SubagentLifecycleStop,
-};
+use crate::session::subagent::types::{ChildRunOutcome, SubagentFailure};
+#[cfg(test)]
+use crate::session::subagent::types::{SubagentLifecycleStart, SubagentLifecycleStop};
 
 use crate::session::subagent::v2_bridge::SubagentStopV2Input;
 use crate::session::subagent::v2_bridge::V2SubagentContext;
@@ -69,19 +69,6 @@ pub(super) fn confirm_background_start(
     result
 }
 
-struct ResumedMailboxGuard(Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>);
-
-impl Drop for ResumedMailboxGuard {
-    fn drop(&mut self) {
-        if let Some(mailbox) = &self.0 {
-            mailbox.block_uncovered(
-                "background",
-                "child execution ended without terminal settlement",
-            );
-        }
-    }
-}
-
 // ─── 后台运行 ────────────────────────────────────────────────────────────────
 
 /// 后台子 agent：tokio::spawn 包装运行 + TaskManager 注册（S3.1 gate）+ 收尾。
@@ -91,7 +78,7 @@ pub(super) async fn spawn_background_subagent(
     child_thread_id: String,
     agent_name: String,
     prompt: String,
-    cwd: String,
+    #[cfg(test)] cwd: String,
     max_iterations: usize,
     bg_event_sender: Option<tokio::sync::mpsc::UnboundedSender<ExecutorEvent>>,
     task_manager: Option<Arc<TaskManager>>,
@@ -100,8 +87,8 @@ pub(super) async fn spawn_background_subagent(
     session_resources: Option<Arc<dyn SessionResources>>,
     terminal_route: Option<TerminalMqRoute>,
     deregister_runtime: Option<DeregisterRuntimeFn>,
-    on_subagent_start: Option<SubagentLifecycleStart>,
-    on_subagent_stop: Option<SubagentLifecycleStop>,
+    #[cfg(test)] on_subagent_start: Option<SubagentLifecycleStart>,
+    #[cfg(test)] on_subagent_stop: Option<SubagentLifecycleStop>,
     register_runtime: Option<RegisterRuntimeFn>,
     parent_agent_id: Option<AgentId>,
     parent_tool_call_id: Option<String>,
@@ -148,6 +135,7 @@ pub(super) async fn spawn_background_subagent(
     let child_thread_id_for_task = child_thread_id.clone();
     let agent_name_for_task = agent_name.clone();
     let prompt_summary_for_task = prompt_summary.clone();
+    #[cfg(test)]
     let cwd_for_task = cwd.clone();
     let panic_task_id = task_id.clone();
     let panic_thread_id = child_thread_id.clone();
@@ -259,14 +247,6 @@ pub(super) async fn spawn_background_subagent(
         );
         let context = v2_ctx.context;
         let session = v2_ctx.session;
-        let mut resumed_mailbox = if resuming {
-            let mailbox = session.async_result_mailbox();
-            let guard = ResumedMailboxGuard(Some(Arc::clone(&mailbox)));
-            mailbox.resume_scope();
-            Some(guard)
-        } else {
-            None
-        };
         // Start/Stop emit 需要 event_bus（partial move 后仍可用）+ 统一身份键
         let event_bus_for_emit = v2_ctx.event_bus;
         let subagent_agent_id = v2_ctx.agent_id;
@@ -300,7 +280,7 @@ pub(super) async fn spawn_background_subagent(
         );
         let bg_stop_handler = bg_forwarder_handler.clone();
 
-        // 真实子会话身份：hook 载荷 agent_id 的来源（不是 agent 名）。
+        #[cfg(test)]
         if let Some(on_start) = &on_subagent_start {
             on_start(
                 &child_thread_id_for_task,
@@ -591,6 +571,7 @@ pub(super) async fn spawn_background_subagent(
                 output_summary = result.output.clone();
             }
         }
+        #[cfg(test)]
         if let Some(ref on_stop) = on_subagent_stop {
             on_stop(
                 &child_thread_id_for_task,
@@ -666,11 +647,6 @@ pub(super) async fn spawn_background_subagent(
             Ok(())
         };
         let parked_inbox = permit_result.is_ok() && !explicit_close;
-        if permit_result.is_ok() {
-            if let Some(guard) = &mut resumed_mailbox {
-                guard.0 = None;
-            }
-        }
         // 先注销再释放执行准入，避免 resume 重新注册后被本次停驻覆盖。
         if parked_inbox {
             crate::session::subagent::lifecycle::park_child_inbox(

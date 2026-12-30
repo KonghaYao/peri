@@ -32,7 +32,8 @@ async fn a_partially_failed_completion_flush_broadcasts_the_committed_row() {
         .await;
     drain(&mut events);
 
-    memory.fail_next_appends(1);
+    // Reject the first group and its one redelivery. The second group still commits.
+    memory.fail_next_appends(2);
     log.finish_turn("req-1", TurnOutcome::Completed("end_turn".into()))
         .await;
 
@@ -112,7 +113,8 @@ async fn a_completion_flush_that_persists_nothing_fails_the_turn() {
     log.ingest("session/update", &chunk("hello")).await;
     drain(&mut events);
 
-    memory.fail_next_appends(1);
+    // Exercise a persistent outage through the retry, not a transient rejection.
+    memory.fail_next_appends(2);
     log.finish_turn("req-1", TurnOutcome::Completed("end_turn".into()))
         .await;
 
@@ -174,7 +176,7 @@ async fn a_cancelled_turn_stays_cancelled_when_its_completion_flush_fails() {
     log.ingest("session/update", &chunk("hello")).await;
     drain(&mut events);
 
-    memory.fail_next_appends(1);
+    memory.fail_next_appends(2);
     log.finish_turn("req-1", TurnOutcome::Completed("cancelled".into()))
         .await;
 

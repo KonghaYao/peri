@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::CompactFileInfo;
 use crate::messages::BaseMessage;
 
-/// Full Compact 摘要消息的内部续接标记。
+/// 摘要消息的内部续接标记。
 ///
 /// 必须保持单行：识别方按完整首行匹配，不解析多行结构。
 pub const CONTINUATION_HINT: &str = "[Context has been compacted. The summary below replaces history. For each active skill in Recovery resources whose body was archived, including preloads, use SkillTool by exact name before the next work that depends on it. Its body is authoritative. If a reload fails, follow its guidance (DiscoverSkillsTool when directed) or report it cannot be recovered. A newer explicit user instruction takes precedence. Wait for needed results. Check state only if it can change the next action.]";
@@ -35,19 +35,13 @@ pub fn is_continuation_hint(text: &str) -> bool {
     })
 }
 
-/// 自动 Micro 最小净收益的默认分母：完整上下文窗口的 1/10，向上取整。
-///
-/// 运行期分母由 [`CompactConfig::micro_min_gain_divisor`] 持有；本常量只作为
-/// 默认值，避免在决策代码中复制数字。
-pub const MICRO_MIN_GAIN_DIVISOR: u32 = 10;
-
-/// 升级到 Full Compact 的原因（事件契约字段）。
+/// 旧事件中升级到 Full Compact 的原因，保留用于兼容读取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FullEscalationReason {
     /// Micro 回收不足
     InsufficientReclaim,
-    /// 达到强制 Full 阈值
+    /// 历史事件的强制阈值
     ForceThresholdExceeded,
     /// 历史驻留字节超过独立预算
     ResidentHistoryBudgetExceeded,
@@ -55,10 +49,12 @@ pub enum FullEscalationReason {
     ManualForce,
 }
 
-/// Compact 执行的语义结果（事件契约字段）。
+/// Compact 事件结果。当前异步路径发出 Applied 或 Failed，旧变体供历史读取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactOutcome {
+    Applied,
+    Failed,
     /// 本轮未应用 Compact。
     Skipped,
     /// Micro 规划或提交失败；未发布新投影。
@@ -93,7 +89,8 @@ impl CompactOutcome {
     pub fn has_applied_change(self) -> bool {
         matches!(
             self,
-            Self::MicroApplied
+            Self::Applied
+                | Self::MicroApplied
                 | Self::SmartApplied
                 | Self::FullApplied
                 | Self::MicroAppliedThenFullFailed
@@ -102,7 +99,7 @@ impl CompactOutcome {
         )
     }
 
-    /// 是否已成功应用 Full Compact。
+    /// 历史事件是否已成功应用 Full Compact。
     #[must_use]
     pub fn is_full_applied(self) -> bool {
         matches!(self, Self::FullApplied)
@@ -115,7 +112,7 @@ impl CompactOutcome {
     }
 }
 
-/// 自动 Micro 延后的结构化原因（事件契约字段）。
+/// 旧版 Micro 延后的结构化原因，保留用于历史事件解码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactDeferralReason {
@@ -138,7 +135,7 @@ pub struct CompactDeferral {
     pub min_gain_tokens: u64,
 }
 
-/// 从消息历史提取保留的文件摘要（full compact 输出解析）。
+/// 从消息历史提取保留的文件信息。
 pub fn extract_file_info(messages: &[BaseMessage]) -> Vec<CompactFileInfo> {
     let mut files = Vec::new();
     for msg in messages {
@@ -157,7 +154,7 @@ pub fn extract_file_info(messages: &[BaseMessage]) -> Vec<CompactFileInfo> {
     files
 }
 
-/// 从消息历史提取保留的 Skill 名称列表（full compact 输出解析）。
+/// 从消息历史提取保留的 Skill 名称列表。
 pub fn extract_skill_names<'a>(messages: impl IntoIterator<Item = &'a BaseMessage>) -> Vec<String> {
     let mut skills = Vec::new();
     for msg in messages {
@@ -208,8 +205,8 @@ pub fn extract_skill_tool_names<'a>(
 
 /// 从早期 continuation 摘要的 `SkillTool("name")` 恢复 skill 清单。
 ///
-/// Full 提交后原始 `SkillTool` 调用会被 shrink 掉，后续 compact 只能从摘要
-/// 文本里继承这份历史清单；否则第二次 Full 会把它们遗忘。
+/// 历史版本归档的原始 `SkillTool` 调用可能已从热态释放。
+/// 恢复旧会话时可从 continuation 摘要中读取当时保存的技能清单。
 pub fn extract_skill_names_from_summaries<'a>(
     messages: impl IntoIterator<Item = &'a BaseMessage>,
 ) -> Vec<String> {
@@ -463,17 +460,8 @@ use crate::tools::ContextRetention;
 fn default_true() -> bool {
     true
 }
-fn default_false() -> bool {
-    false
-}
 fn default_threshold_095() -> f64 {
     0.95
-}
-fn default_threshold_075() -> f64 {
-    0.75
-}
-fn default_stale_steps() -> usize {
-    2
 }
 /// 显式配置只可增加保护；语义策略来自工具目录，不再按名字永久豁免。
 fn default_excluded_tools() -> Vec<String> {
@@ -482,56 +470,16 @@ fn default_excluded_tools() -> Vec<String> {
 fn default_summary_max_tokens() -> u32 {
     16000
 }
-/// 单次 Full Compact 内允许的逻辑摘要生成次数（首轮 + 恢复）。
+/// 单次异步压缩内允许的逻辑摘要生成次数（首轮 + 恢复）。
 fn default_summary_max_requests() -> u32 {
     3
-}
-fn default_max_consecutive_failures() -> u32 {
-    3
-}
-fn default_smart_keep_recent_msgs() -> usize {
-    5
-}
-fn default_smart_keep_recent_tools() -> usize {
-    3
-}
-fn default_headroom_tokens() -> u64 {
-    8192
 }
 /// 历史正文驻留预算默认 128 MiB（`own + inherited` 的 `reserved` 下界）。
 fn default_max_resident_history_bytes() -> u64 {
     128 * 1024 * 1024
 }
-fn default_tool_result_keep_chars() -> usize {
-    2000
-}
-fn default_micro_field_threshold_chars() -> usize {
-    500
-}
-fn default_micro_field_keep_head_chars() -> usize {
-    350
-}
-fn default_micro_field_keep_tail_chars() -> usize {
-    100
-}
-fn default_micro_min_gain_divisor() -> u32 {
-    MICRO_MIN_GAIN_DIVISOR
-}
-/// 分母必须为正；零值不是「不限」，而是明确的配置错误。
-fn deserialize_positive_divisor<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = u32::deserialize(deserializer)?;
-    if value == 0 {
-        return Err(serde::de::Error::custom(
-            "micro_min_gain_divisor must be positive",
-        ));
-    }
-    Ok(value)
-}
 /// serde 反序列化时校验 compact 阈值在 [0.0, 1.0] 范围内，
-/// 超出则 clamp 并发出警告。防止配置错误导致 compact 的 Full 升级路径
+/// 超出则 clamp 并发出警告，防止配置错误导致自动压缩阈值
 /// 被静默绕过（如 auto_compact_threshold 误设为 1.2 时 budget_pct 永不满足条件）。
 fn deserialize_threshold_range<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
@@ -556,35 +504,21 @@ where
 /// Compact 系统配置（纯数据契约；配置来源为外部配置文件）。
 ///
 /// 反序列化时自动 clamp 阈值到 [0.0, 1.0] 并 warn，防止配置错误导致
-/// budget 检查被静默绕过。实验性异步压缩由 beta flag `async-compact-v1`
-/// 开启，不在此配置中重复设开关。
+/// budget 检查被静默绕过。摘要仅异步生成。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactConfig {
     #[serde(default = "default_true")]
     pub auto_compact_enabled: bool,
-    /// Full Compact 自动触发阈值（百分比，0.0–1.0）。
+    /// Async Compact 自动触发阈值（百分比，0.0–1.0）。
     #[serde(
         default = "default_threshold_095",
         deserialize_with = "deserialize_threshold_range"
     )]
     pub auto_compact_threshold: f64,
-    #[serde(default = "default_threshold_075")]
-    pub micro_compact_threshold: f64,
-    #[serde(default = "default_stale_steps")]
-    pub micro_compact_stale_steps: usize,
-    /// 自动 Micro 最小净收益的分母：完整上下文窗口的 1/N，向上取整。
-    ///
-    /// 默认 10（10%）。零值不是「不限」，而是明确的配置错误；外部反序列化拒绝零值，
-    /// 程序内构造的零值按最严格口径（N=1）处理。
-    #[serde(
-        default = "default_micro_min_gain_divisor",
-        deserialize_with = "deserialize_positive_divisor"
-    )]
-    pub micro_min_gain_divisor: u32,
     /// 显式附加保护工具名；默认空，工具目录中的语义保护仍优先。
-    #[serde(default = "default_excluded_tools")]
-    pub micro_excluded_tools: Vec<String>,
-    /// Full Compact 摘要的**长度目标上限**（不是 provider 输出上限的覆写）。
+    #[serde(default = "default_excluded_tools", alias = "micro_excluded_tools")]
+    pub excluded_tools: Vec<String>,
+    /// Async Compact 摘要的**长度目标上限**（不是 provider 输出上限的覆写）。
     ///
     /// 有效目标 = `min(summary_max_tokens, 当前模型已解析的单次输出上限)`；目标只
     /// 影响提示词中的长度说明，实际请求预算仍来自同一已解析上限，二者同源（H6）。
@@ -592,57 +526,19 @@ pub struct CompactConfig {
     /// 而是明确的配置错误（`CompactSummaryBudgetInvalid`）。
     #[serde(default = "default_summary_max_tokens")]
     pub summary_max_tokens: u32,
-    /// 单次 Full Compact 内允许的逻辑摘要生成次数（首轮 1 次 + 恢复至多 N-1 次）。
+    /// 单次异步压缩内允许的逻辑摘要生成次数（首轮 1 次 + 恢复至多 N-1 次）。
     ///
     /// 空响应重新生成、截断续写与格式补全共用这一个预算：每次调用摘要模型前
     /// 递增计数，绝不发起第 N+1 次逻辑生成。值为 1 时只运行首次生成（不恢复）；
     /// 0 不是「不限」，而是明确的配置错误（`CompactSummaryBudgetInvalid`）。
     #[serde(default = "default_summary_max_requests")]
     pub summary_max_requests: u32,
-    #[serde(default = "default_max_consecutive_failures")]
-    pub max_consecutive_failures: u32,
-
-    // ── Smart Compact 配置 ──────────────────────────────────────────────
-    /// `DEPRECATED` 不再使用。Smart Compact 已计划废弃并收敛为 Micro Compact。
-    /// 当前仅保留字段以兼容旧配置，但运行时始终按 false 处理。
-    #[serde(default = "default_false")]
-    pub smart_compact_enabled: bool,
-    /// Smart Compact：保留最近 N 条 User/Assistant 对话消息
-    #[serde(default = "default_smart_keep_recent_msgs")]
-    pub smart_keep_recent_msgs: usize,
-    /// Smart Compact：保留最近 M 个工具调用结果
-    #[serde(default = "default_smart_keep_recent_tools")]
-    pub smart_keep_recent_tools: usize,
-
-    // ── 投影与压力控制 ──────────────────────────────────────────────────
-    /// 目标上下文余量 token 数（用于 ContextPressure 计算）
-    #[serde(default = "default_headroom_tokens")]
-    pub target_headroom_tokens: u64,
     /// 历史正文驻留字节上限（`own + inherited` 的 `reserved` 下界之和）。
     ///
-    /// 与 token 压力独立：超过后强制一次 Full，Full 成功后仍超限只记录残余，
+    /// 超限时尝试发起异步压缩。
     /// 不做硬准入或终止运行。0 表示关闭该门控。
     #[serde(default = "default_max_resident_history_bytes")]
     pub max_resident_history_bytes: u64,
-    /// 工具结果保留的最小字符数
-    #[serde(default = "default_tool_result_keep_chars")]
-    pub tool_result_keep_chars: usize,
-    /// 单个工具输入字段触发截断的字符阈值。
-    #[serde(default = "default_micro_field_threshold_chars")]
-    pub micro_field_threshold_chars: usize,
-    /// 单个工具输入字段截断时保留的头部字符数。
-    #[serde(default = "default_micro_field_keep_head_chars")]
-    pub micro_field_keep_head_chars: usize,
-    /// 单个工具输入字段截断时保留的尾部字符数。
-    #[serde(default = "default_micro_field_keep_tail_chars")]
-    pub micro_field_keep_tail_chars: usize,
-    /// Shadow mode：只估算不应用
-    #[serde(default)]
-    pub shadow_mode_enabled: bool,
-    /// Cache-aware 策略：高缓存命中时延迟清理
-    #[serde(default)]
-    pub cache_aware_enabled: bool,
-
     // ── Retention Metadata ──────────────────────────────────────────────
     /// 工具 retention 映射（工具名小写 → retention 分类）
     /// 只可增加保护，不可覆盖工具目录中的硬语义保护或授权未知副作用退场。
@@ -656,24 +552,10 @@ impl Default for CompactConfig {
         Self {
             auto_compact_enabled: default_true(),
             auto_compact_threshold: default_threshold_095(),
-            micro_compact_threshold: default_threshold_075(),
-            micro_compact_stale_steps: default_stale_steps(),
-            micro_min_gain_divisor: default_micro_min_gain_divisor(),
-            micro_excluded_tools: default_excluded_tools(),
+            excluded_tools: default_excluded_tools(),
             summary_max_tokens: default_summary_max_tokens(),
             summary_max_requests: default_summary_max_requests(),
-            max_consecutive_failures: default_max_consecutive_failures(),
-            smart_compact_enabled: default_false(),
-            smart_keep_recent_msgs: default_smart_keep_recent_msgs(),
-            smart_keep_recent_tools: default_smart_keep_recent_tools(),
-            target_headroom_tokens: default_headroom_tokens(),
             max_resident_history_bytes: default_max_resident_history_bytes(),
-            tool_result_keep_chars: default_tool_result_keep_chars(),
-            micro_field_threshold_chars: default_micro_field_threshold_chars(),
-            micro_field_keep_head_chars: default_micro_field_keep_head_chars(),
-            micro_field_keep_tail_chars: default_micro_field_keep_tail_chars(),
-            shadow_mode_enabled: false,
-            cache_aware_enabled: false,
             tool_retention_map: HashMap::new(),
         }
     }
@@ -687,24 +569,10 @@ impl Default for CompactConfig {
 pub const LEGACY_COMPACT_KEYS: [&str; 1] = ["ptl_max_retries"];
 
 impl CompactConfig {
-    #[must_use]
-    pub fn has_valid_micro_min_gain_divisor(&self) -> bool {
-        self.micro_min_gain_divisor > 0
-    }
-
-    pub fn has_valid_micro_field_limits(&self) -> bool {
-        self.micro_field_threshold_chars > 0
-            && self
-                .micro_field_keep_head_chars
-                .saturating_add(self.micro_field_keep_tail_chars)
-                < self.micro_field_threshold_chars
-    }
-
     /// 在已有配置基础上应用环境变量覆盖
     pub fn apply_env_overrides(&mut self) {
         if std::env::var("DISABLE_COMPACT").is_ok() {
             self.auto_compact_enabled = false;
-            self.micro_compact_threshold = 1.0;
         }
         if std::env::var("DISABLE_AUTO_COMPACT").is_ok() {
             self.auto_compact_enabled = false;

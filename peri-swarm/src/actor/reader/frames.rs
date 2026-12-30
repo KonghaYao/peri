@@ -29,7 +29,7 @@ impl ItemLog {
     /// A partly failed batch keeps its committed groups: they are broadcast
     /// before the failure is reported. The error is returned so the caller can
     /// fail a non-cancelled turn instead of ending "successful but without
-    /// text"; nothing is retried here. The failure is only logged: the session
+    /// text" after the bounded delivery attempt. The session
     /// state follows the caller's terminal, so a cancelled turn still returns
     /// to idle instead of being marked failed by a lost group.
     ///
@@ -121,7 +121,7 @@ impl ItemLog {
             .collect();
         let mut committed = BTreeMap::new();
         let result = self
-            .append_items_tracked(keyed, ProgressWrite::WhileTurnOpen, &mut committed)
+            .append_items_tracked(keyed, ProgressWrite::Completion, &mut committed)
             .await;
         // Broadcast every committed group first: one rejected store group must
         // not hide the rows of the same flush that are already durable.

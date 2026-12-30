@@ -231,8 +231,7 @@ async fn test_background_path_emits_v2_start_stop_exactly_once() {
 async fn test_bg_fork_path_emits_v2_start_stop_exactly_once() {
     let (bg_tx, mut bg_rx) = tokio::sync::mpsc::unbounded_channel::<ExecutorEvent>();
     let registry = Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> =
-        Arc::new(RwLock::new(vec![BaseMessage::human("ctx for bg fork")]));
+    let parent_messages = vec![BaseMessage::human("ctx for bg fork")];
     let bridge = make_bridge();
     let bridge_for_host = Arc::clone(&bridge);
     let host =
@@ -244,7 +243,7 @@ async fn test_bg_fork_path_emits_v2_start_stop_exactly_once() {
             Some(Arc::clone(&bridge_for_host) as Arc<dyn peri_agent::agent::LangfuseBridgeLike>);
         host.with_rebuilt_host(sub_host)
     };
-    let t = host.bind(make_tool_with_bridge(&bridge).with_parent_messages(parent_messages));
+    let t = host.bind(make_tool_with_bridge(&bridge));
     let result = host
         .invoke_and_wait(
             &t,
@@ -253,7 +252,7 @@ async fn test_bg_fork_path_emits_v2_start_stop_exactly_once() {
                 "run_in_background": true,
                 "prompt": "bg fork task"
             }),
-            host.context(&[]),
+            host.context(&parent_messages),
         )
         .await;
     assert!(result.is_ok(), "bg fork 应启动成功: {:?}", result.err());

@@ -6,14 +6,14 @@ fn scope_writes_are_isolated_and_preserve_sibling_fields() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let cases = [
-        (InstallScope::User, home.path().join("settings.json")),
+        (InstallScope::User, home.path().join("plugin-settings.json")),
         (
             InstallScope::Project,
-            project.path().join(".claude/settings.json"),
+            project.path().join(".peri/plugin-settings.json"),
         ),
         (
             InstallScope::Local,
-            project.path().join(".claude/settings.local.json"),
+            project.path().join(".peri/plugin-settings.local.json"),
         ),
     ];
     for (scope, settings_path) in &cases {
@@ -43,13 +43,13 @@ fn scoped_toggle_without_session_never_falls_back_to_user_settings() {
         assert!(super::update_enabled_plugins("plugin", scope, home.path(), None).is_err());
         assert!(super::remove_from_enabled_plugins("plugin", &scope, home.path(), None).is_err());
     }
-    assert!(!home.path().join("settings.json").exists());
+    assert!(!home.path().join("plugin-settings.json").exists());
 }
 
 #[test]
 fn malformed_settings_are_not_overwritten_on_enable() {
     let home = tempfile::tempdir().unwrap();
-    let settings_path = home.path().join("settings.json");
+    let settings_path = home.path().join("plugin-settings.json");
     for content in ["{malformed", "[]", "null"] {
         std::fs::write(&settings_path, content).unwrap();
         assert!(
@@ -61,7 +61,7 @@ fn malformed_settings_are_not_overwritten_on_enable() {
 
 fn seed_marketplace(cache: &Path, version: &str) {
     let root = cache.join("scope-market");
-    let plugin = root.join("plugins/scoped/.claude-plugin");
+    let plugin = root.join("plugins/scoped/.peri-plugin");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(root.join("marketplace.json"), serde_json::json!({
         "name": "scope-market", "plugins": [{"name": "scoped", "source": "plugins/scoped", "version": version}]
@@ -85,7 +85,7 @@ async fn production_port_scoped_install_update_uninstall_preserves_user_settings
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         seed_marketplace(cache.path(), "1.0.0");
-        let settings = home.path().join("settings.json");
+        let settings = home.path().join("plugin-settings.json");
         std::fs::write(
             &settings,
             r#"{"theme":"keep","enabledPlugins":{"other":true},"pluginConfigs":{"secret":"keep"}}"#,
@@ -165,7 +165,7 @@ async fn production_port_scope_validation_precedes_install_copy_and_records() {
                 .await
                 .is_err());
             assert!(!home.path().join("plugins").exists());
-            assert!(!home.path().join("settings.json").exists());
+            assert!(!home.path().join("plugin-settings.json").exists());
             assert!(!missing.exists());
         }
     }
@@ -268,7 +268,7 @@ async fn production_port_user_scope_does_not_acquire_session_identity() {
         .await
         .unwrap();
     assert!(installed.project_path.is_none());
-    assert!(!project.path().join(".claude").exists());
+    assert!(!project.path().join(".peri").exists());
     manager
         .uninstall(
             &installed.id,

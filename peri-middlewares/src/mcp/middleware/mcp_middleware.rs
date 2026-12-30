@@ -28,7 +28,7 @@ pub struct McpMiddleware {
     /// `None` = 未装配会话上下文（print 模式 / 既有测试），不过滤。
     pub(super) session_id: Option<String>,
     pub(super) discover_catalog: Arc<parking_lot::RwLock<Option<SharedToolMap>>>,
-    /// session 取消令牌（发现任务持有；触发后 before_agent 不再投影/spawn）
+    /// session 取消令牌（发现任务持有；触发后 before_reason_catalog 不再投影/spawn）
     pub(super) cancel: AgentCancellationToken,
     /// 是否已向模型提示过 tool search 用法（每个会话实例恰好一次）
     pub(super) hint_sent: AtomicBool,
@@ -140,7 +140,7 @@ impl McpMiddleware {
         }
     }
 
-    /// 幂等发现驱动（决策 B）：装配后立即 / pool 连接完成事件 / before_agent
+    /// 幂等发现驱动（决策 B）：装配后立即 / pool 连接完成事件 / before_reason_catalog
     /// 三挂点共用同一执行体。
     ///
     /// 幂等性由两侧注册表投影保证：`project_connected` / `project_sources`
@@ -178,7 +178,7 @@ impl McpMiddleware {
 
 /// 发现驱动执行体（决策 B；[`McpMiddleware::ensure_discovery`] 与装配面
 /// pool 连接完成钩子共用）。无 tokio runtime 时跳过 spawn（装配期测试等
-/// 场景；before_agent 幂等兜底，不 panic）。
+/// 场景；before_reason_catalog 幂等兜底，不 panic）。
 pub(crate) fn run_ensure_discovery(
     pool: &Arc<McpClientPool>,
     registry: Option<&Arc<McpSkillRegistry>>,
@@ -280,12 +280,12 @@ pub(crate) fn run_ensure_discovery(
         skills_face_closed,
     );
     let Some(_runtime) = tokio::runtime::Handle::try_current().ok() else {
-        // 无 tokio runtime（装配期/纯函数测试）：跳过 spawn，before_agent
+        // 无 tokio runtime（装配期/纯函数测试）：跳过 spawn，before_reason_catalog
         // 幂等兜底（生产路径恒在 runtime 内，不触发本分支）。
         return;
     };
     for (name, handle_token) in projection.to_discover {
-        // 仅置位者 spawn（审查 M1）：装配后立即 / 连接完成事件 / before_agent
+        // 仅置位者 spawn（审查 M1）：装配后立即 / 连接完成事件 / before_reason_catalog
         // 三个挂点可并发执行，同代已 Started 时跳过 spawn；换代立即独立发现，
         // 不等待旧代任务结束。注册表按 handle token 拒绝旧代回写。
         if !registry.mark_discovery_started(&name, handle_token.clone()) {
@@ -575,7 +575,7 @@ impl McpMiddleware {
     /// 以仅 TUI/诊断受众的 Info reminder 投递。
     ///
     /// 首条推送附 tool search 提示（每个会话恰好一次），后续只推送变化行。
-    pub(super) async fn push_status_changes(&self, state: &mut dyn hook_state::QueueState) {
+    pub(super) async fn push_status_changes(&self, state: &dyn hook_state::QueueState) {
         let changes = self.pool.drain_pending_changes();
         if !changes.is_empty() {
             let producer = state.v2_producer();
@@ -625,7 +625,7 @@ impl McpMiddleware {
     /// 自定义通知 → canonical Info reminder（`Diagnostic` / `custom_notification`）。
     ///
     /// 受众不含 `Model`：server 自由文本不进入模型上下文；`Info` 不唤醒会话。
-    pub(super) async fn push_custom_notifications(&self, state: &mut dyn hook_state::QueueState) {
+    pub(super) async fn push_custom_notifications(&self, state: &dyn hook_state::QueueState) {
         let notifications = self.pool.drain_pending_notifications();
         if notifications.is_empty() {
             return;
@@ -700,12 +700,26 @@ impl Middleware for McpMiddleware {
         tools
     }
 
-    /// 首轮用户 turn：注入 MCP 基础情况概览（覆盖"初始化已完成、无上下线
-    /// 事件"的场景）。由 executor 在首 turn 组装前调用。
-    async fn first_turn_reminder(
+    fn system_mcp(&self) -> Option<&dyn hook_state::SystemMcp> {
+        Some(self)
+    }
+
+    async fn before_reason_catalog(
         &self,
-        state: &mut dyn hook_state::QueueState,
-    ) -> peri_agent::error::AgentResult<Option<String>> {
+        state: &mut dyn hook_state::CatalogState,
+    ) -> peri_agent::error::AgentResult<()> {
+        self.publish_discover_catalog(state);
+        self.ensure_discovery();
+        if let Some(queue) = state.notifications() {
+            self.push_status_changes(queue).await;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl hook_state::SystemMcp for McpMiddleware {
+    fn connection_summary(&self) -> peri_agent::error::AgentResult<Option<QueuedMessage>> {
         let Some(body) = self.overview_text() else {
             return Ok(None);
         };
@@ -731,52 +745,14 @@ impl Middleware for McpMiddleware {
                 middleware: self.name().to_string(),
                 reason: error.to_string(),
             })?;
-        state.enqueue_v2_message(QueuedMessage::system_reminder(
+        Ok(Some(QueuedMessage::system_reminder(
             MessageKind::Info,
             QueueMessageSource::SystemInjected,
             reminder,
-        ));
-        Ok(None)
+        )))
     }
 
-    /// 每轮投映 pool 已连接 server → 触发 MCP skill 发现（决策 B：before_agent
-    /// 保留为幂等增量挂点，装配后立即 / pool 连接完成事件共用同一执行体）。
-    ///
-    /// - registry 未装配 / cancel 已触发 → 直接返回（零动作）；
-    /// - `project_connected` 内部完成断连清理（有移除才触发 on_change）；
-    /// - 需发现的 (name, handle) 同步置 Started 后 spawn 发现任务（持
-    ///   session cancel token）。发现本身静默：不向 state 写任何消息。
-    /// - 命令面（`command_registry` 装配时）：同 connected 列表以
-    ///   [`crate::mcp::skill_discovery::mcp_source_key`] 投影来源
-    ///   （Started/断连清理），发现任务完成回写经
-    ///   [`crate::mcp::skill_discovery::run_discovery_with_cache`] 双写（元数据面 +
-    ///   命令面）。
-    async fn before_agent(
-        &self,
-        state: &mut dyn hook_state::BeforeAgentState,
-    ) -> peri_agent::error::AgentResult<()> {
-        self.publish_discover_catalog(state);
-        self.ensure_discovery();
-        Ok(())
-    }
-
-    async fn before_reason_catalog(
-        &self,
-        state: &mut dyn hook_state::CatalogState,
-    ) -> peri_agent::error::AgentResult<()> {
-        self.publish_discover_catalog(state);
-        self.ensure_discovery();
-        Ok(())
-    }
-
-    /// 启动闸门：System MCP 未完成 transport / initialize / 能力协商 / 必需工具
-    /// 检查前不得进入 Compact / Reason / Act（契约 2）。
-    ///
-    /// - 无 System 依赖时零动作：普通 MCP 的 pending / failed 永不阻塞启动；
-    /// - 候选经 `StartupState` 暂存，失败或取消时随本次 state 丢弃，不落 middleware
-    ///   字段、不发布 ready、不写宿主共享工具表；
-    /// - 既有 discovery 与状态通知行为不变（仍在 `before_agent` / `before_model`）。
-    async fn before_react_start(
+    async fn ensure_ready(
         &self,
         state: &mut dyn hook_state::StartupState,
     ) -> peri_agent::error::AgentResult<()> {
@@ -795,15 +771,5 @@ impl Middleware for McpMiddleware {
                 Err(admission.startup_agent_error(SystemReadinessError::RequiredTools { source }))
             }
         }
-    }
-
-    /// 每轮 ReAct 迭代：drain 状态变化缓冲并以 Info 消息推送（不唤醒循环；
-    /// 空闲期变化由下个 turn 首轮 Receive 消费）。
-    async fn before_model(
-        &self,
-        state: &mut dyn hook_state::BeforeModelState,
-    ) -> peri_agent::error::AgentResult<()> {
-        self.push_status_changes(state).await;
-        Ok(())
     }
 }

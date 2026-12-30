@@ -153,7 +153,7 @@ pub(crate) fn tool_name_in(names: &[String], tool_name: &str) -> bool {
 /// 构造 workflow agent 的模型边界（M4）。
 ///
 /// base system 为按 workflow 能力投影后的冻结输入；动态贡献**在每次
-/// `ModelRequest` 构造时**从同一条链读取（`before_agent` 已填充缓存），组合
+/// `ModelRequest` 构造时**从同一条链读取（`before_reason_catalog` 已填充缓存），组合
 /// 统一走 `combine_system_prompt_with_dynamic`（M1 权威，分隔符与 reserved
 /// marker 校验不在此重复实现）。
 pub(crate) fn workflow_model_bridge(

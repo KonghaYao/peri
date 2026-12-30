@@ -70,8 +70,6 @@ use peri_model::ModelStream;
 use peri_model::ModelStreamEvent;
 #[cfg(not(windows))]
 use peri_model::StopReason;
-#[cfg(not(windows))]
-use peri_model::TokenUsage;
 use serial_test::serial;
 use std::collections::HashMap;
 #[cfg(not(windows))]
@@ -81,9 +79,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken as AgentCancellationToken;
-
-#[path = "compact_command_test.rs"]
-mod compact_command_tests;
 
 #[path = "ownership_recovery_test.rs"]
 mod ownership_recovery_tests;
@@ -380,6 +375,14 @@ impl SessionResources for CompactStore {
         self.inner.set_work_state(id, state).await
     }
 
+    async fn stop_work_for_inputs(
+        &self,
+        id: &ThreadId,
+        inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
+        self.inner.stop_work_for_inputs(id, inputs).await
+    }
+
     fn local_dispatch_namespace(&self) -> Option<&std::path::Path> {
         self.inner.local_dispatch_namespace()
     }
@@ -456,13 +459,6 @@ impl SessionResources for CompactStore {
     }
 }
 
-impl CompactStore {
-    /// 夹具侧直接读回持久化历史（走门面的一致快照，不另开连接）。
-    async fn load_payloads(&self, id: &ThreadId) -> anyhow::Result<Vec<PersistedPayload>> {
-        Ok(self.inner.load_session_snapshot(id).await?.payloads)
-    }
-}
-
 fn make_host_sessions(ctx: &SessionContext, payloads: Vec<PersistedPayload>) -> SharedSessions {
     let state = SessionState {
         session_id: ctx.session_id.clone(),
@@ -481,10 +477,8 @@ fn make_host_sessions(ctx: &SessionContext, payloads: Vec<PersistedPayload>) -> 
         cancel_token: Some(ctx.cancel.clone()),
         interaction_gate: Arc::new(tokio::sync::Mutex::new(())),
         host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        continuation_armed: false,
         continuation_epoch: 0,
         continuation_in_flight: false,
-        continuation_mq_steering_pending: false,
         recovery_settlement_pending: false,
         view_only: false,
         frozen: Some(crate::host::executor_flow_tests::make_sentinel_frozen()),
@@ -503,6 +497,15 @@ fn make_host_sessions(ctx: &SessionContext, payloads: Vec<PersistedPayload>) -> 
 async fn make_compact_context(
     dir: &tempfile::TempDir,
     model: Arc<dyn Model>,
+) -> (SessionContext, Arc<CompactStore>, SharedSessions) {
+    let history = vec![BaseMessage::human(OLD), BaseMessage::ai("old answer")];
+    make_compact_context_with_history(dir, model, history).await
+}
+
+async fn make_compact_context_with_history(
+    dir: &tempfile::TempDir,
+    model: Arc<dyn Model>,
+    history: Vec<BaseMessage>,
 ) -> (SessionContext, Arc<CompactStore>, SharedSessions) {
     // 夹具与生产同构：门面来自同一次打开，并经公共会话创建入口保存完整身份。
     let (_bridge, facade) = peri_resources::sessions::open_store_and_facade_for_tests(
@@ -550,7 +553,6 @@ async fn make_compact_context(
     ctx.thread_id = Some(thread_id.clone());
     ctx.session_resources = Some(store.clone());
     ctx.session_access = None;
-    let history = vec![BaseMessage::human(OLD), BaseMessage::ai("old answer")];
     store
         .append_history(
             &thread_id,
@@ -574,24 +576,16 @@ async fn make_compact_context(
 async fn make_compact_turn(
     ctx: &SessionContext,
     sessions: &SharedSessions,
-    trigger_full: bool,
+    force_overflow: bool,
 ) -> TurnInput {
     let stage = crate::host::executor_flow_tests::make_stage_build(ctx);
     let stage_build: StageBuildFn = Arc::new(move |request| {
         let (mut output, cache) = stage(request)?;
-        if trigger_full {
-            // 模拟上一 Reason 的有效高压 usage，Full 本身走真实 Compact stage/事务。
-            output
-                .context
-                .compact
-                .token_tracker
-                .write()
-                .accumulate(&TokenUsage {
-                    input_tokens: 196_000,
-                    output_tokens: 1,
-                    cache_creation_input_tokens: None,
-                    cache_read_input_tokens: None,
-                });
+        if force_overflow {
+            // 真实估算超窗才能保证先完成异步发布，再由主模型写入触发故障的回复。
+            output.context.compact.context_budget =
+                Some(peri_agent::agent::ContextBudget::new(8192));
+            output.context.compact.compact_config = Some(Default::default());
             output.context.compact.compact_llm = Some(Arc::new(SummaryModel));
         }
         Ok((output, cache))
@@ -808,7 +802,8 @@ async fn completed_turn_keeps_working_while_processing_work_is_pending() {
             MqInput {
                 id: pending_id,
                 kind: MessageKind::Prompt,
-                source: MessageSource::UserInput,
+                // 新到的渠道消息自行授予处理资格。用户草稿需经发送准入。
+                source: MessageSource::ChannelMessage,
                 payload: PersistedPayload::Message(BaseMessage::Human {
                     id: pending_id,
                     content: "still queued".into(),

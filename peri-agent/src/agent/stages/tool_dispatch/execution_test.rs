@@ -508,6 +508,7 @@ async fn test_dispatch_concurrent_preserves_typed_subagent_failure() {
 async fn test_settle_results_mixed_ready_settled() {
     let ctx = make_test_ctx();
     let approval = ApprovalOutcome {
+        baselines: Default::default(),
         ready_calls: vec![ToolCall {
             id: "call_ready".to_string(),
             name: "Read".to_string(),
@@ -915,3 +916,22 @@ fn input_summary_truncates_overlong_input_to_200_chars() {
     assert_eq!(summary, "界".repeat(200));
 }
 include!("execution_image_projection_test.rs");
+
+#[test]
+fn local_interruption_is_not_evidence_that_a_dispatched_mcp_write_stopped() {
+    use crate::agent::stages::tool_dispatch::execution::dispatch_error_evidence;
+    use crate::tools::ToolExecutionStatus;
+    for code in [
+        EffectiveToolErrorCode::Timeout,
+        EffectiveToolErrorCode::Cancelled,
+    ] {
+        assert_eq!(
+            dispatch_error_evidence(code, true).unwrap().status,
+            ToolExecutionStatus::Unknown
+        );
+        assert_ne!(
+            dispatch_error_evidence(code, false).unwrap().status,
+            ToolExecutionStatus::Unknown
+        );
+    }
+}

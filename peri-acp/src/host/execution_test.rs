@@ -48,19 +48,11 @@ fn run_kind_maps_origin_to_execution_queued_continuation() {
         (PromptOrigin::Scheduled, "execution"),
         (PromptOrigin::QueuedUser, "queued"),
         (
-            PromptOrigin::Continuation {
-                mq_steering: true,
-                pending_result: false,
-                recovery: false,
-            },
+            PromptOrigin::Continuation { recovery: false },
             "continuation",
         ),
         (
-            PromptOrigin::Continuation {
-                mq_steering: false,
-                pending_result: false,
-                recovery: true,
-            },
+            PromptOrigin::Continuation { recovery: true },
             "continuation",
         ),
     ] {
@@ -82,11 +74,7 @@ async fn internal_execution_announces_identity_and_matching_terminal() {
     harness.complete_child("identity-child").await;
     let response = crate::host::dispatch_prompt_turn(
         json!({"sessionId": harness.session_id, "message":{"role":"user", "content":[]}}),
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
         &harness.sessions,
         &harness.locks,
@@ -126,11 +114,7 @@ async fn pending_continuation_is_computed_after_attempt_cleanup_on_assembly_fail
         .frozen = None;
     let error = crate::host::dispatch_prompt_turn(
         json!({"sessionId": harness.session_id, "message":{"role":"user", "content":[]}}),
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
         &harness.sessions,
         &harness.locks,

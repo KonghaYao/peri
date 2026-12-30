@@ -2,8 +2,7 @@
 //!
 //! 设计单一事实源：`docs/design/05-beta-flags.md`。flag **存在性**的唯一权威是本模块
 //! 的 [`BETA_FLAGS`]（与 MetaHarness 常量表同址，集中声明）：settings 校验、装配方
-//! 与 TUI 都从本表取值，消费方不写字符串字面量。当前注册 `async-compact-v1`
-//! （默认关闭）。新增 flag 仍按本契约接入。
+//! 与 TUI 都从本表取值，消费方不写字符串字面量。新增 flag 仍按本契约接入。
 //!
 //! 边界（设计 §定位）：
 //! - flag 不是通用配置：常态能力参数用各自领域的 typed 字段表达；
@@ -40,19 +39,8 @@ pub struct BetaFlag {
     pub lifecycle: BetaFlagLifecycle,
 }
 
-/// `async-compact-v1`：实验性异步压缩开关。
-pub const ASYNC_COMPACT_V1: &str = "async-compact-v1";
-
-/// Beta flag 清单（顺序即 TUI 面板区块顺序，发布后保持稳定）。
-///
-/// `async-compact-v1` 默认关闭：开启后自动压缩在软阈值尝试后台摘要，硬阈值由 Full
-/// 兜底，随新会话装配生效。注册表只为 flag 提供身份与生效时机；装配方按冻结值消费，
-/// 不在此处解释能力语义。
-pub const BETA_FLAGS: &[BetaFlag] = &[BetaFlag {
-    id: ASYNC_COMPACT_V1,
-    description: "Run automatic compaction asynchronously with background summaries.",
-    lifecycle: BetaFlagLifecycle::NewSession,
-}];
+/// Session betas shown by the config panel. Async compaction is unconditional.
+pub const BETA_FLAGS: &[BetaFlag] = &[];
 
 /// 按稳定 id 查注册表，未知 id 按未覆盖处理。
 pub fn find(id: &str) -> Option<&'static BetaFlag> {

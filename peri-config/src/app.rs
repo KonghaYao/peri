@@ -497,7 +497,11 @@ impl AppConfig {
             .chain(BUILTIN_INSTANCE_POLICY_KEYS.iter())
             .copied()
             .chain(std::iter::once(BUILT_IN_SUBAGENTS_KEY))
-            .chain([SESSION_TITLE_KEY, PREDICTION_KEY])
+            .chain([
+                SESSION_TITLE_KEY,
+                PREDICTION_KEY,
+                peri_acp_types::meta_harness::PLUGIN_SOURCE_KEY,
+            ])
             // v5 能力名是 builtin 能力的开关身份；旧 `*Middleware` 键保留为
             // 确定性映射的兼容 adapter（#409 §8.6），M4 清理时删除。
             .chain(

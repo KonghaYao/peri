@@ -85,7 +85,7 @@ pub(in super::super) fn handle_history_committed(
 ///
 /// 提交事实有两个来源：`peri/history_committed` 通知，以及窗口页响应自带的
 /// `committedTail`/`checkpointId`。后者让逐条 position 提升后不必等下一次
-/// Full Compact 才封印。
+/// 异步压缩才封印。
 pub(super) fn apply_commit_and_release(
     state: &mut BridgeState,
     info: &crate::kit::history_window::HistoryCommitInfo,
@@ -482,7 +482,7 @@ pub(in super::super) fn handle_window_page_loaded(
                 );
             }
             // 页响应自带 durable tail/checkpoint，等于逐条持久回执：提升过的
-            // live 条目可在本次响应内封印并进入释放计划，不必等下一次 Full Compact。
+            // live 条目可在本次响应内封印并进入释放计划，不必等下一次异步压缩。
             if let (Some(committed_tail), Some(checkpoint_id)) = (
                 response.committed_tail.as_ref(),
                 response.checkpoint_id.as_ref(),

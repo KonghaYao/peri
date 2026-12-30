@@ -59,25 +59,25 @@ impl PluginSourceAdmission {
     /// （不产生清单解析副作用，也不留下可被照抄的候选内容）。
     pub fn load_aggregated_readonly(
         self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         cwd: Option<&Path>,
     ) -> Result<Option<PluginLoadResult>, LoaderError> {
         if self.is_closed() {
             return Ok(None);
         }
-        loader::load_enabled_plugins_aggregated_readonly(claude_dir, cwd).map(Some)
+        loader::load_enabled_plugins_aggregated_readonly(plugin_dir_root, cwd).map(Some)
     }
 
     /// MCP 合并的插件输入：`Closed` ⇒ 空列表且**不读插件目录**（严格 MCP 路径
     /// 的失败也不会被触发——关闭的会话不因插件 MCP 配置而启动失败）。
     pub fn load_for_mcp(
         self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         cwd: Option<&Path>,
     ) -> Result<Vec<LoadedPlugin>, LoaderError> {
         if self.is_closed() {
             return Ok(Vec::new());
         }
-        loader::load_enabled_plugins_for_mcp(claude_dir, cwd)
+        loader::load_enabled_plugins_for_mcp(plugin_dir_root, cwd)
     }
 }

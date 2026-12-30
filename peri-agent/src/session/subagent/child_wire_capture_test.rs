@@ -3,7 +3,7 @@
 //! 覆盖范围：`SubagentSpawnConfig` → `build_subagent_session_v2` →
 //! `AgentModelBridge`（生产装配函数与真实 bridge 组合），用 mock `Model`
 //! 捕获真实 `ModelRequest`，断言最终请求面（system + messages）：
-//! 子身份（子能力投影）恰一次、不含父冻结字节；贡献（`before_agent` 后填充）
+//! 子身份（子能力投影）恰一次、不含父冻结字节；贡献（`before_input` 后填充）
 //! 恰一次并经统一组合权威合并；定义型 / fork / live resume 共用同一装配点。
 //!
 //! **不覆盖**（不得据此宣称 H2 全完成）：ACP 端到端与真实 middlewares 生产
@@ -188,7 +188,7 @@ impl peri_model::Model for CaptureModel {
     }
 }
 
-/// 子链贡献夹具：`before_agent` 之后才写入（模拟 Skills / ToolSearch 的真实
+/// 子链贡献夹具：`before_input` 之后才写入（模拟 Skills / ToolSearch 的真实
 /// 时序）——bridge 必须在请求时读取，而不是装配前拍快照。
 struct LateChildContribution {
     contribution: Arc<Mutex<Option<String>>>,
@@ -207,9 +207,9 @@ impl crate::middleware::r#trait::Middleware for LateChildContribution {
             .clone()
     }
 
-    async fn before_agent(
+    async fn before_input(
         &self,
-        _state: &mut dyn crate::middleware::capabilities::BeforeAgentState,
+        _state: &mut dyn crate::middleware::capabilities::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
         let mut slot = self
             .contribution
@@ -561,7 +561,7 @@ async fn child_external_instructions_are_wire_only_across_resume_and_nested_fork
         .any(|m| m.content().contains("EXTERNAL_ONLY_SENTINEL")));
 }
 
-/// 定义型 spawn：身份恰一次（bridge base），贡献在 `before_agent` 后进入同一
+/// 定义型 spawn：身份恰一次（bridge base），贡献在 `before_input` 后进入同一
 /// 请求；messages 不重复身份。
 #[tokio::test]
 async fn defined_child_request_carries_identity_and_contributions_exactly_once() {

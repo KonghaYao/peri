@@ -75,7 +75,7 @@ pub(super) async fn run_receive_with_budget(
     });
     // 预算耗尽时只消费循环开始时已存在的可消费前缀；其余留在 MQ，
     // 不能先出队再补历史。Stop 生效时不因预算推迟。
-    let (consumed, deferred) = if stop_requested {
+    let (mut consumed, deferred) = if stop_requested {
         (selected, Vec::new())
     } else if let Some(watermark) = exhausted_after.as_ref() {
         let cut = selected
@@ -90,6 +90,7 @@ pub(super) async fn run_receive_with_budget(
     } else {
         (selected, Vec::new())
     };
+    let unknown_mcp = super::tool_dispatch::mcp_guard::reconcile(&queue, &mut consumed).await?;
     let budget_deferred_count = deferred
         .iter()
         .filter(|item| item.entry.policy.ensures_processing())
@@ -170,7 +171,9 @@ pub(super) async fn run_receive_with_budget(
             MessageKind::Defer => defer_count += 1,
             MessageKind::Info => info_count += 1,
         }
-        if entry.policy.disposition(&execution) == MessageDisposition::Process {
+        if item.status == MqReceiveStatus::Committed
+            && entry.policy.disposition(&execution) == MessageDisposition::Process
+        {
             wake_up_count += 1;
             if let Some(id) = payload_id(&entry.payload) {
                 process_message_ids.push(id);
@@ -270,6 +273,10 @@ pub(super) async fn run_receive_with_budget(
         .into());
     }
 
+    if let Some(warning) = unknown_mcp {
+        return Err(anyhow::anyhow!(warning).into());
+    }
+
     Ok(ReceiveOutput {
         consumed_count,
         wake_up_count,
@@ -294,10 +301,6 @@ async fn process_entry(
     status: MqReceiveStatus,
 ) {
     let message = QueuedMessage::from_mq_entry(entry.clone());
-    // McpNotification 也承载被动订阅和仅界面可见的诊断。按持久化策略
-    // 恢复处理责任，避免普通通知在移交历史时被升级为 Ready。
-    let terminal_result =
-        entry.source.is_background_completion() && entry.policy.ensures_processing();
     let delivery_id = message.delivery_id;
     let payload_id = payload_id(&entry.payload);
 
@@ -308,24 +311,6 @@ async fn process_entry(
             .transcript
             .write()
             .mirror_committed_payload(entry.payload.clone());
-        if let (Some(delivery_id), true) = (delivery_id, terminal_result) {
-            if let PersistedPayload::SystemReminder { reminder, .. } = &entry.payload {
-                if let Err(error) = context.session.async_result_mailbox.mark_canonical_ready(
-                    delivery_id,
-                    reminder,
-                    entry.source.clone(),
-                    None,
-                ) {
-                    // 身份冲突是确定性的：结果保护责任无法登记，但 MQ 行已移交，
-                    // 不能回滚；留下可关联诊断并继续处理后续输入。
-                    tracing::warn!(
-                        delivery_id = %delivery_id.as_uuid(),
-                        %error,
-                        "conflicting canonical terminal delivery identity"
-                    );
-                }
-            }
-        }
         if !newly_committed {
             return;
         }
@@ -352,12 +337,8 @@ async fn process_entry(
         let id = delivery_id.unwrap_or_default();
         match resources.load_message_flags(&thread_id, &[id]).await {
             Ok(flags) if flags.get(&id).is_some_and(|flags| flags.excluded) => {
-                // 归档原文不得回灌热态；派生模型视图会按保护记录重新投影。
-                tracing::warn!(
-                    delivery_id = %id.as_uuid(),
-                    "protected async result canonical reminder is excluded; \
-                     derived model view will re-append it"
-                );
+                // A duplicate delivery must never resurrect archived history.
+                tracing::debug!(delivery_id = %id.as_uuid(), "already archived");
             }
             Ok(_) => {
                 context

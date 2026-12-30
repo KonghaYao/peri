@@ -123,7 +123,6 @@ impl SubagentChainAssembler for SessionBoundAssembler {
         ));
         bound.parent_cwd = session.store().cwd.to_string();
         bound.cancel = Some(session.config().cancel_token.as_ref().clone());
-        bound.parent_messages = None;
         bound.inherited_tool_filter = tool_filter;
         // 只把有效的执行工具给下一层，不能把尚指向顶层的 Agent 模板带给 worker。
         bound.parent_tools = Arc::new(

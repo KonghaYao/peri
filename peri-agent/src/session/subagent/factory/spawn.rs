@@ -74,7 +74,9 @@ pub(super) async fn spawn_subagent_impl(
         task_manager,
         on_bg_complete,
         langfuse_bridge,
+        #[cfg(test)]
         on_subagent_start,
+        #[cfg(test)]
         on_subagent_stop,
         register_runtime,
         deregister_runtime,
@@ -269,7 +271,7 @@ pub(super) async fn spawn_subagent_impl(
         } else if let Some(parent) = parent {
             // 无持久化路径（测试/遗留）：只能用父会话内存副本对齐 canonical 与 flags。
             // 继承区只可能落在父会话热态仍有效的条目上——已排除条目自己不构成继承来源，
-            // 父会话 Full Compact 释放它们之后这里取不到 canonical 是正确结果。
+            // 父会话异步压缩释放它们之后这里取不到 canonical 是正确结果。
             let transcript = parent.transcript();
             let transcript = transcript.read();
             let mut canonical = transcript
@@ -492,6 +494,7 @@ pub(super) async fn spawn_subagent_impl(
         child_thread_id.clone(),
         agent_name.clone(),
         prompt,
+        #[cfg(test)]
         cwd.clone(),
         max_iterations,
         bg_event_sender,
@@ -501,7 +504,9 @@ pub(super) async fn spawn_subagent_impl(
         session_resources,
         terminal_route,
         deregister_runtime,
+        #[cfg(test)]
         on_subagent_start,
+        #[cfg(test)]
         on_subagent_stop,
         register_runtime,
         parent_agent_id,

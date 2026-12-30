@@ -133,20 +133,6 @@ impl SubagentLlmSource {
         &self.model_name
     }
 
-    /// hook 槽位等**无子链**的消费方入口：只做 plain bridge（仅 session id），
-    /// 不参与子身份 / 请求时 contribution 装配。
-    ///
-    /// 这**不是**子 Agent 装配旁路：子链一律经 [`Self::into_react_llm`] 装身份与
-    /// provider；本入口仅服务 hook 的独立 LLM 消费者。
-    #[must_use]
-    pub fn into_plain_bridge(self) -> Box<dyn ReactLLM + Send + Sync> {
-        let mut bridge = crate::agent::model_bridge::AgentModelBridge::new(self.model);
-        if let Some(session_id) = self.session_id {
-            bridge = bridge.with_session_id(session_id);
-        }
-        Box::new(bridge)
-    }
-
     /// 在子链装配点转成最终 ReactLLM：装 bridge（身份 + 请求时贡献 provider）。
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_react_llm(
@@ -200,13 +186,11 @@ impl SubagentCancelPolicy {
     }
 }
 
-/// 子 agent 生命周期 hook 触发闭包（middlewares 构造，内部触发 RegisteredHook）。
-///
-/// 参数：(child_thread_id, agent_name, cwd)。`child_thread_id` 是子会话的真实
-/// 身份（= v2 `child_agent_id`），hook 载荷的 `agent_id` 即来自它——不能用
-/// agent 名代替（同名 agent 的多次执行必须可区分）。
+/// 测试专用探针，用于阻塞或观测子任务收尾时机。
+#[cfg(test)]
 pub type SubagentLifecycleStart = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 /// 参数：(child_thread_id, agent_name, cwd, result, is_error)。
+#[cfg(test)]
 pub type SubagentLifecycleStop = Arc<dyn Fn(&str, &str, &str, &str, bool) + Send + Sync>;
 
 // ─── 子链装配（依赖反转，ARC-MIDDLEWARE-001） ───────────────────────────────
@@ -395,7 +379,7 @@ pub struct SubagentSpawnConfig {
     pub compact_config: Option<CompactConfig>,
     /// 上下文预算（None = 不追踪 token 使用率）
     pub context_budget: Option<ContextBudget>,
-    /// Full Compact 专用 LLM（None 时 Full Compact 跳过）
+    /// 异步摘要模型。未注入时无法启动生成任务。
     pub compact_llm: Option<Arc<dyn peri_model::Model>>,
     // ── 运行时通道 ──
     /// 会话资源门面（None = 不落库，仅测试/遗留路径）
@@ -410,10 +394,10 @@ pub struct SubagentSpawnConfig {
     pub on_bg_complete: Option<peri_acp_types::tasks::OnBgCompleteFn>,
     /// Langfuse bridge
     pub langfuse_bridge: Option<Arc<dyn LangfuseBridgeLike>>,
-    /// 生命周期 hook 触发闭包（middlewares 构造）
-    pub on_subagent_start: Option<SubagentLifecycleStart>,
-    /// 生命周期 hook 触发闭包（middlewares 构造）
-    pub on_subagent_stop: Option<SubagentLifecycleStop>,
+    #[cfg(test)]
+    pub(crate) on_subagent_start: Option<SubagentLifecycleStart>,
+    #[cfg(test)]
+    pub(crate) on_subagent_stop: Option<SubagentLifecycleStop>,
     /// 子 agent 启动注册回调
     pub register_runtime: Option<RegisterRuntimeFn>,
     /// 子 agent 结束注销回调
@@ -632,7 +616,7 @@ pub struct SubagentResumeConfig {
     pub compact_config: Option<CompactConfig>,
     /// 上下文预算（None = 不追踪 token 使用率）
     pub context_budget: Option<ContextBudget>,
-    /// Full Compact 专用 LLM（None 时 Full Compact 跳过）
+    /// 异步摘要模型。未注入时无法启动生成任务。
     pub compact_llm: Option<Arc<dyn peri_model::Model>>,
     // ── 运行时通道 ──
     /// 会话资源门面（必填：恢复现场来源）
@@ -650,10 +634,10 @@ pub struct SubagentResumeConfig {
     pub on_bg_complete: Option<peri_acp_types::tasks::OnBgCompleteFn>,
     /// Langfuse bridge
     pub langfuse_bridge: Option<Arc<dyn LangfuseBridgeLike>>,
-    /// 生命周期 hook 触发闭包（middlewares 构造）
-    pub on_subagent_start: Option<SubagentLifecycleStart>,
-    /// 生命周期 hook 触发闭包（middlewares 构造）
-    pub on_subagent_stop: Option<SubagentLifecycleStop>,
+    #[cfg(test)]
+    pub(crate) on_subagent_start: Option<SubagentLifecycleStart>,
+    #[cfg(test)]
+    pub(crate) on_subagent_stop: Option<SubagentLifecycleStop>,
     /// 子 agent 启动注册回调
     pub register_runtime: Option<RegisterRuntimeFn>,
     /// 子 agent 结束注销回调
@@ -762,11 +746,6 @@ impl Debug for SubagentSpawnConfig {
             .field("task_manager_present", &self.task_manager.is_some())
             .field("on_bg_complete_present", &self.on_bg_complete.is_some())
             .field("langfuse_bridge_present", &self.langfuse_bridge.is_some())
-            .field(
-                "on_subagent_start_present",
-                &self.on_subagent_start.is_some(),
-            )
-            .field("on_subagent_stop_present", &self.on_subagent_stop.is_some())
             .field("register_runtime_present", &self.register_runtime.is_some())
             .field(
                 "deregister_runtime_present",
@@ -825,11 +804,6 @@ impl Debug for SubagentResumeConfig {
             .field("task_manager_present", &self.task_manager.is_some())
             .field("on_bg_complete_present", &self.on_bg_complete.is_some())
             .field("langfuse_bridge_present", &self.langfuse_bridge.is_some())
-            .field(
-                "on_subagent_start_present",
-                &self.on_subagent_start.is_some(),
-            )
-            .field("on_subagent_stop_present", &self.on_subagent_stop.is_some())
             .field("register_runtime_present", &self.register_runtime.is_some())
             .field(
                 "deregister_runtime_present",

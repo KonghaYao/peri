@@ -47,7 +47,6 @@ pub(crate) fn make_manifest_with_commands(commands: Vec<PluginCommand>) -> Plugi
         },
         agents: None,
         skills: None,
-        hooks: None,
         mcp_servers: None,
         output_styles: None,
         options: None,
@@ -659,7 +658,6 @@ fn test_merge_plugin_mcp_servers() {
         agents_dirs: vec![],
         mcp_servers: HashMap::new(),
         data_path: PathBuf::new(),
-        hooks_config: None,
         marketplace: String::new(),
         scope: test_plugin_scope(),
     };
@@ -697,7 +695,6 @@ fn test_merge_plugin_mcp_servers() {
         agents_dirs: vec![],
         mcp_servers: HashMap::new(),
         data_path: PathBuf::new(),
-        hooks_config: None,
         marketplace: String::new(),
         scope: test_plugin_scope(),
     };
@@ -735,9 +732,9 @@ fn test_merge_plugin_mcp_servers() {
 fn test_load_plugins_success() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_dir = dir.path().join("my-plugin");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_dir.join(".peri-plugin").join("plugin.json"),
         r#"{"name":"my-plugin","version":"1.0.0"}"#,
     )
     .unwrap();
@@ -802,7 +799,7 @@ fn test_load_plugins_synthetic_manifest_fallback() {
         .join("1.0.0");
     std::fs::create_dir_all(&plugin_install_path).unwrap();
 
-    // marketplaces_cache_dir() 读取的是 ~/.claude/plugins/marketplaces，
+    // marketplaces_cache_dir() 读取的是 ~/.peri/plugins/marketplaces，
     // 测试中无法覆盖。直接测试 try_generate_synthetic_manifest_fallback 函数，
     // 验证当 marketplace 缓存不在默认路径时返回 false。
     let result = super::try_generate_synthetic_manifest_fallback(
@@ -829,9 +826,9 @@ fn test_try_generate_synthetic_manifest_fallback_no_marketplace() {
 fn test_try_generate_synthetic_manifest_fallback_already_has_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_path = dir.path().join("has-manifest");
-    std::fs::create_dir_all(plugin_path.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_path.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_path.join(".claude-plugin").join("plugin.json"),
+        plugin_path.join(".peri-plugin").join("plugin.json"),
         r#"{"name":"existing","version":"1.0.0"}"#,
     )
     .unwrap();
@@ -843,7 +840,7 @@ fn test_try_generate_synthetic_manifest_fallback_already_has_manifest() {
 
     // 原有内容保持不变
     let content =
-        std::fs::read_to_string(plugin_path.join(".claude-plugin").join("plugin.json")).unwrap();
+        std::fs::read_to_string(plugin_path.join(".peri-plugin").join("plugin.json")).unwrap();
     assert!(content.contains("existing"));
 }
 
@@ -851,9 +848,9 @@ fn test_try_generate_synthetic_manifest_fallback_already_has_manifest() {
 fn test_load_enabled_plugins() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_dir = dir.path().join("my-plugin");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_dir.join(".peri-plugin").join("plugin.json"),
         r#"{"name":"my-plugin","version":"1.0.0"}"#,
     )
     .unwrap();
@@ -880,7 +877,7 @@ fn test_load_enabled_plugins() {
     .unwrap();
 
     let settings = r#"{"enabledPlugins":["my-plugin@test"]}"#;
-    std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+    std::fs::write(dir.path().join("plugin-settings.json"), settings).unwrap();
 
     let loaded = super::load_enabled_plugins(dir.path(), None).unwrap();
     assert_eq!(loaded.len(), 1);
@@ -911,7 +908,7 @@ fn test_load_enabled_plugins_disabled() {
     .unwrap();
 
     let settings = r#"{"enabledPlugins":[]}"#;
-    std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+    std::fs::write(dir.path().join("plugin-settings.json"), settings).unwrap();
 
     let loaded = super::load_enabled_plugins(dir.path(), None).unwrap();
     assert!(loaded.is_empty());

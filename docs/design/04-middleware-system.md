@@ -1,34 +1,38 @@
 # Middleware 的装配与执行
 
-> 状态：现行设计。
+Middleware 把提示词、工具声明、配置、资源和内部 Hook 组合成一项能力。只提供声明或说明文字的能力可以不实现任何 Hook。RCRA 只调用下表的六个内部 Hook。宿主不加载用户、项目或插件提供的回调。
 
-Middleware 位于会话能力策略与 Agent 执行循环之间。MetaHarness 选出本次可装配的能力，宿主注入实际端口，Agent 在固定阶段调用中间件。Compact、模型 transport、会话存储分别由执行内核、模型 adapter 和 Resources 管理。
+## 装配与冻结
 
-## 一项能力怎样进入运行链
+主会话、子 Agent 和 Workflow 共用[持有者声明](../../peri-acp-types/src/meta_harness/owners.rs)。[生产装配器](../../peri-middlewares/src/assembly/production_chain_assembler.rs)先验证蓝本与冻结的关闭策略，再绑定 MCP 池、审批端口和目标控制器。插件的来源开关独立于链槽位，具体规则见[插件选择](21-plugin-selection.md)。
 
-1. **声明。** 每个持有者声明槽位、配置名、适用执行面、工具身份与提示词段落。声明顺序即链序。主会话、子 Agent、workflow 在同一声明上选择各自允许的子集。[持有者声明](../../peri-acp-types/src/meta_harness/owners.rs)
-2. **装配。** `AssemblyPlan` 消费冻结的关闭策略及执行面。装配器先校验蓝本，再绑定实际 pool、broker、goal controller 等端口；同一 owner 重复时显式失败。外部设置 hooks 与获准的插件 hooks 按选定组展开。[装配实现](../../peri-middlewares/src/assembly.rs)
-3. **收集。** 各持有者可提供静态段落、逐请求提示、工具和一个或多个钩子。会话工具视图合并基础绑定与链内声明，已有绑定优先，冲突留下诊断；宿主共享表保持原样。
-4. **执行。** 内核按链序遍历相应 hook。审批在工具执行前得到裁决；MCP 准备可见绑定后，ToolSearch 才生成当前目录。逐请求贡献在 Reason 读取，Act 使用该次已固定的工具视图。
+系统提示可以包含工具指引和技能说明。模型看得到的声明、实际工具绑定和调用权限分别校验。首次预算估算前，ToolSearch 根据初始目录生成说明。每次 Reason 再按当前可见性重建索引与代理解析器。已发出的请求及对应 Act 使用同一份固定目录。
 
-## 能力如何组合
+## 状态归属
 
-| 机制 | 安装后的作用 | 退出条件与效果 |
+`AgentState` 借用当前阶段，按需读取工作目录、执行身份、步骤和 Transcript 的可见消息。Hook 通过 `AgentContext` 的窄接口把修改送回对应的状态持有者。只有测试夹具 `TestAgentState` 提供可写的模拟状态。
+
+执行结束后，`ExecOutcome` 直接交接已提交的可见消息、提醒和上下文用量。结果收集复用本次执行的身份，不再生成运行 ID，也不持有额外的消息队列。
+
+## 六个内部调用点
+
+| 调用点 | 触发条件 | 能力和边界 |
 | --- | --- | --- |
-| Full Compact | 仅满足门禁的主会话宿主在 Full 提交后提交整份刷新快照（见 ARC-FROZEN-001）；AgentsMd 与 Skills 在请求组装时读取宿主提交的同一代快照，Skills 仍按实际工具权限过滤。子 Agent / Workflow 不从自身触发刷新，保留继承快照。 | Middleware 不另发读取，也不保存项目指令 overlay。 |
-| 技能与项目说明 | workspace 提供冻结的项目指令与技能资料。Skills 按有效 `SkillToolAccess` 生成目录、摘要、`13_skills` 段落与 discovery 协议：Full 同时提 `DiscoverSkillsTool` 与 `SkillTool`，LoadOnly 只提 `SkillTool`，DiscoverOnly 只提 `DiscoverSkillsTool` 且不要求加载正文，None 不发摘要与引导；受限子链的摘要、段落、协议与工具描述只引用实际装配的工具名。目录摘要、工具描述与 `13_skills` 默认主动使用技能（按描述匹配、加载正文并遵守，不等待用户输入 `/skill-name`），`/skill-name` 是次要入口。 | 来源缺失或持有者关闭时，依相应能力契约处理，宿主不自行读盘补正文。 |
-| 审批、提问与 hooks | Permission 决定工具调用能否继续，HumanInTheLoop 通过 broker 提问。 | 各自关闭时只撤下对应入口。workflow 能否交互还受其 broker 与权限模式约束。 |
-| MCP 与工具检索 | MCP bridge 提供已绑定工具、资源与订阅。ToolSearch 负责发现 deferred 工具，ToolInvoke 按真实绑定调用。 | builtin 可以逐能力关闭；收窄目录、解析、调用、提示与继承必须一致。 |
-| 委派、Goal 与任务 | 主会话的 SubAgent 持有委派工具。Goal 可以在已装配控制器的前提下提供目标管理与后续指引。 | 建子链时按 profile 选择允许持有者，避免自动获得主会话权限。 |
+| `before_input` | Receive 决定继续后，传入本批用户消息 ID 和本 Loop 首次准备标记 | 首次即使没有用户消息也可预载显式技能。附件、文件引用、图片和后续启发式预载只处理本批。按原 ID 替换，出错或取消也同步已经完成的替换。 |
+| `before_reason_catalog` | 每次 Reason 刷新目录后、固定请求前 | Skills、SubAgent、MCP 和 ToolSearch 按本次目录准备说明与绑定。已冻结的空技能摘要保持为空。子代理从实际分派上下文继承消息。 |
+| `before_tools_batch` | 模型给出整批调用之后、并发执行之前 | 先逐项审批，拒绝的调用不读文件。GitAttribution 只为获准的 Write 和 Edit 保存旧正文。 |
+| `after_tool` | 本批实际执行的调用全部汇合后 | 按调用 ID 结清归因。同一文件的多个调用各有独立基线，失败结果不计入贡献。 |
+| `after_tools_batch` | 整批工具交换成功提交后 | Workflow 的 StopAfterTool 检查协议指定的调用和结果。不能改写已提交的工具交换。 |
+| `after_agent` | 最终回答产出后 | Goal 和 Todo 可经队列贡献去重提醒，保留已提交的回答和停止决定。 |
 
-完整槽位与工具名只在声明表维护。新增持有者时同时检查主链、派生链和逐请求投影。builtin 能力的路由、资源声明及兼容名见 [MCP 单出口](23-mcp-builtin-routing.md)。
+[调度实现](../../peri-agent/src/middleware/chain.rs) · [阶段适配器](../../peri-agent/src/agent/stages/middleware_runner.rs) · [批次执行](../../peri-agent/src/agent/stages/tool_dispatch/execution.rs)
 
-## 顺序、失败与提示
+## 失败与清理
 
-普通 fallible hook 按返回结果结束或向上传递错误。批量审批返回的裁决数必须与输入调用数相同；长度错误时，尚未被拒绝的调用按中间件错误处理，后续审批不再放行。[钩子调度](../../peri-agent/src/middleware/chain.rs)
+首次输入准备之后、Compact 之前，执行器直接检查必需的系统 MCP 依赖。即使首次输入处理发生可恢复错误也要检查。准入失败或取消会丢弃候选工具，模型不会收到半套绑定。Compact 自身沿用 Task 和 Transcript 的提交规则。满足刷新条件时，宿主在摘要发布后刷新整份冻结快照，后续请求读取新快照。
 
-冻结渲染从被选中的 owner 取得固定段落。逐请求贡献由当前运行链按顺序同步收集，返回拥有其内容的字符串，不持锁等待模型。二者的组合顺序、缓存和边界控制字见 [System Prompt](07-system-prompt.md)。
+审批结果必须与调用逐项对应。缺项、多项、改写调用身份或交换调用位置均不能放行。审批保留模型提出的并发关系。文件基线由单次执行批次持有，提前退出、取消或异常时随批次释放，清理无需等到后置 Hook。
 
-能力关闭须验证模型首轮描述、延迟搜索、实际调用、子会话继承和相关客户端投影。配置开关及部署上限见 [MetaHarness](03-meta-harness.md)，执行端的名称治理见 [工具系统](20-tool-system.md)。
+冻结说明、逐请求贡献以及工具可见性的细节见[系统提示](07-system-prompt.md)、[能力开关](03-meta-harness.md)和[工具系统](20-tool-system.md)。
 
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)

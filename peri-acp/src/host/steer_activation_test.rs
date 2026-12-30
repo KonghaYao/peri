@@ -65,7 +65,7 @@ fn start_observed_scheduler(
     let (forward_tx, forward_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(request) = receiver.recv().await {
-            observed.lock().unwrap().push(request.mq_steering);
+            observed.lock().unwrap().push(!request.recovery);
             if forward_tx.send(request).is_err() {
                 return;
             }
@@ -443,7 +443,7 @@ async fn steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input() {
     .await
     .expect("收尾后必须发出 mq_steering continuation")
     .expect("continuation channel 必须保持打开");
-    assert!(request.mq_steering);
+    assert!(!request.recovery);
 
     let queue = harness
         .cfg
@@ -465,11 +465,7 @@ async fn steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input() {
     };
     let continuation = crate::host::dispatch_prompt_turn(
         json!({"sessionId": harness.session_id, "message": {"role": "user", "content": []}}),
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(epoch),
         &harness.sessions,
         &harness.locks,

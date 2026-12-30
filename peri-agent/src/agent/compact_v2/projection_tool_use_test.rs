@@ -1,4 +1,4 @@
-use crate::agent::compact_v2::projection::MicroCompactPlan;
+use crate::agent::compact_v2::projection::FixturePlan;
 use crate::agent::compact_v2::projection::ProjectionAction;
 use crate::agent::compact_v2::projection::ProjectionActionEntry;
 use crate::agent::compact_v2::projection::ProjectionTarget;
@@ -21,7 +21,7 @@ fn test_renderer_preserves_tool_use_for_illegal_block_actions() {
     let message = BaseMessage::ai_from_blocks(blocks.clone());
     let message_id = message.id();
     transcript.append(message);
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
         actions: vec![
             ProjectionActionEntry {

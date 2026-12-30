@@ -123,9 +123,9 @@ pub enum AcpEvent {
         affected_count: usize,
         /// 估算节省的 token 数量。
         estimated_tokens_saved: u64,
-        /// Full compact 后重新注入的文件信息。
+        /// 压缩完成时从有效消息中提取的文件信息。
         files: Vec<CompactFileInfoDto>,
-        /// Full compact 后重新注入的 Skill 名称。
+        /// 压缩完成时从有效消息中提取的 Skill 名称。
         skills: Vec<String>,
     },
     /// Rewind completed

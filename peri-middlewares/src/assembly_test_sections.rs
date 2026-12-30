@@ -251,10 +251,9 @@ impl GoalController for ReminderGoalController {
 }
 
 /// [回归测试] fallback manager 曾仅注入工具，未注入完成提醒 probe 与子任务 host。
-/// 经真实 stage builder 和生产 Todo/Goal 槽位装配，不手工设置 idle_should_wait。
+/// 用真实阶段装配验证 Todo、Goal 和子任务宿主共享同一任务管理器。
 #[tokio::test]
 async fn test_stage_completion_reminders_share_assembled_task_manager() {
-    use peri_acp_types::session::SessionInbox;
     use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration, TaskManager as _};
     use peri_agent::agent::react::AgentOutput;
     use peri_agent::agent::stages::middleware_runner;
@@ -298,7 +297,6 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 permission_mode: SharedPermissionMode::new(PermissionMode::Default),
                 plugin_skill_roots: vec![],
                 plugin_loaded: vec![],
-                hook_groups: vec![],
                 session_start_source: None,
                 cron_scheduler: None,
                 mcp_pool: None,
@@ -307,9 +305,7 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 shared_tools: Arc::new(RwLock::new(BTreeMap::new())),
                 session_resources: None,
                 thread_id: None,
-                async_result_mailbox: None,
                 pending_compact: None,
-                compact_exposure: Arc::default(),
                 model_name: "test".into(),
                 provider_name: "test".into(),
                 context_window: 128_000,
@@ -330,17 +326,13 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 render_system_prompt: Arc::new(|_, _| String::new()),
                 system_builder: Arc::new(|_, _, _, _| String::new()),
                 langfuse_bridge_factory: None,
-                shared_queue: queue.clone(),
-                idle_inbox: Some(Arc::new(SessionInbox::new(Arc::new(queue)))),
-                idle_suspended_flag: None,
+                shared_queue: queue,
                 launch_cron_bridge: None,
                 launch_mcp_subscription: None,
                 mcp_skill_registry: None,
                 command_registry: None,
                 tool_invocation_resolver: Arc::new(peri_agent::tools::DirectToolInvocationResolver),
-                compact_pre_hook: None,
                 frozen_decoder: None,
-                compact_post_hook: None,
                 meta_harness_disabled: Default::default(),
             };
             let assembler = CaptureAssembler(parking_lot::Mutex::new(None));
@@ -474,11 +466,11 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
             assert_eq!(built.session.queue().drain_all_sync().len(), 1);
             assert_eq!(controller.0.load(std::sync::atomic::Ordering::SeqCst), 1);
             let mut blocked = output;
-            blocked.block_continue = Some("stop_hook_block".into());
+            blocked.block_continue = Some("earlier_reminder".into());
             let result = middleware_runner::run_after_agent(&built.context, blocked)
                 .await
                 .unwrap();
-            assert_eq!(result.block_continue.as_deref(), Some("stop_hook_block"));
+            assert_eq!(result.block_continue.as_deref(), Some("earlier_reminder"));
             assert!(built.session.queue().is_empty_sync());
             assert_eq!(controller.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         }

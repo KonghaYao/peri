@@ -7,8 +7,8 @@
 //! - 投影：由**合并后 settings** 派生；未覆盖与未知 id 一律 false。
 //!
 //! 类型 [`BetaFlags`] 定义在契约 crate（`peri-acp-types`）：它同时是会话冻结载体
-//! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。ACP 注册表仅含
-//! `async-compact-v1`。[`is_known`] 另外接受 TUI 本地键（`history-window-v1`、
+//! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。
+//! [`is_known`] 另外接受 TUI 本地键（`history-window-v1`、
 //! `history-v2`）。
 
 use crate::app::PeriConfig;

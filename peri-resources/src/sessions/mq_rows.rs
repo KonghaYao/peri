@@ -29,7 +29,8 @@ pub(in crate::sessions) const SELECT_THREAD_MQ_BY_ID_SQL: &str =
 /// 行在 `thread_mq` 里就是「尚未移交」。工作意图收尾据此确认没有仍要求继续处理
 /// 的新工作（`docs/design/17-session-durability.md`「准入与收尾」）。
 pub(in crate::sessions) const SELECT_THREAD_MQ_POLICIES_SQL: &str =
-    "SELECT policy_json FROM thread_mq WHERE thread_id = $1";
+    "SELECT id, policy_json FROM thread_mq WHERE thread_id = $1
+      AND source NOT IN ('session_recovery', 'user_input')";
 
 /// 条件插入：历史或 MQ 已有同 ID、或目标 thread 不存在时不插入（影响 0 行）。
 ///
@@ -246,18 +247,16 @@ pub(in crate::sessions) fn same_payload(left: &str, right: &str) -> bool {
     }
 }
 
-/// 同 ID 已移交时，历史正文是否必须与本次入队正文一致。
-///
-/// 只有用户提交的 prompt 用稳定身份派生（ACP v2 幂等键 `UUIDv5(sessionId‖key)`），
-/// 因此「同 ID 不同正文」是可检测的客户端冲突，必须如实报告而不是静默去重。系统提醒、
-/// 子代理结果等来源沿用既有语义：它们的稳定 ID 由内容派生，重放时正文不同只说明调用方
-/// 复用了一个旧 ID，投递路径不能因此失败。
-pub(in crate::sessions) fn same_id_requires_same_content(kind: &str, source: &str) -> bool {
-    kind == KIND_PROMPT && source == SOURCE_USER_INPUT
+/// 编辑器暂存必须经显式选择。崩溃后原稿可读，但不能从原稿推断发送决定。
+pub(in crate::sessions) fn grants_work(input: &peri_acp_types::session::MqInput) -> bool {
+    // A reminder only explains a preexisting grant. An in-flight recovery
+    // that loses to Stop cannot manufacture another grant by inserting it.
+    input.policy.ensures_processing()
+        && input.source != peri_acp_types::session::MessageSource::SessionRecovery
+        // A user submission is authorized by the host's selected ticket,
+        // including the direct prompt enqueued after admission.
+        && input.source != peri_acp_types::session::MessageSource::UserInput
 }
-
-const KIND_PROMPT: &str = "prompt";
-const SOURCE_USER_INPUT: &str = "user_input";
 
 /// 把逐项判定收敛成结果；顺序与选择一致。
 pub(in crate::sessions) fn item_outcome(

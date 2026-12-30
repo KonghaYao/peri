@@ -2,11 +2,6 @@ use peri_agent::middleware::capabilities as hook_state;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[cfg(unix)]
-use std::collections::HashMap;
-#[cfg(unix)]
-use std::path::PathBuf;
-
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
 use peri_agent::agent::react::Reasoning;
@@ -22,8 +17,6 @@ use peri_agent::session::FrozenContext;
 use peri_agent::session::Session;
 use peri_agent::tools::BaseTool;
 use peri_agent::tools::ToolContext;
-#[cfg(unix)]
-use peri_middlewares::hooks::{HookEvent, HookMiddleware, HookType, RegisteredHook};
 use peri_middlewares::permission::default_requires_approval;
 use peri_middlewares::permission::PermissionMiddleware;
 use peri_middlewares::permission::PermissionMode;
@@ -367,64 +360,6 @@ fn duplicate_alias_fixture_is_rejected_by_catalog() {
     let error = SessionToolCatalog::try_new(tools, None)
         .expect_err("duplicate alias must not build a catalog");
     assert!(matches!(error, CatalogRefreshError::AliasConflict));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn hook_receives_canonical_alias_identity() {
-    let invoked = Arc::new(Mutex::new(Vec::new()));
-    let bash: Arc<dyn BaseTool> = Arc::new(RecordingTool {
-        name: "Bash",
-        aliases: &["Shell"],
-        calls: Arc::clone(&invoked),
-        schema: json!({}),
-    });
-    let hook = RegisteredHook {
-        hook: serde_json::from_value::<HookType>(json!({
-            "type": "command",
-            "command": "exit 2"
-        }))
-        .unwrap(),
-        event: HookEvent::PreToolUse,
-        matcher: Some("Bash".to_string()),
-        plugin_name: "contract".to_string(),
-        plugin_id: "contract".to_string(),
-        plugin_source: None,
-        plugin_root: PathBuf::from("/tmp"),
-        plugin_data_dir: PathBuf::from("/tmp"),
-        plugin_options: HashMap::new(),
-    };
-    let mode = SharedPermissionMode::new(PermissionMode::Bypass);
-    let hook_middleware = HookMiddleware::new(
-        vec![hook],
-        Arc::new(|| unreachable!("command hook needs no LLM")),
-        "/tmp",
-        "contract",
-        "/tmp/transcript",
-        mode,
-        "test",
-    );
-    let mut tools = BTreeMap::new();
-    tools.insert("Bash".to_string(), bash);
-    let mut chain = MiddlewareChain::new();
-    chain.add(Box::new(hook_middleware));
-    let (context, _) = make_context(tools, chain);
-    let reasoning = Reasoning::with_tools(
-        "",
-        vec![ToolCall::new("shell", "SHELL", json!({"command": "true"}))],
-    );
-
-    let outcome = tool_dispatch::dispatch_tools(
-        &context,
-        &reasoning,
-        &context.runtime.tool_catalog.snapshot(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-
-    assert!(outcome.results[0].1.is_error);
-    assert!(invoked.lock().is_empty());
 }
 
 #[tokio::test]

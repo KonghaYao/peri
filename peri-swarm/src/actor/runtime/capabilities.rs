@@ -22,7 +22,6 @@ impl DeploymentCapabilityProfile {
             stdio_mcp: local,
             cron: local,
             plugins: local,
-            settings_hooks: local,
             // Skills follow the session assembly plan.
             closed_builtin: &[],
         }
@@ -51,7 +50,6 @@ mod tests {
                 stdio_mcp: false,
                 cron: false,
                 plugins: false,
-                settings_hooks: false,
                 closed_builtin: &[],
             }
         );

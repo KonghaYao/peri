@@ -1,8 +1,8 @@
 use super::{
-    client, AgentCancellationToken, AgentState, Arc, BaseTool, ClientStatus, HandleToken,
-    McpClientHandle, McpClientPool, McpMiddleware, McpResourceTool, McpSkillRegistry, MessageKind,
-    MessageQueue, Middleware, OAuthStatus, ReminderAudience, ReminderCategory, ReminderDelivery,
-    ReminderSeverity, Resource, ServerDiscoveryState, SkillMetadata,
+    client, AgentCancellationToken, Arc, BaseTool, ClientStatus, HandleToken, McpClientHandle,
+    McpClientPool, McpMiddleware, McpResourceTool, McpSkillRegistry, MessageKind, MessageQueue,
+    Middleware, OAuthStatus, ReminderAudience, ReminderCategory, ReminderDelivery,
+    ReminderSeverity, Resource, ServerDiscoveryState, SkillMetadata, TestAgentState,
 };
 use crate::mcp::middleware::MCP_TOOL_USAGE_HINT;
 
@@ -568,7 +568,7 @@ pub(super) async fn wait_discovered(reg: &McpSkillRegistry, server: &str) {
 /// 投影 → Started 置位；同 handle 第二轮不重复 spawn；真实空清单任务完成后
 /// 变 Discovered{[]}；全程 state 无消息推送（验收 13 半边）。
 #[tokio::test]
-pub(super) async fn before_agent_marks_started_then_completes_silently() {
+pub(super) async fn before_reason_catalog_marks_started_then_completes_silently() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     let handle = insert_skill_handle(
         &pool,
@@ -578,10 +578,12 @@ pub(super) async fn before_agent_marks_started_then_completes_silently() {
     let reg = Arc::new(McpSkillRegistry::new());
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new());
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     // 第一轮：同步置 Started（同 handle）
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     let token: HandleToken = handle.clone();
     match reg.discovery_state("srv") {
         Some(ServerDiscoveryState::Started { handle: h }) => {
@@ -589,11 +591,17 @@ pub(super) async fn before_agent_marks_started_then_completes_silently() {
         }
         other => panic!("应 Started: {other:?}"),
     }
-    assert_eq!(state.messages().len(), 0, "before_agent 静默（验收 13）");
+    assert_eq!(
+        state.messages().len(),
+        0,
+        "before_reason_catalog 静默（验收 13）"
+    );
 
     // 第二轮（current_thread runtime：spawn 任务尚未被调度，投影仍见 Started）：
     // 不重复 spawn——状态仍 Started 且 handle 不变
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     match reg.discovery_state("srv") {
         Some(ServerDiscoveryState::Started { handle: h }) => {
             assert!(
@@ -616,10 +624,10 @@ pub(super) async fn before_agent_marks_started_then_completes_silently() {
     assert_eq!(state.messages().len(), 0, "发现完成仍静默");
 }
 
-/// 断连：pool 条目移除 → before_agent 投影移除 registry 条目并触发
+/// 断连：pool 条目移除 → before_reason_catalog 投影移除 registry 条目并触发
 /// on_change（恰好一次）。
 #[tokio::test]
-pub(super) async fn before_agent_disconnect_removes_entry_and_fires_on_change() {
+pub(super) async fn before_reason_catalog_disconnect_removes_entry_and_fires_on_change() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     insert_skill_handle(&pool, "srv", vec![]);
     let reg = Arc::new(McpSkillRegistry::new());
@@ -630,15 +638,19 @@ pub(super) async fn before_agent_disconnect_removes_entry_and_fires_on_change() 
     })));
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new());
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(reg.discovery_state("srv").is_some(), "首轮投影应置位");
     assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     // 断连：移除 pool 条目 → 投影清理 registry
     pool.clients.write().remove("srv");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         reg.discovery_state("srv").is_none(),
         "断连后 registry 条目应移除"
@@ -653,16 +665,18 @@ pub(super) async fn before_agent_disconnect_removes_entry_and_fires_on_change() 
 
 /// 旧任务尚未调度时立即换代：显式断连或直接替换均独立发现，停止会 join 全部代次。
 #[tokio::test]
-pub(super) async fn before_agent_reconnect_new_handle_rescans() {
+pub(super) async fn before_reason_catalog_reconnect_new_handle_rescans() {
     for observe_disconnect in [false, true] {
         let (mut owner, pool) = owned_discovery_pool();
         let reg = Arc::new(McpSkillRegistry::new());
         let mw = McpMiddleware::new(Arc::clone(&pool))
             .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new());
-        let mut state = AgentState::new("/tmp");
+        let mut state = TestAgentState::new("/tmp");
 
         let h1 = insert_skill_handle(&pool, "srv", vec![]);
-        Middleware::before_agent(&mw, &mut state).await.unwrap();
+        Middleware::before_reason_catalog(&mw, &mut state)
+            .await
+            .unwrap();
         let h1_token: HandleToken = h1.clone();
         match reg.discovery_state("srv") {
             Some(ServerDiscoveryState::Started { handle }) => {
@@ -674,14 +688,18 @@ pub(super) async fn before_agent_reconnect_new_handle_rescans() {
 
         if observe_disconnect {
             pool.clients.write().remove("srv");
-            Middleware::before_agent(&mw, &mut state).await.unwrap();
+            Middleware::before_reason_catalog(&mw, &mut state)
+                .await
+                .unwrap();
             assert!(reg.discovery_state("srv").is_none());
         }
 
         // 本测试运行于 current_thread；上述钩子没有让出执行权，旧任务尚未
         // 首次 poll。新代不能依赖旧任务完成、轮询重试或时间延迟才能注册。
         let h2 = insert_skill_handle(&pool, "srv", vec![]);
-        Middleware::before_agent(&mw, &mut state).await.unwrap();
+        Middleware::before_reason_catalog(&mw, &mut state)
+            .await
+            .unwrap();
         let h2_token: HandleToken = h2.clone();
         match reg.discovery_state("srv") {
             Some(ServerDiscoveryState::Started { handle }) => {
@@ -719,9 +737,9 @@ pub(super) async fn before_agent_reconnect_new_handle_rescans() {
     }
 }
 
-/// cancel token 已触发 → before_agent 零动作（不投影、不置位）。
+/// cancel token 已触发 → before_reason_catalog 零动作（不投影、不置位）。
 #[tokio::test]
-pub(super) async fn before_agent_cancelled_token_noop() {
+pub(super) async fn before_reason_catalog_cancelled_token_noop() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     insert_skill_handle(&pool, "srv", vec![]);
     let reg = Arc::new(McpSkillRegistry::new());
@@ -729,9 +747,11 @@ pub(super) async fn before_agent_cancelled_token_noop() {
     cancel.cancel();
     let mw =
         McpMiddleware::new(Arc::clone(&pool)).with_skill_discovery(Some(Arc::clone(&reg)), cancel);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         reg.discovery_state("srv").is_none(),
         "cancel 已触发不应置位"
@@ -739,14 +759,16 @@ pub(super) async fn before_agent_cancelled_token_noop() {
     assert_eq!(state.messages().len(), 0);
 }
 
-/// registry 未装配（默认 new()）→ before_agent 直接返回（无发现行为）。
+/// registry 未装配（默认 new()）→ before_reason_catalog 直接返回（无发现行为）。
 #[tokio::test]
-pub(super) async fn before_agent_without_registry_noop() {
+pub(super) async fn before_reason_catalog_without_registry_noop() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     insert_skill_handle(&pool, "srv", vec![]);
     let mw = McpMiddleware::new(pool);
-    let mut state = AgentState::new("/tmp");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    let mut state = TestAgentState::new("/tmp");
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert_eq!(state.messages().len(), 0);
 }
 

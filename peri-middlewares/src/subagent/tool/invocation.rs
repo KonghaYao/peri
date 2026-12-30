@@ -184,18 +184,11 @@ impl super::SubAgentTool {
         Ok(self.parent_cwd.clone())
     }
 
-    /// Prefer the current ToolContext over the before_agent snapshot. Remove only
-    /// the trailing AI tool call whose ToolResult has not arrived yet.
+    /// Fork 只使用调用时的父视图，不继承当前尚未配对的意图。
     pub(super) fn current_messages(&self, live_messages: &[BaseMessage]) -> Vec<BaseMessage> {
         #[cfg(test)]
         CURRENT_MESSAGES_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let mut msgs: Vec<peri_agent::messages::BaseMessage> = if !live_messages.is_empty() {
-            live_messages.to_vec()
-        } else if let Some(ref pm) = self.parent_messages {
-            pm.read().clone()
-        } else {
-            Vec::new()
-        };
+        let mut msgs = live_messages.to_vec();
         if let Some(last) = msgs.last() {
             if last.has_tool_calls() {
                 msgs.pop();

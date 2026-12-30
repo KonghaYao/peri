@@ -177,8 +177,6 @@ async fn legacy_env_child_and_fork_receive_own_identity() {
                     task_manager: Some(Arc::clone(&task_manager)),
                     on_bg_complete: None,
                     langfuse_bridge: None,
-                    on_subagent_start: None,
-                    on_subagent_stop: None,
                     register_runtime: None,
                     deregister_runtime: None,
                     parent_agent_id: None,

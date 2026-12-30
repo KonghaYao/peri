@@ -32,7 +32,6 @@ pub mod ask_user;
 pub mod attribution;
 pub mod default_system_prompt;
 pub mod hitl;
-pub mod hooks;
 /// 交互归属铸造规则（审批 / 提问共用的单一权威）。
 pub(crate) mod interaction_owner;
 pub mod mcp;
@@ -45,12 +44,12 @@ pub mod plugin;
 pub mod prompt_policy;
 pub mod workspace_io;
 pub use plugin::{
-    AvailablePlugin, ClaudeSettings, CommandEntry, CommandProvider, CommandSource, InstallScope,
-    InstalledPlugin, InstalledPlugins, KnownMarketplace, LoadedPlugin, LoaderError,
-    MarketplaceEntry, MarketplaceError, MarketplaceManager, MarketplaceManifest, MarketplacePlugin,
+    AvailablePlugin, CommandEntry, CommandProvider, CommandSource, InstallScope, InstalledPlugin,
+    InstalledPlugins, KnownMarketplace, LoadedPlugin, LoaderError, MarketplaceEntry,
+    MarketplaceError, MarketplaceManager, MarketplaceManifest, MarketplacePlugin,
     MarketplaceRefreshEvent, MarketplaceSource, PluginAgent, PluginAuthor, PluginCommand,
-    PluginCommandEntry, PluginCommandProvider, PluginConfigError, PluginManifest, PluginMiddleware,
-    PluginOption, PluginSourceAdmission,
+    PluginCommandEntry, PluginCommandProvider, PluginConfigError, PluginManifest, PluginOption,
+    PluginSettings, PluginSourceAdmission,
 };
 pub mod at_mention;
 pub mod skills;

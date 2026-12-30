@@ -724,6 +724,63 @@ async fn remote_active_snapshot_and_bounded_flags_filter_at_the_storage_layer() 
         .await
         .unwrap()
         .is_empty());
+
+    // Physical append order and model order must agree across publishers.
+    use peri_acp_types::projection::{CompactRange, MessageProjectionDirective};
+    use peri_acp_types::store::CompactionChange;
+    let source = PersistedPayload::Message(BaseMessage::ai("prior work".repeat(200)));
+    let tail = PersistedPayload::Message(BaseMessage::human("unchanged tail"));
+    facade
+        .append_history(&session_id, &[source.clone(), tail.clone()])
+        .await
+        .unwrap();
+    let summary = BaseMessage::human("published summary");
+    let id = summary.id();
+    let change = CompactionChange {
+        appended_messages: vec![summary],
+        flag_updates: vec![
+            (
+                source.id(),
+                MessageFlags {
+                    excluded: true,
+                    projection: Some(MessageProjectionDirective {
+                        policy_version: 3,
+                        superseded_by: Some(id),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                id,
+                MessageFlags {
+                    projection: Some(MessageProjectionDirective {
+                        policy_version: 3,
+                        compact_range: Some(Box::new(CompactRange {
+                            source: Some((source.id(), source.id())),
+                            after: Some(history[2].id()),
+                            prior_receipts: vec![],
+                        })),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ],
+    };
+    facade.apply_compaction(&session_id, &change).await.unwrap();
+    let active = facade.load_active_snapshot(&session_id).await.unwrap();
+    assert_eq!(
+        active
+            .payloads
+            .iter()
+            .map(PersistedPayload::id)
+            .collect::<Vec<_>>(),
+        vec![history[0].id(), history[2].id(), id, tail.id()]
+    );
+    let all = facade.load_session_snapshot(&session_id).await.unwrap();
+    assert_eq!(all.payloads[3].id(), source.id());
+    assert_eq!(all.payloads.last().unwrap().id(), id);
 }
 
 #[path = "full_remote_rewind_test.rs"]

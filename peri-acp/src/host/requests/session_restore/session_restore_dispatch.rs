@@ -263,11 +263,9 @@ pub(super) async fn prepare_existing_with_context(
                 event_health: Default::default(),
                 cancel_token: None,
                 // 本分支无持久执行恢复：恢复准入一律以「无续跑」状态发布。
-                continuation_armed: false,
                 host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 continuation_epoch: 0,
                 continuation_in_flight: false,
-                continuation_mq_steering_pending: false,
                 recovery_settlement_pending: false,
                 view_only: false,
                 frozen: Some(frozen),
@@ -558,7 +556,7 @@ pub(crate) async fn handle_metadata(
 ///     （`entryId`/`position`）+ 响应里的代次与首游标。
 ///   - 未协商（`false`）：canonical **完整历史**的流式交付
 ///     （[`dispatch::replay_canonical_history_streamed`]）：从存储按向前段逐段读取，逐段投影成
-///     标准 `session/update`。**不读** `state.history_payloads`（那只是有效集合，会丢 Full
+///     标准 `session/update`。**不读** `state.history_payloads`（那只是有效集合，会丢旧版压缩
 ///     归档原文），也不引入任何分页私有字段。会话已在内存（`AlreadyLive`）时同样从存储流式
 ///     读取：交付来源由连接事实决定，不由热态是否恰好有一份快照决定。
 /// - `caps`：本次回放的**标记门**（`periReplay` / `periLoadGeneration`，两者同一门
@@ -713,7 +711,7 @@ pub(crate) async fn handle_load(
     // 进程内/测试入口与生产 load 保持同一 attach 语义：宿主仍激活时补发模式。
 
     // 与 session/new 同构（决策 B 扩展）：恢复会话同样预热 MCP skill
-    // 发现——stdio 宿主 session/resume 后无需等首 turn before_agent
+    // 发现——stdio 宿主 session/resume 后无需等首 turn before_reason_catalog
     // 装配即有 mcp 命令（广播首发无 mcp 条目属预期，发现完成经注册表
     // on_change 重发）。幂等（Started 去重）；pool/registry 缺失或
     // 连接中 → 空跑，由首 turn 装配与连接完成事件兜底。
@@ -752,7 +750,7 @@ pub(crate) async fn handle_resume(
 
     // Push AvailableCommandsUpdate notification + 预热 MCP skill 发现
     // （决策 B 扩展，与 session/resume 同构；stdio 装配面同款行为——恢复会话
-    // 后无需等首 turn before_agent 装配即有 mcp 命令）。幂等（Started 去重）；
+    // 后无需等首 turn before_reason_catalog 装配即有 mcp 命令）。幂等（Started 去重）；
     // pool/registry 缺失或连接中 → 空跑，由首 turn 装配兜底。
     notify::send_available_commands_update(
         transport,

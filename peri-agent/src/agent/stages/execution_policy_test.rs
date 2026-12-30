@@ -62,10 +62,12 @@ fn recovery_instructions_bind_both_turn_and_attempt() {
     let context = context();
     futures::executor::block_on(crate::agent::stages::enqueue_truncation_continuation(
         &context,
-    ));
+    ))
+    .expect("continuation must be accepted");
     futures::executor::block_on(
         crate::agent::stages::enqueue_stream_interruption_continuation(&context),
-    );
+    )
+    .expect("continuation must be accepted");
     let execution = context.session.turn.execution_binding();
     let other_attempt = ExecutionBinding {
         turn_id: execution.turn_id,
@@ -181,10 +183,9 @@ async fn stale_attempt_steering_is_suppressed_without_reason() {
 }
 
 #[tokio::test]
-async fn idle_run_wakes_for_its_bound_steering() {
+async fn active_run_consumes_its_bound_steering() {
     let mut context = context();
     let calls = Arc::new(AtomicUsize::new(0));
-    let suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let execution = context.session.turn.execution_binding();
     let queue = context.session.queue.clone();
     context.runtime.llm = Arc::new(PolicyLlm {
@@ -192,30 +193,12 @@ async fn idle_run_wakes_for_its_bound_steering() {
         queue: queue.clone(),
         tail: None,
     });
-    context.async_ctx.idle_wait_enabled = true;
-    context.async_ctx.idle_suspended_flag = Some(suspended.clone());
-    context.async_ctx.idle_should_wait = Some({
-        let calls = calls.clone();
-        Arc::new(move || calls.load(Ordering::SeqCst) == 0)
-    });
-    let task = tokio::spawn(crate::agent::stages::run_react_loop(context, 3));
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !suspended.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("run must enter idle before steering");
     queue.push_sync(
         QueuedMessage::defer(MessageSource::TodoSteering, BaseMessage::human("continue"))
             .with_policy(MessagePolicy::continue_current_run(execution)),
     );
     assert!(!queue.has_ensure_processing_sync());
-    let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
-        .await
-        .expect("bound steering must wake its idle run")
-        .expect("loop must not panic");
+    let result = crate::agent::stages::run_react_loop(context, 3).await;
     assert!(matches!(result, LoopResult::Completed));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(!suspended.load(Ordering::Acquire));
 }

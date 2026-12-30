@@ -185,14 +185,6 @@ impl CronProjection {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
-pub struct HookSummary {
-    pub event: String,
-    pub plugin_name: String,
-    pub command: String,
-    pub matcher: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PluginViewTab {
     #[default]
@@ -467,7 +459,6 @@ pub static CRON_LOCATE_JOB_ID: AtomStatic<Option<String>> = AtomStatic::new(|| N
 pub static PLUGIN_PROJECTION_ERROR: AtomStatic<Option<String>> = AtomStatic::new(|| None);
 /// `mcp/list` 本来源失败摘要——不并入其它来源的失败。
 pub static MCP_PROJECTION_ERROR: AtomStatic<Option<String>> = AtomStatic::new(|| None);
-pub static HOOK_LIST: AtomStatic<Vec<HookSummary>> = AtomStatic::new(Vec::new);
 pub static PLUGIN_LIST: AtomStatic<Vec<PluginSummary>> = AtomStatic::new(Vec::new);
 pub static MCP_SERVERS: AtomStatic<Vec<McpServerSummary>> = AtomStatic::new(Vec::new);
 pub static SUBAGENT_LIST: AtomStatic<Vec<SubagentSummary>> = AtomStatic::new(Vec::new);
@@ -718,7 +709,7 @@ pub static CURRENT_SESSION_TITLE: AtomStatic<String> = AtomStatic::new(String::n
 /// 会通过正常事件流到达，确保 committed 清空。
 pub static BRIDGE_RESET_COUNTER: AtomStatic<u64> = AtomStatic::new(|| 0);
 
-/// compact 完成提示（manual `/compact` 的 CommandFeedback UiOnly 消息），跨**同会话
+/// 历史手动压缩的 CommandFeedback UiOnly 提示，跨**同会话
 /// reset 边界**存活：BRIDGE_RESET_COUNTER 重置会清空 committed（含已注入的
 /// SystemNote），bridge reset 分支据此重建到 current_turn 后消费清空；TurnDone 与
 /// 切换会话都清空。REQ-C02 / A12 之后 manual compact 不再触发 session/resume replay，

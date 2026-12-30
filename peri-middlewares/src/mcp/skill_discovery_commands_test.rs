@@ -353,7 +353,7 @@ async fn run_discovery_cancel_clears_command_source_started() {
         reg.discovery_state("srv").is_none(),
         "cancel 后元数据面 Started 已回退"
     );
-    // 命令面 Started 回退后，来源无状态 → 下轮 before_agent 重新 to_discover；
+    // 命令面 Started 回退后，来源无状态 → 下轮 before_reason_catalog 重新 to_discover；
     // 注册表无公开 sources 查询，用无条目 + 无 on_change 侧证（cancel 不触发）。
     assert!(cmd_reg.snapshot().is_empty(), "cancel 路径不注册条目");
 }

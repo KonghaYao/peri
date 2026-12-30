@@ -14,26 +14,7 @@ use peri_acp_types::workflow::AgentExecutor as _;
 
 // ── 契约用例 ─────────────────────────────────────────────────────────────────
 
-/// 蓝本槽位顺序 = 行为契约（8 组 19 槽，禁止重排；波 4 演进 C2 新增
-/// DefaultSystemPrompt / Lang 于第一组首位——渲染排序不依赖链序，契约 2）。
-///
-/// v4-part-2 W3（A7/A14）：`Web` / `Artifact` 两槽位随 `WebMiddleware` /
-/// `ArtifactMiddleware` 提供面一并删除（能力改由 builtin MCP 实例提供），
-/// 其余槽位**相对顺序不变**——本断言即「过滤掉被删两项后与上一批次逐项相等」。
-///
-/// v4-part-3 C-04：`Cron` 槽位同上删除（能力改由 `cron` builtin MCP 实例提供），
-/// 其余槽位相对顺序不变。
-///
-/// v4-part-4 W3-C1：`Filesystem` / `Terminal` 两槽位同样删除（7 个文件/终端工具改由
-/// builtin `workspace` 实例提供），其余槽位相对顺序不变。
-///
-/// v4 wave 4（Git Watch 下沉）：`GitWatch` 槽位删除（git ref 变化改由 builtin
-/// `workspace` 实例的 `workspace://git/ref` 资源 + 2026-07-28 订阅回传），
-/// 其余槽位相对顺序不变。
-///
-/// v4 P5（wave 5，workflow 下沉 builtin `workflow` 实例）：`Workflow` 槽位删除
-/// （编排能力是 `mcp__workflow__*` 工具面），其余槽位相对顺序不变；
-/// 槽位总数随之 18 → 17。
+/// 生产蓝本按声明顺序装配，权限在文件归因之前。
 #[test]
 fn blueprint_sequence_is_canonical() {
     let slots = super::production_blueprint();
@@ -45,20 +26,17 @@ fn blueprint_sequence_is_canonical() {
             "DefaultSystemPrompt",
             "Lang",
             "AgentsMd",
-            "Plugin",
             "Skills",
             "SkillPreload",
             "AtMention",
             "Image",
             // 第二组：工作区观察类注入器（W3-C1 后不含文件/终端工具提供器；
             // wave 4 后不含 GitWatch——git ref 变化走 builtin 实例订阅回传）
-            "GitAttribution",
             // 第三组：Todo
             "Todo",
-            // 第四组：Hook 哨兵
-            "Hook",
             // 第五组：Permission + AskUser + SubAgent（2026-08-15 职责拆分）
             "Permission",
+            "GitAttribution",
             "AskUser",
             "SubAgent",
             // 第六组：MCP / ToolSearch（Workflow 槽位已随 P5 删除——
@@ -69,7 +47,7 @@ fn blueprint_sequence_is_canonical() {
             "Goal",
         ]
     );
-    assert_eq!(slots.len(), 17, "蓝本槽位恰 17 个");
+    assert_eq!(slots.len(), 15, "蓝本槽位恰 15 个");
 }
 
 fn slot_name(slot: &ChainSlot) -> &'static str {
@@ -77,14 +55,12 @@ fn slot_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::DefaultSystemPrompt => "DefaultSystemPrompt",
         ChainSlot::Lang => "Lang",
         ChainSlot::AgentsMd => "AgentsMd",
-        ChainSlot::Plugin => "Plugin",
         ChainSlot::Skills => "Skills",
         ChainSlot::SkillPreload => "SkillPreload",
         ChainSlot::AtMention => "AtMention",
         ChainSlot::Image => "Image",
         ChainSlot::GitAttribution => "GitAttribution",
         ChainSlot::Todo => "Todo",
-        ChainSlot::Hook => "Hook",
         ChainSlot::Permission => "Permission",
         ChainSlot::AskUser => "AskUser",
         ChainSlot::SubAgent => "SubAgent",
@@ -104,14 +80,13 @@ fn default_config_produces_canonical_chain() {
             "DefaultSystemPromptMiddleware",
             "LangMiddleware",
             "AgentsMdMiddleware",
-            "PluginMiddleware",
             "SkillsMiddleware",
             "SkillPreloadMiddleware",
             "AtMentionMiddleware",
             "ImageMiddleware",
-            "GitAttributionMiddleware",
             "TodoMiddleware",
             "PermissionMiddleware",
+            "GitAttributionMiddleware",
             "HumanInTheLoopMiddleware",
             "SubAgentMiddleware",
             "ToolSearch",
@@ -168,52 +143,22 @@ fn permission_mode_keeps_chain_shape() {
         // 随 W5 的 AgentDefine 槽位摘除（plan §6.3）再前移 1。
         assert_eq!(
             names.iter().position(|n| n == "HumanInTheLoopMiddleware"),
-            Some(11),
+            Some(10),
             "mode {mode:?}: AskUser 位置漂移"
         );
         assert_eq!(
             names.iter().position(|n| n == "PermissionMiddleware"),
-            Some(10),
+            Some(8),
             "mode {mode:?}: Permission 位置漂移"
         );
-        // 条件中间件（Hook/MCP/Goal）不应出现
-        for cond in ["HookMiddleware", "McpMiddleware", "GoalMiddleware"] {
+        // 条件中间件（MCP/Goal）不应出现
+        for cond in ["McpMiddleware", "GoalMiddleware"] {
             assert!(
                 !names.contains(&cond.to_string()),
                 "mode {mode:?}: 不应注册 {cond}"
             );
         }
     }
-}
-
-/// Hook 组非空 → 每组展开一个 HookMiddleware，插在 Todo 之后、HITL 之前。
-#[test]
-fn hook_groups_expand_hook_middleware() {
-    let mut ctx = super::base_context();
-    ctx.hook_groups = vec![
-        vec![super::make_hook()],
-        vec![super::make_hook(), super::make_hook()],
-        vec![],
-    ];
-    let names = super::assemble_names(&ctx);
-    // 空组不展开；非空组各展开一个实例
-    assert_eq!(
-        names
-            .iter()
-            .filter(|n| n.as_str() == "HookMiddleware")
-            .count(),
-        2
-    );
-    let pos_todo = names.iter().position(|n| n == "TodoMiddleware").unwrap();
-    let pos_hook1 = names.iter().position(|n| n == "HookMiddleware").unwrap();
-    let pos_hitl = names
-        .iter()
-        .position(|n| n == "HumanInTheLoopMiddleware")
-        .unwrap();
-    assert!(
-        pos_todo < pos_hook1 && pos_hook1 < pos_hitl,
-        "Hook 组位置错误: {names:?}"
-    );
 }
 
 /// 条件注册矩阵：MCP / Workflow / Goal 开关组合。
@@ -243,11 +188,10 @@ fn conditional_registration_matrix() {
     );
 }
 
-/// 全开组合：完整序列精确断言（Hook 2 组 + MCP + Goal；Workflow 槽位已随 P5 删除）。
+/// 全开组合：完整序列精确断言（MCP + Goal；Workflow 槽位已随 P5 删除）。
 #[test]
 fn full_config_chain_order() {
     let mut ctx = super::base_context();
-    ctx.hook_groups = vec![vec![super::make_hook()], vec![super::make_hook()]];
     ctx.mcp_pool = Some(Arc::new(McpClientPool::new_empty()));
     ctx.goal_controller = Some(Arc::new(FakeGoalController));
 
@@ -258,16 +202,13 @@ fn full_config_chain_order() {
             "DefaultSystemPromptMiddleware",
             "LangMiddleware",
             "AgentsMdMiddleware",
-            "PluginMiddleware",
             "SkillsMiddleware",
             "SkillPreloadMiddleware",
             "AtMentionMiddleware",
             "ImageMiddleware",
-            "GitAttributionMiddleware",
             "TodoMiddleware",
-            "HookMiddleware",
-            "HookMiddleware",
             "PermissionMiddleware",
+            "GitAttributionMiddleware",
             "HumanInTheLoopMiddleware",
             "SubAgentMiddleware",
             "McpMiddleware",

@@ -159,13 +159,10 @@ pub struct InvocationContext {
     session_resources: Option<Arc<dyn SessionResources>>,
     /// 下一轮会话目录的准备端口（执行期持有，供 dynamic MCP Loader 验证）。
     session_tool_catalog: Option<Arc<dyn SessionToolCatalogPreparationPort>>,
-    /// 会话级后台结果处理责任 owner；`None` = 本入口没有可关联的会话 mailbox
-    /// （idle App / Host 入口），终态投递退回一次性实例。
-    async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
     /// canonical 目标解析端口：嵌套 / App 调用用 pinned catalog 走同一解析路径。
     resolver: Arc<dyn ToolInvocationResolver>,
     /// middleware chain 端口：canonical 执行独占 before_tools_batch /
-    /// after_tool / on_error 三个阶段的钩子，审批与权限规则与 Act 同一链。
+    /// after_tool 两个阶段的钩子，审批与权限规则与 Act 同一链。
     chain: Arc<MiddlewareChain>,
     /// 执行入口来源。
     entry_origin: ExecutionEntryOrigin,
@@ -193,7 +190,7 @@ pub struct InvocationContext {
 
 /// 事后钩子跳过事实的有界记录点（裁决 R2）。
 ///
-/// 只有两个变体（`after_tool` / `on_error`），因此容量天然有界：重复记录去重。
+/// 按枚举去重，容量天然有界。
 /// 调用方（idle 执行入口）在 dispatch 之后取走事实并写进 outcome 记录。
 #[derive(Default)]
 pub struct PostHookSkipSink {
@@ -283,7 +280,6 @@ impl InvocationContext {
             session_resources,
             session_tool_catalog: Some(Arc::clone(&stage.runtime.tool_catalog)
                 as Arc<dyn SessionToolCatalogPreparationPort>),
-            async_result_mailbox: Some(Arc::clone(&stage.session.async_result_mailbox)),
             resolver: Arc::clone(&stage.runtime.tool_invocation_resolver),
             chain: Arc::clone(&stage.runtime.middleware_chain),
             entry_origin,
@@ -452,13 +448,6 @@ impl InvocationContext {
         self.session_tool_catalog.clone()
     }
 
-    /// 会话级后台结果处理责任 owner；idle 入口没有时可回退到一次性实例。
-    pub(crate) fn async_result_mailbox(
-        &self,
-    ) -> Option<&Arc<crate::session::async_result_mailbox::AsyncResultMailbox>> {
-        self.async_result_mailbox.as_ref()
-    }
-
     pub(crate) fn resolver(&self) -> &Arc<dyn ToolInvocationResolver> {
         &self.resolver
     }
@@ -539,7 +528,6 @@ impl InvocationContext {
             session_resources: source.session_resources,
             // idle 入口没有 session catalog 投影：不能为其伪造下一轮目录。
             session_tool_catalog: None,
-            async_result_mailbox: None,
             resolver: source.resolver,
             chain: source.chain,
             entry_origin: ExecutionEntryOrigin::Single(source.origin),
@@ -625,10 +613,6 @@ impl Debug for InvocationContext {
             .field(
                 "session_resources_present",
                 &self.session_resources.is_some(),
-            )
-            .field(
-                "async_result_mailbox_present",
-                &self.async_result_mailbox.is_some(),
             )
             .field("turn_present", &self.turn.is_some())
             .field("attribution_present", &self.attribution.is_some())

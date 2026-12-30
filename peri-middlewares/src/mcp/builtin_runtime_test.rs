@@ -875,7 +875,7 @@ async fn run_approval_chain(
     call: &ToolCall,
 ) -> Vec<AgentResult<ToolCall>> {
     // 审批态带 turn 身份：交互归属从 state 投影（缺失即显式拒绝）。
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp").with_turn_identity(
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp").with_turn_identity(
         "session-test",
         peri_acp_types::session::ExecutionBinding {
             turn_id: peri_acp_types::session::TurnId::new(),

@@ -258,13 +258,13 @@ fn classify_ref(
     target: &str,
     inputs: &BTreeMap<String, McpRegistryInputDecl>,
 ) -> AnalyzedDependency {
-    if name == "CLAUDE_PLUGIN_ROOT" {
+    if name == "PERI_PLUGIN_ROOT" {
         return AnalyzedDependency {
             kind: TemplateRefKind::PluginRoot,
             present: false,
         };
     }
-    if name == "CLAUDE_PLUGIN_DATA" {
+    if name == "PERI_PLUGIN_DATA" {
         return AnalyzedDependency {
             kind: TemplateRefKind::PluginData,
             present: false,

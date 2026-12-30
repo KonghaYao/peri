@@ -9,7 +9,7 @@
 //! `extra_dirs`/plugin roots、`mcp__` 前缀防误注入回归（本地来源已不存在，
 //! 该分支无从触发）、`<ns>:<name>` 的磁盘回退。
 
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::middleware::r#trait::Middleware;
 use tempfile;
 
@@ -26,26 +26,31 @@ use peri_acp_types::skills::SkillMetadata;
 use peri_acp_types::skills::SkillOrigin;
 use peri_acp_types::skills::SkillSource;
 
-/// 测试用批次适配器：`AgentState` + 本批输入身份。
+/// 测试用批次适配器：`TestAgentState` + 本批输入身份。
 ///
-/// 生产由 `AgentContext` 提供批次身份（`input_message_ids`）；`AgentState` 作为
+/// 生产由 `AgentContext` 提供批次身份（`input_message_ids`）；`TestAgentState` 作为
 /// legacy 适配器恒返回 `None`（等价「本次没有新输入」），因此主 Agent 启发式
 /// 路径的用例统一用本适配器显式声明本批身份（H7：不扫描历史最后一条 Human）。
 struct BatchState {
-    inner: AgentState,
+    inner: TestAgentState,
+    first: bool,
     ids: Vec<peri_agent::messages::MessageId>,
 }
 
 impl BatchState {
     /// 全部给定消息都算作本批输入。
     fn new(cwd: &str, messages: Vec<BaseMessage>) -> Self {
-        let mut inner = AgentState::new(cwd);
+        let mut inner = TestAgentState::new(cwd);
         let mut ids = Vec::new();
         for message in messages {
             ids.push(message.id());
             inner.add_message(message);
         }
-        Self { inner, ids }
+        Self {
+            inner,
+            ids,
+            first: true,
+        }
     }
 
     fn messages(&self) -> &[BaseMessage] {
@@ -54,8 +59,8 @@ impl BatchState {
 }
 
 impl std::ops::Deref for BatchState {
-    type Target = AgentState;
-    fn deref(&self) -> &AgentState {
+    type Target = TestAgentState;
+    fn deref(&self) -> &TestAgentState {
         &self.inner
     }
 }
@@ -66,6 +71,9 @@ impl peri_agent::middleware::state::MiddlewareState for BatchState {
     }
     fn messages(&self) -> &[BaseMessage] {
         self.inner.messages()
+    }
+    fn first_input_batch(&self) -> bool {
+        self.first
     }
     fn input_message_ids(&self) -> Option<&[peri_agent::messages::MessageId]> {
         Some(&self.ids)
@@ -297,10 +305,10 @@ async fn test_explicit_system_skill_name_keeps_preload_semantics() {
     reg.mark_system_origins(&["workspace".to_string()]);
     let mw = SkillPreloadMiddleware::new(vec!["workspace:brainstorming".to_string()])
         .with_mcp_registry(Some(reg));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("run task"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     assert_eq!(state.messages().len(), 3, "显式名单维持旧解析语义");
 }
@@ -490,10 +498,10 @@ async fn test_explicit_skill_names_path_uses_registry() {
     let dir = tempfile::tempdir().unwrap();
     let mw = SkillPreloadMiddleware::new(vec!["brainstorming".to_string()])
         .with_mcp_registry(Some(seed_registry_with_skill("workspace", "brainstorming")));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     assert_eq!(state.messages().len(), 3, "显式列表命中应注入");
     assert!(state.messages()[2]
@@ -504,7 +512,7 @@ async fn test_explicit_skill_names_path_uses_registry() {
 // ─── 宿主显式名单路径的缺口注入（W6：子代理 / workflow）───────────────────
 
 /// Tool 消息回执 `(tool_call_id, 正文, is_error)`（按消息顺序）。
-fn tool_receipts(state: &AgentState) -> Vec<(String, String, bool)> {
+fn tool_receipts(state: &TestAgentState) -> Vec<(String, String, bool)> {
     state
         .messages()
         .iter()
@@ -525,10 +533,10 @@ fn tool_receipts(state: &AgentState) -> Vec<(String, String, bool)> {
 async fn test_explicit_list_path_unwired_registry_injects_gap_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let mw = SkillPreloadMiddleware::new(vec!["alpha".to_string(), "beta".to_string()]);
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     assert_eq!(state.messages().len(), 4, "1 Human + Ai + 2 缺口回执");
     let calls = state.messages()[1].tool_calls();
@@ -560,10 +568,10 @@ async fn test_explicit_list_path_miss_injects_not_found_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let mw = SkillPreloadMiddleware::new(vec!["missing-skill-x".to_string()])
         .with_mcp_registry(Some(seed_registry_with_skill("demo", "hello")));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     assert_eq!(state.messages().len(), 3, "1 Human + Ai + 1 缺口回执");
     let receipts = tool_receipts(&state);
@@ -604,10 +612,10 @@ async fn test_explicit_list_path_ambiguous_receipt_lists_candidates() {
         reg.mark_discovery_completed(server, handle, vec![meta]);
     }
     let mw = SkillPreloadMiddleware::new(vec!["beta".to_string()]).with_mcp_registry(Some(reg));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     assert_eq!(state.messages().len(), 3, "歧义 ⇒ 缺口回执，不注入任何正文");
     let receipts = tool_receipts(&state);
@@ -635,10 +643,10 @@ async fn test_explicit_list_path_mixed_hits_and_gaps_keep_declaration_order() {
         "alpha".to_string(),
     ])
     .with_mcp_registry(Some(seed_registry_with_skills("demo", &["alpha", "beta"])));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     assert_eq!(
         state.messages().len(),
@@ -688,10 +696,10 @@ async fn test_explicit_list_path_activation_failure_receipt_carries_reason() {
     reg.mark_discovery_started("demo", handle.clone());
     reg.mark_discovery_completed("demo", handle, vec![meta]);
     let mw = SkillPreloadMiddleware::new(vec!["detached".to_string()]).with_mcp_registry(Some(reg));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     assert_eq!(state.messages().len(), 3, "激活失败 ⇒ 缺口回执，不注入正文");
     let receipts = tool_receipts(&state);
@@ -731,10 +739,10 @@ async fn test_explicit_list_path_dedupes_same_canonical_skill() {
     reg.mark_discovery_completed("demo", handle, vec![meta]);
     let mw = SkillPreloadMiddleware::new(vec!["mcp__demo__alpha".to_string(), "alpha".to_string()])
         .with_mcp_registry(Some(reg));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     let calls = state.messages()[1].tool_calls();
     assert_eq!(
@@ -755,10 +763,10 @@ async fn test_explicit_list_path_item_budget_yields_paired_gap_receipts() {
     let refs: Vec<&str> = skills.iter().map(String::as_str).collect();
     let mw = SkillPreloadMiddleware::new(skills.clone())
         .with_mcp_registry(Some(seed_registry_with_skills("demo", &refs)));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     let receipts = tool_receipts(&state);
     assert_eq!(receipts.len(), 18, "18 条声明各一对回执（含超限项）");
@@ -800,10 +808,10 @@ async fn test_explicit_list_path_item_bytes_yield_gap_receipt() {
     reg.mark_discovery_started("demo", handle.clone());
     reg.mark_discovery_completed("demo", handle, vec![meta]);
     let mw = SkillPreloadMiddleware::new(vec!["huge".to_string()]).with_mcp_registry(Some(reg));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
     state.add_message(BaseMessage::human("普通消息（无 token）"));
 
-    mw.before_agent(&mut state).await.unwrap();
+    mw.before_input(&mut state).await.unwrap();
 
     let receipts = tool_receipts(&state);
     assert_eq!(receipts.len(), 1);
@@ -855,4 +863,22 @@ async fn test_heuristic_path_reports_budget_gaps_but_not_unknown_tokens() {
         .iter()
         .find(|(_, text, _)| text.contains("batch item limit"));
     assert!(budget_gap.is_some(), "预算缺口回执必须存在：{receipts:?}");
+}
+
+#[tokio::test]
+async fn explicit_skills_run_once_on_first_empty_input_batch() {
+    let middleware = SkillPreloadMiddleware::new(vec!["brainstorming".to_string()])
+        .with_mcp_registry(Some(seed_registry_with_skill("workspace", "brainstorming")));
+    let mut state = BatchState::new("/tmp", vec![]);
+    middleware.before_input(&mut state).await.unwrap();
+    assert_eq!(state.messages().len(), 2);
+    assert!(state.messages()[1]
+        .content()
+        .contains("Body of brainstorming."));
+    state.first = false;
+    let next = BaseMessage::human("next user input");
+    state.ids.push(next.id());
+    state.inner.add_message(next);
+    middleware.before_input(&mut state).await.unwrap();
+    assert_eq!(state.messages().len(), 3, "后续批次不重复显式预载");
 }

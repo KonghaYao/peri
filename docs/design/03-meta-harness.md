@@ -2,7 +2,7 @@
 
 > 状态：现行设计。
 
-MetaHarness 在会话创建时，把可用的能力来源、工具提供者和提示词覆盖固化为一份策略。宿主用这份策略装配主会话，再按子 Agent 或 workflow 的执行条件收窄范围。后续配置变化只影响新准入的会话；已启用段落正文、配置语言与本地环境属于快照内容域，可在已提交 Full Compact 后由主会话刷新，能力/关闭策略与行为开关不随刷新改变。[策略契约](../../peri-acp-types/src/meta_harness.rs)
+MetaHarness 在会话创建时，把可用的能力来源、工具提供者和提示词覆盖固化为一份策略。宿主用这份策略装配主会话，再按子 Agent 或 workflow 的执行条件收窄范围。后续配置变化只影响新准入的会话；已启用段落正文、配置语言与本地环境属于快照内容域，可在异步摘要发布后由主会话刷新，能力/关闭策略与行为开关不随刷新改变。[策略契约](../../peri-acp-types/src/meta_harness.rs)
 
 ## 如何解释设置
 
@@ -31,7 +31,7 @@ MetaHarness 在会话创建时，把可用的能力来源、工具提供者和�
 
 ## 冻结与派生
 
-V5 的 `enabled_sections` 保存准入时所有为 true 的 `SECTION_IDS`，即使当时没文件；解码与编码都要求其为 `SECTION_IDS` 子集，未知键、畸形数据 fail closed。V1–V4 只从已有 `section_overrides` 键推导，不从当前设置补开。Full Compact 提交后的整份刷新仅由存在宿主 `SessionState` 与执行环境、`AgentsMdMiddleware` 面未关闭且非冷恢复隐藏子线程的主会话触发，读取只接受 Unix 本地已连接可信 builtin workspace：按 `enabled_sections` 重读段落正文，不重算行为开关或关闭集合；子 Agent / Workflow 保留继承快照、不自行刷新，新建 child / workflow run 取直接父线程最新已保存/已发布快照，已有实例与运行中 run 及旧 fork 保留旧快照。明确缺失才移除覆盖。连接不可用、读取或来源摘要验证失败、任何 `sanitize_section_overrides` 拒绝项均使整份刷新失败，不沿用创建时逐段降级的语义。冻结状态分持久基线字节、宿主热态 `SessionState.frozen`（可叠加运行态收紧，不落盘）与仅进程内传播的 `LiveFrozenSnapshot` 三层；刷新在历史事务提交成功后、`MessagesCompacted` / `CompactCompleted` 前按旧字节 CAS 替换基线并形成新代次，候选失败或 CAS 冲突保留旧持久快照，CAS 成功后热态拒绝不回滚已持久新值并告警（见 [Compact](18-context-compaction.md)）。
+V5 的 `enabled_sections` 保存准入时所有为 true 的 `SECTION_IDS`，即使当时没文件；解码与编码都要求其为 `SECTION_IDS` 子集，未知键、畸形数据 fail closed。V1–V4 只从已有 `section_overrides` 键推导，不从当前设置补开。异步摘要发布后的整份刷新仅由存在宿主 `SessionState` 与执行环境、`AgentsMdMiddleware` 面未关闭且非冷恢复隐藏子线程的主会话触发，读取只接受 Unix 本地已连接可信 builtin workspace：按 `enabled_sections` 重读段落正文，不重算行为开关或关闭集合；子 Agent / Workflow 保留继承快照、不自行刷新，新建 child / workflow run 取直接父线程最新已保存/已发布快照，已有实例与运行中 run 及旧 fork 保留旧快照。明确缺失才移除覆盖。连接不可用、读取或来源摘要验证失败、任何 `sanitize_section_overrides` 拒绝项均使整份刷新失败，不沿用创建时逐段降级的语义。冻结状态分持久基线字节、宿主热态 `SessionState.frozen`（可叠加运行态收紧，不落盘）与仅进程内传播的 `LiveFrozenSnapshot` 三层；刷新在历史事务提交成功后、`MessagesCompacted` / `CompactCompleted` 前按旧字节 CAS 替换基线并形成新代次，候选失败或 CAS 冲突保留旧持久快照，CAS 成功后热态拒绝不回滚已持久新值并告警（见 [Compact](18-context-compaction.md)）。
 
 会话冻结覆盖正文、关闭的策略键、`BuiltInSubagents` 与行为策略键 `SessionTitle`、`Prediction`。部署第一次未提供的来源也记录在冻结状态中；恢复与派生执行采用历史上限和当前部署的交集。旧快照缺少的来源证据不能事后从当前环境补写。
 

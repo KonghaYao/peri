@@ -328,7 +328,7 @@ pub struct TranscriptMemorySnapshot {
     pub excluded_entries: usize,
     pub own_bytes: ObjectBytes,
     pub inherited_bytes: ObjectBytes,
-    /// Full 已标记但尚未收缩的条目正文（收缩前用于量化待释放量）。
+    /// 异步压缩已标记但尚未收缩的条目正文（收缩前用于量化待释放量）。
     pub excluded_bytes: ObjectBytes,
     pub staged_bytes: ObjectBytes,
     pub entries_capacity: usize,

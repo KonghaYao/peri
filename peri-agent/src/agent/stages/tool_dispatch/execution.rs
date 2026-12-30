@@ -119,8 +119,22 @@ fn execution_for_effective_error(code: EffectiveToolErrorCode) -> Option<ToolExe
     })
 }
 
+/// A local deadline or Stop says nothing about the fate of an MCP
+/// operation after dispatch. A server-provided result keeps its own evidence.
+fn dispatch_error_evidence(
+    code: EffectiveToolErrorCode,
+    mcp: bool,
+) -> Option<ToolExecutionEvidence> {
+    let mut evidence = execution_for_effective_error(code)?;
+    if mcp {
+        evidence.status = ToolExecutionStatus::Unknown;
+    }
+    Some(evidence)
+}
+
 /// 收集阶段产物（内部使用）
 pub(super) struct CollectOutcome {
+    pub(super) mcp_guard: Option<peri_acp_types::session::MqEntry>,
     pub(super) results: Vec<SettledInvocation>,
     pub(super) was_cancelled: bool,
     pub(super) deferred_error: Option<String>,
@@ -259,6 +273,8 @@ fn next_invocation_id() -> InvocationId {
 
 /// before_tool 审批阶段的产出
 struct ApprovalOutcome {
+    /// 按调用 ID 暂存，仅活到本批结算。取消、失败或 future 被丢弃会同步释放。
+    baselines: HashMap<String, String>,
     /// 通过审批、准备并发执行的调用
     ready_calls: Vec<ToolCall>,
     /// 已在审批阶段就结算完成的（例如 ToolRejected）结果
@@ -290,7 +306,7 @@ pub(super) async fn collect_tool_results(
     // App / Host / 嵌套来源按构造没有 turn 绑定义务，管线照常执行但：
     // ① 不产生任何 `RenderEvent`（无事件端口 + 无 attempt_id）；
     // ② 不写 `turn_generation`；
-    // 需要 turn 的事后钩子在 `run_after_tool` / `run_invocation_on_error` 显式记录跳过。
+    // 需要 turn 的事后钩子在 `run_after_tool` 显式记录跳过。
     let turn = ctx.require_model_turn("tool dispatch")?;
 
     // 阶段一：批量 before_tool 审批
@@ -313,6 +329,22 @@ pub(super) async fn collect_tool_results(
     // SubAgent 工具调用跑到 Agent 卡片上方。
     tokio::task::yield_now().await;
 
+    let mut mcp_guard = None;
+    if let (Some(assistant), Some(true)) = (origin_message_id, origin_readable) {
+        let calls: Vec<_> = approval
+            .ready_calls
+            .iter()
+            .filter_map(|call| {
+                let server = all_tools.get(&call.id)?.mcp_server_name()?;
+                Some((server, call.name.as_str(), call.id.as_str()))
+            })
+            .collect();
+        if !calls.is_empty() && !cancel.is_cancelled() {
+            mcp_guard =
+                Some(super::mcp_guard::reserve(ctx.queue().queue(), assistant, calls).await?);
+        }
+    }
+
     // 阶段二：并发执行（snapshot messages + ai_msg 只读视图）
     let tool_results = dispatch_concurrent(
         ctx,
@@ -328,14 +360,16 @@ pub(super) async fn collect_tool_results(
     .await;
 
     // 阶段三：聚合 + 错误延迟
-    Ok(settle_results(
+    let mut outcome = settle_results(
         ctx,
         approval,
         tool_results,
         cancel.is_cancelled(),
         all_tools,
     )
-    .await)
+    .await;
+    outcome.mcp_guard = mcp_guard;
+    Ok(outcome)
 }
 
 /// 阶段一：批量 before_tool 审批。
@@ -343,7 +377,7 @@ pub(super) async fn collect_tool_results(
 /// 遍历 `run_before_tools_batch` 结果，emit `ToolStarted`，分流：
 /// - `Ok(call)` → 推入 ready_calls
 /// - `Err(ToolRejected)` → emit ToolStart + ToolEnd，推入 settled_results
-/// - `Err(e)` → run_on_error + 为已 emit ToolStart 的补发 ToolEnd，向上传播错误
+/// - `Err(e)` → 为已 emit ToolStart 的补发 ToolEnd，向上传播错误
 ///
 /// 取消检查发生在 zip 迭代开头：若已取消，为 ready_calls 补发 ToolEnd 后返回 Interrupted。
 async fn run_before_tool_approvals(
@@ -364,10 +398,12 @@ async fn run_before_tool_approvals(
     let mut ready_calls: Vec<ToolCall> = Vec::with_capacity(original_calls.len());
     let mut settled_results: Vec<SettledInvocation> = Vec::new();
 
+    let mut baselines = HashMap::new();
     let before_results = crate::agent::stages::middleware_runner::run_before_bound_tools_batch(
         ctx,
         &original_calls,
         targets,
+        &mut baselines,
     )
     .await;
 
@@ -435,19 +471,6 @@ async fn run_before_tool_approvals(
                 // （`EffectiveToolDispatcher::dispatch`）据此还原「无人可答 ⇒ 未执行」。
                 rejection_result.effective_error_code = Some(rejection_error_code(*cause));
                 rejection_result.rejection_cause = Some(*cause);
-                // 被拒调用不会执行，也不会触发 after_tool：按调用结算 before_tool
-                // 暂存的执行前状态，避免旧文件全文留到下一轮；同批其他调用不受影响。
-                if let Err(error) =
-                    crate::agent::stages::middleware_runner::run_tool_rejected(ctx, turn, tool_call)
-                        .await
-                {
-                    tracing::warn!(
-                        tool.name = %tool_call.name,
-                        tool.call_id = %tool_call.id,
-                        error = %error,
-                        "rejected tool call settlement failed"
-                    );
-                }
                 if let Some(attempt_id) = attempt_id {
                     ctx.emit_render(RenderEvent::ToolStarted {
                         attempt_id: attempt_id.clone(),
@@ -475,8 +498,6 @@ async fn run_before_tool_approvals(
                 ));
             }
             Err(e) => {
-                let _ =
-                    crate::agent::stages::middleware_runner::run_invocation_on_error(ctx, &e).await;
                 if let Some(attempt_id) = attempt_id {
                     for tc in &ready_calls {
                         ctx.emit_render(RenderEvent::ToolEnded {
@@ -497,6 +518,7 @@ async fn run_before_tool_approvals(
     }
 
     Ok(ApprovalOutcome {
+        baselines,
         ready_calls,
         settled_results,
     })
@@ -590,6 +612,7 @@ async fn dispatch_concurrent(
             // 下一轮目录端口按单条执行复制：工具只做只读准备，不能替换本批快照。
             let session_tool_catalog = ctx.session_tool_catalog();
             async move {
+                let mcp = tool.as_ref().is_some_and(|t| t.mcp_server_name().is_some());
                 let timeout_opt = tool.as_ref().and_then(|t| t.timeout());
                 let invoke_fut = crate::agent::model_call::scope_tool_parent(model_parent, async {
                     let mut ctx_param = crate::tools::ToolContext::new(&messages, &cwd)
@@ -620,21 +643,11 @@ async fn dispatch_concurrent(
                     ctx_param.session_resources = session_resources;
                     // 投递归属 = 直接发起会话（本 session）；路由取自该会话的
                     // canonical 持久化句柄，不接受模型参数。
-                    ctx_param = ctx_param.with_task_terminal_delivery(match dispatch_context
-                        .async_result_mailbox()
-                    {
-                        Some(mailbox) => {
-                            crate::agent::async_tasks::delivery::SessionTerminalDelivery::
-                                for_queue_with_mailbox(
-                                    dispatch_context.queue().queue().clone(),
-                                    Arc::clone(mailbox),
-                                )
-                        }
-                        // idle App / Host 入口没有会话 mailbox：投递仍入队，只是
-                        // 不参与会话级处理责任跟踪。
-                        None => crate::agent::async_tasks::delivery::SessionTerminalDelivery::
-                            for_queue(dispatch_context.queue().queue().clone()),
-                    });
+                    ctx_param = ctx_param.with_task_terminal_delivery(
+                        crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(
+                            dispatch_context.queue().queue().clone(),
+                        ),
+                    );
                     match tool {
                         Some(t) => t
                             .invoke_output(input, ctx_param)
@@ -695,7 +708,7 @@ async fn dispatch_concurrent(
                     Err(e) => {
                         let output = ToolOutput {
                             text: e.to_string(),
-                            execution: execution_for_effective_error(e.code),
+                            execution: dispatch_error_evidence(e.code, mcp),
                             outcome: ToolOutcome::Unreported,
                         };
                         (
@@ -746,6 +759,7 @@ async fn settle_results(
     let all_tools_ref = all_tools;
 
     let ApprovalOutcome {
+        mut baselines,
         ready_calls,
         mut settled_results,
     } = approval;
@@ -765,7 +779,17 @@ async fn settle_results(
                 let mut result =
                     ToolResult::error(&modified_call.id, &modified_call.name, e.to_string());
                 result.effective_error_code = Some(e.code);
-                result.execution = execution_for_effective_error(e.code);
+                let mcp = all_tools_ref
+                    .get(&modified_call.id)
+                    .is_some_and(|tool| tool.mcp_server_name().is_some());
+                result.execution = dispatch_error_evidence(e.code, mcp);
+                if result
+                    .execution
+                    .as_ref()
+                    .is_some_and(|e| e.status == ToolExecutionStatus::Unknown)
+                {
+                    result.output.push_str("\nExternal execution outcome unknown. Check the original operation before attempting another write.");
+                }
                 result.subagent_failure = e.subagent_failure.as_deref().cloned();
                 if let Some(failure) = &result.subagent_failure {
                     result.output.push('\n');
@@ -788,11 +812,14 @@ async fn settle_results(
         // ToolEnd 已在 dispatch_concurrent 中 emit（工具完成即刻发射）
         // 此处仅处理 after_tool + 截断等后处理逻辑
 
-        if let Err(e) =
-            crate::agent::stages::middleware_runner::run_after_tool(ctx, &modified_call, &result)
-                .await
+        if let Err(e) = crate::agent::stages::middleware_runner::run_after_tool(
+            ctx,
+            &modified_call,
+            &result,
+            &mut baselines,
+        )
+        .await
         {
-            let _ = crate::agent::stages::middleware_runner::run_invocation_on_error(ctx, &e).await;
             deferred_error = deferred_error.or(Some(e.to_string()));
         }
 
@@ -809,6 +836,7 @@ async fn settle_results(
     settled_results.extend(exec_results);
 
     CollectOutcome {
+        mcp_guard: None,
         results: settled_results,
         was_cancelled,
         deferred_error,

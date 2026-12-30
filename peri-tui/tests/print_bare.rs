@@ -98,27 +98,25 @@ async fn respond(socket: &mut TcpStream, tool: Option<(&str, &str, Value)>, text
 }
 
 fn install_integrations(root: &Path) {
-    let claude = root.join(".claude");
-    let plugin = claude.join("plugins/cache/fixture/blocked/1.0.0");
-    std::fs::create_dir_all(plugin.join(".claude-plugin"))
-        .expect("install integrations: isolated fixture workspace must remain accessible");
-    std::fs::create_dir_all(root.join(".peri"))
+    let peri = root.join(".peri");
+    let plugin = peri.join("plugins/cache/fixture/blocked/1.0.0");
+    std::fs::create_dir_all(plugin.join(".peri-plugin"))
         .expect("install integrations: isolated fixture workspace must remain accessible");
     // 非法插件 MCP 必须根本不加载，否则普通初始化会 fail closed。
     std::fs::write(
-        plugin.join(".claude-plugin/plugin.json"),
+        plugin.join(".peri-plugin/plugin.json"),
         json!({
             "name":"blocked", "version":"1.0.0", "mcpServers":{"invalid":{"command":17}}
         })
         .to_string(),
     )
     .expect("install integrations: isolated fixture workspace must remain accessible");
-    std::fs::write(claude.join("plugins/installed_plugins.json"), json!({
+    std::fs::write(peri.join("plugins/installed_plugins.json"), json!({
         "version":2, "plugins":[{"id":"blocked@fixture", "name":"blocked", "version":"1.0.0", "marketplace":"fixture", "install_path":plugin, "scope":"User", "origin":"PeriInstalled"}]
     }).to_string()).expect("install integrations: isolated fixture workspace must remain accessible");
     let hooks = json!({"SessionStart":[{"hooks":[{"type":"command", "command":"touch unexpected-hook"}]}], "PreToolUse":[{"matcher":"*", "hooks":[{"type":"command", "command":"touch unexpected-hook"}]}]});
     std::fs::write(
-        claude.join("settings.json"),
+        peri.join("plugin-settings.json"),
         json!({"enabledPlugins":["blocked@fixture"], "hooks":hooks}).to_string(),
     )
     .expect("install integrations: isolated fixture workspace must remain accessible");

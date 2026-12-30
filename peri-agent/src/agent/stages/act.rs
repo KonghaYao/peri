@@ -50,53 +50,15 @@ fn emit_goal_snapshot(ctx: &StageContext) {
     });
 }
 
-/// 有效响应提交后结清本次请求的后台结果。
-///
-/// 先等待持久化 barrier：只有正文确实落盘，主模型响应才算有效提交。barrier 失败
-/// 时保留处理责任（Blocked）并把本次执行判失败，不得把未落盘内容当成已覆盖。
-async fn settle_result_receipt(
-    ctx: &StageContext,
-    receipt: Option<&crate::session::async_result_mailbox::RequestReceipt>,
-    response_id: Option<crate::messages::MessageId>,
-    exposure: &crate::agent::compact_v2::exposure::RequestExposure,
-) -> AgentResult<()> {
-    let flush_tx = ctx.session.transcript.read().persist_tx_handle();
-    if let Some(tx) = flush_tx {
-        if let Err(error) = crate::session::MessageTranscript::flush_via_tx(&tx).await {
-            if let Some(receipt) = receipt {
-                ctx.session.async_result_mailbox.block_attempt(
-                    receipt,
-                    "act",
-                    &format!("transcript persistence barrier failed: {error:#}"),
-                );
-            }
-            return Err(crate::error::AgentError::Other(anyhow::anyhow!(
-                "transcript persistence barrier failed after model response: {error:#}"
-            )));
-        }
-    }
-    ctx.compact.exposure.lock().confirm(exposure);
-    let Some(receipt) = receipt else {
-        return Ok(());
-    };
-    if let Err(error) = ctx
-        .session
-        .async_result_mailbox
-        .cover_after_commit(receipt, response_id)
-    {
-        // Stop/挂起或另一个 attempt 已接管：责任不由本次响应结清，本轮也不因此失败。
-        tracing::warn!(
-            request_id = %receipt.request_id(),
-            error = %error,
-            "async result receipt is no longer current; coverage deferred"
-        );
-    }
-    Ok(())
-}
-
 /// 运行 Act 阶段
 pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
     let ctx = &input.context;
+    if ctx.session.turn.is_cancelled() {
+        if input.reasoning.needs_tool_call() {
+            emit_turn_completed(ctx).await;
+        }
+        return Err(crate::error::AgentError::Interrupted);
+    }
     let has_tool_calls = input.reasoning.needs_tool_call();
 
     tracing::trace!(
@@ -137,11 +99,12 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
     if has_tool_calls {
         // 工具调用路径：dispatch_tools 处理审批 + 并发执行 + 写入 transcript
         let cancel = ctx.session.turn.cancel_token.clone();
-        let outcome = match crate::agent::stages::tool_dispatch::dispatch_tools(
+        let outcome = match crate::agent::stages::tool_dispatch::dispatch_with_receipt(
             ctx,
             &input.reasoning,
             &input.catalog,
             &cancel,
+            input.receipt,
         )
         .await
         {
@@ -168,14 +131,6 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
         // 两轮内容，渲染出"新文本在旧工具之前"的顺序错乱（详见 RenderEvent::StepCommitted）。
         emit_turn_completed(ctx).await;
         emit_goal_snapshot(ctx);
-        if input.reasoning.stream_interruption.is_none() {
-            settle_result_receipt(ctx, input.receipt.as_ref(), None, &input.exposure).await?;
-            ctx.compact
-                .exposure
-                .lock()
-                .confirm_closed(closed_calls(&outcome.results));
-        }
-
         Ok(ActOutput {
             has_tool_calls: true,
             final_answer: None,
@@ -189,7 +144,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
             .unwrap_or_else(|| input.reasoning.thought.clone());
 
         // 写入 AI 消息（如果 source_message 存在则用它，否则用 final_answer 构造）
-        let ai_msg = input.reasoning.source_message.clone().unwrap_or_else(|| {
+        let mut ai_msg = input.reasoning.source_message.clone().unwrap_or_else(|| {
             crate::messages::BaseMessage::ai(crate::messages::MessageContent::text(
                 final_answer.clone(),
             ))
@@ -198,16 +153,30 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
         // 空内容不写入规范历史：中断无正文时只保留续跑提醒，不制造空 assistant
         // 消息——空 text block 会被 provider 拒绝（Anthropic 400），使本可续跑的
         // 断流变成下一轮硬失败。判空沿用 `MessageContent::is_empty()`（不 trim）。
-        let committed = !ai_msg.message_content().is_empty();
-        if committed {
-            ctx.session.transcript.write().append(ai_msg);
-        } else if let Some(receipt) = input.receipt.as_ref() {
-            // 空回复没有有效提交：保留责任并显式阻塞，不能让 InFlight 永久占用。
-            ctx.session.async_result_mailbox.block_attempt(
-                receipt,
-                "act",
-                "empty final response was not committed",
-            );
+        let complete = matches!(input.reasoning.stop_reason, peri_model::StopReason::EndTurn)
+            && input.reasoning.stream_interruption.is_none();
+        if !ai_msg.message_content().is_empty() {
+            // Only the request guard can supply evidence. Never accept it
+            // from a provider message or reuse it after an interrupted stream.
+            input
+                .receipt
+                .filter(|_| {
+                    complete
+                        && input
+                            .reasoning
+                            .final_answer
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_default()
+                .bind(&mut ai_msg);
+            // Use the same ACK-before-publication transaction as a tool exchange.
+            // A failed writer must not expose an answer or settle its inputs.
+            crate::session::MessageTranscript::commit_tool_exchange(
+                &ctx.session.transcript,
+                vec![ai_msg],
+            )
+            .await?;
         }
 
         // 非流式时 emit TextChunk（流式由 LLM 适配器直接 emit）
@@ -234,7 +203,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
             });
         }
 
-        // 构造 AgentOutput 并触发 after_agent（允许 middleware 修改输出）
+        // 构造 AgentOutput 并触发 after_agent（只允许贡献提醒）
         let mut output = crate::agent::react::AgentOutput::new(
             final_answer.clone(),
             ctx.session.turn.current_step(),
@@ -251,18 +220,17 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
             })
             .collect();
 
-        let output_after =
-            match crate::agent::stages::middleware_runner::run_after_agent(ctx, output).await {
-                Ok(output) => output,
-                Err(e) => {
-                    // S5.3：最终回答已 append 到 transcript（:97），先 emit StepCommitted
-                    // （从 transcript 读快照，RwLock 无死锁风险——append 已释放锁），
-                    // 再传播错误，避免 TUI committed 视图与 transcript/持久化不一致。
-                    emit_turn_completed(ctx).await;
-                    emit_goal_snapshot(ctx);
-                    return Err(e);
-                }
-            };
+        let _ = match crate::agent::stages::middleware_runner::run_after_agent(ctx, output).await {
+            Ok(output) => output,
+            Err(e) => {
+                // S5.3：最终回答已 append 到 transcript（:97），先 emit StepCommitted
+                // （从 transcript 读快照，RwLock 无死锁风险——append 已释放锁），
+                // 再传播错误，避免 TUI committed 视图与 transcript/持久化不一致。
+                emit_turn_completed(ctx).await;
+                emit_goal_snapshot(ctx);
+                return Err(e);
+            }
+        };
 
         // 迭代边界提交信号：emit StepCommitted 携带 transcript 快照（含本轮最终回答）
         //
@@ -270,20 +238,9 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
         emit_turn_completed(ctx).await;
         emit_goal_snapshot(ctx);
 
-        // 只有真正写入正文的最终回答才是有效提交；空响应、截断与中断都不结清。
-        if committed {
-            settle_result_receipt(
-                ctx,
-                input.receipt.as_ref(),
-                Some(ai_msg_id),
-                &input.exposure,
-            )
-            .await?;
-        }
-
         Ok(ActOutput {
             has_tool_calls: false,
-            final_answer: Some(output_after.text),
+            final_answer: Some(final_answer),
         })
     }
 }
@@ -293,34 +250,3 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
 #[cfg(test)]
 #[path = "act_test.rs"]
 mod tests;
-
-// Retention controls reuse, never completion. Only typed terminal evidence closes a call.
-fn closed_calls(
-    results: &[(
-        crate::agent::react::ToolCall,
-        crate::agent::react::ToolResult,
-    )],
-) -> Vec<String> {
-    use crate::tools::ToolExecutionStatus;
-    results
-        .iter()
-        .filter_map(|(call, result)| {
-            if result.effective_error_code.is_some() || result.rejection_cause.is_some() {
-                return None;
-            }
-            result
-                .execution
-                .as_ref()
-                .filter(|evidence| {
-                    evidence.task_id.is_none()
-                        && matches!(
-                            evidence.status,
-                            ToolExecutionStatus::Completed
-                                | ToolExecutionStatus::Failed
-                                | ToolExecutionStatus::Cancelled
-                        )
-                })
-                .map(|_| call.id.clone())
-        })
-        .collect()
-}

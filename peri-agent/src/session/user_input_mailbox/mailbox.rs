@@ -83,7 +83,9 @@ pub(super) struct ActiveRun {
 pub(super) struct InputRecord {
     /// 直接 ACP prompt 也会进入同一队列，来源只在本次派发有效。
     pub(super) direct_prompt: bool,
-    /// Process-local intent; restored drafts and subsequent attempts stay queued.
+    /// Passive input can join an admitted request but never starts one.
+    pub(super) passive: bool,
+    /// Eligibility is bound at admission. A racing enqueue cannot jump attempts.
     pub(super) boundary_attempt: Option<UserInputRunTicket>,
     pub(super) input_id: String,
     /// 记录进入内存的单调序号：对账只能清理查询开始前已存在的记录。
@@ -137,7 +139,6 @@ pub(super) struct MailboxState {
     /// 否则并发 enqueue 可以同时通过检查（MQ 才是事实源，不能先写记录）。
     pub(super) admissions_in_flight: usize,
     pub(super) paused: bool,
-    pub(super) suspended: bool,
     /// 实际 LLM 调用/流式窗口；只有此窗口内的立即发送才中断当前执行。
     ///
     /// 请求准备与响应后处理不属于该窗口：立即发送此时只放行 MQ，由下一次
@@ -205,7 +206,6 @@ impl UserInputMailbox {
                 active: None,
                 admissions_in_flight: 0,
                 paused: false,
-                suspended: false,
                 model_request_in_flight: false,
                 valid: true,
                 delivered_notifications: HashSet::new(),
@@ -250,11 +250,11 @@ impl UserInputMailbox {
     /// MQ 选择在 dispatch 的有界移交确认之前就已生效。不能只检查 handed_off。
     pub(crate) fn admit_model_request(
         self: &Arc<Self>,
-        after_tools: bool,
+        check_pending: bool,
         missing: &[MessageId],
     ) -> Result<ModelRequestGuard, Vec<MessageId>> {
         let mut state = self.state.lock();
-        if after_tools {
+        if check_pending {
             let pending = self.selected_steer_ids(&state, missing);
             if !pending.is_empty() {
                 return Err(pending);
@@ -384,6 +384,7 @@ impl UserInputMailbox {
         futures::executor::block_on(self.stop_attempt(request_id, generation))
     }
 
+    #[cfg(test)]
     pub fn enter_idle_sync(&self) {
         futures::executor::block_on(self.enter_idle());
     }

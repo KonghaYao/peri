@@ -373,7 +373,7 @@ async fn test_middleware_publishes_initial_and_replacement_catalog() {
         .find(|tool| tool.name() == "DiscoverMCP")
         .unwrap();
     middleware
-        .before_agent(&mut CatalogState(make_catalog()))
+        .before_reason_catalog(&mut CatalogState(make_catalog()))
         .await
         .unwrap();
     let request = json!({"method": "search", "params": {"query": "目录专属描述"}});

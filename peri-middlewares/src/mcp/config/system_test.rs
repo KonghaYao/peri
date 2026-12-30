@@ -92,8 +92,8 @@ fn test_system_mcp_merged_errors_are_not_empty_success() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = super::missing_global_path(dir.path());
     std::fs::write(
         &global_path,
@@ -102,7 +102,7 @@ fn test_system_mcp_merged_errors_are_not_empty_success() {
     .unwrap();
     let error = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::none(),
     )
@@ -113,8 +113,8 @@ fn test_system_mcp_merged_errors_are_not_empty_success() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let project_path = cwd.join(".mcp.json");
     std::fs::write(
         &project_path,
@@ -123,7 +123,7 @@ fn test_system_mcp_merged_errors_are_not_empty_success() {
     .unwrap();
     let error = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &super::missing_global_path(dir.path()),
         &BuiltinInjectionPolicy::none(),
     )
@@ -134,8 +134,8 @@ fn test_system_mcp_merged_errors_are_not_empty_success() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = super::missing_global_path(dir.path());
     std::fs::write(
         &global_path,
@@ -149,7 +149,7 @@ fn test_system_mcp_merged_errors_are_not_empty_success() {
     .unwrap();
     let error = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::none(),
     )
@@ -162,10 +162,10 @@ fn test_system_mcp_plugin_error_does_not_block_other_sources() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let plugin_dir =
-        super::install_enabled_plugin(&claude_home, "p1", r#"{"srv":"servers/.mcp.json"}"#);
+        super::install_enabled_plugin(&plugin_home, "p1", r#"{"srv":"servers/.mcp.json"}"#);
     let servers_dir = plugin_dir.join("servers");
     std::fs::create_dir_all(&servers_dir).unwrap();
     let broken = servers_dir.join(".mcp.json");
@@ -177,7 +177,7 @@ fn test_system_mcp_plugin_error_does_not_block_other_sources() {
 
     let (merged, sources) = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &super::missing_global_path(dir.path()),
         &BuiltinInjectionPolicy::none(),
     )
@@ -237,8 +237,8 @@ fn test_system_mcp_empty_tools_survive_config_pipeline() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = super::missing_global_path(dir.path());
     let project_path = cwd.join(".mcp.json");
     std::fs::write(
@@ -249,7 +249,7 @@ fn test_system_mcp_empty_tools_survive_config_pipeline() {
 
     let (merged, _) = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::all(),
     )
@@ -297,18 +297,18 @@ fn test_system_mcp_tools_survive_expansion_and_namespace() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let tools = r#"["Search","search","${PLUGIN_TOOL_VAR}",""]"#;
     super::install_enabled_plugin(
-        &claude_home,
+        &plugin_home,
         "p1",
         &format!(r#"{{"srv":{{"command":"node","system_mcp":true,"system_mcp_tools":{tools}}}}}"#),
     );
 
     let (merged, _) = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &super::missing_global_path(dir.path()),
         &BuiltinInjectionPolicy::all(),
     )
@@ -331,8 +331,8 @@ fn test_system_mcp_tools_survive_expansion_and_namespace() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = super::missing_global_path(dir.path());
     std::fs::write(
         &global_path,
@@ -348,7 +348,7 @@ fn test_system_mcp_tools_survive_expansion_and_namespace() {
 
     let (merged, _) = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::all(),
     )
@@ -367,13 +367,13 @@ fn test_system_mcp_dedup_preserves_required_namespaces() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
     let global_path = super::missing_global_path(dir.path());
     // 插件（System 声明 + 普通声明各一）；手动配置与插件 server 内容完全一致，
     // 使内容 hash 相等——去重规则本身成为唯一变量。
     let plugin_dir = super::install_enabled_plugin(
-        &claude_home,
+        &plugin_home,
         "p1",
         r#"{
             "sys-dup":{"command":"node","args":["s.js"],"system_mcp":true,"system_mcp_tools":["t"]},
@@ -381,8 +381,8 @@ fn test_system_mcp_dedup_preserves_required_namespaces() {
         }"#,
     );
     let plugin_env = serde_json::json!({
-        "CLAUDE_PLUGIN_ROOT": plugin_dir.to_string_lossy(),
-        "CLAUDE_PLUGIN_DATA": plugin_dir.join(".claude-plugin").join("data").to_string_lossy(),
+        "PERI_PLUGIN_ROOT": plugin_dir.to_string_lossy(),
+        "PERI_PLUGIN_DATA": plugin_dir.join(".peri-plugin").join("data").to_string_lossy(),
     });
     let manual = serde_json::json!({"mcpServers": {
         "sys-manual": {
@@ -396,7 +396,7 @@ fn test_system_mcp_dedup_preserves_required_namespaces() {
 
     let (merged, _) = crate::mcp::config::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::all(),
     )

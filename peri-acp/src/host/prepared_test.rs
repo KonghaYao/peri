@@ -114,14 +114,10 @@ async fn prepared_test_host(
         plugin_skill_roots: Vec::new(),
         plugin_command_entries: Vec::new(),
         plugin_face_closed: false,
-        plugin_hooks: Vec::new(),
-        plugin_hooks_only: Vec::new(),
         plugin_loaded: Vec::new(),
-        hook_groups: Vec::new(),
         tool_search_index: Arc::new(peri_middlewares::tool_search::ToolSearchIndex::new()),
         agent_catalog: Arc::new(peri_middlewares::host_ports::AgentCatalogProvider::new()),
         plugin_manager: Arc::new(peri_middlewares::host_ports::PluginManager),
-        settings_hooks: Arc::new(peri_middlewares::host_ports::SettingsHooksLoader),
         shared_tools: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         workflow_middleware_factory: Arc::new(
             peri_middlewares::assembly::WorkflowAgentMiddlewareFactory,
@@ -823,8 +819,8 @@ async fn host_with_plugin_face(tmp: &TempDir, cwd: &str, closed: bool) -> AcpSer
 
 /// 在 HOME/.claude 下装一个已启用插件（含命令与技能根）。
 fn seed_enabled_plugin(home: &Path) -> PathBuf {
-    let plugin_dir = home.join(".claude/plugins/cache/market/sample/1.0.0");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    let plugin_dir = home.join(".peri/plugins/cache/market/sample/1.0.0");
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::create_dir_all(plugin_dir.join("commands")).unwrap();
     std::fs::create_dir_all(plugin_dir.join("skills/demo")).unwrap();
     std::fs::write(
@@ -838,9 +834,9 @@ fn seed_enabled_plugin(home: &Path) -> PathBuf {
     )
     .unwrap();
     write_plugin_manifest(&plugin_dir, r#"{"srv":{"command":"run-srv"}}"#);
-    std::fs::create_dir_all(home.join(".claude/plugins")).unwrap();
+    std::fs::create_dir_all(home.join(".peri/plugins")).unwrap();
     std::fs::write(
-        home.join(".claude/plugins/installed_plugins.json"),
+        home.join(".peri/plugins/installed_plugins.json"),
         serde_json::json!({
             "version": 2,
             "plugins": [{
@@ -856,7 +852,7 @@ fn seed_enabled_plugin(home: &Path) -> PathBuf {
     )
     .unwrap();
     std::fs::write(
-        home.join(".claude/settings.json"),
+        home.join(".peri/plugin-settings.json"),
         r#"{"enabledPlugins":["sample@market"]}"#,
     )
     .unwrap();
@@ -865,7 +861,7 @@ fn seed_enabled_plugin(home: &Path) -> PathBuf {
 
 fn write_plugin_manifest(plugin_dir: &Path, mcp_servers: &str) {
     std::fs::write(
-        plugin_dir.join(".claude-plugin/plugin.json"),
+        plugin_dir.join(".peri-plugin/plugin.json"),
         format!(
             r#"{{"name":"sample","version":"1.0.0","skills":["./skills"],"commands":["./commands"],"mcpServers":{mcp_servers}}}"#
         ),
@@ -886,7 +882,7 @@ async fn broken_plugin_manifest_does_not_block_session_preparation() {
     std::fs::create_dir_all(&home).unwrap();
     let _home = PreparedHomeGuard::set(&home);
     let plugin_dir = seed_enabled_plugin(&home);
-    std::fs::remove_file(plugin_dir.join(".claude-plugin/plugin.json")).unwrap();
+    std::fs::remove_file(plugin_dir.join(".peri-plugin/plugin.json")).unwrap();
     let cwd = canonical_workspace_dir(&tmp, "workspace");
     let host = host_with_plugin_face(&tmp, &cwd, false).await;
 
@@ -896,7 +892,7 @@ async fn broken_plugin_manifest_does_not_block_session_preparation() {
     assert!(prepared.plugins().data.is_none());
     assert!(prepared.plugins().skill_roots.is_empty());
     assert!(prepared.plugins().discovery_failed);
-    assert!(!plugin_dir.join(".claude-plugin/plugin.json").exists());
+    assert!(!plugin_dir.join(".peri-plugin/plugin.json").exists());
 
     let restored = PreparedSessionInputs::prepare_restore(
         &host,

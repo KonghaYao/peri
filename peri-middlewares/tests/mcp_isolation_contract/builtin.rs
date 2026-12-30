@@ -266,9 +266,9 @@ fn content_text(contents: &[ContentBlock]) -> String {
 async fn builtin_isolation_fixture() -> BuiltinIsolationFixture {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let claude_home = dir.path().join("claude");
+    let plugin_home = dir.path().join("claude");
     let cwd = dir.path().join("project");
-    for path in [&home, &claude_home, &cwd] {
+    for path in [&home, &plugin_home, &cwd] {
         std::fs::create_dir_all(path).unwrap();
     }
     // 此测试验证独立实例；默认 v5 单出口不提供独立的 cron 连接。
@@ -300,7 +300,7 @@ async fn builtin_isolation_fixture() -> BuiltinIsolationFixture {
         .expect("首次注入必须成功（夹具不会二次注入）");
 
     let (status_tx, _status_rx) = tokio::sync::watch::channel(McpInitStatus::Pending);
-    McpClientPool::run_initialize(pool.clone(), &cwd, &claude_home, status_tx, None).await;
+    McpClientPool::run_initialize(pool.clone(), &cwd, &plugin_home, status_tx, None).await;
 
     BuiltinIsolationFixture {
         _dir: dir,

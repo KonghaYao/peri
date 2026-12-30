@@ -79,7 +79,7 @@ impl SessionRuntime {
         {
             return false;
         }
-        if self.pending_background() == 0 {
+        if self.pending_background() == 0 && !self.child.owns_host().await {
             return true;
         }
         match peri_time::timeout(Duration::from_secs(2), self.refresh_pending_background()).await {

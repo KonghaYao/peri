@@ -13,7 +13,7 @@ fn setup_marketplace_cache(cache_dir: &Path) {
         mkt_dir
             .join("plugins")
             .join("test-plugin")
-            .join(".claude-plugin"),
+            .join(".peri-plugin"),
     )
     .unwrap();
     let marketplace_json = r#"{
@@ -34,7 +34,7 @@ fn setup_marketplace_cache(cache_dir: &Path) {
         mkt_dir
             .join("plugins")
             .join("test-plugin")
-            .join(".claude-plugin")
+            .join(".peri-plugin")
             .join("plugin.json"),
         plugin_json,
     )
@@ -62,7 +62,7 @@ fn setup_marketplace_cache(cache_dir: &Path) {
 
 #[tokio::test]
 async fn test_install_plugin_success() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_cache(cache_dir.path());
 
@@ -71,7 +71,7 @@ async fn test_install_plugin_success() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -83,7 +83,7 @@ async fn test_install_plugin_success() {
 
     // Verify installed_plugins.json
     let installed = super::load_installed_plugins(Some(
-        &claude_dir
+        &plugin_dir_root
             .path()
             .join("plugins")
             .join("installed_plugins.json"),
@@ -93,7 +93,7 @@ async fn test_install_plugin_success() {
     assert_eq!(installed.plugins[0].id, "test-plugin@test-mkt");
 
     // Verify cache directory has plugin files
-    let plugin_cache = claude_dir
+    let plugin_cache = plugin_dir_root
         .path()
         .join("plugins")
         .join("cache")
@@ -101,12 +101,12 @@ async fn test_install_plugin_success() {
         .join("test-plugin")
         .join("abc1234");
     assert!(plugin_cache
-        .join(".claude-plugin")
+        .join(".peri-plugin")
         .join("plugin.json")
         .exists());
 
-    // Verify settings.json enabledPlugins (对象格式)
-    let settings_path = claude_dir.path().join("settings.json");
+    // Verify plugin-settings.json enabledPlugins (对象格式)
+    let settings_path = plugin_dir_root.path().join("plugin-settings.json");
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     let enabled = settings["enabledPlugins"].as_object().unwrap();
@@ -120,7 +120,7 @@ async fn test_install_plugin_success() {
 
 #[tokio::test]
 async fn test_install_plugin_not_found() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_cache(cache_dir.path());
 
@@ -129,7 +129,7 @@ async fn test_install_plugin_not_found() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await;
@@ -143,10 +143,10 @@ async fn test_install_plugin_not_found() {
 
 #[tokio::test]
 async fn test_install_plugin_invalid_manifest() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     let mkt_dir = cache_dir.path().join("test-mkt");
-    std::fs::create_dir_all(mkt_dir.join("bad-plugin").join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(mkt_dir.join("bad-plugin").join(".peri-plugin")).unwrap();
     let marketplace_json = r#"{
             "name": "test",
             "plugins": [{"name": "bad-plugin", "description": "", "source": "bad-plugin", "version": "1.0.0"}]
@@ -155,7 +155,7 @@ async fn test_install_plugin_invalid_manifest() {
     std::fs::write(
         mkt_dir
             .join("bad-plugin")
-            .join(".claude-plugin")
+            .join(".peri-plugin")
             .join("plugin.json"),
         "invalid json{{{",
     )
@@ -166,7 +166,7 @@ async fn test_install_plugin_invalid_manifest() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await;
@@ -176,7 +176,7 @@ async fn test_install_plugin_invalid_manifest() {
 
 #[tokio::test]
 async fn test_install_plugin_reinstall() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_cache(cache_dir.path());
 
@@ -185,7 +185,7 @@ async fn test_install_plugin_reinstall() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -196,14 +196,14 @@ async fn test_install_plugin_reinstall() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
     .unwrap();
 
     let installed = super::load_installed_plugins(Some(
-        &claude_dir
+        &plugin_dir_root
             .path()
             .join("plugins")
             .join("installed_plugins.json"),
@@ -214,7 +214,7 @@ async fn test_install_plugin_reinstall() {
 
 #[tokio::test]
 async fn test_uninstall_plugin() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_cache(cache_dir.path());
 
@@ -223,7 +223,7 @@ async fn test_uninstall_plugin() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -232,14 +232,14 @@ async fn test_uninstall_plugin() {
     super::uninstall_plugin(
         "test-plugin@test-mkt",
         InstallScope::User,
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
     .unwrap();
 
     let installed = super::load_installed_plugins(Some(
-        &claude_dir
+        &plugin_dir_root
             .path()
             .join("plugins")
             .join("installed_plugins.json"),
@@ -247,8 +247,8 @@ async fn test_uninstall_plugin() {
     .unwrap();
     assert!(installed.plugins.is_empty());
 
-    // Verify settings.json enabledPlugins removed
-    let settings_path = claude_dir.path().join("settings.json");
+    // Verify plugin-settings.json enabledPlugins removed
+    let settings_path = plugin_dir_root.path().join("plugin-settings.json");
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     let enabled = settings["enabledPlugins"].as_object().unwrap();
@@ -257,11 +257,11 @@ async fn test_uninstall_plugin() {
 
 #[tokio::test]
 async fn test_uninstall_plugin_not_found() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let result = super::uninstall_plugin(
         "nonexistent@test",
         InstallScope::User,
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await;
@@ -270,7 +270,7 @@ async fn test_uninstall_plugin_not_found() {
 
 #[tokio::test]
 async fn test_update_plugin_same_version() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_cache(cache_dir.path());
 
@@ -279,7 +279,7 @@ async fn test_update_plugin_same_version() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -289,7 +289,7 @@ async fn test_update_plugin_same_version() {
         "test-plugin@test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -300,7 +300,7 @@ async fn test_update_plugin_same_version() {
 
 #[tokio::test]
 async fn test_check_updates() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_cache(cache_dir.path());
 
@@ -311,7 +311,7 @@ async fn test_check_updates() {
         name: "test-plugin".into(),
         version: "old-version".into(),
         marketplace: "test-mkt".into(),
-        install_path: claude_dir.path().join("fake").into(),
+        install_path: plugin_dir_root.path().join("fake").into(),
         scope: InstallScope::User,
         project_path: None,
         origin: PluginOrigin::PeriInstalled,
@@ -322,13 +322,13 @@ async fn test_check_updates() {
         name: "other".into(),
         version: "abc1234".into(),
         marketplace: "test-mkt".into(),
-        install_path: claude_dir.path().join("fake2").into(),
+        install_path: plugin_dir_root.path().join("fake2").into(),
         scope: InstallScope::User,
         project_path: None,
         origin: PluginOrigin::PeriInstalled,
     });
 
-    let updates = super::check_updates(&installed, cache_dir.path(), claude_dir.path()).await;
+    let updates = super::check_updates(&installed, cache_dir.path(), plugin_dir_root.path()).await;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].plugin_id, "test-plugin@test-mkt");
     assert_eq!(updates[0].latest_version, "abc1234");
@@ -380,13 +380,14 @@ fn test_copy_dir_recursive() {
 #[test]
 fn test_update_enabled_plugins_append() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
+    let plugin_dir_root = dir.path();
 
-    super::update_enabled_plugins("plugin-a", InstallScope::User, claude_dir, None).unwrap();
+    super::update_enabled_plugins("plugin-a", InstallScope::User, plugin_dir_root, None).unwrap();
 
-    let settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(claude_dir.join("settings.json")).unwrap())
-            .unwrap();
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(plugin_dir_root.join("plugin-settings.json")).unwrap(),
+    )
+    .unwrap();
     // 现在写入对象格式
     let enabled = settings["enabledPlugins"].as_object().unwrap();
     assert_eq!(enabled.len(), 1);
@@ -399,8 +400,8 @@ fn test_update_enabled_plugins_append() {
 #[test]
 fn test_update_enabled_plugins_dedup() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
-    let settings_path = claude_dir.join("settings.json");
+    let plugin_dir_root = dir.path();
+    let settings_path = plugin_dir_root.join("plugin-settings.json");
     // 写入数组格式的现有文件
     std::fs::write(
         &settings_path,
@@ -408,7 +409,7 @@ fn test_update_enabled_plugins_dedup() {
     )
     .unwrap();
 
-    super::update_enabled_plugins("plugin-a", InstallScope::User, claude_dir, None).unwrap();
+    super::update_enabled_plugins("plugin-a", InstallScope::User, plugin_dir_root, None).unwrap();
 
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -422,8 +423,8 @@ fn test_update_enabled_plugins_dedup() {
 #[test]
 fn test_update_enabled_plugins_object_format() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
-    let settings_path = claude_dir.join("settings.json");
+    let plugin_dir_root = dir.path();
+    let settings_path = plugin_dir_root.join("plugin-settings.json");
     // 写入对象格式的现有文件（Claude Code 格式）
     std::fs::write(
         &settings_path,
@@ -431,7 +432,7 @@ fn test_update_enabled_plugins_object_format() {
     )
     .unwrap();
 
-    super::update_enabled_plugins("plugin-c", InstallScope::User, claude_dir, None).unwrap();
+    super::update_enabled_plugins("plugin-c", InstallScope::User, plugin_dir_root, None).unwrap();
 
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -446,15 +447,16 @@ fn test_update_enabled_plugins_object_format() {
 #[test]
 fn test_remove_from_enabled_plugins_array_format() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
-    let settings_path = claude_dir.join("settings.json");
+    let plugin_dir_root = dir.path();
+    let settings_path = plugin_dir_root.join("plugin-settings.json");
     std::fs::write(
         &settings_path,
         r#"{"enabledPlugins":["plugin-a","plugin-b"]}"#,
     )
     .unwrap();
 
-    super::remove_from_enabled_plugins("plugin-a", &InstallScope::User, claude_dir, None).unwrap();
+    super::remove_from_enabled_plugins("plugin-a", &InstallScope::User, plugin_dir_root, None)
+        .unwrap();
 
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -466,15 +468,16 @@ fn test_remove_from_enabled_plugins_array_format() {
 #[test]
 fn test_remove_from_enabled_plugins_object_format() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
-    let settings_path = claude_dir.join("settings.json");
+    let plugin_dir_root = dir.path();
+    let settings_path = plugin_dir_root.join("plugin-settings.json");
     std::fs::write(
         &settings_path,
         r#"{"enabledPlugins":{"plugin-a":true,"plugin-b":true}}"#,
     )
     .unwrap();
 
-    super::remove_from_enabled_plugins("plugin-a", &InstallScope::User, claude_dir, None).unwrap();
+    super::remove_from_enabled_plugins("plugin-a", &InstallScope::User, plugin_dir_root, None)
+        .unwrap();
 
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -568,10 +571,10 @@ async fn test_cleanup_no_cache_dir() {
 #[tokio::test]
 async fn test_cleanup_removes_old_orphaned() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
+    let plugin_dir_root = dir.path();
 
     // Create cache structure: cache/marketplace/plugin/version/
-    let version_dir = claude_dir
+    let version_dir = plugin_dir_root
         .join("plugins")
         .join("cache")
         .join("mkt")
@@ -593,7 +596,7 @@ async fn test_cleanup_removes_old_orphaned() {
     filetime::set_file_mtime(version_dir.join(".orphaned_at"), file_time).unwrap();
 
     // No installed plugins → empty installed_plugins.json
-    let plugins_dir = claude_dir.join("plugins");
+    let plugins_dir = plugin_dir_root.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     super::save_installed_plugins(
         &InstalledPlugins {
@@ -604,7 +607,9 @@ async fn test_cleanup_removes_old_orphaned() {
     )
     .unwrap();
 
-    let deleted = super::cleanup_orphaned_plugins(claude_dir).await.unwrap();
+    let deleted = super::cleanup_orphaned_plugins(plugin_dir_root)
+        .await
+        .unwrap();
     assert_eq!(deleted, 1, "should delete 1 old orphaned version");
     assert!(!version_dir.exists(), "old orphaned dir should be removed");
 }
@@ -612,9 +617,9 @@ async fn test_cleanup_removes_old_orphaned() {
 #[tokio::test]
 async fn test_cleanup_preserves_recent_orphaned() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
+    let plugin_dir_root = dir.path();
 
-    let version_dir = claude_dir
+    let version_dir = plugin_dir_root
         .join("plugins")
         .join("cache")
         .join("mkt")
@@ -630,7 +635,7 @@ async fn test_cleanup_preserves_recent_orphaned() {
     let file_time = filetime::FileTime::from_system_time(one_day_ago_time);
     filetime::set_file_mtime(version_dir.join(".orphaned_at"), file_time).unwrap();
 
-    let plugins_dir = claude_dir.join("plugins");
+    let plugins_dir = plugin_dir_root.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     super::save_installed_plugins(
         &InstalledPlugins {
@@ -641,7 +646,9 @@ async fn test_cleanup_preserves_recent_orphaned() {
     )
     .unwrap();
 
-    let deleted = super::cleanup_orphaned_plugins(claude_dir).await.unwrap();
+    let deleted = super::cleanup_orphaned_plugins(plugin_dir_root)
+        .await
+        .unwrap();
     assert_eq!(deleted, 0, "recent orphaned should not be deleted");
     assert!(
         version_dir.exists(),
@@ -652,9 +659,9 @@ async fn test_cleanup_preserves_recent_orphaned() {
 #[tokio::test]
 async fn test_cleanup_preserves_installed_version() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
+    let plugin_dir_root = dir.path();
 
-    let version_dir = claude_dir
+    let version_dir = plugin_dir_root
         .join("plugins")
         .join("cache")
         .join("mkt")
@@ -675,7 +682,7 @@ async fn test_cleanup_preserves_installed_version() {
     filetime::set_file_mtime(version_dir.join(".orphaned_at"), file_time).unwrap();
 
     // Register as installed → should be preserved
-    let plugins_dir = claude_dir.join("plugins");
+    let plugins_dir = plugin_dir_root.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     super::save_installed_plugins(
         &InstalledPlugins {
@@ -695,7 +702,9 @@ async fn test_cleanup_preserves_installed_version() {
     )
     .unwrap();
 
-    let deleted = super::cleanup_orphaned_plugins(claude_dir).await.unwrap();
+    let deleted = super::cleanup_orphaned_plugins(plugin_dir_root)
+        .await
+        .unwrap();
     assert_eq!(deleted, 0, "installed version should not be deleted");
     assert!(
         version_dir.exists(),
@@ -710,10 +719,10 @@ async fn test_cleanup_preserves_installed_version() {
 #[tokio::test]
 async fn test_cleanup_removes_empty_parent_dirs() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
+    let plugin_dir_root = dir.path();
 
     // Structure: cache/mkt/plugin/version/
-    let version_dir = claude_dir
+    let version_dir = plugin_dir_root
         .join("plugins")
         .join("cache")
         .join("mkt")
@@ -732,7 +741,7 @@ async fn test_cleanup_removes_empty_parent_dirs() {
     let file_time = filetime::FileTime::from_system_time(eight_days_ago_time);
     filetime::set_file_mtime(version_dir.join(".orphaned_at"), file_time).unwrap();
 
-    let plugins_dir = claude_dir.join("plugins");
+    let plugins_dir = plugin_dir_root.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     super::save_installed_plugins(
         &InstalledPlugins {
@@ -743,14 +752,16 @@ async fn test_cleanup_removes_empty_parent_dirs() {
     )
     .unwrap();
 
-    let _deleted = super::cleanup_orphaned_plugins(claude_dir).await.unwrap();
+    let _deleted = super::cleanup_orphaned_plugins(plugin_dir_root)
+        .await
+        .unwrap();
 
-    let plugin_dir = claude_dir
+    let plugin_dir = plugin_dir_root
         .join("plugins")
         .join("cache")
         .join("mkt")
         .join("my-plugin");
-    let mkt_dir = claude_dir.join("plugins").join("cache").join("mkt");
+    let mkt_dir = plugin_dir_root.join("plugins").join("cache").join("mkt");
     assert!(!plugin_dir.exists(), "empty plugin dir should be removed");
     assert!(!mkt_dir.exists(), "empty marketplace dir should be removed");
 }
@@ -758,10 +769,10 @@ async fn test_cleanup_removes_empty_parent_dirs() {
 #[tokio::test]
 async fn test_cleanup_orphaned_no_marker_not_deleted() {
     let dir = tempfile::tempdir().unwrap();
-    let claude_dir = dir.path();
+    let plugin_dir_root = dir.path();
 
     // Version dir without .orphaned_at marker
-    let version_dir = claude_dir
+    let version_dir = plugin_dir_root
         .join("plugins")
         .join("cache")
         .join("mkt")
@@ -771,7 +782,7 @@ async fn test_cleanup_orphaned_no_marker_not_deleted() {
     // Write a dummy file so dir is not empty
     std::fs::write(version_dir.join("plugin.json"), "{}").unwrap();
 
-    let plugins_dir = claude_dir.join("plugins");
+    let plugins_dir = plugin_dir_root.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     super::save_installed_plugins(
         &InstalledPlugins {
@@ -782,7 +793,9 @@ async fn test_cleanup_orphaned_no_marker_not_deleted() {
     )
     .unwrap();
 
-    let deleted = super::cleanup_orphaned_plugins(claude_dir).await.unwrap();
+    let deleted = super::cleanup_orphaned_plugins(plugin_dir_root)
+        .await
+        .unwrap();
     assert_eq!(
         deleted, 0,
         "version without orphaned marker should not be deleted"
@@ -815,7 +828,7 @@ fn test_generate_synthetic_manifest_with_author() {
     super::generate_synthetic_manifest(dir.path(), &plugin).unwrap();
 
     let content =
-        std::fs::read_to_string(dir.path().join(".claude-plugin").join("plugin.json")).unwrap();
+        std::fs::read_to_string(dir.path().join(".peri-plugin").join("plugin.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&content).unwrap();
     assert_eq!(manifest["author"]["name"], "Test");
 }
@@ -839,7 +852,7 @@ fn test_generate_synthetic_manifest_no_version() {
     super::generate_synthetic_manifest(dir.path(), &plugin).unwrap();
 
     let content =
-        std::fs::read_to_string(dir.path().join(".claude-plugin").join("plugin.json")).unwrap();
+        std::fs::read_to_string(dir.path().join(".peri-plugin").join("plugin.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&content).unwrap();
     assert_eq!(manifest["name"], "minimal");
     assert!(manifest.get("version").is_none());

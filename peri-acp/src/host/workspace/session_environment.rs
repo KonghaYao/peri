@@ -13,14 +13,6 @@ pub(crate) use policy::frozen_runtime_env;
 #[cfg(test)]
 pub(crate) use policy::workspace_is_remote;
 
-pub(super) enum SessionEndState {
-    Pending,
-    Running(tokio::task::JoinHandle<()>),
-    Finished,
-    Skipped,
-    Failed,
-}
-
 pub(crate) struct SessionEnvironment {
     pub(crate) cfg: AcpServerConfig,
     pub(super) activation: tokio_util::sync::CancellationToken,
@@ -50,8 +42,6 @@ pub(crate) struct SessionEnvironment {
     /// `SkillsMiddleware` 关闭位：显式功能关闭，不是按 server 名过滤。
     pub(super) skills_face_closed: bool,
     pub(super) cwd: String,
-    pub(super) end_hooks: tokio::sync::Mutex<SessionEndState>,
-    pub(super) cleanup_tasks: Arc<dyn peri_acp_types::tasks::TaskManager>,
     /// ACP 会话自身的后台任务管理器；Workspace Bash 使用 MCP 侧独立 owner。
     pub(super) task_manager: Arc<dyn peri_acp_types::tasks::TaskManager>,
     /// session-owned canonical 调用入口（App 回调 / Host invoke / workflow 脚本
@@ -78,7 +68,7 @@ pub(crate) struct SessionEnvironment {
         parking_lot::Mutex<Option<crate::host::workflow_consumer::WorkflowTaskConsumer>>,
     pub(super) workflow_projection:
         parking_lot::Mutex<Option<crate::host::workflow_projection::WorkflowProjection>>,
-    /// Full Compact 刷新后的会话级热态句柄（workflow 执行器跨 turn 读取）。
+    /// 摘要发布后刷新得到的会话级热态句柄（workflow 执行器跨 turn 读取）。
     pub(super) live_frozen: peri_agent::session::exec::executor::LiveFrozenSnapshot,
 }
 
@@ -597,8 +587,6 @@ impl SessionEnvironment {
             local_workspace_enabled,
             skills_face_closed,
             cwd,
-            end_hooks: tokio::sync::Mutex::new(SessionEndState::Pending),
-            cleanup_tasks: Arc::new(peri_agent::agent::async_tasks::TaskManager::new()),
             task_manager,
             #[cfg(test)]
             builtin_closed: closed_for_test,
@@ -769,10 +757,6 @@ impl SessionEnvironment {
         if let Some(port) = self.cfg.acp_mcp.as_ref() {
             port.close_session(&self.session_id).await;
         }
-        // 终态 hook 的收尾结果不参与关闭成败：hook 是尽力而为的会话通知，
-        // 完成/失败/证据未结算都不得阻止本次资源排空（Windows 上进程启动与
-        // job 结算都可能超过等待窗口）。仅在 hook 仍在飞时要求客户端重试。
-        let end_hooks = self.finish_session_end().await;
         // 关闭顺序第 ① 步（design §5.5 / §4.4）：密封运行时准入（不再接受新 run 与
         // 新任务发布；F6 `CloseGate` 的宿主接线点），随后停止消费者——停止领取新任务、
         // 取消在飞执行并有界等待收口（②③）；订阅随消费者句柄 drop 注销，均先于
@@ -808,76 +792,14 @@ impl SessionEnvironment {
                 failed_services: 0,
             },
         };
-        end_hooks
-            && matches!(
-                task_scope::HostTerminalShutdownReport::aggregate(host, pool, 0),
-                task_scope::HostTerminalShutdownReport::Complete { .. }
-            )
-    }
-
-    /// Keep one terminal hook execution across close retries. Its cleanup scope is
-    /// separate because ordinary session task admission has already closed.
-    pub(super) async fn finish_session_end(&self) -> bool {
-        let mut state = self.end_hooks.lock().await;
-        if matches!(*state, SessionEndState::Pending) {
-            let hooks = self
-                .cfg
-                .hook_groups
-                .iter()
-                .flatten()
-                .filter(|hook| hook.event == peri_acp_types::hooks::HookEvent::SessionEnd)
-                .cloned()
-                .collect::<Vec<_>>();
-            if !self.activation.is_cancelled() || hooks.is_empty() {
-                *state = SessionEndState::Finished;
-            } else if let Err(error) =
-                validate_expected(&self.cfg, &self.session_id, Some(&self.cwd)).await
-            {
-                // This hook never started. Invalid execution context must not
-                // prevent draining resources that the session already owns.
-                tracing::warn!(error = %error.message, "SessionEnd skipped: workspace binding is no longer valid");
-                *state = SessionEndState::Skipped;
-            } else {
-                let cwd = self.cwd.clone();
-                let session_id = self.session_id.clone();
-                let model = self.cfg.provider.read().model_name().to_owned();
-                let tasks = self.cleanup_tasks.clone();
-                match self
-                    .cleanup_tasks
-                    .spawn_owned(assemble::build_session_end_task(
-                        hooks, cwd, session_id, model, tasks,
-                    )) {
-                    Ok(handle) => *state = SessionEndState::Running(handle),
-                    Err(error) => {
-                        tracing::warn!(%error, "SessionEnd hook admission failed");
-                        *state = SessionEndState::Failed;
-                    }
-                }
-            }
+        #[cfg(test)]
+        if super::consumer_startup_test_hook::report_unconfirmed_shutdown(&self.session_id) {
+            return false;
         }
-        if let SessionEndState::Running(handle) = &mut *state {
-            // Timeout leaves the task and its process ownership in this environment;
-            // the next close/EOF attempt joins the same invocation.
-            match peri_time::timeout(std::time::Duration::from_secs(5), handle).await {
-                Ok(Ok(())) => *state = SessionEndState::Finished,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "SessionEnd hook task failed");
-                    *state = SessionEndState::Failed;
-                }
-                // Still in flight: this close cannot claim the hook settled, but the
-                // resource drain must proceed; the client retries to join the same task.
-                Err(_) => return false,
-            }
-        }
-        // The hook scope only owns hook processes. Its evidence is advisory: a hook
-        // that exited but whose job accounting has not settled (observed on Windows)
-        // must not keep the session un-closeable forever.
-        if self.cleanup_tasks.shutdown().await
-            != peri_acp_types::tasks::TaskShutdownReport::Complete
-        {
-            tracing::warn!("SessionEnd hook cleanup did not settle");
-        }
-        true
+        matches!(
+            task_scope::HostTerminalShutdownReport::aggregate(host, pool, 0),
+            task_scope::HostTerminalShutdownReport::Complete { .. }
+        )
     }
 }
 

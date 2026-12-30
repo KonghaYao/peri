@@ -49,23 +49,9 @@ async fn run_interruptible_hook<T>(
     }
 }
 
-pub(crate) async fn run_first_turn_reminders(
-    ctx: &StageContext,
-) -> crate::error::AgentResult<Vec<String>> {
-    let mut cx = make_context_from_stage(ctx);
-    run_interruptible_hook(
-        &ctx.session.turn.cancel_token,
-        "first_turn_reminder",
-        ctx.runtime
-            .middleware_chain
-            .run_first_turn_reminders(&mut cx),
-    )
-    .await
-}
-
 /// 启动闸门状态：暂存本次准入的候选工具更新。
 ///
-/// 候选只存在于本次 `run_before_react_start` 的局部 state；middleware 失败、
+/// 候选只存在于本次 `ensure_system_mcp` 的局部 state；middleware 失败、
 /// 取消或闸门结束即随 state 丢弃，不落 middleware 内部字段，也不跨 loop 复用。
 #[derive(Default)]
 struct StartupGateState {
@@ -109,23 +95,28 @@ impl hook_state::StartupState for StartupGateState {
     }
 }
 
-/// 调用 middleware chain 的 `before_react_start` 钩子，并把候选原子提交到
-/// session tool catalog 的 static base。
-///
-/// 提交只更新 static base：Reason 边界仍完整走 ARC-TOOLS-001 的
-/// `refresh → working map swap → before_reason_catalog → before_model → pin`，
-/// 本函数不改写 working map、不替代 Reason boundary。钩子返回 Err 时候选直接
-/// 丢弃，目录不变——调用方据此阻止进入 Compact。
-pub async fn run_before_react_start(ctx: &StageContext) -> crate::error::AgentResult<()> {
+/// 首次输入准备后直接检查 System MCP。未满足的必需依赖不能软失败。
+pub async fn ensure_system_mcp(ctx: &StageContext) -> crate::error::AgentResult<()> {
+    if ctx.session.turn.cancel_token.is_cancelled() {
+        return Err(crate::error::AgentError::Interrupted);
+    }
+    ctx.runtime
+        .middleware_chain
+        .initial_tool_descriptions(&ctx.runtime.tools);
+    let Some(mcp) = ctx.runtime.middleware_chain.system_mcp()? else {
+        return Ok(());
+    };
     let mut gate = StartupGateState::default();
+    hook_state::StartupState::set_active_middleware(&mut gate, "McpMiddleware");
     run_interruptible_hook(
         &ctx.session.turn.cancel_token,
-        "before_react_start",
-        ctx.runtime
-            .middleware_chain
-            .run_before_react_start(&mut gate),
+        "system_mcp",
+        mcp.ensure_ready(&mut gate),
     )
     .await?;
+    if ctx.session.turn.cancel_token.is_cancelled() {
+        return Err(crate::error::AgentError::Interrupted);
+    }
     let Some(update) = hook_state::StartupState::take_startup_tools(&mut gate) else {
         return Ok(());
     };
@@ -137,6 +128,10 @@ pub async fn run_before_react_start(ctx: &StageContext) -> crate::error::AgentRe
             middleware: gate.owner(),
             reason: format!("System MCP 启动失败：工具目录发布被拒绝，未发布 ready（{error}）"),
         })?;
+    *ctx.runtime.tools.write() = committed.tool_map();
+    ctx.runtime
+        .middleware_chain
+        .initial_tool_descriptions(&ctx.runtime.tools);
     tracing::debug!(
         generation = committed.generation,
         tools = committed.tools.len(),
@@ -145,77 +140,16 @@ pub async fn run_before_react_start(ctx: &StageContext) -> crate::error::AgentRe
     Ok(())
 }
 
-// ─── Async 调用辅助 ───────────────────────────────────────────────────────────
-
-/// 调用 middleware chain 的 `before_compact` 钩子（只读，无 drain）
-pub async fn run_before_compact(ctx: &StageContext) -> crate::error::AgentResult<()> {
-    let mut cx = make_context_from_stage(ctx);
-    let result = run_interruptible_hook(
-        &ctx.session.turn.cancel_token,
-        "before_compact",
-        ctx.runtime.middleware_chain.run_before_compact(&mut cx),
-    )
-    .await;
-    let rec = cx.drain_recall();
-    if !rec.is_empty() {
-        ctx.recall_buffer.write().extend(rec);
-    }
-    result
-}
-
-/// 调用 middleware chain 的 `after_compact` 钩子（只读，无 drain）
-pub async fn run_after_compact(ctx: &StageContext) -> crate::error::AgentResult<()> {
-    let mut cx = make_context_from_stage(ctx);
-    let result = run_interruptible_hook(
-        &ctx.session.turn.cancel_token,
-        "after_compact",
-        ctx.runtime.middleware_chain.run_after_compact(&mut cx),
-    )
-    .await;
-    let rec = cx.drain_recall();
-    if !rec.is_empty() {
-        ctx.recall_buffer.write().extend(rec);
-    }
-    result
-}
-
-/// 调用 middleware chain 的 `before_agent` 钩子
-pub async fn run_before_agent(
-    ctx: &StageContext,
-    input_message_ids: &[crate::messages::MessageId],
-) -> crate::error::AgentResult<()> {
-    let mut cx = make_context_from_stage(ctx).with_input_message_ids(input_message_ids);
-    let result = run_interruptible_hook(
-        &ctx.session.turn.cancel_token,
-        "before_agent",
-        ctx.runtime.middleware_chain.run_before_agent(&mut cx),
-    )
-    .await;
-    let rec = cx.drain_recall();
-    if !rec.is_empty() {
-        ctx.recall_buffer.write().extend(rec);
-    }
-    // Sync messages_cache modifications back to transcript.
-    // AgentContext::replace_message() updates only existing IDs in the cache;
-    // Reason stage reads from the authoritative transcript, so
-    // middleware that modify existing messages during initial input preparation
-    // must have their changes written through.
-    if cx.messages_modified() {
-        let mut transcript = ctx.session.transcript.write();
-        cx.reconcile_to_transcript(&mut transcript);
-    }
-    result
-}
-
-/// 后续 Receive 的用户输入准备；即使链返回错误，也保留已经完成的替换。
+/// 每个 Loop 首次准备允许空批次。已完成的替换在失败和取消时也要同步。
 pub async fn run_before_input(
     ctx: &StageContext,
     input_message_ids: &[crate::messages::MessageId],
+    first: bool,
 ) -> crate::error::AgentResult<()> {
-    if input_message_ids.is_empty() {
+    if !first && input_message_ids.is_empty() {
         return Ok(());
     }
-    let mut cx = make_context_from_stage(ctx).with_input_message_ids(input_message_ids);
+    let mut cx = AgentContext::for_input(ctx, input_message_ids, first);
     let result = run_interruptible_hook(
         &ctx.session.turn.cancel_token,
         "before_input",
@@ -230,50 +164,13 @@ pub async fn run_before_input(
 
 /// 调用 middleware chain 的 Reason 工具目录刷新钩子。
 pub async fn run_before_reason_catalog(ctx: &StageContext) -> crate::error::AgentResult<()> {
-    let mut cx = make_context_from_stage(ctx);
+    let mut cx = AgentContext::for_catalog(ctx);
     let result = run_interruptible_hook(
         &ctx.session.turn.cancel_token,
         "before_reason_catalog",
         ctx.runtime
             .middleware_chain
             .run_before_reason_catalog(&mut cx),
-    )
-    .await;
-    let rec = cx.drain_recall();
-    if !rec.is_empty() {
-        ctx.recall_buffer.write().extend(rec);
-    }
-    result
-}
-
-/// 调用 middleware chain 的 `before_model` 钩子
-pub async fn run_before_model(ctx: &StageContext) -> crate::error::AgentResult<()> {
-    let mut cx = make_context_from_stage(ctx);
-    let result = run_interruptible_hook(
-        &ctx.session.turn.cancel_token,
-        "before_model",
-        ctx.runtime.middleware_chain.run_before_model(&mut cx),
-    )
-    .await;
-    let rec = cx.drain_recall();
-    if !rec.is_empty() {
-        ctx.recall_buffer.write().extend(rec);
-    }
-    result
-}
-
-/// 调用 middleware chain 的 `after_model` 钩子
-pub async fn run_after_model(
-    ctx: &StageContext,
-    reasoning: &crate::agent::react::Reasoning,
-) -> crate::error::AgentResult<()> {
-    let mut cx = make_context_from_stage(ctx);
-    let result = run_interruptible_hook(
-        &ctx.session.turn.cancel_token,
-        "after_model",
-        ctx.runtime
-            .middleware_chain
-            .run_after_model(&mut cx, reasoning),
     )
     .await;
     let rec = cx.drain_recall();
@@ -294,6 +191,7 @@ pub(crate) async fn run_before_bound_tools_batch(
     ctx: &InvocationContext,
     calls: &[crate::agent::react::ToolCall],
     targets: &std::collections::HashMap<String, std::sync::Arc<dyn crate::tools::BaseTool>>,
+    baselines: &mut std::collections::HashMap<String, String>,
 ) -> Vec<crate::error::AgentResult<crate::agent::react::ToolCall>> {
     let interrupted = || {
         calls
@@ -303,7 +201,7 @@ pub(crate) async fn run_before_bound_tools_batch(
     };
     // 审批规则的输入全部是 session 级事实（会话身份 + 归属 + 工具表），因此
     // `turn: None` 下**不早退**：App / Host idle 入口照常执行既有 before-tool 规则
-    //（Hook PreToolUse + Permission），归属由 `InteractionAttribution` 承载。
+    //（Permission），归属由 `InteractionAttribution` 承载。
     //
     // 唯一的显式不可用来自**模型来源**（模型批次 / 显式模型调用）：它们按定义处于
     // 模型 turn 内（render 事件纽带、step、turn_generation 都绑定真实 turn），
@@ -327,7 +225,11 @@ pub(crate) async fn run_before_bound_tools_batch(
         }
     };
     let mut state = BoundApprovalState {
-        view: InvocationState { context: ctx, turn },
+        view: InvocationState {
+            context: ctx,
+            turn,
+            baselines,
+        },
         targets,
     };
     match run_interruptible_hook(ctx.cancellation(), "before_tools_batch", async {
@@ -346,6 +248,7 @@ pub(crate) async fn run_before_bound_tools_batch(
 /// 调用期只读视图：会话快照 + turn 事实（可缺），外加队列与 hook 输出端口。
 struct InvocationState<'invocation> {
     context: &'invocation InvocationContext,
+    baselines: &'invocation mut std::collections::HashMap<String, String>,
     /// `None` = 无活跃 turn（idle 执行）：规则显式看到缺 turn，不伪造 step。
     turn: Option<&'invocation ModelTurnFacts>,
 }
@@ -386,34 +289,9 @@ impl hook_state::QueueState for InvocationState<'_> {
 
 /// 显式实现：调用期窄状态不实现 `MiddlewareState`（不提供 `add_message` /
 /// `replace_message` 等写能力），因此不走通用适配器的 blanket impl。
-impl hook_state::AfterToolState for InvocationState<'_> {}
-
-impl hook_state::HookOutputState for InvocationState<'_> {
-    fn enqueue_hook_model_reminder(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        self.context
-            .queue()
-            .enqueue(hook_state::hook_output_message(reminder));
-    }
-
-    fn enqueue_hook_client_notice(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        self.context
-            .queue()
-            .enqueue(hook_state::hook_output_message(reminder));
-    }
-
-    fn enqueue_session_start_message(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        self.context
-            .queue()
-            .enqueue(hook_state::hook_output_message(reminder));
+impl hook_state::AfterToolState for InvocationState<'_> {
+    fn take_baseline(&mut self, call_id: &str) -> Option<String> {
+        self.baselines.remove(call_id)
     }
 }
 
@@ -447,30 +325,11 @@ impl hook_state::StateView for BoundApprovalState<'_> {
     }
 }
 
-impl hook_state::HookOutputState for BoundApprovalState<'_> {
-    fn enqueue_hook_model_reminder(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        self.view.enqueue_hook_model_reminder(reminder);
-    }
-
-    fn enqueue_hook_client_notice(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        self.view.enqueue_hook_client_notice(reminder);
-    }
-
-    fn enqueue_session_start_message(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        self.view.enqueue_session_start_message(reminder);
-    }
-}
-
 impl hook_state::BeforeToolState for BoundApprovalState<'_> {
+    fn baseline_sink(&mut self) -> Option<&mut dyn hook_state::BaselineSink> {
+        Some(self.view.baselines)
+    }
+
     fn tool_origin(&self, call_id: &str) -> Option<hook_state::BoundToolOrigin> {
         self.targets
             .get(call_id)
@@ -493,6 +352,7 @@ pub(crate) async fn run_after_tool(
     ctx: &InvocationContext,
     call: &crate::agent::react::ToolCall,
     result: &crate::agent::react::ToolResult,
+    baselines: &mut std::collections::HashMap<String, String>,
 ) -> crate::error::AgentResult<()> {
     let Some(turn) = ctx.turn() else {
         ctx.record_skipped_post_hook(SkippedPostHook::AfterToolNotAvailableWithoutTurn);
@@ -501,52 +361,13 @@ pub(crate) async fn run_after_tool(
     let mut state = InvocationState {
         context: ctx,
         turn: Some(turn),
+        baselines,
     };
     run_interruptible_hook(
         ctx.cancellation(),
         "after_tool",
         ctx.middleware_chain()
             .run_after_tool(&mut state, call, result),
-    )
-    .await
-}
-
-/// 通知 middleware chain：该调用在审批阶段被拒绝，不会执行。
-///
-/// 这是 `before_tool` 暂存状态的结算点（`after_tool` 不会为被拒调用触发）。
-/// 不使用取消令牌：清理不得因子句被取消而跳过。
-pub(crate) async fn run_tool_rejected(
-    ctx: &InvocationContext,
-    turn: Option<&ModelTurnFacts>,
-    call: &crate::agent::react::ToolCall,
-) -> crate::error::AgentResult<()> {
-    let mut state = InvocationState { context: ctx, turn };
-    ctx.middleware_chain()
-        .run_tool_rejected(&mut state, call)
-        .await
-}
-
-/// 调用 middleware chain 的 `on_error` 钩子（调用级）。
-///
-/// 与阶段级 [`run_on_error`] 分开：canonical 执行有明确的执行入口（会话快照 +
-/// turn 事实 + 入口令牌），阶段级失败（Reason / Compact）没有执行身份，不构造
-/// 伪造的执行上下文。无 turn（idle）时同 [`run_after_tool`]：显式记录跳过。
-pub(crate) async fn run_invocation_on_error(
-    ctx: &InvocationContext,
-    error: &crate::error::AgentError,
-) -> crate::error::AgentResult<()> {
-    let Some(turn) = ctx.turn() else {
-        ctx.record_skipped_post_hook(SkippedPostHook::OnErrorNotAvailableWithoutTurn);
-        return Ok(());
-    };
-    let mut state = InvocationState {
-        context: ctx,
-        turn: Some(turn),
-    };
-    run_interruptible_hook(
-        ctx.cancellation(),
-        "on_error",
-        ctx.middleware_chain().run_on_error(&mut state, error),
     )
     .await
 }
@@ -575,7 +396,7 @@ pub async fn run_after_tools_batch(
     result
 }
 
-/// 调用 middleware chain 的 `after_agent` 钩子（可能修改 output）
+/// 调用 middleware chain 的 `after_agent` 钩子（只收集去重提醒）
 pub async fn run_after_agent(
     ctx: &StageContext,
     output: crate::agent::react::AgentOutput,
@@ -587,25 +408,6 @@ pub async fn run_after_agent(
         ctx.runtime
             .middleware_chain
             .run_after_agent(&mut cx, output),
-    )
-    .await;
-    let rec = cx.drain_recall();
-    if !rec.is_empty() {
-        ctx.recall_buffer.write().extend(rec);
-    }
-    result
-}
-
-/// 调用 middleware chain 的 `on_error` 钩子
-pub async fn run_on_error(
-    ctx: &StageContext,
-    error: &crate::error::AgentError,
-) -> crate::error::AgentResult<()> {
-    let mut cx = make_context_from_stage(ctx);
-    let result = run_interruptible_hook(
-        &ctx.session.turn.cancel_token,
-        "on_error",
-        ctx.runtime.middleware_chain.run_on_error(&mut cx, error),
     )
     .await;
     let rec = cx.drain_recall();

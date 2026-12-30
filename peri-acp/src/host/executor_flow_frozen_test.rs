@@ -616,7 +616,7 @@ async fn legacy_stage_refresh_preserves_handle_and_upgrades_to_v5() {
         out.context
             .runtime
             .middleware_chain
-            .run_after_applied_full_compact()
+            .refresh_frozen_snapshot()
             .await;
         assert_eq!(
             calls.load(Ordering::SeqCst),

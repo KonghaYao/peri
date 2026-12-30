@@ -337,6 +337,8 @@ async fn parent_stop_cancels_cascade_recovered_child_and_persists_stopped() {
     let token = tokio_util::sync::CancellationToken::new();
     {
         let mut states = harness.sessions.lock().await;
+        states.get_mut(&root).unwrap().cancel_token =
+            Some(tokio_util::sync::CancellationToken::new());
         states
             .get_mut("child-b")
             .expect("child session is published")
@@ -366,7 +368,10 @@ async fn parent_stop_cancels_cascade_recovered_child_and_persists_stopped() {
         )
         .await
     };
-    assert!(outcome.stop_targets.contains(&ThreadId::from("child-b")));
+    assert!(outcome
+        .stop_targets
+        .iter()
+        .any(|target| target.thread == "child-b"));
     assert!(token.is_cancelled(), "父 Stop 必须取消 cascade 恢复 child");
     crate::host::notify::persist_notification_effects(
         "session/cancel",
@@ -664,7 +669,10 @@ async fn independent_recovered_child_keeps_inbox_and_survives_parent_stop() {
         .await
     };
     assert!(!token.is_cancelled());
-    assert!(!outcome.stop_targets.contains(&"child-b".to_owned()));
+    assert!(!outcome
+        .stop_targets
+        .iter()
+        .any(|target| target.thread == "child-b"));
     assert_eq!(
         recovery_child::settled_meta(&harness, "child-b")
             .await

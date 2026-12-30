@@ -1,4 +1,4 @@
-//! before_react_start 闸门准入、失败与工具发布。
+//! ensure_ready 闸门准入、失败与工具发布。
 use crate::agent::events::Stage;
 use crate::agent::events::StageStatus;
 
@@ -57,11 +57,11 @@ fn expected_stage_lifecycle(stages: &[Stage]) -> Vec<(Stage, bool)> {
         .collect()
 }
 
-// ─── 启动闸门 hook（before_react_start）回归 ────────────────────────────────
+// ─── 启动闸门 hook（ensure_ready）回归 ────────────────────────────────
 //
 // 契约 2：System MCP 等启动依赖未完成前不得进入可启动 react loop。闸门在首批
-// before_agent 之后、Compact 之前调用一次；Err 终止本次 loop，Interrupted 仍按
-// 中断分类；既有 before_agent 的软失败降级不变。
+// before_input 之后、Compact 之前调用一次；Err 终止本次 loop，Interrupted 仍按
+// 中断分类；既有 before_input 的软失败降级不变。
 
 /// 静态 MCP bridge 测试桩（名称与生产 `mcp__{server}__{tool}` 同形）。
 struct StartupGateStubTool {
@@ -153,10 +153,10 @@ enum StartupGateOutcome {
     Interrupt,
 }
 
-/// 同时实现 `before_agent` 与 `before_react_start`，用于断言调用次序。
+/// 同时实现 `before_input` 与 `ensure_ready`，用于断言调用次序。
 struct StartupGateProbe {
     outcome: StartupGateOutcome,
-    before_agent_fails: bool,
+    before_input_fails: bool,
     order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     gate_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -167,37 +167,43 @@ impl crate::middleware::Middleware for StartupGateProbe {
         "StartupGateProbe"
     }
 
-    async fn before_agent(
+    async fn before_input(
         &self,
-        _state: &mut dyn hook_state::BeforeAgentState,
+        _state: &mut dyn hook_state::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
         self.order
             .lock()
             .expect("self order mutex must remain unpoisoned throughout the test")
-            .push("before_agent");
-        if self.before_agent_fails {
+            .push("before_input");
+        if self.before_input_fails {
             return Err(crate::error::AgentError::MiddlewareError {
-                middleware: self.name().to_string(),
-                reason: "soft before_agent failure".to_string(),
+                middleware: crate::middleware::Middleware::name(self).to_string(),
+                reason: "soft before_input failure".to_string(),
             });
         }
         Ok(())
     }
 
-    async fn before_react_start(
+    fn system_mcp(&self) -> Option<&dyn hook_state::SystemMcp> {
+        Some(self)
+    }
+}
+#[async_trait::async_trait]
+impl hook_state::SystemMcp for StartupGateProbe {
+    async fn ensure_ready(
         &self,
         state: &mut dyn hook_state::StartupState,
     ) -> crate::error::AgentResult<()> {
         self.order
             .lock()
             .expect("self order mutex must remain unpoisoned throughout the test")
-            .push("before_react_start");
+            .push("ensure_ready");
         self.gate_calls.fetch_add(1, Ordering::SeqCst);
         state.stage_startup_tools(startup_gate_candidate())?;
         match self.outcome {
             StartupGateOutcome::Publish => Ok(()),
             StartupGateOutcome::StageThenFail => Err(crate::error::AgentError::MiddlewareError {
-                middleware: self.name().to_string(),
+                middleware: crate::middleware::Middleware::name(self).to_string(),
                 reason: "startup gate failure".to_string(),
             }),
             StartupGateOutcome::Interrupt => Err(crate::error::AgentError::Interrupted),
@@ -258,7 +264,7 @@ async fn test_react_start_gate_publishes_candidate_before_first_reason_and_runs_
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(StartupGateProbe {
         outcome: StartupGateOutcome::Publish,
-        before_agent_fails: false,
+        before_input_fails: false,
         order: Arc::clone(&order),
         gate_calls: Arc::clone(&gate_calls),
     }));
@@ -292,8 +298,8 @@ async fn test_react_start_gate_publishes_candidate_before_first_reason_and_runs_
         *order
             .lock()
             .expect("order lock mutex must remain unpoisoned throughout the test"),
-        vec!["before_agent", "before_react_start"],
-        "闸门必须在首批 before_agent 之后执行"
+        vec!["before_input", "ensure_ready"],
+        "闸门必须在首批 before_input 之后执行"
     );
     assert_eq!(
         gate_calls.load(Ordering::SeqCst),
@@ -338,7 +344,7 @@ async fn test_react_start_gate_error_stops_before_compact_without_publishing_can
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(StartupGateProbe {
         outcome: StartupGateOutcome::StageThenFail,
-        before_agent_fails: false,
+        before_input_fails: false,
         order: Arc::clone(&order),
         gate_calls: Arc::clone(&gate_calls),
     }));
@@ -406,7 +412,7 @@ async fn test_react_start_gate_interrupted_maps_to_interrupted_not_fatal() {
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(StartupGateProbe {
         outcome: StartupGateOutcome::Interrupt,
-        before_agent_fails: false,
+        before_input_fails: false,
         order: Arc::clone(&order),
         gate_calls: Arc::clone(&gate_calls),
     }));
@@ -451,7 +457,7 @@ async fn test_react_start_gate_interrupted_maps_to_interrupted_not_fatal() {
 }
 
 #[tokio::test]
-async fn test_before_agent_soft_failure_still_reaches_reason_after_startup_gate() {
+async fn test_before_input_soft_failure_still_reaches_reason_after_startup_gate() {
     let (working, catalog) = startup_gate_catalog();
     let order = Arc::new(std::sync::Mutex::new(Vec::new()));
     let gate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -460,7 +466,7 @@ async fn test_before_agent_soft_failure_still_reaches_reason_after_startup_gate(
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(StartupGateProbe {
         outcome: StartupGateOutcome::Publish,
-        before_agent_fails: true,
+        before_input_fails: true,
         order: Arc::clone(&order),
         gate_calls: Arc::clone(&gate_calls),
     }));
@@ -490,14 +496,14 @@ async fn test_before_agent_soft_failure_still_reaches_reason_after_startup_gate(
             crate::agent::stages::run_react_loop(context.clone(), 10).await,
             LoopResult::Completed
         ),
-        "既有 before_agent 的软失败必须保持 warn 降级、不阻止 loop"
+        "既有 before_input 的软失败必须保持 warn 降级、不阻止 loop"
     );
     assert_eq!(
         *order
             .lock()
             .expect("order lock mutex must remain unpoisoned throughout the test"),
-        vec!["before_agent", "before_react_start"],
-        "before_agent 软失败不影响闸门按序执行"
+        vec!["before_input", "ensure_ready"],
+        "before_input 软失败不影响闸门按序执行"
     );
     assert_eq!(
         llm_calls.load(Ordering::SeqCst),
@@ -521,7 +527,7 @@ async fn test_react_start_gate_skipped_when_loop_exits_at_receive() {
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(StartupGateProbe {
         outcome: StartupGateOutcome::Publish,
-        before_agent_fails: false,
+        before_input_fails: false,
         order: Arc::clone(&order),
         gate_calls: Arc::clone(&gate_calls),
     }));

@@ -101,7 +101,7 @@ impl SqliteSessionData {
             .fetch_optional(&mut *tx)
             .await
             .map_err(|error| super::map_sqlx(&error))?;
-        // 快路径只读最新归档行；它给不出有效指针时（legacy/悬挂/损坏）才回到全归档推导。
+        // 归档行指向当前物理尾行时才可直接确认最新摘要，否则按摘要追加顺序推导。
         let checkpoint = match checkpoint {
             Some(row) => Some(row),
             None => sqlx::query_as(HISTORY_WINDOW_CHECKPOINT_SQL)

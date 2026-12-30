@@ -220,7 +220,9 @@ async fn test_stream_interruption_exhausts_event_budget() {
     let _subscriber = tracing::subscriber::set_default(capture.subscriber());
     for budget in [1, 2, 4] {
         let (ctx, model, completions) = make_context(
-            vec![make_interrupted("partial", budget); budget as usize],
+            (0..budget)
+                .map(|_| make_interrupted("partial", budget))
+                .collect(),
             None,
         );
         let result = crate::agent::stages::run_react_loop(ctx.clone(), 10).await;
@@ -319,7 +321,8 @@ fn test_stream_interruption_reminder_contract() {
     ctx.session.queue.drain_all_sync();
     futures::executor::block_on(
         crate::agent::stages::enqueue_stream_interruption_continuation(&ctx),
-    );
+    )
+    .expect("continuation must be accepted");
     let execution = ctx.session.turn.execution_binding();
     assert!(ctx.session.queue.has_required_for_run_sync(&execution));
     assert!(!ctx.session.queue.has_ensure_processing_sync());

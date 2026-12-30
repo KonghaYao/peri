@@ -60,7 +60,6 @@ async fn test_integration_fork_parent_messages_passthrough() {
             }),
             "/tmp".to_string(),
         )
-        .with_parent_messages(Arc::clone(&parent_messages))
         .with_system_builder(Arc::new(|_ov, _cwd, _skill_access, _projection| {
             "FORK-CONTEXT-SP".to_string()
         })),
@@ -68,6 +67,7 @@ async fn test_integration_fork_parent_messages_passthrough() {
 
     // Act: fork 模式触发端到端路径
     super::super::invocation::reset_current_messages_calls();
+    let visible = parent_messages.read().clone();
     let result = host
         .invoke_and_wait(
             &t,
@@ -75,7 +75,7 @@ async fn test_integration_fork_parent_messages_passthrough() {
                 "fork": true,
                 "prompt": "continue from parent context"
             }),
-            host.context(&[]),
+            host.context(&visible),
         )
         .await
         .unwrap();
@@ -152,14 +152,10 @@ async fn test_integration_fork_parent_messages_passthrough() {
 }
 
 #[tokio::test]
-async fn test_fork_prefers_tool_context_messages_over_parent_snapshot() {
+async fn test_fork_inherits_latest_dispatched_tool_context() {
     let host = HostFixture::open("fixture-iv2-prefer").await;
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-    parent_messages
-        .write()
-        .push(BaseMessage::human("old before_agent snapshot"));
     let ctx_messages = vec![
-        BaseMessage::human("old before_agent snapshot"),
+        BaseMessage::human("earlier turn"),
         BaseMessage::ai("new current turn detail"),
         BaseMessage::human("latest user request"),
     ];
@@ -189,22 +185,19 @@ async fn test_fork_prefers_tool_context_messages_over_parent_snapshot() {
     }
     crate::subagent::test_support::fixture_model_impl!(CaptureContentLLM);
 
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(vec![]),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(CaptureContentLLM {
-                        captured: Arc::clone(&captured_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            "/tmp".to_string(),
-        )
-        .with_parent_messages(Arc::clone(&parent_messages)),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(CaptureContentLLM {
+                    captured: Arc::clone(&captured_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        "/tmp".to_string(),
+    ));
 
     let result = host
         .invoke_and_wait(
@@ -238,21 +231,17 @@ async fn test_fork_prefers_tool_context_messages_over_parent_snapshot() {
 }
 
 #[tokio::test]
-async fn test_fork_falls_back_to_parent_messages_when_tool_context_empty() {
+async fn test_fork_empty_tool_context_never_rescans_parent() {
     let host = HostFixture::open("fixture-iv2-fallback").await;
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-    parent_messages
-        .write()
-        .push(BaseMessage::human("parent fallback context"));
 
     let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured_clone = Arc::clone(&captured);
 
     #[derive(Clone)]
-    struct FallbackCaptureLLM {
+    struct EmptyContextCaptureLLM {
         captured: Arc<std::sync::Mutex<Vec<String>>>,
     }
-    impl FallbackCaptureLLM {
+    impl EmptyContextCaptureLLM {
         async fn respond(
             &self,
             request: peri_model::ModelRequest,
@@ -265,51 +254,49 @@ async fn test_fork_falls_back_to_parent_messages_when_tool_context_empty() {
             let _tools: Vec<&dyn BaseTool> = defined.iter().map(|t| t as &dyn BaseTool).collect();
 
             *self.captured.lock().unwrap() = messages.iter().map(|m| m.content()).collect();
-            test_support::text_events("fallback-used")
+            test_support::text_events("empty-context-ok")
         }
     }
-    crate::subagent::test_support::fixture_model_impl!(FallbackCaptureLLM);
+    crate::subagent::test_support::fixture_model_impl!(EmptyContextCaptureLLM);
 
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(vec![]),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(FallbackCaptureLLM {
-                        captured: Arc::clone(&captured_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            "/tmp".to_string(),
-        )
-        .with_parent_messages(Arc::clone(&parent_messages)),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(EmptyContextCaptureLLM {
+                    captured: Arc::clone(&captured_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        "/tmp".to_string(),
+    ));
 
     let result = host
         .invoke_and_wait(
             &t,
             serde_json::json!({
                 "fork": true,
-                "prompt": "review fallback"
+                "prompt": "review without history"
             }),
             host.context(&[]),
         )
         .await
         .unwrap();
     assert!(
-        result.contains("fallback-used"),
-        "fork should execute via fallback path: {}",
+        result.contains("empty-context-ok"),
+        "fork should accept empty dispatch context: {}",
         result
     );
     let contents = captured.lock().unwrap().clone();
-    assert!(
+    assert_eq!(
         contents
             .iter()
-            .any(|c| c.contains("parent fallback context")),
-        "fork should fall back to parent_messages when ToolContext is empty, got: {:?}",
-        contents
+            .filter(|text| text.contains("review without history"))
+            .count(),
+        1,
+        "empty context must still deliver the fork prompt once, got: {contents:?}"
     );
 }
 
@@ -454,12 +441,6 @@ async fn test_integration_background_independent_survives_parent_cancel() {
     // Background registry
     let registry = Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
 
-    // 父消息（fork background 需要）
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-    parent_messages
-        .write()
-        .push(BaseMessage::human("parent ctx"));
-
     let host = HostFixture::open_with_background(
         "fixture-iv2-independent",
         Arc::clone(&registry),
@@ -481,7 +462,6 @@ async fn test_integration_background_independent_survives_parent_cancel() {
             }),
             "/tmp".to_string(),
         )
-        .with_parent_messages(parent_messages)
         .with_cancel(parent_cancel.clone())
         .with_task_manager(Arc::clone(&registry))
         .with_bg_event_sender(bg_tx),
@@ -591,7 +571,7 @@ async fn test_integration_background_independent_survives_parent_cancel() {
 }
 
 /// P0-2：background non-fork 必须通过实际 `invoke_background` 路径，由 loop 在
-/// Receive 后唯一执行 before_agent。测试使用 registry 和 bg event sender，不轮询或 sleep。
+/// Receive 后唯一执行 before_reason_catalog。测试使用 registry 和 bg event sender，不轮询或 sleep。
 #[tokio::test]
 async fn test_p0_2_background_defined_skill_preload_once_after_parent_cancel() {
     use peri_agent::agent::events::ExecutorEvent;
@@ -641,7 +621,7 @@ async fn test_p0_2_background_defined_skill_preload_once_after_parent_cancel() {
                 messages
                     .iter()
                     .any(|message| message.content().contains("p0-2 background prompt")),
-                "before_agent must observe the prompt only after Receive"
+                "before_reason_catalog must observe the prompt only after Receive"
             );
             *self.preload_count.lock().unwrap() = messages
                 .iter()

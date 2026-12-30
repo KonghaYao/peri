@@ -45,7 +45,7 @@ pub struct TokenTracker {
     /// 当前请求视图的近似大小；不伪装成 provider usage，也不跨恢复复用。
     #[serde(skip)]
     current_input_estimate: Option<u64>,
-    /// 自最近有效 usage 后累计的正增长。Micro 缩减不抵扣后续新增工作。
+    /// 最近有效 usage 后累计的正增长。估算下降不抵扣后续新增工作。
     #[serde(skip)]
     unconfirmed_input_growth: u64,
     #[serde(skip)]
@@ -108,7 +108,7 @@ impl TokenTracker {
             return self.current_input_estimate;
         };
         // 权威 usage 只与产生它的请求视图比较：新增 assistant/user/reminder/
-        // tool 内容都是增长；Micro 的估算减少不能证明真实预算已经恢复。
+        // tool 内容都是增长，投影估算减少不能证明真实预算已经恢复。
         // 工具提交后的即时预警和完整视图包含同一批工具，取 max 避免双计。
         Some(
             u64::from(usage.input_tokens).saturating_add(
@@ -165,6 +165,12 @@ impl TokenTracker {
                 cache_read as f64 / u.input_tokens as f64
             })
             .unwrap_or(0.0)
+    }
+
+    /// Local request size without the provider's previous usage floor. For
+    /// impossible-to-fit checks only, never used as authoritative usage.
+    pub(crate) fn local_request_estimate(&self) -> Option<u64> {
+        self.current_input_estimate
     }
 
     pub(crate) fn pressure_sample_key(&self) -> Option<PressureSampleKey> {

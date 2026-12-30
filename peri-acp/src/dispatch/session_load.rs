@@ -37,7 +37,7 @@ use peri_controller::Controller;
 ///
 /// Uses [`SessionResources::load_active_snapshot`] (via [`Controller::sessions`]): the
 /// same logical order as the full read (inherited region + own payloads), minus the own
-/// bodies released by a Full Compact — exclusion filtering happens in storage, so those
+/// bodies released by compaction — exclusion filtering happens in storage, so those
 /// bodies never enter memory.
 ///
 /// This is the publish source for `SessionState::history_payloads` (有效集合语义）；
@@ -141,10 +141,10 @@ pub fn history_page_error(error: SessionResourceError) -> AcpError {
 }
 
 /// Load the full canonical history: inherited region + own payloads, **including** the
-/// archived bodies a Full Compact excluded (exclusion is not a filter here).
+/// archived bodies excluded by compaction (exclusion is not a filter here).
 ///
 /// 显式历史操作（rewind 候选/预览）的事实源：热态只保留有效集合，用热态回答
-/// 「目标是否存在」会把 Full 归档的目标判成不存在。恢复路径不用这条读取
+/// 「目标是否存在」会把旧版压缩归档的目标判成不存在。恢复路径不用这条读取
 /// （它走 [`load_active_session_payloads`]）。
 pub async fn load_canonical_session_payloads(
     controller: &Controller,

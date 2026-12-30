@@ -1,5 +1,4 @@
 use super::AgentCancellationToken;
-use super::AgentState;
 use super::Arc;
 use super::BaseTool;
 use super::ClientStatus;
@@ -11,6 +10,7 @@ use super::Middleware;
 use super::OAuthStatus;
 use super::Resource;
 use super::ServerDiscoveryState;
+use super::TestAgentState;
 use crate::mcp::client::SystemMcpManifest;
 use peri_agent::middleware::capabilities as hook_state;
 use std::collections::BTreeSet;
@@ -107,7 +107,7 @@ fn spawn_gate_peer(server: DuplexStream) -> tokio::task::JoinHandle<()> {
 
 fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -> McpServerConfig {
     McpServerConfig {
-            events: None,
+        events: None,
         command: Some("mcp-gate-fixture".to_string()),
         args: None,
         env: None,
@@ -130,7 +130,7 @@ fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -
 
 fn ordinary_config() -> McpServerConfig {
     McpServerConfig {
-            events: None,
+        events: None,
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
@@ -285,7 +285,7 @@ async fn system_mcp_ready_stages_candidate_with_direct_required_tool() {
     let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
 
     let mut probe = StartupGateProbe::default();
-    Middleware::before_react_start(&mw, &mut probe)
+    peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect("ready 后闸门必须放行");
 
@@ -322,7 +322,7 @@ async fn system_mcp_missing_required_tool_blocks_startup() {
 
     let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
     let mut probe = StartupGateProbe::default();
-    let error = Middleware::before_react_start(&mw, &mut probe)
+    let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("缺必需工具必须阻止启动");
 
@@ -362,7 +362,7 @@ async fn system_mcp_invalid_schema_blocks_startup() {
 
     let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
     let mut probe = StartupGateProbe::default();
-    let error = Middleware::before_react_start(&mw, &mut probe)
+    let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("非法 schema 必须阻止启动");
 
@@ -396,7 +396,7 @@ async fn system_mcp_absent_or_false_does_not_block_startup() {
 
         let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
         let mut probe = StartupGateProbe::default();
-        Middleware::before_react_start(&mw, &mut probe)
+        peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
             .await
             .expect("普通 MCP 的 pending/failed 永不阻塞启动");
         assert!(
@@ -419,7 +419,7 @@ async fn system_mcp_cancelled_startup_is_interrupted() {
     let mw = McpMiddleware::new(Arc::clone(fixture.pool())).with_skill_discovery(None, cancel);
 
     let mut probe = StartupGateProbe::default();
-    let error = Middleware::before_react_start(&mw, &mut probe)
+    let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("取消必须中断本次启动");
 
@@ -444,7 +444,7 @@ async fn system_mcp_timeout_is_fatal() {
     let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
 
     let mut probe = StartupGateProbe::default();
-    let error = Middleware::before_react_start(&mw, &mut probe)
+    let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("超时必须阻止启动");
 
@@ -480,7 +480,7 @@ async fn system_mcp_gate_requires_actual_connection_evidence() {
     let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
 
     let mut probe = StartupGateProbe::default();
-    let error = Middleware::before_react_start(&mw, &mut probe)
+    let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("投影池的伪 Connected 不得作为准入证据");
 
@@ -515,7 +515,7 @@ async fn startup_error_text_folds_control_chars_and_preserves_credentials() {
 
     let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
     let mut probe = StartupGateProbe::default();
-    let error = Middleware::before_react_start(&mw, &mut probe)
+    let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("必需工具缺失");
 
@@ -716,7 +716,7 @@ async fn collect_tools_waits_for_zero_tool_system_server_discovery() {
 }
 
 /// 闸门通过不改变既有 discovery 与状态通知行为：既不消费状态变化缓冲，
-/// 也不自行触发发现；`before_agent` 仍按原语义触发（幂等增量挂点保留）。
+/// 也不自行触发发现；`before_reason_catalog` 仍按原语义触发（幂等增量挂点保留）。
 #[tokio::test]
 async fn successful_gate_preserves_discovery_and_status_notifications() {
     let (mut owner, pool) = super::owned_discovery_pool();
@@ -739,7 +739,7 @@ async fn successful_gate_preserves_discovery_and_status_notifications() {
     pool.record_status_change("status", Some(&ClientStatus::Connected));
 
     let mut probe = StartupGateProbe::default();
-    Middleware::before_react_start(&mw, &mut probe)
+    peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect("无 System 依赖的闸门必须放行");
     assert!(
@@ -753,14 +753,16 @@ async fn successful_gate_preserves_discovery_and_status_notifications() {
         "闸门不得消费状态变化缓冲"
     );
 
-    let mut state = AgentState::new("/tmp");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    let mut state = TestAgentState::new("/tmp");
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         matches!(
             reg.discovery_state("srv"),
             Some(ServerDiscoveryState::Started { .. })
         ),
-        "既有 before_agent 发现行为保留"
+        "既有 before_reason_catalog 发现行为保留"
     );
     super::wait_discovered(&reg, "srv").await;
     assert!(
@@ -787,7 +789,7 @@ async fn failed_gate_leaves_no_reusable_candidate() {
     let mw = McpMiddleware::new(Arc::clone(fixture.pool()));
 
     let mut probe = StartupGateProbe::default();
-    Middleware::before_react_start(&mw, &mut probe)
+    peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("首次准入缺必需工具");
     assert!(probe.staged.is_none(), "失败不得留下候选");
@@ -804,7 +806,7 @@ async fn failed_gate_leaves_no_reusable_candidate() {
         .await;
     fixture.ready("sys", generation);
 
-    Middleware::before_react_start(&mw, &mut probe)
+    peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect("第二代就绪后必须放行");
     let update = probe.staged.expect("成功准入必须暂存候选");

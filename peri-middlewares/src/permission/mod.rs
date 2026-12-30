@@ -56,15 +56,12 @@ mod untrusted_owner_tests;
 mod unanswered_tests;
 
 mod permission_middleware;
-pub(crate) use permission_middleware::BROKER_TIMEOUT;
 
 pub use permission_middleware::default_requires_approval;
 
 pub use permission_middleware::is_edit_tool;
-
 pub(crate) use permission_middleware::is_external_mcp;
 
-pub(crate) use permission_middleware::apply_decision;
 pub use permission_middleware::PermissionMiddleware;
 
 #[cfg(test)]

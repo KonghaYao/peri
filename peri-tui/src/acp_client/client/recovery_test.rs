@@ -30,7 +30,6 @@ impl UiAtomsGuard {
         save_atom!(atoms::ACTIVE_EXECUTION_CWD);
         save_atom!(atoms::SERVICE_SNAPSHOT);
         save_atom!(atoms::FILE_LIST);
-        save_atom!(atoms::HOOK_LIST);
         save_atom!(atoms::PLUGIN_LIST);
         save_atom!(atoms::MCP_SERVERS);
         save_atom!(atoms::BRIDGE_RESET_COUNTER);

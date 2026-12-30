@@ -101,7 +101,7 @@ async fn test_terminal_upsert_failure_suppresses_failed() {
 }
 
 async fn assert_terminal_upsert_failure(outcome: TurnOutcome) {
-    let store: Arc<dyn SwarmStore> = Arc::new(TerminalUpsertFault(MemorySwarmStore::new()));
+    let store: Arc<dyn SwarmStore> = Arc::new(OutputStore::new(Fault::TerminalUpsert));
     store.swarm_upsert_session(session_row()).await.unwrap();
     let (channel, mut events) = broadcast::channel(64);
     let log = ItemLog::new("agent-1", Arc::clone(&store), channel, Arc::default());
@@ -165,22 +165,159 @@ async fn test_published_terminal_matches_turn_retrieve() {
     assert_eq!(published, retrieved);
 }
 
-struct TerminalUpsertFault(MemorySwarmStore);
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Fault {
+    TerminalUpsert,
+    RejectFirst,
+    LoseReply,
+    LoseRetryReply,
+    DifferentText,
+    Unreadable,
+}
 
-// 除终态写入外，全部走真实的内存存储，保留与 turns.retrieve 相同的读路径。
+struct OutputStore {
+    inner: MemorySwarmStore,
+    fault: Fault,
+    writes: parking_lot::Mutex<Vec<Vec<SwarmItemRow>>>,
+}
+
+impl OutputStore {
+    fn new(fault: Fault) -> Self {
+        Self {
+            inner: MemorySwarmStore::new(),
+            fault,
+            writes: Default::default(),
+        }
+    }
+
+    async fn write_output(
+        &self,
+        rows: &[SwarmItemRow],
+        progress: Option<SwarmSessionUpdate>,
+    ) -> Result<(), StoreError> {
+        let attempt = {
+            let mut writes = self.writes.lock();
+            writes.push(rows.to_vec());
+            writes.len()
+        };
+        match (self.fault, attempt) {
+            (Fault::RejectFirst | Fault::LoseRetryReply, 1) => {
+                return Err(StoreError::Unavailable("injected rejection".into()));
+            }
+            (Fault::DifferentText, 1) => {
+                let mut altered = rows.to_vec();
+                altered.last_mut().unwrap().payload["text"] = json!("different");
+                self.inner.swarm_append_items(&altered, progress).await?;
+            }
+            (Fault::LoseReply | Fault::Unreadable, 1) | (Fault::LoseRetryReply, 2) => {
+                self.inner.swarm_append_items(rows, progress).await?;
+            }
+            _ => return self.inner.swarm_append_items(rows, progress).await,
+        }
+        Err(StoreError::Unavailable("injected lost COMMIT reply".into()))
+    }
+}
+
+#[tokio::test]
+async fn transient_completion_failure_redelivers_only_the_original_report() {
+    assert_report_delivery(Fault::RejectFirst, 2, true).await;
+}
+
+#[tokio::test]
+async fn lost_completion_reply_confirms_the_full_batch_without_a_second_append() {
+    assert_report_delivery(Fault::LoseReply, 1, true).await;
+}
+
+#[tokio::test]
+async fn lost_redelivery_reply_confirms_the_same_report_once() {
+    assert_report_delivery(Fault::LoseRetryReply, 2, true).await;
+}
+
+#[tokio::test]
+async fn matching_item_ids_with_different_report_text_cannot_confirm_delivery() {
+    assert_report_delivery(Fault::DifferentText, 1, false).await;
+}
+
+#[tokio::test]
+async fn unreadable_delivery_evidence_neither_retries_nor_announces_completion() {
+    assert_report_delivery(Fault::Unreadable, 1, false).await;
+}
+
+async fn assert_report_delivery(fault: Fault, expected_writes: usize, confirmed: bool) {
+    let store = Arc::new(OutputStore::new(fault));
+    store.swarm_upsert_session(session_row()).await.unwrap();
+    let (channel, mut events) = broadcast::channel(64);
+    let log = ItemLog::new("agent-1", store.clone(), channel, Arc::default());
+    log.begin_turn("req-1", "turn_1").await.unwrap();
+    log.ingest("session/update", &chunk_for("status", "test finished"))
+        .await;
+    log.ingest("session/update", &chunk("tests: ")).await;
+    log.ingest("session/update", &chunk("all passed")).await;
+    let live = deltas(&drain(&mut events));
+    assert_eq!(live.len(), 3);
+    log.finish_turn("req-1", TurnOutcome::Completed("end_turn".into()))
+        .await;
+
+    let seen = drain(&mut events);
+    assert!(deltas(&seen).is_empty(), "live chunks must not be repeated");
+    let writes = store.writes.lock().clone();
+    assert_eq!(writes.len(), expected_writes);
+    assert!(writes.iter().all(|batch| batch == &writes[0]));
+    let rows = store
+        .inner
+        .swarm_items_after("agent-1", 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].item_id, live[0].item_id);
+    assert_eq!(rows[1].item_id, live[1].item_id);
+    let turn = store
+        .swarm_get_turn("agent-1", "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    if confirmed {
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert_eq!(rows, writes[0]);
+        assert_eq!(rows[1].payload["phase"], "final_answer");
+        assert_eq!(rows[1].payload["text"], "tests: all passed");
+        assert_eq!(
+            items(&seen),
+            rows.iter().map(SwarmItemRow::to_view).collect::<Vec<_>>()
+        );
+        assert!(official_types(&seen).contains(&"agent.session.turn.completed"));
+    } else {
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert!(items(&seen).is_empty());
+        assert!(!official_types(&seen).contains(&"agent.session.turn.completed"));
+    }
+}
+
+// 仅在指定操作注入故障，保留与 turns.retrieve 相同的读路径。
 macro_rules! forward_store_methods {
     ($(async fn $method:ident($($arg:ident: $arg_type:ty),*) -> $ret:ty;)*) => {
         #[async_trait::async_trait]
-        impl SwarmStore for TerminalUpsertFault {
+        impl SwarmStore for OutputStore {
             async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
-                if !row.status.is_open() {
+                if self.fault == Fault::TerminalUpsert && !row.status.is_open() {
                     return Err(StoreError::Unavailable("注入终态 upsert 失败".into()));
                 }
-                self.0.swarm_upsert_turn(row).await
+                self.inner.swarm_upsert_turn(row).await
+            }
+
+            async fn swarm_append_items(&self, rows: &[SwarmItemRow], progress: Option<SwarmSessionUpdate>) -> Result<(), StoreError> {
+                self.write_output(rows, progress).await
+            }
+
+            async fn swarm_items_after(&self, logical_id: &str, after: u64, limit: u32) -> Result<Vec<SwarmItemRow>, StoreError> {
+                if self.fault == Fault::Unreadable {
+                    return Err(StoreError::Unavailable("injected read failure".into()));
+                }
+                self.inner.swarm_items_after(logical_id, after, limit).await
             }
 
             $(async fn $method(&self, $($arg: $arg_type),*) -> $ret {
-                self.0.$method($($arg),*).await
+                self.inner.$method($($arg),*).await
             })*
         }
     };
@@ -196,8 +333,6 @@ forward_store_methods! {
     async fn swarm_unsettled_sessions(after: Option<&str>, limit: u32) -> Result<Vec<SwarmSessionRow>, StoreError>;
     async fn swarm_delete_session(logical_id: &str) -> Result<(), StoreError>;
     async fn swarm_append_item(row: SwarmItemRow) -> Result<(), StoreError>;
-    async fn swarm_append_items(rows: &[SwarmItemRow], progress: Option<SwarmSessionUpdate>) -> Result<(), StoreError>;
-    async fn swarm_items_after(logical_id: &str, after: u64, limit: u32) -> Result<Vec<SwarmItemRow>, StoreError>;
     async fn swarm_items_before(logical_id: &str, before: Option<u64>, limit: u32) -> Result<Vec<SwarmItemRow>, StoreError>;
     async fn swarm_item_page(logical_id: &str, order: ItemOrder, after: Option<u64>, limit: u32) -> Result<SwarmItemPage, StoreError>;
     async fn swarm_last_seq(logical_id: &str) -> Result<u64, StoreError>;

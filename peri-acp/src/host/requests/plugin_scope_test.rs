@@ -30,7 +30,7 @@ async fn scope_config(tmp: &tempfile::TempDir) -> AcpServerConfig {
 
 fn seed_scope_marketplace(cache: &Path) {
     let root = cache.join("scope-market");
-    let plugin = root.join("plugins/scoped/.claude-plugin");
+    let plugin = root.join("plugins/scoped/.peri-plugin");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(root.join("marketplace.json"), json!({
         "name": "scope-market", "plugins": [{"name": "scoped", "source": "plugins/scoped", "version": "1.0.0"}]
@@ -55,7 +55,7 @@ async fn plugin_list_scope_round_trips_through_real_toggle_request() {
         std::fs::create_dir_all(&home).unwrap();
         let _home_guard = HomeDirGuard::set(&home);
         let mut cfg = scope_config(&tmp).await;
-        let claude_dir = cfg.plugin_manager.claude_home();
+        let plugin_dir_root = cfg.plugin_manager.plugin_home();
         let cache = cfg.plugin_manager.cache_dir();
         seed_scope_marketplace(&cache);
         let mut sessions = HashMap::new();
@@ -74,7 +74,7 @@ async fn plugin_list_scope_round_trips_through_real_toggle_request() {
         let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
         crate::host::requests::handle_request("plugin/install", &json!({"name": "scoped", "marketplace": "scope-market", "scope": format!("{scope:?}").to_lowercase(), "sessionId": session_id}), &cfg, &mut sessions, &transport).await.unwrap();
         let records = peri_middlewares::plugin::load_installed_plugins(Some(
-            &claude_dir.join("plugins/installed_plugins.json"),
+            &plugin_dir_root.join("plugins/installed_plugins.json"),
         ))
         .unwrap();
         let installed = &records.plugins[0];
@@ -84,7 +84,7 @@ async fn plugin_list_scope_round_trips_through_real_toggle_request() {
             project_dir.and_then(Path::to_str)
         );
         cfg.plugin_loaded =
-            peri_middlewares::plugin::load_enabled_plugins(&claude_dir, project_dir).unwrap();
+            peri_middlewares::plugin::load_enabled_plugins(&plugin_dir_root, project_dir).unwrap();
         assert_eq!(cfg.plugin_loaded.len(), 1);
         let response = crate::host::requests::handle_request(
             "plugin/list",
@@ -101,11 +101,11 @@ async fn plugin_list_scope_round_trips_through_real_toggle_request() {
         assert_eq!(entry["toggle_supported"], true);
         assert!(entry["load_error"].is_null());
         let settings_path = match scope {
-            InstallScope::User => claude_dir.join("settings.json"),
-            InstallScope::Project => cwd.join(".claude/settings.json"),
-            InstallScope::Local => cwd.join(".claude/settings.local.json"),
+            InstallScope::User => plugin_dir_root.join("plugin-settings.json"),
+            InstallScope::Project => cwd.join(".peri/plugin-settings.json"),
+            InstallScope::Local => cwd.join(".peri/plugin-settings.local.json"),
         };
-        let sibling = claude_dir.join("settings.json");
+        let sibling = plugin_dir_root.join("plugin-settings.json");
         if scope != InstallScope::User {
             std::fs::write(&sibling, r#"{"pluginConfigs":{"private":"keep"}}"#).unwrap();
         }
@@ -155,7 +155,7 @@ async fn plugin_list_scope_round_trips_through_real_toggle_request() {
         .await
         .unwrap();
         assert!(peri_middlewares::plugin::load_installed_plugins(Some(
-            &claude_dir.join("plugins/installed_plugins.json")
+            &plugin_dir_root.join("plugins/installed_plugins.json")
         ))
         .unwrap()
         .plugins
@@ -193,12 +193,12 @@ async fn plugin_scope_request_rejection_precedes_production_port_writes() {
         assert_eq!(error.code, -32602);
         assert!(!cfg
             .plugin_manager
-            .claude_home()
+            .plugin_home()
             .join("plugins/cache")
             .exists());
         assert!(!cfg
             .plugin_manager
-            .claude_home()
+            .plugin_home()
             .join("plugins/installed_plugins.json")
             .exists());
     }
@@ -249,7 +249,7 @@ async fn plugin_scope_request_rejection_precedes_production_port_writes() {
     );
     assert!(!cfg
         .plugin_manager
-        .claude_home()
+        .plugin_home()
         .join("plugins/installed_plugins.json")
         .exists());
 }
@@ -285,7 +285,7 @@ async fn plugin_user_install_uninstall_requests_work_without_session() {
     assert_eq!(response["success"], true);
     let records = peri_middlewares::plugin::load_installed_plugins(Some(
         &cfg.plugin_manager
-            .claude_home()
+            .plugin_home()
             .join("plugins/installed_plugins.json"),
     ))
     .unwrap();
@@ -299,7 +299,7 @@ async fn plugin_list_unrecorded_source_is_read_only_and_preserves_load_error() {
     let tmp = tempfile::tempdir().unwrap();
     let _home_guard = HomeDirGuard::set(tmp.path());
     let mut cfg = scope_config(&tmp).await;
-    let claude_dir = cfg.plugin_manager.claude_home();
+    let plugin_dir_root = cfg.plugin_manager.plugin_home();
     seed_scope_marketplace(&cfg.plugin_manager.cache_dir());
     let installed = cfg
         .plugin_manager
@@ -308,16 +308,17 @@ async fn plugin_list_unrecorded_source_is_read_only_and_preserves_load_error() {
             "scope-market",
             InstallScope::User,
             &cfg.plugin_manager.cache_dir(),
-            &claude_dir,
+            &plugin_dir_root,
             None,
         )
         .await
         .unwrap();
-    cfg.plugin_loaded = peri_middlewares::plugin::load_enabled_plugins(&claude_dir, None).unwrap();
-    let mut entries = cfg.plugin_manager.snapshot(&claude_dir, None);
+    cfg.plugin_loaded =
+        peri_middlewares::plugin::load_enabled_plugins(&plugin_dir_root, None).unwrap();
+    let mut entries = cfg.plugin_manager.snapshot(&plugin_dir_root, None);
     assert_eq!(entries.len(), 1);
     entries[0].load_error = Some("fixture manifest load failure".into());
-    std::fs::remove_file(claude_dir.join("plugins/installed_plugins.json")).unwrap();
+    std::fs::remove_file(plugin_dir_root.join("plugins/installed_plugins.json")).unwrap();
     let mut manager = MockPluginManager::install_ok("unused");
     manager.snapshot_entries = entries;
     cfg.plugin_manager = Arc::new(manager);
@@ -341,7 +342,7 @@ async fn plugin_list_unrecorded_source_is_read_only_and_preserves_load_error() {
         .unwrap()
         .contains("no writable"));
     cfg.plugin_manager = Arc::new(peri_middlewares::host_ports::PluginManager);
-    let before = std::fs::read(claude_dir.join("settings.json")).unwrap();
+    let before = std::fs::read(plugin_dir_root.join("plugin-settings.json")).unwrap();
     let error = crate::host::requests::handle_request(
         "plugin/toggle",
         &json!({"pluginId": installed.id, "scope": "user", "enable": false}),
@@ -353,7 +354,7 @@ async fn plugin_list_unrecorded_source_is_read_only_and_preserves_load_error() {
     .unwrap_err();
     assert_eq!(error.code, -32603);
     assert_eq!(
-        std::fs::read(claude_dir.join("settings.json")).unwrap(),
+        std::fs::read(plugin_dir_root.join("plugin-settings.json")).unwrap(),
         before
     );
 }

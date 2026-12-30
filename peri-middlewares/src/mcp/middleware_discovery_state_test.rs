@@ -1,5 +1,4 @@
 use super::AgentCancellationToken;
-use super::AgentState;
 use super::Arc;
 use super::HandleToken;
 use super::McpClientHandle;
@@ -7,6 +6,7 @@ use super::McpMiddleware;
 use super::McpSkillRegistry;
 use super::Middleware;
 use super::ServerDiscoveryState;
+use super::TestAgentState;
 use peri_acp_types::command_registry::CommandRegistry;
 
 async fn wait_failed(registry: &McpSkillRegistry, token: &HandleToken) {
@@ -23,7 +23,7 @@ async fn wait_failed(registry: &McpSkillRegistry, token: &HandleToken) {
 
 /// [回归测试] 无 peer 因而无 cache 的当前连接仍须完成发现并暴露 Failed。
 #[tokio::test]
-async fn before_agent_missing_peer_without_cache_finishes_failed() {
+async fn before_reason_catalog_missing_peer_without_cache_finishes_failed() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
     let empty = super::insert_skill_handle(&pool, "srv", vec![]);
     let handle = Arc::new(McpClientHandle {
@@ -39,12 +39,12 @@ async fn before_agent_missing_peer_without_cache_finishes_failed() {
     let middleware = McpMiddleware::new(pool)
         .with_skill_discovery(Some(registry.clone()), AgentCancellationToken::new())
         .with_command_registry(Some(commands.clone()));
-    let mut state = AgentState::new("/tmp");
-    Middleware::before_agent(&middleware, &mut state)
+    let mut state = TestAgentState::new("/tmp");
+    Middleware::before_reason_catalog(&middleware, &mut state)
         .await
         .unwrap();
     wait_failed(&registry, &token).await;
-    Middleware::before_agent(&middleware, &mut state)
+    Middleware::before_reason_catalog(&middleware, &mut state)
         .await
         .unwrap();
     wait_failed(&registry, &token).await;
@@ -62,7 +62,7 @@ async fn before_agent_missing_peer_without_cache_finishes_failed() {
 
 /// [回归测试] 投影后、spawn 前换代时不得把新 handle 搭配旧 token 发起发现。
 #[tokio::test]
-async fn before_agent_rejects_replaced_handle_before_discovery_spawn() {
+async fn before_reason_catalog_rejects_replaced_handle_before_discovery_spawn() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
     let empty = super::insert_skill_handle(&pool, "srv", vec![]);
     let replacement = Arc::new(McpClientHandle {
@@ -83,8 +83,8 @@ async fn before_agent_rejects_replaced_handle_before_discovery_spawn() {
     let middleware = McpMiddleware::new(pool.clone())
         .with_skill_discovery(Some(registry.clone()), AgentCancellationToken::new())
         .with_command_registry(Some(commands.clone()));
-    let mut state = AgentState::new("/tmp");
-    Middleware::before_agent(&middleware, &mut state)
+    let mut state = TestAgentState::new("/tmp");
+    Middleware::before_reason_catalog(&middleware, &mut state)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&pool.client("srv").unwrap(), &replacement));
@@ -101,7 +101,7 @@ async fn before_agent_rejects_replaced_handle_before_discovery_spawn() {
         1
     );
     registry.set_on_change(None);
-    Middleware::before_agent(&middleware, &mut state)
+    Middleware::before_reason_catalog(&middleware, &mut state)
         .await
         .unwrap();
     let token: HandleToken = replacement;

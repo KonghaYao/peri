@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use crate::agent::react::AgentOutput;
 use crate::agent::react::ToolCall;
 use crate::agent::react::ToolResult;
-use crate::error::AgentError;
 use crate::error::AgentResult;
 use crate::middleware::r#trait::Middleware;
 
@@ -44,34 +43,9 @@ impl Middleware for LoggingMiddleware {
         &self.name
     }
 
-    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
+    async fn before_input(&self, state: &mut dyn hook_state::BeforeInputState) -> AgentResult<()> {
         tracing::info!(name = %self.name, cwd = %state.cwd(), "Agent starting");
         Ok(())
-    }
-
-    async fn before_tool(
-        &self,
-        state: &mut dyn hook_state::BeforeToolState,
-        tool_call: &ToolCall,
-    ) -> AgentResult<ToolCall> {
-        let step = state.current_step();
-        if self.verbose {
-            tracing::info!(
-                name = %self.name,
-                step,
-                tool = %tool_call.name,
-                input = %tool_call.input,
-                "Calling tool"
-            );
-        } else {
-            tracing::info!(
-                name = %self.name,
-                step,
-                tool = %tool_call.name,
-                "Calling tool"
-            );
-        }
-        Ok(tool_call.clone())
     }
 
     async fn after_tool(
@@ -111,15 +85,6 @@ impl Middleware for LoggingMiddleware {
     ) -> AgentResult<AgentOutput> {
         tracing::info!(name = %self.name, steps = output.steps, "Agent completed");
         Ok(output.clone())
-    }
-
-    async fn on_error(
-        &self,
-        _state: &mut dyn hook_state::StateView,
-        error: &AgentError,
-    ) -> AgentResult<()> {
-        tracing::warn!(name = %self.name, error = %error, "Agent error");
-        Ok(())
     }
 }
 

@@ -28,7 +28,6 @@ use crate::kit::panels::config::ConfigPanel;
 use crate::kit::panels::cron::CronPanel;
 use crate::kit::panels::goal::GoalPanel;
 use crate::kit::panels::history_detail::HistoryDetailPanel;
-use crate::kit::panels::hooks::HooksPanel;
 use crate::kit::panels::login::LoginPanel;
 use crate::kit::panels::mcp::McpPanel;
 use crate::kit::panels::memory::MemoryPanel;
@@ -107,10 +106,6 @@ fn render_agent_panel() -> AnyElement<'static> {
     element!(AgentPanel()).into()
 }
 
-fn render_hooks_panel() -> AnyElement<'static> {
-    element!(HooksPanel()).into()
-}
-
 fn render_config_panel() -> AnyElement<'static> {
     element!(ConfigPanel()).into()
 }
@@ -183,7 +178,6 @@ fn render_mermaid_diagram_panel() -> AnyElement<'static> {
 /// - Ctrl+R = Cron
 /// - Ctrl+S = Status
 /// - Ctrl+L = Login
-/// - Ctrl+H = Hooks
 /// - Ctrl+J = Tasks
 /// - Ctrl+P = Plugin
 /// - Ctrl+G = Agent
@@ -227,18 +221,6 @@ pub const PANELS: &[PanelMeta] = &[
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(60, 18),
         render: render_agent_panel,
-    },
-    PanelMeta {
-        kind: PanelKind::Hooks,
-        title: "Hooks",
-        shortcut_letter: 'h',
-        slash_command: "hooks",
-        description: "Hook events",
-        priority: 1,
-        mutex_group: MutexGroup::Agent,
-        scope: PanelScope::Session,
-        layout: PanelLayout::fixed(60, 18),
-        render: render_hooks_panel,
     },
     PanelMeta {
         kind: PanelKind::Config,
@@ -439,7 +421,6 @@ pub fn panel_title(kind: PanelKind) -> String {
         PanelKind::Model => "panel-title-model",
         PanelKind::Login => "panel-title-login",
         PanelKind::Agent => "panel-title-agent",
-        PanelKind::Hooks => "panel-title-hooks",
         PanelKind::Config => "panel-title-config",
         PanelKind::ThreadBrowser => "panel-title-threads",
         PanelKind::Mcp => "panel-title-mcp",
@@ -490,7 +471,6 @@ pub fn panel_description(kind: PanelKind) -> String {
         PanelKind::Model => "panel-desc-model",
         PanelKind::Login => "panel-desc-login",
         PanelKind::Agent => "panel-desc-agent",
-        PanelKind::Hooks => "panel-desc-hooks",
         PanelKind::Config => "panel-desc-config",
         PanelKind::ThreadBrowser => "panel-desc-threads",
         PanelKind::Mcp => "panel-desc-mcp",

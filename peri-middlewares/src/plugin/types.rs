@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 
 // 3.0 批 2 波 1：协议类型归契约层（定义见 `peri_acp_types::plugin`）。
@@ -58,78 +56,13 @@ pub enum MarketplaceSource {
 }
 
 /// 插件来源路径/机制
-// （`PluginOrigin` 定义见 `peri_acp_types::plugin`，含 `is_external` impl）
+// （`PluginOrigin` 定义见 `peri_acp_types::plugin`）
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledPlugins {
     pub version: u32,
-    #[serde(default, deserialize_with = "deserialize_installed_plugins")]
-    pub plugins: Vec<InstalledPlugin>,
-}
-
-/// Claude Code 的 installed_plugins.json 中每个版本记录的格式
-#[derive(Debug, Clone, Deserialize)]
-struct ClaudeCodeVersionRecord {
     #[serde(default)]
-    scope: String,
-    #[serde(rename = "installPath")]
-    install_path: String,
-    version: String,
-    #[serde(default, rename = "projectPath")]
-    project_path: Option<String>,
-}
-
-/// 兼容 Claude Code 两种 installed_plugins 格式：
-/// - Claude Code 对象格式: `{"plugin-id@marketplace": [{version record}]}`
-/// - 内部数组格式: `[InstalledPlugin, ...]`
-fn deserialize_installed_plugins<'de, D>(deserializer: D) -> Result<Vec<InstalledPlugin>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut plugins = Vec::new();
-            for (id, versions) in map {
-                let version_arr = match versions {
-                    serde_json::Value::Array(arr) => arr,
-                    _ => continue,
-                };
-                let latest = match version_arr.first() {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let record: ClaudeCodeVersionRecord = match serde_json::from_value(latest.clone()) {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                let (name, marketplace) = match id.split_once('@') {
-                    Some((n, m)) => (n.to_string(), m.to_string()),
-                    None => (id.clone(), String::new()),
-                };
-                let scope = match record.scope.as_str() {
-                    "project" => InstallScope::Project,
-                    "local" => InstallScope::Local,
-                    _ => InstallScope::User,
-                };
-                plugins.push(InstalledPlugin {
-                    id,
-                    name,
-                    version: record.version,
-                    marketplace,
-                    install_path: PathBuf::from(&record.install_path),
-                    scope,
-                    project_path: record.project_path,
-                    origin: PluginOrigin::ClaudeCodeInstalled,
-                });
-            }
-            Ok(plugins)
-        }
-        serde_json::Value::Array(arr) => {
-            serde_json::from_value(serde_json::Value::Array(arr)).map_err(serde::de::Error::custom)
-        }
-        _ => Ok(Vec::new()),
-    }
+    pub plugins: Vec<InstalledPlugin>,
 }
 
 impl Default for InstalledPlugins {
@@ -143,7 +76,6 @@ impl Default for InstalledPlugins {
 
 /// 已注册的 marketplace 配置条目
 ///
-/// 与 Claude Code 的 KnownMarketplaceSchema 兼容：
 /// - source: required - marketplace 来源
 /// - installLocation: required - 本地缓存路径
 /// - lastUpdated: required - ISO 8601 时间戳
@@ -159,7 +91,7 @@ pub struct KnownMarketplace {
     pub last_updated: String,
 }
 
-/// 声明格式的 marketplace（用于 settings.json 的 extraKnownMarketplaces）
+/// 声明格式的 marketplace（用于 plugin-settings.json 的 extraKnownMarketplaces）
 ///
 /// 这是意图层（intent layer）的声明，只需要 source 字段。
 /// 当 marketplace 实际安装后，会转换为 KnownMarketplace 并添加 installLocation 和 lastUpdated。

@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use peri_agent::agent::events::AgentEventHandler;
 use peri_agent::agent::AgentCancellationToken;
 use peri_agent::error::AgentResult;
-use peri_agent::messages::BaseMessage;
 use peri_agent::middleware::prompt_sections::PromptSection;
 use peri_agent::middleware::r#trait::Middleware;
 use peri_agent::session::Session;
@@ -45,10 +44,6 @@ pub use peri_acp_types::agents::{
 #[cfg(test)]
 #[path = "mod_test.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "reason_lifecycle_test.rs"]
-mod reason_lifecycle_tests;
 
 mod sub_agent_middleware;
 pub use sub_agent_middleware::SubAgentMiddleware;

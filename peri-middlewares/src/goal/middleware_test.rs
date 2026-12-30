@@ -3,7 +3,7 @@ use peri_acp_types::system_reminder::{
     ReminderAudience, ReminderCategory, ReminderDelivery, ReminderSeverity,
 };
 use peri_agent::agent::react::AgentOutput;
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::goal::{GoalController, GoalStatus, GoalViewSnapshot};
 use peri_agent::middleware::r#trait::Middleware;
 
@@ -80,7 +80,7 @@ async fn test_after_agent_background_tasks_suppress_and_resume_goal() {
                 session.transcript(),
                 session.queue().clone(),
             )
-            .with_idle_should_wait({
+            .with_background_activity({
                 let manager = manager.clone();
                 Arc::new(move || manager.active_count() > 0)
             })
@@ -195,8 +195,6 @@ async fn test_coordinator_turn_wait_ignoring_agent_still_suppresses_goal_continu
         session.transcript(),
         session.queue().clone(),
     )
-    // coordinator turn 退出：Agent 不进入等待。
-    .with_idle_should_wait(Arc::new(|| false))
     // 完成提醒活动事实独立于 turn 退出策略。
     .with_background_activity({
         let manager = manager.clone();
@@ -234,7 +232,7 @@ async fn every_active_round_carries_the_same_task_continuation() {
         recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
     });
     let mw = GoalMiddleware::new(controller, None);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let output = AgentOutput::new("已更新状态文档", 1);
     let mut first_body = None;
     for round in 1..=4 {
@@ -301,7 +299,7 @@ async fn test_after_agent_goal_active_注入_steering_并设_block_continue() {
         recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
     });
     let mw = GoalMiddleware::new(controller.clone(), None);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let output = AgentOutput::new("我完成了", 1);
 
     let result = Middleware::after_agent(&mw, &mut state, &output)
@@ -346,7 +344,7 @@ async fn test_after_agent_no_goal_放行_不注入() {
         recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
     }) as Arc<dyn GoalController>;
     let mw = GoalMiddleware::new(controller, None);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let output = AgentOutput::new("普通回答", 1);
 
     let result = Middleware::after_agent(&mw, &mut state, &output)
@@ -364,7 +362,7 @@ async fn test_after_agent_no_goal_放行_不注入() {
 
 #[tokio::test]
 async fn test_after_agent_existing_block_continue_不干预() {
-    // HookMiddleware 等前置中间件已设 block_continue 时，
+    // 前置中间件已设 block_continue 时，
     // GoalMiddleware 必须尊重优先级，不覆盖也不重复注入 steering
     let controller = Arc::new(MockController {
         snapshot: parking_lot::Mutex::new(make_active_snapshot()),
@@ -372,7 +370,7 @@ async fn test_after_agent_existing_block_continue_不干预() {
         recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
     });
     let mw = GoalMiddleware::new(controller.clone(), None);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let mut output = AgentOutput::new("hook 拦截", 1);
     output.block_continue = Some("hook_stop".to_string());
 
@@ -404,7 +402,7 @@ async fn test_after_agent_terminal_重置_pending_rounds() {
     });
     let controller: Arc<dyn GoalController> = mock.clone();
     let mw = GoalMiddleware::new(controller, None);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     // 第一次：goal active，递增到 round 1
     let r1 = Middleware::after_agent(&mw, &mut state, &AgentOutput::new("回答1", 1))
@@ -450,7 +448,7 @@ async fn test_after_agent_active_goal_acknowledges_recovery() {
         recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
     });
     let mw = GoalMiddleware::new(mock.clone(), None);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     Middleware::after_agent(&mw, &mut state, &AgentOutput::new("恢复轮次完成", 1))
         .await
@@ -475,7 +473,7 @@ async fn test_after_agent_blocked_goal_does_not_acknowledge_recovery() {
         recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
     });
     let mw = GoalMiddleware::new(mock.clone(), None);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     Middleware::after_agent(&mw, &mut state, &AgentOutput::new("阻塞回复", 1))
         .await

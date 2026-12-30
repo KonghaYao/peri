@@ -7,7 +7,7 @@
 | 需求 | 使用的值 | 设计理由 |
 | --- | --- | --- |
 | 持久化或交换时间 | 墙钟 `SystemTime`，需要文本时格式化为带 UTC 偏移的 RFC 3339 | 可跨进程解释；校时会使值跳变 |
-| 给会话提示词提供日期 | 对一个给定墙钟值应用显式 `CalendarConvention`，得到 `CalendarDate` | 部署默认使用 HostLocal；会话冻结后沿用保存的日期，已提交 Full Compact 的整份刷新取刷新当天 |
+| 给会话提示词提供日期 | 对一个给定墙钟值应用显式 `CalendarConvention`，得到 `CalendarDate` | 部署默认使用 HostLocal；会话冻结后沿用保存的日期，异步摘要发布后的整份刷新取刷新当天 |
 | 计算经过时间或截止点 | 进程内单调 `Instant` 与 `Duration` | 适合 interval、sleep、timeout；不能保存到数据库用于跨实例比较 |
 
 同一时间戳可能对应多个事件。需要稳定顺序或身份的业务另持顺序键或 ID，例如 MQ 的时间加消息 ID。UUIDv7 仍由身份类型生成；[会话 Cron](34-session-cron.md) 的表达式和执行准入分别属于调度器与宿主。
@@ -18,6 +18,6 @@
 
 ## 验证边界
 
-以固定墙钟输入验证 UTC 跨日、显式时区约定和序列化。以受控 timer 验证立即完成、零预算、到期、竞争和外层取消。会话恢复时是否重用冻结日期、已提交 Full 后的刷新是否取刷新当天由会话边界验证，远端写超时是否暴露未知结果由资源层验证。[日历实现](../../peri-time/src/calendar.rs) · [定时器测试](../../peri-time/src/timer_test.rs) · [代码索引](../code-index/peri-time.md)
+以固定墙钟输入验证 UTC 跨日、显式时区约定和序列化。以受控 timer 验证立即完成、零预算、到期、竞争和外层取消。会话恢复时是否重用冻结日期、异步摘要发布后的刷新是否取刷新当天由会话边界验证，远端写超时是否暴露未知结果由资源层验证。[日历实现](../../peri-time/src/calendar.rs) · [定时器测试](../../peri-time/src/timer_test.rs) · [代码索引](../code-index/peri-time.md)
 
 [返回 20 工具发现与调用](20-tool-system.md) · [设计目录](README.md)

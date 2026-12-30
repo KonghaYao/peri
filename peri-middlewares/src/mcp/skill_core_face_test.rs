@@ -11,8 +11,8 @@
 //!    `core:{bare}`（含 frontmatter `aliases` 派生别名）；
 //! 2. [`core_projection_withdraws_when_skills_face_closed`]：位为真 ⇒
 //!    既有 `core:` 条目整体撤下，系统来源无带前缀路由；
-//! 3. [`before_agent_core_projection_follows_pool_context_skills_face_bit`]：管道级
-//!    （`McpMiddleware::before_agent` → `run_ensure_discovery`）从 pool 注入的上下文
+//! 3. [`before_reason_catalog_core_projection_follows_pool_context_skills_face_bit`]：管道级
+//!    （`McpMiddleware::before_reason_catalog` → `run_ensure_discovery`）从 pool 注入的上下文
 //!    一次读出该位并驱动同一差分（正例：路由随发现出现在面板；关闭：同批撤下）。
 //!
 //! 落点说明（STD-SIZE-001）：`skill_discovery_test.rs` 已超限（存量），本文件承载
@@ -201,12 +201,12 @@ fn core_projection_withdraws_when_skills_face_closed() {
     assert!(command_registry.resolve("/workspace:hello").is_none());
 }
 
-/// 管道级差分（生产挂点）：`before_agent` → `run_ensure_discovery` 从 pool 注入
+/// 管道级差分（生产挂点）：`before_reason_catalog` → `run_ensure_discovery` 从 pool 注入
 /// 的 `BuiltinInstanceContext` 一次读出该位——位为假时正例（路由随发现出现在
 /// 面板），位为真时同批撤下。两阶段用同一 registry / 命令注册表 / 句柄，只差
 /// pool 上下文的位，因此差分只可能来自该位。
 #[tokio::test]
-async fn before_agent_core_projection_follows_pool_context_skills_face_bit() {
+async fn before_reason_catalog_core_projection_follows_pool_context_skills_face_bit() {
     let registry = Arc::new(McpSkillRegistry::new());
     let command_registry = Arc::new(CommandRegistry::new());
     let handle = builtin_handle("workspace");
@@ -226,10 +226,10 @@ async fn before_agent_core_projection_follows_pool_context_skills_face_bit() {
     let open_mw = McpMiddleware::new(Arc::clone(&open_pool))
         .with_skill_discovery(Some(Arc::clone(&registry)), AgentCancellationToken::new())
         .with_command_registry(Some(Arc::clone(&command_registry)));
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    Middleware::before_agent(&open_mw, &mut state)
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    Middleware::before_reason_catalog(&open_mw, &mut state)
         .await
-        .expect("before_agent");
+        .expect("before_reason_catalog");
     assert!(
         command_registry.resolve("/core:hello").is_some(),
         "位为假：发现管线必须投影 core 裸名命令（正例）"
@@ -249,9 +249,9 @@ async fn before_agent_core_projection_follows_pool_context_skills_face_bit() {
     let closed_mw = McpMiddleware::new(Arc::clone(&closed_pool))
         .with_skill_discovery(Some(Arc::clone(&registry)), AgentCancellationToken::new())
         .with_command_registry(Some(Arc::clone(&command_registry)));
-    Middleware::before_agent(&closed_mw, &mut state)
+    Middleware::before_reason_catalog(&closed_mw, &mut state)
         .await
-        .expect("before_agent");
+        .expect("before_reason_catalog");
     assert!(
         command_registry.resolve("/core:hello").is_none(),
         "位为真：发现管线必须撤下 core 裸名命令（关闭差分）"

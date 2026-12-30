@@ -222,7 +222,7 @@ struct MessageStream {
     live_broadcast: bool,
 }
 
-/// Whether an append also moves the session's durable cursor/state.
+/// Durable append policy for the different item producers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProgressWrite {
     /// Mark the session `running` unconditionally: accepting input is progress
@@ -232,6 +232,8 @@ enum ProgressWrite {
     /// terminal must not rewrite `idle` back to `running`, which would strand
     /// the session in `in_progress` with no turn to close.
     WhileTurnOpen,
+    /// Same progress rule, with bounded redelivery of the frozen text batch.
+    Completion,
 }
 
 /// One item prepared for a batched append: payload already fitted to the item

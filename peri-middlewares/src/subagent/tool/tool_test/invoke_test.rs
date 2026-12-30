@@ -105,20 +105,17 @@ async fn test_subagent_type_fork_treated_as_fork_mode() {
     let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
     parent_messages.write().push(BaseMessage::human("Hello"));
 
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(vec![]),
-            None,
-            Arc::new(|_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(EchoLLM),
-                    "fixture-scripted",
-                )
-            }),
-            host.cwd.clone(),
-        )
-        .with_parent_messages(parent_messages),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(|_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(EchoLLM),
+                "fixture-scripted",
+            )
+        }),
+        host.cwd.clone(),
+    ));
 
     // subagent_type: "fork" should trigger fork mode, NOT try to load an agent named "fork"
     let result = host
@@ -345,7 +342,7 @@ async fn test_skill_preload_registered() {
                 messages
                     .iter()
                     .any(|message| message.content().contains("test task")),
-                "before_agent must run after Receive has appended the prompt"
+                "before_reason_catalog must run after Receive has appended the prompt"
             );
             *self.preload_count.lock().unwrap() = messages
                 .iter()

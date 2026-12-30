@@ -22,9 +22,7 @@ async fn successful_projection_then_partial_failure_preserves_last_good_and_repo
                 };
                 assert_eq!(params["sessionId"], "session-a");
                 let response = match (round, method.as_str()) {
-                    (0, "plugin/list") => Ok(
-                        json!({"hooks":[{"event":"PreToolUse","plugin_name":"first","command":"echo","matcher":null}],"plugins":[]}),
-                    ),
+                    (0, "plugin/list") => Ok(json!({"plugins":[]})),
                     (0, "mcp/list") => Ok(json!({"servers":[
                         {"name":"first","transport":"stdio","connectionStatus":"connected","oauthStatus":"none","toolsCount":1,"resourcesCount":1,"tools":[{"name":"search","description":"Find things"}],"resources":[{"uri":"agent://builtin/reviewer/agent.md","name":"reviewer","description":"Review code"}],"subscriptions":{"resources":["file:///a.md"],"toolsListChanged":true,"promptsListChanged":false,"resourcesListChanged":true},"version":"1.2.3","connectedAt":"2026-10-11T06:32:05Z","protocolVersion":"2026-07-28","url":"http://127.0.0.1:8080/mcp"},
                         {"name":"second","transport":"http","connectionStatus":"failed","oauthStatus":"none","toolsCount":0,"errorSummary":"connect error: Connection refused (os error 61)","url":"http://127.0.0.1:9/mcp"}
@@ -32,7 +30,7 @@ async fn successful_projection_then_partial_failure_preserves_last_good_and_repo
                     (0, "cron/list") => Ok(
                         json!({"jobs":[{"id":"job-a","expression":"*/5 * * * *","prompt":"scheduled","enabled":true,"next_fire":null}]}),
                     ),
-                    (1, "plugin/list") => Ok(json!({"hooks":"malformed"})),
+                    (1, "plugin/list") => Ok(json!({"plugins":"malformed"})),
                     (1, "mcp/list") => Ok(json!({"servers":[]})),
                     (1, "cron/list") => Err(AcpError::new(-32603, "unsupported cron")),
                     other => panic!("unexpected projection: {other:?}"),
@@ -46,7 +44,6 @@ async fn successful_projection_then_partial_failure_preserves_last_good_and_repo
     assert!(errors.plugin.is_none(), "首次采样 plugin/list 成功");
     assert!(errors.mcp.is_none(), "首次采样 mcp/list 成功");
     assert_eq!(services.cron.phase, super::CronProjectionPhase::Ready);
-    assert_eq!(services.hooks[0].event, "pretooluse");
     assert_eq!(services.mcp.connected, 1);
     assert_eq!(services.mcp_servers[0].version.as_deref(), Some("1.2.3"));
     assert_eq!(
@@ -108,7 +105,6 @@ async fn successful_projection_then_partial_failure_preserves_last_good_and_repo
     assert!(errors.mcp.is_none());
     assert_eq!(services.cron.phase, super::CronProjectionPhase::Stale);
     assert!(services.cron.error.is_some());
-    assert_eq!(services.hooks[0].plugin_name, "first");
     assert_eq!(services.cron.jobs[0].id, "job-a");
     assert!(services.mcp_servers.is_empty());
     assert_eq!(services.mcp.init_phase, McpInitPhase::Ready);
@@ -125,7 +121,7 @@ async fn first_read_failure_is_failed_not_empty_and_cron_failure_does_not_fail_o
                 panic!("expected projection request");
             };
             let response = match method.as_str() {
-                "plugin/list" => Ok(json!({"hooks":[],"plugins":[]})),
+                "plugin/list" => Ok(json!({"plugins":[]})),
                 "mcp/list" => Ok(json!({"servers":[]})),
                 "cron/list" => Err(AcpError::new(-32603, "cron read failed")),
                 other => panic!("unexpected projection: {other}"),
@@ -227,7 +223,7 @@ async fn plugin_projection_keeps_writable_scope_and_read_only_entries_distinct()
                             })
                         })
                         .collect::<Vec<_>>();
-                    json!({"plugins":plugins, "hooks":[]})
+                    json!({"plugins":plugins})
                 }
                 "mcp/list" => json!({"servers":[]}),
                 "cron/list" => json!({"jobs":[]}),
@@ -492,7 +488,7 @@ async fn capability_unsupported_is_unavailable_and_stops_periodic_retry() {
     let server_task = tokio::spawn(async move {
         while let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
             let response = match method.as_str() {
-                "plugin/list" => Ok(json!({"hooks":[],"plugins":[]})),
+                "plugin/list" => Ok(json!({"plugins":[]})),
                 "mcp/list" => Ok(json!({"servers":[]})),
                 "cron/list" => {
                     counter.fetch_add(1, Ordering::SeqCst);

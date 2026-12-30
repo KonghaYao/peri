@@ -130,24 +130,14 @@ fn test_register_builtins_resolves_builtin_commands() {
     let reg = CommandRegistry::new();
     super::register_builtins(&reg);
 
-    // 裸名（第一等级域条目登记裸名，alias_index）
-    let resolved = reg.resolve("/compact").expect("裸名 compact 应命中");
-    assert_eq!(resolved.entry.fullname, "core:compact");
-    assert_eq!(resolved.args, "");
-
-    // alias（命令实现声明，单一事实源）
-    let resolved = reg.resolve("/compress").expect("alias compress 应命中");
-    assert_eq!(resolved.entry.fullname, "core:compact");
-
-    // 全名（entries 直接键）
-    let resolved = reg.resolve("/core:compact").expect("全名应命中");
-    assert_eq!(resolved.entry.fullname, "core:compact");
-
-    // 带参数：词法切分由注册表 resolve 统一完成（不变式 3）
-    let resolved = reg
-        .resolve("/compact  hello ")
-        .expect("compact 带参数应命中");
-    assert_eq!(resolved.entry.fullname, "core:compact");
+    for command in ["/compact", "/compress", "/core:compact", "/compact  hello "] {
+        assert!(
+            reg.resolve(command).is_none(),
+            "manual compaction must not be registered"
+        );
+    }
+    let resolved = reg.resolve("/core:loop  hello ").unwrap();
+    assert_eq!(resolved.entry.fullname, "core:loop");
     assert_eq!(resolved.args, "hello");
 
     // 前缀不再匹配（设计 §55 裁决：模糊只留 UI 搜索层）
@@ -164,7 +154,7 @@ fn test_register_builtins_resolves_builtin_commands() {
         "core:rewind"
     );
     assert_eq!(reg.resolve("/loop").unwrap().entry.fullname, "core:loop");
-    assert_eq!(reg.snapshot().len(), 4, "内置命令共 4 条（含 loop）");
+    assert_eq!(reg.snapshot().len(), 3, "内置命令共 3 条（含 loop）");
 }
 
 // ── ClearCommand 测试 ─────────────────────────────────────────────────────
@@ -321,7 +311,7 @@ fn test_loop_resolve_hits_registry_entry() {
         Arc::strong_count(&resolved.entry.handler) >= 1,
         "占位 handler 必须挂载，保证路由确定性执行"
     );
-    // 注册表共 4 条（compact / clear / rewind / loop），
+    // 注册表共 3 条（clear / rewind / loop），
     // snapshot 断言在 test_register_builtins_resolves_builtin_commands 中保持。
 }
 

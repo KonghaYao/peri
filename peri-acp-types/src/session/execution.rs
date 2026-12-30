@@ -200,7 +200,7 @@ pub struct PromptResult {
     /// Auxiliary work triggered by completion must use this fact, not a user-input ticket ID.
     pub execution_binding: Option<crate::session::ExecutionBinding>,
     /// Canonical transcript snapshot captured after Agent persistence barrier.
-    /// 只含**有效**（未排除）条目：Full Compact 提交释放的 own 原文不在其中，
+    /// 只含**有效**（未排除）条目：异步压缩提交释放的 own 原文不在其中，
     /// 完整历史（含归档原文）只能从存储读取。
     pub persisted_payloads: Vec<crate::store::PersistedPayload>,
     /// 执行后的消息历史。
@@ -214,7 +214,7 @@ pub struct PromptResult {
     pub failure: Option<ExecutionFailure>,
     /// 没有可验证的 canonical snapshot，宿主必须移除热 session 并要求冷加载。
     pub persistence_inconsistent: bool,
-    /// 本轮是否发生 Full Compact 提交并替换了先前的可见历史。
+    /// 本轮是否发生异步压缩提交并替换了先前的可见历史。
     pub history_replaced_by_compaction: bool,
     /// 执行期间收集的 recall 项（供下一轮注入）。
     pub recall_items: Vec<String>,

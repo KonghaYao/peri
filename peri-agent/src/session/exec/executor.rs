@@ -4,9 +4,9 @@
 //! Provides [`run_session_loop`] which encapsulates the common agent execution
 //! pipeline shared by TUI and stdio through `TransportEventSink`.
 //!
-//! Compact 由 v2 `stages/compact.rs`（`run_react_loop` 在每轮开头调
-//! `compact_v2::run_compact`）统一处理，不再需要外层 loop + resubmit，
-//! 也不再经过 CompactMiddleware。
+//! Compact 阶段在每轮准备时核验待发布任务，按需调度新的后台摘要。
+//! 超窗请求由 `stages::compact::runtime` 在等待任务完成后重入，
+//! 重入时保留请求身份和已经使用的迭代预算。
 //!
 //! # 文件结构（EXECUTOR-SPLIT 选项 B + L5 迁出）
 //!
@@ -96,8 +96,6 @@ pub use prediction::{
 ///
 /// L5 契约化：事实源 `peri-acp-types::command::PromptStopReason`。
 pub use peri_acp_types::command::PromptStopReason;
-
-pub use session_executor::ContinuationRequest;
 
 /// Result of prompt execution.
 ///

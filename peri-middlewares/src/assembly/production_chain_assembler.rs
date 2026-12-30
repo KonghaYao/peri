@@ -2,12 +2,11 @@ use peri_acp_types::meta_harness::{AssemblyPlan, ExecutionProfile};
 use peri_agent::session::factory::AssemblyError;
 
 use super::{
-    default_requires_approval, hooks, mcp, preparation, prompt, AgentEventHandler, Arc,
-    AssemblyContext, AtMentionMiddleware, BaseMessage, BaseTool, ChainAssembly, ChainSlot,
-    DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
-    HumanInTheLoopMiddleware, ImageMiddleware, LangMiddleware, MiddlewareChain,
-    MiddlewareChainAssembler, PermissionMiddleware, PluginMiddleware, RwLock, SubAgentMiddleware,
-    SubAgentMiddlewarePort, TodoMiddleware, ToolSearchMiddleware,
+    default_requires_approval, mcp, preparation, prompt, AgentEventHandler, Arc, AssemblyContext,
+    AtMentionMiddleware, BaseTool, ChainAssembly, ChainSlot, DefaultSystemPromptMiddleware,
+    GitAttributionMiddleware, GoalMiddleware, HumanInTheLoopMiddleware, ImageMiddleware,
+    LangMiddleware, MiddlewareChain, MiddlewareChainAssembler, PermissionMiddleware,
+    SubAgentMiddleware, SubAgentMiddlewarePort, TodoMiddleware, ToolSearchMiddleware,
 };
 
 /// `SubAgentMiddleware` 链槽关闭键（A24 关闭集的 MetaHarness 键之一）。
@@ -17,12 +16,8 @@ use super::{
 /// 不在别处第三次写字面量。
 pub const SUB_AGENT_FACE_CLOSED_KEY: &str = ChainSlot::SubAgent.name();
 
-/// `PluginMiddleware` 链槽关闭键（M6 插件来源闭合位）。
-///
-/// **单一事实源**：链槽跳过判据（`ChainSlot::Plugin` 分支）、宿主装配的资源
-/// roots / 命令 / hooks / MCP 合并 / 继承面派生与插件来源准入
-/// （`plugin::PluginSourceAdmission`）都引用本常量，不在别处重复字面量。
-pub const PLUGIN_FACE_CLOSED_KEY: &str = ChainSlot::Plugin.name();
+/// 原有会话中插件来源关闭位仍限制注入，无独立中间件槽位。
+pub use peri_acp_types::meta_harness::PLUGIN_SOURCE_KEY as PLUGIN_FACE_CLOSED_KEY;
 
 /// 插件来源注入是否关闭（M6）：`PLUGIN_FACE_CLOSED_KEY ∈ disabled_middlewares`。
 ///
@@ -97,7 +92,6 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
             permission_mode,
             model_name,
             auxiliary_model,
-            plugin_loaded,
             event_handler,
             child_handler_factory,
             llm_factory,
@@ -107,7 +101,6 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
             agent_overrides,
             language,
             shared_tools,
-            hook_groups,
             ..
         } = ctx;
 
@@ -130,26 +123,7 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
         // MetaHarness：SubAgentMiddleware 关闭 → 关联构造联动置空
         // （parent_tools 不注入、subagent_mw 槽位 None、链上不注册——禁止半开
         // 状态，设计 §2.5"联动清理"）。
-        // 子 agent 生命周期 hook（SubagentStart/Stop）：唯一装配准入下按事件过滤，
-        // 经 HookDispatcher 分发（matcher/if/once/async/超时/取消/进程树 owner），
-        // 默认非阻断。空组保持空（不造半开接线）。
         let mut subagent: Option<SubAgentMiddleware> = if selected.contains(&ChainSlot::SubAgent) {
-            let subagent_lifecycle_hooks = if selected.contains(&ChainSlot::Hook) {
-                hook_groups
-                    .iter()
-                    .flatten()
-                    .filter(|hook| {
-                        matches!(
-                            hook.event,
-                            crate::hooks::types::HookEvent::SubagentStart
-                                | crate::hooks::types::HookEvent::SubagentStop
-                        )
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
             Some(
                 SubAgentMiddleware::new(
                     preparation::build_parent_tools(
@@ -165,9 +139,7 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 .with_permission_mode(Some(Arc::clone(permission_mode)))
                 .with_mcp_skills(ctx.mcp_skill_registry.clone())
                 .with_system_builder(system_builder.clone())
-                .with_cancel(cancel.clone())
-                .with_parent_messages(Arc::new(RwLock::new(Vec::<BaseMessage>::new())))
-                .with_registered_hooks(subagent_lifecycle_hooks),
+                .with_cancel(cancel.clone()),
             )
         } else {
             None
@@ -204,11 +176,6 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 // ── 第一组：上下文注入器（system prompt 段落 / agent 定义 / 插件 / skills） ──
                 ChainSlot::AgentsMd => {
                     prompt::add_agents_md(ctx, &mut chain);
-                }
-                // M6：关闭位与插件来源准入同一常量（`plugin_face_closed`），
-                // 装配面不再重复字面量。
-                ChainSlot::Plugin => {
-                    chain.add(Box::new(PluginMiddleware::new(plugin_loaded.clone())));
                 }
                 // 构造 SkillsMiddleware：collect_tools 提供统一 skill 协议
                 // （SkillTool(skill_name) + DiscoverSkillsTool）；旧 Skill(skill, args)
@@ -259,11 +226,6 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 // ── 第三组：Todo ──
                 ChainSlot::Todo => {
                     chain.add(Box::new(TodoMiddleware::new(todo_tx.clone())));
-                }
-                // ── 第四组：Hook 中间件（插件 hooks + 自定义 hooks） ──
-                // MetaHarness：Hook 关闭 → 全部 hook group 都不构造。
-                ChainSlot::Hook => {
-                    hooks::add_hooks(ctx, &mut chain, selected.contains(&ChainSlot::Permission));
                 }
                 // ── 第五组：Permission + AskUser(HITL) + SubAgent（条件中间件） ──
                 // PermissionMiddleware = 审批钩子（10_hitl 段落）；新

@@ -605,19 +605,37 @@ async fn cancel_persists_stopped_for_cascade_children() {
     let thread_id = harness.thread_id.clone();
     let child = "cascade-child".to_owned();
     harness.add_child(&thread_id, &child, &thread_id).await;
+    let independent = "independent-child".to_owned();
     harness
-        .cfg
-        .session_manager
-        .get_session_mut(&thread_id)
-        .expect("session runtime")
-        .active_agents
-        .insert(
-            child.clone(),
-            peri_acp_types::session::AgentRuntime::new(
-                child.clone(),
-                peri_acp_types::thread::CancelPolicy::Cascade,
-            ),
-        );
+        .add_child(&thread_id, &independent, &thread_id)
+        .await;
+    harness.set_working(&child).await;
+    harness.set_working(&independent).await;
+    let token = tokio_util::sync::CancellationToken::new();
+    harness
+        .sessions
+        .lock()
+        .await
+        .get_mut(&thread_id)
+        .unwrap()
+        .cancel_token = Some(token.clone());
+    {
+        use peri_acp_types::thread::CancelPolicy;
+        let mut parent = harness
+            .cfg
+            .session_manager
+            .get_session_mut(&thread_id)
+            .unwrap();
+        for (id, policy) in [
+            (&child, CancelPolicy::Cascade),
+            (&independent, CancelPolicy::Independent),
+        ] {
+            parent.active_agents.insert(
+                id.clone(),
+                peri_acp_types::session::AgentRuntime::new(id.clone(), policy),
+            );
+        }
+    }
 
     push_notification(
         &harness,
@@ -634,6 +652,12 @@ async fn cancel_persists_stopped_for_cascade_children() {
         stored_work_state(&harness, &child).await,
         WorkState::Stopped,
         "应受取消影响的 child 不得保留自动续跑资格"
+    );
+    assert!(token.is_cancelled());
+    assert_eq!(
+        stored_work_state(&harness, &independent).await,
+        WorkState::Working,
+        "当前 Loop 的 Stop 不影响独立任务"
     );
 }
 

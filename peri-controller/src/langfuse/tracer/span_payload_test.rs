@@ -209,7 +209,10 @@ async fn tracer_receives_host_attempt_id_and_metadata_uses_attempt_id_not_trace_
         attempt_id: host_attempt.clone(),
     };
     let mut t = LangfuseTracer::new_with_attempt_id(
-        session.clone(), template.session_id, host_attempt, template.config,
+        session.clone(),
+        template.session_id,
+        host_attempt,
+        template.config,
     );
     t.on_turn_start("test input");
     t.on_turn_error(peri_agent::agent::events_v2::AttemptErrorReason::LlmFailure);
@@ -250,13 +253,21 @@ async fn tracer_receives_host_attempt_id_and_metadata_uses_attempt_id_not_trace_
             .and_then(|metadata| metadata.get("error_schema_version")),
         Some(&serde_json::json!(3))
     );
-    let metadata = error_span.metadata.as_ref().expect("错误观测必须带 metadata");
+    let metadata = error_span
+        .metadata
+        .as_ref()
+        .expect("错误观测必须带 metadata");
     assert_eq!(metadata["attempt_id"], execution.attempt_id.as_str());
     assert_ne!(metadata["attempt_id"], execution.turn_id.to_string());
     assert_ne!(metadata["attempt_id"], "wire-request");
     assert_ne!(metadata["attempt_id"], t.trace_id.as_str());
     assert!(metadata.get(["turn", "id"].join("_")).is_none());
-    assert_eq!(uuid::Uuid::parse_str(&t.trace_id).unwrap().get_version_num(), 7);
+    assert_eq!(
+        uuid::Uuid::parse_str(&t.trace_id)
+            .unwrap()
+            .get_version_num(),
+        7
+    );
     assert!(!format!("{error_span:?}").contains("sentinel-secret"));
 }
 
@@ -297,11 +308,11 @@ async fn test_middleware_start_and_end() {
     t.on_turn_start("turn_1");
     t.on_middleware_start(
         "auth",
-        peri_agent::agent::events::MiddlewareHook::BeforeAgent,
+        peri_agent::agent::events::MiddlewareHook::BeforeInput,
     );
     let mw_handle = t.middleware.on_start(
         "auth",
-        peri_agent::agent::events::MiddlewareHook::BeforeAgent,
+        peri_agent::agent::events::MiddlewareHook::BeforeInput,
     );
     // 微小延迟确保 duration > 0（MiddlewareSpan 条件上报）
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;

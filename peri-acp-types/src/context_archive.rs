@@ -57,7 +57,7 @@ pub struct ArchiveRoot {
 }
 
 /// Merge ranges by canonical history order, including earlier anchors discovered by
-/// a later projection upgrade. Endpoints released by Full are an older prefix.
+/// a later projection upgrade. Legacy Full compaction released an older prefix.
 pub fn coalesce_archive_roots(
     roots: Vec<ArchiveRoot>,
     history_ids: &[MessageId],

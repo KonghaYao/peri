@@ -1,8 +1,8 @@
 //! 共享派发入口的线程互斥、取消与准入撤回。
 use super::{AcpError, AcpServerConfig, PromptOrigin, SharedSessions};
 use crate::host::dispatch_lock;
-use crate::host::work_state::{set_work_state_with_retry, settle_work_state_with_retry};
-use peri_acp_types::thread::{ThreadId, WorkState};
+use crate::host::work_state::{settle_work_state_with_retry, stop_work_with_retry};
+use peri_acp_types::thread::ThreadId;
 use std::sync::Arc;
 
 /// 同一会话内的短准备先结束，随后只尝试一次跨进程取锁。等待期间不持 sessions。
@@ -11,7 +11,6 @@ pub(super) async fn protect_dispatch(
     sessions: &SharedSessions,
     session_id: &str,
     origin: PromptOrigin,
-    epoch: Option<u64>,
 ) -> Result<(ThreadId, dispatch_lock::Guard), AcpError> {
     let thread = sessions
         .lock()
@@ -41,23 +40,8 @@ pub(super) async fn protect_dispatch(
             serde_json::json!({"reason": "dispatch_lock_unavailable", "sessionId": session_id}),
         ),
     };
-    match origin {
-        PromptOrigin::Continuation { recovery: true, .. } => {
-            super::mark_recovery_launch_failed(cfg, session_id);
-        }
-        PromptOrigin::Continuation {
-            mq_steering: false,
-            pending_result: false,
-            ..
-        } => {
-            // 归还 scheduler 消耗的一次性授权，不主动唤醒以免在忙锁上自旋。
-            if let Some(epoch) = epoch {
-                if let Some(state) = sessions.lock().await.get_mut(session_id) {
-                    super::continuation::restore_continuation_armed(state, epoch);
-                }
-            }
-        }
-        _ => {}
+    if matches!(origin, PromptOrigin::Continuation { recovery: true }) {
+        super::mark_recovery_launch_failed(cfg, session_id);
     }
     Err(error)
 }
@@ -107,7 +91,12 @@ pub(super) async fn withdraw_unstarted_work_intent(
 ) {
     let resources = cfg.session_manager.session_resources();
     let result = if stopped {
-        set_work_state_with_retry(resources, thread, WorkState::Stopped).await
+        let inputs = cfg
+            .session_manager
+            .get_session(session_id)
+            .map(|runtime| runtime.activation.inputs())
+            .unwrap_or_default();
+        stop_work_with_retry(resources, thread, &inputs).await
     } else {
         settle_work_state_with_retry(resources, thread)
             .await
@@ -131,6 +120,7 @@ pub(super) async fn withdraw_unstarted_work_intent(
 /// 只撤销 `admitted_cancel` 指定的令牌：令牌可能已被后续轮次替换，按身份比较
 /// 避免误清（#196 P2 复审）。
 pub(super) async fn rollback_turn_admission(
+    cfg: &AcpServerConfig,
     sessions: &SharedSessions,
     session_id: &str,
     is_continuation: bool,
@@ -140,6 +130,12 @@ pub(super) async fn rollback_turn_admission(
     if let Some(state) = sessions.get_mut(session_id) {
         if admitted_cancel.is_some_and(|token| state.cancel_token.as_ref() == Some(token)) {
             state.cancel_token = None;
+            // The listener may have observed B while the old token made
+            // scheduling impossible. Preserve only the failed input's block.
+            if let Some(runtime) = cfg.session_manager.get_session(session_id) {
+                runtime.activation.record_failed_attempt();
+                runtime.v2_message_queue.request_recheck();
+            }
         }
         if is_continuation {
             state.continuation_in_flight = false;

@@ -30,7 +30,7 @@ async fn search_config(tmp: &tempfile::TempDir) -> AcpServerConfig {
 fn write_search_catalog(cache: &Path, marketplace: &str, nested: bool) {
     let root = cache.join(marketplace);
     let manifest = if nested {
-        root.join(".claude-plugin/marketplace.json")
+        root.join(".peri-plugin/marketplace.json")
     } else {
         root.join("marketplace.json")
     };

@@ -24,6 +24,8 @@ pub fn goal_recovery_reason(error: &AgentError) -> Option<&'static str> {
         | AgentError::WorkBudgetExhausted { .. }
         | AgentError::NotAvailableWithoutTurn { .. }
         | AgentError::SerializationError(_)
+        | AgentError::CompactPending
+        | AgentError::CompactBlocked { .. }
         | AgentError::CompactNoLlm
         | AgentError::CompactSummaryBudgetInvalid { .. }
         | AgentError::CompactBudgetUnrecovered { .. }

@@ -587,6 +587,14 @@ impl SessionDataPort for RemoteSessionData {
         self.write_work_state(id, state).await
     }
 
+    async fn stop_work_for_inputs(
+        &self,
+        id: &ThreadId,
+        inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
+        self.stop_work_for_inputs_mq(id, inputs).await
+    }
+
     async fn try_begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {
         // 同一托管批持有 store 事务锁。在批内区分正常拒绝与异常零行，
         // 避免提交后恰好出现新授权，改变旧请求的判定。

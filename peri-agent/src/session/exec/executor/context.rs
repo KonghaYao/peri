@@ -10,7 +10,6 @@ use crate::agent::langfuse_bridge::LangfuseBridgeLike;
 use crate::session::exec::stage_builder::CachedLlmInstances;
 use crate::tools::ToolInvocationResolver;
 
-use crate::session::exec::executor::ContinuationRequest;
 use crate::session::exec::executor_helpers::CommandLookupFn;
 use crate::session::exec::executor_helpers::ForwarderLauncherFn;
 use crate::session::exec::executor_helpers::StageBuildFn;
@@ -45,7 +44,7 @@ impl FrozenRefresh {
     }
 }
 
-/// Full Compact 刷新成功后写入的热态快照句柄。
+/// 摘要发布且快照刷新成功后写入的热态快照句柄。
 ///
 /// 链、当前 turn 的 Session、宿主渲染闭包与 workflow 执行器共享同一句柄，
 /// 读取方只在首次刷新后切换到新快照；旧子线程持有自己的句柄不受影响。
@@ -71,7 +70,7 @@ impl LiveFrozenSnapshot {
     }
 }
 
-/// 两次 Full Compact 之间使用同一份会话快照。
+/// 两次异步压缩之间使用同一份会话快照。
 ///
 /// # v2 迁移
 ///
@@ -279,12 +278,9 @@ pub struct SessionContext {
     pub user_input_mailbox: Option<Arc<crate::session::user_input_mailbox::UserInputMailbox>>,
     /// 会话级后台结果处理责任 owner（ACP 宿主跨 prompt 注入；None 时由本次执行
     /// 建立本地 owner，保证无宿主路径也有等价语义）。
-    pub async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
     /// 会话级后台异步摘要任务（ACP 宿主跨 prompt 注入；None 时本次执行新建本地 owner）。
     pub pending_compact: Option<Arc<crate::agent::stages::compact::PendingCompact>>,
     /// Host-owned runtime consumption evidence; never serialized or restored.
-    pub compact_exposure:
-        Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
     pub cancel: AgentCancellationToken,
     pub broker: Arc<dyn UserInteractionBroker>,
     pub permission_mode: Arc<peri_acp_types::permission::SharedPermissionMode>,
@@ -300,7 +296,6 @@ pub struct SessionContext {
     // ── middleware: middleware chain resources ─────────────────────────────
     pub plugin_skill_roots: Vec<peri_acp_types::skills::SkillRoot>,
     pub plugin_loaded: Vec<peri_acp_types::plugin::LoadedPlugin>,
-    pub hook_groups: Vec<Vec<peri_acp_types::hooks::RegisteredHook>>,
     pub cron_scheduler: Option<Arc<dyn peri_acp_types::cron::CronSchedulerPort>>,
     pub mcp_pool: Option<Arc<dyn peri_acp_types::ports::McpPoolPort>>,
     pub session_mcp_catalog: Option<Arc<dyn peri_acp_types::ports::SessionMcpCatalogPort>>,
@@ -339,17 +334,6 @@ pub struct SessionContext {
     pub request_id: Option<String>,
 
     // ── transport: transport-aware flags ───────────────────────────────────
-    pub allow_await_wake: bool,
-
-    /// 内部 continuation 通知通道（ACP server session-scoped scheduler 注入）。
-    ///
-    /// `on_bg_complete` 闭包在 `router.route_bg_result` 之后发送
-    /// [`ContinuationRequest`]；server 的 scheduler 原子 take 被取消 prompt
-    /// 的标记后，通过同一 session execution path 执行一次 AsyncContinuation，
-    /// 让父 agent 消费已 route 到 SessionInbox 的 deferred callback。
-    /// None = 无 continuation 消费方（stdio / print mode）。
-    pub continuation_notify: Option<tokio::sync::mpsc::UnboundedSender<ContinuationRequest>>,
-
     /// 防御性 frozen 构建器（turn.frozen=None 时的回落；ACP 宿主渲染面
     /// 构造——生产不可达，print mode 已走 session/new 构建，None 时回落
     /// 最小 FrozenSessionData）。
@@ -444,10 +428,6 @@ impl Debug for SessionContext {
                 "user_input_mailbox_present",
                 &self.user_input_mailbox.is_some(),
             )
-            .field(
-                "async_result_mailbox_present",
-                &self.async_result_mailbox.is_some(),
-            )
             .field("pending_compact_present", &self.pending_compact.is_some())
             .field("session_access_present", &self.session_access.is_some())
             .field(
@@ -457,7 +437,6 @@ impl Debug for SessionContext {
             .field("thread_id_present", &self.thread_id.is_some())
             .field("plugin_skill_roots_len", &self.plugin_skill_roots.len())
             .field("plugin_loaded_len", &self.plugin_loaded.len())
-            .field("hook_groups_len", &self.hook_groups.len())
             .field("cron_scheduler_present", &self.cron_scheduler.is_some())
             .field("mcp_pool_present", &self.mcp_pool.is_some())
             .field(
@@ -469,11 +448,6 @@ impl Debug for SessionContext {
                 &self.session_start_source.is_some(),
             )
             .field("request_id_present", &self.request_id.is_some())
-            .field("allow_await_wake", &self.allow_await_wake)
-            .field(
-                "continuation_notify_present",
-                &self.continuation_notify.is_some(),
-            )
             .field(
                 "frozen_fallback_builder_present",
                 &self.frozen_fallback_builder.is_some(),

@@ -91,62 +91,33 @@ async fn remote_enqueue_dropped_batch_is_not_accepted() {
     assert_eq!(super::work_state(&fixture, &thread).await, WorkState::Idle);
 }
 
-/// Existing 路径的提升失败必须 fail-closed：返回可重试错误，调用方用同一 ID 重试后变
-/// `working`，不把「已接纳、意图未落地」伪装成成功。
+/// 既有事实不能让 Stop 失效，首次接纳的 B 不受迟到的旧 Stop 影响。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn remote_enqueue_existing_promotion_failure_returns_error_then_retry_promotes() {
+async fn remote_work_is_scoped_to_the_admitted_input() {
     let fixture = super::fixture().await;
     let thread = super::thread("mq-thread");
     let id = MessageId::new();
-    fixture
-        .data
-        .set_work_state(&thread, WorkState::Idle)
+    let store = &fixture.data;
+    store
+        .mq_enqueue(&thread, super::input(id, "A"))
         .await
         .unwrap();
-    fixture
-        .data
-        .mq_enqueue(&thread, super::input(id, "wake"))
+    store.stop_work_for_inputs(&thread, &[id]).await.unwrap();
+    let replay = store
+        .mq_enqueue(&thread, super::input(id, "A"))
         .await
         .unwrap();
-    fixture
-        .data
-        .set_work_state(&thread, WorkState::Idle)
-        .await
-        .unwrap();
-    fixture
-        .data
-        .inject_faults(FaultPlan {
-            drop_before_send: Some("work_state_promote".to_owned()),
-            ..Default::default()
-        })
-        .await;
-
-    let error = fixture
-        .data
-        .mq_enqueue(&thread, super::input(id, "wake"))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error.kind(),
-            SessionResourceErrorKind::PersistenceUncertain { .. }
-        ),
-        "提升失败必须是可重试错误，而不是接纳成功: {error:?}"
-    );
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
-        super::mq_rows(&fixture, &thread).await,
-        1,
-        "同 ID 不产生第二行"
+        super::work_state(&fixture, &thread).await,
+        WorkState::Stopped
     );
-    assert_eq!(super::work_state(&fixture, &thread).await, WorkState::Idle);
-
-    let retry = fixture
-        .data
-        .mq_enqueue(&thread, super::input(id, "wake"))
+    store
+        .mq_enqueue(&thread, super::input(MessageId::new(), "B"))
         .await
         .unwrap();
-    assert_eq!(retry.disposition, MqEnqueueDisposition::Existing);
+    store.stop_work_for_inputs(&thread, &[id]).await.unwrap();
     assert_eq!(
         super::work_state(&fixture, &thread).await,
         WorkState::Working
@@ -304,7 +275,7 @@ async fn remote_finalize_unknown_reply_is_retryable() {
     );
 }
 
-/// 结算维护接收方工作意图：EnsureProcessing 提升、passive 不提升、stopped 不解除。
+/// 结算维护接收方工作意图：新到独立结果可在 Stop 后重新取得资格，passive 不提升。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn remote_finalize_maintains_receiver_work_intent() {
@@ -356,13 +327,13 @@ async fn remote_finalize_maintains_receiver_work_intent() {
             AgentStatus::Done,
             WorkState::Idle,
             &target,
-            super::terminal_input(MessageId::new(), "stopped stays"),
+            super::terminal_input(MessageId::new(), "fresh delivery after stop"),
         )
         .await
         .unwrap();
     assert_eq!(
         super::work_state(&fixture, &target).await,
-        WorkState::Stopped
+        WorkState::Working
     );
 }
 
@@ -563,7 +534,7 @@ async fn remote_finalize_target_equals_child_keeps_work_state() {
     );
 }
 
-/// 同 ID 结果已落地：重复结算（甚至状态与正文不同）必须成功 no-op，不改写任何事实。
+/// 同 ID 结果已落地：冲突需要明确报告，不改写任何事实。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn remote_finalize_is_idempotent_once_landed() {
@@ -598,8 +569,11 @@ async fn remote_finalize_is_idempotent_once_landed() {
             super::terminal_input(id, "panic B"),
         )
         .await
-        .unwrap();
-    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
+        .unwrap_err();
+    assert!(matches!(
+        replay.kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
     assert_eq!(
         super::terminal_facts(&fixture, &child).await,
         ("done".to_owned(), "idle".to_owned()),

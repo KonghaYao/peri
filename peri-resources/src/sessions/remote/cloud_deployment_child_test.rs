@@ -550,6 +550,7 @@ fn remap_for_fork(payloads: &[PersistedPayload]) -> Vec<PersistedPayload> {
                 tool_calls,
                 ..
             }) => PersistedPayload::Message(BaseMessage::Ai {
+                used_inputs: Vec::new(),
                 id: MessageId::new(),
                 content: content.clone(),
                 tool_calls: tool_calls.clone(),

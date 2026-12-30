@@ -1,7 +1,6 @@
 use super::{
-    async_trait, fmt, AgentCancellationToken, AgentEventHandler, AgentId, Arc, BaseMessage,
-    BaseTool, Debug, Formatter, InvocationArgs, McpAgentRegistry, RegisteredHook, RwLock,
-    SubagentHost, TOOL_AGENT,
+    async_trait, fmt, AgentCancellationToken, AgentEventHandler, AgentId, Arc, BaseTool, Debug,
+    Formatter, InvocationArgs, McpAgentRegistry, RwLock, SubagentHost, TOOL_AGENT,
 };
 
 /// SubAgentTool - implements the `Agent` tool, allowing LLM to delegate sub-tasks to specialized sub-agents
@@ -34,18 +33,6 @@ pub struct SubAgentTool {
     pub(crate) system_builder: Option<peri_agent::session::factory::SystemPromptBuilder>,
     /// Optional cancellation token for interrupting sub-agent execution
     pub(crate) cancel: Option<AgentCancellationToken>,
-    /// Shared reference to parent agent message snapshot (used by Fork path)
-    pub(crate) parent_messages: Option<Arc<RwLock<Vec<BaseMessage>>>>,
-    /// 子 agent 生命周期 hook（SubagentStart/SubagentStop；构造 lifecycle 闭包用）
-    pub(crate) registered_hooks: Arc<Vec<RegisteredHook>>,
-    /// 生命周期 hook 分发器（懒建，由父 middleware 共享给每次目录重绑的工具）。
-    ///
-    /// [TRAP] 不能按 spawn 新建：`once:true` 的 SubagentStart/Stop 依赖共享
-    /// [`OnceTracker`](crate::hooks::once_tracker::OnceTracker)，每次 spawn 新建
-    /// dispatcher 会让 once 随每个子 agent 重新触发。独立构造的工具持有自己的 cell。
-    /// `None` = registered_hooks 为空。
-    pub(crate) lifecycle_dispatcher:
-        Arc<std::sync::OnceLock<Option<Arc<crate::hooks::dispatcher::HookDispatcher>>>>,
     /// Per-child event handler factory
     #[allow(clippy::type_complexity)]
     pub(crate) child_handler_factory:

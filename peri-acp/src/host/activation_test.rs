@@ -254,6 +254,7 @@ impl ActivationHarness {
             any.downcast::<peri_agent::agent::async_tasks::TaskManager>()
                 .expect("activation harness requires the peri-agent task manager")
         };
+        let active = concrete.active_count();
         concrete
             .settle_completed_awaited(
                 &ticket,
@@ -278,7 +279,11 @@ impl ActivationHarness {
             )
             .await
             .unwrap();
-        assert_eq!(concrete.active_count(), 0);
+        assert_eq!(
+            concrete.active_count() + 1,
+            active,
+            "结算只应移除本次完成的任务"
+        );
     }
 }
 
@@ -358,20 +363,6 @@ async fn late_child_result_restarts_completed_host_run_and_commits_result() {
             crate::host::PromptOrigin::User, None, &prompt_sessions, &prompt_locks, &prompt_transport, &prompt_cfg, &prompt_sender,
         ).await.unwrap()
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !harness
-            .cfg
-            .session_manager
-            .is_idle_suspended(&harness.session_id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("main run must enter its bounded wait while child is active");
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(121)).await;
-    tokio::time::resume();
     let response = tokio::time::timeout(Duration::from_secs(10), prompt)
         .await
         .unwrap()
@@ -458,7 +449,7 @@ async fn listener_rechecks_existing_work_and_does_not_activate_info() {
     .await
     .unwrap()
     .unwrap();
-    assert!(request.mq_steering);
+    assert!(!request.recovery);
     harness
         .cfg
         .session_manager
@@ -484,9 +475,6 @@ async fn empty_queued_continuation_does_not_block_the_next_child_result() {
     harness.complete_child("first-child").await;
     let request = crate::session::executor::ContinuationRequest {
         session_id: harness.session_id.clone(),
-        kind: BgTaskKind::Agent,
-        mq_steering: true,
-        pending_result: false,
         recovery: false,
     };
     let epoch = {
@@ -502,11 +490,7 @@ async fn empty_queued_continuation_does_not_block_the_next_child_result() {
         json!({"sessionId": harness.session_id, "message": {"role": "user", "content": []}});
     let empty = crate::host::dispatch_prompt_turn(
         params.clone(),
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(epoch),
         &harness.sessions,
         &harness.locks,
@@ -528,11 +512,7 @@ async fn empty_queued_continuation_does_not_block_the_next_child_result() {
     assert_eq!(next_epoch, Some(epoch), "空跑不能永久占用下一次续跑准入");
     let response = crate::host::dispatch_prompt_turn(
         params,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         next_epoch,
         &harness.sessions,
         &harness.locks,
@@ -552,7 +532,7 @@ async fn empty_queued_continuation_does_not_block_the_next_child_result() {
 
 #[tokio::test]
 #[serial]
-async fn cancellation_allows_one_child_continuation_but_never_restarts_cancelled_continuation() {
+async fn new_result_after_cancelled_continuation_still_activates() {
     let mut harness = ActivationHarness::new().await;
     harness
         .cfg
@@ -583,7 +563,7 @@ async fn cancellation_allows_one_child_continuation_but_never_restarts_cancelled
     .await
     .unwrap()
     .unwrap();
-    assert!(!request.mq_steering);
+    assert!(!request.recovery);
     let queue = harness
         .cfg
         .session_manager
@@ -610,8 +590,15 @@ async fn cancellation_allows_one_child_continuation_but_never_restarts_cancelled
         state.cancel_token = None;
     }
     harness.complete_child("after-continuation-stop").await;
-    tokio::task::yield_now().await;
-    assert!(harness.receiver.as_mut().unwrap().try_recv().is_err());
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        harness.receiver.as_mut().unwrap().recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(next.session_id, harness.session_id);
+    assert!(!next.recovery);
     assert!(queue
         .has_pending_defer(&MessageSource::SubAgentComplete)
         .await
@@ -692,7 +679,7 @@ async fn activation_query_error_is_retried_until_the_reminder_is_processed() {
     .await
     .expect("listener 必须在故障恢复后重查")
     .unwrap();
-    assert!(request.mq_steering, "Workflow 提醒必须作为 MQ 工作被处理");
+    assert!(!request.recovery, "Workflow 提醒必须作为 MQ 工作被处理");
     assert_eq!(
         queue
             .query(peri_acp_types::session::MqFilter::default())

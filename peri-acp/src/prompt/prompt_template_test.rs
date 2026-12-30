@@ -883,7 +883,7 @@ async fn test_declaration_segment_is_single_source_and_05_has_no_tool_entries() 
         "05 不应残留 Read 手写条目（全量迁移完成）"
     );
 
-    // 经真实装配面收集声明段：ToolSearchMiddleware.before_agent →
+    // 经真实装配面收集声明段：ToolSearchMiddleware.before_reason_catalog →
     // prompt_contribution()（与 stage_builder 步骤 8 同数据源）
     let mut shared = BTreeMap::new();
     shared.insert(
@@ -894,8 +894,8 @@ async fn test_declaration_segment_is_single_source_and_05_has_no_tool_entries() 
         Arc::new(ToolSearchIndex::new()),
         Arc::new(RwLock::new(shared)),
     );
-    let mut state = peri_agent::agent::state::AgentState::new("/tmp");
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = peri_agent::agent::state::TestAgentState::new("/tmp");
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let contribution = Middleware::prompt_contribution(&mw).unwrap();
     assert!(

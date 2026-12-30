@@ -158,7 +158,7 @@ fn test_build_middleware_meta_harness_default_empty_unchanged() {
 
 // ─── frozen 数据传递测试 ──────────────────────────────────────────────────
 
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use tempfile::TempDir;
 
 /// 验证：传入 frozen CLAUDE.md 内容时，SubAgent 中间件链的 AgentsMdMiddleware
@@ -182,7 +182,7 @@ async fn test_subagent_中间件链_注入_frozen_claude_md() {
 
     // Act: 构造中间件链，模拟 SubAgent spawn
     let middlewares = crate::subagent::tool::build_subagent_middlewares(config);
-    let _state = AgentState::new(&cwd);
+    let _state = TestAgentState::new(&cwd);
 
     // 找到 AgentsMdMiddleware（v2 通过 prompt_contribution 声明贡献，不再 prepend_message）
     let agents_md = middlewares
@@ -211,13 +211,13 @@ async fn test_subagent_中间件链_无_frozen_回退磁盘() {
 
     let config = SubAgentMiddlewareConfig::for_fork(&cwd);
     let middlewares = crate::subagent::tool::build_subagent_middlewares(config);
-    let mut state = AgentState::new(&cwd);
+    let mut state = TestAgentState::new(&cwd);
 
     let agents_md = middlewares
         .iter()
         .find(|m| m.name() == "AgentsMdMiddleware")
         .unwrap();
-    agents_md.before_agent(&mut state).await.unwrap();
+    agents_md.before_reason_catalog(&mut state).await.unwrap();
 
     // Assert: 没有 CLAUDE.md 时，不注入任何 System 消息
     assert!(

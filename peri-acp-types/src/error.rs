@@ -154,33 +154,44 @@ pub enum AgentError {
     #[error("Interrupted by user")]
     Interrupted,
 
-    #[error("Full Compact requires LLM instance")]
+    /// Internal hand-off. Never reported as a terminal error.
+    #[error("request yielded for asynchronous compaction")]
+    CompactPending,
+
+    #[error("Context requires {input_tokens} input tokens, but only {available} are available. {reason} Original history was retained. Reduce the input or choose a larger context window.")]
+    CompactBlocked {
+        input_tokens: u64,
+        available: u64,
+        reason: &'static str,
+    },
+
+    #[error("Async Compact requires LLM instance")]
     CompactNoLlm,
 
-    #[error("Full Compact has no usable summary budget: {reason}")]
+    #[error("Async Compact has no usable summary budget: {reason}")]
     CompactSummaryBudgetInvalid { reason: &'static str },
 
-    #[error("Full Compact failed: summary response did not complete")]
+    #[error("Async Compact failed: summary response did not complete")]
     CompactIncompleteResponse { stop_reason: peri_model::StopReason },
 
     /// 摘要恢复有界预算耗尽：已有次数与最后一次未完成的原因。
     ///
     /// 原始历史未被替换；本轮 Compact 未完成。调用方据此显式结束本轮，
     /// 不得当作已压缩或已自动恢复。
-    #[error("Full Compact summary recovery exhausted after {attempts} summary requests ({last_reason}). The original history is unchanged and this turn stopped before another model request.")]
+    #[error("Async Compact summary recovery exhausted after {attempts} summary requests ({last_reason}). The original history is unchanged and this turn stopped before another model request.")]
     CompactRecoveryExhausted {
         attempts: u32,
         last_reason: SummaryRecoveryReason,
     },
 
-    #[error("Full Compact failed after {attempts} attempts while context usage is {context_tokens}/{context_window} tokens. The turn was stopped before another model request; retry or change the compact model.")]
+    #[error("Async Compact failed after {attempts} attempts while context usage is {context_tokens}/{context_window} tokens. The turn was stopped before another model request; retry or change the compact model.")]
     CompactRetriesExhausted {
         attempts: u32,
         context_tokens: u64,
         context_window: u32,
     },
 
-    #[error("Full Compact did not restore the context budget after {full_attempts} attempts for the same work ({input_tokens}/{context_window} input tokens). Reduce retained instructions or use a larger context window.")]
+    #[error("Async Compact did not restore the context budget after {full_attempts} attempts for the same work ({input_tokens}/{context_window} input tokens). Reduce retained instructions or use a larger context window.")]
     CompactBudgetUnrecovered {
         input_tokens: u32,
         context_window: u32,
@@ -573,6 +584,8 @@ impl AgentError {
             Self::NotAvailableWithoutTurn { .. } => "not_available_without_turn",
             Self::SerializationError(_) => "serialization",
             Self::Interrupted => "interrupted",
+            Self::CompactPending => "compact_pending",
+            Self::CompactBlocked { .. } => "compact_blocked",
             Self::CompactNoLlm => "compact_no_llm",
             Self::CompactSummaryBudgetInvalid { .. } => "compact_summary_budget_invalid",
             Self::CompactIncompleteResponse { .. } => "compact_incomplete_response",
@@ -609,13 +622,13 @@ impl AgentError {
     pub fn user_facing_message(&self) -> String {
         match self {
             Self::CompactIncompleteResponse { stop_reason } => {
-                format!("Full Compact failed: the summary did not complete ({stop_reason:?}). Retry or change the compact model.")
+                format!("Async Compact failed: the summary did not complete ({stop_reason:?}). Retry or change the compact model.")
             }
             Self::CompactRecoveryExhausted {
                 attempts,
                 last_reason,
             } => format!(
-                "Full Compact left the original history unchanged after {attempts} summary attempts ({last_reason}). This turn stopped before another model request; no background retry is running. Retry, or change the compact model."
+                "Async Compact left the original history unchanged after {attempts} summary attempts ({last_reason}). This turn stopped before another model request; no background retry is running. Retry, or change the compact model."
             ),
             Self::Other(error) => format!("{error:#}"),
             Self::StreamRecoveryExhausted { attempts, source } => {

@@ -11,24 +11,25 @@ use crate::plugin::types::InstalledPlugins;
 pub async fn uninstall_plugin(
     plugin_id: &str,
     scope: crate::plugin::types::InstallScope,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     project_dir: Option<&Path>,
 ) -> Result<(), InstallerError> {
-    super::enabled_plugins_settings_path(scope, claude_dir, project_dir)?;
+    super::enabled_plugins_settings_path(scope, plugin_dir_root, project_dir)?;
     let project_dir = if scope == crate::plugin::types::InstallScope::User {
         None
     } else {
         project_dir
     };
-    let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
-    let _lock = install::lock_installations(claude_dir).await?;
+    let plugins_path = plugin_dir_root
+        .join("plugins")
+        .join("installed_plugins.json");
+    let _lock = install::lock_installations(plugin_dir_root).await?;
     let mut installed = config::load_installed_plugins(Some(&plugins_path))?;
 
     let entry = super::installation_for_mutation(&installed, plugin_id, scope, project_dir)?;
 
     let install_path = entry.install_path.clone();
     let scope = entry.scope;
-    let is_external = entry.origin.is_external();
 
     let is_last_scope = !installed.plugins.iter().any(|p| {
         p.id == plugin_id
@@ -44,28 +45,27 @@ pub async fn uninstall_plugin(
     });
     config::save_installed_plugins(&installed, Some(&plugins_path))?;
 
-    super::remove_from_enabled_plugins(plugin_id, &scope, claude_dir, project_dir)?;
+    super::remove_from_enabled_plugins(plugin_id, &scope, plugin_dir_root, project_dir)?;
 
     if is_last_scope {
-        // 仅 Peri 安装的插件才执行文件清理；外部插件跳过
-        if !is_external {
-            let sanitized_id = super::sanitize_plugin_id(plugin_id);
-            let data_dir = claude_dir.join("plugins").join("data").join(&sanitized_id);
-            if data_dir.exists() {
-                tokio::fs::remove_dir_all(&data_dir).await.ok();
-            }
+        let sanitized_id = super::sanitize_plugin_id(plugin_id);
+        let data_dir = plugin_dir_root
+            .join("plugins")
+            .join("data")
+            .join(&sanitized_id);
+        if data_dir.exists() {
+            tokio::fs::remove_dir_all(&data_dir).await.ok();
+        }
 
-            if scope == crate::plugin::types::InstallScope::User {
-                remove_plugin_options(plugin_id, claude_dir)?;
-            }
+        if scope == crate::plugin::types::InstallScope::User {
+            remove_plugin_options(plugin_id, plugin_dir_root)?;
         }
     }
 
-    if !is_external
-        && !installed
-            .plugins
-            .iter()
-            .any(|p| p.install_path == install_path)
+    if !installed
+        .plugins
+        .iter()
+        .any(|p| p.install_path == install_path)
     {
         if let Err(error) = mark_orphaned(&install_path) {
             tracing::warn!(path = %install_path.display(), %error, "plugin cache could not be marked for cleanup");
@@ -85,9 +85,9 @@ pub(super) fn mark_orphaned(install_path: &Path) -> Result<(), InstallerError> {
     Ok(())
 }
 
-/// 从 settings.json 删除插件配置选项
-fn remove_plugin_options(plugin_id: &str, claude_dir: &Path) -> Result<(), InstallerError> {
-    let settings_path = claude_dir.join("settings.json");
+/// 从 plugin-settings.json 删除插件配置选项
+fn remove_plugin_options(plugin_id: &str, plugin_dir_root: &Path) -> Result<(), InstallerError> {
+    let settings_path = plugin_dir_root.join("plugin-settings.json");
     if !settings_path.exists() {
         return Ok(());
     }
@@ -110,9 +110,9 @@ fn remove_plugin_options(plugin_id: &str, claude_dir: &Path) -> Result<(), Insta
 pub async fn check_updates(
     installed: &InstalledPlugins,
     marketplace_cache_dir: &Path,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
 ) -> Vec<PluginUpdateInfo> {
-    let registry = claude_dir.join("plugins/known_marketplaces.json");
+    let registry = plugin_dir_root.join("plugins/known_marketplaces.json");
     let mut manifest_cache: HashMap<String, crate::plugin::types::MarketplaceManifest> =
         HashMap::new();
     let mut result = Vec::new();
@@ -153,16 +153,18 @@ pub async fn check_updates(
 }
 
 /// 清理孤儿插件版本（超过 7 天未使用）
-pub async fn cleanup_orphaned_plugins(claude_dir: &Path) -> Result<usize, InstallerError> {
+pub async fn cleanup_orphaned_plugins(plugin_dir_root: &Path) -> Result<usize, InstallerError> {
     const CLEANUP_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 天
 
-    let cache_dir = claude_dir.join("plugins").join("cache");
+    let cache_dir = plugin_dir_root.join("plugins").join("cache");
     if !cache_dir.exists() {
         return Ok(0);
     }
 
     let installed = config::load_installed_plugins(Some(
-        &claude_dir.join("plugins").join("installed_plugins.json"),
+        &plugin_dir_root
+            .join("plugins")
+            .join("installed_plugins.json"),
     ))?;
     let installed_paths: std::collections::HashSet<PathBuf> = installed
         .plugins

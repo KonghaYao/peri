@@ -39,7 +39,7 @@ async fn route_prediction_requests(harness: &mut ActivationHarness) {
         .create_async().await;
 }
 
-fn dispatch(
+pub(super) fn dispatch(
     harness: &ActivationHarness,
     origin: crate::host::PromptOrigin,
     epoch: Option<u64>,
@@ -91,11 +91,7 @@ async fn user_input_between_continuation_validation_and_commit_revokes_old_turn(
     let gate = crate::host::prompt_dispatch::admission_gate::install(&harness.session_id);
     let continuation = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
@@ -155,11 +151,7 @@ async fn revoke_before_commit(closing: bool) {
     let gate = crate::host::prompt_dispatch::admission_gate::install(&harness.session_id);
     let continuation = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
@@ -249,11 +241,7 @@ async fn stop_after_eligibility_queries_blocks_model_execution() {
     ));
     let continuation = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
@@ -338,11 +326,7 @@ async fn new_prompt_after_eligibility_queries_supersedes_continuation() {
     ));
     let continuation = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
@@ -422,11 +406,7 @@ async fn continuation_after_eligibility_queries_still_dispatches() {
     ));
     let continuation = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
@@ -477,11 +457,7 @@ async fn stop_after_atomic_admission_cancels_registered_token_before_model_start
     ));
     let continuation = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
@@ -492,15 +468,18 @@ async fn stop_after_atomic_admission_cancels_registered_token_before_model_start
         let state = &sessions[&harness.session_id];
         assert!(state.continuation_in_flight);
         let token = state.cancel_token.clone().unwrap();
-        assert!(crate::host::notify::handle_notification(
-            "session/cancel",
-            &json!({"sessionId": harness.session_id}),
-            &mut sessions,
-            &harness.cfg
-        )
-        .await
-        .continuation
-        .is_none());
+        assert!(
+            crate::host::notify::handle_notification(
+                "session/cancel",
+                &json!({"sessionId": harness.session_id}),
+                &mut sessions,
+                &harness.cfg
+            )
+            .await
+            .stop_targets
+            .len()
+                == 1
+        );
         token
     };
     assert!(token.is_cancelled());
@@ -515,7 +494,6 @@ async fn stop_after_atomic_admission_cancels_registered_token_before_model_start
     let sessions = harness.sessions.lock().await;
     let state = &sessions[&harness.session_id];
     assert!(!state.continuation_in_flight);
-    assert!(!state.continuation_armed);
     assert!(state.cancel_token.is_none());
     drop(sessions);
     harness
@@ -554,11 +532,7 @@ async fn user_input_after_atomic_admission_waits_for_the_committed_turn() {
     ));
     let continuation = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
@@ -699,11 +673,7 @@ async fn continuation_does_not_trigger_prediction() {
     harness.complete_child("pending-child").await;
     let result = dispatch(
         &harness,
-        crate::host::PromptOrigin::Continuation {
-            mq_steering: true,
-            pending_result: false,
-            recovery: false,
-        },
+        crate::host::PromptOrigin::Continuation { recovery: false },
         Some(0),
     );
     let result = tokio::time::timeout(Duration::from_secs(15), result)

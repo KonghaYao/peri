@@ -1,9 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use peri_acp_types::session::{MessageQueue, MessageSource};
-use peri_acp_types::tasks::BgTaskKind;
-use peri_agent::session::async_result_mailbox::AsyncResultMailbox;
+use peri_acp_types::session::MessageQueue;
 use tokio::sync::mpsc;
 
 use super::{task_scope, AcpServerConfig, SessionState, SharedSessions};
@@ -66,7 +64,6 @@ pub(super) struct PendingState {
     pub closing: bool,
     pub cancel_active: bool,
     pub continuation_in_flight: bool,
-    pub continuation_armed: bool,
 }
 
 impl PendingState {
@@ -75,7 +72,6 @@ impl PendingState {
             closing: state.closing,
             cancel_active: state.cancel_token.is_some(),
             continuation_in_flight: state.continuation_in_flight,
-            continuation_armed: state.continuation_armed,
         }
     }
 }
@@ -92,47 +88,18 @@ pub(super) async fn pending_request(
     state: &PendingState,
     queue: &MessageQueue,
     activation: &SessionActivation,
-    mailbox: &AsyncResultMailbox,
 ) -> PendingRequest {
     if state.closing || state.cancel_active || state.continuation_in_flight {
         return PendingRequest::Idle;
     }
-    let activation_decision = match activation.can_activate(queue).await {
-        Ok(true) => Some(true),
-        Ok(false) if state.continuation_armed => {
-            match queue
-                .has_pending_defer(&MessageSource::SubAgentComplete)
-                .await
-            {
-                Ok(true) => Some(false),
-                Ok(false) => None,
-                Err(error) => return PendingRequest::Retry(error.to_string()),
-            }
-        }
-        Ok(false) => None,
-        Err(error) => return PendingRequest::Retry(error.to_string()),
-    };
-    if let Some(mq_steering) = activation_decision {
-        return PendingRequest::Ready(ContinuationRequest {
+    match activation.can_activate(queue).await {
+        Ok(true) => PendingRequest::Ready(ContinuationRequest {
             session_id: session_id.to_owned(),
-            kind: BgTaskKind::Agent,
-            mq_steering,
-            pending_result: false,
             recovery: false,
-        });
+        }),
+        Ok(false) => PendingRequest::Idle,
+        Err(error) => PendingRequest::Retry(error.to_string()),
     }
-    if activation.can_activate_result(mailbox) {
-        // 通知已出队并写入历史，但主模型尚未处理：即使队列没有新工作，也构成
-        // 一次允许的自动尝试。Blocked / Suspended 不在候选内。
-        return PendingRequest::Ready(ContinuationRequest {
-            session_id: session_id.to_owned(),
-            kind: BgTaskKind::Agent,
-            mq_steering: false,
-            pending_result: true,
-            recovery: false,
-        });
-    }
-    PendingRequest::Idle
 }
 
 pub(super) fn ensure_listener(
@@ -140,6 +107,27 @@ pub(super) fn ensure_listener(
     sessions: &SharedSessions,
     cfg: &AcpServerConfig,
     sender: &mpsc::UnboundedSender<ContinuationRequest>,
+) -> Result<(), AcpError> {
+    start_listener(session_id, sessions, cfg, sender, false)
+}
+
+/// A resumed idle session can own a live child without owning a Loop. Listen
+/// for the first new grant without interpreting a stopped queue as new work.
+pub(super) fn observe_resumed(
+    session_id: &str,
+    sessions: &SharedSessions,
+    cfg: &AcpServerConfig,
+    sender: &mpsc::UnboundedSender<ContinuationRequest>,
+) -> Result<(), AcpError> {
+    start_listener(session_id, sessions, cfg, sender, true)
+}
+
+fn start_listener(
+    session_id: &str,
+    sessions: &SharedSessions,
+    cfg: &AcpServerConfig,
+    sender: &mpsc::UnboundedSender<ContinuationRequest>,
+    mut dormant: bool,
 ) -> Result<(), AcpError> {
     let runtime = cfg
         .session_manager
@@ -151,10 +139,8 @@ pub(super) fn ensure_listener(
     }
     let queue = runtime.v2_message_queue.clone();
     let cancellation = runtime.cancel_token.clone();
-    let mailbox = Arc::clone(&runtime.async_result_mailbox);
     drop(runtime);
     let mut wake = queue.subscribe_wake();
-    let mut result_changed = mailbox.subscribe_state();
     let shutdown = cfg.host_task_spawner.shutdown_token();
     let manager = cfg.session_manager.clone();
     let sessions = Arc::clone(sessions);
@@ -171,7 +157,6 @@ pub(super) fn ensure_listener(
                     return;
                 }
                 wake.borrow_and_update();
-                result_changed.borrow_and_update();
                 let pending = {
                     let sessions = tokio::select! {
                         biased;
@@ -190,15 +175,36 @@ pub(super) fn ensure_listener(
                     }
                     PendingState::from_state(state)
                 };
-                match pending_request(
-                    &session_id,
-                    &pending,
-                    &queue,
-                    &listener_activation,
-                    &mailbox,
-                )
-                .await
-                {
+                let mut lookup_failure = None;
+                if dormant {
+                    if listener_activation.is_allowed() || listener_activation.user_stopped() {
+                        dormant = false;
+                    } else {
+                        match manager
+                            .session_resources()
+                            .load_session_meta(queue.thread_id())
+                            .await
+                        {
+                            Ok(meta)
+                                if !meta.agent_status.is_terminal()
+                                    && meta.work_state
+                                        == peri_acp_types::thread::WorkState::Working =>
+                            {
+                                listener_activation.try_allow();
+                                dormant = false;
+                            }
+                            Ok(_) => {}
+                            Err(error) => lookup_failure = Some(error.to_string()),
+                        }
+                    }
+                }
+                let request = match lookup_failure {
+                    Some(error) => PendingRequest::Retry(error),
+                    None => {
+                        pending_request(&session_id, &pending, &queue, &listener_activation).await
+                    }
+                };
+                match request {
                     PendingRequest::Ready(request) => {
                         retry_delay = ACTIVATION_RETRY_INITIAL;
                         if sender.send(request).is_err() {
@@ -234,9 +240,6 @@ pub(super) fn ensure_listener(
                     _ = cancellation.cancelled() => return,
                     _ = shutdown.cancelled() => return,
                     changed = wake.changed() => {
-                        if changed.is_err() { return; }
-                    }
-                    changed = result_changed.changed() => {
                         if changed.is_err() { return; }
                     }
                 }
@@ -277,44 +280,4 @@ pub(super) async fn mq_allowed_checked(
         .can_activate(&queue)
         .await
         .map_err(|error| error.to_string())
-}
-
-/// mq steering 的放行判定（可失败形态）：正常激活之外，Host 注入且仍在队列里的
-/// 恢复提醒也必须能推进——失败水位记录的是「尝试开始时的 MQ 水位」，一个在 Receive
-/// 之前就失败的尝试会把刚注入的提醒误算成已处理。提醒仍在队列是队列事实，epoch 与
-/// Stop 判定不变，因此这里只补回「已进入但尚未接管」的提醒，不放宽 superseded 保护。
-///
-/// `Err` 表示查询无法回答，不等于明确拒绝；调用方必须保留重查责任。
-pub(super) async fn mq_steering_allowed_checked(
-    cfg: &AcpServerConfig,
-    session_id: &str,
-) -> Result<bool, String> {
-    if mq_allowed_checked(cfg, session_id).await? {
-        return Ok(true);
-    }
-    let Some(runtime) = cfg.session_manager.get_session(session_id) else {
-        return Ok(false);
-    };
-    if runtime.cancel_token.is_cancelled() || !runtime.activation.is_allowed() {
-        return Ok(false);
-    }
-    let queue = runtime.v2_message_queue.clone();
-    drop(runtime);
-    queue
-        .has_pending_defer(&MessageSource::SessionRecovery)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-/// Ready 结果是否仍允许自动尝试（Stop 抑制与失败水位在 owner 内统一判定）。
-pub(super) async fn result_allowed(cfg: &AcpServerConfig, session_id: &str) -> bool {
-    let Some(runtime) = cfg.session_manager.get_session(session_id) else {
-        return false;
-    };
-    if runtime.cancel_token.is_cancelled() {
-        return false;
-    }
-    runtime
-        .activation
-        .can_activate_result(&runtime.async_result_mailbox)
 }

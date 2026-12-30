@@ -9,7 +9,6 @@
 //! 便利性或局部需求重排——修改本文件的期望序列必须先同步修改蓝本。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,8 +18,6 @@ use peri_acp_types::workflow::{AgentRunParams, AgentRunResult};
 use peri_agent::agent::async_tasks::TaskManager;
 use peri_agent::agent::events::AgentEventHandler;
 use peri_agent::agent::events::ExecutorEvent;
-use peri_agent::agent::react::ToolCall;
-use peri_agent::agent::state::AgentState;
 use peri_agent::agent::workflow::WorkflowAgentContext;
 use peri_agent::agent::AgentCancellationToken;
 use peri_agent::goal::GoalController;
@@ -29,7 +26,6 @@ use peri_agent::interaction::InteractionContext;
 use peri_agent::interaction::InteractionResponse;
 use peri_agent::interaction::TrustedInteractionOwner;
 use peri_agent::interaction::UserInteractionBroker;
-use peri_agent::middleware::chain::MiddlewareChain;
 use peri_agent::session::factory;
 use peri_agent::session::factory::production_blueprint;
 use peri_agent::session::factory::{AssemblyError, ChainSlot, MiddlewareChainAssembler};
@@ -46,9 +42,6 @@ use crate::assembly::AssemblyContext;
 use crate::assembly::OnBgCompleteFn;
 use crate::assembly::ProductionChainAssembler;
 use crate::assembly::SystemPromptBuilder;
-use crate::hooks::HookEvent;
-use crate::hooks::HookType;
-use crate::hooks::RegisteredHook;
 use crate::mcp::McpClientHandle;
 use crate::mcp::McpClientPool;
 use crate::permission::PermissionMode;
@@ -285,7 +278,6 @@ fn base_context() -> AssemblyContext {
         preload_skills: Vec::new(),
         plugin_skill_roots: Vec::new(),
         plugin_loaded: Vec::new(),
-        hook_groups: Vec::new(),
         session_start_source: None,
         mcp_skill_registry: None,
         command_registry: None,
@@ -336,106 +328,6 @@ fn skills_face_closed_suppresses_automatic_preload_but_keeps_explicit_list() {
     ctx.preload_skills.push("declared-skill".to_string());
     let names = assemble_names(&ctx);
     assert!(names.iter().any(|name| name == "SkillPreloadMiddleware"));
-}
-
-fn make_hook() -> RegisteredHook {
-    RegisteredHook {
-        hook: HookType::Command {
-            command: "echo hi".to_string(),
-            shell: None,
-            timeout: None,
-            status_message: None,
-            once: false,
-            async_run: false,
-            async_rewake: false,
-            matcher: None,
-            condition: None,
-        },
-        event: HookEvent::PreToolUse,
-        matcher: None,
-        plugin_name: "test-plugin".to_string(),
-        plugin_id: "test-plugin-id".to_string(),
-        plugin_source: None,
-        plugin_root: PathBuf::from("/tmp/test-plugin"),
-        plugin_data_dir: PathBuf::from("/tmp/test-plugin-data"),
-        plugin_options: Default::default(),
-    }
-}
-
-/// 生产装配（而非直接构造 HookMiddleware）必须把会话 ID 注入 command hook 的 stdin。
-#[cfg(unix)]
-#[tokio::test]
-async fn production_assembly_passes_session_id_to_command_hook_stdin() {
-    let directory = tempfile::tempdir().unwrap();
-    let output = directory.path().join("stdin.json");
-    let mut hook = make_hook();
-    if let HookType::Command { command, .. } = &mut hook.hook {
-        *command = r#"cat > "$CLAUDE_PLUGIN_OPTION_OUT""#.to_string();
-    }
-    hook.plugin_options.insert(
-        "out".to_string(),
-        serde_json::json!(output.to_str().unwrap()),
-    );
-
-    let mut ctx = base_context();
-    ctx.cwd = directory.path().to_string_lossy().into_owned();
-    ctx.hook_groups = vec![vec![hook]];
-
-    let mut chain = MiddlewareChain::new();
-    super::hooks::add_hooks(&ctx, &mut chain, false);
-    chain
-        .run_before_tool(
-            &mut AgentState::new(ctx.cwd.clone()),
-            ToolCall::new("call", "Bash", serde_json::json!({"command":"test"})),
-        )
-        .await
-        .expect("session_id 注入不应改变 hook 的放行结果");
-
-    let written = std::fs::read_to_string(&output).expect("hook 应把 stdin 写入文件");
-    let input: serde_json::Value = serde_json::from_str(&written).unwrap();
-    assert_eq!(input["session_id"], "session-contract-test");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn hook_ask_requires_broker_when_permission_is_omitted_from_blueprint() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut hook = make_hook();
-    if let HookType::Command { command, .. } = &mut hook.hook {
-        *command = r#"echo '{"hook_specific_output":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#
-            .to_owned();
-    }
-    let mut ctx = base_context();
-    ctx.cwd = directory.path().to_string_lossy().into_owned();
-    ctx.hook_groups = vec![vec![hook]];
-
-    let assembly = ProductionChainAssembler
-        .assemble(&[ChainSlot::Hook], &ctx)
-        .expect("hook-only blueprint");
-    let mut state = AgentState::new(ctx.cwd.clone()).with_turn_identity(
-        &ctx.session_id,
-        peri_acp_types::session::ExecutionBinding {
-            turn_id: peri_acp_types::session::TurnId::new(),
-            attempt_id: peri_acp_types::identity::AttemptId::new(),
-        },
-    );
-    let result = assembly
-        .chain
-        .run_before_tool(
-            &mut state,
-            ToolCall::new("call", "Bash", serde_json::json!({"command": "test"})),
-        )
-        .await;
-    assert!(
-        matches!(
-            result,
-            Err(peri_agent::error::AgentError::ToolRejected {
-                cause: peri_acp_types::error::ToolRejectionCause::UserRejected,
-                ..
-            })
-        ),
-        "hook must honor the broker's rejection: {result:?}"
-    );
 }
 
 /// deployment pool：两个 builtin 实例（`web` / `artifact`）的假「已连接」handle，
@@ -609,14 +501,12 @@ fn slot_middleware_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::DefaultSystemPrompt => "DefaultSystemPromptMiddleware",
         ChainSlot::Lang => "LangMiddleware",
         ChainSlot::AgentsMd => "AgentsMdMiddleware",
-        ChainSlot::Plugin => "PluginMiddleware",
         ChainSlot::Skills => "SkillsMiddleware",
         ChainSlot::SkillPreload => "SkillPreloadMiddleware",
         ChainSlot::AtMention => "AtMentionMiddleware",
         ChainSlot::Image => "ImageMiddleware",
         ChainSlot::GitAttribution => "GitAttributionMiddleware",
         ChainSlot::Todo => "TodoMiddleware",
-        ChainSlot::Hook => "HookMiddleware",
         ChainSlot::Permission => "PermissionMiddleware",
         ChainSlot::AskUser => "HumanInTheLoopMiddleware",
         ChainSlot::SubAgent => "SubAgentMiddleware",
@@ -630,8 +520,6 @@ fn slot_middleware_name(slot: &ChainSlot) -> &'static str {
 mod baseline;
 #[path = "assembly_test_meta.rs"]
 mod meta;
-#[path = "assembly_once_scope_test.rs"]
-mod once_scope;
 #[path = "assembly_test_sections.rs"]
 mod sections;
 #[path = "assembly_test_workflow.rs"]
@@ -812,16 +700,20 @@ fn duplicate_blueprint_slot_is_rejected_before_ports_or_construction() {
     let mut ctx = base_context();
     ctx.tool_search_index = Arc::new(ForeignToolSearch);
     ctx.meta_harness_disabled
-        .insert(ChainSlot::Hook.name().to_owned());
+        .insert(ChainSlot::Permission.name().to_owned());
 
     let result = ProductionChainAssembler.assemble(
-        &[ChainSlot::ToolSearch, ChainSlot::Hook, ChainSlot::Hook],
+        &[
+            ChainSlot::ToolSearch,
+            ChainSlot::Permission,
+            ChainSlot::Permission,
+        ],
         &ctx,
     );
     assert!(matches!(
         result,
         Err(AssemblyError::DuplicateSlot {
-            slot: ChainSlot::Hook
+            slot: ChainSlot::Permission
         })
     ));
 }

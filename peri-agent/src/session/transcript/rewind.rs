@@ -57,15 +57,21 @@ impl MessageTranscript {
                         return Err(error.into());
                     }
                 }
-                // The store reconciles against complete canonical metadata, including catalogs
-                // that Full has released from memory. Read their resulting flags, not a hot subset.
-                let snapshot = store.load_session_snapshot(&thread_id).await?;
-                let updates = retained
-                    .iter()
-                    .map(|(id, _, _)| (*id, snapshot.flags.get(id).cloned().unwrap_or_default()))
-                    .collect();
+                // A later publication may have displaced originals from the
+                // hot view. Its removal restores those bodies and invalidates
+                // the previous order. Reload before marking the commit known.
+                let snapshot = store.load_active_snapshot(&thread_id).await?;
+                self.staged = None;
+                self.entries.truncate(self.ancestor_len);
+                self.id_index.retain(|_, index| *index < self.ancestor_len);
+                self.flags.retain(|id, _| self.id_index.contains_key(id));
+                for payload in snapshot.payloads {
+                    self.push_loaded_payload(payload);
+                }
+                self.flags.extend(snapshot.flags);
+                self.bump_view_revision();
                 self.compaction_commit_state.restore(previous);
-                updates
+                return Ok(());
             }
             (None, None) => history::rewind_projection_updates(&retained, &[]),
             _ => return Err(anyhow!("rewind persistence handles are incomplete")),

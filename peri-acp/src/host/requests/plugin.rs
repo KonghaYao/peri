@@ -34,7 +34,7 @@ use crate::transport::types::AcpError;
 fn refresh_plugin_command_entries(
     cfg: &AcpServerConfig,
     session_id: &str,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     session_cwd: Option<&str>,
 ) {
     let Some(command_registry) = cfg.session_manager.command_registry_for(session_id) else {
@@ -66,7 +66,7 @@ fn refresh_plugin_command_entries(
         // 无 session 上下文（session_cwd = None）时仅用户级 enabledPlugins。
         match cfg
             .plugin_manager
-            .enabled_plugin_commands(claude_dir, session_cwd.map(Path::new))
+            .enabled_plugin_commands(plugin_dir_root, session_cwd.map(Path::new))
         {
             Ok(commands) => commands,
             Err(e) => {
@@ -111,7 +111,7 @@ pub(super) async fn handle_install(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let claude_dir = cfg.plugin_manager.claude_home();
+    let plugin_dir_root = cfg.plugin_manager.plugin_home();
     let cache_dir = cfg.plugin_manager.cache_dir();
 
     let caps = cfg.session_manager.get_caps(session_id);
@@ -124,7 +124,7 @@ pub(super) async fn handle_install(
             marketplace,
             scope,
             &cache_dir,
-            &claude_dir,
+            &plugin_dir_root,
             project_dir,
         )
         .await
@@ -144,7 +144,7 @@ pub(super) async fn handle_install(
                 transport.as_ref(),
                 session_id,
                 &cfg.plugin_manager.snapshot(
-                    &claude_dir,
+                    &plugin_dir_root,
                     sessions.get(session_id).map(|state| Path::new(&state.cwd)),
                 ),
                 &caps,
@@ -159,7 +159,7 @@ pub(super) async fn handle_install(
             refresh_plugin_command_entries(
                 cfg,
                 session_id,
-                &claude_dir,
+                &plugin_dir_root,
                 sessions.get(session_id).map(|s| s.cwd.as_str()),
             );
             Ok(serde_json::json!({ "success": true, "plugin": installed.id }))
@@ -231,14 +231,14 @@ pub(super) async fn handle_uninstall(
         .unwrap_or("");
 
     let scope = parse_scope(request_scope(params)?)?;
-    let claude_dir = cfg.plugin_manager.claude_home();
+    let plugin_dir_root = cfg.plugin_manager.plugin_home();
 
     let caps = cfg.session_manager.get_caps(session_id);
     let project_dir = mutation_project_dir(scope, session_id, sessions)?;
 
     match cfg
         .plugin_manager
-        .uninstall(plugin_id, scope, &claude_dir, project_dir)
+        .uninstall(plugin_id, scope, &plugin_dir_root, project_dir)
         .await
     {
         Ok(()) => {
@@ -256,7 +256,7 @@ pub(super) async fn handle_uninstall(
                 transport.as_ref(),
                 session_id,
                 &cfg.plugin_manager.snapshot(
-                    &claude_dir,
+                    &plugin_dir_root,
                     sessions.get(session_id).map(|state| Path::new(&state.cwd)),
                 ),
                 &caps,
@@ -271,7 +271,7 @@ pub(super) async fn handle_uninstall(
             refresh_plugin_command_entries(
                 cfg,
                 session_id,
-                &claude_dir,
+                &plugin_dir_root,
                 sessions.get(session_id).map(|s| s.cwd.as_str()),
             );
             Ok(serde_json::json!({ "success": true }))
@@ -314,12 +314,12 @@ pub(super) async fn handle_toggle(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let claude_dir = cfg.plugin_manager.claude_home();
+    let plugin_dir_root = cfg.plugin_manager.plugin_home();
     let project_dir = toggle_project_dir(scope, session_id, sessions)?;
 
-    let result = cfg
-        .plugin_manager
-        .set_enabled(plugin_id, scope, &claude_dir, project_dir, enable);
+    let result =
+        cfg.plugin_manager
+            .set_enabled(plugin_id, scope, &plugin_dir_root, project_dir, enable);
 
     let caps = cfg.session_manager.get_caps(session_id);
 
@@ -340,7 +340,7 @@ pub(super) async fn handle_toggle(
                 transport.as_ref(),
                 session_id,
                 &cfg.plugin_manager.snapshot(
-                    &claude_dir,
+                    &plugin_dir_root,
                     sessions.get(session_id).map(|state| Path::new(&state.cwd)),
                 ),
                 &caps,
@@ -469,7 +469,7 @@ pub(super) async fn handle_update(
         .unwrap_or("");
 
     let scope = parse_scope(request_scope(params)?)?;
-    let claude_dir = cfg.plugin_manager.claude_home();
+    let plugin_dir_root = cfg.plugin_manager.plugin_home();
     let cache_dir = cfg.plugin_manager.cache_dir();
 
     let caps = cfg.session_manager.get_caps(session_id);
@@ -477,7 +477,7 @@ pub(super) async fn handle_update(
 
     match cfg
         .plugin_manager
-        .update(plugin_id, scope, &cache_dir, &claude_dir, project_dir)
+        .update(plugin_id, scope, &cache_dir, &plugin_dir_root, project_dir)
         .await
     {
         Ok(updated) => {
@@ -495,7 +495,7 @@ pub(super) async fn handle_update(
                 transport.as_ref(),
                 session_id,
                 &cfg.plugin_manager.snapshot(
-                    &claude_dir,
+                    &plugin_dir_root,
                     sessions.get(session_id).map(|state| Path::new(&state.cwd)),
                 ),
                 &caps,
@@ -692,13 +692,13 @@ fn search_marketplace_plugins(
 
 /// Session-local display projection; excludes MCP credentials and plugin option values.
 pub(super) fn handle_session_snapshot(cfg: &AcpServerConfig) -> Result<Value, AcpError> {
-    let claude_dir = cfg.plugin_manager.claude_home();
-    let snapshot = cfg.plugin_manager.snapshot(&claude_dir, None);
+    let plugin_dir_root = cfg.plugin_manager.plugin_home();
+    let snapshot = cfg.plugin_manager.snapshot(&plugin_dir_root, None);
     let plugins = cfg
         .plugin_loaded
         .iter()
         .map(|plugin| {
-            let scope = cfg.plugin_manager.installation_scope(&claude_dir, plugin);
+            let scope = cfg.plugin_manager.installation_scope(&plugin_dir_root, plugin);
             let (install_scope, management_error) = match scope {
                 Ok(Some(scope)) => (Some(format!("{scope:?}").to_lowercase()), None),
                 Ok(None) => (None, Some("plugin source has no writable installation record".to_string())),
@@ -724,14 +724,5 @@ pub(super) fn handle_session_snapshot(cfg: &AcpServerConfig) -> Result<Value, Ac
             })
         })
         .collect::<Vec<_>>();
-    let hooks = cfg.hook_groups.iter().flatten().map(|hook| {
-        let command = match &hook.hook {
-            peri_acp_types::hooks::HookType::Command { command, .. } => command.clone(),
-            peri_acp_types::hooks::HookType::Prompt { .. } => "[prompt hook]".into(),
-            peri_acp_types::hooks::HookType::Http { .. } => "[HTTP hook]".into(),
-            peri_acp_types::hooks::HookType::Agent { .. } => "[agent hook]".into(),
-        };
-        serde_json::json!({"event": hook.event, "plugin_name": hook.plugin_name, "command": command, "matcher": hook.matcher})
-    }).collect::<Vec<_>>();
-    Ok(serde_json::json!({"plugins": plugins, "hooks": hooks}))
+    Ok(serde_json::json!({"plugins": plugins}))
 }

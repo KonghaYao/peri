@@ -8,24 +8,6 @@ use super::{
     PromptStopReason, SessionContext, SpawnPumpRequest, TurnInput,
 };
 
-/// bg 完成 → ACP server continuation scheduler 的通知请求。
-///
-/// 由 executor 的 `on_bg_complete` 闭包在 [`AsyncRouter::route_bg_result`] 之后发送：
-/// 先确保 deferred callback 已写入 SessionInbox，再通知 scheduler。
-/// scheduler 按 session 原子 take `session/cancel` 置位的标记后运行一次内部
-/// AsyncContinuation（见 peri-tui/src/acp_server/continuation.rs）。
-#[derive(Debug, Clone)]
-pub struct ContinuationRequest {
-    pub session_id: String,
-    pub kind: BgTaskKind,
-    /// loop 自然结束后队列仍有 steering/bg Defer 待消费（不依赖 cancel armed）。
-    pub mq_steering: bool,
-    /// 已规范提交但尚未被主模型响应覆盖的后台结果构成的工作来源。
-    pub pending_result: bool,
-    /// 由恢复启动门发出的 continuation：只有这类请求的早失败会反馈给恢复协调器。
-    pub recovery: bool,
-}
-
 /// keepgoing 判定：内容按 block 判空（`MessageContent::is_empty`）。
 ///
 /// 这是 TUI keepgoing 按钮 ↔ ACP ↔ agent stages 的**跨层共享判定**：
@@ -343,15 +325,13 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
         task_manager: &task_manager_for_cmd,
         goal_controller: goal_controller_for_cmd,
         mcp_pool: ctx.mcp_pool.clone(),
-        frozen_refresh: frozen.as_ref().and_then(|data| data.refresh.clone()),
-        async_result_mailbox: ctx.async_result_mailbox.clone(),
         command_lookup,
         compact_config_loader,
     })
     .await
     {
         InterceptOutcome::Handled(result) => {
-            // 立即命令若提交了新历史（/compact、/clear、slash /rewind），旧前缀的
+            // 立即命令若提交了新历史（/clear、slash /rewind），旧前缀的
             // 后台摘要不能再发布；错误路径返回原历史，不触发失效。
             let original_messages = history_payloads
                 .iter()

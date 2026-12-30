@@ -104,13 +104,13 @@ pub async fn build_app_and_acp(
 
     // 加载已启用插件数据
     {
-        let claude_dir = peri_middlewares::plugin::claude_home();
+        let claude_dir = peri_middlewares::plugin::plugin_home();
         app.services.plugin_data = Some(peri_middlewares::plugin::load_enabled_plugins_aggregated(
             &claude_dir,
             Some(std::path::Path::new(&app.services.cwd)),
         ));
         // (S13c-4b) plugin_commands + plugin_skills 注入已随 command/ 删除——
-        // 插件技能/命令注册由 ACP server 侧 SkillsMiddleware + PluginMiddleware + HookMiddleware 负责。
+        // 插件技能/命令注册由 ACP server 侧 SkillsMiddleware 和会话命令目录负责。
 
         // E2: 启动时清理孤儿插件文件
         let claude_dir_clone = claude_dir.clone();
@@ -184,7 +184,7 @@ async fn attach_acp_with_transport_route(
                     permission_mode: app.services.permission_mode.clone(),
                     // M-TUI 收口：middlewares 具体实现（CronScheduler / McpClientPool /
                     // ToolSearchIndex / SkillsProvider / PluginManager /
-                    // SettingsHooksLoader / 插件聚合数据）由 ACP Host 装配面内部构造
+                    // 插件聚合数据）由 ACP Host 装配面内部构造
                     // （peri_acp::host::assemble）；TUI 只提供协议面输入（§0 依赖方向）。
                     session_resources: app.services.session_resources.clone(),
                     workspace_id: None,

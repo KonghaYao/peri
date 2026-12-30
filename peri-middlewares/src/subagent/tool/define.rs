@@ -6,13 +6,11 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use peri_acp_types::identity::AgentId;
 use peri_agent::agent::events::AgentEventHandler;
-use peri_agent::messages::BaseMessage;
 use peri_agent::session::subagent::SubagentHost;
 use peri_agent::tools::BaseTool;
 use tokio_util::sync::CancellationToken as AgentCancellationToken;
 
 use super::invocation::InvocationArgs;
-use crate::hooks::types::RegisteredHook;
 use crate::mcp::McpAgentRegistry;
 use crate::tool_search::core_tools::TOOL_AGENT;
 

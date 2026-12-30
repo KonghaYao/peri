@@ -4,15 +4,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::continuation;
 use crate::dispatch::commands;
 use crate::dispatch::config_update;
-use crate::session::executor::ContinuationRequest;
 use agent_client_protocol_schema::v2::SessionUpdate;
 use peri_acp_types::command::command_route::RouteEntry;
 use peri_acp_types::command_registry::CommandRegistry;
-use peri_acp_types::session::MessageSource;
-use peri_acp_types::tasks::BgTaskKind;
 use peri_acp_types::thread::ThreadId;
 use peri_acp_types::PeriCaps;
 use serde_json::Value;
@@ -24,17 +20,37 @@ use crate::provider::LlmProvider;
 // ── Notification dispatch ────────────────────────────────────────────────────
 
 /// 通知处理后交给调用方的后续动作。
-///
-/// `session/cancel` 需要两类**锁外**副作用：race 兜底的 continuation 补发，以及用户
-/// Stop 的停止意图落库。通知路径自身不写库——持久化由调用方在释放 sessions 锁后完成。
 #[derive(Default)]
 pub(crate) struct NotificationOutcome {
-    /// 需要在锁外补发一次 continuation（`session/cancel` race 兜底）。
-    pub(crate) continuation: Option<ContinuationRequest>,
-    /// 本次取消实际影响的 thread（本会话与 cascade children），需要写 `stopped`。
-    pub(crate) stop_targets: Vec<ThreadId>,
+    /// 本次取消实际影响的 thread 和对应的工作身份。
+    pub(crate) stop_targets: Vec<StopTarget>,
     /// 模型配置变化后旧占用快照失效的 thread，需要写 `NULL`（设计 §2.2）。
     pub(crate) context_usage_invalidations: Vec<ThreadId>,
+}
+
+/// 持久化前用相同的准入快照核对本轮归属，防止迟到的 Stop 撤销下一轮。
+pub(crate) struct StopTarget {
+    pub(crate) thread: ThreadId,
+    scope: Option<StopScope>,
+}
+
+struct StopScope {
+    activation: Arc<crate::session::SessionActivation>,
+    inputs: Arc<[peri_acp_types::messages::MessageId]>,
+}
+
+impl StopScope {
+    fn capture(runtime: &crate::session::AcpSession) -> Self {
+        runtime.activation.suppress();
+        // A queued wake may already have sampled the preceding epoch.
+        // Let the listener discover any independently admitted input.
+        runtime.v2_message_queue.request_recheck();
+        runtime.goal_state.cancel_recovery();
+        Self {
+            activation: Arc::clone(&runtime.activation),
+            inputs: runtime.activation.inputs(),
+        }
+    }
 }
 
 /// ACP cancels a session unless a negotiated client narrows the target
@@ -65,8 +81,7 @@ pub(crate) fn cancel_target(params: &Value) -> Option<CancelTarget<'_>> {
     }
 }
 
-/// 返回 [`NotificationOutcome`]：调用方需在 **sessions 锁外** 补发 continuation，
-/// 并对 `stop_targets` 持久化停止意图。
+/// 通知只更改运行时，持久化由调用方在释放 sessions 锁后完成。
 pub(crate) async fn handle_notification(
     method: &str,
     params: &Value,
@@ -102,83 +117,32 @@ pub(crate) async fn handle_notification(
                     mailbox.stop().await;
                 }
                 state.continuation_epoch += 1;
-                // 用户 Stop 的实际受影响对象由既有取消策略确定：本会话 thread 与本次
-                // 取消的 cascade children。这里只收集身份，不写库（§5.4）。
-                outcome
-                    .stop_targets
-                    .push(ThreadId::from(state.thread_id.clone()));
-                if let Some(runtime) = cfg.session_manager.get_session(session_id) {
-                    runtime.activation.suppress();
-                    // 显式用户取消终止当前 blocked 周期的自动恢复；新 prompt 不取消。
-                    runtime.goal_state.cancel_recovery();
-                    // 跨 turn 后台摘要只持有启动它的旧 turn token；显式 Stop 必须使
-                    // 会话级 pending 失效（idle 无当前 turn token 时同样）。
-                    runtime.pending_compact.cancel();
-                    outcome
-                        .stop_targets
-                        .extend(runtime.cancel_cascade_children());
+                let runtime = cfg.session_manager.get_session(session_id);
+                outcome.stop_targets.push(StopTarget {
+                    thread: state.thread_id.clone(),
+                    scope: runtime.as_deref().map(StopScope::capture),
+                });
+                let children = runtime
+                    .filter(|_| state.cancel_token.is_some())
+                    .map(|parent| parent.cancel_cascade_children())
+                    .unwrap_or_default();
+                for thread in children {
+                    let scope = cfg
+                        .session_manager
+                        .session_id_for_thread(&thread)
+                        .and_then(|id| {
+                            cfg.session_manager
+                                .get_session(&id)
+                                .as_deref()
+                                .map(StopScope::capture)
+                        });
+                    outcome.stop_targets.push(StopTarget { thread, scope });
                 }
-                state.continuation_mq_steering_pending = false;
                 let Some(token) = state.cancel_token.as_ref() else {
-                    state.continuation_armed = false;
                     return outcome;
                 };
                 token.cancel();
-                // 置位内部续跑标记（只影响当前被取消的 prompt）：被取消 prompt
-                // 的独立 bg agent 结果完成时，continuation scheduler 原子 take
-                // 后运行一次 AsyncContinuation，使父 agent 消费 deferred callback。
-                // 仅在确有 prompt 在跑时置位（cancel_token 存在），避免无关的
-                // bg 完成误触发；用户显式新 prompt 会清除未运行的标记。
-                //
-                // 取消**正在执行的 continuation** 时不置位（in_flight）：否则
-                // 会形成"取消续跑 → 再次续跑"的自动链式续跑。被取消续跑遗留的
-                // Defer 保留在队列，由后续用户 prompt 消费。
-                let cancel_arms = continuation::cancel_arms_continuation(state);
-                if cancel_arms {
-                    state.continuation_armed = true;
-                }
                 info!(session_id = %session_id, "Cancel requested");
-
-                // Race 兜底：bg callback 可能已经 route 为 Defer/SubAgentComplete，
-                // 且其 continuation 通知恰在 cancel 置位前被 scheduler 跳过
-                // （armed=false）。此时若不补发，Defer 已入队却永远不会被消费。
-                // 仅在队列确有 pending SubAgentComplete Defer 时补发，且 kind
-                // 恒为 Agent——Shell/Workflow 虽可经 route_bg_result 入队，但使用
-                // 各自独立的 MessageSource，不会产生 SubAgentComplete Defer，天然
-                // 不会误触发。
-                let queue = cfg
-                    .session_manager
-                    .get_session(session_id)
-                    .map(|s| s.v2_message_queue.clone());
-                let has_pending = match queue {
-                    Some(queue) => match queue
-                        .has_pending_defer(&MessageSource::SubAgentComplete)
-                        .await
-                    {
-                        Ok(pending) => pending,
-                        Err(error) => {
-                            // 查询失败不代表没有待消费的回调：补一次唤醒，让
-                            // listener 重查，避免已入队的 Defer 永久滞留。
-                            tracing::warn!(
-                                session_id = %session_id,
-                                %error,
-                                "cancel continuation check failed; requesting listener recheck"
-                            );
-                            queue.request_recheck();
-                            false
-                        }
-                    },
-                    None => false,
-                };
-                if continuation::cancel_should_schedule_continuation(state, has_pending) {
-                    outcome.continuation = Some(ContinuationRequest {
-                        session_id: session_id.to_string(),
-                        kind: BgTaskKind::Agent,
-                        mq_steering: false,
-                        pending_result: false,
-                        recovery: false,
-                    });
-                }
             }
             outcome
         }
@@ -269,18 +233,32 @@ pub(crate) async fn handle_notification(
 pub(crate) async fn persist_notification_effects(
     method: &str,
     cfg: &AcpServerConfig,
-    stop_targets: Vec<ThreadId>,
+    stop_targets: Vec<StopTarget>,
     context_usage_invalidations: Vec<ThreadId>,
 ) {
-    for thread_id in stop_targets {
-        // 同宿主的旧主动请求必须先于这次 Stop 完成工作意图提交，或看见取消。
+    for StopTarget {
+        thread: thread_id,
+        scope,
+    } in stop_targets
+    {
         let _write = super::work_state::intent_writer(&thread_id).lock().await;
-        if let Err(error) = cfg
-            .session_manager
-            .session_resources()
-            .set_work_state(&thread_id, peri_acp_types::thread::WorkState::Stopped)
-            .await
-        {
+        let resources = cfg.session_manager.session_resources();
+        let inputs = match scope {
+            Some(StopScope { activation, inputs }) => {
+                let superseded = cfg
+                    .session_manager
+                    .session_id_for_thread(&thread_id)
+                    .and_then(|id| cfg.session_manager.get_session(&id))
+                    .is_some_and(|current| !Arc::ptr_eq(&current.activation, &activation));
+                if superseded || !Arc::ptr_eq(&activation.inputs(), &inputs) {
+                    continue;
+                }
+                inputs
+            }
+            None => Arc::default(),
+        };
+        let result = resources.stop_work_for_inputs(&thread_id, &inputs).await;
+        if let Err(error) = result {
             tracing::error!(
                 method,
                 %thread_id,
@@ -472,7 +450,7 @@ pub(crate) async fn send_available_commands_update(
     .await;
 }
 
-/// Push a `SessionInfoUpdate` notification after prompt/compact completes,
+/// Push a `SessionInfoUpdate` notification after a prompt completes,
 /// or after a session rename.
 pub(crate) async fn send_session_info_update(
     transport: &dyn crate::transport::AcpTransport,

@@ -9,7 +9,7 @@
 //! 错误——技能内容与目录现在都经 MCP 侧，见 `crate::mcp::skill_discovery_test`
 //! 与 `peri-acp` 的会话端到端用例。
 
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::middleware::r#trait::Middleware;
 use tempfile;
 
@@ -273,8 +273,8 @@ async fn without_registry_cache_and_contribution_stay_empty() {
     // 读取 registry，未装配 ⇒ 目录不可用的稳定错误（见 tools_test）。
     let dir = tempfile::tempdir().unwrap();
     let mw = SkillsMiddleware::new();
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     assert!(mw.mcp_registry.is_none());
     assert!(contribution(&mw).is_none());
@@ -301,7 +301,7 @@ async fn tool_face_catalog(mw: &SkillsMiddleware) -> Vec<String> {
         .collect()
 }
 
-/// M8：工具面按调用时的 registry 投影工作——`before_agent` 只维护 prompt
+/// M8：工具面按调用时的 registry 投影工作——`before_reason_catalog` 只维护 prompt
 /// 贡献，不再把目录复制进任何中间缓存（避免「空投影 → None」的歧义）。
 #[tokio::test]
 async fn tool_face_reads_registry_projection_at_call_time() {
@@ -328,7 +328,7 @@ async fn tool_face_reflects_catalog_changes() {
     assert_eq!(
         tool_face_catalog(&mw).await,
         vec!["mcp__demo__beta"],
-        "工具面必须反映调用时投影，不依赖 before_agent 副本"
+        "工具面必须反映调用时投影，不依赖 before_reason_catalog 副本"
     );
 }
 
@@ -351,8 +351,8 @@ async fn unfrozen_contribution_uses_system_origins_only() {
     reg.mark_system_origins(&["workspace".to_string()]);
 
     let mw = SkillsMiddleware::new().with_mcp_registry(Some(Arc::clone(&reg)));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let content = contribution(&mw).unwrap();
     assert!(
@@ -377,11 +377,28 @@ async fn frozen_summary_wins_over_current_projection() {
     let mw = SkillsMiddleware::new()
         .with_mcp_registry(Some(reg))
         .with_frozen_summary("FROZEN CATALOG".to_string());
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let content = contribution(&mw).unwrap();
     assert_eq!(content, "FROZEN CATALOG");
+}
+
+#[tokio::test]
+async fn frozen_empty_summary_stays_empty_across_catalog_refreshes() {
+    let reg = registry_with(
+        "workspace",
+        vec![fake_skill("workspace", "project", "late")],
+    );
+    reg.mark_system_origins(&["workspace".to_string()]);
+    let mw = SkillsMiddleware::new()
+        .with_mcp_registry(Some(reg))
+        .with_frozen_summary(String::new());
+    let mut state = TestAgentState::new("/tmp");
+    for _ in 0..2 {
+        mw.before_reason_catalog(&mut state).await.unwrap();
+        assert!(contribution(&mw).is_none());
+    }
 }
 
 // ─── 工具面与段落声明 ────────────────────────────────────────────────────

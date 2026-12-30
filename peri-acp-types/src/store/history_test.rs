@@ -656,3 +656,90 @@ fn rewind_judges_recorded_and_unrecorded_entries_by_their_own_evidence() {
         "旧行走保守回退，带记录的条目走精确判定"
     );
 }
+
+fn range_flags(id: MessageId, after: Option<MessageId>) -> MessageFlags {
+    MessageFlags {
+        projection: Some(MessageProjectionDirective {
+            policy_version: 3,
+            compact_range: Some(Box::new(crate::projection::CompactRange {
+                source: Some((id, id)),
+                after,
+                prior_receipts: Vec::new(),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn compact_order_survives_a_fork_with_remapped_sources_and_prior_receipts() {
+    let payloads = ["constraint", "original", "tail", "summary"]
+        .map(|text| PersistedPayload::Message(BaseMessage::human(text)));
+    let [left, source, _, summary] = payloads.each_ref().map(PersistedPayload::id);
+    let mut range = range_flags(source, Some(left));
+    range
+        .projection
+        .as_mut()
+        .unwrap()
+        .compact_range
+        .as_mut()
+        .unwrap()
+        .prior_receipts
+        .push((left, "version".into()));
+    let flags = HashMap::from([
+        (
+            source,
+            MessageFlags {
+                excluded: true,
+                projection: Some(MessageProjectionDirective {
+                    policy_version: 3,
+                    superseded_by: Some(summary),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+        (summary, range),
+    ]);
+    let forked =
+        super::remap_fork_history(&"target".to_owned(), &payloads, &flags, deterministic_ids())
+            .unwrap();
+    let active = forked.active_payloads().unwrap();
+    assert_eq!(
+        active
+            .iter()
+            .map(|p| p.as_message().unwrap().content())
+            .collect::<Vec<_>>(),
+        ["constraint", "summary", "tail"]
+    );
+    let range = forked.flags[&active[1].id()]
+        .projection
+        .as_ref()
+        .unwrap()
+        .compact_range
+        .as_ref()
+        .unwrap();
+    let copied = forked.payloads[1].id();
+    assert_eq!(range.source, Some((copied, copied)));
+    assert_eq!(range.after, Some(active[0].id()));
+    assert_eq!(range.prior_receipts, [(active[0].id(), "version".into())]);
+}
+
+#[test]
+fn compact_order_accepts_summary_chains_and_rejects_missing_or_ambiguous_anchors() {
+    let a = MessageId::new();
+    let b = MessageId::new();
+    let tail = MessageId::new();
+    let mut active = [tail, a, b];
+    let mut flags = HashMap::from([
+        (a, range_flags(MessageId::new(), None)),
+        (b, range_flags(MessageId::new(), Some(a))),
+    ]);
+    super::restore_compact_order(&mut active, &flags, |id| *id).unwrap();
+    assert_eq!(active, [a, b, tail]);
+    for bad in [None, Some(b), Some(MessageId::new())] {
+        flags.insert(b, range_flags(MessageId::new(), bad));
+        assert!(super::restore_compact_order(&mut active, &flags, |id| *id).is_err());
+    }
+}

@@ -757,42 +757,4 @@ impl Middleware for PermissionMiddleware {
         self.process_batch_with_origins(calls, &origins, owner.as_ref(), Some(state))
             .await
     }
-
-    async fn before_tool(
-        &self,
-        state: &mut dyn hook_state::BeforeToolState,
-        tool_call: &ToolCall,
-    ) -> AgentResult<ToolCall> {
-        // 1. 非敏感工具 → 所有模式都放行
-        let origin = state.tool_origin(&tool_call.id);
-        if !self.requires_approval_for(tool_call, origin.as_ref()) {
-            return Ok(tool_call.clone());
-        }
-
-        // 2. 有 mode → 按权限模式决策
-        if let Some(mode) = &self.mode {
-            // 归属只在真正需要弹窗的分支被消费：Bypass / 免审批分支不铸造、
-            // 不受缺失归属影响（显式 Bypass 仍由原 Permission 权威裁决）。
-            let owner = crate::interaction_owner::owner_from_hook_state(state);
-            return self
-                .decide_by_mode(
-                    mode,
-                    tool_call,
-                    origin.as_ref(),
-                    owner.as_ref(),
-                    classifier_context(state, tool_call),
-                )
-                .await;
-        }
-
-        // 3. 无 mode 且无 broker → 放行（disabled() 路径）
-        let Some(broker) = &self.broker else {
-            return Ok(tool_call.clone());
-        };
-
-        // 4. 无 mode 但有 broker → 原有弹窗审批逻辑
-        let owner = crate::interaction_owner::owner_from_hook_state(state);
-        self.broker_approve(owner.as_ref(), broker, tool_call, origin.as_ref())
-            .await
-    }
 }

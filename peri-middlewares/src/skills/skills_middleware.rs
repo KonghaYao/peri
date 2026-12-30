@@ -37,7 +37,6 @@ const SKILL_BLOCKED_CONSEQUENCE: &str =
     "Keep skill-dependent work blocked unless the user explicitly permits a fallback.";
 
 /// 技能目录不可用（registry 未装配）：稳定、可操作，不泄露内部实现串
-/// （L2：不再暴露 `before_agent may not have run` 之类的装配细节）。
 pub(crate) fn skill_catalog_unavailable_message() -> String {
     format!(
         "The skill catalog is not available in this session (no skill provider is connected), \
@@ -94,10 +93,8 @@ pub(crate) fn skill_preload_budget_message(name: &str, reason: &str) -> String {
 
 /// SkillsMiddleware — 渐进式 Skills 摘要注入（J5：零文件系统依赖）。
 ///
-/// 数据源只有一个：会话级 [`McpSkillRegistry`]（workspace 实例承担本地三根 /
-/// 插件根 / builtin 静态资产；外部 MCP server 原样）。本中间件**不做**任何
-/// 扫描、不读盘：`before_agent` 只把 registry 的当前投影复制进 `cached_skills`
-/// （工具面共享），并按投递规则生成 prompt contribution。
+/// 技能正文只从会话级注册表读取。目录刷新时重算可见的技能工具，
+/// 已冻结的摘要即使为空也不会触发重新扫描。
 ///
 /// 投递规则（J1 + §5.4）：
 /// - 冻结摘要存在（session/new 由 system 来源生成）→ 会话内固定复用该文本；
@@ -107,8 +104,6 @@ pub(crate) fn skill_preload_budget_message(name: &str, reason: &str) -> String {
 pub struct SkillsMiddleware {
     /// Frozen skills summary (None = 每轮按系统来源投影渲染)。
     pub(super) frozen_summary: Option<String>,
-    /// Cached prompt contribution (populated in before_agent, returned by prompt_contribution).
-    pub(super) cached_contribution: Arc<RwLock<Option<String>>>,
     prompt_access: RwLock<SkillToolAccess>,
     register_tools: bool,
     /// MCP 远端技能注册表（None = 未装配技能面：投影为空，不回退任何本地来源）。
@@ -231,7 +226,6 @@ impl SkillsMiddleware {
     pub fn new() -> Self {
         Self {
             frozen_summary: None,
-            cached_contribution: Arc::new(RwLock::new(None)),
             prompt_access: RwLock::new(SkillToolAccess::Full),
             register_tools: true,
             mcp_registry: None,
@@ -452,14 +446,7 @@ impl SkillsMiddleware {
     /// 直接读 registry 的当前投影，不经过任何中间缓存。
     #[must_use]
     pub fn with_frozen_summary(mut self, summary: String) -> Self {
-        self.frozen_summary = Some(summary.clone());
-        if !summary.trim().is_empty() {
-            *self
-                .cached_contribution
-                .write()
-                .expect("frozen prompt contribution must not expose an interrupted cache update") =
-                Some(summary);
-        }
+        self.frozen_summary = Some(summary);
         self
     }
 
@@ -648,11 +635,19 @@ impl Middleware for SkillsMiddleware {
     }
 
     fn prompt_contribution(&self) -> Option<String> {
-        let cached = self
-            .cached_contribution
-            .read()
-            .expect("frozen prompt contribution must not expose an interrupted cache update");
-        self.contribution_for(cached.as_deref())
+        match &self.frozen_summary {
+            Some(summary) => {
+                self.contribution_for((!summary.trim().is_empty()).then_some(summary.as_str()))
+            }
+            None => {
+                let skills = self
+                    .mcp_registry
+                    .as_ref()
+                    .map(|r| r.system_skills())
+                    .unwrap_or_default();
+                self.contribution_for(Self::render_frozen_summary(&skills).as_deref())
+            }
+        }
     }
     fn collect_tools(&self, _cwd: &str) -> Vec<Box<dyn BaseTool>> {
         if !self.register_tools {
@@ -669,40 +664,6 @@ impl Middleware for SkillsMiddleware {
         state: &mut dyn hook_state::CatalogState,
     ) -> AgentResult<()> {
         self.update_prompt_access(state);
-        Ok(())
-    }
-
-    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        self.update_prompt_access(state);
-        // 投递面（J1）：冻结摘要优先；Full 提交后的新快照由 `frozen_contribution`
-        // 直接提供。未冻结时只用系统来源的当前投影渲染——非 system 来源保持既有
-        // 延迟发现语义，不自动改 prompt。
-        //
-        // M8/L2：工具面不再消费 before_agent 时刻的目录副本——`SkillTool` /
-        // `DiscoverSkillsTool` 在调用时读取 registry 的当前投影，因此这里只维护
-        // prompt 贡献（「空投影 → None」的歧义缓存一并删除）。
-        if let Some(ref summary) = self.frozen_summary {
-            *self
-                .cached_contribution
-                .write()
-                .expect("frozen prompt contribution must not expose an interrupted cache update") =
-                if summary.trim().is_empty() {
-                    None
-                } else {
-                    Some(summary.clone())
-                };
-            return Ok(());
-        }
-        let system_skills = self
-            .mcp_registry
-            .as_ref()
-            .map(|registry| registry.system_skills())
-            .unwrap_or_default();
-        *self
-            .cached_contribution
-            .write()
-            .expect("frozen prompt contribution must not expose an interrupted cache update") =
-            Self::render_frozen_summary(&system_skills);
         Ok(())
     }
 }

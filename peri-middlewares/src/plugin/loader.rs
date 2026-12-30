@@ -21,10 +21,9 @@ use serde::Deserialize;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::hooks::types::RegisteredHook;
 use crate::mcp::McpServerConfig;
 use crate::plugin::config;
-use crate::plugin::config::ClaudeSettings;
+use crate::plugin::config::PluginSettings;
 use crate::plugin::installer;
 use crate::plugin::types::InstalledPlugins;
 use crate::plugin::types::McpServerEntry;
@@ -100,7 +99,7 @@ fn try_generate_synthetic_manifest_fallback(
     let Ok((marketplace_manifest, _)) = super::installer::get_marketplace_manifest(
         marketplace,
         &config::marketplaces_cache_dir(),
-        &config::claude_home(),
+        &config::plugin_home(),
     ) else {
         return false;
     };
@@ -115,7 +114,7 @@ fn try_generate_synthetic_manifest_fallback(
     };
 
     // 只有当插件确实没有原生 plugin.json 时才生成
-    let existing = install_path.join(".claude-plugin").join("plugin.json");
+    let existing = install_path.join(".peri-plugin").join("plugin.json");
     if existing.exists() {
         return false;
     }
@@ -319,9 +318,9 @@ pub fn plugin_route_entries(entries: &[CommandEntry]) -> Vec<RouteEntry> {
         .collect()
 }
 
-/// 插件清单文件路径（`.claude-plugin/plugin.json`）。
+/// 插件清单文件路径（`.peri-plugin/plugin.json`）。
 fn plugin_manifest_path(install_path: &Path) -> PathBuf {
-    install_path.join(".claude-plugin").join("plugin.json")
+    install_path.join(".peri-plugin").join("plugin.json")
 }
 
 /// 解析错误的可诊断定位：只保留错误类别与行列，不回显原始输入值
@@ -616,8 +615,7 @@ fn load_plugins_with_policies(
                 }
             },
         };
-        let data_path = plugin.install_path.join(".claude-plugin").join("data");
-        let hooks_config = crate::hooks::loader::extract_hooks(&manifest, &plugin.install_path);
+        let data_path = plugin.install_path.join(".peri-plugin").join("data");
 
         result.push(LoadedPlugin {
             name: plugin.name.clone(),
@@ -629,7 +627,6 @@ fn load_plugins_with_policies(
             agents_dirs,
             mcp_servers,
             data_path,
-            hooks_config,
             marketplace: plugin.marketplace.clone(),
             // M6：来源身份只取自安装记录（id / origin / scope / projectPath），
             // 不由插件名、安装路径或当轮 cwd 反推。
@@ -651,10 +648,10 @@ fn load_plugins_with_policies(
 /// 规则：
 /// 1. 项目级不存在 → 用用户级
 /// 2. 项目级 enabledPlugins 为空 → 沿用用户级
-/// 3. 项目级非空 → 以项目为准（完全替换，与 Claude Code 行为一致）
+/// 3. 项目级非空 → 以项目为准（完全替换）
 fn merge_enabled_plugins(
-    user: &ClaudeSettings,
-    project: Option<&ClaudeSettings>,
+    user: &PluginSettings,
+    project: Option<&PluginSettings>,
 ) -> HashSet<String> {
     let Some(project) = project else {
         return user.enabled_plugins.iter().cloned().collect();
@@ -673,30 +670,32 @@ fn merge_enabled_plugins(
 ///
 /// 严格与宽容入口共用本函数：启用范围规则只有一份，两条路径不复制解析逻辑。
 fn select_enabled_plugins(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<InstalledPlugins, LoaderError> {
-    let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
-    let settings_path = claude_dir.join("settings.json");
+    let plugins_path = plugin_dir_root
+        .join("plugins")
+        .join("installed_plugins.json");
+    let settings_path = plugin_dir_root.join("plugin-settings.json");
 
     let installed = config::load_installed_plugins(Some(&plugins_path))?;
-    let user_settings = config::load_claude_settings(Some(&settings_path))?;
+    let user_settings = config::load_plugin_settings(Some(&settings_path))?;
 
     let project_settings = cwd
         .map(|directory| {
-            config::load_claude_settings(Some(&directory.join(".claude/settings.json")))
+            config::load_plugin_settings(Some(&directory.join(".peri/plugin-settings.json")))
         })
         .transpose()?;
     let local_settings = cwd
         .map(|directory| {
-            config::load_claude_settings(Some(&directory.join(".claude/settings.local.json")))
+            config::load_plugin_settings(Some(&directory.join(".peri/plugin-settings.local.json")))
         })
         .transpose()?;
-    let inherited = ClaudeSettings {
+    let inherited = PluginSettings {
         enabled_plugins: merge_enabled_plugins(&user_settings, project_settings.as_ref())
             .into_iter()
             .collect(),
-        ..ClaudeSettings::default()
+        ..PluginSettings::default()
     };
     let enabled_ids = merge_enabled_plugins(&inherited, local_settings.as_ref());
 
@@ -713,10 +712,10 @@ fn select_enabled_plugins(
 }
 
 pub fn load_enabled_plugins(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins(&select_enabled_plugins(claude_dir, cwd)?)
+    load_plugins(&select_enabled_plugins(plugin_dir_root, cwd)?)
 }
 
 /// MCP 执行专用严格入口：复用启用选择与装配逻辑，但非法 MCP 配置直接失败
@@ -725,11 +724,11 @@ pub fn load_enabled_plugins(
 /// 只有 MCP 合并（`mcp::config`）使用本入口；`load_enabled_plugins_aggregated`
 /// 等宽容展示 API 的类型与行为保持不变。
 pub(crate) fn load_enabled_plugins_for_mcp(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
     load_plugins_with_policies(
-        &select_enabled_plugins(claude_dir, cwd)?,
+        &select_enabled_plugins(plugin_dir_root, cwd)?,
         McpConfigPolicy::Strict,
         ManifestPolicy::Repair,
     )
@@ -738,10 +737,10 @@ pub(crate) fn load_enabled_plugins_for_mcp(
 /// 会话准备专用严格只读入口：启用选择与装配复用同一套规则，但清单缺失/非法
 /// 一律失败并定位插件——不生成合成清单、不写插件缓存、不静默跳过。
 pub(crate) fn load_enabled_plugins_readonly(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_readonly(&select_enabled_plugins(claude_dir, cwd)?)
+    load_plugins_readonly(&select_enabled_plugins(plugin_dir_root, cwd)?)
 }
 
 pub struct PluginCommandProvider {
@@ -775,7 +774,7 @@ pub fn merge_plugin_mcp_servers(plugins: &[LoadedPlugin]) -> HashMap<String, Mcp
     let mut result = HashMap::new();
     for plugin in plugins {
         for (name, config) in &plugin.mcp_servers {
-            // config 层唯一键（与 Claude Code 一致）：`plugin:{插件名}:{服务器名}`
+            // config 层唯一键：`plugin:{插件名}:{服务器名}`
             // 不进命令命名空间——命令词法层（plugin 域 `plugin:{plugin}:{cmd}`）与
             // MCP server 键各自独立，互不交叉。
             let namespaced = format!("plugin:{}:{}", plugin.name, name);
@@ -789,17 +788,20 @@ pub fn merge_plugin_mcp_servers(plugins: &[LoadedPlugin]) -> HashMap<String, Mcp
 
 /// 加载所有已启用插件，返回聚合结果（skills 路径、MCP 服务器、agent 路径、命令列表）
 ///
-/// `cwd`：项目工作目录，用于发现项目级 `.claude/settings.json` 的 `enabledPlugins`。
-/// 传 `None` 时仅读取用户级 `~/.claude/settings.json`。
+/// `cwd`：项目工作目录，用于发现项目级 `.peri/plugin-settings.json` 的 `enabledPlugins`。
+/// 传 `None` 时仅读取用户级 `~/.peri/plugin-settings.json`。
 #[must_use]
-pub fn load_enabled_plugins_aggregated(claude_dir: &Path, cwd: Option<&Path>) -> PluginLoadResult {
-    let plugins = match load_enabled_plugins(claude_dir, cwd) {
+pub fn load_enabled_plugins_aggregated(
+    plugin_dir_root: &Path,
+    cwd: Option<&Path>,
+) -> PluginLoadResult {
+    let plugins = match load_enabled_plugins(plugin_dir_root, cwd) {
         Ok(p) => p,
         Err(error) => {
             // 宽容展示路径：保留「返回空结果」的产品行为，但错误必须可见
             // ——不静默丢弃（合法诊断只含路径与固定规则/解析定位）。
             warn!(
-                claude_dir = %claude_dir.display(),
+                plugin_dir_root = %plugin_dir_root.display(),
                 error = %error,
                 "插件聚合加载失败，返回空结果"
             );
@@ -810,7 +812,6 @@ pub fn load_enabled_plugins_aggregated(claude_dir: &Path, cwd: Option<&Path>) ->
                 all_mcp_servers: HashMap::new(),
                 all_agent_dirs: vec![],
                 all_commands: vec![],
-                all_hooks: vec![],
             };
         }
     };
@@ -823,11 +824,12 @@ pub fn load_enabled_plugins_aggregated(claude_dir: &Path, cwd: Option<&Path>) ->
 ///
 /// 准备阶段（lease 之前）只允许读——本入口不生成合成清单、不写插件缓存。
 pub fn load_enabled_plugins_aggregated_readonly(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<PluginLoadResult, LoaderError> {
     Ok(aggregate_plugin_data(load_enabled_plugins_readonly(
-        claude_dir, cwd,
+        plugin_dir_root,
+        cwd,
     )?))
 }
 
@@ -844,42 +846,6 @@ fn aggregate_plugin_data(plugins: Vec<LoadedPlugin>) -> PluginLoadResult {
 
     let all_commands: Vec<CommandEntry> = plugins.iter().flat_map(|p| p.commands.clone()).collect();
 
-    let all_hooks: Vec<RegisteredHook> = plugins
-        .iter()
-        .filter_map(|plugin| {
-            let config = plugin.hooks_config.as_ref()?;
-            let mut hooks = Vec::new();
-            for (event, matchers) in config {
-                for rule in matchers {
-                    for hook_def in &rule.hooks {
-                        hooks.push(RegisteredHook {
-                            hook: hook_def.clone(),
-                            event: event.clone(),
-                            matcher: rule.matcher.clone().or_else(|| hook_def.matcher().cloned()),
-                            plugin_name: plugin.name.clone(),
-                            plugin_id: plugin.name.clone(),
-                            plugin_source: Some(plugin.scope.clone()),
-                            plugin_root: plugin.install_path.clone(),
-                            plugin_data_dir: plugin.data_path.clone(),
-                            plugin_options: plugin
-                                .manifest
-                                .options
-                                .as_ref()
-                                .unwrap_or(&vec![])
-                                .iter()
-                                .filter_map(|opt| {
-                                    opt.default.as_ref().map(|v| (opt.name.clone(), v.clone()))
-                                })
-                                .collect(),
-                        });
-                    }
-                }
-            }
-            Some(hooks)
-        })
-        .flatten()
-        .collect();
-
     // M6：来源作用域是 `plugins` 的投影（不是第二份事实），顺序一一对应。
     let scope: Vec<peri_acp_types::plugin::PluginScope> =
         plugins.iter().map(|plugin| plugin.scope.clone()).collect();
@@ -891,7 +857,6 @@ fn aggregate_plugin_data(plugins: Vec<LoadedPlugin>) -> PluginLoadResult {
         all_mcp_servers,
         all_agent_dirs,
         all_commands,
-        all_hooks,
     }
 }
 

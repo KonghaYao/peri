@@ -347,7 +347,7 @@ async fn main_executor_hook_stop_finishes_done_without_panic() {
         crate::session::exec::executor_helpers::v2_execute::V2ExecuteRequest {
             session_id: "main-hook-stop".into(),
             user_input_mailbox: None,
-            async_result_mailbox: None,
+
             cwd: "/tmp".into(),
             cancel: CancellationToken::new(),
             session_resources: None,
@@ -374,7 +374,6 @@ async fn main_executor_hook_stop_finishes_done_without_panic() {
             store_llm: Arc::new(|_| {}),
             cancel_cascade: Arc::new(|_| {}),
             forwarder_launcher: draining_forwarder(),
-            continuation_notify: None,
             plugin_guidance: Vec::new(),
         },
     )
@@ -452,7 +451,7 @@ async fn main_executor_fails_when_initial_prompt_cannot_be_admitted() {
         crate::session::exec::executor_helpers::v2_execute::V2ExecuteRequest {
             session_id: "main-enqueue-failed".into(),
             user_input_mailbox: Some(mailbox.clone()),
-            async_result_mailbox: None,
+
             cwd: "/tmp".into(),
             cancel: CancellationToken::new(),
             session_resources: None,
@@ -479,7 +478,6 @@ async fn main_executor_fails_when_initial_prompt_cannot_be_admitted() {
             store_llm: Arc::new(|_| {}),
             cancel_cascade: Arc::new(|_| {}),
             forwarder_launcher: draining_forwarder(),
-            continuation_notify: None,
             plugin_guidance: Vec::new(),
         },
     )
@@ -596,7 +594,7 @@ async fn prompt_result_reports_real_context_usage_after_one_turn() {
         crate::session::exec::executor_helpers::v2_execute::V2ExecuteRequest {
             session_id: "main-context-usage".into(),
             user_input_mailbox: None,
-            async_result_mailbox: None,
+
             cwd: "/tmp".into(),
             cancel: CancellationToken::new(),
             session_resources: None,
@@ -623,7 +621,6 @@ async fn prompt_result_reports_real_context_usage_after_one_turn() {
             store_llm: Arc::new(|_| {}),
             cancel_cascade: Arc::new(|_| {}),
             forwarder_launcher: draining_forwarder(),
-            continuation_notify: None,
             plugin_guidance: Vec::new(),
         },
     )

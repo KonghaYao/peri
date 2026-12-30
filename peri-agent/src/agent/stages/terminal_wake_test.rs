@@ -55,156 +55,50 @@ fn make_task(id: &str) -> BackgroundTask {
 }
 
 #[tokio::test]
-async fn test_idle_loop_exits_when_registry_completes_without_queue_message() {
+async fn only_delivery_starts_new_work_after_exit_or_stop() {
     let manager = Arc::new(TaskManager::new());
-    let registration = manager
-        .register_with_kind(make_task("bg-1"))
-        .expect("the register with kind fixture result is required for this assertion");
+    let registration = manager.register_with_kind(make_task("bg-queued")).unwrap();
     let session = crate::session::Session::new(
         Arc::from("/tmp/terminal-wake-test"),
         FrozenContext::builder().build(),
         None,
     );
-    let suspended = Arc::new(TestAtomicBool::new(false));
-    let turn = session.start_attempt();
-    let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
-        .with_idle_waiting()
-        .with_idle_should_wait({
-            let manager = Arc::clone(&manager);
-            Arc::new(move || manager.active_count() > 0)
-        })
-        .with_idle_registry(manager.registry().subscribe_activity())
-        .with_idle_suspended_flag(Arc::clone(&suspended))
-        .build();
-    let task = tokio::spawn(crate::agent::stages::run_react_loop(context, 0));
-
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !suspended.load(AtomicOrdering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("loop must reach idle wait before completion");
-
-    assert!(manager.complete(
-        &registration,
-        BackgroundTaskResult {
-            task_id: "bg-1".to_string(),
-            agent_name: "test-agent".to_string(),
-            prompt_summary: "terminal wake test".to_string(),
-            success: true,
-            output: "done".to_string(),
-            tool_calls_count: 0,
-            duration_ms: 1,
-            child_thread_id: None,
-            timed_out: false,
-            subagent_failure: None,
-            shell_output: None,
-        },
-    ));
-    let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+    let llm_called = Arc::new(TestAtomicBool::new(false));
+    let attempt = || {
+        StageContext::builder(
+            session.start_attempt(),
+            session.transcript(),
+            session.queue().clone(),
+        )
+        .with_llm(Arc::new(FinalAnswerLlm {
+            calls: llm_called.clone(),
+        }))
+        .with_task_manager(manager.clone())
+        .build()
+    };
+    let run = |ctx| crate::agent::stages::run_react_loop(ctx, 1);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(1), run(attempt()))
         .await
-        .expect("registry completion must wake the idle loop")
-        .expect("loop task must not panic");
-    assert!(matches!(result, LoopResult::Completed));
-    assert!(!suspended.load(AtomicOrdering::Acquire));
-}
-
-#[tokio::test]
-async fn test_idle_loop_cancel_returns_interrupted_and_clears_suspended() {
-    let manager = Arc::new(TaskManager::new());
-    manager
-        .register_with_kind(make_task("bg-cancel"))
-        .expect("the register with kind fixture result is required for this assertion");
-    let session = crate::session::Session::new(
-        Arc::from("/tmp/terminal-wake-cancel-test"),
-        FrozenContext::builder().build(),
-        None,
-    );
-    let suspended = Arc::new(TestAtomicBool::new(false));
-    let turn = session.start_attempt();
-    let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
-        .with_idle_waiting()
-        .with_idle_should_wait({
-            let manager = Arc::clone(&manager);
-            Arc::new(move || manager.active_count() > 0)
-        })
-        .with_idle_registry(manager.registry().subscribe_activity())
-        .with_idle_suspended_flag(Arc::clone(&suspended))
-        .build();
-    let cancel = context.session.turn.cancel_token.clone();
-    let task = tokio::spawn(crate::agent::stages::run_react_loop(context, 0));
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !suspended.load(AtomicOrdering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("loop must reach idle wait before cancellation");
-
-    cancel.cancel();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
-        .await
-        .expect("cancel must wake idle loop")
-        .expect("loop task must not panic");
-    assert!(matches!(result, LoopResult::Interrupted));
-    assert!(!suspended.load(AtomicOrdering::Acquire));
-    manager
-        .cancel("bg-cancel")
-        .expect("the cancel fixture result is required for this assertion");
-}
-
-#[tokio::test]
-async fn test_idle_loop_consumes_queued_completion_before_terminal_registry_check() {
-    let manager = Arc::new(TaskManager::new());
-    let registration = manager
-        .register_with_kind(make_task("bg-queued"))
-        .expect("the register with kind fixture result is required for this assertion");
-    let session = crate::session::Session::new(
-        Arc::from("/tmp/terminal-wake-queued-test"),
-        FrozenContext::builder().build(),
-        None,
-    );
+        .unwrap();
+    assert!(matches!(first, LoopResult::Completed));
+    let stopped = attempt();
+    stopped.session.turn.cancel_token.cancel();
+    assert!(matches!(run(stopped).await, LoopResult::Interrupted));
+    assert_eq!(manager.active_count(), 1);
+    assert!(manager.complete(&registration, completion_result("bg-queued")));
+    assert!(matches!(run(attempt()).await, LoopResult::Completed));
+    assert!(!llm_called.load(AtomicOrdering::SeqCst));
     let inbox = Arc::new(crate::agent::session::SessionInbox::new(Arc::new(
         session.queue().clone(),
     )));
-    let handle = inbox.handle();
-    let suspended = Arc::new(TestAtomicBool::new(false));
-    let injected = Arc::new(TestAtomicBool::new(false));
-    let llm_called = Arc::new(TestAtomicBool::new(false));
-    let turn = session.start_attempt();
-    let context = StageContext::builder(turn, session.transcript(), session.queue().clone())
-        .with_llm(Arc::new(FinalAnswerLlm {
-            calls: Arc::clone(&llm_called),
-        }))
-        .with_idle_waiting()
-        .with_idle_should_wait({
-            let manager = Arc::clone(&manager);
-            let handle = handle.clone();
-            let injected = Arc::clone(&injected);
-            Arc::new(move || {
-                if !injected.swap(true, AtomicOrdering::SeqCst) {
-                    handle.push_defer_sync(
-                        MessageSource::SubAgentComplete,
-                        BaseMessage::human("background done"),
-                    );
-                    assert!(manager.complete(&registration, completion_result("bg-queued")));
-                }
-                manager.active_count() > 0
-            })
-        })
-        .with_idle_registry(manager.registry().subscribe_activity())
-        .with_idle_suspended_flag(Arc::clone(&suspended))
-        .build();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        crate::agent::stages::run_react_loop(context, 1),
-    )
-    .await
-    .expect("queued completion must not leave the loop waiting");
-    assert!(matches!(result, LoopResult::Completed));
-    assert!(llm_called.load(AtomicOrdering::SeqCst));
-    assert!(!suspended.load(AtomicOrdering::Acquire));
+    inbox.handle().push_defer_sync(
+        MessageSource::SubAgentComplete,
+        BaseMessage::human("background done"),
+    );
+    assert!(matches!(run(attempt()).await, LoopResult::Completed));
+    assert!(llm_called.swap(false, AtomicOrdering::SeqCst));
+    assert!(matches!(run(attempt()).await, LoopResult::Completed));
+    assert!(!llm_called.load(AtomicOrdering::SeqCst));
 }
 
 fn completion_result(task_id: &str) -> BackgroundTaskResult {

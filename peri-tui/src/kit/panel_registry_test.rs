@@ -401,7 +401,6 @@ const ALL_PANEL_KINDS: &[PanelKind] = &[
     PanelKind::Model,
     PanelKind::Login,
     PanelKind::Agent,
-    PanelKind::Hooks,
     PanelKind::Config,
     PanelKind::ThreadBrowser,
     PanelKind::Mcp,

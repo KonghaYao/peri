@@ -481,6 +481,7 @@ pub enum AttemptErrorKind {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactStrategy {
+    Async,
     /// 跳过 compact（cache-aware delay 或预算充足）
     Skip,
     Micro,
@@ -498,7 +499,7 @@ pub enum CompactTrigger {
 }
 
 fn default_compact_strategy() -> CompactStrategy {
-    CompactStrategy::Full
+    CompactStrategy::Async
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -511,23 +512,12 @@ pub enum CompactThreshold {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MiddlewareHook {
-    BeforeAgent,
-    AfterAgent,
-    BeforeTool,
+    BeforeInput,
+    BeforeReasonCatalog,
+    BeforeToolsBatch,
     AfterTool,
-    BeforeModel,
-    AfterModel,
-    OnError,
-    OnSessionStart,
-    OnSessionEnd,
-    OnUserPrompt,
-    BeforeCompact,
-    AfterCompact,
-    OnPermissionRequest,
-    OnSubagentStart,
-    OnSubagentStop,
-    OnTurnEnd,
-    OnNotification,
+    AfterToolsBatch,
+    AfterAgent,
 }
 
 /// Agent 执行过程中的增量事件（v1 协议化载体）
@@ -786,11 +776,11 @@ pub enum ExecutorEvent {
     },
     /// 上下文压缩完成（状态重建信号 + TUI 展示信息）
     CompactCompleted {
-        /// 摘要文本（full compact 时非空，micro compact 时为空）。
+        /// 摘要文本。旧版仅投影事件可能为空。
         summary: String,
-        /// 压缩后的新消息列表（full compact 时非空）——TUI 重建数据源。
+        /// 发布后的有效消息列表，供展示端重建视图。
         messages: Vec<crate::messages::BaseMessage>,
-        /// 压缩触发方式（Manual=用户 /compact 命令；Auto=agent 内部自动压缩）。
+        /// 当前执行自动触发，Manual 仅用于历史事件。
         #[serde(default)]
         trigger: CompactTrigger,
         /// 实际采用的压缩策略。
@@ -802,10 +792,10 @@ pub enum ExecutorEvent {
         /// 估算节省的 token 数量。
         #[serde(default)]
         estimated_tokens_saved: u64,
-        /// Full compact 后重新注入的文件信息。
+        /// 压缩完成时从有效消息中提取的文件信息。
         #[serde(default)]
         files: Vec<CompactFileInfo>,
-        /// Full compact 后重新注入的 Skill 名称。
+        /// 压缩完成时从有效消息中提取的 Skill 名称。
         #[serde(default)]
         skills: Vec<String>,
     },

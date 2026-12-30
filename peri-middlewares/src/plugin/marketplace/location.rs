@@ -25,7 +25,7 @@ fn registration_path(entry: &KnownMarketplace, cache: &Path) -> PathBuf {
 
 fn file_source_root(manifest: &Path) -> Option<&Path> {
     let parent = manifest.parent()?;
-    if parent.file_name().is_some_and(|n| n == ".claude-plugin") {
+    if parent.file_name().is_some_and(|n| n == ".peri-plugin") {
         parent.parent()
     } else {
         Some(parent)

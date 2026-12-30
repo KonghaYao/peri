@@ -18,7 +18,7 @@ fn register(home: &Path, source: MarketplaceSource, location: &Path) -> String {
 }
 
 fn local_catalog(root: &Path) -> std::path::PathBuf {
-    let catalog = root.join(".claude-plugin/marketplace.json");
+    let catalog = root.join(".peri-plugin/marketplace.json");
     fs::create_dir_all(catalog.parent().unwrap()).unwrap();
     fs::write(&catalog, r#"{"name":"catalog","plugins":[{"name":"sample","version":"2","source":"./entries/sample"}]}"#).unwrap();
     fs::create_dir_all(root.join("entries/sample")).unwrap();
@@ -215,7 +215,7 @@ async fn npm_package_catalog_installs_plugin_from_prefixed_tree() {
     let writer =
         flate2::write::GzEncoder::new(fs::File::create(&tgz).unwrap(), flate2::Compression::fast());
     let mut tar = tar::Builder::new(writer);
-    tar.append_path_with_name(&manifest, "package/.claude-plugin/marketplace.json")
+    tar.append_path_with_name(&manifest, "package/.peri-plugin/marketplace.json")
         .unwrap();
     tar.append_path_with_name(
         source.path().join("entries/sample/component"),

@@ -80,7 +80,7 @@ pub(super) fn register_tool_catalog(
             .flatten(),
         tool_filter,
     )?);
-    // 首个 before_agent 与后续 Reason 使用同一策略过滤后的视图。
+    // 初始目录与后续 Reason 使用同一策略过滤后的视图。
     *session_tools.write() = catalog.snapshot().tool_map();
     Ok(catalog)
 }

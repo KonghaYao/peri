@@ -116,7 +116,7 @@ struct FixtureDirs {
     _home_guard: HomeRedirect,
     _builtin_guard: BuiltinInjectionLegacy,
     workspace: PathBuf,
-    claude_home: PathBuf,
+    plugin_home: PathBuf,
 }
 
 /// v4 wave2 使用逐实例回滚路径。默认装配为 v5 单出口。
@@ -153,8 +153,8 @@ impl FixtureDirs {
         let tmp = tempfile::TempDir::new().expect("临时目录");
         let home = tmp.path().join("home");
         let workspace = tmp.path().join("workspace");
-        let claude_home = tmp.path().join("claude");
-        for dir in [&home, &workspace, &claude_home] {
+        let plugin_home = tmp.path().join("claude");
+        for dir in [&home, &workspace, &plugin_home] {
             std::fs::create_dir_all(dir).expect("创建临时目录");
         }
         let guard = HomeRedirect::set(&home);
@@ -164,7 +164,7 @@ impl FixtureDirs {
             _home_guard: guard,
             _builtin_guard: builtin_guard,
             workspace,
-            claude_home,
+            plugin_home,
         }
     }
 
@@ -235,9 +235,9 @@ impl BuiltinHostFixture {
         let (status_tx, mut status_rx) = tokio::sync::watch::channel(McpInitStatus::Pending);
         let init_pool = Arc::clone(&pool);
         let workspace = dirs.workspace.clone();
-        let claude_home = dirs.claude_home.clone();
+        let plugin_home = dirs.plugin_home.clone();
         let init_task = tokio::spawn(async move {
-            McpClientPool::run_initialize(init_pool, &workspace, &claude_home, status_tx, None)
+            McpClientPool::run_initialize(init_pool, &workspace, &plugin_home, status_tx, None)
                 .await;
         });
         tokio::time::timeout(std::time::Duration::from_secs(30), async {

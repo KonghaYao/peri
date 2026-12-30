@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use peri_acp_types::session::{MessageKind, MessageSource, QueuedMessage, SessionInbox};
 
 use crate::agent::react::AgentOutput;
-use crate::agent::react::Reasoning;
 use crate::agent::react::ToolCall;
 use crate::agent::react::ToolResult;
 use crate::agent::stages::middleware_runner;
@@ -90,7 +89,7 @@ async fn test_after_agent_background_capability_keeps_completing_active() {
         .expect("the register with kind fixture result is required for this assertion");
     let seen = Arc::new(AtomicBool::new(false));
     let mut ctx = context_with(BackgroundProbe(seen.clone()));
-    ctx.async_ctx.idle_should_wait = Some({
+    ctx.async_ctx.background_activity = Some({
         let manager = manager.clone();
         Arc::new(move || manager.active_count() > 0)
     });
@@ -125,7 +124,7 @@ async fn test_after_agent_background_capability_keeps_completing_active() {
 async fn test_completion_activity_is_independent_of_turn_wait_probe() {
     let seen = Arc::new(AtomicBool::new(false));
     let mut ctx = context_with(BackgroundProbe(seen.clone()));
-    ctx.async_ctx.idle_should_wait = Some(Arc::new(|| false));
+
     ctx.async_ctx.background_activity = Some(Arc::new(|| true));
     middleware_runner::run_after_agent(&ctx, AgentOutput::new("等待", 1))
         .await
@@ -134,59 +133,6 @@ async fn test_completion_activity_is_independent_of_turn_wait_probe() {
         seen.load(Ordering::SeqCst),
         "Todo/Goal 不能因 turn 退出策略而误判无后台活动"
     );
-}
-
-struct ModelProbe(Arc<AtomicBool>);
-
-#[async_trait]
-impl Middleware for ModelProbe {
-    fn name(&self) -> &str {
-        "ModelProbe"
-    }
-
-    async fn before_model(&self, state: &mut dyn hook_state::BeforeModelState) -> AgentResult<()> {
-        state.add_message(BaseMessage::human(MessageContent::text("model marker")));
-        Ok(())
-    }
-
-    async fn after_model(
-        &self,
-        state: &mut dyn hook_state::StateView,
-        _: &Reasoning,
-    ) -> AgentResult<()> {
-        assert!(state
-            .messages()
-            .iter()
-            .any(|message| message.content() == "model marker"));
-        self.0.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn model_append_is_visible_to_the_next_read_only_hook() {
-    let seen = Arc::new(AtomicBool::new(false));
-    let ctx = context_with(ModelProbe(Arc::clone(&seen)));
-    middleware_runner::run_before_model(&ctx)
-        .await
-        .expect("the run before model fixture result is required for this assertion");
-    let reasoning = Reasoning {
-        thought: String::new(),
-        final_answer: None,
-        tool_calls: vec![],
-        source_message: None,
-        usage: None,
-        request_id: None,
-        model: String::new(),
-        streamed: false,
-        stream_interruption: None,
-        stop_reason: peri_model::StopReason::EndTurn,
-    };
-    middleware_runner::run_after_model(&ctx, &reasoning)
-        .await
-        .expect("the run after model fixture result is required for this assertion");
-    assert!(seen.load(Ordering::SeqCst));
-    assert_eq!(ctx.session.transcript.read().len(), 1);
 }
 
 struct CatalogTool;
@@ -268,16 +214,21 @@ impl Middleware for QueueProbe {
     fn name(&self) -> &str {
         "QueueProbe"
     }
-    async fn before_tool(
+    async fn before_tools_batch(
         &self,
         state: &mut dyn hook_state::BeforeToolState,
-        call: &ToolCall,
-    ) -> AgentResult<ToolCall> {
-        assert_eq!(state.cwd(), "/tmp/capabilities");
-        assert_eq!(state.current_step(), Some(0));
-        let mut modified = call.clone();
-        modified.input = serde_json::json!({ "approved": true });
-        Ok(modified)
+        calls: &[ToolCall],
+    ) -> Vec<AgentResult<ToolCall>> {
+        calls
+            .iter()
+            .map(|call| {
+                assert_eq!(state.cwd(), "/tmp/capabilities");
+                assert_eq!(state.current_step(), Some(0));
+                let mut modified = call.clone();
+                modified.input = serde_json::json!({ "approved": true });
+                Ok(modified)
+            })
+            .collect()
     }
     async fn after_tool(
         &self,
@@ -296,6 +247,7 @@ impl Middleware for QueueProbe {
         enqueue(state, "agent feedback");
         let mut output = output.clone();
         output.block_continue = Some("queued feedback".to_string());
+        output.text = "rewritten".to_string();
         Ok(output)
     }
 }
@@ -311,20 +263,25 @@ async fn tool_and_agent_feedback_use_queue_capability_without_writing_history() 
         ctx.session.turn.cancel_token.as_ref().clone(),
         None,
     );
-    let mut approved =
-        middleware_runner::run_before_bound_tools_batch(&invocation, &[call], &HashMap::new())
-            .await;
+    let mut approved = middleware_runner::run_before_bound_tools_batch(
+        &invocation,
+        &[call],
+        &HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .await;
     let approved = approved
         .remove(0)
         .expect("the remove fixture result is required for this assertion");
     assert_eq!(approved.input, serde_json::json!({ "approved": true }));
     let result = ToolResult::success("call", "probe", "done");
-    middleware_runner::run_after_tool(&invocation, &approved, &result)
+    middleware_runner::run_after_tool(&invocation, &approved, &result, &mut HashMap::new())
         .await
         .expect("the run after tool fixture result is required for this assertion");
     let output = middleware_runner::run_after_agent(&ctx, AgentOutput::new("done", 1))
         .await
         .expect("the run after agent fixture result is required for this assertion");
+    assert_eq!(output.text, "done");
     assert_eq!(output.block_continue.as_deref(), Some("queued feedback"));
     assert!(ctx.session.queue.has_wake_up_sync());
     inbox.await_wake().await;

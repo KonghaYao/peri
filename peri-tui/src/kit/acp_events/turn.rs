@@ -56,7 +56,7 @@ pub(super) fn handle_turn_done(state: &mut BridgeState) {
     state.publish_barrier();
     super::render::push_acp_state(state);
 
-    // REQ-C02 / A12: 手动 Compact 完成后**不再**触发完整 session/resume 重放。
+    // REQ-C02 / A12: 压缩完成后无需触发完整 session/resume 重放。
     // 已加载的历史窗口、翻页进度与阅读位置原样保留——模型上下文收缩不等于界面
     // 删除历史。Compact 提示由 handle_compact_completed 直接注入当前视图
     // （inject_system_note），本次 flush 把它并入 committed；因此这里只清标志，
@@ -426,7 +426,7 @@ pub(super) fn handle_user_input_delivered(
 
 /// S4.2: 本地 loading 复位请求（cancel / /clear / prompt 失败兜底，由
 /// submit_consumer 注入 LOCAL_EVENT_TX）。幂等：phase 非 PromptRunning 时
-/// no-op（不 push）——命令 compact、replay、正常提交等场景不受影响；phase
+/// no-op（不 push）——旧版压缩命令、replay、正常提交等场景不受影响；phase
 /// 为 PromptRunning 时复位为 Idle，同步发布最终视图并结算 pending、重推 ACP_STATE，防止后续事件触发
 /// push_acp_state 时用 phase 重算 is_loading=true 造成取消后 loading 闪回
 /// （Issue 2026-08-05 S4.2）。

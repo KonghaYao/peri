@@ -22,7 +22,6 @@
 //! cron 主路径由 `AcpSession.cron_bridge`（session 级）持有，跨 turn 存活；
 //! `set_async_owners` 仅 print fallback 使用。
 
-pub mod async_result_mailbox;
 pub mod async_router;
 pub mod bg_complete;
 pub mod config;

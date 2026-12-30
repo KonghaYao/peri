@@ -92,9 +92,6 @@ pub fn build_middleware_chain<A: MiddlewareChainAssembler>(
 ///
 /// 只保留能在**没有 turn 事实**下正确运行的准入规则：
 ///
-/// - [`ChainSlot::Hook`]：PreToolUse 规则的输入全是 session 级事实（hook 组 /
-///   cwd / 权限模式 / broker / 任务管理器），无需 turn；`ask` 路径的审批归属由
-///   调用方铸造的 `InteractionAttribution` 提供。
 /// - [`ChainSlot::Permission`]：审批规则同样只消费 session 级事实（权限模式 /
 ///   broker / auto-classifier）；需要 turn 的部分只是事件与 `step` 写入，
 ///   由管线在 `turn: None` 下显式不发。
@@ -103,7 +100,7 @@ pub fn build_middleware_chain<A: MiddlewareChainAssembler>(
 ///
 /// | 槽位 | 排除原因 |
 /// |---|---|
-/// | `DefaultSystemPrompt` / `Lang` / `AgentsMd` / `Plugin` / `Skills` / `SkillPreload` / `AtMention` / `Image` | 上下文注入器：产出要写进**模型请求**，idle 入口按构造没有模型请求 |
+/// | `DefaultSystemPrompt` / `Lang` / `AgentsMd` / `Skills` / `SkillPreload` / `AtMention` / `Image` | 上下文注入器：产出要写进**模型请求**，idle 入口按构造没有模型请求 |
 /// | `GitAttribution` | 依赖 turn 的 git 快照投影（无 turn 时无快照事实可注） |
 /// | `Todo` | 写 turn 级 todo 通道与 `step` 进度，idle 无 `step` 事实 |
 /// | `AskUser` | 提问通道由**模型工具**触发（`AskUserQuestion` 工具在 `collect_tools` 暴露），idle 不产生模型可见工具视图 |
@@ -116,7 +113,7 @@ pub fn build_middleware_chain<A: MiddlewareChainAssembler>(
 pub fn invocation_rule_blueprint() -> Vec<ChainSlot> {
     production_blueprint()
         .into_iter()
-        .filter(|slot| matches!(slot, ChainSlot::Hook | ChainSlot::Permission))
+        .filter(|slot| matches!(slot, ChainSlot::Permission))
         .collect()
 }
 
@@ -177,7 +174,6 @@ use peri_acp_types::command_registry::CommandRegistry;
 use peri_acp_types::cron::CronSchedulerPort;
 use peri_acp_types::event::AgentEventHandler;
 use peri_acp_types::goal::GoalController;
-use peri_acp_types::hooks::RegisteredHook;
 use peri_acp_types::identity::AgentId;
 use peri_acp_types::interaction::UserInteractionBroker;
 use peri_acp_types::mcp_skills::McpSkillRegistry;
@@ -269,7 +265,7 @@ pub struct AssemblyContext {
     // ── 模型 ──
     /// 模型名称（GitAttribution 注入用）
     pub model_name: String,
-    /// 模型显示名（hook 注入用）
+    /// 模型显示名
     pub provider_name: String,
     /// 辅助模型（goal steering / compact）
     pub auxiliary_model: Option<Arc<dyn peri_model::Model>>,
@@ -286,9 +282,7 @@ pub struct AssemblyContext {
     pub agent_catalog: Arc<dyn peri_acp_types::ports::AgentCatalogPort>,
     /// 已加载插件
     pub plugin_loaded: Vec<LoadedPlugin>,
-    /// Hook 组（每组一个 HookMiddleware 实例）
-    pub hook_groups: Vec<Vec<RegisteredHook>>,
-    /// session 启动来源（hook 注入用）
+    /// session 启动来源
     pub session_start_source: Option<String>,
     /// 会话级 MCP skill 远端注册表（SessionAccessPort 投影；None = print
     /// 模式，跳过发现与合并）。
@@ -390,7 +384,6 @@ impl Debug for AssemblyContext {
             .field("preload_skills_len", &self.preload_skills.len())
             .field("plugin_skill_roots_len", &self.plugin_skill_roots.len())
             .field("plugin_loaded_len", &self.plugin_loaded.len())
-            .field("hook_groups_len", &self.hook_groups.len())
             .field(
                 "session_start_source_present",
                 &self.session_start_source.is_some(),

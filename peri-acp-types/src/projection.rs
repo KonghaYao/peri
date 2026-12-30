@@ -82,10 +82,25 @@ pub struct ProjectionActionEntry {
     pub action: ProjectionAction,
 }
 
+/// The summary is physically appended. Its logical position is immediately after
+/// this retained own message (or at the beginning of the own region).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactRange {
+    /// Only the publishing session owns the original interval. A fork of
+    /// frozen inherited messages carries its summary without the parent bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<(MessageId, MessageId)>,
+    pub after: Option<MessageId>,
+    /// Receipts already committed by a replaced Ai response. A summary
+    /// never produces evidence that the main model saw a new source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_receipts: Vec<(MessageId, String)>,
+}
+
 /// 消息级投影指令 — 存储于 MessageFlags 中，可序列化/可恢复
 ///
 /// 本类型是 `MessageFlags.projection` 的**持久化载荷形状**（本机与远端的
-/// `messages.projection` 列都是它的 JSON）：另承载 Full 的取代关系与
+/// `messages.projection` 列都是它的 JSON）：另承载异步压缩的取代关系与
 /// [`Self::recovery_only`] 的归档正文隔离事实。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageProjectionDirective {
@@ -108,9 +123,9 @@ pub struct MessageProjectionDirective {
     /// 仅含本消息的 action entries，不含 BaseMessage 内容或 Base64
     #[serde(default)]
     pub entries: Vec<ProjectionActionEntry>,
-    /// 取代本条的摘要消息 id（Full Compact 归档时写入）。
+    /// 取代本条的摘要消息 id（异步压缩归档时写入）。
     ///
-    /// **渲染之外的事实**：写入它的同时 `entries` 为空（Full 归档按既有语义清空渲染
+    /// **渲染之外的事实**：标记原文被取代时 `entries` 为空（同时清除旧渲染
     /// 指令），因此它不产生任何渲染动作；只有 `MessageFlags.excluded` 为真时才被读取，
     /// rewind 用它精确判定「排除是否仍有依据」（见
     /// [`crate::store::history::rewind_clear_excluded_ids`]）。
@@ -119,6 +134,9 @@ pub struct MessageProjectionDirective {
     /// 保持原有身份，已发布引用继续读取同一 canonical 内容。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<MessageId>,
+    /// Present only on a published asynchronous summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_range: Option<Box<CompactRange>>,
     /// 硬记忆消息的结构化采样事实；派生请求据此按最终工具目录重算可执行入口。
     ///
     /// 只有硬记忆消息携带它；它不产生渲染动作（[`Self::entries`] 仍为空），
@@ -130,7 +148,7 @@ pub struct MessageProjectionDirective {
     pub recovery_memory: Option<Box<RecoveryMemoryProjection>>,
 }
 
-/// Full 硬记忆消息的结构化采样事实（随该消息的投影 JSON 持久化）。
+/// 旧版 Full 硬记忆消息的结构化采样事实（随该消息的
 ///
 /// 工具目录在压缩采样之后仍可能变化（`before_reason_catalog`、动态工具发布、
 /// 权限过滤）。首个 Reason 用这些事实按最终目录重新渲染可执行入口，避免把
@@ -196,6 +214,7 @@ impl Default for MessageProjectionDirective {
             policy_version: 0,
             entries: Vec::new(),
             superseded_by: None,
+            compact_range: None,
             archive_catalog: None,
             archive_group: None,
             archive_roots: Vec::new(),

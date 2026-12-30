@@ -688,12 +688,11 @@ fn test_mailbox_idle_transition_dispatches_first_queued_input() {
 
 /// [回归测试] idle 唤醒后、Receive 尚未开始前的连续提交不能合并为同一批。
 #[test]
-fn test_mailbox_suspended_burst_hands_off_only_one_input() {
+fn test_mailbox_burst_releases_only_one_prompt_per_selection() {
     let (mailbox, inbox) = crate::session::user_input_mailbox::tests::make_mailbox();
     mailbox
         .attach_external_attempt_sync(CancellationToken::new(), false)
         .expect("the attach external attempt sync fixture result is required for this assertion");
-    mailbox.enter_idle_sync();
     let first = crate::session::user_input_mailbox::tests::make_input(&mailbox, "唤醒输入");
     let second = crate::session::user_input_mailbox::tests::make_input(&mailbox, "继续排队");
     mailbox
@@ -703,6 +702,7 @@ fn test_mailbox_suspended_burst_hands_off_only_one_input() {
         .enqueue_sync(&second)
         .expect("the enqueue sync fixture result is required for this assertion");
     assert_eq!(receipt.results[0].state, UserInputState::Queued);
+    mailbox.enter_idle_sync();
     let delivered = inbox.queue_for_test().drain_all_sync();
     assert_eq!(delivered.len(), 1, "一次 idle 只能自动交接一条");
     assert_eq!(
@@ -938,10 +938,9 @@ fn test_mailbox_dispatch_after_stop_marks_explicit_continuation() {
     );
 }
 
-/// [回归测试] Stop 完成后，新的后台 continuation 仍继承 paused；新输入必须
-/// 解除暂停并交接给这个仍有效、未取消的当前执行。
+/// 旧 Stop 不能截留后台执行收尾时到达的新 Prompt。收尾之后由新执行领取。
 #[test]
-fn test_mailbox_new_input_wakes_background_attempt_after_finished_stop() {
+fn test_mailbox_new_input_survives_background_exit_after_finished_stop() {
     let (mailbox, inbox) = crate::session::user_input_mailbox::tests::make_mailbox();
     let old = mailbox
         .attach_external_attempt_sync(CancellationToken::new(), false)
@@ -952,20 +951,22 @@ fn test_mailbox_new_input_wakes_background_attempt_after_finished_stop() {
     let background = mailbox
         .attach_external_attempt_sync(CancellationToken::new(), false)
         .expect("the attach external attempt sync fixture result is required for this assertion");
-    mailbox.enter_idle_sync();
 
     let input = crate::session::user_input_mailbox::tests::make_input(&mailbox, "停止后重新发送");
     mailbox
         .enqueue_sync(&input)
         .expect("the enqueue sync fixture result is required for this assertion");
 
-    assert_eq!(mailbox.active_run_ticket(), Some(background));
+    assert_eq!(mailbox.active_run_ticket(), Some(background.clone()));
     assert!(
         mailbox.reserve_run().is_none(),
         "已有执行时不能启动第二个执行"
     );
+    mailbox.finish_attempt_sync(&background, UserInputAttemptOutcome::Completed);
+    let next = mailbox.reserve_run().expect("新 Prompt 应获得独立准入");
+    assert!(mailbox.attach_attempt_sync(&next, CancellationToken::new()));
     let received = inbox.queue_for_test().drain_all_sync();
-    assert_eq!(received.len(), 1, "应交接给当前未取消的后台执行");
+    assert_eq!(received.len(), 1, "旧 Stop 不得撤销新 Prompt");
     assert_eq!(
         received[0]
             .message()

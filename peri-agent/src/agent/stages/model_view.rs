@@ -1,19 +1,17 @@
 //! 单轮执行准备范围内的模型视图复用。
 //!
-//! Reason 的准备阶段会对同一份 transcript 反复构建模型视图：准备检查、`before_model`
-//! 之后复检、正式请求快照；每轮迭代的 Compact 阶段在判断是否 Skip 前还会先 refresh。
-//! 这些检查点之间输入通常完全未变，却各付一次全量投影与正文复制的成本。本模块只在
-//! **内容修订确实未变**时复用同一份已渲染视图（`Arc` 共享，不复制正文）。
+//! Compact 的压力检查、Reason 的准备检查和最终请求可以共享同一份已渲染视图。
+//! 在新消息进入、旧投影改变或异步摘要发布后，内容修订使原快照失效。
+//! 内容修订未变时，通过 `Arc` 复用视图，避免再次投影和复制正文。
 //!
 //! 调用方划定作用域：每轮迭代入口 [`ModelViewScope::reset`]（覆盖本轮 Compact 检查
 //! 与随后的 Reason 准备），取到正式请求快照后 [`ModelViewScope::release`]。缓存因此
-//! 不跨迭代常驻（Compact 会用 `std::mem::take` 整体换出 transcript，跨执行复用等于
-//! 拿旧实例的内容猜新实例）。
+//! 不跨迭代常驻。后台任务独立持有候选区间，不持有模型视图或热态写锁。
 //!
-//! 生命周期一律按「同一时刻至多一份整份正文存活」约束，三条约束分别由三处实现：
+//! 缓存按以下规则释放：
 //! 1. 键不匹配时先丢旧项、再渲染新视图（[`ModelViewScope::view`]）；
-//! 2. 只有确实要构造 Full 摘要视图时释放（`compact_v2::FullSummaryNotice`，由
-//!    `stages::compact` 传入）；无变化路径不释放，缓存继续复用；
+//! 2. 启动生成任务或发布摘要前释放（`stages::compact`）。
+//!    未改变内容的普通检查复用已有渲染结果。
 //! 3. 退出准备作用域统一释放，hook 错误与提前取消等返回路径都不留正文
 //!    （[`ModelViewScope::release_guard`]）。
 
@@ -33,8 +31,6 @@ use crate::session::transcript::{MessageTranscript, TranscriptRevision};
 struct CachedModelView {
     revision: TranscriptRevision,
     capabilities: ProviderCapabilities,
-    /// 保护集合/诊断版本；与 transcript 修订共同决定是否可复用。
-    protected_version: u64,
     messages: Arc<Vec<BaseMessage>>,
     /// 测试观察点：本项持有一份整份正文，随缓存项一起释放（只需析构副作用）。
     #[cfg(test)]
@@ -105,58 +101,30 @@ impl ModelViewScope {
     ///
     /// 键不匹配时旧视图已经不可复用，必须先把它移出槽再渲染：否则旧正文会一直存活
     /// 到新视图渲染结束，重建期间两份整份正文同时驻留。
-    #[cfg(test)]
     pub(crate) fn view(
         &self,
         transcript: &MessageTranscript,
         capabilities: &ProviderCapabilities,
     ) -> AgentResult<Arc<Vec<BaseMessage>>> {
-        self.view_inner(
-            transcript,
-            capabilities,
-            &crate::session::async_result_mailbox::ProtectedResults::default(),
-        )
-    }
-
-    /// 带待处理结果保护集合的视图；保护/诊断版本参与缓存键，canonical 修订
-    /// 未变但 Ready/Blocked/Covered 切换时也必须重建。
-    pub(crate) fn view_with_protected(
-        &self,
-        transcript: &MessageTranscript,
-        capabilities: &ProviderCapabilities,
-        protected: &crate::session::async_result_mailbox::ProtectedResults,
-    ) -> AgentResult<Arc<Vec<BaseMessage>>> {
-        self.view_inner(transcript, capabilities, protected)
-    }
-
-    fn view_inner(
-        &self,
-        transcript: &MessageTranscript,
-        capabilities: &ProviderCapabilities,
-        protected: &crate::session::async_result_mailbox::ProtectedResults,
-    ) -> AgentResult<Arc<Vec<BaseMessage>>> {
         let revision = transcript.view_revision();
-        let protected_version = protected.version;
 
-        if let Some(hit) = self.take_matching(revision, capabilities, protected_version) {
+        if let Some(hit) = self.take_matching(revision, capabilities) {
             return Ok(hit);
         }
 
-        let messages = Arc::new(
-            crate::agent::compact_v2::projection::render_persisted_llm_view_with_protected(
-                transcript,
-                capabilities,
-                protected,
-            )?,
-        );
+        let mut rendered = crate::agent::compact_v2::projection::render_persisted_llm_view(
+            transcript,
+            capabilities,
+        )?;
+        for message in &mut rendered {
+            if let BaseMessage::Ai { used_inputs, .. } = message {
+                *used_inputs = Vec::new();
+            }
+        }
+        let messages = Arc::new(rendered);
         #[cfg(test)]
         self.renders.fetch_add(1, Ordering::Relaxed);
-        self.store(
-            revision,
-            capabilities.clone(),
-            protected_version,
-            Arc::clone(&messages),
-        );
+        self.store(revision, capabilities.clone(), Arc::clone(&messages));
         Ok(messages)
     }
 
@@ -203,15 +171,10 @@ impl ModelViewScope {
         &self,
         revision: TranscriptRevision,
         capabilities: &ProviderCapabilities,
-        protected_version: u64,
     ) -> Option<Arc<Vec<BaseMessage>>> {
         let mut cached = self.cached.lock();
         match cached.as_ref() {
-            Some(entry)
-                if entry.revision == revision
-                    && entry.capabilities == *capabilities
-                    && entry.protected_version == protected_version =>
-            {
+            Some(entry) if entry.revision == revision && entry.capabilities == *capabilities => {
                 Some(Arc::clone(&entry.messages))
             }
             _ => {
@@ -226,7 +189,6 @@ impl ModelViewScope {
         &self,
         revision: TranscriptRevision,
         capabilities: ProviderCapabilities,
-        protected_version: u64,
         messages: Arc<Vec<BaseMessage>>,
     ) {
         #[cfg(test)]
@@ -234,7 +196,6 @@ impl ModelViewScope {
         *self.cached.lock() = Some(CachedModelView {
             revision,
             capabilities,
-            protected_version,
             messages,
             #[cfg(test)]
             _live: live,

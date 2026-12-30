@@ -7,7 +7,7 @@ use peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES;
 fn explicit_policy_gates_defaults_without_gating_configuration_io() {
     let directory = tempfile::tempdir().unwrap();
     let global_path = directory.path().join("settings.json");
-    let claude_home = directory.path().join("claude");
+    let plugin_home = directory.path().join("claude");
     std::fs::write(
         &global_path,
         r#"{"mcpServers":{"external":{"command":"echo"}}}"#,
@@ -20,7 +20,7 @@ fn explicit_policy_gates_defaults_without_gating_configuration_io() {
     ] {
         let (config, _) = super::load_merged_config_full_with_paths(
             directory.path(),
-            &claude_home,
+            &plugin_home,
             &global_path,
             &policy,
         )
@@ -48,7 +48,7 @@ fn explicit_policy_gates_defaults_without_gating_configuration_io() {
 fn builtin_closure_list_survives_configuration_reads_and_disabled_updates() {
     let directory = tempfile::tempdir().unwrap();
     let global_path = directory.path().join("settings.json");
-    let claude_home = directory.path().join("claude");
+    let plugin_home = directory.path().join("claude");
     let closures: serde_json::Map<String, serde_json::Value> = BUILTIN_MCP_INSTANCES
         .iter()
         .map(|instance| {
@@ -66,7 +66,7 @@ fn builtin_closure_list_survives_configuration_reads_and_disabled_updates() {
 
     let (config, _) = super::load_merged_config_full_with_paths(
         directory.path(),
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -87,7 +87,7 @@ fn builtin_closure_list_survives_configuration_reads_and_disabled_updates() {
         .unwrap();
     let (config, _) = super::load_merged_config_full_with_paths(
         directory.path(),
-        &claude_home,
+        &plugin_home,
         &global_path,
         &BuiltinInjectionPolicy::legacy_instances(),
     )
@@ -109,7 +109,7 @@ fn builtin_closure_list_survives_configuration_reads_and_disabled_updates() {
 fn disabled_policy_does_not_bypass_builtin_admission() {
     let directory = tempfile::tempdir().unwrap();
     let global_path = directory.path().join("settings.json");
-    let claude_home = directory.path().join("claude");
+    let plugin_home = directory.path().join("claude");
     for fragment in [
         serde_json::json!({"command": "echo"}),
         serde_json::json!({"disabled": true, "system_mcp": true}),
@@ -121,7 +121,7 @@ fn disabled_policy_does_not_bypass_builtin_admission() {
         .unwrap();
         let error = super::load_merged_config_full_with_paths(
             directory.path(),
-            &claude_home,
+            &plugin_home,
             &global_path,
             &BuiltinInjectionPolicy::none(),
         )

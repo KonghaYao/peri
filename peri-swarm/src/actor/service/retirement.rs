@@ -510,18 +510,14 @@ impl AcpSwarmService {
 
     /// Ask the host which background work it still owns before an idle close.
     ///
-    /// A zero snapshot skips the probe entirely: it already proves there is no
-    /// host-owned work to verify. A nonzero snapshot is only a hint, so the probe
-    /// replaces it — but never with a result older than a newer turn snapshot
-    /// (see [`SessionRuntime::refresh_pending_background`]). A failed or timed-out
-    /// probe keeps the last snapshot, because a host that cannot answer may still
-    /// own the work.
-    async fn refresh_background_holders(&self, logical_id: &LogicalId) {
+    /// A previous Turn can finish before a new observer, message or delivery
+    /// retry arrives. No live host may be retired on the strength of that snapshot.
+    async fn refresh_background_holders(&self, logical_id: &LogicalId) -> bool {
         let Some(runtime) = self.slot_for(logical_id) else {
-            return;
+            return true;
         };
-        if runtime.pending_background() == 0 {
-            return;
+        if runtime.pending_background() == 0 && !runtime.child.owns_host().await {
+            return true;
         }
         match peri_time::timeout(
             BACKGROUND_PROBE_TIMEOUT,
@@ -529,11 +525,14 @@ impl AcpSwarmService {
         )
         .await
         {
-            Ok(Ok(pending)) => tracing::debug!(
-                logical_id = logical_id.as_str(),
-                pending,
-                "host-confirmed background work before an idle close"
-            ),
+            Ok(Ok(pending)) => {
+                tracing::debug!(
+                    logical_id = logical_id.as_str(),
+                    pending,
+                    "host-confirmed background work before an idle close"
+                );
+                return true;
+            }
             Ok(Err(error)) => tracing::warn!(
                 logical_id = logical_id.as_str(),
                 error = %error,
@@ -546,6 +545,7 @@ impl AcpSwarmService {
                 "the host did not answer the background probe; keeping the last snapshot"
             ),
         }
+        false
     }
 
     /// Idle retirement: no open turn, no background work, no Vault host.
@@ -561,8 +561,12 @@ impl AcpSwarmService {
         // Only the read-only preflight is cancellable. Once a host is taken out
         // of its slot the caller must receive its actual shutdown report.
         let probe = async {
-            self.refresh_background_holders(logical_id).await;
-            self.retirement_blockers(logical_id, true).await
+            let confirmed = self.refresh_background_holders(logical_id).await;
+            let mut blockers = self.retirement_blockers(logical_id, true).await?;
+            if !confirmed {
+                blockers.pending_background = blockers.pending_background.max(1);
+            }
+            Ok::<_, SwarmError>(blockers)
         };
         let blockers = if grace.is_zero() {
             probe.await?

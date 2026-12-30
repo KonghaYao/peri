@@ -34,7 +34,7 @@ pub struct LangfuseTracer {
     /// (StageStarted 被注册闸门缓存后重放,bridge 的 active_stage 收不到;
     /// StageEnded 分支查 active_stage 失败时到此处领取)
     pub(crate) replayed_stage_handles: std::collections::HashMap<String, StageHandle>,
-    /// 当前 stage-compact 阶段中是否有实际 compact 工作（micro/full）
+    /// 当前 Compact 阶段是否实际执行压缩工作。
     pub(crate) compact_work_done: bool,
     /// agent-run observation 的开始时间（推迟到 on_turn_end 创建时设置）
     pub(crate) agent_start_time: Option<String>,

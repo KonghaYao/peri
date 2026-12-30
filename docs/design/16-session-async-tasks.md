@@ -20,16 +20,16 @@ MCP 任务按真实 task ID 查询状态；`subscriptions/listen` 通知加速�
 
 | 边界 | 业务含义 |
 | --- | --- |
-| 结果接纳 | 会话 `AsyncResultMailbox` 登记为 Queued，相同 ID 的内容必须一致 |
-| Receive 确认历史 | 状态为 Ready；结果进入未处理保护集合，Compact 应保留其后续可见性 |
-| 模型请求包含该结果 | InFlight 的请求回执固定本次实际带入的消息 ID |
-| 有效模型响应提交 | 转 Covered，释放对应处理责任与正文引用；执行失败或 Stop 分别保留 Blocked / Suspended |
+| 结果接纳 | 目标 MQ 验证稳定的投递 ID 与正文。首次接纳按策略申请激活，同内容重投只核对事实。 |
+| Receive 确认历史 | 移交成功后，由历史保护仍需主模型处理的来源。 |
+| 模型请求包含该结果 | Reason 固定实际请求包含的来源及正文版本。 |
+| 有效模型响应提交 | 一次提交仅结清该次请求已使用的来源。失败、失效、空回答和未完成的流保留保护。 |
 
-活跃执行自行消费新结果，空闲会话按消息策略和运行资格继续。停止和关闭优先；旧执行的唤醒不能绕过新代次的准入。[结果 mailbox](../../peri-agent/src/session/async_result_mailbox.rs) · [投递事务](14-thread-mq.md)
+执行期间的后续 Step 可摄取新结果。执行已退出时，由 Runtime 依据入队资格调度。停止、关闭和代次按原执行归属核验。[首次处理确认](13-message-transcript.md#首次处理确认) · [投递事务](14-thread-mq.md)
 
 ## 4. 中断后的工作
 
-进程重启会失去原运行栈、任务票据、订阅和结果 mailbox。重新进入时，可从持久工作意图、历史与 MQ 在相同 thread 建立新运行；不能从丢失的票据重放曾发起的外部操作。[按需恢复](17-session-durability.md)
+进程重启后重新核对持久化的 MQ、历史、执行资格和任务所有者。无法核实的外部操作保留未知状态，禁止重放写入。验收响应丢失时按同一身份重投原结果。[按需恢复](17-session-durability.md)
 
 ## 5. 取消与关闭
 
@@ -39,7 +39,7 @@ MCP 任务按真实 task ID 查询状态；`subscriptions/listen` 通知加速�
 
 会话持续监听队列，当前运行中优先由原执行摄取；自然退出时再检查是否有符合策略的新结果。调度器在 prompt lock 内复核代次、关闭状态和激活许可，避免同一结果启动并行运行。取消、失败后的同一批输入不会无限重试；可继续处理的新结果仍应按实际策略判定。[执行激活](10-agent-loop.md)
 
-**现行**（D4）：没有用户新输入时，为处理后台结果、pending result 或崩溃恢复而自动发起的执行派发，每次创建新的 Attempt，并归属开启相关工作的原 Turn，不新建 Turn。宿主通过 Attempt 结束 idle 的 `_meta.peri.pendingContinuation: bool` 与 `_meta.peri.runKind="continuation"` 报告；不向宿主传 TurnId（D7）。Swarm 把恢复 continuation 采纳为原 Turn 的下一 Attempt，等待期不产生新的官方 Turn 事件，终态只在最后一次 Attempt 结算且无后续自动续跑时写入；等待期取消保留已累计 `started_at` / `usage`。原 Turn 已终态（尤其用户取消）后到达的后台结果不重开原 Turn、不新建 Turn、不计原 Turn 用量，按无 Turn 的独立 Attempt 处理。直接 ACP / stdio（无 Turn）、cron / scheduled 等非 Turn 来源、子 Agent / Workflow 内部执行不在该归属内。
+仍开放的 Swarm Turn 可把符合条件的后台回报纳入后续 Attempt。Turn 的等待、用量、收件人、输出和终态由 Swarm 维护。长期监控继续存活不等于测试报告尚未交付。已经结束的 Turn 不因迟到结果重新打开。普通对话只依据历史与新输入推进。
 
 ## 7. Child 有界收尾
 

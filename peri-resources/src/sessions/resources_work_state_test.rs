@@ -282,12 +282,12 @@ async fn work_state_write_to_missing_thread_is_not_found() {
     ));
 }
 
-fn pending_input(text: &str, policy: MessagePolicy) -> MqInput {
+fn pending_input(text: &str, source: MessageSource, policy: MessagePolicy) -> MqInput {
     let id = peri_acp_types::messages::MessageId::new();
     MqInput {
         id,
         kind: MessageKind::Prompt,
-        source: MessageSource::UserInput,
+        source,
         payload: PersistedPayload::Message(BaseMessage::Human {
             id,
             content: text.into(),
@@ -298,7 +298,7 @@ fn pending_input(text: &str, policy: MessagePolicy) -> MqInput {
     }
 }
 
-/// 仍有待处理的 `EnsureProcessing` 消息时收尾保持 `working`：不能覆盖刚到的消息。
+/// 新到的通道消息具有独立运行资格，旧 turn 收尾不得覆盖它。
 #[tokio::test]
 async fn settle_work_state_keeps_working_while_processing_is_pending() {
     let fixture = Fixture::new().await;
@@ -313,7 +313,11 @@ async fn settle_work_state_keeps_working_while_processing_is_pending() {
         .facade
         .mq_enqueue(
             &id,
-            pending_input("still queued", MessagePolicy::ensure_processing()),
+            pending_input(
+                "still queued",
+                MessageSource::ChannelMessage,
+                MessagePolicy::ensure_processing(),
+            ),
         )
         .await
         .unwrap();
@@ -335,7 +339,7 @@ async fn settle_work_state_keeps_working_while_processing_is_pending() {
     );
 }
 
-/// 没有待处理工作时收尾把 `working` 收敛为 `idle`；Passive 消息不构成待处理工作。
+/// 被动通知和未获发送准入的用户草稿均不能延长当前运行。
 #[tokio::test]
 async fn settle_work_state_returns_working_to_idle_without_pending_work() {
     let fixture = Fixture::new().await;
@@ -346,11 +350,20 @@ async fn settle_work_state_returns_working_to_idle_without_pending_work() {
         .set_work_state(&id, WorkState::Working)
         .await
         .unwrap();
-    fixture
-        .facade
-        .mq_enqueue(&id, pending_input("info only", MessagePolicy::passive()))
-        .await
-        .unwrap();
+    for input in [
+        pending_input(
+            "info only",
+            MessageSource::ChannelMessage,
+            MessagePolicy::passive(),
+        ),
+        pending_input(
+            "unselected draft",
+            MessageSource::UserInput,
+            MessagePolicy::ensure_processing(),
+        ),
+    ] {
+        fixture.facade.mq_enqueue(&id, input).await.unwrap();
+    }
 
     assert!(
         fixture

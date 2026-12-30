@@ -132,11 +132,7 @@ async fn assert_dual_path_schema_survives_dispatch(
         Some(_) => json!({"name": "DualPath", "arguments": {"path": "requested/root"}}),
         None => json!({"path": "requested/root"}),
     };
-    let raw_call = ToolCall::new(
-        "dual-path",
-        wrapper_name.unwrap_or("DualPath"),
-        call_input,
-    );
+    let raw_call = ToolCall::new("dual-path", wrapper_name.unwrap_or("DualPath"), call_input);
     let reasoning = Reasoning::with_tools("", vec![raw_call.clone()]);
     // 真实模型路径会带上本条 assistant 消息；审批补发的 ToolStarted 必须携带同一
     // 身份，TUI 才能在纯工具轮次建立可淘汰归属。
@@ -231,7 +227,8 @@ async fn test_dispatch_preserves_approved_replacement_of_declared_path() {
 
 #[tokio::test]
 async fn test_approved_wrapper_started_uses_edited_target_input() {
-    assert_dual_path_schema_survives_dispatch(Some("approved/root"), Some("ExecuteExtraTool")).await;
+    assert_dual_path_schema_survives_dispatch(Some("approved/root"), Some("ExecuteExtraTool"))
+        .await;
     assert_dual_path_schema_survives_dispatch(Some("approved/root"), Some("ToolInvoke")).await;
 }
 
@@ -354,4 +351,186 @@ async fn test_approval_rejection_started_carries_origin_message_id() {
         "审批拒绝补发的 ToolStarted 必须携带 assistant 消息身份与可回读标记"
     );
     assert!(ended, "rejection must emit ToolEnded");
+}
+
+/// §12.4 同一个工具的三次调用，只能靠调用 ID 配对，不能依赖完成顺序或工具名。
+#[tokio::test]
+async fn mixed_approval_reversed_parallel_results_reach_next_reason_by_id() {
+    use crate::agent::react::{ReactLLM, StreamingContext};
+    use crate::agent::stages::reason::run_reason;
+    use crate::agent::stages::ReasonInput;
+    use peri_acp_types::error::ToolRejectionCause;
+    use tokio::sync::{Barrier, Notify};
+
+    struct RejectMiddle;
+    #[async_trait::async_trait]
+    impl Middleware for RejectMiddle {
+        fn name(&self) -> &str {
+            "RejectMiddle"
+        }
+
+        async fn before_tools_batch(
+            &self,
+            _state: &mut dyn hook_state::BeforeToolState,
+            calls: &[ToolCall],
+        ) -> Vec<AgentResult<ToolCall>> {
+            assert_eq!(calls.len(), 3);
+            calls
+                .iter()
+                .map(|call| {
+                    if call.id == "blocked" {
+                        Err(AgentError::ToolRejected {
+                            tool: call.name.clone(),
+                            reason: "denied middle call".into(),
+                            cause: ToolRejectionCause::UserRejected,
+                        })
+                    } else {
+                        Ok(call.clone())
+                    }
+                })
+                .collect()
+        }
+    }
+
+    struct Probe {
+        both_started: Barrier,
+        fast_finished: Notify,
+        invoked: parking_lot::Mutex<Vec<String>>,
+        completed: parking_lot::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl BaseTool for Probe {
+        fn name(&self) -> &str {
+            "ParallelProbe"
+        }
+        fn description(&self) -> &str {
+            "records completion order"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type":"object","properties":{"label":{"type":"string"}}})
+        }
+
+        async fn invoke(
+            &self,
+            input: serde_json::Value,
+            _ctx: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            let label = input["label"].as_str().unwrap();
+            self.invoked.lock().push(label.into());
+            assert_ne!(label, "blocked");
+            self.both_started.wait().await;
+            if label == "slow" {
+                self.fast_finished.notified().await;
+            }
+            self.completed.lock().push(label.into());
+            if label == "fast" {
+                self.fast_finished.notify_one();
+            }
+            Ok(format!("result-{label}"))
+        }
+    }
+
+    #[derive(Default)]
+    struct NextRequest(parking_lot::Mutex<Vec<BaseMessage>>);
+    #[async_trait::async_trait]
+    impl ReactLLM for NextRequest {
+        async fn generate_reasoning(
+            &self,
+            messages: &[BaseMessage],
+            _tools: &[&dyn BaseTool],
+            _streaming: Option<StreamingContext>,
+        ) -> AgentResult<Reasoning> {
+            *self.0.lock() = messages.to_vec();
+            Ok(Reasoning::with_answer("", "done"))
+        }
+        fn model_name(&self) -> String {
+            "next-request".into()
+        }
+    }
+
+    let mut ctx = make_test_ctx();
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("run the batch"));
+    let tool = Arc::new(Probe {
+        both_started: Barrier::new(2),
+        fast_finished: Notify::new(),
+        invoked: Default::default(),
+        completed: Default::default(),
+    });
+    ctx.runtime
+        .tools
+        .write()
+        .insert(tool.name().into(), tool.clone());
+    let mut chain = MiddlewareChain::new();
+    chain.add(Box::new(RejectMiddle));
+    ctx.runtime.middleware_chain = Arc::new(chain);
+    let next = Arc::new(NextRequest::default());
+    ctx.runtime.llm = next.clone();
+    let calls = ["slow", "blocked", "fast"]
+        .into_iter()
+        .map(|label| ToolCall::new(label, tool.name(), json!({"label": label})))
+        .collect();
+    let reasoning = Reasoning::with_tools("", calls);
+    let catalog = ctx
+        .runtime
+        .tool_catalog
+        .pin_working_tools(&ctx.runtime.tools.read())
+        .unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::agent::stages::tool_dispatch::dispatch_tools(
+            &ctx,
+            &reasoning,
+            &catalog,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("approved calls must reach the barrier concurrently")
+    .unwrap();
+
+    let mut invoked = tool.invoked.lock().clone();
+    invoked.sort();
+    assert_eq!(invoked, ["fast", "slow"]);
+    assert_eq!(*tool.completed.lock(), ["fast", "slow"]);
+    assert_eq!(outcome.results.len(), 3);
+    for (call, result) in &outcome.results {
+        assert_eq!(call.id, result.tool_call_id);
+        assert_eq!(result.is_error, call.id == "blocked");
+        if result.is_error {
+            assert_eq!(
+                result.rejection_cause,
+                Some(ToolRejectionCause::UserRejected)
+            );
+        } else {
+            assert_eq!(result.output, format!("result-{}", call.id));
+        }
+    }
+
+    run_reason(ReasonInput {
+        context: ctx,
+        has_tool_calls: true,
+    })
+    .await
+    .unwrap();
+    let messages = next.0.lock();
+    let mut receipts = BTreeMap::new();
+    for message in messages.iter() {
+        if let BaseMessage::Tool {
+            tool_call_id,
+            is_error,
+            ..
+        } = message
+        {
+            assert!(receipts
+                .insert(tool_call_id.as_str(), (*is_error, message.content()))
+                .is_none());
+        }
+    }
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts["slow"], (false, "result-slow".to_string()));
+    assert_eq!(receipts["fast"], (false, "result-fast".to_string()));
+    assert!(receipts["blocked"].0 && !receipts["blocked"].1.is_empty());
 }

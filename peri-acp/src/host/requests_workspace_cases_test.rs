@@ -5,7 +5,6 @@ use async_trait::async_trait;
 
 use peri_acp_types::workspace::SessionBinding;
 use peri_middlewares::permission::shared_mode::PermissionMode;
-use peri_resources::sessions::SqliteThreadStore;
 use serde_json::json;
 use serde_json::Value;
 use serial_test::serial;
@@ -372,7 +371,6 @@ async fn worktree_new_resources_use_the_target_directory() {
     let main = main.expect("target workspace instruction resource must be readable");
     assert!(main.contains("TARGET_FROZEN_CONFIGURATION"));
     assert!(!main.contains("STARTUP_FROZEN_CONFIGURATION"));
-    assert!(environment.cfg.hook_groups.is_empty());
     assert_eq!(cfg.session_manager.get_session(id).unwrap().cwd, state.cwd);
     crate::host::requests::handle_request(
         "session/close",
