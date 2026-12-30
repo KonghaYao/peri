@@ -453,6 +453,57 @@ async fn failure_does_not_restart_the_same_generation() {
 }
 
 #[test]
+fn only_completed_builtin_exchanges_can_leave_the_active_view() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    use peri_acp_types::tools::{ContextRetention, ToolExecutionEvidence, ToolExecutionStatus};
+    let tools = Retention::from([("read".into(), ContextRetention::Recomputable)]);
+    let config = CompactConfig::default();
+    for status in [
+        ToolExecutionStatus::Unknown,
+        ToolExecutionStatus::Running,
+        ToolExecutionStatus::RunningAfterTimeout,
+        ToolExecutionStatus::Failed,
+        ToolExecutionStatus::Cancelled,
+        ToolExecutionStatus::TimedOut,
+        ToolExecutionStatus::Completed,
+    ] {
+        let mut history = crate::session::MessageTranscript::new();
+        history.append(BaseMessage::ai_with_tool_calls(
+            "",
+            vec![crate::messages::ToolCallRequest::new(
+                "old",
+                "Read",
+                serde_json::json!({}),
+            )],
+        ));
+        history.append(BaseMessage::tool_result_with_execution(
+            "old",
+            "historical data ".repeat(500),
+            false,
+            Some(ToolExecutionEvidence {
+                status,
+                exit_code: None,
+                output_ref: None,
+                output_truncated: false,
+                task_id: None,
+            }),
+        ));
+        let receipt = history
+            .request_receipt(&history.visible_model_messages().unwrap())
+            .unwrap();
+        let mut ai = BaseMessage::ai("inspected");
+        receipt.bind(&mut ai);
+        history.append(ai);
+        let candidate = Segment::capture(&history, &config, &tools, u64::MAX, 0).unwrap();
+        assert_eq!(
+            candidate.is_some(),
+            status == ToolExecutionStatus::Completed,
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
 fn summary_must_shrink_the_exact_segment_and_cannot_cross_a_barrier() {
     use crate::agent::compact_v2::selection::{Retention, Segment};
     let mut history = crate::session::transcript::MessageTranscript::new();
