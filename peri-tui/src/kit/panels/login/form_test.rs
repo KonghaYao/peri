@@ -449,3 +449,23 @@ fn keyboard_focus_scrolls_into_the_short_panel_viewport() {
         offset + height
     );
 }
+
+#[test]
+#[serial]
+fn login_paste_in_a_wide_field_preserves_the_suffix_and_reports_line_breaks() {
+    let mut state = LoginEditState::new_provider(&super::login_config(), None);
+    state.base_url = "左右".into();
+    let mut cursor = 1;
+    super::edit_handler::handle_login_paste(
+        &mut cursor,
+        &mut state,
+        LoginField::BaseUrl,
+        "a\u{2028}中\u{2029}b",
+    );
+    assert_eq!(state.base_url, "左a中b右");
+    assert_eq!(cursor, 4);
+    assert_eq!(
+        state.inline_error.as_ref().map(|e| e.field),
+        Some(LoginField::BaseUrl)
+    );
+}

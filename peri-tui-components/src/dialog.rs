@@ -5,12 +5,12 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 use ratatui::widgets::{Clear, Widget};
 
-use crate::overlay::{OverlayFrame, OverlayHit, hit};
+use crate::overlay::{OverlayAction, OverlayFrame, OverlayHit, hit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -43,6 +43,49 @@ impl Default for Dialog {
 }
 
 impl Dialog {
+    /// Attach event routing to a dialog already drawn by the host. Without
+    /// measured bounds it can receive keys, but cannot act on pointer events.
+    #[must_use]
+    pub fn for_frame(area: Option<Rect>) -> Self {
+        Self {
+            open: true,
+            area: area.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// Interpret Enter / Escape and click-as-Enter for a confirmation dialog.
+    /// The optional back button is relative to the last drawn frame. Clicking
+    /// either horizontal border confirms, while backdrop clicks never decide.
+    /// The host validates the decision against its snapshot before closing.
+    #[must_use]
+    pub fn decision(&self, event: &Event, back: Option<Rect>) -> Option<OverlayAction> {
+        if !self.open {
+            return None;
+        }
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                match key.code {
+                    KeyCode::Enter => Some(OverlayAction::Confirm),
+                    KeyCode::Esc if self.dismissible => Some(OverlayAction::Back),
+                    _ => None,
+                }
+            }
+            Event::Mouse(mouse)
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && hit(mouse, self.area) != OverlayHit::Outside =>
+            {
+                let point = (mouse.column - self.area.x, mouse.row - self.area.y).into();
+                if back.is_some_and(|rect| rect.contains(point)) {
+                    Some(OverlayAction::Back)
+                } else {
+                    Some(OverlayAction::Confirm)
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn open(&mut self) {
         self.open = true;
     }

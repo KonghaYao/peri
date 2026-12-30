@@ -14,6 +14,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
+mod grid;
+pub use grid::Grid;
+
 use crate::choice::{ChoiceKind, Listbox};
 use crate::list::ListRowStyles;
 use crate::text::truncate_to_width;

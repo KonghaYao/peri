@@ -126,3 +126,39 @@ fn disabled_table_keeps_selection_and_ignores_clicks_and_typeahead() {
     );
     assert_eq!(table.selections().collect::<Vec<_>>(), [0]);
 }
+
+#[test]
+fn scrolling_grid_ignores_fixed_rows_borders_overflow_and_empty_views() {
+    let panel = Rect::new(2, 5, 60, 14);
+    let body = Grid::body(panel, 4, 2);
+    assert_eq!((body.y, body.height), (10, 6));
+    for screen_row in 0..body.y + 3 {
+        assert_eq!(Grid::item_at(screen_row, body, 0, 2), None);
+    }
+    assert_eq!(Grid::item_at(13, body, 0, 2), Some(0));
+    assert_eq!(Grid::item_at(14, body, 0, 2), Some(1));
+    assert_eq!(Grid::item_at(15, body, 0, 2), None); // bottom border
+    assert_eq!(Grid::item_at(16, body, 0, 10), None); // fixed footer
+    assert_eq!(Grid::item_at(10, body, 4, 10), Some(1));
+    assert_eq!(Grid::item_at(10, body, 100, 10), None);
+    assert_eq!(Grid::item_at(11, body, usize::MAX, 10), None);
+    assert_eq!(Grid::item_at(10, body, 4, 0), None);
+    assert!(Grid::body(panel, usize::MAX, usize::MAX).is_empty());
+}
+
+#[test]
+fn scrolling_grid_reveals_data_rows_without_scrolling_past_the_border() {
+    use ratatui_kit::components::scroll_view::ScrollViewState;
+    let mut state = ScrollViewState::default();
+    let body = Rect::new(0, 5, 30, 5);
+    for (row, start) in [(4, 3), (19, 18), (0, 3)] {
+        Grid::reveal(&mut state, row, 20, body);
+        assert_eq!(state.offset().y, start);
+        assert!(
+            body.rows()
+                .any(|r| Grid::item_at(r.y, body, start.into(), 20) == Some(row))
+        );
+    }
+    Grid::reveal(&mut state, 0, 1, body);
+    assert_eq!(state.offset().y, 0);
+}

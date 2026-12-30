@@ -58,7 +58,7 @@ pub(crate) fn dispatch_browse(market: State<MarketState>) {
     let scope = current_scope();
     let mut guard = market.write();
     guard.ensure_sources();
-    let query = guard.editor.text.trim().to_string();
+    let query = guard.editor.value().trim().to_string();
     if !query.is_empty()
         && query.chars().count() < SHORT_SEARCH_LIMIT
         && source_requires_min_query(&guard.source_alias)

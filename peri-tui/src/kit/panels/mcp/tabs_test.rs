@@ -18,7 +18,7 @@ fn opening_defaults_to_installed_without_market_fetch() {
 fn market_preserves_query_and_selection_across_tab_cycles() {
     let mut market = super::market::MarketState::default();
     market.query = "filesystem".into();
-    market.editor.text = "filesystem".into();
+    market.editor.set_value("filesystem");
     market.selected = 3;
     market.scroll_offset = 6;
     market.fetched_once = true;
@@ -36,6 +36,7 @@ fn market_preserves_query_and_selection_across_tab_cycles() {
     let back = super::tabs::cycle_backward(McpViewTab::Doctor);
     assert_eq!(back, McpViewTab::Market);
     assert_eq!(market.query, "filesystem");
+    assert_eq!(market.editor.value(), "filesystem");
     assert_eq!(market.selected, 3);
     assert_eq!(market.scroll_offset, 6);
     assert_eq!(market.items.len(), 1);
@@ -57,4 +58,38 @@ fn source_switch_clears_results_and_requires_refetch() {
     market.select_source(0);
     assert!(!market.fetched_once);
     assert!(market.items.is_empty());
+}
+
+#[test]
+fn market_draft_fields_keep_separate_carets_and_show_the_url_tail() {
+    use ratatui_kit::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut market = super::market::MarketState::default();
+    market.begin_add_source();
+    let draft = market.add_source.as_mut().unwrap();
+    draft.alias.set_value("组队");
+    draft
+        .active_mut()
+        .key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    draft.toggle_field();
+    draft
+        .active_mut()
+        .insert_str("https://registry.example.org/very-long-registry-end");
+    draft.toggle_field();
+    draft
+        .active_mut()
+        .key(KeyEvent::new(KeyCode::Char('小'), KeyModifiers::NONE));
+    assert_eq!(draft.alias.value(), "组小队");
+    draft.toggle_field();
+    let mut header = Vec::new();
+    super::market::render_market(
+        &mut header,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &market,
+        &peri_theme::builtin::dark_theme(),
+        34,
+    );
+    let url = &header[2];
+    assert!(url.width() <= 34);
+    assert!(url.to_string().contains("registry-end"));
 }

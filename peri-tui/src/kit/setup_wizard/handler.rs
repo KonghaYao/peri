@@ -12,6 +12,7 @@ use crate::i18n;
 use crate::kit::atoms;
 use crate::kit::atoms::SETUP_WIZARD;
 
+use peri_tui_components::input::TextField;
 use peri_tui_components::panel_mouse::ListLayout;
 use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui_kit::prelude::EventResult;
@@ -495,95 +496,31 @@ fn handle_text_input(
     state: &mut SetupWizardState,
     key: &ratatui_kit::crossterm::event::KeyEvent,
 ) -> bool {
-    use KeyCode::*;
-    let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-
-    match key.code {
-        Char(ch) if !is_ctrl => {
-            let mut val = get_raw_field_value(state);
-            let chars: Vec<char> = val.chars().collect();
-            let pos = state.edit_cursor_pos.min(chars.len());
-            let prefix: String = chars[..pos].iter().collect();
-            let suffix: String = chars[pos..].iter().collect();
-            val = format!("{}{}{}", prefix, ch, suffix);
-            state.edit_cursor_pos = pos + 1;
-            state.set_active_field_value(val);
-            true
-        }
-        Backspace if !is_ctrl => {
-            let mut val = get_raw_field_value(state);
-            let chars: Vec<char> = val.chars().collect();
-            if state.edit_cursor_pos > 0 && state.edit_cursor_pos <= chars.len() {
-                let prefix: String = chars[..state.edit_cursor_pos - 1].iter().collect();
-                let suffix: String = chars[state.edit_cursor_pos..].iter().collect();
-                val = format!("{}{}", prefix, suffix);
-                state.edit_cursor_pos -= 1;
-            } else if state.edit_cursor_pos > chars.len() && !chars.is_empty() {
-                let prefix: String = chars[..chars.len() - 1].iter().collect();
-                val = prefix;
-                state.edit_cursor_pos = chars.len() - 1;
-            }
-            state.set_active_field_value(val);
-            true
-        }
-        Delete => {
-            let val = get_raw_field_value(state);
-            let chars: Vec<char> = val.chars().collect();
-            if state.edit_cursor_pos < chars.len() {
-                let prefix: String = chars[..state.edit_cursor_pos].iter().collect();
-                let suffix: String = chars[state.edit_cursor_pos + 1..].iter().collect();
-                state.set_active_field_value(format!("{}{}", prefix, suffix));
-            }
-            true
-        }
-        Left if !is_ctrl => {
-            if state.edit_cursor_pos > 0 {
-                state.edit_cursor_pos -= 1;
-            }
-            true
-        }
-        Right if !is_ctrl => {
-            let val = get_raw_field_value(state);
-            let max_pos = val.chars().count();
-            if state.edit_cursor_pos < max_pos {
-                state.edit_cursor_pos += 1;
-            }
-            true
-        }
-        Home if !is_ctrl => {
-            state.edit_cursor_pos = 0;
-            true
-        }
-        End if !is_ctrl => {
-            let val = get_raw_field_value(state);
-            state.edit_cursor_pos = val.chars().count();
-            true
-        }
-        Char('w') if is_ctrl => {
-            // Ctrl+W: 删除前一个词
-            let val = get_raw_field_value(state);
-            let chars: Vec<char> = val.chars().collect();
-            let pos = state.edit_cursor_pos.min(chars.len());
-            if pos == 0 {
-                return true;
-            }
-            // 跳过前导空白
-            let mut end = pos;
-            while end > 0 && chars[end - 1].is_whitespace() {
-                end -= 1;
-            }
-            // 跳过单词字符
-            while end > 0 && !chars[end - 1].is_whitespace() {
-                end -= 1;
-            }
-            let prefix: String = chars[..end].iter().collect();
-            let suffix: String = chars[pos..].iter().collect();
-            state.edit_cursor_pos = end;
-            state.set_active_field_value(format!("{}{}", prefix, suffix));
-            true
-        }
-        _ => false,
+    // The wizard owns the persisted draft and caret. Do not retain a second
+    // copy of the API key (or an undo history) after the current event.
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code != KeyCode::Char('w') {
+        return false;
     }
+    edit_active_field(state, |field| field.key(*key))
+}
+
+fn edit_active_field(
+    state: &mut SetupWizardState,
+    action: impl FnOnce(&mut TextField) -> bool,
+) -> bool {
+    let Some(value) = state.active_field_value() else {
+        return false;
+    };
+    let mut field = TextField::at_char(&value, state.edit_cursor_pos);
+    if !action(&mut field) {
+        return false;
+    }
+    state.edit_cursor_pos = field.caret_char();
+    // Cursor motion must not cancel a pending connectivity check.
+    if field.value() != value {
+        state.set_active_field_value(field.value().to_owned());
+    }
+    true
 }
 
 /// 将剪贴板内容插入当前文本输入字段的光标位置。
@@ -599,15 +536,10 @@ fn handle_paste_to_text_input(state: &mut SetupWizardState, paste_text: &str) {
         );
     }
 
-    let mut val = get_raw_field_value(state);
-    let chars: Vec<char> = val.chars().collect();
-    let pos = state.edit_cursor_pos.min(chars.len());
-    let prefix: String = chars[..pos].iter().collect();
-    let suffix: String = chars[pos..].iter().collect();
-    let paste_len = truncated.chars().count();
-    val = format!("{}{}{}", prefix, truncated, suffix);
-    state.edit_cursor_pos = pos + paste_len;
-    state.set_active_field_value(val);
+    edit_active_field(state, |field| {
+        field.insert_str(&truncated);
+        true
+    });
 }
 
 #[cfg(test)]

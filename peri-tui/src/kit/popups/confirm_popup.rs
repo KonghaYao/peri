@@ -9,12 +9,6 @@
 use std::time::Duration;
 
 use ratatui_kit::crossterm::event::Event;
-use ratatui_kit::crossterm::event::KeyCode;
-use ratatui_kit::crossterm::event::KeyEventKind;
-use ratatui_kit::crossterm::event::KeyModifiers;
-use ratatui_kit::crossterm::event::MouseButton;
-use ratatui_kit::crossterm::event::MouseEvent;
-use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Rect;
 use ratatui_kit::ratatui::style::Stylize;
@@ -23,7 +17,8 @@ use ratatui_kit::ratatui::text::Line;
 use crate::i18n;
 use crate::kit::ask_user_action::AskUserResponseAction;
 
-use peri_tui_components::overlay::{OverlayFrame, OverlayHit, actions, hit};
+use peri_tui_components::dialog::Dialog;
+use peri_tui_components::overlay::{OverlayAction, OverlayFrame, actions};
 use peri_tui_components::panel_mouse::AreaTracker;
 
 use peri_theme::atoms::THEME_ATOM;
@@ -37,14 +32,7 @@ pub(crate) struct RenderedConfirm {
     version: u64,
     action: ConfirmAction,
     /// 返回按钮的命中区；行相对弹窗上沿，列相对弹窗左沿。测试快照可为空。
-    back_hit: Option<BackHit>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BackHit {
-    row: u16,
-    start: u16,
-    end: u16,
+    back_hit: Option<Rect>,
 }
 
 impl RenderedConfirm {
@@ -59,21 +47,8 @@ impl RenderedConfirm {
 
     #[must_use]
     fn with_back_hit(mut self, row: u16, back: (u16, u16)) -> Self {
-        self.back_hit = Some(BackHit {
-            row,
-            start: back.0,
-            end: back.1,
-        });
+        self.back_hit = Some(Rect::new(back.0, row, back.1.saturating_sub(back.0), 1));
         self
-    }
-
-    fn hits_back(&self, mouse: &MouseEvent, area: Rect) -> bool {
-        let Some(back) = self.back_hit else {
-            return false;
-        };
-        mouse.row == area.y.saturating_add(back.row)
-            && (area.x.saturating_add(back.start)..area.x.saturating_add(back.end))
-                .contains(&mouse.column)
     }
 }
 
@@ -154,33 +129,11 @@ fn handle_confirm_event(
     rendered: Option<&RenderedConfirm>,
     area: Option<Rect>,
 ) -> EventResult {
-    // 鼠标：区域外忽略（框架 hit_test 已过滤，这里按共享边界再判定一次）；
-    // 内区与上下边框都是「click as enter」。
-    if let Event::Mouse(mouse) = event {
-        let Some(area) = area else {
-            return EventResult::Ignored;
-        };
-        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && hit(mouse, area) != OverlayHit::Outside
-        {
-            // 返回按钮与 Esc 同义；其余内区/边框仍是 click as enter。
-            if rendered.is_some_and(|rendered| rendered.hits_back(mouse, area)) {
-                return dismiss();
-            }
-            return confirm(rendered);
-        }
-        return EventResult::Ignored;
-    }
-    let Event::Key(key) = event else {
-        return EventResult::Ignored;
-    };
-    if key.kind != KeyEventKind::Press {
-        return EventResult::Ignored;
-    }
-    match (key.modifiers, key.code) {
-        (KeyModifiers::NONE, KeyCode::Enter) => confirm(rendered),
-        (KeyModifiers::NONE, KeyCode::Esc) => dismiss(),
-        _ => EventResult::Ignored,
+    let back = rendered.and_then(|frame| frame.back_hit);
+    match Dialog::for_frame(area).decision(event, back) {
+        Some(OverlayAction::Confirm) => confirm(rendered),
+        Some(OverlayAction::Back) => dismiss(),
+        None => EventResult::Ignored,
     }
 }
 

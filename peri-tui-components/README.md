@@ -15,6 +15,11 @@ terminal text safety (`markdown::safety`) and pure value image sampling
 
 | Primitive | Caller supplies | Component owns |
 | --- | --- | --- |
+| `input::TextField` | plain-text draft, focus, optional label, width | single-line edits, selection, clipping and click-to-caret mapping. Use `display(width, true)` to mask secrets |
+| `choice::ChoiceKind::prefix`, `choice::segment`, `switch::Switch::segments` | localized options, state, theme | choice markers and segmented controls for wrapped rows or inline settings |
+| `dialog::Dialog::for_frame` | measured popup bounds and events | modal mouse routing and optional confirmation decisions, without owning application actions |
+| `table::Grid` | kit columns and row renderer, theme, fixed panel rows and scroll offset | bordered single-line table, content height, data row hits and reveal in a host ScrollView |
+| `scroll_area::reveal_row` | host ScrollView state, target row, content and viewport heights | minimum vertical movement to reveal a row |
 | `form::FormStyles` | theme, display-safe values, character offsets, available columns | field focus, caret window, hints and buttons for login and setup |
 | `activity::{ActivityRow, ActivitySummary, group_heading}` | semantic tokens, status, labels, width, animation phase | background and scheduled task rows, tool summaries and group headings |
 | `list::ListRowStyles`, `tabs::TabStyles` | theme, selected flag | fixed-width markers, label and detail styles, filled rows and active tabs |
@@ -99,6 +104,12 @@ Reset index-based controls after a reorder. Tree items need unique values.
 `render_lines` and copy the result of `selected_text` in the host.
 Plain form fields are meant for displayable values. Supply validation messages,
 handle `FormEvent::Submit` and keep credentials in the masked input flow.
+
+Use `table::Table` for a self-contained, fixed-header table. For a bordered
+table in a panel that already owns scrolling, use `table::Grid`. Its column
+headings scroll with the rows. Pass the same `Grid::body` to `Grid::item_at`
+and `Grid::reveal`, including any visible feedback in the fixed footer.
+The host resolves a row to its stable identity before acting on it.
 
 ### Checking theme changes
 

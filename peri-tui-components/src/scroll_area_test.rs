@@ -90,3 +90,29 @@ fn drag_in_either_direction_copies_graphemes_not_bytes() {
     area.render_lines(rect, &mut buf, &lines[..1], &theme);
     assert_eq!(area.selected_text(&lines), None);
 }
+
+#[test]
+fn host_reveal_keeps_horizontal_scroll_and_saturates_large_offsets() {
+    use ratatui::layout::Position;
+    let mut state = ratatui_kit::components::scroll_view::ScrollViewState::default();
+    state.set_offset(Position::new(7, 2));
+    reveal_row(&mut state, 0, 0, 5);
+    assert_eq!(state.offset(), Position::new(7, 2));
+    reveal_row(&mut state, 8, 10, 5);
+    assert_eq!(state.offset(), Position::new(7, 4));
+    reveal_row(&mut state, usize::MAX, usize::MAX, 1);
+    assert_eq!(state.offset(), Position::new(7, u16::MAX));
+}
+
+#[test]
+fn reveal_offset_moves_only_when_the_focused_control_leaves_the_view() {
+    for (row, offset, expected) in [
+        (2, 5, 2),
+        (20, 0, 11),
+        (20, 15, 15),
+        (45, 0, 36),
+        (55, 50, 40),
+    ] {
+        assert_eq!(reveal_offset(offset, row, 50, 10), expected);
+    }
+}

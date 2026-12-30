@@ -185,3 +185,47 @@ fn shift_end_then_space_keeps_far_rows_and_clips_on_shrink() {
     list.viewport(4, Rect::default());
     assert_eq!(list.selections().collect::<Vec<_>>(), [0, 1, 2, 3]);
 }
+
+#[test]
+fn grouped_choices_share_their_prefix_with_wrapped_rows() {
+    for kind in [ChoiceKind::RadioGroup, ChoiceKind::CheckboxGroup] {
+        let mut group = Listbox::new(kind, [0]);
+        let area = Rect::new(0, 0, 12, 2);
+        let mut buf = Buffer::empty(area);
+        group.render(
+            &["A", "B"],
+            area,
+            &mut buf,
+            &peri_theme::builtin::dark_theme(),
+            false,
+        );
+        for y in 0..2 {
+            let prefix = kind.prefix(y == 0);
+            assert_eq!(prefix.width(), 2);
+            assert_eq!(buf[(0, y)].symbol(), prefix.trim_end());
+        }
+    }
+}
+
+#[test]
+fn segmented_switch_keeps_one_active_localized_value_and_honors_disabled_state() {
+    use ratatui::style::Modifier;
+    let theme = peri_theme::builtin::light_theme();
+    let mut switch = Switch::new(false);
+    for active in [2, 0] {
+        let labels = switch.segments("开", "关", &theme);
+        assert_eq!(labels[0].content.trim(), "开");
+        assert_eq!(labels[2].content.trim(), "关");
+        for (index, span) in labels.iter().enumerate() {
+            assert_eq!(
+                span.style.add_modifier.contains(Modifier::REVERSED),
+                index == active
+            );
+        }
+        assert!(switch.toggle());
+    }
+    switch.disabled = true;
+    let labels = switch.segments("on", "off", &theme);
+    assert!(labels[2].style.add_modifier.contains(Modifier::DIM));
+    assert!(!switch.key(key(KeyCode::Enter)));
+}

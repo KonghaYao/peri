@@ -10,9 +10,9 @@ use crate::i18n;
 use peri_acp_types::beta_flags::{BETA_FLAGS, BetaFlagLifecycle};
 use peri_acp_types::permission::PermissionMode;
 use peri_theme::theme::ThemeDefinition;
-use peri_tui_components::button::{
-    ButtonChrome, ButtonSpec, ButtonState, ButtonTone, button_visual,
-};
+use peri_tui_components::button::{ButtonState, ButtonTone};
+use peri_tui_components::choice::segment;
+use peri_tui_components::switch::Switch;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
@@ -127,122 +127,70 @@ pub(super) fn build_row_line(
         Style::new().fg(theme.semantic.text.primary)
     };
 
+    let row_label = |label: &str| {
+        vec![
+            Span::styled(cursor_mark, Style::new().fg(theme.component.panel.title)),
+            Span::styled(format!("{label:<22}"), label_style),
+        ]
+    };
+    let toggle = |checked| {
+        Switch::new(checked).segments(
+            &i18n::tr("config-value-on"),
+            &i18n::tr("config-value-off"),
+            theme,
+        )
+    };
+
     match row {
-        // beta 区块标题行：不可激活，只承载生效时机说明。
         ConfigRow::BetaSection => Line::from(vec![
-            Span::styled(cursor_mark, Style::new()),
+            Span::raw(cursor_mark),
             Span::styled(
                 i18n::tr("config-beta-section"),
                 Style::new().fg(theme.semantic.text.muted).italic(),
             ),
         ]),
-        // beta flag 行：注册表 id + 当前生效层覆盖值 + 生命周期标注 + 描述（i18n 优先）。
         ConfigRow::BetaFlag(flag_index) => {
             let flag = &BETA_FLAGS[flag_index];
-            let val = read_beta_toggle(flag.id);
-            let ((on_text, on_style), (off_text, off_style)) = toggle_units(val, theme);
+            let mut spans = row_label(flag.id);
+            spans.extend(toggle(read_beta_toggle(flag.id)));
             let lifecycle = lifecycle_marker(flag.lifecycle);
-            Line::from(vec![
-                Span::styled(cursor_mark, Style::new().fg(theme.component.panel.title)),
-                Span::styled(format!("{:<22}", flag.id), label_style),
-                Span::styled(on_text, on_style),
-                Span::styled(" ", Style::new()),
-                Span::styled(off_text, off_style),
-                Span::styled(
-                    format!(
-                        "  {lifecycle}{}",
-                        beta_description(flag.id, flag.description)
-                    ),
-                    Style::new().fg(theme.semantic.text.dim),
+            spans.push(Span::styled(
+                format!(
+                    "  {lifecycle}{}",
+                    beta_description(flag.id, flag.description)
                 ),
-            ])
+                Style::new().fg(theme.semantic.text.dim),
+            ));
+            Line::from(spans)
         }
         ConfigRow::Base(base_row) => {
             let (label, row_type) = &CONFIG_ROWS[base_row];
+            let mut spans = row_label(&i18n::tr(label));
             match row_type {
-                RowType::Toggle => {
-                    let val = read_toggle(base_row);
-                    let ((on_text, on_style), (off_text, off_style)) = toggle_units(val, theme);
-                    Line::from(vec![
-                        Span::styled(cursor_mark, Style::new().fg(theme.component.panel.title)),
-                        Span::styled(format!("{:<22}", i18n::tr(label)), label_style),
-                        Span::styled(on_text, on_style),
-                        Span::styled(" ", Style::new()),
-                        Span::styled(off_text, off_style),
-                    ])
-                }
+                RowType::Toggle => spans.extend(toggle(read_toggle(base_row))),
                 RowType::Cycle(options) => {
                     let idx = read_cycle_idx(base_row, options);
-                    let mut spans = vec![
-                        Span::styled(cursor_mark, Style::new().fg(theme.component.panel.title)),
-                        Span::styled(format!("{:<22}", i18n::tr(label)), label_style),
-                    ];
-                    {
-                        let iteration_items = options.iter().enumerate();
-                        for (j, opt) in iteration_items {
-                            let label = cycle_display_label(opt);
-                            if j == idx {
-                                // 选中项 = 通用 Button 的 Filled；行聚焦时 Focused。
-                                let visual = button_visual(
-                                    ButtonSpec {
-                                        label: &label,
-                                        chrome: ButtonChrome::Filled,
-                                        tone: ButtonTone::Primary,
-                                        state: if is_active {
-                                            ButtonState::Focused
-                                        } else {
-                                            ButtonState::Normal
-                                        },
-                                    },
-                                    theme,
-                                );
-                                spans.push(Span::styled(visual.text, visual.style));
-                            } else {
-                                spans.push(Span::styled(
-                                    format!(" {}", label),
-                                    Style::new().fg(theme.semantic.text.muted),
-                                ));
-                            }
-                            if j < options.len() - 1 {
-                                spans.push(Span::styled(" ", Style::new()));
-                            }
+                    let state = if is_active {
+                        ButtonState::Focused
+                    } else {
+                        ButtonState::Normal
+                    };
+                    for (j, opt) in options.iter().enumerate() {
+                        if j > 0 {
+                            spans.push(Span::raw(" "));
                         }
+                        spans.push(segment(
+                            &cycle_display_label(opt),
+                            j == idx,
+                            ButtonTone::Primary,
+                            state,
+                            theme,
+                        ));
                     }
-                    Line::from(spans)
                 }
             }
+            Line::from(spans)
         }
-    }
-}
-
-/// ON / OFF 展示对：生效值为通用 Button 的 Filled 外观（ON=Primary，OFF=Secondary），
-/// 未生效值保持纯文本；两段宽度与旧 `[ON] OFF` 相同，行内列对齐不变。
-fn toggle_units(val: bool, theme: &ThemeDefinition) -> ((String, Style), (String, Style)) {
-    let filled = |label: &str, tone: ButtonTone| {
-        let visual = button_visual(
-            ButtonSpec {
-                label,
-                chrome: ButtonChrome::Filled,
-                tone,
-                state: ButtonState::Normal,
-            },
-            theme,
-        );
-        (visual.text, visual.style)
-    };
-    let on_label = i18n::tr("config-value-on");
-    let off_label = i18n::tr("config-value-off");
-    let inactive = Style::new().fg(theme.semantic.text.muted);
-    if val {
-        (
-            filled(&on_label, ButtonTone::Primary),
-            (format!(" {off_label}"), inactive),
-        )
-    } else {
-        (
-            (format!(" {on_label}"), inactive),
-            filled(&off_label, ButtonTone::Secondary),
-        )
     }
 }
 

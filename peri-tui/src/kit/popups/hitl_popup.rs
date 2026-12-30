@@ -21,16 +21,14 @@
 //! Consumed 后 root handler 不再执行，避免 close 在 send 之前清空 id。
 //! 其他 popup（AskUser/Rewind/OAuth）仍用 Normal，依赖 root handler 关闭。
 
+use peri_tui_components::dialog::Dialog;
+use peri_tui_components::overlay::OverlayAction;
 use ratatui_kit::crossterm::event::Event;
-use ratatui_kit::crossterm::event::KeyCode;
-use ratatui_kit::crossterm::event::KeyEventKind;
-use ratatui_kit::crossterm::event::KeyModifiers;
-use ratatui_kit::crossterm::event::MouseButton;
-use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::style::Stylize;
 use ratatui_kit::ratatui::text::Line;
 
+use crate::acp_client::InteractionOwner;
 use crate::i18n;
 
 use crate::kit::hitl_response::HitlResponseAction;
@@ -38,6 +36,39 @@ use peri_tui_components::panel_mouse::AreaTracker;
 
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Route the displayed request only. A newer request may already own the popup.
+fn handle_hitl_event(
+    event: &Event,
+    dialog: &Dialog,
+    displayed: Option<&(InteractionOwner, String)>,
+    tx: Option<&UnboundedSender<HitlResponseAction>>,
+) -> EventResult {
+    let Some(action) = dialog.decision(event, None) else {
+        return EventResult::Ignored;
+    };
+    if let Some((owner, request_id)) = displayed
+        && let Some(tx) = tx
+    {
+        let request_id_str = request_id.clone();
+        let response = match action {
+            OverlayAction::Confirm => HitlResponseAction::Approve {
+                owner: owner.clone(),
+                request_id_str,
+            },
+            OverlayAction::Back => HitlResponseAction::Reject {
+                owner: owner.clone(),
+                request_id_str,
+            },
+        };
+        if tx.send(response).is_err() {
+            tracing::warn!("HITL response channel closed before the decision could be queued");
+        }
+        crate::kit::popup_overlay::close_hitl_popup_for_owner(owner);
+    }
+    EventResult::Consumed
+}
 
 #[component]
 pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -53,31 +84,11 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         area = tracker.rect;
     }
 
-    // 审批动作：Enter 与鼠标左键点击共用（click as enter）
-    let approve_pending = pending.clone();
-    let reject_pending = pending.clone();
-    let approve = move || {
-        if let Some(snapshot) = &approve_pending
-            && let Some(tx) = HITL_RESPONSE_TX.get()
-        {
-            let _ = tx.send(HitlResponseAction::Approve {
-                owner: snapshot.owner.clone(),
-                request_id_str: snapshot.request_id_json.clone(),
-            });
-            crate::kit::popup_overlay::close_hitl_popup_for_owner(&snapshot.owner);
-        }
-    };
-    let reject = move || {
-        if let Some(snapshot) = &reject_pending
-            && let Some(tx) = HITL_RESPONSE_TX.get()
-        {
-            let _ = tx.send(HitlResponseAction::Reject {
-                owner: snapshot.owner.clone(),
-                request_id_str: snapshot.request_id_json.clone(),
-            });
-            crate::kit::popup_overlay::close_hitl_popup_for_owner(&snapshot.owner);
-        }
-    };
+    let dialog = Dialog::for_frame(area);
+    // 事件快照只需要认领身份，无需复制整份工具输入。
+    let displayed = pending
+        .as_ref()
+        .map(|p| (p.owner.clone(), p.request_id_json.clone()));
 
     // High 优先级：先于 register_root_handlers 的 Normal Esc handler 执行，
     // 避免 root close_popup 后 Consumed 截断本 handler（详见模块注释「事件优先级」）。
@@ -85,33 +96,7 @@ pub fn HitlPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         EventScope::Current,
         EventPriority::High,
         EventOptions { hit_test: true },
-        move |event| {
-            // 鼠标：区域内左键点击 = 执行审批动作（click as enter）
-            if let Event::Mouse(mouse) = event {
-                if area.is_some() && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                    approve();
-                    return EventResult::Consumed;
-                }
-                return EventResult::Ignored;
-            }
-            let Event::Key(key) = event else {
-                return EventResult::Ignored;
-            };
-            if key.kind != KeyEventKind::Press {
-                return EventResult::Ignored;
-            }
-            match (key.modifiers, key.code) {
-                (KeyModifiers::NONE, KeyCode::Enter) => {
-                    approve();
-                    EventResult::Consumed
-                }
-                (KeyModifiers::NONE, KeyCode::Esc) => {
-                    reject();
-                    EventResult::Consumed
-                }
-                _ => EventResult::Ignored,
-            }
-        },
+        move |event| handle_hitl_event(&event, &dialog, displayed.as_ref(), HITL_RESPONSE_TX.get()),
     );
 
     let _ = hooks.use_atom(&LANG_VERSION);
@@ -231,3 +216,7 @@ use crate::kit::atoms::HITL_PENDING;
 use crate::kit::atoms::HITL_RESPONSE_TX;
 
 use crate::kit::atoms::LANG_VERSION;
+
+#[cfg(test)]
+#[path = "hitl_popup_test.rs"]
+mod tests;

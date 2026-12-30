@@ -569,3 +569,89 @@ fn mcp_boolean_field_does_not_offer_custom_text() {
     );
     assert!(!form.is_typing);
 }
+
+#[test]
+fn choice_hits_follow_wrapped_rows_and_scrolling_under_all_headers() {
+    use super::ask_user_panel::{AskHit, build_lines};
+    use peri_acp_types::event_data::ElicitationPresentation;
+    let mut question = make_question("q", true, &["First", "Second"]);
+    question.options[0].description = "中文说明".repeat(16);
+    let theme = peri_theme::builtin::dark_theme();
+    let url = |message: String| ElicitationPresentation::Url {
+        server: "s".into(),
+        tool: "t".into(),
+        message,
+        url: "https://example.com".into(),
+        elicitation_id: String::new(),
+    };
+    for elicitation in [
+        None,
+        Some(ElicitationPresentation::Form {
+            server: "s".into(),
+            tool: "t".into(),
+        }),
+        Some(url(String::new())),
+        Some(url("short".into())),
+        Some(url("x".repeat(200))),
+    ] {
+        let ask = AskUser {
+            questions: vec![question.clone()],
+            elicitation,
+        };
+        let form = form_for(&ask);
+        let (lines, hits) = build_lines(Some(&ask), &form, &theme, 40);
+        let index = |label: &str| {
+            lines
+                .iter()
+                .position(|line| line.to_string().contains(label))
+                .unwrap() as u16
+        };
+        let first = index("First");
+        let second = index("Second");
+        assert!(second > first + 2);
+        assert_eq!(hits.at(first - 1, 0), None);
+        for y in first..second {
+            assert_eq!(hits.at(y - 2, 2), Some(AskHit::Preset(0)));
+        }
+        assert_eq!(hits.at(1, second - 1), Some(AskHit::Preset(1)));
+        assert_eq!(hits.at(2, second - 1), Some(AskHit::Custom));
+    }
+}
+
+#[test]
+fn multiline_custom_answer_does_not_swallow_mcp_cancel_or_reject() {
+    use super::ask_user_panel::{AskHit, build_lines};
+    let ask = AskUser {
+        questions: vec![mcp_question("comment", "string", false, &[])],
+        elicitation: Some(peri_acp_types::event_data::ElicitationPresentation::Form {
+            server: "s".into(),
+            tool: "t".into(),
+        }),
+    };
+    let mut form = form_for(&ask);
+    form.custom_answers[0] = Some("界".repeat(50));
+    let theme = peri_theme::builtin::dark_theme();
+    let (lines, hits) = build_lines(Some(&ask), &form, &theme, 40);
+    let custom: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.to_string().contains('界'))
+        .map(|(index, _)| index as u16)
+        .collect();
+    assert!(custom.len() > 1);
+    for &row in &custom {
+        assert_eq!(hits.at(0, row), Some(AskHit::Custom));
+    }
+    let cancel = lines
+        .iter()
+        .position(|line| {
+            line.to_string()
+                .contains(&crate::i18n::tr("panel-ask-user-cancel"))
+        })
+        .unwrap() as u16;
+    assert!(cancel > *custom.last().unwrap() + 1);
+    assert_eq!(hits.at(0, cancel - 1), None);
+    assert_eq!(hits.at(1, cancel - 1), Some(AskHit::Cancel));
+    assert_eq!(hits.at(2, cancel - 1), Some(AskHit::Reject));
+    assert_eq!(hits.at(3, cancel - 1), None);
+}

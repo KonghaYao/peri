@@ -1,4 +1,4 @@
-use peri_tui_components::textarea::TextAreaState;
+use peri_tui_components::input::TextField;
 
 use peri_tui_components::panel_mouse::ListLayout;
 use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
@@ -23,7 +23,7 @@ pub(super) fn handle_panel_event(
     detail_plugin: State<Option<super::InstalledIdentity>>,
     marketplace_detail: State<Option<super::MarketplaceIdentity>>,
     marketplace_detail_action: State<usize>,
-    add_marketplace_input: State<TextAreaState>,
+    add_marketplace_input: State<TextField>,
     add_marketplace_active: State<bool>,
 ) -> EventResult {
     // High handler 先于 PopupOverlay 的层内注册序；弹窗占用前景时整体让路，
@@ -201,7 +201,7 @@ pub(super) fn handle_panel_event(
                     {
                         *selected.write() = 0;
                         *add_marketplace_active.write() = true;
-                        *add_marketplace_input.write() = TextAreaState::default();
+                        *add_marketplace_input.write() = TextField::default();
                         return EventResult::Consumed;
                     }
                     // 条目（内容行 5 起，每项 3 行）：点击 = 进详情（Enter @L726）
@@ -365,7 +365,7 @@ pub(super) fn handle_panel_event(
                 if s == 0 {
                     // "Add Marketplace" — activate text input
                     *add_marketplace_active.write() = true;
-                    *add_marketplace_input.write() = TextAreaState::default();
+                    *add_marketplace_input.write() = TextField::default();
                 } else if entries.get(s.saturating_sub(1)).is_some() {
                     // Enter marketplace detail
                     *marketplace_detail.write() = super::data::get_marketplace_cache()

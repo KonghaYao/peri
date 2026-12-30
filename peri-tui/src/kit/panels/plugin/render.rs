@@ -2,6 +2,7 @@ use crate::i18n;
 
 use fluent_bundle::FluentValue;
 use peri_theme::theme::ThemeDefinition;
+use peri_tui_components::input::TextField;
 use peri_tui_components::list::ListRowStyles;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
@@ -284,11 +285,11 @@ pub(super) fn render_detail(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_discover_list(
     lines: &mut Vec<Line<'_>>,
-    search_text: &str,
+    state: &super::discover::DiscoverState,
     show_cursor: bool,
-    search_state: &SearchState,
     items: &[&PluginSearchResultItem],
-    sel: usize,
+    width: u16,
+    theme: &ThemeDefinition,
     scroll_start: usize,
     visible: usize,
     styles: &Styles,
@@ -296,24 +297,17 @@ pub(super) fn render_discover_list(
     lines.push(Line::from(vec![Span::styled("  Discover", styles.heading)]));
     lines.push(Line::from(""));
 
-    // Search/filter box — simplified single-line input style
-    {
-        let display: String = search_text.chars().collect();
-        let cursor = if show_cursor { "▌" } else { " " };
-        let placeholder = if display.is_empty() {
-            i18n::tr("panel-plugin-discover-input")
-        } else {
-            "".to_string()
-        };
-        lines.push(Line::from(vec![Span::styled(
-            format!("  > {}{}{}", display, cursor, placeholder),
-            styles.muted,
-        )]));
-    }
+    lines.push(state.editor.line(
+        Span::styled("  > ", styles.muted),
+        width,
+        theme,
+        show_cursor && state.focused,
+        &i18n::tr("panel-plugin-discover-input"),
+    ));
     lines.push(Line::from(""));
 
     // Early return for search state
-    match search_state {
+    match &state.status {
         SearchState::Loading => {
             lines.push(Line::from(vec![Span::styled(
                 i18n::tr("panel-plugin-search-loading"),
@@ -335,7 +329,7 @@ pub(super) fn render_discover_list(
     }
 
     if items.is_empty() {
-        if search_text.is_empty() {
+        if state.editor.value().is_empty() {
             lines.push(Line::from(vec![Span::styled(
                 i18n::tr("panel-plugin-discover-empty"),
                 styles.muted,
@@ -350,7 +344,7 @@ pub(super) fn render_discover_list(
         {
             let iteration_items = items.iter().enumerate().skip(scroll_start).take(visible);
             for (i, item) in iteration_items {
-                let row = styles.rows.row(i == sel);
+                let row = styles.rows.row(i == state.selected);
 
                 // 已安装标记
                 let installed_mark = {
@@ -456,8 +450,6 @@ pub(super) fn render_discover_detail(
     }
 }
 
-// ── Obsolete: Render Discover (search box only) ────────────────────────
-
 // ── Render: Marketplaces ─────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
@@ -466,8 +458,9 @@ pub(super) fn render_marketplaces(
     sel: usize,
     styles: &Styles,
     refreshing: bool,
-    add_active: bool,
-    add_input: &str,
+    add_input: Option<&TextField>,
+    width: u16,
+    theme: &ThemeDefinition,
     confirm_action_text: Option<&str>,
     operation_name: Option<&str>,
 ) {
@@ -493,19 +486,9 @@ pub(super) fn render_marketplaces(
     let entries = super::data::get_marketplace_cache();
 
     // Add Marketplace 行 (item 0)
-    if add_active {
-        let display: String = add_input.chars().take(40).collect();
-        lines.push(Line::from(vec![
-            Span::styled("  > ", styles.heading),
-            Span::styled(
-                format!(
-                    "{} {}",
-                    i18n::tr("panel-plugin-marketplace-add-label"),
-                    display
-                ),
-                styles.heading,
-            ),
-        ]));
+    if let Some(add_input) = add_input {
+        let label = format!("  > {} ", i18n::tr("panel-plugin-marketplace-add-label"));
+        lines.push(add_input.line(Span::styled(label, styles.heading), width, theme, true, ""));
         lines.push(Line::from(vec![Span::styled(
             i18n::tr("panel-plugin-marketplace-add-url-hint"),
             styles.muted,
