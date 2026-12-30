@@ -177,7 +177,7 @@ fn document_button_hit_accounts_for_segment_gap_card_and_scroll() {
     let wheel = mouse(MouseEventKind::ScrollDown, area.x, area.y);
     assert!(handle_story_mouse(&mut app.state, &wheel, area));
     let mut buffer = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut buffer);
+    crate::stories::render_story(&mut app.state, area, &mut buffer, true);
     let (x, y) = (area.top()..area.bottom())
         .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
         .find(|&(x, y)| buffer[(x, y)].symbol() == "继")
@@ -196,7 +196,7 @@ fn document_button_hit_accounts_for_segment_gap_card_and_scroll() {
             ..
         }
     ));
-    crate::stories::render_story(&mut app.state, area, &mut buffer);
+    crate::stories::render_story(&mut app.state, area, &mut buffer, true);
     assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
     assert!(!buffer[(x, y)].modifier.contains(Modifier::REVERSED));
 }
@@ -423,7 +423,7 @@ fn mermaid_horizontal_scroll_uses_wheel_and_draggable_bar() {
     assert!(max > 20, "官方流程图应远超 60 列视口");
 
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut buf);
+    crate::stories::render_story(&mut app.state, area, &mut buf, true);
     let bar_row = row_text(&buf, area, area.bottom() - 1);
     assert!(
         bar_row.contains('◄') && bar_row.contains('►'),
@@ -436,7 +436,7 @@ fn mermaid_horizontal_scroll_uses_wheel_and_draggable_bar() {
     assert!(handle_story_mouse(&mut app.state, &right, area));
     assert_eq!(h_scroll(&app.state), 8);
     let mut shifted = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut shifted);
+    crate::stories::render_story(&mut app.state, area, &mut shifted, true);
     assert_ne!(
         row_text(&shifted, area, area.y + 1),
         top_border,
@@ -524,7 +524,7 @@ fn one_row_mermaid_pans_horizontally_without_a_scrollbar() {
     assert!(max > 20, "20 列视口应明显放不下官方流程图");
 
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut buf);
+    crate::stories::render_story(&mut app.state, area, &mut buf, true);
     assert!(
         !row_text(&buf, area, area.y).contains('◄'),
         "一行高的视口没有空间渲染横向滚动条"
@@ -570,7 +570,7 @@ fn markdown_documents_stay_wrapped_without_a_horizontal_bar() {
     assert_eq!(h_scroll(&app.state), 0);
 
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut buf);
+    crate::stories::render_story(&mut app.state, area, &mut buf, true);
     let bottom = row_text(&buf, area, area.bottom() - 1);
     assert!(!bottom.contains('◄'), "Markdown 不应出现横向滚动条");
 }

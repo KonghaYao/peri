@@ -65,6 +65,41 @@ output at four sizes, focused/unfocused states and empty/CJK/wrapped input.
 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-tui-components` exercises editing, selection, undo, navigation,
 resize and hit-layout agreement. Full terminal E2E remains in `KonghaYao/peri-e2e`.
 
+### Interactive examples
+
+These Rust examples adapt the [components and examples in vercel-labs/tui](https://github.com/vercel-labs/tui/tree/908ff8e08622523a56d7da4afe9beafde61723d7)
+(Copyright 2026 Vercel, Inc., [Apache-2.0](../LICENSE)). They reuse Peri's
+theme, layout, drawing and event loop. Fixed fixtures replace the upstream
+autoplay script. No example deploys code or writes a profile.
+
+| Start with `./dev-tui.sh --story` | Variants | Component mapping |
+| --- | --- | --- |
+| `components` | `projects`, `preview`, `dialog`, `empty` | Listbox → `choice::Listbox`, Tabs → `tabs::tab_layout` and `TabStyles`, Input → `input::TextField`, Table → `table::Table`, Dialog → `dialog::Dialog` |
+| `controls` | `deploy`, `select-open` | CheckboxGroup and RadioGroup → `choice::ChoiceKind` modes of Listbox, Select → `choice::Select`, Slider → `slider::Slider`, Switch → `switch::Switch` |
+| `explorer` | `disk`, `source`, `tail` | Tree → `tree::Tree`, ScrollArea → `scroll_area::ScrollArea` |
+| `profile` | `edit`, `required`, `saved` | Form → `form::Form`, Textarea → `textarea::TextArea`, Button → `button::Button`, alongside Input |
+
+Run `./dev-tui.sh --story components --variant preview` and click a build.
+Press Esc or click outside the dialog to dismiss it. Use `/` to filter.
+In the other examples, drag the traffic slider, click a folder to fold it,
+or submit a blank name to see validation. In `tail`, scroll up, click
+`[+ append]` and press End to follow new events again. The explorer embeds
+a sample of crate sources at build time.
+
+A CLI launch or a click enters the preview. From keyboard navigation, press
+Enter to interact. Tab cycles local controls. Esc first dismisses a popup
+or clears the active filter, then returns to the sidebar. Ctrl-C always quits.
+Add `--theme light` for a light terminal or `--dump --width 112 --height 28`
+for a deterministic text snapshot.
+
+The host supplies the theme and routes events against the last painted frame.
+Route an open dialog or select before the background, including outside clicks.
+Reset index-based controls after a reorder. Tree items need unique values.
+`ScrollArea::render_rows` requests only visible rows. For drag selection use
+`render_lines` and copy the result of `selected_text` in the host.
+Plain form fields are meant for displayable values. Supply validation messages,
+handle `FormEvent::Submit` and keep credentials in the masked input flow.
+
 ### Checking theme changes
 
 Use `./dev-tui.sh --theme light --story list` or

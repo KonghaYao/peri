@@ -327,6 +327,7 @@ re-export，`persistence.rs` 维护 revision 保存；`tui_config.rs` 只 re-exp
 
 | 场景 | 入口 | 宿主职责 |
 | --- | --- | --- |
+| 可交互示例 | [组件与 Storybook 入口](../../peri-tui-components/README.md#interactive-examples)、`src/bin/storybook/stories/{deploy,controls,explorer,profile}.rs`（在组件 crate 下） | 复用 `choice`、`table`、`dialog`、`slider`、`switch`、`tree`、`scroll_area`、`form` 与现有编辑器，按焦点和最近绘制的区域分发事件，示例操作仅影响本地状态 |
 | 面板列表与页签 | `list::ListRowStyles`、`tabs::TabStyles` | 提供选中与启用状态，维护稳定的项目身份和点击位置 |
 | 设置向导与登录 | `form::FormStyles`、`textarea::TextAreaStyles` | 密钥先脱敏，再传入显示值、字符位置和可用列数 |
 | 工具与后台任务 | `activity::{ActivityRow, ActivitySummary, group_heading}` | 决定状态、摘要、折叠、符号和动画相位 |

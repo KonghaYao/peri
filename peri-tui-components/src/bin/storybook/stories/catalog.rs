@@ -224,4 +224,24 @@ pub(crate) const STORIES: &[Story] = &[
         title: "tui-chart",
         variants: CHART_VARIANTS,
     },
+    Story {
+        key: "components",
+        title: "Deployments",
+        variants: deploy::VARIANTS,
+    },
+    Story {
+        key: "controls",
+        title: "Deploy settings",
+        variants: controls::VARIANTS,
+    },
+    Story {
+        key: "explorer",
+        title: "Explorer",
+        variants: explorer::VARIANTS,
+    },
+    Story {
+        key: "profile",
+        title: "Edit profile",
+        variants: profile::VARIANTS,
+    },
 ];

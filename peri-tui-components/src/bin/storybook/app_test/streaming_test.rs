@@ -425,7 +425,7 @@ fn streaming_document_area_of_one_row_skips_the_progress_bar() {
     let mut app = streaming_app("markdown");
     let area = Rect::new(0, 0, 24, 1);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut buf);
+    crate::stories::render_story(&mut app.state, area, &mut buf, true);
 
     let mut text = String::new();
     for y in area.y..area.bottom() {
@@ -443,7 +443,7 @@ fn streaming_document_area_of_one_row_skips_the_progress_bar() {
     let mut app = streaming_app("markdown");
     let area = Rect::new(0, 0, 24, 2);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    crate::stories::render_story(&mut app.state, area, &mut buf);
+    crate::stories::render_story(&mut app.state, area, &mut buf, true);
     let bar = crate::stories::streaming::test_bar_area(area);
     assert_eq!(bar.y, area.bottom() - 1, "高度 2 的进度条在最后一行");
     let bar_line: String = (area.x..area.right())
