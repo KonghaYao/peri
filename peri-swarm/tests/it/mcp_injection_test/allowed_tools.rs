@@ -33,6 +33,9 @@ async fn allowed_tools_admits_only_listed_tools_and_never_calls_the_excluded_one
         alpha.methods()
     );
 
+    let (ready, projection) =
+        wait_for_mcp_ready(&harness.service, "agent-policy-subset", "alpha").await;
+    assert!(ready, "alpha tools not ready: {projection}");
     let (status, body) = harness.submit_turn("agent-policy-subset", "hello").await;
     assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
     assert!(
@@ -134,6 +137,9 @@ async fn the_same_tool_name_on_another_server_is_not_authorized() {
             "{name} was never discovered: {:?}",
             stub.methods()
         );
+        let (ready, projection) =
+            wait_for_mcp_ready(&harness.service, "agent-policy-two-servers", name).await;
+        assert!(ready, "{name} tools not ready: {projection}");
     }
 
     let (status, body) = harness
@@ -197,15 +203,26 @@ async fn a_session_update_rebuilds_the_policy_from_the_new_row() {
         .await;
     assert_eq!(status, StatusCode::OK, "update failed: {updated}");
 
-    // The updated row is the authority: the next interaction reattaches and
-    // performs a second handshake (the old host is shut down by the update).
-    let (status, body) = harness.submit_turn("agent-policy-update", "hello").await;
-    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
+    // Exercise the same cold attach used by submit_turn. Seeing tools/list
+    // at the stub only proves receipt, not publication of the new catalog.
+    let id = peri_swarm::LogicalId::parse("agent-policy-update").expect("logical id");
+    assert!(
+        harness
+            .service
+            .ensure_live(&id)
+            .await
+            .expect("reattach updated session"),
+        "the updated session must still exist"
+    );
     assert!(
         wait_for_method_count(&alpha, "tools/list", 2, Duration::from_secs(30)).await,
         "the reattached host must rediscover the server: {:?}",
         alpha.methods()
     );
+    let (ready, projection) = wait_for_mcp_ready(&harness.service, id.as_str(), "alpha").await;
+    assert!(ready, "updated alpha tools not ready: {projection}");
+    let (status, body) = harness.submit_turn(id.as_str(), "hello").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
     assert!(
         wait_for_probe_result(&model, "called:secret", Duration::from_secs(30)).await,
         "the updated declaration must admit secret; results {:?}",
