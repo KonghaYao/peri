@@ -1,18 +1,12 @@
-//! Installed 页签：服务器列表表格（构建、渲染与命中几何）。
-//!
-//! 从 `mcp_panel.rs` 拆出：表格高度、鼠标行换算与选中行滚动共用这里的常量，
-//! 面板只做接线。空列表仍由面板的文本空态渲染，不经过本模块。
+//! Installed 页签将服务器和技能快照映射为七列表格。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use peri_theme::theme::ThemeDefinition;
-use ratatui_kit::AnyElement;
-use ratatui_kit::components::scroll_view::ScrollViewState;
-use ratatui_kit::components::table::{
-    HighlightSpacing, RenderTableRow, Table, TableBorderMode, TableCell, TableColumn, TableWrapMode,
-};
-use ratatui_kit::ratatui::layout::{Constraint, Rect};
+use peri_tui_components::table::Grid;
+use ratatui_kit::components::table::{RenderTableRow, TableCell, TableColumn};
+use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::{Line, Span};
 
@@ -20,16 +14,11 @@ use super::detail::{SkillEntry, derive_status_style};
 use super::mcp_panel::server_domain_key;
 use crate::i18n;
 use crate::kit::atoms::McpServerSummary;
-use crate::kit::panels::shared::scroll::keep_row_visible;
 
 /// 固定 header 行数：页签栏、池摘要、空行。
 pub(super) const HEADER_ROWS: usize = 3;
 /// 固定 footer 行数：空行、提示；错误投影存在时另加 1 行。
 pub(super) const FOOTER_ROWS: usize = 2;
-/// 表格在数据行之前占用的行数：上边框、表头、表头分隔线。
-pub(super) const TABLE_ROWS_BEFORE_DATA: usize = 3;
-/// 表格在数据行之后占用的行数：下边框。
-pub(super) const TABLE_ROWS_AFTER_DATA: usize = 1;
 
 /// 序号列宽：容纳三位数行号。
 const ROW_COL_WIDTH: u16 = 3;
@@ -48,12 +37,6 @@ struct InstalledRow {
     number: usize,
     server: McpServerSummary,
     skills: usize,
-}
-
-/// 列表表格及其占用的 body 行数：高度与元素同源，滚动和命中都按这份高度算。
-pub(super) struct InstalledTable {
-    pub element: AnyElement<'static>,
-    pub height: u16,
 }
 
 /// 表格列：序号/名称/传输/工具/技能/版本/状态，状态固定在最后一列。
@@ -128,7 +111,7 @@ pub(super) fn build_table(
     skills_by_server: &HashMap<String, Vec<SkillEntry>>,
     selected: usize,
     theme: &ThemeDefinition,
-) -> Option<InstalledTable> {
+) -> Option<Grid> {
     if servers.is_empty() {
         return None;
     }
@@ -143,84 +126,13 @@ pub(super) fn build_table(
                 .map_or(0, Vec::len),
         })
         .collect();
-    let height = u16::try_from(rows.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(TABLE_ROWS_BEFORE_DATA as u16)
-        .saturating_add(TABLE_ROWS_AFTER_DATA as u16);
-    let element = ratatui_kit::element!(
-        Table<InstalledRow>(
-            columns: table_columns(),
-            rows: rows,
-            render_row: Some(installed_renderer(theme)),
-            active: false,
-            // ratatui-kit 0.12 的 Table 会压平单元格内 Span 样式，选中态只能走行高亮。
-            default_index: selected,
-            width: Constraint::Fill(1),
-            height: Constraint::Length(height),
-            highlight_symbol: None,
-            highlight_spacing: HighlightSpacing::Never,
-            border_mode: TableBorderMode::Grid,
-            border_style: Some(Style::new().fg(theme.semantic.border.dim)),
-            header_style: Some(Style::new().fg(theme.semantic.text.dim)),
-            wrap_mode: TableWrapMode::Truncate,
-            cell_padding: 0u16,
-            header_separator: true,
-            row_separator: false,
-        )
-    )
-    .into_any();
-    Some(InstalledTable { element, height })
-}
-
-/// body 视口行数：内容区扣除上下边框、固定 header 与 footer。
-pub(super) fn body_viewport(area: Rect, footer_rows: usize) -> usize {
-    usize::from(area.height)
-        .saturating_sub(2)
-        .saturating_sub(HEADER_ROWS)
-        .saturating_sub(footer_rows)
-}
-
-/// 列表 footer 行数：错误投影在提示下方另占一行。
-pub(super) fn footer_rows(has_projection_error: bool) -> usize {
-    FOOTER_ROWS + usize::from(has_projection_error)
-}
-
-/// 鼠标屏幕行 → server 索引。
-///
-/// header/footer 固定在 ScrollView 之外，不参与命中；`scroll_start` 是 body 内的
-/// 行偏移，与渲染同源，滚动后点击不会错位。表格前缀（边框/表头/分隔线）不可点。
-pub(super) fn item_at(
-    mouse_row: u16,
-    area: Rect,
-    scroll_start: usize,
-    viewport: usize,
-    item_count: usize,
-) -> Option<usize> {
-    let content_row = mouse_row.saturating_sub(area.y).saturating_sub(1) as usize;
-    let in_body = content_row.checked_sub(HEADER_ROWS)?;
-    if in_body >= viewport {
-        return None;
-    }
-    let row_in_body = scroll_start.checked_add(in_body)?;
-    let item = row_in_body.checked_sub(TABLE_ROWS_BEFORE_DATA)?;
-    (item < item_count).then_some(item)
-}
-
-/// 键盘移动 / 详情返回后把选中行带回视口；偏移按表格前缀行数换算，与渲染同源。
-pub(super) fn sync_scroll(
-    state: &mut ScrollViewState,
-    selected: usize,
-    count: usize,
-    viewport: usize,
-) {
-    keep_row_visible(
-        state,
-        selected,
-        count,
-        viewport,
-        TABLE_ROWS_BEFORE_DATA,
-        TABLE_ROWS_AFTER_DATA,
-    );
+    Some(Grid::new(
+        table_columns(),
+        rows,
+        installed_renderer(theme),
+        Some(selected),
+        theme,
+    ))
 }
 
 #[cfg(test)]
@@ -228,6 +140,8 @@ mod tests {
     use super::*;
     use crate::kit::atoms::McpServerSummary;
     use peri_theme::builtin::dark_theme;
+    use ratatui::layout::Rect;
+    use ratatui_kit::components::scroll_view::ScrollViewState;
     use ratatui_kit::ratatui::buffer::Buffer;
     use ratatui_kit::ratatui::style::Color;
     use ratatui_kit::test_util::render_frame;
@@ -378,55 +292,16 @@ mod tests {
     }
 
     #[test]
-    fn item_at_accounts_for_table_prefix_and_scroll() {
-        let viewport = body_viewport(AREA, FOOTER_ROWS);
-        assert_eq!(viewport, 11);
-        // 第一条数据行在上边框 + 表头 + 表头分隔线之后。
-        let first_data_row = AREA.y + 1 + HEADER_ROWS as u16 + TABLE_ROWS_BEFORE_DATA as u16;
-        assert_eq!(item_at(first_data_row, AREA, 0, viewport, 10), Some(0));
-        assert_eq!(item_at(first_data_row + 1, AREA, 0, viewport, 10), Some(1));
-        // 前缀 4 行滚出视口后，视口首行对应表格第 4 行（item 1）。
-        assert_eq!(
-            item_at(AREA.y + 1 + HEADER_ROWS as u16, AREA, 4, viewport, 10),
-            Some(1)
-        );
-        // 表格前缀（上边框/表头/分隔线）与 footer 之外的区域不可点。
-        for visual in 0..(HEADER_ROWS + TABLE_ROWS_BEFORE_DATA) {
-            let row = AREA.y + 1 + visual as u16;
-            assert_eq!(item_at(row, AREA, 0, viewport, 10), None);
-        }
-        assert_eq!(
-            item_at(
-                AREA.y + 1 + (HEADER_ROWS + viewport) as u16,
-                AREA,
-                0,
-                viewport,
-                10
-            ),
-            None
-        );
-        // 最后一项之后的下边框与越界滚动偏移都不命中。
-        assert_eq!(item_at(first_data_row + 2, AREA, 0, viewport, 2), None);
-        assert_eq!(
-            item_at(AREA.y + 1 + HEADER_ROWS as u16, AREA, 100, viewport, 2),
-            None
-        );
-    }
-
-    #[test]
-    fn sync_scroll_keeps_selected_row_visible() {
+    fn installed_grid_keeps_hits_and_keyboard_scrolling_aligned() {
+        let body = Grid::body(AREA, HEADER_ROWS, FOOTER_ROWS);
+        assert_eq!(body.height, 11);
+        assert_eq!(Grid::item_at(body.y + 3, body, 0, 10), Some(0));
+        assert_eq!(Grid::item_at(body.y, body, 4, 10), Some(1));
         let mut state = ScrollViewState::default();
-        sync_scroll(&mut state, 4, 20, 5);
-        // 选中数据行在内容第 7 行；视口 5 行时起点 3，可见 3..8。
-        assert_eq!(state.offset().y, 3);
-        sync_scroll(&mut state, 19, 20, 5);
-        // 末尾不能滚过 (20 + 4) - 5 = 19，且选中行仍在视口内。
-        assert_eq!(state.offset().y, 18);
-        sync_scroll(&mut state, 0, 20, 5);
-        // 向上移动：选中行贴到视口首行。
-        assert_eq!(state.offset().y, 3);
-        let mut fresh = ScrollViewState::default();
-        sync_scroll(&mut fresh, 0, 20, 5);
-        assert_eq!(fresh.offset().y, 0, "首行无需滚动");
+        Grid::reveal(&mut state, 19, 20, body);
+        assert_eq!(
+            Grid::item_at(body.bottom() - 1, body, state.offset().y.into(), 20),
+            Some(19)
+        );
     }
 }

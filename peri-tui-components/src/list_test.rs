@@ -194,13 +194,14 @@ fn filled_rows_and_tabs_share_the_selection_surface_without_moving_text() {
 }
 
 #[test]
-fn checked_options_keep_a_distinct_keyboard_focus_in_monochrome() {
+fn checked_and_focused_choices_keep_emphasis_without_underlining() {
     use ratatui::style::Modifier;
     let options = super::ListRowStyles::panel(&peri_theme::builtin::dark_theme());
     for checked in [false, true] {
         let focused = crate::style::strip_style_color(options.choice(checked, true));
         let unfocused = crate::style::strip_style_color(options.choice(checked, false));
-        assert!(focused.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(focused.add_modifier.contains(Modifier::BOLD));
+        assert!(!focused.add_modifier.contains(Modifier::UNDERLINED));
         assert!(!unfocused.add_modifier.contains(Modifier::UNDERLINED));
         assert_eq!(unfocused.add_modifier.contains(Modifier::BOLD), checked);
     }

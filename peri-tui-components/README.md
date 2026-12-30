@@ -15,6 +15,11 @@ terminal text safety (`markdown::safety`) and pure value image sampling
 
 | Primitive | Caller supplies | Component owns |
 | --- | --- | --- |
+| `input::TextField` | plain-text draft, focus, optional label, width | single-line edits, selection, clipping and click-to-caret mapping. Use `display(width, true)` to mask secrets |
+| `choice::ChoiceKind::prefix`, `choice::segment`, `switch::Switch::segments` | localized options, state, theme | choice markers and segmented controls for wrapped rows or inline settings |
+| `dialog::Dialog::for_frame` | measured popup bounds and events | modal mouse routing and optional confirmation decisions, without owning application actions |
+| `table::Grid` | kit columns and row renderer, theme, fixed panel rows and scroll offset | bordered single-line table, content height, data row hits and reveal in a host ScrollView |
+| `scroll_area::reveal_row` | host ScrollView state, target row, content and viewport heights | minimum vertical movement to reveal a row |
 | `form::FormStyles` | theme, display-safe values, character offsets, available columns | field focus, caret window, hints and buttons for login and setup |
 | `activity::{ActivityRow, ActivitySummary, group_heading}` | semantic tokens, status, labels, width, animation phase | background and scheduled task rows, tool summaries and group headings |
 | `list::ListRowStyles`, `tabs::TabStyles` | theme, selected flag | fixed-width markers, label and detail styles, filled rows and active tabs |
@@ -64,6 +69,47 @@ Run `./scripts/cargo-rmcp-patched.sh run --locked -p peri-tui-components --examp
 output at four sizes, focused/unfocused states and empty/CJK/wrapped input.
 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-tui-components` exercises editing, selection, undo, navigation,
 resize and hit-layout agreement. Full terminal E2E remains in `KonghaYao/peri-e2e`.
+
+### Interactive examples
+
+These Rust examples adapt the [components and examples in vercel-labs/tui](https://github.com/vercel-labs/tui/tree/908ff8e08622523a56d7da4afe9beafde61723d7)
+(Copyright 2026 Vercel, Inc., [Apache-2.0](../LICENSE)). They reuse Peri's
+theme, layout, drawing and event loop. Fixed fixtures replace the upstream
+autoplay script. No example deploys code or writes a profile.
+
+| Start with `./dev-tui.sh --story` | Variants | Component mapping |
+| --- | --- | --- |
+| `components` | `projects`, `preview`, `dialog`, `empty` | Listbox → `choice::Listbox`, Tabs → `tabs::tab_layout` and `TabStyles`, Input → `input::TextField`, Table → `table::Table`, Dialog → `dialog::Dialog` |
+| `controls` | `deploy`, `select-open` | CheckboxGroup and RadioGroup → `choice::ChoiceKind` modes of Listbox, Select → `choice::Select`, Slider → `slider::Slider`, Switch → `switch::Switch` |
+| `explorer` | `disk`, `source`, `tail` | Tree → `tree::Tree`, ScrollArea → `scroll_area::ScrollArea` |
+| `profile` | `edit`, `required`, `saved` | Form → `form::Form`, Textarea → `textarea::TextArea`, Button → `button::Button`, alongside Input |
+
+Run `./dev-tui.sh --story components --variant preview` and click a build.
+Press Esc or click outside the dialog to dismiss it. Use `/` to filter.
+In the other examples, drag the traffic slider, click a folder to fold it,
+or submit a blank name to see validation. In `tail`, scroll up, click
+`[+ append]` and press End to follow new events again. The explorer embeds
+a sample of crate sources at build time.
+
+A CLI launch or a click enters the preview. From keyboard navigation, press
+Enter to interact. Tab cycles local controls. Esc first dismisses a popup
+or clears the active filter, then returns to the sidebar. Ctrl-C always quits.
+Add `--theme light` for a light terminal or `--dump --width 112 --height 28`
+for a deterministic text snapshot.
+
+The host supplies the theme and routes events against the last painted frame.
+Route an open dialog or select before the background, including outside clicks.
+Reset index-based controls after a reorder. Tree items need unique values.
+`ScrollArea::render_rows` requests only visible rows. For drag selection use
+`render_lines` and copy the result of `selected_text` in the host.
+Plain form fields are meant for displayable values. Supply validation messages,
+handle `FormEvent::Submit` and keep credentials in the masked input flow.
+
+Use `table::Table` for a self-contained, fixed-header table. For a bordered
+table in a panel that already owns scrolling, use `table::Grid`. Its column
+headings scroll with the rows. Pass the same `Grid::body` to `Grid::item_at`
+and `Grid::reveal`, including any visible feedback in the fixed footer.
+The host resolves a row to its stable identity before acting on it.
 
 ### Checking theme changes
 
@@ -117,8 +163,9 @@ Run `./dev-tui.sh` from the repository root to use the mouse controls.
   typed segments → `table_data_to_lines` / `genui::render`; the wheel scrolls the
   document by the same three rows and clamps at the rendered content height.
 - the overlay story centres a fixed-size popup over the transcript: the preview clears
-  the popup once, `OverlayFrame` paints the borders and title, and clicks inside the
-  frame confirm while outside clicks return to the host. The wheel scrolls the
+  the popup once, `OverlayFrame` paints the borders and title, and the footer buttons
+  confirm or go back. Body and border clicks are inert. Outside clicks return
+  to the host. The wheel scrolls the
   transcript only outside the frame (the HITL popup rule); the download variant shows
   the same shell without a confirm action;
 - the spinner story feeds fixed frames: idle holds frame 0, while active and tool

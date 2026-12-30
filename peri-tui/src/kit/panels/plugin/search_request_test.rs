@@ -43,11 +43,11 @@ fn discover_text(state: &DiscoverState) -> String {
     let mut lines = Vec::new();
     render::render_discover_list(
         &mut lines,
-        &state.editor.text,
+        state,
         false,
-        &state.status,
         &entries,
-        0,
+        80,
+        &peri_theme::prelude::dark_theme(),
         0,
         5,
         &render::Styles::new(&peri_theme::prelude::dark_theme()),
@@ -84,7 +84,7 @@ async fn completed_search_view(fail: bool) -> String {
     status.lock().reset_session(super::current_scope());
     status.lock().editor.insert_str("compiler");
     // 提交时固定查询文本，与面板处理提交的方式一致。
-    let query = status.lock().editor.text.clone();
+    let query = status.lock().editor.value().to_owned();
     let ticket = status
         .lock()
         .begin_search(super::current_scope())
@@ -270,7 +270,7 @@ fn launch_owned(
     owner: &Arc<parking_lot::Mutex<DiscoverState>>,
     client: &Arc<AcpTuiClient>,
 ) -> tokio::task::JoinHandle<()> {
-    let query = owner.lock().editor.text.clone();
+    let query = owner.lock().editor.value().to_owned();
     let ticket = owner
         .lock()
         .begin_search(super::current_scope())
@@ -372,7 +372,7 @@ async fn plugin_search_session_switch_and_close_invalidate_pending_response() {
             .expect("plugin search session switch and close invalidate pending response: fixture task and request must complete successfully")
             .expect("plugin search session switch and close invalidate pending response: fixture task and request must complete successfully");
         assert!(!discover_text(&owner.lock()).contains("stale-result"));
-        assert_eq!(owner.lock().editor.all_text(), "");
+        assert_eq!(owner.lock().editor.value(), "");
         assert_eq!(owner.lock().status, super::SearchState::Idle);
     }
 }
@@ -410,7 +410,7 @@ async fn plugin_search_busy_projection_retries_once_accepted_or_exits_on_cancel(
         let (client, _, _) = AcpTuiClient::new(transport);
         client.force_stable_for_test("busy-projection", true);
         let owner = search_owner();
-        let query = owner.lock().editor.text.clone();
+        let query = owner.lock().editor.value().to_owned();
         let ticket = owner.lock().begin_search(super::current_scope()).expect("plugin search busy projection retries once accepted or exits on cancel: the fixture mutex must remain unpoisoned");
         let weak = Arc::downgrade(&owner);
         let accepted = Arc::new(AtomicBool::new(false));
@@ -605,3 +605,34 @@ fn plugin_search_remote_selection_uses_the_displayed_identity_for_detail_and_ins
 use crate::kit::atoms::ACTIVE_SESSION_ID;
 
 use crate::kit::atoms::BRIDGE_RESET_COUNTER;
+
+#[test]
+#[serial]
+fn editing_a_query_invalidates_its_request_but_moving_the_caret_does_not() {
+    let _atoms = SearchAtomsGuard::capture();
+    use super::discover_handler::{SearchEffect, apply, decide};
+    use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let mut state = DiscoverState::default();
+    state.reset_session(super::current_scope());
+    state.editor.set_value("插件");
+    let press = |state: &mut DiscoverState, code| {
+        let event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let action = decide(&event, None, state, &[]);
+        apply(state, action, &[])
+    };
+
+    assert_eq!(press(&mut state, KeyCode::Left), SearchEffect::Pass);
+    let first = state.begin_search(super::current_scope()).unwrap();
+    assert_eq!(press(&mut state, KeyCode::Left), SearchEffect::Consumed);
+    assert_eq!(press(&mut state, KeyCode::Tab), SearchEffect::Pass);
+    assert!(state.complete(&first, Ok(vec![item("first")])));
+    let second = state.begin_search(super::current_scope()).unwrap();
+    assert_eq!(
+        press(&mut state, KeyCode::Char('入')),
+        SearchEffect::Consumed
+    );
+    assert_eq!(state.editor.value(), "插入件");
+    assert!(!state.complete(&second, Ok(vec![item("stale")])));
+    assert_eq!(press(&mut state, KeyCode::Delete), SearchEffect::Consumed);
+    assert_eq!(state.editor.value(), "插入");
+}

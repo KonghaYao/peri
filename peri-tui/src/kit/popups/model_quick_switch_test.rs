@@ -84,26 +84,26 @@ fn test_quick_switch_rows_no_provider_fallback_to_alias() {
 /// 鼠标 hover/点击反推行号依赖该不变量。
 #[test]
 fn test_row_layout_contract() {
-    assert_eq!(ROW_COUNT, PROFILE_KEYS.len());
+    assert_eq!(usize::from(POPUP_HEIGHT), PROFILE_KEYS.len() + 2);
 }
 
 #[test]
 fn test_truncate_str_short() {
-    assert_eq!(super::truncate_str("hello", 10), "hello");
+    assert_eq!(super::truncate_to_width("hello", 10), "hello");
 }
 
 #[test]
 fn test_truncate_str_long() {
     // 总显示宽度 ≤ max_width：内容 4 宽 + 省略号 1 宽 = 5
-    assert_eq!(super::truncate_str("hello world", 5), "hell…");
+    assert_eq!(super::truncate_to_width("hello world", 5), "hell…");
 }
 
 #[test]
 fn test_truncate_str_cjk() {
     // 中文字符 1 char = 2 显示宽度：内容 2 宽 + 省略号 = 3 ≤ 4
-    assert_eq!(super::truncate_str("你好世界朋友", 4), "你…");
+    assert_eq!(super::truncate_to_width("你好世界朋友", 4), "你…");
     // 恰好容纳一个完整中文字符 + 省略号
-    assert_eq!(super::truncate_str("你好世界", 5), "你好…");
+    assert_eq!(super::truncate_to_width("你好世界", 5), "你好…");
 }
 
 // ── 定位 ────────────────────────────────────────────────────────────────
@@ -162,85 +162,58 @@ fn area() -> Rect {
     Rect::new(42, 20, 60, POPUP_HEIGHT)
 }
 
-#[test]
-fn test_row_index_at_hits() {
-    // 内容区从 area.y + 1（top border 之下）起：四档行在 area.y+1 ..= area.y+4
-    let a = area();
-    assert_eq!(super::row_index_at(a.y + 1, a.x + 5, &a), Some(0)); // fable
-    assert_eq!(super::row_index_at(a.y + 2, a.x + 5, &a), Some(1)); // opus
-    assert_eq!(super::row_index_at(a.y + 3, a.x + 5, &a), Some(2)); // sonnet
-    assert_eq!(super::row_index_at(a.y + 4, a.x + 5, &a), Some(3)); // haiku
+fn pointer(column: u16, row: u16, kind: MouseEventKind) -> Option<QuickSwitchPointer> {
+    super::pointer_action(
+        super::MouseEvent {
+            column,
+            row,
+            kind,
+            modifiers: KeyModifiers::NONE,
+        },
+        area(),
+    )
 }
 
 #[test]
-fn test_row_index_at_misses() {
+fn hover_and_click_choose_the_same_model_row() {
     let a = area();
-    // top border / bottom border
-    assert_eq!(super::row_index_at(a.y, a.x + 5, &a), None); // top border
-    assert_eq!(super::row_index_at(a.y + 5, a.x + 5, &a), None); // bottom border
-    // 水平区域外
-    assert_eq!(super::row_index_at(a.y + 3, a.x - 1, &a), None);
-    assert_eq!(super::row_index_at(a.y + 3, a.x + a.width, &a), None);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    for index in 0..ROW_COUNT {
+        let y = a.y + 1 + index as u16;
+        for x in [a.x, a.x + 5, a.right() - 1] {
+            assert_eq!(
+                pointer(x, y, MouseEventKind::Moved),
+                Some(QuickSwitchPointer::Highlight(index))
+            );
+            assert_eq!(pointer(x, y, down), Some(QuickSwitchPointer::Select(index)));
+            assert_eq!(pointer(x, y, MouseEventKind::Up(MouseButton::Left)), None);
+        }
+    }
 }
-
-// ── 点击弹窗外关闭（dismiss-on-outside-click） ─────────────────────────────
 
 #[test]
-fn test_click_inside_popup() {
+fn borders_consume_and_only_outside_left_clicks_dismiss() {
     let a = area();
-    // 矩形内（含内容行与全边框）→ true：border 属于弹窗视觉范围，不触发 dismiss
-    assert!(super::click_inside_popup(a.y + 1, a.x + 5, &a)); // 第一行内容
-    assert!(super::click_inside_popup(
-        a.y + ROW_COUNT as u16,
-        a.x + 5,
-        &a
-    )); // 最后一行内容
-    assert!(super::click_inside_popup(a.y, a.x + 5, &a)); // top border
-    assert!(super::click_inside_popup(a.y + a.height - 1, a.x + 5, &a)); // bottom border
-    assert!(super::click_inside_popup(a.y + 3, a.x, &a)); // 左缘
-    assert!(super::click_inside_popup(a.y + 3, a.x + a.width - 1, &a)); // 右缘
-    // 矩形外 → false（四方向均触发 dismiss）
-    assert!(!super::click_inside_popup(a.y - 1, a.x + 5, &a)); // 上方
-    assert!(!super::click_inside_popup(a.y + a.height, a.x + 5, &a)); // 下方
-    assert!(!super::click_inside_popup(a.y + 3, a.x - 1, &a)); // 左侧
-    assert!(!super::click_inside_popup(a.y + 3, a.x + a.width, &a)); // 右侧
+    let down = MouseEventKind::Down(MouseButton::Left);
+    for y in [a.y, a.bottom() - 1] {
+        assert_eq!(pointer(a.x + 5, y, down), Some(QuickSwitchPointer::Consume));
+        assert_eq!(pointer(a.x + 5, y, MouseEventKind::Moved), None);
+    }
+    for (x, y) in [
+        (a.x, a.y - 1),
+        (a.x, a.bottom()),
+        (a.x - 1, a.y + 1),
+        (a.right(), a.y + 1),
+    ] {
+        assert_eq!(pointer(x, y, down), Some(QuickSwitchPointer::Dismiss));
+        assert_eq!(pointer(x, y, MouseEventKind::Moved), None);
+        assert_eq!(
+            pointer(x, y, MouseEventKind::Down(MouseButton::Right)),
+            None
+        );
+    }
 }
 
-/// 左键裁决：内容行选中，边框内消费不关闭，矩形外 dismiss。
-#[test]
-fn test_click_action_selects_dismisses_or_consumes() {
-    use super::QuickSwitchClick;
-    let a = area();
-    assert_eq!(
-        super::click_action(a.y + 1, a.x + 5, &a),
-        QuickSwitchClick::Select(0)
-    );
-    assert_eq!(
-        super::click_action(a.y + ROW_COUNT as u16, a.x + 5, &a),
-        QuickSwitchClick::Select(ROW_COUNT - 1)
-    );
-    assert_eq!(
-        super::click_action(a.y, a.x + 5, &a),
-        QuickSwitchClick::Consume,
-        "上边框不关闭弹窗"
-    );
-    assert_eq!(
-        super::click_action(a.y + a.height - 1, a.x + 5, &a),
-        QuickSwitchClick::Consume,
-        "下边框不关闭弹窗"
-    );
-    assert_eq!(
-        super::click_action(a.y - 1, a.x + 5, &a),
-        QuickSwitchClick::Dismiss
-    );
-    assert_eq!(
-        super::click_action(a.y + a.height, a.x + 5, &a),
-        QuickSwitchClick::Dismiss
-    );
-    assert_eq!(
-        super::click_action(a.y + 1, a.x.saturating_sub(1), &a),
-        QuickSwitchClick::Dismiss
-    );
-}
-
+use super::QuickSwitchPointer;
+use ratatui_kit::crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 use unicode_width::UnicodeWidthStr;

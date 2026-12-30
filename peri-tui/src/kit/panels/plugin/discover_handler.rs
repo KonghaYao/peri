@@ -6,7 +6,9 @@ use super::VISIBLE_ITEMS;
 use super::discover::DiscoverState;
 
 use peri_tui_components::panel_mouse::ListLayout;
-use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+use ratatui_kit::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind,
+};
 use ratatui_kit::prelude::{EventResult, State};
 use ratatui_kit::ratatui::layout::Rect;
 
@@ -15,8 +17,7 @@ pub(super) enum SearchAction {
     Pass,
     Consume,
     FocusInput,
-    Insert(char),
-    Backspace,
+    Edit(KeyEvent),
     Submit,
     Open(usize),
     Up,
@@ -45,13 +46,13 @@ pub(super) fn decide(
                 };
             }
             match key.code {
-                KeyCode::Char(c) => SearchAction::Insert(c),
-                KeyCode::Backspace => SearchAction::Backspace,
+                KeyCode::Char(_) | KeyCode::Backspace => SearchAction::Edit(*key),
                 KeyCode::Enter if state.focused => SearchAction::Submit,
                 KeyCode::Enter => SearchAction::Open(state.selected),
                 KeyCode::Up => SearchAction::Up,
                 KeyCode::Down => SearchAction::Down,
                 KeyCode::Esc => SearchAction::Escape,
+                _ if state.focused => SearchAction::Edit(*key),
                 _ => SearchAction::Pass,
             }
         }
@@ -146,10 +147,11 @@ pub(super) fn apply(
         SearchAction::Pass => return SearchEffect::Pass,
         SearchAction::Consume => {}
         SearchAction::FocusInput => state.focused = true,
-        SearchAction::Insert(c) => state.edit(|editor| editor.insert_char(c)),
-        SearchAction::Backspace => state.edit(|editor| {
-            editor.backspace();
-        }),
+        SearchAction::Edit(key) => {
+            if !state.edit(key) {
+                return SearchEffect::Pass;
+            }
+        }
         SearchAction::Submit => return SearchEffect::Submit,
         SearchAction::Open(index) => state.open_selected(index, local),
         SearchAction::Up if state.detail.is_some() => {
@@ -182,8 +184,9 @@ pub(super) fn apply(
         SearchAction::Escape => {
             if state.detail.is_some() {
                 state.close_detail();
-            } else if !state.editor.text.is_empty() {
-                state.edit(|editor| editor.clear());
+            } else if !state.editor.value().is_empty() {
+                state.close();
+                state.focused = true;
             } else if state.focused {
                 state.focused = false;
             } else {
@@ -229,7 +232,7 @@ pub(super) fn handle_event(
         SearchEffect::Consumed => {}
         SearchEffect::ClosePanel => super::close_panel(),
         SearchEffect::Submit => {
-            let query = discover.read().editor.text.clone();
+            let query = discover.read().editor.value().to_owned();
             let ticket = discover.write().begin_search(super::current_scope());
             if let Some(ticket) = ticket {
                 drop(super::search_request::launch_search(

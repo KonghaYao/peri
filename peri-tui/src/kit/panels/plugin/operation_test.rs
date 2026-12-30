@@ -361,7 +361,7 @@ pub(crate) struct MountedPanel {
     pub detail_plugin: State<Option<super::super::InstalledIdentity>>,
     pub marketplace_detail: State<Option<super::super::MarketplaceIdentity>>,
     pub marketplace_detail_action: State<usize>,
-    pub add_marketplace_input: State<peri_tui_components::textarea::TextAreaState>,
+    pub add_marketplace_input: State<peri_tui_components::input::TextField>,
     pub add_marketplace_active: State<bool>,
 }
 
@@ -883,7 +883,7 @@ fn popup_owns_keyboard_over_discover_search() {
             );
         }
         assert!(
-            panel.discover.read().editor.text.is_empty(),
+            panel.discover.read().editor.value().is_empty(),
             "字符不得进入搜索框"
         );
         assert_eq!(ACTIVE_PANEL.get(), panel_before, "Esc 不得关面板");

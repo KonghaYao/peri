@@ -13,6 +13,7 @@
 //! Enter 确认 / 鼠标左键点击的按钮机制。窄终端下标题按预算截断，按钮优先保留。
 
 use super::{actions, detail};
+use peri_tui_components::table::Grid;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -261,6 +262,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             &mut footer,
             &market.read(),
             &theme_def.read(),
+            content_width,
         );
     } else if current_tab == McpViewTab::Doctor {
         doctor::render_doctor(
@@ -368,34 +370,20 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         ));
     }
 
-    // Installed 列表、诊断树与市场目录用真正的 Table 组件；其余视图仍是 Text。
-    // 三者共用同一个 ScrollView。
-    let installed_table = if current_tab == McpViewTab::Installed
-        && *view.read() == McpView::List
-        && !servers.is_empty()
-    {
-        installed::build_table(&servers, &skills_by_server, sel, &theme_def.read())
-    } else {
-        None
-    };
-    let doctor_table = if current_tab == McpViewTab::Doctor {
-        doctor::build_table(&doctor.read(), &theme_def.read())
-    } else {
-        None
-    };
-    let market_table = if current_tab == McpViewTab::Market {
-        market::build_table(&market.read(), &theme_def.read())
-    } else {
-        None
+    let table = match current_tab {
+        McpViewTab::Installed if *view.read() == McpView::List => {
+            installed::build_table(&servers, &skills_by_server, sel, &theme_def.read())
+        }
+        McpViewTab::Installed => None,
+        McpViewTab::Doctor => doctor::build_table(&doctor.read(), &theme_def.read()),
+        McpViewTab::Market => market::build_table(&market.read(), &theme_def.read()),
     };
 
     // 只有中间的 body 进入 ScrollView；页签/摘要/提示固定，滚轮不会把它们带出屏幕。
     let header_height = u16::try_from(header.len()).unwrap_or(u16::MAX);
-    let body_height = installed_table
+    let body_height = table
         .as_ref()
         .map(|table| table.height)
-        .or_else(|| doctor_table.as_ref().map(|table| table.height))
-        .or_else(|| market_table.as_ref().map(|table| table.height))
         .unwrap_or_else(|| u16::try_from(body.len()).unwrap_or(u16::MAX));
     let footer_height = u16::try_from(footer.len()).unwrap_or(u16::MAX);
     let header_content = Paragraph::new(ratatui::text::Text::from(header));
@@ -422,11 +410,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     width: Constraint::Fill(1),
                     height: Constraint::Length(body_height),
                 ) {
-                    if let Some(table) = installed_table {
-                        { table.element }
-                    } else if let Some(table) = doctor_table {
-                        { table.element }
-                    } else if let Some(table) = market_table {
+                    if let Some(table) = table {
                         { table.element }
                     } else {
                         Text(text: body_content)
@@ -498,9 +482,8 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
             // 命中与表格渲染同源：屏幕行扣掉 body 起点再加 ScrollView 偏移。
             if !peri_tui_components::panel_mouse::is_scrollbar_column(mouse, area) {
                 let scroll_start = ctx.sv.read().offset().y as usize;
-                let viewport = installed::body_viewport(area, installed_footer_rows());
-                if let Some(idx) =
-                    installed::item_at(row, area, scroll_start, viewport, ctx.servers.len())
+                let body = installed_body(area);
+                if let Some(idx) = Grid::item_at(row, body, scroll_start, ctx.servers.len())
                     && let Some(summary) = ctx.servers.get(idx)
                 {
                     *ctx.selected.write() = idx;
@@ -712,11 +695,19 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
     EventResult::Consumed
 }
 
-/// Installed 列表的 footer 行数：错误投影在提示下方另占一行。
-fn installed_footer_rows() -> usize {
-    installed::footer_rows(
+/// All tabs render the same extra footer row if a projection failed.
+pub(super) fn projection_error_rows() -> usize {
+    usize::from(
         SERVICE_PROJECTION_ERROR.state().read().is_some()
             || MCP_PROJECTION_ERROR.state().read().is_some(),
+    )
+}
+
+fn installed_body(area: Rect) -> Rect {
+    Grid::body(
+        area,
+        installed::HEADER_ROWS,
+        installed::FOOTER_ROWS + projection_error_rows(),
     )
 }
 
@@ -728,12 +719,12 @@ fn sync_installed_scroll(ctx: &McpEventCtx<'_>) {
     let Some(area) = ctx.area else {
         return;
     };
-    let viewport = installed::body_viewport(area, installed_footer_rows());
-    installed::sync_scroll(
+    let body = installed_body(area);
+    Grid::reveal(
         &mut ctx.sv.write(),
         *ctx.selected.read(),
         ctx.servers.len(),
-        viewport,
+        body,
     );
 }
 

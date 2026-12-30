@@ -96,7 +96,10 @@ fn print_help() {
          \n\
          An overflowing Stories panel shows a scrollbar with ▲/▼ arrows.\n\
          While a TextArea variant is focused, editing keys keep priority;\n\
-         Esc and Ctrl-C still quit."
+         Esc and Ctrl-C still quit.\n\
+         In interactive examples, click or press Enter to use the preview.\n\
+         Tab cycles controls. Esc closes a popup or returns to the sidebar.\n\
+         Ctrl-C always exits."
     );
 }
 

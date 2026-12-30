@@ -1,4 +1,4 @@
-use peri_tui_components::textarea::TextAreaState;
+use peri_tui_components::input::TextField;
 
 use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui_kit::prelude::{EventResult, State};
@@ -19,7 +19,7 @@ pub(super) fn handle_search_event(
     confirm_action: State<Option<String>>,
     marketplace_confirmation: State<Option<super::MarketplaceIdentity>>,
     operation: State<super::operation::OperationState>,
-    add_marketplace_input: State<TextAreaState>,
+    add_marketplace_input: State<TextField>,
     add_marketplace_active: State<bool>,
 ) -> EventResult {
     // 弹窗（HITL/OAuth/Confirm 等）占用前景时整体让路：本 handler 为
@@ -90,6 +90,29 @@ pub(super) fn handle_search_event(
         return super::discover_handler::handle_event(event, area, discover, operation);
     }
 
+    // The URL draft owns its input until the user saves or cancels. Letting
+    // navigation reach the tab handler would leave a hidden editor active.
+    if *add_marketplace_active.read() {
+        match key.code {
+            KeyCode::Enter | KeyCode::Esc => {
+                let draft = std::mem::take(&mut *add_marketplace_input.write());
+                *add_marketplace_active.write() = false;
+                if key.code == KeyCode::Enter && !draft.is_blank() {
+                    super::operation::dispatch(
+                        super::operation::PluginOperation::marketplace_add(
+                            draft.value().to_owned(),
+                        ),
+                        operation,
+                    );
+                }
+            }
+            _ => {
+                add_marketplace_input.write().key(key);
+            }
+        }
+        return EventResult::Consumed;
+    }
+
     // ── ESC handling: detail exit / confirm cancel / close panel ──
     if key.code == KeyCode::Esc {
         if detail_plugin.read().is_some() {
@@ -108,43 +131,6 @@ pub(super) fn handle_search_event(
         }
         super::close_panel();
         return EventResult::Consumed;
-    }
-
-    let in_detail = detail_plugin.read().is_some();
-    let in_marketplace_detail = marketplace_detail.read().is_some();
-    if in_detail || in_marketplace_detail || confirm_action.read().is_some() {
-        return EventResult::Ignored;
-    }
-    // marketplace add 输入模式
-    if *add_marketplace_active.read() {
-        return match key.code {
-            KeyCode::Enter => {
-                let url = add_marketplace_input.read().text.clone();
-                if !url.is_empty() {
-                    super::operation::dispatch(
-                        super::operation::PluginOperation::marketplace_add(url),
-                        operation,
-                    );
-                }
-                *add_marketplace_input.write() = TextAreaState::default();
-                *add_marketplace_active.write() = false;
-                EventResult::Consumed
-            }
-            KeyCode::Esc => {
-                *add_marketplace_input.write() = TextAreaState::default();
-                *add_marketplace_active.write() = false;
-                EventResult::Consumed
-            }
-            KeyCode::Char(c) => {
-                add_marketplace_input.write().insert_char(c);
-                EventResult::Consumed
-            }
-            KeyCode::Backspace => {
-                add_marketplace_input.write().backspace();
-                EventResult::Consumed
-            }
-            _ => EventResult::Ignored,
-        };
     }
 
     EventResult::Ignored

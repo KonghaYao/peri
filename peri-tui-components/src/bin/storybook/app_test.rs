@@ -15,6 +15,8 @@ use ratatui::style::Modifier;
 mod controls;
 #[path = "app_test/document_test.rs"]
 mod document;
+#[path = "app_test/examples_test.rs"]
+mod examples;
 #[path = "app_test/navigation_test.rs"]
 mod navigation;
 #[path = "app_test/streaming_test.rs"]

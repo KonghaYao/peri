@@ -174,3 +174,112 @@ fn wide_characters_keep_the_caret_inside_the_window() {
     field.caret_from_column(1, 3, false);
     assert_eq!(field.caret(), "你".len());
 }
+
+#[test]
+fn field_key_and_paint_share_the_window_and_reserve_host_keys() {
+    use ratatui::style::Modifier;
+    let mut input = TextField::new("世界");
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Esc,
+    ] {
+        assert!(!input.key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+    assert!(!input.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    assert!(input.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
+    let mut buf = Buffer::empty(Rect::new(3, 5, 8, 1));
+    input.render(
+        buf.area,
+        &mut buf,
+        &peri_theme::builtin::dark_theme(),
+        true,
+        "",
+    );
+    assert_eq!(buf[(5, 5)].symbol(), "界");
+    assert!(
+        buf[(5, 5)]
+            .modifier
+            .contains(Modifier::REVERSED | Modifier::UNDERLINED)
+    );
+    assert!(input.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+    assert_eq!(input.value(), "世q");
+}
+
+#[test]
+fn labeled_field_scrolls_only_the_value_and_styles_wide_selection() {
+    use ratatui::style::Modifier;
+    let theme = peri_theme::builtin::light_theme();
+    let mut field = TextField::at_char("ab世界", usize::MAX);
+    assert_eq!(field.caret_char(), 4);
+    let prefix = Span::raw("名 ");
+    let line = field.line(prefix.clone(), 6, &theme, true, "");
+    assert_eq!(line.to_string(), "名 界 ");
+    assert_eq!(line.width(), 6);
+    assert!(
+        line.spans
+            .last()
+            .unwrap()
+            .style
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
+
+    field.extend_left();
+    let line = field.line(prefix, 10, &theme, true, "");
+    let selected = line.spans.iter().find(|span| span.content == "界").unwrap();
+    assert!(
+        selected
+            .style
+            .add_modifier
+            .contains(Modifier::REVERSED | Modifier::UNDERLINED)
+    );
+    assert_eq!(field.caret_char(), 3);
+    assert_eq!(field.caret(), "ab世".len());
+}
+
+#[test]
+fn focused_placeholder_and_tiny_fields_stay_inside_the_row() {
+    let theme = peri_theme::builtin::dark_theme();
+    let field = TextField::default();
+    for width in 0..=8 {
+        let line = field.line(Span::raw(""), width, &theme, true, "搜索");
+        assert!(line.width() <= usize::from(width));
+        if width > 0 {
+            assert!(
+                line.spans
+                    .iter()
+                    .any(|span| span.style == TextAreaStyles::from_theme(&theme).cursor)
+            );
+        }
+    }
+}
+
+#[test]
+fn keyboard_and_paste_reject_the_same_line_separators() {
+    let mut field = TextField::new("左");
+    for c in ['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}'] {
+        assert!(!field.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        field.insert_char(c);
+    }
+    field.insert_str("\r\n\u{2028}右\u{2029}");
+    assert_eq!(field.value(), "左右");
+    assert_eq!(field.caret_char(), 2);
+}
+
+#[test]
+fn joined_glyphs_share_their_window_with_clicks_and_selection() {
+    let mut field = TextField::new("abc👩‍💻e\u{301}");
+    let view = field.display(4, false);
+    assert_eq!(view.text, "👩‍💻e\u{301}");
+    assert_eq!(view.caret_col, 3);
+    field.caret_from_column(1, 4, false);
+    assert_eq!(field.caret(), 3);
+    field.caret_from_column(5, 12, false);
+    assert_eq!(field.caret(), "abc👩‍💻".len());
+    field.select_all();
+    assert_eq!(field.display(4, false).selection, Some((0, 3)));
+    assert_eq!(field.display(10, true).text, "••••••••");
+}
