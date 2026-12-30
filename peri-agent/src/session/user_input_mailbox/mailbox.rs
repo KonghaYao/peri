@@ -79,12 +79,20 @@ pub(super) struct ActiveRun {
     pub(super) managed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputAdmission {
+    Prompt,
+    /// 可搭乘已有推理机会，不能自行激活。
+    Steer,
+    /// 仅有待发事实，须等用户重新选择。
+    Draft,
+}
+
 /// 运行期调度记录；正文与原稿是投影缓存，对账仍以 MQ 查询结果为准。
 pub(super) struct InputRecord {
     /// 直接 ACP prompt 也会进入同一队列，来源只在本次派发有效。
     pub(super) direct_prompt: bool,
-    /// Passive input can join an admitted request but never starts one.
-    pub(super) passive: bool,
+    pub(super) admission: InputAdmission,
     /// Eligibility is bound at admission. A racing enqueue cannot jump attempts.
     pub(super) boundary_attempt: Option<UserInputRunTicket>,
     pub(super) input_id: String,
@@ -154,6 +162,9 @@ pub struct UserInputMailbox {
     pub(super) generation: String,
     pub(super) inbox: Arc<SessionInbox>,
     pub(super) state: Mutex<MailboxState>,
+    /// stdio Prompt 从加入 ready 到 MQ 发布选择期间，旧 attempt 不能提前结算它。
+    /// 只保护选择发布，不覆盖移交确认；Stop 无须等待此锁。
+    pub(super) direct_selection: tokio::sync::Mutex<()>,
     pub(super) emit: Arc<dyn Fn(StateEvent) + Send + Sync>,
     pub(super) control_agent: AgentId,
 }
@@ -184,6 +195,17 @@ impl MailboxState {
         }
     }
 
+    /// Stop 复位后，旧 Receive 仍可能在写历史与发布交付之间。
+    pub(super) fn awaiting_stopped_receive(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.outcome.is_none()
+                && active
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+        })
+    }
+
     pub(super) fn running_ticket(&self) -> Option<&UserInputRunTicket> {
         self.active
             .as_ref()
@@ -203,6 +225,28 @@ impl MailboxState {
 }
 
 impl UserInputMailbox {
+    /// 在选择生效后立即裁决。移交确认可以晚于旧模型请求结束。
+    pub(super) fn interrupt_uncovered_request(
+        &self,
+        selection: &peri_acp_types::session::MqSendOutcome,
+    ) {
+        use peri_acp_types::session::MqSendStatus;
+
+        let mut state = self.state.lock();
+        if state.model_request_in_flight
+            && selection.items.iter().any(|item| {
+                item.status == MqSendStatus::Accepted
+                    && state.records.iter().any(|record| {
+                        record.state == UserInputState::Dispatching
+                            && !record.direct_prompt
+                            && super::state::matches_id(record, &[item.id])
+                    })
+            })
+        {
+            state.interrupt_for_steer(true);
+        }
+    }
+
     #[must_use]
     pub fn new(
         session_id: String,
@@ -213,6 +257,7 @@ impl UserInputMailbox {
             session_id,
             generation: uuid::Uuid::now_v7().to_string(),
             inbox,
+            direct_selection: tokio::sync::Mutex::new(()),
             state: Mutex::new(MailboxState {
                 revision: 0,
                 next_seq: 0,

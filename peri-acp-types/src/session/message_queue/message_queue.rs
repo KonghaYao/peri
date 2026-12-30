@@ -461,7 +461,15 @@ impl MessageQueue {
         ids: Vec<MessageId>,
         handoff_timeout: std::time::Duration,
     ) -> Result<MqSendOutcome> {
-        let mut outcome = self.accept_for_send(ids).await?;
+        let outcome = self.accept_for_send(ids).await?;
+        Ok(self.confirm_send_within(outcome, handoff_timeout).await)
+    }
+
+    pub(super) async fn confirm_send_within(
+        &self,
+        mut outcome: MqSendOutcome,
+        handoff_timeout: Duration,
+    ) -> MqSendOutcome {
         // 没有 Tokio 运行时就没有并发的 Receive：不进入周期性查询（也无法 sleep），
         // 如实报告「已接纳未移交」。
         let handoff_timeout = if tokio::runtime::Handle::try_current().is_err() {
@@ -470,7 +478,7 @@ impl MessageQueue {
             handoff_timeout
         };
         if handoff_timeout.is_zero() {
-            return Ok(outcome);
+            return outcome;
         }
         let deadline = std::time::Instant::now() + handoff_timeout;
         // 只等待仍记作 Accepted 的项：其余结论已经由存储事实给出。
@@ -482,7 +490,7 @@ impl MessageQueue {
                 .map(|item| item.id)
                 .collect::<Vec<_>>();
             if pending.is_empty() {
-                return Ok(outcome);
+                return outcome;
             }
             let entries = match self.query(MqFilter::default()).await {
                 Ok(entries) => entries,
@@ -493,7 +501,7 @@ impl MessageQueue {
                         %error,
                         "hand-off confirmation query failed; keeping accepted status"
                     );
-                    return Ok(outcome);
+                    return outcome;
                 }
             };
             for item in &mut outcome.items {
@@ -514,7 +522,7 @@ impl MessageQueue {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Ok(outcome);
+                return outcome;
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             tokio::time::sleep(remaining.min(SEND_HANDOFF_POLL_INTERVAL)).await;

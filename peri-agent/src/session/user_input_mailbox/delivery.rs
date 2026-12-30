@@ -7,6 +7,7 @@ use peri_acp_types::messages::MessageContent;
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::UserInputState;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::window::PendingDeliveryNotification;
 use crate::session::user_input_mailbox::window::DELIVERY_JOURNAL_CAPACITY;
 use crate::session::user_input_mailbox::UserInputMailbox;
@@ -113,11 +114,17 @@ impl UserInputMailbox {
 
     /// 仍存在于 MQ 的 Dispatching 记录恢复 Queued；已移交的不恢复。
     pub(super) async fn reclaim(&self, boundary: u64) {
+        self.reclaim_inputs(boundary, &[]).await;
+    }
+
+    pub(super) async fn reclaim_inputs(&self, boundary: u64, preserved: &[String]) {
         {
             let state = self.state.lock();
             if !state.valid
                 || !state.records.iter().any(|record| {
-                    record.state == UserInputState::Dispatching && record.seq < boundary
+                    record.state == UserInputState::Dispatching
+                        && record.seq < boundary
+                        && !preserved.contains(&record.input_id)
                 })
             {
                 return;
@@ -139,12 +146,20 @@ impl UserInputMailbox {
         let mut reclaimed = Vec::new();
         {
             let mut state = self.state.lock();
+            if !state.valid {
+                return;
+            }
             let mut changed = false;
             for record in &mut state.records {
                 if record.state == UserInputState::Dispatching
                     && record.seq < boundary
+                    && !preserved.contains(&record.input_id)
                     && existing.contains(&record.input_id)
                 {
+                    if !preserved.is_empty() {
+                        // 新请求的成功收尾不应自动重试失败请求中未移交的输入。
+                        record.admission = InputAdmission::Draft;
+                    }
                     record.state = UserInputState::Queued;
                     record.handed_off = false;
                     reclaimed.push(record.input_id.clone());

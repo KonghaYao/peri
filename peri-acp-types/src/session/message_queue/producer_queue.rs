@@ -105,6 +105,15 @@ impl ProducerQueue<'_> {
         self.queue.send_inputs_within(ids, timeout).await
     }
 
+    /// 仅核对本次发送是否已移交，不重新发布选择。
+    pub async fn confirm_send_within(
+        &self,
+        outcome: MqSendOutcome,
+        timeout: Duration,
+    ) -> MqSendOutcome {
+        self.queue.confirm_send_within(outcome, timeout).await
+    }
+
     /// Snapshot of accepted send IDs. Inspecting it never withdraws a selection.
     pub fn selected_input_ids(&self) -> Vec<MessageId> {
         self.queue.inner.send_selection.lock().clone()

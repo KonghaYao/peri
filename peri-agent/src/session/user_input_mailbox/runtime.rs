@@ -6,6 +6,7 @@ use peri_acp_types::session::PluginSelection;
 use peri_acp_types::session::UserInputState;
 use tokio_util::sync::CancellationToken;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::ActiveRun;
 use crate::session::user_input_mailbox::InterruptReason;
 use crate::session::user_input_mailbox::MailboxState;
@@ -14,16 +15,32 @@ use crate::session::user_input_mailbox::UserInputMailbox;
 use crate::session::user_input_mailbox::UserInputRunTicket;
 
 impl MailboxState {
+    /// attach 已消费本轮 ready。保留后来独立选中的 stdio Prompt，软注入仍随失败撤回。
+    fn selected_prompts(&self, selected: &[MessageId]) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|record| {
+                record.state == UserInputState::Dispatching
+                    && record.direct_prompt
+                    && self.ready.contains(&record.input_id)
+                    && super::state::matches_id(record, selected)
+            })
+            .map(|record| record.input_id.clone())
+            .collect()
+    }
+
     /// An explicit Steer dispatch selects exactly the requested IDs. Other
     /// queued Steers may join a later Prompt or task-driven attempt.
     fn bind_passive_inputs(&mut self, ticket: &UserInputRunTicket) {
         if self.records.iter().any(|record| {
-            record.passive && !record.direct_prompt && record.state == UserInputState::Dispatching
+            record.admission != InputAdmission::Prompt
+                && !record.direct_prompt
+                && record.state == UserInputState::Dispatching
         }) {
             return;
         }
         for record in &mut self.records {
-            if record.passive && record.state == UserInputState::Queued {
+            if record.admission == InputAdmission::Steer && record.state == UserInputState::Queued {
                 record.boundary_attempt = Some(ticket.clone());
             }
         }
@@ -235,7 +252,9 @@ impl UserInputMailbox {
         ticket: &UserInputRunTicket,
         fallback: UserInputAttemptOutcome,
     ) {
-        let (reclaim, promote, boundary) = {
+        let (reclaim, promote) = {
+            // 独立 Prompt 的 MQ 查询可能还在途。先等选择成立或失败，再裁决 ready 的归属。
+            let _selection = self.direct_selection.lock().await;
             let mut state = self.state.lock();
             if !state
                 .active
@@ -258,13 +277,23 @@ impl UserInputMailbox {
             let promote = !reclaim
                 && active.reason == InterruptReason::None
                 && outcome == UserInputAttemptOutcome::Completed;
-            if reclaim {
-                state.paused = true;
-            }
-            (reclaim, promote, state.next_seq)
+            let pending = reclaim.then(|| {
+                let selected = if outcome == UserInputAttemptOutcome::Failed
+                    && !state.paused
+                    && active.reason != InterruptReason::Stop
+                {
+                    self.inbox.queue().selected_input_ids()
+                } else {
+                    Vec::new()
+                };
+                let preserved = state.selected_prompts(&selected);
+                state.paused = preserved.is_empty();
+                (state.next_seq, preserved)
+            });
+            (pending, promote)
         };
-        if reclaim {
-            self.reclaim(boundary).await;
+        if let Some((boundary, preserved)) = reclaim {
+            self.reclaim_inputs(boundary, &preserved).await;
         } else if promote {
             // 已接受的立即发送优先；普通待办每次只释放队首一条。
             // 这里只做运行期 promotion；真实 `send_inputs` 留给下一次 attach。
@@ -438,6 +467,9 @@ impl UserInputMailbox {
     pub(crate) async fn mark_claimed(&self, ids: &[MessageId]) {
         let changed = {
             let mut state = self.state.lock();
+            if !state.valid {
+                return;
+            }
             let mut changed = false;
             for record in &mut state.records {
                 // Stop 复位时在途事务可能尚未提交。最终交付以 MQ 原子移交为准。
@@ -447,6 +479,7 @@ impl UserInputMailbox {
                 ) && crate::session::user_input_mailbox::state::matches_id(record, ids)
                 {
                     record.state = UserInputState::Claimed;
+                    record.handed_off = true;
                     changed = true;
                 }
             }

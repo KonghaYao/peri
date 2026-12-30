@@ -468,6 +468,20 @@ async fn send_ready_ids_does_not_claim_handoff_for_unknown() {
     );
 }
 
+async fn deliver_only_input(
+    mailbox: &UserInputMailbox,
+    inbox: &SessionInbox,
+    input: &EnqueueUserInputRequest,
+) {
+    let inputs = inbox.queue_for_test().drain_all_async().await;
+    assert_eq!(inputs.len(), 1);
+    let id = inputs[0].message().unwrap().id();
+    assert_eq!(id.as_uuid().to_string(), input.input_id);
+    mailbox.mark_claimed(&[id]).await;
+    let delivered = mailbox.mark_delivered(&[(id, input.content.clone())]).await;
+    assert_eq!(delivered, std::slice::from_ref(&input.input_id));
+}
+
 #[tokio::test]
 async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reason() {
     // Both the mailbox runner and an MQ continuation can acquire the attempt.

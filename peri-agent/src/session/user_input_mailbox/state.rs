@@ -16,6 +16,7 @@ use peri_acp_types::session::UserInputItemResult;
 use peri_acp_types::session::UserInputState;
 use peri_acp_types::store::PersistedPayload;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::CommandReceipt;
 use crate::session::user_input_mailbox::InputRecord;
 use crate::session::user_input_mailbox::MailboxState;
@@ -50,7 +51,8 @@ impl InputRecord {
         Self {
             input_id,
             direct_prompt: false,
-            passive: false,
+            // 仅靠 MQ 行恢复不出旧进程的执行授权。新接纳另行指定资格。
+            admission: InputAdmission::Draft,
             boundary_attempt: None,
             fingerprint,
             seq,
@@ -166,7 +168,9 @@ pub(super) fn promote_next(state: &mut MailboxState) -> bool {
     let next = state
         .records
         .iter()
-        .find(|record| record.state == UserInputState::Queued && !record.passive)
+        .find(|record| {
+            record.state == UserInputState::Queued && record.admission == InputAdmission::Prompt
+        })
         .map(|record| record.input_id.clone());
     next.is_some_and(|id| !promote_ids(state, &[id]).is_empty())
 }

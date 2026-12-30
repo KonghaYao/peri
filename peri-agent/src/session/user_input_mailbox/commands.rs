@@ -17,6 +17,7 @@ use peri_acp_types::session::UserInputItemResult;
 use peri_acp_types::session::UserInputQueueReceipt;
 use peri_acp_types::session::UserInputState;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::window::DELIVERY_JOURNAL_CAPACITY;
 use crate::session::user_input_mailbox::MailboxState;
 use crate::session::user_input_mailbox::UserInputMailbox;
@@ -108,9 +109,7 @@ impl UserInputMailbox {
         self.enqueue_with_policy(request, false).await
     }
 
-    /// Enter submissions use this policy and are immediately followed by an
-    /// explicit dispatch; records stay withdrawable and boundary-selectable
-    /// until the current attempt reaches its next post-tool Receive.
+    /// 工具边界模式下，只有空闲且队列为空的首条 Enter 可以主动启动执行。
     pub async fn enqueue_at_tool_boundary(
         &self,
         request: &EnqueueUserInputRequest,
@@ -152,6 +151,7 @@ impl UserInputMailbox {
             &request.plugin_selections,
         );
         let mut boundary_attempt = None;
+        let mut admission = InputAdmission::Prompt;
         let early = {
             let mut state = self.state.lock();
             self.validate(
@@ -198,15 +198,15 @@ impl UserInputMailbox {
                 );
                 Some(results)
             } else {
-                if state
+                let pending = state
                     .records
                     .iter()
                     .filter(|record| {
                         crate::session::user_input_mailbox::state::is_pending(record.state)
                     })
                     .count()
-                    + state.admissions_in_flight.len()
-                    >= PENDING_CAPACITY
+                    + state.admissions_in_flight.len();
+                if pending >= PENDING_CAPACITY
                     || state.delivery_journal.len()
                         + crate::session::user_input_mailbox::window::reserved_delivery_slots(
                             &state,
@@ -221,6 +221,11 @@ impl UserInputMailbox {
                 // 不能在记录创建时改绑到后来者。
                 if tool_boundary {
                     boundary_attempt = state.running_ticket().cloned();
+                    if state.active.is_some() {
+                        admission = InputAdmission::Steer;
+                    } else if pending != 0 {
+                        admission = InputAdmission::Draft;
+                    }
                 }
                 None
             }
@@ -229,7 +234,7 @@ impl UserInputMailbox {
             return Ok(self.receipt(results, None).await);
         }
 
-        let mut admission = Admission {
+        let mut reservation = Admission {
             mailbox: self,
             input: Some(input_uuid),
         };
@@ -254,7 +259,7 @@ impl UserInputMailbox {
 
         let (results, cancel_inserted, conflict) = {
             let mut state = self.state.lock();
-            admission.release(&mut state);
+            reservation.release(&mut state);
             // 并发 enqueue 都可能通过前置指纹检查：MQ 的 Existing 只比较正文/原稿，
             // 选择不同时存储行属于先到者，本次请求必须按身份冲突拒绝。
             let conflict = existing_selection_match(
@@ -313,13 +318,13 @@ impl UserInputMailbox {
                                         request.original_draft.clone(),
                                         request.plugin_selections.clone(),
                                     );
-                                record.passive = boundary_attempt.is_some();
+                                record.admission = admission;
                                 record.boundary_attempt = boundary_attempt;
-                                let activate =
-                                    !record.passive && (state.active.is_none() || state.paused);
                                 state.records.push(record);
                                 state.revision += 1;
-                                if activate {
+                                if admission == InputAdmission::Prompt
+                                    && (state.active.is_none() || state.paused)
+                                {
                                     state.paused = false;
                                     crate::session::user_input_mailbox::state::promote_next(
                                         &mut state,
@@ -411,6 +416,11 @@ impl UserInputMailbox {
         }) {
             return Err(UserInputQueueError::InvalidIdentity);
         }
+        let direct_selection = if may_interrupt {
+            None
+        } else {
+            Some(self.direct_selection.lock().await)
+        };
         let promoted = {
             let mut state = self.state.lock();
             self.validate(
@@ -462,17 +472,20 @@ impl UserInputMailbox {
         let send = if ids.is_empty() {
             None
         } else {
-            match self
-                .inbox
-                .queue()
-                .send_inputs_within(ids.clone(), DISPATCH_HANDOFF_WINDOW)
+            let queue = self.inbox.queue();
+            let selection = queue
+                .send_inputs(ids)
                 .await
-            {
-                Ok(outcome) => Some(outcome),
-                Err(error) => {
-                    return Err(UserInputQueueError::Store(error.to_string()));
-                }
+                .map_err(|error| UserInputQueueError::Store(error.to_string()))?;
+            drop(direct_selection);
+            if may_interrupt {
+                self.interrupt_uncovered_request(&selection);
             }
+            Some(
+                queue
+                    .confirm_send_within(selection, DISPATCH_HANDOFF_WINDOW)
+                    .await,
+            )
         };
         let statuses: Vec<(String, MqSendStatus)> = promoted
             .iter()
@@ -531,7 +544,7 @@ impl UserInputMailbox {
                     self.inbox.queue().withdraw_send_inputs(&stale_ids);
                 }
                 if unconsumed_handoff {
-                    state.interrupt_for_steer(may_interrupt);
+                    state.interrupt_for_steer(false);
                 }
             }
             // 只有存储给出确定结论的 ID 才能离开待发投影；Unknown 保留记录等待重试。
@@ -553,6 +566,13 @@ impl UserInputMailbox {
                         match terminal {
                             Some(terminal) => {
                                 state.records[index].state = terminal;
+                                state.records[index].handed_off = true;
+                            }
+                            // 同 ID 重试可能先于已提交的 Receive 回来，保留记录供发布交付。
+                            None if *status == MqSendStatus::AlreadyInHistory
+                                && state.awaiting_stopped_receive() =>
+                            {
+                                state.records[index].state = UserInputState::Claimed;
                                 state.records[index].handed_off = true;
                             }
                             None => {
