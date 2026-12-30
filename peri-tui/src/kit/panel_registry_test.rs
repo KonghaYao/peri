@@ -349,9 +349,9 @@ fn test_panels_slash_command_table_pure() {
 
 #[test]
 fn test_registry_metadata_has_expected_shape() {
-    for m in PANELS {
-        assert!(m.priority < PANELS.len() as u8);
-    }
+    let mut priorities: Vec<_> = PANELS.iter().map(|m| m.priority).collect();
+    priorities.sort_unstable();
+    assert_eq!(priorities, (0..PANELS.len() as u8).collect::<Vec<_>>());
     assert_eq!(
         super::meta(PanelKind::Model).map(|m| m.mutex_group),
         Some(MutexGroup::Settings)

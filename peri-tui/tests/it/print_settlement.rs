@@ -5,7 +5,7 @@
 //! mocked. The bounded wait is shortened through the `test-support` feature;
 //! production builds keep the 120s default.
 //!
-//! Each test records the ACP terminal state (`_meta.pendingTasks`), the print
+//! Each test records the final print session state (`_meta.pendingTasks`), the print
 //! projection, the exit code, whether the shell child is still alive after
 //! exit, and whether the completion result reached a later model request.
 
@@ -24,6 +24,7 @@ use tokio::process::Command;
 
 const ANSWER: &str = "settlement-answer";
 const CHILD_MARKER: &str = "CHILD-SETTLEMENT-MARKER";
+const DELIVERY_TIMEOUT: &str = "print delivery deadline expired";
 
 #[derive(Clone, Debug)]
 enum Script {
@@ -31,15 +32,14 @@ enum Script {
     Deadline { command: String },
     /// Model ends the turn; the shell task completes inside the window.
     WithinWindow { command: String },
+    /// A delivered shell result starts another attempt whose reply never arrives.
+    StalledFollowup { command: String },
     /// Task completes at (approximately) the deadline.
     Race { command: String },
     /// Active child that ignores TERM, exercising session close.
     Close { command: String },
     /// Foreground sub-agent owns a background shell task.
-    Nested {
-        parent_command: String,
-        child_command: String,
-    },
+    Nested { child_command: String },
 }
 
 struct RunOutcome {
@@ -96,12 +96,22 @@ impl RunOutcome {
             .unwrap_or(json!(null))
     }
 
-    fn db_has_pending_handoff(&self) -> bool {
+    fn db_has_task_receipt(&self) -> bool {
+        // The ephemeral client owns the deadline. The task identity from
+        // the real MCP receipt must already be durable when it expires.
+        let messages = self.requests[1]["messages"].to_string();
+        let Some((_, receipt)) = messages.split_once("Background task started: ") else {
+            return false;
+        };
+        let id = receipt
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .next()
+            .unwrap_or_default();
         let db = self.dir.path().join("threads.db");
         ["", "-wal", "-shm"].iter().any(|suffix| {
             let path = PathBuf::from(format!("{}{suffix}", db.display()));
             let bytes = std::fs::read(path).unwrap_or_default();
-            contains(&bytes, b"pending_handoff")
+            id.starts_with("mcp-") && contains(&bytes, id.as_bytes())
         })
     }
 
@@ -236,7 +246,7 @@ fn route(
     child_steps: &AtomicUsize,
 ) -> String {
     match script {
-        Script::Nested { child_command, .. } if is_child_request(body) => {
+        Script::Nested { child_command } if is_child_request(body) => {
             let step = child_steps.fetch_add(1, Ordering::SeqCst);
             if step == 0 {
                 tool_response(
@@ -278,7 +288,9 @@ fn route(
                 text_response(ANSWER)
             }
         }
-        Script::WithinWindow { command } | Script::Race { command } => {
+        Script::WithinWindow { command }
+        | Script::StalledFollowup { command }
+        | Script::Race { command } => {
             let step = parent_steps.fetch_add(1, Ordering::SeqCst);
             match step {
                 0 => tool_response(
@@ -401,6 +413,13 @@ async fn run_case(script: Script, window_ms: u64, timeout: Duration) -> RunOutco
                     .expect("requests mutex must not be poisoned")
                     .push(body.clone());
                 let response = route(&script, &body, &parent_steps, &child_steps);
+                if matches!(script, Script::StalledFollowup { .. })
+                    && parent_steps.load(Ordering::SeqCst) == 3
+                {
+                    // Withhold the follow-up until print closes the connection.
+                    let _ = socket.read(&mut [0]).await;
+                    continue;
+                }
                 respond(&mut socket, "200 OK", "text/event-stream", &response).await;
             }
         }
@@ -545,7 +564,7 @@ async fn scenario1_deadline_with_active_shell_task() {
     let alive_after = pid.is_some_and(|pid| outcome.child_alive(pid));
 
     eprintln!(
-        "[scenario1] elapsed={:?} exit={:?} status={} stop={} pending={} parent_steps={} child_steps={} close={:?} handoff_db={} pid={pid:?} alive_after={alive_after} sig={}",
+        "[scenario1] elapsed={:?} exit={:?} status={} stop={} pending={} parent_steps={} child_steps={} close={:?} receipt_db={} pid={pid:?} alive_after={alive_after} sig={}",
         outcome.elapsed,
         outcome.exit_code(),
         outcome.status(),
@@ -554,7 +573,7 @@ async fn scenario1_deadline_with_active_shell_task() {
         outcome.parent_steps,
         outcome.child_steps,
         outcome.close_diag(),
-        outcome.db_has_pending_handoff(),
+        outcome.db_has_task_receipt(),
         read_trimmed(&siglog),
     );
 
@@ -574,8 +593,8 @@ async fn scenario1_deadline_with_active_shell_task() {
         "no completion turn may be invented"
     );
     assert!(
-        outcome.db_has_pending_handoff(),
-        "the bounded wait must leave a canonical pending_handoff record"
+        outcome.db_has_task_receipt(),
+        "the session must retain the exact reported task identity after the CLI delivery deadline"
     );
 
     // The close path must not silently leak the shell child. Record and clean
@@ -651,6 +670,28 @@ async fn scenario2_completion_inside_window_reaches_next_request() {
     );
 }
 
+#[tokio::test]
+async fn scenario2b_delivered_task_followup_expires_before_answer() {
+    let script = Script::StalledFollowup {
+        command: "sleep 0.8".into(),
+    };
+    let outcome = run_case(script, 4_000, Duration::from_secs(30)).await;
+    assert_eq!(outcome.parent_steps, 3);
+    let messages = outcome.requests[2]["messages"].to_string();
+    assert!(messages.contains("后台任务结果") && messages.contains("exit_code: 0"));
+    let response = outcome.print_response().expect("print delivery diagnostic");
+    assert_eq!(response["error"]["message"], DELIVERY_TIMEOUT);
+    assert_eq!(outcome.pending_tasks(), Value::Null);
+    let result = outcome.stdout_json().expect("print result after timeout");
+    assert_eq!(result["stop_reason"], "error");
+    assert_eq!(result["status"], "incomplete");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["pending_tasks"], 0);
+    assert!(result.get("cleanup_error").is_none());
+    assert_eq!(outcome.close_diag().as_deref(), Some("ok"));
+    assert_eq!(outcome.exit_code(), Some(1));
+}
+
 // ─── Scenario 3: completion at the deadline (race) ──────────────────────────
 
 #[tokio::test]
@@ -675,6 +716,8 @@ async fn scenario3_deadline_race_repeated_runs() {
                 "run": index * 2 + repeat,
                 "parent_steps": outcome.parent_steps,
                 "completion_turn": outcome.parent_steps >= 3,
+                "delivery_timeout": outcome.print_response().is_some_and(|p|
+                    p["stopReason"] == "error" && p["error"]["message"] == DELIVERY_TIMEOUT),
                 "pending_tasks": outcome.pending_tasks(),
                 "status": outcome.status(),
                 "exit": outcome.exit_code(),
@@ -705,19 +748,22 @@ async fn scenario3_deadline_race_repeated_runs() {
         "[scenario3-summary] runs={} completion_turns={completion_turns} deadline_turns={deadline_turns} both_consumed_and_pending={inconsistent}",
         rows.len()
     );
-    // Every row must agree: an unsettled task is exactly the case print reports
-    // as incomplete with a non-zero exit.
+    // The boundary can fall after task delivery but before the reply (2b).
+    // All other incomplete outcomes must still have one unsettled task.
     let projection_mismatches = rows
         .iter()
         .filter(|row| {
             let pending = row["pending_tasks"] == json!(1);
             let not_completed = row["status"] == json!("incomplete") && row["exit"] != json!(0);
+            if row["delivery_timeout"] == true {
+                return !row["pending_tasks"].is_null() || !not_completed || row["close"] != "ok";
+            }
             pending != not_completed
         })
         .count();
     assert_eq!(
         projection_mismatches, 0,
-        "pending==1 must be equivalent to incomplete && exit!=0: {rows:?}"
+        "inconsistent task or delivery deadline projection: {rows:?}"
     );
     assert_eq!(rows.len(), 22, "at least 20 repeated runs are required");
     assert_eq!(
@@ -843,8 +889,6 @@ async fn scenario5_nested_child_task_settlement() {
     let fixture = tempfile::tempdir().expect(
         "scenario5 nested child task settlement: isolated fixture workspace must remain accessible",
     );
-    let (parent_command, _parent_pid, _parent_sig, _parent_done) =
-        write_probe(fixture.path(), "0.1", false);
     let child_pid = fixture.path().join("child.pid");
     let child_sig = fixture.path().join("child.signal.log");
     let child_command = format!(
@@ -853,10 +897,7 @@ async fn scenario5_nested_child_task_settlement() {
         child_pid.display()
     );
     let outcome = run_case(
-        Script::Nested {
-            parent_command,
-            child_command,
-        },
+        Script::Nested { child_command },
         2_500,
         Duration::from_secs(45),
     )
@@ -883,67 +924,28 @@ async fn scenario5_nested_child_task_settlement() {
         outcome.close_diag(),
         read_trimmed(&child_sig),
     );
-    {
-        let iteration_items = outcome.requests.iter().enumerate();
-        for (index, body) in iteration_items {
-            let tool_names: Vec<&str> = body
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let text = body.to_string();
-            let mut tool_use_commands = Vec::new();
-            let mut tool_use_count = 0usize;
-            if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-                for message in messages {
-                    if let Some(blocks) = message.get("content").and_then(Value::as_array) {
-                        for block in blocks {
-                            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                                tool_use_count += 1;
-                                if block.get("name").and_then(Value::as_str) == Some("Bash") {
-                                    tool_use_commands.push(
-                                        block
-                                            .pointer("/input/command")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("<missing>")
-                                            .to_owned(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            eprintln!(
-                "[scenario5-request-{index}] child_class={} has_agent_tool={} has_pending_tasks={} has_child_marker={} messages={} tool_uses={tool_use_count} bash_commands={tool_use_commands:?}",
-                is_child_request(body),
-                tool_names.contains(&"Agent"),
-                text.contains("pending_tasks"),
-                text.contains(CHILD_MARKER),
-                body.get("messages")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0),
-            );
-        }
-    }
-
     // Construction check: the sub-agent really ran and really owned a shell.
     assert!(outcome.child_steps >= 2, "child model was not exercised");
     assert!(pid.is_some(), "child shell task never started");
     assert_eq!(outcome.stop_reason(), json!("end_turn"));
-    // The child shell still sleeps (30s) when the parent ends: the parent's
-    // pending count must aggregate child-owned managers instead of reporting a
-    // settled run.
-    assert_eq!(outcome.pending_tasks(), json!(1));
+    // The shell is still outstanding. If the parent deadline wins before
+    // child handoff, the independent child itself also owns one live task.
+    let close = outcome.close_diag().expect("close diagnostic");
+    let expected = if close.contains("Independent child needs an explicit handoff") {
+        assert!(!child_completion_in_parent);
+        assert!(outcome.stdout_json().expect("result")["cleanup_error"].is_string());
+        2
+    } else {
+        assert_eq!(close, "ok");
+        1
+    };
+    assert_eq!(outcome.pending_tasks(), json!(expected));
     assert_eq!(outcome.status(), json!("incomplete"));
     assert_ne!(outcome.exit_code(), Some(0));
-    assert_eq!(outcome.stdout_json().expect("scenario5 nested child task settlement: the fixture process outcome must include the expected output stream")["pending_tasks"], json!(1));
+    assert_eq!(
+        outcome.stdout_json().expect("result")["pending_tasks"],
+        expected
+    );
     if let Some(pid) = pid {
         if alive_after {
             cleanup_pid(pid);

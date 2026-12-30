@@ -88,6 +88,10 @@ impl AcpTuiClient {
     /// Print has no UI, history window or command registry to populate.
     pub async fn initialize_print(&self) -> Result<(), AcpError> {
         let meta = PeriCaps {
+            // The ephemeral client follows task-driven attempts via the
+            // settled idle update, without opening a new prompt.
+            agent_activity: true,
+            event_schema: Some(PERI_EVENT_SCHEMA),
             token_stats: true,
             usage_coverage: true,
             ..PeriCaps::default()

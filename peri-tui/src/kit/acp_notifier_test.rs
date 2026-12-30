@@ -61,6 +61,7 @@ async fn assert_notifier_reached_barrier(
 ) {
     notifications
         .send(AcpNotification::AgentDone {
+            pending_continuation: false,
             session_id: "s1".into(),
             stop_reason: "end_turn".into(),
             request_id: None,

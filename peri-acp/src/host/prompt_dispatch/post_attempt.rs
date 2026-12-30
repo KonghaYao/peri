@@ -14,7 +14,7 @@ pub(super) async fn schedule_next(
         .await
         .get_mut(session_id)
         .map(|state| PendingState::from_state(state));
-    let (pending, queue, tasks) =
+    let (pending, queue, delivering) =
         PendingContinuationProbe::check(&cfg.session_manager, session_id, state).await;
     let expected = cfg
         .session_manager
@@ -25,7 +25,7 @@ pub(super) async fn schedule_next(
             cfg.session_resources.as_ref(),
             session_id,
             &pending,
-            tasks.as_deref(),
+            delivering,
         )
         .await;
     match pending {

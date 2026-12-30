@@ -218,6 +218,7 @@ pub(super) async fn forward_notification(
             session_id,
             stop_reason,
             request_id,
+            ..
         } => {
             let decoded = if stop_reason == "cancelled" {
                 AcpEventData::TurnInterrupted {
@@ -574,6 +575,7 @@ mod execution_done_test {
         super::forward_notification(
             &super::BridgeSink::direct(tx),
             AcpNotification::AgentDone {
+                pending_continuation: false,
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 request_id: Some("execution".into()),

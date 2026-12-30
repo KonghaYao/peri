@@ -11,20 +11,32 @@ use super::{
 /// 向上查找 Git 仓库根（与 `git` 命令的发现语义一致，P2-12）。
 ///
 /// 从 cwd 逐级向上检查 `.git`（**目录或文件**——worktree / submodule 的
-/// `.git` 是包含 `gitdir:` 指针的普通文件），直到文件系统根；都找不到则
+/// `.git` 是包含 `gitdir:` 指针的普通文件），直到 Git 指定的搜索上界或文件系统根；都找不到则
 /// 非仓库。修复前只检查 `cwd/.git`，仓库子目录（如 monorepo 的
 /// `packages/foo`）会被误判为非仓库。
 pub(super) fn detect_is_git_repo(cwd: &str) -> bool {
-    let mut dir = std::path::Path::new(cwd);
-    loop {
+    let ceilings = std::env::var_os("GIT_CEILING_DIRECTORIES");
+    let boundaries: Vec<_> = ceilings
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|path| path.is_absolute())
+        .collect();
+    discover_git_marker(std::path::Path::new(cwd), &boundaries)
+}
+
+// Git always inspects the starting directory. A ceiling prevents ascent into
+// its parent scope, including a checkout surrounding an isolated workspace.
+fn discover_git_marker(cwd: &std::path::Path, ceilings: &[std::path::PathBuf]) -> bool {
+    for dir in cwd.ancestors() {
+        if dir != cwd && ceilings.iter().any(|boundary| boundary == dir) {
+            break;
+        }
         if dir.join(".git").exists() {
             return true;
         }
-        match dir.parent() {
-            Some(parent) => dir = parent,
-            None => return false,
-        }
     }
+    false
 }
 
 /// 测试用：本线程累计探测次数（断言后自行归零）。
@@ -687,4 +699,19 @@ pub(super) fn os_version_string() -> String {
     {
         std::env::consts::OS.to_string()
     }
+}
+
+#[test]
+fn git_search_ceiling_excludes_only_surrounding_checkouts() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path();
+    let work = root.join("world/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let ceilings = [root.join("unrelated"), root.to_path_buf()];
+    assert!(discover_git_marker(&work, &[]));
+    assert!(!discover_git_marker(&work, &ceilings));
+    assert!(discover_git_marker(root, &ceilings));
+    std::fs::write(work.join(".git"), "gitdir: ../checkout").unwrap();
+    assert!(discover_git_marker(&work, &ceilings));
 }

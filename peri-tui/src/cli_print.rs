@@ -231,29 +231,76 @@ pub async fn run_print(
             let prompt_fut = acp_client.prompt_with_response(&content, None);
             tokio::pin!(prompt_fut);
 
+            // The reply ends one attempt. Only the print client owns this
+            // ephemeral session, so keep servicing it across independent
+            // task activations until the host publishes a settled root idle.
+            // The pump and the RPC response can arrive in either order.
+            let mut idle: Option<(String, bool)> = None;
+            let mut deadline = None;
+            let mut followed = false;
             loop {
+                if let Some(reason) = &stop_reason {
+                    if *reason != StopReason::EndTurn {
+                        break;
+                    }
+                    if let Some((wire_reason, pending)) = idle.take() {
+                        if wire_reason != "end_turn" {
+                            pending_tasks = print_unsettled(&acp_client, &session_id).await?;
+                            stop_reason =
+                                Some(serde_json::from_value(json!({"stopReason":wire_reason}))?);
+                            break;
+                        }
+                        if !pending {
+                            if followed || pending_tasks != 0 {
+                                pending_tasks = print_unsettled(&acp_client, &session_id).await?;
+                            }
+                            break;
+                        }
+                        followed = true;
+                    }
+                    deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + print_handoff_window()
+                    });
+                }
                 tokio::select! {
                     biased;
-                    res = &mut prompt_fut => {
+                    res = &mut prompt_fut, if stop_reason.is_none() => {
                         let response = res.map_err(|e| anyhow::anyhow!("_peri/attempt 失败: {e}"))?;
-                        // test-support 诊断：把 ACP 终态（含 `_meta`）留给端到端测试断言。
-                        // 生产构建不含本分支。
-                        #[cfg(feature = "test-support")]
-                        if std::env::var_os("PERI_TEST_PRINT_DIAG").is_some()
-                            && let Ok(value) = serde_json::to_value(&response)
-                        {
-                            eprintln!("PERI_TEST_PRINT_RESPONSE {value}");
-                        }
                         pending_tasks = pending_tasks_from_meta(response.meta.as_ref());
                         stop_reason = Some(response.stop_reason);
+                    }
+                    _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } }, if deadline.is_some() => {
+                        pending_tasks = print_unsettled(&acp_client, &session_id).await?;
+                        if pending_tasks == 0 {
+                            // A delivered task can already have left the registry while
+                            // its next attempt is still producing the answer.
+                            stop_reason = Some(serde_json::from_value(json!({
+                                "stopReason":"error",
+                                "error":{"code":-32000,"message":"print delivery deadline expired"}
+                            }))?);
+                        }
                         break;
                     }
                     notif = notification_rx.recv() => {
+                        if let Some(AcpNotification::AgentDone { session_id: owner, stop_reason, pending_continuation, .. }) = &notif
+                            && owner == &session_id
+                        {
+                            idle = Some((stop_reason.clone(), *pending_continuation));
+                        }
                         if !consume_print_notification(&acp_client, &mut output, notif).await {
                             anyhow::bail!("_peri/attempt notification channel closed before terminal response");
                         }
                     }
                 }
+            }
+            #[cfg(feature = "test-support")]
+            if std::env::var_os("PERI_TEST_PRINT_DIAG").is_some() {
+                // Project the session outcome, including subsequent deliveries.
+                let mut value = json!(stop_reason);
+                if pending_tasks != 0 {
+                    value["_meta"]["peri"]["pendingTasks"] = json!(pending_tasks);
+                }
+                eprintln!("PERI_TEST_PRINT_RESPONSE {value}");
             }
         }
 
@@ -305,6 +352,28 @@ fn unimplemented_print_flags(
     .into_iter()
     .filter_map(|(provided, flag)| provided.then_some(flag))
     .collect()
+}
+
+// This bound belongs to the one-shot CLI. A task never extends the
+// lifetime of an RCRA loop, and additional deliveries do not reset it.
+fn print_handoff_window() -> std::time::Duration {
+    #[cfg(feature = "test-support")]
+    if let Ok(raw) = std::env::var("PERI_TEST_HANDOFF_MAX_WAIT_MS")
+        && let Ok(ms) = raw.parse::<u64>()
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(120)
+}
+
+async fn print_unsettled(client: &AcpTuiClient, session: &str) -> Result<u32> {
+    let snapshot = client
+        .send_raw_request("session/bg-tasks", json!({"sessionId":session}))
+        .await?;
+    snapshot["unsettled"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid session/bg-tasks response"))
 }
 
 /// 从 ACP 终态 `_meta.peri.pendingTasks` 读取未结算任务数（对象嵌套，

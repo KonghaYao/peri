@@ -406,6 +406,10 @@ impl UserInputMailbox {
                 for record in &mut state.records {
                     if promoted.contains(&record.input_id) {
                         record.direct_prompt = !may_interrupt;
+                    } else if may_interrupt && record.state == UserInputState::Queued {
+                        // 单发和全发都只选择点击时的 ID。当前工具批次结束后，
+                        // 未选中的旧 Steer 不能借这次派发一起进入 Receive。
+                        record.boundary_attempt = None;
                     }
                 }
                 state.paused = false;

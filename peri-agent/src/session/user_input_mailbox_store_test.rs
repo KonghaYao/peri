@@ -467,6 +467,135 @@ async fn send_ready_ids_does_not_claim_handoff_for_unknown() {
     );
 }
 
+#[tokio::test]
+async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reason() {
+    // Both the mailbox runner and an MQ continuation can acquire the attempt.
+    for external in [false, true] {
+        let (mailbox, inbox) = make_mailbox();
+        let original = mailbox
+            .attach_external_attempt(CancellationToken::new(), false)
+            .await
+            .expect("initial attempt");
+        let a = make_input(&mailbox, "A");
+        let b = make_input(&mailbox, "B");
+        for input in [&a, &b] {
+            mailbox
+                .enqueue_at_tool_boundary(input)
+                .await
+                .expect("queue Steer");
+        }
+        mailbox
+            .finish_attempt(&original, UserInputAttemptOutcome::Completed)
+            .await;
+        assert!(mailbox.reserve_run().is_none());
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[&b]))
+            .await
+            .expect("send only B");
+        let ticket = if external {
+            mailbox
+                .attach_external_attempt(CancellationToken::new(), false)
+                .await
+                .expect("MQ admission")
+        } else {
+            let ticket = mailbox.reserve_run().expect("queued admission");
+            assert!(
+                mailbox
+                    .attach_attempt(&ticket, CancellationToken::new())
+                    .await
+            );
+            ticket
+        };
+        let received = inbox.queue_for_test().drain_all_async().await;
+        assert_eq!(received.len(), 1);
+        let id = received[0].message().expect("selected input").id();
+        assert_eq!(id.as_uuid().to_string(), b.input_id);
+        mailbox.mark_claimed(&[id]).await;
+        mailbox.mark_delivered(&[(id, b.content)]).await;
+        // Reason checks this after Receive, even on a text-only turn.
+        assert!(mailbox.pending_steer_ids(&[]).is_empty());
+        mailbox
+            .finish_attempt(&ticket, UserInputAttemptOutcome::Completed)
+            .await;
+        assert!(mailbox.reserve_run().is_none());
+
+        // A later, independent activation can still use the unselected Steer.
+        if external {
+            mailbox
+                .attach_external_attempt(CancellationToken::new(), false)
+                .await
+                .expect("task wake");
+        } else {
+            mailbox
+                .enqueue(&make_input(&mailbox, "new prompt"))
+                .await
+                .expect("activate prompt");
+            let ticket = mailbox.reserve_run().expect("prompt admission");
+            assert!(
+                mailbox
+                    .attach_attempt(&ticket, CancellationToken::new())
+                    .await
+            );
+        }
+        mailbox
+            .select_tool_boundary_inputs()
+            .await
+            .expect("pick up A");
+        assert_eq!(
+            record_state(&mailbox, &a.input_id),
+            Some((UserInputState::Dispatching, true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn dispatch_all_during_act_uses_the_click_snapshot_without_disabling_new_steers() {
+    let (mailbox, inbox) = make_mailbox();
+    mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .expect("tool in flight");
+    let a = make_input(&mailbox, "A");
+    let b = make_input(&mailbox, "B");
+    let unseen = make_input(&mailbox, "not in click snapshot");
+    let all = make_dispatch(&mailbox, &[&a, &b]);
+    for input in [&a, &b, &unseen] {
+        mailbox
+            .enqueue_at_tool_boundary(input)
+            .await
+            .expect("queue Steer");
+    }
+    mailbox.dispatch(&all).await.expect("dispatch visible IDs");
+    mailbox
+        .select_tool_boundary_inputs()
+        .await
+        .expect("post-tool selection");
+    let received = inbox.queue_for_test().drain_all_async().await;
+    let ids: Vec<_> = received
+        .iter()
+        .map(|m| m.message().expect("user input").id().as_uuid().to_string())
+        .collect();
+    assert_eq!(ids, [a.input_id, b.input_id]);
+    assert_eq!(
+        record_state(&mailbox, &unseen.input_id),
+        Some((UserInputState::Queued, false))
+    );
+
+    let fresh = make_input(&mailbox, "next ordinary Steer");
+    mailbox
+        .enqueue_at_tool_boundary(&fresh)
+        .await
+        .expect("new Steer");
+    mailbox
+        .select_tool_boundary_inputs()
+        .await
+        .expect("new tool boundary");
+    assert_eq!(
+        record_state(&mailbox, &fresh.input_id),
+        Some((UserInputState::Dispatching, true))
+    );
+}
+
 /// 空闲会话在 dispatch 的有界窗口内完成真实 Receive 时，本次调用应确认移交。
 #[tokio::test]
 async fn dispatch_confirms_handoff_on_an_idle_session() {

@@ -8,9 +8,27 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session::user_input_mailbox::ActiveRun;
 use crate::session::user_input_mailbox::InterruptReason;
+use crate::session::user_input_mailbox::MailboxState;
 use crate::session::user_input_mailbox::UserInputAttemptOutcome;
 use crate::session::user_input_mailbox::UserInputMailbox;
 use crate::session::user_input_mailbox::UserInputRunTicket;
+
+impl MailboxState {
+    /// An explicit Steer dispatch selects exactly the requested IDs. Other
+    /// queued Steers may join a later Prompt or task-driven attempt.
+    fn bind_passive_inputs(&mut self, ticket: &UserInputRunTicket) {
+        if self.records.iter().any(|record| {
+            record.passive && !record.direct_prompt && record.state == UserInputState::Dispatching
+        }) {
+            return;
+        }
+        for record in &mut self.records {
+            if record.passive && record.state == UserInputState::Queued {
+                record.boundary_attempt = Some(ticket.clone());
+            }
+        }
+    }
+}
 
 impl UserInputMailbox {
     /// 只预留一次执行，不交接消息；宿主取得既有 prompt lock 后再 attach。
@@ -24,13 +42,7 @@ impl UserInputMailbox {
             .records
             .iter()
             .any(|record| record.direct_prompt && state.ready.contains(&record.input_id));
-        // Reuse the passive choice only when a separate activation has
-        // already been admitted. Finishing an attempt cannot promote it.
-        for record in &mut state.records {
-            if record.passive && record.state == UserInputState::Queued {
-                record.boundary_attempt = Some(ticket.clone());
-            }
-        }
+        state.bind_passive_inputs(&ticket);
         state.active = Some(ActiveRun {
             ticket: ticket.clone(),
             cancel: None,
@@ -84,13 +96,7 @@ impl UserInputMailbox {
                 return None;
             }
             let ticket = crate::session::user_input_mailbox::state::new_ticket();
-            // Reuse the passive choice only when a separate activation has
-            // already been admitted. Finishing an attempt cannot promote it.
-            for record in &mut state.records {
-                if record.passive && record.state == UserInputState::Queued {
-                    record.boundary_attempt = Some(ticket.clone());
-                }
-            }
+            state.bind_passive_inputs(&ticket);
             state.active = Some(ActiveRun {
                 ticket: ticket.clone(),
                 cancel: Some(cancel),

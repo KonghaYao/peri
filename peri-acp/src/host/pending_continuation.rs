@@ -30,13 +30,13 @@ impl PendingContinuationProbe {
             .await
             .get(session_id)
             .map(PendingState::from_state);
-        let (pending, _, tasks) = Self::check(&self.session_manager, session_id, state).await;
+        let (pending, _, delivering) = Self::check(&self.session_manager, session_id, state).await;
         Self::expected(
             &self.session_manager,
             self.session_resources.as_ref(),
             session_id,
             &pending,
-            tasks.as_deref(),
+            delivering,
         )
         .await
     }
@@ -47,13 +47,13 @@ impl PendingContinuationProbe {
         session_id: &str,
         state: Option<PendingState>,
     ) -> bool {
-        let (pending, _, tasks) = Self::check(&cfg.session_manager, session_id, state).await;
+        let (pending, _, delivering) = Self::check(&cfg.session_manager, session_id, state).await;
         Self::expected(
             &cfg.session_manager,
             cfg.session_resources.as_ref(),
             session_id,
             &pending,
-            tasks.as_deref(),
+            delivering,
         )
         .await
     }
@@ -63,24 +63,24 @@ impl PendingContinuationProbe {
         manager: &SessionManager,
         session_id: &str,
         state: Option<PendingState>,
-    ) -> (
-        PendingRequest,
-        Option<MessageQueue>,
-        Option<Arc<dyn TaskManager>>,
-    ) {
+    ) -> (PendingRequest, Option<MessageQueue>, bool) {
         let Some((state, runtime)) = state.zip(manager.get_session(session_id)) else {
             return (
                 PendingRequest::Retry("session state or runtime missing".into()),
                 None,
-                None,
+                false,
             );
         };
         let queue = runtime.v2_message_queue.clone();
         let activation = Arc::clone(&runtime.activation);
         let tasks = Arc::clone(&runtime.task_manager);
         drop(runtime);
+        // Terminal delivery commits to MQ before retiring its task. Read in
+        // the opposite order, so a transfer between snapshots cannot hide
+        // both the active producer and its newly committed activation.
+        let delivering = expects_delivery(tasks.as_ref());
         let pending = activation::pending_request(session_id, &state, &queue, &activation).await;
-        (pending, Some(queue), Some(tasks))
+        (pending, Some(queue), delivering)
     }
 
     pub(super) async fn expected(
@@ -88,7 +88,7 @@ impl PendingContinuationProbe {
         resources: &dyn SessionResources,
         session_id: &str,
         pending: &PendingRequest,
-        tasks: Option<&dyn TaskManager>,
+        delivering: bool,
     ) -> bool {
         match pending {
             PendingRequest::Ready(_) => return true,
@@ -98,22 +98,25 @@ impl PendingContinuationProbe {
             }
             PendingRequest::Idle => {}
         }
-        tasks.is_some_and(|tasks| {
-            let active = tasks.active_count_including_children();
-            if active == 0 {
-                return tasks.has_pending_deliveries();
-            }
-            // Child work may not be visible in the flat snapshot. Only subtract
-            // identified live monitors. An outstanding delivery still owns its Turn.
-            let monitors = tasks
-                .snapshot()
-                .tasks
-                .iter()
-                .filter(|task| is_live_monitor(task))
-                .count();
-            active > monitors || tasks.has_pending_deliveries()
-        }) || super::recovery::has_pending_child_results(manager, resources, session_id).await
+        delivering
+            || super::recovery::has_pending_child_results(manager, resources, session_id).await
     }
+}
+
+fn expects_delivery(tasks: &dyn TaskManager) -> bool {
+    let active = tasks.active_count_including_children();
+    if active == 0 {
+        return tasks.has_pending_deliveries();
+    }
+    // Child work may not be visible in the flat snapshot. Only subtract
+    // identified live monitors. An outstanding delivery still owns its Turn.
+    let monitors = tasks
+        .snapshot()
+        .tasks
+        .iter()
+        .filter(|task| is_live_monitor(task))
+        .count();
+    active > monitors || tasks.has_pending_deliveries()
 }
 
 fn is_live_monitor(task: &TaskRecord) -> bool {
