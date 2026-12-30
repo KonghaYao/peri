@@ -177,7 +177,11 @@ fn merge_store_entries(
     }
     // Stop 可能将一个仍在提交的输入恢复为 Queued。交付日志依赖原记录，
     // 等旧执行确认交付或退出后再清理未命中的记录。
-    if prune && !state.awaiting_stopped_receive() {
+    if prune
+        && !state
+            .unfinished_attempt_token()
+            .is_some_and(|token| token.is_cancelled())
+    {
         // MQ 行消失说明已被 Receive 消费或取消。只清理查询开始前已存在、
         // 且查询结果确定不存在的 Queued；查询期间新增的记录必须保留。
         let before = state.records.len();

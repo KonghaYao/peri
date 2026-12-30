@@ -478,9 +478,8 @@ impl UserInputMailbox {
                 .await
                 .map_err(|error| UserInputQueueError::Store(error.to_string()))?;
             drop(direct_selection);
-            if may_interrupt {
-                self.interrupt_uncovered_request(&selection);
-            }
+            // Keep the managed attempt alive until its dispatch can return.
+            // ModelRequestGuard rejects a stale decision if Reason finishes first.
             Some(
                 queue
                     .confirm_send_within(selection, DISPATCH_HANDOFF_WINDOW)
@@ -544,7 +543,7 @@ impl UserInputMailbox {
                     self.inbox.queue().withdraw_send_inputs(&stale_ids);
                 }
                 if unconsumed_handoff {
-                    state.interrupt_for_steer(false);
+                    state.interrupt_for_steer(may_interrupt);
                 }
             }
             // 只有存储给出确定结论的 ID 才能离开待发投影；Unknown 保留记录等待重试。
@@ -570,7 +569,7 @@ impl UserInputMailbox {
                             }
                             // 同 ID 重试可能先于已提交的 Receive 回来，保留记录供发布交付。
                             None if *status == MqSendStatus::AlreadyInHistory
-                                && state.awaiting_stopped_receive() =>
+                                && state.unfinished_attempt_token().is_some() =>
                             {
                                 state.records[index].state = UserInputState::Claimed;
                                 state.records[index].handed_off = true;

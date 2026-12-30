@@ -204,7 +204,7 @@ async fn terminal_root_with_residual_working_is_not_recovered() {
 
 /// live 根收到结果会马上消费，不能用轮询捕获短暂存在的 MQ 行。
 /// 只在根准入后、Receive 前暂停，子树仍由真实调度器完整执行。
-async fn launch_until_root_admission(
+pub(super) async fn launch_until_root_admission(
     recovery: &recovery::HostSessionRecovery,
     report: &peri_acp_types::recovery::RecoveryReport,
 ) -> Arc<prompt_gate::Gate> {
@@ -216,7 +216,7 @@ async fn launch_until_root_admission(
     gate
 }
 
-async fn finish_root_turn(harness: &RecoveryHarness, gate: &prompt_gate::Gate) {
+pub(super) async fn finish_root_turn(harness: &RecoveryHarness, gate: &prompt_gate::Gate) {
     let root = &harness.thread_id;
     gate.release.notify_one();
     super::wait_for("根会话处理子任务结果后结清", || async {

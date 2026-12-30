@@ -16,28 +16,59 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
-async fn force_steer_cancels_at_selection_before_waiting_for_handoff() {
+async fn force_steer_stops_the_old_decision_before_act_without_early_rescheduling() {
     let (mailbox, inbox) = make_mailbox();
     let cancel = CancellationToken::new();
     let ticket = mailbox
         .attach_external_attempt(cancel.clone(), false)
         .await
         .unwrap();
-    let _model = mailbox.begin_model_request();
+    let model = mailbox.begin_model_request();
     let input = make_input(&mailbox, "replace the old request");
     mailbox.enqueue_at_tool_boundary(&input).await.unwrap();
     let request = make_dispatch(&mailbox, &[&input]);
     let mut dispatch = Box::pin(mailbox.dispatch(&request));
 
-    // 内存 MQ 的选择立即生效。模型在本次 poll 后就可以返回工具调用，不能等下一次定时查询。
-    let first = futures::poll!(&mut dispatch);
+    // While Reason is blocked, cancellation must not start a new turn before
+    // dispatch returns. A model response during confirmation must still be discarded.
+    assert!(futures::poll!(&mut dispatch).is_pending());
     assert_eq!(inbox.queue().selected_input_ids().len(), 1);
+    assert!(!cancel.is_cancelled());
+    drop(model);
     assert!(cancel.is_cancelled(), "the old Reason can still enter Act");
     assert!(mailbox.is_steer_interruption(&ticket));
-    match first {
-        std::task::Poll::Ready(result) => result.unwrap(),
-        std::task::Poll::Pending => dispatch.await.unwrap(),
-    };
+    dispatch.await.unwrap();
+}
+
+#[tokio::test]
+async fn retry_between_receive_commit_and_claim_preserves_the_delivery() {
+    let (mailbox, inbox) = make_mailbox();
+    let input = make_input(&mailbox, "retry during live Receive");
+    mailbox.enqueue(&input).await.unwrap();
+    let ticket = mailbox.reserve_run().unwrap();
+    assert!(
+        mailbox
+            .attach_attempt(&ticket, CancellationToken::new())
+            .await
+    );
+    let received = inbox.queue_for_test().drain_all_async().await;
+    let id = received[0].message().unwrap().id();
+
+    // 已经提交到历史，但 Receive 尚未回报领取。同 ID 的新命令不能清掉交付记录。
+    let receipt = mailbox
+        .dispatch(&make_dispatch(&mailbox, &[&input]))
+        .await
+        .unwrap();
+    assert_eq!(receipt.results[0].state, UserInputState::Claimed);
+    mailbox.mark_claimed(&[id]).await;
+    let inputs = [(id, input.content.clone())];
+    assert_eq!(mailbox.mark_delivered(&inputs).await, [input.input_id]);
+    assert!(mailbox.mark_delivered(&inputs).await.is_empty());
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Completed)
+        .await;
+    assert_eq!(mailbox.pending_delivery_notifications().len(), 1);
+    assert!(mailbox.reserve_run().is_none());
 }
 
 #[tokio::test]

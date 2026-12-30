@@ -195,15 +195,12 @@ impl MailboxState {
         }
     }
 
-    /// Stop 复位后，旧 Receive 仍可能在写历史与发布交付之间。
-    pub(super) fn awaiting_stopped_receive(&self) -> bool {
-        self.active.as_ref().is_some_and(|active| {
-            active.outcome.is_none()
-                && active
-                    .cancel
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-        })
+    /// 已绑定且尚未结算的执行仍可发布 Receive 交付，即使 Stop 已取消它。
+    pub(super) fn unfinished_attempt_token(&self) -> Option<&CancellationToken> {
+        self.active
+            .as_ref()
+            .filter(|active| active.outcome.is_none())
+            .and_then(|active| active.cancel.as_ref())
     }
 
     pub(super) fn running_ticket(&self) -> Option<&UserInputRunTicket> {
@@ -225,28 +222,6 @@ impl MailboxState {
 }
 
 impl UserInputMailbox {
-    /// 在选择生效后立即裁决。移交确认可以晚于旧模型请求结束。
-    pub(super) fn interrupt_uncovered_request(
-        &self,
-        selection: &peri_acp_types::session::MqSendOutcome,
-    ) {
-        use peri_acp_types::session::MqSendStatus;
-
-        let mut state = self.state.lock();
-        if state.model_request_in_flight
-            && selection.items.iter().any(|item| {
-                item.status == MqSendStatus::Accepted
-                    && state.records.iter().any(|record| {
-                        record.state == UserInputState::Dispatching
-                            && !record.direct_prompt
-                            && super::state::matches_id(record, &[item.id])
-                    })
-            })
-        {
-            state.interrupt_for_steer(true);
-        }
-    }
-
     #[must_use]
     pub fn new(
         session_id: String,
