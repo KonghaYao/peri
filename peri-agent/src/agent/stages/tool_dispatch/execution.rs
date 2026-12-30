@@ -123,13 +123,19 @@ fn execution_for_effective_error(code: EffectiveToolErrorCode) -> Option<ToolExe
 /// operation after dispatch. A server-provided result keeps its own evidence.
 fn dispatch_error_evidence(
     code: EffectiveToolErrorCode,
-    mcp: bool,
+    mcp_started: bool,
 ) -> Option<ToolExecutionEvidence> {
     let mut evidence = execution_for_effective_error(code)?;
-    if mcp {
+    if mcp_started {
         evidence.status = ToolExecutionStatus::Unknown;
     }
     Some(evidence)
+}
+
+#[derive(Debug)]
+struct DispatchFailure {
+    error: EffectiveToolError,
+    execution: Option<ToolExecutionEvidence>,
 }
 
 /// 收集阶段产物（内部使用）
@@ -539,7 +545,7 @@ async fn dispatch_concurrent(
     cancel: &CancellationToken,
     ai_msg: &BaseMessage,
     model_tool_call_id: Option<&str>,
-) -> Vec<Result<ToolOutput, EffectiveToolError>> {
+) -> Vec<Result<ToolOutput, DispatchFailure>> {
     if ready_calls.is_empty() {
         return Vec::new();
     }
@@ -612,7 +618,7 @@ async fn dispatch_concurrent(
             // 下一轮目录端口按单条执行复制：工具只做只读准备，不能替换本批快照。
             let session_tool_catalog = ctx.session_tool_catalog();
             async move {
-                let mcp = tool.as_ref().is_some_and(|t| t.mcp_server_name().is_some());
+                let mut mcp_started = false;
                 let timeout_opt = tool.as_ref().and_then(|t| t.timeout());
                 let invoke_fut = crate::agent::model_call::scope_tool_parent(model_parent, async {
                     let mut ctx_param = crate::tools::ToolContext::new(&messages, &cwd)
@@ -649,10 +655,15 @@ async fn dispatch_concurrent(
                         ),
                     );
                     match tool {
-                        Some(t) => t
-                            .invoke_output(input, ctx_param)
-                            .await
-                            .map_err(effective_tool_error_from_boxed),
+                        Some(t) => {
+                            // Stop may win before the first poll. Once the MCP
+                            // target is entered, local cancellation proves nothing
+                            // about whether its external operation took effect.
+                            mcp_started = t.mcp_server_name().is_some();
+                            t.invoke_output(input, ctx_param)
+                                .await
+                                .map_err(effective_tool_error_from_boxed)
+                        }
                         None => Err(effective_tool_error(AgentError::ToolNotFound(
                             tool_name.clone(),
                         ))),
@@ -686,6 +697,10 @@ async fn dispatch_concurrent(
                         }
                     }
                 };
+                let result = result.map_err(|error| DispatchFailure {
+                    execution: dispatch_error_evidence(error.code, mcp_started),
+                    error,
+                });
                 // 工具完成即刻 emit ToolEnded，不等 join_all 返回
                 // 快速工具的 Langfuse observation endTime 不再被慢工具拖高
                 let (output, is_error, images) = match &result {
@@ -705,10 +720,10 @@ async fn dispatch_concurrent(
                             }),
                         display_images(o),
                     ),
-                    Err(e) => {
+                    Err(failure) => {
                         let output = ToolOutput {
-                            text: e.to_string(),
-                            execution: dispatch_error_evidence(e.code, mcp),
+                            text: failure.error.to_string(),
+                            execution: failure.execution.clone(),
                             outcome: ToolOutcome::Unreported,
                         };
                         (
@@ -723,7 +738,7 @@ async fn dispatch_concurrent(
                 let subagent_failure = result
                     .as_ref()
                     .err()
-                    .and_then(|error| error.subagent_failure().cloned());
+                    .and_then(|failure| failure.error.subagent_failure().cloned());
                 // 无 turn 的执行没有事件纽带：一条 render 事件也不发。
                 if let Some(attempt_id) = attempt_id {
                     dispatch_context.emit_render(RenderEvent::ToolEnded {
@@ -752,7 +767,7 @@ async fn dispatch_concurrent(
 async fn settle_results(
     ctx: &InvocationContext,
     approval: ApprovalOutcome,
-    tool_results: Vec<Result<ToolOutput, EffectiveToolError>>,
+    tool_results: Vec<Result<ToolOutput, DispatchFailure>>,
     was_cancelled: bool,
     all_tools: &HashMap<String, Arc<dyn BaseTool>>,
 ) -> CollectOutcome {
@@ -775,14 +790,14 @@ async fn settle_results(
         };
         let mut result = match tool_result {
             Ok(output) => ToolResult::from_output(&modified_call.id, &modified_call.name, output),
-            Err(ref e) => {
+            Err(DispatchFailure {
+                error: e,
+                execution,
+            }) => {
                 let mut result =
                     ToolResult::error(&modified_call.id, &modified_call.name, e.to_string());
                 result.effective_error_code = Some(e.code);
-                let mcp = all_tools_ref
-                    .get(&modified_call.id)
-                    .is_some_and(|tool| tool.mcp_server_name().is_some());
-                result.execution = dispatch_error_evidence(e.code, mcp);
+                result.execution = execution;
                 if result
                     .execution
                     .as_ref()

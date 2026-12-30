@@ -24,6 +24,7 @@ pub(crate) mod loader;
 pub mod middleware;
 pub mod oauth_flow;
 pub mod reconnect;
+pub mod refresh;
 pub mod registry;
 pub mod resource_cache;
 // session-owned canonical 调用入口（App 回调与 Host invoke 的共同准入面）。
@@ -74,6 +75,7 @@ pub use middleware::McpMiddleware;
 pub use oauth_flow::{
     OAuthCallbackResult, OAuthFailureKind, OAuthFlowError, OAuthFlowEvent, OAuthFlowManager,
 };
+pub use refresh::{McpRefreshError, McpRefreshOutcome, McpRefreshStatus};
 pub use registry::{
     convert_server_detail, suggested_instance_name, CandidateRejection, ConvertError, InstallPlan,
     RegistryClient, RegistryClientError, RegistryDetailResult, RegistryLifecycleStatus,
@@ -138,3 +140,9 @@ mod context_archive;
 #[cfg(test)]
 #[path = "tool_bridge_invocation_fixture_test.rs"]
 mod current_invocation_fixture;
+
+// Task 5：刷新跨 Reason 边界、ToolSearch 重绑与旧工具移除的回归；模块名参与
+// `cargo test` 过滤 `mcp::refresh_catalog`。
+#[cfg(test)]
+#[path = "refresh_catalog_test.rs"]
+mod refresh_catalog_tests;

@@ -8,6 +8,8 @@
 
 普通 stdio/HTTP 服务可管理；builtin、WorkspaceRemote、system MCP 与 MCP-over-ACP 条目拒绝 restart/stop。可用动作由 `mcp/list` 中服务自己的 `control` 字段决定。关闭 middleware 或以 bare 模式运行时，运行控制不能重新开放被关闭的能力。能力协商之外，部署负责鉴别连接与会话访问权。[请求准入](../../peri-acp/src/host/requests/mcp_control.rs)
 
+Agent 的配置刷新走本地 pool 服务（`McpClientPool::refresh_server_from_disk`，由 deferred 工具 `DiscoverMCP` 的 `update` 动作调用），复用 `reconcile` 的单实例关闭/排空/启动语义；它不新增 ACP 请求/响应、DTO 或事件，也不改变既有 `peri/mcp/control` 的动作集合。刷新每次生成新的 `operationId`（`refresh:<server>:<attempt>`），直接调用 `reconcile_upsert`，不经过 `reconcile` 入口的 `previous_reconcile` 幂等短路，并覆盖该 server 的 `AppliedReconcile` 记录；因此旧 `reconcile` 的 `operationId` 重试不会返回 `alreadyApplied`，而会按旧目标重新 apply（仍保持单实例）。Agent 刷新只接受 Global/Project 来源，复制并只允许收窄会话策略，受保护来源、`system_mcp`、`McpMiddleware`/`ToolSearch` 关闭边界约束，且只在下一 Reason 边界发布目录（见 [MCP 准入](22-mcp-admission.md)）。`notifications/tools/list_changed` 仍只失效缓存，不触发刷新。
+
 ## 请求与结果
 
 | action | 入参和结果 |

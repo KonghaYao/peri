@@ -907,7 +907,7 @@ impl SessionResources for MockSessionResources {
             .is_ok()
         {
             return Err(SessionResourceError::new(
-                SessionResourceErrorKind::Internal {
+                SessionResourceErrorKind::Unavailable {
                     detail: "injected finalize failure".into(),
                 },
             ));

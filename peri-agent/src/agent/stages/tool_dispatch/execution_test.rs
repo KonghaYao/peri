@@ -450,7 +450,7 @@ async fn test_dispatch_concurrent_cancelled() {
     .await;
     assert_eq!(results.len(), 1);
     assert!(results[0].is_err(), "取消后应返回错误");
-    let err = results[0].as_ref().unwrap_err().to_string();
+    let err = results[0].as_ref().unwrap_err().error.to_string();
     assert!(
         err.contains("interrupted by user"),
         "错误信息应包含取消描述，实际: {err}"
@@ -488,7 +488,7 @@ async fn test_dispatch_concurrent_preserves_typed_subagent_failure() {
         None,
     )
     .await;
-    let error = results[0].as_ref().expect_err("child failure");
+    let error = &results[0].as_ref().expect_err("child failure").error;
     let failure = error
         .subagent_failure()
         .expect("typed child failure must survive dispatch");
@@ -529,9 +529,10 @@ async fn test_settle_results_mixed_ready_settled() {
             {"type": "image", "data": "AQID", "mimeType": "image/png"}
         ]
     }));
-    let tool_results: Vec<Result<crate::tools::ToolOutput, EffectiveToolError>> = vec![Ok(
-        crate::tools::ToolOutput::from_raw_result("Image read", raw),
-    )];
+    let tool_results = vec![Ok(crate::tools::ToolOutput::from_raw_result(
+        "Image read",
+        raw,
+    ))];
     let all_tools: HashMap<String, std::sync::Arc<dyn BaseTool>> = HashMap::new();
     let invocation = make_invocation(&ctx);
     let outcome = crate::agent::stages::tool_dispatch::execution::settle_results(
@@ -933,5 +934,58 @@ fn local_interruption_is_not_evidence_that_a_dispatched_mcp_write_stopped() {
             dispatch_error_evidence(code, false).unwrap().status,
             ToolExecutionStatus::Unknown
         );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_mcp_is_unknown_only_after_entering_the_target() {
+    use crate::tools::ToolExecutionStatus::{Cancelled, Unknown};
+    struct Probe;
+    #[async_trait::async_trait]
+    impl BaseTool for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+        fn description(&self) -> &str {
+            "cancel when invoked"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn mcp_server_name(&self) -> Option<&str> {
+            Some("fixture")
+        }
+        async fn invoke(
+            &self,
+            _: serde_json::Value,
+            ctx: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            ctx.cancellation.cancel();
+            std::future::pending().await
+        }
+    }
+    let ctx = make_test_ctx();
+    let invocation = make_invocation(&ctx);
+    let targets = HashMap::from([("id".into(), Arc::new(Probe) as Arc<dyn BaseTool>)]);
+    for (before, expected) in [(true, Cancelled), (false, Unknown)] {
+        let cancel = CancellationToken::new();
+        if before {
+            cancel.cancel();
+        }
+        let results = super::dispatch_concurrent(
+            &invocation,
+            Some(invocation.require_turn("MCP test").unwrap()),
+            &[ToolCall::new("id", "Probe", serde_json::json!({}))],
+            &HashMap::new(),
+            &targets,
+            &ctx.runtime.tool_catalog.snapshot(),
+            &cancel,
+            &BaseMessage::ai("call"),
+            None,
+        )
+        .await;
+        let failure = results[0].as_ref().unwrap_err();
+        assert_eq!(failure.error.code, EffectiveToolErrorCode::Cancelled);
+        assert_eq!(failure.execution.as_ref().unwrap().status, expected);
     }
 }

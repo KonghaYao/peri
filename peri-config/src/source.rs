@@ -71,11 +71,13 @@ pub(crate) fn collect_with_layout_and_global(
         Some(content) => Some(content.to_owned()),
         None => read_optional(&scope.global_settings)?,
     };
+    let global_mcp = read_optional(&crate::mcp::global_mcp_path(&scope.global_settings))?;
     let workspace = workspace.map(read_optional).transpose()?.flatten();
     let project = project.map(read_optional).transpose()?.flatten();
     let keys = crate::assembly::environment_keys();
     Ok(ConfigurationInputs {
         global,
+        global_mcp,
         workspace,
         project,
         environment: read_environment(&keys)?,

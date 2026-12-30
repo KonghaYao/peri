@@ -14,7 +14,8 @@ use peri_acp_types::system_reminder::{
     TrustedSystemReminderFactory, MAX_REMINDER_BODY_BYTES, MAX_REMINDER_JSON_BYTES,
     SYSTEM_REMINDER_VERSION,
 };
-use peri_acp_types::thread::{AgentStatus, ThreadId, WorkState};
+use peri_acp_types::thread::{AgentStatus, ThreadId};
+use peri_agent::session::subagent::TerminalMqRoute;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -52,7 +53,7 @@ impl ChildTurnOutcome<'_> {
     }
 
     /// child 的持久终态（设计 §5.3）：取消保留停止意图，失败是 Error，其余收尾为
-    /// Done；`work_state` 由 [`WorkState::after_agent_terminal`] 统一派生。
+    /// Done；`work_state` 由 [`peri_acp_types::thread::WorkState::after_agent_terminal`] 统一派生。
     fn agent_status(&self) -> AgentStatus {
         match self {
             Self::Finished { stop_reason } if *stop_reason == "cancelled" => AgentStatus::Cancelled,
@@ -125,7 +126,7 @@ pub(crate) async fn deliver_child_turn(
                     %detail,
                     "recovered child result notification was rejected"
                 );
-                runtime_binding::finish_recovered_child(cfg, delivery, None);
+                runtime_binding::finish_recovered_child(cfg, delivery, None, None);
                 return;
             }
         };
@@ -137,76 +138,72 @@ pub(crate) async fn deliver_child_turn(
         settlement_delivery_id(&child_thread_id, parent, delivery.seed),
     )
     .with_policy(MessagePolicy::ensure_processing());
-    let committed = match cfg
-        .session_resources
-        .finalize_child_terminal(
-            &child_thread_id,
-            status,
-            WorkState::after_agent_terminal(status),
-            parent,
-            message.clone().into_mq_input(),
-        )
-        .await
-    {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::error!(
-                child_thread_id = %child_thread_id,
-                parent_thread_id = %parent,
-                %error,
-                "recovered child terminal settlement was not committed"
-            );
-            false
-        }
+    let route = TerminalMqRoute {
+        store: cfg.session_resources.clone(),
+        target: parent.clone(),
     };
-    if committed {
-        // live 父级沿普通后台结果的唤醒路径处理同一份持久行；父级未 live 时
-        // 保留 durable 行，由下一次进入消费。
-        wake_live_parent(cfg, parent, message).await;
-    }
-    let terminal = if !committed {
-        None
-    } else {
-        match &outcome {
-            ChildTurnOutcome::Completed { .. } => Some(RecoveryTaskTerminal::Completed {
-                success: true,
-                output: delivered_output.map_or_else(
-                    || format!("result_omitted: too_large\nchild_thread_id: {child_thread_id}"),
-                    str::to_owned,
-                ),
-            }),
-            ChildTurnOutcome::Finished { stop_reason } if *stop_reason == "cancelled" => {
-                Some(RecoveryTaskTerminal::Cancelled)
+    let input = message.into_mq_input();
+    let mut retry = None;
+    match route.settle_message(&child_thread_id, status, &input).await {
+        Ok(()) => {
+            if let Some(queue) = live_parent_queue(cfg, parent) {
+                queue.request_recheck();
             }
-            ChildTurnOutcome::Finished { stop_reason } => Some(RecoveryTaskTerminal::Completed {
-                success: *stop_reason == "end_turn",
-                output: format!("recovered child finished: {stop_reason}"),
-            }),
-            ChildTurnOutcome::Failed { code, message } => Some(RecoveryTaskTerminal::Completed {
-                success: false,
-                output: format!("recovered child failed: {code}: {message}"),
-            }),
         }
+        Err(error) => {
+            tracing::error!(%child_thread_id, parent_thread_id = %parent, %error,
+                "recovered child terminal settlement was not confirmed");
+            let notify = live_parent_queue(cfg, parent).map(|queue| {
+                std::sync::Arc::new(move |_: &peri_acp_types::event::BackgroundTaskResult, _| {
+                    queue.request_recheck();
+                    Ok(())
+                }) as peri_acp_types::tasks::OnBgCompleteFn
+            });
+            retry = route.pending_delivery(child_thread_id.clone(), status, input, &error, notify);
+            if retry.is_none() {
+                runtime_binding::finish_recovered_child(
+                    cfg,
+                    delivery,
+                    Some(RecoveryTaskTerminal::Completed {
+                        success: false,
+                        output: format!("recovered child settlement failed: {error}"),
+                    }),
+                    None,
+                );
+                return;
+            }
+        }
+    }
+    let terminal = match &outcome {
+        ChildTurnOutcome::Completed { .. } => Some(RecoveryTaskTerminal::Completed {
+            success: true,
+            output: delivered_output.map_or_else(
+                || format!("result_omitted: too_large\nchild_thread_id: {child_thread_id}"),
+                str::to_owned,
+            ),
+        }),
+        ChildTurnOutcome::Finished { stop_reason } if *stop_reason == "cancelled" => {
+            Some(RecoveryTaskTerminal::Cancelled)
+        }
+        ChildTurnOutcome::Finished { stop_reason } => Some(RecoveryTaskTerminal::Completed {
+            success: *stop_reason == "end_turn",
+            output: format!("recovered child finished: {stop_reason}"),
+        }),
+        ChildTurnOutcome::Failed { code, message } => Some(RecoveryTaskTerminal::Completed {
+            success: false,
+            output: format!("recovered child failed: {code}: {message}"),
+        }),
     };
-    runtime_binding::finish_recovered_child(cfg, delivery, terminal);
+    runtime_binding::finish_recovered_child(cfg, delivery, terminal, retry);
 }
 
-/// 唤醒 live 父级：同一稳定 ID 的重放只会得到 `Existing`/`AlreadyHandedOff`，
-/// 但会让父级 MQ 发布一次唤醒（普通后台结果的回调路径相同）。
-async fn wake_live_parent(cfg: &AcpServerConfig, parent: &ThreadId, message: QueuedMessage) {
-    let Some(parent_session_id) = cfg.session_manager.session_id_for_thread(parent) else {
-        return;
-    };
-    let Some(queue) = cfg.session_manager.v2_queue_for(&parent_session_id) else {
-        return;
-    };
-    if let Err(error) = queue.enqueue(message).await {
-        tracing::warn!(
-            parent_thread_id = %parent,
-            %error,
-            "recovered child result wake was not published"
-        );
-    }
+/// 原子提交已经写入消息。唤醒只通知监听器复查，不能再走一次独立的写入。
+fn live_parent_queue(
+    cfg: &AcpServerConfig,
+    parent: &ThreadId,
+) -> Option<peri_acp_types::session::MessageQueue> {
+    let session_id = cfg.session_manager.session_id_for_thread(parent)?;
+    cfg.session_manager.v2_queue_for(&session_id)
 }
 
 /// 同一次恢复 turn 的稳定投递身份：重复结算不产生第二条结果。
@@ -245,7 +242,17 @@ fn child_result_reminder<'outcome>(
         build_child_notice(child_thread_id, parent, title, outcome, text)
     };
     let ChildTurnOutcome::Completed { output } = *outcome else {
-        return Ok((build(agent_name, None)?, None));
+        let notice = build(agent_name, None).or_else(|_| {
+            let fallback = match outcome {
+                ChildTurnOutcome::Failed { code, .. } => ChildTurnOutcome::Failed {
+                    code: *code,
+                    message: "diagnostic omitted: too_large",
+                },
+                _ => return build(None, None),
+            };
+            build_child_notice(child_thread_id, parent, None, &fallback, None)
+        })?;
+        return Ok((notice, None));
     };
     match build(agent_name, Some(output)) {
         Ok(notice) => return Ok((notice, Some(output))),
@@ -332,13 +339,11 @@ fn build_child_notice(
         }),
     };
     let notice = TrustedSystemReminderFactory::for_producer().construct(reminder)?;
-    if matches!(outcome, ChildTurnOutcome::Completed { .. }) {
-        // 正文、持久化 JSON 与模型 wire 有独立的字节上限，转义后可能膨胀。
-        anyhow::ensure!(
-            serde_json::to_vec(notice.as_reminder())?.len() <= MAX_REMINDER_JSON_BYTES,
-            "child result reminder exceeds JSON limit"
-        );
-        encode_system_reminder(&notice)?;
-    }
+    // 正文、持久化 JSON 与模型 wire 有独立的字节上限，错误诊断同样可能在转义后超限。
+    anyhow::ensure!(
+        serde_json::to_vec(notice.as_reminder())?.len() <= MAX_REMINDER_JSON_BYTES,
+        "child result reminder exceeds JSON limit"
+    );
+    encode_system_reminder(&notice)?;
     Ok(notice)
 }

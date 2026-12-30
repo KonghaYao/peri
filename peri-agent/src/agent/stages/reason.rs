@@ -153,6 +153,14 @@ pub(super) async fn run_reason_with_admission(
     // select 返回即关闭窗口：错误处理与 payload 处理期间不得再被 steer 取消。
     drop(steer_gate);
 
+    let model_result = if ctx.session.turn.is_cancelled() {
+        Err(AgentError::Interrupted)
+    } else {
+        model_result.and_then(|output| match output.0.completion_error() {
+            Some(error) => Err(AgentError::ModelError(error)),
+            None => Ok(output),
+        })
+    };
     let (reasoning, observed_body): (Reasoning, Option<serde_json::Value>) = match model_result {
         Ok((r, body)) => (r, body),
         Err(e) => {

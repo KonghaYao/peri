@@ -29,6 +29,7 @@ mod runtime_reminder;
 pub use close::{close_subagent_session_scope, SubagentCloseState};
 pub use resource_owner::{ChildExecutionPermit, ParkedChildOwner};
 mod terminal_settlement;
+pub use terminal_settlement::TerminalMqRoute;
 mod types;
 mod util;
 mod v2_bridge;

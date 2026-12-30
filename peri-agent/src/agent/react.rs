@@ -259,6 +259,28 @@ impl Reasoning {
     pub fn needs_tool_call(&self) -> bool {
         !self.tool_calls.is_empty()
     }
+
+    /// A completed transport can still describe a filtered or incomplete turn.
+    /// Such a response cannot authorize tools or acknowledge the input.
+    pub(crate) fn completion_error(&self) -> Option<peri_model::ModelError> {
+        use peri_model::{ModelError, ProtocolErrorKind::ProviderTerminal};
+        match &self.stop_reason {
+            StopReason::Other { value } => Some(
+                ModelError::protocol_with_summary(
+                    ProviderTerminal,
+                    "Model returned an unsupported stop reason",
+                )
+                .with_message(value),
+            ),
+            StopReason::ToolUse if !self.needs_tool_call() => {
+                Some(ModelError::protocol_with_summary(
+                    ProviderTerminal,
+                    "Model requested tool use without a complete call",
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 流式输出上下文，由 Reason 阶段注入到 ReactLLM。

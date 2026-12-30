@@ -8,7 +8,12 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
     let binding = context.session.turn.execution_binding();
     // Yielding for a blocked request does not replenish the iteration
     // budget, repeat initial preparation, or move the original admission fence.
-    let initial_input_watermark = match context.session.queue.admission_watermark().await {
+    let initial = tokio::select! {
+        biased;
+        _ = context.session.turn.cancel_token.cancelled() => return LoopResult::Interrupted,
+        initial = context.session.queue.admission_watermark() => initial,
+    };
+    let initial_input_watermark = match initial {
         Ok(watermark) => watermark,
         Err(error) => return LoopResult::Error(anyhow::anyhow!(error).into()),
     };

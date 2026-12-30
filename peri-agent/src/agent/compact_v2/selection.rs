@@ -190,8 +190,12 @@ fn fingerprint(
 ) -> AgentResult<([u8; 32], [u8; 32])> {
     let mut source = VersionWriter(Sha256::new());
     let mut boundaries = VersionWriter(Sha256::new());
-    for index in range.start.saturating_sub(1)..(range.end + 1).min(ids.len()) {
-        let id = &ids[index];
+    for (index, id) in ids
+        .iter()
+        .enumerate()
+        .take(range.end.saturating_add(1))
+        .skip(range.start.saturating_sub(1))
+    {
         let hash = if range.contains(&index) {
             &mut source
         } else {

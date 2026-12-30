@@ -4,7 +4,7 @@
 
 ## 谁保存什么
 
-持久存储在所属 thread 的 MQ 中保存输入 ID、内容、附件、原稿和该输入的插件选择。会话级 `UserInputMailbox` 管理跨 turn 的发送选择、运行 ticket、命令回执和待发区的内存投影；TUI 只管理本地编辑、未确认命令及展示。`snapshot()` 是纯读取；显式 `refresh_from_store()` 在 revision 未变化时才合并查询结果。查询失败不能把现有草稿清空。[Mailbox 实现](../../peri-agent/src/session/user_input_mailbox.rs) · [快照对账](../../peri-agent/src/session/user_input_mailbox/snapshot.rs)
+持久存储在所属 thread 的 MQ 中保存输入 ID、内容、附件、原稿和该输入的插件选择。会话级 `UserInputMailbox` 管理跨 turn 的发送选择、运行 ticket、命令回执和待发区的内存投影；TUI 只管理本地编辑、未确认命令及展示。`snapshot()` 是纯读取；显式 `refresh_from_store()` 在 revision 未变化时才合并查询结果。查询失败不能把现有草稿清空。重建时没有发送选择的待发项保持被动。发送其中一项不会连带激活其余项。[Mailbox 实现](../../peri-agent/src/session/user_input_mailbox.rs) · [快照对账](../../peri-agent/src/session/user_input_mailbox/snapshot.rs)
 
 ## Enter、立即发送与停止
 

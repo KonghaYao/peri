@@ -118,6 +118,47 @@ async fn finalize_replaying_the_same_result_id_is_a_noop() {
     assert_eq!(super::mq_count(&fixture, &target).await, 1);
 }
 
+#[tokio::test]
+async fn retried_result_cannot_terminate_a_resumed_child() {
+    use peri_acp_types::thread::{AgentStatus, WorkState};
+
+    let fixture = Fixture::new().await;
+    let child = fixture.thread("child").await;
+    let target = fixture.thread("parent").await;
+    let message = terminal_input(MessageId::new(), "original result");
+    for expected in [
+        MqEnqueueDisposition::Inserted,
+        MqEnqueueDisposition::Existing,
+    ] {
+        let outcome = fixture
+            .data
+            .finalize_child_terminal(
+                &child,
+                AgentStatus::Done,
+                WorkState::Idle,
+                &target,
+                message.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.disposition, expected);
+        if expected == MqEnqueueDisposition::Inserted {
+            sqlx::query(
+                "UPDATE threads SET agent_status = 'active', work_state = 'working' WHERE id = ?1",
+            )
+            .bind(child.as_str())
+            .execute(&fixture.store.database.pool)
+            .await
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        terminal_facts(&fixture, &child).await,
+        ("active".to_owned(), Some("working".to_owned()))
+    );
+    assert_eq!(super::mq_count(&fixture, &target).await, 1);
+}
+
 /// 结果投递回 child 自己（恢复期自投递）不是新的接收方，不得提升工作意图。
 #[tokio::test]
 async fn finalize_target_equals_child_does_not_promote_receiver() {

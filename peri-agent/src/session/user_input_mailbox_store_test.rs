@@ -211,7 +211,8 @@ async fn unknown_send_result_keeps_the_input_dispatching() {
     let (state, handed_off) = record_state(&mailbox, &input.input_id).expect("记录必须保留");
     assert_eq!(state, UserInputState::Dispatching);
     assert!(!handed_off, "Unknown 不能宣称已移交");
-    mailbox.reclaim().await;
+    let boundary = mailbox.state.lock().next_seq;
+    mailbox.reclaim(boundary).await;
     assert_eq!(
         record_state(&mailbox, &input.input_id)
             .expect("the input id fixture result is required for this assertion")
@@ -470,7 +471,7 @@ async fn send_ready_ids_does_not_claim_handoff_for_unknown() {
 #[tokio::test]
 async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reason() {
     // Both the mailbox runner and an MQ continuation can acquire the attempt.
-    for external in [false, true] {
+    for (external, restart) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mailbox, inbox) = make_mailbox();
         let original = mailbox
             .attach_external_attempt(CancellationToken::new(), false)
@@ -487,6 +488,16 @@ async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reas
         mailbox
             .finish_attempt(&original, UserInputAttemptOutcome::Completed)
             .await;
+        let mailbox = if restart {
+            let restored = UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {}));
+            restored
+                .hydrate()
+                .await
+                .expect("recover both unselected Steers");
+            restored
+        } else {
+            mailbox
+        };
         assert!(mailbox.reserve_run().is_none());
         mailbox
             .dispatch(&make_dispatch(&mailbox, &[&b]))
@@ -549,9 +560,87 @@ async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reas
 }
 
 #[tokio::test]
+async fn stop_reclaims_only_the_selection_that_preceded_it() {
+    for resend_same_id in [false, true] {
+        let (mailbox, inbox) = make_mailbox();
+        let ticket = mailbox
+            .attach_external_attempt(CancellationToken::new(), false)
+            .await
+            .expect("running");
+        let a = make_input(&mailbox, "previous");
+        let b = make_input(&mailbox, "next");
+        for input in [&a, &b] {
+            mailbox
+                .enqueue_at_tool_boundary(input)
+                .await
+                .expect("queue");
+        }
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[&a]))
+            .await
+            .expect("send A");
+        let (entered, release) = inbox.queue_for_test().gate_next_query();
+        let stop = tokio::spawn({
+            let mailbox = mailbox.clone();
+            async move { mailbox.stop().await }
+        });
+        entered.await.expect("Stop querying unclaimed inputs");
+        let next = if resend_same_id { &a } else { &b };
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[next]))
+            .await
+            .expect("explicitly resend");
+        release.send(()).expect("release old query");
+        stop.await.expect("Stop");
+        mailbox
+            .finish_attempt(&ticket, UserInputAttemptOutcome::Interrupted)
+            .await;
+        let next_ticket = mailbox
+            .reserve_run()
+            .expect("new dispatch survives old Stop");
+        assert!(
+            mailbox
+                .attach_attempt(&next_ticket, CancellationToken::new())
+                .await
+        );
+        let messages = inbox.queue_for_test().drain_all_async().await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0]
+                .message()
+                .expect("input")
+                .id()
+                .as_uuid()
+                .to_string(),
+            next.input_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn passive_steer_during_new_task_wake_after_stop_never_activates_itself() {
+    let (mailbox, _) = make_mailbox();
+    mailbox.stop().await;
+    let task = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .expect("new task");
+    let input = make_input(&mailbox, "passive after stop");
+    mailbox
+        .enqueue_at_tool_boundary(&input)
+        .await
+        .expect("queue");
+    assert_eq!(mailbox.pending_steer_ids(&[]).len(), 1);
+    mailbox
+        .finish_attempt(&task, UserInputAttemptOutcome::Completed)
+        .await;
+    assert!(mailbox.reserve_run().is_none());
+}
+
+#[tokio::test]
 async fn dispatch_all_during_act_uses_the_click_snapshot_without_disabling_new_steers() {
     let (mailbox, inbox) = make_mailbox();
-    mailbox
+    let ticket = mailbox
         .attach_external_attempt(CancellationToken::new(), false)
         .await
         .expect("tool in flight");
@@ -576,6 +665,16 @@ async fn dispatch_all_during_act_uses_the_click_snapshot_without_disabling_new_s
         .map(|m| m.message().expect("user input").id().as_uuid().to_string())
         .collect();
     assert_eq!(ids, [a.input_id, b.input_id]);
+    let claimed: Vec<_> = received
+        .iter()
+        .map(|entry| entry.message().expect("input").id())
+        .collect();
+    mailbox.mark_claimed(&claimed).await;
+    mailbox.mark_delivered_sync(&claimed);
+    assert!(
+        mailbox.state.lock().ready.is_empty(),
+        "no extra attempt after same-loop handoff"
+    );
     assert_eq!(
         record_state(&mailbox, &unseen.input_id),
         Some((UserInputState::Queued, false))
@@ -594,6 +693,10 @@ async fn dispatch_all_during_act_uses_the_click_snapshot_without_disabling_new_s
         record_state(&mailbox, &fresh.input_id),
         Some((UserInputState::Dispatching, true))
     );
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Completed)
+        .await;
+    assert!(mailbox.reserve_run().is_none());
 }
 
 /// 空闲会话在 dispatch 的有界窗口内完成真实 Receive 时，本次调用应确认移交。

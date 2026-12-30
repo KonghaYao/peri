@@ -83,6 +83,32 @@ impl McpClientPool {
         }
     }
 
+    /// 磁盘刷新适配：复用 `reconcile_upsert` 的单实例关闭/排空/启动语义；
+    /// 刷新在预检阶段自行校验来源、策略与名称，不走 `McpControlRequest` 校验。
+    pub(crate) async fn apply_upsert_for_refresh(
+        self: Arc<Self>,
+        slot: Arc<ServerSlot>,
+        session_id: String,
+        name: String,
+        operation_id: String,
+        config: McpServerConfig,
+    ) -> Result<McpControlResponse, McpControlError> {
+        let fingerprint = target_fingerprint(&McpReconcileTarget::Upsert {
+            config: config.clone(),
+            project_shadowed: false,
+        });
+        self.reconcile_upsert(
+            slot,
+            session_id,
+            name,
+            operation_id,
+            fingerprint,
+            config,
+            false,
+        )
+        .await
+    }
+
     // 私有实现：等待释放的 slot 与重试指纹都是调用方已有状态，抽结构体只会搬运字段。
     #[allow(clippy::too_many_arguments)]
     async fn reconcile_upsert(

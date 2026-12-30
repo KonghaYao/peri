@@ -390,6 +390,22 @@ async fn mixed_approval_reversed_parallel_results_reach_next_reason_by_id() {
                 })
                 .collect()
         }
+
+        async fn after_tools_batch(
+            &self,
+            _state: &mut dyn hook_state::AfterToolsBatchState,
+            results: &[(ToolCall, ToolResult)],
+        ) -> AgentResult<()> {
+            assert_eq!(
+                results
+                    .iter()
+                    .map(|(call, _)| call.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["slow", "blocked", "fast"],
+                "only resolved calls participate in the batch hook"
+            );
+            Ok(())
+        }
     }
 
     struct Probe {
@@ -468,9 +484,17 @@ async fn mixed_approval_reversed_parallel_results_reach_next_reason_by_id() {
     ctx.runtime.middleware_chain = Arc::new(chain);
     let next = Arc::new(NextRequest::default());
     ctx.runtime.llm = next.clone();
-    let calls = ["slow", "blocked", "fast"]
+    let order = ["slow", "blocked", "missing", "fast"];
+    let calls = order
         .into_iter()
-        .map(|label| ToolCall::new(label, tool.name(), json!({"label": label})))
+        .map(|label| {
+            let name = if label == "missing" {
+                "Absent"
+            } else {
+                tool.name()
+            };
+            ToolCall::new(label, name, json!({"label": label}))
+        })
         .collect();
     let reasoning = Reasoning::with_tools("", calls);
     let catalog = ctx
@@ -495,20 +519,50 @@ async fn mixed_approval_reversed_parallel_results_reach_next_reason_by_id() {
     invoked.sort();
     assert_eq!(invoked, ["fast", "slow"]);
     assert_eq!(*tool.completed.lock(), ["fast", "slow"]);
-    assert_eq!(outcome.results.len(), 3);
+    assert_eq!(
+        outcome
+            .results
+            .iter()
+            .map(|(call, _)| call.id.as_str())
+            .collect::<Vec<_>>(),
+        order
+    );
+    assert_eq!(
+        ctx.compact
+            .consecutive_failures
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the last requested call succeeded"
+    );
     for (call, result) in &outcome.results {
         assert_eq!(call.id, result.tool_call_id);
-        assert_eq!(result.is_error, call.id == "blocked");
-        if result.is_error {
+        assert_eq!(
+            result.is_error,
+            matches!(call.id.as_str(), "blocked" | "missing")
+        );
+        if call.id == "blocked" {
             assert_eq!(
                 result.rejection_cause,
                 Some(ToolRejectionCause::UserRejected)
             );
+        } else if call.id == "missing" {
+            assert!(result.rejection_cause.is_none());
         } else {
             assert_eq!(result.output, format!("result-{}", call.id));
         }
     }
 
+    let transcript = ctx.session.transcript.read().visible_snapshot();
+    let ordered_ids = |messages: &[BaseMessage]| {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                BaseMessage::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ordered_ids(&transcript), order);
     run_reason(ReasonInput {
         context: ctx,
         has_tool_calls: true,
@@ -516,6 +570,7 @@ async fn mixed_approval_reversed_parallel_results_reach_next_reason_by_id() {
     .await
     .unwrap();
     let messages = next.0.lock();
+    assert_eq!(ordered_ids(&messages), order);
     let mut receipts = BTreeMap::new();
     for message in messages.iter() {
         if let BaseMessage::Tool {
@@ -529,8 +584,9 @@ async fn mixed_approval_reversed_parallel_results_reach_next_reason_by_id() {
                 .is_none());
         }
     }
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), 4);
     assert_eq!(receipts["slow"], (false, "result-slow".to_string()));
     assert_eq!(receipts["fast"], (false, "result-fast".to_string()));
     assert!(receipts["blocked"].0 && !receipts["blocked"].1.is_empty());
+    assert!(receipts["missing"].0 && !receipts["missing"].1.is_empty());
 }

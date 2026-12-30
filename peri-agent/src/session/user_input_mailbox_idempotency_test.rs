@@ -1,6 +1,6 @@
 //! 幂等入队的已移交事实：ACP v2 稳定身份的重试应答来源。
 
-use super::{make_dispatch, make_input};
+use super::{make_dispatch, make_input, make_mock_mailbox, record_state, MockSessionResources};
 use crate::session::user_input_mailbox::UserInputMailbox;
 use crate::session::user_input_mailbox::UserInputQueueError;
 use peri_acp_types::messages::MessageContent;
@@ -92,4 +92,41 @@ async fn test_enqueue_of_handed_off_input_reports_delivered() {
             if message.contains("a different message already uses this id")),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn refresh_during_prompt_admission_cannot_replace_its_activation_policy() {
+    for cancelled in [false, true] {
+        let (mailbox, queue) = make_mock_mailbox(MockSessionResources::new());
+        let prompt = make_input(&mailbox, "new prompt");
+        let mut enqueue = Box::pin(mailbox.enqueue(&prompt));
+        assert!(futures::poll!(&mut enqueue).is_pending());
+        queue.await_pending_enqueues().await;
+        mailbox
+            .refresh_from_store()
+            .await
+            .expect("race with enqueue receipt");
+        if cancelled {
+            drop(enqueue);
+            mailbox
+                .refresh_from_store()
+                .await
+                .expect("recover detached commit");
+            assert_eq!(
+                record_state(&mailbox, &prompt.input_id),
+                Some((UserInputState::Queued, false))
+            );
+            assert!(mailbox.reserve_run().is_none());
+        } else {
+            enqueue.await.expect("accept prompt");
+            assert!(
+                mailbox.reserve_run().is_some(),
+                "admitted prompt must activate"
+            );
+        }
+        assert!(mailbox.state.lock().admissions_in_flight.is_empty());
+        let retry = mailbox.enqueue(&prompt).await.expect("idempotent retry");
+        assert_eq!(retry.snapshot.items.len(), 1);
+        assert_eq!(retry.snapshot.items[0].input_id, prompt.input_id);
+    }
 }

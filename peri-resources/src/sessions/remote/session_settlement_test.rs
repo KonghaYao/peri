@@ -503,6 +503,40 @@ async fn remote_finalize_does_not_overwrite_a_settlement_committed_after_the_rea
     assert_eq!(super::work_state(&fixture, &target).await, WorkState::Idle);
 }
 
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn remote_retried_result_cannot_terminate_a_resumed_child() {
+    let fixture = super::fixture().await;
+    let child = super::thread("other-thread");
+    let target = super::thread("mq-thread");
+    let message = super::terminal_input(MessageId::new(), "original result");
+    for expected in [
+        MqEnqueueDisposition::Inserted,
+        MqEnqueueDisposition::Existing,
+    ] {
+        let outcome = fixture
+            .data
+            .finalize_child_terminal(
+                &child,
+                AgentStatus::Done,
+                WorkState::Idle,
+                &target,
+                message.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.disposition, expected);
+        if expected == MqEnqueueDisposition::Inserted {
+            reset_child_active(&fixture, &child).await;
+        }
+    }
+    assert_eq!(
+        super::terminal_facts(&fixture, &child).await,
+        ("active".to_owned(), "working".to_owned())
+    );
+    assert_eq!(super::mq_rows(&fixture, &target).await, 1);
+}
+
 /// 结果投递回 child 自己（恢复期）不构成新的接收方，不得把刚写的终态重新提升为 `working`。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]

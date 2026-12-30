@@ -230,6 +230,7 @@ pub(crate) fn finish_recovered_child(
     cfg: &AcpServerConfig,
     delivery: &RecoveryDelivery,
     terminal: Option<RecoveryTaskTerminal>,
+    retry: Option<peri_acp_types::tasks::OnBgCompleteFn>,
 ) {
     let Some(binding) = delivery.task.as_ref() else {
         return;
@@ -262,6 +263,16 @@ pub(crate) fn finish_recovered_child(
     // 否则父级 `shutdown()` 会因 unsettled external 永远报 Incomplete。
     task_manager.confirm_external_execution_stopped(&binding.ticket);
 
+    let terminal = if retry.is_some() && matches!(terminal, Some(RecoveryTaskTerminal::Cancelled)) {
+        // 取消只结束执行；仍要保留发送给父会话的取消事实。
+        let _ = task_manager.cancel(&binding.task_id);
+        Some(RecoveryTaskTerminal::Completed {
+            success: false,
+            output: "cancelled".to_owned(),
+        })
+    } else {
+        terminal
+    };
     match terminal {
         Some(RecoveryTaskTerminal::Completed { success, output }) => {
             let result = BackgroundTaskResult {
@@ -277,7 +288,11 @@ pub(crate) fn finish_recovered_child(
                 subagent_failure: None,
                 shell_output: None,
             };
-            if !task_manager.complete(&binding.ticket, result) {
+            if let Some(retry) = retry {
+                if let Err(error) = task_manager.settle_completed(&binding.ticket, result, retry) {
+                    tracing::warn!(task_id = %binding.task_id, %error, "recovered child delivery pending");
+                }
+            } else if !task_manager.complete(&binding.ticket, result) {
                 // 父级 Stop/close 已取消同一条登记：终态已成立，不重复写。
                 tracing::debug!(
                     task_id = %binding.task_id,
@@ -303,7 +318,7 @@ pub(crate) fn finish_recovered_child_without_result(
     cfg: &AcpServerConfig,
     delivery: &RecoveryDelivery,
 ) {
-    finish_recovered_child(cfg, delivery, None);
+    finish_recovered_child(cfg, delivery, None, None);
 }
 
 /// 取走并收尾本会话的恢复投递；用于启动准入后、模型调用前的失败回退。

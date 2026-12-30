@@ -585,13 +585,15 @@ impl AgentModelBridge {
                 Some(Ok(ModelStreamEvent::Usage(_))) => {}
                 Some(Ok(ModelStreamEvent::Completed(response))) => {
                     let mut reasoning = Self::response_reasoning(response, streaming.is_some())?;
-                    // 安全截断可能丢弃半截工具；只关闭未交给 dispatch 的提前指示器。
+                    let completion_error = reasoning.completion_error();
+                    // Failed responses and incomplete calls leave no tool for dispatch to close.
                     if let (Some(context), Some((tool_call_id, name))) = (&streaming, &active_tool)
                     {
-                        if !reasoning
-                            .tool_calls
-                            .iter()
-                            .any(|call| &call.id == tool_call_id)
+                        if completion_error.is_some()
+                            || !reasoning
+                                .tool_calls
+                                .iter()
+                                .any(|call| &call.id == tool_call_id)
                         {
                             context.event_bus.emit_render(RenderEvent::ToolEnded {
                                 images: Vec::new(),
@@ -604,6 +606,9 @@ impl AgentModelBridge {
                                 subagent_failure: None,
                             });
                         }
+                    }
+                    if let Some(error) = completion_error {
+                        return Err(AgentError::ModelError(error));
                     }
                     // 流式 chunk 的 messageId 与定型消息 ID 对齐（标准语义）。
                     if let Some(msg) = reasoning.source_message.take() {

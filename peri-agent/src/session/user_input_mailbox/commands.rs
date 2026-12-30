@@ -29,6 +29,33 @@ pub(super) const PENDING_CAPACITY: usize = 32;
 pub(super) const DISPATCH_HANDOFF_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(50);
 
+/// 入队 future 可先于 MQ 写入被取消。释放本次预留，让后续快照能恢复已提交的行。
+struct Admission<'a> {
+    mailbox: &'a UserInputMailbox,
+    input: Option<uuid::Uuid>,
+}
+
+impl Admission<'_> {
+    fn release(&mut self, state: &mut MailboxState) {
+        if let Some(id) = self.input.take() {
+            let pending = &mut state.admissions_in_flight;
+            let index = pending
+                .iter()
+                .position(|other| *other == id)
+                .expect("reserved input");
+            pending.swap_remove(index);
+        }
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if self.input.is_some() {
+            self.release(&mut self.mailbox.state.lock());
+        }
+    }
+}
+
 /// 并发 enqueue 的既有行裁决。
 ///
 /// 前置指纹检查与 MQ 提交之间存在窗口；存储对 `Existing` 只比较正文/原稿，
@@ -178,18 +205,18 @@ impl UserInputMailbox {
                         crate::session::user_input_mailbox::state::is_pending(record.state)
                     })
                     .count()
-                    + state.admissions_in_flight
+                    + state.admissions_in_flight.len()
                     >= PENDING_CAPACITY
                     || state.delivery_journal.len()
                         + crate::session::user_input_mailbox::window::reserved_delivery_slots(
                             &state,
                         )
-                        + state.admissions_in_flight
+                        + state.admissions_in_flight.len()
                         >= DELIVERY_JOURNAL_CAPACITY
                 {
                     return Err(UserInputQueueError::Capacity);
                 }
-                state.admissions_in_flight += 1;
+                state.admissions_in_flight.push(input_uuid);
                 // 在准入锁内固定 Enter 所属 attempt：MQ await 期间可能换 attempt，
                 // 不能在记录创建时改绑到后来者。
                 if tool_boundary {
@@ -202,6 +229,10 @@ impl UserInputMailbox {
             return Ok(self.receipt(results, None).await);
         }
 
+        let mut admission = Admission {
+            mailbox: self,
+            input: Some(input_uuid),
+        };
         let message = QueuedMessage::prompt(
             peri_acp_types::session::MessageSource::UserInput,
             peri_acp_types::messages::BaseMessage::Human {
@@ -214,18 +245,16 @@ impl UserInputMailbox {
         // 用户输入是必须处理的消息；「未 dispatch 不激活」由 MQ 的发送选择
         // （`send_inputs`）保证，而不是把策略降级为 passive。
         .with_policy(peri_acp_types::session::MessagePolicy::ensure_processing());
-        let outcome = match self.inbox.queue().enqueue(message).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let mut state = self.state.lock();
-                state.admissions_in_flight = state.admissions_in_flight.saturating_sub(1);
-                return Err(UserInputQueueError::Store(error.to_string()));
-            }
-        };
+        let outcome = self
+            .inbox
+            .queue()
+            .enqueue(message)
+            .await
+            .map_err(|error| UserInputQueueError::Store(error.to_string()))?;
 
         let (results, cancel_inserted, conflict) = {
             let mut state = self.state.lock();
-            state.admissions_in_flight = state.admissions_in_flight.saturating_sub(1);
+            admission.release(&mut state);
             // 并发 enqueue 都可能通过前置指纹检查：MQ 的 Existing 只比较正文/原稿，
             // 选择不同时存储行属于先到者，本次请求必须按身份冲突拒绝。
             let conflict = existing_selection_match(
@@ -286,9 +315,11 @@ impl UserInputMailbox {
                                     );
                                 record.passive = boundary_attempt.is_some();
                                 record.boundary_attempt = boundary_attempt;
+                                let activate =
+                                    !record.passive && (state.active.is_none() || state.paused);
                                 state.records.push(record);
                                 state.revision += 1;
-                                if state.active.is_none() || state.paused {
+                                if activate {
                                     state.paused = false;
                                     crate::session::user_input_mailbox::state::promote_next(
                                         &mut state,
@@ -401,15 +432,23 @@ impl UserInputMailbox {
                 }
             }
             if !promoted.is_empty() {
+                // 同一个 ID 的新命令也可以在 Stop 对账期间重新取得发送资格。
+                let seq = state.next_record_seq();
                 // 只有标准 ACP prompt 使用 non-interrupting 派发。不能按连接推断，
                 // 同一 stdio 连接也可以派发普通队列输入。
                 for record in &mut state.records {
                     if promoted.contains(&record.input_id) {
+                        record.seq = seq;
                         record.direct_prompt = !may_interrupt;
                     } else if may_interrupt && record.state == UserInputState::Queued {
                         // 单发和全发都只选择点击时的 ID。当前工具批次结束后，
                         // 未选中的旧 Steer 不能借这次派发一起进入 Receive。
                         record.boundary_attempt = None;
+                    }
+                }
+                for id in &promoted {
+                    if !state.ready.contains(id) {
+                        state.ready.push(id.clone());
                     }
                 }
                 state.paused = false;
@@ -491,27 +530,8 @@ impl UserInputMailbox {
                         .collect();
                     self.inbox.queue().withdraw_send_inputs(&stale_ids);
                 }
-                // 只有实际 LLM 调用/流式期间、且输入尚未摄取时才硬取消；工具批次、
-                // Compact、idle 与收尾阶段只放行 MQ，由下一次 Receive 在同一 attempt
-                // 内摄取。MQ 放行已在前一步完成：必须先移交再中断，避免漏发。
-                let model_request_in_flight = state.model_request_in_flight;
-                let hard_cancel = may_interrupt && model_request_in_flight && unconsumed_handoff;
-                if let Some(active) = state.active.as_mut() {
-                    // Stop 收尾中的重新发送是明确继续：Stop 已取消令牌，这里只把
-                    // reason 从 Stop 改为 Steer，让宿主保留续跑而不是抑制激活。
-                    if hard_cancel
-                        || active.reason
-                            == crate::session::user_input_mailbox::InterruptReason::Stop
-                    {
-                        active.reason = crate::session::user_input_mailbox::InterruptReason::Steer;
-                        // 与阶段门同一临界区发出取消：guard Drop 需要同一把锁，
-                        // 因此窗口不会在判定与取消之间关闭。
-                        if hard_cancel {
-                            if let Some(cancel) = active.cancel.clone() {
-                                cancel.cancel();
-                            }
-                        }
-                    }
+                if unconsumed_handoff {
+                    state.interrupt_for_steer(may_interrupt);
                 }
             }
             // 只有存储给出确定结论的 ID 才能离开待发投影；Unknown 保留记录等待重试。
@@ -544,6 +564,7 @@ impl UserInputMailbox {
                     MqSendStatus::Unknown => unknown.push(id.clone()),
                 }
             }
+            state.retain_dispatching();
             if unknown.is_empty() {
                 let results = crate::session::user_input_mailbox::state::results_for(
                     &state,
@@ -716,6 +737,7 @@ impl UserInputMailbox {
                     state.revision += 1;
                 }
             }
+            state.retain_dispatching();
             let results = crate::session::user_input_mailbox::state::results_for(
                 &state,
                 std::slice::from_ref(&request.input_id),

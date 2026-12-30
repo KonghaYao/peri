@@ -43,7 +43,8 @@ async fn persisted(store: &MockSessionResources, status: AgentStatus) -> Backgro
             "child",
             status,
             &mut outcome,
-            None
+            None,
+            &mut None,
         )
         .await,
         "有存储时终态兜底必须成功"
@@ -91,7 +92,8 @@ async fn background_without_resources_fails_closed() {
             "child",
             AgentStatus::Done,
             &mut outcome,
-            None
+            None,
+            &mut None,
         )
         .await
     );
@@ -151,4 +153,102 @@ fn child_run_replies_omit_inherited_and_previous_execution_text() {
     after.drain(..before.len());
     after.push(before.last().expect("earlier child message").clone());
     assert_eq!(recovered.latest_active_text(&after), "current child answer");
+}
+
+#[tokio::test]
+async fn finalization_replays_the_original_result_on_transient_errors_and_lost_replies() {
+    use super::TerminalMqRoute;
+    use peri_acp_types::session::MqFilter;
+    for lost_reply in [false, true] {
+        let store = resources();
+        let target = ThreadId::from("parent");
+        store.register_bound_session(&target, "/tmp");
+        if lost_reply {
+            store.fail_mq_enqueue_uncertain_after_write(0);
+        } else {
+            store.fail_next_finalizations(1);
+        }
+        let route = TerminalMqRoute {
+            store: store.clone(),
+            target: target.clone(),
+        };
+        let mut value = result();
+        assert!(
+            super::persist_background_terminal(
+                Some(store.as_ref()),
+                "child",
+                AgentStatus::Done,
+                &mut value,
+                Some(&route),
+                &mut None,
+            )
+            .await
+        );
+        let rows = store.mq_query(&target, MqFilter::default()).await.unwrap();
+        assert!(value.success);
+        assert_eq!(value.output, "done");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(store.finalized_message_ids(), [rows[0].id; 2]);
+        assert_eq!(
+            store
+                .load_session_meta(&ThreadId::from("child"))
+                .await
+                .unwrap()
+                .agent_status,
+            AgentStatus::Done
+        );
+    }
+}
+
+#[tokio::test]
+async fn delayed_publication_retries_only_the_atomic_commit_before_notifying() {
+    use super::TerminalMqRoute;
+    use peri_acp_types::session::MqFilter;
+    use peri_acp_types::tasks::{BgTaskKind, OnBgCompleteFn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = resources();
+    let target = ThreadId::from("parent");
+    store.register_bound_session(&target, "/tmp");
+    store.fail_next_finalizations(2);
+    let route = TerminalMqRoute {
+        store: store.clone(),
+        target: target.clone(),
+    };
+    let notified = Arc::new(AtomicUsize::new(0));
+    let calls = notified.clone();
+    let mut notify: Option<OnBgCompleteFn> = Some(Arc::new(move |value, _| {
+        assert!(value.success);
+        assert_eq!(value.output, "done");
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }));
+    let mut value = result();
+    assert!(
+        !super::persist_background_terminal(
+            Some(store.as_ref()),
+            "child",
+            AgentStatus::Done,
+            &mut value,
+            Some(&route),
+            &mut notify,
+        )
+        .await
+    );
+    let retry = notify.expect("the original delivery must be retained");
+    assert!(retry(&value, BgTaskKind::Agent).is_err());
+    assert_eq!(notified.load(Ordering::SeqCst), 0);
+    assert!(store
+        .mq_query(&target, MqFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
+    tokio::task::spawn_blocking(move || retry(&value, BgTaskKind::Agent))
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = store.mq_query(&target, MqFilter::default()).await.unwrap();
+    assert_eq!(notified.load(Ordering::SeqCst), 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(store.finalized_message_ids(), [rows[0].id; 3]);
 }

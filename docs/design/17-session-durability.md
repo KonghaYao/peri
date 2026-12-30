@@ -55,11 +55,15 @@
 
 ### 5.3 Child 终态
 
-child 终态、工作意图、原目标 MQ 的结果和适用的接收方意图由后端原子结算。重复或迟到回调以稳定身份核对，已经写下的终态优先。没有结果的终态使用单独的原子端口；无法确定提交结果时保留不确定性。[资源端口](../../peri-acp-types/src/session_resources/session_resources.rs) · [嵌套恢复测试](../../peri-acp/src/host/recovery_parent_binding_test.rs)
+冷恢复的 child 正常结束一次 Loop 后，若还有应收的后台结果或已获准的输入，宿主保留 `working`、已核验的收件人和原任务登记，释放当前执行。后续结果通过 MQ 启动新一轮。最后一轮结束且交付条件满足时，才向父级回报一次。取消、失败或达到上限时按实际结束原因收尾。[派发收尾](../../peri-acp/src/host/prompt_dispatch.rs) · [嵌套恢复测试](../../peri-acp/src/host/recovery_parent_binding_test.rs)
+
+后端在同一事务中提交 child 终态、工作意图、目标 MQ 的结果和适用的接收方意图。只有第一次接纳结果才结束当前执行。即便同一 child 已重新运行，重投旧结果也只核对原有身份和正文。没有结果的终态使用单独的原子端口。[资源端口](../../peri-acp-types/src/session_resources/session_resources.rs)
+
+提交应答丢失时，在本次写入屏障内以原身份复核，无法确认时保留未决状态。短暂故障重试后仍未确认且父任务已登记时，由会话的投递队列保留原结果，按同一身份重试原子提交。身份冲突时不另写 MQ。未持久化的补投内容只在当前进程有效。[结果投递](../../peri-agent/src/session/subagent/terminal_settlement.rs)
 
 冷恢复的 child 成功结束且持久化一致时，结果通知在 `result` 中携带本轮最后一条非空 AI 正文。执行前记下有效历史中已有的 AI 消息 ID（含冻结的继承区），执行后在已提交的有效历史中倒序查找新增 ID，只拼接文本块并去除首尾空白。这样即使 Compact 移除了前缀，也不会把保留下来的旧回复当成本轮结果。收件人仍取已核验的 `completion_target`。
 
-取消、失败、达到上限或无新正文时，保留终止事实和子线程引用。完整结果超过提醒正文、持久化 JSON 或模型编码的限制时，通知标记 `result_omitted: too_large`，供父级按原线程回查。此时不能保证父模型直接读到子结果。重复恢复可触发多次模型请求，验收比较的是同一份持久结果和父级对它的使用。[通知边界测试](../../peri-acp/src/host/recovery_result_test.rs) · [父子进程中断测试](../../peri-tui/tests/session_recovery_process/family.rs)
+取消、失败、达到上限或无新正文时，保留终止事实和子线程引用。完整结果超过提醒正文、持久化 JSON 或模型编码的限制时，通知标记 `result_omitted: too_large`，供父级按原线程回查。错误诊断超限时保留错误码并省略诊断正文。重复恢复可触发多次模型请求，验收比较的是同一份持久结果和父级对它的使用。[通知边界测试](../../peri-acp/src/host/recovery_result_test.rs) · [父子进程中断测试](../../peri-tui/tests/session_recovery_process/family.rs)
 
 ### 5.4 Stop
 

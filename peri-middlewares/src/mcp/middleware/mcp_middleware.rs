@@ -11,6 +11,8 @@ use super::{
 
 pub(super) const MCP_TOOL_USAGE_HINT: &str = "已直接注入的 system MCP 工具按原始名称调用；其余 MCP 工具经 tool search 发现，名称格式为 mcp__<server>__<tool>。";
 
+pub(super) const MCP_SELF_UPDATE_HINT: &str = r#"MCP 自助更新：可修改工作区 `.mcp.json` 或全局 `~/.peri/.mcp.json`（工作区覆盖全局），再用 ToolSearch 找到 deferred 工具 DiscoverMCP，调用 {"method":"update","params":{"server":"<name>"}} 刷新当前会话的该实例；未运行会直接启动，仅影响当前会话，失败保持失败态，修正后可重试。"#;
+
 /// MCP 中间件 —— 将所有已连接 MCP 服务器的工具和资源注入 ReAct 循环，
 /// 并向模型通报 MCP 连接状态（首 turn 概览 + 运行中上下线变化）。
 pub struct McpMiddleware {
@@ -564,10 +566,11 @@ impl McpMiddleware {
             lines.push(format!("- {} 台未连接", other));
         }
         Some(format!(
-            "{}\n{}\n\n{}",
+            "{}\n{}\n\n{}\n\n{}",
             summary,
             lines.join("\n"),
             MCP_TOOL_USAGE_HINT,
+            MCP_SELF_UPDATE_HINT,
         ))
     }
 
@@ -720,10 +723,16 @@ impl Middleware for McpMiddleware {
 #[async_trait]
 impl hook_state::SystemMcp for McpMiddleware {
     fn connection_summary(&self) -> peri_agent::error::AgentResult<Option<QueuedMessage>> {
-        let Some(body) = self.overview_text() else {
-            return Ok(None);
+        let (body, summary) = match self.overview_text() {
+            Some(body) => {
+                let summary = body.lines().next().map(str::to_string);
+                (body, summary)
+            }
+            None => (
+                MCP_SELF_UPDATE_HINT.to_string(),
+                Some("MCP 自助更新".to_string()),
+            ),
         };
-        let summary = body.lines().next().map(str::to_string);
         let reminder = TrustedSystemReminderFactory::for_producer()
             .construct(SystemReminder {
                 version: SYSTEM_REMINDER_VERSION,

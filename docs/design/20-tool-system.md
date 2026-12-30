@@ -25,9 +25,15 @@
 
 ## 并发、取消与回执
 
-同次推理给出的完整调用构成一个并发批次。调用有依赖时，模型在后续 Step 发出依赖项。审批针对实际参数和请示时的目标，通过后复核原绑定。先返回的结果可以先显示，历史以调用 ID 配对，整批直接回执连同助手消息提交。
+同次推理给出的完整调用构成一个并发批次。调用有依赖时，模型在后续 Step 发出依赖项。审批针对实际参数和请示时的目标，通过后复核原绑定。先返回的结果可以先显示。历史以调用 ID 配对，按模型给出的顺序提交整批回执与助手消息，包含解析失败和审批拒绝。若调用 ID 为空、同批重复或与当前有效历史冲突，执行前拒绝整批，不写入历史，也不确认输入。
 
 Stop 阻止尚未派发的调用，并结束本地等待。已派发的 MCP 请求遇到客户端取消或超时，仍需按原身份查询外部状态。没有证据时记录结果未知，不能直接重试写操作。后台任务的接纳回执与之后的独立终态分别投递。操作主动取消由任务执行方处理。
+
+## MCP 发现与刷新
+
+`DiscoverMCP` 是唯一的 Agent MCP 控制/发现工具：名称固定、`namespace=meta`、由 `McpMiddleware` 提供并保持 deferred（`is_direct() == false`）；不另设 `UpdateMCP` 或第二个并列控制工具，`mcp_read_resource` 保留。`search`/`list`/`detail` 保持只读，`update` 只刷新当前会话中 `params.server` 指定的 Global/Project 实例，且只允许主执行身份（`ExecutionProfile::Main`）；子 Agent 或子会话返回 `-32000 update_unavailable`。成功返回 `{"server","status","source","generation"}`；失败固定 `{"error":{"code","message","data":{"kind","retryable"}}}`，动态原因经共享脱敏。详细动作、来源/策略边界与错误码见 [MCP 准入](22-mcp-admission.md)。
+
+刷新只推进 pool 的 `catalog_generation`，复用单实例关闭/排空/启动语义，由下一 Reason 边界按本页的 `refresh → working map swap → before_reason_catalog → pin` 顺序发布：当前 Act 的固定视图不变，旧工具从目录与 ToolSearch 消失，新工具可搜索/调用，ToolSearch 重绑。`McpMiddleware: false` 时不构造该 middleware，因此不注册 `DiscoverMCP` 也不产生自助更新提示（首轮概览与空池提示同步消失）；`ToolSearch: false` 时 deferred `DiscoverMCP` 不进入 direct 工具且不可发现。`notifications/tools/list_changed` 仍只失效缓存，不自动重连、不重新 `tools/list`、不推进 generation，只有显式 `DiscoverMCP update` 才刷新实例。
 
 ## 工具作者与验证
 

@@ -1,9 +1,10 @@
 //! 配置权威打开与测试隔离。
 //!
-//! 全局路径优先 `--config-file` / `set_global_config_path`；
+//! 全局 settings 路径优先 `--config-file` / `set_global_config_path`；
 //! 其次 `PERI_HOME/settings.json`（测试隔离，禁止写开发者 ~/.peri）。
+//! 全局 MCP 配置固定为全局 settings 同目录的 `.mcp.json`。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
@@ -100,8 +101,8 @@ impl McpCliContext {
         Ok(())
     }
 
-    pub fn global_path(&self) -> &Path {
-        &self.scope.global_settings
+    pub fn global_mcp_path(&self) -> PathBuf {
+        peri_config::mcp::global_mcp_path(&self.scope.global_settings)
     }
 }
 

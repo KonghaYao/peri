@@ -49,6 +49,53 @@ fn meta_harness_disables_conditional_middleware_despite_conditions() {
     assert!(!names.iter().any(|n| n == "GoalMiddleware"), "{names:?}");
 }
 
+/// `McpMiddleware=false`：整个 MCP 槽位不构造 —— 不提供 `DiscoverMCP`，也
+/// 没有任何 middleware 可以产生自助更新提示。
+#[test]
+fn mcp_disabled_omits_discover_tool_and_self_update_hint() {
+    let mut enabled = super::base_context();
+    enabled.mcp_pool = Some(super::pool_with_builtin_instances());
+    let enabled_out =
+        peri_agent::session::factory::build_middleware_chain(&ProductionChainAssembler, &enabled)
+            .expect("assembly");
+    assert!(
+        enabled_out.chain.names().contains(&"McpMiddleware"),
+        "未关闭时链上应存在 McpMiddleware"
+    );
+    assert!(
+        enabled_out
+            .chain
+            .collect_tools(&enabled.cwd)
+            .iter()
+            .any(|tool| tool.name() == "DiscoverMCP"),
+        "未关闭时应提供 DiscoverMCP"
+    );
+
+    enabled
+        .meta_harness_disabled
+        .insert("McpMiddleware".to_string());
+    let disabled_out =
+        peri_agent::session::factory::build_middleware_chain(&ProductionChainAssembler, &enabled)
+            .expect("assembly");
+    let names = disabled_out.chain.names();
+    assert!(
+        !names.contains(&"McpMiddleware"),
+        "McpMiddleware 关闭后链上不得出现该 middleware: {names:?}"
+    );
+    let tools = disabled_out.chain.collect_tools(&enabled.cwd);
+    assert!(
+        !tools.iter().any(|tool| tool.name() == "DiscoverMCP"),
+        "McpMiddleware 关闭后不得提供 DiscoverMCP: {:?}",
+        tools.iter().map(|t| t.name()).collect::<Vec<_>>()
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|tool| !tool.description().contains("MCP 自助更新")),
+        "McpMiddleware 关闭后没有任何工具面产生自助更新提示"
+    );
+}
+
 /// A6/R23 的关闭矩阵：四种输入 × 四个可观察面。
 ///
 /// 输入：`WebMiddleware=false` / `ArtifactMiddleware=false` / 两者都 false /

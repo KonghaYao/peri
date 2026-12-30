@@ -106,6 +106,9 @@ const INSERT_TERMINAL_RESULT_SQL: &str = "WITH accepted AS (INSERT INTO thread_m
     UPDATE threads SET work_state = 'working'
     WHERE id IN (SELECT thread_id FROM accepted)
       AND $10::text = 'grant' AND work_state IN ('idle', 'stopped') AND agent_status = 'active'
+), settled AS (
+    UPDATE threads SET agent_status = $11, updated_at = $12, work_state = $13
+    WHERE id = $9 AND agent_status = 'active' AND EXISTS (SELECT 1 FROM accepted)
 ) SELECT thread_id FROM accepted";
 
 /// READ COMMITTED 下，先拿行锁，再在下一条语句中看最新 MQ。
@@ -188,7 +191,7 @@ impl RemoteSessionData {
     /// 冲突。批内守卫拒绝 child/target 不存在与「结果 ID 已属于别的 thread」，失败整批回滚。
     ///
     /// 并发边界：托管批只回影响行数，无法在批内比较 payload。若同 ID 结果在批前读取与提交
-    /// 之间以不同内容落入目标 MQ，本批的结果插入为 0 行，终态是否写入由 `active` 守卫决定，
+    /// 之间以不同内容落入目标 MQ，本批的结果插入为 0 行，终态也不更新，
     /// 批后读取与重试都要报告冲突，已提交的结果不可改写。
     pub(super) async fn finalize_child_terminal_mq(
         &self,
@@ -288,9 +291,14 @@ impl RemoteSessionData {
                 Value::Text(target.as_str().to_owned()),
             ],
         ));
-        // 插入放在最前：它的 0 行同时表示「结果已落地」或「child 已不再 active」。后续
-        // 写入都带 `active` 守卫，因此后到的结算不会覆盖先提交的终态。
-        effects.push(lock_work(target));
+        // 同序锁定两端。在同一语句中只为首次接纳写入终态，旧投递不得结束已重新运行的 child。
+        effects.push(StatementSpec::new(
+            "SELECT id FROM threads WHERE id IN ($1, $2) ORDER BY id FOR UPDATE",
+            vec![
+                Value::Text(child.to_owned()),
+                Value::Text(target.to_owned()),
+            ],
+        ));
         let insert_index = effects.len();
         effects.push(StatementSpec::new(
             INSERT_TERMINAL_RESULT_SQL,
@@ -309,15 +317,9 @@ impl RemoteSessionData {
                 } else {
                     "passive".into()
                 }),
-            ],
-        ));
-        effects.push(StatementSpec::new(
-            SETTLE_CHILD_STATE_SQL,
-            vec![
                 Value::Text(status.as_str().to_owned()),
                 Value::Text(timestamp()),
                 Value::Text(work_state.as_str().to_owned()),
-                Value::Text(child.as_str().to_owned()),
             ],
         ));
         let inputs = vec![

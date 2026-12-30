@@ -46,11 +46,11 @@
 
 ### 5.3 显式发送
 
-发送操作固定用户选中的 ID 集合，保存在当前生命周期；发布选择本身不创建历史。Stop 可收回尚未被领取的选择；显式取回才删除待发行。[用户待发送队列](15-user-input-queue.md)
+发送操作固定用户选中的 ID 集合，保存在当前生命周期；发布选择本身不创建历史。Stop 只收回停止时已存在且尚未移交的选择，不影响之后的新选择。显式取回才删除待发行。[用户待发送队列](15-user-input-queue.md)
 
 ### 5.4 Receive 与关闭
 
-存储按 thread、ID 和入队时间复核所选行。新记录写历史和删 MQ 同时生效；相同历史已存在只清 MQ。过期控制消息仅移出 MQ，身份冲突独立报告，不能当成成功消费。关闭停驻 child 时，非模型结算保留终态和未处理输入的处置记录。后端缺少原子端口时返回 `Unsupported`。[SQLite 实现](../../peri-resources/src/sessions/sqlite_store/session_data/mq.rs) · [PostgreSQL 实现](../../peri-resources/src/sessions/remote/session_mq.rs)
+Stop 可打断移交前的查询和空闲复查。已经进入原子移交的操作按存储结果结清，提交成功的输入只确认一次。存储按 thread、ID 和入队时间复核所选行。新记录写历史和删 MQ 同时生效；相同历史已存在只清 MQ。过期控制消息仅移出 MQ，身份冲突独立报告，不能当成成功消费。关闭停驻 child 时，非模型结算保留终态和未处理输入的处置记录。后端缺少原子端口时返回 `Unsupported`。[SQLite 实现](../../peri-resources/src/sessions/sqlite_store/session_data/mq.rs) · [PostgreSQL 实现](../../peri-resources/src/sessions/remote/session_mq.rs)
 
 ## 6. 展示和唤醒
 

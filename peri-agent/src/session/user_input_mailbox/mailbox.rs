@@ -88,7 +88,7 @@ pub(super) struct InputRecord {
     /// Eligibility is bound at admission. A racing enqueue cannot jump attempts.
     pub(super) boundary_attempt: Option<UserInputRunTicket>,
     pub(super) input_id: String,
-    /// 记录进入内存的单调序号：对账只能清理查询开始前已存在的记录。
+    /// 最近一次准入或发送选择的序号。旧查询与 Stop 不能撤回后来的选择。
     pub(super) seq: u64,
     pub(super) fingerprint: u64,
     pub(super) content: MessageContent,
@@ -135,9 +135,8 @@ pub(super) struct MailboxState {
     pub(super) ready: Vec<String>,
     pub(super) commands: HashMap<String, CommandReceipt>,
     pub(super) active: Option<ActiveRun>,
-    /// 正在等待 MQ 提交的接纳数；容量判定必须把这段异步窗口计入，
-    /// 否则并发 enqueue 可以同时通过检查（MQ 才是事实源，不能先写记录）。
-    pub(super) admissions_in_flight: usize,
+    /// 等待 MQ 提交的接纳。按请求计容量，对账按 ID 避免抢先恢复其调度策略。
+    pub(super) admissions_in_flight: Vec<uuid::Uuid>,
     pub(super) paused: bool,
     /// 实际 LLM 调用/流式窗口；只有此窗口内的立即发送才中断当前执行。
     ///
@@ -167,12 +166,31 @@ pub(super) struct SnapshotSeed {
 }
 
 impl MailboxState {
+    pub(super) fn interrupt_for_steer(&mut self, force: bool) {
+        if self.paused {
+            return;
+        }
+        if let Some(active) = self.active.as_mut() {
+            if force && self.model_request_in_flight {
+                // 与模型窗口同锁裁决。Act 接手后不能再由 Steer 取消。
+                active.reason = InterruptReason::Steer;
+                if let Some(cancel) = &active.cancel {
+                    cancel.cancel();
+                }
+            } else if active.reason == InterruptReason::Stop {
+                // Stop 后重新发送是明确继续，不重复取消已结束的请求。
+                active.reason = InterruptReason::Steer;
+            }
+        }
+    }
+
     pub(super) fn running_ticket(&self) -> Option<&UserInputRunTicket> {
         self.active
             .as_ref()
             .filter(|active| {
                 self.valid
-                    && !self.paused
+                    // Stop 暂停旧待办的自动派发，不限制新 Task 唤醒后的执行。
+                    && (!self.paused || !active.managed)
                     && active.outcome.is_none()
                     && active.reason == InterruptReason::None
                     && active
@@ -204,7 +222,7 @@ impl UserInputMailbox {
                 ready: Vec::new(),
                 commands: HashMap::new(),
                 active: None,
-                admissions_in_flight: 0,
+                admissions_in_flight: Vec::new(),
                 paused: false,
                 model_request_in_flight: false,
                 valid: true,
@@ -267,6 +285,7 @@ impl UserInputMailbox {
         state.model_request_in_flight = true;
         Ok(ModelRequestGuard {
             mailbox: Arc::clone(self),
+            ticket: state.active.as_ref().map(|active| active.ticket.clone()),
         })
     }
 
@@ -311,11 +330,30 @@ impl UserInputMailbox {
 #[must_use = "dropping the guard immediately would re-enable soft steer delivery"]
 pub(crate) struct ModelRequestGuard {
     mailbox: Arc<UserInputMailbox>,
+    ticket: Option<UserInputRunTicket>,
 }
 
 impl Drop for ModelRequestGuard {
     fn drop(&mut self) {
-        self.mailbox.state.lock().model_request_in_flight = false;
+        let mut state = self.mailbox.state.lock();
+        if !state.model_request_in_flight
+            || state.active.as_ref().map(|active| &active.ticket) != self.ticket.as_ref()
+        {
+            return;
+        }
+        // MQ 已放行 Force Steer 时，dispatch 可能还在等移交回执。不能把旧决定交给 Act。
+        let selected = self.mailbox.inbox.queue().selected_input_ids();
+        if !selected.is_empty()
+            && state.records.iter().any(|record| {
+                record.state == UserInputState::Dispatching
+                    && !record.direct_prompt
+                    && !record.handed_off
+                    && super::state::matches_id(record, &selected)
+            })
+        {
+            state.interrupt_for_steer(true);
+        }
+        state.model_request_in_flight = false;
     }
 }
 

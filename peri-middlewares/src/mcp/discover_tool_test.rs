@@ -106,12 +106,13 @@ fn tool_metadata_is_deferred_meta() {
     let params = tool.parameters();
     assert_eq!(params["type"], "object");
     let branches = params["oneOf"].as_array().unwrap();
-    assert_eq!(branches.len(), 3);
+    assert_eq!(branches.len(), 4);
     {
         let paired_branches = branches.iter().zip([
             ("search", "query"),
             ("list", "server"),
             ("detail", "server"),
+            ("update", "server"),
         ]);
         for (branch, (method, required)) in paired_branches {
             assert_eq!(branch["properties"]["method"]["enum"], json!([method]));
@@ -130,15 +131,38 @@ fn tool_metadata_is_deferred_meta() {
         branches[1]["properties"]["params"]["properties"]["domain"]["enum"],
         json!(["tools", "resources", "skills", "agents"])
     );
+    assert_eq!(
+        branches[3],
+        json!({
+            "type": "object",
+            "properties": {
+                "method": { "type": "string", "enum": ["update"] },
+                "params": {
+                    "type": "object",
+                    "properties": { "server": { "type": "string" } },
+                    "required": ["server"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["method", "params"],
+            "additionalProperties": false
+        }),
+        "update 分支 schema 必须与计划逐字段一致"
+    );
     for field in [
         "execution_name",
         "original_name",
         "server",
         "direct",
         "agents",
+        "update",
+        "当前会话",
+        "deferred",
     ] {
-        assert!(tool.description().contains(field));
+        assert!(tool.description().contains(field), "描述缺少 {field}");
     }
+    assert!(tool.description().contains("search/list/detail 只读"));
+    assert!(!tool.description().contains("只读查询 MCP 域"));
     assert!(!tool.description().contains("三域"));
 }
 
@@ -913,3 +937,4 @@ async fn empty_pool_and_registry_search_and_list_do_not_panic() {
 }
 
 include!("discover_tool_test/result_ordering_and_limits.rs");
+include!("discover_tool_test/update_action_test.rs");

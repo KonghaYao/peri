@@ -58,15 +58,18 @@ pub(super) async fn run_receive_with_budget(
 ) -> crate::error::AgentResult<ReceiveOutput> {
     let execution = input.context.session.turn.execution_binding();
     let queue = input.context.session.queue.clone();
-    // 同步 hook 的分离入队可能仍在提交：先等它落库，本轮选择才不会漏掉该消息。
-    queue.await_pending_enqueues().await;
+    let cancel = &input.context.session.turn.cancel_token;
     // Receive 是消费能力：只有生命周期 owner 视图能取得许可并原子移交。
     let owner = queue.owner();
     let permit = owner.begin_receive(MqReceivePurpose::ModelLoop, execution.clone());
-    let selected = owner
-        .select_for_receive(&permit)
+    // Stop 可中断只读选择，独立写入仍由 MQ 持有，不借旧执行摄取迟到的结果。
+    let selected = cancel
+        .run_until_cancelled(async {
+            queue.await_pending_enqueues().await;
+            owner.select_for_receive(&permit).await
+        })
         .await
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .ok_or(crate::error::AgentError::Interrupted)??;
     // 停止意图只在产生它的执行中生效；resume 后新执行看到的旧 Stop 按
     // Suppressed 处理（存储只删行、不写历史，也不停新 run）。
     let stop_requested = selected.iter().any(|item| {
@@ -90,7 +93,13 @@ pub(super) async fn run_receive_with_budget(
     } else {
         (selected, Vec::new())
     };
-    let unknown_mcp = super::tool_dispatch::mcp_guard::reconcile(&queue, &mut consumed).await?;
+    let unknown_mcp = cancel
+        .run_until_cancelled(super::tool_dispatch::mcp_guard::reconcile(
+            &queue,
+            &mut consumed,
+        ))
+        .await
+        .ok_or(crate::error::AgentError::Interrupted)??;
     let budget_deferred_count = deferred
         .iter()
         .filter(|item| item.entry.policy.ensures_processing())
@@ -112,6 +121,10 @@ pub(super) async fn run_receive_with_budget(
                 Err(error) => return Err(anyhow::anyhow!(error).into()),
             }
         }
+    }
+    // 一旦发起原子移交，就必须核对提交事实并完成交付确认，不能中途丢弃。
+    if cancel.is_cancelled() {
+        return Err(crate::error::AgentError::Interrupted);
     }
     let outcome = owner
         .receive(permit, consumed)

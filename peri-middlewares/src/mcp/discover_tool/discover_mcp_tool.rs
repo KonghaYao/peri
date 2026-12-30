@@ -1,9 +1,9 @@
 use peri_acp_types::{builtin_mcp, meta_harness::ExecutionProfile};
 
 use super::{
-    async_trait, fmt, json, Arc, BaseTool, ClientStatus, ConfigSource, Debug, Formatter,
-    McpAgentRegistry, McpClientPool, McpSkillRegistry, OAuthStatus, RwLock, SharedToolMap,
-    SkillMetadata, SkillOrigin, Tool, ToolContext, Value, Weak,
+    async_trait, fmt, json, update_action, Arc, BaseTool, ClientStatus, ConfigSource, Debug,
+    Formatter, McpAgentRegistry, McpClientPool, McpSkillRegistry, OAuthStatus, RwLock,
+    SharedToolMap, SkillMetadata, SkillOrigin, Tool, ToolContext, Value, Weak,
 };
 
 pub(super) const TOOL_NAME: &str = "DiscoverMCP";
@@ -29,9 +29,9 @@ fn discoverable_resource(uri: &str, profile: ExecutionProfile) -> bool {
     builtin_mcp::capability_of_resource_uri(uri).map_or(true, |cap| cap.inherited_in(profile))
 }
 
-/// 只读查询 MCP 域：搜索 MCP server/tool/resource/skill、列出服务器清单、
-/// 查看服务器连接详情。不提供执行（工具走 ToolInvoke、资源走
-/// mcp_read_resource、技能走 SkillTool）。
+/// MCP 域发现与刷新工具：`search/list/detail` 只读查询 MCP server/tool/resource/skill、
+/// 查看服务器连接详情；`update` 按最新磁盘配置刷新当前会话的指定 server。
+/// 不提供执行（工具走 ToolInvoke、资源走 mcp_read_resource、技能走 SkillTool）。
 pub struct DiscoverMCPTool {
     pub(super) pool: Arc<McpClientPool>,
     pub(super) registry: Option<Arc<McpSkillRegistry>>,
@@ -519,14 +519,17 @@ impl BaseTool for DiscoverMCPTool {
     }
 
     fn description(&self) -> &str {
-        "只读查询 MCP 域（JSON-RPC 风格，method ∈ search/list/detail）：\
-         search 搜索 MCP server/tool/resource/skill/agent，max_results 默认 5、最多 20；\
-         list 列出指定服务器四域清单（tools/resources/skills/agents）；detail 查看\
-         服务器连接状态/协议版本/capabilities/OAuth。会话目录的 search/list 工具条目\
+        "MCP 域发现与刷新工具（JSON-RPC 风格，method ∈ search/list/detail/update）：\
+         search/list/detail 只读：search 搜索 MCP server/tool/resource/skill/agent，\
+         max_results 默认 5、最多 20；list 列出指定服务器四域清单（tools/resources/skills/agents）；\
+         detail 查看服务器连接状态/协议版本/capabilities/OAuth。update 只刷新当前会话\
+         配置支持的 server（params.server，按最新磁盘配置重启或启动；仅影响当前会话，\
+         失败保持失败态、修正后可重试；子会话不可用）。会话目录的 search/list 工具条目\
          包含 execution_name、original_name、server、direct 和保留完整 JSON Schema 的 tool；\
          隐藏工具不会出现。direct 工具按 execution_name 直接调用，deferred 工具经\
-         ToolInvoke 调用。未装配目录时返回原始诊断快照，不保证名称可执行。\
-         本工具不执行调用；资源读取走 mcp_read_resource，技能加载走 SkillTool。"
+         ToolSearch 发现后用 ToolInvoke 调用；本工具自身为 deferred 工具。\
+         未装配目录时返回原始诊断快照，不保证名称可执行。\
+         search/list/detail 不执行调用；资源读取走 mcp_read_resource，技能加载走 SkillTool。"
     }
 
     fn parameters(&self) -> Value {
@@ -580,6 +583,20 @@ impl BaseTool for DiscoverMCPTool {
                     },
                     "required": ["method", "params"],
                     "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "method": { "type": "string", "enum": ["update"] },
+                        "params": {
+                            "type": "object",
+                            "properties": { "server": { "type": "string" } },
+                            "required": ["server"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "required": ["method", "params"],
+                    "additionalProperties": false
                 }
             ]
         })
@@ -598,11 +615,16 @@ impl BaseTool for DiscoverMCPTool {
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         // 错误也走 Ok 返回错误对象（不 Err）——JSON-RPC 错误契约。
         let Some(method) = input.get("method").and_then(Value::as_str) else {
-            return Ok(err_obj(-32602, "缺少 method 参数（search/list/detail）").to_string());
+            return Ok(
+                err_obj(-32602, "缺少 method 参数（search/list/detail/update）").to_string(),
+            );
         };
         let params = match input.get("params") {
             None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
             Some(obj @ Value::Object(_)) => obj.clone(),
+            Some(_) if method == "update" => {
+                return Ok(update_action::invalid_request("params 必须是对象").to_string());
+            }
             Some(_) => return Ok(err_obj(-32602, "params 必须是对象").to_string()),
         };
 
@@ -615,6 +637,7 @@ impl BaseTool for DiscoverMCPTool {
             "search" => self.search(&params, profile),
             "list" => self.list(&params, profile),
             "detail" => self.detail(&params),
+            "update" => update_action::handle(self, &params, &ctx, profile).await,
             other => err_obj(-32601, format!("未知 method: {other}")),
         };
         Ok(result.to_string())

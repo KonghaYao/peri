@@ -750,7 +750,7 @@ async fn one_prompt_supports_three_direct_exchanges_and_four_receipts() {
     assert!(transcript.compact_protected_ids().is_empty());
     let messages = transcript.visible_messages();
     assert_eq!(messages.len(), 8);
-    for pair in messages.chunks_exact(2) {
+    for pair in messages.as_chunks::<2>().0 {
         let BaseMessage::Ai { used_inputs, .. } = pair[1] else {
             panic!("missing response");
         };

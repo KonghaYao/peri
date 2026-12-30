@@ -942,10 +942,14 @@ impl SessionResources for SessionResourcesImpl {
         message: MqInput,
     ) -> SessionResourceResult<MqEnqueueOutcome> {
         self.gate
-            .with_mutation(child, || {
-                self.gate
-                    .data()
-                    .finalize_child_terminal(child, status, work_state, target, message)
+            .with_idempotent_mutation(child, || {
+                self.gate.data().finalize_child_terminal(
+                    child,
+                    status,
+                    work_state,
+                    target,
+                    message.clone(),
+                )
             })
             .await
     }

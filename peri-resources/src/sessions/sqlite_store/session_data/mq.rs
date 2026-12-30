@@ -651,8 +651,8 @@ impl SqliteSessionData {
         };
         // 只有本次仍能把 child 从 `active` 写成终态时才继续；已终态的结算只收敛残留
         // 工作意图。提升在终态之前，且只认目标 MQ 里仍存在的本次结果行（设计 §5.3）。
-        if !current.is_terminal() {
-            if inserted.rows_affected() == 1 && ensures_processing && target != child {
+        if inserted.rows_affected() == 1 {
+            if ensures_processing && target != child {
                 sqlx::query(PROMOTE_RECEIVER_ON_TERMINAL_SQL)
                     .bind(target.as_str())
                     .bind(&message_id)
@@ -676,7 +676,7 @@ impl SqliteSessionData {
                     "child terminal settlement lost its active row",
                 ));
             }
-        } else {
+        } else if current.is_terminal() {
             // 终态先提交、工作意图后到：收敛残留的 `working`，不覆盖终态也不新增结果行。
             converge_terminal_work_state(&mut tx, child, current).await?;
         }

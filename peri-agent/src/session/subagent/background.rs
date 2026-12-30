@@ -141,7 +141,7 @@ pub(super) async fn spawn_background_subagent(
     let panic_thread_id = child_thread_id.clone();
     let panic_agent_name = agent_name.clone();
     let panic_prompt_summary = prompt_summary.clone();
-    let panic_on_complete = on_bg_complete.clone();
+    let mut panic_on_complete = on_bg_complete.clone();
     let panic_manager = Arc::clone(&task_manager);
     let panic_resources = session_resources.clone();
     let panic_terminal_route = terminal_route.clone();
@@ -581,17 +581,23 @@ pub(super) async fn spawn_background_subagent(
                 !result.success,
             );
         }
+        let mut on_bg_complete = on_bg_complete;
         let terminal_persisted = persist_background_terminal(
             session_resources.as_deref(),
             &child_thread_id_for_task,
             status,
             &mut result,
             terminal_route.as_ref(),
+            &mut on_bg_complete,
         )
         .await;
         if !terminal_persisted {
             publish_completed = false;
-            output_summary = result.output.clone();
+            output_summary = if terminal_route.is_some() && on_bg_complete.is_some() {
+                "Subagent terminal delivery pending".into()
+            } else {
+                result.output.clone()
+            };
         }
         crate::session::subagent::v2_bridge::forward_subagent_stop_v1(
             bg_stop_handler.as_ref(),
@@ -619,8 +625,7 @@ pub(super) async fn spawn_background_subagent(
                 );
             }
         }
-        // 终态提交失败时仍按既有协议交付失败结果：父会话需要知道结算没完成，
-        // 而这次提交没有留下任何事实（终态、意图与 MQ 行都没写）。
+        // 未确认的原子提交先交给原任务的补投器，不能把诊断作为第二份结果入队。
         settle_background_terminal(&task_manager_spawn, &registration, result, on_bg_complete)
             .await;
         let owner = session
@@ -695,6 +700,7 @@ pub(super) async fn spawn_background_subagent(
                     AgentStatus::Error,
                     &mut result,
                     panic_terminal_route.as_ref(),
+                    &mut panic_on_complete,
                 )
                 .await;
                 let registration = panic_registration.lock().clone();
@@ -808,17 +814,20 @@ async fn persist_background_terminal(
     status: AgentStatus,
     result: &mut crate::agent::events::BackgroundTaskResult,
     terminal_route: Option<&TerminalMqRoute>,
+    delivery: &mut Option<peri_acp_types::tasks::OnBgCompleteFn>,
 ) -> bool {
     // 有投递路由时，终态、续跑意图与结果消息由存储一次提交：三条事实不能分两次写，
     // 否则中断会留下「子任务已结束、父会话没收到结果」。
     if let Some(route) = terminal_route {
-        if let Err(error) = route.settle(thread_id, status, result).await {
+        let child = thread_id.to_owned();
+        let message = super::terminal_settlement::settlement_message(result);
+        if let Err(error) = route.settle_message(&child, status, &message).await {
             tracing::error!(%thread_id, %error, "subagent terminal status write failed");
-            result.success = false;
-            result.output = format!(
-                "{}; subagent terminal status write failed: {error}",
-                result.output
-            );
+            *delivery = route.pending_delivery(child, status, message, &error, delivery.take());
+            if delivery.is_none() {
+                result.success = false;
+                result.output = format!("subagent terminal status write failed: {error}");
+            }
             return false;
         }
         return true;

@@ -10,7 +10,7 @@
 
 ## 配置来源与优先级
 
-`peri-config` 的具名配置变量通过 configuration MCP 数据面按名称读取；本地默认部署读本机进程环境，远端配置部署读该 provider 的环境，不能假定总是计算进程的 OS 环境。TUI 启动时还会从 Peri settings 的 `config.env` 和 Claude settings 的 `env` 向进程注入**尚不存在**的字符串变量；已有进程变量不会被覆盖。以下各行的“环境变量”均指相应消费入口实际读到的值。模型环境组合指定初始 provider 与档位，显式会话模型选择仍由会话配置控制；Langfuse 的环境值覆盖对应 settings 字段；MCP cache 合并 global、project 与环境设置，任一处为 false 即关闭，否则任一处为 true 即开启。
+`peri-config` 的具名配置变量通过 configuration MCP 数据面按名称读取；本地默认部署读本机进程环境，远端配置部署读该 provider 的环境，不能假定总是计算进程的 OS 环境。TUI 启动时还会从 Peri settings 的 `config.env` 和 Claude settings 的 `env` 向进程注入**尚不存在**的字符串变量；已有进程变量不会被覆盖。以下各行的“环境变量”均指相应消费入口实际读到的值。模型环境组合指定初始 provider 与档位，显式会话模型选择仍由会话配置控制；Langfuse 的环境值覆盖对应 settings 字段；MCP cache 合并全局 `.mcp.json`、工作区 `.mcp.json` 与环境设置，任一处为 false 即关闭，否则任一处为 true 即开启。
 
 ## 模型与 Agent
 
@@ -32,7 +32,7 @@ Compact 的环境变量在宿主装配时覆盖 `config.compact`；Agent 执行�
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
-| `PERI_HOME` | 仅此处指 MCP CLI 的全局 settings 路由；非默认显式配置路径优先，其次是去空白后的非空目录下的 `settings.json`，再回到 `~/.peri/settings.json`。不代表所有存储目录都重定向。 | [MCP CLI](../../peri-tui/src/mcp_cli/context.rs) |
+| `PERI_HOME` | 仅此处指 MCP CLI 的全局 settings 路由；非默认显式配置路径优先，其次是去空白后的非空目录下的 `settings.json`，再回到 `~/.peri/settings.json`。全局 MCP 文件固定为该 settings 同目录的 `.mcp.json`。不代表所有存储目录都重定向。 | [MCP CLI](../../peri-tui/src/mcp_cli/context.rs)、[配置 I/O](../../peri-config/src/io.rs) |
 | `PERI_INSTALL_DIR` | 安装、更新与回读使用同一目录。未设置或为空时用 `~/.peri`。 | [更新器](../../peri-tui/src/update.rs) |
 
 ## MCP、工具与会话
@@ -53,7 +53,7 @@ Compact 的环境变量在宿主装配时覆盖 `config.compact`；Agent 执行�
 | `PERI_WEB_FETCH_TOKEN` | Web MCP 实例 `env` 中抓取请求的可选 Bearer 凭据；缺省或空串时不发送 `Authorization`。宿主不解释、不记录值。 | 同上 |
 | `PERI_WORKFLOW_ARTIFACT_DIR` | 显式注入的 Workflow 包目录（`package.json` + `dist/` 入口）；仍按同一包身份、入口越界与入口 SHA-256 校验，通过后直接使用（不写入本机缓存），校验失败告警并回落本机缓存/随包来源。部署与测试的注入点。 | `peri-workflow/src/runner/artifact.rs` |
 
-支持 MCP Apps 的客户端在启动 stdio ACP 子进程时传入 `PERI_MCP_APPS=1`。默认 v5 中，Artifact 与 Web 的后端参数配置在 `mcpServers.peri.env`（全局 settings 的 `config.mcpServers`，或项目 `.mcp.json` 的顶层 `mcpServers`）。例如：
+支持 MCP Apps 的客户端在启动 stdio ACP 子进程时传入 `PERI_MCP_APPS=1`。默认 v5 中，Artifact 与 Web 的后端参数配置在 `mcpServers.peri.env`（全局 `~/.peri/.mcp.json` 或项目 `.mcp.json` 的顶层 `mcpServers`；`~/.peri/settings.json` 的旧 `mcpServers` 字段不再读取）。例如：
 
 ```json
 {"mcpServers":{"peri":{"env":{"PERI_ARTIFACTS_URL":"${ARTIFACT_ENDPOINT}","PERI_ARTIFACTS_TOKEN":"${ARTIFACT_SECRET}"}}}}

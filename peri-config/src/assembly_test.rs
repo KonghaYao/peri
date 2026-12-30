@@ -81,6 +81,7 @@ fn every_domain_has_one_shape_and_environment_collection_follows_it() {
 fn provenance_uses_declared_sources_for_each_domain() {
     let inputs = ConfigurationInputs {
         global: Some("{}".into()),
+        global_mcp: Some("{}".into()),
         workspace: Some("{}".into()),
         project: Some("{}".into()),
         environment: BTreeMap::from([
@@ -99,7 +100,7 @@ fn provenance_uses_declared_sources_for_each_domain() {
         snapshot.explain(ConfigurationField::McpCache).contributors,
         vec![
             SourceIdentity::Defaults,
-            SourceIdentity::GlobalFile,
+            SourceIdentity::GlobalMcpFile,
             SourceIdentity::ProjectMcpFile,
             SourceIdentity::Environment(mcp::MCP_CACHE_ENV.into()),
         ]
@@ -146,6 +147,7 @@ fn invalid_observability_settings_value_maps_to_global_file() {
     let inputs = ConfigurationInputs {
         global: Some(r#"{"langfuse":{"prepare_max_in_flight":0}}"#.into()),
         workspace: None,
+        global_mcp: None,
         project: None,
         environment: BTreeMap::new(),
     };

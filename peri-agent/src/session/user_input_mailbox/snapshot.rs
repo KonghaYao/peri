@@ -132,6 +132,9 @@ fn merge_store_entries(
     for entry in entries {
         let input_id = entry.id.as_uuid().to_string();
         known.insert(input_id.clone());
+        if state.admissions_in_flight.contains(&entry.id.as_uuid()) {
+            continue;
+        }
         let Some((content, original_draft)) =
             crate::session::user_input_mailbox::state::user_input_payload(entry)
         else {
@@ -158,14 +161,17 @@ fn merge_store_entries(
             &original_draft,
             &plugin_selections,
         );
-        state.records.push(InputRecord::new(
+        let mut record = InputRecord::new(
             input_id,
             fingerprint,
             seq,
             content,
             original_draft,
             plugin_selections,
-        ));
+        );
+        // 发送选择随进程失效。重建只能恢复正文，不能为旧 Steer 新增启动资格。
+        record.passive = true;
+        state.records.push(record);
         changed = true;
     }
     if prune {

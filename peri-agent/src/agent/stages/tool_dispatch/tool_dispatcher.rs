@@ -86,6 +86,67 @@ pub(super) fn emit_settled_tool_render(
     });
 }
 
+const INVALID_CALL_IDS: &str =
+    "malformed tool call id: ids must be non-empty and unique in the active history";
+
+/// A batch the next model request could not pair must never reach a tool.
+/// Only the active history participates, just as in model-view pairing.
+fn call_positions<'a>(
+    ctx: &StageContext,
+    reasoning: &'a Reasoning,
+) -> Result<HashMap<&'a str, usize>, DispatchOutcome> {
+    let positions: HashMap<_, _> = reasoning
+        .tool_calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| (call.id.as_str(), index))
+        .collect();
+    let valid = positions.len() == reasoning.tool_calls.len()
+        && !positions.keys().any(|id| id.trim().is_empty())
+        && {
+            let history = ctx.session.transcript.read();
+            !history
+                .entries()
+                .iter()
+                .filter(|entry| !history.is_excluded(entry.id()))
+                .filter_map(|entry| entry.as_message())
+                .any(|message| {
+                    let BaseMessage::Ai {
+                        content,
+                        tool_calls,
+                        ..
+                    } = message
+                    else {
+                        return false;
+                    };
+                    tool_calls
+                        .iter()
+                        .any(|prior| positions.contains_key(prior.id.as_str()))
+                        || crate::messages::tool_pairing::inline_tool_calls(content).any(|block| {
+                            match block {
+                                Ok((id, _, _)) => positions.contains_key(id),
+                                Err(_) => true,
+                            }
+                        })
+                })
+        };
+    if valid {
+        return Ok(positions);
+    }
+    // Keep one diagnostic per original position, including repeated IDs.
+    let results = reasoning.tool_calls.iter().map(|call| {
+        let result = ToolResult::error(&call.id, &call.name, INVALID_CALL_IDS);
+        tracing::warn!(tool_call_id = %call.id, tool = %call.name, reason = %INVALID_CALL_IDS, "tool call resolution failed");
+        if let Some(ai) = &reasoning.source_message {
+            if should_emit_settled_tool_render(ctx, call) {
+                emit_settled_tool_render(ctx, call, &result, ai.id());
+            }
+        }
+        (call.clone(), result)
+    }).collect();
+    Err(DispatchOutcome { results })
+}
+
 /// 分发工具调用：审批 → 并发执行 → 收集结果 → 统一写入 transcript
 pub async fn dispatch_tools(
     ctx: &StageContext,
@@ -93,7 +154,11 @@ pub async fn dispatch_tools(
     catalog: &Arc<SessionToolCatalogSnapshot>,
     cancel: &CancellationToken,
 ) -> AgentResult<DispatchOutcome> {
-    dispatch_with_receipt(ctx, reasoning, catalog, cancel, None).await
+    let positions = match call_positions(ctx, reasoning) {
+        Ok(positions) => positions,
+        Err(diagnostics) => return Ok(diagnostics),
+    };
+    dispatch_indexed(ctx, reasoning, catalog, cancel, None, positions).await
 }
 
 pub(crate) async fn dispatch_with_receipt(
@@ -102,6 +167,21 @@ pub(crate) async fn dispatch_with_receipt(
     catalog: &Arc<SessionToolCatalogSnapshot>,
     cancel: &CancellationToken,
     receipt: Option<crate::session::transcript::RequestReceipt>,
+) -> AgentResult<DispatchOutcome> {
+    // The loop must stop on malformed output. Continuing without an exchange
+    // would send the same request again and could repeat external effects.
+    let positions = call_positions(ctx, reasoning)
+        .map_err(|_| AgentError::LlmError(INVALID_CALL_IDS.into()))?;
+    dispatch_indexed(ctx, reasoning, catalog, cancel, receipt, positions).await
+}
+
+async fn dispatch_indexed(
+    ctx: &StageContext,
+    reasoning: &Reasoning,
+    catalog: &Arc<SessionToolCatalogSnapshot>,
+    cancel: &CancellationToken,
+    receipt: Option<crate::session::transcript::RequestReceipt>,
+    positions: HashMap<&str, usize>,
 ) -> AgentResult<DispatchOutcome> {
     let attempt_id = ctx.attempt_id();
     let agent_id = ctx.session.agent_id;
@@ -129,41 +209,9 @@ pub(crate) async fn dispatch_with_receipt(
     }
 
     let all_tools = catalog.tool_map();
-    let invalid_ids: std::collections::HashSet<&str> = reasoning
-        .tool_calls
-        .iter()
-        .map(|call| call.id.as_str())
-        .filter(|id| id.is_empty())
-        .collect();
-    let duplicate_ids: std::collections::HashSet<&str> = reasoning
-        .tool_calls
-        .iter()
-        .filter_map(|call| {
-            let count = reasoning
-                .tool_calls
-                .iter()
-                .filter(|other| other.id == call.id)
-                .count();
-            (count > 1).then_some(call.id.as_str())
-        })
-        .collect();
-    let malformed_ids: std::collections::HashSet<&str> =
-        invalid_ids.union(&duplicate_ids).copied().collect();
-
     let mut invocations = Vec::<CanonicalToolInvocation>::new();
     let mut resolution_errors = Vec::<(ToolCall, ToolResult)>::new();
     for call in &reasoning.tool_calls {
-        if malformed_ids.contains(call.id.as_str()) {
-            resolution_errors.push((
-                call.clone(),
-                ToolResult::error(
-                    &call.id,
-                    &call.name,
-                    "malformed tool call id: ids must be non-empty and unique within a batch",
-                ),
-            ));
-            continue;
-        }
         let resolved = ctx
             .runtime
             .tool_invocation_resolver
@@ -243,13 +291,32 @@ pub(crate) async fn dispatch_with_receipt(
 
     // 阶段 B：完整交换由 writer 原子落库，确认后才发布 canonical；大图片批次
     // 不再先深拷贝到 16 MiB 普通 Append 积压，也不把半个交换暴露给恢复路径。
-    let mut exchange =
-        Vec::with_capacity(1 + collect_outcome.results.len() + resolution_errors.len());
+    // Render events follow completion time. Only the final exchange, hooks
+    // and failure accounting use the original model order.
+    collect_outcome.results.extend(
+        resolution_errors
+            .into_iter()
+            .map(|(call, result)| SettledInvocation::unreported(call, result)),
+    );
+    collect_outcome
+        .results
+        .sort_unstable_by_key(|entry| positions.get(entry.call.id.as_str()).copied());
+    if collect_outcome.results.len() != positions.len()
+        || collect_outcome
+            .results
+            .iter()
+            .zip(&reasoning.tool_calls)
+            .any(|(entry, call)| entry.call.id != call.id || entry.result.tool_call_id != call.id)
+    {
+        return Err(AgentError::LlmError(
+            "tool results do not match the requested batch".into(),
+        ));
+    }
+    let mut exchange = Vec::with_capacity(1 + collect_outcome.results.len());
     let settled = !cancel.is_cancelled()
         && !collect_outcome.was_cancelled
         && collect_outcome.deferred_error.is_none()
-        && reasoning.stream_interruption.is_none()
-        && collect_outcome.results.len() + resolution_errors.len() == reasoning.tool_calls.len();
+        && reasoning.stream_interruption.is_none();
     receipt
         .filter(|_| settled)
         .unwrap_or_default()
@@ -260,12 +327,6 @@ pub(crate) async fn dispatch_with_receipt(
             .push(crate::agent::stages::tool_dispatch::execution::settled_tool_message(settled));
         // canonical 已取得所需媒体；Act 后续只用文本结果，不跨落库等待保留 raw 副本。
         settled.outcome = crate::tools::ToolOutcome::Unreported;
-    }
-    for (_, result) in &resolution_errors {
-        exchange.push(BaseMessage::tool_error(
-            &result.tool_call_id,
-            result.output.as_str(),
-        ));
     }
     crate::session::MessageTranscript::commit_tool_exchange(&ctx.session.transcript, exchange)
         .await?;
@@ -285,28 +346,16 @@ pub(crate) async fn dispatch_with_receipt(
     // 提交，不在这里重复计量。先记账再运行后置 hook，确保 hook 失败也不丢增长。
     {
         let mut tracker = ctx.compact.token_tracker.write();
-        let result_items = collect_outcome
-            .results
-            .iter()
-            .map(|settled| &settled.result)
-            .chain(resolution_errors.iter().map(|(_, result)| result));
-        for result in result_items {
-            tracker.add_estimated_tool_tokens(&result.output);
+        for settled in &collect_outcome.results {
+            tracker.add_estimated_tool_tokens(&settled.result.output);
         }
     }
 
     // 阶段 C：仅已进入 policy 的调用触发 after_tools_batch。
     // Resolution 错误在 middleware 前结算，不能产生任何 hook 副作用。
-    crate::agent::stages::middleware_runner::run_after_tools_batch(
-        ctx,
-        &collect_outcome.result_pairs(),
-    )
-    .await?;
-    collect_outcome.results.extend(
-        resolution_errors
-            .into_iter()
-            .map(|(call, result)| SettledInvocation::unreported(call, result)),
-    );
+    let mut policy_results = collect_outcome.result_pairs();
+    policy_results.retain(|(call, _)| event_calls.contains_key(&call.id));
+    crate::agent::stages::middleware_runner::run_after_tools_batch(ctx, &policy_results).await?;
 
     // 连续失败追踪 + ToolFailureWarning 注入
     handle_consecutive_failures(ctx, &collect_outcome.results).await;
@@ -324,7 +373,11 @@ pub(crate) async fn dispatch_with_receipt(
     }
 
     Ok(DispatchOutcome {
-        results: collect_outcome.result_pairs(),
+        results: collect_outcome
+            .results
+            .into_iter()
+            .map(|entry| (entry.call, entry.result))
+            .collect(),
     })
 }
 

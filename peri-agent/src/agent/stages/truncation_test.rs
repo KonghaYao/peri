@@ -542,6 +542,37 @@ fn make_truncated(answer: &str) -> Reasoning {
 }
 
 #[tokio::test]
+async fn unconfirmed_model_termination_cannot_finish_or_run_tools() {
+    let mut filtered = Reasoning::with_answer("", "partial");
+    filtered.stop_reason = peri_model::StopReason::Other {
+        value: "content_filter".into(),
+    };
+    let mut filtered_tool = Reasoning::with_tools(
+        "",
+        vec![ToolCall::new("filtered", "Count", serde_json::json!({}))],
+    );
+    filtered_tool.stop_reason = filtered.stop_reason.clone();
+    let empty_tools = Reasoning::with_tools("", Vec::new());
+    for response in [filtered, filtered_tool, empty_tools] {
+        let (ctx, model, completions) = make_context(vec![response], None);
+        let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
+        assert!(
+            matches!(result,
+            LoopResult::Error(crate::error::AgentError::ModelError(ref error))
+                if error.is_terminal_provider_failure()),
+            "{result:?}"
+        );
+        assert_eq!(model.requests.lock().len(), 1);
+        assert_eq!(model.tool_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(completions.load(Ordering::SeqCst), 0);
+        let history = ctx.session.transcript.read();
+        let messages = history.visible_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(history.compact_protected_ids().contains(&messages[0].id()));
+    }
+}
+
+#[tokio::test]
 async fn model_partial_turn_continues_without_completing_or_repeating_output() {
     let mut partial = Reasoning::with_answer("", "partial");
     partial.stop_reason = peri_model::StopReason::Continue;

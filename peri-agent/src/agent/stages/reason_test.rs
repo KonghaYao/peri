@@ -298,3 +298,99 @@ async fn test_run_reason_error_closes_steer_gate() {
 
     assert!(!mailbox.is_model_request_in_flight());
 }
+
+#[tokio::test]
+async fn reason_completion_checks_force_selection_before_dispatch_confirmation() {
+    use crate::agent::react::{ReactLLM, Reasoning, StreamingContext};
+    use crate::session::user_input_mailbox::UserInputMailbox;
+    use peri_acp_types::session::{
+        DispatchUserInputsRequest, EnqueueUserInputRequest, SessionInbox,
+    };
+
+    struct LastChunk {
+        resume: tokio::sync::Notify,
+        failed: bool,
+    }
+    #[async_trait::async_trait]
+    impl ReactLLM for LastChunk {
+        async fn generate_reasoning(
+            &self,
+            _messages: &[BaseMessage],
+            _tools: &[&dyn crate::tools::BaseTool],
+            _streaming: Option<StreamingContext>,
+        ) -> crate::error::AgentResult<Reasoning> {
+            self.resume.notified().await;
+            if self.failed {
+                return Err(AgentError::LlmError("late failure".into()));
+            }
+            Ok(Reasoning::with_answer("", "previous plan"))
+        }
+    }
+
+    for (force, failed) in [(false, false), (true, false), (true, true)] {
+        let mut context = make_context();
+        let inbox = Arc::new(SessionInbox::new(Arc::new(context.session.queue.clone())));
+        let mailbox = UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {}));
+        let cancel = context.session.turn.cancel_token.as_ref().clone();
+        let ticket = mailbox
+            .attach_external_attempt(cancel.clone(), false)
+            .await
+            .expect("running");
+        context.session.user_input_mailbox = Some(mailbox.clone());
+        let model = Arc::new(LastChunk {
+            resume: tokio::sync::Notify::new(),
+            failed,
+        });
+        context.runtime.llm = model.clone();
+        let mut reason = Box::pin(super::run_reason(ReasonInput {
+            context,
+            has_tool_calls: false,
+        }));
+        assert!(futures::poll!(&mut reason).is_pending());
+        assert!(mailbox.is_model_request_in_flight());
+
+        let input = EnqueueUserInputRequest {
+            session_id: "session".into(),
+            generation: mailbox.generation().into(),
+            command_id: "enqueue".into(),
+            input_id: uuid::Uuid::now_v7().to_string(),
+            content: MessageContent::text("next"),
+            original_draft: "next".into(),
+            plugin_selections: Vec::new(),
+        };
+        mailbox
+            .enqueue_at_tool_boundary(&input)
+            .await
+            .expect("queue");
+        assert!(
+            !cancel.is_cancelled(),
+            "ordinary Steer does not interrupt Reason"
+        );
+        let request = DispatchUserInputsRequest {
+            session_id: input.session_id,
+            generation: input.generation,
+            command_id: "send".into(),
+            input_ids: vec![input.input_id],
+        };
+        let mut send = Box::pin(async {
+            if force {
+                mailbox.dispatch(&request).await
+            } else {
+                mailbox.dispatch_non_interrupting(&request).await
+            }
+        });
+        // 仅 poll 到发送选择已生效。让模型在接纳和移交确认之间返回。
+        assert!(futures::poll!(&mut send).is_pending());
+        assert_eq!(inbox.queue().selected_input_ids().len(), 1);
+        model.resume.notify_one();
+        let result = reason.await;
+        if force {
+            assert!(matches!(result, Err(AgentError::Interrupted)));
+        } else {
+            assert!(result.is_ok());
+        }
+        assert_eq!(cancel.is_cancelled(), force);
+        assert_eq!(mailbox.is_steer_interruption(&ticket), force);
+        send.await.expect("handoff confirmation");
+    }
+}

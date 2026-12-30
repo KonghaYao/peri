@@ -329,7 +329,14 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 }
                 activation.admit(inputs.into());
                 state.continuation_in_flight = true;
-                let token = tokio_util::sync::CancellationToken::new();
+                // 冷恢复的委派可能跨多次执行。父级显式取消任务仍须能撤销后续尝试。
+                let token = runtime
+                    .recovery_parent
+                    .lock()
+                    .as_ref()
+                    .and_then(|route| route.task.as_ref())
+                    .map(|binding| binding.cancel_token.child_token())
+                    .unwrap_or_default();
                 state.cancel_token = Some(token.clone());
                 admitted_cancel = Some(token);
                 true
@@ -702,14 +709,22 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         }
     }
 
-    // 冷 child 恢复的 turn 结束：终态、工作意图与结果通知由一次原子结算提交到父
-    // thread。目标挂在会话实例上，所以用户 prompt、激活监听与启动门任一路径跑完都只
-    // 结算一次；被取代的续跑在本函数早期返回，走不到这里。早失败没有终态可结算，
-    // 不向父级投递「已完成/已失败」的结果事实，但仍要收尾已登记的父级任务。
-    let recovery_delivery = cfg
-        .session_manager
-        .get_session(&prompt_session_id)
-        .and_then(|runtime| runtime.take_recovery_parent());
+    // 模型结束当前 Loop 不等于委派已完成。保留原父级绑定，由新结果的 MQ 激活
+    // 继续运行；取消、失败和超限仍立即收尾。
+    let follow_up = recovery_activation.is_some()
+        && result
+            .as_ref()
+            .is_ok_and(|value| value["stopReason"] == "end_turn")
+        && super::pending_continuation::PendingContinuationProbe::new(sessions, cfg)
+            .pending_continuation(&prompt_session_id)
+            .await;
+    let recovery_delivery = if follow_up {
+        None
+    } else {
+        cfg.session_manager
+            .get_session(&prompt_session_id)
+            .and_then(|runtime| runtime.take_recovery_parent())
+    };
     if let Some(delivery) = recovery_delivery {
         if recovery_early_failure {
             super::recovery::finish_recovered_child_without_result(cfg, &delivery);

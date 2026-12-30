@@ -312,6 +312,77 @@ async fn test_dispatch_rejects_duplicate_and_empty_ids_before_policy_or_invoke()
             .collect::<Vec<_>>(),
         vec!["Read", "Bash", "Read"]
     );
+    assert_eq!(ctx.session.transcript.read().len(), 0);
+
+    // An ID from an earlier exchange is just as ambiguous as a duplicate in
+    // this batch. A malformed response cannot acknowledge the latest prompt.
+    let prompt = BaseMessage::human("new request");
+    let prompt_id = prompt.id();
+    let receipt = {
+        let mut history = ctx.session.transcript.write();
+        history.append(BaseMessage::ai_with_tool_calls(
+            "",
+            vec![crate::messages::ToolCallRequest::new(
+                "prior",
+                "Read",
+                json!({}),
+            )],
+        ));
+        history.append(BaseMessage::tool_result("prior", "previous result"));
+        // Projection can rebuild the calls without mutating the stored assistant.
+        use crate::messages::{ContentBlock, MessageContent, MessageId};
+        for (id, content) in [
+            (
+                "typed",
+                MessageContent::Blocks(vec![ContentBlock::tool_use("typed", "Read", json!({}))]),
+            ),
+            (
+                "raw",
+                MessageContent::raw(vec![
+                    json!({"type":"tool_use","id":"raw","name":"Read","input":{}}),
+                ]),
+            ),
+        ] {
+            history.append(BaseMessage::Ai {
+                id: MessageId::new(),
+                content,
+                tool_calls: Vec::new(),
+                used_inputs: Vec::new(),
+            });
+            history.append(BaseMessage::tool_result(id, "previous result"));
+        }
+        history.append(prompt);
+        history
+            .request_receipt(&history.visible_snapshot())
+            .unwrap()
+    };
+    for ids in [
+        ["valid", "prior"],
+        ["valid", "typed"],
+        ["valid", "raw"],
+        ["dup", "dup"],
+        ["valid", ""],
+    ] {
+        let calls = ids
+            .into_iter()
+            .map(|id| ToolCall::new(id, "Read", json!({})))
+            .collect();
+        let result = crate::agent::stages::act::run_act(crate::agent::stages::ActInput {
+            context: ctx.clone(),
+            reasoning: Reasoning::with_tools("", calls),
+            catalog: Arc::clone(&catalog),
+            receipt: Some(receipt.clone()),
+        })
+        .await;
+        assert!(
+            matches!(result, Err(AgentError::LlmError(reason)) if reason.contains("malformed tool call id"))
+        );
+        let history = ctx.session.transcript.read();
+        assert_eq!(history.len(), 7);
+        assert!(history.compact_protected_ids().contains(&prompt_id));
+    }
+    assert_eq!(policy_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(invoked.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

@@ -666,3 +666,49 @@ fn prepare_next_rejects_an_invalid_candidate_and_keeps_the_published_view() {
     assert_eq!(catalog.snapshot().generation, 1);
     assert!(Arc::ptr_eq(&published, &catalog.snapshot()));
 }
+
+// ─── McpMiddleware 关闭的候选（Task 5 共享契约）───────────────────────────────
+
+/// `McpMiddleware` 关闭（`ChainSlot::Mcp` 关闭）时，初始与刷新后的 MCP 候选都
+/// 不得进入目录；core 工具保留。
+#[test]
+fn closed_mcp_policy_excludes_candidates_before_and_after_refresh() {
+    let source = Arc::new(MutableCapability(parking_lot::RwLock::new(Arc::new(
+        SessionMcpCatalogSnapshot {
+            generation: 1,
+            tools: vec![Arc::new(BridgeTool::bridge("mcp__docs__old_tool", "docs"))],
+        },
+    ))));
+    let filter = ToolFilterPolicy::with_mcp_policy(
+        std::collections::HashSet::from([peri_acp_types::meta_harness::ChainSlot::Mcp
+            .name()
+            .to_string()]),
+        Arc::new(|_| true),
+        peri_acp_types::meta_harness::ExecutionProfile::Main,
+    );
+    let catalog = SessionToolCatalog::with_filter(
+        BTreeMap::from([(
+            "Read".into(),
+            Arc::new(NamedTool::new("Read", "core")) as Arc<dyn BaseTool>,
+        )]),
+        Some(source.clone()),
+        filter,
+    );
+    assert!(catalog.snapshot().tools.contains_key("Read"));
+    assert!(!catalog.snapshot().tools.contains_key("mcp__docs__old_tool"));
+
+    source.publish(SessionMcpCatalogSnapshot {
+        generation: 2,
+        tools: vec![Arc::new(BridgeTool::bridge("mcp__docs__new_tool", "docs"))],
+    });
+    let refreshed = catalog
+        .refresh()
+        .expect("closed MCP policy refresh must stay constructible");
+    assert!(refreshed.tools.contains_key("Read"));
+    assert!(!refreshed.tools.contains_key("mcp__docs__old_tool"));
+    assert!(!refreshed.tools.contains_key("mcp__docs__new_tool"));
+    assert!(refreshed
+        .tools
+        .values()
+        .all(|entry| entry.tool.mcp_server_name().is_none()));
+}

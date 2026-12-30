@@ -135,7 +135,8 @@ fn optional_token_count(value: &Value, field: &str) -> ModelResult<Option<u32>> 
 
 pub(super) fn stop_reason(value: Option<&str>) -> StopReason {
     match value.unwrap_or("end_turn") {
-        "end_turn" => StopReason::EndTurn,
+        "end_turn" | "stop_sequence" => StopReason::EndTurn,
+        "pause_turn" => StopReason::Continue,
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         value => StopReason::Other {

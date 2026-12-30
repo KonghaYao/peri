@@ -613,7 +613,7 @@ async fn bridge_preserves_completed_message_and_only_emits_visible_deltas() {
 
 /// 纯「思考 → 工具」（无正文）模型流：验证 thinking 结束后首个带 id/name 的
 /// ToolCallDelta 提前 emit ToolStarted（input=Null），且后续 delta 幂等不再发。
-struct ThinkingToolModel;
+struct ThinkingToolModel(StopReason);
 
 #[async_trait]
 impl Model for ThinkingToolModel {
@@ -644,7 +644,7 @@ impl Model for ThinkingToolModel {
                         .expect("from_value must accept this test fixture representation"),
                 )],
             ),
-            StopReason::ToolUse,
+            self.0.clone(),
             Some(TokenUsage::new(3, 5)),
             Some("request_1".into()),
         )?;
@@ -687,7 +687,7 @@ async fn bridge_emits_tool_started_on_first_tool_call_delta() {
     // ToolCallDelta 到达即提前发 ToolStarted（工具块开始 = 推理结束），
     // TUI 收到后立即冻结推理动画，不再空转到 dispatch_tools 的正式
     // ToolStarted（模型流结束后才发出）。
-    let bridge = AgentModelBridge::from_arc(Arc::new(ThinkingToolModel));
+    let bridge = AgentModelBridge::from_arc(Arc::new(ThinkingToolModel(StopReason::ToolUse)));
     let (bus, mut handles) = EventBus::new(EventBusConfig::default());
     let streaming = StreamingContext {
         event_bus: Arc::new(bus),
@@ -761,6 +761,33 @@ async fn bridge_emits_tool_started_on_first_tool_call_delta() {
         handles.render_rx.try_recv().is_err(),
         "不应有额外 Render 事件"
     );
+}
+
+#[tokio::test]
+async fn bridge_closes_tool_preview_on_filtered_response() {
+    let bridge = AgentModelBridge::from_arc(Arc::new(ThinkingToolModel(StopReason::Other {
+        value: "content_filter".into(),
+    })));
+    let (bus, mut handles) = EventBus::new(EventBusConfig::default());
+    let streaming = StreamingContext {
+        event_bus: Arc::new(bus),
+        attempt_id: AttemptId::new(),
+        agent_id: AgentId::new(),
+        cancel: CancellationToken::new(),
+        call_context: None,
+    };
+    let result = bridge
+        .generate_reasoning(&[BaseMessage::human("hello")], &[], Some(streaming))
+        .await;
+    assert!(
+        matches!(result, Err(AgentError::ModelError(error)) if error.is_terminal_provider_failure())
+    );
+    let events = std::iter::from_fn(|| handles.render_rx.try_recv().ok()).collect::<Vec<_>>();
+    assert!(matches!(events.as_slice(), [
+        RenderEvent::ThinkingChunk { .. },
+        RenderEvent::ToolStarted { tool_call_id: start, .. },
+        RenderEvent::ToolEnded { tool_call_id: end, is_error: true, .. }
+    ] if start == "call_1" && start == end));
 }
 
 #[test]

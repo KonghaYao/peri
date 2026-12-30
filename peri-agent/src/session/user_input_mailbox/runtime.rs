@@ -235,7 +235,7 @@ impl UserInputMailbox {
         ticket: &UserInputRunTicket,
         fallback: UserInputAttemptOutcome,
     ) {
-        let (reclaim, promote) = {
+        let (reclaim, promote, boundary) = {
             let mut state = self.state.lock();
             if !state
                 .active
@@ -261,10 +261,10 @@ impl UserInputMailbox {
             if reclaim {
                 state.paused = true;
             }
-            (reclaim, promote)
+            (reclaim, promote, state.next_seq)
         };
         if reclaim {
-            self.reclaim().await;
+            self.reclaim(boundary).await;
         } else if promote {
             // 已接受的立即发送优先；普通待办每次只释放队首一条。
             // 这里只做运行期 promotion；真实 `send_inputs` 留给下一次 attach。
@@ -334,7 +334,7 @@ impl UserInputMailbox {
     }
 
     async fn stop_matching(&self, target: Option<(&str, &str)>) -> bool {
-        let cancel = {
+        let (cancel, boundary) = {
             let mut state = self.state.lock();
             if let Some((request_id, generation)) = target {
                 if generation != self.generation
@@ -359,12 +359,12 @@ impl UserInputMailbox {
             {
                 state.active = None;
             }
-            cancel
+            (cancel, state.next_seq)
         };
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        self.reclaim().await;
+        self.reclaim(boundary).await;
         true
     }
 
@@ -440,14 +440,19 @@ impl UserInputMailbox {
             let mut state = self.state.lock();
             let mut changed = false;
             for record in &mut state.records {
-                if record.state == UserInputState::Dispatching
-                    && crate::session::user_input_mailbox::state::matches_id(record, ids)
+                // Stop 复位时在途事务可能尚未提交。最终交付以 MQ 原子移交为准。
+                if matches!(
+                    record.state,
+                    UserInputState::Dispatching | UserInputState::Queued
+                ) && crate::session::user_input_mailbox::state::matches_id(record, ids)
                 {
                     record.state = UserInputState::Claimed;
                     changed = true;
                 }
             }
             if changed {
+                // 在 Act 期间选中并由同一 Attempt 摄取的 ID 不再需要新执行。
+                state.retain_dispatching();
                 state.revision += 1;
             }
             changed

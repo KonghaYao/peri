@@ -312,6 +312,17 @@ impl MockSessionResources {
         self.terminal_status_failures.store(count, Ordering::SeqCst);
     }
 
+    pub(crate) fn fail_next_finalizations(&self, count: usize) {
+        self.finalize_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn finalized_message_ids(&self) -> Vec<MessageId> {
+        self.finalize_message_ids
+            .lock()
+            .expect("finalize IDs")
+            .clone()
+    }
+
     pub(crate) fn status_writes(&self) -> usize {
         self.status_writes.load(Ordering::SeqCst)
     }

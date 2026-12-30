@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 
-use super::parse_global;
 use super::parse_project;
 use super::McpCachePolicy;
 use super::McpConfigError;
@@ -8,20 +7,28 @@ use super::MCP_BUILTIN_ENV;
 use super::MCP_CACHE_ENV;
 
 #[test]
-fn global_prefers_nested_servers_but_validates_both_candidates() {
-    let value = serde_json::json!({
-        "config": {"mcpServers": {"chosen": {"command": "echo"}}},
-        "mcpServers": {"fallback": {"command": "uvx"}}
-    });
-    let parsed = super::parse_global(&value).unwrap();
-    assert!(parsed.mcp_servers.contains_key("chosen"));
-    assert!(!parsed.mcp_servers.contains_key("fallback"));
+fn global_mcp_path_is_settings_sibling() {
+    let settings = std::path::Path::new("/home/user/.peri/settings.json");
+    assert_eq!(
+        super::global_mcp_path(settings),
+        std::path::PathBuf::from("/home/user/.peri/.mcp.json")
+    );
+}
 
-    let invalid_shadowed = serde_json::json!({
-        "config": {"mcpServers": {"chosen": {"command": "echo"}}},
-        "mcpServers": {"bad": {"system_mcp_tools": []}}
+#[test]
+fn settings_mcp_fields_are_ignored_by_project_parser() {
+    let settings_shape = serde_json::json!({
+        "config": {
+            "mcpServers": {"chosen": {"command": "echo"}},
+            "mcpCache": false
+        },
+        "mcpServers": {"legacy": {"command": "uvx"}}
     });
-    assert!(super::parse_global(&invalid_shadowed).is_err());
+    // `.mcp.json` schema 只读顶层；settings 嵌套字段是未知键，被忽略而非报错。
+    let parsed = super::parse_project(&settings_shape).unwrap();
+    assert!(parsed.mcp_servers.contains_key("legacy"));
+    assert!(!parsed.mcp_servers.contains_key("chosen"));
+    assert_eq!(parsed.mcp_cache, None);
 }
 
 #[test]
@@ -29,7 +36,7 @@ fn cache_policy_parses_environment_and_disable_wins() {
     let empty = BTreeMap::new();
     let mut environment = BTreeMap::from([(MCP_CACHE_ENV.to_string(), " ON ".to_string())]);
     let result = super::resolve(
-        &serde_json::json!({"config": {"mcpCache": true}}),
+        &serde_json::json!({"mcpCache": true}),
         &serde_json::json!({"mcpCache": false}),
         &HashMap::new(),
         &environment,
@@ -160,14 +167,12 @@ fn parsing_errors_identify_invalid_fields() {
             "env",
         ),
     ] {
-        for parse in [parse_global, parse_project] {
-            let error = parse(&document).unwrap_err();
-            let diagnostic = format!("{error} {error:?}");
-            assert!(
-                diagnostic.contains(field) || diagnostic.contains("hidden-value"),
-                "{error:?}"
-            );
-        }
+        let error = parse_project(&document).unwrap_err();
+        let diagnostic = format!("{error} {error:?}");
+        assert!(
+            diagnostic.contains(field) || diagnostic.contains("hidden-value"),
+            "{error:?}"
+        );
     }
 }
 

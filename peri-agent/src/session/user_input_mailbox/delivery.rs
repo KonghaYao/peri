@@ -112,22 +112,16 @@ impl UserInputMailbox {
     }
 
     /// 仍存在于 MQ 的 Dispatching 记录恢复 Queued；已移交的不恢复。
-    pub(super) async fn reclaim(&self) {
-        let ids = {
+    pub(super) async fn reclaim(&self, boundary: u64) {
+        {
             let state = self.state.lock();
-            if !state.valid {
+            if !state.valid
+                || !state.records.iter().any(|record| {
+                    record.state == UserInputState::Dispatching && record.seq < boundary
+                })
+            {
                 return;
             }
-            let ids: Vec<String> = state
-                .records
-                .iter()
-                .filter(|record| record.state == UserInputState::Dispatching)
-                .map(|record| record.input_id.clone())
-                .collect();
-            ids
-        };
-        if ids.is_empty() {
-            return;
         }
         let existing: HashSet<String> = match self.query_user_inputs().await {
             Ok(entries) => entries
@@ -148,6 +142,7 @@ impl UserInputMailbox {
             let mut changed = false;
             for record in &mut state.records {
                 if record.state == UserInputState::Dispatching
+                    && record.seq < boundary
                     && existing.contains(&record.input_id)
                 {
                     record.state = UserInputState::Queued;

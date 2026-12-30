@@ -147,12 +147,7 @@ pub(super) async fn enqueue_stream_interruption_continuation(
                     context.session.turn.execution_binding(),
                 ),
             );
-    context
-        .session
-        .queue
-        .enqueue(message)
-        .await
-        .map_err(anyhow::Error::from)?;
+    context.session.queue.enqueue(message).await?;
     Ok(())
 }
 
@@ -179,12 +174,7 @@ pub(super) async fn enqueue_truncation_continuation(
                     context.session.turn.execution_binding(),
                 ),
             );
-    context
-        .session
-        .queue
-        .enqueue(message)
-        .await
-        .map_err(anyhow::Error::from)?;
+    context.session.queue.enqueue(message).await?;
     Ok(())
 }
 
@@ -211,12 +201,7 @@ pub(super) async fn enqueue_model_continuation(
                     context.session.turn.execution_binding(),
                 ),
             );
-    context
-        .session
-        .queue
-        .enqueue(message)
-        .await
-        .map_err(anyhow::Error::from)?;
+    context.session.queue.enqueue(message).await?;
     Ok(())
 }
 
@@ -347,6 +332,10 @@ pub(super) async fn run_until_yield(
             Err(e) => return e,
         };
 
+        if context.session.turn.is_cancelled() {
+            return LoopResult::Interrupted;
+        }
+
         // Hook 显式停止意图（PostToolBatch `continue:false`）：Receive 是循环的
         // 唯一退出口；消费到停止意图返回 `HookStopped`，不再发起模型请求。
         // 子 Agent 由 runner 按未推理义务交接；主会话由 executor 映射为正常
@@ -394,11 +383,15 @@ pub(super) async fn run_until_yield(
         {
             // Enqueue acknowledgement and the final probe close the exit race.
             // A new delivery after this boundary belongs to the runtime.
-            context.session.queue.await_pending_enqueues().await;
-            if context.session.turn.is_cancelled() {
-                return LoopResult::Interrupted;
-            }
-            match context.session.queue.has_required_for_run(&execution).await {
+            let required = tokio::select! {
+                biased;
+                _ = context.session.turn.cancel_token.cancelled() => return LoopResult::Interrupted,
+                required = async {
+                    context.session.queue.await_pending_enqueues().await;
+                    context.session.queue.has_required_for_run(&execution).await
+                } => required,
+            };
+            match required {
                 Ok(true) => continue,
                 Ok(false) => return LoopResult::Completed,
                 Err(error) => return LoopResult::Error(anyhow::anyhow!(error).into()),

@@ -106,3 +106,133 @@ async fn size_limits_keep_settlement_and_explain_omitted_results() {
         assert!(body.contains("result_omitted: too_large"));
     }
 }
+
+#[tokio::test]
+async fn oversized_failure_diagnostic_preserves_terminal_and_parent_notice() {
+    for message in ["x".repeat(MAX_REMINDER_BODY_BYTES), "&".repeat(20 * 1024)] {
+        let body = settle(
+            Err(AcpError::new(-32603, message)),
+            &[None],
+            AgentStatus::Error,
+        )
+        .await;
+        assert!(body.contains("diagnostic: -32603: diagnostic omitted: too_large"));
+        assert!(body.contains("state: failed"));
+    }
+}
+
+#[tokio::test]
+async fn recovered_child_reports_only_the_turn_that_consumes_its_late_result() {
+    use peri_acp_types::recovery::SessionRecovery;
+    use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration};
+
+    let mut harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    let id = "child-late-result";
+    harness.add_child(&root, id, &root).await;
+    harness.set_working(id).await;
+    let recovery = harness.recovery();
+    let report = recovery.enter(&root).await.unwrap();
+    assert_eq!(report.recovered, vec![id.to_owned()]);
+    let tasks = harness
+        .cfg
+        .session_manager
+        .get_session(id)
+        .unwrap()
+        .task_manager
+        .clone();
+    let ticket = tasks
+        .register(BgTaskRegistration {
+            task_id: "recovery-shell".into(),
+            kind: BgTaskKind::Shell,
+            summary: "test".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+
+    async fn run(harness: &RecoveryHarness, id: &str, recovery: bool) {
+        let epoch = harness
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .unwrap()
+            .continuation_epoch;
+        let response = crate::host::dispatch_prompt_turn(
+            json!({"sessionId": id, "message": {"role": "user", "content": []}}),
+            crate::host::PromptOrigin::Continuation { recovery },
+            Some(epoch),
+            &harness.sessions,
+            &harness.locks,
+            &harness.transport,
+            &harness.cfg,
+            &harness.sender,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["stopReason"], "end_turn");
+    }
+
+    run(&harness, id, true).await;
+    assert!(parent_notices(&harness, &root).await.is_empty());
+    let meta = settled_meta(&harness, id).await;
+    assert_eq!(meta.agent_status, AgentStatus::Active);
+    assert_eq!(meta.work_state, WorkState::Working);
+    harness._mock.assert_async().await;
+    harness._mock.remove_async().await;
+    let second = harness._server.mock("POST", mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "text/event-stream")
+        .with_body("data: {\"id\":\"second\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"final reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        .expect(1).create_async().await;
+    let callback = peri_agent::session::bg_complete::session_bg_complete_callback(
+        std::sync::Arc::new(harness.cfg.session_manager.clone()),
+        id.into(),
+    );
+    let any: std::sync::Arc<dyn std::any::Any + Send + Sync> = tasks.clone();
+    let manager = any
+        .downcast::<peri_agent::agent::async_tasks::TaskManager>()
+        .unwrap();
+    tasks.confirm_external_execution_stopped(&ticket);
+    manager
+        .settle_completed_awaited(
+            &ticket,
+            peri_acp_types::event::BackgroundTaskResult {
+                task_id: "recovery-shell".into(),
+                agent_name: "shell".into(),
+                prompt_summary: "test".into(),
+                success: true,
+                output: "late output".into(),
+                tool_calls_count: 0,
+                duration_ms: 1,
+                child_thread_id: None,
+                timed_out: false,
+                subagent_failure: None,
+                shell_output: None,
+            },
+            callback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(harness.queue(id).activation_ids().await.unwrap().len(), 1);
+    run(&harness, id, false).await;
+    second.assert_async().await;
+    let notices = parent_notices(&harness, &root).await;
+    assert_eq!(notices.len(), 1);
+    assert!(super::reminder_body(&notices[0]).contains("\nresult:\nfinal reply\n"));
+    assert_eq!(
+        settled_meta(&harness, id).await.agent_status,
+        AgentStatus::Done
+    );
+    assert_eq!(
+        harness
+            .cfg
+            .session_manager
+            .get_session(&root)
+            .unwrap()
+            .task_manager
+            .active_count(),
+        0
+    );
+}

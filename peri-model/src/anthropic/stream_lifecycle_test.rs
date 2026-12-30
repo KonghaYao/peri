@@ -29,6 +29,17 @@ use super::request;
 use super::AnthropicConfig;
 use super::AnthropicModel;
 
+#[test]
+fn stop_sequence_finishes_but_pause_and_refusal_do_not() {
+    use super::response::stop_reason;
+    assert_eq!(stop_reason(Some("stop_sequence")), StopReason::EndTurn);
+    assert_eq!(stop_reason(Some("pause_turn")), StopReason::Continue);
+    assert!(matches!(
+        stop_reason(Some("refusal")),
+        StopReason::Other { .. }
+    ));
+}
+
 struct FakeTransport {
     bodies: Mutex<Vec<Value>>,
     responses: Mutex<Vec<FakeResponse>>,

@@ -10,6 +10,9 @@ use support::ConfigPathGuard;
 use support::SUBPROCESS_MARKER;
 
 #[cfg(test)]
+#[path = "settings_test/mcp_global_file.rs"]
+mod mcp_global_file;
+#[cfg(test)]
 #[path = "settings_test/responses.rs"]
 mod responses;
 #[cfg(test)]
@@ -91,7 +94,9 @@ fn injected_settings_replace_file_inputs_and_cannot_be_saved() {
 fn standalone_inline_settings_are_isolated_across_concurrent_loads() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().to_path_buf();
-    let global = cwd.join("global.json");
+    let global_dir = cwd.join("global");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    let global = global_dir.join("settings.json");
     let project = cwd.join(".mcp.json");
     std::fs::write(&global, "invalid global JSON").unwrap();
     support_functions::write_settings(&cwd, "invalid workspace JSON");
@@ -964,4 +969,5 @@ fn save_to_preserves_unknown_top_level_siblings() {
     assert_eq!(saved["config"]["active_alias"], "sonnet");
 }
 
-// Responses 未完成绑定与保存边界测试见 `responses` 子模块。
+// Responses 未完成绑定与保存边界测试见 `responses` 子模块；
+// 全局 MCP 文件与旧 settings MCP 字段测试见 `mcp_global_file` 子模块。

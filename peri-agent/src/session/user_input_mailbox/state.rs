@@ -28,6 +28,14 @@ impl MailboxState {
         self.next_seq += 1;
         seq
     }
+
+    pub(super) fn retain_dispatching(&mut self) {
+        self.ready.retain(|id| {
+            self.records
+                .iter()
+                .any(|record| record.state == UserInputState::Dispatching && record.input_id == *id)
+        });
+    }
 }
 
 impl InputRecord {
@@ -165,10 +173,12 @@ pub(super) fn promote_next(state: &mut MailboxState) -> bool {
 
 pub(super) fn promote_ids(state: &mut MailboxState, ids: &[String]) -> Vec<String> {
     let mut promoted = Vec::new();
+    let seq = state.next_record_seq();
     // 单次 ALL 按服务端原顺序；后续命令追加到 ready，保持 B 后 A 的接受顺序。
     for record in &mut state.records {
         if record.state == UserInputState::Queued && ids.contains(&record.input_id) {
             record.state = UserInputState::Dispatching;
+            record.seq = seq;
             record.direct_prompt = false;
             record.handed_off = false;
             state.ready.push(record.input_id.clone());
